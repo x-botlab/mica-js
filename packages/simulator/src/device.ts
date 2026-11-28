@@ -1,4 +1,4 @@
-export { prepareJitAot } from './types';
+export { prepareJitAot, registerJitTemplates } from './types';
 export type {
   DeviceContext,
   DeviceBatch,
@@ -31,6 +31,9 @@ export type {
   InstructionHook,
   JitOptions,
   JitRegistration,
+  JitTemplate,
+  JitTemplateDecoder,
+  JitTemplateHost,
   JitPolling,
   JitPollingCheckpoint,
   JitHost,

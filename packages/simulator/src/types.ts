@@ -308,9 +308,32 @@ export interface JitOptions {
   readonly directTier?: { readonly promoteAfter: number };
   readonly translate: JitTranslate;
 }
+/** Host operations available only while a decoded template is running. */
+export interface JitTemplateHost {
+  read(name: string): unknown;
+  write(name: string, value: number | boolean): void;
+  call(name: string, args: readonly (number | boolean)[]): unknown;
+}
+
+export interface JitTemplate {
+  /** Keep an existing fast service template eligible alongside its ordinary fallback. */
+  readonly resident?: boolean;
+  /** Return the ordinary block's elapsed time, in ps. Decline before any write. */
+  readonly run: (host: JitTemplateHost) => number | undefined;
+}
+
+/** Decode using the current Flash view. The returned template cannot retain that view. */
+export type JitTemplateDecoder = (
+  input: Pick<JitTranslateInput, 'pc' | 'code' | 'codeBase' | 'codeVersion'>,
+) => JitTemplate | undefined;
+
+export const registerJitTemplates = Symbol.for('mica-js.simulator/register-jit-templates');
+
 export const prepareJitAot = Symbol.for('mica-js.simulator/prepare-jit-aot');
 
 export interface JitRegistration extends Disposable {
+  /** Install one optional template decoder during device initialization. */
+  readonly [registerJitTemplates]?: (decode: JitTemplateDecoder) => void;
   /**
    * During factory initialization, after code has been loaded, request Direct compilation
    * for up to 256 nonnegative safe-integer PCs. The host may decline this hint. The
