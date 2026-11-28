@@ -1,5 +1,16 @@
 # @mica-js/sdk
 
+## 0.12.0
+
+### Minor Changes
+
+- 678ced6: 新增可选的紧凑 JIT 模板注册接口，并支持在调度窗口内执行模板，减少 CT117E-M4 仿真启动时的同步翻译开销。
+
+### Patch Changes
+
+- Updated dependencies [678ced6]
+  - @mica-js/simulator@2.16.0
+
 ## 0.11.0
 
 ### Minor Changes
