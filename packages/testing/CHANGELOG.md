@@ -1,5 +1,12 @@
 # @mica-js/testing
 
+## 0.1.15
+
+### Patch Changes
+
+- Updated dependencies [dbe3937]
+  - @mica-js/sdk@0.11.0
+
 ## 0.1.14
 
 ### Patch Changes

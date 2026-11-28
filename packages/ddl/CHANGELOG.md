@@ -1,5 +1,12 @@
 # @mica-js/ddl
 
+## 0.3.5
+
+### Patch Changes
+
+- Updated dependencies [dbe3937]
+  - @mica-js/device-model@0.9.0
+
 ## 0.3.4
 
 ### Patch Changes
