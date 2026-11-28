@@ -1,4 +1,4 @@
-export { prepareJitAot } from '@mica-js/simulator/device';
+export { prepareJitAot, registerJitTemplates } from '@mica-js/simulator/device';
 export type {
   BorrowedBytes,
   ReadonlyBytes,
@@ -18,6 +18,9 @@ export type {
   JitHost,
   JitOptions,
   JitRegistration,
+  JitTemplate,
+  JitTemplateDecoder,
+  JitTemplateHost,
   JitTranslate,
   JitTranslateInput,
   JitCodeRegion,

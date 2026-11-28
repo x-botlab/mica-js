@@ -1120,6 +1120,9 @@ class BoardRuntime implements Board {
       current.splice(at, 0, after);
     }
   }
+  boundaryIsClean(): boolean {
+    return this.pendingElectricalSlot === -1 && this.observations.size === 0;
+  }
   boundary(source: BoundarySource = 'other'): void {
     const stats = this.boundaryStats;
     if (stats !== undefined) {

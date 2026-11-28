@@ -18,6 +18,7 @@ import {
   disposeDirect,
   invalidateDirect,
   requestJitAot,
+  installJitTemplates,
   resolveDirectArtifactCache,
 } from './jit';
 import type {
@@ -65,7 +66,7 @@ import type {
   SimulationError,
   TopicBridge,
 } from '../types';
-import { prepareJitAot } from '../types';
+import { prepareJitAot, registerJitTemplates, type JitTemplateDecoder } from '../types';
 
 /** Board capabilities used by an instance; the board owns scheduling and publication. */
 export interface InstanceBoard {
@@ -1871,6 +1872,17 @@ export class Instance {
         if (!jit.active || this.board.phase !== 'initialize' || this.board.current !== this)
           throw this.board.error('INVALID_CALL_STATE', 'JIT AOT is initialization-only', this);
         requestJitAot(jit, pcs);
+      },
+    });
+    Object.defineProperty(disposable, registerJitTemplates, {
+      value: (decode: JitTemplateDecoder): void => {
+        if (!jit.active || this.board.phase !== 'initialize' || this.board.current !== this)
+          throw this.board.error(
+            'INVALID_CALL_STATE',
+            'JIT templates are initialization-only',
+            this,
+          );
+        installJitTemplates(jit, decode);
       },
     });
     this.resources.push(disposable);

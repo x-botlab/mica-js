@@ -4,12 +4,14 @@ import { createBoard, createDeviceLibrary } from '../runtime';
 import type { Instance } from '../runtime/instance';
 import { directJitStats, readJitBatchStats } from '../runtime/jit';
 import type { Jit } from '../runtime/state';
+import { registerJitTemplates } from '../types';
 import type {
   BoardOptions,
   JitBatchMark,
   JitCodeMetadata,
   JitOptions,
   JitTranslate,
+  JitTemplateDecoder,
 } from '../types';
 
 const CODE_LENGTH = 16;
@@ -54,6 +56,7 @@ interface HarnessOptions {
   readonly code?: Uint8Array;
   readonly stopBefore?: string;
   readonly pcInitial?: number;
+  readonly decodeTemplate?: JitTemplateDecoder;
 }
 
 interface Harness {
@@ -135,6 +138,8 @@ function createHarness(options: HarnessOptions): Harness {
             : { shareDirectBodies: options.shareDirectBodies }),
         });
         try {
+          if (options.decodeTemplate !== undefined)
+            registration[registerJitTemplates]!(options.decodeTemplate);
           context.loadBytes('code', options.code ?? new Uint8Array([1]));
         } catch (cause) {
           registration.dispose();
@@ -1037,4 +1042,54 @@ describe('JIT batch falls back for conflicting execution modes', () => {
       shared.referenceHarness.dispose();
     }
   });
+});
+
+it('reuses decoded templates through cuts, stops for an event and invalidates changed Flash', () => {
+  const translate: JitTranslate = ({ pc, code }, builder) => {
+    const increment = code[0]!;
+    builder.instruction({ pc, nextPc: 1 - pc }, (body) => {
+      const before = body.readState('cursor', types.number);
+      body.writeState('cursor', body.add(before, body.constant(types.number, increment)));
+      body.elapse(body.constant(types.number, pc === 0 ? STEP : 0));
+    });
+    return builder.finish();
+  };
+  const configure = (builder: DeviceBuilder): void => {
+    builder.start((body) => {
+      body.wait(body.constant(types.number, 12));
+      body.writeState('stopAt', body.readState('cursor', types.number));
+    });
+  };
+  const decodes: number[] = [];
+  const decodeTemplate: JitTemplateDecoder = ({ pc, code }) => {
+    const increment = code[0]!;
+    decodes.push(increment);
+    return {
+      resident: true,
+      run(host) {
+        host.write('pc', 1 - pc);
+        host.write('cursor', (host.read('cursor') as number) + increment);
+        return pc === 0 ? STEP : 0;
+      },
+    };
+  };
+  const reference = createHarness({ batch: false, translate, configure });
+  const templated = createHarness({ batch: false, translate, configure, decodeTemplate });
+  try {
+    for (const cut of [1, 10, 12, 17, 20, 21, 34, 49]) {
+      reference.board.runUntil(cut);
+      templated.board.runUntil(cut);
+      expect([...templated.instance.states]).toEqual([...reference.instance.states]);
+      if (cut === 17) {
+        for (const harness of [reference, templated])
+          harness.instance.loadBytes('code', Uint8Array.of(3), 0);
+      }
+    }
+    expect(decodes).toEqual([1, 1, 3, 3]);
+    expect(templated.jit.cache.size).toBe(0);
+    expect(directJitStats(templated.jit)?.templateExecutions).toBeGreaterThan(4);
+  } finally {
+    reference.dispose();
+    templated.dispose();
+  }
 });
