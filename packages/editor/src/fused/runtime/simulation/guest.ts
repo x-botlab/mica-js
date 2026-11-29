@@ -18,6 +18,7 @@ import { parseFusedDocument, parseGeometry2D, parseStrictJson } from '@mica-js/d
 import type {
   DeviceLock,
   DevicePropertyDescriptor,
+  DeviceRegistry,
   FusedDocument,
   FusedInstance,
   PackageFiles,
@@ -52,7 +53,7 @@ import type {
 } from '../protocol';
 import { decodeSource, importCode, presentationProps } from '../values';
 import { FusedBridgeError, messageOf, toWireFailure, transferPresentationBytes } from '../wire';
-import { createHostPackageGateway } from '../packages';
+import { createHostPackageGateway, packageLockKey } from '../packages';
 import { startSimulationModelChannel } from './model-channel';
 import type { IFusedSimulationModelChannel } from './model-channel';
 
@@ -112,6 +113,32 @@ export function startFusedSimulationGuest(
   const endpoint = (options.createEndpoint ?? createRpc)(port);
   const importModule = options.importModule ?? importCode;
   const packages = createHostPackageGateway(endpoint);
+  /** 已校验的器件包与已求值的模块都按发布身份缓存：同一 realm 里的下一次 load 直接复用。 */
+  const openedPackages = new Map<string, Promise<VerifiedPackage>>();
+  const openedModules = new Map<string, Promise<unknown>>();
+
+  /**
+   * 校验并缓存一个发布。
+   *
+   * 校验结论只取决于宿主交来的字节，而宿主按发布身份缓存字节，所以同一 lock 在
+   * 一个 realm 里只需要校验一次。
+   */
+  function openVerifiedPackage(lock: DeviceLock): Promise<VerifiedPackage> {
+    const key = packageLockKey(lock);
+    const cached = openedPackages.get(key);
+    if (cached !== undefined) return cached;
+    const pending = openDevicePackage(packages, lock);
+    openedPackages.set(key, pending);
+    void pending.catch(() => {
+      if (openedPackages.get(key) === pending) openedPackages.delete(key);
+    });
+    return pending;
+  }
+
+  /** 校验接口原样交给运行时，避免它把同一份发布再校验一遍。 */
+  const verifiedRegistry: DeviceRegistry = {
+    open: (lock) => openVerifiedPackage(lock).then((entry) => entry.source),
+  };
   const resources = createResourceGateway(endpoint);
   const diagnostics = new Emitter<RuntimeDiagnostic>();
   const states = new Emitter<IFusedSessionState>();
@@ -254,7 +281,7 @@ export function startFusedSimulationGuest(
       version: dependency.version,
       integrity: dependency.integrity,
     };
-    const verified = await openDevicePackage(packages, lock);
+    const verified = await openVerifiedPackage(lock);
     const view = verified.manifest.view2d;
     if (view === undefined) {
       report({
@@ -351,7 +378,7 @@ export function startFusedSimulationGuest(
     try {
       created = await createHeadlessRuntime({
         document,
-        registry: packages,
+        registry: verifiedRegistry,
         loadModule,
         step,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
@@ -627,8 +654,22 @@ export function startFusedSimulationGuest(
     events.fire(wire);
   }
 
+  /**
+   * 求值一个器件包模块，并按发布身份缓存结果。
+   *
+   * 每个模块都是一次 blob + `import()`，V8 要重新解析整份源码；同一 realm 里重复求值
+   * 同一个发布没有意义，模块命名空间按 URL 缓存本来就是 ESM 的常规行为。
+   */
   async function loadModule(files: PackageFiles, path: string) {
-    return importModule(decodeSource(await files.read(path)));
+    const key = `${packageLockKey(files.lock)}\u0000${path}`;
+    const cached = openedModules.get(key);
+    if (cached !== undefined) return await cached;
+    const pending = files.read(path).then((bytes) => importModule(decodeSource(bytes)));
+    openedModules.set(key, pending);
+    void pending.catch(() => {
+      if (openedModules.get(key) === pending) openedModules.delete(key);
+    });
+    return await pending;
   }
 
   function dispose(): Promise<void> {

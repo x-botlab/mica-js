@@ -745,6 +745,42 @@ describe('fused runtime bridge', () => {
     expect(runtime.getState()).toEqual(paused);
   });
 
+  it('reuses the verified package and the evaluated module across run sessions', async () => {
+    const reads: string[] = [];
+    const { document, registry } = await fixture();
+    const counting: DeviceRegistry = {
+      async open(lock) {
+        const opened = await registry.open(lock);
+        return {
+          ...opened,
+          read: async (path: string) => {
+            reads.push(path);
+            return await opened.read(path);
+          },
+        };
+      },
+    };
+    const bench = workbench();
+    const runtime = await createFusedRuntime({
+      document,
+      registry: counting,
+      step: STEP,
+      mode: 'run',
+      workers: bench.workers,
+    });
+    cleanups.push(() => runtime.dispose());
+    await settleRun(runtime);
+    reads.length = 0;
+
+    // 停止再运行：同一个 realm 里的下次装配不必重新校验或重新求值整个器件包。
+    await runtime.prepareDisplay({ mode: 'edit' });
+    await expect(runtime.prepareDisplay({ mode: 'run' })).resolves.toBeDefined();
+    await settleRun(runtime);
+
+    // 停止再运行：同一个 realm 里的下次装配复用已校验的发布与已求值的模块。
+    expect(reads).toEqual([]);
+  });
+
   it('mounts models and drives them from the editor and from the presentation', async () => {
     const { runtime, bench } = await start({ mode: 'run' });
 

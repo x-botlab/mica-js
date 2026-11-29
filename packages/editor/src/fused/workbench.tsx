@@ -428,6 +428,19 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     runtimeDocument = document;
     return result;
   }
+  /** 编辑态展示的身份：依赖集合与实例属性、尺寸。文档一变就必须重建展示。 */
+  function presentationSignatureOf(document: FusedDocument): string {
+    return JSON.stringify([
+      document.dependencies,
+      document.instances.map((instance) => [
+        instance.id,
+        instance.device,
+        instance.properties,
+        instance.placement.width,
+        instance.placement.height,
+      ]),
+    ]);
+  }
   function refreshPresentation(): void {
     presentation = presentation
       .then(async () => {
@@ -435,18 +448,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
         await loadImages();
         if (disposed) return;
         if (mode === 'edit' && !busy) {
-          const signature = JSON.stringify([
-            documentSession.getDocument().dependencies,
-            documentSession
-              .getDocument()
-              .instances.map((instance) => [
-                instance.id,
-                instance.device,
-                instance.properties,
-                instance.placement.width,
-                instance.placement.height,
-              ]),
-          ]);
+          const signature = presentationSignatureOf(documentSession.getDocument());
           if (signature !== presentationSignature) {
             await releaseRuntime();
             runtime = await createRuntime('edit');
@@ -486,9 +488,16 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       try {
         await presentation;
         if (next === 'run') {
-          // 编辑态的运行时释放与编辑锁定互不依赖，合并等待。
-          await Promise.all([documentSession.setRunning(true), releaseRuntime()]);
-          runtime = await createRuntime('run');
+          // 运行前要锁住内容编辑；它和运行时的准备互不依赖。
+          await documentSession.setRunning(true);
+          const document = documentSession.getDocument();
+          // 文档没变就复用已装载的运行时：沙箱线程、已校验的器件包和已翻译的程序都留在原地。
+          if (runtime === undefined || runtimeDocument !== document) {
+            await releaseRuntime();
+            runtime = await createRuntime('run');
+          } else {
+            await runtime.prepareDisplay({ mode: 'run' });
+          }
           if (runtime === undefined) throw new Error('Run mode requires a mounted runtime');
           simulation.attach(runtime);
           await documentSession.refreshAccess();
@@ -496,12 +505,25 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
           if (!permission.allowed) throw new Error(permission.message);
           mode = 'run';
         } else {
+          // 停止不回收到编辑态的运行时：下一次运行直接用现成的沙箱与已翻译程序。
           try {
-            await releaseRuntime();
-          } finally {
             await documentSession.setRunning(false);
             mode = 'edit';
+            if (runtime === undefined) {
+              presentationSignature = '';
+            } else {
+              try {
+                await runtime.prepareDisplay({ mode: 'edit' });
+                presentationSignature = presentationSignatureOf(documentSession.getDocument());
+              } catch (cause) {
+                await releaseRuntime().catch(() => undefined);
+                presentationSignature = '';
+                throw cause;
+              }
+            }
+          } catch (cause) {
             presentationSignature = '';
+            throw cause;
           }
         }
       } catch (reason) {
