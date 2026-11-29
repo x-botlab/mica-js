@@ -1,5 +1,11 @@
 # @mica-js/editor
 
+## 0.10.0
+
+### Minor Changes
+
+- dc3836e: 融合工作台新增 1× 实时调度：`IWorkbenchOptions.simulationPacing` 默认按墙钟时间推进仿真，可用 `unlimited` 恢复无限制推进。
+
 ## 0.9.4
 
 ### Patch Changes
