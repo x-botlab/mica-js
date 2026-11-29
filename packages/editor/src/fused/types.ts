@@ -4,6 +4,7 @@ import type { ProgramSources } from '@mica-js/sdk/fused';
 import type { IFusedAudioOptions } from './runtime/audio';
 import type {
   FusedSessionStatus,
+  FusedSimulationPacing,
   IFusedDisplayLayout,
   IFusedInstancePresentation,
 } from './runtime/protocol';
@@ -196,6 +197,8 @@ export interface IWorkbenchOptions {
   readonly theme?: WorkbenchTheme;
   readonly readOnly?: boolean;
   readonly step?: TimePs;
+  /** Defaults to `realtime`, targeting one second of simulation per elapsed wall-clock second. */
+  readonly simulationPacing?: FusedSimulationPacing;
   /**
    * Overlay extent of one instance; defaults to its geometry bounds at one pixel per local unit.
    *

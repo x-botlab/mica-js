@@ -163,6 +163,9 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
           connection.simulation.load({
             document: options.document,
             step: options.step,
+            ...(options.simulationPacing === undefined
+              ? {}
+              : { simulationPacing: options.simulationPacing }),
             ...(options.batchExecution === undefined
               ? {}
               : { batchExecution: options.batchExecution }),

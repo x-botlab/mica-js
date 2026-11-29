@@ -382,6 +382,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       document,
       registry: options.deviceProvider,
       step,
+      simulationPacing: options.simulationPacing ?? 'realtime',
       mode: targetMode,
       container: environment,
       ...(options.programs === undefined ? {} : { programs: options.programs }),

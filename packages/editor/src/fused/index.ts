@@ -1,6 +1,7 @@
 export { createWorkbench } from './workbench';
 export type * from './types';
 export type * from './runtime/audio';
+export type { FusedSimulationPacing } from './runtime/protocol';
 export type * from './providers';
 export type {
   IWorkbenchTheme,

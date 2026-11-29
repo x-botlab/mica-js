@@ -8,7 +8,8 @@
  * Package bytes, host resources and firmware artifacts are pulled from host services registered on
  * the same RPC endpoint, so verification, preparation and model execution all happen here.
  */
-import { timePs } from '@mica-js/core';
+import { timePs, toTimePs } from '@mica-js/core';
+import type { TimePs } from '@mica-js/core';
 import { Emitter } from '@mica-js/core/lifecycle';
 import type { Disposable } from '@mica-js/core/lifecycle';
 import { createRpc } from '@mica-js/core/rpc';
@@ -41,6 +42,7 @@ import type {
 } from '@mica-js/sdk/fused';
 import { fusedHostResourceService, fusedSimulationService } from '../protocol';
 import type {
+  FusedSimulationPacing,
   IFusedInstancePresentation,
   IFusedLoadRequest,
   IFusedModelEventWire,
@@ -74,10 +76,23 @@ export interface IFusedSimulationGuest {
 }
 
 const IDLE: IFusedSessionState = Object.freeze({ status: 'idle', simTime: timePs(0) });
+const PS_PER_MS = toTimePs(1, 'ms');
+const SLICE_MS = 4;
+const MAX_CATCH_UP_MS = 50;
+const MAX_STEPS_PER_SLICE = 2_048;
+
+interface ContinuousRun {
+  wallStartMs: number;
+  simStartPs: TimePs;
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
 
 interface Session {
   readonly runtime: HeadlessRuntime;
   readonly subscriptions: Disposable[];
+  readonly step: TimePs;
+  readonly pacing: FusedSimulationPacing;
+  run: ContinuousRun | undefined;
 }
 
 /** Starts the simulation guest on the startup port of a sandbox worker. */
@@ -311,6 +326,12 @@ export function startFusedSimulationGuest(
         ),
       );
     }
+    const pacing = request.simulationPacing;
+    if (pacing !== undefined && pacing !== 'realtime' && pacing !== 'unlimited') {
+      throw toWireFailure(
+        new FusedBridgeError('runtime/invalid-pacing', 'Expected realtime or unlimited pacing.'),
+      );
+    }
     const document = parseFusedDocument(request.document);
     const attempt = ++sequence;
     const token = {};
@@ -354,17 +375,25 @@ export function startFusedSimulationGuest(
     }
     // The model lane keeps the display subscriptions of the presentation prepared before this load.
     sessionToken = token;
-    session = {
+    const adopted: Session = {
       runtime: created,
+      step,
+      pacing: pacing ?? 'unlimited',
+      run: undefined,
       subscriptions: [
         created.onDidChangeState((next) => {
-          if (sessionToken === token) setState({ status: next.status, simTime: next.simTime });
+          if (sessionToken !== token) return;
+          // The SDK stays paused between explicit steps. A continuous run publishes once per slice.
+          if (next.status === 'paused' && adopted.run !== undefined) return;
+          stopRun(adopted);
+          setState(next);
         }),
         created.onDidReportDiagnostic((entry) => {
           if (sessionToken === token) report(entry);
         }),
       ],
     };
+    session = adopted;
     for (const event of pending.splice(0)) publishModelEvent(event);
     const initial = created.getState();
     setState({ status: initial.status, simTime: initial.simTime });
@@ -373,21 +402,114 @@ export function startFusedSimulationGuest(
 
   async function step(): Promise<IFusedSessionState> {
     const target = requireSession('step');
+    if (target.run !== undefined) {
+      throw toWireFailure(
+        new FusedBridgeError(
+          'runtime/unavailable-state',
+          'step requires the paused state; pause the runtime first.',
+        ),
+      );
+    }
     await mapGuestCall(() => target.runtime.step());
     return state;
   }
 
   async function resume(): Promise<void> {
     const target = requireSession('resume');
-    await mapGuestCall(() => target.runtime.resume());
+    if (target.run !== undefined) return;
+    const current = target.runtime.getState();
+    if (current.status === 'faulted') {
+      throw toWireFailure(
+        new FusedBridgeError(
+          'runtime/model-failed',
+          'resume is not allowed while the runtime is faulted; call reset first.',
+        ),
+      );
+    }
+    const run: ContinuousRun = {
+      wallStartMs: performance.now(),
+      simStartPs: current.simTime,
+      timer: undefined,
+    };
+    target.run = run;
+    setState({ status: 'running', simTime: current.simTime });
+    try {
+      // Mount and resume acknowledge the first step, including any model error it raises.
+      await mapGuestCall(() => target.runtime.step());
+    } catch (cause) {
+      if (target.run === run) pause();
+      throw cause;
+    }
+    if (target.run !== run) return;
+    // Start pacing after the first step so cold initialization does not build up lag.
+    run.wallStartMs = performance.now();
+    run.simStartPs = target.runtime.getState().simTime;
+    setState({ status: 'running', simTime: run.simStartPs });
+    scheduleSlice(target, run, run.wallStartMs);
+  }
+
+  function scheduleSlice(target: Session, run: ContinuousRun, lastStartedAt: number): void {
+    let delay = 0;
+    if (target.pacing === 'realtime') {
+      const nextPs = target.runtime.getState().simTime + target.step;
+      const due = run.wallStartMs + (nextPs - run.simStartPs) / PS_PER_MS;
+      // One browser timer can cover many fixed steps, including the default 10 µs steps.
+      delay = Math.max(0, Math.ceil(Math.max(due, lastStartedAt + SLICE_MS) - performance.now()));
+    }
+    run.timer = setTimeout(() => {
+      run.timer = undefined;
+      void advanceSlice(target, run);
+    }, delay);
+  }
+
+  async function advanceSlice(target: Session, run: ContinuousRun): Promise<void> {
+    if (target.run !== run) return;
+    const startedAt = performance.now();
+    const from = target.runtime.getState().simTime;
+    let limit = from + target.step;
+    if (target.pacing === 'realtime') {
+      let elapsedMs = startedAt - run.wallStartMs;
+      const maxLagMs = Math.max(MAX_CATCH_UP_MS, target.step / PS_PER_MS);
+      if (elapsedMs - (from - run.simStartPs) / PS_PER_MS > maxLagMs) {
+        // Rebase after a long stall, such as a throttled browser tab.
+        run.wallStartMs = startedAt - maxLagMs;
+        run.simStartPs = from;
+        elapsedMs = maxLagMs;
+      }
+      limit = run.simStartPs + Math.floor(elapsedMs * PS_PER_MS);
+    }
+    let simTime: number = from;
+    try {
+      for (let step = 0; step < MAX_STEPS_PER_SLICE && simTime + target.step <= limit; step++) {
+        if (target.run !== run) return;
+        await target.runtime.step();
+        simTime += target.step;
+        if (performance.now() - startedAt >= SLICE_MS) break;
+      }
+    } catch {
+      // The SDK already reported the diagnostic. A time-range error also ends this run.
+      if (target.run === run) pause();
+      return;
+    }
+    if (target.run !== run) return;
+    setState({ status: 'running', simTime: target.runtime.getState().simTime });
+    scheduleSlice(target, run, startedAt);
+  }
+
+  function stopRun(target: Session): void {
+    clearTimeout(target.run?.timer);
+    target.run = undefined;
   }
 
   function pause(): void {
-    session?.runtime.pause();
+    if (session === undefined) return;
+    stopRun(session);
+    setState(session.runtime.getState());
   }
 
   async function reset(): Promise<void> {
     const target = requireSession('reset');
+    pause();
     await mapGuestCall(() => target.runtime.reset());
   }
 
@@ -436,6 +558,7 @@ export function startFusedSimulationGuest(
   }
 
   async function releaseSession(target: Session, strict: boolean): Promise<void> {
+    stopRun(target);
     for (const subscription of target.subscriptions.splice(0)) subscription.dispose();
     try {
       await target.runtime.dispose();

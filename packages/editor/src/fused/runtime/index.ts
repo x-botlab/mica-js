@@ -90,6 +90,7 @@ export type {
   FusedPresentationProps,
   FusedPresentationValue,
   FusedSessionStatus,
+  FusedSimulationPacing,
   FusedViewInputType,
   IFusedDisplayLayout,
   IFusedDisplayPrepareRequest,
