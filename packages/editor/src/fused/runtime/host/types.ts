@@ -6,6 +6,7 @@ import type { DeviceRegistry, FusedDocument } from '@mica-js/document/fused';
 import type { ProgramSources, ResourceResolver, RuntimeDiagnostic } from '@mica-js/sdk/fused';
 import type {
   FusedDisplayMode,
+  FusedSimulationPacing,
   IFusedDisplayLayout,
   IFusedInstancePresentation,
   IFusedInvalidateEvent,
@@ -75,6 +76,8 @@ export interface IFusedRuntimeOptions {
   readonly registry: DeviceRegistry;
   /** Fixed positive step of every advance, in picoseconds. */
   readonly step: TimePs;
+  /** Pacing of continuous run sessions. Defaults to `unlimited`. */
+  readonly simulationPacing?: FusedSimulationPacing;
   /** Explicit simulator batch-execution switch; omitted uses the board default and is kept across reset. */
   readonly batchExecution?: boolean;
   /** Presentation mode prepared on creation; defaults to `edit`. */

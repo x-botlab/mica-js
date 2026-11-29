@@ -21,11 +21,5 @@ test('CT117E-M4 LCD demo uses one locked board and the LCD HEX asset', () => {
   assert.deepEqual(board.properties.firmware, assets.ct117eFirmware);
   assert.equal(board.properties.firmware.name, 'HAL_06_LCD.hex');
   assert.deepEqual(circuit.wires, []);
-  assert.deepEqual(
-    circuit.references.map(({ target, voltage }) => [target.instance, target.pin, voltage]),
-    [
-      [board.id, 'VDD1', 3.3],
-      [board.id, 'VSS1', 0],
-    ],
-  );
+  assert.deepEqual(circuit.references, []);
 });

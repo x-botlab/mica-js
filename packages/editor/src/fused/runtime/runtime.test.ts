@@ -12,6 +12,7 @@ import type { IFusedOverlaySurface } from './display/view';
 import { createFusedRuntime } from './host/runtime';
 import type { IFusedRuntime, IFusedWorker, IFusedWorkerFactories } from './host/types';
 import type {
+  FusedSimulationPacing,
   IFusedModelClient,
   IFusedOverlayFrame,
   IFusedView2D,
@@ -504,6 +505,8 @@ async function waitFor(condition: () => boolean): Promise<void> {
 async function start(
   options: {
     readonly mode?: 'edit' | 'run';
+    readonly step?: typeof STEP;
+    readonly simulationPacing?: FusedSimulationPacing;
     readonly bench?: Workbench;
     readonly frames?: IFusedOverlayFrame[];
     readonly diagnostics?: unknown[];
@@ -515,7 +518,10 @@ async function start(
   const runtime = await createFusedRuntime({
     document,
     registry,
-    step: STEP,
+    step: options.step ?? STEP,
+    ...(options.simulationPacing === undefined
+      ? {}
+      : { simulationPacing: options.simulationPacing }),
     mode: options.mode ?? 'edit',
     workers: bench.workers,
     ...(options.batchExecution === undefined ? {} : { batchExecution: options.batchExecution }),
@@ -768,6 +774,48 @@ describe('fused runtime bridge', () => {
     await runtime.dispose();
     expect(bench.terminated).toEqual({ simulation: 1, display: 1 });
     expect(bench.views.every((entry) => entry.disposed)).toBe(true);
+  });
+
+  it('paces continuous advancement and keeps manual steps and restart exact', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const step = toTimePs(10, 'us');
+      const wall = toTimePs(40, 'ms');
+      const { runtime } = await start({ mode: 'run', simulationPacing: 'realtime', step });
+      expect(runtime.getState()).toEqual({ status: 'running', simTime: step });
+      await expect(runtime.step()).rejects.toMatchObject({ code: 'runtime/unavailable-state' });
+      const onState = vi.fn();
+      const subscription = runtime.onDidChangeState(onState);
+      cleanups.push(() => subscription.dispose());
+
+      await vi.advanceTimersByTimeAsync(3);
+      expect(runtime.getState().simTime).toBe(step);
+      await vi.advanceTimersByTimeAsync(37);
+      await runtime.pause();
+      expect(runtime.getState()).toEqual({ status: 'paused', simTime: step + wall });
+      // Each timer publishes a slice of fixed steps, so even 4,000 steps produce few RPC events.
+      expect(onState.mock.calls.length).toBeLessThan(40);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(runtime.getState()).toEqual({ status: 'paused', simTime: step + wall });
+      await runtime.step();
+      expect(runtime.getState()).toEqual({ status: 'paused', simTime: 2 * step + wall });
+      await runtime.resume();
+      expect(runtime.getState()).toEqual({ status: 'running', simTime: 3 * step + wall });
+
+      await vi.advanceTimersByTimeAsync(2);
+      await runtime.reset();
+      expect(runtime.getState()).toEqual({ status: 'running', simTime: step });
+      await vi.advanceTimersByTimeAsync(2);
+      expect(runtime.getState().simTime).toBe(step);
+      await vi.advanceTimersByTimeAsync(38);
+      await runtime.pause();
+      expect(runtime.getState()).toEqual({ status: 'paused', simTime: step + wall });
+      await runtime.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps pause a no-op outside a run session', async () => {

@@ -37,6 +37,9 @@ import type {
 /** Session status the host mirrors; `idle` means no models are mounted (edit mode). */
 export type FusedSessionStatus = 'idle' | 'paused' | 'running' | 'faulted' | 'disposed';
 
+/** Wall-clock pacing of continuous simulation in the editor worker. */
+export type FusedSimulationPacing = 'realtime' | 'unlimited';
+
 /** Presentation mode of one workbench (RFC 0025). */
 export type FusedDisplayMode = 'edit' | 'run';
 
@@ -129,6 +132,7 @@ export interface IFusedLoadRequest {
   readonly document: FusedDocument;
   /** Fixed positive step of every advance, in picoseconds. */
   readonly step: TimePs;
+  readonly simulationPacing?: FusedSimulationPacing;
   /** Explicit simulator batch-execution switch; omitted uses the board default. */
   readonly batchExecution?: boolean;
 }

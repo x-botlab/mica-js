@@ -17,20 +17,7 @@ export function createCt117eCircuit({ id, version, integrity }) {
     nodes: [],
     wires: [],
     labels: [],
-    references: [
-      {
-        id: '719f105c-c646-44e8-9a38-de5da7180aa3',
-        target: { kind: 'pin', instance, pin: 'VDD1' },
-        voltage: 3.3,
-        symbol: 'power',
-      },
-      {
-        id: '7dc18e20-2ba7-4661-a342-7b99a98d3aa8',
-        target: { kind: 'pin', instance, pin: 'VSS1' },
-        voltage: 0,
-        symbol: 'ground',
-      },
-    ],
+    references: [],
     display: { body: true, designators: false },
   };
 }
