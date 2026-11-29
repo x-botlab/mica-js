@@ -9,7 +9,7 @@ export interface TrustedHtmlPolicy {
 export interface SandboxWorkerOptions {
   /** Diagnostic name used by the frame document and error reporting. */
   name?: string;
-  /** Element that hosts the offscreen iframe. Defaults to `document.body`. */
+  /** Rendered element that hosts the transparent iframe. Defaults to `document.body`. */
   container?: HTMLElement;
   /** Handshake budget. Defaults to 10s. */
   bootTimeoutMs?: number;
