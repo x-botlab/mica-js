@@ -50,6 +50,7 @@ import type {
   IFusedPrepareRequest,
   IFusedPrepareResult,
   IFusedSessionState,
+  IFusedWarmupRequest,
 } from '../protocol';
 import { decodeSource, importCode, presentationProps } from '../values';
 import { FusedBridgeError, messageOf, toWireFailure, transferPresentationBytes } from '../wire';
@@ -88,6 +89,8 @@ const MAX_STEPS_PER_SLICE = 2_048;
 const BOOT_SLICES = 16;
 /** 低于这个步长时首步覆盖的代码太少，切片只增加开销。 */
 const BOOT_SLICE_MIN_STEP = toTimePs(1, 'ms');
+/** 预热同样切片，好让真实的准备与装载插进来并立即取消它。 */
+const WARMUP_SLICES = 8;
 
 interface ContinuousRun {
   wallStartMs: number;
@@ -157,6 +160,9 @@ export function startFusedSimulationGuest(
   let sessionToken: object | undefined;
   /** Incremented by every session transition, so late results of a replaced session are dropped. */
   let sequence = 0;
+  /** 递增即取消正在进行的预热；真实的准备与装载都会取消它。 */
+  let warmupGeneration = 0;
+  let warmupPending: Promise<void> | undefined;
   let closing = false;
   let disposal: Promise<void> | undefined;
 
@@ -165,6 +171,7 @@ export function startFusedSimulationGuest(
     {
       prepare,
       load,
+      warmup,
       step,
       resume,
       pause,
@@ -230,6 +237,7 @@ export function startFusedSimulationGuest(
 
   async function prepare(request: IFusedPrepareRequest): Promise<IFusedPrepareResult> {
     assertOpen();
+    cancelWarmup();
     const document = parseFusedDocument(request.document);
     const problems: RuntimeDiagnostic[] = [];
     const instances: IFusedInstancePresentation[] = [];
@@ -351,8 +359,78 @@ export function startFusedSimulationGuest(
     }
   }
 
+  /**
+   * 在空闲时段先把启动路径翻译好。
+   *
+   * 首个固定步的翻译是廉价的生成代码 + 昂贵的 IR 处理，且生成的代码在同一 realm 内跨
+   * JIT 注册复用；这里用一个临时会话把这段翻译做掉就释放，真实的运行随后只需重建模型。
+   * 不发出状态与模型事件：预热不属于任何会话，用户看不到它。
+   */
+  async function warmup(request: IFusedWarmupRequest): Promise<void> {
+    assertOpen();
+    // 模型已经挂载（或正在装载）时没有可预热的对象。
+    if (session !== undefined || warmupPending !== undefined) return await warmupPending;
+    const step = request.step;
+    if (!Number.isSafeInteger(step) || step <= 0) {
+      throw toWireFailure(
+        new FusedBridgeError(
+          'runtime/invalid-time',
+          `\`step\` must be a positive integer number of picoseconds, received ${String(step)}.`,
+        ),
+      );
+    }
+    const generation = ++warmupGeneration;
+    const current = (): boolean => !closing && generation === warmupGeneration;
+    const task = runWarmup(request, step, current).finally(() => {
+      if (warmupPending === task) warmupPending = undefined;
+    });
+    warmupPending = task;
+    return await task;
+  }
+
+  async function runWarmup(
+    request: IFusedWarmupRequest,
+    step: TimePs,
+    current: () => boolean,
+  ): Promise<void> {
+    let created: HeadlessRuntime | undefined;
+    try {
+      created = await createHeadlessRuntime({
+        document: parseFusedDocument(request.document),
+        registry: verifiedRegistry,
+        loadModule,
+        step,
+        ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
+        resolveResource: resources.resolveResource,
+        programs: resources.programs,
+        // 预热没有任何界面：模型事件与诊断都不外发，真正的运行会重新报告一次。
+        onModelEvent: () => {},
+      });
+      if (!current()) return;
+      const slice = Math.floor(step / WARMUP_SLICES);
+      for (let index = 1; index <= WARMUP_SLICES; index++) {
+        if (!current()) return;
+        const amount = index === WARMUP_SLICES ? step - slice * (WARMUP_SLICES - 1) : slice;
+        await created.step(timePs(amount));
+        // 回到宏任务：真实的准备与装载排在同一个消息队列里，能立刻取消这次预热。
+        if (index < WARMUP_SLICES) await yieldToHost();
+      }
+    } catch {
+      // 预热失败不是错误：用户点运行时还会完整地再走一遍，并在那时报告真实原因。
+    } finally {
+      if (created !== undefined) await created.dispose().catch(() => undefined);
+    }
+  }
+
+  /** 取消在途的预热；切片之间会立即停下，已翻译的代码留在共享缓存里。 */
+  function cancelWarmup(): void {
+    warmupGeneration += 1;
+    warmupPending = undefined;
+  }
+
   async function load(request: IFusedLoadRequest): Promise<IFusedSessionState> {
     assertOpen();
+    cancelWarmup();
     const step = request.step;
     if (!Number.isSafeInteger(step) || step <= 0) {
       throw toWireFailure(
@@ -706,6 +784,13 @@ async function mapGuestCall<T>(run: () => Promise<T>): Promise<T> {
   } catch (cause) {
     throw toWireFailure(cause);
   }
+}
+
+/** Returns to the event loop so a queued RPC request can run before the next slice. */
+function yieldToHost(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
 }
 
 /** Host resources the runtime pulls while it resolves instance properties. */

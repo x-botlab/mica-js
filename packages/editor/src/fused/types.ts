@@ -200,6 +200,12 @@ export interface IWorkbenchOptions {
   /** Defaults to `realtime`, targeting one second of simulation per elapsed wall-clock second. */
   readonly simulationPacing?: FusedSimulationPacing;
   /**
+   * Translates the boot path in the background after the editor settles in edit mode, so the first
+   * run does not pay for it. Defaults to `true`; set `false` to keep the machine idle until asked.
+   * Skipped when the browser reports a metered or save-data connection.
+   */
+  readonly warmup?: boolean;
+  /**
    * Overlay extent of one instance; defaults to its geometry bounds at one pixel per local unit.
    *
    * Physical devices express geometry in millimetres, so a board-sized package needs a higher

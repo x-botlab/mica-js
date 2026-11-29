@@ -781,6 +781,36 @@ describe('fused runtime bridge', () => {
     expect(reads).toEqual([]);
   });
 
+  it('warms the boot path in edit mode without mounting a session', async () => {
+    const { runtime, bench } = await start({ mode: 'edit' });
+    const viewsBefore = bench.views.length;
+    const states: string[] = [];
+    const subscription = runtime.onDidChangeState((state) => states.push(state.status));
+    cleanups.push(() => subscription.dispose());
+
+    await expect(runtime.warmup()).resolves.toBeUndefined();
+
+    // 预热不属于任何会话：状态与展示都不变，用户看不到它。
+    expect(runtime.getState()).toEqual({ status: 'idle', simTime: toTimePs(0, 'ps') });
+    expect(states).toEqual([]);
+    expect(bench.views).toHaveLength(viewsBefore);
+    // 预热之后真实的运行仍然可以正常准备。
+    await expect(runtime.prepareDisplay({ mode: 'run' })).resolves.toBeDefined();
+    await settleRun(runtime);
+  });
+
+  it('skips warmup while a run session is mounted and rejects after dispose', async () => {
+    const { runtime } = await start({ mode: 'run' });
+    const before = runtime.getState();
+    await expect(runtime.warmup()).resolves.toBeUndefined();
+    expect(runtime.getState()).toEqual(before);
+
+    await runtime.dispose();
+    await expect(runtime.warmup()).rejects.toMatchObject({
+      code: 'runtime/unavailable-state',
+    });
+  });
+
   it('mounts models and drives them from the editor and from the presentation', async () => {
     const { runtime, bench } = await start({ mode: 'run' });
 

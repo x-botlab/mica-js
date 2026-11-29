@@ -75,6 +75,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     getModel,
     display: displayHost.display,
     prepareDisplay,
+    warmup,
     resume,
     pause,
     step,
@@ -192,6 +193,24 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
       await mapWireFailure(() => connection.simulation.resume());
     }
     return prepared;
+  }
+
+  /**
+   * Translates the boot path in the background, for a run the user has not started yet.
+   *
+   * Only meaningful in edit mode: a mounted run session is already translated. The guest releases
+   * the throwaway session it builds, so nothing of it survives except the generated code.
+   */
+  async function warmup(): Promise<void> {
+    assertOpen();
+    if (mode !== 'edit') return;
+    await mapWireFailure(() =>
+      connection.simulation.warmup({
+        document: options.document,
+        step: options.step,
+        ...(options.batchExecution === undefined ? {} : { batchExecution: options.batchExecution }),
+      }),
+    );
   }
 
   async function resume(): Promise<void> {

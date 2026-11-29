@@ -138,6 +138,15 @@ export interface IFusedLoadRequest {
   readonly batchExecution?: boolean;
 }
 
+/** Request that prepares the boot path ahead of a run session. */
+export interface IFusedWarmupRequest {
+  readonly document: FusedDocument;
+  /** Fixed positive step of every advance, in picoseconds. */
+  readonly step: TimePs;
+  /** Explicit simulator batch-execution switch; omitted uses the board default. */
+  readonly batchExecution?: boolean;
+}
+
 /** One model event as it crosses the sandbox boundary. */
 export interface IFusedModelEventWire {
   readonly instanceId: string;
@@ -212,6 +221,12 @@ export type FusedView2DFactory = (context: IFusedView2DContext) => IFusedView2D;
 export interface IFusedSimulationService {
   prepare(request: IFusedPrepareRequest): Promise<IFusedPrepareResult>;
   load(request: IFusedLoadRequest): Promise<IFusedSessionState>;
+  /**
+   * Translates the boot path ahead of time: builds a throwaway session, advances it once and
+   * releases it, so the next real run reuses the generated code. Emits no state or model events;
+   * resolves without work when models are already mounted. A following `prepare`/`load` cancels it.
+   */
+  warmup(request: IFusedWarmupRequest): Promise<void>;
   step(): Promise<IFusedSessionState>;
   resume(): Promise<void>;
   /** Stops advancement synchronously; the RPC result acknowledges the paused state. */

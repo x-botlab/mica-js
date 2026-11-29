@@ -70,6 +70,17 @@ function errorCode(error: unknown): string {
     : 'workbench/operation-failed';
 }
 
+/** The browser asked to save data or reports a metered link: skip background CPU. */
+function meteredConnection(): boolean {
+  const connection = (
+    navigator as Navigator & {
+      connection?: { saveData?: boolean; type?: string };
+    }
+  ).connection;
+  if (connection?.saveData === true) return true;
+  return connection?.type === 'cellular';
+}
+
 function validateViewBase(template: string): void {
   const url = new URL(template.replace('${id}', 'mica-view'));
   if (
@@ -117,6 +128,8 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
   const step = options.step ?? timePs(10_000_000);
   if (!Number.isSafeInteger(step) || step <= 0)
     throw new Error('Workbench step must be a positive integer number of picoseconds');
+  /** 编辑态空闲这么久之后开始预热；太早会和首屏交互抢资源。 */
+  const WARMUP_DELAY_MS = 1_200;
   const disposables = new DisposableStore();
   const abort = new AbortController();
   const content = disposables.add(new Emitter<FusedDocument>());
@@ -201,6 +214,9 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
   let runtime: IFusedRuntime | undefined;
   let runtimeDocument: FusedDocument | undefined;
   let runtimeGeneration = 0;
+  /** 已经预热过的文档；同一份文档只预热一次。 */
+  let warmDocument: FusedDocument | undefined;
+  let warmupTimer: ReturnType<typeof setTimeout> | undefined;
   let htmlViews: IHtmlViewHost | undefined;
   const transientLayouts = new Map<string, InstanceViewLayout | undefined>();
   let transition = Promise.resolve();
@@ -333,6 +349,8 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     overlays.clear();
   }
   async function releaseRuntime(): Promise<void> {
+    clearTimeout(warmupTimer);
+    warmupTimer = undefined;
     htmlViews?.closeAll();
     runtimeGeneration++;
     simulation.detach();
@@ -341,6 +359,29 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     runtime = undefined;
     clearOverlays();
     await previous?.dispose();
+  }
+  /**
+   * 在编辑态空闲时预热启动路径。
+   *
+   * 首个固定步的翻译占了首次运行的大部分时间，而它只依赖文档、固件与器件包；用户还没点
+   * 运行时先做掉，点下去就只剩重建模型。延迟一段时间再开始，避免和首屏交互抢资源。
+   */
+  function scheduleWarmup(): void {
+    const target = runtime;
+    const document = runtimeDocument;
+    if (target === undefined || document === undefined) return;
+    if (mode !== 'edit' || busy || disposed || warmDocument === document) return;
+    if (options.warmup === false || meteredConnection()) return;
+    clearTimeout(warmupTimer);
+    warmupTimer = setTimeout(() => {
+      warmupTimer = undefined;
+      if (disposed || busy || mode !== 'edit' || runtime !== target) return;
+      warmDocument = document;
+      void target.warmup().catch(() => {
+        // 预热失败不算错误：真正的运行会重新走一遍并报告原因。
+        if (warmDocument === document) warmDocument = undefined;
+      });
+    }, WARMUP_DELAY_MS);
   }
   async function loadImages(): Promise<void> {
     for (const [id, device] of documentSession.getDevices().getLoadedDevices()) {
@@ -454,6 +495,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
             runtime = await createRuntime('edit');
             presentationSignature = signature;
           }
+          scheduleWarmup();
         }
         update();
       })
@@ -489,6 +531,8 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
         await presentation;
         if (next === 'run') {
           // 运行前要锁住内容编辑；它和运行时的准备互不依赖。
+          clearTimeout(warmupTimer);
+          warmupTimer = undefined;
           await documentSession.setRunning(true);
           const document = documentSession.getDocument();
           // 文档没变就复用已装载的运行时：沙箱线程、已校验的器件包和已翻译的程序都留在原地。
