@@ -235,7 +235,8 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
   const mount = globalThis.document.createElement('div');
   mount.style.cssText = 'width:100%;height:100%;min-height:0;min-width:0;';
   const environment = globalThis.document.createElement('div');
-  environment.hidden = true;
+  // The worker bootstrap frames need a rendered ancestor. Keep it out of the layout flow.
+  environment.style.position = 'fixed';
   const root = createRoot(mount);
   let registry: ContributionRegistry;
   let state = computeState();

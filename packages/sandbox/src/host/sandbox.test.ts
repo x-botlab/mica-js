@@ -145,12 +145,24 @@ async function start(options: SandboxWorkerOptions = {}): Promise<SandboxWorker>
 }
 
 describe('SandboxWorker', () => {
-  it('creates an offscreen iframe for the bootstrap', async () => {
+  it('places the transparent bootstrap in the viewport', async () => {
     const sandbox = await boot();
 
     const frame = harness.frame();
     expect(frame.attributes['sandbox']).toBe('allow-scripts');
-    expect(frame.style.cssText).toContain('position:fixed');
+    expect(frame.attributes['aria-hidden']).toBe('true');
+    expect(frame.tabIndex).toBe(-1);
+    expect(frame.style.cssText.split(';')).toEqual(
+      expect.arrayContaining([
+        'position:fixed',
+        'left:0',
+        'top:0',
+        'width:1px',
+        'height:1px',
+        'opacity:0',
+        'pointer-events:none',
+      ]),
+    );
     expect(frame.srcdoc).toContain('mica:frame-ready');
     expect(sandbox.state).toBe('ready');
     await sandbox.terminate();

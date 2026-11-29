@@ -22,7 +22,7 @@ import { buildFrameDocument } from './frame-document';
 import { assignSrcdoc, detectNonce } from './trusted-types';
 
 /**
- * Runs one self-contained worker script — normally a bundler output — inside an offscreen iframe,
+ * Runs one self-contained worker script — normally a bundler output — inside a transparent iframe,
  * so the guest has an opaque origin and no DOM, storage or network access.
  *
  * The iframe only bootstraps the worker: it creates it from the caller's code and forwards
@@ -120,10 +120,12 @@ export class SandboxWorker implements SandboxWorkerApi {
 
     const frame = document.createElement('iframe');
     frame.setAttribute('sandbox', 'allow-scripts');
+    frame.setAttribute('aria-hidden', 'true');
     frame.tabIndex = -1;
     frame.title = `Mica sandbox: ${options.name}`;
+    // Keep the bootstrap in the viewport so Chromium can prioritize its renderer in a visible tab.
     frame.style.cssText =
-      'position:fixed;left:-10000px;top:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
+      'position:fixed;left:0;top:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
     this.#iframe = frame;
     if (options.frameUrl !== undefined) frame.src = options.frameUrl;
     else assignSrcdoc(frame, this.#frameDocument ?? '', options.trustedTypesPolicy);
