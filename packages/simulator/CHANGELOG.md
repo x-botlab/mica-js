@@ -1,5 +1,12 @@
 # @mica-js/simulator
 
+## 2.16.1
+
+### Patch Changes
+
+- Updated dependencies [8c43c74]
+  - @mica-js/sandbox@0.5.2
+
 ## 2.16.0
 
 ### Minor Changes
