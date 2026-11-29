@@ -1,5 +1,12 @@
 # @mica-js/widget
 
+## 0.5.1
+
+### Patch Changes
+
+- Updated dependencies [8c43c74]
+  - @mica-js/sandbox@0.5.2
+
 ## 0.5.0
 
 ### Minor Changes

@@ -1,5 +1,12 @@
 # @mica-js/scene-3d
 
+## 0.2.2
+
+### Patch Changes
+
+- Updated dependencies [8c43c74]
+  - @mica-js/sandbox@0.5.2
+
 ## 0.2.1
 
 ### Patch Changes

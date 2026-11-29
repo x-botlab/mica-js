@@ -1,5 +1,16 @@
 # @mica-js/editor
 
+## 0.11.1
+
+### Patch Changes
+
+- 8c43c74: 让透明的 SandboxWorker 启动 iframe 参与工作台前台页面渲染，避免 Chromium 将承载仿真和显示 Worker 的进程降到后台，缩短 CT117E-M4 的冷启动耗时。
+- Updated dependencies [8c43c74]
+  - @mica-js/sandbox@0.5.2
+  - @mica-js/simulator@2.16.1
+  - @mica-js/widget@0.5.1
+  - @mica-js/sdk@0.13.1
+
 ## 0.11.0
 
 ### Minor Changes
