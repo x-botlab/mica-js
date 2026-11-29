@@ -79,8 +79,14 @@ export interface HeadlessRuntime {
   readonly onDidReportDiagnostic: Event<RuntimeDiagnostic>;
   /** Host client of one modeled instance; the same instance id keeps one client per session. */
   getModel(instanceId: string): RuntimeModelClient;
-  /** Advances exactly one fixed step; only valid while paused. */
-  step(): Promise<void>;
+  /**
+   * Advances one fixed step; only valid while paused.
+   *
+   * `by` advances a fraction of the configured step instead of all of it, so a host can spread the
+   * first step — which translates the whole boot path — across several turns of the event loop.
+   * Repeated fractions must add up to exactly one step for the time base to stay on the grid.
+   */
+  step(by?: TimePs): Promise<void>;
   /** Starts continuous fixed-step advancement and resolves after the first step. */
   resume(): Promise<void>;
   /** Stops advancement synchronously, keeping models, listeners and view state. */
@@ -241,7 +247,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     return binding.client((name, params) => this.#invokeFromClient(binding, name, params));
   }
 
-  async step(): Promise<void> {
+  async step(by?: TimePs): Promise<void> {
     this.#assertAdvanceAllowed('step');
     if (this.#status === 'running') {
       throw new FusedRuntimeError(
@@ -249,7 +255,14 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         'step requires the paused state; pause the runtime first.',
       );
     }
-    await this.#schedule(() => this.#advance());
+    const amount = by === undefined ? this.#step : timePs(by);
+    if (amount <= 0 || amount > this.#step) {
+      throw new FusedRuntimeError(
+        'runtime/invalid-time',
+        `step(by) must advance between 1 and ${this.#step} ps, received ${amount}.`,
+      );
+    }
+    await this.#schedule(() => this.#advance(amount));
   }
 
   async resume(): Promise<void> {
@@ -373,17 +386,17 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     }
   }
 
-  #advance(): void {
+  #advance(amount: number = this.#step): void {
     const session = this.#session;
     if (session === undefined) {
       throw new FusedRuntimeError('runtime/unavailable-state', 'No session is prepared.');
     }
     const from = session.board.time;
-    const target = from + this.#step;
+    const target = from + amount;
     if (target > MAX_TIME_PS) {
       const error = new FusedRuntimeError(
         'runtime/invalid-time',
-        `Advancing ${this.#step} ps from ${from} ps exceeds the supported simulation time range.`,
+        `Advancing ${amount} ps from ${from} ps exceeds the supported simulation time range.`,
       );
       this.#report(diagnostic(error.code, error.message));
       if (this.#status === 'running') {

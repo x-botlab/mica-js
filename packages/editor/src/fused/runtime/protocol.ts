@@ -35,7 +35,8 @@ import type {
 } from '@mica-js/sdk/fused';
 
 /** Session status the host mirrors; `idle` means no models are mounted (edit mode). */
-export type FusedSessionStatus = 'idle' | 'paused' | 'running' | 'faulted' | 'disposed';
+export type FusedSessionStatus =
+  'idle' | 'starting' | 'paused' | 'running' | 'faulted' | 'disposed';
 
 /** Wall-clock pacing of continuous simulation in the editor worker. */
 export type FusedSimulationPacing = 'realtime' | 'unlimited';

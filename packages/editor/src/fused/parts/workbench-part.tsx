@@ -358,6 +358,11 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
             正在准备…
           </div>
         )}
+        {!state.busy && state.mode === 'run' && state.simulationStatus === 'starting' && (
+          <div className="mica-wb-status" role="status">
+            仿真启动中…
+          </div>
+        )}
         {!state.busy && state.mode === 'edit' && state.readOnly && (
           <div className="mica-wb-status" role="status">
             只读

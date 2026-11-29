@@ -80,11 +80,20 @@ const PS_PER_MS = toTimePs(1, 'ms');
 const SLICE_MS = 4;
 const MAX_CATCH_UP_MS = 50;
 const MAX_STEPS_PER_SLICE = 2_048;
+/**
+ * 首个固定步要把整段启动路径翻译成 JS，可能要数秒。长步长的首步被切成这么多份，
+ * 每份之间回到事件循环：宿主可以在启动期间停止，界面也能报告进度。
+ */
+const BOOT_SLICES = 16;
+/** 低于这个步长时首步覆盖的代码太少，切片只增加开销。 */
+const BOOT_SLICE_MIN_STEP = toTimePs(1, 'ms');
 
 interface ContinuousRun {
   wallStartMs: number;
   simStartPs: TimePs;
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** Resolves the boot yield in flight, so a stop during boot does not wait for the timer. */
+  waiting: (() => void) | undefined;
 }
 
 interface Session {
@@ -430,15 +439,34 @@ export function startFusedSimulationGuest(
       wallStartMs: performance.now(),
       simStartPs: current.simTime,
       timer: undefined,
+      waiting: undefined,
     };
     target.run = run;
-    setState({ status: 'running', simTime: current.simTime });
-    try {
-      // Mount and resume acknowledge the first step, including any model error it raises.
-      await mapGuestCall(() => target.runtime.step());
-    } catch (cause) {
-      if (target.run === run) pause();
-      throw cause;
+    // 首步覆盖整段启动代码的翻译，可能要几秒。这里只 ACK「已开始推进」：
+    // 宿主据此结束准备界面，运行状态在首步落地后转为 running。
+    setState({ status: 'starting', simTime: current.simTime });
+    run.timer = setTimeout(() => {
+      run.timer = undefined;
+      void bootRun(target, run);
+    }, 0);
+  }
+
+  /** 把首个固定步拆开执行，让启动期间的停止请求能在切片之间生效。 */
+  async function bootRun(target: Session, run: ContinuousRun): Promise<void> {
+    const slices = target.step >= BOOT_SLICE_MIN_STEP ? BOOT_SLICES : 1;
+    const slice = Math.floor(target.step / slices);
+    for (let index = 1; index <= slices; index++) {
+      if (target.run !== run) return;
+      const amount = index === slices ? target.step - slice * (slices - 1) : slice;
+      try {
+        await target.runtime.step(timePs(amount));
+      } catch {
+        // The SDK already reported the diagnostic. A faulted or over-range step ends this run.
+        if (target.run === run) pause();
+        return;
+      }
+      if (target.run !== run) return;
+      if (index < slices) await yieldToSlice(run);
     }
     if (target.run !== run) return;
     // Start pacing after the first step so cold initialization does not build up lag.
@@ -446,6 +474,18 @@ export function startFusedSimulationGuest(
     run.simStartPs = target.runtime.getState().simTime;
     setState({ status: 'running', simTime: run.simStartPs });
     scheduleSlice(target, run, run.wallStartMs);
+  }
+
+  /** Returns to the event loop; `stopRun` resolves the same promise so a stop is immediate. */
+  function yieldToSlice(run: ContinuousRun): Promise<void> {
+    return new Promise<void>((resolve) => {
+      run.waiting = resolve;
+      run.timer = setTimeout(() => {
+        run.timer = undefined;
+        run.waiting = undefined;
+        resolve();
+      }, 0);
+    });
   }
 
   function scheduleSlice(target: Session, run: ContinuousRun, lastStartedAt: number): void {
@@ -497,8 +537,14 @@ export function startFusedSimulationGuest(
   }
 
   function stopRun(target: Session): void {
-    clearTimeout(target.run?.timer);
+    const run = target.run;
     target.run = undefined;
+    if (run === undefined) return;
+    clearTimeout(run.timer);
+    run.timer = undefined;
+    const waiting = run.waiting;
+    run.waiting = undefined;
+    waiting?.();
   }
 
   function pause(): void {

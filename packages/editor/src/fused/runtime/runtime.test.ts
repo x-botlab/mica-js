@@ -89,6 +89,7 @@ describe('instance audio integration', () => {
           : {}),
       });
       cleanups.push(() => runtime.dispose());
+      await waitFor(() => runtime.getState().status === 'running');
       expect(runtime.getState().status).toBe('running');
       const api = host.views[0]!.context.audio;
       expect(api.state).toBe('unavailable');
@@ -126,6 +127,7 @@ describe('instance audio integration', () => {
       },
     });
     cleanups.push(() => runtime.dispose());
+    await waitFor(() => runtime.getState().status === 'running');
     const a = host.views[0]!.context.audio;
     const b = host.views[1]!.context.audio;
     const tone = a.tone({ frequency: 480, type: 'square' });
@@ -149,9 +151,11 @@ describe('instance audio integration', () => {
     expect(worklet.render().left.every((sample) => sample === 0)).toBe(true);
     expect(stream.bufferedFrames).toBe(before);
     await runtime.resume();
+    await settleRun(runtime);
     await flush();
     expect(worklet.render().left.some((sample) => sample !== 0)).toBe(true);
     await runtime.reset();
+    await settleRun(runtime);
     await expect(tone.ended).resolves.toEqual({ reason: 'disposed' });
     await expect(stream.ended).resolves.toEqual({ reason: 'disposed' });
     await flush();
@@ -180,6 +184,7 @@ describe('instance audio integration', () => {
       },
     });
     cleanups.push(() => runtime.dispose());
+    await waitFor(() => runtime.getState().status === 'running');
     const api = host.views[0]!.context.audio;
     expect(api.state).toBe('suspended');
     const states: string[] = [];
@@ -502,6 +507,22 @@ async function waitFor(condition: () => boolean): Promise<void> {
   }
 }
 
+/**
+ * Waits for a run session to settle on `running`.
+ *
+ * Entering run mode acknowledges `starting` as soon as advancement is scheduled; the first step —
+ * which translates the whole boot path — lands afterwards.
+ */
+async function settleRun(runtime: IFusedRuntime): Promise<void> {
+  if (vi.isFakeTimers()) {
+    // Under fake timers the boot timer only fires when the test advances them.
+    await vi.advanceTimersByTimeAsync(0);
+  } else {
+    await waitFor(() => runtime.getState().status !== 'starting');
+  }
+  expect(runtime.getState().status).toBe('running');
+}
+
 async function start(
   options: {
     readonly mode?: 'edit' | 'run';
@@ -511,6 +532,8 @@ async function start(
     readonly frames?: IFusedOverlayFrame[];
     readonly diagnostics?: unknown[];
     readonly batchExecution?: boolean;
+    /** Waits for the run session to settle on `running`; tests asserting the boot phase pass false. */
+    readonly settle?: boolean;
   } = {},
 ): Promise<{ runtime: IFusedRuntime; bench: Workbench }> {
   const bench = options.bench ?? workbench();
@@ -529,6 +552,8 @@ async function start(
     onDiagnostic: (entry) => options.diagnostics?.push(entry),
   });
   cleanups.push(() => runtime.dispose());
+  // A run session acknowledges `starting` before the boot step lands; tests assert the settled state.
+  if ((options.mode ?? 'edit') === 'run' && options.settle !== false) await settleRun(runtime);
   return { runtime, bench };
 }
 
@@ -638,7 +663,7 @@ describe('fused runtime bridge', () => {
     const { runtime } = await start({ mode: 'run', batchExecution: true });
     expect(runtime.getState().status).toBe('running');
     await runtime.reset();
-    expect(runtime.getState().status).toBe('running');
+    await settleRun(runtime);
   });
 
   it('rejects an invalid batch-execution switch before mounting models', async () => {
@@ -703,6 +728,23 @@ describe('fused runtime bridge', () => {
     expect(instance.view).toBe('view.js');
     expect(bench.views[0]!.context.geometry.bounds.width).toBe(8);
   });
+  it('acknowledges the run before the boot step lands and lets a stop cancel it', async () => {
+    const bench = workbench();
+    const runtime = (await start({ mode: 'run', bench, settle: false })).runtime;
+
+    // The host is told advancement is scheduled while the boot step is still pending.
+    expect(runtime.getState().status).toBe('starting');
+    await runtime.pause();
+    const paused = runtime.getState();
+    expect(paused.status).toBe('paused');
+    // The boot step is sliced, so it may have covered part of the step but never all of it.
+    expect(paused.simTime).toBeLessThan(STEP);
+
+    // The cancelled boot must not advance behind the pause.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(runtime.getState()).toEqual(paused);
+  });
+
   it('mounts models and drives them from the editor and from the presentation', async () => {
     const { runtime, bench } = await start({ mode: 'run' });
 
@@ -765,7 +807,7 @@ describe('fused runtime bridge', () => {
     expect(runtime.getState()).toEqual({ status: 'paused', simTime: pausedAt + STEP });
 
     await runtime.resume();
-    expect(runtime.getState().status).toBe('running');
+    await settleRun(runtime);
     await waitFor(() => runtime.getState().simTime > pausedAt + STEP);
     expect(bench.views).toHaveLength(views);
     expect(bench.views[0]!.disposed).toBe(false);
@@ -801,10 +843,12 @@ describe('fused runtime bridge', () => {
       await runtime.step();
       expect(runtime.getState()).toEqual({ status: 'paused', simTime: 2 * step + wall });
       await runtime.resume();
+      await settleRun(runtime);
       expect(runtime.getState()).toEqual({ status: 'running', simTime: 3 * step + wall });
 
       await vi.advanceTimersByTimeAsync(2);
       await runtime.reset();
+      await vi.advanceTimersByTimeAsync(0);
       expect(runtime.getState()).toEqual({ status: 'running', simTime: step });
       await vi.advanceTimersByTimeAsync(2);
       expect(runtime.getState().simTime).toBe(step);
@@ -917,6 +961,7 @@ describe('fused runtime bridge', () => {
         workers: bench.workers,
       });
       cleanups.push(() => runtime.dispose());
+      await waitFor(() => runtime.getState().status === 'running');
 
       expect(runtime.display.instances).toHaveLength(1);
       expect(runtime.getState().status).toBe('running');
@@ -962,7 +1007,7 @@ describe('fused runtime bridge', () => {
     expect(bench.views).toHaveLength(2);
     expect(bench.views[1]!.context.model).toBeDefined();
     expect(await runtime.getModel(INSTANCE_ID).methods['getOn']!(null)).toBe(false);
-    expect(runtime.getState().status).toBe('running');
+    await settleRun(runtime);
   });
   it('contains a broken presentation as a diagnostic', async () => {
     const diagnostics: Array<{ code: string; instanceId?: string }> = [];

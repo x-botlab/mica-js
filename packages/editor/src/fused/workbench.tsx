@@ -486,8 +486,8 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       try {
         await presentation;
         if (next === 'run') {
-          await documentSession.setRunning(true);
-          await releaseRuntime();
+          // 编辑态的运行时释放与编辑锁定互不依赖，合并等待。
+          await Promise.all([documentSession.setRunning(true), releaseRuntime()]);
           runtime = await createRuntime('run');
           if (runtime === undefined) throw new Error('Run mode requires a mounted runtime');
           simulation.attach(runtime);
