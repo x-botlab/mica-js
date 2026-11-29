@@ -18,6 +18,7 @@ import { parseFusedDocument, parseGeometry2D, parseStrictJson } from '@mica-js/d
 import type {
   DeviceLock,
   DevicePropertyDescriptor,
+  DeviceRegistry,
   FusedDocument,
   FusedInstance,
   PackageFiles,
@@ -49,10 +50,11 @@ import type {
   IFusedPrepareRequest,
   IFusedPrepareResult,
   IFusedSessionState,
+  IFusedWarmupRequest,
 } from '../protocol';
 import { decodeSource, importCode, presentationProps } from '../values';
 import { FusedBridgeError, messageOf, toWireFailure, transferPresentationBytes } from '../wire';
-import { createHostPackageGateway } from '../packages';
+import { createHostPackageGateway, packageLockKey } from '../packages';
 import { startSimulationModelChannel } from './model-channel';
 import type { IFusedSimulationModelChannel } from './model-channel';
 
@@ -80,11 +82,22 @@ const PS_PER_MS = toTimePs(1, 'ms');
 const SLICE_MS = 4;
 const MAX_CATCH_UP_MS = 50;
 const MAX_STEPS_PER_SLICE = 2_048;
+/**
+ * 首个固定步要把整段启动路径翻译成 JS，可能要数秒。长步长的首步被切成这么多份，
+ * 每份之间回到事件循环：宿主可以在启动期间停止，界面也能报告进度。
+ */
+const BOOT_SLICES = 16;
+/** 低于这个步长时首步覆盖的代码太少，切片只增加开销。 */
+const BOOT_SLICE_MIN_STEP = toTimePs(1, 'ms');
+/** 预热同样切片，好让真实的准备与装载插进来并立即取消它。 */
+const WARMUP_SLICES = 8;
 
 interface ContinuousRun {
   wallStartMs: number;
   simStartPs: TimePs;
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** Resolves the boot yield in flight, so a stop during boot does not wait for the timer. */
+  waiting: (() => void) | undefined;
 }
 
 interface Session {
@@ -103,6 +116,32 @@ export function startFusedSimulationGuest(
   const endpoint = (options.createEndpoint ?? createRpc)(port);
   const importModule = options.importModule ?? importCode;
   const packages = createHostPackageGateway(endpoint);
+  /** 已校验的器件包与已求值的模块都按发布身份缓存：同一 realm 里的下一次 load 直接复用。 */
+  const openedPackages = new Map<string, Promise<VerifiedPackage>>();
+  const openedModules = new Map<string, Promise<unknown>>();
+
+  /**
+   * 校验并缓存一个发布。
+   *
+   * 校验结论只取决于宿主交来的字节，而宿主按发布身份缓存字节，所以同一 lock 在
+   * 一个 realm 里只需要校验一次。
+   */
+  function openVerifiedPackage(lock: DeviceLock): Promise<VerifiedPackage> {
+    const key = packageLockKey(lock);
+    const cached = openedPackages.get(key);
+    if (cached !== undefined) return cached;
+    const pending = openDevicePackage(packages, lock);
+    openedPackages.set(key, pending);
+    void pending.catch(() => {
+      if (openedPackages.get(key) === pending) openedPackages.delete(key);
+    });
+    return pending;
+  }
+
+  /** 校验接口原样交给运行时，避免它把同一份发布再校验一遍。 */
+  const verifiedRegistry: DeviceRegistry = {
+    open: (lock) => openVerifiedPackage(lock).then((entry) => entry.source),
+  };
   const resources = createResourceGateway(endpoint);
   const diagnostics = new Emitter<RuntimeDiagnostic>();
   const states = new Emitter<IFusedSessionState>();
@@ -121,6 +160,9 @@ export function startFusedSimulationGuest(
   let sessionToken: object | undefined;
   /** Incremented by every session transition, so late results of a replaced session are dropped. */
   let sequence = 0;
+  /** 递增即取消正在进行的预热；真实的准备与装载都会取消它。 */
+  let warmupGeneration = 0;
+  let warmupPending: Promise<void> | undefined;
   let closing = false;
   let disposal: Promise<void> | undefined;
 
@@ -129,6 +171,7 @@ export function startFusedSimulationGuest(
     {
       prepare,
       load,
+      warmup,
       step,
       resume,
       pause,
@@ -194,6 +237,7 @@ export function startFusedSimulationGuest(
 
   async function prepare(request: IFusedPrepareRequest): Promise<IFusedPrepareResult> {
     assertOpen();
+    cancelWarmup();
     const document = parseFusedDocument(request.document);
     const problems: RuntimeDiagnostic[] = [];
     const instances: IFusedInstancePresentation[] = [];
@@ -245,7 +289,7 @@ export function startFusedSimulationGuest(
       version: dependency.version,
       integrity: dependency.integrity,
     };
-    const verified = await openDevicePackage(packages, lock);
+    const verified = await openVerifiedPackage(lock);
     const view = verified.manifest.view2d;
     if (view === undefined) {
       report({
@@ -315,8 +359,78 @@ export function startFusedSimulationGuest(
     }
   }
 
+  /**
+   * 在空闲时段先把启动路径翻译好。
+   *
+   * 首个固定步的翻译是廉价的生成代码 + 昂贵的 IR 处理，且生成的代码在同一 realm 内跨
+   * JIT 注册复用；这里用一个临时会话把这段翻译做掉就释放，真实的运行随后只需重建模型。
+   * 不发出状态与模型事件：预热不属于任何会话，用户看不到它。
+   */
+  async function warmup(request: IFusedWarmupRequest): Promise<void> {
+    assertOpen();
+    // 模型已经挂载（或正在装载）时没有可预热的对象。
+    if (session !== undefined || warmupPending !== undefined) return await warmupPending;
+    const step = request.step;
+    if (!Number.isSafeInteger(step) || step <= 0) {
+      throw toWireFailure(
+        new FusedBridgeError(
+          'runtime/invalid-time',
+          `\`step\` must be a positive integer number of picoseconds, received ${String(step)}.`,
+        ),
+      );
+    }
+    const generation = ++warmupGeneration;
+    const current = (): boolean => !closing && generation === warmupGeneration;
+    const task = runWarmup(request, step, current).finally(() => {
+      if (warmupPending === task) warmupPending = undefined;
+    });
+    warmupPending = task;
+    return await task;
+  }
+
+  async function runWarmup(
+    request: IFusedWarmupRequest,
+    step: TimePs,
+    current: () => boolean,
+  ): Promise<void> {
+    let created: HeadlessRuntime | undefined;
+    try {
+      created = await createHeadlessRuntime({
+        document: parseFusedDocument(request.document),
+        registry: verifiedRegistry,
+        loadModule,
+        step,
+        ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
+        resolveResource: resources.resolveResource,
+        programs: resources.programs,
+        // 预热没有任何界面：模型事件与诊断都不外发，真正的运行会重新报告一次。
+        onModelEvent: () => {},
+      });
+      if (!current()) return;
+      const slice = Math.floor(step / WARMUP_SLICES);
+      for (let index = 1; index <= WARMUP_SLICES; index++) {
+        if (!current()) return;
+        const amount = index === WARMUP_SLICES ? step - slice * (WARMUP_SLICES - 1) : slice;
+        await created.step(timePs(amount));
+        // 回到宏任务：真实的准备与装载排在同一个消息队列里，能立刻取消这次预热。
+        if (index < WARMUP_SLICES) await yieldToHost();
+      }
+    } catch {
+      // 预热失败不是错误：用户点运行时还会完整地再走一遍，并在那时报告真实原因。
+    } finally {
+      if (created !== undefined) await created.dispose().catch(() => undefined);
+    }
+  }
+
+  /** 取消在途的预热；切片之间会立即停下，已翻译的代码留在共享缓存里。 */
+  function cancelWarmup(): void {
+    warmupGeneration += 1;
+    warmupPending = undefined;
+  }
+
   async function load(request: IFusedLoadRequest): Promise<IFusedSessionState> {
     assertOpen();
+    cancelWarmup();
     const step = request.step;
     if (!Number.isSafeInteger(step) || step <= 0) {
       throw toWireFailure(
@@ -342,7 +456,7 @@ export function startFusedSimulationGuest(
     try {
       created = await createHeadlessRuntime({
         document,
-        registry: packages,
+        registry: verifiedRegistry,
         loadModule,
         step,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
@@ -430,15 +544,34 @@ export function startFusedSimulationGuest(
       wallStartMs: performance.now(),
       simStartPs: current.simTime,
       timer: undefined,
+      waiting: undefined,
     };
     target.run = run;
-    setState({ status: 'running', simTime: current.simTime });
-    try {
-      // Mount and resume acknowledge the first step, including any model error it raises.
-      await mapGuestCall(() => target.runtime.step());
-    } catch (cause) {
-      if (target.run === run) pause();
-      throw cause;
+    // 首步覆盖整段启动代码的翻译，可能要几秒。这里只 ACK「已开始推进」：
+    // 宿主据此结束准备界面，运行状态在首步落地后转为 running。
+    setState({ status: 'starting', simTime: current.simTime });
+    run.timer = setTimeout(() => {
+      run.timer = undefined;
+      void bootRun(target, run);
+    }, 0);
+  }
+
+  /** 把首个固定步拆开执行，让启动期间的停止请求能在切片之间生效。 */
+  async function bootRun(target: Session, run: ContinuousRun): Promise<void> {
+    const slices = target.step >= BOOT_SLICE_MIN_STEP ? BOOT_SLICES : 1;
+    const slice = Math.floor(target.step / slices);
+    for (let index = 1; index <= slices; index++) {
+      if (target.run !== run) return;
+      const amount = index === slices ? target.step - slice * (slices - 1) : slice;
+      try {
+        await target.runtime.step(timePs(amount));
+      } catch {
+        // The SDK already reported the diagnostic. A faulted or over-range step ends this run.
+        if (target.run === run) pause();
+        return;
+      }
+      if (target.run !== run) return;
+      if (index < slices) await yieldToSlice(run);
     }
     if (target.run !== run) return;
     // Start pacing after the first step so cold initialization does not build up lag.
@@ -446,6 +579,18 @@ export function startFusedSimulationGuest(
     run.simStartPs = target.runtime.getState().simTime;
     setState({ status: 'running', simTime: run.simStartPs });
     scheduleSlice(target, run, run.wallStartMs);
+  }
+
+  /** Returns to the event loop; `stopRun` resolves the same promise so a stop is immediate. */
+  function yieldToSlice(run: ContinuousRun): Promise<void> {
+    return new Promise<void>((resolve) => {
+      run.waiting = resolve;
+      run.timer = setTimeout(() => {
+        run.timer = undefined;
+        run.waiting = undefined;
+        resolve();
+      }, 0);
+    });
   }
 
   function scheduleSlice(target: Session, run: ContinuousRun, lastStartedAt: number): void {
@@ -497,8 +642,14 @@ export function startFusedSimulationGuest(
   }
 
   function stopRun(target: Session): void {
-    clearTimeout(target.run?.timer);
+    const run = target.run;
     target.run = undefined;
+    if (run === undefined) return;
+    clearTimeout(run.timer);
+    run.timer = undefined;
+    const waiting = run.waiting;
+    run.waiting = undefined;
+    waiting?.();
   }
 
   function pause(): void {
@@ -581,8 +732,22 @@ export function startFusedSimulationGuest(
     events.fire(wire);
   }
 
+  /**
+   * 求值一个器件包模块，并按发布身份缓存结果。
+   *
+   * 每个模块都是一次 blob + `import()`，V8 要重新解析整份源码；同一 realm 里重复求值
+   * 同一个发布没有意义，模块命名空间按 URL 缓存本来就是 ESM 的常规行为。
+   */
   async function loadModule(files: PackageFiles, path: string) {
-    return importModule(decodeSource(await files.read(path)));
+    const key = `${packageLockKey(files.lock)}\u0000${path}`;
+    const cached = openedModules.get(key);
+    if (cached !== undefined) return await cached;
+    const pending = files.read(path).then((bytes) => importModule(decodeSource(bytes)));
+    openedModules.set(key, pending);
+    void pending.catch(() => {
+      if (openedModules.get(key) === pending) openedModules.delete(key);
+    });
+    return await pending;
   }
 
   function dispose(): Promise<void> {
@@ -619,6 +784,13 @@ async function mapGuestCall<T>(run: () => Promise<T>): Promise<T> {
   } catch (cause) {
     throw toWireFailure(cause);
   }
+}
+
+/** Returns to the event loop so a queued RPC request can run before the next slice. */
+function yieldToHost(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
 }
 
 /** Host resources the runtime pulls while it resolves instance properties. */

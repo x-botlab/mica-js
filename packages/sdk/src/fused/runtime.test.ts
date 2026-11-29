@@ -692,6 +692,18 @@ describe('headless fused runtime', () => {
       expect(await led.methods['getBrightness']!(null)).toBe(0);
       expect(runtime.getState()).toEqual({ status: 'paused', simTime: toTimePs(2, 'ms') });
 
+      // A host may spread one step across several turns of the event loop; the sum stays exact.
+      await runtime.step(toTimePs(500, 'us'));
+      expect(runtime.getState().simTime).toBe(toTimePs(2_500, 'us'));
+      await runtime.step(toTimePs(500, 'us'));
+      expect(runtime.getState().simTime).toBe(toTimePs(3, 'ms'));
+      await expect(runtime.step(toTimePs(0, 'ps'))).rejects.toMatchObject({
+        code: 'runtime/invalid-time',
+      });
+      await expect(runtime.step(toTimePs(2, 'ms'))).rejects.toMatchObject({
+        code: 'runtime/invalid-time',
+      });
+
       const states: RuntimeState[] = [];
       runtime.onDidChangeState((state) => states.push(state));
       await runtime.resume();

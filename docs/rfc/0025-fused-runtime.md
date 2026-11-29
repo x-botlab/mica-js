@@ -25,7 +25,7 @@
 - 声明模型的器件实例拥有唯一权威模型；当前运行配置选择 `2d` 或 `headless`，模型存活期间保持该选择。
 - 2D 场景展示和附加 HTML 视图可同时关联本实例；模型不感知客户端身份或数量。
 - 编辑态只挂载展示，不执行模型或接受模型方法；进入运行创建新模型与展示，初始为暂停。
-- 运行态有 `running`、`paused`、`faulted` 状态；销毁后为 `disposed`，`faulted` 需要修复并复位。
+- 运行态有 `starting`、`running`、`paused`、`faulted` 状态；销毁后为 `disposed`，`faulted` 需要修复并复位。`starting` 表示推进已排定、首个固定步尚未落地：宿主此时可以结束准备界面并允许停止。
 - 模型决定虚拟状态和事件；展示决定可视内容；宿主决定文档、输入路由、合成和推进时机。
 - 3D 扩展沿用 mm、右手系、`y` 向上和正面朝 `+z` 的约定；本组只预留包入口和通用 HTML 合同，3D 文档与绘制 API 后续独立设计。
 
@@ -39,6 +39,8 @@
 - 元件侧栏按实例恢复 `viewLayout`，属性 View 置顶、浮动视图使用属性标题栏 Codicons 按钮；选择与视图切换规则见 [RFC 0023](./0023-device-html-ui.md)。
 - 视图布局由编辑器命令写回文档，运行与暂停期间同样允许；布局修改及其撤销只更新容器，不重建模型。
 - 编辑属性后重建相关展示；位置、旋转和显示配置只改变合成，模型重建仅发生在明确的运行生命周期边界。
+- 停止运行只释放模型与运行态视图；文档未变时编辑器保留隔离环境、已校验的器件包、已求值的器件模块和已生成的翻译产物，下一次运行直接复用。文档变更或复用失败时才回收整个运行时。
+- 编辑态稳定后编辑器可预热启动路径：用临时会话完成首个固定步的翻译再释放，不发出状态与模型事件；点运行时立即取消未完成的预热，已生成的代码保留。`warmup` 选项（默认开启）可关闭，省流量与蜂窝网络下跳过。
 - 编辑器直接接收 `document`，可选 `saveDocument` 接受保存快照；宿主维护存储与身份，保存完成仅标记对应版本；资产接口与保存合同见 [RFC 0028](./0028-workbench-host-resources.md)。
 
 ### 程序来源集成
@@ -97,7 +99,8 @@ interface FusedRuntime {
   readonly onDidReportDiagnostic: Event<{ readonly code: string; readonly message: string }>;
   resume(): Promise<void>;
   pause(): void;
-  step(): Promise<void>;
+  /** Advances one fixed step; `by` advances a fraction so a host can spread the boot step. */
+  step(by?: TimePs): Promise<void>;
   reset(): Promise<void>;
   dispose(): Promise<void>;
 }
@@ -118,7 +121,7 @@ interface FusedRuntime {
 3. 对声明模型的实例加载 `model.entry`，按 `model.methods`、`model.events` 及 `model.types` 校验公共接口，校验 IR 与引脚，创建模型并完成初始求解；无模型实例保持纯展示。
 4. 按序交付初始化产生的事件；此时模型已可处理安全边界中的方法。
 5. 执行脚本展示提供的 `initialize`，可通过模型方法取得初始显示数据；准备完成后开放用户输入，保持暂停等待运行操作。
-6. `resume` 开始固定虚拟步推进；无头模式跳过展示和 HTML，模型按同一初值装配。
+6. `resume` 排定固定虚拟步推进并立即确认，首个固定步随后落地；首个固定步覆盖整段启动路径的翻译，长步长下被切成若干片，片间回到事件循环，期间可以停止。无头模式跳过展示和 HTML，模型按同一初值装配。
 
 - 初始化期间不穿插虚拟推进；展示工厂只准备监听，初始查询在模型就绪后进行。
 - 所有工厂阶段登记的监听在宿主确认激活后才创建模型；初始事件按序派发后进入展示初始化回调。

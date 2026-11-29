@@ -116,6 +116,11 @@ export interface IFusedRuntime {
   readonly display: IFusedDisplay;
   /** Prepares or replaces the presentation of one mode and resolves with its descriptors. */
   prepareDisplay(input: IFusedDisplayPrepareInput): Promise<readonly IFusedInstancePresentation[]>;
+  /**
+   * Translates the boot path ahead of a run session, so the next `prepareDisplay({ mode: 'run' })`
+   * only has to rebuild models. Resolves without work outside edit mode.
+   */
+  warmup(): Promise<void>;
   /** Restarts continuous fixed-step advancement after pause; requires a run session. */
   resume(): Promise<void>;
   /**

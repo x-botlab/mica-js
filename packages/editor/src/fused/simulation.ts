@@ -92,7 +92,8 @@ export function createSimulationControl(
     },
     async resume() {
       const active = requireSession('resume');
-      if (status === 'running') return;
+      // `starting` already means advancement is scheduled, including a boot still translating.
+      if (status === 'running' || status === 'starting') return;
       await active.resume();
       if (runtime === active && !closed) publish(active.getState().status);
     },
