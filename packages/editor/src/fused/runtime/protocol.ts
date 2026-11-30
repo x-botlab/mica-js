@@ -234,6 +234,13 @@ export interface IFusedSimulationService {
   reset(): Promise<void>;
   /** Releases the models and keeps the captured package bytes for the next load. */
   dispose(): Promise<void>;
+  /**
+   * Drops cached program artifacts so the next resolution asks the host again.
+   *
+   * `projectId` omitted means every project; with a `fingerprint`, entries whose cached artifact
+   * already carries that fingerprint are kept.
+   */
+  invalidatePrograms(projectId?: string, fingerprint?: string): Promise<void>;
   call(instanceId: string, method: string, params: Value): Promise<Value>;
   getState(): IFusedSessionState;
   onDidChangeState(listener: (state: IFusedSessionState) => void): () => void;

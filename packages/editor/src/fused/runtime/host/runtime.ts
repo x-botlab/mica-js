@@ -65,6 +65,13 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
   const clients = new Map<string, IFusedModelClient>();
 
   const stopState = connection.simulation.onDidChangeState((next) => setState(next));
+  /**
+   * 宿主能主动报告产物变化时按通知作废缓存；没有这条通道时退回「每次进入运行前重新解析」，
+   * 否则代码工程重新编译并发布的固件进不了下一次运行。
+   */
+  const stopProgramChanges = options.programs?.projects?.onDidChange?.((projectId, fingerprint) => {
+    void connection.simulation.invalidatePrograms(projectId, fingerprint).catch(() => undefined);
+  });
 
   const runtime: IFusedRuntime = {
     audio: connection.audio,
@@ -146,6 +153,10 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     connection.audio.suspend();
     connection.audio.clear();
     const current = (): boolean => !closed && attempt === preparation;
+    if (input.mode === 'run' && stopProgramChanges === undefined) {
+      // 没有变更通知：进入运行前先作废缓存的程序产物，下一次解析才拿得到新固件。
+      await mapWireFailure(() => connection.simulation.invalidatePrograms());
+    }
     const described = await mapWireFailure(() =>
       connection.simulation.prepare({ document: options.document, mode: input.mode }),
     );
@@ -267,6 +278,11 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
       }
       try {
         stopState();
+      } catch (cause) {
+        problems.push(cause);
+      }
+      try {
+        stopProgramChanges?.();
       } catch (cause) {
         problems.push(cause);
       }

@@ -25,9 +25,21 @@ export interface ProgramFile {
   readonly path: string;
   readonly data: Uint8Array;
 }
-export type ProgramArtifact =
-  | { readonly kind: 'memory'; readonly format: ProgramFormat; readonly data: Uint8Array }
-  | { readonly kind: 'filesystem'; readonly files: readonly ProgramFile[] };
+/** 宿主给出的产物身份：同一工程的内容变了，指纹就必须变。 */
+export interface ProgramArtifactIdentity {
+  /**
+   * 产物指纹，例如产物字节的 SHA-256。
+   *
+   * 运行时用它判断缓存的产物是否仍然有效：收到变更通知时指纹相同就不重新解析。
+   * 缺省表示宿主不提供身份，运行时只能按通知重新解析。
+   */
+  readonly fingerprint?: string;
+}
+export type ProgramArtifact = ProgramArtifactIdentity &
+  (
+    | { readonly kind: 'memory'; readonly format: ProgramFormat; readonly data: Uint8Array }
+    | { readonly kind: 'filesystem'; readonly files: readonly ProgramFile[] }
+  );
 export interface ProgramProjectSelectionRequest extends ProgramTarget {
   readonly templateIds: readonly string[];
 }
@@ -37,6 +49,13 @@ export interface ProgramProjectProvider {
     signal: AbortSignal,
   ): Promise<ProgramProject | undefined>;
   resolve(projectId: string, target: ProgramTarget, signal?: AbortSignal): Promise<ProgramArtifact>;
+  /**
+   * 工程发布了新的程序产物时通知运行时。
+   *
+   * 带上新指纹时，运行时只在指纹与缓存不同时重新解析；缺省指纹则一律重新解析。
+   * 未实现该成员时，运行时在每次进入运行前重新解析一次。
+   */
+  onDidChange?(listener: (projectId: string, fingerprint?: string) => void): () => void;
 }
 export interface ProgramSources {
   readonly projects?: ProgramProjectProvider;

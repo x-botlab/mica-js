@@ -177,6 +177,9 @@ export function startFusedSimulationGuest(
       pause,
       reset,
       dispose: releaseModels,
+      invalidatePrograms: async (projectId, fingerprint) => {
+        resources.invalidatePrograms(projectId, fingerprint);
+      },
       call: (instanceId, method, params) => callModel(instanceId, method, params),
       getState: () => state,
       onDidChangeState(listener) {
@@ -797,28 +800,30 @@ function yieldToHost(): Promise<void> {
 function createResourceGateway(endpoint: RpcEndpoint): {
   readonly resolveResource: ResourceResolver;
   readonly programs: ProgramSources;
+  /** 丢掉已缓存的程序产物；`projectId` 缺省表示全部，指纹相同则保留。 */
+  invalidatePrograms(projectId?: string, fingerprint?: string): void;
 } {
   const host = endpoint.getProxy(fusedHostResourceService);
   // The presentation snapshot and the model snapshot resolve the same properties; the cache keeps
   // one host round trip per resource and one artifact fetch per project, and hands out copies.
   const resources = new Map<string, Uint8Array>();
-  const programs = new Map<string, ProgramArtifact>();
+  const programs = new Map<string, CachedProgram>();
   const copyFiles = (files: readonly ProgramFile[]) =>
     files.map((file) => ({ path: file.path, data: file.data.slice() }));
   const copyArtifact = (artifact: ProgramArtifact): ProgramArtifact =>
     artifact.kind === 'memory'
       ? { ...artifact, data: artifact.data.slice() }
-      : { kind: 'filesystem', files: copyFiles(artifact.files) };
+      : { ...artifact, files: copyFiles(artifact.files) };
   return {
     programs: {
       projects: {
         resolve: async (id, target) => {
           const key = JSON.stringify([target.deviceId, target.property, target.loader, id]);
-          let artifact = programs.get(key);
-          if (!artifact) {
-            artifact = await host.resolveProgramProject(id, target);
-            programs.set(key, copyArtifact(artifact));
-          }
+          const cached = programs.get(key);
+          if (cached !== undefined) return copyArtifact(cached.artifact);
+          const fetched = await host.resolveProgramProject(id, target);
+          const artifact = copyArtifact(fetched);
+          programs.set(key, { projectId: id, artifact });
           return copyArtifact(artifact);
         },
       },
@@ -831,7 +836,20 @@ function createResourceGateway(endpoint: RpcEndpoint): {
       resources.set(key, bytes.slice());
       return bytes;
     },
+    invalidatePrograms(projectId, fingerprint) {
+      for (const [key, cached] of programs) {
+        if (projectId !== undefined && cached.projectId !== projectId) continue;
+        if (fingerprint !== undefined && cached.artifact.fingerprint === fingerprint) continue;
+        programs.delete(key);
+      }
+    },
   };
+}
+
+/** 一个已解析的程序产物；`projectId` 用于按工程作废缓存。 */
+interface CachedProgram {
+  readonly projectId: string;
+  readonly artifact: ProgramArtifact;
 }
 
 /** Flattens preparation problems, naming the property and its declared type. */
