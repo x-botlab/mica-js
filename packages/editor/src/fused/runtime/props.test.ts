@@ -411,6 +411,105 @@ describe('fused presentation props', () => {
     expect(resolved).toBe(1);
   });
 
+  it('re-reads the firmware artifact when a run starts', async () => {
+    let resolved = 0;
+    const projects: NonNullable<ProgramSources['projects']> = {
+      async select() {
+        return { id: 'board', title: 'Board' };
+      },
+      async resolve(projectId) {
+        resolved += 1;
+        expect(projectId).toBe('board');
+        return {
+          kind: 'memory',
+          format: 'bin',
+          data: new Uint8Array(resolved === 1 ? PROJECT_BYTES : PROGRAM_BYTES),
+        };
+      },
+    };
+    const runtime = await start('edit', {
+      manifest: {
+        ...ASSET_MANIFEST,
+        properties: {
+          program: {
+            type: 'program',
+            loader: 'memory',
+            formats: ['bin'],
+            addressSpaces: { flash: { start: 0, size: 4096 } },
+            defaults: { addressSpace: 'flash', loadAddress: 0 },
+          },
+        },
+      },
+      programs: { projects },
+      overrides: { [INSTANCE_ID]: { program: { mode: 'project', projectId: 'board' } } },
+    });
+
+    expect(resolved).toBe(1);
+
+    await runtime.prepareDisplay({ mode: 'run' });
+    expect(resolved).toBe(2);
+    const program = firmwareSnapshot(runtime.display.instances[0]!.props, 'program');
+    expect([...program.segments[0]!.bytes]).toEqual(PROGRAM_BYTES);
+  });
+
+  it('refetches only when the reported fingerprint differs from the cached artifact', async () => {
+    let resolved = 0;
+    let notify: ((projectId: string, fingerprint?: string) => void) | undefined;
+    const projects: NonNullable<ProgramSources['projects']> = {
+      async select() {
+        return { id: 'board', title: 'Board' };
+      },
+      async resolve() {
+        resolved += 1;
+        return {
+          kind: 'memory',
+          format: 'bin',
+          data: new Uint8Array(resolved === 1 ? PROJECT_BYTES : PROGRAM_BYTES),
+          fingerprint: `v${resolved}`,
+        };
+      },
+      onDidChange(listener) {
+        notify = listener;
+        return () => {
+          notify = undefined;
+        };
+      },
+    };
+    const runtime = await start('edit', {
+      manifest: {
+        ...ASSET_MANIFEST,
+        properties: {
+          program: {
+            type: 'program',
+            loader: 'memory',
+            formats: ['bin'],
+            addressSpaces: { flash: { start: 0, size: 4096 } },
+            defaults: { addressSpace: 'flash', loadAddress: 0 },
+          },
+        },
+      },
+      programs: { projects },
+      overrides: { [INSTANCE_ID]: { program: { mode: 'project', projectId: 'board' } } },
+    });
+
+    expect(resolved).toBe(1);
+    // 指纹与缓存一致：通知不触发重新解析。
+    notify!('board', 'v1');
+    await runtime.prepareDisplay({ mode: 'run' });
+    expect(resolved).toBe(1);
+    expect([
+      ...firmwareSnapshot(runtime.display.instances[0]!.props, 'program').segments[0]!.bytes,
+    ]).toEqual(PROJECT_BYTES);
+
+    // 指纹变了：下一次运行重新解析，模型拿到新字节。
+    notify!('board', 'v2');
+    await runtime.prepareDisplay({ mode: 'run' });
+    expect(resolved).toBe(2);
+    expect([
+      ...firmwareSnapshot(runtime.display.instances[0]!.props, 'program').segments[0]!.bytes,
+    ]).toEqual(PROGRAM_BYTES);
+  });
+
   it('rejects the presentation that cannot resolve a property', async () => {
     const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
     const runtime = await start('edit', {

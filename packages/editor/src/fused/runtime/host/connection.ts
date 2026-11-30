@@ -170,12 +170,18 @@ function registerHostServices(endpoint: RpcEndpoint, options: IFusedConnectionOp
       async resolveProgramProject(id, target) {
         if (!options.programs?.projects) throw new Error('No program project provider configured.');
         const artifact = await options.programs.projects.resolve(id, target);
-        return artifact.kind === 'memory'
-          ? { kind: 'memory', format: artifact.format, data: artifact.data.slice() }
-          : {
-              kind: 'filesystem',
-              files: artifact.files.map((file) => ({ path: file.path, data: file.data.slice() })),
-            };
+        // The transfer hands the buffers to the guest, so the editor keeps its own copy; the
+        // fingerprint identifies that copy and must survive the rebuild.
+        const copy =
+          artifact.kind === 'memory'
+            ? { kind: 'memory' as const, format: artifact.format, data: artifact.data.slice() }
+            : {
+                kind: 'filesystem' as const,
+                files: artifact.files.map((file) => ({ path: file.path, data: file.data.slice() })),
+              };
+        return artifact.fingerprint === undefined
+          ? copy
+          : { ...copy, fingerprint: artifact.fingerprint };
       },
     },
     {
