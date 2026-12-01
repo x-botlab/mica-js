@@ -6,6 +6,7 @@ import type {
   UnifiedDeviceManifest,
 } from '@mica-js/document/fused';
 import type { ModelEvent, Value } from '@mica-js/sdk/fused';
+import { compileDDL } from '@mica-js/sdk/ddl';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { startFusedDisplayGuest } from './display/guest';
 import type { IFusedOverlaySurface } from './display/view';
@@ -333,6 +334,7 @@ function fakeWorker(
 }
 
 interface WorkbenchOptions {
+  readonly makeModel?: () => unknown;
   /** Makes the model fire an event while it initializes, before any presentation initialize runs. */
   readonly initialEvent?: boolean;
   readonly modelMessageDelayMs?: number;
@@ -394,7 +396,7 @@ function workbench(options: WorkbenchOptions = {}): Workbench {
           ports,
           importModule: async (code) => {
             if (code !== MODEL_CODE) throw new Error(`unknown model source ${code}`);
-            return modelNamespace(options.initialEvent === true);
+            return options.makeModel?.() ?? modelNamespace(options.initialEvent === true);
           },
         });
         cleanups.push(() => guest.dispose());
@@ -584,6 +586,107 @@ describe('fused wire hooks', () => {
   });
 });
 describe('fused runtime bridge', () => {
+  it('persists binary model state across stop, restart and reopening, with retry on failure', async () => {
+    const manifest: UnifiedDeviceManifest = {
+      ...MANIFEST,
+      properties: { image: { type: 'binary', nullable: true, default: null } },
+      model: {
+        entry: 'model.js',
+        methods: {
+          getImage: { params: { type: 'null' }, returns: { type: 'binary' } },
+          setImage: { params: { type: 'binary' }, returns: { type: 'null' } },
+        },
+        events: { onDidImage: { type: 'binary' } },
+      },
+    };
+    const data = await fixture(manifest);
+    const eepromModel = await compileDDL('device TestEeprom(image: bytes? default none) {}');
+    const seed = new Uint8Array(256).fill(0x11);
+    const changed = new Uint8Array(256).fill(0x5a);
+    let fail = false;
+    let saved = seed;
+    const writes: Uint8Array[] = [];
+    const read = vi.fn(async () => saved.slice());
+    const deviceStateProvider = {
+      bindings: [
+        {
+          device: DEVICE,
+          version: manifest.version,
+          slot: 'eeprom',
+          formatVersion: 1,
+          byteLength: 256,
+          property: 'image',
+          method: 'getImage',
+          event: 'onDidImage',
+        },
+      ],
+      read,
+      async write(_key: unknown, image: Uint8Array) {
+        if (fail) throw new Error('storage unavailable');
+        writes.push(image);
+        saved = image.slice();
+      },
+    };
+    const boot = async (mode: 'edit' | 'run') => {
+      const host = workbench({
+        makeModel: () => ({
+          model: eepromModel,
+          create(context: {
+            readonly props: { readonly image: Uint8Array | null };
+            readonly events: { readonly onDidImage: { fire(image: Uint8Array): void } };
+          }) {
+            let image = context.props.image?.slice() ?? new Uint8Array(256);
+            context.events.onDidImage.fire(image);
+            return {
+              methods: {
+                getImage: () => image,
+                setImage(next: Uint8Array) {
+                  image = next.slice();
+                  context.events.onDidImage.fire(image);
+                  return null;
+                },
+              },
+              sync() {},
+              dispose() {},
+            };
+          },
+        }),
+      });
+      const runtime = await createFusedRuntime({
+        ...data,
+        step: STEP,
+        mode,
+        workers: host.workers,
+        deviceStateProvider,
+      });
+      cleanups.push(() => runtime.dispose());
+      return runtime;
+    };
+    const runtime = await boot('edit');
+    await runtime.warmup();
+    expect(read).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+    await runtime.prepareDisplay({ mode: 'run' });
+    const model = () => runtime.getModel(INSTANCE_ID);
+    expect(await model().methods['getImage']!(null)).toEqual(seed);
+    expect(writes).toEqual([]);
+    fail = true;
+    await model().methods['setImage']!(changed);
+    await expect(runtime.reset()).rejects.toMatchObject({ code: 'device-state/write-failed' });
+    expect(runtime.getState().status).toBe('paused');
+    expect(await model().methods['getImage']!(null)).toEqual(changed);
+    fail = false;
+    await runtime.pause();
+    expect(writes).toEqual([changed]);
+    await runtime.resume();
+    await runtime.reset();
+    expect(await model().methods['getImage']!(null)).toEqual(changed);
+    await runtime.dispose();
+    const reopened = await boot('run');
+    expect(await reopened.getModel(INSTANCE_ID).methods['getImage']!(null)).toEqual(changed);
+    expect(writes).toEqual([changed]);
+  });
+
   it.each(['edit', 'run'] as const)(
     'renders static views after each %s presentation is prepared',
     async (mode) => {

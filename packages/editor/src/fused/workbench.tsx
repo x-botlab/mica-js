@@ -421,6 +421,9 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       return undefined;
     const result = await createFusedRuntime({
       ...(options.audio === undefined ? {} : { audio: options.audio }),
+      ...(options.deviceStateProvider === undefined
+        ? {}
+        : { deviceStateProvider: options.deviceStateProvider }),
       document,
       registry: options.deviceProvider,
       step,
@@ -552,6 +555,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
         } else {
           // 停止不回收到编辑态的运行时：下一次运行直接用现成的沙箱与已翻译程序。
           try {
+            if (options.deviceStateProvider !== undefined) await runtime?.pause();
             await documentSession.setRunning(false);
             mode = 'edit';
             if (runtime === undefined) {
@@ -933,9 +937,13 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     },
     dispose() {
       if (disposal !== undefined) return disposal;
-      disposed = true;
-      abort.abort();
       disposal = (async () => {
+        if (options.deviceStateProvider !== undefined) {
+          await transition;
+          await runtime?.pause();
+        }
+        disposed = true;
+        abort.abort();
         const errors: unknown[] = [];
         const release = async (action: () => void | Promise<void>) => {
           try {
@@ -960,7 +968,10 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
         environment.remove();
         if (errors.length)
           throw new AggregateError(errors, 'Failed to release workbench resources');
-      })();
+      })().catch((reason: unknown) => {
+        if (!disposed) disposal = undefined;
+        throw reason;
+      });
       return disposal;
     },
   };

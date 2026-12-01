@@ -13,8 +13,7 @@ const artifacts = resolve(app, 'public', 'components', 'workbench');
 await rm(artifacts, { recursive: true, force: true });
 
 /** 预置器件包在 mica-devices 仓库发布后提交，这里只发布到静态目录，不重新编译。 */
-async function publishPackage(directory) {
-  const source = resolve(fixtures, directory);
+async function publishPackage(directory, source = resolve(fixtures, directory)) {
   const { lock, files } = await readDirectoryPackage(source);
   const target = resolve(artifacts, directory);
   await mkdir(target, { recursive: true });
@@ -25,6 +24,9 @@ async function publishPackage(directory) {
 const devices = [];
 for (const name of ['button', 'led', 'at89c52', 'buzzer']) devices.push(await publishPackage(name));
 const ct117e = await publishPackage('ct117e-m4');
+const ct107dPath = process.argv[3];
+const ct107d =
+  ct107dPath === undefined ? undefined : await publishPackage('ct107d', resolve(ct107dPath));
 const firmwareDirectory = resolve(artifacts, 'firmware');
 await mkdir(firmwareDirectory, { recursive: true });
 await cp(
@@ -75,7 +77,30 @@ const document = {
     },
   ],
 };
-await writeFile(resolve(artifacts, 'catalog.json'), JSON.stringify([...devices, ct117e]));
+await writeFile(
+  resolve(artifacts, 'catalog.json'),
+  JSON.stringify([...devices, ct117e, ...(ct107d === undefined ? [] : [ct107d])]),
+);
+if (ct107d !== undefined) {
+  const { id, version, integrity } = ct107d.lock;
+  await writeFile(
+    resolve(artifacts, 'ct107d.sch'),
+    JSON.stringify({
+      ...document,
+      dependencies: { [id]: { version, integrity } },
+      instances: [
+        {
+          id: '49963a6e-afdb-4180-8769-f01ee13f394f',
+          device: id,
+          designator: 'U1',
+          placement: { x: 0, y: 0, rotation: 0 },
+        },
+      ],
+      wires: [],
+      references: [],
+    }),
+  );
+}
 await writeFile(resolve(artifacts, 'circuit.sch'), JSON.stringify(document, null, 2));
 await writeFile(resolve(artifacts, 'mcu.sch'), JSON.stringify(createMcuCircuit(devices), null, 2));
 await writeFile(

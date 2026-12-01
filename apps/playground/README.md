@@ -74,6 +74,10 @@ S1 将 P3.2 拉低，固件读取引脚后将 P1.0、P1.1 拉低，分别点亮 
 LCD 初始化后清为蓝底，依次显示白色十字、矩形、圆和 `Hello,world.`，最后停在十条色带。
 退出仿真后再次运行可重播。按键和电位器仍可操作，但这份固件不是板载 I/O 演示。
 
+使用 `node apps/playground/scripts/workbench.mjs dev /绝对路径/boards/ct107d/dist` 装载本地 CT107D 构建包，
+打开 `/workbench.html?demo=ct107d`，从属性面板装入会读写 EEPROM 的固件。演示按电路和器件实例
+把 U4 映像写入浏览器 `localStorage`。关闭页面后重新打开同一地址即可恢复。
+
 测量冷启动时，请在可见的前台浏览器窗口运行。使用 Playwright 自动化时，移除其默认添加的
 `--disable-renderer-backgrounding`、`--disable-background-timer-throttling` 和
 `--disable-backgrounding-occluded-windows`，以使用浏览器的默认调度策略。

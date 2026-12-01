@@ -68,6 +68,7 @@ export interface IFusedDisplay {
 }
 
 export interface IFusedRuntimeOptions {
+  readonly deviceStateProvider?: import('./device-state').IDeviceStateProvider;
   /** Caller-owned browser context; resume it directly within a user gesture for autoplay. */
   readonly audio?: IFusedAudioOptions;
   /** Fused `.sch` version 2 document; the simulation guest snapshots it. */

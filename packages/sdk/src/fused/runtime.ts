@@ -40,6 +40,8 @@ export interface HeadlessRuntimeOptions {
   readonly step: TimePs;
   /** Explicit resolver of asset-library property resources. */
   readonly resolveResource?: ResourceResolver;
+  /** Per-instance resolved binary properties for this run. */
+  readonly binaryOverrides?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
   /** Program project and template sources. */
   readonly programs?: import('./program.js').ProgramSources;
   /** Observer of every model event, installed before model initialization. */
@@ -744,6 +746,7 @@ export async function createHeadlessRuntime(
     loadModule: options.loadModule,
     hostApiVersion: MICA_HOST_API_VERSION,
     ...(options.resolveResource === undefined ? {} : { resolveResource: options.resolveResource }),
+    ...(options.binaryOverrides === undefined ? {} : { binaryOverrides: options.binaryOverrides }),
     ...(options.programs === undefined ? {} : { programs: options.programs }),
     ...(options.onDiagnostic === undefined ? {} : { onDiagnostic: options.onDiagnostic }),
   });

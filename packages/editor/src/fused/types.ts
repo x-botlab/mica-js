@@ -184,6 +184,7 @@ export interface IWorkbenchContributions {
 }
 
 export interface IWorkbenchOptions {
+  readonly deviceStateProvider?: import('./runtime/host/device-state').IDeviceStateProvider;
   /** Caller-owned browser context, automatically resumed on document-wide user gestures. */
   readonly audio?: IFusedAudioOptions;
   readonly container: HTMLElement;

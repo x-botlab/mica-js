@@ -244,9 +244,18 @@ export function startFusedSimulationGuest(
     const document = parseFusedDocument(request.document);
     const problems: RuntimeDiagnostic[] = [];
     const instances: IFusedInstancePresentation[] = [];
+    const stateImages = new Map(request.deviceState?.map((image) => [image.instanceId, image]));
+    const deviceState: NonNullable<IFusedPrepareResult['deviceState']>[number][] = [];
     for (const [index, instance] of document.instances.entries()) {
       try {
-        const described = await describeInstance(index, document, instance);
+        const stateImage = stateImages.get(instance.id);
+        const described = await describeInstance(
+          index,
+          document,
+          instance,
+          stateImage,
+          deviceState,
+        );
         if (described !== undefined) instances.push(described);
       } catch (cause) {
         // A presentation-only failure drops the view of that instance; the models of a run session
@@ -271,13 +280,15 @@ export function startFusedSimulationGuest(
         ),
       );
     }
-    return { instances };
+    return { instances, ...(request.deviceState === undefined ? {} : { deviceState }) };
   }
 
   async function describeInstance(
     index: number,
     document: FusedDocument,
     instance: FusedInstance,
+    stateImage: NonNullable<IFusedPrepareRequest['deviceState']>[number] | undefined,
+    deviceState: NonNullable<IFusedPrepareResult['deviceState']>[number][],
   ): Promise<IFusedInstancePresentation | undefined> {
     const dependency = document.dependencies[instance.device];
     if (dependency === undefined) {
@@ -293,6 +304,49 @@ export function startFusedSimulationGuest(
       integrity: dependency.integrity,
     };
     const verified = await openVerifiedPackage(lock);
+    const descriptors = verified.manifest.properties ?? {};
+    let props: Readonly<Record<string, unknown>> | undefined;
+    if (stateImage !== undefined) {
+      const method = verified.manifest.model?.methods?.[stateImage.method];
+      const event = verified.manifest.model?.events?.[stateImage.event];
+      if (
+        descriptors[stateImage.property]?.type !== 'binary' ||
+        method === undefined ||
+        !('type' in method.params) ||
+        method.params.type !== 'null' ||
+        !('type' in method.returns) ||
+        method.returns.type !== 'binary' ||
+        event === undefined ||
+        !('type' in event) ||
+        event.type !== 'binary'
+      ) {
+        throw new Error(`Invalid device state binding for "${instance.id}".`);
+      }
+      const override = stateImage.image;
+      try {
+        props = await resolvePresentationProps(
+          verified,
+          descriptors,
+          instance,
+          index,
+          override === undefined ? undefined : new Map([[stateImage.property, override]]),
+        );
+      } catch (cause) {
+        throw new Error(
+          `Could not resolve the state seed for "${instance.id}": ${messageOf(cause)}`,
+          { cause },
+        );
+      }
+      const value = props[stateImage.property] as {
+        readonly length: number;
+        slice(): Uint8Array;
+      } | null;
+      const image = value === null ? new Uint8Array(stateImage.byteLength) : value.slice();
+      if (image.length !== stateImage.byteLength) {
+        throw new Error(`Invalid device state image length for "${instance.id}".`);
+      }
+      deviceState.push({ instanceId: instance.id, image });
+    }
     const view = verified.manifest.view2d;
     if (view === undefined) {
       report({
@@ -307,7 +361,6 @@ export function startFusedSimulationGuest(
       typeof view.geometry === 'string'
         ? parseStrictJson(decodeSource(await verified.read(view.geometry)))
         : view.geometry;
-    const descriptors = verified.manifest.properties ?? {};
     return {
       instanceId: instance.id,
       device: instance.device,
@@ -315,7 +368,7 @@ export function startFusedSimulationGuest(
       geometry: parseGeometry2D(geometryValue, pins),
       view: view.entry,
       props: presentationProps(
-        await resolvePresentationProps(verified, descriptors, instance, index),
+        props ?? (await resolvePresentationProps(verified, descriptors, instance, index)),
         descriptors,
       ),
       methods: Object.keys(verified.manifest.model?.methods ?? {}),
@@ -335,6 +388,7 @@ export function startFusedSimulationGuest(
     descriptors: Readonly<Record<string, DevicePropertyDescriptor>>,
     instance: FusedInstance,
     index: number,
+    binaryOverrides?: ReadonlyMap<string, Uint8Array>,
   ): Promise<Readonly<Record<string, unknown>>> {
     try {
       const resolution = await resolveInstanceProperties({
@@ -342,6 +396,7 @@ export function startFusedSimulationGuest(
         package: verified,
         descriptors,
         overrides: instance.properties ?? {},
+        ...(binaryOverrides === undefined ? {} : { binaryOverrides }),
         // The model IR adds nothing to `props`: an empty map keeps this resolution identical to the
         // one the runtime performs while it builds the board, so edit mode needs no model module.
         irProperties: new Map<string, never>(),
@@ -457,6 +512,12 @@ export function startFusedSimulationGuest(
     const pending: RuntimeModelEvent[] = [];
     let created: HeadlessRuntime;
     try {
+      const binaryOverrides = new Map<string, ReadonlyMap<string, Uint8Array>>();
+      for (const entry of request.deviceState ?? []) {
+        if (entry.image !== undefined) {
+          binaryOverrides.set(entry.instanceId, new Map([[entry.property, entry.image]]));
+        }
+      }
       created = await createHeadlessRuntime({
         document,
         registry: verifiedRegistry,
@@ -464,9 +525,10 @@ export function startFusedSimulationGuest(
         step,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
         resolveResource: resources.resolveResource,
+        ...(binaryOverrides.size === 0 ? {} : { binaryOverrides }),
         programs: resources.programs,
         onModelEvent: (event) => {
-          if (sessionToken === token) publishModelEvent(event);
+          if (sessionToken === token) publishModelEvent(event, request.stateGeneration);
           else if (!superseded()) pending.push(event);
         },
         onDiagnostic: (entry) => {
@@ -511,7 +573,7 @@ export function startFusedSimulationGuest(
       ],
     };
     session = adopted;
-    for (const event of pending.splice(0)) publishModelEvent(event);
+    for (const event of pending.splice(0)) publishModelEvent(event, request.stateGeneration);
     const initial = created.getState();
     setState({ status: initial.status, simTime: initial.simTime });
     return state;
@@ -725,11 +787,12 @@ export function startFusedSimulationGuest(
     }
   }
 
-  function publishModelEvent(event: RuntimeModelEvent): void {
+  function publishModelEvent(event: RuntimeModelEvent, stateGeneration?: number): void {
     const wire: IFusedModelEventWire = {
       instanceId: event.instanceId,
       event: event.event,
       payload: event.payload,
+      ...(stateGeneration === undefined ? {} : { stateGeneration }),
     };
     modelChannel?.deliver(wire);
     events.fire(wire);

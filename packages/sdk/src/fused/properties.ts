@@ -67,6 +67,8 @@ export interface PropertyResolutionInput {
   readonly package: VerifiedPackage;
   readonly descriptors: Readonly<Record<string, DevicePropertyDescriptor>>;
   readonly overrides: Readonly<Record<string, PropertyValue>>;
+  /** Resolved binary bytes for this run, independent of the document. */
+  readonly binaryOverrides?: ReadonlyMap<string, Uint8Array>;
   /** Property declarations of the model IR, keyed by name. */
   readonly irProperties: ReadonlyMap<string, ValueTypeIR>;
   readonly resolveResource?: ResourceResolver;
@@ -104,6 +106,13 @@ export async function resolveInstanceProperties(
 
   for (const [name, descriptor] of Object.entries(descriptors)) {
     const pointer = pointerOf(input.pointer, name);
+    const binary = input.binaryOverrides?.get(name);
+    if (descriptor.type === 'binary' && binary !== undefined) {
+      const bytes = binary.slice();
+      props[name] = readonlyBytes(bytes);
+      boardBytes.set(name, bytes);
+      continue;
+    }
     const raw: PropertyValue | undefined = Object.hasOwn(input.overrides, name)
       ? input.overrides[name]
       : descriptor.default;

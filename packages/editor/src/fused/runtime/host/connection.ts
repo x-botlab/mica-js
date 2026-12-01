@@ -17,7 +17,12 @@ import {
 } from '../protocol';
 import type { IFusedDisplayService, IFusedSimulationService } from '../protocol';
 import { packageLockKey } from '../packages';
-import { transferProgramArtifact, transferPackageBytes, transferResourceBytes } from '../wire';
+import {
+  transferDeviceState,
+  transferProgramArtifact,
+  transferPackageBytes,
+  transferResourceBytes,
+} from '../wire';
 import type { IFusedWorkerFactories } from './types';
 import type { IFusedAudioOptions } from '../audio';
 import { connectFusedAudio } from './audio';
@@ -64,7 +69,9 @@ export async function connectFusedWorkbench(
     displayRpc = createRpc(displayChannel.port1);
     registerHostServices(simulationRpc, options);
     registerHostServices(displayRpc, options);
-    const simulation = simulationRpc.getProxy(fusedSimulationService);
+    const simulation = simulationRpc.getProxy(fusedSimulationService, {
+      transfer: transferDeviceState,
+    });
     const display = displayRpc.getProxy(fusedDisplayService, {
       transfer: (member, args) => (member === 'attachAudio' ? [args[0] as MessagePort] : []),
     });
