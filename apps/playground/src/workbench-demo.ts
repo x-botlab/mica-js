@@ -250,6 +250,19 @@ async function open(bytes: Uint8Array): Promise<void> {
         if (!asset) throw new Error(`Unavailable asset ${id}`);
         return typeof asset.data === 'string' ? fetchBytes(asset.data, signal) : asset.data.slice();
       },
+      async upload({ kind, designator, property, name, bytes, replace }) {
+        const extension = name.split('.').at(-1)?.toLowerCase() ?? 'bin';
+        const prefix = designator === undefined || designator.trim() === '' ? '' : `${designator}_`;
+        const base = `${prefix}${property}`;
+        let path = `${base}.${extension}`;
+        let index = 2;
+        while ([...assets].some(([id, asset]) => id !== replace && asset.name === path)) {
+          path = `${base}-${index++}.${extension}`;
+        }
+        const id = replace ?? crypto.randomUUID();
+        assets.set(id, { name: path, kind, data: bytes.slice() });
+        return { id, name: path };
+      },
     },
     viewBaseUrlTemplate: `${location.protocol}//\${id}.localhost${location.port ? `:${location.port}` : ''}${base}environment/`,
     accessProvider: policy,

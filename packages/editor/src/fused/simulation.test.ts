@@ -97,6 +97,35 @@ describe('fused simulation control', () => {
     bench.dispose();
   });
 
+  it('reports the real-time factor and drops it when the session stops advancing', () => {
+    const bench = fixture('running');
+    const speeds: Array<number | undefined> = [];
+    let wall = 0;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => wall);
+    try {
+      const control = createSimulationControl(() => undefined);
+      control.onDidChangeSpeed((speed) => speeds.push(speed));
+      control.attach(bench.runtime);
+
+      wall = 1200;
+      bench.setState({ status: 'running', simTime: timePs(1.2e12) });
+      expect(control.speed).toBe(100);
+
+      wall = 2200;
+      bench.setState({ status: 'running', simTime: timePs(1.6e12) });
+      expect(control.speed).toBe(40);
+
+      bench.setState({ status: 'paused', simTime: timePs(1.6e12) });
+      expect(control.speed).toBeUndefined();
+      expect(speeds).toEqual([100, 40, undefined]);
+
+      control.dispose();
+    } finally {
+      now.mockRestore();
+      bench.dispose();
+    }
+  });
+
   it('rejects commands without a mounted run session and ignores detached state changes', async () => {
     const bench = fixture('running');
     const changes: Array<FusedSessionStatus | undefined> = [];

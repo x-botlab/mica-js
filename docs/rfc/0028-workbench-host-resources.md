@@ -26,9 +26,22 @@ interface IAssetRequest {
   readonly formats?: readonly string[];
   readonly signal: AbortSignal;
 }
+interface IAssetUploadRequest {
+  readonly kind: 'image' | 'binary' | 'program';
+  readonly formats?: readonly string[];
+  /** 目标属性的器件位号；实例没有位号时为 `undefined`。 */
+  readonly designator: string | undefined;
+  readonly property: string;
+  readonly name: string;
+  readonly bytes: Uint8Array;
+  /** 可以原位替换的资产身份：当前绑定，且文档里没有其他属性引用它。 */
+  readonly replace: string | undefined;
+  readonly signal: AbortSignal;
+}
 interface IAssetProvider {
   select(request: IAssetRequest): Promise<IAssetInfo | undefined>;
   read(assetId: string, signal: AbortSignal): Promise<Uint8Array>;
+  upload?(request: IAssetUploadRequest): Promise<IAssetInfo | undefined>;
 }
 ```
 
@@ -36,6 +49,7 @@ interface IAssetProvider {
 - `kind` 与 `formats` 表示选择条件；内存程序使用声明格式，文件集资产使用 `zip`，二进制使用属性扩展名。
 - 资产 UUID SHOULD 对应不可变内容；名称作为显示及格式元信息，读取始终使用 `id`。
 - 资产库的枚举、搜索和上传属于宿主选择界面，编辑器 MUST NOT 请求枚举资产。
+- 提供 `upload` 时编辑器在资源属性上开放“上传文件…”与文件拖入：编辑器只读入用户选中的文件，命名、替换和写入由宿主负责；未提供时只保留资产库与包资源入口。
 - 资源属性仅接受资产或包资源，只有 `program` 可以引用项目；项目选择接口见 [RFC 0025](./0025-fused-runtime.md)。
 
 ## 运行时
@@ -47,6 +61,8 @@ interface IAssetProvider {
 - 选择返回后框架按 ID 读取并校验内容，成功后以一次可撤销事务提交引用；读取失败保留原引用并显示错误。
 - 已保存引用在重新打开或新运行准备时直接调用 `read`；当前运行和复位使用捕获快照。
 - 目标属性改变、退出编辑或关闭工作台时取消在途选择；过期返回不得覆盖新值。
+- 点击“上传文件…”或把文件拖入资源属性时，编辑器校验扩展名后把文件名、字节、目标位号与属性名交给 `upload`；`replace` 只在当前绑定没有被其他属性引用时给出，宿主据此原位替换，否则新建资产。只读或属性禁用时不开放上传。
+- 上传返回后按 ID 读取并校验内容，成功后以一次可撤销事务提交引用；提交按属性当前值与请求发起时的绑定核对，期间被改动则丢弃结果。
 - 字段在单行显示来源图标、名称与默认标记，同行图标打开来源菜单或详情浮层；菜单调用宿主选择器或包资源选择器，可空字段允许清除，有默认值的覆盖项允许恢复默认；浮层支持外部点击与 Esc 关闭。
 - 只读状态保留详情浏览与打开项目能力，来源和装载设置保持只读。
 

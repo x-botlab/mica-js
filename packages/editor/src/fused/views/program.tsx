@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import type { ReactNode, RefObject } from 'react';
+import type { DragEvent, ReactNode, RefObject } from 'react';
 import type { DevicePropertyDescriptor, PropertyValue } from '@mica-js/document/fused';
 import type { ProgramProject, ProgramSources, ProgramTarget } from '@mica-js/sdk/fused';
 import type { IAssetProvider } from '../providers';
@@ -22,6 +22,64 @@ export function programPackageCandidates(
     for (let i = 1; i < parts.length; i++) directories.add(parts.slice(0, i).join('/'));
   }
   return [...directories].sort();
+}
+
+const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'] as const;
+
+/** 资源属性查询资产的用途；固件与程序绑定都按程序请求。 */
+function assetRequestKind(descriptor: DevicePropertyDescriptor): 'image' | 'binary' | 'program' {
+  if (descriptor.type === 'image') return 'image';
+  return descriptor.type === 'program' || descriptor.type === 'firmware' ? 'program' : 'binary';
+}
+
+/** 属性接受的扩展名，不带点；返回 `undefined` 表示不限格式。 */
+function assetRequestFormats(
+  descriptor: DevicePropertyDescriptor,
+  memory: boolean,
+): readonly string[] | undefined {
+  if (descriptor.type === 'program') return memory ? descriptor.formats : ['zip'];
+  if (descriptor.type === 'firmware') return ['bin', 'hex', 'elf'];
+  if (descriptor.type === 'binary') return descriptor.extensions?.map((ext) => ext.slice(1));
+  return undefined;
+}
+
+function assetRequestAccept(
+  descriptor: DevicePropertyDescriptor,
+  memory: boolean,
+): string | undefined {
+  const formats =
+    assetRequestFormats(descriptor, memory) ??
+    (descriptor.type === 'image' ? IMAGE_EXTENSIONS : undefined);
+  return formats === undefined || formats.length === 0
+    ? undefined
+    : formats.map((extension) => `.${extension}`).join(',');
+}
+
+/** 上传前按属性声明的格式快速拒绝，避免为不支持的文件打开写入流程。 */
+export function resourceAcceptsFile(
+  descriptor: DevicePropertyDescriptor,
+  memory: boolean,
+  name: string,
+): boolean {
+  const extension = name.split('.').at(-1)?.toLowerCase() ?? '';
+  if (extension === '' || extension === name.toLowerCase()) return false;
+  const formats =
+    assetRequestFormats(descriptor, memory) ??
+    (descriptor.type === 'image' ? IMAGE_EXTENSIONS : undefined);
+  return formats === undefined || formats.length === 0
+    ? true
+    : formats.some((format) => format.toLowerCase() === extension);
+}
+
+/** 上传入口的动词按属性类型区分，已有绑定时说明会替换。 */
+function uploadLabel(descriptor: DevicePropertyDescriptor, bound: boolean): string {
+  const noun =
+    descriptor.type === 'program' || descriptor.type === 'firmware'
+      ? '固件'
+      : descriptor.type === 'image'
+        ? '图片'
+        : '文件';
+  return bound ? `上传并替换${noun}…` : `上传${noun}…`;
 }
 
 export function programFormat(path: string): 'bin' | 'hex' | 'elf' | undefined {
@@ -111,6 +169,10 @@ export function ResourceField(props: {
   readonly target: ProgramTarget;
   readonly sources: ProgramSources | undefined;
   readonly assets: IAssetProvider | undefined;
+  /** 当前属性的器件位号；宿主用它命名上传的资产。 */
+  readonly designator: string | undefined;
+  /** 返回可以原位替换的资产 UUID；文档里还有其他属性引用时为 `undefined`。 */
+  readonly assetReplacement: (assetId: string | undefined) => string | undefined;
   readonly packagePaths: readonly string[];
   readonly snapshot: FusedPresentationValue | undefined;
   readonly disabled: boolean;
@@ -128,6 +190,7 @@ export function ResourceField(props: {
   const [packagePicker, setPackagePicker] = useState(false);
   const [details, setDetails] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
   const [projectFormat, setProjectFormat] = useState<string>();
@@ -137,6 +200,7 @@ export function ResourceField(props: {
   const detailsId = useId();
   const menuButton = useRef<HTMLButtonElement>(null);
   const detailsButton = useRef<HTMLButtonElement>(null);
+  const uploadInput = useRef<HTMLInputElement>(null);
   const pending = useRef<AbortController | undefined>(undefined);
   const retryChoice = useRef<
     ((signal: AbortSignal) => Promise<PropertyValue | undefined>) | undefined
@@ -182,6 +246,34 @@ export function ResourceField(props: {
   };
   const program = descriptor.type === 'program';
   const memory = target.loader === 'memory';
+  const canUpload = !props.disabled && props.assets?.upload !== undefined;
+  const referenceAssetId = reference?.mode === 'asset' ? reference.assetId : undefined;
+  const chooseUpload = (file: File): void => {
+    if (!canUpload) return;
+    if (!resourceAcceptsFile(descriptor, memory, file.name)) {
+      fail(new Error(`不支持的文件格式：${file.name}`));
+      return;
+    }
+    void perform(async (signal) => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      signal.throwIfAborted();
+      const formats = assetRequestFormats(descriptor, memory);
+      const asset = await props.assets!.upload!({
+        kind: assetRequestKind(descriptor),
+        ...(formats === undefined ? {} : { formats }),
+        designator: props.designator,
+        property: props.name,
+        name: file.name,
+        bytes,
+        replace: props.assetReplacement(referenceAssetId),
+        signal,
+      });
+      if (asset === undefined) return undefined;
+      return { mode: 'asset', assetId: asset.id, name: asset.name };
+    });
+  };
+  const acceptsDrop = (event: DragEvent<HTMLDivElement>): boolean =>
+    canUpload && event.dataTransfer.types.includes('Files');
   const sourceName = reference?.mode === 'package' ? reference.src : reference?.name;
   const name = reference?.mode === 'project' ? (reference.name ?? reference.projectId) : sourceName;
   const source =
@@ -285,7 +377,7 @@ export function ResourceField(props: {
   const snapshot = props.snapshot;
   return (
     <div
-      className="mica-wb-program-control"
+      className={`mica-wb-property mica-wb-resource-field${dragging ? ' is-drop-target' : ''}`}
       onKeyDown={(event) => {
         if (event.key === 'Escape') {
           if (menu) menuButton.current?.focus();
@@ -295,271 +387,317 @@ export function ResourceField(props: {
           setPackagePicker(false);
         }
       }}
+      onDragEnter={(event) => {
+        if (!acceptsDrop(event)) return;
+        event.preventDefault();
+        setDragging(true);
+      }}
+      onDragOver={(event) => {
+        if (!acceptsDrop(event)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'copy';
+      }}
+      onDragLeave={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        setDragging(false);
+      }}
+      onDrop={(event) => {
+        event.preventDefault();
+        setDragging(false);
+        if (!canUpload) return;
+        const file = event.dataTransfer.files[0];
+        if (file !== undefined) chooseUpload(file);
+      }}
     >
-      <div className="mica-wb-resource-control">
-        {preview && <img className="mica-wb-resource-preview" src={preview} alt="" />}
-        <div className="mica-wb-resource-summary">
-          {source && (
-            <span className="mica-wb-resource-source" title={source} aria-label={source}>
-              <Icon name={sourceIcon} />
-            </span>
-          )}
-          <span className="mica-wb-resource-name" title={name}>
-            {name ?? '未设置'}
-          </span>
-          {source && !props.overridden && <small>默认</small>}
-        </div>
-        <button
-          ref={menuButton}
-          className="mica-wb-resource-action"
-          aria-label={`${name ? '更换' : '选择'}${descriptor.title ?? props.name}来源`}
-          title={`${name ? '更换' : '选择'}来源`}
-          aria-controls={menuId}
-          aria-expanded={menu}
-          disabled={props.disabled || busy}
-          onClick={() => setMenu(!menu)}
-        >
-          <Icon name="chevron-down" />
-        </button>
-        {hasDetails && (
-          <button
-            ref={detailsButton}
-            className="mica-wb-resource-action"
-            aria-label={detailsTitle}
-            title={detailsTitle}
-            aria-controls={detailsId}
-            aria-expanded={details}
-            onClick={() => setDetails(!details)}
-          >
-            <Icon name={program ? 'settings-gear' : 'info'} />
-          </button>
-        )}
-        {reference?.mode === 'project' && (
-          <button
-            title="打开项目"
-            aria-label="打开项目"
-            onClick={() => props.onOpenProject(reference.projectId)}
-          >
-            <Icon name="go-to-file" />
-          </button>
-        )}
-      </div>
-      <ResourcePopover
-        id={menuId}
-        anchor={menuButton}
-        open={menu}
-        onClose={() => setMenu(false)}
-        className="mica-wb-resource-menu"
-        label="资源来源"
-      >
-        <button
-          disabled={!props.assets}
-          onClick={() =>
-            void perform(async (signal) => {
-              const asset = await props.assets!.select({
-                kind:
-                  program || descriptor.type === 'firmware'
-                    ? 'program'
-                    : descriptor.type === 'image'
-                      ? 'image'
-                      : 'binary',
-                ...(program
-                  ? { formats: memory ? descriptor.formats : ['zip'] }
-                  : descriptor.type === 'binary' && descriptor.extensions
-                    ? { formats: descriptor.extensions.map((ext) => ext.slice(1)) }
-                    : descriptor.type === 'firmware'
-                      ? { formats: ['bin', 'hex', 'elf'] }
-                      : {}),
-                signal,
-              });
-              if (asset === undefined) return undefined;
-              if (
-                typeof asset.id !== 'string' ||
-                !asset.id.trim() ||
-                typeof asset.name !== 'string' ||
-                !asset.name.trim()
-              )
-                throw new Error('asset/invalid-selection: 资产信息无效');
-              return { mode: 'asset', assetId: asset.id, name: asset.name };
-            })
-          }
-        >
-          从资产库选择…
-        </button>
-        {program && (
-          <button
-            disabled={!sources?.projects?.select}
-            onClick={() =>
-              void perform(async (signal) => {
-                const project = await sources!.projects!.select!(
-                  { ...target, templateIds: [...(descriptor.templates ?? [])] },
-                  signal,
-                );
-                if (project === undefined) return undefined;
-                validateProgramProjects([project]);
-                return { mode: 'project', projectId: project.id, name: project.title };
-              })
-            }
-          >
-            从项目选择…
-          </button>
-        )}
-        <button
-          onClick={() => {
-            setMenu(false);
-            setPackagePicker(true);
+      <label title={descriptor.description}>{descriptor.title ?? props.name}</label>
+      <div className="mica-wb-property-control">
+        <input
+          ref={uploadInput}
+          type="file"
+          hidden
+          disabled={!canUpload}
+          accept={assetRequestAccept(descriptor, memory)}
+          aria-label={uploadLabel(descriptor, reference !== undefined)}
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = '';
+            if (file !== undefined) chooseUpload(file);
           }}
-        >
-          从内置资源选择…
-        </button>
-        {props.overridden && descriptor.default !== undefined && (
-          <button
-            onClick={() => {
-              setMenu(false);
-              props.reset();
-            }}
-          >
-            恢复默认
-          </button>
+        />
+        {dragging && (
+          <span className="mica-wb-resource-drop">
+            {reference === undefined ? '松开以上传文件' : '松开以替换当前文件'}
+          </span>
         )}
-        {descriptor.nullable && props.value !== null && (
-          <button
-            onClick={() => {
-              setMenu(false);
-              props.set(null);
-            }}
-          >
-            清除
-          </button>
-        )}
-      </ResourcePopover>
-      {packagePicker && (
-        <div className="mica-wb-resource-control">
-          <select
-            aria-label="内置资源"
-            disabled={busy || props.disabled}
-            value=""
-            onChange={(event) => {
-              const src = event.target.value;
-              if (src) void perform(async () => ({ mode: 'package', src }));
-            }}
-          >
-            <option value="">选择内置资源</option>
-            {candidates.map((path) => (
-              <option key={path} value={path}>
-                {path}
-              </option>
-            ))}
-          </select>
-          {!candidates.length && <span>没有匹配的内置资源</span>}
-          <button disabled={busy} onClick={() => setPackagePicker(false)}>
-            取消
-          </button>
-        </div>
-      )}
-      {busy && <span role="status">选择／校验中…</span>}
-      {error && (
-        <div role="alert">
-          {error}
-          <button
-            disabled={busy}
-            onClick={() => {
-              setError('');
-              setRetry((value) => value + 1);
-              if (!props.disabled && retryChoice.current) void perform(retryChoice.current);
-            }}
-          >
-            重试
-          </button>
-        </div>
-      )}
-      <ResourcePopover
-        id={detailsId}
-        anchor={detailsButton}
-        open={details && hasDetails}
-        onClose={() => setDetails(false)}
-        className="mica-wb-resource-details"
-        label={detailsTitle}
-      >
-        {!program && reference?.mode === 'asset' && (
-          <div className="mica-wb-resource-details">UUID：{reference.assetId}</div>
-        )}
-        {program && (
-          <div className="mica-wb-resource-details">
-            {reference?.mode === 'asset' && <div>UUID：{reference.assetId}</div>}
-            {memory && (
-              <>
-                <div>格式：{format?.toUpperCase() ?? '等待产物信息'}</div>
-                {format === 'elf' &&
-                  Object.entries(spaces).map(([id, space]) => (
-                    <div key={id}>
-                      {space.title ?? id}: [0x{space.start.toString(16)}, 0x
-                      {(space.start + space.size).toString(16)})
-                    </div>
-                  ))}
-                {(format === 'bin' || format === 'hex') && (
-                  <label>
-                    地址空间
-                    <select
-                      aria-label="地址空间"
-                      value={selectedSpace ?? ''}
-                      disabled={
-                        props.disabled || busy || Object.keys(spaces).length < 2 || !reference
-                      }
-                      onChange={(event) => {
-                        const addressSpace = event.target.value;
-                        if (
-                          format === 'bin' &&
-                          loadAddress !== undefined &&
-                          !validAddress(addressSpace, loadAddress)
-                        ) {
-                          fail(new Error('program/out-of-range'));
-                          return;
-                        }
-                        if (reference) void perform(async () => ({ ...reference, addressSpace }));
-                      }}
-                    >
-                      {Object.entries(spaces).map(([id, space]) => (
-                        <option key={id} value={id}>
-                          {space.title ?? id}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                {format === 'bin' && (
-                  <label>
-                    装载地址
-                    <input
-                      aria-label="装载地址"
-                      value={address}
-                      disabled={props.disabled || busy || !reference}
-                      onChange={(event) => setAddress(event.target.value)}
-                      onBlur={saveAddress}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter') {
-                          event.preventDefault();
-                          saveAddress();
-                        }
-                      }}
-                    />
-                  </label>
-                )}
-                {snapshot &&
-                  typeof snapshot === 'object' &&
-                  'kind' in snapshot &&
-                  snapshot.kind === 'firmware' &&
-                  snapshot.segments.map((segment, index) => (
-                    <div key={index}>
-                      {segment.addressSpace}: 0x{segment.address.toString(16)} ·{' '}
-                      {segment.bytes.byteLength} 字节
-                    </div>
-                  ))}
-              </>
+        <div className="mica-wb-program-control">
+          <div className="mica-wb-resource-control">
+            {preview && <img className="mica-wb-resource-preview" src={preview} alt="" />}
+            <div className="mica-wb-resource-summary">
+              {source && (
+                <span className="mica-wb-resource-source" title={source} aria-label={source}>
+                  <Icon name={sourceIcon} />
+                </span>
+              )}
+              <span className="mica-wb-resource-name" title={name}>
+                {name ?? (canUpload ? '未设置 · 可拖入文件' : '未设置')}
+              </span>
+              {source && !props.overridden && <small>默认</small>}
+            </div>
+            <button
+              ref={menuButton}
+              className="mica-wb-resource-action"
+              aria-label={`${name ? '更换' : '选择'}${descriptor.title ?? props.name}来源`}
+              title={`${name ? '更换' : '选择'}来源`}
+              aria-controls={menuId}
+              aria-expanded={menu}
+              disabled={props.disabled || busy}
+              onClick={() => setMenu(!menu)}
+            >
+              <Icon name="chevron-down" />
+            </button>
+            {hasDetails && (
+              <button
+                ref={detailsButton}
+                className="mica-wb-resource-action"
+                aria-label={detailsTitle}
+                title={detailsTitle}
+                aria-controls={detailsId}
+                aria-expanded={details}
+                onClick={() => setDetails(!details)}
+              >
+                <Icon name={program ? 'settings-gear' : 'info'} />
+              </button>
+            )}
+            {reference?.mode === 'project' && (
+              <button
+                title="打开项目"
+                aria-label="打开项目"
+                onClick={() => props.onOpenProject(reference.projectId)}
+              >
+                <Icon name="go-to-file" />
+              </button>
             )}
           </div>
-        )}
-      </ResourcePopover>
+          <ResourcePopover
+            id={menuId}
+            anchor={menuButton}
+            open={menu}
+            onClose={() => setMenu(false)}
+            className="mica-wb-resource-menu"
+            label="资源来源"
+          >
+            {props.assets?.upload !== undefined && (
+              <button
+                disabled={props.disabled}
+                onClick={() => {
+                  setMenu(false);
+                  uploadInput.current?.click();
+                }}
+              >
+                {uploadLabel(descriptor, reference !== undefined)}
+              </button>
+            )}
+            <button
+              disabled={!props.assets}
+              onClick={() =>
+                void perform(async (signal) => {
+                  const formats = assetRequestFormats(descriptor, memory);
+                  const asset = await props.assets!.select({
+                    kind: assetRequestKind(descriptor),
+                    ...(formats === undefined ? {} : { formats }),
+                    signal,
+                  });
+                  if (asset === undefined) return undefined;
+                  if (
+                    typeof asset.id !== 'string' ||
+                    !asset.id.trim() ||
+                    typeof asset.name !== 'string' ||
+                    !asset.name.trim()
+                  )
+                    throw new Error('asset/invalid-selection: 资产信息无效');
+                  return { mode: 'asset', assetId: asset.id, name: asset.name };
+                })
+              }
+            >
+              从资产库选择…
+            </button>
+            {program && (
+              <button
+                disabled={!sources?.projects?.select}
+                onClick={() =>
+                  void perform(async (signal) => {
+                    const project = await sources!.projects!.select!(
+                      { ...target, templateIds: [...(descriptor.templates ?? [])] },
+                      signal,
+                    );
+                    if (project === undefined) return undefined;
+                    validateProgramProjects([project]);
+                    return { mode: 'project', projectId: project.id, name: project.title };
+                  })
+                }
+              >
+                从项目选择…
+              </button>
+            )}
+            <button
+              onClick={() => {
+                setMenu(false);
+                setPackagePicker(true);
+              }}
+            >
+              从内置资源选择…
+            </button>
+            {props.overridden && descriptor.default !== undefined && (
+              <button
+                onClick={() => {
+                  setMenu(false);
+                  props.reset();
+                }}
+              >
+                恢复默认
+              </button>
+            )}
+            {descriptor.nullable && props.value !== null && (
+              <button
+                onClick={() => {
+                  setMenu(false);
+                  props.set(null);
+                }}
+              >
+                清除
+              </button>
+            )}
+          </ResourcePopover>
+          {packagePicker && (
+            <div className="mica-wb-resource-control">
+              <select
+                aria-label="内置资源"
+                disabled={busy || props.disabled}
+                value=""
+                onChange={(event) => {
+                  const src = event.target.value;
+                  if (src) void perform(async () => ({ mode: 'package', src }));
+                }}
+              >
+                <option value="">选择内置资源</option>
+                {candidates.map((path) => (
+                  <option key={path} value={path}>
+                    {path}
+                  </option>
+                ))}
+              </select>
+              {!candidates.length && <span>没有匹配的内置资源</span>}
+              <button disabled={busy} onClick={() => setPackagePicker(false)}>
+                取消
+              </button>
+            </div>
+          )}
+          {busy && <span role="status">选择／校验中…</span>}
+          {error && (
+            <div role="alert">
+              {error}
+              <button
+                disabled={busy}
+                onClick={() => {
+                  setError('');
+                  setRetry((value) => value + 1);
+                  if (!props.disabled && retryChoice.current) void perform(retryChoice.current);
+                }}
+              >
+                重试
+              </button>
+            </div>
+          )}
+          <ResourcePopover
+            id={detailsId}
+            anchor={detailsButton}
+            open={details && hasDetails}
+            onClose={() => setDetails(false)}
+            className="mica-wb-resource-details"
+            label={detailsTitle}
+          >
+            {!program && reference?.mode === 'asset' && (
+              <div className="mica-wb-resource-details">UUID：{reference.assetId}</div>
+            )}
+            {program && (
+              <div className="mica-wb-resource-details">
+                {reference?.mode === 'asset' && <div>UUID：{reference.assetId}</div>}
+                {memory && (
+                  <>
+                    <div>格式：{format?.toUpperCase() ?? '等待产物信息'}</div>
+                    {format === 'elf' &&
+                      Object.entries(spaces).map(([id, space]) => (
+                        <div key={id}>
+                          {space.title ?? id}: [0x{space.start.toString(16)}, 0x
+                          {(space.start + space.size).toString(16)})
+                        </div>
+                      ))}
+                    {(format === 'bin' || format === 'hex') && (
+                      <label>
+                        地址空间
+                        <select
+                          aria-label="地址空间"
+                          value={selectedSpace ?? ''}
+                          disabled={
+                            props.disabled || busy || Object.keys(spaces).length < 2 || !reference
+                          }
+                          onChange={(event) => {
+                            const addressSpace = event.target.value;
+                            if (
+                              format === 'bin' &&
+                              loadAddress !== undefined &&
+                              !validAddress(addressSpace, loadAddress)
+                            ) {
+                              fail(new Error('program/out-of-range'));
+                              return;
+                            }
+                            if (reference)
+                              void perform(async () => ({ ...reference, addressSpace }));
+                          }}
+                        >
+                          {Object.entries(spaces).map(([id, space]) => (
+                            <option key={id} value={id}>
+                              {space.title ?? id}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    {format === 'bin' && (
+                      <label>
+                        装载地址
+                        <input
+                          aria-label="装载地址"
+                          value={address}
+                          disabled={props.disabled || busy || !reference}
+                          onChange={(event) => setAddress(event.target.value)}
+                          onBlur={saveAddress}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                              event.preventDefault();
+                              saveAddress();
+                            }
+                          }}
+                        />
+                      </label>
+                    )}
+                    {snapshot &&
+                      typeof snapshot === 'object' &&
+                      'kind' in snapshot &&
+                      snapshot.kind === 'firmware' &&
+                      snapshot.segments.map((segment, index) => (
+                        <div key={index}>
+                          {segment.addressSpace}: 0x{segment.address.toString(16)} ·{' '}
+                          {segment.bytes.byteLength} 字节
+                        </div>
+                      ))}
+                  </>
+                )}
+              </div>
+            )}
+          </ResourcePopover>
+        </div>
+      </div>
     </div>
   );
 }

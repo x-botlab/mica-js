@@ -566,6 +566,32 @@
   min-width: 0;
   width: 100%;
 }
+.mica-wb-property-fields.is-file-drag .mica-wb-resource-field {
+  outline: 1px dashed color-mix(in srgb, var(--mica-focus) 55%, transparent);
+  outline-offset: -2px;
+}
+.mica-wb-resource-field {
+  position: relative;
+  border-radius: 4px;
+}
+.mica-wb-resource-field.is-drop-target {
+  outline: 2px dashed var(--mica-focus);
+  outline-offset: -2px;
+  background: color-mix(in srgb, var(--mica-focus) 8%, transparent);
+}
+.mica-wb-resource-drop {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--mica-bg) 82%, transparent);
+  color: var(--mica-text);
+  font-size: 11px;
+  pointer-events: none;
+}
 .mica-wb-program-control {
   display: grid;
   gap: 5px;
@@ -660,16 +686,39 @@
 .mica-wb-view-mount {
   min-height: 40px;
 }
-.mica-wb-status {
+.mica-wb-canvas-status {
   position: absolute;
   left: 12px;
   bottom: 12px;
+  /* 器件浮动视图在 z-index 8；状态只占据左下角且不接收指针，保持在它们之上才不会读数被挡住。 */
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  pointer-events: none;
+}
+.mica-wb-status {
   padding: 6px 10px;
   border: 1px solid var(--mica-border);
   border-radius: 6px;
   background: var(--mica-bg);
   color: var(--mica-muted);
   pointer-events: none;
+}
+.mica-wb-simulation-speed {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 1px solid var(--mica-border);
+  border-radius: 6px;
+  background: var(--mica-bg);
+  color: var(--mica-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  user-select: none;
 }
 .mica-wb-viewport-controls {
   position: absolute;
