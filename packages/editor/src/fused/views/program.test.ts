@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createElement } from 'react';
-import { ResourceField, programPackageCandidates, validateProgramProjects } from './program';
+import {
+  ResourceField,
+  programPackageCandidates,
+  resourceAcceptsFile,
+  validateProgramProjects,
+} from './program';
 
 describe('program source selection', () => {
   it('lists only asset files matching accepted formats and derives exact directory prefixes', () => {
@@ -35,6 +40,24 @@ describe('program source selection', () => {
       'program/project-selection-failed',
     );
   });
+  it('accepts only files the resource property can bind', () => {
+    const firmware = { type: 'firmware' } as const;
+    const image = { type: 'image' } as const;
+    const binary = { type: 'binary', extensions: ['.dat'] } as const;
+    const program = { type: 'program', loader: 'memory', formats: ['hex'] } as const;
+
+    expect(resourceAcceptsFile(firmware, true, 'blink.HEX')).toBe(true);
+    expect(resourceAcceptsFile(firmware, true, 'blink.zip')).toBe(false);
+    expect(resourceAcceptsFile(image, false, 'logo.svg')).toBe(true);
+    expect(resourceAcceptsFile(image, false, 'firmware.hex')).toBe(false);
+    expect(resourceAcceptsFile(binary, false, 'table.dat')).toBe(true);
+    expect(resourceAcceptsFile(binary, false, 'table.bin')).toBe(false);
+    expect(resourceAcceptsFile(program, true, 'app.hex')).toBe(true);
+    expect(resourceAcceptsFile(program, true, 'app.zip')).toBe(false);
+    expect(resourceAcceptsFile(program, false, 'app.zip')).toBe(true);
+    expect(resourceAcceptsFile(image, false, 'no-extension')).toBe(false);
+  });
+
   it('retains unavailable project references and keeps opening available while editing is disabled', () => {
     const html = renderToStaticMarkup(
       createElement(ResourceField, {
@@ -48,6 +71,8 @@ describe('program source selection', () => {
         disabled: true,
         overridden: true,
         assets: undefined,
+        designator: 'U1',
+        assetReplacement: () => undefined,
         validate: async () => undefined,
         commit: async () => {},
         reset() {},

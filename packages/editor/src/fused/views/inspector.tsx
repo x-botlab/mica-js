@@ -25,6 +25,8 @@ interface IPropertyProps {
   readonly reset: () => void;
   readonly onError: (error: unknown) => void;
   readonly assets: IAssetProvider | undefined;
+  readonly designator: string | undefined;
+  readonly assetReplacement: (assetId: string | undefined) => string | undefined;
   readonly validate: (value: PropertyValue, signal: AbortSignal) => Promise<Uint8Array | undefined>;
   readonly commitResource: (value: PropertyValue, signal: AbortSignal) => Promise<void>;
   readonly openProject: (id: string) => void;
@@ -56,30 +58,36 @@ function PropertyField(props: IPropertyProps) {
       props.set(number);
     } else props.set(draft);
   };
+  if (['program', 'image', 'binary', 'firmware'].includes(descriptor.type)) {
+    // 资源属性渲染整行，标签与控件一起作为文件投放热区。
+    return (
+      <ResourceField
+        name={props.name}
+        descriptor={descriptor}
+        value={value}
+        target={props.programTarget}
+        sources={props.programSources}
+        packagePaths={props.packagePaths}
+        snapshot={props.snapshot}
+        disabled={props.disabled}
+        overridden={props.overridden}
+        assets={props.assets}
+        designator={props.designator}
+        assetReplacement={props.assetReplacement}
+        validate={props.validate}
+        commit={props.commitResource}
+        reset={props.reset}
+        set={props.set}
+        onOpenProject={props.openProject}
+        onError={props.onError}
+      />
+    );
+  }
   return (
     <div className="mica-wb-property">
       <label title={descriptor.description}>{descriptor.title ?? props.name}</label>
       <div className="mica-wb-property-control">
-        {['program', 'image', 'binary', 'firmware'].includes(descriptor.type) ? (
-          <ResourceField
-            name={props.name}
-            descriptor={descriptor}
-            value={value}
-            target={props.programTarget}
-            sources={props.programSources}
-            packagePaths={props.packagePaths}
-            snapshot={props.snapshot}
-            disabled={props.disabled}
-            overridden={props.overridden}
-            assets={props.assets}
-            validate={props.validate}
-            commit={props.commitResource}
-            reset={props.reset}
-            set={props.set}
-            onOpenProject={props.openProject}
-            onError={props.onError}
-          />
-        ) : descriptor.type === 'boolean' ? (
+        {descriptor.type === 'boolean' ? (
           <input
             type="checkbox"
             aria-label={descriptor.title ?? props.name}
@@ -350,6 +358,8 @@ export function InspectorView(props: {
   readonly selectionCount: number;
   readonly disabled: boolean;
   readonly assets?: IAssetProvider | undefined;
+  /** 只允许当前属性独占的资产被上传覆盖；返回可替换的 UUID。 */
+  readonly exclusiveAsset?: (key: string, assetId: string | undefined) => string | undefined;
   readonly programs?: ProgramSources | undefined;
   readonly packagePaths?: readonly string[];
   readonly snapshots?: FusedPresentationProps | undefined;
@@ -374,6 +384,7 @@ export function InspectorView(props: {
   readonly height: number | undefined;
   readonly onToggle?: (collapsed: boolean) => void;
 }) {
+  const [fileDrag, setFileDrag] = useState(false);
   const header = (
     <summary
       className="mica-wb-panel-title"
@@ -444,8 +455,23 @@ export function InspectorView(props: {
       <details open={props.hideHeader || !props.collapsed} onToggle={toggled}>
         {header}
         <div
-          className="mica-wb-property-fields"
+          className={`mica-wb-property-fields${fileDrag ? ' is-file-drag' : ''}`}
           style={{ height: props.fill ? undefined : props.height }}
+          onDragEnter={(event) => {
+            if (props.disabled || !event.dataTransfer.types.includes('Files')) return;
+            event.preventDefault();
+            setFileDrag(true);
+          }}
+          onDragOver={(event) => {
+            if (props.disabled || !event.dataTransfer.types.includes('Files')) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'copy';
+          }}
+          onDragLeave={(event) => {
+            if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+            setFileDrag(false);
+          }}
+          onDrop={() => setFileDrag(false)}
         >
           <dl className="mica-wb-identity">
             <dt>位号</dt>
@@ -477,6 +503,8 @@ export function InspectorView(props: {
               reset={() => props.onReset(name)}
               onError={props.onError}
               assets={props.assets}
+              designator={props.instance?.designator}
+              assetReplacement={(assetId) => props.exclusiveAsset?.(name, assetId)}
               validate={(value, signal) => props.onValidate(name, value, signal)}
               commitResource={(value, signal) => props.onCommit(name, value, signal)}
               openProject={props.onOpenProject}

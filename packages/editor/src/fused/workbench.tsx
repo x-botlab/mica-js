@@ -1053,6 +1053,8 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     changeViewLayout,
     contributions: registry,
     onDidUpdate: uiChanged.event,
+    simulationSpeed: () => simulation.speed,
+    onDidChangeSimulationSpeed: simulation.onDidChangeSpeed,
     get devices() {
       return documentSession.getDevices().getLoadedDevices();
     },

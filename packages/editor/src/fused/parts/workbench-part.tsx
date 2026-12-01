@@ -26,7 +26,7 @@ import { ProblemsView } from '../views/problems';
 import { FloatingViewsPart, HtmlViewsPart, PanelResizer } from './html-views-part';
 import { Icon } from './activity-bar-part';
 import { readCanvasTheme, resolveTheme, themeStyle, type IWorkbenchTheme } from '../theme';
-import type { FusedPresentationProps } from '../runtime/protocol';
+import type { FusedPresentationProps, FusedSessionStatus } from '../runtime/protocol';
 
 export interface IWorkbenchUI {
   readonly workbench: IWorkbench;
@@ -41,6 +41,9 @@ export interface IWorkbenchUI {
   ) => Promise<void>;
   readonly contributions: ContributionRegistry;
   readonly onDidUpdate: Event<void>;
+  /** 运行中仿真相对现实时间的速度百分比；未运行或数据不足时为 `undefined`。 */
+  readonly simulationSpeed: () => number | undefined;
+  readonly onDidChangeSimulationSpeed: Event<number | undefined>;
   readonly devices: ReadonlyMap<string, ICanvasDevice>;
   readonly images: ReadonlyMap<string, CanvasImageSource>;
   readonly overlays: ReadonlyMap<string, ImageBitmap>;
@@ -80,6 +83,15 @@ export interface IWorkbenchUI {
   readonly openProject: (projectId: string) => void;
   readonly programPackagePaths: (deviceId: string) => readonly string[];
   readonly programSnapshot: (instanceId: string) => FusedPresentationProps | undefined;
+}
+
+/** 属性值引用的资产 UUID；其它形态返回 `undefined`。 */
+function referencedAsset(value: PropertyValue): string | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const candidate = value as { readonly mode?: unknown; readonly assetId?: unknown };
+  return candidate.mode === 'asset' && typeof candidate.assetId === 'string'
+    ? candidate.assetId
+    : undefined;
 }
 
 export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
@@ -159,6 +171,20 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
   const setProperty = (key: string, value: PropertyValue) => {
     if (single !== undefined)
       run(ui.workbench.executeCommand('device.setProperty', { instanceId: single.id, key, value }));
+  };
+  /**
+   * 上传只覆盖当前属性独占的资产。文档里还有其他属性引用同一个 UUID 时返回 `undefined`，
+   * 宿主会另建资产，别的器件继续用原文件。
+   */
+  const exclusiveAsset = (key: string, assetId: string | undefined): string | undefined => {
+    if (assetId === undefined || single === undefined) return undefined;
+    for (const instance of document.instances) {
+      for (const [name, value] of Object.entries(instance.properties ?? {})) {
+        if (instance.id === single.id && name === key) continue;
+        if (referencedAsset(value) === assetId) return undefined;
+      }
+    }
+    return assetId;
   };
   const propertyCollapsed = layout?.properties.collapsed ?? emptyPropertiesCollapsed;
   const toggleProperties = (collapsed: boolean) => {
@@ -353,44 +379,51 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
           context={ui.context}
           onError={ui.error}
         />
-        {state.busy && (
-          <div className="mica-wb-status" role="status">
-            正在准备…
-          </div>
-        )}
-        {!state.busy && state.mode === 'run' && state.simulationStatus === 'starting' && (
-          <div className="mica-wb-status" role="status">
-            仿真启动中…
-          </div>
-        )}
-        {!state.busy && state.mode === 'edit' && state.readOnly && (
-          <div className="mica-wb-status" role="status">
-            只读
-          </div>
-        )}
-        {!state.busy && ui.placement !== undefined && (
-          <div className="mica-wb-status" role="status">
-            单击放置 · 空格旋转 · Esc 取消
-          </div>
-        )}
-        {!state.busy &&
-          state.mode === 'edit' &&
-          !state.readOnly &&
-          ['power', 'ground', 'label'].includes(state.tool) && (
-            <div className="mica-wb-status" role="status">
-              {state.tool === 'label' && (
-                <label>
-                  网标{' '}
-                  <input
-                    aria-label="网标名称"
-                    value={ui.labelName}
-                    onChange={(event) => ui.setLabelName(event.target.value)}
-                  />
-                </label>
+        <div className="mica-wb-canvas-status">
+          {state.mode === 'run' && !state.busy && state.simulationStatus !== undefined && (
+            <>
+              <SimulationSpeed ui={ui} status={state.simulationStatus} />
+              {state.simulationStatus === 'starting' && (
+                <div className="mica-wb-status" role="status">
+                  仿真启动中…
+                </div>
               )}
-              单击放置 · Esc 取消
+            </>
+          )}
+          {state.busy && (
+            <div className="mica-wb-status" role="status">
+              正在准备…
             </div>
           )}
+          {!state.busy && state.mode === 'edit' && state.readOnly && (
+            <div className="mica-wb-status" role="status">
+              只读
+            </div>
+          )}
+          {!state.busy && ui.placement !== undefined && (
+            <div className="mica-wb-status" role="status">
+              单击放置 · 空格旋转 · Esc 取消
+            </div>
+          )}
+          {!state.busy &&
+            state.mode === 'edit' &&
+            !state.readOnly &&
+            ['power', 'ground', 'label'].includes(state.tool) && (
+              <div className="mica-wb-status" role="status">
+                {state.tool === 'label' && (
+                  <label>
+                    网标{' '}
+                    <input
+                      aria-label="网标名称"
+                      value={ui.labelName}
+                      onChange={(event) => ui.setLabelName(event.target.value)}
+                    />
+                  </label>
+                )}
+                单击放置 · Esc 取消
+              </div>
+            )}
+        </div>
         {ui.diagnostics.some((diagnostic) => diagnostic.severity === 'error') && (
           <button
             className="mica-wb-problem-indicator"
@@ -475,6 +508,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
                 selectionCount={selection.length}
                 disabled={state.readOnly || state.mode !== 'edit' || state.busy}
                 assets={ui.options.assetProvider}
+                exclusiveAsset={exclusiveAsset}
                 programs={ui.options.programs}
                 packagePaths={single === undefined ? [] : ui.programPackagePaths(single.device)}
                 snapshots={single === undefined ? undefined : ui.programSnapshot(single.id)}
@@ -546,6 +580,36 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
         }}
       />
       <FloatingViewsPart ui={ui} />
+    </div>
+  );
+}
+
+/**
+ * 画布左下角的实时率读数。只订阅速度事件，运行中每半秒更新一次，
+ * 不会带动整个工作台重渲染。
+ */
+function SimulationSpeed(props: {
+  readonly ui: IWorkbenchUI;
+  readonly status: FusedSessionStatus;
+}) {
+  const speed = useSyncExternalStore(
+    (callback) => {
+      const subscription = props.ui.onDidChangeSimulationSpeed(callback);
+      return () => subscription.dispose();
+    },
+    () => props.ui.simulationSpeed(),
+  );
+  const text = props.status === 'starting' ? '—%' : speed === undefined ? '已暂停' : `${speed}%`;
+  return (
+    <div
+      className="mica-wb-simulation-speed"
+      role="status"
+      aria-live="off"
+      aria-label={`仿真速度 ${text}`}
+      title={speed === undefined ? '仿真速度：暂无数据' : `仿真速度为现实时间的 ${speed}%`}
+    >
+      <Icon name="dashboard" />
+      <span>{text}</span>
     </div>
   );
 }
