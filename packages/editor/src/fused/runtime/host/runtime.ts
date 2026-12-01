@@ -19,6 +19,7 @@ import type {
 import { connectFusedWorkbench } from './connection';
 import { createFusedDisplay } from './display';
 import { createHostModelRouter } from './model';
+import { createDeviceState } from './device-state';
 import type { IFusedDisplayPrepareInput, IFusedRuntime, IFusedRuntimeOptions } from './types';
 import type { IFusedWorkerFactories } from './types';
 import { FusedBridgeError, mapWireFailure } from '../wire';
@@ -63,6 +64,21 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
   let closed = false;
   let disposal: Promise<void> | undefined;
   const clients = new Map<string, IFusedModelClient>();
+  const deviceState =
+    options.deviceStateProvider === undefined
+      ? undefined
+      : createDeviceState(options.deviceStateProvider, options.document, report);
+  const stopDeviceState =
+    deviceState === undefined
+      ? undefined
+      : connection.simulation.onDidModelEvent(deviceState.event);
+  let controls: Promise<unknown> = Promise.resolve();
+  function control<T>(action: () => Promise<T>): Promise<T> {
+    if (deviceState === undefined) return action();
+    const next = controls.then(action);
+    controls = next.catch(() => undefined);
+    return next;
+  }
 
   const stopState = connection.simulation.onDidChangeState((next) => setState(next));
   /**
@@ -81,12 +97,12 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     onDidRenderOverlay: overlays.event,
     getModel,
     display: displayHost.display,
-    prepareDisplay,
+    prepareDisplay: (input) => control(() => prepareDisplay(input)),
     warmup,
-    resume,
-    pause,
-    step,
-    reset,
+    resume: () => control(resume),
+    pause: () => control(pause),
+    step: () => control(step),
+    reset: () => control(reset),
     dispose,
   };
   try {
@@ -153,28 +169,47 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     connection.audio.suspend();
     connection.audio.clear();
     const current = (): boolean => !closed && attempt === preparation;
+    if (mode === 'run' && deviceState !== undefined) await pause();
+    if (!current()) return prepared;
     if (input.mode === 'run' && stopProgramChanges === undefined) {
       // 没有变更通知：进入运行前先作废缓存的程序产物，下一次解析才拿得到新固件。
       await mapWireFailure(() => connection.simulation.invalidatePrograms());
     }
+    const boot = input.mode === 'run' ? await deviceState?.read() : undefined;
+    if (!current()) return prepared;
     const described = await mapWireFailure(() =>
-      connection.simulation.prepare({ document: options.document, mode: input.mode }),
+      connection.simulation.prepare({
+        document: options.document,
+        mode: input.mode,
+        ...(boot === undefined ? {} : { deviceState: boot.requests.map(copyImage) }),
+      }),
     );
     if (!current()) return prepared;
     if (input.mode === 'edit') {
       // Edit mode mounts presentation only: the models are released before any view is created.
       await mapWireFailure(() => connection.simulation.dispose());
       if (!current()) return prepared;
+      deviceState?.clear();
     }
     // Factories run before the models exist, so their subscriptions observe the initial events.
     await displayHost.prepare({ mode: input.mode }, described.instances);
     if (!current()) return prepared;
     if (input.mode === 'run') {
+      const rollback =
+        boot === undefined
+          ? undefined
+          : deviceState?.activate(attempt, boot.slots, described.deviceState ?? []);
       try {
         const loaded = await mapWireFailure(() =>
           connection.simulation.load({
             document: options.document,
             step: options.step,
+            ...(boot === undefined
+              ? {}
+              : {
+                  deviceState: boot.requests.map(copyImage),
+                  stateGeneration: attempt,
+                }),
             ...(options.simulationPacing === undefined
               ? {}
               : { simulationPacing: options.simulationPacing }),
@@ -186,8 +221,12 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
         if (!current()) return prepared;
         setState(loaded);
       } catch (cause) {
+        if (current()) rollback?.();
         // The factories of a session that never mounted must not keep drawing a dead model lane.
-        await displayHost.prepare({ mode: input.mode }, []).catch(() => undefined);
+        if (current()) {
+          await displayHost.prepare({ mode: mode ?? input.mode }, prepared).catch(() => undefined);
+          if (mode === 'run') await displayHost.activate().catch(() => undefined);
+        }
         throw cause;
       }
     }
@@ -232,6 +271,11 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
   async function pause(): Promise<void> {
     if (closed || mode !== 'run') return;
     await mapWireFailure(() => connection.simulation.pause());
+    await deviceState?.checkpoint(
+      state.status === 'faulted'
+        ? undefined
+        : (id, method) => mapWireFailure(() => connection.simulation.call(id, method, null)),
+    );
   }
 
   async function step(): Promise<void> {
@@ -242,6 +286,10 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
 
   async function reset(): Promise<void> {
     assertRun('reset');
+    if (deviceState !== undefined) {
+      await prepareDisplay({ mode: 'run' });
+      return;
+    }
     connection.audio.suspend();
     connection.audio.clear();
     const attempt = ++preparation;
@@ -261,9 +309,12 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
 
   function dispose(): Promise<void> {
     if (disposal !== undefined) return disposal;
-    closed = true;
-    connection.audio.dispose();
-    disposal = (async () => {
+    disposal = control(async () => {
+      if (deviceState !== undefined) await pause();
+      closed = true;
+      connection.audio.dispose();
+      stopDeviceState?.();
+      deviceState?.dispose();
       const problems: unknown[] = [];
       // Presentation first: input stops and views release before the models go away.
       try {
@@ -298,7 +349,14 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
       if (problems.length > 0) {
         throw new AggregateError(problems, 'The fused runtime failed to release every resource.');
       }
-    })();
+    }).catch((cause: unknown) => {
+      if (!closed) disposal = undefined;
+      throw cause;
+    });
     return disposal;
   }
+}
+
+function copyImage<T extends { readonly image?: Uint8Array }>(entry: T): T {
+  return entry.image === undefined ? entry : { ...entry, image: entry.image.slice() };
 }

@@ -8,6 +8,7 @@ import {
 } from '@mica-js/document/fused';
 import {
   createWorkbench,
+  type IDeviceStateKey,
   type IWorkbench,
   type IWorkbenchAccessProvider,
 } from '@mica-js/editor/fused';
@@ -118,6 +119,7 @@ const programProjects = new Map<
 ]);
 const audioContext = typeof AudioContext === 'undefined' ? undefined : new AudioContext();
 let workbench: IWorkbench | undefined;
+let activeDocumentKey = storageKey;
 let catalog: readonly ICatalogEntry[] = [];
 const policy: IWorkbenchAccessProvider = {
   onDidChange: changes.event,
@@ -214,7 +216,7 @@ function selectHostItem<T extends { readonly title: string }>(
   });
 }
 
-async function open(bytes: Uint8Array): Promise<void> {
+async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> {
   await workbench?.dispose();
   workbench = undefined;
   error.hidden = true;
@@ -222,14 +224,61 @@ async function open(bytes: Uint8Array): Promise<void> {
   const hasCt117e = circuit.instances.some(
     (instance) => instance.device === 'zerobit-lab:ct117e-m4',
   );
+  const stateKey = ({ instanceId, device, slot, formatVersion }: IDeviceStateKey): string =>
+    JSON.stringify([
+      'mica-workbench-device-state',
+      documentKey,
+      instanceId,
+      device,
+      slot,
+      formatVersion,
+    ]);
   const result = await createWorkbench({
     ...(audioContext === undefined ? {} : { audio: { context: audioContext } }),
     // As in CT107D, advance a visible amount of sim time on each host yield.
     ...(hasCt117e ? { step: toTimePs(16, 'ms') } : {}),
     container,
     document: circuit,
+    deviceStateProvider: {
+      bindings: catalog.flatMap(({ lock }) =>
+        lock.id === 'zerobit-lab:ct107d'
+          ? [
+              {
+                device: lock.id,
+                version: lock.version,
+                slot: 'u4-eeprom',
+                formatVersion: 1,
+                property: 'eepromImage',
+                method: 'getEeprom',
+                event: 'onDidEepromChange',
+                byteLength: 256,
+              },
+            ]
+          : [],
+      ),
+      async read(key, signal) {
+        signal.throwIfAborted();
+        const stored = localStorage.getItem(stateKey(key));
+        if (stored === null) return undefined;
+        const image: unknown = JSON.parse(stored);
+        if (
+          !Array.isArray(image) ||
+          !image.every(
+            (byte: unknown) =>
+              typeof byte === 'number' && Number.isInteger(byte) && byte >= 0 && byte <= 255,
+          )
+        ) {
+          throw new Error('Invalid EEPROM image in browser storage');
+        }
+        return Uint8Array.from(image);
+      },
+      async write(key, image, signal) {
+        signal.throwIfAborted();
+        localStorage.setItem(stateKey(key), JSON.stringify(Array.from(image)));
+      },
+    },
     saveDocument: async (value) => {
-      localStorage.setItem(storageKey, JSON.stringify(value));
+      localStorage.setItem(documentKey, JSON.stringify(value));
     },
     assetProvider: {
       async select(request) {
@@ -382,6 +431,7 @@ async function open(bytes: Uint8Array): Promise<void> {
     },
   });
   workbench = result;
+  activeDocumentKey = documentKey;
   updateTheme();
   const update = () => {
     const state = result.getState();
@@ -410,9 +460,9 @@ element('#save', HTMLButtonElement).addEventListener('click', () => {
   if (workbench !== undefined) run(workbench.save());
 });
 element('#reopen', HTMLButtonElement).addEventListener('click', () => {
-  const saved = localStorage.getItem(storageKey);
+  const saved = localStorage.getItem(activeDocumentKey);
   if (saved === null) showError('请先保存文档再重新打开。');
-  else run(open(new TextEncoder().encode(saved)));
+  else run(open(new TextEncoder().encode(saved), activeDocumentKey));
 });
 element('#reset', HTMLButtonElement).addEventListener('click', () => {
   localStorage.removeItem(storageKey);
@@ -445,7 +495,15 @@ run(
     catalog = parseCatalog(
       JSON.parse(new TextDecoder().decode(await fetchBytes(`${base}catalog.json`))),
     );
-    if (new URLSearchParams(location.search).get('demo') === 'ct117e-m4') {
+    const demo = new URLSearchParams(location.search).get('demo');
+    if (demo === 'ct107d') {
+      const documentKey = `${storageKey}:ct107d`;
+      const saved = localStorage.getItem(documentKey);
+      await open(
+        saved === null ? await fetchBytes(`${base}ct107d.sch`) : new TextEncoder().encode(saved),
+        documentKey,
+      );
+    } else if (demo === 'ct117e-m4') {
       await open(await fetchBytes(ct117eDemo));
     } else {
       const saved = localStorage.getItem(storageKey);

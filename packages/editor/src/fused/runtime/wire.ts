@@ -11,6 +11,7 @@ import type {
   IFusedProgramFilesSnapshot,
   IFusedOverlayFrame,
   IFusedPrepareResult,
+  IFusedPrepareRequest,
 } from './protocol';
 
 /** `name` of a failure whose message carries a {@link IFusedFailurePayload}. */
@@ -99,13 +100,25 @@ export function isImageBitmap(value: unknown): value is ImageBitmap {
 
 /** Transfer list of one `prepare` result: every byte snapshot of the presentation props. */
 export function transferPresentationBytes(member: string, value: unknown): readonly Transferable[] {
+  if (member === 'call') return transferBytes(value);
   if (member !== 'prepare') return [];
-  const instances = (value as IFusedPrepareResult | undefined)?.instances ?? [];
+  const prepared = value as IFusedPrepareResult | undefined;
   const buffers = new Set<ArrayBuffer>();
-  for (const instance of instances) {
+  for (const instance of prepared?.instances ?? []) {
     for (const prop of Object.values(instance.props)) collectPropBytes(prop, buffers);
   }
+  for (const state of prepared?.deviceState ?? []) collectPropBytes(state.image, buffers);
   return [...buffers];
+}
+
+/** The host provides a fresh independent image to each prepare or load request. */
+export function transferDeviceState(
+  member: string,
+  args: readonly unknown[],
+): readonly Transferable[] {
+  if (member !== 'prepare' && member !== 'load') return [];
+  const request = args[0] as IFusedPrepareRequest | undefined;
+  return (request?.deviceState ?? []).flatMap(({ image }) => transferBytes(image));
 }
 
 function collectPropBytes(value: unknown, buffers: Set<ArrayBuffer>): void {

@@ -122,10 +122,22 @@ export interface IFusedInstancePresentation {
 export interface IFusedPrepareRequest {
   readonly document: FusedDocument;
   readonly mode: FusedDisplayMode;
+  readonly deviceState?: readonly IFusedDeviceStateImage[];
+}
+
+/** A configured slot and, if available, its persisted startup bytes. */
+export interface IFusedDeviceStateImage {
+  readonly instanceId: string;
+  readonly property: string;
+  readonly method: string;
+  readonly event: string;
+  readonly byteLength: number;
+  readonly image?: Uint8Array;
 }
 
 export interface IFusedPrepareResult {
   readonly instances: readonly IFusedInstancePresentation[];
+  readonly deviceState?: readonly { readonly instanceId: string; readonly image: Uint8Array }[];
 }
 
 /** Request that creates the models of one run session. */
@@ -136,6 +148,8 @@ export interface IFusedLoadRequest {
   readonly simulationPacing?: FusedSimulationPacing;
   /** Explicit simulator batch-execution switch; omitted uses the board default. */
   readonly batchExecution?: boolean;
+  readonly deviceState?: readonly IFusedDeviceStateImage[];
+  readonly stateGeneration?: number;
 }
 
 /** Request that prepares the boot path ahead of a run session. */
@@ -152,6 +166,7 @@ export interface IFusedModelEventWire {
   readonly instanceId: string;
   readonly event: string;
   readonly payload: ModelEvent<Value>;
+  readonly stateGeneration?: number;
 }
 
 /** Dynamic methods of one display-side model client; only declared names resolve. */

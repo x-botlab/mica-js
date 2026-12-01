@@ -36,6 +36,7 @@ export interface PrepareInput {
   /** Loads one declared entry of a verified package; the module namespace is validated here. */
   readonly loadModule: (files: PackageFiles, path: string) => Promise<unknown>;
   readonly resolveResource?: ResourceResolver;
+  readonly binaryOverrides?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
   readonly programs?: ProgramSources;
   readonly onDiagnostic?: DiagnosticSink;
   readonly hostApiVersion?: string;
@@ -204,12 +205,23 @@ export async function prepareFusedSession(input: PrepareInput): Promise<Prepared
       continue;
     }
     try {
+      const binaryOverrides = input.binaryOverrides?.get(instance.id);
+      const irProperties = propertyDeclarations(model.ir);
+      for (const name of binaryOverrides?.keys() ?? []) {
+        const type = irProperties.get(name);
+        if ((type?.kind === 'optional' ? type.inner.kind : type?.kind) !== 'bytes') {
+          throw new Error(
+            `Runtime binary override "${name}" does not name a byte property of the model.`,
+          );
+        }
+      }
       const resolution = await resolveInstanceProperties({
         instanceId: instance.id,
         package: device.package,
         descriptors: device.package.manifest.properties ?? {},
         overrides: instance.properties ?? {},
-        irProperties: propertyDeclarations(model.ir),
+        ...(binaryOverrides === undefined ? {} : { binaryOverrides }),
+        irProperties,
         pointer: ['instances', String(index), 'properties'],
         ...(input.resolveResource === undefined ? {} : { resolveResource: input.resolveResource }),
         ...(input.programs === undefined ? {} : { programs: input.programs }),

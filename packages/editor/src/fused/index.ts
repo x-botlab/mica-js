@@ -1,3 +1,8 @@
+export type {
+  IDeviceStateBinding,
+  IDeviceStateKey,
+  IDeviceStateProvider,
+} from './runtime/host/device-state';
 export { createWorkbench } from './workbench';
 export type * from './types';
 export type * from './runtime/audio';

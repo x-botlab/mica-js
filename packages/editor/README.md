@@ -35,6 +35,8 @@ await workbench.dispose();
 
 宿主直接传入 `FusedDocument`，自行维护项目身份和存储。`getDocument()` / `onDidChangeContent` 提供当前快照；可选的 `saveDocument(snapshot)` 完成后标记对应版本已保存，缺失时 `save()` 明确拒绝。器件 Provider 返回锁定发布版本的 `PackageFiles`，工作台校验文件清单和摘要。
 
+`deviceStateProvider` 可持久化指定器件的二进制运行状态。`bindings` 按器件 ID 和锁定版本选择启动属性、查询方法与变化事件。启动时优先装载 `read` 返回的映像，缺失时使用电路配置。宿主用文档作用域与状态槽键定位 `read` / `write`，写入确认后运行时才视为已保存。工作台在停止、重启和关闭时等待保存，失败后可重试。预热不访问此存储。
+
 `assetProvider.select({ kind, formats, signal })` 打开宿主资产库 UI，返回 `{ id, name }` 或以 `undefined` 取消；`name` 包含文件扩展名。`read(id, signal)` 返回二进制，编辑器不枚举资产。普通资源仅支持 `asset` / `package`；`program` 另支持 `project`，使用 `programs.projects.select({ ...target, templateIds }, signal)` 选择项目、`resolve(id, target, signal?)` 取得程序产物。项目选择能力可省略，已有引用仍可解析；程序文件集资产使用 ZIP，校验解包后交给模型只读访问。
 
 属性字段以单行显示来源图标、引用名称和默认标记，通过同行图标打开来源菜单或内存装载设置浮层；新内容读取校验成功后才提交，取消和失败保留原值。项目选择的请求包含 `templateIds`，按属性的 `templates` 顺序传递，未声明时为空数组；宿主负责模板展示与项目创建，编辑器只保存返回的项目引用。内置资源从当前器件包选择，项目可独立打开。宿主接口合同见 [RFC 0028](../../docs/rfc/0028-workbench-host-resources.md)。
