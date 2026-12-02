@@ -16,7 +16,7 @@
 | --------------------- | -------------------------- | ---- | -------------------------------------------------------------------- |
 | `document`            | FusedDocument              | 是   | 初始文档数据，框架校验并捕获独立只读快照                             |
 | `saveDocument`        | function                   | 否   | `(document: FusedDocument) => Promise<void>`，完成表示保存此快照成功 |
-| `assetProvider`       | IAssetProvider             | 否   | 已保存资产引用读取和用户主动选择的宿主能力                           |
+| `assetProvider`       | IAssetProvider             | 否   | 读取、选择和定位项目资产的宿主能力                                   |
 | `deviceVersionPolicy` | `'compatible' \| 'locked'` | 否   | 默认 `compatible`；注册表只提供精确读取时，行为等同于 `locked`       |
 
 ```ts
@@ -44,16 +44,17 @@ interface IAssetUploadRequest {
 interface IAssetProvider {
   select(request: IAssetRequest): Promise<IAssetInfo | undefined>;
   read(assetId: string, signal: AbortSignal): Promise<Uint8Array>;
+  getFileHandle?(assetId: string): Promise<Pick<FileSystemFileHandle, 'createWritable'>>;
   upload?(request: IAssetUploadRequest): Promise<IAssetInfo | undefined>;
 }
 ```
 
 - `id` 是宿主提供的非空资产身份，通常为 UUID；`name` 为非空文件名，包含程序格式扩展名。
 - `kind` 与 `formats` 表示选择条件；内存程序使用声明格式，文件集资产使用 `zip`，二进制使用属性扩展名。
-- 资产 UUID SHOULD 对应不可变内容；名称作为显示及格式元信息，读取始终使用 `id`。
+- 资产 UUID SHOULD 对应不可变内容。读写镜像保存时使用原资产身份替换内容。名称作为显示及格式元信息，读取始终使用 `id`。
 - 资产库的枚举、搜索和上传属于宿主选择界面，编辑器 MUST NOT 请求枚举资产。
 - 提供 `upload` 时编辑器在资源属性上开放“上传文件…”与文件拖入。编辑器读入用户选中的文件，宿主负责命名、替换和写入。可用的来源入口由属性类型和宿主能力决定。
-- `disk` 的镜像仅从宿主管理的资产目录选择，见 [RFC 0029](./0029-disk-properties.md)。
+- `disk` 的镜像仅从项目资产目录选择。`getFileHandle` MUST 返回与 `read` 的同一 `assetId` 对应的项目文件句柄。Editor 使用该句柄提交会话结束时的镜像变更，见 [RFC 0029](./0029-disk-properties.md)。
 - `program` 可使用宿主项目选择接口，见 [RFC 0025](./0025-fused-runtime.md)。
 
 ## 运行时

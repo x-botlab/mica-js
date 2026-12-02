@@ -6,7 +6,8 @@ import type {
   UnifiedDeviceManifest,
 } from '@mica-js/document/fused';
 import type { MemoryProgram, ProgramFiles, ProgramSources } from '@mica-js/sdk/fused';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createAssetDiskWriter } from '../providers/disk';
 import { startFusedDisplayGuest } from './display/guest';
 import { createFusedRuntime } from './host/runtime';
 import type {
@@ -352,10 +353,36 @@ describe('fused presentation props', () => {
   it('keeps writable disk I/O at session boundaries and re-reads the saved image', async () => {
     let stored = Uint8Array.of(1, 2, 3);
     let reads = 0;
+    const lookups: string[] = [];
     const writes: number[][] = [];
     const images: Uint8Array[] = [];
     let confirmWrite: (() => void) | undefined;
     let warming = true;
+    const writeDisk = createAssetDiskWriter({
+      async getFileHandle(id) {
+        lookups.push(id);
+        return {
+          async createWritable(options) {
+            expect(options).toEqual({ keepExistingData: false });
+            let pending: Uint8Array<ArrayBuffer>;
+            return {
+              async write(bytes) {
+                expect(bytes).toBeInstanceOf(Uint8Array);
+                pending = Uint8Array.from(bytes as Uint8Array);
+                writes.push([...pending]);
+              },
+              async close() {
+                await new Promise<void>((resolve) => {
+                  confirmWrite = resolve;
+                });
+                stored = pending;
+              },
+              async abort() {},
+            } as FileSystemWritableFileStream;
+          },
+        };
+      },
+    })!;
     const runtime = await start('edit', {
       manifest: {
         ...ASSET_MANIFEST,
@@ -375,14 +402,7 @@ describe('fused presentation props', () => {
           reads += 1;
           return stored;
         },
-        writeDisk: async (id, bytes) => {
-          expect(id).toBe('rom');
-          writes.push([...bytes]);
-          await new Promise<void>((resolve) => {
-            confirmWrite = resolve;
-          });
-          stored = Uint8Array.from(bytes);
-        },
+        writeDisk,
       },
     });
 
@@ -402,6 +422,7 @@ describe('fused presentation props', () => {
     expect(images.at(-1)).toBe(first);
     expect(reads).toBe(beforeRun + 1);
     expect(writes).toEqual([]);
+    expect(lookups).toEqual([]);
 
     let stopped = false;
     const stop = runtime.prepareDisplay({ mode: 'edit' }).then(() => {
@@ -409,6 +430,8 @@ describe('fused presentation props', () => {
     });
     await expect.poll(() => writes).toEqual([[42, 2, 3]]);
     expect(stopped).toBe(false);
+    expect(lookups).toEqual(['rom']);
+    expect([...stored]).toEqual([1, 2, 3]);
     confirmWrite!();
     await stop;
     expect(bytesOf(runtime.display.instances[0]!.props, 'rom')).toEqual([42, 2, 3]);
@@ -428,9 +451,29 @@ describe('fused presentation props', () => {
         [42, 84, 3],
       ]);
     expect(closed).toBe(false);
+    expect(lookups).toEqual(['rom', 'rom']);
+    expect([...stored]).toEqual([42, 2, 3]);
     confirmWrite!();
     await close;
     expect([...stored]).toEqual([42, 84, 3]);
+  });
+
+  it('aborts the project file stream when saving a disk fails', async () => {
+    const failure = new Error('Project file write failed');
+    const stream = {
+      write: vi.fn().mockRejectedValue(failure),
+      close: vi.fn(),
+      abort: vi.fn().mockResolvedValue(undefined),
+    };
+    const writeDisk = createAssetDiskWriter({
+      getFileHandle: async () => ({
+        createWritable: async () => stream as unknown as FileSystemWritableFileStream,
+      }),
+    })!;
+
+    await expect(writeDisk('rom', Uint8Array.of(1))).rejects.toBe(failure);
+    expect(stream.abort).toHaveBeenCalledWith(failure);
+    expect(stream.close).not.toHaveBeenCalled();
   });
 
   it('passes targeted program sources over RPC and reconstructs independent filesystem snapshots', async () => {

@@ -6,7 +6,7 @@
 
 `disk` 是统一器件的 ROM 镜像属性。每个非 `null` 的值引用一个镜像文件。框架在运行前读取原始字节，器件模型访问会话内的镜像。读写镜像在会话结束时保存。MUST / MUST NOT 表示强制要求。
 
-修订（2026-12-02）将镜像来源统一为宿主资产目录，使用资产身份解析镜像文件。
+修订（2026-12-02）将镜像来源统一为项目资产目录。工作台 Editor 通过资产文件句柄回写镜像，使变更保存到原项目文件。
 
 ## 声明
 
@@ -28,7 +28,7 @@
 
 ### 来源与实例覆盖
 
-`.sch` 的 `properties` 保存实例覆盖值。非 `null` 的值引用宿主资产目录中的单个镜像文件。镜像字节属于运行会话。[RFC 0024](./0024-fused-schematic-format.md)
+`.sch` 的 `properties` 保存实例覆盖值。非 `null` 的值引用项目资产目录中的单个镜像文件。镜像字节属于运行会话。[RFC 0024](./0024-fused-schematic-format.md)
 
 | 引用字段  | 类型   | 必填 | 约束         |
 | --------- | ------ | ---- | ------------ |
@@ -41,15 +41,15 @@
 - 框架 MUST 按 `assetId` 读取原始字节。展示名称可带任意扩展名或省略扩展名。[RFC 0028](./0028-workbench-host-resources.md)
 - 每个资产在同一会话最多绑定到一个读写属性。
 
-### 宿主保存接口
+### 镜像保存接口
 
-读写镜像使用无头运行的 `writeDisk` 回调，工作台从资产提供者的同名方法接入该回调。
+工作台的资产提供者通过 `getFileHandle(assetId)` 定位原项目文件，Editor 负责写入与提交。文件句柄合同见 [RFC 0028](./0028-workbench-host-resources.md)。无头运行的调用方通过 `writeDisk` 提供等效的保存能力。
 
 ```ts
 type DiskWriter = (assetId: string, bytes: Uint8Array) => Promise<void>;
 ```
 
-- 宿主 MUST 以完整的 `bytes` 原子替换该资产的内容，并保留 `assetId`。写入成功后完成 Promise。写入失败时拒绝 Promise 并保留该资产的原有内容。
+- 保存方 MUST 以完整的 `bytes` 原子替换该资产的内容，并保留 `assetId`。等待文件提交成功后完成 Promise。写入失败时拒绝 Promise 并保留该资产的原有内容。
 
 ## 运行时
 
@@ -65,7 +65,7 @@ type DiskWriter = (assetId: string, bytes: Uint8Array) => Promise<void>;
 ### 会话结束与回写
 
 - 仿真推进、暂停、继续和复位期间，镜像读写在内存中完成。框架 MUST NOT 在这些操作中访问宿主镜像文件。
-- 停止仿真或关闭会话时，框架先停止推进并释放模型，再比较读写镜像的最终字节与初始快照。内容发生变化时，框架 MUST 向宿主传入独立的完整镜像，并在宿主确认后完成结束操作。
+- 停止仿真或关闭会话时，框架先停止推进并释放模型，再比较读写镜像的最终字节与初始快照。内容发生变化时，框架 MUST 使用独立的完整镜像保存到原资产，并等待文件提交后完成结束操作。
 - 只读镜像、`null` 镜像、内容未变的读写镜像、预热会话及未采用的候选会话在结束时直接释放其内存。
 - 写入失败时，框架 MUST 报告属性诊断并使结束操作失败。每个镜像独立保存，已成功保存的其他镜像保持提交结果。
 
@@ -85,7 +85,7 @@ type DiskWriter = (assetId: string, bytes: Uint8Array) => Promise<void>;
 | `package/resource-limit`     | 镜像字节数超出 `maxBytes` 或宿主额度，拒绝编辑或准备                   |
 | `disk/source-resolve-failed` | 宿主资产不可读或未返回镜像字节，拒绝编辑或准备                         |
 | `disk/empty-image`           | 镜像文件为零字节，拒绝编辑或准备                                       |
-| `disk/write-unavailable`     | 绑定读写镜像时宿主缺少写入回调，拒绝准备                               |
+| `disk/write-unavailable`     | 工作台缺少文件句柄接入或无头运行缺少保存回调，拒绝准备读写镜像         |
 | `disk/duplicate-target`      | 多个读写镜像指向同一资产，拒绝准备                                     |
 | `disk/write-failed`          | 最终镜像不可用或资产写入失败，结束操作失败                             |
 | `model/invalid-interface`    | 模型 IR 声明同名属性，拒绝准备                                         |

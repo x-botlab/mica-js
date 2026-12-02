@@ -47,6 +47,7 @@ import {
 } from './runtime/observability';
 import type { IFusedObservabilityOptions, IFusedStartupSample } from './runtime/observability';
 import type { IWorkbenchAccessProvider } from './providers';
+import { createAssetDiskWriter } from './providers/disk';
 import type {
   IWorkbench,
   IWorkbenchCommandMap,
@@ -455,6 +456,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       })
     )
       return undefined;
+    const writeDisk = createAssetDiskWriter(options.assetProvider);
     const result = await createFusedRuntime({
       observability,
       ...(requestedAt === undefined ? {} : { requestedAt }),
@@ -475,9 +477,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
           throw new Error('No asset provider is configured');
         return options.assetProvider.read(request.reference.assetId, abort.signal);
       },
-      ...(options.assetProvider?.writeDisk === undefined
-        ? {}
-        : { writeDisk: options.assetProvider.writeDisk.bind(options.assetProvider) }),
+      ...(writeDisk === undefined ? {} : { writeDisk }),
       onDiagnostic: (diagnostic) => {
         if (generation !== runtimeGeneration) return;
         report(
