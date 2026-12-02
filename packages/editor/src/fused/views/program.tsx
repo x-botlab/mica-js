@@ -61,6 +61,7 @@ export function resourceAcceptsFile(
   memory: boolean,
   name: string,
 ): boolean {
+  if (descriptor.type === 'disk') return name.trim().length > 0;
   const extension = name.split('.').at(-1)?.toLowerCase() ?? '';
   if (extension === '' || extension === name.toLowerCase()) return false;
   const formats =
@@ -539,14 +540,16 @@ export function ResourceField(props: {
                 从项目选择…
               </button>
             )}
-            <button
-              onClick={() => {
-                setMenu(false);
-                setPackagePicker(true);
-              }}
-            >
-              从内置资源选择…
-            </button>
+            {descriptor.type !== 'disk' && (
+              <button
+                onClick={() => {
+                  setMenu(false);
+                  setPackagePicker(true);
+                }}
+              >
+                从内置资源选择…
+              </button>
+            )}
             {props.overridden && descriptor.default !== undefined && (
               <button
                 onClick={() => {
@@ -568,7 +571,7 @@ export function ResourceField(props: {
               </button>
             )}
           </ResourcePopover>
-          {packagePicker && (
+          {descriptor.type !== 'disk' && packagePicker && (
             <div className="mica-wb-resource-control">
               <select
                 aria-label="内置资源"

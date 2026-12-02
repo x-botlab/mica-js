@@ -26,7 +26,7 @@ import type { RuntimeModelClient, RuntimeModelEvent } from './models.js';
 import { MICA_HOST_API_VERSION } from './package.js';
 import { prepareFusedSession } from './prepare.js';
 import type { PreparedSession } from './prepare.js';
-import type { ResourceResolver } from './properties.js';
+import type { DiskWriter, ResourceResolver } from './properties.js';
 import { snapshotValue } from './values.js';
 
 export interface HeadlessRuntimeOptions {
@@ -42,6 +42,8 @@ export interface HeadlessRuntimeOptions {
   readonly resolveResource?: ResourceResolver;
   /** Per-instance resolved binary properties for this run. */
   readonly binaryOverrides?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
+  /** Saves changed writable ROM assets when the session ends. */
+  readonly writeDisk?: DiskWriter;
   /** Program project and template sources. */
   readonly programs?: import('./program.js').ProgramSources;
   /** Observer of every model event, installed before model initialization. */
@@ -96,7 +98,7 @@ export interface HeadlessRuntime {
   /** Replaces the session with fresh models built from the same captured bytes and modules. */
   reset(): Promise<void>;
   /** Releases the board, models, listeners and emitters; safe to call more than once. */
-  dispose(): Promise<void>;
+  dispose(options?: { readonly saveDisks?: boolean }): Promise<void>;
 }
 
 const DISCONNECTED = 'model/disconnected';
@@ -199,6 +201,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   readonly #batchExecution: boolean | undefined;
   readonly #onModelEvent: ((event: RuntimeModelEvent) => void) | undefined;
   readonly #onDiagnostic: DiagnosticSink | undefined;
+  readonly #writeDisk: DiskWriter | undefined;
   readonly #stateEmitter = new Emitter<RuntimeState>();
   readonly #diagnosticEmitter = new Emitter<RuntimeDiagnostic>();
   readonly #queue: (() => void)[] = [];
@@ -207,6 +210,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   #pumping = false;
   #pumpDone: Promise<void> | undefined;
   #modelInputAllowed = false;
+  #disposal: Promise<void> | undefined;
 
   readonly onDidChangeState: Event<RuntimeState> = this.#stateEmitter.event;
   readonly onDidReportDiagnostic: Event<RuntimeDiagnostic> = this.#diagnosticEmitter.event;
@@ -222,6 +226,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     this.#batchExecution = batchExecution;
     this.#onModelEvent = options.onModelEvent;
     this.#onDiagnostic = options.onDiagnostic;
+    this.#writeDisk = options.writeDisk;
     this.#session = this.#createSession();
   }
 
@@ -318,10 +323,12 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     this.#emitState();
   }
 
-  async dispose(): Promise<void> {
-    if (this.#status === 'disposed') {
-      return;
-    }
+  dispose(options?: { readonly saveDisks?: boolean }): Promise<void> {
+    const saveDisks = options?.saveDisks !== false;
+    return (this.#disposal ??= Promise.resolve().then(() => this.#dispose(saveDisks)));
+  }
+
+  async #dispose(saveDisks: boolean): Promise<void> {
     this.#setStatus('disposed');
     await this.#settle();
     const session = this.#session;
@@ -341,6 +348,44 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       }
       session.invalidate();
     }
+    const write = this.#writeDisk;
+    if (saveDisks && write !== undefined) {
+      const writes = [];
+      for (const instance of this.#prepared.instances) {
+        for (const { assetId, property, initial, bytes } of instance.writableDisks) {
+          if (bytes.byteLength !== initial.byteLength) {
+            problems.push(
+              diagnostic(
+                'disk/write-failed',
+                `Disk "${property}" is no longer writable.`,
+                instance.instanceId,
+              ),
+            );
+          } else if (bytes.some((byte, index) => byte !== initial[index])) {
+            writes.push({
+              instanceId: instance.instanceId,
+              assetId,
+              property,
+              bytes: bytes.slice(),
+            });
+          }
+        }
+      }
+      for (const { instanceId, assetId, property, bytes } of writes) {
+        try {
+          await write(assetId, bytes);
+        } catch (cause) {
+          problems.push(
+            diagnostic(
+              'disk/write-failed',
+              `Could not save disk "${property}": ${messageOf(cause)}`,
+              instanceId,
+            ),
+          );
+        }
+      }
+    }
+    for (const entry of problems) this.#diagnosticEmitter.fire(entry);
     this.#stateEmitter.dispose();
     this.#diagnosticEmitter.dispose();
     for (const entry of problems) {
@@ -747,6 +792,7 @@ export async function createHeadlessRuntime(
     hostApiVersion: MICA_HOST_API_VERSION,
     ...(options.resolveResource === undefined ? {} : { resolveResource: options.resolveResource }),
     ...(options.binaryOverrides === undefined ? {} : { binaryOverrides: options.binaryOverrides }),
+    writableDisks: options.writeDisk !== undefined,
     ...(options.programs === undefined ? {} : { programs: options.programs }),
     ...(options.onDiagnostic === undefined ? {} : { onDiagnostic: options.onDiagnostic }),
   });

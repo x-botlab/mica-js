@@ -34,6 +34,8 @@ export interface IAssetUploadRequest {
 export interface IAssetProvider {
   select(request: IAssetRequest): Promise<IAssetInfo | undefined>;
   read(assetId: string, signal: AbortSignal): Promise<Uint8Array>;
+  /** Returns a writable handle for the same project asset that `read` resolves. */
+  getFileHandle?(assetId: string): Promise<Pick<FileSystemFileHandle, 'createWritable'>>;
   /**
    * 写入用户上传的文件并返回可直接绑定的资产。宿主决定命名与替换规则；
    * 未实现时属性面板不提供上传入口。

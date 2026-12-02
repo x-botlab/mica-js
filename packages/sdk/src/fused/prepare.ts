@@ -18,7 +18,12 @@ import type {
 import { validateDeviceIR } from '@mica-js/device-model';
 import type { DeviceIR, ValueTypeIR } from '@mica-js/device-model';
 import { checkModelAgreement } from './agreement.js';
-import { DiagnosticBatch, FusedPreparationError, problem } from './diagnostics.js';
+import {
+  DiagnosticBatch,
+  FusedPreparationError,
+  PreparationError,
+  problem,
+} from './diagnostics.js';
 import type { DiagnosticSink, RuntimeDiagnostic } from './diagnostics.js';
 import type { FusedModelFactory } from './models.js';
 import { openDevicePackage, type VerifiedPackage } from './package.js';
@@ -27,6 +32,7 @@ import {
   resolveInstanceProperties,
   type BoardPropertyValue,
   type ResourceResolver,
+  type WritableDisk,
 } from './properties.js';
 
 export interface PrepareInput {
@@ -37,6 +43,7 @@ export interface PrepareInput {
   readonly loadModule: (files: PackageFiles, path: string) => Promise<unknown>;
   readonly resolveResource?: ResourceResolver;
   readonly binaryOverrides?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
+  readonly writableDisks?: boolean;
   readonly programs?: ProgramSources;
   readonly onDiagnostic?: DiagnosticSink;
   readonly hostApiVersion?: string;
@@ -62,6 +69,7 @@ export interface PreparedInstance {
   readonly props: Readonly<Record<string, unknown>>;
   /** IR-declared plain properties handed to the board. */
   readonly boardProps: Readonly<Record<string, BoardPropertyValue>>;
+  readonly writableDisks: readonly WritableDisk[];
 }
 
 export interface PreparedSession {
@@ -198,6 +206,7 @@ export async function prepareFusedSession(input: PrepareInput): Promise<Prepared
   }
 
   const instances: PreparedInstance[] = [];
+  const diskAssets = new Set<string>();
   for (const [index, instance] of document.instances.entries()) {
     const device = devices.get(instance.device);
     const model = device?.model;
@@ -226,11 +235,37 @@ export async function prepareFusedSession(input: PrepareInput): Promise<Prepared
         ...(input.resolveResource === undefined ? {} : { resolveResource: input.resolveResource }),
         ...(input.programs === undefined ? {} : { programs: input.programs }),
       });
+      for (const disk of resolution.writableDisks) {
+        const pointer = `/instances/${index}/properties/${disk.property}`;
+        if (input.writableDisks !== true) {
+          batch.add(
+            new PreparationError([
+              problem('disk/write-unavailable', 'No disk writer is configured.', pointer),
+            ]),
+            'disk/write-unavailable',
+            instance.id,
+          );
+        } else if (diskAssets.has(disk.assetId)) {
+          batch.add(
+            new PreparationError([
+              problem(
+                'disk/duplicate-target',
+                'A writable disk asset is already bound in this session.',
+                pointer,
+              ),
+            ]),
+            'disk/duplicate-target',
+            instance.id,
+          );
+        }
+        diskAssets.add(disk.assetId);
+      }
       instances.push({
         instanceId: instance.id,
         deviceId: instance.device,
         props: resolution.props,
         boardProps: resolution.boardProps,
+        writableDisks: resolution.writableDisks,
       });
     } catch (cause) {
       batch.add(cause, 'runtime/prepare-failed', instance.id);

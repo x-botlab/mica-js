@@ -58,6 +58,7 @@ export function presentationProps(
         break;
       case 'image':
       case 'binary':
+      case 'disk':
         if (value === null) {
           props[name] = null;
           continue;

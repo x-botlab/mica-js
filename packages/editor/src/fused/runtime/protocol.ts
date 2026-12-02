@@ -121,6 +121,7 @@ export interface IFusedInstancePresentation {
 /** Preparation request of the simulation guest: verify packages and describe the scene. */
 export interface IFusedPrepareRequest {
   readonly observation?: import('./observability').IFusedObservation;
+  readonly preparationId?: number;
   readonly document: FusedDocument;
   readonly mode: FusedDisplayMode;
   readonly deviceState?: readonly IFusedDeviceStateImage[];
@@ -144,6 +145,8 @@ export interface IFusedPrepareResult {
 /** Request that creates the models of one run session. */
 export interface IFusedLoadRequest {
   readonly observation?: import('./observability').IFusedObservation;
+  readonly preparationId?: number;
+  readonly writableDisks?: boolean;
   readonly document: FusedDocument;
   /** Fixed positive step of every advance, in picoseconds. */
   readonly step: TimePs;
@@ -288,6 +291,7 @@ export interface IFusedHostPackageService {
 /** Host resources the simulation guest reaches during preparation (RFC 0020 / RFC 0026). */
 export interface IFusedHostResourceService {
   readResource(request: ResourceRequest): Promise<Uint8Array>;
+  writeDisk(assetId: string, bytes: Uint8Array): Promise<void>;
   resolveProgramProject(projectId: string, target: ProgramTarget): Promise<ProgramArtifact>;
 }
 

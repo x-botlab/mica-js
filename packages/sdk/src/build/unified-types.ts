@@ -201,6 +201,14 @@ function propertyType(property: DevicePropertyDescriptor, used: Set<string>): st
       used.add('ReadonlyBytes');
       type = 'ReadonlyBytes';
       break;
+    case 'disk':
+      if (property.access === 'read-write') {
+        type = 'Uint8Array';
+      } else {
+        used.add('ReadonlyBytes');
+        type = 'ReadonlyBytes';
+      }
+      break;
     case 'firmware':
       used.add('FirmwareImage');
       type = 'FirmwareImage';

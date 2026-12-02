@@ -59,6 +59,21 @@ const manifest: UnifiedDeviceManifest = {
 };
 
 describe('renderDeviceDeclaration', () => {
+  it('projects disk access modes to their model byte types', () => {
+    const text = renderDeviceDeclaration({
+      manifest: {
+        ...manifest,
+        properties: {
+          factoryRom: { type: 'disk' },
+          writableRom: { type: 'disk', access: 'read-write', nullable: true },
+        },
+      },
+      manifestPath: 'package.json',
+    });
+    expect(text).toContain('readonly factoryRom: ReadonlyBytes;');
+    expect(text).toContain('readonly writableRom: Uint8Array | null;');
+  });
+
   it('declares the fixed global names with manifest-derived shapes', () => {
     const text = renderDeviceDeclaration({ manifest, manifestPath: 'package.json' });
     expect(text).toContain('declare global {');
