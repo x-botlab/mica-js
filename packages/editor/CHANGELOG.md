@@ -1,5 +1,19 @@
 # @mica-js/editor
 
+## 0.16.0
+
+### Minor Changes
+
+- e01a040: 支持器件 `disk` ROM 镜像属性。镜像按项目资产身份装载，仿真期间在内存中使用，读写镜像的变更由工作台在会话结束时保存至原项目文件。
+
+### Patch Changes
+
+- Updated dependencies [e01a040]
+  - @mica-js/document@0.5.0
+  - @mica-js/sdk@0.17.0
+  - @mica-js/simulator@2.16.3
+  - @mica-js/widget@0.6.1
+
 ## 0.15.1
 
 ### Patch Changes
