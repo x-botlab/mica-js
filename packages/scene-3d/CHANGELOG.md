@@ -1,5 +1,12 @@
 # @mica-js/scene-3d
 
+## 0.2.3
+
+### Patch Changes
+
+- Updated dependencies [51c4538]
+  - @mica-js/core@0.8.0
+
 ## 0.2.2
 
 ### Patch Changes

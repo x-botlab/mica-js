@@ -1,5 +1,16 @@
 # @mica-js/document
 
+## 0.4.0
+
+### Minor Changes
+
+- 51c4538: 提供器件注册表的兼容版本查询，并导出按 SemVer 范围和宿主 API 版本选择发行包的函数。
+
+### Patch Changes
+
+- Updated dependencies [51c4538]
+  - @mica-js/core@0.8.0
+
 ## 0.3.0
 
 ### Minor Changes

@@ -1,5 +1,18 @@
 # @mica-js/editor
 
+## 0.15.1
+
+### Patch Changes
+
+- 51c4538: 发布时使用提供兼容器件版本解析与日志转发的 SDK、文档、内核和 Widget 版本，使融合工作台能直接从 npm 安装并启动。
+- Updated dependencies [51c4538]
+- Updated dependencies [51c4538]
+  - @mica-js/document@0.4.0
+  - @mica-js/sdk@0.16.0
+  - @mica-js/core@0.8.0
+  - @mica-js/widget@0.6.0
+  - @mica-js/simulator@2.16.2
+
 ## 0.15.0
 
 ### Minor Changes
