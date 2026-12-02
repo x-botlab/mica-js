@@ -54,6 +54,7 @@ export interface IWorkbenchUI {
   readonly setCanvas: (canvas: ICanvasHandle | undefined) => void;
   readonly report: (diagnostic: IWorkbenchDiagnostic) => void;
   readonly error: (error: unknown) => void;
+  readonly failOperation: (operation: string, error: unknown) => void;
   readonly input: (instanceId: string, event: IViewInput) => void;
   readonly labelName: string;
   readonly setLabelName: (name: string) => void;
@@ -165,12 +166,15 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
   })();
   const layout =
     single === undefined || manifest === undefined ? undefined : ui.viewLayout(single.id);
-  const run = (task: Promise<unknown>) => {
-    void task.catch(ui.error);
+  const run = (operation: string, task: Promise<unknown>) => {
+    void task.catch((error: unknown) => ui.failOperation(operation, error));
   };
   const setProperty = (key: string, value: PropertyValue) => {
     if (single !== undefined)
-      run(ui.workbench.executeCommand('device.setProperty', { instanceId: single.id, key, value }));
+      run(
+        'device.setProperty',
+        ui.workbench.executeCommand('device.setProperty', { instanceId: single.id, key, value }),
+      );
   };
   /**
    * 上传只覆盖当前属性独占的资产。文档里还有其他属性引用同一个 UUID 时返回 `undefined`，
@@ -191,6 +195,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
     if (single === undefined || layout === undefined) setEmptyPropertiesCollapsed(collapsed);
     else
       run(
+        'view.setLayout',
         ui.changeViewLayout(single.id, {
           ...layout,
           properties: { ...layout.properties, collapsed },
@@ -237,7 +242,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
       <button
         title="恢复视图布局"
         aria-label="恢复视图布局"
-        onClick={() => run(ui.changeViewLayout(single.id, undefined))}
+        onClick={() => run('view.setLayout', ui.changeViewLayout(single.id, undefined))}
       >
         <Icon name="discard" />
       </button>
@@ -252,6 +257,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
         disabled={state.busy}
         onClick={() =>
           run(
+            'view.open',
             ui.workbench.executeCommand('view.open', {
               instanceId: view.instanceId,
               viewId: view.viewId,
@@ -297,21 +303,26 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
           return;
         if (event.code === 'Space' && state.mode === 'edit' && !state.readOnly && !state.busy) {
           event.preventDefault();
-          if (!event.repeat) run(ui.workbench.executeCommand('selection.rotate', { degrees: 90 }));
+          if (!event.repeat)
+            run(
+              'selection.rotate',
+              ui.workbench.executeCommand('selection.rotate', { degrees: 90 }),
+            );
           return;
         }
         if (!(event.ctrlKey || event.metaKey)) return;
         if (event.key.toLowerCase() === 's') {
           event.preventDefault();
-          run(ui.workbench.save());
+          run('document.save', ui.workbench.save());
         }
         if (event.key.toLowerCase() === 'z') {
           event.preventDefault();
-          run(ui.workbench.executeCommand(event.shiftKey ? 'document.redo' : 'document.undo'));
+          const command = event.shiftKey ? 'document.redo' : 'document.undo';
+          run(command, ui.workbench.executeCommand(command));
         }
         if (event.key.toLowerCase() === 'y') {
           event.preventDefault();
-          run(ui.workbench.executeCommand('document.redo'));
+          run('document.redo', ui.workbench.executeCommand('document.redo'));
         }
       }}
     >
@@ -331,6 +342,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
         onSelection={(targets) => ui.workbench.setSelection(targets)}
         onOpenProperties={() =>
           run(
+            'workbench.openContainer',
             ui.workbench.executeCommand('workbench.openContainer', {
               id: 'mica.properties',
               focus: true,
@@ -370,6 +382,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
         }}
         onInput={ui.input}
         onError={ui.error}
+        onOperationFailure={ui.failOperation}
         onFocus={ui.focus}
         onViewport={ui.viewport}
       >
@@ -377,7 +390,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
           state={state}
           registry={ui.contributions}
           context={ui.context}
-          onError={ui.error}
+          onOperationFailure={ui.failOperation}
         />
         <div className="mica-wb-canvas-status">
           {state.mode === 'run' && !state.busy && state.simulationStatus !== undefined && (
@@ -424,16 +437,6 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
               </div>
             )}
         </div>
-        {ui.diagnostics.some((diagnostic) => diagnostic.severity === 'error') && (
-          <button
-            className="mica-wb-problem-indicator"
-            onClick={() =>
-              run(ui.workbench.executeCommand('workbench.openContainer', { id: 'mica.problems' }))
-            }
-          >
-            {ui.diagnostics.filter((diagnostic) => diagnostic.severity === 'error').length} problems
-          </button>
-        )}
       </CanvasPart>
       {active !== undefined && (
         <SidebarPart
@@ -462,7 +465,9 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
             (view) => view.containerId === active.id && ui.contributions.visible(view),
           )}
           context={ui.context}
-          onClose={() => run(ui.workbench.executeCommand('workbench.closeContainer'))}
+          onClose={() =>
+            run('workbench.closeContainer', ui.workbench.executeCommand('workbench.closeContainer'))
+          }
           report={ui.report}
         >
           {active.id === 'mica.instances' && (
@@ -492,16 +497,26 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
                 }
                 annotation={annotation}
                 onRenameLabel={(labelId, name) =>
-                  run(ui.workbench.executeCommand('label.setName', { labelId, name }))
+                  run(
+                    'label.setName',
+                    ui.workbench.executeCommand('label.setName', { labelId, name }),
+                  )
                 }
                 onSetVoltage={(referenceId, voltage) =>
-                  run(ui.workbench.executeCommand('reference.setVoltage', { referenceId, voltage }))
+                  run(
+                    'reference.setVoltage',
+                    ui.workbench.executeCommand('reference.setVoltage', { referenceId, voltage }),
+                  )
                 }
                 onSetReferenceName={(referenceId, name) =>
-                  run(ui.workbench.executeCommand('reference.setName', { referenceId, name }))
+                  run(
+                    'reference.setName',
+                    ui.workbench.executeCommand('reference.setName', { referenceId, name }),
+                  )
                 }
                 onSetRotation={(referenceId, rotation) =>
                   run(
+                    'reference.setRotation',
                     ui.workbench.executeCommand('reference.setRotation', { referenceId, rotation }),
                   )
                 }
@@ -516,6 +531,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
                 onReset={(key) => {
                   if (single !== undefined)
                     run(
+                      'device.removeProperty',
                       ui.workbench.executeCommand('device.removeProperty', {
                         instanceId: single.id,
                         key,
@@ -531,7 +547,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
                   await ui.commitResource(single.id, key, single.properties?.[key], value, signal);
                 }}
                 onOpenProject={ui.openProject}
-                onError={ui.error}
+                onError={(error) => ui.failOperation('inspector.edit', error)}
                 collapsed={propertyCollapsed}
                 height={
                   multipleInfoViews ? (propertyHeight ?? layout?.properties.height) : undefined
@@ -547,6 +563,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
                       onPreview={setPropertyHeight}
                       onCommit={(height) =>
                         run(
+                          'view.setLayout',
                           ui.changeViewLayout(single.id, {
                             ...layout,
                             properties: { ...layout.properties, height },
@@ -563,7 +580,11 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
             </>
           )}
           {active.id === 'mica.problems' && (
-            <ProblemsView diagnostics={ui.diagnostics} onReveal={ui.reveal} />
+            <ProblemsView
+              diagnostics={ui.diagnostics}
+              instances={document.instances}
+              onReveal={ui.reveal}
+            />
           )}
         </SidebarPart>
       )}
@@ -575,8 +596,15 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
         problemCount={ui.diagnostics.length}
         onActivate={(id) => {
           if (id === state.activeContainer)
-            run(ui.workbench.executeCommand('workbench.closeContainer'));
-          else run(ui.workbench.executeCommand('workbench.openContainer', { id, focus: true }));
+            run(
+              'workbench.closeContainer',
+              ui.workbench.executeCommand('workbench.closeContainer'),
+            );
+          else
+            run(
+              'workbench.openContainer',
+              ui.workbench.executeCommand('workbench.openContainer', { id, focus: true }),
+            );
         }}
       />
       <FloatingViewsPart ui={ui} />

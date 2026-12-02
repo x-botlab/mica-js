@@ -88,7 +88,8 @@ export function HtmlViewsPart(props: {
   const [draft, setDraft] = useState<Readonly<Record<string, number | undefined>>>({});
   const ordering = useRef<string | undefined>(undefined);
   const running = ui.workbench.getState().mode === 'run' && !ui.workbench.getState().busy;
-  const run = (task: Promise<unknown>) => void task.catch(ui.error);
+  const run = (operation: string, task: Promise<unknown>) =>
+    void task.catch((error: unknown) => ui.failOperation(operation, error));
   const lastExpanded = layout.views
     .filter(
       (view) =>
@@ -124,6 +125,7 @@ export function HtmlViewsPart(props: {
   }, [running, instance.id, layout, ui]);
   const change = (viewId: string, patch: Partial<InstanceViewLayout['views'][number]>) =>
     run(
+      'view.setLayout',
       ui.changeViewLayout(instance.id, {
         ...layout,
         views: layout.views.map((view) => (view.viewId === viewId ? { ...view, ...patch } : view)),
@@ -165,7 +167,10 @@ export function HtmlViewsPart(props: {
                   const [item] = ordered.splice(source, 1);
                   if (item !== undefined) {
                     ordered.splice(target, 0, item);
-                    run(ui.changeViewLayout(instance.id, { ...layout, views: ordered }));
+                    run(
+                      'view.setLayout',
+                      ui.changeViewLayout(instance.id, { ...layout, views: ordered }),
+                    );
                   }
                 }}
                 onDragEnd={() => {
@@ -191,7 +196,10 @@ export function HtmlViewsPart(props: {
                       if (previous === undefined) return;
                       ordered[index - 1] = view;
                       ordered[index] = previous;
-                      run(ui.changeViewLayout(instance.id, { ...layout, views: ordered }));
+                      run(
+                        'view.setLayout',
+                        ui.changeViewLayout(instance.id, { ...layout, views: ordered }),
+                      );
                     }}
                   >
                     <Icon name="arrow-up" />
@@ -201,6 +209,7 @@ export function HtmlViewsPart(props: {
                     aria-label={`将${definition.title}设为浮动`}
                     onClick={() =>
                       run(
+                        'view.setLocation',
                         ui.workbench.executeCommand('view.setLocation', {
                           instanceId: instance.id,
                           viewId: view.viewId,
@@ -342,7 +351,7 @@ function FloatingView({
           view.viewId === handle.viewId ? { ...view, floatingBounds: constrain(value) } : view,
         ),
       })
-      .catch(ui.error);
+      .catch((error: unknown) => ui.failOperation('view.setLayout', error));
   const start = (event: React.PointerEvent<HTMLElement>, kind: 'move' | FloatingResizeEdge) => {
     if (event.button !== 0 || drag.current !== undefined) return;
     if (event.target instanceof Element && event.target.closest('button') !== null) return;
@@ -402,7 +411,7 @@ function FloatingView({
                   viewId: handle.viewId,
                   location: 'sidebar',
                 })
-                .catch(ui.error)
+                .catch((error: unknown) => ui.failOperation('view.setLocation', error))
             }
           >
             <Icon name="layout-sidebar-right" />

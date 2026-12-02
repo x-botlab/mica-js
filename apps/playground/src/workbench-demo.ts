@@ -440,8 +440,19 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
     status.textContent = `${mode} · ${saved}`;
   };
   result.onDidChangeState(update);
-  result.onDidReportDiagnostic((diagnostic) => {
-    if (diagnostic.severity === 'error') showError(`${diagnostic.code}: ${diagnostic.message}`);
+  result.onDidFailOperation(({ operation, error }) => {
+    const message =
+      operation === 'simulation.start'
+        ? '仿真启动失败'
+        : operation === 'simulation.stop'
+          ? '仿真停止失败'
+          : operation === 'simulation.restart'
+            ? '仿真重启失败'
+            : operation === 'document.save'
+              ? '文档保存失败'
+              : '操作失败';
+    console.error(message, error);
+    showError(`${message}。请在「问题」面板查看详情。`);
   });
   result.onDidRequestOpenProject(({ projectId }) => {
     status.textContent = `打开项目：${programProjects.get(projectId)?.project.title ?? projectId}`;

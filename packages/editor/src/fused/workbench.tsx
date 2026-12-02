@@ -46,6 +46,7 @@ import type {
   IWorkbenchContributions,
   IWorkbenchDiagnostic,
   IWorkbenchExtensionContext,
+  IWorkbenchOperationFailure,
   IWorkbenchOptions,
   IWorkbenchState,
   IWorkbenchTarget,
@@ -136,6 +137,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
   const selectionChanged = disposables.add(new Emitter<readonly IWorkbenchTarget[]>());
   const stateChanged = disposables.add(new Emitter<IWorkbenchState>());
   const diagnosticsChanged = disposables.add(new Emitter<IWorkbenchDiagnostic>());
+  const operationFailed = disposables.add(new Emitter<IWorkbenchOperationFailure>());
   const openProject = disposables.add(new Emitter<{ readonly projectId: string }>());
   const uiChanged = disposables.add(new Emitter<void>());
   const defaultAccessChanged = disposables.add(new Emitter<void>());
@@ -595,7 +597,6 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
           failures.length === 1
             ? reason
             : new AggregateError(failures, 'Failed to enter and release the run session');
-        error(failure);
         throw failure;
       } finally {
         busy = false;
@@ -896,6 +897,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     onDidChangeSelection: selectionChanged.event,
     onDidChangeState: stateChanged.event,
     onDidReportDiagnostic: diagnosticsChanged.event,
+    onDidFailOperation: operationFailed.event,
     onDidRequestOpenProject: openProject.event,
     getDocument: () => {
       assertReady();
@@ -1086,6 +1088,11 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     },
     report,
     error,
+    failOperation: (operation, reason) => {
+      if (disposed) return;
+      error(reason);
+      operationFailed.fire({ operation, code: errorCode(reason), error: reason });
+    },
     input: (instanceId, event: IViewInput) => {
       try {
         runtime?.display.input(instanceId, event);

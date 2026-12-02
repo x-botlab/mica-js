@@ -77,6 +77,7 @@ export interface ICanvasPartProps {
   readonly onDelete: () => Promise<void>;
   readonly onInput: (instanceId: string, input: IViewInput) => void;
   readonly onError: (error: unknown) => void;
+  readonly onOperationFailure: (operation: string, error: unknown) => void;
   readonly onFocus: (focused: boolean) => void;
   readonly onViewport: () => void;
   readonly children?: React.ReactNode;
@@ -165,8 +166,8 @@ export function CanvasPart(props: ICanvasPartProps) {
   const current = useRef(props);
   current.current = props;
 
-  const run = (task: Promise<void>) => {
-    void task.catch(props.onError);
+  const run = (operation: string, task: Promise<void>) => {
+    void task.catch((error: unknown) => props.onOperationFailure(operation, error));
   };
   const fit = () =>
     setViewport(fitViewport(props.document, props.devices, size.width, size.height));
@@ -397,11 +398,11 @@ export function CanvasPart(props: ICanvasPartProps) {
     }
     return best?.point ?? snap(point, alt);
   }
-  function commit(action: () => Promise<void>): void {
+  function commit(operation: string, action: () => Promise<void>): void {
     if (committing.current) return;
     committing.current = true;
     void action()
-      .catch(props.onError)
+      .catch((error: unknown) => props.onOperationFailure(operation, error))
       .finally(() => {
         committing.current = false;
       });
@@ -419,12 +420,14 @@ export function CanvasPart(props: ICanvasPartProps) {
       return;
     }
     if (props.state.tool !== 'wire') {
-      commit(() => props.onEndpoint(endpoint));
+      commit(props.state.tool === 'label' ? 'label.add' : 'reference.add', () =>
+        props.onEndpoint(endpoint),
+      );
       return;
     }
     if (connection === undefined) setConnection({ endpoint, bends: [] });
     else {
-      commit(async () => {
+      commit('wire.add', async () => {
         await props.onConnect(connection.endpoint, endpoint, connection.bends);
         setConnection(undefined);
         props.onCancel();
@@ -444,7 +447,7 @@ export function CanvasPart(props: ICanvasPartProps) {
       return;
     }
     pendingWireStart.current = endpoint;
-    commit(async () => {
+    commit('canvas.setTool', async () => {
       try {
         await props.onStartWire();
       } catch (error) {
@@ -502,7 +505,7 @@ export function CanvasPart(props: ICanvasPartProps) {
             setCandidates([]);
             cancelGesture();
             props.onCancel();
-            run(props.onDelete());
+            run('selection.delete', props.onDelete());
           }
         }}
         onPointerDown={(event) => {
@@ -552,7 +555,7 @@ export function CanvasPart(props: ICanvasPartProps) {
           }
           const placing = props.placement;
           if (placing !== undefined && !props.state.readOnly) {
-            commit(() => props.onPlace(placing, snap(point, event.altKey)));
+            commit('device.add', () => props.onPlace(placing, snap(point, event.altKey)));
             return;
           }
           if (props.state.tool !== 'select' && !props.state.readOnly) {
@@ -857,7 +860,7 @@ export function CanvasPart(props: ICanvasPartProps) {
               event.altKey,
             );
             if (position.x !== active.original.x || position.y !== active.original.y)
-              run(props.onMove(active.instanceId, position));
+              run('device.move', props.onMove(active.instanceId, position));
           } else if (active?.kind === 'wire') {
             const point = toScene(local(event), viewport);
             const delta = snap(
@@ -865,7 +868,9 @@ export function CanvasPart(props: ICanvasPartProps) {
               event.altKey,
             );
             if (delta.x !== 0 || delta.y !== 0)
-              commit(() => props.onMoveSegment(active.wireId, active.segment, delta));
+              commit('wire.moveSegment', () =>
+                props.onMoveSegment(active.wireId, active.segment, delta),
+              );
           } else if (active?.kind === 'text') {
             const point = toScene(local(event), viewport);
             const delta = snap(
@@ -873,7 +878,7 @@ export function CanvasPart(props: ICanvasPartProps) {
               event.altKey,
             );
             if (delta.x !== 0 || delta.y !== 0)
-              commit(() =>
+              commit('text.move', () =>
                 props.onMoveText(
                   active.target,
                   textDragOffset(props.document, props.devices, active.target, delta),
@@ -897,7 +902,7 @@ export function CanvasPart(props: ICanvasPartProps) {
                 event.altKey,
               );
               if (position.x !== active.original.x || position.y !== active.original.y)
-                commit(() => props.onMoveLabel(active.labelId, position));
+                commit('label.move', () => props.onMoveLabel(active.labelId, position));
             }
           } else if (active?.kind === 'reference') {
             if (active.moved) {
@@ -910,7 +915,7 @@ export function CanvasPart(props: ICanvasPartProps) {
                 event.altKey,
               );
               if (position.x !== active.original.x || position.y !== active.original.y)
-                commit(() => props.onMoveReference(active.referenceId, position));
+                commit('reference.move', () => props.onMoveReference(active.referenceId, position));
             } else {
               const reference = props.document.references.find(
                 (value) => value.id === active.referenceId,

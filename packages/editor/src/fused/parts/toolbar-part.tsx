@@ -7,7 +7,7 @@ export function ToolbarPart(props: {
   readonly state: IWorkbenchState;
   readonly registry: ContributionRegistry;
   readonly context: IWorkbenchExtensionContext;
-  readonly onError: (error: unknown) => void;
+  readonly onOperationFailure: (operation: string, error: unknown) => void;
 }) {
   const [more, setMore] = useState(false);
   const [controlling, setControlling] = useState(false);
@@ -79,20 +79,22 @@ export function ToolbarPart(props: {
   const overflow = items.slice(layout.count);
   const runMode = props.state.mode === 'run';
 
-  const control = (action: () => Promise<void>) => {
+  const control = (operation: string, action: () => Promise<void>) => {
     setMore(false);
     setControlling(true);
     void action()
-      .catch(props.onError)
+      .catch((error: unknown) => props.onOperationFailure(operation, error))
       .finally(() => setControlling(false));
   };
   const execute = (item: IWorkbenchToolbarItem) => {
     setMore(false);
     if (!props.registry.enabled(item)) return;
     try {
-      void Promise.resolve(item.execute(props.context)).catch(props.onError);
+      void Promise.resolve(item.execute(props.context)).catch((error: unknown) =>
+        props.onOperationFailure(item.id, error),
+      );
     } catch (error) {
-      props.onError(error);
+      props.onOperationFailure(item.id, error);
     }
   };
   const itemButton = (item: IWorkbenchToolbarItem) => (
@@ -128,7 +130,11 @@ export function ToolbarPart(props: {
         <button
           className="is-primary"
           disabled={props.state.busy || controlling}
-          onClick={() => control(() => props.context.workbench.setMode(runMode ? 'edit' : 'run'))}
+          onClick={() =>
+            control(runMode ? 'simulation.stop' : 'simulation.start', () =>
+              props.context.workbench.setMode(runMode ? 'edit' : 'run'),
+            )
+          }
         >
           <Icon name={runMode ? 'debug-stop' : 'play'} />
           {runMode ? '停止' : '运行'}
@@ -138,7 +144,9 @@ export function ToolbarPart(props: {
             disabled={props.state.busy || controlling}
             title="重启仿真"
             onClick={() =>
-              control(() => props.context.workbench.executeCommand('simulation.restart'))
+              control('simulation.restart', () =>
+                props.context.workbench.executeCommand('simulation.restart'),
+              )
             }
           >
             <Icon name="debug-restart" />
