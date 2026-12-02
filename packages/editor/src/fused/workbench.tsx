@@ -193,6 +193,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       document: options.document,
       ...(options.saveDocument === undefined ? {} : { saveDocument: options.saveDocument }),
       devices: options.deviceProvider,
+      deviceVersionPolicy: options.deviceVersionPolicy ?? 'compatible',
       access,
     });
   } catch (error) {

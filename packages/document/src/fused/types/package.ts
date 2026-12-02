@@ -14,6 +14,13 @@ export interface DeviceLock {
   readonly integrity: string;
 }
 
+/** Query for the highest available release compatible with a host. */
+export interface DeviceResolutionQuery {
+  readonly id: string;
+  readonly range: string;
+  readonly hostApiVersion: string;
+}
+
 /** One file of a release file list (RFC 0020). */
 export interface PackageFile {
   /** Original byte length. */
@@ -31,8 +38,10 @@ export interface PackageFiles {
   read(path: string): Promise<Uint8Array>;
 }
 
-/** Resolves a lock to the package bytes hosted by the current mode (RFC 0020). */
+/** Selects available releases and opens exact locks (RFC 0020). */
 export interface DeviceRegistry {
+  /** Selects a release by SemVer range and `engines.mica`. */
+  resolve?(query: DeviceResolutionQuery): Promise<DeviceLock>;
   open(lock: DeviceLock): Promise<PackageFiles>;
 }
 

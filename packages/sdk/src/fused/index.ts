@@ -85,6 +85,8 @@ export {
   openDevicePackage,
   satisfiesRange,
 } from './package.js';
+export type { DeviceReleaseCandidate } from './version-resolution.js';
+export { resolveCompatibleDeviceLock, selectDeviceRelease } from './version-resolution.js';
 
 export type { HeadlessRuntime, HeadlessRuntimeOptions, RuntimeState } from './runtime.js';
 export { createHeadlessRuntime, FusedRuntimeError } from './runtime.js';

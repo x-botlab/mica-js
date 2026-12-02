@@ -1,11 +1,6 @@
 import { toTimePs } from '@mica-js/core';
 import { Emitter } from '@mica-js/core/lifecycle';
-import {
-  parseFusedDocument,
-  type DeviceLock,
-  type PackageFile,
-  type PackageFiles,
-} from '@mica-js/document/fused';
+import { parseFusedDocument, type PackageFile, type PackageFiles } from '@mica-js/document/fused';
 import {
   createWorkbench,
   type IDeviceStateKey,
@@ -13,12 +8,17 @@ import {
   type IWorkbenchAccessProvider,
 } from '@mica-js/editor/fused';
 import '@mica-js/editor/fused/style.css';
-import type { ProgramArtifact, ProgramProject, ProgramTarget } from '@mica-js/sdk/fused';
+import { selectDeviceRelease } from '@mica-js/sdk/fused';
+import type {
+  DeviceReleaseCandidate,
+  ProgramArtifact,
+  ProgramProject,
+  ProgramTarget,
+} from '@mica-js/sdk/fused';
 import { ct117eFirmware } from '../workbench-assets.json';
 import './workbench-demo.css';
 
-interface ICatalogEntry {
-  readonly lock: DeviceLock;
+interface ICatalogEntry extends DeviceReleaseCandidate {
   readonly files: Readonly<Record<string, PackageFile>>;
   readonly directory: string;
 }
@@ -38,6 +38,7 @@ function parseCatalog(value: unknown): readonly ICatalogEntry[] {
       !record(item) ||
       !record(item.lock) ||
       !record(item.files) ||
+      typeof item.engineRange !== 'string' ||
       typeof item.directory !== 'string' ||
       !/^[a-z][a-z0-9-]*$/.test(item.directory)
     )
@@ -51,7 +52,12 @@ function parseCatalog(value: unknown): readonly ICatalogEntry[] {
         throw new Error(`Invalid package file ${path}`);
       files[path] = { size: file.size, integrity: file.integrity };
     }
-    return { lock: { id, version, integrity }, directory: item.directory, files };
+    return {
+      lock: { id, version, integrity },
+      directory: item.directory,
+      files,
+      engineRange: item.engineRange,
+    };
   });
 }
 async function fetchBytes(url: string, signal?: AbortSignal): Promise<Uint8Array> {
@@ -351,6 +357,9 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
       },
     },
     deviceProvider: {
+      async resolve(query) {
+        return selectDeviceRelease(query, catalog);
+      },
       async open(lock): Promise<PackageFiles> {
         const item = catalog.find(
           (entry) =>

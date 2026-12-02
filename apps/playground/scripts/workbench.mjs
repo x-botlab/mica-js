@@ -1,6 +1,8 @@
 import { cp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { TextDecoder } from 'node:util';
+import { parseUnifiedManifest } from '@mica-js/document/fused';
 import { readDirectoryPackage } from '@mica-js/sdk/fused/node';
 import { build, createServer } from 'vite';
 import { createCt117eCircuit, createMcuCircuit } from './workbench-circuits.mjs';
@@ -14,11 +16,12 @@ await rm(artifacts, { recursive: true, force: true });
 
 /** 预置器件包在 mica-devices 仓库发布后提交，这里只发布到静态目录，不重新编译。 */
 async function publishPackage(directory, source = resolve(fixtures, directory)) {
-  const { lock, files } = await readDirectoryPackage(source);
+  const { lock, files, read } = await readDirectoryPackage(source);
+  const manifest = parseUnifiedManifest(new TextDecoder().decode(await read('package.json')));
   const target = resolve(artifacts, directory);
   await mkdir(target, { recursive: true });
   await cp(source, target, { recursive: true });
-  return { lock, files, directory };
+  return { lock, files, directory, engineRange: manifest.engines.mica };
 }
 
 const devices = [];

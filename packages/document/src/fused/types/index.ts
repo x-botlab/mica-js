@@ -45,6 +45,7 @@ export type {
 } from './document';
 export type {
   DeviceLock,
+  DeviceResolutionQuery,
   PackageFile,
   PackageFiles,
   DeviceRegistry,

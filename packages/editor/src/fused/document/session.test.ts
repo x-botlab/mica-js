@@ -1,6 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DeviceLock, FusedDocument, InstanceViewLayout } from '@mica-js/document/fused';
 import { parseFusedDocument, parseStrictJson } from '@mica-js/document/fused';
+import { prepareFusedSession, selectDeviceRelease } from '@mica-js/sdk/fused';
+import type { DeviceResolutionQuery } from '@mica-js/document/fused';
 import { FusedDocumentSession, serializeFusedDocument } from './session';
 import type { IFusedDocumentSessionOptions } from './session';
 import type { FusedSessionError } from './errors';
@@ -17,9 +19,12 @@ import {
   ALLOW,
   createBench,
   connectedDocument,
+  createPackages,
   defaultPackages,
   denied,
+  emptyDocument,
   FLEX_MANIFEST,
+  LABEL_MANIFEST,
   LED,
   LED_MANIFEST,
   LED_V2_MANIFEST,
@@ -122,6 +127,85 @@ afterEach(() => {
   while (sessions.length > 0) {
     sessions.pop()?.dispose();
   }
+});
+
+describe('fused document compatible device versions', () => {
+  const updated = { ...LABEL_MANIFEST, version: '1.2.0', displayName: 'Updated label' };
+  const incompatible = { ...LABEL_MANIFEST, version: '1.3.0', engines: { mica: '^2.0.0' } };
+
+  function setup() {
+    const manifests = [LABEL_MANIFEST, updated, incompatible];
+    const packages = createPackages(manifests.map((manifest) => ({ manifest })));
+    const { id, version, integrity } = packages.lock(LABEL_MANIFEST);
+    const document: FusedDocument = {
+      ...emptyDocument(),
+      dependencies: { [id]: { version, integrity } },
+      instances: [
+        { id: LED_ID, device: id, designator: 'U1', placement: { x: 0, y: 0, rotation: 0 } },
+        { id: SWITCH_ID, device: id, designator: 'U2', placement: { x: 20, y: 0, rotation: 0 } },
+      ],
+    };
+    const bench = createBench({ document, packages });
+    return { bench, id, packages, original: document.dependencies[id] };
+  }
+
+  it('shares one resolution with runtime preparation and saves it only with a document change', async () => {
+    const { bench, id, packages, original } = setup();
+    const resolve = vi.fn((query: DeviceResolutionQuery) =>
+      Promise.resolve(
+        selectDeviceRelease(
+          query,
+          [LABEL_MANIFEST, updated, incompatible].map((manifest) => ({
+            lock: packages.lock(manifest),
+            engineRange: manifest.engines.mica,
+          })),
+        ),
+      ),
+    );
+    const devices = { ...packages.registry, resolve };
+    const session = await open({ ...bench.options(), devices, deviceVersionPolicy: 'compatible' });
+    const lock = packages.lock(updated);
+    expect(session.getDevices().getLoaded(id)?.lock).toEqual(lock);
+    const runtime = await prepareFusedSession({
+      document: session.getDocument(),
+      registry: devices,
+      loadModule: vi.fn(),
+    });
+    expect(runtime.devices.get(id)?.lock).toEqual(lock);
+    expect(resolve).toHaveBeenCalledExactlyOnceWith({
+      id,
+      range: '^1.0.0',
+      hostApiVersion: '1.0.0',
+    });
+    expect(session.getState().dirty).toBe(false);
+    await session.save();
+    expect(parseFusedDocument(bench.files.text(URI)).dependencies[id]).toEqual(original);
+    await session.moveInstance(LED_ID, { x: 5, y: 0 });
+    await session.save();
+    expect(parseFusedDocument(bench.files.text(URI)).dependencies[id]).toEqual({
+      version: lock.version,
+      integrity: lock.integrity,
+    });
+  });
+
+  it('reports lookup failure without silently running the old lock and allows exact mode', async () => {
+    const { bench, id, packages, original } = setup();
+    const resolve = vi.fn(async () => {
+      throw new Error('Catalog unavailable');
+    });
+    const devices = { ...packages.registry, resolve };
+    const session = await open({ ...bench.options(), devices, deviceVersionPolicy: 'compatible' });
+    expect(session.getPreparationError()?.problems).toMatchObject([
+      { code: 'package/resolution-failed', message: 'Catalog unavailable' },
+    ]);
+    expect(session.getDocument().dependencies[id]).toEqual(original);
+    expect(session.getState()).toMatchObject({ canEditContent: false, canEditLayout: false });
+    await expect(session.setRunning(true)).rejects.toMatchObject({ code: 'device/unavailable' });
+    expect(packages.counters.opens).toBe(0);
+    const locked = await open({ ...bench.options(), devices, deviceVersionPolicy: 'locked' });
+    expect(locked.getDevices().getLoaded(id)?.lock).toEqual(packages.lock(LABEL_MANIFEST));
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('fused canvas editing transactions', () => {

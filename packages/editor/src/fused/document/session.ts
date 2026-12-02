@@ -24,6 +24,7 @@ import type {
   Point2D,
   PropertyValue,
 } from '@mica-js/document/fused';
+import { resolveCompatibleDeviceLock } from '@mica-js/sdk/fused';
 import type {
   AccessDecision,
   IDeviceProvider,
@@ -65,6 +66,8 @@ export interface IFusedDocumentSessionOptions {
   readonly saveDocument?: (document: FusedDocument) => Promise<void>;
   /** Locked package registry; the session owns its verified cache. */
   readonly devices: IDeviceProvider;
+  /** Resolves compatible releases once on open when enabled. Defaults to `locked`. */
+  readonly deviceVersionPolicy?: 'compatible' | 'locked';
   readonly access: IWorkbenchAccessProvider;
   /** Maximum number of undo steps kept; defaults to 200. */
   readonly historyLimit?: number;
@@ -110,6 +113,7 @@ export class FusedDocumentSession {
   readonly #saveDocument: ((document: FusedDocument) => Promise<void>) | undefined;
   readonly #access: IWorkbenchAccessProvider;
   readonly #packages: DeviceCache;
+  readonly #resolutionError: FusedSessionError | undefined;
   readonly #createId: () => string;
   readonly #historyLimit: number;
   readonly #subscriptions = new DisposableStore();
@@ -120,6 +124,7 @@ export class FusedDocumentSession {
   readonly #contentKeys = new WeakMap<FusedDocument, string>();
   #document: FusedDocument;
   #savedKey: string;
+  #pendingResolvedLocks: boolean;
   #past: IHistoryEntry[] = [];
   #future: IHistoryEntry[] = [];
   #decisions: IDocumentAccess;
@@ -138,14 +143,18 @@ export class FusedDocumentSession {
     options: IFusedDocumentSessionOptions,
     document: FusedDocument,
     decisions: IDocumentAccess,
+    pendingResolvedLocks: boolean,
+    resolutionError: FusedSessionError | undefined,
   ) {
     this.#saveDocument = options.saveDocument;
     this.#access = options.access;
     this.#packages = new DeviceCache(options.devices);
+    this.#resolutionError = resolutionError;
     this.#createId = options.createId ?? (() => globalThis.crypto.randomUUID());
     this.#historyLimit = options.historyLimit ?? DEFAULT_HISTORY_LIMIT;
     this.#document = document;
     this.#savedKey = canonicalJson(document);
+    this.#pendingResolvedLocks = pendingResolvedLocks;
     this.#decisions = decisions;
   }
 
@@ -165,8 +174,23 @@ export class FusedDocumentSession {
     } catch (cause) {
       throw toSessionError(cause, 'edit/invalid-document');
     }
+    const original = document;
+    let resolutionError: FusedSessionError | undefined;
+    if (options.deviceVersionPolicy === 'compatible' && options.devices.resolve !== undefined) {
+      try {
+        document = await resolveDocumentDevices(original, options.devices);
+      } catch (cause) {
+        resolutionError = toSessionError(cause, 'device/unavailable');
+      }
+    }
     const decisions = await evaluateDecisions(options.access, document);
-    const session = new FusedDocumentSession(options, document, decisions);
+    const session = new FusedDocumentSession(
+      options,
+      document,
+      decisions,
+      document !== original,
+      resolutionError,
+    );
     await session.#start();
     session.#subscriptions.add(
       options.access.onDidChange(() => {
@@ -200,8 +224,8 @@ export class FusedDocumentSession {
       dirty: this.#documentKey(this.#document) !== this.#savedKey,
       readOnly,
       running: this.#running,
-      canEditContent: !readOnly && !this.#running,
-      canEditLayout: !readOnly,
+      canEditContent: !readOnly && this.#resolutionError === undefined && !this.#running,
+      canEditLayout: !readOnly && this.#resolutionError === undefined,
       access: this.#decisions,
     };
   }
@@ -235,6 +259,7 @@ export class FusedDocumentSession {
   /** Manifests, geometry and verified files of every device the document uses. */
   getPreparedDevices(): Promise<ReadonlyMap<string, IPreparedDevice>> {
     return this.#enqueue(async () => {
+      if (this.#resolutionError !== undefined) throw this.#resolutionError;
       const prepared = await this.#packages.prepareDocument(this.#document);
       this.#prepared = sameDevices(this.#prepared, prepared) ? this.#prepared : prepared;
       return this.#prepared;
@@ -265,6 +290,7 @@ export class FusedDocumentSession {
         if (!decision.allowed) {
           throw accessDenied('access/run-denied', decision);
         }
+        if (this.#resolutionError !== undefined) throw this.#resolutionError;
       }
       if (running === this.#running) {
         this.#publishState();
@@ -478,6 +504,7 @@ export class FusedDocumentSession {
           'save/unavailable',
           'The host does not provide document saving.',
         );
+      if (this.#pendingResolvedLocks && this.#documentKey(document) === this.#savedKey) return;
       try {
         await this.#saveDocument(document);
       } catch (cause) {
@@ -485,6 +512,7 @@ export class FusedDocumentSession {
       }
       this.#assertAlive();
       this.#savedKey = this.#documentKey(document);
+      this.#pendingResolvedLocks = false;
       this.#publishState();
     });
   }
@@ -538,6 +566,7 @@ export class FusedDocumentSession {
 
   async #start(): Promise<void> {
     try {
+      if (this.#resolutionError !== undefined) throw this.#resolutionError;
       const verified = await verifyFusedDocument(this.#document, this.#packages);
       this.#document = verified.document;
       this.#prepared = verified.devices;
@@ -566,6 +595,7 @@ export class FusedDocumentSession {
       // A provider change that is still being evaluated blocks the write before any work is done.
       await this.#settleAccess();
       this.#requireEdit(mode);
+      if (this.#resolutionError !== undefined) throw this.#resolutionError;
       const current = this.#document;
       const built = await build(current);
       const verified = await verifyFusedDocument(built.document, this.#packages, {
@@ -972,6 +1002,24 @@ function sameDevices(
     }
   }
   return true;
+}
+
+async function resolveDocumentDevices(
+  document: FusedDocument,
+  registry: IDeviceProvider,
+): Promise<FusedDocument> {
+  const ids = new Set(document.instances.map((instance) => instance.device));
+  const dependencies = { ...document.dependencies };
+  let changed = false;
+  for (const id of ids) {
+    const dependency = document.dependencies[id];
+    if (dependency === undefined) continue;
+    const lock = await resolveCompatibleDeviceLock(registry, { id, ...dependency });
+    if (lock.version === dependency.version) continue;
+    dependencies[id] = { version: lock.version, integrity: lock.integrity };
+    changed = true;
+  }
+  return changed ? parseFusedDocument({ ...document, dependencies }) : document;
 }
 
 function canonicalJson(value: unknown): string {
