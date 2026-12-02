@@ -22,9 +22,27 @@ import { createHostModelRouter } from './model';
 import { createDeviceState } from './device-state';
 import type { IFusedDisplayPrepareInput, IFusedRuntime, IFusedRuntimeOptions } from './types';
 import type { IFusedWorkerFactories } from './types';
-import { FusedBridgeError, mapWireFailure } from '../wire';
+import { FusedBridgeError, mapWireFailure, messageOf } from '../wire';
+import { loggedStartupFailures, startStartupSpan, writeFusedLog } from '../observability';
+import type {
+  FusedLogSource,
+  FusedStartupKind,
+  FusedStartupOutcome,
+  IFusedBootCompletion,
+  IFusedObservation,
+  IFusedStartupSample,
+} from '../observability';
 
 const IDLE: IFusedSessionState = Object.freeze({ status: 'idle', simTime: timePs(0) });
+let nextRun = 0;
+let nextSession = 0;
+
+interface IStartup {
+  readonly context: IFusedObservation;
+  readonly end: () => number;
+  awaitingFirstStep: boolean;
+  reportedError: boolean;
+}
 
 /** Creates the runtime bridge of one workbench from a document, a registry and a fixed step. */
 export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise<IFusedRuntime> {
@@ -33,7 +51,20 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
   const diagnostics = new Emitter<RuntimeDiagnostic>();
   const overlays = new Emitter<IFusedOverlayFrame>();
   const states = new Emitter<IFusedSessionState>();
-  const report = (entry: RuntimeDiagnostic): void => {
+  const observer = options.observability;
+  let startup: IStartup | undefined;
+  let sessionId: string | undefined;
+  let runId: string | undefined;
+  let armedForDisconnect = false;
+  let closed = false;
+  const report = (entry: RuntimeDiagnostic, source: FusedLogSource = 'workbench'): void => {
+    const level =
+      entry.code !== 'runtime/guest-error' &&
+      (source === 'audio' || source === 'display' || entry.code === 'runtime/presentation-failed')
+        ? 'warn'
+        : 'error';
+    if (level === 'error' && startup !== undefined) startup.reportedError = true;
+    writeFusedLog(observer, source, { ...ids(), ...entry, level, scope: 'diagnostic', data: [] });
     diagnostics.fire(entry);
     options.onDiagnostic?.(entry);
   };
@@ -45,11 +76,29 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     ...(options.resolveResource === undefined ? {} : { resolveResource: options.resolveResource }),
     ...(options.programs === undefined ? {} : { programs: options.programs }),
     onDiagnostic: report,
+    ...(observer === undefined
+      ? {}
+      : {
+          observability: { ...observer, onSample: recordSample },
+        }),
+    onDisconnect: (source) => {
+      if (!armedForDisconnect || closed) return;
+      writeFusedLog(observer, source, {
+        ...ids(),
+        level: 'error',
+        scope: 'connection',
+        code: 'runtime/guest-disconnected',
+        message: 'Guest connection closed unexpectedly',
+        data: [],
+      });
+      finishStartup('failure');
+    },
   });
+  armedForDisconnect = true;
   const models = createHostModelRouter(connection.simulation);
   const displayHost = createFusedDisplay({
     proxy: connection.display,
-    onDiagnostic: report,
+    onDiagnostic: (entry) => report(entry, 'display'),
     onOverlay: (frame) => {
       overlays.fire(frame);
       options.onOverlay?.(frame);
@@ -61,7 +110,6 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
   let prepared: readonly IFusedInstancePresentation[] = [];
   let mode: 'edit' | 'run' | undefined;
   let preparation = 0;
-  let closed = false;
   let disposal: Promise<void> | undefined;
   const clients = new Map<string, IFusedModelClient>();
   const deviceState =
@@ -80,7 +128,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     return next;
   }
 
-  const stopState = connection.simulation.onDidChangeState((next) => setState(next));
+  const stopState = connection.simulation.onDidChangeState(setState);
   /**
    * 宿主能主动报告产物变化时按通知作废缓存；没有这条通道时退回「每次进入运行前重新解析」，
    * 否则代码工程重新编译并发布的固件进不了下一次运行。
@@ -106,19 +154,128 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     dispose,
   };
   try {
-    await prepareDisplay({ mode: options.mode ?? 'edit' });
+    await prepareDisplay({
+      mode: options.mode ?? 'edit',
+      ...(options.requestedAt === undefined ? {} : { requestedAt: options.requestedAt }),
+    });
   } catch (cause) {
     await dispose().catch(() => undefined);
     throw cause;
   }
   return runtime;
 
-  function setState(next: IFusedSessionState): void {
+  function setState(next: IFusedSessionState, boot?: IFusedBootCompletion): void {
+    if (boot !== undefined && startup?.context.runId === boot.runId)
+      finishStartup(boot.outcome, undefined, boot.warmup);
     if (next.status === 'running') connection.audio.resume();
     else connection.audio.suspend();
     if (next.status === state.status && next.simTime === state.simTime) return;
     state = next;
     states.fire(next);
+  }
+
+  function ids() {
+    return {
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(runId === undefined ? {} : { runId }),
+    };
+  }
+
+  function observation(): IFusedObservation | undefined {
+    if (observer === undefined) return undefined;
+    return (
+      startup?.context ?? {
+        debug: observer.logLevel === 'debug',
+        performance: observer.performance === true,
+      }
+    );
+  }
+
+  function recordSample(sample: IFusedStartupSample): void {
+    if (observer?.performance !== true) return;
+    try {
+      observer.onSample?.(sample);
+    } catch (cause) {
+      console.error('[mica] Workbench performance sink failed', cause);
+    }
+  }
+
+  function beginStartup(kind: FusedStartupKind, requestedAt?: number): IStartup | undefined {
+    if (observer === undefined) return undefined;
+    finishStartup('cancelled');
+    if (kind !== 'resume' || sessionId === undefined) sessionId = `s${++nextSession}`;
+    runId = `r${++nextRun}`;
+    const context = {
+      debug: observer.logLevel === 'debug',
+      performance: observer.performance === true,
+      runId,
+      sessionId,
+      kind,
+    };
+    startup = {
+      context,
+      end: startStartupSpan('workbench-startup', context.performance, requestedAt),
+      awaitingFirstStep: false,
+      reportedError: false,
+    };
+    writeFusedLog(observer, 'workbench', {
+      ...ids(),
+      level: 'info',
+      scope: 'startup',
+      code: 'runtime/start-requested',
+      message: 'Simulation start requested',
+      fields: { kind },
+      data: [],
+    });
+    return startup;
+  }
+
+  function finishStartup(
+    outcome: FusedStartupOutcome,
+    cause?: unknown,
+    warmup?: IFusedBootCompletion['warmup'],
+  ): void {
+    if (startup === undefined) return;
+    const { context, end, reportedError } = startup;
+    const fields = ids();
+    startup = undefined;
+    const durationMs = end();
+    recordSample({
+      ...fields,
+      phase: 'workbench-startup',
+      outcome,
+      durationMs,
+      ...(context.kind === undefined ? {} : { kind: context.kind }),
+      ...(warmup === undefined ? {} : { warmup }),
+    });
+    if (outcome === 'cancelled')
+      writeFusedLog(observer, 'workbench', {
+        ...fields,
+        level: 'info',
+        scope: 'startup',
+        code: 'runtime/start-cancelled',
+        message: 'Simulation start cancelled',
+        fields: { durationMs },
+        data: [],
+      });
+    if (outcome === 'failure' && cause !== undefined) {
+      if (!reportedError)
+        writeFusedLog(observer, 'workbench', {
+          ...fields,
+          level: 'error',
+          scope: 'startup',
+          code: cause instanceof FusedBridgeError ? cause.code : 'runtime/start-failed',
+          message: messageOf(cause),
+          data: [],
+        });
+      if (observer?.onLog !== undefined && typeof cause === 'object' && cause !== null)
+        loggedStartupFailures.add(cause);
+    }
+  }
+
+  async function startAdvancing(attempt: IStartup | undefined): Promise<void> {
+    if (attempt !== undefined && startup === attempt) attempt.awaitingFirstStep = true;
+    await mapWireFailure(() => connection.simulation.resume(attempt?.context));
   }
 
   function assertOpen(): void {
@@ -165,6 +322,21 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     input: IFusedDisplayPrepareInput,
   ): Promise<readonly IFusedInstancePresentation[]> {
     assertOpen();
+    if (input.mode === 'edit') finishStartup('cancelled');
+    const startupAttempt =
+      input.mode === 'run' ? beginStartup('start', input.requestedAt) : undefined;
+    try {
+      return await prepareMode(input, startupAttempt);
+    } catch (cause) {
+      if (startup === startupAttempt) finishStartup('failure', cause);
+      throw cause;
+    }
+  }
+
+  async function prepareMode(
+    input: IFusedDisplayPrepareInput,
+    startupAttempt: IStartup | undefined,
+  ) {
     const attempt = ++preparation;
     connection.audio.suspend();
     connection.audio.clear();
@@ -177,10 +349,12 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     }
     const boot = input.mode === 'run' ? await deviceState?.read() : undefined;
     if (!current()) return prepared;
+    const context = observation();
     const described = await mapWireFailure(() =>
       connection.simulation.prepare({
         document: options.document,
         mode: input.mode,
+        ...(context === undefined ? {} : { observation: context }),
         ...(boot === undefined ? {} : { deviceState: boot.requests.map(copyImage) }),
       }),
     );
@@ -190,6 +364,8 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
       await mapWireFailure(() => connection.simulation.dispose());
       if (!current()) return prepared;
       deviceState?.clear();
+      sessionId = undefined;
+      runId = undefined;
     }
     // Factories run before the models exist, so their subscriptions observe the initial events.
     await displayHost.prepare({ mode: input.mode }, described.instances);
@@ -204,6 +380,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
           connection.simulation.load({
             document: options.document,
             step: options.step,
+            ...(context === undefined ? {} : { observation: context }),
             ...(boot === undefined
               ? {}
               : {
@@ -240,7 +417,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     displayHost.display.invalidate();
     if (input.mode === 'run') {
       // A run session starts advancing once every presentation subscribed to its model.
-      await mapWireFailure(() => connection.simulation.resume());
+      await startAdvancing(startupAttempt);
     }
     return prepared;
   }
@@ -254,10 +431,12 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
   async function warmup(): Promise<void> {
     assertOpen();
     if (mode !== 'edit') return;
+    const context = observation();
     await mapWireFailure(() =>
       connection.simulation.warmup({
         document: options.document,
         step: options.step,
+        ...(context === undefined ? {} : { observation: context }),
         ...(options.batchExecution === undefined ? {} : { batchExecution: options.batchExecution }),
       }),
     );
@@ -265,12 +444,21 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
 
   async function resume(): Promise<void> {
     assertRun('resume');
-    await mapWireFailure(() => connection.simulation.resume());
+    if (state.status === 'starting' || state.status === 'running' || startup?.awaitingFirstStep)
+      return;
+    const attempt = beginStartup('resume');
+    try {
+      await startAdvancing(attempt);
+    } catch (cause) {
+      if (startup === attempt) finishStartup('failure', cause);
+      throw cause;
+    }
   }
 
   async function pause(): Promise<void> {
     if (closed || mode !== 'run') return;
     await mapWireFailure(() => connection.simulation.pause());
+    if (startup?.awaitingFirstStep) finishStartup('cancelled');
     await deviceState?.checkpoint(
       state.status === 'faulted'
         ? undefined
@@ -290,6 +478,16 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
       await prepareDisplay({ mode: 'run' });
       return;
     }
+    const startupAttempt = beginStartup('restart');
+    try {
+      await resetModels(startupAttempt);
+    } catch (cause) {
+      if (startup === startupAttempt) finishStartup('failure', cause);
+      throw cause;
+    }
+  }
+
+  async function resetModels(startupAttempt: IStartup | undefined): Promise<void> {
     connection.audio.suspend();
     connection.audio.clear();
     const attempt = ++preparation;
@@ -304,7 +502,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     await displayHost.activate();
     if (!current()) return;
     displayHost.display.invalidate();
-    await mapWireFailure(() => connection.simulation.resume());
+    await startAdvancing(startupAttempt);
   }
 
   function dispose(): Promise<void> {
@@ -312,6 +510,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     disposal = control(async () => {
       if (deviceState !== undefined) await pause();
       closed = true;
+      finishStartup('cancelled');
       connection.audio.dispose();
       stopDeviceState?.();
       deviceState?.dispose();

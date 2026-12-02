@@ -4,6 +4,8 @@ import type { Event } from '@mica-js/core/lifecycle';
 import type { IFusedAudioOptions, IFusedAudioControls } from '../audio';
 import type { DeviceRegistry, FusedDocument } from '@mica-js/document/fused';
 import type { ProgramSources, ResourceResolver, RuntimeDiagnostic } from '@mica-js/sdk/fused';
+import type { SandboxWorkerError } from '@mica-js/sandbox';
+import type { IFusedObservabilityOptions } from '../observability';
 import type {
   FusedDisplayMode,
   FusedSimulationPacing,
@@ -20,6 +22,7 @@ import type {
 export interface IFusedWorker {
   readonly state: 'ready' | 'terminated';
   readonly ready: Promise<void>;
+  onError?(listener: (error: SandboxWorkerError) => void): () => void;
   postMessage(message: unknown, options?: readonly Transferable[]): void;
   terminate(reason?: string): Promise<void>;
 }
@@ -39,6 +42,8 @@ export interface IFusedWorkerFactories {
 
 /** Request that mounts presentation for one mode. */
 export interface IFusedDisplayPrepareInput {
+  /** Optional request time in the host's Performance timeline. */
+  readonly requestedAt?: number;
   /**
    * `run` mounts models first and hands every presentation its model client; `edit` releases the
    * models and prepares the same instances without a model.
@@ -68,6 +73,9 @@ export interface IFusedDisplay {
 }
 
 export interface IFusedRuntimeOptions {
+  readonly observability?: IFusedObservabilityOptions;
+  /** Optional request time for an initial run, in the host's Performance timeline. */
+  readonly requestedAt?: number;
   readonly deviceStateProvider?: import('./device-state').IDeviceStateProvider;
   /** Caller-owned browser context; resume it directly within a user gesture for autoplay. */
   readonly audio?: IFusedAudioOptions;

@@ -120,6 +120,7 @@ export interface IFusedInstancePresentation {
 
 /** Preparation request of the simulation guest: verify packages and describe the scene. */
 export interface IFusedPrepareRequest {
+  readonly observation?: import('./observability').IFusedObservation;
   readonly document: FusedDocument;
   readonly mode: FusedDisplayMode;
   readonly deviceState?: readonly IFusedDeviceStateImage[];
@@ -142,6 +143,7 @@ export interface IFusedPrepareResult {
 
 /** Request that creates the models of one run session. */
 export interface IFusedLoadRequest {
+  readonly observation?: import('./observability').IFusedObservation;
   readonly document: FusedDocument;
   /** Fixed positive step of every advance, in picoseconds. */
   readonly step: TimePs;
@@ -154,6 +156,7 @@ export interface IFusedLoadRequest {
 
 /** Request that prepares the boot path ahead of a run session. */
 export interface IFusedWarmupRequest {
+  readonly observation?: import('./observability').IFusedObservation;
   readonly document: FusedDocument;
   /** Fixed positive step of every advance, in picoseconds. */
   readonly step: TimePs;
@@ -243,7 +246,7 @@ export interface IFusedSimulationService {
    */
   warmup(request: IFusedWarmupRequest): Promise<void>;
   step(): Promise<IFusedSessionState>;
-  resume(): Promise<void>;
+  resume(observation?: import('./observability').IFusedObservation): Promise<void>;
   /** Stops advancement synchronously; the RPC result acknowledges the paused state. */
   pause(): void;
   reset(): Promise<void>;
@@ -258,7 +261,12 @@ export interface IFusedSimulationService {
   invalidatePrograms(projectId?: string, fingerprint?: string): Promise<void>;
   call(instanceId: string, method: string, params: Value): Promise<Value>;
   getState(): IFusedSessionState;
-  onDidChangeState(listener: (state: IFusedSessionState) => void): () => void;
+  onDidChangeState(
+    listener: (
+      state: IFusedSessionState,
+      boot?: import('./observability').IFusedBootCompletion,
+    ) => void,
+  ): () => void;
   onDidReportDiagnostic(listener: (diagnostic: RuntimeDiagnostic) => void): () => void;
   /** Every model event of the session, in production order. */
   onDidModelEvent(listener: (event: IFusedModelEventWire) => void): () => void;

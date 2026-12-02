@@ -8,6 +8,11 @@ export interface LogRecord {
   readonly scope: string;
   readonly message: string;
   readonly data: readonly unknown[];
+  readonly code?: string;
+  readonly sessionId?: string;
+  readonly runId?: string;
+  readonly instanceId?: string;
+  readonly fields?: Readonly<Record<string, string | number | boolean | null>>;
 }
 
 export interface LoggerService {

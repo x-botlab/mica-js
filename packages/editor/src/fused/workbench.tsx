@@ -39,6 +39,13 @@ import { resolveViewLayout } from './views/layout';
 import { normalizeTheme, type WorkbenchTheme } from './theme';
 import { createSimulationControl } from './simulation';
 import { createFusedRuntime, type IFusedRuntime } from './runtime';
+import {
+  loggedStartupFailures,
+  summarizeStartup,
+  writeFusedLog,
+  writeWorkbenchConsole,
+} from './runtime/observability';
+import type { IFusedObservabilityOptions, IFusedStartupSample } from './runtime/observability';
 import type { IWorkbenchAccessProvider } from './providers';
 import type {
   IWorkbench,
@@ -117,6 +124,17 @@ async function decodeResourceImage(
 
 export async function createWorkbench(options: IWorkbenchOptions): Promise<IWorkbench> {
   validateViewBase(options.viewBaseUrlTemplate);
+  const samples: IFusedStartupSample[] = [];
+  const observability: IFusedObservabilityOptions = {
+    ...options.observability,
+    onLog: options.observability?.onLog ?? writeWorkbenchConsole,
+    onSample(sample) {
+      const capacity = 1024;
+      if (samples.length === capacity) samples.shift();
+      samples.push(sample);
+      options.observability?.onSample?.(sample);
+    },
+  };
   function validateTheme(value: WorkbenchTheme | undefined) {
     const result = normalizeTheme(value);
     for (const [token, color] of Object.entries(result.colors ?? {}))
@@ -278,7 +296,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     uiChanged.fire();
     if (changed) stateChanged.fire(state);
   }
-  const report = (diagnostic: IWorkbenchDiagnostic): void => {
+  const report = (diagnostic: IWorkbenchDiagnostic, log = true): void => {
     if (disposed) return;
     if (
       diagnostics.some(
@@ -289,12 +307,24 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       )
     )
       return;
+    if (log)
+      writeFusedLog(observability, 'workbench', {
+        code: diagnostic.code,
+        message: diagnostic.message,
+        level: diagnostic.severity === 'error' ? 'error' : 'warn',
+        scope: 'diagnostic',
+        data: [],
+        ...(diagnostic.instanceId === undefined ? {} : { instanceId: diagnostic.instanceId }),
+      });
     diagnostics.push(Object.freeze({ ...diagnostic }));
     diagnosticsChanged.fire(diagnostic);
     update();
   };
   const error = (reason: unknown): void =>
-    report({ code: errorCode(reason), message: errorMessage(reason), severity: 'error' });
+    report(
+      { code: errorCode(reason), message: errorMessage(reason), severity: 'error' },
+      typeof reason !== 'object' || reason === null || !loggedStartupFailures.has(reason),
+    );
   function refreshLayoutDiagnostics(): void {
     const retained = diagnostics.filter((item) => item.code !== 'layout/body-overlap');
     diagnostics.splice(0, diagnostics.length, ...retained);
@@ -405,7 +435,10 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       imageLocks.set(id, device.lock.integrity);
     }
   }
-  async function createRuntime(targetMode: WorkbenchMode): Promise<IFusedRuntime | undefined> {
+  async function createRuntime(
+    targetMode: WorkbenchMode,
+    requestedAt?: number,
+  ): Promise<IFusedRuntime | undefined> {
     const generation = ++runtimeGeneration;
     const document = documentSession.getDocument();
     const devices = documentSession.getDevices().getLoadedDevices();
@@ -421,6 +454,8 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     )
       return undefined;
     const result = await createFusedRuntime({
+      observability,
+      ...(requestedAt === undefined ? {} : { requestedAt }),
       ...(options.audio === undefined ? {} : { audio: options.audio }),
       ...(options.deviceStateProvider === undefined
         ? {}
@@ -440,12 +475,15 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       },
       onDiagnostic: (diagnostic) => {
         if (generation !== runtimeGeneration) return;
-        report({
-          code: diagnostic.code,
-          message: diagnostic.message,
-          severity: 'error',
-          ...(diagnostic.instanceId === undefined ? {} : { instanceId: diagnostic.instanceId }),
-        });
+        report(
+          {
+            code: diagnostic.code,
+            message: diagnostic.message,
+            severity: 'error',
+            ...(diagnostic.instanceId === undefined ? {} : { instanceId: diagnostic.instanceId }),
+          },
+          false,
+        );
       },
       onOverlay: (frame) => {
         if (disposed || generation !== runtimeGeneration) {
@@ -525,6 +563,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     assertReady();
     if (next !== 'edit' && next !== 'run')
       throw new Error(`Invalid workbench mode: ${String(next)}`);
+    const requestedAt = performance.now();
     return enqueue(async () => {
       assertReady();
       if (next === mode) return;
@@ -543,9 +582,9 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
           // 文档没变就复用已装载的运行时：沙箱线程、已校验的器件包和已翻译的程序都留在原地。
           if (runtime === undefined || runtimeDocument !== document) {
             await releaseRuntime();
-            runtime = await createRuntime('run');
+            runtime = await createRuntime('run', requestedAt);
           } else {
-            await runtime.prepareDisplay({ mode: 'run' });
+            await runtime.prepareDisplay({ mode: 'run', requestedAt });
           }
           if (runtime === undefined) throw new Error('Run mode requires a mounted runtime');
           simulation.attach(runtime);
@@ -892,6 +931,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     'view.setLayout': ({ instanceId, layout }) => changeViewLayout(instanceId, layout),
   };
   const workbench: IWorkbench = {
+    getStartupPerformance: () => summarizeStartup(samples),
     contextKeys,
     onDidChangeContent: content.event,
     onDidChangeSelection: selectionChanged.event,

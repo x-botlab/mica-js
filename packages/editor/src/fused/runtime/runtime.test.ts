@@ -12,6 +12,12 @@ import { startFusedDisplayGuest } from './display/guest';
 import type { IFusedOverlaySurface } from './display/view';
 import { createFusedRuntime } from './host/runtime';
 import type { IFusedRuntime, IFusedWorker, IFusedWorkerFactories } from './host/types';
+import { summarizeStartup } from './observability';
+import type {
+  IFusedLogRecord,
+  IFusedObservabilityOptions,
+  IFusedStartupSample,
+} from './observability';
 import type {
   FusedSimulationPacing,
   IFusedModelClient,
@@ -534,6 +540,7 @@ async function start(
     readonly frames?: IFusedOverlayFrame[];
     readonly diagnostics?: unknown[];
     readonly batchExecution?: boolean;
+    readonly observability?: IFusedObservabilityOptions;
     /** Waits for the run session to settle on `running`; tests asserting the boot phase pass false. */
     readonly settle?: boolean;
   } = {},
@@ -550,6 +557,7 @@ async function start(
     mode: options.mode ?? 'edit',
     workers: bench.workers,
     ...(options.batchExecution === undefined ? {} : { batchExecution: options.batchExecution }),
+    ...(options.observability === undefined ? {} : { observability: options.observability }),
     onOverlay: (frame) => options.frames?.push(frame),
     onDiagnostic: (entry) => options.diagnostics?.push(entry),
   });
@@ -833,7 +841,20 @@ describe('fused runtime bridge', () => {
   });
   it('acknowledges the run before the boot step lands and lets a stop cancel it', async () => {
     const bench = workbench();
-    const runtime = (await start({ mode: 'run', bench, settle: false })).runtime;
+    const samples: IFusedStartupSample[] = [];
+    const logs: IFusedLogRecord[] = [];
+    const runtime = (
+      await start({
+        mode: 'run',
+        bench,
+        settle: false,
+        observability: {
+          performance: true,
+          onSample: (sample) => samples.push(sample),
+          onLog: (log) => logs.push(log),
+        },
+      })
+    ).runtime;
 
     // The host is told advancement is scheduled while the boot step is still pending.
     expect(runtime.getState().status).toBe('starting');
@@ -846,6 +867,80 @@ describe('fused runtime bridge', () => {
     // The cancelled boot must not advance behind the pause.
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(runtime.getState()).toEqual(paused);
+    expect(samples.filter(({ phase }) => phase === 'first-step')).toMatchObject([
+      { outcome: 'cancelled' },
+    ]);
+    expect(samples.filter(({ phase }) => phase === 'workbench-startup')).toMatchObject([
+      { outcome: 'cancelled' },
+    ]);
+    expect(logs.filter(({ code }) => code === 'runtime/start-cancelled')).toHaveLength(1);
+  });
+
+  it('correlates the guest logs and records one complete boot step per start or resume', async () => {
+    const logs: IFusedLogRecord[] = [];
+    const samples: IFusedStartupSample[] = [];
+    const { runtime } = await start({
+      mode: 'run',
+      observability: {
+        logLevel: 'debug',
+        performance: true,
+        onLog: (log) => logs.push(log),
+        onSample: (sample) => samples.push(sample),
+      },
+    });
+    const request = logs.find(({ code }) => code === 'runtime/start-requested');
+    expect(request).toMatchObject({
+      source: 'workbench',
+      level: 'info',
+      receivedAt: expect.any(Number),
+      runId: expect.any(String),
+    });
+    expect(logs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          source: 'simulation',
+          code: 'device/package-loaded',
+          runId: request?.runId,
+          fields: expect.objectContaining({ packageId: DEVICE }),
+        }),
+        expect.objectContaining({
+          source: 'simulation',
+          code: 'device/package-cache',
+          fields: expect.objectContaining({ cache: 'hit' }),
+        }),
+        expect.objectContaining({
+          source: 'simulation',
+          code: 'runtime/first-step-completed',
+          runId: request?.runId,
+        }),
+      ]),
+    );
+    expect(samples.filter(({ phase }) => phase === 'device-package')).toHaveLength(1);
+    await runtime.pause();
+    await runtime.resume();
+    await settleRun(runtime);
+    const steps = samples.filter(({ phase }) => phase === 'first-step');
+    expect(steps).toMatchObject([
+      { kind: 'start', outcome: 'success', warmup: 'not-started', runId: request?.runId },
+      { kind: 'resume', outcome: 'success', sessionId: request?.sessionId },
+    ]);
+    expect(steps[1]?.runId).not.toBe(request?.runId);
+    expect(summarizeStartup(steps)).toMatchObject([
+      { kind: 'start', count: 1, p50Ms: steps[0]?.durationMs, p95Ms: steps[0]?.durationMs },
+      { kind: 'resume', count: 1, maxMs: steps[1]?.durationMs },
+    ]);
+    await runtime.prepareDisplay({ mode: 'edit' });
+    await runtime.warmup();
+    await runtime.prepareDisplay({ mode: 'run' });
+    await settleRun(runtime);
+    expect(logs).toContainEqual(
+      expect.objectContaining({ level: 'debug', code: 'runtime/warmup-completed' }),
+    );
+    expect(samples.filter(({ phase }) => phase === 'first-step').at(-1)).toMatchObject({
+      kind: 'start',
+      outcome: 'success',
+      warmup: 'completed',
+    });
   });
 
   it('reuses the verified package and the evaluated module across run sessions', async () => {

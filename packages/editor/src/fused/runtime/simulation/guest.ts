@@ -11,6 +11,8 @@
 import { timePs, toTimePs } from '@mica-js/core';
 import type { TimePs } from '@mica-js/core';
 import { Emitter } from '@mica-js/core/lifecycle';
+import { loggerService } from '@mica-js/core/logging';
+import type { LogRecord } from '@mica-js/core/logging';
 import type { Disposable } from '@mica-js/core/lifecycle';
 import { createRpc } from '@mica-js/core/rpc';
 import type { RpcEndpoint } from '@mica-js/core/rpc';
@@ -57,6 +59,14 @@ import { FusedBridgeError, messageOf, toWireFailure, transferPresentationBytes }
 import { createHostPackageGateway, packageLockKey } from '../packages';
 import { startSimulationModelChannel } from './model-channel';
 import type { IFusedSimulationModelChannel } from './model-channel';
+import { fusedHostPerformanceService, startStartupSpan } from '../observability';
+import type {
+  FusedStartupOutcome,
+  FusedWarmupProgress,
+  IFusedBootCompletion,
+  IFusedObservation,
+  IFusedStartupSample,
+} from '../observability';
 
 /** Replaceable guest dependencies, so the runtime can be exercised outside a browser worker. */
 export interface IFusedSimulationGuestOptions {
@@ -98,6 +108,7 @@ interface ContinuousRun {
   timer: ReturnType<typeof setTimeout> | undefined;
   /** Resolves the boot yield in flight, so a stop during boot does not wait for the timer. */
   waiting: (() => void) | undefined;
+  finishBoot: ((outcome: FusedStartupOutcome) => IFusedBootCompletion | undefined) | undefined;
 }
 
 interface Session {
@@ -105,6 +116,7 @@ interface Session {
   readonly subscriptions: Disposable[];
   readonly step: TimePs;
   readonly pacing: FusedSimulationPacing;
+  warmup: FusedWarmupProgress;
   run: ContinuousRun | undefined;
 }
 
@@ -116,8 +128,20 @@ export function startFusedSimulationGuest(
   const endpoint = (options.createEndpoint ?? createRpc)(port);
   const importModule = options.importModule ?? importCode;
   const packages = createHostPackageGateway(endpoint);
+  const logger = endpoint.getProxy(loggerService);
+  const performanceSink = endpoint.getProxy(fusedHostPerformanceService);
+  function log(context: IFusedObservation, record: Omit<LogRecord, 'data'>): void {
+    void logger.write({ ...observationIds(context), ...record, data: [] }).catch(() => undefined);
+  }
+  function sample(context: IFusedObservation, value: IFusedStartupSample): void {
+    if (context.performance)
+      void performanceSink.record({ ...observationIds(context), ...value }).catch(() => undefined);
+  }
   /** 已校验的器件包与已求值的模块都按发布身份缓存：同一 realm 里的下一次 load 直接复用。 */
-  const openedPackages = new Map<string, Promise<VerifiedPackage>>();
+  const openedPackages = new Map<
+    string,
+    { pending: Promise<VerifiedPackage>; verified: boolean }
+  >();
   const openedModules = new Map<string, Promise<unknown>>();
 
   /**
@@ -126,25 +150,70 @@ export function startFusedSimulationGuest(
    * 校验结论只取决于宿主交来的字节，而宿主按发布身份缓存字节，所以同一 lock 在
    * 一个 realm 里只需要校验一次。
    */
-  function openVerifiedPackage(lock: DeviceLock): Promise<VerifiedPackage> {
+  function openVerifiedPackage(
+    lock: DeviceLock,
+    context?: IFusedObservation,
+  ): Promise<VerifiedPackage> {
     const key = packageLockKey(lock);
     const cached = openedPackages.get(key);
-    if (cached !== undefined) return cached;
+    const fields = { packageId: lock.id, version: lock.version };
+    if (cached !== undefined) {
+      if (context?.debug)
+        log(context, {
+          level: 'debug',
+          scope: 'package',
+          code: 'device/package-cache',
+          message: 'Reusing device package',
+          fields: { ...fields, cache: cached.verified ? 'hit' : 'in-flight' },
+        });
+      return cached.pending;
+    }
+    const end =
+      context?.debug || context?.performance
+        ? startStartupSpan('device-package', context.performance)
+        : undefined;
     const pending = openDevicePackage(packages, lock);
-    openedPackages.set(key, pending);
-    void pending.catch(() => {
-      if (openedPackages.get(key) === pending) openedPackages.delete(key);
-    });
+    const entry = { pending, verified: false };
+    openedPackages.set(key, entry);
+    void pending.then(
+      () => {
+        entry.verified = true;
+        if (context === undefined || end === undefined) return;
+        const durationMs = end();
+        if (context.debug)
+          log(context, {
+            level: 'debug',
+            scope: 'package',
+            code: 'device/package-loaded',
+            message: 'Device package opened and verified',
+            fields: { ...fields, durationMs },
+          });
+        sample(context, { phase: 'device-package', outcome: 'success', durationMs, ...fields });
+      },
+      () => {
+        if (openedPackages.get(key) === entry) openedPackages.delete(key);
+        if (context !== undefined && end !== undefined)
+          sample(context, {
+            phase: 'device-package',
+            outcome: 'failure',
+            durationMs: end(),
+            ...fields,
+          });
+      },
+    );
     return pending;
   }
 
   /** 校验接口原样交给运行时，避免它把同一份发布再校验一遍。 */
-  const verifiedRegistry: DeviceRegistry = {
-    open: (lock) => openVerifiedPackage(lock).then((entry) => entry.source),
-  };
+  function verifiedRegistry(context: IFusedObservation | undefined): DeviceRegistry {
+    return { open: (lock) => openVerifiedPackage(lock, context).then((entry) => entry.source) };
+  }
   const resources = createResourceGateway(endpoint);
   const diagnostics = new Emitter<RuntimeDiagnostic>();
-  const states = new Emitter<IFusedSessionState>();
+  const states = new Emitter<{
+    state: IFusedSessionState;
+    boot: IFusedBootCompletion | undefined;
+  }>();
   const events = new Emitter<IFusedModelEventWire>();
   const modelPort = options.ports?.[0];
   const modelChannel: IFusedSimulationModelChannel | undefined =
@@ -163,6 +232,7 @@ export function startFusedSimulationGuest(
   /** 递增即取消正在进行的预热；真实的准备与装载都会取消它。 */
   let warmupGeneration = 0;
   let warmupPending: Promise<void> | undefined;
+  let warmupProgress: FusedWarmupProgress = 'not-started';
   let closing = false;
   let disposal: Promise<void> | undefined;
 
@@ -170,11 +240,11 @@ export function startFusedSimulationGuest(
     fusedSimulationService,
     {
       prepare,
-      load,
+      load: observedLoad,
       warmup,
       step,
       resume,
-      pause,
+      pause: () => pause(),
       reset,
       dispose: releaseModels,
       invalidatePrograms: async (projectId, fingerprint) => {
@@ -183,7 +253,7 @@ export function startFusedSimulationGuest(
       call: (instanceId, method, params) => callModel(instanceId, method, params),
       getState: () => state,
       onDidChangeState(listener) {
-        const subscription = states.event((value) => listener(value));
+        const subscription = states.event(({ state, boot }) => listener(state, boot));
         return () => subscription.dispose();
       },
       onDidReportDiagnostic(listener) {
@@ -208,10 +278,11 @@ export function startFusedSimulationGuest(
     diagnostics.fire(entry);
   }
 
-  function setState(next: IFusedSessionState): void {
-    if (next.status === state.status && next.simTime === state.simTime) return;
+  function setState(next: IFusedSessionState, boot?: IFusedBootCompletion): void {
+    if (boot === undefined && next.status === state.status && next.simTime === state.simTime)
+      return;
     state = next;
-    states.fire(next);
+    states.fire({ state: next, boot });
   }
 
   function assertOpen(): void {
@@ -255,6 +326,7 @@ export function startFusedSimulationGuest(
           instance,
           stateImage,
           deviceState,
+          request.observation,
         );
         if (described !== undefined) instances.push(described);
       } catch (cause) {
@@ -289,6 +361,7 @@ export function startFusedSimulationGuest(
     instance: FusedInstance,
     stateImage: NonNullable<IFusedPrepareRequest['deviceState']>[number] | undefined,
     deviceState: NonNullable<IFusedPrepareResult['deviceState']>[number][],
+    observation: IFusedObservation | undefined,
   ): Promise<IFusedInstancePresentation | undefined> {
     const dependency = document.dependencies[instance.device];
     if (dependency === undefined) {
@@ -303,7 +376,7 @@ export function startFusedSimulationGuest(
       version: dependency.version,
       integrity: dependency.integrity,
     };
-    const verified = await openVerifiedPackage(lock);
+    const verified = await openVerifiedPackage(lock, observation);
     const descriptors = verified.manifest.properties ?? {};
     let props: Readonly<Record<string, unknown>> | undefined;
     if (stateImage !== undefined) {
@@ -439,9 +512,20 @@ export function startFusedSimulationGuest(
     }
     const generation = ++warmupGeneration;
     const current = (): boolean => !closing && generation === warmupGeneration;
-    const task = runWarmup(request, step, current).finally(() => {
-      if (warmupPending === task) warmupPending = undefined;
-    });
+    const task = runWarmup(request, step, current)
+      .then((outcome) => {
+        if (request.observation?.debug)
+          log(request.observation, {
+            level: 'debug',
+            scope: 'startup',
+            code: `runtime/warmup-${outcome}`,
+            message: 'Background warmup finished',
+            fields: { outcome },
+          });
+      })
+      .finally(() => {
+        if (warmupPending === task) warmupPending = undefined;
+      });
     warmupPending = task;
     return await task;
   }
@@ -450,12 +534,12 @@ export function startFusedSimulationGuest(
     request: IFusedWarmupRequest,
     step: TimePs,
     current: () => boolean,
-  ): Promise<void> {
+  ): Promise<'completed' | 'cancelled' | 'failed'> {
     let created: HeadlessRuntime | undefined;
     try {
       created = await createHeadlessRuntime({
         document: parseFusedDocument(request.document),
-        registry: verifiedRegistry,
+        registry: verifiedRegistry(request.observation),
         loadModule,
         step,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
@@ -464,17 +548,21 @@ export function startFusedSimulationGuest(
         // 预热没有任何界面：模型事件与诊断都不外发，真正的运行会重新报告一次。
         onModelEvent: () => {},
       });
-      if (!current()) return;
+      if (!current()) return 'cancelled';
       const slice = Math.floor(step / WARMUP_SLICES);
       for (let index = 1; index <= WARMUP_SLICES; index++) {
-        if (!current()) return;
+        if (!current()) return 'cancelled';
         const amount = index === WARMUP_SLICES ? step - slice * (WARMUP_SLICES - 1) : slice;
         await created.step(timePs(amount));
+        if (!current()) return 'cancelled';
+        warmupProgress = index === WARMUP_SLICES ? 'completed' : 'partial';
         // 回到宏任务：真实的准备与装载排在同一个消息队列里，能立刻取消这次预热。
         if (index < WARMUP_SLICES) await yieldToHost();
       }
+      return 'completed';
     } catch {
       // 预热失败不是错误：用户点运行时还会完整地再走一遍，并在那时报告真实原因。
+      return current() ? 'failed' : 'cancelled';
     } finally {
       if (created !== undefined) await created.dispose().catch(() => undefined);
     }
@@ -486,7 +574,39 @@ export function startFusedSimulationGuest(
     warmupPending = undefined;
   }
 
-  async function load(request: IFusedLoadRequest): Promise<IFusedSessionState> {
+  async function observedLoad(request: IFusedLoadRequest): Promise<IFusedSessionState> {
+    const context = request.observation;
+    if (context === undefined) return load(request);
+    const end = startStartupSpan('simulation-load', context.performance);
+    const finish = (outcome: FusedStartupOutcome): number => {
+      const durationMs = end();
+      sample(context, { phase: 'simulation-load', outcome, durationMs });
+      return durationMs;
+    };
+    let loaded = false;
+    try {
+      const state = await load(request, (instanceCount) => {
+        loaded = true;
+        log(context, {
+          level: 'info',
+          scope: 'startup',
+          code: 'runtime/load-completed',
+          message: 'Models loaded',
+          fields: { instanceCount, durationMs: finish('success') },
+        });
+      });
+      if (!loaded) finish('cancelled');
+      return state;
+    } catch (cause) {
+      finish('failure');
+      throw cause;
+    }
+  }
+
+  async function load(
+    request: IFusedLoadRequest,
+    onLoaded?: (instanceCount: number) => void,
+  ): Promise<IFusedSessionState> {
     assertOpen();
     cancelWarmup();
     const step = request.step;
@@ -520,7 +640,7 @@ export function startFusedSimulationGuest(
       }
       created = await createHeadlessRuntime({
         document,
-        registry: verifiedRegistry,
+        registry: verifiedRegistry(request.observation),
         loadModule,
         step,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
@@ -558,14 +678,15 @@ export function startFusedSimulationGuest(
       runtime: created,
       step,
       pacing: pacing ?? 'unlimited',
+      warmup: warmupProgress,
       run: undefined,
       subscriptions: [
         created.onDidChangeState((next) => {
           if (sessionToken !== token) return;
           // The SDK stays paused between explicit steps. A continuous run publishes once per slice.
           if (next.status === 'paused' && adopted.run !== undefined) return;
-          stopRun(adopted);
-          setState(next);
+          const boot = stopRun(adopted, next.status === 'faulted' ? 'failure' : 'cancelled');
+          setState(next, boot);
         }),
         created.onDidReportDiagnostic((entry) => {
           if (sessionToken === token) report(entry);
@@ -576,6 +697,7 @@ export function startFusedSimulationGuest(
     for (const event of pending.splice(0)) publishModelEvent(event, request.stateGeneration);
     const initial = created.getState();
     setState({ status: initial.status, simTime: initial.simTime });
+    onLoaded?.(document.instances.length);
     return state;
   }
 
@@ -593,7 +715,7 @@ export function startFusedSimulationGuest(
     return state;
   }
 
-  async function resume(): Promise<void> {
+  async function resume(context?: IFusedObservation): Promise<void> {
     const target = requireSession('resume');
     if (target.run !== undefined) return;
     const current = target.runtime.getState();
@@ -605,12 +727,35 @@ export function startFusedSimulationGuest(
         ),
       );
     }
+    const startedAt = performance.now();
     const run: ContinuousRun = {
-      wallStartMs: performance.now(),
+      wallStartMs: startedAt,
       simStartPs: current.simTime,
       timer: undefined,
       waiting: undefined,
+      finishBoot: undefined,
     };
+    if (context !== undefined) {
+      const end = startStartupSpan('first-step', context.performance, startedAt);
+      const warmup = context.kind === 'start' ? target.warmup : undefined;
+      run.finishBoot = (outcome) => {
+        run.finishBoot = undefined;
+        const durationMs = end();
+        const attributes = warmup === undefined ? {} : { warmup };
+        sample(context, { phase: 'first-step', outcome, durationMs, ...attributes });
+        if (outcome === 'success')
+          log(context, {
+            level: 'info',
+            scope: 'startup',
+            code: 'runtime/first-step-completed',
+            message: 'First fixed step completed',
+            fields: { durationMs, ...attributes },
+          });
+        return context.runId === undefined
+          ? undefined
+          : { runId: context.runId, outcome, ...attributes };
+      };
+    }
     target.run = run;
     // 首步覆盖整段启动代码的翻译，可能要几秒。这里只 ACK「已开始推进」：
     // 宿主据此结束准备界面，运行状态在首步落地后转为 running。
@@ -630,9 +775,12 @@ export function startFusedSimulationGuest(
       const amount = index === slices ? target.step - slice * (slices - 1) : slice;
       try {
         await target.runtime.step(timePs(amount));
-      } catch {
-        // The SDK already reported the diagnostic. A faulted or over-range step ends this run.
-        if (target.run === run) pause();
+      } catch (cause) {
+        // SDK faults stop the run through its state event. A rejected advance can also leave it paused.
+        if (target.run === run) {
+          report({ code: 'runtime/first-step-failed', message: messageOf(cause) });
+          pause('failure');
+        }
         return;
       }
       if (target.run !== run) return;
@@ -642,7 +790,8 @@ export function startFusedSimulationGuest(
     // Start pacing after the first step so cold initialization does not build up lag.
     run.wallStartMs = performance.now();
     run.simStartPs = target.runtime.getState().simTime;
-    setState({ status: 'running', simTime: run.simStartPs });
+    const boot = run.finishBoot?.('success');
+    setState({ status: 'running', simTime: run.simStartPs }, boot);
     scheduleSlice(target, run, run.wallStartMs);
   }
 
@@ -706,21 +855,34 @@ export function startFusedSimulationGuest(
     scheduleSlice(target, run, startedAt);
   }
 
-  function stopRun(target: Session): void {
+  function stopRun(
+    target: Session,
+    outcome: 'failure' | 'cancelled' = 'cancelled',
+  ): IFusedBootCompletion | undefined {
     const run = target.run;
     target.run = undefined;
     if (run === undefined) return;
+    const boot = run.finishBoot?.(outcome);
     clearTimeout(run.timer);
     run.timer = undefined;
     const waiting = run.waiting;
     run.waiting = undefined;
     waiting?.();
+    return boot;
   }
 
-  function pause(): void {
+  function observationIds(context: IFusedObservation) {
+    return {
+      ...(context.runId === undefined ? {} : { runId: context.runId }),
+      ...(context.sessionId === undefined ? {} : { sessionId: context.sessionId }),
+      ...(context.kind === undefined ? {} : { kind: context.kind }),
+    };
+  }
+
+  function pause(outcome: 'failure' | 'cancelled' = 'cancelled'): void {
     if (session === undefined) return;
-    stopRun(session);
-    setState(session.runtime.getState());
+    const boot = stopRun(session, outcome);
+    setState(session.runtime.getState(), boot);
   }
 
   async function reset(): Promise<void> {

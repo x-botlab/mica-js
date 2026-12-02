@@ -239,7 +239,12 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
       slot,
       formatVersion,
     ]);
+  const query = new URLSearchParams(location.search);
   const result = await createWorkbench({
+    observability: {
+      logLevel: query.get('log') === 'debug' ? 'debug' : 'info',
+      performance: query.get('performance') === '1',
+    },
     ...(audioContext === undefined ? {} : { audio: { context: audioContext } }),
     // As in CT107D, advance a visible amount of sim time on each host yield.
     ...(hasCt117e ? { step: toTimePs(16, 'ms') } : {}),

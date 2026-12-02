@@ -28,6 +28,10 @@ export async function createWidgetSandboxFromWorker(
     rpc = endpoint;
     logRegistration = endpoint.register(loggerService, {
       write(record) {
+        if (options.logger !== undefined) {
+          options.logger.write(record);
+          return;
+        }
         const method = console[record.level] ?? console.log;
         method.call(console, `[${record.scope}]`, record.message, ...record.data);
       },

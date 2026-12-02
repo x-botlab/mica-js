@@ -1,4 +1,5 @@
 import type { HostFs } from '../host-fs/types';
+import type { LoggerService } from '@mica-js/core/logging';
 import type { WidgetAssetRef } from '../guest/widget/types';
 import type { WidgetAudioState } from '../guest/audio/protocol';
 
@@ -149,6 +150,8 @@ export interface WidgetSandbox {
 }
 
 export interface WidgetSandboxHostOptions {
+  /** Receives guest logs on the renderer. Defaults to the host Console. */
+  readonly logger?: LoggerService;
   /** Element that hosts the hidden sandbox iframe. */
   readonly container?: HTMLElement;
   /** Host file system exposed to the generated sandbox runtime. */
