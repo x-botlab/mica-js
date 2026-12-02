@@ -1,5 +1,14 @@
 # @mica-js/simulator
 
+## 2.16.2
+
+### Patch Changes
+
+- Updated dependencies [51c4538]
+- Updated dependencies [51c4538]
+  - @mica-js/document@0.4.0
+  - @mica-js/core@0.8.0
+
 ## 2.16.1
 
 ### Patch Changes

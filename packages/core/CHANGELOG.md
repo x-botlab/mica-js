@@ -1,5 +1,11 @@
 # @mica-js/core
 
+## 0.8.0
+
+### Minor Changes
+
+- 51c4538: 日志记录支持运行上下文与结构化字段，Widget 宿主可通过指定的 logger 接收 guest 日志。
+
 ## 0.7.0
 
 ### Minor Changes
