@@ -6,6 +6,8 @@
 
 `@mica-js/editor/fused` 提供 React 19 工作台，直接编辑融合 `.sch` v2 文档。器件底图、逐引脚接线与动态覆盖共用实例坐标；主线程处理文档和交互，模型与 `view2d.js` 分别运行在现有 `SandboxWorker` 中。进入「运行」自动启动，切回「编辑」释放运行会话，下次运行从初态开始。暂停与继续只作为宿主 API 提供，工具条不显示相应控件：`workbench.executeCommand('simulation.pause')` 在仿真端确认后停止推进，保留模型、视图和订阅，实例音频随之暂停；`workbench.executeCommand('simulation.resume')` 在同一会话上继续。两个命令都串行于模式切换，编辑模式下拒绝，已处于目标状态时不重复操作。`getState().simulationStatus` 与 `onDidChangeState` 报告运行会话的实际状态，编辑模式下为 `undefined`。
 
+仿真处于 `starting` 时，画布覆盖黑色半透明遮罩，背景模糊并提高饱和度，中央显示白色加载动画和「仿真启动中…」。启用减少动态效果时隐藏动画，保留遮罩和文字提示。
+
 ```typescript
 import { createWorkbench } from '@mica-js/editor/fused';
 import '@mica-js/editor/fused/style.css';
