@@ -52,6 +52,13 @@ export interface IWorkbenchDiagnostic {
   readonly instanceId?: string;
 }
 
+export interface IWorkbenchOperationFailure {
+  /** Identifier of the UI operation, e.g. `simulation.start` or a toolbar contribution ID. */
+  readonly operation: string;
+  readonly code: string;
+  readonly error: unknown;
+}
+
 export interface IWorkbenchCommand<P = void, R = void> {
   readonly params: P;
   readonly result: R;
@@ -228,6 +235,8 @@ export interface IWorkbench {
   readonly onDidChangeSelection: Event<readonly IWorkbenchTarget[]>;
   readonly onDidChangeState: Event<IWorkbenchState>;
   readonly onDidReportDiagnostic: Event<IWorkbenchDiagnostic>;
+  /** Reports failed workbench UI operations. Direct API calls reject their own promises. */
+  readonly onDidFailOperation: Event<IWorkbenchOperationFailure>;
   readonly onDidRequestOpenProject: Event<{ readonly projectId: string }>;
   getDocument(): FusedDocument;
   getState(): IWorkbenchState;

@@ -776,28 +776,45 @@
   padding: 8px;
   text-align: left;
 }
-.mica-wb-problem-indicator {
-  position: absolute;
-  left: 12px;
-  top: 12px;
-  padding: 5px 8px;
-  background: var(--mica-bg) !important;
-  color: var(--mica-error) !important;
-  border: 1px solid var(--mica-border) !important;
+.mica-wb-problem-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 .mica-wb-diagnostic {
-  display: flex;
-  width: 100%;
-  flex-direction: column;
+  display: grid;
   gap: 4px;
-  text-align: left;
-  padding: 10px;
-  border-bottom: 1px solid var(--mica-border) !important;
+  padding: 12px;
+  border-bottom: 1px solid var(--mica-border);
   overflow-wrap: anywhere;
 }
-.mica-wb-diagnostic strong {
-  color: var(--mica-error);
+.mica-wb-diagnostic-level {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--mica-muted);
   font-size: 11px;
+}
+.mica-wb-diagnostic.is-error .mica-wb-diagnostic-level {
+  color: var(--mica-error);
+}
+.mica-wb-diagnostic p {
+  margin: 0;
+  color: var(--mica-muted);
+  white-space: pre-wrap;
+}
+.mica-wb-diagnostic button {
+  justify-self: start;
+  margin-left: -4px;
+  padding: 3px 4px;
+}
+.mica-wb-diagnostic details {
+  margin-top: 2px;
+  color: var(--mica-muted);
+}
+.mica-wb-diagnostic summary {
+  width: fit-content;
+  cursor: pointer;
 }
 @container (max-width: 720px) {
   .mica-workbench.mica-wb-sidebar-open > .mica-wb-canvas-part {
@@ -824,8 +841,5 @@
   }
   .mica-wb-mode > button {
     padding: 6px 9px;
-  }
-  .mica-wb-problem-indicator {
-    top: 64px;
   }
 }

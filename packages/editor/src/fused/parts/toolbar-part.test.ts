@@ -23,7 +23,7 @@ function render(overrides: Partial<IWorkbenchState> = {}): string {
       state: { ...state, ...overrides },
       registry: { toolbar: [] } as unknown as ContributionRegistry,
       context: {} as IWorkbenchExtensionContext,
-      onError() {},
+      onOperationFailure() {},
     }),
   );
 }

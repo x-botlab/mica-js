@@ -37,6 +37,8 @@ await workbench.dispose();
 
 宿主直接传入 `FusedDocument`，自行维护项目身份和存储。`getDocument()` / `onDidChangeContent` 提供当前快照；可选的 `saveDocument(snapshot)` 完成后标记对应版本已保存，缺失时 `save()` 明确拒绝。器件 Provider 返回锁定发布版本的 `PackageFiles`，工作台校验文件清单和摘要。
 
+「问题」面板显示诊断及其技术详情，宿主可用 `onDidReportDiagnostic` 收集诊断。工作台界面发起的操作失败时，`onDidFailOperation(({ operation, code, error }) => …)` 在操作结束后通知宿主，由宿主决定如何提示用户。工具条的「运行」「停止」「重启」分别使用 `simulation.start`、`simulation.stop`、`simulation.restart`，扩展工具条操作使用贡献项 ID。宿主直接调用 `setMode()`、`save()` 或 `executeCommand()` 时，通过返回的 Promise 处理失败。运行中进入 `faulted` 状态可通过 `onDidChangeState` 观察。
+
 `deviceStateProvider` 可持久化指定器件的二进制运行状态。`bindings` 按器件 ID 和锁定版本选择启动属性、查询方法与变化事件。启动时优先装载 `read` 返回的映像，缺失时使用电路配置。宿主用文档作用域与状态槽键定位 `read` / `write`，写入确认后运行时才视为已保存。工作台在停止、重启和关闭时等待保存，失败后可重试。预热不访问此存储。
 
 `assetProvider.select({ kind, formats, signal })` 打开宿主资产库 UI，返回 `{ id, name }` 或以 `undefined` 取消；`name` 包含文件扩展名。`read(id, signal)` 返回二进制，编辑器不枚举资产。普通资源仅支持 `asset` / `package`；`program` 另支持 `project`，使用 `programs.projects.select({ ...target, templateIds }, signal)` 选择项目、`resolve(id, target, signal?)` 取得程序产物。项目选择能力可省略，已有引用仍可解析；程序文件集资产使用 ZIP，校验解包后交给模型只读访问。
