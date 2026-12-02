@@ -402,7 +402,7 @@ function FloatingView({
         </span>
         <span className="mica-wb-panel-actions">
           <button
-            title="停靠视图"
+            title="停靠回信息侧栏"
             aria-label={`停靠${handle.title}`}
             onClick={() =>
               void ui.workbench
@@ -415,13 +415,6 @@ function FloatingView({
             }
           >
             <Icon name="layout-sidebar-right" />
-          </button>
-          <button
-            title="关闭视图"
-            aria-label={`关闭${handle.title}`}
-            onClick={() => handle.close()}
-          >
-            <Icon name="close" />
           </button>
         </span>
       </div>

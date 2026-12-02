@@ -1,7 +1,7 @@
 /**
- * Authorization state of one package asset worker (RFC 0023).
+ * Authorization state of the live outer frame (RFC 0023).
  *
- * The worker serves exactly one environment: the page that granted it and the one inner frame that
+ * The grant covers two worker clients: the outer page and the one inner frame that
  * presented the grant token. Every other client of the same origin is refused, so an environment can
  * never read the package of another view even when both are served from the same deployment.
  * Navigations, other origins and undeclared files are rejected by {@link respondToAsset}; this module

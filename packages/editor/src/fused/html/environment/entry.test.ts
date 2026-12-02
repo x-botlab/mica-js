@@ -3,8 +3,9 @@ import type { RpcEndpoint, RpcProxy } from '@mica-js/core/rpc';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WORKBENCH_DARK_COLORS, WORKBENCH_LIGHT_COLORS } from '../../theme';
 import {
-  HTML_VIEW_ASSETS,
-  HTML_VIEW_ASSETS_ACK,
+  HTML_VIEW_ASSET_READ,
+  HTML_VIEW_ATTACH,
+  HTML_VIEW_ATTACH_ACK,
   HTML_VIEW_CHILD_CONNECT,
   HTML_VIEW_CHILD_HELLO,
   HTML_VIEW_CHILD_PREPARED,
@@ -16,7 +17,6 @@ import {
   fusedHtmlHostService,
 } from '../protocol';
 import type {
-  IFusedHtmlAssetService,
   IFusedHtmlContentViewService,
   IFusedHtmlHostControlService,
   IFusedHtmlHostService,
@@ -208,48 +208,61 @@ class FakeOuterDocument {
   }
 }
 
-class FakeWorker {
-  readonly posted: Array<{ readonly message: unknown; readonly ports: readonly Transferable[] }> =
-    [];
-  gate: Promise<void> | undefined;
-  assets: RpcProxy<IFusedHtmlAssetService> | undefined;
-
-  postMessage(message: unknown, ports: readonly Transferable[] = []): void {
-    this.posted.push({ message, ports });
-    const data = message as { readonly type?: string; readonly token?: string } | null;
-    if (data === null || data.type !== HTML_VIEW_ASSETS) return;
-    const [hostPort, reply] = ports;
-    if (hostPort instanceof MessagePort) {
-      // The worker answers its package reads on the port the editor created for it.
-      const endpoint = createRpc(hostPort);
-      this.assets = endpoint.getProxy(fusedHtmlAssetService);
-      cleanup.push(() => endpoint.dispose());
-    }
-    const ack = (): void => {
-      if (!(reply instanceof MessagePort)) return;
-      reply.postMessage({ type: HTML_VIEW_ASSETS_ACK, token: data.token });
-    };
-    if (this.gate === undefined) ack();
-    else void this.gate.then(ack);
-  }
-
-  /** One package request of the author document, as the worker answers it. */
-  async readPackage(path: string): Promise<Uint8Array> {
-    if (this.assets === undefined) throw new Error('the worker owns no package lane');
-    return this.assets.read(path);
-  }
-}
-
 class FakeWorkerContainer {
-  readonly controller = new FakeWorker();
-  readonly register = vi.fn(async () => undefined);
+  controller = {};
+  gate: Promise<void> | undefined;
+  readonly register = vi.fn(async () => this.gate);
+  readonly listeners = new Set<EventListener>();
+  readonly startMessages = vi.fn();
 
-  addEventListener(): void {
-    return undefined;
+  addEventListener(type: string, listener: EventListener): void {
+    if (type === 'message') this.listeners.add(listener);
   }
 
-  removeEventListener(): void {
-    return undefined;
+  removeEventListener(type: string, listener: EventListener): void {
+    if (type === 'message') this.listeners.delete(listener);
+  }
+
+  attach(token: string): Promise<unknown> {
+    const { port1, port2 } = new MessageChannel();
+    cleanup.push(() => {
+      port1.close();
+      port2.close();
+    });
+    const reply = new Promise((resolve) => {
+      port1.onmessage = (event) => resolve(event.data);
+    });
+    this.dispatch(
+      {
+        type: HTML_VIEW_ATTACH,
+        token,
+        owner: { id: 'outer', frameType: 'nested', url: ENVIRONMENT_URL },
+        client: {
+          id: 'inner',
+          frameType: 'nested',
+          url: new URL('content.html', ENVIRONMENT_URL).href,
+        },
+      },
+      port2,
+    );
+    return reply;
+  }
+
+  async readPackage(clientId: string, path: string): Promise<Uint8Array | undefined> {
+    const { port1, port2 } = new MessageChannel();
+    const endpoint = createRpc(port1);
+    try {
+      this.dispatch({ type: HTML_VIEW_ASSET_READ, clientId }, port2);
+      return await endpoint.getProxy(fusedHtmlAssetService).read(path);
+    } finally {
+      endpoint.dispose();
+    }
+  }
+
+  private dispatch(data: unknown, port: MessagePort): void {
+    const event = new MessageEvent('message', { data, ports: [port] });
+    Object.defineProperty(event, 'source', { value: this.controller });
+    for (const listener of this.listeners) listener(event);
   }
 }
 
@@ -296,33 +309,17 @@ class FakeControl implements IFusedHtmlHostControlService {
   readonly failures: Array<{ readonly code: string; readonly message: string }> = [];
   readonly ready = vi.fn(async () => undefined);
   readonly closed = vi.fn();
-  /** Reads of the outer page: its author document and nothing else. */
+  /** Reads of the outer page, including worker requests. */
   readonly readAsset = vi.fn(async (path: string) => this.packageBytes(path));
   readonly getTheme = vi.fn(async (): Promise<IHtmlViewTheme> => this.theme);
-  /** Reads of the package worker, answered by the editor without the outer page. */
-  readonly packageReads: string[] = [];
   /** Reads of the inner author frame, answered by the editor without the outer page. */
   readonly authorReads: string[] = [];
   readonly endpoints: RpcEndpoint[] = [];
-  assetPortCalls = 0;
   contentPortCalls = 0;
   private readonly target: IHtmlViewTarget;
 
   constructor(target: IHtmlViewTarget) {
     this.target = target;
-  }
-
-  async assetPort(): Promise<MessagePort> {
-    this.assetPortCalls += 1;
-    const channel = new MessageChannel();
-    const endpoint = this.endpointOf(channel.port1);
-    endpoint.register(fusedHtmlAssetService, {
-      read: async (path: string) => {
-        this.packageReads.push(path);
-        return this.packageBytes(path);
-      },
-    });
-    return channel.port2;
   }
 
   async contentPort(): Promise<MessagePort> {
@@ -429,11 +426,11 @@ function harness(
   cleanup.push(() => editor.dispose());
   const host = new FakeControl(handshakeMessage().target);
   cleanup.push(() => host.dispose());
-  // The editor creates the dedicated lanes, so it is the side that transfers their ports.
+  // The editor creates and transfers the dedicated author port.
   editor.register(fusedHtmlHostControlService, host, {
     transfer: (_member, value) => (value instanceof MessagePort ? [value] : transferBytes(value)),
   });
-  if (outer.workers !== undefined) outer.workers.controller.gate = options.gate;
+  if (outer.workers !== undefined) outer.workers.gate = options.gate;
   const started = startHtmlViewEnvironment({
     workerTimeoutMs: options.workerTimeoutMs ?? 10_000,
     // Deadline tests opt into a budget and advance a controlled clock.
@@ -525,24 +522,14 @@ describe('HTML view environment bootstrap', () => {
     expect(run.host.contentPortCalls).toBe(0);
   });
 
-  it('grants the package scope to the worker before any inner frame exists', async () => {
+  it('activates the package worker before loading the inner frame', async () => {
     const gate = deferred();
     const run = harness({ gate: gate.promise, workerTimeoutMs: 2_000 });
-    await vi.waitFor(() => expect(run.outer.workers?.controller.posted.length).toBe(1));
-    const grant = run.outer.workers?.controller.posted.at(-1);
-    expect(grant?.message).toEqual({
-      type: 'mica:view:assets',
-      token: TOKEN,
-      root: '/p/__mica_view__/__mica_package__/',
-    });
-    // The editor's package lane plus the reply port the worker acknowledges on.
-    expect(grant?.ports).toHaveLength(2);
-    expect(grant?.ports[0]).toBeInstanceOf(MessagePort);
-    expect(grant?.ports[1]).toBeInstanceOf(MessagePort);
-    expect(run.host.assetPortCalls).toBe(1);
+    await vi.waitFor(() => expect(run.outer.workers?.register).toHaveBeenCalledOnce());
     expect(run.outer.document.body.children).toHaveLength(0);
     gate.open();
     await run.started;
+    expect(run.outer.workers?.startMessages).toHaveBeenCalledOnce();
     expect(run.outer.document.body.children).toHaveLength(1);
   });
 
@@ -867,18 +854,27 @@ describe('HTML view environment bootstrap', () => {
     await vi.waitFor(() => expect(closed).toEqual([1]));
   });
 
-  it('answers the package requests of the worker on the port the editor granted', async () => {
+  it('serves authorized package reads across worker restarts until the control port closes', async () => {
     const run = harness();
     await run.started;
-    const worker = run.outer.workers?.controller;
-    if (worker === undefined) throw new Error('the environment has no worker');
-    await expect(worker.readPackage('monitor/panel.css')).resolves.toEqual(
-      new TextEncoder().encode('/* monitor/panel.css */'),
-    );
-    // The worker read the package on the editor lane, never through the outer page.
-    expect(run.host.packageReads).toEqual(['monitor/panel.css']);
-    expect(run.host.readAsset.mock.calls).toEqual([['monitor/index.html']]);
-    expect(run.host.assetPortCalls).toBe(1);
+    const workers = run.outer.workers;
+    if (workers === undefined) throw new Error('the environment has no worker');
+    const path = 'monitor/panel.css';
+    const bytes = new TextEncoder().encode('/* monitor/panel.css */');
+    await expect(workers.readPackage('inner', path)).resolves.toBeUndefined();
+    await expect(workers.attach(TOKEN)).resolves.toEqual({
+      type: HTML_VIEW_ATTACH_ACK,
+      token: TOKEN,
+    });
+    await expect(workers.readPackage('inner', path)).resolves.toEqual(bytes);
+
+    workers.controller = {};
+    await expect(workers.readPackage('inner', path)).resolves.toEqual(bytes);
+    await expect(workers.readPackage('other', path)).resolves.toBeUndefined();
+    expect(run.host.readAsset.mock.calls).toEqual([['monitor/index.html'], [path], [path]]);
+    expect(run.host.failures).toEqual([]);
+    run.editor.dispose();
+    await vi.waitFor(() => expect(workers.listeners.size).toBe(0));
   });
 
   it('refuses to write when the inner document is unavailable', async () => {

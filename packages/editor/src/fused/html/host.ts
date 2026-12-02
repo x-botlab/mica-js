@@ -9,11 +9,9 @@
  * disposes it. The environment page itself hosts a sandboxed inner frame for the author document,
  * which is why the manager only ever sees one stable owner and one stable outer page.
  *
- * Three lanes belong to one view lease. The environment page keeps the control lane (loading,
- * theme, failures, the two port grants), while the author lane and the package lane are dedicated
- * ports this manager creates on request and the environment only hands on: model methods, model
- * events, props, assets and the package reads of the asset worker reach this manager directly, so
- * no intermediate frame relays them.
+ * Two lanes belong to one view lease. The outer frame manages loading, theme, diagnostics and
+ * verified package reads. The inner frame has a separate direct port for the author's API and
+ * model events.
  */
 import { DisposableStore, Emitter } from '@mica-js/core/lifecycle';
 import type { Event } from '@mica-js/core/lifecycle';
@@ -39,7 +37,6 @@ import {
   HTML_VIEW_ACK,
   HTML_VIEW_CONNECT,
   HtmlViewError,
-  fusedHtmlAssetService,
   fusedHtmlContentViewService,
   fusedHtmlHostControlService,
   fusedHtmlHostService,
@@ -262,8 +259,6 @@ interface IHtmlViewRecord {
   failure: IHtmlViewFailure | undefined;
   loadSeen: boolean;
   endpoint: RpcEndpoint | undefined;
-  /** Dedicated package lane of the asset worker; created at most once per view. */
-  assetEndpoint: RpcEndpoint | undefined;
   /** Dedicated author lane of the inner frame; created at most once per view. */
   contentEndpoint: RpcEndpoint | undefined;
   subscriptions: Map<string, { dispose(): void }>;
@@ -528,7 +523,6 @@ export function createHtmlViewHost(options: IHtmlViewHostOptions): IHtmlViewHost
       failure: undefined,
       loadSeen: false,
       endpoint: undefined,
-      assetEndpoint: undefined,
       contentEndpoint: undefined,
       subscriptions: new Map(),
       eventListeners: new Set(),
@@ -563,9 +557,6 @@ export function createHtmlViewHost(options: IHtmlViewHostOptions): IHtmlViewHost
     const channel = new MessageChannel();
     const endpoint = createRpc(channel.port1);
     record.endpoint = endpoint;
-    // The environment page keeps the lifecycle lane: it loads the view, mirrors the theme, reports
-    // failures and asks for the two dedicated ports below. Author reads and model calls never pass
-    // through it, and the only bytes it reads are the author document it has to write itself.
     endpoint.register(fusedHtmlHostControlService, controlService(record), {
       transfer: (member, value) =>
         member === 'readAsset' ? transferBytes(value) : transferPort(value),
@@ -629,11 +620,12 @@ export function createHtmlViewHost(options: IHtmlViewHostOptions): IHtmlViewHost
       closed() {
         release(record);
       },
-      async assetPort() {
-        return requestPort(record, 'package');
-      },
       async contentPort() {
-        return requestPort(record, 'author');
+        try {
+          return grantAuthorPort(record);
+        } catch (cause) {
+          throw toWireFailure(cause);
+        }
       },
     };
   }
@@ -775,67 +767,36 @@ export function createHtmlViewHost(options: IHtmlViewHostOptions): IHtmlViewHost
     }
   }
 
-  /**
-   * Creates the one dedicated port of one lane of this view.
-   *
-   * Both ends of a direct port belong to this lease: the peer reads only the declared files of the
-   * locked package, only the declared methods and events of this instance and only the props of this
-   * view. A second request is an explicit failure, because a silently replaced channel would leave
-   * the first consumer reading a closed port.
-   */
-  function requestPort(record: IHtmlViewRecord, lane: 'package' | 'author'): MessagePort {
-    try {
-      return grantPort(record, lane);
-    } catch (cause) {
-      throw toWireFailure(cause);
-    }
-  }
-
-  function grantPort(record: IHtmlViewRecord, lane: 'package' | 'author'): MessagePort {
+  /** Grants the author's direct port once for the lifetime of the content document. */
+  function grantAuthorPort(record: IHtmlViewRecord): MessagePort {
     if (record.state !== 'loading' && record.state !== 'ready') {
       throw new HtmlViewError(
         'view/unavailable-mode',
-        `The HTML view ${record.instanceId}/${record.viewId} is ${record.state} and grants no ${lane} port.`,
+        `The HTML view ${record.instanceId}/${record.viewId} is ${record.state} and grants no author port.`,
         { instanceId: record.instanceId, viewId: record.viewId },
       );
     }
-    const granted = lane === 'package' ? record.assetEndpoint : record.contentEndpoint;
-    if (granted !== undefined) {
+    if (record.contentEndpoint !== undefined) {
       throw new HtmlViewError(
         'view/bridge-failed',
-        `The ${lane} port of ${record.instanceId}/${record.viewId} was already granted.`,
+        `The author port of ${record.instanceId}/${record.viewId} was already granted.`,
         { instanceId: record.instanceId, viewId: record.viewId },
       );
     }
     const channel = new MessageChannel();
     const endpoint = createRpc(channel.port1);
-    // Both lanes answer package bytes, and both move the buffer instead of copying it.
-    const transfer = (_member: string, value: unknown) => transferBytes(value);
-    if (lane === 'package') {
-      record.assetEndpoint = endpoint;
-      endpoint.register(
-        fusedHtmlAssetService,
-        {
-          async read(path) {
-            return readPackageFile(record, path);
-          },
-        },
-        { transfer },
-      );
-    } else {
-      record.contentEndpoint = endpoint;
-      endpoint.register(fusedHtmlHostService, authorService(record), { transfer });
-      endpoint.register(fusedHtmlContentViewService, {
-        async view(): Promise<IHtmlViewContent> {
-          return { token: record.token, target: viewTarget(record) };
-        },
-      });
-    }
-    // A lane that closes while the view is live is this environment losing its author document or
-    // its worker: the view faults once, and no lane is granted again behind the failure.
+    record.contentEndpoint = endpoint;
+    endpoint.register(fusedHtmlHostService, authorService(record), {
+      transfer: (_member, value) => transferBytes(value),
+    });
+    endpoint.register(fusedHtmlContentViewService, {
+      async view(): Promise<IHtmlViewContent> {
+        return { token: record.token, target: viewTarget(record) };
+      },
+    });
     endpoint.onDidClose(() => {
       if (record.state !== 'loading' && record.state !== 'ready') return;
-      fault(record, 'view/bridge-failed', `The dedicated ${lane} port of the view closed.`);
+      fault(record, 'view/bridge-failed', 'The dedicated author port of the view closed.');
     });
     return channel.port2;
   }
@@ -983,9 +944,8 @@ export function createHtmlViewHost(options: IHtmlViewHostOptions): IHtmlViewHost
     }
     record.closeListeners.clear();
     record.eventListeners.clear();
-    const endpoints = [record.endpoint, record.assetEndpoint, record.contentEndpoint];
+    const endpoints = [record.endpoint, record.contentEndpoint];
     record.endpoint = undefined;
-    record.assetEndpoint = undefined;
     record.contentEndpoint = undefined;
     for (const endpoint of endpoints) {
       try {

@@ -5,18 +5,9 @@
  * own origin and one INNER sandboxed frame inside it. Both are real documents of that origin
  * (`index.html` and `content.html`), so every origin of both frames is concrete and comparable.
  * The outer owns the author document: it writes it into the inner document once the inner bootstrap
- * announced that the API and the package grant are in place. Three `MessagePort` lanes cross that
- * boundary, and only the control lane ever reaches the outer frame:
- *
- * | Lane    | Peers       | Carries                                                          |
- * | ------- | ----------- | ---------------------------------------------------------------- |
- * | control | host, outer | loading, theme, errors, and the two port grants                  |
- * | author  | host, inner | model methods and events, props, assets, close, view identity    |
- * | package | host, SW    | verified package bytes of one asset request                      |
- *
- * The outer never proxies a package read or a model call: it receives the two dedicated ports over
- * the control lane and hands them straight to the worker and to the sandboxed frame. Author code
- * never receives a model implementation, the editor DOM, a `MessagePort` or any host proxy.
+ * announced that the API and the package grant are in place. The editor keeps a control lane to
+ * the outer frame and an author lane directly to the inner frame. The asset worker requests package
+ * reads from the outer frame on a port scoped to each fetch, so it can restart independently.
  */
 import { defineRpcService } from '@mica-js/core/rpc';
 import type { Value } from '@mica-js/document/fused';
@@ -72,13 +63,10 @@ export const HTML_VIEW_CONNECT = 'mica:view:connect';
 /** Acknowledgement the environment posts back once it owns the transferred port. */
 export const HTML_VIEW_ACK = 'mica:view:ack';
 
-/** Control message that grants the environment's asset worker its package channel. */
-export const HTML_VIEW_ASSETS = 'mica:view:assets';
+/** The asset worker requests a port for one package fetch. */
+export const HTML_VIEW_ASSET_READ = 'mica:view:asset-read';
 
-/** Acknowledgement of {@link HTML_VIEW_ASSETS}: the worker owns the package port. */
-export const HTML_VIEW_ASSETS_ACK = 'mica:view:assets-ack';
-
-/** Control message the inner frame posts into the asset worker to authorize its own requests. */
+/** Control message the inner frame sends through the asset worker to authorize its requests. */
 export const HTML_VIEW_ATTACH = 'mica:view:attach';
 
 /** Acknowledgement of {@link HTML_VIEW_ATTACH}; only then may the author document load. */
@@ -142,25 +130,6 @@ export interface IHtmlViewAckMessage {
   readonly token: string;
 }
 
-/**
- * Grant of the package asset worker: the prefix it serves plus two ports.
- *
- * The first port is the dedicated package lane of the editor, the second one is where the worker
- * acknowledges the grant. The environment page that installs the grant is the only client the
- * registry admits, and it never answers a package read itself.
- */
-export interface IHtmlViewAssetGrantMessage {
-  readonly type: typeof HTML_VIEW_ASSETS;
-  readonly token: string;
-  /** URL pathname of the package asset root this worker serves. */
-  readonly root: string;
-}
-
-export interface IHtmlViewAssetAckMessage {
-  readonly type: typeof HTML_VIEW_ASSETS_ACK;
-  readonly token: string;
-}
-
 /** Authorization of one inner frame in the package asset worker. */
 export interface IHtmlViewAttachMessage {
   readonly type: typeof HTML_VIEW_ATTACH;
@@ -220,14 +189,9 @@ export interface IFusedHtmlHostService {
   reportFailure(code: string, message: string): Promise<void>;
 }
 
-/**
- * Lifecycle capabilities of the trusted outer frame, served directly by the editor.
- *
- * This lane carries no model call and no author resource read: the outer loads the view, relays the
- * theme, reports failures and hands the two dedicated ports on.
- */
+/** Lifecycle and verified package reads of the trusted outer frame. */
 export interface IFusedHtmlHostControlService {
-  /** Reads one declared package file of this view; the outer reads its author document with it. */
+  /** Reads one declared package file of this view, including the entry document. */
   readAsset(path: string): Promise<Uint8Array>;
   /** Computed theme of the workbench at this moment. */
   getTheme(): Promise<IHtmlViewTheme>;
@@ -240,13 +204,6 @@ export interface IFusedHtmlHostControlService {
   /** Announces that the environment goes away without an editor request. */
   closed(): void;
   /**
-   * Grants the dedicated package lane of this view's asset worker, once.
-   *
-   * The port is transferred into the worker straight from the outer frame, so no author document
-   * and no editor page ever holds it; the grant token decides which clients it serves.
-   */
-  assetPort(): Promise<MessagePort>;
-  /**
    * Grants the dedicated author lane of this view's inner frame, once.
    *
    * The port is transferred into the sandboxed frame straight from the outer frame, after that
@@ -255,10 +212,10 @@ export interface IFusedHtmlHostControlService {
   contentPort(): Promise<MessagePort>;
 }
 
-/** Package bytes the editor answers one asset request with. */
+/** Package bytes the trusted outer frame answers one asset request with. */
 export interface IFusedHtmlAssetService {
-  /** Reads one package file for an asset request; every failure answers `404`. */
-  read(path: string): Promise<Uint8Array>;
+  /** Reads a verified package file for this fetch, or returns undefined for an unauthorized client. */
+  read(path: string): Promise<Uint8Array | undefined>;
 }
 
 /** Identity of one view, as the inner frame receives it before the author document exists. */
