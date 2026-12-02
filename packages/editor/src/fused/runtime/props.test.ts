@@ -9,7 +9,12 @@ import type { MemoryProgram, ProgramFiles, ProgramSources } from '@mica-js/sdk/f
 import { afterEach, describe, expect, it } from 'vitest';
 import { startFusedDisplayGuest } from './display/guest';
 import { createFusedRuntime } from './host/runtime';
-import type { IFusedRuntime, IFusedWorker, IFusedWorkerFactories } from './host/types';
+import type {
+  IFusedRuntime,
+  IFusedRuntimeOptions,
+  IFusedWorker,
+  IFusedWorkerFactories,
+} from './host/types';
 import type {
   FusedPresentationProps,
   FusedResolvedPresentationProps,
@@ -180,13 +185,16 @@ function worker(start: (port: MessagePort, ports: readonly MessagePort[]) => voi
   };
 }
 
-function workbench(views: CapturedView[]): IFusedWorkerFactories {
+function workbench(
+  views: CapturedView[],
+  createModel: (context: { props: Readonly<Record<string, unknown>> }) => unknown = emptyModel,
+): IFusedWorkerFactories {
   return {
     createSimulationWorker() {
       return worker((port, ports) => {
         const guest = startFusedSimulationGuest(port, {
           ports,
-          importModule: async () => ({ model: MODEL_IR, create: () => emptyModel() }),
+          importModule: async () => ({ model: MODEL_IR, create: createModel }),
         });
         cleanups.push(() => guest.dispose());
       });
@@ -256,6 +264,8 @@ async function start(
     readonly manifest?: UnifiedDeviceManifest;
     readonly diagnostics?: Array<{ code: string; message: string; instanceId?: string }>;
     readonly views?: CapturedView[];
+    readonly createModel?: Parameters<typeof workbench>[1];
+    readonly resources?: Pick<IFusedRuntimeOptions, 'resolveResource' | 'writeDisk'>;
   } = {},
 ): Promise<IFusedRuntime> {
   const { document, registry } = await fixture(options.overrides, options.manifest);
@@ -265,8 +275,9 @@ async function start(
     registry,
     step: STEP,
     mode,
-    workers: workbench(options.views ?? []),
+    workers: workbench(options.views ?? [], options.createModel),
     ...(options.programs === undefined ? {} : { programs: options.programs }),
+    ...options.resources,
     onDiagnostic: (entry) => diagnostics.push(entry),
   }).catch((cause) => {
     throw new Error(`${String(cause)}: ${diagnostics.map((entry) => entry.message).join('; ')}`);
@@ -276,6 +287,152 @@ async function start(
 }
 
 describe('fused presentation props', () => {
+  it('loads a read-only disk by asset identity without requiring a file extension', async () => {
+    const bytes = Uint8Array.of(1, 2, 3);
+    const requests: unknown[] = [];
+    const modelImages: unknown[] = [];
+    const reference = { mode: 'asset', assetId: 'rom-id', name: 'rom' } as const;
+    const runtime = await start('run', {
+      manifest: {
+        ...ASSET_MANIFEST,
+        model: { entry: 'model.js' },
+        properties: { rom: { type: 'disk', nullable: true, default: null } },
+      },
+      overrides: { [INSTANCE_ID]: { rom: reference } },
+      createModel({ props }) {
+        modelImages.push(props['rom']);
+        return emptyModel();
+      },
+      resources: {
+        resolveResource: async (request) => {
+          requests.push(request);
+          return bytes;
+        },
+      },
+    });
+
+    expect(requests).toEqual([
+      { instanceId: INSTANCE_ID, property: 'rom', kind: 'disk', reference },
+    ]);
+    expect(bytesOf(runtime.display.instances[0]!.props, 'rom')).toEqual([1, 2, 3]);
+    expect(modelImages[0]).not.toBeInstanceOf(Uint8Array);
+    expect(Array.from(modelImages[0] as ArrayLike<number>)).toEqual([1, 2, 3]);
+    expect(modelImages[1]).toBeNull();
+    await runtime.dispose();
+  });
+
+  it.each([
+    { mode: 'package', src: 'firmware.bin' },
+    { mode: 'project', projectId: 'rom-project' },
+    { mode: 'asset', assetId: 'rom-id', name: 'rom', loadAddress: 0 },
+  ] as const)('rejects invalid disk references during run preparation (%j)', async (reference) => {
+    const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
+    let modelsCreated = 0;
+    await expect(
+      start('run', {
+        diagnostics,
+        manifest: {
+          ...ASSET_MANIFEST,
+          model: { entry: 'model.js' },
+          properties: { rom: { type: 'disk', nullable: true, default: null } },
+        },
+        overrides: { [INSTANCE_ID]: { rom: reference } },
+        createModel() {
+          modelsCreated += 1;
+          return emptyModel();
+        },
+      }),
+    ).rejects.toThrow('A disk requires a host asset reference.');
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'schema/invalid-value', instanceId: INSTANCE_ID }),
+    );
+    expect(modelsCreated).toBe(0);
+  });
+
+  it('keeps writable disk I/O at session boundaries and re-reads the saved image', async () => {
+    let stored = Uint8Array.of(1, 2, 3);
+    let reads = 0;
+    const writes: number[][] = [];
+    const images: Uint8Array[] = [];
+    let confirmWrite: (() => void) | undefined;
+    let warming = true;
+    const runtime = await start('edit', {
+      manifest: {
+        ...ASSET_MANIFEST,
+        model: { entry: 'model.js' },
+        properties: { rom: { type: 'disk', access: 'read-write', nullable: true, default: null } },
+      },
+      overrides: { [INSTANCE_ID]: { rom: { mode: 'asset', assetId: 'rom', name: 'rom' } } },
+      createModel({ props }) {
+        if (props['rom'] instanceof Uint8Array) {
+          if (warming) props['rom'][0] = 99;
+          images.push(props['rom']);
+        }
+        return emptyModel();
+      },
+      resources: {
+        resolveResource: async () => {
+          reads += 1;
+          return stored;
+        },
+        writeDisk: async (id, bytes) => {
+          expect(id).toBe('rom');
+          writes.push([...bytes]);
+          await new Promise<void>((resolve) => {
+            confirmWrite = resolve;
+          });
+          stored = Uint8Array.from(bytes);
+        },
+      },
+    });
+
+    await runtime.warmup();
+    expect([...images.at(-1)!]).toEqual([99, 2, 3]);
+    warming = false;
+    expect(writes).toEqual([]);
+    const beforeRun = reads;
+    await runtime.prepareDisplay({ mode: 'run' });
+    expect(reads).toBe(beforeRun + 1);
+    const first = images.at(-1)!;
+    first[0] = 42;
+    expect(bytesOf(runtime.display.instances[0]!.props, 'rom')).toEqual([1, 2, 3]);
+    await runtime.pause();
+    await runtime.step();
+    await runtime.reset();
+    expect(images.at(-1)).toBe(first);
+    expect(reads).toBe(beforeRun + 1);
+    expect(writes).toEqual([]);
+
+    let stopped = false;
+    const stop = runtime.prepareDisplay({ mode: 'edit' }).then(() => {
+      stopped = true;
+    });
+    await expect.poll(() => writes).toEqual([[42, 2, 3]]);
+    expect(stopped).toBe(false);
+    confirmWrite!();
+    await stop;
+    expect(bytesOf(runtime.display.instances[0]!.props, 'rom')).toEqual([42, 2, 3]);
+    await runtime.prepareDisplay({ mode: 'run' });
+    const second = images.at(-1)!;
+    expect([...second]).toEqual([42, 2, 3]);
+    expect(second).not.toBe(first);
+    second[1] = 84;
+    let closed = false;
+    const close = runtime.dispose().then(() => {
+      closed = true;
+    });
+    await expect
+      .poll(() => writes)
+      .toEqual([
+        [42, 2, 3],
+        [42, 84, 3],
+      ]);
+    expect(closed).toBe(false);
+    confirmWrite!();
+    await close;
+    expect([...stored]).toEqual([42, 84, 3]);
+  });
+
   it('passes targeted program sources over RPC and reconstructs independent filesystem snapshots', async () => {
     const views: CapturedView[] = [];
     const calls: unknown[] = [];

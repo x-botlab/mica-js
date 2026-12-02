@@ -130,6 +130,28 @@ describe('parseUnifiedManifest', () => {
     ).toThrow();
   });
 
+  it('accepts disk declarations with a nullable or omitted default', () => {
+    const properties = {
+      rom: { type: 'disk', maxBytes: 8192 },
+      disk: { type: 'disk', access: 'read-write', nullable: true, default: null },
+      optionalRom: { type: 'disk', access: 'read-only', nullable: true, default: null },
+    };
+    expect(parseUnifiedManifest(manifest({ properties })).properties).toEqual(properties);
+  });
+
+  it.each([
+    { access: 'write-only' },
+    { maxBytes: 0 },
+    { default: null },
+    { default: { mode: 'package', src: 'rom.img' } },
+    { access: 'read-write', default: { mode: 'package', src: 'rom.img' } },
+    { nullable: true, default: { mode: 'asset', assetId: 'rom', name: 'rom.img' } },
+  ])('rejects invalid disk declarations %j', (fields) => {
+    expect(() =>
+      parseUnifiedManifest(manifest({ properties: { rom: { type: 'disk', ...fields } } })),
+    ).toThrow();
+  });
+
   it('tolerates package-manager fields without interpreting them', () => {
     const value = parseUnifiedManifest(
       manifest({ scripts: { test: 'vitest' }, files: ['dist'], author: 'someone', private: true }),

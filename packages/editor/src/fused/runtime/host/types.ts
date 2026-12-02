@@ -93,6 +93,7 @@ export interface IFusedRuntimeOptions {
   readonly mode?: FusedDisplayMode;
   /** Explicit resolver of `file` and `store` property resources (RFC 0020). */
   readonly resolveResource?: ResourceResolver;
+  readonly writeDisk?: import('@mica-js/sdk/fused').DiskWriter;
   /** Firmware project service of the editor (RFC 0026). */
   readonly programs?: ProgramSources;
   /** Receives every freshly rendered overlay, already keyed by instance. */

@@ -18,6 +18,7 @@ export type DevicePropertyType =
   | 'enum'
   | 'image'
   | 'binary'
+  | 'disk'
   | 'firmware'
   | 'program';
 
@@ -78,8 +79,10 @@ export interface DevicePropertyDescriptor {
   readonly alpha?: boolean;
   /** `enum`: non-empty option list. */
   readonly options?: readonly PropertyOption[];
-  /** `image` / `binary` / `firmware`: host-side payload limit in bytes. */
+  /** `image` / `binary` / `disk` / `firmware`: host-side payload limit in bytes. */
   readonly maxBytes?: number;
+  /** `disk`: access to the session image, defaulting to read-only. */
+  readonly access?: 'read-only' | 'read-write';
   /** `image`: host-side pixel limit. */
   readonly maxPixels?: number;
   /** `binary`: file extension filter, each entry matching `\.[A-Za-z0-9]+`. */

@@ -34,6 +34,7 @@ const PROPERTY_TYPES: readonly DevicePropertyType[] = [
   'enum',
   'image',
   'binary',
+  'disk',
   'firmware',
   'program',
 ];
@@ -49,6 +50,7 @@ const TYPE_FIELDS: Readonly<Record<DevicePropertyType, readonly string[]>> = {
   enum: [...COMMON_FIELDS, 'options'],
   image: [...COMMON_FIELDS, 'maxBytes', 'maxPixels'],
   binary: [...COMMON_FIELDS, 'maxBytes', 'extensions'],
+  disk: [...COMMON_FIELDS, 'maxBytes', 'access'],
   firmware: [...COMMON_FIELDS, 'maxBytes', 'addressSpaces', 'addressSpace', 'loadAddress'],
   program: [...COMMON_FIELDS, 'loader', 'formats', 'addressSpaces', 'defaults', 'templates'],
 };
@@ -204,12 +206,31 @@ function readPropertyDescriptor(
     }
     case 'image':
     case 'binary':
+    case 'disk':
     case 'firmware': {
       const maxBytes = readCount(value, 'maxBytes', path, diagnostics);
       if (maxBytes === 'invalid') {
         failed = true;
+      } else if (type === 'disk' && maxBytes === 0) {
+        report(diagnostics, 'package/invalid-manifest', 'maxBytes must be positive.', [
+          ...path,
+          'maxBytes',
+        ]);
+        failed = true;
       } else if (maxBytes !== undefined) {
         draft.maxBytes = maxBytes;
+      }
+      if (type === 'disk' && hasOwn(value, 'access')) {
+        const access = value['access'];
+        if (access === 'read-only' || access === 'read-write') {
+          draft.access = access;
+        } else {
+          report(diagnostics, 'package/invalid-manifest', 'Invalid disk access mode.', [
+            ...path,
+            'access',
+          ]);
+          failed = true;
+        }
       }
       if (type === 'image') {
         const maxPixels = readCount(value, 'maxPixels', path, diagnostics);
@@ -771,6 +792,8 @@ function checkDefault(
             `Default must be one of ${allowed.map((entry) => JSON.stringify(entry)).join(', ')}.`,
           );
     }
+    case 'disk':
+      return fail('A disk default must be null. Bind an asset on the instance.');
     case 'image':
     case 'binary': {
       const reference = checkPackageReference(value, path, diagnostics);

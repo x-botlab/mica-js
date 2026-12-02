@@ -269,6 +269,7 @@ interface DeviceRegistry {
 - HTML 容器与桥接由 [RFC 0023](./0023-device-html-ui.md) 规定。
 - 文档依赖锁定由 [RFC 0024](./0024-fused-schematic-format.md) 规定。
 - 程序属性、地址空间、文件集与装载交互由 [RFC 0026](./0026-firmware-properties.md) 规定。
+- `disk` 属性及其 ROM 镜像装载由 [RFC 0029](./0029-disk-properties.md) 规定。
 
 ## 关联
 

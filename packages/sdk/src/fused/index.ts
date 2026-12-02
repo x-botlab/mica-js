@@ -68,6 +68,7 @@ export type {
   PropertyResolution,
   PropertyResolutionInput,
   ResourceRequest,
+  DiskWriter,
   ResourceResolver,
 } from './properties.js';
 export { resolveInstanceProperties } from './properties.js';

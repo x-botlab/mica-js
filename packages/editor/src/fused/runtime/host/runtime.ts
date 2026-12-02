@@ -74,6 +74,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     ...(options.audio === undefined ? {} : { audio: options.audio }),
     ...(options.container === undefined ? {} : { container: options.container }),
     ...(options.resolveResource === undefined ? {} : { resolveResource: options.resolveResource }),
+    ...(options.writeDisk === undefined ? {} : { writeDisk: options.writeDisk }),
     ...(options.programs === undefined ? {} : { programs: options.programs }),
     onDiagnostic: report,
     ...(observer === undefined
@@ -343,6 +344,12 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     const current = (): boolean => !closed && attempt === preparation;
     if (mode === 'run' && deviceState !== undefined) await pause();
     if (!current()) return prepared;
+    const releaseBeforePreparing = mode === 'run' && options.writeDisk !== undefined;
+    if (releaseBeforePreparing) {
+      // Finish the current session before a new preparation can read its disk assets.
+      await mapWireFailure(() => connection.simulation.dispose());
+      if (!current()) return prepared;
+    }
     if (input.mode === 'run' && stopProgramChanges === undefined) {
       // 没有变更通知：进入运行前先作废缓存的程序产物，下一次解析才拿得到新固件。
       await mapWireFailure(() => connection.simulation.invalidatePrograms());
@@ -354,6 +361,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
       connection.simulation.prepare({
         document: options.document,
         mode: input.mode,
+        preparationId: attempt,
         ...(context === undefined ? {} : { observation: context }),
         ...(boot === undefined ? {} : { deviceState: boot.requests.map(copyImage) }),
       }),
@@ -361,8 +369,10 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     if (!current()) return prepared;
     if (input.mode === 'edit') {
       // Edit mode mounts presentation only: the models are released before any view is created.
-      await mapWireFailure(() => connection.simulation.dispose());
-      if (!current()) return prepared;
+      if (!releaseBeforePreparing) {
+        await mapWireFailure(() => connection.simulation.dispose());
+        if (!current()) return prepared;
+      }
       deviceState?.clear();
       sessionId = undefined;
       runId = undefined;
@@ -380,6 +390,8 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
           connection.simulation.load({
             document: options.document,
             step: options.step,
+            preparationId: attempt,
+            writableDisks: options.writeDisk !== undefined,
             ...(context === undefined ? {} : { observation: context }),
             ...(boot === undefined
               ? {}

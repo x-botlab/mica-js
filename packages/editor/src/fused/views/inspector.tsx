@@ -58,7 +58,7 @@ function PropertyField(props: IPropertyProps) {
       props.set(number);
     } else props.set(draft);
   };
-  if (['program', 'image', 'binary', 'firmware'].includes(descriptor.type)) {
+  if (['program', 'image', 'binary', 'disk', 'firmware'].includes(descriptor.type)) {
     // 资源属性渲染整行，标签与控件一起作为文件投放热区。
     return (
       <ResourceField
@@ -135,7 +135,7 @@ function PropertyField(props: IPropertyProps) {
           />
         )}
         {props.overridden &&
-          !['program', 'image', 'binary', 'firmware'].includes(descriptor.type) && (
+          !['program', 'image', 'binary', 'disk', 'firmware'].includes(descriptor.type) && (
             <button
               title="恢复默认值"
               aria-label={`恢复 ${props.name} 的默认值`}

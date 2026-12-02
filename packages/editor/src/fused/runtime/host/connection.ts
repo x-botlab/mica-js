@@ -9,7 +9,12 @@ import { createRpc } from '@mica-js/core/rpc';
 import { loggerService } from '@mica-js/core/logging';
 import type { RpcEndpoint, RpcProxy } from '@mica-js/core/rpc';
 import type { DeviceLock, DeviceRegistry, PackageFiles } from '@mica-js/document/fused';
-import type { ProgramSources, ResourceResolver, RuntimeDiagnostic } from '@mica-js/sdk/fused';
+import type {
+  DiskWriter,
+  ProgramSources,
+  ResourceResolver,
+  RuntimeDiagnostic,
+} from '@mica-js/sdk/fused';
 import {
   fusedDisplayService,
   fusedHostPackageService,
@@ -38,6 +43,7 @@ export interface IFusedConnectionOptions {
   /** Element that hosts the two hidden sandbox iframes. */
   readonly container?: HTMLElement;
   readonly resolveResource?: ResourceResolver;
+  readonly writeDisk?: DiskWriter;
   readonly programs?: ProgramSources;
   readonly onDiagnostic?: (diagnostic: RuntimeDiagnostic, source: FusedLogSource) => void;
   readonly observability?: IFusedObservabilityOptions;
@@ -199,6 +205,10 @@ function registerHostServices(endpoint: RpcEndpoint, options: IFusedConnectionOp
           );
         }
         return (await options.resolveResource(request)).slice();
+      },
+      async writeDisk(assetId, bytes) {
+        if (options.writeDisk === undefined) throw new Error('No disk writer is configured.');
+        await options.writeDisk(assetId, bytes);
       },
       async resolveProgramProject(id, target) {
         if (!options.programs?.projects) throw new Error('No program project provider configured.');

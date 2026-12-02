@@ -49,16 +49,29 @@ export interface ResourceRequest {
   readonly instanceId: string;
   readonly property: string;
   readonly reference: ResourceReference;
+  /** ROM assets are captured anew for each run preparation (RFC 0029). */
+  readonly kind?: 'disk';
 }
 
 /** Explicit resolver of asset-library property resources. */
 export type ResourceResolver = (request: ResourceRequest) => Promise<Uint8Array>;
+
+/** Replaces a writable ROM asset with the final session image. */
+export type DiskWriter = (assetId: string, bytes: Uint8Array) => Promise<void>;
+
+export interface WritableDisk {
+  readonly property: string;
+  readonly assetId: string;
+  readonly initial: Uint8Array;
+  readonly bytes: Uint8Array;
+}
 
 export interface PropertyResolution {
   /** Independent read-only snapshot handed to the model factory. */
   readonly props: Readonly<Record<string, unknown>>;
   /** IR-declared plain properties handed to the board. */
   readonly boardProps: Readonly<Record<string, BoardPropertyValue>>;
+  readonly writableDisks: readonly WritableDisk[];
 }
 
 export interface PropertyResolutionInput {
@@ -88,6 +101,7 @@ export async function resolveInstanceProperties(
 ): Promise<PropertyResolution> {
   const problems: PreparationProblem[] = [];
   const props: Record<string, unknown> = {};
+  const writableDisks: WritableDisk[] = [];
   // `binary` / `image` reach the model as read-only snapshots and the core as plain bytes.
   const boardBytes = new Map<string, Uint8Array>();
   const descriptors = input.descriptors;
@@ -152,6 +166,22 @@ export async function resolveInstanceProperties(
       }
       continue;
     }
+    if (descriptor.type === 'disk') {
+      const image = await resolveDisk(input, name, descriptor, raw, problems, pointer);
+      if (image === undefined) continue;
+      if (descriptor.access === 'read-write') {
+        writableDisks.push({
+          property: name,
+          assetId: image.assetId,
+          initial: image.bytes.slice(),
+          bytes: image.bytes,
+        });
+        props[name] = image.bytes;
+      } else {
+        props[name] = readonlyBytes(image.bytes);
+      }
+      continue;
+    }
     if (descriptor.type === 'image' || descriptor.type === 'binary') {
       const bytes = await resolveBytes(input, name, descriptor, raw, problems, pointer);
       if (bytes !== undefined) {
@@ -180,7 +210,11 @@ export async function resolveInstanceProperties(
       );
       continue;
     }
-    if (descriptor.type === 'firmware' || descriptor.type === 'program') {
+    if (
+      descriptor.type === 'firmware' ||
+      descriptor.type === 'program' ||
+      descriptor.type === 'disk'
+    ) {
       problems.push(
         problem(
           'model/invalid-interface',
@@ -260,6 +294,7 @@ export async function resolveInstanceProperties(
   return {
     props: Object.freeze(props),
     boardProps: Object.freeze(boardProps),
+    writableDisks,
   };
 }
 
@@ -423,10 +458,12 @@ async function readResourceBytes(
       break;
     }
     case 'asset': {
+      const disk = descriptor.type === 'disk';
+      const failureCode = disk ? 'disk/source-resolve-failed' : 'package/not-found';
       const resolver = input.resolveResource;
       if (resolver === undefined) {
         return fail(
-          'runtime/prepare-failed',
+          disk ? failureCode : 'runtime/prepare-failed',
           `Property "${name}" uses a "${reference.mode}" resource but the runtime was created without a resolveResource function.`,
         );
       }
@@ -436,16 +473,17 @@ async function readResourceBytes(
           instanceId: input.instanceId,
           property: name,
           reference,
+          ...(disk ? { kind: 'disk' } : {}),
         });
       } catch (cause) {
         return fail(
-          'package/not-found',
+          failureCode,
           `Property "${name}" could not read asset "${reference.assetId}": ${messageOf(cause)}`,
         );
       }
       if (!(resolved instanceof Uint8Array)) {
         return fail(
-          'package/not-found',
+          failureCode,
           `The resolveResource function returned no bytes for property "${name}".`,
         );
       }
@@ -462,6 +500,37 @@ async function readResourceBytes(
     );
   }
   return bytes.slice();
+}
+
+async function resolveDisk(
+  input: PropertyResolutionInput,
+  name: string,
+  descriptor: DevicePropertyDescriptor,
+  raw: PropertyValue,
+  problems: PreparationProblem[],
+  pointer: string,
+): Promise<{ bytes: Uint8Array; assetId: string } | undefined> {
+  if (
+    !isResourceReference(raw) ||
+    raw.mode !== 'asset' ||
+    !raw.assetId.trim() ||
+    !raw.name.trim() ||
+    Object.keys(raw).some((key) => key !== 'mode' && key !== 'assetId' && key !== 'name')
+  ) {
+    problems.push(
+      problem('schema/invalid-value', 'A disk requires a host asset reference.', pointer),
+    );
+    return undefined;
+  }
+  const bytes = await readResourceBytes(input, name, descriptor, raw, problems, pointer);
+  if (bytes === undefined) return undefined;
+  if (bytes.byteLength === 0) {
+    problems.push(
+      problem('disk/empty-image', 'A ROM image must contain at least one byte.', pointer),
+    );
+    return undefined;
+  }
+  return { bytes, assetId: raw.assetId };
 }
 
 async function resolveBytes(

@@ -475,6 +475,9 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
           throw new Error('No asset provider is configured');
         return options.assetProvider.read(request.reference.assetId, abort.signal);
       },
+      ...(options.assetProvider?.writeDisk === undefined
+        ? {}
+        : { writeDisk: options.assetProvider.writeDisk.bind(options.assetProvider) }),
       onDiagnostic: (diagnostic) => {
         if (generation !== runtimeGeneration) return;
         report(
@@ -1209,7 +1212,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
           : documentSession.getDevices().getLoaded(instance.device)?.manifest.properties?.[key];
       if (
         descriptor === undefined ||
-        !['image', 'binary', 'firmware', 'program'].includes(descriptor.type)
+        !['image', 'binary', 'disk', 'firmware', 'program'].includes(descriptor.type)
       )
         throw new Error('Unknown resource property');
       if (instance === undefined) throw new Error('Unknown resource instance');

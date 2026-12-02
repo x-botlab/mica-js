@@ -209,6 +209,7 @@ export function startFusedSimulationGuest(
     return { open: (lock) => openVerifiedPackage(lock, context).then((entry) => entry.source) };
   }
   const resources = createResourceGateway(endpoint);
+  let diskPreparation: { id: number; resolve: ResourceResolver } | undefined;
   const diagnostics = new Emitter<RuntimeDiagnostic>();
   const states = new Emitter<{
     state: IFusedSessionState;
@@ -235,6 +236,7 @@ export function startFusedSimulationGuest(
   let warmupProgress: FusedWarmupProgress = 'not-started';
   let closing = false;
   let disposal: Promise<void> | undefined;
+  let releasing: Promise<void> | undefined;
 
   endpoint.register(
     fusedSimulationService,
@@ -313,6 +315,11 @@ export function startFusedSimulationGuest(
     assertOpen();
     cancelWarmup();
     const document = parseFusedDocument(request.document);
+    const resolveResource = resources.createScopedResolver();
+    diskPreparation =
+      request.mode === 'run' && request.preparationId !== undefined
+        ? { id: request.preparationId, resolve: resolveResource }
+        : undefined;
     const problems: RuntimeDiagnostic[] = [];
     const instances: IFusedInstancePresentation[] = [];
     const stateImages = new Map(request.deviceState?.map((image) => [image.instanceId, image]));
@@ -327,6 +334,7 @@ export function startFusedSimulationGuest(
           stateImage,
           deviceState,
           request.observation,
+          resolveResource,
         );
         if (described !== undefined) instances.push(described);
       } catch (cause) {
@@ -362,6 +370,7 @@ export function startFusedSimulationGuest(
     stateImage: NonNullable<IFusedPrepareRequest['deviceState']>[number] | undefined,
     deviceState: NonNullable<IFusedPrepareResult['deviceState']>[number][],
     observation: IFusedObservation | undefined,
+    resolveResource: ResourceResolver,
   ): Promise<IFusedInstancePresentation | undefined> {
     const dependency = document.dependencies[instance.device];
     if (dependency === undefined) {
@@ -402,6 +411,7 @@ export function startFusedSimulationGuest(
           descriptors,
           instance,
           index,
+          resolveResource,
           override === undefined ? undefined : new Map([[stateImage.property, override]]),
         );
       } catch (cause) {
@@ -441,7 +451,8 @@ export function startFusedSimulationGuest(
       geometry: parseGeometry2D(geometryValue, pins),
       view: view.entry,
       props: presentationProps(
-        props ?? (await resolvePresentationProps(verified, descriptors, instance, index)),
+        props ??
+          (await resolvePresentationProps(verified, descriptors, instance, index, resolveResource)),
         descriptors,
       ),
       methods: Object.keys(verified.manifest.model?.methods ?? {}),
@@ -461,6 +472,7 @@ export function startFusedSimulationGuest(
     descriptors: Readonly<Record<string, DevicePropertyDescriptor>>,
     instance: FusedInstance,
     index: number,
+    resolveResource: ResourceResolver,
     binaryOverrides?: ReadonlyMap<string, Uint8Array>,
   ): Promise<Readonly<Record<string, unknown>>> {
     try {
@@ -474,7 +486,7 @@ export function startFusedSimulationGuest(
         // one the runtime performs while it builds the board, so edit mode needs no model module.
         irProperties: new Map<string, never>(),
         pointer: ['instances', String(index), 'properties'],
-        resolveResource: resources.resolveResource,
+        resolveResource,
         programs: resources.programs,
       });
       return resolution.props;
@@ -543,7 +555,8 @@ export function startFusedSimulationGuest(
         loadModule,
         step,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
-        resolveResource: resources.resolveResource,
+        resolveResource: resources.createScopedResolver(),
+        writeDisk: async () => {},
         programs: resources.programs,
         // 预热没有任何界面：模型事件与诊断都不外发，真正的运行会重新报告一次。
         onModelEvent: () => {},
@@ -564,7 +577,7 @@ export function startFusedSimulationGuest(
       // 预热失败不是错误：用户点运行时还会完整地再走一遍，并在那时报告真实原因。
       return current() ? 'failed' : 'cancelled';
     } finally {
-      if (created !== undefined) await created.dispose().catch(() => undefined);
+      if (created !== undefined) await created.dispose({ saveDisks: false }).catch(() => undefined);
     }
   }
 
@@ -625,6 +638,11 @@ export function startFusedSimulationGuest(
       );
     }
     const document = parseFusedDocument(request.document);
+    const resolveResource =
+      diskPreparation !== undefined && diskPreparation.id === request.preparationId
+        ? diskPreparation.resolve
+        : resources.createScopedResolver();
+    if (diskPreparation?.id === request.preparationId) diskPreparation = undefined;
     const attempt = ++sequence;
     const token = {};
     const superseded = (): boolean => closing || attempt !== sequence;
@@ -644,8 +662,9 @@ export function startFusedSimulationGuest(
         loadModule,
         step,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
-        resolveResource: resources.resolveResource,
+        resolveResource,
         ...(binaryOverrides.size === 0 ? {} : { binaryOverrides }),
+        ...(request.writableDisks === true ? { writeDisk: resources.writeDisk } : {}),
         programs: resources.programs,
         onModelEvent: (event) => {
           if (sessionToken === token) publishModelEvent(event, request.stateGeneration);
@@ -662,7 +681,7 @@ export function startFusedSimulationGuest(
       throw toWireFailure(cause);
     }
     if (superseded()) {
-      await created.dispose().catch(() => undefined);
+      await created.dispose({ saveDisks: false }).catch(() => undefined);
       return state;
     }
     const previous = session;
@@ -930,9 +949,17 @@ export function startFusedSimulationGuest(
     session = undefined;
     sessionToken = undefined;
     sequence += 1;
+    diskPreparation = undefined;
     modelChannel?.reset();
     setState(IDLE);
-    if (target !== undefined) await releaseSession(target, strict);
+    if (target === undefined) return await releasing;
+    const release = releaseSession(target, strict);
+    releasing = release;
+    try {
+      await release;
+    } finally {
+      if (releasing === release) releasing = undefined;
+    }
   }
 
   async function releaseSession(target: Session, strict: boolean): Promise<void> {
@@ -988,6 +1015,11 @@ export function startFusedSimulationGuest(
       session = undefined;
       sessionToken = undefined;
       const problems: unknown[] = [];
+      try {
+        await releasing;
+      } catch (cause) {
+        problems.push(cause);
+      }
       if (target !== undefined) {
         try {
           await releaseSession(target, true);
@@ -1023,12 +1055,16 @@ function yieldToHost(): Promise<void> {
 
 /** Host resources the runtime pulls while it resolves instance properties. */
 function createResourceGateway(endpoint: RpcEndpoint): {
-  readonly resolveResource: ResourceResolver;
+  createScopedResolver(): ResourceResolver;
+  readonly writeDisk: import('@mica-js/sdk/fused').DiskWriter;
   readonly programs: ProgramSources;
   /** 丢掉已缓存的程序产物；`projectId` 缺省表示全部，指纹相同则保留。 */
   invalidatePrograms(projectId?: string, fingerprint?: string): void;
 } {
-  const host = endpoint.getProxy(fusedHostResourceService);
+  const host = endpoint.getProxy(fusedHostResourceService, {
+    transfer: (member, args) =>
+      member === 'writeDisk' && args[1] instanceof Uint8Array ? [args[1].buffer] : [],
+  });
   // The presentation snapshot and the model snapshot resolve the same properties; the cache keeps
   // one host round trip per resource and one artifact fetch per project, and hands out copies.
   const resources = new Map<string, Uint8Array>();
@@ -1053,14 +1089,27 @@ function createResourceGateway(endpoint: RpcEndpoint): {
         },
       },
     },
-    resolveResource: async (request) => {
-      const key = `${request.instanceId}\u0000${request.property}`;
-      const cached = resources.get(key);
-      if (cached !== undefined) return cached.slice();
-      const bytes = await host.readResource(request);
-      resources.set(key, bytes.slice());
-      return bytes;
+    createScopedResolver() {
+      const diskAssets = new Map<string, Promise<Uint8Array>>();
+      return async (request) => {
+        if (request.kind === 'disk' && request.reference.mode === 'asset') {
+          const key = request.reference.assetId;
+          let pending = diskAssets.get(key);
+          if (pending === undefined) {
+            pending = host.readResource(request);
+            diskAssets.set(key, pending);
+          }
+          return (await pending).slice();
+        }
+        const key = `${request.instanceId}\u0000${request.property}`;
+        const cached = resources.get(key);
+        if (cached !== undefined) return cached.slice();
+        const bytes = await host.readResource(request);
+        resources.set(key, bytes.slice());
+        return bytes;
+      };
     },
+    writeDisk: (assetId, bytes) => host.writeDisk(assetId, bytes),
     invalidatePrograms(projectId, fingerprint) {
       for (const [key, cached] of programs) {
         if (projectId !== undefined && cached.projectId !== projectId) continue;
