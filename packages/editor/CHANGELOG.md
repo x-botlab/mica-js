@@ -1,5 +1,15 @@
 # @mica-js/editor
 
+## 0.15.0
+
+### Minor Changes
+
+- 3ea6921: 融合工作台将诊断集中在「问题」面板，支持定位器件和展开技术详情。宿主可通过 `onDidFailOperation` 自行决定如何通知用户界面操作失败。
+
+### Patch Changes
+
+- 353a4c1: 浮动器件视图的标题栏只提供停靠。包资源 Service Worker 重启后，串口助手和 EEPROM 视图保留页面与模型订阅，并可继续加载资源。
+
 ## 0.14.0
 
 ### Minor Changes
