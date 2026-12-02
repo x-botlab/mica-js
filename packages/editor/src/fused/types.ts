@@ -192,6 +192,8 @@ export interface IWorkbenchOptions {
   readonly saveDocument?: (document: FusedDocument) => Promise<void>;
   readonly assetProvider?: IAssetProvider;
   readonly deviceProvider: IDeviceProvider;
+  /** Defaults to `compatible` when the device provider supports version resolution. */
+  readonly deviceVersionPolicy?: 'compatible' | 'locked';
   readonly programs?: ProgramSources;
   readonly accessProvider?: IWorkbenchAccessProvider;
   readonly viewBaseUrlTemplate: string;

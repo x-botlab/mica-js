@@ -8,6 +8,8 @@
 
 修订（2026-11-17）：程序属性与工厂快照按 [RFC 0026](./0026-firmware-properties.md) 增加 `program` 的内存及文件集装载，既有 `firmware` 声明保留兼容装载。
 
+修订（2026-12-02）：增加按范围选择兼容发行版本的接口，使工作台可以从文档中的精确锁解析兼容更新。
+
 ## 声明
 
 ### 包身份与文件
@@ -17,6 +19,7 @@
 - 器件 ID 由 `publisher` 与 `name` 以冒号连接得到，例如 `example:button`；文档、注册表与运行时统一使用该完整 ID 引用器件。
 - 清单只保存身份的两个组成字段；修改任一字段即定义另一个器件身份，展示名称由 `displayName` 独立管理。
 - `version` 使用完整 SemVer；同一器件 ID 的同一版本发布后内容保持不变。
+- 器件版本的兼容性覆盖已保存文档使用的引脚、属性和视图标识。
 - 文件路径使用区分大小写的包根相对 POSIX 路径；拒绝空段、`.`、`..`、反斜杠、绝对路径和规范化后重复的路径。
 - 包只包含普通文件；读取、解包和缓存遵守宿主的文件数、单文件及总字节额度。
 
@@ -127,7 +130,7 @@
 - 下架以器件发布版本为单位；发布者在首次发布起不超过 72 小时的真实经过时间内 MAY 自助下架，超过该期限的版本只允许管理员因违规强制下架。
 - 下架版本从可用版本和标签指向中移除，版本定位、发布清单、逐文件读取与 ZIP 下载均拒绝访问；公开存储地址和服务端分发缓存 MUST 遵守相同状态。
 - 下架保留器件 ID、版本与发布摘要记录，同一器件版本 MUST NOT 重新发布不同内容；重新上传相同内容不重置首次发布时间。
-- 已锁定文档保留依赖与实例，读取下架版本时明确报告不可用，不自动切换版本；已下载的客户端副本不因注册表下架而被收回。
+- 已锁定文档保留依赖与实例，按精确锁读取下架版本时报告 `package/not-found`。已下载的客户端副本不因注册表下架而被收回。
 
 ### 读取接口
 
@@ -146,14 +149,34 @@ interface PackageFiles {
   readonly files: Readonly<Record<string, PackageFile>>;
   read(path: string): Promise<Uint8Array>;
 }
+interface DeviceResolutionQuery {
+  readonly id: string;
+  readonly range: string;
+  readonly hostApiVersion: string;
+}
 interface DeviceRegistry {
+  resolve?(query: DeviceResolutionQuery): Promise<DeviceLock>;
   open(lock: DeviceLock): Promise<PackageFiles>;
 }
 ```
 
 `DeviceLock.id` 使用完整 `publisher:name`；`read` 返回独立字节，只有长度与文件摘要均匹配时才成功。资源 URI 的读取能力由 [RFC 0019](./0019-host-fs.md) 承担。
 
+| 字段             | 类型   | 必填 | 约束                                                            |
+| ---------------- | ------ | ---- | --------------------------------------------------------------- |
+| `id`             | string | 是   | 完整 `publisher:name`                                           |
+| `range`          | string | 是   | 非空 npm SemVer 范围，预发布匹配沿用其默认规则                  |
+| `hostApiVersion` | string | 是   | 宿主实现的完整 Mica API 版本，用于匹配器件清单的 `engines.mica` |
+
 ## 运行时
+
+### 版本选择
+
+- `resolve` 从同一 ID 当前可用的发行版本中筛选满足 `range` 且 `engines.mica` 兼容的版本，返回 SemVer 优先级最高的精确锁。
+- SemVer 优先级相同时，选择完整版本字符串按 ASCII 字典序最大的发行版本。
+- 选定发行版本后，调用方按返回的精确锁读取和校验，流程同下。
+
+### 精确读取
 
 1. 按锁定的 ID、版本和摘要解析发布文件清单，校验发布身份。
 2. 读取并验证 `package.json`，从 `publisher` 与 `name` 派生完整 ID 并与锁定 ID、发布清单 ID 比较，检查版本、宿主 API 范围及入口引用。
@@ -168,16 +191,21 @@ interface DeviceRegistry {
 
 ## 校验
 
-| 诊断码                       | 条件                                                                         |
-| ---------------------------- | ---------------------------------------------------------------------------- |
-| `package/invalid-manifest`   | 清单结构、身份、SemVer 或属性非法                                            |
-| `package/unsupported-engine` | 宿主 API 不满足兼容范围                                                      |
-| `package/invalid-path`       | 路径越界、重复、非法文件种类                                                 |
-| `package/missing-entry`      | 所声明入口或静态资源未列入发布清单；根图标缺失按 `package/invalid-icon` 处理 |
-| `package/invalid-icon`       | 根图标缺失、格式无效、解码或派生失败；非阻断诊断，显示通用图标               |
-| `package/integrity-mismatch` | 发布清单或文件摘要、长度不符                                                 |
-| `package/not-found`          | 锁定的发行物或文件缺失，或发布版本已下架                                     |
-| `package/resource-limit`     | 包或文件超过宿主额度                                                         |
+| 诊断码                             | 条件                                                                         |
+| ---------------------------------- | ---------------------------------------------------------------------------- |
+| `package/invalid-manifest`         | 清单结构、身份、SemVer 或属性非法                                            |
+| `package/invalid-resolution-query` | 解析查询中的器件 ID 或宿主 API 版本无效                                      |
+| `package/invalid-version-range`    | 器件版本范围为空或语法无效                                                   |
+| `package/no-matching-version`      | 当前无满足范围且兼容宿主 API 的可用发行版本                                  |
+| `package/resolution-failed`        | 解析查询失败，例如注册表无法访问                                             |
+| `package/invalid-resolution`       | 注册表返回的器件 ID 或版本不符合查询                                         |
+| `package/unsupported-engine`       | 宿主 API 不满足兼容范围                                                      |
+| `package/invalid-path`             | 路径越界、重复、非法文件种类                                                 |
+| `package/missing-entry`            | 所声明入口或静态资源未列入发布清单；根图标缺失按 `package/invalid-icon` 处理 |
+| `package/invalid-icon`             | 根图标缺失、格式无效、解码或派生失败；非阻断诊断，显示通用图标               |
+| `package/integrity-mismatch`       | 发布清单或文件摘要、长度不符                                                 |
+| `package/not-found`                | 锁定的发行物或文件缺失，或发布版本已下架                                     |
+| `package/resource-limit`           | 包或文件超过宿主额度                                                         |
 
 ## 示例
 

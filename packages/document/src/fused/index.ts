@@ -79,6 +79,7 @@ export type {
   FusedDisplaySettings,
   FusedDocument,
   DeviceLock,
+  DeviceResolutionQuery,
   PackageFile,
   PackageFiles,
   DeviceRegistry,
