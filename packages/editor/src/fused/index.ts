@@ -6,6 +6,16 @@ export type {
 export { createWorkbench } from './workbench';
 export type * from './types';
 export type * from './runtime/audio';
+export type {
+  FusedLogSource,
+  FusedStartupKind,
+  FusedStartupOutcome,
+  FusedWarmupProgress,
+  IFusedLogRecord,
+  IFusedObservabilityOptions,
+  IFusedStartupSample,
+  IFusedStartupSummary,
+} from './runtime/observability';
 export type { FusedSimulationPacing } from './runtime/protocol';
 export type * from './providers';
 export type {

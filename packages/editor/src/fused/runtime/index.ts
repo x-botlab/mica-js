@@ -38,6 +38,16 @@ export async function loadFusedWorkerFactories(): Promise<IFusedWorkerFactories>
 }
 export { connectFusedWorkbench } from './host/connection';
 export type { IFusedConnection, IFusedConnectionOptions } from './host/connection';
+export type {
+  FusedLogSource,
+  FusedStartupKind,
+  FusedStartupOutcome,
+  FusedWarmupProgress,
+  IFusedLogRecord,
+  IFusedObservabilityOptions,
+  IFusedStartupSample,
+  IFusedStartupSummary,
+} from './observability';
 export { createFusedDisplay } from './host/display';
 export type { IFusedDisplayHost, IFusedDisplayHostOptions } from './host/display';
 export { createHostModelRouter } from './host/model';

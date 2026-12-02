@@ -58,6 +58,12 @@ buzzer、ct117e-m4），它们由独立仓库 `x-botlab/mica-devices` 构建后�
 并支持打开项目及内存装载设置浏览；文件集资产使用 ZIP，项目直接提供文件集。宿主直接传入文档，保存回调写入 localStorage。
 这些属性演示程序来源与快照集成，开关模型继续只模拟按键通断。
 
+工作台页面的 Console 汇集工作台、仿真、显示和音频的日志，默认显示 `info` 及以上级别。
+用 `/workbench.html?log=debug&performance=1` 打开器件包缓存日志和启动采样。运行后在 Console 输入
+`console.table(fusedDemo.workbench.getStartupPerformance())`，可查看器件包实际打开与校验、模型装载、首个固定步以及到达运行状态的耗时分布。
+报告最多保留最近 1024 条采样，显示成功样本的数量、P50、P95、最大值，以及失败和取消次数。
+首步耗时包含仿真线程的调度与切片等待，包缓存命中只产生 `debug` 日志。
+
 点击“89C52 示例”打开 `AT89C52 + S1 + D1 + BZ1` 电路。U1 的 `program` 默认从器件包加载
 `assets/key-led-buzzer.hex`，同目录提供汇编源码；也可在属性面板选择资产或项目产物。程序装载到
 8 KiB 内部 Flash，默认晶振 12 MHz，按经典 12T 机器周期执行仓库既有 8051 译码器生成的指令。

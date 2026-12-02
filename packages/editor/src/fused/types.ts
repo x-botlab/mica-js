@@ -2,6 +2,7 @@ import type { Disposable, Event } from '@mica-js/core/lifecycle';
 import type { TimePs } from '@mica-js/core';
 import type { ProgramSources } from '@mica-js/sdk/fused';
 import type { IFusedAudioOptions } from './runtime/audio';
+import type { IFusedObservabilityOptions, IFusedStartupSummary } from './runtime/observability';
 import type {
   FusedSessionStatus,
   FusedSimulationPacing,
@@ -184,6 +185,7 @@ export interface IWorkbenchContributions {
 }
 
 export interface IWorkbenchOptions {
+  readonly observability?: IFusedObservabilityOptions;
   readonly deviceStateProvider?: import('./runtime/host/device-state').IDeviceStateProvider;
   /** Caller-owned browser context, automatically resumed on document-wide user gestures. */
   readonly audio?: IFusedAudioOptions;
@@ -219,6 +221,8 @@ export interface IWorkbenchOptions {
 }
 
 export interface IWorkbench {
+  /** Startup distributions over the most recent retained samples. */
+  getStartupPerformance(): readonly IFusedStartupSummary[];
   readonly contextKeys: IContextKeyService;
   readonly onDidChangeContent: Event<FusedDocument>;
   readonly onDidChangeSelection: Event<readonly IWorkbenchTarget[]>;

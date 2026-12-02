@@ -6,6 +6,7 @@
  * on nothing but `createRpc` traffic crosses the boundary.
  */
 import { createRpc } from '@mica-js/core/rpc';
+import { loggerService } from '@mica-js/core/logging';
 import type { RpcEndpoint, RpcProxy } from '@mica-js/core/rpc';
 import type { DeviceLock, DeviceRegistry, PackageFiles } from '@mica-js/document/fused';
 import type { ProgramSources, ResourceResolver, RuntimeDiagnostic } from '@mica-js/sdk/fused';
@@ -26,6 +27,8 @@ import {
 import type { IFusedWorkerFactories } from './types';
 import type { IFusedAudioOptions } from '../audio';
 import { connectFusedAudio } from './audio';
+import { fusedHostPerformanceService, writeFusedLog } from '../observability';
+import type { FusedLogSource, IFusedObservabilityOptions } from '../observability';
 
 export interface IFusedConnectionOptions {
   readonly audio?: IFusedAudioOptions;
@@ -36,7 +39,9 @@ export interface IFusedConnectionOptions {
   readonly container?: HTMLElement;
   readonly resolveResource?: ResourceResolver;
   readonly programs?: ProgramSources;
-  readonly onDiagnostic?: (diagnostic: RuntimeDiagnostic) => void;
+  readonly onDiagnostic?: (diagnostic: RuntimeDiagnostic, source: FusedLogSource) => void;
+  readonly observability?: IFusedObservabilityOptions;
+  readonly onDisconnect?: (source: 'simulation' | 'display') => void;
 }
 
 /** Two guests of one workbench plus the endpoints that reach them. */
@@ -59,6 +64,15 @@ export async function connectFusedWorkbench(
   let displayRpc: RpcEndpoint | undefined;
   try {
     await Promise.all([simulationWorker.ready, displayWorker.ready]);
+    for (const [worker, source] of [
+      [simulationWorker, 'simulation'],
+      [displayWorker, 'display'],
+    ] as const) {
+      const unsubscribe = worker.onError?.(({ message }) => {
+        options.onDiagnostic?.({ code: 'runtime/guest-error', message }, source);
+      });
+      if (unsubscribe !== undefined) subscriptions.push(unsubscribe);
+    }
     const simulationChannel = new MessageChannel();
     const displayChannel = new MessageChannel();
     const modelChannel = new MessageChannel();
@@ -69,6 +83,18 @@ export async function connectFusedWorkbench(
     displayRpc = createRpc(displayChannel.port1);
     registerHostServices(simulationRpc, options);
     registerHostServices(displayRpc, options);
+    for (const [rpc, source] of [
+      [simulationRpc, 'simulation'],
+      [displayRpc, 'display'],
+    ] as const) {
+      rpc.register(loggerService, {
+        write: (record) => writeFusedLog(options.observability, source, record),
+      });
+      rpc.onDidClose(() => options.onDisconnect?.(source));
+    }
+    simulationRpc.register(fusedHostPerformanceService, {
+      record: (sample) => options.observability?.onSample?.(sample),
+    });
     const simulation = simulationRpc.getProxy(fusedSimulationService, {
       transfer: transferDeviceState,
     });
@@ -76,11 +102,11 @@ export async function connectFusedWorkbench(
       transfer: (member, args) => (member === 'attachAudio' ? [args[0] as MessagePort] : []),
     });
     const audio = connectFusedAudio(displayRpc, display, options.audio, (diagnostic) =>
-      options.onDiagnostic?.(diagnostic),
+      options.onDiagnostic?.(diagnostic, 'audio'),
     );
     subscriptions.push(
-      simulation.onDidReportDiagnostic((entry) => options.onDiagnostic?.(entry)),
-      display.onDidReportDiagnostic((entry) => options.onDiagnostic?.(entry)),
+      simulation.onDidReportDiagnostic((entry) => options.onDiagnostic?.(entry, 'simulation')),
+      display.onDidReportDiagnostic((entry) => options.onDiagnostic?.(entry, 'display')),
     );
     const ownedSimulationRpc = simulationRpc;
     const ownedDisplayRpc = displayRpc;
