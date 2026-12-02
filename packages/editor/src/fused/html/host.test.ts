@@ -17,13 +17,11 @@ import { createHtmlViewHost } from './host';
 import type { IHtmlViewHandle, IHtmlViewHost, IHtmlViewInstance } from './host';
 import {
   HTML_VIEW_ACK,
-  fusedHtmlAssetService,
   fusedHtmlContentViewService,
   fusedHtmlHostControlService,
   fusedHtmlHostService,
 } from './protocol';
 import type {
-  IFusedHtmlAssetService,
   IFusedHtmlContentViewService,
   IFusedHtmlHostControlService,
   IFusedHtmlHostService,
@@ -255,15 +253,13 @@ interface IOpenView {
   readonly frame: FakeElement;
   readonly window: FakeWindow;
   readonly message: IHtmlViewConnectMessage;
-  /** Control lane the environment page holds: lifecycle, theme and the two port grants. */
+  /** Control lane the environment page holds: lifecycle, theme, package reads and the author port grant. */
   readonly control: RpcProxy<IFusedHtmlHostControlService>;
   readonly endpoint: RpcEndpoint;
   /** Author lane of the inner frame, requested once through the control lane. */
   author(): Promise<
     ILane<IFusedHtmlHostService> & { identity: RpcProxy<IFusedHtmlContentViewService> }
   >;
-  /** Package lane of the environment's asset worker, requested once through the control lane. */
-  package(): Promise<ILane<IFusedHtmlAssetService>>;
 }
 
 /** Connects the test end of one granted dedicated port. */
@@ -297,7 +293,6 @@ async function openView(
   let authorLane:
     | Promise<ILane<IFusedHtmlHostService> & { identity: RpcProxy<IFusedHtmlContentViewService> }>
     | undefined;
-  let packageLane: Promise<ILane<IFusedHtmlAssetService>> | undefined;
   return {
     handle,
     frame,
@@ -313,10 +308,6 @@ async function openView(
         }),
       );
       return authorLane;
-    },
-    package() {
-      packageLane ??= lane(() => control.assetPort(), fusedHtmlAssetService, endpoints);
-      return packageLane;
     },
   };
 }
@@ -524,27 +515,26 @@ describe('createHtmlViewHost', () => {
     expect(harnessed.created).toHaveLength(0);
   });
 
-  it('serves the direct author and package lanes without a forwarding page', async () => {
+  it('verifies package reads on the control and author lanes', async () => {
     const harnessed = harness();
     pending.push(harnessed.dispose);
     needRegistry(harnessed, await fixture());
     const opened = await harnessed.open();
     const bytes = new TextEncoder().encode('export const ready = true;');
-    // The outer page reads the one file it has to write itself over its control lane...
     await expect(opened.control.readAsset('views/serial/index.html')).resolves.toBeInstanceOf(
       Uint8Array,
     );
-    // ...while the author frame and the asset worker are served by the host directly.
     const author = await opened.author();
     await expect(author.proxy.readAsset('views/serial/main.js')).resolves.toEqual(bytes);
-    const worker = await opened.package();
-    await expect(worker.proxy.read('views/serial/main.js')).resolves.toEqual(bytes);
+    await expect(opened.control.readAsset('views/serial/main.js')).resolves.toEqual(bytes);
     // Both direct lanes are bound to the same view lease: only declared files resolve.
     for (const path of ['package.json.bak', '../escape.js']) {
       expect(wireCode(await rejectionOf(() => author.proxy.readAsset(path)))).toBe(
         'view/load-failed',
       );
-      expect(wireCode(await rejectionOf(() => worker.proxy.read(path)))).toBe('view/load-failed');
+      expect(wireCode(await rejectionOf(() => opened.control.readAsset(path)))).toBe(
+        'view/load-failed',
+      );
     }
   });
 
@@ -576,33 +566,25 @@ describe('createHtmlViewHost', () => {
     expect(model.calls).toEqual([]);
   });
 
-  it('grants each dedicated lane once and closes both when the view is released', async () => {
+  it('grants the author lane once and closes both lanes when the view is released', async () => {
     const harnessed = harness();
     pending.push(harnessed.dispose);
     needRegistry(harnessed, await fixture());
     const opened = await harnessed.open();
     const author = await opened.author();
-    const worker = await opened.package();
     // A second request would silently leave the first consumer on a dead port.
     expect(wireCode(await rejectionOf(() => opened.control.contentPort()))).toBe(
       'view/bridge-failed',
     );
-    expect(wireCode(await rejectionOf(() => opened.control.assetPort()))).toBe(
-      'view/bridge-failed',
-    );
 
-    const retired = [
-      closedOf(opened.endpoint),
-      closedOf(author.endpoint),
-      closedOf(worker.endpoint),
-    ];
+    const retired = [closedOf(opened.endpoint), closedOf(author.endpoint)];
     opened.handle.close();
     await Promise.all(retired);
     // Every lane of the lease is closed, so nothing a consumer still holds can reach the model.
     for (const call of [
       () => author.proxy.readAsset('views/serial/main.js'),
-      () => worker.proxy.read('views/serial/main.js'),
-      () => opened.control.assetPort(),
+      () => opened.control.readAsset('views/serial/main.js'),
+      () => opened.control.contentPort(),
     ]) {
       const failure = await rejectionOf(call);
       expect((failure as Error).name).toBe('RpcDisconnectedError');

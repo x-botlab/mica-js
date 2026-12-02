@@ -3,17 +3,15 @@
  *
  * The editor loads this module from the deployment directory behind `viewBaseUrlTemplate` in an
  * iframe of its own origin. It accepts exactly one handshake from the embedding editor and keeps the
- * control lane of the view: the theme relay, the loading lifecycle and the failure report. The
- * author lane and the package lane do not belong to this page — the editor creates both ports on
- * request and this page only transfers them, one into the package worker and one into the permanent
- * INNER sandbox frame created from the real `content.html` document of the same deployment
- * directory. This trusted page never rewrites itself; it writes the author document into the inner
+ * control lane of the view for themes, lifecycle, diagnostics and verified package reads. It
+ * hands the editor's author port to the permanent inner sandbox frame and serves authorized
+ * package requests from the worker. This trusted page writes the author document into the inner
  * document once that frame announced its API and its package grant, so a navigation of the author
  * document is a fault instead of a silent reload.
  */
 import { createRpc } from '@mica-js/core/rpc';
 import type { RpcProxy } from '@mica-js/core/rpc';
-import { messageOf } from '../../runtime/wire';
+import { messageOf, transferBytes } from '../../runtime/wire';
 import {
   ENVIRONMENT_CONTENT_DOCUMENT_FILE,
   ENVIRONMENT_WORKER_FILE,
@@ -25,25 +23,27 @@ import {
 } from '../paths';
 import {
   HTML_VIEW_ACK,
-  HTML_VIEW_ASSETS,
-  HTML_VIEW_ASSETS_ACK,
+  HTML_VIEW_ASSET_READ,
+  HTML_VIEW_ATTACH,
+  HTML_VIEW_ATTACH_ACK,
   HTML_VIEW_CHILD_CONNECT,
   HTML_VIEW_CHILD_HELLO,
   HTML_VIEW_CHILD_PREPARED,
   HTML_VIEW_CONNECT,
   HTML_VIEW_FRAME_PARAM,
+  fusedHtmlAssetService,
   fusedHtmlHostControlService,
 } from '../protocol';
 import type {
   IFusedHtmlHostControlService,
-  IHtmlViewAssetAckMessage,
-  IHtmlViewAssetGrantMessage,
   IHtmlViewChildConnectMessage,
   IHtmlViewChildHelloMessage,
   IHtmlViewChildPreparedMessage,
   IHtmlViewConnectMessage,
   IHtmlViewTheme,
 } from '../protocol';
+import { AssetGrantRegistry } from './asset-grant';
+import type { IAssetClientIdentity } from './asset-grant';
 import {
   DEFAULT_HTML_VIEW_THEME,
   applyHtmlViewTheme,
@@ -58,7 +58,7 @@ export interface IHtmlViewEnvironmentOptions {
   readonly document?: Document;
   /** Budget of the editor handshake; defaults to 15 s. */
   readonly handshakeTimeoutMs?: number;
-  /** Budget of the asset worker activation and grant; defaults to 10 s. */
+  /** Budget of the asset worker activation; defaults to 10 s. */
   readonly workerTimeoutMs?: number;
   /** Budget until the inner frame asks for its bridge; defaults to 15 s. */
   readonly contentTimeoutMs?: number;
@@ -109,7 +109,10 @@ export async function startHtmlViewEnvironment(
   const theme = watchTheme(control, report, doc);
   try {
     await theme.load();
-    await connectAssetWorker(win, message, control, options.workerTimeoutMs ?? 10_000);
+    const workers = await activateAssetWorker(win, options.workerTimeoutMs ?? 10_000);
+    endpoint.onDidClose(
+      serveWorkerRequests(workers, new URL('.', win.location.href), message, control),
+    );
     // The outer frame composes the author document itself, so it is the one reader of the entry.
     const bytes = await control.readAsset(message.target.entry);
     const authored = decodeDocument(bytes);
@@ -544,62 +547,65 @@ function waitForHandshake(win: Window, timeoutMs: number): Promise<IHtmlViewHand
   });
 }
 
-async function connectAssetWorker(
+async function activateAssetWorker(
   win: Window,
-  message: IHtmlViewConnectMessage,
-  control: RpcProxy<IFusedHtmlHostControlService>,
   timeoutMs: number,
-): Promise<void> {
-  const root = new URL(message.target.assetRoot);
-  const container = win.navigator;
-  if (!('serviceWorker' in container) || container.serviceWorker === undefined) {
+): Promise<ServiceWorkerContainer> {
+  const workers = win.navigator.serviceWorker;
+  if (workers === undefined) {
     throw new Error('This browser has no service worker support, so package files cannot load.');
   }
-  const workers = container.serviceWorker;
-  await workers.register(new URL(ENVIRONMENT_WORKER_FILE, import.meta.url), {
-    type: 'module',
-  });
+  await workers.register(new URL(ENVIRONMENT_WORKER_FILE, import.meta.url), { type: 'module' });
   await waitForControl(workers, timeoutMs);
-  const worker = workers.controller;
-  if (worker === null) {
-    throw new Error('The package asset worker did not activate.');
-  }
-  // The package lane belongs to the editor lease: the worker reads verified bytes there, and this
-  // page only installs the grant and waits for its acknowledgement.
-  const port = await control.assetPort();
-  const reply = new MessageChannel();
-  const acknowledged = waitForAssetAck(reply.port1, message.token, timeoutMs);
-  const grant: IHtmlViewAssetGrantMessage = {
-    type: HTML_VIEW_ASSETS,
-    token: message.token,
-    root: root.pathname,
-  };
-  worker.postMessage(grant, [port, reply.port2]);
-  // The worker acknowledges the grant; the inner frame is created only once the grant is in place,
-  // so the first package request of the author document is never a 404.
-  await acknowledged;
+  return workers;
 }
 
-/** Waits until the package worker owns the granted lane and confirms the grant. */
-function waitForAssetAck(port: MessagePort, token: string, timeoutMs: number): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const timer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            port.close();
-            reject(new Error('The package asset worker did not answer its grant.'));
-          }, timeoutMs)
-        : undefined;
-    port.addEventListener('message', (event: MessageEvent) => {
-      const data = event.data as Partial<IHtmlViewAssetAckMessage> | null;
-      if (data === null || typeof data !== 'object' || data.type !== HTML_VIEW_ASSETS_ACK) return;
-      if (data.token !== token) return;
-      if (timer !== undefined) clearTimeout(timer);
+/** The outer page owns the grant, which survives any number of worker restarts. */
+function serveWorkerRequests(
+  workers: ServiceWorkerContainer,
+  scope: URL,
+  message: IHtmlViewConnectMessage,
+  control: RpcProxy<IFusedHtmlHostControlService>,
+): () => void {
+  const root = new URL(message.target.assetRoot).pathname;
+  const grants = new AssetGrantRegistry(scope.href);
+  const receive = (event: MessageEvent): void => {
+    if (event.source === null || event.source !== workers.controller) return;
+    const port = event.ports[0];
+    if (port === undefined) return;
+    const data = event.data as {
+      readonly type?: unknown;
+      readonly token?: unknown;
+      readonly client?: IAssetClientIdentity;
+      readonly owner?: IAssetClientIdentity;
+      readonly clientId?: string;
+    } | null;
+    if (data?.type === HTML_VIEW_ATTACH && data.token === message.token) {
+      // The worker attests to both client identities using its browser-supplied Clients API.
+      if (grants.active === undefined) grants.grant({ token: message.token, root }, data.owner);
+      const grant = grants.attach(data, data.client);
+      if (grant !== undefined) port.postMessage({ type: HTML_VIEW_ATTACH_ACK, token: grant.token });
       port.close();
-      resolve();
-    });
-    port.start();
-  });
+    } else if (data?.type === HTML_VIEW_ASSET_READ) {
+      const endpoint = createRpc(port);
+      endpoint.onDidClose(() => port.close());
+      endpoint.register(
+        fusedHtmlAssetService,
+        {
+          async read(path) {
+            return grants.serves(data.clientId) === root ? control.readAsset(path) : undefined;
+          },
+        },
+        { transfer: (_member, value) => transferBytes(value) },
+      );
+    }
+  };
+  workers.addEventListener('message', receive);
+  workers.startMessages();
+  return () => {
+    grants.clear();
+    workers.removeEventListener('message', receive);
+  };
 }
 
 function waitForControl(workers: ServiceWorkerContainer, timeoutMs: number): Promise<void> {

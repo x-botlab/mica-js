@@ -50,7 +50,7 @@ const MIN_TOKEN_LENGTH = 16;
  * Starts the author frame of one environment.
  *
  * @throws when the frame has no concrete origin or token, when the environment never hands over the
- * author port of the editor lease, when the package worker does not authorize this frame or when the
+ * author port of the editor lease, when the environment does not authorize this frame or when the
  * frame cannot announce its readiness; the environment reports the view as failed in every case.
  */
 export async function startHtmlViewContent(options: IHtmlViewContentOptions = {}): Promise<void> {
@@ -75,8 +75,7 @@ export async function startHtmlViewContent(options: IHtmlViewContentOptions = {}
     // The environment retains this entry across the document write; the author error lane is
     // installed by the environment after its `document.open()`, which clears window listeners.
     installApi(win, bridge);
-    // The package worker must serve this frame before the author document exists: the first paint
-    // of a view is never a package 404 that only a reload would hide.
+    // Authorize this client before writing the document so its initial resources can load.
     await attachAssets(win, view.token, options.attachTimeoutMs ?? 10_000);
     // Everything the author document needs is in place; the environment owns the write from here.
     const prepared: IHtmlViewChildPreparedMessage = { type: HTML_VIEW_CHILD_PREPARED, token };
@@ -134,7 +133,7 @@ function waitForBridge(
   });
 }
 
-/** Authorizes this frame in the package worker of the environment. */
+/** Authorizes this frame with the environment through its package worker. */
 async function attachAssets(win: Window, token: string, timeoutMs: number): Promise<void> {
   const container = win.navigator;
   const workers = container?.serviceWorker;

@@ -10,7 +10,7 @@ import { imageBuffer, mimeTypeOf, resolveAssetRequest } from '../paths';
 
 /** Package bytes of one environment; the worker's RPC proxy satisfies it. */
 export interface IAssetBytes {
-  read(path: string): Promise<Uint8Array>;
+  read(path: string): Promise<Uint8Array | undefined>;
 }
 
 /** Everything one asset request is judged against. */
@@ -50,6 +50,7 @@ export async function respondToAsset(
   }
   try {
     const bytes = await context.assets.read(path);
+    if (bytes === undefined) return denyPackageRequest();
     return new Response(request.method === 'HEAD' ? null : imageBuffer(bytes), {
       status: 200,
       headers: {

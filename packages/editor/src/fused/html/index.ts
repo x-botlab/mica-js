@@ -15,11 +15,10 @@
  * | inner | `content.html` + `content.js`   | the author document, `acquireDeviceViewApi`, model events       |
  *
  * The outer frame is trusted and permanent; the inner frame is sandboxed and hosts the author HTML.
- * Both have concrete origins, so every message and every DOM access compares exact origins. Three
- * lanes belong to one view and only the control lane reaches the outer: the editor creates a
- * dedicated port for the author frame (props, declared methods, model events, declared package
- * files, close) and a dedicated port for the environment's package worker, and the outer transfers
- * both during the initialization. It writes the author document into `frame.contentDocument` once
+ * Both have concrete origins, so every message and every DOM access compares exact origins.
+ * The editor has a control port to the outer frame and a dedicated port for the author frame
+ * (props, declared methods, model events, declared package files, close). The asset worker opens
+ * a request-scoped port with the outer frame for each package fetch. The outer writes only after
  * the inner bootstrap announced that `acquireDeviceViewApi` and the package grant are in place. A
  * navigation or reload of the inner frame fails the view instead of silently starting a second
  * environment.
@@ -142,8 +141,7 @@ export {
 export type { IHtmlDocumentPreamble } from './paths';
 export {
   HTML_VIEW_ACK,
-  HTML_VIEW_ASSETS,
-  HTML_VIEW_ASSETS_ACK,
+  HTML_VIEW_ASSET_READ,
   HTML_VIEW_ATTACH,
   HTML_VIEW_ATTACH_ACK,
   HTML_VIEW_CHILD_CONNECT,
@@ -166,8 +164,6 @@ export type {
   IFusedHtmlHostService,
   IFusedHtmlModelEventWire,
   IHtmlViewAckMessage,
-  IHtmlViewAssetAckMessage,
-  IHtmlViewAssetGrantMessage,
   IHtmlViewAttachAckMessage,
   IHtmlViewAttachMessage,
   IHtmlViewChildConnectMessage,

@@ -9,7 +9,6 @@
  */
 import { resolveAssetRequest } from '../paths';
 import { denyPackageRequest, isReservedPackagePath, respondToAsset } from './asset-response';
-import type { IAssetBytes } from './asset-response';
 
 /** The part of a worker `FetchEvent` the routing needs. */
 export interface IPackageFetchEvent {
@@ -25,10 +24,8 @@ export interface IPackageFetchContext {
   readonly origin: string;
   /** Reserved package directory of this deployment, normally `<scope>__mica_package__/`. */
   readonly packagePrefix: string;
-  /** Package root the client is authorized for; `undefined` when no environment granted it. */
-  readonly authorizedRoot: (clientId: string) => string | undefined;
-  /** Verified package lane of the installed grant, if any. */
-  readonly assets: IAssetBytes | undefined;
+  /** Reads through the live grant, or returns undefined when the client is unauthorized. */
+  readonly read: (clientId: string, path: string) => Promise<Uint8Array | undefined>;
 }
 
 /** Answers one fetch event of the package worker, or leaves it to the network. */
@@ -44,16 +41,17 @@ export function servePackageRequest(
   }
   if (url.origin !== context.origin) return;
   if (!isReservedPackagePath(url.pathname, context.packagePrefix)) return;
-  const root = context.authorizedRoot(event.clientId);
-  const assets = context.assets;
-  if (root === undefined || assets === undefined) {
+  const root = context.packagePrefix;
+  if (event.clientId === '' || resolveAssetRequest(url.pathname, root) === undefined) {
     // Never the network: the deployment shell would answer a package path with the application.
     event.respondWith(denyPackageRequest());
     return;
   }
-  if (resolveAssetRequest(url.pathname, root) === undefined) {
-    event.respondWith(denyPackageRequest());
-    return;
-  }
-  event.respondWith(respondToAsset(event.request, { origin: context.origin, root, assets }));
+  event.respondWith(
+    respondToAsset(event.request, {
+      origin: context.origin,
+      root,
+      assets: { read: (path) => context.read(event.clientId, path) },
+    }),
+  );
 }

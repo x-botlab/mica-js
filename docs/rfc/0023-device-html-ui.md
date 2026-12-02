@@ -1,7 +1,7 @@
 # 器件 HTML 视图
 
 - Start Date: 2026-11-15
-- Reference Issues: [#374](https://github.com/x-botlab/mica-js/issues/374)（浮动窗口停靠）
+- Reference Issues: [#374](https://github.com/x-botlab/mica-js/issues/374)（浮动窗口停靠）、[#375](https://github.com/x-botlab/mica-js/issues/375)（资源 Worker 生命周期）
 - Implementation PR: —（尚未实现）
 
 规定器件附加 HTML 视图的声明、编辑器内置容器、环境资源配置、隔离桥接和运行生命周期。本文中的宿主指融合编辑器内部的视图环境管理能力；视图直接使用所属模型接口，与 2D 或 3D 场景绘制解耦。本合同为待实现草案。MUST / MUST NOT 为强制要求，SHOULD 为推荐，MAY 为可选。
@@ -148,7 +148,8 @@ declare function acquireDeviceViewApi<
 - 宿主为每个 HTML 视图授予限定所属模型生命周期与页面环境的桥接能力，拒绝越权实例调用与已失效环境的消息。
 - 桥接端口使用 `createRpc(port)`；服务用 `defineRpcService` 声明的 `RpcServiceId<T>` 注册和取代理，wire 服务键保持可序列化字符串。
 - 事件使用现有 `onDidXxx` 订阅机制，二进制所有权通过 transfer hooks 实现。
-- 外层通过控制通道转交初始化端口；内层器件 API 与资源代理分别经专用端口直连宿主，外层负责文档、主题与生命周期控制。
+- 外层通过控制通道转交内层器件 API 的专用端口，内层通过该端口直连宿主。外层负责文档、主题、资源授权和生命周期控制。
+- 包资源 Worker 按请求连接活动环境。Worker 休眠或重启时保留页面、资源授权与模型订阅。
 - 端口握手绑定目标页面、一次性校验值、所属器件与包资源范围和当前模型生命周期；关闭或故障统一撤销端口及订阅，拒绝来自其他页面或旧页面的握手消息。
 - HTML 环境具有独立源与受控资源策略；编辑器 DOM、宿主文件系统和凭据不作为页面全局能力开放。
 - HTML、CSS 和 JS 模块的相对资源按引用文件所在目录解析；规范化结果保持在当前包内，读取经过锁定资源映射及摘要验证。

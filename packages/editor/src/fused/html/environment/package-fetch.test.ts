@@ -6,8 +6,6 @@ const ORIGIN = 'https://mica-1.example.com';
 const SCOPE = `${ORIGIN}/components/workbench/environment/`;
 const PACKAGE_URL = `${SCOPE}__mica_package__/`;
 const PACKAGE_PREFIX = new URL(PACKAGE_URL).pathname;
-// The grant covers the package mirror itself; the author base adds the view directory on top of it.
-const ROOT = PACKAGE_PREFIX;
 const CLIENT = 'client-content';
 
 interface IHarness {
@@ -25,9 +23,8 @@ function harness(options: { readonly authorized?: boolean } = {}): IHarness {
   const context: IPackageFetchContext = {
     origin: ORIGIN,
     packagePrefix: PACKAGE_PREFIX,
-    authorizedRoot: (clientId) =>
-      options.authorized === false || clientId !== CLIENT ? undefined : ROOT,
-    assets: { read },
+    read: async (clientId, path) =>
+      options.authorized === false || clientId !== CLIENT ? undefined : read(path),
   };
   return {
     respondWith,
