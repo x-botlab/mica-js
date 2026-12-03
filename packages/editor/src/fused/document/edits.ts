@@ -198,7 +198,7 @@ export function addInstance(
  * Removes instances, wires, nodes, labels and references as one change.
  *
  * Removing an instance also removes its labels, references and attached wires; removing a node
- * removes what hangs on it; removing a reference drops its node anchor once nothing else uses it.
+ * removes what hangs on it. Nodes of removed wires and references are pruned when unused.
  */
 export function removeTargets(
   document: FusedDocument,
@@ -215,7 +215,7 @@ export function removeTargets(
   const removedWires = new Set<string>();
   const removedLabels = new Set<string>();
   const removedReferences = new Set<string>();
-  const prunedAnchors = new Set<string>();
+  const pruneCandidates = new Set<string>();
 
   for (const target of targets) {
     switch (target.kind) {
@@ -235,7 +235,7 @@ export function removeTargets(
         const reference = requireEntry(references, target);
         removedReferences.add(reference.id);
         if (reference.target.kind === 'node') {
-          prunedAnchors.add(reference.target.node);
+          pruneCandidates.add(reference.target.node);
         }
         break;
       }
@@ -255,6 +255,10 @@ export function removeTargets(
   for (const wire of document.wires) {
     if (endpointRemoved(wire.from) || endpointRemoved(wire.to)) {
       removedWires.add(wire.id);
+    }
+    if (removedWires.has(wire.id)) {
+      if (wire.from.kind === 'node') pruneCandidates.add(wire.from.node);
+      if (wire.to.kind === 'node') pruneCandidates.add(wire.to.node);
     }
   }
   for (const label of document.labels) {
@@ -284,20 +288,17 @@ export function removeTargets(
     (reference) => !removedReferences.has(reference.id),
   );
 
-  // RFC 0024: deleting a symbol drops its anchor node once no wire, label or other reference uses it.
-  for (const nodeId of prunedAnchors) {
-    if (removedNodes.has(nodeId)) {
-      continue;
+  if (pruneCandidates.size > 0) {
+    const keepAnchor = (endpoint: Endpoint): void => {
+      if (endpoint.kind === 'node') pruneCandidates.delete(endpoint.node);
+    };
+    for (const wire of keptWires) {
+      keepAnchor(wire.from);
+      keepAnchor(wire.to);
     }
-    const used =
-      keptWires.some((wire) => touchesNode(wire, nodeId)) ||
-      keptLabels.some((label) => label.target.kind === 'node' && label.target.node === nodeId) ||
-      keptReferences.some(
-        (reference) => reference.target.kind === 'node' && reference.target.node === nodeId,
-      );
-    if (!used) {
-      removedNodes.add(nodeId);
-    }
+    for (const label of keptLabels) keepAnchor(label.target);
+    for (const reference of keptReferences) keepAnchor(reference.target);
+    for (const nodeId of pruneCandidates) removedNodes.add(nodeId);
   }
 
   return {
@@ -826,13 +827,6 @@ function requireEntry<T extends { readonly id: string }>(
     );
   }
   return entry;
-}
-
-function touchesNode(wire: ConnectionWire, nodeId: string): boolean {
-  return (
-    (wire.from.kind === 'node' && wire.from.node === nodeId) ||
-    (wire.to.kind === 'node' && wire.to.node === nodeId)
-  );
 }
 
 export function sameEndpoint(a: Endpoint, b: Endpoint): boolean {

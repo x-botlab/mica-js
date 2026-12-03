@@ -15,18 +15,31 @@ const artifacts = resolve(app, 'public', 'components', 'workbench');
 await rm(artifacts, { recursive: true, force: true });
 
 /** 预置器件包在 mica-devices 仓库发布后提交，这里只发布到静态目录，不重新编译。 */
-async function publishPackage(directory, source = resolve(fixtures, directory)) {
+async function publishPackage(directory, source, demoIcon) {
   const { lock, files, read } = await readDirectoryPackage(source);
   const manifest = parseUnifiedManifest(new TextDecoder().decode(await read('package.json')));
+  const icon = manifest.icon ?? demoIcon;
   const target = resolve(artifacts, directory);
   await mkdir(target, { recursive: true });
   await cp(source, target, { recursive: true });
-  return { lock, files, directory, engineRange: manifest.engines.mica };
+  return {
+    lock,
+    files,
+    directory,
+    engineRange: manifest.engines.mica,
+    ...(icon !== undefined && Object.hasOwn(files, icon) ? { icon } : {}),
+  };
 }
 
 const devices = [];
-for (const name of ['button', 'led', 'at89c52', 'buzzer']) devices.push(await publishPackage(name));
-const ct117e = await publishPackage('ct117e-m4');
+for (const name of ['button', 'led', 'at89c52', 'buzzer']) {
+  devices.push(await publishPackage(name, resolve(fixtures, name), 'body.svg'));
+}
+const ct117e = await publishPackage(
+  'ct117e-m4',
+  resolve(fixtures, 'ct117e-m4'),
+  'assets/ct117e-m4.svg',
+);
 const ct107dPath = process.argv[3];
 const ct107d =
   ct107dPath === undefined ? undefined : await publishPackage('ct107d', resolve(ct107dPath));

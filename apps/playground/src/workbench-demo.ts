@@ -1,6 +1,11 @@
 import { toTimePs } from '@mica-js/core';
 import { Emitter } from '@mica-js/core/lifecycle';
-import { parseFusedDocument, type PackageFile, type PackageFiles } from '@mica-js/document/fused';
+import {
+  packagePathProblem,
+  parseFusedDocument,
+  type PackageFile,
+  type PackageFiles,
+} from '@mica-js/document/fused';
 import {
   createWorkbench,
   type IDeviceStateKey,
@@ -21,6 +26,7 @@ import './workbench-demo.css';
 interface ICatalogEntry extends DeviceReleaseCandidate {
   readonly files: Readonly<Record<string, PackageFile>>;
   readonly directory: string;
+  readonly icon?: string;
 }
 
 function element<T extends HTMLElement>(selector: string, constructor: new () => T): T {
@@ -52,11 +58,18 @@ function parseCatalog(value: unknown): readonly ICatalogEntry[] {
         throw new Error(`Invalid package file ${path}`);
       files[path] = { size: file.size, integrity: file.integrity };
     }
+    const icon = item.icon;
     return {
       lock: { id, version, integrity },
       directory: item.directory,
       files,
       engineRange: item.engineRange,
+      ...(typeof icon === 'string' &&
+      /\.(?:png|svg)$/i.test(icon) &&
+      packagePathProblem(icon) === undefined &&
+      Object.hasOwn(files, icon)
+        ? { icon }
+        : {}),
     };
   });
 }
@@ -72,6 +85,26 @@ const error = element('#error', HTMLPreElement);
 const entitled = element('#entitled', HTMLInputElement);
 const storageKey = 'mica-fused-workbench-example-v1';
 const base = `${import.meta.env.BASE_URL}components/workbench/`;
+
+function packageFileUrl(directory: string, path: string): string {
+  return `${base}${directory}/${path.split('/').map(encodeURIComponent).join('/')}`;
+}
+
+function deviceIcon(item: ICatalogEntry): HTMLElement {
+  const fallback = document.createElement('span');
+  fallback.className = 'demo-device-icon codicon codicon-circuit-board';
+  fallback.setAttribute('aria-hidden', 'true');
+  if (item.icon === undefined) return fallback;
+
+  const image = document.createElement('img');
+  image.className = 'demo-device-icon';
+  image.alt = '';
+  image.loading = 'lazy';
+  image.addEventListener('error', () => image.replaceWith(fallback), { once: true });
+  image.src = packageFileUrl(item.directory, item.icon);
+  return image;
+}
+
 const ct117eDemo = `${base}ct117e-m4.sch`;
 const changes = new Emitter<void>();
 const demoHex = new TextEncoder().encode(':0E0000007590FF75B0FFA2B29290929180F8B9\n:00000001FF\n');
@@ -379,9 +412,7 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
           async read(path) {
             if (!Object.hasOwn(item.files, path))
               throw new Error(`Undeclared package file ${path}`);
-            return fetchBytes(
-              `${base}${item.directory}/${path.split('/').map(encodeURIComponent).join('/')}`,
-            );
+            return fetchBytes(packageFileUrl(item.directory, path));
           },
         };
       },
@@ -405,7 +436,7 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
                 entry.lock.id.includes(search.value.toLowerCase()),
               )) {
                 const button = document.createElement('button');
-                button.textContent =
+                const name =
                   {
                     'workbench:led': 'LED（付费）',
                     'workbench:button': '轻触开关',
@@ -414,6 +445,7 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
                     'zerobit-lab:ct117e-m4': 'CT117E-M4',
                   }[item.lock.id] ?? item.lock.id;
                 button.className = 'demo-device';
+                button.append(deviceIcon(item), name);
                 button.addEventListener('click', () =>
                   run(context.workbench.executeCommand('device.place', { device: item.lock })),
                 );

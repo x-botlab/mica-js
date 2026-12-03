@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { deriveFusedTopology } from '@mica-js/document/fused';
 import type { FusedDocument } from '@mica-js/document/fused';
-import { addLabel, addPlacedReference } from './edits';
+import { addLabel, addPlacedReference, removeTargets } from './edits';
 import { LED, LED_MANIFEST } from './test-helpers';
 
 function documentWithPins(): FusedDocument {
@@ -18,6 +18,44 @@ function documentWithPins(): FusedDocument {
     references: [],
   };
 }
+
+describe('wire removal', () => {
+  it.each(['wire', 'label', 'reference'] as const)('keeps a node shared with a %s', (kind) => {
+    const from = { kind: 'node', node: 'start' } as const;
+    const to = { kind: 'node', node: 'end' } as const;
+    const document: FusedDocument = {
+      ...documentWithPins(),
+      nodes: [
+        { id: 'start', kind: 'free', x: 0, y: 10 },
+        { id: 'end', kind: 'junction', x: 20, y: 10 },
+      ],
+      wires: [{ id: 'removed', from, to, bends: [] }],
+    };
+    const input: FusedDocument = {
+      ...document,
+      wires:
+        kind === 'wire'
+          ? [
+              ...document.wires,
+              {
+                id: 'kept',
+                from: to,
+                to: { kind: 'pin', instance: 'd2', pin: 'anode' },
+                bends: [],
+              },
+            ]
+          : document.wires,
+      labels: kind === 'label' ? [{ id: 'label', target: to, name: 'OUT' }] : [],
+      references: kind === 'reference' ? [{ id: 'ref', target: to, voltage: 0 }] : [],
+    };
+
+    expect(removeTargets(input, [{ kind: 'wire', id: 'removed' }])).toEqual({
+      ...input,
+      nodes: input.nodes.slice(1),
+      wires: input.wires.slice(1),
+    });
+  });
+});
 
 describe('toolbar-placed reference symbols', () => {
   it('starts a power symbol on an explicit VCC net at 3.3 V and keeps ground at 0 V', () => {
