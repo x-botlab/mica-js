@@ -223,6 +223,8 @@ export interface DirectJitBinding {
   readonly entryBlockedStates?: ReadonlySet<string>;
   /** Entry-blocked memory slots: self-modifying code and `beforeInstruction` hook reads. */
   readonly entryBlockedMemories?: ReadonlySet<string>;
+  /** The runtime can apply executable-memory stores and invalidate code at the access site. */
+  readonly trackCodeWrites?: boolean;
   /** Observed state slots: writes publish dynamically at the next instruction boundary. */
   readonly blockedStates?: ReadonlySet<string>;
   /** Observed memory slots: stores publish dynamically at the next instruction boundary. */
@@ -309,6 +311,13 @@ export interface DirectJitFrame {
   memories: Uint8Array[];
   /** Optional per-bank wrappers prepared once by the runtime; absent in compiler-only frames. */
   readonly memoryViews?: readonly DataView[];
+  /** Apply a code store and report its byte range before a successor can use the old code. */
+  writeCode?: (
+    memory: number,
+    kind: 'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
+    offset: unknown,
+    value: unknown,
+  ) => void;
   /** Optional prebound pin objects indexed by `DirectJitBinding.pins`. */
   readonly pins?: readonly { readonly sample: unknown }[];
   /** Optional per-frame cache for constant resistor intents. */
@@ -534,6 +543,18 @@ export interface DirectJitSession {
   remove(pcs: readonly number[]): void;
   updateDelays(delays?: ReadonlyMap<number, DirectJitDelay>): void;
   clear(): void;
+  /**
+   * Try a host-proven trace at a resident instruction head. Returning undefined delegates
+   * to the ordinary route and must leave the frame unchanged. A hit returns the next PC
+   * after committing work inside the supplied deadline. Translation or timing changes detach
+   * the trace before replacing any of its dependencies. A saved continuation is untouched.
+   * internalEntries also routes same-shard back edges through this head.
+   */
+  installTrace(
+    pc: number,
+    attempt: (frame: DirectJitFrame, deadline: number) => number | undefined,
+    internalEntries?: boolean,
+  ): { readonly active: boolean; dispose(): void } | undefined;
   /** Whether a compiled route currently dispatches the PC. Rejected bodies report false. */
   has(pc: number): boolean;
   /**

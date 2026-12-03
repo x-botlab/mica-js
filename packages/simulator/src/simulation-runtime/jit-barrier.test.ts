@@ -11,17 +11,18 @@ import type { JitTranslate } from '../types';
  * `publishPending`，并在指令边界发布，而入口屏障只保留 hook/self-modifying-code 槽位。
  *
  * 板上每个 pc 写一个被观察的状态（`sel`），最后一条块只写无人观察的 `tick`。`sel` 决定
- * 观察源 `watched` 读到哪个 probe，于是每跑一块，被观察的资源集合就在十个组合之间移动。
+ * 观察源 `watched` 读到哪个 probe，于是每跑一块，被观察的资源集合就在各个 probe 之间移动。
  * 改动前这会让守卫集合进入发射期判定与缓存键：每次变化都换一份程序，超过 8 槽后旧程序
  * 被挤出，只能整程序重建。
  *
  * 断言是两条独立性质：
- * - 十个组合轮流出现、`observerRevision` 持续推进时，`directCompiles` 不再增长，且
+ * - 多个组合轮流出现、`observerRevision` 持续推进时，`directCompiles` 不再增长，且
  *   固定派发器只创建一次；
  * - 同一份程序里，被观察写入的块也直接执行，观察者仍按指令边界收到每次更新。
  */
 
-const PROBES = 10;
+// Exercise selection on both sides of a 32-bit slot-mask boundary.
+const PROBES = 33;
 const BLOCKS = PROBES + 1;
 
 /** 每块推进一个 ps；最后一条块（pc === PROBES）只写无人观察的 `tick`。 */
@@ -34,9 +35,9 @@ const translate: JitTranslate = ({ pc }, block) => {
   return block.finish();
 };
 
-function churnModel(probes: number) {
+function churnModel(probes: number, reader: 'generic' | 'generated') {
   const builder = createDeviceBuilder({ name: 'BarrierBench' });
-  builder.memory({ name: 'code', length: 16 });
+  builder.memory({ name: 'code', length: probes + 1 });
   builder.memory({ name: 'scratch', length: 4 });
   builder.memory({ name: 'evidence', length: probes + 1, public: true });
   builder.state({ name: 'pc', type: types.number, initial: 0 });
@@ -46,8 +47,7 @@ function churnModel(probes: number) {
   builder.state({ name: 'fires', type: types.number, initial: 0 });
   for (let probe = 0; probe < probes; probe++)
     builder.state({ name: `probe${probe}`, type: types.number, initial: probe + 1 });
-  // 带 memory 参数的纯函数调用把这条观察源留在通用路径上：只有通用路径会逐轮重算
-  // 资源集合；生成的链会绑定一个静态槽集合，守卫就不再变化。
+  // 资源实参使同一观察场景也能覆盖通用 reader。
   builder.pureFn(
     {
       name: 'tagOf',
@@ -62,7 +62,8 @@ function churnModel(probes: number) {
     },
   );
   builder.derived({ name: 'watched', type: types.number }, (b) => {
-    b.callPureValue('tagOf', types.number, b.memory('scratch'), b.constant(types.number, 0));
+    if (reader === 'generic')
+      b.callPureValue('tagOf', types.number, b.memory('scratch'), b.constant(types.number, 0));
     // 语句级分支按需读取：未选中的 probe 不会被读，被观察的资源集合才跟着 `sel` 移动。
     const pick = (probe: number, body: PureValueFunctionBody<number>): void => {
       if (probe === probes - 1) {
@@ -100,12 +101,12 @@ function churnModel(probes: number) {
 }
 
 describe('direct JIT dynamic write publication', () => {
-  it('observer churn keeps one program and executes observed writes directly', () => {
+  it.each(['generic', 'generated'] as const)('%s observer rebinds in-place', (reader) => {
     let evidence: Uint8Array | undefined;
     const library = createDeviceLibrary([
       {
         id: 'bench',
-        model: churnModel(PROBES),
+        model: churnModel(PROBES, reader),
         create: (context) => {
           const registration = context.attachJit({
             entry: 'bench',
@@ -114,7 +115,7 @@ describe('direct JIT dynamic write publication', () => {
             translate,
           });
           try {
-            context.loadBytes('code', new Uint8Array(16));
+            context.loadBytes('code', new Uint8Array(BLOCKS));
             evidence = context.memory.evidence as Uint8Array;
           } catch (cause) {
             registration.dispose();
@@ -132,6 +133,8 @@ describe('direct JIT dynamic write publication', () => {
       board.runUntil(0);
       expect(board.status).toBe('ready');
       const instance = (board as unknown as { instances: readonly Instance[] }).instances[0]!;
+      const subscribers = instance.stateResources.get('sel')!.subscribers;
+      expect([...subscribers].some((observer) => 'plan' in observer)).toBe(reader === 'generated');
       const jit: Jit = instance.jits[0]!;
       // 每个 PC 只会被翻译一次，预热两圈后 revision 已经稳定。
       board.runUntil(board.time + 2 * BLOCKS);
@@ -158,7 +161,7 @@ describe('direct JIT dynamic write publication', () => {
       board.runUntil(board.time + 4 * BLOCKS);
 
       // 观察者集合确实一直在动：一圈内出现过不止一种守卫集合。
-      expect(signatures.size).toBeGreaterThan(1);
+      expect(signatures.size).toBe(PROBES);
       expect(instance.observerRevision).toBeGreaterThan(observerBefore);
       // 而程序没有被重编译：写入栅栏是运行期判定的。
       expect(stats!.directCompiles).toBe(compiles);

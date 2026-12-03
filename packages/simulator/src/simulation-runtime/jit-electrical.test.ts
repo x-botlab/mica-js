@@ -213,6 +213,7 @@ function createScenario(
   wakeAtSuffix = false,
   effect?: PublicationEffect,
   emptySuffix = false,
+  codeMetadata = false,
 ): Scenario {
   let evidence: Uint8Array | undefined;
   const library = createDeviceLibrary([
@@ -225,6 +226,7 @@ function createScenario(
           code: 'code',
           pc: 'pc',
           translate: translation(stable, effect, emptySuffix),
+          ...(codeMetadata ? { codeMetadata: () => ({ polling: [], delays: new Map() }) } : {}),
         });
         try {
           context.loadBytes('code', new Uint8Array(16));
@@ -356,9 +358,9 @@ describe('direct JIT electrical publication', () => {
       processValue: 5,
       data: [1, 2, 3, 4, 5, 6],
     },
-  ] as const)('empty suffix: $name', (test) => {
-    const direct = createScenario('throughput', false, true, test.effect, true);
-    const precise = createScenario('precise', false, true, test.effect, true);
+  ] as const)('empty suffix with code metadata: $name', (test) => {
+    const direct = createScenario('throughput', false, true, test.effect, true, true);
+    const precise = createScenario('precise', false, true, test.effect, true, true);
     try {
       warmDirect(direct);
       const attempts = recordEmptyCheckpoints(direct);
@@ -438,6 +440,25 @@ describe('direct JIT electrical publication', () => {
       precise.board.runUntil(TARGET_PS);
 
       expect(Array.from(direct.evidence)).toEqual(Array.from(precise.evidence));
+    } finally {
+      direct.board.dispose();
+      precise.board.dispose();
+    }
+  });
+
+  it('keeps the state map current after a keyed read and an ordinary overwrite', () => {
+    const direct = createScenario('throughput');
+    const precise = createScenario('precise');
+    try {
+      warmDirect(direct);
+      direct.board.runUntil(TARGET_PS);
+      precise.board.runUntil(TARGET_PS);
+
+      expect(direct.instance.states.get('prefixes')).toBe(precise.instance.states.get('prefixes'));
+      direct.instance.host.write('wide', 73);
+      precise.instance.host.write('wide', 73);
+
+      expect([...direct.instance.states]).toEqual([...precise.instance.states]);
     } finally {
       direct.board.dispose();
       precise.board.dispose();

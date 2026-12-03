@@ -276,6 +276,7 @@ interface BindingFingerprint {
   readonly pcName: string;
   readonly pcIndex: number;
   readonly host: boolean;
+  readonly trackCodeWrites: boolean;
   readonly blockedStates: readonly string[] | undefined;
   readonly blockedMemories: readonly string[] | undefined;
   readonly entryBlockedStates: readonly string[] | undefined;
@@ -304,6 +305,7 @@ interface ArtifactBindingDescriptor {
   readonly pcName: string;
   readonly pcIndex: number;
   readonly host: boolean;
+  readonly trackCodeWrites: boolean;
   readonly blockedStates: readonly string[] | undefined;
   readonly blockedMemories: readonly string[] | undefined;
   readonly entryBlockedStates: readonly string[] | undefined;
@@ -771,6 +773,7 @@ function artifactBindingContext(
     pcName: fingerprint.pcName,
     pcIndex: fingerprint.pcIndex,
     host: fingerprint.host,
+    trackCodeWrites: fingerprint.trackCodeWrites,
     blockedStates: sortedNames(fingerprint.blockedStates),
     blockedMemories: sortedNames(fingerprint.blockedMemories),
     entryBlockedStates: sortedNames(fingerprint.entryBlockedStates),
@@ -861,6 +864,7 @@ function sameArtifactBinding(
     (left.pcName === right.pcName &&
       Object.is(left.pcIndex, right.pcIndex) &&
       left.host === right.host &&
+      left.trackCodeWrites === right.trackCodeWrites &&
       left.split === right.split &&
       Object.is(left.shardSize, right.shardSize) &&
       Object.is(left.shardSlotLimit, right.shardSlotLimit) &&
@@ -1031,6 +1035,7 @@ function bindingFingerprint(binding: DirectJitBinding): BindingFingerprint {
     pcName: binding.pc.name,
     pcIndex: binding.pc.index,
     host: binding.host === true,
+    trackCodeWrites: binding.trackCodeWrites === true,
     functions: binding.functions === undefined ? undefined : [...binding.functions],
     blockedStates:
       binding.blockedStates === undefined ? undefined : [...binding.blockedStates].sort(),
@@ -1104,6 +1109,7 @@ function sameBinding(left: BindingFingerprint, right: BindingFingerprint): boole
     left.pcName === right.pcName &&
     left.pcIndex === right.pcIndex &&
     left.host === right.host &&
+    left.trackCodeWrites === right.trackCodeWrites &&
     sameOptionalPairs(left.functions, right.functions) &&
     samePairs(left.states, right.states) &&
     samePairs(left.memories, right.memories) &&
@@ -2286,6 +2292,7 @@ function residentStepFinish(
   inside: string | undefined,
   binding: DirectJitBinding,
   fallthrough?: Instruction,
+  state?: ResidentState,
 ): string {
   if (entry.stop) return 'return "stopped";';
   const emptyInline =
@@ -2294,12 +2301,15 @@ function residentStepFinish(
     entry.suffix.length === 0 &&
     !entry.isolated;
   let checkpoint: string;
+  const finishCheckpoint = (empty: boolean): string =>
+    state?.checkpoint(`F.finishCheckpoint?.(deadline, ${empty})`) ??
+    `F.finishCheckpoint?.(deadline, ${empty})`;
   if (entry.duration === undefined) {
     // Zero-time blocks have no `elapsed()` site to checkpoint a dynamic publication. Settle
     // the instruction boundary here so a resident shard can continue without a scheduler hop.
     checkpoint =
       binding.host === true
-        ? 'if (F.stopAfterInstruction) return "invalidated"; if (F.publishPending && F.finishCheckpoint?.(deadline, false) !== true) return "invalidated"; '
+        ? `if (F.stopAfterInstruction) return "invalidated"; if (F.publishPending && ${finishCheckpoint(false)} !== true) return "invalidated"; `
         : 'if (F.stopAfterInstruction || F.publishPending) return "invalidated"; ';
   } else {
     checkpoint = emptyInline
@@ -2307,16 +2317,16 @@ function residentStepFinish(
         ? 'if (F.publishPending) return "invalidated"; '
         : ''
       : binding.host
-        ? `if (F.stopAfterInstruction && !F.finishCheckpoint?.(deadline, ${entry.suffix.length === 0})) return "invalidated"; if (F.publishPending) return "invalidated"; `
+        ? `if (F.stopAfterInstruction && !${finishCheckpoint(entry.suffix.length === 0)}) return "invalidated"; if (F.publishPending) return "invalidated"; `
         : 'if (F.stopAfterInstruction || F.publishPending) return "invalidated"; ';
   }
   const pcCheck =
     'if (!(typeof pc === "number" && pc < Infinity && pc > -Infinity)) H.checkPc(pc);';
-  if (inside === undefined)
-    return `${checkpoint}const pc = S[${binding.pc.index}]; ${pcCheck} return pc;`;
-  const read = `pc = S[${binding.pc.index}]; ${pcCheck}`;
+  const nextPc = state?.slot(binding.pc.index) ?? `S[${binding.pc.index}]`;
+  if (inside === undefined) return `${checkpoint}const pc = ${nextPc}; ${pcCheck} return pc;`;
+  const read = `pc = ${nextPc}; ${pcCheck}`;
   if (fallthrough !== undefined) {
-    return `${checkpoint}pc = S[${binding.pc.index}]; if (pc !== ${fallthrough.pc}) { ${pcCheck} if (${inside}) continue; return pc; }`;
+    return `${checkpoint}pc = ${nextPc}; if (pc !== ${fallthrough.pc}) { ${pcCheck} if (${inside}) continue; return pc; }`;
   }
   return `${checkpoint}${read} if (${inside}) continue; return pc;`;
 }
@@ -2326,36 +2336,218 @@ function residentResumeFinish(stop: boolean, pcIndex: number): string {
   return `if (F.stopAfterInstruction || F.publishPending) return "invalidated"; const pc = S[${pcIndex}]; if (!(typeof pc === "number" && pc < Infinity && pc > -Infinity)) H.checkPc(pc); return pc;`;
 }
 
+// These tokens are emitted by Instruction; quoted model literals remain opaque.
+const residentStateToken = /"(?:\\.|[^"\\])*"|\bS\[(\d+)\]|\bF\.time\b/g;
+const residentDirtyState = /^SD\[(\d+)\] \|= (-?\d+);$/;
+
+/** A bounded shard only benefits from keeping state live if execution can return to a case. */
+function residentHasLoop(entries: readonly Instruction[], pcIndex: number): boolean {
+  const byPc = new Map(entries.map((entry) => [entry.pcValue, entry]));
+  const visited = new Set<Instruction>();
+  for (const entry of entries) {
+    const path = new Set<Instruction>();
+    let cursor: Instruction | undefined = entry;
+    while (cursor !== undefined && !visited.has(cursor)) {
+      if (path.has(cursor)) return true;
+      path.add(cursor);
+      if (cursor.nextPcValue === cursor.pcValue) return true;
+      cursor = preferredSuccessor(cursor, byPc, `S[${pcIndex}] = `);
+    }
+    for (const member of path) visited.add(member);
+  }
+  return false;
+}
+
+/** Keep frequently accessed scalar state live across entries in one resident shard. */
+class ResidentState {
+  private readonly locals = new Map<number, { name: string; bit: number }>();
+
+  static forShard(
+    entries: readonly Instruction[],
+    binding: DirectJitBinding,
+  ): ResidentState | undefined {
+    if (
+      binding.host !== true ||
+      entries.length < 2 ||
+      entries.some((entry) => entry.isolated) ||
+      !residentHasLoop(entries, binding.pc.index)
+    )
+      return;
+    const score = new Map<number, number>();
+    for (const entry of entries) {
+      const pc = binding.pc.index;
+      score.set(pc, (score.get(pc) ?? 0) + 2);
+      for (const line of [...entry.guard, ...entry.prefix, ...entry.suffix]) {
+        if (!line.includes('S[')) continue;
+        for (const [, index] of line.matchAll(residentStateToken))
+          if (index !== undefined) {
+            const slot = Number(index);
+            score.set(slot, (score.get(slot) ?? 0) + 1);
+          }
+      }
+    }
+    for (const entry of entries)
+      for (const accesses of entry.stateCalls.values())
+        for (const index of accesses.slots)
+          if (score.has(index)) score.set(index, score.get(index)! - 4);
+    const indices = [...score]
+      .filter(([, uses]) => uses >= 8)
+      .sort(([left, a], [right, b]) => b - a || left - right)
+      .slice(0, 6)
+      .map(([index]) => index);
+    if (indices.length !== 0) return new ResidentState(indices);
+  }
+
+  private constructor(indices: readonly number[]) {
+    for (const [ordinal, index] of indices.entries())
+      this.locals.set(index, { name: `s${index}`, bit: 1 << ordinal });
+  }
+
+  slot(index: number): string | undefined {
+    return this.locals.get(index)?.name;
+  }
+
+  prelude(): string {
+    const locals = [...this.locals].map(([index, { name }]) => `${name} = S[${index}]`);
+    return `let localDirty = 0, checkpointResult, shardTime = F.time, ${locals.join(', ')};`;
+  }
+
+  private flush(accesses?: ReadonlySet<number>): string[] {
+    return [...this.locals].flatMap(([index, { name, bit }]) =>
+      accesses !== undefined && !accesses.has(index)
+        ? []
+        : [
+            `localDirty & ${bit} && (S[${index}] = ${name}, SD[${index >>> 5}] |= ${1 << (index & 31)}, localDirty &= ~${bit})`,
+          ],
+    );
+  }
+
+  private reload(accesses?: ReadonlySet<number>): string[] {
+    return [...this.locals].flatMap(([index, { name }]) =>
+      accesses !== undefined && !accesses.has(index) ? [] : [`${name} = S[${index}]`],
+    );
+  }
+
+  private commit(): string {
+    const values = [...this.locals.values()].map(({ name }) => name);
+    return `localDirty && commitState(S, SD, localDirty, ${values.join(', ')})`;
+  }
+
+  exit(): string[] {
+    return ['F.time = shardTime;', `${this.commit()};`];
+  }
+
+  helper(): string[] {
+    const values = [...this.locals.values()].map(({ name }) => name);
+    return [
+      `function commitState(S, SD, localDirty, ${values.join(', ')}) {`,
+      ...[...this.locals].map(
+        ([index, { name, bit }]) =>
+          `if (localDirty & ${bit}) { S[${index}] = ${name}; ${dirty('SD', index)} }`,
+      ),
+      '}',
+    ];
+  }
+
+  checkpoint(call: string): string {
+    return `(${[
+      this.commit(),
+      'localDirty = 0',
+      'F.time = shardTime',
+      `checkpointResult = ${call}`,
+      'shardTime = F.time',
+      ...this.reload(),
+      'checkpointResult',
+    ].join(', ')})`;
+  }
+
+  body(lines: readonly string[], entry: Instruction): string[] {
+    const output: string[] = [];
+    for (const line of lines) {
+      const dirtyState = residentDirtyState.exec(line);
+      if (dirtyState !== null) {
+        const [, word, mask] = dirtyState;
+        const slot = this.locals.get(Number(word) * 32 + 31 - Math.clz32(Number(mask)));
+        if (slot !== undefined) {
+          output.push(`localDirty |= ${slot.bit};`);
+          continue;
+        }
+      }
+      const call = line.includes('(F') ? /\b(C\[\d+\])\(F\b/.exec(line) : null;
+      const helper = call === null ? undefined : entry.stateCalls.get(call[1]!);
+      const external =
+        /\b(?:F\.(?:host\.|writePinIntent\(|writeCode\()|outlined\d+\()/.test(line) ||
+        (call !== null && helper === undefined);
+      if (external) output.push(...this.exit(), 'localDirty = 0;');
+      else if (helper !== undefined) {
+        if (helper.usesTime) output.push('F.time = shardTime;');
+        output.push(...this.flush(helper.slots).map((operation) => `${operation};`));
+      }
+      output.push(
+        line.includes('S[') || line.includes('F.time')
+          ? line.replace(residentStateToken, (text, index: string | undefined) =>
+              text === 'F.time'
+                ? 'shardTime'
+                : index === undefined
+                  ? text
+                  : (this.slot(Number(index)) ?? text),
+            )
+          : line,
+      );
+      if (external) output.push('shardTime = F.time;');
+      if (external || helper !== undefined)
+        output.push(...this.reload(helper?.slots).map((operation) => `${operation};`));
+    }
+    return output;
+  }
+}
+
 /** Emit one independent shard factory. Its function object is never edited after creation. */
-function residentShardProgram(shard: ResidentShard, binding: DirectJitBinding): string[] {
+function residentShardProgram(
+  shard: ResidentShard,
+  binding: DirectJitBinding,
+  traceHead?: number,
+): string[] {
   const registers = Array.from({ length: shard.maxSlots }, (_, index) => `v${index}`);
   const stepInside = residentPcSpan(shard.entries);
   const orderedEntries = orderShardEntries(shard.entries, binding.pc.index);
+  const state = ResidentState.forShard(orderedEntries, binding);
   const outlined: string[][] = [];
   const lines = [
     `function stepShard${shard.id}(F, deadline, pc) {`,
     ...prelude(registers),
+    ...(traceHead === undefined ? [] : [`let enterTraceHead = pc === ${traceHead};`]),
+    ...(state === undefined ? [] : [state.prelude(), 'try {']),
     'while (true) {',
     'switch (pc) {',
   ];
   orderedEntries.forEach((entry, index) => {
     const fallthrough = orderedEntries[index + 1];
-    lines.push(
-      `case ${entry.pc}: {`,
-      ...entry.barrier,
+    const prefix = [
       ...entry.guard,
       `S[${binding.pc.index}] = ${entry.nextPc};`,
       dirty('SD', binding.pc.index),
       ...entry.outlinePrefix(outlined),
-      ...elapsed(entry, entry.resumeId, binding.host === true),
-      ...entry.suffix,
-      entry.isolated ? publish : residentStepFinish(entry, stepInside, binding, fallthrough),
+    ];
+    lines.push(
+      `case ${entry.pc}: {`,
+      ...(traceHead === entry.pcValue
+        ? [`if (!enterTraceHead) return ${traceHead}; enterTraceHead = false;`]
+        : []),
+      ...entry.barrier,
+      ...(state?.body(prefix, entry) ?? prefix),
+      ...elapsed(entry, entry.resumeId, binding.host === true, state),
+      ...(state?.body(entry.suffix, entry) ?? entry.suffix),
+      entry.isolated ? publish : residentStepFinish(entry, stepInside, binding, fallthrough, state),
       '}',
     );
   });
   // A later shard may overlap this shard's numeric span. Falling through to the dispatcher
   // makes the range above a fast path rather than an ownership claim.
-  lines.push('default: return pc;', '}', '}', '}');
+  lines.push('default: return pc;', '}', '}');
+  if (state !== undefined) lines.push('} finally {', ...state.exit(), '}');
+  lines.push('}');
+  if (state !== undefined) lines.push(...state.helper());
   if (shard.resumable) {
     lines.push(
       `function resumeShard${shard.id}(F, resume) {`,
@@ -2563,29 +2755,38 @@ function residentProgram(
 }
 
 /** Split at a deadline or publication; resident host code can keep an admitted suffix inline. */
-function elapsed(entry: Instruction, resumeId: number, checkpoint = false): string[] {
+function elapsed(
+  entry: Instruction,
+  resumeId: number,
+  checkpoint = false,
+  state?: ResidentState,
+): string[] {
   if (entry.duration === undefined) return [];
   // A computed duration is validated where the generic host validates it, before it is used.
   const duration = entry.dynamicDuration
     ? `(Number.isInteger(${entry.duration}) && ${entry.duration} >= 0 && ${entry.duration} <= 7200000000000000 ? ${entry.duration} : H.checkDuration(${entry.duration}))`
     : entry.duration;
   const emptyInline = checkpoint && entry.suffix.length === 0 && !entry.stop && !entry.isolated;
+  const due = state === undefined ? 'F.due' : 'due';
+  const time = state === undefined ? 'F.time' : 'shardTime';
+  const positive = entry.dynamicDuration ? ` && ${due} > ${time}` : '';
   return [
-    `F.due = F.time + ${duration};`,
-    'if (F.due > 7200000000000000) throw new RangeError("Time out of range");',
-    'if ((F.publishPending && F.due > F.time) || F.due >= deadline) {',
+    `${state === undefined ? due : 'const due'} = ${time} + ${duration};`,
+    `if (${due} > 7200000000000000) throw new RangeError("Time out of range");`,
+    `if ((F.publishPending${positive}) || ${due} >= deadline) {`,
+    ...(state === undefined ? [] : ['F.due = due;']),
     `F.resume = ${resumeId};`,
     // Inside this split, due < deadline implies a publication. The callback may
     // clear publishPending even when it rejects, so that case must still suspend.
     ...(checkpoint
       ? [
-          'if (F.due < deadline && F.publishCheckpoint?.()) {',
+          `if (${due} < deadline && ${state?.checkpoint('F.publishCheckpoint?.()') ?? 'F.publishCheckpoint?.()'}) {`,
           'F.resume = 0;',
           ...(emptyInline
             ? [
-                'F.time = F.due;',
+                `${time} = ${due};`,
                 'F.stopAfterInstruction = true;',
-                'if (!F.finishCheckpoint?.(deadline, true)) return "invalidated";',
+                `if (!${state?.checkpoint('F.finishCheckpoint?.(deadline, true)') ?? 'F.finishCheckpoint?.(deadline, true)'}) return "invalidated";`,
               ]
             : ['F.stopAfterInstruction = true;']),
           '} else {',
@@ -2593,12 +2794,12 @@ function elapsed(entry: Instruction, resumeId: number, checkpoint = false): stri
       : []),
     ...entry.slots.map((slot, slotIndex) => `L[${slotIndex}] = ${slot};`),
     checkpoint
-      ? 'if (F.due < deadline || (F.publishPending && F.due > F.time)) return "invalidated";'
-      : 'if (F.publishPending && F.due > F.time) return "invalidated";',
-    'F.time = deadline;',
+      ? `if (${due} < deadline || (F.publishPending${positive})) return "invalidated";`
+      : `if (F.publishPending${positive}) return "invalidated";`,
+    `${time} = deadline;`,
     'return "deadline";',
     ...(checkpoint ? ['}'] : []),
-    ...(emptyInline ? ['} else F.time = F.due;'] : ['}', 'F.time = F.due;']),
+    ...(emptyInline ? [`} else ${time} = ${due};`] : ['}', `${time} = ${due};`]),
   ];
 }
 
@@ -2697,6 +2898,11 @@ class Instruction {
   readonly writeStates = new Set<string>();
   readonly readMemories = new Set<string>();
   readonly writeMemories = new Set<string>();
+  readonly stateCalls = new Map<
+    string,
+    { readonly slots: ReadonlySet<number>; readonly usesTime: boolean }
+  >();
+  private usesTime = false;
   slots: string[] = [];
   /** Emitted source characters (bodies and guard); bounds the size of one generated function. */
   size = 0;
@@ -2933,6 +3139,7 @@ class Instruction {
       writeStates: this.writeStates,
       readMemories: this.readMemories,
       writeMemories: this.writeMemories,
+      stateCalls: this.stateCalls,
       slots: this.slots,
       size: this.size,
       statements: this.statements,
@@ -3026,6 +3233,7 @@ class Instruction {
       if (!names?.size || !written.size) return;
       const indices = new Set<number>();
       for (const name of names) {
+        if (bank === 'BM' && this.tracksCodeWrite(name)) continue;
         const index = slots.get(name);
         if (validIndex(index) && written.has(index)) indices.add(index);
       }
@@ -3425,13 +3633,18 @@ class Instruction {
     const name = operation.memory.name;
     const index = this.binding.memories.get(name);
     const write = operation.kind.startsWith('store');
-    // Only entry-blocked stores and self-modifying code remain compile-time barriers. Every
-    // load kind, including the wide ones, stays eligible.
-    if (!validIndex(index) || (write && this.binding.entryBlockedMemories?.has(name)))
+    if (
+      !validIndex(index) ||
+      (write && this.binding.entryBlockedMemories?.has(name) && !this.tracksCodeWrite(name))
+    )
       throw unsupported;
     (write ? this.writeMemories : this.readMemories).add(name);
     if (write) this.writtenMemories.add(index);
     return index;
+  }
+
+  private tracksCodeWrite(name: string): boolean {
+    return this.binding.trackCodeWrites === true && this.binding.codeMemories?.has(name) === true;
   }
 
   /**
@@ -3588,7 +3801,10 @@ class Instruction {
     output?: { slot: string; label: string },
   ): void {
     let result: string | undefined;
-    if (hosted.has(operation.kind)) this.requireHost();
+    if (hosted.has(operation.kind)) {
+      this.requireHost();
+      this.usesTime = true;
+    }
     if ('result' in operation) {
       const kind = operation.type.kind;
       if (kind !== 'number' && kind !== 'bool') {
@@ -3635,6 +3851,16 @@ class Instruction {
           this.memory({ kind: 'load8', memory: { kind: 'memory', name } });
         for (const name of compiled.body.writeMemories)
           this.memory({ kind: 'store8', memory: { kind: 'memory', name } });
+        this.usesTime ||= compiled.body.usesTime;
+        if (!this.fn && !this.stateCalls.has(compiled.target))
+          this.stateCalls.set(compiled.target, {
+            slots: new Set(
+              [...compiled.body.readStates, ...compiled.body.writeStates].map((name) =>
+                this.binding.states.get(name)!,
+              ),
+            ),
+            usesTime: compiled.body.usesTime,
+          });
         const call = `${compiled.target}(F${args.map((arg) => `, ${arg}`).join('')})`;
         if (operation.kind === 'callValue') assign(call);
         else lines.push(`${call};`);
@@ -3794,6 +4020,7 @@ class Instruction {
         break;
       case 'now':
         // The frame clock already holds this board time; host.now() would lag it.
+        this.usesTime = true;
         assign('F.time');
         break;
       case 'random':
@@ -3845,6 +4072,13 @@ class Instruction {
       }
       case 'store8': {
         const index = this.memory(operation);
+        if (operation.memory.kind === 'memory' && this.tracksCodeWrite(operation.memory.name)) {
+          this.usesTime = true;
+          lines.push(
+            `F.writeCode(${index}, "store8", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
+          );
+          break;
+        }
         const memory = `M[${index}]`;
         // Check the address before the value, as the generic host does.
         lines.push(
@@ -3875,6 +4109,13 @@ class Instruction {
       case 'store32le':
       case 'store32be': {
         const index = this.memory(operation);
+        if (operation.memory.kind === 'memory' && this.tracksCodeWrite(operation.memory.name)) {
+          this.usesTime = true;
+          lines.push(
+            `F.writeCode(${index}, "${operation.kind}", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
+          );
+          break;
+        }
         const memory = `M[${index}]`;
         const store = operation.kind.startsWith('store16') ? 'store16' : 'store32';
         const little = operation.kind.endsWith('le') ? 'true' : 'false';
@@ -5186,6 +5427,7 @@ type SessionDispatcherFactory = (
 
 class DirectJitSessionImpl implements DirectJitSession {
   private readonly routes = new Map<number, SessionRoute>();
+  private readonly traces = new Map<number, () => void>();
   private readonly resumes = new Map<number, ResidentResume>();
   private readonly rejected = new Set<number>();
   private readonly isolated = new Set<number>();
@@ -5308,6 +5550,67 @@ class DirectJitSessionImpl implements DirectJitSession {
 
   has(pc: number): boolean {
     return !this.closed && this.routes.has(pc);
+  }
+
+  installTrace(
+    pc: number,
+    attempt: (frame: DirectJitFrame, deadline: number) => number | undefined,
+    internalEntries = false,
+  ): ReturnType<DirectJitSession['installTrace']> {
+    const normal = this.routes.get(pc);
+    if (!normal || this.isolated.has(pc) || this.wrappers.has(pc) || this.traces.has(pc))
+      return undefined;
+    // Only a proven hot loop requests internal back edges. A private copy keeps
+    // the cached shard and its suspended suffixes usable by other sessions.
+    const patched = new Map<number, SessionRoute>();
+    let fallback = normal;
+    if (internalEntries) {
+      const shard = this.owners.get(pc);
+      if (shard?.functions?.step === normal && shard.entries.length > 0) {
+        if (shard.entries.some((entry) => this.traces.has(entry.pcValue))) return undefined;
+        const lines = residentShardProgram(shard, this.compileBinding, pc);
+        const source = `"use strict";\n${lines.join('\n')}\nreturn stepShard${shard.id};`;
+        const factory = new Function('C', 'H', source) as (
+          constants: readonly unknown[],
+          runtime: typeof helpers,
+        ) => ResidentStep;
+        fallback = factory(Object.freeze([...this.state.constants]), helpers);
+        this.counters.compiledShards++;
+        this.counters.shardBytes += source.length;
+        for (const entry of shard.entries) {
+          if (this.routes.get(entry.pcValue) === normal) patched.set(entry.pcValue, fallback);
+        }
+      }
+    }
+    const step: ResidentStep = (frame, deadline, at) =>
+      attempt(frame, deadline) ??
+      (typeof fallback === 'function'
+        ? fallback(frame, deadline, at)
+        : fallback.step(frame, deadline, fallback.nextPc));
+    patched.set(pc, step);
+    let active = true;
+    const dispose = () => {
+      if (!active) return;
+      active = false;
+      for (const [entry, replacement] of patched) {
+        if (this.routes.get(entry) === replacement) this.routes.set(entry, normal);
+        this.traces.delete(entry);
+      }
+    };
+    for (const [entry, replacement] of patched) {
+      this.traces.set(entry, dispose);
+      this.routes.set(entry, replacement);
+    }
+    return {
+      get active() {
+        return active;
+      },
+      dispose,
+    };
+  }
+
+  private detachTraces(): void {
+    for (const dispose of this.traces.values()) dispose();
   }
 
   run(frame: DirectJitFrame, deadline: number): DirectJitRunResult {
@@ -5452,6 +5755,7 @@ class DirectJitSessionImpl implements DirectJitSession {
 
   clear(): void {
     this.assertActive();
+    this.detachTraces();
     this.counters.routeRemovals += this.routes.size;
     this.routes.clear();
     this.resumes.clear();
@@ -5531,6 +5835,7 @@ class DirectJitSessionImpl implements DirectJitSession {
   dispose(): void {
     if (this.closed) return;
     this.closed = true;
+    this.detachTraces();
     this.routes.clear();
     this.resumes.clear();
     this.rejected.clear();
@@ -6148,6 +6453,7 @@ class DirectJitSessionImpl implements DirectJitSession {
   }
 
   private commitChanges(staged: ReadonlyMap<number, StagedChange>, sharingTouched: boolean): void {
+    if (this.traces.size) this.detachTraces();
     const affectedKeys = new Set<string>();
     for (const pc of staged.keys()) {
       const key = this.candidateKeys.get(pc);

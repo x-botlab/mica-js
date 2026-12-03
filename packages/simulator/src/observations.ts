@@ -62,6 +62,8 @@ export interface CompiledObservation {
   /** Generated comparator source. */
   readonly comparison: string;
   readonly slots: readonly PlannedSlot[];
+  /** Scratch bits set by a conditional reader. Consume only after evaluate() returns. */
+  readonly readMask: Int32Array | undefined;
   /** Raw value of the source path, exactly what an unmodified derived read returns. */
   readonly evaluate: () => unknown;
   readonly equals: (previous: unknown, current: unknown) => boolean;
@@ -159,12 +161,15 @@ class ReaderEmitter {
   private readonly bindings: unknown[] = [];
   private readonly bindingIds = new Map<unknown, number>();
   private readonly slots: PlannedSlot[] = [];
-  private readonly nested: string[] = [];
+  // Numeric entries mark bound resource reads. Straight-line readers omit them.
+  private readonly nested: (string | number)[] = [];
+  private hasControlFlow = false;
+  readMask: Int32Array | undefined;
   private readonly named = new Map<string, string>();
   private readonly visiting = new Set<string>();
   /** Result ids already defined by an emitted operation, for static legality checks. */
   private readonly results = new Set<number>();
-  private readonly buffers: string[][] = [[]];
+  private readonly buffers: (string | number)[][] = [[]];
   private depth = 0;
   private serial = 0;
 
@@ -186,12 +191,17 @@ class ReaderEmitter {
         this.line(`projected = projected[${this.ref(path[index]!)}];`);
       this.line('return projected;');
     }
-    return [
-      'function () {',
-      ...this.nested.map((text) => text),
-      ...this.buffers[0]!.map((text) => `  ${text}`),
-      '}',
-    ].join('\n');
+    const lines = ['function () {'];
+    if (this.hasControlFlow && this.slots.length) {
+      this.readMask = new Int32Array(Math.ceil(this.slots.length / 32));
+      lines.push('M.fill(0);');
+    }
+    for (const line of [...this.nested, ...this.buffers[0]!]) {
+      if (typeof line === 'string') lines.push(line);
+      else if (this.readMask) lines.push(`M[${line >>> 5}] |= ${1 << (line & 31)};`);
+    }
+    lines.push('}');
+    return lines.join('\n');
   }
 
   slotsUsed(): readonly PlannedSlot[] {
@@ -202,7 +212,7 @@ class ReaderEmitter {
     return this.bindings;
   }
 
-  private get lines(): string[] {
+  private get lines(): (string | number)[] {
     return this.buffers[this.buffers.length - 1]!;
   }
 
@@ -211,6 +221,7 @@ class ReaderEmitter {
   }
 
   private block(header: string, body: () => void): void {
+    this.hasControlFlow = true;
     this.line(`${header} {`);
     this.depth++;
     body();
@@ -233,7 +244,12 @@ class ReaderEmitter {
   }
 
   private slot(slot: PlannedSlot): void {
-    if (!this.slots.includes(slot)) this.slots.push(slot);
+    let index = this.slots.indexOf(slot);
+    if (index < 0) {
+      index = this.slots.length;
+      this.slots.push(slot);
+    }
+    this.lines.push(index);
   }
 
   private nestedSource(name: string, params: readonly string[], body: () => void): string {
@@ -246,8 +262,9 @@ class ReaderEmitter {
       this.depth = outer;
     }
     const lines = this.buffers.pop()!;
-    const text = [`function ${name}(${params.join(', ')}) {`, ...lines, '}'].join('\n');
-    this.nested.push(text);
+    this.nested.push(`function ${name}(${params.join(', ')}) {`);
+    for (const line of lines) this.nested.push(line);
+    this.nested.push('}');
     return name;
   }
 
@@ -696,11 +713,12 @@ export function compileObservation(
   try {
     const emitter = new ReaderEmitter(target);
     const source = emitter.build(declaration, path);
-    const factory = new Function('B', 'H', `"use strict"; return (${source});`) as (
+    const factory = new Function('B', 'H', 'M', `"use strict"; return (${source});`) as (
       bindings: readonly unknown[],
       helpers: unknown,
+      mask: Int32Array | undefined,
     ) => () => unknown;
-    const evaluate = factory(emitter.bindingTable(), helpers);
+    const evaluate = factory(emitter.bindingTable(), helpers, emitter.readMask);
     const compare = comparison(target.declarations, type, 'a', 'b');
     const comparisonSource = `function (a, b) { return ${compare ?? 'H.same(a, b)'}; }`;
     const comparer = new Function('H', `"use strict"; return (${comparisonSource});`)({
@@ -715,6 +733,7 @@ export function compileObservation(
         source,
         comparison: comparisonSource,
         slots: emitter.slotsUsed(),
+        readMask: emitter.readMask,
         evaluate,
         equals: comparer,
         needsSnapshot: !primitive(type),

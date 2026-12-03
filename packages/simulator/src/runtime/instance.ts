@@ -164,30 +164,48 @@ function createContext(owner: Instance, board: InstanceBoard): DeviceContext {
  *
  * Direct JIT writes update `stateValues` and invalidate `stateSlots` at every boundary,
  * while no observer or host reads `instance.states` until a reaction, observation,
- * fallback or external query accesses it. Deferring the string-keyed `Map.set` calls
- * until an actual read removes redundant map updates across resident GPIO edges while
- * keeping `instance.states` an exact `Map<string, unknown>` at every read site.
+ * fallback or external query accesses it. A keyed access settles the one state it
+ * uses, while iteration settles the whole map.
  */
 class StateMirrorMap extends Map<string, unknown> {
   private names: readonly string[] = [];
+  private indices: ReadonlyMap<string, number> = new Map();
   private bankValues: unknown[] = [];
   private dirty = new Int32Array(0);
-  private pending = false;
+  private pendingWords = 0;
 
-  bindDirectBank(names: readonly string[], values: unknown[]): void {
+  bindDirectBank(
+    names: readonly string[],
+    indices: ReadonlyMap<string, number>,
+    values: unknown[],
+  ): void {
     this.names = names;
+    this.indices = indices;
     this.bankValues = values;
     this.dirty = new Int32Array(Math.ceil(names.length / 32));
   }
 
   markDirectDirty(word: number, bits: number): void {
+    if (this.dirty[word] === 0) this.pendingWords++;
     this.dirty[word]! |= bits;
-    this.pending = true;
+  }
+
+  /** Take the pending mirror write for this key, if there is one. */
+  private takeDirty(key: string): number | undefined {
+    const index = this.indices.get(key);
+    if (index === undefined) return;
+    const word = index >>> 5;
+    const mask = 1 << (index & 31);
+    const bits = this.dirty[word]!;
+    if (!(bits & mask)) return;
+    const remaining = bits & ~mask;
+    this.dirty[word] = remaining;
+    if (remaining === 0) this.pendingWords--;
+    return index;
   }
 
   private flush(): void {
-    if (!this.pending) return;
-    this.pending = false;
+    this.pendingWords = 0;
     const { names, bankValues, dirty } = this;
     for (let word = 0; word < dirty.length; word++) {
       let bits = dirty[word]!;
@@ -203,22 +221,29 @@ class StateMirrorMap extends Map<string, unknown> {
   }
 
   override get(key: string): unknown {
-    if (this.pending) this.flush();
+    if (this.pendingWords !== 0) {
+      const index = this.takeDirty(key);
+      if (index !== undefined) {
+        const value = this.bankValues[index];
+        super.set(key, value);
+        return value;
+      }
+    }
     return super.get(key);
   }
 
   override set(key: string, value: unknown): this {
-    if (this.pending) this.flush();
+    if (this.pendingWords !== 0) this.takeDirty(key);
     return super.set(key, value);
   }
 
   override entries(): MapIterator<[string, unknown]> {
-    if (this.pending) this.flush();
+    if (this.pendingWords !== 0) this.flush();
     return super.entries();
   }
 
   override values(): MapIterator<unknown> {
-    if (this.pending) this.flush();
+    if (this.pendingWords !== 0) this.flush();
     return super.values();
   }
 
@@ -226,12 +251,12 @@ class StateMirrorMap extends Map<string, unknown> {
     callbackfn: (value: unknown, key: string, map: Map<string, unknown>) => void,
     thisArg?: unknown,
   ): void {
-    if (this.pending) this.flush();
+    if (this.pendingWords !== 0) this.flush();
     super.forEach(callbackfn, thisArg);
   }
 
   override [Symbol.iterator](): MapIterator<[string, unknown]> {
-    if (this.pending) this.flush();
+    if (this.pendingWords !== 0) this.flush();
     return super[Symbol.iterator]();
   }
 }
@@ -818,11 +843,12 @@ export class Instance {
       });
       const frozenNames = Object.freeze(stateNames);
       const stateValues = stateNames.map((name) => this.states.get(name));
-      this.states.bindDirectBank(frozenNames, stateValues);
+      const states = new Map(stateNames.map((name, index) => [name, index]));
+      this.states.bindDirectBank(frozenNames, states, stateValues);
       this.directBank = {
         stateNames: frozenNames,
         stateSlots: Object.freeze(stateNames.map((name) => this.stateResources.get(name)!)),
-        states: new Map(stateNames.map((name, index) => [name, index])),
+        states,
         stateValues,
       };
     }
@@ -1723,6 +1749,8 @@ export class Instance {
               },
             ]),
           ),
+          primaryRegions: codeRegions.all.filter((region) => region.memory === options.code),
+          primaryVersion: -1,
           polling: new Map<number, JitPollingBinding>(),
           delays: new Map<number, JitDelay>(),
         }

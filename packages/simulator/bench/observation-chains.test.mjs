@@ -394,6 +394,52 @@ test('a record field source publishes the projected scalar, not the record', () 
   }
 });
 
+test('a projected RX source rebinds at idle high and a raw probe keeps every edge', async () => {
+  const model = await compileDDL(`device RxMux {
+    record Signal { bit: number; }
+    state enabled: bool = false;
+    state wire: number = 1;
+    derived rx: Signal = { bit: enabled ? wire : 1 };
+    output channel out: number(capacity: 16);
+    reaction startBit on rx.bit as (previous, current) {
+      if previous == 1 && current == 0 { out.send(now()); }
+    }
+    reaction raw on wire as (previous, current) { out.send(10 + current); }
+    process start {
+      wire = 0;       await ticks(1);
+      wire = 1;       await ticks(1);
+      enabled = true; await ticks(1);
+      wire = 0;       await ticks(1);
+      enabled = false; await ticks(1);
+      wire = 1;       await ticks(1);
+      wire = 0;
+    }
+  }`);
+  const { board, messages } = create(model);
+  try {
+    for (const [time, activeSlots] of [
+      [0, 1],
+      [2, 2],
+      [4, 1],
+      [6, 1],
+    ]) {
+      board.runUntil(time);
+      assert.equal(plan(board, 'rx.bit').activeSlots, activeSlots);
+    }
+    assert.deepEqual(
+      messages.filter((value) => value < 10),
+      [3],
+      'first routed falling edge in ps',
+    );
+    assert.deepEqual(
+      messages.filter((value) => value >= 10),
+      [10, 11, 10, 11, 10],
+    );
+  } finally {
+    board.dispose();
+  }
+});
+
 test('field projections keep scalar previous/current and ignore unreferenced fields', () => {
   const bench = create(projectionModel);
   try {

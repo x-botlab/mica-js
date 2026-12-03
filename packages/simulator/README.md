@@ -64,6 +64,10 @@ JIT 在翻译并校验整个块后，将各 PC 直接绑定到已编译的指令
 
 GPIO 写入后遇到正时长，直接程序先在前缀的原时刻提交状态和引脚意图，再发布边沿并运行观察与反应。若后缀能在期限前内联执行，后缀的边界也按原次序结算。没有待处理的调度工作、代码代际仍有效且下一 PC 仍属于当前直接程序时，可以原地开始下一条指令；否则交回宿主。空后缀只更新时间，不再扫描已提交的脏位。标量状态提交和引脚意图写入使用预绑定的资源槽，版本计数、样本发布及捕获先于反应体的顺序不变。
 
+CT117E-M4 融合模型在单 JIT 吞吐模式下在连续两个采样窗口出现密集显存写入时开始探测热点。一个入口在 1 ms 仿真时间内被访问 64 次后，运行时尝试从已翻译的 IR 记录返回该入口的像素循环。重放必须能连续完成至少两个像素才会保留。一次像素循环可以多次调用同一 GPIO 服务。路径最多暂存 8 个地址固定且按字对齐的 SRAM 保存字，后续读栈使用暂存值。只有整个像素的守卫都通过，才会一起提交寄存器、SRAM 和显存的变化。探测有共享预算，持续低收益的入口恢复普通派发。显存写入降频后，运行时卸载剩余探测，等写入再次持续活跃时重新评估。每次重放遵守观察屏障、调度事件、SysTick 和推进终点。可用 `bench/stm32g431/ct117e-browser.mjs <model.js> <parking.hex> --adaptive-loop` 对照吞吐，用 `--adaptive-loop-audit` 逐项比较中断、LCD 边沿和状态。
+
+单 JIT 吞吐模式也会采样反复出现的固件 PC。若翻译 IR 证明一次跨块轮询返回原 PC、寄存器恢复原值且每次内存写入均保持原字节，运行时可一次推进多个完整轮次。它在模型服务阈值、调度事件和调用方的时间上限前交回普通指令路径。输入变化、可观察写入或代码替换会使守卫失效。
+
 批次交接跳过空输入队列的排空与清理，并在创建器件时预绑定输入清理、输出通道和输出通知的布局。完全空的输出复用该器件预建的冻结对象；首次出现消息或通知时才按原字段顺序复制布局并生成新快照，空输出通道复用冻结空数组。全部器件的批次仍在任何 `sync` 回调之前捕获，每个器件逐次收到新的冻结批次，所有输出字段、通知复位、非空消息快照与冻结合同保持不变；空输出对象及数组身份不保证逐批唯一。
 
 `waitUntil` 保持按依赖唤醒的 WFI 等待。单 JIT 板上的无副作用自循环可自动证明并跳过重复执行，依赖变化后沿原循环相位恢复，不提前读到外部变化；多 JIT 保留原交错顺序。模型也可在 `attachJit` 声明 `polling: [{ pc, predicate, consume?, wait? }]`：吞吐模式在该 PC 开始前检查本实例无参 bool 纯函数，返回 false 时停在循环头等待实际依赖或设备时间事件，循环体不执行；返回 true 时先执行可选的 `consume`，再正常执行指令。`wait.delay` 给出到下一设备事件的 ps，`wait.advance` 在事件到期后推进设备状态并可把 PC 转入服务块。该声明是模型的等待语义承诺，精确模式校验它并实际执行循环。参见[吞吐合同](../../docs/spec/jit/throughput.rst)。
@@ -297,15 +301,15 @@ node --test packages\simulator\bench\camera-mcu.test.mjs
 
 [observations.ts](src/observations.ts) 把“一个静态 derived 源的全部接收者”编译成一份观察链。第 3 轮已有的通用 `compileComputation` 只产出求值函数；本轮为观察计划单独生成 reader 与 stable comparator，两者不共用语言 `==`：
 
-- **专用 reader**：为每个源路径生成一个无参函数（`new Function` 只接收受信任模板与捕获数据）。资源在编译期解析为直接绑定：state 是预绑定的 `Map`、`pin.sample` 是预绑定引脚对象、memory 是预绑定的字节区与 `DataView`；derived 与无资源形参的 pure fn 递归内联为同一函数作用域内的嵌套函数，源路径末尾的字段投影也在此完成。因此稳态求值没有按名查找、`dependencyStack`、derived `Map` 缓存检查或逐轮依赖集差异维护——通用路径本来就把计算编译成 JS，这里省掉的是每轮的 host/资源名称解析、动态依赖跟踪与缓存检查。支持集合内的操作都会发射：常量、state/derived/sample/memory 读取（`memoryLength`、`load8/16le/16be/32le/32be`、`copyBytes`）、字段、索引、长度、bytes/record 构造、可空、算术/位运算、纯内置、`select`/`and`/`or`/`if`/`match`/`while`/`loop`/局部变量、`assert` 与值实参 pure fn 调用；短路与断言只在原路径执行，不跨分支预计算可能失败的子式。集合外（资源形参读取、非纯调用、`intent` 源、不可解析字段类型等）一律整份计划回退，不做部分支持。
+- **专用 reader**：为每个源路径生成一个无参函数（`new Function` 只接收受信任模板与捕获数据）。资源在编译期解析为直接绑定：state 是预绑定的 `Map`、`pin.sample` 是预绑定引脚对象、memory 是预绑定的字节区与 `DataView`；derived 与无资源形参的 pure fn 递归内联为同一函数作用域内的嵌套函数，源路径末尾的字段投影也在此完成。因此稳态求值没有按名查找、`dependencyStack`或 derived `Map` 缓存检查——通用路径本来就把计算编译成 JS，这里省掉的是每轮的 host/资源名称解析、动态依赖跟踪与缓存检查。支持集合内的操作都会发射：常量、state/derived/sample/memory 读取（`memoryLength`、`load8/16le/16be/32le/32be`、`copyBytes`）、字段、索引、长度、bytes/record 构造、可空、算术/位运算、纯内置、`select`/`and`/`or`/`if`/`match`/`while`/`loop`/局部变量、`assert` 与值实参 pure fn 调用；短路与断言只在原路径执行，不跨分支预计算可能失败的子式。集合外（资源形参读取、非纯调用、`intent` 源、不可解析字段类型等）一律整份计划回退，不做部分支持。
 - **专用 stable comparator**：按源静态类型生成。number 把 NaN 视为相同、正负零视为相同；bool/string/同一声明枚举按值；bytes 比较长度与内容；record 按声明的 `number`/`bool` 字段递归；sample 比较 `voltage`/`level`/`status`；可空先判 none。只有无法静态确认形状时才逐值退回通用 `same`，不以无差别 `same` 替代类型特化。
-- **静态依赖槽**：编译期收集全部支路、内联 derived 与 pure fn、以及整块 memory/整个 sample 的资源槽。订阅按资源级保守覆盖，不随某次执行的分支缩小；依赖集合不变，因此没有逐轮 `Map` 合并。
+- **资源槽订阅**随读取路径更新。编译期为所有可能读取的 state、整块 memory 和整个 sample 分配槽号。直线读取器建立一次固定订阅。含条件控制流的读取器用可复用位集记录本次实际读取的槽，包括内联 derived 与 pure fn 的读取。每次成功求值后，即使结果相等也立即更新订阅。资源第一次获得或失去最后一个订阅时，直接执行器会刷新写入守卫。
 - **激活与顺序**：每份观察链在既有 `ActivationQueue` 中占一个稳定槽位（同源后续接收者各占一个空槽位以保持无关观察的原始索引）。一次发布轮内链只求值一次，变化时把全部接收者按原声明顺序放入本轮变更表；变更表在全部读取完成后按注册顺序应用（普通过程入队、reaction 建立 previous/current 帧）。捕获屏障、全轮 capture 先于任何 body、body 失败保留前缀、捕获失败不执行任何 body 均沿用既有顺序。
-- **derived 缓存**：链把本次原始值写回该 derived 的缓存项，并把静态依赖集的当前版本记入，使随后过程体内的 `readDerived` 命中缓存。写回只发生在根路径观察（`path` 长度为 1）；`pair.x` 这类字段投影只比较投影值，不写回根 derived 缓存。
+- **derived 缓存**：链把本次原始值写回该 derived 的缓存项，并记入本次实际读取的资源版本，使随后过程体内的 `readDerived` 命中缓存。写回只发生在根路径观察（`path` 长度为 1）；`pair.x` 这类字段投影只比较投影值，不写回根 derived 缓存。
 
 准入与回退：只有根为 `derived` 的静态源路径参与；纯性、资源归属或依赖图无法静态确认时在执行前回退到原通用路径，包括资源形参（`pin`/`memory` 形参）、非纯调用、`now`/`random`/等待/发送、`intent` 源和不可解析的字段类型。回退不改变等待、错误或顺序，只保留原路径。观察链在首次推进建立基线时按已验证且不可变的 IR 一次性绑定，没有运行期再准入；运行期新增的接收者（当前 SDK 不提供该入口）仍各自使用通用观察，不会被漏掉。
 
-诊断与证据：`board[Symbol.for('mica-js.simulator/observations')]()` 返回已生成链的路径、接收者数、槽位数、生成源码与比较器源码，以及回退原因；它是测试用诊断钩子，不是公开 SDK 契约。`observation-chains.test.mjs` 直接断言：number/record/bytes 三类真实 derived 都由生成 reader 与生成比较器驱动且输出序列正确；同一 derived 的两个接收者共用一条链，并与其它源保持声明顺序；**记录字段源（`pair.x`）严格投影后缀、发布标量 previous/current**，根记录与两个字段观察共存，未参与记录的 `z` 变化不触发，precise 与逐皮秒切片结果一致；`sampleValue.level` 与 `number?` 源使用各自的比较类型；`load8`（动态索引）、`load16le`/`load16be`（端序）与 `copyBytes` 由生成 reader 执行，越界读取保留 `Memory range is out of bounds` 的模型错误；`pure fn` 内的 `while` 循环与 `match` 分支同样由生成 reader 执行；资源形参源回退后事件序列与等价生成源逐条相同且回退原因是显式支持判定；生成 reader 内的 `assert` 失败按 `MODEL_EXECUTION_FAILED` 报出且此前 body 的公开 memory 标记保留；初始基线失败发生在启动过程之前。`runtime-observations.test.mjs` 另断言分支切换用例运行在一条接收者 2、静态槽位 3（两个分支）的生成链上。摄像头负载的两条真实链（`pclkHigh`、`vsyncHigh`）各 1 个接收者、1 个 sample 槽位，已由同一探针核对；`camera-mcu.test.mjs` 的逐帧 raw/binary/count/time oracle 在启用后仍然全通过。
+诊断与证据：`board[Symbol.for('mica-js.simulator/observations')]()` 返回已生成链的路径、接收者数、候选与当前订阅槽位数、生成源码与比较器源码，以及回退原因；它是测试用诊断钩子，不是公开 SDK 契约。`observation-chains.test.mjs` 直接断言：number/record/bytes 三类真实 derived 都由生成 reader 与生成比较器驱动且输出序列正确；同一 derived 的两个接收者共用一条链，并与其它源保持声明顺序；**记录字段源（`pair.x`）严格投影后缀、发布标量 previous/current**，根记录与两个字段观察共存，未参与记录的 `z` 变化不触发，precise 与逐皮秒切片结果一致；`sampleValue.level` 与 `number?` 源使用各自的比较类型；`load8`（动态索引）、`load16le`/`load16be`（端序）与 `copyBytes` 由生成 reader 执行，越界读取保留 `Memory range is out of bounds` 的模型错误；`pure fn` 内的 `while` 循环与 `match` 分支同样由生成 reader 执行；资源形参源回退后事件序列与等价生成源逐条相同且回退原因是显式支持判定；生成 reader 内的 `assert` 失败按 `MODEL_EXECUTION_FAILED` 报出且此前 body 的公开 memory 标记保留；初始基线失败发生在启动过程之前。`runtime-observations.test.mjs` 另断言分支切换用例运行在一条接收者 2、候选槽位 3、实际订阅槽位 2的生成链上。摄像头负载的两条真实链（`pclkHigh`、`vsyncHigh`）各 1 个接收者、1 个 sample 槽位，已由同一探针核对；`camera-mcu.test.mjs` 的逐帧 raw/binary/count/time oracle 在启用后仍然全通过。
 
 限制：只覆盖 derived 根路径；state 根路径仍使用既有静态读取闭包，pin 通知与 input notification 不参与；生成函数只在本轮首次推进时建立，链本身不做运行期再编译或版本守卫；`intent` 不可作为变化源。
 

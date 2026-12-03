@@ -29,6 +29,8 @@ import {
   type BoundBatch,
   type PreparedBatch,
 } from './batch';
+import { PollLoops } from './poll-loops';
+import { pixelLoopsFor } from './pixel-loops';
 import { acceptSync } from './errors';
 import { body, MAX_TIME, time } from './execution';
 import type { Instance, InstanceBoard } from './instance';
@@ -582,7 +584,7 @@ function staleDirectSession(jit: Jit, running: boolean): boolean {
     return false;
   }
   jit.directStale = true;
-  if (running || direct.frame.resume !== 0) {
+  if (running || (direct.frame as RuntimeDirectFrame).running || direct.frame.resume !== 0) {
     // The generated function currently using the session must finish the old prefix/suffix
     // exactly once; the runtime releases the session when it returns `invalidated`.
     direct.frame.stopAfterInstruction = true;
@@ -1340,11 +1342,6 @@ function effectiveDelays(jit: Jit): ReadonlyMap<number, JitDelay> {
   return jit.metadata?.delays ?? jit.delays;
 }
 
-/** Aliases of the primary memory must refresh together before a direct program is built. */
-function primaryCodeRegions(jit: Jit): readonly JitCodeRegion[] {
-  return jit.codeRegions.filter((region) => region.memory === jit.options.code);
-}
-
 /**
  * Lazily (re)build code-derived metadata for the requested regions. Provider calls never
  * happen from attach/store; this runs inside the translate phase immediately before the
@@ -1456,17 +1453,23 @@ function ensureMetadata(board: JitRuntimeHost, jit: Jit, regions: readonly JitCo
 }
 
 function ensureMetadataForPc(board: JitRuntimeHost, jit: Jit, pc: number): void {
-  if (jit.metadata === undefined) return;
+  const metadata = jit.metadata;
+  if (metadata === undefined) return;
   const region = codeRegionFor(jit, pc) ?? jit.codeRegions[0]!;
-  const needed = [region];
   // Direct programs may include every primary alias; refresh all of their delays together.
   if (
     board.execution === 'throughput' &&
     board.jits.length === 1 &&
     region.memory === jit.options.code
-  )
-    needed.push(...primaryCodeRegions(jit));
-  ensureMetadata(board, jit, needed);
+  ) {
+    const version = jit.instance.codeVersion(jit.options.code);
+    if (metadata.primaryVersion !== version) {
+      ensureMetadata(board, jit, [region, ...metadata.primaryRegions]);
+      metadata.primaryVersion = version;
+    }
+    return;
+  }
+  ensureMetadata(board, jit, [region]);
 }
 
 /** Publish the current subscriber sets into the masks the compiled blocks test on writes. */
@@ -1723,6 +1726,8 @@ function flushDirect(
 }
 
 interface RuntimeDirectFrame extends DirectJitFrame {
+  /** The active instruction may still need its old program after a guest code write. */
+  running: boolean;
   /** The checkpoint already published the exit boundary before returning to the scheduler. */
   boundarySettled: boolean;
 }
@@ -1830,6 +1835,7 @@ function directBinding(jit: Jit, layout: DirectJitLayout): DirectJitBinding {
     pins,
     pc: { name: jit.options.pc, index: states.get(jit.options.pc)! },
     host: true,
+    trackCodeWrites: true,
     ...(functions === undefined ? {} : { functions }),
     split: true,
     shardSize: DIRECT_SHARD_SIZE,
@@ -1874,6 +1880,8 @@ function addDirectInstructions(jit: Jit, instructions: readonly JitInstruction[]
   direct.session.updateDelays(directDelayLoops(jit, jit.directLayout!));
   if (admitted.length) {
     direct.session.add(admitted.map((instruction) => directInstruction(jit, instruction)));
+    if (!direct.pixelLoops && direct.pixelLoopSelector?.hasHead(admitted))
+      direct.pixelLoops = direct.pixelLoopSelector;
     for (const instruction of admitted)
       jit.directMemories.add(instruction.codeRegion?.memory ?? jit.options.code);
     growDirectLocals(direct);
@@ -1955,8 +1963,14 @@ function ensureDirectSession(board: JitRuntimeHost, jit: Jit): DirectExecution |
   syncDirectBarriers(jit);
 
   const frame = createDirectFrame(board, jit, layout, session, barrier);
+  const pixelLoopSelector = pixelLoopsFor(board, jit, layout);
   const execution: DirectExecution = {
     session,
+    pollLoops: jit.options.beforeInstruction
+      ? undefined
+      : new PollLoops(board, jit, layout.states.get(jit.options.pc)!),
+    pixelLoopSelector,
+    pixelLoops: pixelLoopSelector?.hasHead(admitted) ? pixelLoopSelector : undefined,
     frame,
     get pcs(): ReadonlySet<number> {
       return new Set(session.pcs);
@@ -1996,9 +2010,16 @@ function createDirectFrame(
     resume: 0,
     // First resumption must not add a property to a frame already seen by hot shards.
     stopAfterInstruction: false,
+    publishPending: false,
+    running: false,
     batchFallbackPc: undefined,
     boundarySettled: false,
     directMetrics: { spanRuns: 0, loopRounds: 0 },
+  };
+  frame.writeCode = (memory, kind, offset, value) => {
+    board.time = frame.time;
+    instance.host.store(kind, layout.memoryNames[memory]!, offset, value);
+    frame.publishPending = true;
   };
   frame.writePinIntent = (pinIndex: number, value: unknown): void => {
     if (!Object.hasOwn(instance, 'writeIntent')) {
@@ -2013,70 +2034,70 @@ function createDirectFrame(
     if (instance.writeIntent(pinNames[pinIndex]!, value)) frame.publishPending = true;
   };
   (frame as { host?: DirectJitHost }).host = directHost(board, instance, frame);
-  if (jit.metadata === undefined) {
-    frame.publishCheckpoint = () => {
-      if (checkpointStats !== undefined) checkpointStats.publications++;
-      flushDirect(board, instance, layout, frame);
-      // Writeback has completed before the boundary observes the published state.
-      checkpointBoundary(board, checkpointStats, 'checkpointPublish');
+  // Direct routes use the primary code generation, whose aliases are refreshed together.
+  // Code writes mark the active session stale before this checkpoint can resume it.
+  frame.publishCheckpoint = () => {
+    if (checkpointStats !== undefined) checkpointStats.publications++;
+    flushDirect(board, instance, layout, frame);
+    // Writeback has completed before the boundary observes the published state.
+    checkpointBoundary(board, checkpointStats, 'checkpointPublish');
+    if (
+      jit.directStale ||
+      jit.direct?.session !== session ||
+      !board.canContinueDirect(jit, frame.due)
+    ) {
+      frame.boundarySettled = true;
+      if (checkpointStats !== undefined) checkpointStats.exits++;
+      return false;
+    }
+    // The boundary may have run reactions with their own current instance.
+    board.current = instance;
+    if (checkpointStats !== undefined) checkpointStats.continues++;
+    return true;
+  };
+  if (jit.options.beforeInstruction === undefined) {
+    const pcIndex = layout.states.get(jit.options.pc)!;
+    frame.finishCheckpoint = (deadline, emptySuffix) => {
+      if (checkpointStats !== undefined) {
+        checkpointStats.finishes++;
+        if (emptySuffix) checkpointStats.emptySuffixes++;
+      }
+      // The prefix was flushed and admitted through due. An empty suffix only
+      // advances time, so that scheduler admission still holds after its boundary.
+      if (emptySuffix) board.time = frame.time;
+      else flushDirect(board, instance, layout, frame);
+      checkpointBoundary(board, checkpointStats, 'checkpointFinish');
+      const nextPc = frame.states[pcIndex] as number;
       if (
         jit.directStale ||
         jit.direct?.session !== session ||
-        !board.canContinueDirect(jit, frame.due)
+        !session.has(nextPc) ||
+        jit.cache.get(nextPc)?.batch !== undefined ||
+        jit.directSkip === nextPc ||
+        frame.time >= deadline ||
+        board.events.time < deadline ||
+        (!emptySuffix && !board.canContinueDirect(jit, frame.time))
       ) {
         frame.boundarySettled = true;
         if (checkpointStats !== undefined) checkpointStats.exits++;
         return false;
       }
-      // The boundary may have run reactions with their own current instance.
-      board.current = instance;
-      if (checkpointStats !== undefined) checkpointStats.continues++;
-      return true;
-    };
-    if (jit.options.beforeInstruction === undefined) {
-      const pcIndex = layout.states.get(jit.options.pc)!;
-      frame.finishCheckpoint = (deadline, emptySuffix) => {
-        if (checkpointStats !== undefined) {
-          checkpointStats.finishes++;
-          if (emptySuffix) checkpointStats.emptySuffixes++;
-        }
-        // The prefix was flushed and admitted through due. An empty suffix only
-        // advances time, so that scheduler admission still holds after its boundary.
-        if (emptySuffix) board.time = frame.time;
-        else flushDirect(board, instance, layout, frame);
-        checkpointBoundary(board, checkpointStats, 'checkpointFinish');
-        const nextPc = frame.states[pcIndex] as number;
-        if (
-          jit.directStale ||
-          jit.direct?.session !== session ||
-          !session.has(nextPc) ||
-          jit.cache.get(nextPc)?.batch !== undefined ||
-          jit.directSkip === nextPc ||
-          frame.time >= deadline ||
-          board.events.time < deadline ||
-          (!emptySuffix && !board.canContinueDirect(jit, frame.time))
-        ) {
+      // Route membership excludes polling/secondary-code PCs. Barriers may still have
+      // changed during reactions; the next generated block checks the refreshed masks.
+      if (jit.directObserverRevision !== instance.observerRevision) {
+        // A new entry-barrier dependency can only take effect without running another
+        // instruction: the current generated shard function must return first.
+        if (refreshDirectGuards(jit, undefined, true)) {
           frame.boundarySettled = true;
           if (checkpointStats !== undefined) checkpointStats.exits++;
           return false;
         }
-        // Route membership excludes polling/secondary-code PCs. Barriers may still have
-        // changed during reactions; the next generated block checks the refreshed masks.
-        if (jit.directObserverRevision !== instance.observerRevision) {
-          // A new entry-barrier dependency can only take effect without running another
-          // instruction: the current generated shard function must return first.
-          if (refreshDirectGuards(jit, undefined, true)) {
-            frame.boundarySettled = true;
-            if (checkpointStats !== undefined) checkpointStats.exits++;
-            return false;
-          }
-        }
-        frame.stopAfterInstruction = false;
-        board.current = instance;
-        if (checkpointStats !== undefined) checkpointStats.continues++;
-        return true;
-      };
-    }
+      }
+      frame.stopAfterInstruction = false;
+      board.current = instance;
+      if (checkpointStats !== undefined) checkpointStats.continues++;
+      return true;
+    };
   }
   // Both masks are shared with every frame of this JIT and refreshed in place on guard churn.
   (frame as BarrierFrame).blockedStates = barrier.stateMask;
@@ -2131,6 +2152,10 @@ function runDirect(
   const direct = jit.direct!;
   const frame = direct.frame as RuntimeDirectFrame;
   frame.batchFallbackPc = batchFallbackPc;
+  if (direct.pollLoops && board.time >= direct.pollLoops.nextSample)
+    direct.pollLoops.sample(direct.session, frame);
+  if (direct.pixelLoops && board.time >= direct.pixelLoops.nextReview)
+    direct.pixelLoops.review(direct.session, frame);
   const layout = jit.directLayout!;
   for (;;) {
     if (pending) frame.stopAfterInstruction = true;
@@ -2144,10 +2169,12 @@ function runDirect(
     const beforeSpanRuns = metrics?.spanRuns ?? 0;
     const beforeLoopRounds = metrics?.loopRounds ?? 0;
     stats.directCalls++;
+    frame.running = true;
     try {
       // Resource barriers exclude intermediate observers; real events retain exact deadlines.
       reason = direct.session.run(frame, Math.min(board.executionEnd, board.events.time));
     } finally {
+      frame.running = false;
       frame.batchFallbackPc = undefined;
       try {
         wrote = flushDirect(board, instance, layout, frame);
@@ -2210,10 +2237,11 @@ function runDirect(
     }
     // Publish and settle the whole boundary first. Without intervening scheduler work,
     // an already-started suffix can resume at its wake time without a queue round trip.
-    // A metadata provider must still be checked by runJit before resumption.
+    // The pending suffix belongs to the admitted instruction. Code invalidation
+    // marks the session stale before a successor can use the new generation.
     if (frame.resume) {
       const wake = Math.max(frame.due, board.time);
-      if (jit.metadata === undefined && !jit.directStale && board.canContinueDirect(jit, wake)) {
+      if (!jit.directStale && board.canContinueDirect(jit, wake)) {
         board.time = wake;
         board.current = instance;
         pending = true;

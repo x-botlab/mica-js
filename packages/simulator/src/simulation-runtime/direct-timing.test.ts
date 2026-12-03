@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createBoard, createDeviceLibrary } from '../runtime';
 import { genericBodyStats } from '../runtime/execution';
 import type { Instance } from '../runtime/instance';
-import { directJitStats } from '../runtime/jit';
+import { directJitStats, type JitRuntimeHost } from '../runtime/jit';
 import type { Jit } from '../runtime/state';
 import { SimulationError, type BoardOptions } from '../types';
 import type { JitDelay, JitDirectTiming, JitLoopAddress, JitOptions, JitTranslate } from '../types';
@@ -1380,4 +1380,184 @@ describe('direct artifact reuse', () => {
       harness.dispose();
     }
   });
+});
+
+it('promotes a repeating LCD trace and restores ordinary dispatch when the pixel stream ends', () => {
+  const configure: NonNullable<HarnessOptions['configure']> = (builder) => {
+    builder.memory({ name: 'gram', length: 2 });
+    builder.state({ name: 'tickActive', type: types.bool, initial: false });
+    for (const name of [
+      'index',
+      'serviceMask',
+      'pendingPs',
+      'tickPs',
+      'cpuCyclePs',
+      'fusedWire18',
+      'fusedGramStores',
+    ])
+      builder.state({ name, type: types.number, initial: name === 'index' ? 0x22 : 0 });
+  };
+  const translate: JitTranslate = ({ pc }, block) => {
+    block.instruction({ pc, nextPc: pc + 1 }, (body) => {
+      if (pc === 64) {
+        body.writeState('fusedWire18', body.constant(types.number, 0));
+      } else {
+        body.if(
+          body.equal(
+            types.number,
+            body.readState('index', types.number),
+            body.constant(types.number, 0x22),
+          ),
+          (pixel) => {
+            const stores = pixel.readState('fusedGramStores', types.number);
+            pixel.store16le('gram', pixel.constant(types.number, 0), stores);
+            pixel.writeState('fusedGramStores', pixel.add(stores, pixel.constant(types.number, 1)));
+          },
+        );
+      }
+      body.writeState('pc', body.constant(types.number, pc === 0 ? 64 : 0));
+      body.elapse(200_000);
+    });
+    // Fill the first native shard so the return from PC 64 dispatches through its head.
+    if (pc === 0)
+      for (let cold = 1; cold < 32; cold++)
+        block.instruction({ pc: cold, nextPc: cold + 1 }, (body) => body.elapse(200_000));
+    return block.finish();
+  };
+  const candidate = createHarness({ name: 'Ct117eM4', configure, translate, codeLength: 128 });
+  const ordinary = createHarness({ name: 'Control', configure, translate, codeLength: 128 });
+  const advance = (end: number) => {
+    candidate.board.runUntil(end);
+    ordinary.board.runUntil(end);
+    expect([...candidate.instance.states]).toEqual([...ordinary.instance.states]);
+    expect(candidate.instance.memory('gram')).toEqual(ordinary.instance.memory('gram'));
+  };
+  try {
+    advance(1);
+    expect(candidate.jit.direct!.pixelLoops).toBeUndefined();
+    advance(25e9);
+    advance(25.5e9);
+    const stats = candidate.jit.direct!.pixelLoops!.stats;
+    expect(stats.recordings, 'one busy interval is not a sustained stream').toBe(0);
+    for (const end of [50e9, 60e9 + 1, 70e9]) advance(end);
+    expect(stats.rounds).toBeGreaterThan(0);
+    expect(ordinary.jit.direct!.pixelLoops).toBeUndefined();
+    for (const h of [candidate, ordinary]) h.instance.host.write('index', 1);
+    advance(90e9);
+    expect(stats.retired).toBeGreaterThan(0);
+    const after = { ...stats };
+    advance(100e9);
+    expect(stats).toEqual(after);
+  } finally {
+    candidate.dispose();
+    ordinary.dispose();
+  }
+});
+
+it('folds stationary RAM polls up to a service or external write and resumes at the exact instruction', () => {
+  const quantum = 10_000_000;
+  const tick = 3_050_000_000;
+  const translate: JitTranslate = (input, block) => {
+    if (input.pc === 4) {
+      block.instruction({ pc: 4, nextPc: 4 }, (body) => {
+        body.writeState('terminal', body.constant(types.number, 1));
+        body.stop();
+      });
+    } else
+      for (const pc of [0, 2]) {
+        block.instruction({ pc, nextPc: pc === 0 ? 2 : 0 }, (body) => {
+          const word = body.memory('sram');
+          if (pc === 0) {
+            body.store32le(
+              word,
+              body.constant(types.number, 4),
+              body.constant(types.number, 0x12345678),
+            );
+          } else {
+            const flag = body.load8(word, body.constant(types.number, 1));
+            body.if(body.notEqual(types.number, flag, body.constant(types.number, 0)), (yes) => {
+              yes.writeState('pc', yes.constant(types.number, 4));
+            });
+          }
+          const elapsed = body.add(
+            body.readState('pendingPs', types.number),
+            body.constant(types.number, quantum),
+          );
+          body.writeState('pendingPs', elapsed);
+          body.if(body.greaterThanOrEqual(elapsed, body.constant(types.number, tick)), (yes) => {
+            yes.writeState('pendingPs', yes.constant(types.number, 0));
+            yes.writeState(
+              'observed',
+              yes.add(yes.readState('observed', types.number), yes.constant(types.number, 1)),
+            );
+          });
+          body.elapse(quantum);
+        });
+      }
+    return block.finish();
+  };
+  const configure: NonNullable<HarnessOptions['configure']> = (builder) => {
+    builder.state({ name: 'pendingPs', type: types.number, initial: 0 });
+  };
+  const candidate = createHarness({ configure, translate });
+  const precise = createHarness({ configure, translate, execution: 'precise' });
+  const advance = (at: number) => {
+    for (const h of [candidate, precise]) h.board.runUntil(at);
+    expect([...candidate.instance.states]).toEqual([...precise.instance.states]);
+    expect(candidate.instance.memory('sram')).toEqual(precise.instance.memory('sram'));
+  };
+  try {
+    for (const at of [1, 2e9, 4e9, 6e9, 2 * tick - 1, 2 * tick, 2 * tick + 1, 8e9]) advance(at);
+    expect(candidate.jit.direct!.pollLoops!.stats.rounds).toBeGreaterThan(0);
+    const wake = 9e9 + 1;
+    const interrupts: number[][] = [];
+    for (const h of [candidate, precise]) {
+      // Change the idempotent stack word, then change the flag between instruction boundaries.
+      h.instance.host.store('store8', 'sram', 5, 0);
+      const scheduler = h.board as typeof h.board & Pick<JitRuntimeHost, 'events'>;
+      scheduler.events.push(wake, () => {
+        interrupts.push([
+          h.board.time,
+          currentPc(h.instance),
+          Number(h.instance.states.get('pendingPs')),
+        ]);
+        h.instance.host.store('store8', 'sram', 1, 1);
+      });
+    }
+    advance(wake + quantum);
+    advance(10e9);
+    expect(interrupts).toHaveLength(2);
+    expect(interrupts[0]).toEqual(interrupts[1]);
+    expect(interrupts[0]![0]).toBe(wake);
+    expect(candidate.instance.states.get('terminal')).toBe(1);
+    expect(candidate.instance.memory('sram')[5]).toBe(0x56);
+  } finally {
+    candidate.dispose();
+    precise.dispose();
+  }
+});
+
+it('keeps a round with transient memory writes on its ordinary route', () => {
+  const translate: JitTranslate = (_input, block) => {
+    block.instruction({ pc: 0, nextPc: 0 }, (body) => {
+      const ram = body.memory('sram'),
+        zero = body.constant(types.number, 0);
+      // The final bytes agree at the head, but this round observes the intermediate store.
+      body.store8(ram, zero, body.constant(types.number, 1));
+      body.writeState('observed', body.load8(ram, zero));
+      body.store8(ram, zero, zero);
+      body.elapse(10_000_000);
+    });
+    return block.finish();
+  };
+  const h = createHarness({ translate });
+  try {
+    for (const at of [1, 2e9, 4e9, 6e9]) h.board.runUntil(at);
+    expect(h.jit.direct!.pollLoops!.stats.recordings).toBeGreaterThan(0);
+    expect(h.jit.direct!.pollLoops!.stats.rounds).toBe(0);
+    expect(h.instance.states.get('observed')).toBe(1);
+    expect(h.instance.memory('sram')[0]).toBe(0);
+  } finally {
+    h.dispose();
+  }
 });
