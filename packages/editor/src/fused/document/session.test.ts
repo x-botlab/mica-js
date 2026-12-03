@@ -1346,6 +1346,33 @@ describe('orthogonal routing', () => {
 });
 
 describe('anchor materialization', () => {
+  it('removes both unused wire endpoints in the same undo step as the wire', async () => {
+    const { session } = await openConnected();
+    const devices = await session.getPreparedDevices();
+    await session.addNode({ x: 100, y: 100 }, 'free');
+    const createId = idFactory();
+    let wireId = '';
+    await session.transact((current) => {
+      const start = materializeAnchor(current, { x: 120, y: 120 }, devices, createId);
+      const end = materializeAnchor(start.document, { x: 160, y: 120 }, devices, createId);
+      const added = addWirePure(end.document, start.endpoint, end.endpoint, [], createId);
+      wireId = added.wireId;
+      return added.document;
+    });
+    const before = session.getDocument();
+    expect(before.nodes).toHaveLength(3);
+
+    await session.remove([{ kind: 'wire', id: wireId }]);
+    const after = session.getDocument();
+    expect(after.nodes).toEqual(before.nodes.slice(0, 1));
+    expect(after.wires).toEqual(before.wires.slice(0, 1));
+
+    await session.undo();
+    expect(session.getDocument()).toEqual(before);
+    await session.redo();
+    expect(session.getDocument()).toEqual(after);
+  });
+
   it('splits a tapped wire and joins a new wire in one undo step', async () => {
     const { session } = await openConnected();
     const devices = await session.getPreparedDevices();
