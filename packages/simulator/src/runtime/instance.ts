@@ -1,3 +1,4 @@
+import { captureTraceHints } from './trace-policy';
 import type { Disposable } from '@mica-js/core/lifecycle';
 import { type DeclarationIR, type DeviceIR, validateJitFunctions } from '@mica-js/device-model';
 import type { ExecutionHost, ResourceHandle } from '@mica-js/compiler';
@@ -57,6 +58,7 @@ import type {
   DeviceContext,
   JitCodeChange,
   JitCodeRegion,
+  JitTraceHints,
   JitDelay,
   JitOptions,
   JitPollingCheckpoint,
@@ -1895,6 +1897,13 @@ export class Instance {
         jit.pollReads = undefined;
       },
     };
+    Object.defineProperty(disposable, 'configureTraces', {
+      value: (hints: JitTraceHints) => {
+        if (!jit.active || this.board.phase !== 'initialize' || this.board.current !== this)
+          throw this.board.error('INVALID_CALL_STATE', 'Trace hints are initialization-only', this);
+        jit.traceHints = captureTraceHints(hints, this.declarations);
+      },
+    });
     Object.defineProperty(disposable, prepareJitAot, {
       value: (pcs: readonly number[]): void => {
         if (!jit.active || this.board.phase !== 'initialize' || this.board.current !== this)

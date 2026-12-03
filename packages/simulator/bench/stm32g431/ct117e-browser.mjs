@@ -1,4 +1,4 @@
-// node ct117e-browser.mjs /path/to/ct117e-m4/dist/model.js /path/to/parkingManagementSystem.hex [--gpio | --gpio-audit | --gpio-loop | --gpio-loop-audit | --adaptive-loop | --adaptive-loop-audit]
+// node ct117e-browser.mjs /path/to/ct117e-m4/dist/model.js /path/to/parkingManagementSystem.hex [--gpio | --gpio-audit | --gpio-loop | --gpio-loop-audit | --adaptive-loop | --adaptive-loop-audit] [board benchmark-profile.json]
 // Requires arm-none-eabi-objcopy and Playwright (or PLAYWRIGHT_MODULE pointing at the installation).
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -6,12 +6,14 @@ import { createHash } from 'node:crypto';
 import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { cpus, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
 import { findChromium, serveDirectory } from '../batch-execution-browser.mjs';
 
-const [model, firmware, mode, ...extra] = process.argv.slice(2);
+const [model, firmware, ...args] = process.argv.slice(2);
+const mode = args[0]?.startsWith('--') ? args.shift() : undefined;
+const [profile, ...extra] = args;
 if (
   extra.length ||
   ![
@@ -46,8 +48,8 @@ try {
             {
               name: 'ordinary-lcd-routes',
               load(id) {
-                if (id.endsWith('/simulator/src/runtime/pixel-loops.ts'))
-                  return 'export function pixelLoopsFor() { return undefined; }';
+                if (id.endsWith('/simulator/src/runtime/write-loops.ts'))
+                  return 'export function writeLoopsFor() { return undefined; }';
               },
             },
           ],
@@ -63,6 +65,8 @@ try {
       },
     });
   await copyFile(model, join(root, 'board.js'));
+  const profilePath = profile ?? resolve(dirname(model), '../.mica/benchmark-profile.json');
+  await copyFile(profilePath, join(root, 'profile.json'));
   execFileSync('arm-none-eabi-objcopy', [
     '-I',
     'ihex',

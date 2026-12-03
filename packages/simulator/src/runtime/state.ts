@@ -182,8 +182,8 @@ export interface DirectExecution {
   readonly session: DirectJitSession;
   readonly pollLoops: import('./poll-loops').PollLoops | undefined;
   /** Dormant until a translated flash instruction can actually write LCD chip select. */
-  readonly pixelLoopSelector: ReturnType<typeof import('./pixel-loops').pixelLoopsFor>;
-  pixelLoops: DirectExecution['pixelLoopSelector'];
+  readonly writeLoopSelector: ReturnType<typeof import('./write-loops').writeLoopsFor>;
+  writeLoops: DirectExecution['writeLoopSelector'];
   readonly frame: DirectJitFrame;
   /** Current session routes; rebuilt per access, so use it only for diagnostics. */
   readonly pcs: ReadonlySet<number>;
@@ -228,6 +228,7 @@ export interface JitMetadataState {
 }
 export interface Jit {
   readonly instance: Instance;
+  traceHints?: import('../types').JitTraceHints;
   readonly options: JitOptions;
   model: DeviceIR;
   readonly host: ExecutionHost;

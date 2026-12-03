@@ -1,5 +1,28 @@
 // Record a guarded path through translated IR. Each trace must check every
 // dependency and publication barrier before it commits any guest work.
+export const defaultTracePolicy = Object.freeze({
+  samplePs: 1_000_000_000,
+  reviewPs: 25_000_000_000,
+  retryPs: 250_000_000_000,
+  activeWrites: 4096,
+  activeWindows: 2,
+  hotVisits: 64,
+  maxPollingHeads: 4,
+  missLimit: 32,
+  reviewCalls: 4096,
+  refillPs: 5_000_000_000,
+  recordingBudget: 4,
+  maxRecordings: 48,
+  maxRetryVisits: 1021,
+  retireAfterRecordings: 16,
+  callsPerRound: 4,
+  minRoundsPerHit: 2,
+  maxPaths: 10,
+  maxBlocks: 32,
+  maxOperations: 10000,
+  maxCallDepth: 12,
+});
+
 export const decline = Symbol('unsupported direct trace');
 const operators = {
   add: '+',
@@ -32,34 +55,34 @@ function dirtyWords(slots) {
   return words;
 }
 
-export function recordPixelPath(jit, frame, start, loop) {
-  return recordPath(jit, frame, start, loop ? 'pixel-loop' : 'pixel');
+export function recordWritePath(jit, frame, start, loop, policy = defaultTracePolicy) {
+  return recordPath(jit, frame, start, loop ? 'write-loop' : 'write', policy);
 }
 
 // Prove one stationary round. Only the service clock may change between rounds.
-export function recordPollingPath(jit, frame, start) {
-  return recordPath(jit, frame, start, 'poll');
+export function recordPollingPath(jit, frame, start, policy = defaultTracePolicy) {
+  const elapsed = jit.traceHints?.timing?.elapsed ?? jit.options.directTiming?.service?.elapsed;
+  return recordPath(jit, frame, start, 'poll', policy, jit.directLayout.states.get(elapsed));
 }
 
-function recordPath(jit, frame, start, mode) {
+function recordPath(jit, frame, start, mode, policy, pendingSlot) {
+  // A model with a callable admission predicate needs ordinary dispatch to re-evaluate it.
+  if (jit.options.directTiming?.blocked) throw decline;
   const polling = mode === 'poll';
-  const loop = mode !== 'pixel';
+  const loop = mode !== 'write';
   const layout = jit.directLayout,
     state = new Map(),
     writes = new Map();
-  let gramStore, gramInputs;
+  const stores = [];
+  let writesDestination = false;
   const guards = new Set(),
     expressions = new Map(),
     prefix = [];
-  const clockSlot = layout.states.get('cpuCyclePs');
-  const pcSlot = layout.states.get(polling ? jit.options.pc : 'pc'),
-    gram = layout.memories.get('gram');
-  const pendingSlot = polling
-    ? layout.states.get(jit.options.directTiming?.service?.elapsed ?? 'pendingPs')
-    : undefined;
+  const hints = jit.traceHints;
+  const clockSlot = layout.states.get(hints?.timing?.cycle);
+  const pcSlot = layout.states.get(jit.options.pc);
+  const destination = layout.memories.get(hints?.writes?.destination);
   const storedBanks = new Set();
-  const sram = layout.memories.get('sram');
-  const savedWords = new Map();
   let readsMemory = false;
   let elapsed = 0,
     work = 0;
@@ -111,35 +134,69 @@ function recordPath(jit, frame, start, mode) {
     writes.set(slot, value);
   }
 
-  // The path specializes stack addresses, not register values. An ordinary SRAM
-  // read after a PUSH must either see the saved bytes or stay disjoint on replay.
-  function forwardedLoad(offset, width) {
-    for (const [at, word] of savedWords) {
-      if (offset.value + width <= at) {
-        if (!offset.constant) guard(`${offset.src} + ${width} <= ${at}`, offset);
-      } else if (offset.value >= at + 4) {
-        if (!offset.constant) guard(`${offset.src} >= ${at + 4}`, offset);
-      } else {
-        if (offset.value < at || offset.value + width > at + 4) throw decline;
-        if (!offset.constant) guard(`${offset.src} === ${offset.value}`, offset);
-        if (width === 4) return word;
-        const shift = 8 * (offset.value - at);
-        const mask = width === 1 ? 0xff : 0xffff;
-        return expr(`((${word.src} >>> ${shift}) & ${mask})`, (word.value >>> shift) & mask, [
-          word,
-        ]);
+  // Replay memory stays untouched until the round commits. Reconstruct a dependent
+  // load from the latest store to each byte, guarding the sampled alias relationships.
+  function load(bank, offset, width) {
+    const method = 'getUint' + width * 8;
+    const view = frame.memoryViews[bank];
+    const raw = () =>
+      expr(
+        `V[${bank}].${method}(${offset.src}, true)`,
+        view[method](offset.value, true),
+        [offset],
+        undefined,
+        bank,
+      );
+    if (!storedBanks.has(bank) || polling) return raw();
+    const bytes = Array(width);
+    let covered = 0;
+    for (let i = stores.length - 1; i >= 0; i--) {
+      if (++work > policy.maxOperations) throw decline;
+      const store = stores[i];
+      if (store.bank !== bank) continue;
+      const address = store.offset;
+      const delta = offset.value - address.value;
+      if (offset !== address && !(offset.constant && address.constant)) {
+        const relation =
+          delta >= store.width
+            ? `>= ${store.width}`
+            : delta <= -width
+              ? `<= ${-width}`
+              : `=== ${delta}`;
+        guard(`(${offset.src} - ${address.src}) ${relation}`, offset, address);
       }
+      if (delta === 0 && width === store.width && !covered) return store.word;
+      for (let j = 0; j < width; j++) {
+        const k = delta + j;
+        if (!bytes[j] && k >= 0 && k < store.width) {
+          bytes[j] = { word: store.word, index: k };
+          covered++;
+        }
+      }
+      if (covered === width) break;
     }
+    if (!covered) return raw();
+    let sample = 0;
+    const parts = [],
+      inputs = [];
+    for (let j = 0; j < width; j++) {
+      const part = bytes[j] ?? { word: raw(), index: j };
+      const { word, index } = part;
+      sample |= ((word.value >>> (8 * index)) & 255) << (8 * j);
+      parts.push(`(((${word.src} >>> ${8 * index}) & 255) << ${8 * j})`);
+      inputs.push(word);
+    }
+    return expr(`((${parts.join(' | ')}) >>> 0)`, sample >>> 0, inputs);
   }
   // Each IR value carries its value on this sample and the expression for replay.
   // Shadow writes forward to later blocks and calls. Only the final commit touches F.
   function traceBody(body, args = [], depth = 0) {
-    if (depth > 12) throw decline;
+    if (depth > policy.maxCallDepth) throw decline;
     const values = [],
       locals = [];
     function visit(region) {
       for (const op of region.operations) {
-        if (++work > 10000) throw decline;
+        if (++work > policy.maxOperations) throw decline;
         const v = values[op.value];
         let result;
         switch (op.kind) {
@@ -298,50 +355,22 @@ function recordPath(jit, frame, start, mode) {
                 v,
               );
               storedBanks.add(bank);
-            } else if (op.kind === 'store32le' && bank === sram) {
-              const at = offset.value;
-              if (
-                jit.instance.isCodeMemory(op.memory.name) ||
-                at % 4 !== 0 ||
-                (!savedWords.has(at) && savedWords.size >= 8) ||
-                !Number.isSafeInteger(v.value)
-              )
-                throw decline;
-              if (!offset.constant) guard(`${offset.src} === ${at}`, offset);
-              if (!v.constant) guard(`Number.isSafeInteger(${v.src})`, v);
-              const word = v.constant
-                ? literal(v.value >>> 0)
-                : expr(`(${v.src} >>> 0)`, v.value >>> 0, [v]);
-              savedWords.set(at, word);
-              storedBanks.add(bank);
             } else if (store) {
-              if (op.kind !== 'store16le') throw decline;
-              if (
-                gramStore !== undefined ||
-                bank !== gram ||
-                jit.instance.isCodeMemory(op.memory.name) ||
-                !Number.isSafeInteger(v.value)
-              )
+              if (jit.instance.isCodeMemory(op.memory.name) || !Number.isSafeInteger(v.value))
                 throw decline;
               if (!v.constant) guard(`Number.isSafeInteger(${v.src})`, v);
-              gramInputs = [offset, v];
-              gramStore = `V[${gram}].setUint16(${offset.src}, ${v.src}, true);`;
+              const bits = width * 8;
+              const mask = 2 ** bits - 1;
+              const normalized = width === 4 ? v.value >>> 0 : v.value & mask;
+              const word = v.constant
+                ? literal(normalized)
+                : expr(width === 4 ? `(${v.src} >>> 0)` : `(${v.src} & ${mask})`, normalized, [v]);
+              stores.push({ bank, offset, width, word, value: v });
               storedBanks.add(bank);
+              if (bank === destination) writesDestination = true;
             } else {
               readsMemory = true;
-              if (bank === gram && gramStore !== undefined) throw decline;
-              if (bank === sram && savedWords.size) {
-                result = forwardedLoad(offset, width);
-                if (result) break;
-              }
-              const method = 'getUint' + width * 8;
-              result = expr(
-                `V[${bank}].${method}(${offset.src}, true)`,
-                view[method](offset.value, true),
-                [offset],
-                undefined,
-                bank,
-              );
+              result = load(bank, offset, width);
             }
             break;
           }
@@ -368,11 +397,9 @@ function recordPath(jit, frame, start, mode) {
   }
 
   let pc = start;
-  // The LCD may enter the same GPIO service for several edges of one pixel.
-  // Close the round at its original head; bound all other visits, including
-  // zero-time services that never return to the caller.
+  // A round may invoke one service repeatedly before returning to its original head.
   const seen = polling ? new Set() : undefined;
-  for (let count = 0; count < (polling ? 18 : 32) && (!count || pc !== start); count++) {
+  for (let count = 0; count < policy.maxBlocks && (!count || pc !== start); count++) {
     if (seen?.has(pc)) break;
     const entry = jit.cache.get(pc);
     if (
@@ -396,16 +423,14 @@ function recordPath(jit, frame, start, mode) {
     const next = state.get(pcSlot);
     pc = next.value;
     if (!Number.isFinite(pc)) throw decline;
-    if (!loop && !next.constant && gramStore !== undefined)
-      guard(`Number.isFinite(${next.src})`, next);
-    // A single pixel ends at the latch. A repeating path follows the caller
-    // back to its head.
-    if (!loop && gramStore !== undefined) break;
+    if (!loop && !next.constant && writesDestination) guard(`Number.isFinite(${next.src})`, next);
+    // Single-pass replay finishes at the first instruction that writes the destination.
+    if (!loop && writesDestination) break;
     if (!next.constant) guard(`${next.src} === ${pc}`, next);
   }
   if (
     (loop && pc !== start) ||
-    (polling ? !readsMemory : gramStore === undefined) ||
+    (polling ? !readsMemory : !writesDestination) ||
     elapsed <= 0 ||
     !Number.isSafeInteger(elapsed)
   )
@@ -422,17 +447,74 @@ function recordPath(jit, frame, start, mode) {
       dirty.push(`F.${dirtyBank}[${word}] |= ${bits};`);
     }
   }
-  if (polling) return emitPollingPath(elapsed, pendingSlot, writes, prefix, barrier, dirty);
-  const commit = [gramStore, ...dirty];
-  for (const [at, word] of savedWords)
-    commit.push(`V[${sram}].setUint32(${at}, ${word.src}, true);`);
+  const timing = hints?.timing;
+  const service = jit.options.directTiming?.service;
+  const slotValue = (name) => `S[${layout.states.get(name)}]`;
+  const timingGuards = [];
+  const iterationGuards = [];
+  for (const horizon of [timing, service]) {
+    if (!horizon) continue;
+    const deadline = slotValue(horizon.deadline),
+      pending = slotValue(horizon.elapsed);
+    const active = horizon.active ? slotValue(horizon.active) : `${deadline} !== 0`;
+    const valid = [pending, deadline]
+      .map((value) => `Number.isSafeInteger(${value}) && ${value} >= 0`)
+      .join(' && ');
+    timingGuards.push(`if (!(${valid})) return 0;`);
+    if (horizon.blocked) {
+      const ready = `!${slotValue(horizon.blocked)}`;
+      timingGuards.push(`if (!(${ready})) return 0;`);
+      iterationGuards.push(ready);
+    }
+    timingGuards.push(`if (${active}) end = Math.min(end, F.time + (${deadline} - ${pending}));`);
+    iterationGuards.push(`(!(${active}) || ${pending} + ${elapsed} < ${deadline})`);
+  }
+  if (polling) {
+    // Older models may omit timing declarations. A sampled delta only nominates a
+    // candidate. Re-record with affine-clock validation before permitting a fold.
+    if (pendingSlot === undefined) {
+      for (const [slot, value] of writes) {
+        if (
+          typeof value.value === 'number' &&
+          typeof frame.states[slot] === 'number' &&
+          value.value - frame.states[slot] === elapsed
+        )
+          return recordPath(jit, frame, start, mode, policy, slot);
+      }
+    }
+    return emitPollingPath(
+      elapsed,
+      pendingSlot,
+      writes,
+      prefix,
+      [...barrier, ...timingGuards],
+      dirty,
+    );
+  }
+  // A later write to exactly the same bytes supersedes the earlier one. Record-time
+  // forwarding has already preserved all intermediate reads and their guards.
+  const lastStores = new Map();
+  for (const store of stores) {
+    const key = store.bank + '/' + store.offset.src + '/' + store.width;
+    lastStores.delete(key);
+    lastStores.set(key, store);
+  }
+  const publishedStores = [...lastStores.values()];
+  const commit = publishedStores.map(
+    ({ bank, width, offset, value }) =>
+      `V[${bank}].setUint${width * 8}(${offset.src}, ${value.src}, true);`,
+  );
+  commit.push(...dirty);
   for (const [slot, v] of writes) commit.push(`S[${slot}] = ${v.src};`);
   const fixed = [],
     varying = [];
   if (loop) {
     // Keep every guard, including bounds checks on otherwise unused loads.
     // Only values independent of this iteration's state and memory writes can move.
-    const needed = new Set([...writes.values(), ...gramInputs, ...savedWords.values()]);
+    const needed = new Set([
+      ...writes.values(),
+      ...publishedStores.flatMap(({ offset, value }) => [offset, value]),
+    ]);
     const live = [];
     for (let i = prefix.length - 1; i >= 0; i--) {
       const op = prefix[i];
@@ -453,18 +535,16 @@ function recordPath(jit, frame, start, mode) {
   const iteration = `${varying.join('\n')}
     ${commit.join('\n')}
     F.time += ${elapsed};`;
+  const admitted = [`F.time + ${elapsed} < end`, ...iterationGuards].join(' && ');
   const code = loop
     ? `let rounds=0;
-    if (S[${layout.states.get('tickActive')}])
-      end = Math.min(end, F.time + (S[${layout.states.get('tickPs')}] - S[${layout.states.get('pendingPs')}]));
     ${fixed.join('\n')}
-    while (F.time + ${elapsed} < end && !S[${layout.states.get('serviceMask')}] &&
-      (!S[${layout.states.get('tickActive')}] || S[${layout.states.get('pendingPs')}] + ${elapsed} < S[${layout.states.get('tickPs')}])) {
+    while (${admitted}) {
       ${iteration}
       rounds++;
     }
     return rounds;`
-    : `if (F.time + ${elapsed} >= end) return 0;
+    : `if (!(${admitted})) return 0;
     ${iteration}
     return 1;`;
   return new Function(
@@ -473,6 +553,7 @@ function recordPath(jit, frame, start, mode) {
     `"use strict";
     const S=F.states, V=F.memoryViews;
     ${barrier.join('\n')}
+    ${timingGuards.join('\n')}
     ${code}`,
   );
 }
@@ -493,10 +574,10 @@ function emitPollingPath(elapsed, pendingSlot, writes, prefix, barrier, dirty) {
     'end',
     `"use strict";
       const S = F.states, V = F.memoryViews, period = ${elapsed};
+      ${barrier.join('\n')}
       const windowPs = end - F.time;
       if (!Number.isSafeInteger(F.time) || !Number.isSafeInteger(end) || windowPs <= period) return 0;
       let rounds = Math.floor((windowPs - 1) / period);
-      ${barrier.join('\n')}
       ${checks.join('\n')}
       if (rounds < 2) return 0;
       const duration = rounds * period;
@@ -507,11 +588,14 @@ function emitPollingPath(elapsed, pendingSlot, writes, prefix, barrier, dirty) {
   );
 }
 
-export function writesChipSelect(body) {
+export function writesState(body, name) {
   for (const op of body.operations) {
-    if (op.kind === 'write' && op.name === 'fusedWire18') return true;
-    if (op.kind === 'if' && (writesChipSelect(op.yes) || (op.no && writesChipSelect(op.no))))
+    if (op.kind === 'write' && op.resource === 'state' && op.name === name) return true;
+    if (op.kind === 'if' && (writesState(op.yes, name) || (op.no && writesState(op.no, name))))
       return true;
+    if (op.kind === 'select' && (writesState(op.yes.body, name) || writesState(op.no.body, name)))
+      return true;
+    if ((op.kind === 'and' || op.kind === 'or') && writesState(op.right.body, name)) return true;
   }
   return false;
 }

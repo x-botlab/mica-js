@@ -335,7 +335,26 @@ export const registerJitTemplates = Symbol.for('mica-js.simulator/register-jit-t
 
 export const prepareJitAot = Symbol.for('mica-js.simulator/prepare-jit-aot');
 
+/** Optional model declarations used to discover loops in the translated IR. */
+export interface JitTraceHints {
+  readonly timing?: {
+    readonly elapsed: string;
+    readonly deadline: string;
+    readonly active?: string;
+    readonly blocked?: string;
+    readonly cycle?: string;
+  };
+  readonly writes?: {
+    readonly entryState: string;
+    readonly activity: string;
+    readonly destination: string;
+    readonly when?: { readonly state: string; readonly equals: number | boolean };
+  };
+}
+
 export interface JitRegistration extends Disposable {
+  /** Initialization-only. Older hosts simply omit this optional optimization. */
+  readonly configureTraces?: (hints: JitTraceHints) => void;
   /** Install one optional template decoder during device initialization. */
   readonly [registerJitTemplates]?: (decode: JitTemplateDecoder) => void;
   /**
@@ -419,7 +438,32 @@ export interface BoardDescription {
   readonly instances: readonly InstanceDescription[];
   readonly nets: readonly NetDescription[];
 }
+/** Guest-time sampling periods (ps) and work limits for speculative trace recording. */
+export interface DirectTracePolicy {
+  readonly samplePs?: number;
+  readonly reviewPs?: number;
+  readonly retryPs?: number;
+  readonly activeWrites?: number;
+  readonly activeWindows?: number;
+  readonly hotVisits?: number;
+  readonly maxPollingHeads?: number;
+  readonly missLimit?: number;
+  readonly reviewCalls?: number;
+  readonly refillPs?: number;
+  readonly recordingBudget?: number;
+  readonly maxRecordings?: number;
+  readonly maxRetryVisits?: number;
+  readonly retireAfterRecordings?: number;
+  readonly callsPerRound?: number;
+  readonly minRoundsPerHit?: number;
+  readonly maxPaths?: number;
+  readonly maxBlocks?: number;
+  readonly maxOperations?: number;
+  readonly maxCallDepth?: number;
+}
+
 export interface BoardOptions {
+  readonly directTracePolicy?: DirectTracePolicy;
   /** uint32，省略为 0；实例派生算法见 execution/random。 */
   readonly seed?: number;
   readonly execution?: 'throughput' | 'precise';

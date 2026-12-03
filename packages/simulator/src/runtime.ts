@@ -1,3 +1,4 @@
+import { captureTracePolicy } from './runtime/trace-policy';
 import { Emitter, type Event, type Disposable } from '@mica-js/core/lifecycle';
 import { BuildError, validateDeviceIR, type DeviceIR } from '@mica-js/device-model';
 import { RESUMABLE_RECEIVE, RESUMABLE_TICKS, type ResumableProgram } from '@mica-js/compiler';
@@ -242,6 +243,7 @@ class BoardRuntime implements Board {
   /** Effective process/JIT batch admission; false in precise mode even if requested. */
   readonly batchExecution: boolean;
   /** CPU execution quantum in integer picoseconds, also used as a JIT batch ceiling. */
+  readonly directTracePolicy: ReturnType<typeof captureTracePolicy>;
   readonly cpuQuantum: number;
   executionEnd = 0;
   readonly onDidError: Event<RuntimeDiagnostic> = (listener, thisArgs, disposables) =>
@@ -272,7 +274,13 @@ class BoardRuntime implements Board {
   constructor(entries: readonly Entry[], description: BoardDescription, options: BoardOptions) {
     try {
       dataObject(description, ['instances', 'nets']);
-      dataObject(options, ['seed', 'execution', 'cpuQuantum', 'batchExecution']);
+      dataObject(options, [
+        'seed',
+        'execution',
+        'cpuQuantum',
+        'batchExecution',
+        'directTracePolicy',
+      ]);
       this.checkpointDiagnostics = checkpointDiagnosticsEnabled();
       this.boundaryStats = this.checkpointDiagnostics ? createBoundaryStats() : undefined;
       const execution = Object.hasOwn(options, 'execution') ? options.execution : 'throughput';
@@ -295,6 +303,9 @@ class BoardRuntime implements Board {
       if (cpuQuantum < 1 || cpuQuantum > 10_000_000)
         throw new RangeError('cpuQuantum outside [1, 10000000]');
       this.cpuQuantum = cpuQuantum;
+      this.directTracePolicy = captureTracePolicy(
+        Object.hasOwn(options, 'directTracePolicy') ? options.directTracePolicy : undefined,
+      );
       if (!Array.isArray(description.instances) || !Array.isArray(description.nets))
         throw new TypeError('instances and nets are required arrays');
       const seed = Object.hasOwn(options, 'seed') ? integer(options.seed, 'seed') : 0;

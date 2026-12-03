@@ -31,7 +31,7 @@ function arithmetic(left, right, subtract, destination) {
     ${nz} ${destination ? destination + ' = value;' : ''}`;
 }
 
-function memoryOp(i) {
+function memoryOp(i, flashBase, ramBase) {
   const read = i.kind === 'ld';
   const address = i.literal
     ? String(((i.pc + 4) & ~3) + i.imm)
@@ -43,15 +43,15 @@ function memoryOp(i) {
     `address >= ${base} && address - ${base} <= ${bank}.byteLength - ${width}`;
   if (read)
     return `address = ${address};
-    if (${valid(SRAM_BASE, 'ram')}) value = ram.${method}(${offset(SRAM_BASE)}, true);
-    else if (${valid(FLASH_BASE, 'flash')}) value = flash.${method}(${offset(FLASH_BASE)}, true);
+    if (${valid(ramBase, 'ram')}) value = ram.${method}(${offset(ramBase)}, true);
+    else if (${valid(flashBase, 'flash')}) value = flash.${method}(${offset(flashBase)}, true);
     else { EXIT_INSTRUCTION }
     r${i.rt} = value >>> 0;`;
-  return `address = ${address}; if (!(${valid(SRAM_BASE, 'ram')})) { EXIT_INSTRUCTION }
-    ram.${method}(${offset(SRAM_BASE)}, r${i.rt}, true); ramWritten = true;`;
+  return `address = ${address}; if (!(${valid(ramBase, 'ram')})) { EXIT_INSTRUCTION }
+    ram.${method}(${offset(ramBase)}, r${i.rt}, true); ramWritten = true;`;
 }
 
-export function lowerThumb(i) {
+export function lowerThumb(i, flashBase = FLASH_BASE, ramBase = SRAM_BASE) {
   if (i.itstate) return;
   const rd = 'r' + i.rd,
     rm = 'r' + i.rm;
@@ -85,7 +85,7 @@ export function lowerThumb(i) {
     }
     case 'ld':
     case 'st':
-      return memoryOp(i);
+      return memoryOp(i, flashBase, ramBase);
     case 'push':
     case 'pop': {
       if (i.registers.includes(15)) return;
@@ -97,8 +97,8 @@ export function lowerThumb(i) {
           : `r${reg} = ram.getUint32(address + ${k * 4}, true);`,
       );
       return `address = (r13 - ${push ? size : 0}) >>> 0;
-        if (address < ${SRAM_BASE} || address - ${SRAM_BASE} > ram.byteLength - ${size}) { EXIT_INSTRUCTION }
-        address -= ${SRAM_BASE}; ${accesses.join('\n')}
+        if (address < ${ramBase} || address - ${ramBase} > ram.byteLength - ${size}) { EXIT_INSTRUCTION }
+        address -= ${ramBase}; ${accesses.join('\n')}
         r13 = (r13 ${push ? '-' : '+'} ${size}) >>> 0; ${push ? 'ramWritten = true;' : ''}`;
     }
     case 'b':

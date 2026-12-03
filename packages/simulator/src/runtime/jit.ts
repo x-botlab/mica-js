@@ -30,7 +30,7 @@ import {
   type PreparedBatch,
 } from './batch';
 import { PollLoops } from './poll-loops';
-import { pixelLoopsFor } from './pixel-loops';
+import { writeLoopsFor } from './write-loops';
 import { acceptSync } from './errors';
 import { body, MAX_TIME, time } from './execution';
 import type { Instance, InstanceBoard } from './instance';
@@ -1506,6 +1506,7 @@ export interface JitRuntimeHost extends Pick<
   /** Effective batch admission; already false in precise mode. */
   readonly batchExecution: boolean;
   /** Per-entry CPU budget for one JIT dispatch, in integer picoseconds. */
+  readonly directTracePolicy: import('./trace-policy').TracePolicy;
   readonly cpuQuantum: number;
   readonly jits: readonly Jit[];
   readonly waitingJits: Set<Jit>;
@@ -1880,8 +1881,8 @@ function addDirectInstructions(jit: Jit, instructions: readonly JitInstruction[]
   direct.session.updateDelays(directDelayLoops(jit, jit.directLayout!));
   if (admitted.length) {
     direct.session.add(admitted.map((instruction) => directInstruction(jit, instruction)));
-    if (!direct.pixelLoops && direct.pixelLoopSelector?.hasHead(admitted))
-      direct.pixelLoops = direct.pixelLoopSelector;
+    if (!direct.writeLoops && direct.writeLoopSelector?.hasHead(admitted))
+      direct.writeLoops = direct.writeLoopSelector;
     for (const instruction of admitted)
       jit.directMemories.add(instruction.codeRegion?.memory ?? jit.options.code);
     growDirectLocals(direct);
@@ -1963,14 +1964,14 @@ function ensureDirectSession(board: JitRuntimeHost, jit: Jit): DirectExecution |
   syncDirectBarriers(jit);
 
   const frame = createDirectFrame(board, jit, layout, session, barrier);
-  const pixelLoopSelector = pixelLoopsFor(board, jit, layout);
+  const writeLoopSelector = writeLoopsFor(board, jit, layout);
   const execution: DirectExecution = {
     session,
     pollLoops: jit.options.beforeInstruction
       ? undefined
       : new PollLoops(board, jit, layout.states.get(jit.options.pc)!),
-    pixelLoopSelector,
-    pixelLoops: pixelLoopSelector?.hasHead(admitted) ? pixelLoopSelector : undefined,
+    writeLoopSelector,
+    writeLoops: writeLoopSelector?.hasHead(admitted) ? writeLoopSelector : undefined,
     frame,
     get pcs(): ReadonlySet<number> {
       return new Set(session.pcs);
@@ -2154,8 +2155,8 @@ function runDirect(
   frame.batchFallbackPc = batchFallbackPc;
   if (direct.pollLoops && board.time >= direct.pollLoops.nextSample)
     direct.pollLoops.sample(direct.session, frame);
-  if (direct.pixelLoops && board.time >= direct.pixelLoops.nextReview)
-    direct.pixelLoops.review(direct.session, frame);
+  if (direct.writeLoops && board.time >= direct.writeLoops.nextReview)
+    direct.writeLoops.review(direct.session, frame);
   const layout = jit.directLayout!;
   for (;;) {
     if (pending) frame.stopAfterInstruction = true;

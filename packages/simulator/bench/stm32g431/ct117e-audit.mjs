@@ -2,24 +2,27 @@
 // mechanism subscribes to the same resources a device observing the board would.
 import { createDeviceBuilder, types } from '../../dist/model.js';
 
-export function withTimingProbes(model, wires) {
+export function withTimingProbes(model, wires, { wires: { wr, pc5 }, exception }) {
   const b = createDeviceBuilder({ name: 'ParkingTimingProbes' });
-  for (const name of ['fusedWire16', 'fusedWire5'])
-    b.state({ name, type: types.number, initial: 0 });
-  b.memory({ name: 'sys', length: 0x1000 });
+  const imported = [wr, pc5, exception.memory];
+  for (const name of imported)
+    if (!model.declarations.some((d) => d.name === name))
+      throw Error('Probe resource missing from model: ' + name);
+  for (const name of [wr, pc5]) b.state({ name, type: types.number, initial: 0 });
+  // The builder needs a symbolic memory reference. The final model retains its own allocation.
+  b.memory({ name: exception.memory, length: 1 });
   b.channel({ name: 'auditEvents', direction: 'output', type: types.number, capacity: 16384 });
-  // The G431 model uses SCB_STATE + 0xb4 for depth and +0xb8 for the exception stack.
   // Index depth - 1 is the same slot the firmware reads through ICSR.VECTACTIVE.
   function activeException(body) {
-    const depth = body.load32le('sys', body.constant(types.number, 0x1b4));
+    const depth = body.load32le(exception.memory, body.constant(types.number, exception.depth));
     return body.select(
       types.number,
       body.greaterThan(depth, body.constant(types.number, 0)),
       (yes) =>
         yes.load32le(
-          'sys',
+          exception.memory,
           yes.add(
-            yes.constant(types.number, 0x1b8),
+            yes.constant(types.number, exception.stack),
             yes.multiply(
               yes.subtract(depth, yes.constant(types.number, 1)),
               yes.constant(types.number, 4),
@@ -33,7 +36,7 @@ export function withTimingProbes(model, wires) {
     body.returnValue(activeException(body)),
   );
   const probes = [['auditVector', 2]];
-  if (wires) probes.push(['fusedWire16', 0], ['fusedWire5', 1]);
+  if (wires) probes.push([wr, 0], [pc5, 1]);
   for (const [name, id] of probes) {
     b.reaction(
       {
@@ -52,8 +55,6 @@ export function withTimingProbes(model, wires) {
       },
     );
   }
-  const declarations = b
-    .finish()
-    .declarations.filter((d) => !['sys', 'fusedWire16', 'fusedWire5'].includes(d.name));
+  const declarations = b.finish().declarations.filter((d) => !imported.includes(d.name));
   return { ...model, declarations: [...model.declarations, ...declarations] };
 }

@@ -31,6 +31,7 @@ export type {
   InstructionHook,
   JitOptions,
   JitRegistration,
+  JitTraceHints,
   JitTemplate,
   JitTemplateDecoder,
   JitTemplateHost,

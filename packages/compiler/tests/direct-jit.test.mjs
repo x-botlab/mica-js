@@ -3702,6 +3702,65 @@ test('resident state is current at publication and survives a fault after resump
   }
 });
 
+test('a resident loop publishes hot state spanning multiple dirty words', () => {
+  const names = Array.from({ length: 40 }, (_, i) => 'value' + i);
+  const states = new Map(['pc', ...names].map((name, slot) => [name, slot]));
+  const session = compileDirectJit.createSession(
+    { ...binding, states, host: true, split: true },
+    compileDirectJit.createCache(),
+  );
+  try {
+    const blocks = [0, 1].map((pc) => {
+      const body = builder();
+      for (const name of names)
+        body.write(name, body.binary('add', body.read(name), body.constant(1)));
+      body.delay(1);
+      return body.instruction(pc, 1 - pc);
+    });
+    const sources = captureFactories(() => session.add(blocks));
+    assert(sources.some((source) => source.includes('localDirty1')));
+    const f = frame(session, Array(states.size).fill(0));
+    assert.equal(session.run(f, 4), 'deadline');
+    assert.deepEqual(
+      f.states.slice(1),
+      names.map(() => 4),
+    );
+    assert.equal(f.stateDirty[0] >>> 0, 0xffffffff);
+    assert.equal(f.stateDirty[1], (1 << (states.size - 32)) - 1);
+  } finally {
+    session.dispose();
+  }
+});
+
+test('resident state reproduces host-like text and private operand delimiters verbatim', () => {
+  const a = builder(),
+    b = builder();
+  const message = 'S[0] = 9; F.host.send(F.time) \x010\x02 SD[0] |= 4; v0';
+  a.write('x', a.binary('add', a.read('x'), a.constant(1)));
+  a.delay(1);
+  b.write('x', b.binary('add', b.read('x'), b.constant(1)));
+  b.operations.push({
+    kind: 'assert',
+    condition: b.read('flag', 'bool'),
+    message: messageRegion(b, message),
+  });
+  b.delay(1);
+  const session = compileDirectJit.createSession(
+    { ...binding, host: true, split: true },
+    compileDirectJit.createCache(),
+  );
+  try {
+    session.add([a.instruction(0, 1), b.instruction(1, 0)]);
+    const f = frame(session, [0, 1, 0, false, 0, 0]);
+    f.host = hostRecorder(() => f.time);
+    assert.throws(() => session.run(f, 4), { message });
+    assert.equal(f.time, 1);
+    assert.equal(f.states[1], 3);
+  } finally {
+    session.dispose();
+  }
+});
+
 test('binding fingerprints include dynamic and entry barrier sets', () => {
   const b = builder();
   b.write('x', b.constant(5));
