@@ -331,12 +331,13 @@ test('derived sources rebind dependencies across alternating branches', () => {
     assert.deepEqual(messages, Array.from({ length: 8 }, () => [1, 2, 3]).flat());
 
     // The observed sources run through generated readers: one chain serves both
-    // `active` receivers, and its static dependency set covers every branch.
+    // `active` receivers, and only the selected branch stays active.
     const compiled = board[Symbol.for('mica-js.simulator/observations')]();
     const active = compiled.plans.find((entry) => entry.path[0] === 'active');
     const either = compiled.plans.find((entry) => entry.path[0] === 'either');
     assert.equal(active?.receivers, 2, 'both reactions share one generated chain');
-    assert.equal(active?.slots, 3, 'both branches stay subscribed');
+    assert.equal(active?.slots, 3, 'the reader supports both branches');
+    assert.equal(active.activeSlots, 2, 'only the selector and the selected pin stay subscribed');
     assert.match(active.source, /\.sample/, 'samples are read through bound pins');
     assert.doesNotMatch(active.source, /host\.read\(/, 'no generic name-based reads');
     assert.equal(either?.receivers, 1);

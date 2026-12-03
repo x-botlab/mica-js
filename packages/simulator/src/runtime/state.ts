@@ -57,7 +57,7 @@ export interface DerivedEntry {
 }
 /**
  * All receivers of one compiled observation source. The chain is the queue entry and
- * the static-dependency subscriber, so a publication round evaluates one generated
+ * the active resource subscriber, so a publication round evaluates one generated
  * reader instead of one generic source walk per receiver.
  */
 export interface ObservationChain {
@@ -180,6 +180,10 @@ export interface JitPollingReservation {
 export interface DirectExecution {
   /** Fixed dispatcher plus incrementally installed instruction routes. */
   readonly session: DirectJitSession;
+  readonly pollLoops: import('./poll-loops').PollLoops | undefined;
+  /** Dormant until a translated flash instruction can actually write LCD chip select. */
+  readonly pixelLoopSelector: ReturnType<typeof import('./pixel-loops').pixelLoopsFor>;
+  pixelLoops: DirectExecution['pixelLoopSelector'];
   readonly frame: DirectJitFrame;
   /** Current session routes; rebuilt per access, so use it only for diagnostics. */
   readonly pcs: ReadonlySet<number>;
@@ -215,6 +219,9 @@ export interface JitMetadataRegion {
 }
 export interface JitMetadataState {
   readonly regions: Map<JitCodeRegion, JitMetadataRegion>;
+  readonly primaryRegions: readonly JitCodeRegion[];
+  /** Last generation validated together for every primary alias. */
+  primaryVersion: number;
   /** Aggregated declarations from all refreshed regions. Rebuilt atomically. */
   readonly polling: Map<number, JitPollingBinding>;
   readonly delays: Map<number, JitDelay>;

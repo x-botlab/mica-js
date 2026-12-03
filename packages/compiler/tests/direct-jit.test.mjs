@@ -3649,6 +3649,59 @@ test('observer writes publish dynamically while entry-blocked slots stay compile
   );
 });
 
+test('resident state is current at publication and survives a fault after resumption', () => {
+  const first = builder();
+  const second = builder();
+  for (const body of [first, second]) {
+    for (let index = 0; index < 3; index++)
+      body.write('x', body.binary('add', body.read('x'), body.constant(1)));
+  }
+  first.delay(2);
+  second.write('marker', second.value({ kind: 'now' }));
+  second.operations.push({
+    kind: 'store8',
+    memory: ram,
+    offset: second.constant(3),
+    value: second.constant(0),
+  });
+  second.delay(1);
+  const session = compileDirectJit.createSession(
+    { ...binding, host: true, split: true },
+    compileDirectJit.createCache(),
+  );
+  const sources = captureFactories(() =>
+    session.add([first.instruction(0, 1), second.instruction(1, 0)]),
+  );
+  assert(
+    sources.some((source) => /localDirty = 0, checkpointResult, shardTime = F\.time/.test(source)),
+  );
+  const f = frame(session);
+  const blocked = (f.blockedStates = [1 << 1]);
+  f.publishCheckpoint = () => {
+    assert.equal(f.states[1], 4);
+    assert.equal(f.stateDirty[0] & (1 << 1), 1 << 1);
+    f.stateDirty.fill(0);
+    f.states[1] = 100;
+    f.publishPending = false;
+    blocked[0] = 0;
+    return true;
+  };
+  f.finishCheckpoint = () => {
+    f.stopAfterInstruction = false;
+    return true;
+  };
+  try {
+    assert.throws(() => session.run(f, 5), /out of bounds/);
+    assert.equal(f.time, 2);
+    assert.equal(f.states[1], 103);
+    assert.equal(f.states[5], 2);
+    assert.equal(f.stateDirty[0] & (1 << 1), 1 << 1);
+    assert.equal(f.resume, 0);
+  } finally {
+    session.dispose();
+  }
+});
+
 test('binding fingerprints include dynamic and entry barrier sets', () => {
   const b = builder();
   b.write('x', b.constant(5));
@@ -5931,4 +5984,78 @@ test('artifact instruction LRU still evicts beyond the firmware-sized cap', () =
   const newest = compileDirectJit.createSession(settings, compileDirectJit.createCache(), artifact);
   newest.add([firmwareInstruction(count - 1, count, 0)]);
   assert.equal(newest.stats().artifactInstructionHits, 1, 'the newest template remains resident');
+});
+
+test('a host trace delegates misses and detaches before replacing a traced member', () => {
+  const session = compileDirectJit.createSession(binding, compileDirectJit.createCache());
+  session.add([directBlock(0, 2, 1), directBlock(2, 4, 2)]);
+  let attempts = 0;
+  const lease = session.installTrace(0, () => {
+    attempts++;
+    return undefined;
+  });
+  assert.ok(lease.active);
+  assert.equal(
+    session.installTrace(0, () => 2),
+    undefined,
+  );
+  assert.equal(
+    session.installTrace(42, () => 2),
+    undefined,
+  );
+  const suspended = frame(session);
+  assert.equal(session.run(suspended, 1), 'deadline');
+  assert.equal(suspended.states[1], 1);
+  assert.equal(attempts, 1);
+  session.add([directBlock(2, 4, 9)]);
+  assert.equal(lease.active, false);
+  assert.equal(session.run(suspended, 4), 'untranslated');
+  assert.equal(suspended.states[1], 9);
+  const replacement = session.installTrace(0, () => 2);
+  lease.dispose();
+  const next = frame(session);
+  assert.equal(session.run(next, 4), 'untranslated');
+  assert.equal(next.time, 1, 'trace jumped directly to the second instruction');
+  replacement.dispose();
+  assert.equal(replacement.active, false);
+  const ordinary = frame(session);
+  assert.equal(session.run(ordinary, 4), 'untranslated');
+  assert.equal(ordinary.time, 2);
+  session.dispose();
+});
+
+test('an internal trace catches back edges from a sibling and preserves a suspended suffix', () => {
+  const cache = compileDirectJit.createCache();
+  const session = compileDirectJit.createSession(binding, cache);
+  session.add([directBlock(0, 2, 1), directBlock(2, 0, 2)]);
+  const other = compileDirectJit.createSession(binding, compileDirectJit.createCache());
+  other.add([directBlock(0, 2, 1), directBlock(2, 0, 2)]);
+  const seen = [];
+  const trace = session.installTrace(
+    0,
+    (f) => {
+      seen.push([f.time, f.states[0]]);
+      return undefined;
+    },
+    true,
+  );
+  assert.ok(trace?.active);
+  const f = frame(session);
+  f.states[0] = 2;
+  assert.equal(session.run(f, 5), 'deadline');
+  assert.deepEqual(seen, [
+    [1, 0],
+    [3, 0],
+  ]);
+  assert.ok(f.resume);
+  const untouched = frame(other);
+  assert.equal(other.run(untouched, 5), 'deadline');
+  assert.equal(seen.length, 2);
+  session.add([directBlock(2, 4, 9)]);
+  assert.equal(trace.active, false);
+  assert.equal(session.run(f, 9), 'untranslated');
+  assert.equal(f.states[1], 9);
+  assert.equal(seen.length, 2);
+  session.dispose();
+  other.dispose();
 });

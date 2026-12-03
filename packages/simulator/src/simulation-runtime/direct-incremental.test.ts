@@ -15,6 +15,88 @@ function jitOf(board: ReturnType<typeof createBoard>): Jit {
 }
 
 describe('direct JIT incremental session', () => {
+  it('executes RAM stores in Direct and finishes a taken code-store instruction exactly once', () => {
+    const builder = createDeviceBuilder({ name: 'DirectConditionalCodeStore' });
+    builder.memory({ name: 'code', length: 3 });
+    builder.memory({ name: 'ram', length: 1 });
+    for (const name of ['pc', 'count', 'tail', 'opcode'])
+      builder.state({ name, type: types.number, initial: 0 });
+
+    const translate: JitTranslate = ({ pc, code }, block) => {
+      if (pc === 0) {
+        block.instruction({ pc: 0, nextPc: 1 }, (body) => {
+          const count = body.add(
+            body.readState('count', types.number),
+            body.constant(types.number, 1),
+          );
+          body.writeState('count', count);
+          body.if(
+            body.equal(types.number, count, body.constant(types.number, 2)),
+            (write) => {
+              write.store8(
+                'code',
+                write.constant(types.number, 2),
+                write.constant(types.number, 9),
+              );
+            },
+            (write) => {
+              write.store8('ram', write.constant(types.number, 0), count);
+            },
+          );
+          body.elapse(3);
+          body.writeState('tail', body.add(body.readState('tail', types.number), count));
+        });
+        block.instruction({ pc: 1, nextPc: 0 }, (body) => {
+          body.writeState('opcode', body.constant(types.number, code[2]!));
+          body.elapse(1);
+        });
+      } else {
+        block.instruction({ pc, nextPc: 0 }, (body) => {
+          body.writeState('opcode', body.constant(types.number, code[2]!));
+          body.elapse(1);
+        });
+      }
+      return block.finish();
+    };
+    const library = createDeviceLibrary([
+      {
+        id: 'conditional-store',
+        model: builder.finish(),
+        create: (context) => {
+          const registration = context.attachJit({
+            entry: 'cpu',
+            code: 'code',
+            pc: 'pc',
+            translate,
+          });
+          context.loadBytes('code', Uint8Array.of(0, 0, 4));
+          return { sync() {}, dispose: () => registration.dispose() };
+        },
+      },
+    ]);
+    const description = { instances: [{ id: 'cpu', type: 'conditional-store' }], nets: [] };
+    const reference = createBoard(library, description, { execution: 'precise' });
+    const candidate = createBoard(library, description);
+    const snapshot = (board: typeof candidate) => {
+      const instance = instanceOf(board);
+      return [...instance.states.values(), instance.memory('ram')[0], instance.memory('code')[2]];
+    };
+    try {
+      for (const time of [0, 1, 3, 4, 5, 6, 7, 8, 9]) {
+        reference.runUntil(time);
+        candidate.runUntil(time);
+        expect(snapshot(candidate), `at ${time} ps`).toEqual(snapshot(reference));
+      }
+      const stats = directJitStats(jitOf(candidate))!;
+      expect(stats.directGenericInstructions).toBe(0);
+      expect(stats.directSessions).toBe(2);
+      expect(instanceOf(candidate).states.get('opcode')).toBe(9);
+    } finally {
+      candidate.dispose();
+      reference.dispose();
+    }
+  });
+
   it('grows routes and shards without replacing the fixed dispatcher', () => {
     const builder = createDeviceBuilder({ name: 'DirectIncremental' });
     builder.memory({ name: 'code', length: 80 });

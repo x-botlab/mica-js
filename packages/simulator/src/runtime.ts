@@ -444,6 +444,7 @@ class BoardRuntime implements Board {
             path: Object.freeze([...chain.plan.path]),
             receivers: chain.members.length,
             slots: chain.plan.slots.length,
+            activeSlots: chain.dependencies.size,
             source: chain.plan.source,
             comparison: chain.plan.comparison,
           }),
@@ -951,8 +952,8 @@ class BoardRuntime implements Board {
   /**
    * Static sources whose root is a derived declaration are grouped into one generated
    * chain per (instance, path): the reader, the stable comparator and the dependency
-   * slots are bound once at baseline and shared by every receiver. Every other source
-   * keeps the generic path.
+   * slots are shared by every receiver. Conditional readers subscribe to their active path.
+   * Every other source keeps the generic path.
    */
   private baseline(): void {
     this.publish();
@@ -995,12 +996,13 @@ class BoardRuntime implements Board {
         continue;
       }
       const plan = compilation.plan;
+      const dependencies = new Map<ResourceSlot, number>();
       const chain: ObservationChain = {
         plan,
         instance: entry.instance,
         members: [],
-        dependencies: new Map(),
-        entry: { dependencies: new Map<ResourceSlot, number>(), value: undefined, epoch: -1 },
+        dependencies,
+        entry: { dependencies, value: undefined, epoch: -1 },
         order: 0,
         previous: undefined,
         bound: false,
@@ -1022,42 +1024,45 @@ class BoardRuntime implements Board {
         chain.bound = true;
         chain.order = this.observations.register(chain);
         entry.observation.order = chain.order;
-        this.bindChain(chain);
+        const value = this.evaluateChain(chain, true);
+        chain.previous = chain.plan.needsSnapshot ? snapshot(value) : value;
       }
       chain.members.push(entry.observation);
       entry.observation.previous = chain.previous;
     }
   }
-  private bindChain(chain: ObservationChain): void {
-    const instance = chain.instance;
-    for (const slot of chain.plan.slots as readonly ResourceSlot[]) {
-      if (!slot.subscribers.size) instance.observerRevision++;
-      slot.subscribers.add(chain);
-    }
-    const value = chain.plan.evaluate();
-    chain.previous = chain.plan.needsSnapshot ? snapshot(value) : value;
-    this.commitChain(chain, value);
-  }
-  /** Keep the derived cache populated with the value the chain just computed. */
-  private commitChain(chain: ObservationChain, value: unknown): void {
-    const path = chain.plan.path;
-    if (path.length !== 1) return;
-    const slots = chain.plan.slots as readonly ResourceSlot[];
-    const dependencies = chain.dependencies;
+  private evaluateChain(chain: ObservationChain, initial = false): unknown {
+    const { plan, instance, dependencies } = chain;
+    const value = plan.evaluate();
+    // A fixed field projection has neither subscriptions to update nor a root value to cache.
+    if (!initial && !plan.readMask && plan.path.length > 1) return value;
+    const slots = plan.slots as readonly ResourceSlot[];
     for (let index = 0; index < slots.length; index++) {
       const slot = slots[index]!;
+      if (plan.readMask && !(plan.readMask[index >>> 5]! & (1 << (index & 31)))) {
+        if (dependencies.delete(slot) && slot.subscribers.delete(chain) && !slot.subscribers.size)
+          instance.observerRevision++;
+        continue;
+      }
+      if (initial || (plan.readMask && !dependencies.has(slot))) {
+        if (!slot.subscribers.size) instance.observerRevision++;
+        slot.subscribers.add(chain);
+      }
       dependencies.set(slot, slot.version);
     }
-    const entry = chain.entry;
-    if (entry.value !== value) entry.value = value;
-    entry.dependencies = dependencies;
-    entry.epoch = this.versionEpoch;
-    chain.instance.setDerived(path[0]!, entry);
+    // Rebind even when the value is equal, including for field projections.
+    // Only a whole-source evaluation can populate the derived value cache.
+    if (plan.path.length === 1) {
+      const entry = chain.entry;
+      entry.value = value;
+      entry.epoch = this.versionEpoch;
+      instance.setDerived(plan.path[0]!, entry);
+    }
+    return value;
   }
   private collectChain(chain: ObservationChain): void {
-    const value = chain.plan.evaluate();
+    const value = this.evaluateChain(chain);
     const current = chain.plan.needsSnapshot ? snapshot(value) : value;
-    this.commitChain(chain, value);
     if (chain.plan.equals(chain.previous, current)) return;
     const previous = chain.previous;
     chain.previous = current;

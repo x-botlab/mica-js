@@ -24,11 +24,9 @@
  * of the block so exception entry and return can save and restore it.
  */
 
-import { createRequire } from 'node:module';
+import * as defaultBus from './bus.mjs';
 import { types } from '../../../device-model/dist/index.js';
 import { EXC_RETURN, FLASH_BASE, RESET_PC, SCB_VTOR, STACK_TOP } from './constants.mjs';
-
-const requireModule = createRequire(import.meta.url);
 
 export const REGISTER_NAMES = Object.freeze([
   'r0',
@@ -1534,19 +1532,7 @@ export function registerCpu(d, { cyclePs, bus } = {}) {
 
 /** Resolve the bus access helpers, preferring `createBusAccess({ memoryAccess })`. */
 function resolveBusAccess(bus, memoryAccess) {
-  let source = bus;
-  if (source === undefined) {
-    try {
-      source = requireModule('./bus.mjs');
-    } catch (error) {
-      if (error && (error.code === 'MODULE_NOT_FOUND' || error.code === 'ERR_MODULE_NOT_FOUND'))
-        throw new Error(
-          'The CPU needs ./bus.mjs (registerBus/emitLoad/emitStore) or an explicit bus option',
-          { cause: error },
-        );
-      throw error;
-    }
-  }
+  let source = bus === undefined ? defaultBus : bus;
   if (typeof source.createBusAccess === 'function')
     source = source.createBusAccess({ memoryAccess });
   if (!source || typeof source.emitLoad !== 'function' || typeof source.emitStore !== 'function')

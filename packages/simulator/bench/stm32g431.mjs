@@ -16,6 +16,7 @@ import {
 import { modelFor, readSnapshot } from './stm32g431/model.mjs';
 import { firmwareFor, workloadNames } from './stm32g431/firmware/index.mjs';
 import { createReference } from './stm32g431/reference.mjs';
+import { linkedThumb } from './stm32g431/linked-thumb.mjs';
 import { profileInstructions } from './stm32g431/profile.mjs';
 
 export { workloadNames };
@@ -23,6 +24,7 @@ export const defaults = Object.freeze({
   workload: 'alu-branch',
   cyclePs: DEFAULT_CYCLE_PS,
   execution: 'throughput',
+  backend: 'sdk',
   memoryAccess: 'bytes',
   blockSize: 8,
 });
@@ -43,6 +45,10 @@ export function normalizeOptions(options = {}) {
   integer(config.blockSize, 1, 8, 'blockSize');
   if (!['throughput', 'precise'].includes(config.execution))
     throw new RangeError('Invalid execution mode');
+  if (!['sdk', 'linked-thumb'].includes(config.backend))
+    throw new RangeError('Invalid CPU backend');
+  if (config.backend === 'linked-thumb' && config.execution !== 'throughput')
+    throw new RangeError('Linked Thumb requires throughput execution');
   if (!['bytes', 'wide'].includes(config.memoryAccess))
     throw new RangeError('Invalid memory access mode');
   return Object.freeze(config);
@@ -71,7 +77,13 @@ export function create(sdk, options = {}) {
   let context;
   let disposed = false;
   const gpioWrites = [];
-  const translate = createThumbTranslator({ ...config, bus });
+  const linked = config.backend === 'linked-thumb' ? linkedThumb(config.cyclePs) : undefined;
+  // A side exit executes one canonical instruction before retrying the linked CPU.
+  const translate = createThumbTranslator({
+    ...config,
+    blockSize: linked ? 1 : config.blockSize,
+    bus,
+  });
   const library = sdk.createDeviceLibrary([
     {
       id: 'stm32g431-benchmark',
@@ -79,6 +91,7 @@ export function create(sdk, options = {}) {
       create(ctx) {
         context = ctx;
         const registration = ctx.attachJit({
+          ...(linked && { directTier: { promoteAfter: Number.MAX_SAFE_INTEGER } }),
           entry: 'cpu',
           code: 'code',
           pc: 'pc',
@@ -98,6 +111,7 @@ export function create(sdk, options = {}) {
           },
         });
         try {
+          if (linked) registration[sdk.registerJitTemplates](linked.decode);
           ctx.loadBytes('code', firmware.bytes);
           return {
             sync(batch) {
@@ -126,6 +140,7 @@ export function create(sdk, options = {}) {
     },
     { execution: config.execution },
   );
+  linked?.attach(board);
   const reference = createReference({ firmware, cyclePs: config.cyclePs });
   const valid = () => {
     if (disposed) throw new Error('STM32 benchmark is disposed');
@@ -207,6 +222,7 @@ export function create(sdk, options = {}) {
     profile() {
       valid();
       return {
+        ...(linked && { linked: linked.profile() }),
         translations,
         translateMs,
         ...profileInstructions([...instructions.values()], model),
@@ -223,6 +239,7 @@ export function create(sdk, options = {}) {
 export function parseArgs(args) {
   const options = {
     workload: 'all',
+    backend: 'sdk',
     samples: 3,
     cycles: 2_000,
     warmup: 5_000,
@@ -235,6 +252,7 @@ export function parseArgs(args) {
       Object.assign(options, { samples: 1, cycles: 2_048, warmup: 512, coldCycles: 256 });
     else if (arg === '--json') continue;
     else if (arg.startsWith('--workload=')) options.workload = arg.slice(11);
+    else if (arg.startsWith('--backend=')) options.backend = arg.slice(10);
     else if (arg.startsWith('--execution=')) options.execution = arg.slice(12);
     else if (arg.startsWith('--memory-access=')) options.memoryAccess = arg.slice(16);
     else {
@@ -257,6 +275,7 @@ export function parseArgs(args) {
   );
   normalizeOptions({
     workload: options.workload === 'all' ? workloadNames[0] : options.workload,
+    backend: options.backend,
     execution: options.execution,
     memoryAccess: options.memoryAccess,
   });
@@ -270,6 +289,7 @@ export function measure(sdk, options) {
     const setupStarted = performance.now();
     const bench = create(sdk, {
       workload,
+      backend: options.backend,
       execution: options.execution,
       memoryAccess: options.memoryAccess,
     });

@@ -150,3 +150,64 @@ test('STM32 options, run budgets and disposal fail fast', () => {
   assert.throws(() => bench.capture(), /disposed/);
   assert.throws(() => bench.profile(), /disposed/);
 });
+
+test('linked Thumb regions match precise execution across load retirement, SysTick and MMIO', () => {
+  const precise = create(sdk, { workload: 'mixed', execution: 'precise', memoryAccess: 'wide' });
+  const linked = create(sdk, { workload: 'mixed', backend: 'linked-thumb', memoryAccess: 'wide' });
+  // Capture actual hardware entries, including the interrupted guest PC. The
+  // instructionsIssued count returned by verify() is computed by the oracle.
+  function entries(bench) {
+    const events = [];
+    const instance = bench.board.jits[0].instance;
+    const invoke = instance.invoke.bind(instance);
+    instance.invoke = (name, ...args) => {
+      if (name === 'enterIrq') events.push([bench.board.time, instance.states.get('pc')]);
+      return invoke(name, ...args);
+    };
+    return events;
+  }
+  const expected = entries(precise);
+  const actual = entries(linked);
+  try {
+    for (let i = 0; i < 80; i++) {
+      const cycles = [1, 7, 2, 31, 259, 13, 256, 1021][i % 8];
+      precise.step(cycles);
+      linked.step(cycles);
+      assert.deepEqual(linked.verify(), precise.verify());
+      assert.deepEqual(actual, expected);
+    }
+    assert.ok(actual.length > 20);
+    assert.ok(linked.profile().linked.issued > 1000);
+  } finally {
+    precise.dispose();
+    linked.dispose();
+  }
+});
+
+test('linked Thumb discards all dependent regions after patching a hot instruction', () => {
+  const precise = create(sdk, { workload: 'alu-branch', execution: 'precise' });
+  const linked = create(sdk, { workload: 'alu-branch', backend: 'linked-thumb' });
+  try {
+    for (const bench of [precise, linked]) {
+      bench.step(4_096);
+      bench.verify();
+      const instance = bench.board.jits[0].instance;
+      const offset = bench.firmware.symbols.mainLoop - FLASH_BASE;
+      assert.equal(instance.host.load('load16le', 'code', offset), 0x1852);
+      // Replace adds r2, r2, r1 with adds r2, #7 at the same guest address.
+      instance.host.store('store16le', 'code', offset, 0x3207);
+    }
+    const before = linked.profile().linked;
+    for (const cycles of [33, 347, 2_161]) {
+      linked.step(cycles);
+      precise.step(cycles);
+      assert.deepEqual(linked.capture(), precise.capture());
+    }
+    const after = linked.profile().linked;
+    assert.ok(after.regions > before.regions);
+    assert.ok(after.issued > before.issued);
+  } finally {
+    precise.dispose();
+    linked.dispose();
+  }
+});
