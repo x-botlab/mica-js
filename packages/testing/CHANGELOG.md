@@ -1,5 +1,11 @@
 # @mica-js/testing
 
+## 0.1.23
+
+### Patch Changes
+
+- @mica-js/sdk@0.17.1
+
 ## 0.1.22
 
 ### Patch Changes
