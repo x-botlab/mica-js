@@ -1,5 +1,11 @@
 # @mica-js/editor
 
+## 0.16.1
+
+### Patch Changes
+
+- fb99dce: 删除导线时同步清理未被引用的端点，撤销与重做同时恢复导线和端点。
+
 ## 0.16.0
 
 ### Minor Changes
