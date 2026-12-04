@@ -26,6 +26,7 @@ import './workbench-demo.css';
 interface ICatalogEntry extends DeviceReleaseCandidate {
   readonly files: Readonly<Record<string, PackageFile>>;
   readonly directory: string;
+  readonly displayName: string;
   readonly icon?: string;
 }
 
@@ -46,6 +47,8 @@ function parseCatalog(value: unknown): readonly ICatalogEntry[] {
       !record(item.files) ||
       typeof item.engineRange !== 'string' ||
       typeof item.directory !== 'string' ||
+      typeof item.displayName !== 'string' ||
+      item.displayName.trim() === '' ||
       !/^[a-z][a-z0-9-]*$/.test(item.directory)
     )
       throw new Error('Invalid catalog entry');
@@ -64,6 +67,7 @@ function parseCatalog(value: unknown): readonly ICatalogEntry[] {
       directory: item.directory,
       files,
       engineRange: item.engineRange,
+      displayName: item.displayName,
       ...(typeof icon === 'string' &&
       /\.(?:png|svg)$/i.test(icon) &&
       packagePathProblem(icon) === undefined &&
@@ -429,27 +433,33 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
             search.type = 'search';
             search.placeholder = '搜索器件';
             search.setAttribute('aria-label', '搜索器件');
-            const list = document.createElement('div');
+            const list = document.createElement('ul');
+            list.className = 'demo-devices';
             const render = () => {
               list.replaceChildren();
-              for (const item of catalog.filter((entry) =>
-                entry.lock.id.includes(search.value.toLowerCase()),
-              )) {
+              const query = search.value.toLowerCase();
+              for (const item of catalog) {
+                // 列表只显示器件名称，但仍允许用包身份里的片段检索。
+                if (
+                  !item.displayName.toLowerCase().includes(query) &&
+                  !item.lock.id.includes(query)
+                )
+                  continue;
                 const button = document.createElement('button');
-                const name =
-                  {
-                    'workbench:led': 'LED（付费）',
-                    'workbench:button': '轻触开关',
-                    'workbench:at89c52': 'AT89C52',
-                    'workbench:buzzer': '有源蜂鸣器',
-                    'zerobit-lab:ct117e-m4': 'CT117E-M4',
-                  }[item.lock.id] ?? item.lock.id;
+                button.type = 'button';
                 button.className = 'demo-device';
+                const name = document.createElement('span');
+                name.className = 'demo-device-name';
+                name.textContent = item.displayName;
+                name.title = item.displayName;
                 button.append(deviceIcon(item), name);
+                button.setAttribute('aria-label', `放置 ${item.displayName}`);
                 button.addEventListener('click', () =>
                   run(context.workbench.executeCommand('device.place', { device: item.lock })),
                 );
-                list.append(button);
+                const card = document.createElement('li');
+                card.append(button);
+                list.append(card);
               }
             };
             search.addEventListener('input', render);

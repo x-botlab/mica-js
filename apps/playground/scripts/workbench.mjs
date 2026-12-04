@@ -27,6 +27,7 @@ async function publishPackage(directory, source, demoIcon) {
     files,
     directory,
     engineRange: manifest.engines.mica,
+    displayName: manifest.displayName,
     ...(icon !== undefined && Object.hasOwn(files, icon) ? { icon } : {}),
   };
 }

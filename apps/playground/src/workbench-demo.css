@@ -75,21 +75,54 @@ main {
 .workbench-host-picker::backdrop {
   background: #0008;
 }
+.demo-devices {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+  gap: 8px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
 .demo-device {
-  display: flex;
-  align-items: center;
+  display: grid;
+  justify-items: center;
   gap: 8px;
   width: 100%;
-  margin-top: 8px;
-  padding: 10px;
-  text-align: left;
+  padding: 8px 8px 10px;
   border: 1px solid var(--mica-border) !important;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--mica-text) 6%, transparent);
+  color: inherit;
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+}
+.demo-device:hover,
+.demo-device:focus-visible {
+  border-color: color-mix(in oklab, var(--mica-text) 34%, transparent);
+  background: color-mix(in oklab, var(--mica-text) 10%, transparent);
 }
 .demo-device-icon {
   display: grid;
   place-items: center;
-  flex: 0 0 24px;
-  width: 24px;
-  height: 24px;
+  box-sizing: border-box;
+  width: 100%;
+  /* 器件封面统一按 4:3 展示：等比缩放，异常比例留边而不裁切。 */
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--mica-text) 10%, transparent);
   object-fit: contain;
+}
+.demo-device-icon.codicon {
+  font-size: 28px;
+  opacity: 0.55;
+}
+.demo-device-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.4;
 }
