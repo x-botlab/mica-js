@@ -21,13 +21,22 @@ import type {
   ProgramTarget,
 } from '@mica-js/sdk/fused';
 import { ct117eFirmware } from '../workbench-assets.json';
+import { createWritableAssetHandle, type WritableAsset } from './asset-disk';
 import './workbench-demo.css';
 
+interface ICatalogStateSeed {
+  readonly property: string;
+  readonly byteLength: number;
+  readonly method: string;
+  readonly event: string;
+}
 interface ICatalogEntry extends DeviceReleaseCandidate {
   readonly files: Readonly<Record<string, PackageFile>>;
   readonly directory: string;
   readonly displayName: string;
   readonly icon?: string;
+  /** 包清单声明的 binary 状态种子；`disk` 属性不属于种子，由资产提供者持久化。 */
+  readonly state?: readonly ICatalogStateSeed[];
 }
 
 function element<T extends HTMLElement>(selector: string, constructor: new () => T): T {
@@ -62,12 +71,38 @@ function parseCatalog(value: unknown): readonly ICatalogEntry[] {
       files[path] = { size: file.size, integrity: file.integrity };
     }
     const icon = item.icon;
+    const state = item.state;
     return {
       lock: { id, version, integrity },
       directory: item.directory,
       files,
       engineRange: item.engineRange,
       displayName: item.displayName,
+      ...(Array.isArray(state)
+        ? {
+            state: state.map((seed: unknown) => {
+              if (
+                !record(seed) ||
+                typeof seed.property !== 'string' ||
+                !seed.property.trim() ||
+                typeof seed.method !== 'string' ||
+                !seed.method.trim() ||
+                typeof seed.event !== 'string' ||
+                !seed.event.trim() ||
+                typeof seed.byteLength !== 'number' ||
+                !Number.isInteger(seed.byteLength) ||
+                seed.byteLength <= 0
+              )
+                throw new Error('Invalid catalog state seed');
+              return {
+                property: seed.property,
+                method: seed.method,
+                event: seed.event,
+                byteLength: seed.byteLength,
+              };
+            }),
+          }
+        : {}),
       ...(typeof icon === 'string' &&
       /\.(?:png|svg)$/i.test(icon) &&
       packagePathProblem(icon) === undefined &&
@@ -255,7 +290,31 @@ function deviceMenu(host: HTMLElement, place: (item: ICatalogEntry) => void): ID
 const ct117eDemo = `${base}ct117e-m4.sch`;
 const changes = new Emitter<void>();
 const demoHex = new TextEncoder().encode(':0E0000007590FF75B0FFA2B29290929180F8B9\n:00000001FF\n');
-const assets = new Map<string, { name: string; kind: string; data: Uint8Array | string }>([
+
+interface DemoAsset extends WritableAsset {
+  kind: 'image' | 'binary' | 'program';
+}
+
+/** 可写资产的持久化键：仿真停止时编辑器通过资产句柄把磁盘内容写回这里。 */
+const assetStorageKey = (id: string): string => JSON.stringify(['mica-workbench-asset', id]);
+
+function storedAssetBytes(id: string): Uint8Array | undefined {
+  const stored = localStorage.getItem(assetStorageKey(id));
+  if (stored === null) return undefined;
+  const values: unknown = JSON.parse(stored);
+  if (
+    !Array.isArray(values) ||
+    !values.every(
+      (byte: unknown) =>
+        typeof byte === 'number' && Number.isInteger(byte) && byte >= 0 && byte <= 255,
+    )
+  )
+    throw new Error('Invalid asset bytes in browser storage');
+  return Uint8Array.from(values);
+}
+
+const eepromAssetId = '66666666-6666-4666-8666-666666666666';
+const assets = new Map<string, DemoAsset>([
   [
     'f985ad84-10b2-4478-8415-986e432081ef',
     { name: '按键控制.hex', kind: 'program', data: demoHex },
@@ -278,7 +337,11 @@ const assets = new Map<string, { name: string; kind: string; data: Uint8Array | 
       data: `${base}firmware/${ct117eFirmware.name}`,
     },
   ],
+  // `disk` 属性的绑定目标：空白 EEPROM 映像，仿真停止后由资产提供者写回。
+  [eepromAssetId, { name: 'U4_EEPROM.bin', kind: 'binary', data: new Uint8Array(256) }],
 ]);
+const storedEeprom = storedAssetBytes(eepromAssetId);
+if (storedEeprom !== undefined) assets.get(eepromAssetId)!.data = storedEeprom;
 const programProjects = new Map<
   string,
   { project: ProgramProject; loader: ProgramTarget['loader']; artifact: ProgramArtifact }
@@ -431,21 +494,18 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
     container,
     document: circuit,
     deviceStateProvider: {
-      bindings: catalog.flatMap(({ lock }) =>
-        lock.id === 'zerobit-lab:ct107d'
-          ? [
-              {
-                device: lock.id,
-                version: lock.version,
-                slot: 'u4-eeprom',
-                formatVersion: 1,
-                property: 'eepromImage',
-                method: 'getEeprom',
-                event: 'onDidEepromChange',
-                byteLength: 256,
-              },
-            ]
-          : [],
+      // 种子槽全部来自目录里的包清单声明，宿主不预设器件身份。
+      bindings: catalog.flatMap(({ lock, state }) =>
+        (state ?? []).map(({ property, method, event, byteLength }) => ({
+          device: lock.id,
+          version: lock.version,
+          slot: property,
+          formatVersion: 1,
+          property,
+          method,
+          event,
+          byteLength,
+        })),
       ),
       async read(key, signal) {
         signal.throwIfAborted();
@@ -489,6 +549,14 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
         const asset = assets.get(id);
         if (!asset) throw new Error(`Unavailable asset ${id}`);
         return typeof asset.data === 'string' ? fetchBytes(asset.data, signal) : asset.data.slice();
+      },
+      // `disk` 属性绑定项目资产后，编辑器通过这个句柄把运行期改动写回资产本身。
+      async getFileHandle(id) {
+        const asset = assets.get(id);
+        if (!asset) throw new Error(`Unavailable asset ${id}`);
+        return createWritableAssetHandle(asset, (bytes) => {
+          localStorage.setItem(assetStorageKey(id), JSON.stringify(Array.from(bytes)));
+        });
       },
       async upload({ kind, designator, property, name, bytes, replace }) {
         const extension = name.split('.').at(-1)?.toLowerCase() ?? 'bin';

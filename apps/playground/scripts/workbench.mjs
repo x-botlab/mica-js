@@ -6,6 +6,7 @@ import { parseUnifiedManifest } from '@mica-js/document/fused';
 import { readDirectoryPackage } from '@mica-js/sdk/fused/node';
 import { build, createServer } from 'vite';
 import { createCt117eCircuit, createMcuCircuit } from './workbench-circuits.mjs';
+import { stateSeeds } from './workbench-state.mjs';
 import assets from '../workbench-assets.json' with { type: 'json' };
 
 const app = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -22,12 +23,14 @@ async function publishPackage(directory, source, demoIcon) {
   const target = resolve(artifacts, directory);
   await mkdir(target, { recursive: true });
   await cp(source, target, { recursive: true });
+  const state = stateSeeds(manifest);
   return {
     lock,
     files,
     directory,
     engineRange: manifest.engines.mica,
     displayName: manifest.displayName,
+    ...(state.length === 0 ? {} : { state }),
     ...(icon !== undefined && Object.hasOwn(files, icon) ? { icon } : {}),
   };
 }
