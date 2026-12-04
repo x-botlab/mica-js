@@ -109,6 +109,149 @@ function deviceIcon(item: ICatalogEntry): HTMLElement {
   return image;
 }
 
+interface IDeviceMenu {
+  /** 在指针位置或触发元素下方打开菜单；重复打开会先关闭上一次。 */
+  open(anchor: HTMLElement, event: MouseEvent | KeyboardEvent, item: ICatalogEntry): void;
+  dispose(): void;
+}
+
+/** 器件卡片右键菜单：只暴露列表刻意不显示的身份信息与次要操作。 */
+function deviceMenu(host: HTMLElement, place: (item: ICatalogEntry) => void): IDeviceMenu {
+  const root = document.createElement('div');
+  root.className = 'demo-device-menu';
+  root.setAttribute('role', 'menu');
+  root.setAttribute('aria-label', '器件操作');
+  root.hidden = true;
+  document.body.append(root);
+  const themeNames = [
+    '--mica-panel',
+    '--mica-text',
+    '--mica-muted',
+    '--mica-border',
+    '--mica-accent',
+    '--mica-accent-foreground',
+  ] as const;
+
+  let anchor: HTMLElement | undefined;
+  let detach: (() => void) | undefined;
+
+  const buttons = () => Array.from(root.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+
+  function close(restoreFocus: boolean): void {
+    if (root.hidden) return;
+    root.hidden = true;
+    detach?.();
+    detach = undefined;
+    const previous = anchor;
+    anchor = undefined;
+    if (restoreFocus) previous?.focus();
+  }
+
+  function action(label: string, run: (button: HTMLButtonElement) => void): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('role', 'menuitem');
+    button.textContent = label;
+    button.addEventListener('click', () => run(button));
+    return button;
+  }
+
+  function copy(button: HTMLButtonElement, text: string): void {
+    navigator.clipboard.writeText(text).then(
+      () => {
+        button.textContent = '已复制';
+        button.disabled = true;
+        const next = buttons().find((entry) => !entry.disabled);
+        if (next === undefined) close(true);
+        else next.focus();
+      },
+      () => {
+        button.textContent = '复制失败';
+        button.disabled = true;
+      },
+    );
+  }
+
+  function open(target: HTMLElement, event: MouseEvent | KeyboardEvent, item: ICatalogEntry): void {
+    close(false);
+    // 菜单在 body 上，主题变量不会自然继承，按工作台当前主题显式复制一份。
+    const theme = getComputedStyle(host);
+    for (const name of themeNames) {
+      const value = theme.getPropertyValue(name).trim();
+      if (value === '') root.style.removeProperty(name);
+      else root.style.setProperty(name, value);
+    }
+    const caption = document.createElement('p');
+    caption.className = 'demo-device-menu-caption';
+    // 菜单的语义子项只能是 menuitem，说明性文字从可访问树里去掉角色。
+    caption.setAttribute('role', 'presentation');
+    caption.textContent = `${item.lock.id} · v${item.lock.version}`;
+    root.replaceChildren(
+      caption,
+      action('放置', () => {
+        close(true);
+        place(item);
+      }),
+      action('复制器件 ID', (button) => copy(button, item.lock.id)),
+      action('复制版本号', (button) => copy(button, item.lock.version)),
+    );
+    root.hidden = false;
+
+    const bounds = target.getBoundingClientRect();
+    const point =
+      event instanceof MouseEvent
+        ? { x: event.clientX, y: event.clientY }
+        : { x: bounds.left, y: bounds.bottom };
+    root.style.left = '0px';
+    root.style.top = '0px';
+    const size = root.getBoundingClientRect();
+    root.style.left = `${Math.max(4, Math.min(point.x, globalThis.innerWidth - size.width - 4))}px`;
+    root.style.top = `${Math.max(4, Math.min(point.y, globalThis.innerHeight - size.height - 4))}px`;
+    anchor = target;
+
+    const key = (keyboard: KeyboardEvent) => {
+      if (keyboard.key === 'Escape' || keyboard.key === 'Tab') {
+        if (keyboard.key === 'Tab') keyboard.preventDefault();
+        close(true);
+        return;
+      }
+      if (keyboard.key === 'ArrowDown' || keyboard.key === 'ArrowUp') {
+        keyboard.preventDefault();
+        const items = buttons().filter((entry) => !entry.disabled);
+        const index = items.findIndex((entry) => entry === document.activeElement);
+        items[
+          (index + (keyboard.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+        ]?.focus();
+      }
+    };
+    const pointer = (event: PointerEvent) => {
+      if (!(event.target instanceof Node) || !root.contains(event.target)) close(false);
+    };
+    const dismiss = () => close(false);
+    globalThis.addEventListener('keydown', key, true);
+    globalThis.addEventListener('pointerdown', pointer, true);
+    globalThis.addEventListener('scroll', dismiss, true);
+    globalThis.addEventListener('resize', dismiss);
+    detach = () => {
+      globalThis.removeEventListener('keydown', key, true);
+      globalThis.removeEventListener('pointerdown', pointer, true);
+      globalThis.removeEventListener('scroll', dismiss, true);
+      globalThis.removeEventListener('resize', dismiss);
+    };
+    buttons()
+      .find((entry) => !entry.disabled)
+      ?.focus();
+  }
+
+  return {
+    open,
+    dispose() {
+      close(false);
+      root.remove();
+    },
+  };
+}
+
 const ct117eDemo = `${base}ct117e-m4.sch`;
 const changes = new Emitter<void>();
 const demoHex = new TextEncoder().encode(':0E0000007590FF75B0FFA2B29290929180F8B9\n:00000001FF\n');
@@ -435,6 +578,9 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
             search.setAttribute('aria-label', '搜索器件');
             const list = document.createElement('ul');
             list.className = 'demo-devices';
+            const menu = deviceMenu(target, (entry) =>
+              run(context.workbench.executeCommand('device.place', { device: entry.lock })),
+            );
             const render = () => {
               list.replaceChildren();
               const query = search.value.toLowerCase();
@@ -457,6 +603,16 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
                 button.addEventListener('click', () =>
                   run(context.workbench.executeCommand('device.place', { device: item.lock })),
                 );
+                button.addEventListener('contextmenu', (event) => {
+                  event.preventDefault();
+                  menu.open(button, event, item);
+                });
+                button.addEventListener('keydown', (event) => {
+                  if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey))
+                    return;
+                  event.preventDefault();
+                  menu.open(button, event, item);
+                });
                 const card = document.createElement('li');
                 card.append(button);
                 list.append(card);
@@ -465,7 +621,12 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
             search.addEventListener('input', render);
             target.append(search, list);
             render();
-            return { dispose: () => target.replaceChildren() };
+            return {
+              dispose: () => {
+                menu.dispose();
+                target.replaceChildren();
+              },
+            };
           },
         },
       ],

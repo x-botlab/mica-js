@@ -126,3 +126,48 @@ main {
   font-size: 12px;
   line-height: 1.4;
 }
+.demo-device-menu {
+  position: fixed;
+  z-index: 100;
+  min-width: 176px;
+  max-width: calc(100vw - 8px);
+  padding: 4px;
+  border: 1px solid var(--mica-border);
+  border-radius: 6px;
+  background: var(--mica-panel);
+  color: var(--mica-text);
+  box-shadow: 0 6px 20px #0006;
+  font-size: 12px;
+}
+.demo-device-menu-caption {
+  margin: 0 0 4px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--mica-border);
+  color: var(--mica-muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.demo-device-menu button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.demo-device-menu button:hover:not(:disabled),
+.demo-device-menu button:focus-visible {
+  background: var(--mica-accent);
+  color: var(--mica-accent-foreground);
+  outline: none;
+}
+.demo-device-menu button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
