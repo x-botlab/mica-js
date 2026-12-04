@@ -1,5 +1,13 @@
 # @mica-js/sdk
 
+## 0.17.2
+
+### Patch Changes
+
+- 3fc9776: Allow device models to declare hot write loops and service clocks for guarded Direct JIT replay. Derive resident state accesses and helper effects during IR lowering.
+- Updated dependencies [3fc9776]
+  - @mica-js/simulator@2.17.0
+
 ## 0.17.1
 
 ### Patch Changes
