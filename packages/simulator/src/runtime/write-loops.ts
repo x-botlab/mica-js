@@ -2,53 +2,42 @@ import type { DirectJitFrame, DirectJitSession } from '@mica-js/compiler';
 import type { RegionIR } from '@mica-js/device-model';
 import type { JitRuntimeHost } from './jit';
 import type { DirectJitLayout, Jit, JitInstruction } from './state';
-import { decline, recordPixelPath, writesChipSelect } from './direct-trace.mjs';
+import { decline, recordWritePath, writesState } from './direct-trace.mjs';
 
 type Trace = (frame: DirectJitFrame, limit: number) => number;
 type Lease = NonNullable<ReturnType<DirectJitSession['installTrace']>>;
 
-// Sample guest activity, not wall clock or the number of host runUntil calls.
-const REVIEW_INTERVAL = 25_000_000_000; // 25 ms
-const SAMPLE_INTERVAL = 5_000_000_000; // 5 ms
-// Two busy reviews separate a sustained stream from an occasional short UI refresh.
-const BUSY_STORES = 4096;
-const WINDOW = 4096;
-const HOT_VISITS = 64;
-const MAX_RECORDINGS = 48;
-const MAX_PATHS = 10;
-
-export function pixelLoopsFor(
+export function writeLoopsFor(
   board: JitRuntimeHost,
   jit: Jit,
   layout: DirectJitLayout,
-): PixelLoops | undefined {
+): WriteLoops | undefined {
+  const hints = jit.traceHints?.writes;
   if (
+    !hints ||
     board.execution !== 'throughput' ||
     board.jits.length !== 1 ||
-    jit.options.beforeInstruction ||
-    jit.model.name !== 'Ct117eM4' ||
-    jit.options.pc !== 'pc' ||
-    !layout.memories.has('gram') ||
-    !['tickPs', 'tickActive', 'pendingPs', 'cpuCyclePs', 'fusedWire18'].every((name) =>
-      layout.states.has(name),
-    )
+    jit.options.beforeInstruction
   )
     return undefined;
-  const index = layout.states.get('index'),
-    services = layout.states.get('serviceMask');
-  const stores = layout.states.get('fusedGramStores');
-  if (index === undefined || services === undefined || stores === undefined) return undefined;
-  return new PixelLoops(board, jit, index, services, stores);
+  return new WriteLoops(
+    board,
+    jit,
+    hints.entryState,
+    layout.states.get(hints.activity)!,
+    jit.traceHints?.timing?.blocked ? layout.states.get(jit.traceHints.timing.blocked) : undefined,
+    hints.when && { slot: layout.states.get(hints.when.state)!, equals: hints.when.equals },
+  );
 }
 
-/** Instance-local CT117E LCD trace policy. The recorder proves all effects from translated IR. */
-class PixelLoops {
+/** Model-declared memory-write loops. The recorder proves all effects from translated IR. */
+class WriteLoops {
   nextReview = 0;
   private stores = 0;
   private busyReviews = 0;
   private quietReviews = 0;
   private probing = false;
-  private readonly chipSelectWrites = new WeakMap<RegionIR, boolean>();
+  private readonly entryWrites = new WeakMap<RegionIR, boolean>();
   private nextRefill = 0;
   private budget = 0;
   private revision = -1;
@@ -60,9 +49,10 @@ class PixelLoops {
   constructor(
     private readonly board: JitRuntimeHost,
     private readonly jit: Jit,
-    private readonly indexSlot: number,
-    private readonly serviceSlot: number,
+    private readonly entryState: string,
     private readonly storeSlot: number,
+    private readonly blockedSlot: number | undefined,
+    private readonly when?: { slot: number; equals: number | boolean },
   ) {}
 
   hasHead(instructions: readonly JitInstruction[]): boolean {
@@ -70,21 +60,21 @@ class PixelLoops {
   }
 
   review(session: DirectJitSession, frame: DirectJitFrame): void {
-    this.nextReview = this.board.time + REVIEW_INTERVAL;
+    this.nextReview = this.board.time + this.board.directTracePolicy.reviewPs;
     const stores = frame.states[this.storeSlot];
     if (typeof stores !== 'number') return;
     const produced = stores - this.stores;
     this.stores = stores;
-    if (produced < BUSY_STORES) {
+    if (produced < this.board.directTracePolicy.activeWrites) {
       this.busyReviews = 0;
-      if (this.probing && ++this.quietReviews >= 2) {
+      if (this.probing && ++this.quietReviews >= this.board.directTracePolicy.activeWindows) {
         for (const head of this.heads.values()) head.lease?.dispose();
         this.probing = false;
       }
       return;
     }
     this.quietReviews = 0;
-    if (!this.probing && ++this.busyReviews < 2) return;
+    if (!this.probing && ++this.busyReviews < this.board.directTracePolicy.activeWindows) return;
     this.probing = true;
     const version = this.jit.instance.codeVersion(this.jit.options.code);
     if (this.version !== version || this.revision !== this.jit.revision) {
@@ -112,23 +102,24 @@ class PixelLoops {
 
   private isHead({ codeRegion, body }: JitInstruction): boolean {
     if (codeRegion?.memory !== this.jit.options.code) return false;
-    const cached = this.chipSelectWrites.get(body);
+    const cached = this.entryWrites.get(body);
     if (cached !== undefined) return cached;
-    const writes = writesChipSelect(body);
-    this.chipSelectWrites.set(body, writes);
+    const writes = writesState(body, this.entryState);
+    this.entryWrites.set(body, writes);
     return writes;
   }
 
   private probe(session: DirectJitSession, pc: number, retire: () => void): Lease | undefined {
     const { jit, board } = this;
+    const policy = board.directTracePolicy;
     const revision = jit.revision,
       version = this.version;
     const paths: Trace[] = [];
     let visits = 0,
-      nextSample = HOT_VISITS,
+      nextSample = policy.hotVisits,
       recordings = 0;
     let calls = 0,
-      pixels = 0,
+      completedRounds = 0,
       eligible = 0;
     const stats = this.stats;
     let firstVisit: number | undefined,
@@ -140,10 +131,10 @@ class PixelLoops {
       retire();
       stats.retired++;
     }
-    const tryPixelLoop = (frame: DirectJitFrame, end: number): number => {
+    const tryWriteLoop = (frame: DirectJitFrame, end: number): number => {
       if (
-        frame.states[this.indexSlot] !== 0x22 ||
-        frame.states[this.serviceSlot] ||
+        (this.blockedSlot !== undefined && frame.states[this.blockedSlot]) ||
+        (this.when && frame.states[this.when.slot] !== this.when.equals) ||
         frame.resume ||
         frame.stopAfterInstruction ||
         frame.publishPending ||
@@ -158,29 +149,33 @@ class PixelLoops {
         if (rounds) return rounds;
       }
       firstVisit ??= frame.time;
-      if (++visits < nextSample || recordings >= MAX_RECORDINGS || paths.length >= MAX_PATHS)
+      if (
+        ++visits < nextSample ||
+        recordings >= policy.maxRecordings ||
+        paths.length >= policy.maxPaths
+      )
         return 0;
-      // Ignore isolated writes. A burst has to reach this head 64 times in a guest millisecond.
-      if (recordings === 0 && frame.time - firstVisit > 1_000_000_000) {
+      // Ignore isolated writes. Require a burst at the same head within the sampling window.
+      if (recordings === 0 && frame.time - firstVisit > policy.samplePs) {
         visits = 0;
         firstVisit = frame.time;
         return 0;
       }
       bursts++;
       if (frame.time >= this.nextRefill) {
-        this.nextRefill = frame.time + SAMPLE_INTERVAL;
-        this.budget = 4;
+        this.nextRefill = frame.time + policy.refillPs;
+        this.budget = policy.recordingBudget;
       }
       if (!this.budget) return 0;
       this.budget--;
       recordings++;
       stats.recordings++;
       // Space failures apart and avoid sampling the same phase of a power-of-two loop.
-      nextSample = visits + Math.min(1021, 2 ** Math.min(recordings, 10) - 1);
+      nextSample = visits + Math.min(policy.maxRetryVisits, 2 ** recordings - 1);
       try {
-        const path = recordPixelPath(jit, frame, pc, true);
+        const path = recordWritePath(jit, frame, pc, true, policy);
         const rounds = path(frame, limit);
-        if (rounds >= 2) {
+        if (rounds >= policy.minRoundsPerHit) {
           paths.push(path);
           stats.promoted++;
         }
@@ -199,23 +194,24 @@ class PixelLoops {
         lease?.dispose();
         return undefined;
       }
-      const rounds = tryPixelLoop(frame, end);
+      const rounds = tryWriteLoop(frame, end);
       if (rounds) {
-        pixels += rounds;
+        completedRounds += rounds;
         stats.rounds += rounds;
         hitEntries++;
       }
-      if (++calls === WINDOW) {
-        // Keep a path only when it folds multiple pixels per hit and covers enough calls
-        // to repay the probes on ordinary exits. A cold head returns to its native route.
+      if (++calls === policy.reviewCalls) {
+        // Retire a head if the completed rounds no longer repay probing ordinary exits.
         if (
-          eligible < HOT_VISITS ||
+          eligible < policy.hotVisits ||
           (!recordings && !bursts) ||
-          (recordings >= 16 && (pixels < calls / 4 || pixels < 2 * hitEntries))
+          (recordings >= Math.min(policy.retireAfterRecordings, policy.maxRecordings) &&
+            (completedRounds * policy.callsPerRound < calls ||
+              completedRounds < policy.minRoundsPerHit * hitEntries))
         )
           retireHead();
         calls = 0;
-        pixels = 0;
+        completedRounds = 0;
         eligible = 0;
         bursts = 0;
         hitEntries = 0;

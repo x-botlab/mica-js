@@ -2,18 +2,19 @@
 // to this disposable benchmark board, after its normal JIT has warmed up.
 import { decodeThumb, ThumbDecodeError } from './cpu.mjs';
 import { emitThumbRegion, lowerThumb } from './linked-thumb.mjs';
-const flashBase = 0x08000000;
-const flagBits = { n: 31, z: 30, c: 29, v: 28 };
-const registerNames = { r13: 'sp', r14: 'lr' };
-export function installParkingRegions(board) {
+export function installParkingRegions(board, profile) {
   const [jit] = board.jits,
     { instance, direct, directLayout: layout } = jit;
   if (board.jits.length !== 1 || !direct || jit.options.beforeInstruction)
     throw Error('Expected one warmed Direct board with in-model exception service');
   const routes = direct.session.routes;
-  const code = instance.memory('code'),
-    view = instance.memoryPlan('code').view;
-  const data = instance.memoryPlan('sram').view;
+  const flagBits = profile.cpu.flagBits;
+  const flashBase = profile.flash.base,
+    ramBase = profile.ram.base;
+  const timing = jit.traceHints?.timing ?? profile.traces.timing;
+  const code = instance.memory(jit.options.code),
+    view = instance.memoryPlan(jit.options.code).view;
+  const data = instance.memoryPlan(profile.ram.name).view;
   const coveredWide = (pc, first) => {
     if (pc - flashBase + 4 > code.length) return;
     const offset = pc - flashBase,
@@ -36,8 +37,8 @@ export function installParkingRegions(board) {
       source = `address = (r${base} + (r${index} << ${shift})) >>> 0;
         if (address >= ${flashBase} && address - ${flashBase} <= flash.byteLength - 2)
           value = flash.getUint16(address - ${flashBase}, true);
-        else if (address >= 0x20000000 && address - 0x20000000 <= ram.byteLength - 2)
-          value = ram.getUint16(address - 0x20000000, true);
+        else if (address >= ${ramBase} && address - ${ramBase} <= ram.byteLength - 2)
+          value = ram.getUint16(address - ${ramBase}, true);
         else { EXIT_INSTRUCTION }
         r${dest} = value;`;
     } else if (
@@ -62,7 +63,7 @@ export function installParkingRegions(board) {
     cycles: 0,
     ramWritten: false,
   };
-  const version = instance.codeVersion('code'),
+  const version = instance.codeVersion(jit.options.code),
     revision = jit.revision;
   const collected = new Map(),
     generated = new Map();
@@ -72,7 +73,6 @@ export function installParkingRegions(board) {
       pc < flashBase ||
       pc >= flashBase + code.length ||
       entry.nextPc <= pc ||
-      entry.nextPc > pc + 128 ||
       entry.polling ||
       entry.batch ||
       jit.metadata?.delays.has(pc) ||
@@ -83,13 +83,16 @@ export function installParkingRegions(board) {
       continue;
     stats.candidates++;
     const group = [];
-    for (let cursor = pc; cursor < entry.nextPc;) {
+    for (
+      let cursor = pc;
+      cursor < entry.nextPc && group.length < board.directTracePolicy.maxBlocks;
+    ) {
       // Re-enter at the original batch head on a dynamic MMIO miss. Only the
       // first instruction may make such a check, before this batch has effects.
       const first = cursor === pc;
       let i;
       try {
-        i = decodeThumb(code, cursor);
+        i = decodeThumb(code, cursor, flashBase);
       } catch (e) {
         if (!(e instanceof ThumbDecodeError)) throw e;
         const wide = coveredWide(cursor, first);
@@ -110,7 +113,7 @@ export function installParkingRegions(board) {
         break;
       if (i.kind === 'ld' && i.literal && ((i.pc + 4) & ~3) + i.imm - flashBase > code.length - 4)
         break;
-      const source = lowerThumb(i);
+      const source = lowerThumb(i, flashBase, ramBase);
       if (source === undefined) break;
       i = { ...i, cycles: i.size / 2 };
       group.push({ i, source });
@@ -124,19 +127,19 @@ export function installParkingRegions(board) {
       if (n === undefined) throw Error('Missing state ' + name);
       return n;
     };
-  const pcSlot = get('pc'),
-    flags = get('apsr'),
-    pending = get('pendingPs'),
-    active = get('tickActive'),
-    tick = get('tickPs'),
-    clock = get('cpuCyclePs'),
-    mask = get('serviceMask'),
-    halt = get('halted'),
-    it = get('itState');
+  const pcSlot = get(jit.options.pc),
+    flags = get(profile.cpu.flags),
+    pending = get(timing.elapsed),
+    active = get(timing.active),
+    tick = get(timing.deadline),
+    clock = get(timing.cycle),
+    mask = get(timing.blocked),
+    halt = get(profile.cpu.halted),
+    it = get(profile.cpu.it);
   const slots = new Map(
     Array.from({ length: 15 }, (_, n) => {
       const r = 'r' + n;
-      return [r, get(registerNames[r] ?? r)];
+      return [r, get(profile.registers[n])];
     }),
   );
   slots.set('pc', pcSlot);
@@ -160,19 +163,17 @@ export function installParkingRegions(board) {
       const writes = names
         .filter((name) => !Object.hasOwn(flagBits, name))
         .map((name) => `S[${slots.get(name)}] = ${name};`);
-      const dirty = names.reduce(
-        (m, name) => m | (Object.hasOwn(flagBits, name) ? bits(flags) : bits(slots.get(name))),
-        0,
-      );
+      const dirty = new Map();
+      for (const name of names) {
+        const slot = Object.hasOwn(flagBits, name) ? flags : slots.get(name);
+        dirty.set(slot >>> 5, (dirty.get(slot >>> 5) ?? 0) | bits(slot));
+      }
       if (flagsUsed.length)
         writes.push(`S[${flags}] = ((apsr & ${~mask}) | ${parts.join(' | ')}) >>> 0;`);
-      // Validated below: these MCU registers all occupy the same dirty word.
-      writes.push(`D[${pcSlot >>> 5}] |= ${dirty};`);
+      for (const [word, mask] of dirty) writes.push(`D[${word}] |= ${mask};`);
       return writes.join('\n');
     },
   };
-  if ([...slots.values(), flags].some((n) => n >>> 5 !== pcSlot >>> 5))
-    throw Error('unexpected CPU bank layout');
   for (const start of collected.keys()) {
     if (generated.has(start)) continue;
     const pcs = new Set([start]),
@@ -181,7 +182,7 @@ export function installParkingRegions(board) {
       const group = collected.get(pc);
       if (!group || generated.has(pc)) continue;
       groups.push(group);
-      if (groups.length >= 12) break;
+      if (groups.length >= board.directTracePolicy.maxBlocks) break;
       const end = group.at(-1).i;
       if (end.target !== undefined) pcs.add(end.target);
       if (!end.terminal || end.kind === 'b-cond' || end.kind === 'bl') pcs.add(end.nextPc);
@@ -205,7 +206,7 @@ export function installParkingRegions(board) {
       if (
         jit.directStale ||
         jit.revision !== revision ||
-        instance.codeVersion('code') !== version ||
+        instance.codeVersion(jit.options.code) !== version ||
         f.resume ||
         f.stopAfterInstruction ||
         f.publishPending ||

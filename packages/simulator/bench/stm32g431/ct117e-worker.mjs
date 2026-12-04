@@ -16,6 +16,7 @@ globalThis.onmessage = async ({ data: { linked, audit, adaptive } }) => {
     const { model, create } = await import(
       /* @vite-ignore */ new URL('./board.js', globalThis.location).href
     );
+    const profile = await (await globalThis.fetch('./profile.json')).json();
     const response = await globalThis.fetch('./parking.bin');
     if (!response.ok) throw Error('Missing parking firmware');
     const image = new Uint8Array(await response.arrayBuffer());
@@ -39,11 +40,15 @@ globalThis.onmessage = async ({ data: { linked, audit, adaptive } }) => {
         },
       },
     );
-    const firmware = { segments: [{ addressSpace: 'flash', address: 0x08000000, data: image }] };
+    const firmware = {
+      segments: [
+        { addressSpace: profile.flash.addressSpace, address: profile.flash.base, data: image },
+      ],
+    };
     const library = createDeviceLibrary([
       {
         id: 'ct117e',
-        model: audit ? withTimingProbes(model, audit === 'wires') : model,
+        model: audit ? withTimingProbes(model, audit === 'wires', profile) : model,
         create(ctx) {
           const device = create({ ...ctx, props: { ...ctx.props, firmware }, events: sinks });
           return {
@@ -86,9 +91,12 @@ globalThis.onmessage = async ({ data: { linked, audit, adaptive } }) => {
       samples.push(globalThis.performance.now() - started);
       if (step === 40 && linked) {
         const installing = globalThis.performance.now();
-        stats = installParkingRegions(board);
+        stats = installParkingRegions(board, profile);
         if (linked === 'gpio' || linked === 'loop')
-          stats.gpio = installGpioRegions(board, { loops: linked === 'loop' });
+          stats.gpio = installGpioRegions(board, {
+            loops: linked === 'loop',
+            hints: profile.traces,
+          });
         installMs = globalThis.performance.now() - installing;
       }
       if (step === 41 && stats?.gpio)
@@ -96,10 +104,11 @@ globalThis.onmessage = async ({ data: { linked, audit, adaptive } }) => {
       if (step >= 40 && step % 10 === 0) checkpoint();
     }
     if (audit) {
-      // Straddle a 12,500 ps MCU cycle and a millisecond SysTick boundary.
+      // Straddle an MCU cycle and the firmware's one-millisecond SysTick interval.
+      const cycle = board.jits[0].instance.states.get(profile.traces.timing.cycle);
       for (let ms = 0; ms < 4; ms++) {
         const start = board.time;
-        for (const dt of [1, 12499, 12500, 12501, 1e9 - 1, 1e9]) {
+        for (const dt of [1, cycle - 1, cycle, cycle + 1, 1e9 - 1, 1e9]) {
           board.runUntil(start + dt);
           checkpoint();
         }
@@ -115,7 +124,7 @@ globalThis.onmessage = async ({ data: { linked, audit, adaptive } }) => {
       events.some((e) => e[1] === 'onDidFault')
     )
       throw Error('Parking board failed');
-    const automatic = board.jits[0].direct?.pixelLoops?.stats;
+    const automatic = board.jits[0].direct?.writeLoops?.stats;
     if (
       adaptive &&
       (!automatic || (audit === 'wires' ? automatic.rounds !== 0 : !automatic.rounds))

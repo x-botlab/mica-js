@@ -18,6 +18,7 @@ export type {
   JitHost,
   JitOptions,
   JitRegistration,
+  JitTraceHints,
   JitTemplate,
   JitTemplateDecoder,
   JitTemplateHost,

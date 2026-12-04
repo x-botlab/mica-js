@@ -2092,17 +2092,13 @@ function shardCanAccept(shard: ResidentShard, entry: Instruction, shardSize: num
  * Group instructions into control-flow chains (loop backedges, local calls and sequential
  * fallthroughs) so related hot blocks stay in the same shard and fall through across `case`s.
  */
-function buildEntryChains(
-  entries: readonly Instruction[],
-  pcIndex: number,
-): readonly (readonly Instruction[])[] {
+function buildEntryChains(entries: readonly Instruction[]): readonly (readonly Instruction[])[] {
   if (entries.length <= 1) return entries.length ? [entries] : [];
   const byPc = new Map<number, Instruction>();
   for (const entry of entries) byPc.set(entry.pcValue, entry);
-  const pcAssignPrefix = `S[${pcIndex}] = `;
   const succ = new Map<Instruction, Instruction>();
   for (const entry of entries) {
-    const target = preferredSuccessor(entry, byPc, pcAssignPrefix);
+    const target = preferredSuccessor(entry, byPc);
     if (target !== undefined) succ.set(entry, target);
   }
   const pred = new Map<Instruction, Instruction>();
@@ -2158,12 +2154,9 @@ function buildEntryChains(
   return chains;
 }
 
-function orderShardEntries(
-  entries: readonly Instruction[],
-  pcIndex: number,
-): readonly Instruction[] {
+function orderShardEntries(entries: readonly Instruction[]): readonly Instruction[] {
   if (entries.length <= 2) return entries;
-  return buildEntryChains(entries, pcIndex).flat();
+  return buildEntryChains(entries).flat();
 }
 
 /**
@@ -2174,7 +2167,6 @@ function syncResidentShards(
   state: DirectJitCacheState,
   entries: readonly Instruction[],
   shardSize: number,
-  pcIndex: number,
 ): void {
   const active = new Map(entries.map((entry) => [entry.pcValue, entry]));
   const owners = new Map<number, ResidentShard>();
@@ -2207,7 +2199,7 @@ function syncResidentShards(
   const pending = [...active.values()]
     .filter((entry) => !owners.has(entry.pcValue))
     .sort((left, right) => left.pcValue - right.pcValue);
-  const chains = buildEntryChains(pending, pcIndex);
+  const chains = buildEntryChains(pending);
   for (const chain of chains) {
     const chainSize = chain.reduce((sum, entry) => sum + entry.size, 0);
     let tail = state.shards[state.shards.length - 1];
@@ -2268,14 +2260,11 @@ function residentPcSpan(entries: readonly Instruction[]): string {
 function preferredSuccessor(
   entry: Instruction,
   byPc: ReadonlyMap<number, Instruction>,
-  pcAssignPrefix: string,
 ): Instruction | undefined {
   let backward: Instruction | undefined;
   let lastTarget: Instruction | undefined;
-  for (const line of entry.prefix) {
-    if (!line.startsWith(pcAssignPrefix) || !line.endsWith(';')) continue;
-    const targetPc = Number(line.slice(pcAssignPrefix.length, -1));
-    if (!Number.isSafeInteger(targetPc) || targetPc === entry.nextPcValue) continue;
+  for (const targetPc of entry.targets) {
+    if (targetPc === entry.nextPcValue) continue;
     const target = byPc.get(targetPc);
     if (target === undefined || target === entry) continue;
     if (targetPc < entry.pcValue) backward = target;
@@ -2336,12 +2325,17 @@ function residentResumeFinish(stop: boolean, pcIndex: number): string {
   return `if (F.stopAfterInstruction || F.publishPending) return "invalidated"; const pc = S[${pcIndex}]; if (!(typeof pc === "number" && pc < Infinity && pc > -Infinity)) H.checkPc(pc); return pc;`;
 }
 
-// These tokens are emitted by Instruction; quoted model literals remain opaque.
-const residentStateToken = /"(?:\\.|[^"\\])*"|\bS\[(\d+)\]|\bF\.time\b/g;
-const residentDirtyState = /^SD\[(\d+)\] \|= (-?\d+);$/;
+// The lowering pass records frame operands before register compaction. Control
+// characters are escaped in model literals, so these private operand references
+// can travel through expression composition without inspecting JavaScript syntax.
+type FrameOperand =
+  | { kind: 'state' | 'dirty'; slot: number; source: string }
+  | { kind: 'time' | 'host' | 'helper'; source: string };
+type FrameLine = readonly (string | FrameOperand)[];
+type CallEffects = { readonly slots: ReadonlySet<number>; readonly usesTime: boolean };
 
 /** A bounded shard only benefits from keeping state live if execution can return to a case. */
-function residentHasLoop(entries: readonly Instruction[], pcIndex: number): boolean {
+function residentHasLoop(entries: readonly Instruction[]): boolean {
   const byPc = new Map(entries.map((entry) => [entry.pcValue, entry]));
   const visited = new Set<Instruction>();
   for (const entry of entries) {
@@ -2351,7 +2345,7 @@ function residentHasLoop(entries: readonly Instruction[], pcIndex: number): bool
       if (path.has(cursor)) return true;
       path.add(cursor);
       if (cursor.nextPcValue === cursor.pcValue) return true;
-      cursor = preferredSuccessor(cursor, byPc, `S[${pcIndex}] = `);
+      cursor = preferredSuccessor(cursor, byPc);
     }
     for (const member of path) visited.add(member);
   }
@@ -2360,7 +2354,9 @@ function residentHasLoop(entries: readonly Instruction[], pcIndex: number): bool
 
 /** Keep frequently accessed scalar state live across entries in one resident shard. */
 class ResidentState {
-  private readonly locals = new Map<number, { name: string; bit: number }>();
+  private readonly locals = new Map<number, { name: string; word: string; bit: number }>();
+  private readonly dirtyWords: string[];
+  private readonly clearDirty: string;
 
   static forShard(
     entries: readonly Instruction[],
@@ -2370,37 +2366,35 @@ class ResidentState {
       binding.host !== true ||
       entries.length < 2 ||
       entries.some((entry) => entry.isolated) ||
-      !residentHasLoop(entries, binding.pc.index)
+      !residentHasLoop(entries)
     )
       return;
     const score = new Map<number, number>();
     for (const entry of entries) {
       const pc = binding.pc.index;
       score.set(pc, (score.get(pc) ?? 0) + 2);
-      for (const line of [...entry.guard, ...entry.prefix, ...entry.suffix]) {
-        if (!line.includes('S[')) continue;
-        for (const [, index] of line.matchAll(residentStateToken))
-          if (index !== undefined) {
-            const slot = Number(index);
-            score.set(slot, (score.get(slot) ?? 0) + 1);
-          }
-      }
-    }
-    for (const entry of entries)
+      for (const [slot, uses] of entry.frameUses) score.set(slot, (score.get(slot) ?? 0) + uses);
       for (const accesses of entry.stateCalls.values())
-        for (const index of accesses.slots)
-          if (score.has(index)) score.set(index, score.get(index)! - 4);
+        for (const slot of accesses.slots) score.set(slot, (score.get(slot) ?? 0) - 2); // flush and reload around the call
+    }
     const indices = [...score]
-      .filter(([, uses]) => uses >= 8)
+      .filter(([, uses]) => uses > 2) // one initial load and one final publication
       .sort(([left, a], [right, b]) => b - a || left - right)
-      .slice(0, 6)
       .map(([index]) => index);
     if (indices.length !== 0) return new ResidentState(indices);
   }
 
   private constructor(indices: readonly number[]) {
+    this.dirtyWords = Array.from({ length: Math.ceil(indices.length / 32) }, (_, word) =>
+      word === 0 ? 'localDirty' : `localDirty${word}`,
+    );
+    this.clearDirty = this.dirtyWords.map((word) => `${word} = 0`).join(', ');
     for (const [ordinal, index] of indices.entries())
-      this.locals.set(index, { name: `s${index}`, bit: 1 << ordinal });
+      this.locals.set(index, {
+        name: `s${index}`,
+        word: this.dirtyWords[ordinal >>> 5]!,
+        bit: 1 << (ordinal & 31),
+      });
   }
 
   slot(index: number): string | undefined {
@@ -2409,15 +2403,15 @@ class ResidentState {
 
   prelude(): string {
     const locals = [...this.locals].map(([index, { name }]) => `${name} = S[${index}]`);
-    return `let localDirty = 0, checkpointResult, shardTime = F.time, ${locals.join(', ')};`;
+    return `let ${this.clearDirty}, checkpointResult, shardTime = F.time, ${locals.join(', ')};`;
   }
 
   private flush(accesses?: ReadonlySet<number>): string[] {
-    return [...this.locals].flatMap(([index, { name, bit }]) =>
+    return [...this.locals].flatMap(([index, { name, word, bit }]) =>
       accesses !== undefined && !accesses.has(index)
         ? []
         : [
-            `localDirty & ${bit} && (S[${index}] = ${name}, SD[${index >>> 5}] |= ${1 << (index & 31)}, localDirty &= ~${bit})`,
+            `${word} & ${bit} && (S[${index}] = ${name}, SD[${index >>> 5}] |= ${1 << (index & 31)}, ${word} &= ~${bit})`,
           ],
     );
   }
@@ -2430,7 +2424,7 @@ class ResidentState {
 
   private commit(): string {
     const values = [...this.locals.values()].map(({ name }) => name);
-    return `localDirty && commitState(S, SD, localDirty, ${values.join(', ')})`;
+    return `(${this.dirtyWords.join(' | ')}) && commitState(S, SD, ${this.dirtyWords.join(', ')}, ${values.join(', ')})`;
   }
 
   exit(): string[] {
@@ -2440,10 +2434,10 @@ class ResidentState {
   helper(): string[] {
     const values = [...this.locals.values()].map(({ name }) => name);
     return [
-      `function commitState(S, SD, localDirty, ${values.join(', ')}) {`,
+      `function commitState(S, SD, ${this.dirtyWords.join(', ')}, ${values.join(', ')}) {`,
       ...[...this.locals].map(
-        ([index, { name, bit }]) =>
-          `if (localDirty & ${bit}) { S[${index}] = ${name}; ${dirty('SD', index)} }`,
+        ([index, { name, word, bit }]) =>
+          `if (${word} & ${bit}) { S[${index}] = ${name}; ${dirty('SD', index)} }`,
       ),
       '}',
     ];
@@ -2452,7 +2446,7 @@ class ResidentState {
   checkpoint(call: string): string {
     return `(${[
       this.commit(),
-      'localDirty = 0',
+      this.clearDirty,
       'F.time = shardTime',
       `checkpointResult = ${call}`,
       'shardTime = F.time',
@@ -2461,44 +2455,52 @@ class ResidentState {
     ].join(', ')})`;
   }
 
-  body(lines: readonly string[], entry: Instruction): string[] {
-    const output: string[] = [];
-    for (const line of lines) {
-      const dirtyState = residentDirtyState.exec(line);
-      if (dirtyState !== null) {
-        const [, word, mask] = dirtyState;
-        const slot = this.locals.get(Number(word) * 32 + 31 - Math.clz32(Number(mask)));
-        if (slot !== undefined) {
-          output.push(`localDirty |= ${slot.bit};`);
-          continue;
+  dirty(slot: number): string {
+    const local = this.locals.get(slot);
+    return local ? `${local.word} |= ${local.bit};` : dirty('SD', slot);
+  }
+
+  call(line: string, effects?: CallEffects): string[] {
+    if (!effects)
+      return [
+        ...this.exit(),
+        this.clearDirty + ';',
+        line,
+        'shardTime = F.time;',
+        ...this.reload().map((s) => s + ';'),
+      ];
+    return [
+      ...(effects.usesTime ? ['F.time = shardTime;'] : []),
+      ...this.flush(effects.slots).map((s) => s + ';'),
+      line,
+      ...this.reload(effects.slots).map((s) => s + ';'),
+    ];
+  }
+
+  render(parts: FrameLine, entry: Instruction): string[] {
+    let call = false,
+      effects: CallEffects | undefined;
+    const line = parts
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        switch (part.kind) {
+          case 'state':
+            return this.slot(part.slot) ?? part.source;
+          case 'dirty':
+            return this.dirty(part.slot);
+          case 'time':
+            return 'shardTime';
+          case 'host':
+            call = true;
+            return part.source;
+          case 'helper':
+            call = true;
+            effects = entry.stateCalls.get(part.source);
+            return part.source;
         }
-      }
-      const call = line.includes('(F') ? /\b(C\[\d+\])\(F\b/.exec(line) : null;
-      const helper = call === null ? undefined : entry.stateCalls.get(call[1]!);
-      const external =
-        /\b(?:F\.(?:host\.|writePinIntent\(|writeCode\()|outlined\d+\()/.test(line) ||
-        (call !== null && helper === undefined);
-      if (external) output.push(...this.exit(), 'localDirty = 0;');
-      else if (helper !== undefined) {
-        if (helper.usesTime) output.push('F.time = shardTime;');
-        output.push(...this.flush(helper.slots).map((operation) => `${operation};`));
-      }
-      output.push(
-        line.includes('S[') || line.includes('F.time')
-          ? line.replace(residentStateToken, (text, index: string | undefined) =>
-              text === 'F.time'
-                ? 'shardTime'
-                : index === undefined
-                  ? text
-                  : (this.slot(Number(index)) ?? text),
-            )
-          : line,
-      );
-      if (external) output.push('shardTime = F.time;');
-      if (external || helper !== undefined)
-        output.push(...this.reload(helper?.slots).map((operation) => `${operation};`));
-    }
-    return output;
+      })
+      .join('');
+    return call ? this.call(line, effects) : [line];
   }
 }
 
@@ -2510,7 +2512,7 @@ function residentShardProgram(
 ): string[] {
   const registers = Array.from({ length: shard.maxSlots }, (_, index) => `v${index}`);
   const stepInside = residentPcSpan(shard.entries);
-  const orderedEntries = orderShardEntries(shard.entries, binding.pc.index);
+  const orderedEntries = orderShardEntries(shard.entries);
   const state = ResidentState.forShard(orderedEntries, binding);
   const outlined: string[][] = [];
   const lines = [
@@ -2523,21 +2525,18 @@ function residentShardProgram(
   ];
   orderedEntries.forEach((entry, index) => {
     const fallthrough = orderedEntries[index + 1];
-    const prefix = [
-      ...entry.guard,
-      `S[${binding.pc.index}] = ${entry.nextPc};`,
-      dirty('SD', binding.pc.index),
-      ...entry.outlinePrefix(outlined),
-    ];
     lines.push(
       `case ${entry.pc}: {`,
       ...(traceHead === entry.pcValue
         ? [`if (!enterTraceHead) return ${traceHead}; enterTraceHead = false;`]
         : []),
       ...entry.barrier,
-      ...(state?.body(prefix, entry) ?? prefix),
+      ...entry.render(entry.guard, state),
+      `${state?.slot(binding.pc.index) ?? `S[${binding.pc.index}]`} = ${entry.nextPc};`,
+      state?.dirty(binding.pc.index) ?? dirty('SD', binding.pc.index),
+      ...entry.outlinePrefix(outlined, state),
       ...elapsed(entry, entry.resumeId, binding.host === true, state),
-      ...(state?.body(entry.suffix, entry) ?? entry.suffix),
+      ...entry.render(entry.suffix, state),
       entry.isolated ? publish : residentStepFinish(entry, stepInside, binding, fallthrough, state),
       '}',
     );
@@ -2711,7 +2710,7 @@ function residentProgram(
   artifact: ArtifactCacheState,
   context: ArtifactBindingContext,
 ): DirectJitProgram | undefined {
-  syncResidentShards(state, entries, shardSize, binding.pc.index);
+  syncResidentShards(state, entries, shardSize);
   if (!state.shards.length) return undefined;
   for (const shard of state.shards) {
     if (
@@ -2898,10 +2897,63 @@ class Instruction {
   readonly writeStates = new Set<string>();
   readonly readMemories = new Set<string>();
   readonly writeMemories = new Set<string>();
-  readonly stateCalls = new Map<
-    string,
-    { readonly slots: ReadonlySet<number>; readonly usesTime: boolean }
-  >();
+  readonly stateCalls = new Map<string, CallEffects>();
+  readonly targets = new Set<number>();
+  readonly frameUses = new Map<number, number>();
+  private callsHost = false;
+  private readonly operands: FrameOperand[] = [];
+  private readonly frameLines = new Map<readonly string[], Map<number, FrameLine>>();
+
+  private operand(part: FrameOperand): string {
+    if (part.kind === 'host') this.callsHost = true;
+    if (this.fn || this.binding.host !== true) return part.source;
+    return '\x01' + (this.operands.push(part) - 1) + '\x02';
+  }
+  private stateRef(slot: number): string {
+    return this.operand({ kind: 'state', slot, source: `S[${slot}]` });
+  }
+  private stateDirty(slot: number): string {
+    return this.operand({ kind: 'dirty', slot, source: dirty('SD', slot) });
+  }
+  private timeRef(): string {
+    return this.operand({ kind: 'time', source: 'F.time' });
+  }
+  private hostRef(source: string): string {
+    return this.operand({ kind: 'host', source });
+  }
+  private resolveOperands(lines: string[]): void {
+    let indexed: Map<number, FrameLine> | undefined;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (!line.includes('\x01')) continue;
+      const parts: (string | FrameOperand)[] = [];
+      let at = 0;
+      for (let start = line.indexOf('\x01'); start >= 0; start = line.indexOf('\x01', at)) {
+        const end = line.indexOf('\x02', start + 1);
+        const operand = this.operands[Number(line.slice(start + 1, end))]!;
+        parts.push(line.slice(at, start), operand);
+        if (operand.kind === 'state')
+          this.frameUses.set(operand.slot, (this.frameUses.get(operand.slot) ?? 0) + 1);
+        at = end + 1;
+      }
+      parts.push(line.slice(at));
+      (indexed ??= new Map()).set(i, parts);
+      lines[i] = parts.map((part) => (typeof part === 'string' ? part : part.source)).join('');
+    }
+    if (indexed) this.frameLines.set(lines, indexed);
+  }
+  render(lines: string[], state?: ResidentState, start = 0, end = lines.length): readonly string[] {
+    const indexed = state && this.frameLines.get(lines);
+    if (!indexed || !state)
+      return start === 0 && end === lines.length ? lines : lines.slice(start, end);
+    const result: string[] = [];
+    for (let i = start; i < end; i++) {
+      const parts = indexed.get(i);
+      if (parts) result.push(...state.render(parts, this));
+      else result.push(lines[i]!);
+    }
+    return result;
+  }
   private usesTime = false;
   slots: string[] = [];
   /** Emitted source characters (bodies and guard); bounds the size of one generated function. */
@@ -3027,10 +3079,10 @@ class Instruction {
           : undefined;
 
       this.guard.push(
-        `if (S[${delay.counter}] > 1) {`,
+        `if (${this.stateRef(delay.counter)} > 1) {`,
         // Fold only the rounds that end before the horizon: the deadline split stays exact,
         // and a short horizon still makes progress instead of failing to skip at all.
-        `let rounds = Math.min(S[${delay.counter}] - 1, Math.floor((deadline - F.time) / ${delay.cycles}));`,
+        `let rounds = Math.min(${this.stateRef(delay.counter)} - 1, Math.floor((deadline - ${this.timeRef()}) / ${delay.cycles}));`,
       );
       if (paced !== undefined)
         this.guard.push(
@@ -3039,22 +3091,25 @@ class Instruction {
           // advances SysTick / the UART bit clock exactly up to that boundary. A remaining
           // budget of zero fits no complete round: fold nothing and let the real tail activate
           // the service.
-          `if (S[${paced.active}]) {`,
-          `const remaining = Math.max(0, S[${paced.period}] - S[${paced.state}]);`,
+          `if (${this.stateRef(paced.active)}) {`,
+          `const remaining = Math.max(0, ${this.stateRef(paced.period)} - ${this.stateRef(paced.state)});`,
           `rounds = Math.min(rounds, remaining > 0 ? Math.floor((remaining - 1) / ${delay.cycles}) : 0);`,
           '}',
         );
       this.guard.push(
         'if (rounds > 0) {',
-        `F.time += rounds * ${delay.cycles};`,
-        'if (F.time > 7200000000000000) throw new RangeError("Time out of range");',
-        `S[${delay.counter}] = S[${delay.counter}] - rounds;`,
-        dirty('SD', delay.counter),
+        `${this.timeRef()} += rounds * ${delay.cycles};`,
+        `if (${this.timeRef()} > 7200000000000000) throw new RangeError("Time out of range");`,
+        `${this.stateRef(delay.counter)} = ${this.stateRef(delay.counter)} - rounds;`,
+        this.stateDirty(delay.counter),
         ...(paced !== undefined
-          ? [`S[${paced.state}] += rounds * ${delay.cycles};`, dirty('SD', paced.state)]
+          ? [
+              `${this.stateRef(paced.state)} += rounds * ${delay.cycles};`,
+              this.stateDirty(paced.state),
+            ]
           : []),
         '}',
-        'if (F.time >= deadline) { F.time = deadline; return "deadline"; }',
+        `if (${this.timeRef()} >= deadline) { ${this.timeRef()} = deadline; return "deadline"; }`,
         '}',
       );
     }
@@ -3077,8 +3132,8 @@ class Instruction {
           if (this.terminated) throw unsupported;
           const delay = this.delay(operation.delay);
           output.push(
-            `S[${this.binding.pc.index}] = H.checkPc(${this.value(operation.target)});`,
-            dirty('SD', this.binding.pc.index),
+            `${this.stateRef(this.binding.pc.index)} = H.checkPc(${this.value(operation.target)});`,
+            this.stateDirty(this.binding.pc.index),
           );
           this.terminate(delay);
           output = this.suffix;
@@ -3111,6 +3166,8 @@ class Instruction {
     )
       throw unsupported;
     this.compact();
+    for (const lines of [this.guard, this.prefix, this.suffix]) this.resolveOperands(lines);
+    this.operands.length = 0;
     this.barrier = this.emitBarrier();
     let size = 0;
     let statements = 0;
@@ -3140,6 +3197,9 @@ class Instruction {
       readMemories: this.readMemories,
       writeMemories: this.writeMemories,
       stateCalls: this.stateCalls,
+      targets: this.targets,
+      frameLines: this.frameLines,
+      frameUses: this.frameUses,
       slots: this.slots,
       size: this.size,
       statements: this.statements,
@@ -3254,7 +3314,7 @@ class Instruction {
   }
 
   /** Keep the short path in the resident step function, without changing shard placement. */
-  outlinePrefix(helpers: string[][]): readonly string[] {
+  outlinePrefix(helpers: string[][], state?: ResidentState): readonly string[] {
     if (
       // A labeled body makes `break exit` visible to this function; outlining would move it
       // into a nested function where that label is out of scope.
@@ -3264,7 +3324,7 @@ class Instruction {
       this.isolated ||
       !this.outlineBranches
     )
-      return this.prefix;
+      return this.render(this.prefix, state);
 
     const lines: string[] = [];
     const slots = this.slots.join(',');
@@ -3275,12 +3335,12 @@ class Instruction {
     for (const { start, end } of this.outlineBranches.sort((a, b) => a.start - b.start)) {
       if (start < cursor) continue;
       const name = `outlined${helpers.length}`;
-      lines.push(...this.prefix.slice(cursor, start));
+      lines.push(...this.render(this.prefix, state, cursor, start));
       const call = `${name}(${params});`;
       if (slots) {
-        lines.push(`const result = ${call}`);
+        lines.push(...(state?.call(`const result = ${call}`) ?? [`const result = ${call}`]));
         this.slots.forEach((slot, index) => lines.push(`${slot} = result[${index}];`));
-      } else lines.push(call);
+      } else lines.push(...(state?.call(call) ?? [call]));
       // Compact slot names are already fixed. Pass them by value and copy them back
       // on normal return. State and memory banks (including dirty masks) are shared
       // directly, so completed writes remain visible if the helper throws.
@@ -3292,7 +3352,7 @@ class Instruction {
       ]);
       cursor = end;
     }
-    lines.push(...this.prefix.slice(cursor));
+    lines.push(...this.render(this.prefix, state, cursor));
     return lines;
   }
 
@@ -3678,7 +3738,7 @@ class Instruction {
       }
       case 'read': {
         if (operation.resource !== 'state') return false;
-        values.set(operation.result, `S[${this.state(operation.name, false)}]`);
+        values.set(operation.result, `${this.stateRef(this.state(operation.name, false))}`);
         return true;
       }
       case 'localRead': {
@@ -3783,8 +3843,8 @@ class Instruction {
           throw unsupported;
         const delay = this.delay(operation.delay);
         lines.push(
-          `S[${this.binding.pc.index}] = H.checkPc(${this.value(operation.target)});`,
-          dirty('SD', this.binding.pc.index),
+          `${this.stateRef(this.binding.pc.index)} = H.checkPc(${this.value(operation.target)});`,
+          this.stateDirty(this.binding.pc.index),
           `${this.exitDuration} = ${delay.value};`,
           `break ${this.exitLabel};`,
         );
@@ -3861,7 +3921,12 @@ class Instruction {
             ),
             usesTime: compiled.body.usesTime,
           });
-        const call = `${compiled.target}(F${args.map((arg) => `, ${arg}`).join('')})`;
+        if (compiled.body.callsHost) this.callsHost = true;
+        const target = this.operand({
+          kind: compiled.body.callsHost ? 'host' : 'helper',
+          source: compiled.target,
+        });
+        const call = `${target}(F${args.map((arg) => `, ${arg}`).join('')})`;
         if (operation.kind === 'callValue') assign(call);
         else lines.push(`${call};`);
         break;
@@ -3884,15 +3949,19 @@ class Instruction {
       }
       case 'read':
         if (operation.resource !== 'state') throw unsupported;
-        assign(`S[${this.state(operation.name, false)}]`);
+        assign(`${this.stateRef(this.state(operation.name, false))}`);
         break;
       case 'write': {
         const index = this.state(operation.name, true);
+        if (index === this.binding.pc.index && lines === this.prefix) {
+          const target = this.folded.get(operation.value)?.value;
+          if (typeof target === 'number' && Number.isSafeInteger(target)) this.targets.add(target);
+        }
         const word = index >>> 5;
         const mask = (1 << (index & 31)) >>> 0;
         lines.push(
-          `S[${index}] = ${this.value(operation.value)};`,
-          dirty('SD', index),
+          `${this.stateRef(index)} = ${this.value(operation.value)};`,
+          this.stateDirty(index),
           `if (BS[${word}] & ${mask}) F.publishPending = true;`,
         );
         break;
@@ -3931,11 +4000,11 @@ class Instruction {
         break;
       case 'send':
         lines.push(
-          `F.host.send(${this.capture(operation.channel)}, ${this.value(operation.value)});`,
+          `${this.hostRef('F.host.send')}(${this.capture(operation.channel)}, ${this.value(operation.value)});`,
         );
         break;
       case 'notify':
-        lines.push(`F.host.notify(${this.capture(operation.notification)});`);
+        lines.push(`${this.hostRef('F.host.notify')}(${this.capture(operation.notification)});`);
         break;
       case 'readSample': {
         if (operation.pin.kind !== 'pin') throw unsupported;
@@ -3944,18 +4013,20 @@ class Instruction {
           assign(`P[${pinIndex}].sample`);
           break;
         }
-        assign(`F.host.sample(${this.capture(operation.pin.name)})`);
+        assign(`${this.hostRef('F.host.sample')}(${this.capture(operation.pin.name)})`);
         break;
       }
       case 'writeIntent': {
         if (operation.pin.kind !== 'pin') throw unsupported;
         const pinIndex = this.binding.pins?.get(operation.pin.name);
         if (validIndex(pinIndex)) {
-          lines.push(`F.writePinIntent(${pinIndex}, ${this.value(operation.value)});`);
+          lines.push(
+            `${this.hostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)});`,
+          );
           break;
         }
         lines.push(
-          `F.host.intent(${this.capture(operation.pin.name)}, ${this.value(operation.value)});`,
+          `${this.hostRef('F.host.intent')}(${this.capture(operation.pin.name)}, ${this.value(operation.value)});`,
         );
         break;
       }
@@ -3974,12 +4045,12 @@ class Instruction {
         ) {
           const rSlot = this.resistorSlot(operation.to.name, folded.value);
           assign(
-            `(R[${rSlot}] ?? (R[${rSlot}] = F.host.resistor(${this.capture(operation.to.name)}, ${folded.text})))`,
+            `(R[${rSlot}] ?? (R[${rSlot}] = ${this.hostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${folded.text})))`,
           );
           break;
         }
         assign(
-          `F.host.resistor(${this.capture(operation.to.name)}, ${this.value(operation.resistance)})`,
+          `${this.hostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${this.value(operation.resistance)})`,
         );
         break;
       }
@@ -4021,16 +4092,16 @@ class Instruction {
       case 'now':
         // The frame clock already holds this board time; host.now() would lag it.
         this.usesTime = true;
-        assign('F.time');
+        assign(this.timeRef());
         break;
       case 'random':
-        assign('F.host.random()');
+        assign(`${this.hostRef('F.host.random')}()`);
         break;
       case 'assert': {
         const message =
           operation.message === undefined ? 'undefined' : this.message(operation.message);
         lines.push(
-          `if (!${this.condition(operation.condition)}) F.host.assert(false, ${message});`,
+          `if (!${this.condition(operation.condition)}) ${this.hostRef('F.host.assert')}(false, ${message});`,
         );
         break;
       }
@@ -4075,7 +4146,7 @@ class Instruction {
         if (operation.memory.kind === 'memory' && this.tracksCodeWrite(operation.memory.name)) {
           this.usesTime = true;
           lines.push(
-            `F.writeCode(${index}, "store8", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
+            `${this.hostRef('F.writeCode')}(${index}, "store8", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
           );
           break;
         }
@@ -4112,7 +4183,7 @@ class Instruction {
         if (operation.memory.kind === 'memory' && this.tracksCodeWrite(operation.memory.name)) {
           this.usesTime = true;
           lines.push(
-            `F.writeCode(${index}, "${operation.kind}", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
+            `${this.hostRef('F.writeCode')}(${index}, "${operation.kind}", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
           );
           break;
         }
@@ -6818,7 +6889,7 @@ class DirectJitSessionImpl implements DirectJitSession {
       const instruction = record.instruction;
       if (instruction !== undefined && !this.sharedRoutes.has(pc)) entries.push(instruction);
     }
-    syncResidentShards(this.state, entries, this.shardSize, this.binding.pc.index);
+    syncResidentShards(this.state, entries, this.shardSize);
     try {
       this.compileShards();
     } catch (error) {
@@ -6932,7 +7003,7 @@ class DirectJitSessionImpl implements DirectJitSession {
   private appendPending(pending: Instruction[]): void {
     if (!pending.length) return;
     pending.sort((left, right) => left.pcValue - right.pcValue);
-    const chains = buildEntryChains(pending, this.binding.pc.index);
+    const chains = buildEntryChains(pending);
     for (const chain of chains) {
       const chainSize = chain.reduce((sum, entry) => sum + entry.size, 0);
       const tail = this.state.shards[this.state.shards.length - 1];
@@ -7042,7 +7113,7 @@ class DirectJitSessionImpl implements DirectJitSession {
     const entries: Instruction[] = [];
     for (const record of this.state.entries.values())
       if (record.instruction !== undefined) entries.push(record.instruction);
-    syncResidentShards(this.state, entries, this.shardSize, this.binding.pc.index);
+    syncResidentShards(this.state, entries, this.shardSize);
     this.compileShards();
     this.routes.clear();
     this.resumes.clear();

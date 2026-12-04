@@ -1,6 +1,11 @@
-import { decline, recordPixelPath, writesChipSelect } from '../../src/runtime/direct-trace.mjs';
+import {
+  defaultTracePolicy,
+  decline,
+  recordWritePath,
+  writesState,
+} from '../../src/runtime/direct-trace.mjs';
 
-export function installGpioRegions(board, { loops = false } = {}) {
+export function installGpioRegions(board, { loops = false, hints } = {}) {
   const [jit] = board.jits;
   if (
     board.execution !== 'throughput' ||
@@ -10,29 +15,32 @@ export function installGpioRegions(board, { loops = false } = {}) {
   )
     throw Error('Expected the fused CT117E throughput board');
   const routes = jit.direct.session.routes;
-  const version = jit.instance.codeVersion('code'),
+  const recordingJit = jit.traceHints ? jit : { ...jit, traceHints: hints };
+  const { timing, writes } = recordingJit.traceHints;
+  const policy = board.directTracePolicy ?? defaultTracePolicy;
+  const version = jit.instance.codeVersion(jit.options.code),
     revision = jit.revision,
     layout = jit.directLayout.states;
   const [pcSlot, active, tick, pending, services] = [
-    'pc',
-    'tickActive',
-    'tickPs',
-    'pendingPs',
-    'serviceMask',
+    jit.options.pc,
+    timing.active,
+    timing.deadline,
+    timing.elapsed,
+    timing.blocked,
   ].map((name) => layout.get(name));
   if ([pcSlot, active, tick, pending, services].some((slot) => slot === undefined))
     throw Error('Missing CT117E timing state');
-  const flashSize = jit.instance.memory('code').length;
-  const indexSlot = layout.get('index');
+
+  const indexSlot = layout.get(writes.when?.state);
   // Account in guest time so replay and promotion are identical on faster hosts.
-  // Both tiers and all heads share the six recording attempts in each window.
+  // Both tiers and all heads share recording attempts in each window.
   let refillAt = 0,
     remaining = 0;
   function admitSample(time) {
     if (!loops) return true;
     if (time >= refillAt) {
-      remaining = 6;
-      refillAt = time + 25e9;
+      remaining = policy.recordingBudget;
+      refillAt = time + policy.refillPs;
     }
     if (!remaining) return false;
     remaining--;
@@ -50,10 +58,9 @@ export function installGpioRegions(board, { loops = false } = {}) {
   if (loops) stats.pixel = makeStats();
   for (const [pc, entry] of jit.cache) {
     if (
-      pc < 0x08000000 ||
-      pc >= 0x08000000 + flashSize ||
+      entry.codeRegion?.memory !== jit.options.code ||
       !routes.has(pc) ||
-      !writesChipSelect(entry.body)
+      !writesState(entry.body, writes.entryState)
     )
       continue;
     const ordinary = routes.get(pc);
@@ -74,21 +81,20 @@ export function installGpioRegions(board, { loops = false } = {}) {
         }
         if (!rounds) {
           misses++;
-          // On the CT117E only LCD register 0x22 accepts pixel data. This hint
-          // controls recording; the emitted path still guards the model's branches.
+          // The optional model predicate admits samples. Replay guards every branch.
           if (
             misses >= nextSample &&
-            recordings < 48 &&
-            paths.length < 12 &&
-            (!loops || indexSlot === undefined || frame.states[indexSlot] === 0x22) &&
+            recordings < policy.maxRecordings &&
+            paths.length < policy.maxPaths &&
+            (!loops || indexSlot === undefined || frame.states[indexSlot] === writes.when.equals) &&
             admitSample(frame.time)
           ) {
             recordings++;
             counters.recordings++;
-            nextSample = misses + Math.min(2 ** (recordings - 1), 16384);
+            nextSample = misses + Math.min(2 ** (recordings - 1), policy.reviewCalls);
             const started = globalThis.performance.now();
             try {
-              const run = recordPixelPath(jit, frame, pc, repeat);
+              const run = recordWritePath(recordingJit, frame, pc, repeat, policy);
               rounds = run(frame, limit);
               if (rounds) {
                 paths.push(run);
@@ -115,7 +121,7 @@ export function installGpioRegions(board, { loops = false } = {}) {
       if (
         jit.directStale ||
         jit.revision !== revision ||
-        jit.instance.codeVersion('code') !== version ||
+        jit.instance.codeVersion(jit.options.code) !== version ||
         f.states[services] ||
         f.resume ||
         f.stopAfterInstruction ||

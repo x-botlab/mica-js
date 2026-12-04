@@ -5,7 +5,7 @@ import { genericBodyStats } from '../runtime/execution';
 import type { Instance } from '../runtime/instance';
 import { directJitStats, type JitRuntimeHost } from '../runtime/jit';
 import type { Jit } from '../runtime/state';
-import { SimulationError, type BoardOptions } from '../types';
+import { SimulationError, type BoardOptions, type JitTraceHints } from '../types';
 import type { JitDelay, JitDirectTiming, JitLoopAddress, JitOptions, JitTranslate } from '../types';
 
 /**
@@ -31,6 +31,9 @@ const CODE = 16;
 const SRAM = 32;
 
 interface HarnessOptions {
+  readonly traceHints?: JitTraceHints;
+  readonly directTracePolicy?: BoardOptions['directTracePolicy'];
+  readonly pcName?: string;
   readonly name?: string;
   readonly translate: JitTranslate;
   readonly configure?: (builder: ReturnType<typeof createDeviceBuilder>) => void;
@@ -62,7 +65,7 @@ function createHarness(options: HarnessOptions): Harness {
   builder.memory({ name: 'sram', length: SRAM });
   builder.memory({ name: 'psw', length: 1 });
   for (const state of [
-    'pc',
+    options.pcName ?? 'pc',
     'prefix',
     'terminal',
     'observed',
@@ -82,7 +85,7 @@ function createHarness(options: HarnessOptions): Harness {
         const registration = context.attachJit({
           entry: name,
           code: 'code',
-          pc: 'pc',
+          pc: options.pcName ?? 'pc',
           ...(options.directTiming === undefined ? {} : { directTiming: options.directTiming }),
           ...(options.translationIdentity === undefined
             ? {}
@@ -102,6 +105,7 @@ function createHarness(options: HarnessOptions): Harness {
           ...(options.functions === undefined ? {} : { functions: options.functions }),
           translate: options.translate,
         });
+        if (options.traceHints) registration.configureTraces!(options.traceHints);
         try {
           context.loadBytes('code', options.load ?? new Uint8Array([1]));
         } catch (cause) {
@@ -115,7 +119,10 @@ function createHarness(options: HarnessOptions): Harness {
   const board = createBoard(
     library,
     { instances: [{ id: name, type: name }], nets: [] },
-    { execution: options.execution ?? 'throughput' },
+    {
+      execution: options.execution ?? 'throughput',
+      ...(options.directTracePolicy && { directTracePolicy: options.directTracePolicy }),
+    },
   );
   const instance = (board as unknown as { instances: readonly Instance[] }).instances[0]!;
   return {
@@ -1384,38 +1391,43 @@ describe('direct artifact reuse', () => {
 
 it('promotes a repeating LCD trace and restores ordinary dispatch when the pixel stream ends', () => {
   const configure: NonNullable<HarnessOptions['configure']> = (builder) => {
-    builder.memory({ name: 'gram', length: 2 });
-    builder.state({ name: 'tickActive', type: types.bool, initial: false });
+    builder.memory({ name: 'buffer', length: 2 });
+    builder.state({ name: 'timerOn', type: types.bool, initial: false });
     for (const name of [
-      'index',
-      'serviceMask',
-      'pendingPs',
-      'tickPs',
-      'cpuCyclePs',
-      'fusedWire18',
-      'fusedGramStores',
+      'command',
+      'busy',
+      'timerAccum',
+      'alarm',
+      'period',
+      'startTransfer',
+      'writeCount',
     ])
-      builder.state({ name, type: types.number, initial: name === 'index' ? 0x22 : 0 });
+      builder.state({ name, type: types.number, initial: name === 'command' ? 7 : 0 });
   };
   const translate: JitTranslate = ({ pc }, block) => {
     block.instruction({ pc, nextPc: pc + 1 }, (body) => {
       if (pc === 64) {
-        body.writeState('fusedWire18', body.constant(types.number, 0));
+        body.writeState('startTransfer', body.constant(types.number, 0));
       } else {
         body.if(
           body.equal(
             types.number,
-            body.readState('index', types.number),
-            body.constant(types.number, 0x22),
+            body.readState('command', types.number),
+            body.constant(types.number, 7),
           ),
           (pixel) => {
-            const stores = pixel.readState('fusedGramStores', types.number);
-            pixel.store16le('gram', pixel.constant(types.number, 0), stores);
-            pixel.writeState('fusedGramStores', pixel.add(stores, pixel.constant(types.number, 1)));
+            const stores = pixel.readState('writeCount', types.number);
+            pixel.store8('buffer', pixel.constant(types.number, 0), stores);
+            pixel.store8(
+              'buffer',
+              pixel.constant(types.number, 1),
+              pixel.constant(types.number, 42),
+            );
+            pixel.writeState('writeCount', pixel.add(stores, pixel.constant(types.number, 1)));
           },
         );
       }
-      body.writeState('pc', body.constant(types.number, pc === 0 ? 64 : 0));
+      body.writeState('cursor', body.constant(types.number, pc === 0 ? 64 : 0));
       body.elapse(200_000);
     });
     // Fill the first native shard so the return from PC 64 dispatches through its head.
@@ -1424,25 +1436,52 @@ it('promotes a repeating LCD trace and restores ordinary dispatch when the pixel
         block.instruction({ pc: cold, nextPc: cold + 1 }, (body) => body.elapse(200_000));
     return block.finish();
   };
-  const candidate = createHarness({ name: 'Ct117eM4', configure, translate, codeLength: 128 });
-  const ordinary = createHarness({ name: 'Control', configure, translate, codeLength: 128 });
+  const candidate = createHarness({
+    name: 'StreamWriter',
+    pcName: 'cursor',
+    traceHints: {
+      timing: {
+        cycle: 'period',
+        active: 'timerOn',
+        elapsed: 'timerAccum',
+        deadline: 'alarm',
+        blocked: 'busy',
+      },
+      writes: {
+        entryState: 'startTransfer',
+        activity: 'writeCount',
+        destination: 'buffer',
+        when: { state: 'command', equals: 7 },
+      },
+    },
+    configure,
+    translate,
+    codeLength: 128,
+  });
+  const ordinary = createHarness({
+    pcName: 'cursor',
+    name: 'Control',
+    configure,
+    translate,
+    codeLength: 128,
+  });
   const advance = (end: number) => {
     candidate.board.runUntil(end);
     ordinary.board.runUntil(end);
     expect([...candidate.instance.states]).toEqual([...ordinary.instance.states]);
-    expect(candidate.instance.memory('gram')).toEqual(ordinary.instance.memory('gram'));
+    expect(candidate.instance.memory('buffer')).toEqual(ordinary.instance.memory('buffer'));
   };
   try {
     advance(1);
-    expect(candidate.jit.direct!.pixelLoops).toBeUndefined();
+    expect(candidate.jit.direct!.writeLoops).toBeUndefined();
     advance(25e9);
     advance(25.5e9);
-    const stats = candidate.jit.direct!.pixelLoops!.stats;
+    const stats = candidate.jit.direct!.writeLoops!.stats;
     expect(stats.recordings, 'one busy interval is not a sustained stream').toBe(0);
     for (const end of [50e9, 60e9 + 1, 70e9]) advance(end);
     expect(stats.rounds).toBeGreaterThan(0);
-    expect(ordinary.jit.direct!.pixelLoops).toBeUndefined();
-    for (const h of [candidate, ordinary]) h.instance.host.write('index', 1);
+    expect(ordinary.jit.direct!.writeLoops).toBeUndefined();
+    for (const h of [candidate, ordinary]) h.instance.host.write('command', 1);
     advance(90e9);
     expect(stats.retired).toBeGreaterThan(0);
     const after = { ...stats };
@@ -1452,6 +1491,39 @@ it('promotes a repeating LCD trace and restores ordinary dispatch when the pixel
     candidate.dispose();
     ordinary.dispose();
   }
+});
+
+it('captures trace declarations and validates both the resource types and the recording budget at creation', () => {
+  const translate = spanTranslate(false);
+  const hints = {
+    writes: {
+      entryState: 'prefix',
+      activity: 'observed',
+      destination: 'sram',
+      when: { state: 'blockedFlag', equals: false },
+    },
+  };
+  const policy = { maxOperations: 17 };
+  const h = createHarness({ translate, traceHints: hints, directTracePolicy: policy });
+  try {
+    hints.writes.entryState = 'missing';
+    hints.writes.when.equals = true;
+    policy.maxOperations = 1;
+    expect(h.jit.traceHints?.writes?.entryState).toBe('prefix');
+    expect(h.jit.traceHints?.writes?.when?.equals).toBe(false);
+    expect((h.board as unknown as JitRuntimeHost).directTracePolicy.maxOperations).toBe(17);
+  } finally {
+    h.dispose();
+  }
+  expect(() => createHarness({ translate, traceHints: hints })).toThrow();
+  expect(() =>
+    createHarness({
+      translate,
+      traceHints: { timing: { elapsed: 'blockedFlag', deadline: 'observed' } },
+    }),
+  ).toThrow();
+  for (const n of [0, -1, 1.5, Infinity])
+    expect(() => createHarness({ translate, directTracePolicy: { maxOperations: n } })).toThrow();
 });
 
 it('folds stationary RAM polls up to a service or external write and resumes at the exact instruction', () => {
@@ -1480,12 +1552,12 @@ it('folds stationary RAM polls up to a service or external write and resumes at 
             });
           }
           const elapsed = body.add(
-            body.readState('pendingPs', types.number),
+            body.readState('sessionTicks', types.number),
             body.constant(types.number, quantum),
           );
-          body.writeState('pendingPs', elapsed);
+          body.writeState('sessionTicks', elapsed);
           body.if(body.greaterThanOrEqual(elapsed, body.constant(types.number, tick)), (yes) => {
-            yes.writeState('pendingPs', yes.constant(types.number, 0));
+            yes.writeState('sessionTicks', yes.constant(types.number, 0));
             yes.writeState(
               'observed',
               yes.add(yes.readState('observed', types.number), yes.constant(types.number, 1)),
@@ -1497,7 +1569,7 @@ it('folds stationary RAM polls up to a service or external write and resumes at 
     return block.finish();
   };
   const configure: NonNullable<HarnessOptions['configure']> = (builder) => {
-    builder.state({ name: 'pendingPs', type: types.number, initial: 0 });
+    builder.state({ name: 'sessionTicks', type: types.number, initial: 0 });
   };
   const candidate = createHarness({ configure, translate });
   const precise = createHarness({ configure, translate, execution: 'precise' });
@@ -1519,7 +1591,7 @@ it('folds stationary RAM polls up to a service or external write and resumes at 
         interrupts.push([
           h.board.time,
           currentPc(h.instance),
-          Number(h.instance.states.get('pendingPs')),
+          Number(h.instance.states.get('sessionTicks')),
         ]);
         h.instance.host.store('store8', 'sram', 1, 1);
       });

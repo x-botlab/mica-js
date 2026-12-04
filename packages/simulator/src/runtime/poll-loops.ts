@@ -3,9 +3,6 @@ import type { JitRuntimeHost } from './jit';
 import type { Jit } from './state';
 import { decline, recordPollingPath } from './direct-trace.mjs';
 
-const SAMPLE_PS = 1_000_000_000; // 1 ms of guest time
-const RETRY_PS = 250 * SAMPLE_PS;
-const MAX_HEADS = 4;
 type Lease = NonNullable<ReturnType<DirectJitSession['installTrace']>>;
 
 export class PollLoops {
@@ -29,7 +26,7 @@ export class PollLoops {
     // next guest-code entry in that case, irrespective of the host step size.
     this.nextSample = board.time + 1;
     if (jit.cache.get(pc)?.codeRegion?.memory !== jit.options.code || !session.has(pc)) return;
-    this.nextSample = board.time + SAMPLE_PS;
+    this.nextSample = board.time + board.directTracePolicy.samplePs;
     if (this.revision !== jit.revision) {
       this.retryAt.clear();
       this.revision = jit.revision;
@@ -38,7 +35,7 @@ export class PollLoops {
     this.previous = pc;
     if (pc !== previous || (this.retryAt.get(pc) ?? 0) > board.time) return;
     for (const [head, lease] of this.heads) if (!lease.active) this.heads.delete(head);
-    if (this.heads.has(pc) || this.heads.size >= MAX_HEADS) return;
+    if (this.heads.has(pc) || this.heads.size >= board.directTracePolicy.maxPollingHeads) return;
     this.probe(session, pc);
   }
 
@@ -70,7 +67,7 @@ export class PollLoops {
       if (!path) {
         this.stats.recordings++;
         try {
-          path = recordPollingPath(jit, frame, pc);
+          path = recordPollingPath(jit, frame, pc, board.directTracePolicy);
         } catch (cause) {
           if (cause !== decline) throw cause;
         }
@@ -89,9 +86,9 @@ export class PollLoops {
         }
         return pc;
       }
-      if (!path || ++misses >= 32) {
+      if (!path || ++misses >= board.directTracePolicy.missLimit) {
         lease?.dispose();
-        this.retryAt.set(pc, frame.time + RETRY_PS);
+        this.retryAt.set(pc, frame.time + board.directTracePolicy.retryPs);
       }
     };
     lease = session.installTrace(pc, attempt);

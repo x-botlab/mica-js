@@ -712,9 +712,9 @@ function resolveItstate(code, index, pc) {
     let cursor = start + 2;
     for (let slot = 0; slot < 4 && itstate !== 0; slot++) {
       if (cursor === index)
-        return { cond: itstate >> 4, after: advanceItstate(itstate), start: FLASH_BASE + start };
+        return { cond: itstate >> 4, after: advanceItstate(itstate), start: pc - index + start };
       if (cursor > index) break;
-      cursor += sizeAt(code, cursor, FLASH_BASE + cursor);
+      cursor += sizeAt(code, cursor, pc - index + cursor);
       itstate = advanceItstate(itstate);
     }
   }
@@ -741,15 +741,15 @@ function decodeAt(code, index, pc) {
 
 /**
  * Pure decoder used by tests and disassembly.
- * @param {Uint8Array} code flash image, indexed by `pc - FLASH_BASE`
+ * @param {Uint8Array} code flash image, indexed by `pc - flashBase`
  * @param {number} pc absolute address of the instruction
  */
-export function decodeThumb(code, pc) {
+export function decodeThumb(code, pc, flashBase = FLASH_BASE) {
   if (!code || typeof code.length !== 'number' || typeof code[0] !== 'number')
     throw new TypeError('decodeThumb requires the flash byte image');
-  if (!Number.isSafeInteger(pc) || pc < FLASH_BASE)
+  if (!Number.isSafeInteger(pc) || pc < flashBase)
     throw new RangeError('decodeThumb requires an absolute flash address');
-  return decodeAt(code, pc - FLASH_BASE, pc);
+  return decodeAt(code, pc - flashBase, pc);
 }
 // ---------------------------------------------------------------------------
 // Builder value helpers

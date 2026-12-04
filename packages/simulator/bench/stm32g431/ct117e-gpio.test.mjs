@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDeviceBuilder, createJitBlockBuilder, types } from '../../dist/model.js';
 import { installGpioRegions } from './ct117e-gpio.mjs';
-import { decline, recordPixelPath } from '../../src/runtime/direct-trace.mjs';
+import { defaultTracePolicy, decline, recordWritePath } from '../../src/runtime/direct-trace.mjs';
 
 // Use canonical block IR and a fallback sentinel to inspect the exact state the
 // ordinary route receives on a guard miss, before it executes its first write.
@@ -78,12 +78,28 @@ function makeScenario(loop = false, stackBody) {
     });
   }
   const slots = new Map(Object.keys(initial).map((name, i) => [name, i]));
-  const cache = new Map(block.finish().instructions.map((entry) => [entry.pc, entry]));
+  const cache = new Map(
+    block
+      .finish()
+      .instructions.map((entry) => [
+        entry.pc,
+        { ...entry, codeRegion: { memory: 'instructions' } },
+      ]),
+  );
   const routes = new Map([...cache.keys()].map((key) => [key, () => fallback]));
   const code = new Uint8Array(8);
   let version = 0;
   const jit = {
-    options: {},
+    options: { pc: 'pc', code: 'instructions' },
+    traceHints: {
+      timing: {
+        elapsed: 'pendingPs',
+        deadline: 'tickPs',
+        active: 'tickActive',
+        blocked: 'serviceMask',
+      },
+      writes: { entryState: 'fusedWire18', destination: 'gram' },
+    },
     revision: 0,
     direct: { session: { routes, has: (pc) => routes.has(pc) } },
     instance: { memory: () => code, codeVersion: () => version, isCodeMemory: () => false },
@@ -104,6 +120,8 @@ function makeScenario(loop = false, stackBody) {
   };
   const board = {
     execution: 'throughput',
+    // Exercise every guard with fresh frames at the same guest time.
+    directTracePolicy: { ...defaultTracePolicy, recordingBudget: 12 },
     jits: [jit],
     boundaryIsClean: () => true,
     canContinueDirect: () => true,
@@ -268,7 +286,7 @@ test('pixel rounds forward staged stack bytes and commit only after all guards p
     return f;
   }
   const frame = initialFrame();
-  const trace = recordPixelPath(jit, frame, pc, true);
+  const trace = recordWritePath(jit, frame, pc, true);
   assert.equal(trace(frame, 86), 3);
   assert.equal(frame.states[slots.get('serviceVisits')], 6);
   assert.equal(frame.time, 85);
@@ -320,13 +338,46 @@ test('pixel rounds forward staged stack bytes and commit only after all guards p
   }
   const crossing = initialFrame();
   crossing.states[slots.get('otherAt')] = 3;
-  assert.throws(
-    () => recordPixelPath(jit, crossing, pc, true),
-    (error) => error === decline,
-  );
+  const crossed = recordWritePath(jit, crossing, pc, true);
+  assert.equal(crossed(crossing, 36), 1);
+  assert.equal(crossing.memoryViews[0].getUint16(0, true), (0xfe12 + 0x80 + 0x3300) & 0xffff);
   jit.instance.isCodeMemory = (name) => name === 'sram';
   assert.throws(
-    () => recordPixelPath(jit, initialFrame(), pc, true),
+    () => recordWritePath(jit, initialFrame(), pc, true),
+    (error) => error === decline,
+  );
+});
+
+test('replays more than eight writes in order, including unaligned loads across distinct staged stores', () => {
+  const { jit, pc, makeFrame, slots } = makeScenario(true, (body) => {
+    const num = (n) => body.constant(types.number, n);
+    for (let i = 0; i < 12; i++) body.store8('sram', num(i), num(i + 1));
+    body.store32le('sram', num(3), num(0x12345678));
+    body.store16le('sram', num(5), num(0xabcd));
+    body.writeState('color', body.load32le('sram', num(4)));
+  });
+  const frame = makeFrame();
+  const trace = recordWritePath(jit, frame, pc, true);
+  assert.equal(trace(frame, 36), 1);
+  assert.equal(frame.states[slots.get('color')], 0x08abcd56);
+  assert.deepEqual(
+    [...new Uint8Array(frame.memoryViews[1].buffer).slice(0, 12)],
+    [1, 2, 3, 0x78, 0x56, 0xcd, 0xab, 8, 9, 10, 11, 12],
+  );
+});
+
+test('a separate Direct service deadline and callable admission predicate guard replay', () => {
+  const { jit, pc, slots, makeFrame } = makeScenario(true);
+  jit.options.directTiming = { service: { elapsed: 'pendingPs', deadline: 'rowEnd' } };
+  const frame = makeFrame();
+  frame.states[slots.get('rowEnd')] = 50;
+  const trace = recordWritePath(jit, frame, pc, true);
+  assert.equal(trace(frame, 100), 1, 'the ordinary instruction handles equality at 50 ps');
+  frame.states[slots.get('rowEnd')] = 100.5;
+  assert.equal(trace(frame, 100), 0, 'an invalid service clock declines');
+  jit.options.directTiming.blocked = 'checkService';
+  assert.throws(
+    () => recordWritePath(jit, frame, pc, true),
     (error) => error === decline,
   );
 });
