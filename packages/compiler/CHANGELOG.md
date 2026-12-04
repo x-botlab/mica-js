@@ -1,5 +1,11 @@
 # @mica-js/compiler
 
+## 0.14.1
+
+### Patch Changes
+
+- 3fc9776: Allow device models to declare hot write loops and service clocks for guarded Direct JIT replay. Derive resident state accesses and helper effects during IR lowering.
+
 ## 0.14.0
 
 ### Minor Changes

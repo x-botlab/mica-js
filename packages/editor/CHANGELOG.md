@@ -1,5 +1,13 @@
 # @mica-js/editor
 
+## 0.16.3
+
+### Patch Changes
+
+- Updated dependencies [3fc9776]
+  - @mica-js/simulator@2.17.0
+  - @mica-js/sdk@0.17.2
+
 ## 0.16.2
 
 ### Patch Changes
