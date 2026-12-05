@@ -30,7 +30,6 @@ const redo = element('scene-redo', HTMLButtonElement);
 const save = element('scene-save', HTMLButtonElement);
 const base = `${import.meta.env.BASE_URL}components/scene-3d/`;
 const debugDemo = new URLSearchParams(location.search).get('demo') === 'wrist';
-const key = `mica-playground-scene-3d-v1${debugDemo ? '-wrist' : ''}`;
 const identity = [0, 0, 0, 1] as const;
 const ramp = '11111111-1111-4111-8111-111111111111';
 const board = '22222222-2222-4222-8222-222222222222';
@@ -41,6 +40,15 @@ async function checkedFetch(url: string) {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${url} · HTTP ${response.status}`);
   return response;
+}
+
+/** Rebuilt demo packages get new integrity values, so stale saved scenes must not reuse them. */
+function catalogFingerprint(items: readonly CatalogItem[]): string {
+  const text = items.map(({ lock }) => `${lock.id}@${lock.version}:${lock.integrity}`).join('|');
+  let hash = 0;
+  for (let index = 0; index < text.length; index += 1)
+    hash = (hash * 31 + text.charCodeAt(index)) >>> 0;
+  return hash.toString(36);
 }
 
 async function loadModule(source: Uint8Array): Promise<unknown> {
@@ -54,6 +62,7 @@ async function loadModule(source: Uint8Array): Promise<unknown> {
 
 try {
   const assets: CatalogItem[] = await (await checkedFetch(`${base}catalog.json`)).json();
+  const key = `mica-playground-scene-3d-v2${debugDemo ? '-wrist' : ''}-${catalogFingerprint(assets)}`;
   const registry: DeviceRegistry = {
     async open(lock) {
       const item = assets.find(

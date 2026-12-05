@@ -142,6 +142,25 @@ function sameEndpoint(a: Scene3DContactEndpoint, b: Scene3DContactEndpoint): boo
   return a.instance === b.instance && a.connector === b.connector && a.contact === b.contact;
 }
 
+const CALLOUT_WIDTH = 190;
+const CALLOUT_HEIGHT = 56;
+
+/** Places the screen-space callout near a pad and bends the leader towards its edge. */
+function calloutLayout(x: number, y: number, host: HTMLElement | null) {
+  const width = host?.clientWidth ?? 0;
+  const height = host?.clientHeight ?? 0;
+  const right = x + 28 + CALLOUT_WIDTH <= width - 8 || x < width / 2;
+  const left = right ? x + 28 : Math.max(8, x - CALLOUT_WIDTH - 28);
+  const top = Math.min(
+    Math.max(y - CALLOUT_HEIGHT - 16, 8),
+    Math.max(8, height - CALLOUT_HEIGHT - 8),
+  );
+  const elbowY = top + 12;
+  const elbowX = right ? left - 12 : left + CALLOUT_WIDTH + 12;
+  const endX = right ? left : left + CALLOUT_WIDTH;
+  return { left, top, points: `${x},${y} ${elbowX},${elbowY} ${endX},${elbowY}` };
+}
+
 export async function createScene3DWorkbench(
   host: HTMLElement,
   options: Scene3DWorkbenchOptions,
@@ -611,6 +630,16 @@ function Workbench({
   const [placementKind, setPlacementKind] = useState<PlacementKind>();
   const [pendingWire, setPendingWire] = useState<Scene3DContactEndpoint>();
   const [selectedWire, setSelectedWire] = useState<string>();
+  const [hoverContact, setHoverContact] = useState<{
+    readonly endpoint: Scene3DContactEndpoint;
+    readonly x: number;
+    readonly y: number;
+  }>();
+  const [hoverWireCallout, setHoverWireCallout] = useState<{
+    readonly id: string;
+    readonly x: number;
+    readonly y: number;
+  }>();
   const [jointPreview, setJointPreview] = useState<{
     readonly scene: RenderScene;
     readonly instance: string;
@@ -663,8 +692,34 @@ function Workbench({
       controls.openContainer('mica.inspector');
   }
 
-  const handlers = useRef({ select, transform, place, wire, selectWire });
-  handlers.current = { select, transform, place, wire, selectWire };
+  function hover(endpoint: Scene3DContactEndpoint | undefined, x: number, y: number) {
+    if (endpoint === undefined) {
+      setHoverContact(undefined);
+      return;
+    }
+    const width = viewportHost.current?.clientWidth ?? 0;
+    const height = viewportHost.current?.clientHeight ?? 0;
+    setHoverContact({
+      endpoint,
+      x: Math.min(x, Math.max(0, width - 8)),
+      y: Math.min(y, Math.max(0, height - 8)),
+    });
+  }
+
+  function hoverWire(id: string | undefined, x: number, y: number) {
+    setHoverWireCallout(
+      id === undefined
+        ? undefined
+        : {
+            id,
+            x: Math.min(x, Math.max(0, viewportHost.current?.clientWidth ?? x)),
+            y: Math.min(y, Math.max(0, viewportHost.current?.clientHeight ?? y)),
+          },
+    );
+  }
+
+  const handlers = useRef({ select, transform, place, wire, selectWire, hover, hoverWire });
+  handlers.current = { select, transform, place, wire, selectWire, hover, hoverWire };
   function transform(id: string, pose: Scene3DPose, commit: boolean) {
     if (!commit) {
       setDraftPose(pose);
@@ -696,6 +751,8 @@ function Workbench({
         place: (pose) => handlers.current.place(pose),
         wire: (endpoint) => handlers.current.wire(endpoint),
         selectWire: (id) => handlers.current.selectWire(id),
+        hover: (endpoint, x, y) => handlers.current.hover(endpoint, x, y),
+        hoverWire: (id, x, y) => handlers.current.hoverWire(id, x, y),
       });
       viewport.current = value;
       setInvalidation(value.invalidate);
@@ -758,6 +815,12 @@ function Workbench({
     selectedWire === undefined
       ? undefined
       : document.connections.find(({ id }) => id === selectedWire);
+  const hoveredContact =
+    hoverContact === undefined
+      ? undefined
+      : scene.placements
+          .get(hoverContact.endpoint.instance)
+          ?.contacts.find(({ id }) => id === hoverContact.endpoint.contact);
 
   async function preparePlacement(lock: DeviceLock): Promise<string> {
     const { id: device, version, integrity } = lock;
@@ -960,6 +1023,8 @@ function Workbench({
     if (tool === 'wire') return;
     setPendingWire(undefined);
     setSelectedWire(undefined);
+    setHoverContact(undefined);
+    setHoverWireCallout(undefined);
   }, [tool]);
 
   useLayoutEffect(() => {
@@ -967,9 +1032,16 @@ function Workbench({
       scene.placements.get(endpoint.instance)?.contacts.some(({ id }) => id === endpoint.contact) ??
       false;
     if (pendingWire !== undefined && !contactExists(pendingWire)) setPendingWire(undefined);
+    if (hoverContact !== undefined && !contactExists(hoverContact.endpoint))
+      setHoverContact(undefined);
     if (selectedWire !== undefined && !document.connections.some(({ id }) => id === selectedWire))
       setSelectedWire(undefined);
-  }, [scene, document, pendingWire, selectedWire]);
+    if (
+      hoverWireCallout !== undefined &&
+      !document.connections.some(({ id }) => id === hoverWireCallout.id)
+    )
+      setHoverWireCallout(undefined);
+  }, [scene, document, pendingWire, selectedWire, hoverContact, hoverWireCallout]);
 
   useLayoutEffect(() => {
     controls.syncContext({
@@ -1006,6 +1078,17 @@ function Workbench({
     normalizeTheme(options.theme),
     matchMedia('(prefers-color-scheme: dark)').matches,
   );
+  const callout =
+    hoverContact !== undefined
+      ? calloutLayout(hoverContact.x, hoverContact.y, viewportHost.current)
+      : hoverWireCallout === undefined
+        ? undefined
+        : calloutLayout(hoverWireCallout.x, hoverWireCallout.y, viewportHost.current);
+  const wireCallout =
+    hoverWireCallout === undefined
+      ? undefined
+      : document.connections.find(({ id }) => id === hoverWireCallout.id);
+  const calloutPoint = hoverContact ?? hoverWireCallout;
   return (
     <section
       className="mica-scene3d mica-wb-shell"
@@ -1197,6 +1280,39 @@ function Workbench({
                 <span>点击触点开始接线 · 点击导线选中 · Delete 删除</span>
               )}
             </div>
+          )}
+          {calloutPoint !== undefined && callout !== undefined && (
+            <>
+              <svg className="mica-scene3d-callout-leader" aria-hidden="true">
+                <circle cx={calloutPoint.x} cy={calloutPoint.y} r="2.5" />
+                <polyline points={callout.points} />
+              </svg>
+              <div
+                role="tooltip"
+                className="mica-scene3d-callout"
+                style={{ left: callout.left, top: callout.top }}
+              >
+                {hoverContact !== undefined ? (
+                  <>
+                    <strong>{label(hoverContact.endpoint.instance)}</strong>
+                    <span>
+                      {[hoverContact.endpoint.connector, hoverContact.endpoint.contact]
+                        .filter((part) => part !== undefined)
+                        .join(' · ')}
+                    </span>
+                    {hoveredContact?.pinId !== undefined && (
+                      <span>引脚 {hoveredContact.pinId}</span>
+                    )}
+                  </>
+                ) : wireCallout !== undefined ? (
+                  <>
+                    <strong>导线</strong>
+                    <span>{`${label(wireCallout.from.instance)} · ${wireCallout.from.connector === undefined ? wireCallout.from.contact : `${wireCallout.from.connector}/${wireCallout.from.contact}`}`}</span>
+                    <span>{`↔ ${label(wireCallout.to.instance)} · ${wireCallout.to.connector === undefined ? wireCallout.to.contact : `${wireCallout.to.connector}/${wireCallout.to.contact}`}`}</span>
+                  </>
+                ) : null}
+              </div>
+            </>
           )}
           {error !== undefined && activeContainer !== 'mica.problems' && (
             <div role="alert" className="mica-scene3d-error">
