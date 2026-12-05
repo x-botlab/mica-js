@@ -1,4 +1,5 @@
 import type {
+  Scene3DContactEndpoint,
   Scene3DDocument,
   Scene3DInstance,
   Scene3DMount,
@@ -8,6 +9,7 @@ import type { VerifiedPackage } from '../fused/package.js';
 import type {
   View3DActuator,
   View3DBody,
+  View3DConnector,
   View3DContact,
   View3DContext,
   View3DJoint,
@@ -28,6 +30,7 @@ export function createRegistration(
   const bodies = new Map<string, View3DBody>();
   const joints = new Map<string, View3DJoint>();
   const actuators = new Map<string, View3DActuator>();
+  const connectors = new Map<string, View3DConnector>();
   const contacts = new Map<string, View3DContact>();
   const snapSurfaces = new Map<string, View3DSnapSurface>();
   const sampleRays = new Map<string, View3DSampleRay>();
@@ -81,12 +84,18 @@ export function createRegistration(
     addActuator: (input) => {
       add(actuators, input);
     },
+    addConnector(input) {
+      const connector = add(connectors, input);
+      checkPose(connector.pose);
+      if (typeof connector.kind !== 'string' || connector.kind.trim() === '')
+        throw new Error(`Connector ${connector.id} has an invalid kind`);
+    },
     addContact(input) {
       const contact = add(contacts, input);
       if (
         !finiteTuple(contact.positionMm, 3) ||
-        typeof contact.pinId !== 'string' ||
-        !Object.hasOwn(device.manifest.pins ?? {}, contact.pinId)
+        (contact.pinId !== undefined && typeof contact.pinId !== 'string') ||
+        (contact.pinId !== undefined && !Object.hasOwn(device.manifest.pins ?? {}, contact.pinId))
       ) {
         throw new Error(
           `Contact ${contact.id} has an invalid position or undeclared pin ${contact.pinId}`,
@@ -142,6 +151,7 @@ export function createRegistration(
         if (result.status === 'rejected') throw result.reason;
       }
       for (const item of [
+        ...connectors.values(),
         ...contacts.values(),
         ...snapSurfaces.values(),
         ...sampleRays.values(),
@@ -149,6 +159,16 @@ export function createRegistration(
       ]) {
         if (item.body !== undefined && !bodies.has(item.body))
           throw new Error(`${item.id} references unknown body ${item.body}`);
+      }
+      for (const contact of contacts.values()) {
+        if (contact.connector === undefined) continue;
+        const connector = connectors.get(contact.connector);
+        if (connector === undefined)
+          throw new Error(
+            `Contact ${contact.id} references unknown connector ${contact.connector}`,
+          );
+        if (contact.body !== undefined && contact.body !== connector.body)
+          throw new Error(`Contact ${contact.id} body must match connector ${connector.id}`);
       }
       for (const joint of joints.values()) {
         if (
@@ -169,6 +189,7 @@ export function createRegistration(
         bodies: [...bodies.values()],
         joints: [...joints.values()],
         actuators: [...actuators.values()],
+        connectors: [...connectors.values()],
         contacts: [...contacts.values()],
         snapSurfaces: [...snapSurfaces.values()],
         sampleRays: [...sampleRays.values()],
@@ -177,26 +198,40 @@ export function createRegistration(
   };
 }
 
+/** A persisted wire end whose contact or connector is no longer declared by its device. */
+export interface View3DDanglingEndpoint {
+  readonly connection: string;
+  readonly index: number;
+  readonly side: 'from' | 'to';
+  readonly endpoint: Scene3DContactEndpoint;
+  readonly reason: 'unknown-contact' | 'mismatched-connector';
+}
+
 export function verifyReferences(
   document: Scene3DDocument,
   placements: ReadonlyMap<string, View3DPlacement>,
-): void {
-  const contacts = new Map(
-    [...placements].map(([id, placement]) => [
-      id,
-      new Set(placement.contacts.map((contact) => contact.id)),
-    ]),
-  );
+): readonly View3DDanglingEndpoint[] {
+  const dangling: View3DDanglingEndpoint[] = [];
   for (const [index, wire] of document.connections.entries()) {
     for (const side of ['from', 'to'] as const) {
       const endpoint = wire[side];
-      if (!contacts.get(endpoint.instance)?.has(endpoint.contact)) {
-        throw new Error(
-          `/connections/${index}/${side}/contact: Instance ${endpoint.instance} has no contact ${endpoint.contact}`,
-        );
+      const contact = placements
+        .get(endpoint.instance)
+        ?.contacts.find(({ id }) => id === endpoint.contact);
+      if (contact === undefined) {
+        dangling.push({ connection: wire.id, index, side, endpoint, reason: 'unknown-contact' });
+      } else if (endpoint.connector !== undefined && contact.connector !== endpoint.connector) {
+        dangling.push({
+          connection: wire.id,
+          index,
+          side,
+          endpoint,
+          reason: 'mismatched-connector',
+        });
       }
     }
   }
+  return dangling;
 }
 
 function finiteTuple(tuple: readonly number[], count: number): boolean {

@@ -54,6 +54,40 @@ describe('module scene document', () => {
     expect(documentOf(openScene3D(saved.text)).connections).toEqual([recolored, ...otherWires]);
   });
 
+  it('preserves optional connector IDs on wire ends and rejects extra endpoint fields', () => {
+    const [first] = example.connections;
+    if (first === undefined) throw new Error('Expected a wire in the example.');
+    const opened = openScene3D(example);
+    expect(documentOf(opened).connections[0]?.from).toEqual({
+      instance: 'board-1',
+      connector: 'header',
+      contact: 'pa0-pad',
+    });
+    const wires = example.connections.map(({ from, to, ...wire }) => ({
+      ...wire,
+      from: { instance: from.instance, contact: from.contact },
+      to: { instance: to.instance, contact: to.contact },
+    }));
+    expect(openScene3D({ ...example, connections: wires })).toMatchObject({
+      ok: true,
+      diagnostics: [],
+    });
+    expect(
+      openScene3D({
+        ...example,
+        connections: [
+          {
+            ...first,
+            from: { ...first.from, pin: 'GND' },
+          },
+        ],
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [{ code: 'schema/unknown-field', pointer: '/connections/0/from/pin' }],
+    });
+  });
+
   it('reports invalid colors at their wire field', () => {
     expect(
       openScene3D({

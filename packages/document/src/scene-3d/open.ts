@@ -202,14 +202,19 @@ function readContactField(
   const endpoint = readObjectField(value, key, path, diagnostics);
   if (endpoint === undefined) return undefined;
   const endpointPath = [...path, key];
-  forbidUnknownFields(endpoint, ['instance', 'contact'], endpointPath, diagnostics);
+  forbidUnknownFields(endpoint, ['instance', 'connector', 'contact'], endpointPath, diagnostics);
   const instance = readStringField(endpoint, 'instance', endpointPath, diagnostics, true, {
+    nonEmpty: true,
+  });
+  const connector = readStringField(endpoint, 'connector', endpointPath, diagnostics, false, {
     nonEmpty: true,
   });
   const contact = readStringField(endpoint, 'contact', endpointPath, diagnostics, true, {
     nonEmpty: true,
   });
-  return instance === undefined || contact === undefined ? undefined : { instance, contact };
+  return instance === undefined || contact === undefined
+    ? undefined
+    : { instance, ...(connector === undefined ? {} : { connector }), contact };
 }
 
 function readPoseField(

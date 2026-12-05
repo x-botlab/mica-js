@@ -432,13 +432,13 @@ dist/
 
 ## 统一器件 3D 视图
 
-在清单中声明 `"entries": { "view3d": "view3d.js" }`，入口具名导出 `create(ctx)`。在 `create` 中读取 `ctx.props` 的属性快照、生成网格或用 `ctx.loadGlb` 加载 `src/assets/` 下的自包含 GLB，并注册刚体、关节、执行器、触点和吸附面。挂载引用刚体 ID，导线引用触点 ID，每个触点通过 `pinId` 映射到清单引脚。位姿和程序生成的网格使用毫米，GLB 按 glTF 的米制读取，由渲染适配器换算。
+在清单中声明 `"entries": { "view3d": "view3d.js" }`，入口具名导出 `create(ctx)`。在 `create` 中读取 `ctx.props` 的属性快照、生成网格或用 `ctx.loadGlb` 加载 `src/assets/` 下的自包含 GLB，并注册刚体、关节、执行器、接插件、触点和吸附面。接插件声明稳定 ID、类型、可选刚体和局部位姿，局部 +Z 为出线方向；触点相对所属接插件定位，通过可选的 `pinId` 映射到清单引脚。挂载引用刚体 ID，导线引用实例、接插件与触点 ID；省略 `pinId` 的触点只用于物理走线。位姿和程序生成的网格使用毫米，GLB 按 glTF 的米制读取，由渲染适配器换算。
 
 宿主使用 `@mica-js/sdk/view3d` 的 `createView3DSession` 打开 `.scene3d`，传入包 registry、执行已校验入口字节的 `loadModule` 和 `createRenderScene`。适配器为每份候选场景分配独立资源，按收到的 `place` 调用设置父子关系。子实例的 `localPose` 相对于指定父刚体，省略刚体 ID 时相对于父实例根节点。
 
 预览只调用 `create`。模型就绪后，宿主调用 `enterRun(getModel)`，按父到子顺序调用实例的 `initialize({ model, track })`。通过 `track` 登记的订阅随实例释放，`dispose()` 可清理其他实例状态。暂停时继续使用当前场景，复位时退出运行再用新模型进入。
 
-预览态 `setProperties` 接收指定实例的完整属性覆盖表。会话构建一份独立的候选场景，验证挂载和接线引用后才替换当前展示及文档。构建或验证失败时，上一版网格、位姿和接线仍可用。宿主通过 `onDidChange` 读取新场景，通过 `save()` 序列化文档。
+预览态 `setProperties` 接收指定实例的完整属性覆盖表。会话构建一份独立的候选场景，验证挂载和接线引用后才替换当前展示及文档。触点或接插件失效的线头保留原端点记录，并通过 `onDiagnostic` 报告。构建或验证失败时，上一版网格、位姿和接线仍可用。宿主通过 `onDidChange` 读取新场景，通过 `save()` 序列化文档。
 
 [参数化坡道](../../docs/examples/view3d/ramp/) 和 [STM32 板卡](../../docs/examples/view3d/stm32/) 是可用 `buildDevice` 构建的作者示例。STM32 示例用简化模型演示 GLB 中 LED 的初值读取和事件更新。运行 `pnpm --filter @mica-js/sdk test view3d` 可构建并加载这两个包，验证场景生命周期。
 

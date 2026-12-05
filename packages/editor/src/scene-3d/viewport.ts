@@ -16,12 +16,18 @@ import {
 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
-import type { Scene3DConnection, Scene3DMount, Scene3DPose } from '@mica-js/document/scene-3d';
+import type {
+  Scene3DConnection,
+  Scene3DContactEndpoint,
+  Scene3DMount,
+  Scene3DPose,
+} from '@mica-js/document/scene-3d';
 import { applyPose, readPose, type RenderScene } from './render-scene';
 import { findPlacement, type PlacementKind } from './placement';
 import { DebugOverlay } from './debug-overlay';
+import { WiringLayer } from './wiring';
 
-export type Scene3DTool = 'select' | 'translate' | 'rotate';
+export type Scene3DTool = 'select' | 'translate' | 'rotate' | 'wire';
 export type Scene3DCamera = 'perspective' | 'top';
 
 export function createViewport(
@@ -32,6 +38,8 @@ export function createViewport(
     endTransform(): void;
     preview(kind: PlacementKind | undefined): void;
     place(pose: Scene3DPose): void;
+    wire(endpoint: Scene3DContactEndpoint): void;
+    selectWire(id: string | undefined): void;
   },
 ) {
   const background = getComputedStyle(host).getPropertyValue('--mica-canvas-background').trim();
@@ -62,8 +70,11 @@ export function createViewport(
   scene.add(handles.getHelper());
   const highlight = new Box3Helper(new Box3(), accent || '#eeeeee');
   scene.add(highlight);
+  const wiring = new WiringLayer(invalidate);
+  scene.add(wiring.root);
 
   let displayed: RenderScene | undefined;
+  let wired: readonly Scene3DConnection[] = [];
   let selection: string | undefined;
   let tool: Scene3DTool = 'select';
   let view: Scene3DCamera = 'perspective';
@@ -91,18 +102,25 @@ export function createViewport(
       displayed?.root.updateWorldMatrix(true, true);
       overlay.update();
     }
+    wiring.update();
     renderer.render(scene, camera);
   }
   function invalidate() {
     if (!frame) frame = requestAnimationFrame(draw);
   }
-  function setScene(next: RenderScene) {
-    if (next === displayed) return;
-    handles.detach();
-    displayed?.root.removeFromParent();
-    displayed = next;
-    scene.add(next.root);
-    attachHandles();
+  function setScene(next: RenderScene, connections: readonly Scene3DConnection[] = []) {
+    const rebuilt = next !== displayed;
+    if (rebuilt) {
+      handles.detach();
+      displayed?.root.removeFromParent();
+      displayed = next;
+      scene.add(next.root);
+      attachHandles();
+    }
+    if (rebuilt || connections !== wired) {
+      wired = connections;
+      wiring.setScene(next, connections);
+    }
     invalidate();
   }
 
@@ -118,7 +136,11 @@ export function createViewport(
   function attachHandles() {
     handles.detach();
     const object = selection === undefined ? undefined : displayed?.instance(selection);
-    if (object !== undefined && tool !== 'select' && ghost === undefined) {
+    if (
+      object !== undefined &&
+      (tool === 'translate' || tool === 'rotate') &&
+      ghost === undefined
+    ) {
       handles.setMode(tool);
       handles.setSpace(tool === 'translate' ? 'world' : 'local');
       handles.attach(object);
@@ -178,7 +200,14 @@ export function createViewport(
     if (selection === id && tool === mode) return;
     selection = id;
     tool = mode;
+    wiring.setPadsVisible(mode === 'wire');
     attachHandles();
+    invalidate();
+  }
+
+  function setWiring(pending: Scene3DContactEndpoint | undefined, selected: string | undefined) {
+    wiring.setPending(pending);
+    wiring.setSelectedWire(selected);
     invalidate();
   }
   function orient(distance: number) {
@@ -271,6 +300,13 @@ export function createViewport(
       return;
     }
     pointRay(point);
+    if (tool === 'wire') {
+      const target = wiring.pick(picks);
+      if (target?.kind === 'contact') actions.wire(target.endpoint);
+      else if (target?.kind === 'wire') actions.selectWire(target.id);
+      else actions.selectWire(undefined);
+      return;
+    }
     const hit = picks.intersectObject(displayed.root, true)[0];
     actions.select(hit === undefined ? undefined : displayed.pick(hit.object));
   }
@@ -306,6 +342,7 @@ export function createViewport(
     setView,
     fit,
     setPlacement,
+    setWiring,
     setFreePlacement,
     isTransforming: () => dragging,
     setDebug,
@@ -322,6 +359,7 @@ export function createViewport(
       floor.dispose();
       highlight.dispose();
       overlay?.dispose();
+      wiring.dispose();
       renderer.dispose();
       canvas.remove();
     },

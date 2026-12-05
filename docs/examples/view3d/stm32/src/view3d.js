@@ -1,7 +1,18 @@
 /** @param {import('@mica-js/sdk/view3d').View3DContext} ctx */
 export async function create(ctx) {
   const board = await ctx.loadGlb({ id: 'board', src: 'assets/board.glb' });
-  ctx.addContact({ id: 'ground-pad', pinId: 'GND', positionMm: [19, 2, -8] });
+  ctx.addConnector({
+    id: 'header',
+    kind: 'pin-header',
+    pose: { positionMm: [19, 2, -8], orientation: [0, 0, 0, 1] },
+  });
+  ctx.addContact({
+    id: 'ground-pad',
+    connector: 'header',
+    pinId: 'GND',
+    positionMm: [0, 0, 0],
+  });
+  ctx.addContact({ id: 'signal-pad', connector: 'header', positionMm: [5, 0, 0] });
   board.setEmissive(0, 'LED1');
   return {
     async initialize({ model, track }) {

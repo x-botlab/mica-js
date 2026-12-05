@@ -141,6 +141,71 @@ it('rebuilds the parameterized ramp and preserves the last good mesh, mount and 
   }
 });
 
+it('accepts connector-scoped and pinless pads, and reports mismatched connectors without failing', async () => {
+  const { options } = harness();
+  const connected = await createView3DSession({
+    ...options,
+    document: {
+      ...document,
+      connections: [
+        {
+          id: '44444444-4444-4444-8444-444444444444',
+          from: { instance: board, connector: 'header', contact: 'ground-pad' },
+          to: { instance: board, contact: 'signal-pad' },
+        },
+      ],
+    },
+  });
+  connected.dispose();
+
+  const reported: string[] = [];
+  const mismatch = await createView3DSession({
+    ...options,
+    document: {
+      ...document,
+      connections: [
+        {
+          id: '55555555-5555-4555-8555-555555555555',
+          from: { instance: board, connector: 'socket', contact: 'ground-pad' },
+          to: { instance: ramp, contact: 'mount-ground' },
+        },
+      ],
+    },
+    onDiagnostic: (error) => reported.push(error.message),
+  });
+  try {
+    expect(reported).toEqual([expect.stringContaining('does not belong to connector socket')]);
+    expect(mismatch.document.connections).toHaveLength(1);
+  } finally {
+    mismatch.dispose();
+  }
+});
+
+it('keeps wires whose contacts disappear and reports them instead of rejecting the scene', async () => {
+  const { options } = harness();
+  const reported: string[] = [];
+  const session = await createView3DSession({
+    ...options,
+    document: {
+      ...document,
+      connections: [
+        {
+          id: '66666666-6666-4666-8666-666666666666',
+          from: { instance: board, contact: 'removed-pad' },
+          to: { instance: ramp, contact: 'mount-ground' },
+        },
+      ],
+    },
+    onDiagnostic: (error) => reported.push(error.message),
+  });
+  try {
+    expect(reported).toEqual([expect.stringContaining('has no contact removed-pad')]);
+    expect(session.document.connections).toHaveLength(1);
+  } finally {
+    session.dispose();
+  }
+});
+
 it('initializes parent before child and disconnects the GLB LED on exit and disposal', async () => {
   const { options } = harness();
   const initialized: string[] = [];
@@ -210,10 +275,12 @@ it('initializes parent before child and disconnects the GLB LED on exit and disp
   }
 });
 
-it('rejects a property rebuild that removes a wired contact', async () => {
+it('keeps a wired contact when a property rebuild removes it and reports the dangling end', async () => {
   const { options, scenes } = harness();
+  const reported: string[] = [];
   const session = await createView3DSession({
     ...options,
+    onDiagnostic: (error) => reported.push(error.message),
     async loadModule(source) {
       const module = await load(source);
       return {
@@ -225,12 +292,11 @@ it('rejects a property rebuild that removes a wired contact', async () => {
   });
   try {
     const preview = session.renderScene;
-    await expect(session.setProperties(ramp, { riseMm: 40 })).rejects.toThrow(
-      '/connections/0/to/contact',
-    );
-    expect(session.renderScene).toBe(preview);
-    expect(preview.dispose).not.toHaveBeenCalled();
-    expect(scenes[1]?.dispose).toHaveBeenCalledOnce();
+    await session.setProperties(ramp, { riseMm: 40 });
+    expect(reported).toEqual([expect.stringContaining('/connections/0/to/contact')]);
+    expect(session.renderScene).not.toBe(preview);
+    expect(session.renderScene).toBe(scenes[1]);
+    expect(preview.dispose).toHaveBeenCalledOnce();
     expect(session.document.connections).toEqual(document.connections);
   } finally {
     session.dispose();

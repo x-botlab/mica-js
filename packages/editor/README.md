@@ -125,26 +125,36 @@ workbench.setTheme({
 
 3D 命令：
 
-| 命令                                         | 参数                                            | 结果            |
-| -------------------------------------------- | ----------------------------------------------- | --------------- |
-| `workbench.openContainer` / `closeContainer` | `{ id, focus? }` / —                            | —               |
-| `document.undo` / `redo`                     | —                                               | —               |
-| `document.save`                              | —                                               | —               |
-| `scene3d.setTool`                            | `{ tool: 'select' \| 'translate' \| 'rotate' }` | —               |
-| `scene3d.setCamera`                          | `{ camera: 'perspective' \| 'top' }`            | —               |
-| `scene3d.fit`                                | —                                               | —               |
-| `scene3d.select`                             | `{ ids }`                                       | —               |
-| `scene3d.delete`                             | `{ ids }`，一次撤销恢复                         | —               |
-| `scene3d.placeDevice`                        | `{ lock, parent? }`                             | 待放置实例 ID   |
-| `scene3d.placeTemplate`                      | `{ templateId, parent? }`                       | 新增的根实例 ID |
-| `scene3d.attach` / `detach`                  | `{ child, parent, localPose? }` / `{ child }`   | —               |
-| `scene3d.setPose`                            | `{ id, pose }`                                  | —               |
-| `scene3d.rename`                             | `{ instanceId, name? }`，空名称清除覆盖         | —               |
-| `scene3d.setProperty`                        | `{ instanceId, key, value }`                    | —               |
-| `simulation.start` / `stop` / `restart`      | —                                               | —               |
+| 命令                                         | 参数                                                      | 结果            |
+| -------------------------------------------- | --------------------------------------------------------- | --------------- |
+| `workbench.openContainer` / `closeContainer` | `{ id, focus? }` / —                                      | —               |
+| `document.undo` / `redo`                     | —                                                         | —               |
+| `document.save`                              | —                                                         | —               |
+| `scene3d.setTool`                            | `{ tool: 'select' \| 'translate' \| 'rotate' \| 'wire' }` | —               |
+| `scene3d.connect`                            | `{ from, to, color? }`，端点含实例、接插件与触点          | 导线 ID         |
+| `scene3d.disconnect`                         | `{ id }`                                                  | —               |
+| `scene3d.setCamera`                          | `{ camera: 'perspective' \| 'top' }`                      | —               |
+| `scene3d.fit`                                | —                                                         | —               |
+| `scene3d.select`                             | `{ ids }`                                                 | —               |
+| `scene3d.delete`                             | `{ ids }`，一次撤销恢复                                   | —               |
+| `scene3d.placeDevice`                        | `{ lock, parent? }`                                       | 待放置实例 ID   |
+| `scene3d.placeTemplate`                      | `{ templateId, parent? }`                                 | 新增的根实例 ID |
+| `scene3d.attach` / `detach`                  | `{ child, parent, localPose? }` / `{ child }`             | —               |
+| `scene3d.setPose`                            | `{ id, pose }`                                            | —               |
+| `scene3d.rename`                             | `{ instanceId, name? }`，空名称清除覆盖                   | —               |
+| `scene3d.setProperty`                        | `{ instanceId, key, value }`                              | —               |
+| `simulation.start` / `stop` / `restart`      | —                                                         | —               |
 
 放置类命令进入交互预览：移动光标对齐吸附面，按住 `Alt` 自由放置，点击视口确认，`Esc` 取消。
 挂载器件保存相对目标的局部位姿；放置目标和挂载目标按世界、器件和刚体的层级选择。
+
+### 接线
+
+接线工具显示贴在触点平面上的圆形焊盘与引脚名，已连接触点仍可选中。依次点击两个触点建立一根
+导线，共用焊盘的多根导线在焊盘范围内扇出；再次点击起点或按 `Esc` 取消。点击导线选中并显示两端
+端点，`Delete` 或提示条按钮删除。`scene3d.connect` 校验触点存在、接插件归属且两端不同；单次
+提交即可撤销。导线端点保存实例、接插件与触点。触点或接插件失效时保留原端点记录，工作台通过
+`onDiagnostic` 报告并禁止用该端点建立新连接。
 
 ### 实例名称
 

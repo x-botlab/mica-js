@@ -2,7 +2,12 @@ import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Emitter, type Disposable } from '@mica-js/core/lifecycle';
 import type { DeviceLock, DevicePropertyDescriptor, PropertyValue } from '@mica-js/document/fused';
-import type { Scene3DDocument, Scene3DMount, Scene3DPose } from '@mica-js/document/scene-3d';
+import type {
+  Scene3DDocument,
+  Scene3DContactEndpoint,
+  Scene3DMount,
+  Scene3DPose,
+} from '@mica-js/document/scene-3d';
 import type { RuntimeModelClient } from '@mica-js/sdk/fused';
 import {
   createView3DSession,
@@ -77,6 +82,15 @@ export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
 
 export interface Scene3DCommandMap extends WorkbenchCommandBase {
   'scene3d.setTool': IWorkbenchCommand<{ readonly tool: Scene3DTool }>;
+  'scene3d.connect': IWorkbenchCommand<
+    {
+      readonly from: Scene3DContactEndpoint;
+      readonly to: Scene3DContactEndpoint;
+      readonly color?: string;
+    },
+    string
+  >;
+  'scene3d.disconnect': IWorkbenchCommand<{ readonly id: string }>;
   'scene3d.setCamera': IWorkbenchCommand<{ readonly camera: Scene3DCamera }>;
   'scene3d.fit': IWorkbenchCommand;
   'scene3d.select': IWorkbenchCommand<{ readonly ids: readonly string[] }>;
@@ -123,6 +137,10 @@ export interface Scene3DWorkbench
 
 type CommandHandler = (params: unknown) => unknown | Promise<unknown>;
 type CommandHandlers = Readonly<Record<string, CommandHandler>>;
+
+function sameEndpoint(a: Scene3DContactEndpoint, b: Scene3DContactEndpoint): boolean {
+  return a.instance === b.instance && a.connector === b.connector && a.contact === b.contact;
+}
 
 export async function createScene3DWorkbench(
   host: HTMLElement,
@@ -290,6 +308,17 @@ export async function createScene3DWorkbench(
     preview?.dispose();
   }
 
+  function contactAt(endpoint: Scene3DContactEndpoint) {
+    const contact = session.renderScene.placements
+      .get(endpoint.instance)
+      ?.contacts.find(({ id }) => id === endpoint.contact);
+    if (contact === undefined)
+      throw new Error(`找不到触点 ${endpoint.instance}/${endpoint.contact}`);
+    if (endpoint.connector !== undefined && contact.connector !== endpoint.connector)
+      throw new Error(`触点 ${endpoint.contact} 不属于接插件 ${endpoint.connector}`);
+    return contact;
+  }
+
   const factoryHandlers: CommandHandlers = {
     'workbench.openContainer': (params) => openContainer((params as { readonly id: string }).id),
     'workbench.closeContainer': () => openContainer(undefined),
@@ -370,6 +399,44 @@ export async function createScene3DWorkbench(
             }
             return { ...instance, name: trimmed };
           }),
+        }),
+      );
+    },
+    'scene3d.connect': (params) => {
+      const { from, to, color } = params as {
+        readonly from: Scene3DContactEndpoint;
+        readonly to: Scene3DContactEndpoint;
+        readonly color?: string;
+      };
+      for (const endpoint of [from, to]) contactAt(endpoint);
+      if (sameEndpoint(from, to)) throw new Error('不能把触点接到自身');
+      if (
+        session.document.connections.some(
+          (connection) =>
+            (sameEndpoint(connection.from, from) && sameEndpoint(connection.to, to)) ||
+            (sameEndpoint(connection.from, to) && sameEndpoint(connection.to, from)),
+        )
+      )
+        throw new Error('这两个触点之间已经有导线');
+      const id = crypto.randomUUID();
+      return perform(() =>
+        session.replaceDocument({
+          ...session.document,
+          connections: [
+            ...session.document.connections,
+            { id, from, to, ...(color === undefined ? {} : { color }) },
+          ],
+        }),
+      ).then(() => id);
+    },
+    'scene3d.disconnect': (params) => {
+      const { id } = params as { readonly id: string };
+      if (!session.document.connections.some((connection) => connection.id === id))
+        throw new Error(`找不到导线 ${id}`);
+      return perform(() =>
+        session.replaceDocument({
+          ...session.document,
+          connections: session.document.connections.filter((connection) => connection.id !== id),
         }),
       );
     },
@@ -486,6 +553,7 @@ const TOOLS = [
   { id: 'select', title: '选择', icon: 'cursor' },
   { id: 'translate', title: '移动', icon: 'move' },
   { id: 'rotate', title: '旋转', icon: 'discard' },
+  { id: 'wire', title: '接线', icon: 'plug' },
 ] as const;
 
 function Workbench({
@@ -541,6 +609,8 @@ function Workbench({
   >();
   const [placementTarget, setPlacementTarget] = useState<Scene3DMount['parent']>();
   const [placementKind, setPlacementKind] = useState<PlacementKind>();
+  const [pendingWire, setPendingWire] = useState<Scene3DContactEndpoint>();
+  const [selectedWire, setSelectedWire] = useState<string>();
   const [jointPreview, setJointPreview] = useState<{
     readonly scene: RenderScene;
     readonly instance: string;
@@ -593,8 +663,8 @@ function Workbench({
       controls.openContainer('mica.inspector');
   }
 
-  const handlers = useRef({ select, transform, place });
-  handlers.current = { select, transform, place };
+  const handlers = useRef({ select, transform, place, wire, selectWire });
+  handlers.current = { select, transform, place, wire, selectWire };
   function transform(id: string, pose: Scene3DPose, commit: boolean) {
     if (!commit) {
       setDraftPose(pose);
@@ -624,10 +694,12 @@ function Workbench({
         endTransform: () => setDraftPose(undefined),
         preview: setPlacementKind,
         place: (pose) => handlers.current.place(pose),
+        wire: (endpoint) => handlers.current.wire(endpoint),
+        selectWire: (id) => handlers.current.selectWire(id),
       });
       viewport.current = value;
       setInvalidation(value.invalidate);
-      value.setScene(session.renderScene);
+      value.setScene(session.renderScene, session.document.connections);
       value.fit();
       return () => {
         setInvalidation(undefined);
@@ -645,9 +717,12 @@ function Workbench({
   const disabled = busy || running;
   const placing = placement?.base === document ? placement : undefined;
   useLayoutEffect(() => {
-    viewport.current?.setScene(scene);
+    viewport.current?.setScene(scene, document.connections);
     viewport.current?.setSelection(activeId, disabled ? 'select' : tool);
-  }, [scene, activeId, disabled, tool]);
+  }, [scene, activeId, disabled, tool, document.connections]);
+  useLayoutEffect(() => {
+    viewport.current?.setWiring(pendingWire, selectedWire);
+  }, [pendingWire, selectedWire, scene]);
   useLayoutEffect(() => {
     viewport.current?.setDebug(activeContainer === 'mica.debug' ? document.connections : undefined);
   }, [scene, activeContainer, document.connections]);
@@ -679,6 +754,10 @@ function Workbench({
     }
   }
   const label = (id: string) => labels.get(id) ?? id;
+  const activeWire =
+    selectedWire === undefined
+      ? undefined
+      : document.connections.find(({ id }) => id === selectedWire);
 
   async function preparePlacement(lock: DeviceLock): Promise<string> {
     const { id: device, version, integrity } = lock;
@@ -819,6 +898,79 @@ function Workbench({
     select(undefined);
   }
 
+  function removeWire(id: string) {
+    action(() => applyRemoveWire(id));
+  }
+
+  async function applyRemoveWire(id: string) {
+    await session.replaceDocument({
+      ...document,
+      connections: document.connections.filter((connection) => connection.id !== id),
+    });
+    setSelectedWire(undefined);
+  }
+
+  function wire(endpoint: Scene3DContactEndpoint) {
+    if (disabled) return;
+    const current = pendingWire;
+    if (current === undefined) {
+      setPendingWire(endpoint);
+      return;
+    }
+    setPendingWire(undefined);
+    if (sameEndpoint(current, endpoint)) return;
+    for (const side of [current, endpoint]) {
+      const contact = scene.placements
+        .get(side.instance)
+        ?.contacts.find(({ id }) => id === side.contact);
+      if (contact === undefined) {
+        report(new Error(`找不到触点 ${side.instance}/${side.contact}`));
+        return;
+      }
+      if (side.connector !== undefined && contact.connector !== side.connector) {
+        report(new Error(`触点 ${side.contact} 不属于接插件 ${side.connector}`));
+        return;
+      }
+    }
+    const exists = document.connections.some(
+      ({ from, to }) =>
+        (sameEndpoint(from, current) && sameEndpoint(to, endpoint)) ||
+        (sameEndpoint(from, endpoint) && sameEndpoint(to, current)),
+    );
+    if (exists) {
+      report(new Error('这两个触点之间已经有导线'));
+      return;
+    }
+    const id = crypto.randomUUID();
+    action(async () => {
+      await session.replaceDocument({
+        ...document,
+        connections: [...document.connections, { id, from: current, to: endpoint }],
+      });
+      setSelectedWire(id);
+    });
+  }
+
+  function selectWire(id: string | undefined) {
+    setSelectedWire(id);
+    if (id !== undefined) setSelection(undefined);
+  }
+
+  useLayoutEffect(() => {
+    if (tool === 'wire') return;
+    setPendingWire(undefined);
+    setSelectedWire(undefined);
+  }, [tool]);
+
+  useLayoutEffect(() => {
+    const contactExists = (endpoint: Scene3DContactEndpoint) =>
+      scene.placements.get(endpoint.instance)?.contacts.some(({ id }) => id === endpoint.contact) ??
+      false;
+    if (pendingWire !== undefined && !contactExists(pendingWire)) setPendingWire(undefined);
+    if (selectedWire !== undefined && !document.connections.some(({ id }) => id === selectedWire))
+      setSelectedWire(undefined);
+  }, [scene, document, pendingWire, selectedWire]);
+
   useLayoutEffect(() => {
     controls.syncContext({
       tool,
@@ -871,6 +1023,16 @@ function Workbench({
           return;
         }
         if (
+          event.key === 'Escape' &&
+          !event.defaultPrevented &&
+          (pendingWire !== undefined || selectedWire !== undefined)
+        ) {
+          event.preventDefault();
+          setPendingWire(undefined);
+          setSelectedWire(undefined);
+          return;
+        }
+        if (
           event.key === 'F2' &&
           !event.defaultPrevented &&
           activeId !== undefined &&
@@ -897,7 +1059,7 @@ function Workbench({
           event.metaKey ||
           event.shiftKey ||
           disabled ||
-          activeId === undefined ||
+          (selectedWire === undefined && activeId === undefined) ||
           viewport.current?.isTransforming()
         )
           return;
@@ -908,7 +1070,9 @@ function Workbench({
         )
           return;
         event.preventDefault();
-        if (!event.repeat) remove(activeId);
+        if (event.repeat) return;
+        if (selectedWire !== undefined) removeWire(selectedWire);
+        else if (activeId !== undefined) remove(activeId);
       }}
       onKeyUp={(event) => {
         if (event.key === 'Alt') viewport.current?.setFreePlacement(false);
@@ -1004,6 +1168,34 @@ function Workbench({
                     : '移动光标预览'}
                 {' · 点击视口确认 · Alt 自由放置 · Esc 取消'}
               </span>
+            </div>
+          )}
+          {tool === 'wire' && placing === undefined && (
+            <div className="mica-scene3d-wiring" role="status">
+              {pendingWire !== undefined ? (
+                <>
+                  <span>
+                    {`接线：${label(pendingWire.instance)} · ${pendingWire.contact} → 选择另一个触点`}
+                  </span>
+                  <button type="button" onClick={() => setPendingWire(undefined)}>
+                    取消
+                  </button>
+                </>
+              ) : activeWire !== undefined ? (
+                <>
+                  <span>
+                    {`导线：${label(activeWire.from.instance)} · ${activeWire.from.contact} ↔ ${label(activeWire.to.instance)} · ${activeWire.to.contact}`}
+                  </span>
+                  <button type="button" disabled={busy} onClick={() => removeWire(activeWire.id)}>
+                    删除
+                  </button>
+                  <button type="button" onClick={() => setSelectedWire(undefined)}>
+                    取消选择
+                  </button>
+                </>
+              ) : (
+                <span>点击触点开始接线 · 点击导线选中 · Delete 删除</span>
+              )}
             </div>
           )}
           {error !== undefined && activeContainer !== 'mica.problems' && (

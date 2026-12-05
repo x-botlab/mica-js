@@ -61,6 +61,7 @@
 .mica-scene3d-tools,
 .mica-scene3d-camera,
 .mica-scene3d-placement,
+.mica-scene3d-wiring,
 .mica-scene3d-error {
   position: absolute;
   display: flex;
@@ -99,6 +100,16 @@
 .mica-scene3d-placement [role='status'] {
   flex-basis: 100%;
   color: var(--mica-muted);
+}
+.mica-scene3d-wiring {
+  left: 10px;
+  bottom: 52px;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+}
+.mica-scene3d-wiring + .mica-scene3d-error {
+  bottom: 96px;
 }
 .mica-scene3d .mica-scene3d-run {
   border-radius: 5px;
