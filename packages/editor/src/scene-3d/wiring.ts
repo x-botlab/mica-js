@@ -1,4 +1,5 @@
 import {
+  Box3,
   CatmullRomCurve3,
   CircleGeometry,
   DoubleSide,
@@ -15,12 +16,16 @@ import {
 import type { Scene3DConnection, Scene3DContactEndpoint } from '@mica-js/document/scene-3d';
 import type { RenderScene } from './render-scene';
 
-const PAD_RADIUS_MM = 2.4;
+const PAD_RADIUS_MM = 1.4;
 const PAD_LIFT_MM = 0.25;
 const HIT_RADIUS_MM = 6;
-const WIRE_RADIUS_MM = 0.75;
-const WIRE_PICK_RADIUS_MM = 2.4;
-const FAN_STEP_MM = 1.9;
+const WIRE_RADIUS_MM = 0.45;
+const WIRE_PICK_RADIUS_MM = 1.8;
+const WIRE_CLEARANCE_MM = 1.2;
+const ROUTE_SAMPLES = 24;
+const ROUTE_RELAX_PASSES = 6;
+const ROUTE_OVER_MM = 24;
+const FAN_STEP_MM = 1.4;
 const PAD_COLOR = '#c8a34a';
 const HOVER_COLOR = '#f0e2b6';
 const HIGHLIGHT_COLOR = '#7fd4ff';
@@ -72,12 +77,16 @@ export class WiringLayer {
   #pending: Scene3DContactEndpoint | undefined;
   #hover: Scene3DContactEndpoint | undefined;
   #selectedWire: string | undefined;
+  #sceneSignature: number | undefined;
+  #obstacles: readonly { readonly instance: string; readonly box: Box3 }[] = [];
 
   constructor(private readonly invalidate: () => void) {}
 
   setScene(scene: RenderScene, connections: readonly Scene3DConnection[]): void {
     this.#scene = scene;
     this.#connections = connections;
+    this.#sceneSignature = undefined;
+    this.#obstacles = [];
     this.#reset();
     this.#buildPads(scene);
     this.#buildWires(connections);
@@ -129,6 +138,12 @@ export class WiringLayer {
       pad.hit.quaternion.copy(pad.disc.quaternion);
     }
     const slots = fanSlots(this.#connections);
+    const signature = sceneSignature(scene);
+    if (signature !== this.#sceneSignature) {
+      this.#sceneSignature = signature;
+      this.#obstacles = obstacleBoxes(scene);
+      for (const wire of this.#wires.values()) wire.key = '';
+    }
     for (const wire of this.#wires.values()) {
       const from = anchor(scene, wire.connection.from, wire.connection.id, slots);
       const to = anchor(scene, wire.connection.to, wire.connection.id, slots);
@@ -141,10 +156,15 @@ export class WiringLayer {
       if (key === wire.key) continue;
       wire.key = key;
       const distance = from.position.distanceTo(to.position);
-      const curve = wireCurve(from, to, wire.connection.id, distance);
+      const route = avoidObstacles(
+        wireCurve(from, to, wire.connection.id, distance),
+        this.#obstacles,
+        wire.connection.from.instance,
+        wire.connection.to.instance,
+      );
       wire.mesh.geometry.dispose();
       wire.mesh.geometry = new TubeGeometry(
-        curve,
+        route,
         Math.max(10, Math.ceil(distance / 1.6)),
         WIRE_RADIUS_MM,
         8,
@@ -152,7 +172,7 @@ export class WiringLayer {
       );
       wire.hit.geometry.dispose();
       wire.hit.geometry = new TubeGeometry(
-        curve,
+        route,
         Math.max(6, Math.ceil(distance / 3)),
         WIRE_PICK_RADIUS_MM,
         6,
@@ -340,6 +360,103 @@ function hash(value: string): number {
   for (let index = 0; index < value.length; index += 1)
     result = (result * 31 + value.charCodeAt(index)) >>> 0;
   return result;
+}
+
+/** Cheap transform signature so wires re-route when any instance moves. */
+function sceneSignature(scene: RenderScene): number {
+  let result = 2166136261;
+  for (const [id] of scene.placements) {
+    const object = scene.instance(id);
+    if (object === undefined) continue;
+    for (let index = 0; index < id.length; index += 1)
+      result = Math.imul(result ^ id.charCodeAt(index), 16777619);
+    for (const value of object.matrixWorld.elements)
+      result = Math.imul(result ^ Math.round(value * 10), 16777619);
+  }
+  return result >>> 0;
+}
+
+function obstacleBoxes(
+  scene: RenderScene,
+): readonly { readonly instance: string; readonly box: Box3 }[] {
+  const boxes: { instance: string; box: Box3 }[] = [];
+  for (const [instance] of scene.placements) {
+    const object = scene.instance(instance);
+    if (object === undefined) continue;
+    const box = new Box3().setFromObject(object);
+    if (!box.isEmpty()) boxes.push({ instance, box: box.expandByScalar(WIRE_CLEARANCE_MM) });
+  }
+  return boxes;
+}
+
+/** Bends the middle of a wire around instance bounding boxes while keeping both pads fixed. */
+function avoidObstacles(
+  curve: CatmullRomCurve3,
+  obstacles: readonly { readonly instance: string; readonly box: Box3 }[],
+  from: string,
+  to: string,
+): CatmullRomCurve3 {
+  const boxes = obstacles
+    .filter(({ instance }) => instance !== from && instance !== to)
+    .map(({ box }) => box);
+  if (boxes.length === 0) return curve;
+  const points = curve.getPoints(ROUTE_SAMPLES);
+  let blocked = false;
+  for (let index = 1; index < points.length - 1; index += 1) {
+    for (const box of boxes) blocked = pushOutside(points[index] as Vector3, box) || blocked;
+  }
+  if (!blocked) return curve;
+  for (let pass = 0; pass < ROUTE_RELAX_PASSES; pass += 1) {
+    const prior = points.map((point) => point.clone());
+    for (let index = 1; index < points.length - 1; index += 1) {
+      const target = points[index];
+      const previous = prior[index - 1];
+      const current = prior[index];
+      const next = prior[index + 1];
+      if (
+        target === undefined ||
+        previous === undefined ||
+        current === undefined ||
+        next === undefined
+      )
+        continue;
+      target
+        .copy(previous)
+        .add(current)
+        .add(next)
+        .multiplyScalar(1 / 3);
+      for (const box of boxes) pushOutside(target, box);
+    }
+  }
+  return new CatmullRomCurve3(points, false, 'catmullrom', 0.5);
+}
+
+function pushOutside(point: Vector3, box: Box3): boolean {
+  if (!box.containsPoint(point)) return false;
+  const epsilon = 0.05;
+  // Low obstacles get a cable draped over the top; tall ones are rounded on the nearest side.
+  if (box.max.y - point.y <= ROUTE_OVER_MM) {
+    point.y = box.max.y + epsilon;
+    return true;
+  }
+  const offsets = [
+    point.x - box.min.x,
+    box.max.x - point.x,
+    point.y - box.min.y,
+    box.max.y - point.y,
+    point.z - box.min.z,
+    box.max.z - point.z,
+  ];
+  let side = 0;
+  for (let index = 1; index < offsets.length; index += 1)
+    if ((offsets[index] as number) < (offsets[side] as number)) side = index;
+  if (side === 0) point.x = box.min.x - epsilon;
+  else if (side === 1) point.x = box.max.x + epsilon;
+  else if (side === 2) point.y = box.min.y - epsilon;
+  else if (side === 3) point.y = box.max.y + epsilon;
+  else if (side === 4) point.z = box.min.z - epsilon;
+  else point.z = box.max.z + epsilon;
+  return true;
 }
 
 /** Assigns each wire endpoint a slot so wires sharing a pad fan out instead of overlapping. */
