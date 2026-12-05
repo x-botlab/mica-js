@@ -35,6 +35,7 @@ const ramp = '11111111-1111-4111-8111-111111111111';
 const board = '22222222-2222-4222-8222-222222222222';
 const arm = '33333333-3333-4333-8333-333333333333';
 const probe = '44444444-4444-4444-8444-444444444444';
+const servo = '99999999-9999-4999-8999-999999999999';
 
 async function checkedFetch(url: string) {
   const response = await fetch(url);
@@ -90,6 +91,11 @@ try {
     instances: [
       { id: ramp, device: 'demo:ramp', pose: { positionMm: [0, 0, 0], orientation: identity } },
       { id: board, device: 'demo:stm32' },
+      {
+        id: servo,
+        device: 'demo:servo',
+        pose: { positionMm: [85, 0, 30], orientation: identity },
+      },
     ],
     mounts: [
       {
