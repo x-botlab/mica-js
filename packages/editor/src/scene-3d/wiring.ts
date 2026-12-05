@@ -2,8 +2,11 @@ import {
   Box3,
   CatmullRomCurve3,
   CircleGeometry,
+  CubicBezierCurve3,
+  CurvePath,
   DoubleSide,
   Group,
+  LineCurve3,
   Mesh,
   MeshBasicMaterial,
   MeshPhysicalMaterial,
@@ -11,6 +14,7 @@ import {
   SphereGeometry,
   TubeGeometry,
   Vector3,
+  type Curve,
   type Object3D,
 } from 'three';
 import type { Scene3DConnection, Scene3DContactEndpoint } from '@mica-js/document/scene-3d';
@@ -21,10 +25,8 @@ const PAD_LIFT_MM = 0.25;
 const HIT_RADIUS_MM = 6;
 const WIRE_RADIUS_MM = 0.45;
 const WIRE_PICK_RADIUS_MM = 1.8;
-const WIRE_CLEARANCE_MM = 1.2;
-const ROUTE_SAMPLES = 24;
-const ROUTE_RELAX_PASSES = 6;
-const ROUTE_OVER_MM = 24;
+const WIRE_CLEARANCE_MM = 2.5;
+const ROUTE_SAMPLES = 48;
 const FAN_STEP_MM = 1.4;
 const PAD_COLOR = '#c8a34a';
 const HOVER_COLOR = '#f0e2b6';
@@ -156,8 +158,11 @@ export class WiringLayer {
       if (key === wire.key) continue;
       wire.key = key;
       const distance = from.position.distanceTo(to.position);
-      const route = avoidObstacles(
-        wireCurve(from, to, wire.connection.id, distance),
+      const route = buildWirePath(
+        from,
+        to,
+        wire.connection.id,
+        distance,
         this.#obstacles,
         wire.connection.from.instance,
         wire.connection.to.instance,
@@ -241,11 +246,7 @@ export class WiringLayer {
 
   #buildWires(connections: readonly Scene3DConnection[]): void {
     for (const connection of connections) {
-      const placeholder = new CatmullRomCurve3([
-        new Vector3(),
-        new Vector3(0, 0, 0.5),
-        new Vector3(0, 0, 1),
-      ]);
+      const placeholder = new LineCurve3(new Vector3(), new Vector3(0, 0, 1));
       const mesh = new Mesh(
         new TubeGeometry(placeholder, 2, WIRE_RADIUS_MM, 8, false),
         new MeshPhysicalMaterial({
@@ -327,32 +328,111 @@ function paintWire(wire: Wire, highlight: boolean): void {
   material.emissive.set(highlight ? '#2b6f86' : '#000000');
 }
 
-function wireCurve(from: Anchor, to: Anchor, connectionId: string, distance: number) {
-  const stub = Math.min(5, distance * 0.18);
-  const sag = Math.min(10, distance * 0.16);
-  const sideways = new Vector3().subVectors(to.position, from.position).normalize();
-  sideways.cross(new Vector3(0, 1, 0));
-  if (sideways.lengthSq() < 1e-6) sideways.set(1, 0, 0);
-  sideways
+interface RoutePoint {
+  readonly t: number;
+  readonly point: Vector3;
+}
+
+export function buildWirePath(
+  from: Anchor,
+  to: Anchor,
+  connectionId: string,
+  distance: number,
+  obstacles: readonly { readonly instance: string; readonly box: Box3 }[],
+  fromInstance: string,
+  toInstance: string,
+): Curve<Vector3> {
+  const forward = new Vector3().subVectors(to.position, from.position);
+  if (forward.lengthSq() < 1e-6) forward.set(0, 0, 1);
+  forward.normalize();
+  const startTangent = blendTangent(from.normal, forward, 1);
+  const endTangent = blendTangent(to.normal, forward, -1);
+  const sag = Math.min(12, distance * 0.16);
+  const side = new Vector3().crossVectors(forward, new Vector3(0, 1, 0));
+  if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
+  side
     .normalize()
-    .multiplyScalar((hash(connectionId) % 2 === 0 ? 1 : -1) * Math.min(6, distance * 0.1));
-  const middle = new Vector3()
-    .addVectors(from.position, to.position)
-    .multiplyScalar(0.5)
-    .add(sideways);
-  middle.y -= sag;
-  return new CatmullRomCurve3(
-    [
-      from.position,
-      from.position.clone().addScaledVector(from.normal, stub),
-      middle,
-      to.position.clone().addScaledVector(to.normal, stub),
-      to.position,
-    ],
-    false,
-    'catmullrom',
-    0.5,
-  );
+    .multiplyScalar((hash(connectionId) % 2 === 0 ? 1 : -1) * Math.min(4, distance * 0.06));
+
+  const points: RoutePoint[] = [{ t: 0, point: from.position.clone() }];
+  for (const t of [1 / 3, 2 / 3]) {
+    const sagPoint = from.position.clone().lerp(to.position, t);
+    const lift = Math.sin(Math.PI * t);
+    sagPoint.y -= sag * lift;
+    sagPoint.addScaledVector(side, lift);
+    points.push({ t, point: sagPoint });
+  }
+  points.push({ t: 1, point: to.position.clone() });
+
+  const boxes = obstacles
+    .filter(({ instance }) => instance !== fromInstance && instance !== toInstance)
+    .map(({ box }) => box);
+  const base = buildCurvePath(points, startTangent, endTangent);
+  if (boxes.length === 0) return base;
+  const samples = base.getPoints(ROUTE_SAMPLES);
+  let adjusted = false;
+  for (let index = 1; index < samples.length - 1; index += 1) {
+    const sample = samples[index];
+    if (sample === undefined) continue;
+    for (const box of boxes) {
+      if (
+        sample.x < box.min.x ||
+        sample.x > box.max.x ||
+        sample.z < box.min.z ||
+        sample.z > box.max.z ||
+        sample.y < box.min.y - WIRE_CLEARANCE_MM ||
+        sample.y >= box.max.y + WIRE_CLEARANCE_MM
+      )
+        continue;
+      sample.y = box.max.y + WIRE_CLEARANCE_MM;
+      adjusted = true;
+    }
+  }
+  if (!adjusted) return base;
+  return new CatmullRomCurve3(chaikin(chaikin(chaikin(samples))), false, 'centripetal');
+}
+
+/** Mixes the contact normal with the route direction so the wire leaves and enters smoothly. */
+function blendTangent(normal: Vector3, forward: Vector3, sign: 1 | -1): Vector3 {
+  const tangent = normal
+    .clone()
+    .multiplyScalar(0.4 * sign)
+    .addScaledVector(forward, 0.6)
+    .normalize();
+  return tangent.dot(forward) < 0.15 ? forward.clone() : tangent;
+}
+
+function buildCurvePath(
+  points: readonly RoutePoint[],
+  startTangent: Vector3,
+  endTangent: Vector3,
+): CurvePath<Vector3> {
+  const path = new CurvePath<Vector3>();
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const a = points[index];
+    const b = points[index + 1];
+    if (a === undefined || b === undefined) continue;
+    const length = a.point.distanceTo(b.point);
+    if (length < 1e-3) continue;
+    const start = index === 0 ? startTangent : waypointTangent(points, index);
+    const end = index + 1 === points.length - 1 ? endTangent : waypointTangent(points, index + 1);
+    path.add(
+      new CubicBezierCurve3(
+        a.point.clone(),
+        a.point.clone().addScaledVector(start, length / 3),
+        b.point.clone().addScaledVector(end, -length / 3),
+        b.point.clone(),
+      ),
+    );
+  }
+  return path;
+}
+
+function waypointTangent(points: readonly RoutePoint[], index: number): Vector3 {
+  const previous = points[index - 1];
+  const next = points[index + 1];
+  if (previous === undefined || next === undefined) return new Vector3(0, 0, 1);
+  return new Vector3().subVectors(next.point, previous.point).normalize();
 }
 
 function hash(value: string): number {
@@ -389,74 +469,22 @@ function obstacleBoxes(
   return boxes;
 }
 
-/** Bends the middle of a wire around instance bounding boxes while keeping both pads fixed. */
-function avoidObstacles(
-  curve: CatmullRomCurve3,
-  obstacles: readonly { readonly instance: string; readonly box: Box3 }[],
-  from: string,
-  to: string,
-): CatmullRomCurve3 {
-  const boxes = obstacles
-    .filter(({ instance }) => instance !== from && instance !== to)
-    .map(({ box }) => box);
-  if (boxes.length === 0) return curve;
-  const points = curve.getPoints(ROUTE_SAMPLES);
-  let blocked = false;
-  for (let index = 1; index < points.length - 1; index += 1) {
-    for (const box of boxes) blocked = pushOutside(points[index] as Vector3, box) || blocked;
+/** Rounds the polyline corners without moving its two ends. */
+function chaikin(points: readonly Vector3[]): Vector3[] {
+  if (points.length < 4) return [...points];
+  const first = points[0];
+  const last = points.at(-1);
+  if (first === undefined || last === undefined) return [...points];
+  const result: Vector3[] = [first.clone()];
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const a = points[index];
+    const b = points[index + 1];
+    if (a === undefined || b === undefined) continue;
+    result.push(a.clone().multiplyScalar(0.75).addScaledVector(b, 0.25));
+    result.push(a.clone().multiplyScalar(0.25).addScaledVector(b, 0.75));
   }
-  if (!blocked) return curve;
-  for (let pass = 0; pass < ROUTE_RELAX_PASSES; pass += 1) {
-    const prior = points.map((point) => point.clone());
-    for (let index = 1; index < points.length - 1; index += 1) {
-      const target = points[index];
-      const previous = prior[index - 1];
-      const current = prior[index];
-      const next = prior[index + 1];
-      if (
-        target === undefined ||
-        previous === undefined ||
-        current === undefined ||
-        next === undefined
-      )
-        continue;
-      target
-        .copy(previous)
-        .add(current)
-        .add(next)
-        .multiplyScalar(1 / 3);
-      for (const box of boxes) pushOutside(target, box);
-    }
-  }
-  return new CatmullRomCurve3(points, false, 'catmullrom', 0.5);
-}
-
-function pushOutside(point: Vector3, box: Box3): boolean {
-  if (!box.containsPoint(point)) return false;
-  const epsilon = 0.05;
-  // Low obstacles get a cable draped over the top; tall ones are rounded on the nearest side.
-  if (box.max.y - point.y <= ROUTE_OVER_MM) {
-    point.y = box.max.y + epsilon;
-    return true;
-  }
-  const offsets = [
-    point.x - box.min.x,
-    box.max.x - point.x,
-    point.y - box.min.y,
-    box.max.y - point.y,
-    point.z - box.min.z,
-    box.max.z - point.z,
-  ];
-  let side = 0;
-  for (let index = 1; index < offsets.length; index += 1)
-    if ((offsets[index] as number) < (offsets[side] as number)) side = index;
-  if (side === 0) point.x = box.min.x - epsilon;
-  else if (side === 1) point.x = box.max.x + epsilon;
-  else if (side === 2) point.y = box.min.y - epsilon;
-  else if (side === 3) point.y = box.max.y + epsilon;
-  else if (side === 4) point.z = box.min.z - epsilon;
-  else point.z = box.max.z + epsilon;
-  return true;
+  result.push(last.clone());
+  return result;
 }
 
 /** Assigns each wire endpoint a slot so wires sharing a pad fan out instead of overlapping. */
