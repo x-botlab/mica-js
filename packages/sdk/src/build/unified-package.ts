@@ -188,7 +188,7 @@ export async function collectDevicePackage(
     await emitModule({
       artifact: view3d,
       label: `view3d entry '${view3d}'`,
-      requiredNamed: [],
+      requiredNamed: ['create'],
     });
 
   if (device.geometryFile !== undefined) await claimSource(device.geometryFile, 'view2d.geometry');

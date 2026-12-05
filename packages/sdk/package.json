@@ -38,6 +38,11 @@
       "types": "./dist/fused/node.d.ts",
       "import": "./dist/fused/node.js"
     },
+    "./view3d": {
+      "source": "./src/view3d/index.ts",
+      "types": "./dist/view3d/index.d.ts",
+      "import": "./dist/view3d/index.js"
+    },
     "./device-build": {
       "source": "./src/build/unified-build.ts",
       "types": "./dist/build/unified-build.d.ts",
@@ -92,6 +97,10 @@
       "./fused/node": {
         "types": "./dist/fused/node.d.ts",
         "import": "./dist/fused/node.js"
+      },
+      "./view3d": {
+        "types": "./dist/view3d/index.d.ts",
+        "import": "./dist/view3d/index.js"
       },
       "./device-build": {
         "types": "./dist/build/unified-build.d.ts",
