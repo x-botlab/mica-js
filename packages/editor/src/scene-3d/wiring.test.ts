@@ -57,4 +57,23 @@ describe('wire routing', () => {
     expect(curve.getPointAt(0).distanceTo(from.position)).toBeLessThan(0.01);
     expect(curve.getPointAt(1).distanceTo(to.position)).toBeLessThan(0.01);
   });
+
+  it('folds offsets smaller than the minimum plane width', () => {
+    const waypoints = [new Vector3(20, 30, 10), new Vector3(60, 32, 10)];
+    const curve = buildWirePath(from, to, 'route-5', 100, [], 'a', 'b', waypoints);
+    const middle = sample(curve, 400)
+      .filter((point) => point.x > 5 && point.x < 55)
+      .map((point) => point.y);
+    expect(middle.length).toBeGreaterThan(0);
+    for (const height of middle) expect(height).toBeCloseTo(middle[0] ?? 0, 1);
+  });
+
+  it('keeps offsets wider than the minimum plane width', () => {
+    const waypoints = [new Vector3(20, 30, 10), new Vector3(60, 40, 10)];
+    const curve = buildWirePath(from, to, 'route-6', 100, [], 'a', 'b', waypoints);
+    const middle = sample(curve, 400)
+      .filter((point) => point.x > 5 && point.x < 95)
+      .map((point) => point.y);
+    expect(Math.max(...middle) - Math.min(...middle)).toBeGreaterThan(5);
+  });
 });

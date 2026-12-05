@@ -26,7 +26,7 @@ import type {
 import { applyPose, readPose, type RenderScene } from './render-scene';
 import { findPlacement, type PlacementKind } from './placement';
 import { DebugOverlay } from './debug-overlay';
-import { WiringLayer, WIRE_STUB_MM, orthogonalLegs, type Anchor } from './wiring';
+import { WiringLayer, WIRE_STUB_MM, orthogonalLegs, snapSmallOffsets, type Anchor } from './wiring';
 
 export type Scene3DTool = 'select' | 'translate' | 'rotate' | 'wire';
 export type Scene3DCamera = 'perspective' | 'top';
@@ -252,11 +252,12 @@ export function createViewport(
     return { anchor, stub: anchor.position.clone().addScaledVector(anchor.normal, WIRE_STUB_MM) };
   }
 
-  /** Axis-aligned legs reaching `to`; the first contact leg stretches along `first`. */
+  /** Corners from the last fixed point to the cursor; the contact axis leads the first leg. */
   function nextCorners(anchor: Anchor, stub: Vector3): Vector3[] {
     const last = draft.at(-1) ?? stub;
-    const target = cursorPoint(last);
-    if (target === undefined) return [];
+    const cursor = cursorPoint(last);
+    if (cursor === undefined) return [];
+    const target = draft.length === 0 ? cursor : snapSmallOffsets(last, cursor);
     return orthogonalLegs(last, target, draft.length === 0 ? anchor.normal.clone() : undefined);
   }
 
@@ -311,16 +312,10 @@ export function createViewport(
   function finishWire(endpoint: Scene3DContactEndpoint) {
     const start = draftStart();
     if (start === undefined || pending === undefined) return;
-    const target = wiring.contactAnchor(endpoint);
     const waypoints: Scene3DWaypointPoint[] = [];
-    if (draft.length > 0 && target !== undefined) {
-      const endStub = target.position.clone().addScaledVector(target.normal, WIRE_STUB_MM);
-      const extra = orthogonalLegs(draft.at(-1) ?? start.stub, endStub);
-      extra.pop();
-      for (const point of [...draft, ...extra]) {
-        const local = wiring.toLocal(pending.instance, point);
-        if (local !== undefined) waypoints.push(local);
-      }
+    for (const point of draft) {
+      const local = wiring.toLocal(pending.instance, point);
+      if (local !== undefined) waypoints.push(local);
     }
     draft.length = 0;
     wiring.setDraft(undefined);
@@ -615,9 +610,10 @@ export function createViewport(
     if (target?.kind !== 'wire') return;
     const instance = wiring.fromInstance(target.id);
     if (instance === undefined) return;
-    const local = wiring.toLocal(instance, target.point);
+    const worldPoint = target.point.clone();
+    const local = wiring.toLocal(instance, worldPoint);
     if (local === undefined) return;
-    actions.addWaypoint(target.id, local, wiring.insertionIndex(target.id, target.point));
+    actions.addWaypoint(target.id, local, wiring.insertionIndex(target.id, worldPoint));
   }
   function pointerLeave() {
     pointer = undefined;

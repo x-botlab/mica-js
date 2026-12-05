@@ -29,6 +29,8 @@ const WIRE_CLEARANCE_MM = 2.5;
 export const WIRE_STUB_MM = 2.5;
 const ROUTE_HEIGHT_MM = 6;
 const BEND_RADIUS_MM = 2.2;
+/** Jogs narrower than this are folded into the neighbouring segment instead of forming a plane. */
+const MIN_PLANE_MM = 4;
 const FAN_STEP_MM = 1.4;
 const PAD_COLOR = '#c8a34a';
 const HOVER_COLOR = '#f0e2b6';
@@ -571,9 +573,9 @@ export function buildWirePath(
   if (waypoints.length > 0) {
     let cursor = start;
     for (const waypoint of waypoints) {
-      const legs = orthogonalLegs(cursor, waypoint);
-      corners.push(...legs);
-      cursor = waypoint;
+      const target = snapSmallOffsets(cursor, waypoint);
+      corners.push(...orthogonalLegs(cursor, target));
+      cursor = target;
     }
     corners.push(...orthogonalLegs(cursor, end), to.position.clone());
     return filletPath(corners, radius);
@@ -590,6 +592,15 @@ export function buildWirePath(
     to.position.clone(),
   );
   return filletPath(corners, radius);
+}
+
+/** Folds offset components below the minimum plane width into the previous segment. */
+export function snapSmallOffsets(from: Vector3, to: Vector3): Vector3 {
+  const snapped = to.clone();
+  const axes: ('x' | 'y' | 'z')[] = ['x', 'y', 'z'];
+  for (const axis of axes)
+    if (Math.abs(snapped[axis] - from[axis]) < MIN_PLANE_MM) snapped[axis] = from[axis];
+  return snapped;
 }
 
 /** Axis-aligned legs reaching `to`, excluding the start point. */
