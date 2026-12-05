@@ -370,10 +370,8 @@ export function buildWirePath(
   const base = buildCurvePath(points, startTangent, endTangent);
   if (boxes.length === 0) return base;
   const samples = base.getPoints(ROUTE_SAMPLES);
-  let adjusted = false;
-  for (let index = 1; index < samples.length - 1; index += 1) {
-    const sample = samples[index];
-    if (sample === undefined) continue;
+  const required = samples.map((sample) => {
+    let height: number | undefined;
     for (const box of boxes) {
       if (
         sample.x < box.min.x ||
@@ -384,12 +382,24 @@ export function buildWirePath(
         sample.y >= box.max.y + WIRE_CLEARANCE_MM
       )
         continue;
-      sample.y = box.max.y + WIRE_CLEARANCE_MM;
-      adjusted = true;
+      height = Math.max(height ?? Number.NEGATIVE_INFINITY, box.max.y + WIRE_CLEARANCE_MM);
     }
-  }
-  if (!adjusted) return base;
-  return new CatmullRomCurve3(chaikin(chaikin(chaikin(samples))), false, 'centripetal');
+    return height;
+  });
+  if (required.every((height) => height === undefined)) return base;
+  const falloff = 12;
+  const lifted = samples.map((sample, index) => {
+    let height = sample.y;
+    for (let offset = -falloff; offset <= falloff; offset += 1) {
+      const need = required[index + offset];
+      if (need === undefined) continue;
+      const t = 1 - Math.abs(offset) / falloff;
+      const weight = t * t * (3 - 2 * t);
+      height = Math.max(height, sample.y + (need - sample.y) * weight);
+    }
+    return sample.clone().setY(height);
+  });
+  return new CatmullRomCurve3(chaikin(chaikin(chaikin(lifted))), false, 'centripetal');
 }
 
 /** Mixes the contact normal with the route direction so the wire leaves and enters smoothly. */
