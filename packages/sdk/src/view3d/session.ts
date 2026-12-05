@@ -1,5 +1,5 @@
 import { DisposableStore, Emitter } from '@mica-js/core/lifecycle';
-import type { DeviceLock, PropertyValue } from '@mica-js/document/fused';
+import type { DeviceLock, PropertyValue, UnifiedDeviceManifest } from '@mica-js/document/fused';
 import { openScene3DSession, prepareScene3DRun } from '@mica-js/document/scene-3d';
 import type { Scene3DDocument, Scene3DInstance, Scene3DMount } from '@mica-js/document/scene-3d';
 import { openDevicePackage } from '../fused/package.js';
@@ -17,6 +17,7 @@ import { createRegistration, verifyReferences } from './registration.js';
 type GetModel = Parameters<View3DSession<View3DRenderScene>['enterRun']>[0];
 
 interface LiveInstance {
+  readonly manifest: UnifiedDeviceManifest;
   readonly placement: View3DPlacement;
   readonly view: View3DInstance;
   readonly subscriptions: DisposableStore;
@@ -77,10 +78,12 @@ export async function createView3DSession<S extends View3DRenderScene>(
         stage = 'load';
         const lock = candidate.dependencies[instance.device];
         if (lock === undefined) throw new Error(`Device ${instance.device} is unlocked`);
-        let loaded = packages.get(instance.device);
+        const key = `${instance.device}@${lock.version}:${lock.integrity}`;
+        let loaded = packages.get(key);
         if (loaded === undefined) {
           loaded = loadPackage({ id: instance.device, ...lock });
-          packages.set(instance.device, loaded);
+          packages.set(key, loaded);
+          void loaded.catch(() => packages.delete(key));
         }
         const { device, module } = await loaded;
         stage = 'create';
@@ -113,7 +116,7 @@ export async function createView3DSession<S extends View3DRenderScene>(
             throw new Error('create(ctx) must return an instance object');
           view = created;
           const placement = await registration.finish();
-          instances.push({ placement, view, subscriptions });
+          instances.push({ placement, view, subscriptions, manifest: device.manifest });
         } catch (error) {
           await registration.drain();
           if (view !== undefined) {
@@ -185,7 +188,7 @@ export async function createView3DSession<S extends View3DRenderScene>(
   async function replace(
     candidate: Scene3DDocument,
     getModel: GetModel | undefined,
-    edit: boolean,
+    edit?: 'replace' | 'undo' | 'redo',
   ) {
     requireIdle();
     busy = true;
@@ -195,8 +198,10 @@ export async function createView3DSession<S extends View3DRenderScene>(
         releaseScene(next.scene, next.instances, options.onDiagnostic);
         throw new View3DError('state', undefined, 'Session was disposed');
       }
-      if (edit) {
-        const result = document.execute({ type: 'replace', document: candidate });
+      if (edit !== undefined) {
+        const result = document.execute(
+          edit === 'replace' ? { type: edit, document: candidate } : { type: edit },
+        );
         if (!result.ok) {
           releaseScene(next.scene, next.instances, options.onDiagnostic);
           throw new View3DError('document', undefined, documentError(result.diagnostics));
@@ -224,6 +229,20 @@ export async function createView3DSession<S extends View3DRenderScene>(
       );
   }
 
+  function requireEdit() {
+    requireIdle();
+    if (running) throw new View3DError('state', undefined, 'Exit run mode before editing');
+  }
+
+  async function replaceDocument(input: Scene3DDocument) {
+    requireEdit();
+    const candidate = openScene3DSession(input);
+    if (!candidate.ok || candidate.diagnostics.length > 0) {
+      throw new View3DError('document', undefined, documentError(candidate.diagnostics));
+    }
+    await replace(candidate.session.document, undefined, 'replace');
+  }
+
   return {
     get document() {
       return document.document;
@@ -231,34 +250,54 @@ export async function createView3DSession<S extends View3DRenderScene>(
     get renderScene() {
       return current.scene;
     },
+    get canUndo() {
+      return document.canUndo;
+    },
+    get canRedo() {
+      return document.canRedo;
+    },
     onDidChange: changes.event,
+    getManifest(instanceId) {
+      return current.instances.find(({ placement }) => placement.instanceId === instanceId)
+        ?.manifest;
+    },
+    replaceDocument,
+    async undo() {
+      requireEdit();
+      if (document.undoDocument !== undefined)
+        await replace(document.undoDocument, undefined, 'undo');
+    },
+    async redo() {
+      requireEdit();
+      if (document.redoDocument !== undefined)
+        await replace(document.redoDocument, undefined, 'redo');
+    },
     async setProperties(instanceId, overrides: Readonly<Record<string, PropertyValue>>) {
-      requireIdle();
-      if (running)
-        throw new View3DError('state', instanceId, 'Exit run mode before editing properties');
+      requireEdit();
       if (!document.document.instances.some(({ id }) => id === instanceId)) {
         throw new View3DError('document', instanceId, 'Unknown instance');
       }
-      const candidate = openScene3DSession({
+      await replaceDocument({
         ...document.document,
         instances: document.document.instances.map((instance) =>
           instance.id === instanceId ? { ...instance, properties: overrides } : instance,
         ),
       });
-      if (!candidate.ok || candidate.diagnostics.length > 0) {
-        throw new View3DError('document', instanceId, documentError(candidate.diagnostics));
-      }
-      await replace(candidate.session.document, undefined, true);
     },
     async enterRun(getModel) {
       requireIdle();
       if (running)
         throw new View3DError('state', undefined, 'Exit run mode before starting another run');
-      await replace(document.document, getModel, false);
+      await replace(document.document, getModel);
+    },
+    async restartRun(getModel) {
+      requireIdle();
+      if (!running) throw new View3DError('state', undefined, 'Start a run before restarting');
+      await replace(document.document, getModel);
     },
     async exitRun() {
       requireIdle();
-      if (running) await replace(document.document, undefined, false);
+      if (running) await replace(document.document, undefined);
     },
     save() {
       if (disposed) throw new View3DError('state', undefined, 'Session was disposed');

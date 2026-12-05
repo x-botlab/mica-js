@@ -6,4 +6,5 @@ export type {
   Scene3DSessionResult,
 } from './commands';
 export { openScene3D, prepareScene3DRun } from './open';
+export { SCENE_NAME_MAX_LENGTH, sceneNameProblem, uniqueSceneName } from './naming';
 export * from './types';

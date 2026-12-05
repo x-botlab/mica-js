@@ -1,0 +1,18 @@
+{
+  "publisher": "demo",
+  "name": "range-probe",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "测距探头",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {
+    "GND": {}
+  },
+  "model": {
+    "entry": "model.js"
+  }
+}

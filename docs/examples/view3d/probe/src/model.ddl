@@ -1,0 +1,3 @@
+device Probe() {
+  pin GND;
+}

@@ -260,7 +260,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
   // The worker bootstrap frames need a rendered ancestor. Keep it out of the layout flow.
   environment.style.position = 'fixed';
   const root = createRoot(mount);
-  let registry: ContributionRegistry;
+  let registry: ContributionRegistry<IWorkbenchExtensionContext>;
   let state = computeState();
 
   function assertReady(): void {
@@ -1048,7 +1048,11 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     })),
   };
   try {
-    registry = new ContributionRegistry(contextKeys, builtins, options.contributions);
+    registry = new ContributionRegistry<IWorkbenchExtensionContext>(
+      contextKeys,
+      builtins,
+      options.contributions,
+    );
     htmlViews = createHtmlViewHost({
       viewBaseUrlTemplate: options.viewBaseUrlTemplate,
       container: options.container,

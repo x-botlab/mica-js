@@ -1,0 +1,329 @@
+import {
+  Box3,
+  Box3Helper,
+  Color,
+  DirectionalLight,
+  GridHelper,
+  HemisphereLight,
+  MOUSE,
+  PerspectiveCamera,
+  Raycaster,
+  Scene,
+  Sphere,
+  Vector2,
+  Vector3,
+  WebGLRenderer,
+} from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import type { Scene3DConnection, Scene3DMount, Scene3DPose } from '@mica-js/document/scene-3d';
+import { applyPose, readPose, type RenderScene } from './render-scene';
+import { findPlacement, type PlacementKind } from './placement';
+import { DebugOverlay } from './debug-overlay';
+
+export type Scene3DTool = 'select' | 'translate' | 'rotate';
+export type Scene3DCamera = 'perspective' | 'top';
+
+export function createViewport(
+  host: HTMLElement,
+  actions: {
+    select(id: string | undefined): void;
+    transform(id: string, pose: Scene3DPose, commit: boolean): void;
+    endTransform(): void;
+    preview(kind: PlacementKind | undefined): void;
+    place(pose: Scene3DPose): void;
+  },
+) {
+  const background = getComputedStyle(host).getPropertyValue('--mica-canvas-background').trim();
+  const grid = getComputedStyle(host).getPropertyValue('--mica-canvas-grid').trim();
+  const accent = getComputedStyle(host).getPropertyValue('--mica-canvas-selection').trim();
+  const renderer = new WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setClearColor(new Color(background || '#151515'));
+  const canvas = renderer.domElement;
+  canvas.setAttribute('aria-label', '3D 场景');
+  canvas.tabIndex = -1;
+  host.append(canvas);
+
+  const scene = new Scene();
+  const camera = new PerspectiveCamera(42, 1, 0.1, 100_000);
+  const floor = new GridHelper(1000, 100, grid || '#303030', grid || '#303030');
+  floor.position.y = -0.05;
+  const light = new DirectionalLight(0xffffff, 2.2);
+  light.position.set(100, 240, 160);
+  scene.add(floor, new HemisphereLight(0xffffff, 0x8894af, 2.1), light);
+
+  const orbit = new OrbitControls(camera, canvas);
+  orbit.mouseButtons = { LEFT: null, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.ROTATE };
+  orbit.minDistance = 0.5;
+  orbit.maxDistance = 50_000;
+  const handles = new TransformControls(camera, canvas);
+  handles.setSize(0.75);
+  scene.add(handles.getHelper());
+  const highlight = new Box3Helper(new Box3(), accent || '#eeeeee');
+  scene.add(highlight);
+
+  let displayed: RenderScene | undefined;
+  let selection: string | undefined;
+  let tool: Scene3DTool = 'select';
+  let view: Scene3DCamera = 'perspective';
+  let frame = 0;
+  let dragging = false;
+  let startPose: Scene3DPose | undefined;
+  let clickStart: Vector2 | undefined;
+  let pointer: Vector2 | undefined;
+  let freePlacement = false;
+  let ghost: RenderScene | undefined;
+  let target: Scene3DMount['parent'] | undefined;
+  let placementAnchor: string | undefined;
+  let overlay: DebugOverlay | undefined;
+  const picks = new Raycaster();
+
+  function draw() {
+    frame = 0;
+    const object =
+      ghost !== undefined || selection === undefined ? undefined : displayed?.instance(selection);
+    // The bounds and gizmo read the parent's world matrix before the renderer updates the model.
+    object?.updateWorldMatrix(true, false);
+    highlight.visible = object !== undefined && !highlight.box.setFromObject(object).isEmpty();
+    if (ghost !== undefined) updatePlacement();
+    if (overlay !== undefined) {
+      displayed?.root.updateWorldMatrix(true, true);
+      overlay.update();
+    }
+    renderer.render(scene, camera);
+  }
+  function invalidate() {
+    if (!frame) frame = requestAnimationFrame(draw);
+  }
+  function setScene(next: RenderScene) {
+    if (next === displayed) return;
+    handles.detach();
+    displayed?.root.removeFromParent();
+    displayed = next;
+    scene.add(next.root);
+    attachHandles();
+    invalidate();
+  }
+
+  function setDebug(connections?: readonly Scene3DConnection[]) {
+    overlay?.dispose();
+    overlay = undefined;
+    if (connections !== undefined && displayed !== undefined) {
+      overlay = new DebugOverlay(displayed, connections);
+      scene.add(overlay.root);
+    }
+    invalidate();
+  }
+  function attachHandles() {
+    handles.detach();
+    const object = selection === undefined ? undefined : displayed?.instance(selection);
+    if (object !== undefined && tool !== 'select' && ghost === undefined) {
+      handles.setMode(tool);
+      handles.setSpace(tool === 'translate' ? 'world' : 'local');
+      handles.attach(object);
+    }
+  }
+
+  function setPlacement(next?: RenderScene, parent?: Scene3DMount['parent'], anchor?: string) {
+    if (ghost !== next) {
+      ghost?.root.removeFromParent();
+      ghost = next;
+      freePlacement = false;
+      if (next !== undefined) {
+        next.root.visible = false;
+        scene.add(next.root);
+        canvas.focus({ preventScroll: true });
+      }
+      attachHandles();
+    }
+    target = parent;
+    placementAnchor = anchor;
+    canvas.style.cursor = ghost === undefined ? '' : 'crosshair';
+    invalidate();
+  }
+
+  function setFreePlacement(free: boolean) {
+    if (freePlacement === free) return;
+    freePlacement = free;
+    invalidate();
+  }
+
+  function pointRay(point: Vector2) {
+    const rect = canvas.getBoundingClientRect();
+    camera.updateMatrixWorld();
+    picks.setFromCamera(
+      new Vector2(
+        ((point.x - rect.left) / rect.width) * 2 - 1,
+        -((point.y - rect.top) / rect.height) * 2 + 1,
+      ),
+      camera,
+    );
+    return picks.ray;
+  }
+
+  function updatePlacement() {
+    if (ghost === undefined || displayed === undefined) return;
+    const hit =
+      pointer === undefined
+        ? undefined
+        : findPlacement(displayed, pointRay(pointer), target, freePlacement);
+    ghost.root.visible = hit !== undefined;
+    if (hit !== undefined)
+      applyPose(ghost.instance(placementAnchor ?? '') ?? ghost.root, hit.worldPose);
+    actions.preview(hit?.kind);
+    return hit?.pose;
+  }
+  function setSelection(id: string | undefined, mode: Scene3DTool) {
+    if (selection === id && tool === mode) return;
+    selection = id;
+    tool = mode;
+    attachHandles();
+    invalidate();
+  }
+  function orient(distance: number) {
+    const direction = view === 'top' ? new Vector3(0, 1, 0.00001) : new Vector3(1, 0.82, 1);
+    camera.position.copy(orbit.target).addScaledVector(direction.normalize(), distance);
+    orbit.update();
+    invalidate();
+  }
+  function fit() {
+    const box = displayed === undefined ? new Box3() : new Box3().setFromObject(displayed.root);
+    if (box.isEmpty()) {
+      orbit.target.set(0, 0, 0);
+      orient(180);
+      return;
+    }
+    const size = box.getBoundingSphere(new Sphere());
+    orbit.target.copy(size.center);
+    const halfFov = Math.atan(Math.tan((camera.fov * Math.PI) / 360) * Math.min(1, camera.aspect));
+    orient(Math.max(15, (size.radius * 1.13) / Math.sin(halfFov)));
+  }
+  function setView(next: Scene3DCamera) {
+    view = next;
+    orient(camera.position.distanceTo(orbit.target));
+  }
+
+  function resizeViewport() {
+    const width = Math.max(1, host.clientWidth);
+    const height = Math.max(1, host.clientHeight);
+    renderer.setSize(width, height, false);
+    camera.aspect = width / height;
+    camera.updateProjectionMatrix();
+    invalidate();
+  }
+  const resize = new ResizeObserver(resizeViewport);
+  resize.observe(host);
+  resizeViewport();
+  orbit.addEventListener('change', invalidate);
+  handles.addEventListener('change', invalidate);
+  handles.addEventListener('mouseDown', () => {
+    if (handles.object === undefined) return;
+    startPose = readPose(handles.object);
+    dragging = true;
+    orbit.enabled = false;
+  });
+  handles.addEventListener('objectChange', () => {
+    if (dragging && selection !== undefined && handles.object !== undefined) {
+      actions.transform(selection, readPose(handles.object), false);
+    }
+  });
+  handles.addEventListener('mouseUp', () => {
+    const object = handles.object;
+    const id = selection;
+    const before = startPose;
+    startPose = undefined;
+    dragging = false;
+    orbit.enabled = true;
+    clickStart = undefined;
+    if (object === undefined || id === undefined || before === undefined) return;
+    const after = readPose(object);
+    const changed =
+      after.positionMm.some((value, i) => value !== before.positionMm[i]) ||
+      after.orientation.some((value, i) => value !== before.orientation[i]);
+    actions.endTransform();
+    if (changed) actions.transform(id, after, true);
+  });
+
+  function pointerDown(event: PointerEvent) {
+    if (event.button !== 0) return;
+    canvas.focus({ preventScroll: true });
+    if (!dragging) clickStart = new Vector2(event.clientX, event.clientY);
+  }
+  function pointerUp(event: PointerEvent) {
+    const start = clickStart;
+    clickStart = undefined;
+    if (
+      event.button !== 0 ||
+      dragging ||
+      start === undefined ||
+      displayed === undefined ||
+      start.distanceToSquared(new Vector2(event.clientX, event.clientY)) > 16
+    )
+      return;
+    const point = new Vector2(event.clientX, event.clientY);
+    if (ghost !== undefined) {
+      pointer = point;
+      freePlacement = event.altKey;
+      const pose = updatePlacement();
+      if (pose !== undefined) actions.place(pose);
+      invalidate();
+      return;
+    }
+    pointRay(point);
+    const hit = picks.intersectObject(displayed.root, true)[0];
+    actions.select(hit === undefined ? undefined : displayed.pick(hit.object));
+  }
+  function pointerMove(event: PointerEvent) {
+    pointer = new Vector2(event.clientX, event.clientY);
+    if (ghost !== undefined) {
+      freePlacement = event.altKey;
+      invalidate();
+    }
+  }
+  function pointerLeave() {
+    pointer = undefined;
+    if (ghost !== undefined) invalidate();
+  }
+  function cancelPointer() {
+    clickStart = undefined;
+    if (!dragging) return;
+    if (handles.object !== undefined && startPose !== undefined)
+      applyPose(handles.object, startPose);
+    handles.pointerUp(null);
+  }
+  canvas.addEventListener('pointerdown', pointerDown);
+  canvas.addEventListener('pointerup', pointerUp);
+  canvas.addEventListener('pointermove', pointerMove);
+  canvas.addEventListener('pointerleave', pointerLeave);
+  canvas.addEventListener('pointercancel', cancelPointer);
+  orient(180);
+
+  return {
+    invalidate,
+    setScene,
+    setSelection,
+    setView,
+    fit,
+    setPlacement,
+    setFreePlacement,
+    isTransforming: () => dragging,
+    setDebug,
+    dispose() {
+      cancelAnimationFrame(frame);
+      resize.disconnect();
+      canvas.removeEventListener('pointerdown', pointerDown);
+      canvas.removeEventListener('pointerup', pointerUp);
+      canvas.removeEventListener('pointermove', pointerMove);
+      canvas.removeEventListener('pointerleave', pointerLeave);
+      canvas.removeEventListener('pointercancel', cancelPointer);
+      handles.dispose();
+      orbit.dispose();
+      floor.dispose();
+      highlight.dispose();
+      overlay?.dispose();
+      renderer.dispose();
+      canvas.remove();
+    },
+  };
+}

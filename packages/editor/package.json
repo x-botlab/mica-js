@@ -27,6 +27,15 @@
       "source": "./src/fused/styles/workbench.css",
       "default": "./dist/style.css"
     },
+    "./scene-3d": {
+      "source": "./src/scene-3d/index.ts",
+      "types": "./dist/scene-3d.d.ts",
+      "import": "./dist/scene-3d.js"
+    },
+    "./scene-3d/style.css": {
+      "source": "./src/scene-3d/style.css",
+      "default": "./dist/scene-3d/style.css"
+    },
     "./fused/runtime": {
       "source": "./src/fused/runtime/index.ts",
       "types": "./dist/fused-runtime.d.ts",
@@ -83,6 +92,11 @@
         "import": "./dist/fused.js"
       },
       "./fused/style.css": "./dist/style.css",
+      "./scene-3d": {
+        "types": "./dist/scene-3d.d.ts",
+        "import": "./dist/scene-3d.js"
+      },
+      "./scene-3d/style.css": "./dist/scene-3d/style.css",
       "./fused/runtime": {
         "types": "./dist/fused-runtime.d.ts",
         "import": "./dist/fused-runtime.js"
@@ -106,7 +120,8 @@
     "@mica-js/widget": "workspace:*",
     "@mica-js/document": "workspace:*",
     "@mica-js/sandbox": "workspace:*",
-    "@vscode/codicons": "^0.0.45"
+    "@vscode/codicons": "^0.0.45",
+    "three": "^0.187.0"
   },
   "peerDependencies": {
     "react": "^19.2.0",
@@ -123,6 +138,7 @@
   "devDependencies": {
     "@types/react": "^19.2.2",
     "@types/react-dom": "^19.2.1",
+    "@types/three": "^0.187.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "typescript": "catalog:",

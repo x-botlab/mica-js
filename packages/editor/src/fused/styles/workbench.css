@@ -1,4 +1,5 @@
 @import '@vscode/codicons/dist/codicon.css';
+@import '../../workbench/styles/shell.css';
 
 .mica-workbench {
   --mica-sidebar-width: 320px;
@@ -20,46 +21,6 @@
 }
 .mica-workbench.mica-wb-sidebar-open > .mica-wb-canvas-part {
   margin-right: var(--mica-sidebar-width);
-}
-.mica-workbench *,
-.mica-workbench *::before,
-.mica-workbench *::after {
-  box-sizing: border-box;
-}
-.mica-workbench button,
-.mica-workbench input,
-.mica-workbench select {
-  font: inherit;
-  color: inherit;
-}
-.mica-workbench button {
-  border: 0;
-  background: transparent;
-  cursor: pointer;
-  border-radius: 5px;
-}
-.mica-workbench button:hover {
-  background: var(--mica-active);
-}
-.mica-workbench button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-.mica-workbench button:focus-visible,
-.mica-workbench input:focus-visible,
-.mica-workbench select:focus-visible,
-.mica-workbench summary:focus-visible {
-  outline: 2px solid var(--mica-focus);
-  outline-offset: 1px;
-}
-.mica-workbench input:not([type='checkbox']):not([type='file']),
-.mica-workbench select {
-  width: 100%;
-  min-width: 0;
-  padding: 6px 8px;
-  border: 1px solid var(--mica-border);
-  border-radius: 5px;
-  background: var(--mica-bg);
 }
 .mica-wb-canvas-part {
   position: relative;
@@ -155,20 +116,6 @@
   display: flex;
   align-items: center;
   gap: 6px;
-}
-.mica-wb-panel-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  margin-left: auto;
-  flex-shrink: 0;
-}
-.mica-wb-panel-actions button {
-  padding: 0;
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
 }
 .mica-wb-panel-resizer {
   height: 5px;
@@ -303,42 +250,6 @@
 .mica-wb-tool-label {
   cursor: crosshair;
 }
-.mica-wb-activity-bar {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  padding: 8px 3px;
-  border-left: 1px solid var(--mica-border);
-  background: var(--mica-panel);
-  z-index: 5;
-}
-.mica-wb-activity-bar > button {
-  position: relative;
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 36px;
-  color: var(--mica-muted);
-}
-.mica-wb-activity-bar > button .codicon {
-  font-size: 20px;
-}
-.mica-wb-activity-bar > button.is-active {
-  background: var(--mica-active);
-  color: var(--mica-accent);
-}
-.mica-wb-badge {
-  position: absolute;
-  top: 0;
-  right: 0;
-  min-width: 14px;
-  border-radius: 10px;
-  background: var(--mica-accent);
-  color: var(--mica-accent-foreground);
-  font-size: 10px;
-  line-height: 14px;
-}
 .mica-wb-toolbar {
   position: absolute;
   left: 12px;
@@ -371,10 +282,6 @@
   padding: 6px 10px;
   white-space: nowrap;
   transition: color 180ms ease;
-}
-.mica-wb-mode > button.is-primary {
-  background: var(--mica-accent);
-  color: var(--mica-accent-foreground);
 }
 .mica-wb-toolbar-divider {
   flex-shrink: 0;
@@ -442,57 +349,8 @@
 .mica-wb-more-menu .mica-wb-toolbar-label {
   display: inline;
 }
-.mica-wb-sidebar {
-  position: absolute;
-  right: 40px;
-  top: 0;
-  bottom: 0;
-  width: var(--mica-sidebar-width);
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  border-left: 1px solid var(--mica-border);
-  background: var(--mica-panel);
-  z-index: 3;
-}
-.mica-wb-sidebar-header {
-  height: 42px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 12px;
-  font-weight: 600;
-  border-bottom: 1px solid var(--mica-border);
-}
-.mica-wb-sidebar-header button {
-  padding: 5px;
-}
-.mica-wb-sidebar-single > .mica-wb-sidebar-header {
-  height: 32px;
-  padding: 0 8px;
-  font-weight: 400;
-}
-.mica-wb-sidebar-content {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-}
-.mica-wb-sidebar-resizer {
-  position: absolute;
-  inset: 0 auto 0 -3px;
-  width: 6px;
-  cursor: ew-resize;
-  touch-action: none;
-  z-index: 2;
-}
-.mica-wb-sidebar-resizer:focus-visible {
-  background: var(--mica-accent);
-}
 .mica-wb-instances,
-.mica-wb-problems,
-.mica-wb-contributed-view {
+.mica-wb-problems {
   padding: 12px;
 }
 .mica-wb-object-list {
@@ -677,14 +535,6 @@
   height: 36px;
   object-fit: contain;
   flex-shrink: 0;
-}
-.mica-wb-contributed-view h3 {
-  font: inherit;
-  font-weight: 600;
-  margin: 0 0 10px;
-}
-.mica-wb-view-mount {
-  min-height: 40px;
 }
 .mica-wb-canvas-status {
   position: absolute;

@@ -228,6 +228,58 @@ describe('module scene document', () => {
     });
   });
 
+  it('rejects invalid and duplicate instance names', () => {
+    expect(
+      openScene3D({
+        ...example,
+        instances: example.instances.map((instance, index) =>
+          index === 0 ? { ...instance, name: '   ' } : instance,
+        ),
+      }),
+    ).toMatchObject({
+      diagnostics: [
+        expect.objectContaining({
+          code: 'instance/invalid-name',
+          pointer: '/instances/0/name',
+        }),
+      ],
+    });
+    expect(
+      openScene3D({
+        ...example,
+        instances: example.instances.map((instance, index) =>
+          index < 2 ? { ...instance, name: '车身' } : instance,
+        ),
+      }),
+    ).toMatchObject({
+      diagnostics: [
+        expect.objectContaining({
+          code: 'instance/duplicate-name',
+          pointer: '/instances/1/name',
+        }),
+      ],
+    });
+  });
+
+  it('suffixes template names already used by the scene', () => {
+    const session = sessionOf(empty);
+    const template = documentOf(
+      openScene3D({
+        ...example,
+        instances: example.instances.map((instance, index) => {
+          const copy = { ...instance } as Record<string, unknown>;
+          delete copy['name'];
+          return index === 0 ? { ...copy, name: '车身' } : copy;
+        }),
+      }),
+    );
+    expect(session.execute({ type: 'insertTemplate', template }).ok).toBe(true);
+    expect(session.execute({ type: 'insertTemplate', template }).ok).toBe(true);
+    expect(
+      session.document.instances.flatMap(({ name }) => (name === undefined ? [] : [name])),
+    ).toEqual(['车身', '车身 2']);
+  });
+
   it('rejects an invalid lock and non-unit quaternion at their field paths', () => {
     expect(
       openScene3D({

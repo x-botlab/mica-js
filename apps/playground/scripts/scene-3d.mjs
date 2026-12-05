@@ -1,0 +1,45 @@
+import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildDevice } from '@mica-js/sdk/device-build';
+import { readDirectoryPackage } from '@mica-js/sdk/fused/node';
+import { build, createServer } from 'vite';
+
+const app = fileURLToPath(new URL('../', import.meta.url));
+const examples = fileURLToPath(new URL('../../../docs/examples/view3d/', import.meta.url));
+const assets = join(app, 'public', 'components', 'scene-3d');
+const staging = await mkdtemp(join(tmpdir(), 'mica-playground-scene-'));
+try {
+  const catalog = [];
+  for (const [directory, label] of [
+    ['ramp', '参数化坡道'],
+    ['stm32', 'STM32 板卡'],
+    ['chassis', '底盘'],
+    ['probe', '探头'],
+    ['arm', '机械臂'],
+    ['range-probe', '测距探头'],
+  ]) {
+    const root = join(staging, directory);
+    await cp(join(examples, directory), root, { recursive: true });
+    const outDir = join(root, 'dist');
+    await buildDevice({ root, manifest: 'package.json', model: 'src/model.ddl', outDir });
+    const { lock, files } = await readDirectoryPackage(outDir);
+    catalog.push({ directory, label, lock, files });
+  }
+  await mkdir(assets, { recursive: true });
+  for (const { directory } of catalog) {
+    await cp(join(staging, directory, 'dist'), join(assets, directory), { recursive: true });
+  }
+  await writeFile(join(assets, 'catalog.json'), JSON.stringify(catalog));
+} finally {
+  await rm(staging, { recursive: true, force: true });
+}
+
+if (process.argv[2] === 'build') {
+  await build({ root: app, build: { rollupOptions: { input: join(app, 'scene-3d.html') } } });
+} else if (process.argv[2] !== 'prepare') {
+  const server = await createServer({ root: app, server: { host: '127.0.0.1', port: 5194 } });
+  await server.listen();
+  server.printUrls();
+}

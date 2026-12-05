@@ -1,4 +1,5 @@
 import { openScene3D } from './open';
+import { uniqueSceneName } from './naming';
 import type { Scene3DDiagnostic, Scene3DDocument } from './types';
 import { sceneDiagnostic } from './validation';
 
@@ -22,6 +23,8 @@ export interface Scene3DSession {
   readonly document: Scene3DDocument;
   readonly canUndo: boolean;
   readonly canRedo: boolean;
+  readonly undoDocument: Scene3DDocument | undefined;
+  readonly redoDocument: Scene3DDocument | undefined;
   execute(command: Scene3DCommand): Scene3DCommandResult;
 }
 
@@ -48,6 +51,12 @@ export function openScene3DSession(input: unknown): Scene3DSessionResult {
     },
     get canRedo() {
       return redo.length > 0;
+    },
+    get undoDocument() {
+      return undo.at(-1)?.document;
+    },
+    get redoDocument() {
+      return redo.at(-1)?.document;
     },
     execute(command) {
       switch (command.type) {
@@ -127,6 +136,9 @@ function insertTemplate(document: Scene3DDocument, input: Scene3DDocument) {
     return id;
   };
   const instanceIds = new Map(template.instances.map(({ id }) => [id, freshId()]));
+  const takenNames = new Set(
+    document.instances.flatMap(({ name }) => (name === undefined ? [] : [name])),
+  );
   const remap = (id: string) => {
     const mapped = instanceIds.get(id);
     if (mapped === undefined) throw new Error(`Validated template is missing instance "${id}".`);
@@ -137,7 +149,13 @@ function insertTemplate(document: Scene3DDocument, input: Scene3DDocument) {
     dependencies: { ...document.dependencies, ...template.dependencies },
     instances: [
       ...document.instances,
-      ...template.instances.map((instance) => ({ ...instance, id: remap(instance.id) })),
+      ...template.instances.map((instance) => {
+        const id = remap(instance.id);
+        if (instance.name === undefined) return { ...instance, id };
+        const name = uniqueSceneName(takenNames, instance.name);
+        takenNames.add(name);
+        return { ...instance, id, name };
+      }),
     ],
     mounts: [
       ...document.mounts,

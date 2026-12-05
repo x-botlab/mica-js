@@ -1,0 +1,1384 @@
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { createRoot } from 'react-dom/client';
+import { Emitter, type Disposable } from '@mica-js/core/lifecycle';
+import type { DeviceLock, DevicePropertyDescriptor, PropertyValue } from '@mica-js/document/fused';
+import type { Scene3DDocument, Scene3DMount, Scene3DPose } from '@mica-js/document/scene-3d';
+import type { RuntimeModelClient } from '@mica-js/sdk/fused';
+import {
+  createView3DSession,
+  type View3DSession,
+  type View3DSessionOptions,
+} from '@mica-js/sdk/view3d';
+import { ActivityBarPart, Icon } from '../workbench/parts/activity-bar';
+import { SidebarPart } from '../workbench/parts/sidebar';
+import { createContextKeyService } from '../workbench/context';
+import { ContributionRegistry } from '../workbench/contributions/registry';
+import { normalizeTheme, resolveTheme, themeStyle, type WorkbenchTheme } from '../workbench/theme';
+import type {
+  IWorkbenchApi,
+  IWorkbenchCommand,
+  IWorkbenchContributions,
+  IWorkbenchDiagnostic,
+  IWorkbenchExtensionContext,
+  IWorkbenchOperationFailure,
+  IWorkbenchStateBase,
+  IWorkbenchViewContainer,
+  WorkbenchCommandArgs,
+  WorkbenchCommandBase,
+  WorkbenchMode,
+} from '../workbench/types';
+import {
+  openScene3DSession,
+  SCENE_NAME_MAX_LENGTH,
+  sceneNameProblem,
+  uniqueSceneName,
+} from '@mica-js/document/scene-3d';
+import {
+  AXES,
+  changeMount,
+  fromRotationDegrees,
+  getPose,
+  relativePose,
+  rotationDegrees,
+  withPose,
+} from './editing';
+import { applyPose, IDENTITY_POSE, RenderScene } from './render-scene';
+import { ObjectTree } from './object-tree';
+import { FramePicker } from './frame-picker';
+import type { PlacementKind } from './placement';
+import { createViewport, type Scene3DCamera, type Scene3DTool } from './viewport';
+
+export interface Scene3DRun {
+  getModel(instanceId: string): RuntimeModelClient | undefined;
+  dispose(): void | Promise<void>;
+}
+
+/** A prebuilt scene whose devices are mounted under exactly one root instance. */
+export interface Scene3DTemplate {
+  readonly id: string;
+  readonly title: string;
+  readonly document: Scene3DDocument;
+}
+
+export interface Scene3DWorkbenchOptions extends Omit<
+  View3DSessionOptions<RenderScene>,
+  'createRenderScene'
+> {
+  readonly theme?: WorkbenchTheme;
+  readonly contributions?: IWorkbenchContributions<Scene3DWorkbenchExtensionContext>;
+  readonly templates?: readonly Scene3DTemplate[];
+  readonly startRun?: (document: Scene3DDocument) => Promise<Scene3DRun>;
+}
+
+export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
+  readonly tool: Scene3DTool;
+  readonly placing: boolean;
+}
+
+export interface Scene3DCommandMap extends WorkbenchCommandBase {
+  'scene3d.setTool': IWorkbenchCommand<{ readonly tool: Scene3DTool }>;
+  'scene3d.setCamera': IWorkbenchCommand<{ readonly camera: Scene3DCamera }>;
+  'scene3d.fit': IWorkbenchCommand;
+  'scene3d.select': IWorkbenchCommand<{ readonly ids: readonly string[] }>;
+  'scene3d.delete': IWorkbenchCommand<{ readonly ids: readonly string[] }>;
+  'scene3d.placeDevice': IWorkbenchCommand<
+    { readonly lock: DeviceLock; readonly parent?: Scene3DMount['parent'] },
+    string
+  >;
+  'scene3d.placeTemplate': IWorkbenchCommand<
+    { readonly templateId: string; readonly parent?: Scene3DMount['parent'] },
+    readonly string[]
+  >;
+  'scene3d.attach': IWorkbenchCommand<{
+    readonly child: string;
+    readonly parent: Scene3DMount['parent'];
+    readonly localPose?: Scene3DPose;
+  }>;
+  'scene3d.detach': IWorkbenchCommand<{ readonly child: string }>;
+  'scene3d.setPose': IWorkbenchCommand<{ readonly id: string; readonly pose: Scene3DPose }>;
+  'scene3d.rename': IWorkbenchCommand<{
+    readonly instanceId: string;
+    /** Trimmed display name; an empty string or omission clears the override. */
+    readonly name?: string;
+  }>;
+  'scene3d.setProperty': IWorkbenchCommand<{
+    readonly instanceId: string;
+    readonly key: string;
+    readonly value: PropertyValue;
+  }>;
+  'simulation.start': IWorkbenchCommand;
+  'simulation.stop': IWorkbenchCommand;
+  'simulation.restart': IWorkbenchCommand;
+}
+
+export type Scene3DWorkbenchExtensionContext = IWorkbenchExtensionContext<Scene3DWorkbench>;
+
+export interface Scene3DWorkbench
+  extends Disposable, IWorkbenchApi<Scene3DDocument, Scene3DWorkbenchState, Scene3DCommandMap> {
+  undo(): Promise<void>;
+  redo(): Promise<void>;
+  /** Serializes the current document for the host to persist. */
+  save(): string;
+}
+
+type CommandHandler = (params: unknown) => unknown | Promise<unknown>;
+type CommandHandlers = Readonly<Record<string, CommandHandler>>;
+
+export async function createScene3DWorkbench(
+  host: HTMLElement,
+  options: Scene3DWorkbenchOptions,
+): Promise<Scene3DWorkbench> {
+  let invalidate: (() => void) | undefined;
+  const session = await createView3DSession({
+    ...options,
+    createRenderScene: () => new RenderScene(() => invalidate?.()),
+  });
+  const abort = new AbortController();
+  const contextKeys = createContextKeyService();
+  const keys = {
+    mode: contextKeys.createKey<WorkbenchMode>('workbench.mode', 'edit'),
+    busy: contextKeys.createKey('workbench.busy', false),
+    editable: contextKeys.createKey('document.editable', false),
+    undo: contextKeys.createKey('history.canUndo', false),
+    redo: contextKeys.createKey('history.canRedo', false),
+    selection: contextKeys.createKey('selection.count', 0),
+    container: contextKeys.createKey('viewContainer.active', ''),
+    tool: contextKeys.createKey<Scene3DTool>('scene3d.tool', 'select'),
+    placing: contextKeys.createKey('scene3d.placing', false),
+  };
+  const registry = new ContributionRegistry<Scene3DWorkbenchExtensionContext>(
+    contextKeys,
+    { containers: BUILTIN_CONTAINERS },
+    options.contributions,
+  );
+  const contentChanged = new Emitter<Scene3DDocument>();
+  const stateChanged = new Emitter<Scene3DWorkbenchState>();
+  const reported = new Emitter<IWorkbenchDiagnostic>();
+  const failed = new Emitter<IWorkbenchOperationFailure>();
+  let document = session.document;
+  let activeRun: Scene3DRun | undefined;
+  let previewSession: View3DSession<RenderScene> | undefined;
+  let disposed = false;
+  let busy = false;
+  let activeContainer: string | undefined;
+  let tool: Scene3DTool = 'select';
+  let placing = false;
+  let selectionCount = 0;
+  let handlers: CommandHandlers = {};
+
+  function readState(): Scene3DWorkbenchState {
+    return Object.freeze({
+      mode: activeRun === undefined ? 'edit' : 'run',
+      busy,
+      readOnly: false,
+      canUndo: session.canUndo,
+      canRedo: session.canRedo,
+      activeContainer,
+      tool,
+      placing,
+    });
+  }
+  let state = readState();
+  const getState = () => state;
+
+  function publishState() {
+    state = readState();
+    keys.mode.set(state.mode);
+    keys.busy.set(state.busy);
+    keys.editable.set(state.mode === 'edit' && !state.busy);
+    keys.undo.set(state.canUndo);
+    keys.redo.set(state.canRedo);
+    keys.selection.set(selectionCount);
+    keys.container.set(activeContainer ?? '');
+    keys.tool.set(tool);
+    keys.placing.set(placing);
+    stateChanged.fire(state);
+  }
+
+  function openContainer(id: string | undefined) {
+    if (id !== undefined && !registry.containers.some((container) => container.id === id))
+      throw new Error(`未知容器 ${id}`);
+    if (id === activeContainer) return;
+    activeContainer = id;
+    publishState();
+  }
+
+  function syncContext(next: {
+    readonly tool?: Scene3DTool;
+    readonly placing?: boolean;
+    readonly selectionCount?: number;
+  }) {
+    if (
+      (next.tool === undefined || next.tool === tool) &&
+      (next.placing === undefined || next.placing === placing) &&
+      (next.selectionCount === undefined || next.selectionCount === selectionCount)
+    )
+      return;
+    if (next.tool !== undefined) tool = next.tool;
+    if (next.placing !== undefined) placing = next.placing;
+    if (next.selectionCount !== undefined) selectionCount = next.selectionCount;
+    publishState();
+  }
+
+  const subscription = session.onDidChange(() => {
+    if (document === session.document) return;
+    document = session.document;
+    publishState();
+    contentChanged.fire(document);
+  });
+
+  async function perform(operation: () => Promise<void>) {
+    if (disposed) throw new Error('工作台已关闭');
+    if (busy) throw new Error('工作台正在处理另一项操作');
+    busy = true;
+    try {
+      publishState();
+      await operation();
+    } finally {
+      busy = false;
+      if (!disposed) publishState();
+    }
+  }
+
+  async function start(restart: boolean) {
+    const factory = options.startRun;
+    if (factory === undefined) throw new Error('宿主未提供运行会话');
+    const next = await factory(session.document);
+    try {
+      if (disposed) throw new Error('工作台已关闭');
+      const model = (id: string) => next.getModel(id);
+      if (restart) await session.restartRun(model);
+      else await session.enterRun(model);
+    } catch (cause) {
+      await next.dispose();
+      throw cause;
+    }
+    if (disposed) {
+      await next.dispose();
+      return;
+    }
+    const old = activeRun;
+    activeRun = next;
+    await old?.dispose();
+  }
+
+  async function stop() {
+    await session.exitRun();
+    const old = activeRun;
+    activeRun = undefined;
+    await old?.dispose();
+  }
+
+  async function loadPreview(document: Scene3DDocument) {
+    const preview = await createView3DSession({
+      ...options,
+      document,
+      createRenderScene: () => new RenderScene(() => invalidate?.()),
+    });
+    if (disposed) {
+      preview.dispose();
+      throw new Error('工作台已关闭');
+    }
+    previewSession = preview;
+    preview.renderScene.makeTranslucent();
+    return preview.renderScene;
+  }
+
+  function releasePreview() {
+    const preview = previewSession;
+    previewSession = undefined;
+    preview?.dispose();
+  }
+
+  const factoryHandlers: CommandHandlers = {
+    'workbench.openContainer': (params) => openContainer((params as { readonly id: string }).id),
+    'workbench.closeContainer': () => openContainer(undefined),
+    'document.undo': () => perform(() => session.undo()),
+    'document.redo': () => perform(() => session.redo()),
+    'document.save': () => {
+      session.save();
+    },
+    'simulation.start': () => perform(() => start(false)),
+    'simulation.stop': () => perform(stop),
+    'simulation.restart': () => perform(() => start(true)),
+    'scene3d.attach': (params) => {
+      const { child, parent, localPose } = params as {
+        readonly child: string;
+        readonly parent: Scene3DMount['parent'];
+        readonly localPose?: Scene3DPose;
+      };
+      return perform(() =>
+        session.replaceDocument(
+          changeMount(
+            session.document,
+            child,
+            localPose ?? relativePose(session.renderScene, child, parent),
+            parent,
+          ),
+        ),
+      );
+    },
+    'scene3d.detach': (params) => {
+      const { child } = params as { readonly child: string };
+      return perform(() =>
+        session.replaceDocument(
+          changeMount(session.document, child, relativePose(session.renderScene, child)),
+        ),
+      );
+    },
+    'scene3d.setPose': (params) => {
+      const { id, pose } = params as { readonly id: string; readonly pose: Scene3DPose };
+      return perform(() => session.replaceDocument(withPose(session.document, id, pose)));
+    },
+    'scene3d.setProperty': (params) => {
+      const { instanceId, key, value } = params as {
+        readonly instanceId: string;
+        readonly key: string;
+        readonly value: PropertyValue;
+      };
+      const instance = session.document.instances.find(({ id }) => id === instanceId);
+      if (instance === undefined) throw new Error(`找不到器件 ${instanceId}`);
+      return session.setProperties(instanceId, { ...instance.properties, [key]: value });
+    },
+    'scene3d.rename': (params) => {
+      const { instanceId, name } = params as {
+        readonly instanceId: string;
+        readonly name?: string;
+      };
+      if (!session.document.instances.some(({ id }) => id === instanceId))
+        throw new Error(`找不到器件 ${instanceId}`);
+      const trimmed = name?.trim() ?? '';
+      if (trimmed !== '') {
+        const problem = sceneNameProblem(trimmed);
+        if (problem !== undefined) throw new Error(`名称不合规：${problem}`);
+        if (
+          session.document.instances.some(
+            (instance) => instance.id !== instanceId && instance.name === trimmed,
+          )
+        )
+          throw new Error(`名称「${trimmed}」已被其他器件使用`);
+      }
+      return perform(() =>
+        session.replaceDocument({
+          ...session.document,
+          instances: session.document.instances.map((instance) => {
+            if (instance.id !== instanceId) return instance;
+            if (trimmed === '') {
+              const rest = { ...instance };
+              delete rest.name;
+              return rest;
+            }
+            return { ...instance, name: trimmed };
+          }),
+        }),
+      );
+    },
+  };
+
+  async function executeCommand<K extends keyof Scene3DCommandMap>(
+    id: K,
+    ...args: WorkbenchCommandArgs<Scene3DCommandMap[K] & { readonly params: unknown }>
+  ): Promise<(Scene3DCommandMap[K] & { readonly result: unknown })['result']> {
+    if (disposed) throw new Error('工作台已关闭');
+    const handler = handlers[id as string] ?? factoryHandlers[id as string];
+    if (handler === undefined) throw new Error(`未知命令：${String(id)}`);
+    try {
+      const params = (args as readonly unknown[])[0];
+      return (await handler(params)) as (Scene3DCommandMap[K] & {
+        readonly result: unknown;
+      })['result'];
+    } catch (cause) {
+      failed.fire({
+        operation: String(id),
+        code: 'scene3d/command-failed',
+        error: cause,
+      });
+      throw cause;
+    }
+  }
+
+  const workbench: Scene3DWorkbench = {
+    contextKeys,
+    onDidChangeContent: contentChanged.event,
+    onDidChangeState: stateChanged.event,
+    onDidReportDiagnostic: reported.event,
+    onDidFailOperation: failed.event,
+    getDocument: () => session.document,
+    getState,
+    executeCommand,
+    undo: () => perform(() => session.undo()),
+    redo: () => perform(() => session.redo()),
+    save: () => session.save(),
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      abort.abort();
+      subscription.dispose();
+      contentChanged.dispose();
+      stateChanged.dispose();
+      reported.dispose();
+      failed.dispose();
+      contextKeys.dispose();
+      try {
+        root.unmount();
+        try {
+          releasePreview();
+        } finally {
+          session.dispose();
+        }
+      } finally {
+        const run = activeRun;
+        activeRun = undefined;
+        if (run !== undefined) {
+          void Promise.resolve()
+            .then(() => run.dispose())
+            .catch(options.onDiagnostic ?? console.error);
+        }
+      }
+    },
+  };
+  const context: Scene3DWorkbenchExtensionContext = {
+    workbench,
+    contextKeys,
+    signal: abort.signal,
+  };
+
+  const root = createRoot(host);
+  root.render(
+    <Workbench
+      options={options}
+      session={session}
+      registry={registry}
+      context={context}
+      controls={{
+        getState,
+        onDidChangeState: stateChanged.event,
+        perform,
+        start,
+        stop,
+        loadPreview,
+        releasePreview,
+        openContainer,
+        syncContext,
+        runCommand: (id, params) =>
+          (executeCommand as unknown as (id: string, params?: unknown) => Promise<unknown>)(
+            id,
+            params,
+          ),
+        registerHandlers: (next) => {
+          handlers = next;
+        },
+      }}
+      setInvalidation={(callback) => {
+        invalidate = callback;
+      }}
+    />,
+  );
+  return workbench;
+}
+const BUILTIN_CONTAINERS: readonly IWorkbenchViewContainer[] = [
+  { id: 'mica.inspector', title: '检查器', icon: 'info', order: -100 },
+  { id: 'mica.objects', title: '对象列表', icon: 'list-tree', order: 100 },
+  { id: 'mica.debug', title: '调试', icon: 'debug-alt', order: 200 },
+  { id: 'mica.problems', title: '问题', icon: 'warning', order: 300 },
+];
+const TOOLS = [
+  { id: 'select', title: '选择', icon: 'cursor' },
+  { id: 'translate', title: '移动', icon: 'move' },
+  { id: 'rotate', title: '旋转', icon: 'discard' },
+] as const;
+
+function Workbench({
+  options,
+  session,
+  registry,
+  context,
+  controls,
+  setInvalidation,
+}: {
+  readonly options: Scene3DWorkbenchOptions;
+  readonly session: View3DSession<RenderScene>;
+  readonly registry: ContributionRegistry<Scene3DWorkbenchExtensionContext>;
+  readonly context: Scene3DWorkbenchExtensionContext;
+  readonly controls: Pick<Scene3DWorkbench, 'getState' | 'onDidChangeState'> & {
+    perform(operation: () => Promise<void>): Promise<void>;
+    start(restart: boolean): Promise<void>;
+    stop(): Promise<void>;
+    loadPreview(document: Scene3DDocument): Promise<RenderScene>;
+    releasePreview(): void;
+    openContainer(id: string | undefined): void;
+    runCommand(id: string, params?: unknown): Promise<unknown>;
+    syncContext(next: {
+      readonly tool?: Scene3DTool;
+      readonly placing?: boolean;
+      readonly selectionCount?: number;
+    }): void;
+    registerHandlers(handlers: Readonly<Record<string, (params: unknown) => unknown>>): void;
+  };
+  readonly setInvalidation: (callback: (() => void) | undefined) => void;
+}) {
+  const [selection, setSelection] = useState<string>();
+  const [tool, setTool] = useState<Scene3DTool>('select');
+  const [camera, setCamera] = useState<Scene3DCamera>('perspective');
+  const [draftPose, setDraftPose] = useState<Scene3DPose>();
+  const [placement, setPlacement] = useState<
+    | {
+        readonly kind: 'device';
+        readonly id: string;
+        readonly lock: DeviceLock;
+        readonly base: Scene3DDocument;
+        readonly preview: RenderScene;
+        readonly anchor: string;
+      }
+    | {
+        readonly kind: 'template';
+        readonly template: Scene3DTemplate;
+        readonly rootIndex: number;
+        readonly base: Scene3DDocument;
+        readonly preview: RenderScene;
+        readonly anchor: string;
+      }
+  >();
+  const [placementTarget, setPlacementTarget] = useState<Scene3DMount['parent']>();
+  const [placementKind, setPlacementKind] = useState<PlacementKind>();
+  const [jointPreview, setJointPreview] = useState<{
+    readonly scene: RenderScene;
+    readonly instance: string;
+    readonly joint: string;
+    readonly angle: number;
+  }>();
+  const [error, setError] = useState<string>();
+  const state = useSyncExternalStore((notify) => {
+    const sub = controls.onDidChangeState(notify);
+    return () => sub.dispose();
+  }, controls.getState);
+  const { busy, mode, activeContainer } = state;
+  const running = mode === 'run';
+  const scene = useSyncExternalStore(
+    (notify) => {
+      const sub = session.onDidChange(notify);
+      return () => sub.dispose();
+    },
+    () => session.renderScene,
+  );
+  const viewportHost = useRef<HTMLDivElement>(null);
+  const viewport = useRef<ReturnType<typeof createViewport>>(undefined);
+  const nameInput = useRef<HTMLInputElement>(null);
+
+  const report = (cause: unknown) => {
+    const failure = cause instanceof Error ? cause : new Error(String(cause));
+    setError(failure.message);
+    options.onDiagnostic?.(failure);
+  };
+  const reportRef = useRef(report);
+  reportRef.current = report;
+
+  function action(operation: () => Promise<void>) {
+    setError(undefined);
+    void controls.perform(operation).catch(report);
+  }
+
+  function command(operation: () => Promise<void>) {
+    setError(undefined);
+    return controls.perform(operation).catch((cause: unknown) => {
+      report(cause);
+      throw cause;
+    });
+  }
+
+  function select(id: string | undefined) {
+    setSelection(id);
+    setDraftPose(undefined);
+    if (id !== undefined && activeContainer !== 'mica.objects' && activeContainer !== 'mica.debug')
+      controls.openContainer('mica.inspector');
+  }
+
+  const handlers = useRef({ select, transform, place });
+  handlers.current = { select, transform, place };
+  function transform(id: string, pose: Scene3DPose, commit: boolean) {
+    if (!commit) {
+      setDraftPose(pose);
+      return;
+    }
+    const previous = getPose(session.document, id);
+    action(async () => {
+      try {
+        await session.replaceDocument(withPose(session.document, id, pose));
+      } catch (cause) {
+        const object = session.renderScene.instance(id);
+        if (object !== undefined) applyPose(object, previous);
+        viewport.current?.invalidate();
+        throw cause;
+      } finally {
+        setDraftPose(undefined);
+      }
+    });
+  }
+
+  useLayoutEffect(() => {
+    if (viewportHost.current === null) return;
+    try {
+      const value = createViewport(viewportHost.current, {
+        select: (id) => handlers.current.select(id),
+        transform: (id, pose, commit) => handlers.current.transform(id, pose, commit),
+        endTransform: () => setDraftPose(undefined),
+        preview: setPlacementKind,
+        place: (pose) => handlers.current.place(pose),
+      });
+      viewport.current = value;
+      setInvalidation(value.invalidate);
+      value.setScene(session.renderScene);
+      value.fit();
+      return () => {
+        setInvalidation(undefined);
+        viewport.current = undefined;
+        value.dispose();
+      };
+    } catch (cause) {
+      reportRef.current(cause);
+    }
+  }, [session, setInvalidation]);
+
+  const document = session.document;
+  const selected = document.instances.find(({ id }) => id === selection);
+  const activeId = selected?.id;
+  const disabled = busy || running;
+  const placing = placement?.base === document ? placement : undefined;
+  useLayoutEffect(() => {
+    viewport.current?.setScene(scene);
+    viewport.current?.setSelection(activeId, disabled ? 'select' : tool);
+  }, [scene, activeId, disabled, tool]);
+  useLayoutEffect(() => {
+    viewport.current?.setDebug(activeContainer === 'mica.debug' ? document.connections : undefined);
+  }, [scene, activeContainer, document.connections]);
+  useLayoutEffect(() => {
+    viewport.current?.setPlacement(placing?.preview, placementTarget, placing?.anchor);
+    if (placement !== undefined && placing === undefined) {
+      setPlacement(undefined);
+      setPlacementTarget(undefined);
+      setPlacementKind(undefined);
+      try {
+        controls.releasePreview();
+      } catch (cause) {
+        reportRef.current(cause);
+      }
+    }
+  }, [controls, placing, placement, placementTarget]);
+
+  const mounted = document.mounts.find(({ child }) => child === activeId);
+  const pose = activeId === undefined ? IDENTITY_POSE : (draftPose ?? getPose(document, activeId));
+  const manifest = activeId === undefined ? undefined : session.getManifest(activeId);
+  const labels = new Map<string, string>();
+  {
+    const counts = new Map<string, number>();
+    for (const instance of document.instances) {
+      const base = instance.name ?? session.getManifest(instance.id)?.displayName ?? instance.id;
+      const seen = (counts.get(base) ?? 0) + 1;
+      counts.set(base, seen);
+      labels.set(instance.id, seen === 1 ? base : `${base} ${seen}`);
+    }
+  }
+  const label = (id: string) => labels.get(id) ?? id;
+
+  async function preparePlacement(lock: DeviceLock): Promise<string> {
+    const { id: device, version, integrity } = lock;
+    const existing = document.dependencies[device];
+    if (
+      existing !== undefined &&
+      (existing.version !== version || existing.integrity !== integrity)
+    )
+      throw new Error(`器件 ${device} 的版本与场景锁定版本不同`);
+    const id = crypto.randomUUID();
+    const preview = await controls.loadPreview({
+      version: 2,
+      dependencies: { [device]: { version, integrity } },
+      instances: [{ id, device, pose: IDENTITY_POSE }],
+      mounts: [],
+      connections: [],
+    });
+    setPlacementTarget(activeId === undefined ? undefined : { instance: activeId });
+    setPlacement({ kind: 'device', id, lock, base: document, preview, anchor: id });
+    return id;
+  }
+
+  async function prepareTemplate(templateId: string): Promise<readonly string[]> {
+    const template = options.templates?.find(({ id }) => id === templateId);
+    if (template === undefined) throw new Error(`未知预置模板 ${templateId}`);
+    const opened = openScene3DSession(template.document);
+    if (!opened.ok) throw new Error(opened.diagnostics.map(({ message }) => message).join('\n'));
+    const mounted = new Set(template.document.mounts.map(({ child }) => child));
+    const rootIndex = template.document.instances.findIndex(({ id }) => !mounted.has(id));
+    if (rootIndex < 0) throw new Error('预置模板必须包含一个根器件');
+    if (template.document.instances.filter(({ id }) => !mounted.has(id)).length > 1)
+      throw new Error('预置模板只能有一个根器件');
+    const preview = await controls.loadPreview(template.document);
+    const anchor = template.document.instances[rootIndex]!.id;
+    setPlacementTarget(activeId === undefined ? undefined : { instance: activeId });
+    setPlacement({ kind: 'template', template, rootIndex, base: document, preview, anchor });
+    return [anchor];
+  }
+
+  function cancelPlacement() {
+    setPlacement(undefined);
+    setPlacementTarget(undefined);
+    setPlacementKind(undefined);
+    try {
+      controls.releasePreview();
+    } catch (cause) {
+      report(cause);
+    }
+  }
+
+  function place(pose: Scene3DPose) {
+    if (placing === undefined || disabled) return;
+    action(async () => {
+      if (placing.kind === 'device') {
+        const { id, lock } = placing;
+        const { id: device, version, integrity } = lock;
+        const candidate = {
+          ...document,
+          dependencies: { ...document.dependencies, [device]: { version, integrity } },
+          instances: [...document.instances, { id, device, pose }],
+        };
+        await session.replaceDocument(changeMount(candidate, id, pose, placementTarget));
+        cancelPlacement();
+        select(id);
+        return;
+      }
+      const opened = openScene3DSession(document);
+      if (!opened.ok) throw new Error(opened.diagnostics.map(({ message }) => message).join('\n'));
+      const result = opened.session.execute({
+        type: 'insertTemplate',
+        template: placing.template.document,
+      });
+      if (!result.ok) throw new Error(result.diagnostics.map(({ message }) => message).join('\n'));
+      const previous = new Set(document.instances.map(({ id }) => id));
+      const added = result.document.instances.filter(({ id }) => !previous.has(id));
+      const root = added[placing.rootIndex];
+      if (root === undefined) throw new Error('预置模板缺少根器件');
+      const candidate =
+        placementTarget === undefined
+          ? {
+              ...result.document,
+              instances: result.document.instances.map((instance) =>
+                instance.id === root.id ? { ...instance, pose } : instance,
+              ),
+            }
+          : changeMount(result.document, root.id, pose, placementTarget);
+      await session.replaceDocument(candidate);
+      cancelPlacement();
+      select(root.id);
+    });
+  }
+
+  function duplicate(id: string) {
+    action(() => applyDuplicate(id));
+  }
+
+  async function applyDuplicate(id: string) {
+    const original = document.instances.find((instance) => instance.id === id);
+    if (original === undefined) throw new Error(`找不到器件 ${id}`);
+    const copy = crypto.randomUUID();
+    const world = relativePose(scene, id);
+    const [x, y, z] = world.positionMm;
+    const taken = new Set(
+      document.instances.flatMap(({ name }) => (name === undefined ? [] : [name])),
+    );
+    const name = uniqueSceneName(
+      taken,
+      original.name ?? session.getManifest(id)?.displayName ?? id,
+    );
+    await session.replaceDocument({
+      ...document,
+      instances: [
+        ...document.instances,
+        { ...original, id: copy, name, pose: { ...world, positionMm: [x + 20, y, z] } },
+      ],
+    });
+    select(copy);
+  }
+
+  function remove(id: string) {
+    action(() => applyRemove(id));
+  }
+
+  async function applyRemove(id: string) {
+    let candidate = document;
+    for (const { child, parent } of document.mounts) {
+      if (parent.instance === id)
+        candidate = changeMount(candidate, child, relativePose(scene, child));
+    }
+    await session.replaceDocument({
+      ...candidate,
+      instances: candidate.instances.filter((instance) => instance.id !== id),
+      mounts: candidate.mounts.filter(({ child }) => child !== id),
+      connections: candidate.connections.filter(
+        ({ from, to }) => from.instance !== id && to.instance !== id,
+      ),
+    });
+    select(undefined);
+  }
+
+  useLayoutEffect(() => {
+    controls.syncContext({
+      tool,
+      placing: placing !== undefined,
+      selectionCount: selection === undefined ? 0 : 1,
+    });
+  }, [controls, tool, placing, selection]);
+
+  useLayoutEffect(() => {
+    controls.registerHandlers({
+      'scene3d.setTool': (params) => setTool((params as { readonly tool: Scene3DTool }).tool),
+      'scene3d.setCamera': (params) =>
+        setView((params as { readonly camera: Scene3DCamera }).camera),
+      'scene3d.fit': () => viewport.current?.fit(),
+      'scene3d.select': (params) => select((params as { readonly ids: readonly string[] }).ids[0]),
+      'scene3d.delete': async (params) => {
+        for (const id of (params as { readonly ids: readonly string[] }).ids)
+          await command(() => applyRemove(id));
+      },
+      'scene3d.placeDevice': (params) =>
+        preparePlacement((params as { readonly lock: DeviceLock }).lock),
+      'scene3d.placeTemplate': (params) =>
+        prepareTemplate((params as { readonly templateId: string }).templateId),
+    });
+  });
+
+  function setView(next: Scene3DCamera) {
+    setCamera(next);
+    viewport.current?.setView(next);
+  }
+
+  const theme = resolveTheme(
+    normalizeTheme(options.theme),
+    matchMedia('(prefers-color-scheme: dark)').matches,
+  );
+  return (
+    <section
+      className="mica-scene3d mica-wb-shell"
+      style={themeStyle(theme)}
+      aria-label="3D 工作台"
+      onKeyDown={(event) => {
+        if (placing !== undefined) {
+          // An open popover consumes Escape; only a second Escape leaves placement.
+          const popover = globalThis.document.querySelector('[popover]:popover-open');
+          if (event.key === 'Escape' && popover === null && !busy) {
+            event.preventDefault();
+            cancelPlacement();
+          }
+          if (event.key === 'Alt') viewport.current?.setFreePlacement(true);
+          return;
+        }
+        if (
+          event.key === 'F2' &&
+          !event.defaultPrevented &&
+          activeId !== undefined &&
+          !disabled &&
+          nameInput.current !== null
+        ) {
+          const target = event.target;
+          if (
+            target instanceof HTMLElement &&
+            (target.matches('input,textarea,select') || target.isContentEditable)
+          )
+            return;
+          event.preventDefault();
+          nameInput.current.focus();
+          nameInput.current.select();
+          return;
+        }
+        if (
+          event.key !== 'Delete' ||
+          event.defaultPrevented ||
+          event.nativeEvent.isComposing ||
+          event.ctrlKey ||
+          event.altKey ||
+          event.metaKey ||
+          event.shiftKey ||
+          disabled ||
+          activeId === undefined ||
+          viewport.current?.isTransforming()
+        )
+          return;
+        const target = event.target;
+        if (
+          target instanceof HTMLElement &&
+          (target.matches('input,textarea,select') || target.isContentEditable)
+        )
+          return;
+        event.preventDefault();
+        if (!event.repeat) remove(activeId);
+      }}
+      onKeyUp={(event) => {
+        if (event.key === 'Alt') viewport.current?.setFreePlacement(false);
+      }}
+    >
+      <div className="mica-scene3d-main">
+        <div className="mica-scene3d-view">
+          <div className="mica-scene3d-canvas" ref={viewportHost} />
+          <div role="toolbar" aria-label="3D 场景工具" className="mica-scene3d-tools">
+            {options.startRun !== undefined && (
+              <>
+                <button
+                  type="button"
+                  className="mica-scene3d-run is-primary"
+                  onClick={() => action(running ? controls.stop : () => controls.start(false))}
+                  disabled={busy || placing !== undefined}
+                >
+                  <Icon name={running ? 'debug-stop' : 'play'} />
+                  {running ? '停止' : '运行'}
+                </button>
+                {running && (
+                  <button
+                    type="button"
+                    onClick={() => action(() => controls.start(true))}
+                    disabled={busy}
+                  >
+                    <Icon name="debug-restart" />
+                    重启
+                  </button>
+                )}
+              </>
+            )}
+            {!running && (
+              <>
+                {TOOLS.map(({ id, title, icon }) => (
+                  <button
+                    type="button"
+                    key={id}
+                    title={title}
+                    aria-label={title}
+                    aria-pressed={tool === id}
+                    disabled={busy || placing !== undefined}
+                    onClick={() => setTool(id)}
+                  >
+                    <Icon name={icon} />
+                    <span className="mica-scene3d-tool-label">{title}</span>
+                  </button>
+                ))}
+                {registry.toolbar
+                  .filter((item) => registry.visible(item))
+                  .map((item) => (
+                    <button
+                      type="button"
+                      key={item.id}
+                      title={item.title}
+                      aria-label={item.title}
+                      disabled={busy || placing !== undefined || !registry.enabled(item)}
+                      onClick={() => {
+                        setError(undefined);
+                        void Promise.resolve(item.execute(context)).catch(report);
+                      }}
+                    >
+                      {item.icon !== undefined && <Icon name={item.icon} />}
+                      <span className="mica-scene3d-tool-label">{item.title}</span>
+                    </button>
+                  ))}
+              </>
+            )}
+          </div>
+          {placing !== undefined && (
+            <div className="mica-scene3d-placement" aria-label="器件放置">
+              <strong>
+                {placing.kind === 'device' ? placing.lock.id : placing.template.title}
+              </strong>
+              <FramePicker
+                title="放置目标"
+                rootLabel="世界"
+                document={document}
+                scene={scene}
+                label={label}
+                value={placementTarget}
+                disabled={busy}
+                onSelect={setPlacementTarget}
+              />
+              <button type="button" disabled={busy} onClick={cancelPlacement}>
+                取消
+              </button>
+              <span role="status">
+                {placementKind === 'snap'
+                  ? '已对齐吸附面'
+                  : placementKind === 'free'
+                    ? '自由放置'
+                    : '移动光标预览'}
+                {' · 点击视口确认 · Alt 自由放置 · Esc 取消'}
+              </span>
+            </div>
+          )}
+          {error !== undefined && activeContainer !== 'mica.problems' && (
+            <div role="alert" className="mica-scene3d-error">
+              {error}
+            </div>
+          )}
+          <div className="mica-scene3d-camera" aria-label="视口控制">
+            <button
+              type="button"
+              aria-pressed={camera === 'perspective'}
+              onClick={() => setView('perspective')}
+            >
+              透视
+            </button>
+            <button type="button" aria-pressed={camera === 'top'} onClick={() => setView('top')}>
+              俯视
+            </button>
+            <button type="button" onClick={() => viewport.current?.fit()}>
+              适应
+            </button>
+          </div>
+        </div>
+        {activeContainer !== undefined && (
+          <SidebarPart
+            placement="inline"
+            container={
+              registry.containers.find(({ id }) => id === activeContainer) ?? BUILTIN_CONTAINERS[0]!
+            }
+            views={registry.views.filter(
+              (view) => view.containerId === activeContainer && registry.visible(view),
+            )}
+            context={context}
+            onClose={() => controls.openContainer(undefined)}
+            report={(diagnostic) => {
+              setError(diagnostic.message);
+              options.onDiagnostic?.(new Error(diagnostic.message));
+            }}
+            singleView={activeContainer.startsWith('mica.')}
+          >
+            {activeContainer.startsWith('mica.') && (
+              <div className="mica-scene3d-panel-content">
+                {activeContainer === 'mica.inspector' && (
+                  <>
+                    {activeId === undefined ? (
+                      <p>选择一个器件</p>
+                    ) : (
+                      <>
+                        <label className="mica-scene3d-name">
+                          <span>名称</span>
+                          <input
+                            key={`${activeId}:${selected?.name ?? ''}`}
+                            ref={nameInput}
+                            type="text"
+                            aria-label="器件名称"
+                            defaultValue={selected?.name ?? ''}
+                            placeholder={manifest?.displayName ?? activeId}
+                            maxLength={SCENE_NAME_MAX_LENGTH}
+                            disabled={disabled || placing !== undefined}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter') {
+                                event.preventDefault();
+                                event.currentTarget.blur();
+                              } else if (event.key === 'Escape') {
+                                event.preventDefault();
+                                event.currentTarget.value = selected?.name ?? '';
+                                event.currentTarget.blur();
+                              }
+                            }}
+                            onBlur={(event) => {
+                              const input = event.currentTarget;
+                              const value = input.value;
+                              if (value === (selected?.name ?? '')) return;
+                              setError(undefined);
+                              void controls
+                                .runCommand('scene3d.rename', { instanceId: activeId, name: value })
+                                .catch((cause: unknown) => {
+                                  input.value = selected?.name ?? '';
+                                  report(cause);
+                                });
+                            }}
+                          />
+                        </label>
+                        <fieldset disabled={disabled || placing !== undefined}>
+                          <legend>{mounted === undefined ? '世界位姿' : '局部位姿'}</legend>
+                          <PoseFields
+                            value={pose}
+                            onChange={(next) => transform(activeId, next, true)}
+                          />
+                        </fieldset>
+                        <div className="mica-scene3d-mount-target">
+                          <FramePicker
+                            title="挂载目标"
+                            rootLabel="世界（脱离）"
+                            document={document}
+                            scene={scene}
+                            label={label}
+                            value={mounted?.parent}
+                            exclude={activeId}
+                            disabled={disabled || placing !== undefined}
+                            onSelect={(target) => {
+                              if (
+                                target?.instance === mounted?.parent.instance &&
+                                target?.body === mounted?.parent.body
+                              )
+                                return;
+                              action(() =>
+                                session.replaceDocument(
+                                  changeMount(
+                                    document,
+                                    activeId,
+                                    relativePose(scene, activeId, target),
+                                    target,
+                                  ),
+                                ),
+                              );
+                            }}
+                          />
+                        </div>
+                        {Object.keys(manifest?.properties ?? {}).length > 0 && (
+                          <fieldset disabled={disabled || placing !== undefined}>
+                            <legend>器件属性</legend>
+                            {Object.entries(manifest?.properties ?? {}).map(
+                              ([name, descriptor]) => (
+                                <PropertyField
+                                  key={`${activeId}:${name}`}
+                                  name={name}
+                                  descriptor={descriptor}
+                                  value={selected?.properties?.[name] ?? descriptor.default}
+                                  commit={(value) =>
+                                    action(() =>
+                                      session.setProperties(activeId, {
+                                        ...selected?.properties,
+                                        [name]: value,
+                                      }),
+                                    )
+                                  }
+                                />
+                              ),
+                            )}
+                          </fieldset>
+                        )}
+                        <div className="mica-scene3d-actions">
+                          <button
+                            type="button"
+                            disabled={disabled || placing !== undefined}
+                            onClick={() => duplicate(activeId)}
+                          >
+                            复制
+                          </button>
+                          <button
+                            type="button"
+                            aria-keyshortcuts="Delete"
+                            title="删除 (Delete)"
+                            disabled={disabled || placing !== undefined}
+                            onClick={() => remove(activeId)}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </>
+                )}
+                {activeContainer === 'mica.objects' && (
+                  <ObjectTree
+                    document={document}
+                    selected={activeId}
+                    label={label}
+                    select={select}
+                    inspect={() => controls.openContainer('mica.inspector')}
+                  />
+                )}
+                {activeContainer === 'mica.debug' && (
+                  <>
+                    <ul className="mica-scene3d-debug-legend">
+                      <li>黄色标记 · 接线锚点</li>
+                      <li>青色箭头 · 采样方向</li>
+                    </ul>
+                    <h3>关节</h3>
+                    {!running && <p>运行场景后可预览铰链转动。</p>}
+                    {Array.from(scene.placements.values()).every(
+                      ({ joints }) => joints.length === 0,
+                    ) && <p>场景中没有关节。</p>}
+                    {Array.from(
+                      scene.placements.values(),
+                      ({ instanceId, joints }) =>
+                        joints.length > 0 && (
+                          <fieldset key={instanceId} disabled={disabled && (!running || busy)}>
+                            <legend>{label(instanceId)}</legend>
+                            {joints.map((joint) => {
+                              const angle =
+                                jointPreview?.scene === scene &&
+                                jointPreview.instance === instanceId &&
+                                jointPreview.joint === joint.id
+                                  ? jointPreview.angle
+                                  : 0;
+                              return joint.kind === 'fixed' ? (
+                                <div key={joint.id}>{joint.id} · 固定</div>
+                              ) : (
+                                <label key={joint.id} className="mica-scene3d-joint">
+                                  <span>
+                                    {joint.id} · 预览角度 <output>{angle}°</output>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    aria-label={`${label(instanceId)} · ${joint.id} 预览角度`}
+                                    min={-90}
+                                    max={90}
+                                    value={angle}
+                                    disabled={!running || busy}
+                                    onChange={(event) => {
+                                      const next = Number(event.currentTarget.value);
+                                      scene.previewHinge(
+                                        instanceId,
+                                        joint.id,
+                                        (next * Math.PI) / 180,
+                                      );
+                                      setJointPreview({
+                                        scene,
+                                        instance: instanceId,
+                                        joint: joint.id,
+                                        angle: next,
+                                      });
+                                    }}
+                                  />
+                                </label>
+                              );
+                            })}
+                          </fieldset>
+                        ),
+                    )}
+                  </>
+                )}
+                {activeContainer === 'mica.problems' && <p>{error ?? '没有问题'}</p>}
+              </div>
+            )}
+          </SidebarPart>
+        )}
+        <ActivityBarPart
+          containers={registry.containers.filter((container) => registry.visible(container))}
+          active={activeContainer}
+          problemCount={error === undefined ? 0 : 1}
+          onActivate={(id) => controls.openContainer(activeContainer === id ? undefined : id)}
+        />
+      </div>
+    </section>
+  );
+}
+
+function PoseFields({
+  value,
+  onChange,
+}: {
+  readonly value: Scene3DPose;
+  readonly onChange: (next: Scene3DPose) => void;
+}) {
+  const fields = (
+    label: string,
+    values: readonly [number, number, number],
+    commit: (next: [number, number, number]) => void,
+  ) => (
+    <div className="mica-scene3d-pose">
+      <span>{label}</span>
+      <div>
+        {AXES.map((axis, i) => (
+          <label key={axis}>
+            <span>{axis}</span>
+            <ValueInput
+              key={values[i]}
+              numeric
+              label={`${label} ${axis}`}
+              value={Number(values[i]!.toFixed(3))}
+              commit={(number) => {
+                const next: [number, number, number] = [...values];
+                next[i] = Number(number);
+                commit(next);
+              }}
+            />
+          </label>
+        ))}
+      </div>
+    </div>
+  );
+  return (
+    <>
+      {fields('位置 (mm)', value.positionMm, (positionMm) => onChange({ ...value, positionMm }))}
+      {fields('旋转 (°)', rotationDegrees(value), (rotation) =>
+        onChange({ ...value, orientation: fromRotationDegrees(rotation) }),
+      )}
+    </>
+  );
+}
+
+function ValueInput({
+  numeric,
+  label,
+  value,
+  commit,
+}: {
+  readonly numeric: boolean;
+  readonly label: string;
+  readonly value: number | string;
+  readonly commit: (value: number | string) => void;
+}) {
+  return (
+    <input
+      type={numeric ? 'number' : 'text'}
+      step={numeric ? 'any' : undefined}
+      aria-label={label}
+      defaultValue={value}
+      onBlur={(event) => {
+        const input = event.currentTarget;
+        const parsed = numeric ? input.valueAsNumber : input.value;
+        input.value = String(value);
+        if (parsed === value || (typeof parsed === 'number' && !Number.isFinite(parsed))) return;
+        commit(parsed);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') event.currentTarget.blur();
+        if (event.key === 'Escape') {
+          event.currentTarget.value = String(value);
+          event.currentTarget.blur();
+        }
+      }}
+    />
+  );
+}
+
+function PropertyField({
+  name,
+  descriptor,
+  value,
+  commit,
+}: {
+  readonly name: string;
+  readonly descriptor: DevicePropertyDescriptor;
+  readonly value: PropertyValue | undefined;
+  readonly commit: (value: PropertyValue) => void;
+}) {
+  const title = descriptor.title ?? name;
+  return (
+    <label className="mica-scene3d-property">
+      <span>{title}</span>
+      {descriptor.type === 'boolean' ? (
+        <input
+          type="checkbox"
+          checked={value === true}
+          onChange={(event) => commit(event.currentTarget.checked)}
+        />
+      ) : descriptor.type === 'enum' ? (
+        <select value={String(value ?? '')} onChange={(event) => commit(event.currentTarget.value)}>
+          {value === undefined && (
+            <option value="" disabled>
+              未设置
+            </option>
+          )}
+          {descriptor.options?.map((item) => (
+            <option key={item.value} value={item.value}>
+              {item.label}
+            </option>
+          ))}
+        </select>
+      ) : typeof value === 'object' ||
+        ['program', 'image', 'binary', 'disk', 'firmware'].includes(descriptor.type) ? (
+        <span>{value == null ? '未设置' : '资源引用'}</span>
+      ) : (
+        <ValueInput
+          key={String(value)}
+          label={title}
+          numeric={descriptor.type === 'number' || descriptor.type === 'integer'}
+          value={typeof value === 'number' ? value : String(value ?? '')}
+          commit={commit}
+        />
+      )}
+    </label>
+  );
+}

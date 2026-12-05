@@ -12,6 +12,8 @@ export interface Scene3DPose {
 export interface Scene3DInstance {
   readonly id: string;
   readonly device: string;
+  /** User-facing display name. Distinct instances may omit it and fall back to the manifest name. */
+  readonly name?: string;
   readonly properties?: Readonly<Record<string, PropertyValue>>;
   readonly pose?: Scene3DPose;
 }
@@ -55,7 +57,9 @@ export interface Scene3DDiagnostic extends Pick<
     | 'mount/cycle'
     | 'mount/invalid-root-pose'
     | 'mount/bodies-unregistered'
-    | 'mount/unknown-body';
+    | 'mount/unknown-body'
+    | 'instance/invalid-name'
+    | 'instance/duplicate-name';
 }
 
 export type Scene3DOpenResult =

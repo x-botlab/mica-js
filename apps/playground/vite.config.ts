@@ -9,7 +9,9 @@ import { micaWidgetPlugins } from '../../packages/widget/src/build/vite';
 export default defineConfig({
   // Guest workers are framework infrastructure; component artifacts come from the SDK CLI.
   plugins: [
-    react({ exclude: [/node_modules/, /[/\\]packages[/\\]editor[/\\]src[/\\]fused[/\\]/] }),
+    react({
+      exclude: [/node_modules/, /[/\\]packages[/\\]editor[/\\]src[/\\]/],
+    }),
     tailwindcss(),
     ...micaSandboxPlugins(),
     ...micaWidgetPlugins(),

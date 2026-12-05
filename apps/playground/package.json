@@ -6,6 +6,8 @@
   "scripts": {
     "dev:workbench": "node scripts/workbench.mjs",
     "build:workbench": "node scripts/workbench.mjs build",
+    "dev:scene-3d": "node scripts/scene-3d.mjs",
+    "build:scene-3d": "node scripts/scene-3d.mjs build",
     "dev": "node scripts/components.mjs dev",
     "build": "node scripts/components.mjs build",
     "preview": "vite preview",

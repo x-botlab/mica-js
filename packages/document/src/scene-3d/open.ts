@@ -125,9 +125,10 @@ function readInstance(
   path: Path,
   diagnostics: FusedDiagnostic[],
 ): Scene3DInstance | undefined {
-  forbidUnknownFields(value, ['id', 'device', 'properties', 'pose'], path, diagnostics);
+  forbidUnknownFields(value, ['id', 'device', 'name', 'properties', 'pose'], path, diagnostics);
   const id = readStringField(value, 'id', path, diagnostics, true, { nonEmpty: true });
   const device = readStringField(value, 'device', path, diagnostics, true, { nonEmpty: true });
+  const name = readStringField(value, 'name', path, diagnostics, false);
   const problem = device === undefined ? undefined : deviceIdProblem(device);
   if (problem !== undefined) {
     report(diagnostics, 'schema/invalid-value', `Field "device" ${problem}.`, [...path, 'device']);
@@ -140,6 +141,7 @@ function readInstance(
   return {
     id,
     device,
+    ...(name === undefined ? {} : { name: name.trim() }),
     ...(properties === undefined ? {} : { properties }),
     ...(pose === undefined ? {} : { pose }),
   };

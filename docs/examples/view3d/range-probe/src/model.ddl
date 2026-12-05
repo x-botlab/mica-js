@@ -1,0 +1,3 @@
+device RangeProbe() {
+  pin GND;
+}

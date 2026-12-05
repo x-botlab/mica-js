@@ -1,4 +1,5 @@
 import { hasOwn, toPointer } from '../fused/read';
+import { sceneNameProblem } from './naming';
 import type { Scene3DBodyRegistry, Scene3DDiagnostic, Scene3DDocument } from './types';
 
 export function sceneDiagnostic(
@@ -19,6 +20,7 @@ export function validateScene3D(
   };
   const ids = new Set<string>();
   const instanceIds = new Set(document.instances.map(({ id }) => id));
+  const names = new Map<string, string>();
   const mounted = new Set<string>();
   const parents = new Map<string, { parent: string; index: number }[]>();
 
@@ -74,9 +76,26 @@ export function validateScene3D(
     ids.add(id);
   }
 
-  document.instances.forEach(({ id, device, pose }, index) => {
+  document.instances.forEach(({ id, device, pose, name }, index) => {
     const path = ['instances', String(index)];
     checkId(id, [...path, 'id']);
+    if (name !== undefined) {
+      const problem = sceneNameProblem(name);
+      if (problem !== undefined) {
+        report('instance/invalid-name', [...path, 'name'], `Instance "${id}" name ${problem}.`);
+      } else {
+        const owner = names.get(name);
+        if (owner !== undefined) {
+          report(
+            'instance/duplicate-name',
+            [...path, 'name'],
+            `Instance "${id}" reuses name "${name}" from "${owner}".`,
+          );
+        } else {
+          names.set(name, id);
+        }
+      }
+    }
     if (!hasOwn(document.dependencies, device)) {
       report(
         'document/unlocked-device',

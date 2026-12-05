@@ -1,0 +1,300 @@
+@import '@vscode/codicons/dist/codicon.css';
+@import '../workbench/styles/shell.css';
+
+.mica-scene3d {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 280px;
+  overflow: hidden;
+  --mica-sidebar-width: 250px;
+  color: var(--mica-text);
+  background: var(--mica-bg);
+  font:
+    13px/1.45 system-ui,
+    sans-serif;
+}
+
+.mica-scene3d button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 7px;
+  min-height: 28px;
+  white-space: nowrap;
+}
+.mica-scene3d button[aria-pressed='true'] {
+  background: var(--mica-active);
+}
+
+.mica-scene3d-actions {
+  display: grid;
+  gap: 5px;
+  margin-top: 10px;
+}
+.mica-scene3d .mica-scene3d-actions button {
+  background: var(--mica-bg);
+  border: 1px solid var(--mica-border);
+}
+.mica-scene3d-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.mica-scene3d-view {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  background: var(--mica-canvas-background);
+}
+.mica-scene3d-canvas {
+  position: absolute;
+  inset: 0;
+}
+.mica-scene3d-canvas canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.mica-scene3d-tools,
+.mica-scene3d-camera,
+.mica-scene3d-placement,
+.mica-scene3d-error {
+  position: absolute;
+  display: flex;
+  gap: 3px;
+  padding: 4px;
+  border: 1px solid var(--mica-border);
+  border-radius: 8px;
+  background: var(--mica-bg);
+  box-shadow: 0 2px 10px var(--mica-shadow);
+}
+.mica-scene3d-tools {
+  top: 10px;
+  left: 10px;
+  right: auto;
+  max-width: calc(100% - 20px);
+  flex-wrap: wrap;
+}
+.mica-scene3d-camera {
+  right: 10px;
+  bottom: 10px;
+}
+.mica-scene3d-placement {
+  left: 10px;
+  bottom: 52px;
+  max-width: calc(100% - 20px);
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 6px 8px;
+}
+.mica-scene3d-placement .mica-scene3d-frame-picker {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.mica-scene3d-placement [role='status'] {
+  flex-basis: 100%;
+  color: var(--mica-muted);
+}
+.mica-scene3d .mica-scene3d-run {
+  border-radius: 5px;
+}
+.mica-scene3d-error {
+  left: 10px;
+  bottom: 52px;
+  max-width: calc(100% - 20px);
+  padding: 8px;
+  color: var(--mica-error);
+  overflow-wrap: anywhere;
+}
+.mica-scene3d-placement + .mica-scene3d-error {
+  bottom: 108px;
+}
+.mica-scene3d-panel-content {
+  padding: 10px;
+}
+.mica-scene3d .mica-wb-sidebar fieldset {
+  min-width: 0;
+  margin: 12px 0 0;
+  padding: 8px 0;
+  border: 0;
+  border-top: 1px solid var(--mica-border);
+}
+.mica-scene3d .mica-wb-sidebar legend {
+  padding: 0 5px 0 0;
+}
+.mica-scene3d-pose + .mica-scene3d-pose,
+.mica-scene3d-property + .mica-scene3d-property {
+  margin-top: 7px;
+}
+.mica-scene3d-pose > span {
+  color: var(--mica-muted);
+}
+.mica-scene3d-pose > div {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+.mica-scene3d-pose label {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding-inline-start: 6px;
+  border: 1px solid var(--mica-border);
+  border-radius: 4px;
+  background: var(--mica-bg);
+  transition: border-color 120ms ease;
+}
+.mica-scene3d-pose label:focus-within {
+  border-color: var(--mica-focus);
+}
+.mica-scene3d-pose label:hover {
+  border-color: var(--mica-muted);
+}
+.mica-scene3d-pose label > span {
+  font-size: 11px;
+  color: var(--mica-muted);
+}
+.mica-scene3d-pose input {
+  flex: 1;
+  width: auto;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: end;
+}
+.mica-scene3d-property {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.mica-scene3d-property > span:first-child {
+  flex: 1;
+}
+.mica-scene3d-property > input:not([type='checkbox']),
+.mica-scene3d-property > select {
+  width: 48%;
+}
+.mica-scene3d .mica-scene3d-row {
+  width: 100%;
+  justify-content: flex-start;
+  white-space: normal;
+  text-align: start;
+}
+.mica-scene3d-tree,
+.mica-scene3d-tree ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mica-scene3d-tree ul {
+  margin-inline-start: 10px;
+  padding-inline-start: 5px;
+  border-inline-start: 1px solid var(--mica-border);
+}
+.mica-scene3d-tree-row {
+  display: flex;
+  align-items: center;
+}
+.mica-scene3d .mica-scene3d-tree-toggle {
+  flex: 0 0 20px;
+  padding: 0;
+  color: var(--mica-muted);
+}
+.mica-scene3d-tree-row .mica-scene3d-row {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mica-scene3d-tree-frame {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  min-height: 28px;
+  padding-inline: 7px;
+  color: var(--mica-muted);
+  overflow-wrap: anywhere;
+}
+.mica-scene3d-tree-empty {
+  display: block;
+  padding: 4px 8px;
+  color: var(--mica-muted);
+}
+.mica-scene3d-name {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.mica-scene3d-name > span {
+  color: var(--mica-muted);
+  font-size: 12px;
+}
+.mica-scene3d-mount-target {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--mica-border);
+}
+.mica-scene3d-frame-picker {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.mica-scene3d .mica-scene3d-frame-trigger {
+  anchor-name: var(--frame-picker-anchor);
+  justify-content: space-between;
+  min-width: 0;
+  background: var(--mica-bg);
+  border: 1px solid var(--mica-border);
+}
+.mica-scene3d-frame-trigger span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mica-scene3d-frame-menu {
+  position-anchor: var(--frame-picker-anchor);
+  inset: auto;
+  top: anchor(bottom);
+  left: anchor(left);
+  position-try-fallbacks:
+    flip-block,
+    flip-inline,
+    flip-block flip-inline;
+  margin: 4px 0;
+  width: max(220px, anchor-size(width));
+  max-width: calc(100vw - 12px);
+  max-height: min(300px, 45vh);
+  overflow: auto;
+  padding: 4px;
+  color: var(--mica-text);
+  background: var(--mica-bg);
+  border: 1px solid var(--mica-border);
+  border-radius: 5px;
+  box-shadow: 0 6px 20px var(--mica-shadow);
+}
+.mica-scene3d-frame-menu .codicon-check {
+  margin-inline-start: auto;
+}
+.mica-scene3d-debug-legend {
+  color: var(--mica-muted);
+  margin: 0 0 12px;
+  padding-inline-start: 18px;
+}
+.mica-scene3d-joint {
+  display: grid;
+  gap: 4px;
+}
+.mica-scene3d .mica-wb-activity-bar > button {
+  padding: 0;
+}
+
+@container (width < 720px) {
+  .mica-scene3d-tool-label {
+    display: none;
+  }
+}

@@ -5,7 +5,7 @@ import { Icon } from './activity-bar-part';
 
 export function ToolbarPart(props: {
   readonly state: IWorkbenchState;
-  readonly registry: ContributionRegistry;
+  readonly registry: ContributionRegistry<IWorkbenchExtensionContext>;
   readonly context: IWorkbenchExtensionContext;
   readonly onOperationFailure: (operation: string, error: unknown) => void;
 }) {
