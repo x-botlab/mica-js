@@ -1,5 +1,7 @@
 # 3D 场景模式方案总结
 
+> 历史方案。模块级 3D 工作台由 [#355](https://github.com/x-botlab/mica-js/issues/355) 接替，文档格式见 [RFC 0030](./rfc/0030-scene-3d-document.md)。下文记录旧版的设计与当时的实现状态。
+
 ## 设计目标
 
 在现有 Mica 仿真器架构基础上增加 **3D 场景模式**，在 2D Widget 之外提供物理维度的机器人仿真，
@@ -8,7 +10,6 @@
 3D 场景模式与 2D Widget 模式**平行**存在：两者共享同一套 `.sch` 原理图与话题系统，区别只在
 "器件如何被驱动、传感器数据从哪里来"。
 
-- 通用实现细节、API 与用法见 [`packages/scene-3d/README.md`](../packages/scene-3d/README.md)。
 - 本文件记录**设计决策与实现状态**；任务拆分见 [`3d-scene-issues.md`](./3d-scene-issues.md)。
 
 ---

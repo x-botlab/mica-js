@@ -30,6 +30,11 @@
       "source": "./src/fused/index.ts",
       "types": "./dist/fused/index.d.ts",
       "import": "./dist/fused/index.js"
+    },
+    "./scene-3d": {
+      "source": "./src/scene-3d/index.ts",
+      "types": "./dist/scene-3d/index.d.ts",
+      "import": "./dist/scene-3d/index.js"
     }
   },
   "files": [
@@ -59,6 +64,10 @@
       "./fused": {
         "types": "./dist/fused/index.d.ts",
         "import": "./dist/fused/index.js"
+      },
+      "./scene-3d": {
+        "types": "./dist/scene-3d/index.d.ts",
+        "import": "./dist/scene-3d/index.js"
       }
     }
   },
