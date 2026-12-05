@@ -7,6 +7,7 @@ import {
   HemisphereLight,
   MOUSE,
   PerspectiveCamera,
+  Plane,
   Raycaster,
   Scene,
   Sphere,
@@ -25,10 +26,11 @@ import type {
 import { applyPose, readPose, type RenderScene } from './render-scene';
 import { findPlacement, type PlacementKind } from './placement';
 import { DebugOverlay } from './debug-overlay';
-import { WiringLayer } from './wiring';
+import { WiringLayer, WIRE_STUB_MM, orthogonalLegs, type Anchor } from './wiring';
 
 export type Scene3DTool = 'select' | 'translate' | 'rotate' | 'wire';
 export type Scene3DCamera = 'perspective' | 'top';
+export type Scene3DWaypointPoint = readonly [number, number, number];
 
 function sameContact(
   a: Scene3DContactEndpoint | undefined,
@@ -46,8 +48,11 @@ export function createViewport(
     endTransform(): void;
     preview(kind: PlacementKind | undefined): void;
     place(pose: Scene3DPose): void;
-    wire(endpoint: Scene3DContactEndpoint): void;
+    wire(endpoint: Scene3DContactEndpoint, waypoints?: readonly Scene3DWaypointPoint[]): void;
     selectWire(id: string | undefined): void;
+    addWaypoint(id: string, positionMm: Scene3DWaypointPoint, index: number): void;
+    moveWaypoint(id: string, index: number, positionMm: Scene3DWaypointPoint): void;
+    removeWaypoint(id: string, index: number): void;
     hover(endpoint: Scene3DContactEndpoint | undefined, x: number, y: number): void;
     hoverWire(id: string | undefined, x: number, y: number): void;
   },
@@ -100,6 +105,19 @@ export function createViewport(
   let overlay: DebugOverlay | undefined;
   let hovered: Scene3DContactEndpoint | undefined;
   let hoveredWire: string | undefined;
+  let pending: Scene3DContactEndpoint | undefined;
+  const draft: Vector3[] = [];
+  let handleDrag:
+    | {
+        readonly wireId: string;
+        readonly index: number;
+        readonly instance: string;
+        readonly axis: Vector3 | undefined;
+        readonly plane: Plane;
+        readonly origin: Vector3;
+        readonly point: Vector3;
+      }
+    | undefined;
   const picks = new Raycaster();
 
   function draw() {
@@ -136,6 +154,8 @@ export function createViewport(
     if (rebuilt) {
       hovered = undefined;
       hoveredWire = undefined;
+      draft.length = 0;
+      wiring.setDraft(undefined);
       wiring.setHover(undefined);
       actions.hover(undefined, 0, 0);
       actions.hoverWire(undefined, 0, 0);
@@ -212,6 +232,101 @@ export function createViewport(
     };
   }
 
+  function drawing() {
+    return tool === 'wire' && pending !== undefined;
+  }
+
+  /** Pointer hit on a camera-facing plane through `last`, so drawing tracks the cursor. */
+  function cursorPoint(last: Vector3): Vector3 | undefined {
+    if (pointer === undefined) return undefined;
+    const plane = new Plane().setFromNormalAndCoplanarPoint(
+      camera.getWorldDirection(new Vector3()),
+      last,
+    );
+    return pointRay(pointer).intersectPlane(plane, new Vector3()) ?? undefined;
+  }
+
+  function draftStart() {
+    const anchor = pending === undefined ? undefined : wiring.contactAnchor(pending);
+    if (anchor === undefined) return undefined;
+    return { anchor, stub: anchor.position.clone().addScaledVector(anchor.normal, WIRE_STUB_MM) };
+  }
+
+  /** Axis-aligned legs reaching `to`; the first contact leg stretches along `first`. */
+  function nextCorners(anchor: Anchor, stub: Vector3): Vector3[] {
+    const last = draft.at(-1) ?? stub;
+    const target = cursorPoint(last);
+    if (target === undefined) return [];
+    return orthogonalLegs(last, target, draft.length === 0 ? anchor.normal.clone() : undefined);
+  }
+
+  function refreshDraft() {
+    const start = draftStart();
+    if (start === undefined) {
+      wiring.setDraft(undefined);
+      return;
+    }
+    const target =
+      hovered === undefined || sameContact(hovered, pending)
+        ? undefined
+        : wiring.contactAnchor(hovered);
+    if (target !== undefined) {
+      if (draft.length === 0 && pending !== undefined && hovered !== undefined) {
+        wiring.setDraft(wiring.autoRoute(pending, hovered));
+        return;
+      }
+      const points = [
+        start.anchor.position.clone(),
+        start.stub.clone(),
+        ...draft.map((p) => p.clone()),
+      ];
+      const endStub = target.position.clone().addScaledVector(target.normal, WIRE_STUB_MM);
+      const last = points.at(-1);
+      if (last !== undefined)
+        points.push(...orthogonalLegs(last, endStub), target.position.clone());
+      wiring.setDraft(points);
+      return;
+    }
+    const points = [
+      start.anchor.position.clone(),
+      start.stub.clone(),
+      ...draft.map((p) => p.clone()),
+    ];
+    points.push(...nextCorners(start.anchor, start.stub));
+    wiring.setDraft(points);
+  }
+
+  function commitCorner() {
+    const start = draftStart();
+    if (start === undefined) return;
+    const corners = nextCorners(start.anchor, start.stub);
+    const final = corners.at(-1);
+    const last = draft.at(-1) ?? start.stub;
+    if (final === undefined || final.distanceTo(last) < 0.5) return;
+    draft.push(...corners);
+    refreshDraft();
+    invalidate();
+  }
+
+  function finishWire(endpoint: Scene3DContactEndpoint) {
+    const start = draftStart();
+    if (start === undefined || pending === undefined) return;
+    const target = wiring.contactAnchor(endpoint);
+    const waypoints: Scene3DWaypointPoint[] = [];
+    if (draft.length > 0 && target !== undefined) {
+      const endStub = target.position.clone().addScaledVector(target.normal, WIRE_STUB_MM);
+      const extra = orthogonalLegs(draft.at(-1) ?? start.stub, endStub);
+      extra.pop();
+      for (const point of [...draft, ...extra]) {
+        const local = wiring.toLocal(pending.instance, point);
+        if (local !== undefined) waypoints.push(local);
+      }
+    }
+    draft.length = 0;
+    wiring.setDraft(undefined);
+    actions.wire(endpoint, waypoints);
+  }
+
   function hoverContact(endpoint: Scene3DContactEndpoint | undefined, fallback?: Vector2) {
     const position = endpoint === undefined ? undefined : wiring.contactPosition(endpoint);
     if (position !== undefined) {
@@ -243,6 +358,12 @@ export function createViewport(
     if (selection === id && tool === mode) return;
     selection = id;
     tool = mode;
+    if (mode !== 'wire') {
+      pending = undefined;
+      draft.length = 0;
+      wiring.setDraft(undefined);
+      wiring.setPending(undefined);
+    }
     wiring.setPadsVisible(mode === 'wire');
     if (mode !== 'wire' && (hovered !== undefined || hoveredWire !== undefined)) {
       hovered = undefined;
@@ -255,8 +376,17 @@ export function createViewport(
     invalidate();
   }
 
-  function setWiring(pending: Scene3DContactEndpoint | undefined, selected: string | undefined) {
-    wiring.setPending(pending);
+  function setWiring(
+    pendingWire: Scene3DContactEndpoint | undefined,
+    selected: string | undefined,
+  ) {
+    if (!sameContact(pendingWire, pending)) {
+      pending = pendingWire;
+      draft.length = 0;
+      wiring.setDraft(undefined);
+    }
+    pending = pendingWire;
+    wiring.setPending(pendingWire);
     wiring.setSelectedWire(selected);
     invalidate();
   }
@@ -327,13 +457,49 @@ export function createViewport(
   function pointerDown(event: PointerEvent) {
     if (event.button !== 0) return;
     canvas.focus({ preventScroll: true });
+    if (tool === 'wire' && displayed !== undefined) {
+      pointRay(new Vector2(event.clientX, event.clientY));
+      const handle = wiring.pickHandle(picks);
+      const instance = handle === undefined ? undefined : wiring.fromInstance(handle.wireId);
+      if (handle !== undefined && instance !== undefined) {
+        handleDrag = {
+          wireId: handle.wireId,
+          index: handle.index,
+          instance,
+          axis: wiring.waypointAxis(handle.wireId, handle.index),
+          plane: new Plane().setFromNormalAndCoplanarPoint(
+            camera.getWorldDirection(new Vector3()),
+            handle.point,
+          ),
+          origin: handle.point.clone(),
+          point: handle.point.clone(),
+        };
+        orbit.enabled = false;
+        canvas.setPointerCapture(event.pointerId);
+        clickStart = undefined;
+        return;
+      }
+    }
     if (!dragging) clickStart = new Vector2(event.clientX, event.clientY);
   }
   function pointerUp(event: PointerEvent) {
+    if (event.button !== 0) return;
+    if (handleDrag !== undefined) {
+      const drag = handleDrag;
+      handleDrag = undefined;
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      orbit.enabled = true;
+      wiring.clearWaypointPreview();
+      clickStart = undefined;
+      if (drag.point.distanceToSquared(drag.origin) > 0.25) {
+        const local = wiring.toLocal(drag.instance, drag.point);
+        if (local !== undefined) actions.moveWaypoint(drag.wireId, drag.index, local);
+      }
+      return;
+    }
     const start = clickStart;
     clickStart = undefined;
     if (
-      event.button !== 0 ||
       dragging ||
       start === undefined ||
       displayed === undefined ||
@@ -351,6 +517,15 @@ export function createViewport(
     }
     pointRay(point);
     if (tool === 'wire') {
+      if (pending !== undefined) {
+        const hit = wiring.pick(picks);
+        if (hit?.kind === 'contact') {
+          if (!sameContact(hit.endpoint, pending)) finishWire(hit.endpoint);
+          return;
+        }
+        commitCorner();
+        return;
+      }
       const target = wiring.pick(picks);
       if (target?.kind === 'contact') {
         hovered = target.endpoint;
@@ -359,6 +534,7 @@ export function createViewport(
         actions.hoverWire(undefined, 0, 0);
         hoverContact(target.endpoint, point);
         actions.wire(target.endpoint);
+        refreshDraft();
       } else if (target?.kind === 'wire') {
         hovered = undefined;
         hoveredWire = target.id;
@@ -382,6 +558,19 @@ export function createViewport(
   }
   function pointerMove(event: PointerEvent) {
     pointer = new Vector2(event.clientX, event.clientY);
+    if (handleDrag !== undefined) {
+      pointRay(pointer);
+      const next = picks.ray.intersectPlane(handleDrag.plane, new Vector3());
+      if (next !== null) {
+        if (handleDrag.axis !== undefined) {
+          const distance = new Vector3().subVectors(next, handleDrag.origin).dot(handleDrag.axis);
+          next.copy(handleDrag.origin).addScaledVector(handleDrag.axis, distance);
+        }
+        handleDrag.point.copy(next);
+        wiring.setWaypointPreview(handleDrag.wireId, handleDrag.index, next);
+      }
+      return;
+    }
     if (ghost !== undefined) {
       freePlacement = event.altKey;
       invalidate();
@@ -391,8 +580,11 @@ export function createViewport(
     pointRay(pointer);
     const target = wiring.pick(picks);
     const endpoint = target?.kind === 'contact' ? target.endpoint : undefined;
-    const wire = target?.kind === 'wire' ? target.id : undefined;
-    if (sameContact(endpoint, hovered) && wire === hoveredWire) return;
+    const wire = pending === undefined && target?.kind === 'wire' ? target.id : undefined;
+    if (sameContact(endpoint, hovered) && wire === hoveredWire) {
+      if (drawing()) refreshDraft();
+      return;
+    }
     hovered = endpoint;
     hoveredWire = wire;
     wiring.setHover(endpoint);
@@ -407,6 +599,25 @@ export function createViewport(
       actions.hover(undefined, 0, 0);
       actions.hoverWire(undefined, 0, 0);
     }
+    if (drawing()) refreshDraft();
+    invalidate();
+  }
+  function doubleClick(event: MouseEvent) {
+    if (tool !== 'wire' || displayed === undefined || pending !== undefined) return;
+    const point = new Vector2(event.clientX, event.clientY);
+    pointRay(point);
+    const handle = wiring.pickHandle(picks);
+    if (handle !== undefined) {
+      actions.removeWaypoint(handle.wireId, handle.index);
+      return;
+    }
+    const target = wiring.pick(picks);
+    if (target?.kind !== 'wire') return;
+    const instance = wiring.fromInstance(target.id);
+    if (instance === undefined) return;
+    const local = wiring.toLocal(instance, target.point);
+    if (local === undefined) return;
+    actions.addWaypoint(target.id, local, wiring.insertionIndex(target.id, target.point));
   }
   function pointerLeave() {
     pointer = undefined;
@@ -417,10 +628,17 @@ export function createViewport(
       actions.hover(undefined, 0, 0);
       actions.hoverWire(undefined, 0, 0);
     }
+    if (drawing()) refreshDraft();
     if (ghost !== undefined) invalidate();
   }
   function cancelPointer() {
     clickStart = undefined;
+    if (handleDrag !== undefined) {
+      handleDrag = undefined;
+      orbit.enabled = true;
+      wiring.clearWaypointPreview();
+      invalidate();
+    }
     if (!dragging) return;
     if (handles.object !== undefined && startPose !== undefined)
       applyPose(handles.object, startPose);
@@ -431,6 +649,7 @@ export function createViewport(
   canvas.addEventListener('pointermove', pointerMove);
   canvas.addEventListener('pointerleave', pointerLeave);
   canvas.addEventListener('pointercancel', cancelPointer);
+  canvas.addEventListener('dblclick', doubleClick);
   orient(180);
 
   return {
@@ -452,6 +671,7 @@ export function createViewport(
       canvas.removeEventListener('pointermove', pointerMove);
       canvas.removeEventListener('pointerleave', pointerLeave);
       canvas.removeEventListener('pointercancel', cancelPointer);
+      canvas.removeEventListener('dblclick', doubleClick);
       handles.dispose();
       orbit.dispose();
       floor.dispose();

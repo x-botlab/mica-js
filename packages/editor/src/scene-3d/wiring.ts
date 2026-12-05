@@ -1,15 +1,15 @@
 import {
   Box3,
-  CatmullRomCurve3,
   CircleGeometry,
-  CubicBezierCurve3,
   CurvePath,
   DoubleSide,
   Group,
+  Line3,
   LineCurve3,
   Mesh,
   MeshBasicMaterial,
   MeshPhysicalMaterial,
+  QuadraticBezierCurve3,
   Raycaster,
   SphereGeometry,
   TubeGeometry,
@@ -26,7 +26,9 @@ const HIT_RADIUS_MM = 6;
 const WIRE_RADIUS_MM = 0.45;
 const WIRE_PICK_RADIUS_MM = 1.8;
 const WIRE_CLEARANCE_MM = 2.5;
-const ROUTE_SAMPLES = 48;
+export const WIRE_STUB_MM = 2.5;
+const ROUTE_HEIGHT_MM = 6;
+const BEND_RADIUS_MM = 2.2;
 const FAN_STEP_MM = 1.4;
 const PAD_COLOR = '#c8a34a';
 const HOVER_COLOR = '#f0e2b6';
@@ -54,7 +56,7 @@ interface Wire {
   key: string;
 }
 
-interface Anchor {
+export interface Anchor {
   readonly position: Vector3;
   readonly normal: Vector3;
 }
@@ -67,6 +69,7 @@ export class WiringLayer {
   readonly #pickables: Object3D[] = [];
   readonly #padGeometry = new CircleGeometry(PAD_RADIUS_MM, 24);
   readonly #hitGeometry = new SphereGeometry(HIT_RADIUS_MM, 8, 6);
+  readonly #handleGeometry = new SphereGeometry(1.6, 12, 8);
   readonly #quiet = new MeshBasicMaterial({
     transparent: true,
     opacity: 0,
@@ -81,6 +84,10 @@ export class WiringLayer {
   #selectedWire: string | undefined;
   #sceneSignature: number | undefined;
   #obstacles: readonly { readonly instance: string; readonly box: Box3 }[] = [];
+  readonly #handles: Mesh[] = [];
+  #draft: Mesh | undefined;
+  #preview:
+    { readonly wireId: string; readonly index: number; readonly point: Vector3 } | undefined;
 
   constructor(private readonly invalidate: () => void) {}
 
@@ -92,6 +99,7 @@ export class WiringLayer {
     this.#reset();
     this.#buildPads(scene);
     this.#buildWires(connections);
+    this.#syncHandles();
     this.invalidate();
   }
 
@@ -121,7 +129,206 @@ export class WiringLayer {
   setSelectedWire(id: string | undefined): void {
     this.#selectedWire = id;
     for (const wire of this.#wires.values()) paintWire(wire, wire.connection.id === id);
+    this.#syncHandles();
     this.invalidate();
+  }
+
+  /** Moves one waypoint handle without committing it to the document. */
+  setWaypointPreview(wireId: string, index: number, point: Vector3): void {
+    this.#preview = { wireId, index, point: point.clone() };
+    const handle = this.#handles[index];
+    if (handle !== undefined) handle.position.copy(point);
+    const wire = this.#wires.get(wireId);
+    if (wire !== undefined) wire.key = '';
+    this.invalidate();
+  }
+
+  clearWaypointPreview(): void {
+    if (this.#preview === undefined) return;
+    const wire = this.#wires.get(this.#preview.wireId);
+    if (wire !== undefined) wire.key = '';
+    this.#preview = undefined;
+    this.#syncHandles();
+    this.invalidate();
+  }
+
+  pickHandle(
+    ray: Raycaster,
+  ): { readonly wireId: string; readonly index: number; readonly point: Vector3 } | undefined {
+    const hit = ray.intersectObjects(this.#handles, false)[0];
+    const handle = hit?.object.userData['wiringHandle'] as
+      { readonly wireId: string; readonly index: number } | undefined;
+    if (hit === undefined || handle === undefined) return undefined;
+    return { ...handle, point: hit.object.position.clone() };
+  }
+
+  /** World position and outward normal of a contact, used while drawing a wire. */
+  contactAnchor(endpoint: Scene3DContactEndpoint): Anchor | undefined {
+    const frame = this.#scene?.contact(endpoint.instance, endpoint.contact);
+    if (frame === undefined) return undefined;
+    return {
+      position: new Vector3().setFromMatrixPosition(frame.matrixWorld),
+      normal: new Vector3().setFromMatrixColumn(frame.matrixWorld, 2).normalize(),
+    };
+  }
+
+  /** Instance that owns the `from` side, and therefore the waypoint frame. */
+  fromInstance(id: string): string | undefined {
+    return this.#connections.find((connection) => connection.id === id)?.from.instance;
+  }
+
+  /** Wire segment nearest to a world point, used to insert a corner where the user clicked. */
+  insertionIndex(id: string, point: Vector3): number {
+    const connection = this.#connections.find((candidate) => candidate.id === id);
+    const owner =
+      connection === undefined ? undefined : this.#scene?.instance(connection.from.instance);
+    if (connection === undefined || owner === undefined) return 0;
+    const points = this.#routePoints(connection, owner);
+    let best = { index: 0, distance: Number.POSITIVE_INFINITY };
+    for (let index = 0; index < points.length - 1; index += 1) {
+      const a = points[index];
+      const b = points[index + 1];
+      if (a === undefined || b === undefined) continue;
+      const distance = new Line3(a, b)
+        .closestPointToPoint(point, true, new Vector3())
+        .distanceTo(point);
+      if (distance < best.distance) best = { index, distance };
+    }
+    return best.index;
+  }
+
+  /** Renders the provisional route while the user is still placing corners. */
+  setDraft(input: readonly Vector3[] | Curve<Vector3> | undefined): void {
+    const points = Array.isArray(input) ? input : undefined;
+    if (input === undefined || (points !== undefined && points.length < 2)) {
+      if (this.#draft === undefined) return;
+      this.#draft.geometry.dispose();
+      this.#draft.removeFromParent();
+      this.#draft = undefined;
+      this.invalidate();
+      return;
+    }
+    const curve =
+      points === undefined ? (input as Curve<Vector3>) : filletPath(points, BEND_RADIUS_MM);
+    const segments = points === undefined ? 64 : Math.max(16, points.length * 12);
+    const geometry = new TubeGeometry(curve, segments, WIRE_RADIUS_MM, 8, false);
+    if (this.#draft === undefined) {
+      this.#draft = new Mesh(
+        geometry,
+        new MeshPhysicalMaterial({
+          roughness: 0.38,
+          metalness: 0.04,
+          clearcoat: 0.45,
+          clearcoatRoughness: 0.4,
+          transparent: true,
+          opacity: 0.78,
+        }),
+      );
+      this.#draft.renderOrder = 2;
+      this.root.add(this.#draft);
+    } else {
+      this.#draft.geometry.dispose();
+      this.#draft.geometry = geometry;
+    }
+    this.invalidate();
+  }
+
+  /** Route the editor would create between two contacts without manual corners. */
+  autoRoute(from: Scene3DContactEndpoint, to: Scene3DContactEndpoint): Curve<Vector3> | undefined {
+    const start = this.contactAnchor(from);
+    const end = this.contactAnchor(to);
+    if (start === undefined || end === undefined) return undefined;
+    return buildWirePath(
+      start,
+      end,
+      `${from.instance}/${from.contact}-${to.instance}/${to.contact}`,
+      start.position.distanceTo(end.position),
+      this.#obstacles,
+      from.instance,
+      to.instance,
+    );
+  }
+
+  /** Axis of the segment entering a waypoint, used to constrain handle drags. */
+  waypointAxis(id: string, index: number): Vector3 | undefined {
+    const connection = this.#connections.find((candidate) => candidate.id === id);
+    const owner =
+      connection === undefined ? undefined : this.#scene?.instance(connection.from.instance);
+    const from = connection === undefined ? undefined : this.contactAnchor(connection.from);
+    const to = connection === undefined ? undefined : this.contactAnchor(connection.to);
+    if (connection === undefined || owner === undefined || from === undefined || to === undefined)
+      return undefined;
+    const points = [
+      from.position.clone().addScaledVector(from.normal, WIRE_STUB_MM),
+      ...(connection.waypoints ?? []).map((waypoint) =>
+        new Vector3(...waypoint.positionMm).applyMatrix4(owner.matrixWorld),
+      ),
+      to.position.clone().addScaledVector(to.normal, WIRE_STUB_MM),
+    ];
+    const before = points[index];
+    const point = points[index + 1];
+    if (before === undefined || point === undefined) return undefined;
+    const delta = new Vector3().subVectors(point, before);
+    const x = Math.abs(delta.x);
+    const y = Math.abs(delta.y);
+    const z = Math.abs(delta.z);
+    if (x >= y && x >= z) return new Vector3(Math.sign(delta.x) || 1, 0, 0);
+    if (y >= z) return new Vector3(0, Math.sign(delta.y) || 1, 0);
+    return new Vector3(0, 0, Math.sign(delta.z) || 1);
+  }
+
+  #routePoints(connection: Scene3DConnection, owner: Object3D): Vector3[] {
+    const points: Vector3[] = [];
+    const from = this.contactAnchor(connection.from);
+    const to = this.contactAnchor(connection.to);
+    if (from !== undefined) points.push(from.position);
+    for (const waypoint of connection.waypoints ?? [])
+      points.push(new Vector3(...waypoint.positionMm).applyMatrix4(owner.matrixWorld));
+    if (to !== undefined) points.push(to.position);
+    return points;
+  }
+
+  /** Converts a world point into the instance root frame used by waypoints. */
+  toLocal(instanceId: string, point: Vector3): readonly [number, number, number] | undefined {
+    const owner = this.#scene?.instance(instanceId);
+    if (owner === undefined) return undefined;
+    const local = point.clone().applyMatrix4(owner.matrixWorld.clone().invert());
+    return [local.x, local.y, local.z];
+  }
+
+  #syncHandles(): void {
+    this.#clearHandles();
+    const scene = this.#scene;
+    const id = this.#selectedWire;
+    if (scene === undefined || id === undefined) return;
+    const connection = this.#connections.find((candidate) => candidate.id === id);
+    if (connection === undefined) return;
+    const owner = scene.instance(connection.from.instance);
+    if (owner === undefined) return;
+    for (const [index, waypoint] of (connection.waypoints ?? []).entries()) {
+      const handle = new Mesh(
+        this.#handleGeometry,
+        new MeshBasicMaterial({
+          color: HIGHLIGHT_COLOR,
+          depthTest: false,
+          depthWrite: false,
+          toneMapped: false,
+        }),
+      );
+      handle.position.copy(new Vector3(...waypoint.positionMm).applyMatrix4(owner.matrixWorld));
+      handle.renderOrder = 3;
+      handle.userData['wiringHandle'] = { wireId: id, index };
+      this.root.add(handle);
+      this.#handles.push(handle);
+    }
+  }
+
+  #clearHandles(): void {
+    for (const handle of this.#handles) {
+      (handle.material as MeshBasicMaterial).dispose();
+      handle.removeFromParent();
+    }
+    this.#handles.length = 0;
   }
 
   /** Rebuilds wire geometry when endpoints move and refreshes pad placement. */
@@ -145,6 +352,7 @@ export class WiringLayer {
       this.#sceneSignature = signature;
       this.#obstacles = obstacleBoxes(scene);
       for (const wire of this.#wires.values()) wire.key = '';
+      this.#syncHandles();
     }
     for (const wire of this.#wires.values()) {
       const from = anchor(scene, wire.connection.from, wire.connection.id, slots);
@@ -154,7 +362,15 @@ export class WiringLayer {
         to !== undefined &&
         from.position.distanceToSquared(to.position) > 1e-6;
       if (!wire.mesh.visible || from === undefined || to === undefined) continue;
-      const key = `${round(from.position)}|${round(from.normal)}|${round(to.position)}|${round(to.normal)}`;
+      const owner = scene.instance(wire.connection.from.instance);
+      const waypoints = (wire.connection.waypoints ?? []).map((waypoint, index) => {
+        const point = new Vector3(...waypoint.positionMm);
+        if (owner !== undefined) point.applyMatrix4(owner.matrixWorld);
+        if (this.#preview?.wireId === wire.connection.id && this.#preview.index === index)
+          point.copy(this.#preview.point);
+        return point;
+      });
+      const key = `${round(from.position)}|${round(from.normal)}|${round(to.position)}|${round(to.normal)}|${waypoints.map(round).join(';')}`;
       if (key === wire.key) continue;
       wire.key = key;
       const distance = from.position.distanceTo(to.position);
@@ -166,11 +382,13 @@ export class WiringLayer {
         this.#obstacles,
         wire.connection.from.instance,
         wire.connection.to.instance,
+        waypoints,
       );
+      const length = route.getLength();
       wire.mesh.geometry.dispose();
       wire.mesh.geometry = new TubeGeometry(
         route,
-        Math.max(10, Math.ceil(distance / 1.6)),
+        Math.max(10, Math.ceil(length / 1.6)),
         WIRE_RADIUS_MM,
         8,
         false,
@@ -178,7 +396,7 @@ export class WiringLayer {
       wire.hit.geometry.dispose();
       wire.hit.geometry = new TubeGeometry(
         route,
-        Math.max(6, Math.ceil(distance / 3)),
+        Math.max(6, Math.ceil(length / 3)),
         WIRE_PICK_RADIUS_MM,
         6,
         false,
@@ -286,12 +504,20 @@ export class WiringLayer {
     this.#pads.clear();
     this.#wires.clear();
     this.#pickables.length = 0;
+    this.#clearHandles();
+    if (this.#draft !== undefined) {
+      this.#draft.geometry.dispose();
+      (this.#draft.material as MeshPhysicalMaterial).dispose();
+      this.#draft.removeFromParent();
+      this.#draft = undefined;
+    }
   }
 
   dispose(): void {
     this.#reset();
     this.#padGeometry.dispose();
     this.#hitGeometry.dispose();
+    this.#handleGeometry.dispose();
     this.#quiet.dispose();
     this.root.removeFromParent();
   }
@@ -328,11 +554,6 @@ function paintWire(wire: Wire, highlight: boolean): void {
   material.emissive.set(highlight ? '#2b6f86' : '#000000');
 }
 
-interface RoutePoint {
-  readonly t: number;
-  readonly point: Vector3;
-}
-
 export function buildWirePath(
   from: Anchor,
   to: Anchor,
@@ -341,108 +562,113 @@ export function buildWirePath(
   obstacles: readonly { readonly instance: string; readonly box: Box3 }[],
   fromInstance: string,
   toInstance: string,
+  waypoints: readonly Vector3[] = [],
 ): Curve<Vector3> {
-  const forward = new Vector3().subVectors(to.position, from.position);
-  if (forward.lengthSq() < 1e-6) forward.set(0, 0, 1);
-  forward.normalize();
-  const startTangent = blendTangent(from.normal, forward, 1);
-  const endTangent = blendTangent(to.normal, forward, -1);
-  const sag = Math.min(12, distance * 0.16);
-  const side = new Vector3().crossVectors(forward, new Vector3(0, 1, 0));
-  if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
-  side
-    .normalize()
-    .multiplyScalar((hash(connectionId) % 2 === 0 ? 1 : -1) * Math.min(4, distance * 0.06));
-
-  const points: RoutePoint[] = [{ t: 0, point: from.position.clone() }];
-  for (const t of [1 / 3, 2 / 3]) {
-    const sagPoint = from.position.clone().lerp(to.position, t);
-    const lift = Math.sin(Math.PI * t);
-    sagPoint.y -= sag * lift;
-    sagPoint.addScaledVector(side, lift);
-    points.push({ t, point: sagPoint });
+  const start = from.position.clone().addScaledVector(from.normal, WIRE_STUB_MM);
+  const end = to.position.clone().addScaledVector(to.normal, WIRE_STUB_MM);
+  const radius = Math.min(BEND_RADIUS_MM, Math.max(0.8, distance * 0.03));
+  const corners: Vector3[] = [from.position, start];
+  if (waypoints.length > 0) {
+    let cursor = start;
+    for (const waypoint of waypoints) {
+      const legs = orthogonalLegs(cursor, waypoint);
+      corners.push(...legs);
+      cursor = waypoint;
+    }
+    corners.push(...orthogonalLegs(cursor, end), to.position.clone());
+    return filletPath(corners, radius);
   }
-  points.push({ t: 1, point: to.position.clone() });
-
   const boxes = obstacles
     .filter(({ instance }) => instance !== fromInstance && instance !== toInstance)
     .map(({ box }) => box);
-  const base = buildCurvePath(points, startTangent, endTangent);
-  if (boxes.length === 0) return base;
-  const samples = base.getPoints(ROUTE_SAMPLES);
-  const required = samples.map((sample) => {
-    let height: number | undefined;
-    for (const box of boxes) {
-      if (
-        sample.x < box.min.x ||
-        sample.x > box.max.x ||
-        sample.z < box.min.z ||
-        sample.z > box.max.z ||
-        sample.y < box.min.y - WIRE_CLEARANCE_MM ||
-        sample.y >= box.max.y + WIRE_CLEARANCE_MM
-      )
-        continue;
-      height = Math.max(height ?? Number.NEGATIVE_INFINITY, box.max.y + WIRE_CLEARANCE_MM);
-    }
-    return height;
-  });
-  if (required.every((height) => height === undefined)) return base;
-  const falloff = 12;
-  const lifted = samples.map((sample, index) => {
-    let height = sample.y;
-    for (let offset = -falloff; offset <= falloff; offset += 1) {
-      const need = required[index + offset];
-      if (need === undefined) continue;
-      const t = 1 - Math.abs(offset) / falloff;
-      const weight = t * t * (3 - 2 * t);
-      height = Math.max(height, sample.y + (need - sample.y) * weight);
-    }
-    return sample.clone().setY(height);
-  });
-  return new CatmullRomCurve3(chaikin(chaikin(chaikin(lifted))), false, 'centripetal');
+  const height = routeHeight(start, end, boxes, connectionId);
+  corners.push(
+    new Vector3(start.x, height, start.z),
+    horizontalElbow(start, end, height),
+    new Vector3(end.x, height, end.z),
+    end,
+    to.position.clone(),
+  );
+  return filletPath(corners, radius);
 }
 
-/** Mixes the contact normal with the route direction so the wire leaves and enters smoothly. */
-function blendTangent(normal: Vector3, forward: Vector3, sign: 1 | -1): Vector3 {
-  const tangent = normal
-    .clone()
-    .multiplyScalar(0.4 * sign)
-    .addScaledVector(forward, 0.6)
-    .normalize();
-  return tangent.dot(forward) < 0.15 ? forward.clone() : tangent;
-}
-
-function buildCurvePath(
-  points: readonly RoutePoint[],
-  startTangent: Vector3,
-  endTangent: Vector3,
-): CurvePath<Vector3> {
-  const path = new CurvePath<Vector3>();
-  for (let index = 0; index < points.length - 1; index += 1) {
-    const a = points[index];
-    const b = points[index + 1];
-    if (a === undefined || b === undefined) continue;
-    const length = a.point.distanceTo(b.point);
-    if (length < 1e-3) continue;
-    const start = index === 0 ? startTangent : waypointTangent(points, index);
-    const end = index + 1 === points.length - 1 ? endTangent : waypointTangent(points, index + 1);
-    path.add(
-      new CubicBezierCurve3(
-        a.point.clone(),
-        a.point.clone().addScaledVector(start, length / 3),
-        b.point.clone().addScaledVector(end, -length / 3),
-        b.point.clone(),
-      ),
-    );
+/** Axis-aligned legs reaching `to`, excluding the start point. */
+export function orthogonalLegs(from: Vector3, to: Vector3, first?: Vector3): Vector3[] {
+  const points: Vector3[] = [];
+  const cursor = from.clone();
+  if (first !== undefined) {
+    const length = Math.max(0, new Vector3().subVectors(to, cursor).dot(first));
+    if (length > 0.5) {
+      cursor.addScaledVector(first, length);
+      points.push(cursor.clone());
+    }
   }
-  return path;
+  const axes: ('x' | 'y' | 'z')[] = ['x', 'y', 'z'];
+  axes.sort((a, b) => Math.abs(to[b] - cursor[b]) - Math.abs(to[a] - cursor[a]));
+  for (const axis of axes) {
+    if (Math.abs(to[axis] - cursor[axis]) < 1e-6) continue;
+    cursor[axis] = to[axis];
+    points.push(cursor.clone());
+  }
+  return points;
 }
 
-function waypointTangent(points: readonly RoutePoint[], index: number): Vector3 {
-  const previous = points[index - 1];
-  const next = points[index + 1];
-  if (previous === undefined || next === undefined) return new Vector3(0, 0, 1);
-  return new Vector3().subVectors(next.point, previous.point).normalize();
+/** Rises above every obstacle under the horizontal span so right-angle legs stay clear. */
+function routeHeight(start: Vector3, end: Vector3, boxes: readonly Box3[], seed: string): number {
+  let height = Math.max(start.y, end.y) + ROUTE_HEIGHT_MM;
+  const minX = Math.min(start.x, end.x) - WIRE_CLEARANCE_MM;
+  const maxX = Math.max(start.x, end.x) + WIRE_CLEARANCE_MM;
+  const minZ = Math.min(start.z, end.z) - WIRE_CLEARANCE_MM;
+  const maxZ = Math.max(start.z, end.z) + WIRE_CLEARANCE_MM;
+  for (const box of boxes) {
+    if (box.max.x < minX || box.min.x > maxX || box.max.z < minZ || box.min.z > maxZ) continue;
+    if (box.min.y > height + WIRE_CLEARANCE_MM) continue;
+    height = Math.max(height, box.max.y + WIRE_CLEARANCE_MM);
+  }
+  return height + (hash(seed) % 4) * 0.8;
+}
+
+/** Picks the first Manhattan leg along the dominant horizontal axis. */
+function horizontalElbow(start: Vector3, end: Vector3, height: number): Vector3 {
+  return Math.abs(end.x - start.x) >= Math.abs(end.z - start.z)
+    ? new Vector3(end.x, height, start.z)
+    : new Vector3(start.x, height, end.z);
+}
+
+/** Rounds every corner with a quadratic arc, leaving the two ends in place. */
+export function filletPath(corners: readonly Vector3[], radius: number): Curve<Vector3> {
+  const points: Vector3[] = [];
+  for (const corner of corners) {
+    const last = points.at(-1);
+    if (last === undefined || last.distanceToSquared(corner) > 1e-6) points.push(corner.clone());
+  }
+  const first = points[0];
+  const last = points.at(-1);
+  if (first === undefined || last === undefined)
+    return new LineCurve3(new Vector3(), new Vector3());
+  const path = new CurvePath<Vector3>();
+  let cursor = first;
+  for (let index = 1; index < points.length - 1; index += 1) {
+    const corner = points[index];
+    const previous = points[index - 1];
+    const next = points[index + 1];
+    if (corner === undefined || previous === undefined || next === undefined) continue;
+    const inLength = previous.distanceTo(corner);
+    const outLength = corner.distanceTo(next);
+    const trim = Math.min(radius, inLength / 2, outLength / 2);
+    const inDirection = new Vector3().subVectors(corner, previous).normalize();
+    const outDirection = new Vector3().subVectors(next, corner).normalize();
+    if (inDirection.dot(outDirection) > 0.9995) continue;
+    const bendStart = corner.clone().addScaledVector(inDirection, -trim);
+    const bendEnd = corner.clone().addScaledVector(outDirection, trim);
+    if (cursor.distanceToSquared(bendStart) > 1e-6)
+      path.add(new LineCurve3(cursor.clone(), bendStart));
+    path.add(new QuadraticBezierCurve3(bendStart, corner.clone(), bendEnd));
+    cursor = bendEnd;
+  }
+  if (path.curves.length === 0) return new LineCurve3(first.clone(), last.clone());
+  if (cursor.distanceToSquared(last) > 1e-6) path.add(new LineCurve3(cursor.clone(), last.clone()));
+  return path;
 }
 
 function hash(value: string): number {
@@ -477,24 +703,6 @@ function obstacleBoxes(
     if (!box.isEmpty()) boxes.push({ instance, box: box.expandByScalar(WIRE_CLEARANCE_MM) });
   }
   return boxes;
-}
-
-/** Rounds the polyline corners without moving its two ends. */
-function chaikin(points: readonly Vector3[]): Vector3[] {
-  if (points.length < 4) return [...points];
-  const first = points[0];
-  const last = points.at(-1);
-  if (first === undefined || last === undefined) return [...points];
-  const result: Vector3[] = [first.clone()];
-  for (let index = 0; index < points.length - 1; index += 1) {
-    const a = points[index];
-    const b = points[index + 1];
-    if (a === undefined || b === undefined) continue;
-    result.push(a.clone().multiplyScalar(0.75).addScaledVector(b, 0.25));
-    result.push(a.clone().multiplyScalar(0.25).addScaledVector(b, 0.75));
-  }
-  result.push(last.clone());
-  return result;
 }
 
 /** Assigns each wire endpoint a slot so wires sharing a pad fan out instead of overlapping. */

@@ -88,6 +88,30 @@ describe('module scene document', () => {
     });
   });
 
+  it('reads manual wire waypoints and rejects invalid point shapes', () => {
+    const [first] = example.connections;
+    if (first === undefined) throw new Error('Expected a wire in the example.');
+    expect(documentOf(openScene3D(example)).connections[0]?.waypoints).toEqual(first.waypoints);
+    expect(
+      openScene3D({
+        ...example,
+        connections: [{ ...first, waypoints: [{ positionMm: [1, 2] }] }],
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'schema/invalid-value', pointer: '/connections/0/waypoints/0/positionMm' },
+      ],
+    });
+    const many = Array.from({ length: 33 }, () => ({ positionMm: [0, 0, 0] }));
+    expect(openScene3D({ ...example, connections: [{ ...first, waypoints: many }] })).toMatchObject(
+      {
+        ok: false,
+        diagnostics: [{ code: 'schema/invalid-value', pointer: '/connections/0/waypoints' }],
+      },
+    );
+  });
+
   it('reports invalid colors at their wire field', () => {
     expect(
       openScene3D({
@@ -167,6 +191,7 @@ describe('module scene document', () => {
     expect(
       copiedConnections.map(({ from, to, color }) => [from.contact, to.contact, color]),
     ).toEqual(template.connections.map(({ from, to, color }) => [from.contact, to.contact, color]));
+    expect(copiedConnections[0]?.waypoints).toEqual(template.connections[0]?.waypoints);
     expect(new Set(second.connections.map(({ id }) => id)).size).toBe(
       template.connections.length * 2,
     );

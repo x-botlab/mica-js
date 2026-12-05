@@ -1,25 +1,60 @@
-import { Box3, Vector3 } from 'three';
+import { Box3, Vector3, type Curve } from 'three';
 import { describe, expect, it } from 'vitest';
 import { buildWirePath } from './wiring';
 
 const from = { position: new Vector3(0, 0, 0), normal: new Vector3(0, 0, 1) };
 const to = { position: new Vector3(100, 0, 0), normal: new Vector3(0, 0, 1) };
+const obstacle = {
+  instance: 'block',
+  box: new Box3(new Vector3(40, -10, -20), new Vector3(60, 20, 20)),
+};
+
+function sample(curve: Curve<Vector3>, count: number): Vector3[] {
+  return Array.from({ length: count + 1 }, (_, index) => curve.getPointAt(index / count));
+}
 
 describe('wire routing', () => {
-  it('lifts the wire above an obstacle footprint instead of cutting through it', () => {
-    const box = new Box3(new Vector3(40, -10, -20), new Vector3(60, 20, 20));
-    const curve = buildWirePath(from, to, 'route-1', 100, [{ instance: 'block', box }], 'a', 'b');
-    for (const point of curve.getPoints(96)) {
+  it('lifts a right-angle route above obstacles and keeps both ends fixed', () => {
+    const curve = buildWirePath(from, to, 'route-1', 100, [obstacle], 'a', 'b');
+    for (const point of sample(curve, 400)) {
       if (point.x <= 40 || point.x >= 60 || point.z <= -20 || point.z >= 20) continue;
       expect(point.y).toBeGreaterThanOrEqual(20);
     }
-    expect(curve.getPoint(0).distanceTo(from.position)).toBeLessThan(0.01);
-    expect(curve.getPoint(1).distanceTo(to.position)).toBeLessThan(0.01);
+    expect(curve.getPointAt(0).distanceTo(from.position)).toBeLessThan(0.01);
+    expect(curve.getPointAt(1).distanceTo(to.position)).toBeLessThan(0.01);
   });
 
-  it('leaves the wire untouched when the obstacle is not under its footprint', () => {
-    const box = new Box3(new Vector3(40, 100, -20), new Vector3(60, 140, 20));
-    const curve = buildWirePath(from, to, 'route-2', 100, [{ instance: 'block', box }], 'a', 'b');
-    expect(curve.getPoint(0.5).y).toBeLessThan(0);
+  it('runs horizontal legs along one height instead of sagging', () => {
+    const curve = buildWirePath(from, to, 'route-2', 100, [], 'a', 'b');
+    const middle = sample(curve, 400)
+      .filter((point) => point.x > 3 && point.x < 97)
+      .map((point) => point.y);
+    expect(middle.length).toBeGreaterThan(0);
+    for (const height of middle) expect(height).toBeCloseTo(middle[0] ?? 0, 2);
+    expect(middle[0]).toBeGreaterThan(0);
+  });
+
+  it('passes under a floating obstacle instead of climbing over it', () => {
+    const floating = {
+      instance: 'block',
+      box: new Box3(new Vector3(40, 100, -20), new Vector3(60, 140, 20)),
+    };
+    const curve = buildWirePath(from, to, 'route-3', 100, [floating], 'a', 'b');
+    expect(curve.getPointAt(0.5).y).toBeLessThan(100);
+  });
+
+  it('keeps every manual waypoint and skips automatic avoidance', () => {
+    const waypoints = [new Vector3(20, 30, 10), new Vector3(60, 30, 10)];
+    const tall = {
+      instance: 'block',
+      box: new Box3(new Vector3(40, -10, -20), new Vector3(60, 60, 20)),
+    };
+    const curve = buildWirePath(from, to, 'route-4', 100, [tall], 'a', 'b', waypoints);
+    const points = sample(curve, 600);
+    for (const waypoint of waypoints)
+      expect(Math.min(...points.map((point) => point.distanceTo(waypoint)))).toBeLessThan(2.5);
+    expect(Math.max(...points.map((point) => point.y))).toBeLessThan(40);
+    expect(curve.getPointAt(0).distanceTo(from.position)).toBeLessThan(0.01);
+    expect(curve.getPointAt(1).distanceTo(to.position)).toBeLessThan(0.01);
   });
 });
