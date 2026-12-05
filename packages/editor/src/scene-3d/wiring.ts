@@ -1,7 +1,9 @@
 import {
   Box3,
   CircleGeometry,
+  ConeGeometry,
   CurvePath,
+  CylinderGeometry,
   DoubleSide,
   Group,
   Line3,
@@ -31,6 +33,14 @@ const ROUTE_HEIGHT_MM = 6;
 const BEND_RADIUS_MM = 2.2;
 /** Jogs narrower than this are folded into the neighbouring segment instead of forming a plane. */
 const MIN_PLANE_MM = 4;
+const ARROW_GAP_MM = 2.5;
+const ARROW_SHAFT_MM = 5;
+const ARROW_HEAD_MM = 2.2;
+const AXIS_COLORS: Record<RouteAxis, string> = {
+  x: '#ff6b6b',
+  y: '#7ee787',
+  z: '#79c0ff',
+};
 const FAN_STEP_MM = 1.4;
 const PAD_COLOR = '#c8a34a';
 const HOVER_COLOR = '#f0e2b6';
@@ -72,6 +82,10 @@ export class WiringLayer {
   readonly #padGeometry = new CircleGeometry(PAD_RADIUS_MM, 24);
   readonly #hitGeometry = new SphereGeometry(HIT_RADIUS_MM, 8, 6);
   readonly #handleGeometry = new SphereGeometry(1.6, 12, 8);
+  readonly #arrowShaft = new CylinderGeometry(0.45, 0.45, ARROW_SHAFT_MM, 8);
+  readonly #arrowHead = new ConeGeometry(1.5, ARROW_HEAD_MM, 10);
+  readonly #arrowHit = new SphereGeometry(2.4, 8, 6);
+  readonly #arrowMaterials = new Map<string, MeshBasicMaterial>();
   readonly #quiet = new MeshBasicMaterial({
     transparent: true,
     opacity: 0,
@@ -87,6 +101,7 @@ export class WiringLayer {
   #sceneSignature: number | undefined;
   #obstacles: readonly { readonly instance: string; readonly box: Box3 }[] = [];
   readonly #handles: Mesh[] = [];
+  readonly #segmentHandles: Group[] = [];
   readonly #routePreviews = new Map<string, readonly Vector3[]>();
   #draft: Mesh | undefined;
   #preview:
@@ -163,6 +178,25 @@ export class WiringLayer {
       { readonly wireId: string; readonly index: number } | undefined;
     if (hit === undefined || handle === undefined) return undefined;
     return { ...handle, point: hit.object.position.clone() };
+  }
+
+  pickSegmentHandle(ray: Raycaster):
+    | {
+        readonly wireId: string;
+        readonly index: number;
+        readonly axis: Vector3;
+        readonly point: Vector3;
+      }
+    | undefined {
+    const hit = ray.intersectObjects(this.#segmentHandles, true)[0];
+    if (hit === undefined) return undefined;
+    let object: Object3D | null = hit.object;
+    while (object !== null && object.userData['wiringSegment'] === undefined)
+      object = object.parent;
+    const data = object?.userData['wiringSegment'] as
+      { readonly wireId: string; readonly index: number; readonly axis: Vector3 } | undefined;
+    if (data === undefined) return undefined;
+    return { ...data, axis: data.axis.clone(), point: hit.point.clone() };
   }
 
   /** World position and outward normal of a contact, used while drawing a wire. */
@@ -285,6 +319,7 @@ export class WiringLayer {
       );
     const wire = this.#wires.get(id);
     if (wire !== undefined) wire.key = '';
+    this.#syncHandles();
     this.invalidate();
   }
 
@@ -344,22 +379,90 @@ export class WiringLayer {
     if (connection === undefined) return;
     const owner = scene.instance(connection.from.instance);
     if (owner === undefined) return;
-    for (const [index, waypoint] of (connection.waypoints ?? []).entries()) {
-      const handle = new Mesh(
-        this.#handleGeometry,
-        new MeshBasicMaterial({
-          color: HIGHLIGHT_COLOR,
-          depthTest: false,
-          depthWrite: false,
-          toneMapped: false,
-        }),
-      );
-      handle.position.copy(new Vector3(...waypoint.positionMm).applyMatrix4(owner.matrixWorld));
-      handle.renderOrder = 3;
-      handle.userData['wiringHandle'] = { wireId: id, index };
-      this.root.add(handle);
-      this.#handles.push(handle);
+    const preview = this.#routePreviews.get(id);
+    if (preview === undefined) {
+      for (const [index, waypoint] of (connection.waypoints ?? []).entries()) {
+        const handle = new Mesh(
+          this.#handleGeometry,
+          new MeshBasicMaterial({
+            color: HIGHLIGHT_COLOR,
+            depthTest: false,
+            depthWrite: false,
+            toneMapped: false,
+          }),
+        );
+        handle.position.copy(new Vector3(...waypoint.positionMm).applyMatrix4(owner.matrixWorld));
+        handle.renderOrder = 3;
+        handle.userData['wiringHandle'] = { wireId: id, index };
+        this.root.add(handle);
+        this.#handles.push(handle);
+      }
     }
+    const corners = preview ?? this.routeCorners(id);
+    if (corners === undefined) return;
+    if (preview !== undefined) {
+      for (let index = 2; index < corners.length - 2; index += 1) {
+        const point = corners[index];
+        if (point === undefined) continue;
+        const handle = new Mesh(
+          this.#handleGeometry,
+          new MeshBasicMaterial({
+            color: HIGHLIGHT_COLOR,
+            depthTest: false,
+            depthWrite: false,
+            toneMapped: false,
+          }),
+        );
+        handle.position.copy(point);
+        handle.renderOrder = 3;
+        handle.userData['wiringHandle'] = { wireId: id, index: index - 2 };
+        this.root.add(handle);
+        this.#handles.push(handle);
+      }
+    }
+    for (let index = 1; index < corners.length - 2; index += 1) {
+      const a = corners[index];
+      const b = corners[index + 1];
+      if (a === undefined || b === undefined) continue;
+      const direction = segmentAxis(a, b);
+      if (direction === undefined) continue;
+      const midpoint = a.clone().add(b).multiplyScalar(0.5);
+      for (const axisName of ROUTE_AXES) {
+        if (axisName === direction) continue;
+        const axis = axisVector(axisName);
+        if (axis === undefined) continue;
+        const arrow = this.#buildArrow(axis, AXIS_COLORS[axisName]);
+        arrow.position.copy(midpoint);
+        arrow.userData['wiringSegment'] = { wireId: id, index, axis: axis.clone() };
+        this.root.add(arrow);
+        this.#segmentHandles.push(arrow);
+      }
+    }
+  }
+
+  #buildArrow(axis: Vector3, color: string): Group {
+    const group = new Group();
+    let material = this.#arrowMaterials.get(color);
+    if (material === undefined) {
+      material = new MeshBasicMaterial({
+        color,
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false,
+      });
+      this.#arrowMaterials.set(color, material);
+    }
+    const shaft = new Mesh(this.#arrowShaft, material);
+    shaft.position.y = ARROW_GAP_MM + ARROW_SHAFT_MM / 2;
+    shaft.renderOrder = 3;
+    const head = new Mesh(this.#arrowHead, material);
+    head.position.y = ARROW_GAP_MM + ARROW_SHAFT_MM + ARROW_HEAD_MM / 2;
+    head.renderOrder = 3;
+    const hit = new Mesh(this.#arrowHit, this.#quiet);
+    hit.position.y = ARROW_GAP_MM + (ARROW_SHAFT_MM + ARROW_HEAD_MM) / 2;
+    group.add(shaft, head, hit);
+    group.quaternion.setFromUnitVectors(new Vector3(0, 1, 0), axis);
+    return group;
   }
 
   #clearHandles(): void {
@@ -368,6 +471,8 @@ export class WiringLayer {
       handle.removeFromParent();
     }
     this.#handles.length = 0;
+    for (const handle of this.#segmentHandles) handle.removeFromParent();
+    this.#segmentHandles.length = 0;
   }
 
   /** Rebuilds wire geometry when endpoints move and refreshes pad placement. */
@@ -562,6 +667,11 @@ export class WiringLayer {
     this.#padGeometry.dispose();
     this.#hitGeometry.dispose();
     this.#handleGeometry.dispose();
+    this.#arrowShaft.dispose();
+    this.#arrowHead.dispose();
+    this.#arrowHit.dispose();
+    for (const material of this.#arrowMaterials.values()) material.dispose();
+    this.#arrowMaterials.clear();
     this.#quiet.dispose();
     this.root.removeFromParent();
   }
@@ -663,6 +773,11 @@ export function snapSmallOffsets(from: Vector3, to: Vector3): Vector3 {
 
 const ROUTE_AXES = ['x', 'y', 'z'] as const;
 export type RouteAxis = (typeof ROUTE_AXES)[number];
+
+function axisVector(axis: RouteAxis | undefined): Vector3 | undefined {
+  if (axis === undefined) return undefined;
+  return new Vector3(axis === 'x' ? 1 : 0, axis === 'y' ? 1 : 0, axis === 'z' ? 1 : 0);
+}
 
 /** Axis of a single-axis segment, or undefined when it is not axis aligned. */
 export function segmentAxis(a: Vector3, b: Vector3): RouteAxis | undefined {

@@ -1451,7 +1451,7 @@ function Workbench({
                     取消选择
                   </button>
                   <span className="mica-scene3d-hint">
-                    拖动线段改路径 · 拖动拐点调整 · 双击拐点删除 · 双击导线加拐点
+                    拖箭头移动线段 · 拖动拐点调整 · 双击拐点删除 · 双击导线加拐点
                   </span>
                 </>
               ) : (
