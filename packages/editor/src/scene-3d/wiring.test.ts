@@ -1,6 +1,6 @@
 import { Box3, Vector3, type Curve } from 'three';
 import { describe, expect, it } from 'vitest';
-import { buildWirePath } from './wiring';
+import { buildWirePath, shiftSegment } from './wiring';
 
 const from = { position: new Vector3(0, 0, 0), normal: new Vector3(0, 0, 1) };
 const to = { position: new Vector3(100, 0, 0), normal: new Vector3(0, 0, 1) };
@@ -75,5 +75,49 @@ describe('wire routing', () => {
       .filter((point) => point.x > 5 && point.x < 95)
       .map((point) => point.y);
     expect(Math.max(...middle) - Math.min(...middle)).toBeGreaterThan(5);
+  });
+});
+
+describe('segment dragging', () => {
+  const corners = [
+    new Vector3(0, 0, 0),
+    new Vector3(0, 0, 10),
+    new Vector3(10, 0, 10),
+    new Vector3(10, 0, 20),
+    new Vector3(0, 0, 20),
+  ];
+
+  it('moves a segment and absorbs the offset into parallel neighbours', () => {
+    const moved = shiftSegment(corners, 1, 'z', 5);
+    expect(moved?.map((point) => point.toArray())).toEqual([
+      [0, 0, 0],
+      [0, 0, 15],
+      [10, 0, 15],
+      [10, 0, 20],
+      [0, 0, 20],
+    ]);
+  });
+
+  it('propagates through perpendicular neighbours until a parallel segment absorbs', () => {
+    const shape = [
+      new Vector3(0, 0, 0),
+      new Vector3(10, 0, 0),
+      new Vector3(10, 5, 0),
+      new Vector3(10, 5, 10),
+      new Vector3(0, 5, 10),
+    ];
+    const moved = shiftSegment(shape, 2, 'x', 3);
+    expect(moved?.map((point) => point.toArray())).toEqual([
+      [0, 0, 0],
+      [13, 0, 0],
+      [13, 5, 0],
+      [13, 5, 10],
+      [0, 5, 10],
+    ]);
+  });
+
+  it('rejects a drag that would move a fixed pad', () => {
+    expect(shiftSegment(corners, 0, 'x', 5)).toBeUndefined();
+    expect(shiftSegment(corners, 1, 'x', 5)).toBeUndefined();
   });
 });

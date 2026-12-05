@@ -87,6 +87,7 @@ export class WiringLayer {
   #sceneSignature: number | undefined;
   #obstacles: readonly { readonly instance: string; readonly box: Box3 }[] = [];
   readonly #handles: Mesh[] = [];
+  readonly #routePreviews = new Map<string, readonly Vector3[]>();
   #draft: Mesh | undefined;
   #preview:
     { readonly wireId: string; readonly index: number; readonly point: Vector3 } | undefined;
@@ -251,6 +252,42 @@ export class WiringLayer {
     );
   }
 
+  /** Current unrounded corner polyline of a wire in world space. */
+  routeCorners(id: string): Vector3[] | undefined {
+    const connection = this.#connections.find((candidate) => candidate.id === id);
+    const from = connection === undefined ? undefined : this.contactAnchor(connection.from);
+    const to = connection === undefined ? undefined : this.contactAnchor(connection.to);
+    const owner =
+      connection === undefined ? undefined : this.#scene?.instance(connection.from.instance);
+    if (connection === undefined || from === undefined || to === undefined || owner === undefined)
+      return undefined;
+    const waypoints = (connection.waypoints ?? []).map((waypoint) =>
+      new Vector3(...waypoint.positionMm).applyMatrix4(owner.matrixWorld),
+    );
+    return wireCorners(
+      from,
+      to,
+      connection.id,
+      this.#obstacles,
+      connection.from.instance,
+      connection.to.instance,
+      waypoints,
+    );
+  }
+
+  /** Shows a provisional route for one wire without committing it. */
+  setRoutePreview(id: string, points: readonly Vector3[] | undefined): void {
+    if (points === undefined) this.#routePreviews.delete(id);
+    else
+      this.#routePreviews.set(
+        id,
+        points.map((point) => point.clone()),
+      );
+    const wire = this.#wires.get(id);
+    if (wire !== undefined) wire.key = '';
+    this.invalidate();
+  }
+
   /** Axis of the segment entering a waypoint, used to constrain handle drags. */
   waypointAxis(id: string, index: number): Vector3 | undefined {
     const connection = this.#connections.find((candidate) => candidate.id === id);
@@ -372,20 +409,24 @@ export class WiringLayer {
           point.copy(this.#preview.point);
         return point;
       });
-      const key = `${round(from.position)}|${round(from.normal)}|${round(to.position)}|${round(to.normal)}|${waypoints.map(round).join(';')}`;
+      const preview = this.#routePreviews.get(wire.connection.id);
+      const key = `${round(from.position)}|${round(from.normal)}|${round(to.position)}|${round(to.normal)}|${waypoints.map(round).join(';')}${preview === undefined ? '' : `|preview:${preview.map(round).join(';')}`}`;
       if (key === wire.key) continue;
       wire.key = key;
       const distance = from.position.distanceTo(to.position);
-      const route = buildWirePath(
-        from,
-        to,
-        wire.connection.id,
-        distance,
-        this.#obstacles,
-        wire.connection.from.instance,
-        wire.connection.to.instance,
-        waypoints,
-      );
+      const route =
+        preview === undefined
+          ? buildWirePath(
+              from,
+              to,
+              wire.connection.id,
+              distance,
+              this.#obstacles,
+              wire.connection.from.instance,
+              wire.connection.to.instance,
+              waypoints,
+            )
+          : filletPath(preview, Math.min(BEND_RADIUS_MM, Math.max(0.8, distance * 0.03)));
       const length = route.getLength();
       wire.mesh.geometry.dispose();
       wire.mesh.geometry = new TubeGeometry(
@@ -506,6 +547,7 @@ export class WiringLayer {
     this.#pads.clear();
     this.#wires.clear();
     this.#pickables.length = 0;
+    this.#routePreviews.clear();
     this.#clearHandles();
     if (this.#draft !== undefined) {
       this.#draft.geometry.dispose();
@@ -566,9 +608,25 @@ export function buildWirePath(
   toInstance: string,
   waypoints: readonly Vector3[] = [],
 ): Curve<Vector3> {
+  const radius = Math.min(BEND_RADIUS_MM, Math.max(0.8, distance * 0.03));
+  return filletPath(
+    wireCorners(from, to, connectionId, obstacles, fromInstance, toInstance, waypoints),
+    radius,
+  );
+}
+
+/** Unrounded orthogonal polyline from pad to pad, including both contact stubs. */
+export function wireCorners(
+  from: Anchor,
+  to: Anchor,
+  connectionId: string,
+  obstacles: readonly { readonly instance: string; readonly box: Box3 }[],
+  fromInstance: string,
+  toInstance: string,
+  waypoints: readonly Vector3[] = [],
+): Vector3[] {
   const start = from.position.clone().addScaledVector(from.normal, WIRE_STUB_MM);
   const end = to.position.clone().addScaledVector(to.normal, WIRE_STUB_MM);
-  const radius = Math.min(BEND_RADIUS_MM, Math.max(0.8, distance * 0.03));
   const corners: Vector3[] = [from.position, start];
   if (waypoints.length > 0) {
     let cursor = start;
@@ -578,7 +636,7 @@ export function buildWirePath(
       cursor = target;
     }
     corners.push(...orthogonalLegs(cursor, end), to.position.clone());
-    return filletPath(corners, radius);
+    return corners;
   }
   const boxes = obstacles
     .filter(({ instance }) => instance !== fromInstance && instance !== toInstance)
@@ -591,7 +649,7 @@ export function buildWirePath(
     end,
     to.position.clone(),
   );
-  return filletPath(corners, radius);
+  return corners;
 }
 
 /** Folds offset components below the minimum plane width into the previous segment. */
@@ -601,6 +659,55 @@ export function snapSmallOffsets(from: Vector3, to: Vector3): Vector3 {
   for (const axis of axes)
     if (Math.abs(snapped[axis] - from[axis]) < MIN_PLANE_MM) snapped[axis] = from[axis];
   return snapped;
+}
+
+const ROUTE_AXES = ['x', 'y', 'z'] as const;
+export type RouteAxis = (typeof ROUTE_AXES)[number];
+
+/** Axis of a single-axis segment, or undefined when it is not axis aligned. */
+export function segmentAxis(a: Vector3, b: Vector3): RouteAxis | undefined {
+  for (const axis of ROUTE_AXES) {
+    if (Math.abs(b[axis] - a[axis]) < 1e-6) continue;
+    const others = ROUTE_AXES.filter((name) => name !== axis);
+    return others.every((name) => Math.abs(b[name] - a[name]) < 1e-6) ? axis : undefined;
+  }
+  return undefined;
+}
+
+/** Moves one segment sideways, stretching its neighbours so the whole route stays orthogonal. */
+export function shiftSegment(
+  corners: readonly Vector3[],
+  index: number,
+  axis: RouteAxis,
+  delta: number,
+): Vector3[] | undefined {
+  const a = corners[index];
+  const b = corners[index + 1];
+  if (a === undefined || b === undefined || !Number.isFinite(delta)) return undefined;
+  if (index <= 0 || index >= corners.length - 2) return undefined;
+  const direction = segmentAxis(a, b);
+  if (direction === undefined || direction === axis) return undefined;
+  const points = corners.map((point) => point.clone());
+  points[index]![axis] += delta;
+  points[index + 1]![axis] += delta;
+  for (let segment = index - 1; segment >= 0; segment -= 1) {
+    if (segmentAxis(corners[segment]!, corners[segment + 1]!) === axis) break;
+    if (segment === 0) return undefined;
+    points[segment]![axis] += delta;
+  }
+  for (let segment = index + 1; segment < corners.length - 1; segment += 1) {
+    if (segmentAxis(corners[segment]!, corners[segment + 1]!) === axis) break;
+    if (segment === corners.length - 2) return undefined;
+    points[segment + 1]![axis] += delta;
+  }
+  const result: Vector3[] = [];
+  for (const point of points) {
+    const last = result.at(-1);
+    if (last === undefined || last.distanceToSquared(point) > 1e-6) result.push(point);
+  }
+  for (let segment = 0; segment < result.length - 1; segment += 1)
+    if (segmentAxis(result[segment]!, result[segment + 1]!) === undefined) return undefined;
+  return result;
 }
 
 /** Axis-aligned legs reaching `to`, excluding the start point. */

@@ -136,6 +136,7 @@ workbench.setTheme({
 | `scene3d.addWaypoint`                        | `{ id, positionMm, index? }`，坐标在 `from` 实例根坐标系     | —               |
 | `scene3d.moveWaypoint`                       | `{ id, index, positionMm }`                                  | —               |
 | `scene3d.removeWaypoint`                     | `{ id, index }`                                              | —               |
+| `scene3d.setWaypoints`                       | `{ id, waypoints }`，整组替换拐点                            | —               |
 | `scene3d.resetRoute`                         | `{ id }`，清除拐点回到自动布线                               | —               |
 | `scene3d.setCamera`                          | `{ camera: 'perspective' \| 'top' }`                         | —               |
 | `scene3d.fit`                                | —                                                            | —               |
@@ -161,8 +162,9 @@ workbench.setTheme({
 焊盘范围内扇出。自动布线按两端触点和障碍包围盒抬升水平段，手动路径以拐点为途经点并跳过自动避让。
 
 点击导线选中并显示拐点手柄：沿入线轴拖动调整，双击手柄删除，双击导线插入途经点，提示条可清除
-全部拐点回到自动布线，`Delete` 或提示条按钮删除整根导线。手动路径保持正交：相邻拐点之间补齐
-轴向肘点，小于最小平面宽度的偏移并入相邻段，避免细碎折返。`scene3d.connect` 校验触点存在、
+全部拐点回到自动布线，`Delete` 或提示条按钮删除整根导线。按住导线段拖动会平移该段，相邻拐点
+自动伸缩，整条路径保持正交；松手后新增的折点作为拐点写入文档。手动路径保持正交：相邻拐点之间
+补齐轴向肘点，小于最小平面宽度的偏移并入相邻段，避免细碎折返。`scene3d.connect` 校验触点存在、
 接插件归属且两端不同；单次提交即可撤销。导线端点保存实例、接插件与触点，拐点坐标相对 `from`
 实例根坐标系。触点或接插件失效时保留原端点记录，工作台通过 `onDiagnostic` 报告并禁止用该端点
 建立新连接。

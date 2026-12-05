@@ -109,6 +109,10 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
     readonly positionMm: Scene3DWaypointPoint;
   }>;
   'scene3d.removeWaypoint': IWorkbenchCommand<{ readonly id: string; readonly index: number }>;
+  'scene3d.setWaypoints': IWorkbenchCommand<{
+    readonly id: string;
+    readonly waypoints: readonly Scene3DWaypointPoint[];
+  }>;
   'scene3d.resetRoute': IWorkbenchCommand<{ readonly id: string }>;
   'scene3d.setCamera': IWorkbenchCommand<{ readonly camera: Scene3DCamera }>;
   'scene3d.fit': IWorkbenchCommand;
@@ -537,6 +541,16 @@ export async function createScene3DWorkbench(
         waypoints.splice(index, 1);
       });
     },
+    'scene3d.setWaypoints': (params) => {
+      const { id, waypoints } = params as {
+        readonly id: string;
+        readonly waypoints: readonly Scene3DWaypointPoint[];
+      };
+      return commitWaypoints(id, (list) => {
+        list.length = 0;
+        for (const point of waypoints) list.push(waypointAt(point));
+      });
+    },
     'scene3d.resetRoute': (params) => {
       const { id } = params as { readonly id: string };
       return commitWaypoints(id, (waypoints) => {
@@ -813,6 +827,7 @@ function Workbench({
     addWaypoint,
     moveWaypoint,
     removeWaypoint,
+    setWaypoints,
   });
   handlers.current = {
     select,
@@ -825,6 +840,7 @@ function Workbench({
     addWaypoint,
     moveWaypoint,
     removeWaypoint,
+    setWaypoints,
   };
   function transform(id: string, pose: Scene3DPose, commit: boolean) {
     if (!commit) {
@@ -861,6 +877,7 @@ function Workbench({
         moveWaypoint: (id, index, positionMm) =>
           handlers.current.moveWaypoint(id, index, positionMm),
         removeWaypoint: (id, index) => handlers.current.removeWaypoint(id, index),
+        setWaypoints: (id, waypoints) => handlers.current.setWaypoints(id, waypoints),
         hover: (endpoint, x, y) => handlers.current.hover(endpoint, x, y),
         hoverWire: (id, x, y) => handlers.current.hoverWire(id, x, y),
       });
@@ -1155,6 +1172,13 @@ function Workbench({
       .catch((cause: unknown) => report(cause));
   }
 
+  function setWaypoints(id: string, waypoints: readonly Scene3DWaypointPoint[]) {
+    setError(undefined);
+    void controls
+      .runCommand('scene3d.setWaypoints', { id, waypoints })
+      .catch((cause: unknown) => report(cause));
+  }
+
   function resetRoute(id: string) {
     setError(undefined);
     void controls.runCommand('scene3d.resetRoute', { id }).catch((cause: unknown) => report(cause));
@@ -1427,7 +1451,7 @@ function Workbench({
                     取消选择
                   </button>
                   <span className="mica-scene3d-hint">
-                    拖动拐点调整 · 双击拐点删除 · 双击导线加拐点
+                    拖动线段改路径 · 拖动拐点调整 · 双击拐点删除 · 双击导线加拐点
                   </span>
                 </>
               ) : (
