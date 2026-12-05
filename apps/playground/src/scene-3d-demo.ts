@@ -177,7 +177,7 @@ try {
           },
           {
             id: '88888888-8888-4888-8888-888888888888',
-            from: { instance: 'board', contact: 'ground-pad' },
+            from: { instance: 'board', connector: 'header', contact: 'ground-pad-2' },
             to: { instance: 'probe2', contact: 'ground-pad' },
             color: '#202020',
           },

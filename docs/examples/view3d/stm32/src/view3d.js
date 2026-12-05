@@ -13,6 +13,12 @@ export async function create(ctx) {
     positionMm: [0, 0, 0],
   });
   ctx.addContact({ id: 'signal-pad', connector: 'header', positionMm: [5, 0, 0] });
+  ctx.addContact({
+    id: 'ground-pad-2',
+    connector: 'header',
+    pinId: 'GND',
+    positionMm: [10, 0, 0],
+  });
   board.setEmissive(0, 'LED1');
   return {
     async initialize({ model, track }) {
