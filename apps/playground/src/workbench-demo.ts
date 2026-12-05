@@ -21,12 +21,22 @@ import type {
   ProgramTarget,
 } from '@mica-js/sdk/fused';
 import { ct117eFirmware } from '../workbench-assets.json';
+import { createWritableAssetHandle, type WritableAsset } from './asset-disk';
 import './workbench-demo.css';
 
+interface ICatalogStateSeed {
+  readonly property: string;
+  readonly byteLength: number;
+  readonly method: string;
+  readonly event: string;
+}
 interface ICatalogEntry extends DeviceReleaseCandidate {
   readonly files: Readonly<Record<string, PackageFile>>;
   readonly directory: string;
+  readonly displayName: string;
   readonly icon?: string;
+  /** 包清单声明的 binary 状态种子；`disk` 属性不属于种子，由资产提供者持久化。 */
+  readonly state?: readonly ICatalogStateSeed[];
 }
 
 function element<T extends HTMLElement>(selector: string, constructor: new () => T): T {
@@ -46,6 +56,8 @@ function parseCatalog(value: unknown): readonly ICatalogEntry[] {
       !record(item.files) ||
       typeof item.engineRange !== 'string' ||
       typeof item.directory !== 'string' ||
+      typeof item.displayName !== 'string' ||
+      item.displayName.trim() === '' ||
       !/^[a-z][a-z0-9-]*$/.test(item.directory)
     )
       throw new Error('Invalid catalog entry');
@@ -59,11 +71,38 @@ function parseCatalog(value: unknown): readonly ICatalogEntry[] {
       files[path] = { size: file.size, integrity: file.integrity };
     }
     const icon = item.icon;
+    const state = item.state;
     return {
       lock: { id, version, integrity },
       directory: item.directory,
       files,
       engineRange: item.engineRange,
+      displayName: item.displayName,
+      ...(Array.isArray(state)
+        ? {
+            state: state.map((seed: unknown) => {
+              if (
+                !record(seed) ||
+                typeof seed.property !== 'string' ||
+                !seed.property.trim() ||
+                typeof seed.method !== 'string' ||
+                !seed.method.trim() ||
+                typeof seed.event !== 'string' ||
+                !seed.event.trim() ||
+                typeof seed.byteLength !== 'number' ||
+                !Number.isInteger(seed.byteLength) ||
+                seed.byteLength <= 0
+              )
+                throw new Error('Invalid catalog state seed');
+              return {
+                property: seed.property,
+                method: seed.method,
+                event: seed.event,
+                byteLength: seed.byteLength,
+              };
+            }),
+          }
+        : {}),
       ...(typeof icon === 'string' &&
       /\.(?:png|svg)$/i.test(icon) &&
       packagePathProblem(icon) === undefined &&
@@ -105,10 +144,177 @@ function deviceIcon(item: ICatalogEntry): HTMLElement {
   return image;
 }
 
+interface IDeviceMenu {
+  /** 在指针位置或触发元素下方打开菜单；重复打开会先关闭上一次。 */
+  open(anchor: HTMLElement, event: MouseEvent | KeyboardEvent, item: ICatalogEntry): void;
+  dispose(): void;
+}
+
+/** 器件卡片右键菜单：只暴露列表刻意不显示的身份信息与次要操作。 */
+function deviceMenu(host: HTMLElement, place: (item: ICatalogEntry) => void): IDeviceMenu {
+  const root = document.createElement('div');
+  root.className = 'demo-device-menu';
+  root.setAttribute('role', 'menu');
+  root.setAttribute('aria-label', '器件操作');
+  root.hidden = true;
+  document.body.append(root);
+  const themeNames = [
+    '--mica-panel',
+    '--mica-text',
+    '--mica-muted',
+    '--mica-border',
+    '--mica-accent',
+    '--mica-accent-foreground',
+  ] as const;
+
+  let anchor: HTMLElement | undefined;
+  let detach: (() => void) | undefined;
+
+  const buttons = () => Array.from(root.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+
+  function close(restoreFocus: boolean): void {
+    if (root.hidden) return;
+    root.hidden = true;
+    detach?.();
+    detach = undefined;
+    const previous = anchor;
+    anchor = undefined;
+    if (restoreFocus) previous?.focus();
+  }
+
+  function action(label: string, run: (button: HTMLButtonElement) => void): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('role', 'menuitem');
+    button.textContent = label;
+    button.addEventListener('click', () => run(button));
+    return button;
+  }
+
+  function copy(button: HTMLButtonElement, text: string): void {
+    navigator.clipboard.writeText(text).then(
+      () => {
+        button.textContent = '已复制';
+        button.disabled = true;
+        const next = buttons().find((entry) => !entry.disabled);
+        if (next === undefined) close(true);
+        else next.focus();
+      },
+      () => {
+        button.textContent = '复制失败';
+        button.disabled = true;
+      },
+    );
+  }
+
+  function open(target: HTMLElement, event: MouseEvent | KeyboardEvent, item: ICatalogEntry): void {
+    close(false);
+    // 菜单在 body 上，主题变量不会自然继承，按工作台当前主题显式复制一份。
+    const theme = getComputedStyle(host);
+    for (const name of themeNames) {
+      const value = theme.getPropertyValue(name).trim();
+      if (value === '') root.style.removeProperty(name);
+      else root.style.setProperty(name, value);
+    }
+    const caption = document.createElement('p');
+    caption.className = 'demo-device-menu-caption';
+    // 菜单的语义子项只能是 menuitem，说明性文字从可访问树里去掉角色。
+    caption.setAttribute('role', 'presentation');
+    caption.textContent = `${item.lock.id} · v${item.lock.version}`;
+    root.replaceChildren(
+      caption,
+      action('放置', () => {
+        close(true);
+        place(item);
+      }),
+      action('复制器件 ID', (button) => copy(button, item.lock.id)),
+      action('复制版本号', (button) => copy(button, item.lock.version)),
+    );
+    root.hidden = false;
+
+    const bounds = target.getBoundingClientRect();
+    const point =
+      event instanceof MouseEvent
+        ? { x: event.clientX, y: event.clientY }
+        : { x: bounds.left, y: bounds.bottom };
+    root.style.left = '0px';
+    root.style.top = '0px';
+    const size = root.getBoundingClientRect();
+    root.style.left = `${Math.max(4, Math.min(point.x, globalThis.innerWidth - size.width - 4))}px`;
+    root.style.top = `${Math.max(4, Math.min(point.y, globalThis.innerHeight - size.height - 4))}px`;
+    anchor = target;
+
+    const key = (keyboard: KeyboardEvent) => {
+      if (keyboard.key === 'Escape' || keyboard.key === 'Tab') {
+        if (keyboard.key === 'Tab') keyboard.preventDefault();
+        close(true);
+        return;
+      }
+      if (keyboard.key === 'ArrowDown' || keyboard.key === 'ArrowUp') {
+        keyboard.preventDefault();
+        const items = buttons().filter((entry) => !entry.disabled);
+        const index = items.findIndex((entry) => entry === document.activeElement);
+        items[
+          (index + (keyboard.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+        ]?.focus();
+      }
+    };
+    const pointer = (event: PointerEvent) => {
+      if (!(event.target instanceof Node) || !root.contains(event.target)) close(false);
+    };
+    const dismiss = () => close(false);
+    globalThis.addEventListener('keydown', key, true);
+    globalThis.addEventListener('pointerdown', pointer, true);
+    globalThis.addEventListener('scroll', dismiss, true);
+    globalThis.addEventListener('resize', dismiss);
+    detach = () => {
+      globalThis.removeEventListener('keydown', key, true);
+      globalThis.removeEventListener('pointerdown', pointer, true);
+      globalThis.removeEventListener('scroll', dismiss, true);
+      globalThis.removeEventListener('resize', dismiss);
+    };
+    buttons()
+      .find((entry) => !entry.disabled)
+      ?.focus();
+  }
+
+  return {
+    open,
+    dispose() {
+      close(false);
+      root.remove();
+    },
+  };
+}
+
 const ct117eDemo = `${base}ct117e-m4.sch`;
 const changes = new Emitter<void>();
 const demoHex = new TextEncoder().encode(':0E0000007590FF75B0FFA2B29290929180F8B9\n:00000001FF\n');
-const assets = new Map<string, { name: string; kind: string; data: Uint8Array | string }>([
+
+interface DemoAsset extends WritableAsset {
+  kind: 'image' | 'binary' | 'program';
+}
+
+/** 可写资产的持久化键：仿真停止时编辑器通过资产句柄把磁盘内容写回这里。 */
+const assetStorageKey = (id: string): string => JSON.stringify(['mica-workbench-asset', id]);
+
+function storedAssetBytes(id: string): Uint8Array | undefined {
+  const stored = localStorage.getItem(assetStorageKey(id));
+  if (stored === null) return undefined;
+  const values: unknown = JSON.parse(stored);
+  if (
+    !Array.isArray(values) ||
+    !values.every(
+      (byte: unknown) =>
+        typeof byte === 'number' && Number.isInteger(byte) && byte >= 0 && byte <= 255,
+    )
+  )
+    throw new Error('Invalid asset bytes in browser storage');
+  return Uint8Array.from(values);
+}
+
+const eepromAssetId = '66666666-6666-4666-8666-666666666666';
+const assets = new Map<string, DemoAsset>([
   [
     'f985ad84-10b2-4478-8415-986e432081ef',
     { name: '按键控制.hex', kind: 'program', data: demoHex },
@@ -131,7 +337,11 @@ const assets = new Map<string, { name: string; kind: string; data: Uint8Array | 
       data: `${base}firmware/${ct117eFirmware.name}`,
     },
   ],
+  // `disk` 属性的绑定目标：空白 EEPROM 映像，仿真停止后由资产提供者写回。
+  [eepromAssetId, { name: 'U4_EEPROM.bin', kind: 'binary', data: new Uint8Array(256) }],
 ]);
+const storedEeprom = storedAssetBytes(eepromAssetId);
+if (storedEeprom !== undefined) assets.get(eepromAssetId)!.data = storedEeprom;
 const programProjects = new Map<
   string,
   { project: ProgramProject; loader: ProgramTarget['loader']; artifact: ProgramArtifact }
@@ -284,21 +494,18 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
     container,
     document: circuit,
     deviceStateProvider: {
-      bindings: catalog.flatMap(({ lock }) =>
-        lock.id === 'zerobit-lab:ct107d'
-          ? [
-              {
-                device: lock.id,
-                version: lock.version,
-                slot: 'u4-eeprom',
-                formatVersion: 1,
-                property: 'eepromImage',
-                method: 'getEeprom',
-                event: 'onDidEepromChange',
-                byteLength: 256,
-              },
-            ]
-          : [],
+      // 种子槽全部来自目录里的包清单声明，宿主不预设器件身份。
+      bindings: catalog.flatMap(({ lock, state }) =>
+        (state ?? []).map(({ property, method, event, byteLength }) => ({
+          device: lock.id,
+          version: lock.version,
+          slot: property,
+          formatVersion: 1,
+          property,
+          method,
+          event,
+          byteLength,
+        })),
       ),
       async read(key, signal) {
         signal.throwIfAborted();
@@ -342,6 +549,14 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
         const asset = assets.get(id);
         if (!asset) throw new Error(`Unavailable asset ${id}`);
         return typeof asset.data === 'string' ? fetchBytes(asset.data, signal) : asset.data.slice();
+      },
+      // `disk` 属性绑定项目资产后，编辑器通过这个句柄把运行期改动写回资产本身。
+      async getFileHandle(id) {
+        const asset = assets.get(id);
+        if (!asset) throw new Error(`Unavailable asset ${id}`);
+        return createWritableAssetHandle(asset, (bytes) => {
+          localStorage.setItem(assetStorageKey(id), JSON.stringify(Array.from(bytes)));
+        });
       },
       async upload({ kind, designator, property, name, bytes, replace }) {
         const extension = name.split('.').at(-1)?.toLowerCase() ?? 'bin';
@@ -429,33 +644,57 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
             search.type = 'search';
             search.placeholder = '搜索器件';
             search.setAttribute('aria-label', '搜索器件');
-            const list = document.createElement('div');
+            const list = document.createElement('ul');
+            list.className = 'demo-devices';
+            const menu = deviceMenu(target, (entry) =>
+              run(context.workbench.executeCommand('device.place', { device: entry.lock })),
+            );
             const render = () => {
               list.replaceChildren();
-              for (const item of catalog.filter((entry) =>
-                entry.lock.id.includes(search.value.toLowerCase()),
-              )) {
+              const query = search.value.toLowerCase();
+              for (const item of catalog) {
+                // 列表只显示器件名称，但仍允许用包身份里的片段检索。
+                if (
+                  !item.displayName.toLowerCase().includes(query) &&
+                  !item.lock.id.includes(query)
+                )
+                  continue;
                 const button = document.createElement('button');
-                const name =
-                  {
-                    'workbench:led': 'LED（付费）',
-                    'workbench:button': '轻触开关',
-                    'workbench:at89c52': 'AT89C52',
-                    'workbench:buzzer': '有源蜂鸣器',
-                    'zerobit-lab:ct117e-m4': 'CT117E-M4',
-                  }[item.lock.id] ?? item.lock.id;
+                button.type = 'button';
                 button.className = 'demo-device';
+                const name = document.createElement('span');
+                name.className = 'demo-device-name';
+                name.textContent = item.displayName;
+                name.title = item.displayName;
                 button.append(deviceIcon(item), name);
+                button.setAttribute('aria-label', `放置 ${item.displayName}`);
                 button.addEventListener('click', () =>
                   run(context.workbench.executeCommand('device.place', { device: item.lock })),
                 );
-                list.append(button);
+                button.addEventListener('contextmenu', (event) => {
+                  event.preventDefault();
+                  menu.open(button, event, item);
+                });
+                button.addEventListener('keydown', (event) => {
+                  if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey))
+                    return;
+                  event.preventDefault();
+                  menu.open(button, event, item);
+                });
+                const card = document.createElement('li');
+                card.append(button);
+                list.append(card);
               }
             };
             search.addEventListener('input', render);
             target.append(search, list);
             render();
-            return { dispose: () => target.replaceChildren() };
+            return {
+              dispose: () => {
+                menu.dispose();
+                target.replaceChildren();
+              },
+            };
           },
         },
       ],
