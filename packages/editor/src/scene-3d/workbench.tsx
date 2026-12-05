@@ -922,7 +922,7 @@ function Workbench({
               <>
                 <button
                   type="button"
-                  className="mica-scene3d-run"
+                  className="mica-scene3d-run is-primary"
                   onClick={() => action(running ? controls.stop : () => controls.start(false))}
                   disabled={busy || placing !== undefined}
                 >

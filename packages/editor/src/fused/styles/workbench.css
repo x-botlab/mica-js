@@ -283,10 +283,6 @@
   white-space: nowrap;
   transition: color 180ms ease;
 }
-.mica-wb-mode > button.is-primary {
-  background: var(--mica-accent);
-  color: var(--mica-accent-foreground);
-}
 .mica-wb-toolbar-divider {
   flex-shrink: 0;
   width: 1px;

@@ -18,8 +18,16 @@
   background: transparent;
   cursor: pointer;
 }
-.mica-wb-shell button:not(:disabled):hover {
+.mica-wb-shell button:not(:disabled):where(:not(.is-primary)):hover {
   background: var(--mica-active);
+}
+.mica-wb-shell button.is-primary {
+  background: var(--mica-accent);
+  color: var(--mica-accent-foreground);
+}
+.mica-wb-shell button.is-primary:not(:disabled):hover {
+  background: var(--mica-accent);
+  filter: brightness(1.08);
 }
 .mica-wb-shell button:disabled {
   opacity: 0.45;

@@ -101,12 +101,7 @@
   color: var(--mica-muted);
 }
 .mica-scene3d .mica-scene3d-run {
-  background: var(--mica-accent);
-  color: var(--mica-accent-foreground);
-}
-.mica-scene3d .mica-scene3d-run:not(:disabled):hover {
-  background: var(--mica-accent);
-  filter: brightness(1.12);
+  border-radius: 5px;
 }
 .mica-scene3d-error {
   left: 10px;
