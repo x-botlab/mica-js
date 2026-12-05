@@ -1,0 +1,41 @@
+{
+  "publisher": "demo",
+  "name": "stm32",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "STM32 view demo",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {
+    "GND": {}
+  },
+  "model": {
+    "entry": "model.js",
+    "methods": {
+      "getLedState": {
+        "params": {
+          "type": "null"
+        },
+        "returns": {
+          "type": "number"
+        }
+      },
+      "setLedState": {
+        "params": {
+          "type": "number"
+        },
+        "returns": {
+          "type": "null"
+        }
+      }
+    },
+    "events": {
+      "onDidLed": {
+        "type": "number"
+      }
+    }
+  }
+}

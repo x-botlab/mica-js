@@ -1,0 +1,30 @@
+{
+  "publisher": "demo",
+  "name": "ramp",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "Parametric ramp",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {
+    "GND": {}
+  },
+  "model": {
+    "entry": "model.js"
+  },
+  "properties": {
+    "lengthMm": {
+      "type": "number",
+      "default": 120,
+      "exclusiveMin": 0
+    },
+    "riseMm": {
+      "type": "number",
+      "default": 30,
+      "exclusiveMin": 0
+    }
+  }
+}
