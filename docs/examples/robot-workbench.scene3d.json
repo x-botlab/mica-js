@@ -1,0 +1,87 @@
+{
+  "version": 2,
+  "dependencies": {
+    "demo:chassis": {
+      "version": "1.0.0",
+      "integrity": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "demo:stm32": {
+      "version": "1.0.0",
+      "integrity": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "demo:ramp": {
+      "version": "1.0.0",
+      "integrity": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "demo:arm": {
+      "version": "1.0.0",
+      "integrity": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "demo:ultrasonic": {
+      "version": "1.0.0",
+      "integrity": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+    }
+  },
+  "instances": [
+    {
+      "id": "chassis-1",
+      "device": "demo:chassis",
+      "pose": { "positionMm": [0, 0, 0], "orientation": [0, 0, 0, 1] }
+    },
+    {
+      "id": "ramp-1",
+      "device": "demo:ramp",
+      "properties": { "lengthMm": 240, "riseMm": 32 },
+      "pose": { "positionMm": [0, 0, 300], "orientation": [0, 0.7071067812, 0, 0.7071067812] }
+    },
+    { "id": "arm-1", "device": "demo:arm" },
+    {
+      "id": "board-1",
+      "device": "demo:stm32",
+      "properties": { "firmware": { "mode": "package", "src": "assets/example.hex" } }
+    },
+    { "id": "ultrasonic-1", "device": "demo:ultrasonic" }
+  ],
+  "mounts": [
+    {
+      "child": "arm-1",
+      "parent": { "instance": "chassis-1" },
+      "localPose": { "positionMm": [0, 40, 0], "orientation": [0, 0, 0, 1] }
+    },
+    {
+      "child": "board-1",
+      "parent": { "instance": "arm-1" },
+      "localPose": { "positionMm": [20, 6, 0], "orientation": [0, 0, 0, 1] }
+    },
+    {
+      "child": "ultrasonic-1",
+      "parent": { "instance": "arm-1", "body": "wrist" },
+      "localPose": { "positionMm": [0, 20, 35], "orientation": [0, 0, 0, 1] }
+    }
+  ],
+  "connections": [
+    {
+      "id": "0b6d118c-b1d7-4bc7-9bfd-ec5f93c82745",
+      "from": { "instance": "board-1", "contact": "pa0-pad" },
+      "to": { "instance": "ultrasonic-1", "contact": "trig-pad" },
+      "color": "#F59E0B"
+    },
+    {
+      "id": "61490968-6689-4c40-a65e-9108b3468751",
+      "from": { "instance": "ultrasonic-1", "contact": "echo-pad" },
+      "to": { "instance": "board-1", "contact": "pa1-pad" }
+    },
+    {
+      "id": "72141482-f74c-4a60-b6c4-c9bcd33355d4",
+      "from": { "instance": "board-1", "contact": "gnd-pad" },
+      "to": { "instance": "ultrasonic-1", "contact": "gnd-pad" },
+      "color": "#202020"
+    },
+    {
+      "id": "4b9cd470-d7a3-4e66-918e-e8c1ea855905",
+      "from": { "instance": "board-1", "contact": "gnd-pad" },
+      "to": { "instance": "arm-1", "contact": "gnd-pad" },
+      "color": "#202020"
+    }
+  ]
+}

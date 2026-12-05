@@ -10,6 +10,7 @@ export default defineConfig({
         'schematic/index': 'src/schematic/index.ts',
         'canvas/index': 'src/canvas/index.ts',
         'fused/index': 'src/fused/index.ts',
+        'scene-3d/index': 'src/scene-3d/index.ts',
       },
       formats: ['es'],
       fileName: (_format, entryName) => `${entryName}.js`,

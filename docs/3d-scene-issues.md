@@ -1,5 +1,7 @@
 # 3D 场景模式 Issues 列表
 
+> 历史任务清单。现行 3D 工作台任务见 [#355](https://github.com/x-botlab/mica-js/issues/355)，文档格式见 [RFC 0030](./rfc/0030-scene-3d-document.md)。
+
 ## Epic
 
 **[#176 [Epic] 3D 场景模式支持](https://github.com/x-botlab/mica-js/issues/176)**
@@ -97,7 +99,6 @@
 - **Epic Issue**: https://github.com/x-botlab/mica-js/issues/176
 - **所有 3D 场景 Issues**: https://github.com/x-botlab/mica-js/issues?q=is%3Aissue+label%3Ascene3d
 - **方案总结**: [3d-scene-mode-summary.md](./3d-scene-mode-summary.md)
-- **实现文档**: [packages/scene-3d/README.md](../packages/scene-3d/README.md)
 
 ---
 

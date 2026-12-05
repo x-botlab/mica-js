@@ -1,0 +1,252 @@
+import { describe, expect, it } from 'vitest';
+import example from '../../../../docs/examples/robot-workbench.scene3d.json';
+import { openScene3D, openScene3DSession, prepareScene3DRun, SCENE_3D_VERSION } from './index';
+import type { Scene3DDocument, Scene3DOpenResult } from './index';
+
+const pose = { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] } as const;
+const empty: Scene3DDocument = {
+  version: SCENE_3D_VERSION,
+  dependencies: {},
+  instances: [],
+  mounts: [],
+  connections: [],
+};
+const bodies = new Map([['arm-1', new Set(['wrist'])]]);
+
+function documentOf(result: Scene3DOpenResult): Scene3DDocument {
+  if (!result.ok) throw new Error(JSON.stringify(result.diagnostics));
+  return result.document;
+}
+
+function sessionOf(input: unknown) {
+  const result = openScene3DSession(input);
+  if (!result.ok) throw new Error(JSON.stringify(result.diagnostics));
+  return result.session;
+}
+
+describe('module scene document', () => {
+  it('saves and reopens the workshop example, including the wrist and explicit wires', () => {
+    const session = sessionOf(JSON.stringify(example));
+    const saved = session.execute({ type: 'save' });
+    if (!saved.ok) throw new Error(JSON.stringify(saved.diagnostics));
+    const reopened = prepareScene3DRun(saved.text, bodies);
+    expect(reopened).toMatchObject({ ok: true, diagnostics: [] });
+    expect(documentOf(reopened)).toEqual(example);
+    expect(session.canUndo).toBe(false);
+  });
+
+  it('undoes and redoes recoloring without changing either contact', () => {
+    const session = sessionOf(example);
+    const [wire, ...otherWires] = session.document.connections;
+    if (wire === undefined) throw new Error('Expected a wire in the example.');
+    const recolored = { ...wire, color: '#2583eb' };
+    expect(
+      session.execute({
+        type: 'replace',
+        document: { ...session.document, connections: [recolored, ...otherWires] },
+      }).ok,
+    ).toBe(true);
+    session.execute({ type: 'undo' });
+    expect(session.document.connections[0]).toEqual(wire);
+    session.execute({ type: 'redo' });
+    const saved = session.execute({ type: 'save' });
+    if (!saved.ok) throw new Error(JSON.stringify(saved.diagnostics));
+    expect(documentOf(openScene3D(saved.text)).connections).toEqual([recolored, ...otherWires]);
+  });
+
+  it('reports invalid colors at their wire field', () => {
+    expect(
+      openScene3D({
+        ...example,
+        connections: example.connections
+          .slice(0, 2)
+          .map((wire) => ({ ...wire, color: '#FF000080' })),
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'schema/invalid-value', pointer: '/connections/0/color' },
+        { code: 'schema/invalid-value', pointer: '/connections/1/color' },
+      ],
+    });
+  });
+
+  it('rejects semantic wire IDs and UUIDs of other versions at the ID field', () => {
+    const wire = example.connections[0];
+    expect(
+      openScene3D({
+        ...example,
+        connections: [
+          { ...wire, id: 'wire-trigger' },
+          { ...wire, id: '0b6d118c-b1d7-7bc7-9bfd-ec5f93c82745' },
+        ],
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'schema/invalid-value', pointer: '/connections/0/id' },
+        { code: 'schema/invalid-value', pointer: '/connections/1/id' },
+      ],
+    });
+  });
+
+  it('inserts disconnected template copies and undoes or redoes each complete transaction', () => {
+    const session = sessionOf(empty);
+    const template = documentOf(openScene3D(example));
+    expect(session.execute({ type: 'insertTemplate', template }).ok).toBe(true);
+    const first = session.document;
+    expect(first.dependencies).toEqual(template.dependencies);
+    expect(session.execute({ type: 'insertTemplate', template }).ok).toBe(true);
+    const second = session.document;
+
+    const firstIds = first.instances.map(({ id }) => id);
+    const secondIds = second.instances.slice(first.instances.length).map(({ id }) => id);
+    expect(new Set([...firstIds, ...secondIds]).size).toBe(template.instances.length * 2);
+    expect(
+      secondIds.every((id) => !template.instances.some((instance) => instance.id === id)),
+    ).toBe(true);
+    const copiedMounts = second.mounts.slice(first.mounts.length);
+    expect(copiedMounts).toHaveLength(template.mounts.length);
+    expect(
+      copiedMounts.map(({ child, parent }) => [
+        secondIds.indexOf(child),
+        secondIds.indexOf(parent.instance),
+      ]),
+    ).toEqual([
+      [2, 0],
+      [3, 2],
+      [4, 2],
+    ]);
+    expect(copiedMounts.at(-1)?.parent.body).toBe('wrist');
+    const copiedConnections = second.connections.slice(first.connections.length);
+    expect(
+      copiedConnections.map(({ from, to }) => [
+        secondIds.indexOf(from.instance),
+        secondIds.indexOf(to.instance),
+      ]),
+    ).toEqual([
+      [3, 4],
+      [4, 3],
+      [3, 4],
+      [3, 2],
+    ]);
+    expect(
+      copiedConnections.map(({ from, to, color }) => [from.contact, to.contact, color]),
+    ).toEqual(template.connections.map(({ from, to, color }) => [from.contact, to.contact, color]));
+    expect(new Set(second.connections.map(({ id }) => id)).size).toBe(
+      template.connections.length * 2,
+    );
+
+    session.execute({ type: 'undo' });
+    expect(session.document).toBe(first);
+    session.execute({ type: 'undo' });
+    expect(session.document).toEqual(empty);
+    session.execute({ type: 'redo' });
+    session.execute({ type: 'redo' });
+    expect(session.document).toBe(second);
+  });
+
+  it('preserves damaged records for repair and rejects them at the run boundary', () => {
+    const good = documentOf(openScene3D(example));
+    const damaged = {
+      ...good,
+      mounts: [
+        ...good.mounts,
+        { child: 'board-1', parent: { instance: 'removed' }, localPose: pose },
+        { child: 'chassis-1', parent: { instance: 'arm-1' }, localPose: pose },
+      ],
+    };
+    const opened = openScene3D(damaged, new Map([['arm-1', new Set<string>()]]));
+    expect(documentOf(opened).mounts).toEqual(damaged.mounts);
+    expect(opened.diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'mount/unknown-body', pointer: '/mounts/2/parent/body' }),
+        expect.objectContaining({ code: 'mount/multiple-parents', pointer: '/mounts/3/child' }),
+        expect.objectContaining({
+          code: 'mount/unknown-instance',
+          pointer: '/mounts/3/parent/instance',
+        }),
+        expect.objectContaining({ code: 'mount/cycle', pointer: '/mounts/4/parent/instance' }),
+      ]),
+    );
+    expect(prepareScene3DRun(damaged, bodies).ok).toBe(false);
+    expect(prepareScene3DRun(good, new Map())).toMatchObject({
+      ok: false,
+      diagnostics: [{ code: 'mount/bodies-unregistered', pointer: '/mounts/2/parent/body' }],
+    });
+    expect(prepareScene3DRun(good, new Map([['arm-1', new Set<string>()]])).ok).toBe(false);
+
+    const session = sessionOf(damaged);
+    const saved = session.execute({ type: 'save' });
+    if (!saved.ok) throw new Error(JSON.stringify(saved.diagnostics));
+    expect(documentOf(openScene3D(saved.text)).mounts).toEqual(damaged.mounts);
+    expect(session.execute({ type: 'replace', document: good }).ok).toBe(true);
+    session.execute({ type: 'undo' });
+    expect(session.document.mounts).toEqual(damaged.mounts);
+    session.execute({ type: 'redo' });
+    expect(session.execute({ type: 'replace', document: damaged }).ok).toBe(false);
+    expect(session.document).toEqual(good);
+  });
+
+  it('rejects an external template relation and conflicting locks without mutating history', () => {
+    const scene = documentOf(openScene3D(example));
+    const session = sessionOf(scene);
+    const before = session.document;
+    const template = { ...scene, instances: scene.instances.filter(({ id }) => id !== 'board-1') };
+    expect(session.execute({ type: 'insertTemplate', template })).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'mount/unknown-instance', pointer: '/mounts/1/child' },
+        { code: 'connection/unknown-endpoint', pointer: '/connections/0/from/instance' },
+        { code: 'connection/unknown-endpoint', pointer: '/connections/1/to/instance' },
+        { code: 'connection/unknown-endpoint', pointer: '/connections/2/from/instance' },
+        { code: 'connection/unknown-endpoint', pointer: '/connections/3/from/instance' },
+      ],
+    });
+    const different = {
+      ...scene,
+      dependencies: {
+        ...scene.dependencies,
+        'demo:arm': { version: '2.0.0', integrity: `sha256:${'ab'.repeat(32)}` },
+      },
+    };
+    expect(session.execute({ type: 'insertTemplate', template: different })).toMatchObject({
+      ok: false,
+      diagnostics: [{ code: 'scene/dependency-conflict', pointer: '/dependencies/demo:arm' }],
+    });
+    expect(session.document).toBe(before);
+    expect(session.canUndo).toBe(false);
+  });
+
+  it.each([
+    { version: 1, world: {}, environment: {}, entities: [] },
+    { version: 1, name: 'robot-car', schematic: 'robot.sch', entities: [] },
+  ])('rejects the legacy format with a specific diagnostic', (legacy) => {
+    expect(openScene3DSession(JSON.stringify(legacy))).toMatchObject({
+      ok: false,
+      diagnostics: [{ code: 'scene/legacy-format', pointer: '/version' }],
+    });
+  });
+
+  it('rejects an invalid lock and non-unit quaternion at their field paths', () => {
+    expect(
+      openScene3D({
+        ...example,
+        dependencies: {
+          ...example.dependencies,
+          'demo:chassis': { version: '^1.0.0', integrity: 'invalid' },
+        },
+        instances: [
+          { id: 'chassis-1', device: 'demo:chassis', pose: { ...pose, orientation: [0, 0, 0, 0] } },
+        ],
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'schema/invalid-value', pointer: '/dependencies/demo:chassis/version' },
+        { code: 'schema/invalid-value', pointer: '/dependencies/demo:chassis/integrity' },
+        { code: 'schema/invalid-value', pointer: '/instances/0/pose/orientation' },
+      ],
+    });
+  });
+});

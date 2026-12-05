@@ -9,7 +9,6 @@ export default defineConfig([
     '**/node_modules/**',
     // mica prepare 生成的 .mica 类型环境
     '**/.mica/**',
-    'apps/playground/public/draco/**',
     'apps/playground/public/components/**',
     'apps/playground/fixtures/**',
     // mica prepare 生成的 DDL 类型投影，已由 .gitignore 排除
