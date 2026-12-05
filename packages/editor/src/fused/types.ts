@@ -1,4 +1,4 @@
-import type { Disposable, Event } from '@mica-js/core/lifecycle';
+import type { Event } from '@mica-js/core/lifecycle';
 import type { TimePs } from '@mica-js/core';
 import type { ProgramSources } from '@mica-js/sdk/fused';
 import type { IFusedAudioOptions } from './runtime/audio';
@@ -20,10 +20,26 @@ import type {
   PropertyValue,
 } from '@mica-js/document/fused';
 import type { IDeviceProvider, IAssetProvider, IWorkbenchAccessProvider } from './providers';
-import type { IContextKeyService } from './context';
 import type { IWorkbenchTheme, WorkbenchTheme } from './theme';
+import type {
+  IWorkbenchApi,
+  IWorkbenchCommand,
+  IWorkbenchContributions as SharedWorkbenchContributions,
+  IWorkbenchExtensionContext as SharedWorkbenchExtensionContext,
+  IWorkbenchStateBase,
+  IWorkbenchToolbarItem as SharedWorkbenchToolbarItem,
+  IWorkbenchView as SharedWorkbenchView,
+  WorkbenchCommandBase,
+  WorkbenchMode,
+} from '../workbench/types';
 
-export type WorkbenchMode = 'edit' | 'run';
+export type {
+  IWorkbenchDiagnostic,
+  IWorkbenchOperationFailure,
+  WorkbenchCommandArgs,
+  WorkbenchMode,
+} from '../workbench/types';
+
 export type WorkbenchTool = 'select' | 'wire' | 'power' | 'ground' | 'label';
 export type WorkbenchTargetKind = 'instance' | 'wire' | 'node' | 'label' | 'reference';
 
@@ -32,41 +48,14 @@ export interface IWorkbenchTarget {
   readonly id: string;
 }
 
-export interface IWorkbenchState {
-  readonly mode: WorkbenchMode;
+export interface IWorkbenchState extends IWorkbenchStateBase {
   /** Status of the mounted run session; undefined when no run session is mounted (edit mode). */
   readonly simulationStatus: FusedSessionStatus | undefined;
-  readonly busy: boolean;
   readonly dirty: boolean;
-  readonly readOnly: boolean;
-  readonly canUndo: boolean;
-  readonly canRedo: boolean;
   readonly tool: WorkbenchTool;
-  readonly activeContainer: string | undefined;
 }
 
-export interface IWorkbenchDiagnostic {
-  readonly code: string;
-  readonly message: string;
-  readonly severity: 'error' | 'warning' | 'info';
-  readonly instanceId?: string;
-}
-
-export interface IWorkbenchOperationFailure {
-  /** Identifier of the UI operation, e.g. `simulation.start` or a toolbar contribution ID. */
-  readonly operation: string;
-  readonly code: string;
-  readonly error: unknown;
-}
-
-export interface IWorkbenchCommand<P = void, R = void> {
-  readonly params: P;
-  readonly result: R;
-}
-
-export interface IWorkbenchCommandMap {
-  'workbench.openContainer': IWorkbenchCommand<{ readonly id: string; readonly focus?: boolean }>;
-  'workbench.closeContainer': IWorkbenchCommand;
+export interface IWorkbenchCommandMap extends WorkbenchCommandBase {
   'workbench.setMode': IWorkbenchCommand<{ readonly mode: WorkbenchMode }>;
   /** Host-only pause of the mounted run session; no-op when already paused. */
   'simulation.pause': IWorkbenchCommand;
@@ -142,54 +131,12 @@ export interface IWorkbenchCommandMap {
   }>;
 }
 
-export type WorkbenchCommandArgs<C extends { readonly params: unknown }> = [C['params']] extends [
-  void,
-]
-  ? []
-  : [params: C['params']];
+export type { IWorkbenchViewContainer } from '../workbench/types';
 
-export interface IWorkbenchExtensionContext {
-  readonly workbench: IWorkbench;
-  readonly contextKeys: IContextKeyService;
-  readonly signal: AbortSignal;
-}
-
-export interface IWorkbenchViewContainer {
-  readonly id: string;
-  readonly title: string;
-  readonly icon: string;
-  readonly order?: number;
-  readonly when?: string;
-}
-
-export interface IWorkbenchView {
-  readonly id: string;
-  readonly containerId: string;
-  readonly title: string;
-  readonly order?: number;
-  readonly when?: string;
-  mount(
-    element: HTMLElement,
-    context: IWorkbenchExtensionContext,
-  ): Disposable | Promise<Disposable>;
-}
-
-export interface IWorkbenchToolbarItem {
-  readonly id: string;
-  readonly title: string;
-  readonly icon?: string;
-  readonly group?: string;
-  readonly order?: number;
-  readonly when?: string;
-  readonly enablement?: string;
-  execute(context: IWorkbenchExtensionContext): void | Promise<void>;
-}
-
-export interface IWorkbenchContributions {
-  readonly containers?: readonly IWorkbenchViewContainer[];
-  readonly views?: readonly IWorkbenchView[];
-  readonly toolbar?: readonly IWorkbenchToolbarItem[];
-}
+export type IWorkbenchExtensionContext = SharedWorkbenchExtensionContext<IWorkbench>;
+export type IWorkbenchView = SharedWorkbenchView<IWorkbenchExtensionContext>;
+export type IWorkbenchToolbarItem = SharedWorkbenchToolbarItem<IWorkbenchExtensionContext>;
+export type IWorkbenchContributions = SharedWorkbenchContributions<IWorkbenchExtensionContext>;
 
 export interface IWorkbenchOptions {
   readonly observability?: IFusedObservabilityOptions;
@@ -227,28 +174,20 @@ export interface IWorkbenchOptions {
   readonly contributions?: IWorkbenchContributions;
 }
 
-export interface IWorkbench {
+export interface IWorkbench extends IWorkbenchApi<
+  FusedDocument,
+  IWorkbenchState,
+  IWorkbenchCommandMap
+> {
   /** Startup distributions over the most recent retained samples. */
   getStartupPerformance(): readonly IFusedStartupSummary[];
-  readonly contextKeys: IContextKeyService;
-  readonly onDidChangeContent: Event<FusedDocument>;
   readonly onDidChangeSelection: Event<readonly IWorkbenchTarget[]>;
-  readonly onDidChangeState: Event<IWorkbenchState>;
-  readonly onDidReportDiagnostic: Event<IWorkbenchDiagnostic>;
-  /** Reports failed workbench UI operations. Direct API calls reject their own promises. */
-  readonly onDidFailOperation: Event<IWorkbenchOperationFailure>;
   readonly onDidRequestOpenProject: Event<{ readonly projectId: string }>;
-  getDocument(): FusedDocument;
-  getState(): IWorkbenchState;
   getSelection(): readonly IWorkbenchTarget[];
   getTheme(): IWorkbenchTheme;
   setTheme(theme: WorkbenchTheme): void;
   setSelection(targets: readonly IWorkbenchTarget[]): void;
   setMode(mode: WorkbenchMode): Promise<void>;
   save(): Promise<void>;
-  executeCommand<K extends keyof IWorkbenchCommandMap>(
-    id: K,
-    ...args: WorkbenchCommandArgs<IWorkbenchCommandMap[K]>
-  ): Promise<IWorkbenchCommandMap[K]['result']>;
   dispose(): Promise<void>;
 }

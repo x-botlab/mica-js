@@ -1,0 +1,16 @@
+{
+  "publisher": "demo",
+  "name": "chassis",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "底盘",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {},
+  "model": {
+    "entry": "model.js"
+  }
+}

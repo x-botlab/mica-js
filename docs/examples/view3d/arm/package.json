@@ -1,0 +1,16 @@
+{
+  "publisher": "demo",
+  "name": "arm",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "机械臂",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {},
+  "model": {
+    "entry": "model.js"
+  }
+}

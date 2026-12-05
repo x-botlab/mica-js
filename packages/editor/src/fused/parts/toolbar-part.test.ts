@@ -21,7 +21,7 @@ function render(overrides: Partial<IWorkbenchState> = {}): string {
   return renderToStaticMarkup(
     createElement(ToolbarPart, {
       state: { ...state, ...overrides },
-      registry: { toolbar: [] } as unknown as ContributionRegistry,
+      registry: { toolbar: [] } as unknown as ContributionRegistry<IWorkbenchExtensionContext>,
       context: {} as IWorkbenchExtensionContext,
       onOperationFailure() {},
     }),

@@ -1,0 +1,183 @@
+/* Shared workbench chrome: activity bar, contributed views and base controls. */
+.mica-wb-shell,
+.mica-wb-shell *,
+.mica-wb-shell *::before,
+.mica-wb-shell *::after {
+  box-sizing: border-box;
+}
+.mica-wb-shell button,
+.mica-wb-shell input,
+.mica-wb-shell select,
+.mica-wb-shell textarea {
+  font: inherit;
+  color: inherit;
+}
+.mica-wb-shell button {
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+.mica-wb-shell button:not(:disabled):hover {
+  background: var(--mica-active);
+}
+.mica-wb-shell button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.mica-wb-shell button:focus-visible,
+.mica-wb-shell input:focus-visible,
+.mica-wb-shell select:focus-visible,
+.mica-wb-shell summary:focus-visible {
+  outline: 2px solid var(--mica-focus);
+  outline-offset: 1px;
+}
+.mica-wb-shell input:where(:not([type='checkbox']):not([type='file'])),
+.mica-wb-shell select,
+.mica-wb-shell textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 7px;
+  border: 1px solid var(--mica-border);
+  border-radius: 4px;
+  background: var(--mica-bg);
+  transition: border-color 120ms ease;
+}
+.mica-wb-shell input:where(:not([type='checkbox']):not([type='file'])):hover,
+.mica-wb-shell select:hover,
+.mica-wb-shell textarea:hover {
+  border-color: var(--mica-muted);
+}
+.mica-wb-shell input:where(:not([type='checkbox']):not([type='file'])):focus-visible,
+.mica-wb-shell select:focus-visible,
+.mica-wb-shell textarea:focus-visible {
+  outline: none;
+  border-color: var(--mica-focus);
+}
+.mica-wb-shell input[type='number'] {
+  appearance: textfield;
+  font-variant-numeric: tabular-nums;
+}
+.mica-wb-shell input[type='number']::-webkit-inner-spin-button,
+.mica-wb-shell input[type='number']::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+.mica-wb-activity-bar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 3px;
+  border-left: 1px solid var(--mica-border);
+  background: var(--mica-panel);
+  z-index: 5;
+}
+.mica-wb-activity-bar > button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 36px;
+  color: var(--mica-muted);
+}
+.mica-wb-activity-bar > button .codicon {
+  font-size: 20px;
+}
+.mica-wb-activity-bar > button.is-active {
+  background: var(--mica-active);
+  color: var(--mica-accent);
+}
+.mica-wb-badge {
+  position: absolute;
+  top: 0;
+  right: 0;
+  min-width: 14px;
+  border-radius: 10px;
+  background: var(--mica-accent);
+  color: var(--mica-accent-foreground);
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.mica-wb-contributed-view {
+  padding: 12px;
+}
+.mica-wb-contributed-view h3 {
+  font: inherit;
+  font-weight: 600;
+  margin: 0 0 10px;
+}
+.mica-wb-view-mount {
+  min-height: 40px;
+}
+.mica-wb-sidebar {
+  position: absolute;
+  right: 40px;
+  top: 0;
+  bottom: 0;
+  width: var(--mica-sidebar-width);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--mica-border);
+  background: var(--mica-panel);
+  z-index: 3;
+}
+.mica-wb-sidebar-header {
+  height: 42px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--mica-border);
+}
+.mica-wb-sidebar-single > .mica-wb-sidebar-header {
+  height: 32px;
+  padding: 0 8px;
+  font-weight: 400;
+}
+.mica-wb-sidebar-content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.mica-wb-sidebar-resizer {
+  position: absolute;
+  inset: 0 auto 0 -3px;
+  width: 6px;
+  cursor: ew-resize;
+  touch-action: none;
+  z-index: 2;
+}
+.mica-wb-sidebar-resizer:focus-visible {
+  background: var(--mica-accent);
+}
+.mica-wb-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.mica-wb-shell .mica-wb-panel-actions button {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  min-height: 0;
+  padding: 0;
+  color: var(--mica-muted);
+}
+.mica-wb-shell .mica-wb-panel-actions button:not(:disabled):hover {
+  color: var(--mica-text);
+}
+.mica-wb-sidebar-inline {
+  position: relative;
+  inset: auto;
+  flex: 0 0 var(--mica-sidebar-width);
+  height: 100%;
+}

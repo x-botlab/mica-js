@@ -14,6 +14,7 @@ import type {
   View3DNode,
   View3DPlacement,
   View3DRenderScene,
+  View3DSampleRay,
   View3DSnapSurface,
 } from './types.js';
 
@@ -29,6 +30,7 @@ export function createRegistration(
   const actuators = new Map<string, View3DActuator>();
   const contacts = new Map<string, View3DContact>();
   const snapSurfaces = new Map<string, View3DSnapSurface>();
+  const sampleRays = new Map<string, View3DSampleRay>();
   const nodes = new Map<string, View3DNode>();
   const pending: Promise<unknown>[] = [];
   let sealed = false;
@@ -98,6 +100,12 @@ export function createRegistration(
         throw new Error(`Snap surface ${surface.id} must have positive dimensions`);
       }
     },
+    addSampleRay(input) {
+      const ray = add(sampleRays, input);
+      checkPose(ray.pose);
+      if (!Number.isFinite(ray.lengthMm) || ray.lengthMm <= 0)
+        throw new Error(`Sample ray ${ray.id} must have positive length`);
+    },
     addMesh(input) {
       const mesh = registerNode(input);
       if (
@@ -133,7 +141,12 @@ export function createRegistration(
       for (const result of await drain()) {
         if (result.status === 'rejected') throw result.reason;
       }
-      for (const item of [...contacts.values(), ...snapSurfaces.values(), ...nodes.values()]) {
+      for (const item of [
+        ...contacts.values(),
+        ...snapSurfaces.values(),
+        ...sampleRays.values(),
+        ...nodes.values(),
+      ]) {
         if (item.body !== undefined && !bodies.has(item.body))
           throw new Error(`${item.id} references unknown body ${item.body}`);
       }
@@ -158,6 +171,7 @@ export function createRegistration(
         actuators: [...actuators.values()],
         contacts: [...contacts.values()],
         snapSurfaces: [...snapSurfaces.values()],
+        sampleRays: [...sampleRays.values()],
       };
     },
   };

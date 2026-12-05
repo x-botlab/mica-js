@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Mica 3D 工作台</title>
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+        color-scheme: dark;
+        color: #e5e5e5;
+        background: #1c1c1c;
+        font:
+          13px/1.45 system-ui,
+          sans-serif;
+      }
+      #scene {
+        flex: 1;
+        min-height: 0;
+      }
+      .scene-demo-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+        padding: 5px 10px;
+        min-height: 30px;
+        border-bottom: 1px solid #383838;
+      }
+      .scene-demo-actions {
+        display: flex;
+        gap: 5px;
+        margin-inline-start: auto;
+      }
+      .scene-demo-actions button {
+        padding: 4px 7px;
+        border: 0;
+        border-radius: 5px;
+        font: inherit;
+        background: transparent;
+        cursor: pointer;
+      }
+      .scene-demo-actions button:not(:disabled):hover {
+        background: #353535;
+      }
+      .scene-demo-actions button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      #scene-status {
+        color: #a3a3a3;
+      }
+      .demo-scene-catalog {
+        display: grid;
+        gap: 2px;
+        margin-top: 6px;
+      }
+      .demo-scene-catalog button {
+        text-align: start;
+        padding: 6px 8px;
+        border-radius: 4px;
+        color: inherit;
+        background: transparent;
+        border: 0;
+        font: inherit;
+        cursor: pointer;
+      }
+      .demo-scene-catalog button:not(:disabled):hover {
+        background: #353535;
+      }
+      #scene-error {
+        color: #f28b82;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="scene-demo-header">
+      <strong id="scene-title">ramp-demo.scene3d</strong>
+      <span id="scene-status" role="status">加载中</span>
+      <span id="scene-error" role="alert" hidden></span>
+      <div class="scene-demo-actions">
+        <button id="scene-undo" type="button" title="撤销" aria-label="撤销" disabled>
+          <span class="codicon codicon-discard" aria-hidden="true"></span>
+        </button>
+        <button id="scene-redo" type="button" title="重做" aria-label="重做" disabled>
+          <span class="codicon codicon-redo" aria-hidden="true"></span>
+        </button>
+        <button id="scene-save" type="button" disabled>保存</button>
+      </div>
+    </header>
+    <main id="scene"></main>
+    <script type="module" src="./src/scene-3d-demo.ts"></script>
+  </body>
+</html>

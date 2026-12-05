@@ -44,6 +44,27 @@ function htmlEnvironmentAssets(): Plugin {
   };
 }
 
+function scene3DStyles(): Plugin {
+  return {
+    name: 'mica-editor:scene-3d-styles',
+    apply: 'build',
+    async closeBundle() {
+      await build({
+        configFile: false,
+        root: editorRoot,
+        build: {
+          outDir: 'dist/scene-3d',
+          assetsInlineLimit: 0,
+          rollupOptions: {
+            input: fileURLToPath(new URL('./src/scene-3d/style.css', import.meta.url)),
+            output: { assetFileNames: '[name][extname]' },
+          },
+        },
+      });
+    },
+  };
+}
+
 export default defineConfig({
   resolve: { conditions: ['source', 'module', 'browser', 'development|production'] },
   build: {
@@ -53,6 +74,7 @@ export default defineConfig({
         fused: 'src/fused/index.ts',
         'fused-runtime': 'src/fused/runtime/index.ts',
         'fused-html': 'src/fused/html/index.ts',
+        'scene-3d': 'src/scene-3d/index.ts',
       },
       formats: ['es'],
       fileName: (_format, name) => `${name}.js`,
@@ -62,13 +84,14 @@ export default defineConfig({
     sourcemap: true,
     minify: false,
     rollupOptions: {
-      external: [/^@mica-js\//, /^react(?:-dom)?(?:\/|$)/],
+      external: [/^@mica-js\//, /^react(?:-dom)?(?:\/|$)/, /^three(?:\/|$)/],
     },
   },
   plugins: [
     ...micaSandboxPlugins(),
     ...micaWidgetPlugins(),
     htmlEnvironmentAssets(),
+    scene3DStyles(),
     dts({
       tsconfigPath: './tsconfig.build.json',
       entryRoot: 'src',

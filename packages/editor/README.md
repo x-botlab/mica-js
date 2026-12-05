@@ -105,6 +105,63 @@ workbench.setTheme({
 
 可运行的按钮、LED 与 HTML 监视器示例：先构建 SDK 依赖及编辑器，再运行 `pnpm --filter @mica-js/playground dev:workbench`，打开 `http://127.0.0.1:5193/workbench.html`。示例宿主提供宽度、主题、强调色和付费授权切换，以及保存、重开和器件库扩展。
 
+## 3D 工作台
+
+从 `@mica-js/editor/scene-3d` 导入 `createScene3DWorkbench(host, options)`，并按需导入
+`@mica-js/editor/scene-3d/style.css`。宿主提供场景文档、锁定器件包 registry 和 `loadModule`。
+工作台在 WebGL 视口中显示器件，以毫米和角度编辑位姿，挂载后的数值相对于父节点或刚体。
+视口手柄跟随器件在场景中的位置，拖动结束后提交位姿。
+宿主负责标题、保存状态和文档操作栏。通过 `getDocument()`、`getState()` 和
+`onDidChangeContent`、`onDidChangeState` 获取文档和状态，通过 `undo()`、`redo()` 执行历史操作。
+`save()` 返回序列化的场景，由宿主持久化。
+
+### 扩展点
+
+`contributions` 与融合工作台结构一致：`containers`、`views` 和 `toolbar`，ID 使用宿主命名空间。
+`views[].mount(element, context)` 返回 `Disposable`，`context.workbench` 提供命令、文档和状态。
+条件表达式使用 `when`／`enablement`，可读取 `workbench.mode`、`workbench.busy`、
+`document.editable`、`history.canUndo`、`history.canRedo`、`selection.count`、
+`viewContainer.active`、`scene3d.tool` 和 `scene3d.placing`。
+
+3D 命令：
+
+| 命令                                         | 参数                                            | 结果            |
+| -------------------------------------------- | ----------------------------------------------- | --------------- |
+| `workbench.openContainer` / `closeContainer` | `{ id, focus? }` / —                            | —               |
+| `document.undo` / `redo`                     | —                                               | —               |
+| `document.save`                              | —                                               | —               |
+| `scene3d.setTool`                            | `{ tool: 'select' \| 'translate' \| 'rotate' }` | —               |
+| `scene3d.setCamera`                          | `{ camera: 'perspective' \| 'top' }`            | —               |
+| `scene3d.fit`                                | —                                               | —               |
+| `scene3d.select`                             | `{ ids }`                                       | —               |
+| `scene3d.delete`                             | `{ ids }`，一次撤销恢复                         | —               |
+| `scene3d.placeDevice`                        | `{ lock, parent? }`                             | 待放置实例 ID   |
+| `scene3d.placeTemplate`                      | `{ templateId, parent? }`                       | 新增的根实例 ID |
+| `scene3d.attach` / `detach`                  | `{ child, parent, localPose? }` / `{ child }`   | —               |
+| `scene3d.setPose`                            | `{ id, pose }`                                  | —               |
+| `scene3d.rename`                             | `{ instanceId, name? }`，空名称清除覆盖         | —               |
+| `scene3d.setProperty`                        | `{ instanceId, key, value }`                    | —               |
+| `simulation.start` / `stop` / `restart`      | —                                               | —               |
+
+放置类命令进入交互预览：移动光标对齐吸附面，按住 `Alt` 自由放置，点击视口确认，`Esc` 取消。
+挂载器件保存相对目标的局部位姿；放置目标和挂载目标按世界、器件和刚体的层级选择。
+
+### 实例名称
+
+实例可有可选的 `name`，去除首尾空白后 1–64 个字符，在各实例间唯一。检查器顶部输入名称，
+回车或失焦提交，`Esc` 还原；选中实例后按 `F2` 直接聚焦名称输入框。清空输入恢复为器件清单名称。
+对象列表按 `name`、清单名称、实例 ID 依次回退，同名时显示序号后缀。复制器件和插入模板会自动追加
+数字后缀避免重名。
+
+### 预置模板
+
+`templates` 提供展开前的场景。每份模板的根节点下恰好一个器件，其余器件经挂载归入该根器件。
+确认后一次写入全部器件、挂载和接线，并为每次插入生成新的实例与导线 ID，可一步撤销。
+器件包锁版本冲突时命令失败，场景保持不变。
+
+`startRun` 为运行提供实例模型和清理回调。调试面板可查看接线锚点、采样方向和关节，
+并在运行中预览单个铰链转动。调用 `dispose()` 可释放当前场景、运行会话和渲染资源。
+
 ## 使用
 
 ```ts

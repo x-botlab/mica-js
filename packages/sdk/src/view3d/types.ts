@@ -1,5 +1,5 @@
 import type { Disposable, Event } from '@mica-js/core/lifecycle';
-import type { DeviceRegistry, PropertyValue } from '@mica-js/document/fused';
+import type { DeviceRegistry, PropertyValue, UnifiedDeviceManifest } from '@mica-js/document/fused';
 import type { Scene3DDocument, Scene3DMount, Scene3DPose } from '@mica-js/document/scene-3d';
 import type { RuntimeModelClient } from '../fused/models.js';
 import type { ProgramSources } from '../fused/program.js';
@@ -42,6 +42,14 @@ export interface View3DSnapSurface {
   readonly sizeMm: readonly [width: number, height: number];
 }
 
+export interface View3DSampleRay {
+  readonly id: string;
+  readonly body?: string;
+  /** Ray origin and orientation in the referenced frame. The ray points along local +Z. */
+  readonly pose: Scene3DPose;
+  readonly lengthMm: number;
+}
+
 export interface View3DNode {
   readonly id: string;
   readonly body?: string;
@@ -72,6 +80,7 @@ export interface View3DContext {
   addActuator(actuator: View3DActuator): void;
   addContact(contact: View3DContact): void;
   addSnapSurface(surface: View3DSnapSurface): void;
+  addSampleRay(ray: View3DSampleRay): void;
   addMesh(mesh: View3DMesh): View3DNodeHandle;
   loadGlb(glb: View3DGlb): Promise<View3DNodeHandle>;
 }
@@ -99,6 +108,7 @@ export interface View3DPlacement {
   readonly actuators: readonly View3DActuator[];
   readonly contacts: readonly View3DContact[];
   readonly snapSurfaces: readonly View3DSnapSurface[];
+  readonly sampleRays: readonly View3DSampleRay[];
 }
 
 /** Off-scene renderer workspace. Spatial values use mm except GLB geometry, which uses metres. */
@@ -123,13 +133,20 @@ export interface View3DSessionOptions<S extends View3DRenderScene> {
 export interface View3DSession<S extends View3DRenderScene> extends Disposable {
   readonly document: Scene3DDocument;
   readonly renderScene: S;
+  readonly canUndo: boolean;
+  readonly canRedo: boolean;
   readonly onDidChange: Event<void>;
+  getManifest(instanceId: string): UnifiedDeviceManifest | undefined;
+  replaceDocument(document: Scene3DDocument): Promise<void>;
+  undo(): Promise<void>;
+  redo(): Promise<void>;
   setProperties(
     instanceId: string,
     overrides: Readonly<Record<string, PropertyValue>>,
   ): Promise<void>;
   /** Rebuilds from the same document and packages after the host has prepared live models. */
   enterRun(getModel: (instanceId: string) => RuntimeModelClient | undefined): Promise<void>;
+  restartRun(getModel: (instanceId: string) => RuntimeModelClient | undefined): Promise<void>;
   exitRun(): Promise<void>;
   save(): string;
 }

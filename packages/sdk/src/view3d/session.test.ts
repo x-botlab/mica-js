@@ -131,6 +131,11 @@ it('rebuilds the parameterized ramp and preserves the last good mesh, mount and 
     expect(session.document.mounts).toEqual(document.mounts);
     expect(session.document.connections).toEqual(document.connections);
     expect(changed).toHaveBeenCalledOnce();
+    await session.undo();
+    expect(session.document).toEqual(document);
+    expect(session.canUndo).toBe(false);
+    await session.redo();
+    expect(session.save()).toBe(saved);
   } finally {
     session.dispose();
   }

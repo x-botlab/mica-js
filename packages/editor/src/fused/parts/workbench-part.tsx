@@ -39,7 +39,7 @@ export interface IWorkbenchUI {
     instanceId: string,
     layout: InstanceViewLayout | undefined,
   ) => Promise<void>;
-  readonly contributions: ContributionRegistry;
+  readonly contributions: ContributionRegistry<IWorkbenchExtensionContext>;
   readonly onDidUpdate: Event<void>;
   /** 运行中仿真相对现实时间的速度百分比；未运行或数据不足时为 `undefined`。 */
   readonly simulationSpeed: () => number | undefined;
@@ -282,7 +282,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
   return (
     <div
       ref={root}
-      className={`mica-workbench mica-wb-${theme.appearance} ${active === undefined ? '' : 'mica-wb-sidebar-open'}`}
+      className={`mica-workbench mica-wb-shell mica-wb-${theme.appearance} ${active === undefined ? '' : 'mica-wb-sidebar-open'}`}
       style={{ ...themeStyle(theme), colorScheme: theme.appearance }}
       data-theme={theme.appearance}
       role="region"

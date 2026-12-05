@@ -26,21 +26,24 @@
     {
       "id": "chassis-1",
       "device": "demo:chassis",
+      "name": "底盘",
       "pose": { "positionMm": [0, 0, 0], "orientation": [0, 0, 0, 1] }
     },
     {
       "id": "ramp-1",
       "device": "demo:ramp",
+      "name": "坡道",
       "properties": { "lengthMm": 240, "riseMm": 32 },
       "pose": { "positionMm": [0, 0, 300], "orientation": [0, 0.7071067812, 0, 0.7071067812] }
     },
-    { "id": "arm-1", "device": "demo:arm" },
+    { "id": "arm-1", "device": "demo:arm", "name": "机械臂" },
     {
       "id": "board-1",
       "device": "demo:stm32",
+      "name": "主控板",
       "properties": { "firmware": { "mode": "package", "src": "assets/example.hex" } }
     },
-    { "id": "ultrasonic-1", "device": "demo:ultrasonic" }
+    { "id": "ultrasonic-1", "device": "demo:ultrasonic", "name": "超声波探头" }
   ],
   "mounts": [
     {
