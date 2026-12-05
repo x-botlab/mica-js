@@ -98,7 +98,7 @@ describe('segment dragging', () => {
     ]);
   });
 
-  it('propagates through perpendicular neighbours until a parallel segment absorbs', () => {
+  it('inserts elbows when perpendicular neighbours cannot absorb the offset', () => {
     const shape = [
       new Vector3(0, 0, 0),
       new Vector3(10, 0, 0),
@@ -109,10 +109,29 @@ describe('segment dragging', () => {
     const moved = shiftSegment(shape, 2, 'x', 3);
     expect(moved?.map((point) => point.toArray())).toEqual([
       [0, 0, 0],
-      [13, 0, 0],
+      [10, 0, 0],
+      [10, 5, 0],
       [13, 5, 0],
       [13, 5, 10],
       [0, 5, 10],
+    ]);
+  });
+
+  it('inserts a node on both sides of a drag that has no parallel neighbour', () => {
+    const shape = [
+      new Vector3(0, 0, 0),
+      new Vector3(0, 0, 10),
+      new Vector3(10, 0, 10),
+      new Vector3(10, 0, 20),
+    ];
+    const moved = shiftSegment(shape, 1, 'y', 5);
+    expect(moved?.map((point) => point.toArray())).toEqual([
+      [0, 0, 0],
+      [0, 0, 10],
+      [0, 5, 10],
+      [10, 5, 10],
+      [10, 0, 10],
+      [10, 0, 20],
     ]);
   });
 

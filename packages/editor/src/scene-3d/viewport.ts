@@ -465,7 +465,7 @@ export function createViewport(
     const points = shiftSegment(drag.base, drag.index, drag.axis, world[drag.axis] - drag.anchor);
     if (points === undefined) return;
     drag.points = points;
-    drag.moved = true;
+    drag.moved = Math.abs(world[drag.axis] - drag.anchor) > 0.05;
     wiring.setRoutePreview(drag.wireId, points);
     invalidate();
   }

@@ -789,7 +789,7 @@ export function segmentAxis(a: Vector3, b: Vector3): RouteAxis | undefined {
   return undefined;
 }
 
-/** Moves one segment sideways, stretching its neighbours so the whole route stays orthogonal. */
+/** Moves one segment sideways, inserting elbows so the whole route stays orthogonal. */
 export function shiftSegment(
   corners: readonly Vector3[],
   index: number,
@@ -802,19 +802,19 @@ export function shiftSegment(
   if (index <= 0 || index >= corners.length - 2) return undefined;
   const direction = segmentAxis(a, b);
   if (direction === undefined || direction === axis) return undefined;
-  const points = corners.map((point) => point.clone());
-  points[index]![axis] += delta;
-  points[index + 1]![axis] += delta;
-  for (let segment = index - 1; segment >= 0; segment -= 1) {
-    if (segmentAxis(corners[segment]!, corners[segment + 1]!) === axis) break;
-    if (segment === 0) return undefined;
-    points[segment]![axis] += delta;
-  }
-  for (let segment = index + 1; segment < corners.length - 1; segment += 1) {
-    if (segmentAxis(corners[segment]!, corners[segment + 1]!) === axis) break;
-    if (segment === corners.length - 2) return undefined;
-    points[segment + 1]![axis] += delta;
-  }
+  const movedA = a.clone();
+  const movedB = b.clone();
+  movedA[axis] += delta;
+  movedB[axis] += delta;
+  const points: Vector3[] = corners.slice(0, index).map((point) => point.clone());
+  const beforeAxis =
+    index > 0 && corners[index - 1] !== undefined ? segmentAxis(corners[index - 1]!, a) : undefined;
+  if (beforeAxis !== axis) points.push(a.clone());
+  points.push(movedA, movedB);
+  const after = corners[index + 2];
+  const afterAxis = after === undefined ? undefined : segmentAxis(b, after);
+  if (afterAxis !== axis) points.push(b.clone());
+  points.push(...corners.slice(index + 2).map((point) => point.clone()));
   const result: Vector3[] = [];
   for (const point of points) {
     const last = result.at(-1);
