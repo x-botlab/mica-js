@@ -607,3 +607,166 @@ test('M1.4: hoisted constant resistors keep per-instance isolation and lazy inva
     badBoard.dispose();
   }
 });
+
+test('M2.1: Direct JIT readDerived and trackEntryBlockedStates IRQ equivalence (throughput vs precise)', () => {
+  const b = createDeviceBuilder({ name: 'DirectDerivedIrq' });
+  b.memory({ name: 'code', length: 8 });
+  for (const name of ['pc', 'irqCount', 'outVal'])
+    b.state({ name, type: types.number, initial: 0 });
+  b.state({ name: 'irqPending', type: types.bool, initial: false });
+  b.derived({ name: 'doubled', type: types.number }, (c) =>
+    c.returnValue(c.multiply(c.readState('outVal', types.number), 2)),
+  );
+  b.derived({ name: 'shouldIrq', type: types.bool }, (c) =>
+    c.returnValue(c.readState('irqPending', types.bool)),
+  );
+  b.fn({ name: 'enterIrq', params: [] }, (c) => {
+    c.writeState('irqPending', false);
+    c.writeState('irqCount', c.add(c.readState('irqCount', types.number), 1));
+    c.redirect(1, 1);
+  });
+  b.channel({ name: 'log', direction: 'output', type: types.number, capacity: 16 });
+  const model = b.finish();
+
+  const runMode = (execution) => {
+    const events = [];
+    const library = sdk.createDeviceLibrary([
+      {
+        id: 'irq-cpu',
+        model,
+        create(context) {
+          const reg = context.attachJit({
+            entry: 'main',
+            code: 'code',
+            pc: 'pc',
+            beforeInstruction: { when: 'shouldIrq', call: 'enterIrq' },
+            translate: ({ pc }, block) => {
+              if (pc === 0) {
+                block.instruction({ pc: 0, nextPc: 0 }, (i) => {
+                  const v = i.add(i.readState('outVal', types.number), 1);
+                  i.writeState('outVal', v);
+                  i.if(i.equal(types.number, v, 3), (y) => {
+                    y.writeState('irqPending', true);
+                  });
+                  i.elapse(1);
+                });
+              } else {
+                block.instruction({ pc: 1, nextPc: 1 }, (i) => {
+                  i.send('log', i.readDerived('doubled', types.number));
+                  i.send('log', i.readState('irqCount', types.number));
+                  i.elapse(1);
+                });
+              }
+              return block.finish();
+            },
+          });
+          context.loadBytes('code', new Uint8Array(8));
+          return {
+            sync(batch) {
+              for (const m of batch.outputs.log ?? [])
+                events.push({ time: m.time, value: m.value });
+            },
+            dispose: () => reg.dispose(),
+          };
+        },
+      },
+    ]);
+    const board = sdk.createBoard(
+      library,
+      { instances: [{ id: 'u0', type: 'irq-cpu' }], nets: [] },
+      { execution },
+    );
+    try {
+      board.runUntil(6);
+      return events;
+    } finally {
+      board.dispose();
+    }
+  };
+
+  const throughput = runMode('throughput');
+  const precise = runMode('precise');
+  assert.deepEqual(throughput, precise);
+  assert.equal(throughput[0].value, 6);
+  assert.equal(throughput[1].value, 1);
+  assert.equal(throughput[0].time, 4);
+});
+
+test('M2.2 & M2.3: scalar bank mirroring, direct memory handle, bytes snapshot isolation, and record capture edge cases', async () => {
+  const model = await compileDDL(`device CaptureCheck {
+    record Pair {
+      a: number;
+      b: bool;
+    }
+    state counter: number = 0;
+    public memory ram[4];
+    input channel inPair: Pair(capacity: 4);
+    input channel inBytes: bytes(maxLength: 16, capacity: 4);
+    output channel outPair: Pair(capacity: 4);
+    output channel outBytes: bytes(maxLength: 16, capacity: 4);
+
+    process start {
+      loop {
+        const p = await inPair.receive();
+        counter = counter + p.a;
+        store8(ram, 0, counter);
+        outPair.send({ a: counter, b: p.b });
+        const raw = await inBytes.receive();
+        outBytes.send(raw);
+      }
+    }
+  }`);
+
+  let ctx;
+  let ram;
+  const pairs = [];
+  const bytesList = [];
+  const library = sdk.createDeviceLibrary([
+    {
+      id: 'cap',
+      model,
+      create(context) {
+        ctx = context;
+        ram = context.memory.ram;
+        return {
+          sync(batch) {
+            for (const m of batch.outputs.outPair ?? []) pairs.push(m.value);
+            for (const m of batch.outputs.outBytes ?? []) bytesList.push(m.value);
+          },
+          dispose() {},
+        };
+      },
+    },
+  ]);
+
+  const board = sdk.createBoard(library, { instances: [{ id: 'u0', type: 'cap' }], nets: [] });
+  try {
+    board.runUntil(0);
+    // Reject getters and symbol keys on input record capture
+    assert.throws(
+      () =>
+        ctx.inputs.inPair.send({
+          get a() {
+            return 1;
+          },
+          b: true,
+        }),
+      TypeError,
+    );
+    assert.throws(() => ctx.inputs.inPair.send({ a: 1, b: true, [Symbol('s')]: 2 }), TypeError);
+
+    // Valid send + Uint8Array isolation against caller mutation
+    ctx.inputs.inPair.send({ a: 7, b: true, ignoredExtra: 99 });
+    const callerBuf = new Uint8Array([10, 20, 30]);
+    ctx.inputs.inBytes.send(callerBuf);
+    callerBuf[0] = 255;
+
+    board.runUntil(1);
+    assert.equal(ram[0], 7);
+    assert.deepEqual(pairs, [{ a: 7, b: true }]);
+    assert.ok(Object.isFrozen(pairs[0]));
+    assert.deepEqual([...bytesList[0]], [10, 20, 30]);
+  } finally {
+    board.dispose();
+  }
+});

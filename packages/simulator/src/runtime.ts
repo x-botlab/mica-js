@@ -847,6 +847,9 @@ class BoardRuntime implements Board {
     this.recordBatch(kind, 'admitted');
     return prepared;
   }
+  public bumpVersionEpoch(): void {
+    this.versionEpoch++;
+  }
   invalidate(slot: ResourceSlot): void {
     slot.version++;
     this.versionEpoch++;
@@ -1309,14 +1312,17 @@ class BoardRuntime implements Board {
     try {
       const stats = this.boundaryStats;
       // Every instance completes observation and capture before any reaction body runs.
-      for (const reaction of reactions)
-        if (reaction.declaration.captures.length) {
-          if (stats !== undefined) stats.captures += reaction.declaration.captures.length;
+      for (const reaction of reactions) {
+        const declCaptures = reaction.declaration.captures;
+        if (declCaptures.length) {
+          if (stats !== undefined) stats.captures += declCaptures.length;
           const frame = reaction.frame as MutableReactionFrame;
-          frame.captures = reaction.declaration.captures.map((capture) =>
-            snapshot(computation(capture.value, reaction.instance.host)),
-          );
+          const out = frame.captures;
+          out.length = declCaptures.length;
+          for (let i = 0; i < declCaptures.length; i++)
+            out[i] = snapshot(computation(declCaptures[i]!.value, reaction.instance.host));
         }
+      }
       for (const reaction of reactions) {
         this.current = reaction.instance;
         this.runReaction(reaction);
