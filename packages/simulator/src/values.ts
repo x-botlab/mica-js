@@ -66,10 +66,15 @@ export function same(a: unknown, b: unknown): boolean {
 export function snapshot(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
   if (value instanceof Uint8Array) return value.slice();
-  if (Array.isArray(value)) return Object.freeze(value.map(snapshot));
-  return Object.freeze(
-    Object.fromEntries(Object.entries(value).map(([key, item]) => [key, snapshot(item)])),
-  );
+  if (Array.isArray(value)) {
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i++) out[i] = snapshot(value[i]);
+    return Object.freeze(out);
+  }
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(value))
+    copy[key] = snapshot((value as Record<string, unknown>)[key]);
+  return Object.freeze(copy);
 }
 /** Proxies erase their nominal tags, so the factory records which objects it produced. */
 const byteViews = new WeakSet<object>();
@@ -119,6 +124,105 @@ export function bytesView(
   byteViews.add(view);
   return view;
 }
+const LOGIC_MEMBERS = new Set(['low', 'high', 'unknown']);
+const SAMPLE_STATUS_MEMBERS = new Set(['valid', 'floating']);
+const OVERFLOW_MEMBERS = new Set(['drop_new', 'drop_oldest', 'error']);
+
+function enumMemberSet(
+  name: string,
+  declarations: ReadonlyMap<string, DeclarationIR>,
+): ReadonlySet<string> | undefined {
+  if (name === 'Logic') return LOGIC_MEMBERS;
+  if (name === 'SampleStatus') return SAMPLE_STATUS_MEMBERS;
+  if (name === 'Overflow') return OVERFLOW_MEMBERS;
+  const members = (declarations.get(name) as Extract<DeclarationIR, { kind: 'enum' }>)?.members;
+  return members === undefined ? undefined : new Set(members);
+}
+
+/** Compile a reusable value capturer for one fixed declaration type. */
+export function compileValueCapturer(
+  type: ValueTypeIR,
+  declarations: ReadonlyMap<string, DeclarationIR>,
+  property = false,
+): (value: unknown) => unknown {
+  if (type.kind === 'optional') {
+    const inner = compileValueCapturer(type.inner, declarations, property);
+    return (value: unknown) => (value === null ? null : inner(value));
+  }
+  switch (type.kind) {
+    case 'number':
+      return property
+        ? (value: unknown) => {
+            if (typeof value !== 'number') throw new TypeError('Expected number');
+            if (!Number.isFinite(value)) throw new TypeError('Property must be finite');
+            return value;
+          }
+        : (value: unknown) => {
+            if (typeof value !== 'number') throw new TypeError('Expected number');
+            return value;
+          };
+    case 'bool':
+      return (value: unknown) => {
+        if (typeof value !== 'boolean') throw new TypeError('Expected boolean');
+        return value;
+      };
+    case 'string':
+      return (value: unknown) => {
+        if (typeof value !== 'string') throw new TypeError('Expected string');
+        return value;
+      };
+    case 'bytes':
+      return (value: unknown) => {
+        if (!(value instanceof Uint8Array)) throw new TypeError('Expected Uint8Array');
+        return value.slice();
+      };
+    case 'enum': {
+      const members = enumMemberSet(type.name, declarations);
+      const message = `Invalid ${type.name} member`;
+      return (value: unknown) => {
+        if (typeof value !== 'string' || !members?.has(value)) throw new TypeError(message);
+        return value;
+      };
+    }
+    case 'record': {
+      const declaration = declarations.get(type.name) as Extract<DeclarationIR, { kind: 'record' }>;
+      const fields = declaration.fields;
+      const count = fields.length;
+      const fieldNames = fields.map((field) => field.name);
+      const fieldCapturers = fields.map((field) =>
+        compileValueCapturer({ kind: field.type } as ValueTypeIR, declarations, false),
+      );
+      return (value: unknown) => {
+        if (
+          value === null ||
+          typeof value !== 'object' ||
+          (Object.getPrototypeOf(value) !== Object.prototype &&
+            Object.getPrototypeOf(value) !== null)
+        )
+          throw new TypeError('Expected a plain data object');
+        if (Object.getOwnPropertySymbols(value).length !== 0)
+          throw new TypeError(`Unknown field ${String(Object.getOwnPropertySymbols(value)[0]!)}`);
+        const own = Object.getOwnPropertyNames(value);
+        for (let i = 0; i < own.length; i++) {
+          const descriptor = Object.getOwnPropertyDescriptor(value, own[i]!);
+          if (descriptor === undefined || !('value' in descriptor))
+            throw new TypeError('Accessor properties are not allowed');
+        }
+        const record = value as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        for (let i = 0; i < count; i++) {
+          const name = fieldNames[i]!;
+          out[name] = fieldCapturers[i]!(record[name]);
+        }
+        return Object.freeze(out);
+      };
+    }
+    case 'sample':
+    case 'intent':
+      return (value: unknown) => value;
+  }
+}
+
 export function captureValue(
   type: ValueTypeIR,
   value: unknown,
@@ -144,29 +248,23 @@ export function captureValue(
       if (!(value instanceof Uint8Array)) throw new TypeError('Expected Uint8Array');
       return value.slice();
     case 'enum': {
-      const members =
-        type.name === 'Logic'
-          ? ['low', 'high', 'unknown']
-          : type.name === 'SampleStatus'
-            ? ['valid', 'floating']
-            : type.name === 'Overflow'
-              ? ['drop_new', 'drop_oldest', 'error']
-              : (declarations.get(type.name) as Extract<DeclarationIR, { kind: 'enum' }>)?.members;
-      if (typeof value !== 'string' || !members?.includes(value))
+      const members = enumMemberSet(type.name, declarations);
+      if (typeof value !== 'string' || !members?.has(value))
         throw new TypeError(`Invalid ${type.name} member`);
       return value;
     }
     case 'record': {
       dataObject(value);
       const declaration = declarations.get(type.name) as Extract<DeclarationIR, { kind: 'record' }>;
-      return Object.freeze(
-        Object.fromEntries(
-          declaration.fields.map((field) => [
-            field.name,
-            captureValue({ kind: field.type }, value[field.name], declarations),
-          ]),
-        ),
-      );
+      const copy: Record<string, unknown> = {};
+      for (const field of declaration.fields) {
+        copy[field.name] = captureValue(
+          { kind: field.type } as ValueTypeIR,
+          value[field.name],
+          declarations,
+        );
+      }
+      return Object.freeze(copy);
     }
     case 'sample':
     case 'intent':

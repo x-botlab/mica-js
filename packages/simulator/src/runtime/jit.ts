@@ -64,7 +64,7 @@ import type {
 import { bytesView, dataObject, finite } from '../values';
 
 /** Large programs dispatch through shards; small ones stay on the faster monolithic form. */
-const DIRECT_SHARD_SIZE = 32;
+const DIRECT_SHARD_SIZE = 64;
 /**
  * Process-wide compiler artifact cache for registrations that opt in with
  * `shareDirectArtifacts: true`. The default gives every registration its own cache.
@@ -1632,12 +1632,21 @@ function refreshDirectGuards(jit: Jit, hookReads?: Dependencies, running = false
 function directHost(
   board: JitRuntimeHost,
   instance: Instance,
+  layout: DirectJitLayout,
   frame: DirectJitFrame,
 ): DirectJitHost {
   const publishTime = (): void => {
     board.time = frame.time;
   };
   return {
+    read: (resource, name) => {
+      publishTime();
+      if (resource === 'derived') {
+        flushDirect(board, instance, layout, frame);
+        board.flushDeferredElectrical();
+      }
+      return instance.host.read(resource, name);
+    },
     send: (name, value) => {
       publishTime();
       instance.host.send(name, value);
@@ -1838,6 +1847,7 @@ function directBinding(jit: Jit, layout: DirectJitLayout): DirectJitBinding {
     pc: { name: jit.options.pc, index: states.get(jit.options.pc)! },
     host: true,
     trackCodeWrites: true,
+    trackEntryBlockedStates: true,
     ...(functions === undefined ? {} : { functions }),
     split: true,
     shardSize: DIRECT_SHARD_SIZE,
@@ -2065,7 +2075,7 @@ function createDirectFrame(
     board.time = frame.time;
     if (instance.writeIntent(pinNames[pinIndex]!, value)) frame.publishPending = true;
   };
-  (frame as { host?: DirectJitHost }).host = directHost(board, instance, frame);
+  (frame as { host?: DirectJitHost }).host = directHost(board, instance, layout, frame);
   // Direct routes use the primary code generation, whose aliases are refreshed together.
   // Code writes mark the active session stale before this checkpoint can resume it.
   frame.publishCheckpoint = () => {

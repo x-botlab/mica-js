@@ -86,6 +86,7 @@ export interface Channel {
   readonly capacity: number;
   readonly maxLength?: number;
   readonly overflow: string;
+  readonly capture: (value: unknown) => unknown;
   readonly incoming: Fifo<Message>;
   readonly pending: Fifo<Message>;
   readonly outgoing: Fifo<Message>;

@@ -82,7 +82,7 @@ class ResumableEmitter extends Emitter {
       index = this.resources.push([kind, name]) - 1;
       this.resourceIndex.set(key, index);
     }
-    return `F.resources[${index}]`;
+    return `R[${index}]`;
   }
 
   compileMachine(region: RegionIR): ResumableProgram {
@@ -109,9 +109,9 @@ class ResumableEmitter extends Emitter {
       ...(locals.length ? [`let ${locals.join(', ')};`] : []),
       ...(this.resources.length
         ? [
-            `if (F.resources === void 0) F.resources = host.bind(${this.capture(
+            `const R = (F.resources ??= host.bind(${this.capture(
               Object.freeze(this.resources.slice()),
-            )});`,
+            )}));`,
           ]
         : []),
       ...(this.constIntentCount > 0
