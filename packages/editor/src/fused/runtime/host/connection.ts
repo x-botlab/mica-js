@@ -208,7 +208,7 @@ function registerHostServices(endpoint: RpcEndpoint, options: IFusedConnectionOp
         return (await options.resolveResource(request)).slice();
       },
       async readDisk(path) {
-        if (options.readDisk === undefined) throw new Error('No device-data reader is configured.');
+        if (options.readDisk === undefined) throw new Error('No deviceData reader is configured.');
         return (await options.readDisk(path)).slice();
       },
       async writeDisk(path, bytes) {

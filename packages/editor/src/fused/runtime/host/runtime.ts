@@ -368,7 +368,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     if (!current()) return prepared;
     const releaseBeforePreparing = mode === 'run' && options.writeDisk !== undefined;
     if (releaseBeforePreparing) {
-      // Finish the current session before a new preparation can read its device-data images.
+      // Finish the current session before a new preparation can read its deviceData images.
       await mapWireFailure(() => connection.simulation.dispose());
       if (!current()) return prepared;
     }

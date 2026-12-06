@@ -287,7 +287,7 @@ async function start(
 }
 
 describe('fused presentation props', () => {
-  it('loads a read-only disk by device-data path without requiring a file extension', async () => {
+  it('loads a read-only disk by deviceData path without requiring a file extension', async () => {
     const bytes = Uint8Array.of(1, 2, 3);
     const requests: string[] = [];
     const modelImages: unknown[] = [];
@@ -347,7 +347,7 @@ describe('fused presentation props', () => {
     expect(modelsCreated).toBe(0);
   });
 
-  it('rejects two writable disks that target the same device-data path', async () => {
+  it('rejects two writable disks that target the same deviceData path', async () => {
     const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
     await expect(
       start('run', {
@@ -368,13 +368,13 @@ describe('fused presentation props', () => {
           writeDisk: async () => {},
         },
       }),
-    ).rejects.toThrow('A writable disk already targets this device-data path');
+    ).rejects.toThrow('A writable disk already targets this deviceData path');
     expect(diagnostics).toContainEqual(
       expect.objectContaining({ code: 'disk/duplicate-target', instanceId: OTHER_ID }),
     );
   });
 
-  it('rejects a writable disk when the host has no device-data writer', async () => {
+  it('rejects a writable disk when the host has no deviceData writer', async () => {
     const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
     await expect(
       start('run', {
@@ -395,7 +395,7 @@ describe('fused presentation props', () => {
     );
   });
 
-  it('rejects an empty device-data image during preparation', async () => {
+  it('rejects an empty deviceData image during preparation', async () => {
     const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
     await expect(
       start('run', {

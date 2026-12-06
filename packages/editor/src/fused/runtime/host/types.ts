@@ -93,7 +93,7 @@ export interface IFusedRuntimeOptions {
   readonly mode?: FusedDisplayMode;
   /** Explicit resolver of `file` and `store` property resources (RFC 0020). */
   readonly resolveResource?: ResourceResolver;
-  /** Reads `device-data/` images of the document sibling directory (RFC 0029). */
+  /** Reads `deviceData/` images of the document sibling directory (RFC 0029). */
   readonly readDisk?: import('@mica-js/sdk/fused').DiskReader;
   readonly writeDisk?: import('@mica-js/sdk/fused').DiskWriter;
   /** Firmware project service of the editor (RFC 0026). */

@@ -4,11 +4,13 @@
 - Reference Issues: —（尚未实现）
 - Implementation PR: —（尚未实现）
 
-规定 `.sch` 第二版中的器件身份、二维摆放、显式连接、依赖锁定、运行显示、实例视图布局及同级 `device-data/` 目录。本版把电气与展示保存为一份 2D 文档；3D 文档采用独立合同，当前不定义。本合同尚未实现。MUST / MUST NOT 为强制要求，SHOULD 为推荐，MAY 为可选。
+规定 `.sch` 第二版中的器件身份、二维摆放、显式连接、依赖锁定、运行显示、实例视图布局及同级 `deviceData/` 目录。本版把电气与展示保存为一份 2D 文档；3D 文档采用独立合同，当前不定义。本合同尚未实现。MUST / MUST NOT 为强制要求，SHOULD 为推荐，MAY 为可选。
 
 修订（2026-11-17）：按 [RFC 0026](./0026-firmware-properties.md) 增加程序引用，装载方式由锁定清单决定；既有固件引用继续有效。增加 `designatorOffset` 保存独立拖动的位号位置，相关交互已在本地实现，尚未关联实现 PR。
 
 修订（2026-12-06）：新增与 `.sch` 同级的 `device-data/` 目录与 `DeviceDataReference` 引用，用于存放和引用器件数据；同步调整 `disk` 引用说明。
+
+修订（2026-12-07）：将器件数据目录从 `device-data/` 更名为 `deviceData/`；引用 `mode` 保持 `device-data`，既有 `.sch` 引用不变，项目目录需同步重命名。
 
 ## 声明
 
@@ -26,8 +28,8 @@
 | `display`      | object  | 否   | 运行展示配置                                 |
 
 - 文件是 UTF-8 JSON 单对象，拒绝重复 JSON 键、未知结构字段和非有限数值。
-- 宿主维护文档身份、`.sch` 存储位置及同级 `device-data/` 目录；编辑器接收文档数据，文档内实例使用独立稳定 ID。
-- 与 `.sch` 文件同级的 `device-data/` 目录用于存放该文档的器件数据文件，按需存在且仅包含普通文件；路径采用区分大小写的目录根相对 POSIX 路径，拒绝空路径、前导 `/`、空段、`.`、`..`、反斜杠及规范化后越界的路径。
+- 宿主维护文档身份、`.sch` 存储位置及同级 `deviceData/` 目录；编辑器接收文档数据，文档内实例使用独立稳定 ID。
+- 与 `.sch` 文件同级的 `deviceData/` 目录用于存放该文档的器件数据文件，按需存在且仅包含普通文件；路径采用区分大小写的目录根相对 POSIX 路径，拒绝空路径、前导 `/`、空段、`.`、`..`、反斜杠及规范化后越界的路径。
 - 实例、节点、导线、标签、参考源的 ID 为全篇唯一的 UUID v4；位号与网名独立保存。
 - 每个依赖键是由清单 `publisher` 与 `name` 派生的完整 `publisher:name`，锁定精确发行版本与发布文件清单摘要，语义见 [RFC 0020](./0020-unified-device-package.md)。
 - 同一 ID 在文档内解析为一个版本，实例 `device` 保存同一完整器件 ID，不拆分保存发布者、名称或下载地址。
@@ -78,7 +80,7 @@ interface FusedInstance {
 
 - `PropertyValue` 使用 [RFC 0009](./0009-device-properties.md) 的持久属性值，包资源按 [RFC 0020](./0020-unified-device-package.md) 扩展，程序按 [RFC 0026](./0026-firmware-properties.md) 扩展，`device-data` 引用按 [RFC 0029](./0029-disk-properties.md) 扩展。
 - `project` 仅用于 `program`；BIN 允许空间与基址覆盖，HEX 仅允许空间覆盖，省略覆盖使用属性 `defaults`；ELF 和文件集拒绝覆盖。装载方式来自属性声明，不写入引用。
-- `device-data` 引用同级 `device-data/` 目录中的器件数据文件，保存相对于该目录的非空 POSIX `path`；`disk` 的非 `null` 值仅接受 `device-data` 引用，字段见 [RFC 0029](./0029-disk-properties.md#来源与实例覆盖)。
+- `device-data` 模式引用同级 `deviceData/` 目录中的器件数据文件，保存相对于该目录的非空 POSIX `path`；`disk` 的非 `null` 值仅接受 `device-data` 引用，字段见 [RFC 0029](./0029-disk-properties.md#来源与实例覆盖)。
 - `package` 指包内文件或程序根目录。`asset` 保存资产身份与名称，程序文件名带格式扩展名，文件集资产为 ZIP。项目保存非空 `projectId` 与可选展示名称 `name`，解析失败保留引用，产物与打开状态属于会话。
 - 坐标单位是场景 mm，`x` 向右、`y` 向下，旋转为顺时针度数，绕器件局部原点。
 - 自由展示对象的区域同样使用场景单位表达布局，不推断其具有真实封装尺寸。
@@ -189,7 +191,7 @@ interface FusedDocument {
 
 ### 编辑与推导
 
-- 打开校验以只读方式解析 `.sch` 与 `device-data/` 引用，保留原始文件和数据；`device-data/` 文件的写入时机由对应属性合同规定。
+- 打开校验以只读方式解析 `.sch` 与 `deviceData/` 引用，保留原始文件和数据；`deviceData/` 文件的写入时机由对应属性合同规定。
 - 先解析包和全部引用，再根据显式连接边构造连通分量，按网名合并，最后附加参考电压。
 - 每个推导网络包含去重后的器件引脚；纯绘图分量保留诊断和几何，但不创建电气节点。
 - 孤立的引脚若被标签或参考显式引用，也参与对应电气节点的构造。

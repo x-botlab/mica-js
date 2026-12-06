@@ -152,7 +152,7 @@ export interface IWorkbenchOptions {
   readonly document: FusedDocument;
   readonly saveDocument?: (document: FusedDocument) => Promise<void>;
   readonly assetProvider?: IAssetProvider;
-  /** Document sibling `device-data/` access for `disk` properties (RFC 0029). */
+  /** Document sibling `deviceData/` access for `disk` properties (RFC 0029). */
   readonly deviceData?: IDeviceDataProvider;
   readonly deviceProvider: IDeviceProvider;
   /** Defaults to `compatible` when the device provider supports version resolution. */

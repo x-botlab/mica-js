@@ -20,7 +20,7 @@ function provider(overrides = {}) {
   });
 }
 
-test('reads and writes device-data files as independent copies', async () => {
+test('reads and writes deviceData files as independent copies', async () => {
   const store = provider();
   const first = await store.read('U4_EEPROM.bin');
   assert.deepEqual([...first], [1, 2, 3]);
@@ -29,7 +29,7 @@ test('reads and writes device-data files as independent copies', async () => {
 
   await store.write('U4_EEPROM.bin', Uint8Array.of(4, 5, 6));
   assert.deepEqual([...(await store.read('U4_EEPROM.bin'))], [4, 5, 6]);
-  await assert.rejects(store.read('missing.bin'), /device-data\/不存在/);
+  await assert.rejects(store.read('missing.bin'), /deviceData\/不存在/);
 });
 
 test('persists files across providers and imports under a unique path', async () => {

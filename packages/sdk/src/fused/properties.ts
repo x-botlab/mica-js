@@ -3,7 +3,7 @@
  *
  * Every declared property is resolved from the document override or the manifest default before a
  * model factory runs: resources become independent byte snapshots, firmware becomes a parsed
- * read-only image, `disk` images are captured through the device-data reader, and scalar values are
+ * read-only image, `disk` images are captured through the deviceData reader, and scalar values are
  * checked against the descriptor constraints. The same resolution feeds the board (IR-declared
  * plain properties) and the model snapshot.
  */
@@ -57,10 +57,10 @@ export interface ResourceRequest {
 /** Explicit resolver of asset-library property resources. */
 export type ResourceResolver = (request: ResourceRequest) => Promise<Uint8Array>;
 
-/** Reads one raw image from the document's `device-data/` directory (RFC 0029). */
+/** Reads one raw image from the document's `deviceData/` directory (RFC 0029). */
 export type DiskReader = (path: string, signal?: AbortSignal) => Promise<Uint8Array>;
 
-/** Replaces one `device-data/` file with the final session image (RFC 0029). */
+/** Replaces one `deviceData/` file with the final session image (RFC 0029). */
 export type DiskWriter = (path: string, bytes: Uint8Array) => Promise<void>;
 
 export interface WritableDisk {
@@ -89,7 +89,7 @@ export interface PropertyResolutionInput {
   /** Property declarations of the model IR, keyed by name. */
   readonly irProperties: ReadonlyMap<string, ValueTypeIR>;
   readonly resolveResource?: ResourceResolver;
-  /** Reads the document's `device-data/` images; required for a non-null disk. */
+  /** Reads the document's `deviceData/` images; required for a non-null disk. */
   readonly readDisk?: DiskReader;
   readonly programs?: ProgramSources;
   readonly signal?: AbortSignal;
@@ -565,7 +565,7 @@ async function resolveDisk(
     problems.push(
       problem(
         'disk/source-resolve-failed',
-        `Property "${name}" could not read device-data "${raw.path}": ${messageOf(cause)}`,
+        `Property "${name}" could not read deviceData "${raw.path}": ${messageOf(cause)}`,
         pointer,
       ),
     );

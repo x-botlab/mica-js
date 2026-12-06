@@ -10,6 +10,8 @@
 
 修订（2026-12-06）：随 [RFC 0029](./0029-disk-properties.md) 将 `disk` 镜像迁移至文档同级 `device-data/` 目录，移除 `IAssetProvider` 中面向 `disk` 的 `getFileHandle` 与项目资产目录绑定要求，并新增 `deviceData` 宿主入口。
 
+修订（2026-12-07）：文档同级目录更名为 `deviceData/`；宿主入口名 `deviceData` 不变。
+
 ## 声明
 
 创建工作台时提供下列宿主字段；其余编辑器能力见 [RFC 0025](./0025-fused-runtime.md)。
@@ -19,7 +21,7 @@
 | `document`            | FusedDocument              | 是   | 初始文档数据，框架校验并捕获独立只读快照                             |
 | `saveDocument`        | function                   | 否   | `(document: FusedDocument) => Promise<void>`，完成表示保存此快照成功 |
 | `assetProvider`       | IAssetProvider             | 否   | 已保存资产引用读取和用户主动选择的宿主能力                           |
-| `deviceData`          | IDeviceDataProvider        | 否   | 文档同级 `device-data/` 目录的读取、写入及选择/导入入口，见 RFC 0029 |
+| `deviceData`          | IDeviceDataProvider        | 否   | 文档同级 `deviceData/` 目录的读取、写入及选择/导入入口，见 RFC 0029  |
 | `deviceVersionPolicy` | `'compatible' \| 'locked'` | 否   | 默认 `compatible`；注册表只提供精确读取时，行为等同于 `locked`       |
 
 ```ts
@@ -102,4 +104,4 @@ interface IDeviceDataProvider {
 - 包资源与选择过滤由 [RFC 0020](./0020-unified-device-package.md) 规定。
 - 项目选择、推荐模板 ID 透传及运行快照由 [RFC 0025](./0025-fused-runtime.md) 规定。
 - 程序格式、文件集与装载额度由 [RFC 0026](./0026-firmware-properties.md) 规定。
-- 文档同级 `device-data/` 目录由 [RFC 0024](./0024-fused-schematic-format.md) 规定，`disk` 镜像的选择、读取与仿真结束回写由 [RFC 0029](./0029-disk-properties.md) 规定。
+- 文档同级 `deviceData/` 目录由 [RFC 0024](./0024-fused-schematic-format.md) 规定，`disk` 镜像的选择、读取与仿真结束回写由 [RFC 0029](./0029-disk-properties.md) 规定。

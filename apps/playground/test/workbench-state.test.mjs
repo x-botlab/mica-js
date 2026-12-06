@@ -5,7 +5,7 @@ import { stateSeeds } from '../scripts/workbench-state.mjs';
 /**
  * 状态种子推导：
  *
- * - 只认声明了 `maxBytes` 的 `binary` 属性；`disk` 属性交给 `device-data/` 宿主，不生成种子。
+ * - 只认声明了 `maxBytes` 的 `binary` 属性；`disk` 属性交给 `deviceData/` 宿主，不生成种子。
  * - 属性、无参 binary 方法、binary 事件都唯一时才配对成种子。
  * - 任一维度过剩或缺失都放弃种子，避免把映像写到错误的属性上。
  */
@@ -35,7 +35,7 @@ test('pairs the single binary property with the single binary method and event',
   );
 });
 
-test('ignores disk properties: their persistence belongs to the device-data host', () => {
+test('ignores disk properties: their persistence belongs to the deviceData host', () => {
   assert.deepEqual(
     stateSeeds(
       manifest({

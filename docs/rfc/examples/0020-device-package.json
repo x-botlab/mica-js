@@ -148,7 +148,7 @@
     "storage": {
       "type": "disk",
       "title": "运行镜像",
-      "description": "演示引用同级 device-data 目录的读写 ROM 镜像",
+      "description": "演示引用同级 deviceData 目录的读写 ROM 镜像",
       "access": "read-write",
       "nullable": true,
       "default": null,
