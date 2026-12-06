@@ -24,6 +24,7 @@ import {
   type Scene3DMount,
   type Scene3DOpenResult,
   type Scene3DPose,
+  type Scene3DWaypoint,
 } from './types';
 import { sceneDiagnostic, validateScene3D } from './validation';
 
@@ -172,7 +173,7 @@ function readConnection(
   path: Path,
   diagnostics: FusedDiagnostic[],
 ): Scene3DConnection | undefined {
-  forbidUnknownFields(value, ['id', 'from', 'to', 'color'], path, diagnostics);
+  forbidUnknownFields(value, ['id', 'from', 'to', 'color', 'waypoints'], path, diagnostics);
   const id = readStringField(value, 'id', path, diagnostics, true, { nonEmpty: true });
   if (id !== undefined && !isUuidV4(id)) {
     report(diagnostics, 'schema/invalid-value', 'Connection ID must be a UUID v4.', [
@@ -190,7 +191,54 @@ function readConnection(
     ]);
   }
   if (id === undefined || from === undefined || to === undefined) return undefined;
-  return { id, from, to, ...(color === undefined ? {} : { color }) };
+  const waypoints = readWaypoints(value, path, diagnostics);
+  return {
+    id,
+    from,
+    to,
+    ...(color === undefined ? {} : { color }),
+    ...(waypoints === undefined ? {} : { waypoints }),
+  };
+}
+
+const WAYPOINT_LIMIT = 32;
+
+function readWaypoints(
+  value: Record<string, unknown>,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+): Scene3DWaypoint[] | undefined {
+  const raw = readArrayField(value, 'waypoints', path, diagnostics, false);
+  if (raw === undefined) return undefined;
+  if (raw.length > WAYPOINT_LIMIT) {
+    report(
+      diagnostics,
+      'schema/invalid-value',
+      `At most ${WAYPOINT_LIMIT} waypoints are allowed.`,
+      [...path, 'waypoints'],
+    );
+    return undefined;
+  }
+  const waypoints: Scene3DWaypoint[] = [];
+  raw.forEach((item, index) => {
+    const itemPath = [...path, 'waypoints', String(index)];
+    if (!isRecord(item)) {
+      report(diagnostics, 'schema/invalid-value', 'Expected a waypoint object.', itemPath);
+      return;
+    }
+    forbidUnknownFields(item, ['positionMm'], itemPath, diagnostics);
+    const position = readArrayField(item, 'positionMm', itemPath, diagnostics);
+    const [x, y, z] = position ?? [];
+    if (position?.length !== 3 || !finite(x) || !finite(y) || !finite(z)) {
+      report(diagnostics, 'schema/invalid-value', 'Expected three finite millimetre coordinates.', [
+        ...itemPath,
+        'positionMm',
+      ]);
+      return;
+    }
+    waypoints.push({ positionMm: [x, y, z] });
+  });
+  return waypoints;
 }
 
 function readContactField(
@@ -202,14 +250,19 @@ function readContactField(
   const endpoint = readObjectField(value, key, path, diagnostics);
   if (endpoint === undefined) return undefined;
   const endpointPath = [...path, key];
-  forbidUnknownFields(endpoint, ['instance', 'contact'], endpointPath, diagnostics);
+  forbidUnknownFields(endpoint, ['instance', 'connector', 'contact'], endpointPath, diagnostics);
   const instance = readStringField(endpoint, 'instance', endpointPath, diagnostics, true, {
+    nonEmpty: true,
+  });
+  const connector = readStringField(endpoint, 'connector', endpointPath, diagnostics, false, {
     nonEmpty: true,
   });
   const contact = readStringField(endpoint, 'contact', endpointPath, diagnostics, true, {
     nonEmpty: true,
   });
-  return instance === undefined || contact === undefined ? undefined : { instance, contact };
+  return instance === undefined || contact === undefined
+    ? undefined
+    : { instance, ...(connector === undefined ? {} : { connector }), contact };
 }
 
 function readPoseField(

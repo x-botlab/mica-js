@@ -19,6 +19,7 @@ export function create(ctx) {
   addBox('foot', 'base', '#4e6074', [-21, 0, -20], [21, 7, 20]);
   addBox('column', 'base', '#657e96', [-7, 7, -10], [7, 50, 8]);
   addBox('platform', 'wrist', '#a49b8b', [-12, -5, -10], [12, 5, 10]);
+  ctx.addContact({ id: 'ground-pad', body: 'base', positionMm: [18, 3, 18] });
   return {};
 
   function addBox(id, body, color, [x, y, z], [X, Y, Z]) {

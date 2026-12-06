@@ -26,7 +26,14 @@ export interface Scene3DMount {
 
 export interface Scene3DContactEndpoint {
   readonly instance: string;
+  /** Physical connector ID; omitted for contacts registered directly on the instance. */
+  readonly connector?: string;
   readonly contact: string;
+}
+
+export interface Scene3DWaypoint {
+  /** Manual bend point in millimetres, relative to the `from` instance root frame. */
+  readonly positionMm: readonly [number, number, number];
 }
 
 export interface Scene3DConnection {
@@ -34,6 +41,8 @@ export interface Scene3DConnection {
   readonly from: Scene3DContactEndpoint;
   readonly to: Scene3DContactEndpoint;
   readonly color?: string;
+  /** Manual route; omitted or empty keeps automatic routing. */
+  readonly waypoints?: readonly Scene3DWaypoint[];
 }
 
 export interface Scene3DDocument {

@@ -2,7 +2,13 @@ import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Emitter, type Disposable } from '@mica-js/core/lifecycle';
 import type { DeviceLock, DevicePropertyDescriptor, PropertyValue } from '@mica-js/document/fused';
-import type { Scene3DDocument, Scene3DMount, Scene3DPose } from '@mica-js/document/scene-3d';
+import type {
+  Scene3DDocument,
+  Scene3DContactEndpoint,
+  Scene3DMount,
+  Scene3DPose,
+  Scene3DWaypoint,
+} from '@mica-js/document/scene-3d';
 import type { RuntimeModelClient } from '@mica-js/sdk/fused';
 import {
   createView3DSession,
@@ -46,7 +52,12 @@ import { applyPose, IDENTITY_POSE, RenderScene } from './render-scene';
 import { ObjectTree } from './object-tree';
 import { FramePicker } from './frame-picker';
 import type { PlacementKind } from './placement';
-import { createViewport, type Scene3DCamera, type Scene3DTool } from './viewport';
+import {
+  createViewport,
+  type Scene3DCamera,
+  type Scene3DTool,
+  type Scene3DWaypointPoint,
+} from './viewport';
 
 export interface Scene3DRun {
   getModel(instanceId: string): RuntimeModelClient | undefined;
@@ -77,6 +88,32 @@ export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
 
 export interface Scene3DCommandMap extends WorkbenchCommandBase {
   'scene3d.setTool': IWorkbenchCommand<{ readonly tool: Scene3DTool }>;
+  'scene3d.connect': IWorkbenchCommand<
+    {
+      readonly from: Scene3DContactEndpoint;
+      readonly to: Scene3DContactEndpoint;
+      readonly color?: string;
+    },
+    string
+  >;
+  'scene3d.disconnect': IWorkbenchCommand<{ readonly id: string }>;
+  'scene3d.addWaypoint': IWorkbenchCommand<{
+    readonly id: string;
+    readonly positionMm: Scene3DWaypointPoint;
+    /** Insertion index along the current route; appended when omitted. */
+    readonly index?: number;
+  }>;
+  'scene3d.moveWaypoint': IWorkbenchCommand<{
+    readonly id: string;
+    readonly index: number;
+    readonly positionMm: Scene3DWaypointPoint;
+  }>;
+  'scene3d.removeWaypoint': IWorkbenchCommand<{ readonly id: string; readonly index: number }>;
+  'scene3d.setWaypoints': IWorkbenchCommand<{
+    readonly id: string;
+    readonly waypoints: readonly Scene3DWaypointPoint[];
+  }>;
+  'scene3d.resetRoute': IWorkbenchCommand<{ readonly id: string }>;
   'scene3d.setCamera': IWorkbenchCommand<{ readonly camera: Scene3DCamera }>;
   'scene3d.fit': IWorkbenchCommand;
   'scene3d.select': IWorkbenchCommand<{ readonly ids: readonly string[] }>;
@@ -123,6 +160,29 @@ export interface Scene3DWorkbench
 
 type CommandHandler = (params: unknown) => unknown | Promise<unknown>;
 type CommandHandlers = Readonly<Record<string, CommandHandler>>;
+
+function sameEndpoint(a: Scene3DContactEndpoint, b: Scene3DContactEndpoint): boolean {
+  return a.instance === b.instance && a.connector === b.connector && a.contact === b.contact;
+}
+
+const CALLOUT_WIDTH = 190;
+const CALLOUT_HEIGHT = 56;
+
+/** Places the screen-space callout near a pad and bends the leader towards its edge. */
+function calloutLayout(x: number, y: number, host: HTMLElement | null) {
+  const width = host?.clientWidth ?? 0;
+  const height = host?.clientHeight ?? 0;
+  const right = x + 28 + CALLOUT_WIDTH <= width - 8 || x < width / 2;
+  const left = right ? x + 28 : Math.max(8, x - CALLOUT_WIDTH - 28);
+  const top = Math.min(
+    Math.max(y - CALLOUT_HEIGHT - 16, 8),
+    Math.max(8, height - CALLOUT_HEIGHT - 8),
+  );
+  const elbowY = top + 12;
+  const elbowX = right ? left - 12 : left + CALLOUT_WIDTH + 12;
+  const endX = right ? left : left + CALLOUT_WIDTH;
+  return { left, top, points: `${x},${y} ${elbowX},${elbowY} ${endX},${elbowY}` };
+}
 
 export async function createScene3DWorkbench(
   host: HTMLElement,
@@ -290,6 +350,47 @@ export async function createScene3DWorkbench(
     preview?.dispose();
   }
 
+  function contactAt(endpoint: Scene3DContactEndpoint) {
+    const contact = session.renderScene.placements
+      .get(endpoint.instance)
+      ?.contacts.find(({ id }) => id === endpoint.contact);
+    if (contact === undefined)
+      throw new Error(`找不到触点 ${endpoint.instance}/${endpoint.contact}`);
+    if (endpoint.connector !== undefined && contact.connector !== endpoint.connector)
+      throw new Error(`触点 ${endpoint.contact} 不属于接插件 ${endpoint.connector}`);
+    return contact;
+  }
+
+  const WAYPOINT_LIMIT = 32;
+
+  function waypointAt(positionMm: Scene3DWaypointPoint): Scene3DWaypoint {
+    if (!positionMm.every((value) => Number.isFinite(value)))
+      throw new Error('拐点坐标必须是有限数值');
+    return { positionMm: [positionMm[0], positionMm[1], positionMm[2]] };
+  }
+
+  function commitWaypoints(id: string, change: (waypoints: Scene3DWaypoint[]) => void) {
+    const connection = session.document.connections.find((candidate) => candidate.id === id);
+    if (connection === undefined) throw new Error(`找不到导线 ${id}`);
+    const waypoints = (connection.waypoints ?? []).map(({ positionMm }) => waypointAt(positionMm));
+    change(waypoints);
+    if (waypoints.length > WAYPOINT_LIMIT) throw new Error(`导线最多 ${WAYPOINT_LIMIT} 个拐点`);
+    return perform(() =>
+      session.replaceDocument({
+        ...session.document,
+        connections: session.document.connections.map((candidate) => {
+          if (candidate.id !== id) return candidate;
+          if (waypoints.length === 0) {
+            const rest = { ...candidate };
+            delete rest.waypoints;
+            return rest;
+          }
+          return { ...candidate, waypoints };
+        }),
+      }),
+    );
+  }
+
   const factoryHandlers: CommandHandlers = {
     'workbench.openContainer': (params) => openContainer((params as { readonly id: string }).id),
     'workbench.closeContainer': () => openContainer(undefined),
@@ -372,6 +473,89 @@ export async function createScene3DWorkbench(
           }),
         }),
       );
+    },
+    'scene3d.connect': (params) => {
+      const { from, to, color } = params as {
+        readonly from: Scene3DContactEndpoint;
+        readonly to: Scene3DContactEndpoint;
+        readonly color?: string;
+      };
+      for (const endpoint of [from, to]) contactAt(endpoint);
+      if (sameEndpoint(from, to)) throw new Error('不能把触点接到自身');
+      if (
+        session.document.connections.some(
+          (connection) =>
+            (sameEndpoint(connection.from, from) && sameEndpoint(connection.to, to)) ||
+            (sameEndpoint(connection.from, to) && sameEndpoint(connection.to, from)),
+        )
+      )
+        throw new Error('这两个触点之间已经有导线');
+      const id = crypto.randomUUID();
+      return perform(() =>
+        session.replaceDocument({
+          ...session.document,
+          connections: [
+            ...session.document.connections,
+            { id, from, to, ...(color === undefined ? {} : { color }) },
+          ],
+        }),
+      ).then(() => id);
+    },
+    'scene3d.disconnect': (params) => {
+      const { id } = params as { readonly id: string };
+      if (!session.document.connections.some((connection) => connection.id === id))
+        throw new Error(`找不到导线 ${id}`);
+      return perform(() =>
+        session.replaceDocument({
+          ...session.document,
+          connections: session.document.connections.filter((connection) => connection.id !== id),
+        }),
+      );
+    },
+    'scene3d.addWaypoint': (params) => {
+      const { id, positionMm, index } = params as {
+        readonly id: string;
+        readonly positionMm: Scene3DWaypointPoint;
+        readonly index?: number;
+      };
+      return commitWaypoints(id, (waypoints) => {
+        const at = Math.max(0, Math.min(index ?? waypoints.length, waypoints.length));
+        waypoints.splice(at, 0, waypointAt(positionMm));
+      });
+    },
+    'scene3d.moveWaypoint': (params) => {
+      const { id, index, positionMm } = params as {
+        readonly id: string;
+        readonly index: number;
+        readonly positionMm: Scene3DWaypointPoint;
+      };
+      return commitWaypoints(id, (waypoints) => {
+        if (waypoints[index] === undefined) throw new Error(`找不到拐点 ${index}`);
+        waypoints[index] = waypointAt(positionMm);
+      });
+    },
+    'scene3d.removeWaypoint': (params) => {
+      const { id, index } = params as { readonly id: string; readonly index: number };
+      return commitWaypoints(id, (waypoints) => {
+        if (waypoints[index] === undefined) throw new Error(`找不到拐点 ${index}`);
+        waypoints.splice(index, 1);
+      });
+    },
+    'scene3d.setWaypoints': (params) => {
+      const { id, waypoints } = params as {
+        readonly id: string;
+        readonly waypoints: readonly Scene3DWaypointPoint[];
+      };
+      return commitWaypoints(id, (list) => {
+        list.length = 0;
+        for (const point of waypoints) list.push(waypointAt(point));
+      });
+    },
+    'scene3d.resetRoute': (params) => {
+      const { id } = params as { readonly id: string };
+      return commitWaypoints(id, (waypoints) => {
+        waypoints.length = 0;
+      });
     },
   };
 
@@ -486,6 +670,7 @@ const TOOLS = [
   { id: 'select', title: '选择', icon: 'cursor' },
   { id: 'translate', title: '移动', icon: 'move' },
   { id: 'rotate', title: '旋转', icon: 'discard' },
+  { id: 'wire', title: '接线', icon: 'plug' },
 ] as const;
 
 function Workbench({
@@ -541,6 +726,18 @@ function Workbench({
   >();
   const [placementTarget, setPlacementTarget] = useState<Scene3DMount['parent']>();
   const [placementKind, setPlacementKind] = useState<PlacementKind>();
+  const [pendingWire, setPendingWire] = useState<Scene3DContactEndpoint>();
+  const [selectedWire, setSelectedWire] = useState<string>();
+  const [hoverContact, setHoverContact] = useState<{
+    readonly endpoint: Scene3DContactEndpoint;
+    readonly x: number;
+    readonly y: number;
+  }>();
+  const [hoverWireCallout, setHoverWireCallout] = useState<{
+    readonly id: string;
+    readonly x: number;
+    readonly y: number;
+  }>();
   const [jointPreview, setJointPreview] = useState<{
     readonly scene: RenderScene;
     readonly instance: string;
@@ -593,8 +790,58 @@ function Workbench({
       controls.openContainer('mica.inspector');
   }
 
-  const handlers = useRef({ select, transform, place });
-  handlers.current = { select, transform, place };
+  function hover(endpoint: Scene3DContactEndpoint | undefined, x: number, y: number) {
+    if (endpoint === undefined) {
+      setHoverContact(undefined);
+      return;
+    }
+    const width = viewportHost.current?.clientWidth ?? 0;
+    const height = viewportHost.current?.clientHeight ?? 0;
+    setHoverContact({
+      endpoint,
+      x: Math.min(x, Math.max(0, width - 8)),
+      y: Math.min(y, Math.max(0, height - 8)),
+    });
+  }
+
+  function hoverWire(id: string | undefined, x: number, y: number) {
+    setHoverWireCallout(
+      id === undefined
+        ? undefined
+        : {
+            id,
+            x: Math.min(x, Math.max(0, viewportHost.current?.clientWidth ?? x)),
+            y: Math.min(y, Math.max(0, viewportHost.current?.clientHeight ?? y)),
+          },
+    );
+  }
+
+  const handlers = useRef({
+    select,
+    transform,
+    place,
+    wire,
+    selectWire,
+    hover,
+    hoverWire,
+    addWaypoint,
+    moveWaypoint,
+    removeWaypoint,
+    setWaypoints,
+  });
+  handlers.current = {
+    select,
+    transform,
+    place,
+    wire,
+    selectWire,
+    hover,
+    hoverWire,
+    addWaypoint,
+    moveWaypoint,
+    removeWaypoint,
+    setWaypoints,
+  };
   function transform(id: string, pose: Scene3DPose, commit: boolean) {
     if (!commit) {
       setDraftPose(pose);
@@ -624,10 +871,19 @@ function Workbench({
         endTransform: () => setDraftPose(undefined),
         preview: setPlacementKind,
         place: (pose) => handlers.current.place(pose),
+        wire: (endpoint, waypoints) => handlers.current.wire(endpoint, waypoints),
+        selectWire: (id) => handlers.current.selectWire(id),
+        addWaypoint: (id, positionMm, index) => handlers.current.addWaypoint(id, positionMm, index),
+        moveWaypoint: (id, index, positionMm) =>
+          handlers.current.moveWaypoint(id, index, positionMm),
+        removeWaypoint: (id, index) => handlers.current.removeWaypoint(id, index),
+        setWaypoints: (id, waypoints) => handlers.current.setWaypoints(id, waypoints),
+        hover: (endpoint, x, y) => handlers.current.hover(endpoint, x, y),
+        hoverWire: (id, x, y) => handlers.current.hoverWire(id, x, y),
       });
       viewport.current = value;
       setInvalidation(value.invalidate);
-      value.setScene(session.renderScene);
+      value.setScene(session.renderScene, session.document.connections);
       value.fit();
       return () => {
         setInvalidation(undefined);
@@ -645,9 +901,12 @@ function Workbench({
   const disabled = busy || running;
   const placing = placement?.base === document ? placement : undefined;
   useLayoutEffect(() => {
-    viewport.current?.setScene(scene);
+    viewport.current?.setScene(scene, document.connections);
     viewport.current?.setSelection(activeId, disabled ? 'select' : tool);
-  }, [scene, activeId, disabled, tool]);
+  }, [scene, activeId, disabled, tool, document.connections]);
+  useLayoutEffect(() => {
+    viewport.current?.setWiring(pendingWire, selectedWire);
+  }, [pendingWire, selectedWire, scene]);
   useLayoutEffect(() => {
     viewport.current?.setDebug(activeContainer === 'mica.debug' ? document.connections : undefined);
   }, [scene, activeContainer, document.connections]);
@@ -679,6 +938,16 @@ function Workbench({
     }
   }
   const label = (id: string) => labels.get(id) ?? id;
+  const activeWire =
+    selectedWire === undefined
+      ? undefined
+      : document.connections.find(({ id }) => id === selectedWire);
+  const hoveredContact =
+    hoverContact === undefined
+      ? undefined
+      : scene.placements
+          .get(hoverContact.endpoint.instance)
+          ?.contacts.find(({ id }) => id === hoverContact.endpoint.contact);
 
   async function preparePlacement(lock: DeviceLock): Promise<string> {
     const { id: device, version, integrity } = lock;
@@ -819,6 +1088,131 @@ function Workbench({
     select(undefined);
   }
 
+  function removeWire(id: string) {
+    action(() => applyRemoveWire(id));
+  }
+
+  async function applyRemoveWire(id: string) {
+    await session.replaceDocument({
+      ...document,
+      connections: document.connections.filter((connection) => connection.id !== id),
+    });
+    setSelectedWire(undefined);
+  }
+
+  function wire(endpoint: Scene3DContactEndpoint, waypoints?: readonly Scene3DWaypointPoint[]) {
+    if (disabled) return;
+    const current = pendingWire;
+    if (current === undefined) {
+      setPendingWire(endpoint);
+      return;
+    }
+    setPendingWire(undefined);
+    if (sameEndpoint(current, endpoint)) return;
+    for (const side of [current, endpoint]) {
+      const contact = scene.placements
+        .get(side.instance)
+        ?.contacts.find(({ id }) => id === side.contact);
+      if (contact === undefined) {
+        report(new Error(`找不到触点 ${side.instance}/${side.contact}`));
+        return;
+      }
+      if (side.connector !== undefined && contact.connector !== side.connector) {
+        report(new Error(`触点 ${side.contact} 不属于接插件 ${side.connector}`));
+        return;
+      }
+    }
+    const exists = document.connections.some(
+      ({ from, to }) =>
+        (sameEndpoint(from, current) && sameEndpoint(to, endpoint)) ||
+        (sameEndpoint(from, endpoint) && sameEndpoint(to, current)),
+    );
+    if (exists) {
+      report(new Error('这两个触点之间已经有导线'));
+      return;
+    }
+    const id = crypto.randomUUID();
+    action(async () => {
+      await session.replaceDocument({
+        ...document,
+        connections: [
+          ...document.connections,
+          {
+            id,
+            from: current,
+            to: endpoint,
+            ...(waypoints === undefined || waypoints.length === 0
+              ? {}
+              : { waypoints: waypoints.map((positionMm) => ({ positionMm })) }),
+          },
+        ],
+      });
+      setSelectedWire(id);
+    });
+  }
+
+  function addWaypoint(id: string, positionMm: Scene3DWaypointPoint, index: number) {
+    setError(undefined);
+    void controls
+      .runCommand('scene3d.addWaypoint', { id, positionMm, index })
+      .catch((cause: unknown) => report(cause));
+  }
+
+  function moveWaypoint(id: string, index: number, positionMm: Scene3DWaypointPoint) {
+    setError(undefined);
+    void controls
+      .runCommand('scene3d.moveWaypoint', { id, index, positionMm })
+      .catch((cause: unknown) => report(cause));
+  }
+
+  function removeWaypoint(id: string, index: number) {
+    setError(undefined);
+    void controls
+      .runCommand('scene3d.removeWaypoint', { id, index })
+      .catch((cause: unknown) => report(cause));
+  }
+
+  function setWaypoints(id: string, waypoints: readonly Scene3DWaypointPoint[]) {
+    setError(undefined);
+    void controls
+      .runCommand('scene3d.setWaypoints', { id, waypoints })
+      .catch((cause: unknown) => report(cause));
+  }
+
+  function resetRoute(id: string) {
+    setError(undefined);
+    void controls.runCommand('scene3d.resetRoute', { id }).catch((cause: unknown) => report(cause));
+  }
+
+  function selectWire(id: string | undefined) {
+    setSelectedWire(id);
+    if (id !== undefined) setSelection(undefined);
+  }
+
+  useLayoutEffect(() => {
+    if (tool === 'wire') return;
+    setPendingWire(undefined);
+    setSelectedWire(undefined);
+    setHoverContact(undefined);
+    setHoverWireCallout(undefined);
+  }, [tool]);
+
+  useLayoutEffect(() => {
+    const contactExists = (endpoint: Scene3DContactEndpoint) =>
+      scene.placements.get(endpoint.instance)?.contacts.some(({ id }) => id === endpoint.contact) ??
+      false;
+    if (pendingWire !== undefined && !contactExists(pendingWire)) setPendingWire(undefined);
+    if (hoverContact !== undefined && !contactExists(hoverContact.endpoint))
+      setHoverContact(undefined);
+    if (selectedWire !== undefined && !document.connections.some(({ id }) => id === selectedWire))
+      setSelectedWire(undefined);
+    if (
+      hoverWireCallout !== undefined &&
+      !document.connections.some(({ id }) => id === hoverWireCallout.id)
+    )
+      setHoverWireCallout(undefined);
+  }, [scene, document, pendingWire, selectedWire, hoverContact, hoverWireCallout]);
+
   useLayoutEffect(() => {
     controls.syncContext({
       tool,
@@ -854,6 +1248,17 @@ function Workbench({
     normalizeTheme(options.theme),
     matchMedia('(prefers-color-scheme: dark)').matches,
   );
+  const callout =
+    hoverContact !== undefined
+      ? calloutLayout(hoverContact.x, hoverContact.y, viewportHost.current)
+      : hoverWireCallout === undefined
+        ? undefined
+        : calloutLayout(hoverWireCallout.x, hoverWireCallout.y, viewportHost.current);
+  const wireCallout =
+    hoverWireCallout === undefined
+      ? undefined
+      : document.connections.find(({ id }) => id === hoverWireCallout.id);
+  const calloutPoint = hoverContact ?? hoverWireCallout;
   return (
     <section
       className="mica-scene3d mica-wb-shell"
@@ -868,6 +1273,16 @@ function Workbench({
             cancelPlacement();
           }
           if (event.key === 'Alt') viewport.current?.setFreePlacement(true);
+          return;
+        }
+        if (
+          event.key === 'Escape' &&
+          !event.defaultPrevented &&
+          (pendingWire !== undefined || selectedWire !== undefined)
+        ) {
+          event.preventDefault();
+          setPendingWire(undefined);
+          setSelectedWire(undefined);
           return;
         }
         if (
@@ -897,7 +1312,7 @@ function Workbench({
           event.metaKey ||
           event.shiftKey ||
           disabled ||
-          activeId === undefined ||
+          (selectedWire === undefined && activeId === undefined) ||
           viewport.current?.isTransforming()
         )
           return;
@@ -908,7 +1323,9 @@ function Workbench({
         )
           return;
         event.preventDefault();
-        if (!event.repeat) remove(activeId);
+        if (event.repeat) return;
+        if (selectedWire !== undefined) removeWire(selectedWire);
+        else if (activeId !== undefined) remove(activeId);
       }}
       onKeyUp={(event) => {
         if (event.key === 'Alt') viewport.current?.setFreePlacement(false);
@@ -1005,6 +1422,75 @@ function Workbench({
                 {' · 点击视口确认 · Alt 自由放置 · Esc 取消'}
               </span>
             </div>
+          )}
+          {tool === 'wire' && placing === undefined && (
+            <div className="mica-scene3d-wiring" role="status">
+              {pendingWire !== undefined ? (
+                <>
+                  <span>
+                    {`接线：${label(pendingWire.instance)} · ${pendingWire.contact} → 左键落拐点，点击目标触点结束`}
+                  </span>
+                  <button type="button" onClick={() => setPendingWire(undefined)}>
+                    取消
+                  </button>
+                </>
+              ) : activeWire !== undefined ? (
+                <>
+                  <span>
+                    {`导线：${label(activeWire.from.instance)} · ${activeWire.from.contact} ↔ ${label(activeWire.to.instance)} · ${activeWire.to.contact}`}
+                  </span>
+                  {activeWire.waypoints !== undefined && activeWire.waypoints.length > 0 && (
+                    <button type="button" disabled={busy} onClick={() => resetRoute(activeWire.id)}>
+                      自动布线
+                    </button>
+                  )}
+                  <button type="button" disabled={busy} onClick={() => removeWire(activeWire.id)}>
+                    删除
+                  </button>
+                  <button type="button" onClick={() => setSelectedWire(undefined)}>
+                    取消选择
+                  </button>
+                  <span className="mica-scene3d-hint">
+                    拖箭头移动线段 · 拖动拐点调整 · 双击拐点删除 · 双击导线加拐点
+                  </span>
+                </>
+              ) : (
+                <span>点击触点开始接线 · 点击导线选中 · Delete 删除</span>
+              )}
+            </div>
+          )}
+          {calloutPoint !== undefined && callout !== undefined && (
+            <>
+              <svg className="mica-scene3d-callout-leader" aria-hidden="true">
+                <circle cx={calloutPoint.x} cy={calloutPoint.y} r="2.5" />
+                <polyline points={callout.points} />
+              </svg>
+              <div
+                role="tooltip"
+                className="mica-scene3d-callout"
+                style={{ left: callout.left, top: callout.top }}
+              >
+                {hoverContact !== undefined ? (
+                  <>
+                    <strong>{label(hoverContact.endpoint.instance)}</strong>
+                    <span>
+                      {[hoverContact.endpoint.connector, hoverContact.endpoint.contact]
+                        .filter((part) => part !== undefined)
+                        .join(' · ')}
+                    </span>
+                    {hoveredContact?.pinId !== undefined && (
+                      <span>引脚 {hoveredContact.pinId}</span>
+                    )}
+                  </>
+                ) : wireCallout !== undefined ? (
+                  <>
+                    <strong>导线</strong>
+                    <span>{`${label(wireCallout.from.instance)} · ${wireCallout.from.connector === undefined ? wireCallout.from.contact : `${wireCallout.from.connector}/${wireCallout.from.contact}`}`}</span>
+                    <span>{`↔ ${label(wireCallout.to.instance)} · ${wireCallout.to.connector === undefined ? wireCallout.to.contact : `${wireCallout.to.connector}/${wireCallout.to.contact}`}`}</span>
+                  </>
+                ) : null}
+              </div>
+            </>
           )}
           {error !== undefined && activeContainer !== 'mica.problems' && (
             <div role="alert" className="mica-scene3d-error">

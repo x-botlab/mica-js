@@ -30,17 +30,26 @@ const redo = element('scene-redo', HTMLButtonElement);
 const save = element('scene-save', HTMLButtonElement);
 const base = `${import.meta.env.BASE_URL}components/scene-3d/`;
 const debugDemo = new URLSearchParams(location.search).get('demo') === 'wrist';
-const key = `mica-playground-scene-3d-v1${debugDemo ? '-wrist' : ''}`;
 const identity = [0, 0, 0, 1] as const;
 const ramp = '11111111-1111-4111-8111-111111111111';
 const board = '22222222-2222-4222-8222-222222222222';
 const arm = '33333333-3333-4333-8333-333333333333';
 const probe = '44444444-4444-4444-8444-444444444444';
+const servo = '99999999-9999-4999-8999-999999999999';
 
 async function checkedFetch(url: string) {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${url} · HTTP ${response.status}`);
   return response;
+}
+
+/** Rebuilt demo packages get new integrity values, so stale saved scenes must not reuse them. */
+function catalogFingerprint(items: readonly CatalogItem[]): string {
+  const text = items.map(({ lock }) => `${lock.id}@${lock.version}:${lock.integrity}`).join('|');
+  let hash = 0;
+  for (let index = 0; index < text.length; index += 1)
+    hash = (hash * 31 + text.charCodeAt(index)) >>> 0;
+  return hash.toString(36);
 }
 
 async function loadModule(source: Uint8Array): Promise<unknown> {
@@ -54,6 +63,7 @@ async function loadModule(source: Uint8Array): Promise<unknown> {
 
 try {
   const assets: CatalogItem[] = await (await checkedFetch(`${base}catalog.json`)).json();
+  const key = `mica-playground-scene-3d-v2${debugDemo ? '-wrist' : ''}-${catalogFingerprint(assets)}`;
   const registry: DeviceRegistry = {
     async open(lock) {
       const item = assets.find(
@@ -81,6 +91,11 @@ try {
     instances: [
       { id: ramp, device: 'demo:ramp', pose: { positionMm: [0, 0, 0], orientation: identity } },
       { id: board, device: 'demo:stm32' },
+      {
+        id: servo,
+        device: 'demo:servo',
+        pose: { positionMm: [85, 0, 30], orientation: identity },
+      },
     ],
     mounts: [
       {
@@ -110,9 +125,15 @@ try {
         connections: [
           {
             id: '55555555-5555-4555-8555-555555555555',
-            from: { instance: board, contact: 'ground-pad' },
+            from: { instance: board, connector: 'header', contact: 'ground-pad' },
             to: { instance: probe, contact: 'ground-pad' },
             color: '#ffa353',
+          },
+          {
+            id: '77777777-7777-4777-8777-777777777777',
+            from: { instance: board, contact: 'ground-pad' },
+            to: { instance: arm, contact: 'ground-pad' },
+            color: '#67c7ff',
           },
         ],
       }
@@ -143,6 +164,7 @@ try {
           },
           { id: 'board', device: 'demo:stm32' },
           { id: 'probe', device: 'demo:probe' },
+          { id: 'probe2', device: 'demo:probe' },
         ],
         mounts: [
           {
@@ -155,12 +177,23 @@ try {
             parent: { instance: 'chassis', body: 'deck' },
             localPose: { positionMm: [20, 0, 12], orientation: identity },
           },
+          {
+            child: 'probe2',
+            parent: { instance: 'chassis', body: 'deck' },
+            localPose: { positionMm: [20, 0, -12], orientation: identity },
+          },
         ],
         connections: [
           {
             id: '66666666-6666-4666-8666-666666666666',
-            from: { instance: 'board', contact: 'ground-pad' },
+            from: { instance: 'board', connector: 'header', contact: 'ground-pad' },
             to: { instance: 'probe', contact: 'ground-pad' },
+            color: '#202020',
+          },
+          {
+            id: '88888888-8888-4888-8888-888888888888',
+            from: { instance: 'board', connector: 'header', contact: 'ground-pad-2' },
+            to: { instance: 'probe2', contact: 'ground-pad' },
             color: '#202020',
           },
         ],

@@ -19,6 +19,7 @@ try {
     ['probe', '探头'],
     ['arm', '机械臂'],
     ['range-probe', '测距探头'],
+    ['servo', '舵机'],
   ]) {
     const root = join(staging, directory);
     await cp(join(examples, directory), root, { recursive: true });

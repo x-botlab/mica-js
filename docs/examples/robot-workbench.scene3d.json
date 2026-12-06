@@ -65,24 +65,25 @@
   "connections": [
     {
       "id": "0b6d118c-b1d7-4bc7-9bfd-ec5f93c82745",
-      "from": { "instance": "board-1", "contact": "pa0-pad" },
+      "from": { "instance": "board-1", "connector": "header", "contact": "pa0-pad" },
       "to": { "instance": "ultrasonic-1", "contact": "trig-pad" },
+      "waypoints": [{ "positionMm": [8, 6, -4] }, { "positionMm": [14, 12, 18] }],
       "color": "#F59E0B"
     },
     {
       "id": "61490968-6689-4c40-a65e-9108b3468751",
       "from": { "instance": "ultrasonic-1", "contact": "echo-pad" },
-      "to": { "instance": "board-1", "contact": "pa1-pad" }
+      "to": { "instance": "board-1", "connector": "header", "contact": "pa1-pad" }
     },
     {
       "id": "72141482-f74c-4a60-b6c4-c9bcd33355d4",
-      "from": { "instance": "board-1", "contact": "gnd-pad" },
+      "from": { "instance": "board-1", "connector": "header", "contact": "gnd-pad" },
       "to": { "instance": "ultrasonic-1", "contact": "gnd-pad" },
       "color": "#202020"
     },
     {
       "id": "4b9cd470-d7a3-4e66-918e-e8c1ea855905",
-      "from": { "instance": "board-1", "contact": "gnd-pad" },
+      "from": { "instance": "board-1", "connector": "header", "contact": "gnd-pad" },
       "to": { "instance": "arm-1", "contact": "gnd-pad" },
       "color": "#202020"
     }
