@@ -296,7 +296,8 @@ export interface IFusedHostPackageService {
 /** Host resources the simulation guest reaches during preparation (RFC 0020 / RFC 0026). */
 export interface IFusedHostResourceService {
   readResource(request: ResourceRequest): Promise<Uint8Array>;
-  writeDisk(assetId: string, bytes: Uint8Array): Promise<void>;
+  readDisk(path: string): Promise<Uint8Array>;
+  writeDisk(path: string, bytes: Uint8Array): Promise<void>;
   resolveProgramProject(projectId: string, target: ProgramTarget): Promise<ProgramArtifact>;
 }
 

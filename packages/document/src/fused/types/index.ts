@@ -23,6 +23,7 @@ export type {
   ProgramFileReference,
   ProgramProjectReference,
   ProgramReference,
+  DeviceDataReference,
   PropertyValue,
 } from './property';
 export { FUSED_DOCUMENT_VERSION } from './document';

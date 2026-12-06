@@ -34,6 +34,7 @@ import {
   resolveInstanceProperties,
 } from '@mica-js/sdk/fused';
 import type {
+  DiskReader,
   ProgramSources,
   ProgramArtifact,
   ProgramFile,
@@ -213,7 +214,7 @@ export function startFusedSimulationGuest(
     return { open: (lock) => openVerifiedPackage(lock, context).then((entry) => entry.source) };
   }
   const resources = createResourceGateway(endpoint);
-  let diskPreparation: { id: number; resolve: ResourceResolver } | undefined;
+  let diskPreparation: { id: number; readDisk: DiskReader } | undefined;
   const diagnostics = new Emitter<RuntimeDiagnostic>();
   const states = new Emitter<{
     state: IFusedSessionState;
@@ -323,9 +324,10 @@ export function startFusedSimulationGuest(
     const document = parseFusedDocument(request.document);
     preparedDocument = document;
     const resolveResource = resources.createScopedResolver();
+    const readDisk = resources.createScopedDiskReader();
     diskPreparation =
       request.mode === 'run' && request.preparationId !== undefined
-        ? { id: request.preparationId, resolve: resolveResource }
+        ? { id: request.preparationId, readDisk }
         : undefined;
     const problems: RuntimeDiagnostic[] = [];
     const instances: IFusedInstancePresentation[] = [];
@@ -342,6 +344,7 @@ export function startFusedSimulationGuest(
           deviceState,
           request.observation,
           resolveResource,
+          readDisk,
         );
         if (described !== undefined) instances.push(described);
       } catch (cause) {
@@ -401,6 +404,7 @@ export function startFusedSimulationGuest(
       [],
       undefined,
       resources.createScopedResolver(),
+      resources.createScopedDiskReader(),
     );
   }
 
@@ -412,6 +416,7 @@ export function startFusedSimulationGuest(
     deviceState: NonNullable<IFusedPrepareResult['deviceState']>[number][],
     observation: IFusedObservation | undefined,
     resolveResource: ResourceResolver,
+    readDisk: DiskReader,
   ): Promise<IFusedInstancePresentation | undefined> {
     const dependency = document.dependencies[instance.device];
     if (dependency === undefined) {
@@ -453,6 +458,7 @@ export function startFusedSimulationGuest(
           instance,
           index,
           resolveResource,
+          readDisk,
           override === undefined ? undefined : new Map([[stateImage.property, override]]),
         );
       } catch (cause) {
@@ -493,7 +499,14 @@ export function startFusedSimulationGuest(
       view: view.entry,
       props: presentationProps(
         props ??
-          (await resolvePresentationProps(verified, descriptors, instance, index, resolveResource)),
+          (await resolvePresentationProps(
+            verified,
+            descriptors,
+            instance,
+            index,
+            resolveResource,
+            readDisk,
+          )),
         descriptors,
       ),
       methods: Object.keys(verified.manifest.model?.methods ?? {}),
@@ -514,6 +527,7 @@ export function startFusedSimulationGuest(
     instance: FusedInstance,
     index: number,
     resolveResource: ResourceResolver,
+    readDisk: DiskReader,
     binaryOverrides?: ReadonlyMap<string, Uint8Array>,
   ): Promise<Readonly<Record<string, unknown>>> {
     try {
@@ -528,6 +542,7 @@ export function startFusedSimulationGuest(
         irProperties: new Map<string, never>(),
         pointer: ['instances', String(index), 'properties'],
         resolveResource,
+        readDisk,
         programs: resources.programs,
       });
       return resolution.props;
@@ -597,6 +612,7 @@ export function startFusedSimulationGuest(
         step,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
         resolveResource: resources.createScopedResolver(),
+        readDisk: resources.createScopedDiskReader(),
         writeDisk: async () => {},
         programs: resources.programs,
         // 预热没有任何界面：模型事件与诊断都不外发，真正的运行会重新报告一次。
@@ -679,10 +695,11 @@ export function startFusedSimulationGuest(
       );
     }
     const document = parseFusedDocument(request.document);
-    const resolveResource =
+    const resolveResource = resources.createScopedResolver();
+    const readDisk =
       diskPreparation !== undefined && diskPreparation.id === request.preparationId
-        ? diskPreparation.resolve
-        : resources.createScopedResolver();
+        ? diskPreparation.readDisk
+        : resources.createScopedDiskReader();
     if (diskPreparation?.id === request.preparationId) diskPreparation = undefined;
     const attempt = ++sequence;
     const token = {};
@@ -704,6 +721,7 @@ export function startFusedSimulationGuest(
         step,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
         resolveResource,
+        readDisk,
         ...(binaryOverrides.size === 0 ? {} : { binaryOverrides }),
         ...(request.writableDisks === true ? { writeDisk: resources.writeDisk } : {}),
         programs: resources.programs,
@@ -1097,6 +1115,7 @@ function yieldToHost(): Promise<void> {
 /** Host resources the runtime pulls while it resolves instance properties. */
 function createResourceGateway(endpoint: RpcEndpoint): {
   createScopedResolver(): ResourceResolver;
+  createScopedDiskReader(): DiskReader;
   readonly writeDisk: import('@mica-js/sdk/fused').DiskWriter;
   readonly programs: ProgramSources;
   /** 丢掉已缓存的程序产物；`projectId` 缺省表示全部，指纹相同则保留。 */
@@ -1131,17 +1150,7 @@ function createResourceGateway(endpoint: RpcEndpoint): {
       },
     },
     createScopedResolver() {
-      const diskAssets = new Map<string, Promise<Uint8Array>>();
       return async (request) => {
-        if (request.kind === 'disk' && request.reference.mode === 'asset') {
-          const key = request.reference.assetId;
-          let pending = diskAssets.get(key);
-          if (pending === undefined) {
-            pending = host.readResource(request);
-            diskAssets.set(key, pending);
-          }
-          return (await pending).slice();
-        }
         const key = `${request.instanceId}\u0000${request.property}`;
         const cached = resources.get(key);
         if (cached !== undefined) return cached.slice();
@@ -1150,7 +1159,18 @@ function createResourceGateway(endpoint: RpcEndpoint): {
         return bytes;
       };
     },
-    writeDisk: (assetId, bytes) => host.writeDisk(assetId, bytes),
+    createScopedDiskReader() {
+      const disks = new Map<string, Promise<Uint8Array>>();
+      return async (path) => {
+        let pending = disks.get(path);
+        if (pending === undefined) {
+          pending = host.readDisk(path);
+          disks.set(path, pending);
+        }
+        return (await pending).slice();
+      };
+    },
+    writeDisk: (path, bytes) => host.writeDisk(path, bytes),
     invalidatePrograms(projectId, fingerprint) {
       for (const [key, cached] of programs) {
         if (projectId !== undefined && cached.projectId !== projectId) continue;

@@ -598,6 +598,7 @@ describe('fused wire hooks', () => {
   it('transfers only the buffers the host copied', () => {
     const bytes = new Uint8Array([1, 2, 3]);
     expect(transferResourceBytes('readResource', bytes)).toEqual([bytes.buffer]);
+    expect(transferResourceBytes('readDisk', bytes)).toEqual([bytes.buffer]);
     expect(transferResourceBytes('read', bytes)).toEqual([]);
     expect(transferResourceBytes('readResource', bytes.subarray(1))).toEqual([]);
   });

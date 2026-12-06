@@ -424,6 +424,8 @@ dist/
 
 创建完成时运行时暂停在零时刻。`getModel(instanceId)` 返回该实例的方法与事件代理；`step()` 推进一个正整数皮秒步长，`resume()` 持续推进，`pause()` 暂停。初始化事件可由创建参数 `onModelEvent` 捕获。查询响应先于后续方法产生的事件交付，异步事件回调不阻塞仿真。
 
+`disk` 属性通过 `readDisk(path, signal?)` 读取文档同级 `device-data/` 目录中的镜像；提供 `writeDisk(path, bytes)` 时才能准备读写镜像，`dispose()` 会把变化的镜像按原路径写回并等待完成。
+
 `reset()` 沿用本次准备的包与资源快照重建模型，旧代理以 `model/disconnected` 拒绝调用，也可用于模型故障后的恢复。`dispose()` 释放会话；复位或释放中的清理失败会明确拒绝。调用方应在 `finally` 中等待释放。
 
 当前入口在宿主进程内运行，模块执行环境由 `loadModule` 的实现提供。资源字节与模型值采用独立快照；固件支持 BIN，HEX/ELF 会以 `firmware/unsupported-format` 明确拒绝。ZIP 归档、图像像素限制校验与编辑器隔离集成在后续阶段完成。

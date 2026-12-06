@@ -58,6 +58,34 @@ describe('program source selection', () => {
     expect(resourceAcceptsFile(image, false, 'no-extension')).toBe(false);
   });
 
+  it('renders a device-data disk by its normalized path', () => {
+    const html = renderToStaticMarkup(
+      createElement(ResourceField, {
+        name: 'rom',
+        descriptor: { type: 'disk', access: 'read-write', nullable: true, default: null },
+        value: { mode: 'device-data', path: 'U1/demo.rom' },
+        target: { deviceId: 'test:device', property: 'rom', loader: 'memory' },
+        sources: undefined,
+        packagePaths: [],
+        snapshot: undefined,
+        disabled: true,
+        overridden: true,
+        assets: undefined,
+        deviceData: undefined,
+        designator: 'U1',
+        assetReplacement: () => undefined,
+        validate: async () => undefined,
+        commit: async () => {},
+        reset() {},
+        set() {},
+        onOpenProject() {},
+        onError() {},
+      }),
+    );
+    expect(html).toContain('U1/demo.rom');
+    expect(html).toContain('aria-label="器件数据"');
+  });
+
   it('retains unavailable project references and keeps opening available while editing is disabled', () => {
     const html = renderToStaticMarkup(
       createElement(ResourceField, {

@@ -166,9 +166,9 @@ export function transferPackageBytes(member: string, value: unknown): readonly T
   return member === 'read' ? transferBytes(value) : [];
 }
 
-/** Transfer list of one host `readResource` result. */
+/** Transfer list of one host `readResource` or `readDisk` result. */
 export function transferResourceBytes(member: string, value: unknown): readonly Transferable[] {
-  return member === 'readResource' ? transferBytes(value) : [];
+  return member === 'readResource' || member === 'readDisk' ? transferBytes(value) : [];
 }
 
 export function transferProgramArtifact(member: string, value: unknown): readonly Transferable[] {

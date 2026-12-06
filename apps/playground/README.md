@@ -81,8 +81,9 @@ LCD 初始化后清为蓝底，依次显示白色十字、矩形、圆和 `Hello
 退出仿真后再次运行可重播。按键和电位器仍可操作，但这份固件不是板载 I/O 演示。
 
 使用 `node apps/playground/scripts/workbench.mjs dev /绝对路径/boards/ct107d/dist` 装载本地 CT107D 构建包，
-打开 `/workbench.html?demo=ct107d`，从属性面板装入会读写 EEPROM 的固件。演示按电路和器件实例
-把 U4 映像写入浏览器 `localStorage`。关闭页面后重新打开同一地址即可恢复。
+打开 `/workbench.html?demo=ct107d`，从属性面板装入会读写 EEPROM 的固件。演示把文档同级的
+`device-data/` 目录映射到浏览器 `localStorage`：仿真结束时按路径写回 `U4_EEPROM.bin`，关闭页面后
+重新打开同一地址即可恢复。CT117E-M4 演示同样绑定 `U2_EEPROM.bin`。
 
 测量冷启动时，请在可见的前台浏览器窗口运行。使用 Playwright 自动化时，移除其默认添加的
 `--disable-renderer-backgrounding`、`--disable-background-timer-throttling` 和
