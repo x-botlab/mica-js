@@ -1,5 +1,11 @@
 # @mica-js/document
 
+## 0.7.0
+
+### Minor Changes
+
+- d56d435: 将 `DeviceDataReference.mode` 从 `device-data` 改为 `deviceData`，目录名同步为 `deviceData/`；不保留旧值兼容。
+
 ## 0.6.0
 
 ### Minor Changes
