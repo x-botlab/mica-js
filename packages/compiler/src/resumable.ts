@@ -69,7 +69,10 @@ class ResumableEmitter extends Emitter {
   constructor(analysis: BodyAnalysis, options: ResumableCompileOptions, captureMetadata: boolean) {
     super(analysis, options, captureMetadata);
     this.batchEnabled = options.batchLoops === true;
-    if (options.bindResources) this.bindingFor = (kind, name) => this.bindResource(kind, name);
+    if (options.bindResources) {
+      this.bindingFor = (kind, name) => this.bindResource(kind, name);
+      this.hoistConstResistors = options.hoistConstResistors === true;
+    }
   }
 
   private bindResource(kind: 'pin' | 'state' | 'memory', name: string): string {
@@ -110,6 +113,9 @@ class ResumableEmitter extends Emitter {
               Object.freeze(this.resources.slice()),
             )});`,
           ]
+        : []),
+      ...(this.constIntentCount > 0
+        ? [`const CI = (F.constIntents ??= new Array(${this.constIntentCount}).fill(undefined));`]
         : []),
       'let pc = F.pc;',
       'for (;;) {',
