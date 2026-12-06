@@ -35,7 +35,7 @@ interface ICatalogEntry extends DeviceReleaseCandidate {
   readonly directory: string;
   readonly displayName: string;
   readonly icon?: string;
-  /** 包清单声明的 binary 状态种子；`disk` 属性不属于种子，由 `device-data/` 宿主持久化。 */
+  /** 包清单声明的 binary 状态种子；`disk` 属性不属于种子，由 `deviceData/` 宿主持久化。 */
   readonly state?: readonly ICatalogStateSeed[];
 }
 

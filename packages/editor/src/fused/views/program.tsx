@@ -170,7 +170,7 @@ export function ResourceField(props: {
   readonly target: ProgramTarget;
   readonly sources: ProgramSources | undefined;
   readonly assets: IAssetProvider | undefined;
-  /** 文档同级 `device-data/` 目录；`disk` 属性的选择、导入与详情都走这里。 */
+  /** 文档同级 `deviceData/` 目录；`disk` 属性的选择、导入与详情都走这里。 */
   readonly deviceData?: IDeviceDataProvider | undefined;
   /** 当前属性的器件位号；宿主用它命名上传的资产。 */
   readonly designator: string | undefined;

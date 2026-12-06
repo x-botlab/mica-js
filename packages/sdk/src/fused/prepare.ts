@@ -43,7 +43,7 @@ export interface PrepareInput {
   /** Loads one declared entry of a verified package; the module namespace is validated here. */
   readonly loadModule: (files: PackageFiles, path: string) => Promise<unknown>;
   readonly resolveResource?: ResourceResolver;
-  /** Reads `device-data/` images of the document sibling directory (RFC 0029). */
+  /** Reads `deviceData/` images of the document sibling directory (RFC 0029). */
   readonly readDisk?: DiskReader;
   readonly binaryOverrides?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
   readonly writableDisks?: boolean;
@@ -254,7 +254,7 @@ export async function prepareFusedSession(input: PrepareInput): Promise<Prepared
             new PreparationError([
               problem(
                 'disk/duplicate-target',
-                'A writable disk already targets this device-data path in the session.',
+                'A writable disk already targets this deviceData path in the session.',
                 pointer,
               ),
             ]),

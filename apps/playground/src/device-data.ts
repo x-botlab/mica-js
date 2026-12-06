@@ -1,5 +1,5 @@
 /**
- * Playground host of the document sibling `device-data/` directory (RFC 0029).
+ * Playground host of the document sibling `deviceData/` directory (RFC 0029).
  *
  * The page has no real directory, so the files live in memory and persist as JSON in
  * `localStorage`; `read` and `write` mirror the host contract the editor expects, while `select`
@@ -54,7 +54,7 @@ function storedFiles(storage: Storage, key: string): ReadonlyMap<string, Uint8Ar
 
 export interface IPlaygroundDeviceDataOptions {
   readonly initial: Readonly<Record<string, Uint8Array>>;
-  /** Picker of an existing `device-data/` path; `undefined` cancels. */
+  /** Picker of an existing `deviceData/` path; `undefined` cancels. */
   readonly choose: (paths: readonly string[], signal: AbortSignal) => Promise<string | undefined>;
   readonly storage?: Pick<Storage, 'getItem' | 'setItem'>;
   readonly storageKey?: string;
@@ -86,7 +86,7 @@ export function createPlaygroundDeviceData(
     async read(path, signal) {
       signal?.throwIfAborted();
       const bytes = files.get(path);
-      if (bytes === undefined) throw new Error(`device-data/不存在：${path}`);
+      if (bytes === undefined) throw new Error(`deviceData/不存在：${path}`);
       return bytes.slice();
     },
     async write(path, bytes) {
@@ -97,7 +97,7 @@ export function createPlaygroundDeviceData(
       const path = await options.choose([...files.keys()].sort(), request.signal);
       request.signal.throwIfAborted();
       if (path === undefined) return undefined;
-      if (!files.has(path)) throw new Error(`device-data/不存在：${path}`);
+      if (!files.has(path)) throw new Error(`deviceData/不存在：${path}`);
       return path;
     },
     async import(request) {

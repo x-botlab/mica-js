@@ -41,12 +41,12 @@ export interface IAssetProvider {
   upload?(request: IAssetUploadRequest): Promise<IAssetInfo | undefined>;
 }
 
-/** Selection of one existing file below the document's sibling `device-data/` directory. */
+/** Selection of one existing file below the document's sibling `deviceData/` directory. */
 export interface IDeviceDataSelectRequest {
   readonly signal: AbortSignal;
 }
 
-/** Import of one user file into the document's sibling `device-data/` directory. */
+/** Import of one user file into the document's sibling `deviceData/` directory. */
 export interface IDeviceDataImportRequest {
   /** Original file name; the host normalizes it into a relative POSIX path. */
   readonly name: string;
@@ -55,7 +55,7 @@ export interface IDeviceDataImportRequest {
 }
 
 /**
- * Host access to the `device-data/` directory next to the edited `.sch` (RFC 0029).
+ * Host access to the `deviceData/` directory next to the edited `.sch` (RFC 0029).
  *
  * `read` and `write` back run preparation and the end-of-run save. `select` and `import` back the
  * editor's property entry and return a normalized directory-relative POSIX path.

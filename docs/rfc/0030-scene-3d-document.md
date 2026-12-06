@@ -85,4 +85,4 @@ JSON 键 MUST 唯一。字段结构、有限数、位姿、线色和资源引用
 - [RFC 0020](./0020-unified-device-package.md) 规定器件包、发布标识和公开引脚。
 - [RFC 0024](./0024-fused-schematic-format.md) 规定器件属性覆盖和资源引用。
 - [RFC 0026](./0026-firmware-properties.md) 规定固件属性引用。
-- [RFC 0029](./0029-disk-properties.md) 规定 `disk` 属性引用与运行结束回写，其 `device-data/` 目录与文档的相对位置约定同 [RFC 0024](./0024-fused-schematic-format.md)。
+- [RFC 0029](./0029-disk-properties.md) 规定 `disk` 属性引用与运行结束回写，其 `deviceData/` 目录与文档的相对位置约定同 [RFC 0024](./0024-fused-schematic-format.md)。

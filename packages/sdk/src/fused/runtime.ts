@@ -40,11 +40,11 @@ export interface HeadlessRuntimeOptions {
   readonly step: TimePs;
   /** Explicit resolver of asset-library property resources. */
   readonly resolveResource?: ResourceResolver;
-  /** Reads `device-data/` images of the document sibling directory (RFC 0029). */
+  /** Reads `deviceData/` images of the document sibling directory (RFC 0029). */
   readonly readDisk?: DiskReader;
   /** Per-instance resolved binary properties for this run. */
   readonly binaryOverrides?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
-  /** Saves changed writable `device-data/` images when the session ends. */
+  /** Saves changed writable `deviceData/` images when the session ends. */
   readonly writeDisk?: DiskWriter;
   /** Program project and template sources. */
   readonly programs?: import('./program.js').ProgramSources;
