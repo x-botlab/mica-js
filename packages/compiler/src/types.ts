@@ -229,6 +229,8 @@ export interface DirectJitBinding {
   readonly entryBlockedMemories?: ReadonlySet<string>;
   /** The runtime can apply executable-memory stores and invalidate code at the access site. */
   readonly trackCodeWrites?: boolean;
+  /** The runtime dynamically exits at instruction boundaries after tracked writes to entry-blocked states. */
+  readonly trackEntryBlockedStates?: boolean;
   /** Observed state slots: writes publish dynamically at the next instruction boundary. */
   readonly blockedStates?: ReadonlySet<string>;
   /** Observed memory slots: stores publish dynamically at the next instruction boundary. */
@@ -299,6 +301,7 @@ export interface DirectJitTiming {
  * host; methods retain the generic execution contract, including validation and snapshotting.
  */
 export interface DirectJitHost {
+  read?(resource: 'property' | 'const' | 'derived', name: string): unknown;
   send(name: string, value: unknown): void;
   sample(pin: unknown): unknown;
   intent(pin: unknown, value: unknown): void;
