@@ -115,7 +115,7 @@ if (ct107d !== undefined) {
           designator: 'U1',
           placement: { x: 0, y: 0, rotation: 0 },
           properties: {
-            eepromImage: { mode: 'device-data', path: 'U4_EEPROM.bin' },
+            eepromImage: { mode: 'deviceData', path: 'U4_EEPROM.bin' },
           },
         },
       ],

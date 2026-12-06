@@ -265,7 +265,7 @@ export function ResourceField(props: {
       signal.throwIfAborted();
       if (disk) {
         const path = await props.deviceData!.import!({ name: file.name, bytes, signal });
-        return path === undefined ? undefined : { mode: 'device-data', path };
+        return path === undefined ? undefined : { mode: 'deviceData', path };
       }
       const formats = assetRequestFormats(descriptor, memory);
       const asset = await props.assets!.upload!({
@@ -287,7 +287,7 @@ export function ResourceField(props: {
   const sourceName =
     reference?.mode === 'package'
       ? reference.src
-      : reference?.mode === 'device-data'
+      : reference?.mode === 'deviceData'
         ? reference.path
         : reference?.name;
   const name = reference?.mode === 'project' ? (reference.name ?? reference.projectId) : sourceName;
@@ -298,7 +298,7 @@ export function ResourceField(props: {
         ? '项目'
         : reference?.mode === 'package'
           ? '内置资源'
-          : reference?.mode === 'device-data'
+          : reference?.mode === 'deviceData'
             ? '器件数据'
             : '';
   const sourceIcon =
@@ -306,12 +306,12 @@ export function ResourceField(props: {
       ? 'cloud'
       : reference?.mode === 'project'
         ? 'project'
-        : reference?.mode === 'device-data'
+        : reference?.mode === 'deviceData'
           ? 'database'
           : 'package';
   const hasDetails =
     (program && memory) ||
-    (!program && (reference?.mode === 'asset' || reference?.mode === 'device-data'));
+    (!program && (reference?.mode === 'asset' || reference?.mode === 'deviceData'));
   const detailsTitle = program ? '装载设置' : '资源详情';
   useEffect(() => {
     setPreview(undefined);
@@ -540,8 +540,8 @@ export function ResourceField(props: {
                     const path = await props.deviceData!.select({ signal });
                     if (path === undefined) return undefined;
                     if (typeof path !== 'string' || !path.trim())
-                      throw new Error('device-data/invalid-selection: 路径无效');
-                    return { mode: 'device-data', path };
+                      throw new Error('deviceData/invalid-selection: 路径无效');
+                    return { mode: 'deviceData', path };
                   })
                 }
               >
@@ -673,7 +673,7 @@ export function ResourceField(props: {
             {!program && reference?.mode === 'asset' && (
               <div className="mica-wb-resource-details">UUID：{reference.assetId}</div>
             )}
-            {!program && reference?.mode === 'device-data' && (
+            {!program && reference?.mode === 'deviceData' && (
               <div className="mica-wb-resource-details">路径：{reference.path}</div>
             )}
             {program && (

@@ -10,7 +10,7 @@
 
 修订（2026-12-06）：新增与 `.sch` 同级的 `device-data/` 目录与 `DeviceDataReference` 引用，用于存放和引用器件数据；同步调整 `disk` 引用说明。
 
-修订（2026-12-07）：将器件数据目录从 `device-data/` 更名为 `deviceData/`；引用 `mode` 保持 `device-data`，既有 `.sch` 引用不变，项目目录需同步重命名。
+修订（2026-12-07）：将器件数据目录与引用 `mode` 统一改为 `deviceData`；不保留 `device-data` 兼容值，既有 `.sch` 必须同步迁移。
 
 ## 声明
 
@@ -41,7 +41,7 @@
 type ResourceReference =
   | { readonly mode: 'package'; readonly src: string }
   | { readonly mode: 'asset'; readonly assetId: string; readonly name: string };
-type DeviceDataReference = { readonly mode: 'device-data'; readonly path: string };
+type DeviceDataReference = { readonly mode: 'deviceData'; readonly path: string };
 type ProgramFileReference = ResourceReference & {
   readonly addressSpace?: string;
   readonly loadAddress?: number;
@@ -78,9 +78,9 @@ interface FusedInstance {
 }
 ```
 
-- `PropertyValue` 使用 [RFC 0009](./0009-device-properties.md) 的持久属性值，包资源按 [RFC 0020](./0020-unified-device-package.md) 扩展，程序按 [RFC 0026](./0026-firmware-properties.md) 扩展，`device-data` 引用按 [RFC 0029](./0029-disk-properties.md) 扩展。
+- `PropertyValue` 使用 [RFC 0009](./0009-device-properties.md) 的持久属性值，包资源按 [RFC 0020](./0020-unified-device-package.md) 扩展，程序按 [RFC 0026](./0026-firmware-properties.md) 扩展，`deviceData` 引用按 [RFC 0029](./0029-disk-properties.md) 扩展。
 - `project` 仅用于 `program`；BIN 允许空间与基址覆盖，HEX 仅允许空间覆盖，省略覆盖使用属性 `defaults`；ELF 和文件集拒绝覆盖。装载方式来自属性声明，不写入引用。
-- `device-data` 模式引用同级 `deviceData/` 目录中的器件数据文件，保存相对于该目录的非空 POSIX `path`；`disk` 的非 `null` 值仅接受 `device-data` 引用，字段见 [RFC 0029](./0029-disk-properties.md#来源与实例覆盖)。
+- `deviceData` 模式引用同级 `deviceData/` 目录中的器件数据文件，保存相对于该目录的非空 POSIX `path`；`disk` 的非 `null` 值仅接受 `deviceData` 引用，字段见 [RFC 0029](./0029-disk-properties.md#来源与实例覆盖)。
 - `package` 指包内文件或程序根目录。`asset` 保存资产身份与名称，程序文件名带格式扩展名，文件集资产为 ZIP。项目保存非空 `projectId` 与可选展示名称 `name`，解析失败保留引用，产物与打开状态属于会话。
 - 坐标单位是场景 mm，`x` 向右、`y` 向下，旋转为顺时针度数，绕器件局部原点。
 - 自由展示对象的区域同样使用场景单位表达布局，不推断其具有真实封装尺寸。
@@ -239,7 +239,7 @@ interface FusedDocument {
 
 ## 示例
 
-完整文档见 [全字段 .sch JSON 示例](./examples/0024-fused-schematic.json)，包含全部根字段、实例属性（含 `device-data` 引用）、显示覆盖、属性与 HTML 视图布局、普通网标、符号内嵌网名与偏移及显式连接端；电源符号示例旋转 `90` 度，接地符号为 `0` 度，后者独立放置且尚未接线。
+完整文档见 [全字段 .sch JSON 示例](./examples/0024-fused-schematic.json)，包含全部根字段、实例属性（含 `deviceData` 引用）、显示覆盖、属性与 HTML 视图布局、普通网标、符号内嵌网名与偏移及显式连接端；电源符号示例旋转 `90` 度，接地符号为 `0` 度，后者独立放置且尚未接线。
 
 内存文件地址覆盖、文件集目录与项目引用的互斥示例见 [完整程序来源示例](./examples/0026-firmware-sources.json)。
 

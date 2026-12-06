@@ -44,7 +44,7 @@
           "name": "openmv.zip"
         },
         "storage": {
-          "mode": "device-data",
+          "mode": "deviceData",
           "path": "S1/storage.rom"
         }
       },

@@ -8,7 +8,7 @@
 
 修订（2026-12-06）：将镜像存储目录从固定 `asset` 目录改为与 `.sch` 同级的 `device-data/` 目录（见 [RFC 0024](./0024-fused-schematic-format.md)），并把保存时机改为仿真运行结束时保存。
 
-修订（2026-12-07）：目录更名为 `deviceData/`；引用 `mode` 保持 `device-data`，既有 `.sch` 引用不变，项目目录需同步重命名。
+修订（2026-12-07）：目录与引用 `mode` 统一改为 `deviceData`；不保留 `device-data` 兼容值，既有 `.sch` 必须同步迁移。
 
 ## 声明
 
@@ -34,11 +34,11 @@
 
 | 引用字段 | 类型   | 必填 | 约束                                                                     |
 | -------- | ------ | ---- | ------------------------------------------------------------------------ |
-| `mode`   | string | 是   | 固定 `device-data`                                                       |
+| `mode`   | string | 是   | 固定 `deviceData`                                                        |
 | `path`   | string | 是   | 相对于 `deviceData/` 的非空 POSIX 文件路径，遵循 RFC 0024 的目录路径约束 |
 
 - 实例覆盖值整体替换清单默认值。显式 `null` 表示无镜像，要求 `nullable: true`。实例覆盖值缺省时使用清单 `default`；两处均缺省时拒绝运行准备。
-- 引用 MUST 只包含上表字段。`mode` 的 `device-data` 是引用类型标识，镜像目录名为 `deviceData/`。`disk` 属性及引用均不接受地址空间、装载范围或基址。
+- 引用 MUST 只包含上表字段。`mode` 固定为 `deviceData`，镜像目录名为 `deviceData/`。`disk` 属性及引用均不接受地址空间、装载范围或基址。
 - 框架 MUST 按 `path` 从 `.sch` 同级 `deviceData/` 目录读取原始字节；文件名可带任意扩展名或省略扩展名。
 - 同一 `deviceData` 路径在同一运行会话中最多绑定到一个读写属性。
 
@@ -75,7 +75,7 @@ type DiskWriter = (path: string, bytes: Uint8Array) => Promise<void>;
 ### 选择与替换
 
 - 编辑器通过宿主提供的 `deviceData` 入口从文档同级 `deviceData/` 目录选择已有镜像，或将用户选中的本地文件导入该目录并取得规范化的相对 `path`。
-- 选中或导入镜像后，编辑器 MUST 读取并校验字节内容，再以一次可撤销事务提交 `{ mode: 'device-data', path }` 引用。取消、结果过期或校验失败时保留原引用、原文件与撤销历史。
+- 选中或导入镜像后，编辑器 MUST 读取并校验字节内容，再以一次可撤销事务提交 `{ mode: 'deviceData', path }` 引用。取消、结果过期或校验失败时保留原引用、原文件与撤销历史。
 - 可空属性的清除操作提交 `null`。恢复默认操作删除实例覆盖值。运行和暂停期间属性值只读。
 
 ## 校验
@@ -133,11 +133,11 @@ type DiskWriter = (path: string, bytes: Uint8Array) => Promise<void>;
 }
 ```
 
-只读和读写属性使用相同的 `device-data` 引用结构。
+只读和读写属性使用相同的 `deviceData` 引用结构。
 
 ```json
 {
-  "rom": { "mode": "device-data", "path": "U1/demo.rom" }
+  "rom": { "mode": "deviceData", "path": "U1/demo.rom" }
 }
 ```
 

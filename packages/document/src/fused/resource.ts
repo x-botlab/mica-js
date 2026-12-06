@@ -69,14 +69,14 @@ function readReference(
   if (mode === 'project') {
     return readProjectReference(value, path, diagnostics);
   }
-  if (mode === 'device-data') {
+  if (mode === 'deviceData') {
     return readDeviceDataReference(value, path, diagnostics);
   }
   if (!(RESOURCE_MODES as readonly string[]).includes(mode)) {
     report(
       diagnostics,
       'schema/invalid-value',
-      'Field "mode" must be "asset", "package", "device-data" or "project".',
+      'Field "mode" must be "asset", "package", "deviceData" or "project".',
       [...path, 'mode'],
     );
     return undefined;
@@ -101,7 +101,7 @@ function readDeviceDataReference(
     report(diagnostics, 'schema/invalid-value', `Field "path" ${problem}.`, [...path, 'path']);
     return undefined;
   }
-  return { mode: 'device-data', path: referencePath };
+  return { mode: 'deviceData', path: referencePath };
 }
 
 function readProjectReference(

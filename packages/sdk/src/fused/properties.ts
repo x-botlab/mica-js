@@ -164,7 +164,7 @@ export async function resolveInstanceProperties(
       problems.push(
         problem(
           'schema/invalid-value',
-          `Property "${name}" is ${descriptor.type} and does not accept a device-data reference.`,
+          `Property "${name}" is ${descriptor.type} and does not accept a deviceData reference.`,
           pointer,
         ),
       );
@@ -428,7 +428,7 @@ function isResourceReference(value: unknown): value is ResourceReference {
 function isDeviceDataReference(value: unknown): value is DeviceDataReference {
   return (
     isRecord(value) &&
-    value['mode'] === 'device-data' &&
+    value['mode'] === 'deviceData' &&
     typeof value['path'] === 'string' &&
     Object.keys(value).every((key) => key === 'mode' || key === 'path')
   );
@@ -536,7 +536,7 @@ async function resolveDisk(
     problems.push(
       problem(
         'schema/invalid-value',
-        'A disk requires a {"mode": "device-data", "path": ...} reference.',
+        'A disk requires a {"mode": "deviceData", "path": ...} reference.',
         pointer,
       ),
     );
@@ -552,7 +552,7 @@ async function resolveDisk(
     problems.push(
       problem(
         'disk/source-resolve-failed',
-        `Property "${name}" uses a device-data reference but the runtime was created without a readDisk function.`,
+        `Property "${name}" uses a deviceData reference but the runtime was created without a readDisk function.`,
         pointer,
       ),
     );

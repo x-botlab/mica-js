@@ -58,12 +58,12 @@ describe('program source selection', () => {
     expect(resourceAcceptsFile(image, false, 'no-extension')).toBe(false);
   });
 
-  it('renders a device-data disk by its normalized path', () => {
+  it('renders a deviceData disk by its normalized path', () => {
     const html = renderToStaticMarkup(
       createElement(ResourceField, {
         name: 'rom',
         descriptor: { type: 'disk', access: 'read-write', nullable: true, default: null },
-        value: { mode: 'device-data', path: 'U1/demo.rom' },
+        value: { mode: 'deviceData', path: 'U1/demo.rom' },
         target: { deviceId: 'test:device', property: 'rom', loader: 'memory' },
         sources: undefined,
         packagePaths: [],
