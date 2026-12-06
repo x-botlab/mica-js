@@ -320,6 +320,54 @@ describe('parseFusedDocument', () => {
     expect(pointersOf(error)).toEqual(['/instances/0/properties/icon/mode']);
   });
 
+  it('accepts a device-data reference with a directory-relative POSIX path', () => {
+    const value = parseFusedDocument(
+      documentValue({
+        instances: [
+          instance({
+            properties: { rom: { mode: 'device-data', path: 'U1/demo.rom' } },
+          }),
+        ],
+      }),
+    );
+
+    expect(value.instances[0]?.properties?.rom).toEqual({
+      mode: 'device-data',
+      path: 'U1/demo.rom',
+    });
+  });
+
+  it.each(['', '/demo.rom', 'U1//demo.rom', '../demo.rom', 'U1\\demo.rom', 'U1/'])(
+    'rejects the device-data path %j',
+    (path) => {
+      const error = parseError(
+        documentValue({
+          instances: [instance({ properties: { rom: { mode: 'device-data', path } } })],
+        }),
+      );
+
+      expect(codesOf(error)).toEqual(['schema/invalid-value']);
+      expect(pointersOf(error)).toEqual(['/instances/0/properties/rom/path']);
+    },
+  );
+
+  it('rejects a device-data reference that carries an extra field', () => {
+    const error = parseError(
+      documentValue({
+        instances: [
+          instance({
+            properties: {
+              rom: { mode: 'device-data', path: 'demo.rom', assetId: 'asset' },
+            },
+          }),
+        ],
+      }),
+    );
+
+    expect(codesOf(error)).toEqual(['schema/unknown-field']);
+    expect(pointersOf(error)).toEqual(['/instances/0/properties/rom/assetId']);
+  });
+
   it('rejects a package resource that escapes the package root', () => {
     const error = parseError(
       documentValue({

@@ -19,7 +19,12 @@ import type {
   Point2D,
   PropertyValue,
 } from '@mica-js/document/fused';
-import type { IDeviceProvider, IAssetProvider, IWorkbenchAccessProvider } from './providers';
+import type {
+  IDeviceProvider,
+  IAssetProvider,
+  IDeviceDataProvider,
+  IWorkbenchAccessProvider,
+} from './providers';
 import type { IWorkbenchTheme, WorkbenchTheme } from './theme';
 import type {
   IWorkbenchApi,
@@ -147,6 +152,8 @@ export interface IWorkbenchOptions {
   readonly document: FusedDocument;
   readonly saveDocument?: (document: FusedDocument) => Promise<void>;
   readonly assetProvider?: IAssetProvider;
+  /** Document sibling `device-data/` access for `disk` properties (RFC 0029). */
+  readonly deviceData?: IDeviceDataProvider;
   readonly deviceProvider: IDeviceProvider;
   /** Defaults to `compatible` when the device provider supports version resolution. */
   readonly deviceVersionPolicy?: 'compatible' | 'locked';

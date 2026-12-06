@@ -21,7 +21,7 @@ import type {
   ProgramTarget,
 } from '@mica-js/sdk/fused';
 import { ct117eFirmware } from '../workbench-assets.json';
-import { createWritableAssetHandle, type WritableAsset } from './asset-disk';
+import { createPlaygroundDeviceData } from './device-data';
 import './workbench-demo.css';
 
 interface ICatalogStateSeed {
@@ -35,7 +35,7 @@ interface ICatalogEntry extends DeviceReleaseCandidate {
   readonly directory: string;
   readonly displayName: string;
   readonly icon?: string;
-  /** 包清单声明的 binary 状态种子；`disk` 属性不属于种子，由资产提供者持久化。 */
+  /** 包清单声明的 binary 状态种子；`disk` 属性不属于种子，由 `device-data/` 宿主持久化。 */
   readonly state?: readonly ICatalogStateSeed[];
 }
 
@@ -291,29 +291,12 @@ const ct117eDemo = `${base}ct117e-m4.sch`;
 const changes = new Emitter<void>();
 const demoHex = new TextEncoder().encode(':0E0000007590FF75B0FFA2B29290929180F8B9\n:00000001FF\n');
 
-interface DemoAsset extends WritableAsset {
-  kind: 'image' | 'binary' | 'program';
+interface DemoAsset {
+  readonly kind: 'image' | 'binary' | 'program';
+  readonly name: string;
+  data: Uint8Array | string;
 }
 
-/** 可写资产的持久化键：仿真停止时编辑器通过资产句柄把磁盘内容写回这里。 */
-const assetStorageKey = (id: string): string => JSON.stringify(['mica-workbench-asset', id]);
-
-function storedAssetBytes(id: string): Uint8Array | undefined {
-  const stored = localStorage.getItem(assetStorageKey(id));
-  if (stored === null) return undefined;
-  const values: unknown = JSON.parse(stored);
-  if (
-    !Array.isArray(values) ||
-    !values.every(
-      (byte: unknown) =>
-        typeof byte === 'number' && Number.isInteger(byte) && byte >= 0 && byte <= 255,
-    )
-  )
-    throw new Error('Invalid asset bytes in browser storage');
-  return Uint8Array.from(values);
-}
-
-const eepromAssetId = '66666666-6666-4666-8666-666666666666';
 const assets = new Map<string, DemoAsset>([
   [
     'f985ad84-10b2-4478-8415-986e432081ef',
@@ -337,11 +320,22 @@ const assets = new Map<string, DemoAsset>([
       data: `${base}firmware/${ct117eFirmware.name}`,
     },
   ],
-  // `disk` 属性的绑定目标：空白 EEPROM 映像，仿真停止后由资产提供者写回。
-  [eepromAssetId, { name: 'U4_EEPROM.bin', kind: 'binary', data: new Uint8Array(256) }],
 ]);
-const storedEeprom = storedAssetBytes(eepromAssetId);
-if (storedEeprom !== undefined) assets.get(eepromAssetId)!.data = storedEeprom;
+// `disk` 属性的绑定目标：空白 EEPROM 映像，仿真停止后由设备数据提供者写回。
+const deviceData = createPlaygroundDeviceData({
+  initial: {
+    'U4_EEPROM.bin': new Uint8Array(256),
+    'U2_EEPROM.bin': new Uint8Array(256),
+  },
+  choose: async (paths, signal) => {
+    const selected = await selectHostItem(
+      '器件数据',
+      paths.map((path) => ({ title: path })),
+      signal,
+    );
+    return selected?.title;
+  },
+});
 const programProjects = new Map<
   string,
   { project: ProgramProject; loader: ProgramTarget['loader']; artifact: ProgramArtifact }
@@ -550,14 +544,6 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
         if (!asset) throw new Error(`Unavailable asset ${id}`);
         return typeof asset.data === 'string' ? fetchBytes(asset.data, signal) : asset.data.slice();
       },
-      // `disk` 属性绑定项目资产后，编辑器通过这个句柄把运行期改动写回资产本身。
-      async getFileHandle(id) {
-        const asset = assets.get(id);
-        if (!asset) throw new Error(`Unavailable asset ${id}`);
-        return createWritableAssetHandle(asset, (bytes) => {
-          localStorage.setItem(assetStorageKey(id), JSON.stringify(Array.from(bytes)));
-        });
-      },
       async upload({ kind, designator, property, name, bytes, replace }) {
         const extension = name.split('.').at(-1)?.toLowerCase() ?? 'bin';
         const prefix = designator === undefined || designator.trim() === '' ? '' : `${designator}_`;
@@ -572,6 +558,7 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
         return { id, name: path };
       },
     },
+    deviceData,
     viewBaseUrlTemplate: `${location.protocol}//\${id}.localhost${location.port ? `:${location.port}` : ''}${base}environment/`,
     accessProvider: policy,
     programs: {

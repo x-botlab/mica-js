@@ -8,7 +8,7 @@
 
 修订（2026-12-02）：采用 [RFC 0020](./0020-unified-device-package.md) 的版本解析契约，使工作台打开已有文档时获得兼容更新。
 
-修订（2026-12-06）：随 [RFC 0029](./0029-disk-properties.md) 将 `disk` 镜像迁移至文档同级 `device-data/` 目录，移除 `IAssetProvider` 中面向 `disk` 的 `getFileHandle` 与项目资产目录绑定要求。
+修订（2026-12-06）：随 [RFC 0029](./0029-disk-properties.md) 将 `disk` 镜像迁移至文档同级 `device-data/` 目录，移除 `IAssetProvider` 中面向 `disk` 的 `getFileHandle` 与项目资产目录绑定要求，并新增 `deviceData` 宿主入口。
 
 ## 声明
 
@@ -19,6 +19,7 @@
 | `document`            | FusedDocument              | 是   | 初始文档数据，框架校验并捕获独立只读快照                             |
 | `saveDocument`        | function                   | 否   | `(document: FusedDocument) => Promise<void>`，完成表示保存此快照成功 |
 | `assetProvider`       | IAssetProvider             | 否   | 已保存资产引用读取和用户主动选择的宿主能力                           |
+| `deviceData`          | IDeviceDataProvider        | 否   | 文档同级 `device-data/` 目录的读取、写入及选择/导入入口，见 RFC 0029 |
 | `deviceVersionPolicy` | `'compatible' \| 'locked'` | 否   | 默认 `compatible`；注册表只提供精确读取时，行为等同于 `locked`       |
 
 ```ts
@@ -48,6 +49,16 @@ interface IAssetProvider {
   read(assetId: string, signal: AbortSignal): Promise<Uint8Array>;
   upload?(request: IAssetUploadRequest): Promise<IAssetInfo | undefined>;
 }
+interface IDeviceDataProvider {
+  read(path: string, signal?: AbortSignal): Promise<Uint8Array>;
+  write(path: string, bytes: Uint8Array): Promise<void>;
+  select(request: { readonly signal: AbortSignal }): Promise<string | undefined>;
+  import?(request: {
+    readonly name: string;
+    readonly bytes: Uint8Array;
+    readonly signal: AbortSignal;
+  }): Promise<string | undefined>;
+}
 ```
 
 - `id` 是宿主提供的非空资产身份，通常为 UUID；`name` 为非空文件名，包含程序格式扩展名。
@@ -66,6 +77,7 @@ interface IAssetProvider {
 - `save()` 调用可选的 `saveDocument`；缺失时拒绝为 `save/unavailable`，回调拒绝为 `save/failed`，失败保持未保存标记。
 - 保存与编辑按文档事务顺序处理；保存成功仅标记传给回调的版本，后续修改继续显示未保存。
 - 点击“从资产库选择”调用 `select`，宿主打开选择 UI；取消返回 `undefined`，保留原值与历史。
+- 提供 `deviceData` 时，`disk` 属性通过其 `select` / `import` 取得已校验的相对路径，`read` / `write` 负责运行准备与仿真结束回写；镜像校验与提交语义见 [RFC 0029](./0029-disk-properties.md)。
 - 选择返回后框架按 ID 读取并校验内容，成功后以一次可撤销事务提交引用；读取失败保留原引用并显示错误。
 - 已保存引用在重新打开或新运行准备时直接调用 `read`；当前运行和复位使用捕获快照。
 - 目标属性改变、退出编辑或关闭工作台时取消在途选择；过期返回不得覆盖新值。

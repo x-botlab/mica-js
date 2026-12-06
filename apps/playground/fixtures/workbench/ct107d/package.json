@@ -1,17 +1,26 @@
 {
   "publisher": "zerobit-lab",
   "name": "ct107d",
-  "version": "1.0.0",
+  "version": "1.0.9",
   "private": true,
-  "description": "CT107D 整板融合器件：8051 内核、片选/锁存链、I²C/1-Wire/串行器件、显示与键盘共享一个模型与一个 JIT。",
   "license": "MIT",
   "type": "module",
   "engines": {
     "mica": "^1.0.0"
   },
-  "displayName": "CT107D 整板",
+  "displayName": "蓝桥杯单片机开发板 CT107D",
+  "icon": "cover.png",
   "designatorPrefix": "U",
   "properties": {
+    "eepromImage": {
+      "type": "disk",
+      "title": "EEPROM 映像",
+      "description": "绑定 U4 的 256 字节项目资产。停止仿真时将改动保存到该资产。",
+      "access": "read-write",
+      "maxBytes": 256,
+      "default": null,
+      "nullable": true
+    },
     "clockFrequency": {
       "type": "number",
       "title": "系统时钟 (Hz)",
@@ -22,27 +31,6 @@
       "max": 40000000,
       "step": 1,
       "unit": "Hz"
-    },
-    "ultrasonicDistanceCm": {
-      "type": "number",
-      "title": "超声波距离 (cm)",
-      "description": "超声波换能器的固定距离；与官方器件属性一致，改变后重建实例。",
-      "default": 100,
-      "nullable": false,
-      "min": 0,
-      "step": 0.1,
-      "unit": "cm"
-    },
-    "uartBaud": {
-      "type": "number",
-      "title": "UART 探针波特率",
-      "description": "板内 UART 探针的 8N1 位时间基准；应与固件实际波特率一致，默认 9600，课程常用 1200/4800/9600。",
-      "default": 9600,
-      "nullable": false,
-      "min": 1,
-      "max": 1000000000,
-      "step": 1,
-      "unit": "baud"
     },
     "firmware": {
       "type": "program",
@@ -292,6 +280,9 @@
           "hall": {
             "type": "boolean"
           },
+          "ultrasonicDistanceCm": {
+            "type": "number"
+          },
           "amplifier": {
             "ref": "AmplifierSignal"
           },
@@ -464,6 +455,9 @@
           "temperature": {
             "type": "object",
             "properties": {
+              "ambient": {
+                "type": "number"
+              },
               "converted": {
                 "type": "boolean"
               },
@@ -537,6 +531,14 @@
         }
       },
       "setHallField": {
+        "params": {
+          "ref": "NumberParams"
+        },
+        "returns": {
+          "type": "null"
+        }
+      },
+      "setUltrasonicDistance": {
         "params": {
           "ref": "NumberParams"
         },
@@ -650,6 +652,9 @@
       }
     },
     "events": {
+      "onDidEepromChange": {
+        "type": "binary"
+      },
       "onDidSignal": {
         "ref": "Signal"
       },
@@ -672,37 +677,46 @@
     "entry": "view2d.js"
   },
   "view": {
-    "control": {
-      "title": "CT107D 控制台",
-      "entry": "panel/index.html",
+    "serial": {
+      "title": "串口助手",
+      "entry": "views/serial.html",
       "defaultLocation": "sidebar",
-      "icon": "dashboard"
+      "icon": "terminal"
+    },
+    "eeprom": {
+      "title": "EEPROM 查看与编辑",
+      "entry": "views/eeprom.html",
+      "defaultLocation": "sidebar",
+      "icon": "database"
     }
   },
   "scripts": {
     "prepare:types": "mica prepare",
-    "build": "node scripts/build-mcu.mjs && node scripts/generate.mjs && mica build",
-    "build:fused": "node scripts/build-mcu.mjs && node scripts/generate.mjs && mica build",
+    "build": "node scripts/build.mjs && node scripts/publish-readme.mjs",
+    "build:fused": "node scripts/build.mjs && node scripts/publish-readme.mjs",
     "build:mcu": "node scripts/build-mcu.mjs",
     "build:devices": "node ../../devices/scripts/for-each-device.mjs build",
     "prepare:fused": "mica prepare",
     "check:fused": "node assemble-firmware.mjs --check && node scripts/build-mcu.mjs && node scripts/generate.mjs --check",
     "typecheck": "mica prepare && tsc --noEmit",
     "typecheck:fused": "mica prepare && tsc --noEmit",
-    "test": "node ../../devices/scripts/for-each-device.mjs build && node scripts/build-mcu.mjs && node scripts/generate.mjs && mica build && vitest run",
-    "bench": "node ../../devices/scripts/for-each-device.mjs build && node scripts/build-mcu.mjs && node scripts/generate.mjs && mica build && vitest run --config vitest.perf.config.ts",
+    "test": "node ../../devices/scripts/for-each-device.mjs build && node scripts/build-mcu.mjs && node scripts/generate.mjs && mica build && node scripts/publish-readme.mjs && vitest run",
+    "test:direct-timing:throughput": "pnpm run build && vitest run test/direct-timing-throughput.test.ts",
+    "bench": "node ../../devices/scripts/for-each-device.mjs build && node scripts/build-mcu.mjs && node scripts/generate.mjs && mica build && node scripts/publish-readme.mjs && vitest run --config vitest.perf.config.ts",
     "firmware": "node assemble-firmware.mjs",
     "firmware:check": "node assemble-firmware.mjs --check",
     "firmware:suite": "node scripts/test-firmware-suite.mjs",
-    "firmware:suite:tool": "node --test scripts/assemble-firmware.test.mjs scripts/firmware-hex.test.mjs scripts/firmware-suite.test.mjs"
+    "firmware:suite:tool": "node --test scripts/assemble-firmware.test.mjs scripts/firmware-hex.test.mjs scripts/firmware-suite.test.mjs scripts/scenario-timeline.test.mjs"
   },
   "devDependencies": {
-    "@mica-js/core": "^0.7.0",
-    "@mica-js/document": "^0.3.0",
-    "@mica-js/editor": "^0.7.0",
+    "@mica-js/core": "0.8.0",
+    "@mica-js/document": "0.5.0",
+    "@mica-js/editor": "0.16.0",
     "@mica-js/example-devices": "workspace:*",
-    "@mica-js/sdk": "^0.5.0",
-    "@types/node": "^24.19.2",
+    "@mica-js/sdk": "0.17.0",
+    "@mica-js/simulator": "2.16.3",
+    "@types/node": "catalog:",
+    "fflate": "0.8.3",
     "typescript": "catalog:",
     "vitest": "catalog:"
   }

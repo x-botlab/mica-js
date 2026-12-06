@@ -26,7 +26,7 @@ import type { RuntimeModelClient, RuntimeModelEvent } from './models.js';
 import { MICA_HOST_API_VERSION } from './package.js';
 import { prepareFusedSession } from './prepare.js';
 import type { PreparedSession } from './prepare.js';
-import type { DiskWriter, ResourceResolver } from './properties.js';
+import type { DiskReader, DiskWriter, ResourceResolver } from './properties.js';
 import { snapshotValue } from './values.js';
 
 export interface HeadlessRuntimeOptions {
@@ -40,9 +40,11 @@ export interface HeadlessRuntimeOptions {
   readonly step: TimePs;
   /** Explicit resolver of asset-library property resources. */
   readonly resolveResource?: ResourceResolver;
+  /** Reads `device-data/` images of the document sibling directory (RFC 0029). */
+  readonly readDisk?: DiskReader;
   /** Per-instance resolved binary properties for this run. */
   readonly binaryOverrides?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
-  /** Saves changed writable ROM assets when the session ends. */
+  /** Saves changed writable `device-data/` images when the session ends. */
   readonly writeDisk?: DiskWriter;
   /** Program project and template sources. */
   readonly programs?: import('./program.js').ProgramSources;
@@ -352,7 +354,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     if (saveDisks && write !== undefined) {
       const writes = [];
       for (const instance of this.#prepared.instances) {
-        for (const { assetId, property, initial, bytes } of instance.writableDisks) {
+        for (const { path, property, initial, bytes } of instance.writableDisks) {
           if (bytes.byteLength !== initial.byteLength) {
             problems.push(
               diagnostic(
@@ -364,16 +366,16 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
           } else if (bytes.some((byte, index) => byte !== initial[index])) {
             writes.push({
               instanceId: instance.instanceId,
-              assetId,
+              path,
               property,
               bytes: bytes.slice(),
             });
           }
         }
       }
-      for (const { instanceId, assetId, property, bytes } of writes) {
+      for (const { instanceId, path, property, bytes } of writes) {
         try {
-          await write(assetId, bytes);
+          await write(path, bytes);
         } catch (cause) {
           problems.push(
             diagnostic(
@@ -791,6 +793,7 @@ export async function createHeadlessRuntime(
     loadModule: options.loadModule,
     hostApiVersion: MICA_HOST_API_VERSION,
     ...(options.resolveResource === undefined ? {} : { resolveResource: options.resolveResource }),
+    ...(options.readDisk === undefined ? {} : { readDisk: options.readDisk }),
     ...(options.binaryOverrides === undefined ? {} : { binaryOverrides: options.binaryOverrides }),
     writableDisks: options.writeDisk !== undefined,
     ...(options.programs === undefined ? {} : { programs: options.programs }),

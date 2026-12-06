@@ -519,6 +519,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
                 selectionCount={selection.length}
                 disabled={state.readOnly || state.mode !== 'edit' || state.busy}
                 assets={ui.options.assetProvider}
+                deviceData={ui.options.deviceData}
                 exclusiveAsset={exclusiveAsset}
                 programs={ui.options.programs}
                 packagePaths={single === undefined ? [] : ui.programPackagePaths(single.device)}

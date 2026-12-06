@@ -1,0 +1,109 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 12px;
+  color: var(--mica-text, #202124);
+  background: var(--mica-bg, #fff);
+  font: 13px/1.45 system-ui, sans-serif;
+}
+
+.serial {
+  display: grid;
+  grid-template-rows: auto minmax(56px, 1fr) auto;
+  gap: 6px;
+  height: 100vh;
+  padding: 8px;
+}
+
+.controls,
+label:has(select) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.format,
+#send {
+  margin-inline-start: auto;
+}
+
+.muted,
+#status {
+  color: var(--mica-muted, #555);
+}
+
+button,
+select,
+textarea,
+#received,
+.placeholder {
+  border: 1px solid var(--mica-border, #aaa);
+  border-radius: 5px;
+  color: inherit;
+  background: var(--mica-panel, #f5f5f5);
+}
+
+button,
+select,
+textarea,
+.placeholder {
+  padding: 4px 7px;
+  font: inherit;
+}
+
+button:enabled {
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.55;
+}
+
+#send:enabled {
+  color: var(--mica-accent-foreground, #fff);
+  background: var(--mica-accent, #175fa0);
+}
+
+#received,
+textarea {
+  font: 13px/1.5 ui-monospace, monospace;
+}
+
+#received {
+  min-height: 0;
+  margin: 0;
+  padding: 8px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#transmit {
+  display: grid;
+  gap: 4px;
+}
+
+textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+#status {
+  min-height: 1.45em;
+}
+
+#status[data-error='true'] {
+  color: var(--mica-error, #a22);
+}
+
+.placeholder {
+  padding: 10px;
+}
+
+.placeholder p {
+  margin: 4px 0 0;
+}

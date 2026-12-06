@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>串口助手</title>
+    <link rel="stylesheet" href="./panel.css">
+  </head>
+  <body class="serial">
+    <div class="controls">
+      <strong>UART1</strong>
+      <span class="muted">9600 · 8N1</span>
+      <label class="format">接收格式
+        <select id="receive-format">
+          <option value="text">文本</option>
+          <option value="hex">HEX</option>
+        </select>
+      </label>
+      <button id="clear" type="button" aria-label="清空接收区" disabled>清空</button>
+    </div>
+    <pre id="received" aria-label="接收数据" tabindex="0"></pre>
+    <section id="transmit">
+      <label for="input">发送内容</label>
+      <textarea id="input" rows="2" spellcheck="false"></textarea>
+      <div class="controls">
+        <label>发送格式
+          <select id="send-format">
+            <option value="text">文本</option>
+            <option value="hex">HEX</option>
+          </select>
+        </label>
+        <label>行尾
+          <select id="line-ending">
+            <option value="">无</option>
+            <option value="cr">CR</option>
+            <option value="lf">LF</option>
+            <option value="crlf">CRLF</option>
+          </select>
+        </label>
+        <button id="send" type="button" disabled>发送</button>
+      </div>
+      <output id="status" role="status">正在连接串口…</output>
+    </section>
+    <script type="module" src="./serial.js"></script>
+  </body>
+</html>

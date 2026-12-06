@@ -9,7 +9,7 @@ import type {
   UnifiedDeviceManifest,
   VoltageReference,
 } from '@mica-js/document/fused';
-import type { IAssetProvider } from '../providers';
+import type { IAssetProvider, IDeviceDataProvider } from '../providers';
 import { Icon } from '../parts/activity-bar-part';
 import { ResourceField } from './program';
 import type { ProgramSources, ProgramTarget } from '@mica-js/sdk/fused';
@@ -25,6 +25,7 @@ interface IPropertyProps {
   readonly reset: () => void;
   readonly onError: (error: unknown) => void;
   readonly assets: IAssetProvider | undefined;
+  readonly deviceData: IDeviceDataProvider | undefined;
   readonly designator: string | undefined;
   readonly assetReplacement: (assetId: string | undefined) => string | undefined;
   readonly validate: (value: PropertyValue, signal: AbortSignal) => Promise<Uint8Array | undefined>;
@@ -72,6 +73,7 @@ function PropertyField(props: IPropertyProps) {
         disabled={props.disabled}
         overridden={props.overridden}
         assets={props.assets}
+        deviceData={props.deviceData}
         designator={props.designator}
         assetReplacement={props.assetReplacement}
         validate={props.validate}
@@ -358,6 +360,7 @@ export function InspectorView(props: {
   readonly selectionCount: number;
   readonly disabled: boolean;
   readonly assets?: IAssetProvider | undefined;
+  readonly deviceData?: IDeviceDataProvider | undefined;
   /** 只允许当前属性独占的资产被上传覆盖；返回可替换的 UUID。 */
   readonly exclusiveAsset?: (key: string, assetId: string | undefined) => string | undefined;
   readonly programs?: ProgramSources | undefined;
@@ -503,6 +506,7 @@ export function InspectorView(props: {
               reset={() => props.onReset(name)}
               onError={props.onError}
               assets={props.assets}
+              deviceData={props.deviceData}
               designator={props.instance?.designator}
               assetReplacement={(assetId) => props.exclusiveAsset?.(name, assetId)}
               validate={(value, signal) => props.onValidate(name, value, signal)}

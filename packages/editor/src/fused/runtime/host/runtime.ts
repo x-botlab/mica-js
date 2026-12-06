@@ -75,6 +75,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     ...(options.audio === undefined ? {} : { audio: options.audio }),
     ...(options.container === undefined ? {} : { container: options.container }),
     ...(options.resolveResource === undefined ? {} : { resolveResource: options.resolveResource }),
+    ...(options.readDisk === undefined ? {} : { readDisk: options.readDisk }),
     ...(options.writeDisk === undefined ? {} : { writeDisk: options.writeDisk }),
     ...(options.programs === undefined ? {} : { programs: options.programs }),
     onDiagnostic: report,
@@ -367,7 +368,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     if (!current()) return prepared;
     const releaseBeforePreparing = mode === 'run' && options.writeDisk !== undefined;
     if (releaseBeforePreparing) {
-      // Finish the current session before a new preparation can read its disk assets.
+      // Finish the current session before a new preparation can read its device-data images.
       await mapWireFailure(() => connection.simulation.dispose());
       if (!current()) return prepared;
     }

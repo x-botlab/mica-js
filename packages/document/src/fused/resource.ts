@@ -4,6 +4,7 @@
  */
 import type { FusedDiagnostic } from './diagnostics';
 import type {
+  DeviceDataReference,
   FirmwareFileReference,
   ProgramProjectReference,
   FirmwareReference,
@@ -11,7 +12,7 @@ import type {
   ResourceMode,
   ResourceReference,
 } from './types/property';
-import { packagePathProblem } from './rules';
+import { deviceDataPathProblem, packagePathProblem } from './rules';
 import {
   forbidUnknownFields,
   hasOwn,
@@ -55,7 +56,12 @@ function readReference(
   value: Record<string, unknown>,
   path: readonly string[],
   diagnostics: FusedDiagnostic[],
-): ResourceReference | FirmwareReference | ProgramProjectReference | undefined {
+):
+  | ResourceReference
+  | FirmwareReference
+  | ProgramProjectReference
+  | DeviceDataReference
+  | undefined {
   const mode = readStringField(value, 'mode', path, diagnostics, true, { nonEmpty: true });
   if (mode === undefined) {
     return undefined;
@@ -63,16 +69,39 @@ function readReference(
   if (mode === 'project') {
     return readProjectReference(value, path, diagnostics);
   }
+  if (mode === 'device-data') {
+    return readDeviceDataReference(value, path, diagnostics);
+  }
   if (!(RESOURCE_MODES as readonly string[]).includes(mode)) {
     report(
       diagnostics,
       'schema/invalid-value',
-      'Field "mode" must be "asset", "package" or "project".',
+      'Field "mode" must be "asset", "package", "device-data" or "project".',
       [...path, 'mode'],
     );
     return undefined;
   }
   return readResourceReference(value, mode as ResourceMode, path, diagnostics);
+}
+
+function readDeviceDataReference(
+  value: Record<string, unknown>,
+  path: readonly string[],
+  diagnostics: FusedDiagnostic[],
+): DeviceDataReference | undefined {
+  forbidUnknownFields(value, ['mode', 'path'], path, diagnostics);
+  const referencePath = readStringField(value, 'path', path, diagnostics, true, {
+    nonEmpty: true,
+  });
+  if (referencePath === undefined) {
+    return undefined;
+  }
+  const problem = deviceDataPathProblem(referencePath);
+  if (problem !== undefined) {
+    report(diagnostics, 'schema/invalid-value', `Field "path" ${problem}.`, [...path, 'path']);
+    return undefined;
+  }
+  return { mode: 'device-data', path: referencePath };
 }
 
 function readProjectReference(

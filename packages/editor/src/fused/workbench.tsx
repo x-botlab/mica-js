@@ -48,7 +48,6 @@ import {
 } from './runtime/observability';
 import type { IFusedObservabilityOptions, IFusedStartupSample } from './runtime/observability';
 import type { IWorkbenchAccessProvider } from './providers';
-import { createAssetDiskWriter } from './providers/disk';
 import type {
   IWorkbench,
   IWorkbenchCommandMap,
@@ -468,7 +467,14 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
         devices.get(placementDevice.id)?.manifest.view2d?.entry === undefined)
     )
       return undefined;
-    const writeDisk = createAssetDiskWriter(options.assetProvider);
+    const readDisk =
+      options.deviceData === undefined
+        ? undefined
+        : (path: string, signal?: AbortSignal) => options.deviceData!.read(path, signal);
+    const writeDisk =
+      options.deviceData === undefined
+        ? undefined
+        : (path: string, bytes: Uint8Array) => options.deviceData!.write(path, bytes);
     const result = await createFusedRuntime({
       observability,
       ...(requestedAt === undefined ? {} : { requestedAt }),
@@ -489,6 +495,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
           throw new Error('No asset provider is configured');
         return options.assetProvider.read(request.reference.assetId, abort.signal);
       },
+      ...(readDisk === undefined ? {} : { readDisk }),
       ...(writeDisk === undefined ? {} : { writeDisk }),
       onDiagnostic: (diagnostic) => {
         if (generation !== runtimeGeneration) return;
@@ -1267,6 +1274,12 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
             throw new Error('No asset provider is configured');
           return options.assetProvider.read(request.reference.assetId, signal);
         },
+        ...(options.deviceData === undefined
+          ? {}
+          : {
+              readDisk: (path: string, abort?: AbortSignal) =>
+                options.deviceData!.read(path, abort ?? signal),
+            }),
       });
       signal.throwIfAborted();
       const resource = resolved.props[key];
@@ -1283,7 +1296,9 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
             value !== null && typeof value === 'object'
               ? value.mode === 'package'
                 ? value.src
-                : (value.name ?? '')
+                : value.mode === 'device-data'
+                  ? value.path
+                  : (value.name ?? '')
               : '';
           const bitmap = await decodeResourceImage(bytes, sourceName);
           try {
