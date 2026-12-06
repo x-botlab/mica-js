@@ -1296,7 +1296,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
             value !== null && typeof value === 'object'
               ? value.mode === 'package'
                 ? value.src
-                : value.mode === 'device-data'
+                : value.mode === 'deviceData'
                   ? value.path
                   : (value.name ?? '')
               : '';

@@ -10,7 +10,7 @@
 
 修订（2026-12-06）：随 [RFC 0029](./0029-disk-properties.md) 将 `disk` 镜像迁移至文档同级 `device-data/` 目录，移除 `IAssetProvider` 中面向 `disk` 的 `getFileHandle` 与项目资产目录绑定要求，并新增 `deviceData` 宿主入口。
 
-修订（2026-12-07）：文档同级目录更名为 `deviceData/`；宿主入口名 `deviceData` 不变。
+修订（2026-12-07）：文档同级目录与引用 `mode` 统一改为 `deviceData`；宿主入口名 `deviceData` 不变。
 
 ## 声明
 

@@ -291,7 +291,7 @@ describe('fused presentation props', () => {
     const bytes = Uint8Array.of(1, 2, 3);
     const requests: string[] = [];
     const modelImages: unknown[] = [];
-    const reference = { mode: 'device-data', path: 'rom' } as const;
+    const reference = { mode: 'deviceData', path: 'rom' } as const;
     const runtime = await start('run', {
       manifest: {
         ...ASSET_MANIFEST,
@@ -340,7 +340,7 @@ describe('fused presentation props', () => {
           return emptyModel();
         },
       }),
-    ).rejects.toThrow('A disk requires a {"mode": "device-data", "path": ...} reference.');
+    ).rejects.toThrow('A disk requires a {"mode": "deviceData", "path": ...} reference.');
     expect(diagnostics).toContainEqual(
       expect.objectContaining({ code: 'schema/invalid-value', instanceId: INSTANCE_ID }),
     );
@@ -360,8 +360,8 @@ describe('fused presentation props', () => {
           },
         },
         overrides: {
-          [INSTANCE_ID]: { rom: { mode: 'device-data', path: 'shared.bin' } },
-          [OTHER_ID]: { rom: { mode: 'device-data', path: 'shared.bin' } },
+          [INSTANCE_ID]: { rom: { mode: 'deviceData', path: 'shared.bin' } },
+          [OTHER_ID]: { rom: { mode: 'deviceData', path: 'shared.bin' } },
         },
         resources: {
           readDisk: async () => Uint8Array.of(1),
@@ -386,7 +386,7 @@ describe('fused presentation props', () => {
             rom: { type: 'disk', access: 'read-write', nullable: true, default: null },
           },
         },
-        overrides: { [INSTANCE_ID]: { rom: { mode: 'device-data', path: 'rom.bin' } } },
+        overrides: { [INSTANCE_ID]: { rom: { mode: 'deviceData', path: 'rom.bin' } } },
         resources: { readDisk: async () => Uint8Array.of(1) },
       }),
     ).rejects.toThrow('No disk writer is configured.');
@@ -405,7 +405,7 @@ describe('fused presentation props', () => {
           model: { entry: 'model.js' },
           properties: { rom: { type: 'disk', nullable: true, default: null } },
         },
-        overrides: { [INSTANCE_ID]: { rom: { mode: 'device-data', path: 'empty.bin' } } },
+        overrides: { [INSTANCE_ID]: { rom: { mode: 'deviceData', path: 'empty.bin' } } },
         resources: { readDisk: async () => new Uint8Array(0) },
       }),
     ).rejects.toThrow('A ROM image must contain at least one byte.');
@@ -436,7 +436,7 @@ describe('fused presentation props', () => {
         model: { entry: 'model.js' },
         properties: { rom: { type: 'disk', access: 'read-write', nullable: true, default: null } },
       },
-      overrides: { [INSTANCE_ID]: { rom: { mode: 'device-data', path: 'rom.bin' } } },
+      overrides: { [INSTANCE_ID]: { rom: { mode: 'deviceData', path: 'rom.bin' } } },
       createModel({ props }) {
         if (props['rom'] instanceof Uint8Array) {
           if (warming) props['rom'][0] = 99;
