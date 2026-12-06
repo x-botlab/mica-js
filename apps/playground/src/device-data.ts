@@ -12,7 +12,7 @@ const DEFAULT_STORAGE_KEY = 'mica-workbench-device-data';
 function fileNameOf(name: string): string {
   const base = name.replaceAll('\\', '/').split('/').at(-1)?.trim() ?? '';
   if (base === '' || base === '.' || base === '..') {
-    throw new Error('device-data/invalid-name: 文件名无效');
+    throw new Error('deviceData/invalid-name: 文件名无效');
   }
   return base;
 }

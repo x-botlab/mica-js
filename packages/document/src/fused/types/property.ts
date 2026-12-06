@@ -46,7 +46,7 @@ export type ProgramReference = ProgramFileReference | ProgramProjectReference;
  * directory. A `disk` property accepts only this reference for a non-null value.
  */
 export interface DeviceDataReference {
-  readonly mode: 'device-data';
+  readonly mode: 'deviceData';
   readonly path: string;
 }
 

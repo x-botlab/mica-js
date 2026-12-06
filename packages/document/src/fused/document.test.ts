@@ -320,29 +320,40 @@ describe('parseFusedDocument', () => {
     expect(pointersOf(error)).toEqual(['/instances/0/properties/icon/mode']);
   });
 
-  it('accepts a device-data reference with a directory-relative POSIX path', () => {
+  it('accepts a deviceData reference with a directory-relative POSIX path', () => {
     const value = parseFusedDocument(
       documentValue({
         instances: [
           instance({
-            properties: { rom: { mode: 'device-data', path: 'U1/demo.rom' } },
+            properties: { rom: { mode: 'deviceData', path: 'U1/demo.rom' } },
           }),
         ],
       }),
     );
 
     expect(value.instances[0]?.properties?.rom).toEqual({
-      mode: 'device-data',
+      mode: 'deviceData',
       path: 'U1/demo.rom',
     });
   });
 
+  it('rejects the removed device-data mode', () => {
+    const error = parseError(
+      documentValue({
+        instances: [instance({ properties: { rom: { mode: 'device-data', path: 'demo.rom' } } })],
+      }),
+    );
+
+    expect(codesOf(error)).toEqual(['schema/invalid-value']);
+    expect(pointersOf(error)).toEqual(['/instances/0/properties/rom/mode']);
+  });
+
   it.each(['', '/demo.rom', 'U1//demo.rom', '../demo.rom', 'U1\\demo.rom', 'U1/'])(
-    'rejects the device-data path %j',
+    'rejects the deviceData path %j',
     (path) => {
       const error = parseError(
         documentValue({
-          instances: [instance({ properties: { rom: { mode: 'device-data', path } } })],
+          instances: [instance({ properties: { rom: { mode: 'deviceData', path } } })],
         }),
       );
 
@@ -351,13 +362,13 @@ describe('parseFusedDocument', () => {
     },
   );
 
-  it('rejects a device-data reference that carries an extra field', () => {
+  it('rejects a deviceData reference that carries an extra field', () => {
     const error = parseError(
       documentValue({
         instances: [
           instance({
             properties: {
-              rom: { mode: 'device-data', path: 'demo.rom', assetId: 'asset' },
+              rom: { mode: 'deviceData', path: 'demo.rom', assetId: 'asset' },
             },
           }),
         ],
