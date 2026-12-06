@@ -1,5 +1,13 @@
 # @mica-js/simulator
 
+## 2.17.1
+
+### Patch Changes
+
+- Updated dependencies [f95b814]
+- Updated dependencies [a325ed7]
+  - @mica-js/document@0.6.0
+
 ## 2.17.0
 
 ### Minor Changes
