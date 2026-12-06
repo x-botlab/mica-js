@@ -39,6 +39,7 @@ import { resolveViewLayout } from './views/layout';
 import { normalizeTheme, type WorkbenchTheme } from './theme';
 import { createSimulationControl } from './simulation';
 import { createFusedRuntime, type IFusedRuntime } from './runtime';
+import { FUSED_PLACEMENT_PREVIEW_ID } from './runtime/protocol';
 import {
   loggedStartupFailures,
   summarizeStartup,
@@ -438,9 +439,18 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       imageLocks.set(id, device.lock.integrity);
     }
   }
+  function clearPlacementPreview(): Promise<void> {
+    const overlay = overlays.get(FUSED_PLACEMENT_PREVIEW_ID);
+    if (overlay !== undefined) {
+      overlay.close();
+      overlays.delete(FUSED_PLACEMENT_PREVIEW_ID);
+    }
+    return runtime?.releasePlacementPreview() ?? Promise.resolve();
+  }
   async function createRuntime(
     targetMode: WorkbenchMode,
     requestedAt?: number,
+    placementDevice?: DeviceLock,
   ): Promise<IFusedRuntime | undefined> {
     const generation = ++runtimeGeneration;
     const document = documentSession.getDocument();
@@ -453,7 +463,9 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
           manifest?.view2d?.entry !== undefined ||
           Object.values(manifest?.properties ?? {}).some((property) => property.type === 'program')
         );
-      })
+      }) &&
+      (placementDevice === undefined ||
+        devices.get(placementDevice.id)?.manifest.view2d?.entry === undefined)
     )
       return undefined;
     const writeDisk = createAssetDiskWriter(options.assetProvider);
@@ -572,6 +584,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     return enqueue(async () => {
       assertReady();
       if (next === mode) return;
+      await clearPlacementPreview();
       busy = true;
       placement = undefined;
       tool = 'select';
@@ -670,6 +683,18 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     if (!decision.allowed) throw new Error(decision.message);
     await documentSession.getDevices().get(device);
     await loadImages();
+    assertEditable();
+    await clearPlacementPreview();
+    if (
+      documentSession.getDevices().requireLoaded(device.id).manifest.view2d?.entry !== undefined
+    ) {
+      if (runtime === undefined) runtime = await createRuntime('edit', undefined, device);
+      try {
+        await runtime?.preparePlacementPreview(device);
+      } catch (cause) {
+        error(cause);
+      }
+    }
     assertEditable();
     placement = { ...device };
     placementRotation = 0;
@@ -795,6 +820,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       if (!['select', 'wire', 'power', 'ground', 'label'].includes(next))
         throw new Error(`Unknown tool: ${String(next)}`);
       if (next !== 'select') assertEditable();
+      await clearPlacementPreview();
       tool = next;
       if (next === 'label') {
         const used = new Set(documentSession.getDocument().labels.map((label) => label.name));
@@ -1195,13 +1221,17 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       }
     },
     cancel: () => {
+      void clearPlacementPreview().catch(error);
       placement = undefined;
       placementRotation = 0;
       tool = 'select';
       update();
     },
     focus: (value) => keys.focus.set(value),
-    viewport: () => runtime?.display.invalidate(),
+    viewport: () => {
+      runtime?.display.invalidate();
+      if (placement !== undefined) void runtime?.renderPlacementPreview().catch(error);
+    },
     reveal: (id) => {
       setSelection([{ kind: 'instance', id }]);
       canvas?.reveal(id);

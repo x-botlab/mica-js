@@ -13,10 +13,15 @@ import { createRpc } from '@mica-js/core/rpc';
 import type { RpcEndpoint } from '@mica-js/core/rpc';
 import type { DeviceLock } from '@mica-js/document/fused';
 import type { RuntimeDiagnostic } from '@mica-js/sdk/fused';
-import { fusedDisplayService, fusedHostAudioService } from '../protocol';
+import {
+  FUSED_PLACEMENT_PREVIEW_ID,
+  fusedDisplayService,
+  fusedHostAudioService,
+} from '../protocol';
 import type {
   IFusedDisplayPrepareRequest,
   IFusedInvalidateEvent,
+  IFusedInstancePresentation,
   IFusedOverlayFrame,
   IFusedRenderRequest,
   IFusedViewInput,
@@ -78,6 +83,8 @@ export function startFusedDisplayGuest(
     modelPort === undefined ? undefined : startDisplayModelChannel(modelPort);
 
   let sessions = new Map<string, IFusedViewSession>();
+  let previewSession: IFusedViewSession | undefined;
+  let previewSequence = 0;
   /** Incremented by every preparation, so late initializations of a replaced mode are dropped. */
   let sequence = 0;
   let closing = false;
@@ -90,6 +97,9 @@ export function startFusedDisplayGuest(
       attachAudio: (port) => audio.attachPort(port),
       setAudioState: (state) => audio.setState(state),
       prepare,
+      preparePreview,
+      renderPreview,
+      releasePreview,
       activate,
       render,
       input,
@@ -169,6 +179,99 @@ export function startFusedDisplayGuest(
     }
     // The runtime loads the models only after this resolves, so factory subscriptions are live.
     await modelChannel?.settle();
+  }
+
+  async function preparePreview(instance: IFusedInstancePresentation): Promise<void> {
+    if (closing) {
+      throw toWireFailure(
+        new FusedBridgeError('runtime/unavailable-state', 'The fused display guest is disposed.'),
+      );
+    }
+    releasePreview();
+    const attempt = previewSequence;
+    if (instance.view === undefined) return;
+    audio.open(instance.instanceId, undefined);
+    let session: IFusedViewSession | undefined;
+    try {
+      session = await createViewSession({
+        instance,
+        mode: 'edit',
+        model: undefined,
+        audio: fusedAudio(audio.api(instance.instanceId)),
+        readAsset: (path) => readAsset(instance.lock, path),
+        importModule,
+        createSurface,
+        invalidate: () => {
+          if (attempt === previewSequence && !closing)
+            invalidations.fire({ instanceId: instance.instanceId });
+        },
+        report: (code, message) => report({ code, message, instanceId: instance.instanceId }),
+      });
+      if (closing || attempt !== previewSequence) {
+        session.dispose();
+        return;
+      }
+      await session.activate();
+      if (closing || attempt !== previewSequence) {
+        session.dispose();
+        return;
+      }
+      previewSession = session;
+    } catch (cause) {
+      session?.dispose();
+      releaseAudio(instance.instanceId);
+      report({
+        code: 'runtime/presentation-failed',
+        message: messageOf(cause),
+        instanceId: instance.instanceId,
+      });
+      throw cause;
+    }
+  }
+
+  async function renderPreview(
+    request: IFusedRenderRequest,
+  ): Promise<IFusedOverlayFrame | undefined> {
+    if (
+      closing ||
+      request.instanceId !== FUSED_PLACEMENT_PREVIEW_ID ||
+      previewSession === undefined
+    )
+      return undefined;
+    const attempt = previewSequence;
+    let bitmap: ImageBitmap | undefined;
+    try {
+      bitmap = previewSession.render(request);
+    } catch (cause) {
+      report({
+        code: 'view2d/render-failed',
+        message: messageOf(cause),
+        instanceId: request.instanceId,
+      });
+      return undefined;
+    }
+    if (bitmap === undefined) return undefined;
+    if (closing || attempt !== previewSequence) {
+      closeBitmap(bitmap);
+      return undefined;
+    }
+    return {
+      instanceId: request.instanceId,
+      generation: request.generation,
+      width: request.width,
+      height: request.height,
+      scale: request.scale,
+      bitmap,
+    };
+  }
+
+  function releasePreview(): void {
+    previewSequence += 1;
+    const session = previewSession;
+    previewSession = undefined;
+    if (session === undefined) return;
+    releaseAudio(session.instanceId);
+    session.dispose();
   }
 
   /**
@@ -254,6 +357,7 @@ export function startFusedDisplayGuest(
   }
 
   function dropSessions(): void {
+    releasePreview();
     for (const instanceId of [...audioSessions.keys()]) releaseAudio(instanceId);
     const current = sessions;
     sessions = new Map<string, IFusedViewSession>();

@@ -9,6 +9,7 @@
  */
 import { timePs } from '@mica-js/core';
 import { Emitter } from '@mica-js/core/lifecycle';
+import type { DeviceLock } from '@mica-js/document/fused';
 import type { RuntimeDiagnostic } from '@mica-js/sdk/fused';
 import type {
   IFusedInstancePresentation,
@@ -146,6 +147,9 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     onDidRenderOverlay: overlays.event,
     getModel,
     display: displayHost.display,
+    preparePlacementPreview,
+    renderPlacementPreview: () => displayHost.renderPreview(),
+    releasePlacementPreview: () => displayHost.releasePreview(),
     prepareDisplay: (input) => control(() => prepareDisplay(input)),
     warmup,
     resume: () => control(resume),
@@ -283,6 +287,23 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     if (closed) {
       throw new FusedBridgeError('runtime/unavailable-state', 'The fused runtime is disposed.');
     }
+  }
+
+  async function preparePlacementPreview(lock: DeviceLock): Promise<void> {
+    assertOpen();
+    if (mode === 'run') {
+      throw new FusedBridgeError(
+        'runtime/unavailable-state',
+        'A placement preview requires an edit presentation.',
+      );
+    }
+    const instance = await mapWireFailure(() => connection.simulation.describePlacement(lock));
+    if (instance === undefined) {
+      await displayHost.releasePreview();
+      return;
+    }
+    await displayHost.preparePreview(instance);
+    await displayHost.renderPreview();
   }
 
   function assertRun(operation: string): void {

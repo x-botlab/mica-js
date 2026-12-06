@@ -44,6 +44,9 @@ export type FusedSimulationPacing = 'realtime' | 'unlimited';
 /** Presentation mode of one workbench (RFC 0025). */
 export type FusedDisplayMode = 'edit' | 'run';
 
+/** Stable identity of the temporary instance shown while placing a device. */
+export const FUSED_PLACEMENT_PREVIEW_ID = '__preview__';
+
 /** One loaded firmware segment of a presentation snapshot (RFC 0026). */
 export interface IFusedFirmwareSegment {
   readonly addressSpace: string;
@@ -241,6 +244,8 @@ export type FusedView2DFactory = (context: IFusedView2DContext) => IFusedView2D;
 /** Simulation guest, reached through {@link fusedSimulationService}. */
 export interface IFusedSimulationService {
   prepare(request: IFusedPrepareRequest): Promise<IFusedPrepareResult>;
+  /** Describes a not-yet-placed device for its temporary 2D placement preview. */
+  describePlacement(lock: DeviceLock): Promise<IFusedInstancePresentation | undefined>;
   load(request: IFusedLoadRequest): Promise<IFusedSessionState>;
   /**
    * Translates the boot path ahead of time: builds a throwaway session, advances it once and
@@ -356,6 +361,12 @@ export interface IFusedDisplayService {
    * the events the model produces while it initializes.
    */
   prepare(request: IFusedDisplayPrepareRequest): Promise<void>;
+  /** Mounts an isolated, edit-mode presentation for the temporary placement instance. */
+  preparePreview(instance: IFusedInstancePresentation): Promise<void>;
+  /** Renders the currently mounted temporary placement presentation. */
+  renderPreview(request: IFusedRenderRequest): Promise<IFusedOverlayFrame | undefined>;
+  /** Releases the temporary placement presentation without affecting document instances. */
+  releasePreview(): void;
   /**
    * Runs `initialize` of every prepared presentation, after the models are mounted and their initial
    * events were delivered (RFC 0025 startup barrier).

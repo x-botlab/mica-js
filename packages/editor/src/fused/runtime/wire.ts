@@ -9,6 +9,7 @@ import type { Value } from '@mica-js/document/fused';
 import type {
   IFusedFirmwareSnapshot,
   IFusedProgramFilesSnapshot,
+  IFusedInstancePresentation,
   IFusedOverlayFrame,
   IFusedPrepareResult,
   IFusedPrepareRequest,
@@ -101,10 +102,15 @@ export function isImageBitmap(value: unknown): value is ImageBitmap {
 /** Transfer list of one `prepare` result: every byte snapshot of the presentation props. */
 export function transferPresentationBytes(member: string, value: unknown): readonly Transferable[] {
   if (member === 'call') return transferBytes(value);
-  if (member !== 'prepare') return [];
-  const prepared = value as IFusedPrepareResult | undefined;
   const buffers = new Set<ArrayBuffer>();
-  for (const instance of prepared?.instances ?? []) {
+  const placementInstance =
+    member === 'describePlacement' ? (value as IFusedInstancePresentation | undefined) : undefined;
+  const prepared = member === 'prepare' ? (value as IFusedPrepareResult | undefined) : undefined;
+  if (member !== 'prepare' && member !== 'describePlacement') return [];
+  for (const instance of [
+    ...(prepared?.instances ?? []),
+    ...(placementInstance === undefined ? [] : [placementInstance]),
+  ]) {
     for (const prop of Object.values(instance.props)) collectPropBytes(prop, buffers);
   }
   for (const state of prepared?.deviceState ?? []) collectPropBytes(state.image, buffers);
@@ -139,9 +145,9 @@ function collectPropBytes(value: unknown, buffers: Set<ArrayBuffer>): void {
     }
   }
 }
-/** Transfer list of one `render` result. */
+/** Transfer list of one placement or regular overlay render result. */
 export function transferOverlayFrame(member: string, value: unknown): readonly Transferable[] {
-  if (member !== 'render') return [];
+  if (member !== 'render' && member !== 'renderPreview') return [];
   const frame = value as IFusedOverlayFrame | undefined;
   if (frame === undefined || frame === null) return [];
   return isImageBitmap(frame.bitmap) ? [frame.bitmap] : [];

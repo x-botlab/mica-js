@@ -26,8 +26,9 @@ import type {
   IFusedView2DContext,
   IFusedViewInput,
 } from './protocol';
+import { FUSED_PLACEMENT_PREVIEW_ID } from './protocol';
 import { startFusedSimulationGuest } from './simulation/guest';
-import { transferOverlayFrame, transferResourceBytes } from './wire';
+import { transferOverlayFrame, transferPresentationBytes, transferResourceBytes } from './wire';
 import {
   createWorkletNode,
   FakeAudioContext,
@@ -578,12 +579,20 @@ describe('fused wire hooks', () => {
     try {
       const bitmap = new FakeBitmap();
       expect(transferOverlayFrame('render', { bitmap })).toEqual([bitmap]);
+      expect(transferOverlayFrame('renderPreview', { bitmap })).toEqual([bitmap]);
       expect(transferOverlayFrame('prepare', { bitmap })).toEqual([]);
       expect(transferOverlayFrame('render', undefined)).toEqual([]);
     } finally {
       if (original === undefined) delete scope.ImageBitmap;
       else scope.ImageBitmap = original;
     }
+  });
+
+  it('transfers property bytes of a temporary placement descriptor', () => {
+    const bytes = new Uint8Array([1, 2]);
+    expect(transferPresentationBytes('describePlacement', { props: { image: bytes } })).toEqual([
+      bytes.buffer,
+    ]);
   });
 
   it('transfers only the buffers the host copied', () => {
@@ -1142,6 +1151,39 @@ describe('fused runtime bridge', () => {
     expect(frames).toHaveLength(2);
     expect(bench.views[0]!.context.model).toBeUndefined();
     expect(bench.views[0]!.renders).toBe(2);
+  });
+
+  it('renders a temporary placement entry without adding it to the document', async () => {
+    const data = await fixture();
+    const bench = workbench();
+    const frames: IFusedOverlayFrame[] = [];
+    const runtime = await createFusedRuntime({
+      document: { ...data.document, instances: [] },
+      registry: data.registry,
+      step: STEP,
+      mode: 'edit',
+      workers: bench.workers,
+      onOverlay: (frame) => frames.push(frame),
+    });
+    cleanups.push(() => runtime.dispose());
+    const dependency = data.document.dependencies[DEVICE]!;
+
+    await runtime.preparePlacementPreview({
+      id: DEVICE,
+      version: dependency.version,
+      integrity: dependency.integrity,
+    });
+
+    expect(frames).toHaveLength(1);
+    expect(frames[0]?.instanceId).toBe(FUSED_PLACEMENT_PREVIEW_ID);
+    expect(runtime.display.instances).toEqual([]);
+    expect(bench.views[0]?.context.mode).toBe('edit');
+    expect(bench.views[0]?.context.model).toBeUndefined();
+    expect(bench.views[0]?.trace).toEqual(['initialize']);
+    expect(bench.views[0]?.renders).toBe(1);
+
+    await runtime.releasePlacementPreview();
+    expect(bench.views[0]?.disposed).toBe(true);
   });
 
   it('renders overlays with the local transform and drops superseded frames', async () => {
