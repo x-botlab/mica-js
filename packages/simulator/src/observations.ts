@@ -697,6 +697,44 @@ function comparison(
   }
 }
 
+/**
+ * Recognizes `on source { if (source) { ... } }` and `on source { if (!source) { ... } }`
+ * (without `else` or external side effects) so unchanged-direction edges can skip process enqueue.
+ */
+export function detectEdgeGuard(
+  declaration: Extract<DeclarationIR, { kind: 'on' }>,
+  sourceName: string,
+): boolean | undefined {
+  if (declaration.sourcePath.length !== 1 || declaration.sourcePath[0] !== sourceName)
+    return undefined;
+  const ops = declaration.body.operations;
+  const limit =
+    ops.length > 0 && ops[ops.length - 1]!.kind === 'return' ? ops.length - 1 : ops.length;
+  if (limit < 2 || limit > 3) return undefined;
+  const readOp = ops[0]!;
+  if (readOp.kind !== 'read' || readOp.resource !== 'derived' || readOp.name !== sourceName)
+    return undefined;
+  const sourceId = readOp.result;
+  if (limit === 2) {
+    const ifOp = ops[1]!;
+    if (ifOp.kind !== 'if' || ifOp.condition !== sourceId) return undefined;
+    if (ifOp.no !== undefined && ifOp.no.operations.length !== 0) return undefined;
+    return true;
+  }
+  const notOp = ops[1]!;
+  const ifOp = ops[2]!;
+  if (
+    notOp.kind !== 'unary' ||
+    notOp.operator !== 'not' ||
+    notOp.value !== sourceId ||
+    ifOp.kind !== 'if' ||
+    ifOp.condition !== notOp.result
+  )
+    return undefined;
+  if (ifOp.no !== undefined && ifOp.no.operations.length !== 0) return undefined;
+  return false;
+}
+
 /** Bind a source path to one generated reader and one generated comparator. */
 export function compileObservation(
   target: ObservationTarget,

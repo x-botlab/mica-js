@@ -89,6 +89,19 @@ export interface ElectricalStats {
   readonly topologyPrepares: number;
 }
 
+export const ELECTRICAL_DEFERRAL = Symbol.for('mica-js.simulator/electrical-deferral');
+
+export interface ElectricalDeferral {
+  configure(
+    publish: (slot: number) => void,
+    canDefer: (affected: readonly number[]) => boolean,
+    onDefer: (slot: number, affected: readonly number[]) => void,
+    flushDeferred: () => void,
+  ): void;
+  solveSlotOrDefer(slot: number): void;
+  solveBatchOrDefer(slots: ArrayLike<number>, length: number): void;
+}
+
 export interface ElectricalNetwork {
   /**
    * The caller establishes the initial observation baseline after the first solve.
@@ -649,6 +662,513 @@ function compileReferenceProgram(
   return factory(sumPair, nodes);
 }
 
+interface IslandLutEntry {
+  readonly intents: readonly (readonly ResistorBranch[])[];
+  readonly edgesByMember: readonly (readonly Edge[])[];
+  readonly hashesByMember: Uint32Array;
+  readonly voltages: readonly (number | null)[];
+  readonly samples: readonly PinSample[];
+}
+
+interface IslandPlan {
+  readonly id: number;
+  readonly unknownCount: 1 | 2 | 3;
+  readonly unknownNodes: readonly number[];
+  readonly u0: number;
+  readonly u1: number;
+  readonly u2: number;
+  readonly memberPinSlots: readonly number[];
+  readonly outputPinSlots: readonly number[];
+  readonly outputPins: readonly ElectricalPin[];
+  readonly outputNodeIndex: readonly number[];
+  readonly lut: IslandLutEntry[];
+  lutCursor: number;
+}
+
+interface IslandPartition {
+  readonly islands: readonly IslandPlan[];
+  readonly pinIslands: (IslandPlan | undefined)[];
+  readonly nodeIslands: (IslandPlan | undefined)[];
+}
+
+const ISLAND_LUT_LIMIT = 16;
+
+function buildMicroIslands(
+  pins: readonly ElectricalPin[],
+  nodes: readonly Node[],
+  nodeSlots: readonly (readonly number[])[],
+  pinNodes: readonly number[],
+  pinEdges: readonly (readonly Edge[])[],
+): IslandPartition {
+  const nodeCount = nodes.length;
+  const pinCount = pinNodes.length;
+  const pinIslands = new Array<IslandPlan | undefined>(pinCount);
+  const nodeIslands = new Array<IslandPlan | undefined>(nodeCount);
+
+  const topology = new DisjointSet(nodeCount);
+  for (let slot = 0; slot < pinEdges.length; slot++) {
+    const edges = pinEdges[slot]!;
+    for (let i = 0; i < edges.length; i++) {
+      const edge = edges[i]!;
+      if (nodes[edge.from]!.reference === undefined && nodes[edge.to]!.reference === undefined) {
+        topology.join(edge.from, edge.to);
+      }
+    }
+  }
+
+  const groups = new Map<number, number[]>();
+  for (let node = 0; node < nodeCount; node++) {
+    if (nodes[node]!.reference !== undefined) continue;
+    const root = topology.find(node);
+    let group = groups.get(root);
+    if (group === undefined) {
+      group = [];
+      groups.set(root, group);
+    }
+    group.push(node);
+  }
+
+  const candidateByNode = new Int32Array(nodeCount).fill(-1);
+  const candidates: number[][] = [];
+  for (const group of groups.values()) {
+    if (group.length < 1 || group.length > 3) continue;
+    const id = candidates.length;
+    candidates.push(group);
+    for (const node of group) candidateByNode[node] = id;
+  }
+
+  if (candidates.length === 0) return { islands: [], pinIslands, nodeIslands };
+
+  const disqualified = new Uint8Array(candidates.length);
+  const externalPins: number[][] = Array.from({ length: candidates.length }, () => []);
+
+  for (let slot = 0; slot < pinCount; slot++) {
+    const ownerNode = pinNodes[slot]!;
+    if (nodes[ownerNode]!.reference === undefined) continue;
+    const edges = pinEdges[slot]!;
+    if (edges.length === 0) continue;
+    let touchedCandidate = -1;
+    let sharedOrUncovered = false;
+    for (let i = 0; i < edges.length; i++) {
+      const edge = edges[i]!;
+      const other = edge.from === ownerNode ? edge.to : edge.from;
+      if (nodes[other]!.reference !== undefined) continue;
+      const cand = candidateByNode[other]!;
+      if (cand < 0 || (touchedCandidate !== -1 && touchedCandidate !== cand)) {
+        sharedOrUncovered = true;
+        break;
+      }
+      touchedCandidate = cand;
+    }
+    if (sharedOrUncovered) {
+      for (let i = 0; i < edges.length; i++) {
+        const edge = edges[i]!;
+        const other = edge.from === ownerNode ? edge.to : edge.from;
+        if (nodes[other]!.reference === undefined) {
+          const cand = candidateByNode[other]!;
+          if (cand >= 0) disqualified[cand] = 1;
+        }
+      }
+      continue;
+    }
+    if (touchedCandidate >= 0) externalPins[touchedCandidate]!.push(slot);
+  }
+
+  const islands: IslandPlan[] = [];
+  for (let cand = 0; cand < candidates.length; cand++) {
+    if (disqualified[cand]) continue;
+    const unknownNodes = candidates[cand]!;
+    const unknownCount = unknownNodes.length as 1 | 2 | 3;
+    const outputPinSlots: number[] = [];
+    const outputNodeIndex: number[] = [];
+    for (let uIdx = 0; uIdx < unknownNodes.length; uIdx++) {
+      const slots = nodeSlots[unknownNodes[uIdx]!]!;
+      for (let i = 0; i < slots.length; i++) {
+        outputPinSlots.push(slots[i]!);
+        outputNodeIndex.push(uIdx);
+      }
+    }
+    const outputPins = outputPinSlots.map((slot) => pins[slot]!);
+    const memberPinSlots = [...outputPinSlots, ...externalPins[cand]!];
+    const plan: IslandPlan = {
+      id: islands.length,
+      unknownCount,
+      unknownNodes,
+      u0: unknownNodes[0]!,
+      u1: unknownCount >= 2 ? unknownNodes[1]! : -1,
+      u2: unknownCount === 3 ? unknownNodes[2]! : -1,
+      memberPinSlots,
+      outputPinSlots,
+      outputPins,
+      outputNodeIndex,
+      lut: [],
+      lutCursor: 0,
+    };
+    islands.push(plan);
+    for (const node of unknownNodes) nodeIslands[node] = plan;
+    for (const slot of memberPinSlots) pinIslands[slot] = plan;
+  }
+
+  return { islands, pinIslands, nodeIslands };
+}
+
+function solveClosedFormIsland(
+  island: IslandPlan,
+  memberEdges: readonly (readonly Edge[])[],
+  nodes: readonly Node[],
+): (number | null)[] | undefined {
+  const { unknownCount, u0, u1, u2 } = island;
+
+  let gScale = 0;
+  let vScale = 0;
+  let mask0 = 0;
+  let mask1 = 0;
+  let mask2 = 0;
+
+  for (let m = 0; m < memberEdges.length; m++) {
+    const edges = memberEdges[m]!;
+    for (let i = 0; i < edges.length; i++) {
+      const edge = edges[i]!;
+      const f = edge.from;
+      const t = edge.to;
+      const fRef = nodes[f]!.reference;
+      const tRef = nodes[t]!.reference;
+      if (fRef !== undefined && tRef !== undefined) continue;
+      const g = edge.conductance;
+      if (g > gScale) gScale = g;
+      if (fRef !== undefined) {
+        const av = Math.abs(fRef);
+        if (av > vScale) vScale = av;
+        if (t === u0) mask0 |= 1;
+        else if (t === u1) mask1 |= 1;
+        else if (t === u2) mask2 |= 1;
+      } else if (tRef !== undefined) {
+        const av = Math.abs(tRef);
+        if (av > vScale) vScale = av;
+        if (f === u0) mask0 |= 1;
+        else if (f === u1) mask1 |= 1;
+        else if (f === u2) mask2 |= 1;
+      } else {
+        if ((f === u0 && t === u1) || (f === u1 && t === u0)) {
+          mask0 |= 2;
+          mask1 |= 2;
+        } else if ((f === u0 && t === u2) || (f === u2 && t === u0)) {
+          mask0 |= 4;
+          mask2 |= 4;
+        } else if ((f === u1 && t === u2) || (f === u2 && t === u1)) {
+          mask1 |= 8;
+          mask2 |= 8;
+        }
+      }
+    }
+  }
+
+  if (unknownCount === 1) {
+    if ((mask0 & 1) === 0) return [null];
+    if (vScale === 0) return [0];
+    if (!(gScale > 0)) return undefined;
+    let firstRef: number | undefined;
+    let sameRef = true;
+    let gTotal = 0;
+    let rhs = 0;
+    for (let m = 0; m < memberEdges.length; m++) {
+      const edges = memberEdges[m]!;
+      for (let i = 0; i < edges.length; i++) {
+        const edge = edges[i]!;
+        const f = edge.from;
+        const t = edge.to;
+        const fRef = nodes[f]!.reference;
+        const tRef = nodes[t]!.reference;
+        if (fRef !== undefined && tRef !== undefined) continue;
+        const ref = f === u0 ? tRef : t === u0 ? fRef : undefined;
+        if (ref === undefined) continue;
+        if (firstRef === undefined) firstRef = ref;
+        else if (ref !== firstRef) sameRef = false;
+        const gs = edge.conductance / gScale;
+        gTotal += gs;
+        rhs += gs * (ref / vScale);
+      }
+    }
+    if (sameRef && firstRef !== undefined) return [cleanZero(firstRef)];
+    if (!(gTotal > 0) || !Number.isFinite(gTotal) || !Number.isFinite(rhs)) return undefined;
+    const v0 = cleanZero((rhs / gTotal) * vScale);
+    return Number.isFinite(v0) ? [v0] : undefined;
+  }
+
+  if (unknownCount === 2) {
+    const coupled01 = (mask0 & 2) !== 0;
+    const ref0 = (mask0 & 1) !== 0;
+    const ref1 = (mask1 & 1) !== 0;
+    if (!coupled01) {
+      if (!ref0 && !ref1) return [null, null];
+      if (vScale === 0) return [ref0 ? 0 : null, ref1 ? 0 : null];
+      if (!(gScale > 0)) return undefined;
+      let g0 = 0,
+        b0 = 0,
+        g1 = 0,
+        b1 = 0;
+      let r0First: number | undefined,
+        r0Same = true;
+      let r1First: number | undefined,
+        r1Same = true;
+      for (let m = 0; m < memberEdges.length; m++) {
+        const edges = memberEdges[m]!;
+        for (let i = 0; i < edges.length; i++) {
+          const edge = edges[i]!;
+          const f = edge.from;
+          const t = edge.to;
+          const fRef = nodes[f]!.reference;
+          const tRef = nodes[t]!.reference;
+          if (fRef !== undefined && tRef !== undefined) continue;
+          const gs = edge.conductance / gScale;
+          if (f === u0 || t === u0) {
+            const ref = f === u0 ? tRef : fRef;
+            if (ref !== undefined) {
+              if (r0First === undefined) r0First = ref;
+              else if (ref !== r0First) r0Same = false;
+              g0 += gs;
+              b0 += gs * (ref / vScale);
+            }
+          } else if (f === u1 || t === u1) {
+            const ref = f === u1 ? tRef : fRef;
+            if (ref !== undefined) {
+              if (r1First === undefined) r1First = ref;
+              else if (ref !== r1First) r1Same = false;
+              g1 += gs;
+              b1 += gs * (ref / vScale);
+            }
+          }
+        }
+      }
+      let v0: number | null = null;
+      if (ref0) {
+        if (r0Same && r0First !== undefined) v0 = cleanZero(r0First);
+        else {
+          if (!(g0 > 0) || !Number.isFinite(g0) || !Number.isFinite(b0)) return undefined;
+          v0 = cleanZero((b0 / g0) * vScale);
+          if (!Number.isFinite(v0)) return undefined;
+        }
+      }
+      let v1: number | null = null;
+      if (ref1) {
+        if (r1Same && r1First !== undefined) v1 = cleanZero(r1First);
+        else {
+          if (!(g1 > 0) || !Number.isFinite(g1) || !Number.isFinite(b1)) return undefined;
+          v1 = cleanZero((b1 / g1) * vScale);
+          if (!Number.isFinite(v1)) return undefined;
+        }
+      }
+      return [v0, v1];
+    }
+
+    if (!ref0 && !ref1) return [null, null];
+    if (vScale === 0) return [0, 0];
+    if (!(gScale > 0)) return undefined;
+
+    let g0 = 0,
+      g1 = 0,
+      g01 = 0,
+      b0 = 0,
+      b1 = 0;
+    let firstRef: number | undefined;
+    let sameRef = true;
+    for (let m = 0; m < memberEdges.length; m++) {
+      const edges = memberEdges[m]!;
+      for (let i = 0; i < edges.length; i++) {
+        const edge = edges[i]!;
+        const f = edge.from;
+        const t = edge.to;
+        const fRef = nodes[f]!.reference;
+        const tRef = nodes[t]!.reference;
+        if (fRef !== undefined && tRef !== undefined) continue;
+        const gs = edge.conductance / gScale;
+        if (fRef !== undefined) {
+          if (firstRef === undefined) firstRef = fRef;
+          else if (fRef !== firstRef) sameRef = false;
+          const rhsTerm = gs * (fRef / vScale);
+          if (t === u0) {
+            g0 += gs;
+            b0 += rhsTerm;
+          } else if (t === u1) {
+            g1 += gs;
+            b1 += rhsTerm;
+          }
+        } else if (tRef !== undefined) {
+          if (firstRef === undefined) firstRef = tRef;
+          else if (tRef !== firstRef) sameRef = false;
+          const rhsTerm = gs * (tRef / vScale);
+          if (f === u0) {
+            g0 += gs;
+            b0 += rhsTerm;
+          } else if (f === u1) {
+            g1 += gs;
+            b1 += rhsTerm;
+          }
+        } else {
+          g01 += gs;
+        }
+      }
+    }
+    if (sameRef && firstRef !== undefined) {
+      const v = cleanZero(firstRef);
+      return [v, v];
+    }
+    const pivot0 = g0 + g01;
+    if (!(pivot0 > 0) || !Number.isFinite(pivot0)) return undefined;
+    const w01 = g01 / pivot0;
+    if (!(w01 > 0) || !Number.isFinite(w01)) return undefined;
+    const groundFill = g01 * (g0 / pivot0);
+    if (g0 > 0 && !(groundFill > 0)) return undefined;
+    const pivot1 = g1 + groundFill;
+    if (!(pivot1 > 0) || !Number.isFinite(pivot1)) return undefined;
+    const y0 = b0;
+    const y1 = b1 + w01 * y0;
+    if (!Number.isFinite(y1)) return undefined;
+    const x1 = y1 / pivot1;
+    const x0 = y0 / pivot0 + w01 * x1;
+    const v0 = cleanZero(x0 * vScale);
+    const v1 = cleanZero(x1 * vScale);
+    if (!Number.isFinite(v0) || !Number.isFinite(v1)) return undefined;
+    return [v0, v1];
+  }
+
+  // unknownCount === 3
+  const c01 = (mask0 & 2) !== 0;
+  const c02 = (mask0 & 4) !== 0;
+  const c12 = (mask1 & 8) !== 0;
+  const ref0 = (mask0 & 1) !== 0;
+  const ref1 = (mask1 & 1) !== 0;
+  const ref2 = (mask2 & 1) !== 0;
+
+  const singleConnected = (c01 && c12) || (c01 && c02) || (c02 && c12);
+  if (!singleConnected) return undefined;
+  if (!ref0 && !ref1 && !ref2) return [null, null, null];
+  if (vScale === 0) return [0, 0, 0];
+  if (!(gScale > 0)) return undefined;
+
+  let g0 = 0,
+    g1 = 0,
+    g2 = 0;
+  let g01 = 0,
+    g02 = 0,
+    g12 = 0;
+  let b0 = 0,
+    b1 = 0,
+    b2 = 0;
+  let firstRef: number | undefined;
+  let sameRef = true;
+
+  for (let m = 0; m < memberEdges.length; m++) {
+    const edges = memberEdges[m]!;
+    for (let i = 0; i < edges.length; i++) {
+      const edge = edges[i]!;
+      const f = edge.from;
+      const t = edge.to;
+      const fRef = nodes[f]!.reference;
+      const tRef = nodes[t]!.reference;
+      if (fRef !== undefined && tRef !== undefined) continue;
+      const gs = edge.conductance / gScale;
+      if (fRef !== undefined) {
+        if (firstRef === undefined) firstRef = fRef;
+        else if (fRef !== firstRef) sameRef = false;
+        const rhsTerm = gs * (fRef / vScale);
+        if (t === u0) {
+          g0 += gs;
+          b0 += rhsTerm;
+        } else if (t === u1) {
+          g1 += gs;
+          b1 += rhsTerm;
+        } else if (t === u2) {
+          g2 += gs;
+          b2 += rhsTerm;
+        }
+      } else if (tRef !== undefined) {
+        if (firstRef === undefined) firstRef = tRef;
+        else if (tRef !== firstRef) sameRef = false;
+        const rhsTerm = gs * (tRef / vScale);
+        if (f === u0) {
+          g0 += gs;
+          b0 += rhsTerm;
+        } else if (f === u1) {
+          g1 += gs;
+          b1 += rhsTerm;
+        } else if (f === u2) {
+          g2 += gs;
+          b2 += rhsTerm;
+        }
+      } else {
+        if ((f === u0 && t === u1) || (f === u1 && t === u0)) g01 += gs;
+        else if ((f === u0 && t === u2) || (f === u2 && t === u0)) g02 += gs;
+        else if ((f === u1 && t === u2) || (f === u2 && t === u1)) g12 += gs;
+      }
+    }
+  }
+
+  if (sameRef && firstRef !== undefined) {
+    const v = cleanZero(firstRef);
+    return [v, v, v];
+  }
+
+  const pivot0 = g0 + g01 + g02;
+  if (!(pivot0 > 0) || !Number.isFinite(pivot0)) return undefined;
+  const w01 = g01 === 0 ? 0 : g01 / pivot0;
+  const w02 = g02 === 0 ? 0 : g02 / pivot0;
+  if ((g01 > 0 && !(w01 > 0)) || (g02 > 0 && !(w02 > 0))) return undefined;
+  if (!Number.isFinite(w01) || !Number.isFinite(w02)) return undefined;
+
+  if (g01 > 0) {
+    const fill1 = g01 * (g0 / pivot0);
+    if (g0 > 0 && !(fill1 > 0)) return undefined;
+    g1 += fill1;
+    if (w02 > 0) {
+      const fill12 = g01 * w02;
+      if (!(fill12 > 0)) return undefined;
+      g12 += fill12;
+    }
+  }
+  if (g02 > 0) {
+    const fill2 = g02 * (g0 / pivot0);
+    if (g0 > 0 && !(fill2 > 0)) return undefined;
+    g2 += fill2;
+  }
+
+  const pivot1 = g1 + g12;
+  if (!(pivot1 > 0) || !Number.isFinite(pivot1)) return undefined;
+  const w12 = g12 === 0 ? 0 : g12 / pivot1;
+  if (g12 > 0 && (!(w12 > 0) || !Number.isFinite(w12))) return undefined;
+  if (g12 > 0) {
+    const fill2b = g12 * (g1 / pivot1);
+    if (g1 > 0 && !(fill2b > 0)) return undefined;
+    g2 += fill2b;
+  }
+
+  const pivot2 = g2;
+  if (!(pivot2 > 0) || !Number.isFinite(pivot2)) return undefined;
+
+  const y0 = b0;
+  const y1 = b1 + w01 * y0;
+  const y2 = b2 + w02 * y0 + w12 * y1;
+  if (!Number.isFinite(y1) || !Number.isFinite(y2)) return undefined;
+
+  const x2 = y2 / pivot2;
+  const x1 = y1 / pivot1 + w12 * x2;
+  const x0 = y0 / pivot0 + w01 * x1 + w02 * x2;
+  const v0 = cleanZero(x0 * vScale);
+  const v1 = cleanZero(x1 * vScale);
+  const v2 = cleanZero(x2 * vScale);
+  if (!Number.isFinite(v0) || !Number.isFinite(v1) || !Number.isFinite(v2)) return undefined;
+  return [v0, v1, v2];
+}
+
+function storeIslandLutEntry(island: IslandPlan, entry: IslandLutEntry): void {
+  if (island.lut.length < ISLAND_LUT_LIMIT) {
+    island.lut.push(entry);
+    return;
+  }
+  island.lut[island.lutCursor] = entry;
+  island.lutCursor = (island.lutCursor + 1) % ISLAND_LUT_LIMIT;
+}
+
 export function createElectricalNetwork(
   inputPins: readonly ElectricalPin[],
   inputNets: readonly NetInput[],
@@ -755,13 +1275,15 @@ export function createElectricalNetwork(
     topologyHash += hash;
     topologySpread ^= hash;
   }
-  const setPinHash = (slot: number, edges: readonly Edge[]): void => {
-    const hash = hashEdges(slot, edges);
+  const setPinHashValue = (slot: number, hash: number): void => {
     const previous = pinHashes[slot]!;
     if (hash === previous) return;
     pinHashes[slot] = hash;
     topologyHash += hash - previous;
     topologySpread ^= previous ^ hash;
+  };
+  const setPinHash = (slot: number, edges: readonly Edge[]): void => {
+    setPinHashValue(slot, hashEdges(slot, edges));
   };
   /** Confirms a bucket hit against the exact hashes the stored graph was built from. */
   const lookupTransition = (key: string, updated: PinUpdates): TopologySnapshot | undefined => {
@@ -847,6 +1369,7 @@ export function createElectricalNetwork(
   const leafPlans: (LeafPropagation[] | undefined)[] = new Array(pins.length);
   /** Last topology check for the single-slot entry, independent of intent identity. */
   const leafEpochs = new Int32Array(pins.length);
+  const eagerSlots = new Int32Array(pins.length);
   let leafEpoch = 1;
   const leafSlots: number[] = [];
   const leafIntents: (readonly ResistorBranch[])[] = [];
@@ -864,6 +1387,24 @@ export function createElectricalNetwork(
   }[] = [];
   /** Canonical immutable samples; published samples never change once created. */
   const referenceSamples = new Map<number, Partial<Record<PinSample['level'], PinSample>>>();
+  const floatingSample: PinSample = Object.freeze({
+    voltage: null,
+    level: 'unknown',
+    status: 'floating',
+  });
+  let islandPartition: IslandPartition | undefined;
+  let islandSeenMarks = new Int32Array(0);
+  let islandSeenStamp = 0;
+  const islandDirtyPlans: IslandPlan[] = [];
+  const islandBatchEntries: IslandLutEntry[] = [];
+  const islandPendingLutCommit: number[] = [];
+  const rebuildIslands = (): void => {
+    islandPartition = buildMicroIslands(pins, nodes, nodeSlots, pinNodes, pinEdges);
+    if (islandSeenMarks.length < islandPartition.islands.length) {
+      islandSeenMarks = new Int32Array(islandPartition.islands.length);
+      islandSeenStamp = 0;
+    }
+  };
   const nextStamp = (): number => {
     if (++seenStamp === 0x7fffffff) {
       seenSlots.fill(0);
@@ -1156,12 +1697,218 @@ export function createElectricalNetwork(
     finishLeaf();
   };
 
+  const validateIslandSlot = (
+    slot: number,
+    island: IslandPlan,
+    intent: readonly ResistorBranch[],
+  ): boolean => {
+    const pin = pins[slot]!;
+    const nodeIslands = islandPartition!.nodeIslands;
+    for (let index = 0; index < intent.length; index++) {
+      const branch = intent[index]!;
+      if (!validResistance(branch.resistance))
+        validateResistance(branch.resistance, pinLocation(pin));
+      const to = pinNodes[requireEndpoint(branch.to, pin)]!;
+      if (nodes[to]!.reference === undefined && nodeIslands[to] !== island) return false;
+    }
+    return true;
+  };
+  const buildIslandSlotEdges = (slot: number, intent: readonly ResistorBranch[]): Edge[] => {
+    const from = pinNodes[slot]!;
+    const previous = pinEdges[slot]!;
+    const edges: Edge[] = [];
+    for (let index = 0; index < intent.length; index++) {
+      const branch = intent[index]!;
+      const to = pinNodes[pinSlots.get(branch.to)!]!;
+      if (from === to) continue;
+      const old = previous[edges.length];
+      if (old?.to === to && old.resistance === branch.resistance) edges.push(old);
+      else
+        edges.push({
+          pin: slot,
+          index: edges.length,
+          from,
+          to,
+          resistance: branch.resistance,
+          conductance: 1 / branch.resistance,
+        });
+    }
+    return edges;
+  };
+  const matchIslandLut = (island: IslandPlan): IslandLutEntry | undefined => {
+    const members = island.memberPinSlots;
+    const lut = island.lut;
+    for (let i = 0; i < lut.length; i++) {
+      const entry = lut[i]!;
+      let matched = true;
+      for (let j = 0; j < members.length; j++) {
+        if (pins[members[j]!]!.intent !== entry.intents[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return entry;
+    }
+    return undefined;
+  };
+  const computeIslandEntry = (
+    island: IslandPlan,
+  ): { readonly entry: IslandLutEntry; readonly admit: boolean } | undefined => {
+    const hit = matchIslandLut(island);
+    if (hit !== undefined) return { entry: hit, admit: false };
+    const members = island.memberPinSlots;
+    const memberIntents: (readonly ResistorBranch[])[] = new Array(members.length);
+    const memberEdges: (readonly Edge[])[] = new Array(members.length);
+    for (let j = 0; j < members.length; j++) {
+      const m = members[j]!;
+      const intent = pins[m]!.intent;
+      memberIntents[j] = intent;
+      if (intent === intents[m]) {
+        memberEdges[j] = pinEdges[m]!;
+      } else {
+        if (!validateIslandSlot(m, island, intent)) return undefined;
+        memberEdges[j] = buildIslandSlotEdges(m, intent);
+      }
+    }
+    const voltages = solveClosedFormIsland(island, memberEdges, nodes);
+    if (voltages === undefined) return undefined;
+    const outPins = island.outputPins;
+    const outNodeIdx = island.outputNodeIndex;
+    const samples: PinSample[] = new Array(outPins.length);
+    for (let k = 0; k < outPins.length; k++) {
+      const voltage = voltages[outNodeIdx[k]!]!;
+      samples[k] =
+        voltage === null ? floatingSample : sampleFor(voltage, pinLevel(outPins[k]!, voltage));
+    }
+    const hashesByMember = new Uint32Array(members.length);
+    for (let j = 0; j < members.length; j++) {
+      hashesByMember[j] = hashEdges(members[j]!, memberEdges[j]!);
+    }
+    return {
+      entry: {
+        intents: memberIntents,
+        edgesByMember: memberEdges,
+        hashesByMember,
+        voltages,
+        samples,
+      },
+      admit: true,
+    };
+  };
+  const commitIslandEntry = (island: IslandPlan, entry: IslandLutEntry, admit: boolean): void => {
+    if (admit) storeIslandLutEntry(island, entry);
+    const outPins = island.outputPins;
+    const outSlots = island.outputPinSlots;
+    for (let k = 0; k < outPins.length; k++) {
+      const outSlot = outSlots[k]!;
+      leafEpochs[outSlot] = 0;
+      const outPin = outPins[k]!;
+      const nextSample = entry.samples[k]!;
+      const previous = outPin.sample;
+      if (previous !== nextSample) {
+        outPin.sample = nextSample;
+        if (
+          previous.voltage !== nextSample.voltage ||
+          previous.level !== nextSample.level ||
+          previous.status !== nextSample.status
+        ) {
+          changedSlots[changedCount++] = outSlot;
+        }
+      }
+    }
+    for (let u = 0; u < island.unknownCount; u++) {
+      publishedVoltages[island.unknownNodes[u]!] = entry.voltages[u]!;
+    }
+    const members = island.memberPinSlots;
+    for (let j = 0; j < members.length; j++) {
+      const m = members[j]!;
+      const intent = pins[m]!.intent;
+      if (intent === intents[m]) continue;
+      const edges = entry.edgesByMember[j]!;
+      syncDegrees(pinEdges[m]!, edges);
+      intents[m] = intent;
+      pinEdges[m] = edges;
+      setPinHashValue(m, entry.hashesByMember[j]!);
+    }
+  };
+  const isLeafShapeSwitch = (slot: number, intent: readonly ResistorBranch[]): boolean => {
+    if (intent.length !== 1) return false;
+    const previous = pinEdges[slot]!;
+    if (previous.length !== 1 || nodes[previous[0]!.to]!.reference === undefined) return false;
+    const from = pinNodes[slot]!;
+    if (nodeDegree[from] !== 1 || nodes[from]!.reference !== undefined) return false;
+    const targetSlot = pinSlots.get(intent[0]!.to);
+    if (targetSlot === undefined) return false;
+    const to = pinNodes[targetSlot]!;
+    return from !== to && nodes[to]!.reference !== undefined;
+  };
+  const solveIslandSingle = (slot: number, intent: readonly ResistorBranch[]): boolean => {
+    if (islandPartition === undefined) return false;
+    const island = islandPartition.pinIslands[slot];
+    if (island === undefined) return false;
+    if (!validateIslandSlot(slot, island, intent)) return false;
+    if (isLeafShapeSwitch(slot, intent)) return false;
+    const computed = computeIslandEntry(island);
+    if (computed === undefined) return false;
+    changedCount = 0;
+    commitIslandEntry(island, computed.entry, computed.admit);
+    blocksStale = true;
+    statistics.solves++;
+    return true;
+  };
+  const solveIslandBatch = (slots: ArrayLike<number>, length: number): boolean => {
+    if (islandPartition === undefined) return false;
+    const pinIslands = islandPartition.pinIslands;
+    if (++islandSeenStamp === 0x7fffffff) {
+      islandSeenMarks.fill(0);
+      islandSeenStamp = 1;
+    }
+    const stamp = islandSeenStamp;
+    islandDirtyPlans.length = 0;
+    islandBatchEntries.length = 0;
+    islandPendingLutCommit.length = 0;
+    const slotStamp = nextStamp();
+    for (let position = 0; position < length; position++) {
+      const slot = slots[position]!;
+      if (seenSlots[slot] === slotStamp) continue;
+      seenSlots[slot] = slotStamp;
+      const intent = pins[slot]!.intent;
+      if (intent === intents[slot]) continue;
+      const island = pinIslands[slot];
+      if (island === undefined) return false;
+      if (!validateIslandSlot(slot, island, intent)) return false;
+      if (isLeafShapeSwitch(slot, intent)) return false;
+      if (islandSeenMarks[island.id] !== stamp) {
+        islandSeenMarks[island.id] = stamp;
+        islandDirtyPlans.push(island);
+      }
+    }
+    if (islandDirtyPlans.length === 0) return false;
+    for (let i = 0; i < islandDirtyPlans.length; i++) {
+      const computed = computeIslandEntry(islandDirtyPlans[i]!);
+      if (computed === undefined) return false;
+      islandBatchEntries.push(computed.entry);
+      islandPendingLutCommit.push(computed.admit ? 1 : 0);
+    }
+    changedCount = 0;
+    for (let i = 0; i < islandDirtyPlans.length; i++) {
+      commitIslandEntry(
+        islandDirtyPlans[i]!,
+        islandBatchEntries[i]!,
+        islandPendingLutCommit[i] === 1,
+      );
+    }
+    blocksStale = true;
+    statistics.solves++;
+    return true;
+  };
+
   /** One complete single-slot dirty batch; leaves the publication buffer filled. */
   function solveSingleSlot(slot: number): void {
-    const plans = leafPlans[slot];
-    if (plans !== undefined) {
-      const intent = pins[slot]!.intent;
-      if (intent !== intents[slot]) {
+    const intent = pins[slot]!.intent;
+    if (intent !== intents[slot]) {
+      const plans = leafPlans[slot];
+      if (plans !== undefined) {
         if (leafEpochs[slot] === leafEpoch) {
           const first = plans[0]!;
           const plan = first.intent === intent ? first : plans[1];
@@ -1177,6 +1924,7 @@ export function createElectricalNetwork(
           return;
         }
       }
+      if (solveIslandSingle(slot, intent)) return;
     }
     inputSlots[0] = slot;
     inputSlots.length = 1;
@@ -1231,6 +1979,7 @@ export function createElectricalNetwork(
         applyLeaf(count);
         return;
       }
+      if (solveIslandBatch(slots, length)) return;
     }
     fillInput(slots, length);
     runSolve(inputSlots);
@@ -1252,7 +2001,168 @@ export function createElectricalNetwork(
     if (publish !== undefined && changedCount !== 0) emitChanged(publish);
   }
 
-  return {
+  const canDeferNonLeafIsland = (
+    slot: number,
+    intent: readonly ResistorBranch[],
+  ): IslandPlan | undefined => {
+    if (islandPartition === undefined) return undefined;
+    const island = islandPartition.pinIslands[slot];
+    if (island === undefined) return undefined;
+    const nodeIslands = islandPartition.nodeIslands;
+    for (let index = 0; index < intent.length; index++) {
+      const branch = intent[index]!;
+      if (!validResistance(branch.resistance)) return undefined;
+      const targetSlot = pinSlots.get(branch.to);
+      if (targetSlot === undefined) return undefined;
+      const to = pinNodes[targetSlot]!;
+      if (nodes[to]!.reference === undefined && nodeIslands[to] !== island) return undefined;
+    }
+    if (island.unknownCount > 1 && matchIslandLut(island) === undefined) return undefined;
+    if (isLeafShapeSwitch(slot, intent)) return undefined;
+    return island;
+  };
+
+  let boardPublish: ((slot: number) => void) | undefined;
+  let boardCanDefer: ((affected: readonly number[]) => boolean) | undefined;
+  let boardOnDefer: ((slot: number, affected: readonly number[]) => void) | undefined;
+  let boardFlushDeferred: (() => void) | undefined;
+
+  const configureDeferral = (
+    publish: (slot: number) => void,
+    canDefer: (affected: readonly number[]) => boolean,
+    onDefer: (slot: number, affected: readonly number[]) => void,
+    flushDeferred: () => void,
+  ): void => {
+    boardPublish = publish;
+    boardCanDefer = canDefer;
+    boardOnDefer = onDefer;
+    boardFlushDeferred = flushDeferred;
+  };
+
+  function solveSlotNonLeaf(slot: number, intent: readonly ResistorBranch[]): boolean {
+    const island = canDeferNonLeafIsland(slot, intent);
+    if (island === undefined) return false;
+    if (boardCanDefer!(island.outputPinSlots)) {
+      boardOnDefer!(slot, island.outputPinSlots);
+      return true;
+    }
+    boardFlushDeferred!();
+    if (solveIslandSingle(slot, intent)) {
+      if (changedCount !== 0) emitChanged(boardPublish!);
+      return true;
+    }
+    return false;
+  }
+
+  function solveBatchNonLeaf(slots: ArrayLike<number>, length: number): void {
+    const batchStamp = nextStamp();
+    let eagerCount = 0;
+    for (let position = 0; position < length; position++) {
+      const slot = slots[position]!;
+      if (seenSlots[slot] === batchStamp) continue;
+      seenSlots[slot] = batchStamp;
+      const intent = pins[slot]!.intent;
+      const island = intent !== intents[slot] ? canDeferNonLeafIsland(slot, intent) : undefined;
+      if (island !== undefined && boardCanDefer!(island.outputPinSlots)) {
+        boardOnDefer!(slot, island.outputPinSlots);
+        continue;
+      }
+      eagerSlots[eagerCount++] = slot;
+    }
+    if (eagerCount === 0) return;
+    boardFlushDeferred!();
+    if (eagerCount === 1) solveSlotInto(eagerSlots[0]!, boardPublish);
+    else solveSlotBatchInto(eagerSlots, eagerCount, boardPublish);
+  }
+
+  function solveSlotOrDefer(slot: number): void {
+    if (prepared !== undefined) {
+      const intent = pins[slot]!.intent;
+      if (intent !== intents[slot]) {
+        const plans = leafPlans[slot];
+        if (plans !== undefined) {
+          if (leafEpochs[slot] === leafEpoch) {
+            const first = plans[0]!;
+            const plan = first.intent === intent ? first : plans[1];
+            if (plan?.intent === intent) {
+              applySingleLeaf(slot, intent, plan);
+              if (changedCount !== 0) emitChanged(boardPublish!);
+              return;
+            }
+          }
+          const plan = matchLeaf(slot, intent);
+          if (plan !== undefined) {
+            leafEpochs[slot] = leafEpoch;
+            applySingleLeaf(slot, intent, plan);
+            if (changedCount !== 0) emitChanged(boardPublish!);
+            return;
+          }
+        }
+        if (solveSlotNonLeaf(slot, intent)) return;
+      }
+    }
+    boardFlushDeferred!();
+    solveSlotInto(slot, boardPublish);
+  }
+
+  function solveBatchOrDefer(slots: ArrayLike<number>, length: number): void {
+    if (length === 0) {
+      boardFlushDeferred!();
+      solveSlotBatchInto(slots, 0, boardPublish);
+      return;
+    }
+    if (prepared !== undefined) {
+      const stamp = nextStamp();
+      let count = 0;
+      let complete = true;
+      for (let position = 0; position < length; position++) {
+        const slot = slots[position]!;
+        if (seenSlots[slot] === stamp) continue;
+        seenSlots[slot] = stamp;
+        const intent = pins[slot]!.intent;
+        if (intent === intents[slot]) continue;
+        let plan: LeafPropagation | undefined;
+        if (leafEpochs[slot] === leafEpoch) {
+          const plans = leafPlans[slot]!;
+          const first = plans[0]!;
+          const cached = first.intent === intent ? first : plans[1];
+          if (cached?.intent === intent) plan = cached;
+        }
+        if (plan === undefined) {
+          plan = matchLeaf(slot, intent);
+          if (plan === undefined) {
+            complete = false;
+            break;
+          }
+          leafEpochs[slot] = leafEpoch;
+        }
+        leafSlots[count] = slot;
+        leafIntents[count] = intent;
+        leafEdges[count] = plan.edges;
+        leafTargets[count] = plan.target;
+        leafPayloads[count] = plan;
+        count++;
+      }
+      if (complete) {
+        if (count > 0) {
+          applyLeaf(count);
+          if (changedCount !== 0) emitChanged(boardPublish!);
+          return;
+        }
+        boardFlushDeferred!();
+        fillInput(slots, length);
+        runSolve(inputSlots);
+        if (changedCount !== 0) emitChanged(boardPublish!);
+        return;
+      }
+      solveBatchNonLeaf(slots, length);
+      return;
+    }
+    boardFlushDeferred!();
+    solveSlotBatchInto(slots, length, boardPublish);
+  }
+
+  const network: ElectricalNetwork = {
     get stats(): ElectricalStats {
       return Object.freeze({ ...statistics });
     },
@@ -1296,6 +2206,15 @@ export function createElectricalNetwork(
       return copyChanged();
     },
   };
+  Object.defineProperty(network, ELECTRICAL_DEFERRAL, {
+    value: Object.freeze<ElectricalDeferral>({
+      configure: configureDeferral,
+      solveSlotOrDefer,
+      solveBatchOrDefer,
+    }),
+    enumerable: false,
+  });
+  return network;
 
   function gatherPins(changedPins: Iterable<ElectricalPin> | undefined): number[] | undefined {
     if (changedPins === undefined) return undefined;
@@ -1718,5 +2637,6 @@ export function createElectricalNetwork(
     statistics.cacheHits += cacheHits;
     statistics.topologyPrepares += topologyPrepares;
     flushAdmissions();
+    if (topologyChanged) rebuildIslands();
   }
 }

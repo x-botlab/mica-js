@@ -95,6 +95,8 @@ export interface Process {
   readonly instance: Instance;
   readonly declaration: Decl<'start'> | Decl<'on'>;
   readonly source?: readonly string[];
+  /** Edge polarity filter (`true` = rising only, `false` = falling only) for guarded `on` processes. */
+  edgeFilter?: boolean | undefined;
   /**
    * Whole-body admission. It may be replaced by the opt-in batch-enabled machine before
    * the first run when a registration actually admits a loop.
@@ -263,6 +265,7 @@ export interface Jit {
   /** Bank names and maps are stable for the lifetime of a JIT. */
   directLayout?: DirectJitLayout;
   direct: DirectExecution | undefined;
+  readsSamples?: boolean;
   directSkip: number | undefined;
   /**
    * The active session must not accept new routes or start another instruction. A

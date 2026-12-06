@@ -91,7 +91,8 @@ export function synchronousBody(
 export function resumable(region: RegionIR): ResumableProgram | undefined {
   let result = resumablePrograms.get(region);
   if (result === undefined) {
-    result = compileResumableBody(region, { bindResources: true }) ?? null;
+    result =
+      compileResumableBody(region, { bindResources: true, hoistConstResistors: true }) ?? null;
     resumablePrograms.set(region, result);
   }
   return result ?? undefined;
@@ -109,7 +110,11 @@ export function resumableBatch(region: RegionIR):
   | undefined {
   let result = resumableBatchPrograms.get(region);
   if (result === undefined) {
-    const program = compileResumableBody(region, { bindResources: true, batchLoops: true });
+    const program = compileResumableBody(region, {
+      bindResources: true,
+      hoistConstResistors: true,
+      batchLoops: true,
+    });
     result =
       program === undefined || program.batchLoops === undefined
         ? null
@@ -126,6 +131,7 @@ export function frame(program: ResumableProgram): ResumableFrame {
     duration: 0,
     channel: '',
     value: undefined,
+    constIntents: undefined,
   };
 }
 export function computation(value: ComputationIR, host: ExecutionHost): unknown {

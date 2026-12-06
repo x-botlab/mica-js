@@ -103,6 +103,9 @@ export interface InstanceBoard {
   report(instance: Instance, cause: unknown): void;
   topicBridge(owner?: Instance): TopicBridge;
   electricalSlot(pin: ElectricalPin): number;
+  readonly deferredSampleMask: Uint8Array;
+  ensurePinFresh(slot: number): void;
+  flushDeferredElectrical(): void;
   invalidate(slot: ResourceSlot): void;
 }
 
@@ -300,7 +303,10 @@ export class Instance {
   private readonly observations = new WeakMap<Observation, Dependencies>();
   private readonly staticObservations = new WeakMap<Observation, () => unknown>();
   private readonly resistorIntents = new Map<string, Map<number, readonly ResistorBranch[]>>();
-  private readonly sampleEntries = new Map<string, { pin: ElectricalPin; slot: ResourceSlot }>();
+  private readonly sampleEntries = new Map<
+    string,
+    { pin: ElectricalPin; slot: ResourceSlot; electricalSlot: number }
+  >();
   private readonly intentEntries = new Map<string, { pin: ElectricalPin; slot: number }>();
   private readonly stateSlots = new Map<string, ResourceSlot>();
   /** Per-instance handles for the fixed resources a resumable process body binds. */
@@ -647,8 +653,10 @@ export class Instance {
       const resources = declaration.kind === 'pin' ? this.sampleResources : this.stateResources;
       const pin = declaration.kind === 'pin' ? this.pin(declaration.name) : undefined;
       if (pin && path[1] !== 'sample') throw new TypeError(`Invalid source ${path.join('.')}`);
+      const pinSlot = pin ? this.board.electricalSlot(pin) : -1;
       // Published samples are immutable; state values may contain byte snapshots.
       const read = () => {
+        if (pin) this.board.ensurePinFresh(pinSlot);
         let value: unknown = pin ? pin.sample : this.states.get(declaration.name);
         for (let index = pin ? 2 : 1; index < path.length; index++)
           value = (value as Record<string, unknown>)[path[index]!];
@@ -684,8 +692,9 @@ export class Instance {
     if (previous === undefined || previous.size !== target.size || !hasEvery(previous, target)) {
       if (previous)
         for (const slot of previous.keys())
-          if (!target.has(slot) && slot.subscribers.delete(observation) && !slot.subscribers.size)
+          if (!target.has(slot) && slot.subscribers.delete(observation) && !slot.subscribers.size) {
             this.observerRevision++;
+          }
       for (const slot of target.keys())
         if (!previous?.has(slot)) {
           if (!slot.subscribers.size) this.observerRevision++;
@@ -823,10 +832,16 @@ export class Instance {
     let entry = this.sampleEntries.get(name);
     if (entry === undefined) {
       const pin = this.pin(name);
-      entry = { pin, slot: this.sampleResources.get(pin.name)! };
+      entry = {
+        pin,
+        slot: this.sampleResources.get(pin.name)!,
+        electricalSlot: this.board.electricalSlot(pin),
+      };
       if (this.sampleEntries.size >= 512) this.sampleEntries.clear();
       this.sampleEntries.set(name, entry);
     }
+    if (this.board.deferredSampleMask[entry.electricalSlot] !== 0)
+      this.board.flushDeferredElectrical();
     const dependencies = this.dependencies();
     if (dependencies) dependencies.set(entry.slot, entry.slot.version);
     return entry.pin.sample;
@@ -1072,9 +1087,11 @@ export class Instance {
         }
         return pin;
       };
+      const deferredMask = this.board.deferredSampleMask;
       return Object.freeze({
         sample: () => {
           const current = resolve();
+          if (deferredMask[slot] !== 0) this.board.flushDeferredElectrical();
           const dependencies = this.dependencies();
           if (dependencies) dependencies.set(sample!, sample!.version);
           return current.sample;
@@ -1958,7 +1975,9 @@ export class Instance {
     if (declaration?.kind === 'pin') {
       this.track(this.sampleResources, declaration.name);
       if (path[1] !== 'sample') throw new TypeError(`Invalid source ${path.join('.')}`);
-      value = this.pin(declaration.name).sample;
+      const pin = this.pin(declaration.name);
+      this.board.ensurePinFresh(this.board.electricalSlot(pin));
+      value = pin.sample;
       firstField = 2;
     } else if (declaration?.kind === 'state' || declaration?.kind === 'derived')
       value = this.read(declaration.kind, declaration.name);
