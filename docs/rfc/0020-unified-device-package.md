@@ -209,7 +209,7 @@ interface DeviceRegistry {
 
 ## 示例
 
-完整器件清单见 [全字段 package.json 示例](./examples/0020-device-package.json)，覆盖全部清单字段、属性描述和载荷类型结构，根 `icon` 引用器件图片，`view.monitor.icon` 使用 Codicons 名称；`program` 与 `scripts` 分别展示内存及文件集程序属性。项目引用见 [完整文档](./examples/0024-fused-schematic.json)，来源与 BIN 地址覆盖见 [RFC 0026](./0026-firmware-properties.md)。数值属性的 `min` 与 `exclusiveMin` 分别展示在不同属性中。几何文件见 [RFC 0022](./0022-device-2d-presentation.md)。名称和版本用于说明结构，不代表已发布的发行物。
+完整器件清单见 [全字段 package.json 示例](./examples/0020-device-package.json)，覆盖全部清单字段、属性描述和载荷类型结构，根 `icon` 引用器件图片，`view.monitor.icon` 使用 Codicons 名称；`program` 与 `scripts` 分别展示内存及文件集程序属性，`storage` 展示 `disk` 属性声明。项目与 `device-data` 引用见 [完整文档](./examples/0024-fused-schematic.json)，来源与 BIN 地址覆盖见 [RFC 0026](./0026-firmware-properties.md)。数值属性的 `min` 与 `exclusiveMin` 分别展示在不同属性中。几何文件见 [RFC 0022](./0022-device-2d-presentation.md)。名称和版本用于说明结构，不代表已发布的发行物。
 
 对应的发布文件清单如下。大小与摘要均为占位示意，实际发布时按构建文件的原始字节填写。
 
