@@ -300,3 +300,178 @@ test('a suspension inside a match arm keeps the match in blocks', () => {
   );
   assert.ok(program.blocks > 4, 'the match arms own blocks');
 });
+
+test('hoistConstResistors memoizes valid constant resistors, folds empty/single intents, and stays lazy & frame-isolated', () => {
+  const intentType = Object.freeze({ kind: 'intent' });
+  let serial = 0;
+  const nextId = () => serial++;
+  const constNum = (ops, value) => {
+    const result = nextId();
+    ops.push({ kind: 'constant', constant: { kind: 'number', value }, result, type: numberType });
+    return result;
+  };
+  const readBool = (ops, name) => {
+    const result = nextId();
+    ops.push({ kind: 'read', resource: 'state', name, result, type: booleanType });
+    return result;
+  };
+  const readNum = (ops, name) => {
+    const result = nextId();
+    ops.push({ kind: 'read', resource: 'state', name, result, type: numberType });
+    return result;
+  };
+  const lt = (ops, left, right) => {
+    const result = nextId();
+    ops.push({ kind: 'binary', operator: 'lessThan', left, right, result, type: booleanType });
+    return result;
+  };
+  const add = (ops, left, right) => {
+    const result = nextId();
+    ops.push({ kind: 'binary', operator: 'add', left, right, result, type: numberType });
+    return result;
+  };
+
+  const region = (() => {
+    const ops = [];
+    const limit = constNum(ops, 3);
+    const loopOps = [];
+    const badFlag = readBool(loopOps, 'bad');
+    const badOps = [];
+    {
+      const zeroR = constNum(badOps, 0);
+      const rId = nextId();
+      badOps.push({
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vcc' },
+        resistance: zeroR,
+        result: rId,
+        type: intentType,
+      });
+      const cId = nextId();
+      badOps.push({
+        kind: 'combineIntents',
+        values: [rId],
+        result: cId,
+        type: intentType,
+      });
+      badOps.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'out' }, value: cId });
+    }
+    const goodOps = [];
+    {
+      const r25 = constNum(goodOps, 25);
+      const rId = nextId();
+      goodOps.push({
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vcc' },
+        resistance: r25,
+        result: rId,
+        type: intentType,
+      });
+      const cId = nextId();
+      goodOps.push({
+        kind: 'combineIntents',
+        values: [rId],
+        result: cId,
+        type: intentType,
+      });
+      goodOps.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'out' }, value: cId });
+    }
+    loopOps.push({
+      kind: 'if',
+      condition: badFlag,
+      yes: { operations: badOps },
+      no: { operations: goodOps },
+    });
+    const emptyId = nextId();
+    loopOps.push({ kind: 'combineIntents', values: [], result: emptyId, type: intentType });
+    loopOps.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'out' }, value: emptyId });
+    const one = constNum(loopOps, 1);
+    const nextI = add(loopOps, readNum(loopOps, 'i'), one);
+    loopOps.push({ kind: 'write', resource: 'state', name: 'i', value: nextI });
+    loopOps.push({ kind: 'wait', duration: one });
+
+    const testOps = [];
+    const cond = lt(testOps, readNum(testOps, 'i'), limit);
+    testOps.push({ kind: 'yield', value: cond });
+    ops.push({
+      kind: 'while',
+      test: { type: booleanType, body: { operations: testOps } },
+      body: { operations: loopOps },
+    });
+    return { operations: ops };
+  })();
+
+  const program = compileResumableBody(region, {
+    bindResources: true,
+    hoistConstResistors: true,
+  });
+  assert.ok(program, 'program should be resumable-admitted');
+
+  const createMockHost = (initial) => {
+    const states = new Map(Object.entries(initial));
+    let resistorCalls = 0;
+    const written = [];
+    const makePinHandle = (pinName) => ({
+      resistor: (r) => {
+        if (typeof r !== 'number' || r < 0.001 || r > 1e9) {
+          throw new RangeError(`invalid resistance ${r}`);
+        }
+        resistorCalls++;
+        return Object.freeze([{ to: pinName, resistance: r }]);
+      },
+      intent: (val) => written.push([pinName, val]),
+    });
+    return {
+      resistorCalls: () => resistorCalls,
+      written,
+      bind: (specs) =>
+        specs.map(([kind, name]) => {
+          if (kind === 'state') {
+            return {
+              read: () => states.get(name),
+              write: (v) => states.set(name, v),
+            };
+          }
+          if (kind === 'pin') return makePinHandle(name);
+          throw new Error(`unexpected bind ${kind}:${name}`);
+        }),
+      read: (_, name) => states.get(name),
+      write: (name, v) => states.set(name, v),
+      resistor: (pin, r) => makePinHandle(pin).resistor(r),
+      intent: (pin, val) => written.push([pin, val]),
+      send: () => {},
+      assert: (cond, msg) => {
+        if (cond !== true) throw new Error(String(msg));
+      },
+    };
+  };
+
+  // Frame 1 with bad=false executes 3 iterations: only 1 resistor() call total, 0 on empty intent,
+  // and untaken 0-ohm branch never throws.
+  const hostA = createMockHost({ i: 0, bad: false });
+  runResumable(program, hostA);
+  assert.equal(hostA.resistorCalls(), 1, 'hoisted constant resistor runs once per frame');
+  assert.equal(hostA.written.length, 6);
+  assert.strictEqual(
+    hostA.written[0][1],
+    hostA.written[2][1],
+    'same hoisted object reused across loop',
+  );
+  assert.strictEqual(hostA.written[2][1], hostA.written[4][1]);
+  assert.deepEqual(hostA.written[1][1], []);
+  assert.strictEqual(
+    hostA.written[1][1],
+    hostA.written[3][1],
+    'empty intent folded to shared constant',
+  );
+
+  // Frame 2 is isolated: running another frame allocates its own resistor handle.
+  const hostB = createMockHost({ i: 0, bad: false });
+  runResumable(program, hostB);
+  assert.equal(hostB.resistorCalls(), 1, 'separate frame runs its own bound resistor handle');
+  assert.notStrictEqual(hostA.written[0][1], hostB.written[0][1]);
+
+  // Taken invalid-resistance branch still throws on execution.
+  const hostBad = createMockHost({ i: 0, bad: true });
+  assert.throws(() => runResumable(program, hostBad), /invalid resistance 0/);
+});

@@ -21,11 +21,13 @@ import type {
   GeneratedPosition,
   ResumePoint,
 } from './types.js';
-import { createBytes, createEnum, createRecord, runtimeHelpers } from './values.js';
+import { combineIntents, createBytes, createEnum, createRecord, runtimeHelpers } from './values.js';
 import { analyzeBody, analyzeGenerator } from './analysis.js';
 import type { BodyAnalysis } from './analysis.js';
 import { layoutMetadata } from './metadata.js';
 import type { GeneratedTemporary } from './metadata.js';
+
+const EMPTY_INTENT = combineIntents([]);
 
 const binaryOperators: Partial<Record<BinaryOperator, string>> = {
   add: '+',
@@ -160,6 +162,10 @@ export class Emitter {
    * generator path leaves this undefined, so its emitted code is unchanged.
    */
   protected bindingFor?: (kind: 'pin' | 'state' | 'memory', name: string) => string | undefined;
+  protected hoistConstResistors = false;
+  protected constIntentCount = 0;
+  private readonly constIntentSlots = new Map<string, number>();
+  private readonly hoistedConstResistors = new Set<number>();
 
   compileExecutable(region: RegionIR): CompiledBody {
     return this.generate(region).execute;
@@ -537,6 +543,20 @@ export class Emitter {
       }
       case 'resistor': {
         const bound = this.boundRef('pin', operation.to);
+        if (this.hoistConstResistors && bound && operation.to.kind === 'pin') {
+          const r = this.analysis.constants.get(operation.resistance);
+          if (typeof r === 'number' && Number.isFinite(r) && r >= 0.001 && r <= 1_000_000_000) {
+            const key = `${bound}\0${Object.is(r, -0) ? 0 : r}`;
+            let slotIndex = this.constIntentSlots.get(key);
+            if (slotIndex === undefined) {
+              slotIndex = this.constIntentCount++;
+              this.constIntentSlots.set(key, slotIndex);
+            }
+            this.hoistedConstResistors.add(operation.result);
+            assign(`(CI[${slotIndex}] ??= ${bound}.resistor(${this.capture(r)}))`);
+            break;
+          }
+        }
         assign(
           bound
             ? `${bound}.resistor(${value(operation.resistance)})`
@@ -545,6 +565,19 @@ export class Emitter {
         break;
       }
       case 'combineIntents':
+        if (this.hoistConstResistors) {
+          if (operation.values.length === 0) {
+            assign(this.capture(EMPTY_INTENT));
+            break;
+          }
+          if (
+            operation.values.length === 1 &&
+            this.hoistedConstResistors.has(operation.values[0]!)
+          ) {
+            assign(value(operation.values[0]!));
+            break;
+          }
+        }
         assign(`H.combineIntents([${operation.values.map(value).join(', ')}])`);
         break;
       case 'refEqual':

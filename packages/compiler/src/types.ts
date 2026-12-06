@@ -99,6 +99,8 @@ export interface ResumableFrame {
   value: unknown;
   /** Per-instance resource handles, bound on the first run of this frame. */
   resources?: readonly ResourceHandle[];
+  /** Per-frame memoized constant resistor intents when `hoistConstResistors` is enabled. */
+  constIntents?: unknown[] | undefined;
 }
 
 /** Returns true when the body suspended, false when it completed. */
@@ -127,6 +129,8 @@ export interface ResumableProgram {
 export interface ResumableCompileOptions extends CompileOptions {
   /** Prove eligible top-level loops and expose `ResumableProgram.batchLoops`. */
   readonly batchLoops?: boolean;
+  /** Memoize statically valid constant resistor intents per frame and fold empty/single-resistor combines. */
+  readonly hoistConstResistors?: boolean;
 }
 
 export type CompiledComputation = (host: ExecutionHost) => unknown;
