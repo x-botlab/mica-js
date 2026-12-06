@@ -43,7 +43,11 @@ import type {
   RuntimeModelEvent,
   VerifiedPackage,
 } from '@mica-js/sdk/fused';
-import { fusedHostResourceService, fusedSimulationService } from '../protocol';
+import {
+  FUSED_PLACEMENT_PREVIEW_ID,
+  fusedHostResourceService,
+  fusedSimulationService,
+} from '../protocol';
 import type {
   FusedSimulationPacing,
   IFusedInstancePresentation,
@@ -225,6 +229,7 @@ export function startFusedSimulationGuest(
         });
 
   let state: IFusedSessionState = IDLE;
+  let preparedDocument: FusedDocument | undefined;
   let session: Session | undefined;
   /** Identity of the live session, so events of a discarded candidate never reach a listener. */
   let sessionToken: object | undefined;
@@ -242,6 +247,7 @@ export function startFusedSimulationGuest(
     fusedSimulationService,
     {
       prepare,
+      describePlacement,
       load: observedLoad,
       warmup,
       step,
@@ -315,6 +321,7 @@ export function startFusedSimulationGuest(
     assertOpen();
     cancelWarmup();
     const document = parseFusedDocument(request.document);
+    preparedDocument = document;
     const resolveResource = resources.createScopedResolver();
     diskPreparation =
       request.mode === 'run' && request.preparationId !== undefined
@@ -361,6 +368,40 @@ export function startFusedSimulationGuest(
       );
     }
     return { instances, ...(request.deviceState === undefined ? {} : { deviceState }) };
+  }
+
+  async function describePlacement(
+    lock: DeviceLock,
+  ): Promise<IFusedInstancePresentation | undefined> {
+    assertOpen();
+    const document = preparedDocument;
+    if (document === undefined) {
+      throw new FusedBridgeError(
+        'runtime/unavailable-state',
+        'A placement preview requires a prepared document.',
+      );
+    }
+    const previewDocument: FusedDocument = {
+      ...document,
+      dependencies: {
+        ...document.dependencies,
+        [lock.id]: { version: lock.version, integrity: lock.integrity },
+      },
+    };
+    const instance: FusedInstance = {
+      id: FUSED_PLACEMENT_PREVIEW_ID,
+      device: lock.id,
+      placement: { x: 0, y: 0, rotation: 0 },
+    };
+    return describeInstance(
+      0,
+      previewDocument,
+      instance,
+      undefined,
+      [],
+      undefined,
+      resources.createScopedResolver(),
+    );
   }
 
   async function describeInstance(

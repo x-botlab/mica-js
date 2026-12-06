@@ -8,6 +8,7 @@
 import { Emitter } from '@mica-js/core/lifecycle';
 import type { RpcProxy } from '@mica-js/core/rpc';
 import type { RuntimeDiagnostic } from '@mica-js/sdk/fused';
+import { FUSED_PLACEMENT_PREVIEW_ID } from '../protocol';
 import type {
   FusedDisplayMode,
   IFusedDisplayLayout,
@@ -38,6 +39,12 @@ export interface IFusedDisplayHost {
     input: IFusedDisplayPrepareInput,
     instances: readonly IFusedInstancePresentation[],
   ): Promise<void>;
+  /** Mounts the view entry of a temporary placement without replacing document presentations. */
+  preparePreview(instance: IFusedInstancePresentation): Promise<void>;
+  /** Renders the currently mounted temporary placement presentation. */
+  renderPreview(layout?: IFusedDisplayLayout): Promise<IFusedOverlayFrame | undefined>;
+  /** Releases the temporary placement presentation. */
+  releasePreview(): Promise<void>;
   /** Runs the author `initialize` hooks once the models of the mode exist. */
   activate(): Promise<void>;
   dispose(): Promise<void>;
@@ -51,6 +58,8 @@ export function createFusedDisplay(options: IFusedDisplayHostOptions): IFusedDis
   /** Reported framework failures of the current preparation, so a flood reports once. */
   const reported = new Set<string>();
   let prepared: readonly IFusedInstancePresentation[] = [];
+  let preview: IFusedInstancePresentation | undefined;
+  let previewGeneration = 0;
   let mode: FusedDisplayMode | undefined;
   /** Incremented by every preparation, so results of a replaced mode are dropped. */
   let epoch = 0;
@@ -78,7 +87,7 @@ export function createFusedDisplay(options: IFusedDisplayHostOptions): IFusedDis
     dispose,
   };
 
-  return { display, prepare, activate, dispose };
+  return { display, prepare, preparePreview, renderPreview, releasePreview, activate, dispose };
 
   async function prepare(
     input: IFusedDisplayPrepareInput,
@@ -88,12 +97,55 @@ export function createFusedDisplay(options: IFusedDisplayHostOptions): IFusedDis
       throw new Error('The fused display is disposed.');
     }
     epoch += 1;
+    await releasePreview();
     generations.clear();
     dirty.clear();
     reported.clear();
     await mapWireFailure(() => proxy.prepare({ mode: input.mode, instances }));
     mode = input.mode;
     prepared = instances;
+  }
+
+  async function preparePreview(instance: IFusedInstancePresentation): Promise<void> {
+    if (disposed) throw new Error('The fused display is disposed.');
+    await releasePreview();
+    const attempt = epoch;
+    const previewAttempt = previewGeneration;
+    await mapWireFailure(() => proxy.preparePreview(instance));
+    if (disposed || attempt !== epoch || previewAttempt !== previewGeneration) return;
+    preview = instance;
+  }
+
+  async function renderPreview(
+    layout?: IFusedDisplayLayout,
+  ): Promise<IFusedOverlayFrame | undefined> {
+    const instance = preview;
+    if (instance === undefined || disposed) return undefined;
+    const extent = layout ?? defaultLayout(instance);
+    const generation = ++previewGeneration;
+    const attempt = epoch;
+    const frame = await mapWireFailure(() =>
+      proxy.renderPreview({ instanceId: instance.instanceId, generation, ...extent }),
+    );
+    if (frame === undefined) return undefined;
+    if (
+      disposed ||
+      attempt !== epoch ||
+      generation !== previewGeneration ||
+      preview?.instanceId !== instance.instanceId
+    ) {
+      closeBitmap(frame.bitmap);
+      return undefined;
+    }
+    options.onOverlay?.(frame);
+    return frame;
+  }
+
+  async function releasePreview(): Promise<void> {
+    const current = preview;
+    preview = undefined;
+    previewGeneration += 1;
+    if (current !== undefined) await mapWireFailure(() => proxy.releasePreview());
   }
 
   async function activate(): Promise<void> {
@@ -105,6 +157,7 @@ export function createFusedDisplay(options: IFusedDisplayHostOptions): IFusedDis
     instanceId: string,
     layout?: IFusedDisplayLayout,
   ): Promise<IFusedOverlayFrame | undefined> {
+    if (instanceId === FUSED_PLACEMENT_PREVIEW_ID) return renderPreview(layout);
     const instance = prepared.find((entry) => entry.instanceId === instanceId);
     if (instance === undefined || disposed) return undefined;
     const extent = layout ?? defaultLayout(instance);
@@ -153,7 +206,11 @@ export function createFusedDisplay(options: IFusedDisplayHostOptions): IFusedDis
   }
 
   function schedule(instanceId: string): void {
-    if (!prepared.some((entry) => entry.instanceId === instanceId)) return;
+    if (
+      !prepared.some((entry) => entry.instanceId === instanceId) &&
+      preview?.instanceId !== instanceId
+    )
+      return;
     dirty.add(instanceId);
     if (pumping) return;
     pumping = true;
@@ -197,6 +254,11 @@ export function createFusedDisplay(options: IFusedDisplayHostOptions): IFusedDis
       const problems: unknown[] = [];
       try {
         stopInvalidate();
+      } catch (cause) {
+        problems.push(cause);
+      }
+      try {
+        await releasePreview();
       } catch (cause) {
         problems.push(cause);
       }

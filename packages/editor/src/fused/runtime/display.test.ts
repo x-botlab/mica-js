@@ -6,6 +6,7 @@ import type {
   IFusedRenderRequest,
   IFusedViewInput,
 } from './protocol';
+import { FUSED_PLACEMENT_PREVIEW_ID } from './protocol';
 
 const INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
 
@@ -54,6 +55,9 @@ interface FakeProxy {
   readonly failures: Deferred<void>[];
   onDidInvalidate(listener: (change: { instanceId: string }) => void): () => void;
   prepare(request: unknown): Promise<void>;
+  preparePreview(instance: IFusedInstancePresentation): Promise<void>;
+  renderPreview(request: IFusedRenderRequest): Promise<IFusedOverlayFrame | undefined>;
+  releasePreview(): void;
   activate(): Promise<void>;
   render(request: IFusedRenderRequest): Promise<IFusedOverlayFrame | undefined>;
   input(instanceId: string, event: IFusedViewInput): Promise<void>;
@@ -74,6 +78,18 @@ function fakeProxy(): FakeProxy {
     },
     async prepare() {
       calls.push('prepare');
+    },
+    async preparePreview() {
+      calls.push('prepare-preview');
+    },
+    renderPreview() {
+      calls.push('render-preview');
+      const pending = deferred<IFusedOverlayFrame | undefined>();
+      renders.push(pending);
+      return pending.promise;
+    },
+    releasePreview() {
+      calls.push('release-preview');
     },
     async activate() {
       calls.push('activate');
@@ -99,9 +115,9 @@ function fakeProxy(): FakeProxy {
   };
 }
 
-function frame(generation: number, bitmap: unknown): IFusedOverlayFrame {
+function frame(generation: number, bitmap: unknown, instanceId = INSTANCE_ID): IFusedOverlayFrame {
   return {
-    instanceId: INSTANCE_ID,
+    instanceId,
     generation,
     width: 8,
     height: 8,
@@ -118,6 +134,37 @@ class FakeBitmap {
 }
 
 describe('fused display host', () => {
+  it('renders a temporary placement presentation alongside the document presentations', async () => {
+    const proxy = fakeProxy();
+    const frames: IFusedOverlayFrame[] = [];
+    const host = createFusedDisplay({
+      proxy: proxy as never,
+      onOverlay: (entry) => frames.push(entry),
+    });
+    await host.prepare({ mode: 'edit' }, [INSTANCE]);
+    await host.preparePreview({ ...INSTANCE, instanceId: FUSED_PLACEMENT_PREVIEW_ID });
+
+    const rendering = host.renderPreview();
+    proxy.renders[0]!.resolve(frame(1, {}, FUSED_PLACEMENT_PREVIEW_ID));
+
+    expect(await rendering).toMatchObject({
+      instanceId: FUSED_PLACEMENT_PREVIEW_ID,
+      width: 8,
+      height: 8,
+      scale: 1,
+    });
+    expect(host.display.instances).toEqual([INSTANCE]);
+    expect(frames).toHaveLength(1);
+    await host.releasePreview();
+    expect(proxy.calls).toEqual([
+      'prepare',
+      'prepare-preview',
+      'render-preview',
+      'release-preview',
+    ]);
+    await host.dispose();
+  });
+
   it('reports a transport input failure once per instance instead of swallowing it', async () => {
     const proxy = fakeProxy();
     const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];

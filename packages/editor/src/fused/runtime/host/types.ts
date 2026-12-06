@@ -2,7 +2,7 @@
 import type { TimePs } from '@mica-js/core';
 import type { Event } from '@mica-js/core/lifecycle';
 import type { IFusedAudioOptions, IFusedAudioControls } from '../audio';
-import type { DeviceRegistry, FusedDocument } from '@mica-js/document/fused';
+import type { DeviceLock, DeviceRegistry, FusedDocument } from '@mica-js/document/fused';
 import type { ProgramSources, ResourceResolver, RuntimeDiagnostic } from '@mica-js/sdk/fused';
 import type { SandboxWorkerError } from '@mica-js/sandbox';
 import type { IFusedObservabilityOptions } from '../observability';
@@ -124,6 +124,12 @@ export interface IFusedRuntime {
   /** Proxy of one mounted model; rejects with `model/disconnected` outside a run session. */
   getModel(instanceId: string): IFusedModelClient;
   readonly display: IFusedDisplay;
+  /** Prepares and paints the temporary placement view without adding it to the document. */
+  preparePlacementPreview(lock: DeviceLock): Promise<void>;
+  /** Repaints the temporary placement view, for example after a viewport scale change. */
+  renderPlacementPreview(): Promise<IFusedOverlayFrame | undefined>;
+  /** Releases the temporary placement view. */
+  releasePlacementPreview(): Promise<void>;
   /** Prepares or replaces the presentation of one mode and resolves with its descriptors. */
   prepareDisplay(input: IFusedDisplayPrepareInput): Promise<readonly IFusedInstancePresentation[]>;
   /**
