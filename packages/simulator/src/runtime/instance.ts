@@ -1,7 +1,7 @@
 import { captureTraceHints } from './trace-policy';
 import type { Disposable } from '@mica-js/core/lifecycle';
 import { type DeclarationIR, type DeviceIR, validateJitFunctions } from '@mica-js/device-model';
-import type { ExecutionHost, ResourceHandle } from '@mica-js/compiler';
+import type { DirectResumableResources, ExecutionHost, ResourceHandle } from '@mica-js/compiler';
 import type { ElectricalPin, ResistorBranch } from '../electrical';
 import { Fifo } from '../queue';
 import {
@@ -22,21 +22,23 @@ import {
   installJitTemplates,
   resolveDirectArtifactCache,
 } from './jit';
-import type {
-  Channel,
-  Decl,
-  Dependencies,
-  DerivedEntry,
-  DirectJitLayout,
-  Entry,
-  Execution,
-  Jit,
-  JitMetadataRegion,
-  JitPollingBinding,
-  Observation,
-  Process,
-  Reaction,
-  ResourceSlot,
+import {
+  addSlotSubscriber,
+  deleteSlotSubscriber,
+  type Channel,
+  type Decl,
+  type Dependencies,
+  type DerivedEntry,
+  type DirectJitLayout,
+  type Entry,
+  type Execution,
+  type Jit,
+  type JitMetadataRegion,
+  type JitPollingBinding,
+  type Observation,
+  type Process,
+  type Reaction,
+  type ResourceSlot,
 } from './state';
 import {
   bytesView,
@@ -84,6 +86,7 @@ export interface InstanceBoard {
   readonly resourceEpoch: number;
   noteResourceVersion(slot: ResourceSlot): void;
   markElectricalDirty(slot: number): void;
+  readonly markPin: (slot: number) => void;
   readonly jits: Jit[];
   readonly waitingJits: Set<Jit>;
   /** Wakes or drops a parked JIT and removes its dependency registrations. */
@@ -429,6 +432,7 @@ export class Instance {
           throw new Error(message === undefined ? 'Assertion failed' : String(message));
       },
       bind: (specs) => this.bindResources(specs),
+      bindDirect: (specs) => this.bindDirectResources(specs),
     };
     this.context = createContext(this, board);
   }
@@ -666,8 +670,7 @@ export class Instance {
       };
       const value = read();
       const slot = resources.get(declaration.name)!;
-      if (!slot.subscribers.size) this.observerRevision++;
-      slot.subscribers.add(observation);
+      if (addSlotSubscriber(slot, observation)) this.observerRevision++;
       this.staticObservations.set(observation, read);
       return value;
     }
@@ -694,13 +697,16 @@ export class Instance {
     if (previous === undefined || previous.size !== target.size || !hasEvery(previous, target)) {
       if (previous)
         for (const slot of previous.keys())
-          if (!target.has(slot) && slot.subscribers.delete(observation) && !slot.subscribers.size) {
+          if (
+            !target.has(slot) &&
+            deleteSlotSubscriber(slot, observation) &&
+            !slot.subscribers.size
+          ) {
             this.observerRevision++;
           }
       for (const slot of target.keys())
         if (!previous?.has(slot)) {
-          if (!slot.subscribers.size) this.observerRevision++;
-          slot.subscribers.add(observation);
+          if (addSlotSubscriber(slot, observation)) this.observerRevision++;
         }
     }
     this.observations.set(observation, target);
@@ -722,7 +728,10 @@ export class Instance {
       const epoch = this.board.resourceEpoch;
       if (
         cached === undefined ||
-        (cached.epoch !== epoch && !this.dependenciesCurrent(cached.dependencies))
+        (cached.epoch !== epoch &&
+          (cached.singleSlot !== undefined
+            ? cached.singleSlot.version !== cached.singleVersion
+            : !this.dependenciesCurrent(cached.dependencies)))
       ) {
         const declaration = this.declarations.get(name);
         if (declaration?.kind !== 'derived') throw new TypeError(`Unknown derived ${name}`);
@@ -734,10 +743,18 @@ export class Instance {
           this.derivedBuffers.set(name, buffer);
         } else buffer.clear();
         const evaluated = this.evaluate(() => computation(declaration.value, this.host), buffer);
+        let singleSlot: ResourceSlot | undefined;
+        let singleVersion: number | undefined;
+        if (evaluated.dependencies.size === 1) {
+          const first = evaluated.dependencies.entries().next().value!;
+          singleSlot = first[0];
+          singleVersion = first[1];
+        }
         cached = {
           value: evaluated.value,
           dependencies: evaluated.dependencies,
           epoch: this.board.resourceEpoch,
+          ...(singleSlot !== undefined ? { singleSlot, singleVersion } : {}),
         };
         this.setDerived(name, cached);
       } else if (cached.epoch !== epoch) {
@@ -745,8 +762,14 @@ export class Instance {
         // advancing the epoch: record the checkpoint and skip the scan until then.
         cached.epoch = epoch;
       }
-      const parent = this.dependencies();
-      if (parent) for (const [key, version] of cached.dependencies) parent.set(key, version);
+      if (this.dependencyStack.length !== 0) {
+        const parent = this.dependencyStack[this.dependencyStack.length - 1]!;
+        if (cached.singleSlot !== undefined) {
+          parent.set(cached.singleSlot, cached.singleVersion!);
+        } else {
+          for (const [key, version] of cached.dependencies) parent.set(key, version);
+        }
+      }
       return cached.value;
     }
     const values = kind === 'property' ? this.props : this.constants;
@@ -1066,6 +1089,42 @@ export class Instance {
     }
     return handles;
   }
+  private bindDirectResources(
+    specs: readonly (readonly [string, string])[],
+  ): DirectResumableResources {
+    const bank = this.directStateBank();
+    const stateIndices = new Int32Array(specs.length).fill(-1);
+    const pins = new Array<ElectricalPin | undefined>(specs.length);
+    const pinSlots = new Int32Array(specs.length).fill(-1);
+    const board = this.board;
+    for (let index = 0; index < specs.length; index++) {
+      const [kind, name] = specs[index]!;
+      if (kind === 'state') {
+        const declaration = this.declarations.get(name);
+        if (
+          declaration?.kind === 'state' &&
+          (declaration.type.kind === 'number' || declaration.type.kind === 'bool')
+        ) {
+          const stateIndex = bank.states.get(name);
+          if (stateIndex !== undefined) stateIndices[index] = stateIndex;
+        }
+      } else if (kind === 'pin') {
+        const pin = this.pins.get(name);
+        if (pin !== undefined) {
+          pins[index] = pin;
+          pinSlots[index] = board.electricalSlot(pin);
+        }
+      }
+    }
+    return Object.freeze({
+      states: bank.stateValues,
+      stateIndices,
+      pins,
+      pinSlots,
+      deferred: board.deferredSampleMask,
+      markPin: board.markPin,
+    });
+  }
   /**
    * Each method repeats the generic host operation exactly: dependency slots are still
    * recorded, state writes still snapshot, and memory stores still run the code-memory
@@ -1210,19 +1269,28 @@ export class Instance {
       const { bytes, view, slot } = boundPlan;
       const len = bytes.length;
       const depStack = this.dependencyStack;
+      const board = this.board;
+      const codeMemories = this.codeMemories;
       const checkOffset = (offset: unknown, size: number): number =>
-        typeof offset === 'number' &&
-        Number.isSafeInteger(offset) &&
-        offset >= 0 &&
-        offset <= len - size
+        typeof offset === 'number' && (offset | 0) === offset && offset >= 0 && offset <= len - size
           ? offset
           : range(bytes, offset, size);
       const checkStored = (value: unknown): number =>
-        typeof value === 'number' && Number.isSafeInteger(value)
-          ? value
-          : integer(value, 'stored value');
+        typeof value === 'number' && (value | 0) === value ? value : integer(value, 'stored value');
       const trackRead = (): void => {
         if (depStack.length !== 0) depStack[depStack.length - 1]!.set(slot, slot.version);
+      };
+      const notifyWrite = (at: number, size: number): void => {
+        if (
+          slot.subscribers.size === 0 &&
+          (slot.waiters === undefined || slot.waiters.size === 0) &&
+          !codeMemories.has(name)
+        ) {
+          slot.version++;
+          board.bumpVersionEpoch();
+          return;
+        }
+        this.memoryChangedSlot(name, slot, at, size);
       };
       return Object.freeze({
         load8: (offset: unknown) => {
@@ -1253,27 +1321,27 @@ export class Instance {
         store8: (offset: unknown, value: unknown) => {
           const at = checkOffset(offset, 1);
           bytes[at] = checkStored(value);
-          this.memoryChangedPlan(boundPlan, at, 1);
+          notifyWrite(at, 1);
         },
         store16le: (offset: unknown, value: unknown) => {
           const at = checkOffset(offset, 2);
           view.setUint16(at, checkStored(value), true);
-          this.memoryChangedPlan(boundPlan, at, 2);
+          notifyWrite(at, 2);
         },
         store16be: (offset: unknown, value: unknown) => {
           const at = checkOffset(offset, 2);
           view.setUint16(at, checkStored(value), false);
-          this.memoryChangedPlan(boundPlan, at, 2);
+          notifyWrite(at, 2);
         },
         store32le: (offset: unknown, value: unknown) => {
           const at = checkOffset(offset, 4);
           view.setUint32(at, checkStored(value), true);
-          this.memoryChangedPlan(boundPlan, at, 4);
+          notifyWrite(at, 4);
         },
         store32be: (offset: unknown, value: unknown) => {
           const at = checkOffset(offset, 4);
           view.setUint32(at, checkStored(value), false);
-          this.memoryChangedPlan(boundPlan, at, 4);
+          notifyWrite(at, 4);
         },
         length: () => len,
         copy: (offset: unknown, length: unknown) => {

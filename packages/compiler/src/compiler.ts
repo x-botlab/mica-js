@@ -125,6 +125,17 @@ function name(prefix: string, id: number): string {
 export const value = (id: number): string => name('v', id);
 export const local = (id: number): string => name('l', id);
 const quote = (text: string): string => JSON.stringify(text);
+const inlineLiteral = (value: unknown): string | undefined => {
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (value === null) return 'null';
+  if (typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0))
+    return String(value);
+  if (typeof value === 'string')
+    return JSON.stringify(value)
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+  return undefined;
+};
 
 function snapshotSource(source: SourceInfo): SourceInfo {
   if (source.uri !== undefined) {
@@ -144,10 +155,13 @@ export class Emitter {
     protected readonly analysis: BodyAnalysis,
     protected readonly options: CompileOptions,
     private readonly captureMetadata = true,
-  ) {}
+  ) {
+    this.knownBooleans = collectKnownBooleans(analysis);
+  }
 
   private readonly ranges = new Map<number, GeneratedRange>();
   private readonly temporaries: GeneratedTemporary[] = [];
+  protected readonly knownBooleans: Set<number>;
   protected lines: string[] = [];
   protected readonly constants: unknown[] = [];
   private readonly primitiveConstants = new Map<unknown, number>();
@@ -162,6 +176,10 @@ export class Emitter {
    * generator path leaves this undefined, so its emitted code is unchanged.
    */
   protected bindingFor?: (kind: 'pin' | 'state' | 'memory', name: string) => string | undefined;
+  protected directBindingFor?: (
+    kind: 'pin' | 'state' | 'memory',
+    name: string,
+  ) => number | undefined;
   protected hoistConstResistors = false;
   protected constIntentCount = 0;
   private readonly constIntentSlots = new Map<string, number>();
@@ -257,6 +275,15 @@ export class Emitter {
 
   protected ref(ref: PinRefIR | MemoryRefIR): string {
     return ref.kind === 'parameter' ? `args[${ref.index}]` : this.capture(ref.name);
+  }
+  protected boolTest(id: number): string {
+    const slot = value(id);
+    return this.knownBooleans.has(id)
+      ? slot
+      : `(typeof ${slot} === "boolean" ? ${slot} : H.checkBoolean(${slot}))`;
+  }
+  protected valueRegionIsBoolean(region: ValueRegionIR): boolean {
+    return regionYieldsKnownBoolean(region.body, this.knownBooleans);
   }
   /** Bound handle for a fixed resource name; parameter refs never bind. */
   private boundRef(kind: 'pin' | 'memory', ref: PinRefIR | MemoryRefIR): string | undefined {
@@ -355,7 +382,13 @@ export class Emitter {
   private equality(left: number, right: number): string {
     let type = this.types.get(left);
     if (type?.kind === 'optional') type = type.inner;
-    if (type && (type.kind === 'number' || type.kind === 'string' || type.kind === 'bool')) {
+    if (
+      type &&
+      (type.kind === 'number' ||
+        type.kind === 'string' ||
+        type.kind === 'bool' ||
+        type.kind === 'enum')
+    ) {
       return `(${value(left)} === ${value(right)})`;
     }
     return `H.equalValues(${value(left)}, ${value(right)})`;
@@ -372,9 +405,11 @@ export class Emitter {
     const position = this.captureMetadata ? this.position(operation, path) : undefined;
     try {
       if ('result' in operation && this.analysis.folded.has(node.position)) {
-        this.line(
-          `const ${value(operation.result)} = ${this.capture(this.analysis.folded.get(node.position))};`,
-        );
+        const folded = this.analysis.folded.get(node.position);
+        const emitted = !this.captureMetadata
+          ? (inlineLiteral(folded) ?? this.capture(folded))
+          : this.capture(folded);
+        this.line(`const ${value(operation.result)} = ${emitted};`);
       } else this.emitOperation(operation, path, position, output);
     } finally {
       if (position)
@@ -405,11 +440,29 @@ export class Emitter {
       this.region(region, [...path, key], output);
     switch (operation.kind) {
       case 'constant': {
-        const captured = this.capture(this.constant(operation.constant));
-        assign(operation.constant.kind === 'bytes' ? `H.createBytes(${captured})` : captured);
+        const constantValue = this.constant(operation.constant);
+        if (operation.constant.kind === 'bytes') {
+          assign(`H.createBytes(${this.capture(constantValue)})`);
+          break;
+        }
+        assign(
+          !this.captureMetadata
+            ? (inlineLiteral(constantValue) ?? this.capture(constantValue))
+            : this.capture(constantValue),
+        );
         break;
       }
       case 'read': {
+        const directIndex =
+          operation.resource === 'state'
+            ? this.directBindingFor?.('state', operation.name)
+            : undefined;
+        if (directIndex !== undefined) {
+          assign(
+            `(DS !== undefined && DSI[${directIndex}] >= 0 ? DS[DSI[${directIndex}]] : R[${directIndex}].read())`,
+          );
+          break;
+        }
         const bound = operation.resource === 'state' ? this.boundName(operation.name) : undefined;
         assign(
           bound
@@ -453,11 +506,25 @@ export class Emitter {
         break;
       }
       case 'record':
+        if (
+          operation.fields.every(
+            (field) => field.name !== '__proto__' && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(field.name),
+          )
+        ) {
+          assign(
+            `Object.freeze({ ${operation.fields.map((field) => `${field.name}: ${value(field.value)}`).join(', ')} })`,
+          );
+          break;
+        }
         assign(
           `H.createRecord([${operation.fields.map((field) => `[${this.capture(field.name)}, ${value(field.value)}]`).join(', ')}])`,
         );
         break;
       case 'field':
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(operation.field)) {
+          assign(`${value(operation.value)}.${operation.field}`);
+          break;
+        }
         assign(`${value(operation.value)}[${this.capture(operation.field)}]`);
         break;
       case 'bytes':
@@ -537,6 +604,16 @@ export class Emitter {
         break;
       }
       case 'readSample': {
+        const directIndex =
+          operation.pin.kind === 'pin'
+            ? this.directBindingFor?.('pin', operation.pin.name)
+            : undefined;
+        if (directIndex !== undefined) {
+          assign(
+            `(DP !== undefined && DP[${directIndex}] !== undefined && DM[DPS[${directIndex}]] === 0 ? DP[${directIndex}].sample : R[${directIndex}].sample())`,
+          );
+          break;
+        }
         const bound = this.boundRef('pin', operation.pin);
         assign(bound ? `${bound}.sample()` : `host.sample(${this.ref(operation.pin)})`);
         break;
@@ -584,6 +661,17 @@ export class Emitter {
         assign(`(${this.ref(operation.left)} === ${this.ref(operation.right)})`);
         break;
       case 'writeIntent': {
+        const directIndex =
+          operation.pin.kind === 'pin'
+            ? this.directBindingFor?.('pin', operation.pin.name)
+            : undefined;
+        if (directIndex !== undefined) {
+          const val = value(operation.value);
+          this.line(
+            `if (DP !== undefined && DP[${directIndex}] !== undefined) { if (DP[${directIndex}].intent !== ${val}) { DP[${directIndex}].intent = ${val}; D.markPin(DPS[${directIndex}]); } } else R[${directIndex}].intent(${val});`,
+          );
+          break;
+        }
         const bound = this.boundRef('pin', operation.pin);
         if (bound) this.line(`${bound}.intent(${value(operation.value)});`);
         else this.line(`host.intent(${this.ref(operation.pin)}, ${value(operation.value)});`);
@@ -617,9 +705,7 @@ export class Emitter {
         assign('host.random()');
         break;
       case 'if':
-        this.block(`if (H.checkBoolean(${value(operation.condition)}))`, () =>
-          child(operation.yes, 'yes'),
-        );
+        this.block(`if (${this.boolTest(operation.condition)})`, () => child(operation.yes, 'yes'));
         if (operation.no) this.block('else', () => child(operation.no!, 'no'));
         break;
       case 'match': {
@@ -650,7 +736,11 @@ export class Emitter {
           const slot = `condition${this.serial++}`;
           this.line(`let ${slot};`);
           this.valueRegion(operation.test, slot, [...path, 'test']);
-          this.line(`if (!H.checkBoolean(${slot})) break;`);
+          this.line(
+            this.valueRegionIsBoolean(operation.test)
+              ? `if (!${slot}) break;`
+              : `if (!(typeof ${slot} === "boolean" ? ${slot} : H.checkBoolean(${slot}))) break;`,
+          );
           this.block('', () => child(operation.body, 'body'));
         });
         break;
@@ -660,24 +750,28 @@ export class Emitter {
       case 'and':
       case 'or': {
         const slot = value(operation.result);
-        this.line(`let ${slot} = H.checkBoolean(${value(operation.left)});`);
+        this.line(`let ${slot} = ${this.boolTest(operation.left)};`);
         this.block(`if (${operation.kind === 'or' ? '!' : ''}${slot})`, () => {
           this.valueRegion(operation.right, slot, [...path, 'right']);
-          this.line(`${slot} = H.checkBoolean(${slot});`);
+          if (!this.valueRegionIsBoolean(operation.right)) {
+            this.line(
+              `${slot} = (typeof ${slot} === "boolean" ? ${slot} : H.checkBoolean(${slot}));`,
+            );
+          }
         });
         break;
       }
       case 'select': {
         const slot = value(operation.result);
         this.line(`let ${slot};`);
-        this.block(`if (H.checkBoolean(${value(operation.condition)}))`, () =>
+        this.block(`if (${this.boolTest(operation.condition)})`, () =>
           this.valueRegion(operation.yes, slot, [...path, 'yes']),
         );
         this.block('else', () => this.valueRegion(operation.no, slot, [...path, 'no']));
         break;
       }
       case 'assert':
-        this.block(`if (!H.checkBoolean(${value(operation.condition)}))`, () => {
+        this.block(`if (!${this.boolTest(operation.condition)})`, () => {
           if (operation.message) {
             const slot = `message${this.serial++}`;
             this.line(`let ${slot};`);
@@ -691,7 +785,7 @@ export class Emitter {
         const duration = `duration${this.serial++}`;
         this.line(`const ${duration} = H.checkDuration(${value(operation.duration)});`);
         this.suspension(position);
-        const signal = `yield { kind: ${quote(operation.kind === 'wait' ? 'ticks' : 'elapse')}, duration: ${duration} };`;
+        const signal = `yield { kind: ${JSON.stringify(operation.kind === 'wait' ? 'ticks' : 'elapse')}, duration: ${duration} };`;
         if (operation.kind === 'elapse') this.line(`if (${duration} !== 0) ${signal}`);
         else this.line(signal);
         break;
@@ -734,6 +828,58 @@ export class Emitter {
         exhaustive(operation);
     }
   }
+}
+
+function collectKnownBooleans(analysis: BodyAnalysis): Set<number> {
+  const known = new Set<number>();
+  for (const node of analysis.nodes) {
+    const op = node.operation;
+    if (!('result' in op)) continue;
+    if (analysis.folded.has(node.position)) {
+      if (typeof analysis.folded.get(node.position) === 'boolean') known.add(op.result);
+      continue;
+    }
+    if (
+      (op.kind === 'constant' && op.constant.kind === 'bool') ||
+      (op.kind === 'unary' && op.operator === 'not') ||
+      (op.kind === 'binary' &&
+        (op.operator === 'equal' ||
+          op.operator === 'notEqual' ||
+          op.operator === 'lessThan' ||
+          op.operator === 'lessThanOrEqual' ||
+          op.operator === 'greaterThan' ||
+          op.operator === 'greaterThanOrEqual')) ||
+      op.kind === 'isNone' ||
+      op.kind === 'refEqual' ||
+      (op.kind === 'numeric' && numberBuiltins.has(op.builtin)) ||
+      op.kind === 'and' ||
+      op.kind === 'or'
+    ) {
+      known.add(op.result);
+    }
+  }
+  return known;
+}
+
+function regionYieldsKnownBoolean(region: RegionIR, knownBooleans: ReadonlySet<number>): boolean {
+  let foundYield = false;
+  const visit = (body: RegionIR): boolean => {
+    for (const op of body.operations) {
+      if (op.kind === 'yield') {
+        if (!knownBooleans.has(op.value)) return false;
+        foundYield = true;
+      } else if (op.kind === 'if') {
+        if (!visit(op.yes) || (op.no !== undefined && !visit(op.no))) return false;
+      } else if (op.kind === 'match') {
+        for (const arm of op.arms) if (!visit(arm.body)) return false;
+        if (op.otherwise !== undefined && !visit(op.otherwise)) return false;
+      } else if (op.kind === 'while' || op.kind === 'loop') {
+        if (!visit(op.body)) return false;
+      }
+    }
+    return true;
+  };
+  return visit(region) && foundYield;
 }
 
 function exhaustive(value: never): never {

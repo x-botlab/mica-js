@@ -34,11 +34,26 @@ export type Dependencies = ReadonlyMap<ResourceSlot, number>;
 export interface ResourceSlot {
   version: number;
   readonly subscribers: Set<Observation>;
+  /** Sole subscriber when `subscribers.size === 1`; avoids iterating the Set on publish. */
+  soleSubscriber?: Observation | undefined;
   /**
    * Parked JITs whose recorded dependency set names this slot. Every version bump flags
    * them, so the scheduler rescans only JITs whose inputs actually moved.
    */
   waiters?: Set<Jit> | undefined;
+}
+export function addSlotSubscriber(slot: ResourceSlot, observation: Observation): boolean {
+  const subs = slot.subscribers;
+  const size = subs.size;
+  subs.add(observation);
+  slot.soleSubscriber = subs.size === 1 ? observation : undefined;
+  return size === 0;
+}
+export function deleteSlotSubscriber(slot: ResourceSlot, observation: Observation): boolean {
+  const subs = slot.subscribers;
+  if (!subs.delete(observation)) return false;
+  slot.soleSubscriber = subs.size === 1 ? subs.values().next().value : undefined;
+  return true;
 }
 /**
  * One validated derived value with the dependency versions it was computed from.
@@ -54,6 +69,8 @@ export interface DerivedEntry {
   dependencies: Dependencies;
   value: unknown;
   epoch: number;
+  singleSlot?: ResourceSlot | undefined;
+  singleVersion?: number | undefined;
 }
 /**
  * All receivers of one compiled observation source. The chain is the queue entry and

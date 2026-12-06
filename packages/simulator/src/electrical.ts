@@ -1611,6 +1611,41 @@ export function createElectricalNetwork(
    * Once the single dirty slot is admitted, the whole batch is known to be valid.
    * The plan visits one node's pins in board order, so no staging or merging is needed.
    */
+  const applySingleLeafDirect = (
+    slot: number,
+    intent: readonly ResistorBranch[],
+    plan: LeafPropagation,
+    publish: (slot: number) => void,
+  ): void => {
+    const { node, target, voltage, edgeHash } = plan;
+    if (publishedVoltages[node] !== voltage) {
+      const planPins = plan.pins;
+      const planSamples = plan.samples;
+      const planSlots = plan.slots;
+      for (let index = 0; index < planPins.length; index++) {
+        const pin = planPins[index]!;
+        const sample = planSamples[index]!;
+        if (pin.sample === sample) continue;
+        pin.sample = sample;
+        publish(planSlots[index]!);
+      }
+      publishedVoltages[node] = voltage;
+    }
+    const previousTarget = pinEdges[slot]![0]!.to;
+    if (previousTarget !== target) {
+      nodeDegree[previousTarget] = nodeDegree[previousTarget]! - 1;
+      nodeDegree[target] = nodeDegree[target]! + 1;
+    }
+    intents[slot] = intent;
+    pinEdges[slot] = plan.edges;
+    const previousHash = pinHashes[slot]!;
+    if (edgeHash !== previousHash) {
+      pinHashes[slot] = edgeHash;
+      topologyHash += edgeHash - previousHash;
+      topologySpread ^= previousHash ^ edgeHash;
+    }
+    finishLeaf();
+  };
   const applySingleLeaf = (
     slot: number,
     intent: readonly ResistorBranch[],
@@ -1643,55 +1678,67 @@ export function createElectricalNetwork(
   const applyLeaf = (count: number): void => {
     changedCount = 0;
     for (let position = 0; position < count; position++) {
-      const node = pinNodes[leafSlots[position]!]!;
+      const slot = leafSlots[position]!;
+      const target = leafTargets[position]!;
+      const node = pinNodes[slot]!;
       const plan = leafPayloads[position];
       if (plan !== undefined) {
         // Admitted shape: the target voltage, every pin on the node and each pin's
         // immutable sample were bound once, so only the current sample identity is checked.
-        if (publishedVoltages[node] === plan.voltage) continue;
-        const planSlots = plan.slots;
-        const planPins = plan.pins;
-        const planSamples = plan.samples;
-        for (let at = 0; at < planSlots.length; at++) {
-          const pinned = planPins[at]!;
-          const sample = planSamples[at]!;
-          if (pinned.sample === sample) continue;
-          pinned.sample = sample;
-          pushChanged(planSlots[at]!);
+        if (publishedVoltages[node] !== plan.voltage) {
+          const planSlots = plan.slots;
+          const planPins = plan.pins;
+          const planSamples = plan.samples;
+          for (let at = 0; at < planSlots.length; at++) {
+            const pinned = planPins[at]!;
+            const sample = planSamples[at]!;
+            if (pinned.sample === sample) continue;
+            pinned.sample = sample;
+            pushChanged(planSlots[at]!);
+          }
         }
+        commitLeafEdges(
+          slot,
+          target,
+          plan.voltage,
+          leafIntents[position]!,
+          plan.edges,
+          plan.edgeHash,
+        );
         continue;
       }
-      const voltage = nodes[leafTargets[position]!]!.reference!;
-      if (publishedVoltages[node] === voltage) continue;
-      const slots = nodeSlots[node]!;
-      for (let at = 0; at < slots.length; at++) {
-        const slot = slots[at]!;
-        const pin = pins[slot]!;
-        const level: PinSample['level'] =
-          pin.low === undefined
-            ? 'unknown'
-            : voltage <= pin.low
-              ? 'low'
-              : voltage >= pin.high!
-                ? 'high'
-                : 'unknown';
-        const previous = pin.sample;
-        if (previous.voltage === voltage && previous.level === level && previous.status === 'valid')
-          continue;
-        pin.sample = sampleFor(voltage, level);
-        pushChanged(slot);
+      const voltage = nodes[target]!.reference!;
+      if (publishedVoltages[node] !== voltage) {
+        const slots = nodeSlots[node]!;
+        for (let at = 0; at < slots.length; at++) {
+          const memberSlot = slots[at]!;
+          const pin = pins[memberSlot]!;
+          const level: PinSample['level'] =
+            pin.low === undefined
+              ? 'unknown'
+              : voltage <= pin.low
+                ? 'low'
+                : voltage >= pin.high!
+                  ? 'high'
+                  : 'unknown';
+          const previous = pin.sample;
+          if (
+            previous.voltage === voltage &&
+            previous.level === level &&
+            previous.status === 'valid'
+          )
+            continue;
+          pin.sample = sampleFor(voltage, level);
+          pushChanged(memberSlot);
+        }
       }
-    }
-    for (let position = 0; position < count; position++) {
-      const slot = leafSlots[position]!;
-      const target = leafTargets[position]!;
       commitLeafEdges(
         slot,
         target,
-        nodes[target]!.reference!,
+        voltage,
         leafIntents[position]!,
         leafEdges[position]!,
-        leafPayloads[position]?.edgeHash,
+        undefined,
       );
     }
     finishLeaf();
@@ -2085,16 +2132,14 @@ export function createElectricalNetwork(
             const first = plans[0]!;
             const plan = first.intent === intent ? first : plans[1];
             if (plan?.intent === intent) {
-              applySingleLeaf(slot, intent, plan);
-              if (changedCount !== 0) emitChanged(boardPublish!);
+              applySingleLeafDirect(slot, intent, plan, boardPublish!);
               return;
             }
           }
           const plan = matchLeaf(slot, intent);
           if (plan !== undefined) {
             leafEpochs[slot] = leafEpoch;
-            applySingleLeaf(slot, intent, plan);
-            if (changedCount !== 0) emitChanged(boardPublish!);
+            applySingleLeafDirect(slot, intent, plan, boardPublish!);
             return;
           }
         }
@@ -2112,15 +2157,15 @@ export function createElectricalNetwork(
       return;
     }
     if (prepared !== undefined) {
-      const stamp = nextStamp();
-      let count = 0;
+      let matchedCount = 0;
       let complete = true;
       for (let position = 0; position < length; position++) {
         const slot = slots[position]!;
-        if (seenSlots[slot] === stamp) continue;
-        seenSlots[slot] = stamp;
         const intent = pins[slot]!.intent;
-        if (intent === intents[slot]) continue;
+        if (intent === intents[slot]) {
+          leafPayloads[position] = undefined;
+          continue;
+        }
         let plan: LeafPropagation | undefined;
         if (leafEpochs[slot] === leafEpoch) {
           const plans = leafPlans[slot]!;
@@ -2136,17 +2181,47 @@ export function createElectricalNetwork(
           }
           leafEpochs[slot] = leafEpoch;
         }
-        leafSlots[count] = slot;
-        leafIntents[count] = intent;
-        leafEdges[count] = plan.edges;
-        leafTargets[count] = plan.target;
-        leafPayloads[count] = plan;
-        count++;
+        leafPayloads[position] = plan;
+        matchedCount++;
       }
       if (complete) {
-        if (count > 0) {
-          applyLeaf(count);
-          if (changedCount !== 0) emitChanged(boardPublish!);
+        if (matchedCount > 0) {
+          const publish = boardPublish!;
+          for (let position = 0; position < length; position++) {
+            const plan = leafPayloads[position];
+            if (plan === undefined) continue;
+            const slot = slots[position]!;
+            const intent = pins[slot]!.intent;
+            if (intent === intents[slot]) continue;
+            const { node, target, voltage, edgeHash } = plan;
+            if (publishedVoltages[node] !== voltage) {
+              const planSlots = plan.slots;
+              const planPins = plan.pins;
+              const planSamples = plan.samples;
+              for (let at = 0; at < planSlots.length; at++) {
+                const pinned = planPins[at]!;
+                const sample = planSamples[at]!;
+                if (pinned.sample === sample) continue;
+                pinned.sample = sample;
+                publish(planSlots[at]!);
+              }
+              publishedVoltages[node] = voltage;
+            }
+            const previousTarget = pinEdges[slot]![0]!.to;
+            if (previousTarget !== target) {
+              nodeDegree[previousTarget] = nodeDegree[previousTarget]! - 1;
+              nodeDegree[target] = nodeDegree[target]! + 1;
+            }
+            intents[slot] = intent;
+            pinEdges[slot] = plan.edges;
+            const previousHash = pinHashes[slot]!;
+            if (edgeHash !== previousHash) {
+              pinHashes[slot] = edgeHash;
+              topologyHash += edgeHash - previousHash;
+              topologySpread ^= previousHash ^ edgeHash;
+            }
+          }
+          finishLeaf();
           return;
         }
         boardFlushDeferred!();

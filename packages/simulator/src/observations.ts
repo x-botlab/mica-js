@@ -150,6 +150,18 @@ const helpers = Object.freeze({
   sameBytes,
 });
 
+function inlineObsLiteral(value: unknown): string | undefined {
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (value === null) return 'null';
+  if (typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0))
+    return String(value);
+  if (typeof value === 'string')
+    return JSON.stringify(value)
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+  return undefined;
+}
+
 class Unsupported extends Error {}
 
 function reject(reason: string): never {
@@ -169,6 +181,8 @@ class ReaderEmitter {
   private readonly visiting = new Set<string>();
   /** Result ids already defined by an emitted operation, for static legality checks. */
   private readonly results = new Set<number>();
+  private readonly types = new Map<number, ValueTypeIR>();
+  private readonly knownBooleans = new Set<number>();
   private readonly buffers: (string | number)[][] = [[]];
   private depth = 0;
   private serial = 0;
@@ -324,6 +338,34 @@ class ReaderEmitter {
     return `v${id}`;
   }
 
+  private boolTest(id: number): string {
+    const v = this.value(id);
+    return this.knownBooleans.has(id)
+      ? v
+      : `(typeof ${v} === "boolean" ? ${v} : H.checkBoolean(${v}))`;
+  }
+
+  private valueRegionIsBoolean(region: ValueRegionIR): boolean {
+    let foundYield = false;
+    const visit = (body: RegionIR): boolean => {
+      for (const op of body.operations) {
+        if (op.kind === 'yield') {
+          if (!this.knownBooleans.has(op.value)) return false;
+          foundYield = true;
+        } else if (op.kind === 'if') {
+          if (!visit(op.yes) || (op.no !== undefined && !visit(op.no))) return false;
+        } else if (op.kind === 'match') {
+          for (const arm of op.arms) if (!visit(arm.body)) return false;
+          if (op.otherwise !== undefined && !visit(op.otherwise)) return false;
+        } else if (op.kind === 'while' || op.kind === 'loop') {
+          if (!visit(op.body)) return false;
+        }
+      }
+      return true;
+    };
+    return visit(region.body) && foundYield;
+  }
+
   private region(region: RegionIR, output: { slot: string; label: string } | undefined): void {
     for (const operation of region.operations) this.operation(operation, output);
   }
@@ -362,6 +404,7 @@ class ReaderEmitter {
     operation: OperationIR,
     output: { slot: string; label: string } | undefined,
   ): void {
+    if ('result' in operation) this.types.set(operation.result, operation.type);
     const assign = (expression: string): void => {
       if (!('result' in operation)) reject('resultless operation');
       this.line(`const ${this.defineResult(operation.result)} = ${expression};`);
@@ -370,20 +413,22 @@ class ReaderEmitter {
     switch (operation.kind) {
       case 'constant': {
         const constant = operation.constant;
+        if (constant.kind === 'bool') this.knownBooleans.add(operation.result);
         if (constant.kind === 'bytes')
           assign(
             `H.createBytes(${this.ref(Object.freeze(Array.from(createBytes(constant.value))))})`,
           );
-        else if (constant.kind === 'enum')
-          assign(this.ref(createEnum(constant.name, constant.member)));
-        else if (constant.kind === 'record')
+        else if (constant.kind === 'enum') {
+          const val = createEnum(constant.name, constant.member);
+          assign(inlineObsLiteral(val) ?? this.ref(val));
+        } else if (constant.kind === 'record')
           assign(
             this.ref(
               createRecord(constant.fields.map((field) => [field.name, field.value] as const)),
             ),
           );
         else if (constant.kind === 'none') assign('null');
-        else assign(this.ref(constant.value));
+        else assign(inlineObsLiteral(constant.value) ?? this.ref(constant.value));
         break;
       }
       case 'read': {
@@ -413,17 +458,35 @@ class ReaderEmitter {
       case 'unary': {
         const operator = unaryOperators[operation.operator];
         if (!operator) reject(`unsupported unary ${operation.operator}`);
+        if (operation.operator === 'not') this.knownBooleans.add(operation.result);
         assign(`(${operator}${this.value(operation.value)})`);
         break;
       }
       case 'binary': {
-        if (operation.operator === 'equal' || operation.operator === 'notEqual')
-          assign(
-            `${operation.operator === 'notEqual' ? '!' : ''}H.equalValues(${this.value(operation.left)}, ${this.value(operation.right)})`,
-          );
-        else {
+        if (operation.operator === 'equal' || operation.operator === 'notEqual') {
+          this.knownBooleans.add(operation.result);
+          let type = this.types.get(operation.left);
+          if (type?.kind === 'optional') type = type.inner;
+          const expr =
+            type &&
+            (type.kind === 'number' ||
+              type.kind === 'string' ||
+              type.kind === 'bool' ||
+              type.kind === 'enum')
+              ? `(${this.value(operation.left)} === ${this.value(operation.right)})`
+              : `H.equalValues(${this.value(operation.left)}, ${this.value(operation.right)})`;
+          assign(operation.operator === 'notEqual' ? `!${expr}` : expr);
+        } else {
           const operator = binaryOperators[operation.operator];
           if (!operator) reject(`unsupported binary ${operation.operator}`);
+          if (
+            operation.operator === 'lessThan' ||
+            operation.operator === 'lessThanOrEqual' ||
+            operation.operator === 'greaterThan' ||
+            operation.operator === 'greaterThanOrEqual'
+          ) {
+            this.knownBooleans.add(operation.result);
+          }
           assign(`(${this.value(operation.left)} ${operator} ${this.value(operation.right)})`);
         }
         break;
@@ -431,13 +494,25 @@ class ReaderEmitter {
       case 'numeric': {
         if (!numericBuiltins.has(operation.builtin))
           reject(`unsupported builtin ${operation.builtin}`);
-        const receiver = numberBuiltins.has(operation.builtin) ? 'Number' : 'Math';
+        const isNumberPred = numberBuiltins.has(operation.builtin);
+        if (isNumberPred) this.knownBooleans.add(operation.result);
+        const receiver = isNumberPred ? 'Number' : 'Math';
         assign(
           `${receiver}.${operation.builtin}(${operation.args.map((id) => this.value(id)).join(', ')})`,
         );
         break;
       }
       case 'record':
+        if (
+          operation.fields.every(
+            (field) => field.name !== '__proto__' && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(field.name),
+          )
+        ) {
+          assign(
+            `Object.freeze({ ${operation.fields.map((field) => `${field.name}: ${this.value(field.value)}`).join(', ')} })`,
+          );
+          break;
+        }
         assign(
           `H.createRecord([${operation.fields
             .map((field) => `[${this.ref(field.name)}, ${this.value(field.value)}]`)
@@ -445,6 +520,10 @@ class ReaderEmitter {
         );
         break;
       case 'field':
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(operation.field)) {
+          assign(`${this.value(operation.value)}.${operation.field}`);
+          break;
+        }
         assign(`${this.value(operation.value)}[${this.ref(operation.field)}]`);
         break;
       case 'bytes':
@@ -460,6 +539,7 @@ class ReaderEmitter {
         assign(this.value(operation.value));
         break;
       case 'isNone':
+        this.knownBooleans.add(operation.result);
         assign(`(${this.value(operation.value)} === null)`);
         break;
       case 'nonNull':
@@ -509,9 +589,7 @@ class ReaderEmitter {
         break;
       }
       case 'if':
-        this.block(`if (H.checkBoolean(${this.value(operation.condition)}))`, () =>
-          child(operation.yes),
-        );
+        this.block(`if (${this.boolTest(operation.condition)})`, () => child(operation.yes));
         if (operation.no) this.block('else', () => child(operation.no!));
         break;
       case 'match': {
@@ -537,7 +615,11 @@ class ReaderEmitter {
           const slot = `s${this.serial++}`;
           this.line(`let ${slot};`);
           this.valueRegion(operation.test, slot);
-          this.line(`if (!H.checkBoolean(${slot})) break;`);
+          this.line(
+            this.valueRegionIsBoolean(operation.test)
+              ? `if (!${slot}) break;`
+              : `if (!(typeof ${slot} === "boolean" ? ${slot} : H.checkBoolean(${slot}))) break;`,
+          );
           this.block('', () => child(operation.body));
         });
         break;
@@ -546,25 +628,30 @@ class ReaderEmitter {
         break;
       case 'and':
       case 'or': {
+        this.knownBooleans.add(operation.result);
         const slot = this.defineResult(operation.result);
-        this.line(`let ${slot} = H.checkBoolean(${this.value(operation.left)});`);
+        this.line(`let ${slot} = ${this.boolTest(operation.left)};`);
         this.block(`if (${operation.kind === 'or' ? '!' : ''}${slot})`, () => {
           this.valueRegion(operation.right, slot);
-          this.line(`${slot} = H.checkBoolean(${slot});`);
+          if (!this.valueRegionIsBoolean(operation.right)) {
+            this.line(
+              `${slot} = (typeof ${slot} === "boolean" ? ${slot} : H.checkBoolean(${slot}));`,
+            );
+          }
         });
         break;
       }
       case 'select': {
         const slot = this.defineResult(operation.result);
         this.line(`let ${slot};`);
-        this.block(`if (H.checkBoolean(${this.value(operation.condition)}))`, () =>
+        this.block(`if (${this.boolTest(operation.condition)})`, () =>
           this.valueRegion(operation.yes, slot),
         );
         this.block('else', () => this.valueRegion(operation.no, slot));
         break;
       }
       case 'assert':
-        this.block(`if (!H.checkBoolean(${this.value(operation.condition)}))`, () => {
+        this.block(`if (!${this.boolTest(operation.condition)})`, () => {
           if (operation.message) {
             const slot = `s${this.serial++}`;
             this.line(`let ${slot};`);

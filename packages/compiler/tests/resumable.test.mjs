@@ -475,3 +475,180 @@ test('hoistConstResistors memoizes valid constant resistors, folds empty/single 
   const hostBad = createMockHost({ i: 0, bad: true });
   assert.throws(() => runResumable(program, hostBad), /invalid resistance 0/);
 });
+
+test('M3: directResources fallback, enum/field/record inlining, and boolean/duration check elision', () => {
+  const enumType = Object.freeze({ kind: 'enum', name: 'Logic' });
+  const recordType = Object.freeze({
+    kind: 'record',
+    name: 'Sample',
+    fields: Object.freeze({
+      level: enumType,
+      count: numberType,
+    }),
+  });
+  let id = 0;
+  const ops = [];
+  const v = (op, type = numberType, target = ops) => {
+    const result = id++;
+    target.push({ ...op, result, type });
+    return result;
+  };
+  const logicLow = v(
+    {
+      kind: 'constant',
+      constant: { kind: 'enum', name: 'Logic', member: 'low' },
+    },
+    enumType,
+  );
+  const logicHigh = v(
+    {
+      kind: 'constant',
+      constant: { kind: 'enum', name: 'Logic', member: 'high' },
+    },
+    enumType,
+  );
+  const countVal = v({ kind: 'read', resource: 'state', name: 'count' }, numberType);
+  const rec = v(
+    {
+      kind: 'record',
+      fields: [
+        { name: 'level', value: logicHigh },
+        { name: 'count', value: countVal },
+      ],
+    },
+    recordType,
+  );
+  const recLevel = v({ kind: 'field', value: rec, field: 'level' }, enumType);
+  const isHigh = v(
+    { kind: 'binary', operator: 'equal', left: recLevel, right: logicHigh },
+    booleanType,
+  );
+  const notLow = v(
+    { kind: 'binary', operator: 'notEqual', left: recLevel, right: logicLow },
+    booleanType,
+  );
+  const waitMs = v({ kind: 'constant', constant: { kind: 'number', value: 25 } }, numberType);
+  const dynDelay = v({ kind: 'read', resource: 'state', name: 'dynDelay' }, numberType);
+  const flag = v({ kind: 'read', resource: 'state', name: 'flag' }, booleanType);
+  const zero = v({ kind: 'constant', constant: { kind: 'number', value: 0 } }, numberType);
+  const condCheck = v(
+    { kind: 'binary', operator: 'greaterThan', left: countVal, right: zero },
+    booleanType,
+  );
+  const whileTestOps = [];
+  const loopRead = v(
+    { kind: 'read', resource: 'state', name: 'loopFlag' },
+    booleanType,
+    whileTestOps,
+  );
+  whileTestOps.push({ kind: 'yield', value: loopRead });
+  ops.push(
+    {
+      kind: 'if',
+      condition: condCheck,
+      yes: {
+        operations: [
+          {
+            kind: 'if',
+            condition: notLow,
+            yes: {
+              operations: [
+                {
+                  kind: 'if',
+                  condition: isHigh,
+                  yes: { operations: [{ kind: 'send', channel: 'out', value: rec }] },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    },
+    {
+      kind: 'if',
+      condition: flag,
+      yes: { operations: [{ kind: 'write', resource: 'state', name: 'count', value: countVal }] },
+    },
+    {
+      kind: 'while',
+      test: { type: booleanType, body: { operations: whileTestOps } },
+      body: { operations: [] },
+    },
+    { kind: 'wait', duration: waitMs },
+    { kind: 'wait', duration: dynDelay },
+    { kind: 'return' },
+  );
+
+  const region = { operations: ops };
+  const program = compileResumableBody(region, { bindResources: true, directResources: true });
+  assert.ok(program);
+  const source = program.run.toString();
+  assert.match(source, /Object\.freeze\(\{ level:/, 'safe record emits Object.freeze literal');
+  assert.match(source, /\.level\b/, 'safe field uses dot property access');
+  assert.doesNotMatch(source, /H\.equalValues/, 'enum comparison uses strict equality');
+  assert.match(source, /F\.duration = 25;/, 'constant wait elides H.checkDuration');
+  assert.doesNotMatch(source, /H\.checkDuration\(25\)/);
+  assert.match(source, /H\.checkDuration\(/, 'dynamic wait still validates via H.checkDuration');
+  assert.equal(
+    [...source.matchAll(/H\.checkBoolean\(/g)].length,
+    2,
+    'only the two unproven state-read conditions emit H.checkBoolean',
+  );
+
+  // 1. Omitting host.bindDirect falls back cleanly to R[...] without error.
+  const sent = [];
+  const states = new Map([
+    ['count', 3],
+    ['flag', true],
+    ['loopFlag', false],
+    ['dynDelay', 10],
+  ]);
+  const fallbackHost = {
+    bind: (specs) =>
+      specs.map(([, name]) => ({
+        read: () => states.get(name),
+        write: (val) => states.set(name, val),
+      })),
+    read: (_, name) => states.get(name),
+    write: (name, val) => states.set(name, val),
+    send: (ch, val) => sent.push([ch, val]),
+  };
+  const frame = {
+    pc: program.start,
+    slots: new Array(program.slotCount),
+    kind: 0,
+    duration: 0,
+    channel: '',
+    value: undefined,
+  };
+  assert.equal(program.run(fallbackHost, undefined, undefined, frame), true);
+  assert.equal(frame.direct, null);
+  assert.equal(frame.duration, 25);
+  assert.equal(program.run(fallbackHost, undefined, undefined, frame), true);
+  assert.equal(frame.duration, 10);
+  assert.equal(program.run(fallbackHost, undefined, undefined, frame), false);
+  assert.deepEqual(sent, [['out', { level: 'high', count: 3 }]]);
+  assert.ok(Object.isFrozen(sent[0][1]));
+
+  // 2. Non-boolean state returned into an unproven `if` / `while` still throws TypeError.
+  states.set('flag', 1);
+  frame.pc = program.start;
+  assert.throws(() => program.run(fallbackHost, undefined, undefined, frame), TypeError);
+
+  states.set('flag', false);
+  states.set('loopFlag', 'bad');
+  frame.pc = program.start;
+  assert.throws(() => program.run(fallbackHost, undefined, undefined, frame), TypeError);
+
+  // 3. Invalid dynamic wait durations (-1, NaN, 1.5) still reject.
+  states.set('loopFlag', false);
+  for (const badDuration of [-1, Number.NaN, 1.5]) {
+    states.set('dynDelay', badDuration);
+    frame.pc = program.start;
+    assert.equal(program.run(fallbackHost, undefined, undefined, frame), true);
+    assert.throws(
+      () => program.run(fallbackHost, undefined, undefined, frame),
+      /RangeError|TypeError|Duration/,
+    );
+  }
+});

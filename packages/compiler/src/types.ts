@@ -71,6 +71,16 @@ export interface ExecutionHost {
    * opt into `CompileOptions.bindResources` do not need it.
    */
   bind?(specs: readonly (readonly [string, string])[]): readonly ResourceHandle[];
+  bindDirect?(specs: readonly (readonly [string, string])[]): DirectResumableResources;
+}
+
+export interface DirectResumableResources {
+  readonly states: unknown[];
+  readonly stateIndices: Int32Array;
+  readonly pins: readonly ({ sample: unknown; intent: unknown } | undefined)[];
+  readonly pinSlots: Int32Array;
+  readonly deferred: Uint8Array;
+  markPin(slot: number): void;
 }
 
 export type CompiledBody = (
@@ -99,6 +109,8 @@ export interface ResumableFrame {
   value: unknown;
   /** Per-instance resource handles, bound on the first run of this frame. */
   resources?: readonly ResourceHandle[];
+  /** Flat direct resource banks aligned 1-to-1 with `resources`, when `directResources` is enabled. */
+  direct?: DirectResumableResources | null | undefined;
   /** Per-frame memoized constant resistor intents when `hoistConstResistors` is enabled. */
   constIntents?: unknown[] | undefined;
 }
@@ -131,6 +143,8 @@ export interface ResumableCompileOptions extends CompileOptions {
   readonly batchLoops?: boolean;
   /** Memoize statically valid constant resistor intents per frame and fold empty/single-resistor combines. */
   readonly hoistConstResistors?: boolean;
+  /** Emit flat typed-bank fast paths backed by `ExecutionHost.bindDirect` alongside `R[index]`. */
+  readonly directResources?: boolean;
 }
 
 export type CompiledComputation = (host: ExecutionHost) => unknown;

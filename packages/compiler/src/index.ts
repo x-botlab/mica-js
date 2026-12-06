@@ -65,6 +65,7 @@ export type {
   DirectJitShareRejectedStats,
   DirectJitSpanCandidate,
   DirectJitTiming,
+  DirectResumableResources,
   ConstantMaterialization,
   ControlEdge,
   EdgeKind,

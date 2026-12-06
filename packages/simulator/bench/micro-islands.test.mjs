@@ -14,8 +14,19 @@ const compiled = ts.transpileModule(source, {
   reportDiagnostics: true,
 });
 assert.equal(compiled.diagnostics?.length ?? 0, 0, 'electrical source must transpile cleanly');
-const { createElectricalNetwork } = await import(
+const { createElectricalNetwork, ELECTRICAL_DEFERRAL } = await import(
   `data:text/javascript;base64,${Buffer.from(compiled.outputText).toString('base64')}`
+);
+
+const queueSource = await readFile(new URL('../src/queue.ts', import.meta.url), 'utf8');
+const queueCompiled = ts.transpileModule(queueSource, {
+  fileName: 'queue.ts',
+  compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
+  reportDiagnostics: true,
+});
+assert.equal(queueCompiled.diagnostics?.length ?? 0, 0, 'queue source must transpile cleanly');
+const { EventQueue, ActivationQueue } = await import(
+  `data:text/javascript;base64,${Buffer.from(queueCompiled.outputText).toString('base64')}`
 );
 
 function makePin(id, thresholds = true) {
@@ -769,4 +780,231 @@ test('M2.2 & M2.3: scalar bank mirroring, direct memory handle, bytes snapshot i
   } finally {
     board.dispose();
   }
+});
+
+test('M3: EventQueue ordering, FIFO tie-breaking, nextTime tracking, and clear()', () => {
+  const q = new EventQueue();
+  assert.equal(q.nextTime, Infinity);
+  assert.equal(q.time, Infinity);
+
+  // 1-element fast path
+  q.push(42, 'only');
+  assert.equal(q.nextTime, 42);
+  assert.equal(q.time, 42);
+  assert.equal(q.pop(), 'only');
+  assert.equal(q.nextTime, Infinity);
+
+  // 2-element and 3-element fast paths + duplicate timestamp FIFO preservation
+  q.push(10, 't10-a');
+  q.push(20, 't20-a');
+  q.push(10, 't10-b');
+  q.push(5, 't5-a');
+  q.push(10, 't10-c');
+  assert.equal(q.nextTime, 5);
+  const drained3 = [];
+  while (q.nextTime < Infinity) drained3.push([q.nextTime, q.pop()]);
+  assert.deepEqual(drained3, [
+    [5, 't5-a'],
+    [10, 't10-a'],
+    [10, 't10-b'],
+    [10, 't10-c'],
+    [20, 't20-a'],
+  ]);
+  assert.equal(q.nextTime, Infinity);
+
+  // 20-item mixed-order stress with ties
+  const inputs = [
+    [50, 'a'],
+    [10, 'b'],
+    [30, 'c'],
+    [10, 'd'],
+    [20, 'e'],
+    [10, 'f'],
+    [40, 'g'],
+    [5, 'h'],
+    [30, 'i'],
+    [20, 'j'],
+    [5, 'k'],
+    [60, 'l'],
+    [10, 'm'],
+    [30, 'n'],
+    [15, 'o'],
+    [25, 'p'],
+    [35, 'q'],
+    [45, 'r'],
+    [55, 's'],
+    [5, 't'],
+  ];
+  for (const [t, tag] of inputs) q.push(t, tag);
+  const expected = inputs
+    .map(([t, tag], seq) => ({ t, tag, seq }))
+    .sort((x, y) => x.t - y.t || x.seq - y.seq)
+    .map((x) => `${x.t}:${x.tag}`);
+  const actual = [];
+  while (q.nextTime < Infinity) {
+    assert.equal(q.nextTime, q.time);
+    actual.push(`${q.nextTime}:${q.pop()}`);
+  }
+  assert.deepEqual(actual, expected);
+  assert.equal(q.nextTime, Infinity);
+
+  q.push(7, 'x');
+  q.push(3, 'y');
+  q.clear();
+  assert.equal(q.nextTime, Infinity);
+  assert.equal(q.time, Infinity);
+});
+
+test('M3: ActivationQueue single-slot fast path, promotion, dedup, drain re-add, and clear()', () => {
+  const aq = new ActivationQueue();
+  const entries = Array.from({ length: 70 }, (_, i) => ({ id: i }));
+  for (const e of entries) aq.register(e);
+
+  assert.equal(aq.size, 0);
+  assert.equal(aq.takeSingle(), undefined);
+
+  // Single-slot dedup + takeSingle
+  aq.add(5);
+  aq.add(5);
+  assert.equal(aq.size, 1);
+  assert.equal(aq.takeSingle(), entries[5]);
+  assert.equal(aq.size, 0);
+  assert.equal(aq.takeSingle(), undefined);
+
+  // Promotion from pendingSlot to bitset across multiple 32-bit words in ascending board order
+  aq.add(65);
+  assert.equal(aq.size, 1);
+  aq.add(3);
+  aq.add(35);
+  assert.equal(aq.takeSingle(), undefined, 'multi-slot queue does not use takeSingle');
+  const visited = [];
+  aq.drain((entry) => {
+    visited.push(entry.id);
+    if (entry.id === 3) aq.add(2); // re-add below & above current word survives to next round
+  });
+  assert.deepEqual(visited, [3, 35, 65]);
+  assert.equal(aq.size, 1);
+  // 2 landed in words[0] during drain(), so activeCount === 1
+  const nextVisited = [];
+  aq.drain((entry) => nextVisited.push(entry.id));
+  assert.deepEqual(nextVisited, [2]);
+  assert.equal(aq.size, 0);
+
+  aq.add(11);
+  aq.clear();
+  assert.equal(aq.size, 0);
+  assert.equal(aq.takeSingle(), undefined);
+});
+
+test('M3: solveSlotBatch atomic fallback with duplicate/mixed-island slots and single-slot derived epoch isolation', async () => {
+  // 1. Mixed leaf + non-leaf invalid batch in electrical.ts must stay atomic
+  const vcc = makePin('vcc', false);
+  const gnd = makePin('gnd', false);
+  const leafPin = makePin('leaf', true);
+  const midPin = makePin('mid', true);
+  const bridge = makePin('bridge', false);
+  const net = createElectricalNetwork(
+    [vcc, gnd, leafPin, midPin, bridge],
+    [
+      { id: 'vcc', pins: [vcc], voltage: 3.3 },
+      { id: 'gnd', pins: [gnd], voltage: 0 },
+      { id: 'n_leaf', pins: [leafPin] },
+      { id: 'n_mid', pins: [midPin, bridge] },
+    ],
+  );
+  leafPin.intent = [{ to: gnd, resistance: 25 }];
+  midPin.intent = [{ to: vcc, resistance: 100 }];
+  bridge.intent = [{ to: gnd, resistance: 100 }];
+  net.solve();
+  const prevLeafSample = leafPin.sample;
+  const prevMidSample = midPin.sample;
+  // Admit leaf shape for both directions first
+  leafPin.intent = [{ to: vcc, resistance: 25 }];
+  net.solveSlot(2);
+  leafPin.intent = [{ to: gnd, resistance: 25 }];
+  net.solveSlot(2);
+  assert.equal(leafPin.sample.level, 'low');
+
+  // Batch with duplicate leaf slot + invalid non-leaf resistance on bridge -> must throw atomically
+  net[ELECTRICAL_DEFERRAL].configure(
+    () => {},
+    () => false,
+    () => {},
+    () => {},
+  );
+  leafPin.intent = [{ to: vcc, resistance: 25 }];
+  bridge.intent = [{ to: gnd, resistance: -5 }];
+  assert.throws(
+    () => net[ELECTRICAL_DEFERRAL].solveBatchOrDefer([2, 2, 4], 3),
+    /Resistance must be finite/,
+  );
+  assert.equal(leafPin.sample.level, 'low', 'leaf pin did not partially commit on batch failure');
+  assert.strictEqual(midPin.sample, prevMidSample);
+  assert.notEqual(prevLeafSample, undefined);
+
+  // 2. Single-slot derived ObservationChain ignores unrelated epoch bumps and fires on true pin edge
+  const model = await compileDDL(`device SingleDep {
+    pin vcc;
+    pin gnd;
+    pin pclk(low: 0.8, high: 2.0) = [resistor(to: gnd, resistance: 25)];
+    state noise: number = 0;
+    state edges: number = 0;
+    output channel out: number(capacity: 16);
+
+    derived pclkHigh: bool = pclk.sample.level == Logic.high;
+
+    process start {
+      await ticks(5);
+      noise = 1;
+      await ticks(5);
+      pclk.intent <- [resistor(to: vcc, resistance: 25)];
+      await ticks(5);
+      noise = 2;
+      await ticks(5);
+      pclk.intent <- [resistor(to: gnd, resistance: 25)];
+    }
+
+    process onPclk on pclkHigh {
+      if pclkHigh {
+        edges = edges + 1;
+        out.send(edges);
+      }
+    }
+  }`);
+  const runMode = (execution) => {
+    const out = [];
+    const library = sdk.createDeviceLibrary([
+      {
+        id: 'sd',
+        model,
+        create() {
+          return {
+            sync(b) {
+              for (const m of b.outputs.out ?? []) out.push({ t: m.time, v: m.value });
+            },
+            dispose() {},
+          };
+        },
+      },
+    ]);
+    const board = sdk.createBoard(
+      library,
+      {
+        instances: [{ id: 'u0', type: 'sd' }],
+        nets: [
+          { id: 'vcc', voltage: 3.3, pins: [{ instance: 'u0', pin: 'vcc' }] },
+          { id: 'gnd', voltage: 0, pins: [{ instance: 'u0', pin: 'gnd' }] },
+        ],
+      },
+      { execution },
+    );
+    try {
+      board.runUntil(25);
+      return out;
+    } finally {
+      board.dispose();
+    }
+  };
+  assert.deepEqual(runMode('throughput'), [{ t: 10, v: 1 }]);
+  assert.deepEqual(runMode('throughput'), runMode('precise'));
 });

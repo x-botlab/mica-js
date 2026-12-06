@@ -92,7 +92,11 @@ export function resumable(region: RegionIR): ResumableProgram | undefined {
   let result = resumablePrograms.get(region);
   if (result === undefined) {
     result =
-      compileResumableBody(region, { bindResources: true, hoistConstResistors: true }) ?? null;
+      compileResumableBody(region, {
+        bindResources: true,
+        directResources: true,
+        hoistConstResistors: true,
+      }) ?? null;
     resumablePrograms.set(region, result);
   }
   return result ?? undefined;
@@ -112,6 +116,7 @@ export function resumableBatch(region: RegionIR):
   if (result === undefined) {
     const program = compileResumableBody(region, {
       bindResources: true,
+      directResources: true,
       hoistConstResistors: true,
       batchLoops: true,
     });

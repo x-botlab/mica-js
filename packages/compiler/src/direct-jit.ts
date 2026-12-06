@@ -202,6 +202,21 @@ function store32(
   dataView(memory, cached).setUint32(at, byte(stored), little);
 }
 
+function shr(value: number, shift: number): number {
+  return value >>> shift;
+}
+
+function u8(value: number): number {
+  return value & 255;
+}
+
+for (let i = 0; i < 64; i++) {
+  shr(0x80000000, i & 31);
+  shr(1, 0);
+  u8(0x80000000);
+  u8(1);
+}
+
 const helpers = Object.freeze({
   checkBoolean,
   checkDuration,
@@ -213,6 +228,8 @@ const helpers = Object.freeze({
   readIndex,
   offset,
   byte,
+  shr,
+  u8,
   load16,
   load32,
   store16,
@@ -4142,6 +4159,14 @@ class Instruction {
           (this.references.has(operation.left) || this.references.has(operation.right))
         ) {
           assign(`${operation.operator === 'notEqual' ? '!' : ''}H.equalValues(${left},${right})`);
+          break;
+        }
+        if (operation.operator === 'shiftRightUnsigned') {
+          assign(`H.shr(${left},${right})`);
+          break;
+        }
+        if (operation.operator === 'bitAnd' && right === '255') {
+          assign(`H.u8(${left})`);
           break;
         }
         assign(`(${left} ${operator} ${right})`);
