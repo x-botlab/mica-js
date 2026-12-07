@@ -555,9 +555,17 @@ export class Emitter {
         this.line(`${local(operation.local)} = ${value(operation.value)};`);
         break;
       case 'write': {
+        const directIndex = this.directBindingFor?.('state', operation.name);
         const bound = this.boundName(operation.name);
-        if (bound) this.line(`${bound}.write(${value(operation.value)});`);
-        else this.line(`host.write(${this.capture(operation.name)}, ${value(operation.value)});`);
+        const val = value(operation.value);
+        if (directIndex !== undefined && bound) {
+          this.line(
+            `if (DS !== undefined && DSI[${directIndex}] >= 0 && DST !== undefined && (typeof ${val} !== "object" || ${val} === null) && DST[${directIndex}].subscribers.size === 0 && (DST[${directIndex}].waiters === undefined || DST[${directIndex}].waiters.size === 0)) { const si = DSI[${directIndex}]; DS[si] = ${val}; D.markStateDirty(si >>> 5, 1 << (si & 31)); DST[${directIndex}].version++; D.bumpVersionEpoch(); } else ${bound}.write(${val});`,
+          );
+          break;
+        }
+        if (bound) this.line(`${bound}.write(${val});`);
+        else this.line(`host.write(${this.capture(operation.name)}, ${val});`);
         break;
       }
       case 'memoryLength': {
@@ -570,11 +578,33 @@ export class Emitter {
       case 'load16be':
       case 'load32le':
       case 'load32be': {
+        const off = value(operation.offset);
+        const directIndex =
+          operation.memory.kind === 'memory'
+            ? this.directBindingFor?.('memory', operation.memory.name)
+            : undefined;
         const bound = this.boundRef('memory', operation.memory);
+        if (directIndex !== undefined && bound) {
+          const size = operation.kind === 'load8' ? 1 : operation.kind.startsWith('load16') ? 2 : 4;
+          const readExpr =
+            operation.kind === 'load8'
+              ? `MB[${directIndex}][${off}]`
+              : operation.kind === 'load16le'
+                ? `MV[${directIndex}].getUint16(${off}, true)`
+                : operation.kind === 'load16be'
+                  ? `MV[${directIndex}].getUint16(${off}, false)`
+                  : operation.kind === 'load32le'
+                    ? `MV[${directIndex}].getUint32(${off}, true)`
+                    : `MV[${directIndex}].getUint32(${off}, false)`;
+          assign(
+            `(MB !== undefined && MB[${directIndex}] !== undefined && (${off} | 0) === ${off} && ${off} >= 0 && ${off} <= ML[${directIndex}] - ${size} ? ${readExpr} : ${bound}.${operation.kind}(${off}))`,
+          );
+          break;
+        }
         assign(
           bound
-            ? `${bound}.${operation.kind}(${value(operation.offset)})`
-            : `host.load(${quote(operation.kind)}, ${this.ref(operation.memory)}, ${value(operation.offset)})`,
+            ? `${bound}.${operation.kind}(${off})`
+            : `host.load(${quote(operation.kind)}, ${this.ref(operation.memory)}, ${off})`,
         );
         break;
       }
@@ -583,14 +613,35 @@ export class Emitter {
       case 'store16be':
       case 'store32le':
       case 'store32be': {
+        const off = value(operation.offset);
+        const val = value(operation.value);
+        const directIndex =
+          operation.memory.kind === 'memory'
+            ? this.directBindingFor?.('memory', operation.memory.name)
+            : undefined;
         const bound = this.boundRef('memory', operation.memory);
-        if (bound)
+        if (directIndex !== undefined && bound) {
+          const size =
+            operation.kind === 'store8' ? 1 : operation.kind.startsWith('store16') ? 2 : 4;
+          const writeStmt =
+            operation.kind === 'store8'
+              ? `MB[${directIndex}][${off}] = ${val};`
+              : operation.kind === 'store16le'
+                ? `MV[${directIndex}].setUint16(${off}, ${val}, true);`
+                : operation.kind === 'store16be'
+                  ? `MV[${directIndex}].setUint16(${off}, ${val}, false);`
+                  : operation.kind === 'store32le'
+                    ? `MV[${directIndex}].setUint32(${off}, ${val}, true);`
+                    : `MV[${directIndex}].setUint32(${off}, ${val}, false);`;
           this.line(
-            `${bound}.${operation.kind}(${value(operation.offset)}, ${value(operation.value)});`,
+            `if (MB !== undefined && MB[${directIndex}] !== undefined && MC[${directIndex}] === 0 && (${off} | 0) === ${off} && ${off} >= 0 && ${off} <= ML[${directIndex}] - ${size} && (${val} | 0) === ${val} && MS[${directIndex}].subscribers.size === 0 && (MS[${directIndex}].waiters === undefined || MS[${directIndex}].waiters.size === 0)) { ${writeStmt} MS[${directIndex}].version++; D.bumpVersionEpoch(); } else ${bound}.${operation.kind}(${off}, ${val});`,
           );
+          break;
+        }
+        if (bound) this.line(`${bound}.${operation.kind}(${off}, ${val});`);
         else
           this.line(
-            `host.store(${quote(operation.kind)}, ${this.ref(operation.memory)}, ${value(operation.offset)}, ${value(operation.value)});`,
+            `host.store(${quote(operation.kind)}, ${this.ref(operation.memory)}, ${off}, ${val});`,
           );
         break;
       }

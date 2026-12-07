@@ -44,6 +44,7 @@ import {
   buildFusionReport,
   buildSyncPropagationPlan,
   FUSION_PROBE,
+  lastDemoteCoupledNetIdx,
   resolveSwitchedNetSamplesFast,
   type BoardFusionPlan,
   type FusedSyncTarget,
@@ -1092,6 +1093,7 @@ class BoardRuntime implements Board {
       if (sync === undefined) continue;
       if (sync.writesSwitchedNets.includes(netIdx)) {
         other!.directSync = undefined;
+        other!.fastReaction = undefined;
         continue;
       }
       if (slots !== undefined) {
@@ -1107,7 +1109,10 @@ class BoardRuntime implements Board {
           }
           if (matched) break;
         }
-        if (matched) other!.directSync = undefined;
+        if (matched) {
+          other!.directSync = undefined;
+          other!.fastReaction = undefined;
+        }
       }
     }
   }
@@ -1128,6 +1133,7 @@ class BoardRuntime implements Board {
       net.pending = false;
       net.fusedPending = false;
       net.directSync = undefined;
+      net.fastReaction = undefined;
       for (let i = 0; i < net.slots.length; i++) {
         this.switchedNetBySlot[net.slots[i]!] = undefined;
       }
@@ -1205,6 +1211,9 @@ class BoardRuntime implements Board {
     }
     return changed;
   }
+  noteSwitchedSolve(): void {
+    this.fusionPlan.switchedSolves++;
+  }
   /** Settle an unsubscribed `single-node-switched` net in place without boundary scheduling. */
   settleSwitchedNetInPlace(net: SwitchedNet): boolean {
     if (
@@ -1215,18 +1224,108 @@ class BoardRuntime implements Board {
     ) {
       return false;
     }
-    const resolved = resolveSwitchedNetSamplesFast(
+    const samples = resolveSwitchedNetSamplesFast(
       net,
       this.electricalSlots,
       this.fusionPlan.slotNet,
       this.fusionPlan.constantVoltages,
     );
-    if (resolved.kind === 'demote') {
-      this.demoteSwitchedNet(net.netIdx, resolved.coupledNetIdx, false);
+    if (samples === null) {
+      this.demoteSwitchedNet(net.netIdx, lastDemoteCoupledNetIdx(), false);
       return false;
     }
     this.fusionPlan.switchedSolves++;
-    this.commitSwitchedSamples(net, resolved.samples, false);
+    this.commitSwitchedSamples(net, samples, false);
+    return true;
+  }
+  /**
+   * Inline skip for a proven single-write pin intent on a 2-pin `edgeGuard` net:
+   * returns `true` when the transition is rejected by `edgeGuard` (or unchanged), committing
+   * the new sample inline without flagging `fusedPending` or hitting `pauseInline`.
+   */
+  trySkipSingleWriteFusedEdge(
+    net: SwitchedNet,
+    writtenPin: ElectricalPin,
+    writtenIntent: readonly ResistorBranch[],
+  ): boolean {
+    const fast = net.fastReaction;
+    if (
+      fast === undefined ||
+      !net.active ||
+      net.pending ||
+      net.fusedPending ||
+      fast.edgeGuard === undefined ||
+      this.boundaryStats !== undefined
+    ) {
+      return false;
+    }
+    const other = fast.pin0 === writtenPin ? fast.pin1 : fast.pin0;
+    if (other.intent.length !== 0) return false;
+    const w0 = fast.sampleSlot0.waiters;
+    if (w0 !== undefined && w0.size !== 0) return false;
+    const w1 = fast.sampleSlot1.waiters;
+    if (w1 !== undefined && w1.size !== 0) return false;
+
+    let samples: readonly PinSample[] | null;
+    if (writtenIntent === net.cachedIntent0) samples = net.cachedSamples0!;
+    else if (writtenIntent === net.cachedIntent1) samples = net.cachedSamples1!;
+    else {
+      samples = resolveSwitchedNetSamplesFast(
+        net,
+        this.electricalSlots,
+        this.fusionPlan.slotNet,
+        this.fusionPlan.constantVoltages,
+      );
+      if (samples === null) {
+        this.demoteSwitchedNet(net.netIdx, lastDemoteCoupledNetIdx(), false);
+        return false;
+      }
+    }
+    const nextSample = samples[fast.pinIndexInNet]!;
+    const field = fast.field;
+    const nextVal =
+      field === 'level'
+        ? nextSample.level
+        : field === undefined || field === 'sample'
+          ? nextSample
+          : field === 'voltage'
+            ? nextSample.voltage
+            : nextSample.status;
+    const reaction = fast.reaction;
+    const previous = reaction.previous;
+    const changed = !same(previous, nextVal);
+    if (changed && matchesEdgeGuard(fast.edgeGuard, previous, nextVal)) {
+      return false;
+    }
+
+    const s0 = samples[0]!;
+    const p0 = fast.pin0;
+    const prev0 = p0.sample;
+    if (
+      prev0 !== s0 &&
+      !(prev0.voltage === s0.voltage && prev0.level === s0.level && prev0.status === s0.status)
+    ) {
+      p0.sample = s0;
+      fast.sampleSlot0.version++;
+      this.versionEpoch++;
+    }
+    const s1 = samples[1]!;
+    const p1 = fast.pin1;
+    const prev1 = p1.sample;
+    if (
+      prev1 !== s1 &&
+      !(prev1.voltage === s1.voltage && prev1.level === s1.level && prev1.status === s1.status)
+    ) {
+      p1.sample = s1;
+      fast.sampleSlot1.version++;
+      this.versionEpoch++;
+    }
+    this.fusionPlan.switchedSolves++;
+    if (changed) {
+      reaction.previous = nextVal;
+      this.fusionPlan.fusedSyncDispatches++;
+      this.fusionPlan.fusedEdgeSkips++;
+    }
     return true;
   }
   /** Enqueue a `directSync` switched net for zero-boundary DAG settlement at the next pause/boundary. */
@@ -1274,6 +1373,117 @@ class BoardRuntime implements Board {
    */
   settleFusedSwitched(time: number, callerInstance?: Instance): boolean {
     if (this.pendingFusedLength === 0) return true;
+    if (this.pendingFusedLength === 1) {
+      const net = this.pendingFusedNets[0]!;
+      const fast = net.fastReaction;
+      if (
+        fast !== undefined &&
+        net.active &&
+        !net.cyclic &&
+        fast.targetInstance !== callerInstance &&
+        this.boundaryStats === undefined
+      ) {
+        const w0 = fast.sampleSlot0.waiters;
+        const w1 = fast.sampleSlot1.waiters;
+        if ((w0 === undefined || w0.size === 0) && (w1 === undefined || w1.size === 0)) {
+          this.pendingFusedNets[0] = undefined!;
+          this.pendingFusedLength = 0;
+          net.fusedPending = false;
+          const samples = resolveSwitchedNetSamplesFast(
+            net,
+            this.electricalSlots,
+            this.fusionPlan.slotNet,
+            this.fusionPlan.constantVoltages,
+          );
+          if (samples === null) {
+            this.demoteSwitchedNet(net.netIdx, lastDemoteCoupledNetIdx(), false);
+            return false;
+          }
+          const s0 = samples[0]!;
+          const p0 = fast.pin0;
+          const prev0 = p0.sample;
+          if (
+            prev0 !== s0 &&
+            !(
+              prev0.voltage === s0.voltage &&
+              prev0.level === s0.level &&
+              prev0.status === s0.status
+            )
+          ) {
+            p0.sample = s0;
+            fast.sampleSlot0.version++;
+            this.versionEpoch++;
+          }
+          const s1 = samples[1]!;
+          const p1 = fast.pin1;
+          const prev1 = p1.sample;
+          if (
+            prev1 !== s1 &&
+            !(
+              prev1.voltage === s1.voltage &&
+              prev1.level === s1.level &&
+              prev1.status === s1.status
+            )
+          ) {
+            p1.sample = s1;
+            fast.sampleSlot1.version++;
+            this.versionEpoch++;
+          }
+          this.fusionPlan.switchedSolves++;
+          const field = fast.field;
+          const sample = fast.pinIndexInNet === 0 ? s0 : s1;
+          const current =
+            field === 'level'
+              ? sample.level
+              : field === undefined || field === 'sample'
+                ? sample
+                : field === 'voltage'
+                  ? sample.voltage
+                  : sample.status;
+          const reaction = fast.reaction;
+          const previous = reaction.previous;
+          if (!same(previous, current)) {
+            reaction.previous = current;
+            this.fusionPlan.fusedSyncDispatches++;
+            const guard = fast.edgeGuard;
+            if (guard !== undefined && !matchesEdgeGuard(guard, previous, current)) {
+              this.fusionPlan.fusedEdgeSkips++;
+            } else {
+              this.time = time;
+              const prevCurrent = this.current;
+              let clearCurrentOnExit = true;
+              const rf = fast.frame;
+              rf.previous = previous;
+              rf.current = current;
+              this.inFusedSettle = true;
+              try {
+                this.current = fast.targetInstance;
+                fast.runner(undefined, rf);
+              } catch (cause) {
+                clearCurrentOnExit = false;
+                throw cause;
+              } finally {
+                rf.previous = undefined;
+                rf.current = undefined;
+                this.inFusedSettle = false;
+                if (clearCurrentOnExit) this.current = prevCurrent;
+              }
+              if (this.pendingFusedLength !== 0) {
+                return this.settleFusedSwitched(time, callerInstance);
+              }
+            }
+          }
+          return (
+            this.pendingElectricalSlot === -1 &&
+            this.pendingSwitchedLength === 0 &&
+            this.deferredDeadLength === 0 &&
+            this.observations.size === 0 &&
+            this.models.length === 0 &&
+            !this.isFaulted
+          );
+        }
+      }
+    }
     if (callerInstance !== undefined) {
       for (let i = 0; i < this.pendingFusedLength; i++) {
         const sync = this.pendingFusedNets[i]!.directSync;
@@ -1328,13 +1538,13 @@ class BoardRuntime implements Board {
             this.fusionPlan.slotNet,
             this.fusionPlan.constantVoltages,
           );
-          if (resolved.kind === 'demote') {
+          if (resolved === null) {
             this.requeueFusedWaveToSwitched(waveNets, i + 1, waveLen);
             for (let k = 0; k < i; k++) waveNets[k] = undefined!;
-            this.demoteSwitchedNet(net.netIdx, resolved.coupledNetIdx, false);
+            this.demoteSwitchedNet(net.netIdx, lastDemoteCoupledNetIdx(), false);
             return false;
           }
-          waveSamples[i] = resolved.samples;
+          waveSamples[i] = resolved;
         }
         // Step A: commit wave pin samples atomically and gather affected synchronous targets.
         const targets = this.fusedTargets;
@@ -1481,18 +1691,18 @@ class BoardRuntime implements Board {
       const net = nets[0]!;
       net.pending = false;
       if (!net.active) return;
-      const resolved = resolveSwitchedNetSamplesFast(
+      const samples = resolveSwitchedNetSamplesFast(
         net,
         this.electricalSlots,
         this.fusionPlan.slotNet,
         this.fusionPlan.constantVoltages,
       );
-      if (resolved.kind === 'demote') {
-        this.demoteSwitchedNet(net.netIdx, resolved.coupledNetIdx, false);
+      if (samples === null) {
+        this.demoteSwitchedNet(net.netIdx, lastDemoteCoupledNetIdx(), false);
         return;
       }
       this.fusionPlan.switchedSolves++;
-      this.commitSwitchedSamples(net, resolved.samples, true);
+      this.commitSwitchedSamples(net, samples, true);
       return;
     }
     for (let i = 0; i < count; i++) nets[i]!.pending = false;
@@ -1507,18 +1717,18 @@ class BoardRuntime implements Board {
         samplesBatch[i] = undefined!;
         continue;
       }
-      const resolved = resolveSwitchedNetSamplesFast(
+      const samples = resolveSwitchedNetSamplesFast(
         net,
         this.electricalSlots,
         this.fusionPlan.slotNet,
         this.fusionPlan.constantVoltages,
       );
-      if (resolved.kind === 'demote') {
+      if (samples === null) {
         samplesBatch[i] = undefined!;
         demoteIndices.push(net.netIdx);
-        demoteCoupled.push(resolved.coupledNetIdx);
+        demoteCoupled.push(lastDemoteCoupledNetIdx());
       } else {
-        samplesBatch[i] = resolved.samples;
+        samplesBatch[i] = samples;
       }
     }
     for (let i = 0; i < demoteIndices.length; i++) {

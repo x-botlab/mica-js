@@ -5,6 +5,7 @@ import { Emitter } from './compiler.js';
 import { value } from './compiler.js';
 import type {
   CompileOptions,
+  DirectResumableResources,
   ExecutionHost,
   GeneratedPosition,
   ReactionFrame,
@@ -41,6 +42,10 @@ export interface SynchronousCompileOptions extends CompileOptions {
    * consulted once per call name.
    */
   readonly resolveFunction?: SynchronousResolver;
+  /** Emit flat typed-bank fast paths backed by `ExecutionHost.bindDirect` alongside `R[index]`. */
+  readonly directResources?: boolean;
+  /** Memoize statically valid constant resistor intents per runner and fold empty/single combines. */
+  readonly hoistConstResistors?: boolean;
 }
 
 export type SynchronousRunner = (args?: readonly unknown[], reaction?: ReactionFrame) => unknown;
@@ -120,7 +125,7 @@ class ResourcePlan {
     this.specs = Array.from({ length: count }, () => []);
   }
 
-  expression(body: number, kind: ResourceKind, name: string): string {
+  index(body: number, kind: ResourceKind, name: string): number {
     const key = `${body}\0${kind}\0${name}`;
     let index = this.indices.get(key);
     if (index === undefined) {
@@ -128,7 +133,11 @@ class ResourcePlan {
       this.specs[body]!.push([kind, name]);
       this.indices.set(key, index);
     }
-    return `F.h[${body}][${index}]`;
+    return index;
+  }
+
+  expression(body: number, kind: ResourceKind, name: string): string {
+    return `R[${this.index(body, kind, name)}]`;
   }
 }
 
@@ -147,10 +156,16 @@ class SynchronousEmitter extends Emitter {
     private readonly functions: ReadonlyMap<string, number>,
     private readonly emptyArgs: string,
     bindResources: boolean,
+    private readonly useDirectResources: boolean,
+    hoistConstResistors: boolean,
   ) {
     super(analysis, options, false);
     if (bindResources) {
       this.bindingFor = (kind, name) => this.plan.expression(this.bodyIndex, kind, name);
+      if (useDirectResources) {
+        this.directBindingFor = (kind, name) => this.plan.index(this.bodyIndex, kind, name);
+      }
+      this.hoistConstResistors = hoistConstResistors;
     }
   }
 
@@ -158,15 +173,28 @@ class SynchronousEmitter extends Emitter {
     return this.pool.capture(input);
   }
 
-  emitFunction(index: number, region: RegionIR): string[] {
+  emitFunction(index: number, region: RegionIR): { lines: string[]; constIntents: number } {
     this.lines = [];
-    this.indent = 0;
-    this.line(`function f${index}(host, args = [], reaction, F) {`);
-    this.indent++;
+    this.indent = 1;
     this.region(region, []);
-    this.indent--;
-    this.line('}');
-    return this.lines;
+    const bodyLines = this.lines;
+    const prelude: string[] = [`function f${index}(host, args = [], reaction, F) {`];
+    if (this.plan.specs[index]!.length > 0) {
+      prelude.push(`  const R = F.h[${index}];`);
+      if (this.useDirectResources) {
+        prelude.push(`  const D = F.d[${index}];`);
+        prelude.push(
+          '  const DS = D?.states, DSI = D?.stateIndices, DST = D?.stateSlots, DP = D?.pins, DPS = D?.pinSlots, DM = D?.deferred, MB = D?.memoryBytes, MV = D?.memoryViews, ML = D?.memoryLengths, MS = D?.memorySlots, MC = D?.memoryCodeMask;',
+        );
+      }
+      if (this.constIntentCount > 0) {
+        prelude.push(`  const CI = F.ci[${index}];`);
+      }
+    }
+    return {
+      lines: [...prelude, ...bodyLines, '}'],
+      constIntents: this.constIntentCount,
+    };
   }
 
   protected override emitOperation(
@@ -264,8 +292,11 @@ export function compileSynchronousBody(
     const pool = new ConstantPool();
     const plan = new ResourcePlan(bodies.length);
     const bindResources = options.bindResources !== false;
+    const directResources = bindResources && options.directResources === true;
+    const hoistConstResistors = bindResources && options.hoistConstResistors === true;
     const emptyArgs = pool.capture(EMPTY_ARGS);
     const lines: string[] = [];
+    const constIntentCounts = new Array<number>(bodies.length).fill(0);
     for (let index = 0; index < bodies.length; index++) {
       const body = bodies[index]!;
       const emitter = new SynchronousEmitter(
@@ -277,8 +308,12 @@ export function compileSynchronousBody(
         indexByName,
         emptyArgs,
         bindResources,
+        directResources,
+        hoistConstResistors,
       );
-      lines.push(...emitter.emitFunction(index, body.region));
+      const emitted = emitter.emitFunction(index, body.region);
+      constIntentCounts[index] = emitted.constIntents;
+      lines.push(...emitted.lines);
     }
     lines.push('return f0;');
     const source = `"use strict";\n${lines.join('\n')}`;
@@ -308,7 +343,19 @@ export function compileSynchronousBody(
         const handles = resources.map((specs) =>
           bindHandles(host, specs as readonly (readonly [ResourceKind, string])[]),
         );
-        const frame: SyncFrame = { h: handles };
+        const direct = directResources
+          ? resources.map((specs) =>
+              specs.length && typeof host.bindDirect === 'function'
+                ? host.bindDirect(specs as readonly (readonly [ResourceKind, string])[])
+                : null,
+            )
+          : undefined;
+        const constIntents = hoistConstResistors
+          ? constIntentCounts.map((count) =>
+              count > 0 ? new Array<unknown>(count).fill(undefined) : null,
+            )
+          : undefined;
+        const frame: SyncFrame = { h: handles, d: direct, ci: constIntents };
         return (args?: readonly unknown[], reaction?: ReactionFrame): unknown =>
           execute(host, args ?? EMPTY_ARGS, reaction, frame);
       },
@@ -321,6 +368,8 @@ export function compileSynchronousBody(
 
 interface SyncFrame {
   readonly h: readonly (readonly ResourceHandle[])[];
+  readonly d: readonly (DirectResumableResources | null)[] | undefined;
+  readonly ci: readonly (unknown[] | null)[] | undefined;
 }
 
 const emptyHandles: readonly ResourceHandle[] = Object.freeze([]);

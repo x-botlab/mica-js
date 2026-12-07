@@ -6470,3 +6470,71 @@ test('direct jit pauseInline settles fusedPending inline when settleFused return
   assert.equal(f.publishPending, true);
   session.dispose();
 });
+
+test('direct jit marks singleWrite=true on writePinIntent only when pin is written at most once per instruction', () => {
+  const artifact = compileDirectJit.createArtifactCache();
+  const binding = {
+    ...hostBinding,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const emitP1 = (b) => {
+    const res = b.value(
+      {
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vdd' },
+        resistance: b.value(
+          { kind: 'constant', constant: { kind: 'number', value: 25 } },
+          'number',
+        ),
+      },
+      'intent',
+    );
+    const intent = b.value({ kind: 'combineIntents', values: [res] }, 'intent');
+    b.operations.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: intent });
+  };
+
+  // b0: single write in instruction -> singleWrite = true
+  const b0 = builder();
+  emitP1(b0);
+  b0.delay(1);
+
+  // b1: mutually exclusive if/else branches writing p1 once each -> singleWrite = true
+  const b1 = builder();
+  const y = builder();
+  emitP1(y);
+  const n = builder();
+  emitP1(n);
+  b1.operations.push({
+    kind: 'if',
+    condition: b1.read('flag', 'bool'),
+    yes: { operations: y.operations },
+    no: { operations: n.operations },
+  });
+  b1.delay(1);
+
+  // b2: sequential double-write to p1 -> singleWrite omitted
+  const b2 = builder();
+  emitP1(b2);
+  emitP1(b2);
+  b2.delay(1);
+
+  const session = compileDirectJit.createSession(binding, undefined, artifact);
+  session.add([b0.instruction(0, 1), b1.instruction(1, 2), b2.instruction(2, 0)]);
+  const f = frame(session);
+  f.pins = [
+    { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+    { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+  ];
+  f.resistors = [];
+  const singles = [];
+  f.writePinIntent = (_pinIndex, _value, _deferSample, singleWrite) => {
+    singles.push(singleWrite);
+  };
+  f.host = hostRecorder(() => f.time);
+  assert.equal(session.run(f, 3), 'deadline');
+  assert.deepEqual(singles, [true, true, undefined, undefined]);
+  session.dispose();
+});

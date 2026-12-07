@@ -3021,6 +3021,132 @@ function redirectInOperation(operation: OperationIR): boolean {
   }
 }
 
+interface PinWriteCounts {
+  readonly counts: Map<string, number>;
+  unknown: boolean;
+}
+
+function mergePinWriteCounts(
+  target: PinWriteCounts,
+  source: PinWriteCounts,
+  mode: 'sum' | 'max',
+): void {
+  if (source.unknown) target.unknown = true;
+  for (const [pin, n] of source.counts) {
+    const prev = target.counts.get(pin) ?? 0;
+    target.counts.set(pin, mode === 'sum' ? Math.min(2, prev + n) : Math.max(prev, n));
+  }
+}
+
+function scanPinWrites(
+  region: RegionIR,
+  functions: ReadonlyMap<string, DirectFunctionIR> | undefined,
+  memo: Map<string, PinWriteCounts>,
+  visiting: Set<string>,
+): PinWriteCounts {
+  const out: PinWriteCounts = { counts: new Map(), unknown: false };
+  const visitOp = (op: OperationIR): void => {
+    switch (op.kind) {
+      case 'writeIntent':
+        if (op.pin.kind === 'pin') {
+          out.counts.set(op.pin.name, Math.min(2, (out.counts.get(op.pin.name) ?? 0) + 1));
+        } else {
+          out.unknown = true;
+        }
+        return;
+      case 'call':
+      case 'callValue': {
+        const fn = functions?.get(op.name);
+        if (fn === undefined || visiting.has(op.name)) {
+          out.unknown = true;
+          return;
+        }
+        let fnCounts = memo.get(op.name);
+        if (fnCounts === undefined) {
+          visiting.add(op.name);
+          fnCounts = scanPinWrites(fn.body, functions, memo, visiting);
+          visiting.delete(op.name);
+          memo.set(op.name, fnCounts);
+        }
+        mergePinWriteCounts(out, fnCounts, 'sum');
+        return;
+      }
+      case 'if': {
+        const branch = scanPinWrites(op.yes, functions, memo, visiting);
+        if (op.no) {
+          mergePinWriteCounts(branch, scanPinWrites(op.no, functions, memo, visiting), 'max');
+        }
+        mergePinWriteCounts(out, branch, 'sum');
+        return;
+      }
+      case 'match': {
+        const branch: PinWriteCounts = { counts: new Map(), unknown: false };
+        for (const arm of op.arms) {
+          mergePinWriteCounts(branch, scanPinWrites(arm.body, functions, memo, visiting), 'max');
+        }
+        if (op.otherwise) {
+          mergePinWriteCounts(
+            branch,
+            scanPinWrites(op.otherwise, functions, memo, visiting),
+            'max',
+          );
+        }
+        mergePinWriteCounts(out, branch, 'sum');
+        return;
+      }
+      case 'select': {
+        const branch = scanPinWrites(op.yes.body, functions, memo, visiting);
+        mergePinWriteCounts(branch, scanPinWrites(op.no.body, functions, memo, visiting), 'max');
+        mergePinWriteCounts(out, branch, 'sum');
+        return;
+      }
+      case 'while': {
+        const both = scanPinWrites(op.test.body, functions, memo, visiting);
+        mergePinWriteCounts(both, scanPinWrites(op.body, functions, memo, visiting), 'sum');
+        if (both.unknown) out.unknown = true;
+        for (const pin of both.counts.keys()) out.counts.set(pin, 2);
+        return;
+      }
+      case 'loop': {
+        const body = scanPinWrites(op.body, functions, memo, visiting);
+        if (body.unknown) out.unknown = true;
+        for (const pin of body.counts.keys()) out.counts.set(pin, 2);
+        return;
+      }
+      case 'and':
+      case 'or':
+        mergePinWriteCounts(out, scanPinWrites(op.right.body, functions, memo, visiting), 'sum');
+        return;
+      case 'assert':
+        if (op.message) {
+          mergePinWriteCounts(
+            out,
+            scanPinWrites(op.message.body, functions, memo, visiting),
+            'sum',
+          );
+        }
+        return;
+      default:
+        return;
+    }
+  };
+  for (const op of region.operations) visitOp(op);
+  return out;
+}
+
+function computeSingleWritePins(
+  region: RegionIR,
+  functions: ReadonlyMap<string, DirectFunctionIR> | undefined,
+): ReadonlySet<string> {
+  const result = scanPinWrites(region, functions, new Map(), new Set());
+  const single = new Set<string>();
+  if (result.unknown) return single;
+  for (const [pin, count] of result.counts) {
+    if (count === 1) single.add(pin);
+  }
+  return single;
+}
+
 /** Whether `region` or any statically reachable callee reads a non-constant pin sample or derived declaration. */
 function regionReadsSample(
   region: RegionIR,
@@ -3227,6 +3353,7 @@ class Instruction {
   private exitDuration: string | undefined;
   private labels = 0;
   private deferPinPublish = false;
+  private singleWritePins: ReadonlySet<string> = new Set();
 
   constructor(
     private readonly binding: DirectJitBinding,
@@ -3277,6 +3404,9 @@ class Instruction {
       this.binding.functions,
       this.binding.constantPinSamples,
     );
+    this.singleWritePins = this.deferPinPublish
+      ? new Set()
+      : computeSingleWritePins(instruction.body, this.binding.functions);
     const shape = shapeOf(instruction.body);
     this.constants = shape.constants;
     this.operations = shape.operations;
@@ -3401,6 +3531,7 @@ class Instruction {
     this.statements = statements;
     this.selects = selects;
     this.deferPinPublish = false;
+    this.singleWritePins = new Set();
     return this;
   }
 
@@ -4501,7 +4632,9 @@ class Instruction {
           lines.push(
             this.deferPinPublish
               ? `${this.hostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)}, true);`
-              : `${this.hostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)});`,
+              : this.singleWritePins.has(operation.pin.name) && this.fn === undefined
+                ? `${this.hostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)}, undefined, true);`
+                : `${this.hostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)});`,
           );
           break;
         }

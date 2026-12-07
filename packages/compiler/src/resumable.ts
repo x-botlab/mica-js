@@ -120,7 +120,7 @@ class ResumableEmitter extends Emitter {
           ? [
               `const R = (F.resources ??= host.bind(${specsCapture}));`,
               `const D = F.direct === undefined ? (F.direct = host.bindDirect?.(${specsCapture}) ?? null) : F.direct;`,
-              'const DS = D?.states, DSI = D?.stateIndices, DP = D?.pins, DPS = D?.pinSlots, DM = D?.deferred;',
+              'const DS = D?.states, DSI = D?.stateIndices, DST = D?.stateSlots, DP = D?.pins, DPS = D?.pinSlots, DM = D?.deferred, MB = D?.memoryBytes, MV = D?.memoryViews, ML = D?.memoryLengths, MS = D?.memorySlots, MC = D?.memoryCodeMask;',
             ]
           : [`const R = (F.resources ??= host.bind(${specsCapture}));`];
     const lines = [

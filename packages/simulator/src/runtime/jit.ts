@@ -1521,7 +1521,14 @@ export interface JitRuntimeHost extends Pick<
   readonly constantPinSamples: readonly (ElectricalPin['sample'] | undefined)[];
   readonly switchedNetBySlot: readonly (SwitchedNet | undefined)[];
   readonly fusionSlotNet: Int32Array;
+  bumpVersionEpoch(): void;
+  noteSwitchedSolve(): void;
   settleSwitchedNetInPlace(net: SwitchedNet): boolean;
+  trySkipSingleWriteFusedEdge(
+    net: SwitchedNet,
+    writtenPin: ElectricalPin,
+    writtenIntent: readonly ResistorBranch[],
+  ): boolean;
   stageFusedSwitched(net: SwitchedNet): boolean;
   settleFusedSwitched(time: number, callerInstance?: Instance): boolean;
   demoteSwitchedNet(netIdx: number, coupledNetIdx?: number, syncImmediate?: boolean): void;
@@ -1766,6 +1773,8 @@ interface RuntimeDirectFrame extends DirectJitFrame {
   running: boolean;
   /** The checkpoint already published the exit boundary before returning to the scheduler. */
   boundarySettled: boolean;
+  /** Cached per-run check for instance-level `writeIntent` hook overrides. */
+  customWriteIntent: boolean;
 }
 
 /** Declared busy-wait heads fold their remaining rounds inside the emitted body. */
@@ -2189,6 +2198,7 @@ function createDirectFrame(
     running: false,
     batchFallbackPc: undefined,
     boundarySettled: false,
+    customWriteIntent: Object.hasOwn(instance, 'writeIntent'),
     directMetrics: { spanRuns: 0, loopRounds: 0 },
   };
   frame.writeCode = (memory, kind, offset, value) => {
@@ -2196,8 +2206,13 @@ function createDirectFrame(
     instance.host.store(kind, layout.memoryNames[memory]!, offset, value);
     frame.publishPending = true;
   };
-  frame.writePinIntent = (pinIndex: number, value: unknown, deferSample?: boolean): void => {
-    if (!Object.hasOwn(instance, 'writeIntent')) {
+  frame.writePinIntent = (
+    pinIndex: number,
+    value: unknown,
+    deferSample?: boolean,
+    singleWrite?: boolean,
+  ): void => {
+    if (!frame.customWriteIntent) {
       const slot = pinElectricalSlots[pinIndex]!;
       const pin = pinObjects[pinIndex]!;
       if (board.deadElectricalSlots[slot] !== 0) {
@@ -2214,7 +2229,74 @@ function createDirectFrame(
       const switched = board.switchedNetBySlot[slot];
       if (switched !== undefined && deferSample !== true) {
         try {
+          if (
+            switched.active &&
+            !switched.pending &&
+            switched.directSync === undefined &&
+            switched.pin1 !== undefined &&
+            switched.sampleSlot0 !== undefined
+          ) {
+            const slot0 = switched.sampleSlot0;
+            const slot1 = switched.sampleSlot1!;
+            if (
+              slot0.subscribers.size === 0 &&
+              slot1.subscribers.size === 0 &&
+              (slot0.waiters === undefined || slot0.waiters.size === 0) &&
+              (slot1.waiters === undefined || slot1.waiters.size === 0)
+            ) {
+              const p0 = switched.pin0!;
+              const p1 = switched.pin1;
+              const other = p0 === pin ? p1 : p0;
+              if (other.intent.length === 0) {
+                const samples =
+                  value === switched.cachedIntent0
+                    ? switched.cachedSamples0
+                    : value === switched.cachedIntent1
+                      ? switched.cachedSamples1
+                      : undefined;
+                if (samples !== undefined) {
+                  const s0 = samples[0]!;
+                  const prev0 = p0.sample;
+                  if (
+                    prev0 !== s0 &&
+                    !(
+                      prev0.voltage === s0.voltage &&
+                      prev0.level === s0.level &&
+                      prev0.status === s0.status
+                    )
+                  ) {
+                    p0.sample = s0;
+                    slot0.version++;
+                    board.bumpVersionEpoch();
+                  }
+                  const s1 = samples[1]!;
+                  const prev1 = p1.sample;
+                  if (
+                    prev1 !== s1 &&
+                    !(
+                      prev1.voltage === s1.voltage &&
+                      prev1.level === s1.level &&
+                      prev1.status === s1.status
+                    )
+                  ) {
+                    p1.sample = s1;
+                    slot1.version++;
+                    board.bumpVersionEpoch();
+                  }
+                  board.noteSwitchedSolve();
+                  return;
+                }
+              }
+            }
+          }
           if (board.settleSwitchedNetInPlace(switched)) {
+            return;
+          }
+          if (
+            singleWrite === true &&
+            switched.fastReaction !== undefined &&
+            board.trySkipSingleWriteFusedEdge(switched, pin, value as readonly ResistorBranch[])
+          ) {
             return;
           }
           if (switched.directSync !== undefined && board.stageFusedSwitched(switched)) {
@@ -2364,6 +2446,7 @@ function runDirect(
   }
   const direct = jit.direct!;
   const frame = direct.frame as RuntimeDirectFrame;
+  frame.customWriteIntent = Object.hasOwn(instance, 'writeIntent');
   frame.batchFallbackPc = batchFallbackPc;
   if (direct.pollLoops && board.time >= direct.pollLoops.nextSample)
     direct.pollLoops.sample(direct.session, frame);

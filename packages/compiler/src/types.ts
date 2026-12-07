@@ -74,13 +74,27 @@ export interface ExecutionHost {
   bindDirect?(specs: readonly (readonly [string, string])[]): DirectResumableResources;
 }
 
+export interface DirectResourceSlot {
+  version: number;
+  readonly subscribers: { readonly size: number };
+  readonly waiters?: { readonly size: number } | undefined;
+}
+
 export interface DirectResumableResources {
   readonly states: unknown[];
   readonly stateIndices: Int32Array;
+  readonly stateSlots?: readonly (DirectResourceSlot | undefined)[];
+  markStateDirty?(word: number, bit: number): void;
+  bumpVersionEpoch?(): void;
   readonly pins: readonly ({ sample: unknown; intent: unknown } | undefined)[];
   readonly pinSlots: Int32Array;
   readonly deferred: Uint8Array;
   markPin(slot: number): void;
+  readonly memoryBytes?: readonly (Uint8Array | undefined)[];
+  readonly memoryViews?: readonly (DataView | undefined)[];
+  readonly memoryLengths?: Int32Array;
+  readonly memorySlots?: readonly (DirectResourceSlot | undefined)[];
+  readonly memoryCodeMask?: Uint8Array;
 }
 
 export type CompiledBody = (
@@ -355,7 +369,12 @@ export interface DirectJitFrame {
   /** Optional per-frame cache for constant resistor intents. */
   resistors?: unknown[];
   /** Optional prebound pin-intent writer indexed by `DirectJitBinding.pins`. */
-  writePinIntent?: (pinIndex: number, value: unknown, deferSample?: boolean) => void;
+  writePinIntent?: (
+    pinIndex: number,
+    value: unknown,
+    deferSample?: boolean,
+    singleWrite?: boolean,
+  ) => void;
   /** Reusable bit words indexed by bank index >>> 5; clear before each invocation. */
   stateDirty: number[] | Int32Array;
   memoryDirty: number[] | Int32Array;

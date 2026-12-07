@@ -649,3 +649,160 @@ test('one program binds independent handles for two instances', () => {
     [['send', 'result', 30]],
   );
 });
+
+test('directResources and hoistConstResistors inline unsubscribed state, memory, and pin ops with safe fallbacks', () => {
+  const b = regionBuilder();
+  const s = b.value({ kind: 'readSample', pin: { kind: 'pin', name: 'sig' } }, 'sample');
+  const lvl = b.value({ kind: 'field', value: s, field: 'level' }, 'enum');
+  const prevCount = b.read('count');
+  const isHigh = b.binary(
+    'equal',
+    lvl,
+    b.value(
+      { kind: 'constant', constant: { kind: 'enum', name: 'Logic', member: 'high' } },
+      'enum',
+    ),
+  );
+  const nextCount = b.binary('add', prevCount, b.constant(1));
+  b.write('count', nextCount);
+  const off = b.constant(0);
+  const loaded = b.value({
+    kind: 'load16le',
+    memory: { kind: 'memory', name: 'ram' },
+    offset: off,
+  });
+  b.operations.push({
+    kind: 'store16le',
+    memory: { kind: 'memory', name: 'ram' },
+    offset: b.constant(2),
+    value: b.binary('add', loaded, nextCount),
+  });
+  const res = b.value(
+    { kind: 'resistor', to: { kind: 'pin', name: 'vdd' }, resistance: b.constant(25) },
+    'intent',
+  );
+  const intent = b.value({ kind: 'combineIntents', values: [res] }, 'intent');
+  b.operations.push({
+    kind: 'if',
+    condition: isHigh,
+    yes: {
+      operations: [{ kind: 'writeIntent', pin: { kind: 'pin', name: 'out' }, value: intent }],
+    },
+  });
+
+  const program = compileSynchronousBody(
+    { operations: b.operations },
+    { directResources: true, hoistConstResistors: true },
+  );
+  assert.ok(program);
+  assert.equal(program.source.includes('const DS = D?.states'), true);
+  assert.equal(program.source.includes('const CI = F.ci[0]'), true);
+
+  const host = makeHost({
+    states: { count: 4 },
+    memories: { ram: [0x10, 0x00, 0, 0] },
+    samples: {
+      sig: { voltage: 3.3, level: 'high', status: 'valid' },
+      vdd: { voltage: 3.3 },
+      out: { voltage: 0 },
+    },
+  });
+  const stateSlot = { version: 0, subscribers: new Set() };
+  const memSlot = { version: 0, subscribers: new Set() };
+  const outPin = { intent: null, sample: { voltage: 0 } };
+  const sigPin = { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } };
+  const ramBytes = host.memories.get('ram');
+  const ramView = new DataView(ramBytes.buffer, ramBytes.byteOffset, ramBytes.byteLength);
+  let stateDirtyCalls = 0;
+  let versionEpochs = 0;
+  let markPinCalls = 0;
+  let fallbackWrites = 0;
+  const specMap = program.resources[0];
+  const stateValues = [4];
+  const stateIdxArr = new Int32Array(specMap.length).fill(-1);
+  const pinIdxArr = new Int32Array(specMap.length).fill(-1);
+  const deferred = new Uint8Array(4);
+  const pins = new Array(specMap.length);
+  const memBytes = new Array(specMap.length);
+  const memViews = new Array(specMap.length);
+  const memLens = new Int32Array(specMap.length);
+  const stateSlots = new Array(specMap.length);
+  const memSlots = new Array(specMap.length);
+  const codeMask = new Uint8Array(specMap.length);
+  specMap.forEach(([kind, name], idx) => {
+    if (kind === 'state' && name === 'count') {
+      stateIdxArr[idx] = 0;
+      stateSlots[idx] = stateSlot;
+    } else if (kind === 'pin' && name === 'sig') {
+      pins[idx] = sigPin;
+      pinIdxArr[idx] = 0;
+    } else if (kind === 'pin' && name === 'out') {
+      pins[idx] = outPin;
+      pinIdxArr[idx] = 1;
+    } else if (kind === 'memory' && name === 'ram') {
+      memBytes[idx] = ramBytes;
+      memViews[idx] = ramView;
+      memLens[idx] = ramBytes.length;
+      memSlots[idx] = memSlot;
+    }
+  });
+  const directHost = {
+    ...host,
+    bind: (specs) => {
+      const bound = makeHost({
+        states: { count: 4 },
+        memories: { ram: [0x10, 0x00, 0, 0] },
+        samples: { sig: sigPin.sample, vdd: { voltage: 3.3 }, out: outPin.sample },
+      }).bind(specs);
+      return specs.map(([kind, name], i) =>
+        kind === 'state' && name === 'count'
+          ? {
+              ...bound[i],
+              write: (v) => {
+                fallbackWrites++;
+                stateValues[0] = v;
+              },
+            }
+          : bound[i],
+      );
+    },
+    bindDirect: () => ({
+      states: stateValues,
+      stateIndices: stateIdxArr,
+      stateSlots,
+      markStateDirty: () => {
+        stateDirtyCalls++;
+      },
+      bumpVersionEpoch: () => {
+        versionEpochs++;
+      },
+      pins,
+      pinSlots: pinIdxArr,
+      deferred,
+      markPin: () => {
+        markPinCalls++;
+      },
+      memoryBytes: memBytes,
+      memoryViews: memViews,
+      memoryLengths: memLens,
+      memorySlots: memSlots,
+      memoryCodeMask: codeMask,
+    }),
+  };
+
+  const runner = program.bind(directHost);
+  runner();
+  assert.equal(stateValues[0], 5);
+  assert.equal(stateDirtyCalls, 1);
+  assert.equal(stateSlot.version, 1);
+  assert.equal(memSlot.version, 1);
+  assert.equal(versionEpochs, 2);
+  assert.equal(ramView.getUint16(2, true), 0x10 + 5);
+  assert.equal(markPinCalls, 1);
+  assert.equal(fallbackWrites, 0);
+
+  // Adding a state subscriber automatically falls back to R[i].write without rebuilding.
+  stateSlot.subscribers.add({});
+  runner();
+  assert.equal(fallbackWrites, 1);
+});

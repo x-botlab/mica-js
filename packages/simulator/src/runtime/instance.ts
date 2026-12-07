@@ -333,6 +333,10 @@ export class Instance {
    * cannot affect a JIT, so the store path skips the region scans entirely.
    */
   private readonly codeMemories = new Set<string>();
+  private readonly directMemoryMasks: {
+    readonly names: readonly string[];
+    readonly mask: Uint8Array;
+  }[] = [];
   private readonly observationFrames = new WeakMap<
     Observation,
     { first: Map<ResourceSlot, number>; second: Map<ResourceSlot, number>; alternate: boolean }
@@ -1103,8 +1107,16 @@ export class Instance {
   ): DirectResumableResources {
     const bank = this.directStateBank();
     const stateIndices = new Int32Array(specs.length).fill(-1);
+    const stateSlots = new Array<ResourceSlot | undefined>(specs.length);
     const pins = new Array<ElectricalPin | undefined>(specs.length);
     const pinSlots = new Int32Array(specs.length).fill(-1);
+    const memoryBytes = new Array<Uint8Array | undefined>(specs.length);
+    const memoryViews = new Array<DataView | undefined>(specs.length);
+    const memoryLengths = new Int32Array(specs.length);
+    const memorySlots = new Array<ResourceSlot | undefined>(specs.length);
+    const memoryCodeMask = new Uint8Array(specs.length);
+    const memoryNames = new Array<string>(specs.length);
+    let hasMemory = false;
     const board = this.board;
     for (let index = 0; index < specs.length; index++) {
       const [kind, name] = specs[index]!;
@@ -1115,7 +1127,10 @@ export class Instance {
           (declaration.type.kind === 'number' || declaration.type.kind === 'bool')
         ) {
           const stateIndex = bank.states.get(name);
-          if (stateIndex !== undefined) stateIndices[index] = stateIndex;
+          if (stateIndex !== undefined) {
+            stateIndices[index] = stateIndex;
+            stateSlots[index] = this.stateResources.get(name);
+          }
         }
       } else if (kind === 'pin') {
         const pin = this.pins.get(name);
@@ -1123,15 +1138,36 @@ export class Instance {
           pins[index] = pin;
           pinSlots[index] = board.electricalSlot(pin);
         }
+      } else if (kind === 'memory' && this.memories.has(name)) {
+        const plan = this.memoryPlan(name);
+        memoryBytes[index] = plan.bytes;
+        memoryViews[index] = plan.view;
+        memoryLengths[index] = plan.bytes.length;
+        memorySlots[index] = plan.slot;
+        memoryCodeMask[index] = this.codeMemories.has(name) ? 1 : 0;
+        memoryNames[index] = name;
+        hasMemory = true;
       }
     }
+    if (hasMemory) {
+      this.directMemoryMasks.push({ names: memoryNames, mask: memoryCodeMask });
+    }
+    const states = this.states;
     return Object.freeze({
       states: bank.stateValues,
       stateIndices,
+      stateSlots,
+      markStateDirty: (word: number, bit: number) => states.markDirectDirty(word, bit),
+      bumpVersionEpoch: () => board.bumpVersionEpoch(),
       pins,
       pinSlots,
       deferred: board.deferredSampleMask,
       markPin: board.markPin,
+      memoryBytes,
+      memoryViews,
+      memoryLengths,
+      memorySlots,
+      memoryCodeMask,
     });
   }
   /**
@@ -2117,6 +2153,12 @@ export class Instance {
     this.jits.push(jit);
     this.board.jits.push(jit);
     for (const region of jit.codeRegions) this.codeMemories.add(region.memory);
+    for (const entry of this.directMemoryMasks) {
+      for (let i = 0; i < entry.names.length; i++) {
+        const mem = entry.names[i];
+        if (mem !== undefined && this.codeMemories.has(mem)) entry.mask[i] = 1;
+      }
+    }
     const disposable = {
       dispose: () => {
         if (!jit.active) return;

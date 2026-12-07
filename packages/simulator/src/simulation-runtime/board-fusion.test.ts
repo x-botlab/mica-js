@@ -1853,4 +1853,306 @@ describe('RFC 0031 Phase 3 synchronous propagation & SCC fusion', () => {
     off.dispose();
     on.dispose();
   });
+
+  it('skips single-write edge-guarded transitions directly in writePinIntent and guards same-instruction double-write glitches', () => {
+    const drv = createDeviceBuilder({ name: 'EdgeGlitchDriver' });
+    drv.memory({ name: 'code', length: 16 });
+    drv.state({ name: 'pc', type: types.number, initial: 0 });
+    drv.state({ name: 'driveHigh', type: types.bool, initial: false });
+    drv.pin({ name: 'vdd' });
+    drv.pin({ name: 'vss' });
+    drv.pin({ name: 'wr', low: 0.8, high: 2.0 });
+
+    const translate: JitTranslate = ({ pc }, block) => {
+      if (pc === 0) {
+        // Initial setup: drive wr low -> pc=1
+        block.instruction({ pc: 0, nextPc: 1 }, (b) => {
+          b.writeIntent(
+            'wr',
+            b.combineIntents(b.resistor(b.pin('vss'), b.constant(types.number, 25))),
+          );
+          b.elapse(1);
+        });
+      } else if (pc === 1) {
+        // Mutually-exclusive if/else branch writing `wr` once -> singleWrite=true; flip driveHigh.
+        block.instruction({ pc: 1, nextPc: 2 }, (b) => {
+          const next = b.not(b.readState('driveHigh', types.bool));
+          b.writeState('driveHigh', next);
+          b.if(
+            next,
+            (y) =>
+              y.writeIntent(
+                'wr',
+                y.combineIntents(y.resistor(y.pin('vdd'), y.constant(types.number, 25))),
+              ),
+            (n) =>
+              n.writeIntent(
+                'wr',
+                n.combineIntents(n.resistor(n.pin('vss'), n.constant(types.number, 25))),
+              ),
+          );
+          b.elapse(1);
+        });
+      } else if (pc === 2) {
+        // Falling edge via single write -> wr goes high -> low and skips pauseInline/checkpoint.
+        block.instruction({ pc: 2, nextPc: 3 }, (b) => {
+          b.writeState('driveHigh', b.constant(types.bool, false));
+          b.writeIntent(
+            'wr',
+            b.combineIntents(b.resistor(b.pin('vss'), b.constant(types.number, 25))),
+          );
+          b.elapse(1);
+        });
+      } else {
+        // Same-instruction double-write (`wr` low -> high): only the final settled `high` is visible at elapse.
+        block.instruction({ pc: 3, nextPc: 3 }, (b) => {
+          b.writeIntent(
+            'wr',
+            b.combineIntents(b.resistor(b.pin('vss'), b.constant(types.number, 25))),
+          );
+          b.writeIntent(
+            'wr',
+            b.combineIntents(b.resistor(b.pin('vdd'), b.constant(types.number, 25))),
+          );
+          b.elapse(1);
+        });
+      }
+      return block.finish();
+    };
+
+    const sink = createDeviceBuilder({ name: 'EdgeGlitchSink' });
+    sink.pin({ name: 'wr', low: 0.8, high: 2.0 });
+    sink.state({ name: 'rises', type: types.number, initial: 0 });
+    sink.reaction(
+      {
+        name: 'onRise',
+        sourcePath: ['wr', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'previous',
+        current: 'current',
+        captures: [],
+      },
+      {},
+      (b, bindings) => {
+        b.if(
+          b.and(b.equal(types.logic, bindings.previous, types.logic.members.low), (rhs) =>
+            rhs.equal(types.logic, bindings.current, types.logic.members.high),
+          ),
+          (t) => {
+            t.writeState(
+              'rises',
+              t.add(t.readState('rises', types.number), t.constant(types.number, 1)),
+            );
+          },
+        );
+      },
+    );
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'drv',
+        model: drv.finish(),
+        create: (ctx) => {
+          const reg = ctx.attachJit({ entry: 'cpu', code: 'code', pc: 'pc', translate });
+          return { sync() {}, dispose: () => reg.dispose() };
+        },
+      },
+      { id: 'sink', model: sink.finish(), create: () => ({ sync() {}, dispose() {} }) },
+    ]);
+    const desc = {
+      instances: [
+        { id: 'drv', type: 'drv' },
+        { id: 'sink', type: 'sink' },
+      ],
+      nets: [
+        { id: 'vdd', voltage: 3.3, pins: [{ instance: 'drv', pin: 'vdd' }] },
+        { id: 'vss', voltage: 0, pins: [{ instance: 'drv', pin: 'vss' }] },
+        {
+          id: 'wr_net',
+          pins: [
+            { instance: 'drv', pin: 'wr' },
+            { instance: 'sink', pin: 'wr' },
+          ],
+        },
+      ],
+    };
+
+    const off = createBoard(lib, desc, { execution: 'throughput', boardFusion: false });
+    const on = createBoard(lib, desc, { execution: 'throughput', boardFusion: true });
+
+    // Run past double-write at t=3..6: t=0 wr=low, t=1 wr=high (+1 rise), t=2 wr=low (+1 skip),
+    // t=3..6 pc=3 double-writes (low then high): settles to high immediately on t=3 (+1 rise), then unchanged at t=4,5!
+    off.runUntil(6);
+    on.runUntil(6);
+    const [, offSink] = (off as unknown as { instances: readonly Instance[] }).instances;
+    const [, onSink] = (on as unknown as { instances: readonly Instance[] }).instances;
+    expect(onSink!.states.get('rises')).toBe(offSink!.states.get('rises'));
+    expect(onSink!.states.get('rises')).toBe(2);
+
+    const report = fusionReport(on);
+    expect(report.fusedEdgeSkips).toBeGreaterThanOrEqual(2);
+    expect(report.fusedSyncDispatches).toBeGreaterThanOrEqual(4);
+
+    off.dispose();
+    on.dispose();
+  });
+
+  it('executes synchronous reactions via directResources (state/memory/pin) and still wakes state observers', () => {
+    const drv = createDeviceBuilder({ name: 'SyncDirectDriver' });
+    drv.memory({ name: 'code', length: 16 });
+    drv.state({ name: 'pc', type: types.number, initial: 0 });
+    drv.pin({ name: 'vdd' });
+    drv.pin({ name: 'vss' });
+    drv.pin({ name: 'clk', low: 0.8, high: 2.0 });
+    drv.pin({ name: 'data', low: 0.8, high: 2.0 });
+
+    const translate: JitTranslate = ({ pc }, block) => {
+      if (pc === 0) {
+        block.instruction({ pc: 0, nextPc: 1 }, (b) => {
+          b.writeIntent(
+            'clk',
+            b.combineIntents(b.resistor(b.pin('vss'), b.constant(types.number, 25))),
+          );
+          b.writeIntent(
+            'data',
+            b.combineIntents(b.resistor(b.pin('vdd'), b.constant(types.number, 25))),
+          );
+          b.elapse(2);
+        });
+      } else if (pc === 1) {
+        block.instruction({ pc: 1, nextPc: 2 }, (b) => {
+          b.writeIntent(
+            'clk',
+            b.combineIntents(b.resistor(b.pin('vdd'), b.constant(types.number, 25))),
+          );
+          b.elapse(2);
+        });
+      } else if (pc === 2) {
+        block.instruction({ pc: 2, nextPc: 3 }, (b) => {
+          b.writeIntent(
+            'clk',
+            b.combineIntents(b.resistor(b.pin('vss'), b.constant(types.number, 25))),
+          );
+          b.writeIntent(
+            'data',
+            b.combineIntents(b.resistor(b.pin('vss'), b.constant(types.number, 25))),
+          );
+          b.elapse(2);
+        });
+      } else {
+        block.instruction({ pc: 3, nextPc: 0 }, (b) => {
+          b.writeIntent(
+            'clk',
+            b.combineIntents(b.resistor(b.pin('vdd'), b.constant(types.number, 25))),
+          );
+          b.elapse(2);
+        });
+      }
+      return block.finish();
+    };
+
+    const dev = createDeviceBuilder({ name: 'SyncDirectTarget' });
+    dev.pin({ name: 'clk', low: 0.8, high: 2.0 });
+    dev.pin({ name: 'data', low: 0.8, high: 2.0 });
+    dev.state({ name: 'count', type: types.number, initial: 0 });
+    dev.state({ name: 'wakeCount', type: types.number, initial: 0 });
+    dev.state({ name: 'trigger', type: types.bool, initial: false });
+    dev.memory({ name: 'buf', length: 8 });
+    dev.reaction(
+      {
+        name: 'onClk',
+        sourcePath: ['clk', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'previous',
+        current: 'current',
+        captures: [],
+      },
+      {},
+      (b, bindings) => {
+        b.if(
+          b.and(b.equal(types.logic, bindings.previous, types.logic.members.low), (rhs) =>
+            rhs.equal(types.logic, bindings.current, types.logic.members.high),
+          ),
+          (t) => {
+            const idx = t.readState('count', types.number);
+            const bit = t.select(
+              types.number,
+              t.equal(
+                types.logic,
+                t.field(t.readSample('data'), 'level'),
+                types.logic.members.high,
+              ),
+              (y) => y.constant(types.number, 0xaa55),
+              (n) => n.constant(types.number, 0x1234),
+            );
+            t.store16le('buf', t.multiply(idx, t.constant(types.number, 2)), bit);
+            t.writeState('count', t.add(idx, t.constant(types.number, 1)));
+            t.writeState('trigger', t.equal(types.number, idx, t.constant(types.number, 1)));
+          },
+        );
+      },
+    );
+    dev.on({ name: 'onTrigger', sourcePath: ['trigger'] }, (b) => {
+      b.if(b.readState('trigger', types.bool), (t) => {
+        t.writeState(
+          'wakeCount',
+          t.add(t.readState('wakeCount', types.number), t.constant(types.number, 1)),
+        );
+      });
+    });
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'drv',
+        model: drv.finish(),
+        create: (ctx) => {
+          const reg = ctx.attachJit({ entry: 'cpu', code: 'code', pc: 'pc', translate });
+          return { sync() {}, dispose: () => reg.dispose() };
+        },
+      },
+      { id: 'dev', model: dev.finish(), create: () => ({ sync() {}, dispose() {} }) },
+    ]);
+    const desc = {
+      instances: [
+        { id: 'drv', type: 'drv' },
+        { id: 'dev', type: 'dev' },
+      ],
+      nets: [
+        { id: 'vdd', voltage: 3.3, pins: [{ instance: 'drv', pin: 'vdd' }] },
+        { id: 'vss', voltage: 0, pins: [{ instance: 'drv', pin: 'vss' }] },
+        {
+          id: 'clk_net',
+          pins: [
+            { instance: 'drv', pin: 'clk' },
+            { instance: 'dev', pin: 'clk' },
+          ],
+        },
+        {
+          id: 'data_net',
+          pins: [
+            { instance: 'drv', pin: 'data' },
+            { instance: 'dev', pin: 'data' },
+          ],
+        },
+      ],
+    };
+
+    const off = createBoard(lib, desc, { execution: 'throughput', boardFusion: false });
+    const on = createBoard(lib, desc, { execution: 'throughput', boardFusion: true });
+    off.runUntil(8);
+    on.runUntil(8);
+
+    const [, offDev] = (off as unknown as { instances: readonly Instance[] }).instances;
+    const [, onDev] = (on as unknown as { instances: readonly Instance[] }).instances;
+    expect(onDev!.states.get('count')).toBe(offDev!.states.get('count'));
+    expect(onDev!.states.get('wakeCount')).toBe(offDev!.states.get('wakeCount'));
+    expect(onDev!.states.get('count')).toBe(2);
+    expect(onDev!.states.get('wakeCount')).toBe(1);
+    expect(Array.from(onDev!.memories.get('buf')!)).toEqual(
+      Array.from(offDev!.memories.get('buf')!),
+    );
+
+    off.dispose();
+    on.dispose();
+  });
 });

@@ -70,6 +70,20 @@ export type FusedSyncTarget =
       }[];
     };
 
+export interface FusedFastReaction {
+  readonly reaction: Reaction;
+  readonly pin0: ElectricalPin;
+  readonly pin1: ElectricalPin;
+  readonly sampleSlot0: ResourceSlot;
+  readonly sampleSlot1: ResourceSlot;
+  readonly pinIndexInNet: 0 | 1;
+  readonly field: 'sample' | 'level' | 'voltage' | 'status' | undefined;
+  readonly edgeGuard: ReactionEdgeGuard | undefined;
+  readonly runner: SynchronousRunner;
+  readonly targetInstance: Instance;
+  readonly frame: { previous: unknown; current: unknown; readonly captures: unknown[] };
+}
+
 export interface FusedNetSyncPlan {
   readonly net: SwitchedNet;
   readonly targets: readonly FusedSyncTarget[];
@@ -81,12 +95,17 @@ export interface SwitchedNet {
   readonly netIdx: number;
   readonly slots: readonly number[];
   readonly pins: readonly ElectricalPin[];
+  readonly pin0: ElectricalPin | undefined;
+  readonly pin1: ElectricalPin | undefined;
   readonly floatingSamples: readonly PinSample[];
   active: boolean;
   pending: boolean;
   fusedPending: boolean;
   cyclic: boolean;
+  sampleSlot0: ResourceSlot | undefined;
+  sampleSlot1: ResourceSlot | undefined;
   directSync: FusedNetSyncPlan | undefined;
+  fastReaction: FusedFastReaction | undefined;
   readonly sampleCache: Map<number, readonly PinSample[]>;
   cachedIntent0: readonly ResistorBranch[] | undefined;
   cachedSamples0: readonly PinSample[] | undefined;
@@ -565,12 +584,17 @@ export function analyzeBoardFusion(
         netIdx,
         slots,
         pins,
+        pin0: pins.length === 2 ? pins[0] : undefined,
+        pin1: pins.length === 2 ? pins[1] : undefined,
         floatingSamples: pins.map(() => FLOATING_SAMPLE),
         active: true,
         pending: false,
         fusedPending: false,
         cyclic: false,
+        sampleSlot0: undefined,
+        sampleSlot1: undefined,
         directSync: undefined,
+        fastReaction: undefined,
         sampleCache: new Map(),
         cachedIntent0: undefined,
         cachedSamples0: undefined,
@@ -716,37 +740,43 @@ export function switchedNetSamples(net: SwitchedNet, voltage: number | null): re
   return samples;
 }
 
-export type SwitchedSamplesResult =
-  | { readonly kind: 'samples'; readonly samples: readonly PinSample[] }
-  | { readonly kind: 'demote'; readonly coupledNetIdx: number };
+let lastDemoteCoupled = -1;
+
+export function lastDemoteCoupledNetIdx(): number {
+  return lastDemoteCoupled;
+}
 
 /**
  * Shared 2-slot frozen-intent cache + closed-form nodal sample resolver for `SwitchedNet`.
  * Reused by Phase 2 unsubscribed writes, Phase 3 synchronous waves, and boundary fallback.
+ * Returns `null` when dynamic cross-net coupling forces demotion (call `lastDemoteCoupledNetIdx()`).
  */
 export function resolveSwitchedNetSamplesFast(
   net: SwitchedNet,
   slotOfPin: ReadonlyMap<ElectricalPin, number>,
   slotNet: Int32Array,
   constantVoltages: Float64Array,
-): SwitchedSamplesResult {
+): readonly PinSample[] | null {
   let driverIntent: readonly ResistorBranch[] | undefined;
-  if (net.pins.length === 2) {
-    const p0 = net.pins[0]!;
-    const p1 = net.pins[1]!;
+  if (net.pin1 !== undefined) {
+    const p0 = net.pin0!;
+    const p1 = net.pin1;
     if (p0.intent.length > 0 && p1.intent.length === 0) driverIntent = p0.intent;
     else if (p1.intent.length > 0 && p0.intent.length === 0) driverIntent = p1.intent;
     if (driverIntent !== undefined) {
       if (driverIntent === net.cachedIntent0) {
-        return { kind: 'samples', samples: net.cachedSamples0! };
+        return net.cachedSamples0!;
       }
       if (driverIntent === net.cachedIntent1) {
-        return { kind: 'samples', samples: net.cachedSamples1! };
+        return net.cachedSamples1!;
       }
     }
   }
   const result = evaluateSwitchedNetVoltage(net, slotOfPin, slotNet, constantVoltages);
-  if (result.kind === 'demote') return result;
+  if (result.kind === 'demote') {
+    lastDemoteCoupled = result.coupledNetIdx;
+    return null;
+  }
   const samples = switchedNetSamples(net, result.voltage);
   if (
     driverIntent !== undefined &&
@@ -764,7 +794,7 @@ export function resolveSwitchedNetSamplesFast(
       net.cacheCursor = 0;
     }
   }
-  return { kind: 'samples', samples };
+  return samples;
 }
 
 type GuardExpr =
@@ -1085,6 +1115,11 @@ export function buildSyncPropagationPlan(
     if (net !== undefined) {
       net.cyclic = false;
       net.directSync = undefined;
+      net.fastReaction = undefined;
+      if (net.pin1 !== undefined && net.slots.length === 2) {
+        net.sampleSlot0 = sampleSlotsBySlot[net.slots[0]!];
+        net.sampleSlot1 = sampleSlotsBySlot[net.slots[1]!];
+      }
     }
   }
   if (!plan.enabled) return;
@@ -1349,6 +1384,7 @@ export function buildSyncPropagationPlan(
     const net = plan.switchedNetsByNet[netIdx]!;
     net.cyclic = true;
     net.directSync = undefined;
+    net.fastReaction = undefined;
     plan.cyclicNets.push(plan.netIds[netIdx]!);
   }
 
@@ -1360,6 +1396,30 @@ export function buildSyncPropagationPlan(
       touchedInstances: info.touchedInstances,
       writesSwitchedNets: [...info.writesSwitchedNets],
     };
+    if (
+      info.targets.length === 1 &&
+      info.net.pin0 !== undefined &&
+      info.net.pin1 !== undefined &&
+      info.net.sampleSlot0 !== undefined &&
+      info.net.sampleSlot1 !== undefined
+    ) {
+      const target = info.targets[0]!;
+      if (target.kind === 'reaction' && target.reaction.declaration.captures.length === 0) {
+        info.net.fastReaction = {
+          reaction: target.reaction,
+          pin0: info.net.pin0,
+          pin1: info.net.pin1,
+          sampleSlot0: info.net.sampleSlot0,
+          sampleSlot1: info.net.sampleSlot1,
+          pinIndexInNet: target.pin === info.net.pin0 ? 0 : 1,
+          field: target.field,
+          edgeGuard: target.edgeGuard,
+          runner: target.runner,
+          targetInstance: target.reaction.instance,
+          frame: { previous: undefined, current: undefined, captures: [] },
+        };
+      }
+    }
     plan.fusedSyncNets++;
   }
 }
