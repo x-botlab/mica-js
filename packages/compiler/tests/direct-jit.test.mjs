@@ -2555,7 +2555,7 @@ test('refEqual compares names at compile time and declines parameter references'
   assert.match(source, /= false;\nS\[3\] = /);
   assert.doesNotMatch(source, /p1|ram/);
   const f = frame(program);
-  f.host = hostRecorder(() => f.time);
+  f.host = { ...hostRecorder(() => f.time), read: () => 1 };
   const reference = generic(instructions, f.states, f.memories);
   assert.equal(program.run(f, 5), reference.run(5));
   assert.deepEqual(f.states, reference.states);
@@ -2713,7 +2713,7 @@ test('scalar helpers and non-number constants match compileBody under a host', (
   assert.match(source, /"abcd"/);
   assert.match(source, /"Busy"/);
   const f = frame(program);
-  f.host = hostRecorder(() => f.time);
+  f.host = { ...hostRecorder(() => f.time), read: () => 1 };
   const reference = generic(instructions, f.states, f.memories, (machine) =>
     hostRecorder(() => machine.time),
   );
@@ -2827,7 +2827,7 @@ test('host operations are skipped unless the binding opts into a frame host', ()
   const program = compileDirectJit([plain.instruction(0, 2), hosted.instruction(2, 3)], binding);
   assert(program);
   const f = frame(program);
-  f.host = hostRecorder(() => f.time);
+  f.host = { ...hostRecorder(() => f.time), read: () => 1 };
   assert.equal(program.run(f, 10), 'fallback');
   assert.equal(f.states[0], 2);
   assert.equal(f.time, 1);
@@ -3412,7 +3412,7 @@ test('resident shards rebuild only the open tail and keep closed functions reusa
 
   const run = (program) => {
     const f = frame(program);
-    f.host = hostRecorder(() => f.time);
+    f.host = { ...hostRecorder(() => f.time), read: () => 1 };
     assert.equal(program.run(f, 10), 'fallback');
     return f.host.entries.filter(([kind]) => kind === 'send');
   };
@@ -3752,7 +3752,7 @@ test('resident state reproduces host-like text and private operand delimiters ve
   try {
     session.add([a.instruction(0, 1), b.instruction(1, 0)]);
     const f = frame(session, [0, 1, 0, false, 0, 0]);
-    f.host = hostRecorder(() => f.time);
+    f.host = { ...hostRecorder(() => f.time), read: () => 1 };
     assert.throws(() => session.run(f, 4), { message });
     assert.equal(f.time, 1);
     assert.equal(f.states[1], 3);
@@ -3888,7 +3888,7 @@ test('incremental cache reuses old blocks and keeps constant indices stable', ()
 
   // The second program exercises the reused C[0] capture followed by the newly appended C[1].
   const f = frame(expanded);
-  f.host = hostRecorder(() => f.time);
+  f.host = { ...hostRecorder(() => f.time), read: () => 1 };
   assert.equal(expanded.run(f, 10), 'fallback');
   assert.deepEqual(
     f.host.entries.filter(([kind]) => kind === 'send'),
@@ -6176,5 +6176,297 @@ test('DirectJitHost.read handles derived/property/const and trackEntryBlockedSta
   assert.equal(f.stopAfterInstruction, true);
   assert.equal(f.publishPending, true);
   assert.ok(f.stateDirty[0] & (1 << stateNames.indexOf('marker')));
+  session.dispose();
+});
+
+test('boardFusion deadPins and constantPinSamples fold samples, prune dead branches, and isolate artifacts', () => {
+  const b = builder();
+  const sample = b.value({ kind: 'readSample', pin: { kind: 'pin', name: 'vdd' } }, 'sample');
+  const voltage = b.value({ kind: 'field', value: sample, field: 'voltage' }, 'optional');
+  const isNone = b.value({ kind: 'isNone', value: voltage }, 'bool');
+  const zero = b.value({ kind: 'constant', constant: { kind: 'number', value: 0 } }, 'number');
+  const usable = b.value(
+    {
+      kind: 'select',
+      condition: isNone,
+      yes: { type: { kind: 'number' }, body: { operations: [{ kind: 'yield', value: zero }] } },
+      no: {
+        type: { kind: 'number' },
+        body: {
+          operations: [
+            { kind: 'nonNull', result: 200, type: { kind: 'number' }, value: voltage },
+            { kind: 'yield', value: 200 },
+          ],
+        },
+      },
+    },
+    'number',
+  );
+  // Force high-valued result ids after manually numbered inner ops.
+  const threshold = b.value(
+    { kind: 'constant', constant: { kind: 'number', value: 1.6 } },
+    'number',
+  );
+  const powered = b.binary('greaterThan', usable, threshold);
+  b.operations.push({
+    kind: 'if',
+    condition: powered,
+    yes: {
+      operations: [{ kind: 'write', name: 'x', value: usable }],
+    },
+    no: {
+      operations: [{ kind: 'write', name: 'marker', value: zero }],
+    },
+  });
+  const res = b.value(
+    {
+      kind: 'resistor',
+      to: { kind: 'pin', name: 'vdd' },
+      resistance: b.value({ kind: 'constant', constant: { kind: 'number', value: 25 } }, 'number'),
+    },
+    'intent',
+  );
+  const intent = b.value({ kind: 'combineIntents', values: [res] }, 'intent');
+  b.operations.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: intent });
+  b.delay(1);
+
+  const bRead = builder();
+  const deadRead = bRead.value({ kind: 'readSample', pin: { kind: 'pin', name: 'p1' } }, 'sample');
+  const deadLevel = bRead.value({ kind: 'field', value: deadRead, field: 'level' }, 'enum');
+  bRead.write('y', deadLevel);
+  bRead.delay(1);
+
+  const instructions = [b.instruction(0, 1), bRead.instruction(1, 0)];
+  const artifact = compileDirectJit.createArtifactCache();
+
+  const fusedBinding = {
+    ...hostBinding,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+    deadPins: new Set(['p1']),
+    constantPinSamples: new Map([['vdd', { voltage: 3.3, level: 'high', status: 'valid' }]]),
+  };
+  let s1;
+  const s1Source = captureFactories(() => {
+    s1 = compileDirectJit.createSession(fusedBinding, undefined, artifact);
+    s1.add(instructions);
+  }).join('\n');
+  assert.match(s1Source, /P\[0\]\.intent = /);
+  assert.doesNotMatch(s1Source, /writePinIntent/);
+  assert.match(s1Source, /F\.host\.sample/);
+  assert.doesNotMatch(s1Source, /P\[1\]\.sample/);
+  assert.doesNotMatch(s1Source, /S\[5\] = 0/);
+  const f1 = frame(s1);
+  const p1Pin = { intent: null, sample: { voltage: null, level: 'unknown', status: 'floating' } };
+  const vddPin = { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } };
+  f1.pins = [p1Pin, vddPin];
+  f1.resistors = [];
+  f1.publishPending = false;
+  f1.host = hostRecorder(() => f1.time);
+  assert.equal(s1.run(f1, 2), 'deadline');
+  assert.equal(f1.states[stateNames.indexOf('x')], 3.3);
+  assert.equal(f1.publishPending, false);
+  assert.ok(Array.isArray(p1Pin.intent));
+
+  // Same instructions & artifact cache with live p1 and vdd = 5V must not reuse dead/3.3V code.
+  const liveBinding = {
+    ...hostBinding,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+    constantPinSamples: new Map([['vdd', { voltage: 5.0, level: 'high', status: 'valid' }]]),
+  };
+  let s2;
+  const s2Source = captureFactories(() => {
+    s2 = compileDirectJit.createSession(liveBinding, undefined, artifact);
+    s2.add(instructions);
+  }).join('\n');
+  assert.match(s2Source, /writePinIntent/);
+  assert.match(s2Source, /P\[0\]\.sample/);
+  const f2 = frame(s2);
+  let writeIntents = 0;
+  f2.pins = [p1Pin, vddPin];
+  f2.resistors = [];
+  f2.writePinIntent = () => {
+    writeIntents++;
+  };
+  f2.host = hostRecorder(() => f2.time);
+  assert.equal(s2.run(f2, 2), 'deadline');
+  assert.equal(f2.states[stateNames.indexOf('x')], 5.0);
+  assert.equal(writeIntents, 1);
+
+  s1.dispose();
+  s2.dispose();
+});
+
+test('writePinIntent emits deferSample=true only when instruction reads a sample or derived resource', () => {
+  const artifact = compileDirectJit.createArtifactCache();
+  const binding = {
+    ...hostBinding,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const emitWriteP1 = (b) => {
+    const res = b.value(
+      {
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vdd' },
+        resistance: b.value(
+          { kind: 'constant', constant: { kind: 'number', value: 25 } },
+          'number',
+        ),
+      },
+      'intent',
+    );
+    const intent = b.value({ kind: 'combineIntents', values: [res] }, 'intent');
+    b.operations.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: intent });
+  };
+
+  const b0 = builder();
+  emitWriteP1(b0);
+  b0.delay(1);
+
+  const b1 = builder();
+  emitWriteP1(b1);
+  const s = b1.value({ kind: 'readSample', pin: { kind: 'pin', name: 'p1' } }, 'sample');
+  const lvl = b1.value({ kind: 'field', value: s, field: 'level' }, 'enum');
+  b1.write('x', lvl);
+  b1.delay(1);
+
+  const b2 = builder();
+  emitWriteP1(b2);
+  const d = b2.value({ kind: 'read', resource: 'derived', name: 'd' }, 'number');
+  b2.write('x', d);
+  b2.delay(1);
+
+  const session = compileDirectJit.createSession(binding, undefined, artifact);
+  session.add([b0.instruction(0, 1), b1.instruction(1, 2), b2.instruction(2, 0)]);
+  const f = frame(session);
+  const calls = [];
+  const p1Pin = { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } };
+  const vddPin = { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } };
+  f.pins = [p1Pin, vddPin];
+  f.resistors = [];
+  f.writePinIntent = (pinIndex, _value, deferSample) => {
+    calls.push([pinIndex, deferSample]);
+  };
+  f.host = { ...hostRecorder(() => f.time), read: () => 1 };
+  assert.equal(session.run(f, 3), 'deadline');
+  assert.deepEqual(calls, [
+    [0, undefined],
+    [0, true],
+    [0, true],
+  ]);
+  session.dispose();
+
+  // Dead pin written in a sample-reading instruction still calls writePinIntent(..., true) for staging.
+  const deadSession = compileDirectJit.createSession(
+    { ...binding, deadPins: new Set(['p1']) },
+    undefined,
+    artifact,
+  );
+  deadSession.add([b0.instruction(0, 1), b1.instruction(1, 0)]);
+  const df = frame(deadSession);
+  const deadCalls = [];
+  df.pins = [{ intent: null, sample: p1Pin.sample }, vddPin];
+  df.resistors = [];
+  df.writePinIntent = (pinIndex, _value, deferSample) => {
+    deadCalls.push([pinIndex, deferSample]);
+  };
+  df.host = { ...hostRecorder(() => df.time), read: () => 1 };
+  assert.equal(deadSession.run(df, 2), 'deadline');
+  assert.deepEqual(deadCalls, [[0, true]]);
+  deadSession.dispose();
+});
+
+test('direct jit pauseInline settles fusedPending inline when settleFused returns true and falls back when false', () => {
+  const artifact = compileDirectJit.createArtifactCache();
+  const binding = {
+    ...hostBinding,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const b0 = builder();
+  const res = b0.value(
+    {
+      kind: 'resistor',
+      to: { kind: 'pin', name: 'vdd' },
+      resistance: b0.value({ kind: 'constant', constant: { kind: 'number', value: 25 } }, 'number'),
+    },
+    'intent',
+  );
+  const intent = b0.value({ kind: 'combineIntents', values: [res] }, 'intent');
+  b0.operations.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: intent });
+  b0.delay(1);
+
+  const b1 = builder();
+  b1.write('x', b1.value({ kind: 'constant', constant: { kind: 'number', value: 7 } }, 'number'));
+  b1.delay(1);
+
+  const session = compileDirectJit.createSession(binding, undefined, artifact);
+  session.add([b0.instruction(0, 1), b1.instruction(1, 0)]);
+
+  const f = frame(session);
+  f.pins = [
+    { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+    { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+  ];
+  f.resistors = [];
+  let settledTimes = [];
+  let checkpointCalls = 0;
+  f.publishPending = false;
+  f.fusedPending = false;
+  f.writePinIntent = () => {
+    f.fusedPending = true;
+  };
+  f.settleFused = (time) => {
+    settledTimes.push(time);
+    f.fusedPending = false;
+    return true;
+  };
+  f.publishCheckpoint = () => {
+    checkpointCalls++;
+    return false;
+  };
+  f.finishCheckpoint = () => {
+    checkpointCalls++;
+    return false;
+  };
+  f.host = {
+    ...hostRecorder(() => f.time),
+    boundary: () => {},
+  };
+
+  assert.equal(session.run(f, 3), 'deadline');
+  assert.deepEqual(settledTimes, [0, 2]);
+  assert.equal(checkpointCalls, 0);
+  assert.equal(f.states[stateNames.indexOf('x')], 7);
+  assert.equal(f.fusedPending, false);
+  assert.equal(f.publishPending, false);
+
+  // Fallback path when settleFused returns false.
+  f.time = 0;
+  f.states[binding.pc.index] = 0;
+  f.states[stateNames.indexOf('x')] = 0;
+  f.resume = 0;
+  f.due = 0;
+  f.publishPending = false;
+  f.fusedPending = false;
+  f.stopAfterInstruction = false;
+  let fallback = true;
+  f.settleFused = () => {
+    f.fusedPending = false;
+    return !fallback;
+  };
+  assert.equal(session.run(f, 3), 'invalidated');
+  assert.equal(checkpointCalls, 1);
+  assert.equal(f.publishPending, true);
   session.dispose();
 });

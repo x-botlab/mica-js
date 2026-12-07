@@ -68,7 +68,7 @@ function scenario(replace: boolean, repeat = false) {
         { id: 'vss', pins: [{ instance: 'dut', pin: 'vss' }], voltage: 0 },
       ],
     },
-    { execution: 'throughput' },
+    { execution: 'throughput', boardFusion: false },
   );
 }
 

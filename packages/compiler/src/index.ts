@@ -56,6 +56,7 @@ export type {
   DirectJitInstruction,
   DirectJitLoopCandidate,
   DirectJitMemoryAddress,
+  DirectJitPinSample,
   DirectJitProgram,
   DirectJitReason,
   DirectJitRunResult,

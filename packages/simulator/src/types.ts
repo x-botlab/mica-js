@@ -474,6 +474,11 @@ export interface BoardOptions {
    * 仅在 `execution: 'throughput'` 时生效，创建期配置错误使用 `INVALID_CONFIGURATION`。
    */
   readonly batchExecution?: boolean;
+  /**
+   * 启用静态网表自动板级融合；省略为 `true`，存在时必须为布尔值。
+   * 仅在 `execution: 'throughput'` 时生效，创建期配置错误使用 `INVALID_CONFIGURATION`。
+   */
+  readonly boardFusion?: boolean;
 }
 export type BoardStatus = 'ready' | 'faulted' | 'disposed';
 export type RuntimePhase =

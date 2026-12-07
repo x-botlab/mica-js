@@ -8,6 +8,7 @@ import {
   type DirectJitFrame,
   type DirectJitHost,
   type DirectJitInstruction,
+  type DirectJitPinSample,
   type DirectJitSession,
   type DirectJitSessionStats,
   type DirectJitShareRejectedStats,
@@ -18,7 +19,10 @@ import {
   createJitBlockBuilder,
   validateBoundBlockIR,
   type InstructionIR,
+  type RegionIR,
 } from '@mica-js/device-model';
+import { scanRegionPinEffects, type SwitchedNet } from './board-fusion';
+import type { ElectricalPin, ResistorBranch } from '../electrical';
 import { isPollingInstruction } from '../polling';
 import type { EventQueue } from '../queue';
 import {
@@ -600,6 +604,12 @@ export function invalidateDirect(jit: Jit, cacheInvalid = false): void {
   if (cacheInvalid) jit.directCacheInvalid = true;
   jit.directSkip = undefined;
   staleDirectSession(jit, false);
+}
+
+/** Invalidate compiled direct sessions when board fusion dynamically promotes a dead net. */
+export function invalidateJitForFusion(jit: Jit): void {
+  jit.directCacheInvalid = true;
+  if (jit.direct !== undefined) staleDirectSession(jit, false);
 }
 
 /** Release the session on explicit registration/board disposal. */
@@ -1496,12 +1506,26 @@ function syncDirectBarriers(jit: Jit): void {
 /** Scheduling capabilities needed by JIT execution; all queues remain board-owned. */
 export interface JitRuntimeHost extends Pick<
   InstanceBoard,
-  'error' | 'recordBatch' | 'declineBatch'
+  | 'error'
+  | 'recordBatch'
+  | 'declineBatch'
+  | 'electricalSlot'
+  | 'deadElectricalSlots'
+  | 'promoteDeadPin'
 > {
   time: number;
   phase: string;
   current: Instance | undefined;
   readonly execution: 'throughput' | 'precise';
+  readonly boardFusion: boolean;
+  readonly constantPinSamples: readonly (ElectricalPin['sample'] | undefined)[];
+  readonly switchedNetBySlot: readonly (SwitchedNet | undefined)[];
+  readonly fusionSlotNet: Int32Array;
+  settleSwitchedNetInPlace(net: SwitchedNet): boolean;
+  stageFusedSwitched(net: SwitchedNet): boolean;
+  settleFusedSwitched(time: number, callerInstance?: Instance): boolean;
+  demoteSwitchedNet(netIdx: number, coupledNetIdx?: number, syncImmediate?: boolean): void;
+  stageDeferredDeadWrite(pin: ElectricalPin, slot: number, value: readonly ResistorBranch[]): void;
   readonly executionEnd: number;
   /** Effective batch admission; already false in precise mode. */
   readonly batchExecution: boolean;
@@ -1721,6 +1745,7 @@ function flushDirect(
 ): boolean {
   board.time = frame.time;
   frame.publishPending = false;
+  frame.fusedPending = false;
   let wrote = instance.commitDirectStates(frame.stateDirty);
   for (let word = 0; word < frame.memoryDirty.length; word++) {
     let bits = frame.memoryDirty[word]!;
@@ -1787,9 +1812,93 @@ function directDelayLoops(
   return delayLoops;
 }
 
+function promoteDeadPinsForRegion(
+  board: JitRuntimeHost,
+  jit: Jit,
+  region: RegionIR,
+  visitedFns = new Set<string>(),
+): void {
+  if (!board.boardFusion) return;
+  const instance = jit.instance;
+  const promoteAllDeadAndDemoteSwitched = (): void => {
+    for (const pin of instance.pins.values()) {
+      const slot = board.electricalSlot(pin);
+      if (board.deadElectricalSlots[slot] !== 0) board.promoteDeadPin(slot);
+      else if (board.switchedNetBySlot[slot] !== undefined)
+        board.demoteSwitchedNet(board.fusionSlotNet[slot]!, undefined, true);
+    }
+  };
+  const promotePin = (pinName: string | null): void => {
+    if (pinName === null) {
+      promoteAllDeadAndDemoteSwitched();
+      return;
+    }
+    const pin = instance.pins.get(pinName);
+    if (pin === undefined) return;
+    const slot = board.electricalSlot(pin);
+    if (board.deadElectricalSlots[slot] !== 0) board.promoteDeadPin(slot);
+    else if (board.switchedNetBySlot[slot] !== undefined)
+      board.demoteSwitchedNet(board.fusionSlotNet[slot]!, undefined, true);
+  };
+  scanRegionPinEffects(region, {
+    onReadPin: () => {},
+    onWritePin: (pinName, targets) => {
+      if (pinName === null || targets === 'unknown') {
+        if (pinName === null) promoteAllDeadAndDemoteSwitched();
+        else promotePin(pinName);
+        return;
+      }
+      const srcPin = instance.pins.get(pinName);
+      if (srcPin === undefined) return;
+      const srcSlot = board.electricalSlot(srcPin);
+      const isDead = board.deadElectricalSlots[srcSlot] !== 0;
+      const isSwitched = !isDead && board.switchedNetBySlot[srcSlot] !== undefined;
+      if (!isDead && !isSwitched) return;
+      const srcNet = board.fusionSlotNet[srcSlot]!;
+      for (const target of targets) {
+        if (target === null) {
+          promoteAllDeadAndDemoteSwitched();
+          return;
+        }
+        const dstPin = instance.pins.get(target);
+        if (dstPin === undefined) continue;
+        const dstSlot = board.electricalSlot(dstPin);
+        const dstNet = board.fusionSlotNet[dstSlot]!;
+        if (isDead) {
+          if (board.constantPinSamples[dstSlot] === undefined && dstSlot !== srcSlot) {
+            board.promoteDeadPin(srcSlot);
+            return;
+          }
+        } else if (board.constantPinSamples[dstSlot] === undefined && dstNet !== srcNet) {
+          board.demoteSwitchedNet(srcNet, dstNet, true);
+          return;
+        }
+      }
+    },
+    onCall: (name) => {
+      if (visitedFns.has(name)) return;
+      visitedFns.add(name);
+      const decl = jit.functions?.get(name) ?? instance.declarations.get(name);
+      if (decl?.kind === 'function') promoteDeadPinsForRegion(board, jit, decl.body, visitedFns);
+    },
+  });
+}
+
+function promoteDeadPinsForInstructions(
+  board: JitRuntimeHost,
+  jit: Jit,
+  instructions: Iterable<JitInstruction>,
+): void {
+  if (!board.boardFusion) return;
+  const visitedFns = new Set<string>();
+  for (const instruction of instructions) {
+    promoteDeadPinsForRegion(board, jit, instruction.body, visitedFns);
+  }
+}
+
 /** Binding identity of one session; the compiler keys body and shard reuse off it. */
-function directBinding(jit: Jit, layout: DirectJitLayout): DirectJitBinding {
-  const { states, memories, pins } = layout;
+function directBinding(board: JitRuntimeHost, jit: Jit, layout: DirectJitLayout): DirectJitBinding {
+  const { states, memories, pins, pinNames, pinElectricalSlots } = layout;
   const entry = entryBlockedNames(jit);
   let functions = jit.functions;
   let directTiming: DirectJitTiming | undefined;
@@ -1839,11 +1948,29 @@ function directBinding(jit: Jit, layout: DirectJitLayout): DirectJitBinding {
   const memoryLengths = new Map<string, number>();
   for (const name of layout.memoryNames) memoryLengths.set(name, jit.instance.memory(name).length);
   const codeMemories = new Set(jit.codeRegions.map((region) => region.memory));
+  let deadPins: Set<string> | undefined;
+  let constantPinSamples: Map<string, DirectJitPinSample> | undefined;
+  if (board.boardFusion && jit.options.beforeInstruction === undefined) {
+    for (let i = 0; i < pinNames.length; i++) {
+      const name = pinNames[i]!;
+      const slot = pinElectricalSlots[i]!;
+      if (board.deadElectricalSlots[slot] !== 0) {
+        (deadPins ??= new Set()).add(name);
+      } else {
+        const constantSample = board.constantPinSamples[slot];
+        if (constantSample !== undefined) {
+          (constantPinSamples ??= new Map()).set(name, constantSample);
+        }
+      }
+    }
+  }
   directTimingEligible.set(jit, timingEligible);
   return {
     states,
     memories,
     pins,
+    ...(deadPins === undefined ? {} : { deadPins }),
+    ...(constantPinSamples === undefined ? {} : { constantPinSamples }),
     pc: { name: jit.options.pc, index: states.get(jit.options.pc)! },
     host: true,
     trackCodeWrites: true,
@@ -1968,6 +2095,7 @@ function ensureDirectSession(board: JitRuntimeHost, jit: Jit): DirectExecution |
   // compile nothing; leave creation to the first actual promotion.
   if (jit.options.directTier !== undefined && admitted.length === 0) return undefined;
   const layout = directLayout(jit);
+  promoteDeadPinsForInstructions(board, jit, admitted);
   if (jit.directCacheInvalid) {
     // Bodies from the previous code generation must never resurface through `rebuildAll`.
     // A cache that never existed has nothing to clear and must not consume the write marker
@@ -1982,7 +2110,11 @@ function ensureDirectSession(board: JitRuntimeHost, jit: Jit): DirectExecution |
     directArtifactSnapshots.set(jit, compileDirectJit.artifactCacheStats(jit.artifactCache));
   let session: DirectJitSession | undefined;
   try {
-    session = compileDirectJit.createSession(directBinding(jit, layout), cache, jit.artifactCache);
+    session = compileDirectJit.createSession(
+      directBinding(board, jit, layout),
+      cache,
+      jit.artifactCache,
+    );
     if (admitted.length)
       session.add(admitted.map((instruction) => directInstruction(jit, instruction)));
     session.updateDelays(directDelayLoops(jit, layout));
@@ -2053,6 +2185,7 @@ function createDirectFrame(
     // First resumption must not add a property to a frame already seen by hot shards.
     stopAfterInstruction: false,
     publishPending: false,
+    fusedPending: false,
     running: false,
     batchFallbackPc: undefined,
     boundarySettled: false,
@@ -2063,21 +2196,57 @@ function createDirectFrame(
     instance.host.store(kind, layout.memoryNames[memory]!, offset, value);
     frame.publishPending = true;
   };
-  frame.writePinIntent = (pinIndex: number, value: unknown): void => {
+  frame.writePinIntent = (pinIndex: number, value: unknown, deferSample?: boolean): void => {
     if (!Object.hasOwn(instance, 'writeIntent')) {
+      const slot = pinElectricalSlots[pinIndex]!;
       const pin = pinObjects[pinIndex]!;
+      if (board.deadElectricalSlots[slot] !== 0) {
+        if (deferSample === true) {
+          board.stageDeferredDeadWrite(pin, slot, value as readonly ResistorBranch[]);
+          frame.publishPending = true;
+        } else if (pin.intent !== value) {
+          pin.intent = value as never;
+        }
+        return;
+      }
       if (pin.intent === value) return;
       pin.intent = value as never;
-      instance.board.markElectricalDirty(pinElectricalSlots[pinIndex]!);
+      const switched = board.switchedNetBySlot[slot];
+      if (switched !== undefined && deferSample !== true) {
+        try {
+          if (board.settleSwitchedNetInPlace(switched)) {
+            return;
+          }
+          if (switched.directSync !== undefined && board.stageFusedSwitched(switched)) {
+            frame.fusedPending = true;
+            return;
+          }
+        } catch (cause) {
+          board.time = frame.time;
+          throw cause;
+        }
+      }
+      instance.board.markElectricalDirty(slot);
       frame.publishPending = true;
       return;
     }
     board.time = frame.time;
-    if (instance.writeIntent(pinNames[pinIndex]!, value)) frame.publishPending = true;
+    const wrote = instance.writeIntent(pinNames[pinIndex]!, value);
+    if (
+      wrote ||
+      (deferSample === true && board.deadElectricalSlots[pinElectricalSlots[pinIndex]!] !== 0)
+    )
+      frame.publishPending = true;
   };
   (frame as { host?: DirectJitHost }).host = directHost(board, instance, layout, frame);
   // Direct routes use the primary code generation, whose aliases are refreshed together.
   // Code writes mark the active session stale before this checkpoint can resume it.
+  frame.settleFused = (time: number): boolean => {
+    if (!frame.fusedPending) return true;
+    frame.fusedPending = false;
+    if (frame.publishPending || jit.options.beforeInstruction !== undefined) return false;
+    return board.settleFusedSwitched(time, instance);
+  };
   frame.publishCheckpoint = () => {
     if (checkpointStats !== undefined) checkpointStats.publications++;
     flushDirect(board, instance, layout, frame);
@@ -2847,6 +3016,7 @@ function translateBlock(board: JitRuntimeHost, jit: Jit, pc: number): readonly J
     )
       jit.revision++;
     jit.directSkip = undefined;
+    promoteDeadPinsForInstructions(board, jit, instructions);
     commitDirectTranslation(jit, instructions, replaced);
     return instructions;
   } catch (cause) {

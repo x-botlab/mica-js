@@ -107,6 +107,9 @@ export interface InstanceBoard {
   report(instance: Instance, cause: unknown): void;
   topicBridge(owner?: Instance): TopicBridge;
   electricalSlot(pin: ElectricalPin): number;
+  readonly deadElectricalSlots: Uint8Array;
+  promoteDeadPin(slot: number): void;
+  stageDeferredDeadWrite(pin: ElectricalPin, slot: number, value: readonly ResistorBranch[]): void;
   readonly deferredSampleMask: Uint8Array;
   ensurePinFresh(slot: number): void;
   flushDeferredElectrical(): void;
@@ -824,6 +827,10 @@ export class Instance {
       entry = { pin, slot: board.electricalSlot(pin) };
       this.intentEntries.set(name, entry);
     }
+    if (board.deadElectricalSlots[entry.slot] !== 0) {
+      board.stageDeferredDeadWrite(entry.pin, entry.slot, value as readonly ResistorBranch[]);
+      return false;
+    }
     if (entry.pin.intent === value) return false;
     entry.pin.intent = value as readonly ResistorBranch[];
     board.markElectricalDirty(entry.slot);
@@ -865,6 +872,8 @@ export class Instance {
       if (this.sampleEntries.size >= 512) this.sampleEntries.clear();
       this.sampleEntries.set(name, entry);
     }
+    if (this.board.deadElectricalSlots[entry.electricalSlot] !== 0)
+      this.board.promoteDeadPin(entry.electricalSlot);
     if (this.board.deferredSampleMask[entry.electricalSlot] !== 0)
       this.board.flushDeferredElectrical();
     const dependencies = this.dependencies();
