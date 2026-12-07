@@ -2155,4 +2155,110 @@ describe('RFC 0031 Phase 3 synchronous propagation & SCC fusion', () => {
     off.dispose();
     on.dispose();
   });
+
+  it('invalidates single-write staged fused samples when the same pin is written again before elapse', () => {
+    const drv = createDeviceBuilder({ name: 'MultiWriteClkDriver' });
+    drv.memory({ name: 'code', length: 32 });
+    drv.state({ name: 'pc', type: types.number, initial: 0 });
+    drv.pin({ name: 'vdd' });
+    drv.pin({ name: 'vss' });
+    drv.pin({ name: 'clk', low: 0.8, high: 2.0 });
+
+    const translate: JitTranslate = ({ pc }, block) => {
+      if (pc === 0) {
+        block.instruction({ pc: 0, nextPc: 1 }, (b) => {
+          b.writeIntent(
+            'clk',
+            b.combineIntents(b.resistor(b.pin('vss'), b.constant(types.number, 25))),
+          );
+          b.elapse(2);
+        });
+      } else {
+        // First writeIntent drives clk HIGH (single-write edge candidate), then a second
+        // writeIntent overwrites clk back LOW before elapse(2): the rising edge must not fire.
+        block.instruction({ pc: 1, nextPc: 0 }, (b) => {
+          b.writeIntent(
+            'clk',
+            b.combineIntents(b.resistor(b.pin('vdd'), b.constant(types.number, 25))),
+          );
+          b.writeIntent(
+            'clk',
+            b.combineIntents(b.resistor(b.pin('vss'), b.constant(types.number, 25))),
+          );
+          b.elapse(2);
+        });
+      }
+      return block.finish();
+    };
+
+    const dev = createDeviceBuilder({ name: 'MultiWriteSyncTarget' });
+    dev.pin({ name: 'clk', low: 0.8, high: 2.0 });
+    dev.state({ name: 'edges', type: types.number, initial: 0 });
+    dev.reaction(
+      {
+        name: 'onClkRise',
+        sourcePath: ['clk', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'previous',
+        current: 'current',
+        captures: [],
+      },
+      {},
+      (b, bindings) => {
+        b.if(
+          b.and(b.equal(types.logic, bindings.previous, types.logic.members.low), (rhs) =>
+            rhs.equal(types.logic, bindings.current, types.logic.members.high),
+          ),
+          (t) => {
+            t.writeState(
+              'edges',
+              t.add(t.readState('edges', types.number), t.constant(types.number, 1)),
+            );
+          },
+        );
+      },
+    );
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'drv',
+        model: drv.finish(),
+        create: (ctx) => {
+          const reg = ctx.attachJit({ entry: 'cpu', code: 'code', pc: 'pc', translate });
+          return { sync() {}, dispose: () => reg.dispose() };
+        },
+      },
+      { id: 'dev', model: dev.finish(), create: () => ({ sync() {}, dispose() {} }) },
+    ]);
+    const desc = {
+      instances: [
+        { id: 'drv', type: 'drv' },
+        { id: 'dev', type: 'dev' },
+      ],
+      nets: [
+        { id: 'vdd', voltage: 3.3, pins: [{ instance: 'drv', pin: 'vdd' }] },
+        { id: 'vss', voltage: 0, pins: [{ instance: 'drv', pin: 'vss' }] },
+        {
+          id: 'clk_net',
+          pins: [
+            { instance: 'drv', pin: 'clk' },
+            { instance: 'dev', pin: 'clk' },
+          ],
+        },
+      ],
+    };
+
+    const off = createBoard(lib, desc, { execution: 'throughput', boardFusion: false });
+    const on = createBoard(lib, desc, { execution: 'throughput', boardFusion: true });
+    off.runUntil(8);
+    on.runUntil(8);
+
+    const [, offDev] = (off as unknown as { instances: readonly Instance[] }).instances;
+    const [, onDev] = (on as unknown as { instances: readonly Instance[] }).instances;
+    expect(offDev!.states.get('edges')).toBe(0);
+    expect(onDev!.states.get('edges')).toBe(0);
+
+    off.dispose();
+    on.dispose();
+  });
 });

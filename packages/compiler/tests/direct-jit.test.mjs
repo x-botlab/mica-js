@@ -7091,3 +7091,51 @@ test('mutable bool locals written only by boolean producers omit H.checkBoolean 
   assert.equal(unsafeSrc.includes('H.checkBoolean'), true);
   sUnsafe.dispose();
 });
+
+test('Direct JIT helper prelude emits only referenced banks and session.emitStats stays accurate lazily', () => {
+  const bHelper = builder();
+  bHelper.write('y', bHelper.binary('add', bHelper.read('x'), bHelper.constant(5)));
+  bHelper.operations.push({ kind: 'return' });
+  const stateOnlyHelper = {
+    params: [],
+    returns: undefined,
+    body: { operations: bHelper.operations },
+  };
+  const caller = builder();
+  caller.write('x', caller.constant(4));
+  caller.operations.push({ kind: 'call', name: 'incY', args: [] });
+  caller.delay(1);
+
+  const session = compileDirectJit.createSession({
+    ...binding,
+    functions: new Map([['incY', stateOnlyHelper]]),
+  });
+  const sources = captureFactories(() => session.add([caller.instruction(0, 0)]));
+  const helperSrc = sources.find((s) => s.includes('return function(F)'));
+  assert.ok(helperSrc);
+  assert.equal(helperSrc.includes('S = F.states'), true);
+  assert.equal(helperSrc.includes('SD = F.stateDirty'), true);
+  assert.equal(helperSrc.includes('BS = F.blockedStates'), true);
+  assert.equal(helperSrc.includes('M = F.memories'), false);
+  assert.equal(helperSrc.includes('P = F.pins'), false);
+  assert.equal(helperSrc.includes('R = F.resistors'), false);
+
+  const f = frame(session, [0, 0, 0, true, 0, 0]);
+  assert.equal(session.run(f, 1), 'deadline');
+  assert.equal(f.states[stateNames.indexOf('x')], 4);
+  assert.equal(f.states[stateNames.indexOf('y')], 9);
+
+  const afterAdd = session.emitStats;
+  assert.equal(afterAdd.blocks, 1);
+  assert.ok(afterAdd.statements > 0);
+
+  session.remove([0]);
+  assert.equal(session.emitStats.blocks, 0);
+
+  session.add([caller.instruction(0, 0)]);
+  assert.equal(session.emitStats.blocks, 1);
+
+  session.clear();
+  assert.equal(session.emitStats.blocks, 0);
+  session.dispose();
+});

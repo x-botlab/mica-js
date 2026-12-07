@@ -1136,6 +1136,8 @@ class BoardRuntime implements Board {
       net.active = false;
       net.pending = false;
       net.fusedPending = false;
+      net.stagedSamples = undefined;
+      net.stagedValue = undefined;
       net.directSync = undefined;
       net.fastReaction = undefined;
       for (let i = 0; i < net.slots.length; i++) {
@@ -1228,6 +1230,8 @@ class BoardRuntime implements Board {
     ) {
       return false;
     }
+    net.stagedSamples = undefined;
+    net.stagedValue = undefined;
     const samples = resolveSwitchedNetSamplesFast(
       net,
       this.electricalSlots,
@@ -1300,6 +1304,8 @@ class BoardRuntime implements Board {
     const changed = !same(previous, nextVal);
     if (changed && matchesEdgeGuard(fast.edgeGuard, previous, nextVal)) {
       if (!net.cyclic) {
+        net.stagedSamples = samples;
+        net.stagedValue = nextVal;
         net.fusedPending = true;
         this.pendingFusedNets[this.pendingFusedLength++] = net;
         return 2;
@@ -1354,6 +1360,8 @@ class BoardRuntime implements Board {
         if (waiters !== undefined && waiters.size !== 0) return false;
       }
     }
+    net.stagedSamples = undefined;
+    net.stagedValue = undefined;
     if (!net.fusedPending) {
       net.fusedPending = true;
       this.pendingFusedNets[this.pendingFusedLength++] = net;
@@ -1367,6 +1375,8 @@ class BoardRuntime implements Board {
       const net = this.pendingFusedNets[i]!;
       this.pendingFusedNets[i] = undefined!;
       net.fusedPending = false;
+      net.stagedSamples = undefined;
+      net.stagedValue = undefined;
       if (net.active && !net.pending) {
         net.pending = true;
         this.pendingSwitchedNets[this.pendingSwitchedLength++] = net;
@@ -1377,6 +1387,8 @@ class BoardRuntime implements Board {
     for (let i = start; i < end; i++) {
       const net = nets[i]!;
       nets[i] = undefined!;
+      net.stagedSamples = undefined;
+      net.stagedValue = undefined;
       if (net.active && !net.pending) {
         net.pending = true;
         this.pendingSwitchedNets[this.pendingSwitchedLength++] = net;
@@ -1409,27 +1421,33 @@ class BoardRuntime implements Board {
           net.fusedPending = false;
           const p0 = fast.pin0;
           const p1 = fast.pin1;
-          let samples: readonly PinSample[] | null | undefined;
-          if (p1.intent.length === 0) {
-            const i0 = p0.intent;
-            if (i0 === net.cachedIntent0) samples = net.cachedSamples0;
-            else if (i0 === net.cachedIntent1) samples = net.cachedSamples1;
-          } else if (p0.intent.length === 0) {
-            const i1 = p1.intent;
-            if (i1 === net.cachedIntent0) samples = net.cachedSamples0;
-            else if (i1 === net.cachedIntent1) samples = net.cachedSamples1;
-          }
+          const stagedSamples = net.stagedSamples;
+          const stagedValue = net.stagedValue;
+          net.stagedSamples = undefined;
+          net.stagedValue = undefined;
+          let samples: readonly PinSample[] | null | undefined = stagedSamples;
           if (samples === undefined) {
-            samples = resolveSwitchedNetSamplesFast(
-              net,
-              this.electricalSlots,
-              this.fusionPlan.slotNet,
-              this.fusionPlan.constantVoltages,
-            );
-          }
-          if (samples === null) {
-            this.demoteSwitchedNet(net.netIdx, lastDemoteCoupledNetIdx(), false);
-            return false;
+            if (p1.intent.length === 0) {
+              const i0 = p0.intent;
+              if (i0 === net.cachedIntent0) samples = net.cachedSamples0;
+              else if (i0 === net.cachedIntent1) samples = net.cachedSamples1;
+            } else if (p0.intent.length === 0) {
+              const i1 = p1.intent;
+              if (i1 === net.cachedIntent0) samples = net.cachedSamples0;
+              else if (i1 === net.cachedIntent1) samples = net.cachedSamples1;
+            }
+            if (samples === undefined) {
+              samples = resolveSwitchedNetSamplesFast(
+                net,
+                this.electricalSlots,
+                this.fusionPlan.slotNet,
+                this.fusionPlan.constantVoltages,
+              );
+            }
+            if (samples === null) {
+              this.demoteSwitchedNet(net.netIdx, lastDemoteCoupledNetIdx(), false);
+              return false;
+            }
           }
           let bumped = false;
           const s0 = samples[0]!;
@@ -1462,23 +1480,35 @@ class BoardRuntime implements Board {
           }
           if (bumped) this.versionEpochBox[0]!++;
           this.fusionPlan.switchedSolves++;
-          const field = fast.field;
-          const sample = fast.pinIndexInNet === 0 ? s0 : s1;
-          const current =
-            field === 'level'
-              ? sample.level
-              : field === undefined || field === 'sample'
-                ? sample
-                : field === 'voltage'
-                  ? sample.voltage
-                  : sample.status;
           const reaction = fast.reaction;
           const previous = reaction.previous;
-          if (!same(previous, current)) {
+          let current: unknown;
+          let changed: boolean;
+          if (stagedSamples !== undefined) {
+            current = stagedValue;
+            changed = true;
+          } else {
+            const field = fast.field;
+            const sample = fast.pinIndexInNet === 0 ? s0 : s1;
+            current =
+              field === 'level'
+                ? sample.level
+                : field === undefined || field === 'sample'
+                  ? sample
+                  : field === 'voltage'
+                    ? sample.voltage
+                    : sample.status;
+            changed = !same(previous, current);
+          }
+          if (changed) {
             reaction.previous = current;
             this.fusionPlan.fusedSyncDispatches++;
             const guard = fast.edgeGuard;
-            if (guard !== undefined && !matchesEdgeGuard(guard, previous, current)) {
+            if (
+              stagedSamples === undefined &&
+              guard !== undefined &&
+              !matchesEdgeGuard(guard, previous, current)
+            ) {
               this.fusionPlan.fusedEdgeSkips++;
             } else {
               this.time = time;
@@ -1542,6 +1572,8 @@ class BoardRuntime implements Board {
           const net = this.pendingFusedNets[i]!;
           this.pendingFusedNets[i] = undefined!;
           net.fusedPending = false;
+          net.stagedSamples = undefined;
+          net.stagedValue = undefined;
           waveNets[i] = net;
         }
         // Validate eligibility, waiters, and resolve samples for the full wave before mutating pins.

@@ -112,6 +112,8 @@ export interface SwitchedNet {
   cachedIntent1: readonly ResistorBranch[] | undefined;
   cachedSamples1: readonly PinSample[] | undefined;
   cacheCursor: 0 | 1;
+  stagedSamples: readonly PinSample[] | undefined;
+  stagedValue: unknown;
 }
 
 export interface BoardFusionReport {
@@ -601,6 +603,8 @@ export function analyzeBoardFusion(
         cachedIntent1: undefined,
         cachedSamples1: undefined,
         cacheCursor: 0,
+        stagedSamples: undefined,
+        stagedValue: undefined,
       };
       switchedNetsByNet[netIdx] = switched;
       for (const slot of slots) switchedNetBySlot[slot] = switched;

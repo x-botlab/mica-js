@@ -1934,6 +1934,32 @@ const prelude = (slots: readonly string[]): string[] => [
   ...(slots.length ? [`let ${slots.join(',')};`] : []),
 ];
 
+const FUNCTION_PRELUDE_BANKS: readonly (readonly [RegExp, string])[] = [
+  [/\bS\[/, 'S = F.states'],
+  [/\bM\[/, 'M = F.memories'],
+  [/\bL\[/, 'L = F.locals'],
+  [/\bSD\[/, 'SD = F.stateDirty'],
+  [/\bMD\[/, 'MD = F.memoryDirty'],
+  [/\bMV\[/, 'MV = F.memoryViews ?? []'],
+  [/\bP\[/, 'P = F.pins'],
+  [/\bR\[/, 'R = F.resistors'],
+  [/\bBS\[/, 'BS = F.blockedStates ?? []'],
+  [/\bBM\[/, 'BM = F.blockedMemories ?? []'],
+];
+
+/** Emit only the frame bank aliases actually read/written by a compiled Direct JIT helper. */
+function functionPrelude(slots: readonly string[], bodyLines: readonly string[]): string[] {
+  const source = bodyLines.join('\n');
+  const bindings: string[] = [];
+  for (const [pattern, binding] of FUNCTION_PRELUDE_BANKS) {
+    if (pattern.test(source)) bindings.push(binding);
+  }
+  return [
+    ...(bindings.length ? [`const ${bindings.join(', ')};`] : []),
+    ...(slots.length ? [`let ${slots.join(',')};`] : []),
+  ];
+}
+
 const publish = 'return "invalidated";';
 
 /** The implicit PC write may have been flushed in an earlier batch when resuming. */
@@ -3611,7 +3637,7 @@ class Instruction {
       if (this.isolated) throw unsupported;
       this.compact();
       const params = fn.params.map((_, index) => `a${index}`);
-      const lines = [...prelude(this.slots), ...this.prefix];
+      const lines = [...functionPrelude(this.slots, this.prefix), ...this.prefix];
       const source = `"use strict"; return function(F${params.map((param) => `,${param}`).join('')}) {\n${lines.join('\n')}\n};`;
       this.functionSourceSize = source.length;
       return new Function('C', 'H', source)(Object.freeze([...constants]), helpers);
@@ -6818,6 +6844,8 @@ class DirectJitSessionImpl implements DirectJitSession {
   private readonly wrappers = new Map<number, InstalledWrapper>();
   private readonly spanStates = new Map<number, 'installed' | 'rejected'>();
   private readonly loopStates = new Map<number, 'installed' | 'rejected'>();
+  private readonly loopCandidates = new Set<number>();
+  private readonly spanCandidates = new Set<number>();
   private nextOptimizedId = 1;
   private timing: PreparedTiming | undefined;
   private timingValid = true;
@@ -6825,7 +6853,7 @@ class DirectJitSessionImpl implements DirectJitSession {
   private compileBinding: DirectJitBinding;
   private localSlots = 0;
   private sessionPcs: readonly number[] | undefined = Object.freeze([]);
-  private emitStatsValue: DirectJitEmitStats = emitStats([]);
+  private emitStatsValue: DirectJitEmitStats | undefined = undefined;
   private closed = false;
   private readonly runFunction: SessionDispatcher;
 
@@ -6843,13 +6871,14 @@ class DirectJitSessionImpl implements DirectJitSession {
     this.runFunction = this.createDispatcher();
     const helperBefore = this.state.helperBytes;
     this.prepareTiming();
+    for (const pc of this.state.entries.keys()) this.indexOptimizationCandidate(pc);
     // A cache may have been populated by full builds under another delay map. Their bodies
     // carry a delay snapshot, so reconcile it before the first shard adopts the entries.
     const initial = this.reconcileDelays(this.delays);
     if (initial.size) this.applyEntryChanges(initial);
     this.counters.helperBytes += this.state.helperBytes - helperBefore;
     this.rebuildAll();
-    this.refreshEmitStats();
+    this.emitStatsValue = undefined;
   }
 
   get sessionFingerprint(): BindingFingerprint {
@@ -6883,7 +6912,8 @@ class DirectJitSessionImpl implements DirectJitSession {
   }
 
   get emitStats(): DirectJitEmitStats {
-    return this.emitStatsValue;
+    if (this.emitStatsValue === undefined) this.refreshEmitStats();
+    return this.emitStatsValue!;
   }
 
   has(pc: number): boolean {
@@ -7109,6 +7139,8 @@ class DirectJitSessionImpl implements DirectJitSession {
     this.wrappers.clear();
     this.spanStates.clear();
     this.loopStates.clear();
+    this.loopCandidates.clear();
+    this.spanCandidates.clear();
     this.nextSharedVariant = 1;
     this.state.entries.clear();
     this.state.constants.length = 0;
@@ -7127,7 +7159,7 @@ class DirectJitSessionImpl implements DirectJitSession {
     // reused identifier pointing at a different body after a clear.
     this.state.stats.clears++;
     this.refreshPcs();
-    this.refreshEmitStats();
+    this.emitStatsValue = undefined;
   }
 
   stats(): DirectJitSessionStats {
@@ -7188,6 +7220,8 @@ class DirectJitSessionImpl implements DirectJitSession {
     this.wrappers.clear();
     this.spanStates.clear();
     this.loopStates.clear();
+    this.loopCandidates.clear();
+    this.spanCandidates.clear();
     this.refreshPcs();
     if (directJitSessions.get(this.cache) === this) directJitSessions.delete(this.cache);
   }
@@ -7467,10 +7501,20 @@ class DirectJitSessionImpl implements DirectJitSession {
   }
 
   private refreshOptimizations(): void {
+    if (
+      this.loopCandidates.size === 0 &&
+      this.spanCandidates.size === 0 &&
+      this.wrappers.size === 0 &&
+      this.loopStates.size === 0 &&
+      this.spanStates.size === 0
+    ) {
+      return;
+    }
     const loops = new Map<number, LoopPlan>();
     const loopStates = new Map<number, 'installed' | 'rejected'>();
-    for (const [pc, record] of this.state.entries) {
-      if (record.loop === undefined && !record.loopInvalid) continue;
+    for (const pc of this.loopCandidates) {
+      const record = this.state.entries.get(pc);
+      if (record === undefined || (record.loop === undefined && !record.loopInvalid)) continue;
       const plan = this.loopPlanFor(pc, record);
       if (plan === undefined) loopStates.set(pc, 'rejected');
       else {
@@ -7492,8 +7536,9 @@ class DirectJitSessionImpl implements DirectJitSession {
     const installedLoops = new Set(loops.keys());
     const spans = new Map<number, SpanPlan>();
     const spanStates = new Map<number, 'installed' | 'rejected'>();
-    for (const [pc, record] of this.state.entries) {
-      if (record.span === undefined && !record.spanInvalid) continue;
+    for (const pc of this.spanCandidates) {
+      const record = this.state.entries.get(pc);
+      if (record === undefined || (record.span === undefined && !record.spanInvalid)) continue;
       const plan = this.spanPlanFor(pc, record, installedLoops);
       if (plan === undefined) spanStates.set(pc, 'rejected');
       else {
@@ -7720,6 +7765,20 @@ class DirectJitSessionImpl implements DirectJitSession {
     return compiled;
   }
 
+  private indexOptimizationCandidate(pc: number): void {
+    const record = this.state.entries.get(pc);
+    if (record !== undefined && (record.loop !== undefined || record.loopInvalid)) {
+      this.loopCandidates.add(pc);
+    } else {
+      this.loopCandidates.delete(pc);
+    }
+    if (record !== undefined && (record.span !== undefined || record.spanInvalid)) {
+      this.spanCandidates.add(pc);
+    } else {
+      this.spanCandidates.delete(pc);
+    }
+  }
+
   private applyEntryChanges(staged: ReadonlyMap<number, StagedChange>): void {
     for (const change of staged.values()) {
       if (change.remove) {
@@ -7728,6 +7787,7 @@ class DirectJitSessionImpl implements DirectJitSession {
           this.counters.invalidatedBlocks++;
         }
         this.indexShareCandidate(change.pc);
+        this.indexOptimizationCandidate(change.pc);
         continue;
       }
       const record = change.record!;
@@ -7748,12 +7808,14 @@ class DirectJitSessionImpl implements DirectJitSession {
           if (record.instruction !== undefined) this.counters.bodyBytes += record.instruction.size;
         }
         this.indexShareCandidate(change.pc);
+        this.indexOptimizationCandidate(change.pc);
       } else {
         this.state.stats.reusedBlocks++;
         this.counters.reusedBlocks++;
         if (change.metadataOnly) {
           this.state.entries.set(change.pc, record);
           this.indexShareCandidate(change.pc);
+          this.indexOptimizationCandidate(change.pc);
         }
       }
     }
@@ -7811,7 +7873,7 @@ class DirectJitSessionImpl implements DirectJitSession {
     if (!sharing) {
       this.applyShardChanges(staged);
       this.refreshOptimizations();
-      this.refreshEmitStats();
+      this.emitStatsValue = undefined;
       return;
     }
 
@@ -7827,7 +7889,7 @@ class DirectJitSessionImpl implements DirectJitSession {
     this.reconcileSharedLayout(affectedKeys, new Set(staged.keys()));
     this.applyIncrementalSharedLayout(staged, layoutPcs, previousRoutes);
     this.refreshOptimizations();
-    this.refreshEmitStats();
+    this.emitStatsValue = undefined;
   }
 
   /**

@@ -969,3 +969,99 @@ test('synchronous helpers pass positional args, fold simple selects, and inline 
   assert.equal(versionEpoch[0], 4);
   assert.equal(closureFallbacks, 0);
 });
+
+test('synchronous compiler flattens simple boolean and/or chains and preserves short-circuiting', () => {
+  const strConst = (builder, text) =>
+    builder.value({ kind: 'constant', constant: { kind: 'string', value: text } }, 'string');
+  const b = regionBuilder();
+  const eqPrev = b.binary(
+    'equal',
+    b.reactionValue('previous', 'string'),
+    strConst(b, 'low'),
+    'bool',
+  );
+  const and1 = b.value(
+    {
+      kind: 'and',
+      left: eqPrev,
+      right: {
+        type: { kind: 'bool' },
+        body: block((r) => {
+          const cmp = r.binary(
+            'equal',
+            r.reactionValue('current', 'string'),
+            strConst(r, 'high'),
+            'bool',
+          );
+          r.yield(cmp);
+        }),
+      },
+    },
+    'bool',
+  );
+  const and2 = b.value(
+    {
+      kind: 'and',
+      left: and1,
+      right: {
+        type: { kind: 'bool' },
+        body: block((r) => {
+          const wr = r.readSample('wr');
+          const lvl = r.value({ kind: 'field', value: wr, field: 'level' }, 'string');
+          const cmp = r.binary('notEqual', lvl, strConst(r, 'low'), 'bool');
+          r.yield(cmp);
+        }),
+      },
+    },
+    'bool',
+  );
+  const orVal = b.value(
+    {
+      kind: 'or',
+      left: and2,
+      right: {
+        type: { kind: 'bool' },
+        body: block((r) => {
+          const n = r.read('flag');
+          const pos = r.binary('greaterThan', n, r.constant(0), 'bool');
+          r.yield(pos);
+        }),
+      },
+    },
+    'bool',
+  );
+  b.if(
+    orVal,
+    block((y) => {
+      y.write('out', y.binary('add', y.read('out'), y.constant(1)));
+    }),
+  );
+
+  const program = compileSynchronousBody({ operations: b.operations }, { directResources: true });
+  assert.ok(program);
+  assert.equal(/valueRegion\d+:/.test(program.source), false);
+  assert.equal(program.source.includes('&&'), true);
+  assert.equal(program.source.includes('||'), true);
+
+  const host = makeHost({
+    states: { flag: 0, out: 0 },
+    samples: { wr: { voltage: 3.3, level: 'high', status: 'valid' } },
+  });
+  const runner = program.bind(host);
+
+  // Short-circuit test: previous is 'high' so and1+and2 short-circuit without reading wr!
+  runner([], { previous: 'high', current: 'high' });
+  assert.equal(
+    host.entries.some((e) => e[0] === 'sample'),
+    false,
+  );
+  assert.equal(host.state.get('out'), 0);
+
+  // Full true path: previous 'low' && current 'high' && wr.level !== 'low'
+  runner([], { previous: 'low', current: 'high' });
+  assert.equal(host.state.get('out'), 1);
+  assert.equal(
+    host.entries.some((e) => e[0] === 'sample' && e[1] === 'wr'),
+    true,
+  );
+});

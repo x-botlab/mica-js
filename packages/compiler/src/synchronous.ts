@@ -182,6 +182,12 @@ class SynchronousEmitter extends Emitter {
     return ref.kind === 'parameter' && this.bodyIndex > 0 ? `a${ref.index}` : super.ref(ref);
   }
 
+  protected override reactionValueExpr(binding: 'previous' | 'current'): string {
+    return this.bodyIndex > 0
+      ? `H.reactionValue(undefined, ${JSON.stringify(binding)})`
+      : super.reactionValueExpr(binding);
+  }
+
   emitFunction(
     index: number,
     region: RegionIR,
