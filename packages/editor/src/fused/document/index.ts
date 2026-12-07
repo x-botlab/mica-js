@@ -4,6 +4,7 @@
  */
 export { FusedDocumentSession, serializeFusedDocument } from './session';
 export type {
+  IAddDeviceContext,
   IFusedDocumentSessionOptions,
   IFusedDocumentState,
   IFusedTransactionOptions,

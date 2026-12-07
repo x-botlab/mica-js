@@ -81,6 +81,12 @@ export interface IWorkbenchUI {
     value: PropertyValue,
     signal: AbortSignal,
   ) => Promise<void>;
+  readonly overwriteDisk: (
+    instanceId: string,
+    key: string,
+    bytes: Uint8Array,
+    signal: AbortSignal,
+  ) => Promise<void>;
   readonly openProject: (projectId: string) => void;
   readonly programPackagePaths: (deviceId: string) => readonly string[];
   readonly programSnapshot: (instanceId: string) => FusedPresentationProps | undefined;
@@ -542,6 +548,10 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
                 onCommit={async (key, value, signal) => {
                   if (single === undefined) throw new Error('No device is selected');
                   await ui.commitResource(single.id, key, single.properties?.[key], value, signal);
+                }}
+                onOverwriteDisk={async (key, bytes, signal) => {
+                  if (single === undefined) throw new Error('No device is selected');
+                  await ui.overwriteDisk(single.id, key, bytes, signal);
                 }}
                 onOpenProject={ui.openProject}
                 onError={(error) => ui.failOperation('inspector.edit', error)}

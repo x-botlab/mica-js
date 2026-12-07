@@ -93,6 +93,12 @@ export interface IFusedTransactionOptions {
   readonly layoutOnly?: boolean;
 }
 
+export interface IAddDeviceContext {
+  readonly document: FusedDocument;
+  readonly device: IPreparedDevice;
+  readonly designator: string;
+}
+
 interface IHistoryEntry {
   readonly before: FusedDocument;
   readonly after: FusedDocument;
@@ -333,12 +339,34 @@ export class FusedDocumentSession {
    *
    * @returns the new instance id.
    */
-  addDevice(lock: DeviceLock, placement: Placement2D): Promise<string> {
+  addDevice(
+    lock: DeviceLock,
+    placement: Placement2D,
+    prepareProperties?: (
+      context: IAddDeviceContext,
+    ) => Promise<Readonly<Record<string, PropertyValue>> | undefined>,
+  ): Promise<string> {
     return this.#write('content', async (current) => {
       const device = await this.#packages.get(lock);
       this.#requireUnchangedLock(current, device.lock);
       const added = addInstance(current, device, placement, this.#createId);
-      return { document: added.document, result: added.instanceId };
+      if (prepareProperties === undefined) {
+        return { document: added.document, result: added.instanceId };
+      }
+      const created = added.document.instances.find((instance) => instance.id === added.instanceId);
+      const designator = created?.designator ?? device.manifest.designatorPrefix ?? 'U';
+      const properties = await prepareProperties({ document: current, device, designator });
+      if (properties === undefined || Object.keys(properties).length === 0) {
+        return { document: added.document, result: added.instanceId };
+      }
+      const finalAdded = addInstance(
+        current,
+        device,
+        placement,
+        () => added.instanceId,
+        properties,
+      );
+      return { document: finalAdded.document, result: added.instanceId };
     });
   }
 

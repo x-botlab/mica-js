@@ -30,6 +30,7 @@ interface IPropertyProps {
   readonly assetReplacement: (assetId: string | undefined) => string | undefined;
   readonly validate: (value: PropertyValue, signal: AbortSignal) => Promise<Uint8Array | undefined>;
   readonly commitResource: (value: PropertyValue, signal: AbortSignal) => Promise<void>;
+  readonly overwriteDisk?: ((bytes: Uint8Array, signal: AbortSignal) => Promise<void>) | undefined;
   readonly openProject: (id: string) => void;
   readonly programSources: ProgramSources | undefined;
   readonly programTarget: ProgramTarget;
@@ -78,6 +79,7 @@ function PropertyField(props: IPropertyProps) {
         assetReplacement={props.assetReplacement}
         validate={props.validate}
         commit={props.commitResource}
+        overwriteDisk={props.overwriteDisk}
         reset={props.reset}
         set={props.set}
         onOpenProject={props.openProject}
@@ -378,6 +380,8 @@ export function InspectorView(props: {
     signal: AbortSignal,
   ) => Promise<Uint8Array | undefined>;
   readonly onCommit: (key: string, value: PropertyValue, signal: AbortSignal) => Promise<void>;
+  readonly onOverwriteDisk?:
+    ((key: string, bytes: Uint8Array, signal: AbortSignal) => Promise<void>) | undefined;
   readonly onOpenProject: (id: string) => void;
   readonly onError: (error: unknown) => void;
   readonly actions?: React.ReactNode;
@@ -511,6 +515,11 @@ export function InspectorView(props: {
               assetReplacement={(assetId) => props.exclusiveAsset?.(name, assetId)}
               validate={(value, signal) => props.onValidate(name, value, signal)}
               commitResource={(value, signal) => props.onCommit(name, value, signal)}
+              overwriteDisk={
+                props.onOverwriteDisk === undefined
+                  ? undefined
+                  : (bytes, signal) => props.onOverwriteDisk!(name, bytes, signal)
+              }
               openProject={props.onOpenProject}
             />
           ))}

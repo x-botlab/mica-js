@@ -10,6 +10,8 @@
 
 修订（2026-12-07）：目录与引用 `mode` 统一改为 `deviceData`；不保留 `device-data` 兼容值，既有 `.sch` 必须同步迁移。
 
+修订（2026-12-07）：为声明了 `maxBytes` 的 `read-write` `disk` 属性在放置器件时自动于 `deviceData/` 创建全 `0xFF` 初始镜像并写入实例属性；属性面板只提供覆写镜像与路径查看操作。
+
 ## 声明
 
 ### 属性描述
@@ -44,7 +46,7 @@
 
 ### 镜像读写接口
 
-宿主为工作台和无头运行提供针对文档同级 `deviceData/` 目录的镜像读取与写入能力；工作台另提供选择或导入镜像到 `deviceData/` 目录的交互入口，返回规范化的相对 `path`。
+宿主为工作台和无头运行提供针对文档同级 `deviceData/` 目录的镜像读取与写入能力：
 
 ```ts
 type DiskReader = (path: string, signal?: AbortSignal) => Promise<Uint8Array>;
@@ -52,7 +54,7 @@ type DiskWriter = (path: string, bytes: Uint8Array) => Promise<void>;
 ```
 
 - 读取方 MUST 按 `path` 返回 `deviceData/` 内对应文件的原始字节副本；路径缺失或不可读时拒绝 Promise。
-- 保存方 MUST 以完整的 `bytes` 原子替换 `deviceData/` 中对应 `path` 的文件内容，等待文件提交成功后完成 Promise；写入失败时拒绝 Promise 并保留目标文件的原有内容。
+- 保存方 MUST 以完整的 `bytes` 原子替换或创建 `deviceData/` 中对应 `path` 的文件内容，等待文件提交成功后完成 Promise；写入失败时拒绝 Promise 并保留目标文件的原有内容。
 
 ## 运行时
 
@@ -72,11 +74,14 @@ type DiskWriter = (path: string, bytes: Uint8Array) => Promise<void>;
 - 只读镜像、`null` 镜像、内容未变的读写镜像、已完成停止后才关闭的会话、预热会话及未采用的候选会话在结束时直接释放其内存。
 - 写入失败时，框架 MUST 报告 `disk/write-failed` 属性诊断并使结束操作失败。每个镜像独立保存，已成功保存的其他镜像保持提交结果。
 
-### 选择与替换
+### 生成与覆写
 
-- 编辑器通过宿主提供的 `deviceData` 入口从文档同级 `deviceData/` 目录选择已有镜像，或将用户选中的本地文件导入该目录并取得规范化的相对 `path`。
-- 选中或导入镜像后，编辑器 MUST 读取并校验字节内容，再以一次可撤销事务提交 `{ mode: 'deviceData', path }` 引用。取消、结果过期或校验失败时保留原引用、原文件与撤销历史。
-- 可空属性的清除操作提交 `null`。恢复默认操作删除实例覆盖值。运行和暂停期间属性值只读。
+- 编辑态向原理图放置器件且宿主提供 `deviceData` 读写能力时，编辑器 MUST 为清单中每个同时满足 `access: "read-write"` 与正整数 `maxBytes` 的 `disk` 属性自动创建 `maxBytes` 字节、以 `0xFF` 填充的初始镜像，并在同一次可撤销事务中把 `{ mode: 'deviceData', path }` 绑定到新建实例。
+- 自动创建的默认路径为 `<位号>/<属性名>.bin`；当文档已有相同 `deviceData` 路径或 `deviceData/` 中已存在同名文件时，按 `<位号>/<属性名>-<序号>.bin`（`序号 >= 2`）顺序递增避让。
+- 只读（`read-only`）或未声明 `maxBytes` 的 `disk` 属性在放置时不自动创建文件，保持清单默认值。
+- 属性面板针对 `disk` 属性提供镜像覆写与路径详情能力：用户选择或拖入本地文件后，编辑器 MUST 先校验字节非空且不超过 `maxBytes`，再直接覆写当前绑定的 `deviceData` 文件并刷新编辑态展示，保持实例中的 `path` 不变；校验或写入失败时保留原文件与原引用。
+- 对尚未绑定 `deviceData` 路径的实例执行覆写时，编辑器按上述默认命名规则分配路径、写入文件内容，并以一次可撤销事务将 `{ mode: 'deviceData', path }` 绑定到实例。
+- 运行和暂停期间属性值与镜像覆写保持只读。
 
 ## 校验
 

@@ -6,13 +6,16 @@ import type {
 } from '@mica-js/document/fused';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { mockCreateFusedRuntime } = vi.hoisted(() => ({
+const { mockCreateFusedRuntime, latestUi } = vi.hoisted(() => ({
   mockCreateFusedRuntime: vi.fn(),
+  latestUi: { current: undefined as IWorkbenchUI | undefined },
 }));
 
 vi.mock('react-dom/client', () => ({
   createRoot: () => ({
-    render() {},
+    render(node?: { readonly props?: { readonly ui?: IWorkbenchUI } }) {
+      if (node?.props?.ui !== undefined) latestUi.current = node.props.ui;
+    },
     unmount() {},
   }),
 }));
@@ -32,6 +35,7 @@ vi.mock('./runtime', () => ({
 import type { IFusedRuntime, IFusedRuntimeOptions } from './runtime';
 import { FUSED_PLACEMENT_PREVIEW_ID } from './runtime/protocol';
 import { createWorkbench } from './workbench';
+import type { IWorkbenchUI } from './parts/workbench-part';
 import type { IWorkbench, IWorkbenchDiagnostic, IWorkbenchOptions } from './types';
 
 function canonicalJson(value: unknown): string {
@@ -72,6 +76,7 @@ async function makeDevicePackage(
     readonly width: number;
     readonly height: number;
   },
+  properties: UnifiedDeviceManifest['properties'] = {},
 ): Promise<PackageSpec> {
   const [publisher, name] = id.split(':') as [string, string];
   const manifest: UnifiedDeviceManifest = {
@@ -80,7 +85,7 @@ async function makeDevicePackage(
     version: '1.0.0',
     engines: { mica: '^1.0.0' },
     displayName: name,
-    properties: {},
+    properties,
     pins: {},
     view2d: {
       geometry: {
@@ -528,5 +533,211 @@ describe('fused workbench placement and warmup (#406, #407)', () => {
       expect.objectContaining({ mode: 'run' }),
     );
     expect(workbench.getState().mode).toBe('run');
+  });
+});
+
+describe('fused workbench disk image lifecycle', () => {
+  function createMemoryDeviceData(initial: Record<string, Uint8Array> = {}) {
+    const files = new Map<string, Uint8Array>(
+      Object.entries(initial).map(([path, bytes]) => [path, bytes.slice()]),
+    );
+    return {
+      files,
+      async read(path: string, signal?: AbortSignal): Promise<Uint8Array> {
+        signal?.throwIfAborted();
+        const bytes = files.get(path);
+        if (bytes === undefined) throw new Error(`deviceData/不存在：${path}`);
+        return bytes.slice();
+      },
+      async write(path: string, bytes: Uint8Array): Promise<void> {
+        files.set(path, bytes.slice());
+      },
+    };
+  }
+
+  it('auto-creates 0xFF disk images for read-write disks on device.add in one undo step', async () => {
+    const devDisk = await makeDevicePackage(
+      'test:eeprom',
+      { x: 0, y: 0, width: 10, height: 8 },
+      {
+        eepromImage: {
+          type: 'disk',
+          access: 'read-write',
+          maxBytes: 256,
+          default: null,
+          nullable: true,
+        },
+        readOnlyRom: {
+          type: 'disk',
+          access: 'read-only',
+          maxBytes: 64,
+          default: null,
+          nullable: true,
+        },
+        unboundedDisk: {
+          type: 'disk',
+          access: 'read-write',
+          default: null,
+          nullable: true,
+        },
+      },
+    );
+    mockCreateFusedRuntime.mockImplementation(
+      async (options: IFusedRuntimeOptions) => createFakeRuntime(options).runtime,
+    );
+    const deviceData = createMemoryDeviceData({
+      'U1/eepromImage.bin': Uint8Array.of(0x11),
+    });
+
+    const { workbench } = await openTestWorkbench([devDisk], { deviceData });
+    const id = await workbench.executeCommand('device.add', {
+      device: devDisk.lock,
+      placement: { x: 0, y: 0, rotation: 0, width: 10, height: 8 },
+    });
+
+    const instance = workbench.getDocument().instances.find((entry) => entry.id === id);
+    expect(instance?.designator).toBe('U1');
+    expect(instance?.properties).toEqual({
+      eepromImage: { mode: 'deviceData', path: 'U1/eepromImage-2.bin' },
+    });
+    expect(deviceData.files.get('U1/eepromImage-2.bin')).toEqual(new Uint8Array(256).fill(0xff));
+    expect(deviceData.files.get('U1/eepromImage.bin')).toEqual(Uint8Array.of(0x11));
+    expect(deviceData.files.has('U1/readOnlyRom.bin')).toBe(false);
+    expect(deviceData.files.has('U1/unboundedDisk.bin')).toBe(false);
+
+    // Instance creation and initial disk binding undo atomically together.
+    await workbench.executeCommand('document.undo');
+    expect(workbench.getDocument().instances).toHaveLength(0);
+  });
+
+  it('skips disk image creation when deviceData is omitted', async () => {
+    const devDisk = await makeDevicePackage(
+      'test:eeprom',
+      { x: 0, y: 0, width: 10, height: 8 },
+      {
+        eepromImage: {
+          type: 'disk',
+          access: 'read-write',
+          maxBytes: 256,
+          default: null,
+          nullable: true,
+        },
+      },
+    );
+    mockCreateFusedRuntime.mockImplementation(
+      async (options: IFusedRuntimeOptions) => createFakeRuntime(options).runtime,
+    );
+
+    const { workbench } = await openTestWorkbench([devDisk]);
+    const id = await workbench.executeCommand('device.add', {
+      device: devDisk.lock,
+      placement: { x: 0, y: 0, rotation: 0, width: 10, height: 8 },
+    });
+
+    const instance = workbench.getDocument().instances.find((entry) => entry.id === id);
+    expect(instance?.properties).toBeUndefined();
+  });
+
+  it('overwrites an existing disk image in place, refreshes presentation, and rejects invalid payloads', async () => {
+    const devDisk = await makeDevicePackage(
+      'test:eeprom',
+      { x: 0, y: 0, width: 10, height: 8 },
+      {
+        eepromImage: {
+          type: 'disk',
+          access: 'read-write',
+          maxBytes: 8,
+          default: null,
+          nullable: true,
+        },
+      },
+    );
+    const created: FakeRuntimeEntry[] = [];
+    mockCreateFusedRuntime.mockImplementation(async (options: IFusedRuntimeOptions) => {
+      const entry = createFakeRuntime(options);
+      created.push(entry);
+      return entry.runtime;
+    });
+    const deviceData = createMemoryDeviceData();
+
+    const { workbench } = await openTestWorkbench([devDisk], { deviceData });
+    const id = await workbench.executeCommand('device.add', {
+      device: devDisk.lock,
+      placement: { x: 0, y: 0, rotation: 0, width: 10, height: 8 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const initialRuntimeCount = created.length;
+
+    const controller = new AbortController();
+    const replacement = Uint8Array.of(1, 2, 3, 4);
+    await latestUi.current!.overwriteDisk(id, 'eepromImage', replacement, controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(deviceData.files.get('U1/eepromImage.bin')).toEqual(replacement);
+    expect(workbench.getDocument().instances[0]?.properties).toEqual({
+      eepromImage: { mode: 'deviceData', path: 'U1/eepromImage.bin' },
+    });
+    expect(created.length).toBeGreaterThan(initialRuntimeCount);
+
+    await expect(
+      latestUi.current!.overwriteDisk(id, 'eepromImage', new Uint8Array(0), controller.signal),
+    ).rejects.toThrow('disk/empty-image');
+    await expect(
+      latestUi.current!.overwriteDisk(id, 'eepromImage', new Uint8Array(9), controller.signal),
+    ).rejects.toThrow('package/resource-limit');
+    expect(deviceData.files.get('U1/eepromImage.bin')).toEqual(replacement);
+  });
+
+  it('allocates and binds a disk path when overwriting a legacy unbound instance', async () => {
+    const devDisk = await makeDevicePackage(
+      'test:eeprom',
+      { x: 0, y: 0, width: 10, height: 8 },
+      {
+        eepromImage: {
+          type: 'disk',
+          access: 'read-write',
+          maxBytes: 8,
+          default: null,
+          nullable: true,
+        },
+      },
+    );
+    mockCreateFusedRuntime.mockImplementation(
+      async (options: IFusedRuntimeOptions) => createFakeRuntime(options).runtime,
+    );
+    const deviceData = createMemoryDeviceData();
+
+    // Seed a legacy unbound instance without deviceData first.
+    const { workbench: legacyWb } = await openTestWorkbench([devDisk]);
+    const id = await legacyWb.executeCommand('device.add', {
+      device: devDisk.lock,
+      placement: { x: 0, y: 0, rotation: 0, width: 10, height: 8 },
+    });
+    const seededDoc = legacyWb.getDocument();
+    await legacyWb.dispose();
+
+    const wb = await createWorkbench({
+      container: stubElement(),
+      document: seededDoc,
+      viewBaseUrlTemplate: 'https://${id}.example.invalid/',
+      deviceData,
+      deviceProvider: {
+        async open(): Promise<PackageFiles> {
+          return {
+            lock: devDisk.lock,
+            files: devDisk.table,
+            read: async (path: string) => devDisk.files[path]!.slice(),
+          };
+        },
+      },
+    });
+    cleanups.push(() => wb.dispose());
+
+    const payload = Uint8Array.of(0x5a, 0xa5);
+    await latestUi.current!.overwriteDisk(id, 'eepromImage', payload, new AbortController().signal);
+    expect(deviceData.files.get('U1/eepromImage.bin')).toEqual(payload);
+    expect(wb.getDocument().instances[0]?.properties).toEqual({
+      eepromImage: { mode: 'deviceData', path: 'U1/eepromImage.bin' },
+    });
   });
 });

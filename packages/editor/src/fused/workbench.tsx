@@ -9,9 +9,15 @@ import type {
   InstanceViewLayout,
   Point2D,
 } from '@mica-js/document/fused';
-import { parseFusedDocument } from '@mica-js/document/fused';
+import { parseFusedDocument, deviceDataPathProblem } from '@mica-js/document/fused';
 import { openDevicePackage, resolveInstanceProperties } from '@mica-js/sdk/fused';
 import { createContextKeyService } from './context';
+import {
+  allocateDiskImagePath,
+  collectDocumentDiskPaths,
+  initializeDeviceDiskImages,
+  validateDiskBytes,
+} from './disk-images';
 import { FusedDocumentSession } from './document';
 import {
   addLabel,
@@ -250,6 +256,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
   let transition = Promise.resolve();
   let presentation = Promise.resolve();
   let presentationSignature = '';
+  let diskRevision = 0;
   let version = 0;
   const simulation = disposables.add(
     createSimulationControl(() => {
@@ -569,9 +576,10 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     runtimeDocument = document;
     return result;
   }
-  /** 编辑态展示的身份：依赖集合与实例属性、尺寸。文档一变就必须重建展示。 */
+  /** 编辑态展示的身份：依赖集合、实例属性、尺寸与磁盘覆写版本号。文档一变就必须重建展示。 */
   function presentationSignatureOf(document: FusedDocument): string {
     return JSON.stringify([
+      diskRevision,
       document.dependencies,
       document.instances.map((instance) => [
         instance.id,
@@ -917,7 +925,19 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     'device.place': ({ device }) => placeDevice(device),
     'device.add': async ({ device, placement }) => {
       assertEditable();
-      const id = await documentSession.addDevice(device, placement);
+      const id = await documentSession.addDevice(
+        device,
+        placement,
+        options.deviceData === undefined
+          ? undefined
+          : ({ document, device: prepared, designator }) =>
+              initializeDeviceDiskImages(
+                document,
+                prepared.manifest,
+                designator,
+                options.deviceData!,
+              ),
+      );
       setSelection([{ kind: 'instance', id }]);
       return id;
     },
@@ -1404,6 +1424,63 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
         )
           throw new Error('resource/target-changed: 属性已改变，请重新选择资源');
         return setInstanceProperty(current, instanceId, key, value);
+      });
+    },
+    overwriteDisk: async (instanceId, key, bytes, signal) => {
+      signal.throwIfAborted();
+      assertEditable();
+      const deviceData = options.deviceData;
+      if (deviceData === undefined) {
+        throw new Error('disk/write-unavailable: No disk writer is configured.');
+      }
+      const current = documentSession.getDocument();
+      const instance = current.instances.find((entry) => entry.id === instanceId);
+      const descriptor =
+        instance === undefined
+          ? undefined
+          : documentSession.getDevices().getLoaded(instance.device)?.manifest.properties?.[key];
+      if (instance === undefined || descriptor === undefined || descriptor.type !== 'disk') {
+        throw new Error('Unknown disk property');
+      }
+      const copy = bytes.slice();
+      validateDiskBytes(key, descriptor, copy);
+      signal.throwIfAborted();
+      const existing = instance.properties?.[key];
+      if (
+        existing !== null &&
+        typeof existing === 'object' &&
+        !Array.isArray(existing) &&
+        existing.mode === 'deviceData'
+      ) {
+        const problem = deviceDataPathProblem(existing.path);
+        if (problem !== undefined) {
+          throw new Error(`schema/invalid-value: A disk path ${problem}.`);
+        }
+        await deviceData.write(existing.path, copy);
+        diskRevision += 1;
+        refreshPresentation();
+        return;
+      }
+      const path = await allocateDiskImagePath(
+        instance.designator ?? instance.id,
+        key,
+        collectDocumentDiskPaths(current),
+        deviceData,
+        signal,
+      );
+      await deviceData.write(path, copy);
+      signal.throwIfAborted();
+      await documentSession.transact((latest) => {
+        signal.throwIfAborted();
+        assertEditable();
+        const target = latest.instances.find((entry) => entry.id === instanceId);
+        if (
+          target === undefined ||
+          JSON.stringify(target.properties?.[key]) !== JSON.stringify(existing)
+        ) {
+          throw new Error('resource/target-changed: 属性已改变，请重新选择资源');
+        }
+        return setInstanceProperty(latest, instanceId, key, { mode: 'deviceData', path });
       });
     },
     openProject: (projectId) => openProject.fire({ projectId }),
