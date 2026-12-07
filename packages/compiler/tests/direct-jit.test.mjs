@@ -7139,3 +7139,111 @@ test('Direct JIT helper prelude emits only referenced banks and session.emitStat
   assert.equal(session.emitStats.blocks, 0);
   session.dispose();
 });
+
+test('Direct JIT skips writePinIntent when P[pin].intent === value and customWriteIntent is false', () => {
+  const hostBinding = {
+    ...binding,
+    host: true,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const b = builder();
+  const res = b.value(
+    {
+      kind: 'resistor',
+      to: { kind: 'pin', name: 'vdd' },
+      resistance: b.value({ kind: 'constant', constant: { kind: 'number', value: 25 } }, 'number'),
+    },
+    'intent',
+  );
+  const intent = b.value({ kind: 'combineIntents', values: [res] }, 'intent');
+  b.operations.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: intent });
+  b.delay(1);
+
+  const session = compileDirectJit.createSession(hostBinding);
+  const sources = captureFactories(() => session.add([b.instruction(0, 0)]));
+  const shardSrc = sources.find((src) => src.includes('function stepShard'));
+  assert.ok(shardSrc);
+  assert.match(shardSrc, /if \(P\[0\]\.intent !== v\d+ \|\| F\.customWriteIntent\)/);
+
+  const f = frame(session, [0, 0, 0, true, 0, 0]);
+  const presetIntent = [];
+  f.pins = [
+    { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+    { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+  ];
+  f.resistors = [presetIntent];
+  let calls = 0;
+  f.writePinIntent = (_pinIndex, val) => {
+    calls++;
+    f.pins[0].intent = val;
+  };
+  f.host = hostRecorder(() => f.time);
+
+  // First cycle writes because intent is null !== presetIntent.
+  assert.equal(session.run(f, 1), 'deadline');
+  assert.equal(calls, 1);
+
+  // Second cycle skips writePinIntent because P[0].intent === presetIntent and !F.customWriteIntent.
+  assert.equal(session.run(f, 2), 'deadline');
+  assert.equal(calls, 1);
+
+  // When customWriteIntent is true, writePinIntent still runs.
+  f.customWriteIntent = true;
+  assert.equal(session.run(f, 3), 'deadline');
+  assert.equal(calls, 2);
+  session.dispose();
+});
+
+test('deferShardPacking stages cold 1-entry adds without rebuilding sealed shards and packs hot loops on promotion', () => {
+  const deferredBinding = { ...binding, shardSize: 2, deferShardPacking: true };
+  const session = compileDirectJit.createSession(deferredBinding);
+  const sealA = directBlock(0, 2, 1);
+  const sealB = directBlock(2, 4, 2);
+  session.add([sealA, sealB]);
+  const sealedStats = session.stats();
+  assert.equal(sealedStats.shards, 1);
+  assert.equal(sealedStats.compiledShards, 1);
+
+  // Adding single cold entries must not recompile the sealed shard.
+  const coldSources = captureFactories(() => {
+    session.add([directBlock(4, 6, 3)]);
+    session.add([directBlock(6, 4, 4)]);
+  });
+  assert.equal(
+    coldSources.some((src) => /function stepShard/.test(src)),
+    false,
+  );
+  assert.equal(
+    coldSources.some((src) => /function stepEntry/.test(src)),
+    true,
+  );
+  assert.equal(session.stats().compiledShards, 1);
+
+  // Executing the staged 4 -> 6 -> 4 loop promotes both hot entries together into one sealed shard.
+  const f = frame(session, [4, 0, 0, true, 0, 0]);
+  const promotedSources = captureFactories(() => {
+    assert.equal(session.run(f, 20), 'deadline');
+  });
+  assert.equal(
+    promotedSources.some((src) => /function stepShard/.test(src)),
+    true,
+  );
+  assert.equal(session.stats().shards, 2);
+  assert.equal(session.stats().compiledShards, 2);
+  assert.equal(session.stats().routeRemovals, 0);
+  assert.equal(f.states[stateNames.indexOf('x')], 4);
+
+  // Stage one more cold entry and exercise remove, updateDelays, and clear cleanly.
+  session.add([directBlock(8, 10, 5)]);
+  session.updateDelays(new Map([[8, { counter: 1, cycles: 2 }]]));
+  assert.equal(session.stats().compiledShards, 2);
+  session.remove([8]);
+  assert.equal(session.has(8), false);
+  session.clear();
+  assert.equal(session.shardCount, 0);
+  assert.equal(session.routeCount, 0);
+  session.dispose();
+});

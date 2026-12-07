@@ -88,6 +88,7 @@ import {
   shardCanAccept,
   shardProgram,
   sharedBodyProgram,
+  stagedEntryProgram,
   syncResidentShards,
 } from './shards.js';
 import {
@@ -445,6 +446,20 @@ type SessionDispatcherFactory = (
   runtimeHelpers: typeof helpers,
 ) => SessionDispatcher;
 
+const STAGING_HOT_THRESHOLD = 4;
+const STAGING_HOT_MIN_HITS = 2;
+const STAGING_FLUSH_COUNT = 32;
+const STAGING_FLUSH_BYTES = 32_768;
+
+interface StagedEntryRecord {
+  readonly instruction: Instruction;
+  hits: number;
+  readonly rawStep: ResidentStep;
+  step: ResidentStep;
+  readonly resume: ResidentResume | undefined;
+  readonly sourceSize: number;
+}
+
 export class DirectJitSessionImpl implements DirectJitSession {
   private readonly routes = new Map<number, SessionRoute>();
   private readonly traces = new Map<number, () => void>();
@@ -452,6 +467,9 @@ export class DirectJitSessionImpl implements DirectJitSession {
   private readonly rejected = new Set<number>();
   private readonly isolated = new Set<number>();
   private readonly owners = new Map<number, ResidentShard>();
+  private readonly stagedEntries = new Map<number, StagedEntryRecord>();
+  private stagedBytes = 0;
+  private nextStagedId = 1;
   /** Shared bodies and their live route membership, reclassified only on commits. */
   private readonly sharedVariants: SharedVariant[] = [];
   private readonly variantsByKey = new Map<string, SharedVariant[]>();
@@ -786,6 +804,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.rejected.clear();
     this.isolated.clear();
     this.owners.clear();
+    this.clearStagedEntries();
     this.sharedVariants.length = 0;
     this.variantsByKey.clear();
     this.sharedRoutes.clear();
@@ -867,6 +886,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.rejected.clear();
     this.isolated.clear();
     this.owners.clear();
+    this.clearStagedEntries();
     this.sharedVariants.length = 0;
     this.variantsByKey.clear();
     this.sharedRoutes.clear();
@@ -1886,6 +1906,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     const desiredIsolated = new Set<number>();
     const desiredRejected = new Set<number>();
     this.owners.clear();
+    this.clearStagedEntries();
     for (const shard of this.state.shards) {
       const functions = shard.functions;
       if (functions === undefined) continue;
@@ -1930,11 +1951,99 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.refreshPcs();
   }
 
+  private clearStagedEntries(): void {
+    this.stagedEntries.clear();
+    this.stagedBytes = 0;
+  }
+
+  private stagePendingEntry(instruction: Instruction): void {
+    const id = this.nextStagedId++;
+    const lines = stagedEntryProgram(instruction, id, this.compileBinding);
+    const resumeName = instruction.duration === undefined ? 'undefined' : `resumeEntry${id}`;
+    const source = `"use strict";\n${lines.join('\n')}\nreturn [stepEntry${id}, ${resumeName}];`;
+    const factory = new Function('C', 'H', source) as (
+      constants: readonly unknown[],
+      runtime: typeof helpers,
+    ) => [ResidentStep, ResidentResume | undefined];
+    const [rawStep, resume] = factory(Object.freeze([...this.state.constants]), helpers);
+    const stagedEntry: StagedEntryRecord = {
+      instruction,
+      hits: 0,
+      rawStep,
+      step: undefined!,
+      resume,
+      sourceSize: source.length,
+    };
+    const step: ResidentStep = (frame, deadline, at) => {
+      if (++stagedEntry.hits === STAGING_HOT_THRESHOLD && !this.closed) {
+        this.promoteStagedHot();
+        const next = this.routes.get(at);
+        if (typeof next === 'function' && next !== step) return next(frame, deadline, at);
+      }
+      return rawStep(frame, deadline, at);
+    };
+    stagedEntry.step = step;
+    this.stagedEntries.set(instruction.pcValue, stagedEntry);
+    this.stagedBytes += source.length;
+    if (this.routes.get(instruction.pcValue) !== step) {
+      this.routes.set(instruction.pcValue, step);
+      this.counters.routeInstalls++;
+    }
+    if (instruction.resumeId !== 0 && resume !== undefined) {
+      this.resumes.set(instruction.resumeId, resume);
+    }
+    if (instruction.isolated) this.isolated.add(instruction.pcValue);
+    else this.isolated.delete(instruction.pcValue);
+    this.rejected.delete(instruction.pcValue);
+    this.counters.shardBytes += source.length;
+    if (this.stagedEntries.size >= STAGING_FLUSH_COUNT || this.stagedBytes >= STAGING_FLUSH_BYTES) {
+      this.flushStagedToShards();
+    }
+  }
+
+  private packStagedPredicate(predicate: (pc: number, entry: StagedEntryRecord) => boolean): void {
+    const picked: Instruction[] = [];
+    for (const [pc, entry] of this.stagedEntries) {
+      if (this.traces.has(pc) || this.wrappers.has(pc)) continue;
+      if (!predicate(pc, entry)) continue;
+      picked.push(entry.instruction);
+    }
+    if (picked.length === 0) return;
+    for (const instruction of picked) {
+      const entry = this.stagedEntries.get(instruction.pcValue);
+      if (entry === undefined) continue;
+      this.stagedBytes -= entry.sourceSize;
+      this.stagedEntries.delete(instruction.pcValue);
+    }
+    this.appendPending(picked);
+    const compiled = this.compileShards();
+    for (const shard of compiled) this.installShard(shard);
+    if (this.loopCandidates.size > 0 || this.spanCandidates.size > 0) {
+      this.refreshOptimizations();
+    }
+  }
+
+  private promoteStagedHot(): void {
+    this.packStagedPredicate((_pc, entry) => entry.hits >= STAGING_HOT_MIN_HITS);
+  }
+
+  private flushStagedToShards(): void {
+    this.packStagedPredicate(() => true);
+  }
+
   private applyShardChanges(staged: ReadonlyMap<number, StagedChange>): void {
     const pending: Instruction[] = [];
     const touched = new Set<ResidentShard>();
     for (const change of staged.values()) {
       const instruction = change.remove ? undefined : change.record!.instruction;
+      const stagedEntry = this.stagedEntries.get(change.pc);
+      if (stagedEntry !== undefined) {
+        if (instruction === stagedEntry.instruction) continue;
+        this.stagedBytes -= stagedEntry.sourceSize;
+        this.stagedEntries.delete(change.pc);
+        if (instruction !== undefined) pending.push(instruction);
+        continue;
+      }
       const owner = this.owners.get(change.pc);
       if (owner !== undefined) {
         const index = owner.entries.findIndex((entry) => entry.pcValue === change.pc);
@@ -1958,6 +2067,27 @@ export class DirectJitSessionImpl implements DirectJitSession {
     for (const shard of touched) refreshShard(shard);
     for (let index = this.state.shards.length - 1; index >= 0; index--) {
       if (!this.state.shards[index]!.entries.length) this.state.shards.splice(index, 1);
+    }
+    if (this.binding.deferShardPacking === true && pending.length === 1) {
+      const single = pending[0]!;
+      this.rejected.delete(single.pcValue);
+      if (single.slots.length > this.localSlots) this.localSlots = single.slots.length;
+      if (touched.size > 0) {
+        const compiled = this.compileShards();
+        for (const shard of compiled) this.installShard(shard);
+      }
+      for (const change of staged.values()) {
+        const instruction = change.remove ? undefined : change.record!.instruction;
+        if (instruction === undefined) {
+          this.removeRoute(change.pc);
+          if (change.remove) this.rejected.delete(change.pc);
+          else this.rejected.add(change.pc);
+          this.owners.delete(change.pc);
+        }
+      }
+      this.stagePendingEntry(single);
+      this.refreshPcs();
+      return;
     }
     this.appendPending(pending);
     let compiled: Set<ResidentShard>;
@@ -2003,7 +2133,10 @@ export class DirectJitSessionImpl implements DirectJitSession {
       }
       for (const entry of chain) {
         let shard = this.state.shards[this.state.shards.length - 1];
-        if (shard === undefined || !shardCanAccept(shard, entry, this.shardSize)) {
+        if (
+          shard === undefined ||
+          (shard.entries.length > 0 && !shardCanAccept(shard, entry, this.shardSize))
+        ) {
           shard = this.newShard();
         }
         shard.entries.push(entry);
@@ -2105,6 +2238,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.rejected.clear();
     this.isolated.clear();
     this.owners.clear();
+    this.clearStagedEntries();
     this.wrappers.clear();
     for (const shard of this.state.shards) this.installShard(shard);
     for (const [pc, record] of this.state.entries)

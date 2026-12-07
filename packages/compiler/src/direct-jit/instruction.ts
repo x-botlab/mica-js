@@ -1636,13 +1636,20 @@ export class Instruction {
             lines.push(`P[${pinIndex}].intent = ${this.value(operation.value)};`);
             break;
           }
-          lines.push(
-            this.deferPinPublish
-              ? `${this.stateFreeHostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)}, true);`
-              : this.singleWritePins.has(operation.pin.name) && this.fn === undefined
-                ? `${this.stateFreeHostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)}, undefined, true);`
-                : `${this.stateFreeHostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)});`,
-          );
+          if (this.deferPinPublish) {
+            lines.push(
+              `${this.stateFreeHostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)}, true);`,
+            );
+          } else {
+            const val = this.value(operation.value);
+            lines.push(`if (P[${pinIndex}].intent !== ${val} || F.customWriteIntent) {`);
+            lines.push(
+              this.singleWritePins.has(operation.pin.name) && this.fn === undefined
+                ? `${this.stateFreeHostRef('F.writePinIntent')}(${pinIndex}, ${val}, undefined, true);`
+                : `${this.stateFreeHostRef('F.writePinIntent')}(${pinIndex}, ${val});`,
+            );
+            lines.push('}');
+          }
           break;
         }
         lines.push(

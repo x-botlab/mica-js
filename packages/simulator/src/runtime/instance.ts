@@ -114,6 +114,7 @@ export interface InstanceBoard {
   promoteDeadPin(slot: number): void;
   stageDeferredDeadWrite(pin: ElectricalPin, slot: number, value: readonly ResistorBranch[]): void;
   readonly deferredSampleMask: Uint8Array;
+  readonly deferredElectricalCountBox?: Int32Array;
   ensurePinFresh(slot: number): void;
   flushDeferredElectrical(): void;
   readonly versionEpochBox?: Float64Array;
@@ -1197,6 +1198,9 @@ export class Instance {
       pins,
       pinSlots,
       deferred: board.deferredSampleMask,
+      ...(board.deferredElectricalCountBox !== undefined
+        ? { deferredCount: board.deferredElectricalCountBox }
+        : {}),
       markPin: board.markPin,
       memoryBytes,
       memoryViews,

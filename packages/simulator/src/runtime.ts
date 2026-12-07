@@ -220,6 +220,7 @@ class BoardRuntime implements Board {
   private deferredElectricalSlots = new Int32Array(0);
   private deferredElectricalMask = new Uint8Array(0);
   deferredSampleMask = new Uint8Array(0);
+  readonly deferredElectricalCountBox = new Int32Array(1);
   private deferredElectricalLength = 0;
   private deferredDeadPins: ElectricalPin[] = [];
   private deferredDeadSlots: number[] = [];
@@ -1136,8 +1137,6 @@ class BoardRuntime implements Board {
       net.active = false;
       net.pending = false;
       net.fusedPending = false;
-      net.stagedSamples = undefined;
-      net.stagedValue = undefined;
       net.directSync = undefined;
       net.fastReaction = undefined;
       for (let i = 0; i < net.slots.length; i++) {
@@ -1230,8 +1229,6 @@ class BoardRuntime implements Board {
     ) {
       return false;
     }
-    net.stagedSamples = undefined;
-    net.stagedValue = undefined;
     const samples = resolveSwitchedNetSamplesFast(
       net,
       this.electricalSlots,
@@ -1304,8 +1301,6 @@ class BoardRuntime implements Board {
     const changed = !same(previous, nextVal);
     if (changed && matchesEdgeGuard(fast.edgeGuard, previous, nextVal)) {
       if (!net.cyclic) {
-        net.stagedSamples = samples;
-        net.stagedValue = nextVal;
         net.fusedPending = true;
         this.pendingFusedNets[this.pendingFusedLength++] = net;
         return 2;
@@ -1360,8 +1355,6 @@ class BoardRuntime implements Board {
         if (waiters !== undefined && waiters.size !== 0) return false;
       }
     }
-    net.stagedSamples = undefined;
-    net.stagedValue = undefined;
     if (!net.fusedPending) {
       net.fusedPending = true;
       this.pendingFusedNets[this.pendingFusedLength++] = net;
@@ -1375,8 +1368,6 @@ class BoardRuntime implements Board {
       const net = this.pendingFusedNets[i]!;
       this.pendingFusedNets[i] = undefined!;
       net.fusedPending = false;
-      net.stagedSamples = undefined;
-      net.stagedValue = undefined;
       if (net.active && !net.pending) {
         net.pending = true;
         this.pendingSwitchedNets[this.pendingSwitchedLength++] = net;
@@ -1387,8 +1378,6 @@ class BoardRuntime implements Board {
     for (let i = start; i < end; i++) {
       const net = nets[i]!;
       nets[i] = undefined!;
-      net.stagedSamples = undefined;
-      net.stagedValue = undefined;
       if (net.active && !net.pending) {
         net.pending = true;
         this.pendingSwitchedNets[this.pendingSwitchedLength++] = net;
@@ -1421,33 +1410,27 @@ class BoardRuntime implements Board {
           net.fusedPending = false;
           const p0 = fast.pin0;
           const p1 = fast.pin1;
-          const stagedSamples = net.stagedSamples;
-          const stagedValue = net.stagedValue;
-          net.stagedSamples = undefined;
-          net.stagedValue = undefined;
-          let samples: readonly PinSample[] | null | undefined = stagedSamples;
+          let samples: readonly PinSample[] | null | undefined;
+          if (p1.intent.length === 0) {
+            const i0 = p0.intent;
+            if (i0 === net.cachedIntent0) samples = net.cachedSamples0;
+            else if (i0 === net.cachedIntent1) samples = net.cachedSamples1;
+          } else if (p0.intent.length === 0) {
+            const i1 = p1.intent;
+            if (i1 === net.cachedIntent0) samples = net.cachedSamples0;
+            else if (i1 === net.cachedIntent1) samples = net.cachedSamples1;
+          }
           if (samples === undefined) {
-            if (p1.intent.length === 0) {
-              const i0 = p0.intent;
-              if (i0 === net.cachedIntent0) samples = net.cachedSamples0;
-              else if (i0 === net.cachedIntent1) samples = net.cachedSamples1;
-            } else if (p0.intent.length === 0) {
-              const i1 = p1.intent;
-              if (i1 === net.cachedIntent0) samples = net.cachedSamples0;
-              else if (i1 === net.cachedIntent1) samples = net.cachedSamples1;
-            }
-            if (samples === undefined) {
-              samples = resolveSwitchedNetSamplesFast(
-                net,
-                this.electricalSlots,
-                this.fusionPlan.slotNet,
-                this.fusionPlan.constantVoltages,
-              );
-            }
-            if (samples === null) {
-              this.demoteSwitchedNet(net.netIdx, lastDemoteCoupledNetIdx(), false);
-              return false;
-            }
+            samples = resolveSwitchedNetSamplesFast(
+              net,
+              this.electricalSlots,
+              this.fusionPlan.slotNet,
+              this.fusionPlan.constantVoltages,
+            );
+          }
+          if (samples === null) {
+            this.demoteSwitchedNet(net.netIdx, lastDemoteCoupledNetIdx(), false);
+            return false;
           }
           let bumped = false;
           const s0 = samples[0]!;
@@ -1480,35 +1463,23 @@ class BoardRuntime implements Board {
           }
           if (bumped) this.versionEpochBox[0]!++;
           this.fusionPlan.switchedSolves++;
+          const field = fast.field;
+          const sample = fast.pinIndexInNet === 0 ? s0 : s1;
+          const current =
+            field === 'level'
+              ? sample.level
+              : field === undefined || field === 'sample'
+                ? sample
+                : field === 'voltage'
+                  ? sample.voltage
+                  : sample.status;
           const reaction = fast.reaction;
           const previous = reaction.previous;
-          let current: unknown;
-          let changed: boolean;
-          if (stagedSamples !== undefined) {
-            current = stagedValue;
-            changed = true;
-          } else {
-            const field = fast.field;
-            const sample = fast.pinIndexInNet === 0 ? s0 : s1;
-            current =
-              field === 'level'
-                ? sample.level
-                : field === undefined || field === 'sample'
-                  ? sample
-                  : field === 'voltage'
-                    ? sample.voltage
-                    : sample.status;
-            changed = !same(previous, current);
-          }
-          if (changed) {
+          if (!same(previous, current)) {
             reaction.previous = current;
             this.fusionPlan.fusedSyncDispatches++;
             const guard = fast.edgeGuard;
-            if (
-              stagedSamples === undefined &&
-              guard !== undefined &&
-              !matchesEdgeGuard(guard, previous, current)
-            ) {
+            if (guard !== undefined && !matchesEdgeGuard(guard, previous, current)) {
               this.fusionPlan.fusedEdgeSkips++;
             } else {
               this.time = time;
@@ -1572,8 +1543,6 @@ class BoardRuntime implements Board {
           const net = this.pendingFusedNets[i]!;
           this.pendingFusedNets[i] = undefined!;
           net.fusedPending = false;
-          net.stagedSamples = undefined;
-          net.stagedValue = undefined;
           waveNets[i] = net;
         }
         // Validate eligibility, waiters, and resolve samples for the full wave before mutating pins.
@@ -1827,6 +1796,7 @@ class BoardRuntime implements Board {
     if (this.deferredElectricalMask[slot] === 0) {
       this.deferredElectricalMask[slot] = 1;
       this.deferredElectricalSlots[this.deferredElectricalLength++] = slot;
+      this.deferredElectricalCountBox[0] = this.deferredElectricalLength;
     }
     for (let i = 0; i < affected.length; i++) {
       const p = affected[i]!;
@@ -1844,6 +1814,7 @@ class BoardRuntime implements Board {
     const count = this.deferredElectricalLength;
     if (count === 0) return;
     this.deferredElectricalLength = 0;
+    this.deferredElectricalCountBox[0] = 0;
     for (let i = 0; i < count; i++)
       this.deferredElectricalMask[this.deferredElectricalSlots[i]!] = 0;
     this.deferredSampleMask.fill(0);
@@ -2716,6 +2687,7 @@ class BoardRuntime implements Board {
     }
     this.events.clear();
     this.deferredElectricalLength = 0;
+    this.deferredElectricalCountBox[0] = 0;
     this.deferredElectricalMask.fill(0);
     this.deferredSampleMask.fill(0);
     this.batchPublications?.clear();

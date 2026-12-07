@@ -412,6 +412,7 @@ export function directStats(jit: Jit): DirectJitStats {
 
 /** Direct execution counters of one JIT; absent until it first attempted an instruction. */
 export function directJitStats(jit: Jit): DirectJitStats | undefined {
+  if (jit.direct !== undefined && !jit.directStale) syncDirectSessionStats(jit, jit.direct.session);
   return (jit as CountedJit).directStats;
 }
 

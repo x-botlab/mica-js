@@ -1065,3 +1065,121 @@ test('synchronous compiler flattens simple boolean and/or chains and preserves s
     true,
   );
 });
+
+test('synchronous compiler fast-paths pin reads when deferredCount[0] === 0 and extracts ws/sm helpers', () => {
+  const b = regionBuilder();
+  const s = b.value({ kind: 'readSample', pin: { kind: 'pin', name: 'd0' } }, 'sample');
+  const lvl = b.value({ kind: 'field', value: s, field: 'level' }, 'string');
+  const isHigh = b.binary(
+    'equal',
+    lvl,
+    b.value({ kind: 'constant', constant: { kind: 'string', value: 'high' } }, 'string'),
+    'bool',
+  );
+  b.if(
+    isHigh,
+    block((y) => {
+      const cur = y.read('count');
+      y.write('count', y.binary('add', cur, y.constant(1)));
+      y.store16le('gram', y.constant(0), y.binary('add', cur, y.constant(10)));
+    }),
+  );
+
+  const program = compileSynchronousBody({ operations: b.operations }, { directResources: true });
+  assert.ok(program);
+  assert.equal(program.source.includes('DF = D?.deferredCount'), true);
+  assert.equal(program.source.includes('function ws('), true);
+  assert.equal(program.source.includes('function sm_store16le('), true);
+
+  const highSample = Object.freeze({ voltage: 3.3, level: 'high', status: 'valid' });
+  const lowSample = Object.freeze({ voltage: 0, level: 'low', status: 'valid' });
+  const specs0 = program.resources[0];
+  const stateValues = [0];
+  const stateIndices = new Int32Array(specs0.length).fill(-1);
+  const stateSlots = new Array(specs0.length);
+  const pins = new Array(specs0.length);
+  const pinSlots = new Int32Array(specs0.length).fill(-1);
+  const deferred = new Uint8Array(4);
+  const deferredCount = new Int32Array(1);
+  const ram = new Uint8Array(4);
+  const ramView = new DataView(ram.buffer);
+  const memBytes = new Array(specs0.length);
+  const memViews = new Array(specs0.length);
+  const memLengths = new Int32Array(specs0.length);
+  const memSlots = new Array(specs0.length);
+  const stateSlot = { version: 0, subscribers: new Set(), waiters: new Set() };
+  const memSlot = { version: 0, subscribers: new Set(), waiters: new Set() };
+  specs0.forEach(([kind, name], idx) => {
+    if (kind === 'pin' && name === 'd0') {
+      pins[idx] = { sample: highSample, intent: [] };
+      pinSlots[idx] = 2;
+    } else if (kind === 'state' && name === 'count') {
+      stateIndices[idx] = 0;
+      stateSlots[idx] = stateSlot;
+    } else if (kind === 'memory' && name === 'gram') {
+      memBytes[idx] = ram;
+      memViews[idx] = ramView;
+      memLengths[idx] = ram.length;
+      memSlots[idx] = memSlot;
+    }
+  });
+  let handleSampleCalls = 0;
+  const host = makeHost({ state: { count: 0 }, memories: { gram: ram } });
+  const runner = program.bind({
+    ...host,
+    bind: (specs) =>
+      specs.map(([kind]) =>
+        kind === 'pin'
+          ? {
+              sample: () => {
+                handleSampleCalls++;
+                return highSample;
+              },
+              intent: () => {},
+              resistor: () => ({}),
+            }
+          : {},
+      ),
+    bindDirect: () => ({
+      states: stateValues,
+      stateIndices,
+      stateSlots,
+      stateDirty: new Int32Array(1),
+      stateDirtyPending: new Int32Array(1),
+      versionEpoch: new Float64Array(1),
+      markStateDirty: () => {},
+      bumpVersionEpoch: () => {},
+      pins,
+      pinSlots,
+      deferred,
+      deferredCount,
+      markPin: () => {},
+      memoryBytes: memBytes,
+      memoryViews: memViews,
+      memoryLengths: memLengths,
+      memorySlots: memSlots,
+      memoryCodeMask: new Uint8Array(specs0.length),
+    }),
+  });
+
+  // Fast path: deferredCount[0] === 0 reads DP[idx].sample directly without R[idx].sample() or DM lookup.
+  deferred[2] = 1;
+  runner();
+  assert.equal(handleSampleCalls, 0);
+  assert.equal(stateValues[0], 1);
+  assert.equal(ramView.getUint16(0, true), 10);
+
+  // When deferredCount[0] > 0, falls back to DM check and R[idx].sample() when DM[slot] !== 0.
+  deferredCount[0] = 1;
+  runner();
+  assert.equal(handleSampleCalls, 1);
+  assert.equal(stateValues[0], 2);
+  assert.equal(ramView.getUint16(0, true), 11);
+
+  // When deferred[2] === 0 even while deferredCount[0] > 0, reads DP[idx].sample via DM fast path.
+  deferred[2] = 0;
+  pins[specs0.findIndex(([k, n]) => k === 'pin' && n === 'd0')].sample = lowSample;
+  runner();
+  assert.equal(handleSampleCalls, 1);
+  assert.equal(stateValues[0], 2);
+});

@@ -906,6 +906,44 @@ export function residentShardProgram(
   return lines;
 }
 
+export function stagedEntryProgram(
+  entry: Instruction,
+  id: number,
+  binding: DirectJitBinding,
+): string[] {
+  const pcIndex = binding.pc.index;
+  const registers = Array.from({ length: entry.slots.length }, (_, index) => `v${index}`);
+  const outlined: string[][] = [];
+  const lines = [
+    `function stepEntry${id}(F, deadline, _pc) {`,
+    ...prelude(registers),
+    ...entry.barrier,
+    ...entry.guard,
+    `S[${pcIndex}] = ${entry.nextPc};`,
+    dirty('SD', pcIndex),
+    ...entry.outlinePrefix(outlined),
+    ...elapsed(entry, entry.resumeId, binding.host === true),
+    ...entry.suffix,
+    entry.isolated ? publish : residentStepFinish(entry, undefined, binding),
+    '}',
+  ];
+  if (entry.duration !== undefined) {
+    lines.push(
+      `function resumeEntry${id}(F, resume) {`,
+      ...prelude(registers),
+      ...(entry.suffix.length > 0
+        ? entry.slots.map((slot, slotIndex) => `${slot} = L[${slotIndex}];`)
+        : []),
+      'F.resume = 0;',
+      ...entry.suffix,
+      entry.isolated ? publish : residentResumeFinish(entry.stop, pcIndex),
+      '}',
+    );
+  }
+  for (const helper of outlined) lines.push(...helper);
+  return lines;
+}
+
 /**
  * One step/resume pair for an equivalence class. The logical PC and implicit successor are
  * route data: `nextPc` is written at the same order point as an independent shard, and the

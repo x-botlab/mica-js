@@ -92,6 +92,7 @@ export interface DirectResumableResources {
   readonly pins: readonly ({ sample: unknown; intent: unknown } | undefined)[];
   readonly pinSlots: Int32Array;
   readonly deferred: Uint8Array;
+  readonly deferredCount?: Int32Array;
   markPin(slot: number): void;
   readonly memoryBytes?: readonly (Uint8Array | undefined)[];
   readonly memoryViews?: readonly (DataView | undefined)[];
@@ -287,6 +288,8 @@ export interface DirectJitBinding {
   readonly shardSize?: number;
   /** Summed slot count above which `split` emits shards; defaults to 2048. */
   readonly shardSlotLimit?: number;
+  /** Defer shard packing for 1-entry incremental adds until hot promotion or threshold flush. */
+  readonly deferShardPacking?: boolean;
   /**
    * PC → `{ counter slot, ps per round, optional service accumulator }` of a declared
    * busy-wait loop head. The emitted body collapses every round the deadline allows before

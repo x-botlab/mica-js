@@ -428,6 +428,8 @@ function directBinding(board: JitRuntimeHost, jit: Jit, layout: DirectJitLayout)
     ...(functions === undefined ? {} : { functions }),
     split: true,
     shardSize: DIRECT_SHARD_SIZE,
+    deferShardPacking:
+      jit.options.directTier === undefined && jit.options.shareDirectBodies !== true,
     delayLoops: directDelayLoops(jit, layout),
     entryBlockedStates: entry.states,
     entryBlockedMemories: entry.memories,
@@ -919,6 +921,9 @@ export function runDirect(
           // The compiler accumulates these counters; take a delta instead of resetting them.
           stats.directSpanRuns += metrics.spanRuns - beforeSpanRuns;
           stats.directLoopRounds += metrics.loopRounds - beforeLoopRounds;
+        }
+        if (direct.session.shardCount !== stats.directShards) {
+          syncDirectSessionStats(jit, direct.session);
         }
       }
     }

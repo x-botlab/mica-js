@@ -163,6 +163,7 @@ class SynchronousEmitter extends Emitter {
     bindResources: boolean,
     private readonly useDirectResources: boolean,
     hoistConstResistors: boolean,
+    private readonly usedHelpers: Set<string>,
   ) {
     super(analysis, options, false);
     if (bindResources) {
@@ -186,6 +187,35 @@ class SynchronousEmitter extends Emitter {
     return this.bodyIndex > 0
       ? `H.reactionValue(undefined, ${JSON.stringify(binding)})`
       : super.reactionValueExpr(binding);
+  }
+
+  protected override emitDirectStateReadExpr(directIndex: number, bound: string): string {
+    return `(SF ? DS[DSI[${directIndex}]] : (DS !== undefined && DSI[${directIndex}] >= 0 ? DS[DSI[${directIndex}]] : ${bound}.read()))`;
+  }
+
+  protected override emitDirectPinSampleExpr(directIndex: number, bound: string): string {
+    return `(PF ? DP[${directIndex}].sample : (DP !== undefined && DP[${directIndex}] !== undefined && DM[DPS[${directIndex}]] === 0 ? DP[${directIndex}].sample : ${bound}.sample()))`;
+  }
+
+  protected override emitDirectStateWrite(
+    directIndex: number,
+    _bound: string,
+    val: string,
+    maybeObject: boolean,
+  ): void {
+    this.usedHelpers.add('ws');
+    this.line(`ws(D, R, ${directIndex}, ${val}, ${maybeObject ? 'true' : 'false'});`);
+  }
+
+  protected override emitDirectMemoryStore(
+    kind: 'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
+    directIndex: number,
+    _bound: string,
+    off: string,
+    val: string,
+  ): void {
+    this.usedHelpers.add(kind);
+    this.line(`sm_${kind}(D, R, ${directIndex}, ${off}, ${val});`);
   }
 
   emitFunction(
@@ -224,9 +254,18 @@ class SynchronousEmitter extends Emitter {
             'DST = D?.stateSlots',
             'SD = D?.stateDirty',
             'SDP = D?.stateDirtyPending',
+            `SF = (F.m[${index}] & 2) !== 0`,
           );
         }
-        if (hasPin) bindings.push('DP = D?.pins', 'DPS = D?.pinSlots', 'DM = D?.deferred');
+        if (hasPin) {
+          bindings.push(
+            'DP = D?.pins',
+            'DPS = D?.pinSlots',
+            'DM = D?.deferred',
+            'DF = D?.deferredCount',
+            `PF = (F.m[${index}] & 1) !== 0 && DF[0] === 0`,
+          );
+        }
         if (hasMemory) {
           bindings.push(
             'MB = D?.memoryBytes',
@@ -444,6 +483,8 @@ export function compileSynchronousBody(
     const hoistConstResistors = bindResources && options.hoistConstResistors === true;
     const lines: string[] = [];
     const constIntentCounts = new Array<number>(bodies.length).fill(0);
+    const usedHelpers = new Set<string>();
+    const fnLines: string[] = [];
     for (let index = 0; index < bodies.length; index++) {
       const body = bodies[index]!;
       const emitter = new SynchronousEmitter(
@@ -456,12 +497,74 @@ export function compileSynchronousBody(
         bindResources,
         directResources,
         hoistConstResistors,
+        usedHelpers,
       );
       const paramCount = index === 0 ? 0 : regionParamCount(body.region);
       const emitted = emitter.emitFunction(index, body.region, paramCount);
       constIntentCounts[index] = emitted.constIntents;
-      lines.push(...emitted.lines);
+      fnLines.push(...emitted.lines);
     }
+    if (usedHelpers.has('ws')) {
+      lines.push(
+        'function ws(D, R, i, v, chk) {',
+        '  if (D) {',
+        '    const DS = D.states, DST = D.stateSlots;',
+        '    if (DS !== undefined && DST !== undefined) {',
+        '      const si = D.stateIndices[i], st = DST[i];',
+        '      if (si >= 0 && (!chk || typeof v !== "object" || v === null) && st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0)) {',
+        '        DS[si] = v;',
+        '        const SD = D.stateDirty, SDP = D.stateDirtyPending;',
+        '        if (SD !== undefined && SDP !== undefined) {',
+        '          const w = si >>> 5;',
+        '          if (SD[w] === 0) SDP[0]++;',
+        '          SD[w] |= 1 << (si & 31);',
+        '        } else D.markStateDirty(si >>> 5, 1 << (si & 31));',
+        '        st.version++;',
+        '        const VE = D.versionEpoch;',
+        '        if (VE !== undefined) VE[0]++;',
+        '        else D.bumpVersionEpoch();',
+        '        return;',
+        '      }',
+        '    }',
+        '  }',
+        '  R[i].write(v);',
+        '}',
+      );
+    }
+    const storeSpecs: readonly [
+      'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
+      number,
+      string,
+    ][] = [
+      ['store8', 1, 'MB[i][o] = v;'],
+      ['store16le', 2, 'D.memoryViews[i].setUint16(o, v, true);'],
+      ['store16be', 2, 'D.memoryViews[i].setUint16(o, v, false);'],
+      ['store32le', 4, 'D.memoryViews[i].setUint32(o, v, true);'],
+      ['store32be', 4, 'D.memoryViews[i].setUint32(o, v, false);'],
+    ];
+    for (const [kind, size, writeStmt] of storeSpecs) {
+      if (!usedHelpers.has(kind)) continue;
+      lines.push(
+        `function sm_${kind}(D, R, i, o, v) {`,
+        '  if (D) {',
+        '    const MB = D.memoryBytes;',
+        `    if (MB !== undefined && MB[i] !== undefined && D.memoryCodeMask[i] === 0 && (o | 0) === o && o >= 0 && o <= D.memoryLengths[i] - ${size} && (v | 0) === v) {`,
+        '      const ms = D.memorySlots[i];',
+        '      if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) {',
+        `        ${writeStmt}`,
+        '        ms.version++;',
+        '        const VE = D.versionEpoch;',
+        '        if (VE !== undefined) VE[0]++;',
+        '        else D.bumpVersionEpoch();',
+        '        return;',
+        '      }',
+        '    }',
+        '  }',
+        `  R[i].${kind}(o, v);`,
+        '}',
+      );
+    }
+    lines.push(...fnLines);
     lines.push('return f0;');
     const source = `"use strict";\n${lines.join('\n')}`;
     // Only compiler templates enter Function; model constants and names stay in `C`.
@@ -502,7 +605,29 @@ export function compileSynchronousBody(
               count > 0 ? new Array<unknown>(count).fill(undefined) : null,
             )
           : undefined;
-        const frame: SyncFrame = { h: handles, d: direct, ci: constIntents };
+        const fastMasks = new Uint8Array(resources.length);
+        if (direct !== undefined) {
+          for (let i = 0; i < resources.length; i++) {
+            const d = direct[i];
+            if (d === undefined || d === null) continue;
+            const specs = resources[i]!;
+            let allPins = d.deferredCount !== undefined && d.deferredCount.length > 0;
+            let allStates = d.stateSlots !== undefined;
+            for (let k = 0; k < specs.length; k++) {
+              const kind = specs[k]![0];
+              if (kind === 'pin') {
+                if (d.pins[k] === undefined || d.pinSlots[k]! < 0) allPins = false;
+              } else if (kind === 'state') {
+                if (d.stateIndices[k]! < 0 || d.stateSlots?.[k] === undefined) allStates = false;
+              }
+            }
+            let mask = 0;
+            if (allPins) mask |= 1;
+            if (allStates) mask |= 2;
+            fastMasks[i] = mask;
+          }
+        }
+        const frame: SyncFrame = { h: handles, d: direct, ci: constIntents, m: fastMasks };
         return (args?: readonly unknown[], reaction?: ReactionFrame): unknown =>
           execute(host, args ?? EMPTY_ARGS, reaction, frame);
       },
@@ -517,6 +642,7 @@ interface SyncFrame {
   readonly h: readonly (readonly ResourceHandle[])[];
   readonly d: readonly (DirectResumableResources | null)[] | undefined;
   readonly ci: readonly (unknown[] | null)[] | undefined;
+  readonly m: Uint8Array;
 }
 
 const emptyHandles: readonly ResourceHandle[] = Object.freeze([]);

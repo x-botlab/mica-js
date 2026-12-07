@@ -290,6 +290,45 @@ export class Emitter {
       ? `(reaction !== undefined ? reaction.${binding} : H.reactionValue(reaction, ${quote(binding)}))`
       : `H.reactionValue(reaction, ${quote(binding)})`;
   }
+  protected emitDirectStateReadExpr(directIndex: number, bound: string): string {
+    return `(DS !== undefined && DSI[${directIndex}] >= 0 ? DS[DSI[${directIndex}]] : ${bound}.read())`;
+  }
+  protected emitDirectPinSampleExpr(directIndex: number, bound: string): string {
+    return `(DP !== undefined && DP[${directIndex}] !== undefined && DM[DPS[${directIndex}]] === 0 ? DP[${directIndex}].sample : ${bound}.sample())`;
+  }
+  protected emitDirectStateWrite(
+    directIndex: number,
+    bound: string,
+    val: string,
+    maybeObject: boolean,
+  ): void {
+    const objectGuard = maybeObject ? `(typeof ${val} !== "object" || ${val} === null) && ` : '';
+    this.line(
+      `if (DS !== undefined && DST !== undefined) { const si = DSI[${directIndex}], st = DST[${directIndex}]; if (si >= 0 && ${objectGuard}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0)) { DS[si] = ${val}; if (SD !== undefined && SDP !== undefined) { const w = si >>> 5; if (SD[w] === 0) SDP[0]++; SD[w] |= 1 << (si & 31); } else D.markStateDirty(si >>> 5, 1 << (si & 31)); st.version++; if (VE !== undefined) VE[0]++; else D.bumpVersionEpoch(); } else ${bound}.write(${val}); } else ${bound}.write(${val});`,
+    );
+  }
+  protected emitDirectMemoryStore(
+    kind: 'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
+    directIndex: number,
+    bound: string,
+    off: string,
+    val: string,
+  ): void {
+    const size = kind === 'store8' ? 1 : kind.startsWith('store16') ? 2 : 4;
+    const writeStmt =
+      kind === 'store8'
+        ? `MB[${directIndex}][${off}] = ${val};`
+        : kind === 'store16le'
+          ? `MV[${directIndex}].setUint16(${off}, ${val}, true);`
+          : kind === 'store16be'
+            ? `MV[${directIndex}].setUint16(${off}, ${val}, false);`
+            : kind === 'store32le'
+              ? `MV[${directIndex}].setUint32(${off}, ${val}, true);`
+              : `MV[${directIndex}].setUint32(${off}, ${val}, false);`;
+    this.line(
+      `if (MB !== undefined && MB[${directIndex}] !== undefined && MC[${directIndex}] === 0 && (${off} | 0) === ${off} && ${off} >= 0 && ${off} <= ML[${directIndex}] - ${size} && (${val} | 0) === ${val}) { const ms = MS[${directIndex}]; if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) { ${writeStmt} ms.version++; if (VE !== undefined) VE[0]++; else D.bumpVersionEpoch(); } else ${bound}.${kind}(${off}, ${val}); } else ${bound}.${kind}(${off}, ${val});`,
+    );
+  }
 
   private simpleValueRegion(region: ValueRegionIR): string | undefined {
     if (this.captureMetadata) return undefined;
@@ -364,10 +403,7 @@ export class Emitter {
           if (op.resource === 'state') {
             const directIndex = this.directBindingFor?.('state', op.name);
             if (directIndex === undefined) return undefined;
-            exprs.set(
-              op.result,
-              `(DS !== undefined && DSI[${directIndex}] >= 0 ? DS[DSI[${directIndex}]] : R[${directIndex}].read())`,
-            );
+            exprs.set(op.result, this.emitDirectStateReadExpr(directIndex, `R[${directIndex}]`));
             break;
           }
           if (op.resource === 'const' || op.resource === 'property') {
@@ -385,10 +421,7 @@ export class Emitter {
           if (op.pin.kind !== 'pin') return undefined;
           const directIndex = this.directBindingFor?.('pin', op.pin.name);
           if (directIndex === undefined) return undefined;
-          exprs.set(
-            op.result,
-            `(DP !== undefined && DP[${directIndex}] !== undefined && DM[DPS[${directIndex}]] === 0 ? DP[${directIndex}].sample : R[${directIndex}].sample())`,
-          );
+          exprs.set(op.result, this.emitDirectPinSampleExpr(directIndex, `R[${directIndex}]`));
           break;
         }
         case 'reactionValue':
@@ -609,9 +642,7 @@ export class Emitter {
         if (operation.resource === 'state') {
           const directIndex = this.directBindingFor?.('state', operation.name);
           if (directIndex !== undefined) {
-            assign(
-              `(DS !== undefined && DSI[${directIndex}] >= 0 ? DS[DSI[${directIndex}]] : R[${directIndex}].read())`,
-            );
+            assign(this.emitDirectStateReadExpr(directIndex, `R[${directIndex}]`));
             break;
           }
           const bound = this.boundName(operation.name);
@@ -722,9 +753,10 @@ export class Emitter {
         const bound = this.boundName(operation.name);
         const val = value(operation.value);
         if (directIndex !== undefined && bound) {
-          this.line(
-            `if (DS !== undefined && DST !== undefined) { const si = DSI[${directIndex}], st = DST[${directIndex}]; if (si >= 0 && (typeof ${val} !== "object" || ${val} === null) && st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0)) { DS[si] = ${val}; if (SD !== undefined && SDP !== undefined) { const w = si >>> 5; if (SD[w] === 0) SDP[0]++; SD[w] |= 1 << (si & 31); } else D.markStateDirty(si >>> 5, 1 << (si & 31)); st.version++; if (VE !== undefined) VE[0]++; else D.bumpVersionEpoch(); } else ${bound}.write(${val}); } else ${bound}.write(${val});`,
-          );
+          const valueType = this.types.get(operation.value);
+          const maybeObject =
+            valueType === undefined || (valueType.kind !== 'number' && valueType.kind !== 'bool');
+          this.emitDirectStateWrite(directIndex, bound, val, maybeObject);
           break;
         }
         if (bound) this.line(`${bound}.write(${val});`);
@@ -784,21 +816,7 @@ export class Emitter {
             : undefined;
         const bound = this.boundRef('memory', operation.memory);
         if (directIndex !== undefined && bound) {
-          const size =
-            operation.kind === 'store8' ? 1 : operation.kind.startsWith('store16') ? 2 : 4;
-          const writeStmt =
-            operation.kind === 'store8'
-              ? `MB[${directIndex}][${off}] = ${val};`
-              : operation.kind === 'store16le'
-                ? `MV[${directIndex}].setUint16(${off}, ${val}, true);`
-                : operation.kind === 'store16be'
-                  ? `MV[${directIndex}].setUint16(${off}, ${val}, false);`
-                  : operation.kind === 'store32le'
-                    ? `MV[${directIndex}].setUint32(${off}, ${val}, true);`
-                    : `MV[${directIndex}].setUint32(${off}, ${val}, false);`;
-          this.line(
-            `if (MB !== undefined && MB[${directIndex}] !== undefined && MC[${directIndex}] === 0 && (${off} | 0) === ${off} && ${off} >= 0 && ${off} <= ML[${directIndex}] - ${size} && (${val} | 0) === ${val}) { const ms = MS[${directIndex}]; if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) { ${writeStmt} ms.version++; if (VE !== undefined) VE[0]++; else D.bumpVersionEpoch(); } else ${bound}.${operation.kind}(${off}, ${val}); } else ${bound}.${operation.kind}(${off}, ${val});`,
-          );
+          this.emitDirectMemoryStore(operation.kind, directIndex, bound, off, val);
           break;
         }
         if (bound) this.line(`${bound}.${operation.kind}(${off}, ${val});`);
@@ -823,9 +841,7 @@ export class Emitter {
             ? this.directBindingFor?.('pin', operation.pin.name)
             : undefined;
         if (directIndex !== undefined) {
-          assign(
-            `(DP !== undefined && DP[${directIndex}] !== undefined && DM[DPS[${directIndex}]] === 0 ? DP[${directIndex}].sample : R[${directIndex}].sample())`,
-          );
+          assign(this.emitDirectPinSampleExpr(directIndex, `R[${directIndex}]`));
           break;
         }
         const bound = this.boundRef('pin', operation.pin);
