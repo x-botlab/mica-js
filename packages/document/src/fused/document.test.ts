@@ -320,6 +320,65 @@ describe('parseFusedDocument', () => {
     expect(pointersOf(error)).toEqual(['/instances/0/properties/icon/mode']);
   });
 
+  it('accepts a deviceData reference with a directory-relative POSIX path', () => {
+    const value = parseFusedDocument(
+      documentValue({
+        instances: [
+          instance({
+            properties: { rom: { mode: 'deviceData', path: 'U1/demo.rom' } },
+          }),
+        ],
+      }),
+    );
+
+    expect(value.instances[0]?.properties?.rom).toEqual({
+      mode: 'deviceData',
+      path: 'U1/demo.rom',
+    });
+  });
+
+  it('rejects the removed device-data mode', () => {
+    const error = parseError(
+      documentValue({
+        instances: [instance({ properties: { rom: { mode: 'device-data', path: 'demo.rom' } } })],
+      }),
+    );
+
+    expect(codesOf(error)).toEqual(['schema/invalid-value']);
+    expect(pointersOf(error)).toEqual(['/instances/0/properties/rom/mode']);
+  });
+
+  it.each(['', '/demo.rom', 'U1//demo.rom', '../demo.rom', 'U1\\demo.rom', 'U1/'])(
+    'rejects the deviceData path %j',
+    (path) => {
+      const error = parseError(
+        documentValue({
+          instances: [instance({ properties: { rom: { mode: 'deviceData', path } } })],
+        }),
+      );
+
+      expect(codesOf(error)).toEqual(['schema/invalid-value']);
+      expect(pointersOf(error)).toEqual(['/instances/0/properties/rom/path']);
+    },
+  );
+
+  it('rejects a deviceData reference that carries an extra field', () => {
+    const error = parseError(
+      documentValue({
+        instances: [
+          instance({
+            properties: {
+              rom: { mode: 'deviceData', path: 'demo.rom', assetId: 'asset' },
+            },
+          }),
+        ],
+      }),
+    );
+
+    expect(codesOf(error)).toEqual(['schema/unknown-field']);
+    expect(pointersOf(error)).toEqual(['/instances/0/properties/rom/assetId']);
+  });
+
   it('rejects a package resource that escapes the package root', () => {
     const error = parseError(
       documentValue({

@@ -40,7 +40,15 @@ describe('parseUnifiedManifest', () => {
       'profile',
       'program',
       'scripts',
+      'storage',
     ]);
+    expect(value.properties?.['storage']).toMatchObject({
+      type: 'disk',
+      access: 'read-write',
+      nullable: true,
+      default: null,
+      maxBytes: 65536,
+    });
     const firmware = value.properties?.['program'];
     expect(firmware?.type).toBe('program');
     expect(firmware?.addressSpaces).toEqual({

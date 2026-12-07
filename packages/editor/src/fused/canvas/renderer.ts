@@ -10,6 +10,7 @@ import {
   type IViewport,
 } from './geometry';
 import type { WorkbenchThemeColors } from '../theme';
+import { FUSED_PLACEMENT_PREVIEW_ID } from '../runtime/protocol';
 import {
   labelAnchorNode,
   moveLabel,
@@ -180,7 +181,7 @@ export function drawCanvas(
       : [
           ...document.instances,
           {
-            id: '__preview__',
+            id: FUSED_PLACEMENT_PREVIEW_ID,
             device: state.ghost.device,
             placement: { ...state.ghost.position, rotation: state.ghost.rotation },
           },
@@ -195,7 +196,7 @@ export function drawCanvas(
     const overlay = state.overlays.get(instance.id);
     if (!body && overlay === undefined) continue;
     context.save();
-    if (instance.id === '__preview__') context.globalAlpha = 0.5;
+    if (instance.id === FUSED_PLACEMENT_PREVIEW_ID) context.globalAlpha = 0.5;
     context.translate(instance.placement.x, instance.placement.y);
     context.rotate((instance.placement.rotation * Math.PI) / 180);
     if (geometry.sizing === 'flexible') {

@@ -1,15 +1,24 @@
 import { captureTracePolicy } from './runtime/trace-policy';
 import { Emitter, type Event, type Disposable } from '@mica-js/core/lifecycle';
 import { BuildError, validateDeviceIR, type DeviceIR } from '@mica-js/device-model';
-import { RESUMABLE_RECEIVE, RESUMABLE_TICKS, type ResumableProgram } from '@mica-js/compiler';
+import {
+  RESUMABLE_RECEIVE,
+  RESUMABLE_TICKS,
+  type ResumableProgram,
+  type SynchronousRunner,
+} from '@mica-js/compiler';
 import {
   createElectricalNetwork,
+  ELECTRICAL_DEFERRAL,
   ElectricalError,
+  type ElectricalDeferral,
   type ElectricalPin,
   type ElectricalNetwork,
+  type PinSample,
+  type ResistorBranch,
 } from './electrical';
 import { ActivationQueue, EventQueue, Fifo } from './queue';
-import { compileObservation } from './observations';
+import { compileObservation, detectEdgeGuard } from './observations';
 import { Instance } from './runtime/instance';
 import { registerPublishGate } from './runtime/publish-gate';
 import {
@@ -23,12 +32,24 @@ import {
 } from './runtime/batch';
 import {
   cancelPollingReservation,
+  invalidateJitForFusion,
   prepareJitStartup,
   readDirectCheckpointStats,
   runJit,
   syncJitCall,
   type BoundarySource,
 } from './runtime/jit';
+import {
+  analyzeBoardFusion,
+  buildFusionReport,
+  buildSyncPropagationPlan,
+  FUSION_PROBE,
+  resolveSwitchedNetSamplesFast,
+  type BoardFusionPlan,
+  type FusedSyncTarget,
+  type ReactionEdgeGuard,
+  type SwitchedNet,
+} from './runtime/board-fusion';
 import { body, computation, frame, MAX_TIME, synchronousBody, time } from './runtime/execution';
 import {
   acceptSync,
@@ -37,15 +58,17 @@ import {
   modelLocation,
   standalone,
 } from './runtime/errors';
-import type {
-  Entry,
-  Jit,
-  Observation,
-  ObservationChain,
-  Process,
-  Reaction,
-  Receiver,
-  ResourceSlot,
+import {
+  addSlotSubscriber,
+  deleteSlotSubscriber,
+  type Entry,
+  type Jit,
+  type Observation,
+  type ObservationChain,
+  type Process,
+  type Reaction,
+  type Receiver,
+  type ResourceSlot,
 } from './runtime/state';
 import { dataObject, finite, identity, integer, same, snapshot } from './values';
 import {
@@ -67,6 +90,13 @@ import {
 const OBSERVATION_PROBE = Symbol.for('mica-js.simulator/observations');
 const PROCESS_PROBE = Symbol.for('mica-js.simulator/processes');
 const CHECKPOINT_PROBE = Symbol.for('mica-js.simulator/checkpoints');
+
+function matchesEdgeGuard(guard: ReactionEdgeGuard, previous: unknown, current: unknown): boolean {
+  if (guard.hasRequirePrevious && !same(previous, guard.requirePrevious)) return false;
+  if (guard.hasRequireCurrent && !same(current, guard.requireCurrent)) return false;
+  if (guard.hasForbidCurrent && same(current, guard.forbidCurrent)) return false;
+  return true;
+}
 /**
  * Internal diagnostics opt-in. It stays a `globalThis` symbol so the runtime remains
  * browser-compatible and the public SDK surface does not grow:
@@ -186,6 +216,15 @@ class BoardRuntime implements Board {
   private dirtyElectricalStamps = new Int32Array(0);
   private dirtyElectricalLength = 0;
   private dirtyElectricalEpoch = 1;
+  private deferredElectricalSlots = new Int32Array(0);
+  private deferredElectricalMask = new Uint8Array(0);
+  deferredSampleMask = new Uint8Array(0);
+  private deferredElectricalLength = 0;
+  private deferredDeadPins: ElectricalPin[] = [];
+  private deferredDeadSlots: number[] = [];
+  private deferredDeadValues: (readonly ResistorBranch[])[] = [];
+  private deferredDeadLength = 0;
+  private electricalDeferral!: ElectricalDeferral;
   private readonly observations = new ActivationQueue<Observation>();
   private readonly reactionBatch: Reaction[] = [];
   private readonly changeObservations: Receiver[] = [];
@@ -198,6 +237,23 @@ class BoardRuntime implements Board {
   private readonly sampleSlotsBySlot: ResourceSlot[] = [];
   /** Electrical endpoint → its board slot, used to record dirty pins by slot. */
   private readonly electricalSlots = new Map<ElectricalPin, number>();
+  deadElectricalSlots: Uint8Array = new Uint8Array(0);
+  constantPinSamples: readonly (ElectricalPin['sample'] | undefined)[] = [];
+  switchedNetBySlot: (SwitchedNet | undefined)[] = [];
+  fusionSlotNet: Int32Array = new Int32Array(0);
+  private pendingSwitchedNets: SwitchedNet[] = [];
+  private pendingSwitchedLength = 0;
+  private pendingSwitchedDemoteIndices: number[] = [];
+  private pendingSwitchedDemoteCoupled: number[] = [];
+  private pendingFusedNets: SwitchedNet[] = [];
+  private pendingFusedLength = 0;
+  private fusedWaveNets: SwitchedNet[] = [];
+  private fusedWaveSamples: (readonly PinSample[])[] = [];
+  private fusedTargets: FusedSyncTarget[] = [];
+  private fusedReactions: Reaction[] = [];
+  private inFusedSettle = false;
+  private fusionPlan!: BoardFusionPlan;
+  private pinIdsBySlot: readonly string[] = [];
   private readonly byId = new Map<string, Instance>();
   private dispatchDepth = 0;
   private initialized = false;
@@ -207,7 +263,7 @@ class BoardRuntime implements Board {
   /** Owner-less listeners of the shared set: the host's direct subscriptions on `topics`. */
   private hostListeners = 0;
   private readonly models = new Fifo<Process>();
-  readonly events = new EventQueue<() => void>();
+  readonly events = new EventQueue<(() => void) | Process>();
   private readonly readyJits = new Fifo<Jit>();
   /**
    * Bumped on every resource-version mutation board wide. The value is bare arithmetic: a
@@ -242,6 +298,8 @@ class BoardRuntime implements Board {
   readonly execution: 'throughput' | 'precise';
   /** Effective process/JIT batch admission; false in precise mode even if requested. */
   readonly batchExecution: boolean;
+  /** Effective board fusion admission; true in throughput mode unless opted out or blocked by hooks. */
+  readonly boardFusion: boolean;
   /** CPU execution quantum in integer picoseconds, also used as a JIT batch ceiling. */
   readonly directTracePolicy: ReturnType<typeof captureTracePolicy>;
   readonly cpuQuantum: number;
@@ -279,6 +337,7 @@ class BoardRuntime implements Board {
         'execution',
         'cpuQuantum',
         'batchExecution',
+        'boardFusion',
         'directTracePolicy',
       ]);
       this.checkpointDiagnostics = checkpointDiagnosticsEnabled();
@@ -293,6 +352,13 @@ class BoardRuntime implements Board {
       if (typeof requestedBatchExecution !== 'boolean')
         throw new TypeError('batchExecution must be a boolean');
       this.batchExecution = requestedBatchExecution && execution === 'throughput';
+      const requestedBoardFusion = Object.hasOwn(options, 'boardFusion')
+        ? options.boardFusion
+        : true;
+      if (typeof requestedBoardFusion !== 'boolean')
+        throw new TypeError('boardFusion must be a boolean');
+      let fusionEnabled = requestedBoardFusion && execution === 'throughput';
+      this.boardFusion = fusionEnabled;
       this.batchPublications = this.checkpointDiagnostics ? new Map() : undefined;
       this.batchStats = this.checkpointDiagnostics
         ? { process: batchStats(), jit: batchStats() }
@@ -393,6 +459,20 @@ class BoardRuntime implements Board {
       // One dirty list and one stamp per board pin: publication never allocates.
       this.dirtyElectricalSlots = new Int32Array(pins.length);
       this.dirtyElectricalStamps = new Int32Array(pins.length);
+      this.deferredElectricalSlots = new Int32Array(pins.length);
+      this.deferredElectricalMask = new Uint8Array(pins.length);
+      this.deferredSampleMask = new Uint8Array(pins.length);
+      this.electricalDeferral = (this.network as unknown as Record<symbol, ElectricalDeferral>)[
+        ELECTRICAL_DEFERRAL
+      ]!;
+      this.electricalDeferral.configure(
+        this.publishSlot,
+        this.canDeferAffected,
+        this.deferElectricalSlot,
+        this.flushDeferredElectrical,
+      );
+      this.deadElectricalSlots = new Uint8Array(pins.length);
+      this.pinIdsBySlot = pins.map((pin) => pin.id);
       this.phase = 'initialize';
       for (const instance of this.instances) {
         this.current = instance;
@@ -413,6 +493,18 @@ class BoardRuntime implements Board {
         instance.adapter = adapter as unknown as DeviceAdapter;
         if (this.isFaulted) throw this.primary!;
       }
+      fusionEnabled &&= this.jits.every((jit) => jit.options.beforeInstruction === undefined);
+      (this as { boardFusion: boolean }).boardFusion = fusionEnabled;
+      this.fusionPlan = analyzeBoardFusion(
+        this.instances,
+        description.nets,
+        (pin) => this.electricalSlot(pin),
+        fusionEnabled,
+      );
+      this.deadElectricalSlots = this.fusionPlan.deadSlots;
+      this.constantPinSamples = this.fusionPlan.constantSamples;
+      this.switchedNetBySlot = this.fusionPlan.switchedNetBySlot;
+      this.fusionSlotNet = this.fusionPlan.slotNet;
       if (this.execution === 'throughput' && this.jits.length === 1)
         prepareJitStartup(this, this.jits[0]!);
       this.current = undefined;
@@ -427,6 +519,10 @@ class BoardRuntime implements Board {
       });
       Object.defineProperty(this, CHECKPOINT_PROBE, {
         value: () => this.checkpointReport(),
+        enumerable: false,
+      });
+      Object.defineProperty(this, FUSION_PROBE, {
+        value: () => buildFusionReport(this.fusionPlan, this.pinIdsBySlot),
         enumerable: false,
       });
     } catch (cause) {
@@ -772,7 +868,7 @@ class BoardRuntime implements Board {
       this.time < this.executionEnd &&
       horizon >= this.time &&
       horizon < this.executionEnd &&
-      this.events.time > horizon
+      this.events.nextTime > horizon
     );
   }
   recordBatch(kind: BatchKind, stage: BatchStage): void {
@@ -819,21 +915,34 @@ class BoardRuntime implements Board {
         !waiter.instance.dependenciesCurrent(waiter.dependencies)
       )
         return this.declineBatch(kind, 'waiter');
-    if (this.pendingElectricalSlot !== -1 || this.observations.size !== 0)
+    if (
+      this.pendingElectricalSlot !== -1 ||
+      this.pendingSwitchedLength !== 0 ||
+      this.pendingFusedLength !== 0 ||
+      this.deferredDeadLength !== 0 ||
+      this.observations.size !== 0
+    )
       return this.declineBatch(kind, 'publication');
-    const nextEventAt = this.events.time;
+    const nextEventAt = this.events.nextTime;
     if (!(nextEventAt > this.time)) return this.declineBatch(kind, 'window');
     const prepared = batch.prepare(this.time, this.executionEnd, nextEventAt, schedulerYieldAt);
     if (typeof prepared === 'string') return this.declineBatch(kind, prepared);
     this.recordBatch(kind, 'admitted');
     return prepared;
   }
+  public bumpVersionEpoch(): void {
+    this.versionEpoch++;
+  }
   invalidate(slot: ResourceSlot): void {
     slot.version++;
     this.versionEpoch++;
     this.flagWaiters(slot);
-    if (slot.subscribers.size === 0) return;
-    for (const observation of slot.subscribers) this.observations.add(observation.order!);
+    const subs = slot.subscribers;
+    const count = subs.size;
+    if (count === 0) return;
+    const sole = count === 1 ? slot.soleSubscriber : undefined;
+    if (sole !== undefined) this.observations.add(sole.order!);
+    else for (const observation of subs) this.observations.add(observation.order!);
   }
   /** Records a resource version bumped outside :func:`invalidate` (direct JIT writes). */
   noteResourceVersion(slot: ResourceSlot): void {
@@ -902,7 +1011,28 @@ class BoardRuntime implements Board {
   electricalSlot(pin: ElectricalPin): number {
     return this.electricalSlots.get(pin)!;
   }
-  markElectricalDirty(slot: number): void {
+  readonly markPin = (slot: number): void => {
+    if (this.deadElectricalSlots[slot] !== 0) return;
+    const switched = this.switchedNetBySlot[slot];
+    if (switched !== undefined) {
+      if (this.inFusedSettle) {
+        if (switched.directSync !== undefined && this.stageFusedSwitched(switched)) return;
+        if (
+          !switched.cyclic &&
+          switched.active &&
+          !switched.pending &&
+          !this.hasSwitchedObservers(switched) &&
+          this.settleSwitchedNetInPlace(switched)
+        ) {
+          return;
+        }
+      }
+      if (!switched.pending) {
+        switched.pending = true;
+        this.pendingSwitchedNets[this.pendingSwitchedLength++] = switched;
+      }
+      return;
+    }
     const pending = this.pendingElectricalSlot;
     if (pending === slot) return;
     const stamps = this.dirtyElectricalStamps;
@@ -925,24 +1055,595 @@ class BoardRuntime implements Board {
       return;
     }
     this.dirtyElectricalSlots[this.dirtyElectricalLength++] = slot;
+  };
+  markElectricalDirty(slot: number): void {
+    this.markPin(slot);
+  }
+  /** Dynamically promote a statically dead net to live when read or coupled at runtime. */
+  promoteDeadPin(slot: number): void {
+    if (this.deadElectricalSlots[slot] === 0) return;
+    const netIdx = this.fusionPlan.slotNet[slot]!;
+    const slots = this.fusionPlan.netSlots[netIdx]!;
+    for (let i = 0; i < slots.length; i++) {
+      this.deadElectricalSlots[slots[i]!] = 0;
+    }
+    if (this.fusionPlan.netKinds[netIdx] === 'dead') {
+      this.fusionPlan.netKinds[netIdx] = 'residual';
+      this.fusionPlan.counts.dead--;
+      this.fusionPlan.counts.residual++;
+    }
+    this.fusionPlan.promotions++;
+    this.flushDeferredElectrical();
+    if (slots.length === 1) {
+      this.network.solveSlotInto(slots[0]!, this.publishSlot);
+    } else {
+      this.network.solveSlotBatchInto(slots, slots.length, this.publishSlot);
+    }
+    for (let i = 0; i < slots.length; i++) this.markPin(slots[i]!);
+    for (const jit of this.jits) invalidateJitForFusion(jit);
+    this.invalidateDirectSyncDependents(netIdx);
+  }
+  private invalidateDirectSyncDependents(netIdx: number): void {
+    const slots = this.fusionPlan.netSlots[netIdx];
+    const nets = this.fusionPlan.switchedNetsByNet;
+    for (let i = 0; i < nets.length; i++) {
+      const other = nets[i];
+      const sync = other?.directSync;
+      if (sync === undefined) continue;
+      if (sync.writesSwitchedNets.includes(netIdx)) {
+        other!.directSync = undefined;
+        continue;
+      }
+      if (slots !== undefined) {
+        let matched = false;
+        for (const target of sync.targets) {
+          if (target.kind !== 'chain') continue;
+          for (const slot of slots) {
+            const sampleSlot = this.sampleSlotsBySlot[slot];
+            if (sampleSlot !== undefined && target.chain.dependencies.has(sampleSlot)) {
+              matched = true;
+              break;
+            }
+          }
+          if (matched) break;
+        }
+        if (matched) other!.directSync = undefined;
+      }
+    }
+  }
+  private demoteOrPromoteNet(netIdx: number, syncImmediate: boolean): void {
+    const kind = this.fusionPlan.netKinds[netIdx];
+    if (kind === 'dead') {
+      const targetSlot = this.fusionPlan.netSlots[netIdx]?.[0];
+      if (targetSlot !== undefined) this.promoteDeadPin(targetSlot);
+    } else if (kind === 'single-node-switched') {
+      this.demoteSwitchedNet(netIdx, undefined, syncImmediate);
+    }
+  }
+  /** Demote a `single-node-switched` net back to residual `ElectricalNetwork` solving. */
+  demoteSwitchedNet(netIdx: number, coupledNetIdx?: number, syncImmediate = false): void {
+    const net = this.fusionPlan.switchedNetsByNet[netIdx];
+    if (net !== undefined && net.active) {
+      net.active = false;
+      net.pending = false;
+      net.fusedPending = false;
+      net.directSync = undefined;
+      for (let i = 0; i < net.slots.length; i++) {
+        this.switchedNetBySlot[net.slots[i]!] = undefined;
+      }
+      this.fusionPlan.netKinds[netIdx] = 'residual';
+      this.fusionPlan.counts.singleNodeSwitched--;
+      this.fusionPlan.counts.residual++;
+      this.fusionPlan.demotions++;
+      this.flushDeferredElectrical();
+      if (syncImmediate) {
+        if (net.slots.length === 1) {
+          this.network.solveSlotInto(net.slots[0]!, this.publishSlot);
+        } else {
+          this.network.solveSlotBatchInto(net.slots, net.slots.length, this.publishSlot);
+        }
+      } else {
+        for (let i = 0; i < net.slots.length; i++) this.markPin(net.slots[i]!);
+      }
+      for (const jit of this.jits) invalidateJitForFusion(jit);
+      this.invalidateDirectSyncDependents(netIdx);
+    }
+    if (coupledNetIdx !== undefined && coupledNetIdx >= 0 && coupledNetIdx !== netIdx) {
+      this.demoteOrPromoteNet(coupledNetIdx, syncImmediate);
+    }
+    if (net !== undefined) {
+      for (const pin of net.pins) {
+        for (const branch of pin.intent) {
+          const toSlot = this.electricalSlots.get(branch.to);
+          if (toSlot === undefined) continue;
+          const dstNet = this.fusionPlan.slotNet[toSlot]!;
+          if (dstNet !== netIdx && this.fusionPlan.netVoltages[dstNet] === undefined) {
+            this.demoteOrPromoteNet(dstNet, syncImmediate);
+          }
+        }
+      }
+    }
+  }
+  private hasSwitchedObservers(net: SwitchedNet): boolean {
+    const slots = net.slots;
+    for (let i = 0; i < slots.length; i++) {
+      const resource = this.sampleSlotsBySlot[slots[i]!]!;
+      if (
+        resource.subscribers.size !== 0 ||
+        (resource.waiters !== undefined && resource.waiters.size !== 0)
+      )
+        return true;
+    }
+    return false;
+  }
+  private commitSwitchedSamples(
+    net: SwitchedNet,
+    samples: readonly PinSample[],
+    notifyObservers: boolean,
+  ): boolean {
+    const pins = net.pins;
+    const slots = net.slots;
+    let changed = false;
+    for (let i = 0; i < pins.length; i++) {
+      const pin = pins[i]!;
+      const next = samples[i]!;
+      const prev = pin.sample;
+      if (
+        prev === next ||
+        (prev.voltage === next.voltage && prev.level === next.level && prev.status === next.status)
+      )
+        continue;
+      pin.sample = next;
+      changed = true;
+      if (notifyObservers) {
+        this.publishSlot(slots[i]!);
+      } else {
+        const resource = this.sampleSlotsBySlot[slots[i]!]!;
+        resource.version++;
+        this.versionEpoch++;
+      }
+    }
+    return changed;
+  }
+  /** Settle an unsubscribed `single-node-switched` net in place without boundary scheduling. */
+  settleSwitchedNetInPlace(net: SwitchedNet): boolean {
+    if (
+      !net.active ||
+      net.pending ||
+      net.directSync !== undefined ||
+      this.hasSwitchedObservers(net)
+    ) {
+      return false;
+    }
+    const resolved = resolveSwitchedNetSamplesFast(
+      net,
+      this.electricalSlots,
+      this.fusionPlan.slotNet,
+      this.fusionPlan.constantVoltages,
+    );
+    if (resolved.kind === 'demote') {
+      this.demoteSwitchedNet(net.netIdx, resolved.coupledNetIdx, false);
+      return false;
+    }
+    this.fusionPlan.switchedSolves++;
+    this.commitSwitchedSamples(net, resolved.samples, false);
+    return true;
+  }
+  /** Enqueue a `directSync` switched net for zero-boundary DAG settlement at the next pause/boundary. */
+  stageFusedSwitched(net: SwitchedNet): boolean {
+    if (!net.active || net.pending || net.cyclic || net.directSync === undefined) return false;
+    const slots = net.slots;
+    for (let i = 0; i < slots.length; i++) {
+      const waiters = this.sampleSlotsBySlot[slots[i]!]!.waiters;
+      if (waiters !== undefined && waiters.size !== 0) return false;
+    }
+    if (!net.fusedPending) {
+      net.fusedPending = true;
+      this.pendingFusedNets[this.pendingFusedLength++] = net;
+    }
+    return true;
+  }
+  private flushPendingFusedToSwitched(): void {
+    const count = this.pendingFusedLength;
+    this.pendingFusedLength = 0;
+    for (let i = 0; i < count; i++) {
+      const net = this.pendingFusedNets[i]!;
+      this.pendingFusedNets[i] = undefined!;
+      net.fusedPending = false;
+      if (net.active && !net.pending) {
+        net.pending = true;
+        this.pendingSwitchedNets[this.pendingSwitchedLength++] = net;
+      }
+    }
+  }
+  private requeueFusedWaveToSwitched(nets: SwitchedNet[], start: number, end: number): void {
+    for (let i = start; i < end; i++) {
+      const net = nets[i]!;
+      nets[i] = undefined!;
+      if (net.active && !net.pending) {
+        net.pending = true;
+        this.pendingSwitchedNets[this.pendingSwitchedLength++] = net;
+      }
+    }
+    this.flushPendingFusedToSwitched();
+  }
+  /**
+   * Synchronously propagate pending `directSync` switched nets across acyclic cross-device
+   * waves without returning to `boundary()`. Returns `false` whenever any target or wave must
+   * hand back to the generic publication/scheduler path.
+   */
+  settleFusedSwitched(time: number, callerInstance?: Instance): boolean {
+    if (this.pendingFusedLength === 0) return true;
+    if (callerInstance !== undefined) {
+      for (let i = 0; i < this.pendingFusedLength; i++) {
+        const sync = this.pendingFusedNets[i]!.directSync;
+        if (sync === undefined || sync.touchedInstances.has(callerInstance)) return false;
+      }
+    }
+    this.time = time;
+    const prevCurrent = this.current;
+    let clearCurrentOnExit = true;
+    this.inFusedSettle = true;
+    try {
+      const maxWaves = this.fusionPlan.netIds.length + 2;
+      let wave = 0;
+      while (this.pendingFusedLength !== 0) {
+        if (++wave > maxWaves) {
+          this.flushPendingFusedToSwitched();
+          return false;
+        }
+        const waveLen = this.pendingFusedLength;
+        this.pendingFusedLength = 0;
+        const waveNets = this.fusedWaveNets;
+        const waveSamples = this.fusedWaveSamples;
+        for (let i = 0; i < waveLen; i++) {
+          const net = this.pendingFusedNets[i]!;
+          this.pendingFusedNets[i] = undefined!;
+          net.fusedPending = false;
+          waveNets[i] = net;
+        }
+        // Validate eligibility, waiters, and resolve samples for the full wave before mutating pins.
+        for (let i = 0; i < waveLen; i++) {
+          const net = waveNets[i]!;
+          const sync = net.directSync;
+          if (
+            !net.active ||
+            net.cyclic ||
+            sync === undefined ||
+            (callerInstance !== undefined && sync.touchedInstances.has(callerInstance))
+          ) {
+            this.requeueFusedWaveToSwitched(waveNets, i, waveLen);
+            return false;
+          }
+          for (let s = 0; s < net.slots.length; s++) {
+            const waiters = this.sampleSlotsBySlot[net.slots[s]!]!.waiters;
+            if (waiters !== undefined && waiters.size !== 0) {
+              this.requeueFusedWaveToSwitched(waveNets, i, waveLen);
+              return false;
+            }
+          }
+          const resolved = resolveSwitchedNetSamplesFast(
+            net,
+            this.electricalSlots,
+            this.fusionPlan.slotNet,
+            this.fusionPlan.constantVoltages,
+          );
+          if (resolved.kind === 'demote') {
+            this.requeueFusedWaveToSwitched(waveNets, i + 1, waveLen);
+            for (let k = 0; k < i; k++) waveNets[k] = undefined!;
+            this.demoteSwitchedNet(net.netIdx, resolved.coupledNetIdx, false);
+            return false;
+          }
+          waveSamples[i] = resolved.samples;
+        }
+        // Step A: commit wave pin samples atomically and gather affected synchronous targets.
+        const targets = this.fusedTargets;
+        targets.length = 0;
+        for (let i = 0; i < waveLen; i++) {
+          const net = waveNets[i]!;
+          const samples = waveSamples[i]!;
+          waveNets[i] = undefined!;
+          waveSamples[i] = undefined!;
+          this.fusionPlan.switchedSolves++;
+          if (!this.commitSwitchedSamples(net, samples, false)) continue;
+          const netTargets = net.directSync!.targets;
+          for (let j = 0; j < netTargets.length; j++) {
+            const target = netTargets[j]!;
+            if (waveLen === 1 || !targets.includes(target)) targets.push(target);
+          }
+        }
+        if (targets.length === 0) continue;
+        if (targets.length > 1) targets.sort((a, b) => a.order - b.order);
+
+        // Step B: evaluate observations, skip proven edge guards, and prepare reaction frames.
+        const batch = this.fusedReactions;
+        batch.length = 0;
+        let hasCaptures = false;
+        for (let t = 0; t < targets.length; t++) {
+          const target = targets[t]!;
+          if (target.kind === 'reaction') {
+            const sample = target.pin.sample;
+            const current =
+              target.field === undefined || target.field === 'sample'
+                ? sample
+                : target.field === 'level'
+                  ? sample.level
+                  : target.field === 'voltage'
+                    ? sample.voltage
+                    : sample.status;
+            const reaction = target.reaction;
+            const previous = reaction.previous;
+            if (same(previous, current)) continue;
+            reaction.previous = current;
+            this.fusionPlan.fusedSyncDispatches++;
+            if (
+              target.edgeGuard !== undefined &&
+              !matchesEdgeGuard(target.edgeGuard, previous, current)
+            ) {
+              this.fusionPlan.fusedEdgeSkips++;
+              continue;
+            }
+            const frame = reaction.frame as MutableReactionFrame | undefined;
+            if (frame === undefined) reaction.frame = { previous, current, captures: [] };
+            else {
+              frame.previous = previous;
+              frame.current = current;
+              frame.captures.length = 0;
+            }
+            batch.push(reaction);
+            if (reaction.declaration.captures.length !== 0) hasCaptures = true;
+          } else {
+            const chain = target.chain;
+            const value = this.evaluateChain(chain);
+            const current = chain.plan.needsSnapshot ? snapshot(value) : value;
+            if (chain.plan.equals(chain.previous, current)) continue;
+            const previous = chain.previous;
+            chain.previous = current;
+            const members = target.reactions;
+            for (let m = 0; m < members.length; m++) {
+              const entry = members[m]!;
+              const reaction = entry.reaction;
+              reaction.previous = current;
+              this.fusionPlan.fusedSyncDispatches++;
+              if (
+                entry.edgeGuard !== undefined &&
+                !matchesEdgeGuard(entry.edgeGuard, previous, current)
+              ) {
+                this.fusionPlan.fusedEdgeSkips++;
+                continue;
+              }
+              const frame = reaction.frame as MutableReactionFrame | undefined;
+              if (frame === undefined) reaction.frame = { previous, current, captures: [] };
+              else {
+                frame.previous = previous;
+                frame.current = current;
+                frame.captures.length = 0;
+              }
+              batch.push(reaction);
+              if (reaction.declaration.captures.length !== 0) hasCaptures = true;
+            }
+          }
+        }
+        if (batch.length === 0) continue;
+
+        // Step C: capture barrier + execute reaction bodies in order.
+        const stats = this.boundaryStats;
+        if (stats !== undefined) stats.reactions += batch.length;
+        try {
+          if (hasCaptures) {
+            for (let i = 0; i < batch.length; i++) {
+              const reaction = batch[i]!;
+              const declCaptures = reaction.declaration.captures;
+              if (declCaptures.length) {
+                if (stats !== undefined) stats.captures += declCaptures.length;
+                const frame = reaction.frame as MutableReactionFrame;
+                const out = frame.captures;
+                out.length = declCaptures.length;
+                for (let c = 0; c < declCaptures.length; c++) {
+                  out[c] = snapshot(computation(declCaptures[c]!.value, reaction.instance.host));
+                }
+              }
+            }
+          }
+          for (let i = 0; i < batch.length; i++) {
+            const reaction = batch[i]!;
+            this.current = reaction.instance;
+            reaction.synchronous!(undefined, reaction.frame);
+          }
+        } catch (cause) {
+          // Preserve `this.current = reaction.instance` so `advance` / `runUntil` attributes the error to the faulting device.
+          clearCurrentOnExit = false;
+          throw cause;
+        } finally {
+          this.clearReactionFrames(batch);
+          batch.length = 0;
+        }
+      }
+      return (
+        this.pendingElectricalSlot === -1 &&
+        this.pendingSwitchedLength === 0 &&
+        this.deferredDeadLength === 0 &&
+        this.observations.size === 0 &&
+        this.models.length === 0 &&
+        !this.isFaulted
+      );
+    } finally {
+      this.inFusedSettle = false;
+      if (clearCurrentOnExit) this.current = prevCurrent;
+    }
+  }
+  private publishSwitchedNets(): void {
+    const count = this.pendingSwitchedLength;
+    if (count === 0) return;
+    this.pendingSwitchedLength = 0;
+    const nets = this.pendingSwitchedNets;
+    if (count === 1) {
+      const net = nets[0]!;
+      net.pending = false;
+      if (!net.active) return;
+      const resolved = resolveSwitchedNetSamplesFast(
+        net,
+        this.electricalSlots,
+        this.fusionPlan.slotNet,
+        this.fusionPlan.constantVoltages,
+      );
+      if (resolved.kind === 'demote') {
+        this.demoteSwitchedNet(net.netIdx, resolved.coupledNetIdx, false);
+        return;
+      }
+      this.fusionPlan.switchedSolves++;
+      this.commitSwitchedSamples(net, resolved.samples, true);
+      return;
+    }
+    for (let i = 0; i < count; i++) nets[i]!.pending = false;
+    const samplesBatch = this.fusedWaveSamples;
+    const demoteIndices = this.pendingSwitchedDemoteIndices;
+    const demoteCoupled = this.pendingSwitchedDemoteCoupled;
+    demoteIndices.length = 0;
+    demoteCoupled.length = 0;
+    for (let i = 0; i < count; i++) {
+      const net = nets[i]!;
+      if (!net.active) {
+        samplesBatch[i] = undefined!;
+        continue;
+      }
+      const resolved = resolveSwitchedNetSamplesFast(
+        net,
+        this.electricalSlots,
+        this.fusionPlan.slotNet,
+        this.fusionPlan.constantVoltages,
+      );
+      if (resolved.kind === 'demote') {
+        samplesBatch[i] = undefined!;
+        demoteIndices.push(net.netIdx);
+        demoteCoupled.push(resolved.coupledNetIdx);
+      } else {
+        samplesBatch[i] = resolved.samples;
+      }
+    }
+    for (let i = 0; i < demoteIndices.length; i++) {
+      this.demoteSwitchedNet(demoteIndices[i]!, demoteCoupled[i], false);
+    }
+    for (let i = 0; i < count; i++) {
+      const samples = samplesBatch[i];
+      if (samples === undefined) continue;
+      samplesBatch[i] = undefined!;
+      const net = nets[i]!;
+      this.fusionPlan.switchedSolves++;
+      this.commitSwitchedSamples(net, samples, true);
+    }
   }
   /** Dirty slot count for diagnostics, not used by the publication path. */
   get dirtyElectricalCount(): number {
-    return this.pendingElectricalSlot >= 0 ? 1 : this.dirtyElectricalLength;
+    return (
+      (this.pendingElectricalSlot >= 0 ? 1 : this.dirtyElectricalLength) +
+      this.pendingSwitchedLength +
+      this.pendingFusedLength
+    );
   }
-  private publish(): void {
-    const pending = this.pendingElectricalSlot;
-    if (pending === -1) return;
-    // Fused publish: the solver hands every changed slot straight to `publishSlot`, which
-    // resolves the pre-bound sample slot without any intermediate result array.
-    if (pending >= 0) this.network.solveSlotInto(pending, this.publishSlot);
+  private readonly canDeferAffected = (affected: readonly number[]): boolean => {
+    for (let i = 0; i < affected.length; i++) {
+      const slot = this.sampleSlotsBySlot[affected[i]!]!;
+      if (slot.subscribers.size !== 0 || (slot.waiters !== undefined && slot.waiters.size !== 0))
+        return false;
+    }
+    return true;
+  };
+  private readonly deferElectricalSlot = (slot: number, affected: readonly number[]): void => {
+    if (this.deferredElectricalMask[slot] === 0) {
+      this.deferredElectricalMask[slot] = 1;
+      this.deferredElectricalSlots[this.deferredElectricalLength++] = slot;
+    }
+    for (let i = 0; i < affected.length; i++) {
+      const p = affected[i]!;
+      this.deferredSampleMask[p] = 1;
+      const resource = this.sampleSlotsBySlot[p]!;
+      resource.version++;
+      this.versionEpoch++;
+    }
+  };
+  ensurePinFresh(slot: number): void {
+    if (this.deferredElectricalLength !== 0 && this.deferredSampleMask[slot] !== 0)
+      this.flushDeferredElectrical();
+  }
+  readonly flushDeferredElectrical = (): void => {
+    const count = this.deferredElectricalLength;
+    if (count === 0) return;
+    this.deferredElectricalLength = 0;
+    for (let i = 0; i < count; i++)
+      this.deferredElectricalMask[this.deferredElectricalSlots[i]!] = 0;
+    this.deferredSampleMask.fill(0);
+    if (count === 1)
+      this.network.solveSlotInto(this.deferredElectricalSlots[0]!, this.publishDeferredSlot);
     else
       this.network.solveSlotBatchInto(
+        this.deferredElectricalSlots,
+        count,
+        this.publishDeferredSlot,
+      );
+  };
+  private readonly publishDeferredSlot = (slot: number): void => {
+    const resource = this.sampleSlotsBySlot[slot]!;
+    if (
+      resource.subscribers.size !== 0 ||
+      (resource.waiters !== undefined && resource.waiters.size !== 0)
+    )
+      this.invalidate(resource);
+  };
+  private flushOverlappingDeferred(pending: number): void {
+    if (pending >= 0) {
+      if (this.deferredSampleMask[pending] !== 0) this.flushDeferredElectrical();
+      return;
+    }
+    const len = this.dirtyElectricalLength;
+    const dirty = this.dirtyElectricalSlots;
+    for (let i = 0; i < len; i++) {
+      if (this.deferredSampleMask[dirty[i]!] !== 0) {
+        this.flushDeferredElectrical();
+        return;
+      }
+    }
+  }
+  stageDeferredDeadWrite(pin: ElectricalPin, slot: number, value: readonly ResistorBranch[]): void {
+    const idx = this.deferredDeadLength++;
+    this.deferredDeadPins[idx] = pin;
+    this.deferredDeadSlots[idx] = slot;
+    this.deferredDeadValues[idx] = value;
+  }
+  private commitDeferredDeadWrites(): void {
+    const len = this.deferredDeadLength;
+    if (len === 0) return;
+    this.deferredDeadLength = 0;
+    const pins = this.deferredDeadPins;
+    const slots = this.deferredDeadSlots;
+    const values = this.deferredDeadValues;
+    for (let i = 0; i < len; i++) {
+      const pin = pins[i]!;
+      const value = values[i]!;
+      pins[i] = undefined!;
+      values[i] = undefined!;
+      if (pin.intent === value) continue;
+      pin.intent = value;
+      const slot = slots[i]!;
+      if (this.deadElectricalSlots[slot] === 0) this.markPin(slot);
+    }
+  }
+  private publish(): void {
+    if (this.deferredDeadLength !== 0) this.commitDeferredDeadWrites();
+    if (this.pendingFusedLength !== 0) this.flushPendingFusedToSwitched();
+    if (this.pendingSwitchedLength !== 0) this.publishSwitchedNets();
+    const pending = this.pendingElectricalSlot;
+    if (pending === -1) return;
+    if (this.deferredElectricalLength !== 0) this.flushOverlappingDeferred(pending);
+    if (pending >= 0) {
+      this.electricalDeferral.solveSlotOrDefer(pending);
+    } else {
+      this.electricalDeferral.solveBatchOrDefer(
         this.dirtyElectricalSlots,
         this.dirtyElectricalLength,
-        this.publishSlot,
       );
-    if (pending === -2) this.dirtyElectricalLength = 0;
+      this.dirtyElectricalLength = 0;
+    }
     // A new epoch retires every stamp, including the single pending slot's own mark.
     if (++this.dirtyElectricalEpoch === 0x7fffffff) {
       this.dirtyElectricalStamps.fill(0);
@@ -952,7 +1653,21 @@ class BoardRuntime implements Board {
   }
   /** Publication sink: enter the observation queue for one published board slot. */
   private readonly publishSlot = (slot: number): void => {
-    this.invalidate(this.sampleSlotsBySlot[slot]!);
+    const resource = this.sampleSlotsBySlot[slot]!;
+    resource.version++;
+    this.versionEpoch++;
+    const waiters = resource.waiters;
+    if (waiters !== undefined && waiters.size !== 0) {
+      for (const jit of waiters) jit.dependencyDirty = true;
+      this.waiterEpoch++;
+    }
+    const subs = resource.subscribers;
+    const count = subs.size;
+    if (count !== 0) {
+      const sole = count === 1 ? resource.soleSubscriber : undefined;
+      if (sole !== undefined) this.observations.add(sole.order!);
+      else for (const observation of subs) this.observations.add(observation.order!);
+    }
   };
   private bindObservation(observation: Receiver, path: readonly string[]): void {
     const instance = observation.instance;
@@ -1008,12 +1723,19 @@ class BoardRuntime implements Board {
       }
       const plan = compilation.plan;
       const dependencies = new Map<ResourceSlot, number>();
+      const singleSlot =
+        !plan.readMask && plan.slots.length === 1 ? (plan.slots[0] as ResourceSlot) : undefined;
       const chain: ObservationChain = {
         plan,
         instance: entry.instance,
         members: [],
         dependencies,
-        entry: { dependencies, value: undefined, epoch: -1 },
+        entry: {
+          dependencies,
+          value: undefined,
+          epoch: -1,
+          ...(singleSlot !== undefined ? { singleSlot, singleVersion: -1 } : {}),
+        },
         order: 0,
         previous: undefined,
         bound: false,
@@ -1040,26 +1762,57 @@ class BoardRuntime implements Board {
       }
       chain.members.push(entry.observation);
       entry.observation.previous = chain.previous;
+      if (entry.observation.declaration.kind === 'on' && entry.path.length === 1) {
+        const decl = entry.instance.declarations.get(entry.path[0]!);
+        if (decl?.kind === 'derived' && decl.type.kind === 'bool') {
+          (entry.observation as Process).edgeFilter = detectEdgeGuard(
+            entry.observation.declaration,
+            decl.name,
+          );
+        }
+      }
+    }
+    if (this.fusionPlan.enabled) {
+      buildSyncPropagationPlan(
+        this.fusionPlan,
+        this.instances,
+        this.sampleSlotsBySlot,
+        (pin) => this.electricalSlots.get(pin)!,
+        (reaction) => this.ensureSynchronousReaction(reaction),
+      );
     }
   }
   private evaluateChain(chain: ObservationChain, initial = false): unknown {
     const { plan, instance, dependencies } = chain;
+    if (!initial && plan.readMask && this.deferredElectricalLength !== 0)
+      this.flushDeferredElectrical();
     const value = plan.evaluate();
     // A fixed field projection has neither subscriptions to update nor a root value to cache.
     if (!initial && !plan.readMask && plan.path.length > 1) return value;
     const slots = plan.slots as readonly ResourceSlot[];
-    for (let index = 0; index < slots.length; index++) {
-      const slot = slots[index]!;
-      if (plan.readMask && !(plan.readMask[index >>> 5]! & (1 << (index & 31)))) {
-        if (dependencies.delete(slot) && slot.subscribers.delete(chain) && !slot.subscribers.size)
-          instance.observerRevision++;
-        continue;
+    if (!initial && !plan.readMask && slots.length === 1) {
+      chain.entry.singleVersion = slots[0]!.version;
+    } else {
+      for (let index = 0; index < slots.length; index++) {
+        const slot = slots[index]!;
+        if (plan.readMask && !(plan.readMask[index >>> 5]! & (1 << (index & 31)))) {
+          if (
+            dependencies.delete(slot) &&
+            deleteSlotSubscriber(slot, chain) &&
+            !slot.subscribers.size
+          ) {
+            instance.observerRevision++;
+          }
+          continue;
+        }
+        if (initial || (plan.readMask && !dependencies.has(slot))) {
+          if (addSlotSubscriber(slot, chain)) instance.observerRevision++;
+        }
+        dependencies.set(slot, slot.version);
       }
-      if (initial || (plan.readMask && !dependencies.has(slot))) {
-        if (!slot.subscribers.size) instance.observerRevision++;
-        slot.subscribers.add(chain);
+      if (initial && chain.entry.singleSlot !== undefined) {
+        chain.entry.singleVersion = slots[0]!.version;
       }
-      dependencies.set(slot, slot.version);
     }
     // Rebind even when the value is equal, including for field projections.
     // Only a whole-source evaluation can populate the derived value cache.
@@ -1102,7 +1855,21 @@ class BoardRuntime implements Board {
         frame.captures.length = 0;
       }
       this.reactionBatch.push(reaction);
-    } else this.enqueue(observation as Process);
+    } else {
+      const process = observation as Process;
+      if (
+        process.edgeFilter !== undefined &&
+        current !== process.edgeFilter &&
+        (this.execution === 'throughput' ||
+          (process.state === 'idle' &&
+            this.models.length === 0 &&
+            this.reactionBatch.length === 0 &&
+            this.changeObservations.length === 0))
+      ) {
+        return;
+      }
+      this.enqueue(process);
+    }
   }
   private recordChange(observation: Receiver, previous: unknown, current: unknown): void {
     this.insertOrderedChange(
@@ -1137,7 +1904,13 @@ class BoardRuntime implements Board {
     }
   }
   boundaryIsClean(): boolean {
-    return this.pendingElectricalSlot === -1 && this.observations.size === 0;
+    return (
+      this.pendingElectricalSlot === -1 &&
+      this.pendingSwitchedLength === 0 &&
+      this.pendingFusedLength === 0 &&
+      this.deferredDeadLength === 0 &&
+      this.observations.size === 0
+    );
   }
   boundary(source: BoundarySource = 'other'): void {
     const stats = this.boundaryStats;
@@ -1147,7 +1920,12 @@ class BoardRuntime implements Board {
     }
     let worked = false;
     for (;;) {
-      if (this.pendingElectricalSlot !== -1) {
+      if (
+        this.pendingElectricalSlot !== -1 ||
+        this.pendingSwitchedLength !== 0 ||
+        this.pendingFusedLength !== 0 ||
+        this.deferredDeadLength !== 0
+      ) {
         if (stats !== undefined) stats.publishes++;
         this.publish();
         worked = true;
@@ -1166,7 +1944,13 @@ class BoardRuntime implements Board {
       if (changes.length) changes.length = 0;
       if (this.changePrevious.length) this.changePrevious.length = 0;
       if (this.changeCurrent.length) this.changeCurrent.length = 0;
-      this.observations.drain(this.consumeObservation);
+      const single = this.observations.takeSingle();
+      if (single !== undefined) {
+        if ('plan' in single) this.collectChain(single);
+        else this.consumeObservation(single);
+      } else {
+        this.observations.drain(this.consumeObservation);
+      }
       const count = changes.length;
       if (count) {
         for (let index = 0; index < count; index++)
@@ -1201,14 +1985,17 @@ class BoardRuntime implements Board {
     try {
       const stats = this.boundaryStats;
       // Every instance completes observation and capture before any reaction body runs.
-      for (const reaction of reactions)
-        if (reaction.declaration.captures.length) {
-          if (stats !== undefined) stats.captures += reaction.declaration.captures.length;
+      for (const reaction of reactions) {
+        const declCaptures = reaction.declaration.captures;
+        if (declCaptures.length) {
+          if (stats !== undefined) stats.captures += declCaptures.length;
           const frame = reaction.frame as MutableReactionFrame;
-          frame.captures = reaction.declaration.captures.map((capture) =>
-            snapshot(computation(capture.value, reaction.instance.host)),
-          );
+          const out = frame.captures;
+          out.length = declCaptures.length;
+          for (let i = 0; i < declCaptures.length; i++)
+            out[i] = snapshot(computation(declCaptures[i]!.value, reaction.instance.host));
         }
+      }
       for (const reaction of reactions) {
         this.current = reaction.instance;
         this.runReaction(reaction);
@@ -1232,24 +2019,29 @@ class BoardRuntime implements Board {
    * the generator path before any effect, while bind/execution errors propagate without
    * a catch-and-replay fallback.
    */
-  private runReaction(reaction: Reaction): void {
+  private ensureSynchronousReaction(reaction: Reaction): SynchronousRunner | null {
     const instance = reaction.instance;
     let program = reaction.synchronousProgram;
     if (program === undefined) {
       program = synchronousBody(instance, reaction.declaration.body) ?? null;
       reaction.synchronousProgram = program;
     }
-    if (program !== null) {
-      let runner = reaction.synchronous;
-      if (runner === undefined || runner === null) {
-        runner = program.bind(instance.host);
-        reaction.synchronous = runner;
-      }
+    if (program === null) return null;
+    let runner = reaction.synchronous;
+    if (runner === undefined || runner === null) {
+      runner = program.bind(instance.host);
+      reaction.synchronous = runner;
+    }
+    return runner;
+  }
+  private runReaction(reaction: Reaction): void {
+    const runner = this.ensureSynchronousReaction(reaction);
+    if (runner !== null) {
       runner(undefined, reaction.frame);
       return;
     }
     reaction.execute ??= body(reaction.declaration.body);
-    const step = reaction.execute(instance.host, [], reaction.frame).next();
+    const step = reaction.execute(reaction.instance.host, [], reaction.frame).next();
     if (!step.done) throw new TypeError('Reaction cannot suspend');
   }
   private drive(process: Process, value?: unknown): void {
@@ -1301,12 +2093,7 @@ class BoardRuntime implements Board {
         process.state = 'queued';
         this.models.push(process);
       } else {
-        // The continuation is bound once per process: only one timed wake can be pending.
-        process.wake ??= () => {
-          process.state = 'queued';
-          this.models.push(process);
-        };
-        this.events.push(due, process.wake);
+        this.events.push(due, process);
       }
       return;
     }
@@ -1331,11 +2118,6 @@ class BoardRuntime implements Board {
       if (prepared !== undefined) break;
     }
     if (prepared === undefined) return false;
-    // Allocate the one wake closure before any write, then commit bytes and the counter.
-    const wake = (process.wake ??= () => {
-      process.state = 'queued';
-      this.models.push(process);
-    });
     this.time = prepared.lastAt;
     this.recordBatch('process', 'executed');
     prepared.apply();
@@ -1346,7 +2128,7 @@ class BoardRuntime implements Board {
     process.state = 'waiting';
     this.boundary('process');
     this.stageBatchPublication(process.instance, 'process');
-    this.events.push(prepared.due, wake);
+    this.events.push(prepared.due, process);
     return true;
   }
   /**
@@ -1363,7 +2145,15 @@ class BoardRuntime implements Board {
     for (;;) {
       state.value = input;
       if (!program.run(host, undefined, undefined, state)) {
-        this.boundary('process');
+        if (
+          this.boundaryStats !== undefined ||
+          this.pendingElectricalSlot !== -1 ||
+          this.pendingSwitchedLength !== 0 ||
+          this.pendingFusedLength !== 0 ||
+          this.deferredDeadLength !== 0 ||
+          this.observations.size !== 0
+        )
+          this.boundary('process');
         process.state = 'idle';
         if (process.pending) {
           process.pending = false;
@@ -1379,24 +2169,37 @@ class BoardRuntime implements Board {
         }
         process.state = 'waiting';
         channel.receiver = process;
-        this.boundary('process');
+        if (
+          this.boundaryStats !== undefined ||
+          this.pendingElectricalSlot !== -1 ||
+          this.pendingSwitchedLength !== 0 ||
+          this.pendingFusedLength !== 0 ||
+          this.deferredDeadLength !== 0 ||
+          this.observations.size !== 0
+        )
+          this.boundary('process');
         return;
       }
       // The body already validated the duration with H.checkDuration; only the sum needs
       // the shared range check.
-      const duration = state.duration,
-        due = time(this.time + duration);
+      const duration = state.duration;
+      const due = this.time + duration;
+      if (!(due <= MAX_TIME)) time(due);
       process.state = 'waiting';
-      this.boundary('process');
+      if (
+        this.boundaryStats !== undefined ||
+        this.pendingElectricalSlot !== -1 ||
+        this.pendingSwitchedLength !== 0 ||
+        this.pendingFusedLength !== 0 ||
+        this.deferredDeadLength !== 0 ||
+        this.observations.size !== 0
+      )
+        this.boundary('process');
       if (duration === 0) {
         process.state = 'queued';
         this.models.push(process);
       } else {
-        process.wake ??= () => {
-          process.state = 'queued';
-          this.models.push(process);
-        };
-        this.events.push(due, process.wake);
+        this.events.push(due, process);
       }
       return;
     }
@@ -1446,13 +2249,25 @@ class BoardRuntime implements Board {
       // counted in `waiterEpoch` / `pollingWaiterCount`, so a round where neither moved
       // skips the scan entirely with `pollingBoundary` left at Infinity.
       for (;;) {
-        while (this.events.time === this.time) this.events.pop()();
-        if (this.models.length) {
-          const process = this.models.shift()!;
-          const value = process.resumeValue;
-          process.resumeValue = undefined;
-          this.drive(process, value);
-          if (this.isFaulted) throw this.primary!;
+        while (this.events.nextTime === this.time) {
+          const event = this.events.pop();
+          if (typeof event === 'function') event();
+          else {
+            event.state = 'queued';
+            this.models.push(event);
+          }
+        }
+        if (this.models.length !== 0) {
+          do {
+            const process = this.models.shift()!;
+            const value = process.resumeValue;
+            process.resumeValue = undefined;
+            const program = process.resumable;
+            if (program !== undefined && process.batch === undefined)
+              this.driveResumable(process, program, value);
+            else this.drive(process, value);
+            if (this.isFaulted) throw this.primary!;
+          } while (this.models.length !== 0 && this.events.nextTime !== this.time);
           continue;
         }
         let pollingBoundary = Infinity;
@@ -1517,22 +2332,43 @@ class BoardRuntime implements Board {
           if (this.isFaulted) throw this.primary!;
           continue;
         }
-        if (pollingBoundary < this.events.time && pollingBoundary <= end) {
+        if (pollingBoundary < this.events.nextTime && pollingBoundary <= end) {
           this.time = pollingBoundary;
           continue;
         }
-        const next = this.events.time;
+        const next = this.events.nextTime;
         if (next <= end) {
           this.time = next;
-          // The next round would only drain these events at the top of the loop; doing it
-          // here saves one scheduler round per due event and observes the same order
-          // (callbacks still run before the model queue is served).
-          while (this.events.time === this.time) this.events.pop()();
+          const first = this.events.pop();
+          if (typeof first === 'function') first();
+          else if (this.events.nextTime !== next && this.models.length === 0) {
+            const program = first.resumable;
+            if (program !== undefined && first.batch === undefined)
+              this.driveResumable(first, program, undefined);
+            else this.drive(first, undefined);
+            if (this.isFaulted) throw this.primary!;
+            continue;
+          } else {
+            first.state = 'queued';
+            this.models.push(first);
+          }
+          // The next round would only drain remaining due events at the top of the loop; doing
+          // it here saves one scheduler round per due event and observes the same order.
+          while (this.events.nextTime === next) {
+            const event = this.events.pop();
+            if (typeof event === 'function') event();
+            else {
+              event.state = 'queued';
+              this.models.push(event);
+            }
+          }
           continue;
         }
         this.time = end;
         break;
       }
+      if (this.deferredDeadLength !== 0) this.commitDeferredDeadWrites();
+      if (this.deferredElectricalLength !== 0) this.flushDeferredElectrical();
       const batches = this.instances.map((instance) => instance.captureBatch(from, end));
       this.phase = 'sync';
       for (let i = 0; i < this.instances.length; i++) {
@@ -1605,6 +2441,9 @@ class BoardRuntime implements Board {
       instance.resources.length = 0;
     }
     this.events.clear();
+    this.deferredElectricalLength = 0;
+    this.deferredElectricalMask.fill(0);
+    this.deferredSampleMask.fill(0);
     this.batchPublications?.clear();
     this.models.clear();
     this.readyJits.clear();

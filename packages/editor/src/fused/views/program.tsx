@@ -2,7 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { DragEvent, ReactNode, RefObject } from 'react';
 import type { DevicePropertyDescriptor, PropertyValue } from '@mica-js/document/fused';
 import type { ProgramProject, ProgramSources, ProgramTarget } from '@mica-js/sdk/fused';
-import type { IAssetProvider } from '../providers';
+import type { IAssetProvider, IDeviceDataProvider } from '../providers';
 import type { FusedPresentationValue } from '../runtime/protocol';
 import { Icon } from '../parts/activity-bar-part';
 
@@ -170,6 +170,8 @@ export function ResourceField(props: {
   readonly target: ProgramTarget;
   readonly sources: ProgramSources | undefined;
   readonly assets: IAssetProvider | undefined;
+  /** 文档同级 `deviceData/` 目录；`disk` 属性的选择、导入与详情都走这里。 */
+  readonly deviceData?: IDeviceDataProvider | undefined;
   /** 当前属性的器件位号；宿主用它命名上传的资产。 */
   readonly designator: string | undefined;
   /** 返回可以原位替换的资产 UUID；文档里还有其他属性引用时为 `undefined`。 */
@@ -217,7 +219,7 @@ export function ResourceField(props: {
     return () => {
       pending.current?.abort();
     };
-  }, [signature, props.disabled, sources, props.assets]);
+  }, [signature, props.disabled, sources, props.assets, props.deviceData]);
   const fail = (cause: unknown) => {
     setError(cause instanceof Error ? cause.message : String(cause));
     props.onError(cause);
@@ -246,8 +248,11 @@ export function ResourceField(props: {
     }
   };
   const program = descriptor.type === 'program';
+  const disk = descriptor.type === 'disk';
   const memory = target.loader === 'memory';
-  const canUpload = !props.disabled && props.assets?.upload !== undefined;
+  const canUpload =
+    !props.disabled &&
+    (disk ? props.deviceData?.import !== undefined : props.assets?.upload !== undefined);
   const referenceAssetId = reference?.mode === 'asset' ? reference.assetId : undefined;
   const chooseUpload = (file: File): void => {
     if (!canUpload) return;
@@ -258,6 +263,10 @@ export function ResourceField(props: {
     void perform(async (signal) => {
       const bytes = new Uint8Array(await file.arrayBuffer());
       signal.throwIfAborted();
+      if (disk) {
+        const path = await props.deviceData!.import!({ name: file.name, bytes, signal });
+        return path === undefined ? undefined : { mode: 'deviceData', path };
+      }
       const formats = assetRequestFormats(descriptor, memory);
       const asset = await props.assets!.upload!({
         kind: assetRequestKind(descriptor),
@@ -275,7 +284,12 @@ export function ResourceField(props: {
   };
   const acceptsDrop = (event: DragEvent<HTMLDivElement>): boolean =>
     canUpload && event.dataTransfer.types.includes('Files');
-  const sourceName = reference?.mode === 'package' ? reference.src : reference?.name;
+  const sourceName =
+    reference?.mode === 'package'
+      ? reference.src
+      : reference?.mode === 'deviceData'
+        ? reference.path
+        : reference?.name;
   const name = reference?.mode === 'project' ? (reference.name ?? reference.projectId) : sourceName;
   const source =
     reference?.mode === 'asset'
@@ -284,10 +298,20 @@ export function ResourceField(props: {
         ? '项目'
         : reference?.mode === 'package'
           ? '内置资源'
-          : '';
+          : reference?.mode === 'deviceData'
+            ? '器件数据'
+            : '';
   const sourceIcon =
-    reference?.mode === 'asset' ? 'cloud' : reference?.mode === 'project' ? 'project' : 'package';
-  const hasDetails = (program && memory) || (!program && reference?.mode === 'asset');
+    reference?.mode === 'asset'
+      ? 'cloud'
+      : reference?.mode === 'project'
+        ? 'project'
+        : reference?.mode === 'deviceData'
+          ? 'database'
+          : 'package';
+  const hasDetails =
+    (program && memory) ||
+    (!program && (reference?.mode === 'asset' || reference?.mode === 'deviceData'));
   const detailsTitle = program ? '装载设置' : '资源详情';
   useEffect(() => {
     setPreview(undefined);
@@ -417,8 +441,14 @@ export function ResourceField(props: {
           type="file"
           hidden
           disabled={!canUpload}
-          accept={assetRequestAccept(descriptor, memory)}
-          aria-label={uploadLabel(descriptor, reference !== undefined)}
+          accept={disk ? undefined : assetRequestAccept(descriptor, memory)}
+          aria-label={
+            disk
+              ? reference === undefined
+                ? '导入镜像'
+                : '导入并替换镜像'
+              : uploadLabel(descriptor, reference !== undefined)
+          }
           onChange={(event) => {
             const file = event.currentTarget.files?.[0];
             event.currentTarget.value = '';
@@ -487,7 +517,7 @@ export function ResourceField(props: {
             className="mica-wb-resource-menu"
             label="资源来源"
           >
-            {props.assets?.upload !== undefined && (
+            {canUpload && (
               <button
                 disabled={props.disabled}
                 onClick={() => {
@@ -495,33 +525,54 @@ export function ResourceField(props: {
                   uploadInput.current?.click();
                 }}
               >
-                {uploadLabel(descriptor, reference !== undefined)}
+                {disk
+                  ? reference === undefined
+                    ? '导入镜像…'
+                    : '导入并替换镜像…'
+                  : uploadLabel(descriptor, reference !== undefined)}
               </button>
             )}
-            <button
-              disabled={!props.assets}
-              onClick={() =>
-                void perform(async (signal) => {
-                  const formats = assetRequestFormats(descriptor, memory);
-                  const asset = await props.assets!.select({
-                    kind: assetRequestKind(descriptor),
-                    ...(formats === undefined ? {} : { formats }),
-                    signal,
-                  });
-                  if (asset === undefined) return undefined;
-                  if (
-                    typeof asset.id !== 'string' ||
-                    !asset.id.trim() ||
-                    typeof asset.name !== 'string' ||
-                    !asset.name.trim()
-                  )
-                    throw new Error('asset/invalid-selection: 资产信息无效');
-                  return { mode: 'asset', assetId: asset.id, name: asset.name };
-                })
-              }
-            >
-              从资产库选择…
-            </button>
+            {disk ? (
+              <button
+                disabled={!props.deviceData}
+                onClick={() =>
+                  void perform(async (signal) => {
+                    const path = await props.deviceData!.select({ signal });
+                    if (path === undefined) return undefined;
+                    if (typeof path !== 'string' || !path.trim())
+                      throw new Error('deviceData/invalid-selection: 路径无效');
+                    return { mode: 'deviceData', path };
+                  })
+                }
+              >
+                从器件数据选择…
+              </button>
+            ) : (
+              <button
+                disabled={!props.assets}
+                onClick={() =>
+                  void perform(async (signal) => {
+                    const formats = assetRequestFormats(descriptor, memory);
+                    const asset = await props.assets!.select({
+                      kind: assetRequestKind(descriptor),
+                      ...(formats === undefined ? {} : { formats }),
+                      signal,
+                    });
+                    if (asset === undefined) return undefined;
+                    if (
+                      typeof asset.id !== 'string' ||
+                      !asset.id.trim() ||
+                      typeof asset.name !== 'string' ||
+                      !asset.name.trim()
+                    )
+                      throw new Error('asset/invalid-selection: 资产信息无效');
+                    return { mode: 'asset', assetId: asset.id, name: asset.name };
+                  })
+                }
+              >
+                从资产库选择…
+              </button>
+            )}
             {program && (
               <button
                 disabled={!sources?.projects?.select}
@@ -621,6 +672,9 @@ export function ResourceField(props: {
           >
             {!program && reference?.mode === 'asset' && (
               <div className="mica-wb-resource-details">UUID：{reference.assetId}</div>
+            )}
+            {!program && reference?.mode === 'deviceData' && (
+              <div className="mica-wb-resource-details">路径：{reference.path}</div>
             )}
             {program && (
               <div className="mica-wb-resource-details">

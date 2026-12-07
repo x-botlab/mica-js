@@ -4,9 +4,13 @@
 - Reference Issues: —（尚未实现）
 - Implementation PR: —（尚未实现）
 
-规定 `.sch` 第二版中的器件身份、二维摆放、显式连接、依赖锁定、运行显示和实例视图布局。本版把电气与展示保存为一份 2D 文档；3D 文档采用独立合同，当前不定义。本合同尚未实现。MUST / MUST NOT 为强制要求，SHOULD 为推荐，MAY 为可选。
+规定 `.sch` 第二版中的器件身份、二维摆放、显式连接、依赖锁定、运行显示、实例视图布局及同级 `deviceData/` 目录。本版把电气与展示保存为一份 2D 文档；3D 文档采用独立合同，当前不定义。本合同尚未实现。MUST / MUST NOT 为强制要求，SHOULD 为推荐，MAY 为可选。
 
 修订（2026-11-17）：按 [RFC 0026](./0026-firmware-properties.md) 增加程序引用，装载方式由锁定清单决定；既有固件引用继续有效。增加 `designatorOffset` 保存独立拖动的位号位置，相关交互已在本地实现，尚未关联实现 PR。
+
+修订（2026-12-06）：新增与 `.sch` 同级的 `device-data/` 目录与 `DeviceDataReference` 引用，用于存放和引用器件数据；同步调整 `disk` 引用说明。
+
+修订（2026-12-07）：将器件数据目录与引用 `mode` 统一改为 `deviceData`；不保留 `device-data` 兼容值，既有 `.sch` 必须同步迁移。
 
 ## 声明
 
@@ -24,7 +28,8 @@
 | `display`      | object  | 否   | 运行展示配置                                 |
 
 - 文件是 UTF-8 JSON 单对象，拒绝重复 JSON 键、未知结构字段和非有限数值。
-- 宿主维护文档身份和存储位置；编辑器接收文档数据，文档内实例使用独立稳定 ID。
+- 宿主维护文档身份、`.sch` 存储位置及同级 `deviceData/` 目录；编辑器接收文档数据，文档内实例使用独立稳定 ID。
+- 与 `.sch` 文件同级的 `deviceData/` 目录用于存放该文档的器件数据文件，按需存在且仅包含普通文件；路径采用区分大小写的目录根相对 POSIX 路径，拒绝空路径、前导 `/`、空段、`.`、`..`、反斜杠及规范化后越界的路径。
 - 实例、节点、导线、标签、参考源的 ID 为全篇唯一的 UUID v4；位号与网名独立保存。
 - 每个依赖键是由清单 `publisher` 与 `name` 派生的完整 `publisher:name`，锁定精确发行版本与发布文件清单摘要，语义见 [RFC 0020](./0020-unified-device-package.md)。
 - 同一 ID 在文档内解析为一个版本，实例 `device` 保存同一完整器件 ID，不拆分保存发布者、名称或下载地址。
@@ -36,6 +41,7 @@
 type ResourceReference =
   | { readonly mode: 'package'; readonly src: string }
   | { readonly mode: 'asset'; readonly assetId: string; readonly name: string };
+type DeviceDataReference = { readonly mode: 'deviceData'; readonly path: string };
 type ProgramFileReference = ResourceReference & {
   readonly addressSpace?: string;
   readonly loadAddress?: number;
@@ -49,7 +55,8 @@ type ProgramReference =
       readonly addressSpace?: string;
       readonly loadAddress?: number;
     };
-type PropertyValue = string | number | boolean | null | ResourceReference | ProgramReference;
+type PropertyValue =
+  string | number | boolean | null | ResourceReference | ProgramReference | DeviceDataReference;
 interface Point {
   readonly x: number;
   readonly y: number;
@@ -71,9 +78,9 @@ interface FusedInstance {
 }
 ```
 
-- `PropertyValue` 使用 [RFC 0009](./0009-device-properties.md) 的持久属性值，包资源按 [RFC 0020](./0020-unified-device-package.md) 扩展，程序按 [RFC 0026](./0026-firmware-properties.md) 扩展。
+- `PropertyValue` 使用 [RFC 0009](./0009-device-properties.md) 的持久属性值，包资源按 [RFC 0020](./0020-unified-device-package.md) 扩展，程序按 [RFC 0026](./0026-firmware-properties.md) 扩展，`deviceData` 引用按 [RFC 0029](./0029-disk-properties.md) 扩展。
 - `project` 仅用于 `program`；BIN 允许空间与基址覆盖，HEX 仅允许空间覆盖，省略覆盖使用属性 `defaults`；ELF 和文件集拒绝覆盖。装载方式来自属性声明，不写入引用。
-- `disk` 的非 `null` 值仅接受 `asset` 引用，字段见 [RFC 0029](./0029-disk-properties.md#来源与实例覆盖)。
+- `deviceData` 模式引用同级 `deviceData/` 目录中的器件数据文件，保存相对于该目录的非空 POSIX `path`；`disk` 的非 `null` 值仅接受 `deviceData` 引用，字段见 [RFC 0029](./0029-disk-properties.md#来源与实例覆盖)。
 - `package` 指包内文件或程序根目录。`asset` 保存资产身份与名称，程序文件名带格式扩展名，文件集资产为 ZIP。项目保存非空 `projectId` 与可选展示名称 `name`，解析失败保留引用，产物与打开状态属于会话。
 - 坐标单位是场景 mm，`x` 向右、`y` 向下，旋转为顺时针度数，绕器件局部原点。
 - 自由展示对象的区域同样使用场景单位表达布局，不推断其具有真实封装尺寸。
@@ -184,7 +191,7 @@ interface FusedDocument {
 
 ### 编辑与推导
 
-- 加载只读校验，原始数据不因诊断自动修复、改名或删除；阻止运行的错误必须可定位。
+- 打开校验以只读方式解析 `.sch` 与 `deviceData/` 引用，保留原始文件和数据；`deviceData/` 文件的写入时机由对应属性合同规定。
 - 先解析包和全部引用，再根据显式连接边构造连通分量，按网名合并，最后附加参考电压。
 - 每个推导网络包含去重后的器件引脚；纯绘图分量保留诊断和几何，但不创建电气节点。
 - 孤立的引脚若被标签或参考显式引用，也参与对应电气节点的构造。
@@ -218,21 +225,21 @@ interface FusedDocument {
 
 ## 校验
 
-| 诊断码                                                   | 条件                                                       |
-| -------------------------------------------------------- | ---------------------------------------------------------- |
-| `schema/unsupported-version`                             | 版本不是 `2`                                               |
-| `schema/unknown-field`、`schema/invalid-value`           | 字段、数值或结构非法，符号、旋转、电压或内嵌网名与偏移非法 |
-| `document/duplicate-id`、`document/duplicate-designator` | ID 或已保存位号冲突                                        |
-| `document/unlocked-device`                               | 实例未在依赖表锁定                                         |
-| `document/invalid-view-layout`                           | 视图布局字段非法、视图 ID 重复或未在所属器件声明           |
-| `connection/unknown-endpoint`                            | 实例、引脚或节点不存在                                     |
-| `connection/self-edge`                                   | 导线两端是同一连接端                                       |
-| `net/naming-conflict`                                    | 同分量包含不同网名                                         |
-| `net/reference-conflict`                                 | 同网络上存在不同理想电压                                   |
+| 诊断码                                                   | 条件                                                                     |
+| -------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `schema/unsupported-version`                             | 版本不是 `2`                                                             |
+| `schema/unknown-field`、`schema/invalid-value`           | 字段、数值或结构非法，符号、旋转、电压、内嵌网名与偏移或器件数据引用非法 |
+| `document/duplicate-id`、`document/duplicate-designator` | ID 或已保存位号冲突                                                      |
+| `document/unlocked-device`                               | 实例未在依赖表锁定                                                       |
+| `document/invalid-view-layout`                           | 视图布局字段非法、视图 ID 重复或未在所属器件声明                         |
+| `connection/unknown-endpoint`                            | 实例、引脚或节点不存在                                                   |
+| `connection/self-edge`                                   | 导线两端是同一连接端                                                     |
+| `net/naming-conflict`                                    | 同分量包含不同网名                                                       |
+| `net/reference-conflict`                                 | 同网络上存在不同理想电压                                                 |
 
 ## 示例
 
-完整文档见 [全字段 .sch JSON 示例](./examples/0024-fused-schematic.json)，包含全部根字段、实例属性、显示覆盖、属性与 HTML 视图布局、普通网标、符号内嵌网名与偏移及显式连接端；电源符号示例旋转 `90` 度，接地符号为 `0` 度，后者独立放置且尚未接线。
+完整文档见 [全字段 .sch JSON 示例](./examples/0024-fused-schematic.json)，包含全部根字段、实例属性（含 `deviceData` 引用）、显示覆盖、属性与 HTML 视图布局、普通网标、符号内嵌网名与偏移及显式连接端；电源符号示例旋转 `90` 度，接地符号为 `0` 度，后者独立放置且尚未接线。
 
 内存文件地址覆盖、文件集目录与项目引用的互斥示例见 [完整程序来源示例](./examples/0026-firmware-sources.json)。
 
@@ -245,6 +252,7 @@ interface FusedDocument {
 - 侧栏视图、浮动视图交互与布局应用由 [RFC 0023](./0023-device-html-ui.md) 规定。
 - 运行装配、时间推进和生命周期由 [RFC 0025](./0025-fused-runtime.md) 规定。
 - 程序来源、地址覆盖、文件集与装载配置由 [RFC 0026](./0026-firmware-properties.md) 规定。
+- 器件数据目录的 `disk` 镜像读写生命周期由 [RFC 0029](./0029-disk-properties.md) 规定。
 
 ## 关联
 

@@ -144,6 +144,17 @@
       "templates": ["example:openmv"],
       "group": "行为",
       "order": 10
+    },
+    "storage": {
+      "type": "disk",
+      "title": "运行镜像",
+      "description": "演示引用同级 deviceData 目录的读写 ROM 镜像",
+      "access": "read-write",
+      "nullable": true,
+      "default": null,
+      "maxBytes": 65536,
+      "group": "行为",
+      "order": 11
     }
   },
   "pins": {

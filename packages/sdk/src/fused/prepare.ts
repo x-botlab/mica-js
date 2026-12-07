@@ -31,6 +31,7 @@ import type { ProgramSources } from './program.js';
 import {
   resolveInstanceProperties,
   type BoardPropertyValue,
+  type DiskReader,
   type ResourceResolver,
   type WritableDisk,
 } from './properties.js';
@@ -42,6 +43,8 @@ export interface PrepareInput {
   /** Loads one declared entry of a verified package; the module namespace is validated here. */
   readonly loadModule: (files: PackageFiles, path: string) => Promise<unknown>;
   readonly resolveResource?: ResourceResolver;
+  /** Reads `deviceData/` images of the document sibling directory (RFC 0029). */
+  readonly readDisk?: DiskReader;
   readonly binaryOverrides?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
   readonly writableDisks?: boolean;
   readonly programs?: ProgramSources;
@@ -206,7 +209,7 @@ export async function prepareFusedSession(input: PrepareInput): Promise<Prepared
   }
 
   const instances: PreparedInstance[] = [];
-  const diskAssets = new Set<string>();
+  const diskPaths = new Set<string>();
   for (const [index, instance] of document.instances.entries()) {
     const device = devices.get(instance.device);
     const model = device?.model;
@@ -233,6 +236,7 @@ export async function prepareFusedSession(input: PrepareInput): Promise<Prepared
         irProperties,
         pointer: ['instances', String(index), 'properties'],
         ...(input.resolveResource === undefined ? {} : { resolveResource: input.resolveResource }),
+        ...(input.readDisk === undefined ? {} : { readDisk: input.readDisk }),
         ...(input.programs === undefined ? {} : { programs: input.programs }),
       });
       for (const disk of resolution.writableDisks) {
@@ -245,12 +249,12 @@ export async function prepareFusedSession(input: PrepareInput): Promise<Prepared
             'disk/write-unavailable',
             instance.id,
           );
-        } else if (diskAssets.has(disk.assetId)) {
+        } else if (diskPaths.has(disk.path)) {
           batch.add(
             new PreparationError([
               problem(
                 'disk/duplicate-target',
-                'A writable disk asset is already bound in this session.',
+                'A writable disk already targets this deviceData path in the session.',
                 pointer,
               ),
             ]),
@@ -258,7 +262,7 @@ export async function prepareFusedSession(input: PrepareInput): Promise<Prepared
             instance.id,
           );
         }
-        diskAssets.add(disk.assetId);
+        diskPaths.add(disk.path);
       }
       instances.push({
         instanceId: instance.id,

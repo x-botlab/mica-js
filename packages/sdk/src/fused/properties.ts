@@ -3,10 +3,13 @@
  *
  * Every declared property is resolved from the document override or the manifest default before a
  * model factory runs: resources become independent byte snapshots, firmware becomes a parsed
- * read-only image, and scalar values are checked against the descriptor constraints. The same
- * resolution feeds the board (IR-declared plain properties) and the model snapshot.
+ * read-only image, `disk` images are captured through the deviceData reader, and scalar values are
+ * checked against the descriptor constraints. The same resolution feeds the board (IR-declared
+ * plain properties) and the model snapshot.
  */
+import { deviceDataPathProblem } from '@mica-js/document/fused';
 import type {
+  DeviceDataReference,
   DevicePropertyDescriptor,
   FirmwareAddressSpace,
   FirmwareFileReference,
@@ -49,19 +52,20 @@ export interface ResourceRequest {
   readonly instanceId: string;
   readonly property: string;
   readonly reference: ResourceReference;
-  /** ROM assets are captured anew for each run preparation (RFC 0029). */
-  readonly kind?: 'disk';
 }
 
 /** Explicit resolver of asset-library property resources. */
 export type ResourceResolver = (request: ResourceRequest) => Promise<Uint8Array>;
 
-/** Replaces a writable ROM asset with the final session image. */
-export type DiskWriter = (assetId: string, bytes: Uint8Array) => Promise<void>;
+/** Reads one raw image from the document's `deviceData/` directory (RFC 0029). */
+export type DiskReader = (path: string, signal?: AbortSignal) => Promise<Uint8Array>;
+
+/** Replaces one `deviceData/` file with the final session image (RFC 0029). */
+export type DiskWriter = (path: string, bytes: Uint8Array) => Promise<void>;
 
 export interface WritableDisk {
   readonly property: string;
-  readonly assetId: string;
+  readonly path: string;
   readonly initial: Uint8Array;
   readonly bytes: Uint8Array;
 }
@@ -85,6 +89,8 @@ export interface PropertyResolutionInput {
   /** Property declarations of the model IR, keyed by name. */
   readonly irProperties: ReadonlyMap<string, ValueTypeIR>;
   readonly resolveResource?: ResourceResolver;
+  /** Reads the document's `deviceData/` images; required for a non-null disk. */
+  readonly readDisk?: DiskReader;
   readonly programs?: ProgramSources;
   readonly signal?: AbortSignal;
   /** JSON Pointer of the instance properties, used for preparational diagnostics. */
@@ -154,6 +160,16 @@ export async function resolveInstanceProperties(
       props[name] = null;
       continue;
     }
+    if (isDeviceDataReference(raw) && descriptor.type !== 'disk') {
+      problems.push(
+        problem(
+          'schema/invalid-value',
+          `Property "${name}" is ${descriptor.type} and does not accept a deviceData reference.`,
+          pointer,
+        ),
+      );
+      continue;
+    }
     if (descriptor.type === 'program') {
       const program = await resolveProgram(input, name, descriptor, raw, problems, pointer);
       if (program !== undefined) props[name] = program;
@@ -172,7 +188,7 @@ export async function resolveInstanceProperties(
       if (descriptor.access === 'read-write') {
         writableDisks.push({
           property: name,
-          assetId: image.assetId,
+          path: image.path,
           initial: image.bytes.slice(),
           bytes: image.bytes,
         });
@@ -409,6 +425,15 @@ function isResourceReference(value: unknown): value is ResourceReference {
   );
 }
 
+function isDeviceDataReference(value: unknown): value is DeviceDataReference {
+  return (
+    isRecord(value) &&
+    value['mode'] === 'deviceData' &&
+    typeof value['path'] === 'string' &&
+    Object.keys(value).every((key) => key === 'mode' || key === 'path')
+  );
+}
+
 function isFirmwareReference(
   value: unknown,
 ): value is FirmwareFileReference | ProgramProjectReference {
@@ -458,12 +483,10 @@ async function readResourceBytes(
       break;
     }
     case 'asset': {
-      const disk = descriptor.type === 'disk';
-      const failureCode = disk ? 'disk/source-resolve-failed' : 'package/not-found';
       const resolver = input.resolveResource;
       if (resolver === undefined) {
         return fail(
-          disk ? failureCode : 'runtime/prepare-failed',
+          'runtime/prepare-failed',
           `Property "${name}" uses a "${reference.mode}" resource but the runtime was created without a resolveResource function.`,
         );
       }
@@ -473,17 +496,16 @@ async function readResourceBytes(
           instanceId: input.instanceId,
           property: name,
           reference,
-          ...(disk ? { kind: 'disk' } : {}),
         });
       } catch (cause) {
         return fail(
-          failureCode,
+          'package/not-found',
           `Property "${name}" could not read asset "${reference.assetId}": ${messageOf(cause)}`,
         );
       }
       if (!(resolved instanceof Uint8Array)) {
         return fail(
-          failureCode,
+          'package/not-found',
           `The resolveResource function returned no bytes for property "${name}".`,
         );
       }
@@ -509,28 +531,74 @@ async function resolveDisk(
   raw: PropertyValue,
   problems: PreparationProblem[],
   pointer: string,
-): Promise<{ bytes: Uint8Array; assetId: string } | undefined> {
-  if (
-    !isResourceReference(raw) ||
-    raw.mode !== 'asset' ||
-    !raw.assetId.trim() ||
-    !raw.name.trim() ||
-    Object.keys(raw).some((key) => key !== 'mode' && key !== 'assetId' && key !== 'name')
-  ) {
+): Promise<{ bytes: Uint8Array; path: string } | undefined> {
+  if (!isDeviceDataReference(raw)) {
     problems.push(
-      problem('schema/invalid-value', 'A disk requires a host asset reference.', pointer),
+      problem(
+        'schema/invalid-value',
+        'A disk requires a {"mode": "deviceData", "path": ...} reference.',
+        pointer,
+      ),
     );
     return undefined;
   }
-  const bytes = await readResourceBytes(input, name, descriptor, raw, problems, pointer);
-  if (bytes === undefined) return undefined;
+  const pathProblem = deviceDataPathProblem(raw.path);
+  if (pathProblem !== undefined) {
+    problems.push(problem('schema/invalid-value', `A disk path ${pathProblem}.`, pointer));
+    return undefined;
+  }
+  const reader = input.readDisk;
+  if (reader === undefined) {
+    problems.push(
+      problem(
+        'disk/source-resolve-failed',
+        `Property "${name}" uses a deviceData reference but the runtime was created without a readDisk function.`,
+        pointer,
+      ),
+    );
+    return undefined;
+  }
+  let resolved: Uint8Array;
+  try {
+    resolved = await reader(raw.path, input.signal);
+  } catch (cause) {
+    problems.push(
+      problem(
+        'disk/source-resolve-failed',
+        `Property "${name}" could not read deviceData "${raw.path}": ${messageOf(cause)}`,
+        pointer,
+      ),
+    );
+    return undefined;
+  }
+  if (!(resolved instanceof Uint8Array)) {
+    problems.push(
+      problem(
+        'disk/source-resolve-failed',
+        `The readDisk function returned no bytes for property "${name}".`,
+        pointer,
+      ),
+    );
+    return undefined;
+  }
+  const bytes = resolved.slice();
+  if (descriptor.maxBytes !== undefined && bytes.length > descriptor.maxBytes) {
+    problems.push(
+      problem(
+        'package/resource-limit',
+        `Property "${name}" is ${bytes.length} bytes, above the declared limit of ${descriptor.maxBytes}.`,
+        pointer,
+      ),
+    );
+    return undefined;
+  }
   if (bytes.byteLength === 0) {
     problems.push(
       problem('disk/empty-image', 'A ROM image must contain at least one byte.', pointer),
     );
     return undefined;
   }
-  return { bytes, assetId: raw.assetId };
+  return { bytes, path: raw.path };
 }
 
 async function resolveBytes(

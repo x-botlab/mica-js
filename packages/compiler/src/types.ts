@@ -71,6 +71,16 @@ export interface ExecutionHost {
    * opt into `CompileOptions.bindResources` do not need it.
    */
   bind?(specs: readonly (readonly [string, string])[]): readonly ResourceHandle[];
+  bindDirect?(specs: readonly (readonly [string, string])[]): DirectResumableResources;
+}
+
+export interface DirectResumableResources {
+  readonly states: unknown[];
+  readonly stateIndices: Int32Array;
+  readonly pins: readonly ({ sample: unknown; intent: unknown } | undefined)[];
+  readonly pinSlots: Int32Array;
+  readonly deferred: Uint8Array;
+  markPin(slot: number): void;
 }
 
 export type CompiledBody = (
@@ -99,6 +109,10 @@ export interface ResumableFrame {
   value: unknown;
   /** Per-instance resource handles, bound on the first run of this frame. */
   resources?: readonly ResourceHandle[];
+  /** Flat direct resource banks aligned 1-to-1 with `resources`, when `directResources` is enabled. */
+  direct?: DirectResumableResources | null | undefined;
+  /** Per-frame memoized constant resistor intents when `hoistConstResistors` is enabled. */
+  constIntents?: unknown[] | undefined;
 }
 
 /** Returns true when the body suspended, false when it completed. */
@@ -127,6 +141,10 @@ export interface ResumableProgram {
 export interface ResumableCompileOptions extends CompileOptions {
   /** Prove eligible top-level loops and expose `ResumableProgram.batchLoops`. */
   readonly batchLoops?: boolean;
+  /** Memoize statically valid constant resistor intents per frame and fold empty/single-resistor combines. */
+  readonly hoistConstResistors?: boolean;
+  /** Emit flat typed-bank fast paths backed by `ExecutionHost.bindDirect` alongside `R[index]`. */
+  readonly directResources?: boolean;
 }
 
 export type CompiledComputation = (host: ExecutionHost) => unknown;
@@ -210,12 +228,23 @@ export interface DirectJitDelay {
   };
 }
 
+/** Constant sample snapshot bound for statically determined power/reference pins. */
+export interface DirectJitPinSample {
+  readonly voltage: number | null;
+  readonly level: 'low' | 'high' | 'unknown';
+  readonly status: 'valid' | 'floating';
+}
+
 /** Static numeric bank layout plus runtime entry and write-publication guards. */
 export interface DirectJitBinding {
   readonly states: ReadonlyMap<string, number>;
   readonly memories: ReadonlyMap<string, number>;
   /** Optional pin name → slot index table for direct sample reads and intent writes. */
   readonly pins?: ReadonlyMap<string, number>;
+  /** Unobserved dead pins whose electrical publication can be elided. */
+  readonly deadPins?: ReadonlySet<string>;
+  /** Constant-voltage reference pins whose readSample resolves to compile-time constants. */
+  readonly constantPinSamples?: ReadonlyMap<string, DirectJitPinSample>;
   readonly pc: { readonly name: string; readonly index: number };
   /** Validated synchronous functions eligible for same-frame direct calls. */
   readonly functions?: ReadonlyMap<string, Extract<DeclarationIR, { kind: 'function' }>>;
@@ -225,6 +254,8 @@ export interface DirectJitBinding {
   readonly entryBlockedMemories?: ReadonlySet<string>;
   /** The runtime can apply executable-memory stores and invalidate code at the access site. */
   readonly trackCodeWrites?: boolean;
+  /** The runtime dynamically exits at instruction boundaries after tracked writes to entry-blocked states. */
+  readonly trackEntryBlockedStates?: boolean;
   /** Observed state slots: writes publish dynamically at the next instruction boundary. */
   readonly blockedStates?: ReadonlySet<string>;
   /** Observed memory slots: stores publish dynamically at the next instruction boundary. */
@@ -295,6 +326,7 @@ export interface DirectJitTiming {
  * host; methods retain the generic execution contract, including validation and snapshotting.
  */
 export interface DirectJitHost {
+  read?(resource: 'property' | 'const' | 'derived', name: string): unknown;
   send(name: string, value: unknown): void;
   sample(pin: unknown): unknown;
   intent(pin: unknown, value: unknown): void;
@@ -323,7 +355,7 @@ export interface DirectJitFrame {
   /** Optional per-frame cache for constant resistor intents. */
   resistors?: unknown[];
   /** Optional prebound pin-intent writer indexed by `DirectJitBinding.pins`. */
-  writePinIntent?: (pinIndex: number, value: unknown) => void;
+  writePinIntent?: (pinIndex: number, value: unknown, deferSample?: boolean) => void;
   /** Reusable bit words indexed by bank index >>> 5; clear before each invocation. */
   stateDirty: number[] | Int32Array;
   memoryDirty: number[] | Int32Array;
@@ -340,6 +372,14 @@ export interface DirectJitFrame {
   batchFallbackPc?: number | undefined;
   /** Publish host effects at the next nonzero elapse or instruction end before continuing. */
   publishPending?: boolean;
+  /** Fused switched-net transitions await synchronous DAG settlement at the next pause or boundary. */
+  fusedPending?: boolean;
+  /**
+   * Settle pending fused switched-net transitions at `time` without publishing a global
+   * checkpoint. Returns `true` when all targets stayed within the synchronous fused DAG and
+   * cleared `fusedPending`; returning `false` triggers fallback to `publishPending`.
+   */
+  settleFused?: (time: number) => boolean;
   /**
    * At a positive elapse strictly before the deadline, publish the suspended prefix
    * at `time`. Return true only if this instruction's suffix may run at `due`

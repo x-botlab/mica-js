@@ -34,13 +34,37 @@ export interface IAssetUploadRequest {
 export interface IAssetProvider {
   select(request: IAssetRequest): Promise<IAssetInfo | undefined>;
   read(assetId: string, signal: AbortSignal): Promise<Uint8Array>;
-  /** Returns a writable handle for the same project asset that `read` resolves. */
-  getFileHandle?(assetId: string): Promise<Pick<FileSystemFileHandle, 'createWritable'>>;
   /**
    * 写入用户上传的文件并返回可直接绑定的资产。宿主决定命名与替换规则；
    * 未实现时属性面板不提供上传入口。
    */
   upload?(request: IAssetUploadRequest): Promise<IAssetInfo | undefined>;
+}
+
+/** Selection of one existing file below the document's sibling `deviceData/` directory. */
+export interface IDeviceDataSelectRequest {
+  readonly signal: AbortSignal;
+}
+
+/** Import of one user file into the document's sibling `deviceData/` directory. */
+export interface IDeviceDataImportRequest {
+  /** Original file name; the host normalizes it into a relative POSIX path. */
+  readonly name: string;
+  readonly bytes: Uint8Array;
+  readonly signal: AbortSignal;
+}
+
+/**
+ * Host access to the `deviceData/` directory next to the edited `.sch` (RFC 0029).
+ *
+ * `read` and `write` back run preparation and the end-of-run save. `select` and `import` back the
+ * editor's property entry and return a normalized directory-relative POSIX path.
+ */
+export interface IDeviceDataProvider {
+  read(path: string, signal?: AbortSignal): Promise<Uint8Array>;
+  write(path: string, bytes: Uint8Array): Promise<void>;
+  select(request: IDeviceDataSelectRequest): Promise<string | undefined>;
+  import?(request: IDeviceDataImportRequest): Promise<string | undefined>;
 }
 
 export type { DeviceRegistry as IDeviceProvider } from '@mica-js/document/fused';

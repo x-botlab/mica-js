@@ -1,6 +1,6 @@
 {
   "sizing": "physical",
-  "bounds": { "x": 0, "y": 0, "width": 199.274545, "height": 142.470909 },
+  "bounds": { "x": 0, "y": -12.930909, "width": 212.205455, "height": 178.492727 },
   "bodyBounds": { "x": 0, "y": 0, "width": 199.274545, "height": 142.470909 },
   "bodyImage": "body.png",
   "pins": {},

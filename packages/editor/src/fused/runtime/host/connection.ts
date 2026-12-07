@@ -43,6 +43,7 @@ export interface IFusedConnectionOptions {
   /** Element that hosts the two hidden sandbox iframes. */
   readonly container?: HTMLElement;
   readonly resolveResource?: ResourceResolver;
+  readonly readDisk?: import('@mica-js/sdk/fused').DiskReader;
   readonly writeDisk?: DiskWriter;
   readonly programs?: ProgramSources;
   readonly onDiagnostic?: (diagnostic: RuntimeDiagnostic, source: FusedLogSource) => void;
@@ -206,9 +207,13 @@ function registerHostServices(endpoint: RpcEndpoint, options: IFusedConnectionOp
         }
         return (await options.resolveResource(request)).slice();
       },
-      async writeDisk(assetId, bytes) {
+      async readDisk(path) {
+        if (options.readDisk === undefined) throw new Error('No deviceData reader is configured.');
+        return (await options.readDisk(path)).slice();
+      },
+      async writeDisk(path, bytes) {
         if (options.writeDisk === undefined) throw new Error('No disk writer is configured.');
-        await options.writeDisk(assetId, bytes);
+        await options.writeDisk(path, bytes);
       },
       async resolveProgramProject(id, target) {
         if (!options.programs?.projects) throw new Error('No program project provider configured.');

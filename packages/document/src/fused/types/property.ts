@@ -40,7 +40,20 @@ export type ProgramFileReference = FirmwareFileReference;
 export type ProgramReference = ProgramFileReference | ProgramProjectReference;
 
 /**
- * Instance property value stored in `FusedInstance.properties` (RFC 0024): a scalar, a resource
- * reference, a firmware reference, or `null` for an explicitly cleared nullable property.
+ * Device data file next to the schematic (RFC 0024 / RFC 0029).
+ *
+ * `path` is a directory-root relative POSIX path inside the document's sibling `deviceData/`
+ * directory. A `disk` property accepts only this reference for a non-null value.
  */
-export type PropertyValue = string | number | boolean | null | ResourceReference | ProgramReference;
+export interface DeviceDataReference {
+  readonly mode: 'deviceData';
+  readonly path: string;
+}
+
+/**
+ * Instance property value stored in `FusedInstance.properties` (RFC 0024): a scalar, a resource
+ * reference, a firmware reference, a device data reference, or `null` for an explicitly cleared
+ * nullable property.
+ */
+export type PropertyValue =
+  string | number | boolean | null | ResourceReference | ProgramReference | DeviceDataReference;

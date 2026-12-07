@@ -6,8 +6,7 @@ import type {
   UnifiedDeviceManifest,
 } from '@mica-js/document/fused';
 import type { MemoryProgram, ProgramFiles, ProgramSources } from '@mica-js/sdk/fused';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createAssetDiskWriter } from '../providers/disk';
+import { afterEach, describe, expect, it } from 'vitest';
 import { startFusedDisplayGuest } from './display/guest';
 import { createFusedRuntime } from './host/runtime';
 import type {
@@ -266,7 +265,7 @@ async function start(
     readonly diagnostics?: Array<{ code: string; message: string; instanceId?: string }>;
     readonly views?: CapturedView[];
     readonly createModel?: Parameters<typeof workbench>[1];
-    readonly resources?: Pick<IFusedRuntimeOptions, 'resolveResource' | 'writeDisk'>;
+    readonly resources?: Pick<IFusedRuntimeOptions, 'resolveResource' | 'readDisk' | 'writeDisk'>;
   } = {},
 ): Promise<IFusedRuntime> {
   const { document, registry } = await fixture(options.overrides, options.manifest);
@@ -288,11 +287,11 @@ async function start(
 }
 
 describe('fused presentation props', () => {
-  it('loads a read-only disk by asset identity without requiring a file extension', async () => {
+  it('loads a read-only disk by deviceData path without requiring a file extension', async () => {
     const bytes = Uint8Array.of(1, 2, 3);
-    const requests: unknown[] = [];
+    const requests: string[] = [];
     const modelImages: unknown[] = [];
-    const reference = { mode: 'asset', assetId: 'rom-id', name: 'rom' } as const;
+    const reference = { mode: 'deviceData', path: 'rom' } as const;
     const runtime = await start('run', {
       manifest: {
         ...ASSET_MANIFEST,
@@ -305,16 +304,14 @@ describe('fused presentation props', () => {
         return emptyModel();
       },
       resources: {
-        resolveResource: async (request) => {
-          requests.push(request);
+        readDisk: async (path) => {
+          requests.push(path);
           return bytes;
         },
       },
     });
 
-    expect(requests).toEqual([
-      { instanceId: INSTANCE_ID, property: 'rom', kind: 'disk', reference },
-    ]);
+    expect(requests).toEqual(['rom']);
     expect(bytesOf(runtime.display.instances[0]!.props, 'rom')).toEqual([1, 2, 3]);
     expect(modelImages[0]).not.toBeInstanceOf(Uint8Array);
     expect(Array.from(modelImages[0] as ArrayLike<number>)).toEqual([1, 2, 3]);
@@ -343,53 +340,103 @@ describe('fused presentation props', () => {
           return emptyModel();
         },
       }),
-    ).rejects.toThrow('A disk requires a host asset reference.');
+    ).rejects.toThrow('A disk requires a {"mode": "deviceData", "path": ...} reference.');
     expect(diagnostics).toContainEqual(
       expect.objectContaining({ code: 'schema/invalid-value', instanceId: INSTANCE_ID }),
     );
     expect(modelsCreated).toBe(0);
   });
 
+  it('rejects two writable disks that target the same deviceData path', async () => {
+    const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
+    await expect(
+      start('run', {
+        diagnostics,
+        manifest: {
+          ...ASSET_MANIFEST,
+          model: { entry: 'model.js' },
+          properties: {
+            rom: { type: 'disk', access: 'read-write', nullable: true, default: null },
+          },
+        },
+        overrides: {
+          [INSTANCE_ID]: { rom: { mode: 'deviceData', path: 'shared.bin' } },
+          [OTHER_ID]: { rom: { mode: 'deviceData', path: 'shared.bin' } },
+        },
+        resources: {
+          readDisk: async () => Uint8Array.of(1),
+          writeDisk: async () => {},
+        },
+      }),
+    ).rejects.toThrow('A writable disk already targets this deviceData path');
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'disk/duplicate-target', instanceId: OTHER_ID }),
+    );
+  });
+
+  it('rejects a writable disk when the host has no deviceData writer', async () => {
+    const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
+    await expect(
+      start('run', {
+        diagnostics,
+        manifest: {
+          ...ASSET_MANIFEST,
+          model: { entry: 'model.js' },
+          properties: {
+            rom: { type: 'disk', access: 'read-write', nullable: true, default: null },
+          },
+        },
+        overrides: { [INSTANCE_ID]: { rom: { mode: 'deviceData', path: 'rom.bin' } } },
+        resources: { readDisk: async () => Uint8Array.of(1) },
+      }),
+    ).rejects.toThrow('No disk writer is configured.');
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'disk/write-unavailable', instanceId: INSTANCE_ID }),
+    );
+  });
+
+  it('rejects an empty deviceData image during preparation', async () => {
+    const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
+    await expect(
+      start('run', {
+        diagnostics,
+        manifest: {
+          ...ASSET_MANIFEST,
+          model: { entry: 'model.js' },
+          properties: { rom: { type: 'disk', nullable: true, default: null } },
+        },
+        overrides: { [INSTANCE_ID]: { rom: { mode: 'deviceData', path: 'empty.bin' } } },
+        resources: { readDisk: async () => new Uint8Array(0) },
+      }),
+    ).rejects.toThrow('A ROM image must contain at least one byte.');
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'disk/empty-image', instanceId: INSTANCE_ID }),
+    );
+  });
+
   it('keeps writable disk I/O at session boundaries and re-reads the saved image', async () => {
     let stored = Uint8Array.of(1, 2, 3);
     let reads = 0;
-    const lookups: string[] = [];
+    const writtenPaths: string[] = [];
     const writes: number[][] = [];
     const images: Uint8Array[] = [];
     let confirmWrite: (() => void) | undefined;
     let warming = true;
-    const writeDisk = createAssetDiskWriter({
-      async getFileHandle(id) {
-        lookups.push(id);
-        return {
-          async createWritable(options) {
-            expect(options).toEqual({ keepExistingData: false });
-            let pending: Uint8Array<ArrayBuffer>;
-            return {
-              async write(bytes) {
-                expect(bytes).toBeInstanceOf(Uint8Array);
-                pending = Uint8Array.from(bytes as Uint8Array);
-                writes.push([...pending]);
-              },
-              async close() {
-                await new Promise<void>((resolve) => {
-                  confirmWrite = resolve;
-                });
-                stored = pending;
-              },
-              async abort() {},
-            } as FileSystemWritableFileStream;
-          },
-        };
-      },
-    })!;
+    const writeDisk: import('@mica-js/sdk/fused').DiskWriter = async (path, bytes) => {
+      writtenPaths.push(path);
+      writes.push([...bytes]);
+      await new Promise<void>((resolve) => {
+        confirmWrite = resolve;
+      });
+      stored = bytes.slice();
+    };
     const runtime = await start('edit', {
       manifest: {
         ...ASSET_MANIFEST,
         model: { entry: 'model.js' },
         properties: { rom: { type: 'disk', access: 'read-write', nullable: true, default: null } },
       },
-      overrides: { [INSTANCE_ID]: { rom: { mode: 'asset', assetId: 'rom', name: 'rom' } } },
+      overrides: { [INSTANCE_ID]: { rom: { mode: 'deviceData', path: 'rom.bin' } } },
       createModel({ props }) {
         if (props['rom'] instanceof Uint8Array) {
           if (warming) props['rom'][0] = 99;
@@ -398,7 +445,7 @@ describe('fused presentation props', () => {
         return emptyModel();
       },
       resources: {
-        resolveResource: async () => {
+        readDisk: async () => {
           reads += 1;
           return stored;
         },
@@ -422,7 +469,7 @@ describe('fused presentation props', () => {
     expect(images.at(-1)).toBe(first);
     expect(reads).toBe(beforeRun + 1);
     expect(writes).toEqual([]);
-    expect(lookups).toEqual([]);
+    expect(writtenPaths).toEqual([]);
 
     let stopped = false;
     const stop = runtime.prepareDisplay({ mode: 'edit' }).then(() => {
@@ -430,7 +477,7 @@ describe('fused presentation props', () => {
     });
     await expect.poll(() => writes).toEqual([[42, 2, 3]]);
     expect(stopped).toBe(false);
-    expect(lookups).toEqual(['rom']);
+    expect(writtenPaths).toEqual(['rom.bin']);
     expect([...stored]).toEqual([1, 2, 3]);
     confirmWrite!();
     await stop;
@@ -451,29 +498,11 @@ describe('fused presentation props', () => {
         [42, 84, 3],
       ]);
     expect(closed).toBe(false);
-    expect(lookups).toEqual(['rom', 'rom']);
+    expect(writtenPaths).toEqual(['rom.bin', 'rom.bin']);
     expect([...stored]).toEqual([42, 2, 3]);
     confirmWrite!();
     await close;
     expect([...stored]).toEqual([42, 84, 3]);
-  });
-
-  it('aborts the project file stream when saving a disk fails', async () => {
-    const failure = new Error('Project file write failed');
-    const stream = {
-      write: vi.fn().mockRejectedValue(failure),
-      close: vi.fn(),
-      abort: vi.fn().mockResolvedValue(undefined),
-    };
-    const writeDisk = createAssetDiskWriter({
-      getFileHandle: async () => ({
-        createWritable: async () => stream as unknown as FileSystemWritableFileStream,
-      }),
-    })!;
-
-    await expect(writeDisk('rom', Uint8Array.of(1))).rejects.toBe(failure);
-    expect(stream.abort).toHaveBeenCalledWith(failure);
-    expect(stream.close).not.toHaveBeenCalled();
   });
 
   it('passes targeted program sources over RPC and reconstructs independent filesystem snapshots', async () => {

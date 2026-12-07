@@ -18,6 +18,7 @@ export {
   isPinId,
   isCodiconName,
   isNameSegment,
+  deviceDataPathProblem,
   packagePathProblem,
   projectPathProblem,
 } from './rules';
@@ -62,6 +63,7 @@ export type {
   ProgramFileReference,
   ProgramProjectReference,
   ProgramReference,
+  DeviceDataReference,
   PropertyValue,
   FusedDocumentVersion,
   DeviceDependency,

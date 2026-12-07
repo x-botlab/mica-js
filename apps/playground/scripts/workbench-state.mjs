@@ -7,7 +7,7 @@
  * - 模型必须恰有一个「无参、返回 binary」的方法与一个 binary 事件，宿主才知道读取与订阅入口；
  * - 多属性或多候选无法唯一配对，宁可不提供种子，也不把映像写到错误的属性上。
  *
- * `disk` 属性的持久化由宿主的资产提供者负责，不属于种子槽。
+ * `disk` 属性的持久化由宿主的 `deviceData/` 读写入口负责，不属于种子槽。
  */
 export function stateSeeds(manifest) {
   const binaries = Object.entries(manifest.properties ?? {})

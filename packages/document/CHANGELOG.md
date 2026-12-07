@@ -1,5 +1,18 @@
 # @mica-js/document
 
+## 0.7.0
+
+### Minor Changes
+
+- d56d435: 将 `DeviceDataReference.mode` 从 `device-data` 改为 `deviceData`，目录名同步为 `deviceData/`；不保留旧值兼容。
+
+## 0.6.0
+
+### Minor Changes
+
+- f95b814: `disk` 属性改用文档同级 `device-data/` 镜像：`.sch` 引用为 `{ "mode": "device-data", "path": ... }`，运行时通过 `readDisk` / `writeDisk` 按路径读取与回写；编辑器属性面板从宿主的 `device-data` 提供者选择或导入镜像，并在仿真结束时等待原路径写回完成。原先的资产库 `mode: "asset"` 磁盘引用不再接受。
+- a325ed7: 新增模块级 3D 场景文档入口，支持锁定器件包、保存根位姿、挂载到实例或刚体、逐触点接线及导线颜色，以及原子模板插入和撤销重做。
+
 ## 0.5.0
 
 ### Minor Changes

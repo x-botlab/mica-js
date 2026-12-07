@@ -105,6 +105,11 @@ export function projectPathProblem(path: string): string | undefined {
   return relativePathProblem(path, 'project root');
 }
 
+/** `deviceData` directory relative POSIX file path problem, or `undefined` when well formed. */
+export function deviceDataPathProblem(path: string): string | undefined {
+  return relativePathProblem(path, 'deviceData directory');
+}
+
 function relativePathProblem(path: string, root: string): string | undefined {
   if (path.length === 0) {
     return 'must not be empty';

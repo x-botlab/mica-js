@@ -11,7 +11,11 @@ export function createCt117eCircuit({ id, version, integrity }) {
         device: id,
         designator: 'U1',
         placement: { x: 0, y: 0, rotation: 0 },
-        properties: { clockFrequency: 80_000_000, firmware: assets.ct117eFirmware },
+        properties: {
+          clockFrequency: 80_000_000,
+          firmware: assets.ct117eFirmware,
+          eepromImage: { mode: 'deviceData', path: 'U2_EEPROM.bin' },
+        },
       },
     ],
     nodes: [],
