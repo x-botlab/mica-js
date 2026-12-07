@@ -19,6 +19,7 @@ import type {
   DirectJitFrame,
   DirectJitInstruction,
   DirectJitLoopCandidate,
+  DirectJitPinSample,
   DirectJitProgram,
   DirectJitReason,
   DirectJitRunResult,
@@ -286,10 +287,14 @@ interface ShareStamp {
   readonly invalid: boolean;
 }
 
+type ConstantSampleTuple = readonly [string, number | null, string, string];
+
 interface BindingFingerprint {
   readonly states: readonly (readonly [string, number])[];
   readonly memories: readonly (readonly [string, number])[];
   readonly pins: readonly (readonly [string, number])[] | undefined;
+  readonly deadPins: readonly string[] | undefined;
+  readonly constantPinSamples: readonly ConstantSampleTuple[] | undefined;
   readonly pcName: string;
   readonly pcIndex: number;
   readonly host: boolean;
@@ -320,6 +325,8 @@ interface ArtifactBindingDescriptor {
   readonly states: readonly (readonly [string, number])[];
   readonly memories: readonly (readonly [string, number])[];
   readonly pins: readonly (readonly [string, number])[] | undefined;
+  readonly deadPins: readonly string[] | undefined;
+  readonly constantPinSamples: readonly ConstantSampleTuple[] | undefined;
   readonly pcName: string;
   readonly pcIndex: number;
   readonly host: boolean;
@@ -789,6 +796,8 @@ function artifactBindingContext(
     states: sortedPairs(fingerprint.states)!,
     memories: sortedPairs(fingerprint.memories)!,
     pins: sortedPairs(fingerprint.pins),
+    deadPins: sortedNames(fingerprint.deadPins),
+    constantPinSamples: fingerprint.constantPinSamples,
     pcName: fingerprint.pcName,
     pcIndex: fingerprint.pcIndex,
     host: fingerprint.host,
@@ -1048,11 +1057,39 @@ function artifactShardFactory(
   return { source, factory, reused: false };
 }
 
+function sortedConstantSamples(
+  samples: ReadonlyMap<string, DirectJitPinSample> | undefined,
+): readonly ConstantSampleTuple[] | undefined {
+  if (samples === undefined || samples.size === 0) return undefined;
+  return [...samples]
+    .sort(comparePairs)
+    .map(([pin, sample]) => [pin, sample.voltage, sample.level, sample.status]);
+}
+
+function sameConstantSamples(
+  left: readonly ConstantSampleTuple[] | undefined,
+  right: readonly ConstantSampleTuple[] | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined || left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    const a = left[index]!;
+    const b = right[index]!;
+    if (a[0] !== b[0] || !Object.is(a[1], b[1]) || a[2] !== b[2] || a[3] !== b[3]) return false;
+  }
+  return true;
+}
+
 function bindingFingerprint(binding: DirectJitBinding): BindingFingerprint {
   return {
     states: [...binding.states],
     memories: [...binding.memories],
     pins: binding.pins === undefined ? undefined : [...binding.pins],
+    deadPins:
+      binding.deadPins === undefined || binding.deadPins.size === 0
+        ? undefined
+        : [...binding.deadPins].sort(),
+    constantPinSamples: sortedConstantSamples(binding.constantPinSamples),
     pcName: binding.pc.name,
     pcIndex: binding.pc.index,
     host: binding.host === true,
@@ -1137,6 +1174,8 @@ function sameBinding(left: BindingFingerprint, right: BindingFingerprint): boole
     samePairs(left.states, right.states) &&
     samePairs(left.memories, right.memories) &&
     sameOptionalPairs(left.pins, right.pins) &&
+    sameNames(left.deadPins, right.deadPins) &&
+    sameConstantSamples(left.constantPinSamples, right.constantPinSamples) &&
     sameNames(left.blockedStates, right.blockedStates) &&
     sameNames(left.blockedMemories, right.blockedMemories) &&
     sameNames(left.entryBlockedStates, right.entryBlockedStates) &&
@@ -2320,21 +2359,23 @@ function residentStepFinish(
   const finishCheckpoint = (empty: boolean): string =>
     state?.checkpoint(`F.finishCheckpoint?.(deadline, ${empty})`) ??
     `F.finishCheckpoint?.(deadline, ${empty})`;
+  const settleFused = state?.checkpoint('F.settleFused?.(F.time)') ?? 'F.settleFused?.(F.time)';
+  const settlePending = `if (F.fusedPending && !${settleFused}) F.publishPending = true; `;
   if (entry.duration === undefined) {
     // Zero-time blocks have no `elapsed()` site to checkpoint a dynamic publication. Settle
     // the instruction boundary here so a resident shard can continue without a scheduler hop.
     checkpoint =
       binding.host === true
-        ? `if (F.stopAfterInstruction) return "invalidated"; if (F.publishPending && ${finishCheckpoint(false)} !== true) return "invalidated"; `
-        : 'if (F.stopAfterInstruction || F.publishPending) return "invalidated"; ';
+        ? `if (F.stopAfterInstruction) return "invalidated"; ${settlePending}if (F.publishPending && ${finishCheckpoint(false)} !== true) return "invalidated"; `
+        : 'if (F.stopAfterInstruction || F.publishPending || F.fusedPending) return "invalidated"; ';
   } else {
     checkpoint = emptyInline
       ? entry.dynamicDuration
-        ? 'if (F.publishPending) return "invalidated"; '
+        ? `${settlePending}if (F.publishPending) return "invalidated"; `
         : ''
       : binding.host
-        ? `if (F.stopAfterInstruction && !${finishCheckpoint(entry.suffix.length === 0)}) return "invalidated"; if (F.publishPending) return "invalidated"; `
-        : 'if (F.stopAfterInstruction || F.publishPending) return "invalidated"; ';
+        ? `if (F.stopAfterInstruction && !${finishCheckpoint(entry.suffix.length === 0)}) return "invalidated"; ${settlePending}if (F.publishPending) return "invalidated"; `
+        : 'if (F.stopAfterInstruction || F.publishPending || F.fusedPending) return "invalidated"; ';
   }
   const pcCheck =
     'if (!(typeof pc === "number" && pc < Infinity && pc > -Infinity)) H.checkPc(pc);';
@@ -2349,7 +2390,7 @@ function residentStepFinish(
 
 function residentResumeFinish(stop: boolean, pcIndex: number): string {
   if (stop) return 'return "stopped";';
-  return `if (F.stopAfterInstruction || F.publishPending) return "invalidated"; const pc = S[${pcIndex}]; if (!(typeof pc === "number" && pc < Infinity && pc > -Infinity)) H.checkPc(pc); return pc;`;
+  return `if (F.stopAfterInstruction || F.publishPending || F.fusedPending) return "invalidated"; const pc = S[${pcIndex}]; if (!(typeof pc === "number" && pc < Infinity && pc > -Infinity)) H.checkPc(pc); return pc;`;
 }
 
 // The lowering pass records frame operands before register compaction. Control
@@ -2590,6 +2631,17 @@ function residentShardProgram(
     lines.push(
       'function pauseInline(F, deadline, resume, positive) {',
       'F.resume = resume;',
+      'if (F.fusedPending && positive) {',
+      'if (F.settleFused?.(F.time)) {',
+      'if (F.due < deadline && !F.publishPending) {',
+      'F.resume = 0;',
+      'F.time = F.due;',
+      'return undefined;',
+      '}',
+      '} else {',
+      'F.publishPending = true;',
+      '}',
+      '}',
       'if (F.due < deadline && F.publishCheckpoint?.()) {',
       'F.resume = 0;',
       'F.time = F.due;',
@@ -2834,24 +2886,29 @@ function elapsed(
     return [
       `${state === undefined ? due : 'const due'} = ${time} + ${duration};`,
       `if (${due} > 7200000000000000) throw new RangeError("Time out of range");`,
-      `if ((F.publishPending${positive}) || ${due} >= deadline) {`,
+      `if (((F.publishPending || F.fusedPending)${positive}) || ${due} >= deadline) {`,
       ...(state === undefined ? [] : ['F.due = due;']),
       `const paused = ${state?.checkpoint(call) ?? call};`,
       'if (paused !== undefined) return paused;',
       `} else ${time} = ${due};`,
     ];
   }
+  const settleFused = state?.checkpoint('F.settleFused?.(F.time)') ?? 'F.settleFused?.(F.time)';
   return [
     `${state === undefined ? due : 'const due'} = ${time} + ${duration};`,
     `if (${due} > 7200000000000000) throw new RangeError("Time out of range");`,
-    `if ((F.publishPending${positive}) || ${due} >= deadline) {`,
+    `if (((F.publishPending || F.fusedPending)${positive}) || ${due} >= deadline) {`,
     ...(state === undefined ? [] : ['F.due = due;']),
     `F.resume = ${resumeId};`,
     // Inside this split, due < deadline implies a publication. The callback may
     // clear publishPending even when it rejects, so that case must still suspend.
     ...(checkpoint
       ? [
-          `if (${due} < deadline && ${state?.checkpoint('F.publishCheckpoint?.()') ?? 'F.publishCheckpoint?.()'}) {`,
+          `if (F.fusedPending${positive} && !${settleFused}) F.publishPending = true;`,
+          `if (${due} < deadline && !F.publishPending) {`,
+          'F.resume = 0;',
+          ...(emptyInline ? [`${time} = ${due};`] : []),
+          `} else if (${due} < deadline && ${state?.checkpoint('F.publishCheckpoint?.()') ?? 'F.publishCheckpoint?.()'}) {`,
           'F.resume = 0;',
           ...(emptyInline
             ? [
@@ -2866,7 +2923,7 @@ function elapsed(
     ...entry.slots.map((slot, slotIndex) => `L[${slotIndex}] = ${slot};`),
     checkpoint
       ? `if (${due} < deadline || (F.publishPending${positive})) return "invalidated";`
-      : `if (F.publishPending${positive}) return "invalidated";`,
+      : `if ((F.publishPending || F.fusedPending)${positive}) return "invalidated";`,
     `${time} = deadline;`,
     'return "deadline";',
     ...(checkpoint ? ['}'] : []),
@@ -2877,13 +2934,13 @@ function elapsed(
 function finish(stop: boolean): string {
   return stop
     ? 'return "stopped";'
-    : 'if (F.stopAfterInstruction || F.publishPending) return "invalidated"; continue;';
+    : 'if (F.stopAfterInstruction || F.publishPending || F.fusedPending) return "invalidated"; continue;';
 }
 
 function splitFinish(stop: boolean): string {
   return stop
     ? 'return "stopped";'
-    : 'if (F.stopAfterInstruction || F.publishPending) return "invalidated"; return "next";';
+    : 'if (F.stopAfterInstruction || F.publishPending || F.fusedPending) return "invalidated"; return "next";';
 }
 
 /**
@@ -2910,7 +2967,7 @@ function stepFinish(
   if (stop) return 'return "stopped";';
   const inside = lower === undefined ? `pc <= ${upper}` : `pc <= ${upper} && pc > ${lower}`;
   // The finite-number guard is inlined: a call per instruction costs more than the test.
-  return `if (F.stopAfterInstruction || F.publishPending) return "invalidated"; pc = S[${pcIndex}]; if (!(typeof pc === "number" && pc < Infinity && pc > -Infinity)) H.checkPc(pc); if (${inside}) continue; return "next";`;
+  return `if (F.stopAfterInstruction || F.publishPending || F.fusedPending) return "invalidated"; pc = S[${pcIndex}]; if (!(typeof pc === "number" && pc < Infinity && pc > -Infinity)) H.checkPc(pc); if (${inside}) continue; return "next";`;
 }
 
 function dirty(bank: 'SD' | 'MD', index: number): string {
@@ -2962,6 +3019,69 @@ function redirectInOperation(operation: OperationIR): boolean {
     default:
       return false;
   }
+}
+
+/** Whether `region` or any statically reachable callee reads a non-constant pin sample or derived declaration. */
+function regionReadsSample(
+  region: RegionIR,
+  functions?: ReadonlyMap<string, DirectFunctionIR>,
+  constantPinSamples?: ReadonlyMap<string, DirectJitPinSample>,
+  visited: Set<string> = new Set(),
+): boolean {
+  const visit = (sub: RegionIR): boolean => {
+    for (const operation of sub.operations) {
+      switch (operation.kind) {
+        case 'readSample':
+          if (operation.pin.kind === 'pin' && constantPinSamples?.has(operation.pin.name)) break;
+          return true;
+        case 'read':
+          if (operation.resource === 'derived') return true;
+          break;
+        case 'call':
+        case 'callValue': {
+          if (functions === undefined) return true;
+          const callee = functions.get(operation.name);
+          if (callee === undefined) return true;
+          if (!visited.has(operation.name)) {
+            visited.add(operation.name);
+            if (visit(callee.body)) return true;
+          }
+          break;
+        }
+        case 'if':
+          if (visit(operation.yes) || (operation.no !== undefined && visit(operation.no)))
+            return true;
+          break;
+        case 'match':
+          if (
+            operation.arms.some((arm) => visit(arm.body)) ||
+            (operation.otherwise !== undefined && visit(operation.otherwise))
+          )
+            return true;
+          break;
+        case 'while':
+          if (visit(operation.test.body) || visit(operation.body)) return true;
+          break;
+        case 'loop':
+          if (visit(operation.body)) return true;
+          break;
+        case 'and':
+        case 'or':
+          if (visit(operation.right.body)) return true;
+          break;
+        case 'select':
+          if (visit(operation.yes.body) || visit(operation.no.body)) return true;
+          break;
+        case 'assert':
+          if (operation.message !== undefined && visit(operation.message.body)) return true;
+          break;
+        default:
+          break;
+      }
+    }
+    return false;
+  };
+  return visit(region);
 }
 
 class Instruction {
@@ -3084,6 +3204,14 @@ class Instruction {
    * than one.
    */
   private readonly folded = new Map<number, Folded>();
+  /** Folded optional null (`none`) results originating from constant samples. */
+  private readonly foldedNulls = new Set<number>();
+  /** Static sample snapshots bound from constant-voltage net pins. */
+  private readonly constantSamples = new Map<number, DirectJitPinSample>();
+  /** Extended constant table populated lazily when constantPinSamples unlock downstream folding. */
+  private dynamicConstants?: Map<number, Primitive>;
+  /** SSA result IDs derived from constantPinSamples, so unrelated nonNull/optional ops stay untouched. */
+  private sampleDerived?: Set<number>;
   /** Constant values the reference analyzer proved for this body; undefined if it declined. */
   private constants?: ReadonlyMap<number, Primitive>;
   /** Slots this block writes; the runtime barrier is emitted from these indices. */
@@ -3098,6 +3226,7 @@ class Instruction {
   /** Slot holding the duration of whichever exit path ran. */
   private exitDuration: string | undefined;
   private labels = 0;
+  private deferPinPublish = false;
 
   constructor(
     private readonly binding: DirectJitBinding,
@@ -3113,16 +3242,25 @@ class Instruction {
       type.kind === 'number' || type.kind === 'bool';
     if (fn.params.some(({ type }) => !scalar(type)) || (fn.returns && !scalar(fn.returns)))
       throw unsupported;
-    this.constants = constantsOf(fn.body);
-    this.region(fn.body, this.prefix);
-    // Loops in instructions use special publication fences; decline them in helpers.
-    if (this.isolated) throw unsupported;
-    this.compact();
-    const params = fn.params.map((_, index) => `a${index}`);
-    const lines = [...prelude(this.slots), ...this.prefix];
-    const source = `"use strict"; return function(F${params.map((param) => `,${param}`).join('')}) {\n${lines.join('\n')}\n};`;
-    this.functionSourceSize = source.length;
-    return new Function('C', 'H', source)(Object.freeze([...constants]), helpers);
+    this.deferPinPublish = regionReadsSample(
+      fn.body,
+      this.binding.functions,
+      this.binding.constantPinSamples,
+    );
+    try {
+      this.constants = constantsOf(fn.body);
+      this.region(fn.body, this.prefix);
+      // Loops in instructions use special publication fences; decline them in helpers.
+      if (this.isolated) throw unsupported;
+      this.compact();
+      const params = fn.params.map((_, index) => `a${index}`);
+      const lines = [...prelude(this.slots), ...this.prefix];
+      const source = `"use strict"; return function(F${params.map((param) => `,${param}`).join('')}) {\n${lines.join('\n')}\n};`;
+      this.functionSourceSize = source.length;
+      return new Function('C', 'H', source)(Object.freeze([...constants]), helpers);
+    } finally {
+      this.deferPinPublish = false;
+    }
   }
 
   compile(instruction: DirectJitInstruction): this {
@@ -3134,6 +3272,11 @@ class Instruction {
       );
     }
     this.nextPcValue = instruction.nextPc;
+    this.deferPinPublish = regionReadsSample(
+      instruction.body,
+      this.binding.functions,
+      this.binding.constantPinSamples,
+    );
     const shape = shapeOf(instruction.body);
     this.constants = shape.constants;
     this.operations = shape.operations;
@@ -3257,6 +3400,7 @@ class Instruction {
     this.residentSize = this.computeResidentSize();
     this.statements = statements;
     this.selects = selects;
+    this.deferPinPublish = false;
     return this;
   }
 
@@ -3711,7 +3855,12 @@ class Instruction {
 
   /** A compiled value: its slot when it has one, otherwise the inlined literal text. */
   private expressionOf(id: number): string | undefined {
-    return this.values.get(id) ?? this.folded.get(id)?.text;
+    const existing = this.values.get(id) ?? this.folded.get(id)?.text;
+    if (existing !== undefined) return existing;
+    if (this.foldedNulls.has(id)) return 'null';
+    const sample = this.constantSamples.get(id);
+    if (sample !== undefined) return this.capture(sample);
+    return undefined;
   }
 
   /**
@@ -3751,11 +3900,100 @@ class Instruction {
           return this.foldConstant(operation.result, constant.value);
         return false;
       }
+      case 'readSample': {
+        if (operation.pin.kind !== 'pin') return false;
+        const sample = this.binding.constantPinSamples?.get(operation.pin.name);
+        if (sample === undefined) return false;
+        this.constantSamples.set(operation.result, sample);
+        this.ensureDynamicConstants();
+        this.foldedOperations++;
+        return true;
+      }
+      case 'field': {
+        const sample = this.constantSamples.get(operation.value);
+        if (sample === undefined) return false;
+        this.markSampleDerived(operation.result);
+        if (operation.field === 'voltage') {
+          if (sample.voltage === null) {
+            this.foldedNulls.add(operation.result);
+            this.recordDynamicConstant(operation.result, null);
+            this.foldedOperations++;
+            return true;
+          }
+          return this.foldConstant(operation.result, sample.voltage);
+        }
+        if (operation.field === 'level') return this.foldConstant(operation.result, sample.level);
+        if (operation.field === 'status') return this.foldConstant(operation.result, sample.status);
+        return false;
+      }
+      case 'isNone': {
+        if (!this.sampleDerived?.has(operation.value)) return false;
+        if (this.foldedNulls.has(operation.value)) {
+          this.booleanResults.add(operation.result);
+          this.markSampleDerived(operation.result);
+          return this.foldConstant(operation.result, true);
+        }
+        const foldedVal = this.dynamicConstants?.get(operation.value);
+        if (foldedVal !== undefined) {
+          this.booleanResults.add(operation.result);
+          this.markSampleDerived(operation.result);
+          return this.foldConstant(operation.result, false);
+        }
+        return false;
+      }
+      case 'nonNull': {
+        if (!this.sampleDerived?.has(operation.value) || this.foldedNulls.has(operation.value))
+          return false;
+        const foldedVal = this.dynamicConstants?.get(operation.value);
+        if (foldedVal === undefined || foldedVal === null) return false;
+        this.markSampleDerived(operation.result);
+        return this.foldConstant(operation.result, foldedVal);
+      }
+      case 'optional': {
+        if (!this.sampleDerived?.has(operation.value)) return false;
+        this.markSampleDerived(operation.result);
+        if (this.foldedNulls.has(operation.value)) {
+          this.foldedNulls.add(operation.result);
+          this.recordDynamicConstant(operation.result, null);
+          this.foldedOperations++;
+          return true;
+        }
+        const foldedVal = this.dynamicConstants?.get(operation.value);
+        if (foldedVal !== undefined) return this.foldConstant(operation.result, foldedVal);
+        return false;
+      }
       case 'unary':
       case 'binary':
       case 'numeric': {
-        const value = this.constants?.get(operation.result);
-        return value === undefined ? false : this.foldConstant(operation.result, value);
+        const value =
+          this.constants?.get(operation.result) ??
+          (this.dynamicConstants !== undefined
+            ? fold(operation, this.dynamicConstants)?.value
+            : undefined);
+        if (value === undefined) return false;
+        if (this.dynamicConstants !== undefined && !this.constants?.has(operation.result))
+          this.markSampleDerived(operation.result);
+        if (typeof value === 'boolean') this.booleanResults.add(operation.result);
+        return this.foldConstant(operation.result, value);
+      }
+      case 'select': {
+        if (!this.sampleDerived?.has(operation.condition)) return false;
+        const cond = this.folded.get(operation.condition);
+        if (cond === undefined || typeof cond.value !== 'boolean') return false;
+        const taken = cond.value ? operation.yes : operation.no;
+        const dead = cond.value ? operation.no : operation.yes;
+        if (!this.canPruneDeadRegion(dead.body, true)) return false;
+        const value = this.foldPureValueRegion(taken.body);
+        if (value === undefined) return false;
+        this.markSampleDerived(operation.result);
+        if (value.value === null) {
+          this.foldedNulls.add(operation.result);
+          this.recordDynamicConstant(operation.result, null);
+          this.foldedOperations++;
+          return true;
+        }
+        if (typeof value.value === 'boolean') this.booleanResults.add(operation.result);
+        return this.foldConstant(operation.result, value.value);
       }
       case 'and':
       case 'or': {
@@ -3812,8 +4050,63 @@ class Instruction {
     return typeof val === 'boolean' ? val : undefined;
   }
 
+  private ensureDynamicConstants(): Map<number, Primitive> {
+    if (this.dynamicConstants !== undefined) return this.dynamicConstants;
+    const map = new Map<number, Primitive>(this.constants);
+    for (const [id, entry] of this.folded) map.set(id, entry.value);
+    for (const id of this.foldedNulls) map.set(id, null);
+    this.dynamicConstants = map;
+    return map;
+  }
+
+  private recordDynamicConstant(id: number, value: Primitive): void {
+    if (this.dynamicConstants !== undefined) this.dynamicConstants.set(id, value);
+  }
+
+  private markSampleDerived(id: number): void {
+    (this.sampleDerived ??= new Set()).add(id);
+  }
+
+  private foldPureValueRegion(region: RegionIR): { value: Primitive } | undefined {
+    const operations = region.operations;
+    const last = operations[operations.length - 1];
+    if (last?.kind !== 'yield') return undefined;
+    const localKnown = new Map<number, Primitive>(this.dynamicConstants ?? this.constants);
+    if (this.dynamicConstants === undefined) {
+      for (const [id, entry] of this.folded) localKnown.set(id, entry.value);
+      for (const id of this.foldedNulls) localKnown.set(id, null);
+    }
+    const localSamples = new Map<number, DirectJitPinSample>(this.constantSamples);
+    for (let index = 0; index < operations.length - 1; index++) {
+      const op = operations[index]!;
+      if (!('result' in op)) return undefined;
+      if (op.kind === 'readSample') {
+        if (op.pin.kind !== 'pin') return undefined;
+        const sample = this.binding.constantPinSamples?.get(op.pin.name);
+        if (sample === undefined) return undefined;
+        localSamples.set(op.result, sample);
+        continue;
+      }
+      if (op.kind === 'field') {
+        const sample = localSamples.get(op.value);
+        if (sample === undefined) return undefined;
+        if (op.field === 'voltage') localKnown.set(op.result, sample.voltage);
+        else if (op.field === 'level') localKnown.set(op.result, sample.level);
+        else if (op.field === 'status') localKnown.set(op.result, sample.status);
+        else return undefined;
+        continue;
+      }
+      const folded = fold(op, localKnown);
+      if (folded === undefined) return undefined;
+      localKnown.set(op.result, folded.value);
+    }
+    if (!localKnown.has(last.value)) return undefined;
+    return { value: localKnown.get(last.value)! };
+  }
+
   private foldConstant(id: number, value: Primitive): true {
     this.folded.set(id, { value, text: this.literal(value) });
+    this.recordDynamicConstant(id, value);
     this.foldedOperations++;
     return true;
   }
@@ -4190,7 +4483,7 @@ class Instruction {
       case 'readSample': {
         if (operation.pin.kind !== 'pin') throw unsupported;
         const pinIndex = this.binding.pins?.get(operation.pin.name);
-        if (validIndex(pinIndex)) {
+        if (validIndex(pinIndex) && !this.binding.deadPins?.has(operation.pin.name)) {
           assign(`P[${pinIndex}].sample`);
           break;
         }
@@ -4201,8 +4494,14 @@ class Instruction {
         if (operation.pin.kind !== 'pin') throw unsupported;
         const pinIndex = this.binding.pins?.get(operation.pin.name);
         if (validIndex(pinIndex)) {
+          if (this.binding.deadPins?.has(operation.pin.name) && !this.deferPinPublish) {
+            lines.push(`P[${pinIndex}].intent = ${this.value(operation.value)};`);
+            break;
+          }
           lines.push(
-            `${this.hostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)});`,
+            this.deferPinPublish
+              ? `${this.hostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)}, true);`
+              : `${this.hostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)});`,
           );
           break;
         }
@@ -4484,6 +4783,39 @@ class Instruction {
         break;
       }
       case 'select': {
+        const foldedCond = this.folded.get(operation.condition);
+        if (foldedCond !== undefined && typeof foldedCond.value === 'boolean') {
+          const taken = foldedCond.value ? operation.yes : operation.no;
+          const dead = foldedCond.value ? operation.no : operation.yes;
+          if (this.canPruneDeadRegion(dead.body, true)) {
+            const takenExpr = this.expression(taken);
+            if (takenExpr !== undefined) {
+              lines.push(`${result} = ${takenExpr};`);
+              const takenLast = taken.body.operations.at(-1);
+              if (
+                operation.type.kind === 'bool' &&
+                takenLast?.kind === 'yield' &&
+                this.isGuaranteedBoolean(takenLast.value)
+              ) {
+                this.booleanResults.add(operation.result);
+              }
+              break;
+            }
+            const label = `select${this.labels++}`;
+            lines.push(`${label}: {`);
+            this.region(taken.body, lines, { slot: result!, label });
+            lines.push('}');
+            const takenLast = taken.body.operations.at(-1);
+            if (
+              operation.type.kind === 'bool' &&
+              takenLast?.kind === 'yield' &&
+              this.isGuaranteedBoolean(takenLast.value)
+            ) {
+              this.booleanResults.add(operation.result);
+            }
+            break;
+          }
+        }
         const condition = this.condition(operation.condition);
         const yes = this.expression(operation.yes);
         const no = yes === undefined ? undefined : this.expression(operation.no);
@@ -4783,7 +5115,7 @@ function spanStepSource(
   const lines = [
     `function stepSpan${id}(F, deadline, pc) {`,
     ...prelude(registersOf(slots)),
-    'if (F.stopAfterInstruction || F.publishPending) return NORMAL(F, deadline, pc);',
+    'if (F.stopAfterInstruction || F.publishPending || F.fusedPending) return NORMAL(F, deadline, pc);',
   ];
   const timing = plan.timing;
   if (timing !== undefined) {
@@ -4870,7 +5202,7 @@ function loopFoldLines(plan: LoopPlan): string[] {
   const close: string[] = [];
   if (timing !== undefined) {
     lines.push(
-      'if (!F.stopAfterInstruction && !F.publishPending && Number.isSafeInteger(F.time)) {',
+      'if (!F.stopAfterInstruction && !F.publishPending && !F.fusedPending && Number.isSafeInteger(F.time)) {',
       `const foldElapsed = S[${timing.elapsed}], foldDeadline = S[${timing.deadline}];`,
       'if (typeof foldElapsed === "number" && Number.isSafeInteger(foldElapsed) && foldElapsed >= 0 && typeof foldDeadline === "number" && Number.isSafeInteger(foldDeadline) && foldDeadline >= 0) {',
       'let foldLimit = deadline;',
@@ -4887,7 +5219,7 @@ function loopFoldLines(plan: LoopPlan): string[] {
     close.push('}', '}', '}');
   } else {
     lines.push(
-      'if (!F.stopAfterInstruction && !F.publishPending && Number.isSafeInteger(deadline) && Number.isSafeInteger(F.time)) {',
+      'if (!F.stopAfterInstruction && !F.publishPending && !F.fusedPending && Number.isSafeInteger(deadline) && Number.isSafeInteger(F.time)) {',
     );
     close.push('}');
   }

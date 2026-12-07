@@ -228,12 +228,23 @@ export interface DirectJitDelay {
   };
 }
 
+/** Constant sample snapshot bound for statically determined power/reference pins. */
+export interface DirectJitPinSample {
+  readonly voltage: number | null;
+  readonly level: 'low' | 'high' | 'unknown';
+  readonly status: 'valid' | 'floating';
+}
+
 /** Static numeric bank layout plus runtime entry and write-publication guards. */
 export interface DirectJitBinding {
   readonly states: ReadonlyMap<string, number>;
   readonly memories: ReadonlyMap<string, number>;
   /** Optional pin name → slot index table for direct sample reads and intent writes. */
   readonly pins?: ReadonlyMap<string, number>;
+  /** Unobserved dead pins whose electrical publication can be elided. */
+  readonly deadPins?: ReadonlySet<string>;
+  /** Constant-voltage reference pins whose readSample resolves to compile-time constants. */
+  readonly constantPinSamples?: ReadonlyMap<string, DirectJitPinSample>;
   readonly pc: { readonly name: string; readonly index: number };
   /** Validated synchronous functions eligible for same-frame direct calls. */
   readonly functions?: ReadonlyMap<string, Extract<DeclarationIR, { kind: 'function' }>>;
@@ -344,7 +355,7 @@ export interface DirectJitFrame {
   /** Optional per-frame cache for constant resistor intents. */
   resistors?: unknown[];
   /** Optional prebound pin-intent writer indexed by `DirectJitBinding.pins`. */
-  writePinIntent?: (pinIndex: number, value: unknown) => void;
+  writePinIntent?: (pinIndex: number, value: unknown, deferSample?: boolean) => void;
   /** Reusable bit words indexed by bank index >>> 5; clear before each invocation. */
   stateDirty: number[] | Int32Array;
   memoryDirty: number[] | Int32Array;
@@ -361,6 +372,14 @@ export interface DirectJitFrame {
   batchFallbackPc?: number | undefined;
   /** Publish host effects at the next nonzero elapse or instruction end before continuing. */
   publishPending?: boolean;
+  /** Fused switched-net transitions await synchronous DAG settlement at the next pause or boundary. */
+  fusedPending?: boolean;
+  /**
+   * Settle pending fused switched-net transitions at `time` without publishing a global
+   * checkpoint. Returns `true` when all targets stayed within the synchronous fused DAG and
+   * cleared `fusedPending`; returning `false` triggers fallback to `publishPending`.
+   */
+  settleFused?: (time: number) => boolean;
   /**
    * At a positive elapse strictly before the deadline, publish the suspended prefix
    * at `time`. Return true only if this instruction's suffix may run at `due`
