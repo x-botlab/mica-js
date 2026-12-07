@@ -1,4 +1,5 @@
 import type { BinaryOperator, DeclarationIR, RegionIR, UnaryOperator } from '@mica-js/device-model';
+import type { DirectJitFrame } from '../types.js';
 import { type Primitive, fold } from '../analysis.js';
 import {
   checkBoolean,
@@ -188,6 +189,46 @@ function u8(value: number): number {
   return value & 255;
 }
 
+function pauseInline(
+  F: DirectJitFrame,
+  deadline: number,
+  resume: number,
+  positive: boolean,
+): 'deadline' | 'invalidated' | undefined {
+  if (!positive) {
+    if (F.due >= deadline) {
+      F.resume = resume;
+      F.time = deadline;
+      return 'deadline';
+    }
+    if (F.fusedPending && !F.settleFused?.(F.time)) F.publishPending = true;
+    if (F.publishPending) return 'invalidated';
+    return undefined;
+  }
+  F.resume = resume;
+  if (F.fusedPending) {
+    if (F.settleFused?.(F.time)) {
+      if (F.due < deadline && !F.publishPending) {
+        F.resume = 0;
+        F.time = F.due;
+        return undefined;
+      }
+    } else {
+      F.publishPending = true;
+    }
+  }
+  if (F.due < deadline && F.publishCheckpoint?.()) {
+    F.resume = 0;
+    F.time = F.due;
+    F.stopAfterInstruction = true;
+    if (!F.finishCheckpoint?.(deadline, true)) return 'invalidated';
+    return undefined;
+  }
+  if (F.due < deadline || F.publishPending) return 'invalidated';
+  F.time = deadline;
+  return 'deadline';
+}
+
 for (let i = 0; i < 64; i++) {
   shr(0x80000000, i & 31);
   shr(1, 0);
@@ -208,6 +249,7 @@ export const helpers = Object.freeze({
   byte,
   shr,
   u8,
+  pauseInline,
   load16,
   load32,
   store16,
@@ -471,7 +513,11 @@ export type FrameOperand =
 
 export type FrameLine = readonly (string | FrameOperand)[];
 
-export type CallEffects = { readonly slots: ReadonlySet<number>; readonly usesTime: boolean };
+export type CallEffects = {
+  readonly slots: ReadonlySet<number>;
+  readonly usesTime: boolean;
+  readonly cold?: boolean;
+};
 
 export function finish(stop: boolean): string {
   return stop

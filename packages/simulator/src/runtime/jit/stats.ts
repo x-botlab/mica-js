@@ -542,6 +542,7 @@ export interface JitRuntimeHost extends Pick<
     net: SwitchedNet,
     writtenPin: ElectricalPin,
     writtenIntent: readonly ResistorBranch[],
+    cachedSamples?: readonly ElectricalPin['sample'][],
   ): 0 | 1 | 2;
   stageFusedSwitched(net: SwitchedNet): boolean;
   settleFusedSwitched(time: number, callerInstance?: Instance): boolean;

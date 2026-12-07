@@ -11,12 +11,11 @@ import {
 import type { Instance } from '../instance';
 import { PollLoops } from '../poll-loops';
 import type { RegionIR } from '@mica-js/device-model';
-import type { ResistorBranch } from '../../electrical';
+import type { ElectricalPin, ResistorBranch } from '../../electrical';
 import { finite } from '../../values';
-import { scanRegionPinEffects } from '../board-fusion';
+import { type SwitchedNet, scanRegionPinEffects } from '../board-fusion';
 import { writeLoopsFor } from '../write-loops';
 import {
-  type BarrierFrame,
   DIRECT_SHARD_SIZE,
   type DirectBarriers,
   type DirectCheckpointStats,
@@ -35,6 +34,7 @@ import {
   directDelayLoops,
   directInstruction,
   directTierAdmitted,
+  effectiveDelays,
   effectivePolling,
   growDirectLocals,
   releaseDirectSession,
@@ -141,57 +141,81 @@ export function refreshDirectGuards(jit: Jit, hookReads?: Dependencies, running 
  * final time after `run` returns. Publish the current frame time before every host effect so
  * channel publications, electrical intents and diagnostics carry the instruction's time.
  */
+class DirectHost implements DirectJitHost {
+  private readonly _board: JitRuntimeHost;
+  private readonly _instance: Instance;
+  private readonly _layout: DirectJitLayout;
+  private readonly _frame: DirectJitFrame;
+
+  constructor(
+    board: JitRuntimeHost,
+    instance: Instance,
+    layout: DirectJitLayout,
+    frame: DirectJitFrame,
+  ) {
+    this._board = board;
+    this._instance = instance;
+    this._layout = layout;
+    this._frame = frame;
+  }
+
+  read(resource: 'property' | 'const' | 'state' | 'derived', name: string): unknown {
+    this._board.time = this._frame.time;
+    if (resource === 'derived') {
+      flushDirect(this._board, this._instance, this._layout, this._frame);
+      this._board.flushDeferredElectrical();
+    }
+    return this._instance.host.read(resource, name);
+  }
+
+  send(name: string, value: unknown): void {
+    this._board.time = this._frame.time;
+    this._instance.host.send(name, value);
+  }
+
+  sample(pin: unknown): unknown {
+    this._board.time = this._frame.time;
+    return this._instance.host.sample(pin);
+  }
+
+  intent(pin: unknown, value: unknown): void {
+    this._board.time = this._frame.time;
+    if (this._instance.writeIntent(pin, value)) this._frame.publishPending = true;
+  }
+
+  resistor(pin: unknown, resistance: unknown): unknown {
+    this._board.time = this._frame.time;
+    return this._instance.host.resistor(pin, resistance);
+  }
+
+  notify(name: string): void {
+    this._board.time = this._frame.time;
+    this._instance.host.notify(name);
+  }
+
+  now(): number {
+    this._board.time = this._frame.time;
+    return this._instance.host.now();
+  }
+
+  random(): number {
+    this._board.time = this._frame.time;
+    return this._instance.host.random();
+  }
+
+  assert(condition: unknown, message: unknown): void {
+    this._board.time = this._frame.time;
+    this._instance.host.assert(condition, message);
+  }
+}
+
 function directHost(
   board: JitRuntimeHost,
   instance: Instance,
   layout: DirectJitLayout,
   frame: DirectJitFrame,
 ): DirectJitHost {
-  const publishTime = (): void => {
-    board.time = frame.time;
-  };
-  return {
-    read: (resource, name) => {
-      publishTime();
-      if (resource === 'derived') {
-        flushDirect(board, instance, layout, frame);
-        board.flushDeferredElectrical();
-      }
-      return instance.host.read(resource, name);
-    },
-    send: (name, value) => {
-      publishTime();
-      instance.host.send(name, value);
-    },
-    sample: (pin) => {
-      publishTime();
-      return instance.host.sample(pin);
-    },
-    intent: (pin, value) => {
-      publishTime();
-      if (instance.writeIntent(pin, value)) frame.publishPending = true;
-    },
-    resistor: (pin, resistance) => {
-      publishTime();
-      return instance.host.resistor(pin, resistance);
-    },
-    notify: (name) => {
-      publishTime();
-      instance.host.notify(name);
-    },
-    now: () => {
-      publishTime();
-      return instance.host.now();
-    },
-    random: () => {
-      publishTime();
-      return instance.host.random();
-    },
-    assert: (condition, message) => {
-      publishTime();
-      instance.host.assert(condition, message);
-    },
-  };
+  return new DirectHost(board, instance, layout, frame);
 }
 
 /** Build the numeric bank layout once; rebuilds then only need the cached instruction bodies. */
@@ -249,13 +273,101 @@ function flushDirect(
   return wrote;
 }
 
+function regionMayWritePin(
+  jit: Jit,
+  region: RegionIR,
+  visitedFns: ReadonlySet<string>,
+  mayWritePin?: Map<string, boolean>,
+  checking?: Set<string>,
+): boolean {
+  for (const op of region.operations) {
+    switch (op.kind) {
+      case 'writeIntent':
+        return true;
+      case 'call':
+      case 'callValue': {
+        if (visitedFns.has(op.name) || checking?.has(op.name)) break;
+        const cached = mayWritePin?.get(op.name);
+        if (cached !== undefined) {
+          if (cached) return true;
+          break;
+        }
+        checking ??= new Set();
+        checking.add(op.name);
+        const decl = jit.functions?.get(op.name) ?? jit.instance.declarations.get(op.name);
+        const result =
+          decl?.kind === 'function' &&
+          regionMayWritePin(jit, decl.body, visitedFns, mayWritePin, checking);
+        checking.delete(op.name);
+        if (result || checking.size === 0) mayWritePin?.set(op.name, result);
+        if (result) return true;
+        break;
+      }
+      case 'if':
+        if (
+          regionMayWritePin(jit, op.yes, visitedFns, mayWritePin, checking) ||
+          (op.no !== undefined && regionMayWritePin(jit, op.no, visitedFns, mayWritePin, checking))
+        ) {
+          return true;
+        }
+        break;
+      case 'match':
+        for (const arm of op.arms) {
+          if (regionMayWritePin(jit, arm.body, visitedFns, mayWritePin, checking)) return true;
+        }
+        if (
+          op.otherwise !== undefined &&
+          regionMayWritePin(jit, op.otherwise, visitedFns, mayWritePin, checking)
+        ) {
+          return true;
+        }
+        break;
+      case 'while':
+        if (
+          regionMayWritePin(jit, op.test.body, visitedFns, mayWritePin, checking) ||
+          regionMayWritePin(jit, op.body, visitedFns, mayWritePin, checking)
+        ) {
+          return true;
+        }
+        break;
+      case 'loop':
+        if (regionMayWritePin(jit, op.body, visitedFns, mayWritePin, checking)) return true;
+        break;
+      case 'and':
+      case 'or':
+        if (regionMayWritePin(jit, op.right.body, visitedFns, mayWritePin, checking)) return true;
+        break;
+      case 'select':
+        if (
+          regionMayWritePin(jit, op.yes.body, visitedFns, mayWritePin, checking) ||
+          regionMayWritePin(jit, op.no.body, visitedFns, mayWritePin, checking)
+        ) {
+          return true;
+        }
+        break;
+      case 'assert':
+        if (
+          op.message !== undefined &&
+          regionMayWritePin(jit, op.message.body, visitedFns, mayWritePin, checking)
+        ) {
+          return true;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
 function promoteDeadPinsForRegion(
   board: JitRuntimeHost,
   jit: Jit,
   region: RegionIR,
   visitedFns = new Set<string>(),
+  mayWritePin?: Map<string, boolean>,
 ): void {
-  if (!board.boardFusion) return;
+  if (!board.boardFusion || !regionMayWritePin(jit, region, visitedFns, mayWritePin)) return;
   const instance = jit.instance;
   const promoteAllDeadAndDemoteSwitched = (): void => {
     for (const pin of instance.pins.values()) {
@@ -316,14 +428,16 @@ function promoteDeadPinsForRegion(
       if (visitedFns.has(name)) return;
       visitedFns.add(name);
       const decl = jit.functions?.get(name) ?? instance.declarations.get(name);
-      if (decl?.kind === 'function') promoteDeadPinsForRegion(board, jit, decl.body, visitedFns);
+      if (decl?.kind === 'function') {
+        promoteDeadPinsForRegion(board, jit, decl.body, visitedFns, mayWritePin);
+      }
     },
   });
 }
 
 const fusionScannedFunctions = new WeakMap<
   Jit,
-  { source: Jit['functions']; scanned: Set<string> }
+  { source: Jit['functions']; scanned: Set<string>; mayWritePin: Map<string, boolean> }
 >();
 
 export function promoteDeadPinsForInstructions(
@@ -334,15 +448,16 @@ export function promoteDeadPinsForInstructions(
   if (!board.boardFusion) return;
   let state = fusionScannedFunctions.get(jit);
   if (state === undefined) {
-    state = { source: jit.functions, scanned: new Set() };
+    state = { source: jit.functions, scanned: new Set(), mayWritePin: new Map() };
     fusionScannedFunctions.set(jit, state);
   } else if (state.source !== jit.functions) {
     state.source = jit.functions;
     state.scanned.clear();
+    state.mayWritePin.clear();
   }
-  const visitedFns = state.scanned;
+  const { scanned: visitedFns, mayWritePin } = state;
   for (const instruction of instructions) {
-    promoteDeadPinsForRegion(board, jit, instruction.body, visitedFns);
+    promoteDeadPinsForRegion(board, jit, instruction.body, visitedFns, mayWritePin);
   }
 }
 
@@ -467,6 +582,8 @@ function regionReadsSample(region: import('@mica-js/device-model').RegionIR): bo
   return false;
 }
 
+const sessionsWithDelays = new WeakSet<DirectJitSession>();
+
 export function addDirectInstructions(jit: Jit, instructions: readonly JitInstruction[]): void {
   const direct = jit.direct;
   if (direct === undefined || jit.directStale || direct.frame.resume !== 0) return;
@@ -480,7 +597,13 @@ export function addDirectInstructions(jit: Jit, instructions: readonly JitInstru
       if (!jit.readsSamples && regionReadsSample(instruction.body)) jit.readsSamples = true;
     }
   // Translation callbacks may append static delay declarations for this same batch.
-  direct.session.updateDelays(directDelayLoops(jit, jit.directLayout!));
+  const rawDelays = effectiveDelays(jit);
+  if (rawDelays.size > 0 || sessionsWithDelays.has(direct.session)) {
+    const resolved = directDelayLoops(jit, jit.directLayout!);
+    if (resolved.size > 0) sessionsWithDelays.add(direct.session);
+    else sessionsWithDelays.delete(direct.session);
+    direct.session.updateDelays(resolved);
+  }
   if (admitted.length) {
     direct.session.add(admitted.map((instruction) => directInstruction(jit, instruction)));
     if (!direct.writeLoops && direct.writeLoopSelector?.hasHead(admitted))
@@ -553,7 +676,9 @@ export function ensureDirectSession(board: JitRuntimeHost, jit: Jit): DirectExec
     );
     if (admitted.length)
       session.add(admitted.map((instruction) => directInstruction(jit, instruction)));
-    session.updateDelays(directDelayLoops(jit, layout));
+    const initialDelays = directDelayLoops(jit, layout);
+    if (initialDelays.size > 0) sessionsWithDelays.add(session);
+    session.updateDelays(initialDelays);
   } catch (cause) {
     session?.dispose();
     throw cause;
@@ -595,59 +720,175 @@ export function ensureDirectSession(board: JitRuntimeHost, jit: Jit): DirectExec
   return execution;
 }
 
-function createDirectFrame(
-  board: JitRuntimeHost,
-  jit: Jit,
-  layout: DirectJitLayout,
-  session: DirectJitSession,
-  barrier: DirectBarriers,
-): RuntimeDirectFrame {
-  const instance = jit.instance;
-  const { pinObjects, pinNames, pinElectricalSlots } = layout;
-  const deadSlots = board.deadElectricalSlots;
-  const switchedBySlot = board.switchedNetBySlot;
-  // Counters are created once, only when the benchmark opted in; legacy directStats is untouched.
-  const checkpointStats = board.checkpointDiagnostics ? directCheckpointStats(jit) : undefined;
-  const frame: RuntimeDirectFrame = {
-    states: layout.stateValues,
-    memories: [...layout.memoryBanks],
-    memoryViews: layout.memoryViews,
-    pins: pinObjects,
-    resistors: [],
-    locals: new Array(session.localCount),
-    stateDirty: new Int32Array(Math.ceil(layout.stateNames.length / 32)),
-    memoryDirty: new Int32Array(Math.ceil(layout.memoryNames.length / 32)),
-    time: board.time,
-    due: board.time,
-    resume: 0,
+class DirectFrame implements RuntimeDirectFrame {
+  states: unknown[];
+  memories: Uint8Array[];
+  readonly memoryViews: readonly DataView[];
+  readonly pins: readonly ElectricalPin[];
+  resistors: unknown[];
+  locals: unknown[];
+  stateDirty: Int32Array;
+  memoryDirty: Int32Array;
+  time: number;
+  due: number;
+  resume: number;
+  stopAfterInstruction: boolean;
+  publishPending: boolean;
+  fusedPending: boolean;
+  running: boolean;
+  batchFallbackPc: number | undefined;
+  boundarySettled: boolean;
+  customWriteIntent: boolean;
+  readonly directMetrics: { spanRuns: number; loopRounds: number };
+  readonly host: DirectJitHost;
+  blockedStates: Int32Array;
+  blockedMemories: Int32Array;
+  publishCheckpoint?: () => boolean;
+  finishCheckpoint?: (deadline: number, emptySuffix: boolean) => boolean;
+  private readonly _board: JitRuntimeHost;
+  private readonly _jit: Jit;
+  private readonly _instance: Instance;
+  private readonly _pinNames: readonly string[];
+  private readonly _pinObjects: readonly ElectricalPin[];
+  private readonly _pinElectricalSlots: Int32Array;
+  private readonly _memoryNames: readonly string[];
+  private readonly _deadSlots: Uint8Array;
+  private readonly _switchedBySlot: readonly (SwitchedNet | undefined)[];
+
+  constructor(
+    board: JitRuntimeHost,
+    jit: Jit,
+    layout: DirectJitLayout,
+    session: DirectJitSession,
+    barrier: DirectBarriers,
+    checkpointStats: DirectCheckpointStats | undefined,
+  ) {
+    const instance = jit.instance;
+    const pcIndex = layout.states.get(jit.options.pc)!;
+    this.states = layout.stateValues;
+    this.memories = [...layout.memoryBanks];
+    this.memoryViews = layout.memoryViews;
+    this.pins = layout.pinObjects;
+    this.resistors = [];
+    this.locals = new Array(session.localCount);
+    this.stateDirty = new Int32Array(Math.ceil(layout.stateNames.length / 32));
+    this.memoryDirty = new Int32Array(Math.ceil(layout.memoryNames.length / 32));
+    this.time = board.time;
+    this.due = board.time;
+    this.resume = 0;
     // First resumption must not add a property to a frame already seen by hot shards.
-    stopAfterInstruction: false,
-    publishPending: false,
-    fusedPending: false,
-    running: false,
-    batchFallbackPc: undefined,
-    boundarySettled: false,
-    customWriteIntent: Object.hasOwn(instance, 'writeIntent'),
-    directMetrics: { spanRuns: 0, loopRounds: 0 },
-  };
-  frame.writeCode = (memory, kind, offset, value) => {
-    board.time = frame.time;
-    instance.host.store(kind, layout.memoryNames[memory]!, offset, value);
-    frame.publishPending = true;
-  };
-  frame.writePinIntent = (
+    this.stopAfterInstruction = false;
+    this.publishPending = false;
+    this.fusedPending = false;
+    this.running = false;
+    this.batchFallbackPc = undefined;
+    this.boundarySettled = false;
+    this.customWriteIntent = Object.hasOwn(instance, 'writeIntent');
+    this.directMetrics = { spanRuns: 0, loopRounds: 0 };
+    this._board = board;
+    this._jit = jit;
+    this._instance = instance;
+    this._pinNames = layout.pinNames;
+    this._pinObjects = layout.pinObjects;
+    this._pinElectricalSlots = layout.pinElectricalSlots;
+    this._memoryNames = layout.memoryNames;
+    this._deadSlots = board.deadElectricalSlots;
+    this._switchedBySlot = board.switchedNetBySlot;
+    // Both masks are shared with every frame of this JIT and refreshed in place on guard churn.
+    this.blockedStates = barrier.stateMask;
+    this.blockedMemories = barrier.memoryMask;
+    this.host = directHost(board, instance, layout, this);
+    this.publishCheckpoint = () => {
+      if (checkpointStats !== undefined) checkpointStats.publications++;
+      flushDirect(board, instance, layout, this);
+      // Writeback has completed before the boundary observes the published state.
+      checkpointBoundary(board, checkpointStats, 'checkpointPublish');
+      if (
+        jit.directStale ||
+        jit.direct?.session !== session ||
+        !board.canContinueDirect(jit, this.due)
+      ) {
+        this.boundarySettled = true;
+        if (checkpointStats !== undefined) checkpointStats.exits++;
+        return false;
+      }
+      // The boundary may have run reactions with their own current instance.
+      if (jit.readsSamples) board.flushDeferredElectrical();
+      board.current = instance;
+      if (checkpointStats !== undefined) checkpointStats.continues++;
+      return true;
+    };
+    if (jit.options.beforeInstruction === undefined) {
+      this.finishCheckpoint = (deadline, emptySuffix) => {
+        if (checkpointStats !== undefined) {
+          checkpointStats.finishes++;
+          if (emptySuffix) checkpointStats.emptySuffixes++;
+        }
+        // The prefix was flushed and admitted through due. An empty suffix only
+        // advances time, so that scheduler admission still holds after its boundary.
+        if (emptySuffix) board.time = this.time;
+        else flushDirect(board, instance, layout, this);
+        checkpointBoundary(board, checkpointStats, 'checkpointFinish');
+        const nextPc = this.states[pcIndex] as number;
+        if (
+          jit.directStale ||
+          jit.direct?.session !== session ||
+          !session.has(nextPc) ||
+          jit.cache.get(nextPc)?.batch !== undefined ||
+          jit.directSkip === nextPc ||
+          this.time >= deadline ||
+          board.events.time < deadline ||
+          (!emptySuffix && !board.canContinueDirect(jit, this.time))
+        ) {
+          this.boundarySettled = true;
+          if (checkpointStats !== undefined) checkpointStats.exits++;
+          return false;
+        }
+        // Route membership excludes polling/secondary-code PCs. Barriers may still have
+        // changed during reactions; the next generated block checks the refreshed masks.
+        if (jit.directObserverRevision !== instance.observerRevision) {
+          // A new entry-barrier dependency can only take effect without running another
+          // instruction: the current generated shard function must return first.
+          if (refreshDirectGuards(jit, undefined, true)) {
+            this.boundarySettled = true;
+            if (checkpointStats !== undefined) checkpointStats.exits++;
+            return false;
+          }
+        }
+        this.stopAfterInstruction = false;
+        if (jit.readsSamples) board.flushDeferredElectrical();
+        board.current = instance;
+        if (checkpointStats !== undefined) checkpointStats.continues++;
+        return true;
+      };
+    }
+  }
+
+  writeCode(
+    memory: number,
+    kind: 'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
+    offset: unknown,
+    value: unknown,
+  ): void {
+    this._board.time = this.time;
+    this._instance.host.store(kind, this._memoryNames[memory]!, offset, value);
+    this.publishPending = true;
+  }
+
+  writePinIntent(
     pinIndex: number,
     value: unknown,
     deferSample?: boolean,
     singleWrite?: boolean,
-  ): void => {
-    if (!frame.customWriteIntent) {
-      const slot = pinElectricalSlots[pinIndex]!;
-      const pin = pinObjects[pinIndex]!;
-      if (deadSlots[slot] !== 0) {
+  ): void {
+    const board = this._board;
+    if (!this.customWriteIntent) {
+      const slot = this._pinElectricalSlots[pinIndex]!;
+      const pin = this._pinObjects[pinIndex]!;
+      if (this._deadSlots[slot] !== 0) {
         if (deferSample === true) {
           board.stageDeferredDeadWrite(pin, slot, value as readonly ResistorBranch[]);
-          frame.publishPending = true;
+          this.publishPending = true;
         } else if (pin.intent !== value) {
           pin.intent = value as never;
         }
@@ -655,7 +896,7 @@ function createDirectFrame(
       }
       if (pin.intent === value) return;
       pin.intent = value as never;
-      const switched = switchedBySlot[slot];
+      const switched = this._switchedBySlot[slot];
       if (switched !== undefined && deferSample !== true) {
         if (switched.directSync === undefined) {
           if (
@@ -689,8 +930,8 @@ function createDirectFrame(
                   if (
                     prev0 !== s0 &&
                     !(
-                      prev0.voltage === s0.voltage &&
                       prev0.level === s0.level &&
+                      prev0.voltage === s0.voltage &&
                       prev0.status === s0.status
                     )
                   ) {
@@ -703,8 +944,8 @@ function createDirectFrame(
                   if (
                     prev1 !== s1 &&
                     !(
-                      prev1.voltage === s1.voltage &&
                       prev1.level === s1.level &&
+                      prev1.voltage === s1.voltage &&
                       prev1.status === s1.status
                     )
                   ) {
@@ -723,12 +964,38 @@ function createDirectFrame(
               return;
             }
           } catch (cause) {
-            board.time = frame.time;
+            board.time = this.time;
             throw cause;
           }
         } else {
+          if (singleWrite === true && switched.fastReaction !== undefined) {
+            const cachedSamples =
+              value === switched.cachedIntent0
+                ? switched.cachedSamples0
+                : value === switched.cachedIntent1
+                  ? switched.cachedSamples1
+                  : undefined;
+            if (cachedSamples !== undefined) {
+              const res = board.trySkipSingleWriteFusedEdge(
+                switched,
+                pin,
+                value as readonly ResistorBranch[],
+                cachedSamples,
+              );
+              if (res === 1) return;
+              if (res === 2) {
+                this.fusedPending = true;
+                return;
+              }
+            }
+          }
           try {
-            if (singleWrite === true && switched.fastReaction !== undefined) {
+            if (
+              singleWrite === true &&
+              switched.fastReaction !== undefined &&
+              value !== switched.cachedIntent0 &&
+              value !== switched.cachedIntent1
+            ) {
               const res = board.trySkipSingleWriteFusedEdge(
                 switched,
                 pin,
@@ -736,107 +1003,53 @@ function createDirectFrame(
               );
               if (res === 1) return;
               if (res === 2) {
-                frame.fusedPending = true;
+                this.fusedPending = true;
                 return;
               }
             }
             if (board.stageFusedSwitched(switched)) {
-              frame.fusedPending = true;
+              this.fusedPending = true;
               return;
             }
           } catch (cause) {
-            board.time = frame.time;
+            board.time = this.time;
             throw cause;
           }
         }
       }
-      instance.board.markElectricalDirty(slot);
-      frame.publishPending = true;
+      this._instance.board.markElectricalDirty(slot);
+      this.publishPending = true;
       return;
     }
-    board.time = frame.time;
-    const wrote = instance.writeIntent(pinNames[pinIndex]!, value);
-    if (wrote || (deferSample === true && deadSlots[pinElectricalSlots[pinIndex]!] !== 0))
-      frame.publishPending = true;
-  };
-  (frame as { host?: DirectJitHost }).host = directHost(board, instance, layout, frame);
+    board.time = this.time;
+    const wrote = this._instance.writeIntent(this._pinNames[pinIndex]!, value);
+    if (
+      wrote ||
+      (deferSample === true && this._deadSlots[this._pinElectricalSlots[pinIndex]!] !== 0)
+    )
+      this.publishPending = true;
+  }
+
   // Direct routes use the primary code generation, whose aliases are refreshed together.
   // Code writes mark the active session stale before this checkpoint can resume it.
-  frame.settleFused = (time: number): boolean => {
-    if (!frame.fusedPending) return true;
-    frame.fusedPending = false;
-    if (frame.publishPending || jit.options.beforeInstruction !== undefined) return false;
-    return board.settleFusedSwitched(time, instance);
-  };
-  frame.publishCheckpoint = () => {
-    if (checkpointStats !== undefined) checkpointStats.publications++;
-    flushDirect(board, instance, layout, frame);
-    // Writeback has completed before the boundary observes the published state.
-    checkpointBoundary(board, checkpointStats, 'checkpointPublish');
-    if (
-      jit.directStale ||
-      jit.direct?.session !== session ||
-      !board.canContinueDirect(jit, frame.due)
-    ) {
-      frame.boundarySettled = true;
-      if (checkpointStats !== undefined) checkpointStats.exits++;
-      return false;
-    }
-    // The boundary may have run reactions with their own current instance.
-    if (jit.readsSamples) board.flushDeferredElectrical();
-    board.current = instance;
-    if (checkpointStats !== undefined) checkpointStats.continues++;
-    return true;
-  };
-  if (jit.options.beforeInstruction === undefined) {
-    const pcIndex = layout.states.get(jit.options.pc)!;
-    frame.finishCheckpoint = (deadline, emptySuffix) => {
-      if (checkpointStats !== undefined) {
-        checkpointStats.finishes++;
-        if (emptySuffix) checkpointStats.emptySuffixes++;
-      }
-      // The prefix was flushed and admitted through due. An empty suffix only
-      // advances time, so that scheduler admission still holds after its boundary.
-      if (emptySuffix) board.time = frame.time;
-      else flushDirect(board, instance, layout, frame);
-      checkpointBoundary(board, checkpointStats, 'checkpointFinish');
-      const nextPc = frame.states[pcIndex] as number;
-      if (
-        jit.directStale ||
-        jit.direct?.session !== session ||
-        !session.has(nextPc) ||
-        jit.cache.get(nextPc)?.batch !== undefined ||
-        jit.directSkip === nextPc ||
-        frame.time >= deadline ||
-        board.events.time < deadline ||
-        (!emptySuffix && !board.canContinueDirect(jit, frame.time))
-      ) {
-        frame.boundarySettled = true;
-        if (checkpointStats !== undefined) checkpointStats.exits++;
-        return false;
-      }
-      // Route membership excludes polling/secondary-code PCs. Barriers may still have
-      // changed during reactions; the next generated block checks the refreshed masks.
-      if (jit.directObserverRevision !== instance.observerRevision) {
-        // A new entry-barrier dependency can only take effect without running another
-        // instruction: the current generated shard function must return first.
-        if (refreshDirectGuards(jit, undefined, true)) {
-          frame.boundarySettled = true;
-          if (checkpointStats !== undefined) checkpointStats.exits++;
-          return false;
-        }
-      }
-      frame.stopAfterInstruction = false;
-      if (jit.readsSamples) board.flushDeferredElectrical();
-      board.current = instance;
-      if (checkpointStats !== undefined) checkpointStats.continues++;
-      return true;
-    };
+  settleFused(time: number): boolean {
+    if (!this.fusedPending) return true;
+    this.fusedPending = false;
+    if (this.publishPending || this._jit.options.beforeInstruction !== undefined) return false;
+    return this._board.settleFusedSwitched(time, this._instance);
   }
-  // Both masks are shared with every frame of this JIT and refreshed in place on guard churn.
-  (frame as BarrierFrame).blockedStates = barrier.stateMask;
-  (frame as BarrierFrame).blockedMemories = barrier.memoryMask;
-  return frame;
+}
+
+function createDirectFrame(
+  board: JitRuntimeHost,
+  jit: Jit,
+  layout: DirectJitLayout,
+  session: DirectJitSession,
+  barrier: DirectBarriers,
+): RuntimeDirectFrame {
+  // Counters are created once, only when the benchmark opted in; legacy directStats is untouched.
+  const checkpointStats = board.checkpointDiagnostics ? directCheckpointStats(jit) : undefined;
+  return new DirectFrame(board, jit, layout, session, barrier, checkpointStats);
 }
 
 type DirectOutcome = 'ran' | 'fallback' | 'assembly' | 'assembly-progressed' | 'declined';

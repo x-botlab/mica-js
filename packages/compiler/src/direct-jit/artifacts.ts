@@ -8,6 +8,7 @@ import type {
   DirectJitLoopCandidate,
   DirectJitPinSample,
   DirectJitReason,
+  DirectJitRunResult,
   DirectJitSession,
   DirectJitShareCandidate,
 } from '../types.js';
@@ -124,6 +125,7 @@ interface ArtifactInstructionEntry {
 interface ArtifactShardEntry {
   readonly source: string;
   readonly factory: ResidentShardFactory;
+  readonly functions: readonly [ResidentStep, ResidentResume | undefined];
 }
 
 export interface ArtifactCacheState {
@@ -141,6 +143,10 @@ export interface ArtifactCacheState {
   /** Exact source key → unbound factory in LRU order. */
   readonly shards: Map<string, ArtifactShardEntry>;
   shardSourceUnits: number;
+  readonly dispatchers: Map<
+    number,
+    { readonly fn: StatelessSessionDispatcher; readonly bytes: number }
+  >;
   stats: {
     compiledInstructions: number;
     reusedInstructions: number;
@@ -174,11 +180,35 @@ export interface CachedInstruction {
 
 type ResidentStatus = DirectJitReason | number;
 
-export type ResidentStep = (frame: DirectJitFrame, deadline: number, pc: number) => ResidentStatus;
+export type ResidentStep = (
+  frame: DirectJitFrame,
+  deadline: number,
+  pc: number,
+  constants: readonly unknown[],
+) => ResidentStatus;
 
-type SharedStep = (frame: DirectJitFrame, deadline: number, nextPc: number) => ResidentStatus;
+export type StatelessSessionDispatcher = (
+  routes: ReadonlyMap<number, SessionRoute>,
+  resumes: ReadonlyMap<number, ResidentResume>,
+  rejected: ReadonlySet<number>,
+  isolated: ReadonlySet<number>,
+  state: DirectJitCacheState,
+  frame: DirectJitFrame,
+  deadline: number,
+) => DirectJitRunResult;
 
-export type ResidentResume = (frame: DirectJitFrame, resume: number) => ResidentStatus;
+type SharedStep = (
+  frame: DirectJitFrame,
+  deadline: number,
+  nextPc: number,
+  constants: readonly unknown[],
+) => ResidentStatus;
+
+export type ResidentResume = (
+  frame: DirectJitFrame,
+  resume: number,
+  constants: readonly unknown[],
+) => ResidentStatus;
 
 interface ResidentFunctions {
   readonly step: ResidentStep;
@@ -253,11 +283,12 @@ export interface ResidentShard {
   /** Exact instruction sequence represented by `functions`; cache hits compare references. */
   signature: readonly Instruction[] | undefined;
   dirty: boolean;
+  sealed?: boolean;
 }
 
 export interface DirectJitCacheState {
   readonly entries: Map<number, CachedInstruction>;
-  readonly constants: unknown[];
+  constants: unknown[];
   resistorSlots: Map<string, number>;
   readonly functions: Map<string, ReturnType<ResolveFunction> | null>;
   readonly shards: ResidentShard[];
@@ -360,6 +391,7 @@ function createArtifactCacheState(): ArtifactCacheState {
     instructionSourceUnits: 0,
     shards: new Map(),
     shardSourceUnits: 0,
+    dispatchers: new Map(),
     stats: {
       compiledInstructions: 0,
       reusedInstructions: 0,
@@ -406,7 +438,7 @@ export function attachArtifact(state: DirectJitCacheState, artifact: ArtifactCac
   // Constants and resistor slots from another pool are not interchangeable. Drop the local
   // records so this cache never mixes indices from two artifact owners.
   state.entries.clear();
-  state.constants.length = 0;
+  state.constants = [];
   state.functions.clear();
   state.shards.length = 0;
   state.nextShard = 1;
@@ -768,6 +800,7 @@ export function shardSourceKey(
 interface ArtifactShardFactoryResult {
   readonly source: string;
   readonly factory: ResidentShardFactory;
+  readonly functions: readonly [ResidentStep, ResidentResume | undefined];
   readonly reused: boolean;
 }
 
@@ -782,10 +815,16 @@ export function artifactShardFactory(
     artifact.shards.set(key, previous);
     artifact.stats.reusedShardSources++;
     artifact.stats.reusedFactories++;
-    return { source: previous.source, factory: previous.factory, reused: true };
+    return {
+      source: previous.source,
+      factory: previous.factory,
+      functions: previous.functions,
+      reused: true,
+    };
   }
   const source = generateSource();
-  const factory = new Function('C', 'H', source) as ResidentShardFactory;
+  const factory = new Function('H', source) as ResidentShardFactory;
+  const functions = factory(helpers);
   artifact.stats.createdFactories++;
   if (source.length <= MAX_CACHED_SHARD_SOURCE_UNITS) {
     while (
@@ -799,10 +838,10 @@ export function artifactShardFactory(
       artifact.shardSourceUnits -= evicted.source.length;
       artifact.stats.evictions++;
     }
-    artifact.shards.set(key, { source, factory });
+    artifact.shards.set(key, { source, factory, functions });
     artifact.shardSourceUnits += source.length;
   }
-  return { source, factory, reused: false };
+  return { source, factory, functions, reused: false };
 }
 
 function sortedConstantSamples(
@@ -1187,7 +1226,7 @@ export function sameLoop(left: LoopStamp | undefined, right: LoopStamp | undefin
 
 export function clearCacheState(state: DirectJitCacheState): void {
   state.entries.clear();
-  state.constants.length = 0;
+  state.constants = [];
   clearResistorSlots(state);
   state.functions.clear();
   state.shards.length = 0;
@@ -1198,9 +1237,8 @@ export function clearCacheState(state: DirectJitCacheState): void {
 }
 
 type ResidentShardFactory = (
-  constants: readonly unknown[],
   runtimeHelpers: typeof helpers,
-) => [ResidentStep, ResidentResume | undefined];
+) => readonly [ResidentStep, ResidentResume | undefined];
 
 export interface DirectJitSessionHandle extends DirectJitSession {
   readonly isDisposed: boolean;

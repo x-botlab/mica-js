@@ -189,12 +189,23 @@ class SynchronousEmitter extends Emitter {
       : super.reactionValueExpr(binding);
   }
 
-  protected override emitDirectStateReadExpr(directIndex: number, bound: string): string {
-    return `(SF ? DS[DSI[${directIndex}]] : (DS !== undefined && DSI[${directIndex}] >= 0 ? DS[DSI[${directIndex}]] : ${bound}.read()))`;
+  protected override emitDirectStateReadExpr(directIndex: number): string {
+    this.usedHelpers.add('rs');
+    return `(SF ? DS[DSI[${directIndex}]] : rs(D, R, ${directIndex}))`;
   }
 
-  protected override emitDirectPinSampleExpr(directIndex: number, bound: string): string {
-    return `(PF ? DP[${directIndex}].sample : (DP !== undefined && DP[${directIndex}] !== undefined && DM[DPS[${directIndex}]] === 0 ? DP[${directIndex}].sample : ${bound}.sample()))`;
+  protected override emitDirectConstReadExpr(
+    directIndex: number,
+    resource: string,
+    name: string,
+  ): string {
+    this.usedHelpers.add('rc');
+    return `(CF ? DC[${directIndex}] : rc(host, D, ${directIndex}, ${this.capture(resource)}, ${this.capture(name)}))`;
+  }
+
+  protected override emitDirectPinSampleExpr(directIndex: number): string {
+    this.usedHelpers.add('ps');
+    return `(PF ? DP[${directIndex}].sample : ps(D, R, ${directIndex}))`;
   }
 
   protected override emitDirectStateWrite(
@@ -203,8 +214,9 @@ class SynchronousEmitter extends Emitter {
     val: string,
     maybeObject: boolean,
   ): void {
-    this.usedHelpers.add('ws');
-    this.line(`ws(D, R, ${directIndex}, ${val}, ${maybeObject ? 'true' : 'false'});`);
+    const helper = maybeObject ? 'wso' : 'ws';
+    this.usedHelpers.add(helper);
+    this.line(`${helper}(D, R, ${directIndex}, ${val});`);
   }
 
   protected override emitDirectMemoryStore(
@@ -229,57 +241,39 @@ class SynchronousEmitter extends Emitter {
     const bodyLines = this.lines;
     const header =
       index === 0
-        ? 'function f0(host, args = [], reaction, F) {'
+        ? 'function f0(host, args, reaction, F) {'
         : `function f${index}(host, F${paramCount > 0 ? ', ' + Array.from({ length: paramCount }, (_, i) => `a${i}`).join(', ') : ''}) {`;
     const prelude: string[] = [header];
     const specs = this.plan.specs[index]!;
     if (specs.length > 0) {
-      prelude.push(`  const R = F.h[${index}];`);
+      const bodyText = bodyLines.join('\n');
+      const uses = (ident: string): boolean => new RegExp(`\\b${ident}\\b`).test(bodyText);
+      const usesR = uses('R');
+      const usesD = uses('D');
+      if (usesR) prelude.push(`  const R = F.h[${index}];`);
       if (this.useDirectResources) {
-        let hasState = false;
-        let hasPin = false;
-        let hasMemory = false;
-        let hasConst = false;
-        for (const [kind] of specs) {
-          if (kind === 'state') hasState = true;
-          else if (kind === 'pin') hasPin = true;
-          else if (kind === 'memory') hasMemory = true;
-          else if (kind === 'const' || kind === 'property') hasConst = true;
-        }
         const bindings: string[] = [];
-        if (hasState) {
-          bindings.push(
-            'DS = D?.states',
-            'DSI = D?.stateIndices',
-            'DST = D?.stateSlots',
-            'SD = D?.stateDirty',
-            'SDP = D?.stateDirtyPending',
-            `SF = (F.m[${index}] & 2) !== 0`,
-          );
+        if (uses('DS')) bindings.push('DS = D?.states');
+        if (uses('DSI')) bindings.push('DSI = D?.stateIndices');
+        if (uses('SF')) bindings.push(`SF = (F.m[${index}] & 2) !== 0`);
+        if (uses('DP')) bindings.push('DP = D?.pins');
+        if (uses('DPS')) bindings.push('DPS = D?.pinSlots');
+        if (uses('DM')) bindings.push('DM = D?.deferred');
+        if (uses('PF')) {
+          bindings.push('DF = D?.deferredCount', `PF = (F.m[${index}] & 1) !== 0 && DF[0] === 0`);
         }
-        if (hasPin) {
-          bindings.push(
-            'DP = D?.pins',
-            'DPS = D?.pinSlots',
-            'DM = D?.deferred',
-            'DF = D?.deferredCount',
-            `PF = (F.m[${index}] & 1) !== 0 && DF[0] === 0`,
-          );
-        }
-        if (hasMemory) {
-          bindings.push(
-            'MB = D?.memoryBytes',
-            'MV = D?.memoryViews',
-            'ML = D?.memoryLengths',
-            'MS = D?.memorySlots',
-            'MC = D?.memoryCodeMask',
-          );
-        }
-        if (hasConst) bindings.push('DC = D?.constants', 'DCM = D?.constantMask');
-        if (hasState || hasMemory) bindings.push('VE = D?.versionEpoch');
-        if (bindings.length > 0) {
+        if (uses('MB')) bindings.push('MB = D?.memoryBytes');
+        if (uses('MV')) bindings.push('MV = D?.memoryViews');
+        if (uses('ML')) bindings.push('ML = D?.memoryLengths');
+        if (uses('MS')) bindings.push('MS = D?.memorySlots');
+        if (uses('MC')) bindings.push('MC = D?.memoryCodeMask');
+        if (uses('DC')) bindings.push('DC = D?.constants');
+        if (uses('DCM')) bindings.push('DCM = D?.constantMask');
+        if (uses('CF')) bindings.push(`CF = (F.m[${index}] & 4) !== 0`);
+        if (uses('VE')) bindings.push('VE = D?.versionEpoch');
+        if (bindings.length > 0 || usesD) {
           prelude.push(`  const D = F.d[${index}];`);
-          prelude.push(`  const ${bindings.join(', ')};`);
+          if (bindings.length > 0) prelude.push(`  const ${bindings.join(', ')};`);
         }
       }
       if (this.constIntentCount > 0) {
@@ -504,14 +498,39 @@ export function compileSynchronousBody(
       constIntentCounts[index] = emitted.constIntents;
       fnLines.push(...emitted.lines);
     }
-    if (usedHelpers.has('ws')) {
+    if (usedHelpers.has('rs')) {
       lines.push(
-        'function ws(D, R, i, v, chk) {',
+        'function rs(D, R, i) {',
+        '  return D != null && D.states !== undefined && D.stateIndices[i] >= 0 ? D.states[D.stateIndices[i]] : R[i].read();',
+        '}',
+      );
+    }
+    if (usedHelpers.has('rc')) {
+      lines.push(
+        'function rc(host, D, i, r, n) {',
+        '  return D != null && D.constants !== undefined && D.constantMask[i] !== 0 ? D.constants[i] : host.read(r, n);',
+        '}',
+      );
+    }
+    if (usedHelpers.has('ps')) {
+      lines.push(
+        'function ps(D, R, i) {',
+        '  return D != null && D.pins !== undefined && D.pins[i] !== undefined && D.deferred[D.pinSlots[i]] === 0 ? D.pins[i].sample : R[i].sample();',
+        '}',
+      );
+    }
+    for (const [name, checkObject] of [
+      ['ws', false],
+      ['wso', true],
+    ] as const) {
+      if (!usedHelpers.has(name)) continue;
+      lines.push(
+        `function ${name}(D, R, i, v) {`,
         '  if (D) {',
         '    const DS = D.states, DST = D.stateSlots;',
         '    if (DS !== undefined && DST !== undefined) {',
         '      const si = D.stateIndices[i], st = DST[i];',
-        '      if (si >= 0 && (!chk || typeof v !== "object" || v === null) && st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0)) {',
+        `      if (si >= 0 && ${checkObject ? '(typeof v !== "object" || v === null) && ' : ''}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0)) {`,
         '        DS[si] = v;',
         '        const SD = D.stateDirty, SDP = D.stateDirtyPending;',
         '        if (SD !== undefined && SDP !== undefined) {',
@@ -537,8 +556,8 @@ export function compileSynchronousBody(
       string,
     ][] = [
       ['store8', 1, 'MB[i][o] = v;'],
-      ['store16le', 2, 'D.memoryViews[i].setUint16(o, v, true);'],
-      ['store16be', 2, 'D.memoryViews[i].setUint16(o, v, false);'],
+      ['store16le', 2, 'const b = MB[i]; b[o] = v; b[o + 1] = v >>> 8;'],
+      ['store16be', 2, 'const b = MB[i]; b[o] = v >>> 8; b[o + 1] = v;'],
       ['store32le', 4, 'D.memoryViews[i].setUint32(o, v, true);'],
       ['store32be', 4, 'D.memoryViews[i].setUint32(o, v, false);'],
     ];
@@ -613,17 +632,21 @@ export function compileSynchronousBody(
             const specs = resources[i]!;
             let allPins = d.deferredCount !== undefined && d.deferredCount.length > 0;
             let allStates = d.stateSlots !== undefined;
+            let allConst = d.constants !== undefined && d.constantMask !== undefined;
             for (let k = 0; k < specs.length; k++) {
               const kind = specs[k]![0];
               if (kind === 'pin') {
                 if (d.pins[k] === undefined || d.pinSlots[k]! < 0) allPins = false;
               } else if (kind === 'state') {
                 if (d.stateIndices[k]! < 0 || d.stateSlots?.[k] === undefined) allStates = false;
+              } else if (kind === 'const' || kind === 'property') {
+                if (d.constantMask![k] === 0) allConst = false;
               }
             }
             let mask = 0;
             if (allPins) mask |= 1;
             if (allStates) mask |= 2;
+            if (allConst) mask |= 4;
             fastMasks[i] = mask;
           }
         }

@@ -12,7 +12,6 @@ import {
   dirty,
   emitShardRoutes,
   finish,
-  helpers,
   prelude,
   publish,
   splitFinish,
@@ -294,7 +293,9 @@ export function shardCanAccept(
   shardSize: number,
 ): boolean {
   return (
-    shard.entries.length < shardSize && shard.sourceSize + entry.residentSize <= SHARD_CODE_BUDGET
+    shard.sealed !== true &&
+    shard.entries.length < shardSize &&
+    shard.sourceSize + entry.residentSize <= SHARD_CODE_BUDGET
   );
 }
 
@@ -611,8 +612,10 @@ export class ResidentState {
       const pc = binding.pc.index;
       score.set(pc, (score.get(pc) ?? 0) + 2);
       for (const [slot, uses] of entry.frameUses) score.set(slot, (score.get(slot) ?? 0) + uses);
-      for (const accesses of entry.stateCalls.values())
+      for (const accesses of entry.stateCalls.values()) {
+        if (accesses.cold) continue;
         for (const slot of accesses.slots) score.set(slot, (score.get(slot) ?? 0) - 2); // flush and reload around the call
+      }
     }
     const indices = [...score]
       .filter(([, uses]) => uses > 2) // one initial load and one final publication
@@ -792,7 +795,7 @@ export function residentShardProgram(
   const sharedPause = needsPause && state !== undefined;
   const outlined: string[][] = [];
   const lines = [
-    `function stepShard${shard.id}(F, deadline, pc) {`,
+    `function stepShard${shard.id}(F, deadline, pc, C) {`,
     ...prelude(registers),
     ...(traceHead === undefined ? [] : [`let enterTraceHead = pc === ${traceHead};`]),
     ...(state === undefined ? [] : [state.prelude(), 'try {']),
@@ -817,7 +820,7 @@ export function residentShardProgram(
         entry.resumeId,
         binding.host === true,
         state,
-        needsPause ? 'pauseInline' : undefined,
+        needsPause ? 'H.pauseInline' : undefined,
         sharedPause,
       ),
       ...entry.render(entry.suffix, state),
@@ -833,7 +836,7 @@ export function residentShardProgram(
   if (sharedPause) {
     lines.push(
       ...state.sharedPause(
-        'pauseInline(F, deadline, pauseResume, pausePositive)',
+        'H.pauseInline(F, deadline, pauseResume, pausePositive)',
         binding.pc.index,
         stepInside,
       ),
@@ -843,47 +846,9 @@ export function residentShardProgram(
   if (state !== undefined) lines.push('} finally {', ...state.exit(), '}');
   lines.push('}');
   if (state !== undefined) lines.push(...state.helper());
-  if (needsPause) {
-    lines.push(
-      'function pauseInline(F, deadline, resume, positive) {',
-      'if (!positive) {',
-      'if (F.due >= deadline) {',
-      'F.resume = resume;',
-      'F.time = deadline;',
-      'return "deadline";',
-      '}',
-      'if (F.fusedPending && !F.settleFused?.(F.time)) F.publishPending = true;',
-      'if (F.publishPending) return "invalidated";',
-      'return undefined;',
-      '}',
-      'F.resume = resume;',
-      'if (F.fusedPending) {',
-      'if (F.settleFused?.(F.time)) {',
-      'if (F.due < deadline && !F.publishPending) {',
-      'F.resume = 0;',
-      'F.time = F.due;',
-      'return undefined;',
-      '}',
-      '} else {',
-      'F.publishPending = true;',
-      '}',
-      '}',
-      'if (F.due < deadline && F.publishCheckpoint?.()) {',
-      'F.resume = 0;',
-      'F.time = F.due;',
-      'F.stopAfterInstruction = true;',
-      'if (!F.finishCheckpoint?.(deadline, true)) return "invalidated";',
-      'return undefined;',
-      '}',
-      'if (F.due < deadline || F.publishPending) return "invalidated";',
-      'F.time = deadline;',
-      'return "deadline";',
-      '}',
-    );
-  }
   if (shard.resumable) {
     lines.push(
-      `function resumeShard${shard.id}(F, resume) {`,
+      `function resumeShard${shard.id}(F, resume, C) {`,
       ...prelude(registers),
       'switch (resume) {',
     );
@@ -915,7 +880,7 @@ export function stagedEntryProgram(
   const registers = Array.from({ length: entry.slots.length }, (_, index) => `v${index}`);
   const outlined: string[][] = [];
   const lines = [
-    `function stepEntry${id}(F, deadline, _pc) {`,
+    `function stepEntry${id}(F, deadline, _pc, C) {`,
     ...prelude(registers),
     ...entry.barrier,
     ...entry.guard,
@@ -929,7 +894,7 @@ export function stagedEntryProgram(
   ];
   if (entry.duration !== undefined) {
     lines.push(
-      `function resumeEntry${id}(F, resume) {`,
+      `function resumeEntry${id}(F, resume, C) {`,
       ...prelude(registers),
       ...(entry.suffix.length > 0
         ? entry.slots.map((slot, slotIndex) => `${slot} = L[${slotIndex}];`)
@@ -960,7 +925,7 @@ export function sharedBodyProgram(
   const registers = Array.from({ length: entry.slots.length }, (_, index) => `v${index}`);
   const outlined: string[][] = [];
   const lines = [
-    `function stepShared${variant.id}(F, deadline, nextPc) {`,
+    `function stepShared${variant.id}(F, deadline, nextPc, C) {`,
     ...prelude(registers),
     ...entry.barrier,
     ...entry.guard,
@@ -974,7 +939,7 @@ export function sharedBodyProgram(
   ];
   if (entry.duration !== undefined) {
     lines.push(
-      `function resumeShared${variant.id}(F, resume) {`,
+      `function resumeShared${variant.id}(F, resume, C) {`,
       ...prelude(registers),
       ...entry.slots.map((slot, slotIndex) => `${slot} = L[${slotIndex}];`),
       'F.resume = 0;',
@@ -1006,7 +971,7 @@ export function compileResidentShard(
     const resume = shard.resumable ? `resumeShard${shard.id}` : 'undefined';
     return `"use strict";\n${lines.join('\n')}\nreturn [stepShard${shard.id}, ${resume}];`;
   });
-  const [step, resumeFunction] = compiled.factory(Object.freeze([...state.constants]), helpers);
+  const [step, resumeFunction] = compiled.functions;
   shard.functions = { step, resume: resumeFunction };
   shard.signature = Object.freeze([...shard.entries]);
   shard.dirty = false;
@@ -1038,7 +1003,7 @@ function residentDispatcherProgram(
     'const resume = F.resume;',
     'const resumed = RES[resume];',
     'if (resumed === undefined) throw new TypeError("Unknown direct JIT continuation");',
-    'const next = resumed(F, resume);',
+    'const next = resumed(F, resume, C);',
     'if (typeof next !== "number") return next;',
     ...fenceAfterResume(entries, 'next'),
     'pc = next;',
@@ -1054,12 +1019,12 @@ function residentDispatcherProgram(
   for (const entry of sorted) {
     const index = shardIndex.get(entry.pcValue)!;
     if (index !== current) {
-      if (current >= 0) lines.push(`next = D${current}(F, deadline, pc); break;`);
+      if (current >= 0) lines.push(`next = D${current}(F, deadline, pc, C); break;`);
       current = index;
     }
     lines.push(`case ${entry.pc}:`);
   }
-  if (current >= 0) lines.push(`next = D${current}(F, deadline, pc); break;`);
+  if (current >= 0) lines.push(`next = D${current}(F, deadline, pc, C); break;`);
   lines.push(
     'default: return "fallback";',
     '}',
@@ -1094,9 +1059,15 @@ export function residentProgram(
   }
 
   const lines = residentDispatcherProgram(state.shards, entries, binding);
-  const factory = new Function('SH', 'RES', `"use strict";\n${lines.join('\n')}\nreturn run;`) as (
+  const factory = new Function(
+    'SH',
+    'RES',
+    'C',
+    `"use strict";\n${lines.join('\n')}\nreturn run;`,
+  ) as (
     shards: readonly ResidentStep[],
     resumes: readonly (ResidentResume | undefined)[],
+    constants: readonly unknown[],
   ) => (frame: DirectJitFrame, deadline: number) => DirectJitReason;
   const steps = Object.freeze(state.shards.map((shard) => shard.functions!.step));
   const resumeCount = state.nextResume;
@@ -1109,7 +1080,7 @@ export function residentProgram(
   let localCount = 0;
   for (const entry of entries) if (entry.slots.length > localCount) localCount = entry.slots.length;
   const program = {
-    run: factory(steps, Object.freeze(resumes)),
+    run: factory(steps, Object.freeze(resumes), Object.freeze([...state.constants])),
     shards: state.shards.length,
     pcs: Object.freeze(entries.map((entry) => entry.pcValue)),
     localCount,

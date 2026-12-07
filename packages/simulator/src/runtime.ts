@@ -92,10 +92,17 @@ const OBSERVATION_PROBE = Symbol.for('mica-js.simulator/observations');
 const PROCESS_PROBE = Symbol.for('mica-js.simulator/processes');
 const CHECKPOINT_PROBE = Symbol.for('mica-js.simulator/checkpoints');
 
+function fastSame(a: unknown, b: unknown): boolean {
+  if (a === b) return a !== 0 || 1 / (a as number) === 1 / (b as number);
+  return typeof a === 'object' && a !== null && typeof b === 'object' && b !== null
+    ? same(a, b)
+    : a !== a && b !== b;
+}
+
 function matchesEdgeGuard(guard: ReactionEdgeGuard, previous: unknown, current: unknown): boolean {
-  if (guard.hasRequirePrevious && !same(previous, guard.requirePrevious)) return false;
-  if (guard.hasRequireCurrent && !same(current, guard.requireCurrent)) return false;
-  if (guard.hasForbidCurrent && same(current, guard.forbidCurrent)) return false;
+  if (guard.hasRequirePrevious && !fastSame(previous, guard.requirePrevious)) return false;
+  if (guard.hasRequireCurrent && !fastSame(current, guard.requireCurrent)) return false;
+  if (guard.hasForbidCurrent && fastSame(current, guard.forbidCurrent)) return false;
   return true;
 }
 /**
@@ -1252,6 +1259,7 @@ class BoardRuntime implements Board {
     net: SwitchedNet,
     writtenPin: ElectricalPin,
     writtenIntent: readonly ResistorBranch[],
+    cachedSamples?: readonly PinSample[],
   ): 0 | 1 | 2 {
     const fast = net.fastReaction;
     if (
@@ -1272,7 +1280,8 @@ class BoardRuntime implements Board {
     if (w1 !== undefined && w1.size !== 0) return 0;
 
     let samples: readonly PinSample[] | null;
-    if (writtenIntent === net.cachedIntent0) samples = net.cachedSamples0!;
+    if (cachedSamples !== undefined) samples = cachedSamples;
+    else if (writtenIntent === net.cachedIntent0) samples = net.cachedSamples0!;
     else if (writtenIntent === net.cachedIntent1) samples = net.cachedSamples1!;
     else {
       samples = resolveSwitchedNetSamplesFast(
@@ -1288,24 +1297,44 @@ class BoardRuntime implements Board {
     }
     const nextSample = samples[fast.pinIndexInNet]!;
     const field = fast.field;
-    const nextVal =
-      field === 'level'
-        ? nextSample.level
-        : field === undefined || field === 'sample'
+    const reaction = fast.reaction;
+    const previous = reaction.previous;
+    let nextVal: unknown;
+    let changed: boolean;
+    if (field === 'level') {
+      const level = nextSample.level;
+      nextVal = level;
+      changed = previous !== level;
+      const guard = fast.edgeGuard;
+      if (
+        changed &&
+        (!guard.hasRequirePrevious || previous === guard.requirePrevious) &&
+        (!guard.hasRequireCurrent || level === guard.requireCurrent) &&
+        (!guard.hasForbidCurrent || level !== guard.forbidCurrent)
+      ) {
+        if (!net.cyclic) {
+          net.fusedPending = true;
+          this.pendingFusedNets[this.pendingFusedLength++] = net;
+          return 2;
+        }
+        return 0;
+      }
+    } else {
+      nextVal =
+        field === undefined || field === 'sample'
           ? nextSample
           : field === 'voltage'
             ? nextSample.voltage
             : nextSample.status;
-    const reaction = fast.reaction;
-    const previous = reaction.previous;
-    const changed = !same(previous, nextVal);
-    if (changed && matchesEdgeGuard(fast.edgeGuard, previous, nextVal)) {
-      if (!net.cyclic) {
-        net.fusedPending = true;
-        this.pendingFusedNets[this.pendingFusedLength++] = net;
-        return 2;
+      changed = !fastSame(previous, nextVal);
+      if (changed && matchesEdgeGuard(fast.edgeGuard, previous, nextVal)) {
+        if (!net.cyclic) {
+          net.fusedPending = true;
+          this.pendingFusedNets[this.pendingFusedLength++] = net;
+          return 2;
+        }
+        return 0;
       }
-      return 0;
     }
 
     let bumped = false;
@@ -1314,7 +1343,7 @@ class BoardRuntime implements Board {
     const prev0 = p0.sample;
     if (
       prev0 !== s0 &&
-      !(prev0.voltage === s0.voltage && prev0.level === s0.level && prev0.status === s0.status)
+      !(prev0.level === s0.level && prev0.voltage === s0.voltage && prev0.status === s0.status)
     ) {
       p0.sample = s0;
       fast.sampleSlot0.version++;
@@ -1325,7 +1354,7 @@ class BoardRuntime implements Board {
     const prev1 = p1.sample;
     if (
       prev1 !== s1 &&
-      !(prev1.voltage === s1.voltage && prev1.level === s1.level && prev1.status === s1.status)
+      !(prev1.level === s1.level && prev1.voltage === s1.voltage && prev1.status === s1.status)
     ) {
       p1.sample = s1;
       fast.sampleSlot1.version++;
@@ -1438,8 +1467,8 @@ class BoardRuntime implements Board {
           if (
             prev0 !== s0 &&
             !(
-              prev0.voltage === s0.voltage &&
               prev0.level === s0.level &&
+              prev0.voltage === s0.voltage &&
               prev0.status === s0.status
             )
           ) {
@@ -1452,8 +1481,8 @@ class BoardRuntime implements Board {
           if (
             prev1 !== s1 &&
             !(
-              prev1.voltage === s1.voltage &&
               prev1.level === s1.level &&
+              prev1.voltage === s1.voltage &&
               prev1.status === s1.status
             )
           ) {
@@ -1465,26 +1494,39 @@ class BoardRuntime implements Board {
           this.fusionPlan.switchedSolves++;
           const field = fast.field;
           const sample = fast.pinIndexInNet === 0 ? s0 : s1;
-          const current =
-            field === 'level'
-              ? sample.level
-              : field === undefined || field === 'sample'
+          const reaction = fast.reaction;
+          const previous = reaction.previous;
+          let current: unknown;
+          let changed: boolean;
+          if (field === 'level') {
+            current = sample.level;
+            changed = previous !== current;
+          } else {
+            current =
+              field === undefined || field === 'sample'
                 ? sample
                 : field === 'voltage'
                   ? sample.voltage
                   : sample.status;
-          const reaction = fast.reaction;
-          const previous = reaction.previous;
-          if (!same(previous, current)) {
+            changed = !fastSame(previous, current);
+          }
+          if (changed) {
             reaction.previous = current;
             this.fusionPlan.fusedSyncDispatches++;
             const guard = fast.edgeGuard;
-            if (guard !== undefined && !matchesEdgeGuard(guard, previous, current)) {
+            const guardMatched =
+              guard === undefined
+                ? true
+                : field === 'level'
+                  ? (!guard.hasRequirePrevious || previous === guard.requirePrevious) &&
+                    (!guard.hasRequireCurrent || current === guard.requireCurrent) &&
+                    (!guard.hasForbidCurrent || current !== guard.forbidCurrent)
+                  : matchesEdgeGuard(guard, previous, current);
+            if (!guardMatched) {
               this.fusionPlan.fusedEdgeSkips++;
             } else {
               this.time = time;
               const prevCurrent = this.current;
-              let clearCurrentOnExit = true;
               const rf = fast.frame;
               rf.previous = previous;
               rf.current = current;
@@ -1493,14 +1535,15 @@ class BoardRuntime implements Board {
                 this.current = fast.targetInstance;
                 fast.runner(undefined, rf);
               } catch (cause) {
-                clearCurrentOnExit = false;
-                throw cause;
-              } finally {
                 rf.previous = undefined;
                 rf.current = undefined;
                 this.inFusedSettle = false;
-                if (clearCurrentOnExit) this.current = prevCurrent;
+                throw cause;
               }
+              rf.previous = undefined;
+              rf.current = undefined;
+              this.inFusedSettle = false;
+              this.current = prevCurrent;
               if (this.pendingFusedLength !== 0) {
                 return this.settleFusedSwitched(time, callerInstance);
               }

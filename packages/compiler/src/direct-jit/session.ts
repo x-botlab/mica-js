@@ -44,6 +44,7 @@ import {
   type SharedRoute,
   type SharedVariant,
   type SpanStampResult,
+  type StatelessSessionDispatcher,
   artifactBindingContext,
   artifactCapture,
   artifactShardFactory,
@@ -151,7 +152,7 @@ function compileDirectJitProgram(
     // them, but old programs retain their own frozen constant table and stay self-contained.
     state.stats.invalidatedBlocks += state.entries.size;
     state.entries.clear();
-    state.constants.length = 0;
+    state.constants = [];
     clearResistorSlots(state);
     state.functions.clear();
     state.shards.length = 0;
@@ -191,7 +192,7 @@ function compileDirectJitProgram(
     );
     const run = body.compileFunction(constants);
     state.helperBytes += body.functionSourceSize;
-    const compiled = { target: capture(run), run, body };
+    const compiled = { target: capture(run), run, body, fn };
     state.functions.set(name, compiled);
     return compiled;
   };
@@ -366,6 +367,7 @@ export const compileDirectJit: DirectJitCompiler = Object.assign(compileDirectJi
     artifact.instructionSourceUnits = 0;
     artifact.shards.clear();
     artifact.shardSourceUnits = 0;
+    artifact.dispatchers.clear();
     artifact.stats.clears++;
   },
   artifactCacheStats(cache: DirectJitArtifactCache): DirectJitArtifactCacheStats {
@@ -436,20 +438,56 @@ function sessionShardSize(binding: DirectJitBinding): number {
  * sets are mutable maps/sets captured by the generated function, so a new instruction only
  * changes lookups; the generated source and its shape never change after creation.
  */
-type SessionDispatcher = (frame: DirectJitFrame, deadline: number) => DirectJitRunResult;
-
-type SessionDispatcherFactory = (
-  routes: ReadonlyMap<number, SessionRoute>,
-  resumes: ReadonlyMap<number, ResidentResume>,
-  rejected: ReadonlySet<number>,
-  isolated: ReadonlySet<number>,
-  runtimeHelpers: typeof helpers,
-) => SessionDispatcher;
+function artifactSessionDispatcher(
+  artifact: ArtifactCacheState,
+  pcIndex: number,
+): { readonly fn: StatelessSessionDispatcher; readonly bytes: number } {
+  const cached = artifact.dispatchers.get(pcIndex);
+  if (cached !== undefined) return cached;
+  const source = [
+    '"use strict";',
+    'function run(ROUTES, RESUME, REJECTED, ISOLATED, STATE, F, deadline) {',
+    'const S = F.states;',
+    'const C = STATE.constants;',
+    'if (F.time >= deadline) return "deadline";',
+    'let pc;',
+    'if (F.resume !== 0) {',
+    'if (F.due >= deadline) { F.time = deadline; return "deadline"; }',
+    'F.time = Math.max(F.time, F.due);',
+    'const resume = F.resume;',
+    'const resumed = RESUME.get(resume);',
+    'if (resumed === undefined) throw new TypeError("Unknown direct JIT continuation");',
+    'const next = resumed(F, resume, C);',
+    'if (typeof next !== "number") return next;',
+    'if (ISOLATED.has(next)) return "invalidated";',
+    'pc = next;',
+    '} else {',
+    'if (F.stopAfterInstruction) return "invalidated";',
+    `pc = S[${pcIndex}]; if (!(typeof pc === "number" && pc < Infinity && pc > -Infinity)) H.checkPc(pc);`,
+    '}',
+    'while (true) {',
+    'const route = ROUTES.get(pc);',
+    'if (route === undefined) return REJECTED.has(pc) ? "fallback" : "untranslated";',
+    'const next = typeof route === "function" ? route(F, deadline, pc, C) : route.step(F, deadline, route.nextPc, C);',
+    'if (typeof next !== "number") return next;',
+    'pc = next;',
+    '}',
+    '}',
+    'return run;',
+  ].join('\n');
+  const factory = new Function('H', source) as (
+    runtimeHelpers: typeof helpers,
+  ) => StatelessSessionDispatcher;
+  const entry = { fn: factory(helpers), bytes: source.length };
+  artifact.dispatchers.set(pcIndex, entry);
+  return entry;
+}
 
 const STAGING_HOT_THRESHOLD = 4;
 const STAGING_HOT_MIN_HITS = 2;
-const STAGING_FLUSH_COUNT = 32;
-const STAGING_FLUSH_BYTES = 32_768;
+const STAGING_HOT_SEAL_BYTES = 16_000;
+const STAGING_FLUSH_COUNT = 24;
+const STAGING_FLUSH_BYTES = 64_000;
 
 interface StagedEntryRecord {
   readonly instruction: Instruction;
@@ -457,7 +495,6 @@ interface StagedEntryRecord {
   readonly rawStep: ResidentStep;
   step: ResidentStep;
   readonly resume: ResidentResume | undefined;
-  readonly sourceSize: number;
 }
 
 export class DirectJitSessionImpl implements DirectJitSession {
@@ -529,7 +566,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
   private sessionPcs: readonly number[] | undefined = Object.freeze([]);
   private emitStatsValue: DirectJitEmitStats | undefined = undefined;
   private closed = false;
-  private readonly runFunction: SessionDispatcher;
+  private readonly runDispatcher: StatelessSessionDispatcher;
 
   constructor(
     private readonly cache: DirectJitCache,
@@ -542,7 +579,9 @@ export class DirectJitSessionImpl implements DirectJitSession {
   ) {
     this.delays = binding.delayLoops;
     this.compileBinding = bindingWithDelays(binding, this.delays);
-    this.runFunction = this.createDispatcher();
+    const dispatcher = artifactSessionDispatcher(artifact, binding.pc.index);
+    this.runDispatcher = dispatcher.fn;
+    this.counters.dispatcherBytes = dispatcher.bytes;
     const helperBefore = this.state.helperBytes;
     this.prepareTiming();
     for (const pc of this.state.entries.keys()) this.indexOptimizationCandidate(pc);
@@ -612,11 +651,8 @@ export class DirectJitSessionImpl implements DirectJitSession {
         if (shard.entries.some((entry) => this.traces.has(entry.pcValue))) return undefined;
         const lines = residentShardProgram(shard, this.compileBinding, pc);
         const source = `"use strict";\n${lines.join('\n')}\nreturn stepShard${shard.id};`;
-        const factory = new Function('C', 'H', source) as (
-          constants: readonly unknown[],
-          runtime: typeof helpers,
-        ) => ResidentStep;
-        fallback = factory(Object.freeze([...this.state.constants]), helpers);
+        const factory = new Function('H', source) as (runtime: typeof helpers) => ResidentStep;
+        fallback = factory(helpers);
         this.counters.compiledShards++;
         this.counters.shardBytes += source.length;
         for (const entry of shard.entries) {
@@ -624,11 +660,11 @@ export class DirectJitSessionImpl implements DirectJitSession {
         }
       }
     }
-    const step: ResidentStep = (frame, deadline, at) =>
+    const step: ResidentStep = (frame, deadline, at, constants) =>
       attempt(frame, deadline) ??
       (typeof fallback === 'function'
-        ? fallback(frame, deadline, at)
-        : fallback.step(frame, deadline, fallback.nextPc));
+        ? fallback(frame, deadline, at, constants)
+        : fallback.step(frame, deadline, fallback.nextPc, constants));
     patched.set(pc, step);
     let active = true;
     const dispose = () => {
@@ -657,7 +693,15 @@ export class DirectJitSessionImpl implements DirectJitSession {
 
   run(frame: DirectJitFrame, deadline: number): DirectJitRunResult {
     if (this.closed) return 'untranslated';
-    return this.runFunction(frame, deadline);
+    return this.runDispatcher(
+      this.routes,
+      this.resumes,
+      this.rejected,
+      this.isolated,
+      this.state,
+      frame,
+      deadline,
+    );
   }
 
   add(instructions: readonly DirectJitInstruction[]): void {
@@ -786,6 +830,13 @@ export class DirectJitSessionImpl implements DirectJitSession {
   updateDelays(delays?: ReadonlyMap<number, DirectJitDelay>): void {
     this.assertActive();
     const effective = delays ?? this.binding.delayLoops;
+    if (
+      (this.delays === undefined || this.delays.size === 0) &&
+      (effective === undefined || effective.size === 0)
+    ) {
+      this.delays = effective;
+      return;
+    }
     this.delays = effective;
     this.compileBinding = bindingWithDelays(this.binding, effective);
     const helperBefore = this.state.helperBytes;
@@ -818,7 +869,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.spanCandidates.clear();
     this.nextSharedVariant = 1;
     this.state.entries.clear();
-    this.state.constants.length = 0;
+    this.state.constants = [];
     clearResistorSlots(this.state);
     this.state.functions.clear();
     this.state.shards.length = 0;
@@ -1149,12 +1200,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
         }
         return;
       }
-      const wrapper = previous.factory(
-        Object.freeze([...this.state.constants]),
-        helpers,
-        normal,
-        this.runtimeCounters,
-      );
+      const wrapper = previous.factory(this.state.constants, helpers, normal, this.runtimeCounters);
       this.wrappers.set(pc, { ...previous, normal, wrapper });
       this.routes.set(pc, wrapper);
       this.counters.routeInstalls++;
@@ -1165,12 +1211,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     const body = source(id);
     const text = `"use strict"; return (${body});`;
     const factory = new Function('C', 'H', 'NORMAL', 'COUNT', text) as OptimizedStepFactory;
-    const wrapper = factory(
-      Object.freeze([...this.state.constants]),
-      helpers,
-      normal,
-      this.runtimeCounters,
-    );
+    const wrapper = factory(this.state.constants, helpers, normal, this.runtimeCounters);
     this.wrappers.set(pc, { kind, plan, id, source: text, factory, normal, wrapper });
     this.routes.set(pc, wrapper);
     this.counters.routeInstalls++;
@@ -1252,50 +1293,6 @@ export class DirectJitSessionImpl implements DirectJitSession {
       else this.counters.spansRejected++;
       this.spanStates.set(pc, state);
     }
-  }
-
-  private createDispatcher(): SessionDispatcher {
-    const pcIndex = this.binding.pc.index;
-    const source = [
-      '"use strict";',
-      'function run(F, deadline) {',
-      'const S = F.states;',
-      'if (F.time >= deadline) return "deadline";',
-      'let pc;',
-      'if (F.resume !== 0) {',
-      'if (F.due >= deadline) { F.time = deadline; return "deadline"; }',
-      'F.time = Math.max(F.time, F.due);',
-      'const resume = F.resume;',
-      'const resumed = RESUME.get(resume);',
-      'if (resumed === undefined) throw new TypeError("Unknown direct JIT continuation");',
-      'const next = resumed(F, resume);',
-      'if (typeof next !== "number") return next;',
-      'if (ISOLATED.has(next)) return "invalidated";',
-      'pc = next;',
-      '} else {',
-      'if (F.stopAfterInstruction) return "invalidated";',
-      `pc = S[${pcIndex}]; if (!(typeof pc === "number" && pc < Infinity && pc > -Infinity)) H.checkPc(pc);`,
-      '}',
-      'while (true) {',
-      'const route = ROUTES.get(pc);',
-      'if (route === undefined) return REJECTED.has(pc) ? "fallback" : "untranslated";',
-      'const next = typeof route === "function" ? route(F, deadline, pc) : route.step(F, deadline, route.nextPc);',
-      'if (typeof next !== "number") return next;',
-      'pc = next;',
-      '}',
-      '}',
-      'return run;',
-    ].join('\n');
-    this.counters.dispatcherBytes = source.length;
-    const factory = new Function(
-      'ROUTES',
-      'RESUME',
-      'REJECTED',
-      'ISOLATED',
-      'H',
-      source,
-    ) as SessionDispatcherFactory;
-    return factory(this.routes, this.resumes, this.rejected, this.isolated, helpers);
   }
 
   /** Recompile only entries whose counter/cycles/pending snapshot changed. */
@@ -1436,7 +1433,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     const run = body.compileFunction(constants);
     this.state.helperBytes += body.functionSourceSize;
     const capture = artifactCapture(this.state);
-    const compiled = { target: capture(run), run, body };
+    const compiled = { target: capture(run), run, body, fn };
     this.state.functions.set(name, compiled);
     return compiled;
   }
@@ -1874,10 +1871,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
       const resume = instruction.duration === undefined ? 'undefined' : `resumeShared${variant.id}`;
       return `"use strict";\n${lines.join('\n')}\nreturn [stepShared${variant.id}, ${resume}];`;
     });
-    const [step, resumeFunction] = compiled.factory(
-      Object.freeze([...this.state.constants]),
-      helpers,
-    );
+    const [step, resumeFunction] = compiled.functions;
     variant.functions = { step, resume: resumeFunction };
     variant.sourceSize = compiled.source.length;
     this.counters.sharedBodies++;
@@ -1961,30 +1955,29 @@ export class DirectJitSessionImpl implements DirectJitSession {
     const lines = stagedEntryProgram(instruction, id, this.compileBinding);
     const resumeName = instruction.duration === undefined ? 'undefined' : `resumeEntry${id}`;
     const source = `"use strict";\n${lines.join('\n')}\nreturn [stepEntry${id}, ${resumeName}];`;
-    const factory = new Function('C', 'H', source) as (
-      constants: readonly unknown[],
+    const factory = new Function('H', source) as (
       runtime: typeof helpers,
     ) => [ResidentStep, ResidentResume | undefined];
-    const [rawStep, resume] = factory(Object.freeze([...this.state.constants]), helpers);
+    const [rawStep, resume] = factory(helpers);
     const stagedEntry: StagedEntryRecord = {
       instruction,
       hits: 0,
       rawStep,
       step: undefined!,
       resume,
-      sourceSize: source.length,
     };
-    const step: ResidentStep = (frame, deadline, at) => {
+    const step: ResidentStep = (frame, deadline, at, constants) => {
       if (++stagedEntry.hits === STAGING_HOT_THRESHOLD && !this.closed) {
         this.promoteStagedHot();
         const next = this.routes.get(at);
-        if (typeof next === 'function' && next !== step) return next(frame, deadline, at);
+        if (typeof next === 'function' && next !== step)
+          return next(frame, deadline, at, constants);
       }
-      return rawStep(frame, deadline, at);
+      return rawStep(frame, deadline, at, constants);
     };
     stagedEntry.step = step;
     this.stagedEntries.set(instruction.pcValue, stagedEntry);
-    this.stagedBytes += source.length;
+    this.stagedBytes += instruction.residentSize;
     if (this.routes.get(instruction.pcValue) !== step) {
       this.routes.set(instruction.pcValue, step);
       this.counters.routeInstalls++;
@@ -2001,7 +1994,10 @@ export class DirectJitSessionImpl implements DirectJitSession {
     }
   }
 
-  private packStagedPredicate(predicate: (pc: number, entry: StagedEntryRecord) => boolean): void {
+  private packStagedPredicate(
+    predicate: (pc: number, entry: StagedEntryRecord) => boolean,
+    sealHot = false,
+  ): void {
     const picked: Instruction[] = [];
     for (const [pc, entry] of this.stagedEntries) {
       if (this.traces.has(pc) || this.wrappers.has(pc)) continue;
@@ -2012,10 +2008,27 @@ export class DirectJitSessionImpl implements DirectJitSession {
     for (const instruction of picked) {
       const entry = this.stagedEntries.get(instruction.pcValue);
       if (entry === undefined) continue;
-      this.stagedBytes -= entry.sourceSize;
+      this.stagedBytes -= entry.instruction.residentSize;
       this.stagedEntries.delete(instruction.pcValue);
     }
+    const totalSize = picked.reduce((sum, entry) => sum + entry.residentSize, 0);
+    const tail = this.state.shards[this.state.shards.length - 1];
+    if (
+      tail !== undefined &&
+      tail.entries.length > 0 &&
+      (tail.sealed === true ||
+        (picked.length <= this.shardSize &&
+          totalSize <= SHARD_CODE_BUDGET &&
+          (tail.sourceSize + totalSize > SHARD_CODE_BUDGET ||
+            (sealHot && totalSize >= STAGING_HOT_SEAL_BYTES))))
+    ) {
+      this.newShard();
+    }
     this.appendPending(picked);
+    if (sealHot && totalSize >= STAGING_HOT_SEAL_BYTES) {
+      const last = this.state.shards[this.state.shards.length - 1];
+      if (last !== undefined) last.sealed = true;
+    }
     const compiled = this.compileShards();
     for (const shard of compiled) this.installShard(shard);
     if (this.loopCandidates.size > 0 || this.spanCandidates.size > 0) {
@@ -2024,7 +2037,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
   }
 
   private promoteStagedHot(): void {
-    this.packStagedPredicate((_pc, entry) => entry.hits >= STAGING_HOT_MIN_HITS);
+    this.packStagedPredicate((_pc, entry) => entry.hits >= STAGING_HOT_MIN_HITS, true);
   }
 
   private flushStagedToShards(): void {
@@ -2039,7 +2052,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
       const stagedEntry = this.stagedEntries.get(change.pc);
       if (stagedEntry !== undefined) {
         if (instruction === stagedEntry.instruction) continue;
-        this.stagedBytes -= stagedEntry.sourceSize;
+        this.stagedBytes -= stagedEntry.instruction.residentSize;
         this.stagedEntries.delete(change.pc);
         if (instruction !== undefined) pending.push(instruction);
         continue;
@@ -2125,9 +2138,10 @@ export class DirectJitSessionImpl implements DirectJitSession {
       if (
         tail !== undefined &&
         tail.entries.length > 0 &&
-        chain.length <= this.shardSize &&
-        chainSize <= SHARD_CODE_BUDGET &&
-        tail.sourceSize + chainSize > SHARD_CODE_BUDGET
+        (tail.sealed === true ||
+          (chain.length <= this.shardSize &&
+            chainSize <= SHARD_CODE_BUDGET &&
+            tail.sourceSize + chainSize > SHARD_CODE_BUDGET))
       ) {
         this.newShard();
       }
@@ -2157,6 +2171,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
       functions: undefined,
       signature: undefined,
       dirty: true,
+      sealed: false,
     };
     this.state.shards.push(shard);
     return shard;
@@ -2296,7 +2311,7 @@ function createDirectJitSession(
     // them. Programs and disposed sessions keep their own frozen constant snapshots.
     state.stats.invalidatedBlocks += state.entries.size;
     state.entries.clear();
-    state.constants.length = 0;
+    state.constants = [];
     clearResistorSlots(state);
     state.functions.clear();
     state.shards.length = 0;

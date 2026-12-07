@@ -293,6 +293,9 @@ export class Emitter {
   protected emitDirectStateReadExpr(directIndex: number, bound: string): string {
     return `(DS !== undefined && DSI[${directIndex}] >= 0 ? DS[DSI[${directIndex}]] : ${bound}.read())`;
   }
+  protected emitDirectConstReadExpr(directIndex: number, resource: string, name: string): string {
+    return `(DC !== undefined && DCM[${directIndex}] !== 0 ? DC[${directIndex}] : host.read(${this.capture(resource)}, ${this.capture(name)}))`;
+  }
   protected emitDirectPinSampleExpr(directIndex: number, bound: string): string {
     return `(DP !== undefined && DP[${directIndex}] !== undefined && DM[DPS[${directIndex}]] === 0 ? DP[${directIndex}].sample : ${bound}.sample())`;
   }
@@ -409,10 +412,7 @@ export class Emitter {
           if (op.resource === 'const' || op.resource === 'property') {
             const directIndex = this.directBindingFor?.(op.resource, op.name);
             if (directIndex === undefined) return undefined;
-            exprs.set(
-              op.result,
-              `(DC !== undefined && DCM[${directIndex}] !== 0 ? DC[${directIndex}] : host.read(${this.capture(op.resource)}, ${this.capture(op.name)}))`,
-            );
+            exprs.set(op.result, this.emitDirectConstReadExpr(directIndex, op.resource, op.name));
             break;
           }
           return undefined;
@@ -656,9 +656,7 @@ export class Emitter {
         if (operation.resource === 'const' || operation.resource === 'property') {
           const directIndex = this.directBindingFor?.(operation.resource, operation.name);
           if (directIndex !== undefined) {
-            assign(
-              `(DC !== undefined && DCM[${directIndex}] !== 0 ? DC[${directIndex}] : host.read(${this.capture(operation.resource)}, ${this.capture(operation.name)}))`,
-            );
+            assign(this.emitDirectConstReadExpr(directIndex, operation.resource, operation.name));
             break;
           }
         }

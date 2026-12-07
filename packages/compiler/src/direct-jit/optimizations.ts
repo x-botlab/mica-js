@@ -97,7 +97,9 @@ export function barrierWords(
     }
   return [...words]
     .sort(([left], [right]) => left - right)
-    .map(([word, mask]) => `if (${bank}[${word}] & ${mask >>> 0}) return NORMAL(F, deadline, pc);`);
+    .map(
+      ([word, mask]) => `if (${bank}[${word}] & ${mask >>> 0}) return NORMAL(F, deadline, pc, C);`,
+    );
 }
 
 /**
@@ -148,37 +150,37 @@ export function spanStepSource(
   const pcIndex = binding.pc.index;
   const slots = maxSlots([...plan.prefix.map((member) => member.instruction), plan.terminal]);
   const lines = [
-    `function stepSpan${id}(F, deadline, pc) {`,
+    `function stepSpan${id}(F, deadline, pc, C) {`,
     ...prelude(registersOf(slots)),
-    'if (F.stopAfterInstruction || F.publishPending || F.fusedPending) return NORMAL(F, deadline, pc);',
+    'if (F.stopAfterInstruction || F.publishPending || F.fusedPending) return NORMAL(F, deadline, pc, C);',
   ];
   const timing = plan.timing;
   if (timing !== undefined) {
     lines.push(
       `const spanElapsed = S[${timing.elapsed}], spanDeadline = S[${timing.deadline}];`,
-      'if (!(typeof spanElapsed === "number" && Number.isSafeInteger(spanElapsed) && spanElapsed >= 0 && typeof spanDeadline === "number" && Number.isSafeInteger(spanDeadline) && spanDeadline >= 0)) return NORMAL(F, deadline, pc);',
+      'if (!(typeof spanElapsed === "number" && Number.isSafeInteger(spanElapsed) && spanElapsed >= 0 && typeof spanDeadline === "number" && Number.isSafeInteger(spanDeadline) && spanDeadline >= 0)) return NORMAL(F, deadline, pc, C);',
     );
     if (timing.blocked !== undefined)
-      lines.push(`if (${timing.blocked.target}(F)) return NORMAL(F, deadline, pc);`);
+      lines.push(`if (${timing.blocked.target}(F)) return NORMAL(F, deadline, pc, C);`);
     lines.push(
       'let spanLimit = deadline;',
       'if (spanDeadline > 0) {',
       'const spanRemain = spanDeadline > spanElapsed ? spanDeadline - spanElapsed : 0;',
       'const spanAbsolute = F.time + spanRemain;',
-      'if (!Number.isSafeInteger(spanAbsolute)) return NORMAL(F, deadline, pc);',
+      'if (!Number.isSafeInteger(spanAbsolute)) return NORMAL(F, deadline, pc, C);',
       'if (spanAbsolute < spanLimit) spanLimit = spanAbsolute;',
       '}',
     );
     if (plan.prefix.some((member) => member.tail !== undefined))
       lines.push(
-        `if (!Number.isSafeInteger(spanElapsed + ${plan.duration})) return NORMAL(F, deadline, pc);`,
+        `if (!Number.isSafeInteger(spanElapsed + ${plan.duration})) return NORMAL(F, deadline, pc, C);`,
       );
   } else {
     lines.push('const spanLimit = deadline;');
   }
   lines.push(
     ...plan.barrier,
-    `if (!(F.time + ${plan.duration} < spanLimit)) return NORMAL(F, deadline, pc);`,
+    `if (!(F.time + ${plan.duration} < spanLimit)) return NORMAL(F, deadline, pc, C);`,
   );
   lines.push('if (F.directMetrics) F.directMetrics.spanRuns++;', 'COUNT.spanRuns++;');
   plan.prefix.forEach(({ instruction: member, tail }, index) => {
@@ -214,11 +216,11 @@ export function spanStepSource(
 /** Generated loop head: the normal entry barrier, a fold, then exactly one real round. */
 export function loopStepSource(plan: LoopPlan, id: number, blocking: readonly string[]): string {
   const lines = [
-    `function stepLoop${id}(F, deadline, pc) {`,
+    `function stepLoop${id}(F, deadline, pc, C) {`,
     ...prelude([]),
     ...blocking,
     ...loopFoldLines(plan),
-    'return NORMAL(F, deadline, pc);',
+    'return NORMAL(F, deadline, pc, C);',
     '}',
   ];
   return lines.join('\n');

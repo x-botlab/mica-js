@@ -44,19 +44,53 @@ import {
   wideResults,
 } from './helpers.js';
 import {
+  STATE_AND_TIME_FREE_HOST_EFFECTS,
   STATE_FREE_HOST_EFFECTS,
+  type UsedValueSet,
   bindingScanMemo,
   collectLocalWriteInfo,
   computeSingleWritePins,
+  findDeadStores,
+  findUsedValues,
   hasBranchRedirect,
+  isPureEliminableOp,
+  isValueUsed,
+  mergeAdjacentIfs,
   regionReadsSample,
 } from './analysis.js';
 import type { ResidentStateView } from './helpers.js';
+
+const EMPTY_FUNCTION_CONSTANTS: readonly unknown[] = Object.freeze([]);
+const COMPILED_PURE_FUNCTIONS_LIMIT = 256;
+const compiledPureFunctions = new Map<string, unknown>();
+
+const BARRIER_DEFERRABLE_OPS = new Set<OperationIR['kind']>([
+  'constant',
+  'unary',
+  'binary',
+  'numeric',
+  'field',
+  'bytes',
+  'index',
+  'refEqual',
+  'length',
+  'optional',
+  'isNone',
+  'nonNull',
+  'now',
+  'local',
+  'localRead',
+  'localWrite',
+  'write',
+  'combineIntents',
+  'parameter',
+]);
 
 export type ResolveFunction = (name: string) => {
   readonly target: string;
   readonly run: unknown;
   readonly body: Instruction;
+  readonly fn?: DirectFunctionIR;
 };
 
 export class Instruction {
@@ -94,6 +128,12 @@ export class Instruction {
     this.usesTime = true;
     if (!this.fn && !this.stateCalls.has(source)) {
       this.stateCalls.set(source, STATE_FREE_HOST_EFFECTS);
+    }
+    return this.operand({ kind: 'helper', source });
+  }
+  private pureHostRef(source: string): string {
+    if (!this.fn && !this.stateCalls.has(source)) {
+      this.stateCalls.set(source, STATE_AND_TIME_FREE_HOST_EFFECTS);
     }
     return this.operand({ kind: 'helper', source });
   }
@@ -214,6 +254,11 @@ export class Instruction {
   private readonly writtenLocals = new Set<number>();
   private readonly nonBooleanWrittenLocals = new Set<number>();
   private readonly intentResults = new Set<number>();
+  private readonly uint32Results = new Set<number>();
+  private readonly int32Results = new Set<number>();
+  private readonly pendingBarrierStates = new Map<number, number>();
+  private deadOps: ReadonlySet<OperationIR> = new Set();
+  private usedValues: UsedValueSet = new Set();
   private dirtyStates = new Set<number>();
   private checkedBarrierStates = new Set<number>();
   /** Label of the block that wraps conditional exits; undefined for linear bodies. */
@@ -248,9 +293,17 @@ export class Instruction {
     try {
       collectLocalWriteInfo(fn.body, this.writtenLocals, this.nonBooleanWrittenLocals);
       this.constants = constantsOf(fn.body);
+      const operations = mergeAdjacentIfs(fn.body.operations, this.writtenLocals);
+      this.deadOps = findDeadStores(operations, () => false);
+      this.usedValues = findUsedValues(operations, this.deadOps);
       this.dirtyStates = new Set();
       this.checkedBarrierStates = new Set();
-      this.region(fn.body, this.prefix);
+      this.pendingBarrierStates.clear();
+      this.region(
+        operations === fn.body.operations ? fn.body : { ...fn.body, operations },
+        this.prefix,
+      );
+      this.flushPendingBarriers(this.prefix);
       // Loops in instructions use special publication fences; decline them in helpers.
       if (this.isolated) throw unsupported;
       this.compact();
@@ -258,6 +311,16 @@ export class Instruction {
       const lines = [...functionPrelude(this.slots, this.prefix), ...this.prefix];
       const source = `"use strict"; return function(F${params.map((param) => `,${param}`).join('')}) {\n${lines.join('\n')}\n};`;
       this.functionSourceSize = source.length;
+      if (constants.length === 0) {
+        const cached = compiledPureFunctions.get(source);
+        if (cached !== undefined) return cached;
+        const compiled = new Function('C', 'H', source)(EMPTY_FUNCTION_CONSTANTS, helpers);
+        if (compiledPureFunctions.size >= COMPILED_PURE_FUNCTIONS_LIMIT) {
+          compiledPureFunctions.clear();
+        }
+        compiledPureFunctions.set(source, compiled);
+        return compiled;
+      }
       return new Function('C', 'H', source)(Object.freeze([...constants]), helpers);
     } finally {
       this.deferPinPublish = false;
@@ -342,22 +405,31 @@ export class Instruction {
     let terminal = false;
     this.dirtyStates = new Set([this.binding.pc.index]);
     this.checkedBarrierStates = new Set();
-    if (hasBranchRedirect(instruction.body)) {
+    this.pendingBarrierStates.clear();
+    const operations = mergeAdjacentIfs(instruction.body.operations, this.writtenLocals);
+    const normalizedBody: RegionIR =
+      operations === instruction.body.operations ? instruction.body : { operations };
+    this.deadOps = findDeadStores(operations, (name) => this.tracksEntryBlockedState(name));
+    this.usedValues = findUsedValues(operations, this.deadOps);
+    if (hasBranchRedirect(normalizedBody)) {
       // A redirect inside a branch terminates the instruction from a nested position, while
       // the linear operations after that branch and the tail `elapse` still belong to every
       // path that did not redirect. One labeled body plus a shared duration slot turns the
       // conditional redirects and the tail elapse into a single continuation.
-      this.compileConditional(instruction.body.operations);
+      this.compileConditional(operations);
     } else {
-      for (const operation of instruction.body.operations) {
+      for (const operation of operations) {
+        if (this.deadOps.has(operation)) continue;
         if (terminal) throw unsupported;
         if (operation.kind === 'elapse') {
+          this.flushPendingBarriers(output);
           if (this.terminated) throw unsupported;
           this.terminate(this.delay(operation.duration));
           this.dirtyStates.clear();
           this.checkedBarrierStates.clear();
           output = this.suffix;
         } else if (operation.kind === 'redirect') {
+          this.flushPendingBarriers(output);
           if (this.terminated) throw unsupported;
           const delay = this.delay(operation.delay);
           const pcIdx = this.binding.pc.index;
@@ -372,9 +444,11 @@ export class Instruction {
           output = this.suffix;
           terminal = true;
         } else if (operation.kind === 'stop') {
+          this.flushPendingBarriers(output);
           this.stop = true;
           terminal = true;
         } else if (operation.kind === 'yield') {
+          this.flushPendingBarriers(output);
           // A bare yield carries no result. Model validation rejects it today, so only the
           // tail-of-body shape is admitted: any later operation is dead code and declines the
           // whole block. Treating it as a zero-duration exit reuses the `elapse 0` path, which
@@ -386,6 +460,7 @@ export class Instruction {
           this.operation(operation, output);
         }
       }
+      this.flushPendingBarriers(output);
     }
     if (!this.terminated && !this.stop) throw unsupported;
     // Admit synchronous, zero-time instructions only; no continuation or delay folding
@@ -486,7 +561,9 @@ export class Instruction {
     this.prefix.push(`${label}: {`);
     for (let index = 0; index < operations.length; index++) {
       const operation = operations[index]!;
+      if (this.deadOps.has(operation)) continue;
       if (operation.kind === 'elapse') {
+        this.flushPendingBarriers(this.prefix);
         // Only the tail elapse is admitted: an earlier one would terminate the instruction on
         // a path that then never reaches the conditional branch.
         if (index !== operations.length - 1) throw unsupported;
@@ -502,6 +579,7 @@ export class Instruction {
         this.operation(operation, this.prefix);
       }
     }
+    this.flushPendingBarriers(this.prefix);
     this.prefix.push('}');
     this.duration = duration;
     this.dynamicDuration = true;
@@ -584,7 +662,9 @@ export class Instruction {
 
     const lines: string[] = [];
     const slots = this.slots.join(',');
-    const params = ['F', 'S', 'M', 'SD', 'MD', 'MV', 'P', 'R', 'BS', 'BM', ...this.slots].join(',');
+    const params = ['F', 'S', 'M', 'SD', 'MD', 'MV', 'P', 'R', 'BS', 'BM', 'C', ...this.slots].join(
+      ',',
+    );
     let cursor = 0;
     // Prefer the outer branch when candidates nest. Its whole body already moves off
     // the short path, so there is no need to add calls inside that body.
@@ -649,6 +729,7 @@ export class Instruction {
       offsets[index] = tokens.length;
       const line = lines[index]!;
       let position = 0;
+      const hasQuote = line.indexOf('"') >= 0;
       if (line.charCodeAt(0) === 118) {
         let cursor = 1;
         let virtual = 0;
@@ -670,13 +751,18 @@ export class Instruction {
         }
       }
       while (position < line.length) {
-        if (line.charCodeAt(position) === 34) {
-          position = afterString(line, position);
-          continue;
-        }
-        if (line.charCodeAt(position) !== 118) {
-          position++;
-          continue;
+        if (hasQuote) {
+          if (line.charCodeAt(position) === 34) {
+            position = afterString(line, position);
+            continue;
+          }
+          if (line.charCodeAt(position) !== 118) {
+            position++;
+            continue;
+          }
+        } else {
+          position = line.indexOf('v', position);
+          if (position < 0) break;
         }
         if (position > 0 && isWordCode(line.charCodeAt(position - 1))) {
           position++;
@@ -766,19 +852,39 @@ export class Instruction {
         }
     }
 
+    let unchanged = count === total;
+    if (unchanged) {
+      for (let virtual = 0; virtual < total; virtual++) {
+        if (physical[virtual]! !== virtual) {
+          unchanged = false;
+          break;
+        }
+      }
+    }
+    if (unchanged) return;
+
     const names = Array.from({ length: count }, (_, index) => `v${index}`);
-    const rewrite = (line: string): string => {
+    const rewrite = (line: string, lineIndex: number): string => {
+      if (definitions[lineIndex]! < 0 && offsets[lineIndex]! === offsets[lineIndex + 1]!) {
+        return line;
+      }
+      const hasQuote = line.indexOf('"') >= 0;
       let output = '';
       let cursor = 0;
       let scan = 0;
       while (scan < line.length) {
-        if (line.charCodeAt(scan) === 34) {
-          scan = afterString(line, scan);
-          continue;
-        }
-        if (line.charCodeAt(scan) !== 118) {
-          scan++;
-          continue;
+        if (hasQuote) {
+          if (line.charCodeAt(scan) === 34) {
+            scan = afterString(line, scan);
+            continue;
+          }
+          if (line.charCodeAt(scan) !== 118) {
+            scan++;
+            continue;
+          }
+        } else {
+          scan = line.indexOf('v', scan);
+          if (scan < 0) break;
         }
         if (scan > 0 && isWordCode(line.charCodeAt(scan - 1))) {
           scan++;
@@ -798,7 +904,7 @@ export class Instruction {
           continue;
         }
         const slot = virtual < total ? physical[virtual]! : -1;
-        if (slot < 0) {
+        if (slot < 0 || slot === virtual) {
           scan = position;
           continue;
         }
@@ -809,10 +915,14 @@ export class Instruction {
       }
       return cursor === 0 ? line : output + line.slice(cursor);
     };
-    for (let index = 0; index < bound; index++) this.prefix[index] = rewrite(this.prefix[index]!);
-    for (let index = 0; index < this.suffix.length; index++)
-      this.suffix[index] = rewrite(this.suffix[index]!);
-    if (this.duration !== undefined) this.duration = rewrite(this.duration);
+    for (let index = 0; index < bound; index++) {
+      this.prefix[index] = rewrite(this.prefix[index]!, index);
+    }
+    if (this.duration !== undefined) this.duration = rewrite(this.duration, bound);
+    const suffixBase = bound + duration.length;
+    for (let index = 0; index < this.suffix.length; index++) {
+      this.suffix[index] = rewrite(this.suffix[index]!, suffixBase + index);
+    }
     this.slots = names;
   }
 
@@ -995,11 +1105,58 @@ export class Instruction {
           (this.dynamicConstants !== undefined
             ? fold(operation, this.dynamicConstants)?.value
             : undefined);
-        if (value === undefined) return false;
-        if (this.dynamicConstants !== undefined && !this.constants?.has(operation.result))
-          this.markSampleDerived(operation.result);
-        if (typeof value === 'boolean') this.booleanResults.add(operation.result);
-        return this.foldConstant(operation.result, value);
+        if (value !== undefined) {
+          if (this.dynamicConstants !== undefined && !this.constants?.has(operation.result))
+            this.markSampleDerived(operation.result);
+          if (typeof value === 'boolean') this.booleanResults.add(operation.result);
+          return this.foldConstant(operation.result, value);
+        }
+        if (operation.kind === 'binary') {
+          const leftFold = this.folded.get(operation.left)?.value;
+          const rightFold = this.folded.get(operation.right)?.value;
+          const leftTyped =
+            this.uint32Results.has(operation.left) || this.int32Results.has(operation.left);
+          const rightTyped =
+            this.uint32Results.has(operation.right) || this.int32Results.has(operation.right);
+          switch (operation.operator) {
+            case 'shiftRightUnsigned':
+              if (rightFold === 0 && this.uint32Results.has(operation.left)) {
+                return this.aliasValue(operation.result, operation.left);
+              }
+              break;
+            case 'subtract':
+              if (rightFold === 0 && leftTyped) {
+                return this.aliasValue(operation.result, operation.left);
+              }
+              break;
+            case 'add':
+              if (rightFold === 0 && leftTyped) {
+                return this.aliasValue(operation.result, operation.left);
+              }
+              if (leftFold === 0 && rightTyped) {
+                return this.aliasValue(operation.result, operation.right);
+              }
+              break;
+            case 'multiply':
+              if (rightFold === 1 && leftTyped) {
+                return this.aliasValue(operation.result, operation.left);
+              }
+              if (leftFold === 1 && rightTyped) {
+                return this.aliasValue(operation.result, operation.right);
+              }
+              break;
+            case 'bitOr':
+            case 'bitXor':
+              if (rightFold === 0 && this.int32Results.has(operation.left)) {
+                return this.aliasValue(operation.result, operation.left);
+              }
+              if (leftFold === 0 && this.int32Results.has(operation.right)) {
+                return this.aliasValue(operation.result, operation.right);
+              }
+              break;
+          }
+        }
+        return false;
       }
       case 'select': {
         if (!this.sampleDerived?.has(operation.condition)) return false;
@@ -1131,9 +1288,43 @@ export class Instruction {
 
   private foldConstant(id: number, value: Primitive): true {
     this.folded.set(id, { value, text: this.literal(value) });
+    if (typeof value === 'number' && Number.isInteger(value)) {
+      if (value >= 0 && value <= 0xffffffff) this.uint32Results.add(id);
+      if ((value | 0) === value) this.int32Results.add(id);
+    }
     this.recordDynamicConstant(id, value);
     this.foldedOperations++;
     return true;
+  }
+
+  private aliasValue(resultId: number, sourceId: number): boolean {
+    const expr = this.values.get(sourceId) ?? this.folded.get(sourceId)?.text;
+    if (expr === undefined) return false;
+    this.values.set(resultId, expr);
+    const folded = this.folded.get(sourceId);
+    if (folded !== undefined) this.folded.set(resultId, folded);
+    if (this.booleanResults.has(sourceId)) this.booleanResults.add(resultId);
+    if (this.uint32Results.has(sourceId)) this.uint32Results.add(resultId);
+    if (this.int32Results.has(sourceId)) this.int32Results.add(resultId);
+    if (this.references.has(sourceId)) this.references.add(resultId);
+    if (this.intentResults.has(sourceId)) this.intentResults.add(resultId);
+    this.foldedOperations++;
+    return true;
+  }
+
+  private flushPendingBarriers(lines: string[]): void {
+    if (this.pendingBarrierStates.size === 0) return;
+    if (this.pendingBarrierStates.size === 1) {
+      for (const [word, mask] of this.pendingBarrierStates) {
+        lines.push(`if (BS[${word}] & ${mask >>> 0}) F.publishPending = true;`);
+      }
+      this.pendingBarrierStates.clear();
+      return;
+    }
+    for (const [word, mask] of [...this.pendingBarrierStates].sort(([a], [b]) => a - b)) {
+      lines.push(`if (BS[${word}] & ${mask >>> 0}) F.publishPending = true;`);
+    }
+    this.pendingBarrierStates.clear();
   }
 
   private slot(): string {
@@ -1303,7 +1494,7 @@ export class Instruction {
         this.intentResults.add(operation.result);
         values.set(
           operation.result,
-          `(R[${rSlot}] ?? (R[${rSlot}] = ${this.stateFreeHostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${this.literal(resistanceValue)})))`,
+          `(R[${rSlot}] ?? (R[${rSlot}] = ${this.pureHostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${this.literal(resistanceValue)})))`,
         );
         return true;
       }
@@ -1411,12 +1602,15 @@ export class Instruction {
   ): void {
     let exited = false;
     for (const operation of region.operations) {
+      if (this.deadOps.has(operation)) continue;
       // Anything after a branch-level redirect on the same path is unreachable.
       if (exited) throw unsupported;
       if (operation.kind === 'yield') {
+        this.flushPendingBarriers(lines);
         if (!output) throw unsupported;
         lines.push(`${output.slot} = ${this.value(operation.value)}; break ${output.label};`);
       } else if (operation.kind === 'redirect') {
+        this.flushPendingBarriers(lines);
         // A conditional exit belongs to the labeled body installed by compileConditional.
         // Value regions cannot break to it, and a linear body has no label at all.
         if (output !== undefined || this.exitLabel === undefined || this.exitDuration === undefined)
@@ -1434,6 +1628,7 @@ export class Instruction {
         this.operation(operation, lines, output);
       }
     }
+    this.flushPendingBarriers(lines);
   }
 
   private operation(
@@ -1441,6 +1636,24 @@ export class Instruction {
     lines: string[],
     output?: { slot: string; label: string },
   ): void {
+    if (this.deadOps.has(operation)) return;
+    if (
+      'result' in operation &&
+      !isValueUsed(this.usedValues, operation.result) &&
+      isPureEliminableOp(operation)
+    ) {
+      if (operation.kind === 'read' && operation.resource === 'state') {
+        this.state(operation.name, false);
+      }
+      this.foldedOperations++;
+      return;
+    }
+    if (
+      !BARRIER_DEFERRABLE_OPS.has(operation.kind) &&
+      !(operation.kind === 'read' && operation.resource === 'state')
+    ) {
+      this.flushPendingBarriers(lines);
+    }
     let result: string | undefined;
     if (hosted.has(operation.kind)) {
       this.requireHost();
@@ -1484,6 +1697,14 @@ export class Instruction {
           if (arg.kind !== 'value') throw unsupported;
           return this.value(arg.value);
         });
+        if (
+          this.fn === undefined &&
+          !compiled.body.callsHost &&
+          compiled.fn !== undefined &&
+          this.tryEmitGuardedCall(operation, compiled, args, result, lines)
+        ) {
+          break;
+        }
         // The helper sees the same state/memory banks and dirty bits. Its effects must also
         // participate in the caller's observer barrier before any part of the instruction runs.
         for (const name of compiled.body.readStates) this.state(name, false);
@@ -1493,15 +1714,22 @@ export class Instruction {
         for (const name of compiled.body.writeMemories)
           this.memory({ kind: 'store8', memory: { kind: 'memory', name } });
         this.usesTime ||= compiled.body.usesTime;
-        if (!this.fn && !this.stateCalls.has(compiled.target))
-          this.stateCalls.set(compiled.target, {
-            slots: new Set(
-              [...compiled.body.readStates, ...compiled.body.writeStates].map((name) =>
-                this.binding.states.get(name)!,
-              ),
-            ),
-            usesTime: compiled.body.usesTime,
-          });
+        if (!this.fn) {
+          const existing = this.stateCalls.get(compiled.target);
+          if (existing === undefined || existing.cold) {
+            this.stateCalls.set(compiled.target, {
+              slots:
+                existing?.slots ??
+                new Set(
+                  [...compiled.body.readStates, ...compiled.body.writeStates].map((name) =>
+                    this.binding.states.get(name)!,
+                  ),
+                ),
+              usesTime: compiled.body.usesTime,
+              cold: false,
+            });
+          }
+        }
         if (compiled.body.callsHost) this.callsHost = true;
         const target = this.operand({
           kind: compiled.body.callsHost ? 'host' : 'helper',
@@ -1565,7 +1793,10 @@ export class Instruction {
         if (stop) {
           lines.push('F.publishPending = true;', 'F.stopAfterInstruction = true;');
         } else if (!this.checkedBarrierStates.has(index)) {
-          lines.push(`if (BS[${word}] & ${mask}) F.publishPending = true;`);
+          this.pendingBarrierStates.set(
+            word,
+            ((this.pendingBarrierStates.get(word) ?? 0) | mask) >>> 0,
+          );
           this.checkedBarrierStates.add(index);
         }
         break;
@@ -1575,6 +1806,7 @@ export class Instruction {
         if (!operator) throw unsupported;
         assign(`(${operator}${this.value(operation.value)})`);
         if (operation.operator === 'not') this.booleanResults.add(operation.result);
+        else if (operation.operator === 'bitNot') this.int32Results.add(operation.result);
         break;
       }
       case 'binary': {
@@ -1593,8 +1825,43 @@ export class Instruction {
           break;
         }
         if (operation.operator === 'shiftRightUnsigned') {
+          const rightFold = this.folded.get(operation.right)?.value;
+          if (
+            typeof rightFold === 'number' &&
+            Number.isInteger(rightFold) &&
+            rightFold >= 0 &&
+            rightFold < 32
+          ) {
+            this.uint32Results.add(operation.result);
+            if (rightFold >= 1) this.int32Results.add(operation.result);
+          }
           assign(`H.shr(${left},${right})`);
           break;
+        }
+        if (operation.operator === 'bitAnd') {
+          this.int32Results.add(operation.result);
+          const leftFold = this.folded.get(operation.left)?.value;
+          const rightFold = this.folded.get(operation.right)?.value;
+          if (
+            (typeof leftFold === 'number' &&
+              Number.isInteger(leftFold) &&
+              leftFold >= 0 &&
+              leftFold <= 0x7fffffff) ||
+            (typeof rightFold === 'number' &&
+              Number.isInteger(rightFold) &&
+              rightFold >= 0 &&
+              rightFold <= 0x7fffffff) ||
+            (this.uint32Results.has(operation.left) && this.uint32Results.has(operation.right))
+          ) {
+            this.uint32Results.add(operation.result);
+          }
+        } else if (
+          operation.operator === 'bitOr' ||
+          operation.operator === 'bitXor' ||
+          operation.operator === 'shiftLeft' ||
+          operation.operator === 'shiftRight'
+        ) {
+          this.int32Results.add(operation.result);
         }
         if (operation.operator === 'bitAnd' && right === '255') {
           assign(`H.u8(${left})`);
@@ -1673,7 +1940,7 @@ export class Instruction {
         ) {
           const rSlot = this.resistorSlot(operation.to.name, folded.value);
           assign(
-            `(R[${rSlot}] ?? (R[${rSlot}] = ${this.stateFreeHostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${folded.text})))`,
+            `(R[${rSlot}] ?? (R[${rSlot}] = ${this.pureHostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${folded.text})))`,
           );
           break;
         }
@@ -1772,6 +2039,8 @@ export class Instruction {
         break;
       }
       case 'load8': {
+        this.uint32Results.add(operation.result);
+        this.int32Results.add(operation.result);
         const memory = `M[${this.memory(operation)}]`;
         const foldedOffset = this.folded.get(operation.offset);
         if (
@@ -1808,6 +2077,8 @@ export class Instruction {
       }
       case 'load16le':
       case 'load16be': {
+        this.uint32Results.add(operation.result);
+        this.int32Results.add(operation.result);
         const index = this.memory(operation);
         const memory = `M[${index}]`;
         const little = operation.kind.endsWith('le') ? 'true' : 'false';
@@ -1816,6 +2087,7 @@ export class Instruction {
       }
       case 'load32le':
       case 'load32be': {
+        this.uint32Results.add(operation.result);
         const index = this.memory(operation);
         const memory = `M[${index}]`;
         const little = operation.kind.endsWith('le') ? 'true' : 'false';
@@ -2058,9 +2330,17 @@ export class Instruction {
             this.intentResults.add(operation.result);
             return;
           }
-          if (operation.type.kind !== 'bool') return;
           const yesLast = operation.yes.body.operations.at(-1);
           const noLast = operation.no.body.operations.at(-1);
+          if (yesLast?.kind === 'yield' && noLast?.kind === 'yield') {
+            if (this.uint32Results.has(yesLast.value) && this.uint32Results.has(noLast.value)) {
+              this.uint32Results.add(operation.result);
+            }
+            if (this.int32Results.has(yesLast.value) && this.int32Results.has(noLast.value)) {
+              this.int32Results.add(operation.result);
+            }
+          }
+          if (operation.type.kind !== 'bool') return;
           if (
             yesLast?.kind === 'yield' &&
             noLast?.kind === 'yield' &&
@@ -2097,6 +2377,288 @@ export class Instruction {
       default:
         throw unsupported;
     }
+  }
+
+  private tryEmitGuardedCall(
+    operation: Extract<OperationIR, { kind: 'call' | 'callValue' }>,
+    compiled: NonNullable<ReturnType<ResolveFunction>>,
+    args: readonly string[],
+    result: string | undefined,
+    lines: string[],
+  ): boolean {
+    const fn = compiled.fn;
+    if (fn === undefined) return false;
+    const ops = fn.body.operations;
+    if (ops.length < 2 || ops.length > 32) return false;
+    const tail = ops[ops.length - 1]!;
+    let retId: number | undefined;
+    if (operation.kind === 'callValue') {
+      if (tail.kind !== 'returnValue') return false;
+      retId = tail.value;
+    } else if (tail.kind !== 'return') {
+      return false;
+    }
+    const guardOp = ops[ops.length - 2]!;
+    if (guardOp.kind !== 'if' || guardOp.no !== undefined || guardOp.yes.operations.length < 4) {
+      return false;
+    }
+    const condId = guardOp.condition;
+    const preamble = ops.slice(0, ops.length - 2);
+
+    const defined = new Set<number>();
+    const useCount = new Map<number, number>();
+    const addUse = (id: number): boolean => {
+      if (!defined.has(id)) return false;
+      useCount.set(id, (useCount.get(id) ?? 0) + 1);
+      return true;
+    };
+
+    const validateValueRegion = (vr: ValueRegionIR): boolean => {
+      if (vr.type.kind !== 'number' && vr.type.kind !== 'bool') return false;
+      const bodyOps = vr.body.operations;
+      const last = bodyOps[bodyOps.length - 1];
+      if (last?.kind !== 'yield') return false;
+      const localDefined = new Set<number>();
+      for (let i = 0; i < bodyOps.length - 1; i++) {
+        const op = bodyOps[i]!;
+        if (!validatePreambleOp(op, false)) return false;
+        if ('result' in op) localDefined.add(op.result);
+      }
+      if (!addUse(last.value)) return false;
+      for (const id of localDefined) {
+        if ((useCount.get(id) ?? 0) > 1) return false;
+      }
+      return true;
+    };
+
+    const validatePreambleOp = (op: OperationIR, allowParam: boolean): boolean => {
+      switch (op.kind) {
+        case 'parameter': {
+          if (!allowParam) return false;
+          const param = fn.params[op.index];
+          const arg = operation.args[op.index];
+          if (
+            !param ||
+            (param.type.kind !== 'number' && param.type.kind !== 'bool') ||
+            arg?.kind !== 'value'
+          ) {
+            return false;
+          }
+          defined.add(op.result);
+          return true;
+        }
+        case 'constant':
+          if (
+            op.constant.kind !== 'number' &&
+            op.constant.kind !== 'bool' &&
+            op.constant.kind !== 'string' &&
+            op.constant.kind !== 'enum'
+          ) {
+            return false;
+          }
+          defined.add(op.result);
+          return true;
+        case 'read':
+          if (
+            op.resource !== 'state' ||
+            (op.type.kind !== 'number' &&
+              op.type.kind !== 'bool' &&
+              op.type.kind !== 'string' &&
+              op.type.kind !== 'enum') ||
+            !validIndex(this.binding.states.get(op.name))
+          ) {
+            return false;
+          }
+          defined.add(op.result);
+          return true;
+        case 'unary':
+          if (
+            !unary[op.operator] ||
+            (op.type.kind !== 'number' && op.type.kind !== 'bool') ||
+            !addUse(op.value)
+          ) {
+            return false;
+          }
+          defined.add(op.result);
+          return true;
+        case 'binary':
+          if (
+            !binary[op.operator] ||
+            (op.type.kind !== 'number' && op.type.kind !== 'bool') ||
+            !addUse(op.left) ||
+            !addUse(op.right)
+          ) {
+            return false;
+          }
+          defined.add(op.result);
+          return true;
+        case 'numeric':
+          if (!numeric.has(op.builtin) || !op.args.every(addUse)) return false;
+          defined.add(op.result);
+          return true;
+        case 'and':
+        case 'or':
+          if (!addUse(op.left) || !validateValueRegion(op.right)) return false;
+          defined.add(op.result);
+          return true;
+        case 'select':
+          if (
+            (op.type.kind !== 'number' && op.type.kind !== 'bool') ||
+            !addUse(op.condition) ||
+            !validateValueRegion(op.yes) ||
+            !validateValueRegion(op.no)
+          ) {
+            return false;
+          }
+          defined.add(op.result);
+          return true;
+        default:
+          return false;
+      }
+    };
+
+    for (const op of preamble) {
+      if (!validatePreambleOp(op, true)) return false;
+    }
+    if (!addUse(condId)) return false;
+    if (retId !== undefined && !addUse(retId)) return false;
+
+    const localExprs = new Map<number, string>();
+    const localBools = new Set<number>();
+    const boolExpr = (id: number): string => {
+      const expr = localExprs.get(id)!;
+      return localBools.has(id) ? expr : guard(expr);
+    };
+
+    const emitExprOp = (op: OperationIR): string => {
+      switch (op.kind) {
+        case 'parameter': {
+          const arg = operation.args[op.index]!;
+          if (arg.kind === 'value' && this.isGuaranteedBoolean(arg.value)) {
+            localBools.add(op.result);
+          }
+          return args[op.index]!;
+        }
+        case 'constant':
+          if (op.constant.kind === 'bool') localBools.add(op.result);
+          return this.literal(
+            op.constant.kind === 'enum'
+              ? op.constant.member
+              : (op.constant as { readonly value: unknown }).value,
+          );
+        case 'read':
+          return this.stateRef(
+            this.state((op as Extract<OperationIR, { kind: 'read' }>).name, false),
+          );
+        case 'unary':
+          if (op.operator === 'not') localBools.add(op.result);
+          return `(${unary[op.operator]}${localExprs.get(op.value)!})`;
+        case 'binary': {
+          const left = localExprs.get(op.left)!;
+          const right = localExprs.get(op.right)!;
+          if (comparisons.has(op.operator)) localBools.add(op.result);
+          if (op.operator === 'shiftRightUnsigned') return `H.shr(${left},${right})`;
+          if (op.operator === 'bitAnd' && right === '255') return `H.u8(${left})`;
+          return `(${left} ${binary[op.operator]} ${right})`;
+        }
+        case 'numeric':
+          if (predicates.has(op.builtin)) localBools.add(op.result);
+          return `${predicates.has(op.builtin) ? 'Number' : 'Math'}.${op.builtin}(${op.args
+            .map((id) => localExprs.get(id)!)
+            .join(',')})`;
+        case 'and':
+        case 'or': {
+          const right = emitValueRegionExpr(op.right);
+          const rightExpr = right.isBool ? right.expr : guard(right.expr);
+          localBools.add(op.result);
+          return `(${boolExpr(op.left)} ${op.kind === 'and' ? '&&' : '||'} ${rightExpr})`;
+        }
+        case 'select': {
+          const yes = emitValueRegionExpr(op.yes);
+          const no = emitValueRegionExpr(op.no);
+          if (op.type.kind === 'bool') {
+            if (no.expr === 'false') {
+              localBools.add(op.result);
+              return `(${boolExpr(op.condition)} && ${yes.isBool ? yes.expr : guard(yes.expr)})`;
+            }
+            if (yes.expr === 'true') {
+              localBools.add(op.result);
+              return `(${boolExpr(op.condition)} || ${no.isBool ? no.expr : guard(no.expr)})`;
+            }
+            if (yes.isBool && no.isBool) localBools.add(op.result);
+          }
+          return `(${boolExpr(op.condition)} ? ${yes.expr} : ${no.expr})`;
+        }
+        default:
+          throw unsupported;
+      }
+    };
+
+    const emitValueRegionExpr = (vr: ValueRegionIR): { expr: string; isBool: boolean } => {
+      const bodyOps = vr.body.operations;
+      for (let i = 0; i < bodyOps.length - 1; i++) {
+        const op = bodyOps[i]!;
+        if ('result' in op) localExprs.set(op.result, emitExprOp(op));
+      }
+      const last = bodyOps[bodyOps.length - 1];
+      if (last?.kind !== 'yield') throw unsupported;
+      return { expr: localExprs.get(last.value)!, isBool: localBools.has(last.value) };
+    };
+
+    for (const op of preamble) {
+      if (!('result' in op)) continue;
+      const expr = emitExprOp(op);
+      if (operation.kind === 'callValue' && op.result === retId) {
+        lines.push(`${result!} = ${expr};`);
+        localExprs.set(op.result, result!);
+        if (localBools.has(op.result)) this.booleanResults.add(operation.result);
+      } else if (
+        op.kind !== 'constant' &&
+        op.kind !== 'parameter' &&
+        (useCount.get(op.result) ?? 0) > 1
+      ) {
+        const slot = this.slot();
+        lines.push(`${slot} = ${expr};`);
+        localExprs.set(op.result, slot);
+      } else {
+        localExprs.set(op.result, expr);
+      }
+    }
+    if (operation.kind === 'callValue' && retId !== undefined && localExprs.get(retId) !== result) {
+      lines.push(`${result!} = ${localExprs.get(retId)!};`);
+      if (localBools.has(retId)) this.booleanResults.add(operation.result);
+    }
+
+    for (const name of compiled.body.readStates) this.state(name, false);
+    for (const name of compiled.body.writeStates) this.state(name, true);
+    for (const name of compiled.body.readMemories)
+      this.memory({ kind: 'load8', memory: { kind: 'memory', name } });
+    for (const name of compiled.body.writeMemories)
+      this.memory({ kind: 'store8', memory: { kind: 'memory', name } });
+    this.usesTime ||= compiled.body.usesTime;
+    if (!this.fn && !this.stateCalls.has(compiled.target)) {
+      this.stateCalls.set(compiled.target, {
+        slots: new Set(
+          [...compiled.body.readStates, ...compiled.body.writeStates].map((name) =>
+            this.binding.states.get(name)!,
+          ),
+        ),
+        usesTime: compiled.body.usesTime,
+        cold: true,
+      });
+    }
+    const target = this.operand({ kind: 'helper', source: compiled.target });
+    for (const name of compiled.body.readStates)
+      this.dirtyStates.delete(this.binding.states.get(name)!);
+    for (const name of compiled.body.writeStates)
+      this.dirtyStates.delete(this.binding.states.get(name)!);
+
+    lines.push(`if (${boolExpr(condId)}) {`);
+    const call = `${target}(F${args.map((arg) => `, ${arg}`).join('')})`;
+    if (operation.kind === 'callValue') lines.push(`${result!} = ${call};`);
+    else lines.push(`${call};`);
+    lines.push('}');
+    return true;
   }
 
   /** Verify a statically dead branch introduces no unsupported ops or entry-blocked writes before pruning it. */
