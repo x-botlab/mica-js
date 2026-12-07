@@ -1,0 +1,1003 @@
+import type { Dependencies, DirectExecution, DirectJitLayout, Jit, JitInstruction } from '../state';
+import {
+  type DirectJitBinding,
+  type DirectJitFrame,
+  type DirectJitHost,
+  type DirectJitPinSample,
+  type DirectJitSession,
+  type DirectJitTiming,
+  compileDirectJit,
+} from '@mica-js/compiler';
+import type { Instance } from '../instance';
+import { PollLoops } from '../poll-loops';
+import type { RegionIR } from '@mica-js/device-model';
+import type { ResistorBranch } from '../../electrical';
+import { finite } from '../../values';
+import { scanRegionPinEffects } from '../board-fusion';
+import { writeLoopsFor } from '../write-loops';
+import {
+  type BarrierFrame,
+  DIRECT_SHARD_SIZE,
+  type DirectBarriers,
+  type DirectCheckpointStats,
+  type JitRuntimeHost,
+  type RuntimeDirectFrame,
+  directArtifactSnapshots,
+  directBarriers,
+  directCheckpointStats,
+  directStats,
+  directTimingEligible,
+  syncDirectSessionStats,
+} from './stats';
+import {
+  codeRegionFor,
+  directAdmitted,
+  directDelayLoops,
+  directInstruction,
+  directTierAdmitted,
+  effectivePolling,
+  growDirectLocals,
+  releaseDirectSession,
+  staleDirectSession,
+  syncDirectBarriers,
+  updateDirectDelays,
+} from './marks';
+
+/** Settle one checkpoint boundary and attribute it to its source when diagnostics are on. */
+function checkpointBoundary(
+  board: JitRuntimeHost,
+  stats: DirectCheckpointStats | undefined,
+  source: 'checkpointPublish' | 'checkpointFinish',
+): void {
+  if (stats !== undefined) stats.boundaryCalls++;
+  board.boundary(source);
+}
+
+/** Reverse-map the hook's resource slots; slot values are not bank indices. */
+function entryBlockedNames(jit: Jit): {
+  readonly states: ReadonlySet<string>;
+  readonly memories: ReadonlySet<string>;
+} {
+  const states = new Set<string>();
+  const memories = new Set<string>([jit.options.code]);
+  const instance = jit.instance;
+  for (const [name, slot] of instance.stateResources)
+    if (jit.directHookReads.has(slot)) states.add(name);
+  for (const [name, slot] of instance.memoryResources)
+    if (jit.directHookReads.has(slot)) memories.add(name);
+  return { states, memories };
+}
+
+/**
+ * Refresh observer masks in place and invalidate the session only when the entry barrier
+ * generation changes (the hook discovered a new state or memory dependency). Returns true
+ * when the running session must stop after the current instruction.
+ */
+export function refreshDirectGuards(jit: Jit, hookReads?: Dependencies, running = false): boolean {
+  let observersChanged = false;
+  let entryChanged = false;
+  const instance = jit.instance;
+  const hookCount = jit.directHookReads.size;
+  if (hookReads) {
+    for (const slot of hookReads.keys()) {
+      if (jit.directHookReads.has(slot)) continue;
+      jit.directHookReads.add(slot);
+      // Entry blocks are compiled against the hook's current state/memory dependencies.
+      // A newly discovered dependency must rebuild instead of running an old block, while
+      // pin/sample reads need no entry change.
+      let resource = false;
+      for (const candidate of instance.stateResources.values())
+        if (candidate === slot) {
+          resource = true;
+          break;
+        }
+      if (!resource)
+        for (const candidate of instance.memoryResources.values())
+          if (candidate === slot) {
+            resource = true;
+            break;
+          }
+      if (resource) entryChanged = true;
+    }
+  }
+  if (
+    jit.directObserverRevision === instance.observerRevision &&
+    hookCount === jit.directHookReads.size &&
+    !entryChanged
+  )
+    return false;
+  jit.directObserverRevision = instance.observerRevision;
+  for (const [name, slot] of instance.stateResources) {
+    // Hook reads are entry barriers; only ordinary subscribers publish dynamically.
+    const blocked = slot.subscribers.size > 0;
+    if (jit.directStateGuards.has(name) === blocked) continue;
+    if (blocked) jit.directStateGuards.add(name);
+    else jit.directStateGuards.delete(name);
+    observersChanged = true;
+  }
+  for (const [name, slot] of instance.memoryResources) {
+    const blocked = slot.subscribers.size > 0;
+    if (jit.directMemoryGuards.has(name) === blocked) continue;
+    if (blocked) jit.directMemoryGuards.add(name);
+    else jit.directMemoryGuards.delete(name);
+    observersChanged = true;
+  }
+  let invalidated = false;
+  if (entryChanged && jit.direct !== undefined) {
+    // Entry masks are compile-time facts of every emitted body, so the session cannot be
+    // patched. A running frame stops after its current instruction; an idle one is dropped.
+    invalidated = staleDirectSession(jit, running);
+  }
+  if (observersChanged) {
+    // Subscriber masks are shared in place: one session survives observer churn.
+    syncDirectBarriers(jit);
+  }
+  if (observersChanged || entryChanged) jit.directSkip = undefined;
+  return invalidated;
+}
+
+/**
+ * Direct programs advance `frame.time` between host calls, while the board only adopts the
+ * final time after `run` returns. Publish the current frame time before every host effect so
+ * channel publications, electrical intents and diagnostics carry the instruction's time.
+ */
+function directHost(
+  board: JitRuntimeHost,
+  instance: Instance,
+  layout: DirectJitLayout,
+  frame: DirectJitFrame,
+): DirectJitHost {
+  const publishTime = (): void => {
+    board.time = frame.time;
+  };
+  return {
+    read: (resource, name) => {
+      publishTime();
+      if (resource === 'derived') {
+        flushDirect(board, instance, layout, frame);
+        board.flushDeferredElectrical();
+      }
+      return instance.host.read(resource, name);
+    },
+    send: (name, value) => {
+      publishTime();
+      instance.host.send(name, value);
+    },
+    sample: (pin) => {
+      publishTime();
+      return instance.host.sample(pin);
+    },
+    intent: (pin, value) => {
+      publishTime();
+      if (instance.writeIntent(pin, value)) frame.publishPending = true;
+    },
+    resistor: (pin, resistance) => {
+      publishTime();
+      return instance.host.resistor(pin, resistance);
+    },
+    notify: (name) => {
+      publishTime();
+      instance.host.notify(name);
+    },
+    now: () => {
+      publishTime();
+      return instance.host.now();
+    },
+    random: () => {
+      publishTime();
+      return instance.host.random();
+    },
+    assert: (condition, message) => {
+      publishTime();
+      instance.host.assert(condition, message);
+    },
+  };
+}
+
+/** Build the numeric bank layout once; rebuilds then only need the cached instruction bodies. */
+function directLayout(jit: Jit): DirectJitLayout {
+  if (jit.directLayout !== undefined) return jit.directLayout;
+  const instance = jit.instance;
+  const bank = instance.directStateBank();
+  const memoryNames = [...instance.memories.keys()];
+  const memories = new Map(memoryNames.map((name, index) => [name, index]));
+  const memoryBanks = memoryNames.map((name) => instance.memory(name));
+  const memoryViews = memoryBanks.map(
+    (memory) => new DataView(memory.buffer, memory.byteOffset, memory.byteLength),
+  );
+  const pinNames = [...instance.pins.keys()];
+  const pins = new Map(pinNames.map((name, index) => [name, index]));
+  const pinObjects = pinNames.map((name) => instance.pin(name));
+  const pinElectricalSlots = Int32Array.from(pinObjects, (pin) =>
+    instance.board.electricalSlot(pin),
+  );
+  jit.directLayout = {
+    ...bank,
+    memoryNames: Object.freeze(memoryNames),
+    memories,
+    memoryBanks: Object.freeze(memoryBanks),
+    memoryViews: Object.freeze(memoryViews),
+    pinNames: Object.freeze(pinNames),
+    pins,
+    pinObjects: Object.freeze(pinObjects),
+    pinElectricalSlots,
+  };
+  return jit.directLayout;
+}
+
+function flushDirect(
+  board: JitRuntimeHost,
+  instance: Instance,
+  layout: DirectJitLayout,
+  frame: DirectJitFrame,
+): boolean {
+  board.time = frame.time;
+  frame.publishPending = false;
+  frame.fusedPending = false;
+  let wrote = instance.commitDirectStates(frame.stateDirty);
+  for (let word = 0; word < frame.memoryDirty.length; word++) {
+    let bits = frame.memoryDirty[word]!;
+    if (bits === 0) continue;
+    frame.memoryDirty[word] = 0;
+    while (bits !== 0) {
+      const slot = word * 32 + 31 - Math.clz32(bits & -bits);
+      instance.memoryChanged(layout.memoryNames[slot]!);
+      bits &= bits - 1;
+      wrote = true;
+    }
+  }
+  return wrote;
+}
+
+function promoteDeadPinsForRegion(
+  board: JitRuntimeHost,
+  jit: Jit,
+  region: RegionIR,
+  visitedFns = new Set<string>(),
+): void {
+  if (!board.boardFusion) return;
+  const instance = jit.instance;
+  const promoteAllDeadAndDemoteSwitched = (): void => {
+    for (const pin of instance.pins.values()) {
+      const slot = board.electricalSlot(pin);
+      if (board.deadElectricalSlots[slot] !== 0) board.promoteDeadPin(slot);
+      else if (board.switchedNetBySlot[slot] !== undefined)
+        board.demoteSwitchedNet(board.fusionSlotNet[slot]!, undefined, true);
+    }
+  };
+  const promotePin = (pinName: string | null): void => {
+    if (pinName === null) {
+      promoteAllDeadAndDemoteSwitched();
+      return;
+    }
+    const pin = instance.pins.get(pinName);
+    if (pin === undefined) return;
+    const slot = board.electricalSlot(pin);
+    if (board.deadElectricalSlots[slot] !== 0) board.promoteDeadPin(slot);
+    else if (board.switchedNetBySlot[slot] !== undefined)
+      board.demoteSwitchedNet(board.fusionSlotNet[slot]!, undefined, true);
+  };
+  scanRegionPinEffects(region, {
+    onReadPin: () => {},
+    onWritePin: (pinName, targets) => {
+      if (pinName === null || targets === 'unknown') {
+        if (pinName === null) promoteAllDeadAndDemoteSwitched();
+        else promotePin(pinName);
+        return;
+      }
+      const srcPin = instance.pins.get(pinName);
+      if (srcPin === undefined) return;
+      const srcSlot = board.electricalSlot(srcPin);
+      const isDead = board.deadElectricalSlots[srcSlot] !== 0;
+      const isSwitched = !isDead && board.switchedNetBySlot[srcSlot] !== undefined;
+      if (!isDead && !isSwitched) return;
+      const srcNet = board.fusionSlotNet[srcSlot]!;
+      for (const target of targets) {
+        if (target === null) {
+          promoteAllDeadAndDemoteSwitched();
+          return;
+        }
+        const dstPin = instance.pins.get(target);
+        if (dstPin === undefined) continue;
+        const dstSlot = board.electricalSlot(dstPin);
+        const dstNet = board.fusionSlotNet[dstSlot]!;
+        if (isDead) {
+          if (board.constantPinSamples[dstSlot] === undefined && dstSlot !== srcSlot) {
+            board.promoteDeadPin(srcSlot);
+            return;
+          }
+        } else if (board.constantPinSamples[dstSlot] === undefined && dstNet !== srcNet) {
+          board.demoteSwitchedNet(srcNet, dstNet, true);
+          return;
+        }
+      }
+    },
+    onCall: (name) => {
+      if (visitedFns.has(name)) return;
+      visitedFns.add(name);
+      const decl = jit.functions?.get(name) ?? instance.declarations.get(name);
+      if (decl?.kind === 'function') promoteDeadPinsForRegion(board, jit, decl.body, visitedFns);
+    },
+  });
+}
+
+const fusionScannedFunctions = new WeakMap<
+  Jit,
+  { source: Jit['functions']; scanned: Set<string> }
+>();
+
+export function promoteDeadPinsForInstructions(
+  board: JitRuntimeHost,
+  jit: Jit,
+  instructions: Iterable<JitInstruction>,
+): void {
+  if (!board.boardFusion) return;
+  let state = fusionScannedFunctions.get(jit);
+  if (state === undefined) {
+    state = { source: jit.functions, scanned: new Set() };
+    fusionScannedFunctions.set(jit, state);
+  } else if (state.source !== jit.functions) {
+    state.source = jit.functions;
+    state.scanned.clear();
+  }
+  const visitedFns = state.scanned;
+  for (const instruction of instructions) {
+    promoteDeadPinsForRegion(board, jit, instruction.body, visitedFns);
+  }
+}
+
+/** Binding identity of one session; the compiler keys body and shard reuse off it. */
+function directBinding(board: JitRuntimeHost, jit: Jit, layout: DirectJitLayout): DirectJitBinding {
+  const { states, memories, pins, pinNames, pinElectricalSlots } = layout;
+  const entry = entryBlockedNames(jit);
+  let functions = jit.functions;
+  let directTiming: DirectJitTiming | undefined;
+  let timingEligible = true;
+  const option = jit.options.directTiming;
+  if (option !== undefined) {
+    let blocked = option.blocked;
+    if (blocked !== undefined) {
+      const declaration = functions?.get(blocked) ?? jit.instance.declarations.get(blocked);
+      if (
+        declaration?.kind !== 'function' ||
+        declaration.pure !== true ||
+        declaration.params.length !== 0 ||
+        declaration.returns?.kind !== 'bool'
+      ) {
+        // Attach validated the declaration; an appended function table may still disagree.
+        // Fail closed: keep marked spans/loops out of this session instead of dropping the guard.
+        blocked = undefined;
+        timingEligible = false;
+      } else if (functions?.get(blocked) === undefined) {
+        // `jit.functions` only owns appended JIT functions. Keep its identity untouched and
+        // add the base-model guard to a private map for this binding.
+        const extended = new Map(functions ?? []);
+        extended.set(blocked, declaration);
+        functions = extended;
+      }
+    }
+    const service = option.service;
+    if (service !== undefined) {
+      const elapsed = states.get(service.elapsed);
+      const deadline = states.get(service.deadline);
+      // A declared guard that cannot be resolved fails closed: omit `directTiming` entirely
+      // so marked spans/loops stay unenrolled instead of running without the quiet guard.
+      if (
+        (option.blocked === undefined || blocked !== undefined) &&
+        elapsed !== undefined &&
+        deadline !== undefined
+      ) {
+        directTiming = {
+          elapsed,
+          deadline,
+          ...(blocked === undefined ? {} : { blocked }),
+        };
+      }
+    }
+  }
+  const memoryLengths = new Map<string, number>();
+  for (const name of layout.memoryNames) memoryLengths.set(name, jit.instance.memory(name).length);
+  const codeMemories = new Set(jit.codeRegions.map((region) => region.memory));
+  let deadPins: Set<string> | undefined;
+  let constantPinSamples: Map<string, DirectJitPinSample> | undefined;
+  if (board.boardFusion && jit.options.beforeInstruction === undefined) {
+    for (let i = 0; i < pinNames.length; i++) {
+      const name = pinNames[i]!;
+      const slot = pinElectricalSlots[i]!;
+      if (board.deadElectricalSlots[slot] !== 0) {
+        (deadPins ??= new Set()).add(name);
+      } else {
+        const constantSample = board.constantPinSamples[slot];
+        if (constantSample !== undefined) {
+          (constantPinSamples ??= new Map()).set(name, constantSample);
+        }
+      }
+    }
+  }
+  directTimingEligible.set(jit, timingEligible);
+  return {
+    states,
+    memories,
+    pins,
+    ...(deadPins === undefined ? {} : { deadPins }),
+    ...(constantPinSamples === undefined ? {} : { constantPinSamples }),
+    pc: { name: jit.options.pc, index: states.get(jit.options.pc)! },
+    host: true,
+    trackCodeWrites: true,
+    trackEntryBlockedStates: true,
+    ...(functions === undefined ? {} : { functions }),
+    split: true,
+    shardSize: DIRECT_SHARD_SIZE,
+    delayLoops: directDelayLoops(jit, layout),
+    entryBlockedStates: entry.states,
+    entryBlockedMemories: entry.memories,
+    blockedStates: jit.directStateGuards,
+    blockedMemories: jit.directMemoryGuards,
+    ...(directTiming === undefined ? {} : { directTiming }),
+    memoryLengths,
+    codeMemories,
+  };
+}
+
+function regionReadsSample(region: import('@mica-js/device-model').RegionIR): boolean {
+  for (const op of region.operations) {
+    if (op.kind === 'readSample' || op.kind === 'call' || op.kind === 'callValue') return true;
+    if (op.kind === 'if') {
+      if (regionReadsSample(op.yes) || (op.no && regionReadsSample(op.no))) return true;
+    } else if (op.kind === 'match') {
+      if (
+        op.arms.some((arm) => regionReadsSample(arm.body)) ||
+        (op.otherwise && regionReadsSample(op.otherwise))
+      )
+        return true;
+    } else if (op.kind === 'while') {
+      if (regionReadsSample(op.test.body) || regionReadsSample(op.body)) return true;
+    } else if (op.kind === 'loop') {
+      if (regionReadsSample(op.body)) return true;
+    } else if (op.kind === 'and' || op.kind === 'or') {
+      if (regionReadsSample(op.right.body)) return true;
+    } else if (op.kind === 'select') {
+      if (regionReadsSample(op.yes.body) || regionReadsSample(op.no.body)) return true;
+    } else if (op.kind === 'assert' && op.message) {
+      if (regionReadsSample(op.message.body)) return true;
+    }
+  }
+  return false;
+}
+
+export function addDirectInstructions(jit: Jit, instructions: readonly JitInstruction[]): void {
+  const direct = jit.direct;
+  if (direct === undefined || jit.directStale || direct.frame.resume !== 0) return;
+  const admitted: JitInstruction[] = [];
+  for (const instruction of instructions)
+    if (
+      directAdmitted(jit, instruction) &&
+      (jit.options.directTier === undefined || directTierAdmitted(jit, instruction))
+    ) {
+      admitted.push(instruction);
+      if (!jit.readsSamples && regionReadsSample(instruction.body)) jit.readsSamples = true;
+    }
+  // Translation callbacks may append static delay declarations for this same batch.
+  direct.session.updateDelays(directDelayLoops(jit, jit.directLayout!));
+  if (admitted.length) {
+    direct.session.add(admitted.map((instruction) => directInstruction(jit, instruction)));
+    if (!direct.writeLoops && direct.writeLoopSelector?.hasHead(admitted))
+      direct.writeLoops = direct.writeLoopSelector;
+    for (const instruction of admitted)
+      jit.directMemories.add(instruction.codeRegion?.memory ?? jit.options.code);
+    growDirectLocals(direct);
+  }
+  syncDirectSessionStats(jit, direct.session);
+}
+
+/**
+ * Commit one translated block to the active session. Overlapping replacements are handled by
+ * the session when idle. While an old suffix is suspended, translation must not retarget it:
+ * the session is marked stale so the suffix finishes once and a fresh session rebuilds.
+ */
+export function commitDirectTranslation(
+  jit: Jit,
+  instructions: readonly JitInstruction[],
+  replaced: boolean,
+): void {
+  const direct = jit.direct;
+  if (direct === undefined || jit.directStale) return;
+  if (direct.frame.resume !== 0) {
+    // Do not retarget the suspended instruction. Delay declarations outside its route still
+    // apply to entries that can be reached after the suffix completes.
+    if (replaced) staleDirectSession(jit, false);
+    else updateDirectDelays(jit);
+    return;
+  }
+  addDirectInstructions(jit, instructions);
+}
+
+/** Install the fixed dispatcher and seed it from every admission-eligible cached entry. */
+export function ensureDirectSession(board: JitRuntimeHost, jit: Jit): DirectExecution | undefined {
+  if (jit.direct !== undefined) return jit.direct;
+  if (jit.directStale) jit.directStale = false;
+  const admitted: JitInstruction[] = [];
+  for (const instruction of jit.cache.values())
+    if (
+      directAdmitted(jit, instruction) &&
+      (jit.options.directTier === undefined || directTierAdmitted(jit, instruction))
+    ) {
+      admitted.push(instruction);
+      if (!jit.readsSamples && regionReadsSample(instruction.body)) jit.readsSamples = true;
+    }
+  // In two-tier mode a session without a promoted route could only report misses and would
+  // compile nothing; leave creation to the first actual promotion.
+  if (jit.options.directTier !== undefined && admitted.length === 0) return undefined;
+  const layout = directLayout(jit);
+  promoteDeadPinsForInstructions(board, jit, admitted);
+  if (jit.directCacheInvalid) {
+    // Bodies from the previous code generation must never resurface through `rebuildAll`.
+    // A cache that never existed has nothing to clear and must not consume the write marker
+    // that the first real replacement needs.
+    if (jit.directCache !== undefined) compileDirectJit.clearCache(jit.directCache);
+    jit.directCacheInvalid = false;
+  }
+  const cache = (jit.directCache ??= compileDirectJit.createCache());
+  // Seed this JIT's artifact baseline before the session's first compile so its counters only
+  // include work performed after it started observing its selected artifact cache.
+  if (!directArtifactSnapshots.has(jit))
+    directArtifactSnapshots.set(jit, compileDirectJit.artifactCacheStats(jit.artifactCache));
+  let session: DirectJitSession | undefined;
+  try {
+    session = compileDirectJit.createSession(
+      directBinding(board, jit, layout),
+      cache,
+      jit.artifactCache,
+    );
+    if (admitted.length)
+      session.add(admitted.map((instruction) => directInstruction(jit, instruction)));
+    session.updateDelays(directDelayLoops(jit, layout));
+  } catch (cause) {
+    session?.dispose();
+    throw cause;
+  }
+  for (const instruction of admitted)
+    jit.directMemories.add(instruction.codeRegion?.memory ?? jit.options.code);
+
+  const barrier = directBarriers(jit);
+  barrier.stateIndex = layout.states;
+  barrier.memoryIndex = layout.memories;
+  const stateMaskWords = Math.ceil(layout.stateNames.length / 32);
+  const memoryMaskWords = Math.ceil(layout.memoryNames.length / 32);
+  if (barrier.stateMask.length !== stateMaskWords)
+    barrier.stateMask = new Int32Array(stateMaskWords);
+  if (barrier.memoryMask.length !== memoryMaskWords)
+    barrier.memoryMask = new Int32Array(memoryMaskWords);
+  syncDirectBarriers(jit);
+
+  const frame = createDirectFrame(board, jit, layout, session, barrier);
+  const writeLoopSelector = writeLoopsFor(board, jit, layout);
+  const execution: DirectExecution = {
+    session,
+    pollLoops: jit.options.beforeInstruction
+      ? undefined
+      : new PollLoops(board, jit, layout.states.get(jit.options.pc)!),
+    writeLoopSelector,
+    writeLoops: writeLoopSelector?.hasHead(admitted) ? writeLoopSelector : undefined,
+    frame,
+    get pcs(): ReadonlySet<number> {
+      return new Set(session.pcs);
+    },
+  };
+  jit.direct = execution;
+  jit.directStale = false;
+  const stats = directStats(jit);
+  stats.directCompiles++;
+  stats.directSessions++;
+  syncDirectSessionStats(jit, session);
+  return execution;
+}
+
+function createDirectFrame(
+  board: JitRuntimeHost,
+  jit: Jit,
+  layout: DirectJitLayout,
+  session: DirectJitSession,
+  barrier: DirectBarriers,
+): RuntimeDirectFrame {
+  const instance = jit.instance;
+  const { pinObjects, pinNames, pinElectricalSlots } = layout;
+  const deadSlots = board.deadElectricalSlots;
+  const switchedBySlot = board.switchedNetBySlot;
+  // Counters are created once, only when the benchmark opted in; legacy directStats is untouched.
+  const checkpointStats = board.checkpointDiagnostics ? directCheckpointStats(jit) : undefined;
+  const frame: RuntimeDirectFrame = {
+    states: layout.stateValues,
+    memories: [...layout.memoryBanks],
+    memoryViews: layout.memoryViews,
+    pins: pinObjects,
+    resistors: [],
+    locals: new Array(session.localCount),
+    stateDirty: new Int32Array(Math.ceil(layout.stateNames.length / 32)),
+    memoryDirty: new Int32Array(Math.ceil(layout.memoryNames.length / 32)),
+    time: board.time,
+    due: board.time,
+    resume: 0,
+    // First resumption must not add a property to a frame already seen by hot shards.
+    stopAfterInstruction: false,
+    publishPending: false,
+    fusedPending: false,
+    running: false,
+    batchFallbackPc: undefined,
+    boundarySettled: false,
+    customWriteIntent: Object.hasOwn(instance, 'writeIntent'),
+    directMetrics: { spanRuns: 0, loopRounds: 0 },
+  };
+  frame.writeCode = (memory, kind, offset, value) => {
+    board.time = frame.time;
+    instance.host.store(kind, layout.memoryNames[memory]!, offset, value);
+    frame.publishPending = true;
+  };
+  frame.writePinIntent = (
+    pinIndex: number,
+    value: unknown,
+    deferSample?: boolean,
+    singleWrite?: boolean,
+  ): void => {
+    if (!frame.customWriteIntent) {
+      const slot = pinElectricalSlots[pinIndex]!;
+      const pin = pinObjects[pinIndex]!;
+      if (deadSlots[slot] !== 0) {
+        if (deferSample === true) {
+          board.stageDeferredDeadWrite(pin, slot, value as readonly ResistorBranch[]);
+          frame.publishPending = true;
+        } else if (pin.intent !== value) {
+          pin.intent = value as never;
+        }
+        return;
+      }
+      if (pin.intent === value) return;
+      pin.intent = value as never;
+      const switched = switchedBySlot[slot];
+      if (switched !== undefined && deferSample !== true) {
+        if (switched.directSync === undefined) {
+          if (
+            switched.active &&
+            !switched.pending &&
+            switched.pin1 !== undefined &&
+            switched.sampleSlot0 !== undefined
+          ) {
+            const slot0 = switched.sampleSlot0;
+            const slot1 = switched.sampleSlot1!;
+            if (
+              slot0.subscribers.size === 0 &&
+              slot1.subscribers.size === 0 &&
+              (slot0.waiters === undefined || slot0.waiters.size === 0) &&
+              (slot1.waiters === undefined || slot1.waiters.size === 0)
+            ) {
+              const p0 = switched.pin0!;
+              const p1 = switched.pin1;
+              const other = p0 === pin ? p1 : p0;
+              if (other.intent.length === 0) {
+                const samples =
+                  value === switched.cachedIntent0
+                    ? switched.cachedSamples0
+                    : value === switched.cachedIntent1
+                      ? switched.cachedSamples1
+                      : undefined;
+                if (samples !== undefined) {
+                  let changed = false;
+                  const s0 = samples[0]!;
+                  const prev0 = p0.sample;
+                  if (
+                    prev0 !== s0 &&
+                    !(
+                      prev0.voltage === s0.voltage &&
+                      prev0.level === s0.level &&
+                      prev0.status === s0.status
+                    )
+                  ) {
+                    p0.sample = s0;
+                    slot0.version++;
+                    changed = true;
+                  }
+                  const s1 = samples[1]!;
+                  const prev1 = p1.sample;
+                  if (
+                    prev1 !== s1 &&
+                    !(
+                      prev1.voltage === s1.voltage &&
+                      prev1.level === s1.level &&
+                      prev1.status === s1.status
+                    )
+                  ) {
+                    p1.sample = s1;
+                    slot1.version++;
+                    changed = true;
+                  }
+                  board.noteFastSwitchedCommit(changed);
+                  return;
+                }
+              }
+            }
+          }
+          try {
+            if (board.settleSwitchedNetInPlace(switched)) {
+              return;
+            }
+          } catch (cause) {
+            board.time = frame.time;
+            throw cause;
+          }
+        } else {
+          try {
+            if (singleWrite === true && switched.fastReaction !== undefined) {
+              const res = board.trySkipSingleWriteFusedEdge(
+                switched,
+                pin,
+                value as readonly ResistorBranch[],
+              );
+              if (res === 1) return;
+              if (res === 2) {
+                frame.fusedPending = true;
+                return;
+              }
+            }
+            if (board.stageFusedSwitched(switched)) {
+              frame.fusedPending = true;
+              return;
+            }
+          } catch (cause) {
+            board.time = frame.time;
+            throw cause;
+          }
+        }
+      }
+      instance.board.markElectricalDirty(slot);
+      frame.publishPending = true;
+      return;
+    }
+    board.time = frame.time;
+    const wrote = instance.writeIntent(pinNames[pinIndex]!, value);
+    if (wrote || (deferSample === true && deadSlots[pinElectricalSlots[pinIndex]!] !== 0))
+      frame.publishPending = true;
+  };
+  (frame as { host?: DirectJitHost }).host = directHost(board, instance, layout, frame);
+  // Direct routes use the primary code generation, whose aliases are refreshed together.
+  // Code writes mark the active session stale before this checkpoint can resume it.
+  frame.settleFused = (time: number): boolean => {
+    if (!frame.fusedPending) return true;
+    frame.fusedPending = false;
+    if (frame.publishPending || jit.options.beforeInstruction !== undefined) return false;
+    return board.settleFusedSwitched(time, instance);
+  };
+  frame.publishCheckpoint = () => {
+    if (checkpointStats !== undefined) checkpointStats.publications++;
+    flushDirect(board, instance, layout, frame);
+    // Writeback has completed before the boundary observes the published state.
+    checkpointBoundary(board, checkpointStats, 'checkpointPublish');
+    if (
+      jit.directStale ||
+      jit.direct?.session !== session ||
+      !board.canContinueDirect(jit, frame.due)
+    ) {
+      frame.boundarySettled = true;
+      if (checkpointStats !== undefined) checkpointStats.exits++;
+      return false;
+    }
+    // The boundary may have run reactions with their own current instance.
+    if (jit.readsSamples) board.flushDeferredElectrical();
+    board.current = instance;
+    if (checkpointStats !== undefined) checkpointStats.continues++;
+    return true;
+  };
+  if (jit.options.beforeInstruction === undefined) {
+    const pcIndex = layout.states.get(jit.options.pc)!;
+    frame.finishCheckpoint = (deadline, emptySuffix) => {
+      if (checkpointStats !== undefined) {
+        checkpointStats.finishes++;
+        if (emptySuffix) checkpointStats.emptySuffixes++;
+      }
+      // The prefix was flushed and admitted through due. An empty suffix only
+      // advances time, so that scheduler admission still holds after its boundary.
+      if (emptySuffix) board.time = frame.time;
+      else flushDirect(board, instance, layout, frame);
+      checkpointBoundary(board, checkpointStats, 'checkpointFinish');
+      const nextPc = frame.states[pcIndex] as number;
+      if (
+        jit.directStale ||
+        jit.direct?.session !== session ||
+        !session.has(nextPc) ||
+        jit.cache.get(nextPc)?.batch !== undefined ||
+        jit.directSkip === nextPc ||
+        frame.time >= deadline ||
+        board.events.time < deadline ||
+        (!emptySuffix && !board.canContinueDirect(jit, frame.time))
+      ) {
+        frame.boundarySettled = true;
+        if (checkpointStats !== undefined) checkpointStats.exits++;
+        return false;
+      }
+      // Route membership excludes polling/secondary-code PCs. Barriers may still have
+      // changed during reactions; the next generated block checks the refreshed masks.
+      if (jit.directObserverRevision !== instance.observerRevision) {
+        // A new entry-barrier dependency can only take effect without running another
+        // instruction: the current generated shard function must return first.
+        if (refreshDirectGuards(jit, undefined, true)) {
+          frame.boundarySettled = true;
+          if (checkpointStats !== undefined) checkpointStats.exits++;
+          return false;
+        }
+      }
+      frame.stopAfterInstruction = false;
+      if (jit.readsSamples) board.flushDeferredElectrical();
+      board.current = instance;
+      if (checkpointStats !== undefined) checkpointStats.continues++;
+      return true;
+    };
+  }
+  // Both masks are shared with every frame of this JIT and refreshed in place on guard churn.
+  (frame as BarrierFrame).blockedStates = barrier.stateMask;
+  (frame as BarrierFrame).blockedMemories = barrier.memoryMask;
+  return frame;
+}
+
+type DirectOutcome = 'ran' | 'fallback' | 'assembly' | 'assembly-progressed' | 'declined';
+
+/**
+ * Run the fixed dispatcher. `untranslated`/`pending` return to `runJit` as an assembly
+ * request; `fallback` means the compiler rejected a PC and the interpreter must take it.
+ */
+export function runDirect(
+  board: JitRuntimeHost,
+  jit: Jit,
+  hookReads?: Dependencies,
+  batchFallbackPc?: number,
+): DirectOutcome {
+  const instance = jit.instance;
+  let pending = Boolean(jit.direct?.frame.resume);
+  if (!pending) {
+    if (jit.directStale) {
+      releaseDirectSession(jit);
+      jit.directStale = false;
+    }
+    const pc = finite(instance.states.get(jit.options.pc), 'pc');
+    const region = codeRegionFor(jit, pc);
+    const current = jit.cache.get(pc);
+    if (
+      board.execution !== 'throughput' ||
+      board.jits.length !== 1 ||
+      (region !== undefined && region.memory !== jit.options.code) ||
+      effectivePolling(jit).has(pc) ||
+      current?.polling ||
+      // A marked batch head must be dispatched by `runJit` so the batch admission runs
+      // before the implicit next-PC write, even when a compiled route would still exist.
+      (current?.batch !== undefined && pc !== batchFallbackPc)
+    )
+      return 'declined';
+    refreshDirectGuards(jit, hookReads);
+    if (jit.directSkip === pc) return 'declined';
+    if (jit.options.directTier !== undefined && !directTierAdmitted(jit, jit.cache.get(pc))) {
+      // The PC has not reached its promotion threshold yet. Only a translated, admitted
+      // entry is an actual two-tier fallback; an untranslated PC still needs its first
+      // generic turn and a polling/declined entry never reaches this gate.
+      if (jit.cache.has(pc)) directStats(jit).directTierFallbacks++;
+      return 'declined';
+    }
+    if (jit.direct === undefined && ensureDirectSession(board, jit) === undefined)
+      return 'declined';
+  }
+  const direct = jit.direct!;
+  const frame = direct.frame as RuntimeDirectFrame;
+  frame.customWriteIntent = Object.hasOwn(instance, 'writeIntent');
+  frame.batchFallbackPc = batchFallbackPc;
+  if (direct.pollLoops && board.time >= direct.pollLoops.nextSample)
+    direct.pollLoops.sample(direct.session, frame);
+  if (direct.writeLoops && board.time >= direct.writeLoops.nextReview)
+    direct.writeLoops.review(direct.session, frame);
+  const layout = jit.directLayout!;
+  for (;;) {
+    if (jit.readsSamples || jit.options.beforeInstruction !== undefined)
+      board.flushDeferredElectrical();
+    if (pending) frame.stopAfterInstruction = true;
+    frame.time = board.time;
+    // The frame starts clean and flushDirect clears both banks, including the fault path.
+    const start = board.time;
+    let reason: ReturnType<DirectJitSession['run']>;
+    let wrote: boolean;
+    const stats = directStats(jit);
+    const metrics = frame.directMetrics;
+    const beforeSpanRuns = metrics?.spanRuns ?? 0;
+    const beforeLoopRounds = metrics?.loopRounds ?? 0;
+    stats.directCalls++;
+    frame.running = true;
+    try {
+      // Resource barriers exclude intermediate observers; real events retain exact deadlines.
+      reason = direct.session.run(frame, Math.min(board.executionEnd, board.events.time));
+    } finally {
+      frame.running = false;
+      frame.batchFallbackPc = undefined;
+      try {
+        wrote = flushDirect(board, instance, layout, frame);
+      } finally {
+        if (metrics !== undefined) {
+          // The compiler accumulates these counters; take a delta instead of resetting them.
+          stats.directSpanRuns += metrics.spanRuns - beforeSpanRuns;
+          stats.directLoopRounds += metrics.loopRounds - beforeLoopRounds;
+        }
+      }
+    }
+    const progressed = wrote || board.time !== start;
+    // An assembly request that executed nothing is not a settled boundary; the scheduler
+    // translates and retries in the same turn. A fallback with no progress is likewise left
+    // for the interpreter without a boundary.
+    if (frame.boundarySettled) frame.boundarySettled = false;
+    else if (
+      reason === 'fallback' || reason === 'untranslated' || reason === 'pending' ? progressed : true
+    )
+      board.boundary('runDirect');
+    if (reason === 'untranslated' || reason === 'pending') {
+      stats.directDispatchMisses++;
+      if (jit.directStale && frame.resume === 0) {
+        releaseDirectSession(jit);
+        jit.directStale = false;
+      }
+      return progressed ? 'assembly-progressed' : 'assembly';
+    }
+    if (reason === 'fallback') {
+      const nextPc = finite(instance.states.get(jit.options.pc), 'pc');
+      // Polling PCs are deliberately absent from direct sessions. Reaching one is a normal
+      // shard boundary, not a failed direct dispatch, so it must neither compound fallback
+      // statistics nor poison the next interpreter attempt for this PC.
+      const polling = effectivePolling(jit).has(nextPc) || jit.cache.get(nextPc)?.polling;
+      if (!polling) {
+        stats.directFallbacks++;
+        jit.directSkip = nextPc;
+      }
+      if (!progressed && board.time < board.executionEnd) return 'fallback';
+    } else if (reason === 'stopped') {
+      stats.directStopped++;
+      jit.stopped = true;
+      if (jit.directStale && frame.resume === 0) {
+        releaseDirectSession(jit);
+        jit.directStale = false;
+      }
+      return 'ran';
+    } else if (reason === 'invalidated') {
+      frame.stopAfterInstruction = false;
+      // The old suffix completed after its inputs changed; drop the session before a new
+      // turn rebuilds it from the current translation cache.
+      if (jit.directStale && frame.resume === 0) {
+        releaseDirectSession(jit);
+        jit.directStale = false;
+      }
+    } else stats.directDeadlines++;
+    if (jit.direct === undefined) {
+      board.queueJit(jit);
+      return 'ran';
+    }
+    // Publish and settle the whole boundary first. Without intervening scheduler work,
+    // an already-started suffix can resume at its wake time without a queue round trip.
+    // The pending suffix belongs to the admitted instruction. Code invalidation
+    // marks the session stale before a successor can use the new generation.
+    if (frame.resume) {
+      const wake = Math.max(frame.due, board.time);
+      if (!jit.directStale && board.canContinueDirect(jit, wake)) {
+        board.time = wake;
+        board.current = instance;
+        pending = true;
+        continue;
+      }
+      if (wake > board.time) {
+        board.events.push(wake, () => board.queueJit(jit));
+        return 'ran';
+      }
+    }
+    board.queueJit(jit);
+    return 'ran';
+  }
+}
+
+/** A PC is ready for direct execution when its translation is not polling or secondary. */
+export function directPcAdmitted(jit: Jit, pc: number): boolean {
+  const region = codeRegionFor(jit, pc);
+  if (region !== undefined && region.memory !== jit.options.code) return false;
+  if (effectivePolling(jit).has(pc)) return false;
+  const instruction = jit.cache.get(pc);
+  return instruction?.polling !== true && instruction?.batch === undefined;
+}
