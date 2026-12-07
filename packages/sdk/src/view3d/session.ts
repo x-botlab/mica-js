@@ -141,7 +141,16 @@ export async function createView3DSession<S extends View3DRenderScene>(
       );
       const checked = prepareScene3DRun(candidate, bodies);
       if (!checked.ok) throw documentError(checked.diagnostics);
-      verifyReferences(candidate, placements);
+      for (const dangling of verifyReferences(candidate, placements)) {
+        const path = `/connections/${dangling.index}/${dangling.side}`;
+        options.onDiagnostic?.(
+          new Error(
+            dangling.reason === 'unknown-contact'
+              ? `${path}/contact: instance ${dangling.endpoint.instance} has no contact ${dangling.endpoint.contact}; keeping the wire end for repair`
+              : `${path}/connector: contact ${dangling.endpoint.contact} does not belong to connector ${dangling.endpoint.connector}; keeping the wire end for repair`,
+          ),
+        );
+      }
       for (const { placement } of instances) {
         instanceId = placement.instanceId;
         scene.place(placement);

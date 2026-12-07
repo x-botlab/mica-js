@@ -10,6 +10,14 @@ export function create(ctx) {
     kind: 'fixed',
     pose: { positionMm: [0, riseMm, 0], orientation: [0, 0, 0, 1] },
   });
+  ctx.addBody({
+    id: 'pad-face',
+    kind: 'fixed',
+    pose: {
+      positionMm: [30, riseMm, 0],
+      orientation: [-Math.SQRT1_2, 0, 0, Math.SQRT1_2],
+    },
+  });
   ctx.addMesh({
     id: 'ramp',
     color: '#66849c',
@@ -23,6 +31,6 @@ export function create(ctx) {
     ],
     triangles: [0, 3, 1, 0, 2, 3, 0, 5, 4, 0, 1, 5, 0, 4, 2, 1, 3, 5, 2, 5, 3, 2, 4, 5],
   });
-  ctx.addContact({ id: 'mount-ground', pinId: 'GND', body: 'top', positionMm: [30, 0, 0] });
+  ctx.addContact({ id: 'mount-ground', pinId: 'GND', body: 'pad-face', positionMm: [0, 0, 0] });
   return {};
 }

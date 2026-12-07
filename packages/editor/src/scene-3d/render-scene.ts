@@ -39,6 +39,7 @@ interface InstanceFrame {
   readonly root: Group;
   readonly bodies: Map<string, Group>;
   readonly nodes: { readonly body: string | undefined; readonly node: Group }[];
+  readonly contacts: Map<string, Group>;
 }
 
 export class RenderScene implements View3DRenderScene {
@@ -55,6 +56,11 @@ export class RenderScene implements View3DRenderScene {
 
   frame(id: string, body?: string): Group | undefined {
     return body === undefined ? this.instance(id) : this.#frames.get(id)?.bodies.get(body);
+  }
+
+  /** World-space frame of a registered contact, including its connector pose when present. */
+  contact(id: string, contactId: string): Group | undefined {
+    return this.#frames.get(id)?.contacts.get(contactId);
   }
 
   previewHinge(instance: string, jointId: string, radians: number): void {
@@ -112,7 +118,7 @@ export class RenderScene implements View3DRenderScene {
   #ensure(id: string): InstanceFrame {
     let frame = this.#frames.get(id);
     if (frame === undefined) {
-      frame = { root: new Group(), bodies: new Map(), nodes: [] };
+      frame = { root: new Group(), bodies: new Map(), nodes: [], contacts: new Map() };
       this.#frames.set(id, frame);
       this.root.add(frame.root);
     }
@@ -188,6 +194,22 @@ export class RenderScene implements View3DRenderScene {
     }
     for (const { body, node } of frame.nodes) {
       if (body !== undefined) frame.bodies.get(body)?.add(node);
+    }
+    for (const contact of placement.contacts) {
+      const connector =
+        contact.connector === undefined
+          ? undefined
+          : placement.connectors.find(({ id }) => id === contact.connector);
+      const body = connector?.body ?? contact.body;
+      const parent = body === undefined ? frame.root : frame.bodies.get(body);
+      if (parent === undefined) throw new Error(`找不到触点 ${contact.id} 所属刚体 ${body}`);
+      const anchor = new Group();
+      if (connector !== undefined) applyPose(anchor, connector.pose);
+      const holder = new Group();
+      applyPose(holder, { positionMm: contact.positionMm, orientation: [0, 0, 0, 1] });
+      anchor.add(holder);
+      parent.add(anchor);
+      frame.contacts.set(contact.id, holder);
     }
     const mount = placement.mount;
     if (mount === undefined) applyPose(frame.root, placement.pose);

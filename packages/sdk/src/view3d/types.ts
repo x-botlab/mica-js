@@ -27,11 +27,22 @@ export interface View3DActuator {
   readonly joint: string;
 }
 
+/** A connector or pad row; its frame is in body/root coordinates and local +Z is the exit direction. */
+export interface View3DConnector {
+  readonly id: string;
+  readonly kind: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+}
+
 export interface View3DContact {
   readonly id: string;
+  /** Connector that positions this contact; omitted contacts sit directly in the body/root frame. */
+  readonly connector?: string;
   readonly body?: string;
   readonly positionMm: View3DPoint;
-  readonly pinId: string;
+  /** Device pin reached by this pad; omitted for pads used only for physical routing. */
+  readonly pinId?: string;
 }
 
 export interface View3DSnapSurface {
@@ -78,6 +89,7 @@ export interface View3DContext {
   addBody(body: View3DBody): void;
   addJoint(joint: View3DJoint): void;
   addActuator(actuator: View3DActuator): void;
+  addConnector(connector: View3DConnector): void;
   addContact(contact: View3DContact): void;
   addSnapSurface(surface: View3DSnapSurface): void;
   addSampleRay(ray: View3DSampleRay): void;
@@ -106,6 +118,7 @@ export interface View3DPlacement {
   readonly bodies: readonly View3DBody[];
   readonly joints: readonly View3DJoint[];
   readonly actuators: readonly View3DActuator[];
+  readonly connectors: readonly View3DConnector[];
   readonly contacts: readonly View3DContact[];
   readonly snapSurfaces: readonly View3DSnapSurface[];
   readonly sampleRays: readonly View3DSampleRay[];

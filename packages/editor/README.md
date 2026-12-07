@@ -128,26 +128,50 @@ workbench.setTheme({
 
 3D 命令：
 
-| 命令                                         | 参数                                            | 结果            |
-| -------------------------------------------- | ----------------------------------------------- | --------------- |
-| `workbench.openContainer` / `closeContainer` | `{ id, focus? }` / —                            | —               |
-| `document.undo` / `redo`                     | —                                               | —               |
-| `document.save`                              | —                                               | —               |
-| `scene3d.setTool`                            | `{ tool: 'select' \| 'translate' \| 'rotate' }` | —               |
-| `scene3d.setCamera`                          | `{ camera: 'perspective' \| 'top' }`            | —               |
-| `scene3d.fit`                                | —                                               | —               |
-| `scene3d.select`                             | `{ ids }`                                       | —               |
-| `scene3d.delete`                             | `{ ids }`，一次撤销恢复                         | —               |
-| `scene3d.placeDevice`                        | `{ lock, parent? }`                             | 待放置实例 ID   |
-| `scene3d.placeTemplate`                      | `{ templateId, parent? }`                       | 新增的根实例 ID |
-| `scene3d.attach` / `detach`                  | `{ child, parent, localPose? }` / `{ child }`   | —               |
-| `scene3d.setPose`                            | `{ id, pose }`                                  | —               |
-| `scene3d.rename`                             | `{ instanceId, name? }`，空名称清除覆盖         | —               |
-| `scene3d.setProperty`                        | `{ instanceId, key, value }`                    | —               |
-| `simulation.start` / `stop` / `restart`      | —                                               | —               |
+| 命令                                         | 参数                                                         | 结果            |
+| -------------------------------------------- | ------------------------------------------------------------ | --------------- |
+| `workbench.openContainer` / `closeContainer` | `{ id, focus? }` / —                                         | —               |
+| `document.undo` / `redo`                     | —                                                            | —               |
+| `document.save`                              | —                                                            | —               |
+| `scene3d.setTool`                            | `{ tool: 'select' \| 'translate' \| 'rotate' \| 'wire' }`    | —               |
+| `scene3d.connect`                            | `{ from, to, color?, waypoints? }`，端点含实例、接插件与触点 | 导线 ID         |
+| `scene3d.disconnect`                         | `{ id }`                                                     | —               |
+| `scene3d.addWaypoint`                        | `{ id, positionMm, index? }`，坐标在 `from` 实例根坐标系     | —               |
+| `scene3d.moveWaypoint`                       | `{ id, index, positionMm }`                                  | —               |
+| `scene3d.removeWaypoint`                     | `{ id, index }`                                              | —               |
+| `scene3d.setWaypoints`                       | `{ id, waypoints }`，整组替换拐点                            | —               |
+| `scene3d.resetRoute`                         | `{ id }`，清除拐点回到自动布线                               | —               |
+| `scene3d.setCamera`                          | `{ camera: 'perspective' \| 'top' }`                         | —               |
+| `scene3d.fit`                                | —                                                            | —               |
+| `scene3d.select`                             | `{ ids }`                                                    | —               |
+| `scene3d.delete`                             | `{ ids }`，一次撤销恢复                                      | —               |
+| `scene3d.placeDevice`                        | `{ lock, parent? }`                                          | 待放置实例 ID   |
+| `scene3d.placeTemplate`                      | `{ templateId, parent? }`                                    | 新增的根实例 ID |
+| `scene3d.attach` / `detach`                  | `{ child, parent, localPose? }` / `{ child }`                | —               |
+| `scene3d.setPose`                            | `{ id, pose }`                                               | —               |
+| `scene3d.rename`                             | `{ instanceId, name? }`，空名称清除覆盖                      | —               |
+| `scene3d.setProperty`                        | `{ instanceId, key, value }`                                 | —               |
+| `simulation.start` / `stop` / `restart`      | —                                                            | —               |
 
 放置类命令进入交互预览：移动光标对齐吸附面，按住 `Alt` 自由放置，点击视口确认，`Esc` 取消。
 挂载器件保存相对目标的局部位姿；放置目标和挂载目标按世界、器件和刚体的层级选择。
+
+### 接线
+
+接线工具显示触点焊盘，悬停焊盘或导线时以屏幕空间引线卡片显示实例、接插件、触点和引脚，
+卡片始终朝向用户。点击起点触点进入绘制状态：第一段沿触点出线轴随指针伸缩，此后每次左键落一个
+途经点，落点与上一途经点之间按世界坐标轴补齐线段，点击目标触点完成连接；再次点击起点或按 `Esc`
+取消。导线保持正交走线，拐角以小半径圆角过渡，使用带清漆高光的绝缘管体。共用焊盘的多根导线在
+焊盘范围内扇出。自动布线按两端触点和障碍包围盒抬升水平段，手动路径以拐点为途经点并跳过自动避让。
+
+点击导线选中并显示拐点手柄：沿入线轴拖动调整，双击手柄删除，双击导线插入途经点，提示条可清除
+全部拐点回到自动布线，`Delete` 或提示条按钮删除整根导线。选中后每段可移动导线中点显示两根互相
+垂直的箭头，按世界轴着色（X 红、Y 绿、Z 蓝）；拖动箭头沿该轴平移线段，拖拽过程中节点与线段
+实时重排，相邻拐点自动伸缩，整条路径保持正交；松手后折点作为拐点写入文档。手动路径保持正交：
+相邻拐点之间补齐轴向肘点，小于最小平面宽度的偏移并入相邻段，避免细碎折返。`scene3d.connect`
+校验触点存在、接插件归属且两端不同；单次提交即可撤销。导线端点保存实例、接插件与触点，拐点
+坐标相对 `from` 实例根坐标系。触点或接插件失效时保留原端点记录，工作台通过 `onDiagnostic` 报告
+并禁止用该端点建立新连接。
 
 ### 实例名称
 
