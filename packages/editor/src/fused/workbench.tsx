@@ -150,6 +150,8 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     throw new Error('Workbench step must be a positive integer number of picoseconds');
   /** 编辑态空闲这么久之后开始预热；太早会和首屏交互抢资源。 */
   const WARMUP_DELAY_MS = 1_200;
+  /** 放置预览准备的超时上限，防止内部准备卡死导致宿主 device.place 永久悬挂。 */
+  const PLACEMENT_PREVIEW_TIMEOUT_MS = 10_000;
   const disposables = new DisposableStore();
   const abort = new AbortController();
   const content = disposables.add(new Emitter<FusedDocument>());
@@ -232,6 +234,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
   let selection: readonly IWorkbenchTarget[] = Object.freeze([]);
   let placement: DeviceLock | undefined;
   let placementRotation = 0;
+  let placementAttempt = 0;
   let canvas: ICanvasHandle | undefined;
   let runtime: IFusedRuntime | undefined;
   let runtimeDocument: FusedDocument | undefined;
@@ -383,9 +386,12 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     for (const image of overlays.values()) image.close();
     overlays.clear();
   }
-  async function releaseRuntime(): Promise<void> {
+  function cancelScheduledWarmup(): void {
     clearTimeout(warmupTimer);
     warmupTimer = undefined;
+  }
+  async function releaseRuntime(): Promise<void> {
+    cancelScheduledWarmup();
     htmlViews?.closeAll();
     runtimeGeneration++;
     simulation.detach();
@@ -405,16 +411,17 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     const target = runtime;
     const document = runtimeDocument;
     if (target === undefined || document === undefined) return;
-    if (mode !== 'edit' || busy || disposed || warmDocument === document) return;
+    if (mode !== 'edit' || busy || disposed || placement !== undefined || warmDocument === document)
+      return;
     if (options.warmup === false || meteredConnection()) return;
-    clearTimeout(warmupTimer);
+    cancelScheduledWarmup();
     warmupTimer = setTimeout(() => {
       warmupTimer = undefined;
-      if (disposed || busy || mode !== 'edit' || runtime !== target) return;
+      if (disposed || busy || mode !== 'edit' || placement !== undefined || runtime !== target)
+        return;
       warmDocument = document;
       void target.warmup().catch(() => {
-        // 预热失败不算错误：真正的运行会重新走一遍并报告原因。
-        if (warmDocument === document) warmDocument = undefined;
+        // 预热失败不算错误：保留已标记文档避免反复重试，真正的运行会重新走一遍并报告原因。
       });
     }, WARMUP_DELAY_MS);
   }
@@ -489,7 +496,6 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       mode: targetMode,
       container: environment,
       ...(options.programs === undefined ? {} : { programs: options.programs }),
-      ...(options.measure === undefined ? {} : { measure: options.measure }),
       resolveResource: (request) => {
         if (request.reference.mode !== 'asset' || options.assetProvider === undefined)
           throw new Error('No asset provider is configured');
@@ -518,16 +524,17 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
         overlays.set(frame.instanceId, frame.bitmap);
         update();
       },
-      measure: (instance) => {
-        const geometry = devices.get(instance.device)?.geometry;
-        if (geometry === undefined) throw new Error(`Missing geometry for ${instance.instanceId}`);
-        const scale = (canvas?.scale ?? 12) * (globalThis.devicePixelRatio || 1);
-        return {
-          width: Math.max(1, Math.ceil(geometry.bounds.width * scale)),
-          height: Math.max(1, Math.ceil(geometry.bounds.height * scale)),
-          scale,
-        };
-      },
+      measure:
+        options.measure ??
+        ((instance) => {
+          const { bounds } = instance.geometry;
+          const scale = (canvas?.scale ?? 12) * (globalThis.devicePixelRatio || 1);
+          return {
+            width: Math.max(1, Math.ceil(bounds.width * scale)),
+            height: Math.max(1, Math.ceil(bounds.height * scale)),
+            scale,
+          };
+        }),
     });
     if (disposed || generation !== runtimeGeneration) {
       await result.dispose();
@@ -591,6 +598,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     return enqueue(async () => {
       assertReady();
       if (next === mode) return;
+      placementAttempt++;
       await clearPlacementPreview();
       busy = true;
       placement = undefined;
@@ -600,8 +608,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
         await presentation;
         if (next === 'run') {
           // 运行前要锁住内容编辑；它和运行时的准备互不依赖。
-          clearTimeout(warmupTimer);
-          warmupTimer = undefined;
+          cancelScheduledWarmup();
           await documentSession.setRunning(true);
           const document = documentSession.getDocument();
           // 文档没变就复用已装载的运行时：沙箱线程、已校验的器件包和已翻译的程序都留在原地。
@@ -674,8 +681,12 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       throw new Error('Document is not editable');
   }
   async function placeDevice(device: DeviceLock): Promise<void> {
+    const attempt = ++placementAttempt;
+    cancelScheduledWarmup();
+    runtime?.cancelWarmup();
     assertEditable();
     await documentSession.refreshAccess();
+    if (disposed || attempt !== placementAttempt) return;
     assertEditable();
     const dependency = documentSession.getDocument().dependencies[device.id];
     if (
@@ -687,19 +698,51 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       document: documentSession.getDocument(),
       device,
     });
+    if (disposed || attempt !== placementAttempt) return;
     if (!decision.allowed) throw new Error(decision.message);
     await documentSession.getDevices().get(device);
+    if (disposed || attempt !== placementAttempt) return;
     await loadImages();
+    if (disposed || attempt !== placementAttempt) return;
+    await presentation;
+    if (disposed || attempt !== placementAttempt) return;
     assertEditable();
     await clearPlacementPreview();
+    if (disposed || attempt !== placementAttempt) return;
     if (
       documentSession.getDevices().requireLoaded(device.id).manifest.view2d?.entry !== undefined
     ) {
-      if (runtime === undefined) runtime = await createRuntime('edit', undefined, device);
-      try {
-        await runtime?.preparePlacementPreview(device);
-      } catch (cause) {
-        error(cause);
+      if (runtime === undefined) {
+        runtime = await createRuntime('edit', undefined, device);
+        if (disposed || attempt !== placementAttempt) return;
+      }
+      const activeRuntime = runtime;
+      if (activeRuntime !== undefined) {
+        let previewTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            activeRuntime.preparePlacementPreview(device),
+            new Promise<never>((_resolve, reject) => {
+              previewTimer = setTimeout(
+                () =>
+                  reject(
+                    new Error(
+                      `Placement preview timed out after ${PLACEMENT_PREVIEW_TIMEOUT_MS} ms`,
+                    ),
+                  ),
+                PLACEMENT_PREVIEW_TIMEOUT_MS,
+              );
+            }),
+          ]);
+        } catch (cause) {
+          if (attempt === placementAttempt) {
+            error(cause);
+            void clearPlacementPreview().catch(() => undefined);
+          }
+        } finally {
+          clearTimeout(previewTimer);
+        }
+        if (disposed || attempt !== placementAttempt) return;
       }
     }
     assertEditable();
@@ -827,6 +870,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       if (!['select', 'wire', 'power', 'ground', 'label'].includes(next))
         throw new Error(`Unknown tool: ${String(next)}`);
       if (next !== 'select') assertEditable();
+      placementAttempt++;
       await clearPlacementPreview();
       tool = next;
       if (next === 'label') {
@@ -1022,6 +1066,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
           await runtime?.pause();
         }
         disposed = true;
+        placementAttempt++;
         abort.abort();
         const errors: unknown[] = [];
         const release = async (action: () => void | Promise<void>) => {
@@ -1228,6 +1273,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       }
     },
     cancel: () => {
+      placementAttempt++;
       void clearPlacementPreview().catch(error);
       placement = undefined;
       placementRotation = 0;

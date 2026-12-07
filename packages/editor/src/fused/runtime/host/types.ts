@@ -139,6 +139,8 @@ export interface IFusedRuntime {
    * only has to rebuild models. Resolves without work outside edit mode.
    */
   warmup(): Promise<void>;
+  /** Cancels an in-flight background warmup without blocking the caller. */
+  cancelWarmup(): void;
   /** Restarts continuous fixed-step advancement after pause; requires a run session. */
   resume(): Promise<void>;
   /**
