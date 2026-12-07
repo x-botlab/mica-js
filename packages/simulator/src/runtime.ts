@@ -276,7 +276,7 @@ class BoardRuntime implements Board {
    * often than the raw mutation-to-read ratio suggests: `camera-mcu` sees 8514 bumps and
    * 5638 derived reads per frame, yet 99.93% of those reads find the epoch unchanged.
    */
-  private versionEpoch = 0;
+  public readonly versionEpochBox = new Float64Array(1);
   readonly waitingJits = new Set<Jit>();
   /**
    * Advances whenever a parked JIT is flagged or parks. The global `versionEpoch` cannot
@@ -932,11 +932,15 @@ class BoardRuntime implements Board {
     return prepared;
   }
   public bumpVersionEpoch(): void {
-    this.versionEpoch++;
+    this.versionEpochBox[0]!++;
+  }
+  noteFastSwitchedCommit(changed: boolean): void {
+    if (changed) this.versionEpochBox[0]!++;
+    this.fusionPlan.switchedSolves++;
   }
   invalidate(slot: ResourceSlot): void {
     slot.version++;
-    this.versionEpoch++;
+    this.versionEpochBox[0]!++;
     this.flagWaiters(slot);
     const subs = slot.subscribers;
     const count = subs.size;
@@ -947,7 +951,7 @@ class BoardRuntime implements Board {
   }
   /** Records a resource version bumped outside :func:`invalidate` (direct JIT writes). */
   noteResourceVersion(slot: ResourceSlot): void {
-    this.versionEpoch++;
+    this.versionEpochBox[0]!++;
     this.flagWaiters(slot);
   }
   /** Flags every parked JIT that recorded `slot`, so the next round rescans it exactly once. */
@@ -1006,7 +1010,7 @@ class BoardRuntime implements Board {
    * evidence without scanning it.
    */
   get resourceEpoch(): number {
-    return this.versionEpoch;
+    return this.versionEpochBox[0]!;
   }
   /** Pin slot of an electrical endpoint; bound once because the board order is fixed. */
   electricalSlot(pin: ElectricalPin): number {
@@ -1206,7 +1210,7 @@ class BoardRuntime implements Board {
       } else {
         const resource = this.sampleSlotsBySlot[slots[i]!]!;
         resource.version++;
-        this.versionEpoch++;
+        this.versionEpochBox[0]!++;
       }
     }
     return changed;
@@ -1240,14 +1244,14 @@ class BoardRuntime implements Board {
   }
   /**
    * Inline skip for a proven single-write pin intent on a 2-pin `edgeGuard` net:
-   * returns `true` when the transition is rejected by `edgeGuard` (or unchanged), committing
-   * the new sample inline without flagging `fusedPending` or hitting `pauseInline`.
+   * returns `1` when skipped/unchanged (committing samples inline), `2` when an edge matches
+   * and was staged directly into `pendingFusedNets`, or `0` to fall back.
    */
   trySkipSingleWriteFusedEdge(
     net: SwitchedNet,
     writtenPin: ElectricalPin,
     writtenIntent: readonly ResistorBranch[],
-  ): boolean {
+  ): 0 | 1 | 2 {
     const fast = net.fastReaction;
     if (
       fast === undefined ||
@@ -1257,14 +1261,14 @@ class BoardRuntime implements Board {
       fast.edgeGuard === undefined ||
       this.boundaryStats !== undefined
     ) {
-      return false;
+      return 0;
     }
     const other = fast.pin0 === writtenPin ? fast.pin1 : fast.pin0;
-    if (other.intent.length !== 0) return false;
+    if (other.intent.length !== 0) return 0;
     const w0 = fast.sampleSlot0.waiters;
-    if (w0 !== undefined && w0.size !== 0) return false;
+    if (w0 !== undefined && w0.size !== 0) return 0;
     const w1 = fast.sampleSlot1.waiters;
-    if (w1 !== undefined && w1.size !== 0) return false;
+    if (w1 !== undefined && w1.size !== 0) return 0;
 
     let samples: readonly PinSample[] | null;
     if (writtenIntent === net.cachedIntent0) samples = net.cachedSamples0!;
@@ -1278,7 +1282,7 @@ class BoardRuntime implements Board {
       );
       if (samples === null) {
         this.demoteSwitchedNet(net.netIdx, lastDemoteCoupledNetIdx(), false);
-        return false;
+        return 0;
       }
     }
     const nextSample = samples[fast.pinIndexInNet]!;
@@ -1295,9 +1299,15 @@ class BoardRuntime implements Board {
     const previous = reaction.previous;
     const changed = !same(previous, nextVal);
     if (changed && matchesEdgeGuard(fast.edgeGuard, previous, nextVal)) {
-      return false;
+      if (!net.cyclic) {
+        net.fusedPending = true;
+        this.pendingFusedNets[this.pendingFusedLength++] = net;
+        return 2;
+      }
+      return 0;
     }
 
+    let bumped = false;
     const s0 = samples[0]!;
     const p0 = fast.pin0;
     const prev0 = p0.sample;
@@ -1307,7 +1317,7 @@ class BoardRuntime implements Board {
     ) {
       p0.sample = s0;
       fast.sampleSlot0.version++;
-      this.versionEpoch++;
+      bumped = true;
     }
     const s1 = samples[1]!;
     const p1 = fast.pin1;
@@ -1318,23 +1328,31 @@ class BoardRuntime implements Board {
     ) {
       p1.sample = s1;
       fast.sampleSlot1.version++;
-      this.versionEpoch++;
+      bumped = true;
     }
+    if (bumped) this.versionEpochBox[0]!++;
     this.fusionPlan.switchedSolves++;
     if (changed) {
       reaction.previous = nextVal;
       this.fusionPlan.fusedSyncDispatches++;
       this.fusionPlan.fusedEdgeSkips++;
     }
-    return true;
+    return 1;
   }
   /** Enqueue a `directSync` switched net for zero-boundary DAG settlement at the next pause/boundary. */
   stageFusedSwitched(net: SwitchedNet): boolean {
     if (!net.active || net.pending || net.cyclic || net.directSync === undefined) return false;
-    const slots = net.slots;
-    for (let i = 0; i < slots.length; i++) {
-      const waiters = this.sampleSlotsBySlot[slots[i]!]!.waiters;
-      if (waiters !== undefined && waiters.size !== 0) return false;
+    if (net.sampleSlot0 !== undefined && net.sampleSlot1 !== undefined) {
+      const w0 = net.sampleSlot0.waiters;
+      if (w0 !== undefined && w0.size !== 0) return false;
+      const w1 = net.sampleSlot1.waiters;
+      if (w1 !== undefined && w1.size !== 0) return false;
+    } else {
+      const slots = net.slots;
+      for (let i = 0; i < slots.length; i++) {
+        const waiters = this.sampleSlotsBySlot[slots[i]!]!.waiters;
+        if (waiters !== undefined && waiters.size !== 0) return false;
+      }
     }
     if (!net.fusedPending) {
       net.fusedPending = true;
@@ -1389,18 +1407,32 @@ class BoardRuntime implements Board {
           this.pendingFusedNets[0] = undefined!;
           this.pendingFusedLength = 0;
           net.fusedPending = false;
-          const samples = resolveSwitchedNetSamplesFast(
-            net,
-            this.electricalSlots,
-            this.fusionPlan.slotNet,
-            this.fusionPlan.constantVoltages,
-          );
+          const p0 = fast.pin0;
+          const p1 = fast.pin1;
+          let samples: readonly PinSample[] | null | undefined;
+          if (p1.intent.length === 0) {
+            const i0 = p0.intent;
+            if (i0 === net.cachedIntent0) samples = net.cachedSamples0;
+            else if (i0 === net.cachedIntent1) samples = net.cachedSamples1;
+          } else if (p0.intent.length === 0) {
+            const i1 = p1.intent;
+            if (i1 === net.cachedIntent0) samples = net.cachedSamples0;
+            else if (i1 === net.cachedIntent1) samples = net.cachedSamples1;
+          }
+          if (samples === undefined) {
+            samples = resolveSwitchedNetSamplesFast(
+              net,
+              this.electricalSlots,
+              this.fusionPlan.slotNet,
+              this.fusionPlan.constantVoltages,
+            );
+          }
           if (samples === null) {
             this.demoteSwitchedNet(net.netIdx, lastDemoteCoupledNetIdx(), false);
             return false;
           }
+          let bumped = false;
           const s0 = samples[0]!;
-          const p0 = fast.pin0;
           const prev0 = p0.sample;
           if (
             prev0 !== s0 &&
@@ -1412,10 +1444,9 @@ class BoardRuntime implements Board {
           ) {
             p0.sample = s0;
             fast.sampleSlot0.version++;
-            this.versionEpoch++;
+            bumped = true;
           }
           const s1 = samples[1]!;
-          const p1 = fast.pin1;
           const prev1 = p1.sample;
           if (
             prev1 !== s1 &&
@@ -1427,8 +1458,9 @@ class BoardRuntime implements Board {
           ) {
             p1.sample = s1;
             fast.sampleSlot1.version++;
-            this.versionEpoch++;
+            bumped = true;
           }
+          if (bumped) this.versionEpochBox[0]!++;
           this.fusionPlan.switchedSolves++;
           const field = fast.field;
           const sample = fast.pinIndexInNet === 0 ? s0 : s1;
@@ -1769,7 +1801,7 @@ class BoardRuntime implements Board {
       this.deferredSampleMask[p] = 1;
       const resource = this.sampleSlotsBySlot[p]!;
       resource.version++;
-      this.versionEpoch++;
+      this.versionEpochBox[0]!++;
     }
   };
   ensurePinFresh(slot: number): void {
@@ -1865,7 +1897,7 @@ class BoardRuntime implements Board {
   private readonly publishSlot = (slot: number): void => {
     const resource = this.sampleSlotsBySlot[slot]!;
     resource.version++;
-    this.versionEpoch++;
+    this.versionEpochBox[0]!++;
     const waiters = resource.waiters;
     if (waiters !== undefined && waiters.size !== 0) {
       for (const jit of waiters) jit.dependencyDirty = true;
@@ -2029,7 +2061,7 @@ class BoardRuntime implements Board {
     if (plan.path.length === 1) {
       const entry = chain.entry;
       entry.value = value;
-      entry.epoch = this.versionEpoch;
+      entry.epoch = this.versionEpochBox[0]!;
       instance.setDerived(plan.path[0]!, entry);
     }
     return value;

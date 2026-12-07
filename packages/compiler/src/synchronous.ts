@@ -1,4 +1,10 @@
-import type { InputPath, OperationIR, RegionIR } from '@mica-js/device-model';
+import type {
+  InputPath,
+  MemoryRefIR,
+  OperationIR,
+  PinRefIR,
+  RegionIR,
+} from '@mica-js/device-model';
 import { analyzeBody } from './analysis.js';
 import type { BodyAnalysis } from './analysis.js';
 import { Emitter } from './compiler.js';
@@ -68,7 +74,7 @@ export interface SynchronousProgram {
   bind(host: ExecutionHost): SynchronousRunner;
 }
 
-export type ResourceKind = 'pin' | 'state' | 'memory';
+export type ResourceKind = 'pin' | 'state' | 'memory' | 'const' | 'property';
 
 /** Shared immutable argument list for calls and runners that pass no arguments. */
 const EMPTY_ARGS: readonly unknown[] = Object.freeze([]);
@@ -154,7 +160,6 @@ class SynchronousEmitter extends Emitter {
     private readonly plan: ResourcePlan,
     private readonly bodyIndex: number,
     private readonly functions: ReadonlyMap<string, number>,
-    private readonly emptyArgs: string,
     bindResources: boolean,
     private readonly useDirectResources: boolean,
     hoistConstResistors: boolean,
@@ -173,19 +178,64 @@ class SynchronousEmitter extends Emitter {
     return this.pool.capture(input);
   }
 
-  emitFunction(index: number, region: RegionIR): { lines: string[]; constIntents: number } {
+  protected override ref(ref: PinRefIR | MemoryRefIR): string {
+    return ref.kind === 'parameter' && this.bodyIndex > 0 ? `a${ref.index}` : super.ref(ref);
+  }
+
+  emitFunction(
+    index: number,
+    region: RegionIR,
+    paramCount = 0,
+  ): { lines: string[]; constIntents: number } {
     this.lines = [];
     this.indent = 1;
     this.region(region, []);
     const bodyLines = this.lines;
-    const prelude: string[] = [`function f${index}(host, args = [], reaction, F) {`];
-    if (this.plan.specs[index]!.length > 0) {
+    const header =
+      index === 0
+        ? 'function f0(host, args = [], reaction, F) {'
+        : `function f${index}(host, F${paramCount > 0 ? ', ' + Array.from({ length: paramCount }, (_, i) => `a${i}`).join(', ') : ''}) {`;
+    const prelude: string[] = [header];
+    const specs = this.plan.specs[index]!;
+    if (specs.length > 0) {
       prelude.push(`  const R = F.h[${index}];`);
       if (this.useDirectResources) {
-        prelude.push(`  const D = F.d[${index}];`);
-        prelude.push(
-          '  const DS = D?.states, DSI = D?.stateIndices, DST = D?.stateSlots, DP = D?.pins, DPS = D?.pinSlots, DM = D?.deferred, MB = D?.memoryBytes, MV = D?.memoryViews, ML = D?.memoryLengths, MS = D?.memorySlots, MC = D?.memoryCodeMask;',
-        );
+        let hasState = false;
+        let hasPin = false;
+        let hasMemory = false;
+        let hasConst = false;
+        for (const [kind] of specs) {
+          if (kind === 'state') hasState = true;
+          else if (kind === 'pin') hasPin = true;
+          else if (kind === 'memory') hasMemory = true;
+          else if (kind === 'const' || kind === 'property') hasConst = true;
+        }
+        const bindings: string[] = [];
+        if (hasState) {
+          bindings.push(
+            'DS = D?.states',
+            'DSI = D?.stateIndices',
+            'DST = D?.stateSlots',
+            'SD = D?.stateDirty',
+            'SDP = D?.stateDirtyPending',
+          );
+        }
+        if (hasPin) bindings.push('DP = D?.pins', 'DPS = D?.pinSlots', 'DM = D?.deferred');
+        if (hasMemory) {
+          bindings.push(
+            'MB = D?.memoryBytes',
+            'MV = D?.memoryViews',
+            'ML = D?.memoryLengths',
+            'MS = D?.memorySlots',
+            'MC = D?.memoryCodeMask',
+          );
+        }
+        if (hasConst) bindings.push('DC = D?.constants', 'DCM = D?.constantMask');
+        if (hasState || hasMemory) bindings.push('VE = D?.versionEpoch');
+        if (bindings.length > 0) {
+          prelude.push(`  const D = F.d[${index}];`);
+          prelude.push(`  const ${bindings.join(', ')};`);
+        }
       }
       if (this.constIntentCount > 0) {
         prelude.push(`  const CI = F.ci[${index}];`);
@@ -203,13 +253,30 @@ class SynchronousEmitter extends Emitter {
     position: GeneratedPosition | undefined,
     output?: { slot: string; label: string },
   ): void {
+    if (this.bodyIndex > 0) {
+      if (operation.kind === 'parameter') {
+        this.line(`const ${value(operation.result)} = a${operation.index};`);
+        return;
+      }
+      if (operation.kind === 'reactionValue') {
+        this.line(
+          `const ${value(operation.result)} = H.reactionValue(undefined, ${JSON.stringify(operation.binding)});`,
+        );
+        return;
+      }
+      if (operation.kind === 'reactionCapture') {
+        this.line(
+          `const ${value(operation.result)} = H.reactionCapture(undefined, ${operation.index});`,
+        );
+        return;
+      }
+    }
     if (operation.kind === 'call' || operation.kind === 'callValue') {
       const target = this.functions.get(operation.name);
       if (target === undefined) throw new Unsupported();
       const args = operation.args.map((argument) => this.argument(argument)).join(', ');
-      const callArgs = args.length ? `[${args}]` : this.emptyArgs;
       // Model functions are invoked like Instance.invoke: no reaction frame is inherited.
-      const call = `f${target}(host, ${callArgs}, undefined, F)`;
+      const call = `f${target}(host, F${args.length ? `, ${args}` : ''})`;
       if (operation.kind === 'callValue') {
         this.line(`const ${value(operation.result)} = ${call};`);
       } else {
@@ -219,6 +286,81 @@ class SynchronousEmitter extends Emitter {
     }
     super.emitOperation(operation, path, position, output);
   }
+}
+
+function regionParamCount(region: RegionIR): number {
+  let maxIndex = -1;
+  const checkRef = (ref: PinRefIR | MemoryRefIR): void => {
+    if (ref.kind === 'parameter' && ref.index > maxIndex) maxIndex = ref.index;
+  };
+  const visitRegion = (body: RegionIR): void => {
+    for (const op of body.operations) {
+      switch (op.kind) {
+        case 'parameter':
+          if (op.index > maxIndex) maxIndex = op.index;
+          break;
+        case 'readSample':
+        case 'writeIntent':
+          checkRef(op.pin);
+          break;
+        case 'resistor':
+          checkRef(op.to);
+          break;
+        case 'refEqual':
+          checkRef(op.left);
+          checkRef(op.right);
+          break;
+        case 'memoryLength':
+        case 'load8':
+        case 'load16le':
+        case 'load16be':
+        case 'load32le':
+        case 'load32be':
+        case 'store8':
+        case 'store16le':
+        case 'store16be':
+        case 'store32le':
+        case 'store32be':
+        case 'copyBytes':
+          checkRef(op.memory);
+          break;
+        case 'call':
+        case 'callValue':
+          for (const arg of op.args) {
+            if (arg.kind !== 'value') checkRef(arg);
+          }
+          break;
+        case 'if':
+          visitRegion(op.yes);
+          if (op.no !== undefined) visitRegion(op.no);
+          break;
+        case 'match':
+          for (const arm of op.arms) visitRegion(arm.body);
+          if (op.otherwise !== undefined) visitRegion(op.otherwise);
+          break;
+        case 'while':
+          visitRegion(op.test.body);
+          visitRegion(op.body);
+          break;
+        case 'loop':
+          visitRegion(op.body);
+          break;
+        case 'select':
+          visitRegion(op.yes.body);
+          visitRegion(op.no.body);
+          break;
+        case 'and':
+        case 'or':
+          visitRegion(op.right.body);
+          break;
+        case 'assert':
+          if (op.message !== undefined) visitRegion(op.message.body);
+          break;
+      }
+    }
+  };
+  visitRegion(region);
+  return maxIndex + 1;
 }
 
 class Unsupported extends Error {}
@@ -294,7 +436,6 @@ export function compileSynchronousBody(
     const bindResources = options.bindResources !== false;
     const directResources = bindResources && options.directResources === true;
     const hoistConstResistors = bindResources && options.hoistConstResistors === true;
-    const emptyArgs = pool.capture(EMPTY_ARGS);
     const lines: string[] = [];
     const constIntentCounts = new Array<number>(bodies.length).fill(0);
     for (let index = 0; index < bodies.length; index++) {
@@ -306,12 +447,12 @@ export function compileSynchronousBody(
         plan,
         index,
         indexByName,
-        emptyArgs,
         bindResources,
         directResources,
         hoistConstResistors,
       );
-      const emitted = emitter.emitFunction(index, body.region);
+      const paramCount = index === 0 ? 0 : regionParamCount(body.region);
+      const emitted = emitter.emitFunction(index, body.region, paramCount);
       constIntentCounts[index] = emitted.constIntents;
       lines.push(...emitted.lines);
     }
@@ -401,6 +542,9 @@ function genericHandle(host: ExecutionHost, kind: ResourceKind, name: string): R
       read: () => host.read('state', name),
       write: (value: unknown) => host.write(name, value),
     });
+  }
+  if (kind === 'const' || kind === 'property') {
+    return Object.freeze({});
   }
   return Object.freeze({
     load8: (offset: unknown) => host.load('load8', name, offset),

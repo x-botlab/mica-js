@@ -1523,12 +1523,13 @@ export interface JitRuntimeHost extends Pick<
   readonly fusionSlotNet: Int32Array;
   bumpVersionEpoch(): void;
   noteSwitchedSolve(): void;
+  noteFastSwitchedCommit(changed: boolean): void;
   settleSwitchedNetInPlace(net: SwitchedNet): boolean;
   trySkipSingleWriteFusedEdge(
     net: SwitchedNet,
     writtenPin: ElectricalPin,
     writtenIntent: readonly ResistorBranch[],
-  ): boolean;
+  ): 0 | 1 | 2;
   stageFusedSwitched(net: SwitchedNet): boolean;
   settleFusedSwitched(time: number, callerInstance?: Instance): boolean;
   demoteSwitchedNet(netIdx: number, coupledNetIdx?: number, syncImmediate?: boolean): void;
@@ -1893,13 +1894,26 @@ function promoteDeadPinsForRegion(
   });
 }
 
+const fusionScannedFunctions = new WeakMap<
+  Jit,
+  { source: Jit['functions']; scanned: Set<string> }
+>();
+
 function promoteDeadPinsForInstructions(
   board: JitRuntimeHost,
   jit: Jit,
   instructions: Iterable<JitInstruction>,
 ): void {
   if (!board.boardFusion) return;
-  const visitedFns = new Set<string>();
+  let state = fusionScannedFunctions.get(jit);
+  if (state === undefined) {
+    state = { source: jit.functions, scanned: new Set() };
+    fusionScannedFunctions.set(jit, state);
+  } else if (state.source !== jit.functions) {
+    state.source = jit.functions;
+    state.scanned.clear();
+  }
+  const visitedFns = state.scanned;
   for (const instruction of instructions) {
     promoteDeadPinsForRegion(board, jit, instruction.body, visitedFns);
   }
@@ -2177,6 +2191,8 @@ function createDirectFrame(
 ): RuntimeDirectFrame {
   const instance = jit.instance;
   const { pinObjects, pinNames, pinElectricalSlots } = layout;
+  const deadSlots = board.deadElectricalSlots;
+  const switchedBySlot = board.switchedNetBySlot;
   // Counters are created once, only when the benchmark opted in; legacy directStats is untouched.
   const checkpointStats = board.checkpointDiagnostics ? directCheckpointStats(jit) : undefined;
   const frame: RuntimeDirectFrame = {
@@ -2215,7 +2231,7 @@ function createDirectFrame(
     if (!frame.customWriteIntent) {
       const slot = pinElectricalSlots[pinIndex]!;
       const pin = pinObjects[pinIndex]!;
-      if (board.deadElectricalSlots[slot] !== 0) {
+      if (deadSlots[slot] !== 0) {
         if (deferSample === true) {
           board.stageDeferredDeadWrite(pin, slot, value as readonly ResistorBranch[]);
           frame.publishPending = true;
@@ -2226,13 +2242,12 @@ function createDirectFrame(
       }
       if (pin.intent === value) return;
       pin.intent = value as never;
-      const switched = board.switchedNetBySlot[slot];
+      const switched = switchedBySlot[slot];
       if (switched !== undefined && deferSample !== true) {
-        try {
+        if (switched.directSync === undefined) {
           if (
             switched.active &&
             !switched.pending &&
-            switched.directSync === undefined &&
             switched.pin1 !== undefined &&
             switched.sampleSlot0 !== undefined
           ) {
@@ -2255,6 +2270,7 @@ function createDirectFrame(
                       ? switched.cachedSamples1
                       : undefined;
                 if (samples !== undefined) {
+                  let changed = false;
                   const s0 = samples[0]!;
                   const prev0 = p0.sample;
                   if (
@@ -2267,7 +2283,7 @@ function createDirectFrame(
                   ) {
                     p0.sample = s0;
                     slot0.version++;
-                    board.bumpVersionEpoch();
+                    changed = true;
                   }
                   const s1 = samples[1]!;
                   const prev1 = p1.sample;
@@ -2281,31 +2297,44 @@ function createDirectFrame(
                   ) {
                     p1.sample = s1;
                     slot1.version++;
-                    board.bumpVersionEpoch();
+                    changed = true;
                   }
-                  board.noteSwitchedSolve();
+                  board.noteFastSwitchedCommit(changed);
                   return;
                 }
               }
             }
           }
-          if (board.settleSwitchedNetInPlace(switched)) {
-            return;
+          try {
+            if (board.settleSwitchedNetInPlace(switched)) {
+              return;
+            }
+          } catch (cause) {
+            board.time = frame.time;
+            throw cause;
           }
-          if (
-            singleWrite === true &&
-            switched.fastReaction !== undefined &&
-            board.trySkipSingleWriteFusedEdge(switched, pin, value as readonly ResistorBranch[])
-          ) {
-            return;
+        } else {
+          try {
+            if (singleWrite === true && switched.fastReaction !== undefined) {
+              const res = board.trySkipSingleWriteFusedEdge(
+                switched,
+                pin,
+                value as readonly ResistorBranch[],
+              );
+              if (res === 1) return;
+              if (res === 2) {
+                frame.fusedPending = true;
+                return;
+              }
+            }
+            if (board.stageFusedSwitched(switched)) {
+              frame.fusedPending = true;
+              return;
+            }
+          } catch (cause) {
+            board.time = frame.time;
+            throw cause;
           }
-          if (switched.directSync !== undefined && board.stageFusedSwitched(switched)) {
-            frame.fusedPending = true;
-            return;
-          }
-        } catch (cause) {
-          board.time = frame.time;
-          throw cause;
         }
       }
       instance.board.markElectricalDirty(slot);
@@ -2314,10 +2343,7 @@ function createDirectFrame(
     }
     board.time = frame.time;
     const wrote = instance.writeIntent(pinNames[pinIndex]!, value);
-    if (
-      wrote ||
-      (deferSample === true && board.deadElectricalSlots[pinElectricalSlots[pinIndex]!] !== 0)
-    )
+    if (wrote || (deferSample === true && deadSlots[pinElectricalSlots[pinIndex]!] !== 0))
       frame.publishPending = true;
   };
   (frame as { host?: DirectJitHost }).host = directHost(board, instance, layout, frame);

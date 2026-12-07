@@ -72,7 +72,8 @@ class ResumableEmitter extends Emitter {
     if (options.bindResources) {
       this.bindingFor = (kind, name) => this.bindResource(kind, name);
       if (options.directResources) {
-        this.directBindingFor = (kind, name) => this.bindResourceIndex(kind, name);
+        this.directBindingFor = (kind, name) =>
+          kind === 'const' || kind === 'property' ? undefined : this.bindResourceIndex(kind, name);
       }
       this.hoistConstResistors = options.hoistConstResistors === true;
     }
@@ -120,7 +121,7 @@ class ResumableEmitter extends Emitter {
           ? [
               `const R = (F.resources ??= host.bind(${specsCapture}));`,
               `const D = F.direct === undefined ? (F.direct = host.bindDirect?.(${specsCapture}) ?? null) : F.direct;`,
-              'const DS = D?.states, DSI = D?.stateIndices, DST = D?.stateSlots, DP = D?.pins, DPS = D?.pinSlots, DM = D?.deferred, MB = D?.memoryBytes, MV = D?.memoryViews, ML = D?.memoryLengths, MS = D?.memorySlots, MC = D?.memoryCodeMask;',
+              'const DS = D?.states, DSI = D?.stateIndices, DST = D?.stateSlots, SD = D?.stateDirty, SDP = D?.stateDirtyPending, VE = D?.versionEpoch, DP = D?.pins, DPS = D?.pinSlots, DM = D?.deferred, MB = D?.memoryBytes, MV = D?.memoryViews, ML = D?.memoryLengths, MS = D?.memorySlots, MC = D?.memoryCodeMask;',
             ]
           : [`const R = (F.resources ??= host.bind(${specsCapture}));`];
     const lines = [

@@ -73,6 +73,9 @@ import type {
 } from '../types';
 import { prepareJitAot, registerJitTemplates, type JitTemplateDecoder } from '../types';
 
+/** Shared empty handle for immutable resources resolved via direct binding (`const`/`property`). */
+const EMPTY_HANDLE: ResourceHandle = Object.freeze({});
+
 /** Board capabilities used by an instance; the board owns scheduling and publication. */
 export interface InstanceBoard {
   readonly time: number;
@@ -113,6 +116,7 @@ export interface InstanceBoard {
   readonly deferredSampleMask: Uint8Array;
   ensurePinFresh(slot: number): void;
   flushDeferredElectrical(): void;
+  readonly versionEpochBox?: Float64Array;
   bumpVersionEpoch(): void;
   invalidate(slot: ResourceSlot): void;
 }
@@ -185,7 +189,7 @@ class StateMirrorMap extends Map<string, unknown> {
   private indices: ReadonlyMap<string, number> = new Map();
   private bankValues: unknown[] = [];
   private dirty = new Int32Array(0);
-  private pendingWords = 0;
+  private readonly pendingBox = new Int32Array(1);
 
   bindDirectBank(
     names: readonly string[],
@@ -198,8 +202,12 @@ class StateMirrorMap extends Map<string, unknown> {
     this.dirty = new Int32Array(Math.ceil(names.length / 32));
   }
 
+  directDirty(): { readonly mask: Int32Array; readonly pending: Int32Array } {
+    return { mask: this.dirty, pending: this.pendingBox };
+  }
+
   markDirectDirty(word: number, bits: number): void {
-    if (this.dirty[word] === 0) this.pendingWords++;
+    if (this.dirty[word] === 0) this.pendingBox[0] = this.pendingBox[0]! + 1;
     this.dirty[word]! |= bits;
   }
 
@@ -213,12 +221,12 @@ class StateMirrorMap extends Map<string, unknown> {
     if (!(bits & mask)) return;
     const remaining = bits & ~mask;
     this.dirty[word] = remaining;
-    if (remaining === 0) this.pendingWords--;
+    if (remaining === 0) this.pendingBox[0] = this.pendingBox[0]! - 1;
     return index;
   }
 
   private flush(): void {
-    this.pendingWords = 0;
+    this.pendingBox[0] = 0;
     const { names, bankValues, dirty } = this;
     for (let word = 0; word < dirty.length; word++) {
       let bits = dirty[word]!;
@@ -234,7 +242,7 @@ class StateMirrorMap extends Map<string, unknown> {
   }
 
   override get(key: string): unknown {
-    if (this.pendingWords !== 0) {
+    if (this.pendingBox[0] !== 0) {
       const index = this.takeDirty(key);
       if (index !== undefined) {
         const value = this.bankValues[index];
@@ -246,17 +254,17 @@ class StateMirrorMap extends Map<string, unknown> {
   }
 
   override set(key: string, value: unknown): this {
-    if (this.pendingWords !== 0) this.takeDirty(key);
+    if (this.pendingBox[0] !== 0) this.takeDirty(key);
     return super.set(key, value);
   }
 
   override entries(): MapIterator<[string, unknown]> {
-    if (this.pendingWords !== 0) this.flush();
+    if (this.pendingBox[0] !== 0) this.flush();
     return super.entries();
   }
 
   override values(): MapIterator<unknown> {
-    if (this.pendingWords !== 0) this.flush();
+    if (this.pendingBox[0] !== 0) this.flush();
     return super.values();
   }
 
@@ -264,12 +272,12 @@ class StateMirrorMap extends Map<string, unknown> {
     callbackfn: (value: unknown, key: string, map: Map<string, unknown>) => void,
     thisArg?: unknown,
   ): void {
-    if (this.pendingWords !== 0) this.flush();
+    if (this.pendingBox[0] !== 0) this.flush();
     super.forEach(callbackfn, thisArg);
   }
 
   override [Symbol.iterator](): MapIterator<[string, unknown]> {
-    if (this.pendingWords !== 0) this.flush();
+    if (this.pendingBox[0] !== 0) this.flush();
     return super[Symbol.iterator]();
   }
 }
@@ -1092,6 +1100,10 @@ export class Instance {
     const handles = new Array<ResourceHandle>(specs.length);
     for (let index = 0; index < specs.length; index++) {
       const spec = specs[index]!;
+      if (spec[0] === 'const' || spec[0] === 'property') {
+        handles[index] = EMPTY_HANDLE;
+        continue;
+      }
       const key = `${spec[0]}\0${spec[1]}`;
       let handle = this.resourceHandles.get(key);
       if (handle === undefined) {
@@ -1116,6 +1128,8 @@ export class Instance {
     const memorySlots = new Array<ResourceSlot | undefined>(specs.length);
     const memoryCodeMask = new Uint8Array(specs.length);
     const memoryNames = new Array<string>(specs.length);
+    const constants = new Array<unknown>(specs.length);
+    const constantMask = new Uint8Array(specs.length);
     let hasMemory = false;
     const board = this.board;
     for (let index = 0; index < specs.length; index++) {
@@ -1147,16 +1161,37 @@ export class Instance {
         memoryCodeMask[index] = this.codeMemories.has(name) ? 1 : 0;
         memoryNames[index] = name;
         hasMemory = true;
+      } else if (kind === 'const' || kind === 'property') {
+        if (this.declarations.get(name)?.kind === kind) {
+          try {
+            const val = this.read(kind, name);
+            if (
+              val === null ||
+              typeof val === 'number' ||
+              typeof val === 'boolean' ||
+              typeof val === 'string'
+            ) {
+              constants[index] = val;
+              constantMask[index] = 1;
+            }
+          } catch {
+            // Preserve lazy evaluation semantics when creation-time read fails.
+          }
+        }
       }
     }
     if (hasMemory) {
       this.directMemoryMasks.push({ names: memoryNames, mask: memoryCodeMask });
     }
     const states = this.states;
+    const dirty = states.directDirty();
     return Object.freeze({
       states: bank.stateValues,
       stateIndices,
       stateSlots,
+      stateDirty: dirty.mask,
+      stateDirtyPending: dirty.pending,
+      ...(board.versionEpochBox !== undefined ? { versionEpoch: board.versionEpochBox } : {}),
       markStateDirty: (word: number, bit: number) => states.markDirectDirty(word, bit),
       bumpVersionEpoch: () => board.bumpVersionEpoch(),
       pins,
@@ -1168,6 +1203,8 @@ export class Instance {
       memoryLengths,
       memorySlots,
       memoryCodeMask,
+      constants,
+      constantMask,
     });
   }
   /**

@@ -806,3 +806,166 @@ test('directResources and hoistConstResistors inline unsubscribed state, memory,
   runner();
   assert.equal(fallbackWrites, 1);
 });
+
+test('directResources reads masked const and property values without host.read and falls back when unmasked', () => {
+  const b = regionBuilder();
+  const width = b.read('WIDTH', 'number', 'const');
+  const rate = b.read('rate', 'number', 'property');
+  const dyn = b.read('DYN', 'number', 'const');
+  b.send('sum', b.binary('add', b.binary('add', width, rate), dyn));
+  const program = compileSynchronousBody({ operations: b.operations }, { directResources: true });
+  assert.ok(program);
+  assert.equal(program.source.includes('DC = D?.constants'), true);
+
+  const host = makeHost({ constants: { WIDTH: 320, rate: 60, DYN: 5 } });
+  const specs = program.resources[0];
+  const constants = new Array(specs.length);
+  const constantMask = new Uint8Array(specs.length);
+  specs.forEach(([kind, name], idx) => {
+    if (kind === 'const' && name === 'WIDTH') {
+      constants[idx] = 320;
+      constantMask[idx] = 1;
+    } else if (kind === 'property' && name === 'rate') {
+      constants[idx] = 60;
+      constantMask[idx] = 1;
+    }
+  });
+  const runner = program.bind({
+    ...host,
+    bind: () => specs.map(() => ({})),
+    bindDirect: () => ({
+      states: [],
+      stateIndices: new Int32Array(specs.length).fill(-1),
+      pins: new Array(specs.length),
+      pinSlots: new Int32Array(specs.length).fill(-1),
+      deferred: new Uint8Array(0),
+      markPin: () => {},
+      constants,
+      constantMask,
+    }),
+  });
+  runner();
+  assert.deepEqual(
+    host.entries.filter(([kind]) => kind === 'read'),
+    [['read', 'const', 'DYN']],
+  );
+  assert.deepEqual(
+    host.entries.filter(([kind]) => kind === 'send'),
+    [['send', 'sum', 385]],
+  );
+});
+
+test('synchronous helpers pass positional args, fold simple selects, and inline stateDirty/versionEpoch typed arrays', () => {
+  const b = regionBuilder();
+  const c0 = b.constant(10);
+  const c1 = b.constant(3);
+  const callVal = b.callValue('helper', [c0, c1]);
+  b.write('count', callVal);
+  b.store16le('ram', b.constant(0), callVal);
+  const zCall = b.callValue('zeroFn', []);
+  b.send('out', zCall);
+
+  const h = regionBuilder();
+  const p0 = h.value({ kind: 'parameter', index: 0, type: { kind: 'number' } });
+  const p1 = h.value({ kind: 'parameter', index: 1, type: { kind: 'number' } });
+  const flag = h.binary('greaterThan', p0, p1, 'bool');
+  const yesB = block((y) => y.yield(y.constant(1)));
+  const noB = block((n) => n.yield(n.constant(0)));
+  const sel = h.value(
+    {
+      kind: 'select',
+      condition: flag,
+      yes: { type: { kind: 'number' }, body: yesB },
+      no: { type: { kind: 'number' }, body: noB },
+    },
+    'number',
+  );
+  h.returnValue(h.binary('add', p0, sel));
+
+  const fnMap = new Map([
+    ['helper', { operations: h.operations }],
+    ['zeroFn', block((z) => z.returnValue(z.constant(42)))],
+  ]);
+
+  const program = compileSynchronousBody(
+    { operations: b.operations },
+    { resolveFunction: (name) => fnMap.get(name), directResources: true },
+  );
+  assert.ok(program);
+  // Positional calls: no `[...]` array allocation around args, and simple select folds to ternary.
+  assert.equal(/f1\(host, F, v\d+, v\d+\)/.test(program.source), true);
+  assert.equal(/f2\(host, F\)/.test(program.source), true);
+  assert.equal(/function f1\(host, F, a0, a1\)/.test(program.source), true);
+  assert.equal(/valueRegion\d+:/.test(program.source), false);
+  // Helper f2 has no resources so omits `const D` and `const R`.
+  const f2Src = program.source.slice(program.source.indexOf('function f2('));
+  assert.equal(f2Src.includes('const R ='), false);
+  assert.equal(f2Src.includes('const D ='), false);
+
+  const stateValues = [0];
+  const stateIdxArr = new Int32Array([0, -1]);
+  const stateDirty = new Int32Array(1);
+  const stateDirtyPending = new Int32Array(1);
+  const versionEpoch = new Float64Array(1);
+  const stateSlot = { version: 0, subscribers: new Set(), waiters: new Set() };
+  const memSlot = { version: 0, subscribers: new Set(), waiters: new Set() };
+  const ram = new Uint8Array(4);
+  const ramView = new DataView(ram.buffer);
+  const specs0 = program.resources[0];
+  const memBytes = new Array(specs0.length);
+  const memViews = new Array(specs0.length);
+  const memLens = new Int32Array(specs0.length);
+  const memSlots = new Array(specs0.length);
+  specs0.forEach(([kind, name], idx) => {
+    if (kind === 'memory' && name === 'ram') {
+      memBytes[idx] = ram;
+      memViews[idx] = ramView;
+      memLens[idx] = ram.length;
+      memSlots[idx] = memSlot;
+    }
+  });
+  let closureFallbacks = 0;
+  const host = makeHost({ state: { count: 0 }, memories: { ram } });
+  const runner = program.bind({
+    ...host,
+    bind: () => specs0.map(() => ({})),
+    bindDirect: (specs) =>
+      specs === specs0
+        ? {
+            states: stateValues,
+            stateIndices: stateIdxArr,
+            stateSlots: [stateSlot],
+            stateDirty,
+            stateDirtyPending,
+            versionEpoch,
+            markStateDirty: () => {
+              closureFallbacks++;
+            },
+            bumpVersionEpoch: () => {
+              closureFallbacks++;
+            },
+            pins: [],
+            pinSlots: new Int32Array(0),
+            deferred: new Uint8Array(0),
+            markPin: () => {},
+            memoryBytes: memBytes,
+            memoryViews: memViews,
+            memoryLengths: memLens,
+            memorySlots: memSlots,
+            memoryCodeMask: new Uint8Array(specs.length),
+          }
+        : null,
+  });
+  runner();
+  assert.equal(stateValues[0], 11);
+  assert.equal(ramView.getUint16(0, true), 11);
+  assert.equal(stateDirty[0], 1);
+  assert.equal(stateDirtyPending[0], 1);
+  assert.equal(versionEpoch[0], 2);
+  assert.equal(closureFallbacks, 0);
+  // Running a second time when SD[0] is already non-zero does not increment SDP[0].
+  runner();
+  assert.equal(stateDirtyPending[0], 1);
+  assert.equal(versionEpoch[0], 4);
+  assert.equal(closureFallbacks, 0);
+});

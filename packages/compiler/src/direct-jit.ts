@@ -823,17 +823,6 @@ function artifactBindingContext(
   return context;
 }
 
-const bodyDigests = new WeakMap<RegionIR, string>();
-
-function bodyDigest(body: RegionIR): string {
-  let digest = bodyDigests.get(body);
-  if (digest === undefined) {
-    digest = structuralDigest(body) ?? `identity:${structuralIdentity(body)}`;
-    bodyDigests.set(body, digest);
-  }
-  return digest;
-}
-
 function numberText(value: number): string {
   return Object.is(value, -0) ? '-0' : String(value);
 }
@@ -856,7 +845,6 @@ function instructionArtifactKey(
     context.digest,
     numberText(instruction.pc),
     numberText(instruction.nextPc),
-    bodyDigest(instruction.body),
     delayText(delay),
   ].join('|');
 }
@@ -924,7 +912,7 @@ function reuseArtifactInstruction(
   delay: DelayFingerprint | undefined,
 ): Instruction | undefined {
   const artifact = artifactUsable(state);
-  if (artifact === undefined) return undefined;
+  if (artifact === undefined || artifact.instructionCount === 0) return undefined;
   const key = instructionArtifactKey(context, instruction, delay);
   const candidates = artifact.instructions.get(key);
   if (candidates === undefined) return undefined;
@@ -2342,12 +2330,19 @@ function preferredSuccessor(
   return sequential !== undefined && sequential !== entry ? sequential : undefined;
 }
 
+function intersectSets(left: ReadonlySet<number>, right: ReadonlySet<number>): Set<number> {
+  const result = new Set<number>();
+  for (const item of left) if (right.has(item)) result.add(item);
+  return result;
+}
+
 function residentStepFinish(
   entry: Instruction,
   inside: string | undefined,
   binding: DirectJitBinding,
   fallthrough?: Instruction,
   state?: ResidentState,
+  inlinePause = false,
 ): string {
   if (entry.stop) return 'return "stopped";';
   const emptyInline =
@@ -2370,9 +2365,9 @@ function residentStepFinish(
         : 'if (F.stopAfterInstruction || F.publishPending || F.fusedPending) return "invalidated"; ';
   } else {
     checkpoint = emptyInline
-      ? entry.dynamicDuration
-        ? `${settlePending}if (F.publishPending) return "invalidated"; `
-        : ''
+      ? inlinePause || !entry.dynamicDuration
+        ? ''
+        : `${settlePending}if (F.publishPending) return "invalidated"; `
       : binding.host
         ? `if (F.stopAfterInstruction && !${finishCheckpoint(entry.suffix.length === 0)}) return "invalidated"; ${settlePending}if (F.publishPending) return "invalidated"; `
         : 'if (F.stopAfterInstruction || F.publishPending || F.fusedPending) return "invalidated"; ';
@@ -2402,20 +2397,51 @@ type FrameOperand =
 type FrameLine = readonly (string | FrameOperand)[];
 type CallEffects = { readonly slots: ReadonlySet<number>; readonly usesTime: boolean };
 
+function externalTargetsOf(entry: Instruction): number[] {
+  const targets: number[] = [entry.nextPcValue];
+  for (const target of entry.targets) {
+    if (target === entry.nextPcValue) continue;
+    if (target === entry.pcValue || target < entry.pcValue || target >= entry.nextPcValue) {
+      targets.push(target);
+    }
+  }
+  return targets;
+}
+
 /** A bounded shard only benefits from keeping state live if execution can return to a case. */
 function residentHasLoop(entries: readonly Instruction[]): boolean {
   const byPc = new Map(entries.map((entry) => [entry.pcValue, entry]));
-  const visited = new Set<Instruction>();
-  for (const entry of entries) {
-    const path = new Set<Instruction>();
-    let cursor: Instruction | undefined = entry;
-    while (cursor !== undefined && !visited.has(cursor)) {
-      if (path.has(cursor)) return true;
-      path.add(cursor);
-      if (cursor.nextPcValue === cursor.pcValue) return true;
-      cursor = preferredSuccessor(cursor, byPc);
+  const color = new Map<Instruction, number>(); // 1 = visiting, 2 = done
+  const visit = (start: Instruction): boolean => {
+    const stack: { node: Instruction; edges: Instruction[]; index: number }[] = [];
+    const push = (node: Instruction): boolean => {
+      const edges: Instruction[] = [];
+      for (const targetPc of externalTargetsOf(node)) {
+        const target = byPc.get(targetPc);
+        if (target === undefined) continue;
+        if (target === node || color.get(target) === 1) return true;
+        if (!color.has(target)) edges.push(target);
+      }
+      color.set(node, 1);
+      stack.push({ node, edges, index: 0 });
+      return false;
+    };
+    if (push(start)) return true;
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]!;
+      if (top.index < top.edges.length) {
+        const next = top.edges[top.index++]!;
+        if (color.get(next) === 1) return true;
+        if (!color.has(next) && push(next)) return true;
+      } else {
+        color.set(top.node, 2);
+        stack.pop();
+      }
     }
-    for (const member of path) visited.add(member);
+    return false;
+  };
+  for (const entry of entries) {
+    if (!color.has(entry) && visit(entry)) return true;
   }
   return false;
 }
@@ -2523,6 +2549,22 @@ class ResidentState {
     ].join(', ')})`;
   }
 
+  sharedPause(call: string, pcIndex: number, stepInside: string | undefined): string[] {
+    return [
+      `${this.commit()};`,
+      `${this.clearDirty};`,
+      'F.time = shardTime;',
+      `checkpointResult = ${call};`,
+      'shardTime = F.time;',
+      'if (checkpointResult !== undefined) return checkpointResult;',
+      ...this.reload().map((line) => `${line};`),
+      `pc = ${this.slot(pcIndex) ?? `S[${pcIndex}]`};`,
+      'if (!(typeof pc === "number" && pc < Infinity && pc > -Infinity)) H.checkPc(pc);',
+      ...(stepInside ? [`if (${stepInside}) continue;`] : []),
+      'return pc;',
+    ];
+  }
+
   dirty(slot: number): string {
     const local = this.locals.get(slot);
     return local ? `${local.word} |= ${local.bit};` : dirty('SD', slot);
@@ -2546,8 +2588,10 @@ class ResidentState {
   }
 
   render(parts: FrameLine, entry: Instruction): string[] {
-    let call = false,
-      effects: CallEffects | undefined;
+    let call = false;
+    let fullHost = false;
+    let effects: CallEffects | undefined;
+    let mergedSlots: Set<number> | undefined;
     const line = parts
       .map((part) => {
         if (typeof part === 'string') return part;
@@ -2560,15 +2604,29 @@ class ResidentState {
             return 'shardTime';
           case 'host':
             call = true;
+            fullHost = true;
             return part.source;
-          case 'helper':
+          case 'helper': {
             call = true;
-            effects = entry.stateCalls.get(part.source);
+            const nextEffects = entry.stateCalls.get(part.source);
+            if (nextEffects === undefined) {
+              fullHost = true;
+            } else if (effects === undefined) {
+              effects = nextEffects;
+            } else if (effects !== nextEffects) {
+              if (mergedSlots === undefined) mergedSlots = new Set(effects.slots);
+              for (const slot of nextEffects.slots) mergedSlots.add(slot);
+              effects = {
+                slots: mergedSlots,
+                usesTime: effects.usesTime || nextEffects.usesTime,
+              };
+            }
             return part.source;
+          }
         }
       })
       .join('');
-    return call ? this.call(line, effects) : [line];
+    return call ? this.call(line, fullHost ? undefined : effects) : [line];
   }
 }
 
@@ -2588,12 +2646,14 @@ function residentShardProgram(
       (entry) =>
         entry.duration !== undefined && entry.suffix.length === 0 && !entry.stop && !entry.isolated,
     );
+  const sharedPause = needsPause && state !== undefined;
   const outlined: string[][] = [];
   const lines = [
     `function stepShard${shard.id}(F, deadline, pc) {`,
     ...prelude(registers),
     ...(traceHead === undefined ? [] : [`let enterTraceHead = pc === ${traceHead};`]),
     ...(state === undefined ? [] : [state.prelude(), 'try {']),
+    ...(sharedPause ? ['let pauseResume = 0, pausePositive = false;'] : []),
     'while (true) {',
     'switch (pc) {',
   ];
@@ -2615,23 +2675,46 @@ function residentShardProgram(
         binding.host === true,
         state,
         needsPause ? 'pauseInline' : undefined,
+        sharedPause,
       ),
       ...entry.render(entry.suffix, state),
-      entry.isolated ? publish : residentStepFinish(entry, stepInside, binding, fallthrough, state),
+      entry.isolated
+        ? publish
+        : residentStepFinish(entry, stepInside, binding, fallthrough, state, needsPause),
       '}',
     );
   });
   // A later shard may overlap this shard's numeric span. Falling through to the dispatcher
   // makes the range above a fast path rather than an ownership claim.
-  lines.push('default: return pc;', '}', '}');
+  lines.push('default: return pc;', '}');
+  if (sharedPause) {
+    lines.push(
+      ...state.sharedPause(
+        'pauseInline(F, deadline, pauseResume, pausePositive)',
+        binding.pc.index,
+        stepInside,
+      ),
+    );
+  }
+  lines.push('}');
   if (state !== undefined) lines.push('} finally {', ...state.exit(), '}');
   lines.push('}');
   if (state !== undefined) lines.push(...state.helper());
   if (needsPause) {
     lines.push(
       'function pauseInline(F, deadline, resume, positive) {',
+      'if (!positive) {',
+      'if (F.due >= deadline) {',
       'F.resume = resume;',
-      'if (F.fusedPending && positive) {',
+      'F.time = deadline;',
+      'return "deadline";',
+      '}',
+      'if (F.fusedPending && !F.settleFused?.(F.time)) F.publishPending = true;',
+      'if (F.publishPending) return "invalidated";',
+      'return undefined;',
+      '}',
+      'F.resume = resume;',
+      'if (F.fusedPending) {',
       'if (F.settleFused?.(F.time)) {',
       'if (F.due < deadline && !F.publishPending) {',
       'F.resume = 0;',
@@ -2649,7 +2732,7 @@ function residentShardProgram(
       'if (!F.finishCheckpoint?.(deadline, true)) return "invalidated";',
       'return undefined;',
       '}',
-      'if (F.due < deadline || (F.publishPending && positive)) return "invalidated";',
+      'if (F.due < deadline || F.publishPending) return "invalidated";',
       'F.time = deadline;',
       'return "deadline";',
       '}',
@@ -2870,6 +2953,7 @@ function elapsed(
   checkpoint = false,
   state?: ResidentState,
   pauseHelper?: string,
+  sharedPause = false,
 ): string[] {
   if (entry.duration === undefined) return [];
   // A computed duration is validated where the generic host validates it, before it is used.
@@ -2882,11 +2966,25 @@ function elapsed(
   const positive = entry.dynamicDuration ? ` && ${due} > ${time}` : '';
   if (pauseHelper !== undefined && emptyInline) {
     const positiveArg = entry.dynamicDuration ? `${due} > ${time}` : 'true';
+    if (sharedPause && state !== undefined) {
+      return [
+        `const due = ${time} + ${duration};`,
+        `if (due > 7200000000000000) throw new RangeError("Time out of range");`,
+        `if (F.fusedPending && due < deadline && !F.publishPending) { F.time = ${time}; if (!F.settleFused?.(${time})) F.publishPending = true; }`,
+        'if (F.publishPending || F.fusedPending || due >= deadline) {',
+        'F.due = due;',
+        `pauseResume = ${resumeId};`,
+        `pausePositive = ${positiveArg};`,
+        'break;',
+        '}',
+        `${time} = due;`,
+      ];
+    }
     const call = `${pauseHelper}(F, deadline, ${resumeId}, ${positiveArg})`;
     return [
       `${state === undefined ? due : 'const due'} = ${time} + ${duration};`,
       `if (${due} > 7200000000000000) throw new RangeError("Time out of range");`,
-      `if (((F.publishPending || F.fusedPending)${positive}) || ${due} >= deadline) {`,
+      `if (F.publishPending || F.fusedPending || ${due} >= deadline) {`,
       ...(state === undefined ? [] : ['F.due = due;']),
       `const paused = ${state?.checkpoint(call) ?? call};`,
       'if (paused !== undefined) return paused;',
@@ -3134,11 +3232,28 @@ function scanPinWrites(
   return out;
 }
 
+interface BindingScanMemo {
+  readonly pinWrites: Map<string, PinWriteCounts>;
+  readonly readsSample: Map<string, boolean>;
+}
+
+const bindingScanMemos = new WeakMap<DirectJitBinding, BindingScanMemo>();
+
+function bindingScanMemo(binding: DirectJitBinding): BindingScanMemo {
+  let memo = bindingScanMemos.get(binding);
+  if (memo === undefined) {
+    memo = { pinWrites: new Map(), readsSample: new Map() };
+    bindingScanMemos.set(binding, memo);
+  }
+  return memo;
+}
+
 function computeSingleWritePins(
   region: RegionIR,
   functions: ReadonlyMap<string, DirectFunctionIR> | undefined,
+  memo: Map<string, PinWriteCounts> = new Map(),
 ): ReadonlySet<string> {
-  const result = scanPinWrites(region, functions, new Map(), new Set());
+  const result = scanPinWrites(region, functions, memo, new Set());
   const single = new Set<string>();
   if (result.unknown) return single;
   for (const [pin, count] of result.counts) {
@@ -3152,8 +3267,10 @@ function regionReadsSample(
   region: RegionIR,
   functions?: ReadonlyMap<string, DirectFunctionIR>,
   constantPinSamples?: ReadonlyMap<string, DirectJitPinSample>,
-  visited: Set<string> = new Set(),
+  memo?: Map<string, boolean>,
 ): boolean {
+  const visiting = new Set<string>();
+  let cycleHit = false;
   const visit = (sub: RegionIR): boolean => {
     for (const operation of sub.operations) {
       switch (operation.kind) {
@@ -3168,10 +3285,24 @@ function regionReadsSample(
           if (functions === undefined) return true;
           const callee = functions.get(operation.name);
           if (callee === undefined) return true;
-          if (!visited.has(operation.name)) {
-            visited.add(operation.name);
-            if (visit(callee.body)) return true;
+          const cached = memo?.get(operation.name);
+          if (cached !== undefined) {
+            if (cached) return true;
+            break;
           }
+          if (visiting.has(operation.name)) {
+            cycleHit = true;
+            break;
+          }
+          visiting.add(operation.name);
+          const prevCycle = cycleHit;
+          cycleHit = false;
+          const hits = visit(callee.body);
+          const subCycle = cycleHit;
+          cycleHit = prevCycle || subCycle;
+          visiting.delete(operation.name);
+          if (hits || !subCycle) memo?.set(operation.name, hits);
+          if (hits) return true;
           break;
         }
         case 'if':
@@ -3210,6 +3341,85 @@ function regionReadsSample(
   return visit(region);
 }
 
+const EMPTY_STATE_SLOTS: ReadonlySet<number> = new Set();
+const STATE_FREE_HOST_EFFECTS: CallEffects = { slots: EMPTY_STATE_SLOTS, usesTime: true };
+
+function collectLocalWriteInfo(
+  region: RegionIR,
+  written: Set<number>,
+  nonBooleanWritten: Set<number>,
+  staticBools = new Set<number>(),
+): void {
+  const visitRegion = (sub: RegionIR): void => {
+    for (const op of sub.operations) visitOp(op);
+  };
+  const visitOp = (op: OperationIR): void => {
+    switch (op.kind) {
+      case 'constant':
+        if (op.constant.kind === 'bool') staticBools.add(op.result);
+        return;
+      case 'unary':
+        if (op.operator === 'not') staticBools.add(op.result);
+        return;
+      case 'binary':
+        if (comparisons.has(op.operator)) staticBools.add(op.result);
+        return;
+      case 'numeric':
+        if (predicates.has(op.builtin)) staticBools.add(op.result);
+        return;
+      case 'refEqual':
+      case 'isNone':
+        staticBools.add(op.result);
+        return;
+      case 'localWrite':
+        written.add(op.local);
+        if (!staticBools.has(op.value)) nonBooleanWritten.add(op.local);
+        return;
+      case 'if':
+        visitRegion(op.yes);
+        if (op.no !== undefined) visitRegion(op.no);
+        return;
+      case 'match':
+        for (const arm of op.arms) visitRegion(arm.body);
+        if (op.otherwise !== undefined) visitRegion(op.otherwise);
+        return;
+      case 'while':
+        visitRegion(op.test.body);
+        visitRegion(op.body);
+        return;
+      case 'loop':
+        visitRegion(op.body);
+        return;
+      case 'select': {
+        visitRegion(op.yes.body);
+        visitRegion(op.no.body);
+        const yesTail = op.yes.body.operations.at(-1);
+        const noTail = op.no.body.operations.at(-1);
+        if (
+          yesTail?.kind === 'yield' &&
+          noTail?.kind === 'yield' &&
+          staticBools.has(yesTail.value) &&
+          staticBools.has(noTail.value)
+        ) {
+          staticBools.add(op.result);
+        }
+        return;
+      }
+      case 'and':
+      case 'or':
+        visitRegion(op.right.body);
+        staticBools.add(op.result);
+        return;
+      case 'assert':
+        if (op.message !== undefined) visitRegion(op.message.body);
+        return;
+      default:
+        return;
+    }
+  };
+  visitRegion(region);
+}
+
 class Instruction {
   readonly readStates = new Set<string>();
   readonly writeStates = new Set<string>();
@@ -3237,7 +3447,16 @@ class Instruction {
     return this.operand({ kind: 'time', source: 'F.time' });
   }
   private hostRef(source: string): string {
+    this.dirtyStates.clear();
+    this.checkedBarrierStates.clear();
     return this.operand({ kind: 'host', source });
+  }
+  private stateFreeHostRef(source: string): string {
+    this.usesTime = true;
+    if (!this.fn && !this.stateCalls.has(source)) {
+      this.stateCalls.set(source, STATE_FREE_HOST_EFFECTS);
+    }
+    return this.operand({ kind: 'helper', source });
   }
   private resolveOperands(lines: string[]): void {
     let indexed: Map<number, FrameLine> | undefined;
@@ -3347,6 +3566,12 @@ class Instruction {
   private readonly references = new Set<number>();
   /** Results whose emitted operations guarantee booleans, not just declared bool types. */
   private readonly booleanResults = new Set<number>();
+  private readonly booleanLocals = new Set<number>();
+  private readonly writtenLocals = new Set<number>();
+  private readonly nonBooleanWrittenLocals = new Set<number>();
+  private readonly intentResults = new Set<number>();
+  private dirtyStates = new Set<number>();
+  private checkedBarrierStates = new Set<number>();
   /** Label of the block that wraps conditional exits; undefined for linear bodies. */
   private exitLabel: string | undefined;
   /** Slot holding the duration of whichever exit path ran. */
@@ -3369,13 +3594,18 @@ class Instruction {
       type.kind === 'number' || type.kind === 'bool';
     if (fn.params.some(({ type }) => !scalar(type)) || (fn.returns && !scalar(fn.returns)))
       throw unsupported;
+    const memo = bindingScanMemo(this.binding);
     this.deferPinPublish = regionReadsSample(
       fn.body,
       this.binding.functions,
       this.binding.constantPinSamples,
+      memo.readsSample,
     );
     try {
+      collectLocalWriteInfo(fn.body, this.writtenLocals, this.nonBooleanWrittenLocals);
       this.constants = constantsOf(fn.body);
+      this.dirtyStates = new Set();
+      this.checkedBarrierStates = new Set();
       this.region(fn.body, this.prefix);
       // Loops in instructions use special publication fences; decline them in helpers.
       if (this.isolated) throw unsupported;
@@ -3399,14 +3629,17 @@ class Instruction {
       );
     }
     this.nextPcValue = instruction.nextPc;
+    const memo = bindingScanMemo(this.binding);
     this.deferPinPublish = regionReadsSample(
       instruction.body,
       this.binding.functions,
       this.binding.constantPinSamples,
+      memo.readsSample,
     );
     this.singleWritePins = this.deferPinPublish
       ? new Set()
-      : computeSingleWritePins(instruction.body, this.binding.functions);
+      : computeSingleWritePins(instruction.body, this.binding.functions, memo.pinWrites);
+    collectLocalWriteInfo(instruction.body, this.writtenLocals, this.nonBooleanWrittenLocals);
     const shape = shapeOf(instruction.body);
     this.constants = shape.constants;
     this.operations = shape.operations;
@@ -3463,6 +3696,8 @@ class Instruction {
     }
     let output = this.prefix;
     let terminal = false;
+    this.dirtyStates = new Set([this.binding.pc.index]);
+    this.checkedBarrierStates = new Set();
     if (hasBranchRedirect(instruction.body)) {
       // A redirect inside a branch terminates the instruction from a nested position, while
       // the linear operations after that branch and the tail `elapse` still belong to every
@@ -3475,15 +3710,21 @@ class Instruction {
         if (operation.kind === 'elapse') {
           if (this.terminated) throw unsupported;
           this.terminate(this.delay(operation.duration));
+          this.dirtyStates.clear();
+          this.checkedBarrierStates.clear();
           output = this.suffix;
         } else if (operation.kind === 'redirect') {
           if (this.terminated) throw unsupported;
           const delay = this.delay(operation.delay);
-          output.push(
-            `${this.stateRef(this.binding.pc.index)} = H.checkPc(${this.value(operation.target)});`,
-            this.stateDirty(this.binding.pc.index),
-          );
+          const pcIdx = this.binding.pc.index;
+          output.push(`${this.stateRef(pcIdx)} = H.checkPc(${this.value(operation.target)});`);
+          if (!this.dirtyStates.has(pcIdx)) {
+            output.push(this.stateDirty(pcIdx));
+            this.dirtyStates.add(pcIdx);
+          }
           this.terminate(delay);
+          this.dirtyStates.clear();
+          this.checkedBarrierStates.clear();
           output = this.suffix;
           terminal = true;
         } else if (operation.kind === 'stop') {
@@ -4031,6 +4272,15 @@ class Instruction {
           return this.foldConstant(operation.result, constant.value);
         return false;
       }
+      case 'localRead': {
+        if (this.writtenLocals.has(operation.local)) return false;
+        const slot = this.locals.get(operation.local);
+        if (slot === undefined) return false;
+        if (this.booleanLocals.has(operation.local)) this.booleanResults.add(operation.result);
+        this.values.set(operation.result, slot);
+        this.foldedOperations++;
+        return true;
+      }
       case 'readSample': {
         if (operation.pin.kind !== 'pin') return false;
         const sample = this.binding.constantPinSamples?.get(operation.pin.name);
@@ -4288,31 +4538,46 @@ class Instruction {
   }
 
   /**
-   * A value region that is exactly one last yield over pure scalar operations folds into a
-   * single expression. Anything else returns undefined and keeps the labeled block.
+   * A value region that is exactly one last yield over pure scalar (or cached constant-resistor
+   * intent) operations folds into a single expression. Anything else returns undefined and keeps
+   * the labeled block.
    */
-  private expression(region: ValueRegionIR): string | undefined {
-    if (region.type.kind !== 'number' && region.type.kind !== 'bool') return undefined;
+  private expression(
+    region: ValueRegionIR,
+    outerValues?: ReadonlyMap<number, string>,
+    outerConstNumbers?: ReadonlyMap<number, number>,
+  ): string | undefined {
+    const kind = region.type.kind;
+    if (kind !== 'number' && kind !== 'bool' && kind !== 'intent') return undefined;
     const { operations } = region.body;
     const last = operations[operations.length - 1];
     if (last?.kind !== 'yield') return undefined;
-    const values = new Map<number, string>();
+    const values = new Map<number, string>(outerValues);
+    const constNumbers = new Map<number, number>(outerConstNumbers);
     for (let index = 0; index < operations.length - 1; index++) {
-      if (!this.fold(operations[index]!, values)) return undefined;
+      if (!this.fold(operations[index]!, values, constNumbers)) return undefined;
     }
-    return values.get(last.value) ?? this.expressionOf(last.value);
+    const resultExpr = values.get(last.value) ?? this.expressionOf(last.value);
+    if (resultExpr !== undefined && kind === 'intent') this.intentResults.add(last.value);
+    return resultExpr;
   }
 
-  /** Local expression for one pure scalar operation; operands fall back to emitted values. */
-  private fold(operation: OperationIR, values: Map<number, string>): boolean {
+  /** Local expression for one pure operation; operands fall back to emitted values. */
+  private fold(
+    operation: OperationIR,
+    values: Map<number, string>,
+    constNumbers: Map<number, number>,
+  ): boolean {
     if (!('result' in operation) || !('type' in operation)) return false;
-    if (operation.type.kind !== 'number' && operation.type.kind !== 'bool') return false;
+    const kind = operation.type.kind;
+    if (kind !== 'number' && kind !== 'bool' && kind !== 'intent') return false;
     const operand = (id: number): string | undefined => values.get(id) ?? this.expressionOf(id);
     switch (operation.kind) {
       case 'constant': {
         if (operation.constant.kind !== 'number' && operation.constant.kind !== 'bool')
           return false;
         if (operation.constant.kind === 'bool') this.booleanResults.add(operation.result);
+        else constNumbers.set(operation.result, operation.constant.value);
         values.set(operation.result, this.literal(operation.constant.value));
         return true;
       }
@@ -4332,6 +4597,7 @@ class Instruction {
       case 'localRead': {
         const slot = this.locals.get(operation.local);
         if (!slot) return false;
+        if (this.booleanLocals.has(operation.local)) this.booleanResults.add(operation.result);
         values.set(operation.result, slot);
         return true;
       }
@@ -4369,6 +4635,88 @@ class Instruction {
         const value = operand(operation.value);
         if (value === undefined) return false;
         values.set(operation.result, `H.nonNull(${value})`);
+        return true;
+      }
+      case 'resistor': {
+        if (
+          this.binding.host !== true ||
+          operation.to.kind !== 'pin' ||
+          this.resistorSlot === undefined
+        )
+          return false;
+        const pinIndex = this.binding.pins?.get(operation.to.name);
+        if (!validIndex(pinIndex)) return false;
+        const resistanceValue =
+          constNumbers.get(operation.resistance) ?? this.folded.get(operation.resistance)?.value;
+        if (
+          typeof resistanceValue !== 'number' ||
+          !Number.isFinite(resistanceValue) ||
+          resistanceValue < 0.001 ||
+          resistanceValue > 1_000_000_000
+        )
+          return false;
+        const rSlot = this.resistorSlot(operation.to.name, resistanceValue);
+        this.intentResults.add(operation.result);
+        values.set(
+          operation.result,
+          `(R[${rSlot}] ?? (R[${rSlot}] = ${this.stateFreeHostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${this.literal(resistanceValue)})))`,
+        );
+        return true;
+      }
+      case 'combineIntents': {
+        if (operation.values.length === 0) {
+          this.intentResults.add(operation.result);
+          values.set(operation.result, this.capture(combineIntents([])));
+          return true;
+        }
+        if (operation.values.length === 1 && this.intentResults.has(operation.values[0]!)) {
+          const single = operand(operation.values[0]!);
+          if (single === undefined) return false;
+          this.intentResults.add(operation.result);
+          values.set(operation.result, single);
+          return true;
+        }
+        return false;
+      }
+      case 'select': {
+        const foldedCond = this.folded.get(operation.condition);
+        if (foldedCond !== undefined && typeof foldedCond.value === 'boolean') {
+          const taken = foldedCond.value ? operation.yes : operation.no;
+          const dead = foldedCond.value ? operation.no : operation.yes;
+          if (this.canPruneDeadRegion(dead.body, true)) {
+            const takenExpr = this.expression(taken, values, constNumbers);
+            if (takenExpr === undefined) return false;
+            values.set(operation.result, takenExpr);
+            if (kind === 'intent') this.intentResults.add(operation.result);
+            else if (kind === 'bool') {
+              const takenLast = taken.body.operations.at(-1);
+              if (takenLast?.kind === 'yield' && this.isGuaranteedBoolean(takenLast.value))
+                this.booleanResults.add(operation.result);
+            }
+            return true;
+          }
+        }
+        const condText = operand(operation.condition);
+        if (condText === undefined) return false;
+        const condExpr = this.isGuaranteedBoolean(operation.condition) ? condText : guard(condText);
+        const yesExpr = this.expression(operation.yes, values, constNumbers);
+        if (yesExpr === undefined) return false;
+        const noExpr = this.expression(operation.no, values, constNumbers);
+        if (noExpr === undefined) return false;
+        values.set(operation.result, `(${condExpr} ? ${yesExpr} : ${noExpr})`);
+        if (kind === 'intent') this.intentResults.add(operation.result);
+        else if (kind === 'bool') {
+          const yesLast = operation.yes.body.operations.at(-1);
+          const noLast = operation.no.body.operations.at(-1);
+          if (
+            yesLast?.kind === 'yield' &&
+            noLast?.kind === 'yield' &&
+            this.isGuaranteedBoolean(yesLast.value) &&
+            this.isGuaranteedBoolean(noLast.value)
+          ) {
+            this.booleanResults.add(operation.result);
+          }
+        }
         return true;
       }
       default:
@@ -4430,12 +4778,13 @@ class Instruction {
         if (output !== undefined || this.exitLabel === undefined || this.exitDuration === undefined)
           throw unsupported;
         const delay = this.delay(operation.delay);
-        lines.push(
-          `${this.stateRef(this.binding.pc.index)} = H.checkPc(${this.value(operation.target)});`,
-          this.stateDirty(this.binding.pc.index),
-          `${this.exitDuration} = ${delay.value};`,
-          `break ${this.exitLabel};`,
-        );
+        const pcIdx = this.binding.pc.index;
+        lines.push(`${this.stateRef(pcIdx)} = H.checkPc(${this.value(operation.target)});`);
+        if (!this.dirtyStates.has(pcIdx)) {
+          lines.push(this.stateDirty(pcIdx));
+          this.dirtyStates.add(pcIdx);
+        }
+        lines.push(`${this.exitDuration} = ${delay.value};`, `break ${this.exitLabel};`);
         exited = true;
       } else {
         this.operation(operation, lines, output);
@@ -4514,6 +4863,15 @@ class Instruction {
           kind: compiled.body.callsHost ? 'host' : 'helper',
           source: compiled.target,
         });
+        if (compiled.body.callsHost) {
+          this.dirtyStates.clear();
+          this.checkedBarrierStates.clear();
+        } else {
+          for (const name of compiled.body.readStates)
+            this.dirtyStates.delete(this.binding.states.get(name)!);
+          for (const name of compiled.body.writeStates)
+            this.dirtyStates.delete(this.binding.states.get(name)!);
+        }
         const call = `${target}(F${args.map((arg) => `, ${arg}`).join('')})`;
         if (operation.kind === 'callValue') assign(call);
         else lines.push(`${call};`);
@@ -4555,12 +4913,17 @@ class Instruction {
         const word = index >>> 5;
         const mask = (1 << (index & 31)) >>> 0;
         const stop = this.tracksEntryBlockedState(operation.name);
-        lines.push(
-          `${this.stateRef(index)} = ${this.value(operation.value)};`,
-          this.stateDirty(index),
-          stop ? 'F.publishPending = true;' : `if (BS[${word}] & ${mask}) F.publishPending = true;`,
-          ...(stop ? ['F.stopAfterInstruction = true;'] : []),
-        );
+        lines.push(`${this.stateRef(index)} = ${this.value(operation.value)};`);
+        if (!this.dirtyStates.has(index)) {
+          lines.push(this.stateDirty(index));
+          this.dirtyStates.add(index);
+        }
+        if (stop) {
+          lines.push('F.publishPending = true;', 'F.stopAfterInstruction = true;');
+        } else if (!this.checkedBarrierStates.has(index)) {
+          lines.push(`if (BS[${word}] & ${mask}) F.publishPending = true;`);
+          this.checkedBarrierStates.add(index);
+        }
         break;
       }
       case 'unary': {
@@ -4631,10 +4994,10 @@ class Instruction {
           }
           lines.push(
             this.deferPinPublish
-              ? `${this.hostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)}, true);`
+              ? `${this.stateFreeHostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)}, true);`
               : this.singleWritePins.has(operation.pin.name) && this.fn === undefined
-                ? `${this.hostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)}, undefined, true);`
-                : `${this.hostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)});`,
+                ? `${this.stateFreeHostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)}, undefined, true);`
+                : `${this.stateFreeHostRef('F.writePinIntent')}(${pinIndex}, ${this.value(operation.value)});`,
           );
           break;
         }
@@ -4647,6 +5010,7 @@ class Instruction {
         if (operation.to.kind !== 'pin') throw unsupported;
         const pinIndex = this.binding.pins?.get(operation.to.name);
         const folded = this.folded.get(operation.resistance);
+        this.intentResults.add(operation.result);
         if (
           validIndex(pinIndex) &&
           this.resistorSlot !== undefined &&
@@ -4658,17 +5022,24 @@ class Instruction {
         ) {
           const rSlot = this.resistorSlot(operation.to.name, folded.value);
           assign(
-            `(R[${rSlot}] ?? (R[${rSlot}] = ${this.hostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${folded.text})))`,
+            `(R[${rSlot}] ?? (R[${rSlot}] = ${this.stateFreeHostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${folded.text})))`,
           );
           break;
         }
         assign(
-          `${this.hostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${this.value(operation.resistance)})`,
+          `${this.stateFreeHostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${this.value(operation.resistance)})`,
         );
         break;
       }
       case 'combineIntents':
-        assign(`H.combineIntents([${operation.values.map((id) => this.value(id)).join(',')}])`);
+        this.intentResults.add(operation.result);
+        if (operation.values.length === 0) {
+          assign(this.capture(combineIntents([])));
+        } else if (operation.values.length === 1 && this.intentResults.has(operation.values[0]!)) {
+          assign(this.value(operation.values[0]!));
+        } else {
+          assign(`H.combineIntents([${operation.values.map((id) => this.value(id)).join(',')}])`);
+        }
         break;
       case 'field':
         if (this.binding.pins !== undefined && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(operation.field)) {
@@ -4723,18 +5094,29 @@ class Instruction {
         if (operation.type.kind !== 'number' && operation.type.kind !== 'bool') throw unsupported;
         const slot = this.slot();
         this.locals.set(operation.local, slot);
+        if (
+          operation.type.kind === 'bool' &&
+          this.isGuaranteedBoolean(operation.initial) &&
+          !this.nonBooleanWrittenLocals.has(operation.local)
+        ) {
+          this.booleanLocals.add(operation.local);
+        }
         lines.push(`${slot} = ${this.value(operation.initial)};`);
         break;
       }
       case 'localRead': {
         const slot = this.locals.get(operation.local);
         if (!slot) throw unsupported;
+        if (this.booleanLocals.has(operation.local)) this.booleanResults.add(operation.result);
         assign(slot);
         break;
       }
       case 'localWrite': {
         const slot = this.locals.get(operation.local);
         if (!slot) throw unsupported;
+        if (!this.isGuaranteedBoolean(operation.value)) {
+          this.booleanLocals.delete(operation.local);
+        }
         lines.push(`${slot} = ${this.value(operation.value)};`);
         break;
       }
@@ -4831,7 +5213,13 @@ class Instruction {
           `${operation.kind === 'or' ? 'if (!' : 'if ('}${result}) {`,
           `${label}: {`,
         );
+        const baseDirty = new Set(this.dirtyStates);
+        const baseChecked = new Set(this.checkedBarrierStates);
+        this.dirtyStates = new Set(baseDirty);
+        this.checkedBarrierStates = new Set(baseChecked);
         this.region(operation.right.body, lines, { slot: result!, label });
+        this.dirtyStates = intersectSets(baseDirty, this.dirtyStates);
+        this.checkedBarrierStates = intersectSets(baseChecked, this.checkedBarrierStates);
         lines.push('}', `${result} = ${guard(result!)};`, '}');
         break;
       }
@@ -4840,15 +5228,46 @@ class Instruction {
         if (!operation.arms.length && !operation.otherwise) throw unsupported;
         // Without an else arm a value-position match could leave its output unassigned.
         if (!operation.otherwise && output) throw unsupported;
+        const baseDirty = new Set(this.dirtyStates);
+        const baseChecked = new Set(this.checkedBarrierStates);
+        let mergedDirty: Set<number> | undefined;
+        let mergedChecked: Set<number> | undefined;
         operation.arms.forEach((arm, index) => {
           const pattern = this.pattern(arm.pattern);
           lines.push(`${index ? '} else if' : 'if'} (H.equalValues(${value}, ${pattern})) {`);
+          this.dirtyStates = new Set(baseDirty);
+          this.checkedBarrierStates = new Set(baseChecked);
           this.region(arm.body, lines, output);
+          mergedDirty =
+            mergedDirty === undefined
+              ? this.dirtyStates
+              : intersectSets(mergedDirty, this.dirtyStates);
+          mergedChecked =
+            mergedChecked === undefined
+              ? this.checkedBarrierStates
+              : intersectSets(mergedChecked, this.checkedBarrierStates);
         });
         if (operation.otherwise) {
           lines.push(operation.arms.length ? '} else {' : '{');
+          this.dirtyStates = new Set(baseDirty);
+          this.checkedBarrierStates = new Set(baseChecked);
           this.region(operation.otherwise, lines, output);
+          mergedDirty =
+            mergedDirty === undefined
+              ? this.dirtyStates
+              : intersectSets(mergedDirty, this.dirtyStates);
+          mergedChecked =
+            mergedChecked === undefined
+              ? this.checkedBarrierStates
+              : intersectSets(mergedChecked, this.checkedBarrierStates);
+        } else {
+          mergedDirty =
+            mergedDirty === undefined ? baseDirty : intersectSets(mergedDirty, baseDirty);
+          mergedChecked =
+            mergedChecked === undefined ? baseChecked : intersectSets(mergedChecked, baseChecked);
         }
+        this.dirtyStates = mergedDirty;
+        this.checkedBarrierStates = mergedChecked;
         lines.push('}');
         break;
       }
@@ -4864,7 +5283,13 @@ class Instruction {
         }
         lines.push(`if (${this.condition(operation.condition)}) {`);
         const yesStart = lines.length;
+        const baseDirty = new Set(this.dirtyStates);
+        const baseChecked = new Set(this.checkedBarrierStates);
+        this.dirtyStates = new Set(baseDirty);
+        this.checkedBarrierStates = new Set(baseChecked);
         this.region(operation.yes, lines, output);
+        const yesDirty = this.dirtyStates;
+        const yesChecked = this.checkedBarrierStates;
         if (operation.no) {
           const yesLength = lines.length - yesStart;
           lines.push('} else {');
@@ -4872,30 +5297,45 @@ class Instruction {
           const trackElse = !output && lines === this.prefix;
           const branchesBefore = this.outlineBranches?.length ?? 0;
           if (trackElse) this.elseDepth++;
+          this.dirtyStates = new Set(baseDirty);
+          this.checkedBarrierStates = new Set(baseChecked);
           try {
             this.region(operation.no, lines, output);
           } finally {
             if (trackElse) this.elseDepth--;
           }
+          let noDirty = this.dirtyStates;
+          const noChecked = this.checkedBarrierStates;
           const noLength = lines.length - noStart;
           // Statement-position arms cannot yield to an enclosing label, and the
           // region emitter declines suspension and instruction-level exits.
           // Compaction rewrites each line in place, so these boundaries stay valid.
+          let outlinedNo = false;
           if (trackElse && yesLength > 0) {
             if (
               this.elseDepth >= 1 &&
               noLength >= OUTLINE_CHAIN_MIN_LINES &&
               noLength >= yesLength * OUTLINE_CHAIN_MIN_RATIO
-            )
+            ) {
               (this.outlineBranches ??= []).push({ start: noStart, end: lines.length });
-            else if (
+              outlinedNo = true;
+            } else if (
               this.elseDepth === 0 &&
               (this.outlineBranches?.length ?? 0) === branchesBefore &&
               noLength >= OUTLINE_MIN_LINES &&
               noLength >= yesLength * OUTLINE_MIN_RATIO
-            )
+            ) {
               (this.outlineBranches ??= []).push({ start: noStart, end: lines.length });
+              outlinedNo = true;
+            }
           }
+          // Outlined `else` branches run via `state.call`, which flushes and clears `localDirty`.
+          if (outlinedNo) noDirty = new Set();
+          this.dirtyStates = intersectSets(yesDirty, noDirty);
+          this.checkedBarrierStates = intersectSets(yesChecked, noChecked);
+        } else {
+          this.dirtyStates = intersectSets(yesDirty, baseDirty);
+          this.checkedBarrierStates = intersectSets(yesChecked, baseChecked);
         }
         lines.push('}');
         break;
@@ -4907,10 +5347,14 @@ class Instruction {
         const head = lines.length;
         const condition = this.slot();
         const label = `loopTest${this.labels++}`;
+        this.dirtyStates.clear();
+        this.checkedBarrierStates.clear();
         lines.push('while (true) {', `${label}: {`);
         this.region(operation.test.body, lines, { slot: condition, label });
         lines.push('}', `if (!${guard(condition)}) break;`);
         this.region(operation.body, lines);
+        this.dirtyStates.clear();
+        this.checkedBarrierStates.clear();
         (this.backedges ??= []).push({ lines, head, tail: lines.length });
         lines.push('}');
         break;
@@ -4924,6 +5368,25 @@ class Instruction {
             const takenExpr = this.expression(taken);
             if (takenExpr !== undefined) {
               lines.push(`${result} = ${takenExpr};`);
+              if (operation.type.kind === 'intent') this.intentResults.add(operation.result);
+              else {
+                const takenLast = taken.body.operations.at(-1);
+                if (
+                  operation.type.kind === 'bool' &&
+                  takenLast?.kind === 'yield' &&
+                  this.isGuaranteedBoolean(takenLast.value)
+                ) {
+                  this.booleanResults.add(operation.result);
+                }
+              }
+              break;
+            }
+            const label = `select${this.labels++}`;
+            lines.push(`${label}: {`);
+            this.region(taken.body, lines, { slot: result!, label });
+            lines.push('}');
+            if (operation.type.kind === 'intent') this.intentResults.add(operation.result);
+            else {
               const takenLast = taken.body.operations.at(-1);
               if (
                 operation.type.kind === 'bool' &&
@@ -4932,19 +5395,6 @@ class Instruction {
               ) {
                 this.booleanResults.add(operation.result);
               }
-              break;
-            }
-            const label = `select${this.labels++}`;
-            lines.push(`${label}: {`);
-            this.region(taken.body, lines, { slot: result!, label });
-            lines.push('}');
-            const takenLast = taken.body.operations.at(-1);
-            if (
-              operation.type.kind === 'bool' &&
-              takenLast?.kind === 'yield' &&
-              this.isGuaranteedBoolean(takenLast.value)
-            ) {
-              this.booleanResults.add(operation.result);
             }
             break;
           }
@@ -4952,7 +5402,11 @@ class Instruction {
         const condition = this.condition(operation.condition);
         const yes = this.expression(operation.yes);
         const no = yes === undefined ? undefined : this.expression(operation.no);
-        const markBoolean = (): void => {
+        const markType = (): void => {
+          if (operation.type.kind === 'intent') {
+            this.intentResults.add(operation.result);
+            return;
+          }
           if (operation.type.kind !== 'bool') return;
           const yesLast = operation.yes.body.operations.at(-1);
           const noLast = operation.no.body.operations.at(-1);
@@ -4967,16 +5421,26 @@ class Instruction {
         };
         if (yes !== undefined && no !== undefined) {
           lines.push(`${result} = ${condition} ? ${yes} : ${no};`);
-          markBoolean();
+          markType();
           break;
         }
+        const baseDirty = new Set(this.dirtyStates);
+        const baseChecked = new Set(this.checkedBarrierStates);
         const label = `select${this.labels++}`;
         lines.push(`${label}: {`, `if (${condition}) {`);
+        this.dirtyStates = new Set(baseDirty);
+        this.checkedBarrierStates = new Set(baseChecked);
         this.region(operation.yes.body, lines, { slot: result!, label });
+        const yesDirty = this.dirtyStates;
+        const yesChecked = this.checkedBarrierStates;
         lines.push('} else {');
+        this.dirtyStates = new Set(baseDirty);
+        this.checkedBarrierStates = new Set(baseChecked);
         this.region(operation.no.body, lines, { slot: result!, label });
+        this.dirtyStates = intersectSets(yesDirty, this.dirtyStates);
+        this.checkedBarrierStates = intersectSets(yesChecked, this.checkedBarrierStates);
         lines.push('}', '}');
-        markBoolean();
+        markType();
         break;
       }
       default:

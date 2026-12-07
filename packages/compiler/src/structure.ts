@@ -42,24 +42,32 @@ class StructuralDigest {
 
   /** Fixed-width length prefix, so adjacent markers and string content stay unambiguous. */
   private length(value: number): void {
-    this.code((value >>> 24) & 0xff);
-    this.code((value >>> 16) & 0xff);
-    this.code((value >>> 8) & 0xff);
-    this.code(value & 0xff);
+    this.code(value);
   }
 
   private text(value: string): void {
     this.code(0x01);
-    this.length(value.length);
-    for (let index = 0; index < value.length; index++) this.code(value.charCodeAt(index));
+    const len = value.length;
+    this.code(len);
+    let i = 0;
+    for (; i + 1 < len; i += 2) {
+      this.code((value.charCodeAt(i) << 16) | value.charCodeAt(i + 1));
+    }
+    if (i < len) this.code(value.charCodeAt(i));
   }
 
   private number(value: number): void {
     if (Object.is(value, -0)) return this.code(0x02);
+    if ((value | 0) === value) {
+      this.code(0x05);
+      this.code(value);
+      return;
+    }
     if (Number.isNaN(value)) return this.code(0x03);
     this.code(0x04);
     bits.setFloat64(0, value);
-    for (let index = 0; index < 8; index++) this.code(bits.getUint8(index));
+    this.code(bits.getInt32(0, true));
+    this.code(bits.getInt32(4, true));
   }
 
   visit(value: unknown, ancestors: Set<object>): boolean {

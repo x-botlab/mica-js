@@ -177,7 +177,7 @@ export class Emitter {
    */
   protected bindingFor?: (kind: 'pin' | 'state' | 'memory', name: string) => string | undefined;
   protected directBindingFor?: (
-    kind: 'pin' | 'state' | 'memory',
+    kind: 'pin' | 'state' | 'memory' | 'const' | 'property',
     name: string,
   ) => number | undefined;
   protected hoistConstResistors = false;
@@ -284,6 +284,22 @@ export class Emitter {
   }
   protected valueRegionIsBoolean(region: ValueRegionIR): boolean {
     return regionYieldsKnownBoolean(region.body, this.knownBooleans);
+  }
+  private simpleValueRegion(region: ValueRegionIR): string | undefined {
+    if (this.captureMetadata) return undefined;
+    const ops = region.body.operations;
+    if (ops.length === 1 && ops[0]!.kind === 'yield') return value(ops[0]!.value);
+    if (
+      ops.length === 2 &&
+      ops[0]!.kind === 'constant' &&
+      ops[1]!.kind === 'yield' &&
+      ops[1]!.value === ops[0]!.result &&
+      ops[0]!.constant.kind !== 'bytes'
+    ) {
+      const cv = this.constant(ops[0]!.constant);
+      return inlineLiteral(cv) ?? this.capture(cv);
+    }
+    return undefined;
   }
   /** Bound handle for a fixed resource name; parameter refs never bind. */
   private boundRef(kind: 'pin' | 'memory', ref: PinRefIR | MemoryRefIR): string | undefined {
@@ -453,29 +469,43 @@ export class Emitter {
         break;
       }
       case 'read': {
-        const directIndex =
-          operation.resource === 'state'
-            ? this.directBindingFor?.('state', operation.name)
-            : undefined;
-        if (directIndex !== undefined) {
+        if (operation.resource === 'state') {
+          const directIndex = this.directBindingFor?.('state', operation.name);
+          if (directIndex !== undefined) {
+            assign(
+              `(DS !== undefined && DSI[${directIndex}] >= 0 ? DS[DSI[${directIndex}]] : R[${directIndex}].read())`,
+            );
+            break;
+          }
+          const bound = this.boundName(operation.name);
           assign(
-            `(DS !== undefined && DSI[${directIndex}] >= 0 ? DS[DSI[${directIndex}]] : R[${directIndex}].read())`,
+            bound
+              ? `${bound}.read()`
+              : `host.read(${this.capture(operation.resource)}, ${this.capture(operation.name)})`,
           );
           break;
         }
-        const bound = operation.resource === 'state' ? this.boundName(operation.name) : undefined;
-        assign(
-          bound
-            ? `${bound}.read()`
-            : `host.read(${this.capture(operation.resource)}, ${this.capture(operation.name)})`,
-        );
+        if (operation.resource === 'const' || operation.resource === 'property') {
+          const directIndex = this.directBindingFor?.(operation.resource, operation.name);
+          if (directIndex !== undefined) {
+            assign(
+              `(DC !== undefined && DCM[${directIndex}] !== 0 ? DC[${directIndex}] : host.read(${this.capture(operation.resource)}, ${this.capture(operation.name)}))`,
+            );
+            break;
+          }
+        }
+        assign(`host.read(${this.capture(operation.resource)}, ${this.capture(operation.name)})`);
         break;
       }
       case 'parameter':
         assign(`args[${operation.index}]`);
         break;
       case 'reactionValue':
-        assign(`H.reactionValue(reaction, ${quote(operation.binding)})`);
+        assign(
+          !this.captureMetadata
+            ? `(reaction !== undefined ? reaction.${operation.binding} : H.reactionValue(reaction, ${quote(operation.binding)}))`
+            : `H.reactionValue(reaction, ${quote(operation.binding)})`,
+        );
         break;
       case 'reactionCapture':
         assign(`H.reactionCapture(reaction, ${operation.index})`);
@@ -560,7 +590,7 @@ export class Emitter {
         const val = value(operation.value);
         if (directIndex !== undefined && bound) {
           this.line(
-            `if (DS !== undefined && DSI[${directIndex}] >= 0 && DST !== undefined && (typeof ${val} !== "object" || ${val} === null) && DST[${directIndex}].subscribers.size === 0 && (DST[${directIndex}].waiters === undefined || DST[${directIndex}].waiters.size === 0)) { const si = DSI[${directIndex}]; DS[si] = ${val}; D.markStateDirty(si >>> 5, 1 << (si & 31)); DST[${directIndex}].version++; D.bumpVersionEpoch(); } else ${bound}.write(${val});`,
+            `if (DS !== undefined && DSI[${directIndex}] >= 0 && DST !== undefined && (typeof ${val} !== "object" || ${val} === null) && DST[${directIndex}].subscribers.size === 0 && (DST[${directIndex}].waiters === undefined || DST[${directIndex}].waiters.size === 0)) { const si = DSI[${directIndex}]; DS[si] = ${val}; if (SD !== undefined && SDP !== undefined) { const w = si >>> 5; if (SD[w] === 0) SDP[0]++; SD[w] |= 1 << (si & 31); } else D.markStateDirty(si >>> 5, 1 << (si & 31)); DST[${directIndex}].version++; if (VE !== undefined) VE[0]++; else D.bumpVersionEpoch(); } else ${bound}.write(${val});`,
           );
           break;
         }
@@ -634,7 +664,7 @@ export class Emitter {
                     ? `MV[${directIndex}].setUint32(${off}, ${val}, true);`
                     : `MV[${directIndex}].setUint32(${off}, ${val}, false);`;
           this.line(
-            `if (MB !== undefined && MB[${directIndex}] !== undefined && MC[${directIndex}] === 0 && (${off} | 0) === ${off} && ${off} >= 0 && ${off} <= ML[${directIndex}] - ${size} && (${val} | 0) === ${val} && MS[${directIndex}].subscribers.size === 0 && (MS[${directIndex}].waiters === undefined || MS[${directIndex}].waiters.size === 0)) { ${writeStmt} MS[${directIndex}].version++; D.bumpVersionEpoch(); } else ${bound}.${operation.kind}(${off}, ${val});`,
+            `if (MB !== undefined && MB[${directIndex}] !== undefined && MC[${directIndex}] === 0 && (${off} | 0) === ${off} && ${off} >= 0 && ${off} <= ML[${directIndex}] - ${size} && (${val} | 0) === ${val} && MS[${directIndex}].subscribers.size === 0 && (MS[${directIndex}].waiters === undefined || MS[${directIndex}].waiters.size === 0)) { ${writeStmt} MS[${directIndex}].version++; if (VE !== undefined) VE[0]++; else D.bumpVersionEpoch(); } else ${bound}.${operation.kind}(${off}, ${val});`,
           );
           break;
         }
@@ -814,6 +844,14 @@ export class Emitter {
       }
       case 'select': {
         const slot = value(operation.result);
+        const yesExpr = this.simpleValueRegion(operation.yes);
+        const noExpr = yesExpr === undefined ? undefined : this.simpleValueRegion(operation.no);
+        if (yesExpr !== undefined && noExpr !== undefined) {
+          this.line(
+            `const ${slot} = (${this.boolTest(operation.condition)} ? ${yesExpr} : ${noExpr});`,
+          );
+          break;
+        }
         this.line(`let ${slot};`);
         this.block(`if (${this.boolTest(operation.condition)})`, () =>
           this.valueRegion(operation.yes, slot, [...path, 'yes']),

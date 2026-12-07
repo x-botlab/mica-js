@@ -6538,3 +6538,556 @@ test('direct jit marks singleWrite=true on writePinIntent only when pin is writt
   assert.deepEqual(singles, [true, true, undefined, undefined]);
   session.dispose();
 });
+
+test('writePinIntent inside a looping resident shard keeps ResidentState live without commitState reloads', () => {
+  const hostBinding = {
+    ...binding,
+    host: true,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const makePinWrite = (b, pc, nextPc) => {
+    const res = b.value(
+      {
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vdd' },
+        resistance: b.value(
+          { kind: 'constant', constant: { kind: 'number', value: 25 } },
+          'number',
+        ),
+      },
+      'intent',
+    );
+    const intent = b.value({ kind: 'combineIntents', values: [res] }, 'intent');
+    b.operations.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: intent });
+    b.write('x', b.binary('add', b.read('x'), b.constant(1)));
+    b.delay(1);
+    return b.instruction(pc, nextPc);
+  };
+
+  // Loop backedge b0 -> b1 -> b0 with repeated state `x` accesses so ResidentState activates.
+  const b0 = builder();
+  const b1 = builder();
+  const i0 = makePinWrite(b0, 0, 2);
+  b1.write('x', b1.binary('add', b1.read('x'), b1.constant(2)));
+  b1.delay(1);
+  const i1 = b1.instruction(2, 0);
+
+  const session = compileDirectJit.createSession(hostBinding);
+  const sources = captureFactories(() => session.add([i0, i1]));
+  const shardSrc = sources.find((src) => src.includes('function stepShard'));
+  assert.ok(shardSrc);
+  assert.equal(shardSrc.includes('commitState'), true);
+  assert.equal(/F\.time = shardTime;\s*F\.writePinIntent\(/.test(shardSrc), true);
+  assert.equal(
+    /F\.time = shardTime;\s*v\d+ = \(R\[0\] \?\? \(R\[0\] = F\.host\.resistor\(/.test(shardSrc),
+    true,
+  );
+  assert.equal(/commitState\([^)]*\)[\s\S]{0,120}F\.writePinIntent\(/.test(shardSrc), false);
+  assert.equal(/commitState\([^)]*\)[\s\S]{0,120}F\.host\.resistor\(/.test(shardSrc), false);
+
+  const f = frame(session, [0, 0, 0, true, 0, 0]);
+  f.pins = [
+    { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+    { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+  ];
+  f.resistors = [];
+  const times = [];
+  f.writePinIntent = () => {
+    times.push(f.time);
+    if (times.length === 3) throw new Error('pin fault');
+  };
+  f.host = hostRecorder(() => f.time);
+  assert.equal(session.run(f, 4), 'deadline');
+  assert.equal(f.states[1], 6);
+  assert.deepEqual(times, [0, 2]);
+  assert.throws(() => session.run(f, 6), /pin fault/);
+  // ResidentState finally block still commits dirty state before exception escapes.
+  assert.equal(f.states[0], 2);
+  session.dispose();
+});
+
+test('immutable bool locals skip checkBoolean and empty/single resistor combineIntents fold without helper calls', () => {
+  const hostBinding = {
+    ...binding,
+    host: true,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const b = builder();
+  const isFlag = b.binary('equal', b.read('flag', 'bool'), b.constant(true), 'bool');
+  b.operations.push({ kind: 'local', local: 0, type: { kind: 'bool' }, initial: isFlag });
+  b.operations.push({ kind: 'local', local: 1, type: { kind: 'bool' }, initial: isFlag });
+  b.operations.push({ kind: 'localWrite', local: 1, value: b.read('flag', 'bool') });
+  const r0 = b.value({ kind: 'localRead', local: 0 }, 'bool');
+  const r1 = b.value({ kind: 'localRead', local: 1 }, 'bool');
+  const emptyIntent = b.value({ kind: 'combineIntents', values: [] }, 'intent');
+  const res = b.value(
+    {
+      kind: 'resistor',
+      to: { kind: 'pin', name: 'vdd' },
+      resistance: b.constant(100),
+    },
+    'intent',
+  );
+  const singleIntent = b.value({ kind: 'combineIntents', values: [res] }, 'intent');
+  b.operations.push({
+    kind: 'if',
+    condition: r0,
+    yes: {
+      operations: [{ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: singleIntent }],
+    },
+    no: {
+      operations: [{ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: emptyIntent }],
+    },
+  });
+  b.operations.push({
+    kind: 'if',
+    condition: r1,
+    yes: {
+      operations: [{ kind: 'write', name: 'x', value: b.constant(7) }],
+    },
+  });
+  b.delay(1);
+
+  const instr = b.instruction(0, 0);
+  const session = compileDirectJit.createSession(hostBinding);
+  const sources = captureFactories(() => session.add([instr]));
+  const src = sources.find((s) => s.includes('function stepShard'));
+  assert.ok(src);
+  assert.equal(
+    (src.match(/H\.checkBoolean/g) ?? []).length,
+    1,
+    'only mutable local r1 checks boolean',
+  );
+  assert.equal(
+    src.includes('H.combineIntents'),
+    false,
+    'empty and single-resistor combines fold away',
+  );
+
+  for (const flag of [true, false]) {
+    const f = frame(session, [0, 0, 0, flag, 0, 0]);
+    f.pins = [
+      { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+      { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+    ];
+    f.resistors = [];
+    const writes = [];
+    f.writePinIntent = (_idx, val) => writes.push(val);
+    f.host = hostRecorder(() => f.time);
+    assert.equal(session.run(f, 1), 'deadline');
+    assert.equal(f.states[1], flag ? 7 : 0);
+    assert.deepEqual(writes, flag ? [['pullUp']] : [[]]);
+  }
+  session.dispose();
+});
+
+test('nested intent select over resistors/combineIntents folds into ternary with and without ResidentState', () => {
+  const hostBinding = {
+    ...binding,
+    host: true,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const makeIntentSelectBlock = (pc, nextPc) => {
+    const b = builder();
+    const c1 = b.read('flag', 'bool');
+    const c2 = b.binary('greaterThan', b.read('x'), b.constant(0), 'bool');
+    const innerYes = b.value(
+      {
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vdd' },
+        resistance: b.value(
+          { kind: 'constant', constant: { kind: 'number', value: 40000 } },
+          'number',
+        ),
+      },
+      'intent',
+    );
+    const innerNo = b.value({ kind: 'combineIntents', values: [] }, 'intent');
+    const innerSelect = b.value(
+      {
+        kind: 'select',
+        condition: c2,
+        yes: {
+          type: { kind: 'intent' },
+          body: { operations: [{ kind: 'yield', value: innerYes }] },
+        },
+        no: { type: { kind: 'intent' }, body: { operations: [{ kind: 'yield', value: innerNo }] } },
+      },
+      'intent',
+    );
+    const outerNo = b.value(
+      {
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vdd' },
+        resistance: b.value(
+          { kind: 'constant', constant: { kind: 'number', value: 25 } },
+          'number',
+        ),
+      },
+      'intent',
+    );
+    const outerSelect = b.value(
+      {
+        kind: 'select',
+        condition: c1,
+        yes: {
+          type: { kind: 'intent' },
+          body: { operations: [{ kind: 'yield', value: innerSelect }] },
+        },
+        no: { type: { kind: 'intent' }, body: { operations: [{ kind: 'yield', value: outerNo }] } },
+      },
+      'intent',
+    );
+    b.operations.push({
+      kind: 'writeIntent',
+      pin: { kind: 'pin', name: 'p1' },
+      value: outerSelect,
+    });
+    b.write('x', b.binary('add', b.read('x'), b.constant(1)));
+    b.delay(1);
+    return b.instruction(pc, nextPc);
+  };
+
+  // Without ResidentState (single instruction).
+  const singleSession = compileDirectJit.createSession(hostBinding);
+  const singleSources = captureFactories(() => singleSession.add([makeIntentSelectBlock(0, 0)]));
+  const singleSrc = singleSources.find((s) => s.includes('function stepShard'));
+  assert.ok(singleSrc);
+  assert.equal(/select\d+:/.test(singleSrc), false, 'nested intent select should fold to ternary');
+  assert.equal(singleSrc.includes('commitState'), false);
+
+  // With ResidentState (2-block loop).
+  const loopSession = compileDirectJit.createSession(hostBinding);
+  const loopSources = captureFactories(() =>
+    loopSession.add([makeIntentSelectBlock(0, 2), makeIntentSelectBlock(2, 0)]),
+  );
+  const loopSrc = loopSources.find((s) => s.includes('function stepShard'));
+  assert.ok(loopSrc);
+  assert.equal(
+    /select\d+:/.test(loopSrc),
+    false,
+    'resident shard intent select should fold to ternary',
+  );
+  assert.equal(loopSrc.includes('commitState'), true);
+  assert.equal(
+    /commitState\([^)]*\)[\s\S]{0,160}F\.host\.resistor\(/.test(loopSrc),
+    false,
+    'stateFreeHostRef effects must survive inside folded ternary',
+  );
+
+  for (const [flag, initX, expected] of [
+    [true, 1, ['pullUp:40000']],
+    [true, 0, []],
+    [false, 1, ['pullUp:25']],
+  ]) {
+    for (const sess of [singleSession, loopSession]) {
+      const f = frame(sess, [0, initX, 0, flag, 0, 0]);
+      f.pins = [
+        { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+        { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+      ];
+      f.resistors = [];
+      const writes = [];
+      f.writePinIntent = (_idx, val) => writes.push(val);
+      f.host = {
+        ...hostRecorder(() => f.time),
+        resistor: (_to, r) => [`pullUp:${r}`],
+      };
+      assert.equal(sess.run(f, 1), 'deadline');
+      assert.deepEqual(writes, [expected]);
+    }
+  }
+  singleSession.dispose();
+  loopSession.dispose();
+});
+
+test('immutable localRead copy-propagates and straight-line/branched state writes deduplicate dirty & barrier checks', () => {
+  const b0 = builder();
+  b0.operations.push({
+    kind: 'local',
+    local: 0,
+    type: { kind: 'number' },
+    initial: b0.constant(41),
+  });
+  const r0 = b0.value({ kind: 'localRead', local: 0 }, 'number');
+  // Multiple writes to pc and x in straight-line prefix, plus conditional writes, then a host call, then another write.
+  b0.write('pc', b0.constant(10));
+  b0.write('x', b0.binary('add', r0, b0.constant(1)));
+  b0.write('x', b0.binary('add', b0.read('x'), b0.constant(2)));
+  b0.operations.push({
+    kind: 'if',
+    condition: b0.read('flag', 'bool'),
+    yes: {
+      operations: [{ kind: 'write', name: 'y', value: b0.constant(9) }],
+    },
+    no: {
+      operations: [{ kind: 'write', name: 'y', value: b0.constant(11) }],
+    },
+  });
+  // `y` is dirtied and barrier-checked on both arms, so writing `y` right after `if` deduplicates both.
+  b0.write('y', b0.constant(12));
+  // Host call resets dirty/barrier tracking so a subsequent write re-emits them.
+  b0.operations.push({ kind: 'send', channel: 'log', value: b0.read('x') });
+  b0.write('x', b0.constant(99));
+  b0.delay(1);
+
+  const session = compileDirectJit.createSession({ ...binding, host: true });
+  const sources = captureFactories(() => session.add([b0.instruction(0, 2)]));
+  const src = sources.find((s) => s.includes('function stepShard'));
+  assert.ok(src);
+
+  // `x` was written 3 times: twice before send (deduped to 1 SD/BS) + once after send (1 SD/BS) = 2 BS checks total.
+  const xBit = 1 << (stateNames.indexOf('x') & 31);
+  const yBit = 1 << (stateNames.indexOf('y') & 31);
+  assert.equal((src.match(new RegExp(`BS\\[0\\] & ${xBit}\\)`, 'g')) ?? []).length, 2);
+  assert.equal((src.match(new RegExp(`BS\\[0\\] & ${yBit}\\)`, 'g')) ?? []).length, 2);
+
+  const f = frame(session, [0, 0, 0, true, 0, 0]);
+  f.host = hostRecorder(() => f.time);
+  assert.equal(session.run(f, 1), 'deadline');
+  assert.equal(f.states[stateNames.indexOf('x')], 99);
+  assert.equal(f.states[stateNames.indexOf('y')], 12);
+  assert.equal(f.states[binding.pc.index], 10);
+  session.dispose();
+});
+
+test('pauseInline handles zero dynamicDuration with fusedPending, publishPending, and deadline identically', () => {
+  const hostBinding = {
+    ...binding,
+    host: true,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const b0 = builder();
+  const dur = b0.read('x');
+  b0.write('y', b0.binary('add', b0.read('y'), b0.constant(1)));
+  b0.operations.push({ kind: 'elapse', duration: dur });
+  const b1 = builder();
+  b1.delay(1);
+
+  const session = compileDirectJit.createSession(hostBinding);
+  const sources = captureFactories(() => session.add([b0.instruction(0, 2), b1.instruction(2, 0)]));
+  const src = sources.find((s) => s.includes('function stepShard'));
+  assert.ok(src);
+  assert.equal(
+    (src.match(/if \(F\.fusedPending && !/g) ?? []).length,
+    1,
+    'only pauseInline should check F.fusedPending && !F.settleFused; residentStepFinish should omit redundant check',
+  );
+
+  // Case 1: dynamic duration 0, fusedPending settles true without hitting checkpoint.
+  const f = frame(session, [0, 0, 0, true, 0, 0]);
+  let settled = 0;
+  let checkpoints = 0;
+  f.fusedPending = true;
+  f.settleFused = () => {
+    settled++;
+    f.fusedPending = false;
+    return true;
+  };
+  f.publishCheckpoint = () => {
+    checkpoints++;
+    return false;
+  };
+  f.finishCheckpoint = () => {
+    checkpoints++;
+    return false;
+  };
+  f.host = hostRecorder(() => f.time);
+  assert.equal(session.run(f, 2), 'deadline');
+  assert.equal(settled, 1);
+  assert.equal(checkpoints, 0);
+  assert.equal(f.states[stateNames.indexOf('y')], 2);
+
+  // Case 2: dynamic duration 0, publishPending causes invalidated return without checkpoint.
+  f.time = 0;
+  f.due = 0;
+  f.resume = 0;
+  f.states[binding.pc.index] = 0;
+  f.fusedPending = true;
+  f.settleFused = () => false;
+  assert.equal(session.run(f, 2), 'invalidated');
+  assert.equal(f.publishPending, true);
+  assert.equal(checkpoints, 0);
+  session.dispose();
+});
+
+test('resident shard emits one shared pause tail and settles fusedPending before deadline without spilling', () => {
+  const localHostBinding = {
+    ...binding,
+    host: true,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const makeBranch = (delta) => {
+    const b = builder();
+    const res = b.value(
+      {
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vdd' },
+        resistance: b.constant(25),
+      },
+      'intent',
+    );
+    b.operations.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: res });
+    b.write('x', b.binary('add', b.read('x'), b.constant(delta)));
+    b.delay(1);
+    return b;
+  };
+  const session = compileDirectJit.createSession(localHostBinding);
+  const sources = captureFactories(() =>
+    session.add([
+      makeBranch(1).instruction(0, 2),
+      makeBranch(2).instruction(2, 4),
+      makeBranch(3).instruction(4, 0),
+    ]),
+  );
+  const src = sources.find((s) => s.includes('function stepShard'));
+  assert.ok(src);
+  // Shared pause emits 1 commitState call in the shard loop + 1 in finally + 1 function def = 3.
+  assert.equal((src.match(/commitState\(/g) ?? []).length, 3);
+  assert.equal(
+    (src.match(/pauseInline\(F, deadline, pauseResume, pausePositive\)/g) ?? []).length,
+    1,
+  );
+  assert.equal((src.match(/pauseInline\(/g) ?? []).length, 2);
+
+  const f = frame(session, [0, 0, 0, true, 0, 0]);
+  f.pins = [
+    { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+    { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+  ];
+  f.resistors = [];
+  const settledTimes = [];
+  let checkpoints = 0;
+  f.writePinIntent = () => {
+    f.fusedPending = true;
+  };
+  f.settleFused = (time) => {
+    settledTimes.push(time);
+    f.fusedPending = false;
+    return true;
+  };
+  f.publishCheckpoint = () => {
+    checkpoints++;
+    return false;
+  };
+  f.finishCheckpoint = () => {
+    checkpoints++;
+    return false;
+  };
+  f.host = {
+    ...hostRecorder(() => f.time),
+    resistor: (_to, r) => [`pullUp:${r}`],
+  };
+
+  assert.equal(session.run(f, 3), 'deadline');
+  assert.deepEqual(settledTimes, [0, 1, 2]);
+  assert.equal(checkpoints, 0);
+  assert.equal(f.states[stateNames.indexOf('x')], 6);
+
+  // Fallback path: if settleFused returns false before deadline, fall through to shared pause + checkpoint.
+  f.time = 0;
+  f.due = 0;
+  f.resume = 0;
+  f.states[binding.pc.index] = 0;
+  f.states[stateNames.indexOf('x')] = 0;
+  f.publishPending = false;
+  f.fusedPending = false;
+  f.stopAfterInstruction = false;
+  f.settleFused = () => {
+    f.fusedPending = false;
+    return false;
+  };
+  assert.equal(session.run(f, 3), 'invalidated');
+  assert.equal(f.publishPending, true);
+  assert.equal(checkpoints, 1);
+  assert.equal(f.states[stateNames.indexOf('x')], 1);
+  session.dispose();
+});
+
+test('mutable bool locals written only by boolean producers omit H.checkBoolean guards', () => {
+  const bSafe = builder();
+  bSafe.operations.push({
+    kind: 'local',
+    local: 0,
+    type: { kind: 'bool' },
+    initial: bSafe.constant(true),
+  });
+  const rSafe = bSafe.value({ kind: 'localRead', local: 0 }, 'bool');
+  bSafe.operations.push({
+    kind: 'if',
+    condition: rSafe,
+    yes: {
+      operations: [
+        { kind: 'write', name: 'x', value: bSafe.constant(1) },
+        {
+          kind: 'localWrite',
+          local: 0,
+          value: bSafe.binary('lessThan', bSafe.read('y'), bSafe.constant(5)),
+        },
+      ],
+    },
+  });
+  const rSafe2 = bSafe.value({ kind: 'localRead', local: 0 }, 'bool');
+  bSafe.operations.push({
+    kind: 'if',
+    condition: rSafe2,
+    yes: { operations: [{ kind: 'write', name: 'y', value: bSafe.constant(9) }] },
+  });
+  bSafe.delay(1);
+
+  const bUnsafe = builder();
+  bUnsafe.operations.push({
+    kind: 'local',
+    local: 0,
+    type: { kind: 'bool' },
+    initial: bUnsafe.constant(true),
+  });
+  bUnsafe.operations.push({
+    kind: 'localWrite',
+    local: 0,
+    value: bUnsafe.read('flag', 'bool'),
+  });
+  const rUnsafe = bUnsafe.value({ kind: 'localRead', local: 0 }, 'bool');
+  bUnsafe.operations.push({
+    kind: 'if',
+    condition: rUnsafe,
+    yes: { operations: [{ kind: 'write', name: 'x', value: bUnsafe.constant(2) }] },
+  });
+  bUnsafe.delay(1);
+
+  const sSafe = compileDirectJit.createSession(binding);
+  const safeSrc = captureFactories(() => sSafe.add([bSafe.instruction(0, 0)])).find((s) =>
+    s.includes('function stepShard'),
+  );
+  assert.ok(safeSrc);
+  assert.equal(safeSrc.includes('H.checkBoolean'), false);
+
+  const fSafe = frame(sSafe, [0, 0, 10, false, 0, 0]);
+  assert.equal(sSafe.run(fSafe, 1), 'deadline');
+  assert.equal(fSafe.states[stateNames.indexOf('x')], 1);
+  assert.equal(fSafe.states[stateNames.indexOf('y')], 10);
+  sSafe.dispose();
+
+  const sUnsafe = compileDirectJit.createSession(binding);
+  const unsafeSrc = captureFactories(() => sUnsafe.add([bUnsafe.instruction(0, 0)])).find((s) =>
+    s.includes('function stepShard'),
+  );
+  assert.ok(unsafeSrc);
+  assert.equal(unsafeSrc.includes('H.checkBoolean'), true);
+  sUnsafe.dispose();
+});

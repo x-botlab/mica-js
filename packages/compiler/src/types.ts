@@ -84,6 +84,9 @@ export interface DirectResumableResources {
   readonly states: unknown[];
   readonly stateIndices: Int32Array;
   readonly stateSlots?: readonly (DirectResourceSlot | undefined)[];
+  readonly stateDirty?: Int32Array;
+  readonly stateDirtyPending?: Int32Array;
+  readonly versionEpoch?: Float64Array;
   markStateDirty?(word: number, bit: number): void;
   bumpVersionEpoch?(): void;
   readonly pins: readonly ({ sample: unknown; intent: unknown } | undefined)[];
@@ -95,6 +98,8 @@ export interface DirectResumableResources {
   readonly memoryLengths?: Int32Array;
   readonly memorySlots?: readonly (DirectResourceSlot | undefined)[];
   readonly memoryCodeMask?: Uint8Array;
+  readonly constants?: readonly unknown[];
+  readonly constantMask?: Uint8Array;
 }
 
 export type CompiledBody = (
