@@ -1478,6 +1478,71 @@ describe('fused runtime bridge', () => {
     );
   });
 
+  it('slices long-step warmups to at most 250 us and logs a warning when warmup exceeds the budget', async () => {
+    const data = await fixture();
+    let syncCalls = 0;
+    const bench = workbench({
+      makeModel: () => ({
+        model: MODEL_IR,
+        create: () => ({
+          methods: { setOn() {}, getOn: () => false },
+          sync() {
+            syncCalls += 1;
+          },
+          dispose() {},
+        }),
+      }),
+    });
+    const logs: IFusedLogRecord[] = [];
+    const runtime = await createFusedRuntime({
+      ...data,
+      step: toTimePs(10, 'ms'),
+      mode: 'edit',
+      workers: bench.workers,
+      observability: {
+        logLevel: 'info',
+        onLog: (entry) => logs.push(entry),
+      },
+    });
+    cleanups.push(() => runtime.dispose());
+
+    syncCalls = 0;
+    await runtime.warmup();
+    // 10 ms / 250 us = 40 slices.
+    expect(syncCalls).toBe(40);
+    expect(logs).toEqual([]);
+
+    let elapsed = 0;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => {
+      if (syncCalls > 0) elapsed = 35_000;
+      return elapsed;
+    });
+    try {
+      const data2 = await fixture();
+      syncCalls = 0;
+      const runtime2 = await createFusedRuntime({
+        ...data2,
+        step: toTimePs(10, 'ms'),
+        mode: 'edit',
+        workers: bench.workers,
+        observability: {
+          logLevel: 'info',
+          onLog: (entry) => logs.push(entry),
+        },
+      });
+      cleanups.push(() => runtime2.dispose());
+
+      syncCalls = 0;
+      await runtime2.warmup();
+      expect(syncCalls).toBeLessThan(40);
+      expect(logs).toContainEqual(
+        expect.objectContaining({ level: 'warn', code: 'runtime/warmup-timed-out' }),
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
   it('renders overlays with the local transform and drops superseded frames', async () => {
     const frames: IFusedOverlayFrame[] = [];
     const { runtime, bench } = await start({ mode: 'run', frames });

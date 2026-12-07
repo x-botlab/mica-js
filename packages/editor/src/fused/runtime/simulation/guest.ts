@@ -108,6 +108,8 @@ const BOOT_SLICE_MIN_STEP = toTimePs(1, 'ms');
 const WARMUP_SLICES = 8;
 /** 单次后台预热的墙钟上限；超出则放弃本次预热，避免异常文档长期占用仿真线程。 */
 const MAX_WARMUP_MS = 30_000;
+/** 单次预热切片的仿真时长上限，避免长步长（如 10 ms）下单片过重、无法及时让出或中断。 */
+const WARMUP_MAX_SLICE_PS = toTimePs(250, 'us');
 
 interface ContinuousRun {
   wallStartMs: number;
@@ -592,7 +594,15 @@ export function startFusedSimulationGuest(
     const current = (): boolean => !closing && generation === warmupGeneration;
     const task = runWarmup(request, step, current)
       .then((outcome) => {
-        if (request.observation?.debug)
+        if (outcome === 'timed-out') {
+          log(request.observation ?? { debug: false, performance: false }, {
+            level: 'warn',
+            scope: 'startup',
+            code: 'runtime/warmup-timed-out',
+            message: 'Background warmup exceeded time budget and was abandoned',
+            fields: { outcome },
+          });
+        } else if (request.observation?.debug) {
           log(request.observation, {
             level: 'debug',
             scope: 'startup',
@@ -600,6 +610,7 @@ export function startFusedSimulationGuest(
             message: 'Background warmup finished',
             fields: { outcome },
           });
+        }
       })
       .finally(() => {
         if (warmupPending === task) warmupPending = undefined;
@@ -612,7 +623,7 @@ export function startFusedSimulationGuest(
     request: IFusedWarmupRequest,
     step: TimePs,
     current: () => boolean,
-  ): Promise<'completed' | 'cancelled' | 'failed'> {
+  ): Promise<'completed' | 'cancelled' | 'failed' | 'timed-out'> {
     let created: HeadlessRuntime | undefined;
     try {
       const startedAt = performance.now();
@@ -630,18 +641,18 @@ export function startFusedSimulationGuest(
         onModelEvent: () => {},
       });
       if (!current()) return 'cancelled';
-      const slices = Math.min(WARMUP_SLICES, step);
+      const slices = Math.min(step, Math.max(WARMUP_SLICES, Math.ceil(step / WARMUP_MAX_SLICE_PS)));
       const slice = Math.floor(step / slices);
       for (let index = 1; index <= slices; index++) {
         if (!current()) return 'cancelled';
-        if (performance.now() - startedAt >= MAX_WARMUP_MS) return 'failed';
+        if (performance.now() - startedAt >= MAX_WARMUP_MS) return 'timed-out';
         const amount = index === slices ? step - slice * (slices - 1) : slice;
         await created.step(timePs(amount));
         if (!current()) return 'cancelled';
         warmupProgress = index === slices ? 'completed' : 'partial';
         // 回到宏任务：真实的准备与装载排在同一个消息队列里，能立刻取消这次预热。
         if (index < slices) {
-          if (performance.now() - startedAt >= MAX_WARMUP_MS) return 'failed';
+          if (performance.now() - startedAt >= MAX_WARMUP_MS) return 'timed-out';
           await yieldToHost();
         }
       }

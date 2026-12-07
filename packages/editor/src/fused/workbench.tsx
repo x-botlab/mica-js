@@ -152,6 +152,8 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
   const WARMUP_DELAY_MS = 1_200;
   /** 放置预览准备的超时上限，防止内部准备卡死导致宿主 device.place 永久悬挂。 */
   const PLACEMENT_PREVIEW_TIMEOUT_MS = 10_000;
+  /** 点击运行时等待在途预热响应取消的宽限时间；超时则直接回收旧 worker 重建。 */
+  const WARMUP_CANCEL_GRACE_MS = 250;
   const disposables = new DisposableStore();
   const abort = new AbortController();
   const content = disposables.add(new Emitter<FusedDocument>());
@@ -242,6 +244,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
   /** 已经预热过的文档；同一份文档只预热一次。 */
   let warmDocument: FusedDocument | undefined;
   let warmupTimer: ReturnType<typeof setTimeout> | undefined;
+  let warmupInFlight: { readonly runtime: IFusedRuntime; readonly done: Promise<void> } | undefined;
   let htmlViews: IHtmlViewHost | undefined;
   const transientLayouts = new Map<string, InstanceViewLayout | undefined>();
   let transition = Promise.resolve();
@@ -392,6 +395,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
   }
   async function releaseRuntime(): Promise<void> {
     cancelScheduledWarmup();
+    warmupInFlight = undefined;
     htmlViews?.closeAll();
     runtimeGeneration++;
     simulation.detach();
@@ -420,10 +424,32 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       if (disposed || busy || mode !== 'edit' || placement !== undefined || runtime !== target)
         return;
       warmDocument = document;
-      void target.warmup().catch(() => {
-        // 预热失败不算错误：保留已标记文档避免反复重试，真正的运行会重新走一遍并报告原因。
-      });
+      const done = target
+        .warmup()
+        .catch(() => {
+          // 预热失败不算错误：保留已标记文档避免反复重试，真正的运行会重新走一遍并报告原因。
+        })
+        .finally(() => {
+          if (warmupInFlight?.done === done) warmupInFlight = undefined;
+        });
+      warmupInFlight = { runtime: target, done };
     }, WARMUP_DELAY_MS);
+  }
+  async function settleWarmupForRun(target: IFusedRuntime): Promise<boolean> {
+    const active = warmupInFlight;
+    if (active === undefined || active.runtime !== target) return true;
+    target.cancelWarmup();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        active.done.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), WARMUP_CANCEL_GRACE_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
   async function loadImages(): Promise<void> {
     for (const [id, device] of documentSession.getDevices().getLoadedDevices()) {
@@ -611,12 +637,17 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
           cancelScheduledWarmup();
           await documentSession.setRunning(true);
           const document = documentSession.getDocument();
-          // 文档没变就复用已装载的运行时：沙箱线程、已校验的器件包和已翻译的程序都留在原地。
-          if (runtime === undefined || runtimeDocument !== document) {
+          // 文档没变且预热已停止（或在宽限内响应取消）就复用已装载的运行时；否则直接重建。
+          const currentRuntime = runtime;
+          const canReuse =
+            currentRuntime !== undefined &&
+            runtimeDocument === document &&
+            (await settleWarmupForRun(currentRuntime));
+          if (!canReuse) {
             await releaseRuntime();
             runtime = await createRuntime('run', requestedAt);
           } else {
-            await runtime.prepareDisplay({ mode: 'run', requestedAt });
+            await currentRuntime.prepareDisplay({ mode: 'run', requestedAt });
           }
           if (runtime === undefined) throw new Error('Run mode requires a mounted runtime');
           simulation.attach(runtime);

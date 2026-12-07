@@ -142,6 +142,7 @@ interface FakeRuntimeEntry {
   readonly runtime: IFusedRuntime;
   readonly preparePlacementPreview: ReturnType<typeof vi.fn>;
   readonly releasePlacementPreview: ReturnType<typeof vi.fn>;
+  readonly prepareDisplay: ReturnType<typeof vi.fn>;
   readonly warmup: ReturnType<typeof vi.fn>;
   readonly cancelWarmup: ReturnType<typeof vi.fn>;
   readonly dispose: ReturnType<typeof vi.fn>;
@@ -151,15 +152,18 @@ function createFakeRuntime(
   options: IFusedRuntimeOptions,
   overrides: {
     readonly preparePlacementPreview?: (lock: DeviceLock) => Promise<void>;
+    readonly prepareDisplay?: IFusedRuntime['prepareDisplay'];
     readonly warmup?: () => Promise<void>;
+    readonly cancelWarmup?: () => void;
   } = {},
 ): FakeRuntimeEntry {
   const preparePlacementPreview = vi.fn(
     overrides.preparePlacementPreview ?? (async () => undefined),
   );
   const releasePlacementPreview = vi.fn(async () => undefined);
+  const prepareDisplay = vi.fn(overrides.prepareDisplay ?? (async () => []));
   const warmup = vi.fn(overrides.warmup ?? (async () => undefined));
-  const cancelWarmup = vi.fn();
+  const cancelWarmup = vi.fn(overrides.cancelWarmup ?? (() => undefined));
   const dispose = vi.fn(async () => undefined);
   const runtime: IFusedRuntime = {
     audio: {
@@ -188,7 +192,7 @@ function createFakeRuntime(
     preparePlacementPreview,
     renderPlacementPreview: async () => undefined,
     releasePlacementPreview,
-    prepareDisplay: async () => [],
+    prepareDisplay,
     warmup,
     cancelWarmup,
     resume: async () => undefined,
@@ -202,6 +206,7 @@ function createFakeRuntime(
     runtime,
     preparePlacementPreview,
     releasePlacementPreview,
+    prepareDisplay,
     warmup,
     cancelWarmup,
     dispose,
@@ -435,5 +440,93 @@ describe('fused workbench placement and warmup (#406, #407)', () => {
     });
     await vi.advanceTimersByTimeAsync(1_500);
     expect(created[0]!.warmup).toHaveBeenCalledTimes(1);
+  });
+
+  it("replaces the edit runtime when an in-flight warmup does not settle in time on setMode('run') (#413)", async () => {
+    const devA = await makeDevicePackage('test:dev-a', { x: 0, y: 0, width: 10, height: 8 });
+    const created: FakeRuntimeEntry[] = [];
+    let markWarmupStarted: (() => void) | undefined;
+    const warmupStarted = new Promise<void>((resolve) => {
+      markWarmupStarted = resolve;
+    });
+    mockCreateFusedRuntime.mockImplementation(async (options: IFusedRuntimeOptions) => {
+      const entry = createFakeRuntime(options, {
+        warmup: () => {
+          markWarmupStarted?.();
+          return new Promise<void>(() => undefined);
+        },
+      });
+      created.push(entry);
+      return entry.runtime;
+    });
+
+    const { workbench } = await openTestWorkbench([devA]);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await workbench.executeCommand('device.add', {
+      device: devA.lock,
+      placement: { x: 0, y: 0, rotation: 0, width: 10, height: 8 },
+    });
+    await vi.advanceTimersByTimeAsync(1_200);
+    await warmupStarted;
+
+    let entered = false;
+    const running = workbench.setMode('run').then(() => {
+      entered = true;
+    });
+    await vi.advanceTimersByTimeAsync(249);
+    expect(entered).toBe(false);
+    expect(created[0]!.cancelWarmup).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await running;
+    expect(entered).toBe(true);
+    expect(created[0]!.dispose).toHaveBeenCalledTimes(1);
+    expect(created[0]!.prepareDisplay).not.toHaveBeenCalled();
+    expect(created).toHaveLength(2);
+    expect(created[1]!.options.mode).toBe('run');
+    expect(workbench.getState().mode).toBe('run');
+  });
+
+  it('reuses the edit runtime when an in-flight warmup cancels within the grace window (#413)', async () => {
+    const devA = await makeDevicePackage('test:dev-a', { x: 0, y: 0, width: 10, height: 8 });
+    const created: FakeRuntimeEntry[] = [];
+    let markWarmupStarted: (() => void) | undefined;
+    const warmupStarted = new Promise<void>((resolve) => {
+      markWarmupStarted = resolve;
+    });
+    let resolveWarmup: (() => void) | undefined;
+    mockCreateFusedRuntime.mockImplementation(async (options: IFusedRuntimeOptions) => {
+      const entry = createFakeRuntime(options, {
+        warmup: () => {
+          markWarmupStarted?.();
+          return new Promise<void>((resolve) => {
+            resolveWarmup = resolve;
+          });
+        },
+        cancelWarmup: () => {
+          resolveWarmup?.();
+        },
+      });
+      created.push(entry);
+      return entry.runtime;
+    });
+
+    const { workbench } = await openTestWorkbench([devA]);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await workbench.executeCommand('device.add', {
+      device: devA.lock,
+      placement: { x: 0, y: 0, rotation: 0, width: 10, height: 8 },
+    });
+    await vi.advanceTimersByTimeAsync(1_200);
+    await warmupStarted;
+
+    await workbench.setMode('run');
+    expect(created).toHaveLength(1);
+    expect(created[0]!.cancelWarmup).toHaveBeenCalledTimes(1);
+    expect(created[0]!.dispose).not.toHaveBeenCalled();
+    expect(created[0]!.prepareDisplay).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: 'run' }),
+    );
+    expect(workbench.getState().mode).toBe('run');
   });
 });
