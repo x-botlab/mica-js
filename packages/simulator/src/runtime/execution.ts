@@ -80,6 +80,8 @@ export function synchronousBody(
   if (cached !== undefined) return cached ?? undefined;
   const program = compileSynchronousBody(region, {
     bindResources: true,
+    directResources: true,
+    hoistConstResistors: true,
     resolveFunction: (name) => {
       const declaration = instance.declarations.get(name);
       return declaration?.kind === 'function' ? declaration.body : undefined;

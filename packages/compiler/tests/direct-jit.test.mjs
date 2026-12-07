@@ -302,12 +302,12 @@ test('large resident else arms execute synchronously and preserve compact slots 
   const fortyTwo = b.constant(42);
   const duration = b.constant(3);
   b.operations.push({ kind: 'local', local: 0, type: number, initial: duration });
-  const cold = Array.from({ length: 2000 }, () => ({
-    kind: 'write',
-    name: 'marker',
-    value: seven,
-  }));
-  const sum = b.value({ kind: 'binary', operator: 'add', left: x, right: seven }, 'number', cold);
+  const cold = [{ kind: 'write', name: 'marker', value: seven }];
+  let acc = x;
+  for (let i = 0; i < 120; i++) {
+    acc = b.value({ kind: 'binary', operator: 'bitXor', left: acc, right: seven }, 'number', cold);
+  }
+  const sum = b.value({ kind: 'binary', operator: 'add', left: acc, right: seven }, 'number', cold);
   cold.push(
     { kind: 'store8', memory: ram, offset: zero, value: sum },
     { kind: 'notify', notification: 'cold' },
@@ -2113,7 +2113,12 @@ test('outlined resident arms keep access to bound pin samples and resistor slots
   const cold = [];
   const sample = b.value({ kind: 'readSample', pin }, 'sample', cold);
   const voltage = b.value({ kind: 'field', value: sample, field: 'voltage' }, 'number', cold);
-  for (let i = 0; i < 2_000; i++) cold.push({ kind: 'write', name: 'marker', value: voltage });
+  let acc = voltage;
+  const zero = b.constant(0);
+  for (let i = 0; i < 600; i++) {
+    acc = b.value({ kind: 'binary', operator: 'add', left: acc, right: zero }, 'number', cold);
+  }
+  cold.push({ kind: 'write', name: 'marker', value: acc });
   const intent = b.value({ kind: 'resistor', to: pin, resistance }, 'intent', cold);
   cold.push({ kind: 'writeIntent', pin, value: intent });
   b.operations.push({
@@ -3311,12 +3316,15 @@ test('resident factory reuse across artifact caches binds each shard to its own 
   a.host = hostRecorder(() => a.time);
   b.host = hostRecorder(() => b.time);
   c.host = hostRecorder(() => c.time);
+  assert.equal(first.routers.length, 1, 'build dispatcher on first session for pcIndex');
+  assert.equal(second.routers.length, 0, 'reuse cached dispatcher for same pcIndex');
+  assert.equal(changed.routers.length, 0, 'reuse cached dispatcher for same pcIndex');
   for (const [candidate, f] of [
     [first, a],
     [second, b],
     [changed, c],
   ]) {
-    assert.equal(candidate.routers.length, 1, 'build a fresh dispatcher');
+    assert.ok(candidate.session.stats().dispatcherBytes > 0);
     assert.equal(candidate.session.run(f, 5), 'deadline');
     assert.notEqual(f.resume, 0);
     assert.deepEqual(f.host.entries, []);
@@ -6469,4 +6477,1081 @@ test('direct jit pauseInline settles fusedPending inline when settleFused return
   assert.equal(checkpointCalls, 1);
   assert.equal(f.publishPending, true);
   session.dispose();
+});
+
+test('direct jit marks singleWrite=true on writePinIntent only when pin is written at most once per instruction', () => {
+  const artifact = compileDirectJit.createArtifactCache();
+  const binding = {
+    ...hostBinding,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const emitP1 = (b) => {
+    const res = b.value(
+      {
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vdd' },
+        resistance: b.value(
+          { kind: 'constant', constant: { kind: 'number', value: 25 } },
+          'number',
+        ),
+      },
+      'intent',
+    );
+    const intent = b.value({ kind: 'combineIntents', values: [res] }, 'intent');
+    b.operations.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: intent });
+  };
+
+  // b0: single write in instruction -> singleWrite = true
+  const b0 = builder();
+  emitP1(b0);
+  b0.delay(1);
+
+  // b1: mutually exclusive if/else branches writing p1 once each -> singleWrite = true
+  const b1 = builder();
+  const y = builder();
+  emitP1(y);
+  const n = builder();
+  emitP1(n);
+  b1.operations.push({
+    kind: 'if',
+    condition: b1.read('flag', 'bool'),
+    yes: { operations: y.operations },
+    no: { operations: n.operations },
+  });
+  b1.delay(1);
+
+  // b2: sequential double-write to p1 -> singleWrite omitted
+  const b2 = builder();
+  emitP1(b2);
+  emitP1(b2);
+  b2.delay(1);
+
+  const session = compileDirectJit.createSession(binding, undefined, artifact);
+  session.add([b0.instruction(0, 1), b1.instruction(1, 2), b2.instruction(2, 0)]);
+  const f = frame(session);
+  f.pins = [
+    { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+    { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+  ];
+  f.resistors = [];
+  const singles = [];
+  f.writePinIntent = (_pinIndex, _value, _deferSample, singleWrite) => {
+    singles.push(singleWrite);
+  };
+  f.host = hostRecorder(() => f.time);
+  assert.equal(session.run(f, 3), 'deadline');
+  assert.deepEqual(singles, [true, true, undefined, undefined]);
+  session.dispose();
+});
+
+test('writePinIntent inside a looping resident shard keeps ResidentState live without commitState reloads', () => {
+  const hostBinding = {
+    ...binding,
+    host: true,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const makePinWrite = (b, pc, nextPc) => {
+    const res = b.value(
+      {
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vdd' },
+        resistance: b.value(
+          { kind: 'constant', constant: { kind: 'number', value: 25 } },
+          'number',
+        ),
+      },
+      'intent',
+    );
+    const intent = b.value({ kind: 'combineIntents', values: [res] }, 'intent');
+    b.operations.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: intent });
+    b.write('x', b.binary('add', b.read('x'), b.constant(1)));
+    b.delay(1);
+    return b.instruction(pc, nextPc);
+  };
+
+  // Loop backedge b0 -> b1 -> b0 with repeated state `x` accesses so ResidentState activates.
+  const b0 = builder();
+  const b1 = builder();
+  const i0 = makePinWrite(b0, 0, 2);
+  b1.write('x', b1.binary('add', b1.read('x'), b1.constant(2)));
+  b1.delay(1);
+  const i1 = b1.instruction(2, 0);
+
+  const session = compileDirectJit.createSession(hostBinding);
+  const sources = captureFactories(() => session.add([i0, i1]));
+  const shardSrc = sources.find((src) => src.includes('function stepShard'));
+  assert.ok(shardSrc);
+  assert.equal(shardSrc.includes('commitState'), true);
+  assert.equal(/F\.time = shardTime;\s*F\.writePinIntent\(/.test(shardSrc), true);
+  assert.equal(
+    /F\.time = shardTime;\s*v\d+ = \(R\[0\] \?\? \(R\[0\] = F\.host\.resistor\(/.test(shardSrc),
+    false,
+  );
+  assert.equal(/commitState\([^)]*\)[\s\S]{0,120}F\.writePinIntent\(/.test(shardSrc), false);
+  assert.equal(/commitState\([^)]*\)[\s\S]{0,120}F\.host\.resistor\(/.test(shardSrc), false);
+
+  const f = frame(session, [0, 0, 0, true, 0, 0]);
+  f.pins = [
+    { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+    { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+  ];
+  f.resistors = [];
+  const times = [];
+  f.writePinIntent = () => {
+    times.push(f.time);
+    if (times.length === 3) throw new Error('pin fault');
+  };
+  f.host = hostRecorder(() => f.time);
+  assert.equal(session.run(f, 4), 'deadline');
+  assert.equal(f.states[1], 6);
+  assert.deepEqual(times, [0, 2]);
+  assert.throws(() => session.run(f, 6), /pin fault/);
+  // ResidentState finally block still commits dirty state before exception escapes.
+  assert.equal(f.states[0], 2);
+  session.dispose();
+});
+
+test('immutable bool locals skip checkBoolean and empty/single resistor combineIntents fold without helper calls', () => {
+  const hostBinding = {
+    ...binding,
+    host: true,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const b = builder();
+  const isFlag = b.binary('equal', b.read('flag', 'bool'), b.constant(true), 'bool');
+  b.operations.push({ kind: 'local', local: 0, type: { kind: 'bool' }, initial: isFlag });
+  b.operations.push({ kind: 'local', local: 1, type: { kind: 'bool' }, initial: isFlag });
+  b.operations.push({ kind: 'localWrite', local: 1, value: b.read('flag', 'bool') });
+  const r0 = b.value({ kind: 'localRead', local: 0 }, 'bool');
+  const r1 = b.value({ kind: 'localRead', local: 1 }, 'bool');
+  const emptyIntent = b.value({ kind: 'combineIntents', values: [] }, 'intent');
+  const res = b.value(
+    {
+      kind: 'resistor',
+      to: { kind: 'pin', name: 'vdd' },
+      resistance: b.constant(100),
+    },
+    'intent',
+  );
+  const singleIntent = b.value({ kind: 'combineIntents', values: [res] }, 'intent');
+  b.operations.push({
+    kind: 'if',
+    condition: r0,
+    yes: {
+      operations: [{ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: singleIntent }],
+    },
+    no: {
+      operations: [{ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: emptyIntent }],
+    },
+  });
+  b.operations.push({
+    kind: 'if',
+    condition: r1,
+    yes: {
+      operations: [{ kind: 'write', name: 'x', value: b.constant(7) }],
+    },
+  });
+  b.delay(1);
+
+  const instr = b.instruction(0, 0);
+  const session = compileDirectJit.createSession(hostBinding);
+  const sources = captureFactories(() => session.add([instr]));
+  const src = sources.find((s) => s.includes('function stepShard'));
+  assert.ok(src);
+  assert.equal(
+    (src.match(/H\.checkBoolean/g) ?? []).length,
+    1,
+    'only mutable local r1 checks boolean',
+  );
+  assert.equal(
+    src.includes('H.combineIntents'),
+    false,
+    'empty and single-resistor combines fold away',
+  );
+
+  for (const flag of [true, false]) {
+    const f = frame(session, [0, 0, 0, flag, 0, 0]);
+    f.pins = [
+      { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+      { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+    ];
+    f.resistors = [];
+    const writes = [];
+    f.writePinIntent = (_idx, val) => writes.push(val);
+    f.host = hostRecorder(() => f.time);
+    assert.equal(session.run(f, 1), 'deadline');
+    assert.equal(f.states[1], flag ? 7 : 0);
+    assert.deepEqual(writes, flag ? [['pullUp']] : [[]]);
+  }
+  session.dispose();
+});
+
+test('nested intent select over resistors/combineIntents folds into ternary with and without ResidentState', () => {
+  const hostBinding = {
+    ...binding,
+    host: true,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const makeIntentSelectBlock = (pc, nextPc) => {
+    const b = builder();
+    const c1 = b.read('flag', 'bool');
+    const c2 = b.binary('greaterThan', b.read('x'), b.constant(0), 'bool');
+    const innerYes = b.value(
+      {
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vdd' },
+        resistance: b.value(
+          { kind: 'constant', constant: { kind: 'number', value: 40000 } },
+          'number',
+        ),
+      },
+      'intent',
+    );
+    const innerNo = b.value({ kind: 'combineIntents', values: [] }, 'intent');
+    const innerSelect = b.value(
+      {
+        kind: 'select',
+        condition: c2,
+        yes: {
+          type: { kind: 'intent' },
+          body: { operations: [{ kind: 'yield', value: innerYes }] },
+        },
+        no: { type: { kind: 'intent' }, body: { operations: [{ kind: 'yield', value: innerNo }] } },
+      },
+      'intent',
+    );
+    const outerNo = b.value(
+      {
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vdd' },
+        resistance: b.value(
+          { kind: 'constant', constant: { kind: 'number', value: 25 } },
+          'number',
+        ),
+      },
+      'intent',
+    );
+    const outerSelect = b.value(
+      {
+        kind: 'select',
+        condition: c1,
+        yes: {
+          type: { kind: 'intent' },
+          body: { operations: [{ kind: 'yield', value: innerSelect }] },
+        },
+        no: { type: { kind: 'intent' }, body: { operations: [{ kind: 'yield', value: outerNo }] } },
+      },
+      'intent',
+    );
+    b.operations.push({
+      kind: 'writeIntent',
+      pin: { kind: 'pin', name: 'p1' },
+      value: outerSelect,
+    });
+    b.write('x', b.binary('add', b.read('x'), b.constant(1)));
+    b.delay(1);
+    return b.instruction(pc, nextPc);
+  };
+
+  // Without ResidentState (single instruction).
+  const singleSession = compileDirectJit.createSession(hostBinding);
+  const singleSources = captureFactories(() => singleSession.add([makeIntentSelectBlock(0, 0)]));
+  const singleSrc = singleSources.find((s) => s.includes('function stepShard'));
+  assert.ok(singleSrc);
+  assert.equal(/select\d+:/.test(singleSrc), false, 'nested intent select should fold to ternary');
+  assert.equal(singleSrc.includes('commitState'), false);
+
+  // With ResidentState (2-block loop).
+  const loopSession = compileDirectJit.createSession(hostBinding);
+  const loopSources = captureFactories(() =>
+    loopSession.add([makeIntentSelectBlock(0, 2), makeIntentSelectBlock(2, 0)]),
+  );
+  const loopSrc = loopSources.find((s) => s.includes('function stepShard'));
+  assert.ok(loopSrc);
+  assert.equal(
+    /select\d+:/.test(loopSrc),
+    false,
+    'resident shard intent select should fold to ternary',
+  );
+  assert.equal(loopSrc.includes('commitState'), true);
+  assert.equal(
+    /commitState\([^)]*\)[\s\S]{0,160}F\.host\.resistor\(/.test(loopSrc),
+    false,
+    'stateFreeHostRef effects must survive inside folded ternary',
+  );
+
+  for (const [flag, initX, expected] of [
+    [true, 1, ['pullUp:40000']],
+    [true, 0, []],
+    [false, 1, ['pullUp:25']],
+  ]) {
+    for (const sess of [singleSession, loopSession]) {
+      const f = frame(sess, [0, initX, 0, flag, 0, 0]);
+      f.pins = [
+        { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+        { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+      ];
+      f.resistors = [];
+      const writes = [];
+      f.writePinIntent = (_idx, val) => writes.push(val);
+      f.host = {
+        ...hostRecorder(() => f.time),
+        resistor: (_to, r) => [`pullUp:${r}`],
+      };
+      assert.equal(sess.run(f, 1), 'deadline');
+      assert.deepEqual(writes, [expected]);
+    }
+  }
+  singleSession.dispose();
+  loopSession.dispose();
+});
+
+test('immutable localRead copy-propagates and straight-line/branched state writes deduplicate dirty & barrier checks', () => {
+  const b0 = builder();
+  b0.operations.push({
+    kind: 'local',
+    local: 0,
+    type: { kind: 'number' },
+    initial: b0.constant(41),
+  });
+  const r0 = b0.value({ kind: 'localRead', local: 0 }, 'number');
+  // Multiple writes to pc and x in straight-line prefix, plus conditional writes, then a host call, then another write.
+  b0.write('pc', b0.constant(10));
+  b0.write('x', b0.binary('add', r0, b0.constant(1)));
+  b0.write('x', b0.binary('add', b0.read('x'), b0.constant(2)));
+  b0.operations.push({
+    kind: 'if',
+    condition: b0.read('flag', 'bool'),
+    yes: {
+      operations: [{ kind: 'write', name: 'y', value: b0.constant(9) }],
+    },
+    no: {
+      operations: [{ kind: 'write', name: 'y', value: b0.constant(11) }],
+    },
+  });
+  // `y` is dirtied and barrier-checked on both arms, so writing `y` right after `if` deduplicates both.
+  b0.write('y', b0.constant(12));
+  // Host call resets dirty/barrier tracking so a subsequent write re-emits them.
+  b0.operations.push({ kind: 'send', channel: 'log', value: b0.read('x') });
+  b0.write('x', b0.constant(99));
+  b0.delay(1);
+
+  const session = compileDirectJit.createSession({ ...binding, host: true });
+  const sources = captureFactories(() => session.add([b0.instruction(0, 2)]));
+  const src = sources.find((s) => s.includes('function stepShard'));
+  assert.ok(src);
+
+  // `x` was written 3 times: twice coalesced with `pc` before send + once after send = 2 BS checks total.
+  const pcBit = 1 << (binding.pc.index & 31);
+  const xBit = 1 << (stateNames.indexOf('x') & 31);
+  const yBit = 1 << (stateNames.indexOf('y') & 31);
+  assert.equal((src.match(new RegExp(`BS\\[0\\] & ${pcBit | xBit}\\)`, 'g')) ?? []).length, 1);
+  assert.equal((src.match(new RegExp(`BS\\[0\\] & ${xBit}\\)`, 'g')) ?? []).length, 1);
+  assert.equal((src.match(new RegExp(`BS\\[0\\] & ${yBit}\\)`, 'g')) ?? []).length, 2);
+
+  const f = frame(session, [0, 0, 0, true, 0, 0]);
+  f.host = hostRecorder(() => f.time);
+  assert.equal(session.run(f, 1), 'deadline');
+  assert.equal(f.states[stateNames.indexOf('x')], 99);
+  assert.equal(f.states[stateNames.indexOf('y')], 12);
+  assert.equal(f.states[binding.pc.index], 10);
+  session.dispose();
+});
+
+test('pauseInline handles zero dynamicDuration with fusedPending, publishPending, and deadline identically', () => {
+  const hostBinding = {
+    ...binding,
+    host: true,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const b0 = builder();
+  const dur = b0.read('x');
+  b0.write('y', b0.binary('add', b0.read('y'), b0.constant(1)));
+  b0.operations.push({ kind: 'elapse', duration: dur });
+  const b1 = builder();
+  b1.delay(1);
+
+  const session = compileDirectJit.createSession(hostBinding);
+  const sources = captureFactories(() => session.add([b0.instruction(0, 2), b1.instruction(2, 0)]));
+  const src = sources.find((s) => s.includes('function stepShard'));
+  assert.ok(src);
+  assert.equal(src.includes('function pauseInline'), false);
+  assert.equal(
+    (src.match(/H\.pauseInline\(/g) ?? []).length >= 1,
+    true,
+    'stepShard delegates pause to H.pauseInline and residentStepFinish omits redundant check',
+  );
+
+  // Case 1: dynamic duration 0, fusedPending settles true without hitting checkpoint.
+  const f = frame(session, [0, 0, 0, true, 0, 0]);
+  let settled = 0;
+  let checkpoints = 0;
+  f.fusedPending = true;
+  f.settleFused = () => {
+    settled++;
+    f.fusedPending = false;
+    return true;
+  };
+  f.publishCheckpoint = () => {
+    checkpoints++;
+    return false;
+  };
+  f.finishCheckpoint = () => {
+    checkpoints++;
+    return false;
+  };
+  f.host = hostRecorder(() => f.time);
+  assert.equal(session.run(f, 2), 'deadline');
+  assert.equal(settled, 1);
+  assert.equal(checkpoints, 0);
+  assert.equal(f.states[stateNames.indexOf('y')], 2);
+
+  // Case 2: dynamic duration 0, publishPending causes invalidated return without checkpoint.
+  f.time = 0;
+  f.due = 0;
+  f.resume = 0;
+  f.states[binding.pc.index] = 0;
+  f.fusedPending = true;
+  f.settleFused = () => false;
+  assert.equal(session.run(f, 2), 'invalidated');
+  assert.equal(f.publishPending, true);
+  assert.equal(checkpoints, 0);
+  session.dispose();
+});
+
+test('resident shard emits one shared pause tail and settles fusedPending before deadline without spilling', () => {
+  const localHostBinding = {
+    ...binding,
+    host: true,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const makeBranch = (delta) => {
+    const b = builder();
+    const res = b.value(
+      {
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vdd' },
+        resistance: b.constant(25),
+      },
+      'intent',
+    );
+    b.operations.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: res });
+    b.write('x', b.binary('add', b.read('x'), b.constant(delta)));
+    b.delay(1);
+    return b;
+  };
+  const session = compileDirectJit.createSession(localHostBinding);
+  const sources = captureFactories(() =>
+    session.add([
+      makeBranch(1).instruction(0, 2),
+      makeBranch(2).instruction(2, 4),
+      makeBranch(3).instruction(4, 0),
+    ]),
+  );
+  const src = sources.find((s) => s.includes('function stepShard'));
+  assert.ok(src);
+  // Shared pause emits 1 commitState call in the shard loop + 1 in finally + 1 function def = 3.
+  assert.equal((src.match(/commitState\(/g) ?? []).length, 3);
+  assert.equal(
+    (src.match(/H\.pauseInline\(F, deadline, pauseResume, pausePositive\)/g) ?? []).length,
+    1,
+  );
+  assert.equal((src.match(/pauseInline\(/g) ?? []).length, 1);
+
+  const f = frame(session, [0, 0, 0, true, 0, 0]);
+  f.pins = [
+    { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+    { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+  ];
+  f.resistors = [];
+  const settledTimes = [];
+  let checkpoints = 0;
+  f.writePinIntent = () => {
+    f.fusedPending = true;
+  };
+  f.settleFused = (time) => {
+    settledTimes.push(time);
+    f.fusedPending = false;
+    return true;
+  };
+  f.publishCheckpoint = () => {
+    checkpoints++;
+    return false;
+  };
+  f.finishCheckpoint = () => {
+    checkpoints++;
+    return false;
+  };
+  f.host = {
+    ...hostRecorder(() => f.time),
+    resistor: (_to, r) => [`pullUp:${r}`],
+  };
+
+  assert.equal(session.run(f, 3), 'deadline');
+  assert.deepEqual(settledTimes, [0, 1, 2]);
+  assert.equal(checkpoints, 0);
+  assert.equal(f.states[stateNames.indexOf('x')], 6);
+
+  // Fallback path: if settleFused returns false before deadline, fall through to shared pause + checkpoint.
+  f.time = 0;
+  f.due = 0;
+  f.resume = 0;
+  f.states[binding.pc.index] = 0;
+  f.states[stateNames.indexOf('x')] = 0;
+  f.publishPending = false;
+  f.fusedPending = false;
+  f.stopAfterInstruction = false;
+  f.settleFused = () => {
+    f.fusedPending = false;
+    return false;
+  };
+  assert.equal(session.run(f, 3), 'invalidated');
+  assert.equal(f.publishPending, true);
+  assert.equal(checkpoints, 1);
+  assert.equal(f.states[stateNames.indexOf('x')], 1);
+  session.dispose();
+});
+
+test('mutable bool locals written only by boolean producers omit H.checkBoolean guards', () => {
+  const bSafe = builder();
+  bSafe.operations.push({
+    kind: 'local',
+    local: 0,
+    type: { kind: 'bool' },
+    initial: bSafe.constant(true),
+  });
+  const rSafe = bSafe.value({ kind: 'localRead', local: 0 }, 'bool');
+  bSafe.operations.push({
+    kind: 'if',
+    condition: rSafe,
+    yes: {
+      operations: [
+        { kind: 'write', name: 'x', value: bSafe.constant(1) },
+        {
+          kind: 'localWrite',
+          local: 0,
+          value: bSafe.binary('lessThan', bSafe.read('y'), bSafe.constant(5)),
+        },
+      ],
+    },
+  });
+  const rSafe2 = bSafe.value({ kind: 'localRead', local: 0 }, 'bool');
+  bSafe.operations.push({
+    kind: 'if',
+    condition: rSafe2,
+    yes: { operations: [{ kind: 'write', name: 'y', value: bSafe.constant(9) }] },
+  });
+  bSafe.delay(1);
+
+  const bUnsafe = builder();
+  bUnsafe.operations.push({
+    kind: 'local',
+    local: 0,
+    type: { kind: 'bool' },
+    initial: bUnsafe.constant(true),
+  });
+  bUnsafe.operations.push({
+    kind: 'localWrite',
+    local: 0,
+    value: bUnsafe.read('flag', 'bool'),
+  });
+  const rUnsafe = bUnsafe.value({ kind: 'localRead', local: 0 }, 'bool');
+  bUnsafe.operations.push({
+    kind: 'if',
+    condition: rUnsafe,
+    yes: { operations: [{ kind: 'write', name: 'x', value: bUnsafe.constant(2) }] },
+  });
+  bUnsafe.delay(1);
+
+  const sSafe = compileDirectJit.createSession(binding);
+  const safeSrc = captureFactories(() => sSafe.add([bSafe.instruction(0, 0)])).find((s) =>
+    s.includes('function stepShard'),
+  );
+  assert.ok(safeSrc);
+  assert.equal(safeSrc.includes('H.checkBoolean'), false);
+
+  const fSafe = frame(sSafe, [0, 0, 10, false, 0, 0]);
+  assert.equal(sSafe.run(fSafe, 1), 'deadline');
+  assert.equal(fSafe.states[stateNames.indexOf('x')], 1);
+  assert.equal(fSafe.states[stateNames.indexOf('y')], 10);
+  sSafe.dispose();
+
+  const sUnsafe = compileDirectJit.createSession(binding);
+  const unsafeSrc = captureFactories(() => sUnsafe.add([bUnsafe.instruction(0, 0)])).find((s) =>
+    s.includes('function stepShard'),
+  );
+  assert.ok(unsafeSrc);
+  assert.equal(unsafeSrc.includes('H.checkBoolean'), true);
+  sUnsafe.dispose();
+});
+
+test('Direct JIT helper prelude emits only referenced banks and session.emitStats stays accurate lazily', () => {
+  const bHelper = builder();
+  bHelper.write('y', bHelper.binary('add', bHelper.read('x'), bHelper.constant(5)));
+  bHelper.operations.push({ kind: 'return' });
+  const stateOnlyHelper = {
+    params: [],
+    returns: undefined,
+    body: { operations: bHelper.operations },
+  };
+  const caller = builder();
+  caller.write('x', caller.constant(4));
+  caller.operations.push({ kind: 'call', name: 'incY', args: [] });
+  caller.delay(1);
+
+  const session = compileDirectJit.createSession({
+    ...binding,
+    functions: new Map([['incY', stateOnlyHelper]]),
+  });
+  const sources = captureFactories(() => session.add([caller.instruction(0, 0)]));
+  const helperSrc = sources.find((s) => s.includes('return function(F)'));
+  assert.ok(helperSrc);
+  assert.equal(helperSrc.includes('S = F.states'), true);
+  assert.equal(helperSrc.includes('SD = F.stateDirty'), true);
+  assert.equal(helperSrc.includes('BS = F.blockedStates'), true);
+  assert.equal(helperSrc.includes('M = F.memories'), false);
+  assert.equal(helperSrc.includes('P = F.pins'), false);
+  assert.equal(helperSrc.includes('R = F.resistors'), false);
+
+  const f = frame(session, [0, 0, 0, true, 0, 0]);
+  assert.equal(session.run(f, 1), 'deadline');
+  assert.equal(f.states[stateNames.indexOf('x')], 4);
+  assert.equal(f.states[stateNames.indexOf('y')], 9);
+
+  const afterAdd = session.emitStats;
+  assert.equal(afterAdd.blocks, 1);
+  assert.ok(afterAdd.statements > 0);
+
+  session.remove([0]);
+  assert.equal(session.emitStats.blocks, 0);
+
+  session.add([caller.instruction(0, 0)]);
+  assert.equal(session.emitStats.blocks, 1);
+
+  session.clear();
+  assert.equal(session.emitStats.blocks, 0);
+  session.dispose();
+});
+
+test('Direct JIT skips writePinIntent when P[pin].intent === value and customWriteIntent is false', () => {
+  const hostBinding = {
+    ...binding,
+    host: true,
+    pins: new Map([
+      ['p1', 0],
+      ['vdd', 1],
+    ]),
+  };
+  const b = builder();
+  const res = b.value(
+    {
+      kind: 'resistor',
+      to: { kind: 'pin', name: 'vdd' },
+      resistance: b.value({ kind: 'constant', constant: { kind: 'number', value: 25 } }, 'number'),
+    },
+    'intent',
+  );
+  const intent = b.value({ kind: 'combineIntents', values: [res] }, 'intent');
+  b.operations.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: intent });
+  b.delay(1);
+
+  const session = compileDirectJit.createSession(hostBinding);
+  const sources = captureFactories(() => session.add([b.instruction(0, 0)]));
+  const shardSrc = sources.find((src) => src.includes('function stepShard'));
+  assert.ok(shardSrc);
+  assert.match(shardSrc, /if \(P\[0\]\.intent !== v\d+ \|\| F\.customWriteIntent\)/);
+
+  const f = frame(session, [0, 0, 0, true, 0, 0]);
+  const presetIntent = [];
+  f.pins = [
+    { intent: null, sample: { voltage: 0, level: 'low', status: 'valid' } },
+    { intent: null, sample: { voltage: 3.3, level: 'high', status: 'valid' } },
+  ];
+  f.resistors = [presetIntent];
+  let calls = 0;
+  f.writePinIntent = (_pinIndex, val) => {
+    calls++;
+    f.pins[0].intent = val;
+  };
+  f.host = hostRecorder(() => f.time);
+
+  // First cycle writes because intent is null !== presetIntent.
+  assert.equal(session.run(f, 1), 'deadline');
+  assert.equal(calls, 1);
+
+  // Second cycle skips writePinIntent because P[0].intent === presetIntent and !F.customWriteIntent.
+  assert.equal(session.run(f, 2), 'deadline');
+  assert.equal(calls, 1);
+
+  // When customWriteIntent is true, writePinIntent still runs.
+  f.customWriteIntent = true;
+  assert.equal(session.run(f, 3), 'deadline');
+  assert.equal(calls, 2);
+  session.dispose();
+});
+
+test('deferShardPacking stages cold 1-entry adds without rebuilding sealed shards and packs hot loops on promotion', () => {
+  const deferredBinding = { ...binding, shardSize: 2, deferShardPacking: true };
+  const session = compileDirectJit.createSession(deferredBinding);
+  const sealA = directBlock(0, 2, 1);
+  const sealB = directBlock(2, 4, 2);
+  session.add([sealA, sealB]);
+  const sealedStats = session.stats();
+  assert.equal(sealedStats.shards, 1);
+  assert.equal(sealedStats.compiledShards, 1);
+
+  // Adding single cold entries must not recompile the sealed shard.
+  const coldSources = captureFactories(() => {
+    session.add([directBlock(4, 6, 3)]);
+    session.add([directBlock(6, 4, 4)]);
+  });
+  assert.equal(
+    coldSources.some((src) => /function stepShard/.test(src)),
+    false,
+  );
+  assert.equal(
+    coldSources.some((src) => /function stepEntry/.test(src)),
+    true,
+  );
+  assert.equal(session.stats().compiledShards, 1);
+
+  // Executing the staged 4 -> 6 -> 4 loop promotes both hot entries together into one sealed shard.
+  const f = frame(session, [4, 0, 0, true, 0, 0]);
+  const promotedSources = captureFactories(() => {
+    assert.equal(session.run(f, 20), 'deadline');
+  });
+  assert.equal(
+    promotedSources.some((src) => /function stepShard/.test(src)),
+    true,
+  );
+  assert.equal(session.stats().shards, 2);
+  assert.equal(session.stats().compiledShards, 2);
+  assert.equal(session.stats().routeRemovals, 0);
+  assert.equal(f.states[stateNames.indexOf('x')], 4);
+
+  // Stage one more cold entry and exercise remove, updateDelays, and clear cleanly.
+  session.add([directBlock(8, 10, 5)]);
+  session.updateDelays(new Map([[8, { counter: 1, cycles: 2 }]]));
+  assert.equal(session.stats().compiledShards, 2);
+  session.remove([8]);
+  assert.equal(session.has(8), false);
+  session.clear();
+  assert.equal(session.shardCount, 0);
+  assert.equal(session.routeCount, 0);
+  session.dispose();
+});
+
+test('promoted hot loop batch moves into a fresh shard instead of splitting across partial tail and clear isolates constants', () => {
+  const deferredBinding = { ...binding, deferShardPacking: true };
+  const session = compileDirectJit.createSession(deferredBinding);
+
+  // Fill an initial tail shard past half of SHARD_CODE_BUDGET (~25 KB of heavy constant bodies)
+  // so adding a promoted ~25 KB 2-block loop overflows the partial tail and would split without the guard.
+  const heavyBlock = (pc, nextPc, opsCount) => {
+    const b = builder();
+    let acc = b.read('x');
+    for (let i = 0; i < opsCount; i++) {
+      acc = b.binary('add', acc, b.read('y'));
+    }
+    b.write('x', acc);
+    b.delay(1);
+    return b.instruction(pc, nextPc);
+  };
+  const tailFill = [];
+  for (let i = 0; i < 6; i++) tailFill.push(heavyBlock(100 + i, 100 + i + 1, 220));
+  session.add(tailFill);
+  assert.equal(session.stats().shards, 1);
+
+  // Stage a 2-block loop across non-contiguous PCs that together exceed the remaining budget of shard 1
+  // (~24 KB total <= SHARD_CODE_BUDGET, tail.sourceSize + totalSize > SHARD_CODE_BUDGET).
+  const loopA = heavyBlock(200, 300, 600);
+  const loopB = heavyBlock(300, 200, 600);
+  session.add([loopA]);
+  session.add([loopB]);
+  const f = frame(session, [200, 0, 0, true, 0, 0]);
+  const promoted = [];
+  const capturePromo = captureFactories(() => {
+    assert.equal(session.run(f, 10), 'deadline');
+  });
+  for (const s of capturePromo) if (/function stepShard/.test(s)) promoted.push(s);
+  assert.equal(promoted.length, 1, 'entire promoted hot loop packs into one fresh shard');
+  assert.match(promoted[0], /case 200:/);
+  assert.match(promoted[0], /case 300:/);
+  assert.equal(session.stats().shards, 2);
+
+  // Constants capture isolation across clearCache / clear(): old program keeps its captured constants.
+  const cache = compileDirectJit.createCache();
+  const bFloat = builder();
+  bFloat.write(
+    'x',
+    bFloat.value({ kind: 'constant', constant: { kind: 'number', value: 12.75 } }, 'number'),
+  );
+  bFloat.delay(1);
+  const oldProg = compileDirectJit([bFloat.instruction(0, 0)], { ...binding, split: true }, cache);
+  assert.ok(oldProg);
+  compileDirectJit.clearCache(cache);
+  const sClear = compileDirectJit.createSession(binding, cache);
+  const bFloat2 = builder();
+  bFloat2.write(
+    'x',
+    bFloat2.value({ kind: 'constant', constant: { kind: 'number', value: 99.5 } }, 'number'),
+  );
+  bFloat2.delay(1);
+  sClear.add([bFloat2.instruction(0, 0)]);
+  const f1 = frame(oldProg, [0, 0, 0, true, 0, 0]);
+  assert.equal(oldProg.run(f1, 1), 'deadline');
+  assert.equal(f1.states[stateNames.indexOf('x')], 12.75);
+  const f2 = frame(sClear, [0, 0, 0, true, 0, 0]);
+  assert.equal(sClear.run(f2, 1), 'deadline');
+  assert.equal(f2.states[stateNames.indexOf('x')], 99.5);
+  session.dispose();
+  sClear.dispose();
+});
+
+test('direct jit merges adjacent if blocks, eliminates dead stores/values, and coalesces state barriers', () => {
+  const b = builder();
+  const cond = b.read('flag');
+  const deadCompute = b.binary('add', b.read('x'), b.constant(123));
+  const deadFlag = b.binary('notEqual', deadCompute, b.constant(0), 'bool');
+  const eleven = b.constant(11);
+  const one = b.constant(1);
+  const twentyTwo = b.constant(22);
+  const seven = b.constant(7);
+  b.operations.push({
+    kind: 'if',
+    condition: cond,
+    yes: {
+      operations: [
+        { kind: 'write', name: 'pc', value: eleven },
+        { kind: 'write', name: 'x', value: one },
+      ],
+    },
+  });
+  b.operations.push({
+    kind: 'if',
+    condition: cond,
+    yes: {
+      operations: [
+        { kind: 'write', name: 'pc', value: twentyTwo },
+        { kind: 'write', name: 'y', value: seven },
+      ],
+    },
+  });
+  void deadFlag;
+  b.delay(1);
+  const instructions = [b.instruction(0, 99)];
+  const program = compileDirectJit(instructions, {
+    ...binding,
+    blockedStates: new Set(['x', 'y']),
+  });
+  assert(program);
+  const src = generated(program);
+  // Two adjacent `if` blocks merged into one `if`, dead pc=11 overwrite eliminated,
+  // dead `x + 123` value eliminated, and BS[0] checks coalesced (pc=1 | x=2 | y=4 => 7).
+  assert.doesNotMatch(src, /123/);
+  assert.doesNotMatch(src, /= 11;/);
+  const ifMatches = src.match(/if \(\(typeof/g) ?? [];
+  assert.equal(ifMatches.length, 1);
+  assert.match(src, /BS\[0\] & 7\b/);
+
+  for (const flag of [true, false]) {
+    for (const blocked of [0, 1 << 1, 1 << 2, (1 << 1) | (1 << 2)]) {
+      const f = frame(program, [0, 5, 6, flag, 0, 0]);
+      f.blockedStates = [blocked];
+      const ref = generic(instructions, f.states, f.memories);
+      const r1 = program.run(f, 5);
+      if (blocked !== 0 && flag) {
+        assert.equal(r1, 'invalidated');
+        assert.equal(f.publishPending, true);
+      } else {
+        assert.equal(r1, ref.run(5));
+        assert.deepEqual(f.states, ref.states);
+      }
+    }
+  }
+});
+
+test('direct jit folds uint32/int32 algebraic identities and caches constant-free helper functions', () => {
+  const b = builder();
+  const x = b.read('x');
+  const masked = b.binary('bitAnd', x, b.constant(0xffff));
+  const shr1 = b.binary('shiftRightUnsigned', masked, b.constant(0));
+  const minus0 = b.binary('subtract', shr1, b.constant(0));
+  const times1 = b.binary('multiply', b.constant(1), minus0);
+  const plus0 = b.binary('add', times1, b.constant(0));
+  b.write('y', plus0);
+  b.delay(1);
+  const program = compileDirectJit([b.instruction(0, 0)], binding);
+  assert(program);
+  const src = generated(program);
+  assert.doesNotMatch(src, /H\.shr/);
+  assert.doesNotMatch(src, /- 0\)/);
+  assert.doesNotMatch(src, /1 \*/);
+  assert.doesNotMatch(src, /\+ 0\)/);
+
+  const f = frame(program, [0, -1, 0, true, 0, 0]);
+  assert.equal(program.run(f, 2), 'deadline');
+  assert.equal(f.states[stateNames.indexOf('y')], 0xffff);
+
+  // Constant-free helper function reuses compiled JSFunction across independent sessions
+  const helperFn = (() => {
+    const fb = builder();
+    const a = fb.value({ kind: 'parameter', index: 0 }, 'number');
+    const c = fb.binary('add', a, fb.constant(7));
+    fb.operations.push({ kind: 'returnValue', value: c });
+    return {
+      kind: 'function',
+      name: 'addSeven',
+      params: [{ name: 'a', type: { kind: 'number' } }],
+      returns: { kind: 'number' },
+      body: { operations: fb.operations },
+    };
+  })();
+  const makeCallInstr = () => {
+    const cb = builder();
+    const res = cb.value(
+      {
+        kind: 'callValue',
+        name: 'addSeven',
+        pure: true,
+        args: [{ kind: 'value', value: cb.read('x') }],
+      },
+      'number',
+    );
+    cb.write('y', res);
+    cb.delay(1);
+    return cb.instruction(0, 0);
+  };
+  const fnBinding = { ...binding, functions: new Map([['addSeven', helperFn]]) };
+  const s1 = compileDirectJit.createSession(fnBinding);
+  const s2 = compileDirectJit.createSession(fnBinding);
+  let helperCompiles = 0;
+  const origFn = Function;
+  globalThis.Function = new Proxy(origFn, {
+    construct(target, args) {
+      const body = args[args.length - 1];
+      if (typeof body === 'string' && body.includes('function(F,a0)')) helperCompiles++;
+      return Reflect.construct(target, args);
+    },
+  });
+  try {
+    s1.add([makeCallInstr()]);
+    s2.add([makeCallInstr()]);
+  } finally {
+    globalThis.Function = origFn;
+  }
+  assert.equal(helperCompiles, 1, 'second session reuses cached constant-free helper function');
+  const f1 = frame(s1, [0, 35, 0, true, 0, 0]);
+  const f2 = frame(s2, [0, 35, 0, true, 0, 0]);
+  s1.run(f1, 2);
+  s2.run(f2, 2);
+  assert.equal(f1.states[stateNames.indexOf('y')], 42);
+  assert.equal(f2.states[stateNames.indexOf('y')], 42);
+  s1.dispose();
+  s2.dispose();
+});
+
+test('direct jit inlines pure-preamble helper guards so hot shards skip cold calls and keep guard slots resident', () => {
+  const guardedFn = (() => {
+    const fb = builder();
+    const a0 = fb.value({ kind: 'parameter', index: 0 }, 'number');
+    const sum = fb.binary('add', a0, fb.constant(1));
+    const limit = fb.read('offset');
+    const cond = fb.binary('greaterThanOrEqual', sum, limit, 'bool');
+    const active = fb.read('flag', 'bool');
+    const guardCond = fb.value(
+      {
+        kind: 'and',
+        left: cond,
+        right: { type: { kind: 'bool' }, body: { operations: [{ kind: 'yield', value: active }] } },
+      },
+      'bool',
+    );
+    const yesOps = [
+      { kind: 'write', resource: 'state', name: 'y', value: sum },
+      { kind: 'write', resource: 'state', name: 'marker', value: fb.constant(99) },
+      { kind: 'write', resource: 'state', name: 'flag', value: fb.constant(false, 'bool') },
+      { kind: 'write', resource: 'state', name: 'x', value: fb.constant(0) },
+    ];
+    fb.operations.push({
+      kind: 'if',
+      condition: guardCond,
+      yes: { operations: yesOps },
+    });
+    fb.operations.push({ kind: 'returnValue', value: sum });
+    return {
+      kind: 'function',
+      name: 'guardedBump',
+      params: [{ name: 'cur', type: { kind: 'number' } }],
+      returns: { kind: 'number' },
+      body: { operations: fb.operations },
+    };
+  })();
+
+  const makeBlock = (pc, nextPc) => {
+    const b = builder();
+    const cur = b.read('x');
+    const next = b.value(
+      {
+        kind: 'callValue',
+        name: 'guardedBump',
+        pure: false,
+        args: [{ kind: 'value', value: cur }],
+      },
+      'number',
+    );
+    b.write('x', next);
+    b.delay(1);
+    return b.instruction(pc, nextPc);
+  };
+  const instructions = [makeBlock(0, 1), makeBlock(1, 2), makeBlock(2, 0)];
+  const fnBinding = {
+    ...hostBinding,
+    split: true,
+    shardSlotLimit: 0,
+    functions: new Map([['guardedBump', guardedFn]]),
+  };
+  const s = compileDirectJit.createSession(fnBinding);
+  const sources = captureFactories(() => s.add(instructions));
+  const stepSrc = sources.find((src) => src.includes('function stepShard'));
+  assert(stepSrc, 'expected sharded step function');
+  // The pure preamble (`sum >= limit && flag`) is emitted inline as an `if (...)` around the C[...] call,
+  // and `ResidentState` keeps guard/caller state slots (`s1`, `s3`, `s4`) in local variables inside stepShard.
+  assert.match(
+    stepSrc,
+    /if \(\([^;\n]*>=\s*s4\) && [^;\n]*\bs3\b[^;\n]*\)\)\s*\{[\s\S]*?C\[\d+\]\(F,/,
+  );
+  assert.match(stepSrc, /\bs1 = S\[1\]/);
+  assert.match(stepSrc, /\bs3 = S\[3\]/);
+  assert.match(stepSrc, /\bs4 = S\[4\]/);
+
+  // Fast path (`sum < limit`) skips slowpath across all 5 steps; slow path (`x` crosses `offset`) runs slowpath once.
+  const fFast = frame(s, [0, 0, 0, true, 100, 0]);
+  fFast.host = hostRecorder(() => fFast.time);
+  assert.equal(s.run(fFast, 5), 'deadline');
+  assert.deepEqual(fFast.states, [2, 5, 0, true, 100, 0]);
+
+  const fSlow = frame(s, [0, 0, 0, true, 3, 0]);
+  fSlow.host = hostRecorder(() => fSlow.time);
+  assert.equal(s.run(fSlow, 5), 'deadline');
+  assert.deepEqual(fSlow.states, [2, 5, 3, false, 3, 99]);
+  s.dispose();
 });

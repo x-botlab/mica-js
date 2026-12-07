@@ -177,7 +177,7 @@ export class Emitter {
    */
   protected bindingFor?: (kind: 'pin' | 'state' | 'memory', name: string) => string | undefined;
   protected directBindingFor?: (
-    kind: 'pin' | 'state' | 'memory',
+    kind: 'pin' | 'state' | 'memory' | 'const' | 'property',
     name: string,
   ) => number | undefined;
   protected hoistConstResistors = false;
@@ -284,6 +284,192 @@ export class Emitter {
   }
   protected valueRegionIsBoolean(region: ValueRegionIR): boolean {
     return regionYieldsKnownBoolean(region.body, this.knownBooleans);
+  }
+  protected reactionValueExpr(binding: 'previous' | 'current'): string {
+    return !this.captureMetadata
+      ? `(reaction !== undefined ? reaction.${binding} : H.reactionValue(reaction, ${quote(binding)}))`
+      : `H.reactionValue(reaction, ${quote(binding)})`;
+  }
+  protected emitDirectStateReadExpr(directIndex: number, bound: string): string {
+    return `(DS !== undefined && DSI[${directIndex}] >= 0 ? DS[DSI[${directIndex}]] : ${bound}.read())`;
+  }
+  protected emitDirectConstReadExpr(directIndex: number, resource: string, name: string): string {
+    return `(DC !== undefined && DCM[${directIndex}] !== 0 ? DC[${directIndex}] : host.read(${this.capture(resource)}, ${this.capture(name)}))`;
+  }
+  protected emitDirectPinSampleExpr(directIndex: number, bound: string): string {
+    return `(DP !== undefined && DP[${directIndex}] !== undefined && DM[DPS[${directIndex}]] === 0 ? DP[${directIndex}].sample : ${bound}.sample())`;
+  }
+  protected emitDirectStateWrite(
+    directIndex: number,
+    bound: string,
+    val: string,
+    maybeObject: boolean,
+  ): void {
+    const objectGuard = maybeObject ? `(typeof ${val} !== "object" || ${val} === null) && ` : '';
+    this.line(
+      `if (DS !== undefined && DST !== undefined) { const si = DSI[${directIndex}], st = DST[${directIndex}]; if (si >= 0 && ${objectGuard}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0)) { DS[si] = ${val}; if (SD !== undefined && SDP !== undefined) { const w = si >>> 5; if (SD[w] === 0) SDP[0]++; SD[w] |= 1 << (si & 31); } else D.markStateDirty(si >>> 5, 1 << (si & 31)); st.version++; if (VE !== undefined) VE[0]++; else D.bumpVersionEpoch(); } else ${bound}.write(${val}); } else ${bound}.write(${val});`,
+    );
+  }
+  protected emitDirectMemoryStore(
+    kind: 'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
+    directIndex: number,
+    bound: string,
+    off: string,
+    val: string,
+  ): void {
+    const size = kind === 'store8' ? 1 : kind.startsWith('store16') ? 2 : 4;
+    const writeStmt =
+      kind === 'store8'
+        ? `MB[${directIndex}][${off}] = ${val};`
+        : kind === 'store16le'
+          ? `MV[${directIndex}].setUint16(${off}, ${val}, true);`
+          : kind === 'store16be'
+            ? `MV[${directIndex}].setUint16(${off}, ${val}, false);`
+            : kind === 'store32le'
+              ? `MV[${directIndex}].setUint32(${off}, ${val}, true);`
+              : `MV[${directIndex}].setUint32(${off}, ${val}, false);`;
+    this.line(
+      `if (MB !== undefined && MB[${directIndex}] !== undefined && MC[${directIndex}] === 0 && (${off} | 0) === ${off} && ${off} >= 0 && ${off} <= ML[${directIndex}] - ${size} && (${val} | 0) === ${val}) { const ms = MS[${directIndex}]; if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) { ${writeStmt} ms.version++; if (VE !== undefined) VE[0]++; else D.bumpVersionEpoch(); } else ${bound}.${kind}(${off}, ${val}); } else ${bound}.${kind}(${off}, ${val});`,
+    );
+  }
+
+  private simpleValueRegion(region: ValueRegionIR): string | undefined {
+    if (this.captureMetadata) return undefined;
+    const ops = region.body.operations;
+    if (ops.length === 0 || ops.length > 8) return undefined;
+    const tail = ops[ops.length - 1]!;
+    if (tail.kind !== 'yield') return undefined;
+    const uses = new Map<number, number>();
+    const bump = (id: number): void => {
+      uses.set(id, (uses.get(id) ?? 0) + 1);
+    };
+    bump(tail.value);
+    for (let i = 0; i < ops.length - 1; i++) {
+      const op = ops[i]!;
+      switch (op.kind) {
+        case 'field':
+        case 'unary':
+        case 'isNone':
+          bump(op.value);
+          break;
+        case 'binary':
+          bump(op.left);
+          bump(op.right);
+          break;
+        case 'constant':
+        case 'localRead':
+        case 'read':
+        case 'readSample':
+        case 'reactionValue':
+        case 'refEqual':
+          break;
+        default:
+          return undefined;
+      }
+    }
+
+    const exprs = new Map<number, string>();
+    const localTypes = new Map<number, ValueTypeIR>();
+    const resolve = (id: number): string => exprs.get(id) ?? value(id);
+    const unaryOps: Record<string, string> = {
+      positive: '+',
+      negate: '-',
+      not: '!',
+      bitNot: '~',
+    };
+
+    for (let i = 0; i < ops.length - 1; i++) {
+      const op = ops[i]!;
+      const node = this.analysis.byOperation.get(op);
+      if (node !== undefined && this.analysis.eliminated.has(node.position)) continue;
+      if (!('result' in op)) return undefined;
+      localTypes.set(op.result, op.type);
+      const count = uses.get(op.result) ?? 0;
+      const repeatable = op.kind === 'constant' || op.kind === 'localRead';
+      if (!repeatable && count !== 1) return undefined;
+      if (node !== undefined && this.analysis.folded.has(node.position)) {
+        const folded = this.analysis.folded.get(node.position);
+        exprs.set(op.result, inlineLiteral(folded) ?? this.capture(folded));
+        continue;
+      }
+      switch (op.kind) {
+        case 'constant': {
+          if (op.constant.kind === 'bytes') return undefined;
+          const cv = this.constant(op.constant);
+          exprs.set(op.result, inlineLiteral(cv) ?? this.capture(cv));
+          break;
+        }
+        case 'localRead':
+          exprs.set(op.result, local(op.local));
+          break;
+        case 'read': {
+          if (op.resource === 'state') {
+            const directIndex = this.directBindingFor?.('state', op.name);
+            if (directIndex === undefined) return undefined;
+            exprs.set(op.result, this.emitDirectStateReadExpr(directIndex, `R[${directIndex}]`));
+            break;
+          }
+          if (op.resource === 'const' || op.resource === 'property') {
+            const directIndex = this.directBindingFor?.(op.resource, op.name);
+            if (directIndex === undefined) return undefined;
+            exprs.set(op.result, this.emitDirectConstReadExpr(directIndex, op.resource, op.name));
+            break;
+          }
+          return undefined;
+        }
+        case 'readSample': {
+          if (op.pin.kind !== 'pin') return undefined;
+          const directIndex = this.directBindingFor?.('pin', op.pin.name);
+          if (directIndex === undefined) return undefined;
+          exprs.set(op.result, this.emitDirectPinSampleExpr(directIndex, `R[${directIndex}]`));
+          break;
+        }
+        case 'reactionValue':
+          exprs.set(op.result, this.reactionValueExpr(op.binding));
+          break;
+        case 'field':
+          if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(op.field)) return undefined;
+          exprs.set(op.result, `${resolve(op.value)}.${op.field}`);
+          break;
+        case 'unary': {
+          const operator = unaryOps[op.operator];
+          if (!operator) return undefined;
+          exprs.set(op.result, `(${operator}${resolve(op.value)})`);
+          break;
+        }
+        case 'binary': {
+          const left = resolve(op.left);
+          const right = resolve(op.right);
+          if (op.operator === 'equal' || op.operator === 'notEqual') {
+            let type = localTypes.get(op.left) ?? this.types.get(op.left);
+            if (type?.kind === 'optional') type = type.inner;
+            const eq =
+              type &&
+              (type.kind === 'number' ||
+                type.kind === 'string' ||
+                type.kind === 'bool' ||
+                type.kind === 'enum')
+                ? `(${left} === ${right})`
+                : `H.equalValues(${left}, ${right})`;
+            exprs.set(op.result, op.operator === 'notEqual' ? `!${eq}` : eq);
+          } else {
+            const operator = binaryOperators[op.operator];
+            if (!operator) return undefined;
+            exprs.set(op.result, `(${left} ${operator} ${right})`);
+          }
+          break;
+        }
+        case 'isNone':
+          exprs.set(op.result, `(${resolve(op.value)} === null)`);
+          break;
+        case 'refEqual':
+          exprs.set(op.result, `(${this.ref(op.left)} === ${this.ref(op.right)})`);
+          break;
+        default:
+          return undefined;
+      }
+    }
+    return resolve(tail.value);
   }
   /** Bound handle for a fixed resource name; parameter refs never bind. */
   private boundRef(kind: 'pin' | 'memory', ref: PinRefIR | MemoryRefIR): string | undefined {
@@ -453,29 +639,35 @@ export class Emitter {
         break;
       }
       case 'read': {
-        const directIndex =
-          operation.resource === 'state'
-            ? this.directBindingFor?.('state', operation.name)
-            : undefined;
-        if (directIndex !== undefined) {
+        if (operation.resource === 'state') {
+          const directIndex = this.directBindingFor?.('state', operation.name);
+          if (directIndex !== undefined) {
+            assign(this.emitDirectStateReadExpr(directIndex, `R[${directIndex}]`));
+            break;
+          }
+          const bound = this.boundName(operation.name);
           assign(
-            `(DS !== undefined && DSI[${directIndex}] >= 0 ? DS[DSI[${directIndex}]] : R[${directIndex}].read())`,
+            bound
+              ? `${bound}.read()`
+              : `host.read(${this.capture(operation.resource)}, ${this.capture(operation.name)})`,
           );
           break;
         }
-        const bound = operation.resource === 'state' ? this.boundName(operation.name) : undefined;
-        assign(
-          bound
-            ? `${bound}.read()`
-            : `host.read(${this.capture(operation.resource)}, ${this.capture(operation.name)})`,
-        );
+        if (operation.resource === 'const' || operation.resource === 'property') {
+          const directIndex = this.directBindingFor?.(operation.resource, operation.name);
+          if (directIndex !== undefined) {
+            assign(this.emitDirectConstReadExpr(directIndex, operation.resource, operation.name));
+            break;
+          }
+        }
+        assign(`host.read(${this.capture(operation.resource)}, ${this.capture(operation.name)})`);
         break;
       }
       case 'parameter':
         assign(`args[${operation.index}]`);
         break;
       case 'reactionValue':
-        assign(`H.reactionValue(reaction, ${quote(operation.binding)})`);
+        assign(this.reactionValueExpr(operation.binding));
         break;
       case 'reactionCapture':
         assign(`H.reactionCapture(reaction, ${operation.index})`);
@@ -555,9 +747,18 @@ export class Emitter {
         this.line(`${local(operation.local)} = ${value(operation.value)};`);
         break;
       case 'write': {
+        const directIndex = this.directBindingFor?.('state', operation.name);
         const bound = this.boundName(operation.name);
-        if (bound) this.line(`${bound}.write(${value(operation.value)});`);
-        else this.line(`host.write(${this.capture(operation.name)}, ${value(operation.value)});`);
+        const val = value(operation.value);
+        if (directIndex !== undefined && bound) {
+          const valueType = this.types.get(operation.value);
+          const maybeObject =
+            valueType === undefined || (valueType.kind !== 'number' && valueType.kind !== 'bool');
+          this.emitDirectStateWrite(directIndex, bound, val, maybeObject);
+          break;
+        }
+        if (bound) this.line(`${bound}.write(${val});`);
+        else this.line(`host.write(${this.capture(operation.name)}, ${val});`);
         break;
       }
       case 'memoryLength': {
@@ -570,11 +771,33 @@ export class Emitter {
       case 'load16be':
       case 'load32le':
       case 'load32be': {
+        const off = value(operation.offset);
+        const directIndex =
+          operation.memory.kind === 'memory'
+            ? this.directBindingFor?.('memory', operation.memory.name)
+            : undefined;
         const bound = this.boundRef('memory', operation.memory);
+        if (directIndex !== undefined && bound) {
+          const size = operation.kind === 'load8' ? 1 : operation.kind.startsWith('load16') ? 2 : 4;
+          const readExpr =
+            operation.kind === 'load8'
+              ? `MB[${directIndex}][${off}]`
+              : operation.kind === 'load16le'
+                ? `MV[${directIndex}].getUint16(${off}, true)`
+                : operation.kind === 'load16be'
+                  ? `MV[${directIndex}].getUint16(${off}, false)`
+                  : operation.kind === 'load32le'
+                    ? `MV[${directIndex}].getUint32(${off}, true)`
+                    : `MV[${directIndex}].getUint32(${off}, false)`;
+          assign(
+            `(MB !== undefined && MB[${directIndex}] !== undefined && (${off} | 0) === ${off} && ${off} >= 0 && ${off} <= ML[${directIndex}] - ${size} ? ${readExpr} : ${bound}.${operation.kind}(${off}))`,
+          );
+          break;
+        }
         assign(
           bound
-            ? `${bound}.${operation.kind}(${value(operation.offset)})`
-            : `host.load(${quote(operation.kind)}, ${this.ref(operation.memory)}, ${value(operation.offset)})`,
+            ? `${bound}.${operation.kind}(${off})`
+            : `host.load(${quote(operation.kind)}, ${this.ref(operation.memory)}, ${off})`,
         );
         break;
       }
@@ -583,14 +806,21 @@ export class Emitter {
       case 'store16be':
       case 'store32le':
       case 'store32be': {
+        const off = value(operation.offset);
+        const val = value(operation.value);
+        const directIndex =
+          operation.memory.kind === 'memory'
+            ? this.directBindingFor?.('memory', operation.memory.name)
+            : undefined;
         const bound = this.boundRef('memory', operation.memory);
-        if (bound)
-          this.line(
-            `${bound}.${operation.kind}(${value(operation.offset)}, ${value(operation.value)});`,
-          );
+        if (directIndex !== undefined && bound) {
+          this.emitDirectMemoryStore(operation.kind, directIndex, bound, off, val);
+          break;
+        }
+        if (bound) this.line(`${bound}.${operation.kind}(${off}, ${val});`);
         else
           this.line(
-            `host.store(${quote(operation.kind)}, ${this.ref(operation.memory)}, ${value(operation.offset)}, ${value(operation.value)});`,
+            `host.store(${quote(operation.kind)}, ${this.ref(operation.memory)}, ${off}, ${val});`,
           );
         break;
       }
@@ -609,9 +839,7 @@ export class Emitter {
             ? this.directBindingFor?.('pin', operation.pin.name)
             : undefined;
         if (directIndex !== undefined) {
-          assign(
-            `(DP !== undefined && DP[${directIndex}] !== undefined && DM[DPS[${directIndex}]] === 0 ? DP[${directIndex}].sample : R[${directIndex}].sample())`,
-          );
+          assign(this.emitDirectPinSampleExpr(directIndex, `R[${directIndex}]`));
           break;
         }
         const bound = this.boundRef('pin', operation.pin);
@@ -750,6 +978,16 @@ export class Emitter {
       case 'and':
       case 'or': {
         const slot = value(operation.result);
+        if (!this.captureMetadata && this.valueRegionIsBoolean(operation.right)) {
+          const rightExpr = this.simpleValueRegion(operation.right);
+          if (rightExpr !== undefined) {
+            const operator = operation.kind === 'and' ? '&&' : '||';
+            this.line(
+              `const ${slot} = (${this.boolTest(operation.left)} ${operator} ${rightExpr});`,
+            );
+            break;
+          }
+        }
         this.line(`let ${slot} = ${this.boolTest(operation.left)};`);
         this.block(`if (${operation.kind === 'or' ? '!' : ''}${slot})`, () => {
           this.valueRegion(operation.right, slot, [...path, 'right']);
@@ -763,6 +1001,14 @@ export class Emitter {
       }
       case 'select': {
         const slot = value(operation.result);
+        const yesExpr = this.simpleValueRegion(operation.yes);
+        const noExpr = yesExpr === undefined ? undefined : this.simpleValueRegion(operation.no);
+        if (yesExpr !== undefined && noExpr !== undefined) {
+          this.line(
+            `const ${slot} = (${this.boolTest(operation.condition)} ? ${yesExpr} : ${noExpr});`,
+          );
+          break;
+        }
         this.line(`let ${slot};`);
         this.block(`if (${this.boolTest(operation.condition)})`, () =>
           this.valueRegion(operation.yes, slot, [...path, 'yes']),

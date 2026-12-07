@@ -1,0 +1,2333 @@
+import type {
+  DirectJitArtifactCache,
+  DirectJitArtifactCacheStats,
+  DirectJitBinding,
+  DirectJitCache,
+  DirectJitCacheStats,
+  DirectJitDelay,
+  DirectJitEmitStats,
+  DirectJitFrame,
+  DirectJitInstruction,
+  DirectJitProgram,
+  DirectJitReason,
+  DirectJitRunResult,
+  DirectJitSession,
+  DirectJitSessionStats,
+  DirectJitShareRejectedStats,
+} from '../types.js';
+import { analyzeBody } from '../analysis.js';
+import {
+  DIRECT_SHARD_SIZE,
+  MONOLITH_CODE_LIMIT,
+  SHARD_CODE_BUDGET,
+  constantsOf,
+  helpers,
+  unsupported,
+  validIndex,
+} from './helpers.js';
+import { Instruction, type ResolveFunction } from './instruction.js';
+import {
+  type ArtifactBindingContext,
+  type ArtifactCacheState,
+  type BindingFingerprint,
+  type CachedInstruction,
+  type DelayFingerprint,
+  type DirectJitCacheState,
+  type LoopStampResult,
+  type ResidentResume,
+  type ResidentShard,
+  type ResidentStep,
+  type SessionRoute,
+  type ShareCandidateEntry,
+  type ShareCategory,
+  type ShareStamp,
+  type SharedRoute,
+  type SharedVariant,
+  type SpanStampResult,
+  type StatelessSessionDispatcher,
+  artifactBindingContext,
+  artifactCapture,
+  artifactShardFactory,
+  artifactState,
+  artifactUsable,
+  attachArtifact,
+  bindingFingerprint,
+  cacheState,
+  clearCacheState,
+  clearResistorSlots,
+  createDirectJitArtifactCache,
+  createDirectJitCache,
+  defaultArtifactCache,
+  delayFingerprint,
+  directJitSessions,
+  insertArtifactInstruction,
+  isSharedRoute,
+  privateArtifactKey,
+  readLoop,
+  readShare,
+  readSpan,
+  reuseArtifactInstruction,
+  sameBinding,
+  sameDelay,
+  sameLoop,
+  sameRegion,
+  sameSessionRoute,
+  sameShare,
+  sameSpan,
+  shareKeyText,
+} from './artifacts.js';
+import {
+  buildEntryChains,
+  compileResidentShard,
+  emitStats,
+  monolithicProgram,
+  refreshShard,
+  residentProgram,
+  residentShardProgram,
+  resourceNames,
+  sameInstructions,
+  shardCanAccept,
+  shardProgram,
+  sharedBodyProgram,
+  stagedEntryProgram,
+  syncResidentShards,
+} from './shards.js';
+import {
+  type InstalledWrapper,
+  type LoopPlan,
+  type OptimizedStepFactory,
+  type PreparedTiming,
+  type SpanMember,
+  type SpanPlan,
+  type TimingGuard,
+  type TimingWrite,
+  barrierWords,
+  guardRegion,
+  guardedTimingTail,
+  loopProof,
+  loopStepSource,
+  sameOptimizationPlan,
+  spanPrefixProof,
+  spanStepSource,
+} from './optimizations.js';
+
+export interface DirectJitCompiler {
+  (
+    instructions: readonly DirectJitInstruction[],
+    binding: DirectJitBinding,
+    cache?: DirectJitCache,
+  ): DirectJitProgram | undefined;
+  createCache(): DirectJitCache;
+  /** Create a bounded artifact cache shared by sessions and boards. */
+  createArtifactCache(): DirectJitArtifactCache;
+  /** Create or replace the single incremental session attached to a cache. */
+  createSession(
+    binding: DirectJitBinding,
+    cache?: DirectJitCache,
+    artifactCache?: DirectJitArtifactCache,
+  ): DirectJitSession;
+  clearCache(cache: DirectJitCache): void;
+  cacheStats(cache: DirectJitCache): DirectJitCacheStats;
+  /** Drop artifact reuse without touching live sessions or their compiled functions. */
+  clearArtifactCache(cache: DirectJitArtifactCache): void;
+  artifactCacheStats(cache: DirectJitArtifactCache): DirectJitArtifactCacheStats;
+}
+
+/** Inputs have already passed model validation and contextual binding. */
+function compileDirectJitProgram(
+  instructions: readonly DirectJitInstruction[],
+  binding: DirectJitBinding,
+  suppliedCache?: DirectJitCache,
+): DirectJitProgram | undefined {
+  if (!validIndex(binding.pc.index) || binding.states.get(binding.pc.name) !== binding.pc.index)
+    return undefined;
+  const cache = suppliedCache ?? createDirectJitCache();
+  // A full-program build owns and reorders the same shard set, so an incremental session
+  // must stop dispatching before the cache is reconciled.
+  directJitSessions.get(cache)?.dispose();
+  const state = cacheState(cache);
+  const fingerprint = bindingFingerprint(binding);
+  if (state.binding !== undefined && !sameBinding(state.binding, fingerprint)) {
+    // Slot indices are embedded in every emitted body. A layout change invalidates all of
+    // them, but old programs retain their own frozen constant table and stay self-contained.
+    state.stats.invalidatedBlocks += state.entries.size;
+    state.entries.clear();
+    state.constants = [];
+    clearResistorSlots(state);
+    state.functions.clear();
+    state.shards.length = 0;
+    state.nextResume = 1;
+    state.nextShard = 1;
+  }
+  state.binding = fingerprint;
+  const capture = artifactCapture(state);
+  const resistorSlot = (pin: string, resistance: number): number => {
+    const key = `${pin}\0${resistance}`;
+    let slot = state.resistorSlots.get(key);
+    if (slot === undefined) {
+      slot = state.resistorSlots.size;
+      state.resistorSlots.set(key, slot);
+    }
+    return slot;
+  };
+  const resolveFunction: ResolveFunction = (name) => {
+    const cached = state.functions.get(name);
+    if (cached === null) throw unsupported;
+    if (cached !== undefined) return cached;
+    // A rejected or cyclic callee rejects its caller before any instruction executes.
+    state.functions.set(name, null);
+    const fn = binding.functions?.get(name);
+    if (fn === undefined) throw unsupported;
+    const constants: unknown[] = [];
+    const captureLocal = (value: unknown): string => `C[${constants.push(value) - 1}]`;
+    const body = new Instruction(
+      binding,
+      captureLocal,
+      resistorSlot,
+      (callee) => {
+        const nested = resolveFunction(callee);
+        return { ...nested, target: captureLocal(nested.run) };
+      },
+      fn,
+    );
+    const run = body.compileFunction(constants);
+    state.helperBytes += body.functionSourceSize;
+    const compiled = { target: capture(run), run, body, fn };
+    state.functions.set(name, compiled);
+    return compiled;
+  };
+  const entries: Instruction[] = [];
+  const active = new Map<number, Instruction>();
+  const seen = new Set<number>();
+  for (const instruction of instructions) {
+    if (!Number.isFinite(instruction.pc) || seen.has(instruction.pc)) continue;
+    // Even an unsupported first occurrence owns this PC, matching runtime lookup.
+    seen.add(instruction.pc);
+    if (!Number.isFinite(instruction.nextPc)) {
+      if (state.entries.delete(instruction.pc)) state.stats.invalidatedBlocks++;
+      continue;
+    }
+    const delay = delayFingerprint(binding.delayLoops?.get(instruction.pc));
+    const cached = state.entries.get(instruction.pc);
+    let compiled: Instruction | undefined;
+    let resumeId = cached?.resumeId;
+    if (
+      cached !== undefined &&
+      cached.body === instruction.body &&
+      cached.nextPc === instruction.nextPc &&
+      sameDelay(cached.delay, delay)
+    ) {
+      compiled = cached.instruction;
+      if (compiled !== undefined) compiled.resumeId = resumeId ?? 0;
+      // A full build has no mark candidates: keep cached bodies but drop stale sharing and
+      // span/loop metadata so a later session cannot route through a plan this build lacks.
+      if (
+        cached.share !== undefined ||
+        cached.shareInvalid ||
+        cached.span !== undefined ||
+        cached.spanInvalid ||
+        cached.loop !== undefined ||
+        cached.loopInvalid
+      )
+        state.entries.set(instruction.pc, {
+          ...cached,
+          share: undefined,
+          shareInvalid: false,
+          span: undefined,
+          spanInvalid: false,
+          loop: undefined,
+          loopInvalid: false,
+        });
+      state.stats.reusedBlocks++;
+    } else {
+      if (cached !== undefined) state.stats.invalidatedBlocks++;
+      try {
+        compiled = new Instruction(binding, capture, resistorSlot, resolveFunction).compile(
+          instruction,
+        );
+      } catch (error) {
+        if (error !== unsupported) throw error;
+        compiled = undefined;
+      }
+      if (compiled?.duration !== undefined && resumeId === undefined) resumeId = state.nextResume++;
+      if (compiled !== undefined) compiled.resumeId = resumeId ?? 0;
+      state.entries.set(instruction.pc, {
+        body: instruction.body,
+        nextPc: instruction.nextPc,
+        delay,
+        instruction: compiled,
+        artifactHit: false,
+        resumeId,
+        share: undefined,
+        shareInvalid: false,
+        span: undefined,
+        spanInvalid: false,
+        loop: undefined,
+        loopInvalid: false,
+      });
+      state.stats.compiledBlocks++;
+    }
+    // A full build owns a private constant pool. Its instructions get unique identities so a
+    // cached shard source can never bind constants from a different private pool.
+    if (compiled !== undefined && compiled.artifactKey === '')
+      compiled.artifactKey = privateArtifactKey(compiled);
+    if (compiled !== undefined) {
+      entries.push(compiled);
+      active.set(compiled.pcValue, compiled);
+    }
+  }
+  if (!entries.length) return undefined;
+  let localCount = 0;
+  for (const entry of entries) if (entry.slots.length > localCount) localCount = entry.slots.length;
+  const registers = Array.from({ length: localCount }, (_, index) => `v${index}`);
+  const options = binding as DirectJitBinding & {
+    readonly split?: boolean;
+    readonly shardSize?: number;
+    readonly shardSlotLimit?: number;
+  };
+  const shardSize =
+    validIndex(options.shardSize) && options.shardSize > 0 ? options.shardSize : DIRECT_SHARD_SIZE;
+  // A supplied cache makes the split form resident: instruction bodies and shard functions stay
+  // alive while each build only assembles a fresh dispatcher over the current shard set.
+  if (options.split === true && suppliedCache !== undefined)
+    return residentProgram(
+      state,
+      entries,
+      binding,
+      shardSize,
+      state.artifact ?? artifactState(defaultArtifactCache),
+      artifactBindingContext(binding, fingerprint),
+    );
+  // An explicit slot limit keeps the historical slot-based switch; otherwise the emitted
+  // source size decides, because register reuse makes slot counts wildly optimistic.
+  const slotLimit = validIndex(options.shardSlotLimit) ? options.shardSlotLimit : undefined;
+  const split =
+    options.split === true &&
+    (slotLimit === undefined
+      ? entries.reduce((sum, entry) => sum + entry.size, 0) > MONOLITH_CODE_LIMIT
+      : entries.reduce((sum, entry) => sum + entry.slots.length, 0) > slotLimit);
+  const lines = split
+    ? shardProgram(entries, binding, shardSize)
+    : monolithicProgram(entries, binding, registers);
+  // Only compiler templates/indices and compiler-validated primitive number, boolean and
+  // JSON-encoded string literals enter source; every other IR value stays closure data in C.
+  const factory = new Function(
+    'C',
+    'H',
+    split
+      ? `"use strict";\n${lines.join('\n')}\nreturn run;`
+      : `"use strict"; return (${lines.join('\n')});`,
+  ) as (
+    constants: readonly unknown[],
+    runtimeHelpers: typeof helpers,
+  ) => (frame: DirectJitFrame, deadline: number) => DirectJitReason;
+  const shardCount = lines.filter((line) => line.startsWith('function stepShard')).length;
+  const program = {
+    // Indices captured by cached instructions remain stable for this cache. The program owns
+    // a frozen snapshot so later incremental builds can keep appending without mutating it.
+    run: factory(Object.freeze([...state.constants]), helpers),
+    shards: split ? shardCount : 1,
+    // Every PC this program can dispatch. The runtime keeps executing an older program
+    // while it still contains the current PC: translation only ever adds cache entries, so
+    // existing bodies never change and only the missing PCs justify a rebuild.
+    pcs: Object.freeze(entries.map((entry) => entry.pcValue)),
+    localCount,
+    readStates: resourceNames(entries, 'readStates'),
+    writeStates: resourceNames(entries, 'writeStates'),
+    readMemories: resourceNames(entries, 'readMemories'),
+    writeMemories: resourceNames(entries, 'writeMemories'),
+  } satisfies DirectJitProgram;
+  // Diagnostic only, and non-enumerable so the published shape of a program is unchanged.
+  Object.defineProperty(program, 'emitStats', { value: emitStats(entries) });
+  return Object.freeze(program);
+}
+
+export const compileDirectJit: DirectJitCompiler = Object.assign(compileDirectJitProgram, {
+  createCache: createDirectJitCache,
+  createArtifactCache: createDirectJitArtifactCache,
+  createSession(
+    binding: DirectJitBinding,
+    cache?: DirectJitCache,
+    artifactCache?: DirectJitArtifactCache,
+  ): DirectJitSession {
+    return createDirectJitSession(binding, cache, artifactCache);
+  },
+  clearCache(cache: DirectJitCache): void {
+    directJitSessions.get(cache)?.dispose();
+    clearCacheState(cacheState(cache));
+  },
+  cacheStats(cache: DirectJitCache): DirectJitCacheStats {
+    const state = cacheState(cache);
+    return Object.freeze({ ...state.stats, entries: state.entries.size });
+  },
+  clearArtifactCache(cache: DirectJitArtifactCache): void {
+    const artifact = artifactState(cache);
+    artifact.instructions.clear();
+    artifact.instructionCount = 0;
+    artifact.instructionSourceUnits = 0;
+    artifact.shards.clear();
+    artifact.shardSourceUnits = 0;
+    artifact.dispatchers.clear();
+    artifact.stats.clears++;
+  },
+  artifactCacheStats(cache: DirectJitArtifactCache): DirectJitArtifactCacheStats {
+    const artifact = artifactState(cache);
+    return Object.freeze({
+      ...artifact.stats,
+      instructionEntries: artifact.instructionCount,
+      shardEntries: artifact.shards.size,
+      sourceUnits: artifact.shardSourceUnits,
+    });
+  },
+});
+
+/** One instruction record staged by an incremental commit. */
+interface StagedChange {
+  readonly pc: number;
+  /** Non-finite `nextPc` removes the cache record instead of adding one. */
+  readonly remove: boolean;
+  readonly record: CachedInstruction | undefined;
+  /** True when the instruction body was emitted or the cached record was rebuilt. */
+  readonly changed: boolean;
+  /** True when only the share marker changed and the compiled body was reused. */
+  readonly metadataOnly: boolean;
+}
+
+interface SessionCounters {
+  batches: number;
+  routeInstalls: number;
+  routeRemovals: number;
+  compiledShards: number;
+  reusedShards: number;
+  compiledBlocks: number;
+  reusedBlocks: number;
+  artifactInstructionHits: number;
+  artifactInstructionMisses: number;
+  invalidatedBlocks: number;
+  bodyBytes: number;
+  shardBytes: number;
+  dispatcherBytes: number;
+  helperBytes: number;
+  sharedBodies: number;
+  sharedBytes: number;
+  shareReusedBodies: number;
+  shareReusedRoutes: number;
+  spansInstalled: number;
+  spansRejected: number;
+  loopsInstalled: number;
+  loopsRejected: number;
+}
+
+/** Delay maps are not part of the binding fingerprint: entries carry their own snapshots. */
+function bindingWithDelays(
+  binding: DirectJitBinding,
+  delays: ReadonlyMap<number, DirectJitDelay> | undefined,
+): DirectJitBinding {
+  const rest = { ...binding };
+  delete rest.delayLoops;
+  return delays === undefined ? rest : { ...rest, delayLoops: delays };
+}
+
+function sessionShardSize(binding: DirectJitBinding): number {
+  const size = binding.shardSize;
+  return validIndex(size) && size > 0 ? size : DIRECT_SHARD_SIZE;
+}
+
+/**
+ * Fixed dispatcher shared by every revision of one session. Routes, continuations and status
+ * sets are mutable maps/sets captured by the generated function, so a new instruction only
+ * changes lookups; the generated source and its shape never change after creation.
+ */
+function artifactSessionDispatcher(
+  artifact: ArtifactCacheState,
+  pcIndex: number,
+): { readonly fn: StatelessSessionDispatcher; readonly bytes: number } {
+  const cached = artifact.dispatchers.get(pcIndex);
+  if (cached !== undefined) return cached;
+  const source = [
+    '"use strict";',
+    'function run(ROUTES, RESUME, REJECTED, ISOLATED, STATE, F, deadline) {',
+    'const S = F.states;',
+    'const C = STATE.constants;',
+    'if (F.time >= deadline) return "deadline";',
+    'let pc;',
+    'if (F.resume !== 0) {',
+    'if (F.due >= deadline) { F.time = deadline; return "deadline"; }',
+    'F.time = Math.max(F.time, F.due);',
+    'const resume = F.resume;',
+    'const resumed = RESUME.get(resume);',
+    'if (resumed === undefined) throw new TypeError("Unknown direct JIT continuation");',
+    'const next = resumed(F, resume, C);',
+    'if (typeof next !== "number") return next;',
+    'if (ISOLATED.has(next)) return "invalidated";',
+    'pc = next;',
+    '} else {',
+    'if (F.stopAfterInstruction) return "invalidated";',
+    `pc = S[${pcIndex}]; if (!(typeof pc === "number" && pc < Infinity && pc > -Infinity)) H.checkPc(pc);`,
+    '}',
+    'while (true) {',
+    'const route = ROUTES.get(pc);',
+    'if (route === undefined) return REJECTED.has(pc) ? "fallback" : "untranslated";',
+    'const next = typeof route === "function" ? route(F, deadline, pc, C) : route.step(F, deadline, route.nextPc, C);',
+    'if (typeof next !== "number") return next;',
+    'pc = next;',
+    '}',
+    '}',
+    'return run;',
+  ].join('\n');
+  const factory = new Function('H', source) as (
+    runtimeHelpers: typeof helpers,
+  ) => StatelessSessionDispatcher;
+  const entry = { fn: factory(helpers), bytes: source.length };
+  artifact.dispatchers.set(pcIndex, entry);
+  return entry;
+}
+
+const STAGING_HOT_THRESHOLD = 4;
+const STAGING_HOT_MIN_HITS = 2;
+const STAGING_HOT_SEAL_BYTES = 16_000;
+const STAGING_FLUSH_COUNT = 24;
+const STAGING_FLUSH_BYTES = 64_000;
+
+interface StagedEntryRecord {
+  readonly instruction: Instruction;
+  hits: number;
+  readonly rawStep: ResidentStep;
+  step: ResidentStep;
+  readonly resume: ResidentResume | undefined;
+}
+
+export class DirectJitSessionImpl implements DirectJitSession {
+  private readonly routes = new Map<number, SessionRoute>();
+  private readonly traces = new Map<number, () => void>();
+  private readonly resumes = new Map<number, ResidentResume>();
+  private readonly rejected = new Set<number>();
+  private readonly isolated = new Set<number>();
+  private readonly owners = new Map<number, ResidentShard>();
+  private readonly stagedEntries = new Map<number, StagedEntryRecord>();
+  private stagedBytes = 0;
+  private nextStagedId = 1;
+  /** Shared bodies and their live route membership, reclassified only on commits. */
+  private readonly sharedVariants: SharedVariant[] = [];
+  private readonly variantsByKey = new Map<string, SharedVariant[]>();
+  private readonly sharedRoutes = new Map<number, SharedRoute>();
+  private readonly shareStates = new Map<number, ShareCategory>();
+  /** Current valid share marker index, used to recompute only affected physical keys. */
+  private readonly candidateKeys = new Map<number, string>();
+  private readonly candidatesByKey = new Map<string, Set<number>>();
+  private readonly shareRejected: { -readonly [K in keyof DirectJitShareRejectedStats]: number } = {
+    missing: 0,
+    invalid: 0,
+    single: 0,
+    ir: 0,
+    delay: 0,
+    isolated: 0,
+    context: 0,
+  };
+  private nextSharedVariant = 1;
+  private readonly counters: SessionCounters = {
+    batches: 0,
+    routeInstalls: 0,
+    routeRemovals: 0,
+    compiledShards: 0,
+    reusedShards: 0,
+    compiledBlocks: 0,
+    reusedBlocks: 0,
+    artifactInstructionHits: 0,
+    artifactInstructionMisses: 0,
+    invalidatedBlocks: 0,
+    bodyBytes: 0,
+    shardBytes: 0,
+    dispatcherBytes: 0,
+    helperBytes: 0,
+    sharedBodies: 0,
+    sharedBytes: 0,
+    shareReusedBodies: 0,
+    shareReusedRoutes: 0,
+    spansInstalled: 0,
+    spansRejected: 0,
+    loopsInstalled: 0,
+    loopsRejected: 0,
+  };
+  /** Mutable execution counters shared with generated span/loop routes. */
+  private readonly runtimeCounters = { spanRuns: 0, loopRounds: 0 };
+  /** One installed optimized route per logical PC; the normal step stays callable. */
+  private readonly wrappers = new Map<number, InstalledWrapper>();
+  private readonly spanStates = new Map<number, 'installed' | 'rejected'>();
+  private readonly loopStates = new Map<number, 'installed' | 'rejected'>();
+  private readonly loopCandidates = new Set<number>();
+  private readonly spanCandidates = new Set<number>();
+  private nextOptimizedId = 1;
+  private timing: PreparedTiming | undefined;
+  private timingValid = true;
+  private delays: ReadonlyMap<number, DirectJitDelay> | undefined;
+  private compileBinding: DirectJitBinding;
+  private localSlots = 0;
+  private sessionPcs: readonly number[] | undefined = Object.freeze([]);
+  private emitStatsValue: DirectJitEmitStats | undefined = undefined;
+  private closed = false;
+  private readonly runDispatcher: StatelessSessionDispatcher;
+
+  constructor(
+    private readonly cache: DirectJitCache,
+    private readonly state: DirectJitCacheState,
+    private readonly binding: DirectJitBinding,
+    private readonly fingerprint: BindingFingerprint,
+    private readonly artifactCache: DirectJitArtifactCache,
+    private readonly artifact: ArtifactCacheState,
+    private readonly artifactBinding: ArtifactBindingContext,
+  ) {
+    this.delays = binding.delayLoops;
+    this.compileBinding = bindingWithDelays(binding, this.delays);
+    const dispatcher = artifactSessionDispatcher(artifact, binding.pc.index);
+    this.runDispatcher = dispatcher.fn;
+    this.counters.dispatcherBytes = dispatcher.bytes;
+    const helperBefore = this.state.helperBytes;
+    this.prepareTiming();
+    for (const pc of this.state.entries.keys()) this.indexOptimizationCandidate(pc);
+    // A cache may have been populated by full builds under another delay map. Their bodies
+    // carry a delay snapshot, so reconcile it before the first shard adopts the entries.
+    const initial = this.reconcileDelays(this.delays);
+    if (initial.size) this.applyEntryChanges(initial);
+    this.counters.helperBytes += this.state.helperBytes - helperBefore;
+    this.rebuildAll();
+    this.emitStatsValue = undefined;
+  }
+
+  get sessionFingerprint(): BindingFingerprint {
+    return this.fingerprint;
+  }
+
+  get sessionArtifactCache(): DirectJitArtifactCache {
+    return this.artifactCache;
+  }
+
+  get isDisposed(): boolean {
+    return this.closed;
+  }
+
+  get localCount(): number {
+    return this.localSlots;
+  }
+
+  get shardCount(): number {
+    return this.closed ? 0 : this.state.shards.length;
+  }
+
+  get routeCount(): number {
+    return this.routes.size;
+  }
+
+  get pcs(): readonly number[] {
+    if (this.sessionPcs === undefined)
+      this.sessionPcs = Object.freeze([...this.routes.keys()].sort((a, b) => a - b));
+    return this.sessionPcs;
+  }
+
+  get emitStats(): DirectJitEmitStats {
+    if (this.emitStatsValue === undefined) this.refreshEmitStats();
+    return this.emitStatsValue!;
+  }
+
+  has(pc: number): boolean {
+    return !this.closed && this.routes.has(pc);
+  }
+
+  installTrace(
+    pc: number,
+    attempt: (frame: DirectJitFrame, deadline: number) => number | undefined,
+    internalEntries = false,
+  ): ReturnType<DirectJitSession['installTrace']> {
+    const normal = this.routes.get(pc);
+    if (!normal || this.isolated.has(pc) || this.wrappers.has(pc) || this.traces.has(pc))
+      return undefined;
+    // Only a proven hot loop requests internal back edges. A private copy keeps
+    // the cached shard and its suspended suffixes usable by other sessions.
+    const patched = new Map<number, SessionRoute>();
+    let fallback = normal;
+    if (internalEntries) {
+      const shard = this.owners.get(pc);
+      if (shard?.functions?.step === normal && shard.entries.length > 0) {
+        if (shard.entries.some((entry) => this.traces.has(entry.pcValue))) return undefined;
+        const lines = residentShardProgram(shard, this.compileBinding, pc);
+        const source = `"use strict";\n${lines.join('\n')}\nreturn stepShard${shard.id};`;
+        const factory = new Function('H', source) as (runtime: typeof helpers) => ResidentStep;
+        fallback = factory(helpers);
+        this.counters.compiledShards++;
+        this.counters.shardBytes += source.length;
+        for (const entry of shard.entries) {
+          if (this.routes.get(entry.pcValue) === normal) patched.set(entry.pcValue, fallback);
+        }
+      }
+    }
+    const step: ResidentStep = (frame, deadline, at, constants) =>
+      attempt(frame, deadline) ??
+      (typeof fallback === 'function'
+        ? fallback(frame, deadline, at, constants)
+        : fallback.step(frame, deadline, fallback.nextPc, constants));
+    patched.set(pc, step);
+    let active = true;
+    const dispose = () => {
+      if (!active) return;
+      active = false;
+      for (const [entry, replacement] of patched) {
+        if (this.routes.get(entry) === replacement) this.routes.set(entry, normal);
+        this.traces.delete(entry);
+      }
+    };
+    for (const [entry, replacement] of patched) {
+      this.traces.set(entry, dispose);
+      this.routes.set(entry, replacement);
+    }
+    return {
+      get active() {
+        return active;
+      },
+      dispose,
+    };
+  }
+
+  private detachTraces(): void {
+    for (const dispose of this.traces.values()) dispose();
+  }
+
+  run(frame: DirectJitFrame, deadline: number): DirectJitRunResult {
+    if (this.closed) return 'untranslated';
+    return this.runDispatcher(
+      this.routes,
+      this.resumes,
+      this.rejected,
+      this.isolated,
+      this.state,
+      frame,
+      deadline,
+    );
+  }
+
+  add(instructions: readonly DirectJitInstruction[]): void {
+    this.assertActive();
+    const helperBefore = this.state.helperBytes;
+    const seen = new Set<number>();
+    const staged = new Map<number, StagedChange>();
+    let sharingTouched = false;
+    for (const instruction of instructions) {
+      if (!Number.isFinite(instruction.pc) || seen.has(instruction.pc)) continue;
+      seen.add(instruction.pc);
+      const cached = this.state.entries.get(instruction.pc);
+      if (cached !== undefined && (cached.share !== undefined || cached.shareInvalid))
+        sharingTouched = true;
+      if (!Number.isFinite(instruction.nextPc)) {
+        // The first occurrence of a PC owns it even when that occurrence deletes the entry.
+        staged.set(instruction.pc, {
+          pc: instruction.pc,
+          remove: true,
+          record: undefined,
+          changed: true,
+          metadataOnly: false,
+        });
+        continue;
+      }
+      const delay = delayFingerprint(this.delays?.get(instruction.pc));
+      const marker = readShare(instruction.share);
+      const span = readSpan(instruction.span, instruction.pc);
+      const loop = readLoop(instruction.loop);
+      if (instruction.share !== undefined || marker.invalid) sharingTouched = true;
+      if (
+        cached !== undefined &&
+        cached.body === instruction.body &&
+        cached.nextPc === instruction.nextPc &&
+        cached.requiresBatchFallback === instruction.requiresBatchFallback &&
+        sameDelay(cached.delay, delay)
+      ) {
+        const compiled = cached.instruction;
+        if (compiled !== undefined) compiled.resumeId = cached.resumeId ?? 0;
+        const sameMarkers =
+          sameSpan(cached.span, span.span) &&
+          cached.spanInvalid === span.invalid &&
+          sameLoop(cached.loop, loop.loop) &&
+          cached.loopInvalid === loop.invalid;
+        if (
+          sameShare(cached.share, marker.share) &&
+          cached.shareInvalid === marker.invalid &&
+          sameMarkers
+        ) {
+          staged.set(instruction.pc, {
+            pc: instruction.pc,
+            remove: false,
+            record: cached,
+            changed: false,
+            metadataOnly: false,
+          });
+        } else if (cached.share !== undefined) {
+          // Leaving a shared group must not expose the old normal continuation id again:
+          // a suspended frame keeps its old function, and the independent route gets a new id.
+          staged.set(instruction.pc, {
+            pc: instruction.pc,
+            remove: false,
+            record: this.compileRecord(instruction, delay, marker, span, loop),
+            changed: true,
+            metadataOnly: false,
+          });
+        } else {
+          sharingTouched = true;
+          staged.set(instruction.pc, {
+            pc: instruction.pc,
+            remove: false,
+            record: {
+              ...cached,
+              share: marker.share,
+              shareInvalid: marker.invalid,
+              span: span.span,
+              spanInvalid: span.invalid,
+              loop: loop.loop,
+              loopInvalid: loop.invalid,
+            },
+            changed: false,
+            metadataOnly: true,
+          });
+        }
+        continue;
+      }
+      staged.set(instruction.pc, {
+        pc: instruction.pc,
+        remove: false,
+        record: this.compileRecord(instruction, delay, marker, span, loop),
+        changed: true,
+        metadataOnly: false,
+      });
+    }
+    if (!staged.size) {
+      this.counters.batches++;
+      return;
+    }
+    // Entry and shard commits happen only after every body compiled; a non-`unsupported`
+    // exception therefore leaves the previous route table intact.
+    this.commitChanges(staged, sharingTouched);
+    this.counters.helperBytes += this.state.helperBytes - helperBefore;
+    this.counters.batches++;
+  }
+
+  remove(pcs: readonly number[]): void {
+    this.assertActive();
+    const seen = new Set<number>();
+    const staged = new Map<number, StagedChange>();
+    for (const pc of pcs) {
+      if (!Number.isFinite(pc) || seen.has(pc)) continue;
+      seen.add(pc);
+      if (!this.state.entries.has(pc)) continue;
+      staged.set(pc, {
+        pc,
+        remove: true,
+        record: undefined,
+        changed: true,
+        metadataOnly: false,
+      });
+    }
+    if (!staged.size) return;
+    this.commitChanges(staged, false);
+  }
+
+  updateDelays(delays?: ReadonlyMap<number, DirectJitDelay>): void {
+    this.assertActive();
+    const effective = delays ?? this.binding.delayLoops;
+    if (
+      (this.delays === undefined || this.delays.size === 0) &&
+      (effective === undefined || effective.size === 0)
+    ) {
+      this.delays = effective;
+      return;
+    }
+    this.delays = effective;
+    this.compileBinding = bindingWithDelays(this.binding, effective);
+    const helperBefore = this.state.helperBytes;
+    const staged = this.reconcileDelays(effective);
+    if (!staged.size) return;
+    this.commitChanges(staged, false);
+    this.counters.helperBytes += this.state.helperBytes - helperBefore;
+  }
+
+  clear(): void {
+    this.assertActive();
+    this.detachTraces();
+    this.counters.routeRemovals += this.routes.size;
+    this.routes.clear();
+    this.resumes.clear();
+    this.rejected.clear();
+    this.isolated.clear();
+    this.owners.clear();
+    this.clearStagedEntries();
+    this.sharedVariants.length = 0;
+    this.variantsByKey.clear();
+    this.sharedRoutes.clear();
+    this.shareStates.clear();
+    this.candidateKeys.clear();
+    this.candidatesByKey.clear();
+    this.wrappers.clear();
+    this.spanStates.clear();
+    this.loopStates.clear();
+    this.loopCandidates.clear();
+    this.spanCandidates.clear();
+    this.nextSharedVariant = 1;
+    this.state.entries.clear();
+    this.state.constants = [];
+    clearResistorSlots(this.state);
+    this.state.functions.clear();
+    this.state.shards.length = 0;
+    this.state.nextShard = 1;
+    // Timing helpers also live in the cache's constant/function tables; resolve them again
+    // against the cleared tables before the next commit can install an optimized route.
+    this.timing = undefined;
+    this.timingValid = true;
+    const helperBefore = this.state.helperBytes;
+    this.prepareTiming();
+    this.counters.helperBytes += this.state.helperBytes - helperBefore;
+    // `nextResume` intentionally keeps growing: a suspended frame must never observe a
+    // reused identifier pointing at a different body after a clear.
+    this.state.stats.clears++;
+    this.refreshPcs();
+    this.emitStatsValue = undefined;
+  }
+
+  stats(): DirectJitSessionStats {
+    let candidates = 0;
+    for (const pcs of this.candidatesByKey.values()) candidates += pcs.size;
+    let groups = 0;
+    for (const variant of this.sharedVariants)
+      if (variant.functions !== undefined && variant.entries.size > 0) groups++;
+    return Object.freeze({
+      batches: this.counters.batches,
+      routeInstalls: this.counters.routeInstalls,
+      routeRemovals: this.counters.routeRemovals,
+      compiledShards: this.counters.compiledShards,
+      reusedShards: this.counters.reusedShards,
+      compiledBlocks: this.counters.compiledBlocks,
+      reusedBlocks: this.counters.reusedBlocks,
+      artifactInstructionHits: this.counters.artifactInstructionHits,
+      artifactInstructionMisses: this.counters.artifactInstructionMisses,
+      invalidatedBlocks: this.counters.invalidatedBlocks,
+      routes: this.routes.size,
+      shards: this.closed ? 0 : this.state.shards.length,
+      bodyBytes: this.counters.bodyBytes,
+      shardBytes: this.counters.shardBytes,
+      dispatcherBytes: this.counters.dispatcherBytes,
+      helperBytes: this.counters.helperBytes,
+      shareCandidates: this.closed ? 0 : candidates,
+      shareGroups: groups,
+      sharedRoutes: this.sharedRoutes.size,
+      shareReusedBodies: this.counters.shareReusedBodies,
+      shareReusedRoutes: this.counters.shareReusedRoutes,
+      shareRejected: Object.freeze({ ...this.shareRejected }),
+      sharedBodies: this.counters.sharedBodies,
+      sharedBytes: this.counters.sharedBytes,
+      spansInstalled: this.counters.spansInstalled,
+      spansRejected: this.counters.spansRejected,
+      spanRuns: this.runtimeCounters.spanRuns,
+      loopsInstalled: this.counters.loopsInstalled,
+      loopsRejected: this.counters.loopsRejected,
+      loopRounds: this.runtimeCounters.loopRounds,
+    });
+  }
+
+  dispose(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.detachTraces();
+    this.routes.clear();
+    this.resumes.clear();
+    this.rejected.clear();
+    this.isolated.clear();
+    this.owners.clear();
+    this.clearStagedEntries();
+    this.sharedVariants.length = 0;
+    this.variantsByKey.clear();
+    this.sharedRoutes.clear();
+    this.shareStates.clear();
+    this.candidateKeys.clear();
+    this.candidatesByKey.clear();
+    this.wrappers.clear();
+    this.spanStates.clear();
+    this.loopStates.clear();
+    this.loopCandidates.clear();
+    this.spanCandidates.clear();
+    this.refreshPcs();
+    if (directJitSessions.get(this.cache) === this) directJitSessions.delete(this.cache);
+  }
+
+  private assertActive(): void {
+    if (this.closed) throw new TypeError('Direct JIT session has been disposed');
+  }
+
+  /**
+   * Resolve the device timing guard once. A malformed slot or an unprovable helper disables
+   * every span/loop admission for this session instead of weakening the normal path.
+   */
+  private prepareTiming(): void {
+    const timing = this.binding.directTiming;
+    if (timing === undefined) return;
+    if (!validIndex(timing.elapsed) || !validIndex(timing.deadline)) {
+      this.timingValid = false;
+      return;
+    }
+    let blocked: TimingGuard | undefined;
+    if (timing.blocked !== undefined) {
+      blocked = this.guardTarget(timing.blocked);
+      if (blocked === undefined) {
+        this.timingValid = false;
+        return;
+      }
+    }
+    this.timing = {
+      elapsed: timing.elapsed,
+      deadline: timing.deadline,
+      blocked,
+    };
+  }
+
+  private resistorSlotFor(pin: string, resistance: number): number {
+    const key = `${pin}\0${resistance}`;
+    let slot = this.state.resistorSlots.get(key);
+    if (slot === undefined) {
+      slot = this.state.resistorSlots.size;
+      this.state.resistorSlots.set(key, slot);
+    }
+    return slot;
+  }
+
+  /** Compile a zero-argument pure bool function and return its captured call target. */
+  private guardTarget(name: string): TimingGuard | undefined {
+    const fn = this.binding.functions?.get(name);
+    if (
+      fn === undefined ||
+      fn.pure !== true ||
+      fn.params.length !== 0 ||
+      fn.returns?.kind !== 'bool'
+    )
+      return undefined;
+    let analysis;
+    try {
+      analysis = analyzeBody(fn.body, {}, false);
+    } catch {
+      return undefined;
+    }
+    const effects = analysis.effects;
+    if (
+      effects.writes.length ||
+      effects.calls.length ||
+      effects.maySuspend ||
+      effects.mayStop ||
+      effects.mayRedirect ||
+      effects.timeDependent ||
+      effects.random
+    )
+      return undefined;
+    const states = new Set<number>();
+    const memories = new Set<number>();
+    for (const read of effects.reads) {
+      if (read.startsWith('state:')) {
+        const index = this.binding.states.get(read.slice('state:'.length));
+        if (!validIndex(index)) return undefined;
+        states.add(index);
+      } else if (read.startsWith('memory:')) {
+        const index = this.binding.memories.get(read.slice('memory:'.length));
+        if (!validIndex(index)) return undefined;
+        memories.add(index);
+      } else return undefined;
+    }
+    if (!guardRegion(fn.body, this.binding, analysis.constants)) return undefined;
+    try {
+      const compiled = this.resolveFunction(name, this.resistorSlotFor.bind(this));
+      if (
+        compiled.body.writeStates.size ||
+        compiled.body.writeMemories.size ||
+        compiled.body.duration !== undefined ||
+        compiled.body.stop ||
+        compiled.body.isolated
+      )
+        return undefined;
+      return { name, target: compiled.target, states, memories };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private baseRoute(pc: number): ResidentStep | undefined {
+    const wrapper = this.wrappers.get(pc);
+    const current = this.routes.get(pc);
+    if (wrapper !== undefined && current === wrapper.wrapper) return wrapper.normal;
+    return typeof current === 'function' ? current : undefined;
+  }
+
+  private loopPlanFor(pc: number, record: CachedInstruction): LoopPlan | undefined {
+    if (!this.timingValid || record.loop === undefined || record.loopInvalid) return undefined;
+    if (record.span !== undefined || record.delay !== undefined) return undefined;
+    const instruction = record.instruction;
+    if (instruction === undefined || this.sharedRoutes.has(pc)) return undefined;
+    if (this.timing !== undefined) {
+      for (const [name, index] of this.binding.states) {
+        if (index !== this.timing.elapsed) continue;
+        if (this.binding.entryBlockedStates?.has(name) || this.binding.blockedStates?.has(name))
+          return undefined;
+      }
+    }
+    if (this.baseRoute(pc) === undefined) return undefined;
+    return loopProof(pc, record.body, instruction, this.binding, record.loop, this.timing);
+  }
+
+  private spanPlanFor(
+    pc: number,
+    record: CachedInstruction,
+    loops: ReadonlySet<number>,
+  ): SpanPlan | undefined {
+    if (!this.timingValid || record.span === undefined || record.spanInvalid) return undefined;
+    const start = record.instruction;
+    if (
+      start === undefined ||
+      record.loop !== undefined ||
+      start.isolated ||
+      record.delay !== undefined ||
+      this.sharedRoutes.has(pc) ||
+      loops.has(pc) ||
+      this.baseRoute(pc) === undefined
+    )
+      return undefined;
+    const pcs = record.span.pcs;
+    const prefix: SpanMember[] = [];
+    let terminal: Instruction | undefined;
+    let duration = 0;
+    for (let index = 0; index < pcs.length; index++) {
+      const memberPc = pcs[index]!;
+      const memberRecord = this.state.entries.get(memberPc);
+      const instruction = memberRecord?.instruction;
+      if (memberRecord === undefined || instruction === undefined) return undefined;
+      if (this.sharedRoutes.has(memberPc) || loops.has(memberPc)) return undefined;
+      if (this.baseRoute(memberPc) === undefined) return undefined;
+      if (memberPc !== pc && memberRecord.span !== undefined) return undefined;
+      if (index < pcs.length - 1) {
+        if (memberRecord.nextPc !== pcs[index + 1]) return undefined;
+        if (
+          instruction.isolated ||
+          instruction.stop ||
+          instruction.guard.length !== 0 ||
+          instruction.barrier.length !== 0 ||
+          instruction.duration === undefined ||
+          instruction.dynamicDuration
+        )
+          return undefined;
+        const memberDuration = Number(instruction.duration);
+        if (!Number.isSafeInteger(memberDuration) || memberDuration <= 0) return undefined;
+        const { operations } = memberRecord.body;
+        const constants = constantsOf(memberRecord.body);
+        let tail: TimingWrite | undefined;
+        if (!spanPrefixProof(operations, constants, this.binding, this.timing)) {
+          const elapse = operations.findIndex((operation) => operation.kind === 'elapse');
+          if (
+            elapse < 0 ||
+            !spanPrefixProof(operations.slice(0, elapse + 1), constants, this.binding, this.timing)
+          )
+            return undefined;
+          tail = guardedTimingTail(
+            operations.slice(elapse + 1),
+            this.timing,
+            this.binding,
+            constants,
+            memberDuration,
+          );
+          if (tail === undefined) return undefined;
+          for (const [name, slot] of this.binding.states) {
+            if (slot === tail.accumulator && this.binding.blockedStates?.has(name))
+              return undefined;
+          }
+        }
+        if (!Number.isSafeInteger(duration + memberDuration)) return undefined;
+        duration += memberDuration;
+        prefix.push({ instruction, tail });
+      } else {
+        const writesState = [...instruction.writeStates].some(
+          (name) => name !== this.binding.pc.name,
+        );
+        if (
+          instruction.isolated ||
+          instruction.stop ||
+          instruction.guard.length !== 0 ||
+          (!writesState && instruction.writeMemories.size === 0)
+        )
+          return undefined;
+        terminal = instruction;
+      }
+    }
+    if (terminal === undefined) return undefined;
+    const entries = prefix.map((member) => member.instruction);
+    return {
+      pcs,
+      prefix,
+      terminal,
+      duration,
+      timing: this.timing,
+      barrier: [
+        ...barrierWords(entries, 'writeStates', this.binding.states, 'BS'),
+        ...barrierWords(entries, 'writeMemories', this.binding.memories, 'BM'),
+      ],
+    };
+  }
+
+  private dropWrapper(pc: number): void {
+    const wrapper = this.wrappers.get(pc);
+    if (wrapper === undefined) return;
+    this.wrappers.delete(pc);
+    if (this.routes.get(pc) === wrapper.wrapper) {
+      this.routes.set(pc, wrapper.normal);
+      this.counters.routeInstalls++;
+    }
+  }
+
+  private installWrapper(
+    pc: number,
+    kind: 'loop' | 'span',
+    plan: LoopPlan | SpanPlan,
+    normal: ResidentStep,
+    source: (id: number) => string,
+  ): void {
+    const previous = this.wrappers.get(pc);
+    if (
+      previous !== undefined &&
+      previous.kind === kind &&
+      sameOptimizationPlan(previous.plan, plan)
+    ) {
+      if (previous.normal === normal) {
+        if (this.routes.get(pc) !== previous.wrapper) {
+          this.routes.set(pc, previous.wrapper);
+          this.counters.routeInstalls++;
+        }
+        return;
+      }
+      const wrapper = previous.factory(this.state.constants, helpers, normal, this.runtimeCounters);
+      this.wrappers.set(pc, { ...previous, normal, wrapper });
+      this.routes.set(pc, wrapper);
+      this.counters.routeInstalls++;
+      return;
+    }
+    if (previous !== undefined) this.dropWrapper(pc);
+    const id = this.nextOptimizedId++;
+    const body = source(id);
+    const text = `"use strict"; return (${body});`;
+    const factory = new Function('C', 'H', 'NORMAL', 'COUNT', text) as OptimizedStepFactory;
+    const wrapper = factory(this.state.constants, helpers, normal, this.runtimeCounters);
+    this.wrappers.set(pc, { kind, plan, id, source: text, factory, normal, wrapper });
+    this.routes.set(pc, wrapper);
+    this.counters.routeInstalls++;
+  }
+
+  private refreshOptimizations(): void {
+    if (
+      this.loopCandidates.size === 0 &&
+      this.spanCandidates.size === 0 &&
+      this.wrappers.size === 0 &&
+      this.loopStates.size === 0 &&
+      this.spanStates.size === 0
+    ) {
+      return;
+    }
+    const loops = new Map<number, LoopPlan>();
+    const loopStates = new Map<number, 'installed' | 'rejected'>();
+    for (const pc of this.loopCandidates) {
+      const record = this.state.entries.get(pc);
+      if (record === undefined || (record.loop === undefined && !record.loopInvalid)) continue;
+      const plan = this.loopPlanFor(pc, record);
+      if (plan === undefined) loopStates.set(pc, 'rejected');
+      else {
+        loops.set(pc, plan);
+        loopStates.set(pc, 'installed');
+      }
+    }
+    for (const [pc, wrapper] of [...this.wrappers])
+      if (wrapper.kind === 'loop' && !loops.has(pc)) this.dropWrapper(pc);
+    for (const [pc, plan] of loops) {
+      const normal = this.baseRoute(pc);
+      if (normal === undefined) continue;
+      this.installWrapper(pc, 'loop', plan, normal, (id) =>
+        loopStepSource(plan, id, plan.instruction.barrier),
+      );
+    }
+    this.applyLoopStates(loopStates);
+
+    const installedLoops = new Set(loops.keys());
+    const spans = new Map<number, SpanPlan>();
+    const spanStates = new Map<number, 'installed' | 'rejected'>();
+    for (const pc of this.spanCandidates) {
+      const record = this.state.entries.get(pc);
+      if (record === undefined || (record.span === undefined && !record.spanInvalid)) continue;
+      const plan = this.spanPlanFor(pc, record, installedLoops);
+      if (plan === undefined) spanStates.set(pc, 'rejected');
+      else {
+        spans.set(pc, plan);
+        spanStates.set(pc, 'installed');
+      }
+    }
+    for (const [pc, wrapper] of [...this.wrappers])
+      if (wrapper.kind === 'span' && !spans.has(pc)) this.dropWrapper(pc);
+    for (const [pc, plan] of spans) {
+      const normal = this.baseRoute(pc);
+      if (normal === undefined) continue;
+      this.installWrapper(pc, 'span', plan, normal, (id) =>
+        spanStepSource(plan, id, this.binding, this.binding.host === true),
+      );
+    }
+    this.applySpanStates(spanStates);
+  }
+
+  private applyLoopStates(next: ReadonlyMap<number, 'installed' | 'rejected'>): void {
+    for (const pc of [...this.loopStates.keys()]) if (!next.has(pc)) this.loopStates.delete(pc);
+    for (const [pc, state] of next) {
+      if (this.loopStates.get(pc) === state) continue;
+      if (state === 'installed') this.counters.loopsInstalled++;
+      else this.counters.loopsRejected++;
+      this.loopStates.set(pc, state);
+    }
+  }
+
+  private applySpanStates(next: ReadonlyMap<number, 'installed' | 'rejected'>): void {
+    for (const pc of [...this.spanStates.keys()]) if (!next.has(pc)) this.spanStates.delete(pc);
+    for (const [pc, state] of next) {
+      if (this.spanStates.get(pc) === state) continue;
+      if (state === 'installed') this.counters.spansInstalled++;
+      else this.counters.spansRejected++;
+      this.spanStates.set(pc, state);
+    }
+  }
+
+  /** Recompile only entries whose counter/cycles/pending snapshot changed. */
+  private reconcileDelays(
+    delays: ReadonlyMap<number, DirectJitDelay> | undefined,
+  ): Map<number, StagedChange> {
+    const staged = new Map<number, StagedChange>();
+    for (const [pc, cached] of this.state.entries) {
+      const delay = delayFingerprint(delays?.get(pc));
+      if (sameDelay(cached.delay, delay)) continue;
+      const record = this.compileRecord(
+        {
+          pc,
+          nextPc: cached.nextPc,
+          body: cached.body,
+          requiresBatchFallback: cached.requiresBatchFallback,
+        },
+        delay,
+        { share: cached.share, invalid: cached.shareInvalid },
+        { span: cached.span, invalid: cached.spanInvalid },
+        { loop: cached.loop, invalid: cached.loopInvalid },
+      );
+      staged.set(pc, {
+        pc,
+        remove: false,
+        record,
+        changed: true,
+        metadataOnly: false,
+      });
+    }
+    return staged;
+  }
+
+  private compileRecord(
+    instruction: DirectJitInstruction,
+    delay: DelayFingerprint | undefined,
+    share: ShareStamp,
+    span: SpanStampResult,
+    loop: LoopStampResult,
+  ): CachedInstruction {
+    const compiled = this.compileInstruction(instruction, delay);
+    // A recompiled body always receives a fresh continuation id. Reusing the previous id
+    // would retarget frames suspended in the old body at the new suffix.
+    let resumeId: number | undefined;
+    if (compiled.instruction?.duration !== undefined) resumeId = this.state.nextResume++;
+    if (compiled.instruction !== undefined) compiled.instruction.resumeId = resumeId ?? 0;
+    return {
+      body: instruction.body,
+      nextPc: instruction.nextPc,
+      requiresBatchFallback: instruction.requiresBatchFallback,
+      delay,
+      instruction: compiled.instruction,
+      artifactHit: compiled.artifactHit,
+      resumeId,
+      share: share.share,
+      shareInvalid: share.invalid,
+      span: span.span,
+      spanInvalid: span.invalid,
+      loop: loop.loop,
+      loopInvalid: loop.invalid,
+    };
+  }
+
+  private compileInstruction(
+    instruction: DirectJitInstruction,
+    delay: DelayFingerprint | undefined,
+  ): { instruction: Instruction | undefined; artifactHit: boolean } {
+    // Enabling the artifact cache is an explicit compiler-side opt-in. A local cache hit is
+    // handled before this point, so every lookup here is a genuine cross-session attempt.
+    const gated = instruction.requiresBatchFallback === true;
+    const reused = gated
+      ? undefined
+      : reuseArtifactInstruction(this.state, this.artifactBinding, instruction, delay);
+    if (reused !== undefined) {
+      this.counters.artifactInstructionHits++;
+      return { instruction: reused, artifactHit: true };
+    }
+    if (!gated && artifactUsable(this.state) !== undefined)
+      this.counters.artifactInstructionMisses++;
+    const capture = artifactCapture(this.state);
+    const resistorSlot = (pin: string, resistance: number): number => {
+      const key = `${pin}\0${resistance}`;
+      let slot = this.state.resistorSlots.get(key);
+      if (slot === undefined) {
+        slot = this.state.resistorSlots.size;
+        this.state.resistorSlots.set(key, slot);
+      }
+      return slot;
+    };
+    const resolveFunction: ResolveFunction = (name) => this.resolveFunction(name, resistorSlot);
+    try {
+      const compiled = new Instruction(
+        this.compileBinding,
+        capture,
+        resistorSlot,
+        resolveFunction,
+      ).compile(instruction);
+      compiled.artifactKey =
+        (gated
+          ? undefined
+          : insertArtifactInstruction(
+              this.state,
+              this.artifactBinding,
+              instruction,
+              delay,
+              compiled,
+            )) ?? privateArtifactKey(compiled);
+      return { instruction: compiled, artifactHit: false };
+    } catch (error) {
+      if (error !== unsupported) throw error;
+      return { instruction: undefined, artifactHit: false };
+    }
+  }
+
+  private resolveFunction(
+    name: string,
+    resistorSlot: (pin: string, resistance: number) => number,
+  ): ReturnType<ResolveFunction> {
+    const cached = this.state.functions.get(name);
+    if (cached === null) throw unsupported;
+    if (cached !== undefined) return cached;
+    // Reject cycles and missing callees before any caller body starts executing.
+    this.state.functions.set(name, null);
+    const fn = this.binding.functions?.get(name);
+    if (fn === undefined) throw unsupported;
+    const constants: unknown[] = [];
+    const captureLocal = (value: unknown): string => `C[${constants.push(value) - 1}]`;
+    const body = new Instruction(
+      this.compileBinding,
+      captureLocal,
+      resistorSlot,
+      (callee) => {
+        const nested = this.resolveFunction(callee, resistorSlot);
+        return { ...nested, target: captureLocal(nested.run) };
+      },
+      fn,
+    );
+    const run = body.compileFunction(constants);
+    this.state.helperBytes += body.functionSourceSize;
+    const capture = artifactCapture(this.state);
+    const compiled = { target: capture(run), run, body, fn };
+    this.state.functions.set(name, compiled);
+    return compiled;
+  }
+
+  private indexOptimizationCandidate(pc: number): void {
+    const record = this.state.entries.get(pc);
+    if (record !== undefined && (record.loop !== undefined || record.loopInvalid)) {
+      this.loopCandidates.add(pc);
+    } else {
+      this.loopCandidates.delete(pc);
+    }
+    if (record !== undefined && (record.span !== undefined || record.spanInvalid)) {
+      this.spanCandidates.add(pc);
+    } else {
+      this.spanCandidates.delete(pc);
+    }
+  }
+
+  private applyEntryChanges(staged: ReadonlyMap<number, StagedChange>): void {
+    for (const change of staged.values()) {
+      if (change.remove) {
+        if (this.state.entries.delete(change.pc)) {
+          this.state.stats.invalidatedBlocks++;
+          this.counters.invalidatedBlocks++;
+        }
+        this.indexShareCandidate(change.pc);
+        this.indexOptimizationCandidate(change.pc);
+        continue;
+      }
+      const record = change.record!;
+      if (change.changed) {
+        if (this.state.entries.has(change.pc)) {
+          this.state.stats.invalidatedBlocks++;
+          this.counters.invalidatedBlocks++;
+        }
+        this.state.entries.set(change.pc, record);
+        // A template hit installs a new local record but emits no body. Keep `compiledBlocks`
+        // and `bodyBytes` emission-only so a cross-session reuse is not counted twice.
+        if (record.artifactHit) {
+          this.state.stats.reusedBlocks++;
+          this.counters.reusedBlocks++;
+        } else {
+          this.state.stats.compiledBlocks++;
+          this.counters.compiledBlocks++;
+          if (record.instruction !== undefined) this.counters.bodyBytes += record.instruction.size;
+        }
+        this.indexShareCandidate(change.pc);
+        this.indexOptimizationCandidate(change.pc);
+      } else {
+        this.state.stats.reusedBlocks++;
+        this.counters.reusedBlocks++;
+        if (change.metadataOnly) {
+          this.state.entries.set(change.pc, record);
+          this.indexShareCandidate(change.pc);
+          this.indexOptimizationCandidate(change.pc);
+        }
+      }
+    }
+  }
+
+  /** Keep the per-key candidate index in step with one cache record. */
+  private indexShareCandidate(pc: number): void {
+    const record = this.state.entries.get(pc);
+    const key = record?.share === undefined ? undefined : shareKeyText(record.share);
+    const previous = this.candidateKeys.get(pc);
+    if (previous === key) return;
+    if (previous !== undefined) {
+      const candidates = this.candidatesByKey.get(previous);
+      if (candidates !== undefined) {
+        candidates.delete(pc);
+        if (!candidates.size) this.candidatesByKey.delete(previous);
+      }
+      this.candidateKeys.delete(pc);
+    }
+    if (key !== undefined) {
+      let candidates = this.candidatesByKey.get(key);
+      if (candidates === undefined) {
+        candidates = new Set();
+        this.candidatesByKey.set(key, candidates);
+      }
+      candidates.add(pc);
+      this.candidateKeys.set(pc, key);
+    }
+  }
+
+  private rebuildCandidateIndex(): void {
+    this.candidateKeys.clear();
+    this.candidatesByKey.clear();
+    for (const pc of this.state.entries.keys()) this.indexShareCandidate(pc);
+  }
+
+  private commitChanges(staged: ReadonlyMap<number, StagedChange>, sharingTouched: boolean): void {
+    if (this.traces.size) this.detachTraces();
+    const affectedKeys = new Set<string>();
+    for (const pc of staged.keys()) {
+      const key = this.candidateKeys.get(pc);
+      if (key !== undefined) affectedKeys.add(key);
+    }
+    this.applyEntryChanges(staged);
+    for (const pc of staged.keys()) {
+      const key = this.candidateKeys.get(pc);
+      if (key !== undefined) affectedKeys.add(key);
+    }
+
+    const sharing =
+      sharingTouched ||
+      affectedKeys.size > 0 ||
+      this.shareStates.size > 0 ||
+      this.sharedRoutes.size > 0;
+    if (!sharing) {
+      this.applyShardChanges(staged);
+      this.refreshOptimizations();
+      this.emitStatsValue = undefined;
+      return;
+    }
+
+    const layoutPcs = new Set<number>(staged.keys());
+    for (const key of affectedKeys) {
+      const candidates = this.candidatesByKey.get(key);
+      if (candidates === undefined) continue;
+      for (const pc of candidates) layoutPcs.add(pc);
+    }
+    const previousRoutes = new Map<number, SessionRoute | undefined>();
+    for (const pc of layoutPcs) previousRoutes.set(pc, this.routes.get(pc));
+
+    this.reconcileSharedLayout(affectedKeys, new Set(staged.keys()));
+    this.applyIncrementalSharedLayout(staged, layoutPcs, previousRoutes);
+    this.refreshOptimizations();
+    this.emitStatsValue = undefined;
+  }
+
+  /**
+   * Recompute equivalence groups for affected physical keys only. The comparison runs on
+   * `add`/`remove`/`updateDelays`, never in `run`. Unaffected variants keep their entries,
+   * routes and rejection state; archived variants keep resume identifiers for old frames.
+   */
+  private reconcileSharedLayout(
+    affectedKeys: ReadonlySet<string>,
+    affectedPcs: ReadonlySet<number>,
+  ): void {
+    const assignment = new Map<
+      number,
+      { variant: SharedVariant | undefined; shared: boolean; category: ShareCategory }
+    >();
+    const touchedCandidates = new Set<number>();
+    const emitted = new Set<SharedVariant>();
+    const previousShared = new Set<number>();
+
+    for (const key of affectedKeys) {
+      const candidatePcs = this.candidatesByKey.get(key);
+      const list: ShareCandidateEntry[] = [];
+      if (candidatePcs !== undefined) {
+        for (const pc of candidatePcs) {
+          const record = this.state.entries.get(pc);
+          if (record === undefined || record.share === undefined) continue;
+          if (shareKeyText(record.share) !== key) continue;
+          touchedCandidates.add(pc);
+          const instruction = record.instruction;
+          if (instruction === undefined) {
+            assignment.set(pc, { variant: undefined, shared: false, category: 'context' });
+            continue;
+          }
+          if (instruction.isolated) {
+            assignment.set(pc, { variant: undefined, shared: false, category: 'isolated' });
+            continue;
+          }
+          list.push({
+            pc,
+            nextPc: record.nextPc,
+            record,
+            instruction,
+            share: record.share,
+          });
+        }
+      }
+
+      let variants = this.variantsByKey.get(key);
+      if (variants !== undefined) {
+        for (const variant of variants) {
+          if (variant.functions !== undefined)
+            for (const pc of variant.entries.keys()) previousShared.add(pc);
+          variant.entries = new Map();
+        }
+      }
+
+      list.sort((left, right) => left.pc - right.pc);
+      const partitions: ShareCandidateEntry[][] = [];
+      for (const candidate of list) {
+        let partition: ShareCandidateEntry[] | undefined;
+        for (const current of partitions) {
+          const representative = current[0]!;
+          if (
+            sameDelay(representative.record.delay, candidate.record.delay) &&
+            sameRegion(representative.record.body, candidate.record.body)
+          ) {
+            partition = current;
+            break;
+          }
+        }
+        if (partition === undefined) partitions.push([candidate]);
+        else partition.push(candidate);
+      }
+      for (const partition of partitions) {
+        const representative = partition[0]!;
+        let variant =
+          variants?.find(
+            (existing) =>
+              sameDelay(existing.delay, representative.record.delay) &&
+              sameRegion(existing.body, representative.record.body),
+          ) ?? undefined;
+        if (variant === undefined) {
+          if (variants === undefined) {
+            variants = [];
+            this.variantsByKey.set(key, variants);
+          }
+          variant = {
+            id: this.nextSharedVariant++,
+            key,
+            share: representative.share,
+            delay: representative.record.delay,
+            body: representative.record.body,
+            instruction: representative.instruction,
+            functions: undefined,
+            resumeId: 0,
+            sourceSize: 0,
+            entries: new Map(),
+            attributed: new Set(),
+          };
+          this.sharedVariants.push(variant);
+          variants.push(variant);
+        }
+        for (const candidate of partition) variant.entries.set(candidate.pc, candidate.nextPc);
+        if (variant.functions === undefined && variant.entries.size >= 2) {
+          this.compileSharedVariant(variant);
+          emitted.add(variant);
+        }
+        for (const candidate of partition) {
+          if (variant.functions !== undefined) {
+            assignment.set(candidate.pc, { variant, shared: true, category: 'shared' });
+            continue;
+          }
+          if (list.length === 1) {
+            assignment.set(candidate.pc, {
+              variant,
+              shared: false,
+              category: 'single',
+            });
+            continue;
+          }
+          const sameDelayElsewhere = partitions.some(
+            (other) =>
+              other !== partition && sameDelay(other[0]!.record.delay, representative.record.delay),
+          );
+          assignment.set(candidate.pc, {
+            variant,
+            shared: false,
+            category: sameDelayElsewhere ? 'ir' : 'delay',
+          });
+        }
+      }
+    }
+
+    // Only routes owned by the affected keys may change. Deleting every previous shared PC
+    // first also handles a key move without leaving a stale route behind.
+    for (const pc of previousShared) this.sharedRoutes.delete(pc);
+    for (const key of affectedKeys) {
+      const variants = this.variantsByKey.get(key);
+      if (variants === undefined) continue;
+      for (const variant of variants) {
+        const functions = variant.functions;
+        if (functions === undefined || !variant.entries.size) continue;
+        if (variant.resumeId !== 0 && functions.resume !== undefined)
+          this.resumes.set(variant.resumeId, functions.resume);
+        for (const [pc, nextPc] of variant.entries)
+          this.sharedRoutes.set(pc, { step: functions.step, nextPc, variant });
+      }
+    }
+
+    for (const key of affectedKeys) {
+      const variants = this.variantsByKey.get(key);
+      if (variants === undefined) continue;
+      for (const variant of variants) {
+        if (variant.functions === undefined) {
+          variant.attributed.clear();
+          continue;
+        }
+        let reused = 0;
+        for (const pc of variant.entries.keys()) if (!variant.attributed.has(pc)) reused++;
+        if (emitted.has(variant)) reused = Math.max(0, reused - 1);
+        this.counters.shareReusedBodies += reused;
+        for (const pc of [...variant.attributed])
+          if (!variant.entries.has(pc)) variant.attributed.delete(pc);
+        for (const pc of variant.entries.keys()) variant.attributed.add(pc);
+      }
+    }
+
+    // Reclassify only PCs whose records changed or whose key was recomputed.
+    const statePcs = new Set<number>(affectedPcs);
+    for (const pc of touchedCandidates) statePcs.add(pc);
+    for (const pc of statePcs) {
+      const record = this.state.entries.get(pc);
+      let state: ShareCategory | undefined;
+      if (record !== undefined) {
+        if (record.share !== undefined) {
+          if (record.instruction === undefined) state = 'context';
+          else if (record.instruction.isolated) state = 'isolated';
+          else {
+            const info = assignment.get(pc);
+            if (info !== undefined) state = info.shared ? 'shared' : info.category;
+            else state = this.sharedRoutes.has(pc) ? 'shared' : 'single';
+          }
+        } else if (record.shareInvalid) state = 'invalid';
+        else if (this.shareStates.has(pc)) state = 'missing';
+      }
+      const previous = this.shareStates.get(pc);
+      if (state === undefined) {
+        this.shareStates.delete(pc);
+        continue;
+      }
+      if (state !== 'shared' && previous !== state) this.shareRejected[state]++;
+      this.shareStates.set(pc, state);
+    }
+  }
+
+  /**
+   * Apply only the shard/route consequences of the affected sharing keys. Unchanged shared
+   * variants and independent shards are left untouched, so a small batch never re-syncs all
+   * resident entries.
+   */
+  private applyIncrementalSharedLayout(
+    staged: ReadonlyMap<number, StagedChange>,
+    layoutPcs: ReadonlySet<number>,
+    previousRoutes: ReadonlyMap<number, SessionRoute | undefined>,
+  ): void {
+    const layout = new Map<number, StagedChange>();
+    const detached = new Set<number>();
+    const add = (pc: number): void => {
+      const record = this.state.entries.get(pc);
+      if (record === undefined) {
+        layout.set(pc, {
+          pc,
+          remove: true,
+          record: undefined,
+          changed: true,
+          metadataOnly: false,
+        });
+      } else {
+        layout.set(pc, {
+          pc,
+          remove: false,
+          record,
+          changed: true,
+          metadataOnly: false,
+        });
+      }
+    };
+
+    for (const pc of staged.keys()) {
+      const desired = this.sharedRoutes.get(pc);
+      const before = previousRoutes.get(pc);
+      if (desired !== undefined) {
+        if (!isSharedRoute(before)) detached.add(pc);
+        continue;
+      }
+      add(pc);
+    }
+    for (const pc of layoutPcs) {
+      if (staged.has(pc)) continue;
+      const desired = this.sharedRoutes.get(pc);
+      const before = previousRoutes.get(pc);
+      if (desired !== undefined) {
+        if (!isSharedRoute(before)) detached.add(pc);
+      } else if (isSharedRoute(before)) {
+        add(pc);
+      }
+    }
+
+    // Movement into a shared body only changes shard ownership; its old independent route is
+    // replaced below, so route-removal counters keep their "removed or rejected" meaning.
+    if (detached.size) this.detachFromShards(detached);
+    if (layout.size || detached.size) this.applyShardChanges(layout);
+
+    for (const pc of layoutPcs) {
+      const desired = this.sharedRoutes.get(pc);
+      const current = this.routes.get(pc);
+      if (desired !== undefined) {
+        if (sameSessionRoute(current, desired)) continue;
+        this.routes.set(pc, desired);
+        this.counters.routeInstalls++;
+        this.counters.shareReusedRoutes++;
+      } else if (isSharedRoute(current)) {
+        this.routes.delete(pc);
+        this.counters.routeRemovals++;
+      }
+    }
+    for (const pc of layoutPcs) {
+      const instruction = this.state.entries.get(pc)?.instruction;
+      if (instruction !== undefined && instruction.slots.length > this.localSlots)
+        this.localSlots = instruction.slots.length;
+    }
+    this.refreshPcs();
+  }
+
+  /** Remove entries from independent shards without touching their current routes. */
+  private detachFromShards(pcs: ReadonlySet<number>): void {
+    const touched = new Set<ResidentShard>();
+    for (const pc of pcs) {
+      const owner = this.owners.get(pc);
+      this.owners.delete(pc);
+      if (owner === undefined) continue;
+      const index = owner.entries.findIndex((entry) => entry.pcValue === pc);
+      if (index < 0) continue;
+      owner.entries.splice(index, 1);
+      owner.dirty = true;
+      touched.add(owner);
+    }
+    for (const shard of touched) refreshShard(shard);
+    for (let index = this.state.shards.length - 1; index >= 0; index--)
+      if (!this.state.shards[index]!.entries.length) this.state.shards.splice(index, 1);
+  }
+
+  private compileSharedVariant(variant: SharedVariant): void {
+    const instruction = variant.instruction;
+    if (instruction.duration !== undefined) variant.resumeId = this.state.nextResume++;
+    const key = [
+      this.artifactBinding.digest,
+      'shared',
+      String(variant.id),
+      String(variant.resumeId),
+      this.binding.host === true ? 'h' : '-',
+      instruction.artifactKey,
+    ].join('|');
+    const compiled = artifactShardFactory(this.artifact, key, () => {
+      const lines = sharedBodyProgram(variant, this.compileBinding, this.binding.pc.index);
+      const resume = instruction.duration === undefined ? 'undefined' : `resumeShared${variant.id}`;
+      return `"use strict";\n${lines.join('\n')}\nreturn [stepShared${variant.id}, ${resume}];`;
+    });
+    const [step, resumeFunction] = compiled.functions;
+    variant.functions = { step, resume: resumeFunction };
+    variant.sourceSize = compiled.source.length;
+    this.counters.sharedBodies++;
+    if (!compiled.reused) this.counters.sharedBytes += compiled.source.length;
+  }
+
+  /**
+   * Reconcile shard ownership with the shared routes, then rebuild the desired route table
+   * in place. Shards keep only independent entries; shared entries never occupy a shard.
+   */
+  private reconcileResidentLayout(): void {
+    const entries: Instruction[] = [];
+    for (const [pc, record] of this.state.entries) {
+      const instruction = record.instruction;
+      if (instruction !== undefined && !this.sharedRoutes.has(pc)) entries.push(instruction);
+    }
+    syncResidentShards(this.state, entries, this.shardSize);
+    try {
+      this.compileShards();
+    } catch (error) {
+      for (const shard of this.state.shards) shard.dirty = true;
+      throw error;
+    }
+
+    const desired = new Map<number, SessionRoute>();
+    const desiredIsolated = new Set<number>();
+    const desiredRejected = new Set<number>();
+    this.owners.clear();
+    this.clearStagedEntries();
+    for (const shard of this.state.shards) {
+      const functions = shard.functions;
+      if (functions === undefined) continue;
+      for (const entry of shard.entries) {
+        this.owners.set(entry.pcValue, shard);
+        desired.set(entry.pcValue, functions.step);
+        if (entry.isolated) desiredIsolated.add(entry.pcValue);
+        if (entry.resumeId !== 0 && functions.resume !== undefined)
+          this.resumes.set(entry.resumeId, functions.resume);
+      }
+    }
+    for (const [pc, route] of this.sharedRoutes) {
+      desired.set(pc, route);
+      const functions = route.variant.functions!;
+      if (route.variant.resumeId !== 0 && functions.resume !== undefined)
+        this.resumes.set(route.variant.resumeId, functions.resume);
+    }
+    for (const [pc, record] of this.state.entries)
+      if (record.instruction === undefined) desiredRejected.add(pc);
+
+    for (const pc of [...this.routes.keys()]) {
+      if (desired.has(pc)) continue;
+      this.routes.delete(pc);
+      this.counters.routeRemovals++;
+    }
+    for (const [pc, route] of desired) {
+      if (sameSessionRoute(this.routes.get(pc), route)) continue;
+      this.routes.set(pc, route);
+      this.counters.routeInstalls++;
+      if (isSharedRoute(route)) this.counters.shareReusedRoutes++;
+    }
+
+    this.isolated.clear();
+    for (const pc of desiredIsolated) this.isolated.add(pc);
+    this.rejected.clear();
+    for (const pc of desiredRejected) this.rejected.add(pc);
+    for (const record of this.state.entries.values()) {
+      const instruction = record.instruction;
+      if (instruction !== undefined && instruction.slots.length > this.localSlots)
+        this.localSlots = instruction.slots.length;
+    }
+    this.refreshPcs();
+  }
+
+  private clearStagedEntries(): void {
+    this.stagedEntries.clear();
+    this.stagedBytes = 0;
+  }
+
+  private stagePendingEntry(instruction: Instruction): void {
+    const id = this.nextStagedId++;
+    const lines = stagedEntryProgram(instruction, id, this.compileBinding);
+    const resumeName = instruction.duration === undefined ? 'undefined' : `resumeEntry${id}`;
+    const source = `"use strict";\n${lines.join('\n')}\nreturn [stepEntry${id}, ${resumeName}];`;
+    const factory = new Function('H', source) as (
+      runtime: typeof helpers,
+    ) => [ResidentStep, ResidentResume | undefined];
+    const [rawStep, resume] = factory(helpers);
+    const stagedEntry: StagedEntryRecord = {
+      instruction,
+      hits: 0,
+      rawStep,
+      step: undefined!,
+      resume,
+    };
+    const step: ResidentStep = (frame, deadline, at, constants) => {
+      if (++stagedEntry.hits === STAGING_HOT_THRESHOLD && !this.closed) {
+        this.promoteStagedHot();
+        const next = this.routes.get(at);
+        if (typeof next === 'function' && next !== step)
+          return next(frame, deadline, at, constants);
+      }
+      return rawStep(frame, deadline, at, constants);
+    };
+    stagedEntry.step = step;
+    this.stagedEntries.set(instruction.pcValue, stagedEntry);
+    this.stagedBytes += instruction.residentSize;
+    if (this.routes.get(instruction.pcValue) !== step) {
+      this.routes.set(instruction.pcValue, step);
+      this.counters.routeInstalls++;
+    }
+    if (instruction.resumeId !== 0 && resume !== undefined) {
+      this.resumes.set(instruction.resumeId, resume);
+    }
+    if (instruction.isolated) this.isolated.add(instruction.pcValue);
+    else this.isolated.delete(instruction.pcValue);
+    this.rejected.delete(instruction.pcValue);
+    this.counters.shardBytes += source.length;
+    if (this.stagedEntries.size >= STAGING_FLUSH_COUNT || this.stagedBytes >= STAGING_FLUSH_BYTES) {
+      this.flushStagedToShards();
+    }
+  }
+
+  private packStagedPredicate(
+    predicate: (pc: number, entry: StagedEntryRecord) => boolean,
+    sealHot = false,
+  ): void {
+    const picked: Instruction[] = [];
+    for (const [pc, entry] of this.stagedEntries) {
+      if (this.traces.has(pc) || this.wrappers.has(pc)) continue;
+      if (!predicate(pc, entry)) continue;
+      picked.push(entry.instruction);
+    }
+    if (picked.length === 0) return;
+    for (const instruction of picked) {
+      const entry = this.stagedEntries.get(instruction.pcValue);
+      if (entry === undefined) continue;
+      this.stagedBytes -= entry.instruction.residentSize;
+      this.stagedEntries.delete(instruction.pcValue);
+    }
+    const totalSize = picked.reduce((sum, entry) => sum + entry.residentSize, 0);
+    const tail = this.state.shards[this.state.shards.length - 1];
+    if (
+      tail !== undefined &&
+      tail.entries.length > 0 &&
+      (tail.sealed === true ||
+        (picked.length <= this.shardSize &&
+          totalSize <= SHARD_CODE_BUDGET &&
+          (tail.sourceSize + totalSize > SHARD_CODE_BUDGET ||
+            (sealHot && totalSize >= STAGING_HOT_SEAL_BYTES))))
+    ) {
+      this.newShard();
+    }
+    this.appendPending(picked);
+    if (sealHot && totalSize >= STAGING_HOT_SEAL_BYTES) {
+      const last = this.state.shards[this.state.shards.length - 1];
+      if (last !== undefined) last.sealed = true;
+    }
+    const compiled = this.compileShards();
+    for (const shard of compiled) this.installShard(shard);
+    if (this.loopCandidates.size > 0 || this.spanCandidates.size > 0) {
+      this.refreshOptimizations();
+    }
+  }
+
+  private promoteStagedHot(): void {
+    this.packStagedPredicate((_pc, entry) => entry.hits >= STAGING_HOT_MIN_HITS, true);
+  }
+
+  private flushStagedToShards(): void {
+    this.packStagedPredicate(() => true);
+  }
+
+  private applyShardChanges(staged: ReadonlyMap<number, StagedChange>): void {
+    const pending: Instruction[] = [];
+    const touched = new Set<ResidentShard>();
+    for (const change of staged.values()) {
+      const instruction = change.remove ? undefined : change.record!.instruction;
+      const stagedEntry = this.stagedEntries.get(change.pc);
+      if (stagedEntry !== undefined) {
+        if (instruction === stagedEntry.instruction) continue;
+        this.stagedBytes -= stagedEntry.instruction.residentSize;
+        this.stagedEntries.delete(change.pc);
+        if (instruction !== undefined) pending.push(instruction);
+        continue;
+      }
+      const owner = this.owners.get(change.pc);
+      if (owner !== undefined) {
+        const index = owner.entries.findIndex((entry) => entry.pcValue === change.pc);
+        if (index >= 0) {
+          if (instruction === undefined) {
+            owner.entries.splice(index, 1);
+            owner.dirty = true;
+            touched.add(owner);
+          } else if (owner.entries[index] !== instruction) {
+            owner.entries[index] = instruction;
+            owner.dirty = true;
+            touched.add(owner);
+          }
+          continue;
+        }
+        // The ownership index and the shard content disagreed; rebuild from the new entry.
+        this.owners.delete(change.pc);
+      }
+      if (instruction !== undefined) pending.push(instruction);
+    }
+    for (const shard of touched) refreshShard(shard);
+    for (let index = this.state.shards.length - 1; index >= 0; index--) {
+      if (!this.state.shards[index]!.entries.length) this.state.shards.splice(index, 1);
+    }
+    if (this.binding.deferShardPacking === true && pending.length === 1) {
+      const single = pending[0]!;
+      this.rejected.delete(single.pcValue);
+      if (single.slots.length > this.localSlots) this.localSlots = single.slots.length;
+      if (touched.size > 0) {
+        const compiled = this.compileShards();
+        for (const shard of compiled) this.installShard(shard);
+      }
+      for (const change of staged.values()) {
+        const instruction = change.remove ? undefined : change.record!.instruction;
+        if (instruction === undefined) {
+          this.removeRoute(change.pc);
+          if (change.remove) this.rejected.delete(change.pc);
+          else this.rejected.add(change.pc);
+          this.owners.delete(change.pc);
+        }
+      }
+      this.stagePendingEntry(single);
+      this.refreshPcs();
+      return;
+    }
+    this.appendPending(pending);
+    let compiled: Set<ResidentShard>;
+    try {
+      compiled = this.compileShards();
+    } catch (error) {
+      // A failed factory may have replaced earlier shard functions before the route table
+      // was touched. Keep those shards dirty so a retry recompiles and installs them too.
+      for (const shard of this.state.shards) shard.dirty = true;
+      throw error;
+    }
+    for (const shard of compiled) this.installShard(shard);
+    for (const change of staged.values()) {
+      const instruction = change.remove ? undefined : change.record!.instruction;
+      if (instruction === undefined) {
+        this.removeRoute(change.pc);
+        if (change.remove) this.rejected.delete(change.pc);
+        else this.rejected.add(change.pc);
+        this.owners.delete(change.pc);
+        continue;
+      }
+      this.rejected.delete(change.pc);
+      if (instruction.slots.length > this.localSlots) this.localSlots = instruction.slots.length;
+    }
+    this.refreshPcs();
+  }
+
+  private appendPending(pending: Instruction[]): void {
+    if (!pending.length) return;
+    pending.sort((left, right) => left.pcValue - right.pcValue);
+    const chains = buildEntryChains(pending);
+    for (const chain of chains) {
+      const chainSize = chain.reduce((sum, entry) => sum + entry.residentSize, 0);
+      const tail = this.state.shards[this.state.shards.length - 1];
+      if (
+        tail !== undefined &&
+        tail.entries.length > 0 &&
+        (tail.sealed === true ||
+          (chain.length <= this.shardSize &&
+            chainSize <= SHARD_CODE_BUDGET &&
+            tail.sourceSize + chainSize > SHARD_CODE_BUDGET))
+      ) {
+        this.newShard();
+      }
+      for (const entry of chain) {
+        let shard = this.state.shards[this.state.shards.length - 1];
+        if (
+          shard === undefined ||
+          (shard.entries.length > 0 && !shardCanAccept(shard, entry, this.shardSize))
+        ) {
+          shard = this.newShard();
+        }
+        shard.entries.push(entry);
+        shard.dirty = true;
+        refreshShard(shard);
+        this.owners.set(entry.pcValue, shard);
+      }
+    }
+  }
+
+  private newShard(): ResidentShard {
+    const shard: ResidentShard = {
+      id: this.state.nextShard++,
+      entries: [],
+      sourceSize: 0,
+      maxSlots: 0,
+      resumable: false,
+      functions: undefined,
+      signature: undefined,
+      dirty: true,
+      sealed: false,
+    };
+    this.state.shards.push(shard);
+    return shard;
+  }
+
+  private compileShards(): Set<ResidentShard> {
+    const compiled = new Set<ResidentShard>();
+    for (const shard of this.state.shards) {
+      if (
+        shard.functions !== undefined &&
+        !shard.dirty &&
+        sameInstructions(shard.signature ?? [], shard.entries)
+      ) {
+        this.state.stats.reusedShards++;
+        this.counters.reusedShards++;
+        continue;
+      }
+      this.counters.shardBytes += compileResidentShard(
+        this.state,
+        shard,
+        this.compileBinding,
+        this.artifact,
+        this.artifactBinding,
+      );
+      this.counters.compiledShards++;
+      compiled.add(shard);
+    }
+    return compiled;
+  }
+
+  private installShard(shard: ResidentShard): void {
+    const functions = shard.functions;
+    if (functions === undefined) return;
+    for (const entry of shard.entries) {
+      this.owners.set(entry.pcValue, shard);
+      if (this.routes.get(entry.pcValue) !== functions.step) {
+        this.routes.set(entry.pcValue, functions.step);
+        this.counters.routeInstalls++;
+      }
+      if (entry.resumeId !== 0 && functions.resume !== undefined)
+        this.resumes.set(entry.resumeId, functions.resume);
+      if (entry.isolated) this.isolated.add(entry.pcValue);
+      else this.isolated.delete(entry.pcValue);
+      this.rejected.delete(entry.pcValue);
+    }
+  }
+
+  private removeRoute(pc: number): void {
+    if (this.routes.delete(pc)) this.counters.routeRemovals++;
+    this.isolated.delete(pc);
+  }
+
+  private rebuildAll(): void {
+    this.rebuildCandidateIndex();
+    let sharing =
+      this.candidatesByKey.size > 0 || this.shareStates.size > 0 || this.sharedRoutes.size > 0;
+    for (const record of this.state.entries.values()) {
+      if (record.shareInvalid) {
+        sharing = true;
+        break;
+      }
+    }
+    if (sharing) {
+      this.reconcileSharedLayout(
+        new Set(this.candidatesByKey.keys()),
+        new Set(this.state.entries.keys()),
+      );
+      this.reconcileResidentLayout();
+      this.refreshOptimizations();
+      return;
+    }
+    const entries: Instruction[] = [];
+    for (const record of this.state.entries.values())
+      if (record.instruction !== undefined) entries.push(record.instruction);
+    syncResidentShards(this.state, entries, this.shardSize);
+    this.compileShards();
+    this.routes.clear();
+    this.resumes.clear();
+    this.rejected.clear();
+    this.isolated.clear();
+    this.owners.clear();
+    this.clearStagedEntries();
+    this.wrappers.clear();
+    for (const shard of this.state.shards) this.installShard(shard);
+    for (const [pc, record] of this.state.entries)
+      if (record.instruction === undefined) this.rejected.add(pc);
+    this.localSlots = 0;
+    for (const record of this.state.entries.values())
+      if (record.instruction !== undefined && record.instruction.slots.length > this.localSlots)
+        this.localSlots = record.instruction.slots.length;
+    this.refreshOptimizations();
+    this.refreshPcs();
+  }
+
+  private refreshPcs(): void {
+    this.sessionPcs = undefined;
+  }
+
+  /** One aggregate pass over valid bodies; shared entries count once, rejected entries not. */
+  private refreshEmitStats(): void {
+    const entries: Instruction[] = [];
+    for (const record of this.state.entries.values())
+      if (record.instruction !== undefined) entries.push(record.instruction);
+    this.emitStatsValue = emitStats(entries);
+  }
+
+  private get shardSize(): number {
+    return sessionShardSize(this.binding);
+  }
+}
+
+function createDirectJitSession(
+  binding: DirectJitBinding,
+  suppliedCache?: DirectJitCache,
+  suppliedArtifactCache?: DirectJitArtifactCache,
+): DirectJitSession {
+  if (!validIndex(binding.pc.index) || binding.states.get(binding.pc.name) !== binding.pc.index)
+    throw new TypeError('Invalid direct JIT binding');
+  const cache = suppliedCache ?? createDirectJitCache();
+  const artifactCache = suppliedArtifactCache ?? defaultArtifactCache;
+  const artifact = artifactState(artifactCache);
+  const state = cacheState(cache);
+  const fingerprint = bindingFingerprint(binding);
+  const existing = directJitSessions.get(cache);
+  if (existing !== undefined) {
+    if (
+      !existing.isDisposed &&
+      existing.sessionArtifactCache === artifactCache &&
+      sameBinding(existing.sessionFingerprint, fingerprint)
+    )
+      return existing;
+    existing.dispose();
+  }
+  attachArtifact(state, artifact);
+  if (state.binding !== undefined && !sameBinding(state.binding, fingerprint)) {
+    // Slot indices are embedded in every emitted body; a layout change invalidates all of
+    // them. Programs and disposed sessions keep their own frozen constant snapshots.
+    state.stats.invalidatedBlocks += state.entries.size;
+    state.entries.clear();
+    state.constants = [];
+    clearResistorSlots(state);
+    state.functions.clear();
+    state.shards.length = 0;
+    state.nextResume = 1;
+    state.nextShard = 1;
+  }
+  state.binding = fingerprint;
+  const session = new DirectJitSessionImpl(
+    cache,
+    state,
+    binding,
+    fingerprint,
+    artifactCache,
+    artifact,
+    artifactBindingContext(binding, fingerprint),
+  );
+  directJitSessions.set(cache, session);
+  return session;
+}
