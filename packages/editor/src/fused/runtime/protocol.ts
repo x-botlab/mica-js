@@ -253,6 +253,8 @@ export interface IFusedSimulationService {
    * resolves without work when models are already mounted. A following `prepare`/`load` cancels it.
    */
   warmup(request: IFusedWarmupRequest): Promise<void>;
+  /** Cancels an in-flight background warmup so it stops at the next slice boundary. */
+  cancelWarmup(): void;
   step(): Promise<IFusedSessionState>;
   resume(observation?: import('./observability').IFusedObservation): Promise<void>;
   /** Stops advancement synchronously; the RPC result acknowledges the paused state. */

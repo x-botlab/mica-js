@@ -1,3 +1,5 @@
+import { createRpc } from '@mica-js/core/rpc';
+import { loggerService } from '@mica-js/core/logging';
 import { toTimePs } from '@mica-js/core';
 import type {
   DeviceRegistry,
@@ -26,7 +28,12 @@ import type {
   IFusedView2DContext,
   IFusedViewInput,
 } from './protocol';
-import { FUSED_PLACEMENT_PREVIEW_ID } from './protocol';
+import {
+  FUSED_PLACEMENT_PREVIEW_ID,
+  fusedHostPackageService,
+  fusedHostResourceService,
+  fusedSimulationService,
+} from './protocol';
 import { startFusedSimulationGuest } from './simulation/guest';
 import { transferOverlayFrame, transferPresentationBytes, transferResourceBytes } from './wire';
 import {
@@ -241,6 +248,7 @@ interface Fixture {
 async function fixture(
   manifest: UnifiedDeviceManifest = MANIFEST,
   extraFiles: Readonly<Record<string, string>> = {},
+  deviceId: string = DEVICE,
 ): Promise<Fixture> {
   const files: Record<string, Uint8Array> = {
     'package.json': new TextEncoder().encode(JSON.stringify(manifest, null, 2)),
@@ -255,11 +263,11 @@ async function fixture(
     table[path] = { size: bytes.length, integrity: await sha256(new TextDecoder().decode(bytes)) };
   }
   const integrity = await sha256(
-    canonicalJson({ id: DEVICE, version: manifest.version, files: table }),
+    canonicalJson({ id: deviceId, version: manifest.version, files: table }),
   );
   const registry: DeviceRegistry = {
     async open(lock): Promise<PackageFiles> {
-      if (lock.id !== DEVICE) throw new Error(`unknown package ${lock.id}`);
+      if (lock.id !== deviceId) throw new Error(`unknown package ${lock.id}`);
       return {
         lock,
         files: table,
@@ -273,11 +281,11 @@ async function fixture(
   };
   const document: FusedDocument = {
     version: 2,
-    dependencies: { [DEVICE]: { version: manifest.version, integrity } },
+    dependencies: { [deviceId]: { version: manifest.version, integrity } },
     instances: [
       {
         id: INSTANCE_ID,
-        device: DEVICE,
+        device: deviceId,
         placement: { x: 0, y: 0, rotation: 0 },
         properties: {},
       },
@@ -347,6 +355,7 @@ interface WorkbenchOptions {
   readonly modelMessageDelayMs?: number;
   /** Makes the next view factory call throw, to prove one broken presentation is contained. */
   readonly failFirstView?: boolean;
+  readonly onSimulationRpcMessage?: (message: unknown, forward: () => void) => void;
 }
 
 function workbench(options: WorkbenchOptions = {}): Workbench {
@@ -399,11 +408,36 @@ function workbench(options: WorkbenchOptions = {}): Workbench {
             setTimeout(() => postMessage(...args), options.modelMessageDelayMs);
           });
         }
+        if (options.onSimulationRpcMessage !== undefined) {
+          const intercept = options.onSimulationRpcMessage;
+          const addEventListener = port.addEventListener.bind(port);
+          vi.spyOn(port, 'addEventListener').mockImplementation(((
+            type: string,
+            listener: EventListenerOrEventListenerObject,
+            eventOptions?: boolean | AddEventListenerOptions,
+          ) => {
+            if (type !== 'message') {
+              addEventListener(type, listener, eventOptions);
+              return;
+            }
+            addEventListener(
+              type,
+              (event: Event) => {
+                const forward = () => {
+                  if (typeof listener === 'function') listener(event);
+                  else listener.handleEvent(event);
+                };
+                intercept((event as MessageEvent).data, forward);
+              },
+              eventOptions,
+            );
+          }) as typeof port.addEventListener);
+        }
         const guest = startFusedSimulationGuest(port, {
           ports,
           importModule: async (code) => {
             if (code !== MODEL_CODE) throw new Error(`unknown model source ${code}`);
-            return options.makeModel?.() ?? modelNamespace(options.initialEvent === true);
+            return (await options.makeModel?.()) ?? modelNamespace(options.initialEvent === true);
           },
         });
         cleanups.push(() => guest.dispose());
@@ -1185,6 +1219,263 @@ describe('fused runtime bridge', () => {
 
     await runtime.releasePlacementPreview();
     expect(bench.views[0]?.disposed).toBe(true);
+  });
+
+  it('switches temporary placement previews across different devices in the same edit runtime', async () => {
+    const secondId = 'test:panel';
+    const secondManifest: UnifiedDeviceManifest = {
+      ...MANIFEST,
+      name: 'panel',
+      displayName: 'Panel',
+      view2d: {
+        geometry: {
+          sizing: 'flexible',
+          bounds: { x: 0, y: 0, width: 14, height: 10 },
+          bodyBounds: { x: 0, y: 0, width: 14, height: 10 },
+          pins: {},
+        },
+        entry: 'view.js',
+      },
+    };
+    const first = await fixture();
+    const second = await fixture(secondManifest, {}, secondId);
+    const registry: DeviceRegistry = {
+      open: (lock) =>
+        lock.id === secondId ? second.registry.open(lock) : first.registry.open(lock),
+    };
+    const bench = workbench();
+    const frames: IFusedOverlayFrame[] = [];
+    const runtime = await createFusedRuntime({
+      document: { ...first.document, instances: [] },
+      registry,
+      step: STEP,
+      mode: 'edit',
+      workers: bench.workers,
+      measure: (instance) => ({
+        width: instance.geometry.bounds.width * 2,
+        height: instance.geometry.bounds.height * 2,
+        scale: 2,
+      }),
+      onOverlay: (frame) => frames.push(frame),
+    });
+    cleanups.push(() => runtime.dispose());
+
+    const depA = first.document.dependencies[DEVICE]!;
+    const depB = second.document.dependencies[secondId]!;
+
+    await runtime.preparePlacementPreview({
+      id: DEVICE,
+      version: depA.version,
+      integrity: depA.integrity,
+    });
+    await runtime.releasePlacementPreview();
+    await runtime.preparePlacementPreview({
+      id: secondId,
+      version: depB.version,
+      integrity: depB.integrity,
+    });
+
+    expect(frames).toHaveLength(2);
+    expect(frames[0]).toMatchObject({
+      instanceId: FUSED_PLACEMENT_PREVIEW_ID,
+      width: 16,
+      height: 16,
+      scale: 2,
+    });
+    expect(frames[1]).toMatchObject({
+      instanceId: FUSED_PLACEMENT_PREVIEW_ID,
+      width: 28,
+      height: 20,
+      scale: 2,
+    });
+    expect(bench.views[0]?.disposed).toBe(true);
+    expect(bench.views[1]?.disposed).toBe(false);
+  });
+
+  it('prepares placement previews and disposes edit mode even when the simulation worker is unresponsive during warmup', async () => {
+    const secondId = 'test:panel';
+    const secondManifest: UnifiedDeviceManifest = {
+      ...MANIFEST,
+      name: 'panel',
+      displayName: 'Panel',
+      view2d: {
+        geometry: {
+          sizing: 'flexible',
+          bounds: { x: 0, y: 0, width: 12, height: 6 },
+          bodyBounds: { x: 0, y: 0, width: 12, height: 6 },
+          pins: {},
+        },
+        entry: 'view.js',
+      },
+    };
+    const first = await fixture();
+    const second = await fixture(secondManifest, {}, secondId);
+    const registry: DeviceRegistry = {
+      open: (lock) =>
+        lock.id === secondId ? second.registry.open(lock) : first.registry.open(lock),
+    };
+    let freezeSimulationReplies = false;
+    const bench = workbench({
+      onSimulationRpcMessage: (message, forward) => {
+        if (
+          freezeSimulationReplies &&
+          typeof message === 'object' &&
+          message !== null &&
+          (message as { readonly kind?: string }).kind === 'call'
+        ) {
+          // 模拟仿真 worker 正在同步阻塞 warmup，不再响应任何 RPC（含 describePlacement/dispose）。
+          return;
+        }
+        forward();
+      },
+    });
+    const frames: IFusedOverlayFrame[] = [];
+    const runtime = await createFusedRuntime({
+      document: first.document,
+      registry,
+      step: STEP,
+      mode: 'edit',
+      workers: bench.workers,
+      onOverlay: (frame) => frames.push(frame),
+    });
+    cleanups.push(() => runtime.dispose());
+
+    const warmupPromise = runtime.warmup();
+    freezeSimulationReplies = true;
+
+    const depB = second.document.dependencies[secondId]!;
+    await runtime.preparePlacementPreview({
+      id: secondId,
+      version: depB.version,
+      integrity: depB.integrity,
+    });
+
+    expect(frames.at(-1)?.instanceId).toBe(FUSED_PLACEMENT_PREVIEW_ID);
+    await expect(runtime.dispose()).resolves.toBeUndefined();
+    await expect(warmupPromise).rejects.toThrow();
+  });
+
+  it('cancels an in-flight warmup via cancelWarmup without blocking', async () => {
+    const data = await fixture();
+    const logs: IFusedLogRecord[] = [];
+    let stepsObserved = 0;
+    let modelGateStarted = false;
+    let releaseModel: (() => void) | undefined;
+    const modelGate = new Promise<void>((resolve) => {
+      releaseModel = resolve;
+    });
+    const bench = workbench({
+      makeModel: async () => {
+        modelGateStarted = true;
+        await modelGate;
+        return {
+          model: MODEL_IR,
+          create: () => ({
+            methods: { setOn() {}, getOn: () => false },
+            sync() {
+              stepsObserved += 1;
+            },
+            dispose() {},
+          }),
+        };
+      },
+    });
+    const runtime = await createFusedRuntime({
+      ...data,
+      step: STEP,
+      mode: 'edit',
+      workers: bench.workers,
+      observability: {
+        logLevel: 'debug',
+        onLog: (entry) => logs.push(entry),
+      },
+    });
+    cleanups.push(() => runtime.dispose());
+
+    const pendingWarmup = runtime.warmup();
+    await waitFor(() => modelGateStarted);
+    runtime.cancelWarmup();
+    await flush();
+    releaseModel?.();
+    await pendingWarmup;
+
+    expect(stepsObserved).toBe(0);
+    expect(logs).toContainEqual(
+      expect.objectContaining({ level: 'debug', code: 'runtime/warmup-cancelled' }),
+    );
+  });
+
+  it('cancels an in-flight warmup when simulation describePlacement is called directly', async () => {
+    const data = await fixture();
+    const channel = new MessageChannel();
+    let modelGateStarted = false;
+    let releaseModel: (() => void) | undefined;
+    const modelGate = new Promise<void>((resolve) => {
+      releaseModel = resolve;
+    });
+    const guest = startFusedSimulationGuest(channel.port2, {
+      importModule: async () => {
+        modelGateStarted = true;
+        await modelGate;
+        return modelNamespace();
+      },
+    });
+    const hostRpc = createRpc(channel.port1);
+    cleanups.push(async () => {
+      hostRpc.dispose();
+      await guest.dispose();
+    });
+    hostRpc.register(fusedHostPackageService, {
+      async open(lock) {
+        const files = await data.registry.open(lock);
+        return { lock: files.lock, files: files.files };
+      },
+      async read(lock, path) {
+        const files = await data.registry.open(lock);
+        return files.read(path);
+      },
+    });
+    hostRpc.register(fusedHostResourceService, {
+      async readResource() {
+        return new Uint8Array();
+      },
+      async readDisk() {
+        return new Uint8Array();
+      },
+      async writeDisk() {},
+      async resolveProgramProject() {
+        throw new Error('unused');
+      },
+    });
+    const logs: Array<{ readonly code?: string; readonly level?: string }> = [];
+    hostRpc.register(loggerService, {
+      write(record) {
+        logs.push(record);
+      },
+    });
+    const simulation = hostRpc.getProxy(fusedSimulationService);
+
+    await simulation.prepare({ document: data.document, mode: 'edit' });
+    const pendingWarmup = simulation.warmup({
+      document: data.document,
+      step: STEP,
+      observation: { debug: true, performance: false },
+    });
+    await waitFor(() => modelGateStarted);
+
+    const dep = data.document.dependencies[DEVICE]!;
+    const described = await simulation.describePlacement({
+      id: DEVICE,
+      version: dep.version,
+      integrity: dep.integrity,
+    });
+    expect(described?.instanceId).toBe(FUSED_PLACEMENT_PREVIEW_ID);
+
+    releaseModel?.();
+    await expect(pendingWarmup).resolves.toBeUndefined();
+    expect(logs).toContainEqual(
+      expect.objectContaining({ level: 'debug', code: 'runtime/warmup-cancelled' }),
+    );
   });
 
   it('renders overlays with the local transform and drops superseded frames', async () => {

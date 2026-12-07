@@ -106,6 +106,8 @@ const BOOT_SLICES = 16;
 const BOOT_SLICE_MIN_STEP = toTimePs(1, 'ms');
 /** 预热同样切片，好让真实的准备与装载插进来并立即取消它。 */
 const WARMUP_SLICES = 8;
+/** 单次后台预热的墙钟上限；超出则放弃本次预热，避免异常文档长期占用仿真线程。 */
+const MAX_WARMUP_MS = 30_000;
 
 interface ContinuousRun {
   wallStartMs: number;
@@ -251,6 +253,7 @@ export function startFusedSimulationGuest(
       describePlacement,
       load: observedLoad,
       warmup,
+      cancelWarmup,
       step,
       resume,
       pause: () => pause(),
@@ -377,11 +380,14 @@ export function startFusedSimulationGuest(
     lock: DeviceLock,
   ): Promise<IFusedInstancePresentation | undefined> {
     assertOpen();
+    cancelWarmup();
     const document = preparedDocument;
     if (document === undefined) {
-      throw new FusedBridgeError(
-        'runtime/unavailable-state',
-        'A placement preview requires a prepared document.',
+      throw toWireFailure(
+        new FusedBridgeError(
+          'runtime/unavailable-state',
+          'A placement preview requires a prepared document.',
+        ),
       );
     }
     const previewDocument: FusedDocument = {
@@ -396,16 +402,20 @@ export function startFusedSimulationGuest(
       device: lock.id,
       placement: { x: 0, y: 0, rotation: 0 },
     };
-    return describeInstance(
-      0,
-      previewDocument,
-      instance,
-      undefined,
-      [],
-      undefined,
-      resources.createScopedResolver(),
-      resources.createScopedDiskReader(),
-    );
+    try {
+      return await describeInstance(
+        0,
+        previewDocument,
+        instance,
+        undefined,
+        [],
+        undefined,
+        resources.createScopedResolver(),
+        resources.createScopedDiskReader(),
+      );
+    } catch (cause) {
+      throw toWireFailure(cause);
+    }
   }
 
   async function describeInstance(
@@ -605,6 +615,7 @@ export function startFusedSimulationGuest(
   ): Promise<'completed' | 'cancelled' | 'failed'> {
     let created: HeadlessRuntime | undefined;
     try {
+      const startedAt = performance.now();
       created = await createHeadlessRuntime({
         document: parseFusedDocument(request.document),
         registry: verifiedRegistry(request.observation),
@@ -619,15 +630,20 @@ export function startFusedSimulationGuest(
         onModelEvent: () => {},
       });
       if (!current()) return 'cancelled';
-      const slice = Math.floor(step / WARMUP_SLICES);
-      for (let index = 1; index <= WARMUP_SLICES; index++) {
+      const slices = Math.min(WARMUP_SLICES, step);
+      const slice = Math.floor(step / slices);
+      for (let index = 1; index <= slices; index++) {
         if (!current()) return 'cancelled';
-        const amount = index === WARMUP_SLICES ? step - slice * (WARMUP_SLICES - 1) : slice;
+        if (performance.now() - startedAt >= MAX_WARMUP_MS) return 'failed';
+        const amount = index === slices ? step - slice * (slices - 1) : slice;
         await created.step(timePs(amount));
         if (!current()) return 'cancelled';
-        warmupProgress = index === WARMUP_SLICES ? 'completed' : 'partial';
+        warmupProgress = index === slices ? 'completed' : 'partial';
         // 回到宏任务：真实的准备与装载排在同一个消息队列里，能立刻取消这次预热。
-        if (index < WARMUP_SLICES) await yieldToHost();
+        if (index < slices) {
+          if (performance.now() - startedAt >= MAX_WARMUP_MS) return 'failed';
+          await yieldToHost();
+        }
       }
       return 'completed';
     } catch {
@@ -1000,6 +1016,7 @@ export function startFusedSimulationGuest(
 
   async function releaseModels(): Promise<void> {
     assertOpen();
+    cancelWarmup();
     await releaseCurrent(true);
   }
 
@@ -1067,6 +1084,7 @@ export function startFusedSimulationGuest(
   function dispose(): Promise<void> {
     if (disposal !== undefined) return disposal;
     closing = true;
+    cancelWarmup();
     disposal = (async () => {
       sequence += 1;
       modelChannel?.dispose();

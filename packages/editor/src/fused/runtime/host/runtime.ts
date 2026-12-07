@@ -9,14 +9,23 @@
  */
 import { timePs } from '@mica-js/core';
 import { Emitter } from '@mica-js/core/lifecycle';
-import type { DeviceLock } from '@mica-js/document/fused';
-import type { RuntimeDiagnostic } from '@mica-js/sdk/fused';
-import type {
-  IFusedInstancePresentation,
-  IFusedModelClient,
-  IFusedOverlayFrame,
-  IFusedSessionState,
+import { parseGeometry2D, parseStrictJson, type DeviceLock } from '@mica-js/document/fused';
+import {
+  openDevicePackage,
+  PreparationError,
+  resolveInstanceProperties,
+  type RuntimeDiagnostic,
+  type VerifiedPackage,
+} from '@mica-js/sdk/fused';
+import {
+  FUSED_PLACEMENT_PREVIEW_ID,
+  type IFusedInstancePresentation,
+  type IFusedModelClient,
+  type IFusedOverlayFrame,
+  type IFusedSessionState,
 } from '../protocol';
+import { packageLockKey } from '../packages';
+import { decodeSource, presentationProps } from '../values';
 import { connectFusedWorkbench } from './connection';
 import { createFusedDisplay } from './display';
 import { createHostModelRouter } from './model';
@@ -115,6 +124,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
   let preparation = 0;
   let disposal: Promise<void> | undefined;
   const clients = new Map<string, IFusedModelClient>();
+  const placementPackages = new Map<string, Promise<VerifiedPackage>>();
   const deviceState =
     options.deviceStateProvider === undefined
       ? undefined
@@ -153,6 +163,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     releasePlacementPreview: () => displayHost.releasePreview(),
     prepareDisplay: (input) => control(() => prepareDisplay(input)),
     warmup,
+    cancelWarmup,
     resume: () => control(resume),
     pause: () => control(pause),
     step: () => control(step),
@@ -290,7 +301,84 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     }
   }
 
+  function openPlacementPackage(lock: DeviceLock): Promise<VerifiedPackage> {
+    const key = packageLockKey(lock);
+    const cached = placementPackages.get(key);
+    if (cached !== undefined) return cached;
+    const pending = openDevicePackage(options.registry, lock);
+    placementPackages.set(key, pending);
+    void pending.catch(() => {
+      if (placementPackages.get(key) === pending) placementPackages.delete(key);
+    });
+    return pending;
+  }
+
+  async function describePlacementPreview(
+    lock: DeviceLock,
+  ): Promise<IFusedInstancePresentation | undefined> {
+    const verified = await openPlacementPackage(lock);
+    const view = verified.manifest.view2d;
+    if (view === undefined) {
+      report({
+        code: 'view2d/unsupported',
+        message: `${lock.id} declares no 2D geometry; "${FUSED_PLACEMENT_PREVIEW_ID}" stays out of the 2D scene.`,
+        instanceId: FUSED_PLACEMENT_PREVIEW_ID,
+      });
+      return undefined;
+    }
+    const pins = Object.keys(verified.manifest.pins ?? {});
+    const geometryValue =
+      typeof view.geometry === 'string'
+        ? parseStrictJson(decodeSource(await verified.read(view.geometry)))
+        : view.geometry;
+    const geometry = parseGeometry2D(geometryValue, pins);
+    const descriptors = verified.manifest.properties ?? {};
+    let resolvedProps: Readonly<Record<string, unknown>>;
+    try {
+      const resolution = await resolveInstanceProperties({
+        instanceId: FUSED_PLACEMENT_PREVIEW_ID,
+        package: verified,
+        descriptors,
+        overrides: {},
+        irProperties: new Map<string, never>(),
+        pointer: ['instances', '0', 'properties'],
+        ...(options.resolveResource === undefined
+          ? {}
+          : { resolveResource: options.resolveResource }),
+        ...(options.readDisk === undefined ? {} : { readDisk: options.readDisk }),
+        ...(options.programs === undefined ? {} : { programs: options.programs }),
+      });
+      resolvedProps = resolution.props;
+    } catch (cause) {
+      const detail =
+        cause instanceof PreparationError
+          ? cause.problems
+              .map(
+                (problem) =>
+                  `${problem.code}${problem.pointer === '' ? '' : ` at ${problem.pointer}`}: ${problem.message}`,
+              )
+              .join('; ')
+          : messageOf(cause);
+      throw new FusedBridgeError(
+        'runtime/presentation-failed',
+        `Presentation properties of "${FUSED_PLACEMENT_PREVIEW_ID}" cannot be resolved: ${detail}`,
+        { instanceId: FUSED_PLACEMENT_PREVIEW_ID },
+      );
+    }
+    return {
+      instanceId: FUSED_PLACEMENT_PREVIEW_ID,
+      device: lock.id,
+      lock,
+      geometry,
+      view: view.entry,
+      props: presentationProps(resolvedProps, descriptors),
+      methods: Object.keys(verified.manifest.model?.methods ?? {}),
+      events: Object.keys(verified.manifest.model?.events ?? {}),
+    };
+  }
+
   async function preparePlacementPreview(lock: DeviceLock): Promise<void> {
+    const activeEdit = (): boolean => !closed && mode !== 'run';
     assertOpen();
     if (mode === 'run') {
       throw new FusedBridgeError(
@@ -298,13 +386,18 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
         'A placement preview requires an edit presentation.',
       );
     }
-    const instance = await mapWireFailure(() => connection.simulation.describePlacement(lock));
+    cancelWarmup();
+    const instance = await describePlacementPreview(lock);
+    assertOpen();
+    if (!activeEdit()) return;
     if (instance === undefined) {
       await displayHost.releasePreview();
       return;
     }
     await displayHost.preparePreview(instance);
-    await displayHost.renderPreview();
+    if (activeEdit()) {
+      await displayHost.renderPreview();
+    }
   }
 
   function assertRun(operation: string): void {
@@ -476,6 +569,11 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     );
   }
 
+  function cancelWarmup(): void {
+    if (closed) return;
+    void connection.simulation.cancelWarmup().catch(() => undefined);
+  }
+
   async function resume(): Promise<void> {
     assertRun('resume');
     if (state.status === 'starting' || state.status === 'running' || startup?.awaitingFirstStep)
@@ -542,7 +640,9 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
   function dispose(): Promise<void> {
     if (disposal !== undefined) return disposal;
     disposal = control(async () => {
+      const hadRunSession = mode === 'run';
       if (deviceState !== undefined) await pause();
+      if (!hadRunSession) cancelWarmup();
       closed = true;
       finishStartup('cancelled');
       connection.audio.dispose();
@@ -555,10 +655,12 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
       } catch (cause) {
         problems.push(cause);
       }
-      try {
-        await mapWireFailure(() => connection.simulation.dispose());
-      } catch (cause) {
-        problems.push(cause);
+      if (hadRunSession) {
+        try {
+          await mapWireFailure(() => connection.simulation.dispose());
+        } catch (cause) {
+          problems.push(cause);
+        }
       }
       try {
         stopState();
