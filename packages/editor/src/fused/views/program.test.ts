@@ -58,7 +58,7 @@ describe('program source selection', () => {
     expect(resourceAcceptsFile(image, false, 'no-extension')).toBe(false);
   });
 
-  it('renders a deviceData disk by its normalized path', () => {
+  it('renders a deviceData disk in overwrite-only mode without source menu or clear/reset actions', () => {
     const html = renderToStaticMarkup(
       createElement(ResourceField, {
         name: 'rom',
@@ -68,14 +68,20 @@ describe('program source selection', () => {
         sources: undefined,
         packagePaths: [],
         snapshot: undefined,
-        disabled: true,
+        disabled: false,
         overridden: true,
         assets: undefined,
-        deviceData: undefined,
+        deviceData: {
+          async read() {
+            return new Uint8Array(0);
+          },
+          async write() {},
+        },
         designator: 'U1',
         assetReplacement: () => undefined,
         validate: async () => undefined,
         commit: async () => {},
+        overwriteDisk: async () => {},
         reset() {},
         set() {},
         onOpenProject() {},
@@ -84,6 +90,44 @@ describe('program source selection', () => {
     );
     expect(html).toContain('U1/demo.rom');
     expect(html).toContain('aria-label="器件数据"');
+    expect(html).toContain('aria-label="覆写镜像"');
+    expect(html).not.toContain('从器件数据选择');
+    expect(html).not.toContain('恢复默认');
+    expect(html).not.toContain('>清除<');
+  });
+
+  it('prompts for overwrite when a disk property is currently unbound', () => {
+    const html = renderToStaticMarkup(
+      createElement(ResourceField, {
+        name: 'rom',
+        descriptor: { type: 'disk', access: 'read-write', nullable: true, default: null },
+        value: null,
+        target: { deviceId: 'test:device', property: 'rom', loader: 'memory' },
+        sources: undefined,
+        packagePaths: [],
+        snapshot: undefined,
+        disabled: false,
+        overridden: false,
+        assets: undefined,
+        deviceData: {
+          async read() {
+            return new Uint8Array(0);
+          },
+          async write() {},
+        },
+        designator: 'U1',
+        assetReplacement: () => undefined,
+        validate: async () => undefined,
+        commit: async () => {},
+        overwriteDisk: async () => {},
+        reset() {},
+        set() {},
+        onOpenProject() {},
+        onError() {},
+      }),
+    );
+    expect(html).toContain('未绑定 · 可拖入文件覆写');
+    expect(html).toContain('aria-label="覆写镜像"');
   });
 
   it('retains unavailable project references and keeps opening available while editing is disabled', () => {

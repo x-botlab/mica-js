@@ -174,6 +174,7 @@ export function addInstance(
   device: IPreparedDevice,
   placement: Placement2D,
   createId: IdFactory,
+  properties?: Readonly<Record<string, PropertyValue>>,
 ): IAddInstanceResult {
   const dependencies = withDependency(document.dependencies, device.lock);
   const normalized = normalizePlacement(placement, device.geometry.sizing);
@@ -182,11 +183,13 @@ export function addInstance(
     usedDesignators(document),
   );
   const instanceId = takeFreshId(takenIds(document), createId);
+  const hasProperties = properties !== undefined && Object.keys(properties).length > 0;
   const instance: FusedInstance = {
     id: instanceId,
     device: device.lock.id,
     designator,
     placement: normalized,
+    ...(hasProperties ? { properties: { ...properties } } : {}),
   };
   return {
     document: { ...document, dependencies, instances: [...document.instances, instance] },

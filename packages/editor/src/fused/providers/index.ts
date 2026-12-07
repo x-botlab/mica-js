@@ -57,13 +57,13 @@ export interface IDeviceDataImportRequest {
 /**
  * Host access to the `deviceData/` directory next to the edited `.sch` (RFC 0029).
  *
- * `read` and `write` back run preparation and the end-of-run save. `select` and `import` back the
- * editor's property entry and return a normalized directory-relative POSIX path.
+ * `read` and `write` back image initialization, run preparation, end-of-run persistence and
+ * inspector image overwrites. `select` and `import` are optional legacy hooks.
  */
 export interface IDeviceDataProvider {
   read(path: string, signal?: AbortSignal): Promise<Uint8Array>;
   write(path: string, bytes: Uint8Array): Promise<void>;
-  select(request: IDeviceDataSelectRequest): Promise<string | undefined>;
+  select?(request: IDeviceDataSelectRequest): Promise<string | undefined>;
   import?(request: IDeviceDataImportRequest): Promise<string | undefined>;
 }
 
