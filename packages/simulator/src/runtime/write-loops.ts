@@ -185,7 +185,7 @@ class WriteLoops {
         return 0;
       }
     };
-    const lease = session.installTrace(pc, (frame, end) => {
+    const attempt = (frame: DirectJitFrame, end: number): number | undefined => {
       if (
         jit.directStale ||
         revision !== jit.revision ||
@@ -217,7 +217,8 @@ class WriteLoops {
         hitEntries = 0;
       }
       return rounds ? pc : undefined;
-    });
+    };
+    const lease = session.installTrace(pc, attempt, true) ?? session.installTrace(pc, attempt);
     return lease;
   }
 }

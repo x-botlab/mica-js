@@ -4,12 +4,14 @@ import { BuildError, validateDeviceIR, type DeviceIR } from '@mica-js/device-mod
 import { RESUMABLE_RECEIVE, RESUMABLE_TICKS, type ResumableProgram } from '@mica-js/compiler';
 import {
   createElectricalNetwork,
+  ELECTRICAL_DEFERRAL,
   ElectricalError,
+  type ElectricalDeferral,
   type ElectricalPin,
   type ElectricalNetwork,
 } from './electrical';
 import { ActivationQueue, EventQueue, Fifo } from './queue';
-import { compileObservation } from './observations';
+import { compileObservation, detectEdgeGuard } from './observations';
 import { Instance } from './runtime/instance';
 import { registerPublishGate } from './runtime/publish-gate';
 import {
@@ -37,15 +39,17 @@ import {
   modelLocation,
   standalone,
 } from './runtime/errors';
-import type {
-  Entry,
-  Jit,
-  Observation,
-  ObservationChain,
-  Process,
-  Reaction,
-  Receiver,
-  ResourceSlot,
+import {
+  addSlotSubscriber,
+  deleteSlotSubscriber,
+  type Entry,
+  type Jit,
+  type Observation,
+  type ObservationChain,
+  type Process,
+  type Reaction,
+  type Receiver,
+  type ResourceSlot,
 } from './runtime/state';
 import { dataObject, finite, identity, integer, same, snapshot } from './values';
 import {
@@ -186,6 +190,11 @@ class BoardRuntime implements Board {
   private dirtyElectricalStamps = new Int32Array(0);
   private dirtyElectricalLength = 0;
   private dirtyElectricalEpoch = 1;
+  private deferredElectricalSlots = new Int32Array(0);
+  private deferredElectricalMask = new Uint8Array(0);
+  deferredSampleMask = new Uint8Array(0);
+  private deferredElectricalLength = 0;
+  private electricalDeferral!: ElectricalDeferral;
   private readonly observations = new ActivationQueue<Observation>();
   private readonly reactionBatch: Reaction[] = [];
   private readonly changeObservations: Receiver[] = [];
@@ -207,7 +216,7 @@ class BoardRuntime implements Board {
   /** Owner-less listeners of the shared set: the host's direct subscriptions on `topics`. */
   private hostListeners = 0;
   private readonly models = new Fifo<Process>();
-  readonly events = new EventQueue<() => void>();
+  readonly events = new EventQueue<(() => void) | Process>();
   private readonly readyJits = new Fifo<Jit>();
   /**
    * Bumped on every resource-version mutation board wide. The value is bare arithmetic: a
@@ -393,6 +402,18 @@ class BoardRuntime implements Board {
       // One dirty list and one stamp per board pin: publication never allocates.
       this.dirtyElectricalSlots = new Int32Array(pins.length);
       this.dirtyElectricalStamps = new Int32Array(pins.length);
+      this.deferredElectricalSlots = new Int32Array(pins.length);
+      this.deferredElectricalMask = new Uint8Array(pins.length);
+      this.deferredSampleMask = new Uint8Array(pins.length);
+      this.electricalDeferral = (this.network as unknown as Record<symbol, ElectricalDeferral>)[
+        ELECTRICAL_DEFERRAL
+      ]!;
+      this.electricalDeferral.configure(
+        this.publishSlot,
+        this.canDeferAffected,
+        this.deferElectricalSlot,
+        this.flushDeferredElectrical,
+      );
       this.phase = 'initialize';
       for (const instance of this.instances) {
         this.current = instance;
@@ -772,7 +793,7 @@ class BoardRuntime implements Board {
       this.time < this.executionEnd &&
       horizon >= this.time &&
       horizon < this.executionEnd &&
-      this.events.time > horizon
+      this.events.nextTime > horizon
     );
   }
   recordBatch(kind: BatchKind, stage: BatchStage): void {
@@ -821,19 +842,26 @@ class BoardRuntime implements Board {
         return this.declineBatch(kind, 'waiter');
     if (this.pendingElectricalSlot !== -1 || this.observations.size !== 0)
       return this.declineBatch(kind, 'publication');
-    const nextEventAt = this.events.time;
+    const nextEventAt = this.events.nextTime;
     if (!(nextEventAt > this.time)) return this.declineBatch(kind, 'window');
     const prepared = batch.prepare(this.time, this.executionEnd, nextEventAt, schedulerYieldAt);
     if (typeof prepared === 'string') return this.declineBatch(kind, prepared);
     this.recordBatch(kind, 'admitted');
     return prepared;
   }
+  public bumpVersionEpoch(): void {
+    this.versionEpoch++;
+  }
   invalidate(slot: ResourceSlot): void {
     slot.version++;
     this.versionEpoch++;
     this.flagWaiters(slot);
-    if (slot.subscribers.size === 0) return;
-    for (const observation of slot.subscribers) this.observations.add(observation.order!);
+    const subs = slot.subscribers;
+    const count = subs.size;
+    if (count === 0) return;
+    const sole = count === 1 ? slot.soleSubscriber : undefined;
+    if (sole !== undefined) this.observations.add(sole.order!);
+    else for (const observation of subs) this.observations.add(observation.order!);
   }
   /** Records a resource version bumped outside :func:`invalidate` (direct JIT writes). */
   noteResourceVersion(slot: ResourceSlot): void {
@@ -902,7 +930,7 @@ class BoardRuntime implements Board {
   electricalSlot(pin: ElectricalPin): number {
     return this.electricalSlots.get(pin)!;
   }
-  markElectricalDirty(slot: number): void {
+  readonly markPin = (slot: number): void => {
     const pending = this.pendingElectricalSlot;
     if (pending === slot) return;
     const stamps = this.dirtyElectricalStamps;
@@ -925,24 +953,90 @@ class BoardRuntime implements Board {
       return;
     }
     this.dirtyElectricalSlots[this.dirtyElectricalLength++] = slot;
+  };
+  markElectricalDirty(slot: number): void {
+    this.markPin(slot);
   }
   /** Dirty slot count for diagnostics, not used by the publication path. */
   get dirtyElectricalCount(): number {
     return this.pendingElectricalSlot >= 0 ? 1 : this.dirtyElectricalLength;
   }
+  private readonly canDeferAffected = (affected: readonly number[]): boolean => {
+    for (let i = 0; i < affected.length; i++) {
+      const slot = this.sampleSlotsBySlot[affected[i]!]!;
+      if (slot.subscribers.size !== 0 || (slot.waiters !== undefined && slot.waiters.size !== 0))
+        return false;
+    }
+    return true;
+  };
+  private readonly deferElectricalSlot = (slot: number, affected: readonly number[]): void => {
+    if (this.deferredElectricalMask[slot] === 0) {
+      this.deferredElectricalMask[slot] = 1;
+      this.deferredElectricalSlots[this.deferredElectricalLength++] = slot;
+    }
+    for (let i = 0; i < affected.length; i++) {
+      const p = affected[i]!;
+      this.deferredSampleMask[p] = 1;
+      const resource = this.sampleSlotsBySlot[p]!;
+      resource.version++;
+      this.versionEpoch++;
+    }
+  };
+  ensurePinFresh(slot: number): void {
+    if (this.deferredElectricalLength !== 0 && this.deferredSampleMask[slot] !== 0)
+      this.flushDeferredElectrical();
+  }
+  readonly flushDeferredElectrical = (): void => {
+    const count = this.deferredElectricalLength;
+    if (count === 0) return;
+    this.deferredElectricalLength = 0;
+    for (let i = 0; i < count; i++)
+      this.deferredElectricalMask[this.deferredElectricalSlots[i]!] = 0;
+    this.deferredSampleMask.fill(0);
+    if (count === 1)
+      this.network.solveSlotInto(this.deferredElectricalSlots[0]!, this.publishDeferredSlot);
+    else
+      this.network.solveSlotBatchInto(
+        this.deferredElectricalSlots,
+        count,
+        this.publishDeferredSlot,
+      );
+  };
+  private readonly publishDeferredSlot = (slot: number): void => {
+    const resource = this.sampleSlotsBySlot[slot]!;
+    if (
+      resource.subscribers.size !== 0 ||
+      (resource.waiters !== undefined && resource.waiters.size !== 0)
+    )
+      this.invalidate(resource);
+  };
+  private flushOverlappingDeferred(pending: number): void {
+    if (pending >= 0) {
+      if (this.deferredSampleMask[pending] !== 0) this.flushDeferredElectrical();
+      return;
+    }
+    const len = this.dirtyElectricalLength;
+    const dirty = this.dirtyElectricalSlots;
+    for (let i = 0; i < len; i++) {
+      if (this.deferredSampleMask[dirty[i]!] !== 0) {
+        this.flushDeferredElectrical();
+        return;
+      }
+    }
+  }
   private publish(): void {
     const pending = this.pendingElectricalSlot;
     if (pending === -1) return;
-    // Fused publish: the solver hands every changed slot straight to `publishSlot`, which
-    // resolves the pre-bound sample slot without any intermediate result array.
-    if (pending >= 0) this.network.solveSlotInto(pending, this.publishSlot);
-    else
-      this.network.solveSlotBatchInto(
+    if (this.deferredElectricalLength !== 0) this.flushOverlappingDeferred(pending);
+    if (pending >= 0) {
+      this.electricalDeferral.solveSlotOrDefer(pending);
+    } else {
+      this.electricalDeferral.solveBatchOrDefer(
         this.dirtyElectricalSlots,
         this.dirtyElectricalLength,
-        this.publishSlot,
       );
-    if (pending === -2) this.dirtyElectricalLength = 0;
+      this.dirtyElectricalLength = 0;
+    }
     // A new epoch retires every stamp, including the single pending slot's own mark.
     if (++this.dirtyElectricalEpoch === 0x7fffffff) {
       this.dirtyElectricalStamps.fill(0);
@@ -952,7 +1046,21 @@ class BoardRuntime implements Board {
   }
   /** Publication sink: enter the observation queue for one published board slot. */
   private readonly publishSlot = (slot: number): void => {
-    this.invalidate(this.sampleSlotsBySlot[slot]!);
+    const resource = this.sampleSlotsBySlot[slot]!;
+    resource.version++;
+    this.versionEpoch++;
+    const waiters = resource.waiters;
+    if (waiters !== undefined && waiters.size !== 0) {
+      for (const jit of waiters) jit.dependencyDirty = true;
+      this.waiterEpoch++;
+    }
+    const subs = resource.subscribers;
+    const count = subs.size;
+    if (count !== 0) {
+      const sole = count === 1 ? resource.soleSubscriber : undefined;
+      if (sole !== undefined) this.observations.add(sole.order!);
+      else for (const observation of subs) this.observations.add(observation.order!);
+    }
   };
   private bindObservation(observation: Receiver, path: readonly string[]): void {
     const instance = observation.instance;
@@ -1008,12 +1116,19 @@ class BoardRuntime implements Board {
       }
       const plan = compilation.plan;
       const dependencies = new Map<ResourceSlot, number>();
+      const singleSlot =
+        !plan.readMask && plan.slots.length === 1 ? (plan.slots[0] as ResourceSlot) : undefined;
       const chain: ObservationChain = {
         plan,
         instance: entry.instance,
         members: [],
         dependencies,
-        entry: { dependencies, value: undefined, epoch: -1 },
+        entry: {
+          dependencies,
+          value: undefined,
+          epoch: -1,
+          ...(singleSlot !== undefined ? { singleSlot, singleVersion: -1 } : {}),
+        },
         order: 0,
         previous: undefined,
         bound: false,
@@ -1040,26 +1155,48 @@ class BoardRuntime implements Board {
       }
       chain.members.push(entry.observation);
       entry.observation.previous = chain.previous;
+      if (entry.observation.declaration.kind === 'on' && entry.path.length === 1) {
+        const decl = entry.instance.declarations.get(entry.path[0]!);
+        if (decl?.kind === 'derived' && decl.type.kind === 'bool') {
+          (entry.observation as Process).edgeFilter = detectEdgeGuard(
+            entry.observation.declaration,
+            decl.name,
+          );
+        }
+      }
     }
   }
   private evaluateChain(chain: ObservationChain, initial = false): unknown {
     const { plan, instance, dependencies } = chain;
+    if (!initial && plan.readMask && this.deferredElectricalLength !== 0)
+      this.flushDeferredElectrical();
     const value = plan.evaluate();
     // A fixed field projection has neither subscriptions to update nor a root value to cache.
     if (!initial && !plan.readMask && plan.path.length > 1) return value;
     const slots = plan.slots as readonly ResourceSlot[];
-    for (let index = 0; index < slots.length; index++) {
-      const slot = slots[index]!;
-      if (plan.readMask && !(plan.readMask[index >>> 5]! & (1 << (index & 31)))) {
-        if (dependencies.delete(slot) && slot.subscribers.delete(chain) && !slot.subscribers.size)
-          instance.observerRevision++;
-        continue;
+    if (!initial && !plan.readMask && slots.length === 1) {
+      chain.entry.singleVersion = slots[0]!.version;
+    } else {
+      for (let index = 0; index < slots.length; index++) {
+        const slot = slots[index]!;
+        if (plan.readMask && !(plan.readMask[index >>> 5]! & (1 << (index & 31)))) {
+          if (
+            dependencies.delete(slot) &&
+            deleteSlotSubscriber(slot, chain) &&
+            !slot.subscribers.size
+          ) {
+            instance.observerRevision++;
+          }
+          continue;
+        }
+        if (initial || (plan.readMask && !dependencies.has(slot))) {
+          if (addSlotSubscriber(slot, chain)) instance.observerRevision++;
+        }
+        dependencies.set(slot, slot.version);
       }
-      if (initial || (plan.readMask && !dependencies.has(slot))) {
-        if (!slot.subscribers.size) instance.observerRevision++;
-        slot.subscribers.add(chain);
+      if (initial && chain.entry.singleSlot !== undefined) {
+        chain.entry.singleVersion = slots[0]!.version;
       }
-      dependencies.set(slot, slot.version);
     }
     // Rebind even when the value is equal, including for field projections.
     // Only a whole-source evaluation can populate the derived value cache.
@@ -1102,7 +1239,21 @@ class BoardRuntime implements Board {
         frame.captures.length = 0;
       }
       this.reactionBatch.push(reaction);
-    } else this.enqueue(observation as Process);
+    } else {
+      const process = observation as Process;
+      if (
+        process.edgeFilter !== undefined &&
+        current !== process.edgeFilter &&
+        (this.execution === 'throughput' ||
+          (process.state === 'idle' &&
+            this.models.length === 0 &&
+            this.reactionBatch.length === 0 &&
+            this.changeObservations.length === 0))
+      ) {
+        return;
+      }
+      this.enqueue(process);
+    }
   }
   private recordChange(observation: Receiver, previous: unknown, current: unknown): void {
     this.insertOrderedChange(
@@ -1166,7 +1317,13 @@ class BoardRuntime implements Board {
       if (changes.length) changes.length = 0;
       if (this.changePrevious.length) this.changePrevious.length = 0;
       if (this.changeCurrent.length) this.changeCurrent.length = 0;
-      this.observations.drain(this.consumeObservation);
+      const single = this.observations.takeSingle();
+      if (single !== undefined) {
+        if ('plan' in single) this.collectChain(single);
+        else this.consumeObservation(single);
+      } else {
+        this.observations.drain(this.consumeObservation);
+      }
       const count = changes.length;
       if (count) {
         for (let index = 0; index < count; index++)
@@ -1201,14 +1358,17 @@ class BoardRuntime implements Board {
     try {
       const stats = this.boundaryStats;
       // Every instance completes observation and capture before any reaction body runs.
-      for (const reaction of reactions)
-        if (reaction.declaration.captures.length) {
-          if (stats !== undefined) stats.captures += reaction.declaration.captures.length;
+      for (const reaction of reactions) {
+        const declCaptures = reaction.declaration.captures;
+        if (declCaptures.length) {
+          if (stats !== undefined) stats.captures += declCaptures.length;
           const frame = reaction.frame as MutableReactionFrame;
-          frame.captures = reaction.declaration.captures.map((capture) =>
-            snapshot(computation(capture.value, reaction.instance.host)),
-          );
+          const out = frame.captures;
+          out.length = declCaptures.length;
+          for (let i = 0; i < declCaptures.length; i++)
+            out[i] = snapshot(computation(declCaptures[i]!.value, reaction.instance.host));
         }
+      }
       for (const reaction of reactions) {
         this.current = reaction.instance;
         this.runReaction(reaction);
@@ -1301,12 +1461,7 @@ class BoardRuntime implements Board {
         process.state = 'queued';
         this.models.push(process);
       } else {
-        // The continuation is bound once per process: only one timed wake can be pending.
-        process.wake ??= () => {
-          process.state = 'queued';
-          this.models.push(process);
-        };
-        this.events.push(due, process.wake);
+        this.events.push(due, process);
       }
       return;
     }
@@ -1331,11 +1486,6 @@ class BoardRuntime implements Board {
       if (prepared !== undefined) break;
     }
     if (prepared === undefined) return false;
-    // Allocate the one wake closure before any write, then commit bytes and the counter.
-    const wake = (process.wake ??= () => {
-      process.state = 'queued';
-      this.models.push(process);
-    });
     this.time = prepared.lastAt;
     this.recordBatch('process', 'executed');
     prepared.apply();
@@ -1346,7 +1496,7 @@ class BoardRuntime implements Board {
     process.state = 'waiting';
     this.boundary('process');
     this.stageBatchPublication(process.instance, 'process');
-    this.events.push(prepared.due, wake);
+    this.events.push(prepared.due, process);
     return true;
   }
   /**
@@ -1363,7 +1513,12 @@ class BoardRuntime implements Board {
     for (;;) {
       state.value = input;
       if (!program.run(host, undefined, undefined, state)) {
-        this.boundary('process');
+        if (
+          this.boundaryStats !== undefined ||
+          this.pendingElectricalSlot !== -1 ||
+          this.observations.size !== 0
+        )
+          this.boundary('process');
         process.state = 'idle';
         if (process.pending) {
           process.pending = false;
@@ -1379,24 +1534,31 @@ class BoardRuntime implements Board {
         }
         process.state = 'waiting';
         channel.receiver = process;
-        this.boundary('process');
+        if (
+          this.boundaryStats !== undefined ||
+          this.pendingElectricalSlot !== -1 ||
+          this.observations.size !== 0
+        )
+          this.boundary('process');
         return;
       }
       // The body already validated the duration with H.checkDuration; only the sum needs
       // the shared range check.
-      const duration = state.duration,
-        due = time(this.time + duration);
+      const duration = state.duration;
+      const due = this.time + duration;
+      if (!(due <= MAX_TIME)) time(due);
       process.state = 'waiting';
-      this.boundary('process');
+      if (
+        this.boundaryStats !== undefined ||
+        this.pendingElectricalSlot !== -1 ||
+        this.observations.size !== 0
+      )
+        this.boundary('process');
       if (duration === 0) {
         process.state = 'queued';
         this.models.push(process);
       } else {
-        process.wake ??= () => {
-          process.state = 'queued';
-          this.models.push(process);
-        };
-        this.events.push(due, process.wake);
+        this.events.push(due, process);
       }
       return;
     }
@@ -1446,13 +1608,25 @@ class BoardRuntime implements Board {
       // counted in `waiterEpoch` / `pollingWaiterCount`, so a round where neither moved
       // skips the scan entirely with `pollingBoundary` left at Infinity.
       for (;;) {
-        while (this.events.time === this.time) this.events.pop()();
-        if (this.models.length) {
-          const process = this.models.shift()!;
-          const value = process.resumeValue;
-          process.resumeValue = undefined;
-          this.drive(process, value);
-          if (this.isFaulted) throw this.primary!;
+        while (this.events.nextTime === this.time) {
+          const event = this.events.pop();
+          if (typeof event === 'function') event();
+          else {
+            event.state = 'queued';
+            this.models.push(event);
+          }
+        }
+        if (this.models.length !== 0) {
+          do {
+            const process = this.models.shift()!;
+            const value = process.resumeValue;
+            process.resumeValue = undefined;
+            const program = process.resumable;
+            if (program !== undefined && process.batch === undefined)
+              this.driveResumable(process, program, value);
+            else this.drive(process, value);
+            if (this.isFaulted) throw this.primary!;
+          } while (this.models.length !== 0 && this.events.nextTime !== this.time);
           continue;
         }
         let pollingBoundary = Infinity;
@@ -1517,22 +1691,42 @@ class BoardRuntime implements Board {
           if (this.isFaulted) throw this.primary!;
           continue;
         }
-        if (pollingBoundary < this.events.time && pollingBoundary <= end) {
+        if (pollingBoundary < this.events.nextTime && pollingBoundary <= end) {
           this.time = pollingBoundary;
           continue;
         }
-        const next = this.events.time;
+        const next = this.events.nextTime;
         if (next <= end) {
           this.time = next;
-          // The next round would only drain these events at the top of the loop; doing it
-          // here saves one scheduler round per due event and observes the same order
-          // (callbacks still run before the model queue is served).
-          while (this.events.time === this.time) this.events.pop()();
+          const first = this.events.pop();
+          if (typeof first === 'function') first();
+          else if (this.events.nextTime !== next && this.models.length === 0) {
+            const program = first.resumable;
+            if (program !== undefined && first.batch === undefined)
+              this.driveResumable(first, program, undefined);
+            else this.drive(first, undefined);
+            if (this.isFaulted) throw this.primary!;
+            continue;
+          } else {
+            first.state = 'queued';
+            this.models.push(first);
+          }
+          // The next round would only drain remaining due events at the top of the loop; doing
+          // it here saves one scheduler round per due event and observes the same order.
+          while (this.events.nextTime === next) {
+            const event = this.events.pop();
+            if (typeof event === 'function') event();
+            else {
+              event.state = 'queued';
+              this.models.push(event);
+            }
+          }
           continue;
         }
         this.time = end;
         break;
       }
+      if (this.deferredElectricalLength !== 0) this.flushDeferredElectrical();
       const batches = this.instances.map((instance) => instance.captureBatch(from, end));
       this.phase = 'sync';
       for (let i = 0; i < this.instances.length; i++) {
@@ -1605,6 +1799,9 @@ class BoardRuntime implements Board {
       instance.resources.length = 0;
     }
     this.events.clear();
+    this.deferredElectricalLength = 0;
+    this.deferredElectricalMask.fill(0);
+    this.deferredSampleMask.fill(0);
     this.batchPublications?.clear();
     this.models.clear();
     this.readyJits.clear();

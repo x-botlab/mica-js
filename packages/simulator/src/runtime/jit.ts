@@ -64,7 +64,7 @@ import type {
 import { bytesView, dataObject, finite } from '../values';
 
 /** Large programs dispatch through shards; small ones stay on the faster monolithic form. */
-const DIRECT_SHARD_SIZE = 32;
+const DIRECT_SHARD_SIZE = 64;
 /**
  * Process-wide compiler artifact cache for registrations that opt in with
  * `shareDirectArtifacts: true`. The default gives every registration its own cache.
@@ -1518,6 +1518,7 @@ export interface JitRuntimeHost extends Pick<
   readonly checkpointDiagnostics: boolean;
   boundary(source?: BoundarySource): void;
   boundaryIsClean(): boolean;
+  flushDeferredElectrical(): void;
   canContinueDirect(jit: Jit, horizon: number): boolean;
   /** Validate the scheduler window and reserve one one-shot batch commit. */
   prepareBatch(batch: BoundBatch, schedulerYieldAt?: number): PreparedBatch | undefined;
@@ -1631,12 +1632,21 @@ function refreshDirectGuards(jit: Jit, hookReads?: Dependencies, running = false
 function directHost(
   board: JitRuntimeHost,
   instance: Instance,
+  layout: DirectJitLayout,
   frame: DirectJitFrame,
 ): DirectJitHost {
   const publishTime = (): void => {
     board.time = frame.time;
   };
   return {
+    read: (resource, name) => {
+      publishTime();
+      if (resource === 'derived') {
+        flushDirect(board, instance, layout, frame);
+        board.flushDeferredElectrical();
+      }
+      return instance.host.read(resource, name);
+    },
     send: (name, value) => {
       publishTime();
       instance.host.send(name, value);
@@ -1837,6 +1847,7 @@ function directBinding(jit: Jit, layout: DirectJitLayout): DirectJitBinding {
     pc: { name: jit.options.pc, index: states.get(jit.options.pc)! },
     host: true,
     trackCodeWrites: true,
+    trackEntryBlockedStates: true,
     ...(functions === undefined ? {} : { functions }),
     split: true,
     shardSize: DIRECT_SHARD_SIZE,
@@ -1867,6 +1878,32 @@ function updateDirectDelays(jit: Jit): void {
   syncDirectSessionStats(jit, direct.session);
 }
 
+function regionReadsSample(region: import('@mica-js/device-model').RegionIR): boolean {
+  for (const op of region.operations) {
+    if (op.kind === 'readSample' || op.kind === 'call' || op.kind === 'callValue') return true;
+    if (op.kind === 'if') {
+      if (regionReadsSample(op.yes) || (op.no && regionReadsSample(op.no))) return true;
+    } else if (op.kind === 'match') {
+      if (
+        op.arms.some((arm) => regionReadsSample(arm.body)) ||
+        (op.otherwise && regionReadsSample(op.otherwise))
+      )
+        return true;
+    } else if (op.kind === 'while') {
+      if (regionReadsSample(op.test.body) || regionReadsSample(op.body)) return true;
+    } else if (op.kind === 'loop') {
+      if (regionReadsSample(op.body)) return true;
+    } else if (op.kind === 'and' || op.kind === 'or') {
+      if (regionReadsSample(op.right.body)) return true;
+    } else if (op.kind === 'select') {
+      if (regionReadsSample(op.yes.body) || regionReadsSample(op.no.body)) return true;
+    } else if (op.kind === 'assert' && op.message) {
+      if (regionReadsSample(op.message.body)) return true;
+    }
+  }
+  return false;
+}
+
 function addDirectInstructions(jit: Jit, instructions: readonly JitInstruction[]): void {
   const direct = jit.direct;
   if (direct === undefined || jit.directStale || direct.frame.resume !== 0) return;
@@ -1875,8 +1912,10 @@ function addDirectInstructions(jit: Jit, instructions: readonly JitInstruction[]
     if (
       directAdmitted(jit, instruction) &&
       (jit.options.directTier === undefined || directTierAdmitted(jit, instruction))
-    )
+    ) {
       admitted.push(instruction);
+      if (!jit.readsSamples && regionReadsSample(instruction.body)) jit.readsSamples = true;
+    }
   // Translation callbacks may append static delay declarations for this same batch.
   direct.session.updateDelays(directDelayLoops(jit, jit.directLayout!));
   if (admitted.length) {
@@ -1921,8 +1960,10 @@ function ensureDirectSession(board: JitRuntimeHost, jit: Jit): DirectExecution |
     if (
       directAdmitted(jit, instruction) &&
       (jit.options.directTier === undefined || directTierAdmitted(jit, instruction))
-    )
+    ) {
       admitted.push(instruction);
+      if (!jit.readsSamples && regionReadsSample(instruction.body)) jit.readsSamples = true;
+    }
   // In two-tier mode a session without a promoted route could only report misses and would
   // compile nothing; leave creation to the first actual promotion.
   if (jit.options.directTier !== undefined && admitted.length === 0) return undefined;
@@ -2034,7 +2075,7 @@ function createDirectFrame(
     board.time = frame.time;
     if (instance.writeIntent(pinNames[pinIndex]!, value)) frame.publishPending = true;
   };
-  (frame as { host?: DirectJitHost }).host = directHost(board, instance, frame);
+  (frame as { host?: DirectJitHost }).host = directHost(board, instance, layout, frame);
   // Direct routes use the primary code generation, whose aliases are refreshed together.
   // Code writes mark the active session stale before this checkpoint can resume it.
   frame.publishCheckpoint = () => {
@@ -2052,6 +2093,7 @@ function createDirectFrame(
       return false;
     }
     // The boundary may have run reactions with their own current instance.
+    if (jit.readsSamples) board.flushDeferredElectrical();
     board.current = instance;
     if (checkpointStats !== undefined) checkpointStats.continues++;
     return true;
@@ -2095,6 +2137,7 @@ function createDirectFrame(
         }
       }
       frame.stopAfterInstruction = false;
+      if (jit.readsSamples) board.flushDeferredElectrical();
       board.current = instance;
       if (checkpointStats !== undefined) checkpointStats.continues++;
       return true;
@@ -2159,6 +2202,8 @@ function runDirect(
     direct.writeLoops.review(direct.session, frame);
   const layout = jit.directLayout!;
   for (;;) {
+    if (jit.readsSamples || jit.options.beforeInstruction !== undefined)
+      board.flushDeferredElectrical();
     if (pending) frame.stopAfterInstruction = true;
     frame.time = board.time;
     // The frame starts clean and flushDirect clears both banks, including the fault path.

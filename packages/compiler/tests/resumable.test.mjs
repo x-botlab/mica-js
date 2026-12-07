@@ -300,3 +300,355 @@ test('a suspension inside a match arm keeps the match in blocks', () => {
   );
   assert.ok(program.blocks > 4, 'the match arms own blocks');
 });
+
+test('hoistConstResistors memoizes valid constant resistors, folds empty/single intents, and stays lazy & frame-isolated', () => {
+  const intentType = Object.freeze({ kind: 'intent' });
+  let serial = 0;
+  const nextId = () => serial++;
+  const constNum = (ops, value) => {
+    const result = nextId();
+    ops.push({ kind: 'constant', constant: { kind: 'number', value }, result, type: numberType });
+    return result;
+  };
+  const readBool = (ops, name) => {
+    const result = nextId();
+    ops.push({ kind: 'read', resource: 'state', name, result, type: booleanType });
+    return result;
+  };
+  const readNum = (ops, name) => {
+    const result = nextId();
+    ops.push({ kind: 'read', resource: 'state', name, result, type: numberType });
+    return result;
+  };
+  const lt = (ops, left, right) => {
+    const result = nextId();
+    ops.push({ kind: 'binary', operator: 'lessThan', left, right, result, type: booleanType });
+    return result;
+  };
+  const add = (ops, left, right) => {
+    const result = nextId();
+    ops.push({ kind: 'binary', operator: 'add', left, right, result, type: numberType });
+    return result;
+  };
+
+  const region = (() => {
+    const ops = [];
+    const limit = constNum(ops, 3);
+    const loopOps = [];
+    const badFlag = readBool(loopOps, 'bad');
+    const badOps = [];
+    {
+      const zeroR = constNum(badOps, 0);
+      const rId = nextId();
+      badOps.push({
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vcc' },
+        resistance: zeroR,
+        result: rId,
+        type: intentType,
+      });
+      const cId = nextId();
+      badOps.push({
+        kind: 'combineIntents',
+        values: [rId],
+        result: cId,
+        type: intentType,
+      });
+      badOps.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'out' }, value: cId });
+    }
+    const goodOps = [];
+    {
+      const r25 = constNum(goodOps, 25);
+      const rId = nextId();
+      goodOps.push({
+        kind: 'resistor',
+        to: { kind: 'pin', name: 'vcc' },
+        resistance: r25,
+        result: rId,
+        type: intentType,
+      });
+      const cId = nextId();
+      goodOps.push({
+        kind: 'combineIntents',
+        values: [rId],
+        result: cId,
+        type: intentType,
+      });
+      goodOps.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'out' }, value: cId });
+    }
+    loopOps.push({
+      kind: 'if',
+      condition: badFlag,
+      yes: { operations: badOps },
+      no: { operations: goodOps },
+    });
+    const emptyId = nextId();
+    loopOps.push({ kind: 'combineIntents', values: [], result: emptyId, type: intentType });
+    loopOps.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'out' }, value: emptyId });
+    const one = constNum(loopOps, 1);
+    const nextI = add(loopOps, readNum(loopOps, 'i'), one);
+    loopOps.push({ kind: 'write', resource: 'state', name: 'i', value: nextI });
+    loopOps.push({ kind: 'wait', duration: one });
+
+    const testOps = [];
+    const cond = lt(testOps, readNum(testOps, 'i'), limit);
+    testOps.push({ kind: 'yield', value: cond });
+    ops.push({
+      kind: 'while',
+      test: { type: booleanType, body: { operations: testOps } },
+      body: { operations: loopOps },
+    });
+    return { operations: ops };
+  })();
+
+  const program = compileResumableBody(region, {
+    bindResources: true,
+    hoistConstResistors: true,
+  });
+  assert.ok(program, 'program should be resumable-admitted');
+
+  const createMockHost = (initial) => {
+    const states = new Map(Object.entries(initial));
+    let resistorCalls = 0;
+    const written = [];
+    const makePinHandle = (pinName) => ({
+      resistor: (r) => {
+        if (typeof r !== 'number' || r < 0.001 || r > 1e9) {
+          throw new RangeError(`invalid resistance ${r}`);
+        }
+        resistorCalls++;
+        return Object.freeze([{ to: pinName, resistance: r }]);
+      },
+      intent: (val) => written.push([pinName, val]),
+    });
+    return {
+      resistorCalls: () => resistorCalls,
+      written,
+      bind: (specs) =>
+        specs.map(([kind, name]) => {
+          if (kind === 'state') {
+            return {
+              read: () => states.get(name),
+              write: (v) => states.set(name, v),
+            };
+          }
+          if (kind === 'pin') return makePinHandle(name);
+          throw new Error(`unexpected bind ${kind}:${name}`);
+        }),
+      read: (_, name) => states.get(name),
+      write: (name, v) => states.set(name, v),
+      resistor: (pin, r) => makePinHandle(pin).resistor(r),
+      intent: (pin, val) => written.push([pin, val]),
+      send: () => {},
+      assert: (cond, msg) => {
+        if (cond !== true) throw new Error(String(msg));
+      },
+    };
+  };
+
+  // Frame 1 with bad=false executes 3 iterations: only 1 resistor() call total, 0 on empty intent,
+  // and untaken 0-ohm branch never throws.
+  const hostA = createMockHost({ i: 0, bad: false });
+  runResumable(program, hostA);
+  assert.equal(hostA.resistorCalls(), 1, 'hoisted constant resistor runs once per frame');
+  assert.equal(hostA.written.length, 6);
+  assert.strictEqual(
+    hostA.written[0][1],
+    hostA.written[2][1],
+    'same hoisted object reused across loop',
+  );
+  assert.strictEqual(hostA.written[2][1], hostA.written[4][1]);
+  assert.deepEqual(hostA.written[1][1], []);
+  assert.strictEqual(
+    hostA.written[1][1],
+    hostA.written[3][1],
+    'empty intent folded to shared constant',
+  );
+
+  // Frame 2 is isolated: running another frame allocates its own resistor handle.
+  const hostB = createMockHost({ i: 0, bad: false });
+  runResumable(program, hostB);
+  assert.equal(hostB.resistorCalls(), 1, 'separate frame runs its own bound resistor handle');
+  assert.notStrictEqual(hostA.written[0][1], hostB.written[0][1]);
+
+  // Taken invalid-resistance branch still throws on execution.
+  const hostBad = createMockHost({ i: 0, bad: true });
+  assert.throws(() => runResumable(program, hostBad), /invalid resistance 0/);
+});
+
+test('M3: directResources fallback, enum/field/record inlining, and boolean/duration check elision', () => {
+  const enumType = Object.freeze({ kind: 'enum', name: 'Logic' });
+  const recordType = Object.freeze({
+    kind: 'record',
+    name: 'Sample',
+    fields: Object.freeze({
+      level: enumType,
+      count: numberType,
+    }),
+  });
+  let id = 0;
+  const ops = [];
+  const v = (op, type = numberType, target = ops) => {
+    const result = id++;
+    target.push({ ...op, result, type });
+    return result;
+  };
+  const logicLow = v(
+    {
+      kind: 'constant',
+      constant: { kind: 'enum', name: 'Logic', member: 'low' },
+    },
+    enumType,
+  );
+  const logicHigh = v(
+    {
+      kind: 'constant',
+      constant: { kind: 'enum', name: 'Logic', member: 'high' },
+    },
+    enumType,
+  );
+  const countVal = v({ kind: 'read', resource: 'state', name: 'count' }, numberType);
+  const rec = v(
+    {
+      kind: 'record',
+      fields: [
+        { name: 'level', value: logicHigh },
+        { name: 'count', value: countVal },
+      ],
+    },
+    recordType,
+  );
+  const recLevel = v({ kind: 'field', value: rec, field: 'level' }, enumType);
+  const isHigh = v(
+    { kind: 'binary', operator: 'equal', left: recLevel, right: logicHigh },
+    booleanType,
+  );
+  const notLow = v(
+    { kind: 'binary', operator: 'notEqual', left: recLevel, right: logicLow },
+    booleanType,
+  );
+  const waitMs = v({ kind: 'constant', constant: { kind: 'number', value: 25 } }, numberType);
+  const dynDelay = v({ kind: 'read', resource: 'state', name: 'dynDelay' }, numberType);
+  const flag = v({ kind: 'read', resource: 'state', name: 'flag' }, booleanType);
+  const zero = v({ kind: 'constant', constant: { kind: 'number', value: 0 } }, numberType);
+  const condCheck = v(
+    { kind: 'binary', operator: 'greaterThan', left: countVal, right: zero },
+    booleanType,
+  );
+  const whileTestOps = [];
+  const loopRead = v(
+    { kind: 'read', resource: 'state', name: 'loopFlag' },
+    booleanType,
+    whileTestOps,
+  );
+  whileTestOps.push({ kind: 'yield', value: loopRead });
+  ops.push(
+    {
+      kind: 'if',
+      condition: condCheck,
+      yes: {
+        operations: [
+          {
+            kind: 'if',
+            condition: notLow,
+            yes: {
+              operations: [
+                {
+                  kind: 'if',
+                  condition: isHigh,
+                  yes: { operations: [{ kind: 'send', channel: 'out', value: rec }] },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    },
+    {
+      kind: 'if',
+      condition: flag,
+      yes: { operations: [{ kind: 'write', resource: 'state', name: 'count', value: countVal }] },
+    },
+    {
+      kind: 'while',
+      test: { type: booleanType, body: { operations: whileTestOps } },
+      body: { operations: [] },
+    },
+    { kind: 'wait', duration: waitMs },
+    { kind: 'wait', duration: dynDelay },
+    { kind: 'return' },
+  );
+
+  const region = { operations: ops };
+  const program = compileResumableBody(region, { bindResources: true, directResources: true });
+  assert.ok(program);
+  const source = program.run.toString();
+  assert.match(source, /Object\.freeze\(\{ level:/, 'safe record emits Object.freeze literal');
+  assert.match(source, /\.level\b/, 'safe field uses dot property access');
+  assert.doesNotMatch(source, /H\.equalValues/, 'enum comparison uses strict equality');
+  assert.match(source, /F\.duration = 25;/, 'constant wait elides H.checkDuration');
+  assert.doesNotMatch(source, /H\.checkDuration\(25\)/);
+  assert.match(source, /H\.checkDuration\(/, 'dynamic wait still validates via H.checkDuration');
+  assert.equal(
+    [...source.matchAll(/H\.checkBoolean\(/g)].length,
+    2,
+    'only the two unproven state-read conditions emit H.checkBoolean',
+  );
+
+  // 1. Omitting host.bindDirect falls back cleanly to R[...] without error.
+  const sent = [];
+  const states = new Map([
+    ['count', 3],
+    ['flag', true],
+    ['loopFlag', false],
+    ['dynDelay', 10],
+  ]);
+  const fallbackHost = {
+    bind: (specs) =>
+      specs.map(([, name]) => ({
+        read: () => states.get(name),
+        write: (val) => states.set(name, val),
+      })),
+    read: (_, name) => states.get(name),
+    write: (name, val) => states.set(name, val),
+    send: (ch, val) => sent.push([ch, val]),
+  };
+  const frame = {
+    pc: program.start,
+    slots: new Array(program.slotCount),
+    kind: 0,
+    duration: 0,
+    channel: '',
+    value: undefined,
+  };
+  assert.equal(program.run(fallbackHost, undefined, undefined, frame), true);
+  assert.equal(frame.direct, null);
+  assert.equal(frame.duration, 25);
+  assert.equal(program.run(fallbackHost, undefined, undefined, frame), true);
+  assert.equal(frame.duration, 10);
+  assert.equal(program.run(fallbackHost, undefined, undefined, frame), false);
+  assert.deepEqual(sent, [['out', { level: 'high', count: 3 }]]);
+  assert.ok(Object.isFrozen(sent[0][1]));
+
+  // 2. Non-boolean state returned into an unproven `if` / `while` still throws TypeError.
+  states.set('flag', 1);
+  frame.pc = program.start;
+  assert.throws(() => program.run(fallbackHost, undefined, undefined, frame), TypeError);
+
+  states.set('flag', false);
+  states.set('loopFlag', 'bad');
+  frame.pc = program.start;
+  assert.throws(() => program.run(fallbackHost, undefined, undefined, frame), TypeError);
+
+  // 3. Invalid dynamic wait durations (-1, NaN, 1.5) still reject.
+  states.set('loopFlag', false);
+  for (const badDuration of [-1, Number.NaN, 1.5]) {
+    states.set('dynDelay', badDuration);
+    frame.pc = program.start;
+    assert.equal(program.run(fallbackHost, undefined, undefined, frame), true);
+    assert.throws(
+      () => program.run(fallbackHost, undefined, undefined, frame),
+      /RangeError|TypeError|Duration/,
+    );
+  }
+});

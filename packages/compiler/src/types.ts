@@ -71,6 +71,16 @@ export interface ExecutionHost {
    * opt into `CompileOptions.bindResources` do not need it.
    */
   bind?(specs: readonly (readonly [string, string])[]): readonly ResourceHandle[];
+  bindDirect?(specs: readonly (readonly [string, string])[]): DirectResumableResources;
+}
+
+export interface DirectResumableResources {
+  readonly states: unknown[];
+  readonly stateIndices: Int32Array;
+  readonly pins: readonly ({ sample: unknown; intent: unknown } | undefined)[];
+  readonly pinSlots: Int32Array;
+  readonly deferred: Uint8Array;
+  markPin(slot: number): void;
 }
 
 export type CompiledBody = (
@@ -99,6 +109,10 @@ export interface ResumableFrame {
   value: unknown;
   /** Per-instance resource handles, bound on the first run of this frame. */
   resources?: readonly ResourceHandle[];
+  /** Flat direct resource banks aligned 1-to-1 with `resources`, when `directResources` is enabled. */
+  direct?: DirectResumableResources | null | undefined;
+  /** Per-frame memoized constant resistor intents when `hoistConstResistors` is enabled. */
+  constIntents?: unknown[] | undefined;
 }
 
 /** Returns true when the body suspended, false when it completed. */
@@ -127,6 +141,10 @@ export interface ResumableProgram {
 export interface ResumableCompileOptions extends CompileOptions {
   /** Prove eligible top-level loops and expose `ResumableProgram.batchLoops`. */
   readonly batchLoops?: boolean;
+  /** Memoize statically valid constant resistor intents per frame and fold empty/single-resistor combines. */
+  readonly hoistConstResistors?: boolean;
+  /** Emit flat typed-bank fast paths backed by `ExecutionHost.bindDirect` alongside `R[index]`. */
+  readonly directResources?: boolean;
 }
 
 export type CompiledComputation = (host: ExecutionHost) => unknown;
@@ -225,6 +243,8 @@ export interface DirectJitBinding {
   readonly entryBlockedMemories?: ReadonlySet<string>;
   /** The runtime can apply executable-memory stores and invalidate code at the access site. */
   readonly trackCodeWrites?: boolean;
+  /** The runtime dynamically exits at instruction boundaries after tracked writes to entry-blocked states. */
+  readonly trackEntryBlockedStates?: boolean;
   /** Observed state slots: writes publish dynamically at the next instruction boundary. */
   readonly blockedStates?: ReadonlySet<string>;
   /** Observed memory slots: stores publish dynamically at the next instruction boundary. */
@@ -295,6 +315,7 @@ export interface DirectJitTiming {
  * host; methods retain the generic execution contract, including validation and snapshotting.
  */
 export interface DirectJitHost {
+  read?(resource: 'property' | 'const' | 'derived', name: string): unknown;
   send(name: string, value: unknown): void;
   sample(pin: unknown): unknown;
   intent(pin: unknown, value: unknown): void;

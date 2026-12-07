@@ -9,74 +9,99 @@ export class EventQueue<T> {
   private readonly values: (T | undefined)[] = [];
   private size = 0;
   private sequence = 0;
+  nextTime = Infinity;
   get time(): number {
-    return this.size === 0 ? Infinity : this.times[0]!;
+    return this.nextTime;
   }
   push(time: number, value: T): void {
-    const at = this.size++;
-    this.times[at] = time;
-    this.orders[at] = this.sequence++;
-    this.values[at] = value;
-    this.siftUp(at);
+    const times = this.times;
+    const orders = this.orders;
+    const values = this.values;
+    let at = this.size++;
+    const seq = this.sequence++;
+    if (at === 0) {
+      times[0] = time;
+      orders[0] = seq;
+      values[0] = value;
+      this.nextTime = time;
+      return;
+    }
+    while (at > 0) {
+      const parent = (at - 1) >>> 1;
+      const pt = times[parent]!;
+      if (pt < time || (pt === time && orders[parent]! <= seq)) break;
+      times[at] = pt;
+      orders[at] = orders[parent]!;
+      values[at] = values[parent];
+      at = parent;
+    }
+    times[at] = time;
+    orders[at] = seq;
+    values[at] = value;
+    if (at === 0) this.nextTime = time;
   }
   pop(): T {
-    const value = this.values[0]!;
+    const values = this.values;
+    const result = values[0]!;
     const last = --this.size;
-    if (last >= 0) {
-      this.times[0] = this.times[last]!;
-      this.orders[0] = this.orders[last]!;
-      this.values[0] = this.values[last]!;
-      this.times[last] = 0;
-      this.orders[last] = 0;
-      this.values[last] = undefined;
-      this.siftDown();
+    if (last <= 0) {
+      this.size = 0;
+      values[0] = undefined;
+      this.nextTime = Infinity;
+      return result;
     }
-    return value;
+    const times = this.times;
+    const orders = this.orders;
+    if (last === 1) {
+      const t1 = times[1]!;
+      times[0] = t1;
+      orders[0] = orders[1]!;
+      values[0] = values[1];
+      times[1] = 0;
+      orders[1] = 0;
+      values[1] = undefined;
+      this.nextTime = t1;
+      return result;
+    }
+    const t = times[last]!;
+    const o = orders[last]!;
+    const v = values[last];
+    times[last] = 0;
+    orders[last] = 0;
+    values[last] = undefined;
+    let at = 0;
+    for (;;) {
+      const left = at * 2 + 1;
+      if (left >= last) break;
+      let child = left;
+      let ct = times[left]!;
+      let co = orders[left]!;
+      const right = left + 1;
+      if (right < last) {
+        const rt = times[right]!;
+        const ro = orders[right]!;
+        if (rt < ct || (rt === ct && ro < co)) {
+          child = right;
+          ct = rt;
+          co = ro;
+        }
+      }
+      if (t < ct || (t === ct && o <= co)) break;
+      times[at] = ct;
+      orders[at] = co;
+      values[at] = values[child];
+      at = child;
+    }
+    times[at] = t;
+    orders[at] = o;
+    values[at] = v;
+    this.nextTime = times[0]!;
+    return result;
   }
   clear(): void {
     this.size = 0;
     this.values.length = 0;
-  }
-  private before(first: number, second: number): boolean {
-    const times = this.times;
-    const a = times[first]!;
-    const b = times[second]!;
-    return a < b || (a === b && this.orders[first]! < this.orders[second]!);
-  }
-  private swap(first: number, second: number): void {
-    const times = this.times;
-    const orders = this.orders;
-    const values = this.values;
-    const time = times[first]!;
-    const order = orders[first]!;
-    const value = values[first]!;
-    times[first] = times[second]!;
-    orders[first] = orders[second]!;
-    values[first] = values[second];
-    times[second] = time;
-    orders[second] = order;
-    values[second] = value;
-  }
-  private siftUp(at: number): void {
-    while (at > 0) {
-      const parent = (at - 1) >>> 1;
-      if (!this.before(at, parent)) break;
-      this.swap(at, parent);
-      at = parent;
-    }
-  }
-  private siftDown(): void {
-    const size = this.size;
-    let at = 0;
-    for (;;) {
-      const left = at * 2 + 1;
-      if (left >= size) break;
-      const right = left + 1;
-      const child = right < size && this.before(right, left) ? right : left;
-      if (!this.before(child, at)) break;
-      this.swap(at, child);
-      at = child;
-    }
+    this.nextTime = Infinity;
   }
 }
 export class ActivationQueue<T> {
@@ -88,23 +113,49 @@ export class ActivationQueue<T> {
    */
   private readonly activeWords: number[] = [];
   private activeCount = 0;
+  private pendingSlot = -1;
   get size(): number {
-    return this.activeCount;
+    return this.pendingSlot >= 0 ? 1 : this.activeCount;
   }
   register(entry: T): number {
     return this.entries.push(entry) - 1;
   }
   add(slot: number): void {
+    if (this.pendingSlot === slot) return;
+    if (this.pendingSlot === -1 && this.activeCount === 0) {
+      this.pendingSlot = slot;
+      return;
+    }
+    if (this.pendingSlot >= 0) {
+      const pending = this.pendingSlot;
+      this.pendingSlot = -1;
+      const pWord = pending >>> 5;
+      const pPrevious = this.words[pWord] ?? 0;
+      if (pPrevious === 0) this.activeWords[this.activeCount++] = pWord;
+      this.words[pWord] = pPrevious | (1 << (pending & 31));
+    }
     const word = slot >>> 5;
     const previous = this.words[word] ?? 0;
     if (previous === 0) this.activeWords[this.activeCount++] = word;
     this.words[word] = previous | (1 << (slot & 31));
+  }
+  takeSingle(): T | undefined {
+    const pending = this.pendingSlot;
+    if (pending < 0) return undefined;
+    this.pendingSlot = -1;
+    return this.entries[pending]!;
   }
   /**
    * Visits every active entry in board order without materialising a batch. Entries added
    * by the visitor land past the visited range and survive.
    */
   drain(visit: (entry: T) => void): void {
+    const pending = this.pendingSlot;
+    if (pending >= 0) {
+      this.pendingSlot = -1;
+      visit(this.entries[pending]!);
+      return;
+    }
     const active = this.activeWords;
     const visited = this.activeCount;
     if (visited === 0) return;
@@ -144,6 +195,7 @@ export class ActivationQueue<T> {
     this.words.length = 0;
     this.activeWords.length = 0;
     this.activeCount = 0;
+    this.pendingSlot = -1;
   }
 }
 

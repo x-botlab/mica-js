@@ -6118,3 +6118,63 @@ test('an internal trace catches back edges from a sibling and preserves a suspen
   session.dispose();
   other.dispose();
 });
+
+test('DirectJitHost.read handles derived/property/const and trackEntryBlockedStates sets dynamic exit barrier', () => {
+  const b = builder();
+  const useDerived = b.read('flag', 'bool');
+  const dVal = b.value({ kind: 'read', resource: 'derived', name: 'mmioIn' }, 'number');
+  const pVal = b.value({ kind: 'read', resource: 'property', name: 'scale' }, 'number');
+  const cVal = b.value({ kind: 'read', resource: 'const', name: 'bias' }, 'number');
+  const out = b.binary('add', b.binary('add', dVal, pVal), cVal);
+  b.operations.push({
+    kind: 'if',
+    condition: useDerived,
+    yes: {
+      operations: [{ kind: 'write', name: 'marker', value: out }],
+    },
+    no: {
+      operations: [{ kind: 'write', name: 'x', value: out }],
+    },
+  });
+  b.delay(1);
+
+  const trackedBinding = {
+    ...binding,
+    host: true,
+    entryBlockedStates: new Set(['marker']),
+    trackEntryBlockedStates: true,
+  };
+  const session = compileDirectJit.createSession(trackedBinding);
+  session.add([b.instruction(0, 0)]);
+
+  const hostCalls = [];
+  const f = frame(session, [0, 0, 0, false, 0, 0]);
+  f.blockedStates = [1 << stateNames.indexOf('marker')];
+  f.stopAfterInstruction = false;
+  f.publishPending = false;
+  f.host = {
+    read(resource, name) {
+      hostCalls.push([resource, name]);
+      if (resource === 'derived') return 10;
+      if (resource === 'property') return 20;
+      if (resource === 'const') return 5;
+      throw new Error(`unexpected ${resource}:${name}`);
+    },
+  };
+
+  // Untaken entry-blocked write branch (`flag: false`) stays resident through deadline.
+  assert.equal(session.run(f, 3), 'deadline');
+  assert.equal(f.time, 3);
+  assert.equal(f.states[stateNames.indexOf('x')], 35);
+  assert.equal(f.stopAfterInstruction, false);
+  assert.equal(hostCalls.length, 9);
+
+  // Taken entry-blocked write branch (`flag: true`) writes marker and exits dynamically at instruction boundary.
+  f.states[stateNames.indexOf('flag')] = true;
+  assert.equal(session.run(f, 10), 'invalidated');
+  assert.equal(f.states[stateNames.indexOf('marker')], 35);
+  assert.equal(f.stopAfterInstruction, true);
+  assert.equal(f.publishPending, true);
+  assert.ok(f.stateDirty[0] & (1 << stateNames.indexOf('marker')));
+  session.dispose();
+});

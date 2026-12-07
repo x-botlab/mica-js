@@ -185,7 +185,6 @@ it.each(['precise', 'throughput'] as const)(
 it('falls back before partially executing a caller with an unsupported JIT-local function', () => {
   const model = createDeviceBuilder({ name: 'JitFunctionsFallback' });
   model.memory({ name: 'code', length: 4 });
-  model.property({ name: 'increment', type: types.number, default: 2 });
   for (const name of ['pc', 'counter']) model.state({ name, type: types.number, initial: 0 });
   const library = createDeviceLibrary([
     {
@@ -199,7 +198,11 @@ it('falls back before partially executing a caller with an unsupported JIT-local
           functions: (base) =>
             buildJitFunctions(base, (fns) => {
               fns.pureFn({ name: 'readIncrement', params: [], returns: types.number }, (b) => {
-                b.returnValue(b.readProperty('increment', types.number));
+                b.while(
+                  (w) => w.constant(types.bool, false),
+                  () => {},
+                );
+                b.returnValue(b.constant(types.number, 2));
               });
             }),
           translate({ pc }, block) {

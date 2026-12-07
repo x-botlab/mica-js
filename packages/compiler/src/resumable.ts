@@ -69,17 +69,27 @@ class ResumableEmitter extends Emitter {
   constructor(analysis: BodyAnalysis, options: ResumableCompileOptions, captureMetadata: boolean) {
     super(analysis, options, captureMetadata);
     this.batchEnabled = options.batchLoops === true;
-    if (options.bindResources) this.bindingFor = (kind, name) => this.bindResource(kind, name);
+    if (options.bindResources) {
+      this.bindingFor = (kind, name) => this.bindResource(kind, name);
+      if (options.directResources) {
+        this.directBindingFor = (kind, name) => this.bindResourceIndex(kind, name);
+      }
+      this.hoistConstResistors = options.hoistConstResistors === true;
+    }
   }
 
-  private bindResource(kind: 'pin' | 'state' | 'memory', name: string): string {
+  private bindResourceIndex(kind: 'pin' | 'state' | 'memory', name: string): number {
     const key = `${kind}\0${name}`;
     let index = this.resourceIndex.get(key);
     if (index === undefined) {
       index = this.resources.push([kind, name]) - 1;
       this.resourceIndex.set(key, index);
     }
-    return `F.resources[${index}]`;
+    return index;
+  }
+
+  private bindResource(kind: 'pin' | 'state' | 'memory', name: string): string {
+    return `R[${this.bindResourceIndex(kind, name)}]`;
   }
 
   compileMachine(region: RegionIR): ResumableProgram {
@@ -101,15 +111,24 @@ class ResumableEmitter extends Emitter {
     const start = this.buildRegion(region, done, {}, []);
     this.blocks[entry]!.term = { kind: 'jump', to: start };
     const locals = [...this.locals()].sort();
+    const specsCapture =
+      this.resources.length > 0 ? this.capture(Object.freeze(this.resources.slice())) : undefined;
+    const directLines =
+      specsCapture === undefined
+        ? []
+        : this.directBindingFor !== undefined
+          ? [
+              `const R = (F.resources ??= host.bind(${specsCapture}));`,
+              `const D = F.direct === undefined ? (F.direct = host.bindDirect?.(${specsCapture}) ?? null) : F.direct;`,
+              'const DS = D?.states, DSI = D?.stateIndices, DP = D?.pins, DPS = D?.pinSlots, DM = D?.deferred;',
+            ]
+          : [`const R = (F.resources ??= host.bind(${specsCapture}));`];
     const lines = [
       'function resumableBody(host, args = [], reaction, F) {',
       ...(locals.length ? [`let ${locals.join(', ')};`] : []),
-      ...(this.resources.length
-        ? [
-            `if (F.resources === void 0) F.resources = host.bind(${this.capture(
-              Object.freeze(this.resources.slice()),
-            )});`,
-          ]
+      ...directLines,
+      ...(this.constIntentCount > 0
+        ? [`const CI = (F.constIntents ??= new Array(${this.constIntentCount}).fill(undefined));`]
         : []),
       'let pc = F.pc;',
       'for (;;) {',
@@ -224,7 +243,7 @@ class ResumableEmitter extends Emitter {
         const block = this.open();
         block.term = {
           kind: 'branch',
-          test: `H.checkBoolean(${value(operation.condition)})`,
+          test: this.boolTest(operation.condition),
           yes,
           no,
         };
@@ -272,7 +291,9 @@ class ResumableEmitter extends Emitter {
         ]);
         this.fillTest(test, operation.test, [...path, 'test'], (slot) => ({
           kind: 'branch',
-          test: `H.checkBoolean(${slot})`,
+          test: this.valueRegionIsBoolean(operation.test)
+            ? slot
+            : `(typeof ${slot} === "boolean" ? ${slot} : H.checkBoolean(${slot}))`,
           yes: body,
           no: cont,
         }));
@@ -312,15 +333,21 @@ class ResumableEmitter extends Emitter {
         return block.id;
       }
       case 'wait': {
-        const duration = `duration${this.serial++}`;
+        const constDuration = this.analysis.constants.get(operation.duration);
+        const durationExpr =
+          typeof constDuration === 'number' &&
+          Number.isInteger(constDuration) &&
+          constDuration >= 0 &&
+          constDuration <= 7_200_000_000_000_000
+            ? String(constDuration === 0 ? 0 : constDuration)
+            : `(typeof ${value(operation.duration)} === "number" && Number.isInteger(${value(operation.duration)}) && ${value(operation.duration)} >= 0 && ${value(operation.duration)} <= 7200000000000000 ? ${value(operation.duration)} : H.checkDuration(${value(operation.duration)}))`;
         const block = this.open();
-        block.code.push(`const ${duration} = H.checkDuration(${value(operation.duration)});`);
         const resume = this.resumeBlock(operation);
         block.code.push(
           ...this.save(operation),
           `F.pc = ${resume};`,
           `F.kind = ${RESUMABLE_TICKS};`,
-          `F.duration = ${duration};`,
+          `F.duration = ${durationExpr};`,
         );
         block.term = { kind: 'suspend' };
         this.current = undefined;
