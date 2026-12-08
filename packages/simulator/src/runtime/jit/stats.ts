@@ -539,6 +539,7 @@ export interface JitRuntimeHost extends Pick<
   readonly electricalSlots: ReadonlyMap<ElectricalPin, number>;
   readonly bridgeStructuralEpoch: number;
   readonly versionEpochBox: Float64Array;
+  readonly directNonTargetVersionBumps: number;
   readonly fusionPlan: BoardFusionPlan;
   invalidate(slot: ResourceSlot): void;
   isWasmBridgeClean(): boolean;

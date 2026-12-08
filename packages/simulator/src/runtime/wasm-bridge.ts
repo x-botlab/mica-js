@@ -509,6 +509,7 @@ export function createBoardWasmBridge(
     };
     targets.push(tState);
     targetsByIdx[tIdx] = tState;
+    draft.instance.isWasmBridgeTarget = true;
     for (let m = 0; m < tLayout.memoryCount; m++) {
       if (tLayout.memDataOffsets[m]! < 0) continue;
       const metaBase = (tLayout.memMetaOffset >>> 2) + m * MEM_META_STRIDE_I32;
@@ -524,7 +525,7 @@ export function createBoardWasmBridge(
   let activeShardKey: object | undefined;
   let activeShardTable: ShardHandles | undefined;
   let lastStructuralEpoch = -1;
-  let lastVersionEpoch = -1;
+  let lastBridgeEpoch = -1;
   let globalSlotEpoch = 0;
   let lastGlobalSlotEpoch = -1;
   let lastSyncSucceeded = false;
@@ -576,12 +577,13 @@ export function createBoardWasmBridge(
 
     const structChanged = board.bridgeStructuralEpoch !== lastStructuralEpoch;
     const slotEpochChanged = globalSlotEpoch !== lastGlobalSlotEpoch;
+    const bridgeEpoch = board.versionEpochBox[0]! - board.directNonTargetVersionBumps;
     if (
       lastSyncSucceeded &&
       shardKey === activeShardKey &&
       !slotEpochChanged &&
       !structChanged &&
-      board.versionEpochBox[0]! === lastVersionEpoch
+      bridgeEpoch === lastBridgeEpoch
     ) {
       if (singleTarget !== undefined) {
         if (singleTarget.instance.observerRevision === singleTarget.lastObserverRev) return true;
@@ -714,13 +716,14 @@ export function createBoardWasmBridge(
     }
 
     lastStructuralEpoch = board.bridgeStructuralEpoch;
-    lastVersionEpoch = board.versionEpochBox[0]!;
+    lastBridgeEpoch = board.versionEpochBox[0]! - board.directNonTargetVersionBumps;
     lastGlobalSlotEpoch = globalSlotEpoch;
     lastSyncSucceeded = true;
     return true;
   };
 
-  const flushOut = (frame?: DirectJitFrame): void => {
+  const flushOut = (frame?: DirectJitFrame, invalidateSync = false): void => {
+    if (invalidateSync) lastSyncSucceeded = false;
     if (bI32[BRIDGE_HDR_ANY_DIRTY >>> 2] === 0) return;
     bI32[BRIDGE_HDR_ANY_DIRTY >>> 2] = 0;
 
@@ -876,7 +879,7 @@ export function createBoardWasmBridge(
     } else if (invalidatedAny || needPublish !== 0) {
       lastSyncSucceeded = false;
     } else {
-      lastVersionEpoch = board.versionEpochBox[0]!;
+      lastBridgeEpoch = board.versionEpochBox[0]! - board.directNonTargetVersionBumps;
     }
   };
 

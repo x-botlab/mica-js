@@ -937,3 +937,247 @@ test('wasmShards + WasmSwitchedBridge executes loop with 0 JS pin/settle calls a
     `expected <=2 JS fused settles, got ${wasm.periph.jsFusedSettles}`,
   );
 });
+
+test('wasm bridge ReactionWasmEmitter native i32 ops, pure-arm OP_SELECT, and store validation', () => {
+  const high = { kind: 'enum', name: 'Logic', member: 'high' };
+  const numT = { kind: 'number' };
+  const boolT = { kind: 'bool' };
+
+  // Build reaction:
+  // a0 = select(d0.level === high, 0x100, 0)
+  // a1 = select(vdd.level === high, 0x05, 0)
+  // combined = a0 | a1
+  // shifted = (combined << 4) | ((load16be(gram, 0) & 0xff00) >>> 8)
+  // if (shifted >= 0x1000 && ~shifted < 0) store16be(gram, 2, shifted)
+  // Also tests negative i32_s offset = (idx | 0) -> BRIDGE_ERR_RANGE_OOB and fractional f64 value -> BRIDGE_ERR_INVALID_INT
+  const reactOps = [
+    { kind: 'readSample', pin: { kind: 'pin', name: 'd0' }, result: 0, type: { kind: 'sample' } },
+    { kind: 'field', value: 0, field: 'level', result: 1, type: { kind: 'enum', name: 'Logic' } },
+    { kind: 'constant', constant: high, result: 2, type: { kind: 'enum', name: 'Logic' } },
+    { kind: 'binary', operator: 'equal', left: 1, right: 2, result: 3, type: boolT },
+    {
+      kind: 'select',
+      condition: 3,
+      result: 4,
+      type: numT,
+      yes: {
+        type: numT,
+        body: {
+          operations: [
+            { kind: 'constant', constant: { kind: 'number', value: 0x100 }, result: 5, type: numT },
+            { kind: 'yield', value: 5 },
+          ],
+        },
+      },
+      no: {
+        type: numT,
+        body: {
+          operations: [
+            { kind: 'constant', constant: { kind: 'number', value: 0 }, result: 6, type: numT },
+            { kind: 'yield', value: 6 },
+          ],
+        },
+      },
+    },
+    { kind: 'readSample', pin: { kind: 'pin', name: 'vdd' }, result: 7, type: { kind: 'sample' } },
+    { kind: 'field', value: 7, field: 'level', result: 8, type: { kind: 'enum', name: 'Logic' } },
+    { kind: 'binary', operator: 'equal', left: 8, right: 2, result: 9, type: boolT },
+    {
+      kind: 'select',
+      condition: 9,
+      result: 10,
+      type: numT,
+      yes: {
+        type: numT,
+        body: {
+          operations: [
+            { kind: 'constant', constant: { kind: 'number', value: 0x05 }, result: 11, type: numT },
+            { kind: 'yield', value: 11 },
+          ],
+        },
+      },
+      no: {
+        type: numT,
+        body: {
+          operations: [
+            { kind: 'constant', constant: { kind: 'number', value: 0 }, result: 12, type: numT },
+            { kind: 'yield', value: 12 },
+          ],
+        },
+      },
+    },
+    { kind: 'binary', operator: 'bitOr', left: 4, right: 10, result: 13, type: numT },
+    { kind: 'constant', constant: { kind: 'number', value: 4 }, result: 14, type: numT },
+    { kind: 'binary', operator: 'shiftLeft', left: 13, right: 14, result: 15, type: numT },
+    { kind: 'constant', constant: { kind: 'number', value: 0 }, result: 16, type: numT },
+    {
+      kind: 'load16be',
+      memory: { kind: 'memory', name: 'gram' },
+      offset: 16,
+      result: 17,
+      type: numT,
+    },
+    { kind: 'constant', constant: { kind: 'number', value: 0xff00 }, result: 18, type: numT },
+    { kind: 'binary', operator: 'bitAnd', left: 17, right: 18, result: 19, type: numT },
+    { kind: 'constant', constant: { kind: 'number', value: 8 }, result: 20, type: numT },
+    {
+      kind: 'binary',
+      operator: 'shiftRightUnsigned',
+      left: 19,
+      right: 20,
+      result: 21,
+      type: numT,
+    },
+    { kind: 'binary', operator: 'bitOr', left: 15, right: 21, result: 22, type: numT },
+    { kind: 'unary', operator: 'bitNot', value: 22, result: 23, type: numT },
+    { kind: 'binary', operator: 'lessThan', left: 23, right: 6, result: 24, type: boolT },
+    { kind: 'constant', constant: { kind: 'number', value: 0x1000 }, result: 25, type: numT },
+    {
+      kind: 'binary',
+      operator: 'greaterThanOrEqual',
+      left: 22,
+      right: 25,
+      result: 26,
+      type: boolT,
+    },
+    {
+      kind: 'if',
+      condition: 26,
+      yes: {
+        operations: [
+          {
+            kind: 'if',
+            condition: 24,
+            yes: { operations: [{ kind: 'write', name: 'out', value: 22 }] },
+          },
+        ],
+      },
+    },
+    // Write to gram[offState | 0] with fracState (tests i32_s negative offset OOB + non-int value validation)
+    { kind: 'read', resource: 'state', name: 'offState', result: 27, type: numT },
+    { kind: 'binary', operator: 'bitOr', left: 27, right: 6, result: 28, type: numT },
+    { kind: 'read', resource: 'state', name: 'fracState', result: 29, type: numT },
+    {
+      kind: 'store8',
+      memory: { kind: 'memory', name: 'gram' },
+      offset: 28,
+      value: 29,
+    },
+    { kind: 'constant', constant: { kind: 'number', value: 2 }, result: 30, type: numT },
+    { kind: 'store16be', memory: { kind: 'memory', name: 'gram' }, offset: 30, value: 22 },
+  ];
+
+  const pinSources = new Map([
+    ['d0', { kind: 'mcuPin', mcuPinIdx: 1, side: 1 }],
+    ['vdd', { kind: 'const', levelCode: PIN_LEVEL_HIGH }],
+  ]);
+
+  const compiled = compileWasmBoardBridge({
+    mcuPinCount: 2,
+    extPinCount: 0,
+    targets: [
+      {
+        stateNames: ['out', 'offState', 'fracState'],
+        stateKinds: ['number', 'number', 'number'],
+        constValues: new Map(),
+        memoryNames: ['gram'],
+        memoryLengths: [32],
+        functions: new Map(),
+      },
+    ],
+    reactions: [
+      {
+        mcuPinIdx: 0,
+        targetIdx: 0,
+        body: { operations: reactOps },
+        pinSources,
+      },
+    ],
+  });
+  assert.ok(compiled !== undefined);
+  assert.deepEqual(compiled.compiledReactionIndices, [0]);
+
+  const inst = new globalThis.WebAssembly.Instance(compiled.module, {});
+  const { memory, writePinWasm, settleFusedWasm } = inst.exports;
+  const i32 = new Int32Array(memory.buffer);
+  const f64 = new Float64Array(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  const tLayout = compiled.targets[0];
+
+  i32[BRIDGE_HDR_MCU_PIN_COUNT >>> 2] = 2;
+  i32[BRIDGE_HDR_STAGED_PIN_IDX >>> 2] = -1;
+  i32[BRIDGE_HDR_ERROR_CODE >>> 2] = BRIDGE_ERR_NONE;
+  i32[tLayout.memMetaOffset >>> 2] = 32;
+
+  // pin 0: fused rising-edge trigger (slot 0 low, slot 1 high), pin 1 (d0): plain net
+  const b0 = pinBaseI32(0);
+  i32[b0 + (PIN_OFF_ENABLED >>> 2)] = 1;
+  i32[b0 + (PIN_OFF_IS_FUSED >>> 2)] = 1;
+  i32[b0 + (PIN_OFF_HANDLE0 >>> 2)] = 1;
+  i32[b0 + (PIN_OFF_HANDLE1 >>> 2)] = 2;
+  i32[b0 + (PIN_OFF_CUR_SLOT >>> 2)] = 0;
+  i32[b0 + (PIN_OFF_CUR_HANDLE >>> 2)] = 1;
+  i32[b0 + (PIN_OFF_REACT_PREV >>> 2)] = PIN_LEVEL_LOW;
+  i32[b0 + (PIN_OFF_REACT_FN_IDX >>> 2)] = 0;
+  i32[b0 + (PIN_OFF_META >>> 2)] = packPinMeta({
+    s0l0: PIN_LEVEL_LOW,
+    s0l1: PIN_LEVEL_LOW,
+    s1l0: PIN_LEVEL_HIGH,
+    s1l1: PIN_LEVEL_HIGH,
+    hasEdgeGuard: true,
+    hasReqPrev: true,
+    reqPrev: PIN_LEVEL_LOW,
+    hasReqCurr: true,
+    reqCurr: PIN_LEVEL_HIGH,
+    reactEnabled: true,
+  });
+
+  const b1 = pinBaseI32(1);
+  i32[b1 + (PIN_OFF_ENABLED >>> 2)] = 1;
+  i32[b1 + (PIN_OFF_HANDLE0 >>> 2)] = 10;
+  i32[b1 + (PIN_OFF_HANDLE1 >>> 2)] = 20;
+  i32[b1 + (PIN_OFF_CUR_SLOT >>> 2)] = 0;
+  i32[b1 + (PIN_OFF_CUR_HANDLE >>> 2)] = 10;
+  i32[b1 + (PIN_OFF_CUR_LEVEL0 >>> 2)] = PIN_LEVEL_LOW;
+  i32[b1 + (PIN_OFF_CUR_LEVEL1 >>> 2)] = PIN_LEVEL_LOW;
+  i32[b1 + (PIN_OFF_META >>> 2)] = packPinMeta({
+    s0l0: PIN_LEVEL_LOW,
+    s0l1: PIN_LEVEL_LOW,
+    s1l0: PIN_LEVEL_HIGH,
+    s1l1: PIN_LEVEL_HIGH,
+    reactPinInNet: 0,
+  });
+
+  const gramOff = tLayout.memDataOffsets[0];
+  u8[gramOff + 0] = 0xab; // big-endian upper byte = 0xab
+  u8[gramOff + 1] = 0xcd;
+  const stF64 = tLayout.statesOffset >>> 3;
+  f64[stF64 + 1] = 4; // offState = 4
+  f64[stF64 + 2] = 0x7e; // fracState = 0x7e
+
+  assert.equal(writePinWasm(1, 20, 1), 0); // d0 -> HIGH
+  assert.equal(writePinWasm(0, 2, 1), 1); // wr -> HIGH (stages edge)
+  assert.equal(settleFusedWasm(100), 0); // runs reaction
+  assert.equal(i32[BRIDGE_HDR_ERROR_CODE >>> 2], BRIDGE_ERR_NONE);
+  // shifted = ((0x100 | 0x05) << 4) | 0xab = 0x1050 | 0xab = 0x10fb
+  assert.equal(f64[stF64 + 0], 0x10fb);
+  assert.equal(u8[gramOff + 4], 0x7e);
+  assert.equal(u8[gramOff + 2], 0x10);
+  assert.equal(u8[gramOff + 3], 0xfb);
+
+  // Negative i32_s offset (offState = -1 -> off = -1) must report BRIDGE_ERR_RANGE_OOB
+  f64[stF64 + 1] = -1;
+  assert.equal(writePinWasm(0, 1, 1), 0);
+  assert.equal(writePinWasm(0, 2, 1), 1);
+  assert.equal(settleFusedWasm(200), -1);
+  assert.equal(i32[BRIDGE_HDR_ERROR_CODE >>> 2], BRIDGE_ERR_RANGE_OOB);
+
+  // Fractional f64 value (fracState = 1.5) with valid offset must still report BRIDGE_ERR_INVALID_INT
+  i32[BRIDGE_HDR_ERROR_CODE >>> 2] = BRIDGE_ERR_NONE;
+  f64[stF64 + 1] = 4;
+  f64[stF64 + 2] = 1.5;
+  assert.equal(writePinWasm(0, 1, 1), 0);
+  assert.equal(writePinWasm(0, 2, 1), 1);
+  assert.equal(settleFusedWasm(300), -1);
+  assert.equal(i32[BRIDGE_HDR_ERROR_CODE >>> 2], BRIDGE_ERR_INVALID_INT);
+});

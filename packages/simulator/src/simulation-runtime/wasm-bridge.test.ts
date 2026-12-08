@@ -563,4 +563,75 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
       wasm.board.dispose();
     }
   });
+
+  it('tracks non-target direct commits without invalidating bridgeEpoch while syncing target updates', () => {
+    const wasm = createTwoDeviceBoard(true);
+    try {
+      wasm.board.runUntil(1);
+      const host = wasm.board as unknown as JitRuntimeHost;
+      const pinNames = [...wasm.mcu.pins.keys()];
+      const pinObjects = pinNames.map((n) => wasm.mcu.pins.get(n)!);
+      const pinElectricalSlots = Int32Array.from(
+        pinObjects.map((pin) => host.electricalSlots.get(pin) ?? -1),
+      );
+      const bank = wasm.mcu.directStateBank();
+      const layout: DirectJitLayout = {
+        stateNames: bank.stateNames,
+        stateSlots: bank.stateSlots,
+        memoryNames: [],
+        states: new Map(bank.stateNames.map((n, i) => [n, i])),
+        stateValues: bank.stateValues,
+        memories: new Map(),
+        memoryBanks: [],
+        memoryViews: [],
+        pinNames,
+        pins: new Map(pinNames.map((n, i) => [n, i])),
+        pinObjects,
+        pinElectricalSlots,
+      };
+      const wasmBridge = createBoardWasmBridge(host, wasm.mcu, layout);
+      expect(wasmBridge).toBeDefined();
+      expect(wasm.mcu.isWasmBridgeTarget).toBe(false);
+      expect(wasm.periph.isWasmBridgeTarget).toBe(true);
+
+      const shardKey = {};
+      const dummyFrame = {
+        time: 0,
+        due: 0,
+        resume: 0,
+        stopAfterInstruction: false,
+        publishPending: false,
+        fusedPending: false,
+        states: [],
+        locals: [],
+        stateDirty: new Int32Array(1),
+        memories: [],
+        memoryDirty: new Int32Array(1),
+      };
+      expect(wasmBridge!.syncIn(dummyFrame, shardKey)).toBe(true);
+
+      const epochBefore = host.versionEpochBox[0]!;
+      const nonTargetBefore = host.directNonTargetVersionBumps;
+      const bridgeEpochBefore = epochBefore - nonTargetBefore;
+
+      // Non-target MCU direct state commit advances versionEpochBox and directNonTargetVersionBumps together.
+      wasm.mcu.directStateBank().stateValues[0] = 123;
+      const mcuDirty = new Int32Array(1);
+      mcuDirty[0] = 1;
+      wasm.mcu.commitDirectStates(mcuDirty);
+
+      expect(host.versionEpochBox[0]!).toBe(epochBefore + 1);
+      expect(host.directNonTargetVersionBumps).toBe(nonTargetBefore + 1);
+      expect(host.versionEpochBox[0]! - host.directNonTargetVersionBumps).toBe(bridgeEpochBefore);
+      expect(wasmBridge!.syncIn(dummyFrame, shardKey)).toBe(true);
+
+      // Target peripheral state write advances versionEpochBox WITHOUT bumping directNonTargetVersionBumps.
+      wasm.periph.host.write('writes', 42);
+      expect(host.versionEpochBox[0]!).toBeGreaterThan(epochBefore + 1);
+      expect(host.directNonTargetVersionBumps).toBe(nonTargetBefore + 1);
+      expect(wasmBridge!.syncIn(dummyFrame, shardKey)).toBe(true);
+    } finally {
+      wasm.board.dispose();
+    }
+  });
 });

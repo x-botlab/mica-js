@@ -299,6 +299,7 @@ export interface ResidentShard {
   wasmCompiled?: boolean | undefined;
   wasmBytes?: number | undefined;
   shadowEntries?: Instruction[] | undefined;
+  triedWasmEdges?: Set<number> | undefined;
   installedStep?: ResidentStep | undefined;
 }
 

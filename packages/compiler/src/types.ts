@@ -260,7 +260,7 @@ export interface WasmSwitchedBridge {
   readonly writePinWasm: (pinIdx: number, handle: number, singleWrite: number) => number;
   readonly settleFusedWasm: (time: number) => number;
   syncIn(frame: DirectJitFrame, shardKey?: object): boolean;
-  flushOut(frame?: DirectJitFrame): void;
+  flushOut(frame?: DirectJitFrame, invalidateSync?: boolean): void;
   learnPinHandle(pinIdx: number, handle: number, intentObj: unknown, shardKey?: object): void;
   takePendingError(): { readonly hasError: boolean; readonly error: unknown };
 }
