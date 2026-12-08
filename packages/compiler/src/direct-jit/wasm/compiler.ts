@@ -1221,7 +1221,8 @@ function analyzeEntryForBinding(
             if (!validIndex(idx)) return false;
             if (!touchedSlots.includes(idx)) touchedSlots.push(idx);
           }
-          hasStateReloadOp = true;
+          const callsHostFn = nameCallsHost(fn, op.name);
+          if (callsHostFn) hasStateReloadOp = true;
           for (const name of compiled.body.writeStates) {
             const idx = binding.states.get(name);
             if (idx !== undefined) {
@@ -1229,7 +1230,6 @@ function analyzeEntryForBinding(
               if (!touchedSlots.includes(idx)) touchedSlots.push(idx);
             }
           }
-          const callsHostFn = nameCallsHost(fn, op.name);
           if (callsHostFn || compiled.body.writeStates.has(binding.pc.name)) {
             writesDynamicPc = true;
           }
@@ -1538,6 +1538,8 @@ class WasmStepEmitter {
   readonly lTmpF64B: number;
   readonly lRounds: number;
   readonly lDispatchIdx: number;
+  readonly lLastDynPc: number;
+  readonly lLastDynIdx: number;
   readonly lExitStatus: number;
   readonly lState: number[] = [];
   readonly lDirty: number[] = [];
@@ -1580,6 +1582,7 @@ class WasmStepEmitter {
     private readonly constMemMap: ReadonlyMap<string, number>,
     private readonly imports: {
       readonly toInt32Slow: number;
+      readonly writePinFastHelper: number;
       readonly checkPc: number;
       readonly checkDuration: number;
       readonly throwTimeRange: number;
@@ -1623,6 +1626,8 @@ class WasmStepEmitter {
     this.lTmpF64B = this.addFixedLocal(VAL_F64);
     this.lRounds = this.addFixedLocal(VAL_F64);
     this.lDispatchIdx = this.addFixedLocal(VAL_I32);
+    this.lLastDynPc = this.addFixedLocal(VAL_F64);
+    this.lLastDynIdx = this.addFixedLocal(VAL_I32);
     this.lExitStatus = this.addFixedLocal(VAL_I32);
     for (let i = 0; i < collector.stateKinds.length; i++) {
       this.lState.push(
@@ -2101,11 +2106,18 @@ class WasmStepEmitter {
     this.code.u8(OP_LOCAL_SET);
     this.code.u32(this.lDispatchIdx);
 
+    const N = entries.length;
+    this.code.f64Const(Number.NaN);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lLastDynPc);
+    this.code.i32Const(N);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lLastDynIdx);
+
     // Outer shared flush-and-exit block + dispatch loop
     this.pushControl('block'); // $exit_flush (controlStack[0] -> br target = controlStack.length - 1)
     this.pushControl('loop'); // $loop (controlStack[1] -> br target = controlStack.length - 2)
 
-    const N = entries.length;
     // Inside $loop: create [$elapse_slow, $bad_pc, $out_of_shard, $case_N-1, ..., $case_0] then br_table
     this.pushControl('block'); // $elapse_slow (controlStack[2] -> br target = controlStack.length - 3)
     this.pushControl('block'); // $bad_pc (controlStack[3] -> br target = controlStack.length - 4)
@@ -2123,7 +2135,31 @@ class WasmStepEmitter {
     this.code.i32Const(0);
     this.code.u8(OP_I32_LT_S);
     this.pushControl('if');
-    this.emitPcDispatchSearch(sorted, 0, sorted.length - 1, N);
+    if (sorted.length > 2) {
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lPc);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lLastDynPc);
+      this.code.u8(OP_F64_EQ);
+      this.pushControl('if');
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lLastDynIdx);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lDispatchIdx);
+      this.emitElse();
+      this.emitPcDispatchSearch(sorted, 0, sorted.length - 1, N);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lPc);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lLastDynPc);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lDispatchIdx);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lLastDynIdx);
+      this.popControl();
+    } else {
+      this.emitPcDispatchSearch(sorted, 0, sorted.length - 1, N);
+    }
     this.popControl();
 
     this.code.u8(OP_LOCAL_GET);
@@ -3323,7 +3359,8 @@ class WasmStepEmitter {
               handleIsLocal: boolean,
               handleConst: number,
             ): void => {
-              // Fast path: use Wasm switched-net bridge when enabled and not customWriteIntent.
+              this.pushControl('block'); // $done
+              // Hot inline path: use Wasm switched-net bridge when enabled and not customWriteIntent.
               this.code.u8(OP_LOCAL_GET);
               this.code.u32(this.lFlags);
               this.code.i32Const(FLAG_HAS_WASM_BRIDGE | FLAG_CUSTOM_WRITE_INTENT);
@@ -3354,18 +3391,24 @@ class WasmStepEmitter {
               this.code.u8(OP_I32_LT_S);
               this.pushControl('if');
               this.code.u8(OP_LOCAL_GET);
-              this.code.u32(this.lTmpI32B);
-              this.code.i32Const(1);
-              this.code.u8(OP_I32_EQ);
-              this.pushControl('if');
-              this.code.u8(OP_LOCAL_GET);
               this.code.u32(this.lFlags);
               this.code.i32Const(FLAG_FUSED_PENDING);
               this.code.u8(OP_I32_OR);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lFlags);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lTmpI32B);
+              this.code.i32Const(1);
+              this.code.u8(OP_I32_EQ);
+              this.code.u8(OP_SELECT);
               this.code.u8(OP_LOCAL_SET);
               this.code.u32(this.lFlags);
+              this.code.u8(OP_BR);
+              this.code.u32(2);
               this.popControl();
-              this.emitElse();
+              this.popControl();
+
+              // Outlined cold fallback for bridge miss / customWriteIntent / dynamic negative handle.
               this.code.i32Const(pinIdx);
               if (handleIsLocal) {
                 this.code.u8(OP_LOCAL_GET);
@@ -3376,8 +3419,10 @@ class WasmStepEmitter {
               this.code.i32Const(singleWrite);
               this.code.u8(OP_LOCAL_GET);
               this.code.u32(this.lTime);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lFlags);
               this.code.u8(OP_CALL);
-              this.code.u32(this.imports.writePinFast);
+              this.code.u32(this.imports.writePinFastHelper);
               this.code.u8(OP_LOCAL_TEE);
               this.code.u32(this.lTmpI32B);
               this.code.i32Const(0);
@@ -3385,41 +3430,7 @@ class WasmStepEmitter {
               this.code.u8(OP_BR_IF);
               this.code.u32(this.controlStack.length - 1);
               this.code.u8(OP_LOCAL_GET);
-              this.code.u32(this.lFlags);
-              this.code.i32Const(~FLAG_HAS_WASM_BRIDGE);
-              this.code.u8(OP_I32_AND);
-              this.code.u8(OP_LOCAL_GET);
               this.code.u32(this.lTmpI32B);
-              this.code.u8(OP_I32_OR);
-              this.code.u8(OP_LOCAL_SET);
-              this.code.u32(this.lFlags);
-              this.popControl();
-              this.emitElse();
-              this.code.i32Const(pinIdx);
-              if (handleIsLocal) {
-                this.code.u8(OP_LOCAL_GET);
-                this.code.u32(this.lTmpI32);
-              } else {
-                this.code.i32Const(handleConst);
-              }
-              this.code.i32Const(singleWrite);
-              this.code.u8(OP_LOCAL_GET);
-              this.code.u32(this.lTime);
-              this.code.u8(OP_CALL);
-              this.code.u32(this.imports.writePinFast);
-              this.code.u8(OP_LOCAL_TEE);
-              this.code.u32(this.lTmpI32B);
-              this.code.i32Const(0);
-              this.code.u8(OP_I32_LT_S);
-              this.code.u8(OP_BR_IF);
-              this.code.u32(this.controlStack.length - 1);
-              this.code.u8(OP_LOCAL_GET);
-              this.code.u32(this.lFlags);
-              this.code.i32Const(~FLAG_HAS_WASM_BRIDGE);
-              this.code.u8(OP_I32_AND);
-              this.code.u8(OP_LOCAL_GET);
-              this.code.u32(this.lTmpI32B);
-              this.code.u8(OP_I32_OR);
               this.code.u8(OP_LOCAL_SET);
               this.code.u32(this.lFlags);
               this.popControl();
@@ -4475,6 +4486,45 @@ function emitToInt32SlowHelper(builder: WasmModuleBuilder): number {
   return builder.addFunction([VAL_F64], [VAL_I32], [], code);
 }
 
+/** Outlined cold `writePinFast` fallback helper shared across all `writeIntent` sites. */
+function emitWritePinFastHelper(builder: WasmModuleBuilder, writePinFast: number): number {
+  const code = new ByteWriter(48);
+  // params: 0=pinIdx(i32), 1=handle(i32), 2=singleWrite(i32), 3=time(f64), 4=flags(i32); local 5=r(i32)
+  code.u8(OP_LOCAL_GET);
+  code.u32(0);
+  code.u8(OP_LOCAL_GET);
+  code.u32(1);
+  code.u8(OP_LOCAL_GET);
+  code.u32(2);
+  code.u8(OP_LOCAL_GET);
+  code.u32(3);
+  code.u8(OP_CALL);
+  code.u32(writePinFast);
+  code.u8(OP_LOCAL_TEE);
+  code.u32(5);
+  code.i32Const(0);
+  code.u8(OP_I32_LT_S);
+  code.u8(OP_IF);
+  code.u8(BLOCK_VOID);
+  code.i32Const(-1);
+  code.u8(OP_RETURN);
+  code.u8(OP_END);
+
+  code.u8(OP_LOCAL_GET);
+  code.u32(4);
+  code.i32Const(~FLAG_HAS_WASM_BRIDGE);
+  code.u8(OP_I32_AND);
+  code.u8(OP_LOCAL_GET);
+  code.u32(5);
+  code.u8(OP_I32_OR);
+  return builder.addFunction(
+    [VAL_I32, VAL_I32, VAL_I32, VAL_F64, VAL_I32],
+    [VAL_I32],
+    [VAL_I32],
+    code,
+  );
+}
+
 const isU32Const = (v: unknown): boolean =>
   typeof v === 'number' &&
   Number.isInteger(v) &&
@@ -5020,6 +5070,8 @@ export function compileWasmShardArtifact(
   );
 
   const toInt32Slow = emitToInt32SlowHelper(builder);
+  const writePinFastHelper =
+    collector.pinIndices.length > 0 ? emitWritePinFastHelper(builder, writePinFast) : -1;
   const readLocalIndices = [...collector.readLocalSet].sort((a, b) => a - b);
   const writtenLocalIndices = [...collector.writtenStateIndices]
     .map((slot) => collector.stateLocalMap.get(slot)!)
@@ -5039,6 +5091,7 @@ export function compileWasmShardArtifact(
     constMemMap,
     {
       toInt32Slow,
+      writePinFastHelper,
       checkPc,
       checkDuration,
       throwTimeRange,

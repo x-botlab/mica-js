@@ -2296,3 +2296,659 @@ test('wasm runtime aligned and unaligned mutable constMemLoads stay coherent acr
   assert.equal(wasmSession.run(wFrame, 12), jsSession.run(jsFrame, 12));
   assertFramesEqual(jsFrame, wFrame);
 });
+
+test('wasmShards: outlined writePinFastHelper preserves bridge, fallback, customWriteIntent, select intent, and error parity', () => {
+  let writeWasmMode = 0;
+  let writeWasmCalls = 0;
+  let settleWasmCalls = 0;
+  const wasmBridge = {
+    syncIn() {
+      return true;
+    },
+    flushOut() {},
+    takePendingError() {
+      return { hasError: false, error: undefined };
+    },
+    learnPinHandle() {},
+    writePinWasm() {
+      writeWasmCalls++;
+      return writeWasmMode;
+    },
+    settleFusedWasm() {
+      settleWasmCalls++;
+      return 0;
+    },
+  };
+
+  // Multi-pin loop using both static resistor handle and dynamic select handle across p0 & p1.
+  const ops = [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 2 },
+    { kind: 'read', resource: 'state', name: 'flag', result: 3, type: { kind: 'bool' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 100 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'resistor',
+      to: { kind: 'pin', name: 'vdd' },
+      resistance: 4,
+      result: 5,
+      type: { kind: 'intent' },
+    },
+    { kind: 'writeIntent', pin: { kind: 'pin', name: 'p0' }, value: 5 },
+    {
+      kind: 'select',
+      condition: 3,
+      type: { kind: 'intent' },
+      yes: {
+        type: { kind: 'intent' },
+        body: {
+          operations: [
+            {
+              kind: 'constant',
+              constant: { kind: 'number', value: 220 },
+              result: 6,
+              type: { kind: 'number' },
+            },
+            {
+              kind: 'resistor',
+              to: { kind: 'pin', name: 'vdd' },
+              resistance: 6,
+              result: 7,
+              type: { kind: 'intent' },
+            },
+            { kind: 'yield', value: 7 },
+          ],
+        },
+      },
+      no: {
+        type: { kind: 'intent' },
+        body: {
+          operations: [
+            {
+              kind: 'constant',
+              constant: { kind: 'number', value: 470 },
+              result: 8,
+              type: { kind: 'number' },
+            },
+            {
+              kind: 'resistor',
+              to: { kind: 'pin', name: 'vdd' },
+              resistance: 8,
+              result: 9,
+              type: { kind: 'intent' },
+            },
+            { kind: 'yield', value: 9 },
+          ],
+        },
+      },
+      result: 10,
+    },
+    { kind: 'writeIntent', pin: { kind: 'pin', name: 'p1' }, value: 10 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 11,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 11 },
+  ];
+
+  const { jsSession, wasmSession } = createSessionHarness({ wasmBridge }, [
+    { pc: 0, nextPc: 0, body: { operations: ops } },
+  ]);
+
+  // 1) Bridge mode 0 (settled directly) & mode 1 (sets FLAG_FUSED_PENDING -> settleFusedWasm)
+  const jsF = makeFrame(jsSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+  const wF = makeFrame(wasmSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+  writeWasmMode = 2; // learn handles on first pass
+  assert.equal(wasmSession.run(wF, 2), jsSession.run(jsF, 2));
+  assert.equal(wF._writes.length, 2);
+
+  writeWasmMode = 0;
+  wF.states[3] = true;
+  jsF.states[3] = true;
+  assert.equal(wasmSession.run(wF, 6), jsSession.run(jsF, 6));
+  assert.equal(writeWasmCalls > 0, true);
+
+  writeWasmMode = 1;
+  assert.equal(wasmSession.run(wF, 10), jsSession.run(jsF, 10));
+  assert.equal(settleWasmCalls > 0, true);
+  assertFramesEqual(jsF, wF);
+
+  // 2) customWriteIntent bypasses Wasm bridge and calls writePinIntent on every write
+  const jsC = makeFrame(jsSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+  const wC = makeFrame(wasmSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+  jsC.customWriteIntent = true;
+  wC.customWriteIntent = true;
+  assert.equal(wasmSession.run(wC, 6), jsSession.run(jsC, 6));
+  assert.equal(wC._writes.length, jsC._writes.length);
+  assertFramesEqual(jsC, wC);
+
+  // 3) Error propagation from writePinFast unwinds cleanly via $write_pin_helper -> -1 -> $exit_flush
+  writeWasmMode = 2; // fall back from writePinWasm -> writePinFast
+  const jsErr = makeFrame(jsSession, [0, 0, 0, true, 0, 0, 0, 100, false]);
+  const wErr = makeFrame(wasmSession, [0, 0, 0, true, 0, 0, 0, 100, false]);
+  const makeThrowingWrite = (orig) => (pinIndex, val, deferSample, singleWrite) => {
+    if (pinIndex === 1) throw new RangeError('pin-write-boom');
+    return orig(pinIndex, val, deferSample, singleWrite);
+  };
+  jsErr.writePinIntent = makeThrowingWrite(jsErr.writePinIntent);
+  wErr.writePinIntent = makeThrowingWrite(wErr.writePinIntent);
+  assert.throws(() => jsSession.run(jsErr, 4), /pin-write-boom/);
+  assert.throws(() => wasmSession.run(wErr, 4), /pin-write-boom/);
+  assertFramesEqual(jsErr, wErr);
+});
+
+test('wasmShards: constant-PC branch dispatch and 1-entry dynamic-PC cache match JS parity', () => {
+  // Part A: constant-PC conditional branch loop (4-entry shard: pc 0, 2, 4, 6)
+  // pc=0: x = x + 1; if (x < 3) write('pc', 4); (else falls through to nextPc=2); elapse 2
+  const constPc0 = [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 3 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'lessThan', left: 2, right: 3, result: 4, type: { kind: 'bool' } },
+    {
+      kind: 'if',
+      condition: 4,
+      yes: {
+        operations: [
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 4 },
+            result: 5,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'pc', value: 5 },
+        ],
+      },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 6,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 6 },
+  ];
+  // pc=2 (fallthrough when x >= 3): acc = acc + 100; write('pc', 99) (out-of-shard const PC)
+  const constPc2 = [
+    { kind: 'read', resource: 'state', name: 'acc', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 100 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'acc', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 99 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'pc', value: 3 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 4 },
+  ];
+  // pc=4: acc = acc + 10; write('pc', 0)
+  const constPc4 = [
+    { kind: 'read', resource: 'state', name: 'acc', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 10 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'acc', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'pc', value: 3 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 4 },
+  ];
+  // pc=6: extra shard member
+  const constPc6 = [
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 0,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 0 },
+  ];
+
+  const harnessA = createSessionHarness({}, [
+    { pc: 0, nextPc: 2, body: { operations: constPc0 } },
+    { pc: 2, nextPc: 4, body: { operations: constPc2 } },
+    { pc: 4, nextPc: 6, body: { operations: constPc4 } },
+    { pc: 6, nextPc: 0, body: { operations: constPc6 } },
+  ]);
+  const jsA = makeFrame(harnessA.jsSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+  const wA = makeFrame(harnessA.wasmSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+  assert.equal(harnessA.wasmSession.run(wA, 20), harnessA.jsSession.run(jsA, 20));
+  assert.equal(wA.states[0], 99);
+  assert.equal(wA.states[4], 120);
+  assertFramesEqual(jsA, wA);
+
+  // Part B: 1-entry dynamic-PC cache (`> 2` entries: hits same dynamic target repeatedly, then switches, then NaN check)
+  // pc=0: acc = acc + 1; write('pc', 2)
+  const dynPc0 = [
+    { kind: 'read', resource: 'state', name: 'acc', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'acc', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'pc', value: 3 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 4 },
+  ];
+  // pc=2: x = x + 1; if (x === 3) write('y', 4); write('pc', y)
+  const dynPc2 = [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 3 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'equal', left: 2, right: 3, result: 4, type: { kind: 'bool' } },
+    {
+      kind: 'if',
+      condition: 4,
+      yes: {
+        operations: [
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 4 },
+            result: 5,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'y', value: 5 },
+        ],
+      },
+    },
+    { kind: 'read', resource: 'state', name: 'y', result: 6, type: { kind: 'number' } },
+    { kind: 'write', name: 'pc', value: 6 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 7,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 7 },
+  ];
+  // pc=4: cnt = cnt + 1; write('y', 6); write('pc', 2)
+  const dynPc4 = [
+    { kind: 'read', resource: 'state', name: 'cnt', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'cnt', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 6 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'y', value: 3 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'pc', value: 4 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 5,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 5 },
+  ];
+  // pc=6: write('pc', 77) -> out-of-shard
+  const dynPc6 = [
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 77 },
+      result: 0,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'pc', value: 0 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 1 },
+  ];
+
+  const harnessB = createSessionHarness({}, [
+    { pc: 0, nextPc: 2, body: { operations: dynPc0 } },
+    { pc: 2, nextPc: 4, body: { operations: dynPc2 } },
+    { pc: 4, nextPc: 6, body: { operations: dynPc4 } },
+    { pc: 6, nextPc: 0, body: { operations: dynPc6 } },
+  ]);
+  const jsB = makeFrame(harnessB.jsSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+  const wB = makeFrame(harnessB.wasmSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+  assert.equal(harnessB.wasmSession.run(wB, 30), harnessB.jsSession.run(jsB, 30));
+  assert.equal(wB.states[0], 77);
+  assert.equal(wB.states[4], 3); // visited pc=0 three times (1st search + 2 cache hits on y=0)
+  assert.equal(wB.states[5], 1); // visited pc=4 once after y switched to 4
+  assertFramesEqual(jsB, wB);
+
+  // NaN dynamic PC still triggers checkPc and commits state identically
+  const jsNan = makeFrame(harnessB.jsSession, [2, 0, Number.NaN, false, 0, 0, 0, 100, false]);
+  const wNan = makeFrame(harnessB.wasmSession, [2, 0, Number.NaN, false, 0, 0, 0, 100, false]);
+  assert.throws(() => harnessB.jsSession.run(jsNan, 10));
+  assert.throws(() => harnessB.wasmSession.run(wNan, 10));
+  assertFramesEqual(jsNan, wNan);
+});
+
+test('wasmShards: non-host helper call preserves constant-PC dispatch, static fallthrough, and zero-copy reads', () => {
+  const functions = new Map([
+    [
+      'tickAdvance',
+      {
+        name: 'tickAdvance',
+        params: [{ name: 'delta', type: { kind: 'number' } }],
+        returns: { kind: 'number' },
+        body: {
+          operations: [
+            { kind: 'parameter', index: 0, result: 0, type: { kind: 'number' } },
+            {
+              kind: 'read',
+              resource: 'state',
+              name: 'tickState',
+              result: 1,
+              type: { kind: 'number' },
+            },
+            {
+              kind: 'binary',
+              operator: 'add',
+              left: 1,
+              right: 0,
+              result: 2,
+              type: { kind: 'number' },
+            },
+            {
+              kind: 'read',
+              resource: 'state',
+              name: 'tickPeriod',
+              result: 3,
+              type: { kind: 'number' },
+            },
+            {
+              kind: 'binary',
+              operator: 'greaterThanOrEqual',
+              left: 2,
+              right: 3,
+              result: 4,
+              type: { kind: 'bool' },
+            },
+            {
+              kind: 'if',
+              condition: 4,
+              yes: {
+                operations: [
+                  {
+                    kind: 'constant',
+                    constant: { kind: 'number', value: 0 },
+                    result: 5,
+                    type: { kind: 'number' },
+                  },
+                  { kind: 'write', name: 'tickState', value: 5 },
+                  {
+                    kind: 'read',
+                    resource: 'state',
+                    name: 'acc',
+                    result: 6,
+                    type: { kind: 'number' },
+                  },
+                  {
+                    kind: 'constant',
+                    constant: { kind: 'number', value: 1 },
+                    result: 7,
+                    type: { kind: 'number' },
+                  },
+                  {
+                    kind: 'binary',
+                    operator: 'add',
+                    left: 6,
+                    right: 7,
+                    result: 8,
+                    type: { kind: 'number' },
+                  },
+                  { kind: 'write', name: 'acc', value: 8 },
+                  { kind: 'returnValue', value: 5 },
+                ],
+              },
+            },
+            { kind: 'returnValue', value: 2 },
+          ],
+        },
+      },
+    ],
+  ]);
+
+  // pc=0: calls non-host helper, writes x, keeps y unwritten (zero-copy read), conditional constant-PC branch to pc=4
+  const ops0 = [
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 30 },
+      result: 0,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'callValue',
+      name: 'tickAdvance',
+      args: [{ kind: 'value', value: 0 }],
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'tickState', value: 1 },
+    { kind: 'read', resource: 'state', name: 'y', result: 2, type: { kind: 'number' } },
+    { kind: 'read', resource: 'state', name: 'x', result: 3, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 3, right: 4, result: 5, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 5 },
+    { kind: 'binary', operator: 'add', left: 5, right: 2, result: 6, type: { kind: 'number' } },
+    { kind: 'write', name: 'cnt', value: 6 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 3 },
+      result: 7,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'lessThan', left: 5, right: 7, result: 8, type: { kind: 'bool' } },
+    {
+      kind: 'if',
+      condition: 8,
+      yes: {
+        operations: [
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 4 },
+            result: 9,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'pc', value: 9 },
+        ],
+      },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 10,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 10 },
+  ];
+  // pc=2 (fallthrough from pc=0 when x >= 3): non-host helper call + out-of-shard exit to pc=99
+  const ops2 = [
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 10 },
+      result: 0,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'callValue',
+      name: 'tickAdvance',
+      args: [{ kind: 'value', value: 0 }],
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'tickState', value: 1 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 99 },
+      result: 2,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'pc', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+  // pc=4: non-host helper call + straight-line fallthrough to nextPc=6
+  const ops4 = [
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 30 },
+      result: 0,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'callValue',
+      name: 'tickAdvance',
+      args: [{ kind: 'value', value: 0 }],
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'tickState', value: 1 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 2,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 2 },
+  ];
+  // pc=6: increments x? No, verifies tickState (written by tickAdvance slow path) + jumps back to pc=0
+  const ops6 = [
+    { kind: 'read', resource: 'state', name: 'tickState', result: 0, type: { kind: 'number' } },
+    { kind: 'read', resource: 'state', name: 'cnt', result: 1, type: { kind: 'number' } },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'cnt', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'pc', value: 3 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 4 },
+  ];
+
+  const { jsSession, wasmSession } = createSessionHarness(
+    {},
+    [
+      { pc: 0, nextPc: 2, body: { operations: ops0 } },
+      { pc: 2, nextPc: 4, body: { operations: ops2 } },
+      { pc: 4, nextPc: 6, body: { operations: ops4 } },
+      { pc: 6, nextPc: 0, body: { operations: ops6 } },
+    ],
+    functions,
+  );
+
+  // y=7 (unwritten, zero-copy), tickPeriod=50 (triggers slow path inside tickAdvance!)
+  const jsF = makeFrame(jsSession, [0, 0, 7, false, 0, 0, 0, 50, false]);
+  const wF = makeFrame(wasmSession, [0, 0, 7, false, 0, 0, 0, 50, false]);
+  assert.equal(wasmSession.run(wF, 20), jsSession.run(jsF, 20));
+  assert.equal(wF.states[0], 99);
+  assert.equal(wF.states[4] > 0, true);
+  assertFramesEqual(jsF, wF);
+});

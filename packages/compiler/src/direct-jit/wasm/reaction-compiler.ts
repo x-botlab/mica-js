@@ -93,9 +93,13 @@ import {
   OP_I32_GE_S,
   OP_I32_GE_U,
   OP_I32_GT_S,
+  OP_I32_GT_U,
+  OP_I32_LE_S,
+  OP_I32_LE_U,
   OP_I32_LOAD16_U,
   OP_I32_LOAD8_U,
   OP_I32_LT_S,
+  OP_I32_LT_U,
   OP_I32_NE,
   OP_I32_OR,
   OP_I32_SHL,
@@ -114,6 +118,7 @@ import {
   OP_LOCAL_TEE,
   OP_LOOP,
   OP_RETURN,
+  OP_SELECT,
   VAL_F64,
   VAL_I32,
   type ValType,
@@ -156,7 +161,15 @@ const SUPPORTED_BINARY_OPS = new Set([
 const SUPPORTED_NUMERIC_OPS = new Set(['abs', 'floor', 'ceil', 'trunc', 'sqrt', 'min', 'max']);
 
 type PrimitiveKind = 'f64' | 'bool' | 'enum';
+type ReactionValKind = PrimitiveKind | 'i32_s' | 'i32_u';
 type ReactValKind = PrimitiveKind | 'sample';
+
+interface ReactionValBinding {
+  readonly localIndex: number;
+  readonly kind: ReactionValKind;
+  readonly constF64?: number;
+  readonly constI32?: number;
+}
 
 interface ResolvedBodyInfo {
   readonly region: RegionIR;
@@ -179,6 +192,22 @@ function align8(n: number): number {
 
 function wasmTypeForKind(kind: PrimitiveKind): ValType {
   return kind === 'f64' ? VAL_F64 : VAL_I32;
+}
+
+function isNumericKind(kind: ReactionValKind): boolean {
+  return kind === 'f64' || kind === 'i32_s' || kind === 'i32_u';
+}
+
+function wasmTypeForReactionKind(kind: ReactionValKind): ValType {
+  return kind === 'f64' ? VAL_F64 : VAL_I32;
+}
+
+function isSignedI32Const(v: number): boolean {
+  return (v | 0) === v && !Object.is(v, -0);
+}
+
+function isUnsignedI32Const(v: number): boolean {
+  return v >>> 0 === v && !Object.is(v, -0);
 }
 
 function classifyValueType(t: ValueTypeIR | undefined): ReactValKind | undefined {
@@ -560,7 +589,7 @@ class ReactionWasmEmitter {
   readonly code = new ByteWriter(1024);
   readonly localTypes: ValType[] = [];
   private readonly controlStack: ControlKind[] = [];
-  private readonly valueLocals = new Map<number, { localIndex: number; kind: PrimitiveKind }>();
+  private readonly valueLocals = new Map<number, ReactionValBinding>();
   private readonly vars = new Map<number, { localIndex: number; kind: PrimitiveKind }>();
   private readonly lTmpI32: number;
   private readonly lTmpI32B: number;
@@ -620,12 +649,55 @@ class ReactionWasmEmitter {
 
   private emitGet(id: number): void {
     const entry = this.valueLocals.get(id)!;
+    if (entry.constF64 !== undefined) {
+      this.code.f64Const(entry.constF64);
+      return;
+    }
+    if (entry.constI32 !== undefined) {
+      this.code.i32Const(entry.constI32);
+      return;
+    }
     this.code.u8(OP_LOCAL_GET);
     this.code.u32(entry.localIndex);
+    if (entry.kind === 'i32_s') {
+      this.code.u8(OP_F64_CONVERT_I32_S);
+    } else if (entry.kind === 'i32_u') {
+      this.code.u8(OP_F64_CONVERT_I32_U);
+    }
   }
 
-  private emitStoreValue(id: number, kind: PrimitiveKind): void {
-    const localIndex = this.allocLocal(wasmTypeForKind(kind));
+  private emitAsInt32(id: number): void {
+    const entry = this.valueLocals.get(id)!;
+    if (entry.constI32 !== undefined) {
+      this.code.i32Const(entry.constI32);
+      return;
+    }
+    if (entry.constF64 !== undefined) {
+      this.code.i32Const(entry.constF64 | 0);
+      return;
+    }
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(entry.localIndex);
+    if (entry.kind !== 'i32_s' && entry.kind !== 'i32_u') {
+      this.code.u8(OP_CALL);
+      this.code.u32(this.toInt32Fn);
+    }
+  }
+
+  private isSignedI32Compat(entry: ReactionValBinding): boolean {
+    return (
+      entry.kind === 'i32_s' || (entry.constF64 !== undefined && isSignedI32Const(entry.constF64))
+    );
+  }
+
+  private isUnsignedI32Compat(entry: ReactionValBinding): boolean {
+    return (
+      entry.kind === 'i32_u' || (entry.constF64 !== undefined && isUnsignedI32Const(entry.constF64))
+    );
+  }
+
+  private emitStoreValue(id: number, kind: ReactionValKind): void {
+    const localIndex = this.allocLocal(wasmTypeForReactionKind(kind));
     this.code.u8(OP_LOCAL_SET);
     this.code.u32(localIndex);
     this.valueLocals.set(id, { localIndex, kind });
@@ -636,53 +708,35 @@ class ReactionWasmEmitter {
     valId: number | undefined,
     memLen: number,
     size: number,
-  ): number {
-    this.emitGet(offId);
-    this.code.u8(OP_LOCAL_TEE);
-    this.code.u32(this.lTmpF64);
-    this.code.u8(OP_F64_TRUNC);
-    this.code.u8(OP_LOCAL_GET);
-    this.code.u32(this.lTmpF64);
-    this.code.u8(OP_F64_EQ);
-    this.code.u8(OP_LOCAL_GET);
-    this.code.u32(this.lTmpF64);
-    this.code.u8(OP_F64_ABS);
-    this.code.f64Const(SAFE_INT_LIMIT);
-    this.code.u8(OP_F64_LE);
-    this.code.u8(OP_I32_AND);
-    this.code.u8(OP_I32_EQZ);
-    this.pushControl('if');
-    this.code.i32Const(BRIDGE_HDR_ERROR_CODE);
-    this.code.i32Const(BRIDGE_ERR_INVALID_INT);
-    this.code.i32Store(0, 2);
-    this.emitDefaultReturn();
-    this.popControl();
-
-    this.code.u8(OP_LOCAL_GET);
-    this.code.u32(this.lTmpF64);
-    this.code.f64Const(0);
-    this.code.u8(OP_F64_LT);
-    this.code.u8(OP_LOCAL_GET);
-    this.code.u32(this.lTmpF64);
-    this.code.f64Const(memLen - size);
-    this.code.u8(OP_F64_GT);
-    this.code.u8(OP_I32_OR);
-    this.pushControl('if');
-    this.code.i32Const(BRIDGE_HDR_ERROR_CODE);
-    this.code.i32Const(BRIDGE_ERR_RANGE_OOB);
-    this.code.i32Store(0, 2);
-    this.emitDefaultReturn();
-    this.popControl();
-
+  ): { readonly lOff: number; readonly valReadyI32: boolean } {
     const lOff = this.allocLocal(VAL_I32);
-    this.code.u8(OP_LOCAL_GET);
-    this.code.u32(this.lTmpF64);
-    this.code.u8(OP_I32_TRUNC_F64_S);
-    this.code.u8(OP_LOCAL_SET);
-    this.code.u32(lOff);
+    const offEntry = this.valueLocals.get(offId)!;
+    const offIsI32 =
+      offEntry.kind === 'i32_s' ||
+      offEntry.kind === 'i32_u' ||
+      (offEntry.constF64 !== undefined && isSignedI32Const(offEntry.constF64));
 
-    if (valId !== undefined) {
-      this.emitGet(valId);
+    if (offIsI32) {
+      if (memLen < size) {
+        this.code.i32Const(BRIDGE_HDR_ERROR_CODE);
+        this.code.i32Const(BRIDGE_ERR_RANGE_OOB);
+        this.code.i32Store(0, 2);
+        this.emitDefaultReturn();
+      } else {
+        this.emitAsInt32(offId);
+        this.code.u8(OP_LOCAL_TEE);
+        this.code.u32(lOff);
+        this.code.i32Const(memLen - size);
+        this.code.u8(OP_I32_GT_U);
+        this.pushControl('if');
+        this.code.i32Const(BRIDGE_HDR_ERROR_CODE);
+        this.code.i32Const(BRIDGE_ERR_RANGE_OOB);
+        this.code.i32Store(0, 2);
+        this.emitDefaultReturn();
+        this.popControl();
+      }
+    } else {
+      this.emitGet(offId);
       this.code.u8(OP_LOCAL_TEE);
       this.code.u32(this.lTmpF64);
       this.code.u8(OP_F64_TRUNC);
@@ -702,8 +756,66 @@ class ReactionWasmEmitter {
       this.code.i32Store(0, 2);
       this.emitDefaultReturn();
       this.popControl();
+
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lTmpF64);
+      this.code.f64Const(0);
+      this.code.u8(OP_F64_LT);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lTmpF64);
+      this.code.f64Const(memLen - size);
+      this.code.u8(OP_F64_GT);
+      this.code.u8(OP_I32_OR);
+      this.pushControl('if');
+      this.code.i32Const(BRIDGE_HDR_ERROR_CODE);
+      this.code.i32Const(BRIDGE_ERR_RANGE_OOB);
+      this.code.i32Store(0, 2);
+      this.emitDefaultReturn();
+      this.popControl();
+
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lTmpF64);
+      this.code.u8(OP_I32_TRUNC_F64_S);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(lOff);
     }
-    return lOff;
+
+    let valReadyI32 = false;
+    if (valId !== undefined) {
+      const valEntry = this.valueLocals.get(valId)!;
+      if (
+        valEntry.kind === 'i32_s' ||
+        valEntry.kind === 'i32_u' ||
+        (valEntry.constF64 !== undefined && Number.isSafeInteger(valEntry.constF64))
+      ) {
+        this.emitAsInt32(valId);
+        this.code.u8(OP_LOCAL_SET);
+        this.code.u32(this.lTmpI32B);
+        valReadyI32 = true;
+      } else {
+        this.emitGet(valId);
+        this.code.u8(OP_LOCAL_TEE);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_F64_TRUNC);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_F64_EQ);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_F64_ABS);
+        this.code.f64Const(SAFE_INT_LIMIT);
+        this.code.u8(OP_F64_LE);
+        this.code.u8(OP_I32_AND);
+        this.code.u8(OP_I32_EQZ);
+        this.pushControl('if');
+        this.code.i32Const(BRIDGE_HDR_ERROR_CODE);
+        this.code.i32Const(BRIDGE_ERR_INVALID_INT);
+        this.code.i32Store(0, 2);
+        this.emitDefaultReturn();
+        this.popControl();
+      }
+    }
+    return { lOff, valReadyI32 };
   }
 
   emitRegion(region: RegionIR): void {
@@ -712,14 +824,48 @@ class ReactionWasmEmitter {
     }
   }
 
-  private emitValueRegion(vr: ValueRegionIR): { localIndex: number; kind: PrimitiveKind } {
+  private emitValueRegion(vr: ValueRegionIR): number {
     const ops = vr.body.operations;
     for (let i = 0; i < ops.length - 1; i++) {
       this.emitOperation(ops[i]!);
     }
     const tail = ops[ops.length - 1]!;
     if (tail.kind !== 'yield') throw new TypeError('Expected yield');
-    return this.valueLocals.get(tail.value)!;
+    return tail.value;
+  }
+
+  private tryPureYieldId(vr: ValueRegionIR): number | undefined {
+    const ops = vr.body.operations;
+    if (ops.length === 1 && ops[0]!.kind === 'yield') {
+      const yId = ops[0]!.value;
+      return this.valueLocals.has(yId) ? yId : undefined;
+    }
+    if (ops.length === 2 && ops[0]!.kind === 'constant' && ops[1]!.kind === 'yield') {
+      const cOp = ops[0]!;
+      if (ops[1]!.value !== cOp.result) return undefined;
+      const c = cOp.constant;
+      if (c.kind === 'number') {
+        this.valueLocals.set(cOp.result, { localIndex: -1, kind: 'f64', constF64: c.value });
+        return cOp.result;
+      }
+      if (c.kind === 'bool') {
+        this.valueLocals.set(cOp.result, {
+          localIndex: -1,
+          kind: 'bool',
+          constI32: c.value ? 1 : 0,
+        });
+        return cOp.result;
+      }
+      if (c.kind === 'enum') {
+        this.valueLocals.set(cOp.result, {
+          localIndex: -1,
+          kind: 'enum',
+          constI32: this.enumRegistry.codeFor(c.member),
+        });
+        return cOp.result;
+      }
+    }
+    return undefined;
   }
 
   private emitOperation(op: OperationIR): void {
@@ -727,14 +873,19 @@ class ReactionWasmEmitter {
       case 'constant': {
         const c = op.constant;
         if (c.kind === 'number') {
-          this.code.f64Const(c.value);
-          this.emitStoreValue(op.result, 'f64');
+          this.valueLocals.set(op.result, { localIndex: -1, kind: 'f64', constF64: c.value });
         } else if (c.kind === 'bool') {
-          this.code.i32Const(c.value ? 1 : 0);
-          this.emitStoreValue(op.result, 'bool');
+          this.valueLocals.set(op.result, {
+            localIndex: -1,
+            kind: 'bool',
+            constI32: c.value ? 1 : 0,
+          });
         } else if (c.kind === 'enum') {
-          this.code.i32Const(this.enumRegistry.codeFor(c.member));
-          this.emitStoreValue(op.result, 'enum');
+          this.valueLocals.set(op.result, {
+            localIndex: -1,
+            kind: 'enum',
+            constI32: this.enumRegistry.codeFor(c.member),
+          });
         }
         return;
       }
@@ -790,11 +941,13 @@ class ReactionWasmEmitter {
         } else {
           const cv = this.targetSpec.constValues.get(op.name)!;
           if (typeof cv === 'boolean') {
-            this.code.i32Const(cv ? 1 : 0);
-            this.emitStoreValue(op.result, 'bool');
+            this.valueLocals.set(op.result, {
+              localIndex: -1,
+              kind: 'bool',
+              constI32: cv ? 1 : 0,
+            });
           } else {
-            this.code.f64Const(cv);
-            this.emitStoreValue(op.result, 'f64');
+            this.valueLocals.set(op.result, { localIndex: -1, kind: 'f64', constF64: cv });
           }
         }
         return;
@@ -859,7 +1012,7 @@ class ReactionWasmEmitter {
         const len = this.targetLayout.memoryLengths[mIdx]!;
         const dataOffset = this.targetLayout.memDataOffsets[mIdx]!;
         const size = op.kind === 'load8' ? 1 : op.kind.startsWith('load16') ? 2 : 4;
-        const lOff = this.emitValidateOffsetAndVal(op.offset, undefined, len, size);
+        const { lOff } = this.emitValidateOffsetAndVal(op.offset, undefined, len, size);
         this.code.u8(OP_LOCAL_GET);
         this.code.u32(lOff);
         this.code.i32Const(dataOffset);
@@ -912,8 +1065,7 @@ class ReactionWasmEmitter {
           this.code.u8(OP_I32_SHR_U);
           this.code.u8(OP_I32_OR);
         }
-        this.code.u8(OP_F64_CONVERT_I32_U);
-        this.emitStoreValue(op.result, 'f64');
+        this.emitStoreValue(op.result, 'i32_u');
         return;
       }
       case 'store8':
@@ -925,14 +1077,16 @@ class ReactionWasmEmitter {
         const len = this.targetLayout.memoryLengths[mIdx]!;
         const dataOffset = this.targetLayout.memDataOffsets[mIdx]!;
         const size = op.kind === 'store8' ? 1 : op.kind.startsWith('store16') ? 2 : 4;
-        const lOff = this.emitValidateOffsetAndVal(op.offset, op.value, len, size);
+        const { lOff, valReadyI32 } = this.emitValidateOffsetAndVal(op.offset, op.value, len, size);
 
-        this.code.u8(OP_LOCAL_GET);
-        this.code.u32(this.lTmpF64);
-        this.code.u8(OP_CALL);
-        this.code.u32(this.toInt32Fn);
-        this.code.u8(OP_LOCAL_SET);
-        this.code.u32(this.lTmpI32B);
+        if (!valReadyI32) {
+          this.code.u8(OP_LOCAL_GET);
+          this.code.u32(this.lTmpF64);
+          this.code.u8(OP_CALL);
+          this.code.u32(this.toInt32Fn);
+          this.code.u8(OP_LOCAL_SET);
+          this.code.u32(this.lTmpI32B);
+        }
 
         this.code.u8(OP_LOCAL_GET);
         this.code.u32(lOff);
@@ -1053,28 +1207,28 @@ class ReactionWasmEmitter {
         return;
       }
       case 'unary': {
-        this.emitGet(op.value);
         if (op.operator === 'not') {
+          this.emitGet(op.value);
           this.code.u8(OP_I32_EQZ);
           this.emitStoreValue(op.result, 'bool');
         } else if (op.operator === 'positive') {
+          this.emitGet(op.value);
           this.emitStoreValue(op.result, 'f64');
         } else if (op.operator === 'negate') {
+          this.emitGet(op.value);
           this.code.u8(OP_F64_NEG);
           this.emitStoreValue(op.result, 'f64');
         } else {
-          this.code.u8(OP_CALL);
-          this.code.u32(this.toInt32Fn);
+          this.emitAsInt32(op.value);
           this.code.i32Const(-1);
           this.code.u8(OP_I32_XOR);
-          this.code.u8(OP_F64_CONVERT_I32_S);
-          this.emitStoreValue(op.result, 'f64');
+          this.emitStoreValue(op.result, 'i32_s');
         }
         return;
       }
       case 'binary': {
-        const lKind = this.valueLocals.get(op.left)!.kind;
-        const rKind = this.valueLocals.get(op.right)!.kind;
+        const le = this.valueLocals.get(op.left)!;
+        const re = this.valueLocals.get(op.right)!;
         const operator = op.operator;
         if (
           operator === 'add' ||
@@ -1102,15 +1256,11 @@ class ReactionWasmEmitter {
           operator === 'shiftRight' ||
           operator === 'shiftRightUnsigned'
         ) {
-          this.emitGet(op.left);
-          this.code.u8(OP_CALL);
-          this.code.u32(this.toInt32Fn);
-          this.emitGet(op.right);
-          this.code.u8(OP_CALL);
-          this.code.u32(this.toInt32Fn);
+          this.emitAsInt32(op.left);
+          this.emitAsInt32(op.right);
           if (operator === 'shiftRightUnsigned') {
             this.code.u8(OP_I32_SHR_U);
-            this.code.u8(OP_F64_CONVERT_I32_U);
+            this.emitStoreValue(op.result, 'i32_u');
           } else {
             this.code.u8(
               operator === 'bitAnd'
@@ -1123,25 +1273,58 @@ class ReactionWasmEmitter {
                       ? OP_I32_SHL
                       : OP_I32_SHR_S,
             );
-            this.code.u8(OP_F64_CONVERT_I32_S);
+            this.emitStoreValue(op.result, 'i32_s');
           }
-          this.emitStoreValue(op.result, 'f64');
-        } else if (lKind === 'f64' && rKind === 'f64') {
-          this.emitGet(op.left);
-          this.emitGet(op.right);
-          this.code.u8(
-            operator === 'equal'
-              ? OP_F64_EQ
-              : operator === 'notEqual'
-                ? OP_F64_NE
-                : operator === 'lessThan'
-                  ? OP_F64_LT
-                  : operator === 'lessThanOrEqual'
-                    ? OP_F64_LE
-                    : operator === 'greaterThan'
-                      ? OP_F64_GT
-                      : OP_F64_GE,
-          );
+        } else if (isNumericKind(le.kind) && isNumericKind(re.kind)) {
+          if (this.isSignedI32Compat(le) && this.isSignedI32Compat(re)) {
+            this.emitAsInt32(op.left);
+            this.emitAsInt32(op.right);
+            this.code.u8(
+              operator === 'equal'
+                ? OP_I32_EQ
+                : operator === 'notEqual'
+                  ? OP_I32_NE
+                  : operator === 'lessThan'
+                    ? OP_I32_LT_S
+                    : operator === 'lessThanOrEqual'
+                      ? OP_I32_LE_S
+                      : operator === 'greaterThan'
+                        ? OP_I32_GT_S
+                        : OP_I32_GE_S,
+            );
+          } else if (this.isUnsignedI32Compat(le) && this.isUnsignedI32Compat(re)) {
+            this.emitAsInt32(op.left);
+            this.emitAsInt32(op.right);
+            this.code.u8(
+              operator === 'equal'
+                ? OP_I32_EQ
+                : operator === 'notEqual'
+                  ? OP_I32_NE
+                  : operator === 'lessThan'
+                    ? OP_I32_LT_U
+                    : operator === 'lessThanOrEqual'
+                      ? OP_I32_LE_U
+                      : operator === 'greaterThan'
+                        ? OP_I32_GT_U
+                        : OP_I32_GE_U,
+            );
+          } else {
+            this.emitGet(op.left);
+            this.emitGet(op.right);
+            this.code.u8(
+              operator === 'equal'
+                ? OP_F64_EQ
+                : operator === 'notEqual'
+                  ? OP_F64_NE
+                  : operator === 'lessThan'
+                    ? OP_F64_LT
+                    : operator === 'lessThanOrEqual'
+                      ? OP_F64_LE
+                      : operator === 'greaterThan'
+                        ? OP_F64_GT
+                        : OP_F64_GE,
+            );
+          }
           this.emitStoreValue(op.result, 'bool');
         } else {
           this.emitGet(op.left);
@@ -1175,12 +1358,14 @@ class ReactionWasmEmitter {
       }
       case 'local': {
         const init = this.valueLocals.get(op.initial)!;
-        const varLocal = this.allocLocal(wasmTypeForKind(init.kind));
-        this.code.u8(OP_LOCAL_GET);
-        this.code.u32(init.localIndex);
+        const primKind: PrimitiveKind = isNumericKind(init.kind)
+          ? 'f64'
+          : (init.kind as PrimitiveKind);
+        const varLocal = this.allocLocal(wasmTypeForKind(primKind));
+        this.emitGet(op.initial);
         this.code.u8(OP_LOCAL_SET);
         this.code.u32(varLocal);
-        this.vars.set(op.local, { localIndex: varLocal, kind: init.kind });
+        this.vars.set(op.local, { localIndex: varLocal, kind: primKind });
         return;
       }
       case 'localRead': {
@@ -1210,18 +1395,46 @@ class ReactionWasmEmitter {
       }
       case 'select': {
         const outKind = classifyValueType(op.type) as PrimitiveKind;
+        const pureY = this.tryPureYieldId(op.yes);
+        const pureN = this.tryPureYieldId(op.no);
+        if (pureY !== undefined && pureN !== undefined) {
+          const ye = this.valueLocals.get(pureY)!;
+          const ne = this.valueLocals.get(pureN)!;
+          if (outKind === 'f64' && this.isSignedI32Compat(ye) && this.isSignedI32Compat(ne)) {
+            this.emitAsInt32(pureY);
+            this.emitAsInt32(pureN);
+            this.emitGet(op.condition);
+            this.code.u8(OP_SELECT);
+            this.emitStoreValue(op.result, 'i32_s');
+          } else if (
+            outKind === 'f64' &&
+            this.isUnsignedI32Compat(ye) &&
+            this.isUnsignedI32Compat(ne)
+          ) {
+            this.emitAsInt32(pureY);
+            this.emitAsInt32(pureN);
+            this.emitGet(op.condition);
+            this.code.u8(OP_SELECT);
+            this.emitStoreValue(op.result, 'i32_u');
+          } else {
+            this.emitGet(pureY);
+            this.emitGet(pureN);
+            this.emitGet(op.condition);
+            this.code.u8(OP_SELECT);
+            this.emitStoreValue(op.result, outKind);
+          }
+          return;
+        }
         const resLocal = this.allocLocal(wasmTypeForKind(outKind));
         this.emitGet(op.condition);
         this.pushControl('if');
-        const y = this.emitValueRegion(op.yes);
-        this.code.u8(OP_LOCAL_GET);
-        this.code.u32(y.localIndex);
+        const yId = this.emitValueRegion(op.yes);
+        this.emitGet(yId);
         this.code.u8(OP_LOCAL_SET);
         this.code.u32(resLocal);
         this.emitElse();
-        const n = this.emitValueRegion(op.no);
-        this.code.u8(OP_LOCAL_GET);
-        this.code.u32(n.localIndex);
+        const nId = this.emitValueRegion(op.no);
+        this.emitGet(nId);
         this.code.u8(OP_LOCAL_SET);
         this.code.u32(resLocal);
         this.popControl();
@@ -1234,9 +1447,8 @@ class ReactionWasmEmitter {
         this.emitGet(op.left);
         this.pushControl('if');
         if (op.kind === 'and') {
-          const r = this.emitValueRegion(op.right);
-          this.code.u8(OP_LOCAL_GET);
-          this.code.u32(r.localIndex);
+          const rId = this.emitValueRegion(op.right);
+          this.emitGet(rId);
           this.code.u8(OP_LOCAL_SET);
           this.code.u32(resLocal);
           this.emitElse();
@@ -1248,9 +1460,8 @@ class ReactionWasmEmitter {
           this.code.u8(OP_LOCAL_SET);
           this.code.u32(resLocal);
           this.emitElse();
-          const r = this.emitValueRegion(op.right);
-          this.code.u8(OP_LOCAL_GET);
-          this.code.u32(r.localIndex);
+          const rId = this.emitValueRegion(op.right);
+          this.emitGet(rId);
           this.code.u8(OP_LOCAL_SET);
           this.code.u32(resLocal);
         }
@@ -1259,11 +1470,9 @@ class ReactionWasmEmitter {
         return;
       }
       case 'match': {
-        const valEntry = this.valueLocals.get(op.value)!;
         let depth = 0;
         for (const arm of op.arms) {
-          this.code.u8(OP_LOCAL_GET);
-          this.code.u32(valEntry.localIndex);
+          this.emitGet(op.value);
           const pat = arm.pattern as Extract<MatchPatternIR, { kind: 'number' | 'bool' | 'enum' }>;
           if (pat.kind === 'number') {
             this.code.f64Const(pat.value);
@@ -1289,9 +1498,8 @@ class ReactionWasmEmitter {
       case 'while': {
         this.pushControl('block');
         this.pushControl('loop');
-        const cond = this.emitValueRegion(op.test);
-        this.code.u8(OP_LOCAL_GET);
-        this.code.u32(cond.localIndex);
+        const condId = this.emitValueRegion(op.test);
+        this.emitGet(condId);
         this.code.u8(OP_I32_EQZ);
         this.code.u8(OP_BR_IF);
         this.code.u32(1);
