@@ -20,6 +20,7 @@ export const FLAG_PUBLISH_PENDING = 1 << 0;
 export const FLAG_FUSED_PENDING = 1 << 1;
 export const FLAG_STOP_AFTER = 1 << 2;
 export const FLAG_CUSTOM_WRITE_INTENT = 1 << 3;
+export const FLAG_HAS_WASM_BRIDGE = 1 << 4;
 
 export const STATE_KIND_NUMBER = 1;
 export const STATE_KIND_BOOL = 2;

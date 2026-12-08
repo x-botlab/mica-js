@@ -243,9 +243,9 @@ class BoardRuntime implements Board {
   private readonly skippedPlans: { readonly key: string; readonly reason: string }[] = [];
   private readonly sampleSlots = new Map<ElectricalPin, ResourceSlot>();
   /** Electrical slot → published sample slot, bound once so publishing needs no lookup. */
-  private readonly sampleSlotsBySlot: ResourceSlot[] = [];
+  readonly sampleSlotsBySlot: ResourceSlot[] = [];
   /** Electrical endpoint → its board slot, used to record dirty pins by slot. */
-  private readonly electricalSlots = new Map<ElectricalPin, number>();
+  readonly electricalSlots = new Map<ElectricalPin, number>();
   deadElectricalSlots: Uint8Array = new Uint8Array(0);
   constantPinSamples: readonly (ElectricalPin['sample'] | undefined)[] = [];
   switchedNetBySlot: (SwitchedNet | undefined)[] = [];
@@ -264,6 +264,7 @@ class BoardRuntime implements Board {
   private fusedTargets: FusedSyncTarget[] = [];
   private fusedReactions: Reaction[] = [];
   private inFusedSettle = false;
+  bridgeStructuralEpoch = 0;
   readonly fusionPlan!: BoardFusionPlan;
   private pinIdsBySlot: readonly string[] = [];
   private readonly byId = new Map<string, Instance>();
@@ -992,6 +993,7 @@ class BoardRuntime implements Board {
     if (dependencies !== undefined)
       for (const slot of dependencies.keys()) (slot.waiters ??= new Set()).add(jit);
     jit.waiterSlots = dependencies;
+    this.bridgeStructuralEpoch++;
     // The recorded versions are only proven current by a scan after this registration, so
     // a write in the same round cannot be missed.
     jit.dependencyDirty = true;
@@ -1020,6 +1022,7 @@ class BoardRuntime implements Board {
     if (slots !== undefined) {
       for (const slot of slots.keys()) slot.waiters?.delete(jit);
       jit.waiterSlots = undefined;
+      this.bridgeStructuralEpoch++;
     }
   }
   /**
@@ -1102,6 +1105,7 @@ class BoardRuntime implements Board {
       this.fusionPlan.counts.residual++;
     }
     this.fusionPlan.promotions++;
+    this.bridgeStructuralEpoch++;
     this.flushDeferredElectrical();
     if (slots.length === 1) {
       this.network.solveSlotInto(slots[0]!, this.publishSlot);
@@ -1123,6 +1127,7 @@ class BoardRuntime implements Board {
       if (sync.writesSwitchedNets.includes(netIdx)) {
         other!.directSync = undefined;
         other!.fastReaction = undefined;
+        this.bridgeStructuralEpoch++;
         continue;
       }
       if (slots !== undefined) {
@@ -1141,6 +1146,7 @@ class BoardRuntime implements Board {
         if (matched) {
           other!.directSync = undefined;
           other!.fastReaction = undefined;
+          this.bridgeStructuralEpoch++;
         }
       }
     }
@@ -1171,6 +1177,7 @@ class BoardRuntime implements Board {
       this.fusionPlan.counts.singleNodeSwitched--;
       this.fusionPlan.counts.residual++;
       this.fusionPlan.demotions++;
+      this.bridgeStructuralEpoch++;
       this.flushDeferredElectrical();
       if (syncImmediate) {
         if (net.slots.length === 1) {
@@ -1400,6 +1407,34 @@ class BoardRuntime implements Board {
       this.fusionPlan.fusedEdgeSkips++;
     }
     return 1;
+  }
+  isWasmBridgeClean(): boolean {
+    return (
+      this.pendingElectricalSlot === -1 &&
+      this.pendingSwitchedLength === 0 &&
+      this.deferredDeadLength === 0 &&
+      this.pendingFusedLength === 0 &&
+      this.observations.size === 0 &&
+      this.models.length === 0 &&
+      this.boundaryStats === undefined &&
+      !this.isFaulted
+    );
+  }
+  stagePendingFromWasmBridge(
+    net: SwitchedNet,
+    samples: readonly PinSample[],
+    preVal: unknown,
+  ): void {
+    if (!net.active || net.fusedPending) return;
+    net.fusedPending = true;
+    this.pendingFusedNets[this.pendingFusedLength++] = net;
+    if (this.pendingFusedLength === 1) {
+      this.pendingFusedFastNet = net;
+      this.pendingFusedFastSamples = samples;
+      this.pendingFusedFastVal = preVal;
+    } else {
+      this.clearPendingFusedFast();
+    }
   }
   /** Enqueue a `directSync` switched net for zero-boundary DAG settlement at the next pause/boundary. */
   stageFusedSwitched(net: SwitchedNet): boolean {

@@ -29,8 +29,12 @@ export const OP_LOCAL_SET = 0x21;
 export const OP_LOCAL_TEE = 0x22;
 
 export const OP_I32_LOAD = 0x28;
+export const OP_I32_LOAD8_U = 0x2d;
+export const OP_I32_LOAD16_U = 0x2f;
 export const OP_F64_LOAD = 0x2b;
 export const OP_I32_STORE = 0x36;
+export const OP_I32_STORE8 = 0x3a;
+export const OP_I32_STORE16 = 0x3b;
 export const OP_F64_STORE = 0x39;
 
 export const OP_I32_CONST = 0x41;
@@ -79,6 +83,8 @@ export const OP_F64_MIN = 0xa4;
 export const OP_F64_MAX = 0xa5;
 
 export const OP_I32_WRAP_I64 = 0xa7;
+export const OP_I32_TRUNC_F64_S = 0xaa;
+export const OP_I32_TRUNC_F64_U = 0xab;
 export const OP_F64_CONVERT_I32_S = 0xb7;
 export const OP_F64_CONVERT_I32_U = 0xb8;
 

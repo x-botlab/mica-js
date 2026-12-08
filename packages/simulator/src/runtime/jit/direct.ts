@@ -14,6 +14,7 @@ import type { RegionIR } from '@mica-js/device-model';
 import type { ElectricalPin, ResistorBranch } from '../../electrical';
 import { finite } from '../../values';
 import { type SwitchedNet, scanRegionPinEffects } from '../board-fusion';
+import { createBoardWasmBridge } from '../wasm-bridge';
 import { writeLoopsFor } from '../write-loops';
 import {
   DIRECT_SHARD_SIZE,
@@ -529,6 +530,10 @@ function directBinding(board: JitRuntimeHost, jit: Jit, layout: DirectJitLayout)
       }
     }
   }
+  const wasmBridge =
+    board.wasmShards && board.boardFusion && jit.options.beforeInstruction === undefined
+      ? createBoardWasmBridge(board, jit.instance, layout)
+      : undefined;
   directTimingEligible.set(jit, timingEligible);
   return {
     states,
@@ -539,6 +544,7 @@ function directBinding(board: JitRuntimeHost, jit: Jit, layout: DirectJitLayout)
     pc: { name: jit.options.pc, index: states.get(jit.options.pc)! },
     host: true,
     ...(board.wasmShards ? { wasmShards: true } : {}),
+    ...(wasmBridge === undefined ? {} : { wasmBridge }),
     trackCodeWrites: true,
     trackEntryBlockedStates: true,
     ...(functions === undefined ? {} : { functions }),

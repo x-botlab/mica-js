@@ -95,6 +95,7 @@ export function compileWasmResidentShard(
       shard.resumable,
       () => ensureFallback()[0],
       () => ensureFallback()[1],
+      binding.wasmBridge,
     );
     return { functions: handlers, bytes: entry.bytes, reused };
   } catch {
