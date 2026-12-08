@@ -755,6 +755,8 @@ class DirectFrame implements RuntimeDirectFrame {
   private readonly _memoryNames: readonly string[];
   private readonly _deadSlots: Uint8Array;
   private readonly _switchedBySlot: readonly (SwitchedNet | undefined)[];
+  private readonly _versionEpochBox: Float64Array;
+  private readonly _fusionPlan: { switchedSolves: number };
 
   constructor(
     board: JitRuntimeHost,
@@ -795,6 +797,8 @@ class DirectFrame implements RuntimeDirectFrame {
     this._memoryNames = layout.memoryNames;
     this._deadSlots = board.deadElectricalSlots;
     this._switchedBySlot = board.switchedNetBySlot;
+    this._versionEpochBox = board.versionEpochBox;
+    this._fusionPlan = board.fusionPlan;
     // Both masks are shared with every frame of this JIT and refreshed in place on guard churn.
     this.blockedStates = barrier.stateMask;
     this.blockedMemories = barrier.memoryMask;
@@ -954,7 +958,8 @@ class DirectFrame implements RuntimeDirectFrame {
                     slot1.version++;
                     changed = true;
                   }
-                  board.noteFastSwitchedCommit(changed);
+                  if (changed) this._versionEpochBox[0]!++;
+                  this._fusionPlan.switchedSolves++;
                   return;
                 }
               }
@@ -969,38 +974,34 @@ class DirectFrame implements RuntimeDirectFrame {
             throw cause;
           }
         } else {
-          if (singleWrite === true && switched.fastReaction !== undefined) {
-            const cachedSamples =
-              value === switched.cachedIntent0
-                ? switched.cachedSamples0
-                : value === switched.cachedIntent1
-                  ? switched.cachedSamples1
-                  : undefined;
-            if (cachedSamples !== undefined) {
-              const res = board.trySkipSingleWriteFusedEdge(
-                switched,
-                pin,
-                value as readonly ResistorBranch[],
-                cachedSamples,
-              );
-              if (res === 1) return;
-              if (res === 2) {
-                this.fusedPending = true;
-                return;
-              }
+          const tryFastSkip = singleWrite === true && switched.fastReaction !== undefined;
+          const cachedSamples = tryFastSkip
+            ? value === switched.cachedIntent0
+              ? switched.cachedSamples0
+              : value === switched.cachedIntent1
+                ? switched.cachedSamples1
+                : undefined
+            : undefined;
+          if (cachedSamples !== undefined) {
+            const res = board.trySkipSingleWriteFusedEdge(
+              switched,
+              pin,
+              value as readonly ResistorBranch[],
+              cachedSamples,
+            );
+            if (res === 1) return;
+            if (res === 2) {
+              this.fusedPending = true;
+              return;
             }
           }
           try {
-            if (
-              singleWrite === true &&
-              switched.fastReaction !== undefined &&
-              value !== switched.cachedIntent0 &&
-              value !== switched.cachedIntent1
-            ) {
+            if (tryFastSkip && cachedSamples === undefined) {
               const res = board.trySkipSingleWriteFusedEdge(
                 switched,
                 pin,
                 value as readonly ResistorBranch[],
+                undefined,
               );
               if (res === 1) return;
               if (res === 2) {

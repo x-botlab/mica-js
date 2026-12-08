@@ -535,6 +535,8 @@ export interface JitRuntimeHost extends Pick<
   readonly constantPinSamples: readonly (ElectricalPin['sample'] | undefined)[];
   readonly switchedNetBySlot: readonly (SwitchedNet | undefined)[];
   readonly fusionSlotNet: Int32Array;
+  readonly versionEpochBox: Float64Array;
+  readonly fusionPlan: { switchedSolves: number };
   bumpVersionEpoch(): void;
   noteSwitchedSolve(): void;
   noteFastSwitchedCommit(changed: boolean): void;
