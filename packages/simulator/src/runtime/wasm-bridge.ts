@@ -518,6 +518,7 @@ export function createBoardWasmBridge(
     }
   }
 
+  const singleTarget = targets.length === 1 ? targets[0]! : undefined;
   const DEFAULT_SHARD_KEY = {};
   const shardTables = new WeakMap<object, ShardHandles>();
   let activeShardKey: object | undefined;
@@ -582,15 +583,19 @@ export function createBoardWasmBridge(
       !structChanged &&
       board.versionEpochBox[0]! === lastVersionEpoch
     ) {
-      let observersStable = true;
-      for (let i = 0; i < targets.length; i++) {
-        const t = targets[i]!;
-        if (t.instance.observerRevision !== t.lastObserverRev) {
-          observersStable = false;
-          break;
+      if (singleTarget !== undefined) {
+        if (singleTarget.instance.observerRevision === singleTarget.lastObserverRev) return true;
+      } else {
+        let observersStable = true;
+        for (let i = 0; i < targets.length; i++) {
+          const t = targets[i]!;
+          if (t.instance.observerRevision !== t.lastObserverRev) {
+            observersStable = false;
+            break;
+          }
         }
+        if (observersStable) return true;
       }
-      if (observersStable) return true;
     }
 
     const shardTable = getShardTable(shardKey);

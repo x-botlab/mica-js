@@ -14,7 +14,10 @@ import {
   HEADER_STATUS_OFFSET,
   HEADER_TIME_OFFSET,
   STATE_BASE_OFFSET,
+  STATE_KIND_BITS32,
   STATE_KIND_BOOL,
+  STATE_KIND_I32,
+  STATE_KIND_U32,
   STATUS_DEADLINE,
   STATUS_FALLBACK,
   STATUS_INVALIDATED,
@@ -49,6 +52,7 @@ const HEADER_RET_PC_F64 = HEADER_RET_PC_OFFSET >>> 3;
 const HEADER_STATUS_I32 = HEADER_STATUS_OFFSET >>> 2;
 const HEADER_FLAGS_I32 = HEADER_FLAGS_OFFSET >>> 2;
 const STATE_BASE_F64 = STATE_BASE_OFFSET >>> 3;
+const STATE_BASE_I32 = STATE_BASE_OFFSET >>> 2;
 
 export interface WasmShardHandlers {
   readonly step: ResidentStep;
@@ -140,8 +144,16 @@ export function instantiateWasmShard(
         const lsb = 31 - Math.clz32(word & -word);
         const localIdx = baseLocal + lsb;
         const slot = stateSlots[localIdx]!;
-        const v = memF64[STATE_BASE_F64 + localIdx]!;
-        S[slot] = stateKinds[localIdx] === STATE_KIND_BOOL ? v !== 0 : v;
+        const kind = stateKinds[localIdx]!;
+        if (kind === STATE_KIND_BOOL) {
+          S[slot] = memF64[STATE_BASE_F64 + localIdx]! !== 0;
+        } else if (kind === STATE_KIND_U32) {
+          S[slot] = memI32[STATE_BASE_I32 + (localIdx << 1)]! >>> 0;
+        } else if (kind === STATE_KIND_I32) {
+          S[slot] = memI32[STATE_BASE_I32 + (localIdx << 1)]!;
+        } else {
+          S[slot] = memF64[STATE_BASE_F64 + localIdx]!;
+        }
         SD[slot >>> 5]! |= 1 << (slot & 31);
         word &= word - 1;
       }
@@ -162,8 +174,16 @@ export function instantiateWasmShard(
       if ((word & mask) === 0) continue;
       memI32[wOff] = word & ~mask;
       const slot = stateSlots[localIdx]!;
-      const v = memF64[STATE_BASE_F64 + localIdx]!;
-      S[slot] = stateKinds[localIdx] === STATE_KIND_BOOL ? v !== 0 : v;
+      const kind = stateKinds[localIdx]!;
+      if (kind === STATE_KIND_BOOL) {
+        S[slot] = memF64[STATE_BASE_F64 + localIdx]! !== 0;
+      } else if (kind === STATE_KIND_U32) {
+        S[slot] = memI32[STATE_BASE_I32 + (localIdx << 1)]! >>> 0;
+      } else if (kind === STATE_KIND_I32) {
+        S[slot] = memI32[STATE_BASE_I32 + (localIdx << 1)]!;
+      } else {
+        S[slot] = memF64[STATE_BASE_F64 + localIdx]!;
+      }
       SD[slot >>> 5]! |= 1 << (slot & 31);
     }
   };
@@ -174,9 +194,19 @@ export function instantiateWasmShard(
       const localIdx = readLocals[i]!;
       const slot = stateSlots[localIdx]!;
       const v = S[slot];
-      if (stateKinds[localIdx] === STATE_KIND_BOOL) {
+      const kind = stateKinds[localIdx]!;
+      if (kind === STATE_KIND_BOOL) {
         if (typeof v !== 'boolean') return false;
         memF64[STATE_BASE_F64 + localIdx] = v ? 1 : 0;
+      } else if (kind === STATE_KIND_U32) {
+        if (typeof v !== 'number' || v >>> 0 !== v || (v === 0 && 1 / v < 0)) return false;
+        memI32[STATE_BASE_I32 + (localIdx << 1)] = v | 0;
+      } else if (kind === STATE_KIND_I32) {
+        if (typeof v !== 'number' || (v | 0) !== v || (v === 0 && 1 / v < 0)) return false;
+        memI32[STATE_BASE_I32 + (localIdx << 1)] = v | 0;
+      } else if (kind === STATE_KIND_BITS32) {
+        if (typeof v !== 'number' || ((v | 0) !== v && v >>> 0 !== v)) return false;
+        memI32[STATE_BASE_I32 + (localIdx << 1)] = v | 0;
       } else {
         if (typeof v !== 'number') return false;
         memF64[STATE_BASE_F64 + localIdx] = v;
@@ -191,9 +221,19 @@ export function instantiateWasmShard(
       const localIdx = localIndices[i]!;
       const slot = stateSlots[localIdx]!;
       const v = S[slot];
-      if (stateKinds[localIdx] === STATE_KIND_BOOL) {
+      const kind = stateKinds[localIdx]!;
+      if (kind === STATE_KIND_BOOL) {
         if (typeof v !== 'boolean') return false;
         memF64[STATE_BASE_F64 + localIdx] = v ? 1 : 0;
+      } else if (kind === STATE_KIND_U32) {
+        if (typeof v !== 'number' || v >>> 0 !== v || (v === 0 && 1 / v < 0)) return false;
+        memI32[STATE_BASE_I32 + (localIdx << 1)] = v | 0;
+      } else if (kind === STATE_KIND_I32) {
+        if (typeof v !== 'number' || (v | 0) !== v || (v === 0 && 1 / v < 0)) return false;
+        memI32[STATE_BASE_I32 + (localIdx << 1)] = v | 0;
+      } else if (kind === STATE_KIND_BITS32) {
+        if (typeof v !== 'number' || ((v | 0) !== v && v >>> 0 !== v)) return false;
+        memI32[STATE_BASE_I32 + (localIdx << 1)] = v | 0;
       } else {
         if (typeof v !== 'number') return false;
         memF64[STATE_BASE_F64 + localIdx] = v;
@@ -339,6 +379,15 @@ export function instantiateWasmShard(
       try {
         const F = activeFrame!;
         const memory = F.memories[memIdx]!;
+        if (off >= 0 && (off | 0) === off && off + size <= memory.length) {
+          if (size === 1) return memory[off]!;
+          const view = F.memoryViews?.[memIdx];
+          if (view !== undefined) {
+            return size === 2
+              ? view.getUint16(off, little !== 0)
+              : view.getUint32(off, little !== 0);
+          }
+        }
         if (size === 1) return memory[helpers.offset(memory, off)]!;
         const view = F.memoryViews?.[memIdx];
         return size === 2
@@ -354,10 +403,21 @@ export function instantiateWasmShard(
       try {
         const F = activeFrame!;
         const memory = F.memories[memIdx]!;
-        if (size === 1) {
+        const view = F.memoryViews?.[memIdx];
+        if (off >= 0 && (off | 0) === off && off + size <= memory.length && val >>> 0 === val) {
+          if (size === 1) {
+            memory[off] = val & 0xff;
+          } else if (view !== undefined) {
+            if (size === 2) view.setUint16(off, val, little !== 0);
+            else view.setUint32(off, val, little !== 0);
+          } else if (size === 2) {
+            helpers.store16(memory, undefined, off, val, little !== 0);
+          } else {
+            helpers.store32(memory, undefined, off, val, little !== 0);
+          }
+        } else if (size === 1) {
           memory[helpers.offset(memory, off)] = helpers.byte(val);
         } else {
-          const view = F.memoryViews?.[memIdx];
           if (size === 2) helpers.store16(memory, view, off, val, little !== 0);
           else helpers.store32(memory, view, off, val, little !== 0);
         }

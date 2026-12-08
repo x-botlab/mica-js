@@ -24,8 +24,16 @@ export const FLAG_HAS_WASM_BRIDGE = 1 << 4;
 
 export const STATE_KIND_NUMBER = 1;
 export const STATE_KIND_BOOL = 2;
+export const STATE_KIND_U32 = 3;
+export const STATE_KIND_I32 = 4;
+export const STATE_KIND_BITS32 = 5;
 
-export type StateValueKind = typeof STATE_KIND_NUMBER | typeof STATE_KIND_BOOL;
+export type StateValueKind =
+  | typeof STATE_KIND_NUMBER
+  | typeof STATE_KIND_BOOL
+  | typeof STATE_KIND_U32
+  | typeof STATE_KIND_I32
+  | typeof STATE_KIND_BITS32;
 
 export interface WasmResistorEntry {
   readonly slot: number;

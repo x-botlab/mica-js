@@ -1592,3 +1592,431 @@ test('wasmShards: flushOut defers across Wasm->Wasm hops and flushes on deadline
   assert.throws(() => session.run(f3, 20), /bridge-boom/);
   assert.equal(flushCalls >= 1, true);
 });
+
+test('wasmShards: STATE_KIND_U32 promotion, u32 arithmetic/comparisons, zero-copy reads, and invalid-entry fallback', () => {
+  // pc=0:
+  //   x = (x + 1) >>> 0
+  //   cnt = (cnt - 1) >>> 0
+  //   if ((y & 0xff) === 0 || (y & 0x80000000) !== 0 || 0x80000000 < x || x >= 0x80000000) {
+  //     acc = ((acc + 1) >>> 0)
+  //   }
+  //   elapse 2
+  const ops = [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    { kind: 'read', resource: 'state', name: 'cnt', result: 1, type: { kind: 'number' } },
+    { kind: 'read', resource: 'state', name: 'y', result: 2, type: { kind: 'number' } },
+    { kind: 'read', resource: 'state', name: 'acc', result: 3, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0 },
+      result: 5,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0xff },
+      result: 6,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0x80000000 },
+      result: 7,
+      type: { kind: 'number' },
+    },
+    // x = (x + 1) >>> 0
+    { kind: 'binary', operator: 'add', left: 0, right: 4, result: 8, type: { kind: 'number' } },
+    {
+      kind: 'binary',
+      operator: 'shiftRightUnsigned',
+      left: 8,
+      right: 5,
+      result: 9,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'x', value: 9 },
+    // cnt = (cnt - 1) >>> 0
+    {
+      kind: 'binary',
+      operator: 'subtract',
+      left: 1,
+      right: 4,
+      result: 10,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'binary',
+      operator: 'shiftRightUnsigned',
+      left: 10,
+      right: 5,
+      result: 11,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'cnt', value: 11 },
+    // (y & 0xff) === 0
+    { kind: 'binary', operator: 'bitAnd', left: 2, right: 6, result: 12, type: { kind: 'number' } },
+    { kind: 'binary', operator: 'equal', left: 12, right: 5, result: 13, type: { kind: 'bool' } },
+    // (y & 0x80000000) !== 0
+    { kind: 'binary', operator: 'bitAnd', left: 2, right: 7, result: 14, type: { kind: 'number' } },
+    {
+      kind: 'binary',
+      operator: 'notEqual',
+      left: 14,
+      right: 5,
+      result: 15,
+      type: { kind: 'bool' },
+    },
+    // 0x80000000 < x
+    {
+      kind: 'binary',
+      operator: 'lessThan',
+      left: 7,
+      right: 9,
+      result: 16,
+      type: { kind: 'bool' },
+    },
+    // x >= 0x80000000
+    {
+      kind: 'binary',
+      operator: 'greaterThanOrEqual',
+      left: 9,
+      right: 7,
+      result: 17,
+      type: { kind: 'bool' },
+    },
+    // combine flags via nested if -> increment acc twice or once
+    {
+      kind: 'if',
+      condition: 13,
+      yes: {
+        operations: [
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 3,
+            right: 4,
+            result: 18,
+            type: { kind: 'number' },
+          },
+          {
+            kind: 'binary',
+            operator: 'shiftRightUnsigned',
+            left: 18,
+            right: 5,
+            result: 19,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'acc', value: 19 },
+        ],
+      },
+    },
+    {
+      kind: 'if',
+      condition: 15,
+      yes: {
+        operations: [
+          { kind: 'read', resource: 'state', name: 'acc', result: 20, type: { kind: 'number' } },
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 20,
+            right: 4,
+            result: 21,
+            type: { kind: 'number' },
+          },
+          {
+            kind: 'binary',
+            operator: 'shiftRightUnsigned',
+            left: 21,
+            right: 5,
+            result: 22,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'acc', value: 22 },
+        ],
+      },
+    },
+    {
+      kind: 'if',
+      condition: 16,
+      yes: {
+        operations: [
+          { kind: 'read', resource: 'state', name: 'acc', result: 23, type: { kind: 'number' } },
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 23,
+            right: 4,
+            result: 24,
+            type: { kind: 'number' },
+          },
+          {
+            kind: 'binary',
+            operator: 'shiftRightUnsigned',
+            left: 24,
+            right: 5,
+            result: 25,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'acc', value: 25 },
+        ],
+      },
+    },
+    {
+      kind: 'if',
+      condition: 17,
+      yes: {
+        operations: [
+          { kind: 'read', resource: 'state', name: 'acc', result: 26, type: { kind: 'number' } },
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 26,
+            right: 4,
+            result: 27,
+            type: { kind: 'number' },
+          },
+          {
+            kind: 'binary',
+            operator: 'shiftRightUnsigned',
+            left: 27,
+            right: 5,
+            result: 28,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'acc', value: 28 },
+        ],
+      },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 29,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 29 },
+  ];
+
+  const { jsSession, wasmSession } = createSessionHarness({}, [
+    { pc: 0, nextPc: 0, body: { operations: ops } },
+  ]);
+
+  // Wraparound from 0xfffffffe -> 0xffffffff -> 0 -> 1, cnt 1 -> 0 -> 0xffffffff, read-only y=0x80000100
+  const jsF = makeFrame(jsSession, [0, 0xfffffffe, 0x80000100, false, 0, 1, 0, 100, false]);
+  const wF = makeFrame(wasmSession, [0, 0xfffffffe, 0x80000100, false, 0, 1, 0, 100, false]);
+  assert.equal(wasmSession.run(wF, 10), jsSession.run(jsF, 10));
+  assert.equal(wF.states[1], 3);
+  assert.equal(wF.states[5], 0xfffffffc);
+  assertFramesEqual(jsF, wF);
+
+  // Runtime fallback when a STATE_KIND_U32 slot holds non-u32 values (-1, -0, 1.5, 0x1_0000_0000)
+  for (const badX of [-1, -0, 1.5, 0x1_0000_0000]) {
+    const jf = makeFrame(jsSession, [0, badX, 0, false, 0, 0, 0, 100, false]);
+    const wf = makeFrame(wasmSession, [0, badX, 0, false, 0, 0, 0, 100, false]);
+    assert.equal(wasmSession.run(wf, 6), jsSession.run(jf, 6));
+    assertFramesEqual(jf, wf);
+  }
+});
+
+test('wasmShards: static fallthrough, direct in-shard back-edge dispatch, and static out-of-shard exit match JS', () => {
+  const incOp = (stateName, delta, dur) => [
+    { kind: 'read', resource: 'state', name: stateName, result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: delta },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: stateName, value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: dur },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+
+  // Shard 0: pc 0 -> 1 (fallthrough) -> 2 (fallthrough) -> 0 (direct back-edge via lDispatchIdx).
+  // Use shardSize: 3 with pc=10 -> 11 -> 10 in Shard 1 triggered when x reaches threshold or separate entry.
+  const instructions = [
+    { pc: 0, nextPc: 1, body: { operations: incOp('x', 1, 2) } },
+    { pc: 1, nextPc: 2, body: { operations: incOp('y', 2, 2) } },
+    {
+      pc: 2,
+      nextPc: 0,
+      body: {
+        operations: [
+          ...incOp('acc', 3, 2).slice(0, 4),
+          { kind: 'read', resource: 'state', name: 'x', result: 4, type: { kind: 'number' } },
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 4 },
+            result: 5,
+            type: { kind: 'number' },
+          },
+          {
+            kind: 'binary',
+            operator: 'equal',
+            left: 4,
+            right: 5,
+            result: 6,
+            type: { kind: 'bool' },
+          },
+          {
+            kind: 'if',
+            condition: 6,
+            yes: {
+              operations: [
+                {
+                  kind: 'constant',
+                  constant: { kind: 'number', value: 10 },
+                  result: 7,
+                  type: { kind: 'number' },
+                },
+                {
+                  kind: 'constant',
+                  constant: { kind: 'number', value: 2 },
+                  result: 8,
+                  type: { kind: 'number' },
+                },
+                { kind: 'redirect', target: 7, delay: 8 },
+              ],
+            },
+          },
+          ...incOp('acc', 3, 2).slice(4),
+        ],
+      },
+    },
+    { pc: 3, nextPc: 10, body: { operations: incOp('x', 2, 2) } },
+    // Shard 1: pc 10 -> 11 -> 12 -> 10 (out-of-shard target from shard 0, static back-edge inside shard 1)
+    { pc: 10, nextPc: 11, body: { operations: incOp('cnt', 5, 2) } },
+    { pc: 11, nextPc: 12, body: { operations: incOp('x', 10, 2) } },
+    { pc: 12, nextPc: 10, body: { operations: incOp('y', 10, 2) } },
+  ];
+
+  const { jsSession, wasmSession } = createSessionHarness({ shardSize: 4 }, instructions);
+  assert.equal(wasmSession.shardCount, 2);
+
+  const jsF = makeFrame(jsSession);
+  const wF = makeFrame(wasmSession);
+  assert.equal(wasmSession.run(wF, 40), jsSession.run(jsF, 40));
+  assertFramesEqual(jsF, wF);
+
+  // Also test static out-of-shard exit from pc=3 -> pc=10 (no redirect, targetIdx === undefined).
+  const jsOut = makeFrame(jsSession, [3, 0, 0, false, 0, 0, 0, 100, false]);
+  const wOut = makeFrame(wasmSession, [3, 0, 0, false, 0, 0, 0, 100, false]);
+  assert.equal(wasmSession.run(wOut, 20), jsSession.run(jsOut, 20));
+  assertFramesEqual(jsOut, wOut);
+});
+
+test('wasmShards: STATE_KIND_I32 signed state and STATE_KIND_BITS32 read-only i32/u32 parity without fallback', () => {
+  // x: STATE_KIND_I32 (written via bitOr 0x80000000 -> -2147483648, compared < 0 and === -2147483648, tested & 0x80000000)
+  // y: STATE_KIND_BITS32 (read-only in shard, consumed strictly by bitAnd/bitOr; accepts both -2130706432 and 0x81000000)
+  const ops = [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    { kind: 'read', resource: 'state', name: 'y', result: 1, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0x80000000 },
+      result: 2,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: -2147483648 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 5,
+      type: { kind: 'number' },
+    },
+    // nextX = (y & 0x80000000) | x
+    { kind: 'binary', operator: 'bitAnd', left: 1, right: 2, result: 6, type: { kind: 'number' } },
+    { kind: 'binary', operator: 'bitOr', left: 6, right: 0, result: 7, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 7 },
+    // signed comparisons on x (negative i32)
+    { kind: 'binary', operator: 'lessThan', left: 7, right: 4, result: 8, type: { kind: 'bool' } },
+    { kind: 'binary', operator: 'equal', left: 7, right: 3, result: 9, type: { kind: 'bool' } },
+    {
+      kind: 'if',
+      condition: 8,
+      yes: {
+        operations: [
+          { kind: 'read', resource: 'state', name: 'acc', result: 10, type: { kind: 'number' } },
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 10,
+            right: 5,
+            result: 11,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'acc', value: 11 },
+        ],
+      },
+    },
+    {
+      kind: 'if',
+      condition: 9,
+      yes: {
+        operations: [
+          { kind: 'read', resource: 'state', name: 'acc', result: 12, type: { kind: 'number' } },
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 12,
+            right: 5,
+            result: 13,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'acc', value: 13 },
+        ],
+      },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 14,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 14 },
+  ];
+
+  // Track fallback via an unsupported pc or wrap step? Direct createSessionHarness + parity on negative & unsigned y
+  const { jsSession, wasmSession } = createSessionHarness({}, [
+    { pc: 0, nextPc: 0, body: { operations: ops } },
+  ]);
+
+  // Signed negative i32 y = -2130706432 (matches ARM APSR with N=1)
+  const jsSigned = makeFrame(jsSession, [0, 0, -2130706432, false, 0, 0, 0, 100, false]);
+  const wSigned = makeFrame(wasmSession, [0, 0, -2130706432, false, 0, 0, 0, 100, false]);
+  assert.equal(wasmSession.run(wSigned, 10), jsSession.run(jsSigned, 10));
+  assert.equal(wSigned.states[1], -2147483648);
+  assert.equal(wSigned.states[4], 10);
+  assertFramesEqual(jsSigned, wSigned);
+
+  // Unsigned u32 y = 0x81000000 on same BITS32 state
+  const jsUnsigned = makeFrame(jsSession, [0, 0, 0x81000000, false, 0, 0, 0, 100, false]);
+  const wUnsigned = makeFrame(wasmSession, [0, 0, 0x81000000, false, 0, 0, 0, 100, false]);
+  assert.equal(wasmSession.run(wUnsigned, 10), jsSession.run(jsUnsigned, 10));
+  assert.equal(wUnsigned.states[1], -2147483648);
+  assert.equal(wUnsigned.states[4], 10);
+  assertFramesEqual(jsUnsigned, wUnsigned);
+});
