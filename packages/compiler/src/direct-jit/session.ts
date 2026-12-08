@@ -1951,6 +1951,29 @@ export class DirectJitSessionImpl implements DirectJitSession {
   }
 
   private stagePendingEntry(instruction: Instruction): void {
+    if (instruction.residentSize >= SHARD_CODE_BUDGET) {
+      this.packPickedIntoShards([instruction], true, true);
+      return;
+    }
+    if (
+      this.stagedEntries.size + 1 >= STAGING_FLUSH_COUNT ||
+      this.stagedBytes + instruction.residentSize >= STAGING_FLUSH_BYTES
+    ) {
+      const picked: Instruction[] = [];
+      for (const [pc, entry] of this.stagedEntries) {
+        if (this.traces.has(pc) || this.wrappers.has(pc)) continue;
+        picked.push(entry.instruction);
+      }
+      for (const staged of picked) {
+        const entry = this.stagedEntries.get(staged.pcValue);
+        if (entry === undefined) continue;
+        this.stagedBytes -= entry.instruction.residentSize;
+        this.stagedEntries.delete(staged.pcValue);
+      }
+      picked.push(instruction);
+      this.packPickedIntoShards(picked, false, true);
+      return;
+    }
     const id = this.nextStagedId++;
     const lines = stagedEntryProgram(instruction, id, this.compileBinding);
     const resumeName = instruction.duration === undefined ? 'undefined' : `resumeEntry${id}`;
@@ -1989,14 +2012,47 @@ export class DirectJitSessionImpl implements DirectJitSession {
     else this.isolated.delete(instruction.pcValue);
     this.rejected.delete(instruction.pcValue);
     this.counters.shardBytes += source.length;
-    if (this.stagedEntries.size >= STAGING_FLUSH_COUNT || this.stagedBytes >= STAGING_FLUSH_BYTES) {
-      this.flushStagedToShards();
+  }
+
+  private packPickedIntoShards(picked: Instruction[], sealHot: boolean, sealCold = false): void {
+    if (picked.length === 0) return;
+    const totalSize = picked.reduce((sum, entry) => sum + entry.residentSize, 0);
+    const tail = this.state.shards[this.state.shards.length - 1];
+    if (
+      tail !== undefined &&
+      tail.entries.length > 0 &&
+      (tail.sealed === true ||
+        totalSize >= SHARD_CODE_BUDGET ||
+        (picked.length <= this.shardSize &&
+          totalSize <= SHARD_CODE_BUDGET &&
+          (tail.sourceSize + totalSize > SHARD_CODE_BUDGET ||
+            (sealHot && totalSize >= STAGING_HOT_SEAL_BYTES))) ||
+        (sealCold && tail.entries.length + picked.length > this.shardSize))
+    ) {
+      this.newShard();
+    }
+    this.appendPending(picked);
+    const last = this.state.shards[this.state.shards.length - 1];
+    if (last !== undefined) {
+      if (sealHot && totalSize >= STAGING_HOT_SEAL_BYTES) last.sealed = true;
+      else if (
+        sealCold &&
+        (last.sourceSize >= SHARD_CODE_BUDGET / 2 || last.entries.length >= STAGING_FLUSH_COUNT)
+      ) {
+        last.sealed = true;
+      }
+    }
+    const compiled = this.compileShards();
+    for (const shard of compiled) this.installShard(shard);
+    if (this.loopCandidates.size > 0 || this.spanCandidates.size > 0) {
+      this.refreshOptimizations();
     }
   }
 
   private packStagedPredicate(
     predicate: (pc: number, entry: StagedEntryRecord) => boolean,
     sealHot = false,
+    sealCold = false,
   ): void {
     const picked: Instruction[] = [];
     for (const [pc, entry] of this.stagedEntries) {
@@ -2011,29 +2067,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
       this.stagedBytes -= entry.instruction.residentSize;
       this.stagedEntries.delete(instruction.pcValue);
     }
-    const totalSize = picked.reduce((sum, entry) => sum + entry.residentSize, 0);
-    const tail = this.state.shards[this.state.shards.length - 1];
-    if (
-      tail !== undefined &&
-      tail.entries.length > 0 &&
-      (tail.sealed === true ||
-        (picked.length <= this.shardSize &&
-          totalSize <= SHARD_CODE_BUDGET &&
-          (tail.sourceSize + totalSize > SHARD_CODE_BUDGET ||
-            (sealHot && totalSize >= STAGING_HOT_SEAL_BYTES))))
-    ) {
-      this.newShard();
-    }
-    this.appendPending(picked);
-    if (sealHot && totalSize >= STAGING_HOT_SEAL_BYTES) {
-      const last = this.state.shards[this.state.shards.length - 1];
-      if (last !== undefined) last.sealed = true;
-    }
-    const compiled = this.compileShards();
-    for (const shard of compiled) this.installShard(shard);
-    if (this.loopCandidates.size > 0 || this.spanCandidates.size > 0) {
-      this.refreshOptimizations();
-    }
+    this.packPickedIntoShards(picked, sealHot, sealCold);
   }
 
   private promoteStagedHot(): void {
@@ -2041,7 +2075,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
   }
 
   private flushStagedToShards(): void {
-    this.packStagedPredicate(() => true);
+    this.packStagedPredicate(() => true, false, true);
   }
 
   private applyShardChanges(staged: ReadonlyMap<number, StagedChange>): void {

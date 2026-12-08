@@ -2,7 +2,7 @@ import type { ExecutionSignal } from '@mica-js/compiler';
 import type { Jit } from '../state';
 import type { JitTemplate, JitTemplateDecoder, JitTemplateHost } from '../../types';
 import { acceptSync } from '../errors';
-import { bytesView, dataObject, finite } from '../../values';
+import { borrowedBytesView, dataObject, finite } from '../../values';
 import { time } from '../execution';
 import { type JitRuntimeHost, directStats } from './stats';
 import {
@@ -97,14 +97,15 @@ function tryJitTemplate(board: JitRuntimeHost, jit: Jit, pc: number): number | u
     const bytes = region === undefined ? source : source.subarray(0, region.size);
     const previous = board.phase;
     let valid = true;
-    const code = bytesView(bytes, () => {
+    const borrowed = borrowedBytesView(bytes, () => {
       if (!valid) throw board.error('OBJECT_DISPOSED', 'Template code view expired', jit.instance);
     });
+    const code = borrowed.view;
     board.phase = 'translate';
     try {
       const block = registration.decode({
         pc,
-        code: code as import('../../types').BorrowedBytes,
+        code,
         codeBase: region?.base ?? 0,
         codeVersion: generation,
       });
@@ -130,6 +131,7 @@ function tryJitTemplate(board: JitRuntimeHost, jit: Jit, pc: number): number | u
       throw board.wrap(cause, 'JIT_FAILED', 'translate', jit.instance);
     } finally {
       valid = false;
+      borrowed.revoke();
       board.phase = previous;
     }
   }

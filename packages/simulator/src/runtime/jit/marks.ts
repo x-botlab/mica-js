@@ -19,7 +19,7 @@ import type {
   JitLoopCandidate,
 } from '../../types';
 import { acceptSync } from '../errors';
-import { bytesView, dataObject } from '../../values';
+import { borrowedBytesView, dataObject } from '../../values';
 import {
   type JitRuntimeHost,
   type RuntimeDirectFrame,
@@ -872,16 +872,17 @@ function ensureMetadata(board: JitRuntimeHost, jit: Jit, regions: readonly JitCo
       const memory = jit.instance.memory(region.memory);
       const bytes = region.size >= memory.length ? memory : memory.subarray(0, region.size);
       let valid = true;
+      const borrowed = borrowedBytesView(bytes, () => {
+        if (!valid) throw board.error('OBJECT_DISPOSED', 'Metadata view expired', jit.instance);
+      });
       try {
-        const code = bytesView(bytes, () => {
-          if (!valid) throw board.error('OBJECT_DISPOSED', 'Metadata view expired', jit.instance);
-        });
+        const code = borrowed.view;
         const view: JitCodeRegionView = Object.freeze({
           memory: region.memory,
           base: region.base,
           size: region.size,
           codeVersion: item.version,
-          code: code as import('../../types').BorrowedBytes,
+          code,
         });
         const input: JitCodeMetadataInput = Object.freeze({
           region: view,
@@ -898,6 +899,7 @@ function ensureMetadata(board: JitRuntimeHost, jit: Jit, regions: readonly JitCo
         });
       } finally {
         valid = false;
+        borrowed.revoke();
       }
     }
     // Nothing from the provider is visible until every requested region validated.

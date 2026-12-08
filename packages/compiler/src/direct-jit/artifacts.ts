@@ -13,7 +13,7 @@ import type {
   DirectJitShareCandidate,
 } from '../types.js';
 import type { RegionIR } from '@mica-js/device-model';
-import { structuralDigest } from '../structure.js';
+import { structuralDigest, structuralDigestWithFrozen } from '../structure.js';
 import { type DirectFunctionIR, helpers } from './helpers.js';
 import { Instruction, type ResolveFunction } from './instruction.js';
 
@@ -578,6 +578,28 @@ function sortedNames(values: readonly string[] | undefined): readonly string[] |
   return values === undefined ? undefined : [...values].sort();
 }
 
+const frozenFunctionDigests = new WeakMap<DirectFunctionIR, string>();
+
+function functionStructuralDigest(fn: DirectFunctionIR): string | undefined {
+  const cached = frozenFunctionDigests.get(fn);
+  if (cached !== undefined) return cached;
+  const result = structuralDigestWithFrozen(fn);
+  if (result === undefined) return undefined;
+  if (result.deepFrozen) frozenFunctionDigests.set(fn, result.digest);
+  return result.digest;
+}
+
+function bindingStructuralDigest(descriptor: ArtifactBindingDescriptor): string | undefined {
+  if (descriptor.functions === undefined) return structuralDigest(descriptor);
+  const functionDigests: [string, string][] = [];
+  for (const [name, fn] of descriptor.functions) {
+    const fnDigest = functionStructuralDigest(fn);
+    if (fnDigest === undefined) return undefined;
+    functionDigests.push([name, fnDigest]);
+  }
+  return structuralDigest({ ...descriptor, functions: functionDigests });
+}
+
 export function artifactBindingContext(
   binding: DirectJitBinding,
   fingerprint: BindingFingerprint,
@@ -608,7 +630,7 @@ export function artifactBindingContext(
     shardSlotLimit: binding.shardSlotLimit,
   };
   const digest =
-    structuralDigest(descriptor) ??
+    bindingStructuralDigest(descriptor) ??
     `identity:${structuralIdentity(binding)}:${descriptor.split ? 1 : 0}:${descriptor.shardSize ?? '-'}:${descriptor.shardSlotLimit ?? '-'}`;
   const context = { descriptor, digest };
   artifactBindings.set(binding, { context });

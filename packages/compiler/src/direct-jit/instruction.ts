@@ -56,6 +56,7 @@ import {
   isPureEliminableOp,
   isValueUsed,
   mergeAdjacentIfs,
+  optimizeStraightLineIR,
   regionReadsSample,
 } from './analysis.js';
 import type { ResidentStateView } from './helpers.js';
@@ -256,6 +257,7 @@ export class Instruction {
   private readonly intentResults = new Set<number>();
   private readonly uint32Results = new Set<number>();
   private readonly int32Results = new Set<number>();
+  private readonly numberResults = new Set<number>();
   private readonly pendingBarrierStates = new Map<number, number>();
   private deadOps: ReadonlySet<OperationIR> = new Set();
   private usedValues: UsedValueSet = new Set();
@@ -293,9 +295,10 @@ export class Instruction {
     try {
       collectLocalWriteInfo(fn.body, this.writtenLocals, this.nonBooleanWrittenLocals);
       this.constants = constantsOf(fn.body);
-      const operations = mergeAdjacentIfs(fn.body.operations, this.writtenLocals);
-      this.deadOps = findDeadStores(operations, () => false);
-      this.usedValues = findUsedValues(operations, this.deadOps);
+      const mergedOps = mergeAdjacentIfs(fn.body.operations, this.writtenLocals);
+      const { operations, forwardedReads, constBools } = optimizeStraightLineIR(mergedOps);
+      this.deadOps = findDeadStores(operations, () => false, forwardedReads);
+      this.usedValues = findUsedValues(operations, this.deadOps, constBools);
       this.dirtyStates = new Set();
       this.checkedBarrierStates = new Set();
       this.pendingBarrierStates.clear();
@@ -406,11 +409,16 @@ export class Instruction {
     this.dirtyStates = new Set([this.binding.pc.index]);
     this.checkedBarrierStates = new Set();
     this.pendingBarrierStates.clear();
-    const operations = mergeAdjacentIfs(instruction.body.operations, this.writtenLocals);
+    const mergedOps = mergeAdjacentIfs(instruction.body.operations, this.writtenLocals);
+    const { operations, forwardedReads, constBools } = optimizeStraightLineIR(mergedOps);
     const normalizedBody: RegionIR =
       operations === instruction.body.operations ? instruction.body : { operations };
-    this.deadOps = findDeadStores(operations, (name) => this.tracksEntryBlockedState(name));
-    this.usedValues = findUsedValues(operations, this.deadOps);
+    this.deadOps = findDeadStores(
+      operations,
+      (name) => this.tracksEntryBlockedState(name),
+      forwardedReads,
+    );
+    this.usedValues = findUsedValues(operations, this.deadOps, constBools);
     if (hasBranchRedirect(normalizedBody)) {
       // A redirect inside a branch terminates the instruction from a nested position, while
       // the linear operations after that branch and the tail `elapse` still belong to every
@@ -1125,7 +1133,7 @@ export class Instruction {
               }
               break;
             case 'subtract':
-              if (rightFold === 0 && leftTyped) {
+              if (rightFold === 0 && (leftTyped || this.numberResults.has(operation.left))) {
                 return this.aliasValue(operation.result, operation.left);
               }
               break;
@@ -1138,10 +1146,10 @@ export class Instruction {
               }
               break;
             case 'multiply':
-              if (rightFold === 1 && leftTyped) {
+              if (rightFold === 1 && (leftTyped || this.numberResults.has(operation.left))) {
                 return this.aliasValue(operation.result, operation.left);
               }
-              if (leftFold === 1 && rightTyped) {
+              if (leftFold === 1 && (rightTyped || this.numberResults.has(operation.right))) {
                 return this.aliasValue(operation.result, operation.right);
               }
               break;
@@ -1288,9 +1296,12 @@ export class Instruction {
 
   private foldConstant(id: number, value: Primitive): true {
     this.folded.set(id, { value, text: this.literal(value) });
-    if (typeof value === 'number' && Number.isInteger(value)) {
-      if (value >= 0 && value <= 0xffffffff) this.uint32Results.add(id);
-      if ((value | 0) === value) this.int32Results.add(id);
+    if (typeof value === 'number') {
+      this.numberResults.add(id);
+      if (Number.isInteger(value)) {
+        if (value >= 0 && value <= 0xffffffff) this.uint32Results.add(id);
+        if ((value | 0) === value) this.int32Results.add(id);
+      }
     }
     this.recordDynamicConstant(id, value);
     this.foldedOperations++;
@@ -1306,6 +1317,7 @@ export class Instruction {
     if (this.booleanResults.has(sourceId)) this.booleanResults.add(resultId);
     if (this.uint32Results.has(sourceId)) this.uint32Results.add(resultId);
     if (this.int32Results.has(sourceId)) this.int32Results.add(resultId);
+    if (this.numberResults.has(sourceId)) this.numberResults.add(resultId);
     if (this.references.has(sourceId)) this.references.add(resultId);
     if (this.intentResults.has(sourceId)) this.intentResults.add(resultId);
     this.foldedOperations++;
@@ -1806,7 +1818,12 @@ export class Instruction {
         if (!operator) throw unsupported;
         assign(`(${operator}${this.value(operation.value)})`);
         if (operation.operator === 'not') this.booleanResults.add(operation.result);
-        else if (operation.operator === 'bitNot') this.int32Results.add(operation.result);
+        else {
+          this.numberResults.add(operation.result);
+          if (operation.operator === 'bitNot') {
+            this.int32Results.add(operation.result);
+          }
+        }
         break;
       }
       case 'binary': {
@@ -1815,6 +1832,9 @@ export class Instruction {
         const left = this.value(operation.left);
         const right = this.value(operation.right);
         if (comparisons.has(operation.operator)) this.booleanResults.add(operation.result);
+        else if (operation.operator !== 'concat') {
+          this.numberResults.add(operation.result);
+        }
         // Byte sequences and intents compare by content in the generic host; `===` would
         // compare identity and silently change the result.
         if (
@@ -1994,6 +2014,7 @@ export class Instruction {
       case 'now':
         // The frame clock already holds this board time; host.now() would lag it.
         this.usesTime = true;
+        this.numberResults.add(operation.result);
         assign(this.timeRef());
         break;
       case 'random':
@@ -2041,6 +2062,7 @@ export class Instruction {
       case 'load8': {
         this.uint32Results.add(operation.result);
         this.int32Results.add(operation.result);
+        this.numberResults.add(operation.result);
         const memory = `M[${this.memory(operation)}]`;
         const foldedOffset = this.folded.get(operation.offset);
         if (
@@ -2079,6 +2101,7 @@ export class Instruction {
       case 'load16be': {
         this.uint32Results.add(operation.result);
         this.int32Results.add(operation.result);
+        this.numberResults.add(operation.result);
         const index = this.memory(operation);
         const memory = `M[${index}]`;
         const little = operation.kind.endsWith('le') ? 'true' : 'false';
@@ -2088,6 +2111,7 @@ export class Instruction {
       case 'load32le':
       case 'load32be': {
         this.uint32Results.add(operation.result);
+        this.numberResults.add(operation.result);
         const index = this.memory(operation);
         const memory = `M[${index}]`;
         const little = operation.kind.endsWith('le') ? 'true' : 'false';
@@ -2700,6 +2724,10 @@ export class Instruction {
         case 'field':
         case 'index':
         case 'bytes':
+        case 'combineIntents':
+          break;
+        case 'resistor':
+          if (op.to.kind !== 'pin') throw unsupported;
           break;
         case 'refEqual':
           if (op.left.kind === 'parameter' || op.right.kind === 'parameter') throw unsupported;

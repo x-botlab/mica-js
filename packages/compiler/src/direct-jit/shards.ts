@@ -608,13 +608,29 @@ export class ResidentState {
     )
       return;
     const score = new Map<number, number>();
+    const readSlots = new Set<number>();
+    const writeSlots = new Set<number>();
     for (const entry of entries) {
       const pc = binding.pc.index;
       score.set(pc, (score.get(pc) ?? 0) + 2);
       for (const [slot, uses] of entry.frameUses) score.set(slot, (score.get(slot) ?? 0) + uses);
+      for (const name of entry.readStates) {
+        const slot = binding.states.get(name);
+        if (slot !== undefined) readSlots.add(slot);
+      }
+      for (const name of entry.writeStates) {
+        const slot = binding.states.get(name);
+        if (slot !== undefined) writeSlots.add(slot);
+      }
       for (const accesses of entry.stateCalls.values()) {
         if (accesses.cold) continue;
         for (const slot of accesses.slots) score.set(slot, (score.get(slot) ?? 0) - 2); // flush and reload around the call
+      }
+    }
+    for (const slot of writeSlots) {
+      if (readSlots.has(slot)) {
+        const current = score.get(slot);
+        if (current !== undefined) score.set(slot, current + 1);
       }
     }
     const indices = [...score]

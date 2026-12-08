@@ -9,7 +9,7 @@ import type { ExecutionSignal } from '@mica-js/compiler';
 import type { JitLoopCandidate, JitTranslationDependency } from '../../types';
 import { MAX_TIME, time } from '../execution';
 import { acceptSync } from '../errors';
-import { bytesView, dataObject, finite } from '../../values';
+import { borrowedBytesView, dataObject, finite } from '../../values';
 import { createJitBlockBuilder, validateBoundBlockIR } from '@mica-js/device-model';
 import { isPollingInstruction } from '../../polling';
 import {
@@ -366,6 +366,7 @@ export function translateBlock(
   board.phase = 'translate';
   let valid = true;
   let marking = false;
+  let borrowed: ReturnType<typeof borrowedBytesView> | undefined;
   try {
     const codeRegion = codeRegionFor(jit, pc);
     const codeMemory = codeRegion?.memory ?? jit.options.code;
@@ -374,9 +375,10 @@ export function translateBlock(
       codeRegion === undefined || codeRegion.size >= memory.length
         ? memory
         : memory.subarray(0, codeRegion.size);
-    const code = bytesView(bytes, () => {
+    borrowed = borrowedBytesView(bytes, () => {
       if (!valid) throw board.error('OBJECT_DISPOSED', 'Translation view expired', jit.instance);
     });
+    const code = borrowed.view;
     // Marks are only collected while the synchronous translate callback is on the stack.
     // A later call through a retained reference sees `marking === false` and is ignored.
     const shareMarks: DirectShareMark[] | undefined =
@@ -398,7 +400,7 @@ export function translateBlock(
     const result = jit.options.translate(
       Object.freeze({
         pc,
-        code: code as import('../../types').BorrowedBytes,
+        code,
         codeBase: codeRegion?.base ?? 0,
         codeVersion: jit.instance.codeVersion(codeMemory),
         ...(loadFunctionGroups === undefined
@@ -487,6 +489,7 @@ export function translateBlock(
       createJitBlockBuilder({ device: jit.model }),
     );
     valid = false;
+    borrowed.revoke();
     acceptSync(result);
     marking = false;
     const block = validateBoundBlockIR(result, jit.model);
@@ -544,6 +547,7 @@ export function translateBlock(
     throw board.wrap(cause, 'JIT_FAILED', 'translate', jit.instance);
   } finally {
     valid = false;
+    borrowed?.revoke();
     marking = false;
     board.phase = prior;
   }

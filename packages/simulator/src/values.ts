@@ -83,6 +83,91 @@ const byteViews = new WeakSet<object>();
 export function isBytesView(value: unknown): value is ReadonlyBytes | BorrowedBytes {
   return typeof value === 'object' && value !== null && byteViews.has(value);
 }
+
+function parseByteIndex(key: string): number {
+  const len = key.length;
+  if (len === 0) return -1;
+  const c0 = key.charCodeAt(0);
+  if (c0 === 48) return len === 1 ? 0 : -1;
+  if (c0 < 49 || c0 > 57) return -1;
+  let index = c0 - 48;
+  for (let i = 1; i < len; i++) {
+    const c = key.charCodeAt(i);
+    if (c < 48 || c > 57) return -1;
+    index = index * 10 + (c - 48);
+  }
+  return index;
+}
+
+export interface RevocableBytesView {
+  readonly view: BorrowedBytes;
+  revoke(): void;
+}
+
+/**
+ * Borrowed read-only byte view optimized for synchronous decode loops. Indexed reads resolve
+ * directly down the prototype chain until `revoke()` swaps the backing prototype to an expired
+ * trap, avoiding per-byte Proxy traps while preserving strict read-only and expiry semantics.
+ */
+export function borrowedBytesView(bytes: Uint8Array, check: () => void): RevocableBytesView {
+  let revoked = false;
+  const proto = Object.create(bytes) as Record<PropertyKey, unknown>;
+  Object.defineProperties(proto, {
+    length: { value: bytes.length, configurable: true },
+    byteLength: { value: bytes.length, configurable: true },
+    slice: {
+      value(start?: number, end?: number) {
+        check();
+        return bytes.slice(start, end);
+      },
+      configurable: true,
+    },
+    [Symbol.iterator]: {
+      value: function* () {
+        for (let i = 0; i < bytes.length; i++) {
+          check();
+          yield bytes[i]!;
+        }
+        check();
+      },
+      configurable: true,
+    },
+  });
+  const view = Object.create(proto) as BorrowedBytes;
+  Object.preventExtensions(view);
+  byteViews.add(view);
+  return {
+    view,
+    revoke() {
+      if (revoked) return;
+      revoked = true;
+      delete proto.length;
+      delete proto.byteLength;
+      delete proto.slice;
+      delete proto[Symbol.iterator];
+      const expiredProxy = new Proxy(Object.create(null) as object, {
+        get() {
+          check();
+          return undefined;
+        },
+        set() {
+          check();
+          throw new TypeError('Bytes are read-only');
+        },
+        defineProperty() {
+          check();
+          throw new TypeError('Bytes are read-only');
+        },
+        has() {
+          check();
+          return false;
+        },
+      });
+      Object.setPrototypeOf(proto, expiredProxy);
+    },
+  };
+}
+
 export function bytesView(
   bytes: Uint8Array,
   check: () => void = () => {},
@@ -111,7 +196,10 @@ export function bytesView(
   const view = new Proxy(target, {
     get(object, key, receiver) {
       check();
-      if (typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key)) return bytes[Number(key)];
+      if (typeof key === 'string') {
+        const idx = parseByteIndex(key);
+        if (idx >= 0) return bytes[idx];
+      }
       return Reflect.get(object, key, receiver);
     },
     set() {
