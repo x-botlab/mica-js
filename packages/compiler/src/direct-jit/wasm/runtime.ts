@@ -618,7 +618,7 @@ export function instantiateWasmShard(
     },
     writeCode(memIdx: number, kindIdx: number, off: number, val: number): number {
       const F = activeFrame!;
-      wasmBridge?.flushOut(F);
+      wasmBridge?.flushOut(F, true);
       F.time = memF64[HEADER_TIME_F64]!;
       applyHeaderFlagsToFrame(F, memI32[HEADER_FLAGS_I32]!);
       F.writeCode!(memIdx, CODE_STORE_KINDS[kindIdx]!, off, val);
@@ -633,7 +633,7 @@ export function instantiateWasmShard(
     writePinFast(pinIdx: number, handle: number, singleWrite: number, time: number): number {
       try {
         const F = activeFrame!;
-        wasmBridge?.flushOut(F);
+        wasmBridge?.flushOut(F, handle < 0);
         const val =
           handle > 0
             ? (F.resistors![handle - 1] ?? initResistor(F, handle - 1))
@@ -670,7 +670,7 @@ export function instantiateWasmShard(
       time: number,
     ): number {
       const F = activeFrame!;
-      wasmBridge?.flushOut(F);
+      wasmBridge?.flushOut(F, true);
       const val = resolveIntent(F, handle);
       if (defer !== 0) {
         F.time = time;
@@ -694,7 +694,7 @@ export function instantiateWasmShard(
     },
     writeHostPin(pinNameIdx: number, handle: number, time: number): number {
       const F = activeFrame!;
-      wasmBridge?.flushOut(F);
+      wasmBridge?.flushOut(F, true);
       F.time = time;
       const val = resolveIntent(F, handle);
       F.host!.intent(plan.hostPinNames[pinNameIdx]!, val);
@@ -704,7 +704,7 @@ export function instantiateWasmShard(
     },
     hostAssert(msgIdx: number, time: number): void {
       const F = activeFrame!;
-      wasmBridge?.flushOut(F);
+      wasmBridge?.flushOut(F, true);
       F.time = time;
       applyHeaderFlagsToFrame(F, memI32[HEADER_FLAGS_I32]!);
       F.host!.assert(false, msgIdx >= 0 ? plan.messages[msgIdx] : undefined);
@@ -717,7 +717,7 @@ export function instantiateWasmShard(
     settleFusedFast(time: number, stopAfter: number): number {
       try {
         const F = activeFrame!;
-        wasmBridge?.flushOut(F);
+        wasmBridge?.flushOut(F, true);
         F.time = time;
         F.fusedPending = true;
         F.publishPending = false;
@@ -738,7 +738,7 @@ export function instantiateWasmShard(
     },
     settleFusedFull(time: number): number {
       const F = activeFrame!;
-      wasmBridge?.flushOut(F);
+      wasmBridge?.flushOut(F, true);
       commitDirtyStates(F);
       applyHeaderFlagsToFrame(F, memI32[HEADER_FLAGS_I32]!);
       F.time = time;
@@ -830,7 +830,7 @@ export function instantiateWasmShard(
       const meta = plan.helpers[helperIdx]!;
       applyHeaderFlagsToFrame(F, memI32[HEADER_FLAGS_I32]!);
       if (meta.callsHost) {
-        wasmBridge?.flushOut(F);
+        wasmBridge?.flushOut(F, true);
         commitDirtyStates(F);
         F.time = memF64[HEADER_TIME_F64]!;
       } else {
@@ -912,7 +912,7 @@ export function instantiateWasmShard(
   const step: ResidentStep = (rawFrame, deadline, pc, C) => {
     const F = rawFrame as RuntimeDirectFrameExt;
     if (!wasmPcSet.has(pc) || inUse || !loadReadStates(F) || !loadConstMem(F)) {
-      wasmBridge?.flushOut(F);
+      wasmBridge?.flushOut(F, true);
       return getFallbackStep()(F, deadline, pc, C);
     }
     inUse = true;
@@ -932,7 +932,7 @@ export function instantiateWasmShard(
     memI32[HEADER_FLAGS_I32] = packFlags(F) | (initialBridgeOn ? FLAG_HAS_WASM_BRIDGE : 0);
     memI32[HEADER_STATUS_I32] = STATUS_PC;
 
-    let status: number;
+    let status = STATUS_FALLBACK;
     let threw = false;
     let deferBridgeFlush = false;
     try {
@@ -972,7 +972,15 @@ export function instantiateWasmShard(
           applyHeaderFlagsToFrame(F, flags);
         }
       }
-      if (!deferBridgeFlush) wasmBridge?.flushOut(F);
+      if (!deferBridgeFlush) {
+        wasmBridge?.flushOut(
+          F,
+          threw ||
+            status === STATUS_PC ||
+            status === STATUS_FALLBACK ||
+            status === STATUS_RELOAD_FALLBACK,
+        );
+      }
       hasPendingError = false;
       pendingError = undefined;
       dynIntents.length = 0;
@@ -992,7 +1000,7 @@ export function instantiateWasmShard(
       case STATUS_INVALIDATED:
         return 'invalidated' satisfies DirectJitReason;
       case STATUS_RELOAD_FALLBACK:
-        wasmBridge?.flushOut(F);
+        wasmBridge?.flushOut(F, true);
         return getFallbackStep()(F, deadline, F.states[plan.pcIndex] as number, C);
       default:
         throw new TypeError(`Unknown Wasm shard status: ${status}`);

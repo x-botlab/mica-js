@@ -612,6 +612,10 @@ interface CachedEntryAnalysis {
   readonly pendingMessages: readonly string[];
   readonly constLoads: readonly WasmConstMemLoad[];
   readonly promo: EntryPromoFacts;
+  readonly ssaUseIds: Int32Array;
+  readonly ssaUseVals: Int32Array;
+  readonly ssaMaxId: number;
+  readonly ssaNonInt32Uses: ReadonlySet<number>;
 }
 
 interface EntryAnalysisSlot {
@@ -620,6 +624,7 @@ interface EntryAnalysisSlot {
 }
 
 const entryAnalysisCache = new WeakMap<DirectJitBinding, WeakMap<Instruction, EntryAnalysisSlot>>();
+const EMPTY_NUM_SET: ReadonlySet<number> = new Set();
 
 interface EntryMeta {
   readonly entry: Instruction;
@@ -639,6 +644,10 @@ interface EntryMeta {
   readonly barrierMemories: readonly [number, number][];
   readonly constLoads: readonly WasmConstMemLoad[];
   readonly promo: EntryPromoFacts;
+  readonly ssaUseIds: Int32Array;
+  readonly ssaUseVals: Int32Array;
+  readonly ssaMaxId: number;
+  readonly ssaNonInt32Uses: ReadonlySet<number>;
 }
 
 function analyzeEntryForBinding(
@@ -710,8 +719,20 @@ function analyzeEntryForBinding(
   const compareChecks: PromoCompareCheck[] = [];
   const ssaReadSlot = new Map<number, number>();
   const ssaPromo = new Map<number, PromoExpr>();
+  const ssaUseMap = new Map<number, number>();
+  const ssaNonInt32Set = new Set<number>();
+  let ssaMaxId = 0;
   let lastYieldPromo: PromoExpr = PROMO_NONE;
 
+  const bumpSsaInt32 = (id: number): void => {
+    ssaUseMap.set(id, (ssaUseMap.get(id) ?? 0) + 1);
+    if (id > ssaMaxId) ssaMaxId = id;
+  };
+  const bumpSsa = (id: number): void => {
+    ssaUseMap.set(id, (ssaUseMap.get(id) ?? 0) + 1);
+    ssaNonInt32Set.add(id);
+    if (id > ssaMaxId) ssaMaxId = id;
+  };
   const markPureBitwise = (id: number): void => {
     const slot = ssaReadSlot.get(id);
     if (slot !== undefined) {
@@ -726,6 +747,14 @@ function analyzeEntryForBinding(
   const markNonPureBitwise = (id: number): void => {
     const slot = ssaReadSlot.get(id);
     if (slot !== undefined) readByNonPureBitwiseSet.add(slot);
+  };
+  const useBitwise = (id: number): void => {
+    markPureBitwise(id);
+    bumpSsaInt32(id);
+  };
+  const useGeneral = (id: number): void => {
+    markNonPureBitwise(id);
+    bumpSsa(id);
   };
 
   let readsTime = false;
@@ -745,6 +774,7 @@ function analyzeEntryForBinding(
       let cU32 = false;
       let cI32 = false;
       if ('result' in op) {
+        if (op.result > ssaMaxId) ssaMaxId = op.result;
         const k = op.type.kind;
         if (REFERENCE_RESULTS.has(k)) refSet.add(op.result);
         else if (k === 'bool') valueKinds.set(op.result, STATE_KIND_BOOL);
@@ -775,10 +805,10 @@ function analyzeEntryForBinding(
           if (op.type.kind !== 'number' && op.type.kind !== 'bool') return false;
           if (op.operator === 'bitNot') {
             ssaPromo.set(op.result, combineConstPromo(PROMO_CONCRETE_I32_ONLY, cU32, cI32));
-            markPureBitwise(op.value);
+            useBitwise(op.value);
           } else {
             if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
-            markNonPureBitwise(op.value);
+            useGeneral(op.value);
           }
           break;
         case 'binary':
@@ -798,8 +828,8 @@ function analyzeEntryForBinding(
               op.result,
               combineConstPromo(alsoI32 ? PROMO_BOTH : PROMO_CONCRETE_U32_ONLY, cU32, cI32),
             );
-            markPureBitwise(op.left);
-            markPureBitwise(op.right);
+            useBitwise(op.left);
+            useBitwise(op.right);
           } else if (op.operator === 'bitAnd') {
             const nonNeg =
               isNonNegI32Mask(foldCtx.constants.get(op.left)) ||
@@ -808,8 +838,8 @@ function analyzeEntryForBinding(
               op.result,
               combineConstPromo(nonNeg ? PROMO_BOTH : PROMO_CONCRETE_I32_ONLY, cU32, cI32),
             );
-            markPureBitwise(op.left);
-            markPureBitwise(op.right);
+            useBitwise(op.left);
+            useBitwise(op.right);
           } else if (
             op.operator === 'bitOr' ||
             op.operator === 'bitXor' ||
@@ -817,8 +847,8 @@ function analyzeEntryForBinding(
             op.operator === 'shiftRight'
           ) {
             ssaPromo.set(op.result, combineConstPromo(PROMO_CONCRETE_I32_ONLY, cU32, cI32));
-            markPureBitwise(op.left);
-            markPureBitwise(op.right);
+            useBitwise(op.left);
+            useBitwise(op.right);
           } else if (
             op.operator === 'equal' ||
             op.operator === 'notEqual' ||
@@ -827,6 +857,8 @@ function analyzeEntryForBinding(
             op.operator === 'greaterThan' ||
             op.operator === 'greaterThanOrEqual'
           ) {
+            bumpSsa(op.left);
+            bumpSsa(op.right);
             const checkSide = (slotId: number, otherId: number): void => {
               const slot = ssaReadSlot.get(slotId);
               if (slot === undefined) return;
@@ -850,13 +882,13 @@ function analyzeEntryForBinding(
             if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
           } else {
             if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
-            markNonPureBitwise(op.left);
-            markNonPureBitwise(op.right);
+            useGeneral(op.left);
+            useGeneral(op.right);
           }
           break;
         case 'numeric':
           if (!isSupportedNumeric(op.builtin)) return false;
-          for (const a of op.args) markNonPureBitwise(a);
+          for (const a of op.args) useGeneral(a);
           if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
           break;
         case 'refEqual':
@@ -915,13 +947,14 @@ function analyzeEntryForBinding(
           writtenStateSlots.add(idx);
           const vKind = valueKinds.get(op.value) ?? STATE_KIND_NUMBER;
           if (!addState(idx, vKind, false, true)) return false;
+          bumpSsa(op.value);
           promoWrites.push({ slot: idx, expr: ssaPromo.get(op.value) ?? PROMO_NONE });
           break;
         }
         case 'local': {
           if (op.type.kind !== 'number' && op.type.kind !== 'bool') return false;
           localKinds.set(op.local, op.type.kind === 'bool' ? STATE_KIND_BOOL : STATE_KIND_NUMBER);
-          markNonPureBitwise(op.initial);
+          useGeneral(op.initial);
           break;
         }
         case 'localRead':
@@ -930,7 +963,7 @@ function analyzeEntryForBinding(
           break;
         case 'localWrite':
           if (!localKinds.has(op.local)) return false;
-          markNonPureBitwise(op.value);
+          useGeneral(op.value);
           break;
         case 'load8':
         case 'load16le':
@@ -969,7 +1002,7 @@ function analyzeEntryForBinding(
             op.result,
             size <= 2 ? PROMO_BOTH : combineConstPromo(PROMO_CONCRETE_U32_ONLY, cU32, cI32),
           );
-          markNonPureBitwise(op.offset);
+          useGeneral(op.offset);
           break;
         }
         case 'store8':
@@ -991,8 +1024,8 @@ function analyzeEntryForBinding(
             readsTime = true;
             hasStateReloadOp = true;
           }
-          markNonPureBitwise(op.offset);
-          markNonPureBitwise(op.value);
+          useGeneral(op.offset);
+          useGeneral(op.value);
           break;
         }
         case 'resistor': {
@@ -1014,11 +1047,11 @@ function analyzeEntryForBinding(
             }
             readsTime = true;
           }
-          markNonPureBitwise(op.resistance);
+          useGeneral(op.resistance);
           break;
         }
         case 'combineIntents':
-          for (const v of op.values) markNonPureBitwise(v);
+          for (const v of op.values) useGeneral(v);
           break;
         case 'writeIntent': {
           if (op.pin.kind !== 'pin') return false;
@@ -1036,11 +1069,11 @@ function analyzeEntryForBinding(
             hasStateReloadOp = true;
           }
           readsTime = true;
-          markNonPureBitwise(op.value);
+          useGeneral(op.value);
           break;
         }
         case 'assert': {
-          markNonPureBitwise(op.condition);
+          useGeneral(op.condition);
           const c = foldedBool(foldCtx, op.condition);
           if (c === true) break;
           readsTime = true;
@@ -1065,7 +1098,7 @@ function analyzeEntryForBinding(
           break;
         }
         case 'if': {
-          markNonPureBitwise(op.condition);
+          useGeneral(op.condition);
           const cond = foldedBool(foldCtx, op.condition);
           if (cond !== undefined) {
             const live = cond ? op.yes : op.no;
@@ -1080,7 +1113,7 @@ function analyzeEntryForBinding(
           if (op.type.kind !== 'number' && op.type.kind !== 'bool' && op.type.kind !== 'intent') {
             return false;
           }
-          markNonPureBitwise(op.condition);
+          useGeneral(op.condition);
           const cond = foldedBool(foldCtx, op.condition);
           const savedYield = lastYieldPromo;
           if (cond !== undefined) {
@@ -1121,14 +1154,14 @@ function analyzeEntryForBinding(
         }
         case 'and':
         case 'or': {
-          markNonPureBitwise(op.left);
+          useGeneral(op.left);
           const last = op.right.body.operations[op.right.body.operations.length - 1];
           if (last?.kind !== 'yield') return false;
           if (!checkRegion(op.right.body, true)) return false;
           break;
         }
         case 'match': {
-          markNonPureBitwise(op.value);
+          useGeneral(op.value);
           if (!op.arms.length && !op.otherwise) return false;
           for (const arm of op.arms) {
             if ('result' in arm.body) return false;
@@ -1145,7 +1178,7 @@ function analyzeEntryForBinding(
         case 'call':
         case 'callValue': {
           for (const arg of op.args) {
-            if (arg.kind === 'value') markNonPureBitwise(arg.value);
+            if (arg.kind === 'value') useGeneral(arg.value);
           }
           const compiled = source.resolvedFunctions.get(op.name);
           if (!compiled || compiled.fn === undefined) return false;
@@ -1240,14 +1273,14 @@ function analyzeEntryForBinding(
         case 'elapse':
           hasDuration = true;
           if (!foldCtx.constants.has(op.duration)) dynamicDuration = true;
-          markNonPureBitwise(op.duration);
+          useGeneral(op.duration);
           break;
         case 'redirect':
           hasDuration = true;
           writesDynamicPc = true;
           if (!foldCtx.constants.has(op.delay)) dynamicDuration = true;
-          markNonPureBitwise(op.target);
-          markNonPureBitwise(op.delay);
+          useGeneral(op.target);
+          useGeneral(op.delay);
           break;
         case 'stop':
           stopSeen = true;
@@ -1255,6 +1288,7 @@ function analyzeEntryForBinding(
         case 'yield':
           if (!allowYield && region !== bodyRegion) return false;
           hasDuration = true;
+          bumpSsa(op.value);
           lastYieldPromo = ssaPromo.get(op.value) ?? PROMO_NONE;
           break;
         default:
@@ -1298,6 +1332,15 @@ function analyzeEntryForBinding(
     return [...words].sort(([a], [b]) => a - b);
   };
 
+  const ssaUseIds = new Int32Array(ssaUseMap.size);
+  const ssaUseVals = new Int32Array(ssaUseMap.size);
+  let ssaWriteIdx = 0;
+  for (const [id, count] of ssaUseMap) {
+    ssaUseIds[ssaWriteIdx] = id;
+    ssaUseVals[ssaWriteIdx] = count;
+    ssaWriteIdx++;
+  }
+
   return {
     source,
     fold: foldCtx,
@@ -1338,6 +1381,10 @@ function analyzeEntryForBinding(
       readByNonPureBitwise: [...readByNonPureBitwiseSet],
       compareChecks,
     },
+    ssaUseIds,
+    ssaUseVals,
+    ssaMaxId,
+    ssaNonInt32Uses: ssaNonInt32Set,
   };
 }
 
@@ -1429,6 +1476,10 @@ function mergeCachedEntryIntoCollector(
     barrierMemories: cached.barrierMemories,
     constLoads: cached.constLoads,
     promo: cached.promo,
+    ssaUseIds: cached.ssaUseIds,
+    ssaUseVals: cached.ssaUseVals,
+    ssaMaxId: cached.ssaMaxId,
+    ssaNonInt32Uses: cached.ssaNonInt32Uses,
   };
 }
 
@@ -1497,8 +1548,9 @@ class WasmStepEmitter {
   private readonly freeI32: number[] = [];
   private readonly localLive: boolean[] = [];
   private localScopes: { f64: number[]; i32: number[] }[] = [];
-  private ssaUseCounts = new Map<number, number>();
-  private readonly ssaNonInt32Uses = new Set<number>();
+  private ssaUseCountsArr = new Int32Array(256);
+  private activeSsaMax = -1;
+  private ssaNonInt32Uses: ReadonlySet<number> = EMPTY_NUM_SET;
   private trackingSsaUses = false;
   private readonly pcToOrderedIndex = new Map<number, number>();
 
@@ -1506,8 +1558,11 @@ class WasmStepEmitter {
   private readonly dirtyStates = new Set<number>();
   private readonly checkedBarrierStates = new Set<number>();
   private readonly pendingBarrierStates = new Map<number, number>();
-  private values = new Map<number, ValueBinding>();
-  private locals = new Map<number, { localIndex: number; kind: StateValueKind }>();
+  private valuesArr: (ValueBinding | undefined)[] = [];
+  private readonly valuesOverflow = new Map<number, ValueBinding>();
+  private valuesMap: Map<number, ValueBinding> | undefined = undefined;
+  private activeValuesMax = -1;
+  private readonly locals = new Map<number, { localIndex: number; kind: StateValueKind }>();
   private controlStack: ('block' | 'if' | 'loop')[] = [];
   private exitDepthTarget = -1;
 
@@ -1619,137 +1674,63 @@ class WasmStepEmitter {
     for (let i = 0; i < scope.i32.length; i++) this.releaseLocal(scope.i32[i]!, VAL_I32);
   }
 
+  private getValue(id: number): ValueBinding | undefined {
+    if (this.valuesMap !== undefined) return this.valuesMap.get(id);
+    if (id >= 0 && id < 16384) return this.valuesArr[id];
+    return this.valuesOverflow.get(id);
+  }
+
+  private setValue(id: number, binding: ValueBinding): void {
+    if (this.valuesMap !== undefined) {
+      this.valuesMap.set(id, binding);
+      return;
+    }
+    if (id >= 0 && id < 16384) {
+      this.valuesArr[id] = binding;
+      if (id > this.activeValuesMax) this.activeValuesMax = id;
+      return;
+    }
+    this.valuesOverflow.set(id, binding);
+  }
+
+  private clearValues(): void {
+    for (let i = 0; i <= this.activeValuesMax; i++) {
+      this.valuesArr[i] = undefined;
+    }
+    this.activeValuesMax = -1;
+    if (this.valuesOverflow.size > 0) this.valuesOverflow.clear();
+    this.valuesMap = undefined;
+  }
+
   private resetEntryLocals(): void {
     while (this.localScopes.length > 0) this.popLocalScope();
-    this.values = new Map();
-    this.locals = new Map();
-    this.ssaUseCounts.clear();
-    this.ssaNonInt32Uses.clear();
+    this.clearValues();
+    this.locals.clear();
+    if (this.activeSsaMax >= 0) {
+      this.ssaUseCountsArr.fill(0, 0, Math.min(this.ssaUseCountsArr.length, this.activeSsaMax + 1));
+      this.activeSsaMax = -1;
+    }
+    this.ssaNonInt32Uses = EMPTY_NUM_SET;
     this.trackingSsaUses = false;
   }
 
   private countEntrySsaUses(meta: EntryMeta): void {
-    this.ssaUseCounts.clear();
-    this.ssaNonInt32Uses.clear();
-    const bumpInt32 = (id: number): void => {
-      this.ssaUseCounts.set(id, (this.ssaUseCounts.get(id) ?? 0) + 1);
-    };
-    const bump = (id: number): void => {
-      this.ssaUseCounts.set(id, (this.ssaUseCounts.get(id) ?? 0) + 1);
-      this.ssaNonInt32Uses.add(id);
-    };
-    const visitRegion = (region: RegionIR): void => {
-      for (const op of region.operations) {
-        if (meta.source.deadOps.has(op)) continue;
-        if (
-          'result' in op &&
-          !isValueUsed(meta.source.usedValues, op.result) &&
-          isPureEliminableOp(op)
-        ) {
-          continue;
-        }
-        switch (op.kind) {
-          case 'write':
-            bump(op.value);
-            break;
-          case 'unary':
-            if (op.operator === 'bitNot') bumpInt32(op.value);
-            else bump(op.value);
-            break;
-          case 'binary':
-            if (
-              op.operator === 'bitAnd' ||
-              op.operator === 'bitOr' ||
-              op.operator === 'bitXor' ||
-              op.operator === 'shiftLeft' ||
-              op.operator === 'shiftRight' ||
-              op.operator === 'shiftRightUnsigned'
-            ) {
-              bumpInt32(op.left);
-              bumpInt32(op.right);
-            } else {
-              bump(op.left);
-              bump(op.right);
-            }
-            break;
-          case 'numeric':
-            for (const a of op.args) bump(a);
-            break;
-          case 'local':
-            bump(op.initial);
-            break;
-          case 'localWrite':
-            bump(op.value);
-            break;
-          case 'load8':
-          case 'load16le':
-          case 'load16be':
-          case 'load32le':
-          case 'load32be':
-            bump(op.offset);
-            break;
-          case 'store8':
-          case 'store16le':
-          case 'store16be':
-          case 'store32le':
-          case 'store32be':
-            bump(op.offset);
-            bump(op.value);
-            break;
-          case 'resistor':
-            bump(op.resistance);
-            break;
-          case 'combineIntents':
-            for (const v of op.values) bump(v);
-            break;
-          case 'writeIntent':
-            bump(op.value);
-            break;
-          case 'assert':
-            bump(op.condition);
-            break;
-          case 'if':
-            bump(op.condition);
-            visitRegion(op.yes);
-            if (op.no) visitRegion(op.no);
-            break;
-          case 'select':
-            bump(op.condition);
-            visitRegion(op.yes.body);
-            visitRegion(op.no.body);
-            break;
-          case 'and':
-          case 'or':
-            bump(op.left);
-            visitRegion(op.right.body);
-            break;
-          case 'match':
-            bump(op.value);
-            for (const arm of op.arms) visitRegion(arm.body);
-            if (op.otherwise) visitRegion(op.otherwise);
-            break;
-          case 'call':
-          case 'callValue':
-            for (const arg of op.args) {
-              if (arg.kind === 'value') bump(arg.value);
-            }
-            break;
-          case 'redirect':
-            bump(op.target);
-            bump(op.delay);
-            break;
-          case 'elapse':
-            bump(op.duration);
-            break;
-          case 'yield':
-            bump(op.value);
-            break;
-          default:
-            break;
-        }
-      }
-    };
-    visitRegion({ operations: meta.source.operations });
+    const needed = meta.ssaMaxId + 1;
+    if (needed > this.ssaUseCountsArr.length) {
+      let cap = this.ssaUseCountsArr.length;
+      while (cap < needed) cap <<= 1;
+      this.ssaUseCountsArr = new Int32Array(cap);
+    } else if (this.activeSsaMax >= 0) {
+      this.ssaUseCountsArr.fill(0, 0, Math.min(this.ssaUseCountsArr.length, this.activeSsaMax + 1));
+    }
+    const ids = meta.ssaUseIds;
+    const vals = meta.ssaUseVals;
+    const arr = this.ssaUseCountsArr;
+    for (let i = 0; i < ids.length; i++) {
+      arr[ids[i]!] = vals[i]!;
+    }
+    this.activeSsaMax = meta.ssaMaxId;
+    this.ssaNonInt32Uses = meta.ssaNonInt32Uses;
   }
 
   private branchDepthToExit(): number {
@@ -1932,7 +1913,7 @@ class WasmStepEmitter {
   }
 
   private emitValueOnStack(id: number, foldCtx: FoldContext): ValueBinding {
-    const bound = this.values.get(id);
+    const bound = this.getValue(id);
     if (bound !== undefined) {
       if (bound.constNum !== undefined) {
         this.code.f64Const(bound.constNum);
@@ -1945,9 +1926,14 @@ class WasmStepEmitter {
       } else {
         this.code.u8(OP_LOCAL_GET);
         this.code.u32(bound.localIndex);
-        if (this.trackingSsaUses && bound.localIndex >= 0 && bound.rep !== 'intent') {
-          const rem = (this.ssaUseCounts.get(id) ?? 0) - 1;
-          this.ssaUseCounts.set(id, rem);
+        if (
+          this.trackingSsaUses &&
+          bound.localIndex >= 0 &&
+          bound.rep !== 'intent' &&
+          id >= 0 &&
+          id < this.ssaUseCountsArr.length
+        ) {
+          const rem = --this.ssaUseCountsArr[id]!;
           if (rem === 0) {
             this.releaseLocal(bound.localIndex, bound.rep === 'f64' ? VAL_F64 : VAL_I32);
           }
@@ -2027,11 +2013,11 @@ class WasmStepEmitter {
     const localIndex = this.allocLocal(valType);
     this.code.u8(OP_LOCAL_SET);
     this.code.u32(localIndex);
-    this.values.set(id, { rep, localIndex });
+    this.setValue(id, { rep, localIndex });
   }
 
   private emitAsF64(id: number, foldCtx: FoldContext): void {
-    const b = this.values.get(id);
+    const b = this.getValue(id);
     if (b === undefined) {
       const folded = foldCtx.constants.get(id);
       if (typeof folded === 'number') {
@@ -2049,7 +2035,7 @@ class WasmStepEmitter {
   }
 
   private emitAsInt32(id: number, foldCtx: FoldContext): void {
-    const b = this.values.get(id);
+    const b = this.getValue(id);
     const num = b?.constNum ?? foldCtx.constants.get(id);
     if (typeof num === 'number') {
       this.code.i32Const(num | 0);
@@ -3024,16 +3010,16 @@ class WasmStepEmitter {
     if ('result' in op) {
       const folded = foldCtx.constants.get(op.result);
       if (typeof folded === 'number') {
-        this.values.set(op.result, { rep: 'f64', localIndex: -1, constNum: folded });
+        this.setValue(op.result, { rep: 'f64', localIndex: -1, constNum: folded });
         return;
       }
       if (typeof folded === 'boolean') {
-        this.values.set(op.result, { rep: 'bool', localIndex: -1, constBool: folded });
+        this.setValue(op.result, { rep: 'bool', localIndex: -1, constBool: folded });
         return;
       }
       const cb = foldCtx.constBools.get(op.result);
       if (cb !== undefined) {
-        this.values.set(op.result, { rep: 'bool', localIndex: -1, constBool: cb });
+        this.setValue(op.result, { rep: 'bool', localIndex: -1, constBool: cb });
         return;
       }
       if (
@@ -3058,7 +3044,7 @@ class WasmStepEmitter {
         // Number & bool already folded above
         return;
       case 'refEqual':
-        this.values.set(op.result, {
+        this.setValue(op.result, {
           rep: 'bool',
           localIndex: -1,
           constBool:
@@ -3085,7 +3071,7 @@ class WasmStepEmitter {
                 ? 'i32_s'
                 : 'f64';
         if (!meta.writtenStateSlots.has(slot) && !meta.hasStateReloadOp) {
-          this.values.set(op.result, { rep, localIndex: this.lState[localIdx]! });
+          this.setValue(op.result, { rep, localIndex: this.lState[localIdx]! });
           return;
         }
         this.code.u8(OP_LOCAL_GET);
@@ -3275,7 +3261,7 @@ class WasmStepEmitter {
       case 'resistor': {
         const site = source.resistorSites.get(op);
         if (site !== undefined) {
-          this.values.set(op.result, {
+          this.setValue(op.result, {
             rep: 'intent',
             localIndex: -1,
             constResistorSlot: site.slot,
@@ -3295,13 +3281,13 @@ class WasmStepEmitter {
       }
       case 'combineIntents': {
         if (op.values.length === 0) {
-          this.values.set(op.result, { rep: 'intent', localIndex: -1, emptyIntent: true });
+          this.setValue(op.result, { rep: 'intent', localIndex: -1, emptyIntent: true });
           return;
         }
         if (op.values.length === 1) {
-          const single = this.values.get(op.values[0]!);
+          const single = this.getValue(op.values[0]!);
           if (single !== undefined) {
-            this.values.set(op.result, single);
+            this.setValue(op.result, single);
             return;
           }
         }
@@ -3325,7 +3311,7 @@ class WasmStepEmitter {
           const cacheLocal = this.lPinCache[localPin]!;
           const isDead = this.collector.binding.deadPins?.has(op.pin.name) === true;
           const singleWrite = source.singleWritePins.has(op.pin.name) ? 1 : 0;
-          const valInfo = this.values.get(op.value);
+          const valInfo = this.getValue(op.value);
           const staticHandle = valInfo?.emptyIntent
             ? 0
             : valInfo?.constResistorSlot !== undefined
@@ -3810,7 +3796,7 @@ class WasmStepEmitter {
   }
 
   private constNumOf(id: number, foldCtx: FoldContext): number | undefined {
-    const b = this.values.get(id);
+    const b = this.getValue(id);
     if (b?.constNum !== undefined) return b.constNum;
     const folded = foldCtx.constants.get(id);
     return typeof folded === 'number' ? folded : undefined;
@@ -4081,7 +4067,7 @@ class WasmStepEmitter {
   }
 
   private repOf(id: number, foldCtx: FoldContext): ValRep {
-    const b = this.values.get(id);
+    const b = this.getValue(id);
     if (b !== undefined) return b.rep;
     if (typeof foldCtx.constants.get(id) === 'boolean' || foldCtx.constBools.has(id)) return 'bool';
     return 'f64';
@@ -4231,7 +4217,7 @@ class WasmStepEmitter {
     this.pushLocalScope();
     if (guarded !== undefined) {
       // Evaluate preamble using local values map in Wasm
-      const savedValues = this.values;
+      const savedValuesMap = this.valuesMap;
       const savedTracking = this.trackingSsaUses;
       const gValues = new Map<number, ValueBinding>();
       const gFold: FoldContext = {
@@ -4242,7 +4228,7 @@ class WasmStepEmitter {
         constantSamples: new Map(),
         sampleDerived: new Set(),
       };
-      this.values = gValues;
+      this.valuesMap = gValues;
       this.trackingSsaUses = false;
 
       const emitGExpr = (item: OperationIR): void => {
@@ -4367,7 +4353,7 @@ class WasmStepEmitter {
 
       // Check guard condition
       this.emitAsBool(guarded.condId, gFold);
-      this.values = savedValues;
+      this.valuesMap = savedValuesMap;
       this.trackingSsaUses = savedTracking;
 
       this.pushControl('if');
@@ -4376,7 +4362,7 @@ class WasmStepEmitter {
       this.popLocalScope();
 
       if (op.kind === 'callValue') {
-        this.values.set(op.result, { rep: retRep!, localIndex: retLocal! });
+        this.setValue(op.result, { rep: retRep!, localIndex: retLocal! });
       }
       return;
     }
@@ -4385,7 +4371,7 @@ class WasmStepEmitter {
     this.emitCallHelperInvocation(helperIdx, argLocals, retLocal, retRep);
     this.popLocalScope();
     if (op.kind === 'callValue') {
-      this.values.set(op.result, { rep: retRep!, localIndex: retLocal! });
+      this.setValue(op.result, { rep: retRep!, localIndex: retLocal! });
     }
   }
 

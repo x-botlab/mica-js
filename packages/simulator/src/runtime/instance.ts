@@ -119,6 +119,7 @@ export interface InstanceBoard {
   flushDeferredElectrical(): void;
   readonly versionEpochBox?: Float64Array;
   bumpVersionEpoch(): void;
+  noteDirectNonTargetBump(): void;
   invalidate(slot: ResourceSlot): void;
 }
 
@@ -288,6 +289,7 @@ export class Instance {
   readonly props = new Map<string, unknown>();
   readonly constants = new Map<string, unknown>();
   readonly states = new StateMirrorMap();
+  isWasmBridgeTarget = false;
   private directBank?: Pick<
     DirectJitLayout,
     'stateNames' | 'stateSlots' | 'states' | 'stateValues'
@@ -937,6 +939,7 @@ export class Instance {
         if (slot.subscribers.size === 0) {
           slot.version++;
           board.noteResourceVersion(slot);
+          if (!this.isWasmBridgeTarget) board.noteDirectNonTargetBump();
         } else board.invalidate(slot);
         bits &= bits - 1;
       }
@@ -1058,6 +1061,9 @@ export class Instance {
     size?: number,
   ): void {
     this.board.invalidate(slot);
+    if (!this.isWasmBridgeTarget && slot.subscribers.size === 0 && !this.codeMemories.has(name)) {
+      this.board.noteDirectNonTargetBump();
+    }
     // Data memories are never bound as code, so no JIT region, cache or metadata can care.
     if (!this.codeMemories.has(name)) return;
     if (this.hasCodeRegion(name, offset, size))
@@ -1314,6 +1320,7 @@ export class Instance {
               ) {
                 slot.version++;
                 board.bumpVersionEpoch();
+                if (!this.isWasmBridgeTarget) board.noteDirectNonTargetBump();
               } else {
                 board.invalidate(slot);
               }
@@ -1374,6 +1381,7 @@ export class Instance {
         ) {
           slot.version++;
           board.bumpVersionEpoch();
+          if (!this.isWasmBridgeTarget) board.noteDirectNonTargetBump();
           return;
         }
         this.memoryChangedSlot(name, slot, at, size);

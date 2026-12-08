@@ -289,6 +289,7 @@ class BoardRuntime implements Board {
    * 5638 derived reads per frame, yet 99.93% of those reads find the epoch unchanged.
    */
   public readonly versionEpochBox = new Float64Array(1);
+  public directNonTargetVersionBumps = 0;
   readonly waitingJits = new Set<Jit>();
   /**
    * Advances whenever a parked JIT is flagged or parks. The global `versionEpoch` cannot
@@ -952,6 +953,9 @@ class BoardRuntime implements Board {
   }
   public bumpVersionEpoch(): void {
     this.versionEpochBox[0]!++;
+  }
+  public noteDirectNonTargetBump(): void {
+    this.directNonTargetVersionBumps++;
   }
   noteFastSwitchedCommit(changed: boolean): void {
     if (changed) this.versionEpochBox[0]!++;
