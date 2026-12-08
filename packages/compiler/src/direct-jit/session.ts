@@ -2071,12 +2071,14 @@ export class DirectJitSessionImpl implements DirectJitSession {
       if (shard.shadowEntries === undefined) continue;
       const kept = shard.shadowEntries.filter((entry) => !evicted.has(entry.pcValue));
       shard.shadowEntries = kept.length > 0 ? kept : undefined;
+      shard.triedWasmEdges = undefined;
       shard.dirty = true;
     }
     return touched;
   }
 
   private clearShardShadows(shard: ResidentShard): void {
+    shard.triedWasmEdges = undefined;
     const shadows = shard.shadowEntries;
     if (shadows === undefined || shadows.length === 0) {
       shard.shadowEntries = undefined;
@@ -2093,7 +2095,10 @@ export class DirectJitSessionImpl implements DirectJitSession {
 
   private clearAllShadows(): void {
     this.shadowOwners.clear();
-    for (const shard of this.state.shards) shard.shadowEntries = undefined;
+    for (const shard of this.state.shards) {
+      shard.shadowEntries = undefined;
+      shard.triedWasmEdges = undefined;
+    }
   }
 
   private promoteColdShardStandalone(shard: ResidentShard): void {
@@ -2409,6 +2414,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
           shard = this.newShard();
         }
         shard.entries.push(entry);
+        shard.triedWasmEdges = undefined;
         shard.dirty = true;
         refreshShard(shard);
         this.owners.set(entry.pcValue, shard);
@@ -2494,7 +2500,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     ) {
       const rawStep = functions.step;
       const edgeHits = new Map<number, number>();
-      const triedEdges = new Set<number>();
+      const triedEdges = (shard.triedWasmEdges ??= new Set());
       const wrappedStep: ResidentStep = (frame, deadline, at, constants) => {
         const res = rawStep(frame, deadline, at, constants);
         if (typeof res === 'number' && !this.closed && !triedEdges.has(res)) {

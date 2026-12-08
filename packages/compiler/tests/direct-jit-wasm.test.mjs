@@ -2020,3 +2020,279 @@ test('wasmShards: STATE_KIND_I32 signed state and STATE_KIND_BITS32 read-only i3
   assert.equal(wUnsigned.states[4], 10);
   assertFramesEqual(jsUnsigned, wUnsigned);
 });
+
+test('wasm cached entry analysis handles delay.pending.active inheritance and multi-entry u32 dependency propagation', () => {
+  // pc 0: reads bool tickActive (`tickActive` = slot 8), x = (y & 0xff) + 1 (non-concrete unless y is U32!), writes x, elapse 2 -> pc 2
+  const ops0 = [
+    { kind: 'read', resource: 'state', name: 'tickActive', result: 0, type: { kind: 'bool' } },
+    { kind: 'read', resource: 'state', name: 'y', result: 1, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 255 },
+      result: 2,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'bitAnd', left: 1, right: 2, result: 3, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 3 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 3, right: 4, result: 5, type: { kind: 'number' } },
+    { kind: 'write', name: 'y', value: 5 },
+    {
+      kind: 'if',
+      condition: 0,
+      yes: {
+        operations: [
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 10 },
+            result: 6,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'acc', value: 6 },
+        ],
+      },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 7,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 7 },
+  ];
+  // pc 2: has delay referencing slot 8 (`tickActive`), does NOT touch tickActive directly; propagates non-int32 `y = acc + 0.5`!
+  const ops2 = [
+    { kind: 'read', resource: 'state', name: 'acc', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0.5 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'y', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+
+  const states = new Map([
+    ['pc', 0],
+    ['x', 1],
+    ['y', 2],
+    ['flag', 3],
+    ['acc', 4],
+    ['cnt', 5],
+    ['tickState', 6],
+    ['tickPeriod', 7],
+    ['tickActive', 8],
+  ]);
+  const memories = new Map([
+    ['ram', 0],
+    ['code', 1],
+  ]);
+  const pins = new Map([
+    ['p0', 0],
+    ['p1', 1],
+    ['vdd', 2],
+  ]);
+  const sharedBinding = {
+    states,
+    memories,
+    pins,
+    pc: { name: 'pc', index: 0 },
+    host: true,
+    split: true,
+    wasmShards: true,
+  };
+  const sharedJsBinding = { ...sharedBinding, wasmShards: false };
+  const delaySpec = {
+    counter: 5,
+    cycles: 2,
+    pending: { state: 6, period: 7, active: 8 },
+  };
+  const instrs = [
+    { pc: 0, nextPc: 2, body: { operations: ops0 } },
+    { pc: 2, nextPc: 0, delay: delaySpec, body: { operations: ops2 } },
+  ];
+
+  // First session caches entry analysis on sharedBinding; second adds [1] then [0] (matching jsSess2 resume IDs).
+  const s1Cache = compileDirectJit.createCache();
+  const s1 = compileDirectJit.createSession(sharedBinding, s1Cache);
+  s1.add(instrs);
+
+  const s2Cache = compileDirectJit.createCache();
+  const s2 = compileDirectJit.createSession(sharedBinding, s2Cache);
+  s2.add([instrs[1]]);
+  s2.add([instrs[0]]);
+
+  const jsCache = compileDirectJit.createCache();
+  const jsSess = compileDirectJit.createSession(sharedJsBinding, jsCache);
+  jsSess.add(instrs);
+
+  const jsCache2 = compileDirectJit.createCache();
+  const jsSess2 = compileDirectJit.createSession(sharedJsBinding, jsCache2);
+  jsSess2.add([instrs[1]]);
+  jsSess2.add([instrs[0]]);
+
+  const fJs = makeFrame(jsSess, [0, 0, 5, false, 0, 0, 0, 100, true]);
+  const f1 = makeFrame(s1, [0, 0, 5, false, 0, 0, 0, 100, true]);
+  const fJs2 = makeFrame(jsSess2, [0, 0, 5, false, 0, 0, 0, 100, true]);
+  const f2 = makeFrame(s2, [0, 0, 5, false, 0, 0, 0, 100, true]);
+
+  assert.equal(s1.run(f1, 10), jsSess.run(fJs, 10));
+  assert.equal(s2.run(f2, 10), jsSess2.run(fJs2, 10));
+  assertFramesEqual(fJs, f1);
+  assertFramesEqual(fJs2, f2);
+});
+
+test('wasm runtime aligned and unaligned mutable constMemLoads stay coherent across steps and stores', () => {
+  const ops = [
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0 },
+      result: 0,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 3 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 8 },
+      result: 2,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 12 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 15 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'load32le',
+      memory: { kind: 'memory', name: 'ram' },
+      offset: 0,
+      result: 5,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'load32le',
+      memory: { kind: 'memory', name: 'ram' },
+      offset: 1,
+      result: 6,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'load32be',
+      memory: { kind: 'memory', name: 'ram' },
+      offset: 2,
+      result: 7,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'load16le',
+      memory: { kind: 'memory', name: 'ram' },
+      offset: 3,
+      result: 8,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'load8',
+      memory: { kind: 'memory', name: 'ram' },
+      offset: 4,
+      result: 9,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 5, right: 6, result: 10, type: { kind: 'number' } },
+    { kind: 'binary', operator: 'add', left: 10, right: 7, result: 11, type: { kind: 'number' } },
+    { kind: 'binary', operator: 'add', left: 11, right: 8, result: 12, type: { kind: 'number' } },
+    { kind: 'binary', operator: 'add', left: 12, right: 9, result: 13, type: { kind: 'number' } },
+    { kind: 'write', name: 'acc', value: 13 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 14,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 5, right: 14, result: 15, type: { kind: 'number' } },
+    { kind: 'store32le', memory: { kind: 'memory', name: 'ram' }, offset: 0, value: 15 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 16,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 16 },
+  ];
+
+  const { jsSession, wasmSession } = createSessionHarness(
+    {
+      memoryLengths: new Map([
+        ['ram', 64],
+        ['code', 64],
+      ]),
+      codeMemories: new Set(['code']),
+    },
+    [{ pc: 0, nextPc: 0, body: { operations: ops } }],
+  );
+
+  const initMemory = (ram) => {
+    const dv = new DataView(ram.buffer, ram.byteOffset, ram.byteLength);
+    dv.setUint32(0, 0x80000010, true);
+    dv.setUint32(3, 0x12345678, true);
+    dv.setUint32(8, 0x11223344, false);
+    dv.setUint16(12, 0xabcd, true);
+    ram[15] = 0x7f;
+  };
+
+  const jsFrame = makeFrame(jsSession);
+  const wFrame = makeFrame(wasmSession);
+  initMemory(jsFrame.memories[0]);
+  initMemory(wFrame.memories[0]);
+
+  assert.equal(wasmSession.run(wFrame, 6), jsSession.run(jsFrame, 6));
+  assertFramesEqual(jsFrame, wFrame);
+
+  // Also test unaligned Uint8Array subarray (byteOffset % 4 !== 0) so Int32Array guard falls back cleanly.
+  const rawBuf = new ArrayBuffer(80);
+  const unalignedRam = new Uint8Array(rawBuf, 1, 64);
+  initMemory(unalignedRam);
+  wFrame.memories[0] = unalignedRam;
+  wFrame.memoryViews[0] = new DataView(
+    unalignedRam.buffer,
+    unalignedRam.byteOffset,
+    unalignedRam.byteLength,
+  );
+
+  const rawJsBuf = new ArrayBuffer(80);
+  const unalignedJsRam = new Uint8Array(rawJsBuf, 1, 64);
+  initMemory(unalignedJsRam);
+  jsFrame.memories[0] = unalignedJsRam;
+  jsFrame.memoryViews[0] = new DataView(
+    unalignedJsRam.buffer,
+    unalignedJsRam.byteOffset,
+    unalignedJsRam.byteLength,
+  );
+
+  assert.equal(wasmSession.run(wFrame, 12), jsSession.run(jsFrame, 12));
+  assertFramesEqual(jsFrame, wFrame);
+});

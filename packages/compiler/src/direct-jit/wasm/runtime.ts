@@ -45,6 +45,7 @@ interface RuntimeDirectFrameExt extends DirectJitFrame {
 
 const EMPTY_INTENT = combineIntents([]);
 const CODE_STORE_KINDS = ['store8', 'store16le', 'store16be', 'store32le', 'store32be'] as const;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 const HEADER_TIME_F64 = HEADER_TIME_OFFSET >>> 3;
 const HEADER_DUE_F64 = HEADER_DUE_OFFSET >>> 3;
@@ -121,12 +122,110 @@ export function instantiateWasmShard(
     else mutConstMemIndices.push(i);
   }
 
+  // Partition readLocals by StateValueKind once so loadReadStates runs tight branchless loops.
+  const f64S: number[] = [];
+  const f64D: number[] = [];
+  const u32S: number[] = [];
+  const u32D: number[] = [];
+  const i32S: number[] = [];
+  const i32D: number[] = [];
+  const b32S: number[] = [];
+  const b32D: number[] = [];
+  const boolS: number[] = [];
+  const boolD: number[] = [];
+  for (let i = 0; i < readLocals.length; i++) {
+    const localIdx = readLocals[i]!;
+    const slot = stateSlots[localIdx]!;
+    const kind = stateKinds[localIdx]!;
+    if (kind === STATE_KIND_BOOL) {
+      boolS.push(slot);
+      boolD.push(STATE_BASE_F64 + localIdx);
+    } else if (kind === STATE_KIND_U32) {
+      u32S.push(slot);
+      u32D.push(STATE_BASE_I32 + (localIdx << 1));
+    } else if (kind === STATE_KIND_I32) {
+      i32S.push(slot);
+      i32D.push(STATE_BASE_I32 + (localIdx << 1));
+    } else if (kind === STATE_KIND_BITS32) {
+      b32S.push(slot);
+      b32D.push(STATE_BASE_I32 + (localIdx << 1));
+    } else {
+      f64S.push(slot);
+      f64D.push(STATE_BASE_F64 + localIdx);
+    }
+  }
+  const readF64Slots = Int32Array.from(f64S);
+  const readF64Dests = Int32Array.from(f64D);
+  const readU32Slots = Int32Array.from(u32S);
+  const readU32Dests = Int32Array.from(u32D);
+  const readI32Slots = Int32Array.from(i32S);
+  const readI32Dests = Int32Array.from(i32D);
+  const readBits32Slots = Int32Array.from(b32S);
+  const readBits32Dests = Int32Array.from(b32D);
+  const readBoolSlots = Int32Array.from(boolS);
+  const readBoolDests = Int32Array.from(boolD);
+
+  interface MutConstGroup {
+    readonly memIdx: number;
+    readonly maxEnd: number;
+    readonly alignedWords: Int32Array;
+    readonly alignedDests: Int32Array;
+    readonly alignedAllIndices: Int32Array;
+    readonly otherIndices: Int32Array;
+    lastMem: Uint8Array | undefined;
+    lastI32: Int32Array | undefined;
+  }
+  const mutConstGroupMap = new Map<number, number[]>();
+  for (let i = 0; i < mutConstMemIndices.length; i++) {
+    const idx = mutConstMemIndices[i]!;
+    const memIdx = constMemLoads[idx]!.memIdx;
+    let list = mutConstGroupMap.get(memIdx);
+    if (list === undefined) {
+      list = [];
+      mutConstGroupMap.set(memIdx, list);
+    }
+    list.push(idx);
+  }
+  const mutConstGroups: MutConstGroup[] = [];
+  for (const [memIdx, indices] of mutConstGroupMap) {
+    let maxEnd = 0;
+    const alignedWords: number[] = [];
+    const alignedDests: number[] = [];
+    const alignedAllIndices: number[] = [];
+    const otherIndices: number[] = [];
+    for (let j = 0; j < indices.length; j++) {
+      const idx = indices[j]!;
+      const spec = constMemLoads[idx]!;
+      const end = spec.offset + spec.size;
+      if (end > maxEnd) maxEnd = end;
+      if (IS_LITTLE_ENDIAN && spec.size === 4 && spec.little && (spec.offset & 3) === 0) {
+        alignedWords.push(spec.offset >>> 2);
+        alignedDests.push(constMemBaseI32 + idx);
+        alignedAllIndices.push(idx);
+      } else {
+        otherIndices.push(idx);
+      }
+    }
+    mutConstGroups.push({
+      memIdx,
+      maxEnd,
+      alignedWords: Int32Array.from(alignedWords),
+      alignedDests: Int32Array.from(alignedDests),
+      alignedAllIndices: Int32Array.from(alignedAllIndices),
+      otherIndices: Int32Array.from(otherIndices),
+      lastMem: undefined,
+      lastI32: undefined,
+    });
+  }
+
   let activeFrame: RuntimeDirectFrameExt | undefined;
   let loadedCodeConstMemFrame: RuntimeDirectFrameExt | undefined;
   let inUse = false;
   let alreadyCommitted = false;
   let pendingError: unknown;
   let hasPendingError = false;
+  let bsNonZero = false;
+  let bmNonZero = false;
   const dynIntents: unknown[] = [];
   let dynCombineBuffer: unknown[] = [];
   let memF64 = new Float64Array(0);
@@ -190,27 +289,30 @@ export function instantiateWasmShard(
 
   const loadReadStates = (F: RuntimeDirectFrameExt): boolean => {
     const S = F.states;
-    for (let i = 0; i < readLocals.length; i++) {
-      const localIdx = readLocals[i]!;
-      const slot = stateSlots[localIdx]!;
-      const v = S[slot];
-      const kind = stateKinds[localIdx]!;
-      if (kind === STATE_KIND_BOOL) {
-        if (typeof v !== 'boolean') return false;
-        memF64[STATE_BASE_F64 + localIdx] = v ? 1 : 0;
-      } else if (kind === STATE_KIND_U32) {
-        if (typeof v !== 'number' || v >>> 0 !== v || (v === 0 && 1 / v < 0)) return false;
-        memI32[STATE_BASE_I32 + (localIdx << 1)] = v | 0;
-      } else if (kind === STATE_KIND_I32) {
-        if (typeof v !== 'number' || (v | 0) !== v || (v === 0 && 1 / v < 0)) return false;
-        memI32[STATE_BASE_I32 + (localIdx << 1)] = v | 0;
-      } else if (kind === STATE_KIND_BITS32) {
-        if (typeof v !== 'number' || ((v | 0) !== v && v >>> 0 !== v)) return false;
-        memI32[STATE_BASE_I32 + (localIdx << 1)] = v | 0;
-      } else {
-        if (typeof v !== 'number') return false;
-        memF64[STATE_BASE_F64 + localIdx] = v;
-      }
+    for (let i = 0; i < readU32Slots.length; i++) {
+      const v = S[readU32Slots[i]!];
+      if (typeof v !== 'number' || v >>> 0 !== v || (v === 0 && 1 / v < 0)) return false;
+      memI32[readU32Dests[i]!] = v | 0;
+    }
+    for (let i = 0; i < readI32Slots.length; i++) {
+      const v = S[readI32Slots[i]!];
+      if (typeof v !== 'number' || (v | 0) !== v || (v === 0 && 1 / v < 0)) return false;
+      memI32[readI32Dests[i]!] = v | 0;
+    }
+    for (let i = 0; i < readBits32Slots.length; i++) {
+      const v = S[readBits32Slots[i]!];
+      if (typeof v !== 'number' || ((v | 0) !== v && v >>> 0 !== v)) return false;
+      memI32[readBits32Dests[i]!] = v | 0;
+    }
+    for (let i = 0; i < readF64Slots.length; i++) {
+      const v = S[readF64Slots[i]!];
+      if (typeof v !== 'number') return false;
+      memF64[readF64Dests[i]!] = v;
+    }
+    for (let i = 0; i < readBoolSlots.length; i++) {
+      const v = S[readBoolSlots[i]!];
+      if (typeof v !== 'boolean') return false;
+      memF64[readBoolDests[i]!] = v ? 1 : 0;
     }
     return true;
   };
@@ -275,8 +377,58 @@ export function instantiateWasmShard(
   };
 
   const loadMutConstMem = (F: RuntimeDirectFrameExt): boolean => {
-    if (mutConstMemIndices.length === 0) return true;
-    return loadConstMemRange(F, mutConstMemIndices);
+    if (mutConstGroups.length === 0) return true;
+    const M = F.memories;
+    const MV = F.memoryViews;
+    for (let g = 0; g < mutConstGroups.length; g++) {
+      const group = mutConstGroups[g]!;
+      const memory = M[group.memIdx];
+      if (memory === undefined || memory.length < group.maxEnd) return false;
+      const view = MV?.[group.memIdx];
+      const alignedWords = group.alignedWords;
+      if (alignedWords.length > 0) {
+        if ((memory.byteOffset & 3) === 0) {
+          let i32 = group.lastMem === memory ? group.lastI32 : undefined;
+          if (i32 === undefined || i32.length << 2 < group.maxEnd) {
+            i32 = new Int32Array(memory.buffer, memory.byteOffset, memory.byteLength >>> 2);
+            group.lastMem = memory;
+            group.lastI32 = i32;
+          }
+          const alignedDests = group.alignedDests;
+          for (let j = 0; j < alignedWords.length; j++) {
+            memI32[alignedDests[j]!] = i32[alignedWords[j]!]!;
+          }
+        } else {
+          const allIdx = group.alignedAllIndices;
+          for (let j = 0; j < allIdx.length; j++) {
+            const i = allIdx[j]!;
+            const spec = constMemLoads[i]!;
+            memI32[constMemBaseI32 + i] =
+              view !== undefined
+                ? view.getUint32(spec.offset, true)
+                : helpers.load32(memory, undefined, spec.offset, true);
+          }
+        }
+      }
+      const other = group.otherIndices;
+      for (let j = 0; j < other.length; j++) {
+        const i = other[j]!;
+        const spec = constMemLoads[i]!;
+        if (spec.size === 1) {
+          memI32[constMemBaseI32 + i] = memory[spec.offset]!;
+        } else {
+          memI32[constMemBaseI32 + i] =
+            spec.size === 2
+              ? view !== undefined
+                ? view.getUint16(spec.offset, spec.little)
+                : helpers.load16(memory, undefined, spec.offset, spec.little)
+              : view !== undefined
+                ? view.getUint32(spec.offset, spec.little)
+                : helpers.load32(memory, undefined, spec.offset, spec.little);
+        }
+      }
+    }
+    return true;
   };
 
   const loadConstMem = (F: RuntimeDirectFrameExt): boolean =>
@@ -315,19 +467,52 @@ export function instantiateWasmShard(
   const syncBarriers = (F: RuntimeDirectFrameExt): void => {
     const BS = F.blockedStates;
     if (BS !== undefined) {
-      const limit = Math.min(bsWords, BS.length);
-      for (let i = 0; i < limit; i++) memI32[bsBaseI32 + i] = BS[i]!;
-      for (let i = limit; i < bsWords; i++) memI32[bsBaseI32 + i] = 0;
-    } else {
-      memI32.fill(0, bsBaseI32, bsBaseI32 + bsWords);
+      if (bsWords === 1) {
+        const w0 = BS.length > 0 ? BS[0]! : 0;
+        memI32[bsBaseI32] = w0;
+        bsNonZero = w0 !== 0;
+      } else {
+        const limit = Math.min(bsWords, BS.length);
+        let any = false;
+        for (let i = 0; i < limit; i++) {
+          const v = BS[i]!;
+          memI32[bsBaseI32 + i] = v;
+          if (v !== 0) any = true;
+        }
+        if (bsNonZero) {
+          for (let i = limit; i < bsWords; i++) memI32[bsBaseI32 + i] = 0;
+        }
+        bsNonZero = any;
+      }
+    } else if (bsNonZero) {
+      if (bsWords === 1) memI32[bsBaseI32] = 0;
+      else memI32.fill(0, bsBaseI32, bsBaseI32 + bsWords);
+      bsNonZero = false;
     }
+
     const BM = F.blockedMemories;
     if (BM !== undefined) {
-      const limit = Math.min(bmWords, BM.length);
-      for (let i = 0; i < limit; i++) memI32[bmBaseI32 + i] = BM[i]!;
-      for (let i = limit; i < bmWords; i++) memI32[bmBaseI32 + i] = 0;
-    } else {
-      memI32.fill(0, bmBaseI32, bmBaseI32 + bmWords);
+      if (bmWords === 1) {
+        const w0 = BM.length > 0 ? BM[0]! : 0;
+        memI32[bmBaseI32] = w0;
+        bmNonZero = w0 !== 0;
+      } else {
+        const limit = Math.min(bmWords, BM.length);
+        let any = false;
+        for (let i = 0; i < limit; i++) {
+          const v = BM[i]!;
+          memI32[bmBaseI32 + i] = v;
+          if (v !== 0) any = true;
+        }
+        if (bmNonZero) {
+          for (let i = limit; i < bmWords; i++) memI32[bmBaseI32 + i] = 0;
+        }
+        bmNonZero = any;
+      }
+    } else if (bmNonZero) {
+      if (bmWords === 1) memI32[bmBaseI32] = 0;
+      else memI32.fill(0, bmBaseI32, bmBaseI32 + bmWords);
+      bmNonZero = false;
     }
   };
 
@@ -736,7 +921,11 @@ export function instantiateWasmShard(
     hasPendingError = false;
     pendingError = undefined;
     dynIntents.length = 0;
-    memI32.fill(0, dirtyBaseI32, dirtyBaseI32 + dirtyWords);
+    if (dirtyWords === 1) memI32[dirtyBaseI32] = 0;
+    else if (dirtyWords === 2) {
+      memI32[dirtyBaseI32] = 0;
+      memI32[dirtyBaseI32 + 1] = 0;
+    } else memI32.fill(0, dirtyBaseI32, dirtyBaseI32 + dirtyWords);
     syncBarriers(F);
     memF64[HEADER_TIME_F64] = F.time;
     const initialBridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, bridgeKey(F));

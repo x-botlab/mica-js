@@ -479,6 +479,148 @@ function isSupportedNumeric(builtin: string): boolean {
   );
 }
 
+interface PromoExpr {
+  readonly u32Deps: readonly number[] | null;
+  readonly i32Deps: readonly number[] | null;
+  readonly concreteU32: boolean;
+  readonly concreteI32: boolean;
+}
+
+interface PromoWrite {
+  readonly slot: number;
+  readonly expr: PromoExpr;
+}
+
+interface PromoCompareCheck {
+  readonly slot: number;
+  readonly u32Deps: readonly number[] | null;
+  readonly i32Deps: readonly number[] | null;
+}
+
+interface EntryPromoFacts {
+  readonly writes: readonly PromoWrite[];
+  readonly readByPureBitwise: readonly number[];
+  readonly readByCompareOrBitwise: readonly number[];
+  readonly readByNonPureBitwise: readonly number[];
+  readonly compareChecks: readonly PromoCompareCheck[];
+}
+
+const EMPTY_NUMS: readonly number[] = [];
+const PROMO_NONE: PromoExpr = {
+  u32Deps: null,
+  i32Deps: null,
+  concreteU32: false,
+  concreteI32: false,
+};
+const PROMO_CONCRETE_U32_ONLY: PromoExpr = {
+  u32Deps: EMPTY_NUMS,
+  i32Deps: null,
+  concreteU32: true,
+  concreteI32: false,
+};
+const PROMO_CONCRETE_I32_ONLY: PromoExpr = {
+  u32Deps: null,
+  i32Deps: EMPTY_NUMS,
+  concreteU32: false,
+  concreteI32: true,
+};
+const PROMO_BOTH: PromoExpr = {
+  u32Deps: EMPTY_NUMS,
+  i32Deps: EMPTY_NUMS,
+  concreteU32: true,
+  concreteI32: true,
+};
+
+function combineConstPromo(expr: PromoExpr, cU32: boolean, cI32: boolean): PromoExpr {
+  if (!cU32 && !cI32) return expr;
+  if (
+    (cU32 || expr.u32Deps === EMPTY_NUMS) &&
+    (cI32 || expr.i32Deps === EMPTY_NUMS) &&
+    (cU32 || expr.concreteU32) &&
+    (cI32 || expr.concreteI32)
+  ) {
+    return PROMO_BOTH;
+  }
+  return {
+    u32Deps: cU32 ? EMPTY_NUMS : expr.u32Deps,
+    i32Deps: cI32 ? EMPTY_NUMS : expr.i32Deps,
+    concreteU32: expr.concreteU32 || cU32,
+    concreteI32: expr.concreteI32 || cI32,
+  };
+}
+
+function mergeDepNums(a: readonly number[], b: readonly number[]): readonly number[] {
+  if (a.length === 0) return b;
+  if (b.length === 0) return a;
+  if (a.length === 1 && b.length === 1 && a[0] === b[0]) return a;
+  const out = a.slice();
+  for (let i = 0; i < b.length; i++) {
+    const v = b[i]!;
+    if (!out.includes(v)) out.push(v);
+  }
+  return out;
+}
+
+function joinPromo(a: PromoExpr, b: PromoExpr): PromoExpr {
+  const u32Deps =
+    a.u32Deps !== null && b.u32Deps !== null ? mergeDepNums(a.u32Deps, b.u32Deps) : null;
+  const i32Deps =
+    a.i32Deps !== null && b.i32Deps !== null ? mergeDepNums(a.i32Deps, b.i32Deps) : null;
+  const concreteU32 = a.concreteU32 && b.concreteU32;
+  const concreteI32 = a.concreteI32 && b.concreteI32;
+  if (u32Deps === null && i32Deps === null && !concreteU32 && !concreteI32) return PROMO_NONE;
+  return { u32Deps, i32Deps, concreteU32, concreteI32 };
+}
+
+interface PendingStateReq {
+  readonly slot: number;
+  readonly kind: StateValueKind;
+  read: boolean;
+  write: boolean;
+}
+
+interface PendingHelperReq {
+  readonly name: string;
+  readonly compiled: NonNullable<ReturnType<ResolveFunction>>;
+  readonly paramKinds: readonly StateValueKind[];
+  readonly returnKind: StateValueKind | undefined;
+  readonly touchedSlots: readonly number[];
+  readonly writtenMemIndices: readonly number[];
+}
+
+interface CachedEntryAnalysis {
+  readonly source: WasmEntrySource;
+  readonly fold: FoldContext;
+  readonly delay: DirectJitDelay | undefined;
+  readonly delayPendingActiveSlot: number | undefined;
+  readonly readsTime: boolean;
+  readonly dynamicDuration: boolean;
+  readonly writesDynamicPc: boolean;
+  readonly hasStateReloadOp: boolean;
+  readonly hasDuration: boolean;
+  readonly stopSeen: boolean;
+  readonly writtenStateSlots: ReadonlySet<number>;
+  readonly helperWrittenSlots: ReadonlySet<number>;
+  readonly writtenMemories: ReadonlySet<number>;
+  readonly barrierStates: readonly [number, number][];
+  readonly barrierMemories: readonly [number, number][];
+  readonly pendingStates: readonly PendingStateReq[];
+  readonly pendingPins: readonly number[];
+  readonly pendingHostPins: readonly string[];
+  readonly pendingResistors: readonly WasmResistorEntry[];
+  readonly pendingHelpers: readonly PendingHelperReq[];
+  readonly pendingMessages: readonly string[];
+  readonly constLoads: readonly WasmConstMemLoad[];
+  readonly promo: EntryPromoFacts;
+}
+
+interface EntryAnalysisSlot {
+  readonly source: WasmEntrySource;
+  readonly analysis: CachedEntryAnalysis | null;
+}
+
+const entryAnalysisCache = new WeakMap<DirectJitBinding, WeakMap<Instruction, EntryAnalysisSlot>>();
+
 interface EntryMeta {
   readonly entry: Instruction;
   readonly source: WasmEntrySource;
@@ -495,40 +637,30 @@ interface EntryMeta {
   readonly writtenMemories: ReadonlySet<number>;
   readonly barrierStates: readonly [number, number][];
   readonly barrierMemories: readonly [number, number][];
+  readonly constLoads: readonly WasmConstMemLoad[];
+  readonly promo: EntryPromoFacts;
 }
 
-function analyzeEntryForWasm(
+function analyzeEntryForBinding(
   entry: Instruction,
-  collector: ShardCollector,
-  isHelperCallsHost: (body: Instruction) => boolean,
-): EntryMeta | undefined {
-  const source = entry.wasmSource;
-  if (
-    source === undefined ||
-    entry.isolated ||
-    entry.suffix.length > 0 ||
-    source.requiresBatchFallback
-  ) {
-    return undefined;
-  }
-
-  const { binding } = collector;
-  // Save rollback point for collector? Simpler: validate on a staging snapshot or validate pure first!
-  // We validate against a local transaction and only merge into shard collector if the entire entry passes.
-  const pendingStates: { slot: number; kind: StateValueKind; read: boolean; write: boolean }[] = [];
-  const stateSnapshot = new Map<number, StateValueKind>();
-  for (let i = 0; i < collector.stateSlots.length; i++) {
-    stateSnapshot.set(collector.stateSlots[i]!, collector.stateKinds[i]!);
-  }
+  source: WasmEntrySource,
+  binding: DirectJitBinding,
+  nameCallsHost: (fn: DirectFunctionIR, name: string) => boolean,
+): CachedEntryAnalysis | null {
+  const stateMap = new Map<number, PendingStateReq>();
   const addState = (slot: number, kind: StateValueKind, read: boolean, write: boolean): boolean => {
-    const existing = stateSnapshot.get(slot);
-    if (existing !== undefined && existing !== kind) return false;
-    stateSnapshot.set(slot, kind);
-    pendingStates.push({ slot, kind, read, write });
+    const existing = stateMap.get(slot);
+    if (existing !== undefined) {
+      if (existing.kind !== kind) return false;
+      if (read) existing.read = true;
+      if (write) existing.write = true;
+      return true;
+    }
+    stateMap.set(slot, { slot, kind, read, write });
     return true;
   };
 
-  if (!addState(binding.pc.index, STATE_KIND_NUMBER, false, true)) return undefined;
+  if (!addState(binding.pc.index, STATE_KIND_NUMBER, false, true)) return null;
 
   let delay: DirectJitDelay | undefined;
   if (
@@ -537,38 +669,65 @@ function analyzeEntryForWasm(
     validIndex(source.delay.cycles)
   ) {
     delay = source.delay;
-    if (!addState(delay.counter, STATE_KIND_NUMBER, true, true)) return undefined;
+    if (!addState(delay.counter, STATE_KIND_NUMBER, true, true)) return null;
     if (delay.pending !== undefined) {
       if (
         !validIndex(delay.pending.state) ||
         !validIndex(delay.pending.period) ||
         !validIndex(delay.pending.active)
       ) {
-        return undefined;
+        return null;
       }
-      if (!addState(delay.pending.state, STATE_KIND_NUMBER, true, true)) return undefined;
-      if (!addState(delay.pending.period, STATE_KIND_NUMBER, true, false)) return undefined;
+      if (!addState(delay.pending.state, STATE_KIND_NUMBER, true, true)) return null;
+      if (!addState(delay.pending.period, STATE_KIND_NUMBER, true, false)) return null;
     }
   }
 
   const foldCtx = createFoldContext(binding, source);
   const localKinds = new Map<number, StateValueKind>();
   const refSet = new Set<number>();
+  const valueKinds = new Map<number, StateValueKind>();
   const writtenMemories = new Set<number>();
   const writtenStateSlots = new Set<number>([binding.pc.index]);
   const helperWrittenSlots = new Set<number>();
   const pendingPins: number[] = [];
+  const pendingPinSet = new Set<number>();
   const pendingHostPins: string[] = [];
+  const pendingHostPinSet = new Set<string>();
   const pendingResistors: WasmResistorEntry[] = [];
-  const pendingHelpers: {
-    readonly name: string;
-    readonly compiled: NonNullable<ReturnType<ResolveFunction>>;
-    readonly paramKinds: StateValueKind[];
-    readonly returnKind: StateValueKind | undefined;
-    readonly touchedSlots: number[];
-    readonly writtenMemIndices: number[];
-  }[] = [];
+  const pendingResistorSet = new Set<number>();
+  const pendingHelpers: PendingHelperReq[] = [];
+  const pendingHelperSet = new Set<string>();
   const pendingMessages: string[] = [];
+  const pendingMessageSet = new Set<string>();
+  const constLoads: WasmConstMemLoad[] = [];
+  const constLoadKeys = new Set<string>();
+
+  const promoWrites: PromoWrite[] = [];
+  const readByPureBitwiseSet = new Set<number>();
+  const readByCompareOrBitwiseSet = new Set<number>();
+  const readByNonPureBitwiseSet = new Set<number>();
+  const compareChecks: PromoCompareCheck[] = [];
+  const ssaReadSlot = new Map<number, number>();
+  const ssaPromo = new Map<number, PromoExpr>();
+  let lastYieldPromo: PromoExpr = PROMO_NONE;
+
+  const markPureBitwise = (id: number): void => {
+    const slot = ssaReadSlot.get(id);
+    if (slot !== undefined) {
+      readByPureBitwiseSet.add(slot);
+      readByCompareOrBitwiseSet.add(slot);
+    }
+  };
+  const markCompareBitwiseSlot = (slot: number): void => {
+    readByCompareOrBitwiseSet.add(slot);
+    readByNonPureBitwiseSet.add(slot);
+  };
+  const markNonPureBitwise = (id: number): void => {
+    const slot = ssaReadSlot.get(id);
+    if (slot !== undefined) readByNonPureBitwiseSet.add(slot);
+  };
+
   let readsTime = false;
   let dynamicDuration = false;
   let writesDynamicPc = false;
@@ -583,9 +742,18 @@ function analyzeEntryForWasm(
         continue;
       }
       foldStaticOp(foldCtx, op);
+      let cU32 = false;
+      let cI32 = false;
       if ('result' in op) {
         const k = op.type.kind;
         if (REFERENCE_RESULTS.has(k)) refSet.add(op.result);
+        else if (k === 'bool') valueKinds.set(op.result, STATE_KIND_BOOL);
+        else if (k === 'number') valueKinds.set(op.result, STATE_KIND_NUMBER);
+        const c = foldCtx.constants.get(op.result);
+        if (c !== undefined) {
+          cU32 = isU32Const(c);
+          cI32 = isI32Const(c);
+        }
       }
 
       switch (op.kind) {
@@ -599,15 +767,19 @@ function analyzeEntryForWasm(
           ) {
             return false;
           }
-          if (c.kind === 'string' || c.kind === 'enum') {
-            // Only acceptable if consumed by something folded (already folded ops or dead ops);
-            // live consumers that don't fold will reject below.
-          }
+          if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
           break;
         }
         case 'unary':
           if (!isSupportedUnary(op.operator)) return false;
           if (op.type.kind !== 'number' && op.type.kind !== 'bool') return false;
+          if (op.operator === 'bitNot') {
+            ssaPromo.set(op.result, combineConstPromo(PROMO_CONCRETE_I32_ONLY, cU32, cI32));
+            markPureBitwise(op.value);
+          } else {
+            if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
+            markNonPureBitwise(op.value);
+          }
           break;
         case 'binary':
           if (!isSupportedBinary(op.operator)) return false;
@@ -618,15 +790,82 @@ function analyzeEntryForWasm(
           ) {
             if (!foldCtx.constants.has(op.result)) return false;
           }
+          if (op.operator === 'shiftRightUnsigned') {
+            const rConst = foldCtx.constants.get(op.right);
+            const alsoI32 =
+              typeof rConst === 'number' && Number.isInteger(rConst) && ((rConst | 0) & 31) >= 1;
+            ssaPromo.set(
+              op.result,
+              combineConstPromo(alsoI32 ? PROMO_BOTH : PROMO_CONCRETE_U32_ONLY, cU32, cI32),
+            );
+            markPureBitwise(op.left);
+            markPureBitwise(op.right);
+          } else if (op.operator === 'bitAnd') {
+            const nonNeg =
+              isNonNegI32Mask(foldCtx.constants.get(op.left)) ||
+              isNonNegI32Mask(foldCtx.constants.get(op.right));
+            ssaPromo.set(
+              op.result,
+              combineConstPromo(nonNeg ? PROMO_BOTH : PROMO_CONCRETE_I32_ONLY, cU32, cI32),
+            );
+            markPureBitwise(op.left);
+            markPureBitwise(op.right);
+          } else if (
+            op.operator === 'bitOr' ||
+            op.operator === 'bitXor' ||
+            op.operator === 'shiftLeft' ||
+            op.operator === 'shiftRight'
+          ) {
+            ssaPromo.set(op.result, combineConstPromo(PROMO_CONCRETE_I32_ONLY, cU32, cI32));
+            markPureBitwise(op.left);
+            markPureBitwise(op.right);
+          } else if (
+            op.operator === 'equal' ||
+            op.operator === 'notEqual' ||
+            op.operator === 'lessThan' ||
+            op.operator === 'lessThanOrEqual' ||
+            op.operator === 'greaterThan' ||
+            op.operator === 'greaterThanOrEqual'
+          ) {
+            const checkSide = (slotId: number, otherId: number): void => {
+              const slot = ssaReadSlot.get(slotId);
+              if (slot === undefined) return;
+              const oc = foldCtx.constants.get(otherId);
+              const opPromo = ssaPromo.get(otherId) ?? PROMO_NONE;
+              if (
+                isU32Const(oc) ||
+                isI32Const(oc) ||
+                opPromo.u32Deps === EMPTY_NUMS ||
+                opPromo.i32Deps === EMPTY_NUMS
+              ) {
+                markCompareBitwiseSlot(slot);
+              } else if (opPromo.u32Deps === null && opPromo.i32Deps === null) {
+                readByNonPureBitwiseSet.add(slot);
+              } else {
+                compareChecks.push({ slot, u32Deps: opPromo.u32Deps, i32Deps: opPromo.i32Deps });
+              }
+            };
+            checkSide(op.left, op.right);
+            checkSide(op.right, op.left);
+            if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
+          } else {
+            if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
+            markNonPureBitwise(op.left);
+            markNonPureBitwise(op.right);
+          }
           break;
         case 'numeric':
           if (!isSupportedNumeric(op.builtin)) return false;
+          for (const a of op.args) markNonPureBitwise(a);
+          if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
           break;
         case 'refEqual':
           if (op.left.kind === 'parameter' || op.right.kind === 'parameter') return false;
+          if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
           break;
         case 'readSample':
           if (op.pin.kind !== 'pin' || !foldCtx.constantSamples.has(op.result)) return false;
+          if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
           break;
         case 'field':
         case 'isNone':
@@ -635,9 +874,11 @@ function analyzeEntryForWasm(
           if (!foldCtx.constants.has(op.result) && !foldCtx.foldedNulls.has(op.result)) {
             return false;
           }
+          if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
           break;
         case 'now':
           readsTime = true;
+          if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
           break;
         case 'read': {
           if (op.resource !== 'state') return false;
@@ -646,6 +887,19 @@ function analyzeEntryForWasm(
           if (op.type.kind !== 'number' && op.type.kind !== 'bool') return false;
           const kind = op.type.kind === 'bool' ? STATE_KIND_BOOL : STATE_KIND_NUMBER;
           if (!addState(idx, kind, true, false)) return false;
+          ssaReadSlot.set(op.result, idx);
+          if (kind === STATE_KIND_NUMBER) {
+            ssaPromo.set(
+              op.result,
+              combineConstPromo(
+                { u32Deps: [idx], i32Deps: [idx], concreteU32: false, concreteI32: false },
+                cU32,
+                cI32,
+              ),
+            );
+          } else if (cU32 || cI32) {
+            ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
+          }
           break;
         }
         case 'write': {
@@ -659,18 +913,24 @@ function analyzeEntryForWasm(
           }
           if (op.name === binding.pc.name) writesDynamicPc = true;
           writtenStateSlots.add(idx);
-          // Determine value kind from constants/type isn't directly on write op; defer kind check using value type tracking during second pass?
-          // Better: infer value kind or check below! For now, record write and check kind during local pre-type pass.
+          const vKind = valueKinds.get(op.value) ?? STATE_KIND_NUMBER;
+          if (!addState(idx, vKind, false, true)) return false;
+          promoWrites.push({ slot: idx, expr: ssaPromo.get(op.value) ?? PROMO_NONE });
           break;
         }
         case 'local': {
           if (op.type.kind !== 'number' && op.type.kind !== 'bool') return false;
           localKinds.set(op.local, op.type.kind === 'bool' ? STATE_KIND_BOOL : STATE_KIND_NUMBER);
+          markNonPureBitwise(op.initial);
           break;
         }
         case 'localRead':
+          if (!localKinds.has(op.local)) return false;
+          if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
+          break;
         case 'localWrite':
           if (!localKinds.has(op.local)) return false;
+          markNonPureBitwise(op.value);
           break;
         case 'load8':
         case 'load16le':
@@ -678,8 +938,38 @@ function analyzeEntryForWasm(
         case 'load32le':
         case 'load32be': {
           if (op.memory.kind !== 'memory') return false;
-          const idx = binding.memories.get(op.memory.name);
+          const memName = op.memory.name;
+          const idx = binding.memories.get(memName);
           if (!validIndex(idx)) return false;
+          const size: 1 | 2 | 4 = op.kind === 'load8' ? 1 : op.kind.startsWith('load16') ? 2 : 4;
+          const off = foldCtx.constants.get(op.offset);
+          const memLen = binding.memoryLengths?.get(memName);
+          if (
+            typeof off === 'number' &&
+            Number.isSafeInteger(off) &&
+            off >= 0 &&
+            memLen !== undefined &&
+            off + size <= memLen
+          ) {
+            const little = op.kind.endsWith('le');
+            const key = `${idx}:${off}:${size}:${little ? 1 : 0}`;
+            if (!constLoadKeys.has(key)) {
+              constLoadKeys.add(key);
+              const isCode = binding.codeMemories?.has(memName) === true;
+              constLoads.push({
+                memIdx: idx,
+                offset: off,
+                size,
+                little,
+                ...(isCode ? { isCode } : {}),
+              });
+            }
+          }
+          ssaPromo.set(
+            op.result,
+            size <= 2 ? PROMO_BOTH : combineConstPromo(PROMO_CONCRETE_U32_ONLY, cU32, cI32),
+          );
+          markNonPureBitwise(op.offset);
           break;
         }
         case 'store8':
@@ -701,34 +991,56 @@ function analyzeEntryForWasm(
             readsTime = true;
             hasStateReloadOp = true;
           }
+          markNonPureBitwise(op.offset);
+          markNonPureBitwise(op.value);
           break;
         }
         case 'resistor': {
           if (op.to.kind !== 'pin') return false;
           const site = source.resistorSites.get(op);
           if (site !== undefined) {
-            pendingResistors.push({ slot: site.slot, pin: site.pin, resistance: site.resistance });
+            if (!pendingResistorSet.has(site.slot)) {
+              pendingResistorSet.add(site.slot);
+              pendingResistors.push({
+                slot: site.slot,
+                pin: site.pin,
+                resistance: site.resistance,
+              });
+            }
           } else {
-            pendingHostPins.push(op.to.name);
+            if (!pendingHostPinSet.has(op.to.name)) {
+              pendingHostPinSet.add(op.to.name);
+              pendingHostPins.push(op.to.name);
+            }
             readsTime = true;
           }
+          markNonPureBitwise(op.resistance);
           break;
         }
         case 'combineIntents':
+          for (const v of op.values) markNonPureBitwise(v);
           break;
         case 'writeIntent': {
           if (op.pin.kind !== 'pin') return false;
           const pinIdx = binding.pins?.get(op.pin.name);
           if (validIndex(pinIdx)) {
-            pendingPins.push(pinIdx);
+            if (!pendingPinSet.has(pinIdx)) {
+              pendingPinSet.add(pinIdx);
+              pendingPins.push(pinIdx);
+            }
           } else {
-            pendingHostPins.push(op.pin.name);
+            if (!pendingHostPinSet.has(op.pin.name)) {
+              pendingHostPinSet.add(op.pin.name);
+              pendingHostPins.push(op.pin.name);
+            }
             hasStateReloadOp = true;
           }
           readsTime = true;
+          markNonPureBitwise(op.value);
           break;
         }
         case 'assert': {
+          markNonPureBitwise(op.condition);
           const c = foldedBool(foldCtx, op.condition);
           if (c === true) break;
           readsTime = true;
@@ -744,11 +1056,16 @@ function analyzeEntryForWasm(
             ) {
               return false;
             }
-            pendingMessages.push(msgOps[0].constant.value);
+            const msg = msgOps[0].constant.value;
+            if (!pendingMessageSet.has(msg)) {
+              pendingMessageSet.add(msg);
+              pendingMessages.push(msg);
+            }
           }
           break;
         }
         case 'if': {
+          markNonPureBitwise(op.condition);
           const cond = foldedBool(foldCtx, op.condition);
           if (cond !== undefined) {
             const live = cond ? op.yes : op.no;
@@ -763,24 +1080,55 @@ function analyzeEntryForWasm(
           if (op.type.kind !== 'number' && op.type.kind !== 'bool' && op.type.kind !== 'intent') {
             return false;
           }
+          markNonPureBitwise(op.condition);
           const cond = foldedBool(foldCtx, op.condition);
+          const savedYield = lastYieldPromo;
           if (cond !== undefined) {
             const live = cond ? op.yes.body : op.no.body;
-            if (!checkRegion(live, true)) return false;
+            lastYieldPromo = PROMO_NONE;
+            if (!checkRegion(live, true)) {
+              lastYieldPromo = savedYield;
+              return false;
+            }
+            const taken = lastYieldPromo;
+            lastYieldPromo = savedYield;
+            if (op.type.kind === 'number') {
+              ssaPromo.set(op.result, combineConstPromo(taken, cU32, cI32));
+            } else if (cU32 || cI32) {
+              ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
+            }
           } else {
-            if (!checkRegion(op.yes.body, true)) return false;
-            if (!checkRegion(op.no.body, true)) return false;
+            lastYieldPromo = PROMO_NONE;
+            if (!checkRegion(op.yes.body, true)) {
+              lastYieldPromo = savedYield;
+              return false;
+            }
+            const yp = lastYieldPromo;
+            lastYieldPromo = PROMO_NONE;
+            if (!checkRegion(op.no.body, true)) {
+              lastYieldPromo = savedYield;
+              return false;
+            }
+            const np = lastYieldPromo;
+            lastYieldPromo = savedYield;
+            if (op.type.kind === 'number') {
+              ssaPromo.set(op.result, combineConstPromo(joinPromo(yp, np), cU32, cI32));
+            } else if (cU32 || cI32) {
+              ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
+            }
           }
           break;
         }
         case 'and':
         case 'or': {
+          markNonPureBitwise(op.left);
           const last = op.right.body.operations[op.right.body.operations.length - 1];
           if (last?.kind !== 'yield') return false;
           if (!checkRegion(op.right.body, true)) return false;
           break;
         }
         case 'match': {
+          markNonPureBitwise(op.value);
           if (!op.arms.length && !op.otherwise) return false;
           for (const arm of op.arms) {
             if ('result' in arm.body) return false;
@@ -796,6 +1144,9 @@ function analyzeEntryForWasm(
         }
         case 'call':
         case 'callValue': {
+          for (const arg of op.args) {
+            if (arg.kind === 'value') markNonPureBitwise(arg.value);
+          }
           const compiled = source.resolvedFunctions.get(op.name);
           if (!compiled || compiled.fn === undefined) return false;
           if (op.args.length > 4 || op.args.some((arg) => arg.kind !== 'value')) return false;
@@ -811,6 +1162,7 @@ function analyzeEntryForWasm(
             if (fn.returns?.kind === 'number') returnKind = STATE_KIND_NUMBER;
             else if (fn.returns?.kind === 'bool') returnKind = STATE_KIND_BOOL;
             else return false;
+            if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
           }
           for (const name of compiled.body.writeStates) {
             if (binding.entryBlockedStates?.has(name) && !tracksEntryBlockedState(binding, name)) {
@@ -844,7 +1196,7 @@ function analyzeEntryForWasm(
               if (!touchedSlots.includes(idx)) touchedSlots.push(idx);
             }
           }
-          const callsHostFn = isHelperCallsHost(compiled.body);
+          const callsHostFn = nameCallsHost(fn, op.name);
           if (callsHostFn || compiled.body.writeStates.has(binding.pc.name)) {
             writesDynamicPc = true;
           }
@@ -872,24 +1224,30 @@ function analyzeEntryForWasm(
             };
             if (!scanGuardedRegion(guarded.preamble)) return false;
           }
-          pendingHelpers.push({
-            name: op.name,
-            compiled,
-            paramKinds,
-            returnKind,
-            touchedSlots,
-            writtenMemIndices,
-          });
+          if (!pendingHelperSet.has(op.name)) {
+            pendingHelperSet.add(op.name);
+            pendingHelpers.push({
+              name: op.name,
+              compiled,
+              paramKinds,
+              returnKind,
+              touchedSlots,
+              writtenMemIndices,
+            });
+          }
           break;
         }
         case 'elapse':
           hasDuration = true;
           if (!foldCtx.constants.has(op.duration)) dynamicDuration = true;
+          markNonPureBitwise(op.duration);
           break;
         case 'redirect':
           hasDuration = true;
           writesDynamicPc = true;
           if (!foldCtx.constants.has(op.delay)) dynamicDuration = true;
+          markNonPureBitwise(op.target);
+          markNonPureBitwise(op.delay);
           break;
         case 'stop':
           stopSeen = true;
@@ -897,6 +1255,7 @@ function analyzeEntryForWasm(
         case 'yield':
           if (!allowYield && region !== bodyRegion) return false;
           hasDuration = true;
+          lastYieldPromo = ssaPromo.get(op.value) ?? PROMO_NONE;
           break;
         default:
           return false;
@@ -905,124 +1264,21 @@ function analyzeEntryForWasm(
     return true;
   };
 
-  // Validate state kinds on `write` operations properly: track value types across SSA ids.
-  const valueKinds = new Map<number, StateValueKind>();
-  const recordValueTypes = (region: RegionIR): boolean => {
-    for (const op of region.operations) {
-      if (source.deadOps.has(op)) continue;
-      if ('result' in op && !isValueUsed(source.usedValues, op.result) && isPureEliminableOp(op)) {
-        continue;
-      }
-      if ('result' in op && 'type' in op) {
-        if (op.type.kind === 'bool') valueKinds.set(op.result, STATE_KIND_BOOL);
-        else if (op.type.kind === 'number') valueKinds.set(op.result, STATE_KIND_NUMBER);
-      }
-      switch (op.kind) {
-        case 'write': {
-          const idx = binding.states.get(op.name)!;
-          const vKind = valueKinds.get(op.value) ?? STATE_KIND_NUMBER;
-          if (!addState(idx, vKind, false, true)) return false;
-          break;
-        }
-        case 'if': {
-          const cond = foldedBool(foldCtx, op.condition);
-          if (cond !== undefined) {
-            const live = cond ? op.yes : op.no;
-            if (live && !recordValueTypes(live)) return false;
-          } else {
-            if (!recordValueTypes(op.yes)) return false;
-            if (op.no && !recordValueTypes(op.no)) return false;
-          }
-          break;
-        }
-        case 'select': {
-          const cond = foldedBool(foldCtx, op.condition);
-          if (cond !== undefined) {
-            const live = cond ? op.yes.body : op.no.body;
-            if (!recordValueTypes(live)) return false;
-          } else {
-            if (!recordValueTypes(op.yes.body)) return false;
-            if (!recordValueTypes(op.no.body)) return false;
-          }
-          break;
-        }
-        case 'and':
-        case 'or':
-          if (!recordValueTypes(op.right.body)) return false;
-          break;
-        case 'match':
-          for (const arm of op.arms) if (!recordValueTypes(arm.body)) return false;
-          if (op.otherwise && !recordValueTypes(op.otherwise)) return false;
-          break;
-        default:
-          break;
-      }
-    }
-    return true;
-  };
-
   const bodyRegion: RegionIR = { operations: source.operations };
-  if (!checkRegion(bodyRegion, false)) return undefined;
-  if (!recordValueTypes(bodyRegion)) return undefined;
-  if (!hasDuration && !stopSeen) return undefined;
+  if (!checkRegion(bodyRegion, false)) return null;
+  if (!hasDuration && !stopSeen) return null;
 
+  let delayPendingActiveSlot: number | undefined;
   if (delay !== undefined && delay.pending !== undefined) {
-    const activeKind = stateSnapshot.get(delay.pending.active) ?? STATE_KIND_NUMBER;
-    if (!addState(delay.pending.active, activeKind, true, false)) return undefined;
-  }
-
-  // Merge validated state/resource requirements into the shard collector.
-  try {
-    for (const s of pendingStates) {
-      ensureStateLocal(collector, s.slot, s.kind, s.read, s.write);
-    }
-  } catch {
-    return undefined;
-  }
-
-  for (const pinIdx of pendingPins) {
-    if (!collector.pinLocalMap.has(pinIdx)) {
-      collector.pinLocalMap.set(pinIdx, collector.pinIndices.length);
-      collector.pinIndices.push(pinIdx);
-    }
-  }
-  for (const pinName of pendingHostPins) {
-    if (!collector.hostPinMap.has(pinName)) {
-      collector.hostPinMap.set(pinName, collector.hostPinNames.length);
-      collector.hostPinNames.push(pinName);
-    }
-  }
-  for (const r of pendingResistors) {
-    if (!collector.resistorMap.has(r.slot)) {
-      collector.resistorMap.set(r.slot, collector.resistors.length);
-      collector.resistors.push(r);
-    }
-  }
-  for (const h of pendingHelpers) {
-    if (!collector.helperMap.has(h.name)) {
-      const idx = collector.helpers.length;
-      collector.helperMap.set(h.name, idx);
-      collector.helperRawList.push(h);
-      // placeholder meta; finalized after all shard state slots are assigned
-      collector.helpers.push({
-        run: h.compiled.run,
-        paramKinds: h.paramKinds,
-        returnKind: h.returnKind,
-        callsHost: false,
-        usesTime: h.compiled.body.readStates.size > 0, // overwritten in finalization
-        touchedLocalIndices: [],
-        writtenMemIndices: h.writtenMemIndices,
-      });
-    }
-  }
-  for (const msg of pendingMessages) {
-    if (!collector.messageMap.has(msg)) {
-      collector.messageMap.set(msg, collector.messages.length);
-      collector.messages.push(msg);
+    const activeSlot = delay.pending.active;
+    const activeReq = stateMap.get(activeSlot);
+    if (activeReq !== undefined) {
+      activeReq.read = true;
+    } else {
+      delayPendingActiveSlot = activeSlot;
     }
   }
 
-  // Compute static entry barrier masks matching Instruction.emitBarrier
   const computeBarrier = (
     written: ReadonlySet<number>,
     names: ReadonlySet<string> | undefined,
@@ -1043,16 +1299,16 @@ function analyzeEntryForWasm(
   };
 
   return {
-    entry,
     source,
     fold: foldCtx,
     delay,
+    delayPendingActiveSlot,
     readsTime,
     dynamicDuration,
     writesDynamicPc,
-    hasPause: entry.duration !== undefined && !entry.stop && !entry.isolated,
-    resumeId: entry.resumeId,
     hasStateReloadOp,
+    hasDuration,
+    stopSeen,
     writtenStateSlots,
     helperWrittenSlots,
     writtenMemories,
@@ -1068,7 +1324,145 @@ function analyzeEntryForWasm(
       binding.memories,
       (name) => tracksCodeWrite(binding, name),
     ),
+    pendingStates: [...stateMap.values()],
+    pendingPins,
+    pendingHostPins,
+    pendingResistors,
+    pendingHelpers,
+    pendingMessages,
+    constLoads,
+    promo: {
+      writes: promoWrites,
+      readByPureBitwise: [...readByPureBitwiseSet],
+      readByCompareOrBitwise: [...readByCompareOrBitwiseSet],
+      readByNonPureBitwise: [...readByNonPureBitwiseSet],
+      compareChecks,
+    },
   };
+}
+
+function mergeCachedEntryIntoCollector(
+  entry: Instruction,
+  cached: CachedEntryAnalysis,
+  collector: ShardCollector,
+): EntryMeta | undefined {
+  for (let i = 0; i < cached.pendingStates.length; i++) {
+    const req = cached.pendingStates[i]!;
+    const existingLocal = collector.stateLocalMap.get(req.slot);
+    if (existingLocal !== undefined && collector.stateKinds[existingLocal] !== req.kind) {
+      return undefined;
+    }
+  }
+  for (let i = 0; i < cached.pendingStates.length; i++) {
+    const req = cached.pendingStates[i]!;
+    ensureStateLocal(collector, req.slot, req.kind, req.read, req.write);
+  }
+  if (cached.delayPendingActiveSlot !== undefined) {
+    const activeSlot = cached.delayPendingActiveSlot;
+    const existingLocal = collector.stateLocalMap.get(activeSlot);
+    const activeKind =
+      existingLocal !== undefined ? collector.stateKinds[existingLocal]! : STATE_KIND_NUMBER;
+    ensureStateLocal(collector, activeSlot, activeKind, true, false);
+  }
+
+  for (let i = 0; i < cached.pendingPins.length; i++) {
+    const pinIdx = cached.pendingPins[i]!;
+    if (!collector.pinLocalMap.has(pinIdx)) {
+      collector.pinLocalMap.set(pinIdx, collector.pinIndices.length);
+      collector.pinIndices.push(pinIdx);
+    }
+  }
+  for (let i = 0; i < cached.pendingHostPins.length; i++) {
+    const pinName = cached.pendingHostPins[i]!;
+    if (!collector.hostPinMap.has(pinName)) {
+      collector.hostPinMap.set(pinName, collector.hostPinNames.length);
+      collector.hostPinNames.push(pinName);
+    }
+  }
+  for (let i = 0; i < cached.pendingResistors.length; i++) {
+    const r = cached.pendingResistors[i]!;
+    if (!collector.resistorMap.has(r.slot)) {
+      collector.resistorMap.set(r.slot, collector.resistors.length);
+      collector.resistors.push(r);
+    }
+  }
+  for (let i = 0; i < cached.pendingHelpers.length; i++) {
+    const h = cached.pendingHelpers[i]!;
+    if (!collector.helperMap.has(h.name)) {
+      const idx = collector.helpers.length;
+      collector.helperMap.set(h.name, idx);
+      collector.helperRawList.push(h);
+      collector.helpers.push({
+        run: h.compiled.run,
+        paramKinds: h.paramKinds,
+        returnKind: h.returnKind,
+        callsHost: false,
+        usesTime: h.compiled.body.readStates.size > 0,
+        touchedLocalIndices: [],
+        writtenMemIndices: h.writtenMemIndices,
+      });
+    }
+  }
+  for (let i = 0; i < cached.pendingMessages.length; i++) {
+    const msg = cached.pendingMessages[i]!;
+    if (!collector.messageMap.has(msg)) {
+      collector.messageMap.set(msg, collector.messages.length);
+      collector.messages.push(msg);
+    }
+  }
+
+  return {
+    entry,
+    source: cached.source,
+    fold: cached.fold,
+    delay: cached.delay,
+    readsTime: cached.readsTime,
+    dynamicDuration: cached.dynamicDuration,
+    writesDynamicPc: cached.writesDynamicPc,
+    hasPause: entry.duration !== undefined && !entry.stop && !entry.isolated,
+    resumeId: entry.resumeId,
+    hasStateReloadOp: cached.hasStateReloadOp,
+    writtenStateSlots: cached.writtenStateSlots,
+    helperWrittenSlots: cached.helperWrittenSlots,
+    writtenMemories: cached.writtenMemories,
+    barrierStates: cached.barrierStates,
+    barrierMemories: cached.barrierMemories,
+    constLoads: cached.constLoads,
+    promo: cached.promo,
+  };
+}
+
+function analyzeEntryForWasm(
+  entry: Instruction,
+  collector: ShardCollector,
+  nameCallsHost: (fn: DirectFunctionIR, name: string) => boolean,
+): EntryMeta | undefined {
+  const source = entry.wasmSource;
+  if (
+    source === undefined ||
+    entry.isolated ||
+    entry.suffix.length > 0 ||
+    source.requiresBatchFallback
+  ) {
+    return undefined;
+  }
+
+  const { binding } = collector;
+  let perBinding = entryAnalysisCache.get(binding);
+  if (perBinding === undefined) {
+    perBinding = new WeakMap();
+    entryAnalysisCache.set(binding, perBinding);
+  }
+  const existing = perBinding.get(entry);
+  let cached: CachedEntryAnalysis | null;
+  if (existing !== undefined && existing.source === source) {
+    cached = existing.analysis;
+  } else {
+    cached = analyzeEntryForBinding(entry, source, binding, nameCallsHost);
+    perBinding.set(entry, { source, analysis: cached });
+  }
+  if (cached === null) return undefined;
+  return mergeCachedEntryIntoCollector(entry, cached, collector);
 }
 
 /** Compiler context for emitting the single Wasm `step` function across eligible entries. */
@@ -4112,9 +4506,13 @@ const isI32Const = (v: unknown): boolean =>
 const isNonNegI32Mask = (v: unknown): boolean =>
   typeof v === 'number' && Number.isInteger(v) && (v | 0) >= 0;
 
-const PROMOTE_FLAG_U32 = 1;
-const PROMOTE_FLAG_I32 = 2;
-const PROMOTE_FLAG_CONCRETE = 4;
+const depsHold = (deps: readonly number[] | null, allowed: ReadonlySet<number>): boolean => {
+  if (deps === null) return false;
+  for (let i = 0; i < deps.length; i++) {
+    if (!allowed.has(deps[i]!)) return false;
+  }
+  return true;
+};
 
 function promoteInt32StateSlots(metas: readonly EntryMeta[], collector: ShardCollector): void {
   const { binding } = collector;
@@ -4143,324 +4541,197 @@ function promoteInt32StateSlots(metas: readonly EntryMeta[], collector: ShardCol
   if (u32Slots.size === 0 && i32Slots.size === 0) return;
 
   const writtenInShard = new Set<number>();
-  const concreteU32Write = new Set<number>();
-  const concreteI32Write = new Set<number>();
   const readByPureBitwise = new Set<number>();
   const readByCompareOrBitwise = new Set<number>();
   const readByNonPureBitwise = new Set<number>();
-  const entryReadSlots: Set<number>[] = new Array(metas.length);
+  const u32WritesBySlot = new Map<number, PromoWrite[]>();
+  const i32WritesBySlot = new Map<number, PromoWrite[]>();
+  const u32Dependents = new Map<number, number[]>();
+  const i32Dependents = new Map<number, number[]>();
 
-  const ssaFlags = new Map<number, number>();
-  const ssaReadSlot = new Map<number, number>();
-
-  const runEntryPass = (
-    meta: EntryMeta,
-    isFirstPass: boolean,
-    readSet: Set<number> | undefined,
-    nextChanged: Set<number>,
-  ): void => {
-    ssaFlags.clear();
-    ssaReadSlot.clear();
-    const { constants } = meta.fold;
-
-    const markPureBitwise = (id: number): void => {
-      const slot = ssaReadSlot.get(id);
-      if (slot !== undefined) {
-        readByPureBitwise.add(slot);
-        readByCompareOrBitwise.add(slot);
-      }
-    };
-    const markCompareBitwise = (id: number): void => {
-      const slot = ssaReadSlot.get(id);
-      if (slot !== undefined) {
-        readByCompareOrBitwise.add(slot);
-        readByNonPureBitwise.add(slot);
-      }
-    };
-    const markNonPureBitwise = (id: number): void => {
-      const slot = ssaReadSlot.get(id);
-      if (slot !== undefined) readByNonPureBitwise.add(slot);
-    };
-
-    const walkRegion = (region: RegionIR): number => {
-      const ops = region.operations;
-      for (let i = 0; i < ops.length; i++) {
-        const op = ops[i]!;
-        if (meta.source.deadOps.has(op)) continue;
-        if (
-          'result' in op &&
-          !isValueUsed(meta.source.usedValues, op.result) &&
-          isPureEliminableOp(op)
-        ) {
-          continue;
-        }
-        let cFlags = 0;
-        if ('result' in op) {
-          const c = constants.get(op.result);
-          if (c !== undefined) {
-            if (isU32Const(c)) cFlags |= PROMOTE_FLAG_U32 | PROMOTE_FLAG_CONCRETE;
-            if (isI32Const(c)) cFlags |= PROMOTE_FLAG_I32 | PROMOTE_FLAG_CONCRETE;
+  const u32Queue: number[] = [];
+  const u32Queued = new Set<number>();
+  const enqueueU32 = (slot: number): void => {
+    if (u32Slots.delete(slot)) {
+      const deps = u32Dependents.get(slot);
+      if (deps !== undefined) {
+        for (let i = 0; i < deps.length; i++) {
+          const target = deps[i]!;
+          if (u32Slots.has(target) && !u32Queued.has(target)) {
+            u32Queued.add(target);
+            u32Queue.push(target);
           }
         }
-        switch (op.kind) {
-          case 'read':
-            if (op.resource === 'state') {
-              const slot = binding.states.get(op.name)!;
-              ssaReadSlot.set(op.result, slot);
-              if (readSet !== undefined) readSet.add(slot);
-              if (u32Slots.has(slot)) cFlags |= PROMOTE_FLAG_U32;
-              if (i32Slots.has(slot)) cFlags |= PROMOTE_FLAG_I32;
-              if (cFlags !== 0) ssaFlags.set(op.result, cFlags);
-            }
-            break;
-          case 'unary':
-            if (op.operator === 'bitNot') {
-              ssaFlags.set(op.result, cFlags | PROMOTE_FLAG_I32 | PROMOTE_FLAG_CONCRETE);
-              if (isFirstPass) markPureBitwise(op.value);
-            } else {
-              if (cFlags !== 0) ssaFlags.set(op.result, cFlags);
-              if (isFirstPass) markNonPureBitwise(op.value);
-            }
-            break;
-          case 'binary':
-            if (op.operator === 'shiftRightUnsigned') {
-              let f = cFlags | PROMOTE_FLAG_U32 | PROMOTE_FLAG_CONCRETE;
-              const rConst = constants.get(op.right);
-              if (
-                typeof rConst === 'number' &&
-                Number.isInteger(rConst) &&
-                ((rConst | 0) & 31) >= 1
-              ) {
-                f |= PROMOTE_FLAG_I32;
-              }
-              ssaFlags.set(op.result, f);
-              if (isFirstPass) {
-                markPureBitwise(op.left);
-                markPureBitwise(op.right);
-              }
-            } else if (op.operator === 'bitAnd') {
-              let f = cFlags | PROMOTE_FLAG_I32 | PROMOTE_FLAG_CONCRETE;
-              if (
-                isNonNegI32Mask(constants.get(op.left)) ||
-                isNonNegI32Mask(constants.get(op.right))
-              ) {
-                f |= PROMOTE_FLAG_U32;
-              }
-              ssaFlags.set(op.result, f);
-              if (isFirstPass) {
-                markPureBitwise(op.left);
-                markPureBitwise(op.right);
-              }
-            } else if (
-              op.operator === 'bitOr' ||
-              op.operator === 'bitXor' ||
-              op.operator === 'shiftLeft' ||
-              op.operator === 'shiftRight'
-            ) {
-              ssaFlags.set(op.result, cFlags | PROMOTE_FLAG_I32 | PROMOTE_FLAG_CONCRETE);
-              if (isFirstPass) {
-                markPureBitwise(op.left);
-                markPureBitwise(op.right);
-              }
-            } else if (
-              op.operator === 'equal' ||
-              op.operator === 'notEqual' ||
-              op.operator === 'lessThan' ||
-              op.operator === 'lessThanOrEqual' ||
-              op.operator === 'greaterThan' ||
-              op.operator === 'greaterThanOrEqual'
-            ) {
-              if (isFirstPass) {
-                const rf = ssaFlags.get(op.right) ?? 0;
-                const rc = constants.get(op.right);
-                if (
-                  (rf & (PROMOTE_FLAG_U32 | PROMOTE_FLAG_I32)) !== 0 ||
-                  isU32Const(rc) ||
-                  isI32Const(rc)
-                ) {
-                  markCompareBitwise(op.left);
-                } else {
-                  markNonPureBitwise(op.left);
-                }
-                const lf = ssaFlags.get(op.left) ?? 0;
-                const lc = constants.get(op.left);
-                if (
-                  (lf & (PROMOTE_FLAG_U32 | PROMOTE_FLAG_I32)) !== 0 ||
-                  isU32Const(lc) ||
-                  isI32Const(lc)
-                ) {
-                  markCompareBitwise(op.right);
-                } else {
-                  markNonPureBitwise(op.right);
-                }
-              }
-            } else {
-              if (cFlags !== 0) ssaFlags.set(op.result, cFlags);
-              if (isFirstPass) {
-                markNonPureBitwise(op.left);
-                markNonPureBitwise(op.right);
-              }
-            }
-            break;
-          case 'load8':
-          case 'load16le':
-          case 'load16be':
-            ssaFlags.set(
-              op.result,
-              cFlags | PROMOTE_FLAG_U32 | PROMOTE_FLAG_I32 | PROMOTE_FLAG_CONCRETE,
-            );
-            if (isFirstPass) markNonPureBitwise(op.offset);
-            break;
-          case 'load32le':
-          case 'load32be':
-            ssaFlags.set(op.result, cFlags | PROMOTE_FLAG_U32 | PROMOTE_FLAG_CONCRETE);
-            if (isFirstPass) markNonPureBitwise(op.offset);
-            break;
-          case 'store8':
-          case 'store16le':
-          case 'store16be':
-          case 'store32le':
-          case 'store32be':
-            if (isFirstPass) {
-              markNonPureBitwise(op.offset);
-              markNonPureBitwise(op.value);
-            }
-            break;
-          case 'write': {
-            const slot = binding.states.get(op.name)!;
-            if (isFirstPass) writtenInShard.add(slot);
-            const vf = ssaFlags.get(op.value) ?? 0;
-            if ((vf & PROMOTE_FLAG_U32) !== 0) {
-              if ((vf & PROMOTE_FLAG_CONCRETE) !== 0) concreteU32Write.add(slot);
-            } else if (u32Slots.delete(slot)) {
-              nextChanged.add(slot);
-            }
-            if ((vf & PROMOTE_FLAG_I32) !== 0) {
-              if ((vf & PROMOTE_FLAG_CONCRETE) !== 0) concreteI32Write.add(slot);
-            } else if (i32Slots.delete(slot)) {
-              nextChanged.add(slot);
-            }
-            break;
-          }
-          case 'select': {
-            if (isFirstPass) markNonPureBitwise(op.condition);
-            const cond = foldedBool(meta.fold, op.condition);
-            if (cond !== undefined) {
-              const taken = walkRegion(cond ? op.yes.body : op.no.body);
-              const f = op.type.kind === 'number' ? cFlags | taken : cFlags;
-              if (f !== 0) ssaFlags.set(op.result, f);
-            } else {
-              const yf = walkRegion(op.yes.body);
-              const nf = walkRegion(op.no.body);
-              const f = op.type.kind === 'number' ? cFlags | (yf & nf) : cFlags;
-              if (f !== 0) ssaFlags.set(op.result, f);
-            }
-            break;
-          }
-          case 'if': {
-            if (isFirstPass) markNonPureBitwise(op.condition);
-            const cond = foldedBool(meta.fold, op.condition);
-            if (cond !== undefined) {
-              const live = cond ? op.yes : op.no;
-              if (live) walkRegion(live);
-            } else {
-              walkRegion(op.yes);
-              if (op.no) walkRegion(op.no);
-            }
-            break;
-          }
-          case 'and':
-          case 'or':
-            if (isFirstPass) markNonPureBitwise(op.left);
-            walkRegion(op.right.body);
-            break;
-          case 'match':
-            if (isFirstPass) markNonPureBitwise(op.value);
-            for (const arm of op.arms) walkRegion(arm.body);
-            if (op.otherwise) walkRegion(op.otherwise);
-            break;
-          case 'numeric':
-            if (isFirstPass) for (const a of op.args) markNonPureBitwise(a);
-            break;
-          case 'local':
-            if (isFirstPass) markNonPureBitwise(op.initial);
-            break;
-          case 'localWrite':
-          case 'writeIntent':
-            if (isFirstPass) markNonPureBitwise(op.value);
-            break;
-          case 'resistor':
-            if (isFirstPass) markNonPureBitwise(op.resistance);
-            break;
-          case 'combineIntents':
-            if (isFirstPass) for (const v of op.values) markNonPureBitwise(v);
-            break;
-          case 'assert':
-            if (isFirstPass) markNonPureBitwise(op.condition);
-            break;
-          case 'call':
-          case 'callValue':
-            if (isFirstPass) {
-              for (const arg of op.args) {
-                if (arg.kind === 'value') markNonPureBitwise(arg.value);
-              }
-            }
-            break;
-          case 'redirect':
-            if (isFirstPass) {
-              markNonPureBitwise(op.target);
-              markNonPureBitwise(op.delay);
-            }
-            break;
-          case 'elapse':
-            if (isFirstPass) markNonPureBitwise(op.duration);
-            break;
-          case 'yield':
-            return ssaFlags.get(op.value) ?? 0;
-          default:
-            if (cFlags !== 0 && 'result' in op) ssaFlags.set(op.result, cFlags);
-            break;
-        }
       }
-      return 0;
-    };
-
-    walkRegion({ operations: meta.source.operations });
+    }
   };
 
-  let changedSlots = new Set<number>();
-  for (let i = 0; i < metas.length; i++) {
-    const readSet = new Set<number>();
-    entryReadSlots[i] = readSet;
-    runEntryPass(metas[i]!, true, readSet, changedSlots);
-  }
-
-  while (changedSlots.size > 0) {
-    const nextChanged = new Set<number>();
-    for (let i = 0; i < metas.length; i++) {
-      const reads = entryReadSlots[i]!;
-      let touchesChanged = false;
-      for (const s of changedSlots) {
-        if (reads.has(s)) {
-          touchesChanged = true;
-          break;
+  const i32Queue: number[] = [];
+  const i32Queued = new Set<number>();
+  const enqueueI32 = (slot: number): void => {
+    if (i32Slots.delete(slot)) {
+      const deps = i32Dependents.get(slot);
+      if (deps !== undefined) {
+        for (let i = 0; i < deps.length; i++) {
+          const target = deps[i]!;
+          if (i32Slots.has(target) && !i32Queued.has(target)) {
+            i32Queued.add(target);
+            i32Queue.push(target);
+          }
         }
       }
-      if (!touchesChanged) continue;
-      runEntryPass(metas[i]!, false, undefined, nextChanged);
     }
-    changedSlots = nextChanged;
+  };
+
+  for (let m = 0; m < metas.length; m++) {
+    const promo = metas[m]!.promo;
+    for (let i = 0; i < promo.readByPureBitwise.length; i++) {
+      readByPureBitwise.add(promo.readByPureBitwise[i]!);
+    }
+    for (let i = 0; i < promo.readByCompareOrBitwise.length; i++) {
+      readByCompareOrBitwise.add(promo.readByCompareOrBitwise[i]!);
+    }
+    for (let i = 0; i < promo.readByNonPureBitwise.length; i++) {
+      readByNonPureBitwise.add(promo.readByNonPureBitwise[i]!);
+    }
+    for (let i = 0; i < promo.writes.length; i++) {
+      const w = promo.writes[i]!;
+      const slot = w.slot;
+      writtenInShard.add(slot);
+      if (u32Slots.has(slot)) {
+        if (!depsHold(w.expr.u32Deps, u32Slots)) {
+          u32Slots.delete(slot);
+        } else {
+          let list = u32WritesBySlot.get(slot);
+          if (list === undefined) {
+            list = [];
+            u32WritesBySlot.set(slot, list);
+          }
+          list.push(w);
+          const deps = w.expr.u32Deps!;
+          for (let d = 0; d < deps.length; d++) {
+            const dep = deps[d]!;
+            let rev = u32Dependents.get(dep);
+            if (rev === undefined) {
+              rev = [];
+              u32Dependents.set(dep, rev);
+            }
+            if (!rev.includes(slot)) rev.push(slot);
+          }
+        }
+      }
+      if (i32Slots.has(slot)) {
+        if (!depsHold(w.expr.i32Deps, i32Slots)) {
+          i32Slots.delete(slot);
+        } else {
+          let list = i32WritesBySlot.get(slot);
+          if (list === undefined) {
+            list = [];
+            i32WritesBySlot.set(slot, list);
+          }
+          list.push(w);
+          const deps = w.expr.i32Deps!;
+          for (let d = 0; d < deps.length; d++) {
+            const dep = deps[d]!;
+            let rev = i32Dependents.get(dep);
+            if (rev === undefined) {
+              rev = [];
+              i32Dependents.set(dep, rev);
+            }
+            if (!rev.includes(slot)) rev.push(slot);
+          }
+        }
+      }
+    }
   }
+
+  for (const [dep, targets] of u32Dependents) {
+    if (!u32Slots.has(dep)) {
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i]!;
+        if (u32Slots.has(target) && !u32Queued.has(target)) {
+          u32Queued.add(target);
+          u32Queue.push(target);
+        }
+      }
+    }
+  }
+  while (u32Queue.length > 0) {
+    const slot = u32Queue.pop()!;
+    u32Queued.delete(slot);
+    if (!u32Slots.has(slot)) continue;
+    const writes = u32WritesBySlot.get(slot);
+    if (writes === undefined) continue;
+    for (let i = 0; i < writes.length; i++) {
+      if (!depsHold(writes[i]!.expr.u32Deps, u32Slots)) {
+        enqueueU32(slot);
+        break;
+      }
+    }
+  }
+
+  for (const [dep, targets] of i32Dependents) {
+    if (!i32Slots.has(dep)) {
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i]!;
+        if (i32Slots.has(target) && !i32Queued.has(target)) {
+          i32Queued.add(target);
+          i32Queue.push(target);
+        }
+      }
+    }
+  }
+  while (i32Queue.length > 0) {
+    const slot = i32Queue.pop()!;
+    i32Queued.delete(slot);
+    if (!i32Slots.has(slot)) continue;
+    const writes = i32WritesBySlot.get(slot);
+    if (writes === undefined) continue;
+    for (let i = 0; i < writes.length; i++) {
+      if (!depsHold(writes[i]!.expr.i32Deps, i32Slots)) {
+        enqueueI32(slot);
+        break;
+      }
+    }
+  }
+
+  for (let m = 0; m < metas.length; m++) {
+    const checks = metas[m]!.promo.compareChecks;
+    for (let i = 0; i < checks.length; i++) {
+      const c = checks[i]!;
+      readByNonPureBitwise.add(c.slot);
+      if (depsHold(c.u32Deps, u32Slots) || depsHold(c.i32Deps, i32Slots)) {
+        readByCompareOrBitwise.add(c.slot);
+      }
+    }
+  }
+
+  const hasConcreteU32Write = (slot: number): boolean => {
+    const list = u32WritesBySlot.get(slot);
+    if (list === undefined) return false;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]!.expr.concreteU32) return true;
+    }
+    return false;
+  };
+  const hasConcreteI32Write = (slot: number): boolean => {
+    const list = i32WritesBySlot.get(slot);
+    if (list === undefined) return false;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]!.expr.concreteI32) return true;
+    }
+    return false;
+  };
 
   for (let i = 0; i < collector.stateSlots.length; i++) {
     const slot = collector.stateSlots[i]!;
     if (collector.stateKinds[i] !== STATE_KIND_NUMBER || excluded.has(slot)) continue;
     if (writtenInShard.has(slot)) {
-      if (u32Slots.has(slot) && (readByCompareOrBitwise.has(slot) || concreteU32Write.has(slot))) {
+      if (u32Slots.has(slot) && (readByCompareOrBitwise.has(slot) || hasConcreteU32Write(slot))) {
         collector.stateKinds[i] = STATE_KIND_U32;
       } else if (
         i32Slots.has(slot) &&
-        (readByCompareOrBitwise.has(slot) || concreteI32Write.has(slot))
+        (readByCompareOrBitwise.has(slot) || hasConcreteI32Write(slot))
       ) {
         collector.stateKinds[i] = STATE_KIND_I32;
       }
@@ -4605,12 +4876,7 @@ export function compileWasmShardArtifact(
 
   const metas: EntryMeta[] = [];
   for (const entry of orderedEntries) {
-    const meta = analyzeEntryForWasm(entry, collector, (inst) => {
-      for (const [fnName, compiled] of entry.wasmSource?.resolvedFunctions ?? []) {
-        if (compiled.body === inst && compiled.fn) return nameCallsHost(compiled.fn, fnName);
-      }
-      return true;
-    });
+    const meta = analyzeEntryForWasm(entry, collector, nameCallsHost);
     if (meta !== undefined) metas.push(meta);
   }
 
@@ -4628,8 +4894,6 @@ export function compileWasmShardArtifact(
       const localIdx = collector.stateLocalMap.get(slot);
       if (localIdx !== undefined) touchedLocalIndices.push(localIdx);
     }
-    const usesTime = callsHost || raw.compiled.body.readStates.size >= 0; // Safe conservative: F.time check in runtime or inspect `now`
-    // Actually check if fn body contains `now`:
     const regionUsesTime = (r: RegionIR): boolean =>
       r.operations.some(
         (op) =>
@@ -4638,7 +4902,6 @@ export function compileWasmShardArtifact(
           (op.kind === 'select' && (regionUsesTime(op.yes.body) || regionUsesTime(op.no.body))) ||
           ((op.kind === 'and' || op.kind === 'or') && regionUsesTime(op.right.body)),
       );
-    void usesTime;
     collector.helpers[i] = {
       run: raw.compiled.run,
       paramKinds: raw.paramKinds,
@@ -4650,82 +4913,19 @@ export function compileWasmShardArtifact(
     };
   }
 
-  // Collect constant-offset non-code loads (kept coherent across memStore/callHelper/writeCode/settle).
+  // Merge per-entry pre-collected constant-offset loads without re-walking the IR.
   const constMemLoads: WasmConstMemLoad[] = [];
   const constMemMap = new Map<string, number>();
-  const collectConstLoads = (region: RegionIR, meta: EntryMeta): void => {
-    for (const op of region.operations) {
-      if (meta.source.deadOps.has(op)) continue;
-      if (
-        'result' in op &&
-        !isValueUsed(meta.source.usedValues, op.result) &&
-        isPureEliminableOp(op)
-      ) {
-        continue;
-      }
-      if (
-        op.kind === 'load8' ||
-        op.kind === 'load16le' ||
-        op.kind === 'load16be' ||
-        op.kind === 'load32le' ||
-        op.kind === 'load32be'
-      ) {
-        if (op.memory.kind === 'memory') {
-          const memName = op.memory.name;
-          const memIdx = binding.memories.get(memName);
-          const off = meta.fold.constants.get(op.offset);
-          const size: 1 | 2 | 4 = op.kind === 'load8' ? 1 : op.kind.startsWith('load16') ? 2 : 4;
-          const memLen = binding.memoryLengths?.get(memName);
-          if (
-            validIndex(memIdx) &&
-            typeof off === 'number' &&
-            Number.isSafeInteger(off) &&
-            off >= 0 &&
-            memLen !== undefined &&
-            off + size <= memLen
-          ) {
-            const little = op.kind.endsWith('le');
-            const key = `${memIdx}:${off}:${size}:${little ? 1 : 0}`;
-            if (!constMemMap.has(key)) {
-              constMemMap.set(key, constMemLoads.length);
-              const isCode = binding.codeMemories?.has(memName) === true;
-              constMemLoads.push({
-                memIdx,
-                offset: off,
-                size,
-                little,
-                ...(isCode ? { isCode } : {}),
-              });
-            }
-          }
-        }
-      } else if (op.kind === 'if') {
-        const cond = foldedBool(meta.fold, op.condition);
-        if (cond !== undefined) {
-          const live = cond ? op.yes : op.no;
-          if (live) collectConstLoads(live, meta);
-        } else {
-          collectConstLoads(op.yes, meta);
-          if (op.no) collectConstLoads(op.no, meta);
-        }
-      } else if (op.kind === 'select') {
-        const cond = foldedBool(meta.fold, op.condition);
-        if (cond !== undefined) {
-          collectConstLoads(cond ? op.yes.body : op.no.body, meta);
-        } else {
-          collectConstLoads(op.yes.body, meta);
-          collectConstLoads(op.no.body, meta);
-        }
-      } else if (op.kind === 'and' || op.kind === 'or') {
-        collectConstLoads(op.right.body, meta);
-      } else if (op.kind === 'match') {
-        for (const arm of op.arms) collectConstLoads(arm.body, meta);
-        if (op.otherwise) collectConstLoads(op.otherwise, meta);
+  for (let m = 0; m < metas.length; m++) {
+    const loads = metas[m]!.constLoads;
+    for (let i = 0; i < loads.length; i++) {
+      const spec = loads[i]!;
+      const key = `${spec.memIdx}:${spec.offset}:${spec.size}:${spec.little ? 1 : 0}`;
+      if (!constMemMap.has(key)) {
+        constMemMap.set(key, constMemLoads.length);
+        constMemLoads.push(spec);
       }
     }
-  };
-  for (const meta of metas) {
-    collectConstLoads({ operations: meta.source.operations }, meta);
   }
 
   // Compute linear memory offsets
