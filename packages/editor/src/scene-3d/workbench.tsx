@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Emitter, type Disposable } from '@mica-js/core/lifecycle';
+import { Emitter, type Disposable, type Event } from '@mica-js/core/lifecycle';
 import type { DeviceLock, DevicePropertyDescriptor, PropertyValue } from '@mica-js/document/fused';
 import type {
   Scene3DDocument,
@@ -12,6 +12,9 @@ import type {
 import type { RuntimeModelClient } from '@mica-js/sdk/fused';
 import {
   createView3DSession,
+  type PhysicsExternalWrench,
+  type PhysicsWorldPoseFrame,
+  type View3DPlacement,
   type View3DSession,
   type View3DSessionOptions,
 } from '@mica-js/sdk/view3d';
@@ -35,6 +38,7 @@ import type {
 } from '../workbench/types';
 import {
   openScene3DSession,
+  resolveScene3DPhysics,
   SCENE_NAME_MAX_LENGTH,
   sceneNameProblem,
   uniqueSceneName,
@@ -58,9 +62,13 @@ import {
   type Scene3DTool,
   type Scene3DWaypointPoint,
 } from './viewport';
+import type { WireStyle } from './wiring';
 
 export interface Scene3DRun {
   getModel(instanceId: string): RuntimeModelClient | undefined;
+  readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
+  readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
+  applyExternalWrench?(wrench: PhysicsExternalWrench): void;
   dispose(): void | Promise<void>;
 }
 
@@ -78,7 +86,10 @@ export interface Scene3DWorkbenchOptions extends Omit<
   readonly theme?: WorkbenchTheme;
   readonly contributions?: IWorkbenchContributions<Scene3DWorkbenchExtensionContext>;
   readonly templates?: readonly Scene3DTemplate[];
-  readonly startRun?: (document: Scene3DDocument) => Promise<Scene3DRun>;
+  readonly startRun?: (
+    document: Scene3DDocument,
+    placements: ReadonlyMap<string, View3DPlacement>,
+  ) => Promise<Scene3DRun>;
 }
 
 export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
@@ -97,6 +108,11 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
     string
   >;
   'scene3d.disconnect': IWorkbenchCommand<{ readonly id: string }>;
+  'scene3d.setWireColor': IWorkbenchCommand<{
+    readonly id: string;
+    /** `#RRGGBB` wire color; an empty string or omission clears the override. */
+    readonly color?: string;
+  }>;
   'scene3d.addWaypoint': IWorkbenchCommand<{
     readonly id: string;
     readonly positionMm: Scene3DWaypointPoint;
@@ -217,6 +233,7 @@ export async function createScene3DWorkbench(
   const failed = new Emitter<IWorkbenchOperationFailure>();
   let document = session.document;
   let activeRun: Scene3DRun | undefined;
+  let activePoseSub: Disposable | undefined;
   let previewSession: View3DSession<RenderScene> | undefined;
   let disposed = false;
   let busy = false;
@@ -303,7 +320,7 @@ export async function createScene3DWorkbench(
   async function start(restart: boolean) {
     const factory = options.startRun;
     if (factory === undefined) throw new Error('宿主未提供运行会话');
-    const next = await factory(session.document);
+    const next = await factory(session.document, session.placements);
     try {
       if (disposed) throw new Error('工作台已关闭');
       const model = (id: string) => next.getModel(id);
@@ -318,11 +335,21 @@ export async function createScene3DWorkbench(
       return;
     }
     const old = activeRun;
+    activePoseSub?.dispose();
+    activePoseSub = undefined;
     activeRun = next;
+    if (next.onDidPoseFrame !== undefined && next.bodyOrder !== undefined) {
+      const order = next.bodyOrder;
+      activePoseSub = next.onDidPoseFrame((frame) => {
+        session.renderScene.applyBodyPoses(frame, order);
+      });
+    }
     await old?.dispose();
   }
 
   async function stop() {
+    activePoseSub?.dispose();
+    activePoseSub = undefined;
     await session.exitRun();
     const old = activeRun;
     activeRun = undefined;
@@ -512,6 +539,29 @@ export async function createScene3DWorkbench(
         }),
       );
     },
+    'scene3d.setWireColor': (params) => {
+      const { id, color } = params as { readonly id: string; readonly color?: string };
+      if (!session.document.connections.some((connection) => connection.id === id))
+        throw new Error(`找不到导线 ${id}`);
+      const trimmed = color?.trim() ?? '';
+      if (trimmed !== '' && !/^#[0-9a-f]{6}$/i.test(trimmed)) {
+        throw new Error('导线颜色必须为 #RRGGBB 格式');
+      }
+      return perform(() =>
+        session.replaceDocument({
+          ...session.document,
+          connections: session.document.connections.map((connection) => {
+            if (connection.id !== id) return connection;
+            if (trimmed === '') {
+              const rest = { ...connection };
+              delete rest.color;
+              return rest;
+            }
+            return { ...connection, color: trimmed };
+          }),
+        }),
+      );
+    },
     'scene3d.addWaypoint': (params) => {
       const { id, positionMm, index } = params as {
         readonly id: string;
@@ -598,6 +648,8 @@ export async function createScene3DWorkbench(
       disposed = true;
       abort.abort();
       subscription.dispose();
+      activePoseSub?.dispose();
+      activePoseSub = undefined;
       contentChanged.dispose();
       stateChanged.dispose();
       reported.dispose();
@@ -705,6 +757,7 @@ function Workbench({
   const [selection, setSelection] = useState<string>();
   const [tool, setTool] = useState<Scene3DTool>('select');
   const [camera, setCamera] = useState<Scene3DCamera>('perspective');
+  const [wireStyle, setWireStyle] = useState<WireStyle>('ribbon');
   const [draftPose, setDraftPose] = useState<Scene3DPose>();
   const [placement, setPlacement] = useState<
     | {
@@ -907,6 +960,10 @@ function Workbench({
   useLayoutEffect(() => {
     viewport.current?.setWiring(pendingWire, selectedWire);
   }, [pendingWire, selectedWire, scene]);
+  useLayoutEffect(() => {
+    viewport.current?.setWireStyle(wireStyle);
+    viewport.current?.setFloorY(resolveScene3DPhysics(document.physics).ground.yMm);
+  }, [wireStyle, document.physics, scene]);
   useLayoutEffect(() => {
     viewport.current?.setDebug(activeContainer === 'mica.debug' ? document.connections : undefined);
   }, [scene, activeContainer, document.connections]);
@@ -1374,26 +1431,26 @@ function Workbench({
                     <span className="mica-scene3d-tool-label">{title}</span>
                   </button>
                 ))}
-                {registry.toolbar
-                  .filter((item) => registry.visible(item))
-                  .map((item) => (
-                    <button
-                      type="button"
-                      key={item.id}
-                      title={item.title}
-                      aria-label={item.title}
-                      disabled={busy || placing !== undefined || !registry.enabled(item)}
-                      onClick={() => {
-                        setError(undefined);
-                        void Promise.resolve(item.execute(context)).catch(report);
-                      }}
-                    >
-                      {item.icon !== undefined && <Icon name={item.icon} />}
-                      <span className="mica-scene3d-tool-label">{item.title}</span>
-                    </button>
-                  ))}
               </>
             )}
+            {registry.toolbar
+              .filter((item) => registry.visible(item))
+              .map((item) => (
+                <button
+                  type="button"
+                  key={item.id}
+                  title={item.title}
+                  aria-label={item.title}
+                  disabled={busy || placing !== undefined || !registry.enabled(item)}
+                  onClick={() => {
+                    setError(undefined);
+                    void Promise.resolve(item.execute(context)).catch(report);
+                  }}
+                >
+                  {item.icon !== undefined && <Icon name={item.icon} />}
+                  <span className="mica-scene3d-tool-label">{item.title}</span>
+                </button>
+              ))}
           </div>
           {placing !== undefined && (
             <div className="mica-scene3d-placement" aria-label="器件放置">
@@ -1439,6 +1496,34 @@ function Workbench({
                   <span>
                     {`导线：${label(activeWire.from.instance)} · ${activeWire.from.contact} ↔ ${label(activeWire.to.instance)} · ${activeWire.to.contact}`}
                   </span>
+                  <WireColorInput
+                    wireId={activeWire.id}
+                    color={activeWire.color}
+                    disabled={busy}
+                    onCommit={(nextColor) => {
+                      setError(undefined);
+                      void controls
+                        .runCommand('scene3d.setWireColor', {
+                          id: activeWire.id,
+                          color: nextColor,
+                        })
+                        .catch((cause: unknown) => report(cause));
+                    }}
+                  />
+                  {activeWire.color !== undefined && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setError(undefined);
+                        void controls
+                          .runCommand('scene3d.setWireColor', { id: activeWire.id })
+                          .catch((cause: unknown) => report(cause));
+                      }}
+                    >
+                      默认色
+                    </button>
+                  )}
                   {activeWire.waypoints !== undefined && activeWire.waypoints.length > 0 && (
                     <button type="button" disabled={busy} onClick={() => resetRoute(activeWire.id)}>
                       自动布线
@@ -1451,7 +1536,9 @@ function Workbench({
                     取消选择
                   </button>
                   <span className="mica-scene3d-hint">
-                    拖箭头移动线段 · 拖动拐点调整 · 双击拐点删除 · 双击导线加拐点
+                    {wireStyle === 'ribbon'
+                      ? '拖动钉点理线 · 双击钉点删除 · 双击导线加钉点'
+                      : '拖箭头移动线段 · 拖动拐点调整 · 双击拐点删除 · 双击导线加拐点'}
                   </span>
                 </>
               ) : (
@@ -1510,6 +1597,15 @@ function Workbench({
             </button>
             <button type="button" onClick={() => viewport.current?.fit()}>
               适应
+            </button>
+            <button
+              type="button"
+              aria-pressed={wireStyle === 'ribbon'}
+              onClick={() =>
+                setWireStyle((current) => (current === 'ribbon' ? 'orthogonal' : 'ribbon'))
+              }
+            >
+              {wireStyle === 'ribbon' ? '柔性线' : '折线'}
             </button>
           </div>
         </div>
@@ -1668,6 +1764,8 @@ function Workbench({
                     <ul className="mica-scene3d-debug-legend">
                       <li>黄色标记 · 接线锚点</li>
                       <li>青色箭头 · 采样方向</li>
+                      <li>绿色线框 · 碰撞体</li>
+                      <li>橙/紫箭头 · 铰链/平移关节轴</li>
                     </ul>
                     <h3>关节</h3>
                     {!running && <p>运行场景后可预览铰链转动。</p>}
@@ -1689,6 +1787,8 @@ function Workbench({
                                   : 0;
                               return joint.kind === 'fixed' ? (
                                 <div key={joint.id}>{joint.id} · 固定</div>
+                              ) : joint.kind === 'slide' ? (
+                                <div key={joint.id}>{joint.id} · 平移</div>
                               ) : (
                                 <label key={joint.id} className="mica-scene3d-joint">
                                   <span>
@@ -1737,6 +1837,63 @@ function Workbench({
         />
       </div>
     </section>
+  );
+}
+
+function WireColorInput({
+  wireId,
+  color,
+  disabled,
+  onCommit,
+}: {
+  readonly wireId: string;
+  readonly color: string | undefined;
+  readonly disabled: boolean;
+  readonly onCommit: (nextColor: string) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [draft, setDraft] = useState<string>();
+  const latest = useRef({ color, onCommit });
+  latest.current = { color, onCommit };
+
+  useLayoutEffect(() => {
+    setDraft(undefined);
+  }, [wireId, color]);
+
+  useLayoutEffect(() => {
+    const element = inputRef.current;
+    if (element === null) return;
+    const handleNativeChange = () => {
+      const value = element.value;
+      setDraft(undefined);
+      if (value !== (latest.current.color ?? '#d9d9d9')) {
+        latest.current.onCommit(value);
+      }
+    };
+    element.addEventListener('change', handleNativeChange);
+    return () => element.removeEventListener('change', handleNativeChange);
+  }, []);
+
+  const displayed = draft ?? color ?? '#d9d9d9';
+  return (
+    <label className="mica-scene3d-wire-color" title="导线颜色">
+      <span>颜色</span>
+      <input
+        ref={inputRef}
+        type="color"
+        aria-label="导线颜色"
+        value={displayed}
+        disabled={disabled}
+        onChange={(event) => setDraft(event.currentTarget.value)}
+        onBlur={() => {
+          if (draft !== undefined && draft !== (color ?? '#d9d9d9')) {
+            const next = draft;
+            setDraft(undefined);
+            onCommit(next);
+          }
+        }}
+      />
+    </label>
   );
 }
 

@@ -1,5 +1,7 @@
 import {
   Box3,
+  type BufferGeometry,
+  CatmullRomCurve3,
   CircleGeometry,
   ConeGeometry,
   CurvePath,
@@ -11,8 +13,10 @@ import {
   Mesh,
   MeshBasicMaterial,
   MeshPhysicalMaterial,
+  type Quaternion,
   QuadraticBezierCurve3,
   Raycaster,
+  RingGeometry,
   SphereGeometry,
   TubeGeometry,
   Vector3,
@@ -21,11 +25,26 @@ import {
 } from 'three';
 import type { Scene3DConnection, Scene3DContactEndpoint } from '@mica-js/document/scene-3d';
 import type { RenderScene } from './render-scene';
+import {
+  RIBBON_HALF_THICKNESS_MM,
+  RIBBON_HALF_WIDTH_MM,
+  RIBBON_PICK_RADIUS_MM,
+  RibbonWireSim,
+  createRibbonBufferGeometry,
+  sampleRelaxedRibbon,
+  updateRibbonBufferGeometry,
+  type RibbonAnchor,
+  type WireStyle,
+} from './wire-ribbon';
 
-const PAD_RADIUS_MM = 1.4;
-const PAD_LIFT_MM = 0.25;
-const HIT_RADIUS_MM = 6;
-const WIRE_RADIUS_MM = 0.45;
+export type { WireStyle };
+
+const PAD_RING_INNER_MM = 0.46;
+const PAD_RING_OUTER_MM = 0.66;
+const PAD_DOT_RADIUS_MM = 0.17;
+const PAD_LIFT_MM = 0.35;
+const HIT_RADIUS_MM = 2.2;
+const WIRE_RADIUS_MM = 0.55;
 const WIRE_PICK_RADIUS_MM = 1.8;
 const WIRE_CLEARANCE_MM = 2.5;
 export const WIRE_STUB_MM = 2.5;
@@ -42,9 +61,12 @@ const AXIS_COLORS: Record<RouteAxis, string> = {
   z: '#79c0ff',
 };
 const FAN_STEP_MM = 1.4;
-const PAD_COLOR = '#c8a34a';
-const HOVER_COLOR = '#f0e2b6';
-const HIGHLIGHT_COLOR = '#7fd4ff';
+const PAD_COLOR = '#9bd4ff';
+const HOVER_COLOR = '#ffffff';
+const HIGHLIGHT_COLOR = '#4dd8ff';
+const PAD_IDLE_OPACITY = 0.72;
+const PAD_HOVER_OPACITY = 0.96;
+const PAD_PENDING_OPACITY = 1;
 const WIRE_COLOR = '#d9d9d9';
 
 export type WiringTarget =
@@ -57,7 +79,8 @@ type WiringHit =
 
 interface Pad {
   readonly endpoint: Scene3DContactEndpoint;
-  readonly disc: Mesh;
+  readonly marker: Group;
+  readonly material: MeshBasicMaterial;
   readonly hit: Mesh;
 }
 
@@ -65,12 +88,22 @@ interface Wire {
   readonly connection: Scene3DConnection;
   readonly mesh: Mesh;
   readonly hit: Mesh;
+  readonly ribbonSim: RibbonWireSim;
+  readonly ribbonGeom: BufferGeometry;
+  readonly ribbonHitGeom: BufferGeometry;
+  orthoGeom: BufferGeometry | undefined;
+  orthoHitGeom: BufferGeometry | undefined;
+  ribbonInitialized: boolean;
+  hitDirty: boolean;
+  lastStart: RibbonAnchor;
+  lastEnd: RibbonAnchor;
   key: string;
 }
 
 export interface Anchor {
   readonly position: Vector3;
   readonly normal: Vector3;
+  readonly tangent?: Vector3;
 }
 
 /** Draws contact pads and wires, and resolves pointer hits to contacts or wires. */
@@ -79,7 +112,8 @@ export class WiringLayer {
   readonly #pads = new Map<string, Pad>();
   readonly #wires = new Map<string, Wire>();
   readonly #pickables: Object3D[] = [];
-  readonly #padGeometry = new CircleGeometry(PAD_RADIUS_MM, 24);
+  readonly #padRingGeometry = new RingGeometry(PAD_RING_INNER_MM, PAD_RING_OUTER_MM, 24);
+  readonly #padDotGeometry = new CircleGeometry(PAD_DOT_RADIUS_MM, 16);
   readonly #hitGeometry = new SphereGeometry(HIT_RADIUS_MM, 8, 6);
   readonly #handleGeometry = new SphereGeometry(1.6, 12, 8);
   readonly #arrowShaft = new CylinderGeometry(0.45, 0.45, ARROW_SHAFT_MM, 8);
@@ -98,8 +132,14 @@ export class WiringLayer {
   #pending: Scene3DContactEndpoint | undefined;
   #hover: Scene3DContactEndpoint | undefined;
   #selectedWire: string | undefined;
+  #style: WireStyle = 'ribbon';
+  #floorY = 0;
   #sceneSignature: number | undefined;
-  #obstacles: readonly { readonly instance: string; readonly box: Box3 }[] = [];
+  #obstacles: readonly {
+    readonly instance: string;
+    readonly box: Box3;
+    readonly partBoxes: readonly Box3[];
+  }[] = [];
   readonly #handles: Mesh[] = [];
   readonly #segmentHandles: Group[] = [];
   readonly #routePreviews = new Map<string, readonly Vector3[]>();
@@ -109,14 +149,56 @@ export class WiringLayer {
 
   constructor(private readonly invalidate: () => void) {}
 
+  getStyle(): WireStyle {
+    return this.#style;
+  }
+
+  setStyle(style: WireStyle): void {
+    if (this.#style === style) return;
+    this.#style = style;
+    for (const wire of this.#wires.values()) {
+      wire.key = '';
+      wire.ribbonInitialized = false;
+      wire.hitDirty = true;
+    }
+    this.#syncHandles();
+    this.invalidate();
+  }
+
+  setFloorY(yMm: number): void {
+    if (Math.abs(this.#floorY - yMm) < 1e-6) return;
+    this.#floorY = yMm;
+    for (const wire of this.#wires.values()) wire.key = '';
+    this.invalidate();
+  }
+
   setScene(scene: RenderScene, connections: readonly Scene3DConnection[]): void {
+    const previousSims = new Map<
+      string,
+      {
+        readonly sim: RibbonWireSim;
+        readonly from: Scene3DContactEndpoint;
+        readonly to: Scene3DContactEndpoint;
+      }
+    >();
+    if (scene === this.#scene) {
+      for (const wire of this.#wires.values()) {
+        if (wire.ribbonInitialized) {
+          previousSims.set(wire.connection.id, {
+            sim: wire.ribbonSim,
+            from: wire.connection.from,
+            to: wire.connection.to,
+          });
+        }
+      }
+    }
     this.#scene = scene;
     this.#connections = connections;
     this.#sceneSignature = undefined;
     this.#obstacles = [];
     this.#reset();
     this.#buildPads(scene);
-    this.#buildWires(connections);
+    this.#buildWires(connections, previousSims);
     this.#syncHandles();
     this.invalidate();
   }
@@ -125,7 +207,7 @@ export class WiringLayer {
     if (this.#padsVisible === visible) return;
     this.#padsVisible = visible;
     for (const pad of this.#pads.values()) {
-      pad.disc.visible = visible;
+      pad.marker.visible = visible;
       pad.hit.visible = visible;
     }
     this.invalidate();
@@ -203,9 +285,12 @@ export class WiringLayer {
   contactAnchor(endpoint: Scene3DContactEndpoint): Anchor | undefined {
     const frame = this.#scene?.contact(endpoint.instance, endpoint.contact);
     if (frame === undefined) return undefined;
+    const normal = new Vector3().setFromMatrixColumn(frame.matrixWorld, 2).normalize();
+    const rawTangent = new Vector3().setFromMatrixColumn(frame.matrixWorld, 0);
     return {
       position: new Vector3().setFromMatrixPosition(frame.matrixWorld),
-      normal: new Vector3().setFromMatrixColumn(frame.matrixWorld, 2).normalize(),
+      normal,
+      tangent: orthogonalTangent(normal, rawTangent),
     };
   }
 
@@ -214,8 +299,14 @@ export class WiringLayer {
     return this.#connections.find((connection) => connection.id === id)?.from.instance;
   }
 
-  /** Wire segment nearest to a world point, used to insert a corner where the user clicked. */
+  /** Wire segment nearest to a world point, used to insert a corner or pin where the user clicked. */
   insertionIndex(id: string, point: Vector3): number {
+    if (this.#style === 'ribbon') {
+      const wire = this.#wires.get(id);
+      if (wire !== undefined && wire.ribbonInitialized) {
+        return wire.ribbonSim.closestSpanIndex(point);
+      }
+    }
     const connection = this.#connections.find((candidate) => candidate.id === id);
     const owner =
       connection === undefined ? undefined : this.#scene?.instance(connection.from.instance);
@@ -275,6 +366,9 @@ export class WiringLayer {
     const start = this.contactAnchor(from);
     const end = this.contactAnchor(to);
     if (start === undefined || end === undefined) return undefined;
+    if (this.#style === 'ribbon') {
+      return this.draftRibbon(start, end, [], from.instance, to.instance);
+    }
     return buildWirePath(
       start,
       end,
@@ -284,6 +378,32 @@ export class WiringLayer {
       from.instance,
       to.instance,
     );
+  }
+
+  /** Smooth relaxed curve for previewing a new ribbon wire before placement completes. */
+  draftRibbon(
+    from: Anchor,
+    to: Anchor,
+    waypoints: readonly Vector3[] = [],
+    fromInstance?: string,
+    toInstance?: string,
+  ): Curve<Vector3> {
+    if (this.#scene !== undefined && this.#sceneSignature === undefined) {
+      this.#scene.root.updateWorldMatrix(true, true);
+      this.#sceneSignature = sceneSignature(this.#scene);
+      this.#obstacles = obstacleBoxes(this.#scene);
+    }
+    const { external, self } = splitObstacles(this.#obstacles, fromInstance, toInstance);
+    const points = sampleRelaxedRibbon(
+      toRibbonAnchor(from),
+      toRibbonAnchor(to),
+      waypoints,
+      external,
+      this.#floorY,
+      36,
+      self,
+    );
+    return new CatmullRomCurve3(points, false, 'catmullrom', 0.35);
   }
 
   /** Current unrounded corner polyline of a wire in world space. */
@@ -398,6 +518,7 @@ export class WiringLayer {
         this.#handles.push(handle);
       }
     }
+    if (this.#style === 'ribbon') return;
     const corners = preview ?? this.routeCorners(id);
     if (corners === undefined) return;
     if (preview !== undefined) {
@@ -475,20 +596,24 @@ export class WiringLayer {
     this.#segmentHandles.length = 0;
   }
 
-  /** Rebuilds wire geometry when endpoints move and refreshes pad placement. */
-  update(): void {
+  /** Updates wire geometry (and advances ribbon physics) when endpoints move. Returns whether any ribbon is still settling. */
+  update(dtSec = 1 / 60, cameraQuaternion?: Quaternion): boolean {
     const scene = this.#scene;
-    if (scene === undefined) return;
+    if (scene === undefined) return false;
     scene.root.updateWorldMatrix(true, true);
     for (const pad of this.#pads.values()) {
       const frame = scene.contact(pad.endpoint.instance, pad.endpoint.contact);
       if (frame === undefined) continue;
       const origin = new Vector3().setFromMatrixPosition(frame.matrixWorld);
       const normal = new Vector3().setFromMatrixColumn(frame.matrixWorld, 2).normalize();
-      pad.disc.position.copy(origin).addScaledVector(normal, PAD_LIFT_MM);
-      pad.disc.quaternion.setFromRotationMatrix(frame.matrixWorld);
+      pad.marker.position.copy(origin).addScaledVector(normal, PAD_LIFT_MM);
+      if (cameraQuaternion !== undefined) {
+        pad.marker.quaternion.copy(cameraQuaternion);
+      } else {
+        pad.marker.quaternion.setFromRotationMatrix(frame.matrixWorld);
+      }
       pad.hit.position.copy(origin);
-      pad.hit.quaternion.copy(pad.disc.quaternion);
+      pad.hit.quaternion.copy(pad.marker.quaternion);
     }
     const slots = fanSlots(this.#connections);
     const signature = sceneSignature(scene);
@@ -498,14 +623,18 @@ export class WiringLayer {
       for (const wire of this.#wires.values()) wire.key = '';
       this.#syncHandles();
     }
+
+    let anyAwake = false;
     for (const wire of this.#wires.values()) {
       const from = anchor(scene, wire.connection.from, wire.connection.id, slots);
       const to = anchor(scene, wire.connection.to, wire.connection.id, slots);
-      wire.mesh.visible =
+      const visible =
         from !== undefined &&
         to !== undefined &&
         from.position.distanceToSquared(to.position) > 1e-6;
-      if (!wire.mesh.visible || from === undefined || to === undefined) continue;
+      wire.mesh.visible = visible;
+      if (!visible || from === undefined || to === undefined) continue;
+
       const owner = scene.instance(wire.connection.from.instance);
       const waypoints = (wire.connection.waypoints ?? []).map((waypoint, index) => {
         const point = new Vector3(...waypoint.positionMm);
@@ -516,6 +645,91 @@ export class WiringLayer {
       });
       const preview = this.#routePreviews.get(wire.connection.id);
       const key = `${round(from.position)}|${round(from.normal)}|${round(to.position)}|${round(to.normal)}|${waypoints.map(round).join(';')}${preview === undefined ? '' : `|preview:${preview.map(round).join(';')}`}`;
+
+      if (this.#style === 'ribbon' && preview === undefined) {
+        const ribbonStart = toRibbonAnchor(from);
+        const ribbonEnd = toRibbonAnchor(to);
+        wire.lastStart = ribbonStart;
+        wire.lastEnd = ribbonEnd;
+
+        const changed = key !== wire.key || !wire.ribbonInitialized;
+        const needSplit = changed || wire.ribbonSim.isAwake;
+        const split = needSplit
+          ? splitObstacles(
+              this.#obstacles,
+              wire.connection.from.instance,
+              wire.connection.to.instance,
+            )
+          : undefined;
+        if (changed && split !== undefined) {
+          wire.key = key;
+          if (!wire.ribbonInitialized) {
+            wire.ribbonSim.initialize(
+              ribbonStart,
+              ribbonEnd,
+              waypoints,
+              split.external,
+              this.#floorY,
+              split.self,
+            );
+            wire.ribbonInitialized = true;
+          } else {
+            wire.ribbonSim.setAnchors(
+              ribbonStart,
+              ribbonEnd,
+              waypoints,
+              split.external,
+              this.#floorY,
+              split.self,
+            );
+          }
+          if (wire.mesh.geometry !== wire.ribbonGeom) {
+            wire.mesh.geometry = wire.ribbonGeom;
+          }
+          if (wire.hit.geometry !== wire.ribbonHitGeom) {
+            wire.hit.geometry = wire.ribbonHitGeom;
+          }
+          updateRibbonBufferGeometry(
+            wire.ribbonGeom,
+            wire.ribbonSim.nodes,
+            ribbonStart,
+            ribbonEnd,
+            RIBBON_HALF_WIDTH_MM,
+            RIBBON_HALF_THICKNESS_MM,
+          );
+          wire.hitDirty = true;
+        }
+
+        const awake =
+          wire.ribbonSim.isAwake && split !== undefined
+            ? wire.ribbonSim.step(dtSec, split.external, this.#floorY, split.self)
+            : false;
+
+        if (awake) {
+          anyAwake = true;
+          updateRibbonBufferGeometry(
+            wire.ribbonGeom,
+            wire.ribbonSim.nodes,
+            ribbonStart,
+            ribbonEnd,
+            RIBBON_HALF_WIDTH_MM,
+            RIBBON_HALF_THICKNESS_MM,
+          );
+          wire.hitDirty = true;
+        } else if (wire.hitDirty) {
+          updateRibbonBufferGeometry(
+            wire.ribbonHitGeom,
+            wire.ribbonSim.nodes,
+            ribbonStart,
+            ribbonEnd,
+            RIBBON_PICK_RADIUS_MM,
+            RIBBON_PICK_RADIUS_MM,
+          );
+          wire.hitDirty = false;
+        }
+        continue;
+      }
+
       if (key === wire.key) continue;
       wire.key = key;
       const distance = from.position.distanceTo(to.position);
@@ -533,38 +747,56 @@ export class WiringLayer {
             )
           : filletPath(preview, Math.min(BEND_RADIUS_MM, Math.max(0.8, distance * 0.03)));
       const length = route.getLength();
-      wire.mesh.geometry.dispose();
-      wire.mesh.geometry = new TubeGeometry(
+      const nextOrthoGeom = new TubeGeometry(
         route,
         Math.max(10, Math.ceil(length / 1.6)),
         WIRE_RADIUS_MM,
         8,
         false,
       );
-      wire.hit.geometry.dispose();
-      wire.hit.geometry = new TubeGeometry(
+      wire.orthoGeom?.dispose();
+      wire.orthoGeom = nextOrthoGeom;
+      wire.mesh.geometry = nextOrthoGeom;
+
+      const nextOrthoHitGeom = new TubeGeometry(
         route,
         Math.max(6, Math.ceil(length / 3)),
         WIRE_PICK_RADIUS_MM,
         6,
         false,
       );
+      wire.orthoHitGeom?.dispose();
+      wire.orthoHitGeom = nextOrthoHitGeom;
+      wire.hit.geometry = nextOrthoHitGeom;
     }
+
+    return anyAwake;
   }
 
   #paintPads(): void {
     for (const pad of this.#pads.values()) {
-      (pad.disc.material as MeshBasicMaterial).color.set(
-        sameEndpoint(pad.endpoint, this.#pending)
-          ? HIGHLIGHT_COLOR
-          : sameEndpoint(pad.endpoint, this.#hover)
-            ? HOVER_COLOR
-            : PAD_COLOR,
-      );
+      const state = padState(pad.endpoint, this.#pending, this.#hover);
+      pad.material.color.set(state.color);
+      pad.material.opacity = state.opacity;
+      pad.marker.scale.setScalar(state.scale);
     }
   }
 
   pick(ray: Raycaster): WiringTarget | undefined {
+    if (this.#style === 'ribbon') {
+      for (const wire of this.#wires.values()) {
+        if (!wire.mesh.visible || !wire.ribbonInitialized || !wire.hitDirty) continue;
+        updateRibbonBufferGeometry(
+          wire.ribbonHitGeom,
+          wire.ribbonSim.nodes,
+          wire.lastStart,
+          wire.lastEnd,
+          RIBBON_PICK_RADIUS_MM,
+          RIBBON_PICK_RADIUS_MM,
+        );
+        wire.hitDirty = false;
+      }
+    }
     for (const hit of ray.intersectObjects(this.#pickables, false)) {
       if (!hit.object.visible) continue;
       const target = hit.object.userData['wiring'] as WiringHit | undefined;
@@ -587,49 +819,93 @@ export class WiringLayer {
           ...(contact.connector === undefined ? {} : { connector: contact.connector }),
           contact: contact.id,
         };
-        const disc = new Mesh(
-          this.#padGeometry,
-          new MeshBasicMaterial({
-            color: padColor(endpoint, this.#pending, this.#hover),
-            side: DoubleSide,
-            depthTest: false,
-            depthWrite: false,
-            toneMapped: false,
-          }),
-        );
-        disc.visible = this.#padsVisible;
-        disc.renderOrder = 2;
-        disc.userData['wiring'] = { kind: 'contact', endpoint } satisfies WiringHit;
+        const state = padState(endpoint, this.#pending, this.#hover);
+        const material = new MeshBasicMaterial({
+          color: state.color,
+          transparent: true,
+          opacity: state.opacity,
+          side: DoubleSide,
+          depthTest: false,
+          depthWrite: false,
+          toneMapped: false,
+        });
+        const marker = new Group();
+        marker.visible = this.#padsVisible;
+        marker.renderOrder = 3;
+        marker.scale.setScalar(state.scale);
+
+        const wiringHit = { kind: 'contact', endpoint } satisfies WiringHit;
+        const ring = new Mesh(this.#padRingGeometry, material);
+        ring.renderOrder = 3;
+        ring.userData['wiring'] = wiringHit;
+        const dot = new Mesh(this.#padDotGeometry, material);
+        dot.renderOrder = 3;
+        dot.userData['wiring'] = wiringHit;
+        marker.add(ring, dot);
+
         const hit = new Mesh(this.#hitGeometry, this.#quiet);
         hit.visible = this.#padsVisible;
-        hit.userData['wiring'] = { kind: 'contact', endpoint } satisfies WiringHit;
-        this.root.add(disc, hit);
-        this.#pads.set(contactKey(instanceId, contact.id), { endpoint, disc, hit });
-        this.#pickables.push(disc, hit);
+        hit.userData['wiring'] = wiringHit;
+        this.root.add(marker, hit);
+        this.#pads.set(contactKey(instanceId, contact.id), { endpoint, marker, material, hit });
+        this.#pickables.push(ring, dot, hit);
       }
     }
   }
 
-  #buildWires(connections: readonly Scene3DConnection[]): void {
+  #buildWires(
+    connections: readonly Scene3DConnection[],
+    previousSims: ReadonlyMap<
+      string,
+      {
+        readonly sim: RibbonWireSim;
+        readonly from: Scene3DContactEndpoint;
+        readonly to: Scene3DContactEndpoint;
+      }
+    > = new Map(),
+  ): void {
+    const emptyAnchor: RibbonAnchor = {
+      position: new Vector3(),
+      normal: new Vector3(0, 1, 0),
+      tangent: new Vector3(1, 0, 0),
+    };
     for (const connection of connections) {
-      const placeholder = new LineCurve3(new Vector3(), new Vector3(0, 0, 1));
+      const ribbonGeom = createRibbonBufferGeometry(48, 12);
+      const ribbonHitGeom = createRibbonBufferGeometry(20, 6);
       const mesh = new Mesh(
-        new TubeGeometry(placeholder, 2, WIRE_RADIUS_MM, 8, false),
+        ribbonGeom,
         new MeshPhysicalMaterial({
-          roughness: 0.38,
-          metalness: 0.04,
-          clearcoat: 0.45,
-          clearcoatRoughness: 0.4,
+          roughness: 0.42,
+          metalness: 0.03,
+          clearcoat: 0.35,
+          clearcoatRoughness: 0.45,
         }),
       );
       mesh.userData['wiring'] = { kind: 'wire', id: connection.id } satisfies WiringHit;
-      const hit = new Mesh(
-        new TubeGeometry(placeholder, 2, WIRE_PICK_RADIUS_MM, 6, false),
-        this.#quiet,
-      );
+      const hit = new Mesh(ribbonHitGeom, this.#quiet);
       hit.userData['wiring'] = { kind: 'wire', id: connection.id } satisfies WiringHit;
       this.root.add(mesh, hit);
-      const wire = { connection, mesh, hit, key: '' };
+
+      const prev = previousSims.get(connection.id);
+      const preserve =
+        prev !== undefined &&
+        sameEndpoint(prev.from, connection.from) &&
+        sameEndpoint(prev.to, connection.to);
+      const wire: Wire = {
+        connection,
+        mesh,
+        hit,
+        ribbonSim: preserve ? prev.sim : new RibbonWireSim(),
+        ribbonGeom,
+        ribbonHitGeom,
+        orthoGeom: undefined,
+        orthoHitGeom: undefined,
+        ribbonInitialized: preserve,
+        hitDirty: true,
+        lastStart: emptyAnchor,
+        lastEnd: emptyAnchor,
+        key: '',
+      };
       paintWire(wire, connection.id === this.#selectedWire);
       this.#wires.set(connection.id, wire);
       this.#pickables.push(mesh, hit);
@@ -638,13 +914,15 @@ export class WiringLayer {
 
   #reset(): void {
     for (const pad of this.#pads.values()) {
-      (pad.disc.material as MeshBasicMaterial).dispose();
-      pad.disc.removeFromParent();
+      pad.material.dispose();
+      pad.marker.removeFromParent();
       pad.hit.removeFromParent();
     }
     for (const wire of this.#wires.values()) {
-      wire.mesh.geometry.dispose();
-      wire.hit.geometry.dispose();
+      wire.ribbonGeom.dispose();
+      wire.ribbonHitGeom.dispose();
+      wire.orthoGeom?.dispose();
+      wire.orthoHitGeom?.dispose();
       (wire.mesh.material as MeshPhysicalMaterial).dispose();
       wire.mesh.removeFromParent();
       wire.hit.removeFromParent();
@@ -664,7 +942,8 @@ export class WiringLayer {
 
   dispose(): void {
     this.#reset();
-    this.#padGeometry.dispose();
+    this.#padRingGeometry.dispose();
+    this.#padDotGeometry.dispose();
     this.#hitGeometry.dispose();
     this.#handleGeometry.dispose();
     this.#arrowShaft.dispose();
@@ -693,13 +972,18 @@ function sameEndpoint(
   );
 }
 
-function padColor(
+function padState(
   endpoint: Scene3DContactEndpoint,
   pending: Scene3DContactEndpoint | undefined,
   hover: Scene3DContactEndpoint | undefined,
-): string {
-  if (sameEndpoint(endpoint, pending)) return HIGHLIGHT_COLOR;
-  return sameEndpoint(endpoint, hover) ? HOVER_COLOR : PAD_COLOR;
+): { readonly color: string; readonly opacity: number; readonly scale: number } {
+  if (sameEndpoint(endpoint, pending)) {
+    return { color: HIGHLIGHT_COLOR, opacity: PAD_PENDING_OPACITY, scale: 1.32 };
+  }
+  if (sameEndpoint(endpoint, hover)) {
+    return { color: HOVER_COLOR, opacity: PAD_HOVER_OPACITY, scale: 1.22 };
+  }
+  return { color: PAD_COLOR, opacity: PAD_IDLE_OPACITY, scale: 1 };
 }
 
 function paintWire(wire: Wire, highlight: boolean): void {
@@ -914,26 +1198,44 @@ function hash(value: string): number {
 /** Cheap transform signature so wires re-route when any instance moves. */
 function sceneSignature(scene: RenderScene): number {
   let result = 2166136261;
-  for (const [id] of scene.placements) {
+  for (const [id, placement] of scene.placements) {
     const object = scene.instance(id);
     if (object === undefined) continue;
     for (let index = 0; index < id.length; index += 1)
       result = Math.imul(result ^ id.charCodeAt(index), 16777619);
     for (const value of object.matrixWorld.elements)
       result = Math.imul(result ^ Math.round(value * 10), 16777619);
+    for (const body of placement.bodies) {
+      const frame = scene.frame(id, body.id);
+      if (frame === undefined) continue;
+      for (const value of frame.matrixWorld.elements)
+        result = Math.imul(result ^ Math.round(value * 10), 16777619);
+    }
   }
   return result >>> 0;
 }
 
-function obstacleBoxes(
-  scene: RenderScene,
-): readonly { readonly instance: string; readonly box: Box3 }[] {
-  const boxes: { instance: string; box: Box3 }[] = [];
+function obstacleBoxes(scene: RenderScene): readonly {
+  readonly instance: string;
+  readonly box: Box3;
+  readonly partBoxes: readonly Box3[];
+}[] {
+  const boxes: { instance: string; box: Box3; partBoxes: readonly Box3[] }[] = [];
   for (const [instance] of scene.placements) {
     const object = scene.instance(instance);
     if (object === undefined) continue;
-    const box = new Box3().setFromObject(object);
-    if (!box.isEmpty()) boxes.push({ instance, box: box.expandByScalar(WIRE_CLEARANCE_MM) });
+    const rawBoxes = scene.instancePartBoxes(instance);
+    if (rawBoxes.length > 0) {
+      const union = new Box3();
+      for (const part of rawBoxes) union.union(part);
+      boxes.push({
+        instance,
+        box: union.expandByScalar(WIRE_CLEARANCE_MM),
+        partBoxes: rawBoxes.map((part) =>
+          part.clone().expandByScalar(RIBBON_HALF_THICKNESS_MM + 0.25),
+        ),
+      });
+    }
   }
   return boxes;
 }
@@ -959,6 +1261,46 @@ function fanSlots(
   return slots;
 }
 
+function orthogonalTangent(normal: Vector3, rawTangent?: Vector3): Vector3 {
+  const out = (rawTangent ?? new Vector3(1, 0, 0)).clone();
+  out.addScaledVector(normal, -out.dot(normal));
+  if (out.lengthSq() < 1e-6) {
+    out.set(Math.abs(normal.x) < 0.9 ? 1 : 0, Math.abs(normal.x) < 0.9 ? 0 : 1, 0);
+    out.addScaledVector(normal, -out.dot(normal));
+  }
+  return out.normalize();
+}
+
+function toRibbonAnchor(anchor: Anchor): RibbonAnchor {
+  const normal = anchor.normal.clone().normalize();
+  return {
+    position: anchor.position.clone(),
+    normal,
+    tangent: orthogonalTangent(normal, anchor.tangent),
+  };
+}
+
+function splitObstacles(
+  obstacles: readonly {
+    readonly instance: string;
+    readonly box: Box3;
+    readonly partBoxes: readonly Box3[];
+  }[],
+  fromInstance?: string,
+  toInstance?: string,
+): { readonly external: Box3[]; readonly self: Box3[] } {
+  const external: Box3[] = [];
+  const self: Box3[] = [];
+  for (const item of obstacles) {
+    if (item.instance === fromInstance || item.instance === toInstance) {
+      self.push(...item.partBoxes);
+    } else {
+      external.push(item.box);
+    }
+  }
+  return { external, self };
+}
+
 function anchor(
   scene: RenderScene,
   endpoint: Scene3DContactEndpoint,
@@ -970,19 +1312,24 @@ function anchor(
     const root = scene.instance(endpoint.instance);
     if (root === undefined) return;
     root.updateWorldMatrix(true, false);
+    const normal = new Vector3(0, 1, 0);
     return {
       position: new Vector3().setFromMatrixPosition(root.matrixWorld),
-      normal: new Vector3(0, 1, 0),
+      normal,
+      tangent: new Vector3(1, 0, 0),
     };
   }
   const position = new Vector3().setFromMatrixPosition(frame.matrixWorld);
   const normal = new Vector3().setFromMatrixColumn(frame.matrixWorld, 2).normalize();
+  const tangent = orthogonalTangent(
+    normal,
+    new Vector3().setFromMatrixColumn(frame.matrixWorld, 0),
+  );
   const slot = slots.get(`${contactKey(endpoint.instance, endpoint.contact)}|${connectionId}`);
   if (slot !== undefined && slot.count > 1) {
-    const axis = new Vector3().setFromMatrixColumn(frame.matrixWorld, 0).normalize();
-    position.addScaledVector(axis, (slot.index - (slot.count - 1) / 2) * FAN_STEP_MM);
+    position.addScaledVector(tangent, (slot.index - (slot.count - 1) / 2) * FAN_STEP_MM);
   }
-  return { position, normal };
+  return { position, normal, tangent };
 }
 
 function round({ x, y, z }: Vector3): string {

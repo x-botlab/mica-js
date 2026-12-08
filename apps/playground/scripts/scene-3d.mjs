@@ -15,6 +15,10 @@ try {
   for (const [directory, label] of [
     ['ramp', '参数化坡道'],
     ['stm32', 'STM32 板卡'],
+    ['stm32f103', 'STM32F103C8T6 核心板'],
+    ['balance-chassis', '平衡车底盘'],
+    ['lipo-3s', '3S 锂电池包'],
+    ['mpu6050', 'MPU6050 姿态模块'],
     ['chassis', '底盘'],
     ['probe', '探头'],
     ['arm', '机械臂'],
@@ -32,6 +36,15 @@ try {
   for (const { directory } of catalog) {
     await cp(join(staging, directory, 'dist'), join(assets, directory), { recursive: true });
   }
+  await cp(
+    fileURLToPath(
+      new URL(
+        '../../../packages/physics-mujoco/node_modules/@mujoco/mujoco/mujoco.wasm',
+        import.meta.url,
+      ),
+    ),
+    join(assets, 'mujoco.wasm'),
+  );
   await writeFile(join(assets, 'catalog.json'), JSON.stringify(catalog));
 } finally {
   await rm(staging, { recursive: true, force: true });

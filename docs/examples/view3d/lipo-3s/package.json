@@ -1,0 +1,20 @@
+{
+  "publisher": "demo",
+  "name": "lipo-3s",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "3S 锂电池包 (11.1V)",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {
+    "VBAT": {},
+    "GND": {},
+    "REF_VBAT": {}
+  },
+  "model": {
+    "entry": "model.js"
+  }
+}

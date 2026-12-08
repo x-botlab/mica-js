@@ -175,7 +175,7 @@ export async function createView3DSession<S extends View3DRenderScene>(
           initializing = [];
         }
       }
-      return { scene, instances };
+      return { scene, instances, placements };
     } catch (cause) {
       if (scene !== undefined) {
         try {
@@ -258,6 +258,9 @@ export async function createView3DSession<S extends View3DRenderScene>(
     },
     get renderScene() {
       return current.scene;
+    },
+    get placements() {
+      return current.placements;
     },
     get canUndo() {
       return document.canUndo;

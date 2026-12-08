@@ -1,0 +1,129 @@
+{
+  "publisher": "demo",
+  "name": "stm32f103",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "STM32F103C8T6 核心板",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {
+    "GND": {},
+    "V3V3": {},
+    "V5V": {},
+    "VBAT": {},
+    "RST": {},
+    "A0": {},
+    "A1": {},
+    "A2": {},
+    "A3": {},
+    "A4": {},
+    "A5": {},
+    "A6": {},
+    "A7": {},
+    "A8": {},
+    "A9": {},
+    "A10": {},
+    "A11": {},
+    "A12": {},
+    "A15": {},
+    "B0": {},
+    "B1": {},
+    "B3": {},
+    "B4": {},
+    "B5": {},
+    "B6": {},
+    "B7": {},
+    "B8": {},
+    "B9": {},
+    "B10": {},
+    "B11": {},
+    "B12": {},
+    "B13": {},
+    "B14": {},
+    "B15": {},
+    "C13": {},
+    "C14": {},
+    "C15": {},
+    "SWCLK": {},
+    "SWDIO": {},
+    "REF_3V3": {},
+    "REF_0V": {}
+  },
+  "model": {
+    "entry": "model.js",
+    "methods": {
+      "getLedState": {
+        "params": {
+          "type": "null"
+        },
+        "returns": {
+          "type": "number"
+        }
+      },
+      "setLedState": {
+        "params": {
+          "type": "number"
+        },
+        "returns": {
+          "type": "null"
+        }
+      },
+      "setBalanceEnabled": {
+        "params": {
+          "type": "boolean"
+        },
+        "returns": {
+          "type": "null"
+        }
+      },
+      "getControllerState": {
+        "params": {
+          "type": "null"
+        },
+        "returns": {
+          "type": "object",
+          "properties": {
+            "powered": {
+              "type": "boolean"
+            },
+            "balanceEnabled": {
+              "type": "boolean"
+            },
+            "active": {
+              "type": "boolean"
+            },
+            "imuValid": {
+              "type": "boolean"
+            },
+            "pitch": {
+              "type": "number"
+            },
+            "pitchRate": {
+              "type": "number"
+            },
+            "encLCount": {
+              "type": "number"
+            },
+            "encRCount": {
+              "type": "number"
+            },
+            "leftTorque": {
+              "type": "number"
+            },
+            "rightTorque": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "events": {
+      "onDidLed": {
+        "type": "number"
+      }
+    }
+  }
+}

@@ -116,6 +116,20 @@
   opacity: 0.7;
   font-size: 11px;
 }
+.mica-scene3d-wire-color {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mica-scene3d-wire-color input[type='color'] {
+  width: 24px;
+  height: 22px;
+  padding: 1px;
+  border: 1px solid var(--mica-border);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
 .mica-scene3d-callout-leader {
   position: absolute;
   inset: 0;

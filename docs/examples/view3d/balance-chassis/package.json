@@ -1,0 +1,56 @@
+{
+  "publisher": "demo",
+  "name": "balance-chassis",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "平衡车底盘",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {
+    "VBAT": {},
+    "GND": {},
+    "V5V": {},
+    "M_L": {},
+    "M_R": {},
+    "ENC_L_A": {},
+    "ENC_L_B": {},
+    "ENC_R_A": {},
+    "ENC_R_B": {},
+    "REF_5V": {},
+    "REF_3V3": {},
+    "REF_0V": {}
+  },
+  "model": {
+    "entry": "model.js",
+    "methods": {
+      "getTelemetry": {
+        "params": {
+          "type": "null"
+        },
+        "returns": {
+          "type": "object",
+          "properties": {
+            "powered": {
+              "type": "boolean"
+            },
+            "leftTorque": {
+              "type": "number"
+            },
+            "rightTorque": {
+              "type": "number"
+            },
+            "leftVel": {
+              "type": "number"
+            },
+            "rightVel": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    }
+  }
+}

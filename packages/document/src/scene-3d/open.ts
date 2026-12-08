@@ -19,10 +19,14 @@ import {
   type Scene3DBodyRegistry,
   type Scene3DConnection,
   type Scene3DContactEndpoint,
+  type Scene3DDiagnostic,
   type Scene3DDocument,
+  type Scene3DFriction,
+  type Scene3DGroundConfig,
   type Scene3DInstance,
   type Scene3DMount,
   type Scene3DOpenResult,
+  type Scene3DPhysicsConfig,
   type Scene3DPose,
   type Scene3DWaypoint,
 } from './types';
@@ -67,10 +71,14 @@ export function openScene3D(input: unknown, bodies?: Scene3DBodyRegistry): Scene
 
   forbidUnknownFields(
     value,
-    ['version', 'dependencies', 'instances', 'mounts', 'connections'],
+    ['version', 'physics', 'dependencies', 'instances', 'mounts', 'connections'],
     [],
     diagnostics,
   );
+  const physicsDiagnostics: Scene3DDiagnostic[] = [];
+  const physics = hasOwn(value, 'physics')
+    ? readPhysicsField(value['physics'], ['physics'], diagnostics, physicsDiagnostics)
+    : undefined;
   const dependencies = readDependencies(
     readObjectField(value, 'dependencies', [], diagnostics),
     ['dependencies'],
@@ -79,10 +87,13 @@ export function openScene3D(input: unknown, bodies?: Scene3DBodyRegistry): Scene
   const instances = readCollection(value, 'instances', diagnostics, readInstance);
   const mounts = readCollection(value, 'mounts', diagnostics, readMount);
   const connections = readCollection(value, 'connections', diagnostics, readConnection);
-  if (dependencies === undefined || diagnostics.length > 0) return { ok: false, diagnostics };
+  if (dependencies === undefined || diagnostics.length > 0 || physicsDiagnostics.length > 0) {
+    return { ok: false, diagnostics: [...diagnostics, ...physicsDiagnostics] };
+  }
 
   const document = deepFreeze<Scene3DDocument>({
     version,
+    ...(physics === undefined ? {} : { physics }),
     dependencies,
     instances,
     mounts,
@@ -302,6 +313,141 @@ function readPoseField(
   return positionValid && orientationValid
     ? { positionMm: [px, py, pz], orientation: [x, y, z, w] }
     : undefined;
+}
+
+function readPhysicsField(
+  raw: unknown,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+  physicsDiagnostics: Scene3DDiagnostic[],
+): Scene3DPhysicsConfig | undefined {
+  const reportPhysics = (subpath: Path, message: string) => {
+    physicsDiagnostics.push(sceneDiagnostic('physics/invalid-config', subpath, message));
+  };
+  if (!isRecord(raw)) {
+    reportPhysics(path, 'Physics configuration must be an object.');
+    return undefined;
+  }
+  forbidUnknownFields(raw, ['gravityMmS2', 'stepMs', 'substeps', 'ground'], path, diagnostics);
+
+  let gravityMmS2: readonly [number, number, number] | undefined;
+  if (hasOwn(raw, 'gravityMmS2')) {
+    const value = raw['gravityMmS2'];
+    if (
+      !Array.isArray(value) ||
+      value.length !== 3 ||
+      !finite(value[0]) ||
+      !finite(value[1]) ||
+      !finite(value[2])
+    ) {
+      reportPhysics(
+        [...path, 'gravityMmS2'],
+        'Expected three finite gravity acceleration components in mm/s².',
+      );
+    } else {
+      gravityMmS2 = [value[0], value[1], value[2]];
+    }
+  }
+
+  let stepMs: number | undefined;
+  if (hasOwn(raw, 'stepMs')) {
+    const value = raw['stepMs'];
+    if (!finite(value) || value < 0.1 || value > 20) {
+      reportPhysics([...path, 'stepMs'], 'Physics stepMs must be within [0.1, 20] ms.');
+    } else {
+      stepMs = value;
+    }
+  }
+
+  let substeps: number | undefined;
+  if (hasOwn(raw, 'substeps')) {
+    const value = raw['substeps'];
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 16) {
+      reportPhysics([...path, 'substeps'], 'Physics substeps must be an integer in [1, 16].');
+    } else {
+      substeps = value;
+    }
+  }
+
+  let ground: boolean | Scene3DGroundConfig | undefined;
+  if (hasOwn(raw, 'ground')) {
+    const groundPath = [...path, 'ground'];
+    const groundRaw = raw['ground'];
+    if (typeof groundRaw === 'boolean') {
+      ground = groundRaw;
+    } else if (!isRecord(groundRaw)) {
+      reportPhysics(groundPath, 'Physics ground must be a boolean or an object.');
+    } else {
+      forbidUnknownFields(
+        groundRaw,
+        ['enabled', 'yMm', 'friction', 'restitution'],
+        groundPath,
+        diagnostics,
+      );
+      let enabled: boolean | undefined;
+      if (hasOwn(groundRaw, 'enabled')) {
+        if (typeof groundRaw['enabled'] !== 'boolean') {
+          reportPhysics([...groundPath, 'enabled'], 'Ground enabled must be a boolean.');
+        } else {
+          enabled = groundRaw['enabled'];
+        }
+      }
+      let yMm: number | undefined;
+      if (hasOwn(groundRaw, 'yMm')) {
+        if (!finite(groundRaw['yMm'])) {
+          reportPhysics([...groundPath, 'yMm'], 'Ground yMm must be a finite number.');
+        } else {
+          yMm = groundRaw['yMm'];
+        }
+      }
+      let friction: Scene3DFriction | undefined;
+      if (hasOwn(groundRaw, 'friction')) {
+        const value = groundRaw['friction'];
+        if (
+          !Array.isArray(value) ||
+          value.length < 1 ||
+          value.length > 3 ||
+          value.some((entry) => !finite(entry) || entry < 0)
+        ) {
+          reportPhysics(
+            [...groundPath, 'friction'],
+            'Ground friction must be 1 to 3 finite non-negative numbers.',
+          );
+        } else if (value.length === 1) {
+          friction = [value[0]!];
+        } else if (value.length === 2) {
+          friction = [value[0]!, value[1]!];
+        } else {
+          friction = [value[0]!, value[1]!, value[2]!];
+        }
+      }
+      let restitution: number | undefined;
+      if (hasOwn(groundRaw, 'restitution')) {
+        const value = groundRaw['restitution'];
+        if (!finite(value) || value < 0 || value > 1) {
+          reportPhysics(
+            [...groundPath, 'restitution'],
+            'Ground restitution must be a finite number in [0, 1].',
+          );
+        } else {
+          restitution = value;
+        }
+      }
+      ground = {
+        ...(enabled === undefined ? {} : { enabled }),
+        ...(yMm === undefined ? {} : { yMm }),
+        ...(friction === undefined ? {} : { friction }),
+        ...(restitution === undefined ? {} : { restitution }),
+      };
+    }
+  }
+
+  return {
+    ...(gravityMmS2 === undefined ? {} : { gravityMmS2 }),
+    ...(stepMs === undefined ? {} : { stepMs }),
+    ...(substeps === undefined ? {} : { substeps }),
+    ...(ground === undefined ? {} : { ground }),
+  };
 }
 
 function finite(value: unknown): value is number {

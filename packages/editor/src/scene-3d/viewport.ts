@@ -9,6 +9,7 @@ import {
   MOUSE,
   PerspectiveCamera,
   Plane,
+  PMREMGenerator,
   Raycaster,
   Scene,
   Sphere,
@@ -17,6 +18,7 @@ import {
   WebGLRenderer,
 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import type {
   Scene3DConnection,
@@ -36,6 +38,7 @@ import {
   snapSmallOffsets,
   type Anchor,
   type RouteAxis,
+  type WireStyle,
 } from './wiring';
 
 export type Scene3DTool = 'select' | 'translate' | 'rotate' | 'wire';
@@ -80,6 +83,12 @@ export function createViewport(
   host.append(canvas);
 
   const scene = new Scene();
+  const pmrem = new PMREMGenerator(renderer);
+  const roomEnv = new RoomEnvironment();
+  const envTarget = pmrem.fromScene(roomEnv, 0.04);
+  roomEnv.dispose();
+  scene.environment = envTarget.texture;
+  scene.environmentIntensity = 0.85;
   const camera = new PerspectiveCamera(42, 1, 0.1, 100_000);
   const floor = new GridHelper(1000, 100, grid || '#303030', grid || '#303030');
   floor.position.y = -0.05;
@@ -105,6 +114,7 @@ export function createViewport(
   let tool: Scene3DTool = 'select';
   let view: Scene3DCamera = 'perspective';
   let frame = 0;
+  let lastDrawTime = 0;
   let dragging = false;
   let startPose: Scene3DPose | undefined;
   let clickStart: Vector2 | undefined;
@@ -155,23 +165,33 @@ export function createViewport(
     | undefined;
   const picks = new Raycaster();
 
-  function draw() {
+  function draw(now = performance.now()) {
     frame = 0;
-    const object =
-      ghost !== undefined || selection === undefined ? undefined : displayed?.instance(selection);
-    // The bounds and gizmo read the parent's world matrix before the renderer updates the model.
-    object?.updateWorldMatrix(true, false);
-    highlight.visible = object !== undefined && !highlight.box.setFromObject(object).isEmpty();
+    const dtSec =
+      lastDrawTime === 0 ? 1 / 60 : Math.min(0.05, Math.max(1 / 240, (now - lastDrawTime) / 1000));
+    lastDrawTime = now;
+    // Update world matrices across all placements (including mounted children and contacts) before bounds/wiring.
+    displayed?.root.updateWorldMatrix(true, true);
+    highlight.visible =
+      ghost === undefined &&
+      selection !== undefined &&
+      displayed !== undefined &&
+      !displayed.instanceBoundingBox(selection, highlight.box).isEmpty();
     if (ghost !== undefined) updatePlacement();
     if (overlay !== undefined) {
-      displayed?.root.updateWorldMatrix(true, true);
       overlay.update();
     }
-    wiring.update();
+    const wiresActive = wiring.update(dtSec, camera.quaternion);
     renderer.render(scene, camera);
+    if (wiresActive) {
+      frame = requestAnimationFrame(draw);
+    }
   }
   function invalidate() {
-    if (!frame) frame = requestAnimationFrame(draw);
+    if (!frame) {
+      lastDrawTime = 0;
+      frame = requestAnimationFrame(draw);
+    }
   }
   function setScene(next: RenderScene, connections: readonly Scene3DConnection[] = []) {
     const rebuilt = next !== displayed;
@@ -208,6 +228,12 @@ export function createViewport(
       scene.add(overlay.root);
     }
     invalidate();
+  }
+  function setWireStyle(style: WireStyle) {
+    wiring.setStyle(style);
+  }
+  function setFloorY(yMm: number) {
+    wiring.setFloorY(yMm);
   }
   function attachHandles() {
     handles.detach();
@@ -309,6 +335,12 @@ export function createViewport(
         ? undefined
         : wiring.contactAnchor(hovered);
     if (target !== undefined) {
+      if (wiring.getStyle() === 'ribbon') {
+        wiring.setDraft(
+          wiring.draftRibbon(start.anchor, target, draft, pending?.instance, hovered?.instance),
+        );
+        return;
+      }
       if (draft.length === 0 && pending !== undefined && hovered !== undefined) {
         wiring.setDraft(wiring.autoRoute(pending, hovered));
         return;
@@ -325,6 +357,23 @@ export function createViewport(
       wiring.setDraft(points);
       return;
     }
+    if (wiring.getStyle() === 'ribbon') {
+      const last = draft.at(-1) ?? start.stub;
+      const cursor = cursorPoint(last);
+      if (cursor === undefined) {
+        wiring.setDraft(undefined);
+        return;
+      }
+      wiring.setDraft(
+        wiring.draftRibbon(
+          start.anchor,
+          { position: cursor, normal: new Vector3(0, 1, 0), tangent: new Vector3(1, 0, 0) },
+          draft,
+          pending?.instance,
+        ),
+      );
+      return;
+    }
     const points = [
       start.anchor.position.clone(),
       start.stub.clone(),
@@ -337,6 +386,15 @@ export function createViewport(
   function commitCorner() {
     const start = draftStart();
     if (start === undefined) return;
+    if (wiring.getStyle() === 'ribbon') {
+      const last = draft.at(-1) ?? start.stub;
+      const cursor = cursorPoint(last);
+      if (cursor === undefined || cursor.distanceTo(last) < 0.5) return;
+      draft.push(cursor.clone());
+      refreshDraft();
+      invalidate();
+      return;
+    }
     const corners = nextCorners(start.anchor, start.stub);
     const final = corners.at(-1);
     const last = draft.at(-1) ?? start.stub;
@@ -633,7 +691,10 @@ export function createViewport(
           wireId: handle.wireId,
           index: handle.index,
           instance,
-          axis: wiring.waypointAxis(handle.wireId, handle.index),
+          axis:
+            wiring.getStyle() === 'ribbon'
+              ? undefined
+              : wiring.waypointAxis(handle.wireId, handle.index),
           plane: new Plane().setFromNormalAndCoplanarPoint(
             camera.getWorldDirection(new Vector3()),
             handle.point,
@@ -646,7 +707,7 @@ export function createViewport(
         clickStart = undefined;
         return;
       }
-      if (pending === undefined) {
+      if (pending === undefined && wiring.getStyle() === 'orthogonal') {
         const arrow = wiring.pickSegmentHandle(picks);
         const arrowInstance = arrow === undefined ? undefined : wiring.fromInstance(arrow.wireId);
         const arrowCorners = arrow === undefined ? undefined : wiring.routeCorners(arrow.wireId);
@@ -891,6 +952,8 @@ export function createViewport(
     setFreePlacement,
     isTransforming: () => dragging,
     setDebug,
+    setWireStyle,
+    setFloorY,
     dispose() {
       cancelAnimationFrame(frame);
       resize.disconnect();
@@ -906,6 +969,8 @@ export function createViewport(
       highlight.dispose();
       overlay?.dispose();
       wiring.dispose();
+      envTarget.dispose();
+      pmrem.dispose();
       renderer.dispose();
       canvas.remove();
     },

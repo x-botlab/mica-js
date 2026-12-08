@@ -39,6 +39,45 @@ export type ModelEvents<E extends Readonly<Record<string, Value>>> = {
   readonly [K in keyof E]: ModelEventEmitter<E[K]>;
 };
 
+/** IMU reading in sensor-local Mica coordinates (RFC 0032). */
+export interface ModelImuSample {
+  readonly accelMmS2: readonly [number, number, number];
+  readonly gyroRadS: readonly [number, number, number];
+  readonly orientation: readonly [number, number, number, number];
+}
+
+/** Joint encoder reading (RFC 0032). */
+export interface ModelEncoderSample {
+  readonly position: number;
+  readonly velocity: number;
+  readonly effort: number;
+}
+
+/** Physics raycast hit sample along local +Z (RFC 0032). */
+export interface ModelSampleRayHit {
+  readonly hit: boolean;
+  readonly distanceMm: number;
+  readonly normal: readonly [number, number, number];
+}
+
+/** Contact sensor reading on a registered collider (RFC 0032). */
+export interface ModelContactSample {
+  readonly inContact: boolean;
+  readonly normalForceN: number;
+}
+
+/**
+ * Same-thread synchronous physics bridge injected into `ModelContext.physics` during 3D
+ * co-simulation (RFC 0032). Undefined in 2D and pure-circuit headless sessions.
+ */
+export interface ModelPhysicsBridge {
+  setActuator(actuatorId: string, command: number): void;
+  readImu(imuId: string): ModelImuSample;
+  readEncoder(encoderId: string): ModelEncoderSample;
+  readSampleRay(rayId: string): ModelSampleRayHit;
+  readContact(sensorId: string): ModelContactSample;
+}
+
 /**
  * Model context: the core device context without `props` and the legacy `topics` bridge.
  *
@@ -52,6 +91,7 @@ export type ModelContext<
 > = Omit<C, 'props' | 'topics'> & {
   readonly props: Readonly<P>;
   readonly events: ModelEvents<E>;
+  readonly physics?: ModelPhysicsBridge;
 };
 
 /** Live model instance returned by the entry factory. */
@@ -59,6 +99,8 @@ export interface ModelInstance<M extends Methods, B> extends Disposable {
   readonly methods: M;
   /** Consumes the compiled adapter output of one virtual step. */
   sync(batch: B): void;
+  /** Synchronously reads updated physics sensors after each co-simulation step (RFC 0032). */
+  syncPhysics?(simTime: TimePs): void;
 }
 
 /** Shape of a model entry module: the device IR plus its synchronous factory. */

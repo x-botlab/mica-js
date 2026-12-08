@@ -1,0 +1,49 @@
+{
+  "publisher": "demo",
+  "name": "mpu6050",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "MPU6050 六轴姿态模块",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {
+    "VCC": {},
+    "GND": {},
+    "SCL": {},
+    "SDA": {},
+    "REF_3V3": {},
+    "REF_0V": {}
+  },
+  "model": {
+    "entry": "model.js",
+    "methods": {
+      "getState": {
+        "params": {
+          "type": "null"
+        },
+        "returns": {
+          "type": "object",
+          "properties": {
+            "powered": {
+              "type": "boolean"
+            },
+            "pitch": {
+              "type": "number"
+            },
+            "pitchRate": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "events": {
+      "onDidPower": {
+        "type": "boolean"
+      }
+    }
+  }
+}

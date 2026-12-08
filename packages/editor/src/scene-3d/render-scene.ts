@@ -1,4 +1,5 @@
 import {
+  Box3,
   BufferGeometry,
   Float32BufferAttribute,
   Group,
@@ -8,11 +9,14 @@ import {
   Mesh,
   MeshStandardMaterial,
   Object3D,
+  Quaternion,
   Texture,
+  Vector3,
 } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import type {
+  PhysicsWorldPoseFrame,
   View3DGlb,
   View3DMesh,
   View3DNode,
@@ -20,6 +24,8 @@ import type {
   View3DPlacement,
   View3DRenderScene,
 } from '@mica-js/sdk/view3d';
+
+const UNIT_SCALE = new Vector3(1, 1, 1);
 
 export const IDENTITY_POSE: Scene3DPose = {
   positionMm: [0, 0, 0],
@@ -63,6 +69,38 @@ export class RenderScene implements View3DRenderScene {
     return this.#frames.get(id)?.contacts.get(contactId);
   }
 
+  /** World-space bounding box of an instance's own meshes, excluding any mounted child instances. */
+  instanceBoundingBox(id: string, target = new Box3()): Box3 {
+    target.makeEmpty();
+    for (const box of this.instancePartBoxes(id)) target.union(box);
+    return target;
+  }
+
+  /** Tight world-space bounding boxes for each own mesh of an instance, excluding mounted children. */
+  instancePartBoxes(id: string): Box3[] {
+    const boxes: Box3[] = [];
+    const frame = this.#frames.get(id);
+    if (frame === undefined) return boxes;
+    frame.root.updateWorldMatrix(true, true);
+    const otherRoots = new Set<Object3D>();
+    for (const [otherId, other] of this.#frames) {
+      if (otherId !== id) otherRoots.add(other.root);
+    }
+    const visit = (object: Object3D): void => {
+      if (object !== frame.root && otherRoots.has(object)) return;
+      if (object instanceof Mesh && object.geometry !== undefined) {
+        if (object.geometry.boundingBox === null) object.geometry.computeBoundingBox();
+        if (object.geometry.boundingBox !== null && !object.geometry.boundingBox.isEmpty()) {
+          const box = object.geometry.boundingBox.clone().applyMatrix4(object.matrixWorld);
+          if (!box.isEmpty()) boxes.push(box);
+        }
+      }
+      for (const child of object.children) visit(child);
+    };
+    visit(frame.root);
+    return boxes;
+  }
+
   previewHinge(instance: string, jointId: string, radians: number): void {
     const placement = this.placements.get(instance);
     const joint = placement?.joints.find(({ id }) => id === jointId);
@@ -94,6 +132,40 @@ export class RenderScene implements View3DRenderScene {
       .multiply(pivot.matrix.clone().invert());
     transform.multiply(child.matrix).decompose(group.position, group.quaternion, group.scale);
     this.#previewedBody = { group, rest };
+    this.invalidate();
+  }
+
+  /** Applies a compact world-space pose frame from the physics engine to registered bodies. */
+  applyBodyPoses(
+    frame: PhysicsWorldPoseFrame,
+    bodies: readonly { readonly instanceId: string; readonly bodyId: string }[],
+  ): void {
+    this.root.updateMatrixWorld(true);
+    const targetWorld = new Matrix4();
+    const localMatrix = new Matrix4();
+    const pos = new Vector3();
+    const quat = new Quaternion();
+    const discardScale = new Vector3();
+    const poses = frame.bodyPoses;
+    const count = Math.min(bodies.length, Math.floor(poses.length / 7));
+    for (let i = 0; i < count; i += 1) {
+      const entry = bodies[i]!;
+      const group = this.frame(entry.instanceId, entry.bodyId);
+      if (group === undefined) continue;
+      const base = i * 7;
+      pos.set(poses[base]!, poses[base + 1]!, poses[base + 2]!);
+      quat.set(poses[base + 3]!, poses[base + 4]!, poses[base + 5]!, poses[base + 6]!);
+      targetWorld.compose(pos, quat, UNIT_SCALE);
+      if (group.parent !== null) {
+        group.parent.updateWorldMatrix(true, false);
+        localMatrix.copy(group.parent.matrixWorld).invert().multiply(targetWorld);
+      } else {
+        localMatrix.copy(targetWorld);
+      }
+      localMatrix.decompose(group.position, group.quaternion, discardScale);
+      group.scale.set(1, 1, 1);
+      group.updateMatrixWorld(true);
+    }
     this.invalidate();
   }
 

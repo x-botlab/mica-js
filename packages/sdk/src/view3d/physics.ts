@@ -1,0 +1,206 @@
+import type {
+  ResolvedScene3DPhysicsConfig,
+  Scene3DDocument,
+  Scene3DPose,
+} from '@mica-js/document/scene-3d';
+import type {
+  ModelContactSample,
+  ModelEncoderSample,
+  ModelImuSample,
+  ModelPhysicsBridge,
+  ModelSampleRayHit,
+} from '../fused/model.js';
+import type { View3DPlacement, View3DPoint } from './types.js';
+
+export type PhysicsRuntimeErrorCode =
+  | 'physics/unknown-handle'
+  | 'physics/diverged'
+  | 'physics/engine-load-failed'
+  | 'physics/missing-mass';
+
+export class PhysicsRuntimeError extends Error {
+  readonly code: PhysicsRuntimeErrorCode;
+  readonly instanceId?: string;
+
+  constructor(code: PhysicsRuntimeErrorCode, message: string, instanceId?: string) {
+    super(message);
+    this.name = 'PhysicsRuntimeError';
+    this.code = code;
+    if (instanceId !== undefined) {
+      this.instanceId = instanceId;
+    }
+  }
+}
+
+export interface PhysicsWorldPoseFrame {
+  /** Body world poses in compilation order: `[pxMm, pyMm, pzMm, qx, qy, qz, qw] × bodyCount`. */
+  readonly bodyPoses: Float32Array;
+}
+
+export interface PhysicsExternalWrench {
+  readonly instanceId: string;
+  readonly bodyId: string;
+  readonly forceN?: readonly [number, number, number];
+  readonly torqueNm?: readonly [number, number, number];
+  readonly localPointMm?: readonly [number, number, number];
+}
+
+export interface CompiledPhysicsScene {
+  readonly document: Scene3DDocument;
+  readonly config: ResolvedScene3DPhysicsConfig;
+  readonly placements: ReadonlyMap<string, View3DPlacement>;
+  readonly simulationSeed?: number;
+}
+
+export interface PhysicsWorld {
+  readonly bodyCount: number;
+  bodyIndex(instanceId: string, bodyId: string): number | undefined;
+  setActuator(instanceId: string, actuatorId: string, command: number): void;
+  applyExternalWrench(wrench: PhysicsExternalWrench): void;
+  readImu(instanceId: string, imuId: string): ModelImuSample;
+  readEncoder(instanceId: string, encoderId: string): ModelEncoderSample;
+  readSampleRay(instanceId: string, rayId: string): ModelSampleRayHit;
+  readContact(instanceId: string, sensorId: string): ModelContactSample;
+  step(stepSec: number, substeps: number): void;
+  snapshotPoses(out?: Float32Array): PhysicsWorldPoseFrame;
+  reset(): void;
+  dispose(): void;
+}
+
+export interface PhysicsEngine {
+  readonly name: string;
+  compile(scene: CompiledPhysicsScene): Promise<PhysicsWorld>;
+}
+
+/**
+ * Creates a synchronous per-instance `ModelPhysicsBridge` enforcing handle isolation:
+ * a model may only actuate or read physics resources declared by its own `View3DPlacement`.
+ */
+export function createInstancePhysicsBridge(
+  world: PhysicsWorld,
+  instanceId: string,
+  placement: View3DPlacement,
+): ModelPhysicsBridge {
+  const actuators = new Set(placement.actuators.map(({ id }) => id));
+  const imus = new Set(placement.imus.map(({ id }) => id));
+  const encoders = new Set(placement.encoders.map(({ id }) => id));
+  const rays = new Set(placement.sampleRays.map(({ id }) => id));
+  const contacts = new Set(placement.contactSensors.map(({ id }) => id));
+
+  function requireHandle(set: ReadonlySet<string>, kind: string, id: string) {
+    if (!set.has(id)) {
+      throw new PhysicsRuntimeError(
+        'physics/unknown-handle',
+        `Instance "${instanceId}" has no registered ${kind} "${id}".`,
+        instanceId,
+      );
+    }
+  }
+
+  const bridge: ModelPhysicsBridge = {
+    setActuator(actuatorId, command) {
+      requireHandle(actuators, 'actuator', actuatorId);
+      if (!Number.isFinite(command)) {
+        throw new PhysicsRuntimeError(
+          'physics/diverged',
+          `Actuator "${actuatorId}" on instance "${instanceId}" received non-finite command ${command}.`,
+          instanceId,
+        );
+      }
+      world.setActuator(instanceId, actuatorId, command);
+    },
+    readImu(imuId) {
+      requireHandle(imus, 'imu', imuId);
+      return world.readImu(instanceId, imuId);
+    },
+    readEncoder(encoderId) {
+      requireHandle(encoders, 'encoder', encoderId);
+      return world.readEncoder(instanceId, encoderId);
+    },
+    readSampleRay(rayId) {
+      requireHandle(rays, 'sampleRay', rayId);
+      return world.readSampleRay(instanceId, rayId);
+    },
+    readContact(sensorId) {
+      requireHandle(contacts, 'contactSensor', sensorId);
+      return world.readContact(instanceId, sensorId);
+    },
+  };
+  return Object.freeze(bridge);
+}
+
+export type QuaternionXyzw = readonly [x: number, y: number, z: number, w: number];
+export type QuaternionWxyz = readonly [w: number, x: number, y: number, z: number];
+
+/** Maps a Mica vector (+Y up) into MuJoCo (+Z up) via proper orthogonal rotation (det = +1). */
+export function micaVectorToMujoco(vector: View3DPoint): readonly [number, number, number] {
+  return [vector[0], -vector[2], vector[1]];
+}
+
+/** Maps a MuJoCo vector (+Z up) back into Mica (+Y up) via proper orthogonal rotation. */
+export function mujocoVectorToMica(vector: View3DPoint): readonly [number, number, number] {
+  return [vector[0], vector[2], -vector[1]];
+}
+
+/** Maps a Mica position in millimetres (+Y up) into MuJoCo metres (+Z up). */
+export function micaPointToMujoco(pointMm: View3DPoint): readonly [number, number, number] {
+  return [pointMm[0] / 1000, -pointMm[2] / 1000, pointMm[1] / 1000];
+}
+
+/** Maps a MuJoCo position in metres (+Z up) back into Mica millimetres (+Y up). */
+export function mujocoPointToMica(pointM: View3DPoint): readonly [number, number, number] {
+  return [pointM[0] * 1000, pointM[2] * 1000, -pointM[1] * 1000];
+}
+
+function normalizeQuaternion([x, y, z, w]: QuaternionXyzw): QuaternionXyzw {
+  const norm = Math.hypot(x, y, z, w);
+  if (norm === 0 || !Number.isFinite(norm)) return [0, 0, 0, 1];
+  return [x / norm, y / norm, z / norm, w / norm];
+}
+
+/**
+ * Conjugates a Mica unit quaternion `[x, y, z, w]` (+Y up) into the MuJoCo frame (+Z up).
+ *
+ * Basis rotation `q_MJ = [sqrt(1/2), 0, 0, sqrt(1/2)]` (+90 deg about +X) gives
+ * `q_J = q_MJ * q_M * conj(q_MJ) = [x, -z, y, w]`.
+ */
+export function micaQuatToMujoco([x, y, z, w]: QuaternionXyzw): QuaternionXyzw {
+  return normalizeQuaternion([x, -z, y, w]);
+}
+
+/** Conjugates a MuJoCo unit quaternion `[x, y, z, w]` (+Z up) back into Mica (+Y up). */
+export function mujocoQuatToMica([x, y, z, w]: QuaternionXyzw): QuaternionXyzw {
+  return normalizeQuaternion([x, z, -y, w]);
+}
+
+/** Converts `[x, y, z, w]` to MuJoCo's `[w, x, y, z]` quaternion order. */
+export function xyzwToWxyz([x, y, z, w]: QuaternionXyzw): QuaternionWxyz {
+  return [w, x, y, z];
+}
+
+/** Converts MuJoCo's `[w, x, y, z]` quaternion order to `[x, y, z, w]`. */
+export function wxyzToXyzw([w, x, y, z]: QuaternionWxyz): QuaternionXyzw {
+  return [x, y, z, w];
+}
+
+/** Maps a Mica pose (mm, +Y up, `[x, y, z, w]`) to MuJoCo units (m, +Z up, `[x, y, z, w]`). */
+export function micaPoseToMujoco(pose: Scene3DPose): {
+  readonly positionM: readonly [number, number, number];
+  readonly orientation: QuaternionXyzw;
+} {
+  return {
+    positionM: micaPointToMujoco(pose.positionMm),
+    orientation: micaQuatToMujoco(pose.orientation),
+  };
+}
+
+/** Maps a MuJoCo pose (m, +Z up, `[x, y, z, w]`) back to Mica units (mm, +Y up, `[x, y, z, w]`). */
+export function mujocoPoseToMica(pose: {
+  readonly positionM: readonly [number, number, number];
+  readonly orientation: QuaternionXyzw;
+}): Scene3DPose {
+  return {
+    positionMm: mujocoPointToMica(pose.positionM),
+    orientation: mujocoQuatToMica(pose.orientation),
+  };
+}

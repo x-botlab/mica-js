@@ -18,6 +18,7 @@
     "@mica-js/core": "workspace:*",
     "@mica-js/document": "workspace:*",
     "@mica-js/editor": "workspace:*",
+    "@mica-js/physics-mujoco": "workspace:*",
     "@mica-js/sandbox": "workspace:*",
     "@mica-js/simulator": "workspace:*",
     "@mica-js/sdk": "workspace:*",

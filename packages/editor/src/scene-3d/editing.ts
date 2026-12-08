@@ -69,6 +69,7 @@ export function changeMount(
         ? {
             id,
             device: instance.device,
+            ...(instance.name === undefined ? {} : { name: instance.name }),
             ...(instance.properties === undefined ? {} : { properties: instance.properties }),
           }
         : instance,

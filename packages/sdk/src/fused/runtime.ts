@@ -21,13 +21,24 @@ import type {
 import { diagnostic } from './diagnostics.js';
 import type { DiagnosticSink, RuntimeDiagnostic } from './diagnostics.js';
 import { ModelBinding, ModelDisconnectedError, ModelFault } from './models.js';
-import { MethodError, isMethodError } from './model.js';
+import { MethodError, isMethodError, type ModelPhysicsBridge } from './model.js';
 import type { RuntimeModelClient, RuntimeModelEvent } from './models.js';
 import { MICA_HOST_API_VERSION } from './package.js';
 import { prepareFusedSession } from './prepare.js';
 import type { PreparedSession } from './prepare.js';
 import type { DiskReader, DiskWriter, ResourceResolver } from './properties.js';
 import { snapshotValue } from './values.js';
+
+export interface HeadlessRuntimePhysicsHooks {
+  /** Returns the per-instance synchronous physics bridge injected into `ModelContext.physics`. */
+  getBridge(instanceId: string): ModelPhysicsBridge | undefined;
+  /** Advances the physics world synchronously after each electrical step. */
+  step(stepSec: number): void;
+  /** Resets the physics world synchronously during `runtime.reset()`. */
+  reset?(): void;
+  /** Releases physics resources during `runtime.dispose()`. */
+  dispose?(): void;
+}
 
 export interface HeadlessRuntimeOptions {
   /** Fused `.sch` version 2 document; snapshotted before anything runs. */
@@ -57,6 +68,8 @@ export interface HeadlessRuntimeOptions {
    * Validated before preparation, forwarded to every board this session creates and kept across reset.
    */
   readonly batchExecution?: boolean;
+  /** Synchronous lockstep physics world hooks for 3D co-simulation (RFC 0032). */
+  readonly physics?: HeadlessRuntimePhysicsHooks;
 }
 
 export interface RuntimeState {
@@ -117,6 +130,7 @@ class Session {
       if (device?.model === undefined || definition === undefined) {
         continue;
       }
+      const physics = hooks.physics?.getBridge(instance.instanceId);
       const binding = new ModelBinding({
         instanceId: instance.instanceId,
         methods: definition.methods ?? {},
@@ -128,6 +142,7 @@ class Session {
         blocked: hooks.blocked,
         now: hooks.now,
         ...(hooks.observer === undefined ? {} : { observer: hooks.observer }),
+        ...(physics === undefined ? {} : { physics }),
       });
       this.#bindings.set(instance.instanceId, binding);
       const queue = pending.get(instance.deviceId);
@@ -181,6 +196,12 @@ class Session {
     return this.#bindings.get(instanceId);
   }
 
+  syncPhysics(simTime: TimePs): void {
+    for (const binding of this.#bindings.values()) {
+      binding.syncPhysics(simTime);
+    }
+  }
+
   invalidate(): void {
     for (const binding of this.#bindings.values()) {
       binding.invalidate();
@@ -195,12 +216,14 @@ interface SessionHooks {
   readonly blocked: () => string | undefined;
   readonly now: () => TimePs;
   readonly batchExecution?: boolean;
+  readonly physics?: HeadlessRuntimePhysicsHooks;
 }
 
 class HeadlessRuntimeImpl implements HeadlessRuntime {
   readonly #prepared: PreparedSession;
   readonly #step: number;
   readonly #batchExecution: boolean | undefined;
+  readonly #physics: HeadlessRuntimePhysicsHooks | undefined;
   readonly #onModelEvent: ((event: RuntimeModelEvent) => void) | undefined;
   readonly #onDiagnostic: DiagnosticSink | undefined;
   readonly #writeDisk: DiskWriter | undefined;
@@ -226,6 +249,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     this.#prepared = prepared;
     this.#step = step;
     this.#batchExecution = batchExecution;
+    this.#physics = options.physics;
     this.#onModelEvent = options.onModelEvent;
     this.#onDiagnostic = options.onDiagnostic;
     this.#writeDisk = options.writeDisk;
@@ -321,6 +345,18 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         throw cleanup;
       }
     }
+    if (this.#physics?.reset !== undefined) {
+      try {
+        this.#physics.reset();
+      } catch (cause) {
+        const failure = new FusedRuntimeError(
+          physicsErrorCode(cause) ?? 'runtime/model-failed',
+          `Physics reset failed: ${messageOf(cause)}`,
+        );
+        this.#fault(failure, true);
+        throw failure;
+      }
+    }
     this.#session = this.#createSession();
     this.#emitState();
   }
@@ -349,6 +385,18 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         );
       }
       session.invalidate();
+    }
+    if (this.#physics?.dispose !== undefined) {
+      try {
+        this.#physics.dispose();
+      } catch (cause) {
+        problems.push(
+          diagnostic(
+            physicsErrorCode(cause) ?? 'runtime/model-failed',
+            `Physics cleanup failed: ${messageOf(cause)}`,
+          ),
+        );
+      }
     }
     const write = this.#writeDisk;
     if (saveDisks && write !== undefined) {
@@ -413,6 +461,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
             : 'model input is only allowed during initialization, method calls, sync and advance',
         now: () => timePs(this.#session?.board.time ?? 0),
         ...(this.#batchExecution === undefined ? {} : { batchExecution: this.#batchExecution }),
+        ...(this.#physics === undefined ? {} : { physics: this.#physics }),
         ...(this.#onModelEvent === undefined ? {} : { observer: this.#onModelEvent }),
       });
     } finally {
@@ -456,6 +505,10 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     this.#modelInputAllowed = true;
     try {
       session.board.runUntil(target);
+      if (this.#physics !== undefined) {
+        this.#physics.step(amount / 1e12);
+        session.syncPhysics(timePs(session.board.time));
+      }
     } catch (cause) {
       throw this.#faultFrom(cause);
     } finally {
@@ -555,12 +608,20 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   #faultFrom(cause: unknown): FusedRuntimeError {
     const fault = modelFaultOf(cause);
     const board = cause instanceof SimulationError ? cause.diagnostic : undefined;
-    const instanceId = board?.instanceId;
+    const physicsCode =
+      fault !== undefined && fault.code.startsWith('physics/')
+        ? fault.code
+        : physicsErrorCode(cause);
+    const instanceId =
+      board?.instanceId ??
+      (typeof (cause as { instanceId?: unknown })?.instanceId === 'string'
+        ? (cause as { instanceId: string }).instanceId
+        : undefined);
     const detail =
       board === undefined
         ? messageOf(cause)
         : `${board.code} at ${String(board.time)} ps: ${board.message}`;
-    const error = new FusedRuntimeError('runtime/model-failed', detail, instanceId);
+    const error = new FusedRuntimeError(physicsCode ?? 'runtime/model-failed', detail, instanceId);
     // A model fault already reported itself with its own contract code.
     this.#fault(error, fault === undefined);
     return error;
@@ -741,6 +802,19 @@ function yieldToHost(): Promise<void> {
 
 function messageOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
+}
+
+function physicsErrorCode(cause: unknown): string | undefined {
+  if (
+    typeof cause === 'object' &&
+    cause !== null &&
+    'code' in cause &&
+    typeof cause.code === 'string' &&
+    cause.code.startsWith('physics/')
+  ) {
+    return cause.code;
+  }
+  return undefined;
 }
 
 /**

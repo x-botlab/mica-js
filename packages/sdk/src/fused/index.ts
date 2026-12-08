@@ -11,13 +11,18 @@ export type {
   EventListeners,
   Methods,
   ModelClient,
+  ModelContactSample,
   ModelContext,
+  ModelEncoderSample,
   ModelEvent,
   ModelEventEmitter,
   ModelEvents,
   ModelFactory,
+  ModelImuSample,
   ModelInstance,
   ModelModule,
+  ModelPhysicsBridge,
+  ModelSampleRayHit,
   Params,
   Result,
   Value,
@@ -90,5 +95,10 @@ export {
 export type { DeviceReleaseCandidate } from './version-resolution.js';
 export { resolveCompatibleDeviceLock, selectDeviceRelease } from './version-resolution.js';
 
-export type { HeadlessRuntime, HeadlessRuntimeOptions, RuntimeState } from './runtime.js';
+export type {
+  HeadlessRuntime,
+  HeadlessRuntimeOptions,
+  HeadlessRuntimePhysicsHooks,
+  RuntimeState,
+} from './runtime.js';
 export { createHeadlessRuntime, FusedRuntimeError } from './runtime.js';

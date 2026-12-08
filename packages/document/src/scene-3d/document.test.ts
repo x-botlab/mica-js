@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import example from '../../../../docs/examples/robot-workbench.scene3d.json';
-import { openScene3D, openScene3DSession, prepareScene3DRun, SCENE_3D_VERSION } from './index';
+import {
+  DEFAULT_SCENE_3D_PHYSICS,
+  openScene3D,
+  openScene3DSession,
+  prepareScene3DRun,
+  resolveScene3DPhysics,
+  SCENE_3D_VERSION,
+} from './index';
 import type { Scene3DDocument, Scene3DOpenResult } from './index';
 
 const pose = { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] } as const;
@@ -357,6 +364,62 @@ describe('module scene document', () => {
         { code: 'schema/invalid-value', pointer: '/dependencies/demo:chassis/version' },
         { code: 'schema/invalid-value', pointer: '/dependencies/demo:chassis/integrity' },
         { code: 'schema/invalid-value', pointer: '/instances/0/pose/orientation' },
+      ],
+    });
+  });
+
+  it('parses optional top-level physics configuration, resolves defaults, and preserves it on template insert', () => {
+    const withPhysics = openScene3D({
+      ...empty,
+      physics: {
+        gravityMmS2: [0, -9810, 0],
+        stepMs: 2,
+        substeps: 4,
+        ground: { enabled: true, yMm: -5, friction: [0.95, 0.02], restitution: 0.1 },
+      },
+    });
+    expect(withPhysics).toMatchObject({ ok: true, diagnostics: [] });
+    const doc = documentOf(withPhysics);
+    expect(resolveScene3DPhysics(doc.physics)).toEqual({
+      gravityMmS2: [0, -9810, 0],
+      stepMs: 2,
+      substeps: 4,
+      ground: {
+        enabled: true,
+        yMm: -5,
+        friction: [0.95, 0.02, DEFAULT_SCENE_3D_PHYSICS.ground.friction[2]],
+        restitution: 0.1,
+      },
+    });
+    expect(resolveScene3DPhysics({ ground: false }).ground.enabled).toBe(false);
+    expect(resolveScene3DPhysics(undefined)).toEqual(DEFAULT_SCENE_3D_PHYSICS);
+
+    const session = sessionOf(doc);
+    expect(
+      session.execute({ type: 'insertTemplate', template: documentOf(openScene3D(example)) }).ok,
+    ).toBe(true);
+    expect(session.document.physics).toEqual(doc.physics);
+  });
+
+  it('rejects out-of-range physics fields with physics/invalid-config at exact JSON pointers', () => {
+    const bad = openScene3D({
+      ...empty,
+      physics: {
+        gravityMmS2: [0, Number.NaN, 0],
+        stepMs: 25,
+        substeps: 0,
+        ground: { yMm: Number.POSITIVE_INFINITY, friction: [-0.1], restitution: 1.5 },
+      },
+    });
+    expect(bad).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'physics/invalid-config', pointer: '/physics/gravityMmS2' },
+        { code: 'physics/invalid-config', pointer: '/physics/stepMs' },
+        { code: 'physics/invalid-config', pointer: '/physics/substeps' },
+        { code: 'physics/invalid-config', pointer: '/physics/ground/yMm' },
+        { code: 'physics/invalid-config', pointer: '/physics/ground/friction' },
+        { code: 'physics/invalid-config', pointer: '/physics/ground/restitution' },
       ],
     });
   });

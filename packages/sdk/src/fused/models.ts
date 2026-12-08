@@ -12,7 +12,7 @@ import type { Disposable, Event } from '@mica-js/core/lifecycle';
 import type { Value, ValueType } from '@mica-js/document/fused';
 import { validateModelValue } from '@mica-js/document/fused';
 import type { DeviceAdapter, DeviceBatch, DeviceContext, JitOptions } from '@mica-js/simulator';
-import type { ModelContext, ModelEvent, ModelEventEmitter } from './model.js';
+import type { ModelContext, ModelEvent, ModelEventEmitter, ModelPhysicsBridge } from './model.js';
 import { isMethodError } from './model.js';
 import { diagnostic } from './diagnostics.js';
 import type { RuntimeDiagnostic } from './diagnostics.js';
@@ -77,6 +77,7 @@ export type FusedModelFactory = (context: FusedModelContext) => unknown;
 export interface CreatedModel {
   readonly methods: Record<string, (params: unknown) => unknown>;
   sync(batch: DeviceBatch): unknown;
+  syncPhysics?(simTime: TimePs): unknown;
   dispose(): unknown;
 }
 
@@ -99,6 +100,8 @@ export interface ModelBindingOptions extends ModelInterface {
   /** Why model input is not allowed right now; `undefined` means it is. */
   readonly blocked: () => string | undefined;
   readonly now: () => TimePs;
+  /** Synchronous per-instance physics bridge during 3D co-simulation (RFC 0032). */
+  readonly physics?: ModelPhysicsBridge;
 }
 
 /**
@@ -390,6 +393,7 @@ export class ModelBinding {
           ? base.loadBytes(memory, bytes)
           : base.loadBytes(memory, bytes, offset),
       events: Object.freeze(outlets),
+      ...(this.#options.physics === undefined ? {} : { physics: this.#options.physics }),
     };
     return Object.freeze(context);
   }
@@ -404,12 +408,19 @@ export class ModelBinding {
     const candidate = instance as {
       methods?: unknown;
       sync?: unknown;
+      syncPhysics?: unknown;
       dispose?: unknown;
     };
     if (typeof candidate.sync !== 'function' || typeof candidate.dispose !== 'function') {
       throw this.#fault(
         'model/invalid-interface',
         `Model ${this.instanceId} must expose "sync" and "dispose" functions`,
+      );
+    }
+    if (candidate.syncPhysics !== undefined && typeof candidate.syncPhysics !== 'function') {
+      throw this.#fault(
+        'model/invalid-interface',
+        `Model ${this.instanceId} "syncPhysics" hook must be a function when provided`,
       );
     }
     const table = candidate.methods;
@@ -455,6 +466,30 @@ export class ModelBinding {
       this.#methods.set(name, (params: unknown) => method.call(table, params));
     }
     return candidate as unknown as CreatedModel;
+  }
+
+  /** Synchronously invokes the optional post-physics hook after a physics step. */
+  syncPhysics(simTime: TimePs): void {
+    const adapter = this.#adapter;
+    if (adapter === undefined || !this.#live || adapter.syncPhysics === undefined) {
+      return;
+    }
+    let result: unknown;
+    try {
+      result = adapter.syncPhysics(simTime);
+    } catch (cause) {
+      throw this.#unwrap(
+        cause,
+        'model/execution-failed',
+        `syncPhysics of ${this.instanceId} failed`,
+      );
+    }
+    if (isThenable(result)) {
+      throw this.#fault(
+        'model/async-handler',
+        `syncPhysics of ${this.instanceId} returned a thenable; model hooks must be synchronous.`,
+      );
+    }
   }
 
   #sync(batch: DeviceBatch): void {
@@ -600,7 +635,12 @@ export class ModelBinding {
     if (cause instanceof ModelFault || isMethodError(cause)) {
       return cause;
     }
-    return this.#fault(code, message, cause);
+    const physicsCode =
+      typeof (cause as { code?: unknown })?.code === 'string' &&
+      (cause as { code: string }).code.startsWith('physics/')
+        ? (cause as { code: string }).code
+        : undefined;
+    return this.#fault(physicsCode ?? code, message, cause);
   }
 
   #fault(code: string, message: string, cause?: unknown): ModelFault {

@@ -16,6 +16,9 @@ export default defineConfig({
     ...micaSandboxPlugins(),
     ...micaWidgetPlugins(),
   ],
+  optimizeDeps: {
+    exclude: ['@mujoco/mujoco'],
+  },
   resolve: {
     conditions: ['source', 'module', 'browser', 'development|production'],
     alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },

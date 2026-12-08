@@ -9,11 +9,16 @@ import type { VerifiedPackage } from '../fused/package.js';
 import type {
   View3DActuator,
   View3DBody,
+  View3DCollider,
   View3DConnector,
   View3DContact,
+  View3DContactSensor,
   View3DContext,
+  View3DEncoder,
+  View3DImu,
   View3DJoint,
   View3DNode,
+  View3DPinReference,
   View3DPlacement,
   View3DRenderScene,
   View3DSampleRay,
@@ -28,12 +33,17 @@ export function createRegistration(
   props: View3DContext['props'],
 ) {
   const bodies = new Map<string, View3DBody>();
+  const colliders = new Map<string, View3DCollider>();
   const joints = new Map<string, View3DJoint>();
   const actuators = new Map<string, View3DActuator>();
   const connectors = new Map<string, View3DConnector>();
   const contacts = new Map<string, View3DContact>();
+  const pinReferences: View3DPinReference[] = [];
   const snapSurfaces = new Map<string, View3DSnapSurface>();
   const sampleRays = new Map<string, View3DSampleRay>();
+  const imus = new Map<string, View3DImu>();
+  const encoders = new Map<string, View3DEncoder>();
+  const contactSensors = new Map<string, View3DContactSensor>();
   const nodes = new Map<string, View3DNode>();
   const pending: Promise<unknown>[] = [];
   let sealed = false;
@@ -74,15 +84,129 @@ export function createRegistration(
       checkPose(body.pose);
       if (body.kind !== 'fixed' && body.kind !== 'dynamic')
         throw new Error(`Invalid body kind for ${body.id}`);
+      if (
+        body.kind === 'fixed' &&
+        (body.massKg !== undefined || body.comMm !== undefined || body.inertiaKgMm2 !== undefined)
+      ) {
+        throw new Error(
+          `physics/invalid-inertial: Fixed body ${body.id} cannot declare inertial overrides`,
+        );
+      }
+      if (body.massKg !== undefined && (!Number.isFinite(body.massKg) || body.massKg <= 0)) {
+        throw new Error(`physics/invalid-inertial: Body ${body.id} massKg must be positive`);
+      }
+      if (body.comMm !== undefined && !finiteTuple(body.comMm, 3)) {
+        throw new Error(
+          `physics/invalid-inertial: Body ${body.id} comMm must have 3 finite coordinates`,
+        );
+      }
+      if (
+        body.inertiaKgMm2 !== undefined &&
+        (!finiteTuple(body.inertiaKgMm2, 3) || body.inertiaKgMm2.some((value) => value <= 0))
+      ) {
+        throw new Error(`physics/invalid-inertial: Body ${body.id} inertiaKgMm2 must be positive`);
+      }
+    },
+    addCollider(input) {
+      const collider = add(colliders, input);
+      if (collider.pose !== undefined) checkPose(collider.pose);
+      checkColliderShape(collider.id, collider.shape);
+      if (collider.material !== undefined) {
+        const { friction, restitution, densityKgM3 } = collider.material;
+        if (
+          friction !== undefined &&
+          (!Array.isArray(friction) ||
+            friction.length < 1 ||
+            friction.length > 3 ||
+            friction.some((value) => !Number.isFinite(value) || value < 0))
+        ) {
+          throw new Error(`physics/invalid-collider: Collider ${collider.id} friction is invalid`);
+        }
+        if (
+          restitution !== undefined &&
+          (!Number.isFinite(restitution) || restitution < 0 || restitution > 1)
+        ) {
+          throw new Error(
+            `physics/invalid-collider: Collider ${collider.id} restitution must be in [0, 1]`,
+          );
+        }
+        if (densityKgM3 !== undefined && (!Number.isFinite(densityKgM3) || densityKgM3 <= 0)) {
+          throw new Error(
+            `physics/invalid-collider: Collider ${collider.id} densityKgM3 must be positive`,
+          );
+        }
+      }
+      if (collider.collisionGroup !== undefined && !isUint32(collider.collisionGroup)) {
+        throw new Error(
+          `physics/invalid-collider: Collider ${collider.id} collisionGroup must be a uint32`,
+        );
+      }
+      if (collider.collisionMask !== undefined && !isUint32(collider.collisionMask)) {
+        throw new Error(
+          `physics/invalid-collider: Collider ${collider.id} collisionMask must be a uint32`,
+        );
+      }
     },
     addJoint(input) {
       const joint = add(joints, input);
       checkPose(joint.localPose);
-      if (joint.kind !== 'fixed' && joint.kind !== 'hinge')
-        throw new Error(`Invalid joint kind for ${joint.id}`);
+      if (joint.kind !== 'fixed' && joint.kind !== 'hinge' && joint.kind !== 'slide')
+        throw new Error(`physics/invalid-joint: Invalid joint kind for ${joint.id}`);
+      if (
+        joint.limits !== undefined &&
+        (!finiteTuple(joint.limits, 2) || joint.limits[0] >= joint.limits[1])
+      ) {
+        throw new Error(`physics/invalid-joint: Joint ${joint.id} limits must satisfy min < max`);
+      }
+      if (joint.damping !== undefined && (!Number.isFinite(joint.damping) || joint.damping < 0)) {
+        throw new Error(`physics/invalid-joint: Joint ${joint.id} damping must be non-negative`);
+      }
+      if (
+        joint.frictionLoss !== undefined &&
+        (!Number.isFinite(joint.frictionLoss) || joint.frictionLoss < 0)
+      ) {
+        throw new Error(
+          `physics/invalid-joint: Joint ${joint.id} frictionLoss must be non-negative`,
+        );
+      }
+      if (
+        joint.armature !== undefined &&
+        (!Number.isFinite(joint.armature) || joint.armature < 0)
+      ) {
+        throw new Error(`physics/invalid-joint: Joint ${joint.id} armature must be non-negative`);
+      }
     },
     addActuator: (input) => {
-      add(actuators, input);
+      const actuator = add(actuators, input);
+      if (
+        actuator.mode !== undefined &&
+        actuator.mode !== 'torque' &&
+        actuator.mode !== 'velocity' &&
+        actuator.mode !== 'position'
+      ) {
+        throw new Error(`physics/invalid-actuator: Actuator ${actuator.id} has an invalid mode`);
+      }
+      if (
+        actuator.maxEffort !== undefined &&
+        (!Number.isFinite(actuator.maxEffort) || actuator.maxEffort <= 0)
+      ) {
+        throw new Error(
+          `physics/invalid-actuator: Actuator ${actuator.id} maxEffort must be positive`,
+        );
+      }
+      if (actuator.kp !== undefined && (!Number.isFinite(actuator.kp) || actuator.kp < 0)) {
+        throw new Error(
+          `physics/invalid-actuator: Actuator ${actuator.id} kp must be non-negative`,
+        );
+      }
+      if (actuator.kv !== undefined && (!Number.isFinite(actuator.kv) || actuator.kv < 0)) {
+        throw new Error(
+          `physics/invalid-actuator: Actuator ${actuator.id} kv must be non-negative`,
+        );
+      }
+      if (actuator.gear !== undefined && (!Number.isFinite(actuator.gear) || actuator.gear === 0)) {
+        throw new Error(`physics/invalid-actuator: Actuator ${actuator.id} gear must be non-zero`);
+      }
     },
     addConnector(input) {
       const connector = add(connectors, input);
@@ -95,12 +219,28 @@ export function createRegistration(
       if (
         !finiteTuple(contact.positionMm, 3) ||
         (contact.pinId !== undefined && typeof contact.pinId !== 'string') ||
-        (contact.pinId !== undefined && !Object.hasOwn(device.manifest.pins ?? {}, contact.pinId))
+        (contact.pinId !== undefined &&
+          !Object.hasOwn(device.manifest.pins ?? {}, contact.pinId)) ||
+        (contact.voltage !== undefined &&
+          (typeof contact.voltage !== 'number' ||
+            !Number.isFinite(contact.voltage) ||
+            contact.pinId === undefined))
       ) {
         throw new Error(
-          `Contact ${contact.id} has an invalid position or undeclared pin ${contact.pinId}`,
+          `Contact ${contact.id} has an invalid position, voltage reference, or undeclared pin ${contact.pinId}`,
         );
       }
+    },
+    addPinReference(input) {
+      if (
+        typeof input.pinId !== 'string' ||
+        !Object.hasOwn(device.manifest.pins ?? {}, input.pinId) ||
+        typeof input.voltage !== 'number' ||
+        !Number.isFinite(input.voltage)
+      ) {
+        throw new Error(`Invalid pin reference on undeclared pin ${input.pinId}`);
+      }
+      pinReferences.push({ pinId: input.pinId, voltage: input.voltage });
     },
     addSnapSurface(input) {
       const surface = add(snapSurfaces, input);
@@ -114,6 +254,28 @@ export function createRegistration(
       checkPose(ray.pose);
       if (!Number.isFinite(ray.lengthMm) || ray.lengthMm <= 0)
         throw new Error(`Sample ray ${ray.id} must have positive length`);
+    },
+    addImu(input) {
+      const imu = add(imus, input);
+      checkPose(imu.pose);
+      if (
+        imu.noise?.accelStdMmS2 !== undefined &&
+        (!Number.isFinite(imu.noise.accelStdMmS2) || imu.noise.accelStdMmS2 < 0)
+      ) {
+        throw new Error(`physics/invalid-sensor: IMU ${imu.id} accelStdMmS2 must be non-negative`);
+      }
+      if (
+        imu.noise?.gyroStdRadS !== undefined &&
+        (!Number.isFinite(imu.noise.gyroStdRadS) || imu.noise.gyroStdRadS < 0)
+      ) {
+        throw new Error(`physics/invalid-sensor: IMU ${imu.id} gyroStdRadS must be non-negative`);
+      }
+    },
+    addEncoder(input) {
+      add(encoders, input);
+    },
+    addContactSensor(input) {
+      add(contactSensors, input);
     },
     addMesh(input) {
       const mesh = registerNode(input);
@@ -151,6 +313,8 @@ export function createRegistration(
         if (result.status === 'rejected') throw result.reason;
       }
       for (const item of [
+        ...colliders.values(),
+        ...imus.values(),
         ...connectors.values(),
         ...contacts.values(),
         ...snapSurfaces.values(),
@@ -179,20 +343,41 @@ export function createRegistration(
           throw new Error(`Joint ${joint.id} needs two distinct registered bodies`);
       }
       for (const actuator of actuators.values()) {
-        if (joints.get(actuator.joint)?.kind !== 'hinge')
-          throw new Error(`Actuator ${actuator.id} must reference a registered hinge`);
+        const target = joints.get(actuator.joint);
+        if (target === undefined || target.kind === 'fixed')
+          throw new Error(
+            `physics/invalid-actuator: Actuator ${actuator.id} must reference a movable joint`,
+          );
+      }
+      for (const encoder of encoders.values()) {
+        const target = joints.get(encoder.joint);
+        if (target === undefined || target.kind === 'fixed')
+          throw new Error(
+            `physics/invalid-sensor: Encoder ${encoder.id} must reference a movable joint`,
+          );
+      }
+      for (const sensor of contactSensors.values()) {
+        if (!colliders.has(sensor.collider))
+          throw new Error(
+            `physics/invalid-sensor: Contact sensor ${sensor.id} references unknown collider ${sensor.collider}`,
+          );
       }
       return {
         instanceId: instance.id,
         pose: instance.pose,
         mount,
         bodies: [...bodies.values()],
+        colliders: [...colliders.values()],
         joints: [...joints.values()],
         actuators: [...actuators.values()],
         connectors: [...connectors.values()],
         contacts: [...contacts.values()],
+        pinReferences: [...pinReferences],
         snapSurfaces: [...snapSurfaces.values()],
         sampleRays: [...sampleRays.values()],
+        imus: [...imus.values()],
+        encoders: [...encoders.values()],
+        contactSensors: [...contactSensors.values()],
       };
     },
   };
@@ -236,6 +421,52 @@ export function verifyReferences(
 
 function finiteTuple(tuple: readonly number[], count: number): boolean {
   return Array.isArray(tuple) && tuple.length === count && Array.from(tuple).every(Number.isFinite);
+}
+
+function isUint32(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 0xffff_ffff;
+}
+
+function checkColliderShape(id: string, shape: View3DCollider['shape']) {
+  switch (shape.type) {
+    case 'box':
+      if (!finiteTuple(shape.halfExtentsMm, 3) || shape.halfExtentsMm.some((value) => value <= 0)) {
+        throw new Error(`physics/invalid-collider: Box collider ${id} halfExtentsMm must be > 0`);
+      }
+      return;
+    case 'cylinder':
+    case 'capsule':
+      if (
+        !Number.isFinite(shape.radiusMm) ||
+        shape.radiusMm <= 0 ||
+        !Number.isFinite(shape.halfLengthMm) ||
+        shape.halfLengthMm <= 0
+      ) {
+        throw new Error(
+          `physics/invalid-collider: Collider ${id} radiusMm and halfLengthMm must be > 0`,
+        );
+      }
+      return;
+    case 'sphere':
+      if (!Number.isFinite(shape.radiusMm) || shape.radiusMm <= 0) {
+        throw new Error(`physics/invalid-collider: Sphere collider ${id} radiusMm must be > 0`);
+      }
+      return;
+    case 'convexHull':
+      if (
+        !Array.isArray(shape.verticesMm) ||
+        shape.verticesMm.length < 4 ||
+        shape.verticesMm.length > 256 ||
+        shape.verticesMm.some((point) => !finiteTuple(point, 3))
+      ) {
+        throw new Error(
+          `physics/invalid-collider: Convex hull collider ${id} must contain 4 to 256 finite points`,
+        );
+      }
+      return;
+    default:
+      throw new Error(`physics/invalid-collider: Unsupported collider shape for ${id}`);
+  }
 }
 
 function checkPose(pose: Scene3DPose) {
