@@ -1,5 +1,12 @@
 # @mica-js/sdk
 
+## 0.19.1
+
+### Patch Changes
+
+- Updated dependencies
+  - @mica-js/simulator@2.18.0
+
 ## 0.19.0
 
 ### Minor Changes

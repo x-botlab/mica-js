@@ -1,5 +1,19 @@
 # @mica-js/simulator
 
+## 2.18.0
+
+### Minor Changes
+
+- 优化 Direct JIT 的同步与融合热路径，并新增 opt-in Wasm 分片后端。
+
+  - 编译器：记忆化结构摘要、零拷贝字节视图、避免冷分片重复编译，并加入 O(N) 常量、knownBits 与死存储优化；新增 Wasm 分片与融合电气桥接的编译入口（`compileWasmBoardBridge` 及其布局常量与类型）。
+  - 仿真器：新增 `BoardOptions.wasmShards`（默认关闭，仅在 `execution: 'throughput'` 时生效）以启用 Wasm 分片后端；精简分片 prelude、展平同步短路逻辑、复用单写融合样本，并优化融合结算、状态提交与路由。
+
+### Patch Changes
+
+- Updated dependencies
+  - @mica-js/compiler@0.15.0
+
 ## 2.17.2
 
 ### Patch Changes
