@@ -1,5 +1,14 @@
 # @mica-js/compiler
 
+## 0.15.1
+
+### Patch Changes
+
+- 优化 Wasm Tier-2 分片后端的热路径。
+
+  - 编译器：缓存单遍入口分析，预划分运行时读取，合并常量内存加载，持久化已尝试的边；预计算稠密 SSA 使用表，优化 Wasm 引脚回退、PC 缓存与桥接 i32 代码生成。
+  - 仿真器：非目标提交跳过无效的 `wasmBridge.syncIn`，并记录 `directNonTargetVersionBumps` 计数。`WasmSwitchedBridge.flushOut` 增加可选 `invalidateSync` 参数。
+
 ## 0.15.0
 
 ### Minor Changes
