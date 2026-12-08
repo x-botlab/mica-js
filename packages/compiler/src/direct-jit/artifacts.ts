@@ -295,6 +295,11 @@ export interface ResidentShard {
   dirty: boolean;
   sealed?: boolean;
   hot?: boolean;
+  promotedCold?: boolean | undefined;
+  wasmCompiled?: boolean | undefined;
+  wasmBytes?: number | undefined;
+  shadowEntries?: Instruction[] | undefined;
+  installedStep?: ResidentStep | undefined;
 }
 
 export interface DirectJitCacheState {

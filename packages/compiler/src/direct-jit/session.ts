@@ -490,6 +490,10 @@ const STAGING_HOT_MIN_HITS = 2;
 const STAGING_HOT_SEAL_BYTES = 16_000;
 const STAGING_FLUSH_COUNT = 24;
 const STAGING_FLUSH_BYTES = 64_000;
+const WASM_COLD_PROMOTE_HITS = 128;
+const WASM_EDGE_INLINE_THRESHOLD = 64;
+const WASM_EDGE_INLINE_MAX_ENTRIES = 80;
+const WASM_EDGE_INLINE_MAX_WASM_BYTES = 48_000;
 
 interface StagedEntryRecord {
   readonly instruction: Instruction;
@@ -506,6 +510,12 @@ export class DirectJitSessionImpl implements DirectJitSession {
   private readonly rejected = new Set<number>();
   private readonly isolated = new Set<number>();
   private readonly owners = new Map<number, ResidentShard>();
+  private readonly wasmStepFns = new WeakSet<ResidentStep>();
+  private readonly isWasmPc = (pc: number): boolean => {
+    const route = this.routes.get(pc);
+    return typeof route === 'function' && this.wasmStepFns.has(route);
+  };
+  private readonly shadowOwners = new Map<number, Set<ResidentShard>>();
   private readonly stagedEntries = new Map<number, StagedEntryRecord>();
   private stagedBytes = 0;
   private nextStagedId = 1;
@@ -649,7 +659,11 @@ export class DirectJitSessionImpl implements DirectJitSession {
     let fallback = normal;
     if (internalEntries) {
       const shard = this.owners.get(pc);
-      if (shard?.functions?.step === normal && shard.entries.length > 0) {
+      if (
+        shard !== undefined &&
+        (shard.functions?.step === normal || shard.installedStep === normal) &&
+        shard.entries.length > 0
+      ) {
         if (shard.entries.some((entry) => this.traces.has(entry.pcValue))) return undefined;
         const lines = residentShardProgram(shard, this.compileBinding, pc);
         const source = `"use strict";\n${lines.join('\n')}\nreturn stepShard${shard.id};`;
@@ -857,6 +871,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.rejected.clear();
     this.isolated.clear();
     this.owners.clear();
+    this.clearAllShadows();
     this.clearStagedEntries();
     this.sharedVariants.length = 0;
     this.variantsByKey.clear();
@@ -939,6 +954,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.rejected.clear();
     this.isolated.clear();
     this.owners.clear();
+    this.clearAllShadows();
     this.clearStagedEntries();
     this.sharedVariants.length = 0;
     this.variantsByKey.clear();
@@ -1206,6 +1222,11 @@ export class DirectJitSessionImpl implements DirectJitSession {
       this.wrappers.set(pc, { ...previous, normal, wrapper });
       this.routes.set(pc, wrapper);
       this.counters.routeInstalls++;
+      const affectedShadows = this.evictShadowPcs([pc]);
+      if (affectedShadows.size > 0) {
+        const compiled = this.compileShards();
+        for (const s of compiled) this.installShard(s);
+      }
       return;
     }
     if (previous !== undefined) this.dropWrapper(pc);
@@ -1217,6 +1238,11 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.wrappers.set(pc, { kind, plan, id, source: text, factory, normal, wrapper });
     this.routes.set(pc, wrapper);
     this.counters.routeInstalls++;
+    const affectedShadows = this.evictShadowPcs([pc]);
+    if (affectedShadows.size > 0) {
+      const compiled = this.compileShards();
+      for (const s of compiled) this.installShard(s);
+    }
   }
 
   private refreshOptimizations(): void {
@@ -1841,7 +1867,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
 
   /** Remove entries from independent shards without touching their current routes. */
   private detachFromShards(pcs: ReadonlySet<number>): void {
-    const touched = new Set<ResidentShard>();
+    const touched = this.evictShadowPcs(pcs);
     for (const pc of pcs) {
       const owner = this.owners.get(pc);
       this.owners.delete(pc);
@@ -1853,8 +1879,13 @@ export class DirectJitSessionImpl implements DirectJitSession {
       touched.add(owner);
     }
     for (const shard of touched) refreshShard(shard);
-    for (let index = this.state.shards.length - 1; index >= 0; index--)
-      if (!this.state.shards[index]!.entries.length) this.state.shards.splice(index, 1);
+    for (let index = this.state.shards.length - 1; index >= 0; index--) {
+      const candidate = this.state.shards[index]!;
+      if (!candidate.entries.length) {
+        this.clearShardShadows(candidate);
+        this.state.shards.splice(index, 1);
+      }
+    }
   }
 
   private compileSharedVariant(variant: SharedVariant): void {
@@ -1885,6 +1916,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
    * in place. Shards keep only independent entries; shared entries never occupy a shard.
    */
   private reconcileResidentLayout(): void {
+    this.clearAllShadows();
     const entries: Instruction[] = [];
     for (const [pc, record] of this.state.entries) {
       const instruction = record.instruction;
@@ -2016,6 +2048,188 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.counters.shardBytes += source.length;
   }
 
+  private get useAdaptiveWasm(): boolean {
+    return (
+      this.compileBinding.wasmShards === true &&
+      this.compileBinding.host === true &&
+      this.compileBinding.deferShardPacking === true
+    );
+  }
+
+  private evictShadowPcs(pcs: Iterable<number>): Set<ResidentShard> {
+    const touched = new Set<ResidentShard>();
+    const evicted = new Set<number>();
+    for (const pc of pcs) {
+      const owners = this.shadowOwners.get(pc);
+      if (owners === undefined) continue;
+      evicted.add(pc);
+      this.shadowOwners.delete(pc);
+      for (const shard of owners) touched.add(shard);
+    }
+    if (touched.size === 0) return touched;
+    for (const shard of touched) {
+      if (shard.shadowEntries === undefined) continue;
+      const kept = shard.shadowEntries.filter((entry) => !evicted.has(entry.pcValue));
+      shard.shadowEntries = kept.length > 0 ? kept : undefined;
+      shard.dirty = true;
+    }
+    return touched;
+  }
+
+  private clearShardShadows(shard: ResidentShard): void {
+    const shadows = shard.shadowEntries;
+    if (shadows === undefined || shadows.length === 0) {
+      shard.shadowEntries = undefined;
+      return;
+    }
+    for (const entry of shadows) {
+      const owners = this.shadowOwners.get(entry.pcValue);
+      if (owners === undefined) continue;
+      owners.delete(shard);
+      if (owners.size === 0) this.shadowOwners.delete(entry.pcValue);
+    }
+    shard.shadowEntries = undefined;
+  }
+
+  private clearAllShadows(): void {
+    this.shadowOwners.clear();
+    for (const shard of this.state.shards) shard.shadowEntries = undefined;
+  }
+
+  private promoteColdShardStandalone(shard: ResidentShard): void {
+    if (this.closed || shard.entries.length === 0 || shard.entries.some((e) => e.isolated)) return;
+    shard.hot = true;
+    shard.promotedCold = true;
+    shard.dirty = true;
+    this.counters.shardBytes += compileResidentShard(
+      this.state,
+      shard,
+      this.compileBinding,
+      this.artifact,
+      this.artifactBinding,
+      this.isWasmPc,
+    );
+    this.counters.compiledShards++;
+    this.installShard(shard);
+    if (this.loopCandidates.size > 0 || this.spanCandidates.size > 0) {
+      this.refreshOptimizations();
+    }
+  }
+
+  private inlineHotWasmEdge(
+    shard: ResidentShard,
+    targetPc: number,
+    edgeHits?: ReadonlyMap<number, number>,
+    triedEdges?: Set<number>,
+  ): void {
+    if (this.closed || shard.wasmCompiled !== true) return;
+    const currentCount = shard.entries.length + (shard.shadowEntries?.length ?? 0);
+    if (
+      currentCount >= WASM_EDGE_INLINE_MAX_ENTRIES ||
+      (shard.wasmBytes ?? 0) >= WASM_EDGE_INLINE_MAX_WASM_BYTES
+    ) {
+      return;
+    }
+    const orderedTargets: number[] = [targetPc];
+    if (edgeHits !== undefined) {
+      const secondary: [number, number][] = [];
+      for (const [pc, hits] of edgeHits) {
+        if (pc !== targetPc && hits >= 16 && !(triedEdges?.has(pc) ?? false)) {
+          secondary.push([pc, hits]);
+        }
+      }
+      secondary.sort((a, b) => b[1] - a[1]);
+      for (const [pc] of secondary) orderedTargets.push(pc);
+    }
+    const existingPcs = new Set<number>();
+    for (const entry of shard.entries) existingPcs.add(entry.pcValue);
+    if (shard.shadowEntries !== undefined) {
+      for (const entry of shard.shadowEntries) existingPcs.add(entry.pcValue);
+    }
+    let runningCount = currentCount;
+    let runningSource =
+      shard.sourceSize +
+      (shard.shadowEntries?.reduce((sum, entry) => sum + entry.residentSize, 0) ?? 0);
+    const maxTotalSource = Math.floor(SHARD_CODE_BUDGET * 1.35);
+    const toAdd: Instruction[] = [];
+    for (const tPc of orderedTargets) {
+      if (runningCount >= WASM_EDGE_INLINE_MAX_ENTRIES) break;
+      const targetShard = this.owners.get(tPc);
+      if (targetShard === shard) continue;
+      let rawCandidates: readonly Instruction[];
+      if (targetShard !== undefined) {
+        rawCandidates = targetShard.entries;
+      } else {
+        const staged = this.stagedEntries.get(tPc);
+        if (staged === undefined) continue;
+        rawCandidates = [staged.instruction];
+      }
+      let candidates: readonly Instruction[] = rawCandidates.filter(
+        (entry) =>
+          !entry.isolated &&
+          !existingPcs.has(entry.pcValue) &&
+          !this.traces.has(entry.pcValue) &&
+          !this.wrappers.has(entry.pcValue) &&
+          !this.sharedRoutes.has(entry.pcValue),
+      );
+      if (candidates.length === 0) continue;
+      if (
+        candidates.length > 16 ||
+        runningCount + candidates.length > WASM_EDGE_INLINE_MAX_ENTRIES
+      ) {
+        const sorted = [...candidates].sort((left, right) => left.pcValue - right.pcValue);
+        const chains = buildEntryChains(sorted);
+        const targetChain = chains.find((chain) => chain.some((entry) => entry.pcValue === tPc));
+        if (
+          targetChain === undefined ||
+          runningCount + targetChain.length > WASM_EDGE_INLINE_MAX_ENTRIES
+        ) {
+          if (tPc !== targetPc) triedEdges?.add(tPc);
+          continue;
+        }
+        candidates = targetChain;
+      }
+      const addedSource = candidates.reduce((sum, entry) => sum + entry.residentSize, 0);
+      if (addedSource > 28_000 || runningSource + addedSource > maxTotalSource) {
+        if (tPc !== targetPc) triedEdges?.add(tPc);
+        continue;
+      }
+      for (const entry of candidates) {
+        toAdd.push(entry);
+        existingPcs.add(entry.pcValue);
+        runningCount++;
+        runningSource += entry.residentSize;
+      }
+      triedEdges?.add(tPc);
+    }
+    if (toAdd.length === 0) return;
+    shard.shadowEntries ??= [];
+    for (const entry of toAdd) {
+      shard.shadowEntries.push(entry);
+      let owners = this.shadowOwners.get(entry.pcValue);
+      if (owners === undefined) {
+        owners = new Set();
+        this.shadowOwners.set(entry.pcValue, owners);
+      }
+      owners.add(shard);
+    }
+    shard.sealed = true;
+    shard.dirty = true;
+    this.counters.shardBytes += compileResidentShard(
+      this.state,
+      shard,
+      this.compileBinding,
+      this.artifact,
+      this.artifactBinding,
+      this.isWasmPc,
+    );
+    this.counters.compiledShards++;
+    this.installShard(shard);
+    if (this.loopCandidates.size > 0 || this.spanCandidates.size > 0) {
+      this.refreshOptimizations();
+    }
+  }
+
   private packPickedIntoShards(picked: Instruction[], sealHot: boolean, sealCold = false): void {
     if (picked.length === 0) return;
     const totalSize = picked.reduce((sum, entry) => sum + entry.residentSize, 0);
@@ -2083,7 +2297,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
 
   private applyShardChanges(staged: ReadonlyMap<number, StagedChange>): void {
     const pending: Instruction[] = [];
-    const touched = new Set<ResidentShard>();
+    const touched = this.evictShadowPcs(staged.keys());
     for (const change of staged.values()) {
       const instruction = change.remove ? undefined : change.record!.instruction;
       const stagedEntry = this.stagedEntries.get(change.pc);
@@ -2116,7 +2330,11 @@ export class DirectJitSessionImpl implements DirectJitSession {
     }
     for (const shard of touched) refreshShard(shard);
     for (let index = this.state.shards.length - 1; index >= 0; index--) {
-      if (!this.state.shards[index]!.entries.length) this.state.shards.splice(index, 1);
+      const candidate = this.state.shards[index]!;
+      if (!candidate.entries.length) {
+        this.clearShardShadows(candidate);
+        this.state.shards.splice(index, 1);
+      }
     }
     if (this.binding.deferShardPacking === true && pending.length === 1) {
       const single = pending[0]!;
@@ -2232,6 +2450,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
         this.compileBinding,
         this.artifact,
         this.artifactBinding,
+        this.isWasmPc,
       );
       this.counters.compiledShards++;
       compiled.add(shard);
@@ -2242,10 +2461,62 @@ export class DirectJitSessionImpl implements DirectJitSession {
   private installShard(shard: ResidentShard): void {
     const functions = shard.functions;
     if (functions === undefined) return;
+    if (shard.wasmCompiled === true && (shard.wasmBytes ?? 0) >= 24_000) {
+      shard.sealed = true;
+    }
+    let stepFn = functions.step;
+    if (
+      this.useAdaptiveWasm &&
+      shard.promotedCold !== true &&
+      shard.wasmCompiled !== true &&
+      !shard.entries.some((entry) => entry.isolated)
+    ) {
+      const rawStep = functions.step;
+      let hits = 0;
+      let promoted = false;
+      const wrappedStep: ResidentStep = (frame, deadline, at, constants) => {
+        if (!promoted && ++hits === WASM_COLD_PROMOTE_HITS && !this.closed && !shard.promotedCold) {
+          promoted = true;
+          this.promoteColdShardStandalone(shard);
+          const next = this.routes.get(at);
+          if (typeof next === 'function' && next !== wrappedStep) {
+            return next(frame, deadline, at, constants);
+          }
+        }
+        return rawStep(frame, deadline, at, constants);
+      };
+      stepFn = wrappedStep;
+    } else if (
+      this.useAdaptiveWasm &&
+      shard.wasmCompiled === true &&
+      (shard.wasmBytes ?? 0) < WASM_EDGE_INLINE_MAX_WASM_BYTES &&
+      shard.entries.length + (shard.shadowEntries?.length ?? 0) < WASM_EDGE_INLINE_MAX_ENTRIES
+    ) {
+      const rawStep = functions.step;
+      const edgeHits = new Map<number, number>();
+      const triedEdges = new Set<number>();
+      const wrappedStep: ResidentStep = (frame, deadline, at, constants) => {
+        const res = rawStep(frame, deadline, at, constants);
+        if (typeof res === 'number' && !this.closed && !triedEdges.has(res)) {
+          const hits = (edgeHits.get(res) ?? 0) + 1;
+          if (hits >= WASM_EDGE_INLINE_THRESHOLD) {
+            triedEdges.add(res);
+            this.binding.wasmBridge?.flushOut(frame);
+            this.inlineHotWasmEdge(shard, res, edgeHits, triedEdges);
+          } else {
+            edgeHits.set(res, hits);
+          }
+        }
+        return res;
+      };
+      stepFn = wrappedStep;
+    }
+    if (shard.wasmCompiled === true) this.wasmStepFns.add(stepFn);
+    shard.installedStep = stepFn;
     for (const entry of shard.entries) {
       this.owners.set(entry.pcValue, shard);
-      if (this.routes.get(entry.pcValue) !== functions.step) {
-        this.routes.set(entry.pcValue, functions.step);
+      if (this.routes.get(entry.pcValue) !== stepFn) {
+        this.routes.set(entry.pcValue, stepFn);
         this.counters.routeInstalls++;
       }
       if (entry.resumeId !== 0 && functions.resume !== undefined)
@@ -2290,6 +2561,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.rejected.clear();
     this.isolated.clear();
     this.owners.clear();
+    this.clearAllShadows();
     this.clearStagedEntries();
     this.wrappers.clear();
     for (const shard of this.state.shards) this.installShard(shard);

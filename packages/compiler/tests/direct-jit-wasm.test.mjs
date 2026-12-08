@@ -1136,3 +1136,459 @@ test('wasmShards: hot-path $exit_flush unwind commits dirty number/bool state, p
   assert.throws(() => wasmSession.run(wMem, 30), RangeError);
   assertFramesEqual(jsMem, wMem);
 });
+
+test('wasmShards: hot-edge shadow-inlining, shadow eviction on mutation, and standalone cold promotion match JS parity', () => {
+  const incX = (delta) => [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: delta },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 5 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+  const incAcc = (delta) => [
+    { kind: 'read', resource: 'state', name: 'acc', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: delta },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'acc', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 5 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+
+  // Build 28 instructions so staged cold entries flush into a cold non-looping JS shard
+  // (pcs 200..225), alongside a looping hot caller shard (pc 0 -> 1 -> 200 -> 201 -> 0).
+  const instructions = [
+    { pc: 0, nextPc: 1, body: { operations: incX(1) } },
+    { pc: 1, nextPc: 200, body: { operations: incX(2) } },
+    { pc: 200, nextPc: 201, body: { operations: incAcc(1) } },
+    { pc: 201, nextPc: 0, body: { operations: incX(3) } },
+  ];
+  for (let i = 0; i < 24; i++) {
+    instructions.push({ pc: 300 + i, nextPc: 301 + i, body: { operations: incX(1) } });
+  }
+
+  const binding = {
+    deferShardPacking: true,
+    shardSize: 64,
+    codeMemories: new Set(['code']),
+    memoryLengths: new Map([
+      ['ram', 64],
+      ['code', 64],
+    ]),
+  };
+  const { jsSession, wasmSession } = createSessionHarness(binding);
+  for (const inst of instructions) {
+    jsSession.add([inst]);
+    wasmSession.add([inst]);
+  }
+
+  const jsF = makeFrame(jsSession);
+  const wasmF = makeFrame(wasmSession);
+  // First 200ps warms staging; continuing to 3600ps crosses WASM_EDGE_INLINE_THRESHOLD (64)
+  // and standalone cold promotion (WASM_COLD_PROMOTE_HITS = 128).
+  for (let d = 200; d <= 3600; d += 200) {
+    assert.equal(wasmSession.run(wasmF, d), jsSession.run(jsF, d));
+  }
+  assertFramesEqual(jsF, wasmF);
+  assert.equal(wasmF.states[1] > 500, true);
+  assert.equal(wasmF.states[4] >= 90, true);
+
+  // Mutate callee pc=200 (incAcc 1 -> incAcc 10): shadow copy inside caller shard must evict immediately
+  const updated200 = { pc: 200, nextPc: 201, body: { operations: incAcc(10) } };
+  jsSession.add([updated200]);
+  wasmSession.add([updated200]);
+  assert.equal(wasmSession.run(wasmF, 4000), jsSession.run(jsF, 4000));
+  assertFramesEqual(jsF, wasmF);
+
+  // Standalone cold non-looping shard (pc 500->501->500, reaches >128 runs across slices)
+  const standalone = [
+    { pc: 500, nextPc: 501, body: { operations: incAcc(2) } },
+    { pc: 501, nextPc: 500, body: { operations: incX(4) } },
+  ];
+  for (const inst of standalone) {
+    jsSession.add([inst]);
+    wasmSession.add([inst]);
+  }
+  const jsStandaloneF = makeFrame(jsSession, [500, 0, 0, false, 0, 0, 0, 0, false]);
+  const wStandaloneF = makeFrame(wasmSession, [500, 0, 0, false, 0, 0, 0, 0, false]);
+  for (let d = 100; d <= 3000; d += 100) {
+    assert.equal(wasmSession.run(wStandaloneF, d), jsSession.run(jsStandaloneF, d));
+  }
+  assertFramesEqual(jsStandaloneF, wStandaloneF);
+  assert.equal(wStandaloneF.states[4] >= 140, true);
+});
+
+test('wasmShards: immutable code const-mem stays cached while mutable ram reloads across checkpoints', () => {
+  const ops = [
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 4 },
+      result: 0,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'load32le',
+      memory: { kind: 'memory', name: 'code' },
+      offset: 0,
+      result: 1,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'load32le',
+      memory: { kind: 'memory', name: 'ram' },
+      offset: 0,
+      result: 2,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 1, right: 2, result: 3, type: { kind: 'number' } },
+    { kind: 'write', name: 'acc', value: 3 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 10 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 4 },
+  ];
+  const { jsSession, wasmSession } = createSessionHarness(
+    {
+      codeMemories: new Set(['code']),
+      memoryLengths: new Map([
+        ['ram', 64],
+        ['code', 64],
+      ]),
+    },
+    [{ pc: 0, nextPc: 0, body: { operations: ops } }],
+  );
+
+  const jsF = makeFrame(jsSession);
+  const wasmF = makeFrame(wasmSession);
+  new DataView(jsF.memories[1].buffer).setUint32(4, 100, true);
+  new DataView(wasmF.memories[1].buffer).setUint32(4, 100, true);
+  new DataView(jsF.memories[0].buffer).setUint32(4, 5, true);
+  new DataView(wasmF.memories[0].buffer).setUint32(4, 5, true);
+
+  assert.equal(wasmSession.run(wasmF, 10), jsSession.run(jsF, 10));
+  assert.equal(wasmF.states[4], 105);
+
+  // Mutate ram between slices: mutable non-code const-mem must refresh cleanly
+  new DataView(jsF.memories[0].buffer).setUint32(4, 25, true);
+  new DataView(wasmF.memories[0].buffer).setUint32(4, 25, true);
+  assert.equal(wasmSession.run(wasmF, 20), jsSession.run(jsF, 20));
+  assert.equal(wasmF.states[4], 125);
+  assertFramesEqual(jsF, wasmF);
+});
+
+test('wasmShards: multiple Wasm shards on one DirectJitFrame share frame.resistors as wasmBridge shardKey', () => {
+  const stepOps = (targetPc, resistance) => [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: targetPc },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'pc', value: 3 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: resistance },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'resistor',
+      to: { kind: 'pin', name: 'vdd' },
+      resistance: 4,
+      result: 5,
+      type: { kind: 'intent' },
+    },
+    { kind: 'writeIntent', pin: { kind: 'pin', name: 'p0' }, value: 5 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 6,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 6 },
+  ];
+
+  const seenSyncKeys = new Set();
+  const seenLearnKeys = new Set();
+  const wasmBridge = {
+    syncIn(_frame, shardKey) {
+      seenSyncKeys.add(shardKey);
+      return true;
+    },
+    flushOut() {},
+    takePendingError() {
+      return { hasError: false, error: undefined };
+    },
+    learnPinHandle(_pinIdx, _handle, _intentObj, shardKey) {
+      seenLearnKeys.add(shardKey);
+    },
+    writePinWasm() {
+      // Return 2 so Wasm falls through to writePinFast which invokes learnPinHandle.
+      return 2;
+    },
+    settleFusedWasm() {
+      return 1;
+    },
+  };
+
+  // shardSize: 1 forces two independent Wasm shards (pc=0 self-loop metadata, pc=1 self-loop metadata)
+  // that bounce between each other via write('pc', ...).
+  const instructions = [
+    { pc: 0, nextPc: 0, body: { operations: stepOps(1, 10) } },
+    { pc: 1, nextPc: 1, body: { operations: stepOps(0, 20) } },
+  ];
+  const { jsSession, wasmSession } = createSessionHarness(
+    { shardSize: 1, wasmBridge },
+    instructions,
+  );
+  assert.equal(wasmSession.shardCount, 2);
+
+  const jsF = makeFrame(jsSession);
+  const wasmF = makeFrame(wasmSession);
+  assert.equal(wasmSession.run(wasmF, 20), jsSession.run(jsF, 20));
+  assert.equal(wasmF.states[1], 10);
+  assertFramesEqual(jsF, wasmF);
+  assert.equal(seenSyncKeys.size, 1);
+  assert.equal(seenSyncKeys.has(wasmF.resistors), true);
+  assert.equal(seenLearnKeys.size, 1);
+  assert.equal(seenLearnKeys.has(wasmF.resistors), true);
+});
+
+test('wasmShards: hot loop-less shard in deferShardPacking mode promotes to Wasm at hit threshold', () => {
+  const stepTo = (targetPc, stateName) => [
+    { kind: 'read', resource: 'state', name: stateName, result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: stateName, value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: targetPc },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'pc', value: 3 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 4 },
+  ];
+
+  let syncCalls = 0;
+  const wasmBridge = {
+    syncIn() {
+      syncCalls++;
+      return false;
+    },
+    flushOut() {},
+    takePendingError() {
+      return { hasError: false, error: undefined };
+    },
+    learnPinHandle() {},
+    writePinWasm() {
+      return 2;
+    },
+    settleFusedWasm() {
+      return 1;
+    },
+  };
+
+  // Both pc=0 and pc=1 reach STAGING_HOT_THRESHOLD, packing into a hot shard without a static
+  // nextPc loop (nextPc=999), while actually bouncing 0 <-> 1 dynamically.
+  const { jsSession, wasmSession } = createSessionHarness(
+    { deferShardPacking: true, shardSize: 64, wasmBridge },
+    [
+      { pc: 0, nextPc: 999, body: { operations: stepTo(1, 'x') } },
+      { pc: 1, nextPc: 999, body: { operations: stepTo(0, 'acc') } },
+    ],
+  );
+
+  const jsF = makeFrame(jsSession);
+  const wasmF = makeFrame(wasmSession);
+  // Warm past staging hot packing into the loop-less hot JS shard, staying below 128 shard entries.
+  for (let d = 10; d <= 100; d += 10) {
+    assert.equal(wasmSession.run(wasmF, d), jsSession.run(jsF, d));
+  }
+  assert.equal(syncCalls, 0);
+
+  // Crossing WASM_COLD_PROMOTE_HITS (128) shard entries promotes the hot loop-less shard to Wasm.
+  for (let d = 110; d <= 2000; d += 10) {
+    assert.equal(wasmSession.run(wasmF, d), jsSession.run(jsF, d));
+  }
+  assert.equal(syncCalls > 0, true);
+  assertFramesEqual(jsF, wasmF);
+});
+
+test('wasmShards: flushOut defers across Wasm->Wasm hops and flushes on deadline, JS exit, and error', () => {
+  const stepOps = (targetPc, resistance) => [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: targetPc },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'pc', value: 3 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: resistance },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'resistor',
+      to: { kind: 'pin', name: 'vdd' },
+      resistance: 4,
+      result: 5,
+      type: { kind: 'intent' },
+    },
+    { kind: 'writeIntent', pin: { kind: 'pin', name: 'p0' }, value: 5 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 6,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 6 },
+  ];
+
+  let flushCalls = 0;
+  let pendingErr = false;
+  const wasmBridge = {
+    syncIn() {
+      return true;
+    },
+    flushOut() {
+      flushCalls++;
+    },
+    takePendingError() {
+      if (pendingErr) {
+        pendingErr = false;
+        return { hasError: true, error: new RangeError('bridge-boom') };
+      }
+      return { hasError: false, error: undefined };
+    },
+    learnPinHandle() {},
+    writePinWasm() {
+      return 0;
+    },
+    settleFusedWasm() {
+      return 0;
+    },
+  };
+
+  // Two Wasm shards hopping pc 0 <-> pc 1 across 20ps (10 hops total).
+  const cache = compileDirectJit.createCache();
+  const session = compileDirectJit.createSession(
+    {
+      states: new Map([
+        ['pc', 0],
+        ['x', 1],
+        ['y', 2],
+        ['flag', 3],
+        ['acc', 4],
+        ['cnt', 5],
+        ['tickState', 6],
+        ['tickPeriod', 7],
+        ['tickActive', 8],
+      ]),
+      memories: new Map([
+        ['ram', 0],
+        ['code', 1],
+      ]),
+      pins: new Map([
+        ['p0', 0],
+        ['p1', 1],
+        ['vdd', 2],
+      ]),
+      pc: { name: 'pc', index: 0 },
+      host: true,
+      split: true,
+      shardSize: 1,
+      wasmShards: true,
+      wasmBridge,
+    },
+    cache,
+  );
+  session.add([
+    { pc: 0, nextPc: 0, body: { operations: stepOps(1, 10) } },
+    { pc: 1, nextPc: 1, body: { operations: stepOps(0, 20) } },
+  ]);
+  assert.equal(session.shardCount, 2);
+
+  // Case 1: 10 Wasm->Wasm hops flush only at deadline (0 flushes on intermediate hops).
+  const f1 = makeFrame(session);
+  flushCalls = 0;
+  assert.equal(session.run(f1, 20), 'deadline');
+  assert.equal(f1.states[1], 10);
+  assert.equal(flushCalls, 2);
+
+  // Even 20 Wasm->Wasm hops within one slice still flush only at deadline (hop-count invariant).
+  const f1b = makeFrame(session);
+  flushCalls = 0;
+  assert.equal(session.run(f1b, 40), 'deadline');
+  assert.equal(f1b.states[1], 20);
+  assert.equal(flushCalls, 2);
+
+  // Case 2: Exiting from Wasm shard (pc=0) to an untranslated PC (999) triggers flushOut.
+  session.add([{ pc: 0, nextPc: 0, body: { operations: stepOps(999, 10) } }]);
+  const f2 = makeFrame(session);
+  flushCalls = 0;
+  assert.equal(session.run(f2, 20), 'untranslated');
+  assert.equal(flushCalls >= 1, true);
+
+  // Case 3: Bridge pending error triggers flushOut on unwind.
+  session.add([{ pc: 0, nextPc: 0, body: { operations: stepOps(1, 10) } }]);
+  const f3 = makeFrame(session);
+  flushCalls = 0;
+  pendingErr = true;
+  assert.throws(() => session.run(f3, 20), /bridge-boom/);
+  assert.equal(flushCalls >= 1, true);
+});

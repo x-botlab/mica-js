@@ -52,6 +52,7 @@ export interface WasmConstMemLoad {
   readonly offset: number;
   readonly size: 1 | 2 | 4;
   readonly little: boolean;
+  readonly isCode?: boolean;
 }
 
 export interface WasmMemoryHandle {

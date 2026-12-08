@@ -1062,7 +1062,8 @@ class WasmStepEmitter {
   readonly lDue: number;
   readonly lExitDur: number;
   readonly lResumeId: number;
-  readonly lPausePos: number;
+  readonly lElapseDyn: number;
+  readonly lCheckPcFlag: number;
   readonly lTmpI32: number;
   readonly lTmpI32B: number;
   readonly lTmpF64: number;
@@ -1074,11 +1075,13 @@ class WasmStepEmitter {
   readonly lDirty: number[] = [];
   readonly lPinCache: number[] = [];
 
-  // Per-entry allocatable pools (recycled between shard entries)
+  // Per-entry allocatable pools (recycled between shard entries and scopes)
   private readonly freeF64: number[] = [];
   private readonly freeI32: number[] = [];
-  private entryUsedF64: number[] = [];
-  private entryUsedI32: number[] = [];
+  private readonly localLive: boolean[] = [];
+  private localScopes: { f64: number[]; i32: number[] }[] = [];
+  private ssaUseCounts = new Map<number, number>();
+  private trackingSsaUses = false;
 
   // Per-entry dirty/barrier tracking
   private readonly dirtyStates = new Set<number>();
@@ -1138,7 +1141,8 @@ class WasmStepEmitter {
     this.lDue = this.addFixedLocal(VAL_F64);
     this.lExitDur = this.addFixedLocal(VAL_F64);
     this.lResumeId = this.addFixedLocal(VAL_I32);
-    this.lPausePos = this.addFixedLocal(VAL_I32);
+    this.lElapseDyn = this.addFixedLocal(VAL_I32);
+    this.lCheckPcFlag = this.addFixedLocal(VAL_I32);
     this.lTmpI32 = this.addFixedLocal(VAL_I32);
     this.lTmpI32B = this.addFixedLocal(VAL_I32);
     this.lTmpF64 = this.addFixedLocal(VAL_F64);
@@ -1166,25 +1170,148 @@ class WasmStepEmitter {
   }
 
   private allocLocal(t: ValType): number {
-    if (t === VAL_F64) {
-      const reused = this.freeF64.pop();
-      const idx = reused !== undefined ? reused : this.addFixedLocal(VAL_F64);
-      this.entryUsedF64.push(idx);
-      return idx;
+    const pool = t === VAL_F64 ? this.freeF64 : this.freeI32;
+    const reused = pool.pop();
+    const idx = reused !== undefined ? reused : this.addFixedLocal(t);
+    this.localLive[idx] = true;
+    const scope = this.localScopes[this.localScopes.length - 1];
+    if (scope !== undefined) {
+      if (t === VAL_F64) scope.f64.push(idx);
+      else scope.i32.push(idx);
     }
-    const reused = this.freeI32.pop();
-    const idx = reused !== undefined ? reused : this.addFixedLocal(VAL_I32);
-    this.entryUsedI32.push(idx);
     return idx;
   }
 
+  private releaseLocal(idx: number, t: ValType): void {
+    if (idx < 0 || !this.localLive[idx]) return;
+    this.localLive[idx] = false;
+    if (t === VAL_F64) this.freeF64.push(idx);
+    else this.freeI32.push(idx);
+  }
+
+  private pushLocalScope(): void {
+    this.localScopes.push({ f64: [], i32: [] });
+  }
+
+  private popLocalScope(): void {
+    const scope = this.localScopes.pop();
+    if (scope === undefined) return;
+    for (let i = 0; i < scope.f64.length; i++) this.releaseLocal(scope.f64[i]!, VAL_F64);
+    for (let i = 0; i < scope.i32.length; i++) this.releaseLocal(scope.i32[i]!, VAL_I32);
+  }
+
   private resetEntryLocals(): void {
-    for (const idx of this.entryUsedF64) this.freeF64.push(idx);
-    for (const idx of this.entryUsedI32) this.freeI32.push(idx);
-    this.entryUsedF64 = [];
-    this.entryUsedI32 = [];
+    while (this.localScopes.length > 0) this.popLocalScope();
     this.values = new Map();
     this.locals = new Map();
+    this.ssaUseCounts.clear();
+    this.trackingSsaUses = false;
+  }
+
+  private countEntrySsaUses(meta: EntryMeta): void {
+    this.ssaUseCounts.clear();
+    const bump = (id: number): void => {
+      this.ssaUseCounts.set(id, (this.ssaUseCounts.get(id) ?? 0) + 1);
+    };
+    const visitRegion = (region: RegionIR): void => {
+      for (const op of region.operations) {
+        if (meta.source.deadOps.has(op)) continue;
+        if (
+          'result' in op &&
+          !isValueUsed(meta.source.usedValues, op.result) &&
+          isPureEliminableOp(op)
+        ) {
+          continue;
+        }
+        switch (op.kind) {
+          case 'write':
+            bump(op.value);
+            break;
+          case 'unary':
+            bump(op.value);
+            break;
+          case 'binary':
+            bump(op.left);
+            bump(op.right);
+            break;
+          case 'numeric':
+            for (const a of op.args) bump(a);
+            break;
+          case 'local':
+            bump(op.initial);
+            break;
+          case 'localWrite':
+            bump(op.value);
+            break;
+          case 'load8':
+          case 'load16le':
+          case 'load16be':
+          case 'load32le':
+          case 'load32be':
+            bump(op.offset);
+            break;
+          case 'store8':
+          case 'store16le':
+          case 'store16be':
+          case 'store32le':
+          case 'store32be':
+            bump(op.offset);
+            bump(op.value);
+            break;
+          case 'resistor':
+            bump(op.resistance);
+            break;
+          case 'combineIntents':
+            for (const v of op.values) bump(v);
+            break;
+          case 'writeIntent':
+            bump(op.value);
+            break;
+          case 'assert':
+            bump(op.condition);
+            break;
+          case 'if':
+            bump(op.condition);
+            visitRegion(op.yes);
+            if (op.no) visitRegion(op.no);
+            break;
+          case 'select':
+            bump(op.condition);
+            visitRegion(op.yes.body);
+            visitRegion(op.no.body);
+            break;
+          case 'and':
+          case 'or':
+            bump(op.left);
+            visitRegion(op.right.body);
+            break;
+          case 'match':
+            bump(op.value);
+            for (const arm of op.arms) visitRegion(arm.body);
+            if (op.otherwise) visitRegion(op.otherwise);
+            break;
+          case 'call':
+          case 'callValue':
+            for (const arg of op.args) {
+              if (arg.kind === 'value') bump(arg.value);
+            }
+            break;
+          case 'redirect':
+            bump(op.target);
+            bump(op.delay);
+            break;
+          case 'elapse':
+            bump(op.duration);
+            break;
+          case 'yield':
+            bump(op.value);
+            break;
+          default:
+            break;
+        }
+      }
+    };
+    visitRegion({ operations: meta.source.operations });
   }
 
   private branchDepthToExit(): number {
@@ -1324,6 +1451,25 @@ class WasmStepEmitter {
     this.emitFlushWrittenStates();
   }
 
+  private emitSubsetSyncOut(localIndices: readonly number[], syncTime: boolean): void {
+    if (syncTime) {
+      this.code.i32Const(HEADER_TIME_OFFSET);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lTime);
+      this.code.f64Store(0, 3);
+    }
+
+    this.code.i32Const(HEADER_FLAGS_OFFSET);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Store(0, 2);
+
+    this.emitFlushDirtyWords();
+    for (let i = 0; i < localIndices.length; i++) {
+      this.emitStoreStateLocal(localIndices[i]!);
+    }
+  }
+
   private emitHeaderSyncIn(reloadTime: boolean): void {
     if (reloadTime) {
       this.code.i32Const(HEADER_TIME_OFFSET);
@@ -1351,6 +1497,13 @@ class WasmStepEmitter {
       } else {
         this.code.u8(OP_LOCAL_GET);
         this.code.u32(bound.localIndex);
+        if (this.trackingSsaUses && bound.localIndex >= 0 && bound.rep !== 'intent') {
+          const rem = (this.ssaUseCounts.get(id) ?? 0) - 1;
+          this.ssaUseCounts.set(id, rem);
+          if (rem === 0) {
+            this.releaseLocal(bound.localIndex, bound.rep === 'f64' ? VAL_F64 : VAL_I32);
+          }
+        }
       }
       return bound;
     }
@@ -1511,7 +1664,9 @@ class WasmStepEmitter {
     this.pushControl('loop'); // $loop (controlStack[1] -> br target = controlStack.length - 2)
 
     const N = entries.length;
-    // Inside $loop: create nested blocks [$out_of_shard, $case_N-1, ..., $case_0] then br_table
+    // Inside $loop: create [$elapse_slow, $bad_pc, $out_of_shard, $case_N-1, ..., $case_0] then br_table
+    this.pushControl('block'); // $elapse_slow (controlStack[2] -> br target = controlStack.length - 3)
+    this.pushControl('block'); // $bad_pc (controlStack[3] -> br target = controlStack.length - 4)
     this.pushControl('block'); // $out_of_shard (target index = N)
     for (let i = N - 1; i >= 0; i--) {
       this.pushControl('block'); // $case_i (target index = i)
@@ -1539,6 +1694,18 @@ class WasmStepEmitter {
 
     this.popControl(); // ends $out_of_shard
     this.emitExitViaFlush(STATUS_PC);
+
+    this.popControl(); // ends $bad_pc (lTmpF64 holds non-finite PC)
+    this.emitFullSyncOut();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTmpF64);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.checkPc);
+    this.code.u8(OP_DROP);
+    this.emitExitViaFlush(STATUS_PC);
+
+    this.popControl(); // ends $elapse_slow
+    this.emitSharedElapseSlow();
 
     this.popControl(); // ends $loop
     this.popControl(); // ends $exit_flush
@@ -1595,6 +1762,22 @@ class WasmStepEmitter {
     isLastCase: boolean,
   ): void {
     this.resetEntryLocals();
+    this.pushLocalScope();
+    this.countEntrySsaUses(meta);
+    this.trackingSsaUses = true;
+    try {
+      this.emitEntryCaseBody(meta, fallthroughPc, isLastCase);
+    } finally {
+      this.trackingSsaUses = false;
+      this.popLocalScope();
+    }
+  }
+
+  private emitEntryCaseBody(
+    meta: EntryMeta,
+    fallthroughPc: number | undefined,
+    isLastCase: boolean,
+  ): void {
     this.dirtyStates.clear();
     this.checkedBarrierStates.clear();
     this.pendingBarrierStates.clear();
@@ -1790,14 +1973,14 @@ class WasmStepEmitter {
       this.exitDepthTarget = -1;
 
       const dynamic = tail.kind === 'elapse' ? !foldCtx.constants.has(tail.duration) : true;
-      this.emitElapseEpilogue(meta, true, dynamic);
-      this.emitStepFinishNext(meta, fallthroughPc, isLastCase);
+      this.emitElapseBranchToSlow(meta, dynamic);
       return;
     }
 
     let terminated: 'elapse' | 'stop' | undefined;
     let dynamicDur = false;
     let zeroDur = false;
+    let staticDur = 0;
     for (const op of source.operations) {
       if (source.deadOps.has(op)) continue;
       if (op.kind === 'elapse') {
@@ -1807,9 +1990,7 @@ class WasmStepEmitter {
           if (foldedDur === 0) {
             zeroDur = true;
           } else {
-            this.code.f64Const(foldedDur);
-            this.code.u8(OP_LOCAL_SET);
-            this.code.u32(this.lExitDur);
+            staticDur = foldedDur;
           }
         } else {
           dynamicDur = true;
@@ -1826,9 +2007,7 @@ class WasmStepEmitter {
           if (foldedDur === 0) {
             zeroDur = true;
           } else {
-            this.code.f64Const(foldedDur);
-            this.code.u8(OP_LOCAL_SET);
-            this.code.u32(this.lExitDur);
+            staticDur = foldedDur;
           }
         } else {
           dynamicDur = true;
@@ -1857,7 +2036,12 @@ class WasmStepEmitter {
     }
 
     if (!zeroDur) {
-      this.emitElapseEpilogue(meta, true, dynamicDur);
+      if (dynamicDur) {
+        this.emitElapseBranchToSlow(meta, true);
+      } else {
+        this.emitStaticElapseFastOrSlow(meta, staticDur, fallthroughPc, isLastCase);
+      }
+      return;
     } else {
       // Zero-duration checkpoint: stopAfterInstruction returns "invalidated" directly (no checkpoint).
       this.code.u8(OP_LOCAL_GET);
@@ -1942,14 +2126,8 @@ class WasmStepEmitter {
     this.code.u8(OP_F64_SUB);
     this.code.f64Const(0);
     this.code.u8(OP_F64_NE);
-    this.pushControl('if');
-    this.emitFullSyncOut();
-    this.code.u8(OP_LOCAL_GET);
-    this.code.u32(this.lTmpF64);
-    this.code.u8(OP_CALL);
-    this.code.u32(this.imports.checkPc);
-    this.code.u8(OP_DROP);
-    this.popControl();
+    this.code.u8(OP_BR_IF);
+    this.code.u32(this.controlStack.length - 4); // $bad_pc
 
     this.code.u8(OP_LOCAL_GET);
     this.code.u32(this.lTmpF64);
@@ -1961,37 +2139,94 @@ class WasmStepEmitter {
     }
   }
 
-  private emitElapseEpilogue(meta: EntryMeta, checkDur: boolean, dynamic: boolean): void {
-    if (checkDur && dynamic) {
-      // !(trunc(d) == d && d >= 0 && d <= MAX_TIME) -> checkDuration(d)
-      this.code.u8(OP_LOCAL_GET);
-      this.code.u32(this.lExitDur);
-      this.code.u8(OP_F64_TRUNC);
-      this.code.u8(OP_LOCAL_GET);
-      this.code.u32(this.lExitDur);
-      this.code.u8(OP_F64_EQ);
-      this.code.u8(OP_LOCAL_GET);
-      this.code.u32(this.lExitDur);
-      this.code.f64Const(0);
-      this.code.u8(OP_F64_GE);
-      this.code.u8(OP_I32_AND);
-      this.code.u8(OP_LOCAL_GET);
-      this.code.u32(this.lExitDur);
-      this.code.f64Const(MAX_TIME);
-      this.code.u8(OP_F64_LE);
-      this.code.u8(OP_I32_AND);
-      this.code.u8(OP_I32_EQZ);
-      this.pushControl('if');
-      this.emitFullSyncOut();
-      this.code.u8(OP_LOCAL_GET);
-      this.code.u32(this.lExitDur);
-      this.code.u8(OP_CALL);
-      this.code.u32(this.imports.checkDuration);
-      this.code.u8(OP_DROP);
-      this.popControl();
-    }
+  private emitElapseBranchToSlow(meta: EntryMeta, dynamic: boolean): void {
+    this.code.i32Const(meta.resumeId);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lResumeId);
+    this.code.i32Const(dynamic ? 1 : 0);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lElapseDyn);
+    this.code.i32Const(meta.writesDynamicPc ? 1 : 0);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lCheckPcFlag);
+    this.code.u8(OP_BR);
+    this.code.u32(this.controlStack.length - 3); // $elapse_slow
+  }
 
-    // due = shardTime + dur
+  private emitStaticElapseFastOrSlow(
+    meta: EntryMeta,
+    dur: number,
+    fallthroughPc: number | undefined,
+    isLastCase: boolean,
+  ): void {
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTime);
+    this.code.f64Const(dur);
+    this.code.u8(OP_F64_ADD);
+    this.code.u8(OP_LOCAL_TEE);
+    this.code.u32(this.lDue);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(1); // deadline
+    this.code.u8(OP_F64_LT);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDue);
+    this.code.f64Const(MAX_TIME);
+    this.code.u8(OP_F64_LE);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(FLAG_PUBLISH_PENDING | FLAG_FUSED_PENDING);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_I32_EQZ);
+    this.code.u8(OP_I32_AND);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDue);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lTime);
+    this.emitStepFinishNext(meta, fallthroughPc, isLastCase);
+    this.emitElse();
+    this.code.f64Const(dur);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lExitDur);
+    this.emitElapseBranchToSlow(meta, false);
+    this.popControl();
+  }
+
+  private emitSharedElapseSlow(): void {
+    const pcLocal = this.collector.stateLocalMap.get(this.collector.binding.pc.index)!;
+    // 1. If lElapseDyn !== 0: !(trunc(d) == d && d >= 0 && d <= MAX_TIME) -> checkDuration(d)
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lElapseDyn);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lExitDur);
+    this.code.u8(OP_F64_TRUNC);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lExitDur);
+    this.code.u8(OP_F64_EQ);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lExitDur);
+    this.code.f64Const(0);
+    this.code.u8(OP_F64_GE);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lExitDur);
+    this.code.f64Const(MAX_TIME);
+    this.code.u8(OP_F64_LE);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_I32_EQZ);
+    this.pushControl('if');
+    this.emitFullSyncOut();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lExitDur);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.checkDuration);
+    this.code.u8(OP_DROP);
+    this.popControl();
+    this.popControl();
+
+    // 2. due = shardTime + dur
     this.code.u8(OP_LOCAL_GET);
     this.code.u32(this.lTime);
     this.code.u8(OP_LOCAL_GET);
@@ -2007,7 +2242,7 @@ class WasmStepEmitter {
     this.code.u32(this.imports.throwTimeRange);
     this.popControl();
 
-    // Hot fused-settle path: if (((flags & (FLAG_PUBLISH | FLAG_FUSED)) === FLAG_FUSED) && due < deadline)
+    // 3. Hot fused-settle path: if (((flags & (FLAG_PUBLISH | FLAG_FUSED)) === FLAG_FUSED) && due < deadline)
     this.code.u8(OP_LOCAL_GET);
     this.code.u32(this.lFlags);
     this.code.i32Const(FLAG_PUBLISH_PENDING | FLAG_FUSED_PENDING);
@@ -2021,7 +2256,6 @@ class WasmStepEmitter {
     this.code.u8(OP_F64_LT);
     this.code.u8(OP_I32_AND);
     this.pushControl('if');
-    // Prefer Wasm bridge when FLAG_HAS_WASM_BRIDGE is active; fall back to settleFusedFast when returned 1.
     this.code.u8(OP_LOCAL_GET);
     this.code.u32(this.lFlags);
     this.code.i32Const(FLAG_HAS_WASM_BRIDGE);
@@ -2105,7 +2339,7 @@ class WasmStepEmitter {
     this.popControl();
     this.popControl();
 
-    // if ((flags & (FLAG_PUBLISH | FLAG_FUSED)) || due >= deadline) -> pauseInline; else time = due
+    // 4. if ((flags & (FLAG_PUBLISH | FLAG_FUSED)) || due >= deadline) -> pauseInline; else time = due
     this.code.u8(OP_LOCAL_GET);
     this.code.u32(this.lFlags);
     this.code.i32Const(FLAG_PUBLISH_PENDING | FLAG_FUSED_PENDING);
@@ -2117,7 +2351,6 @@ class WasmStepEmitter {
     this.code.u8(OP_F64_GE);
     this.code.u8(OP_I32_OR);
     this.pushControl('if');
-    // Sync time, due, flags, dirty words, written states to header
     this.emitFullSyncOut();
     this.code.i32Const(HEADER_DUE_OFFSET);
     this.code.u8(OP_LOCAL_GET);
@@ -2126,16 +2359,18 @@ class WasmStepEmitter {
 
     this.code.u8(OP_LOCAL_GET);
     this.code.u32(1); // deadline
-    this.code.i32Const(meta.resumeId);
-    if (dynamic) {
-      this.code.u8(OP_LOCAL_GET);
-      this.code.u32(this.lDue);
-      this.code.u8(OP_LOCAL_GET);
-      this.code.u32(this.lTime);
-      this.code.u8(OP_F64_GT);
-    } else {
-      this.code.i32Const(1);
-    }
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lResumeId);
+    // positive: lElapseDyn ? (lDue > lTime) : 1
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDue);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTime);
+    this.code.u8(OP_F64_GT);
+    this.code.i32Const(1);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lElapseDyn);
+    this.code.u8(OP_SELECT);
     this.code.u8(OP_CALL);
     this.code.u32(this.imports.pauseInline);
     this.code.u8(OP_LOCAL_TEE);
@@ -2149,7 +2384,6 @@ class WasmStepEmitter {
     this.code.i32Store(0, 2);
     this.code.u8(OP_RETURN);
     this.popControl();
-    // Continued after boundary: reload lTime, lFlags, read states and clear dirty/pinCache
     this.emitHeaderSyncIn(true);
     this.emitZeroDirtyWords();
     this.emitZeroPinCache();
@@ -2161,39 +2395,71 @@ class WasmStepEmitter {
     this.code.u32(this.lTime);
     this.popControl();
 
-    if (dynamic) {
-      this.code.u8(OP_LOCAL_GET);
-      this.code.u32(this.lFlags);
-      this.code.i32Const(FLAG_FUSED_PENDING);
-      this.code.u8(OP_I32_AND);
-      this.pushControl('if');
-      this.emitFullSyncOut();
-      this.code.u8(OP_LOCAL_GET);
-      this.code.u32(this.lTime);
-      this.code.u8(OP_CALL);
-      this.code.u32(this.imports.settleFusedFull);
-      this.code.i32Const(0);
-      this.code.u8(OP_I32_LT_S);
-      this.pushControl('if');
-      this.code.i32Const(HEADER_STATUS_OFFSET);
-      this.code.i32Const(STATUS_RELOAD_FALLBACK);
-      this.code.i32Store(0, 2);
-      this.code.u8(OP_RETURN);
-      this.popControl();
-      this.emitHeaderSyncIn(true);
-      this.emitZeroDirtyWords();
-      this.emitZeroPinCache();
-      this.emitReloadReadStates();
-      this.popControl();
+    // 5. If lElapseDyn !== 0: handle residual FLAG_FUSED_PENDING / FLAG_PUBLISH_PENDING
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lElapseDyn);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(FLAG_FUSED_PENDING);
+    this.code.u8(OP_I32_AND);
+    this.pushControl('if');
+    this.emitFullSyncOut();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTime);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.settleFusedFull);
+    this.code.i32Const(0);
+    this.code.u8(OP_I32_LT_S);
+    this.pushControl('if');
+    this.code.i32Const(HEADER_STATUS_OFFSET);
+    this.code.i32Const(STATUS_RELOAD_FALLBACK);
+    this.code.i32Store(0, 2);
+    this.code.u8(OP_RETURN);
+    this.popControl();
+    this.emitHeaderSyncIn(true);
+    this.emitZeroDirtyWords();
+    this.emitZeroPinCache();
+    this.emitReloadReadStates();
+    this.popControl();
 
-      this.code.u8(OP_LOCAL_GET);
-      this.code.u32(this.lFlags);
-      this.code.i32Const(FLAG_PUBLISH_PENDING);
-      this.code.u8(OP_I32_AND);
-      this.pushControl('if');
-      this.emitExitViaFlush(STATUS_INVALIDATED);
-      this.popControl();
-    }
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(FLAG_PUBLISH_PENDING);
+    this.code.u8(OP_I32_AND);
+    this.pushControl('if');
+    this.emitExitViaFlush(STATUS_INVALIDATED);
+    this.popControl();
+    this.popControl();
+
+    // 6. Load lPc = lState[pcLocal] and check finite if lCheckPcFlag
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lState[pcLocal]!);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lPc);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lCheckPcFlag);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lPc);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lPc);
+    this.code.u8(OP_F64_SUB);
+    this.code.f64Const(0);
+    this.code.u8(OP_F64_NE);
+    this.pushControl('if');
+    this.emitFullSyncOut();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lPc);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.checkPc);
+    this.code.u8(OP_DROP);
+    this.popControl();
+    this.popControl();
+
+    // 7. br $loop
+    this.code.u8(OP_BR);
+    this.code.u32(this.controlStack.length - 2);
   }
 
   private emitStepFinishNext(
@@ -2208,20 +2474,16 @@ class WasmStepEmitter {
     this.code.u32(this.lPc);
 
     if (meta.writesDynamicPc) {
-      // Finite PC check: (pc - pc) != 0 -> H.checkPc(pc)
+      // Finite PC check: (pc - pc) != 0 -> branch to shared $bad_pc (with lTmpF64 = pc)
+      this.code.u8(OP_LOCAL_TEE);
+      this.code.u32(this.lTmpF64);
       this.code.u8(OP_LOCAL_GET);
       this.code.u32(this.lPc);
       this.code.u8(OP_F64_SUB);
       this.code.f64Const(0);
       this.code.u8(OP_F64_NE);
-      this.pushControl('if');
-      this.emitFullSyncOut();
-      this.code.u8(OP_LOCAL_GET);
-      this.code.u32(this.lPc);
-      this.code.u8(OP_CALL);
-      this.code.u32(this.imports.checkPc);
-      this.code.u8(OP_DROP);
-      this.popControl();
+      this.code.u8(OP_BR_IF);
+      this.code.u32(this.controlStack.length - 4); // $bad_pc
     } else {
       this.code.u8(OP_DROP);
     }
@@ -2909,6 +3171,7 @@ class WasmStepEmitter {
         return;
       }
       case 'match': {
+        this.pushLocalScope();
         const matchVal = this.allocLocal(VAL_F64);
         this.emitAsF64(op.value, foldCtx);
         this.code.u8(OP_LOCAL_SET);
@@ -2968,6 +3231,7 @@ class WasmStepEmitter {
         for (const s of mergedDirty!) this.dirtyStates.add(s);
         this.checkedBarrierStates.clear();
         for (const s of mergedChecked!) this.checkedBarrierStates.add(s);
+        this.popLocalScope();
         return;
       }
       case 'call':
@@ -3007,21 +3271,28 @@ class WasmStepEmitter {
   }
 
   private emitRegion(region: RegionIR, meta: EntryMeta): void {
+    this.pushLocalScope();
     for (const op of region.operations) {
       this.emitOperation(op, meta);
     }
     this.emitFlushPendingBarriers();
+    this.popLocalScope();
   }
 
   private emitValueRegion(vr: ValueRegionIR, meta: EntryMeta): ValRep {
+    this.pushLocalScope();
     const ops = vr.body.operations;
     for (let i = 0; i < ops.length - 1; i++) {
       this.emitOperation(ops[i]!, meta);
     }
     this.emitFlushPendingBarriers();
     const last = ops[ops.length - 1]!;
-    if (last.kind !== 'yield') throw new TypeError('Expected yield');
+    if (last.kind !== 'yield') {
+      this.popLocalScope();
+      throw new TypeError('Expected yield');
+    }
     const emitted = this.emitValueOnStack(last.value, meta.fold);
+    this.popLocalScope();
     return emitted.rep;
   }
 
@@ -3301,9 +3572,11 @@ class WasmStepEmitter {
       retLocal = this.allocLocal(retRep === 'f64' ? VAL_F64 : VAL_I32);
     }
 
+    this.pushLocalScope();
     if (guarded !== undefined) {
       // Evaluate preamble using local values map in Wasm
       const savedValues = this.values;
+      const savedTracking = this.trackingSsaUses;
       const gValues = new Map<number, ValueBinding>();
       const gFold: FoldContext = {
         binding: this.collector.binding,
@@ -3314,6 +3587,7 @@ class WasmStepEmitter {
         sampleDerived: new Set(),
       };
       this.values = gValues;
+      this.trackingSsaUses = false;
 
       const emitGExpr = (item: OperationIR): void => {
         switch (item.kind) {
@@ -3428,10 +3702,12 @@ class WasmStepEmitter {
       // Check guard condition
       this.emitAsBool(guarded.condId, gFold);
       this.values = savedValues;
+      this.trackingSsaUses = savedTracking;
 
       this.pushControl('if');
       this.emitCallHelperInvocation(helperIdx, argLocals, retLocal, retRep);
       this.popControl();
+      this.popLocalScope();
 
       if (op.kind === 'callValue') {
         this.values.set(op.result, { rep: retRep!, localIndex: retLocal! });
@@ -3441,6 +3717,7 @@ class WasmStepEmitter {
 
     // Unguarded call
     this.emitCallHelperInvocation(helperIdx, argLocals, retLocal, retRep);
+    this.popLocalScope();
     if (op.kind === 'callValue') {
       this.values.set(op.result, { rep: retRep!, localIndex: retLocal! });
     }
@@ -3457,11 +3734,11 @@ class WasmStepEmitter {
     if (helperMeta.callsHost) {
       this.dirtyStates.clear();
       this.checkedBarrierStates.clear();
+      this.emitFullSyncOut();
     } else {
       for (const slot of helperRaw.touchedSlots) this.dirtyStates.delete(slot);
+      this.emitSubsetSyncOut(helperMeta.touchedLocalIndices, helperMeta.usesTime);
     }
-
-    this.emitFullSyncOut();
     this.code.i32Const(helperIdx);
     this.code.i32Const(argLocals.length);
     for (let i = 0; i < 4; i++) {
@@ -3493,7 +3770,12 @@ class WasmStepEmitter {
     this.code.i32Const(STATUS_RELOAD_FALLBACK);
     this.code.u8(OP_I32_EQ);
     this.pushControl('if');
-    this.code.u8(OP_RETURN);
+    if (helperMeta.callsHost) {
+      this.code.u8(OP_RETURN);
+    } else {
+      this.emitReloadDirtyWords();
+      this.emitExitViaFlush(STATUS_RELOAD_FALLBACK);
+    }
     this.popControl();
 
     if (helperMeta.callsHost) {
@@ -3541,6 +3823,14 @@ function emitToInt32SlowHelper(builder: WasmModuleBuilder): number {
   return builder.addFunction([VAL_F64], [VAL_I32], [], code);
 }
 
+const functionsCallsHostCache = new WeakMap<
+  ReadonlyMap<string, DirectFunctionIR>,
+  {
+    pinSamples: DirectJitBinding['constantPinSamples'];
+    memo: Map<DirectFunctionIR, boolean>;
+  }
+>();
+
 /**
  * Compile eligible entries of one looping resident shard into a WebAssembly module + execution plan.
  * Returns `undefined` when no entry is eligible or synchronous Wasm compilation is rejected.
@@ -3577,9 +3867,23 @@ export function compileWasmShardArtifact(
   // Determine conservatively whether a helper touches host objects via its Instruction metadata:
   // If `stateCalls` or ops ever touched `F.host`, Instruction marked `callsHost` privately.
   // Check helper IR operations directly for `send`/`notify`/`readSample`(non-const)/`writeIntent`/`resistor`/`random`/`assert`/non-state `read`.
-  const helperCallsHostMemo = new Map<DirectFunctionIR, boolean>();
+  let helperCallsHostMemo: Map<DirectFunctionIR, boolean>;
+  if (binding.functions !== undefined) {
+    let cached = functionsCallsHostCache.get(binding.functions);
+    if (cached === undefined || cached.pinSamples !== binding.constantPinSamples) {
+      cached = { pinSamples: binding.constantPinSamples, memo: new Map() };
+      functionsCallsHostCache.set(binding.functions, cached);
+    }
+    helperCallsHostMemo = cached.memo;
+  } else {
+    helperCallsHostMemo = new Map();
+  }
 
-  const isRegionCallingHost = (region: RegionIR, visiting: Set<string>): boolean => {
+  const isRegionCallingHost = (
+    region: RegionIR,
+    visiting: Set<string>,
+    cycleFlag: { hit: boolean },
+  ): boolean => {
     for (const op of region.operations) {
       if (
         op.kind === 'send' ||
@@ -3596,29 +3900,40 @@ export function compileWasmShardArtifact(
       if (op.kind === 'writeIntent') return true;
       if (op.kind === 'resistor') return true;
       if (op.kind === 'call' || op.kind === 'callValue') {
-        if (visiting.has(op.name)) return true;
         const callee = binding.functions?.get(op.name);
         if (!callee) return true;
+        const memoized = helperCallsHostMemo.get(callee);
+        if (memoized !== undefined) {
+          if (memoized) return true;
+          continue;
+        }
+        if (visiting.has(op.name)) {
+          cycleFlag.hit = true;
+          return true;
+        }
+        const subCycle = { hit: false };
         visiting.add(op.name);
-        const nested = isRegionCallingHost(callee.body, visiting);
+        const nested = isRegionCallingHost(callee.body, visiting, subCycle);
         visiting.delete(op.name);
+        if (!subCycle.hit) helperCallsHostMemo.set(callee, nested);
+        else cycleFlag.hit = true;
         if (nested) return true;
       }
       if (op.kind === 'if') {
-        if (isRegionCallingHost(op.yes, visiting)) return true;
-        if (op.no && isRegionCallingHost(op.no, visiting)) return true;
+        if (isRegionCallingHost(op.yes, visiting, cycleFlag)) return true;
+        if (op.no && isRegionCallingHost(op.no, visiting, cycleFlag)) return true;
       } else if (op.kind === 'match') {
-        if (op.arms.some((a) => isRegionCallingHost(a.body, visiting))) return true;
-        if (op.otherwise && isRegionCallingHost(op.otherwise, visiting)) return true;
+        if (op.arms.some((a) => isRegionCallingHost(a.body, visiting, cycleFlag))) return true;
+        if (op.otherwise && isRegionCallingHost(op.otherwise, visiting, cycleFlag)) return true;
       } else if (op.kind === 'select') {
         if (
-          isRegionCallingHost(op.yes.body, visiting) ||
-          isRegionCallingHost(op.no.body, visiting)
+          isRegionCallingHost(op.yes.body, visiting, cycleFlag) ||
+          isRegionCallingHost(op.no.body, visiting, cycleFlag)
         ) {
           return true;
         }
       } else if (op.kind === 'and' || op.kind === 'or') {
-        if (isRegionCallingHost(op.right.body, visiting)) return true;
+        if (isRegionCallingHost(op.right.body, visiting, cycleFlag)) return true;
       }
     }
     return false;
@@ -3635,8 +3950,9 @@ export function compileWasmShardArtifact(
   const nameCallsHost = (fn: DirectFunctionIR, name: string): boolean => {
     const cached = helperCallsHostMemo.get(fn);
     if (cached !== undefined) return cached;
-    const res = isRegionCallingHost(fn.body, new Set([name]));
-    helperCallsHostMemo.set(fn, res);
+    const subCycle = { hit: false };
+    const res = isRegionCallingHost(fn.body, new Set([name]), subCycle);
+    if (!subCycle.hit) helperCallsHostMemo.set(fn, res);
     return res;
   };
 
@@ -3723,7 +4039,14 @@ export function compileWasmShardArtifact(
             const key = `${memIdx}:${off}:${size}:${little ? 1 : 0}`;
             if (!constMemMap.has(key)) {
               constMemMap.set(key, constMemLoads.length);
-              constMemLoads.push({ memIdx, offset: off, size, little });
+              const isCode = binding.codeMemories?.has(memName) === true;
+              constMemLoads.push({
+                memIdx,
+                offset: off,
+                size,
+                little,
+                ...(isCode ? { isCode } : {}),
+              });
             }
           }
         }

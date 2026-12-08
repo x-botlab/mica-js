@@ -80,12 +80,14 @@ export function instantiateWasmShard(
   getFallbackStep: () => ResidentStep,
   getFallbackResume: () => ResidentResume | undefined,
   wasmBridge?: WasmSwitchedBridge,
+  isWasmPc?: (pc: number) => boolean,
 ): WasmShardHandlers {
   const stateSlots = Int32Array.from(plan.stateSlots);
   const stateKinds = Uint8Array.from(plan.stateKinds);
   const readLocals = Int32Array.from(plan.readLocalIndices);
   const wasmPcSet = new Set<number>(plan.wasmPcs);
   const shardKey = {};
+  const bridgeKey = (F: DirectJitFrame): object => F.resistors ?? shardKey;
 
   const maxResistorSlot = plan.resistors.reduce((max, r) => Math.max(max, r.slot), -1);
   const resistorSpecs: (WasmResistorEntry | undefined)[] = new Array(maxResistorSlot + 1);
@@ -100,17 +102,23 @@ export function instantiateWasmShard(
   const constMemBaseI32 = plan.constMemBaseOffset >>> 2;
   const constMemLoads = plan.constMemLoads;
   const constMemByMemIdx = new Map<number, number[]>();
+  const codeConstMemIndices: number[] = [];
+  const mutConstMemIndices: number[] = [];
   for (let i = 0; i < constMemLoads.length; i++) {
-    const memIdx = constMemLoads[i]!.memIdx;
+    const spec = constMemLoads[i]!;
+    const memIdx = spec.memIdx;
     let slots = constMemByMemIdx.get(memIdx);
     if (slots === undefined) {
       slots = [];
       constMemByMemIdx.set(memIdx, slots);
     }
     slots.push(i);
+    if (spec.isCode === true) codeConstMemIndices.push(i);
+    else mutConstMemIndices.push(i);
   }
 
   let activeFrame: RuntimeDirectFrameExt | undefined;
+  let loadedCodeConstMemFrame: RuntimeDirectFrameExt | undefined;
   let inUse = false;
   let alreadyCommitted = false;
   let pendingError: unknown;
@@ -194,11 +202,11 @@ export function instantiateWasmShard(
     return true;
   };
 
-  const loadConstMem = (F: RuntimeDirectFrameExt): boolean => {
-    if (constMemLoads.length === 0) return true;
+  const loadConstMemRange = (F: RuntimeDirectFrameExt, indices: readonly number[]): boolean => {
     const M = F.memories;
     const MV = F.memoryViews;
-    for (let i = 0; i < constMemLoads.length; i++) {
+    for (let k = 0; k < indices.length; k++) {
+      const i = indices[k]!;
       const spec = constMemLoads[i]!;
       const memory = M[spec.memIdx];
       if (memory === undefined || spec.offset + spec.size > memory.length) return false;
@@ -208,29 +216,58 @@ export function instantiateWasmShard(
         const view = MV?.[spec.memIdx];
         memI32[constMemBaseI32 + i] =
           spec.size === 2
-            ? helpers.load16(memory, view, spec.offset, spec.little)
-            : helpers.load32(memory, view, spec.offset, spec.little);
+            ? view !== undefined
+              ? view.getUint16(spec.offset, spec.little)
+              : helpers.load16(memory, undefined, spec.offset, spec.little)
+            : view !== undefined
+              ? view.getUint32(spec.offset, spec.little)
+              : helpers.load32(memory, undefined, spec.offset, spec.little);
       }
     }
     return true;
   };
 
+  const loadCodeConstMemIfNeeded = (F: RuntimeDirectFrameExt): boolean => {
+    if (codeConstMemIndices.length === 0 || loadedCodeConstMemFrame === F) return true;
+    if (!loadConstMemRange(F, codeConstMemIndices)) return false;
+    loadedCodeConstMemFrame = F;
+    return true;
+  };
+
+  const loadMutConstMem = (F: RuntimeDirectFrameExt): boolean => {
+    if (mutConstMemIndices.length === 0) return true;
+    return loadConstMemRange(F, mutConstMemIndices);
+  };
+
+  const loadConstMem = (F: RuntimeDirectFrameExt): boolean =>
+    loadCodeConstMemIfNeeded(F) && loadMutConstMem(F);
+
   const loadConstMemForMemory = (F: RuntimeDirectFrameExt, memIdx: number): boolean => {
     const slots = constMemByMemIdx.get(memIdx);
     if (slots === undefined) return true;
     const memory = F.memories[memIdx];
-    if (memory === undefined) return false;
+    if (memory === undefined) {
+      loadedCodeConstMemFrame = undefined;
+      return false;
+    }
     const view = F.memoryViews?.[memIdx];
     for (let i = 0; i < slots.length; i++) {
       const slotIdx = slots[i]!;
       const spec = constMemLoads[slotIdx]!;
-      if (spec.offset + spec.size > memory.length) return false;
+      if (spec.offset + spec.size > memory.length) {
+        loadedCodeConstMemFrame = undefined;
+        return false;
+      }
       memI32[constMemBaseI32 + slotIdx] =
         spec.size === 1
           ? memory[spec.offset]!
           : spec.size === 2
-            ? helpers.load16(memory, view, spec.offset, spec.little)
-            : helpers.load32(memory, view, spec.offset, spec.little);
+            ? view !== undefined
+              ? view.getUint16(spec.offset, spec.little)
+              : helpers.load16(memory, undefined, spec.offset, spec.little)
+            : view !== undefined
+              ? view.getUint32(spec.offset, spec.little)
+              : helpers.load32(memory, undefined, spec.offset, spec.little);
     }
     return true;
   };
@@ -341,7 +378,7 @@ export function instantiateWasmShard(
       applyHeaderFlagsToFrame(F, memI32[HEADER_FLAGS_I32]!);
       F.writeCode!(memIdx, CODE_STORE_KINDS[kindIdx]!, off, val);
       if (constMemByMemIdx.has(memIdx)) loadConstMemForMemory(F, memIdx);
-      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, shardKey);
+      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, bridgeKey(F));
       const flags = packFlags(F) | (bridgeOn ? FLAG_HAS_WASM_BRIDGE : 0);
       memF64[HEADER_TIME_F64] = F.time;
       memI32[HEADER_FLAGS_I32] = flags;
@@ -365,9 +402,9 @@ export function instantiateWasmShard(
           if (F.customWriteIntent && constMemLoads.length > 0) loadConstMem(F);
         }
         if (!F.customWriteIntent && handle >= 0) {
-          wasmBridge?.learnPinHandle(pinIdx, handle, val, shardKey);
+          wasmBridge?.learnPinHandle(pinIdx, handle, val, bridgeKey(F));
         }
-        const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, shardKey);
+        const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, bridgeKey(F));
         return (
           (F.publishPending ? FLAG_PUBLISH_PENDING : 0) |
           (F.fusedPending ? FLAG_FUSED_PENDING : 0) |
@@ -403,7 +440,7 @@ export function instantiateWasmShard(
         }
       }
       if (F.customWriteIntent && constMemLoads.length > 0) loadConstMem(F);
-      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, shardKey);
+      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, bridgeKey(F));
       return (
         (F.publishPending ? FLAG_PUBLISH_PENDING : 0) |
         (F.fusedPending ? FLAG_FUSED_PENDING : 0) |
@@ -417,7 +454,7 @@ export function instantiateWasmShard(
       const val = resolveIntent(F, handle);
       F.host!.intent(plan.hostPinNames[pinNameIdx]!, val);
       if (constMemLoads.length > 0) loadConstMem(F);
-      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, shardKey);
+      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, bridgeKey(F));
       return (F.publishPending ? FLAG_PUBLISH_PENDING : 0) | (bridgeOn ? FLAG_HAS_WASM_BRIDGE : 0);
     },
     hostAssert(msgIdx: number, time: number): void {
@@ -427,7 +464,7 @@ export function instantiateWasmShard(
       applyHeaderFlagsToFrame(F, memI32[HEADER_FLAGS_I32]!);
       F.host!.assert(false, msgIdx >= 0 ? plan.messages[msgIdx] : undefined);
       if (constMemLoads.length > 0) loadConstMem(F);
-      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, shardKey);
+      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, bridgeKey(F));
       memF64[HEADER_TIME_F64] = F.time;
       memI32[HEADER_FLAGS_I32] = packFlags(F) | (bridgeOn ? FLAG_HAS_WASM_BRIDGE : 0);
     },
@@ -446,7 +483,7 @@ export function instantiateWasmShard(
         } else {
           F.publishPending = true;
         }
-        const bridgeOn = ok && wasmBridge !== undefined && wasmBridge.syncIn(F, shardKey);
+        const bridgeOn = ok && wasmBridge !== undefined && wasmBridge.syncIn(F, bridgeKey(F));
         return packFlags(F) | (bridgeOn ? FLAG_HAS_WASM_BRIDGE : 0);
       } catch (err) {
         pendingError = err;
@@ -463,7 +500,7 @@ export function instantiateWasmShard(
       if (!F.settleFused?.(time)) F.publishPending = true;
       syncBarriers(F);
       memF64[HEADER_TIME_F64] = F.time;
-      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, shardKey);
+      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, bridgeKey(F));
       const flags = packFlags(F) | (bridgeOn ? FLAG_HAS_WASM_BRIDGE : 0);
       memI32[HEADER_FLAGS_I32] = flags;
       if (!loadReadStates(F) || !loadConstMem(F)) {
@@ -486,7 +523,7 @@ export function instantiateWasmShard(
         alreadyCommitted = true;
         return 0;
       }
-      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, shardKey);
+      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, bridgeKey(F));
       memI32[HEADER_FLAGS_I32] = packFlags(F) | (bridgeOn ? FLAG_HAS_WASM_BRIDGE : 0);
       if (!loadReadStates(F) || !loadConstMem(F)) {
         alreadyCommitted = true;
@@ -508,7 +545,7 @@ export function instantiateWasmShard(
       }
       syncBarriers(F);
       memF64[HEADER_TIME_F64] = F.time;
-      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, shardKey);
+      const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, bridgeKey(F));
       memI32[HEADER_FLAGS_I32] = packFlags(F) | (bridgeOn ? FLAG_HAS_WASM_BRIDGE : 0);
       if (!loadReadStates(F) || !loadConstMem(F)) {
         alreadyCommitted = true;
@@ -558,36 +595,44 @@ export function instantiateWasmShard(
       const fn = meta.run as (...args: unknown[]) => unknown;
       let raw: unknown;
       const pk = meta.paramKinds;
-      if (argc === 0) {
-        raw = fn(F);
-      } else if (argc === 1) {
-        raw = fn(F, pk[0] === STATE_KIND_BOOL ? a0 !== 0 : a0);
-      } else if (argc === 2) {
-        raw = fn(
-          F,
-          pk[0] === STATE_KIND_BOOL ? a0 !== 0 : a0,
-          pk[1] === STATE_KIND_BOOL ? a1 !== 0 : a1,
-        );
-      } else if (argc === 3) {
-        raw = fn(
-          F,
-          pk[0] === STATE_KIND_BOOL ? a0 !== 0 : a0,
-          pk[1] === STATE_KIND_BOOL ? a1 !== 0 : a1,
-          pk[2] === STATE_KIND_BOOL ? a2 !== 0 : a2,
-        );
-      } else {
-        raw = fn(
-          F,
-          pk[0] === STATE_KIND_BOOL ? a0 !== 0 : a0,
-          pk[1] === STATE_KIND_BOOL ? a1 !== 0 : a1,
-          pk[2] === STATE_KIND_BOOL ? a2 !== 0 : a2,
-          pk[3] === STATE_KIND_BOOL ? a3 !== 0 : a3,
-        );
+      try {
+        if (argc === 0) {
+          raw = fn(F);
+        } else if (argc === 1) {
+          raw = fn(F, pk[0] === STATE_KIND_BOOL ? a0 !== 0 : a0);
+        } else if (argc === 2) {
+          raw = fn(
+            F,
+            pk[0] === STATE_KIND_BOOL ? a0 !== 0 : a0,
+            pk[1] === STATE_KIND_BOOL ? a1 !== 0 : a1,
+          );
+        } else if (argc === 3) {
+          raw = fn(
+            F,
+            pk[0] === STATE_KIND_BOOL ? a0 !== 0 : a0,
+            pk[1] === STATE_KIND_BOOL ? a1 !== 0 : a1,
+            pk[2] === STATE_KIND_BOOL ? a2 !== 0 : a2,
+          );
+        } else {
+          raw = fn(
+            F,
+            pk[0] === STATE_KIND_BOOL ? a0 !== 0 : a0,
+            pk[1] === STATE_KIND_BOOL ? a1 !== 0 : a1,
+            pk[2] === STATE_KIND_BOOL ? a2 !== 0 : a2,
+            pk[3] === STATE_KIND_BOOL ? a3 !== 0 : a3,
+          );
+        }
+      } catch (err) {
+        if (meta.callsHost) throw err;
+        pendingError = err;
+        hasPendingError = true;
+        memI32[HEADER_STATUS_I32] = STATUS_RELOAD_FALLBACK;
+        return 0;
       }
       if (meta.callsHost) {
         memF64[HEADER_TIME_F64] = F.time;
         syncBarriers(F);
-        const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, shardKey);
+        const bridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, bridgeKey(F));
         memI32[HEADER_FLAGS_I32] = packFlags(F) | (bridgeOn ? FLAG_HAS_WASM_BRIDGE : 0);
         if (!loadReadStates(F) || !loadConstMem(F)) {
           alreadyCommitted = true;
@@ -602,8 +647,6 @@ export function instantiateWasmShard(
           if (constMemByMemIdx.has(memIdx)) loadConstMemForMemory(F, memIdx);
         }
         if (meta.touchedLocalIndices.length > 0 && !loadSubsetStates(F, meta.touchedLocalIndices)) {
-          commitDirtyStates(F);
-          alreadyCommitted = true;
           memI32[HEADER_STATUS_I32] = STATUS_RELOAD_FALLBACK;
           return 0;
         }
@@ -624,6 +667,7 @@ export function instantiateWasmShard(
   const step: ResidentStep = (rawFrame, deadline, pc, C) => {
     const F = rawFrame as RuntimeDirectFrameExt;
     if (!wasmPcSet.has(pc) || inUse || !loadReadStates(F) || !loadConstMem(F)) {
+      wasmBridge?.flushOut(F);
       return getFallbackStep()(F, deadline, pc, C);
     }
     inUse = true;
@@ -635,16 +679,16 @@ export function instantiateWasmShard(
     memI32.fill(0, dirtyBaseI32, dirtyBaseI32 + dirtyWords);
     syncBarriers(F);
     memF64[HEADER_TIME_F64] = F.time;
-    const initialBridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, shardKey);
+    const initialBridgeOn = wasmBridge !== undefined && wasmBridge.syncIn(F, bridgeKey(F));
     memI32[HEADER_FLAGS_I32] = packFlags(F) | (initialBridgeOn ? FLAG_HAS_WASM_BRIDGE : 0);
     memI32[HEADER_STATUS_I32] = STATUS_PC;
 
     let status: number;
     let threw = false;
+    let deferBridgeFlush = false;
     try {
       wasmStep(pc, deadline);
       if (wasmBridge !== undefined) {
-        wasmBridge.flushOut(F);
         const bridgeErr = wasmBridge.takePendingError();
         if (bridgeErr.hasError) throw bridgeErr.error;
       }
@@ -655,6 +699,14 @@ export function instantiateWasmShard(
         throw err;
       }
       status = memI32[HEADER_STATUS_I32]!;
+      const exitFlags = memI32[HEADER_FLAGS_I32]!;
+      deferBridgeFlush =
+        wasmBridge !== undefined &&
+        status === STATUS_PC &&
+        isWasmPc !== undefined &&
+        (exitFlags & (FLAG_PUBLISH_PENDING | FLAG_FUSED_PENDING | FLAG_STOP_AFTER)) === 0 &&
+        memF64[HEADER_TIME_F64]! < deadline &&
+        isWasmPc(memF64[HEADER_RET_PC_F64]!);
     } catch (err) {
       threw = true;
       throw err;
@@ -671,7 +723,7 @@ export function instantiateWasmShard(
           applyHeaderFlagsToFrame(F, flags);
         }
       }
-      wasmBridge?.flushOut(F);
+      if (!deferBridgeFlush) wasmBridge?.flushOut(F);
       hasPendingError = false;
       pendingError = undefined;
       dynIntents.length = 0;
@@ -691,6 +743,7 @@ export function instantiateWasmShard(
       case STATUS_INVALIDATED:
         return 'invalidated' satisfies DirectJitReason;
       case STATUS_RELOAD_FALLBACK:
+        wasmBridge?.flushOut(F);
         return getFallbackStep()(F, deadline, F.states[plan.pcIndex] as number, C);
       default:
         throw new TypeError(`Unknown Wasm shard status: ${status}`);

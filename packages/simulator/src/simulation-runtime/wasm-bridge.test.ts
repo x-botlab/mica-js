@@ -1,8 +1,12 @@
+import { combineIntents } from '@mica-js/compiler';
 import { createDeviceBuilder, types } from '@mica-js/device-model';
 import { describe, expect, it } from 'vitest';
 import { createBoard, createDeviceLibrary } from '../runtime';
 import { FUSION_PROBE, type BoardFusionReport } from '../runtime/board-fusion';
 import type { Instance } from '../runtime/instance';
+import type { JitRuntimeHost } from '../runtime/jit/stats';
+import type { DirectJitLayout } from '../runtime/state';
+import { createBoardWasmBridge } from '../runtime/wasm-bridge';
 import type { Board, JitTranslate } from '../types';
 
 function fusionReport(board: Board): BoardFusionReport {
@@ -436,6 +440,124 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
       expect(wasm.periph.states.get('writes')).toBe(js.periph.states.get('writes'));
       expect(wasm.periph.memory('gram')).toEqual(js.periph.memory('gram'));
       expect(wasmErrors.length).toBe(jsErrors.length);
+    } finally {
+      js.board.dispose();
+      wasm.board.dispose();
+    }
+  });
+
+  it('evicts stale boot-time pin slots via LRU and runs steady intents through writePinWasm', () => {
+    const js = createTwoDeviceBoard(false);
+    const wasm = createTwoDeviceBoard(true);
+    try {
+      wasm.board.runUntil(1);
+      const host = wasm.board as unknown as JitRuntimeHost;
+      const pinNames = [...wasm.mcu.pins.keys()];
+      const pinObjects = pinNames.map((n) => wasm.mcu.pins.get(n)!);
+      const pinElectricalSlots = Int32Array.from(
+        pinObjects.map((pin) => host.electricalSlots.get(pin) ?? -1),
+      );
+      const bank = wasm.mcu.directStateBank();
+      const layout: DirectJitLayout = {
+        stateNames: bank.stateNames,
+        stateSlots: bank.stateSlots,
+        memoryNames: [],
+        states: new Map(bank.stateNames.map((n, i) => [n, i])),
+        stateValues: bank.stateValues,
+        memories: new Map(),
+        memoryBanks: [],
+        memoryViews: [],
+        pinNames,
+        pins: new Map(pinNames.map((n, i) => [n, i])),
+        pinObjects,
+        pinElectricalSlots,
+      };
+      const wasmBridge = createBoardWasmBridge(host, wasm.mcu, layout);
+      expect(wasmBridge).toBeDefined();
+
+      // Drive a switched-net pin (d0) through 2 boot intents first, then 2 steady intents across
+      // separate shard keys, verifying stale handles invalidate and steady writes return 0 (Wasm fast path).
+      const d0Idx = pinNames.indexOf('d0');
+      const d0Pin = wasm.mcu.pins.get('d0')!;
+      const vddPin = wasm.mcu.pins.get('vdd')!;
+      const gndPin = wasm.mcu.pins.get('gnd')!;
+      const emptyIntent = combineIntents([]) as typeof d0Pin.intent;
+      const bootSlowIntent = combineIntents([
+        wasm.mcu.host.resistor(vddPin.name, 50_000),
+      ]) as typeof d0Pin.intent;
+      const steadyHigh = combineIntents([
+        wasm.mcu.host.resistor(vddPin.name, 25),
+      ]) as typeof d0Pin.intent;
+      const steadyLow = combineIntents([
+        wasm.mcu.host.resistor(gndPin.name, 25),
+      ]) as typeof d0Pin.intent;
+      const shardA = {};
+      const shardB = {};
+      const dummyFrame = {
+        time: 0,
+        due: 0,
+        resume: 0,
+        stopAfterInstruction: false,
+        publishPending: false,
+        fusedPending: false,
+        states: [],
+        locals: [],
+        stateDirty: new Int32Array(1),
+        memories: [],
+        memoryDirty: new Int32Array(1),
+      };
+
+      d0Pin.intent = emptyIntent;
+      wasmBridge!.learnPinHandle(d0Idx, 0, emptyIntent, shardA);
+      wasmBridge!.learnPinHandle(d0Idx, 0, emptyIntent, shardB);
+      d0Pin.intent = bootSlowIntent;
+      wasmBridge!.learnPinHandle(d0Idx, 1, bootSlowIntent, shardA);
+      wasmBridge!.learnPinHandle(d0Idx, 1, bootSlowIntent, shardB);
+      expect(wasmBridge!.syncIn(dummyFrame, shardA)).toBe(true);
+
+      // Now learn 3rd and 4th intents (evicting boot slots 0 & 1) under shardA; leave d0Pin at steadyHigh (matching sample 'high')
+      d0Pin.intent = steadyLow;
+      wasmBridge!.learnPinHandle(d0Idx, 3, steadyLow, shardA);
+      d0Pin.intent = steadyHigh;
+      wasmBridge!.learnPinHandle(d0Idx, 2, steadyHigh, shardA);
+      expect(wasmBridge!.syncIn(dummyFrame, shardA)).toBe(true);
+
+      // Steady writes under shardA must stay purely in Wasm (return 0, not 2 fallback)
+      expect(wasmBridge!.writePinWasm(d0Idx, 3, 1)).toBe(0);
+      expect(d0Pin.sample.level).toBe('high'); // buffered until flushOut
+      wasmBridge!.flushOut(dummyFrame);
+      expect(d0Pin.sample.level).toBe('low');
+
+      expect(wasmBridge!.writePinWasm(d0Idx, 2, 1)).toBe(0);
+      wasmBridge!.flushOut(dummyFrame);
+      expect(d0Pin.sample.level).toBe('high');
+
+      // Stale handles (0, 1) on shardB must have been invalidated by epoch mismatch (return 2 fallback)
+      expect(wasmBridge!.syncIn(dummyFrame, shardB)).toBe(true);
+      expect(wasmBridge!.writePinWasm(d0Idx, 0, 1)).toBe(2);
+      expect(wasmBridge!.writePinWasm(d0Idx, 1, 1)).toBe(2);
+
+      // Re-learning steady handles on shardB succeeds and works in Wasm
+      d0Pin.intent = steadyHigh;
+      wasmBridge!.learnPinHandle(d0Idx, 10, steadyHigh, shardB);
+      d0Pin.intent = steadyLow;
+      wasmBridge!.learnPinHandle(d0Idx, 11, steadyLow, shardB);
+      expect(wasmBridge!.writePinWasm(d0Idx, 10, 1)).toBe(0);
+      wasmBridge!.flushOut(dummyFrame);
+      expect(d0Pin.sample.level).toBe('high');
+
+      // Also verify fresh board execution matches JS identically
+      const jsRun = createTwoDeviceBoard(false);
+      const wasmRun = createTwoDeviceBoard(true);
+      try {
+        jsRun.board.runUntil(300);
+        wasmRun.board.runUntil(300);
+        expect(wasmRun.periph.memory('gram')).toEqual(jsRun.periph.memory('gram'));
+        expect(wasmRun.periph.states.get('writes')).toBe(jsRun.periph.states.get('writes'));
+      } finally {
+        jsRun.board.dispose();
+        wasmRun.board.dispose();
+      }
     } finally {
       js.board.dispose();
       wasm.board.dispose();

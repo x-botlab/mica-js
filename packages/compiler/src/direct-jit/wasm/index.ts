@@ -14,6 +14,7 @@ import { instantiateWasmShard } from './runtime.js';
 
 export type { WasmShardPlan } from './layout.js';
 
+export const WASM_SHARD_MAX_ENTRIES = 128;
 const MAX_ARTIFACT_WASM_SHARDS = 256;
 const MAX_ARTIFACT_WASM_BYTES = 8 * 1024 * 1024;
 
@@ -34,9 +35,10 @@ export function compileWasmResidentShard(
   artifact: ArtifactCacheState,
   context: ArtifactBindingContext,
   buildFallbackSource: () => string,
+  isWasmPc?: (pc: number) => boolean,
 ): WasmResidentShardResult | undefined {
-  if (orderedEntries.length > 128) return undefined;
-  const wasmKey = shardSourceKey(context, 'shard', shard.id, shard.entries, 'wasm');
+  if (orderedEntries.length > WASM_SHARD_MAX_ENTRIES) return undefined;
+  const wasmKey = shardSourceKey(context, 'shard', 0, orderedEntries, 'wasm');
   let entry = artifact.wasmShards.get(wasmKey);
   let reused = false;
   if (entry !== undefined) {
@@ -84,9 +86,6 @@ export function compileWasmResidentShard(
     }
     return fallbackFunctions;
   };
-  if (!plan.allEntriesCovered || !plan.resumableSuffixFree) {
-    ensureFallback();
-  }
 
   try {
     const handlers = instantiateWasmShard(
@@ -96,6 +95,7 @@ export function compileWasmResidentShard(
       () => ensureFallback()[0],
       () => ensureFallback()[1],
       binding.wasmBridge,
+      isWasmPc,
     );
     return { functions: handlers, bytes: entry.bytes, reused };
   } catch {

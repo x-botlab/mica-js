@@ -975,6 +975,7 @@ export function compileResidentShard(
   binding: DirectJitBinding,
   artifact: ArtifactCacheState,
   context: ArtifactBindingContext,
+  isWasmPc?: (pc: number) => boolean,
 ): number {
   const buildFallbackSource = (): string => {
     const lines = residentShardProgram(shard, binding);
@@ -985,10 +986,15 @@ export function compileResidentShard(
     binding.wasmShards === true &&
     binding.host === true &&
     (binding.deferShardPacking !== true || shard.hot === true) &&
-    !shard.entries.some((entry) => entry.isolated)
+    !shard.entries.some((entry) => entry.isolated) &&
+    !(shard.shadowEntries?.some((entry) => entry.isolated) ?? false)
   ) {
-    const orderedEntries = orderShardEntries(shard.entries);
-    if (residentHasLoop(orderedEntries)) {
+    const wasmEntries =
+      shard.shadowEntries !== undefined && shard.shadowEntries.length > 0
+        ? [...shard.entries, ...shard.shadowEntries]
+        : shard.entries;
+    const orderedEntries = orderShardEntries(wasmEntries);
+    if (shard.promotedCold === true || residentHasLoop(orderedEntries)) {
       const wasm = compileWasmResidentShard(
         shard,
         orderedEntries,
@@ -996,9 +1002,12 @@ export function compileResidentShard(
         artifact,
         context,
         buildFallbackSource,
+        isWasmPc,
       );
       if (wasm !== undefined) {
         shard.functions = wasm.functions;
+        shard.wasmCompiled = true;
+        shard.wasmBytes = wasm.bytes;
         shard.signature = Object.freeze([...shard.entries]);
         shard.dirty = false;
         state.stats.compiledShards++;
@@ -1016,6 +1025,8 @@ export function compileResidentShard(
   const compiled = artifactShardFactory(artifact, key, buildFallbackSource);
   const [step, resumeFunction] = compiled.functions;
   shard.functions = { step, resume: resumeFunction };
+  shard.wasmCompiled = false;
+  shard.wasmBytes = 0;
   shard.signature = Object.freeze([...shard.entries]);
   shard.dirty = false;
   // Legacy counters describe shard build sites; artifact stats distinguish source reuse.

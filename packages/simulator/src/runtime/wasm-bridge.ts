@@ -101,8 +101,11 @@ interface PinEntry {
   compiledReactFnIdx: number;
   slot0Intent: readonly ResistorBranch[] | undefined;
   slot0Samples: readonly PinSample[] | undefined;
+  slot0Epoch: number;
   slot1Intent: readonly ResistorBranch[] | undefined;
   slot1Samples: readonly PinSample[] | undefined;
+  slot1Epoch: number;
+  lastLearnedSlot: 0 | 1;
   readonly baseGuardBits: number;
 }
 
@@ -129,6 +132,8 @@ interface TargetState {
 interface ShardHandles {
   readonly handle0: Int32Array;
   readonly handle1: Int32Array;
+  readonly epoch0: Int32Array;
+  readonly epoch1: Int32Array;
 }
 
 function sameSample(a: PinSample, b: PinSample): boolean {
@@ -359,8 +364,11 @@ export function createBoardWasmBridge(
       compiledReactFnIdx: -1,
       slot0Intent: undefined,
       slot0Samples: undefined,
+      slot0Epoch: 0,
       slot1Intent: undefined,
       slot1Samples: undefined,
+      slot1Epoch: 0,
+      lastLearnedSlot: 1,
       baseGuardBits,
     };
     pinEntries[i] = entry;
@@ -516,6 +524,8 @@ export function createBoardWasmBridge(
   let activeShardTable: ShardHandles | undefined;
   let lastStructuralEpoch = -1;
   let lastVersionEpoch = -1;
+  let globalSlotEpoch = 0;
+  let lastGlobalSlotEpoch = -1;
   let lastSyncSucceeded = false;
 
   const getShardTable = (key: object): ShardHandles => {
@@ -524,6 +534,8 @@ export function createBoardWasmBridge(
       table = {
         handle0: new Int32Array(mcuPinCount).fill(-1),
         handle1: new Int32Array(mcuPinCount).fill(-1),
+        epoch0: new Int32Array(mcuPinCount),
+        epoch1: new Int32Array(mcuPinCount),
       };
       shardTables.set(key, table);
     }
@@ -562,9 +574,11 @@ export function createBoardWasmBridge(
     }
 
     const structChanged = board.bridgeStructuralEpoch !== lastStructuralEpoch;
+    const slotEpochChanged = globalSlotEpoch !== lastGlobalSlotEpoch;
     if (
       lastSyncSucceeded &&
       shardKey === activeShardKey &&
+      !slotEpochChanged &&
       !structChanged &&
       board.versionEpochBox[0]! === lastVersionEpoch
     ) {
@@ -584,12 +598,6 @@ export function createBoardWasmBridge(
     if (shardChanged) {
       activeShardKey = shardKey;
       activeShardTable = shardTable;
-      for (let i = 0; i < trackedPins.length; i++) {
-        const pIdx = trackedPins[i]!.mcuPinIdx;
-        const base = pinBaseI32(pIdx);
-        bI32[base + (PIN_OFF_HANDLE0 >>> 2)] = shardTable.handle0[pIdx]!;
-        bI32[base + (PIN_OFF_HANDLE1 >>> 2)] = shardTable.handle1[pIdx]!;
-      }
     }
 
     for (let i = 0; i < targets.length; i++) {
@@ -634,6 +642,18 @@ export function createBoardWasmBridge(
       const entry = trackedPins[i]!;
       const pIdx = entry.mcuPinIdx;
       const base = pinBaseI32(pIdx);
+      if (shardChanged || slotEpochChanged) {
+        if (shardTable.epoch0[pIdx] !== entry.slot0Epoch) {
+          shardTable.handle0[pIdx] = -1;
+          shardTable.epoch0[pIdx] = entry.slot0Epoch;
+        }
+        if (shardTable.epoch1[pIdx] !== entry.slot1Epoch) {
+          shardTable.handle1[pIdx] = -1;
+          shardTable.epoch1[pIdx] = entry.slot1Epoch;
+        }
+        bI32[base + (PIN_OFF_HANDLE0 >>> 2)] = shardTable.handle0[pIdx]!;
+        bI32[base + (PIN_OFF_HANDLE1 >>> 2)] = shardTable.handle1[pIdx]!;
+      }
       const net = entry.net;
       const intent = entry.mcuPin.intent;
       const curSlot = intent === entry.slot0Intent ? 0 : intent === entry.slot1Intent ? 1 : -1;
@@ -690,6 +710,7 @@ export function createBoardWasmBridge(
 
     lastStructuralEpoch = board.bridgeStructuralEpoch;
     lastVersionEpoch = board.versionEpochBox[0]!;
+    lastGlobalSlotEpoch = globalSlotEpoch;
     lastSyncSucceeded = true;
     return true;
   };
@@ -874,9 +895,11 @@ export function createBoardWasmBridge(
     let slot: 0 | 1;
     if (entry.slot0Intent === intent) {
       slot = 0;
+      entry.lastLearnedSlot = 0;
     } else if (entry.slot1Intent === intent) {
       slot = 1;
-    } else if (entry.slot0Intent === undefined || entry.slot1Intent === undefined) {
+      entry.lastLearnedSlot = 1;
+    } else {
       if (entry.mcuPin.intent !== intent) return;
       const samples = resolveSwitchedNetSamplesFast(
         entry.net,
@@ -886,26 +909,35 @@ export function createBoardWasmBridge(
       );
       if (samples === null) return;
       if (entry.slot0Intent === undefined) {
+        slot = 0;
+      } else if (entry.slot1Intent === undefined) {
+        slot = 1;
+      } else {
+        slot = entry.lastLearnedSlot === 0 ? 1 : 0;
+      }
+      if (slot === 0) {
         entry.slot0Intent = intent;
         entry.slot0Samples = samples;
-        slot = 0;
+        entry.slot0Epoch++;
       } else {
         entry.slot1Intent = intent;
         entry.slot1Samples = samples;
-        slot = 1;
+        entry.slot1Epoch++;
       }
-    } else {
-      return;
+      globalSlotEpoch++;
+      entry.lastLearnedSlot = slot;
     }
 
     const shardTable = getShardTable(shardKey);
     if (slot === 0) {
       shardTable.handle0[pinIdx] = handle;
+      shardTable.epoch0[pinIdx] = entry.slot0Epoch;
       if (shardKey === activeShardKey) {
         bI32[pinBaseI32(pinIdx) + (PIN_OFF_HANDLE0 >>> 2)] = handle;
       }
     } else {
       shardTable.handle1[pinIdx] = handle;
+      shardTable.epoch1[pinIdx] = entry.slot1Epoch;
       if (shardKey === activeShardKey) {
         bI32[pinBaseI32(pinIdx) + (PIN_OFF_HANDLE1 >>> 2)] = handle;
       }
@@ -921,9 +953,11 @@ export function createBoardWasmBridge(
     lastSyncSucceeded = false;
   };
 
+  const NO_BRIDGE_ERROR = Object.freeze({ hasError: false, error: undefined });
+
   const takePendingError = (): { readonly hasError: boolean; readonly error: unknown } => {
     const code = bI32[BRIDGE_HDR_ERROR_CODE >>> 2]!;
-    if (code === BRIDGE_ERR_NONE) return { hasError: false, error: undefined };
+    if (code === BRIDGE_ERR_NONE) return NO_BRIDGE_ERROR;
     bI32[BRIDGE_HDR_ERROR_CODE >>> 2] = BRIDGE_ERR_NONE;
     if (code === BRIDGE_ERR_RANGE_OOB) {
       return { hasError: true, error: new RangeError('Memory range is out of bounds') };
