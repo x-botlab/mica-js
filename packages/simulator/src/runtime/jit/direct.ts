@@ -538,6 +538,7 @@ function directBinding(board: JitRuntimeHost, jit: Jit, layout: DirectJitLayout)
     ...(constantPinSamples === undefined ? {} : { constantPinSamples }),
     pc: { name: jit.options.pc, index: states.get(jit.options.pc)! },
     host: true,
+    ...(board.wasmShards ? { wasmShards: true } : {}),
     trackCodeWrites: true,
     trackEntryBlockedStates: true,
     ...(functions === undefined ? {} : { functions }),

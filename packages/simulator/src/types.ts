@@ -479,6 +479,11 @@ export interface BoardOptions {
    * 仅在 `execution: 'throughput'` 时生效，创建期配置错误使用 `INVALID_CONFIGURATION`。
    */
   readonly boardFusion?: boolean;
+  /**
+   * 启用实验性 WebAssembly 热分片后端；省略为 `false`，存在时必须为布尔值。
+   * 仅在 `execution: 'throughput'` 时生效，创建期配置错误使用 `INVALID_CONFIGURATION`。
+   */
+  readonly wasmShards?: boolean;
 }
 export type BoardStatus = 'ready' | 'faulted' | 'disposed';
 export type RuntimePhase =

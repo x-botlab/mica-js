@@ -1,4 +1,9 @@
-import type { DirectJitBinding, DirectJitInstruction, DirectJitPinSample } from '../types.js';
+import type {
+  DirectJitBinding,
+  DirectJitDelay,
+  DirectJitInstruction,
+  DirectJitPinSample,
+} from '../types.js';
 import type {
   MatchPatternIR,
   MemoryRefIR,
@@ -93,6 +98,27 @@ export type ResolveFunction = (name: string) => {
   readonly body: Instruction;
   readonly fn?: DirectFunctionIR;
 };
+
+export interface WasmResistorSite {
+  readonly slot: number;
+  readonly pin: string;
+  readonly resistance: number;
+}
+
+export interface WasmEntrySource {
+  readonly operations: readonly OperationIR[];
+  readonly deadOps: ReadonlySet<OperationIR>;
+  readonly usedValues: UsedValueSet;
+  readonly constBools: ReadonlyMap<number, boolean>;
+  readonly constants: ReadonlyMap<number, Primitive> | undefined;
+  readonly deferPinPublish: boolean;
+  readonly singleWritePins: ReadonlySet<string>;
+  readonly hasBranchRedirect: boolean;
+  readonly requiresBatchFallback: boolean;
+  readonly delay: DirectJitDelay | undefined;
+  readonly resistorSites: ReadonlyMap<OperationIR, WasmResistorSite>;
+  readonly resolvedFunctions: ReadonlyMap<string, NonNullable<ReturnType<ResolveFunction>>>;
+}
 
 export class Instruction {
   readonly readStates = new Set<string>();
@@ -270,6 +296,9 @@ export class Instruction {
   private labels = 0;
   private deferPinPublish = false;
   private singleWritePins: ReadonlySet<string> = new Set();
+  wasmSource?: WasmEntrySource;
+  private wasmResistorSites?: Map<OperationIR, WasmResistorSite> | undefined;
+  private wasmResolvedFunctions?: Map<string, NonNullable<ReturnType<ResolveFunction>>> | undefined;
 
   constructor(
     private readonly binding: DirectJitBinding,
@@ -409,6 +438,11 @@ export class Instruction {
     this.dirtyStates = new Set([this.binding.pc.index]);
     this.checkedBarrierStates = new Set();
     this.pendingBarrierStates.clear();
+    const captureWasm = this.binding.wasmShards === true;
+    if (captureWasm) {
+      this.wasmResistorSites = new Map();
+      this.wasmResolvedFunctions = new Map();
+    }
     const mergedOps = mergeAdjacentIfs(instruction.body.operations, this.writtenLocals);
     const { operations, forwardedReads, constBools } = optimizeStraightLineIR(mergedOps);
     const normalizedBody: RegionIR =
@@ -419,7 +453,8 @@ export class Instruction {
       forwardedReads,
     );
     this.usedValues = findUsedValues(operations, this.deadOps, constBools);
-    if (hasBranchRedirect(normalizedBody)) {
+    const branchRedirect = hasBranchRedirect(normalizedBody);
+    if (branchRedirect) {
       // A redirect inside a branch terminates the instruction from a nested position, while
       // the linear operations after that branch and the tail `elapse` still belong to every
       // path that did not redirect. One labeled body plus a shared duration slot turns the
@@ -498,6 +533,24 @@ export class Instruction {
     this.residentSize = this.computeResidentSize();
     this.statements = statements;
     this.selects = selects;
+    if (captureWasm) {
+      this.wasmSource = {
+        operations,
+        deadOps: this.deadOps,
+        usedValues: this.usedValues,
+        constBools,
+        constants: this.constants,
+        deferPinPublish: this.deferPinPublish,
+        singleWritePins: this.singleWritePins,
+        hasBranchRedirect: branchRedirect,
+        requiresBatchFallback: instruction.requiresBatchFallback === true,
+        delay,
+        resistorSites: this.wasmResistorSites!,
+        resolvedFunctions: this.wasmResolvedFunctions!,
+      };
+      this.wasmResistorSites = undefined;
+      this.wasmResolvedFunctions = undefined;
+    }
     this.deferPinPublish = false;
     this.singleWritePins = new Set();
     return this;
@@ -547,6 +600,7 @@ export class Instruction {
       exitLabel: this.exitLabel,
       exitDuration: this.exitDuration,
       labels: this.labels,
+      wasmSource: this.wasmSource,
     });
     return clone;
   }
@@ -1503,6 +1557,11 @@ export class Instruction {
         )
           return false;
         const rSlot = this.resistorSlot(operation.to.name, resistanceValue);
+        this.wasmResistorSites?.set(operation, {
+          slot: rSlot,
+          pin: operation.to.name,
+          resistance: resistanceValue,
+        });
         this.intentResults.add(operation.result);
         values.set(
           operation.result,
@@ -1705,6 +1764,7 @@ export class Instruction {
       case 'callValue': {
         const compiled = this.resolveFunction?.(operation.name);
         if (!compiled) throw unsupported;
+        this.wasmResolvedFunctions?.set(operation.name, compiled);
         const args = operation.args.map((arg) => {
           if (arg.kind !== 'value') throw unsupported;
           return this.value(arg.value);
@@ -1959,6 +2019,11 @@ export class Instruction {
           folded.value <= 1_000_000_000
         ) {
           const rSlot = this.resistorSlot(operation.to.name, folded.value);
+          this.wasmResistorSites?.set(operation, {
+            slot: rSlot,
+            pin: operation.to.name,
+            resistance: folded.value,
+          });
           assign(
             `(R[${rSlot}] ?? (R[${rSlot}] = ${this.pureHostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${folded.text})))`,
           );

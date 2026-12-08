@@ -51,6 +51,7 @@ export interface BindingFingerprint {
   readonly pcName: string;
   readonly pcIndex: number;
   readonly host: boolean;
+  readonly wasmShards: boolean;
   readonly trackCodeWrites: boolean;
   readonly trackEntryBlockedStates: boolean;
   readonly blockedStates: readonly string[] | undefined;
@@ -83,6 +84,7 @@ interface ArtifactBindingDescriptor {
   readonly pcName: string;
   readonly pcIndex: number;
   readonly host: boolean;
+  readonly wasmShards: boolean;
   readonly trackCodeWrites: boolean;
   readonly trackEntryBlockedStates: boolean;
   readonly blockedStates: readonly string[] | undefined;
@@ -128,6 +130,11 @@ interface ArtifactShardEntry {
   readonly functions: readonly [ResidentStep, ResidentResume | undefined];
 }
 
+export interface ArtifactWasmShardEntry {
+  readonly value: unknown;
+  readonly bytes: number;
+}
+
 export interface ArtifactCacheState {
   /** Append-only values referenced by `C[index]`; replaced only when the cap is exceeded. */
   constants: unknown[];
@@ -143,6 +150,9 @@ export interface ArtifactCacheState {
   /** Exact source key → unbound factory in LRU order. */
   readonly shards: Map<string, ArtifactShardEntry>;
   shardSourceUnits: number;
+  /** Exact key → compiled Wasm shard module & plan in LRU order. */
+  readonly wasmShards: Map<string, ArtifactWasmShardEntry>;
+  wasmShardBytes: number;
   readonly dispatchers: Map<
     number,
     { readonly fn: StatelessSessionDispatcher; readonly bytes: number }
@@ -284,6 +294,7 @@ export interface ResidentShard {
   signature: readonly Instruction[] | undefined;
   dirty: boolean;
   sealed?: boolean;
+  hot?: boolean;
 }
 
 export interface DirectJitCacheState {
@@ -391,6 +402,8 @@ function createArtifactCacheState(): ArtifactCacheState {
     instructionSourceUnits: 0,
     shards: new Map(),
     shardSourceUnits: 0,
+    wasmShards: new Map(),
+    wasmShardBytes: 0,
     dispatchers: new Map(),
     stats: {
       compiledInstructions: 0,
@@ -511,6 +524,8 @@ function resetArtifactConstants(artifact: ArtifactCacheState): void {
   // emission, so drop the source/factory cache with the generation that produced it.
   artifact.shards.clear();
   artifact.shardSourceUnits = 0;
+  artifact.wasmShards.clear();
+  artifact.wasmShardBytes = 0;
 }
 
 /**
@@ -615,6 +630,7 @@ export function artifactBindingContext(
     pcName: fingerprint.pcName,
     pcIndex: fingerprint.pcIndex,
     host: fingerprint.host,
+    wasmShards: fingerprint.wasmShards,
     trackCodeWrites: fingerprint.trackCodeWrites,
     trackEntryBlockedStates: fingerprint.trackEntryBlockedStates,
     blockedStates: sortedNames(fingerprint.blockedStates),
@@ -695,6 +711,7 @@ function sameArtifactBinding(
     (left.pcName === right.pcName &&
       Object.is(left.pcIndex, right.pcIndex) &&
       left.host === right.host &&
+      left.wasmShards === right.wasmShards &&
       left.trackCodeWrites === right.trackCodeWrites &&
       left.trackEntryBlockedStates === right.trackEntryBlockedStates &&
       left.split === right.split &&
@@ -902,6 +919,7 @@ export function bindingFingerprint(binding: DirectJitBinding): BindingFingerprin
     pcName: binding.pc.name,
     pcIndex: binding.pc.index,
     host: binding.host === true,
+    wasmShards: binding.wasmShards === true,
     trackCodeWrites: binding.trackCodeWrites === true,
     trackEntryBlockedStates: binding.trackEntryBlockedStates === true,
     functions: binding.functions === undefined ? undefined : [...binding.functions],
@@ -977,6 +995,7 @@ export function sameBinding(left: BindingFingerprint, right: BindingFingerprint)
     left.pcName === right.pcName &&
     left.pcIndex === right.pcIndex &&
     left.host === right.host &&
+    left.wasmShards === right.wasmShards &&
     left.trackCodeWrites === right.trackCodeWrites &&
     left.trackEntryBlockedStates === right.trackEntryBlockedStates &&
     sameOptionalPairs(left.functions, right.functions) &&

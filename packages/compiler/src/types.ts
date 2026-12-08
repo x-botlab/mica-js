@@ -284,6 +284,8 @@ export interface DirectJitBinding {
   readonly host?: boolean;
   /** Emit a small set of shard functions instead of one monolithic function. */
   readonly split?: boolean;
+  /** Compile eligible looping resident shards to WebAssembly (experimental, default false). */
+  readonly wasmShards?: boolean;
   /** Instructions per split shard; defaults to 48. */
   readonly shardSize?: number;
   /** Summed slot count above which `split` emits shards; defaults to 2048. */

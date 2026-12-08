@@ -367,6 +367,8 @@ export const compileDirectJit: DirectJitCompiler = Object.assign(compileDirectJi
     artifact.instructionSourceUnits = 0;
     artifact.shards.clear();
     artifact.shardSourceUnits = 0;
+    artifact.wasmShards.clear();
+    artifact.wasmShardBytes = 0;
     artifact.dispatchers.clear();
     artifact.stats.clears++;
   },
@@ -2034,6 +2036,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.appendPending(picked);
     const last = this.state.shards[this.state.shards.length - 1];
     if (last !== undefined) {
+      if (sealHot) last.hot = true;
       if (sealHot && totalSize >= STAGING_HOT_SEAL_BYTES) last.sealed = true;
       else if (
         sealCold &&

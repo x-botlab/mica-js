@@ -309,6 +309,8 @@ class BoardRuntime implements Board {
   readonly batchExecution: boolean;
   /** Effective board fusion admission; true in throughput mode unless opted out or blocked by hooks. */
   readonly boardFusion: boolean;
+  /** Opt-in WebAssembly compilation for eligible looping resident shards. */
+  readonly wasmShards: boolean;
   /** CPU execution quantum in integer picoseconds, also used as a JIT batch ceiling. */
   readonly directTracePolicy: ReturnType<typeof captureTracePolicy>;
   readonly cpuQuantum: number;
@@ -347,6 +349,7 @@ class BoardRuntime implements Board {
         'cpuQuantum',
         'batchExecution',
         'boardFusion',
+        'wasmShards',
         'directTracePolicy',
       ]);
       this.checkpointDiagnostics = checkpointDiagnosticsEnabled();
@@ -368,6 +371,10 @@ class BoardRuntime implements Board {
         throw new TypeError('boardFusion must be a boolean');
       let fusionEnabled = requestedBoardFusion && execution === 'throughput';
       this.boardFusion = fusionEnabled;
+      const requestedWasmShards = Object.hasOwn(options, 'wasmShards') ? options.wasmShards : false;
+      if (typeof requestedWasmShards !== 'boolean')
+        throw new TypeError('wasmShards must be a boolean');
+      this.wasmShards = requestedWasmShards && execution === 'throughput';
       this.batchPublications = this.checkpointDiagnostics ? new Map() : undefined;
       this.batchStats = this.checkpointDiagnostics
         ? { process: batchStats(), jit: batchStats() }

@@ -531,6 +531,7 @@ export interface JitRuntimeHost extends Pick<
   current: Instance | undefined;
   readonly execution: 'throughput' | 'precise';
   readonly boardFusion: boolean;
+  readonly wasmShards: boolean;
   readonly constantPinSamples: readonly (ElectricalPin['sample'] | undefined)[];
   readonly switchedNetBySlot: readonly (SwitchedNet | undefined)[];
   readonly fusionSlotNet: Int32Array;

@@ -1,0 +1,103 @@
+import type { DirectJitBinding } from '../../types.js';
+import {
+  type ArtifactBindingContext,
+  type ArtifactCacheState,
+  type ResidentResume,
+  type ResidentShard,
+  type ResidentStep,
+  artifactShardFactory,
+  shardSourceKey,
+} from '../artifacts.js';
+import type { Instruction } from '../instruction.js';
+import { type CompiledWasmShardArtifact, compileWasmShardArtifact } from './compiler.js';
+import { instantiateWasmShard } from './runtime.js';
+
+export type { WasmShardPlan } from './layout.js';
+
+const MAX_ARTIFACT_WASM_SHARDS = 256;
+const MAX_ARTIFACT_WASM_BYTES = 8 * 1024 * 1024;
+
+export interface WasmResidentShardResult {
+  readonly functions: { readonly step: ResidentStep; readonly resume: ResidentResume | undefined };
+  readonly bytes: number;
+  readonly reused: boolean;
+}
+
+/**
+ * Compile eligible looping shard entries into a cached Wasm module and instantiate
+ * a per-session instance with lazy or prebuilt JS shard fallback.
+ */
+export function compileWasmResidentShard(
+  shard: ResidentShard,
+  orderedEntries: readonly Instruction[],
+  binding: DirectJitBinding,
+  artifact: ArtifactCacheState,
+  context: ArtifactBindingContext,
+  buildFallbackSource: () => string,
+): WasmResidentShardResult | undefined {
+  if (orderedEntries.length > 128) return undefined;
+  const wasmKey = shardSourceKey(context, 'shard', shard.id, shard.entries, 'wasm');
+  let entry = artifact.wasmShards.get(wasmKey);
+  let reused = false;
+  if (entry !== undefined) {
+    artifact.wasmShards.delete(wasmKey);
+    artifact.wasmShards.set(wasmKey, entry);
+    reused = true;
+  } else {
+    const compiled = compileWasmShardArtifact(orderedEntries, binding);
+    if (compiled === undefined) return undefined;
+    const bytes = compiled.plan.wasmBytes;
+    if (bytes <= MAX_ARTIFACT_WASM_BYTES) {
+      while (
+        artifact.wasmShards.size >= MAX_ARTIFACT_WASM_SHARDS ||
+        artifact.wasmShardBytes + bytes > MAX_ARTIFACT_WASM_BYTES
+      ) {
+        const oldest = artifact.wasmShards.keys().next().value;
+        if (oldest === undefined) break;
+        const evicted = artifact.wasmShards.get(oldest)!;
+        artifact.wasmShards.delete(oldest);
+        artifact.wasmShardBytes -= evicted.bytes;
+        artifact.stats.evictions++;
+      }
+      entry = { value: compiled, bytes };
+      artifact.wasmShards.set(wasmKey, entry);
+      artifact.wasmShardBytes += bytes;
+    } else {
+      entry = { value: compiled, bytes };
+    }
+  }
+
+  const compiled = entry.value as CompiledWasmShardArtifact;
+  const { module, plan } = compiled;
+
+  const jsKey = shardSourceKey(
+    context,
+    'shard',
+    shard.id,
+    shard.entries,
+    binding.host === true ? 'h' : '-',
+  );
+  let fallbackFunctions: readonly [ResidentStep, ResidentResume | undefined] | undefined;
+  const ensureFallback = (): readonly [ResidentStep, ResidentResume | undefined] => {
+    if (fallbackFunctions === undefined) {
+      fallbackFunctions = artifactShardFactory(artifact, jsKey, buildFallbackSource).functions;
+    }
+    return fallbackFunctions;
+  };
+  if (!plan.allEntriesCovered || !plan.resumableSuffixFree) {
+    ensureFallback();
+  }
+
+  try {
+    const handlers = instantiateWasmShard(
+      module,
+      plan,
+      shard.resumable,
+      () => ensureFallback()[0],
+      () => ensureFallback()[1],
+    );
+    return { functions: handlers, bytes: entry.bytes, reused };
+  } catch {
+    return undefined;
+  }
+}
