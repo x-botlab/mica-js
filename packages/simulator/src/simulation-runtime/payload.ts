@@ -72,13 +72,13 @@ export function payloadMatches(type: PayloadType, payload: unknown): boolean {
 
 /** Copies a byte payload so an RPC transfer never detaches the producer's buffer. */
 export function copyBytePayload(payload: unknown): unknown {
-  if (payload instanceof Uint8Array) return new Uint8Array(payload);
-  return isBytesView(payload) ? payload.slice() : payload;
+  if (isBytesView(payload)) return payload.slice();
+  return payload instanceof Uint8Array ? new Uint8Array(payload) : payload;
 }
 
 /** Snapshots mutable payloads accepted by the prepared topic contract. */
 export function copyPayload(payload: unknown): unknown {
-  if (payload instanceof Uint8Array) return new Uint8Array(payload);
   if (isBytesView(payload)) return payload.slice();
+  if (payload instanceof Uint8Array) return new Uint8Array(payload);
   return typeof payload === 'object' && payload !== null ? { ...payload } : payload;
 }

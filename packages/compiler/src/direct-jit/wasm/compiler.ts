@@ -1,0 +1,4937 @@
+import type { MatchPatternIR, OperationIR, RegionIR, ValueRegionIR } from '@mica-js/device-model';
+import { type Primitive, fold } from '../../analysis.js';
+import type { DirectJitBinding, DirectJitDelay, DirectJitPinSample } from '../../types.js';
+import { isPureEliminableOp, isValueUsed } from '../analysis.js';
+import { type DirectFunctionIR, MAX_TIME, validIndex } from '../helpers.js';
+import type { Instruction, ResolveFunction, WasmEntrySource } from '../instruction.js';
+import {
+  BLOCK_VOID,
+  ByteWriter,
+  OP_BLOCK,
+  OP_BR,
+  OP_BR_IF,
+  OP_BR_TABLE,
+  OP_CALL,
+  OP_DROP,
+  OP_ELSE,
+  OP_END,
+  OP_F64_ABS,
+  OP_F64_ADD,
+  OP_F64_CEIL,
+  OP_F64_CONVERT_I32_S,
+  OP_F64_CONVERT_I32_U,
+  OP_F64_DIV,
+  OP_F64_EQ,
+  OP_F64_FLOOR,
+  OP_F64_GE,
+  OP_F64_GT,
+  OP_F64_LE,
+  OP_F64_LT,
+  OP_F64_MUL,
+  OP_F64_NE,
+  OP_F64_NEG,
+  OP_F64_SQRT,
+  OP_F64_SUB,
+  OP_F64_TRUNC,
+  OP_FC_PREFIX,
+  OP_I32_ADD,
+  OP_I32_AND,
+  OP_I32_EQ,
+  OP_I32_EQZ,
+  OP_I32_GE_S,
+  OP_I32_GE_U,
+  OP_I32_GT_S,
+  OP_I32_GT_U,
+  OP_I32_LE_S,
+  OP_I32_LE_U,
+  OP_I32_LT_S,
+  OP_I32_LT_U,
+  OP_I32_NE,
+  OP_I32_OR,
+  OP_I32_SHL,
+  OP_I32_SHR_S,
+  OP_I32_SHR_U,
+  OP_I32_SUB,
+  OP_I32_WRAP_I64,
+  OP_I32_XOR,
+  OP_I64_TRUNC_SAT_F64_S,
+  OP_I64_TRUNC_SAT_F64_U,
+  OP_IF,
+  OP_LOCAL_GET,
+  OP_LOCAL_SET,
+  OP_LOCAL_TEE,
+  OP_LOOP,
+  OP_RETURN,
+  OP_SELECT,
+  VAL_F64,
+  VAL_I32,
+  type ValType,
+  WasmModuleBuilder,
+} from './encode.js';
+import {
+  FLAG_CUSTOM_WRITE_INTENT,
+  FLAG_FUSED_PENDING,
+  FLAG_HAS_WASM_BRIDGE,
+  FLAG_PUBLISH_PENDING,
+  FLAG_STOP_AFTER,
+  HEADER_DUE_OFFSET,
+  HEADER_FLAGS_OFFSET,
+  HEADER_RET_PC_OFFSET,
+  HEADER_STATUS_OFFSET,
+  HEADER_TIME_OFFSET,
+  STATE_BASE_OFFSET,
+  STATE_KIND_BITS32,
+  STATE_KIND_BOOL,
+  STATE_KIND_I32,
+  STATE_KIND_NUMBER,
+  STATE_KIND_U32,
+  STATUS_DEADLINE,
+  STATUS_FALLBACK,
+  STATUS_INVALIDATED,
+  STATUS_PC,
+  STATUS_RELOAD_FALLBACK,
+  STATUS_STOPPED,
+  type StateValueKind,
+  type WasmConstMemLoad,
+  type WasmHelperMeta,
+  type WasmModuleHandle,
+  type WasmResistorEntry,
+  type WasmShardPlan,
+  getWasmHostApi,
+} from './layout.js';
+
+export interface CompiledWasmShardArtifact {
+  readonly module: WasmModuleHandle;
+  readonly plan: WasmShardPlan;
+}
+
+const REFERENCE_RESULTS = new Set(['bytes', 'record', 'sample', 'intent', 'optional']);
+const SAFE_INT_LIMIT = 9_007_199_254_740_991;
+const TWO_POW_52 = 4_503_599_627_370_496;
+const CODE_STORE_KINDS = ['store8', 'store16le', 'store16be', 'store32le', 'store32be'] as const;
+
+type ValRep = 'f64' | 'i32_s' | 'i32_u' | 'bool' | 'intent';
+
+interface ValueBinding {
+  readonly rep: ValRep;
+  readonly localIndex: number;
+  readonly constNum?: number;
+  readonly constBool?: boolean;
+  readonly emptyIntent?: boolean;
+  readonly constResistorSlot?: number;
+}
+
+interface FoldContext {
+  readonly binding: DirectJitBinding;
+  readonly constants: Map<number, Primitive>;
+  readonly constBools: ReadonlyMap<number, boolean>;
+  readonly foldedNulls: Set<number>;
+  readonly constantSamples: Map<number, DirectJitPinSample>;
+  readonly sampleDerived: Set<number>;
+}
+
+function createFoldContext(binding: DirectJitBinding, source: WasmEntrySource): FoldContext {
+  return {
+    binding,
+    constants: new Map(source.constants),
+    constBools: source.constBools,
+    foldedNulls: new Set(),
+    constantSamples: new Map(),
+    sampleDerived: new Set(),
+  };
+}
+
+function foldStaticOp(ctx: FoldContext, op: OperationIR): boolean {
+  if (!('result' in op)) return false;
+  switch (op.kind) {
+    case 'constant': {
+      const c = op.constant;
+      if (c.kind === 'number' || c.kind === 'bool' || c.kind === 'string') {
+        ctx.constants.set(op.result, c.value);
+        return true;
+      }
+      if (c.kind === 'enum') {
+        ctx.constants.set(op.result, c.member);
+        return true;
+      }
+      return false;
+    }
+    case 'refEqual':
+      if (op.left.kind === 'parameter' || op.right.kind === 'parameter') return false;
+      ctx.constants.set(op.result, op.left.name === op.right.name);
+      return true;
+    case 'readSample': {
+      if (op.pin.kind !== 'pin') return false;
+      const sample = ctx.binding.constantPinSamples?.get(op.pin.name);
+      if (sample === undefined) return false;
+      ctx.constantSamples.set(op.result, sample);
+      return true;
+    }
+    case 'field': {
+      const sample = ctx.constantSamples.get(op.value);
+      if (sample === undefined) return false;
+      ctx.sampleDerived.add(op.result);
+      if (op.field === 'voltage') {
+        if (sample.voltage === null) {
+          ctx.foldedNulls.add(op.result);
+          ctx.constants.set(op.result, null);
+        } else {
+          ctx.constants.set(op.result, sample.voltage);
+        }
+        return true;
+      }
+      if (op.field === 'level') {
+        ctx.constants.set(op.result, sample.level);
+        return true;
+      }
+      if (op.field === 'status') {
+        ctx.constants.set(op.result, sample.status);
+        return true;
+      }
+      return false;
+    }
+    case 'isNone': {
+      if (!ctx.sampleDerived.has(op.value)) return false;
+      ctx.sampleDerived.add(op.result);
+      if (ctx.foldedNulls.has(op.value)) {
+        ctx.constants.set(op.result, true);
+        return true;
+      }
+      const val = ctx.constants.get(op.value);
+      if (val !== undefined) {
+        ctx.constants.set(op.result, false);
+        return true;
+      }
+      return false;
+    }
+    case 'nonNull': {
+      if (!ctx.sampleDerived.has(op.value) || ctx.foldedNulls.has(op.value)) return false;
+      const val = ctx.constants.get(op.value);
+      if (val === undefined || val === null) return false;
+      ctx.sampleDerived.add(op.result);
+      ctx.constants.set(op.result, val);
+      return true;
+    }
+    case 'optional': {
+      if (!ctx.sampleDerived.has(op.value)) return false;
+      ctx.sampleDerived.add(op.result);
+      if (ctx.foldedNulls.has(op.value)) {
+        ctx.foldedNulls.add(op.result);
+        ctx.constants.set(op.result, null);
+        return true;
+      }
+      const val = ctx.constants.get(op.value);
+      if (val !== undefined) {
+        ctx.constants.set(op.result, val);
+        return true;
+      }
+      return false;
+    }
+    case 'unary':
+    case 'binary':
+    case 'numeric': {
+      const existing = ctx.constants.get(op.result);
+      if (existing !== undefined) return true;
+      const folded = fold(op, ctx.constants);
+      if (folded !== undefined) {
+        ctx.constants.set(op.result, folded.value);
+        return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+function foldedBool(ctx: FoldContext, id: number): boolean | undefined {
+  const c = ctx.constants.get(id);
+  if (typeof c === 'boolean') return c;
+  return ctx.constBools.get(id);
+}
+
+function tracksEntryBlockedState(binding: DirectJitBinding, name: string): boolean {
+  return binding.trackEntryBlockedStates === true && binding.entryBlockedStates?.has(name) === true;
+}
+
+function tracksCodeWrite(binding: DirectJitBinding, name: string): boolean {
+  return binding.trackCodeWrites === true && binding.codeMemories?.has(name) === true;
+}
+
+interface ShardCollector {
+  readonly binding: DirectJitBinding;
+  readonly stateSlots: number[];
+  readonly stateLocalMap: Map<number, number>;
+  readonly stateKinds: StateValueKind[];
+  readonly readLocalSet: Set<number>;
+  readonly writtenStateIndices: Set<number>;
+  readonly pinIndices: number[];
+  readonly pinLocalMap: Map<number, number>;
+  readonly hostPinNames: string[];
+  readonly hostPinMap: Map<string, number>;
+  readonly resistorMap: Map<number, number>;
+  readonly resistors: WasmResistorEntry[];
+  readonly helperMap: Map<string, number>;
+  readonly helpers: WasmHelperMeta[];
+  readonly helperRawList: {
+    readonly name: string;
+    readonly compiled: NonNullable<ReturnType<ResolveFunction>>;
+    readonly paramKinds: readonly StateValueKind[];
+    readonly returnKind: StateValueKind | undefined;
+    readonly touchedSlots: readonly number[];
+    readonly writtenMemIndices: readonly number[];
+  }[];
+  readonly messageMap: Map<string, number>;
+  readonly messages: string[];
+}
+
+function ensureStateLocal(
+  collector: ShardCollector,
+  slot: number,
+  kind: StateValueKind,
+  isRead: boolean,
+  isWrite: boolean,
+): number {
+  let local = collector.stateLocalMap.get(slot);
+  if (local === undefined) {
+    local = collector.stateSlots.length;
+    collector.stateSlots.push(slot);
+    collector.stateKinds.push(kind);
+    collector.stateLocalMap.set(slot, local);
+  } else if (collector.stateKinds[local] !== kind) {
+    throw new TypeError('State kind conflict');
+  }
+  if (isRead) collector.readLocalSet.add(local);
+  if (isWrite) collector.writtenStateIndices.add(slot);
+  return local;
+}
+
+interface GuardedCallMatch {
+  readonly preamble: readonly OperationIR[];
+  readonly condId: number;
+  readonly retId: number | undefined;
+  readonly condOp: Extract<OperationIR, { kind: 'if' }>;
+}
+
+function matchGuardedCall(
+  op: Extract<OperationIR, { kind: 'call' | 'callValue' }>,
+  compiled: NonNullable<ReturnType<ResolveFunction>>,
+  binding: DirectJitBinding,
+): GuardedCallMatch | undefined {
+  const fn = compiled.fn;
+  if (fn === undefined) return undefined;
+  const ops = fn.body.operations;
+  if (ops.length < 2 || ops.length > 32) return undefined;
+  const tail = ops[ops.length - 1]!;
+  let retId: number | undefined;
+  if (op.kind === 'callValue') {
+    if (tail.kind !== 'returnValue') return undefined;
+    retId = tail.value;
+  } else if (tail.kind !== 'return') {
+    return undefined;
+  }
+  const guardOp = ops[ops.length - 2]!;
+  if (guardOp.kind !== 'if' || guardOp.no !== undefined || guardOp.yes.operations.length < 4) {
+    return undefined;
+  }
+  const preamble = ops.slice(0, ops.length - 2);
+  const defined = new Set<number>();
+
+  const validateRegion = (vr: ValueRegionIR): boolean => {
+    if (vr.type.kind !== 'number' && vr.type.kind !== 'bool') return false;
+    const bodyOps = vr.body.operations;
+    const last = bodyOps[bodyOps.length - 1];
+    if (last?.kind !== 'yield') return false;
+    for (let i = 0; i < bodyOps.length - 1; i++) {
+      if (!validateOp(bodyOps[i]!, false)) return false;
+    }
+    return defined.has(last.value);
+  };
+
+  const validateOp = (item: OperationIR, allowParam: boolean): boolean => {
+    switch (item.kind) {
+      case 'parameter': {
+        if (!allowParam) return false;
+        const param = fn.params[item.index];
+        const arg = op.args[item.index];
+        if (
+          !param ||
+          (param.type.kind !== 'number' && param.type.kind !== 'bool') ||
+          arg?.kind !== 'value'
+        ) {
+          return false;
+        }
+        defined.add(item.result);
+        return true;
+      }
+      case 'constant':
+        if (item.constant.kind !== 'number' && item.constant.kind !== 'bool') return false;
+        defined.add(item.result);
+        return true;
+      case 'read':
+        if (
+          item.resource !== 'state' ||
+          (item.type.kind !== 'number' && item.type.kind !== 'bool') ||
+          !validIndex(binding.states.get(item.name))
+        ) {
+          return false;
+        }
+        defined.add(item.result);
+        return true;
+      case 'unary':
+        if (
+          (item.type.kind !== 'number' && item.type.kind !== 'bool') ||
+          !isSupportedUnary(item.operator) ||
+          !defined.has(item.value)
+        ) {
+          return false;
+        }
+        defined.add(item.result);
+        return true;
+      case 'binary':
+        if (
+          (item.type.kind !== 'number' && item.type.kind !== 'bool') ||
+          !isSupportedBinary(item.operator) ||
+          !defined.has(item.left) ||
+          !defined.has(item.right)
+        ) {
+          return false;
+        }
+        defined.add(item.result);
+        return true;
+      case 'numeric':
+        if (!isSupportedNumeric(item.builtin) || !item.args.every((id) => defined.has(id))) {
+          return false;
+        }
+        defined.add(item.result);
+        return true;
+      case 'and':
+      case 'or':
+        if (!defined.has(item.left) || !validateRegion(item.right)) return false;
+        defined.add(item.result);
+        return true;
+      case 'select':
+        if (
+          (item.type.kind !== 'number' && item.type.kind !== 'bool') ||
+          !defined.has(item.condition) ||
+          !validateRegion(item.yes) ||
+          !validateRegion(item.no)
+        ) {
+          return false;
+        }
+        defined.add(item.result);
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  for (const item of preamble) {
+    if (!validateOp(item, true)) return undefined;
+  }
+  if (!defined.has(guardOp.condition)) return undefined;
+  if (retId !== undefined && !defined.has(retId)) return undefined;
+  return { preamble, condId: guardOp.condition, retId, condOp: guardOp };
+}
+
+function isSupportedUnary(op: string): boolean {
+  return op === 'positive' || op === 'negate' || op === 'not' || op === 'bitNot';
+}
+
+function isSupportedBinary(op: string): boolean {
+  return (
+    op === 'add' ||
+    op === 'subtract' ||
+    op === 'multiply' ||
+    op === 'divide' ||
+    op === 'remainder' ||
+    op === 'power' ||
+    op === 'lessThan' ||
+    op === 'lessThanOrEqual' ||
+    op === 'greaterThan' ||
+    op === 'greaterThanOrEqual' ||
+    op === 'equal' ||
+    op === 'notEqual' ||
+    op === 'bitAnd' ||
+    op === 'bitOr' ||
+    op === 'bitXor' ||
+    op === 'shiftLeft' ||
+    op === 'shiftRight' ||
+    op === 'shiftRightUnsigned'
+  );
+}
+
+function isSupportedNumeric(builtin: string): boolean {
+  return (
+    builtin === 'isNaN' ||
+    builtin === 'isFinite' ||
+    builtin === 'isInteger' ||
+    builtin === 'isSafeInteger' ||
+    builtin === 'abs' ||
+    builtin === 'floor' ||
+    builtin === 'ceil' ||
+    builtin === 'trunc' ||
+    builtin === 'sqrt' ||
+    builtin === 'round' ||
+    builtin === 'min' ||
+    builtin === 'max' ||
+    builtin === 'pow'
+  );
+}
+
+interface EntryMeta {
+  readonly entry: Instruction;
+  readonly source: WasmEntrySource;
+  readonly fold: FoldContext;
+  readonly delay: DirectJitDelay | undefined;
+  readonly readsTime: boolean;
+  readonly dynamicDuration: boolean;
+  readonly writesDynamicPc: boolean;
+  readonly hasPause: boolean;
+  readonly resumeId: number;
+  readonly hasStateReloadOp: boolean;
+  readonly writtenStateSlots: ReadonlySet<number>;
+  readonly helperWrittenSlots: ReadonlySet<number>;
+  readonly writtenMemories: ReadonlySet<number>;
+  readonly barrierStates: readonly [number, number][];
+  readonly barrierMemories: readonly [number, number][];
+}
+
+function analyzeEntryForWasm(
+  entry: Instruction,
+  collector: ShardCollector,
+  isHelperCallsHost: (body: Instruction) => boolean,
+): EntryMeta | undefined {
+  const source = entry.wasmSource;
+  if (
+    source === undefined ||
+    entry.isolated ||
+    entry.suffix.length > 0 ||
+    source.requiresBatchFallback
+  ) {
+    return undefined;
+  }
+
+  const { binding } = collector;
+  // Save rollback point for collector? Simpler: validate on a staging snapshot or validate pure first!
+  // We validate against a local transaction and only merge into shard collector if the entire entry passes.
+  const pendingStates: { slot: number; kind: StateValueKind; read: boolean; write: boolean }[] = [];
+  const stateSnapshot = new Map<number, StateValueKind>();
+  for (let i = 0; i < collector.stateSlots.length; i++) {
+    stateSnapshot.set(collector.stateSlots[i]!, collector.stateKinds[i]!);
+  }
+  const addState = (slot: number, kind: StateValueKind, read: boolean, write: boolean): boolean => {
+    const existing = stateSnapshot.get(slot);
+    if (existing !== undefined && existing !== kind) return false;
+    stateSnapshot.set(slot, kind);
+    pendingStates.push({ slot, kind, read, write });
+    return true;
+  };
+
+  if (!addState(binding.pc.index, STATE_KIND_NUMBER, false, true)) return undefined;
+
+  let delay: DirectJitDelay | undefined;
+  if (
+    source.delay !== undefined &&
+    validIndex(source.delay.counter) &&
+    validIndex(source.delay.cycles)
+  ) {
+    delay = source.delay;
+    if (!addState(delay.counter, STATE_KIND_NUMBER, true, true)) return undefined;
+    if (delay.pending !== undefined) {
+      if (
+        !validIndex(delay.pending.state) ||
+        !validIndex(delay.pending.period) ||
+        !validIndex(delay.pending.active)
+      ) {
+        return undefined;
+      }
+      if (!addState(delay.pending.state, STATE_KIND_NUMBER, true, true)) return undefined;
+      if (!addState(delay.pending.period, STATE_KIND_NUMBER, true, false)) return undefined;
+    }
+  }
+
+  const foldCtx = createFoldContext(binding, source);
+  const localKinds = new Map<number, StateValueKind>();
+  const refSet = new Set<number>();
+  const writtenMemories = new Set<number>();
+  const writtenStateSlots = new Set<number>([binding.pc.index]);
+  const helperWrittenSlots = new Set<number>();
+  const pendingPins: number[] = [];
+  const pendingHostPins: string[] = [];
+  const pendingResistors: WasmResistorEntry[] = [];
+  const pendingHelpers: {
+    readonly name: string;
+    readonly compiled: NonNullable<ReturnType<ResolveFunction>>;
+    readonly paramKinds: StateValueKind[];
+    readonly returnKind: StateValueKind | undefined;
+    readonly touchedSlots: number[];
+    readonly writtenMemIndices: number[];
+  }[] = [];
+  const pendingMessages: string[] = [];
+  let readsTime = false;
+  let dynamicDuration = false;
+  let writesDynamicPc = false;
+  let hasStateReloadOp = false;
+  let hasDuration = false;
+  let stopSeen = false;
+
+  const checkRegion = (region: RegionIR, allowYield: boolean): boolean => {
+    for (const op of region.operations) {
+      if (source.deadOps.has(op)) continue;
+      if ('result' in op && !isValueUsed(source.usedValues, op.result) && isPureEliminableOp(op)) {
+        continue;
+      }
+      foldStaticOp(foldCtx, op);
+      if ('result' in op) {
+        const k = op.type.kind;
+        if (REFERENCE_RESULTS.has(k)) refSet.add(op.result);
+      }
+
+      switch (op.kind) {
+        case 'constant': {
+          const c = op.constant;
+          if (
+            c.kind !== 'number' &&
+            c.kind !== 'bool' &&
+            c.kind !== 'string' &&
+            c.kind !== 'enum'
+          ) {
+            return false;
+          }
+          if (c.kind === 'string' || c.kind === 'enum') {
+            // Only acceptable if consumed by something folded (already folded ops or dead ops);
+            // live consumers that don't fold will reject below.
+          }
+          break;
+        }
+        case 'unary':
+          if (!isSupportedUnary(op.operator)) return false;
+          if (op.type.kind !== 'number' && op.type.kind !== 'bool') return false;
+          break;
+        case 'binary':
+          if (!isSupportedBinary(op.operator)) return false;
+          if (op.type.kind !== 'number' && op.type.kind !== 'bool') return false;
+          if (
+            (op.operator === 'equal' || op.operator === 'notEqual') &&
+            (refSet.has(op.left) || refSet.has(op.right))
+          ) {
+            if (!foldCtx.constants.has(op.result)) return false;
+          }
+          break;
+        case 'numeric':
+          if (!isSupportedNumeric(op.builtin)) return false;
+          break;
+        case 'refEqual':
+          if (op.left.kind === 'parameter' || op.right.kind === 'parameter') return false;
+          break;
+        case 'readSample':
+          if (op.pin.kind !== 'pin' || !foldCtx.constantSamples.has(op.result)) return false;
+          break;
+        case 'field':
+        case 'isNone':
+        case 'nonNull':
+        case 'optional':
+          if (!foldCtx.constants.has(op.result) && !foldCtx.foldedNulls.has(op.result)) {
+            return false;
+          }
+          break;
+        case 'now':
+          readsTime = true;
+          break;
+        case 'read': {
+          if (op.resource !== 'state') return false;
+          const idx = binding.states.get(op.name);
+          if (!validIndex(idx)) return false;
+          if (op.type.kind !== 'number' && op.type.kind !== 'bool') return false;
+          const kind = op.type.kind === 'bool' ? STATE_KIND_BOOL : STATE_KIND_NUMBER;
+          if (!addState(idx, kind, true, false)) return false;
+          break;
+        }
+        case 'write': {
+          const idx = binding.states.get(op.name);
+          if (!validIndex(idx)) return false;
+          if (
+            binding.entryBlockedStates?.has(op.name) &&
+            !tracksEntryBlockedState(binding, op.name)
+          ) {
+            return false;
+          }
+          if (op.name === binding.pc.name) writesDynamicPc = true;
+          writtenStateSlots.add(idx);
+          // Determine value kind from constants/type isn't directly on write op; defer kind check using value type tracking during second pass?
+          // Better: infer value kind or check below! For now, record write and check kind during local pre-type pass.
+          break;
+        }
+        case 'local': {
+          if (op.type.kind !== 'number' && op.type.kind !== 'bool') return false;
+          localKinds.set(op.local, op.type.kind === 'bool' ? STATE_KIND_BOOL : STATE_KIND_NUMBER);
+          break;
+        }
+        case 'localRead':
+        case 'localWrite':
+          if (!localKinds.has(op.local)) return false;
+          break;
+        case 'load8':
+        case 'load16le':
+        case 'load16be':
+        case 'load32le':
+        case 'load32be': {
+          if (op.memory.kind !== 'memory') return false;
+          const idx = binding.memories.get(op.memory.name);
+          if (!validIndex(idx)) return false;
+          break;
+        }
+        case 'store8':
+        case 'store16le':
+        case 'store16be':
+        case 'store32le':
+        case 'store32be': {
+          if (op.memory.kind !== 'memory') return false;
+          const idx = binding.memories.get(op.memory.name);
+          if (!validIndex(idx)) return false;
+          if (
+            binding.entryBlockedMemories?.has(op.memory.name) &&
+            !tracksCodeWrite(binding, op.memory.name)
+          ) {
+            return false;
+          }
+          writtenMemories.add(idx);
+          if (tracksCodeWrite(binding, op.memory.name)) {
+            readsTime = true;
+            hasStateReloadOp = true;
+          }
+          break;
+        }
+        case 'resistor': {
+          if (op.to.kind !== 'pin') return false;
+          const site = source.resistorSites.get(op);
+          if (site !== undefined) {
+            pendingResistors.push({ slot: site.slot, pin: site.pin, resistance: site.resistance });
+          } else {
+            pendingHostPins.push(op.to.name);
+            readsTime = true;
+          }
+          break;
+        }
+        case 'combineIntents':
+          break;
+        case 'writeIntent': {
+          if (op.pin.kind !== 'pin') return false;
+          const pinIdx = binding.pins?.get(op.pin.name);
+          if (validIndex(pinIdx)) {
+            pendingPins.push(pinIdx);
+          } else {
+            pendingHostPins.push(op.pin.name);
+            hasStateReloadOp = true;
+          }
+          readsTime = true;
+          break;
+        }
+        case 'assert': {
+          const c = foldedBool(foldCtx, op.condition);
+          if (c === true) break;
+          readsTime = true;
+          hasStateReloadOp = true;
+          if (op.message !== undefined) {
+            const msgOps = op.message.body.operations;
+            const last = msgOps[msgOps.length - 1];
+            if (
+              msgOps.length !== 2 ||
+              msgOps[0]?.kind !== 'constant' ||
+              msgOps[0].constant.kind !== 'string' ||
+              last?.kind !== 'yield'
+            ) {
+              return false;
+            }
+            pendingMessages.push(msgOps[0].constant.value);
+          }
+          break;
+        }
+        case 'if': {
+          const cond = foldedBool(foldCtx, op.condition);
+          if (cond !== undefined) {
+            const live = cond ? op.yes : op.no;
+            if (live && !checkRegion(live, allowYield)) return false;
+          } else {
+            if (!checkRegion(op.yes, allowYield)) return false;
+            if (op.no && !checkRegion(op.no, allowYield)) return false;
+          }
+          break;
+        }
+        case 'select': {
+          if (op.type.kind !== 'number' && op.type.kind !== 'bool' && op.type.kind !== 'intent') {
+            return false;
+          }
+          const cond = foldedBool(foldCtx, op.condition);
+          if (cond !== undefined) {
+            const live = cond ? op.yes.body : op.no.body;
+            if (!checkRegion(live, true)) return false;
+          } else {
+            if (!checkRegion(op.yes.body, true)) return false;
+            if (!checkRegion(op.no.body, true)) return false;
+          }
+          break;
+        }
+        case 'and':
+        case 'or': {
+          const last = op.right.body.operations[op.right.body.operations.length - 1];
+          if (last?.kind !== 'yield') return false;
+          if (!checkRegion(op.right.body, true)) return false;
+          break;
+        }
+        case 'match': {
+          if (!op.arms.length && !op.otherwise) return false;
+          for (const arm of op.arms) {
+            if ('result' in arm.body) return false;
+            const pat = arm.pattern;
+            if (pat.kind !== 'number' && pat.kind !== 'bool') {
+              return false;
+            }
+            if (!checkRegion(arm.body, allowYield)) return false;
+          }
+          if ('result' in op) return false;
+          if (op.otherwise && !checkRegion(op.otherwise, allowYield)) return false;
+          break;
+        }
+        case 'call':
+        case 'callValue': {
+          const compiled = source.resolvedFunctions.get(op.name);
+          if (!compiled || compiled.fn === undefined) return false;
+          if (op.args.length > 4 || op.args.some((arg) => arg.kind !== 'value')) return false;
+          const fn = compiled.fn;
+          const paramKinds: StateValueKind[] = [];
+          for (const p of fn.params) {
+            if (p.type.kind === 'number') paramKinds.push(STATE_KIND_NUMBER);
+            else if (p.type.kind === 'bool') paramKinds.push(STATE_KIND_BOOL);
+            else return false;
+          }
+          let returnKind: StateValueKind | undefined;
+          if (op.kind === 'callValue') {
+            if (fn.returns?.kind === 'number') returnKind = STATE_KIND_NUMBER;
+            else if (fn.returns?.kind === 'bool') returnKind = STATE_KIND_BOOL;
+            else return false;
+          }
+          for (const name of compiled.body.writeStates) {
+            if (binding.entryBlockedStates?.has(name) && !tracksEntryBlockedState(binding, name)) {
+              return false;
+            }
+            const idx = binding.states.get(name);
+            if (!validIndex(idx)) return false;
+            writtenStateSlots.add(idx);
+          }
+          const writtenMemIndices: number[] = [];
+          for (const name of compiled.body.writeMemories) {
+            if (binding.entryBlockedMemories?.has(name) && !tracksCodeWrite(binding, name)) {
+              return false;
+            }
+            const idx = binding.memories.get(name);
+            if (!validIndex(idx)) return false;
+            writtenMemories.add(idx);
+            if (!writtenMemIndices.includes(idx)) writtenMemIndices.push(idx);
+          }
+          const touchedSlots: number[] = [];
+          for (const name of compiled.body.readStates) {
+            const idx = binding.states.get(name);
+            if (!validIndex(idx)) return false;
+            if (!touchedSlots.includes(idx)) touchedSlots.push(idx);
+          }
+          hasStateReloadOp = true;
+          for (const name of compiled.body.writeStates) {
+            const idx = binding.states.get(name);
+            if (idx !== undefined) {
+              helperWrittenSlots.add(idx);
+              if (!touchedSlots.includes(idx)) touchedSlots.push(idx);
+            }
+          }
+          const callsHostFn = isHelperCallsHost(compiled.body);
+          if (callsHostFn || compiled.body.writeStates.has(binding.pc.name)) {
+            writesDynamicPc = true;
+          }
+          const guarded = !callsHostFn ? matchGuardedCall(op, compiled, binding) : undefined;
+          if (guarded !== undefined) {
+            const scanGuardedRegion = (ops: readonly OperationIR[]): boolean => {
+              for (const gop of ops) {
+                if (gop.kind === 'read' && gop.resource === 'state') {
+                  const idx = binding.states.get(gop.name)!;
+                  const kind = gop.type.kind === 'bool' ? STATE_KIND_BOOL : STATE_KIND_NUMBER;
+                  if (!addState(idx, kind, true, false)) return false;
+                  helperWrittenSlots.add(idx);
+                } else if (gop.kind === 'and' || gop.kind === 'or') {
+                  if (!scanGuardedRegion(gop.right.body.operations)) return false;
+                } else if (gop.kind === 'select') {
+                  if (
+                    !scanGuardedRegion(gop.yes.body.operations) ||
+                    !scanGuardedRegion(gop.no.body.operations)
+                  ) {
+                    return false;
+                  }
+                }
+              }
+              return true;
+            };
+            if (!scanGuardedRegion(guarded.preamble)) return false;
+          }
+          pendingHelpers.push({
+            name: op.name,
+            compiled,
+            paramKinds,
+            returnKind,
+            touchedSlots,
+            writtenMemIndices,
+          });
+          break;
+        }
+        case 'elapse':
+          hasDuration = true;
+          if (!foldCtx.constants.has(op.duration)) dynamicDuration = true;
+          break;
+        case 'redirect':
+          hasDuration = true;
+          writesDynamicPc = true;
+          if (!foldCtx.constants.has(op.delay)) dynamicDuration = true;
+          break;
+        case 'stop':
+          stopSeen = true;
+          break;
+        case 'yield':
+          if (!allowYield && region !== bodyRegion) return false;
+          hasDuration = true;
+          break;
+        default:
+          return false;
+      }
+    }
+    return true;
+  };
+
+  // Validate state kinds on `write` operations properly: track value types across SSA ids.
+  const valueKinds = new Map<number, StateValueKind>();
+  const recordValueTypes = (region: RegionIR): boolean => {
+    for (const op of region.operations) {
+      if (source.deadOps.has(op)) continue;
+      if ('result' in op && !isValueUsed(source.usedValues, op.result) && isPureEliminableOp(op)) {
+        continue;
+      }
+      if ('result' in op && 'type' in op) {
+        if (op.type.kind === 'bool') valueKinds.set(op.result, STATE_KIND_BOOL);
+        else if (op.type.kind === 'number') valueKinds.set(op.result, STATE_KIND_NUMBER);
+      }
+      switch (op.kind) {
+        case 'write': {
+          const idx = binding.states.get(op.name)!;
+          const vKind = valueKinds.get(op.value) ?? STATE_KIND_NUMBER;
+          if (!addState(idx, vKind, false, true)) return false;
+          break;
+        }
+        case 'if': {
+          const cond = foldedBool(foldCtx, op.condition);
+          if (cond !== undefined) {
+            const live = cond ? op.yes : op.no;
+            if (live && !recordValueTypes(live)) return false;
+          } else {
+            if (!recordValueTypes(op.yes)) return false;
+            if (op.no && !recordValueTypes(op.no)) return false;
+          }
+          break;
+        }
+        case 'select': {
+          const cond = foldedBool(foldCtx, op.condition);
+          if (cond !== undefined) {
+            const live = cond ? op.yes.body : op.no.body;
+            if (!recordValueTypes(live)) return false;
+          } else {
+            if (!recordValueTypes(op.yes.body)) return false;
+            if (!recordValueTypes(op.no.body)) return false;
+          }
+          break;
+        }
+        case 'and':
+        case 'or':
+          if (!recordValueTypes(op.right.body)) return false;
+          break;
+        case 'match':
+          for (const arm of op.arms) if (!recordValueTypes(arm.body)) return false;
+          if (op.otherwise && !recordValueTypes(op.otherwise)) return false;
+          break;
+        default:
+          break;
+      }
+    }
+    return true;
+  };
+
+  const bodyRegion: RegionIR = { operations: source.operations };
+  if (!checkRegion(bodyRegion, false)) return undefined;
+  if (!recordValueTypes(bodyRegion)) return undefined;
+  if (!hasDuration && !stopSeen) return undefined;
+
+  if (delay !== undefined && delay.pending !== undefined) {
+    const activeKind = stateSnapshot.get(delay.pending.active) ?? STATE_KIND_NUMBER;
+    if (!addState(delay.pending.active, activeKind, true, false)) return undefined;
+  }
+
+  // Merge validated state/resource requirements into the shard collector.
+  try {
+    for (const s of pendingStates) {
+      ensureStateLocal(collector, s.slot, s.kind, s.read, s.write);
+    }
+  } catch {
+    return undefined;
+  }
+
+  for (const pinIdx of pendingPins) {
+    if (!collector.pinLocalMap.has(pinIdx)) {
+      collector.pinLocalMap.set(pinIdx, collector.pinIndices.length);
+      collector.pinIndices.push(pinIdx);
+    }
+  }
+  for (const pinName of pendingHostPins) {
+    if (!collector.hostPinMap.has(pinName)) {
+      collector.hostPinMap.set(pinName, collector.hostPinNames.length);
+      collector.hostPinNames.push(pinName);
+    }
+  }
+  for (const r of pendingResistors) {
+    if (!collector.resistorMap.has(r.slot)) {
+      collector.resistorMap.set(r.slot, collector.resistors.length);
+      collector.resistors.push(r);
+    }
+  }
+  for (const h of pendingHelpers) {
+    if (!collector.helperMap.has(h.name)) {
+      const idx = collector.helpers.length;
+      collector.helperMap.set(h.name, idx);
+      collector.helperRawList.push(h);
+      // placeholder meta; finalized after all shard state slots are assigned
+      collector.helpers.push({
+        run: h.compiled.run,
+        paramKinds: h.paramKinds,
+        returnKind: h.returnKind,
+        callsHost: false,
+        usesTime: h.compiled.body.readStates.size > 0, // overwritten in finalization
+        touchedLocalIndices: [],
+        writtenMemIndices: h.writtenMemIndices,
+      });
+    }
+  }
+  for (const msg of pendingMessages) {
+    if (!collector.messageMap.has(msg)) {
+      collector.messageMap.set(msg, collector.messages.length);
+      collector.messages.push(msg);
+    }
+  }
+
+  // Compute static entry barrier masks matching Instruction.emitBarrier
+  const computeBarrier = (
+    written: ReadonlySet<number>,
+    names: ReadonlySet<string> | undefined,
+    slots: ReadonlyMap<string, number>,
+    skip: (name: string) => boolean,
+  ): [number, number][] => {
+    if (!names?.size || !written.size) return [];
+    const words = new Map<number, number>();
+    for (const name of names) {
+      if (skip(name)) continue;
+      const idx = slots.get(name);
+      if (validIndex(idx) && written.has(idx)) {
+        const w = idx >>> 5;
+        words.set(w, ((words.get(w) ?? 0) | (1 << (idx & 31))) >>> 0);
+      }
+    }
+    return [...words].sort(([a], [b]) => a - b);
+  };
+
+  return {
+    entry,
+    source,
+    fold: foldCtx,
+    delay,
+    readsTime,
+    dynamicDuration,
+    writesDynamicPc,
+    hasPause: entry.duration !== undefined && !entry.stop && !entry.isolated,
+    resumeId: entry.resumeId,
+    hasStateReloadOp,
+    writtenStateSlots,
+    helperWrittenSlots,
+    writtenMemories,
+    barrierStates: computeBarrier(
+      writtenStateSlots,
+      binding.entryBlockedStates,
+      binding.states,
+      (name) => tracksEntryBlockedState(binding, name),
+    ),
+    barrierMemories: computeBarrier(
+      writtenMemories,
+      binding.entryBlockedMemories,
+      binding.memories,
+      (name) => tracksCodeWrite(binding, name),
+    ),
+  };
+}
+
+/** Compiler context for emitting the single Wasm `step` function across eligible entries. */
+class WasmStepEmitter {
+  readonly code = new ByteWriter(8192);
+  readonly localTypes: ValType[] = [];
+  // Params: 0 = pc (f64), 1 = deadline (f64)
+  readonly paramCount = 2;
+
+  // Fixed scratch locals per function invocation
+  readonly lTime: number;
+  readonly lFlags: number;
+  readonly lPc: number;
+  readonly lDue: number;
+  readonly lExitDur: number;
+  readonly lResumeId: number;
+  readonly lElapseDyn: number;
+  readonly lCheckPcFlag: number;
+  readonly lTmpI32: number;
+  readonly lTmpI32B: number;
+  readonly lTmpF64: number;
+  readonly lTmpF64B: number;
+  readonly lRounds: number;
+  readonly lDispatchIdx: number;
+  readonly lExitStatus: number;
+  readonly lState: number[] = [];
+  readonly lDirty: number[] = [];
+  readonly lPinCache: number[] = [];
+
+  // Per-entry allocatable pools (recycled between shard entries and scopes)
+  private readonly freeF64: number[] = [];
+  private readonly freeI32: number[] = [];
+  private readonly localLive: boolean[] = [];
+  private localScopes: { f64: number[]; i32: number[] }[] = [];
+  private ssaUseCounts = new Map<number, number>();
+  private readonly ssaNonInt32Uses = new Set<number>();
+  private trackingSsaUses = false;
+  private readonly pcToOrderedIndex = new Map<number, number>();
+
+  // Per-entry dirty/barrier tracking
+  private readonly dirtyStates = new Set<number>();
+  private readonly checkedBarrierStates = new Set<number>();
+  private readonly pendingBarrierStates = new Map<number, number>();
+  private values = new Map<number, ValueBinding>();
+  private locals = new Map<number, { localIndex: number; kind: StateValueKind }>();
+  private controlStack: ('block' | 'if' | 'loop')[] = [];
+  private exitDepthTarget = -1;
+
+  constructor(
+    private readonly collector: ShardCollector,
+    private readonly dirtyBaseOffset: number,
+    private readonly dirtyWords: number,
+    private readonly readLocalIndices: readonly number[],
+    private readonly writtenLocalIndices: readonly number[],
+    private readonly bsBaseOffset: number,
+    private readonly bsWords: number,
+    private readonly bmBaseOffset: number,
+    private readonly bmWords: number,
+    private readonly constMemBaseOffset: number,
+    private readonly constMemMap: ReadonlyMap<string, number>,
+    private readonly imports: {
+      readonly toInt32Slow: number;
+      readonly checkPc: number;
+      readonly checkDuration: number;
+      readonly throwTimeRange: number;
+      readonly checkBoolean: number;
+      readonly mathRem: number;
+      readonly mathPow: number;
+      readonly mathRound: number;
+      readonly mathMin: number;
+      readonly mathMax: number;
+      readonly memLoad: number;
+      readonly memStore: number;
+      readonly writeCode: number;
+      readonly writePinFast: number;
+      readonly writePinWasm: number;
+      readonly writePin: number;
+      readonly writeHostPin: number;
+      readonly hostAssert: number;
+      readonly settleFusedFast: number;
+      readonly settleFusedWasm: number;
+      readonly settleFusedFull: number;
+      readonly finishCheckpoint: number;
+      readonly pauseInline: number;
+      readonly resistorDyn: number;
+      readonly combineDynReset: number;
+      readonly combineDynPush: number;
+      readonly combineDynFinish: number;
+      readonly callHelper: number;
+    },
+  ) {
+    this.lTime = this.addFixedLocal(VAL_F64);
+    this.lFlags = this.addFixedLocal(VAL_I32);
+    this.lPc = this.addFixedLocal(VAL_F64);
+    this.lDue = this.addFixedLocal(VAL_F64);
+    this.lExitDur = this.addFixedLocal(VAL_F64);
+    this.lResumeId = this.addFixedLocal(VAL_I32);
+    this.lElapseDyn = this.addFixedLocal(VAL_I32);
+    this.lCheckPcFlag = this.addFixedLocal(VAL_I32);
+    this.lTmpI32 = this.addFixedLocal(VAL_I32);
+    this.lTmpI32B = this.addFixedLocal(VAL_I32);
+    this.lTmpF64 = this.addFixedLocal(VAL_F64);
+    this.lTmpF64B = this.addFixedLocal(VAL_F64);
+    this.lRounds = this.addFixedLocal(VAL_F64);
+    this.lDispatchIdx = this.addFixedLocal(VAL_I32);
+    this.lExitStatus = this.addFixedLocal(VAL_I32);
+    for (let i = 0; i < collector.stateKinds.length; i++) {
+      this.lState.push(
+        this.addFixedLocal(collector.stateKinds[i] === STATE_KIND_NUMBER ? VAL_F64 : VAL_I32),
+      );
+    }
+    for (let w = 0; w < dirtyWords; w++) {
+      this.lDirty.push(this.addFixedLocal(VAL_I32));
+    }
+    for (let p = 0; p < collector.pinIndices.length; p++) {
+      this.lPinCache.push(this.addFixedLocal(VAL_I32));
+    }
+  }
+
+  private addFixedLocal(t: ValType): number {
+    const idx = this.paramCount + this.localTypes.length;
+    this.localTypes.push(t);
+    return idx;
+  }
+
+  private allocLocal(t: ValType): number {
+    const pool = t === VAL_F64 ? this.freeF64 : this.freeI32;
+    const reused = pool.pop();
+    const idx = reused !== undefined ? reused : this.addFixedLocal(t);
+    this.localLive[idx] = true;
+    const scope = this.localScopes[this.localScopes.length - 1];
+    if (scope !== undefined) {
+      if (t === VAL_F64) scope.f64.push(idx);
+      else scope.i32.push(idx);
+    }
+    return idx;
+  }
+
+  private releaseLocal(idx: number, t: ValType): void {
+    if (idx < 0 || !this.localLive[idx]) return;
+    this.localLive[idx] = false;
+    if (t === VAL_F64) this.freeF64.push(idx);
+    else this.freeI32.push(idx);
+  }
+
+  private pushLocalScope(): void {
+    this.localScopes.push({ f64: [], i32: [] });
+  }
+
+  private popLocalScope(): void {
+    const scope = this.localScopes.pop();
+    if (scope === undefined) return;
+    for (let i = 0; i < scope.f64.length; i++) this.releaseLocal(scope.f64[i]!, VAL_F64);
+    for (let i = 0; i < scope.i32.length; i++) this.releaseLocal(scope.i32[i]!, VAL_I32);
+  }
+
+  private resetEntryLocals(): void {
+    while (this.localScopes.length > 0) this.popLocalScope();
+    this.values = new Map();
+    this.locals = new Map();
+    this.ssaUseCounts.clear();
+    this.ssaNonInt32Uses.clear();
+    this.trackingSsaUses = false;
+  }
+
+  private countEntrySsaUses(meta: EntryMeta): void {
+    this.ssaUseCounts.clear();
+    this.ssaNonInt32Uses.clear();
+    const bumpInt32 = (id: number): void => {
+      this.ssaUseCounts.set(id, (this.ssaUseCounts.get(id) ?? 0) + 1);
+    };
+    const bump = (id: number): void => {
+      this.ssaUseCounts.set(id, (this.ssaUseCounts.get(id) ?? 0) + 1);
+      this.ssaNonInt32Uses.add(id);
+    };
+    const visitRegion = (region: RegionIR): void => {
+      for (const op of region.operations) {
+        if (meta.source.deadOps.has(op)) continue;
+        if (
+          'result' in op &&
+          !isValueUsed(meta.source.usedValues, op.result) &&
+          isPureEliminableOp(op)
+        ) {
+          continue;
+        }
+        switch (op.kind) {
+          case 'write':
+            bump(op.value);
+            break;
+          case 'unary':
+            if (op.operator === 'bitNot') bumpInt32(op.value);
+            else bump(op.value);
+            break;
+          case 'binary':
+            if (
+              op.operator === 'bitAnd' ||
+              op.operator === 'bitOr' ||
+              op.operator === 'bitXor' ||
+              op.operator === 'shiftLeft' ||
+              op.operator === 'shiftRight' ||
+              op.operator === 'shiftRightUnsigned'
+            ) {
+              bumpInt32(op.left);
+              bumpInt32(op.right);
+            } else {
+              bump(op.left);
+              bump(op.right);
+            }
+            break;
+          case 'numeric':
+            for (const a of op.args) bump(a);
+            break;
+          case 'local':
+            bump(op.initial);
+            break;
+          case 'localWrite':
+            bump(op.value);
+            break;
+          case 'load8':
+          case 'load16le':
+          case 'load16be':
+          case 'load32le':
+          case 'load32be':
+            bump(op.offset);
+            break;
+          case 'store8':
+          case 'store16le':
+          case 'store16be':
+          case 'store32le':
+          case 'store32be':
+            bump(op.offset);
+            bump(op.value);
+            break;
+          case 'resistor':
+            bump(op.resistance);
+            break;
+          case 'combineIntents':
+            for (const v of op.values) bump(v);
+            break;
+          case 'writeIntent':
+            bump(op.value);
+            break;
+          case 'assert':
+            bump(op.condition);
+            break;
+          case 'if':
+            bump(op.condition);
+            visitRegion(op.yes);
+            if (op.no) visitRegion(op.no);
+            break;
+          case 'select':
+            bump(op.condition);
+            visitRegion(op.yes.body);
+            visitRegion(op.no.body);
+            break;
+          case 'and':
+          case 'or':
+            bump(op.left);
+            visitRegion(op.right.body);
+            break;
+          case 'match':
+            bump(op.value);
+            for (const arm of op.arms) visitRegion(arm.body);
+            if (op.otherwise) visitRegion(op.otherwise);
+            break;
+          case 'call':
+          case 'callValue':
+            for (const arg of op.args) {
+              if (arg.kind === 'value') bump(arg.value);
+            }
+            break;
+          case 'redirect':
+            bump(op.target);
+            bump(op.delay);
+            break;
+          case 'elapse':
+            bump(op.duration);
+            break;
+          case 'yield':
+            bump(op.value);
+            break;
+          default:
+            break;
+        }
+      }
+    };
+    visitRegion({ operations: meta.source.operations });
+  }
+
+  private branchDepthToExit(): number {
+    return this.controlStack.length - 1 - this.exitDepthTarget;
+  }
+
+  private pushControl(kind: 'block' | 'if' | 'loop', resultType: number = BLOCK_VOID): void {
+    this.code.u8(kind === 'block' ? OP_BLOCK : kind === 'loop' ? OP_LOOP : OP_IF);
+    this.code.u8(resultType);
+    this.controlStack.push(kind);
+  }
+
+  private emitElse(): void {
+    this.code.u8(OP_ELSE);
+  }
+
+  private popControl(): void {
+    this.code.u8(OP_END);
+    this.controlStack.pop();
+  }
+
+  private getStateOffset(localIdx: number): number {
+    return STATE_BASE_OFFSET + localIdx * 8;
+  }
+
+  private emitLoadStateLocal(localIdx: number): void {
+    const kind = this.collector.stateKinds[localIdx]!;
+    this.code.i32Const(this.getStateOffset(localIdx));
+    if (kind === STATE_KIND_U32 || kind === STATE_KIND_I32 || kind === STATE_KIND_BITS32) {
+      this.code.i32Load(0, 2);
+    } else {
+      this.code.f64Load(0, 3);
+      if (kind === STATE_KIND_BOOL) {
+        this.code.f64Const(0);
+        this.code.u8(OP_F64_NE);
+      }
+    }
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lState[localIdx]!);
+  }
+
+  private emitStoreStateLocal(localIdx: number): void {
+    const kind = this.collector.stateKinds[localIdx]!;
+    this.code.i32Const(this.getStateOffset(localIdx));
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lState[localIdx]!);
+    if (kind === STATE_KIND_U32 || kind === STATE_KIND_I32 || kind === STATE_KIND_BITS32) {
+      this.code.i32Store(0, 2);
+    } else {
+      if (kind === STATE_KIND_BOOL) {
+        this.code.u8(OP_F64_CONVERT_I32_U);
+      }
+      this.code.f64Store(0, 3);
+    }
+  }
+
+  private emitReloadReadStates(): void {
+    for (let i = 0; i < this.readLocalIndices.length; i++) {
+      this.emitLoadStateLocal(this.readLocalIndices[i]!);
+    }
+  }
+
+  private emitFlushWrittenStates(): void {
+    for (let i = 0; i < this.writtenLocalIndices.length; i++) {
+      this.emitStoreStateLocal(this.writtenLocalIndices[i]!);
+    }
+  }
+
+  private emitFlushDirtyWords(): void {
+    for (let w = 0; w < this.dirtyWords; w++) {
+      this.code.i32Const(this.dirtyBaseOffset + w * 4);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lDirty[w]!);
+      this.code.i32Store(0, 2);
+    }
+  }
+
+  private emitZeroDirtyWords(): void {
+    for (let w = 0; w < this.dirtyWords; w++) {
+      this.code.i32Const(0);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lDirty[w]!);
+    }
+  }
+
+  private emitReloadDirtyWords(): void {
+    for (let w = 0; w < this.dirtyWords; w++) {
+      this.code.i32Const(this.dirtyBaseOffset + w * 4);
+      this.code.i32Load(0, 2);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lDirty[w]!);
+    }
+  }
+
+  private emitZeroPinCache(): void {
+    for (let p = 0; p < this.lPinCache.length; p++) {
+      this.code.i32Const(0);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lPinCache[p]!);
+    }
+  }
+
+  private emitMarkStateDirty(localIdx: number): void {
+    const w = localIdx >>> 5;
+    const bit = 1 << (localIdx & 31);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDirty[w]!);
+    this.code.i32Const(bit);
+    this.code.u8(OP_I32_OR);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lDirty[w]!);
+  }
+
+  private emitFlushPendingBarriers(): void {
+    if (this.pendingBarrierStates.size === 0) return;
+    const entries = [...this.pendingBarrierStates].sort(([a], [b]) => a - b);
+    this.pendingBarrierStates.clear();
+    for (const [word, mask] of entries) {
+      if (word >= this.bsWords) continue;
+      this.code.i32Const(this.bsBaseOffset + word * 4);
+      this.code.i32Load(0, 2);
+      this.code.i32Const(mask);
+      this.code.u8(OP_I32_AND);
+      this.pushControl('if');
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lFlags);
+      this.code.i32Const(FLAG_PUBLISH_PENDING);
+      this.code.u8(OP_I32_OR);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lFlags);
+      this.popControl();
+    }
+  }
+
+  private emitFullSyncOut(): void {
+    this.code.i32Const(HEADER_TIME_OFFSET);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTime);
+    this.code.f64Store(0, 3);
+
+    this.code.i32Const(HEADER_FLAGS_OFFSET);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Store(0, 2);
+
+    this.emitFlushDirtyWords();
+    this.emitFlushWrittenStates();
+  }
+
+  private emitSubsetSyncOut(localIndices: readonly number[], syncTime: boolean): void {
+    if (syncTime) {
+      this.code.i32Const(HEADER_TIME_OFFSET);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lTime);
+      this.code.f64Store(0, 3);
+    }
+
+    this.code.i32Const(HEADER_FLAGS_OFFSET);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Store(0, 2);
+
+    this.emitFlushDirtyWords();
+    for (let i = 0; i < localIndices.length; i++) {
+      this.emitStoreStateLocal(localIndices[i]!);
+    }
+  }
+
+  private emitHeaderSyncIn(reloadTime: boolean): void {
+    if (reloadTime) {
+      this.code.i32Const(HEADER_TIME_OFFSET);
+      this.code.f64Load(0, 3);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lTime);
+    }
+    this.code.i32Const(HEADER_FLAGS_OFFSET);
+    this.code.i32Load(0, 2);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lFlags);
+  }
+
+  private emitValueOnStack(id: number, foldCtx: FoldContext): ValueBinding {
+    const bound = this.values.get(id);
+    if (bound !== undefined) {
+      if (bound.constNum !== undefined) {
+        this.code.f64Const(bound.constNum);
+      } else if (bound.constBool !== undefined) {
+        this.code.i32Const(bound.constBool ? 1 : 0);
+      } else if (bound.emptyIntent) {
+        this.code.i32Const(0);
+      } else if (bound.constResistorSlot !== undefined) {
+        this.code.i32Const(bound.constResistorSlot + 1);
+      } else {
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(bound.localIndex);
+        if (this.trackingSsaUses && bound.localIndex >= 0 && bound.rep !== 'intent') {
+          const rem = (this.ssaUseCounts.get(id) ?? 0) - 1;
+          this.ssaUseCounts.set(id, rem);
+          if (rem === 0) {
+            this.releaseLocal(bound.localIndex, bound.rep === 'f64' ? VAL_F64 : VAL_I32);
+          }
+        }
+      }
+      return bound;
+    }
+    const folded = foldCtx.constants.get(id);
+    if (typeof folded === 'number') {
+      this.code.f64Const(folded);
+      return { rep: 'f64', localIndex: -1, constNum: folded };
+    }
+    if (typeof folded === 'boolean') {
+      this.code.i32Const(folded ? 1 : 0);
+      return { rep: 'bool', localIndex: -1, constBool: folded };
+    }
+    const cb = foldCtx.constBools.get(id);
+    if (cb !== undefined) {
+      this.code.i32Const(cb ? 1 : 0);
+      return { rep: 'bool', localIndex: -1, constBool: cb };
+    }
+    throw new TypeError(`Missing Wasm value ${id}`);
+  }
+
+  private emitCoerceTop(fromRep: ValRep, target: 'f64' | 'i32' | 'bool'): void {
+    if (target === 'f64') {
+      if (fromRep === 'i32_s') this.code.u8(OP_F64_CONVERT_I32_S);
+      else if (fromRep === 'i32_u' || fromRep === 'bool') this.code.u8(OP_F64_CONVERT_I32_U);
+      return;
+    }
+    if (target === 'i32') {
+      if (fromRep === 'f64') {
+        this.code.u8(OP_LOCAL_TEE);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_F64_ABS);
+        this.code.f64Const(TWO_POW_52);
+        this.code.u8(OP_F64_LT);
+        this.code.u8(OP_IF);
+        this.code.u8(VAL_I32);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_FC_PREFIX);
+        this.code.u32(OP_I64_TRUNC_SAT_F64_S);
+        this.code.u8(OP_I32_WRAP_I64);
+        this.code.u8(OP_ELSE);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_CALL);
+        this.code.u32(this.imports.toInt32Slow);
+        this.code.u8(OP_END);
+      }
+      return;
+    }
+    // target === 'bool'
+    if (fromRep === 'bool') return;
+    if (fromRep === 'i32_s' || fromRep === 'i32_u') {
+      this.code.i32Const(0);
+      this.code.u8(OP_I32_NE);
+      return;
+    }
+    if (fromRep === 'f64') {
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lTmpF64);
+      this.emitFullSyncOut();
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lTmpF64);
+      this.code.u8(OP_CALL);
+      this.code.u32(this.imports.checkBoolean);
+    }
+  }
+
+  private bindComputed(id: number, rep: ValRep, keepConst = false): void {
+    if (keepConst) {
+      // unused
+    }
+    const valType: ValType = rep === 'f64' ? VAL_F64 : VAL_I32;
+    const localIndex = this.allocLocal(valType);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(localIndex);
+    this.values.set(id, { rep, localIndex });
+  }
+
+  private emitAsF64(id: number, foldCtx: FoldContext): void {
+    const b = this.values.get(id);
+    if (b === undefined) {
+      const folded = foldCtx.constants.get(id);
+      if (typeof folded === 'number') {
+        this.code.f64Const(folded);
+        return;
+      }
+      const cb = typeof folded === 'boolean' ? folded : foldCtx.constBools.get(id);
+      if (cb !== undefined) {
+        this.code.f64Const(cb ? 1 : 0);
+        return;
+      }
+    }
+    const emitted = this.emitValueOnStack(id, foldCtx);
+    this.emitCoerceTop(emitted.rep, 'f64');
+  }
+
+  private emitAsInt32(id: number, foldCtx: FoldContext): void {
+    const b = this.values.get(id);
+    const num = b?.constNum ?? foldCtx.constants.get(id);
+    if (typeof num === 'number') {
+      this.code.i32Const(num | 0);
+      return;
+    }
+    const bl = b?.constBool ?? foldCtx.constBools.get(id);
+    if (typeof bl === 'boolean') {
+      this.code.i32Const(bl ? 1 : 0);
+      return;
+    }
+    const emitted = this.emitValueOnStack(id, foldCtx);
+    this.emitCoerceTop(emitted.rep, 'i32');
+  }
+
+  private emitAsBool(id: number, foldCtx: FoldContext): void {
+    const cb = foldedBool(foldCtx, id);
+    if (cb !== undefined) {
+      this.code.i32Const(cb ? 1 : 0);
+      return;
+    }
+    const emitted = this.emitValueOnStack(id, foldCtx);
+    this.emitCoerceTop(emitted.rep, 'bool');
+  }
+
+  private emitAsIntent(id: number, foldCtx: FoldContext): void {
+    const emitted = this.emitValueOnStack(id, foldCtx);
+    if (emitted.rep !== 'intent') throw new TypeError('Expected intent value');
+  }
+
+  private emitExitViaFlush(status: number): void {
+    this.code.i32Const(status);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lExitStatus);
+    this.code.u8(OP_BR);
+    this.code.u32(this.controlStack.length - 1);
+  }
+
+  emitShard(entries: readonly EntryMeta[], orderedPcsSorted: readonly number[]): Uint8Array {
+    void orderedPcsSorted;
+    this.pcToOrderedIndex.clear();
+    for (let i = 0; i < entries.length; i++) {
+      this.pcToOrderedIndex.set(entries[i]!.entry.pcValue, i);
+    }
+    // Initialize shard-level lTime, lFlags, lPc and read states into Wasm locals
+    this.code.i32Const(HEADER_TIME_OFFSET);
+    this.code.f64Load(0, 3);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lTime);
+
+    this.code.i32Const(HEADER_FLAGS_OFFSET);
+    this.code.i32Load(0, 2);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lFlags);
+
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(0); // param pc
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lPc);
+
+    this.emitReloadReadStates();
+
+    this.code.i32Const(-1);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lDispatchIdx);
+
+    // Outer shared flush-and-exit block + dispatch loop
+    this.pushControl('block'); // $exit_flush (controlStack[0] -> br target = controlStack.length - 1)
+    this.pushControl('loop'); // $loop (controlStack[1] -> br target = controlStack.length - 2)
+
+    const N = entries.length;
+    // Inside $loop: create [$elapse_slow, $bad_pc, $out_of_shard, $case_N-1, ..., $case_0] then br_table
+    this.pushControl('block'); // $elapse_slow (controlStack[2] -> br target = controlStack.length - 3)
+    this.pushControl('block'); // $bad_pc (controlStack[3] -> br target = controlStack.length - 4)
+    this.pushControl('block'); // $out_of_shard (target index = N)
+    for (let i = N - 1; i >= 0; i--) {
+      this.pushControl('block'); // $case_i (target index = i)
+    }
+
+    // Binary search tree over sorted PCs -> $dispatchIdx in 0..N (skipped on static in-shard edges)
+    const sorted = entries
+      .map((meta, orderedIndex) => ({ pc: meta.entry.pcValue, orderedIndex }))
+      .sort((a, b) => a.pc - b.pc);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDispatchIdx);
+    this.code.i32Const(0);
+    this.code.u8(OP_I32_LT_S);
+    this.pushControl('if');
+    this.emitPcDispatchSearch(sorted, 0, sorted.length - 1, N);
+    this.popControl();
+
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDispatchIdx);
+    this.code.u8(OP_BR_TABLE);
+    this.code.u32(N); // vec length
+    for (let i = 0; i < N; i++) this.code.u32(i);
+    this.code.u32(N); // default -> $out_of_shard
+
+    for (let i = 0; i < N; i++) {
+      this.popControl(); // ends $case_i block -> lands here when branched to i
+      const meta = entries[i]!;
+      const fallthroughPc = i + 1 < N ? entries[i + 1]!.entry.pcValue : undefined;
+      this.emitEntryCase(meta, fallthroughPc, i === N - 1);
+    }
+
+    this.popControl(); // ends $out_of_shard
+    this.emitExitViaFlush(STATUS_PC);
+
+    this.popControl(); // ends $bad_pc (lTmpF64 holds non-finite PC)
+    this.emitFullSyncOut();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTmpF64);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.checkPc);
+    this.code.u8(OP_DROP);
+    this.emitExitViaFlush(STATUS_PC);
+
+    this.popControl(); // ends $elapse_slow
+    this.emitSharedElapseSlow();
+
+    this.popControl(); // ends $loop
+    this.popControl(); // ends $exit_flush
+
+    // Shared exit flush epilogue reached by $exit_flush
+    this.emitFullSyncOut();
+    this.code.i32Const(HEADER_RET_PC_OFFSET);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lPc);
+    this.code.f64Store(0, 3);
+    this.code.i32Const(HEADER_STATUS_OFFSET);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lExitStatus);
+    this.code.i32Store(0, 2);
+    this.code.u8(OP_RETURN);
+
+    return new Uint8Array(0);
+  }
+
+  private emitPcDispatchSearch(
+    sorted: readonly { readonly pc: number; readonly orderedIndex: number }[],
+    lo: number,
+    hi: number,
+    missIdx: number,
+  ): void {
+    if (lo === hi) {
+      const item = sorted[lo]!;
+      this.code.i32Const(item.orderedIndex);
+      this.code.i32Const(missIdx);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lPc);
+      this.code.f64Const(item.pc);
+      this.code.u8(OP_F64_EQ);
+      this.code.u8(OP_SELECT);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lDispatchIdx);
+      return;
+    }
+    const mid = (lo + hi) >>> 1;
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lPc);
+    this.code.f64Const(sorted[mid]!.pc);
+    this.code.u8(OP_F64_LE);
+    this.pushControl('if');
+    this.emitPcDispatchSearch(sorted, lo, mid, missIdx);
+    this.emitElse();
+    this.emitPcDispatchSearch(sorted, mid + 1, hi, missIdx);
+    this.popControl();
+  }
+
+  private emitEntryCase(
+    meta: EntryMeta,
+    fallthroughPc: number | undefined,
+    isLastCase: boolean,
+  ): void {
+    this.resetEntryLocals();
+    this.pushLocalScope();
+    this.countEntrySsaUses(meta);
+    this.trackingSsaUses = true;
+    try {
+      this.emitEntryCaseBody(meta, fallthroughPc, isLastCase);
+    } finally {
+      this.trackingSsaUses = false;
+      this.popLocalScope();
+    }
+  }
+
+  private emitEntryCaseBody(
+    meta: EntryMeta,
+    fallthroughPc: number | undefined,
+    isLastCase: boolean,
+  ): void {
+    this.dirtyStates.clear();
+    this.checkedBarrierStates.clear();
+    this.pendingBarrierStates.clear();
+    this.exitDepthTarget = -1;
+
+    const { entry, source, fold: foldCtx } = meta;
+    const { binding } = this.collector;
+    const pcLocal = this.collector.stateLocalMap.get(binding.pc.index)!;
+
+    // 1. Entry barriers (BS/BM)
+    for (const [word, mask] of meta.barrierStates) {
+      if (word >= this.bsWords) continue;
+      this.code.i32Const(this.bsBaseOffset + word * 4);
+      this.code.i32Load(0, 2);
+      this.code.i32Const(mask);
+      this.code.u8(OP_I32_AND);
+      this.pushControl('if');
+      this.emitExitViaFlush(STATUS_FALLBACK);
+      this.popControl();
+    }
+    for (const [word, mask] of meta.barrierMemories) {
+      if (word >= this.bmWords) continue;
+      this.code.i32Const(this.bmBaseOffset + word * 4);
+      this.code.i32Load(0, 2);
+      this.code.i32Const(mask);
+      this.code.u8(OP_I32_AND);
+      this.pushControl('if');
+      this.emitExitViaFlush(STATUS_FALLBACK);
+      this.popControl();
+    }
+
+    // 2. Delay-loop folding guard
+    if (meta.delay !== undefined) {
+      const d = meta.delay;
+      const counterLocal = this.collector.stateLocalMap.get(d.counter)!;
+      const counterState = this.lState[counterLocal]!;
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(counterState);
+      this.code.f64Const(1);
+      this.code.u8(OP_F64_GT);
+      this.pushControl('if');
+      // rounds = min(counter - 1, floor((deadline - shardTime) / cycles))
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(counterState);
+      this.code.f64Const(1);
+      this.code.u8(OP_F64_SUB);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(1); // deadline
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lTime);
+      this.code.u8(OP_F64_SUB);
+      this.code.f64Const(d.cycles);
+      this.code.u8(OP_F64_DIV);
+      this.code.u8(OP_F64_FLOOR);
+      // JS Math.min(a, NaN) -> NaN, Math.min(NaN, b) -> NaN (Wasm f64.min matches!)
+      this.code.u8(0xa4); // f64.min
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lRounds);
+
+      if (d.pending !== undefined) {
+        const activeLocal = this.collector.stateLocalMap.get(d.pending.active)!;
+        const periodLocal = this.collector.stateLocalMap.get(d.pending.period)!;
+        const stateLocal = this.collector.stateLocalMap.get(d.pending.state)!;
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lState[activeLocal]!);
+        if (this.collector.stateKinds[activeLocal] !== STATE_KIND_BOOL) {
+          this.code.f64Const(0);
+          this.code.u8(OP_F64_NE);
+        }
+        this.pushControl('if');
+        // remaining = max(0, period - state)
+        this.code.f64Const(0);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lState[periodLocal]!);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lState[stateLocal]!);
+        this.code.u8(OP_F64_SUB);
+        this.code.u8(0xa5); // f64.max
+        this.code.u8(OP_LOCAL_TEE);
+        this.code.u32(this.lTmpF64);
+        this.code.f64Const(0);
+        this.code.u8(OP_F64_GT);
+        this.pushControl('if', VAL_F64);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.f64Const(1);
+        this.code.u8(OP_F64_SUB);
+        this.code.f64Const(d.cycles);
+        this.code.u8(OP_F64_DIV);
+        this.code.u8(OP_F64_FLOOR);
+        this.emitElse();
+        this.code.f64Const(0);
+        this.popControl();
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lRounds);
+        this.code.u8(0xa4); // f64.min
+        this.code.u8(OP_LOCAL_SET);
+        this.code.u32(this.lRounds);
+        this.popControl();
+      }
+
+      // if (rounds > 0)
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lRounds);
+      this.code.f64Const(0);
+      this.code.u8(OP_F64_GT);
+      this.pushControl('if');
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lTime);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lRounds);
+      this.code.f64Const(d.cycles);
+      this.code.u8(OP_F64_MUL);
+      this.code.u8(OP_F64_ADD);
+      this.code.u8(OP_LOCAL_TEE);
+      this.code.u32(this.lTime);
+      this.code.f64Const(MAX_TIME);
+      this.code.u8(OP_F64_GT);
+      this.pushControl('if');
+      this.emitFullSyncOut();
+      this.code.u8(OP_CALL);
+      this.code.u32(this.imports.throwTimeRange);
+      this.popControl();
+
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(counterState);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lRounds);
+      this.code.u8(OP_F64_SUB);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(counterState);
+      this.emitMarkStateDirty(counterLocal);
+
+      if (d.pending !== undefined) {
+        const stateLocal = this.collector.stateLocalMap.get(d.pending.state)!;
+        const pState = this.lState[stateLocal]!;
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(pState);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lRounds);
+        this.code.f64Const(d.cycles);
+        this.code.u8(OP_F64_MUL);
+        this.code.u8(OP_F64_ADD);
+        this.code.u8(OP_LOCAL_SET);
+        this.code.u32(pState);
+        this.emitMarkStateDirty(stateLocal);
+      }
+      this.popControl();
+
+      // if (shardTime >= deadline) { shardTime = deadline; return "deadline"; }
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lTime);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(1); // deadline
+      this.code.u8(OP_F64_GE);
+      this.pushControl('if');
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(1);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lTime);
+      this.emitExitViaFlush(STATUS_DEADLINE);
+      this.popControl();
+      this.popControl();
+    }
+
+    // 3. Implicit PC write
+    this.code.f64Const(entry.nextPcValue);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lState[pcLocal]!);
+    this.emitMarkStateDirty(pcLocal);
+    this.dirtyStates.add(binding.pc.index);
+
+    // 4. Emit body operations
+    if (source.hasBranchRedirect) {
+      const ops = source.operations;
+      const tail = ops[ops.length - 1]!;
+      this.exitDepthTarget = this.controlStack.length;
+      this.pushControl('block'); // $exit_redirect
+      for (let idx = 0; idx < ops.length; idx++) {
+        const op = ops[idx]!;
+        if (source.deadOps.has(op)) continue;
+        if (op.kind === 'elapse') {
+          this.emitFlushPendingBarriers();
+          this.emitAsF64(op.duration, foldCtx);
+          this.code.u8(OP_LOCAL_SET);
+          this.code.u32(this.lExitDur);
+        } else {
+          this.emitOperation(op, meta);
+        }
+      }
+      this.emitFlushPendingBarriers();
+      this.popControl(); // $exit_redirect
+      this.exitDepthTarget = -1;
+
+      const dynamic = tail.kind === 'elapse' ? !foldCtx.constants.has(tail.duration) : true;
+      this.emitElapseBranchToSlow(meta, dynamic);
+      return;
+    }
+
+    let terminated: 'elapse' | 'stop' | undefined;
+    let dynamicDur = false;
+    let zeroDur = false;
+    let staticDur = 0;
+    for (const op of source.operations) {
+      if (source.deadOps.has(op)) continue;
+      if (op.kind === 'elapse') {
+        this.emitFlushPendingBarriers();
+        const foldedDur = foldCtx.constants.get(op.duration);
+        if (typeof foldedDur === 'number') {
+          if (foldedDur === 0) {
+            zeroDur = true;
+          } else {
+            staticDur = foldedDur;
+          }
+        } else {
+          dynamicDur = true;
+          this.emitAsF64(op.duration, foldCtx);
+          this.code.u8(OP_LOCAL_SET);
+          this.code.u32(this.lExitDur);
+        }
+        terminated = 'elapse';
+      } else if (op.kind === 'redirect') {
+        this.emitFlushPendingBarriers();
+        this.emitRedirectTargetAndPc(op.target, meta);
+        const foldedDur = foldCtx.constants.get(op.delay);
+        if (typeof foldedDur === 'number') {
+          if (foldedDur === 0) {
+            zeroDur = true;
+          } else {
+            staticDur = foldedDur;
+          }
+        } else {
+          dynamicDur = true;
+          this.emitAsF64(op.delay, foldCtx);
+          this.code.u8(OP_LOCAL_SET);
+          this.code.u32(this.lExitDur);
+        }
+        terminated = 'elapse';
+      } else if (op.kind === 'yield') {
+        this.emitFlushPendingBarriers();
+        zeroDur = true;
+        terminated = 'elapse';
+      } else if (op.kind === 'stop') {
+        this.emitFlushPendingBarriers();
+        terminated = 'stop';
+        break;
+      } else {
+        this.emitOperation(op, meta);
+      }
+    }
+    this.emitFlushPendingBarriers();
+
+    if (terminated === 'stop') {
+      this.emitExitViaFlush(STATUS_STOPPED);
+      return;
+    }
+
+    if (!zeroDur) {
+      if (dynamicDur) {
+        this.emitElapseBranchToSlow(meta, true);
+      } else {
+        this.emitStaticElapseFastOrSlow(meta, staticDur, fallthroughPc, isLastCase);
+      }
+      return;
+    } else {
+      // Zero-duration checkpoint: stopAfterInstruction returns "invalidated" directly (no checkpoint).
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lFlags);
+      this.code.i32Const(FLAG_STOP_AFTER);
+      this.code.u8(OP_I32_AND);
+      this.pushControl('if');
+      this.emitExitViaFlush(STATUS_INVALIDATED);
+      this.popControl();
+
+      // if (fusedPending && !settleFusedFull(shardTime)) flags |= FLAG_PUBLISH_PENDING
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lFlags);
+      this.code.i32Const(FLAG_FUSED_PENDING);
+      this.code.u8(OP_I32_AND);
+      this.pushControl('if');
+      this.emitFullSyncOut();
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lTime);
+      this.code.u8(OP_CALL);
+      this.code.u32(this.imports.settleFusedFull);
+      this.code.i32Const(0);
+      this.code.u8(OP_I32_LT_S);
+      this.pushControl('if');
+      this.code.i32Const(HEADER_STATUS_OFFSET);
+      this.code.i32Const(STATUS_RELOAD_FALLBACK);
+      this.code.i32Store(0, 2);
+      this.code.u8(OP_RETURN);
+      this.popControl();
+      this.emitHeaderSyncIn(true);
+      this.emitZeroDirtyWords();
+      this.emitZeroPinCache();
+      this.emitReloadReadStates();
+      this.popControl();
+
+      // if (publishPending && finishCheckpoint(deadline, false) !== true) return "invalidated" / reload
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lFlags);
+      this.code.i32Const(FLAG_PUBLISH_PENDING);
+      this.code.u8(OP_I32_AND);
+      this.pushControl('if');
+      this.emitFullSyncOut();
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(1);
+      this.code.i32Const(0);
+      this.code.u8(OP_CALL);
+      this.code.u32(this.imports.finishCheckpoint);
+      this.code.u8(OP_LOCAL_TEE);
+      this.code.u32(this.lTmpI32);
+      this.code.i32Const(0);
+      this.code.u8(OP_I32_LE_S);
+      this.pushControl('if');
+      this.code.i32Const(HEADER_STATUS_OFFSET);
+      this.code.i32Const(STATUS_RELOAD_FALLBACK);
+      this.code.i32Const(STATUS_INVALIDATED);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lTmpI32);
+      this.code.i32Const(0);
+      this.code.u8(OP_I32_LT_S);
+      this.code.u8(OP_SELECT);
+      this.code.i32Store(0, 2);
+      this.code.u8(OP_RETURN);
+      this.popControl();
+      this.emitHeaderSyncIn(true);
+      this.emitZeroDirtyWords();
+      this.emitZeroPinCache();
+      this.emitReloadReadStates();
+      this.popControl();
+    }
+
+    this.emitStepFinishNext(meta, fallthroughPc, isLastCase);
+  }
+
+  private emitRedirectTargetAndPc(targetId: number, meta: EntryMeta): void {
+    const pcLocal = this.collector.stateLocalMap.get(this.collector.binding.pc.index)!;
+    this.emitAsF64(targetId, meta.fold);
+    this.code.u8(OP_LOCAL_TEE);
+    this.code.u32(this.lTmpF64);
+    // Finite check: x - x == 0.0 checks finite without trapping NaN/Inf!
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTmpF64);
+    this.code.u8(OP_F64_SUB);
+    this.code.f64Const(0);
+    this.code.u8(OP_F64_NE);
+    this.code.u8(OP_BR_IF);
+    this.code.u32(this.controlStack.length - 4); // $bad_pc
+
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTmpF64);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lState[pcLocal]!);
+    if (!this.dirtyStates.has(this.collector.binding.pc.index)) {
+      this.emitMarkStateDirty(pcLocal);
+      this.dirtyStates.add(this.collector.binding.pc.index);
+    }
+  }
+
+  private emitElapseBranchToSlow(meta: EntryMeta, dynamic: boolean): void {
+    this.code.i32Const(meta.resumeId);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lResumeId);
+    this.code.i32Const(dynamic ? 1 : 0);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lElapseDyn);
+    this.code.i32Const(meta.writesDynamicPc ? 1 : 0);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lCheckPcFlag);
+    this.code.u8(OP_BR);
+    this.code.u32(this.controlStack.length - 3); // $elapse_slow
+  }
+
+  private emitStaticElapseFastOrSlow(
+    meta: EntryMeta,
+    dur: number,
+    fallthroughPc: number | undefined,
+    isLastCase: boolean,
+  ): void {
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTime);
+    this.code.f64Const(dur);
+    this.code.u8(OP_F64_ADD);
+    this.code.u8(OP_LOCAL_TEE);
+    this.code.u32(this.lDue);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(1); // deadline
+    this.code.u8(OP_F64_LT);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDue);
+    this.code.f64Const(MAX_TIME);
+    this.code.u8(OP_F64_LE);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(FLAG_PUBLISH_PENDING | FLAG_FUSED_PENDING);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_I32_EQZ);
+    this.code.u8(OP_I32_AND);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDue);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lTime);
+    this.emitStepFinishNext(meta, fallthroughPc, isLastCase);
+    this.emitElse();
+    this.code.f64Const(dur);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lExitDur);
+    this.emitElapseBranchToSlow(meta, false);
+    this.popControl();
+  }
+
+  private emitSharedElapseSlow(): void {
+    const pcLocal = this.collector.stateLocalMap.get(this.collector.binding.pc.index)!;
+    // 1. If lElapseDyn !== 0: !(trunc(d) == d && d >= 0 && d <= MAX_TIME) -> checkDuration(d)
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lElapseDyn);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lExitDur);
+    this.code.u8(OP_F64_TRUNC);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lExitDur);
+    this.code.u8(OP_F64_EQ);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lExitDur);
+    this.code.f64Const(0);
+    this.code.u8(OP_F64_GE);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lExitDur);
+    this.code.f64Const(MAX_TIME);
+    this.code.u8(OP_F64_LE);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_I32_EQZ);
+    this.pushControl('if');
+    this.emitFullSyncOut();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lExitDur);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.checkDuration);
+    this.code.u8(OP_DROP);
+    this.popControl();
+    this.popControl();
+
+    // 2. due = shardTime + dur
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTime);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lExitDur);
+    this.code.u8(OP_F64_ADD);
+    this.code.u8(OP_LOCAL_TEE);
+    this.code.u32(this.lDue);
+    this.code.f64Const(MAX_TIME);
+    this.code.u8(OP_F64_GT);
+    this.pushControl('if');
+    this.emitFullSyncOut();
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.throwTimeRange);
+    this.popControl();
+
+    // 3. Hot fused-settle path: if (((flags & (FLAG_PUBLISH | FLAG_FUSED)) === FLAG_FUSED) && due < deadline)
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(FLAG_PUBLISH_PENDING | FLAG_FUSED_PENDING);
+    this.code.u8(OP_I32_AND);
+    this.code.i32Const(FLAG_FUSED_PENDING);
+    this.code.u8(OP_I32_EQ);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDue);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(1); // deadline
+    this.code.u8(OP_F64_LT);
+    this.code.u8(OP_I32_AND);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(FLAG_HAS_WASM_BRIDGE);
+    this.code.u8(OP_I32_AND);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTime);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.settleFusedWasm);
+    this.code.u8(OP_LOCAL_TEE);
+    this.code.u32(this.lTmpI32B);
+    this.code.i32Const(0);
+    this.code.u8(OP_I32_EQ);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(~FLAG_FUSED_PENDING);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lFlags);
+    this.emitElse();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTmpI32B);
+    this.code.i32Const(2);
+    this.code.u8(OP_I32_EQ);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(~FLAG_FUSED_PENDING);
+    this.code.u8(OP_I32_AND);
+    this.code.i32Const(FLAG_PUBLISH_PENDING);
+    this.code.u8(OP_I32_OR);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lFlags);
+    this.emitElse();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTmpI32B);
+    this.code.i32Const(0);
+    this.code.u8(OP_I32_LT_S);
+    this.code.u8(OP_BR_IF);
+    this.code.u32(this.controlStack.length - 1);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTime);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(FLAG_STOP_AFTER);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.settleFusedFast);
+    this.code.u8(OP_LOCAL_TEE);
+    this.code.u32(this.lTmpI32B);
+    this.code.i32Const(0);
+    this.code.u8(OP_I32_LT_S);
+    this.code.u8(OP_BR_IF);
+    this.code.u32(this.controlStack.length - 1);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTmpI32B);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lFlags);
+    this.popControl();
+    this.popControl();
+    this.emitElse();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTime);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(FLAG_STOP_AFTER);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.settleFusedFast);
+    this.code.u8(OP_LOCAL_TEE);
+    this.code.u32(this.lTmpI32B);
+    this.code.i32Const(0);
+    this.code.u8(OP_I32_LT_S);
+    this.code.u8(OP_BR_IF);
+    this.code.u32(this.controlStack.length - 1);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTmpI32B);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lFlags);
+    this.popControl();
+    this.popControl();
+
+    // 4. if ((flags & (FLAG_PUBLISH | FLAG_FUSED)) || due >= deadline) -> pauseInline; else time = due
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(FLAG_PUBLISH_PENDING | FLAG_FUSED_PENDING);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDue);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(1);
+    this.code.u8(OP_F64_GE);
+    this.code.u8(OP_I32_OR);
+    this.pushControl('if');
+    this.emitFullSyncOut();
+    this.code.i32Const(HEADER_DUE_OFFSET);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDue);
+    this.code.f64Store(0, 3);
+
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(1); // deadline
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lResumeId);
+    // positive: lElapseDyn ? (lDue > lTime) : 1
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDue);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTime);
+    this.code.u8(OP_F64_GT);
+    this.code.i32Const(1);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lElapseDyn);
+    this.code.u8(OP_SELECT);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.pauseInline);
+    this.code.u8(OP_LOCAL_TEE);
+    this.code.u32(this.lTmpI32);
+    this.code.i32Const(0);
+    this.code.u8(OP_I32_NE);
+    this.pushControl('if');
+    this.code.i32Const(HEADER_STATUS_OFFSET);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTmpI32);
+    this.code.i32Store(0, 2);
+    this.code.u8(OP_RETURN);
+    this.popControl();
+    this.emitHeaderSyncIn(true);
+    this.emitZeroDirtyWords();
+    this.emitZeroPinCache();
+    this.emitReloadReadStates();
+    this.emitElse();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lDue);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lTime);
+    this.popControl();
+
+    // 5. If lElapseDyn !== 0: handle residual FLAG_FUSED_PENDING / FLAG_PUBLISH_PENDING
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lElapseDyn);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(FLAG_FUSED_PENDING);
+    this.code.u8(OP_I32_AND);
+    this.pushControl('if');
+    this.emitFullSyncOut();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTime);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.settleFusedFull);
+    this.code.i32Const(0);
+    this.code.u8(OP_I32_LT_S);
+    this.pushControl('if');
+    this.code.i32Const(HEADER_STATUS_OFFSET);
+    this.code.i32Const(STATUS_RELOAD_FALLBACK);
+    this.code.i32Store(0, 2);
+    this.code.u8(OP_RETURN);
+    this.popControl();
+    this.emitHeaderSyncIn(true);
+    this.emitZeroDirtyWords();
+    this.emitZeroPinCache();
+    this.emitReloadReadStates();
+    this.popControl();
+
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(FLAG_PUBLISH_PENDING);
+    this.code.u8(OP_I32_AND);
+    this.pushControl('if');
+    this.emitExitViaFlush(STATUS_INVALIDATED);
+    this.popControl();
+    this.popControl();
+
+    // 6. Load lPc = lState[pcLocal] and check finite if lCheckPcFlag
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lState[pcLocal]!);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lPc);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lCheckPcFlag);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lPc);
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lPc);
+    this.code.u8(OP_F64_SUB);
+    this.code.f64Const(0);
+    this.code.u8(OP_F64_NE);
+    this.pushControl('if');
+    this.emitFullSyncOut();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lPc);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.checkPc);
+    this.code.u8(OP_DROP);
+    this.popControl();
+    this.popControl();
+
+    // 7. Reset dispatch cache and br $loop
+    this.code.i32Const(-1);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lDispatchIdx);
+    this.code.u8(OP_BR);
+    this.code.u32(this.controlStack.length - 2);
+  }
+
+  private emitStepFinishNext(
+    meta: EntryMeta,
+    fallthroughPc: number | undefined,
+    isLastCase: boolean,
+  ): void {
+    if (!meta.writesDynamicPc && !meta.hasStateReloadOp) {
+      const staticNext = meta.entry.nextPcValue;
+      if (fallthroughPc !== undefined && !isLastCase && staticNext === fallthroughPc) {
+        return;
+      }
+      const targetIdx = this.pcToOrderedIndex.get(staticNext);
+      this.code.f64Const(staticNext);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lPc);
+      if (targetIdx === undefined) {
+        this.emitExitViaFlush(STATUS_PC);
+        return;
+      }
+      this.code.i32Const(targetIdx);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(this.lDispatchIdx);
+      this.code.u8(OP_BR);
+      this.code.u32(this.controlStack.length - 2);
+      return;
+    }
+
+    const pcLocal = this.collector.stateLocalMap.get(this.collector.binding.pc.index)!;
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lState[pcLocal]!);
+    this.code.u8(OP_LOCAL_TEE);
+    this.code.u32(this.lPc);
+
+    if (meta.writesDynamicPc) {
+      // Finite PC check: (pc - pc) != 0 -> branch to shared $bad_pc (with lTmpF64 = pc)
+      this.code.u8(OP_LOCAL_TEE);
+      this.code.u32(this.lTmpF64);
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lPc);
+      this.code.u8(OP_F64_SUB);
+      this.code.f64Const(0);
+      this.code.u8(OP_F64_NE);
+      this.code.u8(OP_BR_IF);
+      this.code.u32(this.controlStack.length - 4); // $bad_pc
+    } else {
+      this.code.u8(OP_DROP);
+    }
+
+    this.code.i32Const(-1);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lDispatchIdx);
+    if (fallthroughPc !== undefined && !isLastCase) {
+      // If pc !== fallthroughPc, jump to $loop; otherwise fall directly into next case.
+      this.code.u8(OP_LOCAL_GET);
+      this.code.u32(this.lPc);
+      this.code.f64Const(fallthroughPc);
+      this.code.u8(OP_F64_NE);
+      this.code.u8(OP_BR_IF);
+      this.code.u32(this.controlStack.length - 2);
+    } else {
+      // Always jump to $loop
+      this.code.u8(OP_BR);
+      this.code.u32(this.controlStack.length - 2);
+    }
+  }
+
+  private emitOperation(op: OperationIR, meta: EntryMeta): void {
+    const { source, fold: foldCtx } = meta;
+    if (source.deadOps.has(op)) return;
+    if ('result' in op && !isValueUsed(source.usedValues, op.result) && isPureEliminableOp(op)) {
+      return;
+    }
+
+    if (
+      op.kind !== 'read' &&
+      op.kind !== 'write' &&
+      op.kind !== 'constant' &&
+      op.kind !== 'unary' &&
+      op.kind !== 'binary' &&
+      op.kind !== 'numeric' &&
+      op.kind !== 'refEqual' &&
+      op.kind !== 'now' &&
+      op.kind !== 'local' &&
+      op.kind !== 'localRead' &&
+      op.kind !== 'localWrite' &&
+      op.kind !== 'combineIntents' &&
+      op.kind !== 'field' &&
+      op.kind !== 'isNone' &&
+      op.kind !== 'nonNull' &&
+      op.kind !== 'optional'
+    ) {
+      this.emitFlushPendingBarriers();
+    }
+
+    // Check if statically folded first!
+    if ('result' in op) {
+      const folded = foldCtx.constants.get(op.result);
+      if (typeof folded === 'number') {
+        this.values.set(op.result, { rep: 'f64', localIndex: -1, constNum: folded });
+        return;
+      }
+      if (typeof folded === 'boolean') {
+        this.values.set(op.result, { rep: 'bool', localIndex: -1, constBool: folded });
+        return;
+      }
+      const cb = foldCtx.constBools.get(op.result);
+      if (cb !== undefined) {
+        this.values.set(op.result, { rep: 'bool', localIndex: -1, constBool: cb });
+        return;
+      }
+      if (
+        op.kind === 'constant' &&
+        (op.constant.kind === 'string' || op.constant.kind === 'enum')
+      ) {
+        return;
+      }
+      if (
+        op.kind === 'readSample' ||
+        op.kind === 'field' ||
+        op.kind === 'isNone' ||
+        op.kind === 'nonNull' ||
+        op.kind === 'optional'
+      ) {
+        return;
+      }
+    }
+
+    switch (op.kind) {
+      case 'constant':
+        // Number & bool already folded above
+        return;
+      case 'refEqual':
+        this.values.set(op.result, {
+          rep: 'bool',
+          localIndex: -1,
+          constBool:
+            op.left.kind !== 'parameter' &&
+            op.right.kind !== 'parameter' &&
+            op.left.name === op.right.name,
+        });
+        return;
+      case 'now':
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTime);
+        this.bindComputed(op.result, 'f64');
+        return;
+      case 'read': {
+        const slot = this.collector.binding.states.get(op.name)!;
+        const localIdx = this.collector.stateLocalMap.get(slot)!;
+        const sk = this.collector.stateKinds[localIdx]!;
+        const rep: ValRep =
+          sk === STATE_KIND_BOOL
+            ? 'bool'
+            : sk === STATE_KIND_U32
+              ? 'i32_u'
+              : sk === STATE_KIND_I32 || sk === STATE_KIND_BITS32
+                ? 'i32_s'
+                : 'f64';
+        if (!meta.writtenStateSlots.has(slot) && !meta.hasStateReloadOp) {
+          this.values.set(op.result, { rep, localIndex: this.lState[localIdx]! });
+          return;
+        }
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lState[localIdx]!);
+        this.bindComputed(op.result, rep);
+        return;
+      }
+      case 'write': {
+        const slot = this.collector.binding.states.get(op.name)!;
+        const localIdx = this.collector.stateLocalMap.get(slot)!;
+        const kind = this.collector.stateKinds[localIdx]!;
+        if (kind === STATE_KIND_BOOL) {
+          this.emitAsBool(op.value, foldCtx);
+        } else if (
+          kind === STATE_KIND_U32 ||
+          kind === STATE_KIND_I32 ||
+          kind === STATE_KIND_BITS32
+        ) {
+          this.emitAsInt32(op.value, foldCtx);
+        } else {
+          this.emitAsF64(op.value, foldCtx);
+        }
+        this.code.u8(OP_LOCAL_SET);
+        this.code.u32(this.lState[localIdx]!);
+        if (!this.dirtyStates.has(slot)) {
+          this.emitMarkStateDirty(localIdx);
+          this.dirtyStates.add(slot);
+        }
+        if (tracksEntryBlockedState(this.collector.binding, op.name)) {
+          this.code.u8(OP_LOCAL_GET);
+          this.code.u32(this.lFlags);
+          this.code.i32Const(FLAG_PUBLISH_PENDING | FLAG_STOP_AFTER);
+          this.code.u8(OP_I32_OR);
+          this.code.u8(OP_LOCAL_SET);
+          this.code.u32(this.lFlags);
+        } else if (!this.checkedBarrierStates.has(slot)) {
+          const word = slot >>> 5;
+          const mask = (1 << (slot & 31)) >>> 0;
+          this.pendingBarrierStates.set(
+            word,
+            ((this.pendingBarrierStates.get(word) ?? 0) | mask) >>> 0,
+          );
+          this.checkedBarrierStates.add(slot);
+        }
+        return;
+      }
+      case 'unary': {
+        if (op.operator === 'not') {
+          this.emitAsBool(op.value, foldCtx);
+          this.code.u8(OP_I32_EQZ);
+          this.bindComputed(op.result, 'bool');
+        } else if (op.operator === 'bitNot') {
+          this.emitAsInt32(op.value, foldCtx);
+          this.code.i32Const(-1);
+          this.code.u8(OP_I32_XOR);
+          this.bindComputed(op.result, 'i32_s');
+        } else if (op.operator === 'negate') {
+          this.emitAsF64(op.value, foldCtx);
+          this.code.u8(OP_F64_NEG);
+          this.bindComputed(op.result, 'f64');
+        } else if (op.operator === 'positive') {
+          this.emitAsF64(op.value, foldCtx);
+          this.bindComputed(op.result, 'f64');
+        }
+        return;
+      }
+      case 'binary': {
+        this.emitBinaryOp(op.result, op.operator, op.left, op.right, foldCtx);
+        return;
+      }
+      case 'numeric': {
+        this.emitNumericOp(op.result, op.builtin, op.args, foldCtx);
+        return;
+      }
+      case 'local': {
+        const isBool = op.type.kind === 'bool';
+        const wLocal = this.allocLocal(isBool ? VAL_I32 : VAL_F64);
+        const kind = isBool ? STATE_KIND_BOOL : STATE_KIND_NUMBER;
+        this.locals.set(op.local, { localIndex: wLocal, kind });
+        if (isBool) this.emitAsBool(op.initial, foldCtx);
+        else this.emitAsF64(op.initial, foldCtx);
+        this.code.u8(OP_LOCAL_SET);
+        this.code.u32(wLocal);
+        return;
+      }
+      case 'localRead': {
+        const info = this.locals.get(op.local)!;
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(info.localIndex);
+        this.bindComputed(op.result, info.kind === STATE_KIND_BOOL ? 'bool' : 'f64');
+        return;
+      }
+      case 'localWrite': {
+        const info = this.locals.get(op.local)!;
+        if (info.kind === STATE_KIND_BOOL) this.emitAsBool(op.value, foldCtx);
+        else this.emitAsF64(op.value, foldCtx);
+        this.code.u8(OP_LOCAL_SET);
+        this.code.u32(info.localIndex);
+        return;
+      }
+      case 'load8':
+      case 'load16le':
+      case 'load16be':
+      case 'load32le':
+      case 'load32be': {
+        const memName = op.memory.kind === 'memory' ? op.memory.name : '';
+        const memIdx = this.collector.binding.memories.get(memName)!;
+        const size = op.kind === 'load8' ? 1 : op.kind.startsWith('load16') ? 2 : 4;
+        const little = op.kind.endsWith('le') ? 1 : 0;
+        const foldedOff = foldCtx.constants.get(op.offset);
+        if (typeof foldedOff === 'number') {
+          const cIdx = this.constMemMap.get(`${memIdx}:${foldedOff}:${size}:${little}`);
+          if (cIdx !== undefined) {
+            this.code.i32Const(this.constMemBaseOffset + cIdx * 4);
+            this.code.i32Load(0, 2);
+            this.bindComputed(op.result, 'i32_u');
+            return;
+          }
+        }
+        this.code.i32Const(memIdx);
+        this.emitAsF64(op.offset, foldCtx);
+        this.code.i32Const(size);
+        this.code.i32Const(little);
+        this.code.u8(OP_CALL);
+        this.code.u32(this.imports.memLoad);
+        this.code.u8(OP_LOCAL_TEE);
+        this.code.u32(this.lTmpF64);
+        this.code.f64Const(0);
+        this.code.u8(OP_F64_LT);
+        this.code.u8(OP_BR_IF);
+        this.code.u32(this.controlStack.length - 1);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_FC_PREFIX);
+        this.code.u32(OP_I64_TRUNC_SAT_F64_U);
+        this.code.u8(OP_I32_WRAP_I64);
+        this.bindComputed(op.result, 'i32_u');
+        return;
+      }
+      case 'store8':
+      case 'store16le':
+      case 'store16be':
+      case 'store32le':
+      case 'store32be': {
+        const memName = op.memory.kind === 'memory' ? op.memory.name : '';
+        const memIdx = this.collector.binding.memories.get(memName)!;
+        if (tracksCodeWrite(this.collector.binding, memName)) {
+          this.emitFullSyncOut();
+          const kindIdx = CODE_STORE_KINDS.indexOf(op.kind);
+          this.code.i32Const(memIdx);
+          this.code.i32Const(kindIdx);
+          this.emitAsF64(op.offset, foldCtx);
+          this.emitAsF64(op.value, foldCtx);
+          this.code.u8(OP_CALL);
+          this.code.u32(this.imports.writeCode);
+          this.code.u8(OP_DROP);
+          this.emitHeaderSyncIn(true);
+        } else {
+          const size = op.kind === 'store8' ? 1 : op.kind.startsWith('store16') ? 2 : 4;
+          const little = op.kind.endsWith('le') ? 1 : 0;
+          this.code.i32Const(memIdx);
+          this.emitAsF64(op.offset, foldCtx);
+          this.emitAsF64(op.value, foldCtx);
+          this.code.i32Const(size);
+          this.code.i32Const(little);
+          this.code.u8(OP_CALL);
+          this.code.u32(this.imports.memStore);
+          this.code.u8(OP_LOCAL_TEE);
+          this.code.u32(this.lTmpI32B);
+          this.code.i32Const(0);
+          this.code.u8(OP_I32_LT_S);
+          this.code.u8(OP_BR_IF);
+          this.code.u32(this.controlStack.length - 1);
+          this.code.u8(OP_LOCAL_GET);
+          this.code.u32(this.lTmpI32B);
+          this.pushControl('if');
+          this.code.u8(OP_LOCAL_GET);
+          this.code.u32(this.lFlags);
+          this.code.i32Const(FLAG_PUBLISH_PENDING);
+          this.code.u8(OP_I32_OR);
+          this.code.u8(OP_LOCAL_SET);
+          this.code.u32(this.lFlags);
+          this.popControl();
+        }
+        return;
+      }
+      case 'resistor': {
+        const site = source.resistorSites.get(op);
+        if (site !== undefined) {
+          this.values.set(op.result, {
+            rep: 'intent',
+            localIndex: -1,
+            constResistorSlot: site.slot,
+          });
+          return;
+        }
+        const hostPinIdx = this.collector.hostPinMap.get(op.to.kind === 'pin' ? op.to.name : '')!;
+        this.emitFullSyncOut();
+        this.code.i32Const(hostPinIdx);
+        this.emitAsF64(op.resistance, foldCtx);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTime);
+        this.code.u8(OP_CALL);
+        this.code.u32(this.imports.resistorDyn);
+        this.bindComputed(op.result, 'intent');
+        return;
+      }
+      case 'combineIntents': {
+        if (op.values.length === 0) {
+          this.values.set(op.result, { rep: 'intent', localIndex: -1, emptyIntent: true });
+          return;
+        }
+        if (op.values.length === 1) {
+          const single = this.values.get(op.values[0]!);
+          if (single !== undefined) {
+            this.values.set(op.result, single);
+            return;
+          }
+        }
+        this.code.u8(OP_CALL);
+        this.code.u32(this.imports.combineDynReset);
+        for (const v of op.values) {
+          this.emitAsIntent(v, foldCtx);
+          this.code.u8(OP_CALL);
+          this.code.u32(this.imports.combineDynPush);
+        }
+        this.code.u8(OP_CALL);
+        this.code.u32(this.imports.combineDynFinish);
+        this.bindComputed(op.result, 'intent');
+        return;
+      }
+      case 'writeIntent': {
+        if (op.pin.kind !== 'pin') return;
+        const pinIdx = this.collector.binding.pins?.get(op.pin.name);
+        if (validIndex(pinIdx)) {
+          const localPin = this.collector.pinLocalMap.get(pinIdx)!;
+          const cacheLocal = this.lPinCache[localPin]!;
+          const isDead = this.collector.binding.deadPins?.has(op.pin.name) === true;
+          const singleWrite = source.singleWritePins.has(op.pin.name) ? 1 : 0;
+          const valInfo = this.values.get(op.value);
+          const staticHandle = valInfo?.emptyIntent
+            ? 0
+            : valInfo?.constResistorSlot !== undefined
+              ? valInfo.constResistorSlot + 1
+              : undefined;
+
+          if (!source.deferPinPublish && !isDead) {
+            const emitBridgeOrFastPinWrite = (
+              handleIsLocal: boolean,
+              handleConst: number,
+            ): void => {
+              // Fast path: use Wasm switched-net bridge when enabled and not customWriteIntent.
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lFlags);
+              this.code.i32Const(FLAG_HAS_WASM_BRIDGE | FLAG_CUSTOM_WRITE_INTENT);
+              this.code.u8(OP_I32_AND);
+              this.code.i32Const(FLAG_HAS_WASM_BRIDGE);
+              this.code.u8(OP_I32_EQ);
+              if (handleIsLocal) {
+                this.code.u8(OP_LOCAL_GET);
+                this.code.u32(this.lTmpI32);
+                this.code.i32Const(0);
+                this.code.u8(OP_I32_GE_S);
+                this.code.u8(OP_I32_AND);
+              }
+              this.pushControl('if');
+              this.code.i32Const(pinIdx);
+              if (handleIsLocal) {
+                this.code.u8(OP_LOCAL_GET);
+                this.code.u32(this.lTmpI32);
+              } else {
+                this.code.i32Const(handleConst);
+              }
+              this.code.i32Const(singleWrite);
+              this.code.u8(OP_CALL);
+              this.code.u32(this.imports.writePinWasm);
+              this.code.u8(OP_LOCAL_TEE);
+              this.code.u32(this.lTmpI32B);
+              this.code.i32Const(2);
+              this.code.u8(OP_I32_LT_S);
+              this.pushControl('if');
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lTmpI32B);
+              this.code.i32Const(1);
+              this.code.u8(OP_I32_EQ);
+              this.pushControl('if');
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lFlags);
+              this.code.i32Const(FLAG_FUSED_PENDING);
+              this.code.u8(OP_I32_OR);
+              this.code.u8(OP_LOCAL_SET);
+              this.code.u32(this.lFlags);
+              this.popControl();
+              this.emitElse();
+              this.code.i32Const(pinIdx);
+              if (handleIsLocal) {
+                this.code.u8(OP_LOCAL_GET);
+                this.code.u32(this.lTmpI32);
+              } else {
+                this.code.i32Const(handleConst);
+              }
+              this.code.i32Const(singleWrite);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lTime);
+              this.code.u8(OP_CALL);
+              this.code.u32(this.imports.writePinFast);
+              this.code.u8(OP_LOCAL_TEE);
+              this.code.u32(this.lTmpI32B);
+              this.code.i32Const(0);
+              this.code.u8(OP_I32_LT_S);
+              this.code.u8(OP_BR_IF);
+              this.code.u32(this.controlStack.length - 1);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lFlags);
+              this.code.i32Const(~FLAG_HAS_WASM_BRIDGE);
+              this.code.u8(OP_I32_AND);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lTmpI32B);
+              this.code.u8(OP_I32_OR);
+              this.code.u8(OP_LOCAL_SET);
+              this.code.u32(this.lFlags);
+              this.popControl();
+              this.emitElse();
+              this.code.i32Const(pinIdx);
+              if (handleIsLocal) {
+                this.code.u8(OP_LOCAL_GET);
+                this.code.u32(this.lTmpI32);
+              } else {
+                this.code.i32Const(handleConst);
+              }
+              this.code.i32Const(singleWrite);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lTime);
+              this.code.u8(OP_CALL);
+              this.code.u32(this.imports.writePinFast);
+              this.code.u8(OP_LOCAL_TEE);
+              this.code.u32(this.lTmpI32B);
+              this.code.i32Const(0);
+              this.code.u8(OP_I32_LT_S);
+              this.code.u8(OP_BR_IF);
+              this.code.u32(this.controlStack.length - 1);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lFlags);
+              this.code.i32Const(~FLAG_HAS_WASM_BRIDGE);
+              this.code.u8(OP_I32_AND);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lTmpI32B);
+              this.code.u8(OP_I32_OR);
+              this.code.u8(OP_LOCAL_SET);
+              this.code.u32(this.lFlags);
+              this.popControl();
+            };
+
+            if (staticHandle !== undefined) {
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lFlags);
+              this.code.i32Const(FLAG_CUSTOM_WRITE_INTENT);
+              this.code.u8(OP_I32_AND);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(cacheLocal);
+              this.code.i32Const(staticHandle + 1);
+              this.code.u8(OP_I32_NE);
+              this.code.u8(OP_I32_OR);
+              this.pushControl('if');
+              emitBridgeOrFastPinWrite(false, staticHandle);
+              this.code.i32Const(staticHandle + 1);
+              this.code.u8(OP_LOCAL_SET);
+              this.code.u32(cacheLocal);
+              this.popControl();
+            } else {
+              // Dynamic intent (e.g. from select result): load handle once
+              this.emitAsIntent(op.value, foldCtx);
+              this.code.u8(OP_LOCAL_TEE);
+              this.code.u32(this.lTmpI32);
+              this.code.i32Const(0);
+              this.code.u8(OP_I32_LT_S);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lFlags);
+              this.code.i32Const(FLAG_CUSTOM_WRITE_INTENT);
+              this.code.u8(OP_I32_AND);
+              this.code.u8(OP_I32_OR);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(cacheLocal);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lTmpI32);
+              this.code.i32Const(1);
+              this.code.u8(0x6a); // i32.add
+              this.code.u8(OP_I32_NE);
+              this.code.u8(OP_I32_OR);
+              this.pushControl('if');
+              emitBridgeOrFastPinWrite(true, 0);
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lTmpI32);
+              this.code.i32Const(1);
+              this.code.u8(0x6a); // i32.add
+              this.code.u8(OP_LOCAL_SET);
+              this.code.u32(cacheLocal);
+              this.popControl();
+            }
+          } else {
+            this.emitAsIntent(op.value, foldCtx);
+            this.code.u8(OP_LOCAL_SET);
+            this.code.u32(this.lTmpI32);
+            this.emitFullSyncOut();
+            this.code.i32Const(pinIdx);
+            this.code.u8(OP_LOCAL_GET);
+            this.code.u32(this.lTmpI32);
+            this.code.i32Const(source.deferPinPublish ? 1 : 0);
+            this.code.i32Const(source.deferPinPublish ? 0 : singleWrite);
+            this.code.i32Const(isDead ? 1 : 0);
+            this.code.u8(OP_LOCAL_GET);
+            this.code.u32(this.lTime);
+            this.code.u8(OP_CALL);
+            this.code.u32(this.imports.writePin);
+            this.code.u8(OP_LOCAL_GET);
+            this.code.u32(this.lFlags);
+            this.code.i32Const(~FLAG_HAS_WASM_BRIDGE);
+            this.code.u8(OP_I32_AND);
+            this.code.u8(OP_I32_OR);
+            this.code.u8(OP_LOCAL_SET);
+            this.code.u32(this.lFlags);
+            if (!source.deferPinPublish) {
+              this.code.u8(OP_LOCAL_GET);
+              this.code.u32(this.lTmpI32);
+              this.code.i32Const(1);
+              this.code.u8(0x6a); // i32.add
+              this.code.u8(OP_LOCAL_SET);
+              this.code.u32(cacheLocal);
+            } else {
+              this.code.i32Const(0);
+              this.code.u8(OP_LOCAL_SET);
+              this.code.u32(cacheLocal);
+            }
+          }
+          return;
+        }
+        const hostPinIdx = this.collector.hostPinMap.get(op.pin.name)!;
+        this.emitFullSyncOut();
+        this.code.i32Const(hostPinIdx);
+        this.emitAsIntent(op.value, foldCtx);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTime);
+        this.code.u8(OP_CALL);
+        this.code.u32(this.imports.writeHostPin);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lFlags);
+        this.code.i32Const(~FLAG_HAS_WASM_BRIDGE);
+        this.code.u8(OP_I32_AND);
+        this.code.u8(OP_I32_OR);
+        this.code.u8(OP_LOCAL_SET);
+        this.code.u32(this.lFlags);
+        this.emitZeroPinCache();
+        return;
+      }
+      case 'assert': {
+        const c = foldedBool(foldCtx, op.condition);
+        if (c === true) return;
+        this.emitAsBool(op.condition, foldCtx);
+        this.code.u8(OP_I32_EQZ);
+        this.pushControl('if');
+        this.emitFullSyncOut();
+        let msgIdx = -1;
+        if (op.message !== undefined) {
+          const msgOps = op.message.body.operations;
+          msgIdx = this.collector.messageMap.get(
+            (
+              msgOps[0] as Extract<OperationIR, { kind: 'constant' }> & {
+                constant: { value: string };
+              }
+            ).constant.value,
+          )!;
+        }
+        this.code.i32Const(msgIdx);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTime);
+        this.code.u8(OP_CALL);
+        this.code.u32(this.imports.hostAssert);
+        this.emitHeaderSyncIn(true);
+        this.popControl();
+        return;
+      }
+      case 'if': {
+        const cond = foldedBool(foldCtx, op.condition);
+        if (cond !== undefined) {
+          const live = cond ? op.yes : op.no;
+          if (live) this.emitRegion(live, meta);
+          return;
+        }
+        this.emitAsBool(op.condition, foldCtx);
+        this.pushControl('if');
+        const baseDirty = new Set(this.dirtyStates);
+        const baseChecked = new Set(this.checkedBarrierStates);
+        this.dirtyStates.clear();
+        for (const s of baseDirty) this.dirtyStates.add(s);
+        this.checkedBarrierStates.clear();
+        for (const s of baseChecked) this.checkedBarrierStates.add(s);
+        this.emitRegion(op.yes, meta);
+        const yesDirty = new Set(this.dirtyStates);
+        const yesChecked = new Set(this.checkedBarrierStates);
+        if (op.no) {
+          this.emitElse();
+          this.dirtyStates.clear();
+          for (const s of baseDirty) this.dirtyStates.add(s);
+          this.checkedBarrierStates.clear();
+          for (const s of baseChecked) this.checkedBarrierStates.add(s);
+          this.emitRegion(op.no, meta);
+          this.intersectInto(this.dirtyStates, yesDirty);
+          this.intersectInto(this.checkedBarrierStates, yesChecked);
+        } else {
+          this.intersectInto(yesDirty, baseDirty);
+          this.intersectInto(yesChecked, baseChecked);
+          this.dirtyStates.clear();
+          for (const s of yesDirty) this.dirtyStates.add(s);
+          this.checkedBarrierStates.clear();
+          for (const s of yesChecked) this.checkedBarrierStates.add(s);
+        }
+        this.popControl();
+        return;
+      }
+      case 'select': {
+        const isIntent = op.type.kind === 'intent';
+        const isBool = op.type.kind === 'bool';
+        const cond = foldedBool(foldCtx, op.condition);
+        if (cond !== undefined) {
+          const taken = cond ? op.yes : op.no;
+          const yielded = this.emitValueRegion(taken, meta);
+          if (isIntent) {
+            this.emitCoerceToTarget(yielded, 'intent', op.result);
+          } else if (isBool) {
+            this.emitCoerceTop(yielded, 'bool');
+            this.bindComputed(op.result, 'bool');
+          } else if (yielded === 'i32_u' || yielded === 'i32_s') {
+            this.bindComputed(op.result, yielded);
+          } else {
+            this.emitCoerceTop(yielded, 'f64');
+            this.bindComputed(op.result, 'f64');
+          }
+          return;
+        }
+        const outRep: ValRep = isIntent ? 'intent' : isBool ? 'bool' : 'f64';
+        const wasmOut: ValType = outRep === 'f64' ? VAL_F64 : VAL_I32;
+        this.emitAsBool(op.condition, foldCtx);
+        this.pushControl('if', wasmOut);
+        const baseDirty = new Set(this.dirtyStates);
+        const baseChecked = new Set(this.checkedBarrierStates);
+        this.dirtyStates.clear();
+        for (const s of baseDirty) this.dirtyStates.add(s);
+        this.checkedBarrierStates.clear();
+        for (const s of baseChecked) this.checkedBarrierStates.add(s);
+        const yesRep = this.emitValueRegion(op.yes, meta);
+        if (outRep !== 'intent') this.emitCoerceTop(yesRep, outRep);
+        const yesDirty = new Set(this.dirtyStates);
+        const yesChecked = new Set(this.checkedBarrierStates);
+        this.emitElse();
+        this.dirtyStates.clear();
+        for (const s of baseDirty) this.dirtyStates.add(s);
+        this.checkedBarrierStates.clear();
+        for (const s of baseChecked) this.checkedBarrierStates.add(s);
+        const noRep = this.emitValueRegion(op.no, meta);
+        if (outRep !== 'intent') this.emitCoerceTop(noRep, outRep);
+        this.intersectInto(this.dirtyStates, yesDirty);
+        this.intersectInto(this.checkedBarrierStates, yesChecked);
+        this.popControl();
+        this.bindComputed(op.result, outRep);
+        return;
+      }
+      case 'and':
+      case 'or': {
+        this.emitAsBool(op.left, foldCtx);
+        this.pushControl('if', VAL_I32);
+        if (op.kind === 'and') {
+          const baseDirty = new Set(this.dirtyStates);
+          const baseChecked = new Set(this.checkedBarrierStates);
+          const rightRep = this.emitValueRegion(op.right, meta);
+          this.emitCoerceTop(rightRep, 'bool');
+          this.intersectInto(this.dirtyStates, baseDirty);
+          this.intersectInto(this.checkedBarrierStates, baseChecked);
+          this.emitElse();
+          this.code.i32Const(0);
+          this.dirtyStates.clear();
+          for (const s of baseDirty) this.dirtyStates.add(s);
+          this.checkedBarrierStates.clear();
+          for (const s of baseChecked) this.checkedBarrierStates.add(s);
+        } else {
+          this.code.i32Const(1);
+          this.emitElse();
+          const baseDirty = new Set(this.dirtyStates);
+          const baseChecked = new Set(this.checkedBarrierStates);
+          const rightRep = this.emitValueRegion(op.right, meta);
+          this.emitCoerceTop(rightRep, 'bool');
+          this.intersectInto(this.dirtyStates, baseDirty);
+          this.intersectInto(this.checkedBarrierStates, baseChecked);
+        }
+        this.popControl();
+        this.bindComputed(op.result, 'bool');
+        return;
+      }
+      case 'match': {
+        this.pushLocalScope();
+        const matchVal = this.allocLocal(VAL_F64);
+        this.emitAsF64(op.value, foldCtx);
+        this.code.u8(OP_LOCAL_SET);
+        this.code.u32(matchVal);
+        const baseDirty = new Set(this.dirtyStates);
+        const baseChecked = new Set(this.checkedBarrierStates);
+        let mergedDirty: Set<number> | undefined;
+        let mergedChecked: Set<number> | undefined;
+        let depth = 0;
+        for (const arm of op.arms) {
+          this.code.u8(OP_LOCAL_GET);
+          this.code.u32(matchVal);
+          const pat = arm.pattern as Extract<MatchPatternIR, { kind: 'number' | 'bool' }>;
+          const pv = pat.kind === 'bool' ? (pat.value ? 1 : 0) : pat.value;
+          this.code.f64Const(pv);
+          this.code.u8(OP_F64_EQ);
+          this.pushControl('if');
+          depth++;
+          this.dirtyStates.clear();
+          for (const s of baseDirty) this.dirtyStates.add(s);
+          this.checkedBarrierStates.clear();
+          for (const s of baseChecked) this.checkedBarrierStates.add(s);
+          this.emitRegion(arm.body, meta);
+          if (mergedDirty === undefined) {
+            mergedDirty = new Set(this.dirtyStates);
+            mergedChecked = new Set(this.checkedBarrierStates);
+          } else {
+            this.intersectInto(mergedDirty, this.dirtyStates);
+            this.intersectInto(mergedChecked!, this.checkedBarrierStates);
+          }
+          this.emitElse();
+        }
+        if (op.otherwise) {
+          this.dirtyStates.clear();
+          for (const s of baseDirty) this.dirtyStates.add(s);
+          this.checkedBarrierStates.clear();
+          for (const s of baseChecked) this.checkedBarrierStates.add(s);
+          this.emitRegion(op.otherwise, meta);
+          if (mergedDirty === undefined) {
+            mergedDirty = new Set(this.dirtyStates);
+            mergedChecked = new Set(this.checkedBarrierStates);
+          } else {
+            this.intersectInto(mergedDirty, this.dirtyStates);
+            this.intersectInto(mergedChecked!, this.checkedBarrierStates);
+          }
+        } else {
+          if (mergedDirty === undefined) {
+            mergedDirty = new Set(baseDirty);
+            mergedChecked = new Set(baseChecked);
+          } else {
+            this.intersectInto(mergedDirty, baseDirty);
+            this.intersectInto(mergedChecked!, baseChecked);
+          }
+        }
+        while (depth-- > 0) this.popControl();
+        this.dirtyStates.clear();
+        for (const s of mergedDirty!) this.dirtyStates.add(s);
+        this.checkedBarrierStates.clear();
+        for (const s of mergedChecked!) this.checkedBarrierStates.add(s);
+        this.popLocalScope();
+        return;
+      }
+      case 'call':
+      case 'callValue': {
+        this.emitCallOp(op, meta);
+        return;
+      }
+      case 'redirect': {
+        // Inside conditional branch (hasBranchRedirect === true)
+        this.emitFlushPendingBarriers();
+        this.emitRedirectTargetAndPc(op.target, meta);
+        this.emitAsF64(op.delay, foldCtx);
+        this.code.u8(OP_LOCAL_SET);
+        this.code.u32(this.lExitDur);
+        this.code.u8(OP_BR);
+        this.code.u32(this.branchDepthToExit());
+        return;
+      }
+      default:
+        throw new TypeError(`Unsupported Wasm op: ${op.kind}`);
+    }
+  }
+
+  private emitCoerceToTarget(rep: ValRep, target: 'intent' | 'bool' | 'f64', id: number): void {
+    if (target === 'intent') {
+      this.bindComputed(id, 'intent');
+    } else {
+      this.emitCoerceTop(rep, target);
+      this.bindComputed(id, target);
+    }
+  }
+
+  private intersectInto(target: Set<number>, other: ReadonlySet<number>): void {
+    for (const item of target) {
+      if (!other.has(item)) target.delete(item);
+    }
+  }
+
+  private emitRegion(region: RegionIR, meta: EntryMeta): void {
+    this.pushLocalScope();
+    for (const op of region.operations) {
+      this.emitOperation(op, meta);
+    }
+    this.emitFlushPendingBarriers();
+    this.popLocalScope();
+  }
+
+  private emitValueRegion(vr: ValueRegionIR, meta: EntryMeta): ValRep {
+    this.pushLocalScope();
+    const ops = vr.body.operations;
+    for (let i = 0; i < ops.length - 1; i++) {
+      this.emitOperation(ops[i]!, meta);
+    }
+    this.emitFlushPendingBarriers();
+    const last = ops[ops.length - 1]!;
+    if (last.kind !== 'yield') {
+      this.popLocalScope();
+      throw new TypeError('Expected yield');
+    }
+    const emitted = this.emitValueOnStack(last.value, meta.fold);
+    this.popLocalScope();
+    return emitted.rep;
+  }
+
+  private constNumOf(id: number, foldCtx: FoldContext): number | undefined {
+    const b = this.values.get(id);
+    if (b?.constNum !== undefined) return b.constNum;
+    const folded = foldCtx.constants.get(id);
+    return typeof folded === 'number' ? folded : undefined;
+  }
+
+  private isExactInt32Operand(id: number, foldCtx: FoldContext): boolean {
+    const c = this.constNumOf(id, foldCtx);
+    if (c !== undefined) return Number.isInteger(c) && c >= -2147483648 && c <= 4294967295;
+    const rep = this.repOf(id, foldCtx);
+    return rep === 'i32_s' || rep === 'i32_u' || rep === 'bool';
+  }
+
+  private emitBinaryOp(
+    resultId: number,
+    operator: string,
+    leftId: number,
+    rightId: number,
+    foldCtx: FoldContext,
+  ): void {
+    switch (operator) {
+      case 'bitAnd': {
+        const lConst = this.constNumOf(leftId, foldCtx);
+        const rConst = this.constNumOf(rightId, foldCtx);
+        if (rConst !== undefined && Number.isInteger(rConst) && (rConst | 0) === -1) {
+          this.emitAsInt32(leftId, foldCtx);
+          this.bindComputed(resultId, 'i32_s');
+          return;
+        }
+        if (lConst !== undefined && Number.isInteger(lConst) && (lConst | 0) === -1) {
+          this.emitAsInt32(rightId, foldCtx);
+          this.bindComputed(resultId, 'i32_s');
+          return;
+        }
+        this.emitAsInt32(leftId, foldCtx);
+        this.emitAsInt32(rightId, foldCtx);
+        this.code.u8(OP_I32_AND);
+        const nonNegMask =
+          (rConst !== undefined && Number.isInteger(rConst) && (rConst | 0) >= 0) ||
+          (lConst !== undefined && Number.isInteger(lConst) && (lConst | 0) >= 0);
+        this.bindComputed(resultId, nonNegMask ? 'i32_u' : 'i32_s');
+        return;
+      }
+      case 'bitOr':
+      case 'bitXor': {
+        const lConst = this.constNumOf(leftId, foldCtx);
+        const rConst = this.constNumOf(rightId, foldCtx);
+        if (rConst === 0) {
+          this.emitAsInt32(leftId, foldCtx);
+          this.bindComputed(resultId, 'i32_s');
+          return;
+        }
+        if (lConst === 0) {
+          this.emitAsInt32(rightId, foldCtx);
+          this.bindComputed(resultId, 'i32_s');
+          return;
+        }
+        this.emitAsInt32(leftId, foldCtx);
+        this.emitAsInt32(rightId, foldCtx);
+        this.code.u8(operator === 'bitOr' ? OP_I32_OR : OP_I32_XOR);
+        this.bindComputed(resultId, 'i32_s');
+        return;
+      }
+      case 'shiftLeft':
+      case 'shiftRight': {
+        const rConst = this.constNumOf(rightId, foldCtx);
+        if (rConst !== undefined && Number.isInteger(rConst) && ((rConst | 0) & 31) === 0) {
+          this.emitAsInt32(leftId, foldCtx);
+          this.bindComputed(resultId, 'i32_s');
+          return;
+        }
+        this.emitAsInt32(leftId, foldCtx);
+        this.emitAsInt32(rightId, foldCtx);
+        this.code.u8(operator === 'shiftLeft' ? OP_I32_SHL : OP_I32_SHR_S);
+        this.bindComputed(resultId, 'i32_s');
+        return;
+      }
+      case 'shiftRightUnsigned': {
+        const rConst = this.constNumOf(rightId, foldCtx);
+        if (rConst !== undefined && Number.isInteger(rConst) && ((rConst | 0) & 31) === 0) {
+          this.emitAsInt32(leftId, foldCtx);
+          this.bindComputed(resultId, 'i32_u');
+          return;
+        }
+        this.emitAsInt32(leftId, foldCtx);
+        this.emitAsInt32(rightId, foldCtx);
+        this.code.u8(OP_I32_SHR_U);
+        this.bindComputed(resultId, 'i32_u');
+        return;
+      }
+      case 'add':
+      case 'subtract': {
+        if (
+          this.trackingSsaUses &&
+          !this.ssaNonInt32Uses.has(resultId) &&
+          this.isExactInt32Operand(leftId, foldCtx) &&
+          this.isExactInt32Operand(rightId, foldCtx)
+        ) {
+          this.emitAsInt32(leftId, foldCtx);
+          this.emitAsInt32(rightId, foldCtx);
+          this.code.u8(operator === 'add' ? OP_I32_ADD : OP_I32_SUB);
+          this.bindComputed(resultId, 'i32_s');
+          return;
+        }
+        this.emitAsF64(leftId, foldCtx);
+        this.emitAsF64(rightId, foldCtx);
+        this.code.u8(operator === 'add' ? OP_F64_ADD : OP_F64_SUB);
+        this.bindComputed(resultId, 'f64');
+        return;
+      }
+      case 'multiply':
+      case 'divide': {
+        this.emitAsF64(leftId, foldCtx);
+        this.emitAsF64(rightId, foldCtx);
+        this.code.u8(operator === 'multiply' ? OP_F64_MUL : OP_F64_DIV);
+        this.bindComputed(resultId, 'f64');
+        return;
+      }
+      case 'remainder':
+      case 'power': {
+        this.emitAsF64(leftId, foldCtx);
+        this.emitAsF64(rightId, foldCtx);
+        this.code.u8(OP_CALL);
+        this.code.u32(operator === 'remainder' ? this.imports.mathRem : this.imports.mathPow);
+        this.bindComputed(resultId, 'f64');
+        return;
+      }
+      case 'equal':
+      case 'notEqual':
+      case 'lessThan':
+      case 'lessThanOrEqual':
+      case 'greaterThan':
+      case 'greaterThanOrEqual': {
+        const lRep = this.repOf(leftId, foldCtx);
+        const rRep = this.repOf(rightId, foldCtx);
+        const signedOp =
+          operator === 'equal'
+            ? OP_I32_EQ
+            : operator === 'notEqual'
+              ? OP_I32_NE
+              : operator === 'lessThan'
+                ? OP_I32_LT_S
+                : operator === 'lessThanOrEqual'
+                  ? OP_I32_LE_S
+                  : operator === 'greaterThan'
+                    ? OP_I32_GT_S
+                    : OP_I32_GE_S;
+        const unsignedOp =
+          operator === 'equal'
+            ? OP_I32_EQ
+            : operator === 'notEqual'
+              ? OP_I32_NE
+              : operator === 'lessThan'
+                ? OP_I32_LT_U
+                : operator === 'lessThanOrEqual'
+                  ? OP_I32_LE_U
+                  : operator === 'greaterThan'
+                    ? OP_I32_GT_U
+                    : OP_I32_GE_U;
+        const flippedSignedOp =
+          operator === 'lessThan'
+            ? OP_I32_GT_S
+            : operator === 'lessThanOrEqual'
+              ? OP_I32_GE_S
+              : operator === 'greaterThan'
+                ? OP_I32_LT_S
+                : operator === 'greaterThanOrEqual'
+                  ? OP_I32_LE_S
+                  : signedOp;
+        const flippedUnsignedOp =
+          operator === 'lessThan'
+            ? OP_I32_GT_U
+            : operator === 'lessThanOrEqual'
+              ? OP_I32_GE_U
+              : operator === 'greaterThan'
+                ? OP_I32_LT_U
+                : operator === 'greaterThanOrEqual'
+                  ? OP_I32_LE_U
+                  : unsignedOp;
+        const lConst = this.constNumOf(leftId, foldCtx);
+        const rConst = this.constNumOf(rightId, foldCtx);
+        if (lRep === 'i32_s' && rRep === 'i32_s') {
+          this.emitValueOnStack(leftId, foldCtx);
+          this.emitValueOnStack(rightId, foldCtx);
+          this.code.u8(signedOp);
+        } else if ((lRep === 'i32_u' && rRep === 'i32_u') || (lRep === 'bool' && rRep === 'bool')) {
+          this.emitValueOnStack(leftId, foldCtx);
+          this.emitValueOnStack(rightId, foldCtx);
+          this.code.u8(unsignedOp);
+        } else if (
+          lRep === 'i32_s' &&
+          rConst !== undefined &&
+          Number.isInteger(rConst) &&
+          rConst >= -2147483648 &&
+          rConst <= 2147483647
+        ) {
+          this.emitValueOnStack(leftId, foldCtx);
+          if (rConst === 0 && operator === 'equal') {
+            this.code.u8(OP_I32_EQZ);
+          } else {
+            this.code.i32Const(rConst | 0);
+            this.code.u8(signedOp);
+          }
+        } else if (
+          rRep === 'i32_s' &&
+          lConst !== undefined &&
+          Number.isInteger(lConst) &&
+          lConst >= -2147483648 &&
+          lConst <= 2147483647
+        ) {
+          this.emitValueOnStack(rightId, foldCtx);
+          if (lConst === 0 && operator === 'equal') {
+            this.code.u8(OP_I32_EQZ);
+          } else {
+            this.code.i32Const(lConst | 0);
+            this.code.u8(flippedSignedOp);
+          }
+        } else if (
+          lRep === 'i32_u' &&
+          rConst !== undefined &&
+          Number.isInteger(rConst) &&
+          rConst >= 0 &&
+          rConst <= 4294967295
+        ) {
+          this.emitValueOnStack(leftId, foldCtx);
+          if (rConst === 0 && operator === 'equal') {
+            this.code.u8(OP_I32_EQZ);
+          } else {
+            this.code.i32Const(rConst | 0);
+            this.code.u8(unsignedOp);
+          }
+        } else if (
+          rRep === 'i32_u' &&
+          lConst !== undefined &&
+          Number.isInteger(lConst) &&
+          lConst >= 0 &&
+          lConst <= 4294967295
+        ) {
+          this.emitValueOnStack(rightId, foldCtx);
+          if (lConst === 0 && operator === 'equal') {
+            this.code.u8(OP_I32_EQZ);
+          } else {
+            this.code.i32Const(lConst | 0);
+            this.code.u8(flippedUnsignedOp);
+          }
+        } else {
+          this.emitAsF64(leftId, foldCtx);
+          this.emitAsF64(rightId, foldCtx);
+          this.code.u8(
+            operator === 'equal'
+              ? OP_F64_EQ
+              : operator === 'notEqual'
+                ? OP_F64_NE
+                : operator === 'lessThan'
+                  ? OP_F64_LT
+                  : operator === 'lessThanOrEqual'
+                    ? OP_F64_LE
+                    : operator === 'greaterThan'
+                      ? OP_F64_GT
+                      : OP_F64_GE,
+          );
+        }
+        this.bindComputed(resultId, 'bool');
+        return;
+      }
+      default:
+        throw new TypeError(`Unsupported Wasm binary op: ${operator}`);
+    }
+  }
+
+  private repOf(id: number, foldCtx: FoldContext): ValRep {
+    const b = this.values.get(id);
+    if (b !== undefined) return b.rep;
+    if (typeof foldCtx.constants.get(id) === 'boolean' || foldCtx.constBools.has(id)) return 'bool';
+    return 'f64';
+  }
+
+  private emitNumericOp(
+    resultId: number,
+    builtin: string,
+    args: readonly number[],
+    foldCtx: FoldContext,
+  ): void {
+    switch (builtin) {
+      case 'abs':
+      case 'floor':
+      case 'ceil':
+      case 'trunc':
+      case 'sqrt':
+        this.emitAsF64(args[0]!, foldCtx);
+        this.code.u8(
+          builtin === 'abs'
+            ? OP_F64_ABS
+            : builtin === 'floor'
+              ? OP_F64_FLOOR
+              : builtin === 'ceil'
+                ? OP_F64_CEIL
+                : builtin === 'trunc'
+                  ? OP_F64_TRUNC
+                  : OP_F64_SQRT,
+        );
+        this.bindComputed(resultId, 'f64');
+        return;
+      case 'round':
+        this.emitAsF64(args[0]!, foldCtx);
+        this.code.u8(OP_CALL);
+        this.code.u32(this.imports.mathRound);
+        this.bindComputed(resultId, 'f64');
+        return;
+      case 'min':
+      case 'max':
+      case 'pow':
+        this.emitAsF64(args[0]!, foldCtx);
+        this.emitAsF64(args[1]!, foldCtx);
+        this.code.u8(OP_CALL);
+        this.code.u32(
+          builtin === 'min'
+            ? this.imports.mathMin
+            : builtin === 'max'
+              ? this.imports.mathMax
+              : this.imports.mathPow,
+        );
+        this.bindComputed(resultId, 'f64');
+        return;
+      case 'isNaN':
+        this.emitAsF64(args[0]!, foldCtx);
+        this.code.u8(OP_LOCAL_TEE);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_F64_NE);
+        this.bindComputed(resultId, 'bool');
+        return;
+      case 'isFinite':
+        this.emitAsF64(args[0]!, foldCtx);
+        this.code.u8(OP_LOCAL_TEE);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_F64_SUB);
+        this.code.f64Const(0);
+        this.code.u8(OP_F64_EQ);
+        this.bindComputed(resultId, 'bool');
+        return;
+      case 'isInteger':
+        this.emitAsF64(args[0]!, foldCtx);
+        this.code.u8(OP_LOCAL_TEE);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_F64_SUB);
+        this.code.f64Const(0);
+        this.code.u8(OP_F64_EQ);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_F64_TRUNC);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_F64_EQ);
+        this.code.u8(OP_I32_AND);
+        this.bindComputed(resultId, 'bool');
+        return;
+      case 'isSafeInteger':
+        this.emitAsF64(args[0]!, foldCtx);
+        this.code.u8(OP_LOCAL_TEE);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_F64_TRUNC);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_F64_EQ);
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(this.lTmpF64);
+        this.code.u8(OP_F64_ABS);
+        this.code.f64Const(SAFE_INT_LIMIT);
+        this.code.u8(OP_F64_LE);
+        this.code.u8(OP_I32_AND);
+        this.bindComputed(resultId, 'bool');
+        return;
+      default:
+        throw new TypeError(`Unsupported Wasm numeric op: ${builtin}`);
+    }
+  }
+
+  private emitCallOp(
+    op: Extract<OperationIR, { kind: 'call' | 'callValue' }>,
+    meta: EntryMeta,
+  ): void {
+    const helperIdx = this.collector.helperMap.get(op.name)!;
+    const helperRaw = this.collector.helperRawList[helperIdx]!;
+    const helperMeta = this.collector.helpers[helperIdx]!;
+    const compiled = helperRaw.compiled;
+    const argc = op.args.length;
+
+    // Save evaluated argument locals so both guarded preamble and slow callHelper can use them cheaply
+    const argLocals: { localIndex: number; kind: StateValueKind }[] = [];
+    for (let i = 0; i < argc; i++) {
+      const a = op.args[i]!;
+      if (a.kind !== 'value') throw new TypeError('Invalid call arg');
+      const kind = helperRaw.paramKinds[i]!;
+      const loc = this.allocLocal(kind === STATE_KIND_BOOL ? VAL_I32 : VAL_F64);
+      if (kind === STATE_KIND_BOOL) this.emitAsBool(a.value, meta.fold);
+      else this.emitAsF64(a.value, meta.fold);
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(loc);
+      argLocals.push({ localIndex: loc, kind });
+    }
+
+    const guarded = !helperMeta.callsHost
+      ? matchGuardedCall(op, compiled, this.collector.binding)
+      : undefined;
+
+    let retLocal: number | undefined;
+    let retRep: ValRep | undefined;
+    if (op.kind === 'callValue') {
+      retRep = helperMeta.returnKind === STATE_KIND_BOOL ? 'bool' : 'f64';
+      retLocal = this.allocLocal(retRep === 'f64' ? VAL_F64 : VAL_I32);
+    }
+
+    this.pushLocalScope();
+    if (guarded !== undefined) {
+      // Evaluate preamble using local values map in Wasm
+      const savedValues = this.values;
+      const savedTracking = this.trackingSsaUses;
+      const gValues = new Map<number, ValueBinding>();
+      const gFold: FoldContext = {
+        binding: this.collector.binding,
+        constants: new Map(),
+        constBools: new Map(),
+        foldedNulls: new Set(),
+        constantSamples: new Map(),
+        sampleDerived: new Set(),
+      };
+      this.values = gValues;
+      this.trackingSsaUses = false;
+
+      const emitGExpr = (item: OperationIR): void => {
+        switch (item.kind) {
+          case 'parameter': {
+            const al = argLocals[item.index]!;
+            gValues.set(item.result, {
+              rep: al.kind === STATE_KIND_BOOL ? 'bool' : 'f64',
+              localIndex: al.localIndex,
+            });
+            break;
+          }
+          case 'constant':
+            if (item.constant.kind === 'bool') {
+              gValues.set(item.result, {
+                rep: 'bool',
+                localIndex: -1,
+                constBool: item.constant.value,
+              });
+            } else if (item.constant.kind === 'number') {
+              gValues.set(item.result, {
+                rep: 'f64',
+                localIndex: -1,
+                constNum: item.constant.value,
+              });
+            }
+            break;
+          case 'read': {
+            const slot = this.collector.binding.states.get(item.name)!;
+            const localIdx = this.collector.stateLocalMap.get(slot)!;
+            const sk = this.collector.stateKinds[localIdx]!;
+            this.code.u8(OP_LOCAL_GET);
+            this.code.u32(this.lState[localIdx]!);
+            this.bindComputed(
+              item.result,
+              sk === STATE_KIND_BOOL
+                ? 'bool'
+                : sk === STATE_KIND_U32
+                  ? 'i32_u'
+                  : sk === STATE_KIND_I32 || sk === STATE_KIND_BITS32
+                    ? 'i32_s'
+                    : 'f64',
+            );
+            break;
+          }
+          case 'unary':
+            if (item.operator === 'not') {
+              this.emitAsBool(item.value, gFold);
+              this.code.u8(OP_I32_EQZ);
+              this.bindComputed(item.result, 'bool');
+            } else if (item.operator === 'bitNot') {
+              this.emitAsInt32(item.value, gFold);
+              this.code.i32Const(-1);
+              this.code.u8(OP_I32_XOR);
+              this.bindComputed(item.result, 'i32_s');
+            } else if (item.operator === 'negate') {
+              this.emitAsF64(item.value, gFold);
+              this.code.u8(OP_F64_NEG);
+              this.bindComputed(item.result, 'f64');
+            } else {
+              this.emitAsF64(item.value, gFold);
+              this.bindComputed(item.result, 'f64');
+            }
+            break;
+          case 'binary':
+            this.emitBinaryOp(item.result, item.operator, item.left, item.right, gFold);
+            break;
+          case 'numeric':
+            this.emitNumericOp(item.result, item.builtin, item.args, gFold);
+            break;
+          case 'and':
+          case 'or': {
+            this.emitAsBool(item.left, gFold);
+            this.pushControl('if', VAL_I32);
+            if (item.kind === 'and') {
+              emitGValueRegion(item.right, 'bool');
+              this.emitElse();
+              this.code.i32Const(0);
+            } else {
+              this.code.i32Const(1);
+              this.emitElse();
+              emitGValueRegion(item.right, 'bool');
+            }
+            this.popControl();
+            this.bindComputed(item.result, 'bool');
+            break;
+          }
+          case 'select': {
+            const outTarget = item.type.kind === 'bool' ? 'bool' : 'f64';
+            this.emitAsBool(item.condition, gFold);
+            this.pushControl('if', outTarget === 'bool' ? VAL_I32 : VAL_F64);
+            emitGValueRegion(item.yes, outTarget);
+            this.emitElse();
+            emitGValueRegion(item.no, outTarget);
+            this.popControl();
+            this.bindComputed(item.result, outTarget);
+            break;
+          }
+          default:
+            break;
+        }
+      };
+
+      const emitGValueRegion = (vr: ValueRegionIR, target: 'bool' | 'f64'): void => {
+        const bOps = vr.body.operations;
+        for (let i = 0; i < bOps.length - 1; i++) emitGExpr(bOps[i]!);
+        const last = bOps[bOps.length - 1]!;
+        if (last.kind === 'yield') {
+          if (target === 'bool') this.emitAsBool(last.value, gFold);
+          else this.emitAsF64(last.value, gFold);
+        }
+      };
+
+      for (const gop of guarded.preamble) emitGExpr(gop);
+
+      if (op.kind === 'callValue' && guarded.retId !== undefined) {
+        if (retRep === 'bool') this.emitAsBool(guarded.retId, gFold);
+        else this.emitAsF64(guarded.retId, gFold);
+        this.code.u8(OP_LOCAL_SET);
+        this.code.u32(retLocal!);
+      }
+
+      // Check guard condition
+      this.emitAsBool(guarded.condId, gFold);
+      this.values = savedValues;
+      this.trackingSsaUses = savedTracking;
+
+      this.pushControl('if');
+      this.emitCallHelperInvocation(helperIdx, argLocals, retLocal, retRep);
+      this.popControl();
+      this.popLocalScope();
+
+      if (op.kind === 'callValue') {
+        this.values.set(op.result, { rep: retRep!, localIndex: retLocal! });
+      }
+      return;
+    }
+
+    // Unguarded call
+    this.emitCallHelperInvocation(helperIdx, argLocals, retLocal, retRep);
+    this.popLocalScope();
+    if (op.kind === 'callValue') {
+      this.values.set(op.result, { rep: retRep!, localIndex: retLocal! });
+    }
+  }
+
+  private emitCallHelperInvocation(
+    helperIdx: number,
+    argLocals: readonly { readonly localIndex: number; readonly kind: StateValueKind }[],
+    retLocal: number | undefined,
+    retRep: ValRep | undefined,
+  ): void {
+    const helperMeta = this.collector.helpers[helperIdx]!;
+    const helperRaw = this.collector.helperRawList[helperIdx]!;
+    if (helperMeta.callsHost) {
+      this.dirtyStates.clear();
+      this.checkedBarrierStates.clear();
+      this.emitFullSyncOut();
+    } else {
+      for (const slot of helperRaw.touchedSlots) this.dirtyStates.delete(slot);
+      this.emitSubsetSyncOut(helperMeta.touchedLocalIndices, helperMeta.usesTime);
+    }
+    this.code.i32Const(helperIdx);
+    this.code.i32Const(argLocals.length);
+    for (let i = 0; i < 4; i++) {
+      if (i < argLocals.length) {
+        const al = argLocals[i]!;
+        this.code.u8(OP_LOCAL_GET);
+        this.code.u32(al.localIndex);
+        if (al.kind === STATE_KIND_BOOL) this.code.u8(OP_F64_CONVERT_I32_U);
+      } else {
+        this.code.f64Const(0);
+      }
+    }
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.callHelper);
+
+    if (retLocal !== undefined) {
+      if (retRep === 'bool') {
+        this.code.f64Const(0);
+        this.code.u8(OP_F64_NE);
+      }
+      this.code.u8(OP_LOCAL_SET);
+      this.code.u32(retLocal);
+    } else {
+      this.code.u8(OP_DROP);
+    }
+
+    this.code.i32Const(HEADER_STATUS_OFFSET);
+    this.code.i32Load(0, 2);
+    this.code.i32Const(STATUS_RELOAD_FALLBACK);
+    this.code.u8(OP_I32_EQ);
+    this.pushControl('if');
+    if (helperMeta.callsHost) {
+      this.code.u8(OP_RETURN);
+    } else {
+      this.emitReloadDirtyWords();
+      this.emitExitViaFlush(STATUS_RELOAD_FALLBACK);
+    }
+    this.popControl();
+
+    if (helperMeta.callsHost) {
+      this.emitHeaderSyncIn(true);
+      this.emitZeroDirtyWords();
+      this.emitZeroPinCache();
+      this.emitReloadReadStates();
+    } else {
+      this.emitHeaderSyncIn(false);
+      this.emitReloadDirtyWords();
+      for (let i = 0; i < helperMeta.touchedLocalIndices.length; i++) {
+        this.emitLoadStateLocal(helperMeta.touchedLocalIndices[i]!);
+      }
+    }
+  }
+}
+
+function emitToInt32SlowHelper(builder: WasmModuleBuilder): number {
+  const code = new ByteWriter(96);
+  // param 0 = x (f64); fast path |x| < 2^52 is inlined at call sites.
+  code.u8(OP_LOCAL_GET);
+  code.u32(0);
+  code.u8(OP_F64_ABS);
+  code.f64Const(1.9342813113834067e25);
+  code.u8(OP_F64_LT);
+  code.u8(OP_IF);
+  code.u8(BLOCK_VOID);
+  code.u8(OP_LOCAL_GET);
+  code.u32(0);
+  code.u8(OP_LOCAL_GET);
+  code.u32(0);
+  code.f64Const(2.3283064365386963e-10);
+  code.u8(OP_F64_MUL);
+  code.u8(OP_F64_FLOOR);
+  code.f64Const(4294967296);
+  code.u8(OP_F64_MUL);
+  code.u8(OP_F64_SUB);
+  code.u8(OP_FC_PREFIX);
+  code.u32(OP_I64_TRUNC_SAT_F64_U);
+  code.u8(OP_I32_WRAP_I64);
+  code.u8(OP_RETURN);
+  code.u8(OP_END);
+
+  code.i32Const(0);
+  return builder.addFunction([VAL_F64], [VAL_I32], [], code);
+}
+
+const isU32Const = (v: unknown): boolean =>
+  typeof v === 'number' &&
+  Number.isInteger(v) &&
+  v >= 0 &&
+  v <= 4294967295 &&
+  (v !== 0 || !Object.is(v, -0));
+
+const isI32Const = (v: unknown): boolean =>
+  typeof v === 'number' &&
+  Number.isInteger(v) &&
+  v >= -2147483648 &&
+  v <= 2147483647 &&
+  (v !== 0 || !Object.is(v, -0));
+
+const isNonNegI32Mask = (v: unknown): boolean =>
+  typeof v === 'number' && Number.isInteger(v) && (v | 0) >= 0;
+
+const PROMOTE_FLAG_U32 = 1;
+const PROMOTE_FLAG_I32 = 2;
+const PROMOTE_FLAG_CONCRETE = 4;
+
+function promoteInt32StateSlots(metas: readonly EntryMeta[], collector: ShardCollector): void {
+  const { binding } = collector;
+  const excluded = new Set<number>([binding.pc.index]);
+  for (const meta of metas) {
+    if (meta.delay !== undefined) {
+      excluded.add(meta.delay.counter);
+      if (meta.delay.pending !== undefined) {
+        excluded.add(meta.delay.pending.state);
+        excluded.add(meta.delay.pending.period);
+        excluded.add(meta.delay.pending.active);
+      }
+    }
+    for (const slot of meta.helperWrittenSlots) excluded.add(slot);
+  }
+
+  const u32Slots = new Set<number>();
+  const i32Slots = new Set<number>();
+  for (let i = 0; i < collector.stateSlots.length; i++) {
+    const slot = collector.stateSlots[i]!;
+    if (collector.stateKinds[i] === STATE_KIND_NUMBER && !excluded.has(slot)) {
+      u32Slots.add(slot);
+      i32Slots.add(slot);
+    }
+  }
+  if (u32Slots.size === 0 && i32Slots.size === 0) return;
+
+  const writtenInShard = new Set<number>();
+  const concreteU32Write = new Set<number>();
+  const concreteI32Write = new Set<number>();
+  const readByPureBitwise = new Set<number>();
+  const readByCompareOrBitwise = new Set<number>();
+  const readByNonPureBitwise = new Set<number>();
+  const entryReadSlots: Set<number>[] = new Array(metas.length);
+
+  const ssaFlags = new Map<number, number>();
+  const ssaReadSlot = new Map<number, number>();
+
+  const runEntryPass = (
+    meta: EntryMeta,
+    isFirstPass: boolean,
+    readSet: Set<number> | undefined,
+    nextChanged: Set<number>,
+  ): void => {
+    ssaFlags.clear();
+    ssaReadSlot.clear();
+    const { constants } = meta.fold;
+
+    const markPureBitwise = (id: number): void => {
+      const slot = ssaReadSlot.get(id);
+      if (slot !== undefined) {
+        readByPureBitwise.add(slot);
+        readByCompareOrBitwise.add(slot);
+      }
+    };
+    const markCompareBitwise = (id: number): void => {
+      const slot = ssaReadSlot.get(id);
+      if (slot !== undefined) {
+        readByCompareOrBitwise.add(slot);
+        readByNonPureBitwise.add(slot);
+      }
+    };
+    const markNonPureBitwise = (id: number): void => {
+      const slot = ssaReadSlot.get(id);
+      if (slot !== undefined) readByNonPureBitwise.add(slot);
+    };
+
+    const walkRegion = (region: RegionIR): number => {
+      const ops = region.operations;
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i]!;
+        if (meta.source.deadOps.has(op)) continue;
+        if (
+          'result' in op &&
+          !isValueUsed(meta.source.usedValues, op.result) &&
+          isPureEliminableOp(op)
+        ) {
+          continue;
+        }
+        let cFlags = 0;
+        if ('result' in op) {
+          const c = constants.get(op.result);
+          if (c !== undefined) {
+            if (isU32Const(c)) cFlags |= PROMOTE_FLAG_U32 | PROMOTE_FLAG_CONCRETE;
+            if (isI32Const(c)) cFlags |= PROMOTE_FLAG_I32 | PROMOTE_FLAG_CONCRETE;
+          }
+        }
+        switch (op.kind) {
+          case 'read':
+            if (op.resource === 'state') {
+              const slot = binding.states.get(op.name)!;
+              ssaReadSlot.set(op.result, slot);
+              if (readSet !== undefined) readSet.add(slot);
+              if (u32Slots.has(slot)) cFlags |= PROMOTE_FLAG_U32;
+              if (i32Slots.has(slot)) cFlags |= PROMOTE_FLAG_I32;
+              if (cFlags !== 0) ssaFlags.set(op.result, cFlags);
+            }
+            break;
+          case 'unary':
+            if (op.operator === 'bitNot') {
+              ssaFlags.set(op.result, cFlags | PROMOTE_FLAG_I32 | PROMOTE_FLAG_CONCRETE);
+              if (isFirstPass) markPureBitwise(op.value);
+            } else {
+              if (cFlags !== 0) ssaFlags.set(op.result, cFlags);
+              if (isFirstPass) markNonPureBitwise(op.value);
+            }
+            break;
+          case 'binary':
+            if (op.operator === 'shiftRightUnsigned') {
+              let f = cFlags | PROMOTE_FLAG_U32 | PROMOTE_FLAG_CONCRETE;
+              const rConst = constants.get(op.right);
+              if (
+                typeof rConst === 'number' &&
+                Number.isInteger(rConst) &&
+                ((rConst | 0) & 31) >= 1
+              ) {
+                f |= PROMOTE_FLAG_I32;
+              }
+              ssaFlags.set(op.result, f);
+              if (isFirstPass) {
+                markPureBitwise(op.left);
+                markPureBitwise(op.right);
+              }
+            } else if (op.operator === 'bitAnd') {
+              let f = cFlags | PROMOTE_FLAG_I32 | PROMOTE_FLAG_CONCRETE;
+              if (
+                isNonNegI32Mask(constants.get(op.left)) ||
+                isNonNegI32Mask(constants.get(op.right))
+              ) {
+                f |= PROMOTE_FLAG_U32;
+              }
+              ssaFlags.set(op.result, f);
+              if (isFirstPass) {
+                markPureBitwise(op.left);
+                markPureBitwise(op.right);
+              }
+            } else if (
+              op.operator === 'bitOr' ||
+              op.operator === 'bitXor' ||
+              op.operator === 'shiftLeft' ||
+              op.operator === 'shiftRight'
+            ) {
+              ssaFlags.set(op.result, cFlags | PROMOTE_FLAG_I32 | PROMOTE_FLAG_CONCRETE);
+              if (isFirstPass) {
+                markPureBitwise(op.left);
+                markPureBitwise(op.right);
+              }
+            } else if (
+              op.operator === 'equal' ||
+              op.operator === 'notEqual' ||
+              op.operator === 'lessThan' ||
+              op.operator === 'lessThanOrEqual' ||
+              op.operator === 'greaterThan' ||
+              op.operator === 'greaterThanOrEqual'
+            ) {
+              if (isFirstPass) {
+                const rf = ssaFlags.get(op.right) ?? 0;
+                const rc = constants.get(op.right);
+                if (
+                  (rf & (PROMOTE_FLAG_U32 | PROMOTE_FLAG_I32)) !== 0 ||
+                  isU32Const(rc) ||
+                  isI32Const(rc)
+                ) {
+                  markCompareBitwise(op.left);
+                } else {
+                  markNonPureBitwise(op.left);
+                }
+                const lf = ssaFlags.get(op.left) ?? 0;
+                const lc = constants.get(op.left);
+                if (
+                  (lf & (PROMOTE_FLAG_U32 | PROMOTE_FLAG_I32)) !== 0 ||
+                  isU32Const(lc) ||
+                  isI32Const(lc)
+                ) {
+                  markCompareBitwise(op.right);
+                } else {
+                  markNonPureBitwise(op.right);
+                }
+              }
+            } else {
+              if (cFlags !== 0) ssaFlags.set(op.result, cFlags);
+              if (isFirstPass) {
+                markNonPureBitwise(op.left);
+                markNonPureBitwise(op.right);
+              }
+            }
+            break;
+          case 'load8':
+          case 'load16le':
+          case 'load16be':
+            ssaFlags.set(
+              op.result,
+              cFlags | PROMOTE_FLAG_U32 | PROMOTE_FLAG_I32 | PROMOTE_FLAG_CONCRETE,
+            );
+            if (isFirstPass) markNonPureBitwise(op.offset);
+            break;
+          case 'load32le':
+          case 'load32be':
+            ssaFlags.set(op.result, cFlags | PROMOTE_FLAG_U32 | PROMOTE_FLAG_CONCRETE);
+            if (isFirstPass) markNonPureBitwise(op.offset);
+            break;
+          case 'store8':
+          case 'store16le':
+          case 'store16be':
+          case 'store32le':
+          case 'store32be':
+            if (isFirstPass) {
+              markNonPureBitwise(op.offset);
+              markNonPureBitwise(op.value);
+            }
+            break;
+          case 'write': {
+            const slot = binding.states.get(op.name)!;
+            if (isFirstPass) writtenInShard.add(slot);
+            const vf = ssaFlags.get(op.value) ?? 0;
+            if ((vf & PROMOTE_FLAG_U32) !== 0) {
+              if ((vf & PROMOTE_FLAG_CONCRETE) !== 0) concreteU32Write.add(slot);
+            } else if (u32Slots.delete(slot)) {
+              nextChanged.add(slot);
+            }
+            if ((vf & PROMOTE_FLAG_I32) !== 0) {
+              if ((vf & PROMOTE_FLAG_CONCRETE) !== 0) concreteI32Write.add(slot);
+            } else if (i32Slots.delete(slot)) {
+              nextChanged.add(slot);
+            }
+            break;
+          }
+          case 'select': {
+            if (isFirstPass) markNonPureBitwise(op.condition);
+            const cond = foldedBool(meta.fold, op.condition);
+            if (cond !== undefined) {
+              const taken = walkRegion(cond ? op.yes.body : op.no.body);
+              const f = op.type.kind === 'number' ? cFlags | taken : cFlags;
+              if (f !== 0) ssaFlags.set(op.result, f);
+            } else {
+              const yf = walkRegion(op.yes.body);
+              const nf = walkRegion(op.no.body);
+              const f = op.type.kind === 'number' ? cFlags | (yf & nf) : cFlags;
+              if (f !== 0) ssaFlags.set(op.result, f);
+            }
+            break;
+          }
+          case 'if': {
+            if (isFirstPass) markNonPureBitwise(op.condition);
+            const cond = foldedBool(meta.fold, op.condition);
+            if (cond !== undefined) {
+              const live = cond ? op.yes : op.no;
+              if (live) walkRegion(live);
+            } else {
+              walkRegion(op.yes);
+              if (op.no) walkRegion(op.no);
+            }
+            break;
+          }
+          case 'and':
+          case 'or':
+            if (isFirstPass) markNonPureBitwise(op.left);
+            walkRegion(op.right.body);
+            break;
+          case 'match':
+            if (isFirstPass) markNonPureBitwise(op.value);
+            for (const arm of op.arms) walkRegion(arm.body);
+            if (op.otherwise) walkRegion(op.otherwise);
+            break;
+          case 'numeric':
+            if (isFirstPass) for (const a of op.args) markNonPureBitwise(a);
+            break;
+          case 'local':
+            if (isFirstPass) markNonPureBitwise(op.initial);
+            break;
+          case 'localWrite':
+          case 'writeIntent':
+            if (isFirstPass) markNonPureBitwise(op.value);
+            break;
+          case 'resistor':
+            if (isFirstPass) markNonPureBitwise(op.resistance);
+            break;
+          case 'combineIntents':
+            if (isFirstPass) for (const v of op.values) markNonPureBitwise(v);
+            break;
+          case 'assert':
+            if (isFirstPass) markNonPureBitwise(op.condition);
+            break;
+          case 'call':
+          case 'callValue':
+            if (isFirstPass) {
+              for (const arg of op.args) {
+                if (arg.kind === 'value') markNonPureBitwise(arg.value);
+              }
+            }
+            break;
+          case 'redirect':
+            if (isFirstPass) {
+              markNonPureBitwise(op.target);
+              markNonPureBitwise(op.delay);
+            }
+            break;
+          case 'elapse':
+            if (isFirstPass) markNonPureBitwise(op.duration);
+            break;
+          case 'yield':
+            return ssaFlags.get(op.value) ?? 0;
+          default:
+            if (cFlags !== 0 && 'result' in op) ssaFlags.set(op.result, cFlags);
+            break;
+        }
+      }
+      return 0;
+    };
+
+    walkRegion({ operations: meta.source.operations });
+  };
+
+  let changedSlots = new Set<number>();
+  for (let i = 0; i < metas.length; i++) {
+    const readSet = new Set<number>();
+    entryReadSlots[i] = readSet;
+    runEntryPass(metas[i]!, true, readSet, changedSlots);
+  }
+
+  while (changedSlots.size > 0) {
+    const nextChanged = new Set<number>();
+    for (let i = 0; i < metas.length; i++) {
+      const reads = entryReadSlots[i]!;
+      let touchesChanged = false;
+      for (const s of changedSlots) {
+        if (reads.has(s)) {
+          touchesChanged = true;
+          break;
+        }
+      }
+      if (!touchesChanged) continue;
+      runEntryPass(metas[i]!, false, undefined, nextChanged);
+    }
+    changedSlots = nextChanged;
+  }
+
+  for (let i = 0; i < collector.stateSlots.length; i++) {
+    const slot = collector.stateSlots[i]!;
+    if (collector.stateKinds[i] !== STATE_KIND_NUMBER || excluded.has(slot)) continue;
+    if (writtenInShard.has(slot)) {
+      if (u32Slots.has(slot) && (readByCompareOrBitwise.has(slot) || concreteU32Write.has(slot))) {
+        collector.stateKinds[i] = STATE_KIND_U32;
+      } else if (
+        i32Slots.has(slot) &&
+        (readByCompareOrBitwise.has(slot) || concreteI32Write.has(slot))
+      ) {
+        collector.stateKinds[i] = STATE_KIND_I32;
+      }
+    } else if (readByPureBitwise.has(slot) && !readByNonPureBitwise.has(slot)) {
+      collector.stateKinds[i] = STATE_KIND_BITS32;
+    }
+  }
+}
+
+const functionsCallsHostCache = new WeakMap<
+  ReadonlyMap<string, DirectFunctionIR>,
+  {
+    pinSamples: DirectJitBinding['constantPinSamples'];
+    memo: Map<DirectFunctionIR, boolean>;
+  }
+>();
+
+/**
+ * Compile eligible entries of one looping resident shard into a WebAssembly module + execution plan.
+ * Returns `undefined` when no entry is eligible or synchronous Wasm compilation is rejected.
+ */
+export function compileWasmShardArtifact(
+  orderedEntries: readonly Instruction[],
+  binding: DirectJitBinding,
+): CompiledWasmShardArtifact | undefined {
+  const wasmApi = getWasmHostApi();
+  if (wasmApi === undefined) {
+    return undefined;
+  }
+
+  const collector: ShardCollector = {
+    binding,
+    stateSlots: [binding.pc.index],
+    stateLocalMap: new Map([[binding.pc.index, 0]]),
+    stateKinds: [STATE_KIND_NUMBER],
+    readLocalSet: new Set([0]),
+    writtenStateIndices: new Set([binding.pc.index]),
+    pinIndices: [],
+    pinLocalMap: new Map(),
+    hostPinNames: [],
+    hostPinMap: new Map(),
+    resistorMap: new Map(),
+    resistors: [],
+    helperMap: new Map(),
+    helpers: [],
+    helperRawList: [],
+    messageMap: new Map(),
+    messages: [],
+  };
+
+  // Determine conservatively whether a helper touches host objects via its Instruction metadata:
+  // If `stateCalls` or ops ever touched `F.host`, Instruction marked `callsHost` privately.
+  // Check helper IR operations directly for `send`/`notify`/`readSample`(non-const)/`writeIntent`/`resistor`/`random`/`assert`/non-state `read`.
+  let helperCallsHostMemo: Map<DirectFunctionIR, boolean>;
+  if (binding.functions !== undefined) {
+    let cached = functionsCallsHostCache.get(binding.functions);
+    if (cached === undefined || cached.pinSamples !== binding.constantPinSamples) {
+      cached = { pinSamples: binding.constantPinSamples, memo: new Map() };
+      functionsCallsHostCache.set(binding.functions, cached);
+    }
+    helperCallsHostMemo = cached.memo;
+  } else {
+    helperCallsHostMemo = new Map();
+  }
+
+  const isRegionCallingHost = (
+    region: RegionIR,
+    visiting: Set<string>,
+    cycleFlag: { hit: boolean },
+  ): boolean => {
+    for (const op of region.operations) {
+      if (
+        op.kind === 'send' ||
+        op.kind === 'notify' ||
+        op.kind === 'random' ||
+        op.kind === 'assert'
+      ) {
+        return true;
+      }
+      if (op.kind === 'read' && op.resource !== 'state') return true;
+      if (op.kind === 'readSample') {
+        if (op.pin.kind !== 'pin' || !binding.constantPinSamples?.has(op.pin.name)) return true;
+      }
+      if (op.kind === 'writeIntent') return true;
+      if (op.kind === 'resistor') return true;
+      if (op.kind === 'call' || op.kind === 'callValue') {
+        const callee = binding.functions?.get(op.name);
+        if (!callee) return true;
+        const memoized = helperCallsHostMemo.get(callee);
+        if (memoized !== undefined) {
+          if (memoized) return true;
+          continue;
+        }
+        if (visiting.has(op.name)) {
+          cycleFlag.hit = true;
+          return true;
+        }
+        const subCycle = { hit: false };
+        visiting.add(op.name);
+        const nested = isRegionCallingHost(callee.body, visiting, subCycle);
+        visiting.delete(op.name);
+        if (!subCycle.hit) helperCallsHostMemo.set(callee, nested);
+        else cycleFlag.hit = true;
+        if (nested) return true;
+      }
+      if (op.kind === 'if') {
+        if (isRegionCallingHost(op.yes, visiting, cycleFlag)) return true;
+        if (op.no && isRegionCallingHost(op.no, visiting, cycleFlag)) return true;
+      } else if (op.kind === 'match') {
+        if (op.arms.some((a) => isRegionCallingHost(a.body, visiting, cycleFlag))) return true;
+        if (op.otherwise && isRegionCallingHost(op.otherwise, visiting, cycleFlag)) return true;
+      } else if (op.kind === 'select') {
+        if (
+          isRegionCallingHost(op.yes.body, visiting, cycleFlag) ||
+          isRegionCallingHost(op.no.body, visiting, cycleFlag)
+        ) {
+          return true;
+        }
+      } else if (op.kind === 'and' || op.kind === 'or') {
+        if (isRegionCallingHost(op.right.body, visiting, cycleFlag)) return true;
+      }
+    }
+    return false;
+  };
+
+  const helperBodyCallsHost = (inst: Instruction): boolean => {
+    // Match against resolved functions or scan binding.functions via run? Not needed:
+    // we can look up in entry.wasmSource.resolvedFunctions by name when analyzing calls, or store below!
+    void inst;
+    return false;
+  };
+  void helperBodyCallsHost;
+
+  const nameCallsHost = (fn: DirectFunctionIR, name: string): boolean => {
+    const cached = helperCallsHostMemo.get(fn);
+    if (cached !== undefined) return cached;
+    const subCycle = { hit: false };
+    const res = isRegionCallingHost(fn.body, new Set([name]), subCycle);
+    if (!subCycle.hit) helperCallsHostMemo.set(fn, res);
+    return res;
+  };
+
+  const metas: EntryMeta[] = [];
+  for (const entry of orderedEntries) {
+    const meta = analyzeEntryForWasm(entry, collector, (inst) => {
+      for (const [fnName, compiled] of entry.wasmSource?.resolvedFunctions ?? []) {
+        if (compiled.body === inst && compiled.fn) return nameCallsHost(compiled.fn, fnName);
+      }
+      return true;
+    });
+    if (meta !== undefined) metas.push(meta);
+  }
+
+  if (metas.length === 0) return undefined;
+
+  promoteInt32StateSlots(metas, collector);
+
+  // Finalize helper metadata with exact touchedLocalIndices and callsHost/usesTime
+  for (let i = 0; i < collector.helperRawList.length; i++) {
+    const raw = collector.helperRawList[i]!;
+    const fn = raw.compiled.fn;
+    const callsHost = fn !== undefined ? nameCallsHost(fn, raw.name) : true;
+    const touchedLocalIndices: number[] = [];
+    for (const slot of raw.touchedSlots) {
+      const localIdx = collector.stateLocalMap.get(slot);
+      if (localIdx !== undefined) touchedLocalIndices.push(localIdx);
+    }
+    const usesTime = callsHost || raw.compiled.body.readStates.size >= 0; // Safe conservative: F.time check in runtime or inspect `now`
+    // Actually check if fn body contains `now`:
+    const regionUsesTime = (r: RegionIR): boolean =>
+      r.operations.some(
+        (op) =>
+          op.kind === 'now' ||
+          (op.kind === 'if' && (regionUsesTime(op.yes) || (op.no && regionUsesTime(op.no)))) ||
+          (op.kind === 'select' && (regionUsesTime(op.yes.body) || regionUsesTime(op.no.body))) ||
+          ((op.kind === 'and' || op.kind === 'or') && regionUsesTime(op.right.body)),
+      );
+    void usesTime;
+    collector.helpers[i] = {
+      run: raw.compiled.run,
+      paramKinds: raw.paramKinds,
+      returnKind: raw.returnKind,
+      callsHost,
+      usesTime: callsHost || (fn !== undefined && regionUsesTime(fn.body)),
+      touchedLocalIndices,
+      writtenMemIndices: raw.writtenMemIndices,
+    };
+  }
+
+  // Collect constant-offset non-code loads (kept coherent across memStore/callHelper/writeCode/settle).
+  const constMemLoads: WasmConstMemLoad[] = [];
+  const constMemMap = new Map<string, number>();
+  const collectConstLoads = (region: RegionIR, meta: EntryMeta): void => {
+    for (const op of region.operations) {
+      if (meta.source.deadOps.has(op)) continue;
+      if (
+        'result' in op &&
+        !isValueUsed(meta.source.usedValues, op.result) &&
+        isPureEliminableOp(op)
+      ) {
+        continue;
+      }
+      if (
+        op.kind === 'load8' ||
+        op.kind === 'load16le' ||
+        op.kind === 'load16be' ||
+        op.kind === 'load32le' ||
+        op.kind === 'load32be'
+      ) {
+        if (op.memory.kind === 'memory') {
+          const memName = op.memory.name;
+          const memIdx = binding.memories.get(memName);
+          const off = meta.fold.constants.get(op.offset);
+          const size: 1 | 2 | 4 = op.kind === 'load8' ? 1 : op.kind.startsWith('load16') ? 2 : 4;
+          const memLen = binding.memoryLengths?.get(memName);
+          if (
+            validIndex(memIdx) &&
+            typeof off === 'number' &&
+            Number.isSafeInteger(off) &&
+            off >= 0 &&
+            memLen !== undefined &&
+            off + size <= memLen
+          ) {
+            const little = op.kind.endsWith('le');
+            const key = `${memIdx}:${off}:${size}:${little ? 1 : 0}`;
+            if (!constMemMap.has(key)) {
+              constMemMap.set(key, constMemLoads.length);
+              const isCode = binding.codeMemories?.has(memName) === true;
+              constMemLoads.push({
+                memIdx,
+                offset: off,
+                size,
+                little,
+                ...(isCode ? { isCode } : {}),
+              });
+            }
+          }
+        }
+      } else if (op.kind === 'if') {
+        const cond = foldedBool(meta.fold, op.condition);
+        if (cond !== undefined) {
+          const live = cond ? op.yes : op.no;
+          if (live) collectConstLoads(live, meta);
+        } else {
+          collectConstLoads(op.yes, meta);
+          if (op.no) collectConstLoads(op.no, meta);
+        }
+      } else if (op.kind === 'select') {
+        const cond = foldedBool(meta.fold, op.condition);
+        if (cond !== undefined) {
+          collectConstLoads(cond ? op.yes.body : op.no.body, meta);
+        } else {
+          collectConstLoads(op.yes.body, meta);
+          collectConstLoads(op.no.body, meta);
+        }
+      } else if (op.kind === 'and' || op.kind === 'or') {
+        collectConstLoads(op.right.body, meta);
+      } else if (op.kind === 'match') {
+        for (const arm of op.arms) collectConstLoads(arm.body, meta);
+        if (op.otherwise) collectConstLoads(op.otherwise, meta);
+      }
+    }
+  };
+  for (const meta of metas) {
+    collectConstLoads({ operations: meta.source.operations }, meta);
+  }
+
+  // Compute linear memory offsets
+  const stateCount = collector.stateSlots.length;
+  const dirtyBaseOffset = STATE_BASE_OFFSET + stateCount * 8;
+  const dirtyWords = Math.max(1, Math.ceil(stateCount / 32));
+  const bsWords = Math.max(1, Math.ceil(binding.states.size / 32));
+  const bmWords = Math.max(1, Math.ceil(binding.memories.size / 32));
+  const bsBaseOffset = dirtyBaseOffset + dirtyWords * 4;
+  const bmBaseOffset = bsBaseOffset + bsWords * 4;
+  const constMemBaseOffset = bmBaseOffset + bmWords * 4;
+  const totalBytes = constMemBaseOffset + constMemLoads.length * 4;
+  const memoryPages = Math.max(1, Math.ceil(totalBytes / 65536));
+
+  // Build Wasm binary module
+  const builder = new WasmModuleBuilder();
+  builder.setMemoryPages(memoryPages);
+  builder.exportMemory('memory');
+
+  const checkPc = builder.addImport('env', 'checkPc', [VAL_F64], [VAL_F64]);
+  const checkDuration = builder.addImport('env', 'checkDuration', [VAL_F64], [VAL_F64]);
+  const throwTimeRange = builder.addImport('env', 'throwTimeRange', [], []);
+  const checkBoolean = builder.addImport('env', 'checkBoolean', [VAL_F64], [VAL_I32]);
+  const mathRem = builder.addImport('env', 'mathRem', [VAL_F64, VAL_F64], [VAL_F64]);
+  const mathPow = builder.addImport('env', 'mathPow', [VAL_F64, VAL_F64], [VAL_F64]);
+  const mathRound = builder.addImport('env', 'mathRound', [VAL_F64], [VAL_F64]);
+  const mathMin = builder.addImport('env', 'mathMin', [VAL_F64, VAL_F64], [VAL_F64]);
+  const mathMax = builder.addImport('env', 'mathMax', [VAL_F64, VAL_F64], [VAL_F64]);
+  const memLoad = builder.addImport(
+    'env',
+    'memLoad',
+    [VAL_I32, VAL_F64, VAL_I32, VAL_I32],
+    [VAL_F64],
+  );
+  const memStore = builder.addImport(
+    'env',
+    'memStore',
+    [VAL_I32, VAL_F64, VAL_F64, VAL_I32, VAL_I32],
+    [VAL_I32],
+  );
+  const writeCode = builder.addImport(
+    'env',
+    'writeCode',
+    [VAL_I32, VAL_I32, VAL_F64, VAL_F64],
+    [VAL_I32],
+  );
+  const writePinFast = builder.addImport(
+    'env',
+    'writePinFast',
+    [VAL_I32, VAL_I32, VAL_I32, VAL_F64],
+    [VAL_I32],
+  );
+  const writePinWasm = builder.addImport(
+    'env',
+    'writePinWasm',
+    [VAL_I32, VAL_I32, VAL_I32],
+    [VAL_I32],
+  );
+  const writePin = builder.addImport(
+    'env',
+    'writePin',
+    [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_F64],
+    [VAL_I32],
+  );
+  const writeHostPin = builder.addImport(
+    'env',
+    'writeHostPin',
+    [VAL_I32, VAL_I32, VAL_F64],
+    [VAL_I32],
+  );
+  const hostAssert = builder.addImport('env', 'hostAssert', [VAL_I32, VAL_F64], []);
+  const settleFusedFast = builder.addImport(
+    'env',
+    'settleFusedFast',
+    [VAL_F64, VAL_I32],
+    [VAL_I32],
+  );
+  const settleFusedWasm = builder.addImport('env', 'settleFusedWasm', [VAL_F64], [VAL_I32]);
+  const settleFusedFull = builder.addImport('env', 'settleFusedFull', [VAL_F64], [VAL_I32]);
+  const finishCheckpoint = builder.addImport(
+    'env',
+    'finishCheckpoint',
+    [VAL_F64, VAL_I32],
+    [VAL_I32],
+  );
+  const pauseInline = builder.addImport(
+    'env',
+    'pauseInline',
+    [VAL_F64, VAL_I32, VAL_I32],
+    [VAL_I32],
+  );
+  const resistorDyn = builder.addImport(
+    'env',
+    'resistorDyn',
+    [VAL_I32, VAL_F64, VAL_F64],
+    [VAL_I32],
+  );
+  const combineDynReset = builder.addImport('env', 'combineDynReset', [], []);
+  const combineDynPush = builder.addImport('env', 'combineDynPush', [VAL_I32], []);
+  const combineDynFinish = builder.addImport('env', 'combineDynFinish', [], [VAL_I32]);
+  const callHelper = builder.addImport(
+    'env',
+    'callHelper',
+    [VAL_I32, VAL_I32, VAL_F64, VAL_F64, VAL_F64, VAL_F64],
+    [VAL_F64],
+  );
+
+  const toInt32Slow = emitToInt32SlowHelper(builder);
+  const readLocalIndices = [...collector.readLocalSet].sort((a, b) => a - b);
+  const writtenLocalIndices = [...collector.writtenStateIndices]
+    .map((slot) => collector.stateLocalMap.get(slot)!)
+    .sort((a, b) => a - b);
+
+  const emitter = new WasmStepEmitter(
+    collector,
+    dirtyBaseOffset,
+    dirtyWords,
+    readLocalIndices,
+    writtenLocalIndices,
+    bsBaseOffset,
+    bsWords,
+    bmBaseOffset,
+    bmWords,
+    constMemBaseOffset,
+    constMemMap,
+    {
+      toInt32Slow,
+      checkPc,
+      checkDuration,
+      throwTimeRange,
+      checkBoolean,
+      mathRem,
+      mathPow,
+      mathRound,
+      mathMin,
+      mathMax,
+      memLoad,
+      memStore,
+      writeCode,
+      writePinFast,
+      writePinWasm,
+      writePin,
+      writeHostPin,
+      hostAssert,
+      settleFusedFast,
+      settleFusedWasm,
+      settleFusedFull,
+      finishCheckpoint,
+      pauseInline,
+      resistorDyn,
+      combineDynReset,
+      combineDynPush,
+      combineDynFinish,
+      callHelper,
+    },
+  );
+
+  const sortedPcs = metas.map((m) => m.entry.pcValue).sort((a, b) => a - b);
+  emitter.emitShard(metas, sortedPcs);
+  const stepFunc = builder.addFunction([VAL_F64, VAL_F64], [], emitter.localTypes, emitter.code);
+  builder.exportFunction('step', stepFunc);
+
+  const binary = builder.finish();
+  let module: WasmModuleHandle;
+  try {
+    module = new wasmApi.Module(binary);
+  } catch {
+    return undefined;
+  }
+
+  const allEntriesCovered = metas.length === orderedEntries.length;
+  const resumableSuffixFree = orderedEntries.every(
+    (entry) => entry.duration === undefined || (entry.suffix.length === 0 && !entry.isolated),
+  );
+  const resumeEntries: [number, { readonly stop: boolean }][] = [];
+  if (resumableSuffixFree) {
+    for (const entry of orderedEntries) {
+      if (entry.duration !== undefined && entry.resumeId !== 0) {
+        resumeEntries.push([entry.resumeId, { stop: entry.stop }]);
+      }
+    }
+  }
+
+  const plan: WasmShardPlan = {
+    wasmPcs: metas.map((m) => m.entry.pcValue),
+    allEntriesCovered,
+    pcIndex: binding.pc.index,
+    stateSlots: collector.stateSlots,
+    stateKinds: collector.stateKinds,
+    readLocalIndices,
+    dirtyBaseOffset,
+    dirtyWords,
+    bsBaseOffset,
+    bsWords,
+    bmBaseOffset,
+    bmWords,
+    constMemBaseOffset,
+    constMemLoads,
+    hostPinNames: collector.hostPinNames,
+    resistors: collector.resistors,
+    helpers: collector.helpers,
+    messages: collector.messages,
+    resumableSuffixFree,
+    resumeEntries,
+    wasmBytes: binary.byteLength,
+  };
+
+  return { module, plan };
+}

@@ -1,5 +1,5 @@
 import type { DeclarationIR, OperationIR, RegionIR } from '@mica-js/device-model';
-import type { SynchronousRunner } from '@mica-js/compiler';
+import type { ReactionFrame, SynchronousRunner } from '@mica-js/compiler';
 import {
   ElectricalError,
   validateResistance,
@@ -80,6 +80,7 @@ export interface FusedFastReaction {
   readonly field: 'sample' | 'level' | 'voltage' | 'status' | undefined;
   readonly edgeGuard: ReactionEdgeGuard | undefined;
   readonly runner: SynchronousRunner;
+  readonly runReaction: (reaction?: ReactionFrame) => unknown;
   readonly targetInstance: Instance;
   readonly frame: { previous: unknown; current: unknown; readonly captures: unknown[] };
 }
@@ -1415,6 +1416,7 @@ export function buildSyncPropagationPlan(
           field: target.field,
           edgeGuard: target.edgeGuard,
           runner: target.runner,
+          runReaction: target.runner.runReaction ?? ((rf) => target.runner(undefined, rf)),
           targetInstance: target.reaction.instance,
           frame: { previous: undefined, current: undefined, captures: [] },
         };

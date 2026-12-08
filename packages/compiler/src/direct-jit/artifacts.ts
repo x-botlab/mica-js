@@ -13,7 +13,7 @@ import type {
   DirectJitShareCandidate,
 } from '../types.js';
 import type { RegionIR } from '@mica-js/device-model';
-import { structuralDigest } from '../structure.js';
+import { structuralDigest, structuralDigestWithFrozen } from '../structure.js';
 import { type DirectFunctionIR, helpers } from './helpers.js';
 import { Instruction, type ResolveFunction } from './instruction.js';
 
@@ -51,6 +51,7 @@ export interface BindingFingerprint {
   readonly pcName: string;
   readonly pcIndex: number;
   readonly host: boolean;
+  readonly wasmShards: boolean;
   readonly trackCodeWrites: boolean;
   readonly trackEntryBlockedStates: boolean;
   readonly blockedStates: readonly string[] | undefined;
@@ -83,6 +84,7 @@ interface ArtifactBindingDescriptor {
   readonly pcName: string;
   readonly pcIndex: number;
   readonly host: boolean;
+  readonly wasmShards: boolean;
   readonly trackCodeWrites: boolean;
   readonly trackEntryBlockedStates: boolean;
   readonly blockedStates: readonly string[] | undefined;
@@ -128,6 +130,11 @@ interface ArtifactShardEntry {
   readonly functions: readonly [ResidentStep, ResidentResume | undefined];
 }
 
+export interface ArtifactWasmShardEntry {
+  readonly value: unknown;
+  readonly bytes: number;
+}
+
 export interface ArtifactCacheState {
   /** Append-only values referenced by `C[index]`; replaced only when the cap is exceeded. */
   constants: unknown[];
@@ -143,6 +150,9 @@ export interface ArtifactCacheState {
   /** Exact source key → unbound factory in LRU order. */
   readonly shards: Map<string, ArtifactShardEntry>;
   shardSourceUnits: number;
+  /** Exact key → compiled Wasm shard module & plan in LRU order. */
+  readonly wasmShards: Map<string, ArtifactWasmShardEntry>;
+  wasmShardBytes: number;
   readonly dispatchers: Map<
     number,
     { readonly fn: StatelessSessionDispatcher; readonly bytes: number }
@@ -284,6 +294,12 @@ export interface ResidentShard {
   signature: readonly Instruction[] | undefined;
   dirty: boolean;
   sealed?: boolean;
+  hot?: boolean;
+  promotedCold?: boolean | undefined;
+  wasmCompiled?: boolean | undefined;
+  wasmBytes?: number | undefined;
+  shadowEntries?: Instruction[] | undefined;
+  installedStep?: ResidentStep | undefined;
 }
 
 export interface DirectJitCacheState {
@@ -391,6 +407,8 @@ function createArtifactCacheState(): ArtifactCacheState {
     instructionSourceUnits: 0,
     shards: new Map(),
     shardSourceUnits: 0,
+    wasmShards: new Map(),
+    wasmShardBytes: 0,
     dispatchers: new Map(),
     stats: {
       compiledInstructions: 0,
@@ -511,6 +529,8 @@ function resetArtifactConstants(artifact: ArtifactCacheState): void {
   // emission, so drop the source/factory cache with the generation that produced it.
   artifact.shards.clear();
   artifact.shardSourceUnits = 0;
+  artifact.wasmShards.clear();
+  artifact.wasmShardBytes = 0;
 }
 
 /**
@@ -578,6 +598,28 @@ function sortedNames(values: readonly string[] | undefined): readonly string[] |
   return values === undefined ? undefined : [...values].sort();
 }
 
+const frozenFunctionDigests = new WeakMap<DirectFunctionIR, string>();
+
+function functionStructuralDigest(fn: DirectFunctionIR): string | undefined {
+  const cached = frozenFunctionDigests.get(fn);
+  if (cached !== undefined) return cached;
+  const result = structuralDigestWithFrozen(fn);
+  if (result === undefined) return undefined;
+  if (result.deepFrozen) frozenFunctionDigests.set(fn, result.digest);
+  return result.digest;
+}
+
+function bindingStructuralDigest(descriptor: ArtifactBindingDescriptor): string | undefined {
+  if (descriptor.functions === undefined) return structuralDigest(descriptor);
+  const functionDigests: [string, string][] = [];
+  for (const [name, fn] of descriptor.functions) {
+    const fnDigest = functionStructuralDigest(fn);
+    if (fnDigest === undefined) return undefined;
+    functionDigests.push([name, fnDigest]);
+  }
+  return structuralDigest({ ...descriptor, functions: functionDigests });
+}
+
 export function artifactBindingContext(
   binding: DirectJitBinding,
   fingerprint: BindingFingerprint,
@@ -593,6 +635,7 @@ export function artifactBindingContext(
     pcName: fingerprint.pcName,
     pcIndex: fingerprint.pcIndex,
     host: fingerprint.host,
+    wasmShards: fingerprint.wasmShards,
     trackCodeWrites: fingerprint.trackCodeWrites,
     trackEntryBlockedStates: fingerprint.trackEntryBlockedStates,
     blockedStates: sortedNames(fingerprint.blockedStates),
@@ -608,7 +651,7 @@ export function artifactBindingContext(
     shardSlotLimit: binding.shardSlotLimit,
   };
   const digest =
-    structuralDigest(descriptor) ??
+    bindingStructuralDigest(descriptor) ??
     `identity:${structuralIdentity(binding)}:${descriptor.split ? 1 : 0}:${descriptor.shardSize ?? '-'}:${descriptor.shardSlotLimit ?? '-'}`;
   const context = { descriptor, digest };
   artifactBindings.set(binding, { context });
@@ -673,6 +716,7 @@ function sameArtifactBinding(
     (left.pcName === right.pcName &&
       Object.is(left.pcIndex, right.pcIndex) &&
       left.host === right.host &&
+      left.wasmShards === right.wasmShards &&
       left.trackCodeWrites === right.trackCodeWrites &&
       left.trackEntryBlockedStates === right.trackEntryBlockedStates &&
       left.split === right.split &&
@@ -880,6 +924,7 @@ export function bindingFingerprint(binding: DirectJitBinding): BindingFingerprin
     pcName: binding.pc.name,
     pcIndex: binding.pc.index,
     host: binding.host === true,
+    wasmShards: binding.wasmShards === true,
     trackCodeWrites: binding.trackCodeWrites === true,
     trackEntryBlockedStates: binding.trackEntryBlockedStates === true,
     functions: binding.functions === undefined ? undefined : [...binding.functions],
@@ -955,6 +1000,7 @@ export function sameBinding(left: BindingFingerprint, right: BindingFingerprint)
     left.pcName === right.pcName &&
     left.pcIndex === right.pcIndex &&
     left.host === right.host &&
+    left.wasmShards === right.wasmShards &&
     left.trackCodeWrites === right.trackCodeWrites &&
     left.trackEntryBlockedStates === right.trackEntryBlockedStates &&
     sameOptionalPairs(left.functions, right.functions) &&

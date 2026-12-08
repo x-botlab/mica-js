@@ -1,0 +1,995 @@
+import type { DeclarationIR, RegionIR } from '@mica-js/device-model';
+import {
+  BRIDGE_ERR_INVALID_BOOL,
+  BRIDGE_ERR_INVALID_INT,
+  BRIDGE_ERR_NONE,
+  BRIDGE_ERR_RANGE_OOB,
+  BRIDGE_HDR_ANY_DIRTY,
+  BRIDGE_HDR_ERROR_CODE,
+  BRIDGE_HDR_FUSED_DISPATCHES_DELTA,
+  BRIDGE_HDR_FUSED_SKIPS_DELTA,
+  BRIDGE_HDR_MCU_PIN_COUNT,
+  BRIDGE_HDR_NEED_PUBLISH,
+  BRIDGE_HDR_STAGED_NEXT_LEVEL,
+  BRIDGE_HDR_STAGED_PIN_IDX,
+  BRIDGE_HDR_STAGED_SLOT,
+  BRIDGE_HDR_SWITCHED_SOLVES_DELTA,
+  BRIDGE_HDR_VERSION_EPOCH_DELTA,
+  BRIDGE_MEM_META_STRIDE,
+  BRIDGE_PIN_STRIDE,
+  BRIDGE_PIN_TABLE_OFFSET,
+  type CompiledWasmBridgeTargetLayout,
+  type DirectJitFrame,
+  PIN_DIRTY_INTENT_BIT,
+  PIN_DIRTY_REACT_PREV_BIT,
+  PIN_DIRTY_SAMPLE_BIT,
+  PIN_LEVEL_UNKNOWN,
+  PIN_META_DIFF0_BIT,
+  PIN_META_DIFF1_BIT,
+  PIN_META_FORBID_CURR_SHIFT,
+  PIN_META_HAS_EDGE_GUARD_BIT,
+  PIN_META_HAS_FORBID_CURR_BIT,
+  PIN_META_HAS_REQ_CURR_BIT,
+  PIN_META_HAS_REQ_PREV_BIT,
+  PIN_META_REACT_ENABLED_BIT,
+  PIN_META_REACT_PIN_IN_NET_BIT,
+  PIN_META_REQ_CURR_SHIFT,
+  PIN_META_REQ_PREV_SHIFT,
+  PIN_META_SLOT0_L0_SHIFT,
+  PIN_META_SLOT0_L1_SHIFT,
+  PIN_META_SLOT1_L0_SHIFT,
+  PIN_META_SLOT1_L1_SHIFT,
+  PIN_OFF_CUR_HANDLE,
+  PIN_OFF_CUR_LEVEL0,
+  PIN_OFF_CUR_LEVEL1,
+  PIN_OFF_CUR_SLOT,
+  PIN_OFF_DIRTY,
+  PIN_OFF_ENABLED,
+  PIN_OFF_HANDLE0,
+  PIN_OFF_HANDLE1,
+  PIN_OFF_IS_FUSED,
+  PIN_OFF_META,
+  PIN_OFF_REACT_FN_IDX,
+  PIN_OFF_REACT_PREV,
+  PIN_OFF_VER_DELTA0,
+  PIN_OFF_VER_DELTA1,
+  type WasmBridgePinSource,
+  type WasmBridgeReactionSpec,
+  type WasmBridgeTargetSpec,
+  type WasmSwitchedBridge,
+  codeToPinLevel,
+  compileWasmBoardBridge,
+  pinLevelToCode,
+} from '@mica-js/compiler';
+import type { ElectricalPin, PinSample, ResistorBranch } from '../electrical';
+import {
+  type FusedFastReaction,
+  type SwitchedNet,
+  resolveSwitchedNetSamplesFast,
+  scanRegionPinEffects,
+} from './board-fusion';
+import type { Instance } from './instance';
+import type { JitRuntimeHost } from './jit/stats';
+import type { DirectJitLayout, ResourceSlot } from './state';
+
+export interface WasmBridgeDiagnostics {
+  readonly compiledReactionCount: number;
+  readonly compiledReactionIndices: readonly number[];
+  readonly admittedMcuPinIndices: readonly number[];
+}
+
+export const wasmBridgeDiagnostics = new WeakMap<WasmSwitchedBridge, WasmBridgeDiagnostics>();
+
+interface McuSlotSource {
+  readonly mcuPinIdx: number;
+  readonly side: 0 | 1;
+}
+
+interface PinEntry {
+  readonly mcuPinIdx: number;
+  readonly mcuPin: ElectricalPin;
+  readonly otherPin: ElectricalPin;
+  readonly mcuSide: 0 | 1;
+  readonly net: SwitchedNet;
+  readonly s0: ResourceSlot;
+  readonly s1: ResourceSlot;
+  readonly isFused: boolean;
+  readonly fastReaction: FusedFastReaction | undefined;
+  readonly origSub0: number;
+  readonly origSub1: number;
+  readonly targetIdx: number;
+  compiledReactFnIdx: number;
+  slot0Intent: readonly ResistorBranch[] | undefined;
+  slot0Samples: readonly PinSample[] | undefined;
+  slot0Epoch: number;
+  slot1Intent: readonly ResistorBranch[] | undefined;
+  slot1Samples: readonly PinSample[] | undefined;
+  slot1Epoch: number;
+  lastLearnedSlot: 0 | 1;
+  readonly baseGuardBits: number;
+}
+
+interface ExtPinEntry {
+  readonly pin: ElectricalPin;
+  readonly slot: number;
+}
+
+interface TargetState {
+  readonly instance: Instance;
+  readonly bank: ReturnType<Instance['directStateBank']>;
+  readonly stateSlots: readonly ResourceSlot[];
+  readonly stateKinds: readonly ('number' | 'bool')[];
+  readonly memoryNames: readonly string[];
+  readonly memoryBytes: readonly Uint8Array[];
+  readonly memorySlots: readonly ResourceSlot[];
+  readonly layout: CompiledWasmBridgeTargetLayout;
+  readonly lastStateVer: Int32Array;
+  readonly lastMemVer: Int32Array;
+  lastObserverRev: number;
+  cleanCodeMemories: boolean;
+}
+
+interface ShardHandles {
+  readonly handle0: Int32Array;
+  readonly handle1: Int32Array;
+  readonly epoch0: Int32Array;
+  readonly epoch1: Int32Array;
+}
+
+function sameSample(a: PinSample, b: PinSample): boolean {
+  return a === b || (a.level === b.level && a.voltage === b.voltage && a.status === b.status);
+}
+
+function pinBaseI32(mcuPinIdx: number): number {
+  return (BRIDGE_PIN_TABLE_OFFSET + mcuPinIdx * BRIDGE_PIN_STRIDE) >>> 2;
+}
+
+const MEM_META_STRIDE_I32 = BRIDGE_MEM_META_STRIDE >>> 2;
+
+function collectReferencedPinNames(
+  body: RegionIR,
+  functions: ReadonlyMap<string, Extract<DeclarationIR, { kind: 'function' }>>,
+): Set<string> | undefined {
+  const pins = new Set<string>();
+  const visitedFns = new Set<string>();
+  let unknownPin = false;
+
+  const visitRegion = (region: RegionIR): void => {
+    scanRegionPinEffects(region, {
+      onReadPin(pin) {
+        if (pin === null) unknownPin = true;
+        else pins.add(pin);
+      },
+      onWritePin() {},
+      onCall(name) {
+        if (visitedFns.has(name)) return;
+        const decl = functions.get(name);
+        if (decl === undefined) return;
+        visitedFns.add(name);
+        visitRegion(decl.body);
+      },
+    });
+  };
+
+  visitRegion(body);
+  return unknownPin ? undefined : pins;
+}
+
+function packEntryMeta(entry: PinEntry, reactEnabled: boolean): number {
+  const s0 = entry.slot0Samples;
+  const s1 = entry.slot1Samples;
+  const s0l0 = s0 !== undefined ? pinLevelToCode(s0[0]!.level) : PIN_LEVEL_UNKNOWN;
+  const s0l1 = s0 !== undefined ? pinLevelToCode(s0[1]!.level) : PIN_LEVEL_UNKNOWN;
+  const s1l0 = s1 !== undefined ? pinLevelToCode(s1[0]!.level) : PIN_LEVEL_UNKNOWN;
+  const s1l1 = s1 !== undefined ? pinLevelToCode(s1[1]!.level) : PIN_LEVEL_UNKNOWN;
+  const diff0 = s0 !== undefined && s1 !== undefined && !sameSample(s0[0]!, s1[0]!);
+  const diff1 = s0 !== undefined && s1 !== undefined && !sameSample(s0[1]!, s1[1]!);
+  return (
+    entry.baseGuardBits |
+    ((s0l0 & 3) << PIN_META_SLOT0_L0_SHIFT) |
+    ((s0l1 & 3) << PIN_META_SLOT0_L1_SHIFT) |
+    ((s1l0 & 3) << PIN_META_SLOT1_L0_SHIFT) |
+    ((s1l1 & 3) << PIN_META_SLOT1_L1_SHIFT) |
+    (diff0 ? PIN_META_DIFF0_BIT : 0) |
+    (diff1 ? PIN_META_DIFF1_BIT : 0) |
+    (reactEnabled ? PIN_META_REACT_ENABLED_BIT : 0)
+  );
+}
+
+/**
+ * Create a per-MCU-JIT WebAssembly board bridge covering eligible 2-pin switched nets and
+ * pure-numeric peripheral edge reactions on the board.
+ */
+export function createBoardWasmBridge(
+  board: JitRuntimeHost,
+  mcuInstance: Instance,
+  layout: DirectJitLayout,
+): WasmSwitchedBridge | undefined {
+  const mcuPinCount = layout.pinNames.length;
+  if (mcuPinCount === 0) return undefined;
+
+  const pinEntries: (PinEntry | undefined)[] = new Array(mcuPinCount);
+  const trackedPins: PinEntry[] = [];
+  const pinSlotToMcuSource = new Map<number, McuSlotSource>();
+  const targetIndexByInstance = new Map<Instance, number>();
+  const targetDrafts: {
+    readonly instance: Instance;
+    readonly bank: ReturnType<Instance['directStateBank']>;
+    readonly stateKinds: ('number' | 'bool')[];
+    readonly constValues: Map<string, number | boolean>;
+    readonly memoryNames: string[];
+    readonly memoryLengths: number[];
+    readonly memoryBytes: Uint8Array[];
+    readonly memorySlots: ResourceSlot[];
+    readonly functions: Map<string, Extract<DeclarationIR, { kind: 'function' }>>;
+  }[] = [];
+
+  const getOrCreateTargetDraft = (instance: Instance): number => {
+    const existing = targetIndexByInstance.get(instance);
+    if (existing !== undefined) return existing;
+
+    const bank = instance.directStateBank();
+    const stateKinds: ('number' | 'bool')[] = [];
+    for (const name of bank.stateNames) {
+      const decl = instance.declarations.get(name);
+      stateKinds.push(decl?.kind === 'state' && decl.type.kind === 'bool' ? 'bool' : 'number');
+    }
+
+    const constValues = new Map<string, number | boolean>();
+    const memoryNames: string[] = [];
+    const memoryLengths: number[] = [];
+    const memoryBytes: Uint8Array[] = [];
+    const memorySlots: ResourceSlot[] = [];
+    const functions = new Map<string, Extract<DeclarationIR, { kind: 'function' }>>();
+
+    for (const [name, decl] of instance.declarations) {
+      if (decl.kind === 'const' || decl.kind === 'property') {
+        if (decl.type.kind !== 'number' && decl.type.kind !== 'bool') continue;
+        const val = instance.read(decl.kind, name);
+        if (typeof val === 'number' || typeof val === 'boolean') {
+          constValues.set(name, val);
+        }
+      } else if (decl.kind === 'memory') {
+        if (instance.codeMemories.has(name)) continue;
+        const slot = instance.memoryResources.get(name);
+        if (slot === undefined) continue;
+        const bytes = instance.memory(name);
+        memoryNames.push(name);
+        memoryLengths.push(bytes.length);
+        memoryBytes.push(bytes);
+        memorySlots.push(slot);
+      } else if (decl.kind === 'function') {
+        functions.set(name, decl);
+      }
+    }
+
+    const idx = targetDrafts.length;
+    targetIndexByInstance.set(instance, idx);
+    targetDrafts.push({
+      instance,
+      bank,
+      stateKinds,
+      constValues,
+      memoryNames,
+      memoryLengths,
+      memoryBytes,
+      memorySlots,
+      functions,
+    });
+    return idx;
+  };
+
+  interface ReactionCandidate {
+    readonly mcuPinIdx: number;
+    readonly targetIdx: number;
+    readonly body: RegionIR;
+    readonly fastReaction: FusedFastReaction;
+  }
+  const reactionCandidates: ReactionCandidate[] = [];
+
+  for (let i = 0; i < mcuPinCount; i++) {
+    const mcuPin = layout.pinObjects[i];
+    const slot = layout.pinElectricalSlots[i];
+    if (mcuPin === undefined || slot === undefined) continue;
+    const net = board.switchedNetBySlot[slot];
+    if (
+      net === undefined ||
+      !net.active ||
+      net.pins.length !== 2 ||
+      net.pin0 === undefined ||
+      net.pin1 === undefined ||
+      net.sampleSlot0 === undefined ||
+      net.sampleSlot1 === undefined ||
+      net.cyclic
+    ) {
+      continue;
+    }
+
+    const mcuSide: 0 | 1 = net.pin0 === mcuPin ? 0 : 1;
+    const otherPin = mcuSide === 0 ? net.pin1 : net.pin0;
+    pinSlotToMcuSource.set(net.slots[0]!, { mcuPinIdx: i, side: 0 });
+    pinSlotToMcuSource.set(net.slots[1]!, { mcuPinIdx: i, side: 1 });
+
+    const fast = net.fastReaction;
+    const isFused =
+      net.directSync !== undefined &&
+      fast !== undefined &&
+      fast.targetInstance !== mcuInstance &&
+      fast.field === 'level' &&
+      fast.edgeGuard !== undefined;
+    const hasPlainDirectSyncConflict = net.directSync !== undefined && !isFused;
+    if (hasPlainDirectSyncConflict) continue;
+
+    let baseGuardBits = 0;
+    let targetIdx = -1;
+    if (isFused) {
+      const guard = fast.edgeGuard!;
+      baseGuardBits |=
+        PIN_META_HAS_EDGE_GUARD_BIT |
+        (fast.pinIndexInNet === 1 ? PIN_META_REACT_PIN_IN_NET_BIT : 0) |
+        (guard.hasRequirePrevious
+          ? PIN_META_HAS_REQ_PREV_BIT |
+            ((pinLevelToCode(guard.requirePrevious) & 3) << PIN_META_REQ_PREV_SHIFT)
+          : 0) |
+        (guard.hasRequireCurrent
+          ? PIN_META_HAS_REQ_CURR_BIT |
+            ((pinLevelToCode(guard.requireCurrent) & 3) << PIN_META_REQ_CURR_SHIFT)
+          : 0) |
+        (guard.hasForbidCurrent
+          ? PIN_META_HAS_FORBID_CURR_BIT |
+            ((pinLevelToCode(guard.forbidCurrent) & 3) << PIN_META_FORBID_CURR_SHIFT)
+          : 0);
+      targetIdx = getOrCreateTargetDraft(fast.targetInstance);
+      reactionCandidates.push({
+        mcuPinIdx: i,
+        targetIdx,
+        body: fast.reaction.declaration.body,
+        fastReaction: fast,
+      });
+    }
+
+    const entry: PinEntry = {
+      mcuPinIdx: i,
+      mcuPin,
+      otherPin,
+      mcuSide,
+      net,
+      s0: net.sampleSlot0,
+      s1: net.sampleSlot1,
+      isFused,
+      fastReaction: isFused ? fast : undefined,
+      origSub0: net.sampleSlot0.subscribers.size,
+      origSub1: net.sampleSlot1.subscribers.size,
+      targetIdx,
+      compiledReactFnIdx: -1,
+      slot0Intent: undefined,
+      slot0Samples: undefined,
+      slot0Epoch: 0,
+      slot1Intent: undefined,
+      slot1Samples: undefined,
+      slot1Epoch: 0,
+      lastLearnedSlot: 1,
+      baseGuardBits,
+    };
+    pinEntries[i] = entry;
+    trackedPins.push(entry);
+  }
+
+  if (trackedPins.length === 0) return undefined;
+
+  // Map peripheral reaction pin reads to MCU pins, constant pins, or extPins.
+  const extPins: ExtPinEntry[] = [];
+  const extIdxBySlot = new Map<number, number>();
+  const reactionSpecs: WasmBridgeReactionSpec[] = [];
+  const reactionSpecMcuPins: number[] = [];
+
+  for (const cand of reactionCandidates) {
+    const draft = targetDrafts[cand.targetIdx]!;
+    const refPinNames = collectReferencedPinNames(cand.body, draft.functions);
+    if (refPinNames === undefined) continue;
+
+    const pinSources = new Map<string, WasmBridgePinSource>();
+    let mappable = true;
+    for (const pinName of refPinNames) {
+      const tPin = draft.instance.pins.get(pinName);
+      const tSlot = tPin === undefined ? undefined : board.electricalSlots.get(tPin);
+      if (tPin === undefined || tSlot === undefined) {
+        mappable = false;
+        break;
+      }
+      const constSample = board.constantPinSamples[tSlot];
+      if (constSample !== undefined) {
+        pinSources.set(pinName, { kind: 'const', levelCode: pinLevelToCode(constSample.level) });
+        continue;
+      }
+      const mcuSrc = pinSlotToMcuSource.get(tSlot);
+      if (mcuSrc !== undefined) {
+        pinSources.set(pinName, {
+          kind: 'mcuPin',
+          mcuPinIdx: mcuSrc.mcuPinIdx,
+          side: mcuSrc.side,
+        });
+        continue;
+      }
+      if (board.deadElectricalSlots[tSlot] === 0) {
+        let extIdx = extIdxBySlot.get(tSlot);
+        if (extIdx === undefined) {
+          extIdx = extPins.length;
+          extIdxBySlot.set(tSlot, extIdx);
+          extPins.push({ pin: tPin, slot: tSlot });
+        }
+        pinSources.set(pinName, { kind: 'ext', extIdx });
+        continue;
+      }
+      // Dead non-constant pin: decline Wasm compilation to avoid unpromoted reads.
+      mappable = false;
+      break;
+    }
+
+    if (!mappable) continue;
+    reactionSpecMcuPins.push(cand.mcuPinIdx);
+    reactionSpecs.push({
+      mcuPinIdx: cand.mcuPinIdx,
+      targetIdx: cand.targetIdx,
+      body: cand.body,
+      pinSources,
+    });
+  }
+
+  const targetSpecs: WasmBridgeTargetSpec[] = targetDrafts.map((d) => ({
+    stateNames: d.bank.stateNames,
+    stateKinds: d.stateKinds,
+    constValues: d.constValues,
+    memoryNames: d.memoryNames,
+    memoryLengths: d.memoryLengths,
+    functions: d.functions,
+  }));
+
+  const compiled: CompiledWasmBridgeResult | undefined = compileWasmBoardBridge({
+    mcuPinCount,
+    extPinCount: extPins.length,
+    targets: targetSpecs,
+    reactions: reactionSpecs,
+  });
+  type CompiledWasmBridgeResult = ReturnType<typeof compileWasmBoardBridge>;
+  if (compiled === undefined) return undefined;
+
+  const instance = new globalThis.WebAssembly.Instance(compiled.module, {});
+  const exports = instance.exports as unknown as {
+    memory: { buffer: ArrayBuffer };
+    writePinWasm: (pinIdx: number, handle: number, singleWrite: number) => number;
+    settleFusedWasm: (time: number) => number;
+  };
+  const bMem = exports.memory;
+  const bI32 = new Int32Array(bMem.buffer);
+  const bF64 = new Float64Array(bMem.buffer);
+  const bU8 = new Uint8Array(bMem.buffer);
+
+  bI32[BRIDGE_HDR_MCU_PIN_COUNT >>> 2] = mcuPinCount;
+  bI32[BRIDGE_HDR_STAGED_PIN_IDX >>> 2] = -1;
+  bI32[BRIDGE_HDR_ERROR_CODE >>> 2] = BRIDGE_ERR_NONE;
+
+  for (let i = 0; i < trackedPins.length; i++) {
+    const entry = trackedPins[i]!;
+    const base = pinBaseI32(entry.mcuPinIdx);
+    bI32[base + (PIN_OFF_IS_FUSED >>> 2)] = entry.isFused ? 1 : 0;
+    bI32[base + (PIN_OFF_HANDLE0 >>> 2)] = -1;
+    bI32[base + (PIN_OFF_HANDLE1 >>> 2)] = -1;
+    bI32[base + (PIN_OFF_CUR_HANDLE >>> 2)] = -1;
+    bI32[base + (PIN_OFF_CUR_SLOT >>> 2)] = -1;
+    bI32[base + (PIN_OFF_REACT_FN_IDX >>> 2)] = -1;
+    bI32[base + (PIN_OFF_REACT_PREV >>> 2)] = -1;
+  }
+
+  for (let k = 0; k < compiled.compiledReactionIndices.length; k++) {
+    const specIdx = compiled.compiledReactionIndices[k]!;
+    const mcuPinIdx = reactionSpecMcuPins[specIdx]!;
+    pinEntries[mcuPinIdx]!.compiledReactFnIdx = k;
+  }
+
+  const targets: TargetState[] = [];
+  const targetsByIdx: (TargetState | undefined)[] = new Array(compiled.targets.length);
+  for (let tIdx = 0; tIdx < compiled.targets.length; tIdx++) {
+    const tLayout = compiled.targets[tIdx]!;
+    if (!tLayout.admitted) continue;
+    const draft = targetDrafts[tIdx]!;
+    const tState: TargetState = {
+      instance: draft.instance,
+      bank: draft.bank,
+      stateSlots: draft.bank.stateSlots,
+      stateKinds: draft.stateKinds,
+      memoryNames: draft.memoryNames,
+      memoryBytes: draft.memoryBytes,
+      memorySlots: draft.memorySlots,
+      layout: tLayout,
+      lastStateVer: new Int32Array(tLayout.stateCount).fill(-1),
+      lastMemVer: new Int32Array(tLayout.memoryCount).fill(-1),
+      lastObserverRev: -1,
+      cleanCodeMemories: false,
+    };
+    targets.push(tState);
+    targetsByIdx[tIdx] = tState;
+    for (let m = 0; m < tLayout.memoryCount; m++) {
+      if (tLayout.memDataOffsets[m]! < 0) continue;
+      const metaBase = (tLayout.memMetaOffset >>> 2) + m * MEM_META_STRIDE_I32;
+      bI32[metaBase] = tLayout.memoryLengths[m]!;
+      bI32[metaBase + 1] = 0;
+      bI32[metaBase + 2] = 0;
+    }
+  }
+
+  const singleTarget = targets.length === 1 ? targets[0]! : undefined;
+  const DEFAULT_SHARD_KEY = {};
+  const shardTables = new WeakMap<object, ShardHandles>();
+  let activeShardKey: object | undefined;
+  let activeShardTable: ShardHandles | undefined;
+  let lastStructuralEpoch = -1;
+  let lastVersionEpoch = -1;
+  let globalSlotEpoch = 0;
+  let lastGlobalSlotEpoch = -1;
+  let lastSyncSucceeded = false;
+
+  const getShardTable = (key: object): ShardHandles => {
+    let table = shardTables.get(key);
+    if (table === undefined) {
+      table = {
+        handle0: new Int32Array(mcuPinCount).fill(-1),
+        handle1: new Int32Array(mcuPinCount).fill(-1),
+        epoch0: new Int32Array(mcuPinCount),
+        epoch1: new Int32Array(mcuPinCount),
+      };
+      shardTables.set(key, table);
+    }
+    return table;
+  };
+
+  const syncTargetObserverMasks = (t: TargetState): boolean => {
+    const tLayout = t.layout;
+    const stateMaskBase = tLayout.stateBlockedOffset >>> 2;
+    for (let w = 0; w < tLayout.stateDirtyWords; w++) bI32[stateMaskBase + w] = 0;
+    for (let s = 0; s < t.stateSlots.length; s++) {
+      const slot = t.stateSlots[s]!;
+      if (slot.subscribers.size !== 0 || (slot.waiters !== undefined && slot.waiters.size !== 0)) {
+        bI32[stateMaskBase + (s >>> 5)]! |= 1 << (s & 31);
+      }
+    }
+
+    const memBlockedWords = Math.max(1, Math.ceil(tLayout.memoryCount / 32));
+    const memMaskBase = tLayout.memBlockedOffset >>> 2;
+    for (let w = 0; w < memBlockedWords; w++) bI32[memMaskBase + w] = 0;
+    for (let m = 0; m < t.memorySlots.length; m++) {
+      if (tLayout.memDataOffsets[m]! < 0) continue;
+      if (t.instance.codeMemories.has(t.memoryNames[m]!)) return false;
+      const slot = t.memorySlots[m]!;
+      if (slot.subscribers.size !== 0 || (slot.waiters !== undefined && slot.waiters.size !== 0)) {
+        bI32[memMaskBase + (m >>> 5)]! |= 1 << (m & 31);
+      }
+    }
+    return true;
+  };
+
+  const syncIn = (_frame: DirectJitFrame, shardKey: object = DEFAULT_SHARD_KEY): boolean => {
+    if (!board.isWasmBridgeClean()) {
+      lastSyncSucceeded = false;
+      return false;
+    }
+
+    const structChanged = board.bridgeStructuralEpoch !== lastStructuralEpoch;
+    const slotEpochChanged = globalSlotEpoch !== lastGlobalSlotEpoch;
+    if (
+      lastSyncSucceeded &&
+      shardKey === activeShardKey &&
+      !slotEpochChanged &&
+      !structChanged &&
+      board.versionEpochBox[0]! === lastVersionEpoch
+    ) {
+      if (singleTarget !== undefined) {
+        if (singleTarget.instance.observerRevision === singleTarget.lastObserverRev) return true;
+      } else {
+        let observersStable = true;
+        for (let i = 0; i < targets.length; i++) {
+          const t = targets[i]!;
+          if (t.instance.observerRevision !== t.lastObserverRev) {
+            observersStable = false;
+            break;
+          }
+        }
+        if (observersStable) return true;
+      }
+    }
+
+    const shardTable = getShardTable(shardKey);
+    const shardChanged = shardKey !== activeShardKey;
+    if (shardChanged) {
+      activeShardKey = shardKey;
+      activeShardTable = shardTable;
+    }
+
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i]!;
+      if (structChanged || t.instance.observerRevision !== t.lastObserverRev) {
+        t.cleanCodeMemories = syncTargetObserverMasks(t);
+        t.lastObserverRev = t.instance.observerRevision;
+      }
+      if (t.cleanCodeMemories) {
+        const statesBase = t.layout.statesOffset >>> 3;
+        const values = t.bank.stateValues;
+        for (let s = 0; s < t.stateSlots.length; s++) {
+          const ver = t.stateSlots[s]!.version;
+          if (ver !== t.lastStateVer[s]!) {
+            const raw = values[s];
+            bF64[statesBase + s] =
+              t.stateKinds[s] === 'bool' ? (raw ? 1 : 0) : typeof raw === 'number' ? raw : 0;
+            t.lastStateVer[s] = ver;
+          }
+        }
+        for (let m = 0; m < t.memorySlots.length; m++) {
+          if (t.layout.memDataOffsets[m]! < 0) continue;
+          const ver = t.memorySlots[m]!.version;
+          if (ver !== t.lastMemVer[m]!) {
+            bU8.set(t.memoryBytes[m]!, t.layout.memDataOffsets[m]!);
+            const metaBase = (t.layout.memMetaOffset >>> 2) + m * MEM_META_STRIDE_I32;
+            bI32[metaBase] = t.layout.memoryLengths[m]!;
+            bI32[metaBase + 1] = 0;
+            bI32[metaBase + 2] = 0;
+            t.lastMemVer[m] = ver;
+          }
+        }
+      }
+    }
+
+    const extBase = compiled.extLevelsOffset >>> 2;
+    for (let i = 0; i < extPins.length; i++) {
+      bI32[extBase + i] = pinLevelToCode(extPins[i]!.pin.sample.level);
+    }
+
+    for (let i = 0; i < trackedPins.length; i++) {
+      const entry = trackedPins[i]!;
+      const pIdx = entry.mcuPinIdx;
+      const base = pinBaseI32(pIdx);
+      if (shardChanged || slotEpochChanged) {
+        if (shardTable.epoch0[pIdx] !== entry.slot0Epoch) {
+          shardTable.handle0[pIdx] = -1;
+          shardTable.epoch0[pIdx] = entry.slot0Epoch;
+        }
+        if (shardTable.epoch1[pIdx] !== entry.slot1Epoch) {
+          shardTable.handle1[pIdx] = -1;
+          shardTable.epoch1[pIdx] = entry.slot1Epoch;
+        }
+        bI32[base + (PIN_OFF_HANDLE0 >>> 2)] = shardTable.handle0[pIdx]!;
+        bI32[base + (PIN_OFF_HANDLE1 >>> 2)] = shardTable.handle1[pIdx]!;
+      }
+      const net = entry.net;
+      const intent = entry.mcuPin.intent;
+      const curSlot = intent === entry.slot0Intent ? 0 : intent === entry.slot1Intent ? 1 : -1;
+
+      const s0 = entry.s0;
+      const s1 = entry.s1;
+      const noWaiters =
+        (s0.waiters === undefined || s0.waiters.size === 0) &&
+        (s1.waiters === undefined || s1.waiters.size === 0);
+      let netValid =
+        net.active &&
+        !net.pending &&
+        !net.fusedPending &&
+        !net.cyclic &&
+        entry.otherPin.intent.length === 0 &&
+        noWaiters;
+      if (netValid) {
+        if (entry.isFused) {
+          netValid =
+            net.fastReaction === entry.fastReaction &&
+            s0.subscribers.size === entry.origSub0 &&
+            s1.subscribers.size === entry.origSub1;
+        } else {
+          netValid =
+            net.directSync === undefined && s0.subscribers.size === 0 && s1.subscribers.size === 0;
+        }
+      }
+
+      bI32[base + (PIN_OFF_CUR_LEVEL0 >>> 2)] = pinLevelToCode(net.pin0!.sample.level);
+      bI32[base + (PIN_OFF_CUR_LEVEL1 >>> 2)] = pinLevelToCode(net.pin1!.sample.level);
+
+      const pinEnabled = netValid && (curSlot === 0 || curSlot === 1);
+      bI32[base + (PIN_OFF_ENABLED >>> 2)] = pinEnabled ? 1 : 0;
+      if (!pinEnabled) continue;
+
+      const curHandle = curSlot === 0 ? shardTable.handle0[pIdx]! : shardTable.handle1[pIdx]!;
+      bI32[base + (PIN_OFF_CUR_HANDLE >>> 2)] = curHandle;
+      bI32[base + (PIN_OFF_CUR_SLOT >>> 2)] = curSlot;
+
+      let reactEnabled = false;
+      if (entry.isFused) {
+        const prev = entry.fastReaction!.reaction.previous;
+        bI32[base + (PIN_OFF_REACT_PREV >>> 2)] =
+          typeof prev === 'string' ? pinLevelToCode(prev) : -1;
+        reactEnabled =
+          entry.compiledReactFnIdx >= 0 &&
+          targetsByIdx[entry.targetIdx]?.cleanCodeMemories === true;
+        bI32[base + (PIN_OFF_REACT_FN_IDX >>> 2)] = reactEnabled ? entry.compiledReactFnIdx : -1;
+      } else {
+        bI32[base + (PIN_OFF_REACT_FN_IDX >>> 2)] = -1;
+      }
+      bI32[base + (PIN_OFF_META >>> 2)] = packEntryMeta(entry, reactEnabled);
+    }
+
+    lastStructuralEpoch = board.bridgeStructuralEpoch;
+    lastVersionEpoch = board.versionEpochBox[0]!;
+    lastGlobalSlotEpoch = globalSlotEpoch;
+    lastSyncSucceeded = true;
+    return true;
+  };
+
+  const flushOut = (frame?: DirectJitFrame): void => {
+    if (bI32[BRIDGE_HDR_ANY_DIRTY >>> 2] === 0) return;
+    bI32[BRIDGE_HDR_ANY_DIRTY >>> 2] = 0;
+
+    board.fusionPlan.switchedSolves += bI32[BRIDGE_HDR_SWITCHED_SOLVES_DELTA >>> 2]!;
+    board.fusionPlan.fusedSyncDispatches += bI32[BRIDGE_HDR_FUSED_DISPATCHES_DELTA >>> 2]!;
+    board.fusionPlan.fusedEdgeSkips += bI32[BRIDGE_HDR_FUSED_SKIPS_DELTA >>> 2]!;
+    board.versionEpochBox[0]! += bI32[BRIDGE_HDR_VERSION_EPOCH_DELTA >>> 2]!;
+    const needPublish = bI32[BRIDGE_HDR_NEED_PUBLISH >>> 2]!;
+    bI32[BRIDGE_HDR_SWITCHED_SOLVES_DELTA >>> 2] = 0;
+    bI32[BRIDGE_HDR_FUSED_DISPATCHES_DELTA >>> 2] = 0;
+    bI32[BRIDGE_HDR_FUSED_SKIPS_DELTA >>> 2] = 0;
+    bI32[BRIDGE_HDR_VERSION_EPOCH_DELTA >>> 2] = 0;
+    bI32[BRIDGE_HDR_NEED_PUBLISH >>> 2] = 0;
+    let invalidatedAny = false;
+
+    const curHandles = activeShardTable;
+    for (let i = 0; i < trackedPins.length; i++) {
+      const entry = trackedPins[i]!;
+      const pIdx = entry.mcuPinIdx;
+      const base = pinBaseI32(pIdx);
+      const dirty = bI32[base + (PIN_OFF_DIRTY >>> 2)]!;
+      if (dirty === 0) continue;
+      bI32[base + (PIN_OFF_DIRTY >>> 2)] = 0;
+
+      if ((dirty & PIN_DIRTY_INTENT_BIT) !== 0 && curHandles !== undefined) {
+        const h = bI32[base + (PIN_OFF_CUR_HANDLE >>> 2)]!;
+        const intent =
+          h === curHandles.handle0[pIdx]
+            ? entry.slot0Intent
+            : h === curHandles.handle1[pIdx]
+              ? entry.slot1Intent
+              : undefined;
+        if (intent !== undefined) entry.mcuPin.intent = intent;
+      }
+
+      if ((dirty & PIN_DIRTY_SAMPLE_BIT) !== 0) {
+        const slot = bI32[base + (PIN_OFF_CUR_SLOT >>> 2)]!;
+        const samples = slot === 0 ? entry.slot0Samples : entry.slot1Samples;
+        if (samples !== undefined) {
+          entry.net.pin0!.sample = samples[0]!;
+          entry.net.pin1!.sample = samples[1]!;
+        }
+        const vd0 = bI32[base + (PIN_OFF_VER_DELTA0 >>> 2)]!;
+        if (vd0 !== 0) {
+          entry.s0.version += vd0;
+          bI32[base + (PIN_OFF_VER_DELTA0 >>> 2)] = 0;
+        }
+        const vd1 = bI32[base + (PIN_OFF_VER_DELTA1 >>> 2)]!;
+        if (vd1 !== 0) {
+          entry.s1.version += vd1;
+          bI32[base + (PIN_OFF_VER_DELTA1 >>> 2)] = 0;
+        }
+      }
+
+      if ((dirty & PIN_DIRTY_REACT_PREV_BIT) !== 0 && entry.fastReaction !== undefined) {
+        entry.fastReaction.reaction.previous = codeToPinLevel(
+          bI32[base + (PIN_OFF_REACT_PREV >>> 2)]!,
+        );
+      }
+    }
+
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i]!;
+      const tLayout = t.layout;
+      const dirtyBase = tLayout.stateDirtyOffset >>> 2;
+      const statesBase = tLayout.statesOffset >>> 3;
+      const verDeltaBase = tLayout.stateVerDeltaOffset >>> 2;
+      const values = t.bank.stateValues;
+
+      for (let w = 0; w < tLayout.stateDirtyWords; w++) {
+        let bits = bI32[dirtyBase + w]!;
+        if (bits === 0) continue;
+        bI32[dirtyBase + w] = 0;
+        t.instance.states.markDirectDirty(w, bits);
+        const wordBase = w << 5;
+        while (bits !== 0) {
+          const lsb = bits & -bits;
+          const idx = wordBase + 31 - Math.clz32(lsb);
+          bits ^= lsb;
+          const raw = bF64[statesBase + idx]!;
+          values[idx] = t.stateKinds[idx] === 'bool' ? raw !== 0 : raw;
+          const vd = bI32[verDeltaBase + idx]!;
+          if (vd !== 0) {
+            bI32[verDeltaBase + idx] = 0;
+            const slot = t.stateSlots[idx]!;
+            if (
+              slot.subscribers.size !== 0 ||
+              (slot.waiters !== undefined && slot.waiters.size !== 0)
+            ) {
+              if (vd > 1) slot.version += vd - 1;
+              board.versionEpochBox[0]!--;
+              board.invalidate(slot);
+              invalidatedAny = true;
+            } else {
+              slot.version += vd;
+            }
+            t.lastStateVer[idx] = slot.version;
+          }
+        }
+      }
+
+      for (let m = 0; m < tLayout.memoryCount; m++) {
+        if (tLayout.memDataOffsets[m]! < 0) continue;
+        const metaBase = (tLayout.memMetaOffset >>> 2) + m * MEM_META_STRIDE_I32;
+        const dMin = bI32[metaBase]!;
+        const dMax = bI32[metaBase + 1]!;
+        const vd = bI32[metaBase + 2]!;
+        if (dMax > dMin || vd !== 0) {
+          if (dMax > dMin) {
+            const memOff = tLayout.memDataOffsets[m]!;
+            t.memoryBytes[m]!.set(bU8.subarray(memOff + dMin, memOff + dMax), dMin);
+          }
+          bI32[metaBase] = tLayout.memoryLengths[m]!;
+          bI32[metaBase + 1] = 0;
+          bI32[metaBase + 2] = 0;
+          if (vd !== 0) {
+            const slot = t.memorySlots[m]!;
+            if (
+              slot.subscribers.size !== 0 ||
+              (slot.waiters !== undefined && slot.waiters.size !== 0)
+            ) {
+              if (vd > 1) slot.version += vd - 1;
+              board.versionEpochBox[0]!--;
+              board.invalidate(slot);
+              invalidatedAny = true;
+            } else {
+              slot.version += vd;
+            }
+            t.lastMemVer[m] = slot.version;
+          }
+        }
+      }
+    }
+
+    if (needPublish !== 0 || invalidatedAny) {
+      if (frame !== undefined) frame.publishPending = true;
+    }
+
+    const stagedIdx = bI32[BRIDGE_HDR_STAGED_PIN_IDX >>> 2]!;
+    if (stagedIdx >= 0) {
+      const stagedSlot = bI32[BRIDGE_HDR_STAGED_SLOT >>> 2]!;
+      const stagedNextLevel = bI32[BRIDGE_HDR_STAGED_NEXT_LEVEL >>> 2]!;
+      bI32[BRIDGE_HDR_STAGED_PIN_IDX >>> 2] = -1;
+      const entry = pinEntries[stagedIdx];
+      if (entry !== undefined) {
+        const samples = stagedSlot === 0 ? entry.slot0Samples : entry.slot1Samples;
+        if (samples !== undefined) {
+          board.stagePendingFromWasmBridge(entry.net, samples, codeToPinLevel(stagedNextLevel));
+          if (frame !== undefined) frame.fusedPending = true;
+        }
+      }
+      lastSyncSucceeded = false;
+    } else if (invalidatedAny || needPublish !== 0) {
+      lastSyncSucceeded = false;
+    } else {
+      lastVersionEpoch = board.versionEpochBox[0]!;
+    }
+  };
+
+  const learnPinHandle = (
+    pinIdx: number,
+    handle: number,
+    intentObj: unknown,
+    shardKey: object = DEFAULT_SHARD_KEY,
+  ): void => {
+    const entry = pinEntries[pinIdx];
+    if (
+      entry === undefined ||
+      !entry.net.active ||
+      entry.otherPin.intent.length !== 0 ||
+      handle < 0
+    ) {
+      return;
+    }
+
+    const intent = intentObj as readonly ResistorBranch[];
+    let slot: 0 | 1;
+    if (entry.slot0Intent === intent) {
+      slot = 0;
+      entry.lastLearnedSlot = 0;
+    } else if (entry.slot1Intent === intent) {
+      slot = 1;
+      entry.lastLearnedSlot = 1;
+    } else {
+      if (entry.mcuPin.intent !== intent) return;
+      const samples = resolveSwitchedNetSamplesFast(
+        entry.net,
+        board.electricalSlots,
+        board.fusionPlan.slotNet,
+        board.fusionPlan.constantVoltages,
+      );
+      if (samples === null) return;
+      if (entry.slot0Intent === undefined) {
+        slot = 0;
+      } else if (entry.slot1Intent === undefined) {
+        slot = 1;
+      } else {
+        slot = entry.lastLearnedSlot === 0 ? 1 : 0;
+      }
+      if (slot === 0) {
+        entry.slot0Intent = intent;
+        entry.slot0Samples = samples;
+        entry.slot0Epoch++;
+      } else {
+        entry.slot1Intent = intent;
+        entry.slot1Samples = samples;
+        entry.slot1Epoch++;
+      }
+      globalSlotEpoch++;
+      entry.lastLearnedSlot = slot;
+    }
+
+    const shardTable = getShardTable(shardKey);
+    if (slot === 0) {
+      shardTable.handle0[pinIdx] = handle;
+      shardTable.epoch0[pinIdx] = entry.slot0Epoch;
+      if (shardKey === activeShardKey) {
+        bI32[pinBaseI32(pinIdx) + (PIN_OFF_HANDLE0 >>> 2)] = handle;
+      }
+    } else {
+      shardTable.handle1[pinIdx] = handle;
+      shardTable.epoch1[pinIdx] = entry.slot1Epoch;
+      if (shardKey === activeShardKey) {
+        bI32[pinBaseI32(pinIdx) + (PIN_OFF_HANDLE1 >>> 2)] = handle;
+      }
+    }
+
+    if (shardKey === activeShardKey) {
+      const reactEnabled =
+        entry.isFused &&
+        entry.compiledReactFnIdx >= 0 &&
+        targetsByIdx[entry.targetIdx]?.cleanCodeMemories === true;
+      bI32[pinBaseI32(pinIdx) + (PIN_OFF_META >>> 2)] = packEntryMeta(entry, reactEnabled);
+    }
+    lastSyncSucceeded = false;
+  };
+
+  const NO_BRIDGE_ERROR = Object.freeze({ hasError: false, error: undefined });
+
+  const takePendingError = (): { readonly hasError: boolean; readonly error: unknown } => {
+    const code = bI32[BRIDGE_HDR_ERROR_CODE >>> 2]!;
+    if (code === BRIDGE_ERR_NONE) return NO_BRIDGE_ERROR;
+    bI32[BRIDGE_HDR_ERROR_CODE >>> 2] = BRIDGE_ERR_NONE;
+    if (code === BRIDGE_ERR_RANGE_OOB) {
+      return { hasError: true, error: new RangeError('Memory range is out of bounds') };
+    }
+    if (code === BRIDGE_ERR_INVALID_INT) {
+      return { hasError: true, error: new TypeError('value must be a safe integer') };
+    }
+    if (code === BRIDGE_ERR_INVALID_BOOL) {
+      return { hasError: true, error: new TypeError('Expected boolean') };
+    }
+    return { hasError: true, error: new RangeError(`Wasm bridge error ${code}`) };
+  };
+
+  const bridge: WasmSwitchedBridge = {
+    writePinWasm: exports.writePinWasm,
+    settleFusedWasm: exports.settleFusedWasm,
+    syncIn,
+    flushOut,
+    learnPinHandle,
+    takePendingError,
+  };
+
+  wasmBridgeDiagnostics.set(bridge, {
+    compiledReactionCount: compiled.compiledReactionIndices.length,
+    compiledReactionIndices: compiled.compiledReactionIndices,
+    admittedMcuPinIndices: trackedPins.map((p) => p.mcuPinIdx),
+  });
+
+  return bridge;
+}

@@ -13,10 +13,21 @@
  * identity key.
  */
 
+export interface StructuralDigestResult {
+  readonly digest: string;
+  readonly deepFrozen: boolean;
+}
+
 export function structuralDigest(input: unknown): string | undefined {
+  return structuralDigestWithFrozen(input)?.digest;
+}
+
+export function structuralDigestWithFrozen(input: unknown): StructuralDigestResult | undefined {
   try {
     const digest = new StructuralDigest();
-    return digest.visit(input, new Set<object>()) ? digest.value() : undefined;
+    return digest.visit(input, new Set<object>())
+      ? { digest: digest.value(), deepFrozen: digest.deepFrozen }
+      : undefined;
   } catch {
     return undefined;
   }
@@ -28,6 +39,7 @@ class StructuralDigest {
   private first = 0x811c9dc5;
   private second = 0x9e3779b9;
   private fields = 0;
+  deepFrozen = true;
 
   value(): string {
     return `${this.first >>> 0}:${this.second >>> 0}:${this.fields}`;
@@ -100,8 +112,12 @@ class StructuralDigest {
     }
     if (ancestors.has(value)) return false;
     ancestors.add(value);
+    if (this.deepFrozen && !Object.isFrozen(value)) this.deepFrozen = false;
     let valid: boolean;
     if (Array.isArray(value)) {
+      if (this.deepFrozen && Object.getPrototypeOf(value) !== Array.prototype) {
+        this.deepFrozen = false;
+      }
       this.code(0x15);
       this.length(value.length);
       // Dense arrays are the common IR shape. A hole or extra property declines the digest
@@ -112,12 +128,46 @@ class StructuralDigest {
         if (!(index in value) || !this.visit(value[index], ancestors)) valid = false;
       }
     } else {
+      if (this.deepFrozen) {
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) this.deepFrozen = false;
+      }
       this.code(0x16);
       const keys = Object.keys(value);
-      keys.sort();
-      this.length(keys.length);
+      const len = keys.length;
+      if (len === 2) {
+        if (keys[0]! > keys[1]!) {
+          const tmp = keys[0]!;
+          keys[0] = keys[1]!;
+          keys[1] = tmp;
+        }
+      } else if (len > 2) {
+        let sorted = true;
+        for (let i = 1; i < len; i++) {
+          if (keys[i - 1]! > keys[i]!) {
+            sorted = false;
+            break;
+          }
+        }
+        if (!sorted) {
+          if (len <= 8) {
+            for (let i = 1; i < len; i++) {
+              const cur = keys[i]!;
+              let j = i - 1;
+              while (j >= 0 && keys[j]! > cur) {
+                keys[j + 1] = keys[j]!;
+                j--;
+              }
+              keys[j + 1] = cur;
+            }
+          } else {
+            keys.sort();
+          }
+        }
+      }
+      this.length(len);
       valid = true;
-      for (let index = 0; index < keys.length; index++) {
+      for (let index = 0; index < len; index++) {
         const key = keys[index]!;
         this.text(key);
         if (!this.visit((value as Readonly<Record<string, unknown>>)[key], ancestors)) {

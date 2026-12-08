@@ -7555,3 +7555,200 @@ test('direct jit inlines pure-preamble helper guards so hot shards skip cold cal
   assert.deepEqual(fSlow.states, [2, 5, 3, false, 3, 99]);
   s.dispose();
 });
+
+test('artifact binding memoizes deeply-frozen functions without hiding mutations on unfrozen functions', () => {
+  const deepFreeze = (obj) => {
+    if (obj && typeof obj === 'object') {
+      Object.freeze(obj);
+      for (const value of Object.values(obj)) deepFreeze(value);
+    }
+    return obj;
+  };
+  const makeFn = (increment) => {
+    const fb = builder();
+    const sum = fb.binary('add', fb.read('x'), fb.constant(increment));
+    fb.operations.push({ kind: 'returnValue', value: sum });
+    return {
+      kind: 'function',
+      name: 'bump',
+      params: [],
+      returns: { kind: 'number' },
+      body: { operations: fb.operations },
+    };
+  };
+  const makeInstr = () => {
+    const b = builder();
+    const v = b.value({ kind: 'callValue', name: 'bump', pure: false, args: [] }, 'number');
+    b.write('y', v);
+    b.delay(1);
+    return b.instruction(0, 0);
+  };
+
+  const artifact = compileDirectJit.createArtifactCache();
+  const frozenFn1 = deepFreeze(makeFn(7));
+  const frozenFn2 = deepFreeze(makeFn(7));
+  const s1 = compileDirectJit.createSession(
+    { ...binding, split: true, functions: new Map([['bump', frozenFn1]]) },
+    undefined,
+    artifact,
+  );
+  s1.add([makeInstr()]);
+  const s2 = compileDirectJit.createSession(
+    { ...binding, split: true, functions: new Map([['bump', frozenFn2]]) },
+    undefined,
+    artifact,
+  );
+  s2.add([makeInstr()]);
+  assert.equal(s2.stats().artifactInstructionHits, 1);
+
+  const mutableFn = makeFn(5);
+  const s3 = compileDirectJit.createSession(
+    { ...binding, split: true, functions: new Map([['bump', mutableFn]]) },
+    undefined,
+    artifact,
+  );
+  s3.add([makeInstr()]);
+  const f3 = frame(s3, [0, 10, 0, true, 0, 0]);
+  s3.run(f3, 1);
+  assert.equal(f3.states[stateNames.indexOf('y')], 15);
+
+  mutableFn.body.operations[1].constant.value = 9;
+  const s4 = compileDirectJit.createSession(
+    { ...binding, split: true, functions: new Map([['bump', mutableFn]]) },
+    undefined,
+    artifact,
+  );
+  s4.add([makeInstr()]);
+  assert.equal(s4.stats().artifactInstructionMisses, 1);
+  const f4 = frame(s4, [0, 10, 0, true, 0, 0]);
+  s4.run(f4, 1);
+  assert.equal(f4.states[stateNames.indexOf('y')], 19);
+
+  s1.dispose();
+  s2.dispose();
+  s3.dispose();
+  s4.dispose();
+});
+
+test('straight-line IR optimizer eliminates overwritten flag bits, dead select arms, and preserves -0 semantics', () => {
+  const b1 = builder();
+  const y0 = b1.read('y');
+  const yLow = b1.binary('bitAnd', y0, b1.constant(0x0fffffff));
+  const flag = b1.read('flag', 'bool');
+  const highFlag = b1.value(
+    {
+      kind: 'select',
+      condition: flag,
+      yes: {
+        type: { kind: 'number' },
+        body: {
+          operations: [
+            {
+              kind: 'constant',
+              result: 100,
+              type: { kind: 'number' },
+              constant: { kind: 'number', value: 0x80000000 },
+            },
+            { kind: 'yield', value: 100 },
+          ],
+        },
+      },
+      no: {
+        type: { kind: 'number' },
+        body: {
+          operations: [
+            {
+              kind: 'constant',
+              result: 101,
+              type: { kind: 'number' },
+              constant: { kind: 'number', value: 0 },
+            },
+            { kind: 'yield', value: 101 },
+          ],
+        },
+      },
+    },
+    'number',
+  );
+  const merged1 = b1.binary('bitOr', yLow, highFlag);
+  const merged2 = b1.binary('bitOr', merged1, b1.constant(0x01000000));
+  b1.write('y', merged2);
+  const y1 = b1.read('y');
+  const yKeep = b1.binary('bitAnd', y1, b1.constant(0x0fffffff));
+  b1.write('y', b1.binary('bitOr', yKeep, b1.constant(0x20000000)));
+  // Also fold zeroed bit & dead select branch + load-after-store write('marker').
+  const masked = b1.binary('bitAnd', b1.read('x'), b1.constant(65023));
+  const bit512 = b1.binary('bitAnd', masked, b1.constant(512));
+  const deadCond = b1.binary('notEqual', bit512, b1.constant(0), 'bool');
+  const picked = b1.value(
+    {
+      kind: 'select',
+      condition: deadCond,
+      yes: {
+        type: { kind: 'number' },
+        body: {
+          operations: [
+            {
+              kind: 'constant',
+              result: 102,
+              type: { kind: 'number' },
+              constant: { kind: 'number', value: 999999 },
+            },
+            { kind: 'yield', value: 102 },
+          ],
+        },
+      },
+      no: {
+        type: { kind: 'number' },
+        body: {
+          operations: [
+            {
+              kind: 'constant',
+              result: 103,
+              type: { kind: 'number' },
+              constant: { kind: 'number', value: 42 },
+            },
+            { kind: 'yield', value: 103 },
+          ],
+        },
+      },
+    },
+    'number',
+  );
+  b1.write('marker', b1.constant(0));
+  b1.write('marker', b1.binary('bitOr', b1.read('marker'), picked));
+  b1.delay(1);
+
+  const s = compileDirectJit.createSession({ ...binding, split: true, shardSlotLimit: 0 });
+  const sources = captureFactories(() => s.add([b1.instruction(0, 0)]));
+  const stepSrc = sources.find((src) => src.includes('function stepShard'));
+  assert(stepSrc);
+  assert.equal(stepSrc.includes('2147483648'), false, 'overwritten flag bit eliminated');
+  assert.equal(stepSrc.includes('999999'), false, 'dead select arm eliminated');
+  assert.equal(stepSrc.includes('S[5] = 0;'), false, 'dead store to marker eliminated');
+
+  const f = frame(s, [0, 0xffff, 0xf000000a, true, 0, 7]);
+  s.run(f, 1);
+  assert.equal(f.states[stateNames.indexOf('y')], 0x2100000a);
+  assert.equal(f.states[stateNames.indexOf('marker')], 42);
+  s.dispose();
+
+  // Signed-zero preservation: unknownState + 0 normalizes -0 to +0, while -0 - 0 preserves -0.
+  const b2 = builder();
+  const xPlusZero = b2.binary('add', b2.read('x'), b2.constant(0));
+  const yMinusZero = b2.binary(
+    'subtract',
+    b2.binary('multiply', b2.read('y'), b2.constant(1)),
+    b2.constant(0),
+  );
+  b2.write('x', xPlusZero);
+  b2.write('y', yMinusZero);
+  b2.delay(1);
+  const s2 = compileDirectJit.createSession(binding);
+  s2.add([b2.instruction(0, 0)]);
+  const f2 = frame(s2, [0, -0, -0, true, 0, 0]);
+  s2.run(f2, 1);
+  assert.equal(Object.is(f2.states[stateNames.indexOf('x')], 0), true);
+  assert.equal(Object.is(f2.states[stateNames.indexOf('y')], -0), true);
+  s2.dispose();
+});

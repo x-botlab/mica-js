@@ -4,6 +4,7 @@ import type {
   OperationIR,
   PinRefIR,
   RegionIR,
+  ValueRegionIR,
 } from '@mica-js/device-model';
 import { analyzeBody } from './analysis.js';
 import type { BodyAnalysis } from './analysis.js';
@@ -17,7 +18,7 @@ import type {
   ReactionFrame,
   ResourceHandle,
 } from './types.js';
-import { runtimeHelpers } from './values.js';
+import { createEnum, runtimeHelpers } from './values.js';
 
 /**
  * Synchronous reaction/function compiler.
@@ -54,7 +55,10 @@ export interface SynchronousCompileOptions extends CompileOptions {
   readonly hoistConstResistors?: boolean;
 }
 
-export type SynchronousRunner = (args?: readonly unknown[], reaction?: ReactionFrame) => unknown;
+export interface SynchronousRunner {
+  (args?: readonly unknown[], reaction?: ReactionFrame): unknown;
+  readonly runReaction?: (reaction?: ReactionFrame) => unknown;
+}
 
 export interface SynchronousProgram {
   /** Generated source, retained for diagnostics; it is not evaluated again by `bind`. */
@@ -152,7 +156,75 @@ class ResourcePlan {
  * replaced: static calls become direct calls to the emitted synchronous function instead of
  * `host.call` plus `yield* H.delegate`. No source text is rewritten after emission.
  */
+const syncUnaryOps: Record<string, string> = {
+  positive: '+',
+  negate: '-',
+  not: '!',
+  bitNot: '~',
+};
+
+const syncBinaryOps: Record<string, string> = {
+  add: '+',
+  subtract: '-',
+  multiply: '*',
+  divide: '/',
+  remainder: '%',
+  power: '**',
+  equal: '===',
+  notEqual: '!==',
+  lessThan: '<',
+  lessThanOrEqual: '<=',
+  greaterThan: '>',
+  greaterThanOrEqual: '>=',
+  bitAnd: '&',
+  bitOr: '|',
+  bitXor: '^',
+  shiftLeft: '<<',
+  shiftRight: '>>',
+  shiftRightUnsigned: '>>>',
+};
+
+const inlineSyncLiteral = (val: unknown): string | undefined => {
+  if (typeof val === 'boolean') return val ? 'true' : 'false';
+  if (val === null) return 'null';
+  if (typeof val === 'number' && Number.isSafeInteger(val) && !Object.is(val, -0))
+    return String(val);
+  if (typeof val === 'string')
+    return JSON.stringify(val)
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+  return undefined;
+};
+
+const pureSamplerAllowedOps = new Set<OperationIR['kind']>([
+  'parameter',
+  'constant',
+  'readSample',
+  'field',
+  'unary',
+  'binary',
+  'numeric',
+  'isNone',
+  'nonNull',
+  'optional',
+  'refEqual',
+  'length',
+  'index',
+  'select',
+  'returnValue',
+  'yield',
+]);
+
 class SynchronousEmitter extends Emitter {
+  private inlineExprs = new Map<number, string>();
+  private foldableOps = new Set<OperationIR>();
+  private useCount = new Map<number, number>();
+  private callArgIds = new Set<number>();
+  private boolTestIds = new Set<number>();
+  private posNumConsts = new Map<number, number>();
+  private select10Map = new Map<number, string>();
+  private forceDirectPinSample = false;
+
   constructor(
     analysis: BodyAnalysis,
     options: CompileOptions,
@@ -173,6 +245,10 @@ class SynchronousEmitter extends Emitter {
       }
       this.hoistConstResistors = hoistConstResistors;
     }
+  }
+
+  protected override val(id: number): string {
+    return this.inlineExprs.get(id) ?? value(id);
   }
 
   protected override capture(input: unknown): string {
@@ -204,6 +280,7 @@ class SynchronousEmitter extends Emitter {
   }
 
   protected override emitDirectPinSampleExpr(directIndex: number): string {
+    if (this.forceDirectPinSample) return `DP[${directIndex}].sample`;
     this.usedHelpers.add('ps');
     return `(PF ? DP[${directIndex}].sample : ps(D, R, ${directIndex}))`;
   }
@@ -215,8 +292,11 @@ class SynchronousEmitter extends Emitter {
     maybeObject: boolean,
   ): void {
     const helper = maybeObject ? 'wso' : 'ws';
+    const fastHelper = maybeObject ? 'wsof' : 'wsf';
     this.usedHelpers.add(helper);
-    this.line(`${helper}(D, R, ${directIndex}, ${val});`);
+    this.line(
+      `WF ? ${fastHelper}(D, R, ${directIndex}, ${val}) : ${helper}(D, R, ${directIndex}, ${val});`,
+    );
   }
 
   protected override emitDirectMemoryStore(
@@ -227,7 +307,488 @@ class SynchronousEmitter extends Emitter {
     val: string,
   ): void {
     this.usedHelpers.add(kind);
-    this.line(`sm_${kind}(D, R, ${directIndex}, ${off}, ${val});`);
+    this.line(
+      `MF ? smf_${kind}(D, R, ${directIndex}, ${off}, ${val}) : sm_${kind}(D, R, ${directIndex}, ${off}, ${val});`,
+    );
+  }
+
+  private analyzeFunctionFolding(root: RegionIR): boolean {
+    this.useCount.clear();
+    this.callArgIds.clear();
+    this.boolTestIds.clear();
+    this.foldableOps.clear();
+
+    let pinSampleCount = 0;
+    let pureSampler = this.useDirectResources;
+    const bump = (id: number): void => {
+      this.useCount.set(id, (this.useCount.get(id) ?? 0) + 1);
+    };
+
+    const scanUses = (region: RegionIR): void => {
+      for (const op of region.operations) {
+        if (!pureSamplerAllowedOps.has(op.kind)) pureSampler = false;
+        switch (op.kind) {
+          case 'readSample':
+            if (
+              op.pin.kind === 'pin' &&
+              this.directBindingFor?.('pin', op.pin.name) !== undefined
+            ) {
+              pinSampleCount++;
+            } else {
+              pureSampler = false;
+            }
+            break;
+          case 'unary':
+          case 'field':
+          case 'length':
+          case 'optional':
+          case 'isNone':
+          case 'nonNull':
+          case 'local':
+          case 'localWrite':
+          case 'write':
+          case 'resistor':
+          case 'writeIntent':
+          case 'send':
+          case 'returnValue':
+          case 'yield':
+            bump(
+              op.kind === 'local' ? op.initial : op.kind === 'resistor' ? op.resistance : op.value,
+            );
+            break;
+          case 'binary':
+            bump(op.left);
+            bump(op.right);
+            break;
+          case 'numeric':
+          case 'bytes':
+          case 'combineIntents':
+            for (const id of op.kind === 'numeric'
+              ? op.args
+              : op.kind === 'bytes'
+                ? op.elements
+                : op.values) {
+              bump(id);
+            }
+            break;
+          case 'record':
+            for (const f of op.fields) bump(f.value);
+            break;
+          case 'index':
+            bump(op.value);
+            bump(op.index);
+            break;
+          case 'load8':
+          case 'load16le':
+          case 'load16be':
+          case 'load32le':
+          case 'load32be':
+            bump(op.offset);
+            break;
+          case 'store8':
+          case 'store16le':
+          case 'store16be':
+          case 'store32le':
+          case 'store32be':
+            bump(op.offset);
+            bump(op.value);
+            break;
+          case 'copyBytes':
+            bump(op.offset);
+            bump(op.length);
+            break;
+          case 'call':
+          case 'callValue':
+            for (const arg of op.args) {
+              if (arg.kind === 'value') {
+                bump(arg.value);
+                this.callArgIds.add(arg.value);
+              }
+            }
+            break;
+          case 'if':
+            bump(op.condition);
+            this.boolTestIds.add(op.condition);
+            scanUses(op.yes);
+            if (op.no) scanUses(op.no);
+            break;
+          case 'select':
+            bump(op.condition);
+            this.boolTestIds.add(op.condition);
+            scanUses(op.yes.body);
+            scanUses(op.no.body);
+            break;
+          case 'and':
+          case 'or':
+            bump(op.left);
+            this.boolTestIds.add(op.left);
+            scanUses(op.right.body);
+            break;
+          case 'match':
+            bump(op.value);
+            for (const arm of op.arms) scanUses(arm.body);
+            if (op.otherwise) scanUses(op.otherwise);
+            break;
+          case 'while':
+            scanUses(op.test.body);
+            scanUses(op.body);
+            break;
+          case 'loop':
+            scanUses(op.body);
+            break;
+          case 'assert':
+            bump(op.condition);
+            this.boolTestIds.add(op.condition);
+            if (op.message) scanUses(op.message.body);
+            break;
+          default:
+            break;
+        }
+      }
+    };
+    scanUses(root);
+
+    const markChain = (region: RegionIR): void => {
+      const candidates = new Map<number, OperationIR>();
+      const consume = (id: number): void => {
+        const cand = candidates.get(id);
+        if (cand !== undefined) {
+          this.foldableOps.add(cand);
+          candidates.delete(id);
+        }
+      };
+
+      for (const op of region.operations) {
+        const node = this.analysis.byOperation.get(op);
+        if (node !== undefined && this.analysis.eliminated.has(node.position)) continue;
+        switch (op.kind) {
+          case 'constant':
+          case 'localRead':
+            break;
+          case 'readSample':
+            if (
+              op.pin.kind === 'pin' &&
+              this.useCount.get(op.result) === 1 &&
+              !this.callArgIds.has(op.result) &&
+              (!this.boolTestIds.has(op.result) || this.knownBooleans.has(op.result)) &&
+              this.directBindingFor?.('pin', op.pin.name) !== undefined
+            ) {
+              candidates.set(op.result, op);
+            }
+            break;
+          case 'field':
+            consume(op.value);
+            if (
+              this.useCount.get(op.result) === 1 &&
+              !this.callArgIds.has(op.result) &&
+              (!this.boolTestIds.has(op.result) || this.knownBooleans.has(op.result)) &&
+              /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(op.field)
+            ) {
+              candidates.set(op.result, op);
+            }
+            break;
+          case 'unary':
+            consume(op.value);
+            if (
+              this.useCount.get(op.result) === 1 &&
+              !this.callArgIds.has(op.result) &&
+              (!this.boolTestIds.has(op.result) || this.knownBooleans.has(op.result)) &&
+              syncUnaryOps[op.operator] !== undefined
+            ) {
+              candidates.set(op.result, op);
+            }
+            break;
+          case 'binary':
+            consume(op.left);
+            consume(op.right);
+            if (
+              this.useCount.get(op.result) === 1 &&
+              !this.callArgIds.has(op.result) &&
+              (!this.boolTestIds.has(op.result) || this.knownBooleans.has(op.result))
+            ) {
+              candidates.set(op.result, op);
+            }
+            break;
+          case 'select': {
+            consume(op.condition);
+            const leafArms =
+              this.isPureLeafValueRegion(op.yes) && this.isPureLeafValueRegion(op.no);
+            if (!leafArms) {
+              candidates.clear();
+              markChain(op.yes.body);
+              markChain(op.no.body);
+            }
+            if (
+              this.useCount.get(op.result) === 1 &&
+              !this.callArgIds.has(op.result) &&
+              (!this.boolTestIds.has(op.result) || this.knownBooleans.has(op.result)) &&
+              (leafArms ||
+                (this.simpleValueExpr(op.yes) !== undefined &&
+                  this.simpleValueExpr(op.no) !== undefined))
+            ) {
+              candidates.set(op.result, op);
+            }
+            break;
+          }
+          case 'optional':
+          case 'isNone':
+          case 'nonNull':
+          case 'length':
+            consume(op.value);
+            break;
+          case 'index':
+            consume(op.value);
+            consume(op.index);
+            break;
+          case 'numeric':
+          case 'bytes':
+          case 'combineIntents':
+            for (const id of op.kind === 'numeric'
+              ? op.args
+              : op.kind === 'bytes'
+                ? op.elements
+                : op.values) {
+              consume(id);
+            }
+            break;
+          case 'record':
+            for (const f of op.fields) consume(f.value);
+            break;
+          case 'load8':
+          case 'load16le':
+          case 'load16be':
+          case 'load32le':
+          case 'load32be':
+            consume(op.offset);
+            break;
+          case 'returnValue':
+          case 'yield':
+            consume(op.value);
+            break;
+          case 'write':
+          case 'writeIntent':
+          case 'send':
+            consume(op.value);
+            candidates.clear();
+            break;
+          case 'local':
+            consume(op.initial);
+            candidates.clear();
+            break;
+          case 'localWrite':
+            consume(op.value);
+            candidates.clear();
+            break;
+          case 'store8':
+          case 'store16le':
+          case 'store16be':
+          case 'store32le':
+          case 'store32be':
+            consume(op.offset);
+            consume(op.value);
+            candidates.clear();
+            break;
+          case 'copyBytes':
+            consume(op.offset);
+            consume(op.length);
+            candidates.clear();
+            break;
+          case 'if':
+            consume(op.condition);
+            candidates.clear();
+            markChain(op.yes);
+            if (op.no) markChain(op.no);
+            break;
+          case 'and':
+          case 'or':
+            consume(op.left);
+            candidates.clear();
+            markChain(op.right.body);
+            break;
+          case 'match':
+            consume(op.value);
+            candidates.clear();
+            for (const arm of op.arms) markChain(arm.body);
+            if (op.otherwise) markChain(op.otherwise);
+            break;
+          case 'while':
+            candidates.clear();
+            markChain(op.test.body);
+            markChain(op.body);
+            break;
+          case 'loop':
+            candidates.clear();
+            markChain(op.body);
+            break;
+          case 'assert':
+            consume(op.condition);
+            candidates.clear();
+            if (op.message) markChain(op.message.body);
+            break;
+          default:
+            candidates.clear();
+            break;
+        }
+      }
+    };
+    markChain(root);
+
+    return pureSampler && pinSampleCount >= 4;
+  }
+
+  private isPureLeafValueRegion(region: ValueRegionIR): boolean {
+    const ops = region.body.operations;
+    if (ops.length === 0 || ops.length > 8) return false;
+    const tail = ops[ops.length - 1]!;
+    if (tail.kind !== 'yield') return false;
+    const defined = new Set<number>();
+    for (let i = 0; i < ops.length - 1; i++) {
+      const op = ops[i]!;
+      const node = this.analysis.byOperation.get(op);
+      if (node !== undefined && this.analysis.eliminated.has(node.position)) continue;
+      if (op.kind === 'constant') {
+        const c = op.constant;
+        if (
+          c.kind !== 'number' &&
+          c.kind !== 'bool' &&
+          c.kind !== 'string' &&
+          c.kind !== 'none' &&
+          c.kind !== 'enum'
+        ) {
+          return false;
+        }
+        const val =
+          c.kind === 'none' ? null : c.kind === 'enum' ? createEnum(c.name, c.member) : c.value;
+        if (inlineSyncLiteral(val) === undefined) return false;
+        defined.add(op.result);
+      } else if (op.kind === 'localRead') {
+        defined.add(op.result);
+      } else {
+        return false;
+      }
+    }
+    return defined.has(tail.value);
+  }
+
+  private tryFoldSingleUseOp(op: OperationIR): string | undefined {
+    switch (op.kind) {
+      case 'readSample': {
+        const directIndex =
+          op.pin.kind === 'pin' ? this.directBindingFor?.('pin', op.pin.name) : undefined;
+        return directIndex !== undefined ? this.emitDirectPinSampleExpr(directIndex) : undefined;
+      }
+      case 'field':
+        return `${this.val(op.value)}.${op.field}`;
+      case 'unary': {
+        const operator = syncUnaryOps[op.operator];
+        return operator !== undefined ? `(${operator}${this.val(op.value)})` : undefined;
+      }
+      case 'binary': {
+        if (op.operator === 'equal' || op.operator === 'notEqual') {
+          let type = this.types.get(op.left);
+          if (type?.kind === 'optional') type = type.inner;
+          const eq =
+            type &&
+            (type.kind === 'number' ||
+              type.kind === 'string' ||
+              type.kind === 'bool' ||
+              type.kind === 'enum')
+              ? `(${this.val(op.left)} === ${this.val(op.right)})`
+              : `H.equalValues(${this.val(op.left)}, ${this.val(op.right)})`;
+          return op.operator === 'notEqual' ? `!${eq}` : eq;
+        }
+        const operator = syncBinaryOps[op.operator];
+        return operator !== undefined
+          ? `(${this.val(op.left)} ${operator} ${this.val(op.right)})`
+          : undefined;
+      }
+      case 'select': {
+        const yesExpr = this.simpleValueExpr(op.yes);
+        const noExpr = yesExpr === undefined ? undefined : this.simpleValueExpr(op.no);
+        if (yesExpr === undefined || noExpr === undefined) return undefined;
+        const condExpr = this.boolTest(op.condition);
+        if (yesExpr === '1' && noExpr === '0') {
+          this.select10Map.set(op.result, condExpr);
+        }
+        return `(${condExpr} ? ${yesExpr} : ${noExpr})`;
+      }
+      default:
+        return undefined;
+    }
+  }
+
+  protected override operation(
+    op: OperationIR,
+    path: InputPath,
+    output?: { slot: string; label: string },
+  ): void {
+    if ('result' in op) this.types.set(op.result, op.type);
+    const node = this.analysis.byOperation.get(op)!;
+    if (this.analysis.eliminated.has(node.position)) return;
+
+    if ('result' in op && !this.callArgIds.has(op.result)) {
+      if (this.analysis.folded.has(node.position)) {
+        const folded = this.analysis.folded.get(node.position);
+        const lit = inlineSyncLiteral(folded);
+        if (lit !== undefined) {
+          this.inlineExprs.set(op.result, lit);
+          if (typeof folded === 'number' && Number.isFinite(folded) && folded > 0) {
+            this.posNumConsts.set(op.result, folded);
+          }
+          return;
+        }
+      } else if (
+        op.kind === 'constant' &&
+        (op.constant.kind === 'number' ||
+          op.constant.kind === 'bool' ||
+          op.constant.kind === 'string' ||
+          op.constant.kind === 'none' ||
+          op.constant.kind === 'enum')
+      ) {
+        const val =
+          op.constant.kind === 'none'
+            ? null
+            : op.constant.kind === 'enum'
+              ? createEnum(op.constant.name, op.constant.member)
+              : op.constant.value;
+        const lit = inlineSyncLiteral(val);
+        if (lit !== undefined) {
+          this.inlineExprs.set(op.result, lit);
+          if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+            this.posNumConsts.set(op.result, val);
+          }
+          return;
+        }
+      }
+    }
+
+    if (op.kind === 'binary' && op.operator === 'multiply') {
+      const kLeft = this.posNumConsts.get(op.left);
+      const selRight = kLeft !== undefined ? this.select10Map.get(op.right) : undefined;
+      const kRight = selRight === undefined ? this.posNumConsts.get(op.right) : undefined;
+      const selLeft = kRight !== undefined ? this.select10Map.get(op.left) : undefined;
+      const k = selRight !== undefined ? kLeft : selLeft !== undefined ? kRight : undefined;
+      const condExpr = selRight ?? selLeft;
+      if (k !== undefined && condExpr !== undefined) {
+        const expr = `(${condExpr} ? ${k} : 0)`;
+        if (this.foldableOps.has(op)) {
+          this.inlineExprs.set(op.result, expr);
+          return;
+        }
+        this.line(`const ${value(op.result)} = ${expr};`);
+        return;
+      }
+    }
+
+    if (this.foldableOps.has(op) && 'result' in op) {
+      const expr = this.tryFoldSingleUseOp(op);
+      if (expr !== undefined) {
+        this.inlineExprs.set(op.result, expr);
+        return;
+      }
+    }
+
+    super.operation(op, path, output);
   }
 
   emitFunction(
@@ -237,6 +798,20 @@ class SynchronousEmitter extends Emitter {
   ): { lines: string[]; constIntents: number } {
     this.lines = [];
     this.indent = 1;
+    const isPurePinSampler = this.analyzeFunctionFolding(region);
+    if (isPurePinSampler) {
+      this.inlineExprs.clear();
+      this.posNumConsts.clear();
+      this.select10Map.clear();
+      this.types.clear();
+      this.forceDirectPinSample = true;
+      this.block('if (PF)', () => this.region(region, []));
+      this.forceDirectPinSample = false;
+    }
+    this.inlineExprs.clear();
+    this.posNumConsts.clear();
+    this.select10Map.clear();
+    this.types.clear();
     this.region(region, []);
     const bodyLines = this.lines;
     const header =
@@ -256,6 +831,8 @@ class SynchronousEmitter extends Emitter {
         if (uses('DS')) bindings.push('DS = D?.states');
         if (uses('DSI')) bindings.push('DSI = D?.stateIndices');
         if (uses('SF')) bindings.push(`SF = (F.m[${index}] & 2) !== 0`);
+        if (uses('WF')) bindings.push(`WF = (F.m[${index}] & 8) !== 0`);
+        if (uses('MF')) bindings.push(`MF = (F.m[${index}] & 16) !== 0`);
         if (uses('DP')) bindings.push('DP = D?.pins');
         if (uses('DPS')) bindings.push('DPS = D?.pinSlots');
         if (uses('DM')) bindings.push('DM = D?.deferred');
@@ -519,9 +1096,9 @@ export function compileSynchronousBody(
         '}',
       );
     }
-    for (const [name, checkObject] of [
-      ['ws', false],
-      ['wso', true],
+    for (const [name, fastName, checkObject] of [
+      ['ws', 'wsf', false],
+      ['wso', 'wsof', true],
     ] as const) {
       if (!usedHelpers.has(name)) continue;
       lines.push(
@@ -548,20 +1125,54 @@ export function compileSynchronousBody(
         '  }',
         '  R[i].write(v);',
         '}',
+        `function ${fastName}(D, R, i, v) {`,
+        '  const si = D.stateIndices[i], st = D.stateSlots[i];',
+        `  if (${checkObject ? '(typeof v !== "object" || v === null) && ' : ''}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0)) {`,
+        '    D.states[si] = v;',
+        '    const SD = D.stateDirty, w = si >>> 5;',
+        '    if (SD[w] === 0) D.stateDirtyPending[0]++;',
+        '    SD[w] |= 1 << (si & 31);',
+        '    st.version++;',
+        '    D.versionEpoch[0]++;',
+        '    return;',
+        '  }',
+        '  R[i].write(v);',
+        '}',
       );
     }
     const storeSpecs: readonly [
       'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
       number,
       string,
+      string,
     ][] = [
-      ['store8', 1, 'MB[i][o] = v;'],
-      ['store16le', 2, 'const b = MB[i]; b[o] = v; b[o + 1] = v >>> 8;'],
-      ['store16be', 2, 'const b = MB[i]; b[o] = v >>> 8; b[o + 1] = v;'],
-      ['store32le', 4, 'D.memoryViews[i].setUint32(o, v, true);'],
-      ['store32be', 4, 'D.memoryViews[i].setUint32(o, v, false);'],
+      ['store8', 1, 'MB[i][o] = v;', 'D.memoryBytes[i][o] = v;'],
+      [
+        'store16le',
+        2,
+        'const b = MB[i]; b[o] = v; b[o + 1] = v >>> 8;',
+        'const b = D.memoryBytes[i]; b[o] = v; b[o + 1] = v >>> 8;',
+      ],
+      [
+        'store16be',
+        2,
+        'const b = MB[i]; b[o] = v >>> 8; b[o + 1] = v;',
+        'const b = D.memoryBytes[i]; b[o] = v >>> 8; b[o + 1] = v;',
+      ],
+      [
+        'store32le',
+        4,
+        'D.memoryViews[i].setUint32(o, v, true);',
+        'D.memoryViews[i].setUint32(o, v, true);',
+      ],
+      [
+        'store32be',
+        4,
+        'D.memoryViews[i].setUint32(o, v, false);',
+        'D.memoryViews[i].setUint32(o, v, false);',
+      ],
     ];
-    for (const [kind, size, writeStmt] of storeSpecs) {
+    for (const [kind, size, writeStmt, fastWriteStmt] of storeSpecs) {
       if (!usedHelpers.has(kind)) continue;
       lines.push(
         `function sm_${kind}(D, R, i, o, v) {`,
@@ -577,6 +1188,18 @@ export function compileSynchronousBody(
         '        else D.bumpVersionEpoch();',
         '        return;',
         '      }',
+        '    }',
+        '  }',
+        `  R[i].${kind}(o, v);`,
+        '}',
+        `function smf_${kind}(D, R, i, o, v) {`,
+        `  if ((o | 0) === o && o >= 0 && o <= D.memoryLengths[i] - ${size} && (v | 0) === v) {`,
+        '    const ms = D.memorySlots[i];',
+        '    if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) {',
+        `      ${fastWriteStmt}`,
+        '      ms.version++;',
+        '      D.versionEpoch[0]++;',
+        '      return;',
         '    }',
         '  }',
         `  R[i].${kind}(o, v);`,
@@ -645,14 +1268,51 @@ export function compileSynchronousBody(
             }
             let mask = 0;
             if (allPins) mask |= 1;
-            if (allStates) mask |= 2;
+            if (allStates) {
+              mask |= 2;
+              if (
+                d.stateDirty !== undefined &&
+                d.stateDirtyPending !== undefined &&
+                d.versionEpoch !== undefined
+              ) {
+                mask |= 8;
+              }
+            }
             if (allConst) mask |= 4;
+            let allMems =
+              d.memoryBytes !== undefined &&
+              d.memoryViews !== undefined &&
+              d.memoryLengths !== undefined &&
+              d.memorySlots !== undefined &&
+              d.memoryCodeMask !== undefined &&
+              d.versionEpoch !== undefined;
+            if (allMems) {
+              for (let k = 0; k < specs.length; k++) {
+                if (specs[k]![0] === 'memory') {
+                  if (
+                    d.memoryBytes![k] === undefined ||
+                    d.memoryCodeMask![k] !== 0 ||
+                    d.memorySlots![k] === undefined
+                  ) {
+                    allMems = false;
+                    break;
+                  }
+                }
+              }
+            }
+            if (allMems) mask |= 16;
             fastMasks[i] = mask;
           }
         }
         const frame: SyncFrame = { h: handles, d: direct, ci: constIntents, m: fastMasks };
-        return (args?: readonly unknown[], reaction?: ReactionFrame): unknown =>
-          execute(host, args ?? EMPTY_ARGS, reaction, frame);
+        return Object.assign(
+          (args?: readonly unknown[], reaction?: ReactionFrame): unknown =>
+            execute(host, args ?? EMPTY_ARGS, reaction, frame),
+          {
+            runReaction: (reaction?: ReactionFrame): unknown =>
+              execute(host, EMPTY_ARGS, reaction, frame),
+          },
+        );
       },
     });
   } catch {

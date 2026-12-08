@@ -341,7 +341,7 @@ export class Instance {
    * Every memory name any attached JIT binds as a code region. A write outside this set
    * cannot affect a JIT, so the store path skips the region scans entirely.
    */
-  private readonly codeMemories = new Set<string>();
+  readonly codeMemories = new Set<string>();
   private readonly directMemoryMasks: {
     readonly names: readonly string[];
     readonly mask: Uint8Array;
