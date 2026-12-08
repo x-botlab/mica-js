@@ -1,5 +1,11 @@
 # @mica-js/editor
 
+## 0.18.3
+
+### Patch Changes
+
+- 4a521fa: 放置带有读写 `disk` 属性的器件时自动在 `deviceData/` 生成 `0xFF` 填充的初始镜像，并将属性面板改为仅支持覆写镜像与查看路径。
+
 ## 0.18.2
 
 ### Patch Changes
