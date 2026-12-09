@@ -14,6 +14,8 @@ import type {
 } from '@mica-js/sdk/fused';
 import type {
   PhysicsExternalWrench,
+  PhysicsSensorDebugRequest,
+  PhysicsSensorDebugSnapshot,
   PhysicsWorldPoseFrame,
   View3DPlacement,
 } from '@mica-js/sdk/view3d';
@@ -60,11 +62,13 @@ export interface Scene3DCosimWorkerClient {
   readonly initialFrame: PhysicsWorldPoseFrame;
   readonly onDidPoseFrame: Event<PhysicsWorldPoseFrame>;
   readonly onDidElectricalSnapshot: Event<Scene3DElectricalSnapshot>;
+  readonly onDidSensorDebugSnapshot: Event<PhysicsSensorDebugSnapshot>;
   readonly onDidFault: Event<Scene3DCosimWorkerFault>;
   getModel(instanceId: string): RuntimeModelClient | undefined;
   applyExternalWrench(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry(enabled: boolean): void;
   setElectricalProbe(enabled: boolean): void;
+  setSensorDebug(request: PhysicsSensorDebugRequest | undefined): void;
   step(steps?: number): Promise<void>;
   resume(): Promise<void>;
   pause(): Promise<void>;
@@ -92,7 +96,7 @@ function collectProgramArtifactTransfers(artifact: ProgramArtifact | undefined):
   return transfers;
 }
 
-function collectTransferableBuffer(view: Float32Array | undefined, out: Transferable[]): void {
+function collectTransferableBuffer(view: ArrayBufferView | undefined, out: Transferable[]): void {
   if (view === undefined) return;
   const buf = view.buffer;
   if (view.byteOffset !== 0 || view.byteLength !== buf.byteLength) return;
@@ -105,6 +109,25 @@ function collectPoseFrameTransfers(frame: PhysicsWorldPoseFrame | undefined): Tr
   collectTransferableBuffer(frame.bodyPoses, transfers);
   collectTransferableBuffer(frame.bodyComs, transfers);
   collectTransferableBuffer(frame.contactForces, transfers);
+  return transfers;
+}
+
+function collectSensorDebugTransfers(
+  snapshot: PhysicsSensorDebugSnapshot | undefined,
+): Transferable[] {
+  if (snapshot === undefined) return [];
+  const transfers: Transferable[] = [];
+  if (snapshot.rayArrays !== undefined) {
+    for (const arr of snapshot.rayArrays) {
+      collectTransferableBuffer(arr.endpointsMm, transfers);
+      collectTransferableBuffer(arr.hits, transfers);
+    }
+  }
+  if (snapshot.cameras !== undefined) {
+    for (const cam of snapshot.cameras) {
+      collectTransferableBuffer(cam.data, transfers);
+    }
+  }
   return transfers;
 }
 
@@ -187,12 +210,14 @@ export function attachScene3DCosimWorker(
   const loadModule = options.loadModule ?? defaultLoadModule;
   const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
   const electricalEmitter = new Emitter<Scene3DElectricalSnapshot>();
+  const sensorDebugEmitter = new Emitter<PhysicsSensorDebugSnapshot>();
   const modelEventEmitter = new Emitter<RuntimeModelEvent>();
   const faultEmitter = new Emitter<Scene3DCosimWorkerFault>();
 
   let cosim: Scene3DCoSimulation | undefined;
   let poseSub: { dispose(): void } | undefined;
   let electricalSub: { dispose(): void } | undefined;
+  let sensorDebugSub: { dispose(): void } | undefined;
   let stepMs = 1;
   let timeScale = 1;
   let running = false;
@@ -256,6 +281,8 @@ export function attachScene3DCosimWorker(
     poseSub = undefined;
     electricalSub?.dispose();
     electricalSub = undefined;
+    sensorDebugSub?.dispose();
+    sensorDebugSub = undefined;
     const current = cosim;
     cosim = undefined;
     await current?.dispose();
@@ -315,6 +342,7 @@ export function attachScene3DCosimWorker(
       timeScale = clampTimeScale(request.timeScale ?? 1);
       poseSub = next.onDidPoseFrame((frame) => poseEmitter.fire(frame));
       electricalSub = next.onDidElectricalSnapshot((snap) => electricalEmitter.fire(snap));
+      sensorDebugSub = next.onDidSensorDebugSnapshot((snap) => sensorDebugEmitter.fire(snap));
 
       const models = request.document.instances.map(({ id }) => {
         const client = next.getModel(id);
@@ -354,6 +382,9 @@ export function attachScene3DCosimWorker(
     setElectricalProbe(enabled) {
       cosim?.setElectricalProbe(enabled);
     },
+    setSensorDebug(request) {
+      cosim?.setSensorDebug(request);
+    },
     async step(steps = 1) {
       if (cosim === undefined) throw new Error('Co-simulation has not started.');
       await stopLoop();
@@ -388,6 +419,7 @@ export function attachScene3DCosimWorker(
       await teardownCosim();
       poseEmitter.dispose();
       electricalEmitter.dispose();
+      sensorDebugEmitter.dispose();
       modelEventEmitter.dispose();
       faultEmitter.dispose();
     },
@@ -397,6 +429,10 @@ export function attachScene3DCosimWorker(
     },
     onDidElectricalSnapshot: (listener) => {
       const sub = electricalEmitter.event(listener);
+      return () => sub.dispose();
+    },
+    onDidSensorDebugSnapshot: (listener) => {
+      const sub = sensorDebugEmitter.event(listener);
       return () => sub.dispose();
     },
     onDidModelEvent: (listener) => {
@@ -419,6 +455,10 @@ export function attachScene3DCosimWorker(
         const args = value as readonly unknown[];
         return collectPoseFrameTransfers(args[0] as PhysicsWorldPoseFrame | undefined);
       }
+      if (member === 'onDidSensorDebugSnapshot') {
+        const args = value as readonly unknown[];
+        return collectSensorDebugTransfers(args[0] as PhysicsSensorDebugSnapshot | undefined);
+      }
       return [];
     },
   });
@@ -429,6 +469,7 @@ export function attachScene3DCosimWorker(
     reg.dispose();
     poseEmitter.dispose();
     electricalEmitter.dispose();
+    sensorDebugEmitter.dispose();
     modelEventEmitter.dispose();
     faultEmitter.dispose();
     rpc.dispose();
@@ -533,11 +574,13 @@ export async function createScene3DCosimWorkerClient(
   });
   const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
   const electricalEmitter = new Emitter<Scene3DElectricalSnapshot>();
+  const sensorDebugEmitter = new Emitter<PhysicsSensorDebugSnapshot>();
   const faultEmitter = new Emitter<Scene3DCosimWorkerFault>();
   const eventEmitters = new Map<string, Map<string, Emitter<ModelEvent<Value>>>>();
 
   const poseUnsub = proxy.onDidPoseFrame((frame) => poseEmitter.fire(frame));
   const electricalUnsub = proxy.onDidElectricalSnapshot((snap) => electricalEmitter.fire(snap));
+  const sensorDebugUnsub = proxy.onDidSensorDebugSnapshot((snap) => sensorDebugEmitter.fire(snap));
   const faultUnsub = proxy.onDidFault((fault) => faultEmitter.fire(fault));
   const modelUnsub = proxy.onDidModelEvent((entry) => {
     eventEmitters.get(entry.instanceId)?.get(entry.event)?.fire(entry.payload);
@@ -594,6 +637,7 @@ export async function createScene3DCosimWorkerClient(
       initialFrame: started.initialFrame,
       onDidPoseFrame: poseEmitter.event,
       onDidElectricalSnapshot: electricalEmitter.event,
+      onDidSensorDebugSnapshot: sensorDebugEmitter.event,
       onDidFault: faultEmitter.event,
       getModel: (instanceId) => models.get(instanceId),
       applyExternalWrench(wrench) {
@@ -607,6 +651,10 @@ export async function createScene3DCosimWorkerClient(
       setElectricalProbe(enabled) {
         if (disposed) return;
         void proxy.setElectricalProbe(enabled).catch((cause) => faultEmitter.fire(asFault(cause)));
+      },
+      setSensorDebug(request) {
+        if (disposed) return;
+        void proxy.setSensorDebug(request).catch((cause) => faultEmitter.fire(asFault(cause)));
       },
       step: (steps?: number) => proxy.step(steps),
       resume: () => proxy.resume(),
@@ -626,6 +674,7 @@ export async function createScene3DCosimWorkerClient(
         } finally {
           poseUnsub();
           electricalUnsub();
+          sensorDebugUnsub();
           faultUnsub();
           modelUnsub();
           hostReg.dispose();
@@ -635,6 +684,7 @@ export async function createScene3DCosimWorkerClient(
           eventEmitters.clear();
           poseEmitter.dispose();
           electricalEmitter.dispose();
+          sensorDebugEmitter.dispose();
           faultEmitter.dispose();
           rpc.dispose();
         }
@@ -643,11 +693,13 @@ export async function createScene3DCosimWorkerClient(
   } catch (cause) {
     poseUnsub();
     electricalUnsub();
+    sensorDebugUnsub();
     faultUnsub();
     modelUnsub();
     hostReg.dispose();
     poseEmitter.dispose();
     electricalEmitter.dispose();
+    sensorDebugEmitter.dispose();
     faultEmitter.dispose();
     rpc.dispose();
     throw cause;

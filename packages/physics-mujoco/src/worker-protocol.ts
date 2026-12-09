@@ -9,6 +9,8 @@ import type {
 } from '@mica-js/sdk/fused';
 import type {
   PhysicsExternalWrench,
+  PhysicsSensorDebugRequest,
+  PhysicsSensorDebugSnapshot,
   PhysicsWorldPoseFrame,
   View3DPlacement,
 } from '@mica-js/sdk/view3d';
@@ -67,6 +69,7 @@ export interface IScene3DCosimService {
   applyExternalWrench(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry(enabled: boolean): void;
   setElectricalProbe(enabled: boolean): void;
+  setSensorDebug(request: PhysicsSensorDebugRequest | undefined): void;
   step(steps?: number): Promise<void>;
   resume(): Promise<void>;
   pause(): Promise<void>;
@@ -75,6 +78,7 @@ export interface IScene3DCosimService {
   dispose(): Promise<void>;
   onDidPoseFrame(listener: (frame: PhysicsWorldPoseFrame) => void): () => void;
   onDidElectricalSnapshot(listener: (snapshot: Scene3DElectricalSnapshot) => void): () => void;
+  onDidSensorDebugSnapshot(listener: (snapshot: PhysicsSensorDebugSnapshot) => void): () => void;
   onDidModelEvent(listener: (event: RuntimeModelEvent) => void): () => void;
   onDidFault(listener: (fault: Scene3DCosimWorkerFault) => void): () => void;
 }

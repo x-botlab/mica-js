@@ -261,6 +261,12 @@ export interface View3DDynamicWeld {
   readonly body?: string;
   readonly pose: Scene3DPose;
   readonly maxDistanceMm?: number;
+  /** Flush attach surface-distance threshold in mm (defaults to `6` when `pullForceN > 0`, or `maxDistanceMm` when `pullForceN === 0`). */
+  readonly attachDistanceMm?: number;
+  /** Maximum magnetic pull force in Newtons during approach (defaults to `8`; set `0` for immediate in-place weld). */
+  readonly pullForceN?: number;
+  /** Relative approach velocity damping in N·s/m during pull phase (defaults to `4`). */
+  readonly pullDamping?: number;
 }
 
 export type View3DScalarFalloff = 'inverseSquare' | 'gaussian' | 'linear';
@@ -478,6 +484,10 @@ export interface View3DRenderScene extends Disposable {
   addControl?(instanceId: string, control: View3DControl): View3DControlHandle;
   /** Attaches an instance to the scene or to its parent's already registered frame. */
   place(placement: View3DPlacement): void;
+  /** Updates an existing instance's world or mount-relative pose without rebuilding meshes. */
+  updatePlacement?(placement: View3DPlacement): void;
+  /** Disposes and detaches a single instance's nodes and subscriptions from the scene. */
+  removeInstance?(instanceId: string): void;
 }
 
 export interface View3DSessionOptions<S extends View3DRenderScene> {

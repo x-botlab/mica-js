@@ -25,6 +25,7 @@ import {
   type Scene3DFriction,
   type Scene3DGeoOrigin,
   type Scene3DGroundConfig,
+  type Scene3DGroundTexture,
   type Scene3DInstance,
   type Scene3DMount,
   type Scene3DOpenResult,
@@ -396,7 +397,7 @@ function readPhysicsField(
     } else {
       forbidUnknownFields(
         groundRaw,
-        ['enabled', 'yMm', 'friction', 'restitution'],
+        ['enabled', 'yMm', 'friction', 'restitution', 'texture'],
         groundPath,
         diagnostics,
       );
@@ -449,11 +450,101 @@ function readPhysicsField(
           restitution = value;
         }
       }
+      let texture: Scene3DGroundTexture | undefined;
+      if (hasOwn(groundRaw, 'texture')) {
+        const texPath = [...groundPath, 'texture'];
+        const texRaw = groundRaw['texture'];
+        if (!isRecord(texRaw)) {
+          reportPhysics(texPath, 'Ground texture must be an object.');
+        } else {
+          forbidUnknownFields(
+            texRaw,
+            ['assetId', 'name', 'src', 'sizeMm', 'repeat'],
+            texPath,
+            diagnostics,
+          );
+          const hasAssetId = hasOwn(texRaw, 'assetId');
+          const hasSrc = hasOwn(texRaw, 'src');
+          let assetId: string | undefined;
+          let name: string | undefined;
+          let src: string | undefined;
+          if (hasAssetId) {
+            if (typeof texRaw['assetId'] !== 'string' || texRaw['assetId'].trim() === '') {
+              reportPhysics(
+                [...texPath, 'assetId'],
+                'Ground texture assetId must be a non-empty string.',
+              );
+            } else {
+              assetId = texRaw['assetId'];
+            }
+          }
+          if (hasOwn(texRaw, 'name')) {
+            if (typeof texRaw['name'] !== 'string' || texRaw['name'].trim() === '') {
+              reportPhysics(
+                [...texPath, 'name'],
+                'Ground texture name must be a non-empty string.',
+              );
+            } else {
+              name = texRaw['name'];
+            }
+          }
+          if (hasSrc) {
+            if (typeof texRaw['src'] !== 'string' || texRaw['src'].trim() === '') {
+              reportPhysics([...texPath, 'src'], 'Ground texture src must be a non-empty string.');
+            } else {
+              src = texRaw['src'];
+            }
+          }
+          if (hasAssetId === hasSrc) {
+            reportPhysics(
+              texPath,
+              'Ground texture must provide exactly one of "assetId" or "src".',
+            );
+          }
+          let sizeMm: readonly [number, number] | undefined;
+          if (hasOwn(texRaw, 'sizeMm')) {
+            const val = texRaw['sizeMm'];
+            if (
+              !Array.isArray(val) ||
+              val.length !== 2 ||
+              !finite(val[0]) ||
+              val[0] <= 0 ||
+              !finite(val[1]) ||
+              val[1] <= 0
+            ) {
+              reportPhysics(
+                [...texPath, 'sizeMm'],
+                'Ground texture sizeMm must be 2 positive finite numbers.',
+              );
+            } else {
+              sizeMm = [val[0], val[1]];
+            }
+          }
+          let repeat: boolean | undefined;
+          if (hasOwn(texRaw, 'repeat')) {
+            if (typeof texRaw['repeat'] !== 'boolean') {
+              reportPhysics([...texPath, 'repeat'], 'Ground texture repeat must be a boolean.');
+            } else {
+              repeat = texRaw['repeat'];
+            }
+          }
+          if ((assetId !== undefined) !== (src !== undefined)) {
+            texture = {
+              ...(assetId === undefined ? {} : { assetId }),
+              ...(name === undefined ? {} : { name }),
+              ...(src === undefined ? {} : { src }),
+              ...(sizeMm === undefined ? {} : { sizeMm }),
+              ...(repeat === undefined ? {} : { repeat }),
+            };
+          }
+        }
+      }
       ground = {
         ...(enabled === undefined ? {} : { enabled }),
         ...(yMm === undefined ? {} : { yMm }),
         ...(friction === undefined ? {} : { friction }),
         ...(restitution === undefined ? {} : { restitution }),
+        ...(texture === undefined ? {} : { texture }),
       };
     }
   }

@@ -156,6 +156,8 @@ export interface CompiledMjcfRayArray {
 export interface CompiledMjcfForceTorqueSensor {
   readonly instanceId: string;
   readonly sensorId: string;
+  readonly bodyMjName: string;
+  readonly pose: Scene3DPose;
   readonly siteName: string;
   readonly forceSensor: string;
   readonly torqueSensor: string;
@@ -175,6 +177,9 @@ export interface CompiledMjcfDynamicWeld {
   readonly bodyMjName: string;
   readonly pose: Scene3DPose;
   readonly maxDistanceMm: number;
+  readonly attachDistanceMm: number;
+  readonly pullForceN: number;
+  readonly pullDamping: number;
   readonly candidates: readonly CompiledMjcfDynamicWeldCandidate[];
 }
 
@@ -810,6 +815,8 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
       forceTorqueSensors.push({
         instanceId,
         sensorId: ft.id,
+        bodyMjName,
+        pose: ft.pose,
         siteName,
         forceSensor,
         torqueSensor,
@@ -1185,12 +1192,22 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
           eqName,
         });
       }
+      const maxDistanceMm = Math.max(1, weld.maxDistanceMm ?? 50);
+      const pullForceN = Math.max(0, weld.pullForceN ?? 8);
+      const attachDistanceMm =
+        pullForceN <= 0
+          ? maxDistanceMm
+          : Math.min(maxDistanceMm, Math.max(0.5, weld.attachDistanceMm ?? 6));
+      const pullDamping = Math.max(0, weld.pullDamping ?? 4);
       dynamicWelds.push({
         instanceId: instance.id,
         weldId: weld.id,
         bodyMjName,
         pose: weld.pose,
-        maxDistanceMm: weld.maxDistanceMm ?? 50,
+        maxDistanceMm,
+        attachDistanceMm,
+        pullForceN,
+        pullDamping,
         candidates,
       });
     }

@@ -13,8 +13,8 @@ function boxMeshData(hx, hy, hz, cx = 0, cy = 0, cz = 0) {
       [cx - hx, cy + hy, cz + hz],
     ],
     triangles: [
-      0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3,
-      0, 4, 3, 4, 7,
+      0, 1, 2, 0, 2, 3, 4, 7, 6, 4, 6, 5, 0, 4, 5, 0, 5, 1, 1, 5, 6, 1, 6, 2, 2, 6, 7, 2, 7, 3, 3,
+      7, 4, 3, 4, 0,
     ],
   };
 }
@@ -62,21 +62,24 @@ export function create(ctx) {
     shape: { type: 'box', halfExtentsMm: [450, 4, 450] },
     surface: { map: optical, sizeMm: [900, 900] },
   });
+  const trackBase = boxMeshData(450, 4, 450, 0, 4, 0);
   ctx.addMesh({
     id: 'track-base',
     body: 'floor',
     color: '#334155',
-    ...boxMeshData(450, 4, 450, 0, 4, 0),
+    verticesMm: trackBase.verticesMm,
+    // Omit top face (covered by track-surface) so floor never coplanar-fights at distance.
+    triangles: trackBase.triangles.filter((_, index) => index < 6 || index >= 12),
   });
   ctx.addMesh({
     id: 'track-surface',
     body: 'floor',
     color: '#ffffff',
     verticesMm: [
-      [-450, 8.2, -450],
-      [450, 8.2, -450],
-      [450, 8.2, 450],
-      [-450, 8.2, 450],
+      [-450, 8, -450],
+      [450, 8, -450],
+      [450, 8, 450],
+      [-450, 8, 450],
     ],
     triangles: [0, 3, 2, 0, 2, 1],
     uvs: [
@@ -121,7 +124,7 @@ export function create(ctx) {
   ctx.addBody({
     id: 'cargo',
     kind: 'dynamic',
-    pose: { positionMm: [0, 34, 175], orientation: IDENTITY },
+    pose: { positionMm: [0, 32, 206], orientation: IDENTITY },
     massKg: 0.25,
   });
   ctx.addCollider({

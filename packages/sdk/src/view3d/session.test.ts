@@ -94,10 +94,29 @@ function createTestRenderer() {
   } satisfies View3DRenderScene & { emissive: typeof emissive };
 }
 
+function createIncrementalRenderer() {
+  const base = createTestRenderer();
+  return {
+    ...base,
+    updatePlacement: vi.fn<NonNullable<View3DRenderScene['updatePlacement']>>(),
+    removeInstance: vi.fn<NonNullable<View3DRenderScene['removeInstance']>>(),
+  };
+}
+
 function harness() {
   const scenes: ReturnType<typeof createTestRenderer>[] = [];
   function createRenderScene() {
     const scene = createTestRenderer();
+    scenes.push(scene);
+    return scene;
+  }
+  return { options: { document, registry, createRenderScene, loadModule: load }, scenes };
+}
+
+function incrementalHarness() {
+  const scenes: ReturnType<typeof createIncrementalRenderer>[] = [];
+  function createRenderScene() {
+    const scene = createIncrementalRenderer();
     scenes.push(scene);
     return scene;
   }
@@ -298,6 +317,126 @@ it('keeps a wired contact when a property rebuild removes it and reports the dan
     expect(session.renderScene).toBe(scenes[1]);
     expect(preview.dispose).toHaveBeenCalledOnce();
     expect(session.document.connections).toEqual(document.connections);
+  } finally {
+    session.dispose();
+  }
+});
+
+it('updates pose, mount, wire, and name edits incrementally without recreating views', async () => {
+  const { options, scenes } = incrementalHarness();
+  const session = await createView3DSession(options);
+  try {
+    const renderer = session.renderScene;
+    expect(scenes).toHaveLength(1);
+    renderer.addMesh.mockClear();
+    renderer.loadGlb.mockClear();
+    renderer.place.mockClear();
+    renderer.updatePlacement.mockClear();
+    renderer.removeInstance.mockClear();
+
+    const movedDoc: Scene3DDocument = {
+      ...session.document,
+      instances: session.document.instances.map((inst) =>
+        inst.id === ramp
+          ? { ...inst, pose: { positionMm: [10, 20, 30], orientation: [0, 0, 0, 1] } }
+          : inst,
+      ),
+    };
+    await session.replaceDocument(movedDoc);
+    expect(session.renderScene).toBe(renderer);
+    expect(scenes).toHaveLength(1);
+    expect(renderer.addMesh).not.toHaveBeenCalled();
+    expect(renderer.loadGlb).not.toHaveBeenCalled();
+    expect(renderer.place).not.toHaveBeenCalled();
+    expect(renderer.removeInstance).not.toHaveBeenCalled();
+    expect(renderer.updatePlacement).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        instanceId: ramp,
+        pose: { positionMm: [10, 20, 30], orientation: [0, 0, 0, 1] },
+      }),
+    );
+
+    renderer.updatePlacement.mockClear();
+    await session.replaceDocument({
+      ...session.document,
+      instances: session.document.instances.map((inst) =>
+        inst.id === board ? { ...inst, name: 'Main MCU' } : inst,
+      ),
+      connections: session.document.connections.map((conn) => ({ ...conn, color: '#ef4444' })),
+    });
+    expect(session.renderScene).toBe(renderer);
+    expect(renderer.updatePlacement).not.toHaveBeenCalled();
+
+    await session.replaceDocument({
+      ...session.document,
+      mounts: session.document.mounts.map((mount) =>
+        mount.child === board
+          ? { ...mount, localPose: { positionMm: [8, 2, 4], orientation: [0, 0, 0, 1] } }
+          : mount,
+      ),
+    });
+    expect(renderer.updatePlacement).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        instanceId: board,
+        mount: expect.objectContaining({
+          localPose: { positionMm: [8, 2, 4], orientation: [0, 0, 0, 1] },
+        }),
+      }),
+    );
+
+    renderer.updatePlacement.mockClear();
+    await session.undo();
+    expect(session.renderScene).toBe(renderer);
+    expect(renderer.updatePlacement).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        instanceId: board,
+        mount: document.mounts[0],
+      }),
+    );
+  } finally {
+    session.dispose();
+  }
+});
+
+it('rebuilds only dirty instances on property edit, preserves mounted children, and rolls back on failure', async () => {
+  const { options, scenes } = incrementalHarness();
+  const session = await createView3DSession(options);
+  try {
+    const renderer = session.renderScene;
+    renderer.addMesh.mockClear();
+    renderer.loadGlb.mockClear();
+    renderer.place.mockClear();
+    renderer.updatePlacement.mockClear();
+    renderer.removeInstance.mockClear();
+
+    await session.setProperties(ramp, { riseMm: 55 });
+    expect(session.renderScene).toBe(renderer);
+    expect(scenes).toHaveLength(1);
+    expect(renderer.removeInstance).toHaveBeenCalledExactlyOnceWith(ramp);
+    expect(renderer.addMesh).toHaveBeenCalledTimes(1);
+    expect(renderer.addMesh.mock.calls[0]?.[0]).toBe(ramp);
+    expect(renderer.addMesh.mock.calls[0]?.[1].verticesMm[2]).toEqual([-35, 55, 0]);
+    expect(renderer.loadGlb).not.toHaveBeenCalled();
+    expect(renderer.place).toHaveBeenCalledTimes(1);
+    expect(renderer.place.mock.calls[0]?.[0].instanceId).toBe(ramp);
+    expect(renderer.updatePlacement).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        instanceId: board,
+        mount: document.mounts[0],
+      }),
+    );
+
+    const saved = session.save();
+    await expect(session.setProperties(ramp, { riseMm: 130 })).rejects.toThrow(
+      'riseMm must be less than lengthMm',
+    );
+    expect(session.save()).toBe(saved);
+    expect(session.document.mounts).toEqual(document.mounts);
+    expect(session.document.connections).toEqual(document.connections);
+
+    await session.setProperties(ramp, { riseMm: 45 });
+    expect(session.placements.get(ramp)?.bodies.length).toBeGreaterThan(0);
+    expect(session.placements.get(board)?.mount).toEqual(document.mounts[0]);
   } finally {
     session.dispose();
   }

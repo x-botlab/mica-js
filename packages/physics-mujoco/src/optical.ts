@@ -102,6 +102,30 @@ export function sampleRasterTexture(
   };
 }
 
+export interface CompiledGroundOpticalTexture {
+  readonly raster: View3DRasterTexture;
+  readonly sizeMm: readonly [number, number];
+  readonly repeat: boolean;
+}
+
+export function sampleGroundSurface(
+  ground: CompiledGroundOpticalTexture,
+  xMm: number,
+  zMm: number,
+  fallbackColor: readonly [number, number, number] | undefined,
+  fallbackReflectance: number | undefined,
+): { readonly reflectance: number; readonly color: readonly [number, number, number] } | undefined {
+  let u = xMm / ground.sizeMm[0] + 0.5;
+  let v = zMm / ground.sizeMm[1] + 0.5;
+  if (ground.repeat) {
+    u = ((u % 1) + 1) % 1;
+    v = ((v % 1) + 1) % 1;
+  } else if (u < 0 || u > 1 || v < 0 || v > 1) {
+    return undefined;
+  }
+  return sampleRasterTexture(ground.raster, u, v, fallbackColor, fallbackReflectance);
+}
+
 export function buildOpticalSampler(
   isZAligned: boolean,
   surface: View3DOpticalSurface,

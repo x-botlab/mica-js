@@ -1,11 +1,16 @@
 import { toTimePs } from '@mica-js/core';
 import { Emitter, type Event } from '@mica-js/core/lifecycle';
 import type { DeviceRegistry, VoltageReference } from '@mica-js/document/fused';
-import { resolveScene3DPhysics, type Scene3DDocument } from '@mica-js/document/scene-3d';
+import {
+  resolveScene3DPhysics,
+  type ResolvedScene3DGroundTexture,
+  type Scene3DDocument,
+} from '@mica-js/document/scene-3d';
 import {
   createHeadlessRuntime,
   type HeadlessRuntime,
   type HeadlessRuntimeOptions,
+  type ResourceResolver,
   type RuntimeModelClient,
 } from '@mica-js/sdk/fused';
 import {
@@ -15,9 +20,12 @@ import {
   createView3DSession,
   type PhysicsEngine,
   type PhysicsExternalWrench,
+  type PhysicsSensorDebugRequest,
+  type PhysicsSensorDebugSnapshot,
   type PhysicsWorld,
   type PhysicsWorldPoseFrame,
   type View3DPlacement,
+  type View3DRasterTexture,
 } from '@mica-js/sdk/view3d';
 import { createMujocoPhysicsEngine } from './engine.js';
 import { compileSceneToMjcf } from './mjcf.js';
@@ -53,6 +61,7 @@ export interface Scene3DCoSimulationOptions {
   readonly loadModule: (source: Uint8Array) => Promise<unknown>;
   readonly loadModelModule?: HeadlessRuntimeOptions['loadModule'];
   readonly placements?: ReadonlyMap<string, View3DPlacement>;
+  readonly groundRaster?: View3DRasterTexture;
   readonly references?: readonly VoltageReference[];
   readonly engine?: PhysicsEngine;
   readonly simulationSeed?: number;
@@ -75,10 +84,12 @@ export interface Scene3DCoSimulation {
   readonly placements: ReadonlyMap<string, View3DPlacement>;
   readonly onDidPoseFrame: Event<PhysicsWorldPoseFrame>;
   readonly onDidElectricalSnapshot: Event<Scene3DElectricalSnapshot>;
+  readonly onDidSensorDebugSnapshot: Event<PhysicsSensorDebugSnapshot>;
   getModel(instanceId: string): RuntimeModelClient;
   applyExternalWrench(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry(enabled: boolean): void;
   setElectricalProbe(enabled: boolean): void;
+  setSensorDebug(request: PhysicsSensorDebugRequest | undefined): void;
   readElectricalSnapshot(): Scene3DElectricalSnapshot;
   step(): Promise<void>;
   resume(): Promise<void>;
@@ -137,27 +148,66 @@ export async function createScene3DCoSimulation(
       bodyId,
     }));
 
+    const groundRaster =
+      options.groundRaster ??
+      (config.ground.enabled && config.ground.texture !== undefined
+        ? await decodeGroundTextureRaster(config.ground.texture, options.resolveResource)
+        : undefined);
+
     const engine = options.engine ?? createMujocoPhysicsEngine();
     const world = await engine.compile({
       document: options.document,
       config,
       placements,
       ...(options.simulationSeed === undefined ? {} : { simulationSeed: options.simulationSeed }),
+      ...(groundRaster === undefined ? {} : { groundRaster }),
     });
 
     const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
     const electricalEmitter = new Emitter<Scene3DElectricalSnapshot>();
+    const sensorDebugEmitter = new Emitter<PhysicsSensorDebugSnapshot>();
     const throttleMs = options.poseThrottleMs ?? 8;
     const electricalThrottleMs = 80;
     let debugTelemetry = options.debugTelemetry === true;
     let electricalProbe = false;
+    let sensorDebugRequest: PhysicsSensorDebugRequest | undefined;
+    let hasSensorDebug = false;
     const faults: Scene3DElectricalFault[] = [];
     const faultKeys = new Set<string>();
     const queuedWrenches: { readonly wrench: PhysicsExternalWrench; stepsRemaining: number }[] = [];
     let simTimeMs = 0;
     let lastEmitAt = -Infinity;
     let lastElectricalEmitAt = -Infinity;
+    let lastSensorDebugEmitAt = -Infinity;
     let emittedInStep = false;
+
+    const hasActiveSensorDebug = (req: PhysicsSensorDebugRequest | undefined): boolean =>
+      req !== undefined &&
+      Boolean(
+        req.rayArrays ||
+        req.dynamicWelds ||
+        req.beacons ||
+        req.forceTorque ||
+        (req.cameras?.length ?? 0) > 0,
+      );
+
+    const emitSensorDebug = (force: boolean) => {
+      if (
+        !hasSensorDebug ||
+        sensorDebugRequest === undefined ||
+        world.snapshotSensorDebug === undefined
+      ) {
+        return;
+      }
+      const sensorThrottleMs = (sensorDebugRequest.cameras?.length ?? 0) > 1 ? 160 : 90;
+      const now = performance.now();
+      if (!force && now - lastSensorDebugEmitAt < sensorThrottleMs) return;
+      lastSensorDebugEmitAt = now;
+      sensorDebugEmitter.fire({
+        ...world.snapshotSensorDebug(sensorDebugRequest),
+        simTimeMs,
+      });
+    };
 
     const buildElectricalSnapshot = (): Scene3DElectricalSnapshot => ({
       simTimeMs,
@@ -226,6 +276,7 @@ export async function createScene3DCoSimulation(
             simTimeMs += stepSec * 1000;
             emitPose(false);
             if (electricalProbe) emitElectrical(false);
+            if (hasSensorDebug) emitSensorDebug(false);
           },
           reset() {
             queuedWrenches.length = 0;
@@ -235,6 +286,7 @@ export async function createScene3DCoSimulation(
             world.reset();
             emitPose(true);
             emitElectrical(true);
+            if (hasSensorDebug) emitSensorDebug(true);
           },
           dispose() {
             queuedWrenches.length = 0;
@@ -243,6 +295,7 @@ export async function createScene3DCoSimulation(
         },
       });
     } catch (cause) {
+      sensorDebugEmitter.dispose();
       electricalEmitter.dispose();
       poseEmitter.dispose();
       world.dispose();
@@ -273,6 +326,7 @@ export async function createScene3DCoSimulation(
       placements,
       onDidPoseFrame: poseEmitter.event,
       onDidElectricalSnapshot: electricalEmitter.event,
+      onDidSensorDebugSnapshot: sensorDebugEmitter.event,
       getModel: (instanceId) => runtime.getModel(instanceId),
       applyExternalWrench(wrench) {
         if (wrench.durationMs === undefined) {
@@ -292,12 +346,20 @@ export async function createScene3DCoSimulation(
           emitElectrical(true);
         }
       },
+      setSensorDebug(request) {
+        sensorDebugRequest = request;
+        hasSensorDebug = hasActiveSensorDebug(request);
+        if (hasSensorDebug) {
+          emitSensorDebug(true);
+        }
+      },
       readElectricalSnapshot: buildElectricalSnapshot,
       async step() {
         emittedInStep = false;
         await runtime.step();
         if (!emittedInStep) emitPose(true);
         if (electricalProbe) emitElectrical(true);
+        if (hasSensorDebug) emitSensorDebug(true);
       },
       resume: () => runtime.resume(),
       pause: () => runtime.pause(),
@@ -309,6 +371,7 @@ export async function createScene3DCoSimulation(
         try {
           await runtime.dispose();
         } finally {
+          sensorDebugEmitter.dispose();
           electricalEmitter.dispose();
           poseEmitter.dispose();
         }
@@ -317,5 +380,70 @@ export async function createScene3DCoSimulation(
   } catch (cause) {
     extractedSession?.dispose();
     throw cause;
+  }
+}
+
+function inferGroundImageMime(name: string | undefined): string | undefined {
+  if (name === undefined) return undefined;
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  return undefined;
+}
+
+async function decodeGroundTextureRaster(
+  texture: ResolvedScene3DGroundTexture,
+  resolveResource?: ResourceResolver,
+): Promise<View3DRasterTexture | undefined> {
+  if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas === 'undefined') {
+    return undefined;
+  }
+  try {
+    let blob: Blob | undefined;
+    if (texture.assetId !== undefined) {
+      if (resolveResource === undefined) return undefined;
+      const bytes = await resolveResource({
+        instanceId: '__scene__',
+        property: 'groundTexture',
+        reference: {
+          mode: 'asset',
+          assetId: texture.assetId,
+          name: texture.name ?? 'ground.png',
+        },
+      });
+      const mime = inferGroundImageMime(texture.name);
+      blob = new Blob([bytes.slice().buffer], mime === undefined ? undefined : { type: mime });
+    } else if (texture.src !== undefined) {
+      if (typeof fetch !== 'function') return undefined;
+      const response = await fetch(texture.src);
+      if (!response.ok) return undefined;
+      blob = await response.blob();
+    }
+    if (blob === undefined) return undefined;
+    const bitmap = await createImageBitmap(blob);
+    try {
+      const maxEdge = 512;
+      const scale = Math.min(1, maxEdge / Math.max(1, bitmap.width, bitmap.height));
+      const width = Math.max(1, Math.round(bitmap.width * scale));
+      const height = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = new OffscreenCanvas(width, height);
+      const ctx = canvas.getContext('2d');
+      if (ctx === null) return undefined;
+      ctx.drawImage(bitmap, 0, 0, width, height);
+      const img = ctx.getImageData(0, 0, width, height);
+      return {
+        width,
+        height,
+        format: 'rgba',
+        data: Uint8Array.from(img.data),
+      };
+    } finally {
+      bitmap.close();
+    }
+  } catch {
+    return undefined;
   }
 }

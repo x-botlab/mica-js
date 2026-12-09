@@ -54,6 +54,7 @@ function makeCompiledScene(options: {
   placements: Map<string, View3DPlacement>;
   mounts?: readonly Scene3DMount[];
   simulationSeed?: number;
+  groundRaster?: CompiledPhysicsScene['groundRaster'];
 }): CompiledPhysicsScene {
   const instances = Array.from(options.placements.entries()).map(([id, placement]) => ({
     id,
@@ -72,6 +73,7 @@ function makeCompiledScene(options: {
     config: options.config ?? DEFAULT_SCENE_3D_PHYSICS,
     placements: options.placements,
     ...(options.simulationSeed === undefined ? {} : { simulationSeed: options.simulationSeed }),
+    ...(options.groundRaster === undefined ? {} : { groundRaster: options.groundRaster }),
   };
 }
 
@@ -887,6 +889,123 @@ device CoSimEncoder() {
     }
   });
 
+  it('samples configured ground texture for both SampleRay reflectance and Camera RGB frames', async () => {
+    const engine = createMujocoPhysicsEngine();
+    // 2x2 RGBA: left column white [255,255,255], right column red [255,0,0]
+    const groundRaster = {
+      width: 2,
+      height: 2,
+      format: 'rgba' as const,
+      data: new Uint8Array([
+        255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 255,
+      ]),
+    };
+
+    const downQuat: QuaternionXyzw = [Math.SQRT1_2, 0, 0, Math.SQRT1_2];
+    const placements = new Map<string, View3DPlacement>([
+      [
+        'rig',
+        makePlacement('rig', {
+          pose: { positionMm: [0, 30, 0], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'base', kind: 'fixed', pose: IDENTITY_POSE }],
+          sampleRays: [
+            {
+              id: 'left',
+              body: 'base',
+              pose: { positionMm: [-25, 0, 0], orientation: downQuat },
+              lengthMm: 60,
+            },
+            {
+              id: 'right',
+              body: 'base',
+              pose: { positionMm: [25, 0, 0], orientation: downQuat },
+              lengthMm: 60,
+            },
+            {
+              id: 'outside',
+              body: 'base',
+              pose: { positionMm: [150, 0, 0], orientation: downQuat },
+              lengthMm: 60,
+            },
+          ],
+          cameras: [
+            {
+              id: 'downcam',
+              body: 'base',
+              pose: { positionMm: [25, 0, 0], orientation: downQuat },
+              width: 8,
+              height: 8,
+              fovDeg: 35,
+              nearMm: 5,
+              farMm: 200,
+              format: 'rgb',
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const clampWorld = await engine.compile(
+      makeCompiledScene({
+        placements,
+        groundRaster,
+        config: {
+          ...DEFAULT_SCENE_3D_PHYSICS,
+          ground: {
+            ...DEFAULT_SCENE_3D_PHYSICS.ground,
+            texture: { src: 'data:image/png;base64,test', sizeMm: [100, 100], repeat: false },
+          },
+        },
+      }),
+    );
+    try {
+      const left = clampWorld.readSampleRay('rig', 'left');
+      expect(left.hit).toBe(true);
+      expect(left.reflectance).toBeCloseTo(1, 4);
+      expect(left.color).toEqual([1, 1, 1]);
+
+      const right = clampWorld.readSampleRay('rig', 'right');
+      expect(right.hit).toBe(true);
+      expect(right.color).toEqual([1, 0, 0]);
+      expect(right.reflectance).toBeCloseTo(0.2126, 4);
+
+      const outside = clampWorld.readSampleRay('rig', 'outside');
+      expect(outside.hit).toBe(true);
+      expect(outside.reflectance).toBeUndefined();
+
+      const cam = clampWorld.readCamera!('rig', 'downcam');
+      // Pixel on the right side looks down at x > 0 (red right half of ground texture)
+      const cIdx = (4 * 8 + 4) * 3;
+      expect(cam.data[cIdx]!).toBeGreaterThan(200);
+      expect(cam.data[cIdx + 1]!).toBeLessThan(20);
+      expect(cam.data[cIdx + 2]!).toBeLessThan(20);
+    } finally {
+      clampWorld.dispose();
+    }
+
+    const repeatWorld = await engine.compile(
+      makeCompiledScene({
+        placements,
+        groundRaster,
+        config: {
+          ...DEFAULT_SCENE_3D_PHYSICS,
+          ground: {
+            ...DEFAULT_SCENE_3D_PHYSICS.ground,
+            texture: { src: 'data:image/png;base64,test', sizeMm: [100, 100], repeat: true },
+          },
+        },
+      }),
+    );
+    try {
+      // x = +150 mm wraps around (+150/100 + 0.5 = 2.0 -> u = 0.0 -> white left half)
+      const wrapped = repeatWorld.readSampleRay('rig', 'outside');
+      expect(wrapped.hit).toBe(true);
+      expect(wrapped.reflectance).toBeCloseTo(1, 4);
+    } finally {
+      repeatWorld.dispose();
+    }
+  });
+
   it('evaluates multi-channel Biot-Savart AC wire fields, DC dipoles, and earth field with sensor rotation', async () => {
     const engine = createMujocoPhysicsEngine();
     const yaw90Quat: QuaternionXyzw = [0, Math.SQRT1_2, 0, Math.SQRT1_2];
@@ -1518,90 +1637,106 @@ device CoSimEncoder() {
     }
   });
 
-  it('grips and releases a free dynamic body using dynamicWeld', async () => {
+  it('pulls dynamic body across air gap before flush-welding and releasing via dynamicWeld', async () => {
     const engine = createMujocoPhysicsEngine();
-    const placements = new Map([
-      [
-        'gripper',
-        makePlacement('gripper', {
-          pose: { positionMm: [0, 200, 0], orientation: IDENTITY_QUAT },
-          bodies: [{ id: 'head', kind: 'fixed', pose: IDENTITY_POSE }],
-          colliders: [
-            {
-              id: 'pad',
-              body: 'head',
-              pose: IDENTITY_POSE,
-              shape: { type: 'box', halfExtentsMm: [30, 15, 30] },
-            },
-          ],
-          dynamicWelds: [
-            {
-              id: 'mag',
-              body: 'head',
-              pose: { positionMm: [0, -15, 0], orientation: IDENTITY_QUAT },
-              maxDistanceMm: 50,
-            },
-          ],
-        }),
-      ],
-      [
-        'cube',
-        makePlacement('cube', {
-          pose: { positionMm: [0, 150, 0], orientation: IDENTITY_QUAT },
-          bodies: [{ id: 'box', kind: 'dynamic', pose: IDENTITY_POSE, massKg: 0.4 }],
-          colliders: [
-            {
-              id: 'col',
-              body: 'box',
-              pose: IDENTITY_POSE,
-              shape: { type: 'box', halfExtentsMm: [25, 25, 25] },
-            },
-          ],
-        }),
-      ],
-    ]);
-
-    const world = await engine.compile({
-      document: {
-        version: 2,
-        dependencies: {},
-        instances: [
-          {
-            id: 'gripper',
-            device: 'test:gripper',
+    const compileTwoStage = async (pullForceN?: number) => {
+      const placements = new Map([
+        [
+          'gripper',
+          makePlacement('gripper', {
             pose: { positionMm: [0, 200, 0], orientation: IDENTITY_QUAT },
-          },
-          {
-            id: 'cube',
-            device: 'test:cube',
-            pose: { positionMm: [0, 150, 0], orientation: IDENTITY_QUAT },
-          },
+            bodies: [{ id: 'head', kind: 'fixed', pose: IDENTITY_POSE }],
+            colliders: [
+              {
+                id: 'pad',
+                body: 'head',
+                pose: IDENTITY_POSE,
+                shape: { type: 'box', halfExtentsMm: [30, 15, 30] },
+              },
+            ],
+            dynamicWelds: [
+              {
+                id: 'mag',
+                body: 'head',
+                pose: { positionMm: [0, -15, 0], orientation: IDENTITY_QUAT },
+                maxDistanceMm: 50,
+                ...(pullForceN === undefined ? {} : { pullForceN }),
+              },
+            ],
+          }),
         ],
-        mounts: [],
-        connections: [],
-      },
-      config: DEFAULT_SCENE_3D_PHYSICS,
-      placements,
-    });
+        [
+          'cube',
+          makePlacement('cube', {
+            pose: { positionMm: [0, 140, 0], orientation: IDENTITY_QUAT },
+            bodies: [{ id: 'box', kind: 'dynamic', pose: IDENTITY_POSE, massKg: 0.25 }],
+            colliders: [
+              {
+                id: 'col',
+                body: 'box',
+                pose: IDENTITY_POSE,
+                shape: { type: 'box', halfExtentsMm: [25, 25, 25] },
+              },
+            ],
+          }),
+        ],
+      ]);
 
+      return engine.compile({
+        document: {
+          version: 2,
+          dependencies: {},
+          instances: [
+            {
+              id: 'gripper',
+              device: 'test:gripper',
+              pose: { positionMm: [0, 200, 0], orientation: IDENTITY_QUAT },
+            },
+            {
+              id: 'cube',
+              device: 'test:cube',
+              pose: { positionMm: [0, 140, 0], orientation: IDENTITY_QUAT },
+            },
+          ],
+          mounts: [],
+          connections: [],
+        },
+        config: DEFAULT_SCENE_3D_PHYSICS,
+        placements,
+      });
+    };
+
+    const world = await compileTwoStage(10);
     try {
       expect(world.readWeld!('gripper', 'mag')).toEqual({ engaged: false, attached: false });
 
+      // At 20 mm surface gap (> 6 mm default attachDistanceMm), engaging starts pulling instead of locking in air.
       const engagedState = world.setWeld!('gripper', 'mag', true);
-      expect(engagedState).toEqual({
+      expect(engagedState).toEqual({ engaged: true, attached: false });
+
+      const midDebug = world.snapshotSensorDebug!({ dynamicWelds: true });
+      expect(midDebug.dynamicWelds?.[0]?.pulling).toBe(true);
+      expect(midDebug.dynamicWelds?.[0]?.targetMm).toBeDefined();
+
+      // Step up to ~1s until magnetic force lifts cube flush against gripper (<= 6 mm gap)
+      for (let i = 0; i < 120; i += 1) {
+        world.step(1 / 120, 4);
+        if (world.readWeld!('gripper', 'mag').attached) break;
+      }
+      expect(world.readWeld!('gripper', 'mag')).toEqual({
         engaged: true,
         attached: true,
         targetInstanceId: 'cube',
         targetBodyId: 'box',
       });
 
-      for (let i = 0; i < 60; i += 1) {
+      const heldIdx = world.bodyIndex('cube', 'box')!;
+      for (let i = 0; i < 40; i += 1) {
         world.step(1 / 120, 4);
       }
-      const heldIdx = world.bodyIndex('cube', 'box')!;
       const heldPoses = world.snapshotPoses().bodyPoses;
-      // Cube stays suspended near y = 150mm under gravity
-      expect(heldPoses[heldIdx * 7 + 1]!).toBeGreaterThan(135);
+      // Cube was pulled upward from y=140mm up toward pad underside (185 - 25 = 160mm) and stays held
+      expect(heldPoses[heldIdx * 7 + 1]!).toBeGreaterThan(152);
 
       const releasedState = world.setWeld!('gripper', 'mag', false);
       expect(releasedState).toEqual({ engaged: false, attached: false });
@@ -1614,6 +1749,19 @@ device CoSimEncoder() {
       expect(droppedPoses[heldIdx * 7 + 1]!).toBeLessThan(80);
     } finally {
       world.dispose();
+    }
+
+    // pullForceN: 0 preserves immediate in-place locking inside maxDistanceMm
+    const instantWorld = await compileTwoStage(0);
+    try {
+      expect(instantWorld.setWeld!('gripper', 'mag', true)).toEqual({
+        engaged: true,
+        attached: true,
+        targetInstanceId: 'cube',
+        targetBodyId: 'box',
+      });
+    } finally {
+      instantWorld.dispose();
     }
   });
 
@@ -1777,6 +1925,237 @@ device CoSimEncoder() {
       expect(second!.rssiDbm).toBeCloseTo(-12, 1);
     } finally {
       world.dispose();
+    }
+  });
+
+  it('snapshots noiseless sensor debug telemetry without perturbing deterministic RNG streams', async () => {
+    const engine = createMujocoPhysicsEngine();
+    const placements = new Map<string, View3DPlacement>([
+      [
+        'env',
+        makePlacement('env', {
+          pose: IDENTITY_POSE,
+          bodies: [{ id: 'stage', kind: 'fixed', pose: IDENTITY_POSE }],
+          colliders: [
+            {
+              id: 'wall',
+              body: 'stage',
+              pose: { positionMm: [0, 80, 400], orientation: IDENTITY_QUAT },
+              shape: { type: 'box', halfExtentsMm: [120, 80, 20] },
+              surface: { color: '#ff0000' },
+            },
+          ],
+          beacons: [
+            {
+              id: 'clear',
+              body: 'stage',
+              channel: 'uwb',
+              pose: { positionMm: [250, 80, 0], orientation: IDENTITY_QUAT },
+            },
+            {
+              id: 'occluded',
+              body: 'stage',
+              channel: 'uwb',
+              pose: { positionMm: [0, 80, 700], orientation: IDENTITY_QUAT },
+            },
+          ],
+        }),
+      ],
+      [
+        'cargo',
+        makePlacement('cargo', {
+          pose: { positionMm: [0, 60, 160], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'box', kind: 'dynamic', pose: IDENTITY_POSE, massKg: 0.25 }],
+          colliders: [
+            {
+              id: 'boxCol',
+              body: 'box',
+              pose: IDENTITY_POSE,
+              shape: { type: 'box', halfExtentsMm: [20, 20, 20] },
+            },
+          ],
+        }),
+      ],
+      [
+        'bot',
+        makePlacement('bot', {
+          pose: { positionMm: [0, 80, 0], orientation: IDENTITY_QUAT },
+          bodies: [
+            { id: 'base', kind: 'fixed', pose: IDENTITY_POSE },
+            {
+              id: 'arm',
+              kind: 'dynamic',
+              massKg: 0.2,
+              pose: { positionMm: [0, 0, 80], orientation: IDENTITY_QUAT },
+            },
+          ],
+          colliders: [
+            {
+              id: 'armCol',
+              body: 'arm',
+              pose: IDENTITY_POSE,
+              shape: { type: 'box', halfExtentsMm: [15, 10, 40] },
+            },
+          ],
+          joints: [
+            {
+              id: 'armJoint',
+              kind: 'hinge',
+              parentBody: 'base',
+              childBody: 'arm',
+              localPose: { positionMm: [0, 0, 0], orientation: IDENTITY_QUAT },
+            },
+          ],
+          rayArrays: [
+            {
+              id: 'lidar',
+              body: 'base',
+              pose: { positionMm: [0, 35, 0], orientation: IDENTITY_QUAT },
+              azimuthDeg: [-90, 0, 90],
+              elevationDeg: [0],
+              maxRangeMm: 1000,
+              noiseStdMm: 5,
+            },
+          ],
+          dynamicWelds: [
+            {
+              id: 'mag',
+              body: 'arm',
+              pose: { positionMm: [0, 0, 80], orientation: IDENTITY_QUAT },
+              maxDistanceMm: 60,
+            },
+          ],
+          forceTorqueSensors: [
+            {
+              id: 'wristFt',
+              body: 'arm',
+              pose: IDENTITY_POSE,
+              noise: { forceStdN: 0.5, torqueStdNm: 0.05 },
+            },
+          ],
+          beaconReceivers: [
+            {
+              id: 'rx',
+              body: 'base',
+              channel: 'uwb',
+              pose: IDENTITY_POSE,
+              maxRangeMm: 3000,
+              rangeNoiseStdMm: 10,
+              checkLos: true,
+            },
+          ],
+          cameras: [
+            {
+              id: 'camA',
+              body: 'base',
+              pose: IDENTITY_POSE,
+              width: 16,
+              height: 12,
+              fovDeg: 60,
+              nearMm: 10,
+              farMm: 1000,
+              format: 'rgb',
+            },
+            {
+              id: 'camB',
+              body: 'base',
+              pose: IDENTITY_POSE,
+              width: 8,
+              height: 6,
+              fovDeg: 60,
+              nearMm: 10,
+              farMm: 1000,
+              format: 'depth',
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const compileWorld = () =>
+      engine.compile({
+        document: {
+          version: 2,
+          dependencies: {},
+          instances: [
+            { id: 'env', device: 'test:env', pose: IDENTITY_POSE },
+            {
+              id: 'cargo',
+              device: 'test:cargo',
+              pose: { positionMm: [0, 60, 160], orientation: IDENTITY_QUAT },
+            },
+            {
+              id: 'bot',
+              device: 'test:bot',
+              pose: { positionMm: [0, 80, 0], orientation: IDENTITY_QUAT },
+            },
+          ],
+          mounts: [],
+          connections: [],
+        },
+        config: {
+          ...DEFAULT_SCENE_3D_PHYSICS,
+          ground: { ...DEFAULT_SCENE_3D_PHYSICS.ground, enabled: false },
+        },
+        placements,
+        simulationSeed: 99,
+      });
+
+    const wDebug = await compileWorld();
+    const wClean = await compileWorld();
+
+    try {
+      wDebug.setWeld!('bot', 'mag', true);
+      wClean.setWeld!('bot', 'mag', true);
+      for (let i = 0; i < 4; i += 1) {
+        wDebug.step(0.005, 2);
+        wClean.step(0.005, 2);
+      }
+
+      const snap = wDebug.snapshotSensorDebug!({
+        rayArrays: true,
+        dynamicWelds: true,
+        beacons: true,
+        forceTorque: true,
+        cameras: [{ instanceId: 'bot', cameraId: 'camB' }],
+      });
+
+      expect(snap.rayArrays?.length).toBe(1);
+      const lidar = snap.rayArrays![0]!;
+      expect(lidar.hits).toEqual(new Uint8Array([0, 1, 0]));
+      expect(lidar.endpointsMm.length).toBe(9);
+      // Forward (+Z) ray hits wall front face at z = 380 mm
+      expect(lidar.endpointsMm[5]!).toBeCloseTo(380, 1);
+
+      expect(snap.dynamicWelds?.length).toBe(1);
+      expect(snap.dynamicWelds![0]!.engaged).toBe(true);
+      expect(snap.dynamicWelds![0]!.attached).toBe(true);
+      expect(snap.dynamicWelds![0]!.targetMm).toBeDefined();
+
+      expect(snap.beaconLinks?.length).toBe(2);
+      const clearLink = snap.beaconLinks!.find((l) => l.beaconId === 'clear')!;
+      const occludedLink = snap.beaconLinks!.find((l) => l.beaconId === 'occluded')!;
+      expect(clearLink.los).toBe(true);
+      expect(occludedLink.los).toBe(false);
+
+      expect(snap.forceTorques?.length).toBe(1);
+      expect(snap.forceTorques![0]!.forceWorldN.every(Number.isFinite)).toBe(true);
+
+      // Only requested camB should be rendered
+      expect(snap.cameras?.length).toBe(1);
+      expect(snap.cameras![0]!.cameraId).toBe('camB');
+      expect(snap.cameras![0]!.format).toBe('depth');
+      expect(snap.cameras![0]!.data).toBeInstanceOf(Float32Array);
+
+      // RNG streams remain bit-identical vs world without snapshotSensorDebug calls
+      expect(wDebug.readRayArray!('bot', 'lidar')).toEqual(wClean.readRayArray!('bot', 'lidar'));
+      expect(wDebug.readForceTorque!('bot', 'wristFt')).toEqual(
+        wClean.readForceTorque!('bot', 'wristFt'),
+      );
+      expect(wDebug.readBeacon!('bot', 'rx')).toEqual(wClean.readBeacon!('bot', 'rx'));
+    } finally {
+      wDebug.dispose();
+      wClean.dispose();
     }
   });
 });

@@ -113,7 +113,7 @@ export function validateProgramProjects(
   return values;
 }
 
-function ResourcePopover(props: {
+export function ResourcePopover(props: {
   readonly id: string;
   readonly anchor: RefObject<HTMLButtonElement | null>;
   readonly open: boolean;

@@ -50,6 +50,7 @@ const PAD_PENDING_OPACITY = 1;
 const WIRE_COLOR = '#d9d9d9';
 
 const _rigidInv = new Matrix4();
+const _rigidDelta = new Matrix4();
 const _snapWorld = new Matrix4();
 const _localPos = new Vector3();
 const _localNormal = new Vector3();
@@ -127,9 +128,23 @@ export class WiringLayer {
   #selectedWire: string | undefined;
   #electricalOverlay: WiringElectricalOverlay | undefined;
   #floorY = 0;
+  #sceneStructureVersion = -1;
   #sceneSignature: number | undefined;
   #obstaclesSignature: number | undefined;
   #slots: ReadonlyMap<string, { index: number; count: number }> = new Map();
+  #obstacleByInstance = new Map<
+    string,
+    {
+      readonly sig: number;
+      readonly entry:
+        | {
+            readonly instance: string;
+            readonly box: Box3;
+            readonly partObbs: readonly RibbonObb[];
+          }
+        | undefined;
+    }
+  >();
   #obstacles: readonly {
     readonly instance: string;
     readonly box: Box3;
@@ -163,14 +178,21 @@ export class WiringLayer {
     >();
     if (scene === this.#scene) {
       for (const wire of this.#wires.values()) {
-        if (wire.ribbonInitialized && wire.attachedFrame === undefined) {
-          previousSims.set(wire.connection.id, {
-            sim: wire.ribbonSim,
-            from: wire.connection.from,
-            to: wire.connection.to,
-          });
+        if (!wire.ribbonInitialized) continue;
+        if (wire.attachedFrame !== undefined) {
+          _rigidDelta.multiplyMatrices(wire.attachedFrame.matrixWorld, wire.attachedInvMatrix);
+          wire.ribbonSim.transformBy(_rigidDelta);
         }
+        previousSims.set(wire.connection.id, {
+          sim: wire.ribbonSim,
+          from: wire.connection.from,
+          to: wire.connection.to,
+        });
       }
+    }
+    if (scene !== this.#scene || scene.structureVersion !== this.#sceneStructureVersion) {
+      this.#obstacleByInstance.clear();
+      this.#sceneStructureVersion = scene.structureVersion;
     }
     this.#scene = scene;
     this.#connections = connections;
@@ -330,8 +352,9 @@ export class WiringLayer {
   ): Curve<Vector3> {
     if (this.#scene !== undefined && this.#sceneSignature === undefined) {
       this.#scene.root.updateWorldMatrix(true, true);
-      this.#sceneSignature = sceneSignature(this.#scene);
-      this.#obstacles = obstacleBoxes(this.#scene);
+      const signature = sceneSignature(this.#scene);
+      this.#sceneSignature = signature;
+      this.#ensureObstacles(this.#scene, signature);
     }
     const { external, self } = splitObstacles(this.#obstacles, fromInstance, toInstance);
     const points = sampleRelaxedRibbon(
@@ -416,12 +439,6 @@ export class WiringLayer {
       this.#sceneSignature = signature;
       if (this.#selectedWire !== undefined) this.#syncHandles();
     }
-    const ensureObstacles = () => {
-      if (this.#obstaclesSignature !== signature) {
-        this.#obstaclesSignature = signature;
-        this.#obstacles = obstacleBoxes(scene);
-      }
-    };
 
     let cachedRigidFrame: Object3D | undefined;
     let anyAwake = false;
@@ -485,7 +502,8 @@ export class WiringLayer {
       }
 
       if (wire.attachedFrame !== undefined) {
-        this.#detachWire(wire, true);
+        // Preserve warm ribbon state when an endpoint moves continuously within the same carrier frame.
+        this.#detachWire(wire, wire.attachedFrame !== rigidFrame);
       }
 
       const key = `${round(from.position)}|${round(from.normal)}|${round(to.position)}|${round(to.normal)}|${waypoints.map(round).join(';')}`;
@@ -497,7 +515,7 @@ export class WiringLayer {
 
       const changed = key !== wire.key || !wire.ribbonInitialized;
       const needSplit = changed || wire.ribbonSim.isAwake;
-      if (needSplit) ensureObstacles();
+      if (needSplit) this.#ensureObstacles(scene, signature);
       const split = needSplit
         ? splitObstacles(
             this.#obstacles,
@@ -577,8 +595,59 @@ export class WiringLayer {
     return anyAwake;
   }
 
+  #ensureObstacles(scene: RenderScene, signature: number): void {
+    if (this.#obstaclesSignature === signature) return;
+    this.#obstaclesSignature = signature;
+    const boxes: {
+      readonly instance: string;
+      readonly box: Box3;
+      readonly partObbs: readonly RibbonObb[];
+    }[] = [];
+    const marginMm = RIBBON_HALF_THICKNESS_MM + 0.25;
+    for (const id of this.#obstacleByInstance.keys()) {
+      if (!scene.placements.has(id)) this.#obstacleByInstance.delete(id);
+    }
+    for (const [instance, placement] of scene.placements) {
+      const object = scene.instance(instance);
+      if (object === undefined) {
+        this.#obstacleByInstance.delete(instance);
+        continue;
+      }
+      const instSig = instanceSignature(scene, instance, object, placement.bodies);
+      const cached = this.#obstacleByInstance.get(instance);
+      if (cached !== undefined && cached.sig === instSig) {
+        if (cached.entry !== undefined) boxes.push(cached.entry);
+        continue;
+      }
+      const rawObbs = scene.instancePartObbs(instance, true);
+      let entry:
+        | {
+            readonly instance: string;
+            readonly box: Box3;
+            readonly partObbs: readonly RibbonObb[];
+          }
+        | undefined;
+      if (rawObbs.length > 0) {
+        const union = new Box3();
+        for (const part of rawObbs) union.union(part.worldAabb);
+        entry = {
+          instance,
+          box: union.expandByScalar(WIRE_CLEARANCE_MM),
+          partObbs: rawObbs.map((part) => expandPartObb(part, marginMm)),
+        };
+        boxes.push(entry);
+      }
+      this.#obstacleByInstance.set(instance, { sig: instSig, entry });
+    }
+    this.#obstacles = boxes;
+  }
+
   #detachWire(wire: Wire, resetRibbon: boolean): void {
     if (wire.attachedFrame === undefined) return;
+    if (!resetRibbon) {
+      _rigidDelta.multiplyMatrices(wire.attachedFrame.matrixWorld, wire.attachedInvMatrix);
+      wire.ribbonSim.transformBy(_rigidDelta);
+    }
     wire.attachedFrame = undefined;
     wire.attachedLocalKey = '';
     for (const object of [wire.mesh, wire.hit]) {
@@ -841,22 +910,34 @@ function paintWire(wire: Wire, highlight: boolean, overlay?: WiringElectricalWir
   material.emissiveIntensity = 1;
 }
 
+/** Cheap transform signature for one instance and its bodies. */
+function instanceSignature(
+  scene: RenderScene,
+  id: string,
+  object: Object3D,
+  bodies: readonly { readonly id: string }[],
+): number {
+  let result = 2166136261;
+  for (let index = 0; index < id.length; index += 1)
+    result = Math.imul(result ^ id.charCodeAt(index), 16777619);
+  for (const value of object.matrixWorld.elements)
+    result = Math.imul(result ^ Math.round(value * 10), 16777619);
+  for (const body of bodies) {
+    const frame = scene.frame(id, body.id);
+    if (frame === undefined) continue;
+    for (const value of frame.matrixWorld.elements)
+      result = Math.imul(result ^ Math.round(value * 10), 16777619);
+  }
+  return result >>> 0;
+}
+
 /** Cheap transform signature so wires re-route when any instance moves. */
 function sceneSignature(scene: RenderScene): number {
   let result = 2166136261;
   for (const [id, placement] of scene.placements) {
     const object = scene.instance(id);
     if (object === undefined) continue;
-    for (let index = 0; index < id.length; index += 1)
-      result = Math.imul(result ^ id.charCodeAt(index), 16777619);
-    for (const value of object.matrixWorld.elements)
-      result = Math.imul(result ^ Math.round(value * 10), 16777619);
-    for (const body of placement.bodies) {
-      const frame = scene.frame(id, body.id);
-      if (frame === undefined) continue;
-      for (const value of frame.matrixWorld.elements)
-        result = Math.imul(result ^ Math.round(value * 10), 16777619);
-    }
+    result = Math.imul(result ^ instanceSignature(scene, id, object, placement.bodies), 16777619);
   }
   return result >>> 0;
 }
@@ -877,30 +958,6 @@ function expandPartObb(obb: RibbonObb, marginMm: number): RibbonObb {
     axisScale: obb.axisScale,
     worldAabb,
   };
-}
-
-function obstacleBoxes(scene: RenderScene): readonly {
-  readonly instance: string;
-  readonly box: Box3;
-  readonly partObbs: readonly RibbonObb[];
-}[] {
-  const boxes: { instance: string; box: Box3; partObbs: readonly RibbonObb[] }[] = [];
-  const marginMm = RIBBON_HALF_THICKNESS_MM + 0.25;
-  for (const [instance] of scene.placements) {
-    const object = scene.instance(instance);
-    if (object === undefined) continue;
-    const rawObbs = scene.instancePartObbs(instance);
-    if (rawObbs.length > 0) {
-      const union = new Box3();
-      for (const part of rawObbs) union.union(part.worldAabb);
-      boxes.push({
-        instance,
-        box: union.expandByScalar(WIRE_CLEARANCE_MM),
-        partObbs: rawObbs.map((part) => expandPartObb(part, marginMm)),
-      });
-    }
-  }
-  return boxes;
 }
 
 /** Assigns each wire endpoint a slot so wires sharing a pad fan out instead of overlapping. */

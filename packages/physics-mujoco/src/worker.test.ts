@@ -171,7 +171,15 @@ describe('Scene3D RPC worker co-simulation', () => {
   beforeAll(async () => {
     const examplesDir = fileURLToPath(new URL('../../../docs/examples/view3d/', import.meta.url));
     tempRoot = await mkdtemp(join(tmpdir(), 'mica-balance-worker-'));
-    for (const dir of ['balance-chassis', 'lipo-3s', 'mpu6050', 'stm32f103']) {
+    for (const dir of [
+      'balance-chassis',
+      'lipo-3s',
+      'mpu6050',
+      'stm32f103',
+      'robotics-arena',
+      'control-console',
+      'sensor-rover',
+    ]) {
       const work = join(tempRoot, dir);
       const outDir = join(work, 'dist');
       await cp(join(examplesDir, dir), work, { recursive: true });
@@ -179,6 +187,13 @@ describe('Scene3D RPC worker co-simulation', () => {
       const pkg = await readDirectoryPackage(outDir);
       packages.set(pkg.lock.id, pkg);
     }
+    const arenaDeps = Object.fromEntries(
+      ['demo:robotics-arena', 'demo:control-console', 'demo:sensor-rover'].map((id) => {
+        const pkg = packages.get(id)!;
+        return [id, { version: pkg.lock.version, integrity: pkg.lock.integrity }];
+      }),
+    );
+    void arenaDeps;
     const session = await createView3DSession({
       document: makeDocument(),
       registry,
@@ -435,6 +450,13 @@ device LineTrack() {
       mounts: [],
       connections: [],
     };
+    const arenaDeps = Object.fromEntries(
+      ['demo:robotics-arena', 'demo:control-console', 'demo:sensor-rover'].map((id) => {
+        const pkg = packages.get(id)!;
+        return [id, { version: pkg.lock.version, integrity: pkg.lock.integrity }];
+      }),
+    );
+    void arenaDeps;
     const session = await createView3DSession({
       document: doc,
       registry: inlineRegistry,
@@ -632,6 +654,13 @@ device ResourceMcu(calib: bytes? default none) {
     ]);
     const writtenDisks: Array<{ path: string; bytes: number[] }> = [];
 
+    const arenaDeps = Object.fromEntries(
+      ['demo:robotics-arena', 'demo:control-console', 'demo:sensor-rover'].map((id) => {
+        const pkg = packages.get(id)!;
+        return [id, { version: pkg.lock.version, integrity: pkg.lock.integrity }];
+      }),
+    );
+    void arenaDeps;
     const session = await createView3DSession({
       document: doc,
       registry: inlineRegistry,
@@ -1038,6 +1067,7 @@ device P2Arena() {
           body: 'base',
           pose: { positionMm: [0, -15, 0], orientation: idQ },
           maxDistanceMm: 60,
+          pullForceN: 0,
         });
         ctx.addRayArray({
           id: 'lidar',
@@ -1144,9 +1174,18 @@ device P2Arena() {
       readonly pins: readonly { readonly instanceId: string; readonly pin: string }[];
       readonly faults: readonly unknown[];
     }[] = [];
+    const sensorSnaps: import('@mica-js/sdk/view3d').PhysicsSensorDebugSnapshot[] = [];
     const snapSub = client.onDidElectricalSnapshot((snap) => snapshots.push(snap));
+    const sensorSub = client.onDidSensorDebugSnapshot((snap) => sensorSnaps.push(snap));
     try {
       client.setElectricalProbe(true);
+      client.setSensorDebug({
+        rayArrays: true,
+        dynamicWelds: true,
+        beacons: true,
+        forceTorque: true,
+        cameras: [{ instanceId: botId, cameraId: 'cam' }],
+      });
       await client.step();
       const res = (await client.getModel(botId)!.methods['inspectP2']!(null)) as {
         lidarHit: number;
@@ -1168,8 +1207,95 @@ device P2Arena() {
       const lastSnap = snapshots[snapshots.length - 1]!;
       expect(lastSnap.faults).toEqual([]);
       expect(lastSnap.pins.some((p) => p.instanceId === botId && p.pin === 'out')).toBe(true);
+      expect(sensorSnaps.length).toBeGreaterThan(0);
+      const lastSensor = sensorSnaps[sensorSnaps.length - 1]!;
+      expect(lastSensor.rayArrays?.length).toBe(1);
+      expect(lastSensor.dynamicWelds?.length).toBe(1);
+      expect(lastSensor.beaconLinks?.length).toBe(1);
+      expect(lastSensor.forceTorques?.length).toBe(1);
     } finally {
+      sensorSub.dispose();
       snapSub.dispose();
+      await client.dispose();
+      detach();
+      channel.port1.close();
+      channel.port2.close();
+    }
+  });
+
+  it('streams robotics-arena sensor debug telemetry (lidar, beacons, weld, ft, camera)', async () => {
+    const arenaPkg = packages.get('demo:robotics-arena')!;
+    const consolePkg = packages.get('demo:control-console')!;
+    const roverPkg = packages.get('demo:sensor-rover')!;
+    const arenaId = 'e1111111-1111-4111-8111-111111111111';
+    const consoleId = 'e2222222-2222-4222-8222-222222222222';
+    const roverId = 'e3333333-3333-4333-8333-333333333333';
+    const arenaDoc: Scene3DDocument = {
+      version: 2,
+      physics: {
+        gravityMmS2: [0, -9806.65, 0],
+        stepMs: 1,
+        substeps: 2,
+        ground: { enabled: true, yMm: 0, friction: [0.9, 0.005, 0.0002], restitution: 0 },
+        geoOrigin: { latDeg: 31.2304, lonDeg: 121.4737, altM: 12, headingDeg: 0 },
+        earthMagneticFieldUt: [0, 42, 24],
+      },
+      dependencies: {
+        [arenaPkg.lock.id]: { version: arenaPkg.lock.version, integrity: arenaPkg.lock.integrity },
+        [consolePkg.lock.id]: {
+          version: consolePkg.lock.version,
+          integrity: consolePkg.lock.integrity,
+        },
+        [roverPkg.lock.id]: { version: roverPkg.lock.version, integrity: roverPkg.lock.integrity },
+      },
+      instances: [
+        {
+          id: arenaId,
+          device: arenaPkg.lock.id,
+          pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+        },
+        {
+          id: consoleId,
+          device: consolePkg.lock.id,
+          pose: { positionMm: [-260, 8, -160], orientation: IDENTITY },
+        },
+        {
+          id: roverId,
+          device: roverPkg.lock.id,
+          pose: { positionMm: [0, 34, 20], orientation: IDENTITY },
+        },
+      ],
+      mounts: [],
+      connections: [],
+    };
+    const channel = new MessageChannel();
+    const detach = attachScene3DCosimWorker(channel.port2, { loadModule });
+    const client = await createScene3DCosimWorkerClient(channel.port1, {
+      document: arenaDoc,
+      registry,
+    });
+    const snaps: import('@mica-js/sdk/view3d').PhysicsSensorDebugSnapshot[] = [];
+    const sub = client.onDidSensorDebugSnapshot((s) => snaps.push(s));
+    try {
+      client.setSensorDebug({
+        rayArrays: true,
+        dynamicWelds: true,
+        beacons: true,
+        forceTorque: true,
+        cameras: [{ instanceId: roverId, cameraId: 'frontCam' }],
+      });
+      await client.step();
+      const snap = snaps.at(-1)!;
+      expect(snap).toBeDefined();
+      expect(snap.rayArrays?.length).toBe(1);
+      expect(snap.dynamicWelds?.length).toBe(1);
+      expect(snap.beaconLinks?.length).toBe(2);
+      expect(snap.beaconLinks!.some((b) => b.los)).toBe(true);
+      expect(snap.beaconLinks!.some((b) => !b.los)).toBe(true);
+      expect(snap.forceTorques?.length).toBe(1);
+      expect(snap.cameras?.length).toBe(1);
+    } finally {
+      sub.dispose();
       await client.dispose();
       detach();
       channel.port1.close();

@@ -65,6 +65,10 @@ const _ledBox = new Box3();
 const _ledCenter = new Vector3();
 const _ledColor = new Color();
 const _white = new Color(0xffffff);
+const GLB_TEMPLATE_CACHE_LIMIT = 64;
+const glbTemplateCache = new Map<string, Promise<Group>>();
+const sharedGlbAssets = new WeakSet<BufferGeometry | Texture>();
+
 let sharedLedHaloTexture: DataTexture | undefined;
 
 export interface PartObb {
@@ -120,6 +124,7 @@ interface InstanceFrame {
   readonly nodes: { readonly body: string | undefined; readonly node: Group }[];
   readonly contacts: Map<string, Group>;
   readonly controls: PendingControlEntry[];
+  readonly controlEmitters: Emitter<View3DControlChangeEvent>[];
   readonly leds: PendingLedEntry[];
 }
 
@@ -132,9 +137,13 @@ export class RenderScene implements View3DRenderScene {
     { readonly instanceId: string; readonly bodyId: string; readonly dynamic: boolean }
   >();
   readonly #controlLookup = new WeakMap<Object3D, Scene3DLiveControl>();
-  readonly #controlEmitters: Emitter<View3DControlChangeEvent>[] = [];
+  #structureVersion = 0;
 
   constructor(private readonly invalidate: () => void) {}
+
+  get structureVersion(): number {
+    return this.#structureVersion;
+  }
 
   instance(id: string): Group | undefined {
     return this.#frames.get(id)?.root;
@@ -165,11 +174,11 @@ export class RenderScene implements View3DRenderScene {
   }
 
   /** World-space bounding box of an instance's own meshes, excluding any mounted child instances. */
-  instanceBoundingBox(id: string, target = new Box3()): Box3 {
+  instanceBoundingBox(id: string, target = new Box3(), skipMatrixUpdate = false): Box3 {
     target.makeEmpty();
     const frame = this.#frames.get(id);
     if (frame === undefined) return target;
-    frame.root.updateWorldMatrix(true, true);
+    if (!skipMatrixUpdate) frame.root.updateWorldMatrix(true, true);
     const otherRoots = new Set<Object3D>();
     for (const [otherId, other] of this.#frames) {
       if (otherId !== id) otherRoots.add(other.root);
@@ -199,11 +208,11 @@ export class RenderScene implements View3DRenderScene {
   }
 
   /** Per-mesh oriented bounding boxes for an instance, excluding mounted child instances. */
-  instancePartObbs(id: string): PartObb[] {
+  instancePartObbs(id: string, skipMatrixUpdate = false): PartObb[] {
     const obbs: PartObb[] = [];
     const frame = this.#frames.get(id);
     if (frame === undefined) return obbs;
-    frame.root.updateWorldMatrix(true, true);
+    if (!skipMatrixUpdate) frame.root.updateWorldMatrix(true, true);
     const otherRoots = new Set<Object3D>();
     for (const [otherId, other] of this.#frames) {
       if (otherId !== id) otherRoots.add(other.root);
@@ -349,6 +358,7 @@ export class RenderScene implements View3DRenderScene {
         nodes: [],
         contacts: new Map(),
         controls: [],
+        controlEmitters: [],
         leds: [],
       };
       this.#frames.set(id, frame);
@@ -523,7 +533,7 @@ export class RenderScene implements View3DRenderScene {
   addControl(id: string, control: View3DControl): View3DControlHandle {
     const frame = this.#ensure(id);
     const emitter = new Emitter<View3DControlChangeEvent>();
-    this.#controlEmitters.push(emitter);
+    frame.controlEmitters.push(emitter);
     const initial = defaultControlValue(control);
     let currentValue = initial;
     let visualTarget: Object3D | undefined;
@@ -634,30 +644,63 @@ export class RenderScene implements View3DRenderScene {
   }
 
   async loadGlb(id: string, glb: View3DGlb, bytes: Uint8Array): Promise<View3DNodeHandle> {
-    const manager = new LoadingManager();
-    manager.setURLModifier((url) => {
-      if (!url.startsWith('blob:') && !url.startsWith('data:')) {
-        throw new Error(`GLB 必须内嵌资源：${url}`);
-      }
-      return url;
-    });
-    const result = await new GLTFLoader(manager).parseAsync(Uint8Array.from(bytes).buffer, '');
-    const model = result.scene;
-    model.scale.setScalar(1000);
-    // A GLB may share materials between nodes. Keep emissive updates local to each mesh.
-    const originals = new Set<Material>();
+    const template = await loadGlbTemplate(bytes);
+    const model = template.clone(true);
+    // A GLB may share materials between nodes; clone materials per instance while sharing immutable buffers/textures.
     model.traverse((object) => {
       if (!(object instanceof Mesh)) return;
-      const clone = (material: Material) => {
-        originals.add(material);
-        return material.clone();
-      };
       object.material = Array.isArray(object.material)
-        ? meshMaterials(object).map(clone)
-        : clone(object.material);
+        ? meshMaterials(object).map((material) => material.clone())
+        : object.material.clone();
     });
-    for (const material of originals) material.dispose();
     return this.#node(id, glb, model);
+  }
+
+  #attachPlacementFrame(frame: InstanceFrame, placement: View3DPlacement): void {
+    const mount = placement.mount;
+    if (mount === undefined) {
+      if (frame.root.parent !== this.root) this.root.add(frame.root);
+      applyPose(frame.root, placement.pose);
+      return;
+    }
+    const parent = this.frame(mount.parent.instance, mount.parent.body);
+    if (parent === undefined) throw new Error(`找不到挂载坐标系 ${mount.parent.instance}`);
+    if (frame.root.parent !== parent) parent.add(frame.root);
+    applyPose(frame.root, mount.localPose);
+  }
+
+  updatePlacement(placement: View3DPlacement): void {
+    const frame = this.#frames.get(placement.instanceId);
+    if (frame === undefined) {
+      throw new Error(`找不到实例 ${placement.instanceId} 的场景帧`);
+    }
+    this.placements.set(placement.instanceId, placement);
+    this.#attachPlacementFrame(frame, placement);
+    this.invalidate();
+  }
+
+  removeInstance(instanceId: string): void {
+    const frame = this.#frames.get(instanceId);
+    if (frame === undefined) return;
+    for (const emitter of frame.controlEmitters) emitter.dispose();
+    frame.controlEmitters.length = 0;
+    // Detach surviving mounted children first so disposing parent meshes keeps child GPU assets intact.
+    for (const [otherId, otherFrame] of this.#frames) {
+      if (otherId === instanceId) continue;
+      for (let cursor = otherFrame.root.parent; cursor !== null; cursor = cursor.parent) {
+        if (cursor === frame.root) {
+          this.root.add(otherFrame.root);
+          break;
+        }
+      }
+    }
+    frame.root.removeFromParent();
+    disposeMeshes(frame.root);
+    frame.root.clear();
+    this.#frames.delete(instanceId);
+    this.placements.delete(instanceId);
+    this.#structureVersion += 1;
+    this.invalidate();
   }
 
   place(placement: View3DPlacement): void {
@@ -729,14 +772,8 @@ export class RenderScene implements View3DRenderScene {
         this.#controlLookup.set(entry.hitArea, entry.live);
       }
     }
-    const mount = placement.mount;
-    if (mount === undefined) applyPose(frame.root, placement.pose);
-    else {
-      const parent = this.frame(mount.parent.instance, mount.parent.body);
-      if (parent === undefined) throw new Error(`找不到挂载坐标系 ${mount.parent.instance}`);
-      parent.add(frame.root);
-      applyPose(frame.root, mount.localPose);
-    }
+    this.#attachPlacementFrame(frame, placement);
+    this.#structureVersion += 1;
     if (frame.leds.length > 0) {
       this.root.updateMatrixWorld(true);
     }
@@ -769,8 +806,10 @@ export class RenderScene implements View3DRenderScene {
   }
 
   dispose(): void {
-    for (const emitter of this.#controlEmitters) emitter.dispose();
-    this.#controlEmitters.length = 0;
+    for (const frame of this.#frames.values()) {
+      for (const emitter of frame.controlEmitters) emitter.dispose();
+      frame.controlEmitters.length = 0;
+    }
     this.root.removeFromParent();
     disposeMeshes(this.root);
     this.root.clear();
@@ -857,6 +896,60 @@ function createRasterTexture(source: View3DRasterTexture): DataTexture {
   return texture;
 }
 
+function hashGlbBytes(bytes: Uint8Array): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i]!;
+    h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((b + i) & 0xff), 0x85ebca6b) >>> 0;
+  }
+  return `${bytes.length}:${h1.toString(16)}:${h2.toString(16)}`;
+}
+
+async function parseGlbTemplate(bytes: Uint8Array): Promise<Group> {
+  const manager = new LoadingManager();
+  manager.setURLModifier((url) => {
+    if (!url.startsWith('blob:') && !url.startsWith('data:')) {
+      throw new Error(`GLB 必须内嵌资源：${url}`);
+    }
+    return url;
+  });
+  const result = await new GLTFLoader(manager).parseAsync(Uint8Array.from(bytes).buffer, '');
+  const template = result.scene;
+  template.scale.setScalar(1000);
+  template.traverse((object) => {
+    if (!(object instanceof Mesh)) return;
+    sharedGlbAssets.add(object.geometry);
+    for (const material of meshMaterials(object)) {
+      for (const value of Object.values(material)) {
+        if (value instanceof Texture) sharedGlbAssets.add(value);
+      }
+    }
+  });
+  return template;
+}
+
+function loadGlbTemplate(bytes: Uint8Array): Promise<Group> {
+  const key = hashGlbBytes(bytes);
+  let pending = glbTemplateCache.get(key);
+  if (pending === undefined) {
+    if (glbTemplateCache.size >= GLB_TEMPLATE_CACHE_LIMIT) {
+      const oldest = glbTemplateCache.keys().next().value;
+      if (oldest !== undefined) glbTemplateCache.delete(oldest);
+    }
+    pending = parseGlbTemplate(bytes);
+    glbTemplateCache.set(key, pending);
+    void pending.catch(() => {
+      if (glbTemplateCache.get(key) === pending) glbTemplateCache.delete(key);
+    });
+  } else {
+    glbTemplateCache.delete(key);
+    glbTemplateCache.set(key, pending);
+  }
+  return pending;
+}
+
 function disposeMeshes(root: Object3D): void {
   const geometries = new Set<BufferGeometry>();
   const materials = new Set<Material>();
@@ -876,11 +969,13 @@ function disposeMeshes(root: Object3D): void {
     material.dispose();
   }
   for (const texture of textures) {
-    if (texture === sharedLedHaloTexture) continue;
+    if (texture === sharedLedHaloTexture || sharedGlbAssets.has(texture)) continue;
     if (typeof ImageBitmap !== 'undefined' && texture.image instanceof ImageBitmap)
       bitmaps.add(texture.image);
     texture.dispose();
   }
   for (const bitmap of bitmaps) bitmap.close();
-  for (const geometry of geometries) geometry.dispose();
+  for (const geometry of geometries) {
+    if (!sharedGlbAssets.has(geometry)) geometry.dispose();
+  }
 }

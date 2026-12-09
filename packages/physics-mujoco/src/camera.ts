@@ -1,7 +1,18 @@
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import type { ModelCameraFormat, ModelCameraFrame, ModelRayArraySample } from '@mica-js/sdk/fused';
 import { mujocoPointToMica } from '@mica-js/sdk/view3d';
-import { sampleRasterTexture, type CompiledOpticalSampler } from './optical.js';
+import {
+  sampleGroundSurface,
+  sampleRasterTexture,
+  type CompiledGroundOpticalTexture,
+  type CompiledOpticalSampler,
+} from './optical.js';
+
+export interface GroundCameraConfig {
+  readonly enabled: boolean;
+  readonly yM: number;
+  readonly texture?: CompiledGroundOpticalTexture;
+}
 import { readAttachmentWorldMicaM, rotateVecByXyzw } from './sensors.js';
 
 export interface LiveRayArrayEntry {
@@ -312,7 +323,7 @@ function castSingleRayWorldJ(
   tMin: number,
   maxT: number,
   activeGeoms: readonly GeomWorldSnapshot[],
-  ground: { readonly enabled: boolean; readonly yM: number },
+  ground: GroundCameraConfig,
 ): {
   readonly bestT: number;
   readonly hitGround: boolean;
@@ -418,16 +429,29 @@ function castSingleRayWorldJ(
   return { bestT, hitGround, hitGeom, hitLocalNormal, hitLocalX, hitLocalY, hitLocalZ };
 }
 
-export function scanRayArray(
+function castRayArrayRays(
   array: LiveRayArrayEntry,
   geoms: readonly CompiledCameraGeom[],
-  ground: { readonly enabled: boolean; readonly yM: number },
+  ground: GroundCameraConfig,
   bodyXpos: Float64Array,
   bodyXquat: Float64Array,
   geomXpos: Float64Array,
   geomXmat: Float64Array,
-): ModelRayArraySample {
+  applyNoise: boolean,
+  endpointsOut?: Float32Array,
+): {
+  readonly originMm: readonly [number, number, number];
+  readonly distancesMm: Float32Array;
+  readonly hits: Uint8Array;
+  readonly azimuthCount: number;
+  readonly elevationCount: number;
+} {
   const sensorWorld = readAttachmentWorldMicaM(bodyXpos, bodyXquat, array.mjBodyId, array.pose);
+  const originMm: readonly [number, number, number] = [
+    sensorWorld.posM[0] * 1000,
+    sensorWorld.posM[1] * 1000,
+    sensorWorld.posM[2] * 1000,
+  ];
   const oxJ = sensorWorld.posM[0];
   const oyJ = -sensorWorld.posM[2];
   const ozJ = sensorWorld.posM[1];
@@ -470,26 +494,87 @@ export function scanRayArray(
         activeGeoms,
         ground,
       );
+      let distMm: number;
       if (res.hitGround || res.hitGeom !== undefined) {
-        const noisyMm =
-          res.bestT * 1000 + (array.noiseStdMm > 0 ? array.sampleNoise() * array.noiseStdMm : 0);
-        distancesMm[outIdx] = Math.max(0, Math.min(array.maxRangeMm, noisyMm));
+        const rawMm =
+          res.bestT * 1000 +
+          (applyNoise && array.noiseStdMm > 0 ? array.sampleNoise() * array.noiseStdMm : 0);
+        distMm = Math.max(0, Math.min(array.maxRangeMm, rawMm));
         hits[outIdx] = 1;
       } else {
-        distancesMm[outIdx] = array.maxRangeMm;
+        distMm = array.maxRangeMm;
         hits[outIdx] = 0;
+      }
+      distancesMm[outIdx] = distMm;
+      if (endpointsOut !== undefined) {
+        const base = outIdx * 3;
+        endpointsOut[base] = originMm[0] + worldDirMica[0] * distMm;
+        endpointsOut[base + 1] = originMm[1] + worldDirMica[1] * distMm;
+        endpointsOut[base + 2] = originMm[2] + worldDirMica[2] * distMm;
       }
       outIdx += 1;
     }
   }
 
+  return { originMm, distancesMm, hits, azimuthCount, elevationCount };
+}
+
+export function scanRayArray(
+  array: LiveRayArrayEntry,
+  geoms: readonly CompiledCameraGeom[],
+  ground: GroundCameraConfig,
+  bodyXpos: Float64Array,
+  bodyXquat: Float64Array,
+  geomXpos: Float64Array,
+  geomXmat: Float64Array,
+): ModelRayArraySample {
+  const { distancesMm, hits, azimuthCount, elevationCount } = castRayArrayRays(
+    array,
+    geoms,
+    ground,
+    bodyXpos,
+    bodyXquat,
+    geomXpos,
+    geomXmat,
+    true,
+  );
   return { distancesMm, hits, azimuthCount, elevationCount };
+}
+
+/** Noiseless ray-array scan returning world endpoints in mm for 3D debug visualization. */
+export function scanRayArrayDebug(
+  array: LiveRayArrayEntry,
+  geoms: readonly CompiledCameraGeom[],
+  ground: GroundCameraConfig,
+  bodyXpos: Float64Array,
+  bodyXquat: Float64Array,
+  geomXpos: Float64Array,
+  geomXmat: Float64Array,
+): {
+  readonly originMm: readonly [number, number, number];
+  readonly endpointsMm: Float32Array;
+  readonly hits: Uint8Array;
+} {
+  const total = array.azimuthDeg.length * array.elevationDeg.length;
+  const endpointsMm = new Float32Array(total * 3);
+  const { originMm, hits } = castRayArrayRays(
+    array,
+    geoms,
+    ground,
+    bodyXpos,
+    bodyXquat,
+    geomXpos,
+    geomXmat,
+    false,
+    endpointsMm,
+  );
+  return { originMm, endpointsMm, hits };
 }
 
 export function renderCameraFrame(
   camera: LiveCameraEntry,
   geoms: readonly CompiledCameraGeom[],
-  ground: { readonly enabled: boolean; readonly yM: number },
+  ground: GroundCameraConfig,
   bodyXpos: Float64Array,
   bodyXquat: Float64Array,
   geomXpos: Float64Array,
@@ -570,14 +655,30 @@ export function renderCameraFrame(
       if (hitGround) {
         const hitXM = camOxJ + bestT * dxJ;
         const hitZMica = -(camOyJ + bestT * dyJ);
-        const cx = Math.floor(hitXM * 5); // 200 mm tiles
-        const cz = Math.floor(hitZMica * 5);
-        const checker = ((cx + cz) & 1) === 0 ? 0.28 : 0.2;
         const shade = 0.35 + 0.65 * Math.max(0, SUN_MICA[1]);
-        const v = Math.round(Math.min(255, checker * shade * 255));
-        outR = v;
-        outG = v;
-        outB = v;
+        const sampled =
+          ground.texture === undefined
+            ? undefined
+            : sampleGroundSurface(
+                ground.texture,
+                hitXM * 1000,
+                hitZMica * 1000,
+                [0.24, 0.24, 0.24],
+                0.24,
+              );
+        if (sampled !== undefined) {
+          outR = Math.round(Math.min(255, Math.max(0, sampled.color[0] * shade * 255)));
+          outG = Math.round(Math.min(255, Math.max(0, sampled.color[1] * shade * 255)));
+          outB = Math.round(Math.min(255, Math.max(0, sampled.color[2] * shade * 255)));
+        } else {
+          const cx = Math.floor(hitXM * 5); // 200 mm tiles
+          const cz = Math.floor(hitZMica * 5);
+          const checker = ((cx + cz) & 1) === 0 ? 0.28 : 0.2;
+          const v = Math.round(Math.min(255, checker * shade * 255));
+          outR = v;
+          outG = v;
+          outB = v;
+        }
       } else if (hitGeom !== undefined && hitLocalNormal !== undefined) {
         const nJx =
           hitGeom.r00 * hitLocalNormal[0] +

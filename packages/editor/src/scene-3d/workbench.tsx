@@ -26,6 +26,10 @@ import { openDevicePackage, resolveInstanceProperties } from '@mica-js/sdk/fused
 import {
   createView3DSession,
   type PhysicsExternalWrench,
+  type PhysicsSensorDebugCameraFrame,
+  type PhysicsSensorDebugCameraRef,
+  type PhysicsSensorDebugRequest,
+  type PhysicsSensorDebugSnapshot,
   type PhysicsWorldPoseFrame,
   type View3DPlacement,
   type View3DSession,
@@ -90,10 +94,13 @@ import {
   createViewport,
   type Scene3DCamera,
   type Scene3DControlHover,
+  type Scene3DMountCommit,
+  type Scene3DSnapStatus,
   type Scene3DTool,
   type Scene3DWaypointPoint,
 } from './viewport';
-import type { DebugOverlayLayers } from './debug-overlay';
+import { DEBUG_CAMERA_COLORS, type DebugOverlayLayers } from './debug-overlay';
+import { Scene3DCameraPreview, type Scene3DCameraDescriptor } from './camera-preview';
 import { contactKey, type WiringElectricalOverlay, type WiringElectricalWireStyle } from './wiring';
 
 export interface Scene3DElectricalPinState {
@@ -121,9 +128,11 @@ export interface Scene3DRun {
   readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
   readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
   readonly onDidElectricalSnapshot?: Event<Scene3DElectricalSnapshot>;
+  readonly onDidSensorDebugSnapshot?: Event<PhysicsSensorDebugSnapshot>;
   applyExternalWrench?(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry?(enabled: boolean): void;
   setElectricalProbe?(enabled: boolean): void;
+  setSensorDebug?(request: PhysicsSensorDebugRequest | undefined): void;
   pause?(): void | Promise<void>;
   resume?(): void | Promise<void>;
   step?(steps?: number): void | Promise<void>;
@@ -322,8 +331,10 @@ export async function createScene3DWorkbench(
   let activeRun: Scene3DRun | undefined;
   let activePoseSub: Disposable | undefined;
   let activeElectricalSub: Disposable | undefined;
+  let activeSensorDebugSub: Disposable | undefined;
   let debugTelemetryWanted = false;
   let electricalProbeWanted = false;
+  let sensorDebugWanted: PhysicsSensorDebugRequest | undefined;
   let paused = false;
   let timeScale = 1;
   let physicsSink:
@@ -333,6 +344,7 @@ export async function createScene3DWorkbench(
       ) => void)
     | undefined;
   let electricalSink: ((snapshot: Scene3DElectricalSnapshot | undefined) => void) | undefined;
+  let sensorDebugSink: ((snapshot: PhysicsSensorDebugSnapshot | undefined) => void) | undefined;
   let previewSession: View3DSession<RenderScene> | undefined;
   let disposed = false;
   let busy = false;
@@ -435,8 +447,11 @@ export async function createScene3DWorkbench(
       activePoseSub = undefined;
       activeElectricalSub?.dispose();
       activeElectricalSub = undefined;
+      activeSensorDebugSub?.dispose();
+      activeSensorDebugSub = undefined;
       physicsSink?.(undefined);
       electricalSink?.(undefined);
+      sensorDebugSink?.(undefined);
       const previous = activeRun;
       activeRun = undefined;
       await previous?.dispose();
@@ -467,11 +482,14 @@ export async function createScene3DWorkbench(
     activePoseSub = undefined;
     activeElectricalSub?.dispose();
     activeElectricalSub = undefined;
+    activeSensorDebugSub?.dispose();
+    activeSensorDebugSub = undefined;
     activeRun = next;
     paused = false;
     next.setTimeScale?.(timeScale);
     next.setDebugTelemetry?.(debugTelemetryWanted);
     next.setElectricalProbe?.(electricalProbeWanted);
+    next.setSensorDebug?.(sensorDebugWanted);
     if (next.onDidPoseFrame !== undefined && next.bodyOrder !== undefined) {
       const order = next.bodyOrder;
       activePoseSub = next.onDidPoseFrame((frame) => {
@@ -484,6 +502,11 @@ export async function createScene3DWorkbench(
         electricalSink?.(snapshot);
       });
     }
+    if (next.onDidSensorDebugSnapshot !== undefined) {
+      activeSensorDebugSub = next.onDidSensorDebugSnapshot((snapshot) => {
+        sensorDebugSink?.(snapshot);
+      });
+    }
     publishState();
     await old?.dispose();
   }
@@ -494,8 +517,11 @@ export async function createScene3DWorkbench(
     activePoseSub = undefined;
     activeElectricalSub?.dispose();
     activeElectricalSub = undefined;
+    activeSensorDebugSub?.dispose();
+    activeSensorDebugSub = undefined;
     physicsSink?.(undefined);
     electricalSink?.(undefined);
+    sensorDebugSink?.(undefined);
     const old = activeRun;
     activeRun = undefined;
     htmlViews?.closeAll();
@@ -849,6 +875,8 @@ export async function createScene3DWorkbench(
       activePoseSub = undefined;
       activeElectricalSub?.dispose();
       activeElectricalSub = undefined;
+      activeSensorDebugSub?.dispose();
+      activeSensorDebugSub = undefined;
       contentChanged.dispose();
       stateChanged.dispose();
       reported.dispose();
@@ -993,6 +1021,13 @@ export async function createScene3DWorkbench(
         registerElectricalSink: (sink) => {
           electricalSink = sink;
         },
+        setSensorDebug: (request) => {
+          sensorDebugWanted = request;
+          activeRun?.setSensorDebug?.(request);
+        },
+        registerSensorDebugSink: (sink) => {
+          sensorDebugSink = sink;
+        },
       }}
       setInvalidation={(callback) => {
         invalidate = callback;
@@ -1065,6 +1100,10 @@ function Workbench({
     registerElectricalSink(
       sink: ((snapshot: Scene3DElectricalSnapshot | undefined) => void) | undefined,
     ): void;
+    setSensorDebug(request: PhysicsSensorDebugRequest | undefined): void;
+    registerSensorDebugSink(
+      sink: ((snapshot: PhysicsSensorDebugSnapshot | undefined) => void) | undefined,
+    ): void;
   };
   readonly setInvalidation: (callback: (() => void) | undefined) => void;
 }) {
@@ -1080,7 +1119,19 @@ function Workbench({
     joints: true,
     com: true,
     contactForces: true,
+    rayArrays: true,
+    cameras: true,
+    magnetic: true,
+    fieldsAndWelds: true,
+    beaconsAndFt: true,
   });
+  const [cameraPreviewEnabled, setCameraPreviewEnabled] = useState(false);
+  const [cameraPreviewMode, setCameraPreviewMode] = useState<'single' | 'grid'>('single');
+  const [selectedCameraKey, setSelectedCameraKey] = useState<string>();
+  const [cameraUserLocked, setCameraUserLocked] = useState(false);
+  const [cameraFrames, setCameraFrames] = useState<
+    ReadonlyMap<string, PhysicsSensorDebugCameraFrame>
+  >(() => new Map());
   const [camera, setCamera] = useState<Scene3DCamera>('perspective');
   const [followCamera, setFollowCamera] = useState(false);
   const [draftPose, setDraftPose] = useState<Scene3DPose>();
@@ -1104,6 +1155,8 @@ function Workbench({
   >();
   const [placementTarget, setPlacementTarget] = useState<Scene3DMount['parent']>();
   const [placementKind, setPlacementKind] = useState<PlacementKind>();
+  const [moveSnap, setMoveSnap] = useState(false);
+  const [snapStatus, setSnapStatus] = useState<Scene3DSnapStatus>();
   const [pendingWire, setPendingWire] = useState<Scene3DContactEndpoint>();
   const [selectedWire, setSelectedWire] = useState<string>();
   const [hoverContact, setHoverContact] = useState<{
@@ -1153,6 +1206,13 @@ function Workbench({
     },
     () => session.renderScene,
   );
+  const sceneStructure = useSyncExternalStore(
+    (notify) => {
+      const sub = session.onDidChange(notify);
+      return () => sub.dispose();
+    },
+    () => session.renderScene.structureVersion,
+  );
   const viewportHost = useRef<HTMLDivElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const viewport = useRef<ReturnType<typeof createViewport>>(undefined);
@@ -1178,10 +1238,32 @@ function Workbench({
   }, [controls]);
 
   useEffect(() => {
+    controls.registerSensorDebugSink((snapshot) => {
+      viewport.current?.setSensorDebug(snapshot);
+      if (snapshot === undefined) {
+        setCameraFrames((prev) => (prev.size === 0 ? prev : new Map()));
+        return;
+      }
+      if (snapshot.cameras !== undefined) {
+        setCameraFrames((prev) => {
+          const next = new Map(prev);
+          for (const frame of snapshot.cameras!) {
+            next.set(`${frame.instanceId}\u0000${frame.cameraId}`, frame);
+          }
+          return next;
+        });
+      }
+    });
+    return () => controls.registerSensorDebugSink(undefined);
+  }, [controls]);
+
+  useEffect(() => {
     if (!running) {
       simSamplesRef.current.length = 0;
       latestSimTimeMsRef.current = 0;
       setElectricalSnapshot(undefined);
+      setCameraFrames((prev) => (prev.size === 0 ? prev : new Map()));
+      viewport.current?.setSensorDebug(undefined);
       setRunTool('select');
     }
   }, [running]);
@@ -1319,7 +1401,12 @@ function Workbench({
     moveWaypoint,
     removeWaypoint,
   };
-  function transform(id: string, pose: Scene3DPose, commit: boolean) {
+  function transform(
+    id: string,
+    pose: Scene3DPose,
+    commit: boolean,
+    mountCommit?: Scene3DMountCommit,
+  ) {
     if (!commit) {
       setDraftPose(pose);
       return;
@@ -1327,7 +1414,11 @@ function Workbench({
     const previous = getPose(session.document, id);
     action(async () => {
       try {
-        await session.replaceDocument(withPose(session.document, id, pose));
+        const nextDoc =
+          mountCommit !== undefined
+            ? changeMount(session.document, id, pose, mountCommit.parent)
+            : withPose(session.document, id, pose);
+        await session.replaceDocument(nextDoc);
       } catch (cause) {
         const object = session.renderScene.instance(id);
         if (object !== undefined) applyPose(object, previous);
@@ -1339,13 +1430,21 @@ function Workbench({
     });
   }
 
+  useEffect(() => {
+    const clearModifier = () => viewport.current?.setSnapModifier(false);
+    window.addEventListener('blur', clearModifier);
+    return () => window.removeEventListener('blur', clearModifier);
+  }, []);
+
   useLayoutEffect(() => {
     if (viewportHost.current === null) return;
     try {
       const value = createViewport(viewportHost.current, {
         select: (id) => handlers.current.select(id),
-        transform: (id, pose, commit) => handlers.current.transform(id, pose, commit),
+        transform: (id, pose, commit, mountCommit) =>
+          handlers.current.transform(id, pose, commit, mountCommit),
         endTransform: () => setDraftPose(undefined),
+        snapStatus: setSnapStatus,
         preview: setPlacementKind,
         place: (pose) => handlers.current.place(pose),
         wire: (endpoint, waypoints) => handlers.current.wire(endpoint, waypoints),
@@ -1389,7 +1488,11 @@ function Workbench({
         }
       });
       setInvalidation(value.invalidate);
-      value.setScene(session.renderScene, session.document.connections);
+      value.setScene(
+        session.renderScene,
+        session.document.connections,
+        session.renderScene.structureVersion,
+      );
       value.fit();
       return () => {
         controls.registerPhysicsSink(undefined);
@@ -1421,29 +1524,94 @@ function Workbench({
       }
     }
   }, [htmlViews, activeId]);
+  const [groundTextureUrl, setGroundTextureUrl] = useState<string | undefined>(undefined);
+  const [groundAssetRevision, setGroundAssetRevision] = useState(0);
+  const groundTexture = resolveScene3DPhysics(document.physics).ground.texture;
+  useEffect(() => {
+    if (groundTexture === undefined) {
+      setGroundTextureUrl(undefined);
+      return;
+    }
+    if (groundTexture.src !== undefined) {
+      setGroundTextureUrl(groundTexture.src);
+      return;
+    }
+    const assetId = groundTexture.assetId;
+    if (assetId === undefined || options.assets === undefined) {
+      setGroundTextureUrl(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    void options.assets
+      .read(assetId, controller.signal)
+      .then((bytes) => {
+        if (controller.signal.aborted) return;
+        const lower = groundTexture.name?.toLowerCase();
+        const type = lower?.endsWith('.svg')
+          ? 'image/svg+xml'
+          : lower?.endsWith('.jpg') || lower?.endsWith('.jpeg')
+            ? 'image/jpeg'
+            : lower?.endsWith('.webp')
+              ? 'image/webp'
+              : lower?.endsWith('.gif')
+                ? 'image/gif'
+                : 'image/png';
+        objectUrl = URL.createObjectURL(new Blob([bytes.slice().buffer], { type }));
+        setGroundTextureUrl(objectUrl);
+      })
+      .catch((cause: unknown) => {
+        if (controller.signal.aborted) return;
+        reportRef.current(cause);
+        setGroundTextureUrl(undefined);
+      });
+    return () => {
+      controller.abort();
+      if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl);
+    };
+  }, [
+    groundTexture?.assetId,
+    groundTexture?.name,
+    groundTexture?.src,
+    options.assets,
+    groundAssetRevision,
+  ]);
   const placing = placement?.base === document ? placement : undefined;
   useLayoutEffect(() => {
-    viewport.current?.setScene(scene, document.connections);
-    viewport.current?.setSelection(activeId, disabled ? 'select' : tool);
-  }, [scene, activeId, disabled, tool, document.connections]);
+    viewport.current?.setScene(scene, document.connections, sceneStructure);
+    viewport.current?.setSelection(activeId, running ? 'select' : tool);
+  }, [scene, sceneStructure, activeId, running, tool, document.connections]);
   useLayoutEffect(() => {
     viewport.current?.setWiring(pendingWire, selectedWire);
-  }, [pendingWire, selectedWire, scene]);
+  }, [pendingWire, selectedWire, scene, sceneStructure]);
   useLayoutEffect(() => {
-    viewport.current?.setFloorY(resolveScene3DPhysics(document.physics).ground.yMm);
-  }, [document.physics, scene]);
+    viewport.current?.setGround(resolveScene3DPhysics(document.physics).ground, groundTextureUrl);
+  }, [document.physics, groundTextureUrl, scene]);
   useLayoutEffect(() => {
     viewport.current?.setDebug(activeContainer === 'mica.debug' ? document.connections : undefined);
     viewport.current?.setDebugLayers(debugLayers);
     controls.setDebugTelemetry(
       activeContainer === 'mica.debug' && Boolean(debugLayers.com || debugLayers.contactForces),
     );
-  }, [controls, scene, activeContainer, document.connections, debugLayers, running]);
+  }, [
+    controls,
+    scene,
+    sceneStructure,
+    activeContainer,
+    document.connections,
+    debugLayers,
+    running,
+  ]);
   useLayoutEffect(() => {
     viewport.current?.setRunInteraction(hasWrench && runTool === 'push');
     viewport.current?.setProbeMode(running && hasElectricalProbe && runTool === 'probe');
     viewport.current?.setControlsEnabled(running && !busy && runTool === 'select');
   }, [running, busy, hasWrench, hasElectricalProbe, runTool]);
+  useLayoutEffect(() => {
+    const active = !running && !busy && tool === 'translate' && placing === undefined;
+    viewport.current?.setMoveSnap(active && moveSnap);
+    if (!active) setSnapStatus(undefined);
+  }, [running, busy, tool, placing, moveSnap]);
   useLayoutEffect(() => {
     viewport.current?.setPlacement(placing?.preview, placementTarget, placing?.anchor);
     if (placement !== undefined && placing === undefined) {
@@ -1591,6 +1759,154 @@ function Workbench({
     }
   }
   const label = (id: string) => labels.get(id) ?? id;
+  const sensorCaps = useMemo(() => {
+    let hasRayArrays = false;
+    let hasCameras = false;
+    let hasMagnetic = false;
+    let hasFieldsAndWelds = false;
+    let hasBeaconsAndFt = false;
+    let hasDynamicWelds = false;
+    let hasBeaconReceivers = false;
+    let hasForceTorque = false;
+    for (const p of scene.placements.values()) {
+      if ((p.rayArrays?.length ?? 0) > 0) hasRayArrays = true;
+      if ((p.cameras?.length ?? 0) > 0) hasCameras = true;
+      if (
+        (p.magneticPaths?.length ?? 0) > 0 ||
+        (p.magnets?.length ?? 0) > 0 ||
+        (p.magneticSensors?.length ?? 0) > 0
+      ) {
+        hasMagnetic = true;
+      }
+      if ((p.dynamicWelds?.length ?? 0) > 0) hasDynamicWelds = true;
+      if (
+        (p.scalarSources?.length ?? 0) > 0 ||
+        (p.scalarSensors?.length ?? 0) > 0 ||
+        (p.dynamicWelds?.length ?? 0) > 0
+      ) {
+        hasFieldsAndWelds = true;
+      }
+      if ((p.beaconReceivers?.length ?? 0) > 0) hasBeaconReceivers = true;
+      if ((p.forceTorqueSensors?.length ?? 0) > 0) hasForceTorque = true;
+      if (
+        (p.beacons?.length ?? 0) > 0 ||
+        (p.beaconReceivers?.length ?? 0) > 0 ||
+        (p.gnssSensors?.length ?? 0) > 0 ||
+        (p.forceTorqueSensors?.length ?? 0) > 0
+      ) {
+        hasBeaconsAndFt = true;
+      }
+    }
+    return {
+      hasAny: hasRayArrays || hasCameras || hasMagnetic || hasFieldsAndWelds || hasBeaconsAndFt,
+      hasRayArrays,
+      hasCameras,
+      hasMagnetic,
+      hasFieldsAndWelds,
+      hasBeaconsAndFt,
+      hasDynamicWelds,
+      hasBeaconReceivers,
+      hasForceTorque,
+    };
+  }, [scene, sceneStructure]);
+
+  const sceneCameras = useMemo<readonly Scene3DCameraDescriptor[]>(() => {
+    const list: Scene3DCameraDescriptor[] = [];
+    let colorIdx = 0;
+    for (const placement of scene.placements.values()) {
+      for (const cam of placement.cameras ?? []) {
+        const key = `${placement.instanceId}\u0000${cam.id}`;
+        const color = DEBUG_CAMERA_COLORS[colorIdx % DEBUG_CAMERA_COLORS.length]!;
+        colorIdx += 1;
+        list.push({
+          key,
+          instanceId: placement.instanceId,
+          cameraId: cam.id,
+          label: `${label(placement.instanceId)} · ${cam.id}`,
+          color,
+          width: cam.width,
+          height: cam.height,
+          format: cam.format ?? 'gray',
+          nearMm: cam.nearMm ?? 10,
+          farMm: cam.farMm ?? 1000,
+        });
+      }
+    }
+    return list;
+  }, [scene, sceneStructure, document]);
+
+  const resolvedCameraKey = useMemo(() => {
+    if (sceneCameras.length === 0) return '';
+    if (
+      selectedCameraKey !== undefined &&
+      sceneCameras.some(({ key }) => key === selectedCameraKey)
+    ) {
+      return selectedCameraKey;
+    }
+    return sceneCameras[0]!.key;
+  }, [sceneCameras, selectedCameraKey]);
+
+  useEffect(() => {
+    if (sceneCameras.length === 0) {
+      setSelectedCameraKey(undefined);
+      setCameraUserLocked(false);
+      return;
+    }
+    if (activeId !== undefined && !cameraUserLocked) {
+      const match = sceneCameras.find(({ instanceId }) => instanceId === activeId);
+      if (match !== undefined && match.key !== selectedCameraKey) {
+        setSelectedCameraKey(match.key);
+      }
+    }
+  }, [activeId, cameraUserLocked, sceneCameras, selectedCameraKey]);
+
+  const wantedCameras = useMemo<readonly PhysicsSensorDebugCameraRef[] | undefined>(() => {
+    if (!running || !cameraPreviewEnabled || sceneCameras.length === 0) return undefined;
+    if (cameraPreviewMode === 'grid' && sceneCameras.length > 1) {
+      return sceneCameras.slice(0, 4).map(({ instanceId, cameraId }) => ({ instanceId, cameraId }));
+    }
+    const active = sceneCameras.find(({ key }) => key === resolvedCameraKey) ?? sceneCameras[0];
+    return active === undefined
+      ? undefined
+      : [{ instanceId: active.instanceId, cameraId: active.cameraId }];
+  }, [running, cameraPreviewEnabled, cameraPreviewMode, sceneCameras, resolvedCameraKey]);
+
+  const activeSensorLayers = running && activeContainer === 'mica.debug';
+  const sensorDebugRequest = useMemo<PhysicsSensorDebugRequest | undefined>(() => {
+    if (!running) return undefined;
+    const rayArrays =
+      activeSensorLayers && sensorCaps.hasRayArrays && (debugLayers.rayArrays ?? true);
+    const dynamicWelds =
+      activeSensorLayers && sensorCaps.hasDynamicWelds && (debugLayers.fieldsAndWelds ?? true);
+    const beacons =
+      activeSensorLayers && sensorCaps.hasBeaconReceivers && (debugLayers.beaconsAndFt ?? true);
+    const forceTorque =
+      activeSensorLayers && sensorCaps.hasForceTorque && (debugLayers.beaconsAndFt ?? true);
+    const cameras = wantedCameras;
+    if (
+      !rayArrays &&
+      !dynamicWelds &&
+      !beacons &&
+      !forceTorque &&
+      (cameras === undefined || cameras.length === 0)
+    ) {
+      return undefined;
+    }
+    return {
+      ...(rayArrays ? { rayArrays: true } : {}),
+      ...(dynamicWelds ? { dynamicWelds: true } : {}),
+      ...(beacons ? { beacons: true } : {}),
+      ...(forceTorque ? { forceTorque: true } : {}),
+      ...(cameras !== undefined && cameras.length > 0 ? { cameras } : {}),
+    };
+  }, [running, activeSensorLayers, sensorCaps, debugLayers, wantedCameras]);
+
+  useEffect(() => {
+    controls.setSensorDebug(sensorDebugRequest);
+    if (sensorDebugRequest === undefined) {
+      viewport.current?.setSensorDebug(undefined);
+    }
+  }, [controls, sensorDebugRequest]);
   const formatEndpoint = (endpoint: Scene3DContactEndpoint) =>
     `${label(endpoint.instance)} · ${
       endpoint.connector === undefined
@@ -2114,6 +2430,7 @@ function Workbench({
       style={themeStyle(theme)}
       aria-label="3D 工作台"
       onKeyDown={(event) => {
+        if (event.key === 'Shift') viewport.current?.setSnapModifier(true);
         if (placing !== undefined) {
           // An open popover consumes Escape; only a second Escape leaves placement.
           const popover = globalThis.document.querySelector('[popover]:popover-open');
@@ -2178,6 +2495,7 @@ function Workbench({
       }}
       onKeyUp={(event) => {
         if (event.key === 'Alt') viewport.current?.setFreePlacement(false);
+        if (event.key === 'Shift') viewport.current?.setSnapModifier(false);
       }}
     >
       <div className="mica-scene3d-main">
@@ -2315,6 +2633,26 @@ function Workbench({
                   </button>
                 ))
               )}
+              {!running && tool === 'translate' && (
+                <>
+                  <span className="mica-wb-toolbar-divider" />
+                  <button
+                    type="button"
+                    title={
+                      moveSnap
+                        ? '面吸附已开启（拖拽自动贴合表面，按住 Shift 临时关闭）'
+                        : '面吸附（开启后拖拽贴合表面，也可拖拽时按住 Shift 临时开启）'
+                    }
+                    aria-label="吸附"
+                    aria-pressed={moveSnap}
+                    disabled={busy || placing !== undefined}
+                    onClick={() => setMoveSnap((prev) => !prev)}
+                  >
+                    <Icon name="magnet" />
+                    <span className="mica-scene3d-tool-label">吸附</span>
+                  </button>
+                </>
+              )}
               {toolbarExtraItems.map((item) => (
                 <button
                   type="button"
@@ -2359,6 +2697,27 @@ function Workbench({
                     : '移动光标预览'}
                 {' · 点击视口确认 · Alt 自由放置 · Esc 取消'}
               </span>
+            </div>
+          )}
+          {snapStatus !== undefined && (
+            <div className="mica-scene3d-snap-status" role="status">
+              <strong>面吸附</strong>
+              <span>
+                {snapStatus.detachToWorld
+                  ? '脱离挂载 · 世界地面'
+                  : snapStatus.isFloor
+                    ? '仅贴合位姿 · 世界地面'
+                    : snapStatus.autoMount && snapStatus.targetInstanceId !== undefined
+                      ? `挂载到 ${label(snapStatus.targetInstanceId)}${
+                          snapStatus.targetBodyId === undefined
+                            ? ''
+                            : ` · ${snapStatus.targetBodyId}`
+                        }`
+                      : snapStatus.targetInstanceId !== undefined
+                        ? `仅贴合位姿 · ${label(snapStatus.targetInstanceId)}`
+                        : '仅贴合位姿'}
+              </span>
+              <span className="mica-scene3d-snap-hint">Shift 临时切换</span>
             </div>
           )}
           {calloutPoint !== undefined && callout !== undefined && (
@@ -2466,6 +2825,20 @@ function Workbench({
               </span>
             )}
           </div>
+          {running && cameraPreviewEnabled && sceneCameras.length > 0 && (
+            <Scene3DCameraPreview
+              cameras={sceneCameras}
+              activeKey={resolvedCameraKey}
+              mode={cameraPreviewMode}
+              frames={cameraFrames}
+              onSelectCamera={(key, lock) => {
+                setSelectedCameraKey(key);
+                setCameraUserLocked(lock);
+              }}
+              onToggleMode={() => setCameraPreviewMode((m) => (m === 'grid' ? 'single' : 'grid'))}
+              onClose={() => setCameraPreviewEnabled(false)}
+            />
+          )}
           <div className="mica-scene3d-camera" aria-label="视口控制">
             <button
               type="button"
@@ -2666,6 +3039,27 @@ function Workbench({
                             <ScenePhysicsPanel
                               physics={document.physics}
                               disabled={disabled || placing !== undefined}
+                              assets={options.assets}
+                              previewUrl={groundTextureUrl}
+                              assetReplacement={(assetId) => {
+                                if (assetId === undefined) return undefined;
+                                for (const inst of document.instances) {
+                                  for (const propVal of Object.values(inst.properties ?? {})) {
+                                    if (
+                                      propVal !== null &&
+                                      typeof propVal === 'object' &&
+                                      !Array.isArray(propVal) &&
+                                      'assetId' in propVal &&
+                                      propVal.assetId === assetId
+                                    ) {
+                                      return undefined;
+                                    }
+                                  }
+                                }
+                                return assetId;
+                              }}
+                              onAssetUpdated={() => setGroundAssetRevision((v) => v + 1)}
+                              onError={report}
                               onChange={(nextPhysics) => {
                                 setError(undefined);
                                 void controls
@@ -3040,6 +3434,131 @@ function Workbench({
                         </label>
                       ))}
                     </div>
+                    {sensorCaps.hasAny && (
+                      <>
+                        <div className="mica-scene3d-debug-section-title">高阶传感器调试</div>
+                        <div className="mica-scene3d-debug-layers">
+                          {sensorCaps.hasRayArrays && (
+                            <label className="mica-scene3d-debug-layer">
+                              <input
+                                type="checkbox"
+                                checked={debugLayers.rayArrays ?? true}
+                                onChange={(event) => {
+                                  const checked = event.currentTarget.checked;
+                                  setDebugLayers((current) => ({
+                                    ...current,
+                                    rayArrays: checked,
+                                  }));
+                                }}
+                              />
+                              <span
+                                className="mica-scene3d-debug-swatch"
+                                style={{ backgroundColor: '#22d3ee' }}
+                              />
+                              <span>雷达射线与点云</span>
+                            </label>
+                          )}
+                          {sensorCaps.hasCameras && (
+                            <label className="mica-scene3d-debug-layer">
+                              <input
+                                type="checkbox"
+                                checked={debugLayers.cameras ?? true}
+                                onChange={(event) => {
+                                  const checked = event.currentTarget.checked;
+                                  setDebugLayers((current) => ({ ...current, cameras: checked }));
+                                }}
+                              />
+                              <span
+                                className="mica-scene3d-debug-swatch"
+                                style={{ backgroundColor: '#a855f7' }}
+                              />
+                              <span>相机视锥</span>
+                            </label>
+                          )}
+                          {sensorCaps.hasMagnetic && (
+                            <label className="mica-scene3d-debug-layer">
+                              <input
+                                type="checkbox"
+                                checked={debugLayers.magnetic ?? true}
+                                onChange={(event) => {
+                                  const checked = event.currentTarget.checked;
+                                  setDebugLayers((current) => ({
+                                    ...current,
+                                    magnetic: checked,
+                                  }));
+                                }}
+                              />
+                              <span
+                                className="mica-scene3d-debug-swatch"
+                                style={{ backgroundColor: '#f59e0b' }}
+                              />
+                              <span>磁场与载流路径</span>
+                            </label>
+                          )}
+                          {sensorCaps.hasFieldsAndWelds && (
+                            <label className="mica-scene3d-debug-layer">
+                              <input
+                                type="checkbox"
+                                checked={debugLayers.fieldsAndWelds ?? true}
+                                onChange={(event) => {
+                                  const checked = event.currentTarget.checked;
+                                  setDebugLayers((current) => ({
+                                    ...current,
+                                    fieldsAndWelds: checked,
+                                  }));
+                                }}
+                              />
+                              <span
+                                className="mica-scene3d-debug-swatch"
+                                style={{ backgroundColor: '#f43f5e' }}
+                              />
+                              <span>标量场与吸盘</span>
+                            </label>
+                          )}
+                          {sensorCaps.hasBeaconsAndFt && (
+                            <label className="mica-scene3d-debug-layer">
+                              <input
+                                type="checkbox"
+                                checked={debugLayers.beaconsAndFt ?? true}
+                                onChange={(event) => {
+                                  const checked = event.currentTarget.checked;
+                                  setDebugLayers((current) => ({
+                                    ...current,
+                                    beaconsAndFt: checked,
+                                  }));
+                                }}
+                              />
+                              <span
+                                className="mica-scene3d-debug-swatch"
+                                style={{ backgroundColor: '#22c55e' }}
+                              />
+                              <span>信标与力传感</span>
+                            </label>
+                          )}
+                          {sensorCaps.hasCameras && (
+                            <label className="mica-scene3d-debug-layer">
+                              <input
+                                type="checkbox"
+                                checked={cameraPreviewEnabled}
+                                onChange={(event) =>
+                                  setCameraPreviewEnabled(event.currentTarget.checked)
+                                }
+                              />
+                              <span
+                                className="mica-scene3d-debug-swatch"
+                                style={{ backgroundColor: '#ec4899' }}
+                              />
+                              <span>相机实时画面 (PiP)</span>
+                            </label>
+                          )}
+                        </div>
+                        {sensorCaps.hasCameras && (
+                          <p className="mica-scene3d-debug-note">
+                            勾选「相机实时画面」后，即使切换到检查器等侧栏也会在视口右下角保留预览窗。
+                          </p>
+                        )}
+                      </>
+                    )}
                     {hasWrench && (
                       <p className="mica-scene3d-debug-note">
                         运行态切换到「推拽」模式后，左键点击轻推或拖拽车体可施加外力（右键旋转，中键平移）。

@@ -1,8 +1,11 @@
-import { Mesh, Quaternion, Vector3 } from 'three';
-import { describe, expect, it } from 'vitest';
+import { BoxGeometry, Mesh, MeshBasicMaterial, Quaternion, Vector3 } from 'three';
+import { describe, expect, it, vi } from 'vitest';
 import type { View3DPlacement } from '@mica-js/sdk/view3d';
 import { RenderScene } from './render-scene';
+import { RibbonWireSim } from './wire-ribbon';
 import { WiringLayer } from './wiring';
+
+const IDENTITY = [0, 0, 0, 1] as const;
 
 function makePlacement(
   instanceId: string,
@@ -276,6 +279,175 @@ describe('WiringLayer rigid assembly fast path', () => {
 
     wiring.dispose();
     rigidOnly.dispose();
+    scene.dispose();
+  });
+
+  it('keeps wired mounted-board drag fast with 80+ static OBB parts via per-instance cache and broadphase', () => {
+    const scene = new RenderScene(vi.fn());
+
+    // Simulate balance-robot: 40 static parts on chassis + 35 static parts on stm32, plus 10-part mpu6050
+    const chassisBody = {
+      id: 'frame',
+      kind: 'dynamic',
+      pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+    } as const;
+    const stmContacts = Array.from({ length: 14 }, (_, i) => ({
+      id: `mcu-${i}`,
+      body: 'pcb',
+      positionMm: [(i - 7) * 2.5, 2, 0] as const,
+      orientation: IDENTITY,
+    }));
+    const imuContacts = Array.from({ length: 4 }, (_, i) => ({
+      id: `imu-${i}`,
+      body: 'pcb',
+      positionMm: [(i - 1.5) * 2.5, 1.5, 0] as const,
+      orientation: IDENTITY,
+    }));
+
+    scene.place({
+      instanceId: 'chassis',
+      pose: { positionMm: [0, 34, 0], orientation: IDENTITY },
+      mount: undefined,
+      bodies: [chassisBody],
+      colliders: [],
+      joints: [],
+      actuators: [],
+      connectors: [],
+      contacts: [],
+      snapSurfaces: [],
+      sampleRays: [],
+      imus: [],
+      encoders: [],
+      contactSensors: [],
+    });
+    const chassisFrame = scene.frame('chassis', 'frame')!;
+    for (let i = 0; i < 40; i += 1) {
+      const part = new Mesh(new BoxGeometry(10, 4, 10), new MeshBasicMaterial());
+      part.position.set(((i % 8) - 4) * 18, 20, (Math.floor(i / 8) - 2) * 18);
+      chassisFrame.add(part);
+    }
+
+    scene.place({
+      instanceId: 'stm32',
+      pose: undefined,
+      mount: {
+        child: 'stm32',
+        parent: { instance: 'chassis', body: 'frame' },
+        localPose: { positionMm: [-25, 65.5, 0], orientation: IDENTITY },
+      },
+      bodies: [
+        { id: 'pcb', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+      ],
+      colliders: [],
+      joints: [],
+      actuators: [],
+      connectors: [],
+      contacts: stmContacts,
+      snapSurfaces: [],
+      sampleRays: [],
+      imus: [],
+      encoders: [],
+      contactSensors: [],
+    });
+    const stmFrame = scene.frame('stm32', 'pcb')!;
+    for (let i = 0; i < 35; i += 1) {
+      const part = new Mesh(new BoxGeometry(4, 2, 4), new MeshBasicMaterial());
+      part.position.set(((i % 7) - 3) * 5, 1, (Math.floor(i / 7) - 2) * 5);
+      stmFrame.add(part);
+    }
+
+    scene.place({
+      instanceId: 'mpu6050',
+      pose: undefined,
+      mount: {
+        child: 'mpu6050',
+        parent: { instance: 'chassis', body: 'frame' },
+        localPose: { positionMm: [28, 65.5, 0], orientation: IDENTITY },
+      },
+      bodies: [
+        { id: 'pcb', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+      ],
+      colliders: [],
+      joints: [],
+      actuators: [],
+      connectors: [],
+      contacts: imuContacts,
+      snapSurfaces: [],
+      sampleRays: [],
+      imus: [],
+      encoders: [],
+      contactSensors: [],
+    });
+    const imuFrame = scene.frame('mpu6050', 'pcb')!;
+    for (let i = 0; i < 10; i += 1) {
+      const part = new Mesh(new BoxGeometry(3, 1.5, 3), new MeshBasicMaterial());
+      part.position.set((i % 5) * 3 - 6, 0.75, Math.floor(i / 5) * 3 - 1.5);
+      imuFrame.add(part);
+    }
+
+    const wiring = new WiringLayer(vi.fn());
+    const connections = imuContacts.map((contact, i) => ({
+      id: `w-${i}`,
+      from: { instance: 'mpu6050', contact: contact.id },
+      to: { instance: 'stm32', contact: `mcu-${i}` },
+      color: '#38bdf8',
+    }));
+    wiring.setScene(scene, connections);
+    scene.root.updateWorldMatrix(true, true);
+    wiring.update(1 / 60);
+
+    const imuRoot = scene.instance('mpu6050')!;
+    const start = performance.now();
+    for (let f = 0; f < 60; f += 1) {
+      imuRoot.position.x = 28 - f * 0.5;
+      imuRoot.position.z = Math.sin(f * 0.2) * 8;
+      scene.root.updateWorldMatrix(true, true);
+      wiring.update(1 / 60);
+    }
+    const elapsedMs = performance.now() - start;
+    console.info(
+      `[perf] 60 drag frames of wired MPU6050 across 85 OBBs: ${elapsedMs.toFixed(1)} ms`,
+    );
+    expect(elapsedMs).toBeLessThan(400);
+
+    // Also verify moving chassis first then dragging child preserves continuous endpoints
+    chassisRootTransformTest: {
+      const chassisRoot = scene.instance('chassis')!;
+      chassisRoot.position.set(120, 44, -80);
+      scene.root.updateWorldMatrix(true, true);
+      wiring.update(1 / 60);
+      imuRoot.position.x += 10;
+      scene.root.updateWorldMatrix(true, true);
+      wiring.update(1 / 60);
+      const fromPos = new Vector3().setFromMatrixPosition(
+        scene.contact('mpu6050', 'imu-0')!.matrixWorld,
+      );
+      const wire0 = wiring.root.children.find(
+        (obj): obj is Mesh => obj instanceof Mesh && obj.userData['wiring']?.id === 'w-0',
+      )!;
+      const pAttr = wire0.geometry.getAttribute('position');
+      const startPt = new Vector3(pAttr.getX(0), pAttr.getY(0), pAttr.getZ(0)).applyMatrix4(
+        wire0.matrixWorld,
+      );
+      expect(startPt.distanceTo(fromPos)).toBeLessThan(2.0);
+      break chassisRootTransformTest;
+    }
+
+    // Rebuilding WiringLayer with cloned connections preserves warm rigid-attached sims without 50-step warmup
+    while (wiring.update(1 / 60)) {
+      // Wait for wire ribbons to re-attach rigidly onto chassis/frame
+    }
+    const initSpy = vi.spyOn(RibbonWireSim.prototype, 'initialize');
+    try {
+      const clonedConnections = connections.map((c) => ({ ...c, color: '#22c55e' }));
+      wiring.setScene(scene, clonedConnections);
+      wiring.update(1 / 60);
+      expect(initSpy).not.toHaveBeenCalled();
+    } finally {
+      initSpy.mockRestore();
+    }
+
+    wiring.dispose();
     scene.dispose();
   });
 });

@@ -58,6 +58,9 @@ const _cross = new Vector3();
 const _m0 = new Vector3();
 const _m1 = new Vector3();
 const _mid = new Vector3();
+const _wireBounds = new Box3();
+const _activeObstacles: RibbonObstacle[] = [];
+const _activeSelfObstacles: RibbonObstacle[] = [];
 const _push = new Vector3();
 const _localP = new Vector3();
 const _localNext = new Vector3();
@@ -253,6 +256,19 @@ export class RibbonWireSim {
 
   get nodes(): readonly Vector3[] {
     return this.#curr;
+  }
+
+  /** Shifts warm ribbon positions rigidly into a moved carrier's world frame without resetting slack. */
+  transformBy(matrix: Matrix4): void {
+    if (this.#curr.length === 0) return;
+    for (let i = 0; i < this.#curr.length; i += 1) {
+      this.#curr[i]!.applyMatrix4(matrix);
+      this.#prev[i]!.applyMatrix4(matrix);
+      this.#vel[i]!.set(0, 0, 0);
+    }
+    for (const pin of this.#pins) {
+      pin.target.applyMatrix4(matrix);
+    }
   }
 
   get isAwake(): boolean {
@@ -637,6 +653,22 @@ export class RibbonWireSim {
     const damping = Math.exp(-DAMPING_PER_SEC * subDt);
     const nodeCount = this.#curr.length;
 
+    // Broadphase cull distant obstacle OBBs once per step rather than in 30 inner solver sweeps.
+    _wireBounds.makeEmpty();
+    for (let i = 0; i < nodeCount; i += 1) _wireBounds.expandByPoint(this.#curr[i]!);
+    for (const pin of this.#pins) _wireBounds.expandByPoint(pin.target);
+    _wireBounds.expandByScalar(25);
+    _activeObstacles.length = 0;
+    for (const obs of obstacles) {
+      const obsBox = obs instanceof Box3 ? obs : obs.worldAabb;
+      if (obsBox.intersectsBox(_wireBounds)) _activeObstacles.push(obs);
+    }
+    _activeSelfObstacles.length = 0;
+    for (const obs of selfObstacles) {
+      const obsBox = obs instanceof Box3 ? obs : obs.worldAabb;
+      if (obsBox.intersectsBox(_wireBounds)) _activeSelfObstacles.push(obs);
+    }
+
     let frameMaxMotionSq = 0;
 
     for (let s = 0; s < SUBSTEPS; s += 1) {
@@ -697,14 +729,14 @@ export class RibbonWireSim {
             p.y = minY;
             this.#collided[i] = true;
           }
-          for (const obs of obstacles) {
+          for (const obs of _activeObstacles) {
             if (pushPointOutOfObstacle(p, obs, 0.45, _push)) {
               p.add(_push);
               this.#collided[i] = true;
             }
           }
           // Avoid self-parts (only exempt stub-adjacent node from the specific PCB holding that pad)
-          for (const obs of selfObstacles) {
+          for (const obs of _activeSelfObstacles) {
             if (
               (i <= 2 && isStubObstacle(obs, startPos)) ||
               (i >= nodeCount - 3 && isStubObstacle(obs, endPos))
@@ -741,8 +773,8 @@ export class RibbonWireSim {
               this.#collided[i + 1] = true;
             }
           };
-          for (const obs of obstacles) resolveMid(obs, 0.45);
-          for (const obs of selfObstacles) {
+          for (const obs of _activeObstacles) resolveMid(obs, 0.45);
+          for (const obs of _activeSelfObstacles) {
             if (
               (i <= 1 && isStubObstacle(obs, startPos)) ||
               (i + 1 >= nodeCount - 2 && isStubObstacle(obs, endPos))

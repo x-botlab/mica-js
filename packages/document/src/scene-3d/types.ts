@@ -51,11 +51,28 @@ export type Scene3DFriction =
   | readonly [sliding: number, torsional: number]
   | readonly [sliding: number, torsional: number, rolling: number];
 
+export interface Scene3DGroundTexture {
+  readonly assetId?: string;
+  readonly name?: string;
+  readonly src?: string;
+  readonly sizeMm?: readonly [widthMm: number, depthMm: number];
+  readonly repeat?: boolean;
+}
+
+export interface ResolvedScene3DGroundTexture {
+  readonly assetId?: string;
+  readonly name?: string;
+  readonly src?: string;
+  readonly sizeMm: readonly [widthMm: number, depthMm: number];
+  readonly repeat: boolean;
+}
+
 export interface Scene3DGroundConfig {
   readonly enabled?: boolean;
   readonly yMm?: number;
   readonly friction?: Scene3DFriction;
   readonly restitution?: number;
+  readonly texture?: Scene3DGroundTexture;
 }
 
 export interface Scene3DGeoOrigin {
@@ -86,6 +103,7 @@ export interface ResolvedScene3DGroundConfig {
   readonly yMm: number;
   readonly friction: readonly [sliding: number, torsional: number, rolling: number];
   readonly restitution: number;
+  readonly texture?: ResolvedScene3DGroundTexture;
 }
 
 export interface ResolvedScene3DPhysicsConfig {
@@ -135,11 +153,23 @@ export function resolveScene3DPhysics(config?: Scene3DPhysicsConfig): ResolvedSc
             rawFriction[1] ?? defaultGround.friction[1],
             rawFriction[2] ?? defaultGround.friction[2],
           ];
+    const rawTex = config.ground.texture;
+    const texture: ResolvedScene3DGroundTexture | undefined =
+      rawTex === undefined
+        ? undefined
+        : {
+            ...(rawTex.assetId === undefined ? {} : { assetId: rawTex.assetId }),
+            ...(rawTex.name === undefined ? {} : { name: rawTex.name }),
+            ...(rawTex.src === undefined ? {} : { src: rawTex.src }),
+            sizeMm: rawTex.sizeMm ?? [1000, 1000],
+            repeat: rawTex.repeat ?? false,
+          };
     ground = {
       enabled: config.ground.enabled ?? defaultGround.enabled,
       yMm: config.ground.yMm ?? defaultGround.yMm,
       friction,
       restitution: config.ground.restitution ?? defaultGround.restitution,
+      ...(texture === undefined ? {} : { texture }),
     };
   }
   const geoOrigin: ResolvedScene3DGeoOrigin =

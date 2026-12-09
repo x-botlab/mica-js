@@ -12,6 +12,7 @@ import {
   Vector3,
 } from 'three';
 import { describe, expect, it, vi } from 'vitest';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import type { View3DPlacement } from '@mica-js/sdk/view3d';
 import { RenderScene } from './render-scene';
 
@@ -523,4 +524,250 @@ describe('RenderScene controls and unified LEDs', () => {
 
     scene.dispose();
   });
+
+  it('updates instance pose and mount in place without incrementing structureVersion', () => {
+    const invalidate = vi.fn();
+    const scene = new RenderScene(invalidate);
+
+    scene.place(
+      makePlacement('parent', {
+        pose: { positionMm: [10, 0, 0], orientation: IDENTITY },
+        bodies: [
+          { id: 'base', kind: 'fixed', pose: { positionMm: [0, 5, 0], orientation: IDENTITY } },
+        ],
+      }),
+    );
+    scene.place(
+      makePlacement('child', {
+        pose: { positionMm: [1, 2, 3], orientation: IDENTITY },
+        bodies: [
+          { id: 'body', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+        ],
+      }),
+    );
+    const versionAfterPlace = scene.structureVersion;
+    invalidate.mockClear();
+
+    scene.updatePlacement(
+      makePlacement('child', {
+        mount: {
+          child: 'child',
+          parent: { instance: 'parent', body: 'base' },
+          localPose: { positionMm: [3, 4, 5], orientation: IDENTITY },
+        },
+        bodies: [
+          { id: 'body', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+        ],
+      }),
+    );
+
+    expect(scene.structureVersion).toBe(versionAfterPlace);
+    expect(invalidate).toHaveBeenCalledOnce();
+    const childRoot = scene.instance('child')!;
+    expect(childRoot.parent).toBe(scene.frame('parent', 'base'));
+    expect(childRoot.position.toArray()).toEqual([3, 4, 5]);
+
+    scene.updatePlacement(
+      makePlacement('child', {
+        pose: { positionMm: [20, 30, 40], orientation: IDENTITY },
+        bodies: [
+          { id: 'body', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+        ],
+      }),
+    );
+    expect(scene.structureVersion).toBe(versionAfterPlace);
+    expect(childRoot.parent).toBe(scene.root);
+    expect(childRoot.position.toArray()).toEqual([20, 30, 40]);
+
+    scene.dispose();
+  });
+
+  it('detaches mounted children and disposes only removed instance emitters in removeInstance', () => {
+    const scene = new RenderScene(vi.fn());
+
+    scene.addMesh('parent', {
+      id: 'parent-mesh',
+      body: 'base',
+      verticesMm: [
+        [0, 0, 0],
+        [10, 0, 0],
+        [0, 10, 0],
+      ],
+      triangles: [0, 1, 2],
+      color: '#cccccc',
+    });
+    const parentCtrl = scene.addControl('parent', {
+      kind: 'button',
+      id: 'btn',
+      body: 'base',
+      pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+      radiusMm: 2,
+    });
+    const parentOnChange = vi.fn();
+    parentCtrl.onDidChange(parentOnChange);
+
+    scene.addMesh('child', {
+      id: 'child-mesh',
+      body: 'pcb',
+      verticesMm: [
+        [0, 0, 0],
+        [4, 0, 0],
+        [0, 4, 0],
+      ],
+      triangles: [0, 1, 2],
+      color: '#22c55e',
+    });
+
+    const parentPlacement = makePlacement('parent', {
+      bodies: [
+        { id: 'base', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+      ],
+    });
+    const childPlacement = makePlacement('child', {
+      mount: {
+        child: 'child',
+        parent: { instance: 'parent', body: 'base' },
+        localPose: { positionMm: [5, 6, 7], orientation: IDENTITY },
+      },
+      bodies: [
+        { id: 'pcb', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+      ],
+    });
+    scene.place(parentPlacement);
+    scene.place(childPlacement);
+
+    const childRoot = scene.instance('child')!;
+    const childPcb = scene.frame('child', 'pcb')!;
+    const childMesh = childPcb.children[0]!.children[0]! as Mesh;
+    const childGeoDispose = vi.spyOn(childMesh.geometry, 'dispose');
+    const childMatDispose = vi.spyOn(childMesh.material as MeshStandardMaterial, 'dispose');
+
+    const versionBeforeRemove = scene.structureVersion;
+    scene.removeInstance('parent');
+
+    expect(scene.structureVersion).toBe(versionBeforeRemove + 1);
+    expect(scene.instance('parent')).toBeUndefined();
+    expect(scene.instance('child')).toBe(childRoot);
+    expect(childRoot.parent).toBe(scene.root);
+    expect(childGeoDispose).not.toHaveBeenCalled();
+    expect(childMatDispose).not.toHaveBeenCalled();
+
+    // Parent emitter is disposed while child remains alive for reattachment to rebuilt parent.
+    scene.place(parentPlacement);
+    scene.updatePlacement(childPlacement);
+    expect(childRoot.parent).toBe(scene.frame('parent', 'base'));
+    expect(parentOnChange).not.toHaveBeenCalled();
+
+    scene.dispose();
+  });
+
+  it('caches parsed GLB templates across instances and protects shared geometry during removeInstance', async () => {
+    const glbBytes = makeMinimalGlb();
+    const parseSpy = vi.spyOn(GLTFLoader.prototype, 'parseAsync');
+    const scene = new RenderScene(vi.fn());
+    try {
+      const handleA = await scene.loadGlb(
+        'glb-a',
+        { id: 'mesh', body: 'pcb', src: 'assets/box.glb' },
+        glbBytes,
+      );
+      const handleB = await scene.loadGlb(
+        'glb-b',
+        { id: 'mesh', body: 'pcb', src: 'assets/box.glb' },
+        glbBytes,
+      );
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+
+      scene.place(
+        makePlacement('glb-a', {
+          bodies: [
+            { id: 'pcb', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+          ],
+        }),
+      );
+      scene.place(
+        makePlacement('glb-b', {
+          bodies: [
+            { id: 'pcb', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+          ],
+        }),
+      );
+
+      let meshA: Mesh | undefined;
+      scene.instance('glb-a')!.traverse((obj) => {
+        if (obj instanceof Mesh) meshA = obj;
+      });
+      let meshB: Mesh | undefined;
+      scene.instance('glb-b')!.traverse((obj) => {
+        if (obj instanceof Mesh) meshB = obj;
+      });
+      expect(meshA).toBeDefined();
+      expect(meshB).toBeDefined();
+      expect(meshA!.geometry).toBe(meshB!.geometry);
+      expect(meshA!.material).not.toBe(meshB!.material);
+
+      handleA.setEmissive(3.2, 'BoxNode');
+      expect((meshA!.material as MeshStandardMaterial).emissiveIntensity).toBeCloseTo(3.2);
+      expect((meshB!.material as MeshStandardMaterial).emissiveIntensity).not.toBeCloseTo(3.2);
+
+      const sharedGeoDispose = vi.spyOn(meshB!.geometry, 'dispose');
+      const matADispose = vi.spyOn(meshA!.material as MeshStandardMaterial, 'dispose');
+      scene.removeInstance('glb-a');
+      expect(matADispose).toHaveBeenCalledOnce();
+      expect(sharedGeoDispose).not.toHaveBeenCalled();
+
+      handleB.setEmissive(1.5, 'BoxNode');
+      expect((meshB!.material as MeshStandardMaterial).emissiveIntensity).toBeCloseTo(1.5);
+    } finally {
+      scene.dispose();
+      parseSpy.mockRestore();
+    }
+  });
 });
+
+function makeMinimalGlb(): Uint8Array {
+  const jsonText = JSON.stringify({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ name: 'BoxNode', mesh: 0 }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+    materials: [
+      {
+        pbrMetallicRoughness: { baseColorFactor: [1, 1, 1, 1] },
+        emissiveFactor: [0, 0, 1],
+      },
+    ],
+    accessors: [
+      {
+        bufferView: 0,
+        componentType: 5126,
+        count: 3,
+        type: 'VEC3',
+        min: [0, 0, 0],
+        max: [1, 1, 0],
+      },
+    ],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 36 }],
+    buffers: [{ byteLength: 36 }],
+  });
+  const jsonRaw = new TextEncoder().encode(jsonText);
+  const jsonPaddedLen = Math.ceil(jsonRaw.length / 4) * 4;
+  const binLen = 36;
+  const totalLen = 12 + 8 + jsonPaddedLen + 8 + binLen;
+  const out = new Uint8Array(totalLen);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, 0x46546c67, true);
+  view.setUint32(4, 2, true);
+  view.setUint32(8, totalLen, true);
+  view.setUint32(12, jsonPaddedLen, true);
+  view.setUint32(16, 0x4e4f534a, true);
+  out.set(jsonRaw, 20);
+  out.fill(0x20, 20 + jsonRaw.length, 20 + jsonPaddedLen);
+  const binOffset = 20 + jsonPaddedLen;
+  view.setUint32(binOffset, binLen, true);
+  view.setUint32(binOffset + 4, 0x004e4942, true);
+  const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  out.set(new Uint8Array(positions.buffer), binOffset + 8);
+  return out;
+}

@@ -495,11 +495,22 @@ try {
   ];
 
   let activePush: ((dir: 1 | -1) => void) | undefined;
-  const assetStore = new Map<string, { readonly name: string; bytes: Uint8Array }>();
+  const assetStore = new Map<
+    string,
+    { readonly kind?: string; readonly name: string; bytes: Uint8Array }
+  >();
   const demoAssets = {
-    async select() {
-      const first = assetStore.entries().next().value;
-      return first === undefined ? undefined : { id: first[0], name: first[1].name };
+    async select(request?: { readonly kind?: string }) {
+      for (const [id, entry] of assetStore) {
+        if (
+          request?.kind === undefined ||
+          entry.kind === undefined ||
+          entry.kind === request.kind
+        ) {
+          return { id, name: entry.name };
+        }
+      }
+      return undefined;
     },
     async read(assetId: string) {
       const entry = assetStore.get(assetId);
@@ -507,12 +518,17 @@ try {
       return entry.bytes.slice();
     },
     async upload(request: {
+      readonly kind?: string;
       readonly name: string;
       readonly bytes: Uint8Array;
       readonly replace: string | undefined;
     }) {
       const id = request.replace ?? crypto.randomUUID();
-      assetStore.set(id, { name: request.name, bytes: request.bytes.slice() });
+      assetStore.set(id, {
+        ...(request.kind === undefined ? {} : { kind: request.kind }),
+        name: request.name,
+        bytes: request.bytes.slice(),
+      });
       return { id, name: request.name };
     },
   };
@@ -688,9 +704,11 @@ try {
           bodyOrder: client.bodyOrder,
           onDidPoseFrame: client.onDidPoseFrame,
           onDidElectricalSnapshot: client.onDidElectricalSnapshot,
+          onDidSensorDebugSnapshot: client.onDidSensorDebugSnapshot,
           applyExternalWrench: (wrench) => client.applyExternalWrench(wrench),
           setDebugTelemetry: (enabled) => client.setDebugTelemetry(enabled),
           setElectricalProbe: (enabled) => client.setElectricalProbe(enabled),
+          setSensorDebug: (request) => client.setSensorDebug(request),
           pause: () => client.pause(),
           resume: () => client.resume(),
           step: (steps) => client.step(steps),

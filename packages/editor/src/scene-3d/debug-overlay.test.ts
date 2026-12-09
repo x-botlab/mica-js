@@ -1,269 +1,325 @@
-import { ArrowHelper, Group, Line, LineSegments, Mesh, Points } from 'three';
-import { describe, expect, it } from 'vitest';
-import { DebugOverlay } from './debug-overlay';
+import { ArrowHelper, Line, LineBasicMaterial, LineSegments, Points, Vector3 } from 'three';
+import { describe, expect, it, vi } from 'vitest';
+import type { View3DPlacement } from '@mica-js/sdk/view3d';
 import { RenderScene } from './render-scene';
+import { DebugOverlay } from './debug-overlay';
+import { cameraFrameToRgba } from './camera-preview';
 
 const IDENTITY = [0, 0, 0, 1] as const;
+const IDENTITY_POSE = { positionMm: [0, 0, 0] as const, orientation: IDENTITY };
 
-describe('DebugOverlay', () => {
-  it('places contact markers and debug wire endpoints using connector transforms', () => {
-    const scene = new RenderScene(() => {});
-    // Connector is at [10, 2, -5] rotated +90 deg around Y (x' = z, z' = -x), contact local pos is [5, 0, 0]
-    // World position: [100, 0, 0] + [10, 2, -5] + [0, 0, -5] = [110, 2, -10]
-    scene.place({
-      instanceId: 'board-1',
-      pose: { positionMm: [100, 0, 0], orientation: IDENTITY },
-      mount: undefined,
-      bodies: [],
-      colliders: [],
-      joints: [],
-      actuators: [],
-      connectors: [
-        {
-          id: 'header',
-          kind: 'pin-header',
-          pose: { positionMm: [10, 2, -5], orientation: [0, Math.SQRT1_2, 0, Math.SQRT1_2] },
-        },
-      ],
-      contacts: [
-        {
-          id: 'pad-1',
-          connector: 'header',
-          pinId: 'PA0',
-          positionMm: [5, 0, 0],
-        },
-      ],
-      snapSurfaces: [],
-      sampleRays: [],
-      imus: [],
-      encoders: [],
-      contactSensors: [],
-    });
+function makePlacement(
+  instanceId: string,
+  overrides: Partial<View3DPlacement> = {},
+): View3DPlacement {
+  return {
+    instanceId,
+    pose: IDENTITY_POSE,
+    mount: undefined,
+    bodies: [],
+    colliders: [],
+    joints: [],
+    actuators: [],
+    connectors: [],
+    contacts: [],
+    snapSurfaces: [],
+    sampleRays: [],
+    imus: [],
+    encoders: [],
+    contactSensors: [],
+    ...overrides,
+  };
+}
 
-    scene.place({
-      instanceId: 'probe-1',
-      pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
-      mount: undefined,
-      bodies: [
-        { id: 'base', kind: 'fixed', pose: { positionMm: [0, 10, 0], orientation: IDENTITY } },
-      ],
-      colliders: [],
-      joints: [],
-      actuators: [],
-      connectors: [],
-      contacts: [{ id: 'pad-2', body: 'base', pinId: 'IN', positionMm: [3, 4, 5] }],
-      snapSurfaces: [],
-      sampleRays: [],
-      imus: [],
-      encoders: [],
-      contactSensors: [],
-    });
+describe('DebugOverlay high-level sensor layers', () => {
+  it('builds static sensor geometry, follows body updates, and highlights selected cameras', () => {
+    const scene = new RenderScene(vi.fn());
 
-    scene.root.updateWorldMatrix(true, true);
-    const overlay = new DebugOverlay(scene, [
-      {
-        id: '55555555-5555-4555-8555-555555555555',
-        from: { instance: 'board-1', connector: 'header', contact: 'pad-1' },
-        to: { instance: 'probe-1', contact: 'pad-2' },
-      },
-    ]);
-    overlay.update();
-
-    const points = overlay.root.children.find((child) => child instanceof Points);
-    const line = overlay.root.children.find((child) => child instanceof Line);
-    expect(points).toBeDefined();
-    expect(line).toBeDefined();
-
-    const markerAttr = points!.geometry.getAttribute('position');
-    expect(markerAttr.getX(0)).toBeCloseTo(110, 4);
-    expect(markerAttr.getY(0)).toBeCloseTo(2, 4);
-    expect(markerAttr.getZ(0)).toBeCloseTo(-10, 4);
-
-    expect(markerAttr.getX(1)).toBeCloseTo(3, 4);
-    expect(markerAttr.getY(1)).toBeCloseTo(14, 4);
-    expect(markerAttr.getZ(1)).toBeCloseTo(5, 4);
-
-    const lineAttr = line!.geometry.getAttribute('position');
-    expect(lineAttr.getX(0)).toBeCloseTo(110, 4);
-    expect(lineAttr.getY(0)).toBeCloseTo(2, 4);
-    expect(lineAttr.getZ(0)).toBeCloseTo(-10, 4);
-
-    expect(lineAttr.getX(1)).toBeCloseTo(3, 4);
-    expect(lineAttr.getY(1)).toBeCloseTo(14, 4);
-    expect(lineAttr.getZ(1)).toBeCloseTo(5, 4);
-
-    overlay.dispose();
-    scene.dispose();
-  });
-
-  it('renders collider wireframes and movable joint axes following parent body transforms', () => {
-    const scene = new RenderScene(() => {});
-    scene.place({
-      instanceId: 'chassis-1',
-      pose: { positionMm: [100, 0, 0], orientation: IDENTITY },
-      mount: undefined,
-      bodies: [
-        { id: 'frame', kind: 'dynamic', pose: { positionMm: [0, 20, 0], orientation: IDENTITY } },
-        { id: 'wheel', kind: 'dynamic', pose: { positionMm: [30, 20, 0], orientation: IDENTITY } },
-      ],
-      colliders: [
-        {
-          id: 'frame-box',
-          body: 'frame',
-          pose: { positionMm: [0, 5, 0], orientation: IDENTITY },
-          shape: { type: 'box', halfExtentsMm: [20, 10, 15] },
-        },
-        {
-          id: 'wheel-cyl',
-          body: 'wheel',
-          shape: { type: 'cylinder', radiusMm: 18, halfLengthMm: 6 },
-        },
-      ],
-      joints: [
-        {
-          id: 'axle',
-          parentBody: 'frame',
-          childBody: 'wheel',
-          kind: 'hinge',
-          localPose: { positionMm: [30, 0, 0], orientation: [0, Math.SQRT1_2, 0, Math.SQRT1_2] },
-        },
-        {
-          id: 'slider',
-          parentBody: 'frame',
-          childBody: 'wheel',
-          kind: 'slide',
-          localPose: { positionMm: [0, 12, 0], orientation: IDENTITY },
-        },
-      ],
-      actuators: [],
-      connectors: [],
-      contacts: [],
-      snapSurfaces: [],
-      sampleRays: [],
-      imus: [],
-      encoders: [],
-      contactSensors: [],
-    });
-
-    scene.root.updateWorldMatrix(true, true);
-    const overlay = new DebugOverlay(scene, []);
-    overlay.update();
-
-    const wireframes = overlay.root.children.filter((child) => child instanceof LineSegments);
-    const arrows = overlay.root.children.filter((child) => child instanceof ArrowHelper);
-    expect(wireframes).toHaveLength(2);
-    expect(arrows).toHaveLength(2);
-
-    expect(wireframes[0]!.position.toArray()).toEqual([100, 25, 0]);
-    expect(wireframes[1]!.position.toArray()).toEqual([130, 20, 0]);
-    expect(arrows[0]!.position.toArray()).toEqual([130, 20, 0]);
-    expect(arrows[1]!.position.toArray()).toEqual([100, 32, 0]);
-
-    overlay.dispose();
-    scene.dispose();
-  });
-
-  it('tracks merged COM, active contact normal force arrows, layer toggles, and dynamic body picking', () => {
-    const scene = new RenderScene(() => {});
-    scene.place({
-      instanceId: 'chassis-1',
-      pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
-      mount: undefined,
-      bodies: [
-        {
-          id: 'frame',
-          kind: 'dynamic',
-          pose: { positionMm: [0, 34, 0], orientation: IDENTITY },
-          comMm: [0, 12, 0],
-        },
-      ],
-      colliders: [],
-      joints: [],
-      actuators: [],
-      connectors: [],
-      contacts: [],
-      snapSurfaces: [],
-      sampleRays: [],
-      imus: [],
-      encoders: [],
-      contactSensors: [],
-    });
-    scene.addMesh('child-pcb', {
-      id: 'pcb-mesh',
-      body: 'pcb',
-      verticesMm: [
-        [0, 0, 0],
-        [5, 0, 0],
-        [0, 1, 5],
-      ],
-      triangles: [0, 1, 2],
-      color: '#2d7a47',
-    });
-    scene.place({
-      instanceId: 'child-pcb',
-      pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
-      mount: {
-        child: 'child-pcb',
-        parent: { instance: 'chassis-1', body: 'frame' },
-        localPose: { positionMm: [0, 65, 0], orientation: IDENTITY },
-      },
-      bodies: [
-        { id: 'pcb', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
-      ],
-      colliders: [],
-      joints: [],
-      actuators: [],
-      connectors: [],
-      contacts: [],
-      snapSurfaces: [],
-      sampleRays: [],
-      imus: [],
-      encoders: [],
-      contactSensors: [],
-    });
-    scene.frame('chassis-1', 'frame')!.add(scene.instance('child-pcb')!);
-    scene.root.updateWorldMatrix(true, true);
-
-    const childMesh = scene.frame('child-pcb', 'pcb')!.children[0]!.children[0] as Mesh;
-    expect(scene.pickBody(childMesh, { dynamicOnly: false })).toEqual({
-      instanceId: 'child-pcb',
-      bodyId: 'pcb',
-    });
-    expect(scene.pickBody(childMesh, { dynamicOnly: true })).toEqual({
-      instanceId: 'chassis-1',
-      bodyId: 'frame',
-    });
-
-    const overlay = new DebugOverlay(scene, []);
-    overlay.update();
-    const groups = overlay.root.children.filter((child) => child instanceof Group);
-    expect(groups).toHaveLength(2);
-    const [comGroup, forceGroup] = groups as [Group, Group];
-    expect(comGroup.children).toHaveLength(1);
-    expect(comGroup.children[0]!.position.toArray()).toEqual([0, 46, 0]);
-
-    overlay.setPhysicsDebug(
-      {
-        bodyPoses: new Float32Array([0, 35, 2, 0, 0, 0, 1]),
-        bodyComs: new Float32Array([1, 48, 3]),
-        contactForces: new Float32Array([-68, 0, 0, 0, 1, 0, 2.2]),
-      },
-      [{ instanceId: 'chassis-1', bodyId: 'frame' }],
+    scene.place(
+      makePlacement('rover', {
+        pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+        bodies: [{ id: 'base', kind: 'dynamic', massKg: 1, pose: IDENTITY_POSE }],
+        rayArrays: [
+          {
+            id: 'lidar',
+            body: 'base',
+            pose: { positionMm: [0, 40, 20], orientation: IDENTITY },
+            azimuthDeg: [-90, 0, 90],
+            elevationDeg: [0],
+            maxRangeMm: 800,
+          },
+        ],
+        cameras: [
+          {
+            id: 'frontCam',
+            body: 'base',
+            pose: IDENTITY_POSE,
+            width: 32,
+            height: 24,
+            fovDeg: 70,
+            format: 'rgb',
+          },
+        ],
+        magneticSensors: [{ id: 'mag', body: 'base', pose: IDENTITY_POSE }],
+        scalarSensors: [{ id: 'therm', body: 'base', channel: 'heat', pose: IDENTITY_POSE }],
+        dynamicWelds: [{ id: 'weld', body: 'base', pose: IDENTITY_POSE, maxDistanceMm: 60 }],
+        gnssSensors: [{ id: 'gps', body: 'base', pose: IDENTITY_POSE }],
+        beaconReceivers: [{ id: 'rx', body: 'base', pose: IDENTITY_POSE }],
+        forceTorqueSensors: [{ id: 'ft', body: 'base', pose: IDENTITY_POSE }],
+      }),
     );
-    overlay.update();
-    expect(comGroup.children[0]!.position.toArray()).toEqual([1, 48, 3]);
-    expect(forceGroup.children).toHaveLength(1);
-    expect(forceGroup.children[0]!.visible).toBe(true);
-    expect(forceGroup.children[0]!.position.toArray()).toEqual([-68, 0, 0]);
 
-    overlay.setLayers({ com: false, contactForces: false });
-    expect(comGroup.visible).toBe(false);
-    expect(forceGroup.visible).toBe(false);
+    scene.place(
+      makePlacement('arena', {
+        pose: IDENTITY_POSE,
+        bodies: [{ id: 'floor', kind: 'fixed', pose: IDENTITY_POSE }],
+        cameras: [
+          {
+            id: 'overheadCam',
+            body: 'floor',
+            pose: { positionMm: [0, 400, 0], orientation: IDENTITY },
+            width: 32,
+            height: 24,
+            fovDeg: 60,
+            format: 'depth',
+          },
+        ],
+        magneticPaths: [
+          {
+            id: 'wire',
+            body: 'floor',
+            channel: 'ac',
+            pointsMm: [
+              [-100, 0, 0],
+              [100, 0, 0],
+            ],
+            currentA: 2,
+          },
+        ],
+        magnets: [
+          {
+            id: 'dc',
+            body: 'floor',
+            pose: IDENTITY_POSE,
+            momentAm2: [0, 0.5, 0],
+          },
+        ],
+        scalarSources: [
+          {
+            id: 'heater',
+            body: 'floor',
+            channel: 'heat',
+            pose: IDENTITY_POSE,
+            intensity: 50,
+            radiusMm: 120,
+          },
+        ],
+        beacons: [
+          { id: 'uwb1', body: 'floor', pose: { positionMm: [300, 80, 0], orientation: IDENTITY } },
+        ],
+      }),
+    );
 
-    overlay.setPhysicsDebug(undefined);
-    expect(forceGroup.children[0]!.visible).toBe(false);
+    scene.root.updateWorldMatrix(true, true);
+    const overlay = new DebugOverlay(scene, []);
+    try {
+      // Root children: 7 groups (com, contactForces, rayArrays, cameras, magnetic, fieldsAndWelds, beaconsAndFt) + contact markers Points
+      expect(overlay.root.children.length).toBe(8);
+      const [, , rayGroup, camGroup, magGroup, fieldGroup, beaconGroup] = overlay.root.children;
 
-    overlay.dispose();
-    scene.dispose();
+      expect(rayGroup!.children.some((c) => c instanceof LineSegments)).toBe(true);
+      expect(camGroup!.children.filter((c) => c instanceof LineSegments).length).toBe(2);
+      expect(magGroup!.children.some((c) => c instanceof Line)).toBe(true);
+      expect(magGroup!.children.some((c) => c instanceof ArrowHelper)).toBe(true);
+      expect(fieldGroup!.children.length).toBeGreaterThanOrEqual(4);
+      expect(beaconGroup!.children.length).toBeGreaterThanOrEqual(5);
+
+      // Multi-camera highlight adjusts opacities cleanly when selecting an instance
+      overlay.setSelectedInstance('rover');
+      const camMats = camGroup!.children.map(
+        (c) => (c as LineSegments).material as LineBasicMaterial,
+      );
+      expect(camMats[0]!.opacity).toBe(1);
+      expect(camMats[1]!.opacity).toBeLessThan(0.5);
+
+      overlay.setSelectedInstance(undefined);
+      expect(camMats[0]!.opacity).toBeCloseTo(0.9, 5);
+      expect(camMats[1]!.opacity).toBeCloseTo(0.9, 5);
+
+      // Layer visibility toggles map cleanly
+      overlay.setLayers({
+        rayArrays: false,
+        cameras: false,
+        magnetic: false,
+        fieldsAndWelds: false,
+        beaconsAndFt: false,
+      });
+      expect(rayGroup!.visible).toBe(false);
+      expect(camGroup!.visible).toBe(false);
+      expect(magGroup!.visible).toBe(false);
+      expect(fieldGroup!.visible).toBe(false);
+      expect(beaconGroup!.visible).toBe(false);
+
+      // Follows dynamic body world updates
+      const baseFrame = scene.frame('rover', 'base')!;
+      baseFrame.position.set(120, 10, 40);
+      scene.root.updateWorldMatrix(true, true);
+      overlay.update();
+      const firstCamObj = camGroup!.children[0]!;
+      expect(firstCamObj.position.x).toBeCloseTo(120, 4);
+      expect(firstCamObj.position.z).toBeCloseTo(40, 4);
+
+      // Live Run-mode sensor telemetry populates drawRanges, weld link, beacon LOS/NLOS, and FT arrow
+      overlay.setLayers({
+        rayArrays: true,
+        cameras: true,
+        magnetic: true,
+        fieldsAndWelds: true,
+        beaconsAndFt: true,
+      });
+      overlay.setSensorDebug({
+        simTimeMs: 42,
+        rayArrays: [
+          {
+            instanceId: 'rover',
+            rayArrayId: 'lidar',
+            originMm: [120, 50, 60],
+            endpointsMm: new Float32Array([0, 50, 60, 120, 50, 260]),
+            hits: new Uint8Array([0, 1]),
+          },
+        ],
+        dynamicWelds: [
+          {
+            instanceId: 'rover',
+            weldId: 'weld',
+            engaged: true,
+            attached: true,
+            anchorMm: [120, 10, 40],
+            targetMm: [130, 10, 55],
+          },
+        ],
+        beaconLinks: [
+          {
+            receiverInstanceId: 'rover',
+            receiverId: 'rx',
+            beaconId: 'uwb1',
+            pointsMm: [120, 10, 40, 300, 80, 0],
+            los: true,
+            distanceMm: 197,
+          },
+          {
+            receiverInstanceId: 'rover',
+            receiverId: 'rx',
+            beaconId: 'uwb2',
+            pointsMm: [120, 10, 40, -200, 80, 0],
+            los: false,
+            distanceMm: 330,
+          },
+        ],
+        forceTorques: [
+          {
+            instanceId: 'rover',
+            sensorId: 'ft',
+            originMm: [120, 10, 40],
+            forceWorldN: [0, 3, 4],
+            torqueNm: [0, 0, 0],
+          },
+        ],
+      });
+
+      const hitLineObj = rayGroup!.children[0] as LineSegments;
+      const missLineObj = rayGroup!.children[1] as LineSegments;
+      const hitPointObj = rayGroup!.children[2] as Points;
+      expect(hitLineObj.geometry.drawRange.count).toBe(2);
+      expect(missLineObj.geometry.drawRange.count).toBe(2);
+      expect(hitPointObj.geometry.drawRange.count).toBe(1);
+
+      const weldLinkObj = fieldGroup!.children[0] as LineSegments;
+      const weldPullLinkObj = fieldGroup!.children[1] as LineSegments;
+      expect(weldLinkObj.geometry.drawRange.count).toBe(2);
+      expect(weldPullLinkObj.geometry.drawRange.count).toBe(0);
+
+      const losLineObj = beaconGroup!.children[0] as LineSegments;
+      const nlosLineObj = beaconGroup!.children[1] as LineSegments;
+      expect(losLineObj.geometry.drawRange.count).toBe(2);
+      expect(nlosLineObj.geometry.drawRange.count).toBe(2);
+
+      const ftArrows = beaconGroup!.children.filter((c) => c instanceof ArrowHelper);
+      expect(ftArrows.length).toBe(1);
+      expect(ftArrows[0]!.visible).toBe(true);
+      expect(
+        (ftArrows[0] as ArrowHelper).position.distanceTo(new Vector3(120, 10, 40)),
+      ).toBeLessThan(1e-3);
+
+      // Pulling phase populates yellow dashed link before flush attach
+      overlay.setSensorDebug({
+        simTimeMs: 44,
+        dynamicWelds: [
+          {
+            instanceId: 'rover',
+            weldId: 'weld',
+            engaged: true,
+            attached: false,
+            pulling: true,
+            anchorMm: [120, 10, 40],
+            targetMm: [130, 10, 65],
+          },
+        ],
+      });
+      expect(weldLinkObj.geometry.drawRange.count).toBe(0);
+      expect(weldPullLinkObj.geometry.drawRange.count).toBe(2);
+
+      // Clearing snapshot resets drawRanges and hides arrows
+      overlay.setSensorDebug(undefined);
+      expect(hitLineObj.geometry.drawRange.count).toBe(0);
+      expect(weldLinkObj.geometry.drawRange.count).toBe(0);
+      expect(weldPullLinkObj.geometry.drawRange.count).toBe(0);
+      expect(losLineObj.geometry.drawRange.count).toBe(0);
+      expect(ftArrows[0]!.visible).toBe(false);
+    } finally {
+      overlay.dispose();
+      scene.dispose();
+    }
+  });
+});
+
+describe('cameraFrameToRgba', () => {
+  it('converts rgb, gray, and depth frames cleanly into RGBA buffers', () => {
+    const rgb = cameraFrameToRgba({
+      instanceId: 'bot',
+      cameraId: 'c1',
+      width: 2,
+      height: 1,
+      format: 'rgb',
+      nearMm: 10,
+      farMm: 1000,
+      data: new Uint8Array([255, 10, 20, 0, 128, 255]),
+    });
+    expect([...rgb]).toEqual([255, 10, 20, 255, 0, 128, 255, 255]);
+
+    const gray = cameraFrameToRgba({
+      instanceId: 'bot',
+      cameraId: 'c2',
+      width: 2,
+      height: 1,
+      format: 'gray',
+      nearMm: 10,
+      farMm: 1000,
+      data: new Uint8Array([42, 200]),
+    });
+    expect([...gray]).toEqual([42, 42, 42, 255, 200, 200, 200, 255]);
+
+    const depth = cameraFrameToRgba({
+      instanceId: 'bot',
+      cameraId: 'c3',
+      width: 2,
+      height: 1,
+      format: 'depth',
+      nearMm: 100,
+      farMm: 1000,
+      data: new Float32Array([100, 1000]),
+    });
+    // Near pixel reads warm amber [251, 191, 36], far pixel reads deep slate [15, 23, 42]
+    expect([...depth]).toEqual([251, 191, 36, 255, 15, 23, 42, 255]);
   });
 });

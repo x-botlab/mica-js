@@ -71,6 +71,7 @@
 .mica-scene3d-camera,
 .mica-scene3d-stats,
 .mica-scene3d-placement,
+.mica-scene3d-snap-status,
 .mica-scene3d-error {
   position: absolute;
   display: flex;
@@ -128,6 +129,20 @@
 }
 .mica-scene3d-placement [role='status'] {
   flex-basis: 100%;
+  color: var(--mica-muted);
+}
+.mica-scene3d-snap-status {
+  left: 10px;
+  bottom: 52px;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--mica-text);
+  pointer-events: none;
+  user-select: none;
+}
+.mica-scene3d-snap-hint {
   color: var(--mica-muted);
 }
 .mica-scene3d-wire-info {
@@ -454,6 +469,144 @@
   font-size: 12px;
   margin: 8px 0 0;
 }
+.mica-scene3d-debug-section-title {
+  margin: 10px 0 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--mica-border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mica-muted);
+}
+.mica-scene3d-cam-pip {
+  position: absolute;
+  right: 10px;
+  bottom: 52px;
+  z-index: 4;
+  width: 224px;
+  padding: 6px;
+  border: 1px solid var(--mica-border);
+  border-radius: 6px;
+  background: rgba(15, 18, 24, 0.92);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(6px);
+  color: var(--mica-text);
+  font-size: 11px;
+  display: grid;
+  gap: 5px;
+}
+.mica-scene3d-cam-pip.is-grid {
+  width: 300px;
+}
+.mica-scene3d-cam-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mica-scene3d-cam-select,
+.mica-scene3d-cam-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--mica-text);
+}
+.mica-scene3d-cam-select {
+  background: var(--mica-bg);
+  border: 1px solid var(--mica-border);
+  border-radius: 4px;
+  padding: 2px 4px;
+  text-overflow: ellipsis;
+}
+.mica-scene3d-cam-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.mica-scene3d-cam-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mica-muted);
+  cursor: pointer;
+}
+.mica-scene3d-cam-btn:hover,
+.mica-scene3d-cam-btn[aria-pressed='true'] {
+  color: var(--mica-text);
+  border-color: var(--mica-border);
+  background: rgba(255, 255, 255, 0.06);
+}
+.mica-scene3d-cam-stage {
+  position: relative;
+  width: 100%;
+  max-height: 150px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #0f172a;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+.mica-scene3d-cam-stage > canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+.mica-scene3d-cam-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--mica-muted);
+  font-size: 11px;
+}
+.mica-scene3d-cam-meta {
+  display: flex;
+  justify-content: space-between;
+  color: var(--mica-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.mica-scene3d-cam-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+.mica-scene3d-cam-cell {
+  position: relative;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+  text-align: start;
+}
+.mica-scene3d-cam-cell:hover {
+  border-color: rgba(148, 163, 184, 0.55);
+}
+.mica-scene3d-cam-badge {
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 6px);
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(15, 18, 24, 0.78);
+  color: #f8fafc;
+  font-size: 9px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .mica-scene3d-pose-value {
   flex: 1;
   min-width: 0;
@@ -489,8 +642,17 @@
   padding: 2px 6px;
   font-size: 12px;
   background: var(--mica-bg);
+  color: var(--mica-text);
   border: 1px solid var(--mica-border);
   border-radius: 4px;
+  cursor: pointer;
+}
+.mica-scene3d-physics-presets > button[aria-pressed='true'] {
+  background: var(--mica-active);
+  border-color: var(--mica-accent, var(--mica-border));
+}
+.mica-scene3d .mica-wb-resource-menu > button {
+  justify-content: flex-start;
 }
 
 @container (width < 720px) {

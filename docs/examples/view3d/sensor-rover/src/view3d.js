@@ -15,8 +15,8 @@ function boxMeshData(hx, hy, hz, cx = 0, cy = 0, cz = 0) {
       [cx - hx, cy + hy, cz + hz],
     ],
     triangles: [
-      0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3,
-      0, 4, 3, 4, 7,
+      0, 1, 2, 0, 2, 3, 4, 7, 6, 4, 6, 5, 0, 4, 5, 0, 5, 1, 1, 5, 6, 1, 6, 2, 2, 6, 7, 2, 7, 3, 3,
+      7, 4, 3, 4, 0,
     ],
   };
 }
@@ -200,7 +200,7 @@ export function create(ctx) {
     id: 'arm',
     kind: 'dynamic',
     massKg: 0.12,
-    pose: { positionMm: [0, 18, 60], orientation: IDENTITY },
+    pose: { positionMm: [0, 24, 56], orientation: IDENTITY },
   });
   ctx.addCollider({
     id: 'arm-boom',
@@ -219,7 +219,7 @@ export function create(ctx) {
     parentBody: 'frame',
     childBody: 'arm',
     kind: 'hinge',
-    localPose: { positionMm: [0, 18, 60], orientation: ROT_Y_90 },
+    localPose: { positionMm: [0, 24, 56], orientation: ROT_Y_90 },
     stiffness: 18,
     springRef: 0,
     damping: 1.5,
@@ -232,8 +232,11 @@ export function create(ctx) {
   ctx.addDynamicWeld({
     id: 'magnet',
     body: 'arm',
-    pose: { positionMm: [0, -10, 94], orientation: IDENTITY },
-    maxDistanceMm: 80,
+    pose: { positionMm: [0, -8, 94], orientation: IDENTITY },
+    maxDistanceMm: 85,
+    attachDistanceMm: 6,
+    pullForceN: 10,
+    pullDamping: 4,
   });
 
   // Full P1 + P2 multi-sensor suite

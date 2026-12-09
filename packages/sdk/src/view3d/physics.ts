@@ -18,7 +18,7 @@ import type {
   ModelScalarFieldSample,
   ModelWeldState,
 } from '../fused/model.js';
-import type { View3DPlacement, View3DPoint } from './types.js';
+import type { View3DPlacement, View3DPoint, View3DRasterTexture } from './types.js';
 
 export type PhysicsRuntimeErrorCode =
   | 'physics/unknown-handle'
@@ -38,6 +38,76 @@ export class PhysicsRuntimeError extends Error {
       this.instanceId = instanceId;
     }
   }
+}
+
+export interface PhysicsSensorDebugCameraRef {
+  readonly instanceId: string;
+  readonly cameraId: string;
+}
+
+export interface PhysicsSensorDebugRequest {
+  readonly rayArrays?: boolean;
+  readonly dynamicWelds?: boolean;
+  readonly beacons?: boolean;
+  readonly forceTorque?: boolean;
+  readonly cameras?: readonly PhysicsSensorDebugCameraRef[];
+}
+
+export interface PhysicsSensorDebugRayArray {
+  readonly instanceId: string;
+  readonly rayArrayId: string;
+  readonly originMm: readonly [number, number, number];
+  /** Packed hit/max-range endpoints in world mm (`[x, y, z] × rayCount`). */
+  readonly endpointsMm: Float32Array;
+  readonly hits: Uint8Array;
+}
+
+export interface PhysicsSensorDebugWeld {
+  readonly instanceId: string;
+  readonly weldId: string;
+  readonly engaged: boolean;
+  readonly attached: boolean;
+  readonly pulling?: boolean;
+  readonly anchorMm: readonly [number, number, number];
+  readonly targetMm?: readonly [number, number, number];
+}
+
+export interface PhysicsSensorDebugBeaconLink {
+  readonly receiverInstanceId: string;
+  readonly receiverId: string;
+  readonly beaconId: string;
+  /** Packed line segment endpoints `[rxX, rxY, rxZ, bxX, bxY, bxZ]` in world mm. */
+  readonly pointsMm: readonly [number, number, number, number, number, number];
+  readonly los: boolean;
+  readonly distanceMm: number;
+}
+
+export interface PhysicsSensorDebugForceTorque {
+  readonly instanceId: string;
+  readonly sensorId: string;
+  readonly originMm: readonly [number, number, number];
+  readonly forceWorldN: readonly [number, number, number];
+  readonly torqueNm: readonly [number, number, number];
+}
+
+export interface PhysicsSensorDebugCameraFrame {
+  readonly instanceId: string;
+  readonly cameraId: string;
+  readonly width: number;
+  readonly height: number;
+  readonly format: 'gray' | 'rgb' | 'depth';
+  readonly nearMm: number;
+  readonly farMm: number;
+  readonly data: Uint8Array | Float32Array;
+}
+
+export interface PhysicsSensorDebugSnapshot {
+  readonly simTimeMs: number;
+  readonly rayArrays?: readonly PhysicsSensorDebugRayArray[];
+  readonly dynamicWelds?: readonly PhysicsSensorDebugWeld[];
+  readonly beaconLinks?: readonly PhysicsSensorDebugBeaconLink[];
+  readonly forceTorques?: readonly PhysicsSensorDebugForceTorque[];
+  readonly cameras?: readonly PhysicsSensorDebugCameraFrame[];
 }
 
 export interface PhysicsWorldPoseFrame {
@@ -66,6 +136,7 @@ export interface CompiledPhysicsScene {
   readonly config: ResolvedScene3DPhysicsConfig;
   readonly placements: ReadonlyMap<string, View3DPlacement>;
   readonly simulationSeed?: number;
+  readonly groundRaster?: View3DRasterTexture;
 }
 
 export interface PhysicsWorld {
@@ -91,6 +162,7 @@ export interface PhysicsWorld {
     out?: Float32Array,
     options?: { readonly includeDebug?: boolean },
   ): PhysicsWorldPoseFrame;
+  snapshotSensorDebug?(request: PhysicsSensorDebugRequest): PhysicsSensorDebugSnapshot;
   reset(): void;
   dispose(): void;
 }

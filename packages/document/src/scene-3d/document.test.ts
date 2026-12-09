@@ -426,6 +426,109 @@ describe('module scene document', () => {
     });
   });
 
+  it('validates and resolves ground.texture with defaults and range checks', () => {
+    const withTexture = openScene3D({
+      ...empty,
+      physics: {
+        ground: {
+          enabled: true,
+          texture: { src: 'data:image/png;base64,iVBOR' },
+        },
+      },
+    });
+    expect(withTexture).toMatchObject({ ok: true, diagnostics: [] });
+    expect(resolveScene3DPhysics(documentOf(withTexture).physics).ground.texture).toEqual({
+      src: 'data:image/png;base64,iVBOR',
+      sizeMm: [1000, 1000],
+      repeat: false,
+    });
+
+    const withCustom = openScene3D({
+      ...empty,
+      physics: {
+        ground: {
+          texture: { src: 'https://example.com/track.png', sizeMm: [1800, 1200], repeat: true },
+        },
+      },
+    });
+    expect(withCustom).toMatchObject({ ok: true, diagnostics: [] });
+    expect(resolveScene3DPhysics(documentOf(withCustom).physics).ground.texture).toEqual({
+      src: 'https://example.com/track.png',
+      sizeMm: [1800, 1200],
+      repeat: true,
+    });
+
+    const badTexture = openScene3D({
+      ...empty,
+      physics: {
+        ground: {
+          texture: {
+            src: '   ',
+            sizeMm: [0, -10] as unknown as [number, number],
+            repeat: 'yes' as unknown as boolean,
+          },
+        },
+      },
+    });
+    expect(badTexture).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'physics/invalid-config', pointer: '/physics/ground/texture/src' },
+        { code: 'physics/invalid-config', pointer: '/physics/ground/texture/sizeMm' },
+        { code: 'physics/invalid-config', pointer: '/physics/ground/texture/repeat' },
+      ],
+    });
+
+    const withAsset = openScene3D({
+      ...empty,
+      physics: {
+        ground: {
+          texture: {
+            assetId: 'asset-track-1',
+            name: 'track.png',
+            sizeMm: [640, 420],
+            repeat: true,
+          },
+        },
+      },
+    });
+    expect(withAsset).toMatchObject({ ok: true, diagnostics: [] });
+    expect(resolveScene3DPhysics(documentOf(withAsset).physics).ground.texture).toEqual({
+      assetId: 'asset-track-1',
+      name: 'track.png',
+      sizeMm: [640, 420],
+      repeat: true,
+    });
+
+    expect(
+      openScene3D({
+        ...empty,
+        physics: {
+          ground: {
+            texture: { sizeMm: [640, 420] } as unknown as { src: string },
+          },
+        },
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [{ code: 'physics/invalid-config', pointer: '/physics/ground/texture' }],
+    });
+
+    expect(
+      openScene3D({
+        ...empty,
+        physics: {
+          ground: {
+            texture: { assetId: 'asset-track-1', src: 'data:image/png;base64,iVBOR' },
+          },
+        },
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [{ code: 'physics/invalid-config', pointer: '/physics/ground/texture' }],
+    });
+  });
+
   it('persists optional instance.viewLayout without polluting undo/redo history', () => {
     const baseDoc = documentOf(openScene3D(example));
     const targetId = baseDoc.instances[0]!.id;

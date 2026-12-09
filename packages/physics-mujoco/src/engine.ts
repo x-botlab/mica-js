@@ -32,6 +32,13 @@ import {
   type CompiledPhysicsScene,
   type PhysicsEngine,
   type PhysicsExternalWrench,
+  type PhysicsSensorDebugBeaconLink,
+  type PhysicsSensorDebugCameraFrame,
+  type PhysicsSensorDebugForceTorque,
+  type PhysicsSensorDebugRayArray,
+  type PhysicsSensorDebugRequest,
+  type PhysicsSensorDebugSnapshot,
+  type PhysicsSensorDebugWeld,
   type PhysicsWorld,
 } from '@mica-js/sdk/view3d';
 import {
@@ -43,23 +50,29 @@ import {
 import {
   renderCameraFrame,
   scanRayArray,
+  scanRayArrayDebug,
   type CompiledCameraGeom,
+  type GroundCameraConfig,
   type LiveCameraEntry,
   type LiveRayArrayEntry,
 } from './camera.js';
 import {
   buildOpticalSampler,
+  sampleGroundSurface,
   sampleRasterTexture,
+  type CompiledGroundOpticalTexture,
   type CompiledOpticalSampler,
 } from './optical.js';
 import {
   evaluateBeaconReceiver,
+  evaluateBeaconReceiverDebugLinks,
   evaluateMagneticSensor,
   evaluateScalarSensor,
   readAttachmentWorldMicaM,
   readGnssSample,
   rotateVecByXyzw,
   stepGnssEntry,
+  type BeaconLosCheck,
   type LiveBeaconReceiverEntry,
   type LiveBeaconSource,
   type LiveGnssState,
@@ -160,57 +173,101 @@ function rotateVecByWxyz(
   ];
 }
 
-function pointToGeomSurfaceM(
+function closestPointOnGeomM(
   pxJ: number,
   pyJ: number,
   pzJ: number,
   geom: CompiledCameraGeom,
   geomXpos: Float64Array,
   geomXmat: Float64Array,
-): number {
+): { readonly distM: number; readonly pointJ: readonly [number, number, number] } {
   const g3 = geom.mjGeomId * 3;
   const g9 = geom.mjGeomId * 9;
-  const dx = pxJ - (geomXpos[g3] ?? 0);
-  const dy = pyJ - (geomXpos[g3 + 1] ?? 0);
-  const dz = pzJ - (geomXpos[g3 + 2] ?? 0);
-  const lx =
-    (geomXmat[g9] ?? 1) * dx +
-    (geomXmat[g9 + 3] ?? 0) * dy +
-    (geomXmat[g9 + 6] ?? 0) * dz -
-    geom.centerOffsetJ[0];
-  const ly =
-    (geomXmat[g9 + 1] ?? 0) * dx +
-    (geomXmat[g9 + 4] ?? 1) * dy +
-    (geomXmat[g9 + 7] ?? 0) * dz -
-    geom.centerOffsetJ[1];
-  const lz =
-    (geomXmat[g9 + 2] ?? 0) * dx +
-    (geomXmat[g9 + 5] ?? 0) * dy +
-    (geomXmat[g9 + 8] ?? 1) * dz -
-    geom.centerOffsetJ[2];
+  const gx = geomXpos[g3] ?? 0;
+  const gy = geomXpos[g3 + 1] ?? 0;
+  const gz = geomXpos[g3 + 2] ?? 0;
+  const r00 = geomXmat[g9] ?? 1;
+  const r01 = geomXmat[g9 + 1] ?? 0;
+  const r02 = geomXmat[g9 + 2] ?? 0;
+  const r10 = geomXmat[g9 + 3] ?? 0;
+  const r11 = geomXmat[g9 + 4] ?? 1;
+  const r12 = geomXmat[g9 + 5] ?? 0;
+  const r20 = geomXmat[g9 + 6] ?? 0;
+  const r21 = geomXmat[g9 + 7] ?? 0;
+  const r22 = geomXmat[g9 + 8] ?? 1;
+
+  const dx = pxJ - gx;
+  const dy = pyJ - gy;
+  const dz = pzJ - gz;
+  const lx = r00 * dx + r10 * dy + r20 * dz - geom.centerOffsetJ[0];
+  const ly = r01 * dx + r11 * dy + r21 * dz - geom.centerOffsetJ[1];
+  const lz = r02 * dx + r12 * dy + r22 * dz - geom.centerOffsetJ[2];
+
+  let cxL = lx;
+  let cyL = ly;
+  let czL = lz;
+  let distM = 0;
 
   const shape = geom.shape;
   switch (shape.kind) {
     case 'box': {
       const [hx, hy, hz] = shape.halfExtentsJ;
-      return Math.hypot(
-        Math.max(0, Math.abs(lx) - hx),
-        Math.max(0, Math.abs(ly) - hy),
-        Math.max(0, Math.abs(lz) - hz),
-      );
+      cxL = Math.max(-hx, Math.min(hx, lx));
+      cyL = Math.max(-hy, Math.min(hy, ly));
+      czL = Math.max(-hz, Math.min(hz, lz));
+      distM = Math.hypot(lx - cxL, ly - cyL, lz - czL);
+      break;
     }
-    case 'sphere':
-      return Math.max(0, Math.hypot(lx, ly, lz) - shape.radiusM);
+    case 'sphere': {
+      const r = Math.hypot(lx, ly, lz);
+      if (r > shape.radiusM && r > 1e-12) {
+        const s = shape.radiusM / r;
+        cxL = lx * s;
+        cyL = ly * s;
+        czL = lz * s;
+        distM = r - shape.radiusM;
+      }
+      break;
+    }
     case 'cylinder': {
-      const dr = Math.max(0, Math.hypot(lx, ly) - shape.radiusM);
-      const dz2 = Math.max(0, Math.abs(lz) - shape.halfLengthM);
-      return Math.hypot(dr, dz2);
+      czL = Math.max(-shape.halfLengthM, Math.min(shape.halfLengthM, lz));
+      const rad = Math.hypot(lx, ly);
+      if (rad > shape.radiusM && rad > 1e-12) {
+        const s = shape.radiusM / rad;
+        cxL = lx * s;
+        cyL = ly * s;
+      }
+      distM = Math.hypot(lx - cxL, ly - cyL, lz - czL);
+      break;
     }
     case 'capsule': {
-      const cz = Math.max(-shape.halfLengthM, Math.min(shape.halfLengthM, lz));
-      return Math.max(0, Math.hypot(lx, ly, lz - cz) - shape.radiusM);
+      const segZ = Math.max(-shape.halfLengthM, Math.min(shape.halfLengthM, lz));
+      const rx = lx;
+      const ry = ly;
+      const rz = lz - segZ;
+      const r = Math.hypot(rx, ry, rz);
+      if (r > shape.radiusM && r > 1e-12) {
+        const s = shape.radiusM / r;
+        cxL = rx * s;
+        cyL = ry * s;
+        czL = segZ + rz * s;
+        distM = r - shape.radiusM;
+      }
+      break;
     }
   }
+
+  const ux = cxL + geom.centerOffsetJ[0];
+  const uy = cyL + geom.centerOffsetJ[1];
+  const uz = czL + geom.centerOffsetJ[2];
+  return {
+    distM,
+    pointJ: [
+      gx + r00 * ux + r01 * uy + r02 * uz,
+      gy + r10 * ux + r11 * uy + r12 * uz,
+      gz + r20 * ux + r21 * uy + r22 * uz,
+    ],
+  };
 }
 
 interface DynamicWeldCandidateRuntime {
@@ -224,13 +281,18 @@ interface DynamicWeldRuntime {
   readonly mjBodyId: number;
   readonly pose: Scene3DPose;
   readonly maxDistanceM: number;
+  readonly attachDistanceM: number;
+  readonly pullForceN: number;
+  readonly pullDamping: number;
   readonly candidates: readonly DynamicWeldCandidateRuntime[];
   engaged: boolean;
   activeCandidate: DynamicWeldCandidateRuntime | undefined;
+  pullingCandidate: DynamicWeldCandidateRuntime | undefined;
 }
 
 interface ForceTorqueRuntime {
   readonly meta: CompiledMjcfForceTorqueSensor;
+  readonly mjBodyId: number;
   readonly forceAdr: number;
   readonly torqueAdr: number;
   readonly seed: number;
@@ -387,6 +449,22 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         );
       }
 
+      const groundTexture: CompiledGroundOpticalTexture | undefined =
+        scene.config.ground.enabled &&
+        scene.config.ground.texture !== undefined &&
+        scene.groundRaster !== undefined
+          ? {
+              raster: scene.groundRaster,
+              sizeMm: scene.config.ground.texture.sizeMm,
+              repeat: scene.config.ground.texture.repeat,
+            }
+          : undefined;
+      const groundCameraConfig: GroundCameraConfig = {
+        enabled: scene.config.ground.enabled,
+        yM: scene.config.ground.yMm / 1000,
+        ...(groundTexture === undefined ? {} : { texture: groundTexture }),
+      };
+
       const pathsByChannel = new Map<string, LiveMagneticPathSource[]>();
       for (const p of compiled.magneticPaths) {
         const list = pathsByChannel.get(p.channel) ?? [];
@@ -500,6 +578,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         const seed = hashSeed(baseSeed, ft.instanceId, `ft:${ft.sensorId}`);
         ftSensorMap.set(`${ft.instanceId}\u0000${ft.sensorId}`, {
           meta: ft,
+          mjBodyId: resolveBodyId(ft.bodyMjName),
           forceAdr: model.sensor_adr[fId] as number,
           torqueAdr: model.sensor_adr[tId] as number,
           seed,
@@ -521,9 +600,13 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
           mjBodyId: resolveBodyId(dw.bodyMjName),
           pose: dw.pose,
           maxDistanceM: dw.maxDistanceMm / 1000,
+          attachDistanceM: dw.attachDistanceMm / 1000,
+          pullForceN: dw.pullForceN,
+          pullDamping: dw.pullDamping,
           candidates,
           engaged: false,
           activeCandidate: undefined,
+          pullingCandidate: undefined,
         });
       }
 
@@ -586,14 +669,17 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         });
       }
 
-      function tryAttachDynamicWeld(entry: DynamicWeldRuntime): boolean {
-        if (
-          !entry.engaged ||
-          entry.activeCandidate !== undefined ||
-          entry.candidates.length === 0
-        ) {
-          return false;
-        }
+      function findNearestWeldCandidate(
+        entry: DynamicWeldRuntime,
+        maxRangeM: number,
+      ):
+        | {
+            readonly candidate: DynamicWeldCandidateRuntime;
+            readonly distM: number;
+            readonly anchorJ: readonly [number, number, number];
+            readonly surfacePointJ: readonly [number, number, number];
+          }
+        | undefined {
         const xpos = data.xpos as Float64Array;
         const xquat = data.xquat as Float64Array;
         const geomXpos = data.geom_xpos as Float64Array;
@@ -604,32 +690,150 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         const wzJ = weldWorld.posM[1];
 
         let bestCand: DynamicWeldCandidateRuntime | undefined;
-        let bestDist = entry.maxDistanceM;
+        let bestDist = maxRangeM;
+        let bestPointJ: readonly [number, number, number] = [wxJ, wyJ, wzJ];
         for (const cand of entry.candidates) {
           if (attachedTargetBodyIds.has(cand.mjBodyId)) continue;
           const bodyGeoms = geomsByBodyId.get(cand.mjBodyId);
           let minDist: number;
+          let candPointJ: readonly [number, number, number];
           if (bodyGeoms !== undefined && bodyGeoms.length > 0) {
             minDist = Infinity;
+            candPointJ = [wxJ, wyJ, wzJ];
             for (const geom of bodyGeoms) {
-              const d = pointToGeomSurfaceM(wxJ, wyJ, wzJ, geom, geomXpos, geomXmat);
-              if (d < minDist) minDist = d;
+              const res = closestPointOnGeomM(wxJ, wyJ, wzJ, geom, geomXpos, geomXmat);
+              if (res.distM < minDist) {
+                minDist = res.distM;
+                candPointJ = res.pointJ;
+              }
             }
           } else {
             const p = cand.mjBodyId * 3;
-            minDist = Math.hypot(
-              wxJ - (xpos[p] ?? 0),
-              wyJ - (xpos[p + 1] ?? 0),
-              wzJ - (xpos[p + 2] ?? 0),
-            );
+            const bx = xpos[p] ?? 0;
+            const by = xpos[p + 1] ?? 0;
+            const bz = xpos[p + 2] ?? 0;
+            minDist = Math.hypot(wxJ - bx, wyJ - by, wzJ - bz);
+            candPointJ = [bx, by, bz];
           }
           if (minDist <= bestDist) {
             bestDist = minDist;
             bestCand = cand;
+            bestPointJ = candPointJ;
           }
         }
-        if (bestCand === undefined) return false;
+        if (bestCand === undefined) return undefined;
+        return {
+          candidate: bestCand,
+          distM: bestDist,
+          anchorJ: [wxJ, wyJ, wzJ],
+          surfacePointJ: bestPointJ,
+        };
+      }
 
+      function applyDynamicWeldPullForces(): void {
+        const xfrc = data.xfrc_applied as Float64Array;
+        const xipos = data.xipos as Float64Array;
+        const cvel = data.cvel as Float64Array | undefined;
+        for (const entry of dynamicWeldMap.values()) {
+          if (!entry.engaged || entry.activeCandidate !== undefined || entry.pullForceN <= 0) {
+            entry.pullingCandidate = undefined;
+            continue;
+          }
+          const hit = findNearestWeldCandidate(entry, entry.maxDistanceM);
+          if (hit === undefined) {
+            entry.pullingCandidate = undefined;
+            continue;
+          }
+          entry.pullingCandidate = hit.candidate;
+
+          let dx = hit.anchorJ[0] - hit.surfacePointJ[0];
+          let dy = hit.anchorJ[1] - hit.surfacePointJ[1];
+          let dz = hit.anchorJ[2] - hit.surfacePointJ[2];
+          let len = Math.hypot(dx, dy, dz);
+          if (len < 1e-6) {
+            const tp = hit.candidate.mjBodyId * 3;
+            const xpos = data.xpos as Float64Array;
+            dx = hit.anchorJ[0] - (xpos[tp] ?? 0);
+            dy = hit.anchorJ[1] - (xpos[tp + 1] ?? 0);
+            dz = hit.anchorJ[2] - (xpos[tp + 2] ?? 0);
+            len = Math.hypot(dx, dy, dz);
+          }
+          if (len < 1e-6) continue;
+          const nx = dx / len;
+          const ny = dy / len;
+          const nz = dz / len;
+
+          const r0 = Math.max(0.015, entry.maxDistanceM * 0.65);
+          const normDist = hit.distM / r0;
+          const pullMag = entry.pullForceN / (1 + normDist * normDist);
+
+          let fx = nx * pullMag;
+          let fy = ny * pullMag;
+          let fz = nz * pullMag;
+
+          if (entry.pullDamping > 0 && cvel !== undefined) {
+            const tc = hit.candidate.mjBodyId * 6;
+            const wc = entry.mjBodyId * 6;
+            const rvx = (cvel[tc + 3] ?? 0) - (cvel[wc + 3] ?? 0);
+            const rvy = (cvel[tc + 4] ?? 0) - (cvel[wc + 4] ?? 0);
+            const rvz = (cvel[tc + 5] ?? 0) - (cvel[wc + 5] ?? 0);
+            fx -= entry.pullDamping * rvx;
+            fy -= entry.pullDamping * rvy;
+            fz -= entry.pullDamping * rvz;
+          }
+
+          const maxF = entry.pullForceN * 1.5;
+          const fMag = Math.hypot(fx, fy, fz);
+          if (fMag > maxF && fMag > 1e-9) {
+            const clampScale = maxF / fMag;
+            fx *= clampScale;
+            fy *= clampScale;
+            fz *= clampScale;
+          }
+
+          const tBase = hit.candidate.mjBodyId * 6;
+          xfrc[tBase + 0] = (xfrc[tBase + 0] ?? 0) + fx;
+          xfrc[tBase + 1] = (xfrc[tBase + 1] ?? 0) + fy;
+          xfrc[tBase + 2] = (xfrc[tBase + 2] ?? 0) + fz;
+
+          if (entry.mjBodyId > 0) {
+            const wBase = entry.mjBodyId * 6;
+            const wp = entry.mjBodyId * 3;
+            xfrc[wBase + 0] = (xfrc[wBase + 0] ?? 0) - fx;
+            xfrc[wBase + 1] = (xfrc[wBase + 1] ?? 0) - fy;
+            xfrc[wBase + 2] = (xfrc[wBase + 2] ?? 0) - fz;
+            const rx = hit.anchorJ[0] - (xipos[wp] ?? 0);
+            const ry = hit.anchorJ[1] - (xipos[wp + 1] ?? 0);
+            const rz = hit.anchorJ[2] - (xipos[wp + 2] ?? 0);
+            xfrc[wBase + 3] = (xfrc[wBase + 3] ?? 0) - (ry * fz - rz * fy);
+            xfrc[wBase + 4] = (xfrc[wBase + 4] ?? 0) - (rz * fx - rx * fz);
+            xfrc[wBase + 5] = (xfrc[wBase + 5] ?? 0) - (rx * fy - ry * fx);
+          }
+        }
+      }
+
+      function tryAttachDynamicWeld(entry: DynamicWeldRuntime): boolean {
+        if (
+          !entry.engaged ||
+          entry.activeCandidate !== undefined ||
+          entry.candidates.length === 0
+        ) {
+          return false;
+        }
+        const hit = findNearestWeldCandidate(entry, entry.maxDistanceM);
+        if (hit === undefined) {
+          entry.pullingCandidate = undefined;
+          return false;
+        }
+        if (hit.distM > entry.attachDistanceM) {
+          entry.pullingCandidate = entry.pullForceN > 0 ? hit.candidate : undefined;
+          return false;
+        }
+
+        const bestCand = hit.candidate;
+        entry.pullingCandidate = undefined;
+        const xpos = data.xpos as Float64Array;
+        const xquat = data.xquat as Float64Array;
         const b1p = entry.mjBodyId * 3;
         const b1q = entry.mjBodyId * 4;
         const b2p = bestCand.mjBodyId * 3;
@@ -689,6 +893,20 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
       const cfBuffer: DoubleBuffer = new mj.DoubleBuffer(6);
       const rayGeomBuffer: IntBuffer = new mj.IntBuffer(1);
       const rayNormalBuffer: DoubleBuffer = new mj.DoubleBuffer(3);
+      const beaconLosCheck: BeaconLosCheck = (originJ, dirJ, distM, rxBodyId) => {
+        const hitDist = mj.mj_ray(
+          model,
+          data,
+          originJ,
+          dirJ,
+          [1, 1, 1, 1, 1, 1],
+          true,
+          rxBodyId,
+          rayGeomBuffer,
+          rayNormalBuffer,
+        );
+        return hitDist < 0 || hitDist >= distM - 0.02;
+      };
       const contactForces = new Map<number, number>();
       const activeContacts: {
         readonly posMm: readonly [number, number, number];
@@ -839,6 +1057,9 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             opt.timestep = nextTimestep;
             lastTimestep = nextTimestep;
           }
+          if (dynamicWeldMap.size > 0) {
+            applyDynamicWeldPullForces();
+          }
           for (let i = 0; i < substeps; i += 1) {
             mj.mj_step(model, data);
           }
@@ -935,6 +1156,171 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             contactForcesOut[cBase + 6] = c.forceN;
           }
           return { bodyPoses, bodyComs, contactForces: contactForcesOut };
+        },
+        snapshotSensorDebug(request: PhysicsSensorDebugRequest): PhysicsSensorDebugSnapshot {
+          requireAlive();
+          const xpos = data.xpos as Float64Array;
+          const xquat = data.xquat as Float64Array;
+          const geomXpos = data.geom_xpos as Float64Array;
+          const geomXmat = data.geom_xmat as Float64Array;
+          const ground = groundCameraConfig;
+
+          let rayArraysOut: PhysicsSensorDebugRayArray[] | undefined;
+          if (request.rayArrays && rayArrayMap.size > 0) {
+            rayArraysOut = [];
+            for (const [key, entry] of rayArrayMap) {
+              const sep = key.indexOf('\u0000');
+              const instanceId = key.slice(0, sep);
+              const rayArrayId = key.slice(sep + 1);
+              const scan = scanRayArrayDebug(
+                entry,
+                cameraGeoms,
+                ground,
+                xpos,
+                xquat,
+                geomXpos,
+                geomXmat,
+              );
+              rayArraysOut.push({
+                instanceId,
+                rayArrayId,
+                originMm: scan.originMm,
+                endpointsMm: scan.endpointsMm,
+                hits: scan.hits,
+              });
+            }
+          }
+
+          let dynamicWeldsOut: PhysicsSensorDebugWeld[] | undefined;
+          if (request.dynamicWelds && dynamicWeldMap.size > 0) {
+            dynamicWeldsOut = [];
+            for (const [key, entry] of dynamicWeldMap) {
+              const sep = key.indexOf('\u0000');
+              const instanceId = key.slice(0, sep);
+              const weldId = key.slice(sep + 1);
+              const anchorWorld = readAttachmentWorldMicaM(xpos, xquat, entry.mjBodyId, entry.pose);
+              const anchorMm: readonly [number, number, number] = [
+                anchorWorld.posM[0] * 1000,
+                anchorWorld.posM[1] * 1000,
+                anchorWorld.posM[2] * 1000,
+              ];
+              const attached = entry.activeCandidate !== undefined;
+              const pulling = !attached && entry.engaged && entry.pullingCandidate !== undefined;
+              const linkCand =
+                entry.activeCandidate ?? (pulling ? entry.pullingCandidate : undefined);
+              let targetMm: readonly [number, number, number] | undefined;
+              if (linkCand !== undefined) {
+                const pBase = linkCand.mjBodyId * 3;
+                targetMm = mujocoPointToMica([
+                  xpos[pBase] ?? 0,
+                  xpos[pBase + 1] ?? 0,
+                  xpos[pBase + 2] ?? 0,
+                ]);
+              }
+              dynamicWeldsOut.push({
+                instanceId,
+                weldId,
+                engaged: entry.engaged,
+                attached,
+                ...(pulling ? { pulling: true } : {}),
+                anchorMm,
+                ...(targetMm === undefined ? {} : { targetMm }),
+              });
+            }
+          }
+
+          let beaconLinksOut: PhysicsSensorDebugBeaconLink[] | undefined;
+          if (request.beacons && beaconReceiverMap.size > 0) {
+            beaconLinksOut = [];
+            for (const [key, rx] of beaconReceiverMap) {
+              const sep = key.indexOf('\u0000');
+              const receiverInstanceId = key.slice(0, sep);
+              const receiverId = key.slice(sep + 1);
+              evaluateBeaconReceiverDebugLinks(
+                receiverInstanceId,
+                receiverId,
+                rx,
+                beaconsByChannel,
+                xpos,
+                xquat,
+                beaconLosCheck,
+                beaconLinksOut,
+              );
+            }
+          }
+
+          let forceTorquesOut: PhysicsSensorDebugForceTorque[] | undefined;
+          if (request.forceTorque && ftSensorMap.size > 0) {
+            forceTorquesOut = [];
+            const s = data.sensordata as Float64Array;
+            for (const entry of ftSensorMap.values()) {
+              const fBase = mujocoVectorToMica([
+                s[entry.forceAdr] ?? 0,
+                s[entry.forceAdr + 1] ?? 0,
+                s[entry.forceAdr + 2] ?? 0,
+              ]);
+              const tBase = mujocoVectorToMica([
+                s[entry.torqueAdr] ?? 0,
+                s[entry.torqueAdr + 1] ?? 0,
+                s[entry.torqueAdr + 2] ?? 0,
+              ]);
+              const sensorWorld = readAttachmentWorldMicaM(
+                xpos,
+                xquat,
+                entry.mjBodyId,
+                entry.meta.pose,
+              );
+              const forceWorldN = rotateVecByXyzw(sensorWorld.quat, fBase);
+              forceTorquesOut.push({
+                instanceId: entry.meta.instanceId,
+                sensorId: entry.meta.sensorId,
+                originMm: [
+                  sensorWorld.posM[0] * 1000,
+                  sensorWorld.posM[1] * 1000,
+                  sensorWorld.posM[2] * 1000,
+                ],
+                forceWorldN,
+                torqueNm: tBase,
+              });
+            }
+          }
+
+          let camerasOut: PhysicsSensorDebugCameraFrame[] | undefined;
+          if (request.cameras !== undefined && request.cameras.length > 0 && cameraMap.size > 0) {
+            camerasOut = [];
+            for (const ref of request.cameras) {
+              const entry = cameraMap.get(`${ref.instanceId}\u0000${ref.cameraId}`);
+              if (entry === undefined) continue;
+              const frame = renderCameraFrame(
+                entry,
+                cameraGeoms,
+                ground,
+                xpos,
+                xquat,
+                geomXpos,
+                geomXmat,
+              );
+              camerasOut.push({
+                instanceId: ref.instanceId,
+                cameraId: ref.cameraId,
+                width: frame.width,
+                height: frame.height,
+                format: frame.format,
+                nearMm: entry.nearMm,
+                farMm: entry.farMm,
+                data: frame.data,
+              });
+            }
+          }
+
+          return {
+            simTimeMs: 0,
+            ...(rayArraysOut === undefined ? {} : { rayArrays: rayArraysOut }),
+            ...(dynamicWeldsOut === undefined ? {} : { dynamicWelds: dynamicWeldsOut }),
+            ...(beaconLinksOut === undefined ? {} : { beaconLinks: beaconLinksOut }),
+            ...(forceTorquesOut === undefined ? {} : { forceTorques: forceTorquesOut }),
+            ...(camerasOut === undefined ? {} : { cameras: camerasOut }),
+          };
         },
         readImu(instanceId, imuId): ModelImuSample {
           requireAlive();
@@ -1047,7 +1433,23 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             const sampler = hitGeomId >= 0 ? opticalSurfaceByGeomId.get(hitGeomId) : undefined;
             let reflectance: number | undefined;
             let color: readonly [number, number, number] | undefined;
-            if (sampler !== undefined) {
+            if (hitGeomId === groundGeomId && groundTexture !== undefined) {
+              const hitX = origin[0]! + distM * worldDirJ[0];
+              const hitY = origin[1]! + distM * worldDirJ[1];
+              const hitZ = origin[2]! + distM * worldDirJ[2];
+              const [hitXMicaMm, , hitZMicaMm] = mujocoPointToMica([hitX, hitY, hitZ]);
+              const sampled = sampleGroundSurface(
+                groundTexture,
+                hitXMicaMm,
+                hitZMicaMm,
+                undefined,
+                undefined,
+              );
+              if (sampled !== undefined) {
+                reflectance = sampled.reflectance;
+                color = sampled.color;
+              }
+            } else if (sampler !== undefined) {
               if (sampler.map !== undefined && sampler.sizeMm !== undefined) {
                 const hitX = origin[0]! + distM * worldDirJ[0];
                 const hitY = origin[1]! + distM * worldDirJ[1];
@@ -1185,7 +1587,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
           return renderCameraFrame(
             entry,
             cameraGeoms,
-            { enabled: scene.config.ground.enabled, yM: scene.config.ground.yMm / 1000 },
+            groundCameraConfig,
             data.xpos as Float64Array,
             data.xquat as Float64Array,
             data.geom_xpos as Float64Array,
@@ -1205,7 +1607,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
           return scanRayArray(
             entry,
             cameraGeoms,
-            { enabled: scene.config.ground.enabled, yM: scene.config.ground.yMm / 1000 },
+            groundCameraConfig,
             data.xpos as Float64Array,
             data.xquat as Float64Array,
             data.geom_xpos as Float64Array,
@@ -1258,6 +1660,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
           }
           entry.engaged = engaged;
           if (!engaged) {
+            entry.pullingCandidate = undefined;
             if (entry.activeCandidate !== undefined) {
               (data.eq_active as Uint8Array)[entry.activeCandidate.eqId] = 0;
               attachedTargetBodyIds.delete(entry.activeCandidate.mjBodyId);
@@ -1313,20 +1716,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             beaconsByChannel,
             data.xpos as Float64Array,
             data.xquat as Float64Array,
-            (originJ, dirJ, distM, rxBodyId) => {
-              const hitDist = mj.mj_ray(
-                model,
-                data,
-                originJ,
-                dirJ,
-                [1, 1, 1, 1, 1, 1],
-                true,
-                rxBodyId,
-                rayGeomBuffer,
-                rayNormalBuffer,
-              );
-              return hitDist < 0 || hitDist >= distM - 0.02;
-            },
+            beaconLosCheck,
           );
         },
         reset() {
@@ -1336,6 +1726,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
               (data.eq_active as Uint8Array)[entry.activeCandidate.eqId] = 0;
               entry.activeCandidate = undefined;
             }
+            entry.pullingCandidate = undefined;
             entry.engaged = false;
           }
           attachedTargetBodyIds.clear();
