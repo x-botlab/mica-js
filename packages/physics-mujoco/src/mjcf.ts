@@ -11,11 +11,13 @@ import {
   type View3DBody,
   type View3DCollider,
   type View3DColliderShape,
+  type View3DForceTorqueSensor,
   type View3DImu,
   type View3DJoint,
   type View3DOpticalSurface,
   type View3DPlacement,
   type View3DPoint,
+  type View3DScalarFalloff,
 } from '@mica-js/sdk/view3d';
 import type { CompiledCameraGeomShape } from './camera.js';
 
@@ -29,7 +31,7 @@ export interface CompiledMjcfJoint {
   readonly instanceId: string;
   readonly jointId: string;
   readonly mjName: string;
-  readonly kind: 'hinge' | 'slide';
+  readonly kind: 'hinge' | 'slide' | 'ball';
 }
 
 export interface CompiledMjcfActuator {
@@ -140,6 +142,84 @@ export interface CompiledMjcfCameraGeom {
   readonly centerOffsetJ: readonly [number, number, number];
 }
 
+export interface CompiledMjcfRayArray {
+  readonly instanceId: string;
+  readonly rayArrayId: string;
+  readonly bodyMjName: string;
+  readonly pose: Scene3DPose;
+  readonly azimuthDeg: readonly number[];
+  readonly elevationDeg: readonly number[];
+  readonly maxRangeMm: number;
+  readonly noiseStdMm: number;
+}
+
+export interface CompiledMjcfForceTorqueSensor {
+  readonly instanceId: string;
+  readonly sensorId: string;
+  readonly siteName: string;
+  readonly forceSensor: string;
+  readonly torqueSensor: string;
+  readonly noise?: View3DForceTorqueSensor['noise'];
+}
+
+export interface CompiledMjcfDynamicWeldCandidate {
+  readonly instanceId: string;
+  readonly bodyId: string;
+  readonly bodyMjName: string;
+  readonly eqName: string;
+}
+
+export interface CompiledMjcfDynamicWeld {
+  readonly instanceId: string;
+  readonly weldId: string;
+  readonly bodyMjName: string;
+  readonly pose: Scene3DPose;
+  readonly maxDistanceMm: number;
+  readonly candidates: readonly CompiledMjcfDynamicWeldCandidate[];
+}
+
+export interface CompiledMjcfScalarSource {
+  readonly instanceId: string;
+  readonly sourceId: string;
+  readonly bodyMjName: string;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly intensity: number;
+  readonly falloff: View3DScalarFalloff;
+  readonly radiusMm: number;
+}
+
+export interface CompiledMjcfScalarSensor {
+  readonly instanceId: string;
+  readonly sensorId: string;
+  readonly bodyMjName: string;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly ambient: number;
+  readonly noiseStd: number;
+}
+
+export interface CompiledMjcfBeacon {
+  readonly instanceId: string;
+  readonly beaconId: string;
+  readonly bodyMjName: string;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly txPowerDbm: number;
+  readonly pathLossExp: number;
+}
+
+export interface CompiledMjcfBeaconReceiver {
+  readonly instanceId: string;
+  readonly receiverId: string;
+  readonly bodyMjName: string;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly maxRangeMm: number;
+  readonly rangeNoiseStdMm: number;
+  readonly checkLos: boolean;
+}
+
 export interface CompiledMjcfModel {
   readonly xml: string;
   readonly bodies: readonly CompiledMjcfBody[];
@@ -156,6 +236,13 @@ export interface CompiledMjcfModel {
   readonly gnssSensors: readonly CompiledMjcfGnss[];
   readonly cameras: readonly CompiledMjcfCamera[];
   readonly cameraGeoms: readonly CompiledMjcfCameraGeom[];
+  readonly rayArrays: readonly CompiledMjcfRayArray[];
+  readonly forceTorqueSensors: readonly CompiledMjcfForceTorqueSensor[];
+  readonly dynamicWelds: readonly CompiledMjcfDynamicWeld[];
+  readonly scalarSources: readonly CompiledMjcfScalarSource[];
+  readonly scalarSensors: readonly CompiledMjcfScalarSensor[];
+  readonly beacons: readonly CompiledMjcfBeacon[];
+  readonly beaconReceivers: readonly CompiledMjcfBeaconReceiver[];
 }
 
 const IDENTITY_POSE: Scene3DPose = {
@@ -466,6 +553,7 @@ interface InstanceTree {
     string,
     readonly { id: string; pose: Scene3DPose; lengthMm: number }[]
   >;
+  readonly ftSensorsByBody: ReadonlyMap<string, readonly View3DForceTorqueSensor[]>;
   readonly hasImplicitRoot: boolean;
 }
 
@@ -511,9 +599,17 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
   const gnssSensors: CompiledMjcfGnss[] = [];
   const cameras: CompiledMjcfCamera[] = [];
   const cameraGeoms: CompiledMjcfCameraGeom[] = [];
+  const rayArrays: CompiledMjcfRayArray[] = [];
+  const forceTorqueSensors: CompiledMjcfForceTorqueSensor[] = [];
+  const dynamicWelds: CompiledMjcfDynamicWeld[] = [];
+  const scalarSources: CompiledMjcfScalarSource[] = [];
+  const scalarSensors: CompiledMjcfScalarSensor[] = [];
+  const beacons: CompiledMjcfBeacon[] = [];
+  const beaconReceivers: CompiledMjcfBeaconReceiver[] = [];
 
   const bodyMjNames = new Map<string, string>();
-  const jointMjNames = new Map<string, { name: string; kind: 'hinge' | 'slide' }>();
+  const dynamicBodyCandidates: { instanceId: string; bodyId: string; bodyMjName: string }[] = [];
+  const jointMjNames = new Map<string, { name: string; kind: 'hinge' | 'slide' | 'ball' }>();
   const geomMjNames = new Map<string, string>();
 
   function hasWeldedMass(instanceId: string, bodyId: string): boolean {
@@ -703,6 +799,24 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
       });
     }
 
+    for (const ft of tree.ftSensorsByBody.get(bodyId) ?? []) {
+      const siteName = nextName('ftsite', ft.id);
+      const forceSensor = nextName('frc', ft.id);
+      const torqueSensor = nextName('trq', ft.id);
+      const mjPose = micaPoseToMujoco(ft.pose);
+      lines.push(
+        `${indent}<site name="${escapeXml(siteName)}" pos="${fmtVec(mjPose.positionM)}" quat="${fmtQuatWxyz(mjPose.orientation)}" />`,
+      );
+      forceTorqueSensors.push({
+        instanceId,
+        sensorId: ft.id,
+        siteName,
+        forceSensor,
+        torqueSensor,
+        ...(ft.noise === undefined ? {} : { noise: ft.noise }),
+      });
+    }
+
     for (const joint of tree.childJointsByParent.get(bodyId) ?? []) {
       const childBody = tree.bodies.get(joint.childBody)!;
       if (childBody.kind === 'dynamic' && !hasWeldedMass(instanceId, childBody.id)) {
@@ -717,14 +831,15 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
       const childMjName = nextName('b', childBody.id);
       bodyMjNames.set(`${instanceId}\u0000${childBody.id}`, childMjName);
       bodies.push({ instanceId, bodyId: childBody.id, mjName: childMjName });
+      if (childBody.kind === 'dynamic') {
+        dynamicBodyCandidates.push({ instanceId, bodyId: childBody.id, bodyMjName: childMjName });
+      }
       lines.push(
         `${indent}<body name="${escapeXml(childMjName)}" pos="${fmtVec(childMjPose.positionM)}" quat="${fmtQuatWxyz(childMjPose.orientation)}">`,
       );
       if (joint.kind !== 'fixed') {
         const jointInChild = relativePose(childRel, joint.localPose);
         const jPosM = micaPointToMujoco(jointInChild.positionMm);
-        const jAxisMica = rotateVec(jointInChild.orientation, [0, 0, 1]);
-        const jAxisJ = micaVectorToMujoco(jAxisMica);
         const jName = nextName('j', joint.id);
         jointMjNames.set(`${instanceId}\u0000${joint.id}`, { name: jName, kind: joint.kind });
         joints.push({ instanceId, jointId: joint.id, mjName: jName, kind: joint.kind });
@@ -738,9 +853,23 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
           joint.frictionLoss === undefined ? '' : ` frictionloss="${fmt(joint.frictionLoss)}"`;
         const armatureAttr =
           joint.armature === undefined ? '' : ` armature="${fmt(joint.armature)}"`;
-        lines.push(
-          `${indent}  <joint name="${escapeXml(jName)}" type="${joint.kind}" pos="${fmtVec(jPosM)}" axis="${fmtVec(jAxisJ)}"${limitAttr}${dampingAttr}${frictionAttr}${armatureAttr} />`,
-        );
+        const stiffnessAttr =
+          joint.stiffness === undefined ? '' : ` stiffness="${fmt(joint.stiffness)}"`;
+        const springRefAttr =
+          joint.springRef === undefined || joint.kind === 'ball'
+            ? ''
+            : ` springref="${fmt(joint.springRef * scale)}"`;
+        if (joint.kind === 'ball') {
+          lines.push(
+            `${indent}  <joint name="${escapeXml(jName)}" type="ball" pos="${fmtVec(jPosM)}"${limitAttr}${dampingAttr}${frictionAttr}${armatureAttr}${stiffnessAttr} />`,
+          );
+        } else {
+          const jAxisMica = rotateVec(jointInChild.orientation, [0, 0, 1]);
+          const jAxisJ = micaVectorToMujoco(jAxisMica);
+          lines.push(
+            `${indent}  <joint name="${escapeXml(jName)}" type="${joint.kind}" pos="${fmtVec(jPosM)}" axis="${fmtVec(jAxisJ)}"${limitAttr}${dampingAttr}${frictionAttr}${armatureAttr}${stiffnessAttr}${springRefAttr} />`,
+          );
+        }
       }
       emitBodyContent(lines, `${indent}  `, instanceId, childBody.id, childMjName, childBody.pose);
       lines.push(`${indent}</body>`);
@@ -796,6 +925,9 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
         const bName = nextName('b', rootBody.id);
         bodyMjNames.set(`${instanceId}\u0000${rootBody.id}`, bName);
         bodies.push({ instanceId, bodyId: rootBody.id, mjName: bName });
+        if (rootBody.kind === 'dynamic') {
+          dynamicBodyCandidates.push({ instanceId, bodyId: rootBody.id, bodyMjName: bName });
+        }
         lines.push(
           `${indent}<body name="${escapeXml(bName)}" pos="${fmtVec(bMj.positionM)}" quat="${fmtQuatWxyz(bMj.orientation)}">`,
         );
@@ -826,6 +958,9 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
       const bName = nextName('b', rootBody.id);
       bodyMjNames.set(`${instanceId}\u0000${rootBody.id}`, bName);
       bodies.push({ instanceId, bodyId: rootBody.id, mjName: bName });
+      if (rootBody.kind === 'dynamic') {
+        dynamicBodyCandidates.push({ instanceId, bodyId: rootBody.id, bodyMjName: bName });
+      }
       lines.push(
         `${indent}  <body name="${escapeXml(bName)}" pos="${fmtVec(bMj.positionM)}" quat="${fmtQuatWxyz(bMj.orientation)}">`,
       );
@@ -850,13 +985,14 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
     emitInstance(worldbodyLines, '    ', instance.id, instance.pose ?? IDENTITY_POSE, true);
   }
 
+  const equalityLines: string[] = [];
   const actuatorLines: string[] = [];
   const sensorLines: string[] = [];
   for (const instance of document.instances) {
     const placement = placements.get(instance.id)!;
     for (const actuator of placement.actuators) {
       const target = jointMjNames.get(`${instance.id}\u0000${actuator.joint}`);
-      if (target === undefined) continue;
+      if (target === undefined || target.kind === 'ball') continue;
       const mode = actuator.mode ?? 'torque';
       const gear = actuator.gear ?? 1;
       const mjName = nextName('act', actuator.id);
@@ -899,7 +1035,7 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
 
     for (const encoder of placement.encoders) {
       const target = jointMjNames.get(`${instance.id}\u0000${encoder.joint}`);
-      if (target === undefined) continue;
+      if (target === undefined || target.kind === 'ball') continue;
       encoders.push({
         instanceId: instance.id,
         encoderId: encoder.id,
@@ -994,6 +1130,128 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
         format: cam.format ?? 'gray',
       });
     }
+
+    for (const eq of placement.equalityConstraints ?? []) {
+      const mjA = bodyMjNames.get(`${instance.id}\u0000${eq.bodyA}`);
+      const mjB = bodyMjNames.get(`${instance.id}\u0000${eq.bodyB}`);
+      if (mjA === undefined || mjB === undefined) continue;
+      const eqName = nextName('eq', eq.id);
+      if (eq.kind === 'connect') {
+        const anchorJ = micaPointToMujoco(eq.anchorMm ?? [0, 0, 0]);
+        equalityLines.push(
+          `    <connect name="${escapeXml(eqName)}" body1="${escapeXml(mjA)}" body2="${escapeXml(mjB)}" anchor="${fmtVec(anchorJ)}" />`,
+        );
+      } else if (eq.relPose !== undefined) {
+        const relMj = micaPoseToMujoco(eq.relPose);
+        equalityLines.push(
+          `    <weld name="${escapeXml(eqName)}" body1="${escapeXml(mjA)}" body2="${escapeXml(mjB)}" relpose="${fmtVec(relMj.positionM)} ${fmtQuatWxyz(relMj.orientation)}" />`,
+        );
+      } else {
+        equalityLines.push(
+          `    <weld name="${escapeXml(eqName)}" body1="${escapeXml(mjA)}" body2="${escapeXml(mjB)}" />`,
+        );
+      }
+    }
+
+    for (const arr of placement.rayArrays ?? []) {
+      const bodyMjName = resolveBodyName(arr.body);
+      if (bodyMjName === undefined) continue;
+      rayArrays.push({
+        instanceId: instance.id,
+        rayArrayId: arr.id,
+        bodyMjName,
+        pose: arr.pose,
+        azimuthDeg: [...arr.azimuthDeg],
+        elevationDeg: [...(arr.elevationDeg ?? [0])],
+        maxRangeMm: arr.maxRangeMm,
+        noiseStdMm: arr.noiseStdMm ?? 0,
+      });
+    }
+
+    for (const weld of placement.dynamicWelds ?? []) {
+      const bodyMjName = resolveBodyName(weld.body);
+      if (bodyMjName === undefined) continue;
+      const candidates: CompiledMjcfDynamicWeldCandidate[] = [];
+      for (const cand of dynamicBodyCandidates) {
+        if (cand.bodyMjName === bodyMjName) continue;
+        const eqName = nextName('dw', `${weld.id}_${cand.bodyId}`);
+        equalityLines.push(
+          `    <weld name="${escapeXml(eqName)}" body1="${escapeXml(bodyMjName)}" body2="${escapeXml(cand.bodyMjName)}" active="false" />`,
+        );
+        candidates.push({
+          instanceId: cand.instanceId,
+          bodyId: cand.bodyId,
+          bodyMjName: cand.bodyMjName,
+          eqName,
+        });
+      }
+      dynamicWelds.push({
+        instanceId: instance.id,
+        weldId: weld.id,
+        bodyMjName,
+        pose: weld.pose,
+        maxDistanceMm: weld.maxDistanceMm ?? 50,
+        candidates,
+      });
+    }
+
+    for (const src of placement.scalarSources ?? []) {
+      const bodyMjName = resolveBodyName(src.body);
+      if (bodyMjName === undefined) continue;
+      scalarSources.push({
+        instanceId: instance.id,
+        sourceId: src.id,
+        bodyMjName,
+        channel: src.channel,
+        pose: src.pose,
+        intensity: src.intensity,
+        falloff: src.falloff ?? 'inverseSquare',
+        radiusMm: src.radiusMm ?? 200,
+      });
+    }
+
+    for (const sensor of placement.scalarSensors ?? []) {
+      const bodyMjName = resolveBodyName(sensor.body);
+      if (bodyMjName === undefined) continue;
+      scalarSensors.push({
+        instanceId: instance.id,
+        sensorId: sensor.id,
+        bodyMjName,
+        channel: sensor.channel,
+        pose: sensor.pose,
+        ambient: sensor.ambient ?? 0,
+        noiseStd: sensor.noiseStd ?? 0,
+      });
+    }
+
+    for (const beacon of placement.beacons ?? []) {
+      const bodyMjName = resolveBodyName(beacon.body);
+      if (bodyMjName === undefined) continue;
+      beacons.push({
+        instanceId: instance.id,
+        beaconId: beacon.id,
+        bodyMjName,
+        channel: beacon.channel ?? 'uwb',
+        pose: beacon.pose,
+        txPowerDbm: beacon.txPowerDbm ?? 0,
+        pathLossExp: beacon.pathLossExp ?? 2,
+      });
+    }
+
+    for (const rx of placement.beaconReceivers ?? []) {
+      const bodyMjName = resolveBodyName(rx.body);
+      if (bodyMjName === undefined) continue;
+      beaconReceivers.push({
+        instanceId: instance.id,
+        receiverId: rx.id,
+        bodyMjName,
+        channel: rx.channel ?? 'uwb',
+        pose: rx.pose,
+        maxRangeMm: rx.maxRangeMm ?? 10000,
+        rangeNoiseStdMm: rx.rangeNoiseStdMm ?? 0,
+        checkLos: rx.checkLos !== false,
+      });
+    }
   }
 
   for (const imu of imus) {
@@ -1001,6 +1259,13 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
       `    <accelerometer name="${escapeXml(imu.accelSensor)}" site="${escapeXml(imu.siteName)}" />`,
       `    <gyro name="${escapeXml(imu.gyroSensor)}" site="${escapeXml(imu.siteName)}" />`,
       `    <framequat name="${escapeXml(imu.quatSensor)}" objtype="site" objname="${escapeXml(imu.siteName)}" />`,
+    );
+  }
+
+  for (const ft of forceTorqueSensors) {
+    sensorLines.push(
+      `    <force name="${escapeXml(ft.forceSensor)}" site="${escapeXml(ft.siteName)}" />`,
+      `    <torque name="${escapeXml(ft.torqueSensor)}" site="${escapeXml(ft.siteName)}" />`,
     );
   }
 
@@ -1020,6 +1285,9 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
     xmlParts.push('  <asset>', ...assets, '  </asset>');
   }
   xmlParts.push('  <worldbody>', ...worldbodyLines, '  </worldbody>');
+  if (equalityLines.length > 0) {
+    xmlParts.push('  <equality>', ...equalityLines, '  </equality>');
+  }
   if (actuatorLines.length > 0) {
     xmlParts.push('  <actuator>', ...actuatorLines, '  </actuator>');
   }
@@ -1044,6 +1312,13 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
     gnssSensors,
     cameras,
     cameraGeoms,
+    rayArrays,
+    forceTorqueSensors,
+    dynamicWelds,
+    scalarSources,
+    scalarSensors,
+    beacons,
+    beaconReceivers,
   };
 }
 
@@ -1100,18 +1375,33 @@ function buildInstanceTree(
     raysByBody.set(key, list);
   }
 
+  const ftSensorsByBody = new Map<string, View3DForceTorqueSensor[]>();
+  for (const ft of placement.forceTorqueSensors ?? []) {
+    const key = ft.body ?? '__root__';
+    const list = ftSensorsByBody.get(key) ?? [];
+    list.push(ft);
+    ftSensorsByBody.set(key, list);
+  }
+
   const hasRootAttachment =
     (placement.magneticPaths ?? []).some((e) => e.body === undefined) ||
     (placement.magnets ?? []).some((e) => e.body === undefined) ||
     (placement.magneticSensors ?? []).some((e) => e.body === undefined) ||
     (placement.gnssSensors ?? []).some((e) => e.body === undefined) ||
-    (placement.cameras ?? []).some((e) => e.body === undefined);
+    (placement.cameras ?? []).some((e) => e.body === undefined) ||
+    (placement.rayArrays ?? []).some((e) => e.body === undefined) ||
+    (placement.dynamicWelds ?? []).some((e) => e.body === undefined) ||
+    (placement.scalarSources ?? []).some((e) => e.body === undefined) ||
+    (placement.scalarSensors ?? []).some((e) => e.body === undefined) ||
+    (placement.beacons ?? []).some((e) => e.body === undefined) ||
+    (placement.beaconReceivers ?? []).some((e) => e.body === undefined);
 
   const hasImplicitRoot =
     bodies.size === 0 ||
     collidersByBody.has('__root__') ||
     imusByBody.has('__root__') ||
     raysByBody.has('__root__') ||
+    ftSensorsByBody.has('__root__') ||
     hasRootAttachment ||
     mountedChildrenByTarget.has(`${instanceId}\u0000__root__`);
 
@@ -1124,6 +1414,7 @@ function buildInstanceTree(
     collidersByBody,
     imusByBody,
     raysByBody,
+    ftSensorsByBody,
     hasImplicitRoot,
   };
 }

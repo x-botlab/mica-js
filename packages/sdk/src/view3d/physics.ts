@@ -4,14 +4,19 @@ import type {
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
 import type {
+  ModelBeaconScan,
   ModelCameraFrame,
   ModelContactSample,
   ModelEncoderSample,
+  ModelForceTorqueSample,
   ModelGnssSample,
   ModelImuSample,
   ModelMagneticFieldSample,
   ModelPhysicsBridge,
+  ModelRayArraySample,
   ModelSampleRayHit,
+  ModelScalarFieldSample,
+  ModelWeldState,
 } from '../fused/model.js';
 import type { View3DPlacement, View3DPoint } from './types.js';
 
@@ -75,6 +80,12 @@ export interface PhysicsWorld {
   readMagneticField?(instanceId: string, sensorId: string): ModelMagneticFieldSample;
   readGnss?(instanceId: string, gnssId: string): ModelGnssSample;
   readCamera?(instanceId: string, cameraId: string): ModelCameraFrame;
+  readRayArray?(instanceId: string, arrayId: string): ModelRayArraySample;
+  readForceTorque?(instanceId: string, sensorId: string): ModelForceTorqueSample;
+  setWeld?(instanceId: string, weldId: string, engaged: boolean): ModelWeldState;
+  readWeld?(instanceId: string, weldId: string): ModelWeldState;
+  readScalarField?(instanceId: string, sensorId: string): ModelScalarFieldSample;
+  readBeacon?(instanceId: string, receiverId: string): ModelBeaconScan;
   step(stepSec: number, substeps: number): void;
   snapshotPoses(
     out?: Float32Array,
@@ -106,6 +117,11 @@ export function createInstancePhysicsBridge(
   const magneticSensors = new Set((placement.magneticSensors ?? []).map(({ id }) => id));
   const gnssSensors = new Set((placement.gnssSensors ?? []).map(({ id }) => id));
   const cameras = new Set((placement.cameras ?? []).map(({ id }) => id));
+  const rayArrays = new Set((placement.rayArrays ?? []).map(({ id }) => id));
+  const forceTorqueSensors = new Set((placement.forceTorqueSensors ?? []).map(({ id }) => id));
+  const dynamicWelds = new Set((placement.dynamicWelds ?? []).map(({ id }) => id));
+  const scalarSensors = new Set((placement.scalarSensors ?? []).map(({ id }) => id));
+  const beaconReceivers = new Set((placement.beaconReceivers ?? []).map(({ id }) => id));
 
   function requireHandle(set: ReadonlySet<string>, kind: string, id: string) {
     if (!set.has(id)) {
@@ -177,6 +193,72 @@ export function createInstancePhysicsBridge(
         );
       }
       return world.readCamera(instanceId, cameraId);
+    },
+    readRayArray(arrayId) {
+      requireHandle(rayArrays, 'rayArray', arrayId);
+      if (world.readRayArray === undefined) {
+        throw new PhysicsRuntimeError(
+          'physics/unknown-handle',
+          'Physics engine does not support rayArray sensors.',
+          instanceId,
+        );
+      }
+      return world.readRayArray(instanceId, arrayId);
+    },
+    readForceTorque(sensorId) {
+      requireHandle(forceTorqueSensors, 'forceTorqueSensor', sensorId);
+      if (world.readForceTorque === undefined) {
+        throw new PhysicsRuntimeError(
+          'physics/unknown-handle',
+          'Physics engine does not support force/torque sensors.',
+          instanceId,
+        );
+      }
+      return world.readForceTorque(instanceId, sensorId);
+    },
+    setWeld(weldId, engaged) {
+      requireHandle(dynamicWelds, 'dynamicWeld', weldId);
+      if (world.setWeld === undefined) {
+        throw new PhysicsRuntimeError(
+          'physics/unknown-handle',
+          'Physics engine does not support dynamic welds.',
+          instanceId,
+        );
+      }
+      return world.setWeld(instanceId, weldId, Boolean(engaged));
+    },
+    readWeld(weldId) {
+      requireHandle(dynamicWelds, 'dynamicWeld', weldId);
+      if (world.readWeld === undefined) {
+        throw new PhysicsRuntimeError(
+          'physics/unknown-handle',
+          'Physics engine does not support dynamic welds.',
+          instanceId,
+        );
+      }
+      return world.readWeld(instanceId, weldId);
+    },
+    readScalarField(sensorId) {
+      requireHandle(scalarSensors, 'scalarSensor', sensorId);
+      if (world.readScalarField === undefined) {
+        throw new PhysicsRuntimeError(
+          'physics/unknown-handle',
+          'Physics engine does not support scalar field sensors.',
+          instanceId,
+        );
+      }
+      return world.readScalarField(instanceId, sensorId);
+    },
+    readBeacon(receiverId) {
+      requireHandle(beaconReceivers, 'beaconReceiver', receiverId);
+      if (world.readBeacon === undefined) {
+        throw new PhysicsRuntimeError(
+          'physics/unknown-handle',
+          'Physics engine does not support beacon receivers.',
+          instanceId,
+        );
+      }
+      return world.readBeacon(instanceId, receiverId);
     },
   };
   return Object.freeze(bridge);

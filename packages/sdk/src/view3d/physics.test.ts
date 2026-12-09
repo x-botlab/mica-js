@@ -937,4 +937,139 @@ device AngleSensor() {
     await expect(run('bad-cam-fov')).rejects.toThrow('(5, 160)');
     await expect(run('bad-cam-clip')).rejects.toThrow('greater than nearMm');
   });
+
+  it('validates P2 robotics primitives (rayArray, forceTorque, dynamicWeld, ball/spring/equality, scalar/beacon) and bridge isolation', async () => {
+    const devId = 'test:p2-robotics';
+    const { registry, dependencies } = buildRegistry({
+      [devId]: {
+        manifest: {
+          publisher: 'test',
+          name: 'p2-robotics',
+          version: '1.0.0',
+          engines: { mica: '^1.0.0' },
+          displayName: 'P2 Robotics',
+          entries: { view3d: 'view3d.js' },
+          properties: { mode: { type: 'string', default: 'valid' } },
+        },
+        files: {
+          'view3d.js': `export function create(ctx) {
+            const idQ = [0, 0, 0, 1];
+            const idPose = { positionMm: [0, 0, 0], orientation: idQ };
+            ctx.addBody({ id: 'base', kind: 'fixed', pose: idPose });
+            ctx.addBody({ id: 'link', kind: 'dynamic', pose: { positionMm: [0, 20, 0], orientation: idQ }, massKg: 1 });
+            ctx.addBody({ id: 'link2', kind: 'dynamic', pose: { positionMm: [20, 20, 0], orientation: idQ }, massKg: 1 });
+            const mode = ctx.props.mode;
+            if (mode === 'valid') {
+              ctx.addJoint({ id: 'ballJ', parentBody: 'base', childBody: 'link', kind: 'ball', localPose: idPose, stiffness: 5, springRef: 0, limits: [0, 0.8] });
+              ctx.addJoint({ id: 'hingeJ', parentBody: 'base', childBody: 'link2', kind: 'hinge', localPose: idPose, stiffness: 10, springRef: 0.1 });
+              ctx.addEqualityConstraint({ id: 'loop', kind: 'connect', bodyA: 'link', bodyB: 'link2', anchorMm: [10, 0, 0] });
+              ctx.addRayArray({ id: 'lidar', body: 'base', pose: idPose, azimuthDeg: [-30, 0, 30], elevationDeg: [0], maxRangeMm: 2000, noiseStdMm: 2 });
+              ctx.addForceTorqueSensor({ id: 'ft', body: 'link', pose: idPose, noise: { forceStdN: 0.01, torqueStdNm: 0.001 } });
+              ctx.addDynamicWeld({ id: 'grip', body: 'link', pose: idPose, maxDistanceMm: 30 });
+              ctx.addScalarSource({ id: 'heat', body: 'base', channel: 'temp', pose: idPose, intensity: 80, falloff: 'gaussian', radiusMm: 100 });
+              ctx.addScalarSensor({ id: 'therm', body: 'link', channel: 'temp', pose: idPose, ambient: 25, noiseStd: 0.1 });
+              ctx.addBeacon({ id: 'bcn', body: 'base', channel: 'uwb', pose: idPose, txPowerDbm: -10, pathLossExp: 2 });
+              ctx.addBeaconReceiver({ id: 'rx', body: 'link', channel: 'uwb', pose: idPose, maxRangeMm: 5000, checkLos: true });
+            } else if (mode === 'bad-ball-act') {
+              ctx.addJoint({ id: 'ballJ', parentBody: 'base', childBody: 'link', kind: 'ball', localPose: idPose });
+              ctx.addActuator({ id: 'act', joint: 'ballJ' });
+            } else if (mode === 'bad-ray-count') {
+              ctx.addRayArray({
+                id: 'tooBig',
+                body: 'base',
+                pose: idPose,
+                azimuthDeg: Array.from({ length: 100 }, (_, i) => i),
+                elevationDeg: Array.from({ length: 12 }, (_, i) => i),
+                maxRangeMm: 1000,
+              });
+            } else if (mode === 'bad-eq-same') {
+              ctx.addEqualityConstraint({ id: 'same', kind: 'weld', bodyA: 'base', bodyB: 'base' });
+            } else if (mode === 'bad-stiffness') {
+              ctx.addJoint({ id: 'hingeJ', parentBody: 'base', childBody: 'link', kind: 'hinge', localPose: idPose, stiffness: -1 });
+            }
+            return {};
+          }`,
+        },
+      },
+    });
+
+    const run = async (mode: string) => {
+      const session = await createView3DSession({
+        document: {
+          version: 2,
+          dependencies,
+          instances: [
+            {
+              id: MOTOR_ID,
+              device: devId,
+              pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+              properties: { mode },
+            },
+          ],
+          mounts: [],
+          connections: [],
+        },
+        registry,
+        loadModule: loadJs,
+        createRenderScene: createHeadlessView3DRenderScene,
+      });
+      const placement = session.placements.get(MOTOR_ID)!;
+      session.dispose();
+      return placement;
+    };
+
+    const valid = await run('valid');
+    expect(valid.equalityConstraints).toHaveLength(1);
+    expect(valid.rayArrays).toHaveLength(1);
+    expect(valid.forceTorqueSensors).toHaveLength(1);
+    expect(valid.dynamicWelds).toHaveLength(1);
+    expect(valid.scalarSources).toHaveLength(1);
+    expect(valid.scalarSensors).toHaveLength(1);
+    expect(valid.beacons).toHaveLength(1);
+    expect(valid.beaconReceivers).toHaveLength(1);
+
+    const fakeWorld: PhysicsWorld = {
+      bodyCount: 0,
+      bodyIndex: () => undefined,
+      setActuator() {},
+      applyExternalWrench() {},
+      readImu: () => ({ accelMmS2: [0, 0, 0], gyroRadS: [0, 0, 0], orientation: IDENTITY }),
+      readEncoder: () => ({ position: 0, velocity: 0, effort: 0 }),
+      readSampleRay: () => ({ hit: false, distanceMm: 0, normal: [0, 0, 0] }),
+      readContact: () => ({ inContact: false, normalForceN: 0 }),
+      readRayArray: () => ({
+        distancesMm: new Float32Array([100, 200, 300]),
+        hits: new Uint8Array([1, 1, 1]),
+        azimuthCount: 3,
+        elevationCount: 1,
+      }),
+      readForceTorque: () => ({ forceN: [0, 9.8, 0], torqueNm: [0, 0, 0] }),
+      setWeld: (_i, _w, engaged) => ({ engaged, attached: engaged }),
+      readWeld: () => ({ engaged: false, attached: false }),
+      readScalarField: () => ({ value: 42 }),
+      readBeacon: () => ({ detections: [] }),
+      step() {},
+      snapshotPoses: () => ({ bodyPoses: new Float32Array(0) }),
+      reset() {},
+      dispose() {},
+    };
+    const bridge = createInstancePhysicsBridge(fakeWorld, MOTOR_ID, valid);
+    expect(bridge.readRayArray('lidar').distancesMm).toEqual(new Float32Array([100, 200, 300]));
+    expect(bridge.readForceTorque('ft').forceN).toEqual([0, 9.8, 0]);
+    expect(bridge.setWeld('grip', true)).toEqual({ engaged: true, attached: true });
+    expect(bridge.readWeld('grip').attached).toBe(false);
+    expect(bridge.readScalarField('therm').value).toBe(42);
+    expect(bridge.readBeacon('rx').detections).toEqual([]);
+
+    expect(() => bridge.readRayArray('other')).toThrow('no registered rayArray');
+    expect(() => bridge.readForceTorque('other')).toThrow('no registered forceTorqueSensor');
+    expect(() => bridge.setWeld('other', true)).toThrow('no registered dynamicWeld');
+    expect(() => bridge.readScalarField('other')).toThrow('no registered scalarSensor');
+    expect(() => bridge.readBeacon('other')).toThrow('no registered beaconReceiver');
+
+    await expect(run('bad-ball-act')).rejects.toThrow('1-DOF');
+    await expect(run('bad-ray-count')).rejects.toThrow('1024');
+    await expect(run('bad-eq-same')).rejects.toThrow('distinct bodies');
+    await expect(run('bad-stiffness')).rejects.toThrow('stiffness');
+  });
 });

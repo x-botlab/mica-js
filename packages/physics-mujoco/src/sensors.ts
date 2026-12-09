@@ -1,11 +1,18 @@
 import type { ResolvedScene3DPhysicsConfig, Scene3DPose } from '@mica-js/document/scene-3d';
-import type { ModelGnssSample, ModelMagneticFieldSample } from '@mica-js/sdk/fused';
+import type {
+  ModelBeaconDetection,
+  ModelBeaconScan,
+  ModelGnssSample,
+  ModelMagneticFieldSample,
+  ModelScalarFieldSample,
+} from '@mica-js/sdk/fused';
 import {
   micaVectorToMujoco,
   mujocoQuatToMica,
   mujocoVectorToMica,
   wxyzToXyzw,
   type QuaternionXyzw,
+  type View3DScalarFalloff,
 } from '@mica-js/sdk/view3d';
 
 export function rotateVecByXyzw(
@@ -376,4 +383,153 @@ export function readGnssSample(
     courseDeg,
     enuM: [measEastM, measNorthM, measUpM],
   };
+}
+
+export interface LiveScalarSource {
+  readonly mjBodyId: number;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly intensity: number;
+  readonly falloff: View3DScalarFalloff;
+  readonly radiusMm: number;
+}
+
+export interface LiveScalarSensorEntry {
+  readonly mjBodyId: number;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly ambient: number;
+  readonly noiseStd: number;
+  readonly seed: number;
+  sampleNoise: () => number;
+}
+
+export function evaluateScalarSensor(
+  sensor: LiveScalarSensorEntry,
+  sourcesByChannel: ReadonlyMap<string, readonly LiveScalarSource[]>,
+  xpos: Float64Array,
+  xquat: Float64Array,
+): ModelScalarFieldSample {
+  const sensorWorld = readAttachmentWorldMicaM(xpos, xquat, sensor.mjBodyId, sensor.pose);
+  let total = sensor.ambient;
+  const sources = sourcesByChannel.get(sensor.channel);
+  if (sources !== undefined) {
+    for (const src of sources) {
+      const srcWorld = readAttachmentWorldMicaM(xpos, xquat, src.mjBodyId, src.pose);
+      const dxM = sensorWorld.posM[0] - srcWorld.posM[0];
+      const dyM = sensorWorld.posM[1] - srcWorld.posM[1];
+      const dzM = sensorWorld.posM[2] - srcWorld.posM[2];
+      const rM = Math.hypot(dxM, dyM, dzM);
+      const rMm = rM * 1000;
+      if (src.falloff === 'gaussian') {
+        const u = rMm / src.radiusMm;
+        total += src.intensity * Math.exp(-0.5 * u * u);
+      } else if (src.falloff === 'linear') {
+        total += Math.max(0, src.intensity * (1 - rMm / src.radiusMm));
+      } else {
+        const r0M = src.radiusMm / 1000;
+        total += (src.intensity * (r0M * r0M)) / (rM * rM + r0M * r0M);
+      }
+    }
+  }
+  if (sensor.noiseStd > 0) {
+    total += sensor.sampleNoise() * sensor.noiseStd;
+  }
+  return { value: total };
+}
+
+export interface LiveBeaconSource {
+  readonly instanceId: string;
+  readonly beaconId: string;
+  readonly mjBodyId: number;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly txPowerDbm: number;
+  readonly pathLossExp: number;
+}
+
+export interface LiveBeaconReceiverEntry {
+  readonly instanceId: string;
+  readonly mjBodyId: number;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly maxRangeMm: number;
+  readonly rangeNoiseStdMm: number;
+  readonly checkLos: boolean;
+  readonly seed: number;
+  sampleNoise: () => number;
+}
+
+export function evaluateBeaconReceiver(
+  receiver: LiveBeaconReceiverEntry,
+  beaconsByChannel: ReadonlyMap<string, readonly LiveBeaconSource[]>,
+  xpos: Float64Array,
+  xquat: Float64Array,
+  hasLineOfSight: (
+    originJ: [number, number, number],
+    dirJ: [number, number, number],
+    distM: number,
+    rxBodyId: number,
+    beaconBodyId: number,
+  ) => boolean,
+): ModelBeaconScan {
+  const rxWorld = readAttachmentWorldMicaM(xpos, xquat, receiver.mjBodyId, receiver.pose);
+  const invRxQuat = conjugateQuat(rxWorld.quat);
+  const originJVec = micaVectorToMujoco(rxWorld.posM);
+  const originJ: [number, number, number] = [originJVec[0], originJVec[1], originJVec[2]];
+
+  const detections: ModelBeaconDetection[] = [];
+  const candidates = beaconsByChannel.get(receiver.channel);
+  if (candidates !== undefined) {
+    for (const beacon of candidates) {
+      if (beacon.instanceId === receiver.instanceId) continue;
+      const bWorld = readAttachmentWorldMicaM(xpos, xquat, beacon.mjBodyId, beacon.pose);
+      const dxM = bWorld.posM[0] - rxWorld.posM[0];
+      const dyM = bWorld.posM[1] - rxWorld.posM[1];
+      const dzM = bWorld.posM[2] - rxWorld.posM[2];
+      const distM = Math.hypot(dxM, dyM, dzM);
+      const distMm = distM * 1000;
+      if (distMm > receiver.maxRangeMm) continue;
+
+      const localDelta = rotateVecByXyzw(invRxQuat, [dxM, dyM, dzM]);
+      const horiz = Math.hypot(localDelta[0], localDelta[2]);
+      const azimuthDeg =
+        distM > 1e-9 ? (Math.atan2(localDelta[0], localDelta[2]) * 180) / Math.PI : 0;
+      const elevationDeg = distM > 1e-9 ? (Math.atan2(localDelta[1], horiz) * 180) / Math.PI : 0;
+
+      let lineOfSight = true;
+      if (receiver.checkLos && distM > 1e-4) {
+        const dirJVec = micaVectorToMujoco([dxM / distM, dyM / distM, dzM / distM]);
+        lineOfSight = hasLineOfSight(
+          originJ,
+          [dirJVec[0], dirJVec[1], dirJVec[2]],
+          distM,
+          receiver.mjBodyId,
+          beacon.mjBodyId,
+        );
+      }
+
+      const rssiDbm =
+        beacon.txPowerDbm -
+        10 * beacon.pathLossExp * Math.log10(Math.max(0.05, distM)) -
+        (lineOfSight ? 0 : 12);
+      const measuredMm = Math.max(
+        0,
+        distMm +
+          (receiver.rangeNoiseStdMm > 0 ? receiver.sampleNoise() * receiver.rangeNoiseStdMm : 0),
+      );
+      detections.push({
+        beaconId: beacon.beaconId,
+        instanceId: beacon.instanceId,
+        distanceMm: measuredMm,
+        azimuthDeg,
+        elevationDeg,
+        rssiDbm,
+        lineOfSight,
+      });
+    }
+  }
+
+  detections.sort((a, b) => a.distanceMm - b.distanceMm);
+  return { detections };
 }

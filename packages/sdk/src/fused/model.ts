@@ -101,6 +101,51 @@ export interface ModelCameraFrame {
   readonly data: Uint8Array | Float32Array;
 }
 
+/** Batch 2D/3D raycast array sample (e.g. LiDAR scan). */
+export interface ModelRayArraySample {
+  /** Row-major `[elevIdx * azimuthCount + azIdx]` distances in mm (`maxRangeMm` on miss). */
+  readonly distancesMm: Float32Array;
+  /** `1` = hit, `0` = miss, matching `distancesMm`. */
+  readonly hits: Uint8Array;
+  readonly azimuthCount: number;
+  readonly elevationCount: number;
+}
+
+/** 6-axis force/torque sensor sample in sensor-local Mica coordinates. */
+export interface ModelForceTorqueSample {
+  readonly forceN: readonly [number, number, number];
+  readonly torqueNm: readonly [number, number, number];
+}
+
+/** Status of a controllable dynamic magnetic/vacuum weld gripper. */
+export interface ModelWeldState {
+  readonly engaged: boolean;
+  readonly attached: boolean;
+  readonly targetInstanceId?: string;
+  readonly targetBodyId?: string;
+}
+
+/** Scalar physical field sample (e.g. thermal, light intensity, gas concentration). */
+export interface ModelScalarFieldSample {
+  readonly value: number;
+}
+
+/** One radio/optical beacon detection from a receiver. */
+export interface ModelBeaconDetection {
+  readonly beaconId: string;
+  readonly instanceId: string;
+  readonly distanceMm: number;
+  readonly azimuthDeg: number;
+  readonly elevationDeg: number;
+  readonly rssiDbm: number;
+  readonly lineOfSight: boolean;
+}
+
+/** Scan result of a directional/omnidirectional beacon receiver. */
+export interface ModelBeaconScan {
+  readonly detections: readonly ModelBeaconDetection[];
+}
+
 /**
  * Same-thread synchronous physics bridge injected into `ModelContext.physics` during 3D
  * co-simulation (RFC 0032). Undefined in 2D and pure-circuit headless sessions.
@@ -114,6 +159,12 @@ export interface ModelPhysicsBridge {
   readMagneticField(sensorId: string): ModelMagneticFieldSample;
   readGnss(gnssId: string): ModelGnssSample;
   readCamera(cameraId: string): ModelCameraFrame;
+  readRayArray(arrayId: string): ModelRayArraySample;
+  readForceTorque(sensorId: string): ModelForceTorqueSample;
+  setWeld(weldId: string, engaged: boolean): ModelWeldState;
+  readWeld(weldId: string): ModelWeldState;
+  readScalarField(sensorId: string): ModelScalarFieldSample;
+  readBeacon(receiverId: string): ModelBeaconScan;
 }
 
 /**

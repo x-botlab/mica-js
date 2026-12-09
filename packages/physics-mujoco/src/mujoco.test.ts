@@ -1259,4 +1259,524 @@ device CoSimEncoder() {
       world.dispose();
     }
   });
+
+  it('scans 360-beam LiDAR rayArray accurately within performance budget', async () => {
+    const engine = createMujocoPhysicsEngine();
+    const placements = new Map([
+      [
+        'wall',
+        makePlacement('wall', {
+          pose: { positionMm: [0, 100, 300], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'b', kind: 'fixed', pose: IDENTITY_POSE }],
+          colliders: [
+            {
+              id: 'box',
+              body: 'b',
+              pose: IDENTITY_POSE,
+              shape: { type: 'box', halfExtentsMm: [250, 100, 50] },
+            },
+          ],
+        }),
+      ],
+      [
+        'bot',
+        makePlacement('bot', {
+          pose: { positionMm: [0, 100, -100], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'rig', kind: 'fixed', pose: IDENTITY_POSE }],
+          rayArrays: [
+            {
+              id: 'lidar',
+              body: 'rig',
+              pose: IDENTITY_POSE,
+              azimuthDeg: Array.from({ length: 360 }, (_, i) => i - 180),
+              elevationDeg: [0],
+              maxRangeMm: 2000,
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const world = await engine.compile({
+      document: {
+        version: 2,
+        dependencies: {},
+        instances: [
+          {
+            id: 'wall',
+            device: 'test:wall',
+            pose: { positionMm: [0, 100, 300], orientation: IDENTITY_QUAT },
+          },
+          {
+            id: 'bot',
+            device: 'test:bot',
+            pose: { positionMm: [0, 100, -100], orientation: IDENTITY_QUAT },
+          },
+        ],
+        mounts: [],
+        connections: [],
+      },
+      config: DEFAULT_SCENE_3D_PHYSICS,
+      placements,
+    });
+
+    try {
+      const t0 = performance.now();
+      const scan = world.readRayArray!('bot', 'lidar');
+      const elapsedMs = performance.now() - t0;
+      expect(elapsedMs).toBeLessThan(50);
+      expect(scan.azimuthCount).toBe(360);
+      expect(scan.elevationCount).toBe(1);
+      expect(scan.distancesMm.length).toBe(360);
+      // az = 0 deg is index 180 -> hits wall front face at z = 250 from -100 -> 350mm
+      expect(scan.hits[180]).toBe(1);
+      expect(scan.distancesMm[180]!).toBeCloseTo(350, 1);
+      // az = -180 deg (index 0) points behind (-Z) -> miss at maxRangeMm
+      expect(scan.hits[0]).toBe(0);
+      expect(scan.distancesMm[0]!).toBeCloseTo(2000, 1);
+    } finally {
+      world.dispose();
+    }
+  });
+
+  it('supports joint spring stiffness/springRef and reads 6-axis force/torque sensor', async () => {
+    const engine = createMujocoPhysicsEngine();
+    const placements = new Map([
+      [
+        'springRig',
+        makePlacement('springRig', {
+          pose: { positionMm: [0, 400, 0], orientation: IDENTITY_QUAT },
+          bodies: [
+            { id: 'base', kind: 'fixed', pose: IDENTITY_POSE },
+            { id: 'arm', kind: 'dynamic', pose: IDENTITY_POSE, massKg: 1 },
+          ],
+          colliders: [
+            {
+              id: 'armBox',
+              body: 'arm',
+              pose: IDENTITY_POSE,
+              shape: { type: 'box', halfExtentsMm: [40, 40, 40] },
+            },
+          ],
+          joints: [
+            {
+              id: 'j',
+              parentBody: 'base',
+              childBody: 'arm',
+              kind: 'hinge',
+              localPose: IDENTITY_POSE,
+              stiffness: 20,
+              springRef: 0.25,
+              damping: 2,
+            },
+          ],
+          encoders: [{ id: 'enc', joint: 'j' }],
+          forceTorqueSensors: [{ id: 'ft', body: 'arm', pose: IDENTITY_POSE }],
+        }),
+      ],
+    ]);
+
+    const world = await engine.compile({
+      document: {
+        version: 2,
+        dependencies: {},
+        instances: [
+          {
+            id: 'springRig',
+            device: 'test:spring',
+            pose: { positionMm: [0, 400, 0], orientation: IDENTITY_QUAT },
+          },
+        ],
+        mounts: [],
+        connections: [],
+      },
+      config: DEFAULT_SCENE_3D_PHYSICS,
+      placements,
+    });
+
+    try {
+      const ft0 = world.readForceTorque!('springRig', 'ft');
+      // Gravity is 9.81 N along -Y; support force is ~+9.81 N along +Y in sensor frame,
+      // and spring pulled toward +0.25 rad induces restoring torque around Z.
+      expect(Math.hypot(...ft0.forceN)).toBeCloseTo(9.81, 0);
+      expect(Math.abs(ft0.torqueNm[2]!)).toBeGreaterThan(1);
+
+      for (let i = 0; i < 120; i += 1) {
+        world.step(1 / 120, 4);
+      }
+      const enc = world.readEncoder('springRig', 'enc');
+      // Spring converges close to springRef = 0.25 rad
+      expect(enc.position).toBeCloseTo(0.25, 1);
+    } finally {
+      world.dispose();
+    }
+  });
+
+  it('supports ball joints and closed-loop equality connect constraints', async () => {
+    const engine = createMujocoPhysicsEngine();
+    const placements = new Map([
+      [
+        'linkage',
+        makePlacement('linkage', {
+          pose: { positionMm: [0, 500, 0], orientation: IDENTITY_QUAT },
+          bodies: [
+            { id: 'base', kind: 'fixed', pose: IDENTITY_POSE },
+            {
+              id: 'armA',
+              kind: 'dynamic',
+              pose: { positionMm: [0, 0, 0], orientation: IDENTITY_QUAT },
+              massKg: 0.5,
+            },
+            {
+              id: 'armB',
+              kind: 'dynamic',
+              pose: { positionMm: [100, 0, 0], orientation: IDENTITY_QUAT },
+              massKg: 0.5,
+            },
+          ],
+          colliders: [
+            {
+              id: 'cA',
+              body: 'armA',
+              pose: { positionMm: [50, 0, 0], orientation: IDENTITY_QUAT },
+              shape: { type: 'box', halfExtentsMm: [50, 15, 15] },
+            },
+            {
+              id: 'cB',
+              body: 'armB',
+              pose: { positionMm: [-50, 0, 0], orientation: IDENTITY_QUAT },
+              shape: { type: 'box', halfExtentsMm: [50, 15, 15] },
+            },
+          ],
+          joints: [
+            {
+              id: 'hingeA',
+              parentBody: 'base',
+              childBody: 'armA',
+              kind: 'hinge',
+              localPose: IDENTITY_POSE,
+              damping: 0.5,
+            },
+            {
+              id: 'ballB',
+              parentBody: 'base',
+              childBody: 'armB',
+              kind: 'ball',
+              localPose: { positionMm: [200, 0, 0], orientation: IDENTITY_QUAT },
+              stiffness: 1,
+              damping: 0.2,
+            },
+          ],
+          equalityConstraints: [
+            {
+              id: 'loop',
+              kind: 'connect',
+              bodyA: 'armA',
+              bodyB: 'armB',
+              anchorMm: [100, 0, 0],
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const world = await engine.compile({
+      document: {
+        version: 2,
+        dependencies: {},
+        instances: [
+          {
+            id: 'linkage',
+            device: 'test:linkage',
+            pose: { positionMm: [0, 500, 0], orientation: IDENTITY_QUAT },
+          },
+        ],
+        mounts: [],
+        connections: [],
+      },
+      config: DEFAULT_SCENE_3D_PHYSICS,
+      placements,
+    });
+
+    try {
+      // Push armB out-of-plane along Z to exercise 3-DOF ball joint while connect constraint holds tips together
+      world.applyExternalWrench({
+        instanceId: 'linkage',
+        bodyId: 'armB',
+        forceN: [0, 0, 2],
+      });
+      for (let i = 0; i < 60; i += 1) {
+        world.step(1 / 120, 4);
+      }
+      const { bodyPoses } = world.snapshotPoses();
+      const idxB = world.bodyIndex('linkage', 'armB')!;
+      // ballB allows out-of-plane Z motion while stay near anchor height
+      const zbMm = bodyPoses[idxB * 7 + 2]!;
+      expect(Math.abs(zbMm)).toBeGreaterThan(1);
+    } finally {
+      world.dispose();
+    }
+  });
+
+  it('grips and releases a free dynamic body using dynamicWeld', async () => {
+    const engine = createMujocoPhysicsEngine();
+    const placements = new Map([
+      [
+        'gripper',
+        makePlacement('gripper', {
+          pose: { positionMm: [0, 200, 0], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'head', kind: 'fixed', pose: IDENTITY_POSE }],
+          colliders: [
+            {
+              id: 'pad',
+              body: 'head',
+              pose: IDENTITY_POSE,
+              shape: { type: 'box', halfExtentsMm: [30, 15, 30] },
+            },
+          ],
+          dynamicWelds: [
+            {
+              id: 'mag',
+              body: 'head',
+              pose: { positionMm: [0, -15, 0], orientation: IDENTITY_QUAT },
+              maxDistanceMm: 50,
+            },
+          ],
+        }),
+      ],
+      [
+        'cube',
+        makePlacement('cube', {
+          pose: { positionMm: [0, 150, 0], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'box', kind: 'dynamic', pose: IDENTITY_POSE, massKg: 0.4 }],
+          colliders: [
+            {
+              id: 'col',
+              body: 'box',
+              pose: IDENTITY_POSE,
+              shape: { type: 'box', halfExtentsMm: [25, 25, 25] },
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const world = await engine.compile({
+      document: {
+        version: 2,
+        dependencies: {},
+        instances: [
+          {
+            id: 'gripper',
+            device: 'test:gripper',
+            pose: { positionMm: [0, 200, 0], orientation: IDENTITY_QUAT },
+          },
+          {
+            id: 'cube',
+            device: 'test:cube',
+            pose: { positionMm: [0, 150, 0], orientation: IDENTITY_QUAT },
+          },
+        ],
+        mounts: [],
+        connections: [],
+      },
+      config: DEFAULT_SCENE_3D_PHYSICS,
+      placements,
+    });
+
+    try {
+      expect(world.readWeld!('gripper', 'mag')).toEqual({ engaged: false, attached: false });
+
+      const engagedState = world.setWeld!('gripper', 'mag', true);
+      expect(engagedState).toEqual({
+        engaged: true,
+        attached: true,
+        targetInstanceId: 'cube',
+        targetBodyId: 'box',
+      });
+
+      for (let i = 0; i < 60; i += 1) {
+        world.step(1 / 120, 4);
+      }
+      const heldIdx = world.bodyIndex('cube', 'box')!;
+      const heldPoses = world.snapshotPoses().bodyPoses;
+      // Cube stays suspended near y = 150mm under gravity
+      expect(heldPoses[heldIdx * 7 + 1]!).toBeGreaterThan(135);
+
+      const releasedState = world.setWeld!('gripper', 'mag', false);
+      expect(releasedState).toEqual({ engaged: false, attached: false });
+
+      for (let i = 0; i < 40; i += 1) {
+        world.step(1 / 120, 4);
+      }
+      const droppedPoses = world.snapshotPoses().bodyPoses;
+      // Cube falls to the ground (~25mm center height)
+      expect(droppedPoses[heldIdx * 7 + 1]!).toBeLessThan(80);
+    } finally {
+      world.dispose();
+    }
+  });
+
+  it('evaluates scalar field falloffs and RF/optical beacons with LOS attenuation', async () => {
+    const engine = createMujocoPhysicsEngine();
+    const placements = new Map([
+      [
+        'env',
+        makePlacement('env', {
+          pose: IDENTITY_POSE,
+          bodies: [{ id: 'base', kind: 'fixed', pose: IDENTITY_POSE }],
+          colliders: [
+            {
+              id: 'wall',
+              body: 'base',
+              pose: { positionMm: [500, 100, 0], orientation: IDENTITY_QUAT },
+              shape: { type: 'box', halfExtentsMm: [40, 150, 150] },
+            },
+          ],
+          scalarSources: [
+            {
+              id: 'sInv',
+              body: 'base',
+              channel: 'inv',
+              pose: IDENTITY_POSE,
+              intensity: 100,
+              falloff: 'inverseSquare',
+              radiusMm: 100,
+            },
+            {
+              id: 'sGauss',
+              body: 'base',
+              channel: 'gauss',
+              pose: IDENTITY_POSE,
+              intensity: 100,
+              falloff: 'gaussian',
+              radiusMm: 100,
+            },
+            {
+              id: 'sLin',
+              body: 'base',
+              channel: 'lin',
+              pose: IDENTITY_POSE,
+              intensity: 100,
+              falloff: 'linear',
+              radiusMm: 100,
+            },
+          ],
+          scalarSensors: [
+            {
+              id: 'pInv',
+              body: 'base',
+              channel: 'inv',
+              pose: { positionMm: [100, 0, 0], orientation: IDENTITY_QUAT },
+              ambient: 10,
+            },
+            {
+              id: 'pGauss',
+              body: 'base',
+              channel: 'gauss',
+              pose: { positionMm: [100, 0, 0], orientation: IDENTITY_QUAT },
+              ambient: 10,
+            },
+            {
+              id: 'pLin',
+              body: 'base',
+              channel: 'lin',
+              pose: { positionMm: [50, 0, 0], orientation: IDENTITY_QUAT },
+              ambient: 10,
+            },
+          ],
+          beacons: [
+            {
+              id: 'open',
+              body: 'base',
+              channel: 'uwb',
+              pose: { positionMm: [0, 100, 500], orientation: IDENTITY_QUAT },
+              txPowerDbm: 0,
+              pathLossExp: 2,
+            },
+            {
+              id: 'blocked',
+              body: 'base',
+              channel: 'uwb',
+              pose: { positionMm: [1000, 100, 0], orientation: IDENTITY_QUAT },
+              txPowerDbm: 0,
+              pathLossExp: 2,
+            },
+          ],
+        }),
+      ],
+      [
+        'rover',
+        makePlacement('rover', {
+          pose: { positionMm: [0, 100, 0], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'ch', kind: 'fixed', pose: IDENTITY_POSE }],
+          beacons: [
+            {
+              id: 'selfBeacon',
+              body: 'ch',
+              channel: 'uwb',
+              pose: IDENTITY_POSE,
+            },
+          ],
+          beaconReceivers: [
+            {
+              id: 'uwb',
+              body: 'ch',
+              channel: 'uwb',
+              pose: IDENTITY_POSE,
+              maxRangeMm: 5000,
+              checkLos: true,
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const world = await engine.compile({
+      document: {
+        version: 2,
+        dependencies: {},
+        instances: [
+          { id: 'env', device: 'test:env', pose: IDENTITY_POSE },
+          {
+            id: 'rover',
+            device: 'test:rover',
+            pose: { positionMm: [0, 100, 0], orientation: IDENTITY_QUAT },
+          },
+        ],
+        mounts: [],
+        connections: [],
+      },
+      config: DEFAULT_SCENE_3D_PHYSICS,
+      placements,
+    });
+
+    try {
+      expect(world.readScalarField!('env', 'pInv').value).toBeCloseTo(60, 3);
+      expect(world.readScalarField!('env', 'pGauss').value).toBeCloseTo(
+        10 + 100 * Math.exp(-0.5),
+        3,
+      );
+      expect(world.readScalarField!('env', 'pLin').value).toBeCloseTo(60, 3);
+
+      const scan = world.readBeacon!('rover', 'uwb');
+      // Self-beacon on rover is excluded
+      expect(scan.detections.length).toBe(2);
+      const [first, second] = scan.detections;
+      expect(first!.beaconId).toBe('open');
+      expect(first!.distanceMm).toBeCloseTo(500, 1);
+      expect(first!.azimuthDeg).toBeCloseTo(0, 1);
+      expect(first!.lineOfSight).toBe(true);
+      expect(first!.rssiDbm).toBeCloseTo(6.02, 1);
+
+      expect(second!.beaconId).toBe('blocked');
+      expect(second!.distanceMm).toBeCloseTo(1000, 1);
+      expect(second!.azimuthDeg).toBeCloseTo(90, 1);
+      expect(second!.lineOfSight).toBe(false);
+      // 1m path loss = 0 dBm minus 12 dB NLOS penalty
+      expect(second!.rssiDbm).toBeCloseTo(-12, 1);
+    } finally {
+      world.dispose();
+    }
+  });
 });

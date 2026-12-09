@@ -9,6 +9,8 @@ import type { VerifiedPackage } from '../fused/package.js';
 import { createHeadlessControlHandle, NOOP_LED_HANDLE } from './electrical.js';
 import type {
   View3DActuator,
+  View3DBeacon,
+  View3DBeaconReceiver,
   View3DBody,
   View3DCamera,
   View3DCollider,
@@ -17,7 +19,10 @@ import type {
   View3DContactSensor,
   View3DContext,
   View3DControl,
+  View3DDynamicWeld,
   View3DEncoder,
+  View3DEqualityConstraint,
+  View3DForceTorqueSensor,
   View3DGnss,
   View3DImu,
   View3DJoint,
@@ -29,8 +34,11 @@ import type {
   View3DPinReference,
   View3DPlacement,
   View3DRasterTexture,
+  View3DRayArray,
   View3DRenderScene,
   View3DSampleRay,
+  View3DScalarSensor,
+  View3DScalarSource,
   View3DSnapSurface,
 } from './types.js';
 
@@ -58,6 +66,14 @@ export function createRegistration(
   const magneticSensors = new Map<string, View3DMagneticSensor>();
   const gnssSensors = new Map<string, View3DGnss>();
   const cameras = new Map<string, View3DCamera>();
+  const equalityConstraints = new Map<string, View3DEqualityConstraint>();
+  const rayArrays = new Map<string, View3DRayArray>();
+  const forceTorqueSensors = new Map<string, View3DForceTorqueSensor>();
+  const dynamicWelds = new Map<string, View3DDynamicWeld>();
+  const scalarSources = new Map<string, View3DScalarSource>();
+  const scalarSensors = new Map<string, View3DScalarSensor>();
+  const beacons = new Map<string, View3DBeacon>();
+  const beaconReceivers = new Map<string, View3DBeaconReceiver>();
   const leds = new Map<string, View3DLed>();
   const controls = new Map<string, View3DControl>();
   const nodes = new Map<string, View3DNode>();
@@ -200,7 +216,12 @@ export function createRegistration(
     addJoint(input) {
       const joint = add(joints, input);
       checkPose(joint.localPose);
-      if (joint.kind !== 'fixed' && joint.kind !== 'hinge' && joint.kind !== 'slide')
+      if (
+        joint.kind !== 'fixed' &&
+        joint.kind !== 'hinge' &&
+        joint.kind !== 'slide' &&
+        joint.kind !== 'ball'
+      )
         throw new Error(`physics/invalid-joint: Invalid joint kind for ${joint.id}`);
       if (
         joint.limits !== undefined &&
@@ -224,6 +245,15 @@ export function createRegistration(
         (!Number.isFinite(joint.armature) || joint.armature < 0)
       ) {
         throw new Error(`physics/invalid-joint: Joint ${joint.id} armature must be non-negative`);
+      }
+      if (
+        joint.stiffness !== undefined &&
+        (!Number.isFinite(joint.stiffness) || joint.stiffness < 0)
+      ) {
+        throw new Error(`physics/invalid-joint: Joint ${joint.id} stiffness must be non-negative`);
+      }
+      if (joint.springRef !== undefined && !Number.isFinite(joint.springRef)) {
+        throw new Error(`physics/invalid-joint: Joint ${joint.id} springRef must be finite`);
       }
     },
     addActuator: (input) => {
@@ -446,6 +476,211 @@ export function createRegistration(
         );
       }
     },
+    addEqualityConstraint(input) {
+      const eq = add(equalityConstraints, input);
+      if (eq.kind !== 'connect' && eq.kind !== 'weld') {
+        throw new Error(`physics/invalid-joint: Equality constraint ${eq.id} has invalid kind`);
+      }
+      if (eq.bodyA === eq.bodyB) {
+        throw new Error(
+          `physics/invalid-joint: Equality constraint ${eq.id} requires two distinct bodies`,
+        );
+      }
+      if (eq.anchorMm !== undefined && !finiteTuple(eq.anchorMm, 3)) {
+        throw new Error(
+          `physics/invalid-joint: Equality constraint ${eq.id} anchorMm must have 3 finite coordinates`,
+        );
+      }
+      if (eq.relPose !== undefined) checkPose(eq.relPose);
+    },
+    addRayArray(input) {
+      const arr = add(rayArrays, input);
+      checkPose(arr.pose);
+      if (
+        !Array.isArray(arr.azimuthDeg) ||
+        arr.azimuthDeg.length < 1 ||
+        arr.azimuthDeg.length > 360 ||
+        !arr.azimuthDeg.every((a) => typeof a === 'number' && Number.isFinite(a))
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: RayArray ${arr.id} azimuthDeg must contain 1..360 finite angles`,
+        );
+      }
+      const el = arr.elevationDeg ?? [0];
+      if (
+        !Array.isArray(el) ||
+        el.length < 1 ||
+        el.length > 32 ||
+        !el.every((a) => typeof a === 'number' && Number.isFinite(a))
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: RayArray ${arr.id} elevationDeg must contain 1..32 finite angles`,
+        );
+      }
+      if (arr.azimuthDeg.length * el.length > 1024) {
+        throw new Error(
+          `physics/invalid-sensor: RayArray ${arr.id} exceeds maximum 1024 rays per array`,
+        );
+      }
+      if (
+        typeof arr.maxRangeMm !== 'number' ||
+        !Number.isFinite(arr.maxRangeMm) ||
+        arr.maxRangeMm <= 0
+      ) {
+        throw new Error(`physics/invalid-sensor: RayArray ${arr.id} maxRangeMm must be positive`);
+      }
+      if (
+        arr.noiseStdMm !== undefined &&
+        (typeof arr.noiseStdMm !== 'number' ||
+          !Number.isFinite(arr.noiseStdMm) ||
+          arr.noiseStdMm < 0)
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: RayArray ${arr.id} noiseStdMm must be non-negative`,
+        );
+      }
+    },
+    addForceTorqueSensor(input) {
+      const sensor = add(forceTorqueSensors, input);
+      checkPose(sensor.pose);
+      if (
+        sensor.noise?.forceStdN !== undefined &&
+        (!Number.isFinite(sensor.noise.forceStdN) || sensor.noise.forceStdN < 0)
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: ForceTorqueSensor ${sensor.id} forceStdN must be non-negative`,
+        );
+      }
+      if (
+        sensor.noise?.torqueStdNm !== undefined &&
+        (!Number.isFinite(sensor.noise.torqueStdNm) || sensor.noise.torqueStdNm < 0)
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: ForceTorqueSensor ${sensor.id} torqueStdNm must be non-negative`,
+        );
+      }
+    },
+    addDynamicWeld(input) {
+      const weld = add(dynamicWelds, input);
+      checkPose(weld.pose);
+      if (
+        weld.maxDistanceMm !== undefined &&
+        (typeof weld.maxDistanceMm !== 'number' ||
+          !Number.isFinite(weld.maxDistanceMm) ||
+          weld.maxDistanceMm <= 0)
+      ) {
+        throw new Error(
+          `physics/invalid-actuator: DynamicWeld ${weld.id} maxDistanceMm must be positive`,
+        );
+      }
+    },
+    addScalarSource(input) {
+      const src = add(scalarSources, input);
+      if (typeof src.channel !== 'string' || src.channel.trim() === '') {
+        throw new Error(
+          `physics/invalid-sensor: ScalarSource ${src.id} requires a non-empty channel`,
+        );
+      }
+      checkPose(src.pose);
+      if (typeof src.intensity !== 'number' || !Number.isFinite(src.intensity)) {
+        throw new Error(`physics/invalid-sensor: ScalarSource ${src.id} intensity must be finite`);
+      }
+      if (
+        src.falloff !== undefined &&
+        src.falloff !== 'inverseSquare' &&
+        src.falloff !== 'gaussian' &&
+        src.falloff !== 'linear'
+      ) {
+        throw new Error(`physics/invalid-sensor: ScalarSource ${src.id} has invalid falloff`);
+      }
+      if (
+        src.radiusMm !== undefined &&
+        (typeof src.radiusMm !== 'number' || !Number.isFinite(src.radiusMm) || src.radiusMm <= 0)
+      ) {
+        throw new Error(`physics/invalid-sensor: ScalarSource ${src.id} radiusMm must be positive`);
+      }
+    },
+    addScalarSensor(input) {
+      const sensor = add(scalarSensors, input);
+      if (typeof sensor.channel !== 'string' || sensor.channel.trim() === '') {
+        throw new Error(
+          `physics/invalid-sensor: ScalarSensor ${sensor.id} requires a non-empty channel`,
+        );
+      }
+      checkPose(sensor.pose);
+      if (
+        sensor.ambient !== undefined &&
+        (typeof sensor.ambient !== 'number' || !Number.isFinite(sensor.ambient))
+      ) {
+        throw new Error(`physics/invalid-sensor: ScalarSensor ${sensor.id} ambient must be finite`);
+      }
+      if (
+        sensor.noiseStd !== undefined &&
+        (typeof sensor.noiseStd !== 'number' ||
+          !Number.isFinite(sensor.noiseStd) ||
+          sensor.noiseStd < 0)
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: ScalarSensor ${sensor.id} noiseStd must be non-negative`,
+        );
+      }
+    },
+    addBeacon(input) {
+      const beacon = add(beacons, input);
+      checkPose(beacon.pose);
+      if (
+        beacon.channel !== undefined &&
+        (typeof beacon.channel !== 'string' || beacon.channel.trim() === '')
+      ) {
+        throw new Error(`physics/invalid-sensor: Beacon ${beacon.id} channel must be non-empty`);
+      }
+      if (
+        beacon.txPowerDbm !== undefined &&
+        (typeof beacon.txPowerDbm !== 'number' || !Number.isFinite(beacon.txPowerDbm))
+      ) {
+        throw new Error(`physics/invalid-sensor: Beacon ${beacon.id} txPowerDbm must be finite`);
+      }
+      if (
+        beacon.pathLossExp !== undefined &&
+        (typeof beacon.pathLossExp !== 'number' ||
+          !Number.isFinite(beacon.pathLossExp) ||
+          beacon.pathLossExp <= 0)
+      ) {
+        throw new Error(`physics/invalid-sensor: Beacon ${beacon.id} pathLossExp must be positive`);
+      }
+    },
+    addBeaconReceiver(input) {
+      const receiver = add(beaconReceivers, input);
+      checkPose(receiver.pose);
+      if (
+        receiver.channel !== undefined &&
+        (typeof receiver.channel !== 'string' || receiver.channel.trim() === '')
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: BeaconReceiver ${receiver.id} channel must be non-empty`,
+        );
+      }
+      if (
+        receiver.maxRangeMm !== undefined &&
+        (typeof receiver.maxRangeMm !== 'number' ||
+          !Number.isFinite(receiver.maxRangeMm) ||
+          receiver.maxRangeMm <= 0)
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: BeaconReceiver ${receiver.id} maxRangeMm must be positive`,
+        );
+      }
+      if (
+        receiver.rangeNoiseStdMm !== undefined &&
+        (typeof receiver.rangeNoiseStdMm !== 'number' ||
+          !Number.isFinite(receiver.rangeNoiseStdMm) ||
+          receiver.rangeNoiseStdMm < 0)
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: BeaconReceiver ${receiver.id} rangeNoiseStdMm must be non-negative`,
+        );
+      }
+    },
     addMesh(input) {
       const mesh = registerNode(input);
       if (
@@ -622,12 +857,26 @@ export function createRegistration(
         ...magneticSensors.values(),
         ...gnssSensors.values(),
         ...cameras.values(),
+        ...rayArrays.values(),
+        ...forceTorqueSensors.values(),
+        ...dynamicWelds.values(),
+        ...scalarSources.values(),
+        ...scalarSensors.values(),
+        ...beacons.values(),
+        ...beaconReceivers.values(),
         ...leds.values(),
         ...controls.values(),
         ...nodes.values(),
       ]) {
         if (item.body !== undefined && !bodies.has(item.body))
           throw new Error(`${item.id} references unknown body ${item.body}`);
+      }
+      for (const eq of equalityConstraints.values()) {
+        if (!bodies.has(eq.bodyA) || !bodies.has(eq.bodyB)) {
+          throw new Error(
+            `physics/invalid-joint: Equality constraint ${eq.id} references unknown body`,
+          );
+        }
       }
       for (const contact of contacts.values()) {
         if (contact.connector === undefined) continue;
@@ -649,16 +898,16 @@ export function createRegistration(
       }
       for (const actuator of actuators.values()) {
         const target = joints.get(actuator.joint);
-        if (target === undefined || target.kind === 'fixed')
+        if (target === undefined || (target.kind !== 'hinge' && target.kind !== 'slide'))
           throw new Error(
-            `physics/invalid-actuator: Actuator ${actuator.id} must reference a movable joint`,
+            `physics/invalid-actuator: Actuator ${actuator.id} must reference a 1-DOF joint`,
           );
       }
       for (const encoder of encoders.values()) {
         const target = joints.get(encoder.joint);
-        if (target === undefined || target.kind === 'fixed')
+        if (target === undefined || (target.kind !== 'hinge' && target.kind !== 'slide'))
           throw new Error(
-            `physics/invalid-sensor: Encoder ${encoder.id} must reference a movable joint`,
+            `physics/invalid-sensor: Encoder ${encoder.id} must reference a 1-DOF joint`,
           );
       }
       for (const sensor of contactSensors.values()) {
@@ -688,6 +937,14 @@ export function createRegistration(
         magneticSensors: [...magneticSensors.values()],
         gnssSensors: [...gnssSensors.values()],
         cameras: [...cameras.values()],
+        equalityConstraints: [...equalityConstraints.values()],
+        rayArrays: [...rayArrays.values()],
+        forceTorqueSensors: [...forceTorqueSensors.values()],
+        dynamicWelds: [...dynamicWelds.values()],
+        scalarSources: [...scalarSources.values()],
+        scalarSensors: [...scalarSensors.values()],
+        beacons: [...beacons.values()],
+        beaconReceivers: [...beaconReceivers.values()],
       };
     },
   };

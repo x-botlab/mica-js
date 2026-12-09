@@ -82,10 +82,10 @@ export interface View3DJoint {
   readonly id: string;
   readonly parentBody: string;
   readonly childBody: string;
-  readonly kind: 'fixed' | 'hinge' | 'slide';
+  readonly kind: 'fixed' | 'hinge' | 'slide' | 'ball';
   /** Joint frame in parent-body coordinates. Hinges rotate about local +Z; slides translate along +Z. */
   readonly localPose: Scene3DPose;
-  /** Joint limits [min, max] in rad (hinge) or mm (slide). */
+  /** Joint limits [min, max] in rad (hinge/ball) or mm (slide). */
   readonly limits?: readonly [number, number];
   /** Viscous joint damping (>= 0). */
   readonly damping?: number;
@@ -93,6 +93,21 @@ export interface View3DJoint {
   readonly frictionLoss?: number;
   /** Reflected rotor/gearbox armature inertia (>= 0). */
   readonly armature?: number;
+  /** Linear joint spring stiffness (>= 0; Nm/rad for hinge/ball, N/m for slide). */
+  readonly stiffness?: number;
+  /** Equilibrium rest position for spring stiffness (rad for hinge, mm for slide). */
+  readonly springRef?: number;
+}
+
+export interface View3DEqualityConstraint {
+  readonly id: string;
+  readonly kind: 'connect' | 'weld';
+  readonly bodyA: string;
+  readonly bodyB: string;
+  /** Shared anchor point in bodyA coordinates (mm), used for `connect` constraints. */
+  readonly anchorMm?: View3DPoint;
+  /** Target relative pose of bodyB in bodyA frame, used for `weld` constraints. */
+  readonly relPose?: Scene3DPose;
 }
 
 export interface View3DActuator {
@@ -219,6 +234,75 @@ export interface View3DCamera {
   readonly format?: View3DCameraFormat;
 }
 
+export interface View3DRayArray {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+  /** Horizontal scan angles around local +Y (deg; 0° points along local +Z). */
+  readonly azimuthDeg: readonly number[];
+  /** Vertical elevation angles (deg; defaults to `[0]`). */
+  readonly elevationDeg?: readonly number[];
+  readonly maxRangeMm: number;
+  readonly noiseStdMm?: number;
+}
+
+export interface View3DForceTorqueSensor {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+  readonly noise?: {
+    readonly forceStdN?: number;
+    readonly torqueStdNm?: number;
+  };
+}
+
+export interface View3DDynamicWeld {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+  readonly maxDistanceMm?: number;
+}
+
+export type View3DScalarFalloff = 'inverseSquare' | 'gaussian' | 'linear';
+
+export interface View3DScalarSource {
+  readonly id: string;
+  readonly body?: string;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly intensity: number;
+  readonly falloff?: View3DScalarFalloff;
+  readonly radiusMm?: number;
+}
+
+export interface View3DScalarSensor {
+  readonly id: string;
+  readonly body?: string;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly ambient?: number;
+  readonly noiseStd?: number;
+}
+
+export interface View3DBeacon {
+  readonly id: string;
+  readonly body?: string;
+  readonly channel?: string;
+  readonly pose: Scene3DPose;
+  readonly txPowerDbm?: number;
+  readonly pathLossExp?: number;
+}
+
+export interface View3DBeaconReceiver {
+  readonly id: string;
+  readonly body?: string;
+  readonly channel?: string;
+  readonly pose: Scene3DPose;
+  readonly maxRangeMm?: number;
+  readonly rangeNoiseStdMm?: number;
+  readonly checkLos?: boolean;
+}
+
 export interface View3DNode {
   readonly id: string;
   readonly body?: string;
@@ -327,6 +411,14 @@ export interface View3DContext {
   addMagneticSensor(sensor: View3DMagneticSensor): void;
   addGnss(gnss: View3DGnss): void;
   addCamera(camera: View3DCamera): void;
+  addEqualityConstraint(constraint: View3DEqualityConstraint): void;
+  addRayArray(array: View3DRayArray): void;
+  addForceTorqueSensor(sensor: View3DForceTorqueSensor): void;
+  addDynamicWeld(weld: View3DDynamicWeld): void;
+  addScalarSource(source: View3DScalarSource): void;
+  addScalarSensor(sensor: View3DScalarSensor): void;
+  addBeacon(beacon: View3DBeacon): void;
+  addBeaconReceiver(receiver: View3DBeaconReceiver): void;
   addMesh(mesh: View3DMesh): View3DNodeHandle;
   loadGlb(glb: View3DGlb): Promise<View3DNodeHandle>;
   addLed(led: View3DLed): View3DLedHandle;
@@ -368,6 +460,14 @@ export interface View3DPlacement {
   readonly magneticSensors?: readonly View3DMagneticSensor[];
   readonly gnssSensors?: readonly View3DGnss[];
   readonly cameras?: readonly View3DCamera[];
+  readonly equalityConstraints?: readonly View3DEqualityConstraint[];
+  readonly rayArrays?: readonly View3DRayArray[];
+  readonly forceTorqueSensors?: readonly View3DForceTorqueSensor[];
+  readonly dynamicWelds?: readonly View3DDynamicWeld[];
+  readonly scalarSources?: readonly View3DScalarSource[];
+  readonly scalarSensors?: readonly View3DScalarSensor[];
+  readonly beacons?: readonly View3DBeacon[];
+  readonly beaconReceivers?: readonly View3DBeaconReceiver[];
 }
 
 /** Off-scene renderer workspace. Spatial values use mm except GLB geometry, which uses metres. */

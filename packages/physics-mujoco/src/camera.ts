@@ -1,8 +1,19 @@
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
-import type { ModelCameraFormat, ModelCameraFrame } from '@mica-js/sdk/fused';
+import type { ModelCameraFormat, ModelCameraFrame, ModelRayArraySample } from '@mica-js/sdk/fused';
 import { mujocoPointToMica } from '@mica-js/sdk/view3d';
 import { sampleRasterTexture, type CompiledOpticalSampler } from './optical.js';
 import { readAttachmentWorldMicaM, rotateVecByXyzw } from './sensors.js';
+
+export interface LiveRayArrayEntry {
+  readonly mjBodyId: number;
+  readonly pose: Scene3DPose;
+  readonly azimuthDeg: readonly number[];
+  readonly elevationDeg: readonly number[];
+  readonly maxRangeMm: number;
+  readonly noiseStdMm: number;
+  readonly seed: number;
+  sampleNoise: () => number;
+}
 
 export type CompiledCameraGeomShape =
   | { readonly kind: 'box'; readonly halfExtentsJ: readonly [number, number, number] }
@@ -262,6 +273,219 @@ function intersectCapsuleZ(
   return hit ? { t: bestT, nx: bestNx, ny: bestNy, nz: bestNz } : undefined;
 }
 
+function buildGeomSnapshots(
+  geoms: readonly CompiledCameraGeom[],
+  excludeBodyId: number,
+  geomXpos: Float64Array,
+  geomXmat: Float64Array,
+): GeomWorldSnapshot[] {
+  const activeGeoms: GeomWorldSnapshot[] = [];
+  for (const meta of geoms) {
+    if (meta.mjBodyId === excludeBodyId) continue;
+    const g3 = meta.mjGeomId * 3;
+    const g9 = meta.mjGeomId * 9;
+    const r00 = geomXmat[g9] ?? 1;
+    const r01 = geomXmat[g9 + 1] ?? 0;
+    const r02 = geomXmat[g9 + 2] ?? 0;
+    const r10 = geomXmat[g9 + 3] ?? 0;
+    const r11 = geomXmat[g9 + 4] ?? 1;
+    const r12 = geomXmat[g9 + 5] ?? 0;
+    const r20 = geomXmat[g9 + 6] ?? 0;
+    const r21 = geomXmat[g9 + 7] ?? 0;
+    const r22 = geomXmat[g9 + 8] ?? 1;
+    const [cxOff, cyOff, czOff] = meta.centerOffsetJ;
+    const pxJ = (geomXpos[g3] ?? 0) + r00 * cxOff + r01 * cyOff + r02 * czOff;
+    const pyJ = (geomXpos[g3 + 1] ?? 0) + r10 * cxOff + r11 * cyOff + r12 * czOff;
+    const pzJ = (geomXpos[g3 + 2] ?? 0) + r20 * cxOff + r21 * cyOff + r22 * czOff;
+    activeGeoms.push({ meta, pxJ, pyJ, pzJ, r00, r01, r02, r10, r11, r12, r20, r21, r22 });
+  }
+  return activeGeoms;
+}
+
+function castSingleRayWorldJ(
+  oxJ: number,
+  oyJ: number,
+  ozJ: number,
+  dxJ: number,
+  dyJ: number,
+  dzJ: number,
+  tMin: number,
+  maxT: number,
+  activeGeoms: readonly GeomWorldSnapshot[],
+  ground: { readonly enabled: boolean; readonly yM: number },
+): {
+  readonly bestT: number;
+  readonly hitGround: boolean;
+  readonly hitGeom: GeomWorldSnapshot | undefined;
+  readonly hitLocalNormal: readonly [number, number, number] | undefined;
+  readonly hitLocalX: number;
+  readonly hitLocalY: number;
+  readonly hitLocalZ: number;
+} {
+  let bestT = maxT;
+  let hitGeom: GeomWorldSnapshot | undefined;
+  let hitLocalNormal: readonly [number, number, number] | undefined;
+  let hitLocalX = 0;
+  let hitLocalY = 0;
+  let hitLocalZ = 0;
+  let hitGround = false;
+
+  if (ground.enabled && Math.abs(dzJ) > 1e-12) {
+    const tGround = (ground.yM - ozJ) / dzJ;
+    if (tGround > tMin && tGround < bestT) {
+      bestT = tGround;
+      hitGround = true;
+    }
+  }
+
+  for (let gi = 0; gi < activeGeoms.length; gi += 1) {
+    const g = activeGeoms[gi]!;
+    const rx = g.pxJ - oxJ;
+    const ry = g.pyJ - oyJ;
+    const rz = g.pzJ - ozJ;
+    const proj = rx * dxJ + ry * dyJ + rz * dzJ;
+    const maxDist = bestT + g.meta.boundRadiusM;
+    if (proj < -g.meta.boundRadiusM || proj > maxDist) continue;
+    const perpSq = rx * rx + ry * ry + rz * rz - proj * proj;
+    if (perpSq > g.meta.boundRadiusM * g.meta.boundRadiusM) continue;
+
+    const oxL = -g.r00 * rx - g.r10 * ry - g.r20 * rz;
+    const oyL = -g.r01 * rx - g.r11 * ry - g.r21 * rz;
+    const ozL = -g.r02 * rx - g.r12 * ry - g.r22 * rz;
+    const dxL = g.r00 * dxJ + g.r10 * dyJ + g.r20 * dzJ;
+    const dyL = g.r01 * dxJ + g.r11 * dyJ + g.r21 * dzJ;
+    const dzL = g.r02 * dxJ + g.r12 * dyJ + g.r22 * dzJ;
+
+    const shape = g.meta.shape;
+    let hit:
+      | { readonly t: number; readonly nx: number; readonly ny: number; readonly nz: number }
+      | undefined;
+    if (shape.kind === 'box') {
+      hit = intersectBox(
+        oxL,
+        oyL,
+        ozL,
+        dxL,
+        dyL,
+        dzL,
+        shape.halfExtentsJ[0],
+        shape.halfExtentsJ[1],
+        shape.halfExtentsJ[2],
+        tMin,
+        bestT,
+      );
+    } else if (shape.kind === 'sphere') {
+      hit = intersectSphere(oxL, oyL, ozL, dxL, dyL, dzL, shape.radiusM, tMin, bestT);
+    } else if (shape.kind === 'cylinder') {
+      hit = intersectCylinderZ(
+        oxL,
+        oyL,
+        ozL,
+        dxL,
+        dyL,
+        dzL,
+        shape.radiusM,
+        shape.halfLengthM,
+        tMin,
+        bestT,
+      );
+    } else {
+      hit = intersectCapsuleZ(
+        oxL,
+        oyL,
+        ozL,
+        dxL,
+        dyL,
+        dzL,
+        shape.radiusM,
+        shape.halfLengthM,
+        tMin,
+        bestT,
+      );
+    }
+
+    if (hit !== undefined && hit.t < bestT) {
+      bestT = hit.t;
+      hitGround = false;
+      hitGeom = g;
+      hitLocalNormal = [hit.nx, hit.ny, hit.nz];
+      hitLocalX = oxL + hit.t * dxL + g.meta.centerOffsetJ[0];
+      hitLocalY = oyL + hit.t * dyL + g.meta.centerOffsetJ[1];
+      hitLocalZ = ozL + hit.t * dzL + g.meta.centerOffsetJ[2];
+    }
+  }
+
+  return { bestT, hitGround, hitGeom, hitLocalNormal, hitLocalX, hitLocalY, hitLocalZ };
+}
+
+export function scanRayArray(
+  array: LiveRayArrayEntry,
+  geoms: readonly CompiledCameraGeom[],
+  ground: { readonly enabled: boolean; readonly yM: number },
+  bodyXpos: Float64Array,
+  bodyXquat: Float64Array,
+  geomXpos: Float64Array,
+  geomXmat: Float64Array,
+): ModelRayArraySample {
+  const sensorWorld = readAttachmentWorldMicaM(bodyXpos, bodyXquat, array.mjBodyId, array.pose);
+  const oxJ = sensorWorld.posM[0];
+  const oyJ = -sensorWorld.posM[2];
+  const ozJ = sensorWorld.posM[1];
+  const activeGeoms = buildGeomSnapshots(geoms, array.mjBodyId, geomXpos, geomXmat);
+
+  const azimuthCount = array.azimuthDeg.length;
+  const elevationCount = array.elevationDeg.length;
+  const total = azimuthCount * elevationCount;
+  const distancesMm = new Float32Array(total);
+  const hits = new Uint8Array(total);
+  const maxRangeM = array.maxRangeMm / 1000;
+  const degToRad = Math.PI / 180;
+
+  let outIdx = 0;
+  for (let ei = 0; ei < elevationCount; ei += 1) {
+    const elRad = array.elevationDeg[ei]! * degToRad;
+    const cosEl = Math.cos(elRad);
+    const sinEl = Math.sin(elRad);
+    for (let ai = 0; ai < azimuthCount; ai += 1) {
+      const azRad = array.azimuthDeg[ai]! * degToRad;
+      const localDirMica: readonly [number, number, number] = [
+        cosEl * Math.sin(azRad),
+        sinEl,
+        cosEl * Math.cos(azRad),
+      ];
+      const worldDirMica = rotateVecByXyzw(sensorWorld.quat, localDirMica);
+      const dxJ = worldDirMica[0];
+      const dyJ = -worldDirMica[2];
+      const dzJ = worldDirMica[1];
+
+      const res = castSingleRayWorldJ(
+        oxJ,
+        oyJ,
+        ozJ,
+        dxJ,
+        dyJ,
+        dzJ,
+        0,
+        maxRangeM,
+        activeGeoms,
+        ground,
+      );
+      if (res.hitGround || res.hitGeom !== undefined) {
+        const noisyMm =
+          res.bestT * 1000 + (array.noiseStdMm > 0 ? array.sampleNoise() * array.noiseStdMm : 0);
+        distancesMm[outIdx] = Math.max(0, Math.min(array.maxRangeMm, noisyMm));
+        hits[outIdx] = 1;
+      } else {
+        distancesMm[outIdx] = array.maxRangeMm;
+        hits[outIdx] = 0;
+      }
+      outIdx += 1;
+    }
+  }
+
+  return { distancesMm, hits, azimuthCount, elevationCount };
+}
+
 export function renderCameraFrame(
   camera: LiveCameraEntry,
   geoms: readonly CompiledCameraGeom[],
@@ -281,38 +505,15 @@ export function renderCameraFrame(
   const upMica = rotateVecByXyzw(camWorld.quat, [0, 1, 0]);
   const rightMica = rotateVecByXyzw(camWorld.quat, [-1, 0, 0]);
 
-  const camOxMica = camWorld.posM[0];
-  const camOyMica = camWorld.posM[1];
-  const camOzMica = camWorld.posM[2];
-  // Convert Mica camera origin & basis directly to MuJoCo world coords [x, -z, y] for geom tests.
-  const camOxJ = camOxMica;
-  const camOyJ = -camOzMica;
-  const camOzJ = camOyMica;
+  const camOxJ = camWorld.posM[0];
+  const camOyJ = -camWorld.posM[2];
+  const camOzJ = camWorld.posM[1];
 
   const forwardJ = [forwardMica[0], -forwardMica[2], forwardMica[1]] as const;
   const upJ = [upMica[0], -upMica[2], upMica[1]] as const;
   const rightJ = [rightMica[0], -rightMica[2], rightMica[1]] as const;
 
-  const activeGeoms: GeomWorldSnapshot[] = [];
-  for (const meta of geoms) {
-    if (meta.mjBodyId === camera.mjBodyId) continue;
-    const g3 = meta.mjGeomId * 3;
-    const g9 = meta.mjGeomId * 9;
-    const r00 = geomXmat[g9] ?? 1;
-    const r01 = geomXmat[g9 + 1] ?? 0;
-    const r02 = geomXmat[g9 + 2] ?? 0;
-    const r10 = geomXmat[g9 + 3] ?? 0;
-    const r11 = geomXmat[g9 + 4] ?? 1;
-    const r12 = geomXmat[g9 + 5] ?? 0;
-    const r20 = geomXmat[g9 + 6] ?? 0;
-    const r21 = geomXmat[g9 + 7] ?? 0;
-    const r22 = geomXmat[g9 + 8] ?? 1;
-    const [cxOff, cyOff, czOff] = meta.centerOffsetJ;
-    const pxJ = (geomXpos[g3] ?? 0) + r00 * cxOff + r01 * cyOff + r02 * czOff;
-    const pyJ = (geomXpos[g3 + 1] ?? 0) + r10 * cxOff + r11 * cyOff + r12 * czOff;
-    const pzJ = (geomXpos[g3 + 2] ?? 0) + r20 * cxOff + r21 * cyOff + r22 * czOff;
-    activeGeoms.push({ meta, pxJ, pyJ, pzJ, r00, r01, r02, r10, r11, r12, r20, r21, r22 });
-  }
+  const activeGeoms = buildGeomSnapshots(geoms, camera.mjBodyId, geomXpos, geomXmat);
 
   const tanHalfY = Math.tan(((fovDeg * Math.PI) / 180) * 0.5);
   const tanHalfX = tanHalfY * (width / height);
@@ -337,103 +538,19 @@ export function renderCameraFrame(
       const dyJ = rawDyJ * invLen;
       const dzJ = rawDzJ * invLen;
 
-      // Minimum ray t along unit ray corresponds to Z-depth = nearM -> cosTheta = 1 / dirLen
-      let bestT = farM * dirLen;
-      const tMin = nearM * dirLen;
-      let hitGeom: GeomWorldSnapshot | undefined;
-      let hitLocalNormal: readonly [number, number, number] | undefined;
-      let hitLocalX = 0;
-      let hitLocalY = 0;
-      let hitLocalZ = 0;
-      let hitGround = false;
-
-      // Ground plane y_Mica = ground.yM -> z_Mujoco = ground.yM
-      if (ground.enabled && Math.abs(dzJ) > 1e-12) {
-        const tGround = (ground.yM - camOzJ) / dzJ;
-        if (tGround > tMin && tGround < bestT) {
-          bestT = tGround;
-          hitGround = true;
-        }
-      }
-
-      for (let gi = 0; gi < activeGeoms.length; gi += 1) {
-        const g = activeGeoms[gi]!;
-        // Fast bounding-sphere reject in MuJoCo world space
-        const rx = g.pxJ - camOxJ;
-        const ry = g.pyJ - camOyJ;
-        const rz = g.pzJ - camOzJ;
-        const proj = rx * dxJ + ry * dyJ + rz * dzJ;
-        const maxDist = bestT + g.meta.boundRadiusM;
-        if (proj < -g.meta.boundRadiusM || proj > maxDist) continue;
-        const perpSq = rx * rx + ry * ry + rz * rz - proj * proj;
-        if (perpSq > g.meta.boundRadiusM * g.meta.boundRadiusM) continue;
-
-        // Transform ray to offset geom-local MuJoCo frame
-        const oxL = -g.r00 * rx - g.r10 * ry - g.r20 * rz;
-        const oyL = -g.r01 * rx - g.r11 * ry - g.r21 * rz;
-        const ozL = -g.r02 * rx - g.r12 * ry - g.r22 * rz;
-        const dxL = g.r00 * dxJ + g.r10 * dyJ + g.r20 * dzJ;
-        const dyL = g.r01 * dxJ + g.r11 * dyJ + g.r21 * dzJ;
-        const dzL = g.r02 * dxJ + g.r12 * dyJ + g.r22 * dzJ;
-
-        const shape = g.meta.shape;
-        let hit:
-          | { readonly t: number; readonly nx: number; readonly ny: number; readonly nz: number }
-          | undefined;
-        if (shape.kind === 'box') {
-          hit = intersectBox(
-            oxL,
-            oyL,
-            ozL,
-            dxL,
-            dyL,
-            dzL,
-            shape.halfExtentsJ[0],
-            shape.halfExtentsJ[1],
-            shape.halfExtentsJ[2],
-            tMin,
-            bestT,
-          );
-        } else if (shape.kind === 'sphere') {
-          hit = intersectSphere(oxL, oyL, ozL, dxL, dyL, dzL, shape.radiusM, tMin, bestT);
-        } else if (shape.kind === 'cylinder') {
-          hit = intersectCylinderZ(
-            oxL,
-            oyL,
-            ozL,
-            dxL,
-            dyL,
-            dzL,
-            shape.radiusM,
-            shape.halfLengthM,
-            tMin,
-            bestT,
-          );
-        } else {
-          hit = intersectCapsuleZ(
-            oxL,
-            oyL,
-            ozL,
-            dxL,
-            dyL,
-            dzL,
-            shape.radiusM,
-            shape.halfLengthM,
-            tMin,
-            bestT,
-          );
-        }
-
-        if (hit !== undefined && hit.t < bestT) {
-          bestT = hit.t;
-          hitGround = false;
-          hitGeom = g;
-          hitLocalNormal = [hit.nx, hit.ny, hit.nz];
-          hitLocalX = oxL + hit.t * dxL + g.meta.centerOffsetJ[0];
-          hitLocalY = oyL + hit.t * dyL + g.meta.centerOffsetJ[1];
-          hitLocalZ = ozL + hit.t * dzL + g.meta.centerOffsetJ[2];
-        }
-      }
+      const { bestT, hitGround, hitGeom, hitLocalNormal, hitLocalX, hitLocalY, hitLocalZ } =
+        castSingleRayWorldJ(
+          camOxJ,
+          camOyJ,
+          camOzJ,
+          dxJ,
+          dyJ,
+          dzJ,
+          nearM * dirLen,
+          farM * dirLen,
+          activeGeoms,
+          ground,
+        );
 
       const pixelIndex = py * width + px;
       if (depthData !== undefined) {

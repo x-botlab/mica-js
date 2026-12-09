@@ -888,4 +888,281 @@ device MultiSensorPod() {
       channel.port2.close();
     }
   });
+
+  it('streams rayArray, forceTorque, dynamicWeld, scalarField, and beacon readings over worker RPC', async () => {
+    const p2BotIr = await compileDDL(`
+device P2Robot() {
+  pin out;
+}
+`);
+    const p2EnvIr = await compileDDL(`
+device P2Arena() {
+  pin out;
+}
+`);
+    const canonicalJson = (value: unknown): string => {
+      if (value === null || typeof value !== 'object') return JSON.stringify(value);
+      if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+      const record = value as Record<string, unknown>;
+      return `{${Object.keys(record)
+        .sort()
+        .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+        .join(',')}}`;
+    };
+
+    const makeInlinePkg = (
+      id: string,
+      rawFiles: Record<string, Uint8Array>,
+    ): { lock: { id: string; version: string; integrity: string }; pkg: PackageFiles } => {
+      const files: Record<string, { size: number; integrity: string }> = {};
+      for (const [k, v] of Object.entries(rawFiles)) {
+        files[k] = {
+          size: v.length,
+          integrity: `sha256:${createHash('sha256').update(v).digest('hex')}`,
+        };
+      }
+      const lock = {
+        id,
+        version: '1.0.0',
+        integrity: `sha256:${createHash('sha256')
+          .update(canonicalJson({ id, version: '1.0.0', files }))
+          .digest('hex')}`,
+      };
+      return {
+        lock,
+        pkg: { lock, files, read: async (path) => rawFiles[path]!.slice() },
+      };
+    };
+
+    const arenaManifest = {
+      publisher: 'test',
+      name: 'p2-arena',
+      version: '1.0.0',
+      engines: { mica: '^1.0.0' },
+      displayName: 'P2 Arena',
+      pins: { out: {} },
+      entries: { view3d: 'view3d.js' },
+      model: { entry: 'model.js', methods: {} },
+    };
+    const botManifest = {
+      publisher: 'test',
+      name: 'p2-robot',
+      version: '1.0.0',
+      engines: { mica: '^1.0.0' },
+      displayName: 'P2 Robot',
+      pins: { out: {} },
+      entries: { view3d: 'view3d.js' },
+      model: {
+        entry: 'model.js',
+        methods: {
+          inspectP2: {
+            params: { type: 'null' },
+            returns: {
+              type: 'object',
+              properties: {
+                lidarHit: { type: 'number' },
+                lidarMm: { type: 'number' },
+                ftForceMagN: { type: 'number' },
+                weldAttached: { type: 'boolean' },
+                scalarValue: { type: 'number' },
+                beaconDistMm: { type: 'number' },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const arena = makeInlinePkg('test:p2-arena', {
+      'package.json': new TextEncoder().encode(JSON.stringify(arenaManifest)),
+      'view3d.js': new TextEncoder().encode(`export function create(ctx) {
+        const idQ = [0, 0, 0, 1];
+        const idPose = { positionMm: [0, 0, 0], orientation: idQ };
+        ctx.addBody({ id: 'cube', kind: 'dynamic', pose: { positionMm: [0, 150, 0], orientation: idQ }, massKg: 0.3 });
+        ctx.addCollider({
+          id: 'cubeCol',
+          body: 'cube',
+          pose: idPose,
+          shape: { type: 'box', halfExtentsMm: [25, 25, 25] },
+        });
+        ctx.addBody({ id: 'post', kind: 'fixed', pose: idPose });
+        ctx.addCollider({
+          id: 'wall',
+          body: 'post',
+          pose: { positionMm: [0, 200, 400], orientation: idQ },
+          shape: { type: 'box', halfExtentsMm: [150, 100, 50] },
+        });
+        ctx.addScalarSource({
+          id: 'heater',
+          body: 'post',
+          channel: 'thermal',
+          pose: { positionMm: [0, 200, 0], orientation: idQ },
+          intensity: 80,
+          falloff: 'inverseSquare',
+          radiusMm: 100,
+        });
+        ctx.addBeacon({
+          id: 'tag',
+          body: 'post',
+          channel: 'rf',
+          pose: { positionMm: [0, 200, 300], orientation: idQ },
+        });
+        return {};
+      }`),
+      'model.js': new TextEncoder().encode(`export const model = ${JSON.stringify(p2EnvIr)};
+        export function create() {
+          return { methods: {}, sync() {}, syncPhysics() {}, dispose() {} };
+        }`),
+    });
+
+    const bot = makeInlinePkg('test:p2-robot', {
+      'package.json': new TextEncoder().encode(JSON.stringify(botManifest)),
+      'view3d.js': new TextEncoder().encode(`export function create(ctx) {
+        const idQ = [0, 0, 0, 1];
+        const idPose = { positionMm: [0, 0, 0], orientation: idQ };
+        ctx.addBody({ id: 'base', kind: 'fixed', pose: idPose });
+        ctx.addBody({ id: 'arm', kind: 'dynamic', pose: idPose, massKg: 0.5 });
+        ctx.addCollider({ id: 'armCol', body: 'arm', pose: idPose, shape: { type: 'box', halfExtentsMm: [20, 20, 20] } });
+        ctx.addJoint({
+          id: 'spring',
+          parentBody: 'base',
+          childBody: 'arm',
+          kind: 'hinge',
+          localPose: idPose,
+          stiffness: 15,
+          springRef: 0.1,
+        });
+        ctx.addForceTorqueSensor({ id: 'ft', body: 'arm', pose: idPose });
+        ctx.addDynamicWeld({
+          id: 'gripper',
+          body: 'base',
+          pose: { positionMm: [0, -15, 0], orientation: idQ },
+          maxDistanceMm: 60,
+        });
+        ctx.addRayArray({
+          id: 'lidar',
+          body: 'base',
+          pose: idPose,
+          azimuthDeg: [0],
+          maxRangeMm: 2000,
+        });
+        ctx.addScalarSensor({
+          id: 'therm',
+          body: 'base',
+          channel: 'thermal',
+          pose: { positionMm: [100, 0, 0], orientation: idQ },
+          ambient: 20,
+        });
+        ctx.addBeaconReceiver({
+          id: 'rx',
+          body: 'base',
+          channel: 'rf',
+          pose: idPose,
+          maxRangeMm: 2000,
+          checkLos: true,
+        });
+        return {};
+      }`),
+      'model.js': new TextEncoder().encode(`export const model = ${JSON.stringify(p2BotIr)};
+        export function create(ctx) {
+          let latest = {
+            lidarHit: 0,
+            lidarMm: 0,
+            ftForceMagN: 0,
+            weldAttached: false,
+            scalarValue: 0,
+            beaconDistMm: 0,
+          };
+          return {
+            methods: { inspectP2: () => latest },
+            sync() {},
+            syncPhysics() {
+              const lidar = ctx.physics.readRayArray('lidar');
+              const ft = ctx.physics.readForceTorque('ft');
+              const weld = ctx.physics.setWeld('gripper', true);
+              const readBack = ctx.physics.readWeld('gripper');
+              const scalar = ctx.physics.readScalarField('therm');
+              const beacon = ctx.physics.readBeacon('rx');
+              latest = {
+                lidarHit: lidar.hits[0],
+                lidarMm: lidar.distancesMm[0],
+                ftForceMagN: Math.hypot(...ft.forceN),
+                weldAttached: weld.attached && readBack.attached,
+                scalarValue: scalar.value,
+                beaconDistMm: beacon.detections[0]?.distanceMm ?? 0,
+              };
+            },
+            dispose() {},
+          };
+        }`),
+    });
+
+    const packages = new Map([
+      [`${arena.lock.id}@${arena.lock.version}:${arena.lock.integrity}`, arena.pkg],
+      [`${bot.lock.id}@${bot.lock.version}:${bot.lock.integrity}`, bot.pkg],
+    ]);
+    const inlineRegistry: DeviceRegistry = {
+      async open(lock) {
+        const key = `${lock.id}@${lock.version}:${lock.integrity}`;
+        const hit = packages.get(key);
+        if (hit === undefined) throw new Error(`Missing test package ${key}`);
+        return hit;
+      },
+    };
+
+    const arenaId = '77777777-7777-4777-8777-777777777771';
+    const botId = '77777777-7777-4777-8777-777777777772';
+    const doc: Scene3DDocument = {
+      version: 2,
+      dependencies: {
+        [arena.lock.id]: { version: arena.lock.version, integrity: arena.lock.integrity },
+        [bot.lock.id]: { version: bot.lock.version, integrity: bot.lock.integrity },
+      },
+      instances: [
+        {
+          id: arenaId,
+          device: arena.lock.id,
+          pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+        },
+        {
+          id: botId,
+          device: bot.lock.id,
+          pose: { positionMm: [0, 200, 0], orientation: IDENTITY },
+        },
+      ],
+      mounts: [],
+      connections: [],
+    };
+
+    const channel = new MessageChannel();
+    const detach = attachScene3DCosimWorker(channel.port2, { loadModule });
+    const client = await createScene3DCosimWorkerClient(channel.port1, {
+      document: doc,
+      registry: inlineRegistry,
+    });
+    try {
+      await client.step();
+      const res = (await client.getModel(botId)!.methods['inspectP2']!(null)) as {
+        lidarHit: number;
+        lidarMm: number;
+        ftForceMagN: number;
+        weldAttached: boolean;
+        scalarValue: number;
+        beaconDistMm: number;
+      };
+      expect(res.lidarHit).toBe(1);
+      // Wall center z=400, halfZ=50 -> front face at z=350mm from bot z=0
+      expect(res.lidarMm).toBeCloseTo(350, 0);
+      expect(res.ftForceMagN).toBeGreaterThan(2);
+      expect(res.weldAttached).toBe(true);
+      // inverseSquare at r=100mm with r0=100mm -> 20 + 80/2 = 60
+      expect(res.scalarValue).toBeCloseTo(60, 1);
+      expect(res.beaconDistMm).toBeCloseTo(300, 0);
+    } finally {
+      await client.dispose();
+      detach();
+      channel.port1.close();
+      channel.port2.close();
+    }
+  });
 });
