@@ -9,6 +9,13 @@
   "entries": {
     "view3d": "view3d.js"
   },
+  "view": {
+    "controller": {
+      "title": "平衡控制面板",
+      "entry": "views/controller.html",
+      "defaultLocation": "sidebar"
+    }
+  },
   "pins": {
     "GND": {},
     "V3V3": {},

@@ -25,8 +25,14 @@ import {
   type PhysicsExternalWrench,
   type PhysicsWorld,
   type QuaternionXyzw,
+  type View3DRasterTexture,
 } from '@mica-js/sdk/view3d';
-import { compileSceneToMjcf, type CompiledMjcfImu, type CompiledMjcfSampleRay } from './mjcf.js';
+import {
+  compileSceneToMjcf,
+  type CompiledMjcfImu,
+  type CompiledMjcfOpticalSurface,
+  type CompiledMjcfSampleRay,
+} from './mjcf.js';
 
 export interface MujocoPhysicsEngineOptions {
   /** Optional custom loader for `@mujoco/mujoco` (e.g. custom WASM URL/locateFile in browser workers). */
@@ -103,6 +109,126 @@ function allFinite(values: ArrayLike<number>): boolean {
 /**
  * Creates a `PhysicsEngine` backed by the official `@mujoco/mujoco` WASM module.
  */
+function parseHexRgb(hex: string): readonly [number, number, number] {
+  const clean = hex.startsWith('#') ? hex.slice(1) : hex;
+  const r = Number.parseInt(clean.slice(0, 2), 16) / 255;
+  const g = Number.parseInt(clean.slice(2, 4), 16) / 255;
+  const b = Number.parseInt(clean.slice(4, 6), 16) / 255;
+  return [r, g, b];
+}
+
+function luminance(r: number, g: number, b: number): number {
+  return Math.min(1, Math.max(0, 0.2126 * r + 0.7152 * g + 0.0722 * b));
+}
+
+function clampUnit(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+function sampleRasterTexture(
+  map: View3DRasterTexture,
+  u: number,
+  v: number,
+  fallbackColor: readonly [number, number, number] | undefined,
+  fallbackReflectance: number | undefined,
+): { readonly reflectance: number; readonly color: readonly [number, number, number] } {
+  if (u < 0 || u > 1 || v < 0 || v > 1) {
+    if (fallbackColor !== undefined) {
+      return {
+        reflectance:
+          fallbackReflectance ?? luminance(fallbackColor[0], fallbackColor[1], fallbackColor[2]),
+        color: fallbackColor,
+      };
+    }
+    if (fallbackReflectance !== undefined) {
+      return {
+        reflectance: fallbackReflectance,
+        color: [fallbackReflectance, fallbackReflectance, fallbackReflectance],
+      };
+    }
+  }
+  const { width, height, format, data } = map;
+  const cu = clampUnit(u);
+  const cv = clampUnit(v);
+  const fx = Math.min(width - 1, Math.max(0, cu * width - 0.5));
+  const fy = Math.min(height - 1, Math.max(0, cv * height - 0.5));
+  const x0 = Math.floor(fx);
+  const x1 = Math.min(width - 1, x0 + 1);
+  const tx = fx - x0;
+  const y0 = Math.floor(fy);
+  const y1 = Math.min(height - 1, y0 + 1);
+  const ty = fy - y0;
+
+  if (format === 'gray') {
+    const g00 = (data[y0 * width + x0] ?? 0) / 255;
+    const g10 = (data[y0 * width + x1] ?? 0) / 255;
+    const g01 = (data[y1 * width + x0] ?? 0) / 255;
+    const g11 = (data[y1 * width + x1] ?? 0) / 255;
+    const g0 = g00 + (g10 - g00) * tx;
+    const g1 = g01 + (g11 - g01) * tx;
+    const g = clampUnit(g0 + (g1 - g0) * ty);
+    return { reflectance: g, color: [g, g, g] };
+  }
+
+  const readChannel = (c: number) => {
+    const c00 = (data[(y0 * width + x0) * 4 + c] ?? 0) / 255;
+    const c10 = (data[(y0 * width + x1) * 4 + c] ?? 0) / 255;
+    const c01 = (data[(y1 * width + x0) * 4 + c] ?? 0) / 255;
+    const c11 = (data[(y1 * width + x1) * 4 + c] ?? 0) / 255;
+    const c0 = c00 + (c10 - c00) * tx;
+    const c1 = c01 + (c11 - c01) * tx;
+    return clampUnit(c0 + (c1 - c0) * ty);
+  };
+  const r = readChannel(0);
+  const g = readChannel(1);
+  const b = readChannel(2);
+  const a = readChannel(3);
+  if (a < 1) {
+    const bg =
+      fallbackColor ??
+      (fallbackReflectance === undefined
+        ? ([0, 0, 0] as const)
+        : ([fallbackReflectance, fallbackReflectance, fallbackReflectance] as const));
+    const outR = r * a + bg[0] * (1 - a);
+    const outG = g * a + bg[1] * (1 - a);
+    const outB = b * a + bg[2] * (1 - a);
+    return {
+      reflectance: luminance(outR, outG, outB),
+      color: [outR, outG, outB],
+    };
+  }
+  return {
+    reflectance: luminance(r, g, b),
+    color: [r, g, b],
+  };
+}
+
+interface CompiledOpticalSampler {
+  readonly isZAligned: boolean;
+  readonly map: View3DRasterTexture | undefined;
+  readonly sizeMm: readonly [number, number] | undefined;
+  readonly fallbackColor: readonly [number, number, number] | undefined;
+  readonly fallbackReflectance: number | undefined;
+}
+
+function buildOpticalSampler(entry: CompiledMjcfOpticalSurface): CompiledOpticalSampler {
+  const { color, reflectance, map } = entry.surface;
+  const fallbackColor = color === undefined ? undefined : parseHexRgb(color);
+  const fallbackReflectance =
+    reflectance !== undefined
+      ? reflectance
+      : fallbackColor !== undefined
+        ? luminance(fallbackColor[0], fallbackColor[1], fallbackColor[2])
+        : undefined;
+  return {
+    isZAligned: entry.isZAligned,
+    map,
+    sizeMm: entry.sizeMm,
+    fallbackColor,
+    fallbackReflectance,
+  };
+}
+
 export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions): PhysicsEngine {
   const load = options?.loadMujoco ?? (() => loadDefaultMujoco(options?.wasmUrl));
 
@@ -234,6 +360,12 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
       for (const sensor of compiled.contactSensors) {
         const geomId = requireId(OBJ_GEOM, sensor.geomMjName, 'geom');
         contactMap.set(`${sensor.instanceId}\u0000${sensor.sensorId}`, geomId);
+      }
+
+      const opticalSurfaceByGeomId = new Map<number, CompiledOpticalSampler>();
+      for (const entry of compiled.opticalSurfaces) {
+        const geomId = requireId(OBJ_GEOM, entry.geomMjName, 'geom');
+        opticalSurfaceByGeomId.set(geomId, buildOpticalSampler(entry));
       }
 
       const groundGeomId = scene.config.ground.enabled
@@ -579,10 +711,61 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
           const distMm = distM * 1000;
           if (distM >= 0 && distMm <= entry.ray.lengthMm) {
             const nView = rayNormalBuffer.GetView() as Float64Array;
+            const gView = rayGeomBuffer.GetView() as Int32Array;
+            const hitGeomId = gView[0] ?? -1;
+            const sampler = hitGeomId >= 0 ? opticalSurfaceByGeomId.get(hitGeomId) : undefined;
+            let reflectance: number | undefined;
+            let color: readonly [number, number, number] | undefined;
+            if (sampler !== undefined) {
+              if (sampler.map !== undefined && sampler.sizeMm !== undefined) {
+                const hitX = origin[0]! + distM * worldDirJ[0];
+                const hitY = origin[1]! + distM * worldDirJ[1];
+                const hitZ = origin[2]! + distM * worldDirJ[2];
+                const geomPos = data.geom_xpos as Float64Array;
+                const geomMat = data.geom_xmat as Float64Array;
+                const g3 = hitGeomId * 3;
+                const g9 = hitGeomId * 9;
+                const dx = hitX - (geomPos[g3] ?? 0);
+                const dy = hitY - (geomPos[g3 + 1] ?? 0);
+                const dz = hitZ - (geomPos[g3 + 2] ?? 0);
+                const lx =
+                  (geomMat[g9] ?? 1) * dx +
+                  (geomMat[g9 + 3] ?? 0) * dy +
+                  (geomMat[g9 + 6] ?? 0) * dz;
+                const ly =
+                  (geomMat[g9 + 1] ?? 0) * dx +
+                  (geomMat[g9 + 4] ?? 1) * dy +
+                  (geomMat[g9 + 7] ?? 0) * dz;
+                const lz =
+                  (geomMat[g9 + 2] ?? 0) * dx +
+                  (geomMat[g9 + 5] ?? 0) * dy +
+                  (geomMat[g9 + 8] ?? 1) * dz;
+                const localColliderJ: readonly [number, number, number] = sampler.isZAligned
+                  ? [lx, -lz, ly]
+                  : [lx, ly, lz];
+                const [lxMm, , lzMm] = mujocoPointToMica(localColliderJ);
+                const u = lxMm / sampler.sizeMm[0] + 0.5;
+                const v = lzMm / sampler.sizeMm[1] + 0.5;
+                const sampled = sampleRasterTexture(
+                  sampler.map,
+                  u,
+                  v,
+                  sampler.fallbackColor,
+                  sampler.fallbackReflectance,
+                );
+                reflectance = sampled.reflectance;
+                color = sampled.color;
+              } else {
+                reflectance = sampler.fallbackReflectance;
+                color = sampler.fallbackColor;
+              }
+            }
             return {
               hit: true,
               distanceMm: distMm,
               normal: mujocoVectorToMica([nView[0] ?? 0, nView[1] ?? 0, nView[2] ?? 0]),
+              ...(reflectance === undefined ? {} : { reflectance }),
+              ...(color === undefined ? {} : { color }),
             };
           }
           return {

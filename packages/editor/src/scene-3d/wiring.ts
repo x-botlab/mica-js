@@ -3,19 +3,13 @@ import {
   type BufferGeometry,
   CatmullRomCurve3,
   CircleGeometry,
-  ConeGeometry,
-  CurvePath,
-  CylinderGeometry,
   DoubleSide,
   Group,
-  Line3,
-  LineCurve3,
   Matrix4,
   Mesh,
   MeshBasicMaterial,
   MeshPhysicalMaterial,
   type Quaternion,
-  QuadraticBezierCurve3,
   Raycaster,
   RingGeometry,
   SphereGeometry,
@@ -36,10 +30,7 @@ import {
   updateRibbonBufferGeometry,
   type RibbonAnchor,
   type RibbonObb,
-  type WireStyle,
 } from './wire-ribbon';
-
-export type { WireStyle };
 
 const PAD_RING_INNER_MM = 0.46;
 const PAD_RING_OUTER_MM = 0.66;
@@ -47,21 +38,8 @@ const PAD_DOT_RADIUS_MM = 0.17;
 const PAD_LIFT_MM = 0.35;
 const HIT_RADIUS_MM = 2.2;
 const WIRE_RADIUS_MM = 0.55;
-const WIRE_PICK_RADIUS_MM = 1.8;
 const WIRE_CLEARANCE_MM = 2.5;
 export const WIRE_STUB_MM = 2.5;
-const ROUTE_HEIGHT_MM = 6;
-const BEND_RADIUS_MM = 2.2;
-/** Jogs narrower than this are folded into the neighbouring segment instead of forming a plane. */
-const MIN_PLANE_MM = 4;
-const ARROW_GAP_MM = 2.5;
-const ARROW_SHAFT_MM = 5;
-const ARROW_HEAD_MM = 2.2;
-const AXIS_COLORS: Record<RouteAxis, string> = {
-  x: '#ff6b6b',
-  y: '#7ee787',
-  z: '#79c0ff',
-};
 const FAN_STEP_MM = 1.4;
 const PAD_COLOR = '#9bd4ff';
 const HOVER_COLOR = '#ffffff';
@@ -98,8 +76,6 @@ interface Wire {
   readonly ribbonSim: RibbonWireSim;
   readonly ribbonGeom: BufferGeometry;
   readonly ribbonHitGeom: BufferGeometry;
-  orthoGeom: BufferGeometry | undefined;
-  orthoHitGeom: BufferGeometry | undefined;
   ribbonInitialized: boolean;
   hitDirty: boolean;
   lastStart: RibbonAnchor;
@@ -126,10 +102,6 @@ export class WiringLayer {
   readonly #padDotGeometry = new CircleGeometry(PAD_DOT_RADIUS_MM, 16);
   readonly #hitGeometry = new SphereGeometry(HIT_RADIUS_MM, 8, 6);
   readonly #handleGeometry = new SphereGeometry(1.6, 12, 8);
-  readonly #arrowShaft = new CylinderGeometry(0.45, 0.45, ARROW_SHAFT_MM, 8);
-  readonly #arrowHead = new ConeGeometry(1.5, ARROW_HEAD_MM, 10);
-  readonly #arrowHit = new SphereGeometry(2.4, 8, 6);
-  readonly #arrowMaterials = new Map<string, MeshBasicMaterial>();
   readonly #quiet = new MeshBasicMaterial({
     transparent: true,
     opacity: 0,
@@ -142,7 +114,6 @@ export class WiringLayer {
   #pending: Scene3DContactEndpoint | undefined;
   #hover: Scene3DContactEndpoint | undefined;
   #selectedWire: string | undefined;
-  #style: WireStyle = 'ribbon';
   #floorY = 0;
   #sceneSignature: number | undefined;
   #obstaclesSignature: number | undefined;
@@ -153,30 +124,11 @@ export class WiringLayer {
     readonly partObbs: readonly RibbonObb[];
   }[] = [];
   readonly #handles: Mesh[] = [];
-  readonly #segmentHandles: Group[] = [];
-  readonly #routePreviews = new Map<string, readonly Vector3[]>();
   #draft: Mesh | undefined;
   #preview:
     { readonly wireId: string; readonly index: number; readonly point: Vector3 } | undefined;
 
   constructor(private readonly invalidate: () => void) {}
-
-  getStyle(): WireStyle {
-    return this.#style;
-  }
-
-  setStyle(style: WireStyle): void {
-    if (this.#style === style) return;
-    this.#style = style;
-    for (const wire of this.#wires.values()) {
-      this.#detachWire(wire, true);
-      wire.key = '';
-      wire.ribbonInitialized = false;
-      wire.hitDirty = true;
-    }
-    this.#syncHandles();
-    this.invalidate();
-  }
 
   setFloorY(yMm: number): void {
     if (Math.abs(this.#floorY - yMm) < 1e-6) return;
@@ -286,25 +238,6 @@ export class WiringLayer {
     return { ...handle, point: hit.object.position.clone() };
   }
 
-  pickSegmentHandle(ray: Raycaster):
-    | {
-        readonly wireId: string;
-        readonly index: number;
-        readonly axis: Vector3;
-        readonly point: Vector3;
-      }
-    | undefined {
-    const hit = ray.intersectObjects(this.#segmentHandles, true)[0];
-    if (hit === undefined) return undefined;
-    let object: Object3D | null = hit.object;
-    while (object !== null && object.userData['wiringSegment'] === undefined)
-      object = object.parent;
-    const data = object?.userData['wiringSegment'] as
-      { readonly wireId: string; readonly index: number; readonly axis: Vector3 } | undefined;
-    if (data === undefined) return undefined;
-    return { ...data, axis: data.axis.clone(), point: hit.point.clone() };
-  }
-
   /** World position and outward normal of a contact, used while drawing a wire. */
   contactAnchor(endpoint: Scene3DContactEndpoint): Anchor | undefined {
     const frame = this.#scene?.contact(endpoint.instance, endpoint.contact);
@@ -323,42 +256,22 @@ export class WiringLayer {
     return this.#connections.find((connection) => connection.id === id)?.from.instance;
   }
 
-  /** Wire segment nearest to a world point, used to insert a corner or pin where the user clicked. */
+  /** Wire segment nearest to a world point, used to insert a pin where the user clicked. */
   insertionIndex(id: string, point: Vector3): number {
-    if (this.#style === 'ribbon') {
-      const wire = this.#wires.get(id);
-      if (wire !== undefined && wire.ribbonInitialized) {
-        if (wire.attachedFrame !== undefined) {
-          _rigidInv.copy(wire.attachedFrame.matrixWorld).invert();
-          _snapWorld.copy(wire.attachedInvMatrix).invert();
-          const mapped = _localPos.copy(point).applyMatrix4(_rigidInv).applyMatrix4(_snapWorld);
-          return wire.ribbonSim.closestSpanIndex(mapped);
-        }
-        return wire.ribbonSim.closestSpanIndex(point);
-      }
+    const wire = this.#wires.get(id);
+    if (wire === undefined || !wire.ribbonInitialized) return 0;
+    if (wire.attachedFrame !== undefined) {
+      _rigidInv.copy(wire.attachedFrame.matrixWorld).invert();
+      _snapWorld.copy(wire.attachedInvMatrix).invert();
+      const mapped = _localPos.copy(point).applyMatrix4(_rigidInv).applyMatrix4(_snapWorld);
+      return wire.ribbonSim.closestSpanIndex(mapped);
     }
-    const connection = this.#connections.find((candidate) => candidate.id === id);
-    const owner =
-      connection === undefined ? undefined : this.#scene?.instance(connection.from.instance);
-    if (connection === undefined || owner === undefined) return 0;
-    const points = this.#routePoints(connection, owner);
-    let best = { index: 0, distance: Number.POSITIVE_INFINITY };
-    for (let index = 0; index < points.length - 1; index += 1) {
-      const a = points[index];
-      const b = points[index + 1];
-      if (a === undefined || b === undefined) continue;
-      const distance = new Line3(a, b)
-        .closestPointToPoint(point, true, new Vector3())
-        .distanceTo(point);
-      if (distance < best.distance) best = { index, distance };
-    }
-    return best.index;
+    return wire.ribbonSim.closestSpanIndex(point);
   }
 
-  /** Renders the provisional route while the user is still placing corners. */
-  setDraft(input: readonly Vector3[] | Curve<Vector3> | undefined): void {
-    const points = Array.isArray(input) ? input : undefined;
-    if (input === undefined || (points !== undefined && points.length < 2)) {
+  /** Renders the provisional curve while the user is placing a wire. */
+  setDraft(curve: Curve<Vector3> | undefined): void {
+    if (curve === undefined) {
       if (this.#draft === undefined) return;
       this.#draft.geometry.dispose();
       this.#draft.removeFromParent();
@@ -366,10 +279,7 @@ export class WiringLayer {
       this.invalidate();
       return;
     }
-    const curve =
-      points === undefined ? (input as Curve<Vector3>) : filletPath(points, BEND_RADIUS_MM);
-    const segments = points === undefined ? 64 : Math.max(16, points.length * 12);
-    const geometry = new TubeGeometry(curve, segments, WIRE_RADIUS_MM, 8, false);
+    const geometry = new TubeGeometry(curve, 64, WIRE_RADIUS_MM, 8, false);
     if (this.#draft === undefined) {
       this.#draft = new Mesh(
         geometry,
@@ -389,25 +299,6 @@ export class WiringLayer {
       this.#draft.geometry = geometry;
     }
     this.invalidate();
-  }
-
-  /** Route the editor would create between two contacts without manual corners. */
-  autoRoute(from: Scene3DContactEndpoint, to: Scene3DContactEndpoint): Curve<Vector3> | undefined {
-    const start = this.contactAnchor(from);
-    const end = this.contactAnchor(to);
-    if (start === undefined || end === undefined) return undefined;
-    if (this.#style === 'ribbon') {
-      return this.draftRibbon(start, end, [], from.instance, to.instance);
-    }
-    return buildWirePath(
-      start,
-      end,
-      `${from.instance}/${from.contact}-${to.instance}/${to.contact}`,
-      start.position.distanceTo(end.position),
-      this.#obstacles,
-      from.instance,
-      to.instance,
-    );
   }
 
   /** Smooth relaxed curve for previewing a new ribbon wire before placement completes. */
@@ -436,82 +327,6 @@ export class WiringLayer {
     return new CatmullRomCurve3(points, false, 'catmullrom', 0.35);
   }
 
-  /** Current unrounded corner polyline of a wire in world space. */
-  routeCorners(id: string): Vector3[] | undefined {
-    const connection = this.#connections.find((candidate) => candidate.id === id);
-    const from = connection === undefined ? undefined : this.contactAnchor(connection.from);
-    const to = connection === undefined ? undefined : this.contactAnchor(connection.to);
-    const owner =
-      connection === undefined ? undefined : this.#scene?.instance(connection.from.instance);
-    if (connection === undefined || from === undefined || to === undefined || owner === undefined)
-      return undefined;
-    const waypoints = (connection.waypoints ?? []).map((waypoint) =>
-      new Vector3(...waypoint.positionMm).applyMatrix4(owner.matrixWorld),
-    );
-    return wireCorners(
-      from,
-      to,
-      connection.id,
-      this.#obstacles,
-      connection.from.instance,
-      connection.to.instance,
-      waypoints,
-    );
-  }
-
-  /** Shows a provisional route for one wire without committing it. */
-  setRoutePreview(id: string, points: readonly Vector3[] | undefined): void {
-    if (points === undefined) this.#routePreviews.delete(id);
-    else
-      this.#routePreviews.set(
-        id,
-        points.map((point) => point.clone()),
-      );
-    const wire = this.#wires.get(id);
-    if (wire !== undefined) wire.key = '';
-    this.#syncHandles();
-    this.invalidate();
-  }
-
-  /** Axis of the segment entering a waypoint, used to constrain handle drags. */
-  waypointAxis(id: string, index: number): Vector3 | undefined {
-    const connection = this.#connections.find((candidate) => candidate.id === id);
-    const owner =
-      connection === undefined ? undefined : this.#scene?.instance(connection.from.instance);
-    const from = connection === undefined ? undefined : this.contactAnchor(connection.from);
-    const to = connection === undefined ? undefined : this.contactAnchor(connection.to);
-    if (connection === undefined || owner === undefined || from === undefined || to === undefined)
-      return undefined;
-    const points = [
-      from.position.clone().addScaledVector(from.normal, WIRE_STUB_MM),
-      ...(connection.waypoints ?? []).map((waypoint) =>
-        new Vector3(...waypoint.positionMm).applyMatrix4(owner.matrixWorld),
-      ),
-      to.position.clone().addScaledVector(to.normal, WIRE_STUB_MM),
-    ];
-    const before = points[index];
-    const point = points[index + 1];
-    if (before === undefined || point === undefined) return undefined;
-    const delta = new Vector3().subVectors(point, before);
-    const x = Math.abs(delta.x);
-    const y = Math.abs(delta.y);
-    const z = Math.abs(delta.z);
-    if (x >= y && x >= z) return new Vector3(Math.sign(delta.x) || 1, 0, 0);
-    if (y >= z) return new Vector3(0, Math.sign(delta.y) || 1, 0);
-    return new Vector3(0, 0, Math.sign(delta.z) || 1);
-  }
-
-  #routePoints(connection: Scene3DConnection, owner: Object3D): Vector3[] {
-    const points: Vector3[] = [];
-    const from = this.contactAnchor(connection.from);
-    const to = this.contactAnchor(connection.to);
-    if (from !== undefined) points.push(from.position);
-    for (const waypoint of connection.waypoints ?? [])
-      points.push(new Vector3(...waypoint.positionMm).applyMatrix4(owner.matrixWorld));
-    if (to !== undefined) points.push(to.position);
-    return points;
-  }
-
   /** Converts a world point into the instance root frame used by waypoints. */
   toLocal(instanceId: string, point: Vector3): readonly [number, number, number] | undefined {
     const owner = this.#scene?.instance(instanceId);
@@ -529,91 +344,22 @@ export class WiringLayer {
     if (connection === undefined) return;
     const owner = scene.instance(connection.from.instance);
     if (owner === undefined) return;
-    const preview = this.#routePreviews.get(id);
-    if (preview === undefined) {
-      for (const [index, waypoint] of (connection.waypoints ?? []).entries()) {
-        const handle = new Mesh(
-          this.#handleGeometry,
-          new MeshBasicMaterial({
-            color: HIGHLIGHT_COLOR,
-            depthTest: false,
-            depthWrite: false,
-            toneMapped: false,
-          }),
-        );
-        handle.position.copy(new Vector3(...waypoint.positionMm).applyMatrix4(owner.matrixWorld));
-        handle.renderOrder = 3;
-        handle.userData['wiringHandle'] = { wireId: id, index };
-        this.root.add(handle);
-        this.#handles.push(handle);
-      }
+    for (const [index, waypoint] of (connection.waypoints ?? []).entries()) {
+      const handle = new Mesh(
+        this.#handleGeometry,
+        new MeshBasicMaterial({
+          color: HIGHLIGHT_COLOR,
+          depthTest: false,
+          depthWrite: false,
+          toneMapped: false,
+        }),
+      );
+      handle.position.copy(new Vector3(...waypoint.positionMm).applyMatrix4(owner.matrixWorld));
+      handle.renderOrder = 3;
+      handle.userData['wiringHandle'] = { wireId: id, index };
+      this.root.add(handle);
+      this.#handles.push(handle);
     }
-    if (this.#style === 'ribbon') return;
-    const corners = preview ?? this.routeCorners(id);
-    if (corners === undefined) return;
-    if (preview !== undefined) {
-      for (let index = 2; index < corners.length - 2; index += 1) {
-        const point = corners[index];
-        if (point === undefined) continue;
-        const handle = new Mesh(
-          this.#handleGeometry,
-          new MeshBasicMaterial({
-            color: HIGHLIGHT_COLOR,
-            depthTest: false,
-            depthWrite: false,
-            toneMapped: false,
-          }),
-        );
-        handle.position.copy(point);
-        handle.renderOrder = 3;
-        handle.userData['wiringHandle'] = { wireId: id, index: index - 2 };
-        this.root.add(handle);
-        this.#handles.push(handle);
-      }
-    }
-    for (let index = 1; index < corners.length - 2; index += 1) {
-      const a = corners[index];
-      const b = corners[index + 1];
-      if (a === undefined || b === undefined) continue;
-      const direction = segmentAxis(a, b);
-      if (direction === undefined) continue;
-      const midpoint = a.clone().add(b).multiplyScalar(0.5);
-      for (const axisName of ROUTE_AXES) {
-        if (axisName === direction) continue;
-        const axis = axisVector(axisName);
-        if (axis === undefined) continue;
-        const arrow = this.#buildArrow(axis, AXIS_COLORS[axisName]);
-        arrow.position.copy(midpoint);
-        arrow.userData['wiringSegment'] = { wireId: id, index, axis: axis.clone() };
-        this.root.add(arrow);
-        this.#segmentHandles.push(arrow);
-      }
-    }
-  }
-
-  #buildArrow(axis: Vector3, color: string): Group {
-    const group = new Group();
-    let material = this.#arrowMaterials.get(color);
-    if (material === undefined) {
-      material = new MeshBasicMaterial({
-        color,
-        depthTest: false,
-        depthWrite: false,
-        toneMapped: false,
-      });
-      this.#arrowMaterials.set(color, material);
-    }
-    const shaft = new Mesh(this.#arrowShaft, material);
-    shaft.position.y = ARROW_GAP_MM + ARROW_SHAFT_MM / 2;
-    shaft.renderOrder = 3;
-    const head = new Mesh(this.#arrowHead, material);
-    head.position.y = ARROW_GAP_MM + ARROW_SHAFT_MM + ARROW_HEAD_MM / 2;
-    head.renderOrder = 3;
-    const hit = new Mesh(this.#arrowHit, this.#quiet);
-    hit.position.y = ARROW_GAP_MM + (ARROW_SHAFT_MM + ARROW_HEAD_MM) / 2;
-    group.add(shaft, head, hit);
-    group.quaternion.setFromUnitVectors(new Vector3(0, 1, 0), axis);
-    return group;
   }
 
   #clearHandles(): void {
@@ -622,8 +368,6 @@ export class WiringLayer {
       handle.removeFromParent();
     }
     this.#handles.length = 0;
-    for (const handle of this.#segmentHandles) handle.removeFromParent();
-    this.#segmentHandles.length = 0;
   }
 
   /** Updates wire geometry (and advances ribbon physics) when endpoints move. Returns whether any ribbon is still settling. */
@@ -673,8 +417,7 @@ export class WiringLayer {
       if (!visible || from === undefined || to === undefined) continue;
 
       const owner = scene.instance(wire.connection.from.instance);
-      const preview = this.#routePreviews.get(wire.connection.id);
-      const hasPreview = preview !== undefined || this.#preview?.wireId === wire.connection.id;
+      const hasPreview = this.#preview?.wireId === wire.connection.id;
       const waypoints = (wire.connection.waypoints ?? []).map((waypoint, index) => {
         const point = new Vector3(...waypoint.positionMm);
         if (owner !== undefined) point.applyMatrix4(owner.matrixWorld);
@@ -707,9 +450,8 @@ export class WiringLayer {
         rigidFrame !== undefined &&
         wire.attachedFrame === rigidFrame &&
         localKey === wire.attachedLocalKey &&
-        (this.#style === 'ribbon'
-          ? wire.ribbonInitialized && !wire.ribbonSim.isAwake
-          : wire.orthoGeom !== undefined);
+        wire.ribbonInitialized &&
+        !wire.ribbonSim.isAwake;
 
       if (rigidReady) {
         wire.mesh.matrixAutoUpdate = false;
@@ -727,141 +469,82 @@ export class WiringLayer {
         this.#detachWire(wire, true);
       }
 
-      const key = `${round(from.position)}|${round(from.normal)}|${round(to.position)}|${round(to.normal)}|${waypoints.map(round).join(';')}${preview === undefined ? '' : `|preview:${preview.map(round).join(';')}`}`;
+      const key = `${round(from.position)}|${round(from.normal)}|${round(to.position)}|${round(to.normal)}|${waypoints.map(round).join(';')}`;
 
-      if (this.#style === 'ribbon' && preview === undefined) {
-        const ribbonStart = toRibbonAnchor(from);
-        const ribbonEnd = toRibbonAnchor(to);
-        wire.lastStart = ribbonStart;
-        wire.lastEnd = ribbonEnd;
+      const ribbonStart = toRibbonAnchor(from);
+      const ribbonEnd = toRibbonAnchor(to);
+      wire.lastStart = ribbonStart;
+      wire.lastEnd = ribbonEnd;
 
-        const changed = key !== wire.key || !wire.ribbonInitialized;
-        const needSplit = changed || wire.ribbonSim.isAwake;
-        if (needSplit) ensureObstacles();
-        const split = needSplit
-          ? splitObstacles(
-              this.#obstacles,
-              wire.connection.from.instance,
-              wire.connection.to.instance,
-            )
-          : undefined;
-        let geomDirty = false;
-        if (changed && split !== undefined) {
-          wire.key = key;
-          if (!wire.ribbonInitialized) {
-            wire.ribbonSim.initialize(
-              ribbonStart,
-              ribbonEnd,
-              waypoints,
-              split.external,
-              this.#floorY,
-              split.self,
-            );
-            wire.ribbonInitialized = true;
-          } else {
-            wire.ribbonSim.setAnchors(
-              ribbonStart,
-              ribbonEnd,
-              waypoints,
-              split.external,
-              this.#floorY,
-              split.self,
-            );
-          }
-          if (wire.mesh.geometry !== wire.ribbonGeom) {
-            wire.mesh.geometry = wire.ribbonGeom;
-          }
-          if (wire.hit.geometry !== wire.ribbonHitGeom) {
-            wire.hit.geometry = wire.ribbonHitGeom;
-          }
-          geomDirty = true;
-          wire.hitDirty = true;
-        }
-
-        const awake =
-          wire.ribbonSim.isAwake && split !== undefined
-            ? wire.ribbonSim.step(dtSec, split.external, this.#floorY, split.self)
-            : false;
-
-        if (awake) {
-          anyAwake = true;
-          geomDirty = true;
-          wire.hitDirty = true;
-        }
-        if (geomDirty) {
-          updateRibbonBufferGeometry(
-            wire.ribbonGeom,
-            wire.ribbonSim.nodes,
-            ribbonStart,
-            ribbonEnd,
-            RIBBON_HALF_WIDTH_MM,
-            RIBBON_HALF_THICKNESS_MM,
-          );
-        }
-        if (!awake && wire.hitDirty) {
-          updateRibbonBufferGeometry(
-            wire.ribbonHitGeom,
-            wire.ribbonSim.nodes,
-            ribbonStart,
-            ribbonEnd,
-            RIBBON_PICK_RADIUS_MM,
-            RIBBON_PICK_RADIUS_MM,
-          );
-          wire.hitDirty = false;
-        }
-        if (wire.ribbonInitialized && !awake && rigidFrame !== undefined) {
-          if (cachedRigidFrame !== rigidFrame) {
-            cachedRigidFrame = rigidFrame;
-            _rigidInv.copy(rigidFrame.matrixWorld).invert();
-          }
-          wire.attachedFrame = rigidFrame;
-          wire.attachedInvMatrix.copy(_rigidInv);
-          wire.attachedLocalKey = localKey;
-        }
-        continue;
-      }
-
-      if (key !== wire.key) {
+      const changed = key !== wire.key || !wire.ribbonInitialized;
+      const needSplit = changed || wire.ribbonSim.isAwake;
+      if (needSplit) ensureObstacles();
+      const split = needSplit
+        ? splitObstacles(
+            this.#obstacles,
+            wire.connection.from.instance,
+            wire.connection.to.instance,
+          )
+        : undefined;
+      let geomDirty = false;
+      if (changed && split !== undefined) {
         wire.key = key;
-        ensureObstacles();
-        const distance = from.position.distanceTo(to.position);
-        const route =
-          preview === undefined
-            ? buildWirePath(
-                from,
-                to,
-                wire.connection.id,
-                distance,
-                this.#obstacles,
-                wire.connection.from.instance,
-                wire.connection.to.instance,
-                waypoints,
-              )
-            : filletPath(preview, Math.min(BEND_RADIUS_MM, Math.max(0.8, distance * 0.03)));
-        const length = route.getLength();
-        const nextOrthoGeom = new TubeGeometry(
-          route,
-          Math.max(10, Math.ceil(length / 1.6)),
-          WIRE_RADIUS_MM,
-          8,
-          false,
-        );
-        wire.orthoGeom?.dispose();
-        wire.orthoGeom = nextOrthoGeom;
-        wire.mesh.geometry = nextOrthoGeom;
-
-        const nextOrthoHitGeom = new TubeGeometry(
-          route,
-          Math.max(6, Math.ceil(length / 3)),
-          WIRE_PICK_RADIUS_MM,
-          6,
-          false,
-        );
-        wire.orthoHitGeom?.dispose();
-        wire.orthoHitGeom = nextOrthoHitGeom;
-        wire.hit.geometry = nextOrthoHitGeom;
+        if (!wire.ribbonInitialized) {
+          wire.ribbonSim.initialize(
+            ribbonStart,
+            ribbonEnd,
+            waypoints,
+            split.external,
+            this.#floorY,
+            split.self,
+          );
+          wire.ribbonInitialized = true;
+        } else {
+          wire.ribbonSim.setAnchors(
+            ribbonStart,
+            ribbonEnd,
+            waypoints,
+            split.external,
+            this.#floorY,
+            split.self,
+          );
+        }
+        geomDirty = true;
+        wire.hitDirty = true;
       }
-      if (rigidFrame !== undefined && preview === undefined && wire.orthoGeom !== undefined) {
+
+      const awake =
+        wire.ribbonSim.isAwake && split !== undefined
+          ? wire.ribbonSim.step(dtSec, split.external, this.#floorY, split.self)
+          : false;
+
+      if (awake) {
+        anyAwake = true;
+        geomDirty = true;
+        wire.hitDirty = true;
+      }
+      if (geomDirty) {
+        updateRibbonBufferGeometry(
+          wire.ribbonGeom,
+          wire.ribbonSim.nodes,
+          ribbonStart,
+          ribbonEnd,
+          RIBBON_HALF_WIDTH_MM,
+          RIBBON_HALF_THICKNESS_MM,
+        );
+      }
+      if (!awake && wire.hitDirty) {
+        updateRibbonBufferGeometry(
+          wire.ribbonHitGeom,
+          wire.ribbonSim.nodes,
+          ribbonStart,
+          ribbonEnd,
+          RIBBON_PICK_RADIUS_MM,
+          RIBBON_PICK_RADIUS_MM,
+        );
+        wire.hitDirty = false;
+      }
+      if (wire.ribbonInitialized && !awake && rigidFrame !== undefined) {
         if (cachedRigidFrame !== rigidFrame) {
           cachedRigidFrame = rigidFrame;
           _rigidInv.copy(rigidFrame.matrixWorld).invert();
@@ -903,19 +586,17 @@ export class WiringLayer {
   }
 
   pick(ray: Raycaster): WiringTarget | undefined {
-    if (this.#style === 'ribbon') {
-      for (const wire of this.#wires.values()) {
-        if (!wire.mesh.visible || !wire.ribbonInitialized || !wire.hitDirty) continue;
-        updateRibbonBufferGeometry(
-          wire.ribbonHitGeom,
-          wire.ribbonSim.nodes,
-          wire.lastStart,
-          wire.lastEnd,
-          RIBBON_PICK_RADIUS_MM,
-          RIBBON_PICK_RADIUS_MM,
-        );
-        wire.hitDirty = false;
-      }
+    for (const wire of this.#wires.values()) {
+      if (!wire.mesh.visible || !wire.ribbonInitialized || !wire.hitDirty) continue;
+      updateRibbonBufferGeometry(
+        wire.ribbonHitGeom,
+        wire.ribbonSim.nodes,
+        wire.lastStart,
+        wire.lastEnd,
+        RIBBON_PICK_RADIUS_MM,
+        RIBBON_PICK_RADIUS_MM,
+      );
+      wire.hitDirty = false;
     }
     for (const hit of ray.intersectObjects(this.#pickables, false)) {
       if (!hit.object.visible) continue;
@@ -1018,8 +699,6 @@ export class WiringLayer {
         ribbonSim: preserve ? prev.sim : new RibbonWireSim(),
         ribbonGeom,
         ribbonHitGeom,
-        orthoGeom: undefined,
-        orthoHitGeom: undefined,
         ribbonInitialized: preserve,
         hitDirty: true,
         lastStart: emptyAnchor,
@@ -1044,8 +723,6 @@ export class WiringLayer {
     for (const wire of this.#wires.values()) {
       wire.ribbonGeom.dispose();
       wire.ribbonHitGeom.dispose();
-      wire.orthoGeom?.dispose();
-      wire.orthoHitGeom?.dispose();
       (wire.mesh.material as MeshPhysicalMaterial).dispose();
       wire.mesh.removeFromParent();
       wire.hit.removeFromParent();
@@ -1053,7 +730,6 @@ export class WiringLayer {
     this.#pads.clear();
     this.#wires.clear();
     this.#pickables.length = 0;
-    this.#routePreviews.clear();
     this.#clearHandles();
     if (this.#draft !== undefined) {
       this.#draft.geometry.dispose();
@@ -1069,11 +745,6 @@ export class WiringLayer {
     this.#padDotGeometry.dispose();
     this.#hitGeometry.dispose();
     this.#handleGeometry.dispose();
-    this.#arrowShaft.dispose();
-    this.#arrowHead.dispose();
-    this.#arrowHit.dispose();
-    for (const material of this.#arrowMaterials.values()) material.dispose();
-    this.#arrowMaterials.clear();
     this.#quiet.dispose();
     this.root.removeFromParent();
   }
@@ -1113,209 +784,6 @@ function paintWire(wire: Wire, highlight: boolean): void {
   const material = wire.mesh.material as MeshPhysicalMaterial;
   material.color.set(highlight ? HIGHLIGHT_COLOR : (wire.connection.color ?? WIRE_COLOR));
   material.emissive.set(highlight ? '#2b6f86' : '#000000');
-}
-
-export function buildWirePath(
-  from: Anchor,
-  to: Anchor,
-  connectionId: string,
-  distance: number,
-  obstacles: readonly { readonly instance: string; readonly box: Box3 }[],
-  fromInstance: string,
-  toInstance: string,
-  waypoints: readonly Vector3[] = [],
-): Curve<Vector3> {
-  const radius = Math.min(BEND_RADIUS_MM, Math.max(0.8, distance * 0.03));
-  return filletPath(
-    wireCorners(from, to, connectionId, obstacles, fromInstance, toInstance, waypoints),
-    radius,
-  );
-}
-
-/** Unrounded orthogonal polyline from pad to pad, including both contact stubs. */
-export function wireCorners(
-  from: Anchor,
-  to: Anchor,
-  connectionId: string,
-  obstacles: readonly { readonly instance: string; readonly box: Box3 }[],
-  fromInstance: string,
-  toInstance: string,
-  waypoints: readonly Vector3[] = [],
-): Vector3[] {
-  const start = from.position.clone().addScaledVector(from.normal, WIRE_STUB_MM);
-  const end = to.position.clone().addScaledVector(to.normal, WIRE_STUB_MM);
-  const corners: Vector3[] = [from.position, start];
-  if (waypoints.length > 0) {
-    let cursor = start;
-    for (const waypoint of waypoints) {
-      const target = snapSmallOffsets(cursor, waypoint);
-      corners.push(...orthogonalLegs(cursor, target));
-      cursor = target;
-    }
-    corners.push(...orthogonalLegs(cursor, end), to.position.clone());
-    return corners;
-  }
-  const boxes = obstacles
-    .filter(({ instance }) => instance !== fromInstance && instance !== toInstance)
-    .map(({ box }) => box);
-  const height = routeHeight(start, end, boxes, connectionId);
-  corners.push(
-    new Vector3(start.x, height, start.z),
-    horizontalElbow(start, end, height),
-    new Vector3(end.x, height, end.z),
-    end,
-    to.position.clone(),
-  );
-  return corners;
-}
-
-/** Folds offset components below the minimum plane width into the previous segment. */
-export function snapSmallOffsets(from: Vector3, to: Vector3): Vector3 {
-  const snapped = to.clone();
-  const axes: ('x' | 'y' | 'z')[] = ['x', 'y', 'z'];
-  for (const axis of axes)
-    if (Math.abs(snapped[axis] - from[axis]) < MIN_PLANE_MM) snapped[axis] = from[axis];
-  return snapped;
-}
-
-const ROUTE_AXES = ['x', 'y', 'z'] as const;
-export type RouteAxis = (typeof ROUTE_AXES)[number];
-
-function axisVector(axis: RouteAxis | undefined): Vector3 | undefined {
-  if (axis === undefined) return undefined;
-  return new Vector3(axis === 'x' ? 1 : 0, axis === 'y' ? 1 : 0, axis === 'z' ? 1 : 0);
-}
-
-/** Axis of a single-axis segment, or undefined when it is not axis aligned. */
-export function segmentAxis(a: Vector3, b: Vector3): RouteAxis | undefined {
-  for (const axis of ROUTE_AXES) {
-    if (Math.abs(b[axis] - a[axis]) < 1e-6) continue;
-    const others = ROUTE_AXES.filter((name) => name !== axis);
-    return others.every((name) => Math.abs(b[name] - a[name]) < 1e-6) ? axis : undefined;
-  }
-  return undefined;
-}
-
-/** Moves one segment sideways, inserting elbows so the whole route stays orthogonal. */
-export function shiftSegment(
-  corners: readonly Vector3[],
-  index: number,
-  axis: RouteAxis,
-  delta: number,
-): Vector3[] | undefined {
-  const a = corners[index];
-  const b = corners[index + 1];
-  if (a === undefined || b === undefined || !Number.isFinite(delta)) return undefined;
-  if (index <= 0 || index >= corners.length - 2) return undefined;
-  const direction = segmentAxis(a, b);
-  if (direction === undefined || direction === axis) return undefined;
-  const movedA = a.clone();
-  const movedB = b.clone();
-  movedA[axis] += delta;
-  movedB[axis] += delta;
-  const points: Vector3[] = corners.slice(0, index).map((point) => point.clone());
-  const beforeAxis =
-    index > 0 && corners[index - 1] !== undefined ? segmentAxis(corners[index - 1]!, a) : undefined;
-  if (beforeAxis !== axis) points.push(a.clone());
-  points.push(movedA, movedB);
-  const after = corners[index + 2];
-  const afterAxis = after === undefined ? undefined : segmentAxis(b, after);
-  if (afterAxis !== axis) points.push(b.clone());
-  points.push(...corners.slice(index + 2).map((point) => point.clone()));
-  const result: Vector3[] = [];
-  for (const point of points) {
-    const last = result.at(-1);
-    if (last === undefined || last.distanceToSquared(point) > 1e-6) result.push(point);
-  }
-  for (let segment = 0; segment < result.length - 1; segment += 1)
-    if (segmentAxis(result[segment]!, result[segment + 1]!) === undefined) return undefined;
-  return result;
-}
-
-/** Axis-aligned legs reaching `to`, excluding the start point. */
-export function orthogonalLegs(from: Vector3, to: Vector3, first?: Vector3): Vector3[] {
-  const points: Vector3[] = [];
-  const cursor = from.clone();
-  if (first !== undefined) {
-    const length = Math.max(0, new Vector3().subVectors(to, cursor).dot(first));
-    if (length > 0.5) {
-      cursor.addScaledVector(first, length);
-      points.push(cursor.clone());
-    }
-  }
-  const axes: ('x' | 'y' | 'z')[] = ['x', 'y', 'z'];
-  axes.sort((a, b) => Math.abs(to[b] - cursor[b]) - Math.abs(to[a] - cursor[a]));
-  for (const axis of axes) {
-    if (Math.abs(to[axis] - cursor[axis]) < 1e-6) continue;
-    cursor[axis] = to[axis];
-    points.push(cursor.clone());
-  }
-  return points;
-}
-
-/** Rises above every obstacle under the horizontal span so right-angle legs stay clear. */
-function routeHeight(start: Vector3, end: Vector3, boxes: readonly Box3[], seed: string): number {
-  let height = Math.max(start.y, end.y) + ROUTE_HEIGHT_MM;
-  const minX = Math.min(start.x, end.x) - WIRE_CLEARANCE_MM;
-  const maxX = Math.max(start.x, end.x) + WIRE_CLEARANCE_MM;
-  const minZ = Math.min(start.z, end.z) - WIRE_CLEARANCE_MM;
-  const maxZ = Math.max(start.z, end.z) + WIRE_CLEARANCE_MM;
-  for (const box of boxes) {
-    if (box.max.x < minX || box.min.x > maxX || box.max.z < minZ || box.min.z > maxZ) continue;
-    if (box.min.y > height + WIRE_CLEARANCE_MM) continue;
-    height = Math.max(height, box.max.y + WIRE_CLEARANCE_MM);
-  }
-  return height + (hash(seed) % 4) * 0.8;
-}
-
-/** Picks the first Manhattan leg along the dominant horizontal axis. */
-function horizontalElbow(start: Vector3, end: Vector3, height: number): Vector3 {
-  return Math.abs(end.x - start.x) >= Math.abs(end.z - start.z)
-    ? new Vector3(end.x, height, start.z)
-    : new Vector3(start.x, height, end.z);
-}
-
-/** Rounds every corner with a quadratic arc, leaving the two ends in place. */
-export function filletPath(corners: readonly Vector3[], radius: number): Curve<Vector3> {
-  const points: Vector3[] = [];
-  for (const corner of corners) {
-    const last = points.at(-1);
-    if (last === undefined || last.distanceToSquared(corner) > 1e-6) points.push(corner.clone());
-  }
-  const first = points[0];
-  const last = points.at(-1);
-  if (first === undefined || last === undefined)
-    return new LineCurve3(new Vector3(), new Vector3());
-  const path = new CurvePath<Vector3>();
-  let cursor = first;
-  for (let index = 1; index < points.length - 1; index += 1) {
-    const corner = points[index];
-    const previous = points[index - 1];
-    const next = points[index + 1];
-    if (corner === undefined || previous === undefined || next === undefined) continue;
-    const inLength = previous.distanceTo(corner);
-    const outLength = corner.distanceTo(next);
-    const trim = Math.min(radius, inLength / 2, outLength / 2);
-    const inDirection = new Vector3().subVectors(corner, previous).normalize();
-    const outDirection = new Vector3().subVectors(next, corner).normalize();
-    if (inDirection.dot(outDirection) > 0.9995) continue;
-    const bendStart = corner.clone().addScaledVector(inDirection, -trim);
-    const bendEnd = corner.clone().addScaledVector(outDirection, trim);
-    if (cursor.distanceToSquared(bendStart) > 1e-6)
-      path.add(new LineCurve3(cursor.clone(), bendStart));
-    path.add(new QuadraticBezierCurve3(bendStart, corner.clone(), bendEnd));
-    cursor = bendEnd;
-  }
-  if (path.curves.length === 0) return new LineCurve3(first.clone(), last.clone());
-  if (cursor.distanceToSquared(last) > 1e-6) path.add(new LineCurve3(cursor.clone(), last.clone()));
-  return path;
-}
-
-function hash(value: string): number {
-  let result = 0;
-  for (let index = 0; index < value.length; index += 1)
-    result = (result * 31 + value.charCodeAt(index)) >>> 0;
-  return result;
 }
 
 /** Cheap transform signature so wires re-route when any instance moves. */

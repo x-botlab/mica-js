@@ -9,6 +9,13 @@
   "entries": {
     "view3d": "view3d.js"
   },
+  "view": {
+    "drive": {
+      "title": "底盘驱动遥测",
+      "entry": "views/drive.html",
+      "defaultLocation": "sidebar"
+    }
+  },
   "pins": {
     "VBAT": {},
     "GND": {},

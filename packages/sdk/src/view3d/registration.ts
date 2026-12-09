@@ -6,6 +6,7 @@ import type {
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
 import type { VerifiedPackage } from '../fused/package.js';
+import { createHeadlessControlHandle, NOOP_LED_HANDLE } from './electrical.js';
 import type {
   View3DActuator,
   View3DBody,
@@ -14,12 +15,15 @@ import type {
   View3DContact,
   View3DContactSensor,
   View3DContext,
+  View3DControl,
   View3DEncoder,
   View3DImu,
   View3DJoint,
+  View3DLed,
   View3DNode,
   View3DPinReference,
   View3DPlacement,
+  View3DRasterTexture,
   View3DRenderScene,
   View3DSampleRay,
   View3DSnapSurface,
@@ -44,6 +48,8 @@ export function createRegistration(
   const imus = new Map<string, View3DImu>();
   const encoders = new Map<string, View3DEncoder>();
   const contactSensors = new Map<string, View3DContactSensor>();
+  const leds = new Map<string, View3DLed>();
+  const controls = new Map<string, View3DControl>();
   const nodes = new Map<string, View3DNode>();
   const pending: Promise<unknown>[] = [];
   let sealed = false;
@@ -145,6 +151,40 @@ export function createRegistration(
         throw new Error(
           `physics/invalid-collider: Collider ${collider.id} collisionMask must be a uint32`,
         );
+      }
+      if (collider.surface !== undefined) {
+        const { reflectance, color, map, sizeMm } = collider.surface;
+        if (reflectance === undefined && color === undefined && map === undefined) {
+          throw new Error(
+            `physics/invalid-collider: Collider ${collider.id} surface must declare reflectance, color, or map`,
+          );
+        }
+        if (
+          reflectance !== undefined &&
+          (!Number.isFinite(reflectance) || reflectance < 0 || reflectance > 1)
+        ) {
+          throw new Error(
+            `physics/invalid-collider: Collider ${collider.id} surface reflectance must be in [0, 1]`,
+          );
+        }
+        if (color !== undefined && !isHexColor(color)) {
+          throw new Error(
+            `physics/invalid-collider: Collider ${collider.id} surface color must be #rrggbb`,
+          );
+        }
+        if (sizeMm !== undefined && (!finiteTuple(sizeMm, 2) || sizeMm.some((v) => v <= 0))) {
+          throw new Error(
+            `physics/invalid-collider: Collider ${collider.id} surface sizeMm must be positive`,
+          );
+        }
+        if (map !== undefined) {
+          checkRasterTexture(`physics/invalid-collider: Collider ${collider.id} surface map`, map);
+          if (sizeMm === undefined && collider.shape.type !== 'box') {
+            throw new Error(
+              `physics/invalid-collider: Collider ${collider.id} non-box surface map requires sizeMm`,
+            );
+          }
+        }
       }
     },
     addJoint(input) {
@@ -286,10 +326,18 @@ export function createRegistration(
         mesh.triangles.some(
           (index) => !Number.isInteger(index) || index < 0 || index >= mesh.verticesMm.length,
         ) ||
-        typeof mesh.color !== 'string' ||
-        !/^#[0-9a-f]{6}$/i.test(mesh.color)
+        !isHexColor(mesh.color) ||
+        (mesh.uvs !== undefined &&
+          (mesh.uvs.length !== mesh.verticesMm.length ||
+            mesh.uvs.some((uv) => !finiteTuple(uv, 2))))
       ) {
         throw new Error(`Invalid mesh ${mesh.id}`);
+      }
+      if (mesh.texture !== undefined) {
+        if (mesh.uvs === undefined) {
+          throw new Error(`Mesh ${mesh.id} texture requires uvs`);
+        }
+        checkRasterTexture(`Mesh ${mesh.id} texture`, mesh.texture);
       }
       return scene.addMesh(instance.id, mesh);
     },
@@ -302,6 +350,127 @@ export function createRegistration(
       // The factory can fail before awaiting this task. Drain it before disposing the scene.
       void work.catch(() => {});
       return work;
+    },
+    addLed(input) {
+      const led = add(leds, input);
+      if (led.body !== undefined && typeof led.body !== 'string') {
+        throw new Error(`LED ${led.id} body must be a string`);
+      }
+      if (led.node !== undefined && (typeof led.node !== 'string' || led.node.trim() === '')) {
+        throw new Error(`LED ${led.id} node must be a non-empty string`);
+      }
+      if (led.pose !== undefined) checkPose(led.pose);
+      if (led.node === undefined && led.pose === undefined) {
+        throw new Error(`LED ${led.id} requires node or pose`);
+      }
+      if (!isHexColor(led.color)) {
+        throw new Error(`LED ${led.id} color must be #rrggbb`);
+      }
+      if (
+        led.radiusMm !== undefined &&
+        (typeof led.radiusMm !== 'number' || !Number.isFinite(led.radiusMm) || led.radiusMm <= 0)
+      ) {
+        throw new Error(`LED ${led.id} radiusMm must be positive`);
+      }
+      if (
+        led.initialIntensity !== undefined &&
+        (typeof led.initialIntensity !== 'number' ||
+          !Number.isFinite(led.initialIntensity) ||
+          led.initialIntensity < 0)
+      ) {
+        throw new Error(`LED ${led.id} initialIntensity must be non-negative`);
+      }
+      return scene.addLed?.(instance.id, led) ?? NOOP_LED_HANDLE;
+    },
+    addControl(input) {
+      requireOpen();
+      if (input === null || typeof input !== 'object') {
+        throw new Error('Invalid control declaration');
+      }
+      if (typeof input.id !== 'string' || input.id.trim() === '' || controls.has(input.id)) {
+        throw new Error(`Missing or duplicate control ID ${JSON.stringify(input.id)}`);
+      }
+      if (input.label !== undefined && typeof input.label !== 'string') {
+        throw new Error(`Control ${input.id} label must be a string`);
+      }
+      if (input.body !== undefined && typeof input.body !== 'string') {
+        throw new Error(`Control ${input.id} body must be a string`);
+      }
+      const node =
+        input.node === undefined
+          ? undefined
+          : typeof input.node === 'string' && input.node.trim() !== ''
+            ? input.node
+            : (() => {
+                throw new Error(`Control ${input.id} node must be a non-empty string`);
+              })();
+      if (input.pose !== undefined) checkPose(input.pose);
+      if (
+        input.radiusMm !== undefined &&
+        (typeof input.radiusMm !== 'number' ||
+          !Number.isFinite(input.radiusMm) ||
+          input.radiusMm <= 0)
+      ) {
+        throw new Error(`Control ${input.id} radiusMm must be positive`);
+      }
+      if (node === undefined && (input.pose === undefined || input.radiusMm === undefined)) {
+        throw new Error(`Control ${input.id} requires node or both pose and radiusMm`);
+      }
+      if (input.formatValue !== undefined && typeof input.formatValue !== 'function') {
+        throw new Error(`Control ${input.id} formatValue must be a function`);
+      }
+      const { formatValue, ...plainInput } = input;
+      const cloned = structuredClone(plainInput);
+      const validated = (
+        formatValue === undefined ? cloned : { ...cloned, formatValue }
+      ) as View3DControl;
+      if (validated.kind === 'knob') {
+        if (
+          validated.axis !== undefined &&
+          (!finiteTuple(validated.axis, 3) || Math.hypot(...validated.axis) <= 1e-6)
+        ) {
+          throw new Error(`Control ${validated.id} axis must be non-zero`);
+        }
+        if (
+          validated.angleRangeDeg !== undefined &&
+          (!finiteTuple(validated.angleRangeDeg, 2) ||
+            validated.angleRangeDeg[0] === validated.angleRangeDeg[1])
+        ) {
+          throw new Error(`Control ${validated.id} angleRangeDeg must be a non-empty range`);
+        }
+        if (
+          validated.steps !== undefined &&
+          (!Number.isInteger(validated.steps) || validated.steps < 2)
+        ) {
+          throw new Error(`Control ${validated.id} steps must be an integer >= 2`);
+        }
+        if (validated.defaultValue !== undefined) {
+          if (
+            typeof validated.defaultValue !== 'number' ||
+            !Number.isFinite(validated.defaultValue) ||
+            (!validated.continuous && (validated.defaultValue < 0 || validated.defaultValue > 1))
+          ) {
+            throw new Error(`Control ${validated.id} defaultValue is out of range`);
+          }
+        }
+      } else if (validated.kind === 'button' || validated.kind === 'toggle') {
+        if (validated.travelMm !== undefined && !finiteTuple(validated.travelMm, 3)) {
+          throw new Error(`Control ${validated.id} travelMm must have 3 finite coordinates`);
+        }
+        if (
+          validated.defaultValue !== undefined &&
+          (typeof validated.defaultValue !== 'number' ||
+            !Number.isFinite(validated.defaultValue) ||
+            validated.defaultValue < 0 ||
+            validated.defaultValue > 1)
+        ) {
+          throw new Error(`Control ${validated.id} defaultValue must be in [0, 1]`);
+        }
+      } else {
+        throw new Error(`Invalid control kind for ${input.id}`);
+      }
+      controls.set(validated.id, validated);
+      return scene.addControl?.(instance.id, validated) ?? createHeadlessControlHandle(validated);
     },
   };
 
@@ -319,6 +488,8 @@ export function createRegistration(
         ...contacts.values(),
         ...snapSurfaces.values(),
         ...sampleRays.values(),
+        ...leds.values(),
+        ...controls.values(),
         ...nodes.values(),
       ]) {
         if (item.body !== undefined && !bodies.has(item.body))
@@ -425,6 +596,34 @@ function finiteTuple(tuple: readonly number[], count: number): boolean {
 
 function isUint32(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0 && value <= 0xffff_ffff;
+}
+
+function isHexColor(value: unknown): value is string {
+  return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
+}
+
+function checkRasterTexture(label: string, texture: View3DRasterTexture) {
+  if (texture === null || typeof texture !== 'object') {
+    throw new Error(`${label} must be an object`);
+  }
+  const { width, height, format, data } = texture;
+  if (
+    !Number.isInteger(width) ||
+    width < 1 ||
+    width > 4096 ||
+    !Number.isInteger(height) ||
+    height < 1 ||
+    height > 4096
+  ) {
+    throw new Error(`${label} dimensions must be integers in [1, 4096]`);
+  }
+  if (format !== 'gray' && format !== 'rgba') {
+    throw new Error(`${label} format must be 'gray' or 'rgba'`);
+  }
+  const channels = format === 'rgba' ? 4 : 1;
+  if (!(data instanceof Uint8Array) || data.byteLength !== width * height * channels) {
+    throw new Error(`${label} data length must match ${width}x${height} ${format}`);
+  }
 }
 
 function checkColliderShape(id: string, shape: View3DCollider['shape']) {

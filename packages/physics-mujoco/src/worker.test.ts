@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compileDDL } from '@mica-js/sdk/ddl';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { DeviceRegistry, PackageFiles } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
@@ -278,6 +280,188 @@ describe('Scene3D RPC worker co-simulation', () => {
       subLed?.dispose();
       await client.dispose();
       detachWorker();
+      channel.port1.close();
+      channel.port2.close();
+    }
+  });
+
+  it('preserves optical surface raster bitmaps over worker RPC and reports sampleRay reflectance', async () => {
+    const lineSensorIr = await compileDDL(`
+device LineSensor() {
+  pin out;
+  output channel reflect: number(capacity: 4);
+}
+`);
+    const trackIr = await compileDDL(`
+device LineTrack() {
+  pin pad;
+}
+`);
+    const defs = {
+      'test:line-track': {
+        manifest: {
+          publisher: 'test',
+          name: 'line-track',
+          version: '1.0.0',
+          engines: { mica: '^1.0.0' },
+          displayName: 'Line Track',
+          pins: { pad: {} },
+          entries: { view3d: 'view3d.js' },
+          model: { entry: 'model.js' },
+        },
+        files: {
+          'view3d.js': `export function create(ctx) {
+            ctx.addBody({ id: 'plate', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] } });
+            ctx.addCollider({
+              id: 'surfaceCol',
+              body: 'plate',
+              shape: { type: 'box', halfExtentsMm: [100, 5, 50] },
+              surface: {
+                map: { width: 4, height: 1, format: 'gray', data: new Uint8Array([255, 0, 0, 255]) },
+              },
+            });
+            return {};
+          }`,
+          'model.js': `export const model = ${JSON.stringify(trackIr)};
+            export function create() { return { methods: {}, sync() {}, dispose() {} }; }`,
+        },
+      },
+      'test:line-sensor': {
+        manifest: {
+          publisher: 'test',
+          name: 'line-sensor',
+          version: '1.0.0',
+          engines: { mica: '^1.0.0' },
+          displayName: 'Line Sensor',
+          pins: { out: {} },
+          entries: { view3d: 'view3d.js' },
+          model: {
+            entry: 'model.js',
+            methods: {
+              getReadings: {
+                params: { type: 'null' },
+                returns: {
+                  type: 'object',
+                  properties: { leftR: { type: 'number' }, midR: { type: 'number' } },
+                },
+              },
+            },
+          },
+        },
+        files: {
+          'view3d.js': `export function create(ctx) {
+            const down = [Math.SQRT1_2, 0, 0, Math.SQRT1_2];
+            ctx.addBody({ id: 'body', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] } });
+            ctx.addSampleRay({ id: 'left', body: 'body', pose: { positionMm: [-75, 0, 0], orientation: down }, lengthMm: 80 });
+            ctx.addSampleRay({ id: 'mid', body: 'body', pose: { positionMm: [-25, 0, 0], orientation: down }, lengthMm: 80 });
+            return {};
+          }`,
+          'model.js': `export const model = ${JSON.stringify(lineSensorIr)};
+            export function create(ctx) {
+              let leftR = -1;
+              let midR = -1;
+              return {
+                methods: { getReadings: () => ({ leftR, midR }) },
+                sync() {},
+                syncPhysics() {
+                  leftR = ctx.physics?.readSampleRay('left').reflectance ?? -1;
+                  midR = ctx.physics?.readSampleRay('mid').reflectance ?? -1;
+                },
+                dispose() {},
+              };
+            }`,
+        },
+      },
+    };
+    const canonicalJson = (value: unknown): string => {
+      if (value === null || typeof value !== 'object') return JSON.stringify(value);
+      if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+      const record = value as Record<string, unknown>;
+      return `{${Object.keys(record)
+        .sort()
+        .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+        .join(',')}}`;
+    };
+    const inlinePkgs = new Map<string, PackageFiles>();
+    const dependencies: Record<string, { version: string; integrity: string }> = {};
+    for (const [id, entry] of Object.entries(defs)) {
+      const rawFiles: Record<string, Uint8Array> = {
+        'package.json': new TextEncoder().encode(JSON.stringify(entry.manifest)),
+      };
+      for (const [k, v] of Object.entries(entry.files)) rawFiles[k] = new TextEncoder().encode(v);
+      const files: Record<string, { size: number; integrity: string }> = {};
+      for (const [k, v] of Object.entries(rawFiles)) {
+        files[k] = {
+          size: v.length,
+          integrity: `sha256:${createHash('sha256').update(v).digest('hex')}`,
+        };
+      }
+      const lock = {
+        id,
+        version: entry.manifest.version,
+        integrity: `sha256:${createHash('sha256')
+          .update(canonicalJson({ id, version: entry.manifest.version, files }))
+          .digest('hex')}`,
+      };
+      dependencies[id] = { version: lock.version, integrity: lock.integrity };
+      inlinePkgs.set(id, {
+        lock,
+        files,
+        read: async (path) => rawFiles[path]!.slice(),
+      });
+    }
+    const inlineRegistry: DeviceRegistry = {
+      async open(lock) {
+        return inlinePkgs.get(lock.id)!;
+      },
+    };
+    const trackId = '11111111-1111-4111-8111-111111111112';
+    const sensorId = '22222222-2222-4222-8222-222222222223';
+    const doc: Scene3DDocument = {
+      version: 2,
+      dependencies,
+      instances: [
+        {
+          id: trackId,
+          device: 'test:line-track',
+          pose: { positionMm: [0, 5, 0], orientation: IDENTITY },
+        },
+        {
+          id: sensorId,
+          device: 'test:line-sensor',
+          pose: { positionMm: [0, 30, 0], orientation: IDENTITY },
+        },
+      ],
+      mounts: [],
+      connections: [],
+    };
+    const session = await createView3DSession({
+      document: doc,
+      registry: inlineRegistry,
+      loadModule,
+      createRenderScene: createHeadlessView3DRenderScene,
+    });
+    const inlinePlacements = new Map(session.placements);
+    session.dispose();
+
+    const channel = new MessageChannel();
+    const detach = attachScene3DCosimWorker(channel.port2, { loadModule });
+    const client = await createScene3DCosimWorkerClient(channel.port1, {
+      document: doc,
+      placements: inlinePlacements,
+      registry: inlineRegistry,
+    });
+    try {
+      await client.step();
+      const readings = (await client.getModel(sensorId)!.methods['getReadings']!(null)) as {
+        leftR: number;
+        midR: number;
+      };
+      expect(readings.leftR).toBeCloseTo(1, 5);
+      expect(readings.midR).toBeCloseTo(0, 5);
+    } finally {
+      await client.dispose();
+      detach();
       channel.port1.close();
       channel.port2.close();
     }

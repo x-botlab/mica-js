@@ -12,6 +12,7 @@ import {
   type View3DColliderShape,
   type View3DImu,
   type View3DJoint,
+  type View3DOpticalSurface,
   type View3DPlacement,
   type View3DPoint,
 } from '@mica-js/sdk/view3d';
@@ -68,6 +69,13 @@ export interface CompiledMjcfContactSensor {
   readonly geomMjName: string;
 }
 
+export interface CompiledMjcfOpticalSurface {
+  readonly geomMjName: string;
+  readonly isZAligned: boolean;
+  readonly surface: View3DOpticalSurface;
+  readonly sizeMm?: readonly [number, number];
+}
+
 export interface CompiledMjcfModel {
   readonly xml: string;
   readonly bodies: readonly CompiledMjcfBody[];
@@ -77,6 +85,7 @@ export interface CompiledMjcfModel {
   readonly encoders: readonly CompiledMjcfEncoder[];
   readonly sampleRays: readonly CompiledMjcfSampleRay[];
   readonly contactSensors: readonly CompiledMjcfContactSensor[];
+  readonly opticalSurfaces: readonly CompiledMjcfOpticalSurface[];
 }
 
 const IDENTITY_POSE: Scene3DPose = {
@@ -425,6 +434,7 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
   const encoders: CompiledMjcfEncoder[] = [];
   const sampleRays: CompiledMjcfSampleRay[] = [];
   const contactSensors: CompiledMjcfContactSensor[] = [];
+  const opticalSurfaces: CompiledMjcfOpticalSurface[] = [];
 
   const bodyMjNames = new Map<string, string>();
   const jointMjNames = new Map<string, { name: string; kind: 'hinge' | 'slide' }>();
@@ -527,6 +537,19 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
       lines.push(
         `${indent}<geom name="${escapeXml(geomName)}" ${geomTypeAttr}${sizePart}${meshPart} pos="${fmtVec(mjPose.positionM)}" quat="${fmtQuatWxyz(geomQuat)}" condim="${friction.condim}" friction="${friction.attr}" density="${fmt(density)}"${solrefAttr}${groupAttr} />`,
       );
+      if (collider.surface !== undefined) {
+        const sizeMm =
+          collider.surface.sizeMm ??
+          (collider.shape.type === 'box'
+            ? ([collider.shape.halfExtentsMm[0] * 2, collider.shape.halfExtentsMm[2] * 2] as const)
+            : undefined);
+        opticalSurfaces.push({
+          geomMjName: geomName,
+          isZAligned: collider.shape.type === 'cylinder' || collider.shape.type === 'capsule',
+          surface: collider.surface,
+          ...(sizeMm === undefined ? {} : { sizeMm }),
+        });
+      }
     }
 
     for (const imu of tree.imusByBody.get(bodyId) ?? []) {
@@ -816,6 +839,7 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
     encoders,
     sampleRays,
     contactSensors,
+    opticalSurfaces,
   };
 }
 

@@ -58,6 +58,10 @@ export interface ModelSampleRayHit {
   readonly hit: boolean;
   readonly distanceMm: number;
   readonly normal: readonly [number, number, number];
+  /** Diffuse reflectance `[0, 1]` at the hit point, omitted on miss or untextured colliders. */
+  readonly reflectance?: number;
+  /** Linear-display sRGB `[r, g, b]` channels in `[0, 1]` at the hit point, if declared. */
+  readonly color?: readonly [number, number, number];
 }
 
 /** Contact sensor reading on a registered collider (RFC 0032). */

@@ -1,4 +1,16 @@
-import { BoxGeometry, Mesh, MeshBasicMaterial, Quaternion, Vector3 } from 'three';
+import {
+  BoxGeometry,
+  DataTexture,
+  Group,
+  Mesh,
+  MeshBasicMaterial,
+  MeshStandardMaterial,
+  Quaternion,
+  RGBAFormat,
+  Sprite,
+  SRGBColorSpace,
+  Vector3,
+} from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import type { View3DPlacement } from '@mica-js/sdk/view3d';
 import { RenderScene } from './render-scene';
@@ -95,6 +107,20 @@ describe('RenderScene.applyBodyPoses', () => {
       expect(childWorldPos.z).toBeCloseTo(-30, 4);
       expect(childWorldQuat.z).toBeCloseTo(qz90, 5);
       expect(childWorldQuat.w).toBeCloseTo(qz90, 5);
+
+      const chassisLive = scene.liveWorldPose('chassis-1');
+      expect(chassisLive?.positionMm[0]).toBeCloseTo(120, 4);
+      expect(chassisLive?.positionMm[1]).toBeCloseTo(50, 4);
+      expect(chassisLive?.positionMm[2]).toBeCloseTo(-30, 4);
+      expect(chassisLive?.orientation[2]).toBeCloseTo(qz90, 4);
+      expect(chassisLive?.orientation[3]).toBeCloseTo(qz90, 4);
+
+      const childLive = scene.liveWorldPose('payload-1');
+      expect(childLive?.positionMm[0]).toBeCloseTo(100, 4);
+      expect(childLive?.positionMm[1]).toBeCloseTo(50, 4);
+      expect(childLive?.positionMm[2]).toBeCloseTo(-30, 4);
+      expect(childLive?.orientation[2]).toBeCloseTo(qz90, 4);
+      expect(childLive?.orientation[3]).toBeCloseTo(qz90, 4);
     } finally {
       scene.dispose();
     }
@@ -143,5 +169,310 @@ describe('RenderScene.instanceBoundingBox', () => {
     } finally {
       scene.dispose();
     }
+  });
+});
+
+describe('RenderScene.addMesh raster textures', () => {
+  it('binds uv attribute and DataTexture for gray and rgba textures', () => {
+    const scene = new RenderScene(vi.fn());
+    const verticesMm = [
+      [-10, 0, -10],
+      [10, 0, -10],
+      [10, 0, 10],
+      [-10, 0, 10],
+    ] as const;
+    const uvs = [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+    ] as const;
+
+    scene.addMesh('track-gray', {
+      id: 'quad-gray',
+      verticesMm,
+      triangles: [0, 1, 2, 0, 2, 3],
+      color: '#ffffff',
+      uvs,
+      texture: { width: 2, height: 1, format: 'gray', data: new Uint8Array([255, 0]) },
+    });
+
+    scene.addMesh('track-rgba', {
+      id: 'quad-rgba',
+      verticesMm,
+      triangles: [0, 1, 2, 0, 2, 3],
+      color: '#ffffff',
+      uvs,
+      texture: { width: 1, height: 1, format: 'rgba', data: new Uint8Array([10, 20, 30, 255]) },
+    });
+
+    const grayMesh = scene.instance('track-gray')!.children[0]!.children[0]! as Mesh;
+    expect(grayMesh.geometry.getAttribute('uv')).toBeDefined();
+    const grayMat = grayMesh.material as MeshStandardMaterial;
+    expect(grayMat.map).toBeInstanceOf(DataTexture);
+    expect(grayMat.flatShading).toBe(false);
+    const grayTex = grayMat.map as DataTexture;
+    expect(grayTex.flipY).toBe(false);
+    expect(grayTex.colorSpace).toBe(SRGBColorSpace);
+    expect(grayTex.format).toBe(RGBAFormat);
+    expect(grayTex.image.data).toEqual(new Uint8Array([255, 255, 255, 255, 0, 0, 0, 255]));
+
+    const rgbaMesh = scene.instance('track-rgba')!.children[0]!.children[0]! as Mesh;
+    const rgbaTex = (rgbaMesh.material as MeshStandardMaterial).map as DataTexture;
+    expect(rgbaTex.image.data).toEqual(new Uint8Array([10, 20, 30, 255]));
+
+    scene.dispose();
+  });
+
+  it('supports runtime updateTexture in place and on dimension change', () => {
+    const scene = new RenderScene(vi.fn());
+    const verticesMm = [
+      [-10, 0, -10],
+      [10, 0, -10],
+      [10, 0, 10],
+      [-10, 0, 10],
+    ] as const;
+    const uvs = [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+    ] as const;
+
+    const handle = scene.addMesh('oled', {
+      id: 'screen',
+      verticesMm,
+      triangles: [0, 1, 2, 0, 2, 3],
+      color: '#ffffff',
+      uvs,
+      texture: { width: 2, height: 1, format: 'gray', data: new Uint8Array([0, 0]) },
+    });
+
+    const mesh = scene.instance('oled')!.children[0]!.children[0]! as Mesh;
+    const mat = mesh.material as MeshStandardMaterial;
+    const firstTex = mat.map as DataTexture;
+
+    handle.updateTexture?.({
+      width: 2,
+      height: 1,
+      format: 'gray',
+      data: new Uint8Array([255, 128]),
+    });
+    expect(mat.map).toBe(firstTex);
+    expect(firstTex.image.data).toEqual(new Uint8Array([255, 255, 255, 255, 128, 128, 128, 255]));
+
+    handle.updateTexture?.({
+      width: 1,
+      height: 1,
+      format: 'rgba',
+      data: new Uint8Array([1, 2, 3, 255]),
+    });
+    expect(mat.map).not.toBe(firstTex);
+    expect((mat.map as DataTexture).image.data).toEqual(new Uint8Array([1, 2, 3, 255]));
+
+    scene.dispose();
+  });
+});
+
+describe('RenderScene controls and unified LEDs', () => {
+  it('binds controls, rotates knobs cleanly without spurious events on setValue, and excludes hit areas from bounding box', () => {
+    const invalidate = vi.fn();
+    const scene = new RenderScene(invalidate);
+    const changes: { value: number; delta: number }[] = [];
+
+    const knobHandle = scene.addControl('panel-1', {
+      id: 'gain',
+      kind: 'knob',
+      body: 'base',
+      node: 'knob-mesh',
+      pose: { positionMm: [0, 5, 0], orientation: IDENTITY },
+      radiusMm: 20,
+      defaultValue: 0.5,
+    });
+    knobHandle.onDidChange((event) => changes.push(event));
+
+    scene.addMesh('panel-1', {
+      id: 'knob-mesh',
+      body: 'base',
+      verticesMm: [
+        [-2, 0, -2],
+        [2, 0, -2],
+        [0, 6, 2],
+      ],
+      triangles: [0, 1, 2],
+      color: '#cccccc',
+    });
+
+    const btnHandle = scene.addControl('panel-1', {
+      id: 'push',
+      kind: 'button',
+      body: 'base',
+      node: 'btn-mesh',
+      travelMm: [0, -2, 0],
+    });
+    scene.addMesh('panel-1', {
+      id: 'btn-mesh',
+      body: 'base',
+      verticesMm: [
+        [10, 0, -2],
+        [14, 0, -2],
+        [12, 2, 2],
+      ],
+      triangles: [0, 1, 2],
+      color: '#ff4444',
+    });
+
+    scene.place(
+      makePlacement('panel-1', {
+        bodies: [
+          { id: 'base', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+        ],
+      }),
+    );
+
+    const knobWrapper = scene.frame('panel-1', 'base')!.children[0]!;
+    const pickedFromMesh = scene.pickControl(knobWrapper.children[0]!);
+    expect(pickedFromMesh).toBeDefined();
+    expect(pickedFromMesh?.value).toBe(0.5);
+
+    // Programmatic setValue rotates visually without firing onDidChange
+    knobHandle.setValue(1);
+    expect(changes).toEqual([]);
+    const rotatedEulerY = new Vector3(0, 0, 1).applyQuaternion(knobWrapper.quaternion);
+    expect(rotatedEulerY.x).toBeLessThan(-0.5);
+
+    // User change fires onDidChange
+    const changed = pickedFromMesh!.applyUserValue(0);
+    expect(changed).toBe(true);
+    expect(changes).toEqual([{ value: 0, delta: -1 }]);
+
+    // Hit sphere (radius 20mm) must not inflate instanceBoundingBox beyond 14mm mesh bounds
+    const box = scene.instanceBoundingBox('panel-1');
+    expect(box.max.y).toBeLessThan(10);
+
+    // Button travel shifts node on press
+    const btnWrapper = scene.frame('panel-1', 'base')!.children[1]!;
+    const btnControl = scene.pickControl(btnWrapper.children[0]!)!;
+    btnControl.applyUserValue(1);
+    expect(btnWrapper.position.y).toBeCloseTo(-2, 5);
+    btnHandle.setValue(0);
+    expect(btnWrapper.position.y).toBeCloseTo(0, 5);
+
+    scene.dispose();
+  });
+
+  it('drives bound LED emissive core, additive halo sprite, and excludes halos from pick and bounds', () => {
+    const scene = new RenderScene(vi.fn());
+    const verticesMm = [
+      [-1, 0, -1],
+      [1, 0, -1],
+      [1, 1, 1],
+    ] as const;
+
+    scene.addMesh('board-1', {
+      id: 'led-die',
+      body: 'pcb',
+      verticesMm,
+      triangles: [0, 1, 2],
+      color: '#22c55e',
+    });
+
+    const led = scene.addLed('board-1', {
+      id: 'pwr',
+      body: 'pcb',
+      node: 'led-die',
+      color: '#22c55e',
+      radiusMm: 5,
+      initialIntensity: 0,
+    });
+
+    scene.place(
+      makePlacement('board-1', {
+        bodies: [
+          { id: 'pcb', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+        ],
+      }),
+    );
+
+    const pcb = scene.frame('board-1', 'pcb')!;
+    const dieMesh = pcb.children[0]!.children[0]! as Mesh;
+    const sprite = pcb.children.find((c): c is Sprite => c instanceof Sprite)!;
+    expect(sprite).toBeDefined();
+    expect(sprite.visible).toBe(false);
+    expect((dieMesh.material as MeshStandardMaterial).emissiveIntensity).toBe(0);
+
+    led.set(1, '#38bdf8');
+    expect(sprite.visible).toBe(true);
+    expect(sprite.material.color.getHexString()).toBe('38bdf8');
+    expect(sprite.scale.x).toBeGreaterThan(8);
+    expect((dieMesh.material as MeshStandardMaterial).emissiveIntensity).toBeGreaterThan(2);
+    expect(scene.pick(sprite)).toBeUndefined();
+
+    const bounds = scene.instanceBoundingBox('board-1');
+    expect(bounds.max.x).toBeCloseTo(1, 4);
+
+    scene.dispose();
+  });
+
+  it('positions node-bound LED halos in parent local coords on mounted child instances and only lights preset emissive dies', () => {
+    const scene = new RenderScene(vi.fn());
+
+    const chassisPlacement = makePlacement('chassis', {
+      pose: { positionMm: [10, 34, -5], orientation: IDENTITY },
+      bodies: [
+        { id: 'frame', kind: 'dynamic', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+      ],
+    });
+
+    const led = scene.addLed('board', {
+      id: 'led1',
+      node: 'LED1',
+      color: '#38bdf8',
+      radiusMm: 4,
+      initialIntensity: 0,
+    });
+
+    // Simulate a multi-primitive GLB LED node on board (e.g. metal pad + emissive die)
+    const ledNode = new Group();
+    ledNode.name = 'LED1';
+    const padMat = new MeshStandardMaterial({
+      color: '#d4af37',
+      emissive: '#000000',
+      emissiveIntensity: 0,
+    });
+    const dieMat = new MeshStandardMaterial({
+      color: '#38bdf8',
+      emissive: '#1d4ed8',
+      emissiveIntensity: 1,
+    });
+    const padMesh = new Mesh(new BoxGeometry(1.6, 0.4, 0.8), padMat);
+    const dieMesh = new Mesh(new BoxGeometry(0.8, 0.4, 0.8), dieMat);
+    ledNode.add(padMesh, dieMesh);
+    ledNode.position.set(17.78, 1.6, 2.41);
+    scene.instance('board')!.add(ledNode);
+
+    scene.place(chassisPlacement);
+    scene.place(
+      makePlacement('board', {
+        mount: {
+          child: 'board',
+          parent: { instance: 'chassis', body: 'frame' },
+          localPose: { positionMm: [-16, 65.5, 0], orientation: IDENTITY },
+        },
+      }),
+    );
+
+    const boardRoot = scene.instance('board')!;
+    const sprite = boardRoot.children.find((c): c is Sprite => c instanceof Sprite)!;
+    expect(sprite).toBeDefined();
+    expect(sprite.position.x).toBeCloseTo(17.78, 3);
+    expect(sprite.position.y).toBeCloseTo(1.6 + 0.5, 3);
+    expect(sprite.position.z).toBeCloseTo(2.41, 3);
+
+    led.set(1, '#38bdf8');
+    expect(dieMat.emissiveIntensity).toBeGreaterThan(2);
+    expect(padMat.emissiveIntensity).toBe(0);
+
+    scene.dispose();
   });
 });

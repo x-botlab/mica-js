@@ -1,29 +1,56 @@
 import {
+  AdditiveBlending,
   Box3,
   BufferGeometry,
+  ClampToEdgeWrapping,
+  Color,
+  DataTexture,
   Float32BufferAttribute,
   Group,
+  LinearFilter,
+  LinearMipmapLinearFilter,
   LoadingManager,
   Material,
   Matrix4,
   Mesh,
+  MeshBasicMaterial,
   MeshStandardMaterial,
   Object3D,
   Quaternion,
+  RGBAFormat,
+  SphereGeometry,
+  Sprite,
+  SpriteMaterial,
+  SRGBColorSpace,
   Texture,
   Vector3,
 } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { Emitter } from '@mica-js/core/lifecycle';
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import type {
   PhysicsWorldPoseFrame,
+  View3DControl,
+  View3DControlChangeEvent,
+  View3DControlHandle,
   View3DGlb,
+  View3DLed,
+  View3DLedHandle,
   View3DMesh,
   View3DNode,
   View3DNodeHandle,
   View3DPlacement,
+  View3DRasterTexture,
   View3DRenderScene,
 } from '@mica-js/sdk/view3d';
+import {
+  controlHintText,
+  DEFAULT_KNOB_AXIS,
+  defaultControlValue,
+  formatControlValue,
+  knobAngleRad,
+  normalizeControlValue,
+} from './controls';
 
 const UNIT_SCALE = new Vector3(1, 1, 1);
 const _targetWorld = new Matrix4();
@@ -32,6 +59,14 @@ const _pos = new Vector3();
 const _quat = new Quaternion();
 const _discardScale = new Vector3();
 const _meshBox = new Box3();
+const _ctrlAxis = new Vector3();
+const _ctrlQuat = new Quaternion();
+const _ctrlOffset = new Vector3();
+const _ledBox = new Box3();
+const _ledCenter = new Vector3();
+const _ledColor = new Color();
+const _white = new Color(0xffffff);
+let sharedLedHaloTexture: DataTexture | undefined;
 
 export interface PartObb {
   readonly localBox: Box3;
@@ -55,11 +90,38 @@ export function readPose(object: Object3D): Scene3DPose {
   return { positionMm: object.position.toArray(), orientation: object.quaternion.toArray() };
 }
 
+export interface Scene3DLiveControl {
+  readonly instanceId: string;
+  readonly control: View3DControl;
+  readonly value: number;
+  readonly defaultValue: number;
+  applyUserValue(nextValue: number): boolean;
+  setVisualValue(nextValue: number): void;
+  formatValue(): string;
+  hint(): string;
+}
+
+interface PendingControlEntry {
+  readonly live: Scene3DLiveControl;
+  bind(visualTarget: Object3D | undefined): void;
+  readonly hitArea: Mesh | undefined;
+}
+
+interface PendingLedEntry {
+  readonly led: View3DLed;
+  readonly sprite: Sprite;
+  readonly coreMesh: Mesh | undefined;
+  readonly applyToScene: () => void;
+  setBoundTarget(target: Object3D | undefined): void;
+}
+
 interface InstanceFrame {
   readonly root: Group;
   readonly bodies: Map<string, Group>;
   readonly nodes: { readonly body: string | undefined; readonly node: Group }[];
   readonly contacts: Map<string, Group>;
+  readonly controls: PendingControlEntry[];
+  readonly leds: PendingLedEntry[];
 }
 
 export class RenderScene implements View3DRenderScene {
@@ -70,7 +132,8 @@ export class RenderScene implements View3DRenderScene {
     Object3D,
     { readonly instanceId: string; readonly bodyId: string; readonly dynamic: boolean }
   >();
-  #previewedBody: { readonly group: Group; readonly rest: Scene3DPose } | undefined;
+  readonly #controlLookup = new WeakMap<Object3D, Scene3DLiveControl>();
+  readonly #controlEmitters: Emitter<View3DControlChangeEvent>[] = [];
 
   constructor(private readonly invalidate: () => void) {}
 
@@ -87,6 +150,21 @@ export class RenderScene implements View3DRenderScene {
     return this.#frames.get(id)?.contacts.get(contactId);
   }
 
+  /** Current live world pose of an instance (its primary dynamic body if present, else its root). */
+  liveWorldPose(id: string): Scene3DPose | undefined {
+    const frame = this.#frames.get(id);
+    if (frame === undefined) return undefined;
+    const dynamicBody = this.placements.get(id)?.bodies.find(({ kind }) => kind === 'dynamic');
+    const target =
+      dynamicBody === undefined ? frame.root : (frame.bodies.get(dynamicBody.id) ?? frame.root);
+    target.updateWorldMatrix(true, false);
+    target.matrixWorld.decompose(_pos, _quat, _discardScale);
+    return {
+      positionMm: [_pos.x, _pos.y, _pos.z],
+      orientation: [_quat.x, _quat.y, _quat.z, _quat.w],
+    };
+  }
+
   /** World-space bounding box of an instance's own meshes, excluding any mounted child instances. */
   instanceBoundingBox(id: string, target = new Box3()): Box3 {
     target.makeEmpty();
@@ -99,6 +177,7 @@ export class RenderScene implements View3DRenderScene {
     }
     const visit = (object: Object3D): void => {
       if (object !== frame.root && otherRoots.has(object)) return;
+      if (object.userData.isControlHitArea === true || object.userData.isLedHalo === true) return;
       if (object instanceof Mesh && object.geometry !== undefined) {
         if (object.geometry.boundingBox === null) object.geometry.computeBoundingBox();
         if (object.geometry.boundingBox !== null && !object.geometry.boundingBox.isEmpty()) {
@@ -132,6 +211,7 @@ export class RenderScene implements View3DRenderScene {
     }
     const visit = (object: Object3D): void => {
       if (object !== frame.root && otherRoots.has(object)) return;
+      if (object.userData.isControlHitArea === true || object.userData.isLedHalo === true) return;
       if (object instanceof Mesh && object.geometry !== undefined) {
         if (object.geometry.boundingBox === null) object.geometry.computeBoundingBox();
         if (object.geometry.boundingBox !== null && !object.geometry.boundingBox.isEmpty()) {
@@ -160,40 +240,6 @@ export class RenderScene implements View3DRenderScene {
     };
     visit(frame.root);
     return obbs;
-  }
-
-  previewHinge(instance: string, jointId: string, radians: number): void {
-    const placement = this.placements.get(instance);
-    const joint = placement?.joints.find(({ id }) => id === jointId);
-    const rest = placement?.bodies.find(({ id }) => id === joint?.childBody)?.pose;
-    const parent = this.frame(instance, joint?.parentBody);
-    const group = this.frame(instance, joint?.childBody);
-    if (
-      joint?.kind !== 'hinge' ||
-      rest === undefined ||
-      parent === undefined ||
-      group === undefined
-    )
-      throw new Error(`找不到铰链 ${jointId}`);
-
-    const previous = this.#previewedBody;
-    if (previous !== undefined) applyPose(previous.group, previous.rest);
-    parent.updateMatrix();
-    const pivot = new Group();
-    applyPose(pivot, joint.localPose);
-    pivot.updateMatrix();
-    pivot.matrix.premultiply(parent.matrix);
-    const child = new Group();
-    applyPose(child, rest);
-    child.updateMatrix();
-    // Apply the joint-frame rotation around its pivot to the child's authored rest pose.
-    const transform = pivot.matrix
-      .clone()
-      .multiply(new Matrix4().makeRotationZ(radians))
-      .multiply(pivot.matrix.clone().invert());
-    transform.multiply(child.matrix).decompose(group.position, group.quaternion, group.scale);
-    this.#previewedBody = { group, rest };
-    this.invalidate();
   }
 
   /** Applies a compact world-space pose frame from the physics engine to registered bodies. */
@@ -262,8 +308,18 @@ export class RenderScene implements View3DRenderScene {
   }
 
   pick(object: Object3D): string | undefined {
+    if (object.userData.isLedHalo === true) return undefined;
     for (let node: Object3D | null = object; node !== null; node = node.parent) {
       for (const [id, frame] of this.#frames) if (frame.root === node) return id;
+    }
+    return undefined;
+  }
+
+  /** Finds the interactive control owning a picked mesh or invisible hit area. */
+  pickControl(object: Object3D): Scene3DLiveControl | undefined {
+    for (let node: Object3D | null = object; node !== null; node = node.parent) {
+      const found = this.#controlLookup.get(node);
+      if (found !== undefined) return found;
     }
     return undefined;
   }
@@ -273,6 +329,7 @@ export class RenderScene implements View3DRenderScene {
     object: Object3D,
     options?: { readonly dynamicOnly?: boolean },
   ): { readonly instanceId: string; readonly bodyId: string } | undefined {
+    if (object.userData.isLedHalo === true) return undefined;
     const dynamicOnly = options?.dynamicOnly === true;
     for (let node: Object3D | null = object; node !== null; node = node.parent) {
       const entry = this.#bodyLookup.get(node);
@@ -287,7 +344,14 @@ export class RenderScene implements View3DRenderScene {
   #ensure(id: string): InstanceFrame {
     let frame = this.#frames.get(id);
     if (frame === undefined) {
-      frame = { root: new Group(), bodies: new Map(), nodes: [], contacts: new Map() };
+      frame = {
+        root: new Group(),
+        bodies: new Map(),
+        nodes: [],
+        contacts: new Map(),
+        controls: [],
+        leds: [],
+      };
       this.#frames.set(id, frame);
       this.root.add(frame.root);
     }
@@ -297,6 +361,7 @@ export class RenderScene implements View3DRenderScene {
   #node(id: string, declaration: View3DNode, content: Object3D): View3DNodeHandle {
     const frame = this.#ensure(id);
     const wrapper = new Group();
+    wrapper.userData.view3dNodeId = declaration.id;
     applyPose(wrapper, declaration.pose);
     wrapper.add(content);
     frame.root.add(wrapper);
@@ -319,10 +384,238 @@ export class RenderScene implements View3DRenderScene {
   addMesh(id: string, mesh: View3DMesh): View3DNodeHandle {
     const geometry = new BufferGeometry();
     geometry.setAttribute('position', new Float32BufferAttribute(mesh.verticesMm.flat(), 3));
+    if (mesh.uvs !== undefined) {
+      geometry.setAttribute('uv', new Float32BufferAttribute(mesh.uvs.flat(), 2));
+    }
     geometry.setIndex([...mesh.triangles]);
     geometry.computeVertexNormals();
-    const material = new MeshStandardMaterial({ color: mesh.color, flatShading: true });
-    return this.#node(id, mesh, new Mesh(geometry, material));
+    let currentMap = mesh.texture === undefined ? undefined : createRasterTexture(mesh.texture);
+    const material = new MeshStandardMaterial({
+      color: mesh.color,
+      flatShading: currentMap === undefined,
+      ...(currentMap === undefined ? {} : { map: currentMap }),
+    });
+    const base = this.#node(id, mesh, new Mesh(geometry, material));
+    return {
+      ...base,
+      updateTexture: (next) => {
+        if (
+          currentMap !== undefined &&
+          next.width === currentMap.image.width &&
+          next.height === currentMap.image.height
+        ) {
+          fillRasterRgba(next, currentMap.image.data as Uint8Array<ArrayBuffer>);
+          currentMap.needsUpdate = true;
+        } else {
+          const prev = currentMap;
+          currentMap = createRasterTexture(next);
+          material.map = currentMap;
+          material.flatShading = false;
+          material.needsUpdate = true;
+          prev?.dispose();
+        }
+        this.invalidate();
+      },
+    };
+  }
+
+  addLed(id: string, led: View3DLed): View3DLedHandle {
+    const frame = this.#ensure(id);
+    const radiusMm = led.radiusMm ?? 4.5;
+    let intensity = led.initialIntensity ?? 0;
+    const color = new Color(led.color);
+    const spriteMaterial = new SpriteMaterial({
+      map: getSharedLedHaloTexture(),
+      color: color.clone(),
+      transparent: true,
+      blending: AdditiveBlending,
+      depthWrite: false,
+      depthTest: true,
+      toneMapped: false,
+    });
+    const sprite = new Sprite(spriteMaterial);
+    sprite.userData.isLedHalo = true;
+    sprite.renderOrder = 2;
+    sprite.raycast = () => {};
+
+    let coreMesh: Mesh | undefined;
+    let coreMaterial: MeshStandardMaterial | undefined;
+    if (led.node === undefined) {
+      coreMaterial = new MeshStandardMaterial({
+        color: color.clone(),
+        roughness: 0.35,
+        metalness: 0.05,
+        emissive: color.clone(),
+        emissiveIntensity: 0,
+      });
+      coreMesh = new Mesh(new SphereGeometry(Math.max(0.6, radiusMm * 0.2), 10, 8), coreMaterial);
+      coreMesh.userData.isControlHitArea = false;
+      if (led.pose !== undefined) {
+        applyPose(coreMesh, led.pose);
+        applyPose(sprite, led.pose);
+      }
+    }
+
+    let boundMaterials: MeshStandardMaterial[] = [];
+    const applyToScene = () => {
+      const clamped = Math.max(0, intensity);
+      if (clamped <= 1e-4) {
+        sprite.visible = false;
+      } else {
+        const capped = Math.min(clamped, 1.5);
+        sprite.visible = true;
+        spriteMaterial.color.copy(color);
+        spriteMaterial.opacity = Math.min(0.95, 0.35 + capped * 0.42);
+        sprite.scale.setScalar(radiusMm * 2 * (0.85 + capped * 0.3));
+      }
+      const updateMaterials = (materials: Iterable<MeshStandardMaterial>) => {
+        for (const material of materials) {
+          if (clamped <= 1e-4) {
+            material.emissiveIntensity = 0;
+          } else {
+            _ledColor.copy(color).lerp(_white, Math.min(0.45, clamped * 0.25));
+            material.emissive.copy(_ledColor);
+            material.emissiveIntensity = Math.min(6, 1.4 + clamped * 2.2);
+          }
+        }
+      };
+      if (coreMaterial !== undefined) updateMaterials([coreMaterial]);
+      if (boundMaterials.length > 0) updateMaterials(boundMaterials);
+      this.invalidate();
+    };
+
+    frame.leds.push({
+      led,
+      sprite,
+      coreMesh,
+      applyToScene,
+      setBoundTarget(target) {
+        if (target === undefined) {
+          boundMaterials = [];
+          return;
+        }
+        const allStandard: MeshStandardMaterial[] = [];
+        target.traverse((object) => {
+          if (!(object instanceof Mesh)) return;
+          for (const material of meshMaterials(object)) {
+            if (material instanceof MeshStandardMaterial) {
+              allStandard.push(material);
+            }
+          }
+        });
+        const presetEmissive = allStandard.filter(
+          (material) => material.emissive.r + material.emissive.g + material.emissive.b > 1e-4,
+        );
+        boundMaterials = presetEmissive.length > 0 ? presetEmissive : allStandard;
+      },
+    });
+    applyToScene();
+
+    return {
+      set: (nextIntensity, nextColor) => {
+        const safeIntensity = Number.isFinite(nextIntensity) ? Math.max(0, nextIntensity) : 0;
+        if (nextColor !== undefined) color.set(nextColor);
+        intensity = safeIntensity;
+        applyToScene();
+      },
+    };
+  }
+
+  addControl(id: string, control: View3DControl): View3DControlHandle {
+    const frame = this.#ensure(id);
+    const emitter = new Emitter<View3DControlChangeEvent>();
+    this.#controlEmitters.push(emitter);
+    const initial = defaultControlValue(control);
+    let currentValue = initial;
+    let visualTarget: Object3D | undefined;
+    let basePosition: Vector3 | undefined;
+    let baseQuaternion: Quaternion | undefined;
+
+    const applyVisual = () => {
+      if (
+        visualTarget === undefined ||
+        basePosition === undefined ||
+        baseQuaternion === undefined
+      ) {
+        return;
+      }
+      if (control.kind === 'knob') {
+        const angle = knobAngleRad(control, currentValue);
+        _ctrlAxis.set(...(control.axis ?? DEFAULT_KNOB_AXIS));
+        if (_ctrlAxis.lengthSq() > 1e-12) {
+          _ctrlAxis.normalize();
+          _ctrlQuat.setFromAxisAngle(_ctrlAxis, -angle);
+          visualTarget.quaternion.copy(baseQuaternion).multiply(_ctrlQuat);
+        }
+      } else {
+        const travel = control.travelMm ?? [0, 0, 0];
+        visualTarget.position
+          .copy(basePosition)
+          .addScaledVector(_ctrlOffset.set(...travel), currentValue);
+      }
+      this.invalidate();
+    };
+
+    const hitArea =
+      control.pose !== undefined && control.radiusMm !== undefined
+        ? (() => {
+            const mesh = new Mesh(
+              new SphereGeometry(control.radiusMm, 12, 8),
+              new MeshBasicMaterial({ visible: false }),
+            );
+            mesh.userData.isControlHitArea = true;
+            applyPose(mesh, control.pose);
+            return mesh;
+          })()
+        : undefined;
+
+    const live: Scene3DLiveControl = {
+      instanceId: id,
+      control,
+      get value() {
+        return currentValue;
+      },
+      defaultValue: initial,
+      applyUserValue(nextRaw) {
+        const normalized = normalizeControlValue(control, nextRaw);
+        const delta = normalized - currentValue;
+        currentValue = normalized;
+        applyVisual();
+        if (delta !== 0) {
+          emitter.fire({ value: normalized, delta });
+        }
+        return delta !== 0;
+      },
+      setVisualValue(nextRaw) {
+        currentValue = normalizeControlValue(control, nextRaw);
+        applyVisual();
+      },
+      formatValue: () => formatControlValue(control, currentValue),
+      hint: () => controlHintText(control),
+    };
+
+    frame.controls.push({
+      live,
+      hitArea,
+      bind(target) {
+        visualTarget = target;
+        if (target !== undefined) {
+          basePosition = target.position.clone();
+          baseQuaternion = target.quaternion.clone();
+          applyVisual();
+        }
+      },
+    });
+
+    return {
+      get value() {
+        return currentValue;
+      },
+      setValue(next) {
+        live.setVisualValue(next);
+      },
+      onDidChange: emitter.event,
+    };
   }
 
   async loadGlb(id: string, glb: View3DGlb, bytes: Uint8Array): Promise<View3DNodeHandle> {
@@ -385,6 +678,30 @@ export class RenderScene implements View3DRenderScene {
       parent.add(anchor);
       frame.contacts.set(contact.id, holder);
     }
+    const resolveNamedNode = (name: string): Object3D | undefined =>
+      frame.nodes.find((entry) => entry.node.userData.view3dNodeId === name)?.node ??
+      frame.root.getObjectByName(name);
+    for (const entry of frame.controls) {
+      const body = entry.live.control.body;
+      const parent = body === undefined ? frame.root : frame.bodies.get(body);
+      if (parent === undefined)
+        throw new Error(`找不到控件 ${entry.live.control.id} 所属刚体 ${body}`);
+      const visualTarget =
+        entry.live.control.node === undefined
+          ? undefined
+          : resolveNamedNode(entry.live.control.node);
+      if (entry.live.control.node !== undefined && visualTarget === undefined) {
+        throw new Error(`找不到控件 ${entry.live.control.id} 关联节点 ${entry.live.control.node}`);
+      }
+      entry.bind(visualTarget);
+      if (visualTarget !== undefined) {
+        this.#controlLookup.set(visualTarget, entry.live);
+      }
+      if (entry.hitArea !== undefined) {
+        parent.add(entry.hitArea);
+        this.#controlLookup.set(entry.hitArea, entry.live);
+      }
+    }
     const mount = placement.mount;
     if (mount === undefined) applyPose(frame.root, placement.pose);
     else {
@@ -393,14 +710,44 @@ export class RenderScene implements View3DRenderScene {
       parent.add(frame.root);
       applyPose(frame.root, mount.localPose);
     }
+    if (frame.leds.length > 0) {
+      this.root.updateMatrixWorld(true);
+    }
+    for (const entry of frame.leds) {
+      const body = entry.led.body;
+      const parent = body === undefined ? frame.root : frame.bodies.get(body);
+      if (parent === undefined) throw new Error(`找不到 LED ${entry.led.id} 所属刚体 ${body}`);
+      if (entry.coreMesh !== undefined) parent.add(entry.coreMesh);
+      if (entry.led.node !== undefined) {
+        const target = resolveNamedNode(entry.led.node);
+        if (target === undefined) {
+          throw new Error(`找不到 LED ${entry.led.id} 关联节点 ${entry.led.node}`);
+        }
+        entry.setBoundTarget(target);
+        _ledBox.setFromObject(target);
+        if (!_ledBox.isEmpty()) {
+          _ledBox.getCenter(_ledCenter);
+          parent.worldToLocal(_ledCenter);
+          const offset = entry.led.pose?.positionMm ?? [0, 0.5, 0];
+          entry.sprite.position.set(
+            _ledCenter.x + offset[0],
+            _ledCenter.y + offset[1],
+            _ledCenter.z + offset[2],
+          );
+        }
+      }
+      parent.add(entry.sprite);
+      entry.applyToScene();
+    }
   }
 
   dispose(): void {
+    for (const emitter of this.#controlEmitters) emitter.dispose();
+    this.#controlEmitters.length = 0;
     this.root.removeFromParent();
     disposeMeshes(this.root);
     this.root.clear();
     this.#frames.clear();
-    this.#previewedBody = undefined;
     this.placements.clear();
   }
 }
@@ -409,12 +756,90 @@ function meshMaterials(mesh: Mesh): Material[] {
   return Array.isArray(mesh.material) ? mesh.material : [mesh.material];
 }
 
+function getSharedLedHaloTexture(): DataTexture {
+  if (sharedLedHaloTexture !== undefined) return sharedLedHaloTexture;
+  const size = 64;
+  const data = new Uint8Array(size * size * 4);
+  const center = (size - 1) / 2;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const dx = (x - center) / center;
+      const dy = (y - center) / center;
+      const r = Math.hypot(dx, dy);
+      const p = (y * size + x) * 4;
+      data[p] = 255;
+      data[p + 1] = 255;
+      data[p + 2] = 255;
+      if (r >= 1) {
+        data[p + 3] = 0;
+      } else {
+        const core = Math.exp(-r * r * 14);
+        const halo = Math.exp(-r * 3.8) * (1 - r);
+        data[p + 3] = Math.round(Math.min(1, core * 0.9 + halo * 0.55) * 255);
+      }
+    }
+  }
+  const texture = new DataTexture(data, size, size, RGBAFormat);
+  texture.colorSpace = SRGBColorSpace;
+  texture.wrapS = ClampToEdgeWrapping;
+  texture.wrapT = ClampToEdgeWrapping;
+  texture.magFilter = LinearFilter;
+  texture.minFilter = LinearFilter;
+  texture.needsUpdate = true;
+  sharedLedHaloTexture = texture;
+  return texture;
+}
+
+function fillRasterRgba(
+  source: View3DRasterTexture,
+  target?: Uint8Array<ArrayBuffer>,
+): Uint8Array<ArrayBuffer> {
+  const { width, height, format, data } = source;
+  if (format === 'rgba') {
+    if (target !== undefined && target.length === data.length) {
+      target.set(data);
+      return target;
+    }
+    return Uint8Array.from(data);
+  }
+  const rgba =
+    target !== undefined && target.length === width * height * 4
+      ? target
+      : new Uint8Array(width * height * 4);
+  for (let i = 0, p = 0; i < width * height; i += 1, p += 4) {
+    const g = data[i] ?? 0;
+    rgba[p] = g;
+    rgba[p + 1] = g;
+    rgba[p + 2] = g;
+    rgba[p + 3] = 255;
+  }
+  return rgba;
+}
+
+function createRasterTexture(source: View3DRasterTexture): DataTexture {
+  const rgba = fillRasterRgba(source);
+  const texture = new DataTexture(rgba, source.width, source.height, RGBAFormat);
+  texture.flipY = false;
+  texture.colorSpace = SRGBColorSpace;
+  texture.wrapS = ClampToEdgeWrapping;
+  texture.wrapT = ClampToEdgeWrapping;
+  texture.magFilter = LinearFilter;
+  texture.minFilter = LinearMipmapLinearFilter;
+  texture.generateMipmaps = true;
+  texture.needsUpdate = true;
+  return texture;
+}
+
 function disposeMeshes(root: Object3D): void {
   const geometries = new Set<BufferGeometry>();
   const materials = new Set<Material>();
   const textures = new Set<Texture>();
   const bitmaps = new Set<ImageBitmap>();
   root.traverse((object) => {
+    if (object instanceof Sprite) {
+      materials.add(object.material);
+      return;
+    }
     if (!(object instanceof Mesh)) return;
     geometries.add(object.geometry);
     for (const material of meshMaterials(object)) materials.add(material);
@@ -424,6 +849,7 @@ function disposeMeshes(root: Object3D): void {
     material.dispose();
   }
   for (const texture of textures) {
+    if (texture === sharedLedHaloTexture) continue;
     if (typeof ImageBitmap !== 'undefined' && texture.image instanceof ImageBitmap)
       bitmaps.add(texture.image);
     texture.dispose();

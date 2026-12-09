@@ -72,7 +72,7 @@ export async function create(ctx) {
     material: { densityKgM3: 1850 },
   });
 
-  const board = await ctx.loadGlb({ id: 'board', src: 'assets/board.glb', body: 'pcb' });
+  await ctx.loadGlb({ id: 'board', src: 'assets/board.glb', body: 'pcb' });
 
   ctx.addPinReference({ pinId: 'REF_3V3', voltage: 3.3 });
   ctx.addPinReference({ pinId: 'REF_0V', voltage: 0 });
@@ -133,8 +133,21 @@ export async function create(ctx) {
     });
   }
 
-  board.setEmissive(0, 'LED1');
-  board.setEmissive(1.2, 'LED2');
+  const led1 = ctx.addLed({
+    id: 'led1',
+    body: 'pcb',
+    node: 'LED1',
+    color: '#38bdf8',
+    radiusMm: 4.5,
+  });
+  const led2 = ctx.addLed({
+    id: 'led2',
+    body: 'pcb',
+    node: 'LED2',
+    color: '#22c55e',
+    radiusMm: 4.0,
+    initialIntensity: 0.35,
+  });
 
   return {
     async initialize({ model, track }) {
@@ -143,8 +156,8 @@ export async function create(ctx) {
       if (!changes || !get) throw new Error('STM32F103 LED model is unavailable');
       const show = (mask) => {
         if (typeof mask !== 'number') throw new Error('Expected a numeric LED mask');
-        board.setEmissive(mask & 1 ? 4.5 : 0, 'LED1');
-        board.setEmissive(mask & 2 ? 3.5 : 0, 'LED2');
+        led1.set(mask & 1 ? 1 : 0);
+        led2.set(mask & 2 ? 1 : 0);
       };
       let receivedEvent = false;
       track(

@@ -38,12 +38,37 @@ export interface View3DPhysicsMaterial {
   readonly densityKgM3?: number;
 }
 
+/**
+ * Headless 2D raster texture shared by visual meshes and optical `sampleRay` surfaces.
+ *
+ * Row `0` corresponds to `v = 0` (local `-Z` on a `+Y` surface) and column `0` to `u = 0` (`-X`).
+ */
+export interface View3DRasterTexture {
+  readonly width: number;
+  readonly height: number;
+  readonly format: 'gray' | 'rgba';
+  readonly data: Uint8Array;
+}
+
+/** Optical surface attributes sampled at hit points on a collider (e.g. line-following tracks). */
+export interface View3DOpticalSurface {
+  /** Uniform diffuse reflectance `[0, 1]`; also acts as fallback when `map` is absent or transparent. */
+  readonly reflectance?: number;
+  /** Uniform `#rrggbb` color; also acts as fallback when `map` is absent, transparent or out of bounds. */
+  readonly color?: string;
+  /** Raster reflectance / RGBA bitmap mapped across `sizeMm` in the collider's local XZ plane. */
+  readonly map?: View3DRasterTexture;
+  /** Physical `[widthMm, depthMm]` footprint for UV mapping; defaults to `[2 * halfExtentsMm[0], 2 * halfExtentsMm[2]]` for boxes. */
+  readonly sizeMm?: readonly [number, number];
+}
+
 export interface View3DCollider {
   readonly id: string;
   readonly body?: string;
   readonly pose?: Scene3DPose;
   readonly shape: View3DColliderShape;
   readonly material?: View3DPhysicsMaterial;
+  readonly surface?: View3DOpticalSurface;
   readonly collisionGroup?: number;
   readonly collisionMask?: number;
 }
@@ -148,6 +173,8 @@ export interface View3DMesh extends View3DNode {
   /** Three zero-based vertex indices per triangle. */
   readonly triangles: readonly number[];
   readonly color: string;
+  readonly uvs?: readonly (readonly [number, number])[];
+  readonly texture?: View3DRasterTexture;
 }
 
 export interface View3DGlb extends View3DNode {
@@ -157,6 +184,70 @@ export interface View3DGlb extends View3DNode {
 export interface View3DNodeHandle {
   /** Updates the node, or a named mesh inside its GLB. */
   setEmissive(intensity: number, nodeName?: string): void;
+  /** Updates the pixels of a mesh created with `texture` at runtime. */
+  updateTexture?(texture: View3DRasterTexture): void;
+}
+
+export interface View3DLed {
+  readonly id: string;
+  readonly body?: string;
+  /** Optional named GLB/mesh node whose emissive core and halo center track this LED. */
+  readonly node?: string;
+  /** Local emitter pose (required when `node` is omitted; optional offset when `node` is given). */
+  readonly pose?: Scene3DPose;
+  /** Default `#rrggbb` color. */
+  readonly color: string;
+  /** Halo radius in millimetres (defaults to `4.5`). */
+  readonly radiusMm?: number;
+  /** Initial normalized intensity `>= 0` (defaults to `0`). */
+  readonly initialIntensity?: number;
+}
+
+export interface View3DLedHandle {
+  /** Sets normalized intensity (`0` = off, `1` = nominal full brightness, `> 1` = overdrive) and optional `#rrggbb` color. */
+  set(intensity: number, color?: string): void;
+}
+
+export interface View3DControlBase {
+  readonly id: string;
+  readonly label?: string;
+  readonly body?: string;
+  readonly node?: string;
+  readonly pose?: Scene3DPose;
+  readonly radiusMm?: number;
+  readonly defaultValue?: number;
+  readonly formatValue?: (value: number) => string;
+}
+
+export interface View3DKnobControl extends View3DControlBase {
+  readonly kind: 'knob';
+  /** Local rotation axis (defaults to `[0, 1, 0]`). */
+  readonly axis?: readonly [number, number, number];
+  /** Angle sweep in degrees from `value = 0` to `value = 1` (defaults to `[-135, 135]`). */
+  readonly angleRangeDeg?: readonly [number, number];
+  /** Unlimited rotary encoder mode emitting integer step counts instead of clamping `[0, 1]`. */
+  readonly continuous?: boolean;
+  /** Quantized detent count (>= 2); also sets steps per revolution when `continuous` is true. */
+  readonly steps?: number;
+}
+
+export interface View3DButtonControl extends View3DControlBase {
+  readonly kind: 'button' | 'toggle';
+  /** Local displacement in millimetres applied while active (`value = 1`). */
+  readonly travelMm?: readonly [number, number, number];
+}
+
+export type View3DControl = View3DKnobControl | View3DButtonControl;
+
+export interface View3DControlChangeEvent {
+  readonly value: number;
+  readonly delta: number;
+}
+
+export interface View3DControlHandle {
+  readonly value: number;
+  setValue(value: number): void;
+  readonly onDidChange: Event<View3DControlChangeEvent>;
 }
 
 export interface View3DContext {
@@ -176,6 +267,8 @@ export interface View3DContext {
   addContactSensor(sensor: View3DContactSensor): void;
   addMesh(mesh: View3DMesh): View3DNodeHandle;
   loadGlb(glb: View3DGlb): Promise<View3DNodeHandle>;
+  addLed(led: View3DLed): View3DLedHandle;
+  addControl(control: View3DControl): View3DControlHandle;
 }
 
 export interface View3DInitializeContext {
@@ -214,6 +307,8 @@ export interface View3DPlacement {
 export interface View3DRenderScene extends Disposable {
   addMesh(instanceId: string, mesh: View3DMesh): View3DNodeHandle;
   loadGlb(instanceId: string, glb: View3DGlb, bytes: Uint8Array): Promise<View3DNodeHandle>;
+  addLed?(instanceId: string, led: View3DLed): View3DLedHandle;
+  addControl?(instanceId: string, control: View3DControl): View3DControlHandle;
   /** Attaches an instance to the scene or to its parent's already registered frame. */
   place(placement: View3DPlacement): void;
 }

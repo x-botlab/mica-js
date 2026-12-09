@@ -6,7 +6,6 @@ import {
   DirectionalLight,
   GridHelper,
   HemisphereLight,
-  Line3,
   MOUSE,
   Object3D,
   PerspectiveCamera,
@@ -29,24 +28,26 @@ import type {
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
 import type { PhysicsExternalWrench, PhysicsWorldPoseFrame } from '@mica-js/sdk/view3d';
-import { applyPose, readPose, type RenderScene } from './render-scene';
+import { applyPose, readPose, type RenderScene, type Scene3DLiveControl } from './render-scene';
+import { stepKnobDetent, stepKnobDrag } from './controls';
 import { findPlacement, type PlacementKind } from './placement';
 import { DebugOverlay, type DebugOverlayLayers } from './debug-overlay';
-import {
-  WiringLayer,
-  WIRE_STUB_MM,
-  orthogonalLegs,
-  segmentAxis,
-  shiftSegment,
-  snapSmallOffsets,
-  type Anchor,
-  type RouteAxis,
-  type WireStyle,
-} from './wiring';
+import { WiringLayer, WIRE_STUB_MM } from './wiring';
 
 export type Scene3DTool = 'select' | 'translate' | 'rotate' | 'wire';
 export type Scene3DCamera = 'perspective' | 'top';
 export type Scene3DWaypointPoint = readonly [number, number, number];
+
+export interface Scene3DControlHover {
+  readonly instanceId: string;
+  readonly controlId: string;
+  readonly label: string;
+  readonly valueText: string;
+  readonly hint: string;
+  readonly active: boolean;
+  readonly x: number;
+  readonly y: number;
+}
 
 function sameContact(
   a: Scene3DContactEndpoint | undefined,
@@ -69,9 +70,9 @@ export function createViewport(
     addWaypoint(id: string, positionMm: Scene3DWaypointPoint, index: number): void;
     moveWaypoint(id: string, index: number, positionMm: Scene3DWaypointPoint): void;
     removeWaypoint(id: string, index: number): void;
-    setWaypoints(id: string, waypoints: readonly Scene3DWaypointPoint[]): void;
     hover(endpoint: Scene3DContactEndpoint | undefined, x: number, y: number): void;
     hoverWire(id: string | undefined, x: number, y: number): void;
+    hoverControl?(info: Scene3DControlHover | undefined): void;
     applyWrench?(wrench: PhysicsExternalWrench): void;
     onRenderFrame?(nowMs: number): void;
   },
@@ -131,6 +132,10 @@ export function createViewport(
   let startPose: Scene3DPose | undefined;
   let clickStart: Vector2 | undefined;
   let pointer: Vector2 | undefined;
+  let followTargetId: string | undefined;
+  let lastFollowPos: Vector3 | undefined;
+  const _followPos = new Vector3();
+  const _followDelta = new Vector3();
   let freePlacement = false;
   let ghost: RenderScene | undefined;
   let target: Scene3DMount['parent'] | undefined;
@@ -144,6 +149,20 @@ export function createViewport(
       }
     | undefined;
   let runInteraction = false;
+  let controlsEnabled = false;
+  let hoveredControl:
+    { readonly control: Scene3DLiveControl; readonly anchorWorld: Vector3 } | undefined;
+  let controlDrag:
+    | {
+        readonly control: Scene3DLiveControl;
+        readonly anchorWorld: Vector3;
+        readonly pointerId: number;
+        readonly screenStart: Vector2;
+        readonly lastScreen: Vector2;
+        rawValue: number;
+        moved: boolean;
+      }
+    | undefined;
   let wrenchDrag:
     | {
         readonly instanceId: string;
@@ -167,34 +186,9 @@ export function createViewport(
         readonly wireId: string;
         readonly index: number;
         readonly instance: string;
-        readonly axis: Vector3 | undefined;
         readonly plane: Plane;
         readonly origin: Vector3;
         readonly point: Vector3;
-      }
-    | undefined;
-  let segmentCandidate:
-    | {
-        readonly wireId: string;
-        readonly instance: string;
-        readonly index: number;
-        readonly screen: Vector2;
-        readonly pointerId: number;
-      }
-    | undefined;
-  let segmentDrag:
-    | {
-        readonly wireId: string;
-        readonly instance: string;
-        readonly index: number;
-        readonly pointerId: number;
-        readonly axis: RouteAxis;
-        readonly plane: Plane;
-        readonly origin: Vector3;
-        readonly anchor: number;
-        readonly base: readonly Vector3[];
-        points: Vector3[];
-        moved: boolean;
       }
     | undefined;
   const picks = new Raycaster();
@@ -206,6 +200,23 @@ export function createViewport(
     lastDrawTime = now;
     // Update world matrices across all placements (including mounted children and contacts) before bounds/wiring.
     displayed?.root.updateWorldMatrix(true, true);
+    if (followTargetId !== undefined && displayed !== undefined) {
+      const targetPose = displayed.liveWorldPose(followTargetId);
+      if (targetPose !== undefined) {
+        _followPos.set(...targetPose.positionMm);
+        if (lastFollowPos === undefined) {
+          lastFollowPos = _followPos.clone();
+        } else {
+          _followDelta.subVectors(_followPos, lastFollowPos);
+          if (_followDelta.lengthSq() > 1e-8) {
+            orbit.target.add(_followDelta);
+            camera.position.add(_followDelta);
+            camera.updateMatrixWorld();
+            lastFollowPos.copy(_followPos);
+          }
+        }
+      }
+    }
     highlight.visible =
       !runInteraction &&
       ghost === undefined &&
@@ -269,13 +280,15 @@ export function createViewport(
     if (rebuilt) {
       hovered = undefined;
       hoveredWire = undefined;
+      hoveredControl = undefined;
+      controlDrag = undefined;
+      canvas.style.cursor = '';
       draft.length = 0;
-      segmentCandidate = undefined;
-      segmentDrag = undefined;
       wiring.setDraft(undefined);
       wiring.setHover(undefined);
       actions.hover(undefined, 0, 0);
       actions.hoverWire(undefined, 0, 0);
+      actions.hoverControl?.(undefined);
     }
     invalidate();
   }
@@ -322,11 +335,47 @@ export function createViewport(
       wrenchArrow.visible = false;
       orbit.enabled = true;
     }
+    if (enabled) clearHoveredControl();
     attachHandles();
     invalidate();
   }
-  function setWireStyle(style: WireStyle) {
-    wiring.setStyle(style);
+  function clearHoveredControl() {
+    if (hoveredControl !== undefined) {
+      hoveredControl = undefined;
+      actions.hoverControl?.(undefined);
+    }
+    if (canvas.style.cursor !== '') canvas.style.cursor = '';
+  }
+  function emitControlHover(control: Scene3DLiveControl, anchorWorld: Vector3, active: boolean) {
+    const pt = screenPoint(anchorWorld);
+    actions.hoverControl?.({
+      instanceId: control.instanceId,
+      controlId: control.control.id,
+      label: control.control.label ?? control.control.id,
+      valueText: control.formatValue(),
+      hint: control.hint(),
+      active,
+      x: pt.x,
+      y: pt.y,
+    });
+  }
+  function setControlsEnabled(enabled: boolean) {
+    if (controlsEnabled === enabled) return;
+    controlsEnabled = enabled;
+    if (!enabled) {
+      if (controlDrag !== undefined) {
+        const drag = controlDrag;
+        controlDrag = undefined;
+        if (drag.control.control.kind === 'button') {
+          drag.control.applyUserValue(0);
+        }
+        if (canvas.hasPointerCapture(drag.pointerId)) {
+          canvas.releasePointerCapture(drag.pointerId);
+        }
+        orbit.enabled = true;
+      }
+      clearHoveredControl();
+    }
   }
   function setFloorY(yMm: number) {
     wiring.setFloorY(yMm);
@@ -412,15 +461,6 @@ export function createViewport(
     return { anchor, stub: anchor.position.clone().addScaledVector(anchor.normal, WIRE_STUB_MM) };
   }
 
-  /** Corners from the last fixed point to the cursor; the contact axis leads the first leg. */
-  function nextCorners(anchor: Anchor, stub: Vector3): Vector3[] {
-    const last = draft.at(-1) ?? stub;
-    const cursor = cursorPoint(last);
-    if (cursor === undefined) return [];
-    const target = draft.length === 0 ? cursor : snapSmallOffsets(last, cursor);
-    return orthogonalLegs(last, target, draft.length === 0 ? anchor.normal.clone() : undefined);
-  }
-
   function refreshDraft() {
     const start = draftStart();
     if (start === undefined) {
@@ -432,71 +472,34 @@ export function createViewport(
         ? undefined
         : wiring.contactAnchor(hovered);
     if (target !== undefined) {
-      if (wiring.getStyle() === 'ribbon') {
-        wiring.setDraft(
-          wiring.draftRibbon(start.anchor, target, draft, pending?.instance, hovered?.instance),
-        );
-        return;
-      }
-      if (draft.length === 0 && pending !== undefined && hovered !== undefined) {
-        wiring.setDraft(wiring.autoRoute(pending, hovered));
-        return;
-      }
-      const points = [
-        start.anchor.position.clone(),
-        start.stub.clone(),
-        ...draft.map((p) => p.clone()),
-      ];
-      const endStub = target.position.clone().addScaledVector(target.normal, WIRE_STUB_MM);
-      const last = points.at(-1);
-      if (last !== undefined)
-        points.push(...orthogonalLegs(last, endStub), target.position.clone());
-      wiring.setDraft(points);
-      return;
-    }
-    if (wiring.getStyle() === 'ribbon') {
-      const last = draft.at(-1) ?? start.stub;
-      const cursor = cursorPoint(last);
-      if (cursor === undefined) {
-        wiring.setDraft(undefined);
-        return;
-      }
       wiring.setDraft(
-        wiring.draftRibbon(
-          start.anchor,
-          { position: cursor, normal: new Vector3(0, 1, 0), tangent: new Vector3(1, 0, 0) },
-          draft,
-          pending?.instance,
-        ),
+        wiring.draftRibbon(start.anchor, target, draft, pending?.instance, hovered?.instance),
       );
       return;
     }
-    const points = [
-      start.anchor.position.clone(),
-      start.stub.clone(),
-      ...draft.map((p) => p.clone()),
-    ];
-    points.push(...nextCorners(start.anchor, start.stub));
-    wiring.setDraft(points);
+    const last = draft.at(-1) ?? start.stub;
+    const cursor = cursorPoint(last);
+    if (cursor === undefined) {
+      wiring.setDraft(undefined);
+      return;
+    }
+    wiring.setDraft(
+      wiring.draftRibbon(
+        start.anchor,
+        { position: cursor, normal: new Vector3(0, 1, 0), tangent: new Vector3(1, 0, 0) },
+        draft,
+        pending?.instance,
+      ),
+    );
   }
 
   function commitCorner() {
     const start = draftStart();
     if (start === undefined) return;
-    if (wiring.getStyle() === 'ribbon') {
-      const last = draft.at(-1) ?? start.stub;
-      const cursor = cursorPoint(last);
-      if (cursor === undefined || cursor.distanceTo(last) < 0.5) return;
-      draft.push(cursor.clone());
-      refreshDraft();
-      invalidate();
-      return;
-    }
-    const corners = nextCorners(start.anchor, start.stub);
-    const final = corners.at(-1);
     const last = draft.at(-1) ?? start.stub;
-    if (final === undefined || final.distanceTo(last) < 0.5) return;
-    draft.push(...corners);
+    const cursor = cursorPoint(last);
+    if (cursor === undefined || cursor.distanceTo(last) < 0.5) return;
+    draft.push(cursor.clone());
     refreshDraft();
     invalidate();
   }
@@ -512,139 +515,6 @@ export function createViewport(
     draft.length = 0;
     wiring.setDraft(undefined);
     actions.wire(endpoint, waypoints);
-  }
-
-  /** Index of the polyline segment nearest to a world point. */
-  function closestSegment(corners: readonly Vector3[], point: Vector3): number | undefined {
-    let best: { readonly index: number; readonly distance: number } | undefined;
-    for (let index = 0; index < corners.length - 1; index += 1) {
-      const a = corners[index];
-      const b = corners[index + 1];
-      if (a === undefined || b === undefined) continue;
-      const projected = new Line3(a, b).closestPointToPoint(point, true, new Vector3());
-      const distance = projected.distanceToSquared(point);
-      if (best === undefined || distance < best.distance) best = { index, distance };
-    }
-    return best?.index;
-  }
-
-  function beginSegmentDrag(candidate: NonNullable<typeof segmentCandidate>) {
-    const corners = wiring.routeCorners(candidate.wireId);
-    const a = corners?.[candidate.index];
-    const b = corners?.[candidate.index + 1];
-    if (corners === undefined || a === undefined || b === undefined) return;
-    const direction = segmentAxis(a, b);
-    if (direction === undefined) return;
-    const origin = a.clone().add(b).multiplyScalar(0.5);
-    if (pointer === undefined) return;
-    const originScreen = screenPoint(origin);
-    const drag = new Vector2(pointer.x - candidate.screen.x, pointer.y - candidate.screen.y);
-    if (drag.lengthSq() < 1e-4) return;
-    drag.normalize();
-    let axis: RouteAxis | undefined;
-    let best = -1;
-    for (const option of ['x', 'y', 'z'] as const) {
-      if (option === direction) continue;
-      const step = new Vector3();
-      step[option] = 10;
-      const target = screenPoint(origin.clone().add(step));
-      const screenDirection = new Vector2(
-        target.x - originScreen.x,
-        target.y - originScreen.y,
-      ).normalize();
-      const score = Math.abs(screenDirection.dot(drag));
-      if (score > best) {
-        best = score;
-        axis = option;
-      }
-    }
-    if (axis === undefined) return;
-    const plane = new Plane().setFromNormalAndCoplanarPoint(
-      camera.getWorldDirection(new Vector3()),
-      origin,
-    );
-    const start = pointRay(pointer).intersectPlane(plane, new Vector3());
-    segmentDrag = {
-      wireId: candidate.wireId,
-      instance: candidate.instance,
-      index: candidate.index,
-      pointerId: candidate.pointerId,
-      axis,
-      plane,
-      origin,
-      anchor: start?.[axis] ?? origin[axis],
-      base: corners,
-      points: corners.map((point) => point.clone()),
-      moved: false,
-    };
-    orbit.enabled = false;
-    canvas.setPointerCapture(candidate.pointerId);
-  }
-
-  function beginArrowDrag(
-    arrow: NonNullable<ReturnType<WiringLayer['pickSegmentHandle']>>,
-    corners: readonly Vector3[],
-    instance: string,
-    pointerId: number,
-  ) {
-    const a = corners[arrow.index];
-    const b = corners[arrow.index + 1];
-    const axis = segmentAxis(new Vector3(), arrow.axis);
-    if (a === undefined || b === undefined || axis === undefined) return;
-    const origin = a.clone().add(b).multiplyScalar(0.5);
-    segmentDrag = {
-      wireId: arrow.wireId,
-      instance,
-      index: arrow.index,
-      pointerId,
-      axis,
-      plane: new Plane().setFromNormalAndCoplanarPoint(
-        camera.getWorldDirection(new Vector3()),
-        origin,
-      ),
-      origin,
-      anchor: arrow.point[axis],
-      base: corners,
-      points: corners.map((point) => point.clone()),
-      moved: false,
-    };
-    orbit.enabled = false;
-    canvas.setPointerCapture(pointerId);
-  }
-
-  function updateSegmentDrag() {
-    const drag = segmentDrag;
-    if (drag === undefined || pointer === undefined) return;
-    const world = pointRay(pointer).intersectPlane(drag.plane, new Vector3());
-    if (world === null) return;
-    const points = shiftSegment(drag.base, drag.index, drag.axis, world[drag.axis] - drag.anchor);
-    if (points === undefined) return;
-    drag.points = points;
-    drag.moved = Math.abs(world[drag.axis] - drag.anchor) > 0.05;
-    wiring.setRoutePreview(drag.wireId, points);
-    invalidate();
-  }
-
-  function finishSegmentDrag() {
-    const drag = segmentDrag;
-    segmentDrag = undefined;
-    orbit.enabled = true;
-    if (drag === undefined) return;
-    if (canvas.hasPointerCapture(drag.pointerId)) canvas.releasePointerCapture(drag.pointerId);
-    wiring.setRoutePreview(drag.wireId, undefined);
-    if (!drag.moved) return;
-    const corners: Vector3[] = [];
-    for (const point of drag.points) {
-      const last = corners.at(-1);
-      if (last === undefined || last.distanceToSquared(point) > 1e-6) corners.push(point);
-    }
-    const waypoints: Scene3DWaypointPoint[] = [];
-    for (const point of corners.slice(2, -2)) {
-      const local = wiring.toLocal(drag.instance, point);
-      if (local !== undefined) waypoints.push(local);
-    }
-    actions.setWaypoints(drag.wireId, waypoints);
-    actions.selectWire(drag.wireId);
   }
 
   function hoverContact(endpoint: Scene3DContactEndpoint | undefined, fallback?: Vector2) {
@@ -681,8 +551,6 @@ export function createViewport(
     if (mode !== 'wire') {
       pending = undefined;
       draft.length = 0;
-      segmentCandidate = undefined;
-      segmentDrag = undefined;
       wiring.setDraft(undefined);
       wiring.setPending(undefined);
     }
@@ -719,6 +587,7 @@ export function createViewport(
     invalidate();
   }
   function fit() {
+    if (followTargetId !== undefined) lastFollowPos = undefined;
     const box = displayed === undefined ? new Box3() : new Box3().setFromObject(displayed.root);
     if (box.isEmpty()) {
       orbit.target.set(0, 0, 0);
@@ -733,6 +602,24 @@ export function createViewport(
   function setView(next: Scene3DCamera) {
     view = next;
     orient(camera.position.distanceTo(orbit.target));
+  }
+  function setFollowTarget(id: string | undefined) {
+    if (followTargetId === id) return;
+    followTargetId = id;
+    lastFollowPos = undefined;
+    if (id !== undefined && displayed !== undefined) {
+      const targetPose = displayed.liveWorldPose(id);
+      if (targetPose !== undefined) {
+        _followPos.set(...targetPose.positionMm);
+        _followDelta.subVectors(camera.position, orbit.target);
+        orbit.target.copy(_followPos);
+        camera.position.copy(_followPos).add(_followDelta);
+        camera.lookAt(orbit.target);
+        camera.updateMatrixWorld();
+        lastFollowPos = _followPos.clone();
+        invalidate();
+      }
+    }
   }
 
   function resizeViewport() {
@@ -810,6 +697,33 @@ export function createViewport(
         return;
       }
     }
+    if (controlsEnabled && !runInteraction && ghost === undefined && displayed !== undefined) {
+      const point = new Vector2(event.clientX, event.clientY);
+      pointRay(point);
+      const hit = picks.intersectObject(displayed.root, true)[0];
+      const picked = hit === undefined ? undefined : displayed.pickControl(hit.object);
+      if (hit !== undefined && picked !== undefined) {
+        const anchorWorld = hit.point.clone();
+        hoveredControl = { control: picked, anchorWorld };
+        controlDrag = {
+          control: picked,
+          anchorWorld,
+          pointerId: event.pointerId,
+          screenStart: point,
+          lastScreen: point.clone(),
+          rawValue: picked.value,
+          moved: false,
+        };
+        if (picked.control.kind === 'button') {
+          picked.applyUserValue(1);
+        }
+        emitControlHover(picked, anchorWorld, picked.control.kind === 'button');
+        orbit.enabled = false;
+        canvas.setPointerCapture(event.pointerId);
+        clickStart = undefined;
+        return;
+      }
+    }
     if (tool === 'wire' && displayed !== undefined) {
       pointRay(new Vector2(event.clientX, event.clientY));
       const handle = wiring.pickHandle(picks);
@@ -819,10 +733,6 @@ export function createViewport(
           wireId: handle.wireId,
           index: handle.index,
           instance,
-          axis:
-            wiring.getStyle() === 'ribbon'
-              ? undefined
-              : wiring.waypointAxis(handle.wireId, handle.index),
           plane: new Plane().setFromNormalAndCoplanarPoint(
             camera.getWorldDirection(new Vector3()),
             handle.point,
@@ -834,36 +744,6 @@ export function createViewport(
         canvas.setPointerCapture(event.pointerId);
         clickStart = undefined;
         return;
-      }
-      if (pending === undefined && wiring.getStyle() === 'orthogonal') {
-        const arrow = wiring.pickSegmentHandle(picks);
-        const arrowInstance = arrow === undefined ? undefined : wiring.fromInstance(arrow.wireId);
-        const arrowCorners = arrow === undefined ? undefined : wiring.routeCorners(arrow.wireId);
-        if (arrow !== undefined && arrowInstance !== undefined && arrowCorners !== undefined) {
-          beginArrowDrag(arrow, arrowCorners, arrowInstance, event.pointerId);
-          return;
-        }
-        const target = wiring.pick(picks);
-        if (target?.kind === 'wire') {
-          const corners = wiring.routeCorners(target.id);
-          const index = corners === undefined ? undefined : closestSegment(corners, target.point);
-          const wireInstance = wiring.fromInstance(target.id);
-          if (
-            corners !== undefined &&
-            wireInstance !== undefined &&
-            index !== undefined &&
-            index > 0 &&
-            index < corners.length - 2
-          ) {
-            segmentCandidate = {
-              wireId: target.id,
-              instance: wireInstance,
-              index,
-              screen: new Vector2(event.clientX, event.clientY),
-              pointerId: event.pointerId,
-            };
-          }
-        }
       }
     }
     if (!dragging) clickStart = new Vector2(event.clientX, event.clientY);
@@ -890,12 +770,26 @@ export function createViewport(
       invalidate();
       return;
     }
-    if (segmentDrag !== undefined) {
-      finishSegmentDrag();
+    if (controlDrag !== undefined) {
+      const drag = controlDrag;
+      controlDrag = undefined;
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      orbit.enabled = true;
       clickStart = undefined;
+      if (drag.control.control.kind === 'button') {
+        drag.control.applyUserValue(0);
+      } else if (drag.control.control.kind === 'toggle' && !drag.moved) {
+        drag.control.applyUserValue(drag.control.value >= 0.5 ? 0 : 1);
+      } else if (drag.control.control.kind === 'knob' && !drag.moved) {
+        actions.select(drag.control.instanceId);
+      }
+      if (hoveredControl?.control === drag.control) {
+        emitControlHover(drag.control, drag.anchorWorld, false);
+      } else {
+        clearHoveredControl();
+      }
       return;
     }
-    segmentCandidate = undefined;
     if (handleDrag !== undefined) {
       const drag = handleDrag;
       handleDrag = undefined;
@@ -970,6 +864,27 @@ export function createViewport(
   }
   function pointerMove(event: PointerEvent) {
     pointer = new Vector2(event.clientX, event.clientY);
+    if (controlDrag !== undefined) {
+      if (!controlDrag.moved && pointer.distanceToSquared(controlDrag.screenStart) > 16) {
+        controlDrag.moved = true;
+      }
+      if (controlDrag.moved && controlDrag.control.control.kind === 'knob') {
+        const dx = pointer.x - controlDrag.lastScreen.x;
+        const dy = pointer.y - controlDrag.lastScreen.y;
+        const stepped = stepKnobDrag(
+          controlDrag.control.control,
+          controlDrag.rawValue,
+          dx,
+          dy,
+          event.shiftKey,
+        );
+        controlDrag.rawValue = stepped.nextRaw;
+        controlDrag.control.applyUserValue(stepped.value);
+        emitControlHover(controlDrag.control, controlDrag.anchorWorld, true);
+      }
+      controlDrag.lastScreen.copy(pointer);
+      return;
+    }
     if (wrenchDrag !== undefined) {
       if (!wrenchDrag.moved && pointer.distanceToSquared(wrenchDrag.screenStart) > 16) {
         wrenchDrag.moved = true;
@@ -980,28 +895,10 @@ export function createViewport(
       invalidate();
       return;
     }
-    if (segmentDrag !== undefined) {
-      updateSegmentDrag();
-      return;
-    }
-    if (segmentCandidate !== undefined) {
-      const dx = pointer.x - segmentCandidate.screen.x;
-      const dy = pointer.y - segmentCandidate.screen.y;
-      if (dx * dx + dy * dy <= 16) return;
-      const candidate = segmentCandidate;
-      segmentCandidate = undefined;
-      beginSegmentDrag(candidate);
-      updateSegmentDrag();
-      return;
-    }
     if (handleDrag !== undefined) {
       pointRay(pointer);
       const next = picks.ray.intersectPlane(handleDrag.plane, new Vector3());
       if (next !== null) {
-        if (handleDrag.axis !== undefined) {
-          const distance = new Vector3().subVectors(next, handleDrag.origin).dot(handleDrag.axis);
-          next.copy(handleDrag.origin).addScaledVector(handleDrag.axis, distance);
-        }
         handleDrag.point.copy(next);
         wiring.setWaypointPreview(handleDrag.wireId, handleDrag.index, next);
       }
@@ -1010,6 +907,20 @@ export function createViewport(
     if (ghost !== undefined) {
       freePlacement = event.altKey;
       invalidate();
+      return;
+    }
+    if (controlsEnabled && !runInteraction && displayed !== undefined) {
+      pointRay(pointer);
+      const hit = picks.intersectObject(displayed.root, true)[0];
+      const picked = hit === undefined ? undefined : displayed.pickControl(hit.object);
+      if (hit !== undefined && picked !== undefined) {
+        const anchorWorld = hit.point.clone();
+        hoveredControl = { control: picked, anchorWorld };
+        canvas.style.cursor = picked.control.kind === 'knob' ? 'ns-resize' : 'pointer';
+        emitControlHover(picked, anchorWorld, false);
+        return;
+      }
+      clearHoveredControl();
       return;
     }
     if (tool !== 'wire' || displayed === undefined) return;
@@ -1039,6 +950,23 @@ export function createViewport(
     invalidate();
   }
   function doubleClick(event: MouseEvent) {
+    if (controlsEnabled && !runInteraction && displayed !== undefined) {
+      pointRay(new Vector2(event.clientX, event.clientY));
+      const hit = picks.intersectObject(displayed.root, true)[0];
+      const picked = hit === undefined ? undefined : displayed.pickControl(hit.object);
+      if (
+        hit !== undefined &&
+        picked !== undefined &&
+        picked.control.kind === 'knob' &&
+        !picked.control.continuous
+      ) {
+        const anchorWorld = hit.point.clone();
+        picked.applyUserValue(picked.defaultValue);
+        hoveredControl = { control: picked, anchorWorld };
+        emitControlHover(picked, anchorWorld, false);
+        return;
+      }
+    }
     if (tool !== 'wire' || displayed === undefined || pending !== undefined) return;
     const point = new Vector2(event.clientX, event.clientY);
     pointRay(point);
@@ -1056,8 +984,33 @@ export function createViewport(
     if (local === undefined) return;
     actions.addWaypoint(target.id, local, wiring.insertionIndex(target.id, worldPoint));
   }
+  function wheelControl(event: WheelEvent) {
+    if (!controlsEnabled || runInteraction || displayed === undefined) return;
+    const active =
+      controlDrag?.control.control.kind === 'knob'
+        ? { control: controlDrag.control, anchorWorld: controlDrag.anchorWorld, active: true }
+        : event.altKey && hoveredControl?.control.control.kind === 'knob'
+          ? {
+              control: hoveredControl.control,
+              anchorWorld: hoveredControl.anchorWorld,
+              active: false,
+            }
+          : undefined;
+    if (active === undefined || active.control.control.kind !== 'knob') return;
+    if (event.deltaY === 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const dir = event.deltaY < 0 ? 1 : -1;
+    const next = stepKnobDetent(active.control.control, active.control.value, dir, event.shiftKey);
+    active.control.applyUserValue(next);
+    if (controlDrag !== undefined && controlDrag.control === active.control) {
+      controlDrag.rawValue = next;
+    }
+    emitControlHover(active.control, active.anchorWorld, active.active);
+  }
   function pointerLeave() {
     pointer = undefined;
+    if (controlDrag === undefined) clearHoveredControl();
     if (hovered !== undefined || hoveredWire !== undefined) {
       hovered = undefined;
       hoveredWire = undefined;
@@ -1070,22 +1023,22 @@ export function createViewport(
   }
   function cancelPointer() {
     clickStart = undefined;
+    if (controlDrag !== undefined) {
+      const drag = controlDrag;
+      controlDrag = undefined;
+      if (drag.control.control.kind === 'button') drag.control.applyUserValue(0);
+      orbit.enabled = true;
+      if (canvas.hasPointerCapture(drag.pointerId)) canvas.releasePointerCapture(drag.pointerId);
+      clearHoveredControl();
+      invalidate();
+      return;
+    }
     if (wrenchDrag !== undefined) {
       const drag = wrenchDrag;
       wrenchDrag = undefined;
       wrenchArrow.visible = false;
       orbit.enabled = true;
       if (canvas.hasPointerCapture(drag.pointerId)) canvas.releasePointerCapture(drag.pointerId);
-      invalidate();
-      return;
-    }
-    segmentCandidate = undefined;
-    if (segmentDrag !== undefined) {
-      const drag = segmentDrag;
-      segmentDrag = undefined;
-      orbit.enabled = true;
-      if (canvas.hasPointerCapture(drag.pointerId)) canvas.releasePointerCapture(drag.pointerId);
-      wiring.setRoutePreview(drag.wireId, undefined);
       invalidate();
       return;
     }
@@ -1106,6 +1059,7 @@ export function createViewport(
   canvas.addEventListener('pointerleave', pointerLeave);
   canvas.addEventListener('pointercancel', cancelPointer);
   canvas.addEventListener('dblclick', doubleClick);
+  canvas.addEventListener('wheel', wheelControl, { capture: true, passive: false });
   orient(180);
 
   return {
@@ -1113,6 +1067,7 @@ export function createViewport(
     setScene,
     setSelection,
     setView,
+    setFollowTarget,
     fit,
     setPlacement,
     setWiring,
@@ -1122,7 +1077,7 @@ export function createViewport(
     setDebugLayers,
     setPhysicsDebug,
     setRunInteraction,
-    setWireStyle,
+    setControlsEnabled,
     setFloorY,
     dispose() {
       cancelAnimationFrame(frame);
@@ -1133,6 +1088,7 @@ export function createViewport(
       canvas.removeEventListener('pointerleave', pointerLeave);
       canvas.removeEventListener('pointercancel', cancelPointer);
       canvas.removeEventListener('dblclick', doubleClick);
+      canvas.removeEventListener('wheel', wheelControl, { capture: true });
       handles.dispose();
       orbit.dispose();
       floor.dispose();

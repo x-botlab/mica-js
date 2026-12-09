@@ -7,6 +7,7 @@ export {
   type CompiledMjcfImu,
   type CompiledMjcfJoint,
   type CompiledMjcfModel,
+  type CompiledMjcfOpticalSurface,
 } from './mjcf.js';
 export {
   createScene3DCoSimulation,

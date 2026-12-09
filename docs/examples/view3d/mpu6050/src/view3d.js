@@ -24,7 +24,7 @@ export async function create(ctx) {
     material: { densityKgM3: 1850 },
   });
 
-  const glb = await ctx.loadGlb({ id: 'imu-mesh', src: 'assets/imu.glb', body: 'pcb' });
+  await ctx.loadGlb({ id: 'imu-mesh', src: 'assets/imu.glb', body: 'pcb' });
 
   ctx.addImu({
     id: 'imu',
@@ -58,14 +58,20 @@ export async function create(ctx) {
     });
   }
 
-  glb.setEmissive(0, 'LED_PWR');
+  const ledPwr = ctx.addLed({
+    id: 'led-pwr',
+    body: 'pcb',
+    node: 'LED_PWR',
+    color: '#22c55e',
+    radiusMm: 3.5,
+  });
 
   return {
     async initialize({ model, track }) {
       const changes = model?.events.onDidPower;
       const get = model?.methods.getState;
       if (!changes || !get) return;
-      const show = (on) => glb.setEmissive(on ? 4.0 : 0, 'LED_PWR');
+      const show = (on) => ledPwr.set(on ? 1 : 0);
       let seen = false;
       track(
         changes(({ value }) => {

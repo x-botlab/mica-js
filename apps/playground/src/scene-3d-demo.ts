@@ -439,6 +439,7 @@ try {
     registry,
     loadModule,
     templates,
+    viewBaseUrlTemplate: `${location.protocol}//\${id}.localhost${location.port ? `:${location.port}` : ''}${base}environment/`,
     contributions: {
       containers: [{ id: 'demo.library', title: '器件库', icon: 'library', order: -50 }],
       views: [

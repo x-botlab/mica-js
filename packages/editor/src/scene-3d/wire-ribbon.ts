@@ -1,7 +1,5 @@
 import { Box3, BufferAttribute, BufferGeometry, Matrix4, Sphere, Vector3 } from 'three';
 
-export type WireStyle = 'ribbon' | 'orthogonal';
-
 export interface RibbonObb {
   readonly localBox: Box3;
   readonly matrixWorld: Matrix4;

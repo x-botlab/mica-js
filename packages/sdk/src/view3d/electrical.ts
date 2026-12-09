@@ -1,7 +1,14 @@
 import type { ConnectionWire, FusedDocument, VoltageReference } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
 import { verifyReferences } from './registration.js';
-import type { View3DNodeHandle, View3DPlacement, View3DRenderScene } from './types.js';
+import type {
+  View3DControl,
+  View3DControlHandle,
+  View3DLedHandle,
+  View3DNodeHandle,
+  View3DPlacement,
+  View3DRenderScene,
+} from './types.js';
 
 export interface Scene3DContactDiagnostic {
   readonly code: 'physics/contact-unresolved';
@@ -132,7 +139,28 @@ export interface HeadlessView3DRenderScene extends View3DRenderScene {
 
 const NOOP_HANDLE: View3DNodeHandle = {
   setEmissive() {},
+  updateTexture() {},
 };
+
+export const NOOP_LED_HANDLE: View3DLedHandle = {
+  set() {},
+};
+
+const NOOP_DISPOSABLE = { dispose() {} };
+const NONE_CONTROL_EVENT: View3DControlHandle['onDidChange'] = () => NOOP_DISPOSABLE;
+
+export function createHeadlessControlHandle(control: View3DControl): View3DControlHandle {
+  let value = control.defaultValue ?? 0;
+  return {
+    get value() {
+      return value;
+    },
+    setValue(next) {
+      if (Number.isFinite(next)) value = next;
+    },
+    onDidChange: NONE_CONTROL_EVENT,
+  };
+}
 
 /**
  * Creates a headless `View3DRenderScene` that skips GPU/DOM asset parsing while recording
@@ -147,6 +175,12 @@ export function createHeadlessView3DRenderScene(): HeadlessView3DRenderScene {
     },
     loadGlb() {
       return Promise.resolve(NOOP_HANDLE);
+    },
+    addLed() {
+      return NOOP_LED_HANDLE;
+    },
+    addControl(_instanceId, control) {
+      return createHeadlessControlHandle(control);
     },
     place(placement) {
       placements.set(placement.instanceId, placement);

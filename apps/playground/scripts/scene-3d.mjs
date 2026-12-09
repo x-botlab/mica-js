@@ -1,6 +1,6 @@
 import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDevice } from '@mica-js/sdk/device-build';
 import { readDirectoryPackage } from '@mica-js/sdk/fused/node';
@@ -46,6 +46,11 @@ try {
     join(assets, 'mujoco.wasm'),
   );
   await writeFile(join(assets, 'catalog.json'), JSON.stringify(catalog));
+  await cp(
+    resolve(app, '..', '..', 'packages', 'editor', 'dist', 'view-environment'),
+    join(assets, 'environment'),
+    { recursive: true },
+  );
 } finally {
   await rm(staging, { recursive: true, force: true });
 }

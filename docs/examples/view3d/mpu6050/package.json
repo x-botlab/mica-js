@@ -9,6 +9,13 @@
   "entries": {
     "view3d": "view3d.js"
   },
+  "view": {
+    "telemetry": {
+      "title": "姿态传感器读数",
+      "entry": "views/telemetry.html",
+      "defaultLocation": "sidebar"
+    }
+  },
   "pins": {
     "VCC": {},
     "GND": {},

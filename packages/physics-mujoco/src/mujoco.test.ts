@@ -680,4 +680,210 @@ device CoSimEncoder() {
       await cosim.dispose();
     }
   });
+
+  it('samples uniform color, grayscale tracks, rotated/pitched colliders, and RGBA surfaces via sampleRay', async () => {
+    const engine = createMujocoPhysicsEngine();
+    const downQuat: QuaternionXyzw = [Math.SQRT1_2, 0, 0, Math.SQRT1_2];
+    const pitchDeg = 15;
+    const halfPitchRad = (pitchDeg * Math.PI) / 360;
+    const pitchedPoseQuat: QuaternionXyzw = [Math.sin(halfPitchRad), 0, 0, Math.cos(halfPitchRad)];
+    const yaw90Quat: QuaternionXyzw = [0, Math.SQRT1_2, 0, Math.SQRT1_2];
+
+    // Grayscale 4x2 track bitmap across 200mm x 100mm:
+    // Row 0 (v ~ 0 -> z = -25): [255, 0, 0, 255]  (white margins, black center stripe)
+    // Row 1 (v ~ 1 -> z = +25): [255, 0, 255, 255]
+    const trackBitmap = new Uint8Array([255, 0, 0, 255, 255, 0, 255, 255]);
+
+    // 2x1 RGBA bitmap: left pixel opaque green, right pixel 50% red over white fallback -> [1, 0.5, 0.5]
+    const rgbaBitmap = new Uint8Array([0, 255, 0, 255, 255, 0, 0, 128]);
+
+    const placements = new Map<string, View3DPlacement>([
+      [
+        'track',
+        makePlacement('track', {
+          pose: { positionMm: [0, 5, 0], orientation: IDENTITY_QUAT },
+          bodies: [
+            { id: 'base', kind: 'fixed', pose: IDENTITY_POSE },
+            {
+              id: 'rotatedTrack',
+              kind: 'fixed',
+              pose: { positionMm: [500, 0, 0], orientation: yaw90Quat },
+            },
+            {
+              id: 'pitchedTrack',
+              kind: 'fixed',
+              pose: { positionMm: [1000, 0, 0], orientation: pitchedPoseQuat },
+            },
+          ],
+          colliders: [
+            {
+              id: 'trackPlate',
+              body: 'base',
+              shape: { type: 'box', halfExtentsMm: [100, 5, 50] },
+              surface: { map: { width: 4, height: 2, format: 'gray', data: trackBitmap } },
+            },
+            {
+              id: 'redPlate',
+              body: 'base',
+              pose: { positionMm: [0, 0, 150], orientation: IDENTITY_QUAT },
+              shape: { type: 'box', halfExtentsMm: [40, 5, 40] },
+              surface: { color: '#ff0000' },
+            },
+            {
+              id: 'rgbaPlate',
+              body: 'base',
+              pose: { positionMm: [0, 0, -150], orientation: IDENTITY_QUAT },
+              shape: { type: 'box', halfExtentsMm: [50, 5, 50] },
+              surface: {
+                color: '#ffffff',
+                map: { width: 2, height: 1, format: 'rgba', data: rgbaBitmap },
+              },
+            },
+            {
+              id: 'rotPlate',
+              body: 'rotatedTrack',
+              shape: { type: 'box', halfExtentsMm: [100, 5, 50] },
+              surface: { map: { width: 4, height: 2, format: 'gray', data: trackBitmap } },
+            },
+            {
+              id: 'pitchPlate',
+              body: 'pitchedTrack',
+              shape: { type: 'box', halfExtentsMm: [100, 5, 50] },
+              surface: { map: { width: 4, height: 2, format: 'gray', data: trackBitmap } },
+            },
+          ],
+        }),
+      ],
+      [
+        'sensor',
+        makePlacement('sensor', {
+          pose: { positionMm: [0, 50, 0], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'head', kind: 'fixed', pose: IDENTITY_POSE }],
+          sampleRays: [
+            // Exact pixel center col=0 (u=0.125 -> x=-75), row=0 (v=0.25 -> z=-25) -> 1.0
+            {
+              id: 'white',
+              body: 'head',
+              pose: { positionMm: [-75, 0, -25], orientation: downQuat },
+              lengthMm: 100,
+            },
+            // Exact pixel center col=1 (u=0.375 -> x=-25), row=0 (v=0.25 -> z=-25) -> 0.0
+            {
+              id: 'black',
+              body: 'head',
+              pose: { positionMm: [-25, 0, -25], orientation: downQuat },
+              lengthMm: 100,
+            },
+            // Halfway between col=0 and col=1 (u=0.25 -> x=-50), row=0 -> 0.5
+            {
+              id: 'edge',
+              body: 'head',
+              pose: { positionMm: [-50, 0, -25], orientation: downQuat },
+              lengthMm: 100,
+            },
+            // Uniform red plate
+            {
+              id: 'red',
+              body: 'head',
+              pose: { positionMm: [0, 0, 150], orientation: downQuat },
+              lengthMm: 100,
+            },
+            // Untextured infinite ground
+            {
+              id: 'ground',
+              body: 'head',
+              pose: { positionMm: [-400, 0, 0], orientation: downQuat },
+              lengthMm: 100,
+            },
+            // RGBA left (u=0.25 -> x=-25, z=-150) & right (u=0.75 -> x=+25, z=-150)
+            {
+              id: 'rgbaLeft',
+              body: 'head',
+              pose: { positionMm: [-25, 0, -150], orientation: downQuat },
+              lengthMm: 100,
+            },
+            {
+              id: 'rgbaRight',
+              body: 'head',
+              pose: { positionMm: [25, 0, -150], orientation: downQuat },
+              lengthMm: 100,
+            },
+            // +90 deg Yaw around +Y sends local (-75, 0, -25) to world + ( -25, 0, +75 )
+            // and local (-25, 0, -25) to world + ( -25, 0, +25 ) around rotatedTrack at [500, 5, 0].
+            {
+              id: 'rotWhite',
+              body: 'head',
+              pose: { positionMm: [500 - 25, 0, 75], orientation: downQuat },
+              lengthMm: 100,
+            },
+            {
+              id: 'rotBlack',
+              body: 'head',
+              pose: { positionMm: [500 - 25, 0, 25], orientation: downQuat },
+              lengthMm: 100,
+            },
+            // Pitched 15 deg ramp at [1000, 5, 0]: top face (y_local=+5) at (u=0.625 -> x=+25, v=0.75 -> z=+25)
+            // After +15deg around X: z_world = y_local*sin(15) + z_local*cos(15)
+            {
+              id: 'pitchRow1White',
+              body: 'head',
+              pose: {
+                positionMm: [
+                  1000 + 25,
+                  0,
+                  5 * Math.sin((pitchDeg * Math.PI) / 180) +
+                    25 * Math.cos((pitchDeg * Math.PI) / 180),
+                ],
+                orientation: downQuat,
+              },
+              lengthMm: 100,
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const world = await engine.compile(makeCompiledScene({ placements }));
+    try {
+      const white = world.readSampleRay('sensor', 'white');
+      expect(white.hit).toBe(true);
+      expect(white.reflectance).toBeCloseTo(1, 5);
+      expect(white.color).toEqual([1, 1, 1]);
+
+      const black = world.readSampleRay('sensor', 'black');
+      expect(black.hit).toBe(true);
+      expect(black.reflectance).toBeCloseTo(0, 5);
+      expect(black.color).toEqual([0, 0, 0]);
+
+      const edge = world.readSampleRay('sensor', 'edge');
+      expect(edge.hit).toBe(true);
+      expect(edge.reflectance).toBeCloseTo(0.5, 3);
+
+      const red = world.readSampleRay('sensor', 'red');
+      expect(red.hit).toBe(true);
+      expect(red.color).toEqual([1, 0, 0]);
+      expect(red.reflectance).toBeCloseTo(0.2126, 4);
+
+      const ground = world.readSampleRay('sensor', 'ground');
+      expect(ground.hit).toBe(true);
+      expect(ground.reflectance).toBeUndefined();
+      expect(ground.color).toBeUndefined();
+
+      const rgbaLeft = world.readSampleRay('sensor', 'rgbaLeft');
+      expect(rgbaLeft.color?.[0]).toBeCloseTo(0, 4);
+      expect(rgbaLeft.color?.[1]).toBeCloseTo(1, 4);
+      expect(rgbaLeft.color?.[2]).toBeCloseTo(0, 4);
+
+      const rgbaRight = world.readSampleRay('sensor', 'rgbaRight');
+      expect(rgbaRight.color?.[0]).toBeCloseTo(1, 4);
+      expect(rgbaRight.color?.[1]).toBeCloseTo(1 - 128 / 255, 3);
+      expect(rgbaRight.color?.[2]).toBeCloseTo(1 - 128 / 255, 3);
+
+      expect(world.readSampleRay('sensor', 'rotWhite').reflectance).toBeCloseTo(1, 5);
+      expect(world.readSampleRay('sensor', 'rotBlack').reflectance).toBeCloseTo(0, 5);
+      expect(world.readSampleRay('sensor', 'pitchRow1White').reflectance).toBeCloseTo(1, 5);
+    } finally {
+      world.dispose();
+    }
+  });
 });

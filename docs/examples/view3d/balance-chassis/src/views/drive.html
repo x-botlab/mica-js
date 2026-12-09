@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>底盘驱动遥测</title>
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <main class="panel">
+      <div class="row">
+        <strong>双轮电机驱动</strong>
+        <span id="power-pill" class="pill">未供电</span>
+      </div>
+      <div class="metric">
+        <div class="metric-head">
+          <span>左轮</span>
+          <strong id="left-val">0.0 rad/s · 0.00 N·m</strong>
+        </div>
+        <div class="track">
+          <div id="left-bar" class="bar" style="left: 50%; width: 0%"></div>
+        </div>
+      </div>
+      <div class="metric">
+        <div class="metric-head">
+          <span>右轮</span>
+          <strong id="right-val">0.0 rad/s · 0.00 N·m</strong>
+        </div>
+        <div class="track">
+          <div id="right-bar" class="bar" style="left: 50%; width: 0%"></div>
+        </div>
+      </div>
+    </main>
+    <script type="module" src="./drive.js"></script>
+  </body>
+</html>

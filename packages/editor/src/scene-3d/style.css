@@ -8,15 +8,23 @@
   height: 100%;
   min-height: 280px;
   overflow: hidden;
-  --mica-sidebar-width: 250px;
+  --mica-sidebar-width: 280px;
   color: var(--mica-text);
   background: var(--mica-bg);
   font:
     13px/1.45 system-ui,
     sans-serif;
 }
+.mica-scene3d-mount {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
 
-.mica-scene3d button {
+:where(.mica-scene3d button) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -25,7 +33,7 @@
   min-height: 28px;
   white-space: nowrap;
 }
-.mica-scene3d button[aria-pressed='true'] {
+:where(.mica-scene3d button[aria-pressed='true']) {
   background: var(--mica-active);
 }
 
@@ -39,6 +47,8 @@
   border: 1px solid var(--mica-border);
 }
 .mica-scene3d-main {
+  position: relative;
+  isolation: isolate;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -58,11 +68,9 @@
   width: 100%;
   height: 100%;
 }
-.mica-scene3d-tools,
 .mica-scene3d-camera,
 .mica-scene3d-stats,
 .mica-scene3d-placement,
-.mica-scene3d-wiring,
 .mica-scene3d-error {
   position: absolute;
   display: flex;
@@ -74,10 +82,9 @@
   box-shadow: 0 2px 10px var(--mica-shadow);
 }
 .mica-scene3d-tools {
-  top: 10px;
-  left: 10px;
-  right: auto;
-  max-width: calc(100% - 20px);
+  flex-wrap: wrap;
+}
+.mica-scene3d-tools .mica-wb-tools-inline {
   flex-wrap: wrap;
 }
 .mica-scene3d-camera {
@@ -123,25 +130,40 @@
   flex-basis: 100%;
   color: var(--mica-muted);
 }
-.mica-scene3d-wiring {
-  left: 10px;
-  bottom: 52px;
+.mica-scene3d-wire-info {
+  display: grid;
+  gap: 6px;
+}
+.mica-scene3d-wire-row {
+  display: grid;
+  grid-template-columns: 36px 1fr;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+.mica-scene3d-wire-row > span:first-child {
+  color: var(--mica-muted);
+}
+.mica-scene3d-wire-row > span:last-child {
+  color: var(--mica-text);
+  overflow-wrap: anywhere;
+}
+.mica-scene3d-wire-color-row {
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  padding: 6px 8px;
 }
-.mica-scene3d-wiring + .mica-scene3d-error {
-  bottom: 96px;
-}
-.mica-scene3d-wiring .mica-scene3d-hint {
-  color: var(--mica-muted-text, var(--mica-text));
-  opacity: 0.7;
-  font-size: 11px;
+.mica-scene3d-inspector-hint {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--mica-muted);
 }
 .mica-scene3d-wire-color {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
 }
 .mica-scene3d-wire-color input[type='color'] {
   width: 24px;
@@ -192,9 +214,6 @@
 }
 .mica-scene3d-callout span {
   color: var(--mica-muted);
-}
-.mica-scene3d .mica-scene3d-run {
-  border-radius: 5px;
 }
 .mica-scene3d-error {
   left: 10px;
@@ -397,9 +416,13 @@
   font-size: 12px;
   margin: 8px 0 0;
 }
-.mica-scene3d-joint {
-  display: grid;
-  gap: 4px;
+.mica-scene3d-pose-value {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 6px;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  color: var(--mica-text);
 }
 .mica-scene3d .mica-wb-activity-bar > button {
   padding: 0;

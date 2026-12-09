@@ -588,4 +588,223 @@ device AngleSensor() {
     }
     expect(disposed).toBe(true);
   });
+
+  it('validates collider.surface and mesh raster texture registrations', async () => {
+    const devId = 'test:optical-surface';
+    const { registry, dependencies } = buildRegistry({
+      [devId]: {
+        manifest: {
+          publisher: 'test',
+          name: 'optical-surface',
+          version: '1.0.0',
+          engines: { mica: '^1.0.0' },
+          displayName: 'Optical Probe',
+          pins: {},
+          entries: { view3d: 'view3d.js' },
+          properties: {
+            mode: { type: 'string', default: 'valid' },
+          },
+        },
+        files: {
+          'view3d.js': `export function create(ctx) {
+            const mode = ctx.props.mode;
+            ctx.addBody({ id: 'base', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] } });
+            if (mode === 'valid') {
+              ctx.addCollider({
+                id: 'uniform',
+                body: 'base',
+                shape: { type: 'box', halfExtentsMm: [20, 5, 20] },
+                surface: { color: '#ff8040' },
+              });
+              ctx.addCollider({
+                id: 'track',
+                body: 'base',
+                shape: { type: 'box', halfExtentsMm: [100, 2, 50] },
+                surface: { map: { width: 2, height: 2, format: 'gray', data: new Uint8Array([255, 0, 0, 255]) } },
+              });
+              ctx.addMesh({
+                id: 'quad',
+                body: 'base',
+                verticesMm: [[-10, 0, -10], [10, 0, -10], [10, 0, 10]],
+                triangles: [0, 1, 2],
+                color: '#ffffff',
+                uvs: [[0, 0], [1, 0], [1, 1]],
+                texture: { width: 1, height: 1, format: 'rgba', data: new Uint8Array([255, 0, 0, 255]) },
+              });
+            } else if (mode === 'empty-surface') {
+              ctx.addCollider({
+                id: 'bad',
+                body: 'base',
+                shape: { type: 'box', halfExtentsMm: [10, 10, 10] },
+                surface: {},
+              });
+            } else if (mode === 'bad-reflectance') {
+              ctx.addCollider({
+                id: 'bad',
+                body: 'base',
+                shape: { type: 'box', halfExtentsMm: [10, 10, 10] },
+                surface: { reflectance: 1.5 },
+              });
+            } else if (mode === 'bad-map-length') {
+              ctx.addCollider({
+                id: 'bad',
+                body: 'base',
+                shape: { type: 'box', halfExtentsMm: [10, 10, 10] },
+                surface: { map: { width: 2, height: 2, format: 'rgba', data: new Uint8Array(4) } },
+              });
+            } else if (mode === 'nonbox-no-size') {
+              ctx.addCollider({
+                id: 'bad',
+                body: 'base',
+                shape: { type: 'cylinder', radiusMm: 10, halfLengthMm: 2 },
+                surface: { map: { width: 1, height: 1, format: 'gray', data: new Uint8Array([128]) } },
+              });
+            } else if (mode === 'mesh-no-uvs') {
+              ctx.addMesh({
+                id: 'badMesh',
+                body: 'base',
+                verticesMm: [[0, 0, 0], [1, 0, 0], [0, 0, 1]],
+                triangles: [0, 1, 2],
+                color: '#ffffff',
+                texture: { width: 1, height: 1, format: 'gray', data: new Uint8Array([200]) },
+              });
+            }
+            return {};
+          }`,
+        },
+      },
+    });
+
+    const runMode = async (mode: string) => {
+      const session = await createView3DSession({
+        document: {
+          version: 2,
+          dependencies,
+          instances: [
+            {
+              id: MOTOR_ID,
+              device: devId,
+              pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+              properties: { mode },
+            },
+          ],
+          mounts: [],
+          connections: [],
+        },
+        registry,
+        loadModule: loadJs,
+        createRenderScene: createHeadlessView3DRenderScene,
+      });
+      const placement = session.placements.get(MOTOR_ID);
+      session.dispose();
+      return placement;
+    };
+
+    const valid = await runMode('valid');
+    expect(valid?.colliders[0]?.surface?.color).toBe('#ff8040');
+    expect(valid?.colliders[1]?.surface?.map?.data).toEqual(new Uint8Array([255, 0, 0, 255]));
+
+    await expect(runMode('empty-surface')).rejects.toThrow('physics/invalid-collider');
+    await expect(runMode('bad-reflectance')).rejects.toThrow('physics/invalid-collider');
+    await expect(runMode('bad-map-length')).rejects.toThrow('physics/invalid-collider');
+    await expect(runMode('nonbox-no-size')).rejects.toThrow('physics/invalid-collider');
+    await expect(runMode('mesh-no-uvs')).rejects.toThrow('requires uvs');
+  });
+
+  it('validates addControl and addLed registrations and keeps View3DPlacement structured-cloneable', async () => {
+    const devId = 'test:controls-and-leds';
+    const { registry, dependencies } = buildRegistry({
+      [devId]: {
+        manifest: {
+          publisher: 'test',
+          name: 'controls-and-leds',
+          version: '1.0.0',
+          engines: { mica: '^1.0.0' },
+          displayName: 'Controls & LEDs',
+          pins: {},
+          entries: { view3d: 'view3d.js' },
+          properties: { mode: { type: 'string', default: 'valid' } },
+        },
+        files: {
+          'view3d.js': `export function create(ctx) {
+            const mode = ctx.props.mode;
+            const id = { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] };
+            ctx.addBody({ id: 'base', kind: 'fixed', pose: id });
+            if (mode === 'valid') {
+              const knob = ctx.addControl({
+                id: 'rv1',
+                kind: 'knob',
+                label: '增益',
+                body: 'base',
+                pose: id,
+                radiusMm: 6,
+                steps: 5,
+                defaultValue: 0.5,
+                formatValue: (v) => String(v),
+              });
+              knob.setValue(0.75);
+              ctx.addControl({ id: 'btn', kind: 'button', body: 'base', node: 'BTN', travelMm: [0, -1, 0] });
+              ctx.addControl({ id: 'sw', kind: 'toggle', body: 'base', node: 'SW', defaultValue: 1 });
+              ctx.addControl({ id: 'enc', kind: 'knob', body: 'base', node: 'ENC', continuous: true, steps: 20 });
+              const led = ctx.addLed({ id: 'pwr', body: 'base', pose: id, color: '#22c55e', radiusMm: 4, initialIntensity: 0.5 });
+              led.set(1, '#38bdf8');
+            } else if (mode === 'dup-control') {
+              ctx.addControl({ id: 'k', kind: 'knob', node: 'N' });
+              ctx.addControl({ id: 'k', kind: 'knob', node: 'N2' });
+            } else if (mode === 'unpickable-control') {
+              ctx.addControl({ id: 'k', kind: 'knob' });
+            } else if (mode === 'bad-axis') {
+              ctx.addControl({ id: 'k', kind: 'knob', node: 'N', axis: [0, 0, 0] });
+            } else if (mode === 'bad-steps') {
+              ctx.addControl({ id: 'k', kind: 'knob', node: 'N', steps: 1 });
+            } else if (mode === 'bad-default') {
+              ctx.addControl({ id: 'k', kind: 'knob', node: 'N', defaultValue: 1.5 });
+            } else if (mode === 'bad-led-color') {
+              ctx.addLed({ id: 'l', node: 'L', color: 'red' });
+            } else if (mode === 'bad-led-missing-target') {
+              ctx.addLed({ id: 'l', color: '#ff0000' });
+            }
+            return {};
+          }`,
+        },
+      },
+    });
+
+    const run = async (mode: string) => {
+      const session = await createView3DSession({
+        document: {
+          version: 2,
+          dependencies,
+          instances: [
+            {
+              id: MOTOR_ID,
+              device: devId,
+              pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+              properties: { mode },
+            },
+          ],
+          mounts: [],
+          connections: [],
+        },
+        registry,
+        loadModule: loadJs,
+        createRenderScene: createHeadlessView3DRenderScene,
+      });
+      const placement = session.placements.get(MOTOR_ID);
+      session.dispose();
+      return placement;
+    };
+
+    const valid = await run('valid');
+    expect(valid).toBeDefined();
+    expect(() => structuredClone(valid)).not.toThrow();
+
+    await expect(run('dup-control')).rejects.toThrow('duplicate');
+    await expect(run('unpickable-control')).rejects.toThrow('requires node');
+    await expect(run('bad-axis')).rejects.toThrow('axis');
+    await expect(run('bad-steps')).rejects.toThrow('steps');
+    await expect(run('bad-default')).rejects.toThrow('defaultValue');
+    await expect(run('bad-led-color')).rejects.toThrow('color');
+    await expect(run('bad-led-missing-target')).rejects.toThrow('requires node or pose');
+  });
 });
