@@ -1,0 +1,18 @@
+{
+  "publisher": "demo",
+  "name": "robotics-arena",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "综合测试场",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {
+    "GND": {}
+  },
+  "model": {
+    "entry": "model.js"
+  }
+}

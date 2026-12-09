@@ -24,6 +24,9 @@ try {
     ['arm', '机械臂'],
     ['range-probe', '测距探头'],
     ['servo', '舵机'],
+    ['control-console', '交互控制面板'],
+    ['robotics-arena', '综合测试场'],
+    ['sensor-rover', '多传感器巡检车'],
   ]) {
     const root = join(staging, directory);
     await cp(join(examples, directory), root, { recursive: true });

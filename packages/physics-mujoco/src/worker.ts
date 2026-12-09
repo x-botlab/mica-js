@@ -21,6 +21,7 @@ import {
   createScene3DCoSimulation,
   type Scene3DBodyRef,
   type Scene3DCoSimulation,
+  type Scene3DElectricalSnapshot,
 } from './cosim.js';
 import { createMujocoPhysicsEngine } from './engine.js';
 import {
@@ -58,10 +59,12 @@ export interface Scene3DCosimWorkerClient {
   readonly bodyOrder: readonly Scene3DBodyRef[];
   readonly initialFrame: PhysicsWorldPoseFrame;
   readonly onDidPoseFrame: Event<PhysicsWorldPoseFrame>;
+  readonly onDidElectricalSnapshot: Event<Scene3DElectricalSnapshot>;
   readonly onDidFault: Event<Scene3DCosimWorkerFault>;
   getModel(instanceId: string): RuntimeModelClient | undefined;
   applyExternalWrench(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry(enabled: boolean): void;
+  setElectricalProbe(enabled: boolean): void;
   step(steps?: number): Promise<void>;
   resume(): Promise<void>;
   pause(): Promise<void>;
@@ -183,11 +186,13 @@ export function attachScene3DCosimWorker(
   });
   const loadModule = options.loadModule ?? defaultLoadModule;
   const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
+  const electricalEmitter = new Emitter<Scene3DElectricalSnapshot>();
   const modelEventEmitter = new Emitter<RuntimeModelEvent>();
   const faultEmitter = new Emitter<Scene3DCosimWorkerFault>();
 
   let cosim: Scene3DCoSimulation | undefined;
   let poseSub: { dispose(): void } | undefined;
+  let electricalSub: { dispose(): void } | undefined;
   let stepMs = 1;
   let timeScale = 1;
   let running = false;
@@ -249,6 +254,8 @@ export function attachScene3DCosimWorker(
     await stopLoop();
     poseSub?.dispose();
     poseSub = undefined;
+    electricalSub?.dispose();
+    electricalSub = undefined;
     const current = cosim;
     cosim = undefined;
     await current?.dispose();
@@ -307,6 +314,7 @@ export function attachScene3DCosimWorker(
       stepMs = request.document.physics?.stepMs ?? 1;
       timeScale = clampTimeScale(request.timeScale ?? 1);
       poseSub = next.onDidPoseFrame((frame) => poseEmitter.fire(frame));
+      electricalSub = next.onDidElectricalSnapshot((snap) => electricalEmitter.fire(snap));
 
       const models = request.document.instances.map(({ id }) => {
         const client = next.getModel(id);
@@ -343,6 +351,9 @@ export function attachScene3DCosimWorker(
     setDebugTelemetry(enabled) {
       cosim?.setDebugTelemetry(enabled);
     },
+    setElectricalProbe(enabled) {
+      cosim?.setElectricalProbe(enabled);
+    },
     async step(steps = 1) {
       if (cosim === undefined) throw new Error('Co-simulation has not started.');
       await stopLoop();
@@ -376,11 +387,16 @@ export function attachScene3DCosimWorker(
       disposed = true;
       await teardownCosim();
       poseEmitter.dispose();
+      electricalEmitter.dispose();
       modelEventEmitter.dispose();
       faultEmitter.dispose();
     },
     onDidPoseFrame: (listener) => {
       const sub = poseEmitter.event(listener);
+      return () => sub.dispose();
+    },
+    onDidElectricalSnapshot: (listener) => {
+      const sub = electricalEmitter.event(listener);
       return () => sub.dispose();
     },
     onDidModelEvent: (listener) => {
@@ -412,6 +428,7 @@ export function attachScene3DCosimWorker(
     void teardownCosim();
     reg.dispose();
     poseEmitter.dispose();
+    electricalEmitter.dispose();
     modelEventEmitter.dispose();
     faultEmitter.dispose();
     rpc.dispose();
@@ -515,10 +532,12 @@ export async function createScene3DCosimWorkerClient(
     },
   });
   const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
+  const electricalEmitter = new Emitter<Scene3DElectricalSnapshot>();
   const faultEmitter = new Emitter<Scene3DCosimWorkerFault>();
   const eventEmitters = new Map<string, Map<string, Emitter<ModelEvent<Value>>>>();
 
   const poseUnsub = proxy.onDidPoseFrame((frame) => poseEmitter.fire(frame));
+  const electricalUnsub = proxy.onDidElectricalSnapshot((snap) => electricalEmitter.fire(snap));
   const faultUnsub = proxy.onDidFault((fault) => faultEmitter.fire(fault));
   const modelUnsub = proxy.onDidModelEvent((entry) => {
     eventEmitters.get(entry.instanceId)?.get(entry.event)?.fire(entry.payload);
@@ -574,6 +593,7 @@ export async function createScene3DCosimWorkerClient(
       bodyOrder: started.bodyOrder,
       initialFrame: started.initialFrame,
       onDidPoseFrame: poseEmitter.event,
+      onDidElectricalSnapshot: electricalEmitter.event,
       onDidFault: faultEmitter.event,
       getModel: (instanceId) => models.get(instanceId),
       applyExternalWrench(wrench) {
@@ -583,6 +603,10 @@ export async function createScene3DCosimWorkerClient(
       setDebugTelemetry(enabled) {
         if (disposed) return;
         void proxy.setDebugTelemetry(enabled).catch((cause) => faultEmitter.fire(asFault(cause)));
+      },
+      setElectricalProbe(enabled) {
+        if (disposed) return;
+        void proxy.setElectricalProbe(enabled).catch((cause) => faultEmitter.fire(asFault(cause)));
       },
       step: (steps?: number) => proxy.step(steps),
       resume: () => proxy.resume(),
@@ -601,6 +625,7 @@ export async function createScene3DCosimWorkerClient(
           /* Best-effort remote teardown before closing MessagePort. */
         } finally {
           poseUnsub();
+          electricalUnsub();
           faultUnsub();
           modelUnsub();
           hostReg.dispose();
@@ -609,6 +634,7 @@ export async function createScene3DCosimWorkerClient(
           }
           eventEmitters.clear();
           poseEmitter.dispose();
+          electricalEmitter.dispose();
           faultEmitter.dispose();
           rpc.dispose();
         }
@@ -616,10 +642,12 @@ export async function createScene3DCosimWorkerClient(
     };
   } catch (cause) {
     poseUnsub();
+    electricalUnsub();
     faultUnsub();
     modelUnsub();
     hostReg.dispose();
     poseEmitter.dispose();
+    electricalEmitter.dispose();
     faultEmitter.dispose();
     rpc.dispose();
     throw cause;

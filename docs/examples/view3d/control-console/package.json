@@ -1,0 +1,89 @@
+{
+  "publisher": "demo",
+  "name": "control-console",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "交互控制面板",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {
+    "GRIP_CTRL": {},
+    "GAIN_OUT": {},
+    "GND": {},
+    "REF_3V3": {},
+    "REF_0V": {}
+  },
+  "model": {
+    "entry": "model.js",
+    "methods": {
+      "setKnob": {
+        "params": {
+          "type": "number"
+        },
+        "returns": {
+          "type": "null"
+        }
+      },
+      "setGrip": {
+        "params": {
+          "type": "boolean"
+        },
+        "returns": {
+          "type": "null"
+        }
+      },
+      "triggerPulse": {
+        "params": {
+          "type": "boolean"
+        },
+        "returns": {
+          "type": "null"
+        }
+      },
+      "getState": {
+        "params": {
+          "type": "null"
+        },
+        "returns": {
+          "type": "object",
+          "properties": {
+            "grip": {
+              "type": "boolean"
+            },
+            "gain": {
+              "type": "number"
+            },
+            "pulse": {
+              "type": "boolean"
+            },
+            "gainVoltage": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "events": {
+      "onDidState": {
+        "type": "object",
+        "properties": {
+          "grip": {
+            "type": "boolean"
+          },
+          "gain": {
+            "type": "number"
+          },
+          "pulse": {
+            "type": "boolean"
+          },
+          "gainVoltage": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  }
+}

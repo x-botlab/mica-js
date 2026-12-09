@@ -36,6 +36,7 @@ const debugDemo = demoParam === 'wrist';
 const stm32F103Demo = demoParam === 'stm32f103';
 const balanceChassisDemo = demoParam === 'balance-chassis';
 const balanceRobotDemo = demoParam === 'balance-robot';
+const roboticsArenaDemo = demoParam === 'robotics-arena';
 const identity = [0, 0, 0, 1] as const;
 const ramp = '11111111-1111-4111-8111-111111111111';
 const board = '22222222-2222-4222-8222-222222222222';
@@ -46,6 +47,10 @@ const f103 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const balanceChassis = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const lipo3s = 'c1111111-1111-4111-8111-111111111111';
 const mpu6050 = 'c2222222-2222-4222-8222-222222222222';
+const roboticsArena = 'e1111111-1111-4111-8111-111111111111';
+const controlConsole = 'e2222222-2222-4222-8222-222222222222';
+const sensorRover = 'e3333333-3333-4333-8333-333333333333';
+const arenaUuid = (n: number) => `e0000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`;
 const robotUuid = (n: number) => `f0000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`;
 
 async function checkedFetch(url: string) {
@@ -117,7 +122,7 @@ try {
     ],
     connections: [],
   };
-  const fixture: Scene3DDocument = balanceRobotDemo
+  const fixture: Scene3DDocument = roboticsArenaDemo
     ? {
         version: 2,
         physics: {
@@ -125,139 +130,72 @@ try {
           stepMs: 1,
           substeps: 2,
           ground: { enabled: true, yMm: 0, friction: [0.9, 0.005, 0.0002], restitution: 0 },
+          geoOrigin: { latDeg: 31.2304, lonDeg: 121.4737, altM: 12, headingDeg: 0 },
+          earthMagneticFieldUt: [0, 42, 24],
         },
         dependencies: Object.fromEntries(
-          ['demo:balance-chassis', 'demo:lipo-3s', 'demo:stm32f103', 'demo:mpu6050'].map(
-            (device) => {
-              const item = assets.find(({ lock }) => lock.id === device);
-              if (item === undefined) throw new Error(`器件库缺少 ${device}`);
-              return [device, { version: item.lock.version, integrity: item.lock.integrity }];
-            },
-          ),
+          ['demo:robotics-arena', 'demo:control-console', 'demo:sensor-rover'].map((device) => {
+            const item = assets.find(({ lock }) => lock.id === device);
+            if (item === undefined) throw new Error(`器件库缺少 ${device}`);
+            return [device, { version: item.lock.version, integrity: item.lock.integrity }];
+          }),
         ),
         instances: [
           {
-            id: balanceChassis,
-            device: 'demo:balance-chassis',
-            pose: { positionMm: [0, 34, 0], orientation: identity },
-          },
-          { id: lipo3s, device: 'demo:lipo-3s' },
-          { id: f103, device: 'demo:stm32f103' },
-          { id: mpu6050, device: 'demo:mpu6050' },
-        ],
-        mounts: [
-          {
-            child: lipo3s,
-            parent: { instance: balanceChassis, body: 'frame' },
-            localPose: { positionMm: [0, 16.5, -4], orientation: identity },
+            id: roboticsArena,
+            device: 'demo:robotics-arena',
+            pose: { positionMm: [0, 0, 0], orientation: identity },
           },
           {
-            child: f103,
-            parent: { instance: balanceChassis, body: 'frame' },
-            localPose: { positionMm: [-16, 65.5, 0], orientation: identity },
+            id: controlConsole,
+            device: 'demo:control-console',
+            pose: { positionMm: [-260, 8, -160], orientation: identity },
           },
           {
-            child: mpu6050,
-            parent: { instance: balanceChassis, body: 'frame' },
-            localPose: { positionMm: [28, 65.5, 0], orientation: identity },
+            id: sensorRover,
+            device: 'demo:sensor-rover',
+            pose: { positionMm: [0, 34, 20], orientation: identity },
           },
         ],
+        mounts: [],
         connections: [
           {
-            id: robotUuid(1),
-            from: { instance: lipo3s, connector: 'power-header', contact: 'VBAT' },
-            to: { instance: balanceChassis, connector: 'driver-header', contact: 'VBAT' },
-            color: '#e63946',
-          },
-          {
-            id: robotUuid(2),
-            from: { instance: lipo3s, connector: 'power-header', contact: 'GND' },
-            to: { instance: balanceChassis, connector: 'driver-header', contact: 'GND-BAT' },
-            color: '#2b303a',
-          },
-          {
-            id: robotUuid(3),
-            from: { instance: balanceChassis, connector: 'driver-header', contact: 'V5V' },
-            to: { instance: f103, connector: 'H3', contact: '5V' },
-            color: '#f97316',
-          },
-          {
-            id: robotUuid(4),
-            from: { instance: balanceChassis, connector: 'driver-header', contact: 'GND-5V' },
-            to: { instance: f103, connector: 'H3', contact: 'H3-GND' },
-            color: '#2b303a',
-          },
-          {
-            id: robotUuid(5),
-            from: { instance: f103, connector: 'H3', contact: 'H3-3V3' },
-            to: { instance: mpu6050, connector: 'header', contact: 'VCC' },
+            id: arenaUuid(1),
+            from: { instance: controlConsole, connector: 'io', contact: 'GRIP_CTRL' },
+            to: { instance: sensorRover, connector: 'io', contact: 'GRIP_CMD' },
             color: '#f59e0b',
           },
           {
-            id: robotUuid(6),
-            from: { instance: f103, connector: 'H1', contact: 'SWD-GND' },
-            to: { instance: mpu6050, connector: 'header', contact: 'GND' },
+            id: arenaUuid(2),
+            from: { instance: controlConsole, connector: 'io', contact: 'GAIN_OUT' },
+            to: { instance: sensorRover, connector: 'io', contact: 'GAIN_IN' },
+            color: '#38bdf8',
+          },
+          {
+            id: arenaUuid(3),
+            from: { instance: controlConsole, connector: 'io', contact: 'GND' },
+            to: { instance: sensorRover, connector: 'io', contact: 'GND' },
             color: '#2b303a',
-          },
-          {
-            id: robotUuid(7),
-            from: { instance: mpu6050, connector: 'header', contact: 'SCL' },
-            to: { instance: f103, connector: 'H3', contact: 'PB6' },
-            color: '#06b6d4',
-          },
-          {
-            id: robotUuid(8),
-            from: { instance: mpu6050, connector: 'header', contact: 'SDA' },
-            to: { instance: f103, connector: 'H3', contact: 'PB7' },
-            color: '#3b82f6',
-          },
-          {
-            id: robotUuid(9),
-            from: { instance: balanceChassis, connector: 'driver-header', contact: 'ENC_L_A' },
-            to: { instance: f103, connector: 'H2', contact: 'PA0' },
-            color: '#10b981',
-          },
-          {
-            id: robotUuid(10),
-            from: { instance: balanceChassis, connector: 'driver-header', contact: 'ENC_L_B' },
-            to: { instance: f103, connector: 'H2', contact: 'PA1' },
-            color: '#14b8a6',
-          },
-          {
-            id: robotUuid(11),
-            from: { instance: balanceChassis, connector: 'driver-header', contact: 'ENC_R_A' },
-            to: { instance: f103, connector: 'H2', contact: 'PA2' },
-            color: '#84cc16',
-          },
-          {
-            id: robotUuid(12),
-            from: { instance: balanceChassis, connector: 'driver-header', contact: 'ENC_R_B' },
-            to: { instance: f103, connector: 'H2', contact: 'PA3' },
-            color: '#22c55e',
-          },
-          {
-            id: robotUuid(13),
-            from: { instance: f103, connector: 'H2', contact: 'PA6' },
-            to: { instance: balanceChassis, connector: 'driver-header', contact: 'M_L' },
-            color: '#a855f7',
-          },
-          {
-            id: robotUuid(14),
-            from: { instance: f103, connector: 'H2', contact: 'PA7' },
-            to: { instance: balanceChassis, connector: 'driver-header', contact: 'M_R' },
-            color: '#ec4899',
           },
         ],
       }
-    : balanceChassisDemo
+    : balanceRobotDemo
       ? {
           version: 2,
+          physics: {
+            gravityMmS2: [0, -9806.65, 0],
+            stepMs: 1,
+            substeps: 2,
+            ground: { enabled: true, yMm: 0, friction: [0.9, 0.005, 0.0002], restitution: 0 },
+          },
           dependencies: Object.fromEntries(
-            ['demo:balance-chassis', 'demo:stm32f103'].map((device) => {
-              const item = assets.find(({ lock }) => lock.id === device);
-              if (item === undefined) throw new Error(`器件库缺少 ${device}`);
-              return [device, { version: item.lock.version, integrity: item.lock.integrity }];
-            }),
+            ['demo:balance-chassis', 'demo:lipo-3s', 'demo:stm32f103', 'demo:mpu6050'].map(
+              (device) => {
+                const item = assets.find(({ lock }) => lock.id === device);
+                if (item === undefined) throw new Error(`器件库缺少 ${device}`);
+                return [device, { version: item.lock.version, integrity: item.lock.integrity }];
+              },
+            ),
           ),
           instances: [
             {
@@ -265,38 +203,119 @@ try {
               device: 'demo:balance-chassis',
               pose: { positionMm: [0, 34, 0], orientation: identity },
             },
-            {
-              id: f103,
-              device: 'demo:stm32f103',
-            },
+            { id: lipo3s, device: 'demo:lipo-3s' },
+            { id: f103, device: 'demo:stm32f103' },
+            { id: mpu6050, device: 'demo:mpu6050' },
           ],
           mounts: [
+            {
+              child: lipo3s,
+              parent: { instance: balanceChassis, body: 'frame' },
+              localPose: { positionMm: [0, 16.5, -4], orientation: identity },
+            },
             {
               child: f103,
               parent: { instance: balanceChassis, body: 'frame' },
               localPose: { positionMm: [-16, 65.5, 0], orientation: identity },
             },
+            {
+              child: mpu6050,
+              parent: { instance: balanceChassis, body: 'frame' },
+              localPose: { positionMm: [28, 65.5, 0], orientation: identity },
+            },
           ],
           connections: [
             {
-              id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
-              from: { instance: balanceChassis, connector: 'driver-header', contact: 'V5V' },
-              to: { instance: f103, connector: 'H3', contact: '5V' },
+              id: robotUuid(1),
+              from: { instance: lipo3s, connector: 'power-header', contact: 'VBAT' },
+              to: { instance: balanceChassis, connector: 'driver-header', contact: 'VBAT' },
               color: '#e63946',
             },
             {
-              id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+              id: robotUuid(2),
+              from: { instance: lipo3s, connector: 'power-header', contact: 'GND' },
+              to: { instance: balanceChassis, connector: 'driver-header', contact: 'GND-BAT' },
+              color: '#2b303a',
+            },
+            {
+              id: robotUuid(3),
+              from: { instance: balanceChassis, connector: 'driver-header', contact: 'V5V' },
+              to: { instance: f103, connector: 'H3', contact: '5V' },
+              color: '#f97316',
+            },
+            {
+              id: robotUuid(4),
               from: { instance: balanceChassis, connector: 'driver-header', contact: 'GND-5V' },
               to: { instance: f103, connector: 'H3', contact: 'H3-GND' },
               color: '#2b303a',
             },
+            {
+              id: robotUuid(5),
+              from: { instance: f103, connector: 'H3', contact: 'H3-3V3' },
+              to: { instance: mpu6050, connector: 'header', contact: 'VCC' },
+              color: '#f59e0b',
+            },
+            {
+              id: robotUuid(6),
+              from: { instance: f103, connector: 'H1', contact: 'SWD-GND' },
+              to: { instance: mpu6050, connector: 'header', contact: 'GND' },
+              color: '#2b303a',
+            },
+            {
+              id: robotUuid(7),
+              from: { instance: mpu6050, connector: 'header', contact: 'SCL' },
+              to: { instance: f103, connector: 'H3', contact: 'PB6' },
+              color: '#06b6d4',
+            },
+            {
+              id: robotUuid(8),
+              from: { instance: mpu6050, connector: 'header', contact: 'SDA' },
+              to: { instance: f103, connector: 'H3', contact: 'PB7' },
+              color: '#3b82f6',
+            },
+            {
+              id: robotUuid(9),
+              from: { instance: balanceChassis, connector: 'driver-header', contact: 'ENC_L_A' },
+              to: { instance: f103, connector: 'H2', contact: 'PA0' },
+              color: '#10b981',
+            },
+            {
+              id: robotUuid(10),
+              from: { instance: balanceChassis, connector: 'driver-header', contact: 'ENC_L_B' },
+              to: { instance: f103, connector: 'H2', contact: 'PA1' },
+              color: '#14b8a6',
+            },
+            {
+              id: robotUuid(11),
+              from: { instance: balanceChassis, connector: 'driver-header', contact: 'ENC_R_A' },
+              to: { instance: f103, connector: 'H2', contact: 'PA2' },
+              color: '#84cc16',
+            },
+            {
+              id: robotUuid(12),
+              from: { instance: balanceChassis, connector: 'driver-header', contact: 'ENC_R_B' },
+              to: { instance: f103, connector: 'H2', contact: 'PA3' },
+              color: '#22c55e',
+            },
+            {
+              id: robotUuid(13),
+              from: { instance: f103, connector: 'H2', contact: 'PA6' },
+              to: { instance: balanceChassis, connector: 'driver-header', contact: 'M_L' },
+              color: '#a855f7',
+            },
+            {
+              id: robotUuid(14),
+              from: { instance: f103, connector: 'H2', contact: 'PA7' },
+              to: { instance: balanceChassis, connector: 'driver-header', contact: 'M_R' },
+              color: '#ec4899',
+            },
           ],
         }
-      : stm32F103Demo
+      : balanceChassisDemo
         ? {
             version: 2,
             dependencies: Object.fromEntries(
-              ['demo:stm32f103', 'demo:probe'].map((device) => {
+              ['demo:balance-chassis', 'demo:stm32f103'].map((device) => {
                 const item = assets.find(({ lock }) => lock.id === device);
                 if (item === undefined) throw new Error(`器件库缺少 ${device}`);
                 return [device, { version: item.lock.version, integrity: item.lock.integrity }];
@@ -304,65 +323,108 @@ try {
             ),
             instances: [
               {
+                id: balanceChassis,
+                device: 'demo:balance-chassis',
+                pose: { positionMm: [0, 34, 0], orientation: identity },
+              },
+              {
                 id: f103,
                 device: 'demo:stm32f103',
-                pose: { positionMm: [0, 0, 0], orientation: identity },
-              },
-              {
-                id: probe,
-                device: 'demo:probe',
-                pose: { positionMm: [42, 0, 10], orientation: identity },
               },
             ],
-            mounts: [],
+            mounts: [
+              {
+                child: f103,
+                parent: { instance: balanceChassis, body: 'frame' },
+                localPose: { positionMm: [-16, 65.5, 0], orientation: identity },
+              },
+            ],
             connections: [
               {
-                id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
-                from: { instance: f103, connector: 'H2', contact: 'H2-GND-1' },
-                to: { instance: probe, contact: 'ground-pad' },
-                color: '#3a86ff',
+                id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+                from: { instance: balanceChassis, connector: 'driver-header', contact: 'V5V' },
+                to: { instance: f103, connector: 'H3', contact: '5V' },
+                color: '#e63946',
+              },
+              {
+                id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+                from: { instance: balanceChassis, connector: 'driver-header', contact: 'GND-5V' },
+                to: { instance: f103, connector: 'H3', contact: 'H3-GND' },
+                color: '#2b303a',
               },
             ],
           }
-        : debugDemo
+        : stm32F103Demo
           ? {
-              ...initial,
+              version: 2,
+              dependencies: Object.fromEntries(
+                ['demo:stm32f103', 'demo:probe'].map((device) => {
+                  const item = assets.find(({ lock }) => lock.id === device);
+                  if (item === undefined) throw new Error(`器件库缺少 ${device}`);
+                  return [device, { version: item.lock.version, integrity: item.lock.integrity }];
+                }),
+              ),
               instances: [
-                ...initial.instances,
                 {
-                  id: arm,
-                  device: 'demo:arm',
-                  pose: { positionMm: [95, 0, 20], orientation: identity },
+                  id: f103,
+                  device: 'demo:stm32f103',
+                  pose: { positionMm: [0, 0, 0], orientation: identity },
                 },
-                { id: probe, device: 'demo:range-probe' },
-              ],
-              mounts: [
-                ...initial.mounts,
                 {
-                  child: probe,
-                  parent: { instance: arm, body: 'wrist' },
-                  localPose: {
-                    positionMm: [0, 5, 0],
-                    orientation: [0, Math.SQRT1_2, 0, Math.SQRT1_2],
-                  },
+                  id: probe,
+                  device: 'demo:probe',
+                  pose: { positionMm: [42, 0, 10], orientation: identity },
                 },
               ],
+              mounts: [],
               connections: [
                 {
-                  id: '55555555-5555-4555-8555-555555555555',
-                  from: { instance: board, connector: 'header', contact: 'ground-pad' },
+                  id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+                  from: { instance: f103, connector: 'H2', contact: 'H2-GND-1' },
                   to: { instance: probe, contact: 'ground-pad' },
-                  color: '#ffa353',
-                },
-                {
-                  id: '77777777-7777-4777-8777-777777777777',
-                  from: { instance: board, contact: 'ground-pad' },
-                  to: { instance: arm, contact: 'ground-pad' },
-                  color: '#67c7ff',
+                  color: '#3a86ff',
                 },
               ],
             }
-          : initial;
+          : debugDemo
+            ? {
+                ...initial,
+                instances: [
+                  ...initial.instances,
+                  {
+                    id: arm,
+                    device: 'demo:arm',
+                    pose: { positionMm: [95, 0, 20], orientation: identity },
+                  },
+                  { id: probe, device: 'demo:range-probe' },
+                ],
+                mounts: [
+                  ...initial.mounts,
+                  {
+                    child: probe,
+                    parent: { instance: arm, body: 'wrist' },
+                    localPose: {
+                      positionMm: [0, 5, 0],
+                      orientation: [0, Math.SQRT1_2, 0, Math.SQRT1_2],
+                    },
+                  },
+                ],
+                connections: [
+                  {
+                    id: '55555555-5555-4555-8555-555555555555',
+                    from: { instance: board, connector: 'header', contact: 'ground-pad' },
+                    to: { instance: probe, contact: 'ground-pad' },
+                    color: '#ffa353',
+                  },
+                  {
+                    id: '77777777-7777-4777-8777-777777777777',
+                    from: { instance: board, contact: 'ground-pad' },
+                    to: { instance: arm, contact: 'ground-pad' },
+                    color: '#67c7ff',
+                  },
+                ],
+              }
+            : initial;
   if (debugDemo) element('scene-title', HTMLElement).textContent = 'wrist-demo.scene3d';
   else if (stm32F103Demo)
     element('scene-title', HTMLElement).textContent = 'stm32f103-demo.scene3d';
@@ -625,8 +687,10 @@ try {
           getModel: (id) => client.getModel(id),
           bodyOrder: client.bodyOrder,
           onDidPoseFrame: client.onDidPoseFrame,
+          onDidElectricalSnapshot: client.onDidElectricalSnapshot,
           applyExternalWrench: (wrench) => client.applyExternalWrench(wrench),
           setDebugTelemetry: (enabled) => client.setDebugTelemetry(enabled),
+          setElectricalProbe: (enabled) => client.setElectricalProbe(enabled),
           pause: () => client.pause(),
           resume: () => client.resume(),
           step: (steps) => client.step(steps),

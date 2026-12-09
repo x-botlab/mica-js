@@ -77,6 +77,14 @@ export interface RuntimeState {
   readonly simTime: TimePs;
 }
 
+export interface RuntimePinSample {
+  readonly instanceId: string;
+  readonly pin: string;
+  readonly voltage: number | null;
+  readonly level: 'low' | 'high' | 'unknown';
+  readonly status: 'valid' | 'floating';
+}
+
 /** Thrown or rejected by runtime operations; `code` is a stable contract code. */
 export class FusedRuntimeError extends Error {
   readonly code: string;
@@ -98,6 +106,8 @@ export interface HeadlessRuntime {
   readonly onDidReportDiagnostic: Event<RuntimeDiagnostic>;
   /** Host client of one modeled instance; the same instance id keeps one client per session. */
   getModel(instanceId: string): RuntimeModelClient;
+  /** Snapshots the live voltage, digital level, and drive status of every board pin. */
+  readPinSamples?(): readonly RuntimePinSample[];
   /**
    * Advances one fixed step; only valid while paused.
    *
@@ -259,6 +269,10 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   getState(): RuntimeState {
     const simTime = timePs(this.#session?.board.time ?? 0);
     return Object.freeze({ status: this.#status, simTime });
+  }
+
+  readPinSamples(): readonly RuntimePinSample[] {
+    return this.#session?.board.readPinSamples?.() ?? [];
   }
 
   getModel(instanceId: string): RuntimeModelClient {

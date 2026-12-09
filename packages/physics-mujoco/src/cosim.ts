@@ -27,6 +27,26 @@ export interface Scene3DBodyRef {
   readonly bodyId: string;
 }
 
+export interface Scene3DElectricalPinState {
+  readonly instanceId: string;
+  readonly pin: string;
+  readonly voltage: number | null;
+  readonly level: 'low' | 'high' | 'unknown';
+  readonly status: 'valid' | 'floating';
+}
+
+export interface Scene3DElectricalFault {
+  readonly code: string;
+  readonly message: string;
+  readonly instanceId?: string;
+}
+
+export interface Scene3DElectricalSnapshot {
+  readonly simTimeMs: number;
+  readonly pins: readonly Scene3DElectricalPinState[];
+  readonly faults: readonly Scene3DElectricalFault[];
+}
+
 export interface Scene3DCoSimulationOptions {
   readonly document: Scene3DDocument;
   readonly registry: DeviceRegistry;
@@ -54,9 +74,12 @@ export interface Scene3DCoSimulation {
   readonly bodyOrder: readonly Scene3DBodyRef[];
   readonly placements: ReadonlyMap<string, View3DPlacement>;
   readonly onDidPoseFrame: Event<PhysicsWorldPoseFrame>;
+  readonly onDidElectricalSnapshot: Event<Scene3DElectricalSnapshot>;
   getModel(instanceId: string): RuntimeModelClient;
   applyExternalWrench(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry(enabled: boolean): void;
+  setElectricalProbe(enabled: boolean): void;
+  readElectricalSnapshot(): Scene3DElectricalSnapshot;
   step(): Promise<void>;
   resume(): Promise<void>;
   pause(): void;
@@ -123,12 +146,32 @@ export async function createScene3DCoSimulation(
     });
 
     const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
+    const electricalEmitter = new Emitter<Scene3DElectricalSnapshot>();
     const throttleMs = options.poseThrottleMs ?? 8;
+    const electricalThrottleMs = 80;
     let debugTelemetry = options.debugTelemetry === true;
+    let electricalProbe = false;
+    const faults: Scene3DElectricalFault[] = [];
+    const faultKeys = new Set<string>();
     const queuedWrenches: { readonly wrench: PhysicsExternalWrench; stepsRemaining: number }[] = [];
     let simTimeMs = 0;
     let lastEmitAt = -Infinity;
+    let lastElectricalEmitAt = -Infinity;
     let emittedInStep = false;
+
+    const buildElectricalSnapshot = (): Scene3DElectricalSnapshot => ({
+      simTimeMs,
+      pins: runtime.readPinSamples?.() ?? [],
+      faults: [...faults],
+    });
+
+    const emitElectrical = (force: boolean) => {
+      if (!electricalProbe && faults.length === 0 && !force) return;
+      const now = performance.now();
+      if (!force && now - lastElectricalEmitAt < electricalThrottleMs) return;
+      lastElectricalEmitAt = now;
+      electricalEmitter.fire(buildElectricalSnapshot());
+    };
 
     const emitPose = (force: boolean) => {
       const now = performance.now();
@@ -182,12 +225,16 @@ export async function createScene3DCoSimulation(
             world.step(stepSec, config.substeps);
             simTimeMs += stepSec * 1000;
             emitPose(false);
+            if (electricalProbe) emitElectrical(false);
           },
           reset() {
             queuedWrenches.length = 0;
+            faults.length = 0;
+            faultKeys.clear();
             simTimeMs = 0;
             world.reset();
             emitPose(true);
+            emitElectrical(true);
           },
           dispose() {
             queuedWrenches.length = 0;
@@ -196,10 +243,25 @@ export async function createScene3DCoSimulation(
         },
       });
     } catch (cause) {
+      electricalEmitter.dispose();
       poseEmitter.dispose();
       world.dispose();
       throw cause;
     }
+
+    const diagSub = runtime.onDidReportDiagnostic((diag) => {
+      const entry: Scene3DElectricalFault = {
+        code: diag.code,
+        message: diag.message,
+        ...(diag.instanceId === undefined ? {} : { instanceId: diag.instanceId }),
+      };
+      const key = `${entry.code}\u0000${entry.instanceId ?? ''}\u0000${entry.message}`;
+      if (!faultKeys.has(key) && faults.length < 20) {
+        faultKeys.add(key);
+        faults.push(entry);
+      }
+      emitElectrical(true);
+    });
 
     extractedSession?.dispose();
     extractedSession = undefined;
@@ -210,6 +272,7 @@ export async function createScene3DCoSimulation(
       bodyOrder,
       placements,
       onDidPoseFrame: poseEmitter.event,
+      onDidElectricalSnapshot: electricalEmitter.event,
       getModel: (instanceId) => runtime.getModel(instanceId),
       applyExternalWrench(wrench) {
         if (wrench.durationMs === undefined) {
@@ -222,10 +285,19 @@ export async function createScene3DCoSimulation(
       setDebugTelemetry(enabled) {
         debugTelemetry = Boolean(enabled);
       },
+      setElectricalProbe(enabled) {
+        const next = Boolean(enabled);
+        electricalProbe = next;
+        if (next) {
+          emitElectrical(true);
+        }
+      },
+      readElectricalSnapshot: buildElectricalSnapshot,
       async step() {
         emittedInStep = false;
         await runtime.step();
         if (!emittedInStep) emitPose(true);
+        if (electricalProbe) emitElectrical(true);
       },
       resume: () => runtime.resume(),
       pause: () => runtime.pause(),
@@ -233,9 +305,11 @@ export async function createScene3DCoSimulation(
         await runtime.reset();
       },
       async dispose() {
+        diagSub.dispose();
         try {
           await runtime.dispose();
         } finally {
+          electricalEmitter.dispose();
           poseEmitter.dispose();
         }
       },

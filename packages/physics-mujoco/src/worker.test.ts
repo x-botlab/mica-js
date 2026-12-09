@@ -1140,7 +1140,13 @@ device P2Arena() {
       document: doc,
       registry: inlineRegistry,
     });
+    const snapshots: {
+      readonly pins: readonly { readonly instanceId: string; readonly pin: string }[];
+      readonly faults: readonly unknown[];
+    }[] = [];
+    const snapSub = client.onDidElectricalSnapshot((snap) => snapshots.push(snap));
     try {
+      client.setElectricalProbe(true);
       await client.step();
       const res = (await client.getModel(botId)!.methods['inspectP2']!(null)) as {
         lidarHit: number;
@@ -1158,7 +1164,12 @@ device P2Arena() {
       // inverseSquare at r=100mm with r0=100mm -> 20 + 80/2 = 60
       expect(res.scalarValue).toBeCloseTo(60, 1);
       expect(res.beaconDistMm).toBeCloseTo(300, 0);
+      expect(snapshots.length).toBeGreaterThan(0);
+      const lastSnap = snapshots[snapshots.length - 1]!;
+      expect(lastSnap.faults).toEqual([]);
+      expect(lastSnap.pins.some((p) => p.instanceId === botId && p.pin === 'out')).toBe(true);
     } finally {
+      snapSub.dispose();
       await client.dispose();
       detach();
       channel.port1.close();

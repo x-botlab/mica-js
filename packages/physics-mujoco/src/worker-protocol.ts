@@ -12,7 +12,7 @@ import type {
   PhysicsWorldPoseFrame,
   View3DPlacement,
 } from '@mica-js/sdk/view3d';
-import type { Scene3DBodyRef } from './cosim.js';
+import type { Scene3DBodyRef, Scene3DElectricalSnapshot } from './cosim.js';
 
 export interface Scene3DWorkerBinaryOverride {
   readonly instanceId: string;
@@ -66,6 +66,7 @@ export interface IScene3DCosimService {
   callModelMethod(instanceId: string, method: string, params: Value): Promise<Value>;
   applyExternalWrench(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry(enabled: boolean): void;
+  setElectricalProbe(enabled: boolean): void;
   step(steps?: number): Promise<void>;
   resume(): Promise<void>;
   pause(): Promise<void>;
@@ -73,6 +74,7 @@ export interface IScene3DCosimService {
   reset(): Promise<void>;
   dispose(): Promise<void>;
   onDidPoseFrame(listener: (frame: PhysicsWorldPoseFrame) => void): () => void;
+  onDidElectricalSnapshot(listener: (snapshot: Scene3DElectricalSnapshot) => void): () => void;
   onDidModelEvent(listener: (event: RuntimeModelEvent) => void): () => void;
   onDidFault(listener: (fault: Scene3DCosimWorkerFault) => void): () => void;
 }

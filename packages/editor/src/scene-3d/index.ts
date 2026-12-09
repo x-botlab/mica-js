@@ -1,6 +1,9 @@
 export { createScene3DWorkbench } from './workbench';
 export type {
   Scene3DCommandMap,
+  Scene3DElectricalFault,
+  Scene3DElectricalPinState,
+  Scene3DElectricalSnapshot,
   Scene3DRun,
   Scene3DTemplate,
   Scene3DWorkbench,

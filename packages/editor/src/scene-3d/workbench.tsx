@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Emitter, type Disposable, type Event } from '@mica-js/core/lifecycle';
 import type {
@@ -94,13 +94,36 @@ import {
   type Scene3DWaypointPoint,
 } from './viewport';
 import type { DebugOverlayLayers } from './debug-overlay';
+import { contactKey, type WiringElectricalOverlay, type WiringElectricalWireStyle } from './wiring';
+
+export interface Scene3DElectricalPinState {
+  readonly instanceId: string;
+  readonly pin: string;
+  readonly voltage: number | null;
+  readonly level: 'low' | 'high' | 'unknown';
+  readonly status: 'valid' | 'floating';
+}
+
+export interface Scene3DElectricalFault {
+  readonly code: string;
+  readonly message: string;
+  readonly instanceId?: string;
+}
+
+export interface Scene3DElectricalSnapshot {
+  readonly simTimeMs: number;
+  readonly pins: readonly Scene3DElectricalPinState[];
+  readonly faults: readonly Scene3DElectricalFault[];
+}
 
 export interface Scene3DRun {
   getModel(instanceId: string): RuntimeModelClient | undefined;
   readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
   readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
+  readonly onDidElectricalSnapshot?: Event<Scene3DElectricalSnapshot>;
   applyExternalWrench?(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry?(enabled: boolean): void;
+  setElectricalProbe?(enabled: boolean): void;
   pause?(): void | Promise<void>;
   resume?(): void | Promise<void>;
   step?(steps?: number): void | Promise<void>;
@@ -232,23 +255,18 @@ function sameEndpoint(a: Scene3DContactEndpoint, b: Scene3DContactEndpoint): boo
   return a.instance === b.instance && a.connector === b.connector && a.contact === b.contact;
 }
 
-const CALLOUT_WIDTH = 190;
-const CALLOUT_HEIGHT = 56;
+const CALLOUT_WIDTH = 220;
+const CALLOUT_HEIGHT = 76;
 
-/** Places the screen-space callout near a pad and bends the leader towards its edge. */
+/** Positions a Minecraft-style floating tooltip near the mouse cursor, flipping cleanly near edges. */
 function calloutLayout(x: number, y: number, host: HTMLElement | null) {
   const width = host?.clientWidth ?? 0;
   const height = host?.clientHeight ?? 0;
-  const right = x + 28 + CALLOUT_WIDTH <= width - 8 || x < width / 2;
-  const left = right ? x + 28 : Math.max(8, x - CALLOUT_WIDTH - 28);
-  const top = Math.min(
-    Math.max(y - CALLOUT_HEIGHT - 16, 8),
-    Math.max(8, height - CALLOUT_HEIGHT - 8),
-  );
-  const elbowY = top + 12;
-  const elbowX = right ? left - 12 : left + CALLOUT_WIDTH + 12;
-  const endX = right ? left : left + CALLOUT_WIDTH;
-  return { left, top, points: `${x},${y} ${elbowX},${elbowY} ${endX},${elbowY}` };
+  const placeRight = width <= 0 || x + 14 + CALLOUT_WIDTH <= width - 8;
+  const left = placeRight ? x + 14 : Math.max(8, x - CALLOUT_WIDTH - 12);
+  const placeBelow = height <= 0 || y + 14 + CALLOUT_HEIGHT <= height - 8;
+  const top = placeBelow ? y + 14 : Math.max(8, y - CALLOUT_HEIGHT - 12);
+  return { left, top };
 }
 
 export async function createScene3DWorkbench(
@@ -303,7 +321,9 @@ export async function createScene3DWorkbench(
   let document = session.document;
   let activeRun: Scene3DRun | undefined;
   let activePoseSub: Disposable | undefined;
+  let activeElectricalSub: Disposable | undefined;
   let debugTelemetryWanted = false;
+  let electricalProbeWanted = false;
   let paused = false;
   let timeScale = 1;
   let physicsSink:
@@ -312,6 +332,7 @@ export async function createScene3DWorkbench(
         order?: readonly { readonly instanceId: string; readonly bodyId: string }[],
       ) => void)
     | undefined;
+  let electricalSink: ((snapshot: Scene3DElectricalSnapshot | undefined) => void) | undefined;
   let previewSession: View3DSession<RenderScene> | undefined;
   let disposed = false;
   let busy = false;
@@ -412,7 +433,10 @@ export async function createScene3DWorkbench(
     if (restart) {
       activePoseSub?.dispose();
       activePoseSub = undefined;
+      activeElectricalSub?.dispose();
+      activeElectricalSub = undefined;
       physicsSink?.(undefined);
+      electricalSink?.(undefined);
       const previous = activeRun;
       activeRun = undefined;
       await previous?.dispose();
@@ -441,15 +465,23 @@ export async function createScene3DWorkbench(
     const old = activeRun;
     activePoseSub?.dispose();
     activePoseSub = undefined;
+    activeElectricalSub?.dispose();
+    activeElectricalSub = undefined;
     activeRun = next;
     paused = false;
     next.setTimeScale?.(timeScale);
     next.setDebugTelemetry?.(debugTelemetryWanted);
+    next.setElectricalProbe?.(electricalProbeWanted);
     if (next.onDidPoseFrame !== undefined && next.bodyOrder !== undefined) {
       const order = next.bodyOrder;
       activePoseSub = next.onDidPoseFrame((frame) => {
         session.renderScene.applyBodyPoses(frame, order);
         physicsSink?.(frame, order);
+      });
+    }
+    if (next.onDidElectricalSnapshot !== undefined) {
+      activeElectricalSub = next.onDidElectricalSnapshot((snapshot) => {
+        electricalSink?.(snapshot);
       });
     }
     publishState();
@@ -458,13 +490,16 @@ export async function createScene3DWorkbench(
 
   async function stop() {
     paused = false;
-    htmlViews?.closeAll();
     activePoseSub?.dispose();
     activePoseSub = undefined;
+    activeElectricalSub?.dispose();
+    activeElectricalSub = undefined;
     physicsSink?.(undefined);
-    await session.exitRun();
+    electricalSink?.(undefined);
     const old = activeRun;
     activeRun = undefined;
+    htmlViews?.closeAll();
+    await session.exitRun();
     await old?.dispose();
   }
 
@@ -812,6 +847,8 @@ export async function createScene3DWorkbench(
       subscription.dispose();
       activePoseSub?.dispose();
       activePoseSub = undefined;
+      activeElectricalSub?.dispose();
+      activeElectricalSub = undefined;
       contentChanged.dispose();
       stateChanged.dispose();
       reported.dispose();
@@ -948,6 +985,14 @@ export async function createScene3DWorkbench(
         registerPhysicsSink: (sink) => {
           physicsSink = sink;
         },
+        hasElectricalProbe: () => activeRun?.setElectricalProbe !== undefined,
+        setElectricalProbe: (enabled) => {
+          electricalProbeWanted = enabled;
+          activeRun?.setElectricalProbe?.(enabled);
+        },
+        registerElectricalSink: (sink) => {
+          electricalSink = sink;
+        },
       }}
       setInvalidation={(callback) => {
         invalidate = callback;
@@ -1015,12 +1060,19 @@ function Workbench({
           ) => void)
         | undefined,
     ): void;
+    hasElectricalProbe(): boolean;
+    setElectricalProbe(enabled: boolean): void;
+    registerElectricalSink(
+      sink: ((snapshot: Scene3DElectricalSnapshot | undefined) => void) | undefined,
+    ): void;
   };
   readonly setInvalidation: (callback: (() => void) | undefined) => void;
 }) {
   const [selection, setSelection] = useState<string>();
   const [tool, setTool] = useState<Scene3DTool>('select');
-  const [runTool, setRunTool] = useState<'select' | 'push'>('select');
+  const [runTool, setRunTool] = useState<'select' | 'push' | 'probe'>('select');
+  const [livePinsExpanded, setLivePinsExpanded] = useState(false);
+  const [electricalSnapshot, setElectricalSnapshot] = useState<Scene3DElectricalSnapshot>();
   const [livePose, setLivePose] = useState<Scene3DPose>();
   const [debugLayers, setDebugLayers] = useState<DebugOverlayLayers>({
     contacts: true,
@@ -1081,9 +1133,12 @@ function Workbench({
   const { busy, mode, activeContainer, paused, timeScale } = state;
   const running = mode === 'run';
   const hasWrench = running && controls.hasWrench();
+  const hasElectricalProbe = running && controls.hasElectricalProbe();
   const hasTimeControls = running && controls.hasTimeControls();
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const document = useSyncExternalStore(
     (notify) => {
       const sub = session.onDidChange(notify);
@@ -1118,9 +1173,16 @@ function Workbench({
   });
 
   useEffect(() => {
+    controls.registerElectricalSink((snap) => setElectricalSnapshot(snap));
+    return () => controls.registerElectricalSink(undefined);
+  }, [controls]);
+
+  useEffect(() => {
     if (!running) {
       simSamplesRef.current.length = 0;
       latestSimTimeMsRef.current = 0;
+      setElectricalSnapshot(undefined);
+      setRunTool('select');
     }
   }, [running]);
 
@@ -1345,6 +1407,12 @@ function Workbench({
   const disabled = busy || running;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
+  const wantsElectricalTelemetry =
+    running && (runTool === 'probe' || (activeId !== undefined && livePinsExpanded));
+  useEffect(() => {
+    controls.setElectricalProbe(wantsElectricalTelemetry);
+    return () => controls.setElectricalProbe(false);
+  }, [controls, wantsElectricalTelemetry]);
   useEffect(() => {
     if (htmlViews === undefined) return;
     for (const view of htmlViews.views) {
@@ -1373,8 +1441,9 @@ function Workbench({
   }, [controls, scene, activeContainer, document.connections, debugLayers, running]);
   useLayoutEffect(() => {
     viewport.current?.setRunInteraction(hasWrench && runTool === 'push');
-    viewport.current?.setControlsEnabled(running && !busy && (!hasWrench || runTool === 'select'));
-  }, [running, busy, hasWrench, runTool]);
+    viewport.current?.setProbeMode(running && hasElectricalProbe && runTool === 'probe');
+    viewport.current?.setControlsEnabled(running && !busy && runTool === 'select');
+  }, [running, busy, hasWrench, hasElectricalProbe, runTool]);
   useLayoutEffect(() => {
     viewport.current?.setPlacement(placing?.preview, placementTarget, placing?.anchor);
     if (placement !== undefined && placing === undefined) {
@@ -1850,6 +1919,100 @@ function Workbench({
     hoverWireCallout === undefined
       ? undefined
       : document.connections.find(({ id }) => id === hoverWireCallout.id);
+  const pinStateMap = useMemo(() => {
+    const map = new Map<string, Scene3DElectricalPinState>();
+    for (const pin of electricalSnapshot?.pins ?? []) {
+      map.set(`${pin.instanceId}\u0000${pin.pin}`, pin);
+    }
+    return map;
+  }, [electricalSnapshot]);
+
+  const faultInstanceIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of electricalSnapshot?.faults ?? []) {
+      if (f.instanceId !== undefined) set.add(f.instanceId);
+    }
+    return set;
+  }, [electricalSnapshot]);
+
+  const probeStyleOf = (
+    sample: Scene3DElectricalPinState | undefined,
+    faulted: boolean,
+  ): WiringElectricalWireStyle => {
+    if (faulted) return { color: '#ff2d55', emissive: '#ff2d55', emissiveIntensity: 0.75 };
+    if (sample === undefined || sample.status === 'floating' || sample.voltage === null) {
+      return { color: '#a855f7', emissive: '#a855f7', emissiveIntensity: 0.25 };
+    }
+    const v = sample.voltage;
+    if (Math.abs(v) < 0.15) return { color: '#64748b', emissive: '#000000', emissiveIntensity: 0 };
+    if (v < 1.5) return { color: '#38bdf8', emissive: '#0ea5e9', emissiveIntensity: 0.2 };
+    if (v <= 4.2) return { color: '#f59e0b', emissive: '#f59e0b', emissiveIntensity: 0.35 };
+    return { color: '#ef4444', emissive: '#ef4444', emissiveIntensity: 0.45 };
+  };
+
+  const formatPinVoltage = (sample: Scene3DElectricalPinState | undefined): string => {
+    if (sample === undefined) return '未采集';
+    if (sample.status === 'floating' || sample.voltage === null) return '浮空 (Z)';
+    const lvl = sample.level === 'high' ? ' · HIGH' : sample.level === 'low' ? ' · LOW' : '';
+    return `${sample.voltage.toFixed(2)} V${lvl}`;
+  };
+
+  const electricalOverlay = useMemo<WiringElectricalOverlay | undefined>(() => {
+    const showProbe = running && runTool === 'probe' && electricalSnapshot !== undefined;
+    const hasFault = running && faultInstanceIds.size > 0;
+    if (!showProbe && !hasFault) return undefined;
+    const wireColors = new Map<string, WiringElectricalWireStyle>();
+    const padColors = new Map<string, string>();
+
+    for (const [instId, instPlacement] of scene.placements) {
+      const faulted = faultInstanceIds.has(instId);
+      for (const contact of instPlacement.contacts) {
+        if (!showProbe && !faulted) continue;
+        const sample =
+          contact.pinId === undefined
+            ? undefined
+            : pinStateMap.get(`${instId}\u0000${contact.pinId}`);
+        padColors.set(contactKey(instId, contact.id), probeStyleOf(sample, faulted).color);
+      }
+    }
+
+    for (const conn of document.connections) {
+      const fromContact = scene.placements
+        .get(conn.from.instance)
+        ?.contacts.find(({ id }) => id === conn.from.contact);
+      const toContact = scene.placements
+        .get(conn.to.instance)
+        ?.contacts.find(({ id }) => id === conn.to.contact);
+      const faulted =
+        faultInstanceIds.has(conn.from.instance) || faultInstanceIds.has(conn.to.instance);
+      if (!showProbe && !faulted) continue;
+      const sFrom =
+        fromContact?.pinId === undefined
+          ? undefined
+          : pinStateMap.get(`${conn.from.instance}\u0000${fromContact.pinId}`);
+      const sTo =
+        toContact?.pinId === undefined
+          ? undefined
+          : pinStateMap.get(`${conn.to.instance}\u0000${toContact.pinId}`);
+      const chosen = sFrom !== undefined && sFrom.voltage !== null ? sFrom : sTo;
+      wireColors.set(conn.id, probeStyleOf(chosen, faulted));
+    }
+
+    return { wireColors, padColors };
+  }, [
+    running,
+    runTool,
+    electricalSnapshot,
+    faultInstanceIds,
+    scene.placements,
+    document.connections,
+    pinStateMap,
+  ]);
+
+  useLayoutEffect(() => {
+    viewport.current?.setElectricalOverlay(electricalOverlay);
+  }, [electricalOverlay, scene]);
+
   const calloutPoint = hoverControlCallout ?? hoverContact ?? hoverWireCallout;
   const callout =
     calloutPoint === undefined
@@ -2102,7 +2265,7 @@ function Workbench({
                     type="button"
                     title="选择器件：左键点击选中器件并在检查器查看信息"
                     aria-label="选择"
-                    aria-pressed={!hasWrench || runTool === 'select'}
+                    aria-pressed={runTool === 'select'}
                     disabled={busy}
                     onClick={() => setRunTool('select')}
                   >
@@ -2120,6 +2283,19 @@ function Workbench({
                     >
                       <Icon name="move" />
                       <span className="mica-scene3d-tool-label">推拽</span>
+                    </button>
+                  )}
+                  {hasElectricalProbe && (
+                    <button
+                      type="button"
+                      title="电气探针：悬停查看实时电压与逻辑电平，连线按电位着色"
+                      aria-label="探针"
+                      aria-pressed={runTool === 'probe'}
+                      disabled={busy}
+                      onClick={() => setRunTool('probe')}
+                    >
+                      <Icon name="pulse" />
+                      <span className="mica-scene3d-tool-label">探针</span>
                     </button>
                   )}
                 </>
@@ -2186,43 +2362,84 @@ function Workbench({
             </div>
           )}
           {calloutPoint !== undefined && callout !== undefined && (
-            <>
-              <svg className="mica-scene3d-callout-leader" aria-hidden="true">
-                <circle cx={calloutPoint.x} cy={calloutPoint.y} r="2.5" />
-                <polyline points={callout.points} />
-              </svg>
-              <div
-                role="tooltip"
-                className="mica-scene3d-callout"
-                style={{ left: callout.left, top: callout.top }}
-              >
-                {hoverControlCallout !== undefined ? (
-                  <>
-                    <strong>{`${label(hoverControlCallout.instanceId)} · ${hoverControlCallout.label}`}</strong>
-                    <span>{hoverControlCallout.valueText}</span>
-                    <span>{hoverControlCallout.hint}</span>
-                  </>
-                ) : hoverContact !== undefined ? (
-                  <>
-                    <strong>{label(hoverContact.endpoint.instance)}</strong>
-                    <span>
-                      {[hoverContact.endpoint.connector, hoverContact.endpoint.contact]
-                        .filter((part) => part !== undefined)
-                        .join(' · ')}
+            <div
+              role="tooltip"
+              className="mica-scene3d-callout"
+              style={{ left: callout.left, top: callout.top }}
+            >
+              {hoverControlCallout !== undefined ? (
+                <>
+                  <strong>{`${label(hoverControlCallout.instanceId)} · ${hoverControlCallout.label}`}</strong>
+                  <span>{hoverControlCallout.valueText}</span>
+                  <span>{hoverControlCallout.hint}</span>
+                </>
+              ) : hoverContact !== undefined ? (
+                <>
+                  <strong>{label(hoverContact.endpoint.instance)}</strong>
+                  <span>
+                    {[hoverContact.endpoint.connector, hoverContact.endpoint.contact]
+                      .filter((part) => part !== undefined)
+                      .join(' · ')}
+                  </span>
+                  {hoveredContact?.pinId !== undefined && <span>引脚 {hoveredContact.pinId}</span>}
+                  {running && hoveredContact?.pinId !== undefined && (
+                    <span className="mica-scene3d-callout-voltage">
+                      {formatPinVoltage(
+                        pinStateMap.get(
+                          `${hoverContact.endpoint.instance}\u0000${hoveredContact.pinId}`,
+                        ),
+                      )}
                     </span>
-                    {hoveredContact?.pinId !== undefined && (
-                      <span>引脚 {hoveredContact.pinId}</span>
+                  )}
+                  {running && faultInstanceIds.has(hoverContact.endpoint.instance) && (
+                    <span className="mica-scene3d-callout-fault">存在电气故障</span>
+                  )}
+                </>
+              ) : wireCallout !== undefined ? (
+                <>
+                  <strong>导线</strong>
+                  <span>{`${label(wireCallout.from.instance)} · ${wireCallout.from.connector === undefined ? wireCallout.from.contact : `${wireCallout.from.connector}/${wireCallout.from.contact}`}`}</span>
+                  <span>{`↔ ${label(wireCallout.to.instance)} · ${wireCallout.to.connector === undefined ? wireCallout.to.contact : `${wireCallout.to.connector}/${wireCallout.to.contact}`}`}</span>
+                  {running &&
+                    (() => {
+                      const cFrom = scene.placements
+                        .get(wireCallout.from.instance)
+                        ?.contacts.find(({ id }) => id === wireCallout.from.contact);
+                      const cTo = scene.placements
+                        .get(wireCallout.to.instance)
+                        ?.contacts.find(({ id }) => id === wireCallout.to.contact);
+                      const sFrom =
+                        cFrom?.pinId === undefined
+                          ? undefined
+                          : pinStateMap.get(`${wireCallout.from.instance}\u0000${cFrom.pinId}`);
+                      const sTo =
+                        cTo?.pinId === undefined
+                          ? undefined
+                          : pinStateMap.get(`${wireCallout.to.instance}\u0000${cTo.pinId}`);
+                      const sample = sFrom !== undefined && sFrom.voltage !== null ? sFrom : sTo;
+                      return (
+                        <span className="mica-scene3d-callout-voltage">
+                          {formatPinVoltage(sample)}
+                        </span>
+                      );
+                    })()}
+                  {running &&
+                    (faultInstanceIds.has(wireCallout.from.instance) ||
+                      faultInstanceIds.has(wireCallout.to.instance)) && (
+                      <span className="mica-scene3d-callout-fault">故障网络</span>
                     )}
-                  </>
-                ) : wireCallout !== undefined ? (
-                  <>
-                    <strong>导线</strong>
-                    <span>{`${label(wireCallout.from.instance)} · ${wireCallout.from.connector === undefined ? wireCallout.from.contact : `${wireCallout.from.connector}/${wireCallout.from.contact}`}`}</span>
-                    <span>{`↔ ${label(wireCallout.to.instance)} · ${wireCallout.to.connector === undefined ? wireCallout.to.contact : `${wireCallout.to.connector}/${wireCallout.to.contact}`}`}</span>
-                  </>
-                ) : null}
-              </div>
-            </>
+                </>
+              ) : null}
+            </div>
+          )}
+          {running && (electricalSnapshot?.faults.length ?? 0) > 0 && (
+            <div role="alert" className="mica-scene3d-fault">
+              {electricalSnapshot!.faults.slice(0, 3).map((f, idx) => (
+                <div key={`${f.code}-${idx}`}>
+                  {`[电气故障 ${f.code}]${f.instanceId ? ` ${label(f.instanceId)}：` : ' '}${f.message}`}
+                </div>
+              ))}
+            </div>
           )}
           {error !== undefined && activeContainer !== 'mica.problems' && (
             <div role="alert" className="mica-scene3d-error">
@@ -2677,6 +2894,50 @@ function Workbench({
                                   )}
                                 </fieldset>
                               )}
+                            {running && hasElectricalProbe && (
+                              <fieldset>
+                                <button
+                                  type="button"
+                                  className="mica-scene3d-pin-toggle"
+                                  aria-expanded={livePinsExpanded}
+                                  onClick={() => setLivePinsExpanded((prev) => !prev)}
+                                >
+                                  <span>实时引脚电平</span>
+                                  <span>{livePinsExpanded ? '▾' : '▸'}</span>
+                                </button>
+                                {livePinsExpanded && (
+                                  <div className="mica-scene3d-pin-table">
+                                    {(() => {
+                                      const instPins = (electricalSnapshot?.pins ?? []).filter(
+                                        (p) => p.instanceId === activeId,
+                                      );
+                                      if (instPins.length === 0) {
+                                        return (
+                                          <span className="mica-scene3d-inspector-hint">
+                                            正在读取或无电气引脚…
+                                          </span>
+                                        );
+                                      }
+                                      const faulted = faultInstanceIds.has(activeId);
+                                      return instPins.map((pin) => (
+                                        <div
+                                          key={pin.pin}
+                                          className={`mica-scene3d-pin-row${faulted ? ' is-fault' : ''}`}
+                                        >
+                                          <span>{pin.pin}</span>
+                                          <span>
+                                            {pin.status === 'floating' || pin.voltage === null
+                                              ? 'Z'
+                                              : `${pin.voltage.toFixed(2)}V`}
+                                          </span>
+                                          <span>{pin.level.toUpperCase()}</span>
+                                        </div>
+                                      ));
+                                    })()}
+                                  </div>
+                                )}
+                              </fieldset>
+                            )}
                             {!running && (
                               <div className="mica-scene3d-actions">
                                 <button
@@ -2726,7 +2987,7 @@ function Workbench({
                         running={running && !busy}
                         aborted={context.signal.aborted}
                         ignoreUnavailableMode={() =>
-                          !runningRef.current || activeIdRef.current !== activeId
+                          !runningRef.current || busyRef.current || activeIdRef.current !== activeId
                         }
                         onChangeLayout={(next) => changeViewLayout(activeId, next)}
                         onSetLocation={(viewId, location) =>
@@ -2804,7 +3065,16 @@ function Workbench({
             getViewLayout={getViewLayout}
             onChangeLayout={changeViewLayout}
             onSetLocation={setViewLocation}
-            onOperationFailure={(_, cause) => report(cause)}
+            onOperationFailure={(_, cause) => {
+              if (
+                isHtmlViewError(cause) &&
+                cause.code === 'view/unavailable-mode' &&
+                (!runningRef.current || busyRef.current)
+              ) {
+                return;
+              }
+              report(cause);
+            }}
           />
         )}
       </div>

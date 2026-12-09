@@ -92,6 +92,17 @@ export interface Anchor {
   readonly tangent?: Vector3;
 }
 
+export interface WiringElectricalWireStyle {
+  readonly color: string;
+  readonly emissive?: string;
+  readonly emissiveIntensity?: number;
+}
+
+export interface WiringElectricalOverlay {
+  readonly wireColors: ReadonlyMap<string, WiringElectricalWireStyle>;
+  readonly padColors: ReadonlyMap<string, string>;
+}
+
 /** Draws contact pads and wires, and resolves pointer hits to contacts or wires. */
 export class WiringLayer {
   readonly root = new Group();
@@ -114,6 +125,7 @@ export class WiringLayer {
   #pending: Scene3DContactEndpoint | undefined;
   #hover: Scene3DContactEndpoint | undefined;
   #selectedWire: string | undefined;
+  #electricalOverlay: WiringElectricalOverlay | undefined;
   #floorY = 0;
   #sceneSignature: number | undefined;
   #obstaclesSignature: number | undefined;
@@ -198,8 +210,15 @@ export class WiringLayer {
 
   setSelectedWire(id: string | undefined): void {
     this.#selectedWire = id;
-    for (const wire of this.#wires.values()) paintWire(wire, wire.connection.id === id);
+    this.#paintWires();
     this.#syncHandles();
+    this.invalidate();
+  }
+
+  setElectricalOverlay(overlay: WiringElectricalOverlay | undefined): void {
+    this.#electricalOverlay = overlay;
+    this.#paintWires();
+    this.#paintPads();
     this.invalidate();
   }
 
@@ -576,9 +595,24 @@ export class WiringLayer {
     }
   }
 
+  #paintWires(): void {
+    for (const wire of this.#wires.values()) {
+      paintWire(
+        wire,
+        wire.connection.id === this.#selectedWire,
+        this.#electricalOverlay?.wireColors.get(wire.connection.id),
+      );
+    }
+  }
+
   #paintPads(): void {
-    for (const pad of this.#pads.values()) {
-      const state = padState(pad.endpoint, this.#pending, this.#hover);
+    for (const [key, pad] of this.#pads) {
+      const state = padState(
+        pad.endpoint,
+        this.#pending,
+        this.#hover,
+        this.#electricalOverlay?.padColors.get(key),
+      );
       pad.material.color.set(state.color);
       pad.material.opacity = state.opacity;
       pad.marker.scale.setScalar(state.scale);
@@ -708,7 +742,11 @@ export class WiringLayer {
         attachedInvMatrix: new Matrix4(),
         attachedLocalKey: '',
       };
-      paintWire(wire, connection.id === this.#selectedWire);
+      paintWire(
+        wire,
+        connection.id === this.#selectedWire,
+        this.#electricalOverlay?.wireColors.get(connection.id),
+      );
       this.#wires.set(connection.id, wire);
       this.#pickables.push(mesh, hit);
     }
@@ -770,20 +808,37 @@ function padState(
   endpoint: Scene3DContactEndpoint,
   pending: Scene3DContactEndpoint | undefined,
   hover: Scene3DContactEndpoint | undefined,
+  overlayColor?: string,
 ): { readonly color: string; readonly opacity: number; readonly scale: number } {
   if (sameEndpoint(endpoint, pending)) {
     return { color: HIGHLIGHT_COLOR, opacity: PAD_PENDING_OPACITY, scale: 1.32 };
   }
   if (sameEndpoint(endpoint, hover)) {
-    return { color: HOVER_COLOR, opacity: PAD_HOVER_OPACITY, scale: 1.22 };
+    return { color: overlayColor ?? HOVER_COLOR, opacity: PAD_HOVER_OPACITY, scale: 1.28 };
+  }
+  if (overlayColor !== undefined) {
+    return { color: overlayColor, opacity: 0.94, scale: 1.08 };
   }
   return { color: PAD_COLOR, opacity: PAD_IDLE_OPACITY, scale: 1 };
 }
 
-function paintWire(wire: Wire, highlight: boolean): void {
+function paintWire(wire: Wire, highlight: boolean, overlay?: WiringElectricalWireStyle): void {
   const material = wire.mesh.material as MeshPhysicalMaterial;
-  material.color.set(highlight ? HIGHLIGHT_COLOR : (wire.connection.color ?? WIRE_COLOR));
-  material.emissive.set(highlight ? '#2b6f86' : '#000000');
+  if (highlight) {
+    material.color.set(HIGHLIGHT_COLOR);
+    material.emissive.set('#2b6f86');
+    material.emissiveIntensity = 1;
+    return;
+  }
+  if (overlay !== undefined) {
+    material.color.set(overlay.color);
+    material.emissive.set(overlay.emissive ?? '#000000');
+    material.emissiveIntensity = overlay.emissiveIntensity ?? 0.35;
+    return;
+  }
+  material.color.set(wire.connection.color ?? WIRE_COLOR);
+  material.emissive.set('#000000');
+  material.emissiveIntensity = 1;
 }
 
 /** Cheap transform signature so wires re-route when any instance moves. */

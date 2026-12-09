@@ -109,6 +109,7 @@ export type {
   HeadlessRuntime,
   HeadlessRuntimeOptions,
   HeadlessRuntimePhysicsHooks,
+  RuntimePinSample,
   RuntimeState,
 } from './runtime.js';
 export { createHeadlessRuntime, FusedRuntimeError } from './runtime.js';

@@ -32,7 +32,7 @@ import { applyPose, readPose, type RenderScene, type Scene3DLiveControl } from '
 import { stepKnobDetent, stepKnobDrag } from './controls';
 import { findPlacement, type PlacementKind } from './placement';
 import { DebugOverlay, type DebugOverlayLayers } from './debug-overlay';
-import { WiringLayer, WIRE_STUB_MM } from './wiring';
+import { WiringLayer, WIRE_STUB_MM, type WiringElectricalOverlay } from './wiring';
 
 export type Scene3DTool = 'select' | 'translate' | 'rotate' | 'wire';
 export type Scene3DCamera = 'perspective' | 'top';
@@ -149,6 +149,7 @@ export function createViewport(
       }
     | undefined;
   let runInteraction = false;
+  let probeMode = false;
   let controlsEnabled = false;
   let hoveredControl:
     { readonly control: Scene3DLiveControl; readonly anchorWorld: Vector3 } | undefined;
@@ -346,8 +347,12 @@ export function createViewport(
     }
     if (canvas.style.cursor !== '') canvas.style.cursor = '';
   }
+  function pointerLocal(client: Vector2): { readonly x: number; readonly y: number } {
+    const rect = canvas.getBoundingClientRect();
+    return { x: client.x - rect.left, y: client.y - rect.top };
+  }
   function emitControlHover(control: Scene3DLiveControl, anchorWorld: Vector3, active: boolean) {
-    const pt = screenPoint(anchorWorld);
+    const pt = pointer !== undefined ? pointerLocal(pointer) : screenPoint(anchorWorld);
     actions.hoverControl?.({
       instanceId: control.instanceId,
       controlId: control.control.id,
@@ -518,18 +523,18 @@ export function createViewport(
   }
 
   function hoverContact(endpoint: Scene3DContactEndpoint | undefined, fallback?: Vector2) {
+    if (endpoint !== undefined && fallback !== undefined) {
+      const pt = pointerLocal(fallback);
+      actions.hover(endpoint, pt.x, pt.y);
+      return;
+    }
     const position = endpoint === undefined ? undefined : wiring.contactPosition(endpoint);
     if (position !== undefined) {
       const screen = screenPoint(position);
       actions.hover(endpoint, screen.x, screen.y);
       return;
     }
-    const rect = canvas.getBoundingClientRect();
-    actions.hover(
-      endpoint,
-      fallback === undefined ? 0 : fallback.x - rect.left,
-      fallback === undefined ? 0 : fallback.y - rect.top,
-    );
+    actions.hover(endpoint, 0, 0);
   }
 
   function updatePlacement() {
@@ -554,8 +559,8 @@ export function createViewport(
       wiring.setDraft(undefined);
       wiring.setPending(undefined);
     }
-    wiring.setPadsVisible(mode === 'wire');
-    if (mode !== 'wire' && (hovered !== undefined || hoveredWire !== undefined)) {
+    wiring.setPadsVisible(mode === 'wire' || probeMode);
+    if (mode !== 'wire' && !probeMode && (hovered !== undefined || hoveredWire !== undefined)) {
       hovered = undefined;
       hoveredWire = undefined;
       wiring.setHover(undefined);
@@ -564,6 +569,25 @@ export function createViewport(
     }
     attachHandles();
     invalidate();
+  }
+
+  function setProbeMode(enabled: boolean) {
+    if (probeMode === enabled) return;
+    probeMode = enabled;
+    wiring.setPadsVisible(tool === 'wire' || probeMode);
+    if (!probeMode) {
+      hovered = undefined;
+      hoveredWire = undefined;
+      wiring.setHover(undefined);
+      actions.hover(undefined, 0, 0);
+      actions.hoverWire(undefined, 0, 0);
+      canvas.style.cursor = '';
+    }
+    invalidate();
+  }
+
+  function setElectricalOverlay(overlay: WiringElectricalOverlay | undefined) {
+    wiring.setElectricalOverlay(overlay);
   }
 
   function setWiring(
@@ -846,8 +870,8 @@ export function createViewport(
         hoveredWire = target.id;
         wiring.setHover(undefined);
         actions.hover(undefined, 0, 0);
-        const screen = screenPoint(target.point);
-        actions.hoverWire(target.id, screen.x, screen.y);
+        const cursor = pointerLocal(point);
+        actions.hoverWire(target.id, cursor.x, cursor.y);
         actions.selectWire(target.id);
       } else {
         hovered = undefined;
@@ -923,13 +947,23 @@ export function createViewport(
       clearHoveredControl();
       return;
     }
-    if (tool !== 'wire' || displayed === undefined) return;
+    if ((tool !== 'wire' && !probeMode) || displayed === undefined) return;
     pointRay(pointer);
     const target = wiring.pick(picks);
     const endpoint = target?.kind === 'contact' ? target.endpoint : undefined;
-    const wire = pending === undefined && target?.kind === 'wire' ? target.id : undefined;
+    const wire =
+      (pending === undefined || probeMode) && target?.kind === 'wire' ? target.id : undefined;
+    const cursor = pointerLocal(pointer);
+    if (probeMode) {
+      canvas.style.cursor = target !== undefined ? 'crosshair' : '';
+    }
     if (sameContact(endpoint, hovered) && wire === hoveredWire) {
-      if (drawing()) refreshDraft();
+      if (endpoint !== undefined) {
+        hoverContact(endpoint, pointer);
+      } else if (wire !== undefined) {
+        actions.hoverWire(wire, cursor.x, cursor.y);
+      }
+      if (tool === 'wire' && drawing()) refreshDraft();
       return;
     }
     hovered = endpoint;
@@ -940,13 +974,12 @@ export function createViewport(
       hoverContact(endpoint, pointer);
     } else if (wire !== undefined && target !== undefined) {
       actions.hover(undefined, 0, 0);
-      const screen = screenPoint(target.point);
-      actions.hoverWire(wire, screen.x, screen.y);
+      actions.hoverWire(wire, cursor.x, cursor.y);
     } else {
       actions.hover(undefined, 0, 0);
       actions.hoverWire(undefined, 0, 0);
     }
-    if (drawing()) refreshDraft();
+    if (tool === 'wire' && drawing()) refreshDraft();
     invalidate();
   }
   function doubleClick(event: MouseEvent) {
@@ -1077,6 +1110,8 @@ export function createViewport(
     setDebugLayers,
     setPhysicsDebug,
     setRunInteraction,
+    setProbeMode,
+    setElectricalOverlay,
     setControlsEnabled,
     setFloorY,
     dispose() {
