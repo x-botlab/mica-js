@@ -39,8 +39,8 @@ async function refresh() {
     powerPill.classList.toggle('is-on', Boolean(state.powered));
     imuPill.textContent = state.imuValid ? 'I2C 正常' : 'IMU 等待';
     imuPill.classList.toggle('is-on', Boolean(state.imuValid));
-    activePill.textContent = state.active ? '平衡中' : '待机';
-    activePill.classList.toggle('is-on', Boolean(state.active));
+    activePill.textContent = state.inReset ? '复位中' : state.active ? '平衡中' : '待机';
+    activePill.classList.toggle('is-on', !state.inReset && Boolean(state.active));
     if (toggle instanceof HTMLInputElement && document.activeElement !== toggle) {
       toggle.checked = Boolean(state.balanceEnabled);
     }

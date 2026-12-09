@@ -86,6 +86,14 @@
           "type": "null"
         }
       },
+      "setResetPressed": {
+        "params": {
+          "type": "boolean"
+        },
+        "returns": {
+          "type": "null"
+        }
+      },
       "getControllerState": {
         "params": {
           "type": "null"
@@ -122,6 +130,9 @@
             },
             "rightTorque": {
               "type": "number"
+            },
+            "inReset": {
+              "type": "boolean"
             }
           }
         }

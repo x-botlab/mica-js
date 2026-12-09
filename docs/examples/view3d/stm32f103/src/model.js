@@ -37,6 +37,7 @@ export function create(ctx) {
   let rightTorque = 0;
   let lastSentOutL = -1;
   let lastSentOutR = -1;
+  let resetHeld = false;
   let stepIndex = 0;
 
   function setLedMask(next) {
@@ -76,12 +77,22 @@ export function create(ctx) {
       allowI2cPoll && powered && balanceEnabled && stepIndex % I2C_POLL_EVERY_STEPS === 0;
     stepIndex += 1;
 
+    if (resetHeld) {
+      resetMotionState();
+      if (lastSentOutL !== -1 || lastSentOutR !== -1) {
+        lastSentOutL = -1;
+        lastSentOutR = -1;
+      }
+      if (!manualLed && hasPowerUpdate) setLedMask(powered ? 2 : 0);
+      return;
+    }
+
     if (!powered) {
       resetMotionState();
       if (lastSentOutL !== -1 || lastSentOutR !== -1) {
         lastSentOutL = -1;
         lastSentOutR = -1;
-        ctx.inputs.hostCmd.send({ outL: -1, outR: -1, readImu: false });
+        ctx.inputs.hostCmd.send({ outL: -1, outR: -1, readImu: false, resetHeld: false });
       }
       if (!manualLed && hasPowerUpdate) setLedMask(0);
       return;
@@ -111,7 +122,7 @@ export function create(ctx) {
       ) {
         lastSentOutL = nextOut;
         lastSentOutR = nextOut;
-        ctx.inputs.hostCmd.send({ outL: nextOut, outR: nextOut, readImu });
+        ctx.inputs.hostCmd.send({ outL: nextOut, outR: nextOut, readImu, resetHeld: false });
       }
       setLedMask(active ? 3 : 2);
     } else {
@@ -121,7 +132,7 @@ export function create(ctx) {
       if (readImu || lastSentOutL !== 1.65 || lastSentOutR !== 1.65) {
         lastSentOutL = 1.65;
         lastSentOutR = 1.65;
-        ctx.inputs.hostCmd.send({ outL: 1.65, outR: 1.65, readImu });
+        ctx.inputs.hostCmd.send({ outL: 1.65, outR: 1.65, readImu, resetHeld: false });
       }
       setLedMask(2);
     }
@@ -140,6 +151,22 @@ export function create(ctx) {
         stepControl(false);
         return null;
       },
+      setResetPressed(value) {
+        const next = Boolean(value);
+        if (next === resetHeld) return null;
+        resetHeld = next;
+        stepIndex = 0;
+        lastSentOutL = -1;
+        lastSentOutR = -1;
+        if (next) {
+          resetMotionState();
+          encLCount = 0;
+          encRCount = 0;
+          if (!manualLed) setLedMask(powered ? 2 : 0);
+        }
+        ctx.inputs.hostCmd.send({ outL: -1, outR: -1, readImu: false, resetHeld: next });
+        return null;
+      },
       getControllerState: () => ({
         powered,
         balanceEnabled,
@@ -151,6 +178,7 @@ export function create(ctx) {
         encRCount,
         leftTorque,
         rightTorque,
+        inReset: resetHeld,
       }),
     },
     sync(batch) {

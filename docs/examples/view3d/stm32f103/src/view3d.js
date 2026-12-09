@@ -149,11 +149,28 @@ export async function create(ctx) {
     initialIntensity: 0.35,
   });
 
+  const resetBtn = ctx.addControl({
+    kind: 'button',
+    id: 'reset',
+    label: '复位 (REST)',
+    body: 'pcb',
+    node: 'KEY2/Part_KEY2_2',
+    pose: { positionMm: [-13.97, 3.4, 2.16], orientation: IDENTITY },
+    travelMm: [0, -0.75, 0],
+    radiusMm: 3.6,
+    formatValue: (v) => (v >= 0.5 ? '按下复位 (RST=0V)' : '松开 (RST=3.3V)'),
+  });
+
   return {
     async initialize({ model, track }) {
       const changes = model?.events.onDidLed;
       const get = model?.methods.getLedState;
       if (!changes || !get) throw new Error('STM32F103 LED model is unavailable');
+      track(
+        resetBtn.onDidChange(({ value }) => {
+          void model?.methods.setResetPressed?.(value >= 0.5);
+        }),
+      );
       const show = (mask) => {
         if (typeof mask !== 'number') throw new Error('Expected a numeric LED mask');
         led1.set(mask & 1 ? 1 : 0);

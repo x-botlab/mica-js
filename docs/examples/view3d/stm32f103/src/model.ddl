@@ -47,6 +47,7 @@ device Stm32F103CoreBoard() {
     outL: number;
     outR: number;
     readImu: bool;
+    resetHeld: bool;
   }
 
   record ImuRead {
@@ -61,7 +62,7 @@ device Stm32F103CoreBoard() {
   output channel encRCountOut: number(capacity: 64, overflow: Overflow.drop_oldest);
   output channel imuRead: ImuRead(capacity: 64, overflow: Overflow.drop_oldest);
 
-  state latestDrive: HostCmd = { outL: -1, outR: -1, readImu: false };
+  state latestDrive: HostCmd = { outL: -1, outR: -1, readImu: false, resetHeld: false };
   state encLPrev: number = -1;
   state encRPrev: number = -1;
   state encLCount: number = 0;
@@ -95,7 +96,7 @@ device Stm32F103CoreBoard() {
   fn sdaRel() { B7.intent <- []; }
 
   fn updateEncL() {
-    if !isPowered() {
+    if !isPowered() || latestDrive.resetHeld {
       encLPrev = -1;
       return;
     }
@@ -120,7 +121,7 @@ device Stm32F103CoreBoard() {
   }
 
   fn updateEncR() {
-    if !isPowered() {
+    if !isPowered() || latestDrive.resetHeld {
       encRPrev = -1;
       return;
     }
@@ -145,7 +146,7 @@ device Stm32F103CoreBoard() {
   }
 
   fn applyMotors() {
-    if !isPowered() {
+    if !isPowered() || latestDrive.resetHeld {
       A6.intent <- [];
       A7.intent <- [];
       return;
@@ -170,6 +171,36 @@ device Stm32F103CoreBoard() {
     }
   }
 
+  fn applyReset() {
+    if !isPowered() {
+      if latestDrive.resetHeld {
+        RST.intent <- [resistor(to: REF_0V, resistance: 20)];
+      } else {
+        RST.intent <- [];
+      }
+      return;
+    }
+    if latestDrive.resetHeld {
+      RST.intent <- [resistor(to: REF_0V, resistance: 20)];
+      A6.intent <- [];
+      A7.intent <- [];
+      sclRel();
+      sdaRel();
+      encLPrev = -1;
+      encRPrev = -1;
+      if encLCount != 0 {
+        encLCount = 0;
+        encLCountOut.send(0);
+      }
+      if encRCount != 0 {
+        encRCount = 0;
+        encRCountOut.send(0);
+      }
+    } else {
+      RST.intent <- [resistor(to: REF_3V3, resistance: 10000)];
+    }
+  }
+
   fn applyPower() {
     const ok = isPowered();
     if !powerInit || ok != lastPowered {
@@ -179,11 +210,13 @@ device Stm32F103CoreBoard() {
     }
     if ok {
       V3V3.intent <- [resistor(to: REF_3V3, resistance: 1)];
+      applyReset();
       applyMotors();
       updateEncL();
       updateEncR();
     } else {
       V3V3.intent <- [];
+      applyReset();
       A6.intent <- [];
       A7.intent <- [];
       sclRel();
@@ -197,8 +230,9 @@ device Stm32F103CoreBoard() {
     applyPower();
     loop {
       latestDrive = await hostCmd.receive();
+      applyReset();
       applyMotors();
-      if latestDrive.readImu && isPowered() {
+      if latestDrive.readImu && isPowered() && !latestDrive.resetHeld {
         sclRel();
         sdaRel();
         if !isHigh(B6.sample.voltage) || !isHigh(B7.sample.voltage) {

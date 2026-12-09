@@ -61,7 +61,6 @@ const _discardScale = new Vector3();
 const _meshBox = new Box3();
 const _ctrlAxis = new Vector3();
 const _ctrlQuat = new Quaternion();
-const _ctrlOffset = new Vector3();
 const _ledBox = new Box3();
 const _ledCenter = new Vector3();
 const _ledColor = new Color();
@@ -103,7 +102,7 @@ export interface Scene3DLiveControl {
 
 interface PendingControlEntry {
   readonly live: Scene3DLiveControl;
-  bind(visualTarget: Object3D | undefined): void;
+  bind(visualTarget: Object3D | undefined, ownerRoot?: Object3D): void;
   readonly hitArea: Mesh | undefined;
 }
 
@@ -530,6 +529,7 @@ export class RenderScene implements View3DRenderScene {
     let visualTarget: Object3D | undefined;
     let basePosition: Vector3 | undefined;
     let baseQuaternion: Quaternion | undefined;
+    let travelScale: readonly [number, number, number] = [1, 1, 1];
 
     const applyVisual = () => {
       if (
@@ -549,9 +549,11 @@ export class RenderScene implements View3DRenderScene {
         }
       } else {
         const travel = control.travelMm ?? [0, 0, 0];
-        visualTarget.position
-          .copy(basePosition)
-          .addScaledVector(_ctrlOffset.set(...travel), currentValue);
+        visualTarget.position.set(
+          basePosition.x + travel[0] * travelScale[0] * currentValue,
+          basePosition.y + travel[1] * travelScale[1] * currentValue,
+          basePosition.z + travel[2] * travelScale[2] * currentValue,
+        );
       }
       this.invalidate();
     };
@@ -597,11 +599,24 @@ export class RenderScene implements View3DRenderScene {
     frame.controls.push({
       live,
       hitArea,
-      bind(target) {
+      bind(target, ownerRoot) {
         visualTarget = target;
         if (target !== undefined) {
           basePosition = target.position.clone();
           baseQuaternion = target.quaternion.clone();
+          let sx = 1;
+          let sy = 1;
+          let sz = 1;
+          for (let cur = target.parent; cur !== null && cur !== ownerRoot; cur = cur.parent) {
+            sx *= cur.scale.x;
+            sy *= cur.scale.y;
+            sz *= cur.scale.z;
+          }
+          travelScale = [
+            Math.abs(sx) > 1e-6 ? 1 / sx : 1,
+            Math.abs(sy) > 1e-6 ? 1 / sy : 1,
+            Math.abs(sz) > 1e-6 ? 1 / sz : 1,
+          ];
           applyVisual();
         }
       },
@@ -678,9 +693,21 @@ export class RenderScene implements View3DRenderScene {
       parent.add(anchor);
       frame.contacts.set(contact.id, holder);
     }
-    const resolveNamedNode = (name: string): Object3D | undefined =>
-      frame.nodes.find((entry) => entry.node.userData.view3dNodeId === name)?.node ??
-      frame.root.getObjectByName(name);
+    const resolveNamedNode = (name: string): Object3D | undefined => {
+      if (name.includes('/')) {
+        let cursor: Object3D | undefined = frame.root;
+        for (const seg of name.split('/')) {
+          if (seg === '') continue;
+          cursor = cursor.getObjectByName(seg);
+          if (cursor === undefined) return undefined;
+        }
+        return cursor;
+      }
+      return (
+        frame.nodes.find((entry) => entry.node.userData.view3dNodeId === name)?.node ??
+        frame.root.getObjectByName(name)
+      );
+    };
     for (const entry of frame.controls) {
       const body = entry.live.control.body;
       const parent = body === undefined ? frame.root : frame.bodies.get(body);
@@ -693,7 +720,7 @@ export class RenderScene implements View3DRenderScene {
       if (entry.live.control.node !== undefined && visualTarget === undefined) {
         throw new Error(`找不到控件 ${entry.live.control.id} 关联节点 ${entry.live.control.node}`);
       }
-      entry.bind(visualTarget);
+      entry.bind(visualTarget, parent);
       if (visualTarget !== undefined) {
         this.#controlLookup.set(visualTarget, entry.live);
       }

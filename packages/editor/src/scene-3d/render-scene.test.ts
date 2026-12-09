@@ -475,4 +475,52 @@ describe('RenderScene controls and unified LEDs', () => {
 
     scene.dispose();
   });
+
+  it('resolves slash-delimited GLB child paths and scales button travelMm under scale=1000 parents', () => {
+    const scene = new RenderScene(vi.fn());
+    const ctrl = scene.addControl('board', {
+      kind: 'button',
+      id: 'reset',
+      body: 'pcb',
+      node: 'KEY2/Part_KEY2_2',
+      pose: { positionMm: [-14, 3.4, 2.1], orientation: IDENTITY },
+      travelMm: [0, -0.75, 0],
+      radiusMm: 3.6,
+    });
+
+    const glbRoot = new Group();
+    glbRoot.scale.setScalar(1000);
+    const key1 = new Group();
+    key1.name = 'KEY1';
+    const key1Cap = new Mesh(new BoxGeometry(0.002, 0.001, 0.002), new MeshBasicMaterial());
+    key1Cap.name = 'Part_KEY2_2';
+    key1.add(key1Cap);
+    const key2 = new Group();
+    key2.name = 'KEY2';
+    const key2Cap = new Mesh(new BoxGeometry(0.002, 0.001, 0.002), new MeshBasicMaterial());
+    key2Cap.name = 'Part_KEY2_2';
+    key2Cap.position.set(0, 0.002, 0);
+    key2.add(key2Cap);
+    glbRoot.add(key1, key2);
+    scene.instance('board')!.add(glbRoot);
+
+    scene.place(
+      makePlacement('board', {
+        bodies: [
+          { id: 'pcb', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+        ],
+      }),
+    );
+
+    const live = scene.pickControl(key2Cap);
+    expect(live?.control.id).toBe('reset');
+    expect(scene.pickControl(key1Cap)).toBeUndefined();
+
+    live!.applyUserValue(1);
+    expect(ctrl.value).toBe(1);
+    expect(key2Cap.position.y).toBeCloseTo(0.002 - 0.00075, 6);
+    expect(key1Cap.position.y).toBe(0);
+
+    scene.dispose();
+  });
 });
