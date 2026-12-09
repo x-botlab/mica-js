@@ -59,13 +59,22 @@ export function recordWritePath(jit, frame, start, loop, policy = defaultTracePo
   return recordPath(jit, frame, start, loop ? 'write-loop' : 'write', policy);
 }
 
-// Prove one stationary round. Only the service clock may change between rounds.
+const negateOp = {
+  '<': '>=',
+  '>=': '<',
+  '<=': '>',
+  '>': '<=',
+  '===': '!==',
+  '!==': '===',
+};
+
+// Prove one stationary round. Only the service clock (and optional single induction counter) may change between rounds.
 export function recordPollingPath(jit, frame, start, policy = defaultTracePolicy) {
   const elapsed = jit.traceHints?.timing?.elapsed ?? jit.options.directTiming?.service?.elapsed;
   return recordPath(jit, frame, start, 'poll', policy, jit.directLayout.states.get(elapsed));
 }
 
-function recordPath(jit, frame, start, mode, policy, pendingSlot) {
+function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
   // A model with a callable admission predicate needs ordinary dispatch to re-evaluate it.
   if (jit.options.directTiming?.blocked) throw decline;
   const polling = mode === 'poll';
@@ -83,7 +92,6 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
   const pcSlot = layout.states.get(jit.options.pc);
   const destination = layout.memories.get(hints?.writes?.destination);
   const storedBanks = new Set();
-  let readsMemory = false;
   let elapsed = 0,
     work = 0;
 
@@ -102,8 +110,116 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
       prefix.push({ line: `if (!(${src})) return ${loop && !polling ? 'rounds' : '0'};`, inputs });
     }
   }
+  function guardSafe(v) {
+    if (!Number.isSafeInteger(v.value)) throw decline;
+    if (!v.constant) guard(`Number.isSafeInteger(${v.src})`, v);
+  }
+  function boundSafe(v) {
+    const d = v.indStep;
+    if (!d) return;
+    if (!Number.isSafeInteger(d)) throw decline;
+    guardSafe(v);
+    if (d > 0) {
+      prefix.push({
+        line: `rounds = Math.min(rounds, Math.floor((Number.MAX_SAFE_INTEGER - Math.max(0, ${v.src})) / ${d}) + 1);`,
+        inputs: [v],
+      });
+    } else {
+      prefix.push({
+        line: `rounds = Math.min(rounds, Math.floor((Math.min(0, ${v.src}) - Number.MIN_SAFE_INTEGER) / ${-d}) + 1);`,
+        inputs: [v],
+      });
+    }
+  }
+  function boundInterval(v, lo, hi) {
+    if (!Number.isSafeInteger(v.value) || v.value < lo || v.value > hi) throw decline;
+    guard(`Number.isSafeInteger(${v.src}) && ${v.src} >= ${lo} && ${v.src} <= ${hi}`, v);
+    const d = v.indStep;
+    if (!d) return;
+    if (d > 0) {
+      prefix.push({
+        line: `rounds = Math.min(rounds, Math.floor((${hi} - ${v.src}) / ${d}) + 1);`,
+        inputs: [v],
+      });
+    } else {
+      prefix.push({
+        line: `rounds = Math.min(rounds, Math.floor((${v.src} - ${lo}) / ${-d}) + 1);`,
+        inputs: [v],
+      });
+    }
+  }
+  function constSignBit(v) {
+    if (v.clock) throw decline;
+    if (v.bitOp) {
+      const left = constSignBit(v.left);
+      const right = constSignBit(v.right);
+      const n =
+        v.bitOp === '&'
+          ? left.value & right.value
+          : v.bitOp === '|'
+            ? left.value | right.value
+            : left.value ^ right.value;
+      return left.constant && right.constant
+        ? literal(n)
+        : expr(`(${left.src} ${v.bitOp} ${right.src})`, n, [left, right]);
+    }
+    if (v.indStep) {
+      const half = 0x80000000;
+      const lo = Math.floor(v.value / half) * half;
+      const hi = lo + half - 1;
+      if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi)) throw decline;
+      boundInterval(v, lo, hi);
+      return literal(v.value & 0x80000000);
+    }
+    if (typeof v.value !== 'number') throw decline;
+    return v.constant ? literal(v.value & 0x80000000) : expr(`(${v.src} & 0x80000000)`, v.value & 0x80000000, [v]);
+  }
+  function boundCompare(a, b, token, outcome) {
+    const da = a.indStep ?? 0;
+    const db = b.indStep ?? 0;
+    const d = da - db;
+    guardSafe(a);
+    guardSafe(b);
+    if (d === 0) {
+      return a.constant && b.constant
+        ? literal(outcome)
+        : expr(`(${a.src} ${token} ${b.src})`, outcome, [a, b]);
+    }
+    const eff = outcome ? token : negateOp[token];
+    if (eff === '===') throw decline;
+    if (!Number.isSafeInteger(a.value - b.value)) throw decline;
+    guard(`Number.isSafeInteger(${a.src} - ${b.src}) && (${a.src} ${eff} ${b.src})`, a, b);
+    if (eff === '<' && d > 0) {
+      prefix.push({
+        line: `rounds = Math.min(rounds, Math.ceil((${b.src} - ${a.src}) / ${d}));`,
+        inputs: [a, b],
+      });
+    } else if (eff === '<=' && d > 0) {
+      prefix.push({
+        line: `rounds = Math.min(rounds, Math.floor((${b.src} - ${a.src}) / ${d}) + 1);`,
+        inputs: [a, b],
+      });
+    } else if (eff === '>' && d < 0) {
+      prefix.push({
+        line: `rounds = Math.min(rounds, Math.ceil((${a.src} - ${b.src}) / ${-d}));`,
+        inputs: [a, b],
+      });
+    } else if (eff === '>=' && d < 0) {
+      prefix.push({
+        line: `rounds = Math.min(rounds, Math.floor((${a.src} - ${b.src}) / ${-d}) + 1);`,
+        inputs: [a, b],
+      });
+    } else if (eff === '!==') {
+      const delta = expr(`(${b.src} - ${a.src})`, b.value - a.value, [a, b]);
+      prefix.push({
+        line: `if (${d > 0 ? `${delta.src} > 0` : `${delta.src} < 0`} && ${delta.src} % ${d} === 0) rounds = Math.min(rounds, ${delta.src} / ${d});`,
+        inputs: [delta],
+      });
+    }
+    return literal(outcome);
+  }
   function branch(v) {
-    if (typeof v.value !== 'boolean') throw decline;
+    if (v.bitOp || v.indStep || typeof v.value !== 'boolean') throw decline;
     if (!v.constant) guard(v.value ? v.src : '!' + v.src, v);
     return v.value;
   }
@@ -114,7 +230,11 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
       if (typeof value !== 'boolean' && !Number.isFinite(value)) throw decline;
       const input = expr(`S[${slot}]`, value, [], slot);
       if (polling && slot === pendingSlot) input.clock = true;
-      if (loop && (slot === clockSlot || typeof value === 'boolean')) {
+      if (polling && induction && slot === induction.slot) {
+        guardSafe(input);
+        input.indStep = induction.step;
+        state.set(slot, input);
+      } else if (loop && (slot === clockSlot || typeof value === 'boolean')) {
         const sampled = literal(value);
         guard(`${input.src} === ${sampled.src}`, input);
         state.set(slot, sampled);
@@ -125,10 +245,13 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
   function write(slot, value) {
     if (
       slot === undefined ||
+      value.bitOp ||
       !(typeof value.value === 'number' || typeof value.value === 'boolean')
     )
       throw decline;
+    if (polling && value.clock && value.indStep) throw decline;
     if (polling && value.clock && slot !== pendingSlot) throw decline;
+    if (polling && value.indStep && slot !== induction?.slot) throw decline;
     if (frame.blockedStates[slot >>> 5] & (1 << (slot & 31))) throw decline;
     state.set(slot, value);
     writes.set(slot, value);
@@ -235,36 +358,134 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
               evaluate.set(token, fn);
             }
             const n = fn(a.value, b.value);
-            result =
-              a.constant && b.constant
-                ? literal(n)
-                : expr(`(${a.src} ${token} ${b.src})`, n, [a, b]);
-            if (polling && (a.clock || b.clock)) {
-              // A clock expression is P + k. Its only allowed observations are
-              // integer threshold comparisons, which can change truth once.
-              if (token === '+' && !(a.clock && b.clock)) {
-                result.clock = true;
-                guard(
-                  `Number.isSafeInteger(${a.src}) && Number.isSafeInteger(${b.src}) && ${a.src} >= 0 && ${b.src} >= 0 && ${result.src} <= Number.MAX_SAFE_INTEGER - windowPs`,
-                  a,
-                  b,
-                  result,
-                );
-              } else if (a.clock && !b.clock && (token === '>=' || token === '<')) {
-                guard(`Number.isSafeInteger(${b.src}) && ${b.src} >= 0`, b);
-                prefix.push({
-                  line: `if (${a.src} < ${b.src}) rounds = Math.min(rounds, Math.ceil((${b.src} - ${a.src}) / period));`,
-                  inputs: [a, b],
-                });
-              } else throw decline;
+            if (polling && (a.indStep || b.indStep || a.bitOp || b.bitOp)) {
+              if (a.clock || b.clock || typeof a.value !== 'number' || typeof b.value !== 'number')
+                throw decline;
+              if (token === '&' && ((a.constant && a.value === 0x80000000) || (b.constant && b.value === 0x80000000))) {
+                result = constSignBit(a.constant && a.value === 0x80000000 ? b : a);
+              } else if (token === '&' || token === '|' || token === '^') {
+                const maskSide =
+                  !a.bitOp && !b.bitOp && token === '&'
+                    ? b.constant && !b.indStep && a.indStep
+                      ? { x: a, m: b.value }
+                      : a.constant && !a.indStep && b.indStep
+                        ? { x: b, m: a.value }
+                        : undefined
+                    : undefined;
+                if (
+                  maskSide &&
+                  Number.isInteger(maskSide.m) &&
+                  maskSide.m > 0 &&
+                  maskSide.m <= 0xffffffff &&
+                  (maskSide.m === 0xffffffff || ((maskSide.m + 1) & maskSide.m) === 0)
+                ) {
+                  const mod = maskSide.m + 1;
+                  const x = maskSide.x;
+                  if (!Number.isSafeInteger(x.value)) throw decline;
+                  const bucket = Math.floor(x.value / mod) * mod;
+                  boundInterval(x, bucket, bucket + maskSide.m);
+                  const resVal = x.value - bucket;
+                  if (bucket === 0) result = { value: resVal, src: x.src, indStep: x.indStep };
+                  else {
+                    result = expr(`(${x.src} - (${bucket}))`, resVal, [x]);
+                    result.indStep = x.indStep;
+                  }
+                } else {
+                  result = { value: n, bitOp: token, left: a, right: b };
+                }
+              } else if (a.bitOp || b.bitOp) {
+                throw decline;
+              } else if (token === '>>>' && a.indStep && b.constant && b.value === 0) {
+                if (!Number.isSafeInteger(a.value)) throw decline;
+                const bucket = Math.floor(a.value / 0x100000000) * 0x100000000;
+                boundInterval(a, bucket, bucket + 0xffffffff);
+                const resVal = a.value - bucket;
+                if (bucket === 0) result = { value: resVal, src: a.src, indStep: a.indStep };
+                else {
+                  result = expr(`(${a.src} - (${bucket}))`, resVal, [a]);
+                  result.indStep = a.indStep;
+                }
+              } else if (token === '+' || token === '-') {
+                const da = a.indStep ?? 0;
+                const db = b.indStep ?? 0;
+                const d = token === '+' ? da + db : da - db;
+                if (!Number.isSafeInteger(n) || !Number.isSafeInteger(d)) throw decline;
+                guardSafe(a);
+                guardSafe(b);
+                result = expr(`(${a.src} ${token} ${b.src})`, n, [a, b]);
+                if (d !== 0) {
+                  result.indStep = d;
+                  boundSafe(result);
+                }
+              } else if (
+                token === '*' &&
+                ((a.indStep && b.constant && Number.isSafeInteger(b.value)) ||
+                  (b.indStep && a.constant && Number.isSafeInteger(a.value)))
+              ) {
+                const d = (a.indStep ?? 0) * b.value + (b.indStep ?? 0) * a.value;
+                if (!Number.isSafeInteger(n) || !Number.isSafeInteger(d)) throw decline;
+                guardSafe(a);
+                guardSafe(b);
+                result = expr(`(${a.src} * ${b.src})`, n, [a, b]);
+                if (d !== 0) {
+                  result.indStep = d;
+                  boundSafe(result);
+                }
+              } else if (
+                token === '<' ||
+                token === '<=' ||
+                token === '>' ||
+                token === '>=' ||
+                token === '===' ||
+                token === '!=='
+              ) {
+                result = boundCompare(a, b, token, n);
+              } else {
+                throw decline;
+              }
+            } else {
+              result =
+                a.constant && b.constant
+                  ? literal(n)
+                  : expr(`(${a.src} ${token} ${b.src})`, n, [a, b]);
+              if (polling && (a.clock || b.clock)) {
+                // A clock expression is P + k. Its only allowed observations are
+                // integer threshold comparisons, which can change truth once.
+                if (token === '+' && !(a.clock && b.clock)) {
+                  result.clock = true;
+                  guard(
+                    `Number.isSafeInteger(${a.src}) && Number.isSafeInteger(${b.src}) && ${a.src} >= 0 && ${b.src} >= 0 && ${result.src} <= Number.MAX_SAFE_INTEGER - windowPs`,
+                    a,
+                    b,
+                    result,
+                  );
+                } else if (a.clock && !b.clock && (token === '>=' || token === '<')) {
+                  guard(`Number.isSafeInteger(${b.src}) && ${b.src} >= 0`, b);
+                  prefix.push({
+                    line: `if (${a.src} < ${b.src}) rounds = Math.min(rounds, Math.ceil((${b.src} - ${a.src}) / period));`,
+                    inputs: [a, b],
+                  });
+                } else throw decline;
+              }
             }
             break;
           }
           case 'unary': {
             const token = { negate: '-', not: '!', bitNot: '~' }[op.operator];
-            if (!token || v.clock) throw decline;
-            const n = token === '-' ? -v.value : token === '!' ? !v.value : ~v.value;
-            result = v.constant ? literal(n) : expr(`(${token}${v.src})`, n, [v]);
+            if (!token || v.clock || v.bitOp) throw decline;
+            if (v.indStep) {
+              if (token !== '-') throw decline;
+              const n = -v.value;
+              const d = -v.indStep;
+              if (!Number.isSafeInteger(n) || !Number.isSafeInteger(d)) throw decline;
+              guardSafe(v);
+              result = expr(`(-${v.src})`, n, [v]);
+              result.indStep = d;
+              boundSafe(result);
+            } else {
+              const n = token === '-' ? -v.value : token === '!' ? !v.value : ~v.value;
+              result = v.constant ? literal(n) : expr(`(${token}${v.src})`, n, [v]);
+            }
             break;
           }
           case 'if': {
@@ -295,13 +516,13 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
             result = v;
             break;
           case 'isNone':
-            if (v.clock) throw decline;
+            if (v.clock || v.indStep || v.bitOp) throw decline;
             result = v.constant
               ? literal(v.value === null)
               : expr(`${v.src} === null`, v.value === null, [v]);
             break;
           case 'nonNull':
-            if (v.value === null) throw decline;
+            if (v.indStep || v.bitOp || v.value === null) throw decline;
             if (!v.constant) guard(`${v.src} !== null`, v);
             result = v;
             break;
@@ -328,7 +549,8 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
               offset = values[op.offset];
             const view = frame.memoryViews[bank];
             const store = op.kind.startsWith('store');
-            if (offset.clock || (store && v.clock)) throw decline;
+            if (offset.clock || offset.indStep || offset.bitOp || (store && (v.clock || v.indStep || v.bitOp)))
+              throw decline;
             const width = op.kind.endsWith('8') ? 1 : op.kind.endsWith('32le') ? 4 : 2;
             if (
               !view ||
@@ -369,7 +591,6 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
               storedBanks.add(bank);
               if (bank === destination) writesDestination = true;
             } else {
-              readsMemory = true;
               result = load(bank, offset, width);
             }
             break;
@@ -378,7 +599,13 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
             // Only the terminal elapse of a complete model instruction is admitted.
             if (depth !== 0 || op !== body.operations.at(-1)) throw decline;
             const duration = values[op.duration];
-            if (duration.clock || !Number.isSafeInteger(duration.value) || duration.value < 0)
+            if (
+              duration.clock ||
+              duration.indStep ||
+              duration.bitOp ||
+              !Number.isSafeInteger(duration.value) ||
+              duration.value < 0
+            )
               throw decline;
             if (!duration.constant) guard(`${duration.src} === ${duration.value}`, duration);
             elapsed += duration.value;
@@ -421,6 +648,7 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
     write(pcSlot, literal(entry.nextPc));
     traceBody(entry.body);
     const next = state.get(pcSlot);
+    if (next.indStep || next.bitOp) throw decline;
     pc = next.value;
     if (!Number.isFinite(pc)) throw decline;
     if (!loop && !next.constant && writesDestination) guard(`Number.isFinite(${next.src})`, next);
@@ -430,7 +658,7 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
   }
   if (
     (loop && pc !== start) ||
-    (polling ? !readsMemory : !writesDestination) ||
+    (!polling && !writesDestination) ||
     elapsed <= 0 ||
     !Number.isSafeInteger(elapsed)
   )
@@ -479,12 +707,28 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
           typeof frame.states[slot] === 'number' &&
           value.value - frame.states[slot] === elapsed
         )
-          return recordPath(jit, frame, start, mode, policy, slot);
+          return recordPath(jit, frame, start, mode, policy, slot, induction);
+      }
+    }
+    if (induction === undefined) {
+      const changed = [...writes].filter(
+        ([slot, value]) => slot !== pendingSlot && !Object.is(value.value, frame.states[slot]),
+      );
+      if (changed.length === 1) {
+        const [slot, value] = changed[0];
+        const initial = frame.states[slot];
+        const delta =
+          typeof value.value === 'number' && typeof initial === 'number'
+            ? value.value - initial
+            : Number.NaN;
+        if (slot !== pcSlot && slot !== clockSlot && Number.isSafeInteger(delta) && delta !== 0)
+          return recordPath(jit, frame, start, mode, policy, pendingSlot, { slot, step: delta });
       }
     }
     return emitPollingPath(
       elapsed,
       pendingSlot,
+      induction,
       writes,
       prefix,
       [...barrier, ...timingGuards],
@@ -558,16 +802,24 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot) {
   );
 }
 
-// Once all architectural state and all stored bytes are invariant at the head,
-// induction permits O(1) repetition. Guard the one affine clock separately.
-function emitPollingPath(elapsed, pendingSlot, writes, prefix, barrier, dirty) {
+// Once all non-induction architectural state and stored bytes are invariant at the head,
+// affine induction permits O(1) repetition guarded by clock, barrier, and exit bounds.
+function emitPollingPath(elapsed, pendingSlot, induction, writes, prefix, barrier, dirty) {
+  if (induction !== undefined && !writes.has(induction.slot)) throw decline;
   const checks = prefix.map((op) => op.line);
   const clock = writes.get(pendingSlot);
   for (const [slot, v] of writes) {
+    if (v.bitOp) throw decline;
     if (slot === pendingSlot) {
-      if (!v.clock) throw decline;
+      if (!v.clock || v.indStep) throw decline;
       checks.push(`if (${v.src} !== S[${slot}] + period) return 0;`);
-    } else checks.push(`if (!Object.is(S[${slot}], ${v.src})) return 0;`);
+    } else if (slot === induction?.slot) {
+      if (v.clock || v.indStep !== induction.step) throw decline;
+      checks.push(`if (${v.src} !== S[${slot}] + (${induction.step})) return 0;`);
+    } else {
+      if (v.clock || v.indStep) throw decline;
+      checks.push(`if (!Object.is(S[${slot}], ${v.src})) return 0;`);
+    }
   }
   return new Function(
     'F',
@@ -580,8 +832,15 @@ function emitPollingPath(elapsed, pendingSlot, writes, prefix, barrier, dirty) {
       let rounds = Math.floor((windowPs - 1) / period);
       ${checks.join('\n')}
       if (rounds < 2) return 0;
+      ${
+        induction !== undefined
+          ? `const nextInd = S[${induction.slot}] + rounds * (${induction.step});
+      if (!Number.isSafeInteger(nextInd)) return 0;`
+          : ''
+      }
       const duration = rounds * period;
       ${clock ? `S[${pendingSlot}] += duration;` : ''}
+      ${induction !== undefined ? `S[${induction.slot}] = nextInd;` : ''}
       ${dirty.join('\n')}
       F.time += duration;
       return rounds;`,
