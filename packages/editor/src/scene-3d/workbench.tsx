@@ -12,10 +12,17 @@ import type {
   Scene3DDocument,
   Scene3DContactEndpoint,
   Scene3DMount,
+  Scene3DPhysicsConfig,
   Scene3DPose,
   Scene3DWaypoint,
 } from '@mica-js/document/scene-3d';
-import type { ModelEvent, RuntimeModelClient } from '@mica-js/sdk/fused';
+import type {
+  DiskReader,
+  ModelEvent,
+  ResourceResolver,
+  RuntimeModelClient,
+} from '@mica-js/sdk/fused';
+import { openDevicePackage, resolveInstanceProperties } from '@mica-js/sdk/fused';
 import {
   createView3DSession,
   type PhysicsExternalWrench,
@@ -42,7 +49,9 @@ import {
   type WorkbenchTheme,
 } from '../workbench/theme';
 import { createHtmlViewHost, isHtmlViewError, type IHtmlViewHost } from '../fused/html';
+import type { IAssetProvider, IDeviceDataProvider } from '../fused/providers';
 import type { FusedPresentationProps, IFusedModelClient } from '../fused/runtime/protocol';
+import { ResourceField } from '../fused/views/program';
 import type {
   IWorkbenchApi,
   IWorkbenchCommand,
@@ -75,6 +84,7 @@ import {
 import { applyPose, IDENTITY_POSE, RenderScene } from './render-scene';
 import { ObjectTree } from './object-tree';
 import { FramePicker } from './frame-picker';
+import { ScenePhysicsPanel } from './physics-panel';
 import type { PlacementKind } from './placement';
 import {
   createViewport,
@@ -91,6 +101,10 @@ export interface Scene3DRun {
   readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
   applyExternalWrench?(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry?(enabled: boolean): void;
+  pause?(): void | Promise<void>;
+  resume?(): void | Promise<void>;
+  step?(steps?: number): void | Promise<void>;
+  setTimeScale?(scale: number): void;
   reset?(): void | Promise<void>;
   dispose(): void | Promise<void>;
 }
@@ -111,6 +125,9 @@ export interface Scene3DWorkbenchOptions extends Omit<
   readonly templates?: readonly Scene3DTemplate[];
   /** Absolute HTTP(S) directory template for sandboxed device HTML views (RFC 0023). */
   readonly viewBaseUrlTemplate?: string;
+  readonly assets?: IAssetProvider;
+  readonly deviceData?: IDeviceDataProvider;
+  readonly onOpenProject?: (projectId: string) => void;
   readonly startRun?: (
     document: Scene3DDocument,
     placements: ReadonlyMap<string, View3DPlacement>,
@@ -120,6 +137,8 @@ export interface Scene3DWorkbenchOptions extends Omit<
 export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
   readonly tool: Scene3DTool;
   readonly placing: boolean;
+  readonly paused: boolean;
+  readonly timeScale: number;
 }
 
 export interface Scene3DCommandMap extends WorkbenchCommandBase {
@@ -184,9 +203,16 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
     readonly key: string;
     readonly value: PropertyValue;
   }>;
+  'scene3d.setPhysics': IWorkbenchCommand<{
+    readonly physics: Scene3DPhysicsConfig | undefined;
+  }>;
   'simulation.start': IWorkbenchCommand;
   'simulation.stop': IWorkbenchCommand;
   'simulation.restart': IWorkbenchCommand;
+  'simulation.pause': IWorkbenchCommand;
+  'simulation.resume': IWorkbenchCommand;
+  'simulation.step': IWorkbenchCommand<{ readonly steps?: number }>;
+  'simulation.setTimeScale': IWorkbenchCommand<{ readonly timeScale: number }>;
 }
 
 export type Scene3DWorkbenchExtensionContext = IWorkbenchExtensionContext<Scene3DWorkbench>;
@@ -229,12 +255,29 @@ export async function createScene3DWorkbench(
   host: HTMLElement,
   options: Scene3DWorkbenchOptions,
 ): Promise<Scene3DWorkbench> {
+  const abort = new AbortController();
+  const resolveResourceOption: ResourceResolver | undefined =
+    options.resolveResource ??
+    (options.assets === undefined
+      ? undefined
+      : (request) => {
+          if (request.reference.mode !== 'asset') {
+            throw new Error(`资源属性 ${request.property} 需要资产引用`);
+          }
+          return options.assets!.read(request.reference.assetId, abort.signal);
+        });
+  const readDiskOption: DiskReader | undefined =
+    options.readDisk ??
+    (options.deviceData === undefined
+      ? undefined
+      : (path, signal) => options.deviceData!.read(path, signal ?? abort.signal));
   let invalidate: (() => void) | undefined;
   const session = await createView3DSession({
     ...options,
+    ...(resolveResourceOption === undefined ? {} : { resolveResource: resolveResourceOption }),
+    ...(readDiskOption === undefined ? {} : { readDisk: readDiskOption }),
     createRenderScene: () => new RenderScene(() => invalidate?.()),
   });
-  const abort = new AbortController();
   const contextKeys = createContextKeyService();
   const keys = {
     mode: contextKeys.createKey<WorkbenchMode>('workbench.mode', 'edit'),
@@ -261,6 +304,8 @@ export async function createScene3DWorkbench(
   let activeRun: Scene3DRun | undefined;
   let activePoseSub: Disposable | undefined;
   let debugTelemetryWanted = false;
+  let paused = false;
+  let timeScale = 1;
   let physicsSink:
     | ((
         frame: PhysicsWorldPoseFrame | undefined,
@@ -286,6 +331,8 @@ export async function createScene3DWorkbench(
       activeContainer,
       tool,
       placing,
+      paused,
+      timeScale,
     });
   }
   let state = readState();
@@ -355,8 +402,11 @@ export async function createScene3DWorkbench(
     if (factory === undefined) throw new Error('宿主未提供运行会话');
     if (restart) htmlViews?.closeAll();
     if (restart && activeRun?.reset !== undefined) {
+      paused = false;
+      activeRun.setTimeScale?.(timeScale);
       await activeRun.reset();
       await session.restartRun((id) => activeRun?.getModel(id));
+      publishState();
       return;
     }
     if (restart) {
@@ -392,6 +442,8 @@ export async function createScene3DWorkbench(
     activePoseSub?.dispose();
     activePoseSub = undefined;
     activeRun = next;
+    paused = false;
+    next.setTimeScale?.(timeScale);
     next.setDebugTelemetry?.(debugTelemetryWanted);
     if (next.onDidPoseFrame !== undefined && next.bodyOrder !== undefined) {
       const order = next.bodyOrder;
@@ -400,10 +452,12 @@ export async function createScene3DWorkbench(
         physicsSink?.(frame, order);
       });
     }
+    publishState();
     await old?.dispose();
   }
 
   async function stop() {
+    paused = false;
     htmlViews?.closeAll();
     activePoseSub?.dispose();
     activePoseSub = undefined;
@@ -412,6 +466,36 @@ export async function createScene3DWorkbench(
     const old = activeRun;
     activeRun = undefined;
     await old?.dispose();
+  }
+
+  async function pauseRun() {
+    if (activeRun === undefined || activeRun.pause === undefined || paused) return;
+    await activeRun.pause();
+    paused = true;
+    publishState();
+  }
+
+  async function resumeRun() {
+    if (activeRun === undefined || activeRun.resume === undefined || !paused) return;
+    await activeRun.resume();
+    paused = false;
+    publishState();
+  }
+
+  async function stepRun(steps = 1) {
+    if (activeRun === undefined || activeRun.step === undefined) return;
+    paused = true;
+    publishState();
+    await activeRun.step(steps);
+  }
+
+  function setTimeScale(nextScale: number) {
+    if (!Number.isFinite(nextScale) || nextScale <= 0) {
+      throw new Error('仿真倍速必须是大于 0 的有限数值');
+    }
+    timeScale = nextScale;
+    activeRun?.setTimeScale?.(nextScale);
+    publishState();
   }
 
   async function loadPreview(document: Scene3DDocument) {
@@ -487,6 +571,26 @@ export async function createScene3DWorkbench(
     'simulation.start': () => perform(() => start(false)),
     'simulation.stop': () => perform(stop),
     'simulation.restart': () => perform(() => start(true)),
+    'simulation.pause': () => perform(pauseRun),
+    'simulation.resume': () => perform(resumeRun),
+    'simulation.step': (params) => {
+      const steps = (params as { readonly steps?: number } | undefined)?.steps;
+      return perform(() => stepRun(steps));
+    },
+    'simulation.setTimeScale': (params) =>
+      setTimeScale((params as { readonly timeScale: number }).timeScale),
+    'scene3d.setPhysics': (params) => {
+      const physics = (params as { readonly physics: Scene3DPhysicsConfig | undefined }).physics;
+      const nextDoc: Scene3DDocument =
+        physics === undefined
+          ? (() => {
+              const rest = { ...session.document };
+              delete rest.physics;
+              return rest;
+            })()
+          : { ...session.document, physics };
+      return perform(() => session.replaceDocument(nextDoc));
+    },
     'scene3d.attach': (params) => {
       const { child, parent, localPose } = params as {
         readonly child: string;
@@ -814,6 +918,13 @@ export async function createScene3DWorkbench(
         perform,
         start,
         stop,
+        pause: pauseRun,
+        resume: resumeRun,
+        step: stepRun,
+        setTimeScale,
+        hasTimeControls: () => activeRun?.pause !== undefined && activeRun?.resume !== undefined,
+        resolveResourceOption,
+        readDiskOption,
         loadPreview,
         releasePreview,
         openContainer,
@@ -876,6 +987,13 @@ function Workbench({
     perform(operation: () => Promise<void>): Promise<void>;
     start(restart: boolean): Promise<void>;
     stop(): Promise<void>;
+    pause(): Promise<void>;
+    resume(): Promise<void>;
+    step(steps?: number): Promise<void>;
+    setTimeScale(nextScale: number): void;
+    hasTimeControls(): boolean;
+    readonly resolveResourceOption: ResourceResolver | undefined;
+    readonly readDiskOption: DiskReader | undefined;
     loadPreview(document: Scene3DDocument): Promise<RenderScene>;
     releasePreview(): void;
     openContainer(id: string | undefined): void;
@@ -950,11 +1068,6 @@ function Workbench({
   const [error, setError] = useState<string>();
   const [propertyHeight, setPropertyHeight] = useState<number>();
   const [emptyPropertiesCollapsed, setEmptyPropertiesCollapsed] = useState(false);
-  const [viewLayouts, setViewLayouts] = useState<
-    Readonly<Record<string, InstanceViewLayout | undefined>>
-  >({});
-  const viewLayoutsRef = useRef(viewLayouts);
-  viewLayoutsRef.current = viewLayouts;
   const [, setHtmlViewVersion] = useState(0);
   useEffect(() => {
     if (htmlViews === undefined) return;
@@ -965,9 +1078,19 @@ function Workbench({
     const sub = controls.onDidChangeState(notify);
     return () => sub.dispose();
   }, controls.getState);
-  const { busy, mode, activeContainer } = state;
+  const { busy, mode, activeContainer, paused, timeScale } = state;
   const running = mode === 'run';
   const hasWrench = running && controls.hasWrench();
+  const hasTimeControls = running && controls.hasTimeControls();
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+  const document = useSyncExternalStore(
+    (notify) => {
+      const sub = session.onDidChange(notify);
+      return () => sub.dispose();
+    },
+    () => session.document,
+  );
   const scene = useSyncExternalStore(
     (notify) => {
       const sub = session.onDidChange(notify);
@@ -981,16 +1104,23 @@ function Workbench({
   const nameInput = useRef<HTMLInputElement>(null);
   const renderFrameTimesRef = useRef<number[]>([]);
   const simSamplesRef = useRef<Array<{ readonly wallMs: number; readonly simTimeMs: number }>>([]);
+  const latestSimTimeMsRef = useRef(0);
   const runningRef = useRef(running);
   runningRef.current = running;
-  const [stats, setStats] = useState<{ readonly fps: number; readonly speedText: string }>({
+  const [stats, setStats] = useState<{
+    readonly fps: number;
+    readonly speedText: string;
+    readonly simTimeMs: number;
+  }>({
     fps: 0,
     speedText: '—',
+    simTimeMs: 0,
   });
 
   useEffect(() => {
     if (!running) {
       simSamplesRef.current.length = 0;
+      latestSimTimeMsRef.current = 0;
     }
   }, [running]);
 
@@ -1024,7 +1154,9 @@ function Workbench({
       }
       if (pruneSamples > 0) samples.splice(0, pruneSamples);
       let nextSpeedText = '—';
-      if (runningRef.current && samples.length >= 2) {
+      if (runningRef.current && pausedRef.current) {
+        nextSpeedText = '已暂停';
+      } else if (runningRef.current && samples.length >= 2) {
         const first = samples[0]!;
         const last = samples[samples.length - 1]!;
         if (now - last.wallMs <= 1000) {
@@ -1036,10 +1168,11 @@ function Workbench({
         }
       }
 
+      const nextSimTimeMs = runningRef.current ? latestSimTimeMsRef.current : 0;
       setStats((prev) =>
-        prev.fps === nextFps && prev.speedText === nextSpeedText
+        prev.fps === nextFps && prev.speedText === nextSpeedText && prev.simTimeMs === nextSimTimeMs
           ? prev
-          : { fps: nextFps, speedText: nextSpeedText },
+          : { fps: nextFps, speedText: nextSpeedText, simTimeMs: nextSimTimeMs },
       );
     }, 250);
     return () => window.clearInterval(sampleInterval);
@@ -1172,9 +1305,18 @@ function Workbench({
         value.setPhysicsDebug(frame, order);
         if (frame === undefined) {
           simSamplesRef.current.length = 0;
+          latestSimTimeMsRef.current = 0;
           return;
         }
         if (frame.simTimeMs !== undefined) {
+          latestSimTimeMsRef.current = frame.simTimeMs;
+          if (pausedRef.current) {
+            setStats((prev) => ({
+              ...prev,
+              speedText: '已暂停',
+              simTimeMs: frame.simTimeMs!,
+            }));
+          }
           const wallMs = performance.now();
           const samples = simSamplesRef.current;
           const prev = samples.length > 0 ? samples[samples.length - 1] : undefined;
@@ -1198,7 +1340,6 @@ function Workbench({
     }
   }, [session, setInvalidation]);
 
-  const document = session.document;
   const selected = document.instances.find(({ id }) => id === selection);
   const activeId = selected?.id;
   const disabled = busy || running;
@@ -1254,23 +1395,17 @@ function Workbench({
   const getViewLayout = (instanceId: string): InstanceViewLayout | undefined => {
     const instanceManifest = session.getManifest(instanceId);
     if (instanceManifest === undefined) return undefined;
+    const saved = document.instances.find((item) => item.id === instanceId)?.viewLayout;
     const availableHeight = sectionRef.current?.clientHeight ?? 640;
-    return resolveViewLayout(
-      viewLayoutsRef.current[instanceId],
-      instanceManifest.view,
-      availableHeight,
-    );
+    return resolveViewLayout(saved, instanceManifest.view, availableHeight);
   };
   const changeViewLayout = (instanceId: string, next: InstanceViewLayout | undefined) => {
-    setViewLayouts((current) => {
-      if (next === undefined) {
-        if (!(instanceId in current)) return current;
-        const copy = { ...current };
-        delete copy[instanceId];
-        return copy;
-      }
-      return { ...current, [instanceId]: next };
-    });
+    try {
+      session.setViewLayout(instanceId, next);
+    } catch (cause) {
+      report(cause);
+      return;
+    }
     const instanceManifest = session.getManifest(instanceId);
     const availableHeight = sectionRef.current?.clientHeight ?? 640;
     const resolved =
@@ -1902,6 +2037,49 @@ function Workbench({
                     <Icon name={running ? 'debug-stop' : 'play'} />
                     {running ? '停止' : '运行'}
                   </button>
+                  {hasTimeControls && (
+                    <>
+                      <button
+                        type="button"
+                        title={paused ? '继续仿真' : '暂停仿真'}
+                        onClick={() => action(paused ? controls.resume : controls.pause)}
+                        disabled={busy}
+                      >
+                        <Icon name={paused ? 'debug-continue' : 'debug-pause'} />
+                        {paused ? '继续' : '暂停'}
+                      </button>
+                      <button
+                        type="button"
+                        title="单步推进 1 步（Shift+点击 推进 10 步）"
+                        onClick={(event) => action(() => controls.step(event.shiftKey ? 10 : 1))}
+                        disabled={busy}
+                      >
+                        <Icon name="debug-step-over" />
+                        单步
+                      </button>
+                      <select
+                        className="mica-scene3d-speed-select"
+                        aria-label="仿真倍速"
+                        title="调整仿真时间倍速"
+                        value={String(timeScale)}
+                        disabled={busy}
+                        onChange={(event) => {
+                          const next = Number(event.currentTarget.value);
+                          setError(undefined);
+                          try {
+                            controls.setTimeScale(next);
+                          } catch (cause) {
+                            report(cause);
+                          }
+                        }}
+                      >
+                        <option value="0.1">0.1×</option>
+                        <option value="0.25">0.25×</option>
+                        <option value="0.5">0.5×</option>
+                        <option value="1">1×</option>
+                      </select>
+                    </>
+                  )}
                   {running && (
                     <button
                       type="button"
@@ -2058,8 +2236,18 @@ function Workbench({
             </span>
             <span className="mica-scene3d-stat">
               <span className="mica-scene3d-stat-label">速度</span>
-              <span>{stats.speedText}</span>
+              <span>{running && paused ? '已暂停' : stats.speedText}</span>
             </span>
+            {running && (
+              <span className="mica-scene3d-stat">
+                <span className="mica-scene3d-stat-label">时间</span>
+                <span>
+                  {stats.simTimeMs < 10000
+                    ? `${stats.simTimeMs.toFixed(1)} ms`
+                    : `${(stats.simTimeMs / 1000).toFixed(2)} s`}
+                </span>
+              </span>
+            )}
           </div>
           <div className="mica-scene3d-camera" aria-label="视口控制">
             <button
@@ -2253,13 +2441,22 @@ function Workbench({
                             </div>
                           </>
                         ) : activeId === undefined ? (
-                          <p
-                            className={tool === 'wire' ? 'mica-scene3d-inspector-hint' : undefined}
-                          >
-                            {tool === 'wire'
-                              ? '点击触点开始接线 · 点击导线选中 · Delete 删除'
-                              : '选择一个器件'}
-                          </p>
+                          tool === 'wire' ? (
+                            <p className="mica-scene3d-inspector-hint">
+                              点击触点开始接线 · 点击导线选中 · Delete 删除
+                            </p>
+                          ) : (
+                            <ScenePhysicsPanel
+                              physics={document.physics}
+                              disabled={disabled || placing !== undefined}
+                              onChange={(nextPhysics) => {
+                                setError(undefined);
+                                void controls
+                                  .runCommand('scene3d.setPhysics', { physics: nextPhysics })
+                                  .catch((cause: unknown) => report(cause));
+                              }}
+                            />
+                          )
                         ) : (
                           <>
                             <label className="mica-scene3d-name">
@@ -2343,29 +2540,143 @@ function Workbench({
                                 }}
                               />
                             </div>
-                            {Object.keys(manifest?.properties ?? {}).length > 0 && (
-                              <fieldset disabled={disabled || placing !== undefined}>
-                                <legend>器件属性</legend>
-                                {Object.entries(manifest?.properties ?? {}).map(
-                                  ([name, descriptor]) => (
-                                    <PropertyField
-                                      key={`${activeId}:${name}`}
-                                      name={name}
-                                      descriptor={descriptor}
-                                      value={selected?.properties?.[name] ?? descriptor.default}
-                                      commit={(value) =>
-                                        action(() =>
-                                          session.setProperties(activeId, {
-                                            ...selected?.properties,
+                            {Object.keys(manifest?.properties ?? {}).length > 0 &&
+                              selected !== undefined && (
+                                <fieldset disabled={disabled || placing !== undefined}>
+                                  <legend>器件属性</legend>
+                                  {Object.entries(manifest?.properties ?? {}).map(
+                                    ([name, descriptor]) => (
+                                      <PropertyField
+                                        key={`${activeId}:${name}`}
+                                        name={name}
+                                        descriptor={descriptor}
+                                        value={
+                                          Object.hasOwn(selected.properties ?? {}, name)
+                                            ? selected.properties?.[name]
+                                            : descriptor.default
+                                        }
+                                        overridden={Object.hasOwn(selected.properties ?? {}, name)}
+                                        disabled={disabled || placing !== undefined}
+                                        instanceId={activeId}
+                                        deviceId={selected.device}
+                                        designator={selected.name ?? activeId}
+                                        packagePaths={session.getPackagePaths(activeId)}
+                                        assets={options.assets}
+                                        deviceData={options.deviceData}
+                                        programs={options.programs}
+                                        onOpenProject={(id) => options.onOpenProject?.(id)}
+                                        onError={report}
+                                        exclusiveAsset={(assetId) => {
+                                          if (assetId === undefined) return undefined;
+                                          for (const inst of document.instances) {
+                                            for (const [propKey, propVal] of Object.entries(
+                                              inst.properties ?? {},
+                                            )) {
+                                              if (inst.id === activeId && propKey === name)
+                                                continue;
+                                              if (
+                                                propVal !== null &&
+                                                typeof propVal === 'object' &&
+                                                !Array.isArray(propVal) &&
+                                                'assetId' in propVal &&
+                                                propVal.assetId === assetId
+                                              ) {
+                                                return undefined;
+                                              }
+                                            }
+                                          }
+                                          return assetId;
+                                        }}
+                                        validateResource={async (val, signal) => {
+                                          const dep = document.dependencies[selected.device];
+                                          if (dep === undefined) return undefined;
+                                          const verified = await openDevicePackage(
+                                            options.registry,
+                                            {
+                                              id: selected.device,
+                                              ...dep,
+                                            },
+                                          );
+                                          signal.throwIfAborted();
+                                          const resolved = await resolveInstanceProperties({
+                                            instanceId: activeId,
+                                            package: verified,
+                                            descriptors: { [name]: descriptor },
+                                            overrides: { [name]: val },
+                                            irProperties: new Map(),
+                                            pointer: ['properties'],
+                                            signal,
+                                            ...(options.programs === undefined
+                                              ? {}
+                                              : { programs: options.programs }),
+                                            ...(controls.resolveResourceOption === undefined
+                                              ? {}
+                                              : {
+                                                  resolveResource: controls.resolveResourceOption,
+                                                }),
+                                            ...(controls.readDiskOption === undefined
+                                              ? {}
+                                              : { readDisk: controls.readDiskOption }),
+                                          });
+                                          signal.throwIfAborted();
+                                          const res = resolved.props[name];
+                                          if (
+                                            res &&
+                                            typeof res === 'object' &&
+                                            'slice' in res &&
+                                            typeof res.slice === 'function'
+                                          ) {
+                                            const bytes: unknown = res.slice();
+                                            if (bytes instanceof Uint8Array) return bytes;
+                                          }
+                                          return undefined;
+                                        }}
+                                        overwriteDisk={
+                                          options.deviceData === undefined
+                                            ? undefined
+                                            : async (bytes, signal) => {
+                                                signal.throwIfAborted();
+                                                const existing = selected.properties?.[name];
+                                                if (
+                                                  existing === null ||
+                                                  typeof existing !== 'object' ||
+                                                  Array.isArray(existing) ||
+                                                  existing.mode !== 'deviceData'
+                                                ) {
+                                                  throw new Error(
+                                                    '该磁盘属性尚未绑定工作区镜像路径',
+                                                  );
+                                                }
+                                                await options.deviceData!.write(
+                                                  existing.path,
+                                                  bytes,
+                                                );
+                                              }
+                                        }
+                                        reset={() => {
+                                          const nextProps = { ...selected.properties };
+                                          delete nextProps[name];
+                                          action(() => session.setProperties(activeId, nextProps));
+                                        }}
+                                        commit={(value) =>
+                                          action(() =>
+                                            session.setProperties(activeId, {
+                                              ...selected.properties,
+                                              [name]: value,
+                                            }),
+                                          )
+                                        }
+                                        commitResource={async (value) => {
+                                          await session.setProperties(activeId, {
+                                            ...selected.properties,
                                             [name]: value,
-                                          }),
-                                        )
-                                      }
-                                    />
-                                  ),
-                                )}
-                              </fieldset>
-                            )}
+                                          });
+                                        }}
+                                      />
+                                    ),
+                                  )}
+                                </fieldset>
+                              )}
                             {!running && (
                               <div className="mica-scene3d-actions">
                                 <button
@@ -2649,13 +2960,77 @@ function PropertyField({
   name,
   descriptor,
   value,
+  overridden,
+  disabled,
+  deviceId,
+  designator,
+  packagePaths,
+  assets,
+  deviceData,
+  programs,
+  exclusiveAsset,
+  validateResource,
+  overwriteDisk,
+  onOpenProject,
+  onError,
+  reset,
   commit,
+  commitResource,
 }: {
   readonly name: string;
   readonly descriptor: DevicePropertyDescriptor;
   readonly value: PropertyValue | undefined;
+  readonly overridden: boolean;
+  readonly disabled: boolean;
+  readonly instanceId: string;
+  readonly deviceId: string;
+  readonly designator: string | undefined;
+  readonly packagePaths: readonly string[];
+  readonly assets: IAssetProvider | undefined;
+  readonly deviceData: IDeviceDataProvider | undefined;
+  readonly programs: Scene3DWorkbenchOptions['programs'];
+  readonly exclusiveAsset: (assetId: string | undefined) => string | undefined;
+  readonly validateResource: (
+    value: PropertyValue,
+    signal: AbortSignal,
+  ) => Promise<Uint8Array | undefined>;
+  readonly overwriteDisk?: ((bytes: Uint8Array, signal: AbortSignal) => Promise<void>) | undefined;
+  readonly onOpenProject: (id: string) => void;
+  readonly onError: (cause: unknown) => void;
+  readonly reset: () => void;
   readonly commit: (value: PropertyValue) => void;
+  readonly commitResource: (value: PropertyValue, signal: AbortSignal) => Promise<void>;
 }) {
+  if (['program', 'image', 'binary', 'disk', 'firmware'].includes(descriptor.type)) {
+    return (
+      <ResourceField
+        name={name}
+        descriptor={descriptor}
+        value={value}
+        overridden={overridden}
+        target={{
+          deviceId,
+          property: name,
+          loader: descriptor.type === 'program' ? descriptor.loader! : 'memory',
+        }}
+        sources={programs}
+        assets={assets}
+        deviceData={deviceData}
+        designator={designator}
+        assetReplacement={exclusiveAsset}
+        packagePaths={packagePaths}
+        snapshot={undefined}
+        disabled={disabled}
+        set={commit}
+        reset={reset}
+        validate={validateResource}
+        commit={commitResource}
+        overwriteDisk={overwriteDisk}
+        onOpenProject={onOpenProject}
+        onError={onError}
+      />
+    );
+  }
   const title = descriptor.title ?? name;
   return (
     <label className="mica-scene3d-property">
@@ -2679,9 +3054,6 @@ function PropertyField({
             </option>
           ))}
         </select>
-      ) : typeof value === 'object' ||
-        ['program', 'image', 'binary', 'disk', 'firmware'].includes(descriptor.type) ? (
-        <span>{value == null ? '未设置' : '资源引用'}</span>
       ) : (
         <ValueInput
           key={String(value)}

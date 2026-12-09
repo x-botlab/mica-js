@@ -423,4 +423,76 @@ describe('module scene document', () => {
       ],
     });
   });
+
+  it('persists optional instance.viewLayout without polluting undo/redo history', () => {
+    const baseDoc = documentOf(openScene3D(example));
+    const targetId = baseDoc.instances[0]!.id;
+    const layout = {
+      properties: { height: 220, collapsed: false },
+      views: [
+        { viewId: 'telemetry', location: 'floating' as const, height: 240, collapsed: false },
+      ],
+    };
+
+    const session = sessionOf({
+      ...baseDoc,
+      instances: baseDoc.instances.map((inst) =>
+        inst.id === targetId ? { ...inst, viewLayout: layout } : inst,
+      ),
+    });
+    expect(session.document.instances[0]?.viewLayout).toEqual(layout);
+    const savedInitial = session.execute({ type: 'save' });
+    if (!savedInitial.ok || savedInitial.text === undefined) {
+      throw new Error('Expected save to succeed');
+    }
+    expect(documentOf(openScene3D(savedInitial.text)).instances[0]?.viewLayout).toEqual(layout);
+
+    expect(session.canUndo).toBe(false);
+    const updatedLayout = {
+      properties: { height: 180, collapsed: true },
+      views: [{ viewId: 'telemetry', location: 'sidebar' as const, height: 200, collapsed: false }],
+    };
+    const setResult = session.execute({
+      type: 'setViewLayout',
+      instanceId: targetId,
+      layout: updatedLayout,
+    });
+    expect(setResult.ok).toBe(true);
+    expect(session.canUndo).toBe(false);
+    expect(session.canRedo).toBe(false);
+    expect(session.document.instances[0]?.viewLayout).toEqual(updatedLayout);
+
+    const cleared = session.execute({
+      type: 'setViewLayout',
+      instanceId: targetId,
+      layout: undefined,
+    });
+    expect(cleared.ok).toBe(true);
+    expect(session.document.instances[0]?.viewLayout).toBeUndefined();
+
+    expect(
+      openScene3D({
+        ...baseDoc,
+        instances: baseDoc.instances.map((inst) =>
+          inst.id === targetId
+            ? {
+                ...inst,
+                viewLayout: {
+                  properties: { height: 0, collapsed: false },
+                  views: [],
+                },
+              }
+            : inst,
+        ),
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [
+        {
+          code: 'document/invalid-view-layout',
+          pointer: '/instances/0/viewLayout/properties/height',
+        },
+      ],
+    });
+  });
 });

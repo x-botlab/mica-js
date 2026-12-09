@@ -1,9 +1,14 @@
 import type { Disposable, Event } from '@mica-js/core/lifecycle';
-import type { DeviceRegistry, PropertyValue, UnifiedDeviceManifest } from '@mica-js/document/fused';
+import type {
+  DeviceRegistry,
+  InstanceViewLayout,
+  PropertyValue,
+  UnifiedDeviceManifest,
+} from '@mica-js/document/fused';
 import type { Scene3DDocument, Scene3DMount, Scene3DPose } from '@mica-js/document/scene-3d';
 import type { RuntimeModelClient } from '../fused/models.js';
 import type { ProgramSources } from '../fused/program.js';
-import type { ResourceResolver } from '../fused/properties.js';
+import type { DiskReader, ResourceResolver } from '../fused/properties.js';
 
 export type View3DPoint = Scene3DPose['positionMm'];
 
@@ -320,6 +325,7 @@ export interface View3DSessionOptions<S extends View3DRenderScene> {
   readonly loadModule: (source: Uint8Array) => Promise<unknown>;
   readonly createRenderScene: () => S;
   readonly resolveResource?: ResourceResolver;
+  readonly readDisk?: DiskReader;
   readonly programs?: ProgramSources;
   readonly onDiagnostic?: (error: Error) => void;
 }
@@ -332,6 +338,8 @@ export interface View3DSession<S extends View3DRenderScene> extends Disposable {
   readonly canRedo: boolean;
   readonly onDidChange: Event<void>;
   getManifest(instanceId: string): UnifiedDeviceManifest | undefined;
+  getPackagePaths(instanceId: string): readonly string[];
+  setViewLayout(instanceId: string, layout: InstanceViewLayout | undefined): void;
   replaceDocument(document: Scene3DDocument): Promise<void>;
   undo(): Promise<void>;
   redo(): Promise<void>;

@@ -385,7 +385,7 @@ function readDisplay(
   };
 }
 
-function readViewLayout(
+export function readViewLayout(
   raw: unknown,
   path: readonly string[],
   diagnostics: FusedDiagnostic[],

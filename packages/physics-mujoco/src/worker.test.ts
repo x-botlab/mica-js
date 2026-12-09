@@ -466,4 +466,265 @@ device LineTrack() {
       channel.port2.close();
     }
   });
+
+  it('supports pause, multi-step, slow-motion timeScale, and firmware/resource pipeline over worker RPC', async () => {
+    const mcuIr = await compileDDL(`
+device ResourceMcu(calib: bytes? default none) {
+  pin out;
+}
+`);
+    const canonicalJson = (value: unknown): string => {
+      if (value === null || typeof value !== 'object') return JSON.stringify(value);
+      if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+      const record = value as Record<string, unknown>;
+      return `{${Object.keys(record)
+        .sort()
+        .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+        .join(',')}}`;
+    };
+
+    const manifest = {
+      publisher: 'test',
+      name: 'resource-mcu',
+      version: '1.0.0',
+      engines: { mica: '^1.0.0' },
+      displayName: 'Resource MCU',
+      pins: { out: {} },
+      entries: { view3d: 'view3d.js' },
+      properties: {
+        prog: {
+          type: 'program',
+          loader: 'memory',
+          formats: ['bin'],
+          addressSpaces: { code: { start: 0, size: 8192 } },
+          defaults: { addressSpace: 'code', loadAddress: 0 },
+          nullable: true,
+          default: null,
+        },
+        fw: {
+          type: 'binary',
+          nullable: true,
+          default: null,
+        },
+        calib: {
+          type: 'binary',
+          default: null,
+          nullable: true,
+        },
+        eeprom: {
+          type: 'disk',
+          access: 'read-write',
+          maxBytes: 1024,
+          nullable: true,
+          default: null,
+        },
+      },
+      model: {
+        entry: 'model.js',
+        methods: {
+          inspectResources: {
+            params: { type: 'null' },
+            returns: {
+              type: 'object',
+              properties: {
+                progBytes: { type: 'array', items: { type: 'number' } },
+                fwBytes: { type: 'array', items: { type: 'number' } },
+                calibBytes: { type: 'array', items: { type: 'number' } },
+                eepromBytes: { type: 'array', items: { type: 'number' } },
+              },
+            },
+          },
+          mutateDisk: {
+            params: { type: 'number' },
+            returns: { type: 'null' },
+          },
+        },
+      },
+    };
+    const rawFiles: Record<string, Uint8Array> = {
+      'package.json': new TextEncoder().encode(JSON.stringify(manifest)),
+      'view3d.js': new TextEncoder().encode(`export function create(ctx) {
+        ctx.addBody({ id: 'base', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] } });
+        return {};
+      }`),
+      'model.js': new TextEncoder().encode(`export const model = ${JSON.stringify(mcuIr)};
+        export function create(ctx) {
+          const prog = ctx.props.prog;
+          const progData = prog && prog.segments && prog.segments[0] ? Array.from(prog.segments[0].data) : [];
+          const fw = ctx.props.fw ? Array.from(ctx.props.fw) : [];
+          const calib = ctx.props.calib ? Array.from(ctx.props.calib) : [];
+          const disk = ctx.props.eeprom;
+          return {
+            methods: {
+              inspectResources: () => ({
+                progBytes: progData,
+                fwBytes: fw,
+                calibBytes: calib,
+                eepromBytes: disk ? Array.from(disk) : [],
+              }),
+              mutateDisk: (val) => {
+                if (disk) disk[0] = val;
+                return null;
+              },
+            },
+            sync() {},
+            dispose() {},
+          };
+        }`),
+    };
+    const files: Record<string, { size: number; integrity: string }> = {};
+    for (const [k, v] of Object.entries(rawFiles)) {
+      files[k] = {
+        size: v.length,
+        integrity: `sha256:${createHash('sha256').update(v).digest('hex')}`,
+      };
+    }
+    const id = 'test:resource-mcu';
+    const lock = {
+      id,
+      version: manifest.version,
+      integrity: `sha256:${createHash('sha256')
+        .update(canonicalJson({ id, version: manifest.version, files }))
+        .digest('hex')}`,
+    };
+    const pkg: PackageFiles = { lock, files, read: async (path) => rawFiles[path]!.slice() };
+    const inlineRegistry: DeviceRegistry = {
+      async open() {
+        return pkg;
+      },
+    };
+
+    const instanceId = '55555555-5555-4555-8555-555555555555';
+    const doc: Scene3DDocument = {
+      version: 2,
+      physics: { stepMs: 1, substeps: 1, ground: true },
+      dependencies: { [id]: { version: lock.version, integrity: lock.integrity } },
+      instances: [
+        {
+          id: instanceId,
+          device: id,
+          pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+          properties: {
+            prog: {
+              mode: 'project',
+              projectId: 'proj-1',
+              name: 'App',
+              addressSpace: 'code',
+              loadAddress: 0,
+            },
+            fw: {
+              mode: 'asset',
+              assetId: 'asset-fw',
+              name: 'fw.bin',
+            },
+            eeprom: {
+              mode: 'deviceData',
+              path: 'U1/eeprom.bin',
+            },
+          },
+        },
+      ],
+      mounts: [],
+      connections: [],
+    };
+    const diskStorage = new Map<string, Uint8Array>([
+      ['U1/eeprom.bin', new Uint8Array([1, 2, 3, 4])],
+    ]);
+    const writtenDisks: Array<{ path: string; bytes: number[] }> = [];
+
+    const session = await createView3DSession({
+      document: doc,
+      registry: inlineRegistry,
+      loadModule,
+      createRenderScene: createHeadlessView3DRenderScene,
+      resolveResource: async () => new Uint8Array([10, 20]),
+      readDisk: async (path) => diskStorage.get(path)!,
+      programs: {
+        projects: {
+          resolve: async () => ({
+            kind: 'memory',
+            format: 'bin',
+            data: new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+          }),
+        },
+      },
+    });
+    const inlinePlacements = new Map(session.placements);
+    session.dispose();
+
+    const channel = new MessageChannel();
+    const detach = attachScene3DCosimWorker(channel.port2, { loadModule });
+    const client = await createScene3DCosimWorkerClient(channel.port1, {
+      document: doc,
+      placements: inlinePlacements,
+      registry: inlineRegistry,
+      poseThrottleMs: 0,
+      timeScale: 0.25,
+      resolveResource: async ({ reference }) => {
+        if (reference.mode === 'asset' && reference.assetId === 'asset-fw') {
+          return new Uint8Array([7, 8, 9]);
+        }
+        throw new Error('Unexpected resource request');
+      },
+      readDisk: async (path) => diskStorage.get(path)!,
+      writeDisk: async (path, bytes) => {
+        writtenDisks.push({ path, bytes: Array.from(bytes) });
+      },
+      programs: {
+        projects: {
+          resolve: async (projectId) => {
+            expect(projectId).toBe('proj-1');
+            return { kind: 'memory', format: 'bin', data: new Uint8Array([0x12, 0x34, 0x56]) };
+          },
+        },
+      },
+      binaryOverrides: new Map([[instanceId, new Map([['calib', new Uint8Array([42, 43])]])]]),
+    });
+
+    const frames: PhysicsWorldPoseFrame[] = [];
+    const sub = client.onDidPoseFrame((f) => frames.push(f));
+    try {
+      const mcu = client.getModel(instanceId)!;
+      const inspected = await mcu.methods['inspectResources']!(null);
+      expect(inspected).toEqual({
+        progBytes: [0x12, 0x34, 0x56],
+        fwBytes: [7, 8, 9],
+        calibBytes: [42, 43],
+        eepromBytes: [1, 2, 3, 4],
+      });
+
+      // Multi-step while paused advances simTimeMs deterministically
+      await client.step(1);
+      expect(frames.at(-1)?.simTimeMs).toBeCloseTo(1, 6);
+      await client.step(5);
+      expect(frames.at(-1)?.simTimeMs).toBeCloseTo(6, 6);
+
+      // Slow-motion vs normal resume/pause pacing
+      client.setTimeScale(0.1);
+      await client.resume();
+      await new Promise((r) => setTimeout(r, 80));
+      await client.pause();
+      const slowEnd = frames.at(-1)?.simTimeMs ?? 0;
+
+      client.setTimeScale(2);
+      await client.resume();
+      await new Promise((r) => setTimeout(r, 80));
+      await client.pause();
+      const fastDelta = (frames.at(-1)?.simTimeMs ?? 0) - slowEnd;
+      const slowDelta = slowEnd - 6;
+      expect(slowDelta).toBeGreaterThanOrEqual(0);
+      expect(fastDelta).toBeGreaterThan(slowDelta * 2);
+
+      // Modify writable disk and dispose -> triggers writeDisk RPC
+      await mcu.methods['mutateDisk']!(99);
+    } finally {
+      sub.dispose();
+      await client.dispose();
+      detach();
+      channel.port1.close();
+      channel.port2.close();
+    }
+
+    expect(writtenDisks).toEqual([{ path: 'U1/eeprom.bin', bytes: [99, 2, 3, 4] }]);
+  });
 });

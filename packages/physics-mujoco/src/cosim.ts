@@ -85,6 +85,7 @@ export async function createScene3DCoSimulation(
       ...(options.resolveResource === undefined
         ? {}
         : { resolveResource: options.resolveResource }),
+      ...(options.readDisk === undefined ? {} : { readDisk: options.readDisk }),
       ...(options.programs === undefined ? {} : { programs: options.programs }),
     });
     placements = extractedSession.placements;

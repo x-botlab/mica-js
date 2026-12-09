@@ -18,6 +18,7 @@ type GetModel = Parameters<View3DSession<View3DRenderScene>['enterRun']>[0];
 
 interface LiveInstance {
   readonly manifest: UnifiedDeviceManifest;
+  readonly packagePaths: readonly string[];
   readonly placement: View3DPlacement;
   readonly view: View3DInstance;
   readonly subscriptions: DisposableStore;
@@ -98,6 +99,7 @@ export async function createView3DSession<S extends View3DRenderScene>(
           ...(options.resolveResource === undefined
             ? {}
             : { resolveResource: options.resolveResource }),
+          ...(options.readDisk === undefined ? {} : { readDisk: options.readDisk }),
           ...(options.programs === undefined ? {} : { programs: options.programs }),
         });
         if (disposed) throw new Error('Session was disposed');
@@ -116,7 +118,13 @@ export async function createView3DSession<S extends View3DRenderScene>(
             throw new Error('create(ctx) must return an instance object');
           view = created;
           const placement = await registration.finish();
-          instances.push({ placement, view, subscriptions, manifest: device.manifest });
+          instances.push({
+            placement,
+            view,
+            subscriptions,
+            manifest: device.manifest,
+            packagePaths: Object.keys(device.files),
+          });
         } catch (error) {
           await registration.drain();
           if (view !== undefined) {
@@ -272,6 +280,20 @@ export async function createView3DSession<S extends View3DRenderScene>(
     getManifest(instanceId) {
       return current.instances.find(({ placement }) => placement.instanceId === instanceId)
         ?.manifest;
+    },
+    getPackagePaths(instanceId) {
+      return (
+        current.instances.find(({ placement }) => placement.instanceId === instanceId)
+          ?.packagePaths ?? []
+      );
+    },
+    setViewLayout(instanceId, layout) {
+      if (disposed) throw new View3DError('state', instanceId, 'Session was disposed');
+      const result = document.execute({ type: 'setViewLayout', instanceId, layout });
+      if (!result.ok || result.diagnostics.length > 0) {
+        throw new View3DError('document', instanceId, documentError(result.diagnostics));
+      }
+      changes.fire();
     },
     replaceDocument,
     async undo() {

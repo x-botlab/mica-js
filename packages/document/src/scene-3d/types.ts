@@ -1,5 +1,5 @@
 import type { FusedDiagnostic } from '../fused/diagnostics';
-import type { DeviceDependency } from '../fused/types/document';
+import type { DeviceDependency, InstanceViewLayout } from '../fused/types/document';
 import type { PropertyValue } from '../fused/types/property';
 
 export const SCENE_3D_VERSION = 2;
@@ -16,6 +16,7 @@ export interface Scene3DInstance {
   readonly name?: string;
   readonly properties?: Readonly<Record<string, PropertyValue>>;
   readonly pose?: Scene3DPose;
+  readonly viewLayout?: InstanceViewLayout;
 }
 
 export interface Scene3DMount {

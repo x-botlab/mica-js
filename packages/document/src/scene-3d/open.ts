@@ -1,5 +1,6 @@
 import { isUuidV4 } from '../format/uuid';
 import type { FusedDiagnostic } from '../fused/diagnostics';
+import { readViewLayout } from '../fused/document';
 import { readDependencies, readProperties } from '../fused/instance-data';
 import {
   deepFreeze,
@@ -137,7 +138,12 @@ function readInstance(
   path: Path,
   diagnostics: FusedDiagnostic[],
 ): Scene3DInstance | undefined {
-  forbidUnknownFields(value, ['id', 'device', 'name', 'properties', 'pose'], path, diagnostics);
+  forbidUnknownFields(
+    value,
+    ['id', 'device', 'name', 'properties', 'pose', 'viewLayout'],
+    path,
+    diagnostics,
+  );
   const id = readStringField(value, 'id', path, diagnostics, true, { nonEmpty: true });
   const device = readStringField(value, 'device', path, diagnostics, true, { nonEmpty: true });
   const name = readStringField(value, 'name', path, diagnostics, false);
@@ -149,6 +155,9 @@ function readInstance(
   const properties = hasOwn(value, 'properties')
     ? readProperties(value['properties'], [...path, 'properties'], diagnostics)
     : undefined;
+  const viewLayout = hasOwn(value, 'viewLayout')
+    ? readViewLayout(value['viewLayout'], [...path, 'viewLayout'], diagnostics)
+    : undefined;
   if (id === undefined || device === undefined) return undefined;
   return {
     id,
@@ -156,6 +165,7 @@ function readInstance(
     ...(name === undefined ? {} : { name: name.trim() }),
     ...(properties === undefined ? {} : { properties }),
     ...(pose === undefined ? {} : { pose }),
+    ...(viewLayout === undefined ? {} : { viewLayout }),
   };
 }
 

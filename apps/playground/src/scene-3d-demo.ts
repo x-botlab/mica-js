@@ -433,12 +433,34 @@ try {
   ];
 
   let activePush: ((dir: 1 | -1) => void) | undefined;
+  const assetStore = new Map<string, { readonly name: string; bytes: Uint8Array }>();
+  const demoAssets = {
+    async select() {
+      const first = assetStore.entries().next().value;
+      return first === undefined ? undefined : { id: first[0], name: first[1].name };
+    },
+    async read(assetId: string) {
+      const entry = assetStore.get(assetId);
+      if (entry === undefined) throw new Error(`演示资产库找不到 ${assetId}`);
+      return entry.bytes.slice();
+    },
+    async upload(request: {
+      readonly name: string;
+      readonly bytes: Uint8Array;
+      readonly replace: string | undefined;
+    }) {
+      const id = request.replace ?? crypto.randomUUID();
+      assetStore.set(id, { name: request.name, bytes: request.bytes.slice() });
+      return { id, name: request.name };
+    },
+  };
 
   const workbench = await createScene3DWorkbench(host, {
     document: opened.document,
     registry,
     loadModule,
     templates,
+    assets: demoAssets,
     viewBaseUrlTemplate: `${location.protocol}//\${id}.localhost${location.port ? `:${location.port}` : ''}${base}environment/`,
     contributions: {
       containers: [{ id: 'demo.library', title: '器件库', icon: 'library', order: -50 }],
@@ -550,6 +572,12 @@ try {
             registry,
             wasmUrl,
             poseThrottleMs: 8,
+            resolveResource: async (request) => {
+              if (request.reference.mode !== 'asset') {
+                throw new Error(`Unsupported resource mode: ${request.reference.mode}`);
+              }
+              return demoAssets.read(request.reference.assetId);
+            },
           });
         } catch (cause) {
           channel.port1.close();
@@ -599,6 +627,10 @@ try {
           onDidPoseFrame: client.onDidPoseFrame,
           applyExternalWrench: (wrench) => client.applyExternalWrench(wrench),
           setDebugTelemetry: (enabled) => client.setDebugTelemetry(enabled),
+          pause: () => client.pause(),
+          resume: () => client.resume(),
+          step: (steps) => client.step(steps),
+          setTimeScale: (scale) => client.setTimeScale(scale),
           async reset() {
             await client.reset();
             await client.resume();

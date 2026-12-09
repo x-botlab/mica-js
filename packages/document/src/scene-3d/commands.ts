@@ -1,3 +1,4 @@
+import type { InstanceViewLayout } from '../fused/types/document';
 import { openScene3D } from './open';
 import { uniqueSceneName } from './naming';
 import type { Scene3DDiagnostic, Scene3DDocument } from './types';
@@ -6,6 +7,11 @@ import { sceneDiagnostic } from './validation';
 export type Scene3DCommand =
   | { readonly type: 'replace'; readonly document: Scene3DDocument }
   | { readonly type: 'insertTemplate'; readonly template: Scene3DDocument }
+  | {
+      readonly type: 'setViewLayout';
+      readonly instanceId: string;
+      readonly layout: InstanceViewLayout | undefined;
+    }
   | { readonly type: 'undo' }
   | { readonly type: 'redo' }
   | { readonly type: 'save' };
@@ -76,6 +82,36 @@ export function openScene3DSession(input: unknown): Scene3DSessionResult {
             undo.push(current);
             current = next;
           }
+          return current;
+        }
+        case 'setViewLayout': {
+          const index = current.document.instances.findIndex(({ id }) => id === command.instanceId);
+          if (index < 0) {
+            return {
+              ok: false,
+              diagnostics: [
+                sceneDiagnostic(
+                  'schema/invalid-value',
+                  ['instances'],
+                  `Unknown instance "${command.instanceId}".`,
+                ),
+              ],
+            };
+          }
+          const instances = current.document.instances.map((instance) => {
+            if (instance.id !== command.instanceId) return instance;
+            if (command.layout === undefined) {
+              const rest = { ...instance };
+              delete rest.viewLayout;
+              return rest;
+            }
+            return { ...instance, viewLayout: command.layout };
+          });
+          const candidate = openScene3D({ ...current.document, instances });
+          if (!candidate.ok || candidate.diagnostics.length > 0) {
+            return { ok: false, diagnostics: candidate.diagnostics };
+          }
+          current = candidate;
           return current;
         }
         case 'replace':

@@ -2,7 +2,16 @@ import { Emitter, type Event } from '@mica-js/core/lifecycle';
 import { createRpc, type RpcPort, type RpcProxy } from '@mica-js/core/rpc';
 import type { DeviceLock, DeviceRegistry, PackageFile, Value } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
-import type { ModelEvent, RuntimeModelClient, RuntimeModelEvent } from '@mica-js/sdk/fused';
+import type {
+  DiskReader,
+  DiskWriter,
+  ModelEvent,
+  ProgramArtifact,
+  ProgramSources,
+  ResourceResolver,
+  RuntimeModelClient,
+  RuntimeModelEvent,
+} from '@mica-js/sdk/fused';
 import type {
   PhysicsExternalWrench,
   PhysicsWorldPoseFrame,
@@ -22,6 +31,7 @@ import {
   type Scene3DCosimWorkerFault,
   type Scene3DCosimWorkerStartRequest,
   type Scene3DCosimWorkerStartResult,
+  type Scene3DWorkerBinaryOverride,
 } from './worker-protocol.js';
 
 export interface Scene3DCosimWorkerAttachOptions {
@@ -36,6 +46,12 @@ export interface Scene3DCosimWorkerClientOptions {
   readonly simulationSeed?: number;
   readonly poseThrottleMs?: number;
   readonly debugTelemetry?: boolean;
+  readonly timeScale?: number;
+  readonly resolveResource?: ResourceResolver;
+  readonly readDisk?: DiskReader;
+  readonly writeDisk?: DiskWriter;
+  readonly programs?: ProgramSources;
+  readonly binaryOverrides?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
 }
 
 export interface Scene3DCosimWorkerClient {
@@ -46,11 +62,31 @@ export interface Scene3DCosimWorkerClient {
   getModel(instanceId: string): RuntimeModelClient | undefined;
   applyExternalWrench(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry(enabled: boolean): void;
-  step(): Promise<void>;
+  step(steps?: number): Promise<void>;
   resume(): Promise<void>;
-  pause(): void;
+  pause(): Promise<void>;
+  setTimeScale(scale: number): void;
   reset(): Promise<void>;
   dispose(): Promise<void>;
+}
+
+const MIN_TIME_SCALE = 0.05;
+const MAX_TIME_SCALE = 4;
+
+function clampTimeScale(scale: number): number {
+  if (!Number.isFinite(scale) || scale <= 0) return 1;
+  return Math.max(MIN_TIME_SCALE, Math.min(MAX_TIME_SCALE, scale));
+}
+
+function collectProgramArtifactTransfers(artifact: ProgramArtifact | undefined): Transferable[] {
+  if (artifact === undefined) return [];
+  if (artifact.kind === 'memory') return [artifact.data.buffer as Transferable];
+  const transfers: Transferable[] = [];
+  for (const file of artifact.files) {
+    const buf = file.data.buffer;
+    if (!transfers.includes(buf)) transfers.push(buf);
+  }
+  return transfers;
 }
 
 function collectTransferableBuffer(view: Float32Array | undefined, out: Transferable[]): void {
@@ -137,7 +173,14 @@ export function attachScene3DCosimWorker(
   options: Scene3DCosimWorkerAttachOptions = {},
 ): () => void {
   const rpc = createRpc(port);
-  const hostProxy = rpc.getProxy<IScene3DPackageHostService>(scene3dPackageHostService);
+  const hostProxy = rpc.getProxy<IScene3DPackageHostService>(scene3dPackageHostService, {
+    transfer: (member, args) => {
+      if (member === 'writeDisk' && args[1] instanceof Uint8Array) {
+        return [args[1].buffer];
+      }
+      return [];
+    },
+  });
   const loadModule = options.loadModule ?? defaultLoadModule;
   const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
   const modelEventEmitter = new Emitter<RuntimeModelEvent>();
@@ -146,6 +189,7 @@ export function attachScene3DCosimWorker(
   let cosim: Scene3DCoSimulation | undefined;
   let poseSub: { dispose(): void } | undefined;
   let stepMs = 1;
+  let timeScale = 1;
   let running = false;
   let stepping = false;
   let pumpPromise: Promise<void> | undefined;
@@ -173,9 +217,10 @@ export function attachScene3DCosimWorker(
         const now = performance.now();
         const elapsed = Math.min(32, Math.max(0, now - lastNow));
         lastNow = now;
-        accumulatorMs += elapsed;
+        accumulatorMs += elapsed * timeScale;
+        const maxSteps = Math.max(1, Math.min(32, Math.ceil(16 * Math.max(1, timeScale))));
         let ran = 0;
-        while (running && cosim !== undefined && accumulatorMs >= stepMs && ran < 16) {
+        while (running && cosim !== undefined && accumulatorMs >= stepMs && ran < maxSteps) {
           await cosim.step();
           accumulatorMs -= stepMs;
           ran += 1;
@@ -216,6 +261,18 @@ export function attachScene3DCosimWorker(
         request.placements === undefined
           ? undefined
           : new Map(request.placements.map((item) => [item.instanceId, item]));
+      let binaryOverrides: Map<string, Map<string, Uint8Array>> | undefined;
+      if (request.binaryOverrides !== undefined && request.binaryOverrides.length > 0) {
+        binaryOverrides = new Map();
+        for (const entry of request.binaryOverrides) {
+          let props = binaryOverrides.get(entry.instanceId);
+          if (props === undefined) {
+            props = new Map();
+            binaryOverrides.set(entry.instanceId, props);
+          }
+          props.set(entry.property, Uint8Array.from(entry.bytes));
+        }
+      }
       const next = await createScene3DCoSimulation({
         document: request.document,
         registry: createRpcRegistry(hostProxy),
@@ -227,10 +284,28 @@ export function attachScene3DCosimWorker(
         ...(request.simulationSeed === undefined ? {} : { simulationSeed: request.simulationSeed }),
         ...(request.poseThrottleMs === undefined ? {} : { poseThrottleMs: request.poseThrottleMs }),
         ...(request.debugTelemetry === undefined ? {} : { debugTelemetry: request.debugTelemetry }),
+        ...(request.hasResolveResource
+          ? { resolveResource: (req) => hostProxy.resolveResource(req) }
+          : {}),
+        ...(request.hasReadDisk ? { readDisk: (path) => hostProxy.readDisk(path) } : {}),
+        ...(request.hasWriteDisk
+          ? { writeDisk: (path, bytes) => hostProxy.writeDisk(path, Uint8Array.from(bytes)) }
+          : {}),
+        ...(request.hasProgramProjects
+          ? {
+              programs: {
+                projects: {
+                  resolve: (projectId, target) => hostProxy.resolveProgram(projectId, target),
+                },
+              },
+            }
+          : {}),
+        ...(binaryOverrides === undefined ? {} : { binaryOverrides }),
         onModelEvent: (event) => modelEventEmitter.fire(event),
       });
       cosim = next;
       stepMs = request.document.physics?.stepMs ?? 1;
+      timeScale = clampTimeScale(request.timeScale ?? 1);
       poseSub = next.onDidPoseFrame((frame) => poseEmitter.fire(frame));
 
       const models = request.document.instances.map(({ id }) => {
@@ -268,9 +343,13 @@ export function attachScene3DCosimWorker(
     setDebugTelemetry(enabled) {
       cosim?.setDebugTelemetry(enabled);
     },
-    async step() {
+    async step(steps = 1) {
       if (cosim === undefined) throw new Error('Co-simulation has not started.');
-      await cosim.step();
+      await stopLoop();
+      const count = Math.max(1, Math.min(200, Math.round(Number.isFinite(steps) ? steps : 1)));
+      for (let i = 0; i < count; i += 1) {
+        await cosim.step();
+      }
     },
     async resume() {
       if (cosim === undefined) throw new Error('Co-simulation has not started.');
@@ -280,8 +359,12 @@ export function attachScene3DCosimWorker(
       lastNow = performance.now();
       await pump();
     },
-    pause() {
-      void stopLoop();
+    async pause() {
+      await stopLoop();
+    },
+    setTimeScale(scale) {
+      timeScale = clampTimeScale(scale);
+      accumulatorMs = Math.min(accumulatorMs, stepMs);
     },
     async reset() {
       if (cosim === undefined) throw new Error('Co-simulation has not started.');
@@ -366,18 +449,71 @@ export async function createScene3DCosimWorkerClient(
         const bytes = await (await openLocked(lock)).read(path);
         return Uint8Array.from(bytes);
       },
+      async resolveResource(request) {
+        if (options.resolveResource === undefined) {
+          throw new Error(
+            `Property "${request.property}" on instance "${request.instanceId}" needs resolveResource.`,
+          );
+        }
+        return Uint8Array.from(await options.resolveResource(request));
+      },
+      async readDisk(path) {
+        if (options.readDisk === undefined) {
+          throw new Error(`Reading deviceData "${path}" requires readDisk.`);
+        }
+        return Uint8Array.from(await options.readDisk(path));
+      },
+      async writeDisk(path, bytes) {
+        if (options.writeDisk === undefined) return;
+        await options.writeDisk(path, Uint8Array.from(bytes));
+      },
+      async resolveProgram(projectId, target) {
+        const provider = options.programs?.projects;
+        if (provider === undefined) {
+          throw new Error(`Resolving project program "${projectId}" requires programs.projects.`);
+        }
+        const artifact = await provider.resolve(projectId, target);
+        if (artifact.kind === 'memory') {
+          return { ...artifact, data: Uint8Array.from(artifact.data) };
+        }
+        return {
+          ...artifact,
+          files: artifact.files.map((file) => ({
+            path: file.path,
+            data: Uint8Array.from(file.data),
+          })),
+        };
+      },
     },
     {
       transfer: (member, value) => {
-        if (member === 'read' && value instanceof Uint8Array) {
+        if (
+          (member === 'read' || member === 'resolveResource' || member === 'readDisk') &&
+          value instanceof Uint8Array
+        ) {
           return [value.buffer];
+        }
+        if (member === 'resolveProgram') {
+          return collectProgramArtifactTransfers(value as ProgramArtifact | undefined);
         }
         return [];
       },
     },
   );
 
-  const proxy = rpc.getProxy(scene3dCosimService);
+  const proxy = rpc.getProxy(scene3dCosimService, {
+    transfer: (member, args) => {
+      if (member !== 'start') return [];
+      const req = args[0] as Scene3DCosimWorkerStartRequest | undefined;
+      if (req?.binaryOverrides === undefined) return [];
+      const transfers: Transferable[] = [];
+      for (const entry of req.binaryOverrides) {
+        const buf = entry.bytes.buffer;
+        if (!transfers.includes(buf)) transfers.push(buf);
+      }
+      return transfers;
+    },
+  });
   const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
   const faultEmitter = new Emitter<Scene3DCosimWorkerFault>();
   const eventEmitters = new Map<string, Map<string, Emitter<ModelEvent<Value>>>>();
@@ -388,6 +524,15 @@ export async function createScene3DCosimWorkerClient(
     eventEmitters.get(entry.instanceId)?.get(entry.event)?.fire(entry.payload);
   });
 
+  const serializedBinaryOverrides: Scene3DWorkerBinaryOverride[] = [];
+  if (options.binaryOverrides !== undefined) {
+    for (const [instanceId, propMap] of options.binaryOverrides) {
+      for (const [property, bytes] of propMap) {
+        serializedBinaryOverrides.push({ instanceId, property, bytes: Uint8Array.from(bytes) });
+      }
+    }
+  }
+
   try {
     const started = await proxy.start({
       document: options.document,
@@ -396,6 +541,14 @@ export async function createScene3DCosimWorkerClient(
       ...(options.simulationSeed === undefined ? {} : { simulationSeed: options.simulationSeed }),
       ...(options.poseThrottleMs === undefined ? {} : { poseThrottleMs: options.poseThrottleMs }),
       ...(options.debugTelemetry === undefined ? {} : { debugTelemetry: options.debugTelemetry }),
+      ...(options.timeScale === undefined ? {} : { timeScale: options.timeScale }),
+      ...(options.resolveResource === undefined ? {} : { hasResolveResource: true }),
+      ...(options.readDisk === undefined ? {} : { hasReadDisk: true }),
+      ...(options.writeDisk === undefined ? {} : { hasWriteDisk: true }),
+      ...(options.programs?.projects === undefined ? {} : { hasProgramProjects: true }),
+      ...(serializedBinaryOverrides.length === 0
+        ? {}
+        : { binaryOverrides: serializedBinaryOverrides }),
     });
 
     const models = new Map<string, RuntimeModelClient>();
@@ -431,11 +584,12 @@ export async function createScene3DCosimWorkerClient(
         if (disposed) return;
         void proxy.setDebugTelemetry(enabled).catch((cause) => faultEmitter.fire(asFault(cause)));
       },
-      step: () => proxy.step(),
+      step: (steps?: number) => proxy.step(steps),
       resume: () => proxy.resume(),
-      pause() {
+      pause: () => proxy.pause(),
+      setTimeScale(scale) {
         if (disposed) return;
-        void proxy.pause().catch((cause) => faultEmitter.fire(asFault(cause)));
+        void proxy.setTimeScale(scale).catch((cause) => faultEmitter.fire(asFault(cause)));
       },
       reset: () => proxy.reset(),
       async dispose() {

@@ -427,6 +427,33 @@
 .mica-scene3d .mica-wb-activity-bar > button {
   padding: 0;
 }
+.mica-scene3d .mica-wb-property {
+  padding: 4px 0;
+}
+.mica-scene3d-speed-select {
+  min-height: 28px;
+  padding: 2px 6px;
+  border: 1px solid var(--mica-border);
+  border-radius: 16px;
+  background: var(--mica-bg);
+  color: var(--mica-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.mica-scene3d-physics-presets {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.mica-scene3d-physics-presets > button {
+  flex: 1;
+  min-height: 24px;
+  padding: 2px 6px;
+  font-size: 12px;
+  background: var(--mica-bg);
+  border: 1px solid var(--mica-border);
+  border-radius: 4px;
+}
 
 @container (width < 720px) {
   .mica-scene3d-tool-label {
