@@ -70,6 +70,37 @@ export interface ModelContactSample {
   readonly normalForceN: number;
 }
 
+/** 3-axis magnetic flux density reading in sensor-local Mica coordinates (µT). */
+export interface ModelMagneticFieldSample {
+  /** Magnetic flux density `[Bx, By, Bz]` in sensor-local Mica coordinates (µT). */
+  readonly fieldUt: readonly [number, number, number];
+  /** Magnitude `|B|` in microtesla (µT). */
+  readonly magnitudeUt: number;
+}
+
+/** GNSS receiver sample converted into WGS-84 and local ENU coordinates. */
+export interface ModelGnssSample {
+  readonly fix: 0 | 1 | 2;
+  readonly satellites: number;
+  readonly hdop: number;
+  readonly latDeg: number;
+  readonly lonDeg: number;
+  readonly altM: number;
+  readonly speedMS: number;
+  readonly courseDeg: number;
+  readonly enuM: readonly [eastM: number, northM: number, upM: number];
+}
+
+export type ModelCameraFormat = 'gray' | 'rgb' | 'depth';
+
+/** Rendered virtual camera frame (`gray`: 1B/px, `rgb`: 3B/px, `depth`: Float32 mm). */
+export interface ModelCameraFrame {
+  readonly width: number;
+  readonly height: number;
+  readonly format: ModelCameraFormat;
+  readonly data: Uint8Array | Float32Array;
+}
+
 /**
  * Same-thread synchronous physics bridge injected into `ModelContext.physics` during 3D
  * co-simulation (RFC 0032). Undefined in 2D and pure-circuit headless sessions.
@@ -80,6 +111,9 @@ export interface ModelPhysicsBridge {
   readEncoder(encoderId: string): ModelEncoderSample;
   readSampleRay(rayId: string): ModelSampleRayHit;
   readContact(sensorId: string): ModelContactSample;
+  readMagneticField(sensorId: string): ModelMagneticFieldSample;
+  readGnss(gnssId: string): ModelGnssSample;
+  readCamera(cameraId: string): ModelCameraFrame;
 }
 
 /**

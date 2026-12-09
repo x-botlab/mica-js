@@ -807,4 +807,134 @@ device AngleSensor() {
     await expect(run('bad-led-color')).rejects.toThrow('color');
     await expect(run('bad-led-missing-target')).rejects.toThrow('requires node or pose');
   });
+
+  it('validates magnetic, gnss, and camera registrations and enforces bridge handle isolation', async () => {
+    const devId = 'test:p1-sensors';
+    const { registry, dependencies } = buildRegistry({
+      [devId]: {
+        manifest: {
+          publisher: 'test',
+          name: 'p1-sensors',
+          version: '1.0.0',
+          engines: { mica: '^1.0.0' },
+          displayName: 'P1 Sensors',
+          entries: { view3d: 'view3d.js' },
+          properties: { mode: { type: 'string', default: 'valid' } },
+        },
+        files: {
+          'view3d.js': `export function create(ctx) {
+            const idQ = [0, 0, 0, 1];
+            const idPose = { positionMm: [0, 0, 0], orientation: idQ };
+            ctx.addBody({ id: 'base', kind: 'fixed', pose: idPose });
+            const mode = ctx.props.mode;
+            if (mode === 'valid') {
+              ctx.addMagneticPath({
+                id: 'wire',
+                body: 'base',
+                channel: 'em-20khz',
+                pointsMm: [[0, 0, -100], [0, 0, 100]],
+                currentA: 0.2,
+              });
+              ctx.addMagnet({ id: 'mag', body: 'base', pose: idPose, momentAm2: [0, 0.5, 0] });
+              ctx.addMagneticSensor({ id: 'hall', body: 'base', pose: idPose, channel: 'em-20khz', noiseStdUt: 0.1 });
+              ctx.addGnss({ id: 'gps', body: 'base', pose: idPose, horizontalStdM: 1.5, verticalStdM: 3 });
+              ctx.addCamera({ id: 'cam', body: 'base', pose: idPose, width: 32, height: 24, fovDeg: 60, nearMm: 10, farMm: 2000, format: 'rgb' });
+            } else if (mode === 'bad-mag-path') {
+              ctx.addMagneticPath({ id: 'p', body: 'base', channel: 'ac', pointsMm: [[0, 0, 0]], currentA: 1 });
+            } else if (mode === 'bad-mag-noise') {
+              ctx.addMagneticSensor({ id: 'm', body: 'base', pose: idPose, noiseStdUt: -1 });
+            } else if (mode === 'bad-gnss-std') {
+              ctx.addGnss({ id: 'g', body: 'base', pose: idPose, horizontalStdM: -0.5 });
+            } else if (mode === 'bad-cam-size') {
+              ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 2, height: 24 });
+            } else if (mode === 'bad-cam-fov') {
+              ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, fovDeg: 170 });
+            } else if (mode === 'bad-cam-clip') {
+              ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, nearMm: 100, farMm: 50 });
+            }
+            return {};
+          }`,
+        },
+      },
+    });
+
+    const run = async (mode: string) => {
+      const session = await createView3DSession({
+        document: {
+          version: 2,
+          dependencies,
+          instances: [
+            {
+              id: MOTOR_ID,
+              device: devId,
+              pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+              properties: { mode },
+            },
+          ],
+          mounts: [],
+          connections: [],
+        },
+        registry,
+        loadModule: loadJs,
+        createRenderScene: createHeadlessView3DRenderScene,
+      });
+      const placement = session.placements.get(MOTOR_ID)!;
+      session.dispose();
+      return placement;
+    };
+
+    const valid = await run('valid');
+    expect(valid.magneticPaths).toHaveLength(1);
+    expect(valid.magnets).toHaveLength(1);
+    expect(valid.magneticSensors).toHaveLength(1);
+    expect(valid.gnssSensors).toHaveLength(1);
+    expect(valid.cameras).toHaveLength(1);
+
+    const fakeWorld: PhysicsWorld = {
+      bodyCount: 0,
+      bodyIndex: () => undefined,
+      setActuator() {},
+      applyExternalWrench() {},
+      readImu: () => ({ accelMmS2: [0, 0, 0], gyroRadS: [0, 0, 0], orientation: IDENTITY }),
+      readEncoder: () => ({ position: 0, velocity: 0, effort: 0 }),
+      readSampleRay: () => ({ hit: false, distanceMm: 0, normal: [0, 0, 0] }),
+      readContact: () => ({ inContact: false, normalForceN: 0 }),
+      readMagneticField: () => ({ fieldUt: [1, 2, 3], magnitudeUt: Math.hypot(1, 2, 3) }),
+      readGnss: () => ({
+        fix: 2,
+        satellites: 10,
+        hdop: 0.9,
+        latDeg: 31.23,
+        lonDeg: 121.47,
+        altM: 0,
+        speedMS: 0,
+        courseDeg: 0,
+        enuM: [0, 0, 0],
+      }),
+      readCamera: () => ({
+        width: 32,
+        height: 24,
+        format: 'rgb',
+        data: new Uint8Array(32 * 24 * 3),
+      }),
+      step() {},
+      snapshotPoses: () => ({ bodyPoses: new Float32Array(0) }),
+      reset() {},
+      dispose() {},
+    };
+    const bridge = createInstancePhysicsBridge(fakeWorld, MOTOR_ID, valid);
+    expect(bridge.readMagneticField('hall').magnitudeUt).toBeCloseTo(Math.hypot(1, 2, 3), 5);
+    expect(bridge.readGnss('gps').satellites).toBe(10);
+    expect(bridge.readCamera('cam').data).toHaveLength(32 * 24 * 3);
+    expect(() => bridge.readMagneticField('other')).toThrow('no registered magneticSensor');
+    expect(() => bridge.readGnss('other')).toThrow('no registered gnss');
+    expect(() => bridge.readCamera('other')).toThrow('no registered camera');
+
+    await expect(run('bad-mag-path')).rejects.toThrow('at least 2');
+    await expect(run('bad-mag-noise')).rejects.toThrow('non-negative');
+    await expect(run('bad-gnss-std')).rejects.toThrow('non-negative');
+    await expect(run('bad-cam-size')).rejects.toThrow('[4, 320]');
+    await expect(run('bad-cam-fov')).rejects.toThrow('(5, 160)');
+    await expect(run('bad-cam-clip')).rejects.toThrow('greater than nearMm');
+  });
 });

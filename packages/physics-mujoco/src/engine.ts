@@ -6,9 +6,12 @@ import loadMujoco, {
   type MjModel,
 } from '@mujoco/mujoco';
 import type {
+  ModelCameraFrame,
   ModelContactSample,
   ModelEncoderSample,
+  ModelGnssSample,
   ModelImuSample,
+  ModelMagneticFieldSample,
   ModelSampleRayHit,
 } from '@mica-js/sdk/fused';
 import {
@@ -24,15 +27,24 @@ import {
   type PhysicsEngine,
   type PhysicsExternalWrench,
   type PhysicsWorld,
-  type QuaternionXyzw,
-  type View3DRasterTexture,
 } from '@mica-js/sdk/view3d';
+import { compileSceneToMjcf, type CompiledMjcfImu, type CompiledMjcfSampleRay } from './mjcf.js';
+import { renderCameraFrame, type CompiledCameraGeom, type LiveCameraEntry } from './camera.js';
 import {
-  compileSceneToMjcf,
-  type CompiledMjcfImu,
-  type CompiledMjcfOpticalSurface,
-  type CompiledMjcfSampleRay,
-} from './mjcf.js';
+  buildOpticalSampler,
+  sampleRasterTexture,
+  type CompiledOpticalSampler,
+} from './optical.js';
+import {
+  evaluateMagneticSensor,
+  readGnssSample,
+  rotateVecByXyzw,
+  stepGnssEntry,
+  type LiveGnssState,
+  type LiveMagneticPathSource,
+  type LiveMagneticSensorEntry,
+  type LiveMagnetSource,
+} from './sensors.js';
 
 export interface MujocoPhysicsEngineOptions {
   /** Optional custom loader for `@mujoco/mujoco` (e.g. custom WASM URL/locateFile in browser workers). */
@@ -85,148 +97,11 @@ function createNormalSampler(seed: number): () => number {
   };
 }
 
-function rotateVecByXyzw(
-  [qx, qy, qz, qw]: QuaternionXyzw,
-  [vx, vy, vz]: readonly [number, number, number],
-): readonly [number, number, number] {
-  const tx = 2 * (qy * vz - qz * vy);
-  const ty = 2 * (qz * vx - qx * vz);
-  const tz = 2 * (qx * vy - qy * vx);
-  return [
-    vx + qw * tx + (qy * tz - qz * ty),
-    vy + qw * ty + (qz * tx - qx * tz),
-    vz + qw * tz + (qx * ty - qy * tx),
-  ];
-}
-
 function allFinite(values: ArrayLike<number>): boolean {
   for (let i = 0; i < values.length; i += 1) {
     if (!Number.isFinite(values[i]!)) return false;
   }
   return true;
-}
-
-/**
- * Creates a `PhysicsEngine` backed by the official `@mujoco/mujoco` WASM module.
- */
-function parseHexRgb(hex: string): readonly [number, number, number] {
-  const clean = hex.startsWith('#') ? hex.slice(1) : hex;
-  const r = Number.parseInt(clean.slice(0, 2), 16) / 255;
-  const g = Number.parseInt(clean.slice(2, 4), 16) / 255;
-  const b = Number.parseInt(clean.slice(4, 6), 16) / 255;
-  return [r, g, b];
-}
-
-function luminance(r: number, g: number, b: number): number {
-  return Math.min(1, Math.max(0, 0.2126 * r + 0.7152 * g + 0.0722 * b));
-}
-
-function clampUnit(value: number): number {
-  return Math.min(1, Math.max(0, value));
-}
-
-function sampleRasterTexture(
-  map: View3DRasterTexture,
-  u: number,
-  v: number,
-  fallbackColor: readonly [number, number, number] | undefined,
-  fallbackReflectance: number | undefined,
-): { readonly reflectance: number; readonly color: readonly [number, number, number] } {
-  if (u < 0 || u > 1 || v < 0 || v > 1) {
-    if (fallbackColor !== undefined) {
-      return {
-        reflectance:
-          fallbackReflectance ?? luminance(fallbackColor[0], fallbackColor[1], fallbackColor[2]),
-        color: fallbackColor,
-      };
-    }
-    if (fallbackReflectance !== undefined) {
-      return {
-        reflectance: fallbackReflectance,
-        color: [fallbackReflectance, fallbackReflectance, fallbackReflectance],
-      };
-    }
-  }
-  const { width, height, format, data } = map;
-  const cu = clampUnit(u);
-  const cv = clampUnit(v);
-  const fx = Math.min(width - 1, Math.max(0, cu * width - 0.5));
-  const fy = Math.min(height - 1, Math.max(0, cv * height - 0.5));
-  const x0 = Math.floor(fx);
-  const x1 = Math.min(width - 1, x0 + 1);
-  const tx = fx - x0;
-  const y0 = Math.floor(fy);
-  const y1 = Math.min(height - 1, y0 + 1);
-  const ty = fy - y0;
-
-  if (format === 'gray') {
-    const g00 = (data[y0 * width + x0] ?? 0) / 255;
-    const g10 = (data[y0 * width + x1] ?? 0) / 255;
-    const g01 = (data[y1 * width + x0] ?? 0) / 255;
-    const g11 = (data[y1 * width + x1] ?? 0) / 255;
-    const g0 = g00 + (g10 - g00) * tx;
-    const g1 = g01 + (g11 - g01) * tx;
-    const g = clampUnit(g0 + (g1 - g0) * ty);
-    return { reflectance: g, color: [g, g, g] };
-  }
-
-  const readChannel = (c: number) => {
-    const c00 = (data[(y0 * width + x0) * 4 + c] ?? 0) / 255;
-    const c10 = (data[(y0 * width + x1) * 4 + c] ?? 0) / 255;
-    const c01 = (data[(y1 * width + x0) * 4 + c] ?? 0) / 255;
-    const c11 = (data[(y1 * width + x1) * 4 + c] ?? 0) / 255;
-    const c0 = c00 + (c10 - c00) * tx;
-    const c1 = c01 + (c11 - c01) * tx;
-    return clampUnit(c0 + (c1 - c0) * ty);
-  };
-  const r = readChannel(0);
-  const g = readChannel(1);
-  const b = readChannel(2);
-  const a = readChannel(3);
-  if (a < 1) {
-    const bg =
-      fallbackColor ??
-      (fallbackReflectance === undefined
-        ? ([0, 0, 0] as const)
-        : ([fallbackReflectance, fallbackReflectance, fallbackReflectance] as const));
-    const outR = r * a + bg[0] * (1 - a);
-    const outG = g * a + bg[1] * (1 - a);
-    const outB = b * a + bg[2] * (1 - a);
-    return {
-      reflectance: luminance(outR, outG, outB),
-      color: [outR, outG, outB],
-    };
-  }
-  return {
-    reflectance: luminance(r, g, b),
-    color: [r, g, b],
-  };
-}
-
-interface CompiledOpticalSampler {
-  readonly isZAligned: boolean;
-  readonly map: View3DRasterTexture | undefined;
-  readonly sizeMm: readonly [number, number] | undefined;
-  readonly fallbackColor: readonly [number, number, number] | undefined;
-  readonly fallbackReflectance: number | undefined;
-}
-
-function buildOpticalSampler(entry: CompiledMjcfOpticalSurface): CompiledOpticalSampler {
-  const { color, reflectance, map } = entry.surface;
-  const fallbackColor = color === undefined ? undefined : parseHexRgb(color);
-  const fallbackReflectance =
-    reflectance !== undefined
-      ? reflectance
-      : fallbackColor !== undefined
-        ? luminance(fallbackColor[0], fallbackColor[1], fallbackColor[2])
-        : undefined;
-  return {
-    isZAligned: entry.isZAligned,
-    map,
-    sizeMm: entry.sizeMm,
-    fallbackColor,
-    fallbackReflectance,
-  };
 }
 
 export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions): PhysicsEngine {
@@ -343,17 +218,24 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         });
       }
 
+      const resolveBodyId = (mjName: string): number => {
+        let bodyId = bodyIdByMjName.get(mjName);
+        if (bodyId === undefined) {
+          bodyId = requireId(OBJ_BODY, mjName, 'body');
+          bodyIdByMjName.set(mjName, bodyId);
+        }
+        return bodyId;
+      };
+
       const rayMap = new Map<
         string,
         { readonly ray: CompiledMjcfSampleRay; readonly bodyId: number }
       >();
       for (const ray of compiled.sampleRays) {
-        let bodyId = bodyIdByMjName.get(ray.bodyMjName);
-        if (bodyId === undefined) {
-          bodyId = requireId(OBJ_BODY, ray.bodyMjName, 'body');
-          bodyIdByMjName.set(ray.bodyMjName, bodyId);
-        }
-        rayMap.set(`${ray.instanceId}\u0000${ray.rayId}`, { ray, bodyId });
+        rayMap.set(`${ray.instanceId}\u0000${ray.rayId}`, {
+          ray,
+          bodyId: resolveBodyId(ray.bodyMjName),
+        });
       }
 
       const contactMap = new Map<string, number>();
@@ -365,8 +247,95 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
       const opticalSurfaceByGeomId = new Map<number, CompiledOpticalSampler>();
       for (const entry of compiled.opticalSurfaces) {
         const geomId = requireId(OBJ_GEOM, entry.geomMjName, 'geom');
-        opticalSurfaceByGeomId.set(geomId, buildOpticalSampler(entry));
+        opticalSurfaceByGeomId.set(
+          geomId,
+          buildOpticalSampler(entry.isZAligned, entry.surface, entry.sizeMm),
+        );
       }
+
+      const pathsByChannel = new Map<string, LiveMagneticPathSource[]>();
+      for (const p of compiled.magneticPaths) {
+        const list = pathsByChannel.get(p.channel) ?? [];
+        list.push({
+          mjBodyId: resolveBodyId(p.bodyMjName),
+          channel: p.channel,
+          pointsM: p.pointsMm.map(([x, y, z]) => [x / 1000, y / 1000, z / 1000] as const),
+          closed: p.closed,
+          currentA: p.currentA,
+        });
+        pathsByChannel.set(p.channel, list);
+      }
+
+      const magnetsByChannel = new Map<string, LiveMagnetSource[]>();
+      for (const m of compiled.magnets) {
+        const list = magnetsByChannel.get(m.channel) ?? [];
+        list.push({
+          mjBodyId: resolveBodyId(m.bodyMjName),
+          channel: m.channel,
+          pose: m.pose,
+          momentAm2: m.momentAm2,
+        });
+        magnetsByChannel.set(m.channel, list);
+      }
+
+      const magSensorMap = new Map<string, LiveMagneticSensorEntry>();
+      for (const s of compiled.magneticSensors) {
+        const seed = hashSeed(baseSeed, s.instanceId, `mag:${s.sensorId}`);
+        magSensorMap.set(`${s.instanceId}\u0000${s.sensorId}`, {
+          mjBodyId: resolveBodyId(s.bodyMjName),
+          pose: s.pose,
+          channel: s.channel,
+          includeEarthField: s.includeEarthField,
+          noiseStdUt: s.noiseStdUt,
+          seed,
+          sampleNoise: createNormalSampler(seed),
+        });
+      }
+
+      const gnssMap = new Map<string, LiveGnssState>();
+      for (const g of compiled.gnssSensors) {
+        const seed = hashSeed(baseSeed, g.instanceId, `gnss:${g.gnssId}`);
+        gnssMap.set(`${g.instanceId}\u0000${g.gnssId}`, {
+          mjBodyId: resolveBodyId(g.bodyMjName),
+          pose: g.pose,
+          horizontalStdM: g.horizontalStdM,
+          verticalStdM: g.verticalStdM,
+          velocityStdMS: g.velocityStdMS,
+          driftTauSec: g.driftTauSec,
+          skyOcclusion: g.skyOcclusion,
+          seed,
+          sampleNoise: createNormalSampler(seed),
+          driftEnuM: [0, 0, 0],
+          prevPosM: undefined,
+          velMicaMS: [0, 0, 0],
+        });
+      }
+
+      const cameraMap = new Map<string, LiveCameraEntry>();
+      for (const cam of compiled.cameras) {
+        cameraMap.set(`${cam.instanceId}\u0000${cam.cameraId}`, {
+          mjBodyId: resolveBodyId(cam.bodyMjName),
+          pose: cam.pose,
+          width: cam.width,
+          height: cam.height,
+          fovDeg: cam.fovDeg,
+          nearMm: cam.nearMm,
+          farMm: cam.farMm,
+          format: cam.format,
+        });
+      }
+
+      const cameraGeoms: CompiledCameraGeom[] = compiled.cameraGeoms.map((g) => {
+        const geomId = requireId(OBJ_GEOM, g.geomMjName, 'geom');
+        return {
+          mjGeomId: geomId,
+          mjBodyId: resolveBodyId(g.bodyMjName),
+          shape: g.shape,
+          boundRadiusM: g.boundRadiusM,
+          centerOffsetJ: g.centerOffsetJ,
+          sampler: opticalSurfaceByGeomId.get(geomId),
+        };
+      });
 
       const groundGeomId = scene.config.ground.enabled
         ? mj.mj_name2id(model, OBJ_GEOM, 'mica_ground')
@@ -541,6 +510,13 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             );
           }
           contactsDirty = true;
+          if (gnssMap.size > 0) {
+            const xpos = data.xpos as Float64Array;
+            const xquat = data.xquat as Float64Array;
+            for (const entry of gnssMap.values()) {
+              stepGnssEntry(entry, stepSec, xpos, xquat);
+            }
+          }
         },
         snapshotPoses(out, options) {
           requireAlive();
@@ -791,6 +767,76 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             normalForceN,
           };
         },
+        readMagneticField(instanceId, sensorId): ModelMagneticFieldSample {
+          requireAlive();
+          const entry = magSensorMap.get(`${instanceId}\u0000${sensorId}`);
+          if (entry === undefined) {
+            throw new PhysicsRuntimeError(
+              'physics/unknown-handle',
+              `Unknown magneticSensor "${sensorId}" on instance "${instanceId}".`,
+              instanceId,
+            );
+          }
+          return evaluateMagneticSensor(
+            entry,
+            pathsByChannel,
+            magnetsByChannel,
+            scene.config.earthMagneticFieldUt,
+            data.xpos as Float64Array,
+            data.xquat as Float64Array,
+          );
+        },
+        readGnss(instanceId, gnssId): ModelGnssSample {
+          requireAlive();
+          const entry = gnssMap.get(`${instanceId}\u0000${gnssId}`);
+          if (entry === undefined) {
+            throw new PhysicsRuntimeError(
+              'physics/unknown-handle',
+              `Unknown gnss "${gnssId}" on instance "${instanceId}".`,
+              instanceId,
+            );
+          }
+          return readGnssSample(
+            entry,
+            scene.config,
+            data.xpos as Float64Array,
+            data.xquat as Float64Array,
+            (originJ, dirJ, excludeBodyId) => {
+              const dist = mj.mj_ray(
+                model,
+                data,
+                originJ,
+                dirJ,
+                [1, 1, 1, 1, 1, 1],
+                true,
+                excludeBodyId,
+                rayGeomBuffer,
+                rayNormalBuffer,
+              );
+              return dist >= 0;
+            },
+          );
+        },
+        readCamera(instanceId, cameraId): ModelCameraFrame {
+          requireAlive();
+          const entry = cameraMap.get(`${instanceId}\u0000${cameraId}`);
+          if (entry === undefined) {
+            throw new PhysicsRuntimeError(
+              'physics/unknown-handle',
+              `Unknown camera "${cameraId}" on instance "${instanceId}".`,
+              instanceId,
+            );
+          }
+          return renderCameraFrame(
+            entry,
+            cameraGeoms,
+            { enabled: scene.config.ground.enabled, yM: scene.config.ground.yMm / 1000 },
+            data.xpos as Float64Array,
+            data.xquat as Float64Array,
+            data.geom_xpos as Float64Array,
+            data.geom_xmat as Float64Array,
+          );
+        },
         reset() {
           requireAlive();
           mj.mj_resetData(model, data);
@@ -801,6 +847,15 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             entry.sampleNoise = createNormalSampler(
               hashSeed(baseSeed, entry.meta.instanceId, entry.meta.imuId),
             );
+          }
+          for (const entry of magSensorMap.values()) {
+            entry.sampleNoise = createNormalSampler(entry.seed);
+          }
+          for (const entry of gnssMap.values()) {
+            entry.sampleNoise = createNormalSampler(entry.seed);
+            entry.driftEnuM = [0, 0, 0];
+            entry.prevPosM = undefined;
+            entry.velMicaMS = [0, 0, 0];
           }
           contactsDirty = true;
         },

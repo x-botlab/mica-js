@@ -390,6 +390,8 @@ describe('module scene document', () => {
         friction: [0.95, 0.02, DEFAULT_SCENE_3D_PHYSICS.ground.friction[2]],
         restitution: 0.1,
       },
+      geoOrigin: DEFAULT_SCENE_3D_PHYSICS.geoOrigin,
+      earthMagneticFieldUt: DEFAULT_SCENE_3D_PHYSICS.earthMagneticFieldUt,
     });
     expect(resolveScene3DPhysics({ ground: false }).ground.enabled).toBe(false);
     expect(resolveScene3DPhysics(undefined)).toEqual(DEFAULT_SCENE_3D_PHYSICS);
@@ -492,6 +494,38 @@ describe('module scene document', () => {
           code: 'document/invalid-view-layout',
           pointer: '/instances/0/viewLayout/properties/height',
         },
+      ],
+    });
+  });
+
+  it('parses optional geoOrigin and earthMagneticFieldUt and rejects invalid ranges', () => {
+    const valid = openScene3D({
+      ...empty,
+      physics: {
+        geoOrigin: { latDeg: 39.9042, lonDeg: 116.4074, altM: 43, headingDeg: 90 },
+        earthMagneticFieldUt: [1.5, -40, -28],
+      },
+    });
+    expect(valid).toMatchObject({ ok: true, diagnostics: [] });
+    expect(resolveScene3DPhysics(documentOf(valid).physics)).toMatchObject({
+      geoOrigin: { latDeg: 39.9042, lonDeg: 116.4074, altM: 43, headingDeg: 90 },
+      earthMagneticFieldUt: [1.5, -40, -28],
+    });
+
+    const invalid = openScene3D({
+      ...empty,
+      physics: {
+        geoOrigin: { latDeg: 95, lonDeg: -200, altM: Number.NaN },
+        earthMagneticFieldUt: [1, 2],
+      },
+    });
+    expect(invalid).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'physics/invalid-config', pointer: '/physics/geoOrigin/latDeg' },
+        { code: 'physics/invalid-config', pointer: '/physics/geoOrigin/lonDeg' },
+        { code: 'physics/invalid-config', pointer: '/physics/geoOrigin/altM' },
+        { code: 'physics/invalid-config', pointer: '/physics/earthMagneticFieldUt' },
       ],
     });
   });

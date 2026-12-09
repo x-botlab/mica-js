@@ -10,6 +10,7 @@ import { createHeadlessControlHandle, NOOP_LED_HANDLE } from './electrical.js';
 import type {
   View3DActuator,
   View3DBody,
+  View3DCamera,
   View3DCollider,
   View3DConnector,
   View3DContact,
@@ -17,9 +18,13 @@ import type {
   View3DContext,
   View3DControl,
   View3DEncoder,
+  View3DGnss,
   View3DImu,
   View3DJoint,
   View3DLed,
+  View3DMagnet,
+  View3DMagneticPath,
+  View3DMagneticSensor,
   View3DNode,
   View3DPinReference,
   View3DPlacement,
@@ -48,6 +53,11 @@ export function createRegistration(
   const imus = new Map<string, View3DImu>();
   const encoders = new Map<string, View3DEncoder>();
   const contactSensors = new Map<string, View3DContactSensor>();
+  const magneticPaths = new Map<string, View3DMagneticPath>();
+  const magnets = new Map<string, View3DMagnet>();
+  const magneticSensors = new Map<string, View3DMagneticSensor>();
+  const gnssSensors = new Map<string, View3DGnss>();
+  const cameras = new Map<string, View3DCamera>();
   const leds = new Map<string, View3DLed>();
   const controls = new Map<string, View3DControl>();
   const nodes = new Map<string, View3DNode>();
@@ -317,6 +327,125 @@ export function createRegistration(
     addContactSensor(input) {
       add(contactSensors, input);
     },
+    addMagneticPath(input) {
+      const path = add(magneticPaths, input);
+      if (typeof path.channel !== 'string' || path.channel.trim() === '') {
+        throw new Error(
+          `physics/invalid-sensor: Magnetic path ${path.id} requires non-empty channel`,
+        );
+      }
+      if (!Array.isArray(path.pointsMm) || path.pointsMm.length < 2) {
+        throw new Error(
+          `physics/invalid-sensor: Magnetic path ${path.id} requires at least 2 pointsMm`,
+        );
+      }
+      if (path.pointsMm.some((point) => !finiteTuple(point, 3))) {
+        throw new Error(
+          `physics/invalid-sensor: Magnetic path ${path.id} pointsMm must have finite coordinates`,
+        );
+      }
+      if (typeof path.currentA !== 'number' || !Number.isFinite(path.currentA)) {
+        throw new Error(`physics/invalid-sensor: Magnetic path ${path.id} currentA must be finite`);
+      }
+    },
+    addMagnet(input) {
+      const magnet = add(magnets, input);
+      checkPose(magnet.pose);
+      if (
+        magnet.channel !== undefined &&
+        (typeof magnet.channel !== 'string' || magnet.channel.trim() === '')
+      ) {
+        throw new Error(`physics/invalid-sensor: Magnet ${magnet.id} channel must be non-empty`);
+      }
+      if (!finiteTuple(magnet.momentAm2, 3)) {
+        throw new Error(
+          `physics/invalid-sensor: Magnet ${magnet.id} momentAm2 must have 3 finite components`,
+        );
+      }
+    },
+    addMagneticSensor(input) {
+      const sensor = add(magneticSensors, input);
+      checkPose(sensor.pose);
+      if (
+        sensor.channel !== undefined &&
+        (typeof sensor.channel !== 'string' || sensor.channel.trim() === '')
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: Magnetic sensor ${sensor.id} channel must be non-empty`,
+        );
+      }
+      if (
+        sensor.noiseStdUt !== undefined &&
+        (typeof sensor.noiseStdUt !== 'number' ||
+          !Number.isFinite(sensor.noiseStdUt) ||
+          sensor.noiseStdUt < 0)
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: Magnetic sensor ${sensor.id} noiseStdUt must be non-negative`,
+        );
+      }
+    },
+    addGnss(input) {
+      const gnss = add(gnssSensors, input);
+      checkPose(gnss.pose);
+      for (const [key, val] of [
+        ['horizontalStdM', gnss.horizontalStdM],
+        ['verticalStdM', gnss.verticalStdM],
+        ['velocityStdMS', gnss.velocityStdMS],
+        ['driftTauSec', gnss.driftTauSec],
+      ] as const) {
+        if (val !== undefined && (typeof val !== 'number' || !Number.isFinite(val) || val < 0)) {
+          throw new Error(
+            `physics/invalid-sensor: GNSS ${gnss.id} ${key} must be finite and non-negative`,
+          );
+        }
+      }
+    },
+    addCamera(input) {
+      const camera = add(cameras, input);
+      checkPose(camera.pose);
+      if (!Number.isInteger(camera.width) || camera.width < 4 || camera.width > 320) {
+        throw new Error(
+          `physics/invalid-sensor: Camera ${camera.id} width must be an integer in [4, 320]`,
+        );
+      }
+      if (!Number.isInteger(camera.height) || camera.height < 4 || camera.height > 240) {
+        throw new Error(
+          `physics/invalid-sensor: Camera ${camera.id} height must be an integer in [4, 240]`,
+        );
+      }
+      if (
+        camera.fovDeg !== undefined &&
+        (typeof camera.fovDeg !== 'number' ||
+          !Number.isFinite(camera.fovDeg) ||
+          camera.fovDeg <= 5 ||
+          camera.fovDeg >= 160)
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: Camera ${camera.id} fovDeg must be within (5, 160)`,
+        );
+      }
+      const nearMm = camera.nearMm ?? 10;
+      const farMm = camera.farMm ?? 3000;
+      if (typeof nearMm !== 'number' || !Number.isFinite(nearMm) || nearMm <= 0) {
+        throw new Error(`physics/invalid-sensor: Camera ${camera.id} nearMm must be positive`);
+      }
+      if (typeof farMm !== 'number' || !Number.isFinite(farMm) || farMm <= nearMm) {
+        throw new Error(
+          `physics/invalid-sensor: Camera ${camera.id} farMm must be greater than nearMm`,
+        );
+      }
+      if (
+        camera.format !== undefined &&
+        camera.format !== 'gray' &&
+        camera.format !== 'rgb' &&
+        camera.format !== 'depth'
+      ) {
+        throw new Error(
+          `physics/invalid-sensor: Camera ${camera.id} format must be 'gray', 'rgb', or 'depth'`,
+        );
+      }
+    },
     addMesh(input) {
       const mesh = registerNode(input);
       if (
@@ -488,6 +617,11 @@ export function createRegistration(
         ...contacts.values(),
         ...snapSurfaces.values(),
         ...sampleRays.values(),
+        ...magneticPaths.values(),
+        ...magnets.values(),
+        ...magneticSensors.values(),
+        ...gnssSensors.values(),
+        ...cameras.values(),
         ...leds.values(),
         ...controls.values(),
         ...nodes.values(),
@@ -549,6 +683,11 @@ export function createRegistration(
         imus: [...imus.values()],
         encoders: [...encoders.values()],
         contactSensors: [...contactSensors.values()],
+        magneticPaths: [...magneticPaths.values()],
+        magnets: [...magnets.values()],
+        magneticSensors: [...magneticSensors.values()],
+        gnssSensors: [...gnssSensors.values()],
+        cameras: [...cameras.values()],
       };
     },
   };

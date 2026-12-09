@@ -167,6 +167,58 @@ export interface View3DSampleRay {
   readonly lengthMm: number;
 }
 
+export interface View3DMagneticPath {
+  readonly id: string;
+  readonly body?: string;
+  readonly channel: string;
+  readonly pointsMm: readonly View3DPoint[];
+  readonly closed?: boolean;
+  readonly currentA: number;
+}
+
+export interface View3DMagnet {
+  readonly id: string;
+  readonly body?: string;
+  readonly channel?: string;
+  readonly pose: Scene3DPose;
+  /** Magnetic dipole moment `[mx, my, mz]` in A·m² relative to the referenced frame. */
+  readonly momentAm2: readonly [number, number, number];
+}
+
+export interface View3DMagneticSensor {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+  readonly channel?: string;
+  readonly includeEarthField?: boolean;
+  readonly noiseStdUt?: number;
+}
+
+export interface View3DGnss {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+  readonly horizontalStdM?: number;
+  readonly verticalStdM?: number;
+  readonly velocityStdMS?: number;
+  readonly driftTauSec?: number;
+  readonly skyOcclusion?: boolean;
+}
+
+export type View3DCameraFormat = 'gray' | 'rgb' | 'depth';
+
+export interface View3DCamera {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+  readonly width: number;
+  readonly height: number;
+  readonly fovDeg?: number;
+  readonly nearMm?: number;
+  readonly farMm?: number;
+  readonly format?: View3DCameraFormat;
+}
+
 export interface View3DNode {
   readonly id: string;
   readonly body?: string;
@@ -270,6 +322,11 @@ export interface View3DContext {
   addImu(imu: View3DImu): void;
   addEncoder(encoder: View3DEncoder): void;
   addContactSensor(sensor: View3DContactSensor): void;
+  addMagneticPath(path: View3DMagneticPath): void;
+  addMagnet(magnet: View3DMagnet): void;
+  addMagneticSensor(sensor: View3DMagneticSensor): void;
+  addGnss(gnss: View3DGnss): void;
+  addCamera(camera: View3DCamera): void;
   addMesh(mesh: View3DMesh): View3DNodeHandle;
   loadGlb(glb: View3DGlb): Promise<View3DNodeHandle>;
   addLed(led: View3DLed): View3DLedHandle;
@@ -306,6 +363,11 @@ export interface View3DPlacement {
   readonly imus: readonly View3DImu[];
   readonly encoders: readonly View3DEncoder[];
   readonly contactSensors: readonly View3DContactSensor[];
+  readonly magneticPaths?: readonly View3DMagneticPath[];
+  readonly magnets?: readonly View3DMagnet[];
+  readonly magneticSensors?: readonly View3DMagneticSensor[];
+  readonly gnssSensors?: readonly View3DGnss[];
+  readonly cameras?: readonly View3DCamera[];
 }
 
 /** Off-scene renderer workspace. Spatial values use mm except GLB geometry, which uses metres. */

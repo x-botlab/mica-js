@@ -1,4 +1,5 @@
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
+import type { ModelCameraFormat } from '@mica-js/sdk/fused';
 import {
   PhysicsRuntimeError,
   micaPointToMujoco,
@@ -16,6 +17,7 @@ import {
   type View3DPlacement,
   type View3DPoint,
 } from '@mica-js/sdk/view3d';
+import type { CompiledCameraGeomShape } from './camera.js';
 
 export interface CompiledMjcfBody {
   readonly instanceId: string;
@@ -76,6 +78,68 @@ export interface CompiledMjcfOpticalSurface {
   readonly sizeMm?: readonly [number, number];
 }
 
+export interface CompiledMjcfMagneticPath {
+  readonly instanceId: string;
+  readonly pathId: string;
+  readonly bodyMjName: string;
+  readonly channel: string;
+  readonly pointsMm: readonly View3DPoint[];
+  readonly closed: boolean;
+  readonly currentA: number;
+}
+
+export interface CompiledMjcfMagnet {
+  readonly instanceId: string;
+  readonly magnetId: string;
+  readonly bodyMjName: string;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly momentAm2: readonly [number, number, number];
+}
+
+export interface CompiledMjcfMagneticSensor {
+  readonly instanceId: string;
+  readonly sensorId: string;
+  readonly bodyMjName: string;
+  readonly pose: Scene3DPose;
+  readonly channel: string;
+  readonly includeEarthField: boolean;
+  readonly noiseStdUt: number;
+}
+
+export interface CompiledMjcfGnss {
+  readonly instanceId: string;
+  readonly gnssId: string;
+  readonly bodyMjName: string;
+  readonly pose: Scene3DPose;
+  readonly horizontalStdM: number;
+  readonly verticalStdM: number;
+  readonly velocityStdMS: number;
+  readonly driftTauSec: number;
+  readonly skyOcclusion: boolean;
+}
+
+export interface CompiledMjcfCamera {
+  readonly instanceId: string;
+  readonly cameraId: string;
+  readonly bodyMjName: string;
+  readonly pose: Scene3DPose;
+  readonly width: number;
+  readonly height: number;
+  readonly fovDeg: number;
+  readonly nearMm: number;
+  readonly farMm: number;
+  readonly format: ModelCameraFormat;
+}
+
+export interface CompiledMjcfCameraGeom {
+  readonly geomMjName: string;
+  readonly bodyMjName: string;
+  readonly shape: CompiledCameraGeomShape;
+  readonly boundRadiusM: number;
+  readonly centerOffsetJ: readonly [number, number, number];
+}
+
 export interface CompiledMjcfModel {
   readonly xml: string;
   readonly bodies: readonly CompiledMjcfBody[];
@@ -86,6 +150,12 @@ export interface CompiledMjcfModel {
   readonly sampleRays: readonly CompiledMjcfSampleRay[];
   readonly contactSensors: readonly CompiledMjcfContactSensor[];
   readonly opticalSurfaces: readonly CompiledMjcfOpticalSurface[];
+  readonly magneticPaths: readonly CompiledMjcfMagneticPath[];
+  readonly magnets: readonly CompiledMjcfMagnet[];
+  readonly magneticSensors: readonly CompiledMjcfMagneticSensor[];
+  readonly gnssSensors: readonly CompiledMjcfGnss[];
+  readonly cameras: readonly CompiledMjcfCamera[];
+  readonly cameraGeoms: readonly CompiledMjcfCameraGeom[];
 }
 
 const IDENTITY_POSE: Scene3DPose = {
@@ -435,6 +505,12 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
   const sampleRays: CompiledMjcfSampleRay[] = [];
   const contactSensors: CompiledMjcfContactSensor[] = [];
   const opticalSurfaces: CompiledMjcfOpticalSurface[] = [];
+  const magneticPaths: CompiledMjcfMagneticPath[] = [];
+  const magnets: CompiledMjcfMagnet[] = [];
+  const magneticSensors: CompiledMjcfMagneticSensor[] = [];
+  const gnssSensors: CompiledMjcfGnss[] = [];
+  const cameras: CompiledMjcfCamera[] = [];
+  const cameraGeoms: CompiledMjcfCameraGeom[] = [];
 
   const bodyMjNames = new Map<string, string>();
   const jointMjNames = new Map<string, { name: string; kind: 'hinge' | 'slide' }>();
@@ -489,41 +565,86 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
       let geomTypeAttr = '';
       let sizeAttr = '';
       let meshAttr = '';
+      let camShape: CompiledCameraGeomShape;
+      let boundRadiusM = 0;
+      let centerOffsetJ: readonly [number, number, number] = [0, 0, 0];
       switch (collider.shape.type) {
         case 'box': {
           const [hx, hy, hz] = collider.shape.halfExtentsMm;
+          const hJ: readonly [number, number, number] = [hx / 1000, hz / 1000, hy / 1000];
           geomTypeAttr = 'type="box"';
-          sizeAttr = `size="${fmtVec([hx / 1000, hz / 1000, hy / 1000])}"`;
+          sizeAttr = `size="${fmtVec(hJ)}"`;
+          camShape = { kind: 'box', halfExtentsJ: hJ };
+          boundRadiusM = Math.hypot(hJ[0], hJ[1], hJ[2]);
           break;
         }
         case 'cylinder': {
+          const rM = collider.shape.radiusMm / 1000;
+          const hlM = collider.shape.halfLengthMm / 1000;
           geomTypeAttr = 'type="cylinder"';
-          sizeAttr = `size="${fmt(collider.shape.radiusMm / 1000)} ${fmt(collider.shape.halfLengthMm / 1000)}"`;
+          sizeAttr = `size="${fmt(rM)} ${fmt(hlM)}"`;
           geomQuat = mulQuat(mjPose.orientation, ALIGN_Z_TO_MICA_Z_J);
+          camShape = { kind: 'cylinder', radiusM: rM, halfLengthM: hlM };
+          boundRadiusM = Math.hypot(rM, hlM);
           break;
         }
         case 'capsule': {
+          const rM = collider.shape.radiusMm / 1000;
+          const hlM = collider.shape.halfLengthMm / 1000;
           geomTypeAttr = 'type="capsule"';
-          sizeAttr = `size="${fmt(collider.shape.radiusMm / 1000)} ${fmt(collider.shape.halfLengthMm / 1000)}"`;
+          sizeAttr = `size="${fmt(rM)} ${fmt(hlM)}"`;
           geomQuat = mulQuat(mjPose.orientation, ALIGN_Z_TO_MICA_Z_J);
+          camShape = { kind: 'capsule', radiusM: rM, halfLengthM: hlM };
+          boundRadiusM = hlM + rM;
           break;
         }
         case 'sphere': {
+          const rM = collider.shape.radiusMm / 1000;
           geomTypeAttr = 'type="sphere"';
-          sizeAttr = `size="${fmt(collider.shape.radiusMm / 1000)}"`;
+          sizeAttr = `size="${fmt(rM)}"`;
+          camShape = { kind: 'sphere', radiusM: rM };
+          boundRadiusM = rM;
           break;
         }
         case 'convexHull': {
           const meshName = nextName('mesh', collider.id);
-          const vertexStr = collider.shape.verticesMm
-            .map((v) => fmtVec(micaPointToMujoco(v)))
-            .join(' ');
+          const ptsJ = collider.shape.verticesMm.map((v) => micaPointToMujoco(v));
+          const vertexStr = ptsJ.map((v) => fmtVec(v)).join(' ');
           assets.push(`    <mesh name="${escapeXml(meshName)}" vertex="${vertexStr}" />`);
           geomTypeAttr = 'type="mesh"';
           meshAttr = `mesh="${escapeXml(meshName)}"`;
+          let minX = Infinity;
+          let minY = Infinity;
+          let minZ = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          let maxZ = -Infinity;
+          for (const [vx, vy, vz] of ptsJ) {
+            if (vx < minX) minX = vx;
+            if (vy < minY) minY = vy;
+            if (vz < minZ) minZ = vz;
+            if (vx > maxX) maxX = vx;
+            if (vy > maxY) maxY = vy;
+            if (vz > maxZ) maxZ = vz;
+          }
+          const hJ: readonly [number, number, number] = [
+            Math.max(1e-4, (maxX - minX) * 0.5),
+            Math.max(1e-4, (maxY - minY) * 0.5),
+            Math.max(1e-4, (maxZ - minZ) * 0.5),
+          ];
+          centerOffsetJ = [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5];
+          camShape = { kind: 'box', halfExtentsJ: hJ };
+          boundRadiusM = Math.hypot(hJ[0], hJ[1], hJ[2]);
           break;
         }
       }
+      cameraGeoms.push({
+        geomMjName: geomName,
+        bodyMjName,
+        shape: camShape,
+        boundRadiusM,
+        centerOffsetJ,
+      });
       const friction = frictionToMujoco(collider.material?.friction);
       const density = collider.material?.densityKgM3 ?? 1200;
       const solref = restitutionToSolref(collider.material?.restitution);
@@ -796,6 +917,83 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
         geomMjName,
       });
     }
+
+    const resolveBodyName = (body: string | undefined) =>
+      bodyMjNames.get(`${instance.id}\u0000${body ?? '__root__'}`);
+
+    for (const path of placement.magneticPaths ?? []) {
+      const bodyMjName = resolveBodyName(path.body);
+      if (bodyMjName === undefined) continue;
+      magneticPaths.push({
+        instanceId: instance.id,
+        pathId: path.id,
+        bodyMjName,
+        channel: path.channel,
+        pointsMm: path.pointsMm,
+        closed: path.closed === true,
+        currentA: path.currentA,
+      });
+    }
+
+    for (const magnet of placement.magnets ?? []) {
+      const bodyMjName = resolveBodyName(magnet.body);
+      if (bodyMjName === undefined) continue;
+      magnets.push({
+        instanceId: instance.id,
+        magnetId: magnet.id,
+        bodyMjName,
+        channel: magnet.channel ?? 'dc',
+        pose: magnet.pose,
+        momentAm2: magnet.momentAm2,
+      });
+    }
+
+    for (const sensor of placement.magneticSensors ?? []) {
+      const bodyMjName = resolveBodyName(sensor.body);
+      if (bodyMjName === undefined) continue;
+      magneticSensors.push({
+        instanceId: instance.id,
+        sensorId: sensor.id,
+        bodyMjName,
+        pose: sensor.pose,
+        channel: sensor.channel ?? 'dc',
+        includeEarthField: sensor.includeEarthField !== false,
+        noiseStdUt: sensor.noiseStdUt ?? 0,
+      });
+    }
+
+    for (const gnss of placement.gnssSensors ?? []) {
+      const bodyMjName = resolveBodyName(gnss.body);
+      if (bodyMjName === undefined) continue;
+      gnssSensors.push({
+        instanceId: instance.id,
+        gnssId: gnss.id,
+        bodyMjName,
+        pose: gnss.pose,
+        horizontalStdM: gnss.horizontalStdM ?? 0.8,
+        verticalStdM: gnss.verticalStdM ?? 1.5,
+        velocityStdMS: gnss.velocityStdMS ?? 0.05,
+        driftTauSec: gnss.driftTauSec ?? 12,
+        skyOcclusion: gnss.skyOcclusion !== false,
+      });
+    }
+
+    for (const cam of placement.cameras ?? []) {
+      const bodyMjName = resolveBodyName(cam.body);
+      if (bodyMjName === undefined) continue;
+      cameras.push({
+        instanceId: instance.id,
+        cameraId: cam.id,
+        bodyMjName,
+        pose: cam.pose,
+        width: cam.width,
+        height: cam.height,
+        fovDeg: cam.fovDeg ?? 60,
+        nearMm: cam.nearMm ?? 10,
+        farMm: cam.farMm ?? 3000,
+        format: cam.format ?? 'gray',
+      });
+    }
   }
 
   for (const imu of imus) {
@@ -840,6 +1038,12 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
     sampleRays,
     contactSensors,
     opticalSurfaces,
+    magneticPaths,
+    magnets,
+    magneticSensors,
+    gnssSensors,
+    cameras,
+    cameraGeoms,
   };
 }
 
@@ -896,11 +1100,19 @@ function buildInstanceTree(
     raysByBody.set(key, list);
   }
 
+  const hasRootAttachment =
+    (placement.magneticPaths ?? []).some((e) => e.body === undefined) ||
+    (placement.magnets ?? []).some((e) => e.body === undefined) ||
+    (placement.magneticSensors ?? []).some((e) => e.body === undefined) ||
+    (placement.gnssSensors ?? []).some((e) => e.body === undefined) ||
+    (placement.cameras ?? []).some((e) => e.body === undefined);
+
   const hasImplicitRoot =
     bodies.size === 0 ||
     collidersByBody.has('__root__') ||
     imusByBody.has('__root__') ||
     raysByBody.has('__root__') ||
+    hasRootAttachment ||
     mountedChildrenByTarget.has(`${instanceId}\u0000__root__`);
 
   return {

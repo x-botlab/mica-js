@@ -58,11 +58,27 @@ export interface Scene3DGroundConfig {
   readonly restitution?: number;
 }
 
+export interface Scene3DGeoOrigin {
+  readonly latDeg: number;
+  readonly lonDeg: number;
+  readonly altM?: number;
+  readonly headingDeg?: number;
+}
+
+export interface ResolvedScene3DGeoOrigin {
+  readonly latDeg: number;
+  readonly lonDeg: number;
+  readonly altM: number;
+  readonly headingDeg: number;
+}
+
 export interface Scene3DPhysicsConfig {
   readonly gravityMmS2?: readonly [x: number, y: number, z: number];
   readonly stepMs?: number;
   readonly substeps?: number;
   readonly ground?: boolean | Scene3DGroundConfig;
+  readonly geoOrigin?: Scene3DGeoOrigin;
+  readonly earthMagneticFieldUt?: readonly [x: number, y: number, z: number];
 }
 
 export interface ResolvedScene3DGroundConfig {
@@ -77,6 +93,8 @@ export interface ResolvedScene3DPhysicsConfig {
   readonly stepMs: number;
   readonly substeps: number;
   readonly ground: ResolvedScene3DGroundConfig;
+  readonly geoOrigin: ResolvedScene3DGeoOrigin;
+  readonly earthMagneticFieldUt: readonly [x: number, y: number, z: number];
 }
 
 export const DEFAULT_SCENE_3D_PHYSICS: ResolvedScene3DPhysicsConfig = {
@@ -89,11 +107,19 @@ export const DEFAULT_SCENE_3D_PHYSICS: ResolvedScene3DPhysicsConfig = {
     friction: [0.8, 0.005, 0.0001],
     restitution: 0,
   },
+  geoOrigin: {
+    latDeg: 31.2304,
+    lonDeg: 121.4737,
+    altM: 0,
+    headingDeg: 0,
+  },
+  earthMagneticFieldUt: [0, -35, -30],
 };
 
 export function resolveScene3DPhysics(config?: Scene3DPhysicsConfig): ResolvedScene3DPhysicsConfig {
   if (config === undefined) return DEFAULT_SCENE_3D_PHYSICS;
   const defaultGround = DEFAULT_SCENE_3D_PHYSICS.ground;
+  const defaultGeo = DEFAULT_SCENE_3D_PHYSICS.geoOrigin;
   let ground: ResolvedScene3DGroundConfig;
   if (config.ground === false) {
     ground = { ...defaultGround, enabled: false };
@@ -116,11 +142,23 @@ export function resolveScene3DPhysics(config?: Scene3DPhysicsConfig): ResolvedSc
       restitution: config.ground.restitution ?? defaultGround.restitution,
     };
   }
+  const geoOrigin: ResolvedScene3DGeoOrigin =
+    config.geoOrigin === undefined
+      ? defaultGeo
+      : {
+          latDeg: config.geoOrigin.latDeg,
+          lonDeg: config.geoOrigin.lonDeg,
+          altM: config.geoOrigin.altM ?? defaultGeo.altM,
+          headingDeg: config.geoOrigin.headingDeg ?? defaultGeo.headingDeg,
+        };
   return {
     gravityMmS2: config.gravityMmS2 ?? DEFAULT_SCENE_3D_PHYSICS.gravityMmS2,
     stepMs: config.stepMs ?? DEFAULT_SCENE_3D_PHYSICS.stepMs,
     substeps: config.substeps ?? DEFAULT_SCENE_3D_PHYSICS.substeps,
     ground,
+    geoOrigin,
+    earthMagneticFieldUt:
+      config.earthMagneticFieldUt ?? DEFAULT_SCENE_3D_PHYSICS.earthMagneticFieldUt,
   };
 }
 

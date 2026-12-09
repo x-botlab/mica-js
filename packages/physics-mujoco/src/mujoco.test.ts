@@ -886,4 +886,377 @@ device CoSimEncoder() {
       world.dispose();
     }
   });
+
+  it('evaluates multi-channel Biot-Savart AC wire fields, DC dipoles, and earth field with sensor rotation', async () => {
+    const engine = createMujocoPhysicsEngine();
+    const yaw90Quat: QuaternionXyzw = [0, Math.SQRT1_2, 0, Math.SQRT1_2];
+
+    const placements = new Map<string, View3DPlacement>([
+      [
+        'track',
+        makePlacement('track', {
+          pose: { positionMm: [0, 0, 0], orientation: IDENTITY_QUAT },
+          magneticPaths: [
+            {
+              id: 'wire-ac',
+              channel: 'em-20khz',
+              pointsMm: [
+                [-5000, 0, 0],
+                [5000, 0, 0],
+              ],
+              currentA: 1,
+            },
+          ],
+          magnets: [
+            {
+              id: 'reed-trigger',
+              channel: 'dc',
+              pose: { positionMm: [1000, 10, 0], orientation: IDENTITY_QUAT },
+              momentAm2: [0, 0.2, 0],
+            },
+          ],
+        }),
+      ],
+      [
+        'probe',
+        makePlacement('probe', {
+          pose: { positionMm: [0, 50, 0], orientation: IDENTITY_QUAT },
+          bodies: [
+            { id: 'acHead', kind: 'fixed', pose: IDENTITY_POSE },
+            {
+              id: 'rotatedCompass',
+              kind: 'fixed',
+              pose: { positionMm: [500, 0, 0], orientation: yaw90Quat },
+            },
+            {
+              id: 'nearMagnet',
+              kind: 'fixed',
+              pose: { positionMm: [1000, -30, 0], orientation: IDENTITY_QUAT },
+            },
+          ],
+          magneticSensors: [
+            {
+              id: 'acSensor',
+              body: 'acHead',
+              pose: IDENTITY_POSE,
+              channel: 'em-20khz',
+            },
+            {
+              id: 'compassIdentity',
+              body: 'acHead',
+              pose: IDENTITY_POSE,
+              channel: 'dc',
+            },
+            {
+              id: 'compassYaw90',
+              body: 'rotatedCompass',
+              pose: IDENTITY_POSE,
+              channel: 'dc',
+            },
+            {
+              id: 'reed',
+              body: 'nearMagnet',
+              pose: IDENTITY_POSE,
+              channel: 'dc',
+              includeEarthField: false,
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const world = await engine.compile({
+      document: {
+        version: 2,
+        dependencies: {},
+        instances: [
+          { id: 'track', device: 'test:track', pose: IDENTITY_POSE },
+          {
+            id: 'probe',
+            device: 'test:probe',
+            pose: { positionMm: [0, 50, 0], orientation: IDENTITY_QUAT },
+          },
+        ],
+        mounts: [],
+        connections: [],
+      },
+      config: {
+        ...DEFAULT_SCENE_3D_PHYSICS,
+        earthMagneticFieldUt: [0, -35, -30],
+      },
+      placements,
+    });
+
+    try {
+      // AC channel at y = 50mm above 10m wire along +X with 1A:
+      // B = µ0*I / (2*pi*r) = 4 µT along +Z (right-hand rule: +X x +Y = +Z), isolated from earth field & DC magnet.
+      const ac = world.readMagneticField!('probe', 'acSensor');
+      expect(ac.fieldUt[0]).toBeCloseTo(0, 4);
+      expect(ac.fieldUt[1]).toBeCloseTo(0, 4);
+      expect(ac.fieldUt[2]).toBeCloseTo(4, 1);
+      expect(ac.magnitudeUt).toBeCloseTo(4, 1);
+
+      // DC compass reflects earth field rotated by +90 deg CCW about +Y:
+      // local +X now aligns with world -Z (North, B = -30 along -Z) -> local Bx = +30 µT
+      const c0 = world.readMagneticField!('probe', 'compassIdentity');
+      const c90 = world.readMagneticField!('probe', 'compassYaw90');
+      expect(c0.fieldUt[1]).toBeCloseTo(-35, 1);
+      expect(c0.fieldUt[2]).toBeLessThan(-25);
+      expect(c90.fieldUt[0]).toBeCloseTo(30, 0);
+      expect(c90.fieldUt[2]).toBeCloseTo(0, 0);
+
+      // Reed switch 10mm above dipole moment [0, 0.2, 0]: B_y = 0.1 * 2*0.2 / 0.01^3 = 40000 µT = 40 mT
+      const reed = world.readMagneticField!('probe', 'reed');
+      expect(reed.fieldUt[1]).toBeGreaterThan(35000);
+      expect(reed.magnitudeUt).toBeGreaterThan(35000);
+    } finally {
+      world.dispose();
+    }
+  });
+
+  it('simulates GNSS ENU/WGS-84 mapping, deterministic drift, and sky raycast occlusion', async () => {
+    const engine = createMujocoPhysicsEngine();
+    const placements = new Map<string, View3DPlacement>([
+      [
+        'rover',
+        makePlacement('rover', {
+          pose: { positionMm: [0, 50, -10000], orientation: IDENTITY_QUAT },
+          bodies: [
+            { id: 'open', kind: 'fixed', pose: IDENTITY_POSE },
+            {
+              id: 'sheltered',
+              kind: 'fixed',
+              pose: { positionMm: [5000, 0, 0], orientation: IDENTITY_QUAT },
+            },
+          ],
+          gnssSensors: [
+            {
+              id: 'gpsOpen',
+              body: 'open',
+              pose: IDENTITY_POSE,
+              horizontalStdM: 0.5,
+              verticalStdM: 1,
+              velocityStdMS: 0,
+              driftTauSec: 10,
+            },
+            {
+              id: 'gpsRoof',
+              body: 'sheltered',
+              pose: IDENTITY_POSE,
+              horizontalStdM: 0.5,
+              verticalStdM: 1,
+              velocityStdMS: 0,
+              driftTauSec: 10,
+            },
+          ],
+        }),
+      ],
+      [
+        'roof',
+        makePlacement('roof', {
+          pose: { positionMm: [5000, 500, -10000], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'slab', kind: 'fixed', pose: IDENTITY_POSE }],
+          colliders: [
+            {
+              id: 'slabCol',
+              body: 'slab',
+              shape: { type: 'box', halfExtentsMm: [2000, 20, 2000] },
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const compileWorld = () =>
+      engine.compile({
+        document: {
+          version: 2,
+          dependencies: {},
+          instances: [
+            {
+              id: 'rover',
+              device: 'test:rover',
+              pose: { positionMm: [0, 50, -10000], orientation: IDENTITY_QUAT },
+            },
+            {
+              id: 'roof',
+              device: 'test:roof',
+              pose: { positionMm: [5000, 500, -10000], orientation: IDENTITY_QUAT },
+            },
+          ],
+          mounts: [],
+          connections: [],
+        },
+        config: {
+          ...DEFAULT_SCENE_3D_PHYSICS,
+          ground: { ...DEFAULT_SCENE_3D_PHYSICS.ground, enabled: false },
+          geoOrigin: { latDeg: 31.2304, lonDeg: 121.4737, altM: 10, headingDeg: 0 },
+        },
+        placements,
+        simulationSeed: 2026,
+      });
+
+    const w1 = await compileWorld();
+    const w2 = await compileWorld();
+    try {
+      for (let i = 0; i < 5; i += 1) {
+        w1.step(0.01, 1);
+        w2.step(0.01, 1);
+      }
+
+      const open1 = w1.readGnss!('rover', 'gpsOpen');
+      const open2 = w2.readGnss!('rover', 'gpsOpen');
+      expect(open1).toEqual(open2);
+      expect(open1.fix).toBe(2);
+      expect(open1.satellites).toBe(12);
+      expect(open1.enuM[1]).toBeCloseTo(10, 0); // z = -10000mm -> North +10m
+      expect(open1.latDeg).toBeGreaterThan(31.2304);
+      expect(open1.latDeg - 31.2304).toBeCloseTo((10 / 6378137) * (180 / Math.PI), 4);
+      expect(open1.altM).toBeCloseTo(10.05, 0);
+
+      // Large roof directly above sheltered sensor occludes sky hemisphere -> 0 satellites, no fix
+      const roof = w1.readGnss!('rover', 'gpsRoof');
+      expect(roof.satellites).toBeLessThan(4);
+      expect(roof.fix).toBe(0);
+      expect(roof.hdop).toBeGreaterThan(10);
+
+      w1.reset();
+      const afterReset = w1.readGnss!('rover', 'gpsOpen');
+      expect(afterReset.satellites).toBe(12);
+      for (let i = 0; i < 5; i += 1) w1.step(0.01, 1);
+      expect(w1.readGnss!('rover', 'gpsOpen')).toEqual(open1);
+    } finally {
+      w1.dispose();
+      w2.dispose();
+    }
+  });
+
+  it('renders gray, rgb, and depth frames deterministically via Worker software rasterizer', async () => {
+    const engine = createMujocoPhysicsEngine();
+    const stripBitmap = new Uint8Array([255, 0, 255, 0]); // 4x1 alternating white/black stripes
+
+    const placements = new Map<string, View3DPlacement>([
+      [
+        'arena',
+        makePlacement('arena', {
+          pose: IDENTITY_POSE,
+          bodies: [{ id: 'stage', kind: 'fixed', pose: IDENTITY_POSE }],
+          colliders: [
+            {
+              id: 'redBlock',
+              body: 'stage',
+              // Negative X = right side of camera looking along +Z from z = -300
+              pose: { positionMm: [-110, 60, 100], orientation: IDENTITY_QUAT },
+              shape: { type: 'box', halfExtentsMm: [45, 45, 40] },
+              surface: { color: '#ff0000' },
+            },
+            {
+              id: 'stripeBoard',
+              body: 'stage',
+              pose: { positionMm: [110, 60, 120], orientation: IDENTITY_QUAT },
+              shape: { type: 'box', halfExtentsMm: [60, 45, 5] },
+              surface: {
+                map: { width: 4, height: 1, format: 'gray', data: stripBitmap },
+              },
+            },
+          ],
+        }),
+      ],
+      [
+        'bot',
+        makePlacement('bot', {
+          pose: { positionMm: [0, 60, -300], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'camBody', kind: 'fixed', pose: IDENTITY_POSE }],
+          cameras: [
+            {
+              id: 'rgbCam',
+              body: 'camBody',
+              pose: IDENTITY_POSE,
+              width: 64,
+              height: 48,
+              fovDeg: 70,
+              nearMm: 10,
+              farMm: 2000,
+              format: 'rgb',
+            },
+            {
+              id: 'grayCam',
+              body: 'camBody',
+              pose: IDENTITY_POSE,
+              width: 32,
+              height: 24,
+              fovDeg: 70,
+              nearMm: 10,
+              farMm: 2000,
+              format: 'gray',
+            },
+            {
+              id: 'depthCam',
+              body: 'camBody',
+              pose: IDENTITY_POSE,
+              width: 64,
+              height: 48,
+              fovDeg: 70,
+              nearMm: 10,
+              farMm: 2000,
+              format: 'depth',
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const world = await engine.compile({
+      document: {
+        version: 2,
+        dependencies: {},
+        instances: [
+          { id: 'arena', device: 'test:arena', pose: IDENTITY_POSE },
+          {
+            id: 'bot',
+            device: 'test:bot',
+            pose: { positionMm: [0, 60, -300], orientation: IDENTITY_QUAT },
+          },
+        ],
+        mounts: [],
+        connections: [],
+      },
+      config: DEFAULT_SCENE_3D_PHYSICS,
+      placements,
+    });
+
+    try {
+      const t0 = performance.now();
+      const rgb = world.readCamera!('bot', 'rgbCam');
+      const elapsedMs = performance.now() - t0;
+      expect(elapsedMs).toBeLessThan(20);
+      expect(rgb.data).toBeInstanceOf(Uint8Array);
+      expect(rgb.data.length).toBe(64 * 48 * 3);
+
+      // Determinism
+      const rgb2 = world.readCamera!('bot', 'rgbCam');
+      expect(rgb.data).toEqual(rgb2.data);
+
+      // Right half (row = 24, col = 42 -> vx ~ 0.306 -> x ~ -110mm) hits the red box front face (ambient 0.35 * 255 = 89)
+      const rightMid = (24 * 64 + 42) * 3;
+      const rVal = rgb.data[rightMid]!;
+      const gVal = rgb.data[rightMid + 1]!;
+      expect(rVal).toBeGreaterThan(80);
+      expect(gVal).toBe(0);
+
+      // Grayscale frame renders without error
+      const gray = world.readCamera!('bot', 'grayCam');
+      expect(gray.data).toBeInstanceOf(Uint8Array);
+      expect(gray.data.length).toBe(32 * 24);
+
+      // Depth camera: right-center hits red box front face at z = 60mm from cam z = -300mm -> depth 360mm
+      const depth = world.readCamera!('bot', 'depthCam');
+      expect(depth.data).toBeInstanceOf(Float32Array);
+      expect(depth.data[24 * 64 + 42]!).toBeCloseTo(360, 0);
+      // Top-center sky pixel misses everything -> farMm (2000)
+      expect(depth.data[2 * 64 + 32]!).toBeCloseTo(2000, 1);
+    } finally {
+      world.dispose();
+    }
+  });
 });

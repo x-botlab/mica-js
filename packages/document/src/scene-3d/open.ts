@@ -23,6 +23,7 @@ import {
   type Scene3DDiagnostic,
   type Scene3DDocument,
   type Scene3DFriction,
+  type Scene3DGeoOrigin,
   type Scene3DGroundConfig,
   type Scene3DInstance,
   type Scene3DMount,
@@ -338,7 +339,12 @@ function readPhysicsField(
     reportPhysics(path, 'Physics configuration must be an object.');
     return undefined;
   }
-  forbidUnknownFields(raw, ['gravityMmS2', 'stepMs', 'substeps', 'ground'], path, diagnostics);
+  forbidUnknownFields(
+    raw,
+    ['gravityMmS2', 'stepMs', 'substeps', 'ground', 'geoOrigin', 'earthMagneticFieldUt'],
+    path,
+    diagnostics,
+  );
 
   let gravityMmS2: readonly [number, number, number] | undefined;
   if (hasOwn(raw, 'gravityMmS2')) {
@@ -452,11 +458,86 @@ function readPhysicsField(
     }
   }
 
+  let geoOrigin: Scene3DGeoOrigin | undefined;
+  if (hasOwn(raw, 'geoOrigin')) {
+    const geoPath = [...path, 'geoOrigin'];
+    const geoRaw = raw['geoOrigin'];
+    if (!isRecord(geoRaw)) {
+      reportPhysics(geoPath, 'Geo origin must be an object.');
+    } else {
+      forbidUnknownFields(geoRaw, ['latDeg', 'lonDeg', 'altM', 'headingDeg'], geoPath, diagnostics);
+      const lat = geoRaw['latDeg'];
+      const lon = geoRaw['lonDeg'];
+      let valid = true;
+      if (!finite(lat) || lat < -90 || lat > 90) {
+        reportPhysics([...geoPath, 'latDeg'], 'Latitude latDeg must be within [-90, 90] degrees.');
+        valid = false;
+      }
+      if (!finite(lon) || lon < -180 || lon > 180) {
+        reportPhysics(
+          [...geoPath, 'lonDeg'],
+          'Longitude lonDeg must be within [-180, 180] degrees.',
+        );
+        valid = false;
+      }
+      let altM: number | undefined;
+      if (hasOwn(geoRaw, 'altM')) {
+        if (!finite(geoRaw['altM'])) {
+          reportPhysics([...geoPath, 'altM'], 'Geo origin altM must be a finite number.');
+          valid = false;
+        } else {
+          altM = geoRaw['altM'];
+        }
+      }
+      let headingDeg: number | undefined;
+      if (hasOwn(geoRaw, 'headingDeg')) {
+        if (!finite(geoRaw['headingDeg'])) {
+          reportPhysics(
+            [...geoPath, 'headingDeg'],
+            'Geo origin headingDeg must be a finite number.',
+          );
+          valid = false;
+        } else {
+          headingDeg = geoRaw['headingDeg'];
+        }
+      }
+      if (valid) {
+        geoOrigin = {
+          latDeg: lat as number,
+          lonDeg: lon as number,
+          ...(altM === undefined ? {} : { altM }),
+          ...(headingDeg === undefined ? {} : { headingDeg }),
+        };
+      }
+    }
+  }
+
+  let earthMagneticFieldUt: readonly [number, number, number] | undefined;
+  if (hasOwn(raw, 'earthMagneticFieldUt')) {
+    const value = raw['earthMagneticFieldUt'];
+    if (
+      !Array.isArray(value) ||
+      value.length !== 3 ||
+      !finite(value[0]) ||
+      !finite(value[1]) ||
+      !finite(value[2])
+    ) {
+      reportPhysics(
+        [...path, 'earthMagneticFieldUt'],
+        'Expected three finite magnetic field components in µT.',
+      );
+    } else {
+      earthMagneticFieldUt = [value[0], value[1], value[2]];
+    }
+  }
+
   return {
     ...(gravityMmS2 === undefined ? {} : { gravityMmS2 }),
     ...(stepMs === undefined ? {} : { stepMs }),
     ...(substeps === undefined ? {} : { substeps }),
     ...(ground === undefined ? {} : { ground }),
+    ...(geoOrigin === undefined ? {} : { geoOrigin }),
+    ...(earthMagneticFieldUt === undefined ? {} : { earthMagneticFieldUt }),
   };
 }
 

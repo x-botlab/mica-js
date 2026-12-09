@@ -4,9 +4,12 @@ import type {
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
 import type {
+  ModelCameraFrame,
   ModelContactSample,
   ModelEncoderSample,
+  ModelGnssSample,
   ModelImuSample,
+  ModelMagneticFieldSample,
   ModelPhysicsBridge,
   ModelSampleRayHit,
 } from '../fused/model.js';
@@ -69,6 +72,9 @@ export interface PhysicsWorld {
   readEncoder(instanceId: string, encoderId: string): ModelEncoderSample;
   readSampleRay(instanceId: string, rayId: string): ModelSampleRayHit;
   readContact(instanceId: string, sensorId: string): ModelContactSample;
+  readMagneticField?(instanceId: string, sensorId: string): ModelMagneticFieldSample;
+  readGnss?(instanceId: string, gnssId: string): ModelGnssSample;
+  readCamera?(instanceId: string, cameraId: string): ModelCameraFrame;
   step(stepSec: number, substeps: number): void;
   snapshotPoses(
     out?: Float32Array,
@@ -97,6 +103,9 @@ export function createInstancePhysicsBridge(
   const encoders = new Set(placement.encoders.map(({ id }) => id));
   const rays = new Set(placement.sampleRays.map(({ id }) => id));
   const contacts = new Set(placement.contactSensors.map(({ id }) => id));
+  const magneticSensors = new Set((placement.magneticSensors ?? []).map(({ id }) => id));
+  const gnssSensors = new Set((placement.gnssSensors ?? []).map(({ id }) => id));
+  const cameras = new Set((placement.cameras ?? []).map(({ id }) => id));
 
   function requireHandle(set: ReadonlySet<string>, kind: string, id: string) {
     if (!set.has(id)) {
@@ -135,6 +144,39 @@ export function createInstancePhysicsBridge(
     readContact(sensorId) {
       requireHandle(contacts, 'contactSensor', sensorId);
       return world.readContact(instanceId, sensorId);
+    },
+    readMagneticField(sensorId) {
+      requireHandle(magneticSensors, 'magneticSensor', sensorId);
+      if (world.readMagneticField === undefined) {
+        throw new PhysicsRuntimeError(
+          'physics/unknown-handle',
+          `Physics engine does not support magnetic sensors.`,
+          instanceId,
+        );
+      }
+      return world.readMagneticField(instanceId, sensorId);
+    },
+    readGnss(gnssId) {
+      requireHandle(gnssSensors, 'gnss', gnssId);
+      if (world.readGnss === undefined) {
+        throw new PhysicsRuntimeError(
+          'physics/unknown-handle',
+          `Physics engine does not support GNSS sensors.`,
+          instanceId,
+        );
+      }
+      return world.readGnss(instanceId, gnssId);
+    },
+    readCamera(cameraId) {
+      requireHandle(cameras, 'camera', cameraId);
+      if (world.readCamera === undefined) {
+        throw new PhysicsRuntimeError(
+          'physics/unknown-handle',
+          `Physics engine does not support camera sensors.`,
+          instanceId,
+        );
+      }
+      return world.readCamera(instanceId, cameraId);
     },
   };
   return Object.freeze(bridge);

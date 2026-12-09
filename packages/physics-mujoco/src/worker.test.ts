@@ -727,4 +727,165 @@ device ResourceMcu(calib: bytes? default none) {
 
     expect(writtenDisks).toEqual([{ path: 'U1/eeprom.bin', bytes: [99, 2, 3, 4] }]);
   });
+
+  it('streams magnetic, GNSS, and camera readings inside worker co-simulation over RPC', async () => {
+    const sensorIr = await compileDDL(`
+device MultiSensorPod() {
+  pin out;
+}
+`);
+    const canonicalJson = (value: unknown): string => {
+      if (value === null || typeof value !== 'object') return JSON.stringify(value);
+      if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+      const record = value as Record<string, unknown>;
+      return `{${Object.keys(record)
+        .sort()
+        .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+        .join(',')}}`;
+    };
+
+    const manifest = {
+      publisher: 'test',
+      name: 'multi-sensor-pod',
+      version: '1.0.0',
+      engines: { mica: '^1.0.0' },
+      displayName: 'Multi Sensor Pod',
+      pins: { out: {} },
+      entries: { view3d: 'view3d.js' },
+      model: {
+        entry: 'model.js',
+        methods: {
+          readAll: {
+            params: { type: 'null' },
+            returns: {
+              type: 'object',
+              properties: {
+                magUt: { type: 'number' },
+                satellites: { type: 'number' },
+                camCenterDepthMm: { type: 'number' },
+              },
+            },
+          },
+        },
+      },
+    };
+    const rawFiles: Record<string, Uint8Array> = {
+      'package.json': new TextEncoder().encode(JSON.stringify(manifest)),
+      'view3d.js': new TextEncoder().encode(`export function create(ctx) {
+        const idQ = [0, 0, 0, 1];
+        const idPose = { positionMm: [0, 0, 0], orientation: idQ };
+        ctx.addBody({ id: 'pod', kind: 'fixed', pose: idPose });
+        ctx.addCollider({
+          id: 'target',
+          body: 'pod',
+          pose: { positionMm: [0, 0, 300], orientation: idQ },
+          shape: { type: 'box', halfExtentsMm: [40, 40, 40] },
+          surface: { color: '#00ff00' },
+        });
+        ctx.addBody({ id: 'rig', kind: 'fixed', pose: idPose });
+        ctx.addMagneticPath({
+          id: 'wire',
+          body: 'rig',
+          channel: 'ac',
+          pointsMm: [[-2000, 0, 0], [2000, 0, 0]],
+          currentA: 2,
+        });
+        ctx.addMagneticSensor({
+          id: 'coil',
+          body: 'rig',
+          pose: { positionMm: [0, 100, 0], orientation: idQ },
+          channel: 'ac',
+        });
+        ctx.addGnss({ id: 'gnss', body: 'rig', pose: idPose });
+        ctx.addCamera({
+          id: 'cam',
+          body: 'rig',
+          pose: { positionMm: [0, 0, -200], orientation: idQ },
+          width: 16,
+          height: 16,
+          fovDeg: 60,
+          nearMm: 10,
+          farMm: 2000,
+          format: 'depth',
+        });
+        return {};
+      }`),
+      'model.js': new TextEncoder().encode(`export const model = ${JSON.stringify(sensorIr)};
+        export function create(ctx) {
+          let latest = { magUt: 0, satellites: 0, camCenterDepthMm: 0 };
+          return {
+            methods: { readAll: () => latest },
+            sync() {},
+            syncPhysics() {
+              const mag = ctx.physics.readMagneticField('coil');
+              const gnss = ctx.physics.readGnss('gnss');
+              const cam = ctx.physics.readCamera('cam');
+              latest = {
+                magUt: mag.magnitudeUt,
+                satellites: gnss.satellites,
+                camCenterDepthMm: cam.data[8 * 16 + 8],
+              };
+            },
+            dispose() {},
+          };
+        }`),
+    };
+    const files: Record<string, { size: number; integrity: string }> = {};
+    for (const [k, v] of Object.entries(rawFiles)) {
+      files[k] = {
+        size: v.length,
+        integrity: `sha256:${createHash('sha256').update(v).digest('hex')}`,
+      };
+    }
+    const id = 'test:multi-sensor-pod';
+    const lock = {
+      id,
+      version: manifest.version,
+      integrity: `sha256:${createHash('sha256')
+        .update(canonicalJson({ id, version: manifest.version, files }))
+        .digest('hex')}`,
+    };
+    const pkg: PackageFiles = { lock, files, read: async (path) => rawFiles[path]!.slice() };
+    const inlineRegistry: DeviceRegistry = {
+      async open() {
+        return pkg;
+      },
+    };
+
+    const instanceId = '66666666-6666-4666-8666-666666666666';
+    const doc: Scene3DDocument = {
+      version: 2,
+      dependencies: { [id]: { version: lock.version, integrity: lock.integrity } },
+      instances: [
+        { id: instanceId, device: id, pose: { positionMm: [0, 50, 0], orientation: IDENTITY } },
+      ],
+      mounts: [],
+      connections: [],
+    };
+
+    const channel = new MessageChannel();
+    const detach = attachScene3DCosimWorker(channel.port2, { loadModule });
+    const client = await createScene3DCosimWorkerClient(channel.port1, {
+      document: doc,
+      registry: inlineRegistry,
+    });
+    try {
+      await client.step();
+      const summary = (await client.getModel(instanceId)!.methods['readAll']!(null)) as {
+        magUt: number;
+        satellites: number;
+        camCenterDepthMm: number;
+      };
+      // 2A wire at 100mm: B = 0.2 * 2 / 0.1 = 4 µT
+      expect(summary.magUt).toBeCloseTo(4, 1);
+      expect(summary.satellites).toBe(12);
+      // Camera at z=-200 looking at target front face at z=260 -> depth = 460mm
+      expect(summary.camCenterDepthMm).toBeCloseTo(460, 0);
+    } finally {
+      await client.dispose();
+      detach();
+      channel.port1.close();
+      channel.port2.close();
+    }
+  });
 });
