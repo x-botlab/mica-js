@@ -19,18 +19,43 @@ import {
   WireframeGeometry,
 } from 'three';
 import type { Scene3DConnection } from '@mica-js/document/scene-3d';
-import type { View3DColliderShape } from '@mica-js/sdk/view3d';
+import type { PhysicsWorldPoseFrame, View3DColliderShape } from '@mica-js/sdk/view3d';
 import { applyPose, type RenderScene } from './render-scene';
+
+export interface DebugOverlayLayers {
+  readonly contacts?: boolean;
+  readonly colliders?: boolean;
+  readonly joints?: boolean;
+  readonly com?: boolean;
+  readonly contactForces?: boolean;
+}
+
+const MAX_CONTACT_FORCE_ARROWS = 64;
 
 export class DebugOverlay {
   readonly root = new Group();
   readonly #update: (() => void)[] = [];
   readonly #dispose: (() => void)[] = [];
+  readonly #contactItems: Object3D[] = [];
+  readonly #colliderItems: Object3D[] = [];
+  readonly #jointItems: Object3D[] = [];
+  readonly #comGroup = new Group();
+  readonly #contactForcesGroup = new Group();
+  readonly #comMarkers: {
+    readonly key: string;
+    readonly frame: Object3D;
+    readonly localCom: Vector3;
+    readonly marker: LineSegments;
+  }[] = [];
+  readonly #contactForceArrows: ArrowHelper[] = [];
+  #hasLiveComs = false;
 
   constructor(source: RenderScene, connections: readonly Scene3DConnection[]) {
+    this.root.add(this.#comGroup, this.#contactForcesGroup);
     const contacts = new Map<string, Map<string, Vector3>>();
     for (const {
       instanceId,
+      bodies,
       contacts: endpoints,
       sampleRays,
       colliders,
@@ -65,6 +90,7 @@ export class DebugOverlay {
           4,
         );
         this.root.add(arrow);
+        this.#contactItems.push(arrow);
         this.#update.push(() => {
           arrow.position.copy(local.position).applyMatrix4(frame.matrixWorld);
           direction
@@ -75,6 +101,24 @@ export class DebugOverlay {
         });
         this.#dispose.push(() => arrow.dispose());
       }
+      for (const body of bodies) {
+        if (body.kind !== 'dynamic') continue;
+        const frame = source.frame(instanceId, body.id);
+        if (frame === undefined) continue;
+        const marker = createComCrosshair();
+        this.#comGroup.add(marker);
+        const localCom = new Vector3(...(body.comMm ?? [0, 0, 0]));
+        this.#comMarkers.push({
+          key: `${instanceId}\u0000${body.id}`,
+          frame,
+          localCom,
+          marker,
+        });
+        this.#dispose.push(() => {
+          marker.geometry.dispose();
+          (marker.material as LineBasicMaterial).dispose();
+        });
+      }
       for (const collider of colliders) {
         const frame = source.frame(instanceId, collider.body)!;
         const wireframe = createColliderWireframe(collider.shape);
@@ -83,6 +127,7 @@ export class DebugOverlay {
         local.updateMatrix();
         const worldMatrix = new Matrix4();
         this.root.add(wireframe);
+        this.#colliderItems.push(wireframe);
         this.#update.push(() => {
           worldMatrix
             .multiplyMatrices(frame.matrixWorld, local.matrix)
@@ -108,6 +153,7 @@ export class DebugOverlay {
           3.5,
         );
         this.root.add(arrow);
+        this.#jointItems.push(arrow);
         this.#update.push(() => {
           arrow.position.copy(local.position).applyMatrix4(frame.matrixWorld);
           direction
@@ -133,6 +179,7 @@ export class DebugOverlay {
     markers.frustumCulled = false;
     markers.renderOrder = 2;
     this.root.add(markers);
+    this.#contactItems.push(markers);
     this.#dispose.push(() => markers.material.dispose());
 
     for (const { from, to, color } of connections) {
@@ -145,6 +192,7 @@ export class DebugOverlay {
       );
       line.frustumCulled = false;
       this.root.add(line);
+      this.#contactItems.push(line);
       this.#dispose.push(() => line.material.dispose());
     }
   }
@@ -161,14 +209,109 @@ export class DebugOverlay {
     return geometry;
   }
 
+  setLayers(layers: DebugOverlayLayers): void {
+    const contactsVisible = layers.contacts ?? true;
+    const collidersVisible = layers.colliders ?? true;
+    const jointsVisible = layers.joints ?? true;
+    for (const item of this.#contactItems) item.visible = contactsVisible;
+    for (const item of this.#colliderItems) item.visible = collidersVisible;
+    for (const item of this.#jointItems) item.visible = jointsVisible;
+    this.#comGroup.visible = layers.com ?? true;
+    this.#contactForcesGroup.visible = layers.contactForces ?? true;
+  }
+
+  setPhysicsDebug(
+    frame: PhysicsWorldPoseFrame | undefined,
+    bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[],
+  ): void {
+    if (frame === undefined) {
+      this.#hasLiveComs = false;
+      for (const arrow of this.#contactForceArrows) arrow.visible = false;
+      return;
+    }
+
+    if (frame.bodyComs !== undefined && bodyOrder !== undefined) {
+      this.#hasLiveComs = true;
+      const indexByKey = new Map<string, number>();
+      for (let i = 0; i < bodyOrder.length; i += 1) {
+        const entry = bodyOrder[i]!;
+        indexByKey.set(`${entry.instanceId}\u0000${entry.bodyId}`, i);
+      }
+      for (const entry of this.#comMarkers) {
+        const idx = indexByKey.get(entry.key);
+        if (idx === undefined) continue;
+        const base = idx * 3;
+        if (base + 2 >= frame.bodyComs.length) continue;
+        entry.marker.position.set(
+          frame.bodyComs[base]!,
+          frame.bodyComs[base + 1]!,
+          frame.bodyComs[base + 2]!,
+        );
+      }
+    }
+
+    const forces = frame.contactForces;
+    if (forces !== undefined) {
+      const count = Math.min(MAX_CONTACT_FORCE_ARROWS, Math.floor(forces.length / 7));
+      const dir = new Vector3();
+      for (let i = 0; i < count; i += 1) {
+        let arrow = this.#contactForceArrows[i];
+        if (arrow === undefined) {
+          arrow = new ArrowHelper(new Vector3(0, 1, 0), undefined, 16, 0xff5a36, 5, 3);
+          arrow.frustumCulled = false;
+          this.#contactForcesGroup.add(arrow);
+          this.#contactForceArrows.push(arrow);
+          this.#dispose.push(() => arrow!.dispose());
+        }
+        const base = i * 7;
+        dir.set(forces[base + 3]!, forces[base + 4]!, forces[base + 5]!);
+        if (dir.lengthSq() < 1e-8) {
+          arrow.visible = false;
+          continue;
+        }
+        dir.normalize();
+        const mag = Math.min(60, Math.max(8, forces[base + 6]! * 8));
+        arrow.position.set(forces[base]!, forces[base + 1]!, forces[base + 2]!);
+        arrow.setDirection(dir);
+        arrow.setLength(mag, 5, 3);
+        arrow.visible = true;
+      }
+      for (let i = count; i < this.#contactForceArrows.length; i += 1) {
+        this.#contactForceArrows[i]!.visible = false;
+      }
+    }
+  }
+
   update(): void {
     for (const update of this.#update) update();
+    if (!this.#hasLiveComs) {
+      for (const entry of this.#comMarkers) {
+        entry.marker.position.copy(entry.localCom).applyMatrix4(entry.frame.matrixWorld);
+      }
+    }
   }
 
   dispose(): void {
     this.root.removeFromParent();
     for (const dispose of this.#dispose) dispose();
   }
+}
+
+function createComCrosshair(): LineSegments {
+  const arm = 6;
+  const geometry = new BufferGeometry();
+  geometry.setAttribute(
+    'position',
+    new Float32BufferAttribute(
+      [-arm, 0, 0, arm, 0, 0, 0, -arm, 0, 0, arm, 0, 0, 0, -arm, 0, 0, arm],
+      3,
+    ),
+  );
+  const material = new LineBasicMaterial({ color: 0xffd166, depthTest: false });
+  const lines = new LineSegments(geometry, material);
+  lines.renderOrder = 3;
+  lines.frustumCulled = false;
+  return lines;
 }
 
 function createColliderWireframe(shape: View3DColliderShape): LineSegments {

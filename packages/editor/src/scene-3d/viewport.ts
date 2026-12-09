@@ -1,4 +1,5 @@
 import {
+  ArrowHelper,
   Box3,
   Box3Helper,
   Color,
@@ -7,6 +8,7 @@ import {
   HemisphereLight,
   Line3,
   MOUSE,
+  Object3D,
   PerspectiveCamera,
   Plane,
   PMREMGenerator,
@@ -26,9 +28,10 @@ import type {
   Scene3DMount,
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
+import type { PhysicsExternalWrench, PhysicsWorldPoseFrame } from '@mica-js/sdk/view3d';
 import { applyPose, readPose, type RenderScene } from './render-scene';
 import { findPlacement, type PlacementKind } from './placement';
-import { DebugOverlay } from './debug-overlay';
+import { DebugOverlay, type DebugOverlayLayers } from './debug-overlay';
 import {
   WiringLayer,
   WIRE_STUB_MM,
@@ -69,6 +72,8 @@ export function createViewport(
     setWaypoints(id: string, waypoints: readonly Scene3DWaypointPoint[]): void;
     hover(endpoint: Scene3DContactEndpoint | undefined, x: number, y: number): void;
     hoverWire(id: string | undefined, x: number, y: number): void;
+    applyWrench?(wrench: PhysicsExternalWrench): void;
+    onRenderFrame?(nowMs: number): void;
   },
 ) {
   const background = getComputedStyle(host).getPropertyValue('--mica-canvas-background').trim();
@@ -107,6 +112,13 @@ export function createViewport(
   scene.add(highlight);
   const wiring = new WiringLayer(invalidate);
   scene.add(wiring.root);
+  const wrenchArrow = new ArrowHelper(new Vector3(0, 1, 0), undefined, 20, 0x38bdf8, 8, 5);
+  wrenchArrow.visible = false;
+  wrenchArrow.frustumCulled = false;
+  wrenchArrow.renderOrder = 4;
+  if ('depthTest' in wrenchArrow.line.material) wrenchArrow.line.material.depthTest = false;
+  if ('depthTest' in wrenchArrow.cone.material) wrenchArrow.cone.material.depthTest = false;
+  scene.add(wrenchArrow);
 
   let displayed: RenderScene | undefined;
   let wired: readonly Scene3DConnection[] = [];
@@ -124,6 +136,28 @@ export function createViewport(
   let target: Scene3DMount['parent'] | undefined;
   let placementAnchor: string | undefined;
   let overlay: DebugOverlay | undefined;
+  let debugLayers: DebugOverlayLayers = {};
+  let lastPhysicsDebug:
+    | {
+        readonly frame: PhysicsWorldPoseFrame | undefined;
+        readonly order?: readonly { readonly instanceId: string; readonly bodyId: string }[];
+      }
+    | undefined;
+  let runInteraction = false;
+  let wrenchDrag:
+    | {
+        readonly instanceId: string;
+        readonly bodyId: string;
+        readonly bodyGroup: Object3D;
+        readonly localPointMm: readonly [number, number, number];
+        readonly plane: Plane;
+        readonly screenStart: Vector2;
+        readonly targetWorld: Vector3;
+        readonly rayDirection: Vector3;
+        readonly pointerId: number;
+        moved: boolean;
+      }
+    | undefined;
   let hovered: Scene3DContactEndpoint | undefined;
   let hoveredWire: string | undefined;
   let pending: Scene3DContactEndpoint | undefined;
@@ -173,17 +207,43 @@ export function createViewport(
     // Update world matrices across all placements (including mounted children and contacts) before bounds/wiring.
     displayed?.root.updateWorldMatrix(true, true);
     highlight.visible =
+      !runInteraction &&
       ghost === undefined &&
       selection !== undefined &&
       displayed !== undefined &&
       !displayed.instanceBoundingBox(selection, highlight.box).isEmpty();
     if (ghost !== undefined) updatePlacement();
+    if (wrenchDrag !== undefined && wrenchDrag.moved && actions.applyWrench !== undefined) {
+      const anchorWorld = new Vector3(...wrenchDrag.localPointMm).applyMatrix4(
+        wrenchDrag.bodyGroup.matrixWorld,
+      );
+      const delta = new Vector3().subVectors(wrenchDrag.targetWorld, anchorWorld);
+      const dist = delta.length();
+      if (dist > 1) {
+        const dir = delta.clone().divideScalar(dist);
+        wrenchArrow.visible = true;
+        wrenchArrow.position.copy(anchorWorld);
+        wrenchArrow.setDirection(dir);
+        wrenchArrow.setLength(Math.min(90, dist), 8, 5);
+        const forceMag = Math.min(8.0, dist * 0.045);
+        actions.applyWrench({
+          instanceId: wrenchDrag.instanceId,
+          bodyId: wrenchDrag.bodyId,
+          forceN: [dir.x * forceMag, dir.y * forceMag, dir.z * forceMag],
+          localPointMm: wrenchDrag.localPointMm,
+          durationMs: 30,
+        });
+      } else {
+        wrenchArrow.visible = false;
+      }
+    }
     if (overlay !== undefined) {
       overlay.update();
     }
-    const wiresActive = wiring.update(dtSec, camera.quaternion);
+    const wiresActive = wiring.update(dtSec, camera.quaternion, true);
     renderer.render(scene, camera);
-    if (wiresActive) {
+    actions.onRenderFrame?.(now);
+    if (wiresActive || wrenchDrag?.moved) {
       frame = requestAnimationFrame(draw);
     }
   }
@@ -225,8 +285,44 @@ export function createViewport(
     overlay = undefined;
     if (connections !== undefined && displayed !== undefined) {
       overlay = new DebugOverlay(displayed, connections);
+      overlay.setLayers(debugLayers);
+      if (lastPhysicsDebug !== undefined) {
+        overlay.setPhysicsDebug(lastPhysicsDebug.frame, lastPhysicsDebug.order);
+      }
       scene.add(overlay.root);
     }
+    invalidate();
+  }
+  function setDebugLayers(layers: DebugOverlayLayers) {
+    debugLayers = layers;
+    overlay?.setLayers(layers);
+    invalidate();
+  }
+  function setPhysicsDebug(
+    physicsFrame: PhysicsWorldPoseFrame | undefined,
+    bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[],
+  ) {
+    lastPhysicsDebug =
+      physicsFrame === undefined
+        ? undefined
+        : {
+            frame: physicsFrame,
+            ...(bodyOrder === undefined ? {} : { order: bodyOrder }),
+          };
+    overlay?.setPhysicsDebug(physicsFrame, bodyOrder);
+  }
+  function setRunInteraction(enabled: boolean) {
+    if (runInteraction === enabled) return;
+    runInteraction = enabled;
+    if (!enabled && wrenchDrag !== undefined) {
+      if (canvas.hasPointerCapture(wrenchDrag.pointerId)) {
+        canvas.releasePointerCapture(wrenchDrag.pointerId);
+      }
+      wrenchDrag = undefined;
+      wrenchArrow.visible = false;
+      orbit.enabled = true;
+    }
+    attachHandles();
     invalidate();
   }
   function setWireStyle(style: WireStyle) {
@@ -239,6 +335,7 @@ export function createViewport(
     handles.detach();
     const object = selection === undefined ? undefined : displayed?.instance(selection);
     if (
+      !runInteraction &&
       object !== undefined &&
       (tool === 'translate' || tool === 'rotate') &&
       ghost === undefined
@@ -682,6 +779,37 @@ export function createViewport(
   function pointerDown(event: PointerEvent) {
     if (event.button !== 0) return;
     canvas.focus({ preventScroll: true });
+    if (runInteraction && displayed !== undefined && actions.applyWrench !== undefined) {
+      const point = new Vector2(event.clientX, event.clientY);
+      pointRay(point);
+      const hit = picks.intersectObject(displayed.root, true)[0];
+      const body =
+        hit === undefined ? undefined : displayed.pickBody(hit.object, { dynamicOnly: true });
+      const bodyGroup =
+        body === undefined ? undefined : displayed.frame(body.instanceId, body.bodyId);
+      if (hit !== undefined && body !== undefined && bodyGroup !== undefined) {
+        const localPoint = hit.point.clone().applyMatrix4(bodyGroup.matrixWorld.clone().invert());
+        wrenchDrag = {
+          instanceId: body.instanceId,
+          bodyId: body.bodyId,
+          bodyGroup,
+          localPointMm: [localPoint.x, localPoint.y, localPoint.z],
+          plane: new Plane().setFromNormalAndCoplanarPoint(
+            camera.getWorldDirection(new Vector3()),
+            hit.point,
+          ),
+          screenStart: point,
+          targetWorld: hit.point.clone(),
+          rayDirection: picks.ray.direction.clone(),
+          pointerId: event.pointerId,
+          moved: false,
+        };
+        orbit.enabled = false;
+        canvas.setPointerCapture(event.pointerId);
+        clickStart = undefined;
+        return;
+      }
+    }
     if (tool === 'wire' && displayed !== undefined) {
       pointRay(new Vector2(event.clientX, event.clientY));
       const handle = wiring.pickHandle(picks);
@@ -742,6 +870,26 @@ export function createViewport(
   }
   function pointerUp(event: PointerEvent) {
     if (event.button !== 0) return;
+    if (wrenchDrag !== undefined) {
+      const drag = wrenchDrag;
+      wrenchDrag = undefined;
+      wrenchArrow.visible = false;
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      orbit.enabled = true;
+      clickStart = undefined;
+      if (!drag.moved && actions.applyWrench !== undefined) {
+        const dir = drag.rayDirection;
+        actions.applyWrench({
+          instanceId: drag.instanceId,
+          bodyId: drag.bodyId,
+          forceN: [dir.x * 1.6, dir.y * 1.6, dir.z * 1.6],
+          localPointMm: drag.localPointMm,
+          durationMs: 70,
+        });
+      }
+      invalidate();
+      return;
+    }
     if (segmentDrag !== undefined) {
       finishSegmentDrag();
       clickStart = undefined;
@@ -822,6 +970,16 @@ export function createViewport(
   }
   function pointerMove(event: PointerEvent) {
     pointer = new Vector2(event.clientX, event.clientY);
+    if (wrenchDrag !== undefined) {
+      if (!wrenchDrag.moved && pointer.distanceToSquared(wrenchDrag.screenStart) > 16) {
+        wrenchDrag.moved = true;
+      }
+      pointRay(pointer);
+      const hitPoint = picks.ray.intersectPlane(wrenchDrag.plane, new Vector3());
+      if (hitPoint !== null) wrenchDrag.targetWorld.copy(hitPoint);
+      invalidate();
+      return;
+    }
     if (segmentDrag !== undefined) {
       updateSegmentDrag();
       return;
@@ -912,6 +1070,15 @@ export function createViewport(
   }
   function cancelPointer() {
     clickStart = undefined;
+    if (wrenchDrag !== undefined) {
+      const drag = wrenchDrag;
+      wrenchDrag = undefined;
+      wrenchArrow.visible = false;
+      orbit.enabled = true;
+      if (canvas.hasPointerCapture(drag.pointerId)) canvas.releasePointerCapture(drag.pointerId);
+      invalidate();
+      return;
+    }
     segmentCandidate = undefined;
     if (segmentDrag !== undefined) {
       const drag = segmentDrag;
@@ -952,6 +1119,9 @@ export function createViewport(
     setFreePlacement,
     isTransforming: () => dragging,
     setDebug,
+    setDebugLayers,
+    setPhysicsDebug,
+    setRunInteraction,
     setWireStyle,
     setFloorY,
     dispose() {
@@ -967,6 +1137,7 @@ export function createViewport(
       orbit.dispose();
       floor.dispose();
       highlight.dispose();
+      wrenchArrow.dispose();
       overlay?.dispose();
       wiring.dispose();
       envTarget.dispose();

@@ -1,4 +1,4 @@
-import { Box3, BufferAttribute, Vector3 } from 'three';
+import { Box3, BufferAttribute, Matrix4, Quaternion, Vector3 } from 'three';
 import { describe, expect, it } from 'vitest';
 import {
   RIBBON_HALF_THICKNESS_MM,
@@ -8,6 +8,7 @@ import {
   createRibbonBufferGeometry,
   updateRibbonBufferGeometry,
   type RibbonAnchor,
+  type RibbonObb,
 } from './wire-ribbon';
 
 function anchor(
@@ -182,6 +183,77 @@ describe('RibbonWireSim', () => {
         mid.z < upperDeckBack.max.z;
       expect(insidePlate).toBe(false);
     }
+  });
+
+  it('arches cleanly in front of a 90-degree pitched vertical deck without vertical spikes', () => {
+    // Reproduces a toppled balance robot resting on its back: pads face +Z at y ≈ 25..30,
+    // while vertical wheel/frame OBBs sit behind the pads (z < 10) up to y = 78 mm.
+    const sim = new RibbonWireSim();
+    const start = anchor([-6, 26, 18], [0, 0, 1], [1, 0, 0]);
+    const end = anchor([30, 28, 18], [0, 0, 1], [1, 0, 0]);
+    const verticalPlateObb: RibbonObb = {
+      localBox: new Box3(new Vector3(-53, 8, -28), new Vector3(53, 18, 28)),
+      matrixWorld: new Matrix4().compose(
+        new Vector3(0, 34, 0),
+        new Quaternion().setFromAxisAngle(new Vector3(1, 0, 0), Math.PI / 2),
+        new Vector3(1, 1, 1),
+      ),
+      invMatrixWorld: new Matrix4(),
+      axisScale: [1, 1, 1],
+      worldAabb: new Box3(),
+    };
+    verticalPlateObb.invMatrixWorld.copy(verticalPlateObb.matrixWorld).invert();
+    verticalPlateObb.worldAabb
+      .copy(verticalPlateObb.localBox)
+      .applyMatrix4(verticalPlateObb.matrixWorld);
+
+    const tallWheelObb: RibbonObb = {
+      localBox: new Box3(new Vector3(-34, -34, -11), new Vector3(34, 34, 11)),
+      matrixWorld: new Matrix4().makeTranslation(-68, 34, 0),
+      invMatrixWorld: new Matrix4().makeTranslation(68, -34, 0),
+      axisScale: [1, 1, 1],
+      worldAabb: new Box3(new Vector3(-102, 0, -11), new Vector3(-34, 68, 11)),
+    };
+
+    sim.initialize(start, end, [], [verticalPlateObb, tallWheelObb], 0);
+    for (const node of sim.nodes) {
+      expect(node.y).toBeLessThanOrEqual(44);
+      expect(node.z).toBeGreaterThanOrEqual(17.5);
+    }
+  });
+
+  it('collides tightly against a 45-degree tilted x1000-scaled OBB without inflated AABB drift', () => {
+    const sim = new RibbonWireSim();
+    // Simulate a GLB thin plate (in metres: ±0.03m × 0..0.002m × ±0.015m) scaled x1000 and rotated 45° around Z.
+    const localBox = new Box3(new Vector3(-0.03, 0, -0.015), new Vector3(0.03, 0.002, 0.015));
+    const matrixWorld = new Matrix4().compose(
+      new Vector3(0, 35, 0),
+      new Quaternion().setFromAxisAngle(new Vector3(0, 0, 1), Math.PI / 4),
+      new Vector3(1000, 1000, 1000),
+    );
+    const tiltedObb: RibbonObb = {
+      localBox,
+      matrixWorld,
+      invMatrixWorld: matrixWorld.clone().invert(),
+      axisScale: [1000, 1000, 1000],
+      worldAabb: localBox.clone().applyMatrix4(matrixWorld),
+    };
+
+    // Route parallel to the tilted plate at 5 mm normal offset (inside worldAabb, outside OBB!)
+    const n45 = new Vector3(-Math.SQRT1_2, Math.SQRT1_2, 0);
+    const t45 = new Vector3(Math.SQRT1_2, Math.SQRT1_2, 0);
+    const pStart = new Vector3(0, 35, -10).addScaledVector(t45, -20).addScaledVector(n45, 6);
+    const pEnd = new Vector3(0, 35, -10).addScaledVector(t45, 20).addScaledVector(n45, 6);
+    sim.initialize(
+      anchor([pStart.x, pStart.y, pStart.z], [n45.x, n45.y, 0]),
+      anchor([pEnd.x, pEnd.y, pEnd.z], [n45.x, n45.y, 0]),
+      [],
+      [tiltedObb],
+      0,
+    );
+
+    const mid = sim.nodes[Math.floor(sim.nodes.length / 2)]!;
+    expect(mid.distanceTo(new Vector3(0, 35, -10).addScaledVector(n45, 6))).toBeLessThan(12);
   });
 });
 

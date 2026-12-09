@@ -236,27 +236,73 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         contactMap.set(`${sensor.instanceId}\u0000${sensor.sensorId}`, geomId);
       }
 
+      const groundGeomId = scene.config.ground.enabled
+        ? mj.mj_name2id(model, OBJ_GEOM, 'mica_ground')
+        : -1;
+      const opt = model.opt;
+      let lastTimestep = -1;
       const cfBuffer: DoubleBuffer = new mj.DoubleBuffer(6);
       const rayGeomBuffer: IntBuffer = new mj.IntBuffer(1);
       const rayNormalBuffer: DoubleBuffer = new mj.DoubleBuffer(3);
       const contactForces = new Map<number, number>();
+      const activeContacts: {
+        readonly posMm: readonly [number, number, number];
+        readonly normal: readonly [number, number, number];
+        readonly forceN: number;
+      }[] = [];
+      let contactsDirty = true;
       let disposed = false;
 
       function refreshContacts() {
         contactForces.clear();
+        activeContacts.length = 0;
         const cfView = cfBuffer.GetView() as Float64Array;
-        const ncon = data.ncon;
-        for (let i = 0; i < ncon; i += 1) {
-          const contact = data.contact.get(i);
-          if (contact === undefined) continue;
-          const g1 = contact.geom1;
-          const g2 = contact.geom2;
-          contact.delete();
-          mj.mj_contactForce(model, data, i, cfBuffer);
-          const fn = Math.abs(cfView[0] ?? 0);
-          contactForces.set(g1, (contactForces.get(g1) ?? 0) + fn);
-          contactForces.set(g2, (contactForces.get(g2) ?? 0) + fn);
+        const contacts = data.contact;
+        try {
+          const ncon = Math.min(data.ncon, contacts.size());
+          for (let i = 0; i < ncon; i += 1) {
+            const contact = contacts.get(i);
+            if (contact === undefined) continue;
+            let g1 = 0;
+            let g2 = 0;
+            let posMm: readonly [number, number, number];
+            let nVec: readonly [number, number, number];
+            try {
+              g1 = contact.geom1;
+              g2 = contact.geom2;
+              const rawPos = contact.pos;
+              const rawFrame = contact.frame;
+              posMm = mujocoPointToMica([rawPos?.[0] ?? 0, rawPos?.[1] ?? 0, rawPos?.[2] ?? 0]);
+              nVec = mujocoVectorToMica([
+                rawFrame?.[0] ?? 0,
+                rawFrame?.[1] ?? 0,
+                rawFrame?.[2] ?? 1,
+              ]);
+            } finally {
+              contact.delete();
+            }
+            mj.mj_contactForce(model, data, i, cfBuffer);
+            const rawFn = cfView[0] ?? 0;
+            const fn = Math.abs(rawFn);
+            contactForces.set(g1, (contactForces.get(g1) ?? 0) + fn);
+            contactForces.set(g2, (contactForces.get(g2) ?? 0) + fn);
+            if (fn > 1e-4) {
+              const sign = (g2 === groundGeomId ? -1 : 1) * (rawFn < 0 ? -1 : 1);
+              activeContacts.push({
+                posMm,
+                normal: [nVec[0] * sign, nVec[1] * sign, nVec[2] * sign],
+                forceN: fn,
+              });
+            }
+          }
+        } finally {
+          contacts.delete();
         }
+        contactsDirty = false;
+      }
+
+      function ensureContacts() {
+        if (contactsDirty) refreshContacts();
       }
 
       refreshContacts();
@@ -343,7 +389,11 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         },
         step(stepSec, substeps) {
           requireAlive();
-          model.opt.timestep = stepSec / substeps;
+          const nextTimestep = stepSec / substeps;
+          if (nextTimestep !== lastTimestep) {
+            opt.timestep = nextTimestep;
+            lastTimestep = nextTimestep;
+          }
           for (let i = 0; i < substeps; i += 1) {
             mj.mj_step(model, data);
           }
@@ -358,15 +408,18 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
               'MuJoCo simulation state diverged to non-finite values.',
             );
           }
-          refreshContacts();
+          contactsDirty = true;
         },
-        snapshotPoses(out) {
+        snapshotPoses(out, options) {
           requireAlive();
           const count = compiled.bodies.length;
           const bodyPoses =
             out !== undefined && out.length >= count * 7 ? out : new Float32Array(count * 7);
           const xpos = data.xpos as Float64Array;
           const xquat = data.xquat as Float64Array;
+          const includeDebug = options?.includeDebug === true;
+          const xipos = includeDebug ? (data.xipos as Float64Array) : undefined;
+          const bodyComs = includeDebug ? new Float32Array(count * 3) : undefined;
           for (let i = 0; i < count; i += 1) {
             const mjId = bodyMjIdByIndex[i]!;
             const pBase = mjId * 3;
@@ -392,8 +445,33 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             bodyPoses[outBase + 4] = quatMica[1];
             bodyPoses[outBase + 5] = quatMica[2];
             bodyPoses[outBase + 6] = quatMica[3];
+            if (bodyComs !== undefined && xipos !== undefined) {
+              const comMm = mujocoPointToMica([
+                xipos[pBase] ?? 0,
+                xipos[pBase + 1] ?? 0,
+                xipos[pBase + 2] ?? 0,
+              ]);
+              const cBase = i * 3;
+              bodyComs[cBase + 0] = comMm[0];
+              bodyComs[cBase + 1] = comMm[1];
+              bodyComs[cBase + 2] = comMm[2];
+            }
           }
-          return { bodyPoses };
+          if (bodyComs === undefined) return { bodyPoses };
+          ensureContacts();
+          const contactForcesOut = new Float32Array(activeContacts.length * 7);
+          for (let i = 0; i < activeContacts.length; i += 1) {
+            const c = activeContacts[i]!;
+            const cBase = i * 7;
+            contactForcesOut[cBase + 0] = c.posMm[0];
+            contactForcesOut[cBase + 1] = c.posMm[1];
+            contactForcesOut[cBase + 2] = c.posMm[2];
+            contactForcesOut[cBase + 3] = c.normal[0];
+            contactForcesOut[cBase + 4] = c.normal[1];
+            contactForcesOut[cBase + 5] = c.normal[2];
+            contactForcesOut[cBase + 6] = c.forceN;
+          }
+          return { bodyPoses, bodyComs, contactForces: contactForcesOut };
         },
         readImu(instanceId, imuId): ModelImuSample {
           requireAlive();
@@ -523,6 +601,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
               instanceId,
             );
           }
+          ensureContacts();
           const normalForceN = contactForces.get(geomId) ?? 0;
           return {
             inContact: normalForceN > 0,
@@ -540,11 +619,12 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
               hashSeed(baseSeed, entry.meta.instanceId, entry.meta.imuId),
             );
           }
-          refreshContacts();
+          contactsDirty = true;
         },
         dispose() {
           if (disposed) return;
           disposed = true;
+          opt.delete();
           cfBuffer.delete();
           rayGeomBuffer.delete();
           rayNormalBuffer.delete();

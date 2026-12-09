@@ -7,7 +7,7 @@ import {
   type Scene3DWorkbenchExtensionContext,
 } from '@mica-js/editor/scene-3d';
 import '@mica-js/editor/scene-3d/style.css';
-import { createMujocoPhysicsEngine, createScene3DCoSimulation } from '@mica-js/physics-mujoco';
+import { createScene3DCosimWorkerClient } from '@mica-js/physics-mujoco';
 import { createHeadlessRuntime } from '@mica-js/sdk/fused';
 import { assembleScene3DElectrical } from '@mica-js/sdk/view3d';
 
@@ -531,77 +531,89 @@ try {
       ],
     },
     async startRun(scene, placements) {
+      errorOutput.hidden = true;
+      errorOutput.textContent = '';
       if (scene.physics !== undefined) {
-        const cosim = await createScene3DCoSimulation({
-          document: scene,
-          placements,
-          registry,
-          loadModule,
-          engine: createMujocoPhysicsEngine({ wasmUrl: `${base}mujoco.wasm` }),
-          poseThrottleMs: 16,
+        const worker = new Worker(new URL('./scene-3d-worker.ts', import.meta.url), {
+          type: 'module',
         });
-        let disposed = false;
-        let stepping = false;
-        let accumulatorMs = 0;
-        let lastNow = performance.now();
-        let pendingPush: { readonly dir: 1 | -1; stepsRemaining: number } | undefined;
-        let rafId = 0;
+        const channel = new MessageChannel();
+        worker.postMessage({ port: channel.port2 }, [channel.port2]);
+
+        const wasmUrl = new URL(`${base}mujoco.wasm`, window.location.href).href;
+        let client: Awaited<ReturnType<typeof createScene3DCosimWorkerClient>>;
+        try {
+          client = await createScene3DCosimWorkerClient(channel.port1, {
+            document: scene,
+            placements,
+            registry,
+            wasmUrl,
+            poseThrottleMs: 8,
+          });
+        } catch (cause) {
+          channel.port1.close();
+          worker.terminate();
+          throw cause;
+        }
+
+        const onWorkerError = (event: ErrorEvent) => {
+          errorOutput.textContent = event.message || 'MuJoCo Worker 运行异常';
+          errorOutput.hidden = false;
+        };
+        worker.addEventListener('error', onWorkerError);
+        const faultSub = client.onDidFault((fault) => {
+          errorOutput.textContent = fault.message;
+          errorOutput.hidden = false;
+        });
 
         activePush = (dir) => {
-          pendingPush = { dir, stepsRemaining: 70 };
+          for (const inst of scene.instances.filter(
+            ({ device }) => device === 'demo:balance-chassis',
+          )) {
+            client.applyExternalWrench({
+              instanceId: inst.id,
+              bodyId: 'frame',
+              forceN: [0, 0, dir * 1.2],
+              torqueNm: [dir * 0.07, 0, 0],
+              durationMs: 70,
+            });
+          }
         };
 
-        const pump = async () => {
-          if (disposed || stepping) return;
-          stepping = true;
-          try {
-            const now = performance.now();
-            const elapsed = Math.min(32, Math.max(0, now - lastNow));
-            lastNow = now;
-            accumulatorMs += elapsed;
-            const stepMs = scene.physics?.stepMs ?? 1;
-            let ran = 0;
-            while (!disposed && accumulatorMs >= stepMs && ran < 16) {
-              if (pendingPush !== undefined && pendingPush.stepsRemaining > 0) {
-                for (const inst of scene.instances.filter(
-                  ({ device }) => device === 'demo:balance-chassis',
-                )) {
-                  cosim.applyExternalWrench({
-                    instanceId: inst.id,
-                    bodyId: 'frame',
-                    forceN: [0, 0, pendingPush.dir * 1.2],
-                    torqueNm: [pendingPush.dir * 0.07, 0, 0],
-                  });
-                }
-                pendingPush.stepsRemaining -= 1;
-                if (pendingPush.stepsRemaining <= 0) pendingPush = undefined;
-              }
-              await cosim.step();
-              accumulatorMs -= stepMs;
-              ran += 1;
-            }
-          } catch (cause) {
-            console.error('MuJoCo 联仿步进失败', cause);
-            errorOutput.textContent = cause instanceof Error ? cause.message : String(cause);
-            errorOutput.hidden = false;
-            return;
-          } finally {
-            stepping = false;
-          }
-          if (!disposed) rafId = requestAnimationFrame(() => void pump());
-        };
-        rafId = requestAnimationFrame(() => void pump());
+        try {
+          await client.resume();
+        } catch (cause) {
+          faultSub.dispose();
+          worker.removeEventListener('error', onWorkerError);
+          activePush = undefined;
+          await client.dispose();
+          channel.port1.close();
+          worker.terminate();
+          throw cause;
+        }
 
         return {
-          getModel: (id) => cosim.getModel(id),
-          bodyOrder: cosim.bodyOrder,
-          onDidPoseFrame: cosim.onDidPoseFrame,
-          applyExternalWrench: (wrench) => cosim.applyExternalWrench(wrench),
+          getModel: (id) => client.getModel(id),
+          bodyOrder: client.bodyOrder,
+          onDidPoseFrame: client.onDidPoseFrame,
+          applyExternalWrench: (wrench) => client.applyExternalWrench(wrench),
+          setDebugTelemetry: (enabled) => client.setDebugTelemetry(enabled),
+          async reset() {
+            await client.reset();
+            await client.resume();
+          },
           async dispose() {
-            disposed = true;
-            cancelAnimationFrame(rafId);
             activePush = undefined;
-            await cosim.dispose();
+            faultSub.dispose();
+            worker.removeEventListener('error', onWorkerError);
+            errorOutput.hidden = true;
+            errorOutput.textContent = '';
+            try {
+              await client.dispose();
+            } finally {
+              channel.port1.close();
+              worker.terminate();
+            }
           },
         };
       }

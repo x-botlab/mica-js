@@ -1,6 +1,16 @@
-import { Box3, BufferAttribute, BufferGeometry, Sphere, Vector3 } from 'three';
+import { Box3, BufferAttribute, BufferGeometry, Matrix4, Sphere, Vector3 } from 'three';
 
 export type WireStyle = 'ribbon' | 'orthogonal';
+
+export interface RibbonObb {
+  readonly localBox: Box3;
+  readonly matrixWorld: Matrix4;
+  readonly invMatrixWorld: Matrix4;
+  readonly axisScale: readonly [number, number, number];
+  readonly worldAabb: Box3;
+}
+
+export type RibbonObstacle = Box3 | RibbonObb;
 
 export interface RibbonAnchor {
   readonly position: Vector3;
@@ -51,44 +61,133 @@ const _m0 = new Vector3();
 const _m1 = new Vector3();
 const _mid = new Vector3();
 const _push = new Vector3();
+const _localP = new Vector3();
+const _localNext = new Vector3();
 
-function isStubBox(box: Box3, pinPos: Vector3): boolean {
-  return (
-    pinPos.x >= box.min.x - 0.1 &&
-    pinPos.x <= box.max.x + 0.1 &&
-    pinPos.y >= box.min.y - 0.1 &&
-    pinPos.y <= box.max.y + 0.1 &&
-    pinPos.z >= box.min.z - 0.1 &&
-    pinPos.z <= box.max.z + 0.1
-  );
+function isRibbonObb(obs: RibbonObstacle): obs is RibbonObb {
+  return 'localBox' in obs;
 }
 
-function pushPointOutOfBox(p: Vector3, box: Box3, topWeight: number, outPush: Vector3): boolean {
+function obstacleWorldAabb(obs: RibbonObstacle): Box3 {
+  return isRibbonObb(obs) ? obs.worldAabb : obs;
+}
+
+function isStubObstacle(obs: RibbonObstacle, pinPos: Vector3): boolean {
+  if (!isRibbonObb(obs)) {
+    return (
+      pinPos.x >= obs.min.x - 0.1 &&
+      pinPos.x <= obs.max.x + 0.1 &&
+      pinPos.y >= obs.min.y - 0.1 &&
+      pinPos.y <= obs.max.y + 0.1 &&
+      pinPos.z >= obs.min.z - 0.1 &&
+      pinPos.z <= obs.max.z + 0.1
+    );
+  }
+  const world = obs.worldAabb;
   if (
-    p.x <= box.min.x ||
-    p.x >= box.max.x ||
-    p.y <= box.min.y ||
-    p.y >= box.max.y ||
-    p.z <= box.min.z ||
-    p.z >= box.max.z
+    pinPos.x < world.min.x - 0.1 ||
+    pinPos.x > world.max.x + 0.1 ||
+    pinPos.y < world.min.y - 0.1 ||
+    pinPos.y > world.max.y + 0.1 ||
+    pinPos.z < world.min.z - 0.1 ||
+    pinPos.z > world.max.z + 0.1
   ) {
     return false;
   }
-  const dxMin = p.x - box.min.x;
-  const dxMax = box.max.x - p.x;
-  const dyMin = p.y - box.min.y;
-  const dyMax = box.max.y - p.y;
-  const dzMin = p.z - box.min.z;
-  const dzMax = box.max.z - p.z;
-  // Bias toward lifting onto top faces so wires drape gracefully over PCBs/plates
-  const topScore = dyMax * topWeight;
+  _localP.copy(pinPos).applyMatrix4(obs.invMatrixWorld);
+  const mx = 0.1 / obs.axisScale[0];
+  const my = 0.1 / obs.axisScale[1];
+  const mz = 0.1 / obs.axisScale[2];
+  return (
+    _localP.x >= obs.localBox.min.x - mx &&
+    _localP.x <= obs.localBox.max.x + mx &&
+    _localP.y >= obs.localBox.min.y - my &&
+    _localP.y <= obs.localBox.max.y + my &&
+    _localP.z >= obs.localBox.min.z - mz &&
+    _localP.z <= obs.localBox.max.z + mz
+  );
+}
+
+function pushPointOutOfObstacle(
+  p: Vector3,
+  obs: RibbonObstacle,
+  topWeight: number,
+  outPush: Vector3,
+): boolean {
+  if (!isRibbonObb(obs)) {
+    if (
+      p.x <= obs.min.x ||
+      p.x >= obs.max.x ||
+      p.y <= obs.min.y ||
+      p.y >= obs.max.y ||
+      p.z <= obs.min.z ||
+      p.z >= obs.max.z
+    ) {
+      return false;
+    }
+    const dxMin = p.x - obs.min.x;
+    const dxMax = obs.max.x - p.x;
+    const dyMin = p.y - obs.min.y;
+    const dyMax = obs.max.y - p.y;
+    const dzMin = p.z - obs.min.z;
+    const dzMax = obs.max.z - p.z;
+    // Bias toward lifting onto thin horizontal top faces without catapulting out of tall boxes.
+    const topScore = dyMax <= 14 ? dyMax * topWeight : dyMax;
+    const minPen = Math.min(dxMin, dxMax, dyMin, topScore, dzMin, dzMax);
+    if (minPen === topScore) outPush.set(0, dyMax, 0);
+    else if (minPen === dyMin) outPush.set(0, -dyMin, 0);
+    else if (minPen === dxMin) outPush.set(-dxMin, 0, 0);
+    else if (minPen === dxMax) outPush.set(dxMax, 0, 0);
+    else if (minPen === dzMin) outPush.set(0, 0, -dzMin);
+    else outPush.set(0, 0, dzMax);
+    return true;
+  }
+
+  const world = obs.worldAabb;
+  if (
+    p.x <= world.min.x ||
+    p.x >= world.max.x ||
+    p.y <= world.min.y ||
+    p.y >= world.max.y ||
+    p.z <= world.min.z ||
+    p.z >= world.max.z
+  ) {
+    return false;
+  }
+
+  _localP.copy(p).applyMatrix4(obs.invMatrixWorld);
+  const { min, max } = obs.localBox;
+  if (
+    _localP.x <= min.x ||
+    _localP.x >= max.x ||
+    _localP.y <= min.y ||
+    _localP.y >= max.y ||
+    _localP.z <= min.z ||
+    _localP.z >= max.z
+  ) {
+    return false;
+  }
+
+  const [sx, sy, sz] = obs.axisScale;
+  const dxMin = (_localP.x - min.x) * sx;
+  const dxMax = (max.x - _localP.x) * sx;
+  const dyMin = (_localP.y - min.y) * sy;
+  const dyMax = (max.y - _localP.y) * sy;
+  const dzMin = (_localP.z - min.z) * sz;
+  const dzMax = (max.z - _localP.z) * sz;
+
+  const topScore = dyMax <= 14 ? dyMax * topWeight : dyMax;
   const minPen = Math.min(dxMin, dxMax, dyMin, topScore, dzMin, dzMax);
-  if (minPen === topScore) outPush.set(0, dyMax, 0);
-  else if (minPen === dyMin) outPush.set(0, -dyMin, 0);
-  else if (minPen === dxMin) outPush.set(-dxMin, 0, 0);
-  else if (minPen === dxMax) outPush.set(dxMax, 0, 0);
-  else if (minPen === dzMin) outPush.set(0, 0, -dzMin);
-  else outPush.set(0, 0, dzMax);
+  _localNext.copy(_localP);
+  if (minPen === topScore) _localNext.y = max.y;
+  else if (minPen === dyMin) _localNext.y = min.y;
+  else if (minPen === dxMin) _localNext.x = min.x;
+  else if (minPen === dxMax) _localNext.x = max.x;
+  else if (minPen === dzMin) _localNext.z = min.z;
+  else _localNext.z = max.z;
+
+  _localNext.applyMatrix4(obs.matrixWorld);
+  outPush.subVectors(_localNext, p);
   return true;
 }
 
@@ -166,9 +265,9 @@ export class RibbonWireSim {
     start: RibbonAnchor,
     end: RibbonAnchor,
     waypoints: readonly Vector3[],
-    obstacles: readonly Box3[],
+    obstacles: readonly RibbonObstacle[],
     floorY: number,
-    selfObstacles: readonly Box3[] = [],
+    selfObstacles: readonly RibbonObstacle[] = [],
   ): void {
     const m = waypoints.length;
     const nodeCount = Math.max(20, (m + 1) * 6 + 2);
@@ -244,25 +343,28 @@ export class RibbonWireSim {
         span.restSegLen = this.#restSpanArcLength(span) / segCount;
       }
 
-      // Seed from the Hermite elastica rest curve, lifting over intersecting obstacles.
+      // Seed from the Hermite elastica rest curve, lifting over low intersecting horizontal obstacles.
       let liftY = Number.NEGATIVE_INFINITY;
       if (!span.isStub) {
         const minX = Math.min(a.target.x, b.target.x);
         const maxX = Math.max(a.target.x, b.target.x);
         const minZ = Math.min(a.target.z, b.target.z);
         const maxZ = Math.max(a.target.z, b.target.z);
-        for (const box of obstacles) {
+        const spanMaxY = Math.max(a.target.y, b.target.y);
+        for (const obs of obstacles) {
+          const box = obstacleWorldAabb(obs);
           if (box.max.x < minX || box.min.x > maxX || box.max.z < minZ || box.min.z > maxZ) {
             continue;
           }
-          if (box.min.y > Math.max(a.target.y, b.target.y) + 24) continue;
+          if (box.min.y > spanMaxY + 24 || box.max.y > spanMaxY + 20) continue;
           liftY = Math.max(liftY, box.max.y + 4);
         }
-        for (const box of selfObstacles) {
+        for (const obs of selfObstacles) {
+          const box = obstacleWorldAabb(obs);
           if (box.max.x < minX || box.min.x > maxX || box.max.z < minZ || box.min.z > maxZ) {
             continue;
           }
-          if (box.min.y > Math.max(a.target.y, b.target.y) + 24) continue;
+          if (box.min.y > spanMaxY + 24 || box.max.y > spanMaxY + 20) continue;
           liftY = Math.max(liftY, box.max.y + 3);
         }
       }
@@ -298,9 +400,9 @@ export class RibbonWireSim {
     start: RibbonAnchor,
     end: RibbonAnchor,
     waypoints: readonly Vector3[],
-    obstacles: readonly Box3[],
+    obstacles: readonly RibbonObstacle[],
     floorY: number,
-    selfObstacles: readonly Box3[] = [],
+    selfObstacles: readonly RibbonObstacle[] = [],
   ): void {
     if (this.#curr.length === 0 || waypoints.length !== this.#waypointCount) {
       this.initialize(start, end, waypoints, obstacles, floorY, selfObstacles);
@@ -376,9 +478,9 @@ export class RibbonWireSim {
 
   step(
     dtSec: number,
-    obstacles: readonly Box3[],
+    obstacles: readonly RibbonObstacle[],
     floorY: number,
-    selfObstacles: readonly Box3[] = [],
+    selfObstacles: readonly RibbonObstacle[] = [],
   ): boolean {
     if (!this.#awake || this.#curr.length === 0) return false;
     const clampedDt = Math.min(1 / 25, Math.max(1 / 240, dtSec));
@@ -528,9 +630,9 @@ export class RibbonWireSim {
 
   #integrateAndSolve(
     dtSec: number,
-    obstacles: readonly Box3[],
+    obstacles: readonly RibbonObstacle[],
     floorY: number,
-    selfObstacles: readonly Box3[],
+    selfObstacles: readonly RibbonObstacle[],
   ): number {
     const subDt = dtSec / SUBSTEPS;
     const invSubDt = 1 / subDt;
@@ -597,21 +699,21 @@ export class RibbonWireSim {
             p.y = minY;
             this.#collided[i] = true;
           }
-          for (const box of obstacles) {
-            if (pushPointOutOfBox(p, box, 0.45, _push)) {
+          for (const obs of obstacles) {
+            if (pushPointOutOfObstacle(p, obs, 0.45, _push)) {
               p.add(_push);
               this.#collided[i] = true;
             }
           }
           // Avoid self-parts (only exempt stub-adjacent node from the specific PCB holding that pad)
-          for (const box of selfObstacles) {
+          for (const obs of selfObstacles) {
             if (
-              (i <= 2 && isStubBox(box, startPos)) ||
-              (i >= nodeCount - 3 && isStubBox(box, endPos))
+              (i <= 2 && isStubObstacle(obs, startPos)) ||
+              (i >= nodeCount - 3 && isStubObstacle(obs, endPos))
             ) {
               continue;
             }
-            if (pushPointOutOfBox(p, box, 0.35, _push)) {
+            if (pushPointOutOfObstacle(p, obs, 0.35, _push)) {
               p.add(_push);
               this.#collided[i] = true;
             }
@@ -625,9 +727,9 @@ export class RibbonWireSim {
           if (pin0 && pin1) continue;
           const p0 = this.#curr[i]!;
           const p1 = this.#curr[i + 1]!;
-          const resolveMid = (box: Box3, topWeight: number) => {
+          const resolveMid = (obs: RibbonObstacle, topWeight: number) => {
             _mid.addVectors(p0, p1).multiplyScalar(0.5);
-            if (!pushPointOutOfBox(_mid, box, topWeight, _push)) return;
+            if (!pushPointOutOfObstacle(_mid, obs, topWeight, _push)) return;
             if (!pin0 && !pin1) {
               p0.add(_push);
               p1.add(_push);
@@ -641,15 +743,15 @@ export class RibbonWireSim {
               this.#collided[i + 1] = true;
             }
           };
-          for (const box of obstacles) resolveMid(box, 0.45);
-          for (const box of selfObstacles) {
+          for (const obs of obstacles) resolveMid(obs, 0.45);
+          for (const obs of selfObstacles) {
             if (
-              (i <= 1 && isStubBox(box, startPos)) ||
-              (i + 1 >= nodeCount - 2 && isStubBox(box, endPos))
+              (i <= 1 && isStubObstacle(obs, startPos)) ||
+              (i + 1 >= nodeCount - 2 && isStubObstacle(obs, endPos))
             ) {
               continue;
             }
-            resolveMid(box, 0.35);
+            resolveMid(obs, 0.35);
           }
         }
       }
@@ -948,10 +1050,10 @@ export function sampleRelaxedRibbon(
   start: RibbonAnchor,
   end: RibbonAnchor,
   waypoints: readonly Vector3[],
-  obstacles: readonly Box3[],
+  obstacles: readonly RibbonObstacle[],
   floorY: number,
   samples = 36,
-  selfObstacles: readonly Box3[] = [],
+  selfObstacles: readonly RibbonObstacle[] = [],
 ): Vector3[] {
   const sim = new RibbonWireSim();
   sim.initialize(start, end, waypoints, obstacles, floorY, selfObstacles);

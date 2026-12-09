@@ -26,6 +26,20 @@ import type {
 } from '@mica-js/sdk/view3d';
 
 const UNIT_SCALE = new Vector3(1, 1, 1);
+const _targetWorld = new Matrix4();
+const _localMatrix = new Matrix4();
+const _pos = new Vector3();
+const _quat = new Quaternion();
+const _discardScale = new Vector3();
+const _meshBox = new Box3();
+
+export interface PartObb {
+  readonly localBox: Box3;
+  readonly matrixWorld: Matrix4;
+  readonly invMatrixWorld: Matrix4;
+  readonly axisScale: readonly [number, number, number];
+  readonly worldAabb: Box3;
+}
 
 export const IDENTITY_POSE: Scene3DPose = {
   positionMm: [0, 0, 0],
@@ -52,6 +66,10 @@ export class RenderScene implements View3DRenderScene {
   readonly root = new Group();
   readonly placements = new Map<string, View3DPlacement>();
   readonly #frames = new Map<string, InstanceFrame>();
+  readonly #bodyLookup = new WeakMap<
+    Object3D,
+    { readonly instanceId: string; readonly bodyId: string; readonly dynamic: boolean }
+  >();
   #previewedBody: { readonly group: Group; readonly rest: Scene3DPose } | undefined;
 
   constructor(private readonly invalidate: () => void) {}
@@ -72,15 +90,8 @@ export class RenderScene implements View3DRenderScene {
   /** World-space bounding box of an instance's own meshes, excluding any mounted child instances. */
   instanceBoundingBox(id: string, target = new Box3()): Box3 {
     target.makeEmpty();
-    for (const box of this.instancePartBoxes(id)) target.union(box);
-    return target;
-  }
-
-  /** Tight world-space bounding boxes for each own mesh of an instance, excluding mounted children. */
-  instancePartBoxes(id: string): Box3[] {
-    const boxes: Box3[] = [];
     const frame = this.#frames.get(id);
-    if (frame === undefined) return boxes;
+    if (frame === undefined) return target;
     frame.root.updateWorldMatrix(true, true);
     const otherRoots = new Set<Object3D>();
     for (const [otherId, other] of this.#frames) {
@@ -91,14 +102,64 @@ export class RenderScene implements View3DRenderScene {
       if (object instanceof Mesh && object.geometry !== undefined) {
         if (object.geometry.boundingBox === null) object.geometry.computeBoundingBox();
         if (object.geometry.boundingBox !== null && !object.geometry.boundingBox.isEmpty()) {
-          const box = object.geometry.boundingBox.clone().applyMatrix4(object.matrixWorld);
-          if (!box.isEmpty()) boxes.push(box);
+          target.union(_meshBox.copy(object.geometry.boundingBox).applyMatrix4(object.matrixWorld));
         }
       }
       for (const child of object.children) visit(child);
     };
     visit(frame.root);
+    return target;
+  }
+
+  /** Tight world-space bounding boxes for each own mesh of an instance, excluding mounted children. */
+  instancePartBoxes(id: string): Box3[] {
+    const boxes: Box3[] = [];
+    for (const obb of this.instancePartObbs(id)) {
+      if (!obb.worldAabb.isEmpty()) boxes.push(obb.worldAabb);
+    }
     return boxes;
+  }
+
+  /** Per-mesh oriented bounding boxes for an instance, excluding mounted child instances. */
+  instancePartObbs(id: string): PartObb[] {
+    const obbs: PartObb[] = [];
+    const frame = this.#frames.get(id);
+    if (frame === undefined) return obbs;
+    frame.root.updateWorldMatrix(true, true);
+    const otherRoots = new Set<Object3D>();
+    for (const [otherId, other] of this.#frames) {
+      if (otherId !== id) otherRoots.add(other.root);
+    }
+    const visit = (object: Object3D): void => {
+      if (object !== frame.root && otherRoots.has(object)) return;
+      if (object instanceof Mesh && object.geometry !== undefined) {
+        if (object.geometry.boundingBox === null) object.geometry.computeBoundingBox();
+        if (object.geometry.boundingBox !== null && !object.geometry.boundingBox.isEmpty()) {
+          const e = object.matrixWorld.elements;
+          const sx = Math.hypot(e[0]!, e[1]!, e[2]!);
+          const sy = Math.hypot(e[4]!, e[5]!, e[6]!);
+          const sz = Math.hypot(e[8]!, e[9]!, e[10]!);
+          if (sx > 1e-6 && sy > 1e-6 && sz > 1e-6) {
+            const localBox = object.geometry.boundingBox.clone();
+            const matrixWorld = object.matrixWorld.clone();
+            const invMatrixWorld = matrixWorld.clone().invert();
+            const worldAabb = localBox.clone().applyMatrix4(matrixWorld);
+            if (!worldAabb.isEmpty()) {
+              obbs.push({
+                localBox,
+                matrixWorld,
+                invMatrixWorld,
+                axisScale: [sx, sy, sz],
+                worldAabb,
+              });
+            }
+          }
+        }
+      }
+      for (const child of object.children) visit(child);
+    };
+    visit(frame.root);
+    return obbs;
   }
 
   previewHinge(instance: string, jointId: string, radians: number): void {
@@ -141,11 +202,6 @@ export class RenderScene implements View3DRenderScene {
     bodies: readonly { readonly instanceId: string; readonly bodyId: string }[],
   ): void {
     this.root.updateMatrixWorld(true);
-    const targetWorld = new Matrix4();
-    const localMatrix = new Matrix4();
-    const pos = new Vector3();
-    const quat = new Quaternion();
-    const discardScale = new Vector3();
     const poses = frame.bodyPoses;
     const count = Math.min(bodies.length, Math.floor(poses.length / 7));
     for (let i = 0; i < count; i += 1) {
@@ -153,20 +209,45 @@ export class RenderScene implements View3DRenderScene {
       const group = this.frame(entry.instanceId, entry.bodyId);
       if (group === undefined) continue;
       const base = i * 7;
-      pos.set(poses[base]!, poses[base + 1]!, poses[base + 2]!);
-      quat.set(poses[base + 3]!, poses[base + 4]!, poses[base + 5]!, poses[base + 6]!);
-      targetWorld.compose(pos, quat, UNIT_SCALE);
+      _pos.set(poses[base]!, poses[base + 1]!, poses[base + 2]!);
+      _quat.set(poses[base + 3]!, poses[base + 4]!, poses[base + 5]!, poses[base + 6]!);
+      _targetWorld.compose(_pos, _quat, UNIT_SCALE);
       if (group.parent !== null) {
         group.parent.updateWorldMatrix(true, false);
-        localMatrix.copy(group.parent.matrixWorld).invert().multiply(targetWorld);
+        _localMatrix.copy(group.parent.matrixWorld).invert().multiply(_targetWorld);
       } else {
-        localMatrix.copy(targetWorld);
+        _localMatrix.copy(_targetWorld);
       }
-      localMatrix.decompose(group.position, group.quaternion, discardScale);
+      _localMatrix.decompose(group.position, group.quaternion, _discardScale);
       group.scale.set(1, 1, 1);
       group.updateMatrixWorld(true);
     }
     this.invalidate();
+  }
+
+  /**
+   * Returns the shared rigid assembly frame (closest dynamic body ancestor, or root assembly
+   * under `this.root`) if both contact endpoints move rigidly together, else `undefined`.
+   */
+  sharedRigidFrame(
+    a: { readonly instance: string; readonly contact: string },
+    b: { readonly instance: string; readonly contact: string },
+  ): Object3D | undefined {
+    const nodeA = this.contact(a.instance, a.contact) ?? this.instance(a.instance);
+    const nodeB = this.contact(b.instance, b.contact) ?? this.instance(b.instance);
+    if (nodeA === undefined || nodeB === undefined) return undefined;
+    const rigidOwner = (node: Object3D): Object3D | undefined => {
+      let cur: Object3D | null = node;
+      let topBeforeRoot: Object3D | undefined;
+      while (cur !== null && cur !== this.root) {
+        if (this.#bodyLookup.get(cur)?.dynamic === true) return cur;
+        topBeforeRoot = cur;
+        cur = cur.parent;
+      }
+      return cur === this.root ? topBeforeRoot : undefined;
+    };
+    const ownerA = rigidOwner(nodeA);
+    return ownerA !== undefined && ownerA === rigidOwner(nodeB) ? ownerA : undefined;
   }
 
   makeTranslucent(): void {
@@ -183,6 +264,22 @@ export class RenderScene implements View3DRenderScene {
   pick(object: Object3D): string | undefined {
     for (let node: Object3D | null = object; node !== null; node = node.parent) {
       for (const [id, frame] of this.#frames) if (frame.root === node) return id;
+    }
+    return undefined;
+  }
+
+  /** Finds the owning body of a picked mesh, optionally climbing past fixed mounted bodies. */
+  pickBody(
+    object: Object3D,
+    options?: { readonly dynamicOnly?: boolean },
+  ): { readonly instanceId: string; readonly bodyId: string } | undefined {
+    const dynamicOnly = options?.dynamicOnly === true;
+    for (let node: Object3D | null = object; node !== null; node = node.parent) {
+      const entry = this.#bodyLookup.get(node);
+      if (entry === undefined) continue;
+      if (!dynamicOnly || entry.dynamic) {
+        return { instanceId: entry.instanceId, bodyId: entry.bodyId };
+      }
     }
     return undefined;
   }
@@ -263,6 +360,11 @@ export class RenderScene implements View3DRenderScene {
       applyPose(group, body.pose);
       frame.root.add(group);
       frame.bodies.set(body.id, group);
+      this.#bodyLookup.set(group, {
+        instanceId: placement.instanceId,
+        bodyId: body.id,
+        dynamic: body.kind === 'dynamic',
+      });
     }
     for (const { body, node } of frame.nodes) {
       if (body !== undefined) frame.bodies.get(body)?.add(node);

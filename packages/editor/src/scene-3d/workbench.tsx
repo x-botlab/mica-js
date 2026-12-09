@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Emitter, type Disposable, type Event } from '@mica-js/core/lifecycle';
 import type { DeviceLock, DevicePropertyDescriptor, PropertyValue } from '@mica-js/document/fused';
@@ -62,6 +62,7 @@ import {
   type Scene3DTool,
   type Scene3DWaypointPoint,
 } from './viewport';
+import type { DebugOverlayLayers } from './debug-overlay';
 import type { WireStyle } from './wiring';
 
 export interface Scene3DRun {
@@ -69,6 +70,8 @@ export interface Scene3DRun {
   readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
   readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
   applyExternalWrench?(wrench: PhysicsExternalWrench): void;
+  setDebugTelemetry?(enabled: boolean): void;
+  reset?(): void | Promise<void>;
   dispose(): void | Promise<void>;
 }
 
@@ -234,6 +237,13 @@ export async function createScene3DWorkbench(
   let document = session.document;
   let activeRun: Scene3DRun | undefined;
   let activePoseSub: Disposable | undefined;
+  let debugTelemetryWanted = false;
+  let physicsSink:
+    | ((
+        frame: PhysicsWorldPoseFrame | undefined,
+        order?: readonly { readonly instanceId: string; readonly bodyId: string }[],
+      ) => void)
+    | undefined;
   let previewSession: View3DSession<RenderScene> | undefined;
   let disposed = false;
   let busy = false;
@@ -320,7 +330,26 @@ export async function createScene3DWorkbench(
   async function start(restart: boolean) {
     const factory = options.startRun;
     if (factory === undefined) throw new Error('宿主未提供运行会话');
-    const next = await factory(session.document, session.placements);
+    if (restart && activeRun?.reset !== undefined) {
+      await activeRun.reset();
+      await session.restartRun((id) => activeRun?.getModel(id));
+      return;
+    }
+    if (restart) {
+      activePoseSub?.dispose();
+      activePoseSub = undefined;
+      physicsSink?.(undefined);
+      const previous = activeRun;
+      activeRun = undefined;
+      await previous?.dispose();
+    }
+    let next: Scene3DRun;
+    try {
+      next = await factory(session.document, session.placements);
+    } catch (cause) {
+      if (restart) await session.exitRun();
+      throw cause;
+    }
     try {
       if (disposed) throw new Error('工作台已关闭');
       const model = (id: string) => next.getModel(id);
@@ -328,6 +357,7 @@ export async function createScene3DWorkbench(
       else await session.enterRun(model);
     } catch (cause) {
       await next.dispose();
+      if (restart) await session.exitRun();
       throw cause;
     }
     if (disposed) {
@@ -338,10 +368,12 @@ export async function createScene3DWorkbench(
     activePoseSub?.dispose();
     activePoseSub = undefined;
     activeRun = next;
+    next.setDebugTelemetry?.(debugTelemetryWanted);
     if (next.onDidPoseFrame !== undefined && next.bodyOrder !== undefined) {
       const order = next.bodyOrder;
       activePoseSub = next.onDidPoseFrame((frame) => {
         session.renderScene.applyBodyPoses(frame, order);
+        physicsSink?.(frame, order);
       });
     }
     await old?.dispose();
@@ -350,6 +382,7 @@ export async function createScene3DWorkbench(
   async function stop() {
     activePoseSub?.dispose();
     activePoseSub = undefined;
+    physicsSink?.(undefined);
     await session.exitRun();
     const old = activeRun;
     activeRun = undefined;
@@ -704,6 +737,17 @@ export async function createScene3DWorkbench(
         registerHandlers: (next) => {
           handlers = next;
         },
+        hasWrench: () => activeRun?.applyExternalWrench !== undefined,
+        applyWrench: (wrench) => {
+          activeRun?.applyExternalWrench?.(wrench);
+        },
+        setDebugTelemetry: (enabled) => {
+          debugTelemetryWanted = enabled;
+          activeRun?.setDebugTelemetry?.(enabled);
+        },
+        registerPhysicsSink: (sink) => {
+          physicsSink = sink;
+        },
       }}
       setInvalidation={(callback) => {
         invalidate = callback;
@@ -751,11 +795,30 @@ function Workbench({
       readonly selectionCount?: number;
     }): void;
     registerHandlers(handlers: Readonly<Record<string, (params: unknown) => unknown>>): void;
+    hasWrench(): boolean;
+    applyWrench(wrench: PhysicsExternalWrench): void;
+    setDebugTelemetry(enabled: boolean): void;
+    registerPhysicsSink(
+      sink:
+        | ((
+            frame: PhysicsWorldPoseFrame | undefined,
+            order?: readonly { readonly instanceId: string; readonly bodyId: string }[],
+          ) => void)
+        | undefined,
+    ): void;
   };
   readonly setInvalidation: (callback: (() => void) | undefined) => void;
 }) {
   const [selection, setSelection] = useState<string>();
   const [tool, setTool] = useState<Scene3DTool>('select');
+  const [runPushTool, setRunPushTool] = useState(true);
+  const [debugLayers, setDebugLayers] = useState<DebugOverlayLayers>({
+    contacts: true,
+    colliders: true,
+    joints: true,
+    com: true,
+    contactForces: true,
+  });
   const [camera, setCamera] = useState<Scene3DCamera>('perspective');
   const [wireStyle, setWireStyle] = useState<WireStyle>('ribbon');
   const [draftPose, setDraftPose] = useState<Scene3DPose>();
@@ -804,6 +867,7 @@ function Workbench({
   }, controls.getState);
   const { busy, mode, activeContainer } = state;
   const running = mode === 'run';
+  const hasWrench = running && controls.hasWrench();
   const scene = useSyncExternalStore(
     (notify) => {
       const sub = session.onDidChange(notify);
@@ -814,6 +878,71 @@ function Workbench({
   const viewportHost = useRef<HTMLDivElement>(null);
   const viewport = useRef<ReturnType<typeof createViewport>>(undefined);
   const nameInput = useRef<HTMLInputElement>(null);
+  const renderFrameTimesRef = useRef<number[]>([]);
+  const simSamplesRef = useRef<Array<{ readonly wallMs: number; readonly simTimeMs: number }>>([]);
+  const runningRef = useRef(running);
+  runningRef.current = running;
+  const [stats, setStats] = useState<{ readonly fps: number; readonly speedText: string }>({
+    fps: 0,
+    speedText: '—',
+  });
+
+  useEffect(() => {
+    if (!running) {
+      simSamplesRef.current.length = 0;
+    }
+  }, [running]);
+
+  useEffect(() => {
+    const sampleInterval = window.setInterval(() => {
+      const now = performance.now();
+      const cutoff = now - 1000;
+
+      const frames = renderFrameTimesRef.current;
+      let pruneFrames = 0;
+      while (pruneFrames < frames.length && frames[pruneFrames]! < cutoff) {
+        pruneFrames += 1;
+      }
+      if (pruneFrames > 0) frames.splice(0, pruneFrames);
+      let nextFps = 0;
+      if (frames.length > 0 && now - frames[frames.length - 1]! <= 400) {
+        if (frames.length < 2) {
+          nextFps = 1;
+        } else {
+          const first = frames[0]!;
+          const last = frames[frames.length - 1]!;
+          const span = Math.max(16, last - first, now - first - 32);
+          nextFps = Math.round(((frames.length - 1) * 1000) / span);
+        }
+      }
+
+      const samples = simSamplesRef.current;
+      let pruneSamples = 0;
+      while (pruneSamples < samples.length && samples[pruneSamples]!.wallMs < cutoff) {
+        pruneSamples += 1;
+      }
+      if (pruneSamples > 0) samples.splice(0, pruneSamples);
+      let nextSpeedText = '—';
+      if (runningRef.current && samples.length >= 2) {
+        const first = samples[0]!;
+        const last = samples[samples.length - 1]!;
+        if (now - last.wallMs <= 1000) {
+          const dtWall = last.wallMs - first.wallMs;
+          const dtSim = last.simTimeMs - first.simTimeMs;
+          if (dtWall >= 50 && dtSim >= 0) {
+            nextSpeedText = `${(dtSim / dtWall).toFixed(2)}×`;
+          }
+        }
+      }
+
+      setStats((prev) =>
+        prev.fps === nextFps && prev.speedText === nextSpeedText
+          ? prev
+          : { fps: nextFps, speedText: nextSpeedText },
+      );
+    }, 250);
+    return () => window.clearInterval(sampleInterval);
+  }, []);
 
   const report = (cause: unknown) => {
     const failure = cause instanceof Error ? cause : new Error(String(cause));
@@ -933,12 +1062,33 @@ function Workbench({
         setWaypoints: (id, waypoints) => handlers.current.setWaypoints(id, waypoints),
         hover: (endpoint, x, y) => handlers.current.hover(endpoint, x, y),
         hoverWire: (id, x, y) => handlers.current.hoverWire(id, x, y),
+        applyWrench: (wrench) => controls.applyWrench(wrench),
+        onRenderFrame: (nowMs) => {
+          renderFrameTimesRef.current.push(nowMs);
+        },
       });
       viewport.current = value;
+      controls.registerPhysicsSink((frame, order) => {
+        value.setPhysicsDebug(frame, order);
+        if (frame === undefined) {
+          simSamplesRef.current.length = 0;
+          return;
+        }
+        if (frame.simTimeMs !== undefined) {
+          const wallMs = performance.now();
+          const samples = simSamplesRef.current;
+          const prev = samples.length > 0 ? samples[samples.length - 1] : undefined;
+          if (prev !== undefined && frame.simTimeMs < prev.simTimeMs) {
+            samples.length = 0;
+          }
+          samples.push({ wallMs, simTimeMs: frame.simTimeMs });
+        }
+      });
       setInvalidation(value.invalidate);
       value.setScene(session.renderScene, session.document.connections);
       value.fit();
       return () => {
+        controls.registerPhysicsSink(undefined);
         setInvalidation(undefined);
         viewport.current = undefined;
         value.dispose();
@@ -966,7 +1116,14 @@ function Workbench({
   }, [wireStyle, document.physics, scene]);
   useLayoutEffect(() => {
     viewport.current?.setDebug(activeContainer === 'mica.debug' ? document.connections : undefined);
-  }, [scene, activeContainer, document.connections]);
+    viewport.current?.setDebugLayers(debugLayers);
+    controls.setDebugTelemetry(
+      activeContainer === 'mica.debug' && Boolean(debugLayers.com || debugLayers.contactForces),
+    );
+  }, [controls, scene, activeContainer, document.connections, debugLayers, running]);
+  useLayoutEffect(() => {
+    viewport.current?.setRunInteraction(hasWrench && runPushTool);
+  }, [hasWrench, runPushTool]);
   useLayoutEffect(() => {
     viewport.current?.setPlacement(placing?.preview, placementTarget, placing?.anchor);
     if (placement !== undefined && placing === undefined) {
@@ -1413,6 +1570,19 @@ function Workbench({
                     重启
                   </button>
                 )}
+                {hasWrench && (
+                  <button
+                    type="button"
+                    title="推拽刚体：左键点击轻推，左键拖拽施力"
+                    aria-label="推拽"
+                    aria-pressed={runPushTool}
+                    disabled={busy}
+                    onClick={() => setRunPushTool((current) => !current)}
+                  >
+                    <Icon name="move" />
+                    <span className="mica-scene3d-tool-label">推拽</span>
+                  </button>
+                )}
               </>
             )}
             {!running && (
@@ -1584,6 +1754,16 @@ function Workbench({
               {error}
             </div>
           )}
+          <div className="mica-scene3d-stats" role="status" aria-label="性能指标">
+            <span className="mica-scene3d-stat">
+              <span className="mica-scene3d-stat-label">帧率</span>
+              <span>{`${stats.fps} FPS`}</span>
+            </span>
+            <span className="mica-scene3d-stat">
+              <span className="mica-scene3d-stat-label">速度</span>
+              <span>{stats.speedText}</span>
+            </span>
+          </div>
           <div className="mica-scene3d-camera" aria-label="视口控制">
             <button
               type="button"
@@ -1761,12 +1941,38 @@ function Workbench({
                 )}
                 {activeContainer === 'mica.debug' && (
                   <>
-                    <ul className="mica-scene3d-debug-legend">
-                      <li>黄色标记 · 接线锚点</li>
-                      <li>青色箭头 · 采样方向</li>
-                      <li>绿色线框 · 碰撞体</li>
-                      <li>橙/紫箭头 · 铰链/平移关节轴</li>
-                    </ul>
+                    <div className="mica-scene3d-debug-layers">
+                      {(
+                        [
+                          { key: 'contacts', label: '接线锚点与采样', color: '#ffd57c' },
+                          { key: 'colliders', label: '碰撞体线框', color: '#7ee787' },
+                          { key: 'joints', label: '关节轴', color: '#ff7b72' },
+                          { key: 'com', label: '合并质心 (COM)', color: '#ffd166' },
+                          { key: 'contactForces', label: '接触法向力', color: '#ff5a36' },
+                        ] as const
+                      ).map(({ key, label: text, color }) => (
+                        <label key={key} className="mica-scene3d-debug-layer">
+                          <input
+                            type="checkbox"
+                            checked={debugLayers[key] ?? true}
+                            onChange={(event) => {
+                              const checked = event.currentTarget.checked;
+                              setDebugLayers((current) => ({ ...current, [key]: checked }));
+                            }}
+                          />
+                          <span
+                            className="mica-scene3d-debug-swatch"
+                            style={{ backgroundColor: color }}
+                          />
+                          <span>{text}</span>
+                        </label>
+                      ))}
+                    </div>
+                    {hasWrench && (
+                      <p className="mica-scene3d-debug-note">
+                        运行态左键点击轻推或拖拽车体可施加外力（右键旋转，中键平移）。
+                      </p>
+                    )}
                     <h3>关节</h3>
                     {!running && <p>运行场景后可预览铰链转动。</p>}
                     {Array.from(scene.placements.values()).every(

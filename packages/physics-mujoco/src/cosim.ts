@@ -37,6 +37,7 @@ export interface Scene3DCoSimulationOptions {
   readonly engine?: PhysicsEngine;
   readonly simulationSeed?: number;
   readonly poseThrottleMs?: number;
+  readonly debugTelemetry?: boolean;
   readonly resolveResource?: HeadlessRuntimeOptions['resolveResource'];
   readonly readDisk?: HeadlessRuntimeOptions['readDisk'];
   readonly writeDisk?: HeadlessRuntimeOptions['writeDisk'];
@@ -55,6 +56,7 @@ export interface Scene3DCoSimulation {
   readonly onDidPoseFrame: Event<PhysicsWorldPoseFrame>;
   getModel(instanceId: string): RuntimeModelClient;
   applyExternalWrench(wrench: PhysicsExternalWrench): void;
+  setDebugTelemetry(enabled: boolean): void;
   step(): Promise<void>;
   resume(): Promise<void>;
   pause(): void;
@@ -120,7 +122,10 @@ export async function createScene3DCoSimulation(
     });
 
     const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
-    const throttleMs = options.poseThrottleMs ?? 16;
+    const throttleMs = options.poseThrottleMs ?? 8;
+    let debugTelemetry = options.debugTelemetry === true;
+    const queuedWrenches: { readonly wrench: PhysicsExternalWrench; stepsRemaining: number }[] = [];
+    let simTimeMs = 0;
     let lastEmitAt = -Infinity;
     let emittedInStep = false;
 
@@ -129,7 +134,10 @@ export async function createScene3DCoSimulation(
       if (!force && now - lastEmitAt < throttleMs) return;
       lastEmitAt = now;
       emittedInStep = true;
-      poseEmitter.fire(world.snapshotPoses());
+      poseEmitter.fire({
+        ...world.snapshotPoses(undefined, { includeDebug: debugTelemetry }),
+        simTimeMs,
+      });
     };
 
     const loadModelModule: HeadlessRuntimeOptions['loadModule'] =
@@ -164,14 +172,24 @@ export async function createScene3DCoSimulation(
           },
           step(stepSec) {
             emittedInStep = false;
+            for (let i = queuedWrenches.length - 1; i >= 0; i -= 1) {
+              const entry = queuedWrenches[i]!;
+              world.applyExternalWrench(entry.wrench);
+              entry.stepsRemaining -= 1;
+              if (entry.stepsRemaining <= 0) queuedWrenches.splice(i, 1);
+            }
             world.step(stepSec, config.substeps);
+            simTimeMs += stepSec * 1000;
             emitPose(false);
           },
           reset() {
+            queuedWrenches.length = 0;
+            simTimeMs = 0;
             world.reset();
             emitPose(true);
           },
           dispose() {
+            queuedWrenches.length = 0;
             world.dispose();
           },
         },
@@ -193,7 +211,15 @@ export async function createScene3DCoSimulation(
       onDidPoseFrame: poseEmitter.event,
       getModel: (instanceId) => runtime.getModel(instanceId),
       applyExternalWrench(wrench) {
-        world.applyExternalWrench(wrench);
+        if (wrench.durationMs === undefined) {
+          world.applyExternalWrench(wrench);
+          return;
+        }
+        const stepsRemaining = Math.max(1, Math.round(wrench.durationMs / config.stepMs));
+        queuedWrenches.push({ wrench, stepsRemaining });
+      },
+      setDebugTelemetry(enabled) {
+        debugTelemetry = Boolean(enabled);
       },
       async step() {
         emittedInStep = false;

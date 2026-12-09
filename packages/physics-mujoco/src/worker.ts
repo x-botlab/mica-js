@@ -1,0 +1,473 @@
+import { Emitter, type Event } from '@mica-js/core/lifecycle';
+import { createRpc, type RpcPort, type RpcProxy } from '@mica-js/core/rpc';
+import type { DeviceLock, DeviceRegistry, PackageFile, Value } from '@mica-js/document/fused';
+import type { Scene3DDocument } from '@mica-js/document/scene-3d';
+import type { ModelEvent, RuntimeModelClient, RuntimeModelEvent } from '@mica-js/sdk/fused';
+import type {
+  PhysicsExternalWrench,
+  PhysicsWorldPoseFrame,
+  View3DPlacement,
+} from '@mica-js/sdk/view3d';
+import {
+  createScene3DCoSimulation,
+  type Scene3DBodyRef,
+  type Scene3DCoSimulation,
+} from './cosim.js';
+import { createMujocoPhysicsEngine } from './engine.js';
+import {
+  scene3dCosimService,
+  scene3dPackageHostService,
+  type IScene3DCosimService,
+  type IScene3DPackageHostService,
+  type Scene3DCosimWorkerFault,
+  type Scene3DCosimWorkerStartRequest,
+  type Scene3DCosimWorkerStartResult,
+} from './worker-protocol.js';
+
+export interface Scene3DCosimWorkerAttachOptions {
+  readonly loadModule?: (source: Uint8Array) => Promise<unknown>;
+}
+
+export interface Scene3DCosimWorkerClientOptions {
+  readonly document: Scene3DDocument;
+  readonly placements?: ReadonlyMap<string, View3DPlacement>;
+  readonly registry: DeviceRegistry;
+  readonly wasmUrl?: string;
+  readonly simulationSeed?: number;
+  readonly poseThrottleMs?: number;
+  readonly debugTelemetry?: boolean;
+}
+
+export interface Scene3DCosimWorkerClient {
+  readonly bodyOrder: readonly Scene3DBodyRef[];
+  readonly initialFrame: PhysicsWorldPoseFrame;
+  readonly onDidPoseFrame: Event<PhysicsWorldPoseFrame>;
+  readonly onDidFault: Event<Scene3DCosimWorkerFault>;
+  getModel(instanceId: string): RuntimeModelClient | undefined;
+  applyExternalWrench(wrench: PhysicsExternalWrench): void;
+  setDebugTelemetry(enabled: boolean): void;
+  step(): Promise<void>;
+  resume(): Promise<void>;
+  pause(): void;
+  reset(): Promise<void>;
+  dispose(): Promise<void>;
+}
+
+function collectTransferableBuffer(view: Float32Array | undefined, out: Transferable[]): void {
+  if (view === undefined) return;
+  const buf = view.buffer;
+  if (view.byteOffset !== 0 || view.byteLength !== buf.byteLength) return;
+  if (!out.includes(buf)) out.push(buf);
+}
+
+function collectPoseFrameTransfers(frame: PhysicsWorldPoseFrame | undefined): Transferable[] {
+  if (frame === undefined) return [];
+  const transfers: Transferable[] = [];
+  collectTransferableBuffer(frame.bodyPoses, transfers);
+  collectTransferableBuffer(frame.bodyComs, transfers);
+  collectTransferableBuffer(frame.contactForces, transfers);
+  return transfers;
+}
+
+async function defaultLoadModule(source: Uint8Array): Promise<unknown> {
+  if (
+    typeof globalThis.Blob === 'function' &&
+    typeof globalThis.URL?.createObjectURL === 'function' &&
+    typeof process === 'undefined'
+  ) {
+    const url = URL.createObjectURL(
+      new Blob([Uint8Array.from(source)], { type: 'text/javascript' }),
+    );
+    try {
+      return await import(/* @vite-ignore */ url);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  const encoded = Buffer.from(source).toString('base64');
+  return import(/* @vite-ignore */ `data:text/javascript;base64,${encoded}`);
+}
+
+function createRpcRegistry(host: RpcProxy<IScene3DPackageHostService>): DeviceRegistry {
+  const manifestCache = new Map<string, Promise<Readonly<Record<string, PackageFile>>>>();
+  const byteCache = new Map<string, Promise<Uint8Array>>();
+
+  const lockKey = (lock: DeviceLock) => `${lock.id}@${lock.version}:${lock.integrity}`;
+
+  return {
+    async open(lock) {
+      const key = lockKey(lock);
+      let filesPromise = manifestCache.get(key);
+      if (filesPromise === undefined) {
+        filesPromise = host.open(lock);
+        manifestCache.set(key, filesPromise);
+      }
+      const files = await filesPromise;
+      return {
+        lock,
+        files,
+        read(path) {
+          const cacheKey = `${key}\u0000${path}`;
+          let bytesPromise = byteCache.get(cacheKey);
+          if (bytesPromise === undefined) {
+            bytesPromise = host.read(lock, path);
+            byteCache.set(cacheKey, bytesPromise);
+          }
+          return bytesPromise.then((bytes) => Uint8Array.from(bytes));
+        },
+      };
+    },
+  };
+}
+
+function asFault(error: unknown): Scene3DCosimWorkerFault {
+  if (error instanceof Error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === 'string' ? { message: error.message, code } : { message: error.message };
+  }
+  return { message: String(error) };
+}
+
+/**
+ * Attaches the Scene3D co-simulation RPC service to a worker-side `MessagePort`.
+ * All simulation stepping runs in the worker and pose frames transfer zero-copy over `createRpc`.
+ */
+export function attachScene3DCosimWorker(
+  port: RpcPort,
+  options: Scene3DCosimWorkerAttachOptions = {},
+): () => void {
+  const rpc = createRpc(port);
+  const hostProxy = rpc.getProxy<IScene3DPackageHostService>(scene3dPackageHostService);
+  const loadModule = options.loadModule ?? defaultLoadModule;
+  const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
+  const modelEventEmitter = new Emitter<RuntimeModelEvent>();
+  const faultEmitter = new Emitter<Scene3DCosimWorkerFault>();
+
+  let cosim: Scene3DCoSimulation | undefined;
+  let poseSub: { dispose(): void } | undefined;
+  let stepMs = 1;
+  let running = false;
+  let stepping = false;
+  let pumpPromise: Promise<void> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let accumulatorMs = 0;
+  let lastNow = 0;
+  let disposed = false;
+
+  const stopLoop = async () => {
+    running = false;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (pumpPromise !== undefined) {
+      await pumpPromise;
+    }
+  };
+
+  const pump = async () => {
+    if (!running || cosim === undefined || stepping) return;
+    stepping = true;
+    const work = (async () => {
+      try {
+        const now = performance.now();
+        const elapsed = Math.min(32, Math.max(0, now - lastNow));
+        lastNow = now;
+        accumulatorMs += elapsed;
+        let ran = 0;
+        while (running && cosim !== undefined && accumulatorMs >= stepMs && ran < 16) {
+          await cosim.step();
+          accumulatorMs -= stepMs;
+          ran += 1;
+        }
+      } catch (cause) {
+        running = false;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        faultEmitter.fire(asFault(cause));
+        return;
+      } finally {
+        stepping = false;
+        pumpPromise = undefined;
+      }
+      if (running && !disposed) {
+        timer = setTimeout(() => void pump(), 4);
+      }
+    })();
+    pumpPromise = work;
+    await work;
+  };
+
+  const teardownCosim = async () => {
+    await stopLoop();
+    poseSub?.dispose();
+    poseSub = undefined;
+    const current = cosim;
+    cosim = undefined;
+    await current?.dispose();
+  };
+
+  const implementation: IScene3DCosimService = {
+    async start(request: Scene3DCosimWorkerStartRequest): Promise<Scene3DCosimWorkerStartResult> {
+      await teardownCosim();
+      const placements =
+        request.placements === undefined
+          ? undefined
+          : new Map(request.placements.map((item) => [item.instanceId, item]));
+      const next = await createScene3DCoSimulation({
+        document: request.document,
+        registry: createRpcRegistry(hostProxy),
+        loadModule,
+        ...(placements === undefined ? {} : { placements }),
+        engine: createMujocoPhysicsEngine(
+          request.wasmUrl === undefined ? undefined : { wasmUrl: request.wasmUrl },
+        ),
+        ...(request.simulationSeed === undefined ? {} : { simulationSeed: request.simulationSeed }),
+        ...(request.poseThrottleMs === undefined ? {} : { poseThrottleMs: request.poseThrottleMs }),
+        ...(request.debugTelemetry === undefined ? {} : { debugTelemetry: request.debugTelemetry }),
+        onModelEvent: (event) => modelEventEmitter.fire(event),
+      });
+      cosim = next;
+      stepMs = request.document.physics?.stepMs ?? 1;
+      poseSub = next.onDidPoseFrame((frame) => poseEmitter.fire(frame));
+
+      const models = request.document.instances.map(({ id }) => {
+        const client = next.getModel(id);
+        return {
+          instanceId: id,
+          methods: Object.keys(client.methods),
+          events: Object.keys(client.events),
+        };
+      });
+
+      const initialFrame: PhysicsWorldPoseFrame = {
+        ...next.world.snapshotPoses(undefined, {
+          includeDebug: Boolean(request.debugTelemetry),
+        }),
+        simTimeMs: 0,
+      };
+      return {
+        bodyOrder: next.bodyOrder,
+        models,
+        initialFrame,
+      };
+    },
+    callModelMethod(instanceId, method, params) {
+      if (cosim === undefined) throw new Error('Co-simulation has not started.');
+      const fn = cosim.getModel(instanceId).methods[method];
+      if (fn === undefined) {
+        throw new Error(`Unknown method "${method}" on instance "${instanceId}".`);
+      }
+      return fn(params);
+    },
+    applyExternalWrench(wrench) {
+      cosim?.applyExternalWrench(wrench);
+    },
+    setDebugTelemetry(enabled) {
+      cosim?.setDebugTelemetry(enabled);
+    },
+    async step() {
+      if (cosim === undefined) throw new Error('Co-simulation has not started.');
+      await cosim.step();
+    },
+    async resume() {
+      if (cosim === undefined) throw new Error('Co-simulation has not started.');
+      if (running) return;
+      running = true;
+      accumulatorMs = stepMs;
+      lastNow = performance.now();
+      await pump();
+    },
+    pause() {
+      void stopLoop();
+    },
+    async reset() {
+      if (cosim === undefined) throw new Error('Co-simulation has not started.');
+      await stopLoop();
+      await cosim.reset();
+    },
+    async dispose() {
+      if (disposed) return;
+      disposed = true;
+      await teardownCosim();
+      poseEmitter.dispose();
+      modelEventEmitter.dispose();
+      faultEmitter.dispose();
+    },
+    onDidPoseFrame: (listener) => {
+      const sub = poseEmitter.event(listener);
+      return () => sub.dispose();
+    },
+    onDidModelEvent: (listener) => {
+      const sub = modelEventEmitter.event(listener);
+      return () => sub.dispose();
+    },
+    onDidFault: (listener) => {
+      const sub = faultEmitter.event(listener);
+      return () => sub.dispose();
+    },
+  };
+
+  const reg = rpc.register(scene3dCosimService, implementation, {
+    transfer: (member, value) => {
+      if (member === 'start') {
+        const result = value as Scene3DCosimWorkerStartResult | undefined;
+        return collectPoseFrameTransfers(result?.initialFrame);
+      }
+      if (member === 'onDidPoseFrame') {
+        const args = value as readonly unknown[];
+        return collectPoseFrameTransfers(args[0] as PhysicsWorldPoseFrame | undefined);
+      }
+      return [];
+    },
+  });
+
+  return () => {
+    disposed = true;
+    void teardownCosim();
+    reg.dispose();
+    poseEmitter.dispose();
+    modelEventEmitter.dispose();
+    faultEmitter.dispose();
+    rpc.dispose();
+  };
+}
+
+/**
+ * Connects to a worker-side Scene3D co-simulation over a `MessagePort` using typed RPC.
+ */
+export async function createScene3DCosimWorkerClient(
+  port: RpcPort,
+  options: Scene3DCosimWorkerClientOptions,
+): Promise<Scene3DCosimWorkerClient> {
+  const rpc = createRpc(port);
+  const openCache = new Map<string, Awaited<ReturnType<DeviceRegistry['open']>>>();
+  const lockKey = (lock: DeviceLock) => `${lock.id}@${lock.version}:${lock.integrity}`;
+
+  const openLocked = async (lock: DeviceLock) => {
+    const key = lockKey(lock);
+    let pkg = openCache.get(key);
+    if (pkg === undefined) {
+      pkg = await options.registry.open(lock);
+      openCache.set(key, pkg);
+    }
+    return pkg;
+  };
+
+  const hostReg = rpc.register(
+    scene3dPackageHostService,
+    {
+      async open(lock) {
+        return (await openLocked(lock)).files;
+      },
+      async read(lock, path) {
+        const bytes = await (await openLocked(lock)).read(path);
+        return Uint8Array.from(bytes);
+      },
+    },
+    {
+      transfer: (member, value) => {
+        if (member === 'read' && value instanceof Uint8Array) {
+          return [value.buffer];
+        }
+        return [];
+      },
+    },
+  );
+
+  const proxy = rpc.getProxy(scene3dCosimService);
+  const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
+  const faultEmitter = new Emitter<Scene3DCosimWorkerFault>();
+  const eventEmitters = new Map<string, Map<string, Emitter<ModelEvent<Value>>>>();
+
+  const poseUnsub = proxy.onDidPoseFrame((frame) => poseEmitter.fire(frame));
+  const faultUnsub = proxy.onDidFault((fault) => faultEmitter.fire(fault));
+  const modelUnsub = proxy.onDidModelEvent((entry) => {
+    eventEmitters.get(entry.instanceId)?.get(entry.event)?.fire(entry.payload);
+  });
+
+  try {
+    const started = await proxy.start({
+      document: options.document,
+      ...(options.placements === undefined ? {} : { placements: [...options.placements.values()] }),
+      ...(options.wasmUrl === undefined ? {} : { wasmUrl: options.wasmUrl }),
+      ...(options.simulationSeed === undefined ? {} : { simulationSeed: options.simulationSeed }),
+      ...(options.poseThrottleMs === undefined ? {} : { poseThrottleMs: options.poseThrottleMs }),
+      ...(options.debugTelemetry === undefined ? {} : { debugTelemetry: options.debugTelemetry }),
+    });
+
+    const models = new Map<string, RuntimeModelClient>();
+    for (const descriptor of started.models) {
+      const methods: Record<string, (params: Value) => Promise<Value>> = {};
+      for (const name of descriptor.methods) {
+        methods[name] = (params) => proxy.callModelMethod(descriptor.instanceId, name, params);
+      }
+      const instEvents = new Map<string, Emitter<ModelEvent<Value>>>();
+      const events: Record<string, Event<ModelEvent<Value>>> = {};
+      for (const name of descriptor.events) {
+        const emitter = new Emitter<ModelEvent<Value>>();
+        instEvents.set(name, emitter);
+        events[name] = emitter.event;
+      }
+      eventEmitters.set(descriptor.instanceId, instEvents);
+      models.set(descriptor.instanceId, { methods, events });
+    }
+
+    let disposed = false;
+
+    return {
+      bodyOrder: started.bodyOrder,
+      initialFrame: started.initialFrame,
+      onDidPoseFrame: poseEmitter.event,
+      onDidFault: faultEmitter.event,
+      getModel: (instanceId) => models.get(instanceId),
+      applyExternalWrench(wrench) {
+        if (disposed) return;
+        void proxy.applyExternalWrench(wrench).catch((cause) => faultEmitter.fire(asFault(cause)));
+      },
+      setDebugTelemetry(enabled) {
+        if (disposed) return;
+        void proxy.setDebugTelemetry(enabled).catch((cause) => faultEmitter.fire(asFault(cause)));
+      },
+      step: () => proxy.step(),
+      resume: () => proxy.resume(),
+      pause() {
+        if (disposed) return;
+        void proxy.pause().catch((cause) => faultEmitter.fire(asFault(cause)));
+      },
+      reset: () => proxy.reset(),
+      async dispose() {
+        if (disposed) return;
+        disposed = true;
+        try {
+          await proxy.dispose();
+        } catch {
+          /* Best-effort remote teardown before closing MessagePort. */
+        } finally {
+          poseUnsub();
+          faultUnsub();
+          modelUnsub();
+          hostReg.dispose();
+          for (const inst of eventEmitters.values()) {
+            for (const emitter of inst.values()) emitter.dispose();
+          }
+          eventEmitters.clear();
+          poseEmitter.dispose();
+          faultEmitter.dispose();
+          rpc.dispose();
+        }
+      },
+    };
+  } catch (cause) {
+    poseUnsub();
+    faultUnsub();
+    modelUnsub();
+    hostReg.dispose();
+    poseEmitter.dispose();
+    faultEmitter.dispose();
+    rpc.dispose();
+    throw cause;
+  }
+}

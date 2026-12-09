@@ -60,6 +60,7 @@
 }
 .mica-scene3d-tools,
 .mica-scene3d-camera,
+.mica-scene3d-stats,
 .mica-scene3d-placement,
 .mica-scene3d-wiring,
 .mica-scene3d-error {
@@ -82,6 +83,27 @@
 .mica-scene3d-camera {
   right: 10px;
   bottom: 10px;
+}
+.mica-scene3d-stats {
+  left: 10px;
+  bottom: 10px;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  color: var(--mica-text);
+  pointer-events: none;
+  user-select: none;
+}
+.mica-scene3d-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.mica-scene3d-stat-label {
+  color: var(--mica-muted);
 }
 .mica-scene3d-placement {
   left: 10px;
@@ -351,10 +373,29 @@
 .mica-scene3d-frame-menu .codicon-check {
   margin-inline-start: auto;
 }
-.mica-scene3d-debug-legend {
+.mica-scene3d-debug-layers {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 14px;
+}
+.mica-scene3d-debug-layer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--mica-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.mica-scene3d-debug-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+}
+.mica-scene3d-debug-note {
   color: var(--mica-muted);
-  margin: 0 0 12px;
-  padding-inline-start: 18px;
+  font-size: 12px;
+  margin: 8px 0 0;
 }
 .mica-scene3d-joint {
   display: grid;

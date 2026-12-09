@@ -35,6 +35,12 @@ export class PhysicsRuntimeError extends Error {
 export interface PhysicsWorldPoseFrame {
   /** Body world poses in compilation order: `[pxMm, pyMm, pzMm, qx, qy, qz, qw] × bodyCount`. */
   readonly bodyPoses: Float32Array;
+  /** Elapsed simulation time in milliseconds when this frame was captured. */
+  readonly simTimeMs?: number;
+  /** Merged center of mass per body in world mm (`[cxMm, cyMm, czMm] × bodyCount`). */
+  readonly bodyComs?: Float32Array;
+  /** Active contact normal forces in world mm (`[pxMm, pyMm, pzMm, nx, ny, nz, forceN] × count`). */
+  readonly contactForces?: Float32Array;
 }
 
 export interface PhysicsExternalWrench {
@@ -43,6 +49,8 @@ export interface PhysicsExternalWrench {
   readonly forceN?: readonly [number, number, number];
   readonly torqueNm?: readonly [number, number, number];
   readonly localPointMm?: readonly [number, number, number];
+  /** Optional duration in simulation ms (defaults to the current step when omitted). */
+  readonly durationMs?: number;
 }
 
 export interface CompiledPhysicsScene {
@@ -62,7 +70,10 @@ export interface PhysicsWorld {
   readSampleRay(instanceId: string, rayId: string): ModelSampleRayHit;
   readContact(instanceId: string, sensorId: string): ModelContactSample;
   step(stepSec: number, substeps: number): void;
-  snapshotPoses(out?: Float32Array): PhysicsWorldPoseFrame;
+  snapshotPoses(
+    out?: Float32Array,
+    options?: { readonly includeDebug?: boolean },
+  ): PhysicsWorldPoseFrame;
   reset(): void;
   dispose(): void;
 }
