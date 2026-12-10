@@ -522,6 +522,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       ...(options.deviceStateProvider === undefined
         ? {}
         : { deviceStateProvider: options.deviceStateProvider }),
+      ...(options.wasmShards === undefined ? {} : { wasmShards: options.wasmShards }),
       document,
       registry: options.deviceProvider,
       step,

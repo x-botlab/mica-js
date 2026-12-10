@@ -1,4 +1,4 @@
-export type { Value, ValueType, MethodDefinition, ModelDefinition } from './model';
+export type { Value, ValueType, MethodDefinition, ModelDefinition, ModelKind } from './model';
 export type { Point2D, Rect2D, PinLabelGeometry2D, PinGeometry2D, Geometry2D } from './geometry';
 export type {
   DevicePropertyType,

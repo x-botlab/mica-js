@@ -152,7 +152,7 @@ export async function collectDevicePackage(
       await emitModule({
         artifact: model.entry,
         label: `model entry '${model.entry}'`,
-        requiredNamed: ['model', 'create'],
+        requiredNamed: model.kind === 'composite' ? ['composite'] : ['model', 'create'],
       });
     } else {
       const adapter = await findOptionalSource(sourceRoot, model.entry);

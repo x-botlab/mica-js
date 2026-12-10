@@ -12,6 +12,7 @@ import type {
   DeviceRegistry,
   FusedDocument,
   FusedNet,
+  ModelKind,
   PackageFiles,
   UnifiedDeviceManifest,
 } from '@mica-js/document/fused';
@@ -25,6 +26,7 @@ import {
   problem,
 } from './diagnostics.js';
 import type { DiagnosticSink, RuntimeDiagnostic } from './diagnostics.js';
+import type { CompositeBoardDefinition } from './model.js';
 import type { FusedModelFactory } from './models.js';
 import { openDevicePackage, type VerifiedPackage } from './package.js';
 import type { ProgramSources } from './program.js';
@@ -52,10 +54,16 @@ export interface PrepareInput {
   readonly hostApiVersion?: string;
 }
 
-export interface PreparedModel {
-  readonly ir: DeviceIR;
-  readonly create: FusedModelFactory;
-}
+export type PreparedModel =
+  | {
+      readonly kind: 'device';
+      readonly ir: DeviceIR;
+      readonly create: FusedModelFactory;
+    }
+  | {
+      readonly kind: 'composite';
+      readonly definition: CompositeBoardDefinition;
+    };
 
 export interface PreparedDevice {
   readonly deviceId: string;
@@ -198,7 +206,7 @@ export async function prepareFusedSession(input: PrepareInput): Promise<Prepared
     if (definition === undefined) {
       continue;
     }
-    const loaded = await loadModelModule(device, definition.entry, input, batch);
+    const loaded = await loadModelModule(device, definition.entry, definition.kind, input, batch);
     if (loaded === undefined) {
       continue;
     }
@@ -218,13 +226,23 @@ export async function prepareFusedSession(input: PrepareInput): Promise<Prepared
     }
     try {
       const binaryOverrides = input.binaryOverrides?.get(instance.id);
-      const irProperties = propertyDeclarations(model.ir);
+      const irProperties =
+        model.kind === 'device' ? propertyDeclarations(model.ir) : new Map<string, ValueTypeIR>();
       for (const name of binaryOverrides?.keys() ?? []) {
-        const type = irProperties.get(name);
-        if ((type?.kind === 'optional' ? type.inner.kind : type?.kind) !== 'bytes') {
-          throw new Error(
-            `Runtime binary override "${name}" does not name a byte property of the model.`,
-          );
+        if (model.kind === 'device') {
+          const type = irProperties.get(name);
+          if ((type?.kind === 'optional' ? type.inner.kind : type?.kind) !== 'bytes') {
+            throw new Error(
+              `Runtime binary override "${name}" does not name a byte property of the model.`,
+            );
+          }
+        } else {
+          const descriptor = device.package.manifest.properties?.[name];
+          if (descriptor?.type !== 'binary' && descriptor?.type !== 'image') {
+            throw new Error(
+              `Runtime binary override "${name}" does not name a byte property of the model.`,
+            );
+          }
         }
       }
       const resolution = await resolveInstanceProperties({
@@ -298,6 +316,7 @@ export async function prepareFusedSession(input: PrepareInput): Promise<Prepared
 async function loadModelModule(
   device: PreparedDevice,
   entry: string,
+  kind: ModelKind | undefined,
   input: PrepareInput,
   batch: DiagnosticBatch,
 ): Promise<PreparedModel | undefined> {
@@ -313,16 +332,75 @@ async function loadModelModule(
     );
     return undefined;
   }
-  const candidate = namespace as { model?: unknown; create?: unknown } | null;
+  const candidate = namespace as {
+    model?: unknown;
+    create?: unknown;
+    composite?: unknown;
+  } | null;
   if (typeof namespace !== 'object' && typeof namespace !== 'function') {
     batch.add(
       problem(
         'model/invalid-interface',
-        `${device.deviceId}/${entry} must export the model IR and a create factory.`,
+        kind === 'composite'
+          ? `${device.deviceId}/${entry} must export a composite board definition.`
+          : `${device.deviceId}/${entry} must export the model IR and a create factory.`,
       ),
       'model/invalid-interface',
     );
     return undefined;
+  }
+  if (kind === 'composite') {
+    const raw = candidate?.composite as {
+      kind?: unknown;
+      pins?: unknown;
+      compose?: unknown;
+      bind?: unknown;
+    } | null;
+    if (
+      typeof raw !== 'object' ||
+      raw === null ||
+      raw.kind !== 'composite' ||
+      typeof raw.compose !== 'function' ||
+      typeof raw.bind !== 'function'
+    ) {
+      batch.add(
+        problem(
+          'model/invalid-interface',
+          `${device.deviceId}/${entry} must export "composite" with kind "composite", "compose", and "bind".`,
+        ),
+        'model/invalid-interface',
+      );
+      return undefined;
+    }
+    if (raw.pins !== undefined && (!Array.isArray(raw.pins) || raw.pins.some((p) => typeof p !== 'string'))) {
+      batch.addProblem(
+        problem(
+          'model/invalid-interface',
+          `Composite pins of ${device.deviceId} must be an array of pin names.`,
+          '/pins',
+        ),
+      );
+      return undefined;
+    }
+    const declaredPins: readonly string[] = (raw.pins as readonly string[] | undefined) ?? [];
+    const manifestPins = Object.keys(device.package.manifest.pins ?? {});
+    const missing = declaredPins.filter((pin) => !manifestPins.includes(pin));
+    const undeclared = manifestPins.filter((pin) => !declaredPins.includes(pin));
+    if (missing.length > 0 || undeclared.length > 0) {
+      batch.addProblem(
+        problem(
+          'model/invalid-interface',
+          `Pins of composite board ${device.deviceId} differ between manifest and composite definition ` +
+            `(composite only: ${missing.join(', ') || 'none'}; manifest only: ${undeclared.join(', ') || 'none'}).`,
+          '/pins',
+        ),
+      );
+      return undefined;
+    }
+    return {
+      kind: 'composite',
+      definition: raw as CompositeBoardDefinition,
+    };
   }
   if (candidate?.model === undefined || candidate.create === undefined) {
     batch.add(
@@ -363,7 +441,7 @@ async function loadModelModule(
     return undefined;
   }
 
-  return { ir, create: candidate.create as FusedModelFactory };
+  return { kind: 'device', ir, create: candidate.create as FusedModelFactory };
 }
 
 function propertyDeclarations(ir: DeviceIR): ReadonlyMap<string, ValueTypeIR> {

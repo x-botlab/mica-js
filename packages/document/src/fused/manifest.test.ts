@@ -467,6 +467,20 @@ describe('parseUnifiedManifest', () => {
     expect(pointersOf(error)).toEqual(['/view/monitor/icon']);
   });
 
+  it('accepts model.kind "device" and "composite" and rejects unknown kinds', () => {
+    const device = parseUnifiedManifest(manifest({ model: { entry: 'model.js', kind: 'device' } }));
+    expect(device.model?.kind).toBe('device');
+
+    const composite = parseUnifiedManifest(
+      manifest({ model: { entry: 'model.js', kind: 'composite' } }),
+    );
+    expect(composite.model?.kind).toBe('composite');
+
+    const error = parseError(manifest({ model: { entry: 'model.js', kind: 'unknown' } }));
+    expect(codesOf(error)).toEqual(['package/invalid-manifest']);
+    expect(pointersOf(error)).toEqual(['/model/kind']);
+  });
+
   it('rejects a non-object manifest', () => {
     const error = parseError([]);
 

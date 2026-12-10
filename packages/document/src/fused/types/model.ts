@@ -39,9 +39,12 @@ export interface MethodDefinition {
  * `types` declares the public payload type names that `ref` addresses, `methods` and `events`
  * declare the instance interface the model entry must implement.
  */
+export type ModelKind = 'device' | 'composite';
+
 export interface ModelDefinition {
   /** Package-root relative `.js` path of the model entry. */
   readonly entry: string;
+  readonly kind?: ModelKind;
   readonly types?: Readonly<Record<string, ValueType>>;
   readonly methods?: Readonly<Record<string, MethodDefinition>>;
   readonly events?: Readonly<Record<string, ValueType>>;

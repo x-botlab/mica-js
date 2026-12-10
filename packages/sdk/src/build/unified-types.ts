@@ -15,6 +15,7 @@ export const DEVICE_GLOBAL_TYPES = [
   'DeviceEvents',
   'DeviceModelContext',
   'DeviceFactory',
+  'DeviceCompositeBoard',
   'DeviceClient',
   'DevicePinId',
 ] as const;
@@ -45,6 +46,7 @@ export function renderDeviceDeclaration(input: {
 }): string {
   const { manifest, model } = input;
   const used = new Set<string>([
+    'CompositeBoardDefinition',
     'DeviceBatch',
     'DeviceContext',
     'ModelClient',
@@ -101,6 +103,7 @@ export function renderDeviceDeclaration(input: {
     '  };',
     '  type DeviceModelContext = ModelContext<CoreContext, DeviceProps, DeviceEvents>;',
     '  type DeviceFactory = (context: DeviceModelContext) => ModelInstance<DeviceMethods, Batch>;',
+    '  type DeviceCompositeBoard = CompositeBoardDefinition<DeviceProps, DeviceEvents, DeviceMethods>;',
     '  type DeviceClient = ModelClient<DeviceMethods, DeviceEvents>;',
     `  type DevicePinId = ${pinIds.length === 0 ? 'never' : pinIds.map((pin) => JSON.stringify(pin)).join(' | ')};`,
     '}',

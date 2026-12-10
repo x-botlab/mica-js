@@ -520,6 +520,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
             ...(options.batchExecution === undefined
               ? {}
               : { batchExecution: options.batchExecution }),
+            ...(options.wasmShards === undefined ? {} : { wasmShards: options.wasmShards }),
           }),
         );
         if (!current()) return prepared;
@@ -565,6 +566,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
         step: options.step,
         ...(context === undefined ? {} : { observation: context }),
         ...(options.batchExecution === undefined ? {} : { batchExecution: options.batchExecution }),
+        ...(options.wasmShards === undefined ? {} : { wasmShards: options.wasmShards }),
       }),
     );
   }

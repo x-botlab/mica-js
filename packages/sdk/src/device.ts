@@ -48,6 +48,15 @@ export type {
  */
 export type {
   AsyncMethods,
+  CompositeBoardBlueprint,
+  CompositeBoardDefinition,
+  CompositeBoardDeviceEntry,
+  CompositeBoardInstanceSpec,
+  CompositeBoardNetPin,
+  CompositeBoardNetSpec,
+  CompositeOuterAdapter,
+  CompositeOuterContext,
+  CompositeSubModelHandle,
   EventListeners,
   Methods,
   ModelClient,

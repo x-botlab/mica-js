@@ -6,11 +6,34 @@ import { FUSION_PROBE, type BoardFusionReport } from '../runtime/board-fusion';
 import type { Instance } from '../runtime/instance';
 import type { JitRuntimeHost } from '../runtime/jit/stats';
 import type { DirectJitLayout } from '../runtime/state';
-import { createBoardWasmBridge } from '../runtime/wasm-bridge';
+import { createBoardWasmBridge, wasmBridgeDiagnostics } from '../runtime/wasm-bridge';
 import type { Board, JitTranslate } from '../types';
 
 function fusionReport(board: Board): BoardFusionReport {
   return (board as unknown as Record<symbol, () => BoardFusionReport>)[FUSION_PROBE]!();
+}
+
+function buildMcuLayout(host: JitRuntimeHost, mcu: Instance): DirectJitLayout {
+  const pinNames = [...mcu.pins.keys()];
+  const pinObjects = pinNames.map((n) => mcu.pins.get(n)!);
+  const pinElectricalSlots = Int32Array.from(
+    pinObjects.map((pin) => host.electricalSlots.get(pin) ?? -1),
+  );
+  const bank = mcu.directStateBank();
+  return {
+    stateNames: bank.stateNames,
+    stateSlots: bank.stateSlots,
+    memoryNames: [],
+    states: new Map(bank.stateNames.map((n, i) => [n, i])),
+    stateValues: bank.stateValues,
+    memories: new Map(),
+    memoryBanks: [],
+    memoryViews: [],
+    pinNames,
+    pins: new Map(pinNames.map((n, i) => [n, i])),
+    pinObjects,
+    pinElectricalSlots,
+  };
 }
 
 function makeMcuModel() {
@@ -452,32 +475,13 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
     try {
       wasm.board.runUntil(1);
       const host = wasm.board as unknown as JitRuntimeHost;
-      const pinNames = [...wasm.mcu.pins.keys()];
-      const pinObjects = pinNames.map((n) => wasm.mcu.pins.get(n)!);
-      const pinElectricalSlots = Int32Array.from(
-        pinObjects.map((pin) => host.electricalSlots.get(pin) ?? -1),
-      );
-      const bank = wasm.mcu.directStateBank();
-      const layout: DirectJitLayout = {
-        stateNames: bank.stateNames,
-        stateSlots: bank.stateSlots,
-        memoryNames: [],
-        states: new Map(bank.stateNames.map((n, i) => [n, i])),
-        stateValues: bank.stateValues,
-        memories: new Map(),
-        memoryBanks: [],
-        memoryViews: [],
-        pinNames,
-        pins: new Map(pinNames.map((n, i) => [n, i])),
-        pinObjects,
-        pinElectricalSlots,
-      };
+      const layout = buildMcuLayout(host, wasm.mcu);
       const wasmBridge = createBoardWasmBridge(host, wasm.mcu, layout);
       expect(wasmBridge).toBeDefined();
 
       // Drive a switched-net pin (d0) through 2 boot intents first, then 2 steady intents across
       // separate shard keys, verifying stale handles invalidate and steady writes return 0 (Wasm fast path).
-      const d0Idx = pinNames.indexOf('d0');
+      const d0Idx = layout.pinNames.indexOf('d0');
       const d0Pin = wasm.mcu.pins.get('d0')!;
       const vddPin = wasm.mcu.pins.get('vdd')!;
       const gndPin = wasm.mcu.pins.get('gnd')!;
@@ -569,26 +573,7 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
     try {
       wasm.board.runUntil(1);
       const host = wasm.board as unknown as JitRuntimeHost;
-      const pinNames = [...wasm.mcu.pins.keys()];
-      const pinObjects = pinNames.map((n) => wasm.mcu.pins.get(n)!);
-      const pinElectricalSlots = Int32Array.from(
-        pinObjects.map((pin) => host.electricalSlots.get(pin) ?? -1),
-      );
-      const bank = wasm.mcu.directStateBank();
-      const layout: DirectJitLayout = {
-        stateNames: bank.stateNames,
-        stateSlots: bank.stateSlots,
-        memoryNames: [],
-        states: new Map(bank.stateNames.map((n, i) => [n, i])),
-        stateValues: bank.stateValues,
-        memories: new Map(),
-        memoryBanks: [],
-        memoryViews: [],
-        pinNames,
-        pins: new Map(pinNames.map((n, i) => [n, i])),
-        pinObjects,
-        pinElectricalSlots,
-      };
+      const layout = buildMcuLayout(host, wasm.mcu);
       const wasmBridge = createBoardWasmBridge(host, wasm.mcu, layout);
       expect(wasmBridge).toBeDefined();
       expect(wasm.mcu.isWasmBridgeTarget).toBe(false);
@@ -631,6 +616,390 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
       expect(host.directNonTargetVersionBumps).toBe(nonTargetBefore + 1);
       expect(wasmBridge!.syncIn(dummyFrame, shardKey)).toBe(true);
     } finally {
+      wasm.board.dispose();
+    }
+  });
+
+  it('admits 3-pin switched nets with passive pull-down resistors into wasmBridge with zero residual solves', () => {
+    const pullBuilder = createDeviceBuilder({ name: 'PassivePullDown' });
+    pullBuilder.pin({ name: 'ref' });
+    pullBuilder.pin({
+      name: 'node',
+      initial: (b) => b.returnValue(b.combineIntents(b.resistor(b.pin('ref'), b.constant(types.number, 10_000)))),
+    });
+    const pullModel = pullBuilder.finish();
+    const mcuModel = makeMcuModel();
+    const periphModel = makePeriphModel();
+
+    const makeBoard = (execution: 'throughput' | 'precise', wasmShards: boolean) => {
+      let adapterCalled = false;
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create: (ctx) => {
+            const reg = ctx.attachJit({
+              entry: 'cpu',
+              code: 'code',
+              pc: 'pc',
+              translate: makeMcuTranslate(false),
+            });
+            return { sync() {}, dispose: () => reg.dispose() };
+          },
+        },
+        { id: 'periph', model: periphModel, create: () => ({ sync() {}, dispose() {} }) },
+        {
+          id: 'pull',
+          model: pullModel,
+          create: () => {
+            adapterCalled = true;
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'mcu', type: 'mcu' },
+            { id: 'periph', type: 'periph' },
+            { id: 'r_pd', type: 'pull' },
+          ],
+          nets: [
+            {
+              id: 'vdd',
+              voltage: 3.3,
+              pins: [
+                { instance: 'mcu', pin: 'vdd' },
+                { instance: 'periph', pin: 'vdd' },
+              ],
+            },
+            {
+              id: 'gnd',
+              voltage: 0,
+              pins: [
+                { instance: 'mcu', pin: 'gnd' },
+                { instance: 'periph', pin: 'gnd' },
+                { instance: 'r_pd', pin: 'ref' },
+              ],
+            },
+            {
+              id: 'cs',
+              pins: [
+                { instance: 'mcu', pin: 'cs' },
+                { instance: 'periph', pin: 'cs' },
+              ],
+            },
+            {
+              id: 'wr',
+              pins: [
+                { instance: 'mcu', pin: 'wr' },
+                { instance: 'periph', pin: 'wr' },
+              ],
+            },
+            {
+              id: 'd0',
+              pins: [
+                { instance: 'mcu', pin: 'd0' },
+                { instance: 'periph', pin: 'd0' },
+                { instance: 'r_pd', pin: 'node' },
+              ],
+            },
+          ],
+        },
+        { execution, wasmShards },
+      );
+      expect(adapterCalled).toBe(true);
+      const instances = (board as unknown as { instances: readonly Instance[] }).instances;
+      return { board, mcu: instances[0]!, periph: instances[1]! };
+    };
+
+    const precise = makeBoard('precise', false);
+    const js = makeBoard('throughput', false);
+    const wasm = makeBoard('throughput', true);
+    try {
+      for (const b of [precise, js, wasm]) b.board.runUntil(2_000);
+      expect([...wasm.periph.states]).toEqual([...precise.periph.states]);
+      expect(wasm.periph.memory('gram')).toEqual(precise.periph.memory('gram'));
+      expect([...wasm.mcu.states]).toEqual([...precise.mcu.states]);
+      expect(fusionReport(wasm.board).counts.residual).toBe(0);
+
+      const host = wasm.board as unknown as JitRuntimeHost;
+      const layout = buildMcuLayout(host, wasm.mcu);
+      const bridge = createBoardWasmBridge(host, wasm.mcu, layout);
+      expect(bridge).toBeDefined();
+      const diag = wasmBridgeDiagnostics.get(bridge!)!;
+      const d0Idx = layout.pins.get('d0')!;
+      expect(diag.admittedMcuPinIndices).toContain(d0Idx);
+    } finally {
+      precise.board.dispose();
+      js.board.dispose();
+      wasm.board.dispose();
+    }
+  });
+
+  it('keeps 3-pin shared bus with pin-guarded latch reaction in wasmBridge when inactive and syncs on active gate', () => {
+    const mcuModel = makeMcuModel();
+    const periphModel = makePeriphModel();
+    const latchBuilder = createDeviceBuilder({ name: 'BridgeTestLatch' });
+    latchBuilder.state({ name: 'stored', type: types.number, initial: 9 });
+    latchBuilder.state({ name: 'followCalls', type: types.number, initial: 0 });
+    latchBuilder.pin({ name: 'le', low: 0.8, high: 2.0 });
+    latchBuilder.pin({ name: 'd0', low: 0.8, high: 2.0 });
+    latchBuilder.reaction(
+      {
+        name: 'follow0',
+        sourcePath: ['d0', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'prev',
+        current: 'curr',
+        captures: [],
+      },
+      {},
+      (body) => {
+        body.if(
+          body.notEqual(
+            types.logic,
+            body.field(body.readSample('le'), 'level'),
+            types.logic.members.high,
+          ),
+          (skip) => {
+            skip.return();
+          },
+        );
+        body.writeState(
+          'followCalls',
+          body.add(body.readState('followCalls', types.number), body.constant(types.number, 1)),
+        );
+        body.writeState(
+          'stored',
+          body.select(
+            types.number,
+            body.equal(types.logic, body.field(body.readSample('d0'), 'level'), types.logic.members.high),
+            (t) => t.constant(types.number, 1),
+            (f) => f.constant(types.number, 0),
+          ),
+        );
+      },
+    );
+    latchBuilder.reaction(
+      {
+        name: 'latchEdge',
+        sourcePath: ['le', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'prev',
+        current: 'curr',
+        captures: [],
+      },
+      {},
+      (body, { previous, current }) => {
+        body.if(
+          body.equal(types.logic, current, types.logic.members.high),
+          (rising) => {
+            rising.writeState(
+              'stored',
+              rising.select(
+                types.number,
+                rising.equal(types.logic, rising.field(rising.readSample('d0'), 'level'), types.logic.members.high),
+                (t) => t.constant(types.number, 1),
+                (f) => f.constant(types.number, 0),
+              ),
+            );
+          },
+          (other) => {
+            other.if(other.equal(types.logic, previous, types.logic.members.high), (falling) => {
+              falling.writeState(
+                'stored',
+                falling.select(
+                  types.number,
+                  falling.equal(types.logic, falling.field(falling.readSample('d0'), 'level'), types.logic.members.high),
+                  (t) => t.constant(types.number, 1),
+                  (f) => f.constant(types.number, 0),
+                ),
+              );
+            });
+          },
+        );
+      },
+    );
+    const latchModel = latchBuilder.finish();
+
+    // Schedule uses `ack` pin as LE (gating latch.le), toggles d0 multiple times per cycle while LE is low,
+    // raises LE once to check fallback + follow0 reaction tracking across prior Wasm writes, then drops LE low again.
+    const translateShared: JitTranslate = ({ pc }, block) => {
+      if (pc === 0) {
+        // Init: LE=low, d0=high, cs=low, wr=high
+        block.instruction({ pc: 0, nextPc: 1 }, (body) => {
+          const low = body.combineIntents(body.resistor(body.pin('gnd'), body.constant(types.number, 25)));
+          const high = body.combineIntents(body.resistor(body.pin('vdd'), body.constant(types.number, 25)));
+          body.writeIntent('ack', low);
+          body.writeIntent('d0', high);
+          body.writeIntent('cs', low);
+          body.writeIntent('wr', low);
+          body.elapse(body.constant(types.number, 5));
+        });
+      } else if (pc === 1) {
+        // Loop 40 times toggling d0 while LE=low -> stays inside Wasm bridge
+        block.instruction({ pc: 1, nextPc: 2 }, (body) => {
+          const low = body.combineIntents(body.resistor(body.pin('gnd'), body.constant(types.number, 25)));
+          const cnt = body.readState('trigger', types.number);
+          const next = body.add(cnt, body.constant(types.number, 1));
+          body.writeState('trigger', next);
+          body.writeIntent('d0', low);
+          body.writeIntent('wr', low);
+          body.if(body.lessThan(next, body.constant(types.number, 40)), (cont) => {
+            cont.writeState('pc', cont.constant(types.number, 2));
+          });
+          body.elapse(body.constant(types.number, 5));
+        });
+      } else if (pc === 2) {
+        block.instruction({ pc: 2, nextPc: 1 }, (body) => {
+          const high = body.combineIntents(body.resistor(body.pin('vdd'), body.constant(types.number, 25)));
+          body.writeIntent('d0', high);
+          body.writeIntent('wr', high);
+          body.if(
+            body.greaterThanOrEqual(body.readState('trigger', types.number), body.constant(types.number, 40)),
+            (done) => {
+              done.writeState('pc', done.constant(types.number, 3));
+            },
+          );
+          body.elapse(body.constant(types.number, 5));
+        });
+      } else if (pc === 3) {
+        // Raise LE=high (fallback turns on follow0), toggle d0=low -> d0=high while LE=high, then LE=low
+        block.instruction({ pc: 3, nextPc: 4 }, (body) => {
+          const high = body.combineIntents(body.resistor(body.pin('vdd'), body.constant(types.number, 25)));
+          const low = body.combineIntents(body.resistor(body.pin('gnd'), body.constant(types.number, 25)));
+          body.writeIntent('ack', high);
+          body.writeIntent('d0', low);
+          body.elapse(body.constant(types.number, 5));
+        });
+      } else if (pc === 4) {
+        // Explicitly test high while LE=high when follow0 previously saw high BEFORE LE=low (tests reaction.previous sync!)
+        block.instruction({ pc: 4, nextPc: 5 }, (body) => {
+          const high = body.combineIntents(body.resistor(body.pin('vdd'), body.constant(types.number, 25)));
+          body.writeIntent('d0', high);
+          body.elapse(body.constant(types.number, 5));
+        });
+      } else if (pc === 5) {
+        // Drop LE=low while d0=high (latchEdge captures stored=1), then drive d0=low in pc=6 inside Wasm bridge
+        block.instruction({ pc: 5, nextPc: 6 }, (body) => {
+          const low = body.combineIntents(body.resistor(body.pin('gnd'), body.constant(types.number, 25)));
+          body.writeIntent('ack', low);
+          body.elapse(body.constant(types.number, 5));
+        });
+      } else if (pc === 6) {
+        block.instruction({ pc: 6, nextPc: 7 }, (body) => {
+          const low = body.combineIntents(body.resistor(body.pin('gnd'), body.constant(types.number, 25)));
+          body.writeIntent('d0', low);
+          body.elapse(body.constant(types.number, 5));
+        });
+      } else {
+        block.instruction({ pc: 7, nextPc: 7 }, (body) => {
+          body.stop();
+        });
+      }
+      return block.finish();
+    };
+
+    const runShared = (execution: 'throughput' | 'precise', wasmShards: boolean) => {
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create: (ctx) => {
+            const reg = ctx.attachJit({ entry: 'cpu', code: 'code', pc: 'pc', translate: translateShared });
+            return { sync() {}, dispose: () => reg.dispose() };
+          },
+        },
+        { id: 'periph', model: periphModel, create: () => ({ sync() {}, dispose() {} }) },
+        { id: 'latch', model: latchModel, create: () => ({ sync() {}, dispose() {} }) },
+      ]);
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'mcu', type: 'mcu' },
+            { id: 'periph', type: 'periph' },
+            { id: 'latch', type: 'latch' },
+          ],
+          nets: [
+            {
+              id: 'vdd',
+              voltage: 3.3,
+              pins: [
+                { instance: 'mcu', pin: 'vdd' },
+                { instance: 'periph', pin: 'vdd' },
+              ],
+            },
+            {
+              id: 'gnd',
+              voltage: 0,
+              pins: [
+                { instance: 'mcu', pin: 'gnd' },
+                { instance: 'periph', pin: 'gnd' },
+              ],
+            },
+            {
+              id: 'cs',
+              pins: [
+                { instance: 'mcu', pin: 'cs' },
+                { instance: 'periph', pin: 'cs' },
+              ],
+            },
+            {
+              id: 'wr',
+              pins: [
+                { instance: 'mcu', pin: 'wr' },
+                { instance: 'periph', pin: 'wr' },
+              ],
+            },
+            {
+              id: 'le',
+              pins: [
+                { instance: 'mcu', pin: 'ack' },
+                { instance: 'latch', pin: 'le' },
+              ],
+            },
+            {
+              id: 'd0',
+              pins: [
+                { instance: 'mcu', pin: 'd0' },
+                { instance: 'periph', pin: 'd0' },
+                { instance: 'latch', pin: 'd0' },
+              ],
+            },
+          ],
+        },
+        { execution, wasmShards },
+      );
+      const instances = (board as unknown as { instances: readonly Instance[] }).instances;
+      return { board, mcu: instances[0]!, periph: instances[1]!, latch: instances[2]! };
+    };
+
+    const precise = runShared('precise', false);
+    const js = runShared('throughput', false);
+    const wasm = runShared('throughput', true);
+    try {
+      for (const b of [precise, js, wasm]) b.board.runUntil(1_000);
+      expect([...wasm.mcu.states]).toEqual([...precise.mcu.states]);
+      expect([...wasm.periph.states]).toEqual([...precise.periph.states]);
+      expect(wasm.periph.memory('gram')).toEqual(precise.periph.memory('gram'));
+      expect([...wasm.latch.states]).toEqual([...precise.latch.states]);
+      expect(wasm.latch.states.get('stored')).toBe(1);
+      expect(wasm.latch.states.get('followCalls') as number).toBeGreaterThanOrEqual(1);
+      expect(wasm.latch.states.get('followCalls') as number).toBeLessThanOrEqual(2);
+
+      const host = wasm.board as unknown as JitRuntimeHost;
+      const layout = buildMcuLayout(host, wasm.mcu);
+      const bridge = createBoardWasmBridge(host, wasm.mcu, layout);
+      expect(bridge).toBeDefined();
+      const diag = wasmBridgeDiagnostics.get(bridge!)!;
+      const d0Idx = layout.pins.get('d0')!;
+      expect(diag.admittedMcuPinIndices).toContain(d0Idx);
+    } finally {
+      precise.board.dispose();
+      js.board.dispose();
       wasm.board.dispose();
     }
   });

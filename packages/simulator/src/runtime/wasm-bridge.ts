@@ -64,13 +64,14 @@ import {
 import type { ElectricalPin, PinSample, ResistorBranch } from '../electrical';
 import {
   type FusedFastReaction,
+  type ReactionPinLevelGuard,
   type SwitchedNet,
   resolveSwitchedNetSamplesFast,
   scanRegionPinEffects,
 } from './board-fusion';
 import type { Instance } from './instance';
 import type { JitRuntimeHost } from './jit/stats';
-import type { DirectJitLayout, ResourceSlot } from './state';
+import type { DirectJitLayout, Reaction, ResourceSlot } from './state';
 
 export interface WasmBridgeDiagnostics {
   readonly compiledReactionCount: number;
@@ -85,20 +86,31 @@ interface McuSlotSource {
   readonly side: 0 | 1;
 }
 
+interface SkipReactionEntry {
+  readonly reaction: Reaction;
+  readonly field: 'sample' | 'level' | 'voltage' | 'status' | undefined;
+  readonly pinIdxInNet: number;
+}
+
 interface PinEntry {
   readonly mcuPinIdx: number;
   readonly mcuPin: ElectricalPin;
-  readonly otherPin: ElectricalPin;
-  readonly mcuSide: 0 | 1;
   readonly net: SwitchedNet;
+  readonly isPair: boolean;
+  readonly s0Idx: number;
+  readonly s1Idx: number;
+  readonly peerIndices: readonly number[];
+  readonly netSlots: readonly ResourceSlot[];
   readonly s0: ResourceSlot;
   readonly s1: ResourceSlot;
   readonly isFused: boolean;
   readonly fastReaction: FusedFastReaction | undefined;
-  readonly origSub0: number;
-  readonly origSub1: number;
+  readonly skipGuards: readonly ReactionPinLevelGuard[];
+  readonly skipReactions: readonly SkipReactionEntry[];
+  readonly origSubs: readonly number[];
   readonly targetIdx: number;
   compiledReactFnIdx: number;
+  expectedPeerIntents: (readonly ResistorBranch[])[] | undefined;
   slot0Intent: readonly ResistorBranch[] | undefined;
   slot0Samples: readonly PinSample[] | undefined;
   slot0Epoch: number;
@@ -178,12 +190,15 @@ function collectReferencedPinNames(
 function packEntryMeta(entry: PinEntry, reactEnabled: boolean): number {
   const s0 = entry.slot0Samples;
   const s1 = entry.slot1Samples;
-  const s0l0 = s0 !== undefined ? pinLevelToCode(s0[0]!.level) : PIN_LEVEL_UNKNOWN;
-  const s0l1 = s0 !== undefined ? pinLevelToCode(s0[1]!.level) : PIN_LEVEL_UNKNOWN;
-  const s1l0 = s1 !== undefined ? pinLevelToCode(s1[0]!.level) : PIN_LEVEL_UNKNOWN;
-  const s1l1 = s1 !== undefined ? pinLevelToCode(s1[1]!.level) : PIN_LEVEL_UNKNOWN;
-  const diff0 = s0 !== undefined && s1 !== undefined && !sameSample(s0[0]!, s1[0]!);
-  const diff1 = s0 !== undefined && s1 !== undefined && !sameSample(s0[1]!, s1[1]!);
+  const s0l0 = s0 !== undefined ? pinLevelToCode(s0[entry.s0Idx]!.level) : PIN_LEVEL_UNKNOWN;
+  const s0l1 = s0 !== undefined ? pinLevelToCode(s0[entry.s1Idx]!.level) : PIN_LEVEL_UNKNOWN;
+  const s1l0 = s1 !== undefined ? pinLevelToCode(s1[entry.s0Idx]!.level) : PIN_LEVEL_UNKNOWN;
+  const s1l1 = s1 !== undefined ? pinLevelToCode(s1[entry.s1Idx]!.level) : PIN_LEVEL_UNKNOWN;
+  const diff0 = s0 !== undefined && s1 !== undefined && !sameSample(s0[entry.s0Idx]!, s1[entry.s0Idx]!);
+  const diff1 =
+    s0 !== undefined &&
+    s1 !== undefined &&
+    entry.peerIndices.some((k) => !sameSample(s0[k]!, s1[k]!));
   return (
     entry.baseGuardBits |
     ((s0l0 & 3) << PIN_META_SLOT0_L0_SHIFT) |
@@ -196,9 +211,16 @@ function packEntryMeta(entry: PinEntry, reactEnabled: boolean): number {
   );
 }
 
+function isSkipGuardBlocking(guard: ReactionPinLevelGuard): boolean {
+  const level = guard.pin.sample.level;
+  if (guard.requireLevel !== undefined && level === guard.requireLevel) return false;
+  if (guard.forbidLevel !== undefined && level !== guard.forbidLevel) return false;
+  return true;
+}
+
 /**
- * Create a per-MCU-JIT WebAssembly board bridge covering eligible 2-pin switched nets and
- * pure-numeric peripheral edge reactions on the board.
+ * Create a per-MCU-JIT WebAssembly board bridge covering eligible switched nets (2-pin and
+ * multi-pin passive/guarded-skip nets) and pure-numeric peripheral edge reactions on the board.
  */
 export function createBoardWasmBridge(
   board: JitRuntimeHost,
@@ -292,41 +314,92 @@ export function createBoardWasmBridge(
     const slot = layout.pinElectricalSlots[i];
     if (mcuPin === undefined || slot === undefined) continue;
     const net = board.switchedNetBySlot[slot];
-    if (
-      net === undefined ||
-      !net.active ||
-      net.pins.length !== 2 ||
-      net.pin0 === undefined ||
-      net.pin1 === undefined ||
-      net.sampleSlot0 === undefined ||
-      net.sampleSlot1 === undefined ||
-      net.cyclic
-    ) {
+    if (net === undefined || !net.active || net.pins.length < 2 || net.cyclic) {
       continue;
     }
 
-    const mcuSide: 0 | 1 = net.pin0 === mcuPin ? 0 : 1;
-    const otherPin = mcuSide === 0 ? net.pin1 : net.pin0;
-    pinSlotToMcuSource.set(net.slots[0]!, { mcuPinIdx: i, side: 0 });
-    pinSlotToMcuSource.set(net.slots[1]!, { mcuPinIdx: i, side: 1 });
+    const mcuIdxInNet = net.pins.indexOf(mcuPin);
+    if (mcuIdxInNet < 0) continue;
+
+    const netSlots: ResourceSlot[] = [];
+    let missingSlot = false;
+    for (let k = 0; k < net.slots.length; k++) {
+      const sampleSlot = board.sampleSlotsBySlot[net.slots[k]!];
+      if (sampleSlot === undefined) {
+        missingSlot = true;
+        break;
+      }
+      netSlots.push(sampleSlot);
+    }
+    if (missingSlot || netSlots.length !== net.pins.length) continue;
+
+    const isPair = net.pins.length === 2;
+    const peerIndices: number[] = [];
+    for (let k = 0; k < net.pins.length; k++) {
+      if (k !== mcuIdxInNet) peerIndices.push(k);
+    }
+    const s0Idx = isPair ? 0 : mcuIdxInNet;
+    const s1Idx = isPair ? 1 : peerIndices[0]!;
+    const s0 = netSlots[s0Idx]!;
+    const s1 = netSlots[s1Idx]!;
 
     const fast = net.fastReaction;
     const isFused =
+      isPair &&
       net.directSync !== undefined &&
       fast !== undefined &&
       fast.targetInstance !== mcuInstance &&
       fast.field === 'level' &&
       fast.edgeGuard !== undefined;
-    const hasPlainDirectSyncConflict = net.directSync !== undefined && !isFused;
-    if (hasPlainDirectSyncConflict) continue;
+
+    let skipGuards: ReactionPinLevelGuard[] = [];
+    let skipReactions: SkipReactionEntry[] = [];
+    if (!isFused && net.directSync !== undefined) {
+      let allGuardedReactions = net.directSync.targets.length > 0;
+      const guards: ReactionPinLevelGuard[] = [];
+      const reactions: SkipReactionEntry[] = [];
+      for (const target of net.directSync.targets) {
+        if (target.kind !== 'reaction' || target.pinLevelGuard === undefined) {
+          allGuardedReactions = false;
+          break;
+        }
+        const pinIdxInNet = net.pins.indexOf(target.pin);
+        if (pinIdxInNet < 0) {
+          allGuardedReactions = false;
+          break;
+        }
+        guards.push(target.pinLevelGuard);
+        reactions.push({ reaction: target.reaction, field: target.field, pinIdxInNet });
+      }
+      if (!allGuardedReactions) continue;
+      skipGuards = guards;
+      skipReactions = reactions;
+    }
+
+    if (isPair) {
+      pinSlotToMcuSource.set(net.slots[0]!, { mcuPinIdx: i, side: 0 });
+      pinSlotToMcuSource.set(net.slots[1]!, { mcuPinIdx: i, side: 1 });
+    } else {
+      pinSlotToMcuSource.set(net.slots[s0Idx]!, { mcuPinIdx: i, side: 0 });
+      const primaryPeer = net.pins[s1Idx]!;
+      for (const k of peerIndices) {
+        const peer = net.pins[k]!;
+        if (
+          peer.low === primaryPeer.low &&
+          peer.high === primaryPeer.high
+        ) {
+          pinSlotToMcuSource.set(net.slots[k]!, { mcuPinIdx: i, side: 1 });
+        }
+      }
+    }
 
     let baseGuardBits = 0;
     let targetIdx = -1;
     if (isFused) {
-      const guard = fast.edgeGuard!;
+      const guard = fast!.edgeGuard!;
       baseGuardBits |=
         PIN_META_HAS_EDGE_GUARD_BIT |
-        (fast.pinIndexInNet === 1 ? PIN_META_REACT_PIN_IN_NET_BIT : 0) |
+        (fast!.pinIndexInNet === 1 ? PIN_META_REACT_PIN_IN_NET_BIT : 0) |
         (guard.hasRequirePrevious
           ? PIN_META_HAS_REQ_PREV_BIT |
             ((pinLevelToCode(guard.requirePrevious) & 3) << PIN_META_REQ_PREV_SHIFT)
@@ -339,29 +412,34 @@ export function createBoardWasmBridge(
           ? PIN_META_HAS_FORBID_CURR_BIT |
             ((pinLevelToCode(guard.forbidCurrent) & 3) << PIN_META_FORBID_CURR_SHIFT)
           : 0);
-      targetIdx = getOrCreateTargetDraft(fast.targetInstance);
+      targetIdx = getOrCreateTargetDraft(fast!.targetInstance);
       reactionCandidates.push({
         mcuPinIdx: i,
         targetIdx,
-        body: fast.reaction.declaration.body,
-        fastReaction: fast,
+        body: fast!.reaction.declaration.body,
+        fastReaction: fast!,
       });
     }
 
     const entry: PinEntry = {
       mcuPinIdx: i,
       mcuPin,
-      otherPin,
-      mcuSide,
       net,
-      s0: net.sampleSlot0,
-      s1: net.sampleSlot1,
+      isPair,
+      s0Idx,
+      s1Idx,
+      peerIndices,
+      netSlots,
+      s0,
+      s1,
       isFused,
       fastReaction: isFused ? fast : undefined,
-      origSub0: net.sampleSlot0.subscribers.size,
-      origSub1: net.sampleSlot1.subscribers.size,
+      skipGuards,
+      skipReactions,
+      origSubs: netSlots.map((slotEntry) => slotEntry.subscribers.size),
       targetIdx,
       compiledReactFnIdx: -1,
+      expectedPeerIntents: undefined,
       slot0Intent: undefined,
       slot0Samples: undefined,
       slot0Epoch: 0,
@@ -665,32 +743,58 @@ export function createBoardWasmBridge(
       const intent = entry.mcuPin.intent;
       const curSlot = intent === entry.slot0Intent ? 0 : intent === entry.slot1Intent ? 1 : -1;
 
-      const s0 = entry.s0;
-      const s1 = entry.s1;
-      const noWaiters =
-        (s0.waiters === undefined || s0.waiters.size === 0) &&
-        (s1.waiters === undefined || s1.waiters.size === 0);
+      let peersValid = true;
+      for (let j = 0; j < entry.peerIndices.length; j++) {
+        const peerIntent = net.pins[entry.peerIndices[j]!]!.intent;
+        if (entry.isFused) {
+          if (peerIntent.length !== 0) {
+            peersValid = false;
+            break;
+          }
+        } else if (
+          entry.expectedPeerIntents === undefined ||
+          peerIntent !== entry.expectedPeerIntents[j]
+        ) {
+          peersValid = false;
+          break;
+        }
+      }
+
+      let noWaiters = true;
+      for (let k = 0; k < entry.netSlots.length; k++) {
+        const waiters = entry.netSlots[k]!.waiters;
+        if (waiters !== undefined && waiters.size !== 0) {
+          noWaiters = false;
+          break;
+        }
+      }
+
       let netValid =
-        net.active &&
-        !net.pending &&
-        !net.fusedPending &&
-        !net.cyclic &&
-        entry.otherPin.intent.length === 0 &&
-        noWaiters;
+        net.active && !net.pending && !net.fusedPending && !net.cyclic && peersValid && noWaiters;
       if (netValid) {
         if (entry.isFused) {
           netValid =
             net.fastReaction === entry.fastReaction &&
-            s0.subscribers.size === entry.origSub0 &&
-            s1.subscribers.size === entry.origSub1;
+            entry.netSlots[0]!.subscribers.size === entry.origSubs[0] &&
+            entry.netSlots[1]!.subscribers.size === entry.origSubs[1];
+        } else if (entry.skipGuards.length > 0) {
+          netValid = net.directSync !== undefined;
+          for (let k = 0; netValid && k < entry.netSlots.length; k++) {
+            if (entry.netSlots[k]!.subscribers.size !== entry.origSubs[k]) netValid = false;
+          }
+          for (let g = 0; netValid && g < entry.skipGuards.length; g++) {
+            if (!isSkipGuardBlocking(entry.skipGuards[g]!)) netValid = false;
+          }
         } else {
-          netValid =
-            net.directSync === undefined && s0.subscribers.size === 0 && s1.subscribers.size === 0;
+          netValid = net.directSync === undefined;
+          for (let k = 0; netValid && k < entry.netSlots.length; k++) {
+            if (entry.netSlots[k]!.subscribers.size !== 0) netValid = false;
+          }
         }
       }
 
-      bI32[base + (PIN_OFF_CUR_LEVEL0 >>> 2)] = pinLevelToCode(net.pin0!.sample.level);
-      bI32[base + (PIN_OFF_CUR_LEVEL1 >>> 2)] = pinLevelToCode(net.pin1!.sample.level);
+      bI32[base + (PIN_OFF_CUR_LEVEL0 >>> 2)] = pinLevelToCode(net.pins[entry.s0Idx]!.sample.level);
+      bI32[base + (PIN_OFF_CUR_LEVEL1 >>> 2)] = pinLevelToCode(net.pins[entry.s1Idx]!.sample.level);
 
       const pinEnabled = netValid && (curSlot === 0 || curSlot === 1);
       bI32[base + (PIN_OFF_ENABLED >>> 2)] = pinEnabled ? 1 : 0;
@@ -763,8 +867,21 @@ export function createBoardWasmBridge(
         const slot = bI32[base + (PIN_OFF_CUR_SLOT >>> 2)]!;
         const samples = slot === 0 ? entry.slot0Samples : entry.slot1Samples;
         if (samples !== undefined) {
-          entry.net.pin0!.sample = samples[0]!;
-          entry.net.pin1!.sample = samples[1]!;
+          for (let k = 0; k < entry.net.pins.length; k++) {
+            entry.net.pins[k]!.sample = samples[k]!;
+          }
+          for (let s = 0; s < entry.skipReactions.length; s++) {
+            const sr = entry.skipReactions[s]!;
+            const sample = samples[sr.pinIdxInNet]!;
+            sr.reaction.previous =
+              sr.field === undefined || sr.field === 'sample'
+                ? sample
+                : sr.field === 'level'
+                  ? sample.level
+                  : sr.field === 'voltage'
+                    ? sample.voltage
+                    : sample.status;
+          }
         }
         const vd0 = bI32[base + (PIN_OFF_VER_DELTA0 >>> 2)]!;
         if (vd0 !== 0) {
@@ -773,7 +890,13 @@ export function createBoardWasmBridge(
         }
         const vd1 = bI32[base + (PIN_OFF_VER_DELTA1 >>> 2)]!;
         if (vd1 !== 0) {
-          entry.s1.version += vd1;
+          if (entry.isPair) {
+            entry.s1.version += vd1;
+          } else {
+            for (const k of entry.peerIndices) {
+              entry.netSlots[k]!.version += vd1;
+            }
+          }
           bI32[base + (PIN_OFF_VER_DELTA1 >>> 2)] = 0;
         }
       }
@@ -890,13 +1013,21 @@ export function createBoardWasmBridge(
     shardKey: object = DEFAULT_SHARD_KEY,
   ): void => {
     const entry = pinEntries[pinIdx];
-    if (
-      entry === undefined ||
-      !entry.net.active ||
-      entry.otherPin.intent.length !== 0 ||
-      handle < 0
-    ) {
+    if (entry === undefined || !entry.net.active || entry.net.cyclic || handle < 0) {
       return;
+    }
+    const peerIntents: (readonly ResistorBranch[])[] = [];
+    for (let j = 0; j < entry.peerIndices.length; j++) {
+      const peerIntent = entry.net.pins[entry.peerIndices[j]!]!.intent;
+      if (entry.isFused) {
+        if (peerIntent.length !== 0) return;
+      } else if (entry.expectedPeerIntents !== undefined && peerIntent !== entry.expectedPeerIntents[j]) {
+        return;
+      }
+      peerIntents.push(peerIntent);
+    }
+    if (!entry.isFused && entry.expectedPeerIntents === undefined) {
+      entry.expectedPeerIntents = peerIntents;
     }
 
     const intent = intentObj as readonly ResistorBranch[];

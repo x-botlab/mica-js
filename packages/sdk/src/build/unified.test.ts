@@ -894,4 +894,49 @@ describe('unified device pack', () => {
     expect(incomplete.err.join('')).toContain('assets/icon.png');
     expect(await exists(archiveFile)).toBe(false);
   }, 30_000);
+
+  it('builds a model.kind: "composite" package and rejects DDL model option for composite', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'mica-unified-composite-'));
+    roots.push(root);
+    await mkdir(join(root, 'src'), { recursive: true });
+    await writeFile(
+      join(root, 'package.json'),
+      JSON.stringify({
+        publisher: 'example',
+        name: 'composite-board',
+        version: '1.0.0',
+        engines: { mica: '^1.0.0' },
+        displayName: 'Composite Board',
+        model: {
+          kind: 'composite',
+          entry: 'model.js',
+          methods: { ping: { params: { type: 'null' }, returns: { type: 'boolean' } } },
+        },
+      }),
+    );
+    await writeFile(
+      join(root, 'src', 'model.ts'),
+      `export const composite = { kind: 'composite', compose: () => ({ devices: {}, instances: [], nets: [] }), bind: () => ({ methods: { ping: () => true } }) };`,
+    );
+
+    const outDir = join(root, 'dist');
+    const result = await buildDevice({
+      root,
+      manifest: './package.json',
+      outDir,
+      minify: false,
+    });
+    expect(result.files).toContain(join(outDir, 'model.js'));
+
+    await writeFile(join(root, 'src', 'model.ddl'), 'device Dummy() {}');
+    await expect(
+      buildDevice({
+        root,
+        manifest: './package.json',
+        model: './src/model.ddl',
+        outDir,
+        minify: false,
+      }),
+    ).rejects.toThrow('composite');
+  });
 });
