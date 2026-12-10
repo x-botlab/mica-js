@@ -38,6 +38,7 @@ export type {
   ValueType,
   MethodDefinition,
   ModelDefinition,
+  ModelKind,
   Point2D,
   Rect2D,
   PinLabelGeometry2D,

@@ -311,7 +311,7 @@ export class Instruction {
   compileFunction(constants: readonly unknown[]): unknown {
     const fn = this.fn!;
     const scalar = (type: { readonly kind: string }): boolean =>
-      type.kind === 'number' || type.kind === 'bool';
+      type.kind === 'number' || type.kind === 'bool' || type.kind === 'enum';
     if (fn.params.some(({ type }) => !scalar(type)) || (fn.returns && !scalar(fn.returns)))
       throw unsupported;
     const memo = bindingScanMemo(this.binding);
@@ -1077,6 +1077,18 @@ export class Instruction {
    * slot, because its value is only known once the instruction runs — or because evaluating
    * it can throw (`nonNull` of a known null) or allocate (`bytes`).
    */
+  private bindingConstant(name: string): number | boolean | string | undefined {
+    const value = this.binding.constants?.get(name);
+    if (
+      typeof value === 'boolean' ||
+      typeof value === 'string' ||
+      (typeof value === 'number' && Number.isFinite(value))
+    ) {
+      return value;
+    }
+    return undefined;
+  }
+
   private foldResult(operation: OperationIR): boolean {
     if (!('result' in operation)) return false;
     switch (operation.kind) {
@@ -1087,6 +1099,14 @@ export class Instruction {
         if (constant.kind === 'number' || constant.kind === 'bool')
           return this.foldConstant(operation.result, constant.value);
         return false;
+      }
+      case 'read': {
+        if (operation.resource !== 'const') return false;
+        const constant = this.bindingConstant(operation.name);
+        if (constant === undefined) return false;
+        if (typeof constant === 'boolean') this.booleanResults.add(operation.result);
+        this.ensureDynamicConstants();
+        return this.foldConstant(operation.result, constant);
       }
       case 'localRead': {
         if (this.writtenLocals.has(operation.local)) return false;
@@ -1484,6 +1504,15 @@ export class Instruction {
       }
       case 'read': {
         if (operation.resource !== 'state') {
+          if (operation.resource === 'const') {
+            const constant = this.bindingConstant(operation.name);
+            if (constant !== undefined) {
+              if (typeof constant === 'boolean') this.booleanResults.add(operation.result);
+              else if (typeof constant === 'number') constNumbers.set(operation.result, constant);
+              values.set(operation.result, this.literal(constant));
+              return true;
+            }
+          }
           if (this.binding.host !== true) return false;
           this.usesTime = true;
           values.set(
@@ -1735,6 +1764,12 @@ export class Instruction {
       if (kind !== 'number' && kind !== 'bool') {
         const allowed =
           wideResults.has(operation.kind) ||
+          (kind === 'enum' &&
+            (operation.kind === 'callValue' ||
+              operation.kind === 'parameter' ||
+              (operation.kind === 'read' &&
+                operation.resource === 'const' &&
+                this.bindingConstant(operation.name) !== undefined))) ||
           (operation.kind === 'constant' &&
             (kind === 'string' || kind === 'enum' || kind === 'bytes'));
         if (!allowed) throw unsupported;
@@ -1839,6 +1874,13 @@ export class Instruction {
       }
       case 'read':
         if (operation.resource !== 'state') {
+          if (operation.resource === 'const') {
+            const constant = this.bindingConstant(operation.name);
+            if (constant !== undefined) {
+              assign(this.literal(constant));
+              break;
+            }
+          }
           this.requireHost();
           this.usesTime = true;
           assign(
@@ -2802,8 +2844,10 @@ export class Instruction {
           if (!this.locals.has(op.local)) throw unsupported;
           break;
         case 'read':
-          if (op.resource !== 'state') this.requireHost();
-          else if (!validIndex(this.binding.states.get(op.name))) throw unsupported;
+          if (op.resource !== 'state') {
+            if (op.resource !== 'const' || this.bindingConstant(op.name) === undefined)
+              this.requireHost();
+          } else if (!validIndex(this.binding.states.get(op.name))) throw unsupported;
           break;
         case 'write': {
           const index = this.binding.states.get(op.name);

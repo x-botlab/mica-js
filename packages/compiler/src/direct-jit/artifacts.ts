@@ -42,12 +42,15 @@ export interface ShareStamp {
 
 type ConstantSampleTuple = readonly [string, number | null, string, string];
 
+type ConstantValueTuple = readonly [string, number | boolean | string];
+
 export interface BindingFingerprint {
   readonly states: readonly (readonly [string, number])[];
   readonly memories: readonly (readonly [string, number])[];
   readonly pins: readonly (readonly [string, number])[] | undefined;
   readonly deadPins: readonly string[] | undefined;
   readonly constantPinSamples: readonly ConstantSampleTuple[] | undefined;
+  readonly constants: readonly ConstantValueTuple[] | undefined;
   readonly pcName: string;
   readonly pcIndex: number;
   readonly host: boolean;
@@ -81,6 +84,7 @@ interface ArtifactBindingDescriptor {
   readonly pins: readonly (readonly [string, number])[] | undefined;
   readonly deadPins: readonly string[] | undefined;
   readonly constantPinSamples: readonly ConstantSampleTuple[] | undefined;
+  readonly constants: readonly ConstantValueTuple[] | undefined;
   readonly pcName: string;
   readonly pcIndex: number;
   readonly host: boolean;
@@ -633,6 +637,7 @@ export function artifactBindingContext(
     pins: sortedPairs(fingerprint.pins),
     deadPins: sortedNames(fingerprint.deadPins),
     constantPinSamples: fingerprint.constantPinSamples,
+    constants: fingerprint.constants,
     pcName: fingerprint.pcName,
     pcIndex: fingerprint.pcIndex,
     host: fingerprint.host,
@@ -912,6 +917,34 @@ function sameConstantSamples(
   return true;
 }
 
+function primitiveConstants(
+  values: ReadonlyMap<string, unknown> | undefined,
+): readonly ConstantValueTuple[] | undefined {
+  if (values === undefined || values.size === 0) return undefined;
+  const entries: ConstantValueTuple[] = [];
+  for (const [name, value] of values) {
+    if (typeof value === 'boolean' || typeof value === 'string' || typeof value === 'number') {
+      entries.push([name, value]);
+    }
+  }
+  if (entries.length === 0) return undefined;
+  return entries.sort(comparePairs);
+}
+
+function samePrimitiveConstants(
+  left: readonly ConstantValueTuple[] | undefined,
+  right: readonly ConstantValueTuple[] | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined || left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    const a = left[index]!;
+    const b = right[index]!;
+    if (a[0] !== b[0] || !Object.is(a[1], b[1])) return false;
+  }
+  return true;
+}
+
 export function bindingFingerprint(binding: DirectJitBinding): BindingFingerprint {
   return {
     states: [...binding.states],
@@ -922,6 +955,7 @@ export function bindingFingerprint(binding: DirectJitBinding): BindingFingerprin
         ? undefined
         : [...binding.deadPins].sort(),
     constantPinSamples: sortedConstantSamples(binding.constantPinSamples),
+    constants: primitiveConstants(binding.constants),
     pcName: binding.pc.name,
     pcIndex: binding.pc.index,
     host: binding.host === true,
@@ -1010,6 +1044,7 @@ export function sameBinding(left: BindingFingerprint, right: BindingFingerprint)
     sameOptionalPairs(left.pins, right.pins) &&
     sameNames(left.deadPins, right.deadPins) &&
     sameConstantSamples(left.constantPinSamples, right.constantPinSamples) &&
+    samePrimitiveConstants(left.constants, right.constants) &&
     sameNames(left.blockedStates, right.blockedStates) &&
     sameNames(left.blockedMemories, right.blockedMemories) &&
     sameNames(left.entryBlockedStates, right.entryBlockedStates) &&

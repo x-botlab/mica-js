@@ -55,6 +55,12 @@ export async function loadDevicePackage(options: LoadDeviceOptions): Promise<Loa
   // rejected there), so this second decode only captures the authored value for package emission.
   const authored: unknown = JSON.parse(text);
 
+  if (manifest.model?.kind === 'composite' && options.model !== undefined) {
+    throw new Error(
+      `${manifestFile}: composite models (model.kind === "composite") must not specify a DDL model source file`,
+    );
+  }
+
   let model: DeviceIR | undefined;
   let modelFile: string | undefined;
   if (options.model !== undefined) {

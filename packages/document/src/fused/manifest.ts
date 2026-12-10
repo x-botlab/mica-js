@@ -373,7 +373,7 @@ function readModel(
     report(diagnostics, 'schema/invalid-type', 'Field "model" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(value, ['entry', 'types', 'methods', 'events'], path, diagnostics);
+  forbidUnknownFields(value, ['entry', 'kind', 'types', 'methods', 'events'], path, diagnostics);
   const entry = readPackageFilePath(
     value,
     'entry',
@@ -382,10 +382,25 @@ function readModel(
     ['.js'],
     'package/invalid-path',
   );
+  const rawKind = readStringField(value, 'kind', path, diagnostics, false, { nonEmpty: true });
 
   const declared = new Set<string>();
   let types: Readonly<Record<string, ValueType>> | undefined;
   let failed = false;
+  let kind: ModelDefinition['kind'];
+  if (rawKind !== undefined) {
+    if (rawKind === 'device' || rawKind === 'composite') {
+      kind = rawKind;
+    } else {
+      report(
+        diagnostics,
+        'package/invalid-manifest',
+        'Field "kind" must be "device" or "composite".',
+        [...path, 'kind'],
+      );
+      failed = true;
+    }
+  }
   const rawTypes = hasOwn(value, 'types')
     ? readObjectField(value, 'types', path, diagnostics)
     : undefined;
@@ -417,6 +432,7 @@ function readModel(
   }
   return {
     entry,
+    ...(kind === undefined ? {} : { kind }),
     ...(types === undefined ? {} : { types }),
     ...(methods === undefined ? {} : { methods }),
     ...(events === undefined ? {} : { events }),

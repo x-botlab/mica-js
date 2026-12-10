@@ -7752,3 +7752,244 @@ test('straight-line IR optimizer eliminates overwritten flag bits, dead select a
   assert.equal(Object.is(f2.states[stateNames.indexOf('y')], -0), true);
   s2.dispose();
 });
+
+test('binding.constants folds const reads in instructions and functions and keys artifacts', () => {
+  const addScaled = {
+    kind: 'function',
+    name: 'addScaled',
+    pure: true,
+    params: [{ name: 'v', type: { kind: 'number' } }],
+    returns: { kind: 'number' },
+    body: {
+      operations: [
+        { kind: 'parameter', index: 0, result: 0, type: { kind: 'number' } },
+        { kind: 'read', resource: 'const', name: 'kMul', result: 1, type: { kind: 'number' } },
+        { kind: 'binary', operator: 'multiply', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+        { kind: 'returnValue', value: 2 },
+      ],
+    },
+  };
+  const b = builder();
+  const xVal = b.read('x');
+  const bias = b.value({ kind: 'read', resource: 'const', name: 'kBias' }, 'number');
+  const scaled = b.value(
+    { kind: 'callValue', name: 'addScaled', pure: true, args: [{ kind: 'value', value: xVal }] },
+    'number',
+  );
+  b.write('y', b.binary('add', scaled, bias));
+  b.delay(1);
+  const inst = b.instruction(0, 0);
+
+  const artifact = compileDirectJit.createArtifactCache();
+  const functions = new Map([['addScaled', addScaled]]);
+  const s1 = compileDirectJit.createSession(
+    { ...binding, functions, constants: new Map([['kBias', 10], ['kMul', 3]]) },
+    compileDirectJit.createCache(),
+    artifact,
+  );
+  const src1 = captureFactories(() => s1.add([inst])).join('\n');
+  assert.equal(src1.includes('kBias'), false, 'const reads fold without host.read');
+  const f1 = frame(s1, [0, 4, 0, true, 0, 0]);
+  s1.run(f1, 1);
+  assert.equal(f1.states[stateNames.indexOf('y')], 22);
+  assert.equal(s1.has(0), true);
+  assert.equal(s1.stats().routes, 1);
+
+  const s2 = compileDirectJit.createSession(
+    { ...binding, functions, constants: new Map([['kBias', 20], ['kMul', 5]]) },
+    compileDirectJit.createCache(),
+    artifact,
+  );
+  s2.add([inst]);
+  assert.equal(s2.has(0), true);
+  assert.equal(s2.stats().artifactInstructionHits, 0);
+  const f2 = frame(s2, [0, 4, 0, true, 0, 0]);
+  s2.run(f2, 1);
+  assert.equal(f2.states[stateNames.indexOf('y')], 40);
+
+  const s3 = compileDirectJit.createSession(
+    { ...binding, functions, constants: new Map([['kBias', 20], ['kMul', 5]]) },
+    compileDirectJit.createCache(),
+    artifact,
+  );
+  s3.add([inst]);
+  assert.ok(s3.stats().artifactInstructionHits > 0);
+  const f3 = frame(s3, [0, 4, 0, true, 0, 0]);
+  s3.run(f3, 1);
+  assert.equal(f3.states[stateNames.indexOf('y')], 40);
+
+  s1.dispose();
+  s2.dispose();
+  s3.dispose();
+});
+
+test('Direct JIT compiles functions with enum parameters and return values', () => {
+  const enumType = { kind: 'enum', name: 'Mode' };
+  const pickMode = {
+    kind: 'function',
+    name: 'pickMode',
+    pure: true,
+    params: [
+      { name: 'fast', type: { kind: 'bool' } },
+      { name: 'fallback', type: enumType },
+    ],
+    returns: enumType,
+    body: {
+      operations: [
+        { kind: 'parameter', index: 0, result: 0, type: { kind: 'bool' } },
+        {
+          kind: 'if',
+          condition: 0,
+          yes: {
+            operations: [
+              {
+                kind: 'constant',
+                result: 1,
+                type: enumType,
+                constant: { kind: 'enum', name: 'Mode', member: 'fast' },
+              },
+              { kind: 'returnValue', value: 1 },
+            ],
+          },
+        },
+        { kind: 'parameter', index: 1, result: 2, type: enumType },
+        { kind: 'returnValue', value: 2 },
+      ],
+    },
+  };
+  const b = builder();
+  const flag = b.read('flag', 'bool');
+  const slow = b.value(
+    { kind: 'constant', constant: { kind: 'enum', name: 'Mode', member: 'slow' } },
+    'enum',
+  );
+  b.operations[b.operations.length - 1].type = enumType;
+  const chosen = b.value(
+    {
+      kind: 'callValue',
+      name: 'pickMode',
+      pure: true,
+      args: [
+        { kind: 'value', value: flag },
+        { kind: 'value', value: slow },
+      ],
+    },
+    'enum',
+  );
+  b.operations[b.operations.length - 1].type = enumType;
+  const echoed = b.value(
+    {
+      kind: 'callValue',
+      name: 'pickMode',
+      pure: true,
+      args: [
+        { kind: 'value', value: b.constant(false) },
+        { kind: 'value', value: chosen },
+      ],
+    },
+    'enum',
+  );
+  b.operations[b.operations.length - 1].type = enumType;
+  const fastLit = b.value(
+    { kind: 'constant', constant: { kind: 'enum', name: 'Mode', member: 'fast' } },
+    'enum',
+  );
+  b.operations[b.operations.length - 1].type = enumType;
+  const isFast = b.binary('equal', echoed, fastLit, 'bool');
+  b.operations.push({
+    kind: 'if',
+    condition: isFast,
+    yes: {
+      operations: [
+        { kind: 'constant', result: 200, type: { kind: 'number' }, constant: { kind: 'number', value: 100 } },
+        { kind: 'write', resource: 'state', name: 'marker', value: 200 },
+      ],
+    },
+    no: {
+      operations: [
+        { kind: 'constant', result: 201, type: { kind: 'number' }, constant: { kind: 'number', value: 200 } },
+        { kind: 'write', resource: 'state', name: 'marker', value: 201 },
+      ],
+    },
+  });
+  b.delay(1);
+
+  const session = compileDirectJit.createSession(
+    { ...binding, functions: new Map([['pickMode', pickMode]]) },
+    compileDirectJit.createCache(),
+  );
+  session.add([b.instruction(0, 0)]);
+  assert.equal(session.has(0), true);
+  assert.equal(session.stats().routes, 1);
+
+  const fastFrame = frame(session, [0, 0, 0, true, 0, 0]);
+  session.run(fastFrame, 1);
+  assert.equal(fastFrame.states[stateNames.indexOf('marker')], 100);
+
+  const slowFrame = frame(session, [0, 0, 0, false, 0, 0]);
+  session.run(slowFrame, 1);
+  assert.equal(slowFrame.states[stateNames.indexOf('marker')], 200);
+  session.dispose();
+});
+
+test('multiple concurrent internal traces share one resident shard and dispose independently', () => {
+  const session = compileDirectJit.createSession(binding, compileDirectJit.createCache());
+  session.add([
+    directBlock(0, 2, 1),
+    directBlock(2, 4, 2),
+    directBlock(4, 6, 3),
+    directBlock(6, 0, 4),
+  ]);
+  const seenA = [];
+  const seenB = [];
+  const traceA = session.installTrace(
+    0,
+    (f) => {
+      seenA.push([f.time, f.states[0]]);
+      return undefined;
+    },
+    true,
+  );
+  const traceB = session.installTrace(
+    4,
+    (f) => {
+      seenB.push([f.time, f.states[0]]);
+      return undefined;
+    },
+    true,
+  );
+  assert.ok(traceA?.active);
+  assert.ok(traceB?.active);
+
+  const f1 = frame(session);
+  f1.states[0] = 2;
+  assert.equal(session.run(f1, 6), 'deadline');
+  assert.deepEqual(seenB, [
+    [1, 4],
+    [5, 4],
+  ]);
+  assert.deepEqual(seenA, [[3, 0]]);
+  assert.equal(f1.states[1], 3);
+
+  traceA.dispose();
+  assert.equal(traceA.active, false);
+  assert.equal(traceB.active, true);
+  const seenACount = seenA.length;
+  const f2 = frame(session);
+  f2.states[0] = 2;
+  assert.equal(session.run(f2, 6), 'deadline');
+  assert.equal(seenA.length, seenACount);
+  assert.equal(seenB.length, 4);
+  assert.equal(f2.states[1], 3);
+
+  traceB.dispose();
+  assert.equal(traceB.active, false);
+  const seenBCount = seenB.length;
+  const f3 = frame(session);
+  f3.states[0] = 2;
+  assert.equal(session.run(f3, 6), 'deadline');
+  assert.equal(seenA.length, seenACount);
+  assert.equal(seenB.length, seenBCount);
+  assert.equal(f3.states[1], 3);
+  session.dispose();
+});

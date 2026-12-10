@@ -1773,9 +1773,15 @@ class BoardRuntime implements Board {
             if (same(previous, current)) continue;
             reaction.previous = current;
             this.fusionPlan.fusedSyncDispatches++;
+            const pinGuard = target.pinLevelGuard;
             if (
-              target.edgeGuard !== undefined &&
-              !matchesEdgeGuard(target.edgeGuard, previous, current)
+              (target.edgeGuard !== undefined &&
+                !matchesEdgeGuard(target.edgeGuard, previous, current)) ||
+              (pinGuard !== undefined &&
+                ((pinGuard.requireLevel !== undefined &&
+                  pinGuard.pin.sample.level !== pinGuard.requireLevel) ||
+                  (pinGuard.forbidLevel !== undefined &&
+                    pinGuard.pin.sample.level === pinGuard.forbidLevel)))
             ) {
               this.fusionPlan.fusedEdgeSkips++;
               continue;

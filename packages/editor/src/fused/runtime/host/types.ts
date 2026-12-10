@@ -89,6 +89,8 @@ export interface IFusedRuntimeOptions {
   readonly simulationPacing?: FusedSimulationPacing;
   /** Explicit simulator batch-execution switch; omitted uses the board default and is kept across reset. */
   readonly batchExecution?: boolean;
+  /** Explicit simulator Wasm hot-shard switch; omitted uses the board default and is kept across reset. */
+  readonly wasmShards?: boolean;
   /** Presentation mode prepared on creation; defaults to `edit`. */
   readonly mode?: FusedDisplayMode;
   /** Explicit resolver of `file` and `store` property resources (RFC 0020). */

@@ -12,7 +12,14 @@ import type { Disposable, Event } from '@mica-js/core/lifecycle';
 import type { Value, ValueType } from '@mica-js/document/fused';
 import { validateModelValue } from '@mica-js/document/fused';
 import type { DeviceAdapter, DeviceBatch, DeviceContext, JitOptions } from '@mica-js/simulator';
-import type { ModelContext, ModelEvent, ModelEventEmitter } from './model.js';
+import type {
+  CompositeOuterAdapter,
+  Methods,
+  ModelContext,
+  ModelEvent,
+  ModelEventEmitter,
+  ModelEvents,
+} from './model.js';
 import { isMethodError } from './model.js';
 import { diagnostic } from './diagnostics.js';
 import type { RuntimeDiagnostic } from './diagnostics.js';
@@ -93,7 +100,7 @@ export interface ModelBindingOptions extends ModelInterface {
   readonly instanceId: string;
   /** Resolved property snapshot handed to the factory. */
   readonly props: Readonly<Record<string, unknown>>;
-  readonly factory: FusedModelFactory;
+  readonly factory?: FusedModelFactory;
   readonly observer?: (event: RuntimeModelEvent) => void;
   readonly report: (entry: RuntimeDiagnostic) => void;
   /** Why model input is not allowed right now; `undefined` means it is. */
@@ -220,10 +227,17 @@ export class ModelBinding {
     if (!this.#live) {
       throw new ModelDisconnectedError();
     }
+    const factory = this.#options.factory;
+    if (factory === undefined) {
+      throw this.#fault(
+        'model/invalid-interface',
+        `Model ${this.instanceId} has no device factory.`,
+      );
+    }
     const context = this.#createContext(base);
     let instance: unknown;
     try {
-      instance = this.#options.factory(context);
+      instance = factory(context);
     } catch (cause) {
       throw this.#unwrap(
         cause,
@@ -247,6 +261,59 @@ export class ModelBinding {
         this.#disposeAdapter();
       },
     };
+  }
+
+  /** Attaches the coordinator adapter of a composite board instance. */
+  attachComposite(
+    bindFn: (
+      events: ModelEvents<Readonly<Record<string, Value>>>,
+    ) => CompositeOuterAdapter<Methods>,
+  ): void {
+    if (!this.#live) {
+      throw new ModelDisconnectedError();
+    }
+    const events = this.#createOutlets();
+    let bound: unknown;
+    try {
+      bound = bindFn(events);
+    } catch (cause) {
+      throw this.#unwrap(
+        cause,
+        'model/execution-failed',
+        `Composite bind of ${this.instanceId} failed`,
+      );
+    }
+    if (isThenable(bound)) {
+      throw this.#fault(
+        'model/async-handler',
+        `Composite bind of ${this.instanceId} returned a thenable`,
+      );
+    }
+    if (typeof bound !== 'object' || bound === null) {
+      throw this.#fault(
+        'model/invalid-interface',
+        `Composite bind of ${this.instanceId} returned no adapter`,
+      );
+    }
+    const candidate = bound as { methods?: unknown; dispose?: unknown };
+    if (candidate.dispose !== undefined && typeof candidate.dispose !== 'function') {
+      throw this.#fault(
+        'model/invalid-interface',
+        `Composite adapter of ${this.instanceId} exposes a non-function "dispose"`,
+      );
+    }
+    this.#registerMethods(candidate.methods);
+    const disposeFn = candidate.dispose as (() => unknown) | undefined;
+    this.#adapter = {
+      methods: candidate.methods as Record<string, (params: unknown) => unknown>,
+      sync() {},
+      dispose: () => (disposeFn === undefined ? undefined : disposeFn.call(bound)),
+    };
+  }
+
+  /** Explicitly disposes an attached adapter (used by composite boards before board teardown). */
+  dispose(): void {
+    this.#disposeAdapter();
   }
 
   /** Synchronous invocation used at a serialized safe boundary. */
@@ -359,8 +426,7 @@ export class ModelBinding {
     this.#client = undefined;
   }
 
-  #createContext(base: DeviceContext): FusedModelContext {
-    const props = this.#options.props;
+  #createOutlets(): ModelEvents<Readonly<Record<string, Value>>> {
     const outlets: Record<string, ModelEventEmitter<Value>> = {};
     for (const name of this.#channels.keys()) {
       outlets[name] = Object.freeze({
@@ -372,6 +438,11 @@ export class ModelBinding {
         },
       });
     }
+    return Object.freeze(outlets);
+  }
+
+  #createContext(base: DeviceContext): FusedModelContext {
+    const props = this.#options.props;
     const context: FusedModelContext = {
       get props() {
         return props;
@@ -389,7 +460,7 @@ export class ModelBinding {
         offset === undefined
           ? base.loadBytes(memory, bytes)
           : base.loadBytes(memory, bytes, offset),
-      events: Object.freeze(outlets),
+      events: this.#createOutlets(),
     };
     return Object.freeze(context);
   }
@@ -412,7 +483,11 @@ export class ModelBinding {
         `Model ${this.instanceId} must expose "sync" and "dispose" functions`,
       );
     }
-    const table = candidate.methods;
+    this.#registerMethods(candidate.methods);
+    return candidate as unknown as CreatedModel;
+  }
+
+  #registerMethods(table: unknown): void {
     if (typeof table !== 'object' || table === null) {
       throw this.#fault(
         'model/invalid-interface',
@@ -454,7 +529,6 @@ export class ModelBinding {
       const method = descriptor.value as (params: unknown) => unknown;
       this.#methods.set(name, (params: unknown) => method.call(table, params));
     }
-    return candidate as unknown as CreatedModel;
   }
 
   #sync(batch: DeviceBatch): void {

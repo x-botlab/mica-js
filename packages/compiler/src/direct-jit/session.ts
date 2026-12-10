@@ -503,9 +503,16 @@ interface StagedEntryRecord {
   readonly resume: ResidentResume | undefined;
 }
 
+interface ShardTraceGroup {
+  readonly base: SessionRoute;
+  readonly heads: Map<number, ResidentStep>;
+  fallback: ResidentStep;
+}
+
 export class DirectJitSessionImpl implements DirectJitSession {
   private readonly routes = new Map<number, SessionRoute>();
   private readonly traces = new Map<number, () => void>();
+  private readonly shardTraces = new Map<ResidentShard, ShardTraceGroup>();
   private readonly resumes = new Map<number, ResidentResume>();
   private readonly rejected = new Set<number>();
   private readonly isolated = new Set<number>();
@@ -645,6 +652,18 @@ export class DirectJitSessionImpl implements DirectJitSession {
     return !this.closed && this.routes.has(pc);
   }
 
+  private compileTraceFallbackShard(
+    shard: ResidentShard,
+    heads: ReadonlySet<number>,
+  ): ResidentStep {
+    const lines = residentShardProgram(shard, this.compileBinding, heads);
+    const source = `"use strict";\n${lines.join('\n')}\nreturn stepShard${shard.id};`;
+    const factory = new Function('H', source) as (runtime: typeof helpers) => ResidentStep;
+    this.counters.compiledShards++;
+    this.counters.shardBytes += source.length;
+    return factory(helpers);
+  }
+
   installTrace(
     pc: number,
     attempt: (frame: DirectJitFrame, deadline: number) => number | undefined,
@@ -653,48 +672,92 @@ export class DirectJitSessionImpl implements DirectJitSession {
     const normal = this.routes.get(pc);
     if (!normal || this.isolated.has(pc) || this.wrappers.has(pc) || this.traces.has(pc))
       return undefined;
-    // Only a proven hot loop requests internal back edges. A private copy keeps
-    // the cached shard and its suspended suffixes usable by other sessions.
-    const patched = new Map<number, SessionRoute>();
-    let fallback = normal;
+    // Only a proven hot loop requests internal back edges. Multiple hot heads inside the
+    // same shard share one recompiled fallback copy whose internal jumps yield to any head.
     if (internalEntries) {
       const shard = this.owners.get(pc);
-      if (
+      const existingGroup = shard === undefined ? undefined : this.shardTraces.get(shard);
+      const shardEligible =
         shard !== undefined &&
-        (shard.functions?.step === normal || shard.installedStep === normal) &&
-        shard.entries.length > 0
-      ) {
-        if (shard.entries.some((entry) => this.traces.has(entry.pcValue))) return undefined;
-        const lines = residentShardProgram(shard, this.compileBinding, pc);
-        const source = `"use strict";\n${lines.join('\n')}\nreturn stepShard${shard.id};`;
-        const factory = new Function('H', source) as (runtime: typeof helpers) => ResidentStep;
-        fallback = factory(helpers);
-        this.counters.compiledShards++;
-        this.counters.shardBytes += source.length;
-        for (const entry of shard.entries) {
-          if (this.routes.get(entry.pcValue) === normal) patched.set(entry.pcValue, fallback);
+        shard.entries.length > 0 &&
+        (existingGroup !== undefined
+          ? normal === existingGroup.fallback
+          : shard.functions?.step === normal || shard.installedStep === normal);
+      if (shardEligible && shard !== undefined) {
+        if (existingGroup === undefined && shard.entries.some((entry) => this.traces.has(entry.pcValue))) {
+          return undefined;
         }
+        const group: ShardTraceGroup = existingGroup ?? {
+          base: normal,
+          heads: new Map(),
+          fallback: normal as ResidentStep,
+        };
+        const prevFallback = group.fallback;
+        const step: ResidentStep = (frame, deadline, at, constants) =>
+          attempt(frame, deadline) ?? group.fallback(frame, deadline, at, constants);
+        group.heads.set(pc, step);
+        const nextFallback = this.compileTraceFallbackShard(shard, new Set(group.heads.keys()));
+        group.fallback = nextFallback;
+        if (existingGroup === undefined) this.shardTraces.set(shard, group);
+        for (const entry of shard.entries) {
+          const entryPc = entry.pcValue;
+          if (entryPc === pc) this.routes.set(entryPc, step);
+          else if (!group.heads.has(entryPc) && this.routes.get(entryPc) === prevFallback) {
+            this.routes.set(entryPc, nextFallback);
+          }
+        }
+        let active = true;
+        const dispose = () => {
+          if (!active) return;
+          active = false;
+          this.traces.delete(pc);
+          group.heads.delete(pc);
+          const currentFallback = group.fallback;
+          if (group.heads.size === 0) {
+            this.shardTraces.delete(shard);
+            for (const entry of shard.entries) {
+              const entryPc = entry.pcValue;
+              const current = this.routes.get(entryPc);
+              if (current === step || current === currentFallback) {
+                this.routes.set(entryPc, group.base);
+              }
+            }
+            return;
+          }
+          const updatedFallback = this.compileTraceFallbackShard(shard, new Set(group.heads.keys()));
+          group.fallback = updatedFallback;
+          for (const entry of shard.entries) {
+            const entryPc = entry.pcValue;
+            if (group.heads.has(entryPc)) continue;
+            const current = this.routes.get(entryPc);
+            if (current === step || current === currentFallback) {
+              this.routes.set(entryPc, updatedFallback);
+            }
+          }
+        };
+        this.traces.set(pc, dispose);
+        return {
+          get active() {
+            return active;
+          },
+          dispose,
+        };
       }
     }
     const step: ResidentStep = (frame, deadline, at, constants) =>
       attempt(frame, deadline) ??
-      (typeof fallback === 'function'
-        ? fallback(frame, deadline, at, constants)
-        : fallback.step(frame, deadline, fallback.nextPc, constants));
-    patched.set(pc, step);
+      (typeof normal === 'function'
+        ? normal(frame, deadline, at, constants)
+        : normal.step(frame, deadline, normal.nextPc, constants));
+    this.routes.set(pc, step);
     let active = true;
     const dispose = () => {
       if (!active) return;
       active = false;
-      for (const [entry, replacement] of patched) {
-        if (this.routes.get(entry) === replacement) this.routes.set(entry, normal);
-        this.traces.delete(entry);
-      }
+      if (this.routes.get(pc) === step) this.routes.set(pc, normal);
+      this.traces.delete(pc);
     };
-    for (const [entry, replacement] of patched) {
-      this.traces.set(entry, dispose);
-      this.routes.set(entry, replacement);
-    }
+    this.traces.set(pc, dispose);
     return {
       get active() {
         return active;
@@ -704,7 +767,8 @@ export class DirectJitSessionImpl implements DirectJitSession {
   }
 
   private detachTraces(): void {
-    for (const dispose of this.traces.values()) dispose();
+    for (const dispose of [...this.traces.values()]) dispose();
+    this.shardTraces.clear();
   }
 
   run(frame: DirectJitFrame, deadline: number): DirectJitRunResult {
@@ -2243,6 +2307,8 @@ export class DirectJitSessionImpl implements DirectJitSession {
       tail !== undefined &&
       tail.entries.length > 0 &&
       (tail.sealed === true ||
+        this.shardTraces.has(tail) ||
+        tail.entries.some((entry) => this.traces.has(entry.pcValue)) ||
         totalSize >= SHARD_CODE_BUDGET ||
         (picked.length <= this.shardSize &&
           totalSize <= SHARD_CODE_BUDGET &&
@@ -2520,6 +2586,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     if (shard.wasmCompiled === true) this.wasmStepFns.add(stepFn);
     shard.installedStep = stepFn;
     for (const entry of shard.entries) {
+      this.traces.get(entry.pcValue)?.();
       this.owners.set(entry.pcValue, shard);
       if (this.routes.get(entry.pcValue) !== stepFn) {
         this.routes.set(entry.pcValue, stepFn);

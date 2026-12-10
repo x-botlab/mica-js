@@ -797,8 +797,16 @@ export class ResidentState {
 export function residentShardProgram(
   shard: ResidentShard,
   binding: DirectJitBinding,
-  traceHead?: number,
+  traceHead?: number | ReadonlySet<number>,
 ): string[] {
+  const traceHeads =
+    traceHead === undefined
+      ? undefined
+      : typeof traceHead === 'number'
+        ? new Set([traceHead])
+        : traceHead.size > 0
+          ? traceHead
+          : undefined;
   const registers = Array.from({ length: shard.maxSlots }, (_, index) => `v${index}`);
   const stepInside = residentPcSpan(shard.entries);
   const orderedEntries = orderShardEntries(shard.entries);
@@ -814,7 +822,7 @@ export function residentShardProgram(
   const lines = [
     `function stepShard${shard.id}(F, deadline, pc, C) {`,
     ...prelude(registers),
-    ...(traceHead === undefined ? [] : [`let enterTraceHead = pc === ${traceHead};`]),
+    ...(traceHeads === undefined ? [] : ['let enterTracePc = pc;']),
     ...(state === undefined ? [] : [state.prelude(), 'try {']),
     ...(sharedPause ? ['let pauseResume = 0, pausePositive = false;'] : []),
     'while (true) {',
@@ -824,8 +832,8 @@ export function residentShardProgram(
     const fallthrough = orderedEntries[index + 1];
     lines.push(
       `case ${entry.pc}: {`,
-      ...(traceHead === entry.pcValue
-        ? [`if (!enterTraceHead) return ${traceHead}; enterTraceHead = false;`]
+      ...(traceHeads?.has(entry.pcValue)
+        ? [`if (enterTracePc !== ${entry.pc}) return ${entry.pc}; enterTracePc = NaN;`]
         : []),
       ...entry.barrier,
       ...entry.render(entry.guard, state),

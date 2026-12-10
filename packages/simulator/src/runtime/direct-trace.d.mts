@@ -12,7 +12,13 @@ export function recordWritePath(
   start: number,
   loop: boolean,
   policy?: TracePolicy,
-): (frame: DirectJitFrame, limit: number) => number;
+): ((frame: DirectJitFrame, limit: number) => number) & { writesDestination?: boolean };
+export function recordLoopPath(
+  jit: Jit,
+  frame: DirectJitFrame,
+  start: number,
+  policy?: TracePolicy,
+): ((frame: DirectJitFrame, limit: number) => number) & { writesDestination?: boolean };
 export function recordPollingPath(
   jit: Jit,
   frame: DirectJitFrame,

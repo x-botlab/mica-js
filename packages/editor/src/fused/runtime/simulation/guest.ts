@@ -633,6 +633,7 @@ export function startFusedSimulationGuest(
         loadModule,
         step,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
+        ...(request.wasmShards === undefined ? {} : { wasmShards: request.wasmShards }),
         resolveResource: resources.createScopedResolver(),
         readDisk: resources.createScopedDiskReader(),
         writeDisk: async () => {},
@@ -747,6 +748,7 @@ export function startFusedSimulationGuest(
         loadModule,
         step,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
+        ...(request.wasmShards === undefined ? {} : { wasmShards: request.wasmShards }),
         resolveResource,
         readDisk,
         ...(binaryOverrides.size === 0 ? {} : { binaryOverrides }),
@@ -854,7 +856,7 @@ export function startFusedSimulationGuest(
             scope: 'startup',
             code: 'runtime/first-step-completed',
             message: 'First fixed step completed',
-            fields: { durationMs, ...attributes },
+            fields: warmup === undefined ? { durationMs } : { durationMs, warmup },
           });
         return context.runId === undefined
           ? undefined
