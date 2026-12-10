@@ -255,6 +255,16 @@ export interface DirectJitPinSample {
   readonly status: 'valid' | 'floating';
 }
 
+/** Switched-net & pure-numeric peripheral Wasm bridge attached to a hot shard binding. */
+export interface WasmSwitchedBridge {
+  readonly writePinWasm: (pinIdx: number, handle: number, singleWrite: number) => number;
+  readonly settleFusedWasm: (time: number) => number;
+  syncIn(frame: DirectJitFrame, shardKey?: object): boolean;
+  flushOut(frame?: DirectJitFrame, invalidateSync?: boolean): void;
+  learnPinHandle(pinIdx: number, handle: number, intentObj: unknown, shardKey?: object): void;
+  takePendingError(): { readonly hasError: boolean; readonly error: unknown };
+}
+
 /** Static numeric bank layout plus runtime entry and write-publication guards. */
 export interface DirectJitBinding {
   readonly states: ReadonlyMap<string, number>;
@@ -268,6 +278,8 @@ export interface DirectJitBinding {
   readonly pc: { readonly name: string; readonly index: number };
   /** Validated synchronous functions eligible for same-frame direct calls. */
   readonly functions?: ReadonlyMap<string, Extract<DeclarationIR, { kind: 'function' }>>;
+  /** Primitive device constants folded directly instead of querying `host.read('const', ...)`. */
+  readonly constants?: ReadonlyMap<string, unknown>;
   /** Entry-blocked state slots: `beforeInstruction` hook reads. */
   readonly entryBlockedStates?: ReadonlySet<string>;
   /** Entry-blocked memory slots: self-modifying code and `beforeInstruction` hook reads. */
@@ -284,6 +296,10 @@ export interface DirectJitBinding {
   readonly host?: boolean;
   /** Emit a small set of shard functions instead of one monolithic function. */
   readonly split?: boolean;
+  /** Compile eligible looping resident shards to WebAssembly (experimental, default false). */
+  readonly wasmShards?: boolean;
+  /** Optional board-level Wasm bridge for switched nets and fused pure-numeric reactions. */
+  readonly wasmBridge?: WasmSwitchedBridge;
   /** Instructions per split shard; defaults to 48. */
   readonly shardSize?: number;
   /** Summed slot count above which `split` emits shards; defaults to 2048. */

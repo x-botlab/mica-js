@@ -1,4 +1,9 @@
-import type { DirectJitBinding, DirectJitInstruction, DirectJitPinSample } from '../types.js';
+import type {
+  DirectJitBinding,
+  DirectJitDelay,
+  DirectJitInstruction,
+  DirectJitPinSample,
+} from '../types.js';
 import type {
   MatchPatternIR,
   MemoryRefIR,
@@ -56,6 +61,7 @@ import {
   isPureEliminableOp,
   isValueUsed,
   mergeAdjacentIfs,
+  optimizeStraightLineIR,
   regionReadsSample,
 } from './analysis.js';
 import type { ResidentStateView } from './helpers.js';
@@ -92,6 +98,27 @@ export type ResolveFunction = (name: string) => {
   readonly body: Instruction;
   readonly fn?: DirectFunctionIR;
 };
+
+export interface WasmResistorSite {
+  readonly slot: number;
+  readonly pin: string;
+  readonly resistance: number;
+}
+
+export interface WasmEntrySource {
+  readonly operations: readonly OperationIR[];
+  readonly deadOps: ReadonlySet<OperationIR>;
+  readonly usedValues: UsedValueSet;
+  readonly constBools: ReadonlyMap<number, boolean>;
+  readonly constants: ReadonlyMap<number, Primitive> | undefined;
+  readonly deferPinPublish: boolean;
+  readonly singleWritePins: ReadonlySet<string>;
+  readonly hasBranchRedirect: boolean;
+  readonly requiresBatchFallback: boolean;
+  readonly delay: DirectJitDelay | undefined;
+  readonly resistorSites: ReadonlyMap<OperationIR, WasmResistorSite>;
+  readonly resolvedFunctions: ReadonlyMap<string, NonNullable<ReturnType<ResolveFunction>>>;
+}
 
 export class Instruction {
   readonly readStates = new Set<string>();
@@ -256,6 +283,7 @@ export class Instruction {
   private readonly intentResults = new Set<number>();
   private readonly uint32Results = new Set<number>();
   private readonly int32Results = new Set<number>();
+  private readonly numberResults = new Set<number>();
   private readonly pendingBarrierStates = new Map<number, number>();
   private deadOps: ReadonlySet<OperationIR> = new Set();
   private usedValues: UsedValueSet = new Set();
@@ -268,6 +296,9 @@ export class Instruction {
   private labels = 0;
   private deferPinPublish = false;
   private singleWritePins: ReadonlySet<string> = new Set();
+  wasmSource?: WasmEntrySource;
+  private wasmResistorSites?: Map<OperationIR, WasmResistorSite> | undefined;
+  private wasmResolvedFunctions?: Map<string, NonNullable<ReturnType<ResolveFunction>>> | undefined;
 
   constructor(
     private readonly binding: DirectJitBinding,
@@ -280,7 +311,7 @@ export class Instruction {
   compileFunction(constants: readonly unknown[]): unknown {
     const fn = this.fn!;
     const scalar = (type: { readonly kind: string }): boolean =>
-      type.kind === 'number' || type.kind === 'bool';
+      type.kind === 'number' || type.kind === 'bool' || type.kind === 'enum';
     if (fn.params.some(({ type }) => !scalar(type)) || (fn.returns && !scalar(fn.returns)))
       throw unsupported;
     const memo = bindingScanMemo(this.binding);
@@ -293,9 +324,10 @@ export class Instruction {
     try {
       collectLocalWriteInfo(fn.body, this.writtenLocals, this.nonBooleanWrittenLocals);
       this.constants = constantsOf(fn.body);
-      const operations = mergeAdjacentIfs(fn.body.operations, this.writtenLocals);
-      this.deadOps = findDeadStores(operations, () => false);
-      this.usedValues = findUsedValues(operations, this.deadOps);
+      const mergedOps = mergeAdjacentIfs(fn.body.operations, this.writtenLocals);
+      const { operations, forwardedReads, constBools } = optimizeStraightLineIR(mergedOps);
+      this.deadOps = findDeadStores(operations, () => false, forwardedReads);
+      this.usedValues = findUsedValues(operations, this.deadOps, constBools);
       this.dirtyStates = new Set();
       this.checkedBarrierStates = new Set();
       this.pendingBarrierStates.clear();
@@ -406,12 +438,23 @@ export class Instruction {
     this.dirtyStates = new Set([this.binding.pc.index]);
     this.checkedBarrierStates = new Set();
     this.pendingBarrierStates.clear();
-    const operations = mergeAdjacentIfs(instruction.body.operations, this.writtenLocals);
+    const captureWasm = this.binding.wasmShards === true;
+    if (captureWasm) {
+      this.wasmResistorSites = new Map();
+      this.wasmResolvedFunctions = new Map();
+    }
+    const mergedOps = mergeAdjacentIfs(instruction.body.operations, this.writtenLocals);
+    const { operations, forwardedReads, constBools } = optimizeStraightLineIR(mergedOps);
     const normalizedBody: RegionIR =
       operations === instruction.body.operations ? instruction.body : { operations };
-    this.deadOps = findDeadStores(operations, (name) => this.tracksEntryBlockedState(name));
-    this.usedValues = findUsedValues(operations, this.deadOps);
-    if (hasBranchRedirect(normalizedBody)) {
+    this.deadOps = findDeadStores(
+      operations,
+      (name) => this.tracksEntryBlockedState(name),
+      forwardedReads,
+    );
+    this.usedValues = findUsedValues(operations, this.deadOps, constBools);
+    const branchRedirect = hasBranchRedirect(normalizedBody);
+    if (branchRedirect) {
       // A redirect inside a branch terminates the instruction from a nested position, while
       // the linear operations after that branch and the tail `elapse` still belong to every
       // path that did not redirect. One labeled body plus a shared duration slot turns the
@@ -490,6 +533,24 @@ export class Instruction {
     this.residentSize = this.computeResidentSize();
     this.statements = statements;
     this.selects = selects;
+    if (captureWasm) {
+      this.wasmSource = {
+        operations,
+        deadOps: this.deadOps,
+        usedValues: this.usedValues,
+        constBools,
+        constants: this.constants,
+        deferPinPublish: this.deferPinPublish,
+        singleWritePins: this.singleWritePins,
+        hasBranchRedirect: branchRedirect,
+        requiresBatchFallback: instruction.requiresBatchFallback === true,
+        delay,
+        resistorSites: this.wasmResistorSites!,
+        resolvedFunctions: this.wasmResolvedFunctions!,
+      };
+      this.wasmResistorSites = undefined;
+      this.wasmResolvedFunctions = undefined;
+    }
     this.deferPinPublish = false;
     this.singleWritePins = new Set();
     return this;
@@ -539,6 +600,7 @@ export class Instruction {
       exitLabel: this.exitLabel,
       exitDuration: this.exitDuration,
       labels: this.labels,
+      wasmSource: this.wasmSource,
     });
     return clone;
   }
@@ -1015,6 +1077,18 @@ export class Instruction {
    * slot, because its value is only known once the instruction runs — or because evaluating
    * it can throw (`nonNull` of a known null) or allocate (`bytes`).
    */
+  private bindingConstant(name: string): number | boolean | string | undefined {
+    const value = this.binding.constants?.get(name);
+    if (
+      typeof value === 'boolean' ||
+      typeof value === 'string' ||
+      (typeof value === 'number' && Number.isFinite(value))
+    ) {
+      return value;
+    }
+    return undefined;
+  }
+
   private foldResult(operation: OperationIR): boolean {
     if (!('result' in operation)) return false;
     switch (operation.kind) {
@@ -1025,6 +1099,14 @@ export class Instruction {
         if (constant.kind === 'number' || constant.kind === 'bool')
           return this.foldConstant(operation.result, constant.value);
         return false;
+      }
+      case 'read': {
+        if (operation.resource !== 'const') return false;
+        const constant = this.bindingConstant(operation.name);
+        if (constant === undefined) return false;
+        if (typeof constant === 'boolean') this.booleanResults.add(operation.result);
+        this.ensureDynamicConstants();
+        return this.foldConstant(operation.result, constant);
       }
       case 'localRead': {
         if (this.writtenLocals.has(operation.local)) return false;
@@ -1125,7 +1207,7 @@ export class Instruction {
               }
               break;
             case 'subtract':
-              if (rightFold === 0 && leftTyped) {
+              if (rightFold === 0 && (leftTyped || this.numberResults.has(operation.left))) {
                 return this.aliasValue(operation.result, operation.left);
               }
               break;
@@ -1138,10 +1220,10 @@ export class Instruction {
               }
               break;
             case 'multiply':
-              if (rightFold === 1 && leftTyped) {
+              if (rightFold === 1 && (leftTyped || this.numberResults.has(operation.left))) {
                 return this.aliasValue(operation.result, operation.left);
               }
-              if (leftFold === 1 && rightTyped) {
+              if (leftFold === 1 && (rightTyped || this.numberResults.has(operation.right))) {
                 return this.aliasValue(operation.result, operation.right);
               }
               break;
@@ -1288,9 +1370,12 @@ export class Instruction {
 
   private foldConstant(id: number, value: Primitive): true {
     this.folded.set(id, { value, text: this.literal(value) });
-    if (typeof value === 'number' && Number.isInteger(value)) {
-      if (value >= 0 && value <= 0xffffffff) this.uint32Results.add(id);
-      if ((value | 0) === value) this.int32Results.add(id);
+    if (typeof value === 'number') {
+      this.numberResults.add(id);
+      if (Number.isInteger(value)) {
+        if (value >= 0 && value <= 0xffffffff) this.uint32Results.add(id);
+        if ((value | 0) === value) this.int32Results.add(id);
+      }
     }
     this.recordDynamicConstant(id, value);
     this.foldedOperations++;
@@ -1306,6 +1391,7 @@ export class Instruction {
     if (this.booleanResults.has(sourceId)) this.booleanResults.add(resultId);
     if (this.uint32Results.has(sourceId)) this.uint32Results.add(resultId);
     if (this.int32Results.has(sourceId)) this.int32Results.add(resultId);
+    if (this.numberResults.has(sourceId)) this.numberResults.add(resultId);
     if (this.references.has(sourceId)) this.references.add(resultId);
     if (this.intentResults.has(sourceId)) this.intentResults.add(resultId);
     this.foldedOperations++;
@@ -1418,6 +1504,15 @@ export class Instruction {
       }
       case 'read': {
         if (operation.resource !== 'state') {
+          if (operation.resource === 'const') {
+            const constant = this.bindingConstant(operation.name);
+            if (constant !== undefined) {
+              if (typeof constant === 'boolean') this.booleanResults.add(operation.result);
+              else if (typeof constant === 'number') constNumbers.set(operation.result, constant);
+              values.set(operation.result, this.literal(constant));
+              return true;
+            }
+          }
           if (this.binding.host !== true) return false;
           this.usesTime = true;
           values.set(
@@ -1491,6 +1586,11 @@ export class Instruction {
         )
           return false;
         const rSlot = this.resistorSlot(operation.to.name, resistanceValue);
+        this.wasmResistorSites?.set(operation, {
+          slot: rSlot,
+          pin: operation.to.name,
+          resistance: resistanceValue,
+        });
         this.intentResults.add(operation.result);
         values.set(
           operation.result,
@@ -1664,6 +1764,12 @@ export class Instruction {
       if (kind !== 'number' && kind !== 'bool') {
         const allowed =
           wideResults.has(operation.kind) ||
+          (kind === 'enum' &&
+            (operation.kind === 'callValue' ||
+              operation.kind === 'parameter' ||
+              (operation.kind === 'read' &&
+                operation.resource === 'const' &&
+                this.bindingConstant(operation.name) !== undefined))) ||
           (operation.kind === 'constant' &&
             (kind === 'string' || kind === 'enum' || kind === 'bytes'));
         if (!allowed) throw unsupported;
@@ -1693,6 +1799,7 @@ export class Instruction {
       case 'callValue': {
         const compiled = this.resolveFunction?.(operation.name);
         if (!compiled) throw unsupported;
+        this.wasmResolvedFunctions?.set(operation.name, compiled);
         const args = operation.args.map((arg) => {
           if (arg.kind !== 'value') throw unsupported;
           return this.value(arg.value);
@@ -1767,6 +1874,13 @@ export class Instruction {
       }
       case 'read':
         if (operation.resource !== 'state') {
+          if (operation.resource === 'const') {
+            const constant = this.bindingConstant(operation.name);
+            if (constant !== undefined) {
+              assign(this.literal(constant));
+              break;
+            }
+          }
           this.requireHost();
           this.usesTime = true;
           assign(
@@ -1806,7 +1920,12 @@ export class Instruction {
         if (!operator) throw unsupported;
         assign(`(${operator}${this.value(operation.value)})`);
         if (operation.operator === 'not') this.booleanResults.add(operation.result);
-        else if (operation.operator === 'bitNot') this.int32Results.add(operation.result);
+        else {
+          this.numberResults.add(operation.result);
+          if (operation.operator === 'bitNot') {
+            this.int32Results.add(operation.result);
+          }
+        }
         break;
       }
       case 'binary': {
@@ -1815,6 +1934,9 @@ export class Instruction {
         const left = this.value(operation.left);
         const right = this.value(operation.right);
         if (comparisons.has(operation.operator)) this.booleanResults.add(operation.result);
+        else if (operation.operator !== 'concat') {
+          this.numberResults.add(operation.result);
+        }
         // Byte sequences and intents compare by content in the generic host; `===` would
         // compare identity and silently change the result.
         if (
@@ -1939,6 +2061,11 @@ export class Instruction {
           folded.value <= 1_000_000_000
         ) {
           const rSlot = this.resistorSlot(operation.to.name, folded.value);
+          this.wasmResistorSites?.set(operation, {
+            slot: rSlot,
+            pin: operation.to.name,
+            resistance: folded.value,
+          });
           assign(
             `(R[${rSlot}] ?? (R[${rSlot}] = ${this.pureHostRef('F.host.resistor')}(${this.capture(operation.to.name)}, ${folded.text})))`,
           );
@@ -1994,6 +2121,7 @@ export class Instruction {
       case 'now':
         // The frame clock already holds this board time; host.now() would lag it.
         this.usesTime = true;
+        this.numberResults.add(operation.result);
         assign(this.timeRef());
         break;
       case 'random':
@@ -2041,6 +2169,7 @@ export class Instruction {
       case 'load8': {
         this.uint32Results.add(operation.result);
         this.int32Results.add(operation.result);
+        this.numberResults.add(operation.result);
         const memory = `M[${this.memory(operation)}]`;
         const foldedOffset = this.folded.get(operation.offset);
         if (
@@ -2079,6 +2208,7 @@ export class Instruction {
       case 'load16be': {
         this.uint32Results.add(operation.result);
         this.int32Results.add(operation.result);
+        this.numberResults.add(operation.result);
         const index = this.memory(operation);
         const memory = `M[${index}]`;
         const little = operation.kind.endsWith('le') ? 'true' : 'false';
@@ -2088,6 +2218,7 @@ export class Instruction {
       case 'load32le':
       case 'load32be': {
         this.uint32Results.add(operation.result);
+        this.numberResults.add(operation.result);
         const index = this.memory(operation);
         const memory = `M[${index}]`;
         const little = operation.kind.endsWith('le') ? 'true' : 'false';
@@ -2700,6 +2831,10 @@ export class Instruction {
         case 'field':
         case 'index':
         case 'bytes':
+        case 'combineIntents':
+          break;
+        case 'resistor':
+          if (op.to.kind !== 'pin') throw unsupported;
           break;
         case 'refEqual':
           if (op.left.kind === 'parameter' || op.right.kind === 'parameter') throw unsupported;
@@ -2709,8 +2844,10 @@ export class Instruction {
           if (!this.locals.has(op.local)) throw unsupported;
           break;
         case 'read':
-          if (op.resource !== 'state') this.requireHost();
-          else if (!validIndex(this.binding.states.get(op.name))) throw unsupported;
+          if (op.resource !== 'state') {
+            if (op.resource !== 'const' || this.bindingConstant(op.name) === undefined)
+              this.requireHost();
+          } else if (!validIndex(this.binding.states.get(op.name))) throw unsupported;
           break;
         case 'write': {
           const index = this.binding.states.get(op.name);

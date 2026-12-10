@@ -276,8 +276,11 @@ export class Emitter {
   protected ref(ref: PinRefIR | MemoryRefIR): string {
     return ref.kind === 'parameter' ? `args[${ref.index}]` : this.capture(ref.name);
   }
+  protected val(id: number): string {
+    return value(id);
+  }
   protected boolTest(id: number): string {
-    const slot = value(id);
+    const slot = this.val(id);
     return this.knownBooleans.has(id)
       ? slot
       : `(typeof ${slot} === "boolean" ? ${slot} : H.checkBoolean(${slot}))`;
@@ -333,6 +336,10 @@ export class Emitter {
     );
   }
 
+  protected simpleValueExpr(region: ValueRegionIR): string | undefined {
+    return this.simpleValueRegion(region);
+  }
+
   private simpleValueRegion(region: ValueRegionIR): string | undefined {
     if (this.captureMetadata) return undefined;
     const ops = region.body.operations;
@@ -370,7 +377,7 @@ export class Emitter {
 
     const exprs = new Map<number, string>();
     const localTypes = new Map<number, ValueTypeIR>();
-    const resolve = (id: number): string => exprs.get(id) ?? value(id);
+    const resolve = (id: number): string => exprs.get(id) ?? this.val(id);
     const unaryOps: Record<string, string> = {
       positive: '+',
       negate: '-',
@@ -481,7 +488,7 @@ export class Emitter {
   }
 
   protected argument(argument: ArgumentIR): string {
-    return argument.kind === 'value' ? value(argument.value) : this.ref(argument);
+    return argument.kind === 'value' ? this.val(argument.value) : this.ref(argument);
   }
 
   private constant(constant: ConstantIR): unknown {
@@ -575,9 +582,9 @@ export class Emitter {
         type.kind === 'bool' ||
         type.kind === 'enum')
     ) {
-      return `(${value(left)} === ${value(right)})`;
+      return `(${this.val(left)} === ${this.val(right)})`;
     }
-    return `H.equalValues(${value(left)}, ${value(right)})`;
+    return `H.equalValues(${this.val(left)}, ${this.val(right)})`;
   }
 
   protected operation(
@@ -676,7 +683,7 @@ export class Emitter {
         const operators = { positive: '+', negate: '-', not: '!', bitNot: '~' };
         const operator = operators[operation.operator];
         if (!operator) throw new TypeError('Unknown unary operator');
-        assign(`(${operator}${value(operation.value)})`);
+        assign(`(${operator}${this.val(operation.value)})`);
         break;
       }
       case 'binary': {
@@ -687,14 +694,16 @@ export class Emitter {
         } else {
           const operator = binaryOperators[operation.operator];
           if (!operator) throw new TypeError('Unknown binary operator');
-          assign(`(${value(operation.left)} ${operator} ${value(operation.right)})`);
+          assign(`(${this.val(operation.left)} ${operator} ${this.val(operation.right)})`);
         }
         break;
       }
       case 'numeric': {
         if (!numericBuiltins.has(operation.builtin)) throw new TypeError('Unknown numeric builtin');
         const receiver = numberBuiltins.has(operation.builtin) ? 'Number' : 'Math';
-        assign(`${receiver}.${operation.builtin}(${operation.args.map(value).join(', ')})`);
+        assign(
+          `${receiver}.${operation.builtin}(${operation.args.map((id) => this.val(id)).join(', ')})`,
+        );
         break;
       }
       case 'record':
@@ -704,52 +713,52 @@ export class Emitter {
           )
         ) {
           assign(
-            `Object.freeze({ ${operation.fields.map((field) => `${field.name}: ${value(field.value)}`).join(', ')} })`,
+            `Object.freeze({ ${operation.fields.map((field) => `${field.name}: ${this.val(field.value)}`).join(', ')} })`,
           );
           break;
         }
         assign(
-          `H.createRecord([${operation.fields.map((field) => `[${this.capture(field.name)}, ${value(field.value)}]`).join(', ')}])`,
+          `H.createRecord([${operation.fields.map((field) => `[${this.capture(field.name)}, ${this.val(field.value)}]`).join(', ')}])`,
         );
         break;
       case 'field':
         if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(operation.field)) {
-          assign(`${value(operation.value)}.${operation.field}`);
+          assign(`${this.val(operation.value)}.${operation.field}`);
           break;
         }
-        assign(`${value(operation.value)}[${this.capture(operation.field)}]`);
+        assign(`${this.val(operation.value)}[${this.capture(operation.field)}]`);
         break;
       case 'bytes':
-        assign(`H.createBytes([${operation.elements.map(value).join(', ')}])`);
+        assign(`H.createBytes([${operation.elements.map((id) => this.val(id)).join(', ')}])`);
         break;
       case 'length':
-        assign(`${value(operation.value)}.length`);
+        assign(`${this.val(operation.value)}.length`);
         break;
       case 'index':
-        assign(`H.readIndex(${value(operation.value)}, ${value(operation.index)})`);
+        assign(`H.readIndex(${this.val(operation.value)}, ${this.val(operation.index)})`);
         break;
       case 'optional':
-        assign(value(operation.value));
+        assign(this.val(operation.value));
         break;
       case 'isNone':
-        assign(`(${value(operation.value)} === null)`);
+        assign(`(${this.val(operation.value)} === null)`);
         break;
       case 'nonNull':
-        assign(`H.nonNull(${value(operation.value)})`);
+        assign(`H.nonNull(${this.val(operation.value)})`);
         break;
       case 'localRead':
         assign(local(operation.local));
         break;
       case 'local':
-        this.line(`let ${local(operation.local)} = ${value(operation.initial)};`);
+        this.line(`let ${local(operation.local)} = ${this.val(operation.initial)};`);
         break;
       case 'localWrite':
-        this.line(`${local(operation.local)} = ${value(operation.value)};`);
+        this.line(`${local(operation.local)} = ${this.val(operation.value)};`);
         break;
       case 'write': {
         const directIndex = this.directBindingFor?.('state', operation.name);
         const bound = this.boundName(operation.name);
-        const val = value(operation.value);
+        const val = this.val(operation.value);
         if (directIndex !== undefined && bound) {
           const valueType = this.types.get(operation.value);
           const maybeObject =
@@ -771,7 +780,7 @@ export class Emitter {
       case 'load16be':
       case 'load32le':
       case 'load32be': {
-        const off = value(operation.offset);
+        const off = this.val(operation.offset);
         const directIndex =
           operation.memory.kind === 'memory'
             ? this.directBindingFor?.('memory', operation.memory.name)
@@ -806,8 +815,8 @@ export class Emitter {
       case 'store16be':
       case 'store32le':
       case 'store32be': {
-        const off = value(operation.offset);
-        const val = value(operation.value);
+        const off = this.val(operation.offset);
+        const val = this.val(operation.value);
         const directIndex =
           operation.memory.kind === 'memory'
             ? this.directBindingFor?.('memory', operation.memory.name)
@@ -828,8 +837,8 @@ export class Emitter {
         const bound = this.boundRef('memory', operation.memory);
         assign(
           bound
-            ? `${bound}.copy(${value(operation.offset)}, ${value(operation.length)})`
-            : `host.copyBytes(${this.ref(operation.memory)}, ${value(operation.offset)}, ${value(operation.length)})`,
+            ? `${bound}.copy(${this.val(operation.offset)}, ${this.val(operation.length)})`
+            : `host.copyBytes(${this.ref(operation.memory)}, ${this.val(operation.offset)}, ${this.val(operation.length)})`,
         );
         break;
       }
@@ -864,8 +873,8 @@ export class Emitter {
         }
         assign(
           bound
-            ? `${bound}.resistor(${value(operation.resistance)})`
-            : `host.resistor(${this.ref(operation.to)}, ${value(operation.resistance)})`,
+            ? `${bound}.resistor(${this.val(operation.resistance)})`
+            : `host.resistor(${this.ref(operation.to)}, ${this.val(operation.resistance)})`,
         );
         break;
       }
@@ -879,11 +888,11 @@ export class Emitter {
             operation.values.length === 1 &&
             this.hoistedConstResistors.has(operation.values[0]!)
           ) {
-            assign(value(operation.values[0]!));
+            assign(this.val(operation.values[0]!));
             break;
           }
         }
-        assign(`H.combineIntents([${operation.values.map(value).join(', ')}])`);
+        assign(`H.combineIntents([${operation.values.map((id) => this.val(id)).join(', ')}])`);
         break;
       case 'refEqual':
         assign(`(${this.ref(operation.left)} === ${this.ref(operation.right)})`);
@@ -894,15 +903,15 @@ export class Emitter {
             ? this.directBindingFor?.('pin', operation.pin.name)
             : undefined;
         if (directIndex !== undefined) {
-          const val = value(operation.value);
+          const val = this.val(operation.value);
           this.line(
             `if (DP !== undefined && DP[${directIndex}] !== undefined) { if (DP[${directIndex}].intent !== ${val}) { DP[${directIndex}].intent = ${val}; D.markPin(DPS[${directIndex}]); } } else R[${directIndex}].intent(${val});`,
           );
           break;
         }
         const bound = this.boundRef('pin', operation.pin);
-        if (bound) this.line(`${bound}.intent(${value(operation.value)});`);
-        else this.line(`host.intent(${this.ref(operation.pin)}, ${value(operation.value)});`);
+        if (bound) this.line(`${bound}.intent(${this.val(operation.value)});`);
+        else this.line(`host.intent(${this.ref(operation.pin)}, ${this.val(operation.value)});`);
         break;
       }
       case 'call':
@@ -917,7 +926,7 @@ export class Emitter {
         break;
       }
       case 'send':
-        this.line(`host.send(${this.capture(operation.channel)}, ${value(operation.value)});`);
+        this.line(`host.send(${this.capture(operation.channel)}, ${this.val(operation.value)});`);
         break;
       case 'notify':
         this.line(`host.notify(${this.capture(operation.notification)});`);
@@ -946,7 +955,7 @@ export class Emitter {
                 ? createEnum(pattern.name, pattern.member)
                 : pattern.value;
           this.block(
-            `${index ? 'else if' : 'if'} (H.equalValues(${value(operation.value)}, ${this.capture(constant)}))`,
+            `${index ? 'else if' : 'if'} (H.equalValues(${this.val(operation.value)}, ${this.capture(constant)}))`,
             () => {
               this.region(arm.body, [...path, 'arms', index, 'body'], output);
             },
@@ -1029,7 +1038,7 @@ export class Emitter {
       case 'wait':
       case 'elapse': {
         const duration = `duration${this.serial++}`;
-        this.line(`const ${duration} = H.checkDuration(${value(operation.duration)});`);
+        this.line(`const ${duration} = H.checkDuration(${this.val(operation.duration)});`);
         this.suspension(position);
         const signal = `yield { kind: ${JSON.stringify(operation.kind === 'wait' ? 'ticks' : 'elapse')}, duration: ${duration} };`;
         if (operation.kind === 'elapse') this.line(`if (${duration} !== 0) ${signal}`);
@@ -1044,7 +1053,7 @@ export class Emitter {
       case 'redirect':
         this.suspension(position);
         this.line(
-          `yield { kind: "redirect", pc: H.checkPc(${value(operation.target)}), delay: H.checkDuration(${value(operation.delay)}) };`,
+          `yield { kind: "redirect", pc: H.checkPc(${this.val(operation.target)}), delay: H.checkDuration(${this.val(operation.delay)}) };`,
         );
         this.line('return;');
         break;
@@ -1057,7 +1066,7 @@ export class Emitter {
         this.line('return;');
         break;
       case 'returnValue':
-        this.line(`return ${value(operation.value)};`);
+        this.line(`return ${this.val(operation.value)};`);
         break;
       case 'break':
         this.line('break;');
@@ -1067,7 +1076,7 @@ export class Emitter {
         break;
       case 'yield':
         if (!output) throw new TypeError('Value-region yield is outside a value region');
-        this.line(`${output.slot} = ${value(operation.value)};`);
+        this.line(`${output.slot} = ${this.val(operation.value)};`);
         this.line(`break ${output.label};`);
         break;
       default:

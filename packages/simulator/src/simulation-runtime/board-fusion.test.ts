@@ -2261,4 +2261,125 @@ describe('RFC 0031 Phase 3 synchronous propagation & SCC fusion', () => {
     off.dispose();
     on.dispose();
   });
+
+  it('validates BoardOptions.wasmShards and matches boardFusion results', () => {
+    const mcu = createDeviceBuilder({ name: 'WasmMcu' });
+    mcu.state({ name: 'pc', type: types.number, initial: 0 });
+    mcu.state({ name: 'cnt', type: types.number, initial: 0 });
+    mcu.state({ name: 'bit', type: types.bool, initial: false });
+    mcu.memory({ name: 'code', length: 16 });
+    mcu.pin({ name: 'clk', low: 0.8, high: 2.0 });
+    mcu.pin({ name: 'vdd' });
+    mcu.pin({ name: 'vss' });
+
+    const dev = createDeviceBuilder({ name: 'WasmDev' });
+    dev.state({ name: 'edges', type: types.number, initial: 0 });
+    dev.pin({ name: 'clk', low: 0.8, high: 2.0 });
+    dev.reaction(
+      {
+        name: 'onClkRise',
+        sourcePath: ['clk', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'previous',
+        current: 'current',
+        captures: [],
+      },
+      {},
+      (b, bindings) => {
+        b.if(
+          b.and(b.equal(types.logic, bindings.previous, types.logic.members.low), (rhs) =>
+            rhs.equal(types.logic, bindings.current, types.logic.members.high),
+          ),
+          (t) => {
+            t.writeState(
+              'edges',
+              t.add(t.readState('edges', types.number), t.constant(types.number, 1)),
+            );
+          },
+        );
+      },
+    );
+
+    const translate: JitTranslate = ({ pc }, block) => {
+      if (pc === 0) {
+        block.instruction({ pc: 0, nextPc: 1 }, (b) => {
+          const bit = b.readState('bit', types.bool);
+          const nextBit = b.not(bit);
+          b.writeState('bit', nextBit);
+          const out = b.select(
+            types.intent,
+            nextBit,
+            (y) => y.combineIntents(y.resistor(y.pin('vdd'), y.constant(types.number, 25))),
+            (n) => n.combineIntents(n.resistor(n.pin('vss'), n.constant(types.number, 25))),
+          );
+          b.writeIntent('clk', out);
+          b.elapse(10);
+        });
+      } else {
+        block.instruction({ pc: 1, nextPc: 0 }, (b) => {
+          b.writeState('cnt', b.add(b.readState('cnt', types.number), b.constant(types.number, 1)));
+          b.elapse(10);
+        });
+      }
+      return block.finish();
+    };
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'mcu',
+        model: mcu.finish(),
+        create: (ctx) => {
+          const reg = ctx.attachJit({ entry: 'cpu', code: 'code', pc: 'pc', translate });
+          return { sync() {}, dispose: () => reg.dispose() };
+        },
+      },
+      { id: 'dev', model: dev.finish(), create: () => ({ sync() {}, dispose() {} }) },
+    ]);
+    const desc = {
+      instances: [
+        { id: 'mcu', type: 'mcu' },
+        { id: 'dev', type: 'dev' },
+      ],
+      nets: [
+        { id: 'vdd', voltage: 3.3, pins: [{ instance: 'mcu', pin: 'vdd' }] },
+        { id: 'vss', voltage: 0, pins: [{ instance: 'mcu', pin: 'vss' }] },
+        {
+          id: 'clk',
+          pins: [
+            { instance: 'mcu', pin: 'clk' },
+            { instance: 'dev', pin: 'clk' },
+          ],
+        },
+      ],
+    };
+
+    expect(() => createBoard(lib, desc, { wasmShards: 'yes' as unknown as boolean })).toThrowError(
+      SimulationError,
+    );
+
+    const jsBoard = createBoard(lib, desc, {
+      execution: 'throughput',
+      boardFusion: true,
+      wasmShards: false,
+    });
+    const wasmBoard = createBoard(lib, desc, {
+      execution: 'throughput',
+      boardFusion: true,
+      wasmShards: true,
+    });
+    expect((jsBoard as unknown as { wasmShards: boolean }).wasmShards).toBe(false);
+    expect((wasmBoard as unknown as { wasmShards: boolean }).wasmShards).toBe(true);
+
+    jsBoard.runUntil(200);
+    wasmBoard.runUntil(200);
+
+    const [jsMcu, jsDev] = (jsBoard as unknown as { instances: readonly Instance[] }).instances;
+    const [wMcu, wDev] = (wasmBoard as unknown as { instances: readonly Instance[] }).instances;
+    expect(wMcu!.states.get('cnt')).toBe(jsMcu!.states.get('cnt'));
+    expect(wDev!.states.get('edges')).toBe(jsDev!.states.get('edges'));
+    expect(wDev!.states.get('edges')).toBeGreaterThan(0);
+
+    jsBoard.dispose();
+    wasmBoard.dispose();
+  });
 });

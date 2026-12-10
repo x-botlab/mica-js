@@ -562,8 +562,18 @@ describe('two-tier Direct promotion', () => {
   it('leaves a statically rejected promoted PC on the generic path', () => {
     const translate: JitTranslate = (_input, block) => {
       block.instruction({ pc: 0, nextPc: 0 }, (body) => {
-        body.call('bump');
-        body.elapse(1);
+        const done = body.local(types.bool, body.constant(types.bool, false));
+        body.while(
+          (test) => test.not(test.getLocal(done)),
+          (loop) => {
+            loop.setLocal(done, loop.constant(types.bool, true));
+            loop.writeState(
+              'calls',
+              loop.add(loop.readState('calls', types.number), loop.constant(types.number, 1)),
+            );
+            loop.elapse(1);
+          },
+        );
       });
       return block.finish();
     };
@@ -571,20 +581,12 @@ describe('two-tier Direct promotion', () => {
       name: 'RejectedDirect',
       translate,
       directTier: { promoteAfter: 1 },
-      configure: (builder) => {
-        builder.fn({ name: 'bump', params: [] }, (body) => {
-          body.writeState(
-            'calls',
-            body.add(body.readState('calls', types.number), body.constant(types.number, 1)),
-          );
-        });
-      },
     });
     try {
       harness.board.runUntil(5);
       const stats = directJitStats(harness.jit)!;
-      // The base-model function is valid IR for the interpreter but not in the Direct
-      // binding's function table, so the promoted entry is rejected once and stays generic.
+      // A while loop with suspension is valid IR for the interpreter but statically declined
+      // by Direct JIT, so the promoted entry is rejected once and stays generic.
       expect(harness.instance.states.get('calls')).toBe(5);
       expect(harness.board.status).toBe('ready');
       expect(stats.directPromotions).toBe(1);

@@ -284,4 +284,74 @@ export type ModelFactory<
   B = unknown,
 > = (context: ModelContext<C, P, E>) => ModelInstance<M, B>;
 
+/** Sub-device registration entry within a composite board blueprint. */
+export interface CompositeBoardDeviceEntry {
+  readonly ir: DeviceIR;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  readonly create?: (context: any) => any;
+}
+
+/** Sub-device instance instantiated inside a composite board blueprint. */
+export interface CompositeBoardInstanceSpec {
+  readonly id: string;
+  readonly device: string;
+  readonly props?: Readonly<Record<string, unknown>>;
+}
+
+/** Endpoint reference `(instance, pin)` inside a composite board blueprint. */
+export interface CompositeBoardNetPin {
+  readonly instance: string;
+  readonly pin: string;
+}
+
+/** Electrical net inside a composite board blueprint. */
+export interface CompositeBoardNetSpec {
+  readonly name: string;
+  readonly pins: readonly CompositeBoardNetPin[];
+  readonly reference?: { readonly voltage: number };
+}
+
+/** Flattenable discrete board netlist produced by a composite board's `compose` hook. */
+export interface CompositeBoardBlueprint {
+  readonly devices: Readonly<Record<string, CompositeBoardDeviceEntry>>;
+  readonly instances: readonly CompositeBoardInstanceSpec[];
+  readonly nets: readonly CompositeBoardNetSpec[];
+  readonly externalPins?: Readonly<Record<string, CompositeBoardNetPin>>;
+}
+
+/** Coordinator handle to one instantiated sub-device model inside a composite board. */
+export interface CompositeSubModelHandle {
+  readonly id: string;
+  readonly methods: Readonly<Record<string, (params?: Value) => Value>>;
+  onEvent(name: string, listener: (payload: Value) => void): Disposable;
+}
+
+/** Coordinator context passed to `CompositeBoardDefinition.bind`. */
+export interface CompositeOuterContext<
+  P extends object = object,
+  E extends Readonly<Record<string, Value>> = Readonly<Record<string, Value>>,
+> {
+  readonly props: Readonly<P>;
+  readonly events: ModelEvents<E>;
+  readonly subModels: Readonly<Record<string, CompositeSubModelHandle>>;
+}
+
+/** Live outer adapter returned by `CompositeBoardDefinition.bind`. */
+export interface CompositeOuterAdapter<M extends Methods = Methods> {
+  readonly methods: M;
+  dispose?(): void;
+}
+
+/** Authoring contract exported as `composite` by a `model.kind: "composite"` device package. */
+export interface CompositeBoardDefinition<
+  P extends object = Readonly<Record<string, unknown>>,
+  E extends Readonly<Record<string, Value>> = Readonly<Record<string, Value>>,
+  M extends Methods = Methods,
+> {
+  readonly kind: 'composite';
+  readonly pins?: readonly string[];
+  compose(props: Readonly<P>): CompositeBoardBlueprint;
+  bind(context: CompositeOuterContext<P, E>): CompositeOuterAdapter<M>;
+}
+
 export type { Value, ValueType };

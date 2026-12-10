@@ -12,12 +12,12 @@ import { Emitter } from '@mica-js/core/lifecycle';
 import type { Event } from '@mica-js/core/lifecycle';
 import type { DeviceRegistry, FusedDocument, PackageFiles, Value } from '@mica-js/document/fused';
 import { SimulationError, createBoard, createDeviceLibrary } from '@mica-js/simulator';
-import type {
-  Board,
-  BoardDescription,
-  DeviceContext,
-  DeviceLibraryEntry,
-} from '@mica-js/simulator';
+import type { Board, DeviceLibraryEntry } from '@mica-js/simulator';
+import {
+  CompositeFlattenError,
+  buildFlattenedBoardPlan,
+  type CompositeAttachment,
+} from './composite.js';
 import { diagnostic } from './diagnostics.js';
 import type { DiagnosticSink, RuntimeDiagnostic } from './diagnostics.js';
 import { ModelBinding, ModelDisconnectedError, ModelFault } from './models.js';
@@ -70,6 +70,11 @@ export interface HeadlessRuntimeOptions {
   readonly batchExecution?: boolean;
   /** Synchronous lockstep physics world hooks for 3D co-simulation (RFC 0032). */
   readonly physics?: HeadlessRuntimePhysicsHooks;
+  /**
+   * Explicit simulator Wasm hot-shard & switched-bridge switch; omitted uses the board default.
+   * Validated before preparation, forwarded to every board this session creates and kept across reset.
+   */
+  readonly wasmShards?: boolean;
 }
 
 export interface RuntimeState {
@@ -131,75 +136,99 @@ const DISCONNECTED = 'model/disconnected';
 class Session {
   readonly board: Board;
   readonly #bindings = new Map<string, ModelBinding>();
+  readonly #compositeBindings: ModelBinding[] = [];
+  readonly #subInstanceToOuter: ReadonlyMap<string, string>;
 
   constructor(prepared: PreparedSession, hooks: SessionHooks) {
-    const pending = new Map<string, ModelBinding[]>();
-    for (const instance of prepared.instances) {
+    const directBindings = new Map<string, ModelBinding>();
+    const createBinding = (
+      instance: PreparedSession['instances'][number],
+      factory?: import('./models.js').FusedModelFactory,
+    ): ModelBinding => {
       const device = prepared.devices.get(instance.deviceId);
       const definition = device?.package.manifest.model;
-      if (device?.model === undefined || definition === undefined) {
-        continue;
+      if (definition === undefined) {
+        throw new Error(`Missing model manifest for "${instance.deviceId}"`);
       }
       const physics = hooks.physics?.getBridge(instance.instanceId);
-      const binding = new ModelBinding({
+      return new ModelBinding({
         instanceId: instance.instanceId,
         methods: definition.methods ?? {},
         events: definition.events ?? {},
         types: definition.types ?? {},
         props: instance.props,
-        factory: device.model.create,
+        ...(factory === undefined ? {} : { factory }),
         report: hooks.report,
         blocked: hooks.blocked,
         now: hooks.now,
         ...(hooks.observer === undefined ? {} : { observer: hooks.observer }),
         ...(physics === undefined ? {} : { physics }),
       });
-      this.#bindings.set(instance.instanceId, binding);
-      const queue = pending.get(instance.deviceId);
-      if (queue === undefined) {
-        pending.set(instance.deviceId, [binding]);
-      } else {
-        queue.push(binding);
-      }
-    }
+    };
 
-    const entries: DeviceLibraryEntry[] = [];
-    for (const [deviceId, device] of prepared.devices) {
-      if (device.model === undefined) {
+    for (const instance of prepared.instances) {
+      const device = prepared.devices.get(instance.deviceId);
+      const model = device?.model;
+      if (model === undefined || model.kind !== 'device') {
         continue;
       }
-      entries.push({
-        id: deviceId,
-        model: device.model.ir,
-        create: (context: DeviceContext) => {
-          // The board creates instances in description order, which is document order, so each
-          // device type consumes its prepared bindings in the same order.
-          const binding = pending.get(deviceId)?.shift();
-          if (binding === undefined) {
-            throw new Error(`Unexpected model factory call for "${deviceId}"`);
-          }
-          return binding.create(context);
-        },
-      });
+      const binding = createBinding(instance, model.create);
+      this.#bindings.set(instance.instanceId, binding);
+      directBindings.set(instance.instanceId, binding);
     }
 
-    const description: BoardDescription = {
-      instances: prepared.instances.map((instance) => ({
-        id: instance.instanceId,
-        type: instance.deviceId,
-        props: { ...instance.boardProps },
-      })),
-      nets: prepared.nets.map((net) => ({
-        id: net.id,
-        pins: net.pins.map((pin) => ({ instance: pin.instance, pin: pin.pin })),
-        ...(net.voltage === undefined ? {} : { voltage: net.voltage }),
-      })),
-    };
-    this.board = createBoard(
-      createDeviceLibrary(entries),
-      description,
-      hooks.batchExecution === undefined ? {} : { batchExecution: hooks.batchExecution },
-    );
+    const plan = buildFlattenedBoardPlan(prepared, directBindings, (instance) => {
+      const binding = createBinding(instance);
+      this.#bindings.set(instance.instanceId, binding);
+      this.#compositeBindings.push(binding);
+      return binding;
+    });
+    this.#subInstanceToOuter = plan.subInstanceToOuter;
+
+    try {
+      this.board = createBoard(
+        createDeviceLibrary(plan.entries as DeviceLibraryEntry[]),
+        plan.description,
+        {
+          ...(hooks.batchExecution === undefined ? {} : { batchExecution: hooks.batchExecution }),
+          ...(hooks.wasmShards === undefined ? {} : { wasmShards: hooks.wasmShards }),
+        },
+      );
+    } catch (cause) {
+      if (cause instanceof SimulationError && cause.diagnostic.instanceId !== undefined) {
+        const mapped = plan.subInstanceToOuter.get(cause.diagnostic.instanceId);
+        if (mapped !== undefined) {
+          throw new SimulationError({ ...cause.diagnostic, instanceId: mapped });
+        }
+      }
+      throw cause;
+    }
+
+    try {
+      for (const attachment of plan.compositeAttachments as readonly CompositeAttachment[]) {
+        attachment.binding.attachComposite((events) =>
+          attachment.definition.bind({
+            props: attachment.instance.props,
+            events,
+            subModels: attachment.subModels,
+          }),
+        );
+        attachment.flushStartupEvents();
+      }
+    } catch (cause) {
+      try {
+        this.disposeOuterBindings();
+      } catch {
+        /* Preserve the primary attachment error. */
+      }
+      try {
+        this.board.dispose();
+      } catch {
+        /* Preserve the primary attachment error. */
+      }
+      this.invalidate();
+      throw cause;
+    }
   }
 
   binding(instanceId: string): ModelBinding | undefined {
@@ -212,11 +241,23 @@ class Session {
     }
   }
 
+  outerInstanceId(instanceId: string | undefined): string | undefined {
+    if (instanceId === undefined) return undefined;
+    return this.#subInstanceToOuter.get(instanceId) ?? instanceId;
+  }
+
+  disposeOuterBindings(): void {
+    for (const binding of this.#compositeBindings) {
+      binding.dispose();
+    }
+  }
+
   invalidate(): void {
     for (const binding of this.#bindings.values()) {
       binding.invalidate();
     }
     this.#bindings.clear();
+    this.#compositeBindings.length = 0;
   }
 }
 
@@ -227,6 +268,7 @@ interface SessionHooks {
   readonly now: () => TimePs;
   readonly batchExecution?: boolean;
   readonly physics?: HeadlessRuntimePhysicsHooks;
+  readonly wasmShards?: boolean;
 }
 
 class HeadlessRuntimeImpl implements HeadlessRuntime {
@@ -234,6 +276,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   readonly #step: number;
   readonly #batchExecution: boolean | undefined;
   readonly #physics: HeadlessRuntimePhysicsHooks | undefined;
+  readonly #wasmShards: boolean | undefined;
   readonly #onModelEvent: ((event: RuntimeModelEvent) => void) | undefined;
   readonly #onDiagnostic: DiagnosticSink | undefined;
   readonly #writeDisk: DiskWriter | undefined;
@@ -255,11 +298,13 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     options: HeadlessRuntimeOptions,
     step: number,
     batchExecution: boolean | undefined,
+    wasmShards: boolean | undefined,
   ) {
     this.#prepared = prepared;
     this.#step = step;
     this.#batchExecution = batchExecution;
     this.#physics = options.physics;
+    this.#wasmShards = wasmShards;
     this.#onModelEvent = options.onModelEvent;
     this.#onDiagnostic = options.onDiagnostic;
     this.#writeDisk = options.writeDisk;
@@ -343,12 +388,15 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       // The board owns the adapters, so it disposes the models before the clients go stale.
       let cleanup: FusedRuntimeError | undefined;
       try {
+        previous.disposeOuterBindings();
         previous.board.dispose();
       } catch (cause) {
+        const rawInstanceId =
+          cause instanceof SimulationError ? cause.diagnostic.instanceId : undefined;
         cleanup = new FusedRuntimeError(
           'runtime/model-failed',
           `Board cleanup failed during reset: ${messageOf(cause)}`,
-          cause instanceof SimulationError ? cause.diagnostic.instanceId : undefined,
+          previous.outerInstanceId(rawInstanceId),
         );
       } finally {
         previous.invalidate();
@@ -388,13 +436,17 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     const problems: RuntimeDiagnostic[] = [];
     if (session !== undefined) {
       try {
+        session.disposeOuterBindings();
         session.board.dispose();
       } catch (cause) {
         const fault = modelFaultOf(cause);
+        const rawInstanceId =
+          cause instanceof SimulationError ? cause.diagnostic.instanceId : undefined;
         problems.push(
           diagnostic(
             fault?.code ?? 'runtime/model-failed',
             `Board cleanup failed: ${messageOf(cause)}`,
+            session.outerInstanceId(rawInstanceId),
           ),
         );
       }
@@ -476,8 +528,16 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         now: () => timePs(this.#session?.board.time ?? 0),
         ...(this.#batchExecution === undefined ? {} : { batchExecution: this.#batchExecution }),
         ...(this.#physics === undefined ? {} : { physics: this.#physics }),
+        ...(this.#wasmShards === undefined ? {} : { wasmShards: this.#wasmShards }),
         ...(this.#onModelEvent === undefined ? {} : { observer: this.#onModelEvent }),
       });
+    } catch (cause) {
+      if (cause instanceof CompositeFlattenError) {
+        const error = new FusedRuntimeError(cause.code, cause.message, cause.instanceId);
+        this.#report(diagnostic(error.code, error.message, error.instanceId));
+        throw error;
+      }
+      throw cause;
     } finally {
       this.#modelInputAllowed = false;
     }
@@ -626,11 +686,12 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       fault !== undefined && fault.code.startsWith('physics/')
         ? fault.code
         : physicsErrorCode(cause);
-    const instanceId =
+    const rawInstanceId =
       board?.instanceId ??
       (typeof (cause as { instanceId?: unknown })?.instanceId === 'string'
         ? (cause as { instanceId: string }).instanceId
         : undefined);
+    const instanceId = this.#session?.outerInstanceId(rawInstanceId) ?? rawInstanceId;
     const detail =
       board === undefined
         ? messageOf(cause)
@@ -839,19 +900,28 @@ function physicsErrorCode(cause: unknown): string | undefined {
  * any model factory when the document, a package, the topology, a resource or a model interface is
  * invalid.
  */
+function readOptionalBooleanOption(
+  options: HeadlessRuntimeOptions,
+  key: 'batchExecution' | 'wasmShards',
+): boolean | undefined {
+  if (!Object.hasOwn(options, key)) return undefined;
+  const value = options[key];
+  if (typeof value !== 'boolean') {
+    const entry = diagnostic('INVALID_CONFIGURATION', `options.${key} must be a boolean`);
+    options.onDiagnostic?.(entry);
+    throw new FusedRuntimeError(entry.code, entry.message);
+  }
+  return value;
+}
+
 export async function createHeadlessRuntime(
   options: HeadlessRuntimeOptions,
 ): Promise<HeadlessRuntime> {
   if (options === null || typeof options !== 'object') {
     throw new TypeError('createHeadlessRuntime expects an options object');
   }
-  const hasBatchExecution = Object.hasOwn(options, 'batchExecution');
-  const batchExecution = hasBatchExecution ? options.batchExecution : undefined;
-  if (hasBatchExecution && typeof batchExecution !== 'boolean') {
-    const entry = diagnostic('INVALID_CONFIGURATION', 'options.batchExecution must be a boolean');
-    options.onDiagnostic?.(entry);
-    throw new FusedRuntimeError(entry.code, entry.message);
-  }
+  const batchExecution = readOptionalBooleanOption(options, 'batchExecution');
+  const wasmShards = readOptionalBooleanOption(options, 'wasmShards');
   if (typeof options.loadModule !== 'function') {
     throw new TypeError('options.loadModule must be a function');
   }
@@ -887,5 +957,5 @@ export async function createHeadlessRuntime(
     ...(options.programs === undefined ? {} : { programs: options.programs }),
     ...(options.onDiagnostic === undefined ? {} : { onDiagnostic: options.onDiagnostic }),
   });
-  return new HeadlessRuntimeImpl(prepared, options, step, batchExecution);
+  return new HeadlessRuntimeImpl(prepared, options, step, batchExecution, wasmShards);
 }

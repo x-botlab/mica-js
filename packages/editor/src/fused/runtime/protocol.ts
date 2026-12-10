@@ -156,6 +156,8 @@ export interface IFusedLoadRequest {
   readonly simulationPacing?: FusedSimulationPacing;
   /** Explicit simulator batch-execution switch; omitted uses the board default. */
   readonly batchExecution?: boolean;
+  /** Explicit simulator Wasm hot-shard switch; omitted uses the board default. */
+  readonly wasmShards?: boolean;
   readonly deviceState?: readonly IFusedDeviceStateImage[];
   readonly stateGeneration?: number;
 }
@@ -168,6 +170,8 @@ export interface IFusedWarmupRequest {
   readonly step: TimePs;
   /** Explicit simulator batch-execution switch; omitted uses the board default. */
   readonly batchExecution?: boolean;
+  /** Explicit simulator Wasm hot-shard switch; omitted uses the board default. */
+  readonly wasmShards?: boolean;
 }
 
 /** One model event as it crosses the sandbox boundary. */

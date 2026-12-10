@@ -1183,3 +1183,381 @@ test('synchronous compiler fast-paths pin reads when deferredCount[0] === 0 and 
   assert.equal(handleSampleCalls, 1);
   assert.equal(stateValues[0], 2);
 });
+
+test('synchronous compiler WF/MF helpers, pure pin-sampler if(PF) hoist, positive select*K folding, and runReaction parity', () => {
+  // Helper 1: 4-pin pure sampler exercising if (PF), (cond ? 1 : 0) * K, and negative multiplier (-2)
+  const samp = regionBuilder();
+  let sumExpr;
+  const weights = [1, 2, 4, -2];
+  for (let i = 0; i < 4; i++) {
+    const s = samp.value({ kind: 'readSample', pin: { kind: 'pin', name: `p${i}` } }, 'sample');
+    const lvl = samp.value({ kind: 'field', value: s, field: 'level' }, 'string');
+    const isH = samp.binary(
+      'equal',
+      lvl,
+      samp.value({ kind: 'constant', constant: { kind: 'string', value: 'high' } }, 'string'),
+      'bool',
+    );
+    const bit = samp.value(
+      {
+        kind: 'select',
+        condition: isH,
+        yes: { type: { kind: 'number' }, body: block((y) => y.yield(y.constant(1))) },
+        no: { type: { kind: 'number' }, body: block((n) => n.yield(n.constant(0))) },
+      },
+      'number',
+    );
+    const term = weights[i] === 1 ? bit : samp.binary('multiply', samp.constant(weights[i]), bit);
+    sumExpr = sumExpr === undefined ? term : samp.binary('add', sumExpr, term);
+  }
+  samp.returnValue(sumExpr);
+
+  // Root reaction: reads sampler twice? No, calls sampler, tests multi-use & intervening write barriers, writes state + mem16le
+  const root = regionBuilder();
+  const bus = root.callValue('readBus', []);
+  const shared = root.binary('bitAnd', bus, root.constant(15));
+  root.write('bus', shared);
+  // Operand read before an intervening write must not fold across the write
+  const sumAfterWrite = root.binary('add', shared, root.read('bus'));
+  root.store16le('gram', root.constant(0), sumAfterWrite);
+  root.write('out', sumAfterWrite);
+
+  const fnMap = new Map([['readBus', { operations: samp.operations }]]);
+  const rootRegion = { operations: root.operations };
+  const program = compileSynchronousBody(rootRegion, {
+    resolveFunction: (name) => fnMap.get(name),
+    directResources: true,
+  });
+  assert.ok(program);
+  assert.equal(program.source.includes('function wsf('), true);
+  assert.equal(program.source.includes('function smf_store16le('), true);
+  assert.equal(program.source.includes('if (PF) {'), true);
+  assert.equal(program.source.includes('? 2 : 0'), true);
+  assert.equal(program.source.includes('? 4 : 0'), true);
+  assert.equal(program.source.includes('? -2 : 0'), false);
+
+  const runGeneric = (samplesObj, initialState) => {
+    const state = { bus: initialState.bus ?? 0, out: initialState.out ?? 0 };
+    const mem = new Uint8Array(4);
+    const view = new DataView(mem.buffer);
+    const host = {
+      read: (_r, n) => state[n],
+      write: (n, v) => {
+        state[n] = v;
+      },
+      sample: (n) => samplesObj[n],
+      load: () => 0,
+      store: (k, _m, o, v) => {
+        if (k === 'store16le') view.setUint16(o, v, true);
+      },
+      call: (name) => {
+        if (name !== 'readBus') throw new TypeError(`Unexpected call ${name}`);
+        return compileBody({ operations: samp.operations })(host);
+      },
+      send: () => {},
+      notify: () => {},
+      intent: () => {},
+      resistor: () => ({}),
+      memoryLength: () => 4,
+      copyBytes: () => new Uint8Array(),
+      now: () => 0,
+      random: () => 0,
+      assert: () => {},
+    };
+    const gen = compileBody(rootRegion)(host);
+    const done = gen.next();
+    assert.equal(done.done, true);
+    return { bus: state.bus, out: state.out, word0: view.getUint16(0, true) };
+  };
+
+  const highSample = Object.freeze({ voltage: 3.3, level: 'high', status: 'valid' });
+  const lowSample = Object.freeze({ voltage: 0, level: 'low', status: 'valid' });
+
+  for (const useFallbackPath of [false, true]) {
+    for (const pattern of [
+      ['low', 'low', 'low', 'low'],
+      ['high', 'high', 'low', 'low'],
+      ['low', 'high', 'high', 'high'],
+    ]) {
+      const sampleMap = {
+        p0: pattern[0] === 'high' ? highSample : lowSample,
+        p1: pattern[1] === 'high' ? highSample : lowSample,
+        p2: pattern[2] === 'high' ? highSample : lowSample,
+        p3: pattern[3] === 'high' ? highSample : lowSample,
+      };
+      const expected = runGeneric(sampleMap, { bus: 0, out: 0 });
+
+      const specs0 = program.resources[0];
+      const specs1 = program.resources[1];
+      const stateValues = [0, 0]; // 0: bus, 1: out
+      const stateIndices = new Int32Array(specs0.length).fill(-1);
+      const busSlot = { version: 0, subscribers: new Set(), waiters: new Set() };
+      const outSlot = { version: 0, subscribers: new Set(), waiters: new Set() };
+      if (useFallbackPath) busSlot.subscribers.add({});
+      const stateSlots = new Array(specs0.length);
+      const memBytes = new Array(specs0.length);
+      const memViews = new Array(specs0.length);
+      const memLengths = new Int32Array(specs0.length);
+      const memSlots = new Array(specs0.length);
+      const ram = new Uint8Array(4);
+      const ramView = new DataView(ram.buffer);
+      const memSlot = { version: 0, subscribers: new Set(), waiters: new Set() };
+      if (useFallbackPath) memSlot.waiters.add({});
+
+      let fallbackStateWrites = 0;
+      let fallbackMemWrites = 0;
+      specs0.forEach(([kind, name], idx) => {
+        if (kind === 'state' && name === 'bus') {
+          stateIndices[idx] = 0;
+          stateSlots[idx] = busSlot;
+        } else if (kind === 'state' && name === 'out') {
+          stateIndices[idx] = 1;
+          stateSlots[idx] = outSlot;
+        } else if (kind === 'memory' && name === 'gram') {
+          memBytes[idx] = ram;
+          memViews[idx] = ramView;
+          memLengths[idx] = ram.length;
+          memSlots[idx] = memSlot;
+        }
+      });
+
+      const pins1 = new Array(specs1.length);
+      const pinSlots1 = new Int32Array(specs1.length).fill(-1);
+      specs1.forEach(([kind, name], idx) => {
+        if (kind === 'pin') {
+          pins1[idx] = { sample: sampleMap[name], intent: [] };
+          pinSlots1[idx] = idx;
+        }
+      });
+
+      const direct0 = {
+        states: stateValues,
+        stateIndices,
+        stateSlots,
+        stateDirty: new Int32Array(1),
+        stateDirtyPending: new Int32Array(1),
+        versionEpoch: new Float64Array(1),
+        markStateDirty: () => {},
+        bumpVersionEpoch: () => {},
+        pins: [],
+        pinSlots: new Int32Array(0),
+        deferred: new Uint8Array(4),
+        deferredCount: new Int32Array([useFallbackPath ? 1 : 0]),
+        markPin: () => {},
+        memoryBytes: memBytes,
+        memoryViews: memViews,
+        memoryLengths: memLengths,
+        memorySlots: memSlots,
+        memoryCodeMask: new Uint8Array(specs0.length),
+      };
+      const direct1 = {
+        ...direct0,
+        pins: pins1,
+        pinSlots: pinSlots1,
+      };
+      let bindCall = 0;
+      const runner = program.bind({
+        ...makeHost(),
+        bind: (specs) =>
+          specs.map(([kind, name]) =>
+            kind === 'pin'
+              ? { sample: () => sampleMap[name], intent: () => {}, resistor: () => ({}) }
+              : kind === 'state'
+                ? {
+                    read: () => (name === 'bus' ? stateValues[0] : stateValues[1]),
+                    write: (v) => {
+                      fallbackStateWrites++;
+                      if (name === 'bus') stateValues[0] = v;
+                      else stateValues[1] = v;
+                    },
+                  }
+                : {
+                    store16le: (o, v) => {
+                      fallbackMemWrites++;
+                      ramView.setUint16(o, v, true);
+                    },
+                  },
+          ),
+        bindDirect: () => (bindCall++ === 0 ? direct0 : direct1),
+      });
+
+      runner.runReaction({ previous: 'low', current: 'high', captures: [] });
+      assert.equal(stateValues[0], expected.bus);
+      assert.equal(stateValues[1], expected.out);
+      assert.equal(ramView.getUint16(0, true), expected.word0);
+      assert.equal(fallbackStateWrites, useFallbackPath ? 1 : 0);
+      assert.equal(fallbackMemWrites, useFallbackPath ? 1 : 0);
+    }
+  }
+});
+
+test('synchronous compiler inlines enum constants and collapses pure-leaf select sampler chains into single return', () => {
+  const samp = regionBuilder();
+  let sumExpr;
+  const weights = [1, 2, 4, 8];
+  for (let i = 0; i < 4; i++) {
+    const s = samp.value({ kind: 'readSample', pin: { kind: 'pin', name: `p${i}` } }, 'sample');
+    const lvl = samp.value({ kind: 'field', value: s, field: 'level' }, 'enum');
+    const highEnum = samp.value(
+      { kind: 'constant', constant: { kind: 'enum', name: 'Level', member: 'high' } },
+      'enum',
+    );
+    const isH = samp.binary('equal', lvl, highEnum, 'bool');
+    const bit = samp.value(
+      {
+        kind: 'select',
+        condition: isH,
+        yes: { type: { kind: 'number' }, body: block((y) => y.yield(y.constant(1))) },
+        no: { type: { kind: 'number' }, body: block((n) => n.yield(n.constant(0))) },
+      },
+      'number',
+    );
+    const term = weights[i] === 1 ? bit : samp.binary('multiply', bit, samp.constant(weights[i]));
+    sumExpr = sumExpr === undefined ? term : samp.binary('add', sumExpr, term);
+  }
+  samp.returnValue(sumExpr);
+
+  const root = regionBuilder();
+  root.send('out', root.callValue('sampleNibble', []));
+
+  const sampRegion = { operations: samp.operations };
+  const rootRegion = { operations: root.operations };
+  const fnMap = new Map([['sampleNibble', sampRegion]]);
+  const program = compileSynchronousBody(rootRegion, {
+    resolveFunction: (name) => fnMap.get(name),
+    directResources: true,
+  });
+  assert.ok(program);
+
+  const f1Start = program.source.indexOf('function f1(');
+  assert.notEqual(f1Start, -1);
+  const f1Src = program.source.slice(f1Start);
+  assert.equal(/const v\d+\s*=\s*"high"/.test(program.source), false);
+  const pfMatch = f1Src.match(/if \(PF\) \{([\s\S]*?)\}/);
+  assert.ok(pfMatch);
+  const pfBody = pfMatch[1].trim();
+  assert.equal(pfBody.startsWith('return '), true);
+  assert.equal(/\bconst v\d+/.test(pfBody), false);
+
+  const highSample = Object.freeze({ voltage: 3.3, level: 'high', status: 'valid' });
+  const lowSample = Object.freeze({ voltage: 0, level: 'low', status: 'valid' });
+
+  for (const useFallbackPath of [false, true]) {
+    for (let bits = 0; bits < 16; bits++) {
+      const sampleMap = {
+        p0: (bits & 1) !== 0 ? highSample : lowSample,
+        p1: (bits & 2) !== 0 ? highSample : lowSample,
+        p2: (bits & 4) !== 0 ? highSample : lowSample,
+        p3: (bits & 8) !== 0 ? highSample : lowSample,
+      };
+      const specs1 = program.resources[1];
+      const pins1 = new Array(specs1.length);
+      const pinSlots1 = new Int32Array(specs1.length).fill(-1);
+      specs1.forEach(([kind, name], idx) => {
+        if (kind === 'pin') {
+          pins1[idx] = { sample: sampleMap[name], intent: [] };
+          pinSlots1[idx] = idx;
+        }
+      });
+      const direct1 = {
+        states: [],
+        stateIndices: new Int32Array(0),
+        stateSlots: [],
+        stateDirty: new Int32Array(0),
+        stateDirtyPending: new Int32Array(0),
+        versionEpoch: new Float64Array(1),
+        markStateDirty: () => {},
+        bumpVersionEpoch: () => {},
+        pins: pins1,
+        pinSlots: pinSlots1,
+        deferred: new Uint8Array(4),
+        deferredCount: new Int32Array([useFallbackPath ? 1 : 0]),
+        markPin: () => {},
+      };
+      const sent = [];
+      let bindIdx = 0;
+      const runner = program.bind({
+        ...makeHost(),
+        send: (_ch, val) => sent.push(val),
+        bind: (specs) =>
+          specs.map(([kind, name]) =>
+            kind === 'pin'
+              ? { sample: () => sampleMap[name], intent: () => {}, resistor: () => ({}) }
+              : {},
+          ),
+        bindDirect: () => (bindIdx++ === 0 ? null : direct1),
+      });
+      runner();
+      assert.deepEqual(sent, [bits]);
+    }
+  }
+});
+
+test('synchronous compiler preserves non-leaf select barrier around state mutation', () => {
+  const b = regionBuilder();
+  // Read state x BEFORE the select runs; the select arm writes x = 100 and yields 5.
+  // The pre-select binary op `(x + 1)` has a single use in `(pre + sel)` and MUST NOT fold across the mutating select.
+  const xBefore = b.read('x', 'number', 'state');
+  const pre = b.binary('add', xBefore, b.constant(1));
+  const cond = b.read('flag', 'bool', 'state');
+  const sel = b.value(
+    {
+      kind: 'select',
+      condition: cond,
+      yes: {
+        type: { kind: 'number' },
+        body: block((y) => {
+          y.write('x', y.constant(100));
+          y.yield(y.constant(5));
+        }),
+      },
+      no: { type: { kind: 'number' }, body: block((n) => n.yield(n.constant(0))) },
+    },
+    'number',
+  );
+  b.write('out', b.binary('add', pre, sel));
+
+  const region = { operations: b.operations };
+  const program = compileSynchronousBody(region, { directResources: true });
+  assert.ok(program);
+
+  const stateValues = [10, true, 0]; // x, flag, out
+  const specs0 = program.resources[0];
+  const stateIndices = new Int32Array(specs0.length).fill(-1);
+  const stateSlots = new Array(specs0.length);
+  const nameToSlot = { x: 0, flag: 1, out: 2 };
+  const slots = [0, 1, 2].map(() => ({ version: 0, subscribers: new Set(), waiters: new Set() }));
+  specs0.forEach(([kind, name], idx) => {
+    if (kind === 'state') {
+      stateIndices[idx] = nameToSlot[name];
+      stateSlots[idx] = slots[nameToSlot[name]];
+    }
+  });
+  const runner = program.bind({
+    ...makeHost({ state: { x: 10, flag: true, out: 0 } }),
+    bind: (specs) =>
+      specs.map(([, name]) => ({
+        read: () => stateValues[nameToSlot[name]],
+        write: (v) => {
+          stateValues[nameToSlot[name]] = v;
+        },
+      })),
+    bindDirect: () => ({
+      states: stateValues,
+      stateIndices,
+      stateSlots,
+      stateDirty: new Int32Array(1),
+      stateDirtyPending: new Int32Array(1),
+      versionEpoch: new Float64Array(1),
+      markStateDirty: () => {},
+      bumpVersionEpoch: () => {},
+      pins: [],
+      pinSlots: new Int32Array(0),
+      deferred: new Uint8Array(0),
+      markPin: () => {},
+    }),
+  });
+  runner();
+  assert.equal(stateValues[0], 100);
+  assert.equal(stateValues[2], 16); // (10 + 1) + 5, NOT (100 + 1) + 5
+});

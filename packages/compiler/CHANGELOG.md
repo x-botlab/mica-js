@@ -1,5 +1,34 @@
 # @mica-js/compiler
 
+## 0.15.2
+
+### Patch Changes
+
+- 支持原生组合板器件（`model.kind: 'composite'`）、`pinLevelGuard` 融合跳过、多引脚 `wasmBridge` 与 Direct JIT 热循环优化。
+
+  - `@mica-js/document` & `@mica-js/sdk`：新增 `ModelKind = 'device' | 'composite'`、`DeviceCompositeBoard`、组合板清单校验与宿主展平计划（`buildFlattenedBoardPlan`），并透传 `wasmShards` 运行时选项。
+  - `@mica-js/simulator` & `@mica-js/compiler`：支持 `pinLevelGuard` 门控同步 reaction 跳过（`fusedEdgeSkips`）、`N >= 2` 引脚 switched net 与无源上/下拉网络的 `wasmBridge` 准入，以及 Direct polling loop 诱导计数折叠与 `HotLoops`/shard 降级优化。
+  - `@mica-js/editor`：运行时与协议层透传 `wasmShards` 选项并修复严格类型检查。
+  - `@mica-js/ddl`：修复 `PinDecl` 选项分支的 TypeScript 判别联合类型收窄。
+
+## 0.15.1
+
+### Patch Changes
+
+- 优化 Wasm Tier-2 分片后端的热路径。
+
+  - 编译器：缓存单遍入口分析，预划分运行时读取，合并常量内存加载，持久化已尝试的边；预计算稠密 SSA 使用表，优化 Wasm 引脚回退、PC 缓存与桥接 i32 代码生成。
+  - 仿真器：非目标提交跳过无效的 `wasmBridge.syncIn`，并记录 `directNonTargetVersionBumps` 计数。`WasmSwitchedBridge.flushOut` 增加可选 `invalidateSync` 参数。
+
+## 0.15.0
+
+### Minor Changes
+
+- 优化 Direct JIT 的同步与融合热路径，并新增 opt-in Wasm 分片后端。
+
+  - 编译器：记忆化结构摘要、零拷贝字节视图、避免冷分片重复编译，并加入 O(N) 常量、knownBits 与死存储优化；新增 Wasm 分片与融合电气桥接的编译入口（`compileWasmBoardBridge` 及其布局常量与类型）。
+  - 仿真器：新增 `BoardOptions.wasmShards`（默认关闭，仅在 `execution: 'throughput'` 时生效）以启用 Wasm 分片后端；精简分片 prelude、展平同步短路逻辑、复用单写融合样本，并优化融合结算、状态提交与路由。
+
 ## 0.14.1
 
 ### Patch Changes

@@ -7555,3 +7555,441 @@ test('direct jit inlines pure-preamble helper guards so hot shards skip cold cal
   assert.deepEqual(fSlow.states, [2, 5, 3, false, 3, 99]);
   s.dispose();
 });
+
+test('artifact binding memoizes deeply-frozen functions without hiding mutations on unfrozen functions', () => {
+  const deepFreeze = (obj) => {
+    if (obj && typeof obj === 'object') {
+      Object.freeze(obj);
+      for (const value of Object.values(obj)) deepFreeze(value);
+    }
+    return obj;
+  };
+  const makeFn = (increment) => {
+    const fb = builder();
+    const sum = fb.binary('add', fb.read('x'), fb.constant(increment));
+    fb.operations.push({ kind: 'returnValue', value: sum });
+    return {
+      kind: 'function',
+      name: 'bump',
+      params: [],
+      returns: { kind: 'number' },
+      body: { operations: fb.operations },
+    };
+  };
+  const makeInstr = () => {
+    const b = builder();
+    const v = b.value({ kind: 'callValue', name: 'bump', pure: false, args: [] }, 'number');
+    b.write('y', v);
+    b.delay(1);
+    return b.instruction(0, 0);
+  };
+
+  const artifact = compileDirectJit.createArtifactCache();
+  const frozenFn1 = deepFreeze(makeFn(7));
+  const frozenFn2 = deepFreeze(makeFn(7));
+  const s1 = compileDirectJit.createSession(
+    { ...binding, split: true, functions: new Map([['bump', frozenFn1]]) },
+    undefined,
+    artifact,
+  );
+  s1.add([makeInstr()]);
+  const s2 = compileDirectJit.createSession(
+    { ...binding, split: true, functions: new Map([['bump', frozenFn2]]) },
+    undefined,
+    artifact,
+  );
+  s2.add([makeInstr()]);
+  assert.equal(s2.stats().artifactInstructionHits, 1);
+
+  const mutableFn = makeFn(5);
+  const s3 = compileDirectJit.createSession(
+    { ...binding, split: true, functions: new Map([['bump', mutableFn]]) },
+    undefined,
+    artifact,
+  );
+  s3.add([makeInstr()]);
+  const f3 = frame(s3, [0, 10, 0, true, 0, 0]);
+  s3.run(f3, 1);
+  assert.equal(f3.states[stateNames.indexOf('y')], 15);
+
+  mutableFn.body.operations[1].constant.value = 9;
+  const s4 = compileDirectJit.createSession(
+    { ...binding, split: true, functions: new Map([['bump', mutableFn]]) },
+    undefined,
+    artifact,
+  );
+  s4.add([makeInstr()]);
+  assert.equal(s4.stats().artifactInstructionMisses, 1);
+  const f4 = frame(s4, [0, 10, 0, true, 0, 0]);
+  s4.run(f4, 1);
+  assert.equal(f4.states[stateNames.indexOf('y')], 19);
+
+  s1.dispose();
+  s2.dispose();
+  s3.dispose();
+  s4.dispose();
+});
+
+test('straight-line IR optimizer eliminates overwritten flag bits, dead select arms, and preserves -0 semantics', () => {
+  const b1 = builder();
+  const y0 = b1.read('y');
+  const yLow = b1.binary('bitAnd', y0, b1.constant(0x0fffffff));
+  const flag = b1.read('flag', 'bool');
+  const highFlag = b1.value(
+    {
+      kind: 'select',
+      condition: flag,
+      yes: {
+        type: { kind: 'number' },
+        body: {
+          operations: [
+            {
+              kind: 'constant',
+              result: 100,
+              type: { kind: 'number' },
+              constant: { kind: 'number', value: 0x80000000 },
+            },
+            { kind: 'yield', value: 100 },
+          ],
+        },
+      },
+      no: {
+        type: { kind: 'number' },
+        body: {
+          operations: [
+            {
+              kind: 'constant',
+              result: 101,
+              type: { kind: 'number' },
+              constant: { kind: 'number', value: 0 },
+            },
+            { kind: 'yield', value: 101 },
+          ],
+        },
+      },
+    },
+    'number',
+  );
+  const merged1 = b1.binary('bitOr', yLow, highFlag);
+  const merged2 = b1.binary('bitOr', merged1, b1.constant(0x01000000));
+  b1.write('y', merged2);
+  const y1 = b1.read('y');
+  const yKeep = b1.binary('bitAnd', y1, b1.constant(0x0fffffff));
+  b1.write('y', b1.binary('bitOr', yKeep, b1.constant(0x20000000)));
+  // Also fold zeroed bit & dead select branch + load-after-store write('marker').
+  const masked = b1.binary('bitAnd', b1.read('x'), b1.constant(65023));
+  const bit512 = b1.binary('bitAnd', masked, b1.constant(512));
+  const deadCond = b1.binary('notEqual', bit512, b1.constant(0), 'bool');
+  const picked = b1.value(
+    {
+      kind: 'select',
+      condition: deadCond,
+      yes: {
+        type: { kind: 'number' },
+        body: {
+          operations: [
+            {
+              kind: 'constant',
+              result: 102,
+              type: { kind: 'number' },
+              constant: { kind: 'number', value: 999999 },
+            },
+            { kind: 'yield', value: 102 },
+          ],
+        },
+      },
+      no: {
+        type: { kind: 'number' },
+        body: {
+          operations: [
+            {
+              kind: 'constant',
+              result: 103,
+              type: { kind: 'number' },
+              constant: { kind: 'number', value: 42 },
+            },
+            { kind: 'yield', value: 103 },
+          ],
+        },
+      },
+    },
+    'number',
+  );
+  b1.write('marker', b1.constant(0));
+  b1.write('marker', b1.binary('bitOr', b1.read('marker'), picked));
+  b1.delay(1);
+
+  const s = compileDirectJit.createSession({ ...binding, split: true, shardSlotLimit: 0 });
+  const sources = captureFactories(() => s.add([b1.instruction(0, 0)]));
+  const stepSrc = sources.find((src) => src.includes('function stepShard'));
+  assert(stepSrc);
+  assert.equal(stepSrc.includes('2147483648'), false, 'overwritten flag bit eliminated');
+  assert.equal(stepSrc.includes('999999'), false, 'dead select arm eliminated');
+  assert.equal(stepSrc.includes('S[5] = 0;'), false, 'dead store to marker eliminated');
+
+  const f = frame(s, [0, 0xffff, 0xf000000a, true, 0, 7]);
+  s.run(f, 1);
+  assert.equal(f.states[stateNames.indexOf('y')], 0x2100000a);
+  assert.equal(f.states[stateNames.indexOf('marker')], 42);
+  s.dispose();
+
+  // Signed-zero preservation: unknownState + 0 normalizes -0 to +0, while -0 - 0 preserves -0.
+  const b2 = builder();
+  const xPlusZero = b2.binary('add', b2.read('x'), b2.constant(0));
+  const yMinusZero = b2.binary(
+    'subtract',
+    b2.binary('multiply', b2.read('y'), b2.constant(1)),
+    b2.constant(0),
+  );
+  b2.write('x', xPlusZero);
+  b2.write('y', yMinusZero);
+  b2.delay(1);
+  const s2 = compileDirectJit.createSession(binding);
+  s2.add([b2.instruction(0, 0)]);
+  const f2 = frame(s2, [0, -0, -0, true, 0, 0]);
+  s2.run(f2, 1);
+  assert.equal(Object.is(f2.states[stateNames.indexOf('x')], 0), true);
+  assert.equal(Object.is(f2.states[stateNames.indexOf('y')], -0), true);
+  s2.dispose();
+});
+
+test('binding.constants folds const reads in instructions and functions and keys artifacts', () => {
+  const addScaled = {
+    kind: 'function',
+    name: 'addScaled',
+    pure: true,
+    params: [{ name: 'v', type: { kind: 'number' } }],
+    returns: { kind: 'number' },
+    body: {
+      operations: [
+        { kind: 'parameter', index: 0, result: 0, type: { kind: 'number' } },
+        { kind: 'read', resource: 'const', name: 'kMul', result: 1, type: { kind: 'number' } },
+        { kind: 'binary', operator: 'multiply', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+        { kind: 'returnValue', value: 2 },
+      ],
+    },
+  };
+  const b = builder();
+  const xVal = b.read('x');
+  const bias = b.value({ kind: 'read', resource: 'const', name: 'kBias' }, 'number');
+  const scaled = b.value(
+    { kind: 'callValue', name: 'addScaled', pure: true, args: [{ kind: 'value', value: xVal }] },
+    'number',
+  );
+  b.write('y', b.binary('add', scaled, bias));
+  b.delay(1);
+  const inst = b.instruction(0, 0);
+
+  const artifact = compileDirectJit.createArtifactCache();
+  const functions = new Map([['addScaled', addScaled]]);
+  const s1 = compileDirectJit.createSession(
+    { ...binding, functions, constants: new Map([['kBias', 10], ['kMul', 3]]) },
+    compileDirectJit.createCache(),
+    artifact,
+  );
+  const src1 = captureFactories(() => s1.add([inst])).join('\n');
+  assert.equal(src1.includes('kBias'), false, 'const reads fold without host.read');
+  const f1 = frame(s1, [0, 4, 0, true, 0, 0]);
+  s1.run(f1, 1);
+  assert.equal(f1.states[stateNames.indexOf('y')], 22);
+  assert.equal(s1.has(0), true);
+  assert.equal(s1.stats().routes, 1);
+
+  const s2 = compileDirectJit.createSession(
+    { ...binding, functions, constants: new Map([['kBias', 20], ['kMul', 5]]) },
+    compileDirectJit.createCache(),
+    artifact,
+  );
+  s2.add([inst]);
+  assert.equal(s2.has(0), true);
+  assert.equal(s2.stats().artifactInstructionHits, 0);
+  const f2 = frame(s2, [0, 4, 0, true, 0, 0]);
+  s2.run(f2, 1);
+  assert.equal(f2.states[stateNames.indexOf('y')], 40);
+
+  const s3 = compileDirectJit.createSession(
+    { ...binding, functions, constants: new Map([['kBias', 20], ['kMul', 5]]) },
+    compileDirectJit.createCache(),
+    artifact,
+  );
+  s3.add([inst]);
+  assert.ok(s3.stats().artifactInstructionHits > 0);
+  const f3 = frame(s3, [0, 4, 0, true, 0, 0]);
+  s3.run(f3, 1);
+  assert.equal(f3.states[stateNames.indexOf('y')], 40);
+
+  s1.dispose();
+  s2.dispose();
+  s3.dispose();
+});
+
+test('Direct JIT compiles functions with enum parameters and return values', () => {
+  const enumType = { kind: 'enum', name: 'Mode' };
+  const pickMode = {
+    kind: 'function',
+    name: 'pickMode',
+    pure: true,
+    params: [
+      { name: 'fast', type: { kind: 'bool' } },
+      { name: 'fallback', type: enumType },
+    ],
+    returns: enumType,
+    body: {
+      operations: [
+        { kind: 'parameter', index: 0, result: 0, type: { kind: 'bool' } },
+        {
+          kind: 'if',
+          condition: 0,
+          yes: {
+            operations: [
+              {
+                kind: 'constant',
+                result: 1,
+                type: enumType,
+                constant: { kind: 'enum', name: 'Mode', member: 'fast' },
+              },
+              { kind: 'returnValue', value: 1 },
+            ],
+          },
+        },
+        { kind: 'parameter', index: 1, result: 2, type: enumType },
+        { kind: 'returnValue', value: 2 },
+      ],
+    },
+  };
+  const b = builder();
+  const flag = b.read('flag', 'bool');
+  const slow = b.value(
+    { kind: 'constant', constant: { kind: 'enum', name: 'Mode', member: 'slow' } },
+    'enum',
+  );
+  b.operations[b.operations.length - 1].type = enumType;
+  const chosen = b.value(
+    {
+      kind: 'callValue',
+      name: 'pickMode',
+      pure: true,
+      args: [
+        { kind: 'value', value: flag },
+        { kind: 'value', value: slow },
+      ],
+    },
+    'enum',
+  );
+  b.operations[b.operations.length - 1].type = enumType;
+  const echoed = b.value(
+    {
+      kind: 'callValue',
+      name: 'pickMode',
+      pure: true,
+      args: [
+        { kind: 'value', value: b.constant(false) },
+        { kind: 'value', value: chosen },
+      ],
+    },
+    'enum',
+  );
+  b.operations[b.operations.length - 1].type = enumType;
+  const fastLit = b.value(
+    { kind: 'constant', constant: { kind: 'enum', name: 'Mode', member: 'fast' } },
+    'enum',
+  );
+  b.operations[b.operations.length - 1].type = enumType;
+  const isFast = b.binary('equal', echoed, fastLit, 'bool');
+  b.operations.push({
+    kind: 'if',
+    condition: isFast,
+    yes: {
+      operations: [
+        { kind: 'constant', result: 200, type: { kind: 'number' }, constant: { kind: 'number', value: 100 } },
+        { kind: 'write', resource: 'state', name: 'marker', value: 200 },
+      ],
+    },
+    no: {
+      operations: [
+        { kind: 'constant', result: 201, type: { kind: 'number' }, constant: { kind: 'number', value: 200 } },
+        { kind: 'write', resource: 'state', name: 'marker', value: 201 },
+      ],
+    },
+  });
+  b.delay(1);
+
+  const session = compileDirectJit.createSession(
+    { ...binding, functions: new Map([['pickMode', pickMode]]) },
+    compileDirectJit.createCache(),
+  );
+  session.add([b.instruction(0, 0)]);
+  assert.equal(session.has(0), true);
+  assert.equal(session.stats().routes, 1);
+
+  const fastFrame = frame(session, [0, 0, 0, true, 0, 0]);
+  session.run(fastFrame, 1);
+  assert.equal(fastFrame.states[stateNames.indexOf('marker')], 100);
+
+  const slowFrame = frame(session, [0, 0, 0, false, 0, 0]);
+  session.run(slowFrame, 1);
+  assert.equal(slowFrame.states[stateNames.indexOf('marker')], 200);
+  session.dispose();
+});
+
+test('multiple concurrent internal traces share one resident shard and dispose independently', () => {
+  const session = compileDirectJit.createSession(binding, compileDirectJit.createCache());
+  session.add([
+    directBlock(0, 2, 1),
+    directBlock(2, 4, 2),
+    directBlock(4, 6, 3),
+    directBlock(6, 0, 4),
+  ]);
+  const seenA = [];
+  const seenB = [];
+  const traceA = session.installTrace(
+    0,
+    (f) => {
+      seenA.push([f.time, f.states[0]]);
+      return undefined;
+    },
+    true,
+  );
+  const traceB = session.installTrace(
+    4,
+    (f) => {
+      seenB.push([f.time, f.states[0]]);
+      return undefined;
+    },
+    true,
+  );
+  assert.ok(traceA?.active);
+  assert.ok(traceB?.active);
+
+  const f1 = frame(session);
+  f1.states[0] = 2;
+  assert.equal(session.run(f1, 6), 'deadline');
+  assert.deepEqual(seenB, [
+    [1, 4],
+    [5, 4],
+  ]);
+  assert.deepEqual(seenA, [[3, 0]]);
+  assert.equal(f1.states[1], 3);
+
+  traceA.dispose();
+  assert.equal(traceA.active, false);
+  assert.equal(traceB.active, true);
+  const seenACount = seenA.length;
+  const f2 = frame(session);
+  f2.states[0] = 2;
+  assert.equal(session.run(f2, 6), 'deadline');
+  assert.equal(seenA.length, seenACount);
+  assert.equal(seenB.length, 4);
+  assert.equal(f2.states[1], 3);
+
+  traceB.dispose();
+  assert.equal(traceB.active, false);
+  const seenBCount = seenB.length;
+  const f3 = frame(session);
+  f3.states[0] = 2;
+  assert.equal(session.run(f3, 6), 'deadline');
+  assert.equal(seenA.length, seenACount);
+  assert.equal(seenB.length, seenBCount);
+  assert.equal(f3.states[1], 3);
+  session.dispose();
+});

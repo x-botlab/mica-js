@@ -1,6 +1,6 @@
 {
   "name": "@mica-js/sdk",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "description": "Device and widget author APIs with CLI-managed content builds",
   "license": "MIT",
   "repository": {

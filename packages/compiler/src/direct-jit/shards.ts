@@ -29,6 +29,7 @@ import {
   artifactShardFactory,
   shardSourceKey,
 } from './artifacts.js';
+import { compileWasmResidentShard } from './wasm/index.js';
 
 /**
  * Statements per IR operation, the acceptance metric of #256. `statements` counts the
@@ -608,13 +609,29 @@ export class ResidentState {
     )
       return;
     const score = new Map<number, number>();
+    const readSlots = new Set<number>();
+    const writeSlots = new Set<number>();
     for (const entry of entries) {
       const pc = binding.pc.index;
       score.set(pc, (score.get(pc) ?? 0) + 2);
       for (const [slot, uses] of entry.frameUses) score.set(slot, (score.get(slot) ?? 0) + uses);
+      for (const name of entry.readStates) {
+        const slot = binding.states.get(name);
+        if (slot !== undefined) readSlots.add(slot);
+      }
+      for (const name of entry.writeStates) {
+        const slot = binding.states.get(name);
+        if (slot !== undefined) writeSlots.add(slot);
+      }
       for (const accesses of entry.stateCalls.values()) {
         if (accesses.cold) continue;
         for (const slot of accesses.slots) score.set(slot, (score.get(slot) ?? 0) - 2); // flush and reload around the call
+      }
+    }
+    for (const slot of writeSlots) {
+      if (readSlots.has(slot)) {
+        const current = score.get(slot);
+        if (current !== undefined) score.set(slot, current + 1);
       }
     }
     const indices = [...score]
@@ -780,8 +797,16 @@ export class ResidentState {
 export function residentShardProgram(
   shard: ResidentShard,
   binding: DirectJitBinding,
-  traceHead?: number,
+  traceHead?: number | ReadonlySet<number>,
 ): string[] {
+  const traceHeads =
+    traceHead === undefined
+      ? undefined
+      : typeof traceHead === 'number'
+        ? new Set([traceHead])
+        : traceHead.size > 0
+          ? traceHead
+          : undefined;
   const registers = Array.from({ length: shard.maxSlots }, (_, index) => `v${index}`);
   const stepInside = residentPcSpan(shard.entries);
   const orderedEntries = orderShardEntries(shard.entries);
@@ -797,7 +822,7 @@ export function residentShardProgram(
   const lines = [
     `function stepShard${shard.id}(F, deadline, pc, C) {`,
     ...prelude(registers),
-    ...(traceHead === undefined ? [] : [`let enterTraceHead = pc === ${traceHead};`]),
+    ...(traceHeads === undefined ? [] : ['let enterTracePc = pc;']),
     ...(state === undefined ? [] : [state.prelude(), 'try {']),
     ...(sharedPause ? ['let pauseResume = 0, pausePositive = false;'] : []),
     'while (true) {',
@@ -807,8 +832,8 @@ export function residentShardProgram(
     const fallthrough = orderedEntries[index + 1];
     lines.push(
       `case ${entry.pc}: {`,
-      ...(traceHead === entry.pcValue
-        ? [`if (!enterTraceHead) return ${traceHead}; enterTraceHead = false;`]
+      ...(traceHeads?.has(entry.pcValue)
+        ? [`if (enterTracePc !== ${entry.pc}) return ${entry.pc}; enterTracePc = NaN;`]
         : []),
       ...entry.barrier,
       ...entry.render(entry.guard, state),
@@ -958,7 +983,46 @@ export function compileResidentShard(
   binding: DirectJitBinding,
   artifact: ArtifactCacheState,
   context: ArtifactBindingContext,
+  isWasmPc?: (pc: number) => boolean,
 ): number {
+  const buildFallbackSource = (): string => {
+    const lines = residentShardProgram(shard, binding);
+    const resume = shard.resumable ? `resumeShard${shard.id}` : 'undefined';
+    return `"use strict";\n${lines.join('\n')}\nreturn [stepShard${shard.id}, ${resume}];`;
+  };
+  if (
+    binding.wasmShards === true &&
+    binding.host === true &&
+    (binding.deferShardPacking !== true || shard.hot === true) &&
+    !shard.entries.some((entry) => entry.isolated) &&
+    !(shard.shadowEntries?.some((entry) => entry.isolated) ?? false)
+  ) {
+    const wasmEntries =
+      shard.shadowEntries !== undefined && shard.shadowEntries.length > 0
+        ? [...shard.entries, ...shard.shadowEntries]
+        : shard.entries;
+    const orderedEntries = orderShardEntries(wasmEntries);
+    if (shard.promotedCold === true || residentHasLoop(orderedEntries)) {
+      const wasm = compileWasmResidentShard(
+        shard,
+        orderedEntries,
+        binding,
+        artifact,
+        context,
+        buildFallbackSource,
+        isWasmPc,
+      );
+      if (wasm !== undefined) {
+        shard.functions = wasm.functions;
+        shard.wasmCompiled = true;
+        shard.wasmBytes = wasm.bytes;
+        shard.signature = Object.freeze([...shard.entries]);
+        shard.dirty = false;
+        state.stats.compiledShards++;
+        return wasm.reused ? 0 : wasm.bytes;
+      }
+    }
+  }
   const key = shardSourceKey(
     context,
     'shard',
@@ -966,13 +1030,11 @@ export function compileResidentShard(
     shard.entries,
     binding.host === true ? 'h' : '-',
   );
-  const compiled = artifactShardFactory(artifact, key, () => {
-    const lines = residentShardProgram(shard, binding);
-    const resume = shard.resumable ? `resumeShard${shard.id}` : 'undefined';
-    return `"use strict";\n${lines.join('\n')}\nreturn [stepShard${shard.id}, ${resume}];`;
-  });
+  const compiled = artifactShardFactory(artifact, key, buildFallbackSource);
   const [step, resumeFunction] = compiled.functions;
   shard.functions = { step, resume: resumeFunction };
+  shard.wasmCompiled = false;
+  shard.wasmBytes = 0;
   shard.signature = Object.freeze([...shard.entries]);
   shard.dirty = false;
   // Legacy counters describe shard build sites; artifact stats distinguish source reuse.

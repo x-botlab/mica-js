@@ -8,12 +8,12 @@ import {
   type DirectJitShareRejectedStats,
   compileDirectJit,
 } from '@mica-js/compiler';
-import type { ElectricalPin, ResistorBranch } from '../../electrical';
+import type { ElectricalPin, PinSample, ResistorBranch } from '../../electrical';
 import type { EventQueue } from '../../queue';
 import type { Instance, InstanceBoard } from '../instance';
-import type { Jit } from '../state';
+import type { Jit, ResourceSlot } from '../state';
 import type { RuntimeDiagnosticCode, RuntimePhase, SimulationError } from '../../types';
-import type { SwitchedNet } from '../board-fusion';
+import type { BoardFusionPlan, SwitchedNet } from '../board-fusion';
 
 /** Large programs dispatch through shards; small ones stay on the faster monolithic form. */
 export const DIRECT_SHARD_SIZE = 64;
@@ -531,9 +531,23 @@ export interface JitRuntimeHost extends Pick<
   current: Instance | undefined;
   readonly execution: 'throughput' | 'precise';
   readonly boardFusion: boolean;
+  readonly wasmShards: boolean;
   readonly constantPinSamples: readonly (ElectricalPin['sample'] | undefined)[];
   readonly switchedNetBySlot: readonly (SwitchedNet | undefined)[];
   readonly fusionSlotNet: Int32Array;
+  readonly sampleSlotsBySlot: readonly ResourceSlot[];
+  readonly electricalSlots: ReadonlyMap<ElectricalPin, number>;
+  readonly bridgeStructuralEpoch: number;
+  readonly versionEpochBox: Float64Array;
+  readonly directNonTargetVersionBumps: number;
+  readonly fusionPlan: BoardFusionPlan;
+  invalidate(slot: ResourceSlot): void;
+  isWasmBridgeClean(): boolean;
+  stagePendingFromWasmBridge(
+    net: SwitchedNet,
+    samples: readonly PinSample[],
+    preVal: unknown,
+  ): void;
   bumpVersionEpoch(): void;
   noteSwitchedSolve(): void;
   noteFastSwitchedCommit(changed: boolean): void;

@@ -9,11 +9,13 @@ import {
   compileDirectJit,
 } from '@mica-js/compiler';
 import type { Instance } from '../instance';
+import { hotLoopsFor } from '../hot-loops';
 import { PollLoops } from '../poll-loops';
 import type { RegionIR } from '@mica-js/device-model';
 import type { ElectricalPin, ResistorBranch } from '../../electrical';
 import { finite } from '../../values';
 import { type SwitchedNet, scanRegionPinEffects } from '../board-fusion';
+import { createBoardWasmBridge } from '../wasm-bridge';
 import { writeLoopsFor } from '../write-loops';
 import {
   DIRECT_SHARD_SIZE,
@@ -461,18 +463,60 @@ export function promoteDeadPinsForInstructions(
   }
 }
 
+const EMPTY_JIT_FUNCTIONS = new Map<
+  string,
+  Extract<import('@mica-js/device-model').DeclarationIR, { kind: 'function' }>
+>();
+const mergedFunctionsCache = new WeakMap<
+  ReadonlyMap<string, import('@mica-js/device-model').DeclarationIR>,
+  WeakMap<
+    object,
+    ReadonlyMap<string, Extract<import('@mica-js/device-model').DeclarationIR, { kind: 'function' }>> | null
+  >
+>();
+
+/** Merge model-level functions and JIT-appended helper functions (JIT helpers win on conflicts). */
+function mergedDirectFunctions(
+  declarations: ReadonlyMap<string, import('@mica-js/device-model').DeclarationIR>,
+  jitFunctions: Jit['functions'],
+):
+  | ReadonlyMap<string, Extract<import('@mica-js/device-model').DeclarationIR, { kind: 'function' }>>
+  | undefined {
+  let byJit = mergedFunctionsCache.get(declarations);
+  if (byJit === undefined) {
+    byJit = new WeakMap();
+    mergedFunctionsCache.set(declarations, byJit);
+  }
+  const cacheKey = jitFunctions ?? EMPTY_JIT_FUNCTIONS;
+  const cached = byJit.get(cacheKey);
+  if (cached !== undefined) return cached ?? undefined;
+  const merged = new Map<
+    string,
+    Extract<import('@mica-js/device-model').DeclarationIR, { kind: 'function' }>
+  >();
+  for (const decl of declarations.values()) {
+    if (decl.kind === 'function') merged.set(decl.name, decl);
+  }
+  if (jitFunctions !== undefined) {
+    for (const [name, fn] of jitFunctions) merged.set(name, fn);
+  }
+  const result = merged.size === 0 ? null : merged;
+  byJit.set(cacheKey, result);
+  return result ?? undefined;
+}
+
 /** Binding identity of one session; the compiler keys body and shard reuse off it. */
 function directBinding(board: JitRuntimeHost, jit: Jit, layout: DirectJitLayout): DirectJitBinding {
   const { states, memories, pins, pinNames, pinElectricalSlots } = layout;
   const entry = entryBlockedNames(jit);
-  let functions = jit.functions;
+  const functions = mergedDirectFunctions(jit.instance.declarations, jit.functions);
   let directTiming: DirectJitTiming | undefined;
   let timingEligible = true;
   const option = jit.options.directTiming;
   if (option !== undefined) {
     let blocked = option.blocked;
     if (blocked !== undefined) {
-      const declaration = functions?.get(blocked) ?? jit.instance.declarations.get(blocked);
+      const declaration = functions?.get(blocked);
       if (
         declaration?.kind !== 'function' ||
         declaration.pure !== true ||
@@ -483,12 +527,6 @@ function directBinding(board: JitRuntimeHost, jit: Jit, layout: DirectJitLayout)
         // Fail closed: keep marked spans/loops out of this session instead of dropping the guard.
         blocked = undefined;
         timingEligible = false;
-      } else if (functions?.get(blocked) === undefined) {
-        // `jit.functions` only owns appended JIT functions. Keep its identity untouched and
-        // add the base-model guard to a private map for this binding.
-        const extended = new Map(functions ?? []);
-        extended.set(blocked, declaration);
-        functions = extended;
       }
     }
     const service = option.service;
@@ -529,6 +567,10 @@ function directBinding(board: JitRuntimeHost, jit: Jit, layout: DirectJitLayout)
       }
     }
   }
+  const wasmBridge =
+    board.wasmShards && board.boardFusion && jit.options.beforeInstruction === undefined
+      ? createBoardWasmBridge(board, jit.instance, layout)
+      : undefined;
   directTimingEligible.set(jit, timingEligible);
   return {
     states,
@@ -538,9 +580,12 @@ function directBinding(board: JitRuntimeHost, jit: Jit, layout: DirectJitLayout)
     ...(constantPinSamples === undefined ? {} : { constantPinSamples }),
     pc: { name: jit.options.pc, index: states.get(jit.options.pc)! },
     host: true,
+    ...(board.wasmShards ? { wasmShards: true } : {}),
+    ...(wasmBridge === undefined ? {} : { wasmBridge }),
     trackCodeWrites: true,
     trackEntryBlockedStates: true,
     ...(functions === undefined ? {} : { functions }),
+    ...(jit.instance.constants.size === 0 ? {} : { constants: jit.instance.constants }),
     split: true,
     shardSize: DIRECT_SHARD_SIZE,
     deferShardPacking:
@@ -698,14 +743,19 @@ export function ensureDirectSession(board: JitRuntimeHost, jit: Jit): DirectExec
   syncDirectBarriers(jit);
 
   const frame = createDirectFrame(board, jit, layout, session, barrier);
-  const writeLoopSelector = writeLoopsFor(board, jit, layout);
+  const hotLoops = hotLoopsFor(board, jit, layout);
+  const writeLoopSelector = writeLoopsFor(board, jit, layout, (probing) =>
+    hotLoops?.setSuspendedByWriteLoops(probing),
+  );
   const execution: DirectExecution = {
     session,
     pollLoops: jit.options.beforeInstruction
       ? undefined
       : new PollLoops(board, jit, layout.states.get(jit.options.pc)!),
+    hotLoops,
     writeLoopSelector,
     writeLoops: writeLoopSelector?.hasHead(admitted) ? writeLoopSelector : undefined,
+    lastRunElapsedPs: 0,
     frame,
     get pcs(): ReadonlySet<number> {
       return new Set(session.pcs);
@@ -754,6 +804,8 @@ class DirectFrame implements RuntimeDirectFrame {
   private readonly _memoryNames: readonly string[];
   private readonly _deadSlots: Uint8Array;
   private readonly _switchedBySlot: readonly (SwitchedNet | undefined)[];
+  private readonly _versionEpochBox: Float64Array;
+  private readonly _fusionPlan: { switchedSolves: number };
 
   constructor(
     board: JitRuntimeHost,
@@ -794,6 +846,8 @@ class DirectFrame implements RuntimeDirectFrame {
     this._memoryNames = layout.memoryNames;
     this._deadSlots = board.deadElectricalSlots;
     this._switchedBySlot = board.switchedNetBySlot;
+    this._versionEpochBox = board.versionEpochBox;
+    this._fusionPlan = board.fusionPlan;
     // Both masks are shared with every frame of this JIT and refreshed in place on guard churn.
     this.blockedStates = barrier.stateMask;
     this.blockedMemories = barrier.memoryMask;
@@ -953,7 +1007,8 @@ class DirectFrame implements RuntimeDirectFrame {
                     slot1.version++;
                     changed = true;
                   }
-                  board.noteFastSwitchedCommit(changed);
+                  if (changed) this._versionEpochBox[0]!++;
+                  this._fusionPlan.switchedSolves++;
                   return;
                 }
               }
@@ -968,38 +1023,34 @@ class DirectFrame implements RuntimeDirectFrame {
             throw cause;
           }
         } else {
-          if (singleWrite === true && switched.fastReaction !== undefined) {
-            const cachedSamples =
-              value === switched.cachedIntent0
-                ? switched.cachedSamples0
-                : value === switched.cachedIntent1
-                  ? switched.cachedSamples1
-                  : undefined;
-            if (cachedSamples !== undefined) {
-              const res = board.trySkipSingleWriteFusedEdge(
-                switched,
-                pin,
-                value as readonly ResistorBranch[],
-                cachedSamples,
-              );
-              if (res === 1) return;
-              if (res === 2) {
-                this.fusedPending = true;
-                return;
-              }
+          const tryFastSkip = singleWrite === true && switched.fastReaction !== undefined;
+          const cachedSamples = tryFastSkip
+            ? value === switched.cachedIntent0
+              ? switched.cachedSamples0
+              : value === switched.cachedIntent1
+                ? switched.cachedSamples1
+                : undefined
+            : undefined;
+          if (cachedSamples !== undefined) {
+            const res = board.trySkipSingleWriteFusedEdge(
+              switched,
+              pin,
+              value as readonly ResistorBranch[],
+              cachedSamples,
+            );
+            if (res === 1) return;
+            if (res === 2) {
+              this.fusedPending = true;
+              return;
             }
           }
           try {
-            if (
-              singleWrite === true &&
-              switched.fastReaction !== undefined &&
-              value !== switched.cachedIntent0 &&
-              value !== switched.cachedIntent1
-            ) {
+            if (tryFastSkip && cachedSamples === undefined) {
               const res = board.trySkipSingleWriteFusedEdge(
                 switched,
                 pin,
                 value as readonly ResistorBranch[],
+                undefined,
               );
               if (res === 1) return;
               if (res === 2) {
@@ -1105,6 +1156,13 @@ export function runDirect(
     direct.pollLoops.sample(direct.session, frame);
   if (direct.writeLoops && board.time >= direct.writeLoops.nextReview)
     direct.writeLoops.review(direct.session, frame);
+  if (
+    direct.hotLoops &&
+    board.time >= direct.hotLoops.nextSample &&
+    direct.hotLoops.sample(direct.session, frame, direct.lastRunElapsedPs, direct.pollLoops)
+  ) {
+    direct.lastRunElapsedPs = 0;
+  }
   const layout = jit.directLayout!;
   for (;;) {
     if (jit.readsSamples || jit.options.beforeInstruction !== undefined)
@@ -1123,7 +1181,9 @@ export function runDirect(
     frame.running = true;
     try {
       // Resource barriers exclude intermediate observers; real events retain exact deadlines.
-      reason = direct.session.run(frame, Math.min(board.executionEnd, board.events.time));
+      const sampleDeadline = direct.hotLoops?.sampleDeadline(board.time) ?? Infinity;
+      const runDeadline = Math.min(board.executionEnd, board.events.time, sampleDeadline);
+      reason = direct.session.run(frame, runDeadline);
     } finally {
       frame.running = false;
       frame.batchFallbackPc = undefined;
@@ -1141,6 +1201,7 @@ export function runDirect(
       }
     }
     const progressed = wrote || board.time !== start;
+    if (board.time > start) direct.lastRunElapsedPs += board.time - start;
     // An assembly request that executed nothing is not a settled boundary; the scheduler
     // translates and retries in the same turn. A fallback with no progress is likewise left
     // for the interpreter without a boundary.

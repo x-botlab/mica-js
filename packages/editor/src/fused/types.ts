@@ -165,6 +165,8 @@ export interface IWorkbenchOptions {
   readonly step?: TimePs;
   /** Defaults to `realtime`, targeting one second of simulation per elapsed wall-clock second. */
   readonly simulationPacing?: FusedSimulationPacing;
+  /** Explicit simulator Wasm hot-shard switch; omitted uses the board default. */
+  readonly wasmShards?: boolean;
   /**
    * Translates the boot path in the background after the editor settles in edit mode, so the first
    * run does not pay for it. Defaults to `true`; set `false` to keep the machine idle until asked.

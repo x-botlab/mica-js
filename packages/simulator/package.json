@@ -1,6 +1,6 @@
 {
   "name": "@mica-js/simulator",
-  "version": "2.17.2",
+  "version": "2.19.0",
   "description": "Synchronous compiled device simulation runtime",
   "license": "MIT",
   "repository": {

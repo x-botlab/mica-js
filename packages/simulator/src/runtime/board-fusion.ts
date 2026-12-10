@@ -1,5 +1,5 @@
 import type { DeclarationIR, OperationIR, RegionIR } from '@mica-js/device-model';
-import type { SynchronousRunner } from '@mica-js/compiler';
+import type { ReactionFrame, SynchronousRunner } from '@mica-js/compiler';
 import {
   ElectricalError,
   validateResistance,
@@ -48,6 +48,15 @@ export interface ReactionEdgeGuard {
   readonly forbidCurrent: unknown;
 }
 
+export type PinLevel = PinSample['level'];
+
+export interface ReactionPinLevelGuard {
+  readonly pin: ElectricalPin;
+  readonly pinName: string;
+  readonly requireLevel?: PinLevel;
+  readonly forbidLevel?: PinLevel;
+}
+
 export type FusedSyncTarget =
   | {
       readonly kind: 'reaction';
@@ -57,6 +66,7 @@ export type FusedSyncTarget =
       readonly pin: ElectricalPin;
       readonly field: 'sample' | 'level' | 'voltage' | 'status' | undefined;
       readonly edgeGuard: ReactionEdgeGuard | undefined;
+      readonly pinLevelGuard?: ReactionPinLevelGuard;
       runner: SynchronousRunner;
     }
   | {
@@ -80,6 +90,7 @@ export interface FusedFastReaction {
   readonly field: 'sample' | 'level' | 'voltage' | 'status' | undefined;
   readonly edgeGuard: ReactionEdgeGuard | undefined;
   readonly runner: SynchronousRunner;
+  readonly runReaction: (reaction?: ReactionFrame) => unknown;
   readonly targetInstance: Instance;
   readonly frame: { previous: unknown; current: unknown; readonly captures: unknown[] };
 }
@@ -800,12 +811,20 @@ export function resolveSwitchedNetSamplesFast(
 type GuardExpr =
   | { readonly kind: 'const'; readonly value: number | boolean | string | null }
   | { readonly kind: 'binding'; readonly binding: 'previous' | 'current' }
+  | { readonly kind: 'sample'; readonly pinName: string }
+  | { readonly kind: 'pinLevel'; readonly pinName: string }
   | { readonly kind: 'not'; readonly inner: GuardExpr }
   | {
       readonly kind: 'cmp';
       readonly op: 'equal' | 'notEqual';
       readonly binding: 'previous' | 'current';
       readonly value: number | boolean | string | null;
+    }
+  | {
+      readonly kind: 'pinCmp';
+      readonly op: 'equal' | 'notEqual';
+      readonly pinName: string;
+      readonly level: PinLevel;
     }
   | {
       readonly kind: 'logic';
@@ -877,6 +896,10 @@ function constantGuardValue(op: Extract<OperationIR, { kind: 'constant' }>): {
   }
 }
 
+function isPinLevelValue(value: unknown): value is PinLevel {
+  return value === 'low' || value === 'high' || value === 'unknown';
+}
+
 function evalPurePrefix(
   ops: readonly OperationIR[],
   parentEnv?: ReadonlyMap<number, GuardExpr>,
@@ -898,6 +921,19 @@ function evalPurePrefix(
       }
       case 'reactionValue':
         env.set(op.result, { kind: 'binding', binding: op.binding });
+        break;
+      case 'readSample':
+        if (op.pin.kind === 'pin') {
+          env.set(op.result, { kind: 'sample', pinName: op.pin.name });
+        }
+        break;
+      case 'field':
+        if (op.field === 'level') {
+          const inner = env.get(op.value);
+          if (inner?.kind === 'sample') {
+            env.set(op.result, { kind: 'pinLevel', pinName: inner.pinName });
+          }
+        }
         break;
       case 'unary':
         if (op.operator === 'not') {
@@ -922,6 +958,20 @@ function evalPurePrefix(
               op: op.operator,
               binding: r.binding,
               value: l.value,
+            });
+          } else if (l?.kind === 'pinLevel' && r?.kind === 'const' && isPinLevelValue(r.value)) {
+            env.set(op.result, {
+              kind: 'pinCmp',
+              op: op.operator,
+              pinName: l.pinName,
+              level: r.value,
+            });
+          } else if (r?.kind === 'pinLevel' && l?.kind === 'const' && isPinLevelValue(l.value)) {
+            env.set(op.result, {
+              kind: 'pinCmp',
+              op: op.operator,
+              pinName: r.pinName,
+              level: l.value,
             });
           }
         }
@@ -1008,17 +1058,74 @@ function collectGuardConstraints(
       }
       return;
     case 'const':
+    case 'sample':
+    case 'pinLevel':
+    case 'pinCmp':
       return;
   }
 }
 
-/**
- * Prove whether a capture-free `reaction` is gated by a top-level edge or level guard
- * on `previous` / `current`, enabling safe pre-dispatch skipping without calling the body.
- */
-export function detectReactionEdgeGuard(
+interface MutablePinLevelGuard {
+  pinName?: string;
+  requireLevel?: PinLevel;
+  forbidLevel?: PinLevel;
+  conflict: boolean;
+}
+
+function collectPinLevelConstraints(
+  expr: GuardExpr | undefined,
+  truthy: boolean,
+  sourcePin: string | undefined,
+  out: MutablePinLevelGuard,
+): void {
+  if (expr === undefined || out.conflict) return;
+  switch (expr.kind) {
+    case 'not':
+      collectPinLevelConstraints(expr.inner, !truthy, sourcePin, out);
+      return;
+    case 'pinCmp': {
+      if (expr.pinName === sourcePin) return;
+      if (out.pinName !== undefined && out.pinName !== expr.pinName) {
+        out.conflict = true;
+        return;
+      }
+      out.pinName = expr.pinName;
+      const effectiveOp = truthy ? expr.op : expr.op === 'equal' ? 'notEqual' : 'equal';
+      if (effectiveOp === 'equal') {
+        if (out.requireLevel !== undefined && out.requireLevel !== expr.level) {
+          out.conflict = true;
+          return;
+        }
+        if (out.forbidLevel === expr.level) {
+          out.conflict = true;
+          return;
+        }
+        out.requireLevel = expr.level;
+      } else {
+        if (out.requireLevel === expr.level) {
+          out.conflict = true;
+          return;
+        }
+        if (out.forbidLevel === undefined) out.forbidLevel = expr.level;
+      }
+      return;
+    }
+    case 'logic':
+      if ((truthy && expr.op === 'and') || (!truthy && expr.op === 'or')) {
+        if (expr.left !== undefined) collectPinLevelConstraints(expr.left, truthy, sourcePin, out);
+        if (expr.right !== undefined && expr.leftSafe) {
+          collectPinLevelConstraints(expr.right, truthy, sourcePin, out);
+        }
+      }
+      return;
+    default:
+      return;
+  }
+}
+
+function scanLeadingGuardIf(
   declaration: Extract<DeclarationIR, { kind: 'reaction' }>,
-): ReactionEdgeGuard | undefined {
+): { cond: GuardExpr; runWhenTruthy: boolean } | undefined {
   if (declaration.captures.length !== 0) return undefined;
   const ops = declaration.body.operations;
   const prefix: OperationIR[] = [];
@@ -1040,6 +1147,32 @@ export function detectReactionEdgeGuard(
   const cond = env.get(ifOp.condition);
   if (cond === undefined) return undefined;
 
+  // Pattern A: trailing or sole `if (guard) { body }` (optional trailing `return`).
+  const isPatternA =
+    ifIndex === ops.length - 1 ||
+    (ifIndex === ops.length - 2 && ops[ops.length - 1]!.kind === 'return');
+  if (isPatternA) {
+    return { cond, runWhenTruthy: true };
+  }
+  // Pattern B: leading early-return guard `if (guard) { return; }`.
+  const yesOps = ifOp.yes.operations;
+  const isPureEarlyReturn =
+    yesOps.length > 0 &&
+    yesOps[yesOps.length - 1]!.kind === 'return' &&
+    yesOps.slice(0, -1).every(isEffectFreePrefixOp);
+  return isPureEarlyReturn ? { cond, runWhenTruthy: false } : undefined;
+}
+
+/**
+ * Prove whether a capture-free `reaction` is gated by a top-level edge or level guard
+ * on `previous` / `current`, enabling safe pre-dispatch skipping without calling the body.
+ */
+export function detectReactionEdgeGuard(
+  declaration: Extract<DeclarationIR, { kind: 'reaction' }>,
+): ReactionEdgeGuard | undefined {
+  const leading = scanLeadingGuardIf(declaration);
+  if (leading === undefined) return undefined;
+
   const out: MutableGuard = {
     hasRequirePrevious: false,
     requirePrevious: undefined,
@@ -1049,23 +1182,7 @@ export function detectReactionEdgeGuard(
     forbidCurrent: undefined,
     conflict: false,
   };
-
-  // Pattern A: trailing or sole `if (guard) { body }` (optional trailing `return`).
-  const isPatternA =
-    ifIndex === ops.length - 1 ||
-    (ifIndex === ops.length - 2 && ops[ops.length - 1]!.kind === 'return');
-  if (isPatternA) {
-    collectGuardConstraints(cond, true, out);
-  } else {
-    // Pattern B: leading early-return guard `if (guard) { return; }`.
-    const yesOps = ifOp.yes.operations;
-    const isPureEarlyReturn =
-      yesOps.length > 0 &&
-      yesOps[yesOps.length - 1]!.kind === 'return' &&
-      yesOps.slice(0, -1).every(isEffectFreePrefixOp);
-    if (!isPureEarlyReturn) return undefined;
-    collectGuardConstraints(cond, false, out);
-  }
+  collectGuardConstraints(leading.cond, leading.runWhenTruthy, out);
 
   if (
     out.conflict ||
@@ -1080,6 +1197,31 @@ export function detectReactionEdgeGuard(
     requireCurrent: out.requireCurrent,
     hasForbidCurrent: out.hasForbidCurrent,
     forbidCurrent: out.forbidCurrent,
+  };
+}
+
+/**
+ * Prove whether a capture-free `reaction` is gated by another pin's `sample.level`
+ * (e.g. an early-return latch enable check `if le.sample.level != Logic.high { return; }`).
+ */
+export function detectReactionPinLevelGuard(
+  declaration: Extract<DeclarationIR, { kind: 'reaction' }>,
+  instance: Instance,
+): ReactionPinLevelGuard | undefined {
+  const leading = scanLeadingGuardIf(declaration);
+  if (leading === undefined) return undefined;
+
+  const out: MutablePinLevelGuard = { conflict: false };
+  collectPinLevelConstraints(leading.cond, leading.runWhenTruthy, declaration.sourcePath[0], out);
+  if (out.conflict || out.pinName === undefined) return undefined;
+  if (out.requireLevel === undefined && out.forbidLevel === undefined) return undefined;
+  const pin = instance.pins.get(out.pinName);
+  if (pin === undefined) return undefined;
+  return {
+    pin,
+    pinName: out.pinName,
+    ...(out.requireLevel === undefined ? {} : { requireLevel: out.requireLevel }),
+    ...(out.forbidLevel === undefined ? {} : { forbidLevel: out.forbidLevel }),
   };
 }
 
@@ -1235,6 +1377,7 @@ export function buildSyncPropagationPlan(
           }
           touchedInstances.add(reaction.instance);
           reactionsToScan.push(reaction);
+          const pinLevelGuard = detectReactionPinLevelGuard(reaction.declaration, reaction.instance);
           targets.push({
             kind: 'reaction',
             order: reaction.order ?? 0,
@@ -1243,6 +1386,7 @@ export function buildSyncPropagationPlan(
             pin,
             field,
             edgeGuard: detectReactionEdgeGuard(reaction.declaration),
+            ...(pinLevelGuard === undefined ? {} : { pinLevelGuard }),
             runner,
           });
         }
@@ -1415,6 +1559,7 @@ export function buildSyncPropagationPlan(
           field: target.field,
           edgeGuard: target.edgeGuard,
           runner: target.runner,
+          runReaction: target.runner.runReaction ?? ((rf) => target.runner(undefined, rf)),
           targetInstance: target.reaction.instance,
           frame: { previous: undefined, current: undefined, captures: [] },
         };

@@ -1389,24 +1389,30 @@ export class DDLCompiler {
             )
               this.fail(node, 'Pin thresholds must be finite and satisfy low < high.');
           }
-          declarations.push({
-            kind: 'pin',
-            name: node.name,
-            ...(opts.has('low')
-              ? {
-                  low: this.computation(opts.get('low')!.value, numberType),
-                  high: this.computation(opts.get('high')!.value, numberType),
-                }
-              : {}),
-            ...(node.value
-              ? {
-                  initial: this.computation(node.value, intentType) as ComputationIR & {
-                    type: typeof intentType;
-                  },
-                }
-              : {}),
-            source,
-          });
+          const initial = node.value
+            ? {
+                initial: this.computation(node.value, intentType) as ComputationIR & {
+                  type: typeof intentType;
+                },
+              }
+            : {};
+          if (opts.has('low')) {
+            declarations.push({
+              kind: 'pin',
+              name: node.name,
+              low: this.computation(opts.get('low')!.value, numberType),
+              high: this.computation(opts.get('high')!.value, numberType),
+              ...initial,
+              source,
+            });
+          } else {
+            declarations.push({
+              kind: 'pin',
+              name: node.name,
+              ...initial,
+              source,
+            });
+          }
           break;
         }
         case 'MemoryDecl':
