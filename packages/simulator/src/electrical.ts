@@ -2512,6 +2512,11 @@ export function createElectricalNetwork(
       if (previous !== undefined && sameConfiguration(previous, component, nodes)) {
         cacheHits++;
         (nextCache ??= new Map()).set(key, previous);
+        for (let index = 0; index < previous.nodes.length; index++) {
+          const node = previous.nodes[index]!;
+          const voltage = previous.voltages[index]!;
+          if (publishedVoltages[node] !== voltage) pendingVoltages.set(node, voltage);
+        }
         continue;
       }
       const voltages = new Map(

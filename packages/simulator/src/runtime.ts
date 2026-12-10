@@ -267,6 +267,7 @@ class BoardRuntime implements Board {
   private inFusedSettle = false;
   bridgeStructuralEpoch = 0;
   readonly fusionPlan!: BoardFusionPlan;
+  private pinsBySlot: readonly ElectricalPin[] = [];
   private pinIdsBySlot: readonly string[] = [];
   private readonly byId = new Map<string, Instance>();
   private dispatchDepth = 0;
@@ -494,6 +495,7 @@ class BoardRuntime implements Board {
         this.flushDeferredElectrical,
       );
       this.deadElectricalSlots = new Uint8Array(pins.length);
+      this.pinsBySlot = pins;
       this.pinIdsBySlot = pins.map((pin) => pin.id);
       this.phase = 'initialize';
       for (const instance of this.instances) {
@@ -1095,31 +1097,118 @@ class BoardRuntime implements Board {
     this.pendingFusedFastSamples = undefined;
     this.pendingFusedFastVal = undefined;
   }
-  /** Dynamically promote a statically dead net to live when read or coupled at runtime. */
+  /** Dynamically promote a statically dead net and its coupled dead closure to live. */
   promoteDeadPin(slot: number): void {
     this.clearPendingFusedFast();
     if (this.deadElectricalSlots[slot] === 0) return;
-    const netIdx = this.fusionPlan.slotNet[slot]!;
-    const slots = this.fusionPlan.netSlots[netIdx]!;
-    for (let i = 0; i < slots.length; i++) {
-      this.deadElectricalSlots[slots[i]!] = 0;
+    const { slotNet, netSlots, netKinds, netVoltages, netCoupling } = this.fusionPlan;
+    const netCount = netKinds.length;
+    const startNet = slotNet[slot]!;
+    const queued = new Uint8Array(netCount);
+    const promotedNets: number[] = [];
+    const demoteSet = new Set<number>();
+
+    const enqueue = (netIdx: number): void => {
+      if (
+        queued[netIdx] !== 0 ||
+        netVoltages[netIdx] !== undefined ||
+        netKinds[netIdx] !== 'dead'
+      ) {
+        return;
+      }
+      queued[netIdx] = 1;
+      promotedNets.push(netIdx);
+    };
+
+    const expandFrom = (startIndex: number): void => {
+      for (let head = startIndex; head < promotedNets.length; head++) {
+        const curNet = promotedNets[head]!;
+        const staticNeighbors = netCoupling[curNet]!;
+        for (let i = 0; i < staticNeighbors.length; i++) {
+          enqueue(staticNeighbors[i]!);
+        }
+        const curSlots = netSlots[curNet]!;
+        for (let i = 0; i < curSlots.length; i++) {
+          const pin = this.pinsBySlot[curSlots[i]!];
+          if (pin === undefined) continue;
+          const intent = pin.intent;
+          for (let j = 0; j < intent.length; j++) {
+            const toSlot = this.electricalSlots.get(intent[j]!.to);
+            if (toSlot === undefined) continue;
+            const dstNet = slotNet[toSlot]!;
+            if (dstNet === curNet || netVoltages[dstNet] !== undefined) continue;
+            const kind = netKinds[dstNet];
+            if (kind === 'dead') enqueue(dstNet);
+            else if (kind === 'single-node-switched') demoteSet.add(dstNet);
+          }
+        }
+      }
+    };
+
+    enqueue(startNet);
+    expandFrom(0);
+
+    // Reverse dynamic coupling: any remaining dead net whose current intent targets a queued
+    // net must also be promoted until reaching a fixed point.
+    while (true) {
+      const prevLen = promotedNets.length;
+      for (let netIdx = 0; netIdx < netCount; netIdx++) {
+        if (queued[netIdx] !== 0 || netKinds[netIdx] !== 'dead') continue;
+        const slots = netSlots[netIdx]!;
+        let coupledToPromoted = false;
+        for (let i = 0; i < slots.length && !coupledToPromoted; i++) {
+          const pin = this.pinsBySlot[slots[i]!];
+          if (pin === undefined) continue;
+          const intent = pin.intent;
+          for (let j = 0; j < intent.length; j++) {
+            const toSlot = this.electricalSlots.get(intent[j]!.to);
+            if (toSlot === undefined) continue;
+            const dstNet = slotNet[toSlot]!;
+            if (dstNet !== netIdx && queued[dstNet] !== 0) {
+              coupledToPromoted = true;
+              break;
+            }
+          }
+        }
+        if (coupledToPromoted) enqueue(netIdx);
+      }
+      if (promotedNets.length === prevLen) break;
+      expandFrom(prevLen);
     }
-    if (this.fusionPlan.netKinds[netIdx] === 'dead') {
-      this.fusionPlan.netKinds[netIdx] = 'residual';
-      this.fusionPlan.counts.dead--;
-      this.fusionPlan.counts.residual++;
+
+    const promotedSlots: number[] = [];
+    for (let i = 0; i < promotedNets.length; i++) {
+      const netIdx = promotedNets[i]!;
+      const slots = netSlots[netIdx]!;
+      for (let j = 0; j < slots.length; j++) {
+        const s = slots[j]!;
+        this.deadElectricalSlots[s] = 0;
+        promotedSlots.push(s);
+      }
+      if (netKinds[netIdx] === 'dead') {
+        netKinds[netIdx] = 'residual';
+        this.fusionPlan.counts.dead--;
+        this.fusionPlan.counts.residual++;
+        this.fusionPlan.promotions++;
+      }
     }
-    this.fusionPlan.promotions++;
+
+    for (const switchedNetIdx of demoteSet) {
+      this.demoteSwitchedNet(switchedNetIdx, undefined, true);
+    }
+
     this.bridgeStructuralEpoch++;
     this.flushDeferredElectrical();
-    if (slots.length === 1) {
-      this.network.solveSlotInto(slots[0]!, this.publishSlot);
-    } else {
-      this.network.solveSlotBatchInto(slots, slots.length, this.publishSlot);
+    if (promotedSlots.length === 1) {
+      this.network.solveSlotInto(promotedSlots[0]!, this.publishSlot);
+    } else if (promotedSlots.length > 1) {
+      this.network.solveSlotBatchInto(promotedSlots, promotedSlots.length, this.publishSlot);
     }
-    for (let i = 0; i < slots.length; i++) this.markPin(slots[i]!);
+    for (let i = 0; i < promotedSlots.length; i++) this.markPin(promotedSlots[i]!);
     for (const jit of this.jits) invalidateJitForFusion(jit);
-    this.invalidateDirectSyncDependents(netIdx);
+    for (let i = 0; i < promotedNets.length; i++) {
+      this.invalidateDirectSyncDependents(promotedNets[i]!);
+    }
   }
   private invalidateDirectSyncDependents(netIdx: number): void {
     this.clearPendingFusedFast();
@@ -2813,13 +2902,7 @@ class BoardRuntime implements Board {
       if (this.deferredDeadLength !== 0) this.commitDeferredDeadWrites();
       if (this.deferredElectricalLength !== 0) this.flushDeferredElectrical();
     }
-    const pinBySlot: ElectricalPin[] = new Array(this.sampleSlotsBySlot.length);
-    for (const instance of this.instances) {
-      for (const pin of instance.pins.values()) {
-        const slot = this.electricalSlots.get(pin);
-        if (slot !== undefined) pinBySlot[slot] = pin;
-      }
-    }
+    const pinBySlot = this.pinsBySlot;
     const deadNetVoltages = new Map<number, number | null>();
     const visiting = new Set<number>();
     const resolveDeadNetVoltage = (netIdx: number): number | null => {

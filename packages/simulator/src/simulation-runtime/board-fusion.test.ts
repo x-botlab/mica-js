@@ -2382,4 +2382,413 @@ describe('RFC 0031 Phase 3 synchronous propagation & SCC fusion', () => {
     jsBoard.dispose();
     wasmBoard.dispose();
   });
+
+  it('issue #430: transitively promotes coupled dead nets (IR/J2 jumper scenario) on JIT pin read', () => {
+    const makeIr = (name: string, driveAt: number, releaseAt: number) => {
+      const ir = createDeviceBuilder({ name });
+      ir.pin({ name: 'vdd' });
+      ir.pin({ name: 'vss' });
+      ir.pin({ name: 'out', low: 0.8, high: 2.0 });
+      ir.start((b) => {
+        b.writeIntent(
+          'out',
+          b.combineIntents(b.resistor(b.pin('vdd'), b.constant(types.number, 10_000))),
+        );
+        b.wait(driveAt);
+        b.writeIntent(
+          'out',
+          b.combineIntents(b.resistor(b.pin('vss'), b.constant(types.number, 25))),
+        );
+        b.wait(releaseAt);
+        b.writeIntent(
+          'out',
+          b.combineIntents(b.resistor(b.pin('vdd'), b.constant(types.number, 10_000))),
+        );
+      });
+      return ir.finish();
+    };
+
+    const jumper = createDeviceBuilder({ name: 'JumperJ2' });
+    jumper.pin({ name: 'p1' });
+    jumper.pin({ name: 'p2' });
+    jumper.pin({ name: 'p6' });
+    jumper.start((b) => {
+      b.writeIntent('p1', b.combineIntents(b.resistor(b.pin('p2'), b.constant(types.number, 1))));
+      b.wait(12);
+      b.writeIntent('p1', b.combineIntents(b.resistor(b.pin('p6'), b.constant(types.number, 1))));
+    });
+
+    const mcu = createDeviceBuilder({ name: 'McuIrJ2' });
+    mcu.memory({ name: 'code', length: 16 });
+    mcu.state({ name: 'pc', type: types.number, initial: 0 });
+    mcu.state({ name: 'at8', type: types.number, initial: -1 });
+    mcu.state({ name: 'at10', type: types.number, initial: -1 });
+    mcu.state({ name: 'at16', type: types.number, initial: -1 });
+    mcu.pin({ name: 'vdd' });
+    mcu.pin({ name: 'vss' });
+    mcu.pin({ name: 'p1_1', low: 0.8, high: 2.0 });
+    mcu.start((b) => {
+      b.writeIntent(
+        'p1_1',
+        b.combineIntents(b.resistor(b.pin('vdd'), b.constant(types.number, 10_000))),
+      );
+    });
+
+    const translate: JitTranslate = ({ pc }, block) => {
+      const recordSample = (
+        b: Parameters<Parameters<typeof block.instruction>[1]>[0],
+        stateName: string,
+      ) => {
+        const s = b.readSample('p1_1');
+        b.writeState(
+          stateName,
+          b.select(
+            types.number,
+            b.equal(
+              types.logic,
+              b.field(s, 'level'),
+              b.constant(types.logic, types.logic.members.low),
+            ),
+            (y) => y.constant(types.number, 0),
+            (n) => n.constant(types.number, 1),
+          ),
+        );
+      };
+      if (pc === 0) {
+        block.instruction({ pc: 0, nextPc: 1 }, (b) => {
+          // Wait past u11's driveAt=5 while P11, N_B1, N_B2 are still dead.
+          b.elapse(8);
+        });
+      } else if (pc === 1) {
+        block.instruction({ pc: 1, nextPc: 2 }, (b) => {
+          recordSample(b, 'at8');
+          b.elapse(3);
+        });
+      } else if (pc === 2) {
+        block.instruction({ pc: 2, nextPc: 3 }, (b) => {
+          recordSample(b, 'at10');
+          b.elapse(5);
+        });
+      } else {
+        block.instruction({ pc: 3, nextPc: 3 }, (b) => {
+          recordSample(b, 'at16');
+          b.elapse(4);
+        });
+      }
+      return block.finish();
+    };
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'ir11',
+        model: makeIr('IrReceiver11', 5, 5),
+        create: () => ({ sync() {}, dispose() {} }),
+      },
+      {
+        id: 'ir20',
+        model: makeIr('IrReceiver20', 14, 100),
+        create: () => ({ sync() {}, dispose() {} }),
+      },
+      { id: 'jumper', model: jumper.finish(), create: () => ({ sync() {}, dispose() {} }) },
+      {
+        id: 'mcu',
+        model: mcu.finish(),
+        create: (ctx) => {
+          const reg = ctx.attachJit({ entry: 'cpu', code: 'code', pc: 'pc', translate });
+          return { sync() {}, dispose: () => reg.dispose() };
+        },
+      },
+    ]);
+
+    const desc = {
+      instances: [
+        { id: 'mcu', type: 'mcu' },
+        { id: 'j2', type: 'jumper' },
+        { id: 'u11', type: 'ir11' },
+        { id: 'u20', type: 'ir20' },
+      ],
+      nets: [
+        {
+          id: 'vdd',
+          voltage: 3.3,
+          pins: [
+            { instance: 'mcu', pin: 'vdd' },
+            { instance: 'u11', pin: 'vdd' },
+            { instance: 'u20', pin: 'vdd' },
+          ],
+        },
+        {
+          id: 'vss',
+          voltage: 0,
+          pins: [
+            { instance: 'mcu', pin: 'vss' },
+            { instance: 'u11', pin: 'vss' },
+            { instance: 'u20', pin: 'vss' },
+          ],
+        },
+        {
+          id: 'P11',
+          pins: [
+            { instance: 'mcu', pin: 'p1_1' },
+            { instance: 'j2', pin: 'p1' },
+          ],
+        },
+        {
+          id: 'N_B1',
+          pins: [
+            { instance: 'u11', pin: 'out' },
+            { instance: 'j2', pin: 'p2' },
+          ],
+        },
+        {
+          id: 'N_B2',
+          pins: [
+            { instance: 'u20', pin: 'out' },
+            { instance: 'j2', pin: 'p6' },
+          ],
+        },
+      ],
+    };
+
+    const runWith = (options: { execution: 'throughput' | 'precise'; boardFusion?: boolean }) => {
+      const board = createBoard(lib, desc, options);
+      try {
+        if (options.execution === 'throughput' && options.boardFusion !== false) {
+          const initial = fusionReport(board);
+          expect(initial.counts.dead).toBe(3);
+          expect(initial.nets.find((n) => n.id === 'P11')?.classification).toBe('dead');
+          expect(initial.nets.find((n) => n.id === 'N_B1')?.classification).toBe('dead');
+          expect(initial.nets.find((n) => n.id === 'N_B2')?.classification).toBe('dead');
+        }
+        board.runUntil(20);
+        const mcuInst = (board as unknown as { instances: readonly Instance[] }).instances[0]!;
+        return {
+          at8: mcuInst.states.get('at8'),
+          at10: mcuInst.states.get('at10'),
+          at16: mcuInst.states.get('at16'),
+          report: fusionReport(board),
+        };
+      } finally {
+        board.dispose();
+      }
+    };
+
+    const precise = runWith({ execution: 'precise' });
+    const unfused = runWith({ execution: 'throughput', boardFusion: false });
+    const fused = runWith({ execution: 'throughput', boardFusion: true });
+
+    expect(precise.at8).toBe(0);
+    expect(precise.at10).toBe(1);
+    expect(precise.at16).toBe(0);
+    expect(unfused.at8).toBe(precise.at8);
+    expect(unfused.at10).toBe(precise.at10);
+    expect(unfused.at16).toBe(precise.at16);
+    expect(fused.at8).toBe(precise.at8);
+    expect(fused.at10).toBe(precise.at10);
+    expect(fused.at16).toBe(precise.at16);
+    expect(fused.report.counts.dead).toBe(0);
+    expect(fused.report.promotions).toBe(3);
+    expect(fused.report.nets.find((n) => n.id === 'P11')?.classification).toBe('residual');
+    expect(fused.report.nets.find((n) => n.id === 'N_B1')?.classification).toBe('residual');
+    expect(fused.report.nets.find((n) => n.id === 'N_B2')?.classification).toBe('residual');
+  });
+
+  it('issue #430: transitively promotes multi-hop unilateral dead chains (A <- B <- C)', () => {
+    const reader = createDeviceBuilder({ name: 'DeadChainReader' });
+    reader.memory({ name: 'code', length: 8 });
+    reader.state({ name: 'pc', type: types.number, initial: 0 });
+    reader.state({ name: 'seenLow', type: types.bool, initial: false });
+    reader.pin({ name: 'pA', low: 0.8, high: 2.0 });
+
+    const translate: JitTranslate = ({ pc }, block) => {
+      if (pc === 0) {
+        block.instruction({ pc: 0, nextPc: 1 }, (b) => {
+          b.elapse(5);
+        });
+      } else {
+        block.instruction({ pc: 1, nextPc: 1 }, (b) => {
+          b.writeState(
+            'seenLow',
+            b.equal(
+              types.logic,
+              b.field(b.readSample('pA'), 'level'),
+              b.constant(types.logic, types.logic.members.low),
+            ),
+          );
+          b.elapse(5);
+        });
+      }
+      return block.finish();
+    };
+
+    const bridge = createDeviceBuilder({ name: 'UnilateralBridge' });
+    bridge.pin({ name: 'from' });
+    bridge.pin({ name: 'to' });
+    bridge.start((b) => {
+      b.writeIntent('from', b.combineIntents(b.resistor(b.pin('to'), b.constant(types.number, 1))));
+    });
+
+    const driver = createDeviceBuilder({ name: 'DeadChainDriver' });
+    driver.pin({ name: 'vss' });
+    driver.pin({ name: 'pC' });
+    driver.start((b) => {
+      b.wait(2);
+      b.writeIntent('pC', b.combineIntents(b.resistor(b.pin('vss'), b.constant(types.number, 25))));
+    });
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'reader',
+        model: reader.finish(),
+        create: (ctx) => {
+          const reg = ctx.attachJit({ entry: 'cpu', code: 'code', pc: 'pc', translate });
+          return { sync() {}, dispose: () => reg.dispose() };
+        },
+      },
+      { id: 'bridge', model: bridge.finish(), create: () => ({ sync() {}, dispose() {} }) },
+      { id: 'driver', model: driver.finish(), create: () => ({ sync() {}, dispose() {} }) },
+    ]);
+
+    const desc = {
+      instances: [
+        { id: 'r', type: 'reader' },
+        { id: 'b1', type: 'bridge' },
+        { id: 'b2', type: 'bridge' },
+        { id: 'd', type: 'driver' },
+      ],
+      nets: [
+        { id: 'vss', voltage: 0, pins: [{ instance: 'd', pin: 'vss' }] },
+        {
+          id: 'A',
+          pins: [
+            { instance: 'r', pin: 'pA' },
+            { instance: 'b1', pin: 'to' },
+          ],
+        },
+        {
+          id: 'B',
+          pins: [
+            { instance: 'b1', pin: 'from' },
+            { instance: 'b2', pin: 'to' },
+          ],
+        },
+        {
+          id: 'C',
+          pins: [
+            { instance: 'b2', pin: 'from' },
+            { instance: 'd', pin: 'pC' },
+          ],
+        },
+      ],
+    };
+
+    const board = createBoard(lib, desc, { execution: 'throughput', boardFusion: true });
+    expect(fusionReport(board).counts.dead).toBe(3);
+    board.runUntil(8);
+    const inst = (board as unknown as { instances: readonly Instance[] }).instances[0]!;
+    expect(inst.states.get('seenLow')).toBe(true);
+    expect(fusionReport(board).counts.dead).toBe(0);
+    expect(fusionReport(board).promotions).toBe(3);
+    board.dispose();
+  });
+
+  it('issue #430: JIT dynamic multi-target write promotes dead targets and demotes switched targets', () => {
+    const dut = createDeviceBuilder({ name: 'JitMultiTargetPromote' });
+    dut.memory({ name: 'code', length: 8 });
+    dut.state({ name: 'pc', type: types.number, initial: 0 });
+    dut.state({ name: 'observed', type: types.number, initial: -1 });
+    dut.pin({ name: 'vdd' });
+    dut.pin({ name: 'vss' });
+    dut.pin({ name: 'deadSrc', low: 0.8, high: 2.0 });
+    dut.pin({ name: 'deadDst', low: 0.8, high: 2.0 });
+    dut.pin({ name: 'switchedDst', low: 0.8, high: 2.0 });
+    dut.start((b) => {
+      b.writeIntent(
+        'deadDst',
+        b.combineIntents(b.resistor(b.pin('vss'), b.constant(types.number, 25))),
+      );
+      b.writeIntent(
+        'switchedDst',
+        b.combineIntents(b.resistor(b.pin('vdd'), b.constant(types.number, 10_000))),
+      );
+    });
+    dut.reaction(
+      {
+        name: 'onSwitched',
+        sourcePath: ['switchedDst', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'prev',
+        current: 'curr',
+        captures: [],
+      },
+      {},
+      (b) => {
+        const v = b.field(b.readSample('switchedDst'), 'voltage');
+        b.if(
+          b.isNone(v),
+          () => {},
+          (t) => {
+            t.writeState('observed', t.nonNull(v));
+          },
+        );
+      },
+    );
+
+    const translate: JitTranslate = ({ pc }, block) => {
+      if (pc === 0) {
+        block.instruction({ pc: 0, nextPc: 1 }, (b) => {
+          b.elapse(2);
+        });
+      } else {
+        block.instruction({ pc: 1, nextPc: 1 }, (b) => {
+          b.writeIntent(
+            'deadSrc',
+            b.combineIntents(
+              b.resistor(b.pin('deadDst'), b.constant(types.number, 10)),
+              b.resistor(b.pin('switchedDst'), b.constant(types.number, 10)),
+            ),
+          );
+          b.elapse(2);
+        });
+      }
+      return block.finish();
+    };
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'dut',
+        model: dut.finish(),
+        create: (ctx) => {
+          const reg = ctx.attachJit({ entry: 'cpu', code: 'code', pc: 'pc', translate });
+          return { sync() {}, dispose: () => reg.dispose() };
+        },
+      },
+    ]);
+    const desc = {
+      instances: [{ id: 'u1', type: 'dut' }],
+      nets: [
+        { id: 'vdd', voltage: 3.3, pins: [{ instance: 'u1', pin: 'vdd' }] },
+        { id: 'vss', voltage: 0, pins: [{ instance: 'u1', pin: 'vss' }] },
+      ],
+    };
+
+    const precise = createBoard(lib, desc, { execution: 'precise' });
+    precise.runUntil(6);
+    const preciseVal = (
+      precise as unknown as { instances: readonly Instance[] }
+    ).instances[0]!.states.get('observed') as number;
+    precise.dispose();
+
+    const fused = createBoard(lib, desc, { execution: 'throughput', boardFusion: true });
+    expect(fusionReport(fused).counts.dead).toBe(2);
+    expect(fusionReport(fused).counts.singleNodeSwitched).toBe(1);
+    fused.runUntil(6);
+    const fusedVal = (
+      fused as unknown as { instances: readonly Instance[] }
+    ).instances[0]!.states.get('observed') as number;
+    expect(fusedVal).toBeCloseTo(preciseVal, 9);
+    expect(fusionReport(fused).counts.dead).toBe(0);
+    expect(fusionReport(fused).counts.singleNodeSwitched).toBe(0);
+    fused.dispose();
+  });
 });

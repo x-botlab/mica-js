@@ -402,9 +402,8 @@ function promoteDeadPinsForRegion(
       const srcPin = instance.pins.get(pinName);
       if (srcPin === undefined) return;
       const srcSlot = board.electricalSlot(srcPin);
-      const isDead = board.deadElectricalSlots[srcSlot] !== 0;
-      const isSwitched = !isDead && board.switchedNetBySlot[srcSlot] !== undefined;
-      if (!isDead && !isSwitched) return;
+      let isDead = board.deadElectricalSlots[srcSlot] !== 0;
+      let isSwitched = !isDead && board.switchedNetBySlot[srcSlot] !== undefined;
       const srcNet = board.fusionSlotNet[srcSlot]!;
       for (const target of targets) {
         if (target === null) {
@@ -414,15 +413,25 @@ function promoteDeadPinsForRegion(
         const dstPin = instance.pins.get(target);
         if (dstPin === undefined) continue;
         const dstSlot = board.electricalSlot(dstPin);
+        if (board.constantPinSamples[dstSlot] !== undefined) continue;
         const dstNet = board.fusionSlotNet[dstSlot]!;
-        if (isDead) {
-          if (board.constantPinSamples[dstSlot] === undefined && dstSlot !== srcSlot) {
-            board.promoteDeadPin(srcSlot);
-            return;
+        if (isDead && dstSlot !== srcSlot) {
+          board.promoteDeadPin(srcSlot);
+          isDead = false;
+          if (dstNet !== srcNet) {
+            if (board.deadElectricalSlots[dstSlot] !== 0) board.promoteDeadPin(dstSlot);
+            else if (board.switchedNetBySlot[dstSlot] !== undefined) {
+              board.demoteSwitchedNet(dstNet, undefined, true);
+            }
           }
-        } else if (board.constantPinSamples[dstSlot] === undefined && dstNet !== srcNet) {
+        } else if (isSwitched && dstNet !== srcNet) {
           board.demoteSwitchedNet(srcNet, dstNet, true);
-          return;
+          isSwitched = false;
+        } else if (dstNet !== srcNet) {
+          if (board.deadElectricalSlots[dstSlot] !== 0) board.promoteDeadPin(dstSlot);
+          else if (board.switchedNetBySlot[dstSlot] !== undefined) {
+            board.demoteSwitchedNet(dstNet, undefined, true);
+          }
         }
       }
     },
@@ -471,7 +480,10 @@ const mergedFunctionsCache = new WeakMap<
   ReadonlyMap<string, import('@mica-js/device-model').DeclarationIR>,
   WeakMap<
     object,
-    ReadonlyMap<string, Extract<import('@mica-js/device-model').DeclarationIR, { kind: 'function' }>> | null
+    ReadonlyMap<
+      string,
+      Extract<import('@mica-js/device-model').DeclarationIR, { kind: 'function' }>
+    > | null
   >
 >();
 
@@ -480,7 +492,10 @@ function mergedDirectFunctions(
   declarations: ReadonlyMap<string, import('@mica-js/device-model').DeclarationIR>,
   jitFunctions: Jit['functions'],
 ):
-  | ReadonlyMap<string, Extract<import('@mica-js/device-model').DeclarationIR, { kind: 'function' }>>
+  | ReadonlyMap<
+      string,
+      Extract<import('@mica-js/device-model').DeclarationIR, { kind: 'function' }>
+    >
   | undefined {
   let byJit = mergedFunctionsCache.get(declarations);
   if (byJit === undefined) {
