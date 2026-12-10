@@ -1008,3 +1008,188 @@ test('M3: solveSlotBatch atomic fallback with duplicate/mixed-island slots and s
   assert.deepEqual(runMode('throughput'), [{ t: 10, v: 1 }]);
   assert.deepEqual(runMode('throughput'), runMode('precise'));
 });
+
+test('issue #429: runSolve syncs publishedVoltages on cache hit after solveIslandSingle, finishLeaf, and solveIslandBatch', () => {
+  // 1. solveIslandSingle (2-node micro-island) + 4-node non-island block -> runSolve cache hit
+  {
+    const vcc = makePin('vcc', false);
+    const gnd = makePin('gnd', false);
+    const p3_5 = makePin('p3_5', true);
+    const p3_2 = makePin('p3_2', true);
+    const s13 = makePin('s13', false);
+    const n1 = makePin('n1', true);
+    const n2 = makePin('n2', true);
+    const n3 = makePin('n3', true);
+    const n4 = makePin('n4', true);
+    const pins = [vcc, gnd, p3_5, p3_2, s13, n1, n2, n3, n4];
+    const net = createElectricalNetwork(pins, [
+      { id: 'vcc', pins: [vcc], voltage: 3.3 },
+      { id: 'gnd', pins: [gnd], voltage: 0 },
+      { id: 'net_p3_5', pins: [p3_5] },
+      { id: 'net_p3_2', pins: [p3_2, s13] },
+      { id: 'n1', pins: [n1] },
+      { id: 'n2', pins: [n2] },
+      { id: 'n3', pins: [n3] },
+      { id: 'n4', pins: [n4] },
+    ]);
+
+    p3_5.intent = [{ to: vcc, resistance: 10_000 }];
+    p3_2.intent = [{ to: vcc, resistance: 10_000 }];
+    s13.intent = [{ to: p3_5, resistance: 1 }];
+    n1.intent = [
+      { to: vcc, resistance: 10_000 },
+      { to: n2, resistance: 100 },
+    ];
+    n2.intent = [{ to: n3, resistance: 100 }];
+    n3.intent = [{ to: n4, resistance: 100 }];
+    n4.intent = [{ to: gnd, resistance: 10_000 }];
+    net.solve();
+    assert.equal(p3_5.sample.level, 'high');
+    assert.equal(p3_2.sample.level, 'high');
+
+    // Fast path: solveIslandSingle pulls p3_5 & p3_2 low and sets blocksStale = true
+    p3_5.intent = [{ to: gnd, resistance: 25 }];
+    const islandChanged = net.solveSlot(2);
+    assert.ok(islandChanged.includes(2) && islandChanged.includes(3));
+    assert.equal(p3_5.sample.level, 'low');
+    assert.equal(p3_2.sample.level, 'low');
+
+    // Return p3_5 to cached VCC pull-up while dirtying non-island n4 -> runSolve cache hit
+    const hitsBefore = net.stats.cacheHits;
+    p3_5.intent = [{ to: vcc, resistance: 10_000 }];
+    n4.intent = [{ to: gnd, resistance: 25 }];
+    const batchChanged = net.solveSlots([2, 8]);
+    assert.ok(net.stats.cacheHits > hitsBefore, 'cached micro-island block should hit cache');
+    assert.ok(batchChanged.includes(2), 'p3_5 should be published as changed');
+    assert.ok(batchChanged.includes(3), 'p3_2 should be published as changed');
+    assert.equal(p3_5.sample.voltage, 3.3);
+    assert.equal(p3_5.sample.level, 'high');
+    assert.equal(p3_2.sample.voltage, 3.3);
+    assert.equal(p3_2.sample.level, 'high');
+    assert.deepEqual(net.solve(), []);
+  }
+
+  // 2. finishLeaf (single-slot leaf fast path) -> runSolve cache hit
+  {
+    const vcc = makePin('vcc', false);
+    const gnd = makePin('gnd', false);
+    const leaf = makePin('leaf', true);
+    const n1 = makePin('n1', true);
+    const n2 = makePin('n2', true);
+    const n3 = makePin('n3', true);
+    const n4 = makePin('n4', true);
+    const net = createElectricalNetwork(
+      [vcc, gnd, leaf, n1, n2, n3, n4],
+      [
+        { id: 'vcc', pins: [vcc], voltage: 3.3 },
+        { id: 'gnd', pins: [gnd], voltage: 0 },
+        { id: 'leaf', pins: [leaf] },
+        { id: 'n1', pins: [n1] },
+        { id: 'n2', pins: [n2] },
+        { id: 'n3', pins: [n3] },
+        { id: 'n4', pins: [n4] },
+      ],
+    );
+
+    leaf.intent = [{ to: vcc, resistance: 10_000 }];
+    n1.intent = [
+      { to: vcc, resistance: 10_000 },
+      { to: n2, resistance: 100 },
+    ];
+    n2.intent = [{ to: n3, resistance: 100 }];
+    n3.intent = [{ to: n4, resistance: 100 }];
+    n4.intent = [{ to: gnd, resistance: 10_000 }];
+    net.solve();
+
+    // Admit leaf shape for vcc -> gnd and leave leaf at gnd via finishLeaf
+    leaf.intent = [{ to: gnd, resistance: 25 }];
+    const leafBefore = net.stats.leafPropagations;
+    net.solveSlot(2);
+    assert.equal(net.stats.leafPropagations, leafBefore + 1);
+    assert.equal(leaf.sample.level, 'low');
+
+    // Return leaf to cached VCC pull-up while dirtying non-leaf n4 -> runSolve cache hit
+    const hitsBefore = net.stats.cacheHits;
+    leaf.intent = [{ to: vcc, resistance: 10_000 }];
+    n4.intent = [{ to: gnd, resistance: 25 }];
+    const changed = net.solveSlots([2, 6]);
+    assert.ok(net.stats.cacheHits > hitsBefore, 'cached leaf block should hit cache');
+    assert.ok(changed.includes(2));
+    assert.equal(leaf.sample.voltage, 3.3);
+    assert.equal(leaf.sample.level, 'high');
+    assert.deepEqual(net.solve(), []);
+  }
+
+  // 3. solveIslandBatch -> runSolve cache hit
+  {
+    const vcc = makePin('vcc', false);
+    const gnd = makePin('gnd', false);
+    const a1 = makePin('a1', true);
+    const a2 = makePin('a2', true);
+    const b1 = makePin('b1', true);
+    const b2 = makePin('b2', true);
+    const n1 = makePin('n1', true);
+    const n2 = makePin('n2', true);
+    const n3 = makePin('n3', true);
+    const n4 = makePin('n4', true);
+    const net = createElectricalNetwork(
+      [vcc, gnd, a1, a2, b1, b2, n1, n2, n3, n4],
+      [
+        { id: 'vcc', pins: [vcc], voltage: 3.3 },
+        { id: 'gnd', pins: [gnd], voltage: 0 },
+        { id: 'a1', pins: [a1] },
+        { id: 'a2', pins: [a2] },
+        { id: 'b1', pins: [b1] },
+        { id: 'b2', pins: [b2] },
+        { id: 'n1', pins: [n1] },
+        { id: 'n2', pins: [n2] },
+        { id: 'n3', pins: [n3] },
+        { id: 'n4', pins: [n4] },
+      ],
+    );
+
+    a1.intent = [{ to: vcc, resistance: 10_000 }];
+    a2.intent = [
+      { to: vcc, resistance: 10_000 },
+      { to: a1, resistance: 1 },
+    ];
+    b1.intent = [{ to: vcc, resistance: 10_000 }];
+    b2.intent = [
+      { to: vcc, resistance: 10_000 },
+      { to: b1, resistance: 1 },
+    ];
+    n1.intent = [
+      { to: vcc, resistance: 10_000 },
+      { to: n2, resistance: 100 },
+    ];
+    n2.intent = [{ to: n3, resistance: 100 }];
+    n3.intent = [{ to: n4, resistance: 100 }];
+    n4.intent = [{ to: gnd, resistance: 10_000 }];
+    net.solve();
+
+    // solveIslandBatch updates both micro-islands
+    a1.intent = [{ to: gnd, resistance: 25 }];
+    b1.intent = [{ to: gnd, resistance: 25 }];
+    net.solveSlots([2, 4]);
+    assert.equal(a1.sample.level, 'low');
+    assert.equal(a2.sample.level, 'low');
+    assert.equal(b1.sample.level, 'low');
+    assert.equal(b2.sample.level, 'low');
+
+    // Return both micro-islands to cached VCC pull-up while dirtying non-island n4 -> runSolve cache hit
+    const hitsBefore = net.stats.cacheHits;
+    a1.intent = [{ to: vcc, resistance: 10_000 }];
+    b1.intent = [{ to: vcc, resistance: 10_000 }];
+    n4.intent = [{ to: gnd, resistance: 25 }];
+    const changed = net.solveSlots([2, 4, 9]);
+    assert.ok(net.stats.cacheHits > hitsBefore, 'cached micro-island blocks should hit cache');
+    for (const slot of [2, 3, 4, 5]) {
+      assert.ok(changed.includes(slot), `slot ${slot} must be published as changed`);
+    }
+    assert.equal(a1.sample.voltage, 3.3);
+    assert.equal(a2.sample.voltage, 3.3);
+    assert.equal(b1.sample.voltage, 3.3);
+    assert.equal(b2.sample.voltage, 3.3);
+    assert.deepEqual(net.solve(), []);
+  }
+});

@@ -155,6 +155,7 @@ export interface BoardFusionPlan {
   readonly netIds: readonly string[];
   readonly netKinds: NetClassification[];
   readonly netVoltages: readonly (number | undefined)[];
+  readonly netCoupling: readonly (readonly number[])[];
   readonly counts: BoardFusionCounts;
   promotions: number;
   demotions: number;
@@ -378,6 +379,7 @@ export function analyzeBoardFusion(
       netIds,
       netKinds,
       netVoltages,
+      netCoupling: Array.from({ length: netCount }, () => []),
       counts,
       promotions: 0,
       demotions: 0,
@@ -633,6 +635,7 @@ export function analyzeBoardFusion(
     netIds,
     netKinds,
     netVoltages,
+    netCoupling: coupling.map((neighbors) => [...neighbors]),
     counts,
     promotions: 0,
     demotions: 0,
@@ -1377,7 +1380,10 @@ export function buildSyncPropagationPlan(
           }
           touchedInstances.add(reaction.instance);
           reactionsToScan.push(reaction);
-          const pinLevelGuard = detectReactionPinLevelGuard(reaction.declaration, reaction.instance);
+          const pinLevelGuard = detectReactionPinLevelGuard(
+            reaction.declaration,
+            reaction.instance,
+          );
           targets.push({
             kind: 'reaction',
             order: reaction.order ?? 0,
