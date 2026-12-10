@@ -11,6 +11,7 @@ export function writeLoopsFor(
   board: JitRuntimeHost,
   jit: Jit,
   layout: DirectJitLayout,
+  onProbingChange?: (probing: boolean) => void,
 ): WriteLoops | undefined {
   const hints = jit.traceHints?.writes;
   if (
@@ -27,6 +28,7 @@ export function writeLoopsFor(
     layout.states.get(hints.activity)!,
     jit.traceHints?.timing?.blocked ? layout.states.get(jit.traceHints.timing.blocked) : undefined,
     hints.when && { slot: layout.states.get(hints.when.state)!, equals: hints.when.equals },
+    onProbingChange,
   );
 }
 
@@ -53,6 +55,7 @@ class WriteLoops {
     private readonly storeSlot: number,
     private readonly blockedSlot: number | undefined,
     private readonly when?: { slot: number; equals: number | boolean },
+    private readonly onProbingChange?: (probing: boolean) => void,
   ) {}
 
   hasHead(instructions: readonly JitInstruction[]): boolean {
@@ -70,12 +73,16 @@ class WriteLoops {
       if (this.probing && ++this.quietReviews >= this.board.directTracePolicy.activeWindows) {
         for (const head of this.heads.values()) head.lease?.dispose();
         this.probing = false;
+        this.onProbingChange?.(false);
       }
       return;
     }
     this.quietReviews = 0;
     if (!this.probing && ++this.busyReviews < this.board.directTracePolicy.activeWindows) return;
-    this.probing = true;
+    if (!this.probing) {
+      this.probing = true;
+      this.onProbingChange?.(true);
+    }
     const version = this.jit.instance.codeVersion(this.jit.options.code);
     if (this.version !== version || this.revision !== this.jit.revision) {
       const previous = this.heads;

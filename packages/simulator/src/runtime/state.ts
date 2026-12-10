@@ -201,9 +201,11 @@ export interface DirectExecution {
   /** Fixed dispatcher plus incrementally installed instruction routes. */
   readonly session: DirectJitSession;
   readonly pollLoops: import('./poll-loops').PollLoops | undefined;
+  readonly hotLoops: import('./hot-loops').HotLoops | undefined;
   /** Dormant until a translated flash instruction can actually write LCD chip select. */
   readonly writeLoopSelector: ReturnType<typeof import('./write-loops').writeLoopsFor>;
   writeLoops: DirectExecution['writeLoopSelector'];
+  lastRunElapsedPs: number;
   readonly frame: DirectJitFrame;
   /** Current session routes; rebuilt per access, so use it only for diagnostics. */
   readonly pcs: ReadonlySet<number>;

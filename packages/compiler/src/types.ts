@@ -278,6 +278,8 @@ export interface DirectJitBinding {
   readonly pc: { readonly name: string; readonly index: number };
   /** Validated synchronous functions eligible for same-frame direct calls. */
   readonly functions?: ReadonlyMap<string, Extract<DeclarationIR, { kind: 'function' }>>;
+  /** Primitive device constants folded directly instead of querying `host.read('const', ...)`. */
+  readonly constants?: ReadonlyMap<string, unknown>;
   /** Entry-blocked state slots: `beforeInstruction` hook reads. */
   readonly entryBlockedStates?: ReadonlySet<string>;
   /** Entry-blocked memory slots: self-modifying code and `beforeInstruction` hook reads. */

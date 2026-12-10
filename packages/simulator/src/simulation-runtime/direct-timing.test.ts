@@ -1571,8 +1571,14 @@ it('folds stationary RAM polls up to a service or external write and resumes at 
   const configure: NonNullable<HarnessOptions['configure']> = (builder) => {
     builder.state({ name: 'sessionTicks', type: types.number, initial: 0 });
   };
-  const candidate = createHarness({ configure, translate });
-  const precise = createHarness({ configure, translate, execution: 'precise' });
+  const candidate = createHarness({ configure, translate, codeLength: 32, load: new Uint8Array(32) });
+  const precise = createHarness({
+    configure,
+    translate,
+    codeLength: 32,
+    load: new Uint8Array(32),
+    execution: 'precise',
+  });
   const advance = (at: number) => {
     for (const h of [candidate, precise]) h.board.runUntil(at);
     expect([...candidate.instance.states]).toEqual([...precise.instance.states]);
@@ -1669,8 +1675,14 @@ it('folds zero-memory-read stationary spin loops up to service boundaries', () =
   const configure: NonNullable<HarnessOptions['configure']> = (builder) => {
     builder.state({ name: 'sessionTicks', type: types.number, initial: 0 });
   };
-  const candidate = createHarness({ configure, translate });
-  const precise = createHarness({ configure, translate, execution: 'precise' });
+  const candidate = createHarness({ configure, translate, codeLength: 32, load: new Uint8Array(32) });
+  const precise = createHarness({
+    configure,
+    translate,
+    codeLength: 32,
+    load: new Uint8Array(32),
+    execution: 'precise',
+  });
   const advance = (at: number) => {
     for (const h of [candidate, precise]) h.board.runUntil(at);
     expect([...candidate.instance.states]).toEqual([...precise.instance.states]);
@@ -1978,8 +1990,14 @@ it('declines non-stationary polling loops with two changing induction states whi
     builder.state({ name: 'r0', type: types.number, initial: 0 });
     builder.state({ name: 'r1', type: types.number, initial: 0 });
   };
-  const candidate = createHarness({ configure, translate });
-  const precise = createHarness({ configure, translate, execution: 'precise' });
+  const candidate = createHarness({ configure, translate, codeLength: 32, load: new Uint8Array(32) });
+  const precise = createHarness({
+    configure,
+    translate,
+    codeLength: 32,
+    load: new Uint8Array(32),
+    execution: 'precise',
+  });
   try {
     for (const at of [1, 2e9, 4e9, 6e9]) {
       candidate.board.runUntil(at);
@@ -1988,6 +2006,191 @@ it('declines non-stationary polling loops with two changing induction states whi
     }
     expect(candidate.jit.direct!.pollLoops!.stats.recordings).toBeGreaterThan(0);
     expect(candidate.jit.direct!.pollLoops!.stats.rounds).toBe(0);
+  } finally {
+    candidate.dispose();
+    precise.dispose();
+  }
+});
+
+it('executes model-declared functions reading constants and enums in Direct JIT without fallback', () => {
+  const quantum = 10_000_000;
+  const runFor = (execution: 'throughput' | 'precise') => {
+    const modeMembers = ['idle', 'fast'] as const;
+    const makeModeEnum = (b: ReturnType<typeof createDeviceBuilder>) =>
+      b.enum({ name: 'Mode', members: modeMembers });
+    let modeType!: ReturnType<typeof makeModeEnum>;
+    const configure: NonNullable<HarnessOptions['configure']> = (builder) => {
+      modeType = makeModeEnum(builder);
+      builder.constant({ name: 'kBias', type: types.number, value: 11 });
+      builder.state({ name: 'flag', type: types.bool, initial: false });
+      builder.state({ name: 'out', type: types.number, initial: 0 });
+      builder.pureFn(
+        {
+          name: 'pickMode',
+          params: [
+            { name: 'isFast', type: types.bool },
+            { name: 'fallback', type: modeType },
+          ],
+          returns: modeType,
+        },
+        (body, { isFast, fallback }) => {
+          body.if(isFast, (yes) => {
+            yes.returnValue(yes.constant(modeType, modeType.members.fast));
+          });
+          body.returnValue(fallback);
+        },
+      );
+      builder.fn(
+        {
+          name: 'computeBias',
+          params: [{ name: 'mode', type: modeType }],
+          returns: types.number,
+        },
+        (body, { mode }) => {
+          const bias = body.readConst('kBias', types.number);
+          body.if(
+            body.equal(modeType, mode, body.constant(modeType, modeType.members.fast)),
+            (yes) => {
+              yes.returnValue(yes.add(bias, yes.constant(types.number, 100)));
+            },
+          );
+          body.returnValue(body.add(bias, body.constant(types.number, 10)));
+        },
+      );
+    };
+    const translate: JitTranslate = (_input, block) => {
+      block.instruction({ pc: 0, nextPc: 0 }, (body) => {
+        const flag = body.readState('flag', types.bool);
+        const chosen = body.callValue(
+          'pickMode',
+          modeType,
+          flag,
+          body.constant(modeType, modeType.members.idle),
+        );
+        const result = body.callValue('computeBias', types.number, chosen);
+        body.writeState('out', body.add(body.readState('out', types.number), result));
+        body.writeState('flag', body.not(flag));
+        body.elapse(quantum);
+      });
+      return block.finish();
+    };
+    return createHarness({ configure, translate, execution });
+  };
+
+  const candidate = runFor('throughput');
+  const precise = runFor('precise');
+  try {
+    for (const at of [quantum, 2 * quantum, 5 * quantum]) {
+      candidate.board.runUntil(at);
+      precise.board.runUntil(at);
+      expect([...candidate.instance.states]).toEqual([...precise.instance.states]);
+    }
+    expect(candidate.instance.states.get('out')).toBe(21 + 111 + 21 + 111 + 21);
+    const stats = directJitStats(candidate.jit);
+    expect(stats?.directFallbacks).toBe(0);
+    expect(stats?.directGenericInstructions).toBe(0);
+  } finally {
+    candidate.dispose();
+    precise.dispose();
+  }
+});
+
+it('accelerates polymorphic multi-block loops under IRQ phase lock without traceHints.writes', () => {
+  const quantum = 1_000_000;
+  const irqPeriod = 1_000_000_000;
+  const translate: JitTranslate = (input, block) => {
+    if (input.pc === 0) {
+      block.instruction({ pc: 0, nextPc: 4 }, (body) => {
+        const cur = body.readState('r0', types.number);
+        body.writeState('r0', body.subtract(cur, body.constant(types.number, 1)));
+        body.if(
+          body.greaterThan(cur, body.constant(types.number, 15_000)),
+          (yes) => {
+            yes.writeState('hiAcc', yes.add(yes.readState('hiAcc', types.number), yes.constant(types.number, 1)));
+          },
+          (no) => {
+            no.writeState('loAcc', no.add(no.readState('loAcc', types.number), no.constant(types.number, 2)));
+            no.store32le(
+              no.memory('sram'),
+              no.constant(types.number, 0),
+              no.readState('loAcc', types.number),
+            );
+          },
+        );
+        body.elapse(quantum);
+      });
+    } else if (input.pc === 4) {
+      block.instruction({ pc: 4, nextPc: 0 }, (body) => {
+        const rem = body.readState('r0', types.number);
+        body.if(body.lessThanOrEqual(rem, body.constant(types.number, 500)), (exit) => {
+          exit.writeState('pc', exit.constant(types.number, 8));
+        });
+        body.elapse(quantum);
+      });
+    } else if (input.pc === 8) {
+      block.instruction({ pc: 8, nextPc: 8 }, (body) => {
+        body.writeState('terminal', body.constant(types.number, 1));
+        body.stop();
+      });
+    } else {
+      block.instruction({ pc: 16, nextPc: 0 }, (body) => {
+        body.writeState('irqCount', body.add(body.readState('irqCount', types.number), body.constant(types.number, 1)));
+        body.writeState('pc', body.readState('irqReturnPc', types.number));
+        body.elapse(quantum);
+      });
+    }
+    return block.finish();
+  };
+  const configure: NonNullable<HarnessOptions['configure']> = (builder) => {
+    builder.state({ name: 'r0', type: types.number, initial: 30_000 });
+    builder.state({ name: 'hiAcc', type: types.number, initial: 0 });
+    builder.state({ name: 'loAcc', type: types.number, initial: 0 });
+    builder.state({ name: 'irqCount', type: types.number, initial: 0 });
+    builder.state({ name: 'irqReturnPc', type: types.number, initial: 0 });
+  };
+  const candidate = createHarness({ configure, translate, codeLength: 32, load: new Uint8Array(32) });
+  const precise = createHarness({
+    configure,
+    translate,
+    codeLength: 32,
+    load: new Uint8Array(32),
+    execution: 'precise',
+  });
+  try {
+    const scheduleIrqs = (h: Harness) => {
+      const scheduler = h.board as typeof h.board & Pick<JitRuntimeHost, 'events'>;
+      const pushNext = (at: number) => {
+        if (at > 80_000_000_000) return;
+        scheduler.events.push(at, () => {
+          const curPc = h.instance.states.get('pc') as number;
+          if (curPc !== 8 && curPc !== 16) {
+            h.instance.host.write('irqReturnPc', curPc);
+            h.instance.host.write('pc', 16);
+          }
+          pushNext(at + irqPeriod);
+        });
+      };
+      pushNext(irqPeriod);
+    };
+    scheduleIrqs(candidate);
+    scheduleIrqs(precise);
+
+    candidate.board.runUntil(80_000_000_000);
+    precise.board.runUntil(80_000_000_000);
+
+    expect([...candidate.instance.states]).toEqual([...precise.instance.states]);
+    expect(Array.from(candidate.instance.memories.get('sram')!)).toEqual(
+      Array.from(precise.instance.memories.get('sram')!),
+    );
+    expect(candidate.instance.states.get('terminal')).toBe(1);
+    expect(candidate.instance.states.get('hiAcc')).toBe(15_000);
+    expect(candidate.instance.states.get('loAcc')).toBe(29_000);
+    expect(candidate.instance.states.get('irqCount') as number).toBeGreaterThan(20);
+    expect(candidate.jit.direct!.writeLoops).toBeUndefined();
+    const hlStats = candidate.jit.direct!.hotLoops!.stats;
+    expect(hlStats.promoted).toBeGreaterThan(0);
+    expect(hlStats.retired).toBe(0);
+    expect(hlStats.rounds).toBeGreaterThan(10_000);
   } finally {
     candidate.dispose();
     precise.dispose();

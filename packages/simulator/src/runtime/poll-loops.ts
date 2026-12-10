@@ -19,6 +19,14 @@ export class PollLoops {
     private readonly pcSlot: number,
   ) {}
 
+  hasHead(pc: number): boolean {
+    return this.heads.get(pc)?.active === true;
+  }
+
+  isCoolingDown(pc: number, time: number): boolean {
+    return (this.retryAt.get(pc) ?? 0) > time;
+  }
+
   sample(session: DirectJitSession, frame: DirectJitFrame): void {
     const { board, jit } = this;
     const pc = frame.states[this.pcSlot] as number;

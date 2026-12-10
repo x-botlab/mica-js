@@ -43,9 +43,17 @@ const operators = {
 };
 // Compile scalar operators only when recording a supported hot path.
 const evaluate = new Map();
+function intFlags(value, exprObj) {
+  if (typeof value === 'number' && Number.isInteger(value)) {
+    if (value >>> 0 === value) exprObj.u32 = true;
+    if ((value | 0) === value) exprObj.i32 = true;
+  }
+  return exprObj;
+}
+
 function literal(value) {
   if (typeof value !== 'boolean' && value !== null && !Number.isFinite(value)) throw decline;
-  return { value, src: Object.is(value, -0) ? '(-0)' : String(value), constant: true };
+  return intFlags(value, { value, src: Object.is(value, -0) ? '(-0)' : String(value), constant: true });
 }
 
 function dirtyWords(slots) {
@@ -57,6 +65,10 @@ function dirtyWords(slots) {
 
 export function recordWritePath(jit, frame, start, loop, policy = defaultTracePolicy) {
   return recordPath(jit, frame, start, loop ? 'write-loop' : 'write', policy);
+}
+
+export function recordLoopPath(jit, frame, start, policy = defaultTracePolicy) {
+  return recordPath(jit, frame, start, 'loop', policy);
 }
 
 const negateOp = {
@@ -79,6 +91,7 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
   if (jit.options.directTiming?.blocked) throw decline;
   const polling = mode === 'poll';
   const loop = mode !== 'write';
+  const requireDestination = mode === 'write' || mode === 'write-loop';
   const layout = jit.directLayout,
     state = new Map(),
     writes = new Map();
@@ -107,7 +120,7 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
   function guard(src, ...inputs) {
     if (!guards.has(src)) {
       guards.add(src);
-      prefix.push({ line: `if (!(${src})) return ${loop && !polling ? 'rounds' : '0'};`, inputs });
+      prefix.push({ line: `if (!(${src})) return 0;`, guardExpr: src, inputs });
     }
   }
   function guardSafe(v) {
@@ -443,11 +456,46 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
               } else {
                 throw decline;
               }
+            } else if (
+              !polling &&
+              !a.bitOp &&
+              !b.bitOp &&
+              !a.indStep &&
+              !b.indStep &&
+              !a.clock &&
+              !b.clock &&
+              ((token === '>>>' && b.constant && b.value === 0 && a.u32) ||
+                (token === '&' && b.constant && b.value === -1 && a.i32) ||
+                (token === '|' && b.constant && b.value === 0 && a.i32) ||
+                ((token === '+' || token === '-') && b.constant && b.value === 0 && (a.u32 || a.i32)))
+            ) {
+              result = a;
+            } else if (
+              !polling &&
+              !a.bitOp &&
+              !b.bitOp &&
+              !a.indStep &&
+              !b.indStep &&
+              !a.clock &&
+              !b.clock &&
+              ((token === '&' && a.constant && a.value === -1 && b.i32) ||
+                (token === '|' && a.constant && a.value === 0 && b.i32) ||
+                (token === '+' && a.constant && a.value === 0 && (b.u32 || b.i32)))
+            ) {
+              result = b;
             } else {
               result =
                 a.constant && b.constant
                   ? literal(n)
                   : expr(`(${a.src} ${token} ${b.src})`, n, [a, b]);
+              if (!polling && typeof n === 'number' && Number.isInteger(n)) {
+                if (token === '>>>' && b.constant && b.value === 0 && n >>> 0 === n) result.u32 = true;
+                else if (
+                  (token === '&' || token === '|' || token === '^' || token === '<<' || token === '>>') &&
+                  (n | 0) === n
+                )
+                  result.i32 = true;
+              }
               if (polling && (a.clock || b.clock)) {
                 // A clock expression is P + k. Its only allowed observations are
                 // integer threshold comparisons, which can change truth once.
@@ -658,7 +706,7 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
   }
   if (
     (loop && pc !== start) ||
-    (!polling && !writesDestination) ||
+    (requireDestination && !writesDestination) ||
     elapsed <= 0 ||
     !Number.isSafeInteger(elapsed)
   )
@@ -677,25 +725,30 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
   }
   const timing = hints?.timing;
   const service = jit.options.directTiming?.service;
-  const slotValue = (name) => `S[${layout.states.get(name)}]`;
   const timingGuards = [];
   const iterationGuards = [];
+  const horizonSpecs = [];
   for (const horizon of [timing, service]) {
     if (!horizon) continue;
-    const deadline = slotValue(horizon.deadline),
-      pending = slotValue(horizon.elapsed);
-    const active = horizon.active ? slotValue(horizon.active) : `${deadline} !== 0`;
+    const deadlineSlot = layout.states.get(horizon.deadline);
+    const pendingSlot = layout.states.get(horizon.elapsed);
+    const activeSlot = horizon.active ? layout.states.get(horizon.active) : undefined;
+    const blockedSlot = horizon.blocked ? layout.states.get(horizon.blocked) : undefined;
+    const deadline = `S[${deadlineSlot}]`,
+      pending = `S[${pendingSlot}]`;
+    const active = activeSlot !== undefined ? `S[${activeSlot}]` : `${deadline} !== 0`;
     const valid = [pending, deadline]
       .map((value) => `Number.isSafeInteger(${value}) && ${value} >= 0`)
       .join(' && ');
     timingGuards.push(`if (!(${valid})) return 0;`);
-    if (horizon.blocked) {
-      const ready = `!${slotValue(horizon.blocked)}`;
+    if (blockedSlot !== undefined) {
+      const ready = `!S[${blockedSlot}]`;
       timingGuards.push(`if (!(${ready})) return 0;`);
-      iterationGuards.push(ready);
+      if (polling || !loop) iterationGuards.push(ready);
     }
     timingGuards.push(`if (${active}) end = Math.min(end, F.time + (${deadline} - ${pending}));`);
-    iterationGuards.push(`(!(${active}) || ${pending} + ${elapsed} < ${deadline})`);
+    if (polling || !loop) iterationGuards.push(`(!(${active}) || ${pending} + ${elapsed} < ${deadline})`);
+    horizonSpecs.push({ deadlineSlot, pendingSlot, activeSlot, blockedSlot });
   }
   if (polling) {
     // Older models may omit timing declarations. A sampled delta only nominates a
@@ -744,17 +797,27 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
     lastStores.set(key, store);
   }
   const publishedStores = [...lastStores.values()];
-  const commit = publishedStores.map(
-    ({ bank, width, offset, value }) =>
-      `V[${bank}].setUint${width * 8}(${offset.src}, ${value.src}, true);`,
-  );
-  commit.push(...dirty);
-  for (const [slot, v] of writes) commit.push(`S[${slot}] = ${v.src};`);
-  const fixed = [],
-    varying = [];
+  const elapsedSlot = layout.states.get(timing?.elapsed ?? service?.elapsed);
+  if (
+    mode === 'loop' &&
+    publishedStores.length === 0 &&
+    [...writes].every(
+      ([slot, value]) =>
+        slot === elapsedSlot ||
+        Object.is(value.value, frame.states[slot]) ||
+        (typeof value.value === 'number' &&
+          typeof frame.states[slot] === 'number' &&
+          value.value - frame.states[slot] === elapsed),
+    )
+  ) {
+    throw decline;
+  }
+  let code;
   if (loop) {
     // Keep every guard, including bounds checks on otherwise unused loads.
     // Only values independent of this iteration's state and memory writes can move.
+    const fixed = [];
+    const varying = [];
     const needed = new Set([
       ...writes.values(),
       ...publishedStores.flatMap(({ offset, value }) => [offset, value]),
@@ -767,31 +830,93 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
       live.push(op);
     }
     const invariants = new Set();
+    const varyingOps = [];
     for (const op of live.reverse()) {
       const stable =
         !writes.has(op.stateSlot) &&
         !storedBanks.has(op.memoryBank) &&
         op.inputs.every((input) => input.constant || invariants.has(input));
       if (stable && op.result) invariants.add(op.result);
-      (stable ? fixed : varying).push(op.line);
+      if (stable) fixed.push(op.line);
+      else varyingOps.push(op);
     }
-  } else for (const op of prefix) varying.push(op.line);
-  const iteration = `${varying.join('\n')}
-    ${commit.join('\n')}
-    F.time += ${elapsed};`;
-  const admitted = [`F.time + ${elapsed} < end`, ...iterationGuards].join(' && ');
-  const code = loop
-    ? `let rounds=0;
-    ${fixed.join('\n')}
+    const varyingReadSlots = new Set();
+    for (const op of varyingOps) {
+      if (op.stateSlot !== undefined) varyingReadSlots.add(op.stateSlot);
+    }
+    const scalarSlots = new Set();
+    for (const slot of writes.keys()) {
+      if (varyingReadSlots.has(slot)) scalarSlots.add(slot);
+    }
+    for (const spec of horizonSpecs) {
+      for (const slot of [spec.deadlineSlot, spec.pendingSlot, spec.activeSlot, spec.blockedSlot]) {
+        if (slot !== undefined && writes.has(slot)) scalarSlots.add(slot);
+      }
+    }
+    const slotRef = (slot) => (scalarSlots.has(slot) ? `s${slot}` : `S[${slot}]`);
+    for (const spec of horizonSpecs) {
+      const deadline = slotRef(spec.deadlineSlot),
+        pending = slotRef(spec.pendingSlot);
+      const active = spec.activeSlot !== undefined ? slotRef(spec.activeSlot) : `${deadline} !== 0`;
+      if (spec.blockedSlot !== undefined) iterationGuards.push(`!${slotRef(spec.blockedSlot)}`);
+      iterationGuards.push(`(!(${active}) || ${pending} + ${elapsed} < ${deadline})`);
+    }
+    for (const op of varyingOps) {
+      if (op.guardExpr !== undefined) {
+        varying.push(`if (!(${op.guardExpr})) break;`);
+      } else if (op.stateSlot !== undefined && scalarSlots.has(op.stateSlot)) {
+        varying.push(`const ${op.result.src} = s${op.stateSlot};`);
+      } else {
+        varying.push(op.line);
+      }
+    }
+    const loopInit = ['let rounds = 0, t = F.time;'];
+    const loopWrites = publishedStores.map(
+      ({ bank, width, offset, value }) =>
+        `V[${bank}].setUint${width * 8}(${offset.src}, ${value.src}, true);`,
+    );
+    const exitCommits = ['F.time = t;', ...dirty];
+    for (const [slot, v] of writes) {
+      if (scalarSlots.has(slot)) {
+        loopInit.push(`let s${slot} = S[${slot}];`);
+        loopWrites.push(`s${slot} = ${v.src};`);
+        exitCommits.push(`S[${slot}] = s${slot};`);
+      } else if (v.constant || invariants.has(v)) {
+        exitCommits.push(`S[${slot}] = ${v.src};`);
+      } else {
+        loopInit.push(`let w${slot};`);
+        loopWrites.push(`w${slot} = ${v.src};`);
+        exitCommits.push(`S[${slot}] = w${slot};`);
+      }
+    }
+    const admitted = [`t + ${elapsed} < end`, ...iterationGuards].join(' && ');
+    code = `${fixed.join('\n')}
+    ${loopInit.join('\n')}
     while (${admitted}) {
-      ${iteration}
+      ${varying.join('\n')}
+      ${loopWrites.join('\n')}
+      t += ${elapsed};
       rounds++;
     }
-    return rounds;`
-    : `if (!(${admitted})) return 0;
-    ${iteration}
+    if (rounds) {
+      ${exitCommits.join('\n')}
+    }
+    return rounds;`;
+  } else {
+    const commit = publishedStores.map(
+      ({ bank, width, offset, value }) =>
+        `V[${bank}].setUint${width * 8}(${offset.src}, ${value.src}, true);`,
+    );
+    commit.push(...dirty);
+    for (const [slot, v] of writes) commit.push(`S[${slot}] = ${v.src};`);
+    const admitted = [`F.time + ${elapsed} < end`, ...iterationGuards].join(' && ');
+    code = `if (!(${admitted})) return 0;
+    ${prefix.map((op) => op.line).join('\n')}
+    ${commit.join('\n')}
+    F.time += ${elapsed};
     return 1;`;
-  return new Function(
+  }
+  const fn = new Function(
     'F',
     'end',
     `"use strict";
@@ -800,6 +925,8 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
     ${timingGuards.join('\n')}
     ${code}`,
   );
+  fn.writesDestination = writesDestination;
+  return fn;
 }
 
 // Once all non-induction architectural state and stored bytes are invariant at the head,
