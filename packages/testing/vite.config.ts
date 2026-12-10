@@ -12,6 +12,8 @@ export default defineConfig({
         config: 'src/config.ts',
         cli: 'src/cli.ts',
         vite: 'src/vite.ts',
+        'scene-3d/index': 'src/scene-3d/index.ts',
+        'scene-3d/node': 'src/scene-3d/node.ts',
       },
       formats: ['es'],
       fileName: (_format, entryName) => `${entryName}.js`,
@@ -35,6 +37,6 @@ export default defineConfig({
   test: {
     include: ['src/**/*.test.ts'],
     environment: 'node',
-    server: { deps: { inline: [/@mica-js\//] } },
+    server: { deps: { inline: [/^@mica-js\/(?!physics-mujoco)/] } },
   },
 });
