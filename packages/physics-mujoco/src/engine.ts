@@ -22,13 +22,6 @@ import type {
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import {
   PhysicsRuntimeError,
-  micaPointToMujoco,
-  micaPoseToMujoco,
-  micaVectorToMujoco,
-  mujocoPointToMica,
-  mujocoQuatToMica,
-  mujocoVectorToMica,
-  wxyzToXyzw,
   type CompiledPhysicsScene,
   type PhysicsEngine,
   type PhysicsExternalWrench,
@@ -41,6 +34,15 @@ import {
   type PhysicsSensorDebugWeld,
   type PhysicsWorld,
 } from '@mica-js/sdk/view3d';
+import {
+  micaPointToMujoco,
+  micaPoseToMujoco,
+  micaVectorToMujoco,
+  mujocoPointToMica,
+  mujocoQuatToMica,
+  mujocoVectorToMica,
+  wxyzToXyzw,
+} from './coords.js';
 import {
   compileSceneToMjcf,
   type CompiledMjcfForceTorqueSensor,

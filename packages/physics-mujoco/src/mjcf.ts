@@ -2,12 +2,7 @@ import { sampleScene3DPathPoints, type Scene3DPose } from '@mica-js/document/sce
 import type { ModelCameraFormat } from '@mica-js/sdk/fused';
 import {
   PhysicsRuntimeError,
-  micaPointToMujoco,
-  micaPoseToMujoco,
-  micaVectorToMujoco,
-  xyzwToWxyz,
   type CompiledPhysicsScene,
-  type QuaternionXyzw,
   type View3DBody,
   type View3DCollider,
   type View3DColliderShape,
@@ -19,6 +14,13 @@ import {
   type View3DPoint,
   type View3DScalarFalloff,
 } from '@mica-js/sdk/view3d';
+import {
+  micaPointToMujoco,
+  micaPoseToMujoco,
+  micaVectorToMujoco,
+  xyzwToWxyz,
+  type QuaternionXyzw,
+} from './coords.js';
 import type { CompiledCameraGeomShape } from './camera.js';
 
 export interface CompiledMjcfBody {

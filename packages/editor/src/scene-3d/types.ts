@@ -25,11 +25,22 @@ import type {
   IWorkbenchContributions,
   IWorkbenchExtensionContext,
   IWorkbenchStateBase,
+  IWorkbenchToolbarItem,
+  IWorkbenchView,
   WorkbenchCommandBase,
 } from '../workbench/types';
 import type { Scene3DAudioControls, Scene3DAudioOptions } from './audio';
 import type { RenderScene } from './render-scene';
 import type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
+
+export type {
+  IWorkbenchDiagnostic,
+  IWorkbenchOperationFailure,
+  IWorkbenchViewContainer,
+  WorkbenchMode,
+} from '../workbench/types';
+export type { WorkbenchTheme } from '../workbench/theme';
+export type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
 
 export interface Scene3DElectricalPinState {
   readonly instanceId: string;
@@ -81,7 +92,7 @@ export interface Scene3DWorkbenchOptions extends Omit<
   'createRenderScene'
 > {
   readonly theme?: WorkbenchTheme;
-  readonly contributions?: IWorkbenchContributions<Scene3DWorkbenchExtensionContext>;
+  readonly contributions?: Scene3DWorkbenchContributions;
   readonly templates?: readonly Scene3DTemplate[];
   /** Absolute HTTP(S) directory template for sandboxed device HTML views (RFC 0023). */
   readonly viewBaseUrlTemplate?: string;
@@ -182,6 +193,10 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
 }
 
 export type Scene3DWorkbenchExtensionContext = IWorkbenchExtensionContext<Scene3DWorkbench>;
+export type Scene3DWorkbenchView = IWorkbenchView<Scene3DWorkbenchExtensionContext>;
+export type Scene3DWorkbenchToolbarItem = IWorkbenchToolbarItem<Scene3DWorkbenchExtensionContext>;
+export type Scene3DWorkbenchContributions =
+  IWorkbenchContributions<Scene3DWorkbenchExtensionContext>;
 
 export interface Scene3DWorkbench
   extends Disposable, IWorkbenchApi<Scene3DDocument, Scene3DWorkbenchState, Scene3DCommandMap> {

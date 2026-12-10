@@ -1,6 +1,6 @@
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import type { ModelCameraFormat, ModelCameraFrame, ModelRayArraySample } from '@mica-js/sdk/fused';
-import { mujocoPointToMica } from '@mica-js/sdk/view3d';
+import { mujocoPointToMica } from './coords.js';
 import {
   sampleGroundSurface,
   sampleRasterTexture,

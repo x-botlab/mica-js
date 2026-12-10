@@ -17,9 +17,9 @@ import {
 import {
   type CompiledPhysicsScene,
   type PhysicsWorldPoseFrame,
-  type QuaternionXyzw,
   type View3DPlacement,
 } from '@mica-js/sdk/view3d';
+import type { QuaternionXyzw } from './coords.js';
 import { createScene3DCoSimulation } from './cosim.js';
 import { createMujocoPhysicsEngine } from './engine.js';
 

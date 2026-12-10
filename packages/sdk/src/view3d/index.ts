@@ -5,20 +5,7 @@ export type {
   Scene3DContactDiagnostic,
   Scene3DElectricalAssemblyResult,
 } from './electrical.js';
-export {
-  PhysicsRuntimeError,
-  createInstancePhysicsBridge,
-  micaPointToMujoco,
-  micaPoseToMujoco,
-  micaQuatToMujoco,
-  micaVectorToMujoco,
-  mujocoPointToMica,
-  mujocoPoseToMica,
-  mujocoQuatToMica,
-  mujocoVectorToMica,
-  wxyzToXyzw,
-  xyzwToWxyz,
-} from './physics.js';
+export { PhysicsRuntimeError, createInstancePhysicsBridge } from './physics.js';
 export type {
   CompiledPhysicsScene,
   PhysicsEngine,
@@ -34,8 +21,6 @@ export type {
   PhysicsSensorDebugWeld,
   PhysicsWorld,
   PhysicsWorldPoseFrame,
-  QuaternionWxyz,
-  QuaternionXyzw,
 } from './physics.js';
 export type { View3DDanglingEndpoint } from './registration.js';
 export { createView3DSession, View3DError } from './session.js';
