@@ -20,6 +20,7 @@ import {
   waitForPolling,
 } from './jit/polling';
 import { runTemplateSequence } from './jit/templates';
+import { DebugSkipInstruction, DebugTrapInterrupt, beforeJitInstructionDebug } from './jit/debug';
 export {
   type BoundarySource,
   type DirectCheckpointStats,
@@ -47,6 +48,12 @@ export {
 } from './jit/marks';
 export { cancelPollingReservation, prepareJitStartup } from './jit/polling';
 export { installJitTemplates } from './jit/templates';
+export {
+  DebugTrapInterrupt,
+  createDeviceDebugAccess,
+  createJitDebugState,
+  handleJitDebugTrap,
+} from './jit/debug';
 
 /**
  * Satisfy one assembly request without replaying the boundary that asked for it. A missing
@@ -160,10 +167,12 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
       // hook even though the entry metadata was already checked at the top of this turn.
       ensureMetadataForPc(board, jit, pc);
     }
+    if (jit.debug.active) beforeJitInstructionDebug(board, jit, pc);
     if (board.execution === 'throughput') {
       const declaration = effectivePolling(jit).get(pc);
       const checkpoints = declaration?.wait?.checkpoints;
       if (
+        !jit.debug.active &&
         declaration &&
         (checkpoints === undefined ||
           (board.batchExecution &&
@@ -206,7 +215,7 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
           // The translated instruction is the reference path for checkpointed waits.
         } else if (declaration.consume) jit.instance.syncCall(declaration.consume);
       }
-      if (!hookPending && runTemplateSequence(board, jit, pc)) return;
+      if (!jit.debug.active && !hookPending && runTemplateSequence(board, jit, pc)) return;
       if (
         !hookPending &&
         board.jits.length === 1 &&
@@ -225,7 +234,7 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
       instruction = instructions[0]!;
     }
     // Attempt a batch before any guest write. A decline grants its Direct body one entry.
-    if (instruction.batch !== undefined) {
+    if (!jit.debug.active && instruction.batch !== undefined) {
       if (tryJitBatch(board, jit, pc, instruction, hookPending)) return;
       if (!hookPending && board.execution === 'throughput' && board.jits.length === 1) {
         const outcome = runDirect(board, jit, hookReads, pc);
@@ -262,31 +271,54 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
     if (jit.options.directTier !== undefined) jit.genericInstruction = instruction;
     jit.execution = execute(jit.host);
   }
-  for (;;) {
-    const step = jit.automaticPolling
-      ? (() => {
-          const checked = jit.instance.evaluate(() => jit.execution!.next());
-          jit.pollReads = new Map([...(jit.pollReads ?? []), ...checked.dependencies]);
-          return checked.value;
-        })()
-      : jit.execution.next();
-    if (step.done) {
-      jit.execution = undefined;
-      if (jit.options.directTier !== undefined) {
-        const instruction = jit.genericInstruction;
-        jit.genericInstruction = undefined;
-        if (
-          instruction !== undefined &&
-          !jit.automaticPolling &&
-          board.execution === 'throughput' &&
-          board.jits.length === 1
-        )
-          recordDirectPromotion(jit, instruction.pc, instruction);
+  try {
+    for (;;) {
+      const step = jit.automaticPolling
+        ? (() => {
+            const checked = jit.instance.evaluate(() => jit.execution!.next());
+            jit.pollReads = new Map([...(jit.pollReads ?? []), ...checked.dependencies]);
+            return checked.value;
+          })()
+        : jit.execution.next();
+      if (step.done) {
+        jit.execution = undefined;
+        if (jit.options.directTier !== undefined) {
+          const instruction = jit.genericInstruction;
+          jit.genericInstruction = undefined;
+          if (
+            instruction !== undefined &&
+            !jit.automaticPolling &&
+            board.execution === 'throughput' &&
+            board.jits.length === 1
+          )
+            recordDirectPromotion(jit, instruction.pc, instruction);
+        }
+        board.boundary('runJit');
+        board.queueJit(jit);
+        return;
       }
+      if (jitSignal(board, jit, step.value)) return;
+    }
+  } catch (cause) {
+    if (cause instanceof DebugTrapInterrupt) {
+      jit.execution = undefined;
+      jit.automaticPolling = false;
+      jit.pollReads = undefined;
+      if (jit.options.directTier !== undefined) jit.genericInstruction = undefined;
+      jit.instance.host.write(jit.options.pc, cause.trap.pc);
+      board.boundary('runJit');
+      board.queueJit(jit);
+      throw cause;
+    }
+    if (cause instanceof DebugSkipInstruction) {
+      jit.execution = undefined;
+      jit.automaticPolling = false;
+      jit.pollReads = undefined;
+      if (jit.options.directTier !== undefined) jit.genericInstruction = undefined;
       board.boundary('runJit');
       board.queueJit(jit);
       return;
     }
-    if (jitSignal(board, jit, step.value)) return;
+    throw cause;
   }
 }

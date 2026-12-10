@@ -43,6 +43,7 @@ import { findBodyOverlaps } from './canvas/geometry';
 import { createHtmlViewHost, type IHtmlViewHost } from './html';
 import { resolveViewLayout } from './views/layout';
 import { normalizeTheme, type WorkbenchTheme } from './theme';
+import { createWorkbenchDebugBridge } from './debug';
 import { createSimulationControl } from './simulation';
 import { createFusedRuntime, type IFusedRuntime } from './runtime';
 import { FUSED_PLACEMENT_PREVIEW_ID } from './runtime/protocol';
@@ -263,6 +264,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       if (mode === 'run') update();
     }),
   );
+  const debugBridge = createWorkbenchDebugBridge();
   const images = new Map<string, ImageBitmap | HTMLImageElement>();
   const imageLocks = new Map<string, string>();
   const overlays = new Map<string, ImageBitmap>();
@@ -406,6 +408,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     htmlViews?.closeAll();
     runtimeGeneration++;
     simulation.detach();
+    debugBridge.detach();
     const previous = runtime;
     runtimeDocument = undefined;
     runtime = undefined;
@@ -660,6 +663,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
           }
           if (runtime === undefined) throw new Error('Run mode requires a mounted runtime');
           simulation.attach(runtime);
+          debugBridge.attach(runtime);
           await documentSession.refreshAccess();
           const permission = documentSession.getAccess().run;
           if (!permission.allowed) throw new Error(permission.message);
@@ -670,6 +674,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
             if (options.deviceStateProvider !== undefined) await runtime?.pause();
             await documentSession.setRunning(false);
             mode = 'edit';
+            debugBridge.detach();
             if (runtime === undefined) {
               presentationSignature = '';
             } else {
@@ -1095,6 +1100,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     },
     setSelection,
     setMode: (mode) => workbench.executeCommand('workbench.setMode', { mode }),
+    debug: debugBridge.service,
     save: () => workbench.executeCommand('document.save'),
     async executeCommand<K extends keyof IWorkbenchCommandMap>(
       id: K,
@@ -1120,6 +1126,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
         disposed = true;
         placementAttempt++;
         abort.abort();
+        debugBridge.dispose();
         const errors: unknown[] = [];
         const release = async (action: () => void | Promise<void>) => {
           try {

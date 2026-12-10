@@ -84,10 +84,12 @@ export {
   isFusedBridgeError,
   mapWireFailure,
   toWireFailure,
+  transferDebugResult,
 } from './wire';
 export type { IFusedBridgeErrorOptions, IFusedFailurePayload } from './wire';
 
 export {
+  fusedDebugService,
   fusedDisplayService,
   fusedHostPackageService,
   fusedHostResourceService,
@@ -102,6 +104,7 @@ export type {
   FusedSessionStatus,
   FusedSimulationPacing,
   FusedViewInputType,
+  IFusedDebugService,
   IFusedDisplayLayout,
   IFusedDisplayPrepareRequest,
   IFusedDisplayService,

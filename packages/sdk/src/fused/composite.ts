@@ -28,6 +28,7 @@ import type {
   ModelEventEmitter,
   ModelEvents,
 } from './model.js';
+import { validateModelDebugTargetShape, type ModelDebugTarget } from './debug.js';
 import { ModelBinding, ModelFault } from './models.js';
 import type { PreparedInstance, PreparedSession } from './prepare.js';
 import type { BoardPropertyValue } from './properties.js';
@@ -128,6 +129,7 @@ function createSubModelController(
   let startupBuffer: Array<{ readonly name: string; readonly value: Value }> | undefined = [];
   let live = false;
   let methods: Record<string, (params?: Value) => Value> = {};
+  let debugTarget: ModelDebugTarget | undefined;
 
   const dispatchEvent = (name: string, value: Value): void => {
     if (startupBuffer !== undefined) {
@@ -180,6 +182,9 @@ function createSubModelController(
   const handle: CompositeSubModelHandle = {
     id: subId,
     methods: methodsProxy,
+    get debug(): ModelDebugTarget | undefined {
+      return live ? debugTarget : undefined;
+    },
     onEvent(name: string, listener: (payload: Value) => void): Disposable {
       let set = listeners.get(name);
       if (set === undefined) {
@@ -202,6 +207,7 @@ function createSubModelController(
         sync() {},
         dispose() {
           live = false;
+          debugTarget = undefined;
           listeners.clear();
         },
       };
@@ -216,6 +222,7 @@ function createSubModelController(
       get memory() {
         return base.memory;
       },
+      ...(base.debug === undefined ? {} : { debug: base.debug }),
       reportError: (error: unknown) => base.reportError(error),
       registerProcessBatch: (registration: Parameters<DeviceContext['registerProcessBatch']>[0]) =>
         base.registerProcessBatch(registration),
@@ -242,8 +249,21 @@ function createSubModelController(
     const adapter = instance as {
       methods?: Record<string, (params?: Value) => Value>;
       sync?: (batch: DeviceBatch) => unknown;
+      debug?: unknown;
       dispose?: () => unknown;
     };
+    if (adapter.debug !== undefined) {
+      try {
+        debugTarget = validateModelDebugTargetShape(`${outerId}.${subId}`, adapter.debug);
+      } catch (cause) {
+        throw new ModelFault(
+          'model/invalid-interface',
+          cause instanceof Error ? cause.message : String(cause),
+        );
+      }
+    } else {
+      debugTarget = undefined;
+    }
     methods = adapter.methods ?? {};
     live = true;
     return {
@@ -253,6 +273,7 @@ function createSubModelController(
       dispose: () => {
         live = false;
         methods = {};
+        debugTarget = undefined;
         try {
           adapter.dispose?.();
         } finally {
@@ -287,7 +308,11 @@ function validateBlueprint(
   readonly validatedIRs: Map<string, DeviceIR>;
   readonly instanceMeta: Map<
     string,
-    { readonly device: string; readonly pins: ReadonlySet<string>; readonly props: ReadonlySet<string> }
+    {
+      readonly device: string;
+      readonly pins: ReadonlySet<string>;
+      readonly props: ReadonlySet<string>;
+    }
   >;
 } {
   if (typeof blueprint !== 'object' || blueprint === null) {
@@ -312,7 +337,11 @@ function validateBlueprint(
 
   const instanceMeta = new Map<
     string,
-    { readonly device: string; readonly pins: ReadonlySet<string>; readonly props: ReadonlySet<string> }
+    {
+      readonly device: string;
+      readonly pins: ReadonlySet<string>;
+      readonly props: ReadonlySet<string>;
+    }
   >();
   for (const sub of blueprint.instances) {
     if (typeof sub.id !== 'string' || sub.id.length === 0) {

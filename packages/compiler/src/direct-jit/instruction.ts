@@ -2136,6 +2136,19 @@ export class Instruction {
         );
         break;
       }
+      case 'debugTrap': {
+        // Inside a Direct JIT helper fn without an explicit pc operand, S[pc] already holds nextPc
+        // so the original instruction PC is unknown; decline the helper cleanly to generic execution.
+        if (operation.pc === undefined && this.fn !== undefined) throw unsupported;
+        const pcExpr =
+          operation.pc === undefined ? this.pc : `H.checkPc(${this.value(operation.pc)})`;
+        const detailExpr =
+          operation.detail === undefined ? 'undefined' : this.capture(operation.detail);
+        lines.push(
+          `${this.hostRef('F.host.debugTrap')}?.(${this.capture(operation.filter)}, ${this.capture(operation.reason)}, ${detailExpr}, ${pcExpr});`,
+        );
+        break;
+      }
       case 'local': {
         if (operation.type.kind !== 'number' && operation.type.kind !== 'bool') throw unsupported;
         const slot = this.slot();
@@ -2883,6 +2896,9 @@ export class Instruction {
         }
         case 'assert':
           if (op.message !== undefined) this.message(op.message);
+          break;
+        case 'debugTrap':
+          if (op.pc === undefined && this.fn !== undefined) throw unsupported;
           break;
         case 'yield':
           if (!allowYield) throw unsupported;

@@ -9,9 +9,10 @@
 import type { TimePs } from '@mica-js/core';
 import { Emitter, toDisposable } from '@mica-js/core/lifecycle';
 import type { Disposable, Event } from '@mica-js/core/lifecycle';
-import type { Value, ValueType } from '@mica-js/document/fused';
+import type { ModelDebugDeclaration, Value, ValueType } from '@mica-js/document/fused';
 import { validateModelValue } from '@mica-js/document/fused';
 import type { DeviceAdapter, DeviceBatch, DeviceContext, JitOptions } from '@mica-js/simulator';
+import { validateModelDebugTargetShape, type ModelDebugTarget } from './debug.js';
 import type {
   CompositeOuterAdapter,
   Methods,
@@ -86,6 +87,7 @@ export interface CreatedModel {
   readonly methods: Record<string, (params: unknown) => unknown>;
   sync(batch: DeviceBatch): unknown;
   syncPhysics?(simTime: TimePs): unknown;
+  readonly debug?: ModelDebugTarget;
   dispose(): unknown;
 }
 
@@ -96,6 +98,7 @@ export interface ModelInterface {
   >;
   readonly events: Readonly<Record<string, ValueType>>;
   readonly types: Readonly<Record<string, ValueType>>;
+  readonly debug?: ModelDebugDeclaration;
 }
 
 export interface ModelBindingOptions extends ModelInterface {
@@ -214,6 +217,10 @@ export class ModelBinding {
     return this.#live;
   }
 
+  get debug(): ModelDebugTarget | undefined {
+    return this.#live ? this.#adapter?.debug : undefined;
+  }
+
   /** Parameter and result types of one declared method, or `undefined` for an unknown name. */
   methodDefinition(
     name: string,
@@ -299,18 +306,20 @@ export class ModelBinding {
         `Composite bind of ${this.instanceId} returned no adapter`,
       );
     }
-    const candidate = bound as { methods?: unknown; dispose?: unknown };
+    const candidate = bound as { methods?: unknown; debug?: unknown; dispose?: unknown };
     if (candidate.dispose !== undefined && typeof candidate.dispose !== 'function') {
       throw this.#fault(
         'model/invalid-interface',
         `Composite adapter of ${this.instanceId} exposes a non-function "dispose"`,
       );
     }
+    const debug = this.#validateDebugTarget(candidate.debug);
     this.#registerMethods(candidate.methods);
     const disposeFn = candidate.dispose as (() => unknown) | undefined;
     this.#adapter = {
       methods: candidate.methods as Record<string, (params: unknown) => unknown>,
       sync() {},
+      ...(debug === undefined ? {} : { debug }),
       dispose: () => (disposeFn === undefined ? undefined : disposeFn.call(bound)),
     };
   }
@@ -457,6 +466,7 @@ export class ModelBinding {
       get memory() {
         return base.memory;
       },
+      ...(base.debug === undefined ? {} : { debug: base.debug }),
       reportError: (error: unknown) => base.reportError(error),
       registerProcessBatch: (registration) => base.registerProcessBatch(registration),
       attachJit: (options: JitOptions) => base.attachJit(options),
@@ -481,6 +491,7 @@ export class ModelBinding {
       methods?: unknown;
       sync?: unknown;
       syncPhysics?: unknown;
+      debug?: unknown;
       dispose?: unknown;
     };
     if (typeof candidate.sync !== 'function' || typeof candidate.dispose !== 'function') {
@@ -495,8 +506,44 @@ export class ModelBinding {
         `Model ${this.instanceId} "syncPhysics" hook must be a function when provided`,
       );
     }
+    const debug = this.#validateDebugTarget(candidate.debug);
     this.#registerMethods(candidate.methods);
-    return candidate as unknown as CreatedModel;
+    const syncFn = candidate.sync as (batch: DeviceBatch) => unknown;
+    const syncPhysicsFn = candidate.syncPhysics as ((simTime: TimePs) => unknown) | undefined;
+    const disposeFn = candidate.dispose as () => unknown;
+    return {
+      methods: candidate.methods as Record<string, (params: unknown) => unknown>,
+      sync: (batch: DeviceBatch) => syncFn.call(instance, batch),
+      ...(syncPhysicsFn === undefined
+        ? {}
+        : { syncPhysics: (simTime: TimePs) => syncPhysicsFn.call(instance, simTime) }),
+      ...(debug === undefined ? {} : { debug }),
+      dispose: () => disposeFn.call(instance),
+    };
+  }
+
+  #validateDebugTarget(rawDebug: unknown): ModelDebugTarget | undefined {
+    const declared = this.#options.debug !== undefined;
+    if (declared && rawDebug === undefined) {
+      throw this.#fault(
+        'model/invalid-interface',
+        `Model ${this.instanceId} declares model.debug but exports no "debug" target`,
+      );
+    }
+    if (!declared && rawDebug !== undefined) {
+      throw this.#fault(
+        'model/invalid-interface',
+        `Model ${this.instanceId} exports "debug" without declaring model.debug`,
+      );
+    }
+    if (rawDebug === undefined) {
+      return undefined;
+    }
+    try {
+      return validateModelDebugTargetShape(this.instanceId, rawDebug);
+    } catch (cause) {
+      throw this.#fault('model/invalid-interface', messageOf(cause));
+    }
   }
 
   #registerMethods(table: unknown): void {

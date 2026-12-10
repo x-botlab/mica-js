@@ -1,0 +1,35 @@
+{
+  "kind": "machine",
+  "architecture": "arm-cortex-m4",
+  "chip": "stm32g431rbt6",
+  "programProperty": "firmware",
+  "endianness": "little",
+  "addressBits": 32,
+  "addressSpaces": [
+    {
+      "id": "memory",
+      "title": "统一 32 位地址空间",
+      "start": 0,
+      "size": 4294967296,
+      "default": true
+    }
+  ],
+  "exceptionFilters": [
+    {
+      "id": "bkpt",
+      "title": "软件断点 (BKPT)",
+      "default": true
+    },
+    {
+      "id": "hardfault",
+      "title": "HardFault 异常",
+      "default": true
+    }
+  ],
+  "capabilities": {
+    "breakpoints": true,
+    "stepInstruction": true,
+    "exceptionBreakpoints": true,
+    "disassembly": true
+  }
+}

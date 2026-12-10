@@ -16,12 +16,17 @@ import type {
   RuntimeDiagnostic,
 } from '@mica-js/sdk/fused';
 import {
+  fusedDebugService,
   fusedDisplayService,
   fusedHostPackageService,
   fusedHostResourceService,
   fusedSimulationService,
 } from '../protocol';
-import type { IFusedDisplayService, IFusedSimulationService } from '../protocol';
+import type {
+  IFusedDebugService,
+  IFusedDisplayService,
+  IFusedSimulationService,
+} from '../protocol';
 import { packageLockKey } from '../packages';
 import {
   transferDeviceState,
@@ -55,6 +60,7 @@ export interface IFusedConnectionOptions {
 export interface IFusedConnection {
   readonly audio: ReturnType<typeof connectFusedAudio>;
   readonly simulation: RpcProxy<IFusedSimulationService>;
+  readonly debug: RpcProxy<IFusedDebugService>;
   readonly display: RpcProxy<IFusedDisplayService>;
   dispose(): Promise<void>;
 }
@@ -105,6 +111,7 @@ export async function connectFusedWorkbench(
     const simulation = simulationRpc.getProxy(fusedSimulationService, {
       transfer: transferDeviceState,
     });
+    const debug = simulationRpc.getProxy(fusedDebugService);
     const display = displayRpc.getProxy(fusedDisplayService, {
       transfer: (member, args) => (member === 'attachAudio' ? [args[0] as MessagePort] : []),
     });
@@ -121,6 +128,7 @@ export async function connectFusedWorkbench(
     return {
       audio,
       simulation,
+      debug,
       display,
       dispose() {
         return (disposal ??= (async () => {

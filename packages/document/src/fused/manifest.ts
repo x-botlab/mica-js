@@ -5,13 +5,24 @@ import { readGeometry2D } from './geometry';
 import { readPropertyDescriptors } from './manifest-properties';
 import type { Geometry2D } from './types/geometry';
 import type {
+  DevicePropertyDescriptor,
   HtmlViewDefinition,
   PinDeclaration,
   UnifiedDeviceEntries,
   UnifiedDeviceManifest,
   View2DDefinition,
 } from './types/manifest';
-import type { MethodDefinition, ModelDefinition, ValueType } from './types/model';
+import type {
+  DebugAddressBits,
+  DebugAddressSpace,
+  DebugCapabilities,
+  DebugEndianness,
+  DebugExceptionFilter,
+  MethodDefinition,
+  ModelDebugDeclaration,
+  ModelDefinition,
+  ValueType,
+} from './types/model';
 import {
   extensionProblem,
   isCodiconName,
@@ -31,6 +42,9 @@ import {
   hasOwn,
   isRecord,
   parseJsonInput,
+  readArrayField,
+  readBooleanField,
+  readIntegerField,
   readObjectField,
   readStringField,
   report,
@@ -138,12 +152,15 @@ function readManifest(
   const entries = hasOwn(value, 'entries')
     ? readEntries(value['entries'], ['entries'], diagnostics)
     : undefined;
-  const properties = hasOwn(value, 'properties')
+  const hasProperties = hasOwn(value, 'properties');
+  const properties = hasProperties
     ? readPropertyDescriptors(value['properties'], ['properties'], diagnostics)
     : undefined;
   const pins = hasOwn(value, 'pins') ? readPins(value['pins'], ['pins'], diagnostics) : undefined;
   const modelDeclared = hasOwn(value, 'model');
-  const model = modelDeclared ? readModel(value['model'], ['model'], diagnostics) : undefined;
+  const model = modelDeclared
+    ? readModel(value['model'], ['model'], diagnostics, properties, hasProperties)
+    : undefined;
   const pinIds = Object.keys(pins ?? {});
   const view2d = hasOwn(value, 'view2d')
     ? readView2d(value['view2d'], ['view2d'], diagnostics, pinIds)
@@ -368,12 +385,19 @@ function readModel(
   value: unknown,
   path: readonly string[],
   diagnostics: FusedDiagnostic[],
+  properties: Readonly<Record<string, DevicePropertyDescriptor>> | undefined,
+  hasProperties: boolean,
 ): ModelDefinition | undefined {
   if (!isRecord(value)) {
     report(diagnostics, 'schema/invalid-type', 'Field "model" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(value, ['entry', 'kind', 'types', 'methods', 'events'], path, diagnostics);
+  forbidUnknownFields(
+    value,
+    ['entry', 'kind', 'types', 'methods', 'events', 'debug'],
+    path,
+    diagnostics,
+  );
   const entry = readPackageFilePath(
     value,
     'entry',
@@ -426,6 +450,12 @@ function readModel(
   if (hasOwn(value, 'events') && events === undefined) {
     failed = true;
   }
+  const debug = hasOwn(value, 'debug')
+    ? readModelDebug(value['debug'], [...path, 'debug'], diagnostics, properties, hasProperties)
+    : undefined;
+  if (hasOwn(value, 'debug') && debug === undefined) {
+    failed = true;
+  }
 
   if (failed || entry === undefined) {
     return undefined;
@@ -436,6 +466,431 @@ function readModel(
     ...(types === undefined ? {} : { types }),
     ...(methods === undefined ? {} : { methods }),
     ...(events === undefined ? {} : { events }),
+    ...(debug === undefined ? {} : { debug }),
+  };
+}
+
+function readModelDebug(
+  value: unknown,
+  path: readonly string[],
+  diagnostics: FusedDiagnostic[],
+  properties: Readonly<Record<string, DevicePropertyDescriptor>> | undefined,
+  hasProperties: boolean,
+): ModelDebugDeclaration | undefined {
+  if (!isRecord(value)) {
+    report(diagnostics, 'schema/invalid-type', 'Field "debug" must be an object.', path);
+    return undefined;
+  }
+  forbidUnknownFields(
+    value,
+    [
+      'kind',
+      'architecture',
+      'chip',
+      'programProperty',
+      'endianness',
+      'addressBits',
+      'addressSpaces',
+      'exceptionFilters',
+      'capabilities',
+    ],
+    path,
+    diagnostics,
+  );
+
+  let failed = false;
+  const rawKind = readStringField(value, 'kind', path, diagnostics, true, { nonEmpty: true });
+  if (rawKind === undefined) {
+    failed = true;
+  } else if (rawKind !== 'machine') {
+    report(diagnostics, 'package/invalid-manifest', 'Field "kind" must be "machine".', [
+      ...path,
+      'kind',
+    ]);
+    failed = true;
+  }
+
+  const architecture = readStringField(value, 'architecture', path, diagnostics, true, {
+    nonEmpty: true,
+  });
+  if (architecture === undefined) {
+    failed = true;
+  } else if (!isNameSegment(architecture)) {
+    report(
+      diagnostics,
+      'package/invalid-manifest',
+      'Field "architecture" must match [a-z0-9]+(?:-[a-z0-9]+)*.',
+      [...path, 'architecture'],
+    );
+    failed = true;
+  }
+
+  const chip = readStringField(value, 'chip', path, diagnostics, false, { nonEmpty: true });
+  if (hasOwn(value, 'chip') && chip === undefined) {
+    failed = true;
+  } else if (chip !== undefined && !isNameSegment(chip)) {
+    report(
+      diagnostics,
+      'package/invalid-manifest',
+      'Field "chip" must match [a-z0-9]+(?:-[a-z0-9]+)*.',
+      [...path, 'chip'],
+    );
+    failed = true;
+  }
+
+  const programProperty = readStringField(value, 'programProperty', path, diagnostics, false, {
+    nonEmpty: true,
+  });
+  if (hasOwn(value, 'programProperty') && programProperty === undefined) {
+    failed = true;
+  } else if (programProperty !== undefined && (properties !== undefined || !hasProperties)) {
+    const descriptor = properties?.[programProperty];
+    if (descriptor?.type !== 'program') {
+      report(
+        diagnostics,
+        'package/invalid-manifest',
+        `Field "programProperty" must name a declared "program" property.`,
+        [...path, 'programProperty'],
+      );
+      failed = true;
+    }
+  }
+
+  const rawEndianness = readStringField(value, 'endianness', path, diagnostics, true, {
+    nonEmpty: true,
+  });
+  let endianness: DebugEndianness | undefined;
+  if (rawEndianness === undefined) {
+    failed = true;
+  } else if (rawEndianness === 'little' || rawEndianness === 'big') {
+    endianness = rawEndianness;
+  } else {
+    report(
+      diagnostics,
+      'package/invalid-manifest',
+      'Field "endianness" must be "little" or "big".',
+      [...path, 'endianness'],
+    );
+    failed = true;
+  }
+
+  const rawAddressBits = readIntegerField(value, 'addressBits', path, diagnostics, true);
+  let addressBits: DebugAddressBits | undefined;
+  if (rawAddressBits === undefined) {
+    failed = true;
+  } else if (rawAddressBits === 16 || rawAddressBits === 32 || rawAddressBits === 53) {
+    addressBits = rawAddressBits;
+  } else {
+    report(diagnostics, 'package/invalid-manifest', 'Field "addressBits" must be 16, 32 or 53.', [
+      ...path,
+      'addressBits',
+    ]);
+    failed = true;
+  }
+
+  const addressSpaces = readDebugAddressSpaces(value, [...path, 'addressSpaces'], diagnostics);
+  if (addressSpaces === undefined) {
+    failed = true;
+  }
+
+  const capabilities = readDebugCapabilities(value, [...path, 'capabilities'], diagnostics);
+  if (capabilities === undefined) {
+    failed = true;
+  }
+
+  const exceptionFilters = hasOwn(value, 'exceptionFilters')
+    ? readDebugExceptionFilters(value, [...path, 'exceptionFilters'], diagnostics)
+    : undefined;
+  if (hasOwn(value, 'exceptionFilters') && exceptionFilters === undefined) {
+    failed = true;
+  }
+
+  if (
+    capabilities !== undefined &&
+    !capabilities.exceptionBreakpoints &&
+    exceptionFilters !== undefined &&
+    exceptionFilters.length > 0
+  ) {
+    report(
+      diagnostics,
+      'package/invalid-manifest',
+      'Field "exceptionFilters" must be empty when "capabilities.exceptionBreakpoints" is false.',
+      [...path, 'exceptionFilters'],
+    );
+    failed = true;
+  }
+
+  if (
+    failed ||
+    architecture === undefined ||
+    endianness === undefined ||
+    addressBits === undefined ||
+    addressSpaces === undefined ||
+    capabilities === undefined
+  ) {
+    return undefined;
+  }
+
+  return {
+    kind: 'machine',
+    architecture,
+    ...(chip === undefined ? {} : { chip }),
+    ...(programProperty === undefined ? {} : { programProperty }),
+    endianness,
+    addressBits,
+    addressSpaces,
+    ...(exceptionFilters === undefined ? {} : { exceptionFilters }),
+    capabilities,
+  };
+}
+
+function readDebugAddressSpaces(
+  parent: Record<string, unknown>,
+  path: readonly string[],
+  diagnostics: FusedDiagnostic[],
+): readonly DebugAddressSpace[] | undefined {
+  const rawSpaces = readArrayField(parent, 'addressSpaces', path.slice(0, -1), diagnostics, true);
+  if (rawSpaces === undefined) {
+    return undefined;
+  }
+  if (rawSpaces.length === 0) {
+    report(
+      diagnostics,
+      'package/invalid-manifest',
+      'Field "addressSpaces" must contain at least one address space.',
+      path,
+    );
+    return undefined;
+  }
+  const spaces: DebugAddressSpace[] = [];
+  const seenIds = new Set<string>();
+  let hasDefault = false;
+  let failed = false;
+  for (const [index, raw] of rawSpaces.entries()) {
+    const spacePath = [...path, String(index)];
+    if (!isRecord(raw)) {
+      report(
+        diagnostics,
+        'schema/invalid-type',
+        'Address space declaration must be an object.',
+        spacePath,
+      );
+      failed = true;
+      continue;
+    }
+    forbidUnknownFields(raw, ['id', 'title', 'start', 'size', 'default'], spacePath, diagnostics);
+
+    const id = readStringField(raw, 'id', spacePath, diagnostics, true, { nonEmpty: true });
+    let idOk = id !== undefined;
+    if (id !== undefined) {
+      if (!isNameSegment(id)) {
+        report(
+          diagnostics,
+          'package/invalid-manifest',
+          `Address space id ${JSON.stringify(id)} must match [a-z0-9]+(?:-[a-z0-9]+)*.`,
+          [...spacePath, 'id'],
+        );
+        idOk = false;
+      } else if (seenIds.has(id)) {
+        report(
+          diagnostics,
+          'package/invalid-manifest',
+          `Duplicate address space id ${JSON.stringify(id)}.`,
+          [...spacePath, 'id'],
+        );
+        idOk = false;
+      } else {
+        seenIds.add(id);
+      }
+    }
+
+    const title = readStringField(raw, 'title', spacePath, diagnostics, false, { nonEmpty: true });
+    const titleOk = !hasOwn(raw, 'title') || title !== undefined;
+
+    const start = readIntegerField(raw, 'start', spacePath, diagnostics, true);
+    let startOk = start !== undefined;
+    if (start !== undefined && start < 0) {
+      report(
+        diagnostics,
+        'package/invalid-manifest',
+        'Field "start" must be a non-negative safe integer.',
+        [...spacePath, 'start'],
+      );
+      startOk = false;
+    }
+
+    const size = readIntegerField(raw, 'size', spacePath, diagnostics, true);
+    let sizeOk = size !== undefined;
+    if (size !== undefined && size <= 0) {
+      report(
+        diagnostics,
+        'package/invalid-manifest',
+        'Field "size" must be a positive safe integer.',
+        [...spacePath, 'size'],
+      );
+      sizeOk = false;
+    }
+    if (startOk && sizeOk && !Number.isSafeInteger(start! + size!)) {
+      report(
+        diagnostics,
+        'package/invalid-manifest',
+        'Address space range "start + size" must be a safe integer.',
+        [...spacePath, 'size'],
+      );
+      sizeOk = false;
+    }
+
+    const isDefault = readBooleanField(raw, 'default', spacePath, diagnostics, false);
+    let defaultOk = !hasOwn(raw, 'default') || isDefault !== undefined;
+    if (isDefault === true) {
+      if (hasDefault) {
+        report(
+          diagnostics,
+          'package/invalid-manifest',
+          'At most one address space may set "default" to true.',
+          [...spacePath, 'default'],
+        );
+        defaultOk = false;
+      } else {
+        hasDefault = true;
+      }
+    }
+
+    if (
+      !idOk ||
+      !titleOk ||
+      !startOk ||
+      !sizeOk ||
+      !defaultOk ||
+      id === undefined ||
+      start === undefined ||
+      size === undefined
+    ) {
+      failed = true;
+      continue;
+    }
+    spaces.push({
+      id,
+      ...(title === undefined ? {} : { title }),
+      start,
+      size,
+      ...(isDefault === undefined ? {} : { default: isDefault }),
+    });
+  }
+  return failed ? undefined : spaces;
+}
+
+function readDebugExceptionFilters(
+  parent: Record<string, unknown>,
+  path: readonly string[],
+  diagnostics: FusedDiagnostic[],
+): readonly DebugExceptionFilter[] | undefined {
+  const rawFilters = readArrayField(
+    parent,
+    'exceptionFilters',
+    path.slice(0, -1),
+    diagnostics,
+    false,
+  );
+  if (rawFilters === undefined) {
+    return undefined;
+  }
+  const filters: DebugExceptionFilter[] = [];
+  const seenIds = new Set<string>();
+  let failed = false;
+  for (const [index, raw] of rawFilters.entries()) {
+    const filterPath = [...path, String(index)];
+    if (!isRecord(raw)) {
+      report(
+        diagnostics,
+        'schema/invalid-type',
+        'Exception filter declaration must be an object.',
+        filterPath,
+      );
+      failed = true;
+      continue;
+    }
+    forbidUnknownFields(raw, ['id', 'title', 'default'], filterPath, diagnostics);
+
+    const id = readStringField(raw, 'id', filterPath, diagnostics, true, { nonEmpty: true });
+    let idOk = id !== undefined;
+    if (id !== undefined) {
+      if (!isNameSegment(id)) {
+        report(
+          diagnostics,
+          'package/invalid-manifest',
+          `Exception filter id ${JSON.stringify(id)} must match [a-z0-9]+(?:-[a-z0-9]+)*.`,
+          [...filterPath, 'id'],
+        );
+        idOk = false;
+      } else if (seenIds.has(id)) {
+        report(
+          diagnostics,
+          'package/invalid-manifest',
+          `Duplicate exception filter id ${JSON.stringify(id)}.`,
+          [...filterPath, 'id'],
+        );
+        idOk = false;
+      } else {
+        seenIds.add(id);
+      }
+    }
+
+    const title = readStringField(raw, 'title', filterPath, diagnostics, true, { nonEmpty: true });
+    const isDefault = readBooleanField(raw, 'default', filterPath, diagnostics, false);
+    const defaultOk = !hasOwn(raw, 'default') || isDefault !== undefined;
+
+    if (!idOk || title === undefined || !defaultOk || id === undefined) {
+      failed = true;
+      continue;
+    }
+    filters.push({
+      id,
+      title,
+      ...(isDefault === undefined ? {} : { default: isDefault }),
+    });
+  }
+  return failed ? undefined : filters;
+}
+
+function readDebugCapabilities(
+  parent: Record<string, unknown>,
+  path: readonly string[],
+  diagnostics: FusedDiagnostic[],
+): DebugCapabilities | undefined {
+  const raw = readObjectField(parent, 'capabilities', path.slice(0, -1), diagnostics, true);
+  if (raw === undefined) {
+    return undefined;
+  }
+  forbidUnknownFields(
+    raw,
+    ['breakpoints', 'stepInstruction', 'exceptionBreakpoints', 'disassembly'],
+    path,
+    diagnostics,
+  );
+  const breakpoints = readBooleanField(raw, 'breakpoints', path, diagnostics, true);
+  const stepInstruction = readBooleanField(raw, 'stepInstruction', path, diagnostics, true);
+  const exceptionBreakpoints = readBooleanField(
+    raw,
+    'exceptionBreakpoints',
+    path,
+    diagnostics,
+    true,
+  );
+  const disassembly = readBooleanField(raw, 'disassembly', path, diagnostics, true);
+  if (
+    breakpoints === undefined ||
+    stepInstruction === undefined ||
+    exceptionBreakpoints === undefined ||
+    disassembly === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    breakpoints,
+    stepInstruction,
+    exceptionBreakpoints,
+    disassembly,
   };
 }
 

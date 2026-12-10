@@ -186,6 +186,20 @@ export function transferProgramArtifact(member: string, value: unknown): readonl
   ];
 }
 
+/** Transfer list for `readMemory` (`Uint8Array`) and `disassemble` instruction `bytes` payloads. */
+export function transferDebugResult(member: string, value: unknown): readonly Transferable[] {
+  if (member === 'readMemory') return transferBytes(value);
+  if (member === 'disassemble' && Array.isArray(value)) {
+    const buffers = new Set<Transferable>();
+    for (const entry of value) {
+      const bytes = (entry as { readonly bytes?: unknown } | null | undefined)?.bytes;
+      for (const buffer of transferBytes(bytes)) buffers.add(buffer);
+    }
+    return [...buffers];
+  }
+  return [];
+}
+
 function failurePayload(cause: unknown): IFusedFailurePayload {
   const message = messageOf(cause);
   const method = methodErrorOf(cause);

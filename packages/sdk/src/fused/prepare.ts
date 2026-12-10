@@ -34,6 +34,7 @@ import {
   resolveInstanceProperties,
   type BoardPropertyValue,
   type DiskReader,
+  type ResolvedProgramMetadata,
   type ResourceResolver,
   type WritableDisk,
 } from './properties.js';
@@ -75,12 +76,14 @@ export interface PreparedDevice {
 
 export interface PreparedInstance {
   readonly instanceId: string;
+  readonly designator?: string;
   readonly deviceId: string;
   /** Resolved read-only property snapshot handed to the model factory. */
   readonly props: Readonly<Record<string, unknown>>;
   /** IR-declared plain properties handed to the board. */
   readonly boardProps: Readonly<Record<string, BoardPropertyValue>>;
   readonly writableDisks: readonly WritableDisk[];
+  readonly programs?: Readonly<Record<string, ResolvedProgramMetadata>>;
 }
 
 export interface PreparedSession {
@@ -284,10 +287,12 @@ export async function prepareFusedSession(input: PrepareInput): Promise<Prepared
       }
       instances.push({
         instanceId: instance.id,
+        ...(instance.designator === undefined ? {} : { designator: instance.designator }),
         deviceId: instance.device,
         props: resolution.props,
         boardProps: resolution.boardProps,
         writableDisks: resolution.writableDisks,
+        ...(resolution.programs === undefined ? {} : { programs: resolution.programs }),
       });
     } catch (cause) {
       batch.add(cause, 'runtime/prepare-failed', instance.id);
@@ -372,7 +377,10 @@ async function loadModelModule(
       );
       return undefined;
     }
-    if (raw.pins !== undefined && (!Array.isArray(raw.pins) || raw.pins.some((p) => typeof p !== 'string'))) {
+    if (
+      raw.pins !== undefined &&
+      (!Array.isArray(raw.pins) || raw.pins.some((p) => typeof p !== 'string'))
+    ) {
       batch.addProblem(
         problem(
           'model/invalid-interface',

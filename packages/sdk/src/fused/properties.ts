@@ -15,12 +15,14 @@ import type {
   FirmwareFileReference,
   FirmwareImage,
   ProgramProjectReference,
+  ProgramReference,
   MemoryProgram,
   ProgramFiles,
   PropertyValue,
   ResourceReference,
 } from '@mica-js/document/fused';
 import type { ValueTypeIR } from '@mica-js/device-model';
+import { cloneProgramReference } from './debug.js';
 import { PreparationError, problem } from './diagnostics.js';
 import type { PreparationProblem } from './diagnostics.js';
 import {
@@ -70,12 +72,19 @@ export interface WritableDisk {
   readonly bytes: Uint8Array;
 }
 
+export interface ResolvedProgramMetadata {
+  readonly reference: ProgramReference;
+  readonly fingerprint?: string;
+}
+
 export interface PropertyResolution {
   /** Independent read-only snapshot handed to the model factory. */
   readonly props: Readonly<Record<string, unknown>>;
   /** IR-declared plain properties handed to the board. */
   readonly boardProps: Readonly<Record<string, BoardPropertyValue>>;
   readonly writableDisks: readonly WritableDisk[];
+  /** Captured program reference and artifact fingerprint per non-null `program` property. */
+  readonly programs?: Readonly<Record<string, ResolvedProgramMetadata>>;
 }
 
 export interface PropertyResolutionInput {
@@ -108,6 +117,7 @@ export async function resolveInstanceProperties(
   const problems: PreparationProblem[] = [];
   const props: Record<string, unknown> = {};
   const writableDisks: WritableDisk[] = [];
+  const programs: Record<string, ResolvedProgramMetadata> = {};
   // `binary` / `image` reach the model as read-only snapshots and the core as plain bytes.
   const boardBytes = new Map<string, Uint8Array>();
   const descriptors = input.descriptors;
@@ -171,8 +181,11 @@ export async function resolveInstanceProperties(
       continue;
     }
     if (descriptor.type === 'program') {
-      const program = await resolveProgram(input, name, descriptor, raw, problems, pointer);
-      if (program !== undefined) props[name] = program;
+      const resolved = await resolveProgram(input, name, descriptor, raw, problems, pointer);
+      if (resolved !== undefined) {
+        props[name] = resolved.value;
+        programs[name] = resolved.metadata;
+      }
       continue;
     }
     if (descriptor.type === 'firmware') {
@@ -311,6 +324,7 @@ export async function resolveInstanceProperties(
     props: Object.freeze(props),
     boardProps: Object.freeze(boardProps),
     writableDisks,
+    ...(Object.keys(programs).length === 0 ? {} : { programs: Object.freeze(programs) }),
   };
 }
 
@@ -622,6 +636,11 @@ async function resolveBytes(
   return undefined;
 }
 
+interface ResolvedProgramResult {
+  readonly value: MemoryProgram | ProgramFiles;
+  readonly metadata: ResolvedProgramMetadata;
+}
+
 async function resolveProgram(
   input: PropertyResolutionInput,
   name: string,
@@ -629,7 +648,7 @@ async function resolveProgram(
   raw: PropertyValue,
   problems: PreparationProblem[],
   pointer: string,
-): Promise<MemoryProgram | ProgramFiles | undefined> {
+): Promise<ResolvedProgramResult | undefined> {
   const fail = (code: string, message: string): undefined => {
     problems.push(problem(code, message, pointer));
     return undefined;
@@ -681,13 +700,19 @@ async function resolveProgram(
           'program/loader-mismatch',
           'The project artifact does not match the program loader.',
         );
+      const fingerprint =
+        typeof resolved['fingerprint'] === 'string' ? resolved['fingerprint'] : undefined;
       if (resolved['kind'] === 'filesystem') {
         if (!Array.isArray(resolved['files']))
           return fail(
             'program/project-resolve-failed',
             'The program project returned no file set.',
           );
-        artifact = { kind: 'filesystem', files: resolved['files'] };
+        artifact = {
+          kind: 'filesystem',
+          files: resolved['files'],
+          ...(fingerprint === undefined ? {} : { fingerprint }),
+        };
       } else {
         const format = resolved['format'];
         const data = resolved['data'];
@@ -699,7 +724,12 @@ async function resolveProgram(
             'program/project-resolve-failed',
             'The program project returned an invalid memory artifact.',
           );
-        artifact = { kind: 'memory', format, data };
+        artifact = {
+          kind: 'memory',
+          format,
+          data,
+          ...(fingerprint === undefined ? {} : { fingerprint }),
+        };
       }
     } else {
       if (descriptor.loader === 'filesystem') {
@@ -763,12 +793,21 @@ async function resolveProgram(
         artifact = { kind: 'memory', format, data };
       }
     }
+    let value: MemoryProgram | ProgramFiles;
     if (artifact.kind === 'filesystem') {
       if (raw.addressSpace !== undefined || raw.loadAddress !== undefined)
         return fail('schema/invalid-value', 'Filesystem programs do not accept address overrides.');
-      return createProgramFiles(artifact.files);
+      value = createProgramFiles(artifact.files);
+    } else {
+      value = decodeMemoryProgram(artifact.format, artifact.data, descriptor, raw);
     }
-    return decodeMemoryProgram(artifact.format, artifact.data, descriptor, raw);
+    return {
+      value,
+      metadata: Object.freeze({
+        reference: cloneProgramReference(raw),
+        ...(artifact.fingerprint === undefined ? {} : { fingerprint: artifact.fingerprint }),
+      }),
+    };
   } catch (cause) {
     if (cause instanceof ProgramError) {
       const code =

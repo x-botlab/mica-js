@@ -31,6 +31,7 @@ import {
   type PreparedBatch,
 } from './runtime/batch';
 import {
+  DebugTrapInterrupt,
   cancelPollingReservation,
   invalidateJitForFusion,
   prepareJitStartup,
@@ -79,6 +80,7 @@ import {
   type BoardOptions,
   type BoardPinSample,
   type BoardStatus,
+  type BoardStopReason,
   type DeviceAdapter,
   type DeviceLibrary,
   type DeviceLibraryEntry,
@@ -213,9 +215,12 @@ interface MutableReactionFrame {
   captures: unknown[];
 }
 
+const TARGET_STOP: BoardStopReason = Object.freeze({ kind: 'target' });
+
 class BoardRuntime implements Board {
   time = 0;
   status: BoardStatus = 'ready';
+  lastStop: BoardStopReason | undefined = undefined;
   phase = 'assembly';
   current: Instance | undefined;
   /** -1: clean; -2: initial solve or multiple dirty slots; otherwise the only dirty slot. */
@@ -685,6 +690,12 @@ class BoardRuntime implements Board {
   /** Admission for a read-only entry point: a faulted board stays inspectable. */
   assertReadAllowed(instance?: Instance): void {
     this.admit(instance, true);
+  }
+  /** Debug state/memory inspection is allowed only while the board is idle (ready or faulted). */
+  assertDebugInspectAllowed(instance?: Instance): void {
+    this.assertAlive(instance);
+    if (this.phase !== 'idle')
+      throw this.error('INVALID_CALL_STATE', 'Debug inspection requires idle phase', instance);
   }
   private admit(instance: Instance | undefined, allowFaulted: boolean): void {
     this.assertAlive(instance);
@@ -2709,6 +2720,7 @@ class BoardRuntime implements Board {
     const from = this.time;
     this.phase = 'execute';
     this.executionEnd = end;
+    let stop: BoardStopReason = TARGET_STOP;
     try {
       if (!this.initialized) {
         this.baseline();
@@ -2823,7 +2835,15 @@ class BoardRuntime implements Board {
           }
         }
         if (this.time < end && this.readyJits.length) {
-          runJit(this, this.readyJits.shift());
+          try {
+            runJit(this, this.readyJits.shift());
+          } catch (cause) {
+            if (cause instanceof DebugTrapInterrupt) {
+              stop = Object.freeze({ kind: 'trap', ...cause.trap });
+              break;
+            }
+            throw cause;
+          }
           if (this.isFaulted) throw this.primary!;
           continue;
         }
@@ -2864,7 +2884,8 @@ class BoardRuntime implements Board {
       }
       if (this.deferredDeadLength !== 0) this.commitDeferredDeadWrites();
       if (this.deferredElectricalLength !== 0) this.flushDeferredElectrical();
-      const batches = this.instances.map((instance) => instance.captureBatch(from, end));
+      const stopTime = this.time;
+      const batches = this.instances.map((instance) => instance.captureBatch(from, stopTime));
       this.phase = 'sync';
       for (let i = 0; i < this.instances.length; i++) {
         const instance = this.instances[i]!;
@@ -2882,6 +2903,7 @@ class BoardRuntime implements Board {
           this.batchPublications!.delete(instance);
         }
       }
+      this.lastStop = stop;
     } catch (cause) {
       const error = this.wrap(
         cause,
