@@ -1305,6 +1305,31 @@ class Body {
         });
         this.ended = true;
         return;
+      case 'debugTrap': {
+        if (!['jit', 'sync'].includes(this.mode) || this.calculate)
+          this.root.error('IR_EFFECT', 'debugTrap requires a JIT-capable statement context.');
+        const filter = args[0];
+        if (typeof filter !== 'string' || !filter)
+          this.root.error('IR_SCHEMA', 'debugTrap filter must be a non-empty string.');
+        const reason = args[1];
+        if (reason !== 'software-breakpoint' && reason !== 'exception')
+          this.root.error(
+            'IR_SCHEMA',
+            'debugTrap reason must be "software-breakpoint" or "exception".',
+          );
+        const detail = args[2];
+        if (detail !== undefined && typeof detail !== 'string')
+          this.root.error('IR_SCHEMA', 'debugTrap detail must be a string when provided.');
+        const pc = args[3] === undefined ? undefined : this.operand(args[3], n).id;
+        this.node({
+          kind: 'debugTrap',
+          filter: filter as string,
+          reason: reason as 'software-breakpoint' | 'exception',
+          ...(detail !== undefined ? { detail } : {}),
+          ...(pc !== undefined ? { pc } : {}),
+        });
+        return;
+      }
       case 'stop':
         if (this.mode !== 'jit' || this.calculate)
           this.root.error('IR_EFFECT', 'stop requires a JIT statement region.');

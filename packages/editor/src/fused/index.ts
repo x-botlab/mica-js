@@ -53,5 +53,27 @@ export type {
   Placement2D,
   Point2D,
 } from '@mica-js/document/fused';
+export type {
+  DebugAddressBits,
+  DebugAddressSpace,
+  DebugCapabilities,
+  DebugEndianness,
+  DebugExceptionFilter,
+  DebugExecutionState,
+  DebugResetOptions,
+  DebugStepOptions,
+  DebugStepResult,
+  DebugStopEvent,
+  DebugStopReason,
+  DebugTargetDescriptor,
+  DisassembledInstruction,
+  IWorkbenchDebugService,
+  MachineBreakpoint,
+  ModelDebugDeclaration,
+  RegisterDescriptor,
+  RegisterFieldDescriptor,
+  RegisterGroupDescriptor,
+  VerifiedBreakpoint,
+} from '@mica-js/sdk/fused';
 export type { Event, Disposable } from '@mica-js/core/lifecycle';
 export type { TimePs } from '@mica-js/core';

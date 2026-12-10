@@ -65,6 +65,12 @@ export interface ExecutionHost {
   random(): number;
   call(name: string, args: readonly unknown[]): Generator<ExecutionSignal, unknown, unknown>;
   assert(condition: unknown, message: unknown): void;
+  debugTrap?(
+    filter: string,
+    reason: 'software-breakpoint' | 'exception',
+    detail?: string,
+    pc?: number,
+  ): void;
   /**
    * Binds fixed resource names to per-instance handles. A resumable process body calls
    * this once per frame, so all instances and processes stay isolated. Hosts that never
@@ -373,6 +379,12 @@ export interface DirectJitHost {
   now(): number;
   random(): number;
   assert(condition: unknown, message: unknown): void;
+  debugTrap?(
+    filter: string,
+    reason: 'software-breakpoint' | 'exception',
+    detail?: string,
+    pc?: number,
+  ): void;
 }
 
 /** Reusable runtime-owned bank. Flush completed effects even when run throws. */

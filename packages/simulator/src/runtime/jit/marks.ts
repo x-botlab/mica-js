@@ -113,7 +113,8 @@ function directTimingAdmitted(jit: Jit, instruction: JitInstruction): boolean {
   return (
     !instruction.polling &&
     !effectivePolling(jit).has(instruction.pc) &&
-    directCodeInstruction(jit, instruction)
+    directCodeInstruction(jit, instruction) &&
+    !jit.debug.breakpoints.has(instruction.pc)
   );
 }
 
@@ -996,6 +997,7 @@ export function directDelayLoops(
       pending?: { state: number; period: number; active: number };
     }
   >();
+  if (jit.debug.breakpoints.size > 0 || jit.debug.stepMode === 'instruction') return delayLoops;
   for (const [headPc, delay] of effectiveDelays(jit)) {
     const counter = layout.states.get(delay.counter);
     if (counter === undefined) continue;

@@ -486,4 +486,219 @@ describe('parseUnifiedManifest', () => {
 
     expect(codesOf(error)).toEqual(['json/not-object']);
   });
+
+  it('parses RFC 0033 arm-cortex-m4 and mcs51 debug manifest examples', () => {
+    const arm = rfcExample('0033-debug-manifest-arm.json') as Record<string, unknown>;
+    const armManifest = parseUnifiedManifest(
+      manifest({
+        properties: {
+          firmware: {
+            type: 'program',
+            loader: 'memory',
+            formats: ['elf', 'bin', 'hex'],
+            addressSpaces: { code: { start: 0x08000000, size: 131072 } },
+            defaults: { addressSpace: 'code', loadAddress: 0x08000000 },
+            nullable: true,
+            default: null,
+          },
+        },
+        model: { entry: 'model.js', debug: arm },
+      }),
+    );
+    expect(armManifest.model?.debug).toEqual(arm);
+    expect(Object.isFrozen(armManifest.model?.debug)).toBe(true);
+
+    const mcs51 = rfcExample('0033-debug-manifest-mcs51.json') as Record<string, unknown>;
+    const mcs51Manifest = parseUnifiedManifest(
+      manifest({
+        properties: {
+          firmware: {
+            type: 'program',
+            loader: 'memory',
+            formats: ['hex', 'bin'],
+            addressSpaces: { code: { start: 0, size: 65536 } },
+            defaults: { addressSpace: 'code', loadAddress: 0 },
+            nullable: true,
+            default: null,
+          },
+        },
+        model: { entry: 'model.js', kind: 'composite', debug: mcs51 },
+      }),
+    );
+    expect(mcs51Manifest.model?.debug).toEqual(mcs51);
+  });
+
+  it('rejects invalid model.debug fields and cross-field constraints', () => {
+    const validDebug = rfcExample('0033-debug-manifest-arm.json') as Record<string, unknown>;
+    const withFirmware = {
+      firmware: {
+        type: 'program',
+        loader: 'memory',
+        formats: ['elf'],
+        addressSpaces: { code: { start: 0, size: 1024 } },
+        nullable: true,
+        default: null,
+      },
+      note: { type: 'string', default: '' },
+    };
+
+    const badKind = parseError(
+      manifest({
+        properties: withFirmware,
+        model: { entry: 'model.js', debug: { ...validDebug, kind: 'source' } },
+      }),
+    );
+    expect(codesOf(badKind)).toEqual(['package/invalid-manifest']);
+    expect(pointersOf(badKind)).toEqual(['/model/debug/kind']);
+
+    const badArch = parseError(
+      manifest({
+        properties: withFirmware,
+        model: { entry: 'model.js', debug: { ...validDebug, architecture: 'ARM_M4' } },
+      }),
+    );
+    expect(codesOf(badArch)).toEqual(['package/invalid-manifest']);
+    expect(pointersOf(badArch)).toEqual(['/model/debug/architecture']);
+
+    const badChip = parseError(
+      manifest({
+        properties: withFirmware,
+        model: { entry: 'model.js', debug: { ...validDebug, chip: 'STM32_G4' } },
+      }),
+    );
+    expect(codesOf(badChip)).toEqual(['package/invalid-manifest']);
+    expect(pointersOf(badChip)).toEqual(['/model/debug/chip']);
+
+    const missingProgramProp = parseError(
+      manifest({
+        properties: { note: withFirmware.note },
+        model: { entry: 'model.js', debug: validDebug },
+      }),
+    );
+    expect(codesOf(missingProgramProp)).toEqual(['package/invalid-manifest']);
+    expect(pointersOf(missingProgramProp)).toEqual(['/model/debug/programProperty']);
+
+    const wrongPropType = parseError(
+      manifest({
+        properties: withFirmware,
+        model: { entry: 'model.js', debug: { ...validDebug, programProperty: 'note' } },
+      }),
+    );
+    expect(codesOf(wrongPropType)).toEqual(['package/invalid-manifest']);
+    expect(pointersOf(wrongPropType)).toEqual(['/model/debug/programProperty']);
+
+    const badEndian = parseError(
+      manifest({
+        properties: withFirmware,
+        model: { entry: 'model.js', debug: { ...validDebug, endianness: 'mixed' } },
+      }),
+    );
+    expect(codesOf(badEndian)).toEqual(['package/invalid-manifest']);
+    expect(pointersOf(badEndian)).toEqual(['/model/debug/endianness']);
+
+    const badBits = parseError(
+      manifest({
+        properties: withFirmware,
+        model: { entry: 'model.js', debug: { ...validDebug, addressBits: 24 } },
+      }),
+    );
+    expect(codesOf(badBits)).toEqual(['package/invalid-manifest']);
+    expect(pointersOf(badBits)).toEqual(['/model/debug/addressBits']);
+
+    const emptySpaces = parseError(
+      manifest({
+        properties: withFirmware,
+        model: { entry: 'model.js', debug: { ...validDebug, addressSpaces: [] } },
+      }),
+    );
+    expect(codesOf(emptySpaces)).toEqual(['package/invalid-manifest']);
+    expect(pointersOf(emptySpaces)).toEqual(['/model/debug/addressSpaces']);
+
+    const dupSpacesAndMultiDefault = parseError(
+      manifest({
+        properties: withFirmware,
+        model: {
+          entry: 'model.js',
+          debug: {
+            ...validDebug,
+            addressSpaces: [
+              { id: 'ram', start: -1, size: 0, default: true },
+              { id: 'ram', start: Number.MAX_SAFE_INTEGER, size: 2, default: true },
+            ],
+          },
+        },
+      }),
+    );
+    expect(codesOf(dupSpacesAndMultiDefault)).toEqual([
+      'package/invalid-manifest',
+      'package/invalid-manifest',
+      'package/invalid-manifest',
+      'package/invalid-manifest',
+      'package/invalid-manifest',
+    ]);
+    expect(pointersOf(dupSpacesAndMultiDefault)).toEqual([
+      '/model/debug/addressSpaces/0/start',
+      '/model/debug/addressSpaces/0/size',
+      '/model/debug/addressSpaces/1/id',
+      '/model/debug/addressSpaces/1/size',
+      '/model/debug/addressSpaces/1/default',
+    ]);
+
+    const filtersWhenDisabled = parseError(
+      manifest({
+        properties: withFirmware,
+        model: {
+          entry: 'model.js',
+          debug: {
+            ...validDebug,
+            capabilities: {
+              breakpoints: true,
+              stepInstruction: true,
+              exceptionBreakpoints: false,
+              disassembly: true,
+            },
+          },
+        },
+      }),
+    );
+    expect(codesOf(filtersWhenDisabled)).toEqual(['package/invalid-manifest']);
+    expect(pointersOf(filtersWhenDisabled)).toEqual(['/model/debug/exceptionFilters']);
+
+    const dupFilters = parseError(
+      manifest({
+        properties: withFirmware,
+        model: {
+          entry: 'model.js',
+          debug: {
+            ...validDebug,
+            exceptionFilters: [
+              { id: 'bkpt', title: 'A' },
+              { id: 'bkpt', title: 'B' },
+            ],
+          },
+        },
+      }),
+    );
+    expect(codesOf(dupFilters)).toEqual(['package/invalid-manifest']);
+    expect(pointersOf(dupFilters)).toEqual(['/model/debug/exceptionFilters/1/id']);
+
+    const missingCap = parseError(
+      manifest({
+        properties: withFirmware,
+        model: {
+          entry: 'model.js',
+          debug: {
+            ...validDebug,
+            unknown: 1,
+            capabilities: { breakpoints: true, stepInstruction: true, exceptionBreakpoints: true },
+          },
+        },
+      }),
+    );
+    expect(codesOf(missingCap)).toEqual(['schema/unknown-field', 'schema/missing-field']);
+    expect(pointersOf(missingCap)).toEqual([
+      '/model/debug/unknown',
+      '/model/debug/capabilities/disassembly',
+    ]);
+  });
 });

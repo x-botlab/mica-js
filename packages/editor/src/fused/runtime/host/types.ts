@@ -3,7 +3,12 @@ import type { TimePs } from '@mica-js/core';
 import type { Event } from '@mica-js/core/lifecycle';
 import type { IFusedAudioOptions, IFusedAudioControls } from '../audio';
 import type { DeviceLock, DeviceRegistry, FusedDocument } from '@mica-js/document/fused';
-import type { ProgramSources, ResourceResolver, RuntimeDiagnostic } from '@mica-js/sdk/fused';
+import type {
+  IWorkbenchDebugService,
+  ProgramSources,
+  ResourceResolver,
+  RuntimeDiagnostic,
+} from '@mica-js/sdk/fused';
 import type { SandboxWorkerError } from '@mica-js/sandbox';
 import type { IFusedObservabilityOptions } from '../observability';
 import type {
@@ -127,6 +132,7 @@ export interface IFusedRuntime {
   readonly onDidRenderOverlay: Event<IFusedOverlayFrame>;
   /** Proxy of one mounted model; rejects with `model/disconnected` outside a run session. */
   getModel(instanceId: string): IFusedModelClient;
+  readonly debug: IWorkbenchDebugService;
   readonly display: IFusedDisplay;
   /** Prepares and paints the temporary placement view without adding it to the document. */
   preparePlacementPreview(lock: DeviceLock): Promise<void>;

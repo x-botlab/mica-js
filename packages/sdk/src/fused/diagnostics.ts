@@ -61,6 +61,21 @@ export class FusedPreparationError extends Error {
   }
 }
 
+/** Thrown or rejected by runtime operations; `code` is a stable contract code. */
+export class FusedRuntimeError extends Error {
+  readonly code: string;
+  readonly instanceId?: string;
+
+  constructor(code: string, message: string, instanceId?: string) {
+    super(message);
+    this.name = 'FusedRuntimeError';
+    this.code = code;
+    if (instanceId !== undefined) {
+      this.instanceId = instanceId;
+    }
+  }
+}
+
 export function problem(code: string, message: string, pointer = ''): PreparationProblem {
   return { code, message, pointer };
 }

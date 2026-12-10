@@ -360,6 +360,15 @@ export interface RedirectEffect {
   /** 终结当前路径并跨辅助调用层转向；delay 默认零，单位皮秒，目标须为有限数值。 */
   redirect(target: Operand<number>, delay?: Operand<number>): void;
 }
+export interface DebugTrapEffect {
+  /** 仅在调试宿主订阅匹配 filter 时触发暂停，未命中或未启用调试时为零开销空操作。 */
+  debugTrap(
+    filter: string,
+    reason: 'software-breakpoint' | 'exception',
+    detail?: string,
+    pc?: Operand<number>,
+  ): void;
+}
 export interface RuntimeStatements<Self, Compute extends ValueOps>
   extends
     ReadOps,
@@ -367,7 +376,8 @@ export interface RuntimeStatements<Self, Compute extends ValueOps>
     LazyOps<Compute>,
     Assertions<Compute>,
     RuntimeEffects {}
-export interface SyncCompute extends RuntimeStatements<SyncCompute, SyncCompute>, RedirectEffect {}
+export interface SyncCompute
+  extends RuntimeStatements<SyncCompute, SyncCompute>, RedirectEffect, DebugTrapEffect {}
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type -- 保留具名的递归能力视图。
 export interface ProcessCompute extends RuntimeStatements<ProcessCompute, ProcessCompute> {}
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type -- 保留 reaction 专用的递归能力视图。
@@ -383,11 +393,11 @@ export interface ReactionCaptureBody<T extends ComparableValue> extends PureStat
 }
 /** 无值函数仅提供 return，有值函数仅提供 returnValue；JS 自身 return 不生成该操作。 */
 export interface VoidFunctionBody
-  extends RuntimeStatements<VoidFunctionBody, SyncCompute>, RedirectEffect {
+  extends RuntimeStatements<VoidFunctionBody, SyncCompute>, RedirectEffect, DebugTrapEffect {
   return(): void;
 }
 export interface ValueFunctionBody<T extends RuntimeValue>
-  extends RuntimeStatements<ValueFunctionBody<T>, SyncCompute>, RedirectEffect {
+  extends RuntimeStatements<ValueFunctionBody<T>, SyncCompute>, RedirectEffect, DebugTrapEffect {
   returnValue(value: Operand<T>): void;
 }
 export interface ProcessBody extends RuntimeStatements<ProcessBody, ProcessCompute> {
@@ -398,7 +408,7 @@ export interface ProcessBody extends RuntimeStatements<ProcessBody, ProcessCompu
   return(): void;
 }
 export interface JitInstructionBuilder
-  extends RuntimeStatements<JitInstructionBuilder, SyncCompute>, RedirectEffect {
+  extends RuntimeStatements<JitInstructionBuilder, SyncCompute>, RedirectEffect, DebugTrapEffect {
   /** 显式耗时阶段，执行到该处捕获动态时长，等待期间不随资源变化重新计算。 */
   elapse(duration: Operand<number>): void;
   /** 绑定无参 bool pure fn；仅指令及块的尾路径允许，循环内拒绝。 */

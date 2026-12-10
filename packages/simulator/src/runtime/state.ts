@@ -248,10 +248,24 @@ export interface JitMetadataState {
   readonly polling: Map<number, JitPollingBinding>;
   readonly delays: Map<number, JitDelay>;
 }
+export type JitDebugBypass =
+  | { readonly kind: 'breakpoint'; readonly pc: number }
+  | { readonly kind: 'software-breakpoint'; readonly pc: number; readonly filter: string }
+  | { readonly kind: 'exception'; readonly pc: number; readonly filter: string };
+export interface JitDebugState {
+  readonly isGuestPc?: (pc: number) => boolean;
+  breakpoints: ReadonlySet<number>;
+  trapFilters: ReadonlySet<string>;
+  stepMode: 'continue' | 'instruction';
+  bypass: JitDebugBypass | undefined;
+  stepArmed: boolean;
+  active: boolean;
+}
 export interface Jit {
   readonly instance: Instance;
   traceHints?: import('../types').JitTraceHints;
   readonly options: JitOptions;
+  readonly debug: JitDebugState;
   model: DeviceIR;
   readonly host: ExecutionHost;
   functions?: ReadonlyMap<string, Decl<'function'>>;

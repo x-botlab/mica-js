@@ -447,6 +447,17 @@ export function operation(
     case 'redirect':
       required = ['target', 'delay'];
       break;
+    case 'debugTrap':
+      required = ['filter', 'reason'];
+      optional = ['detail', 'pc'];
+      if (Object.hasOwn(v, 'filter')) {
+        text(v.filter, [...p, 'filter']);
+        if (v.filter === '') fail('IR_SCHEMA', 'Expected a non-empty string.', [...p, 'filter']);
+      }
+      if (Object.hasOwn(v, 'reason'))
+        choice(v.reason, ['software-breakpoint', 'exception'], [...p, 'reason']);
+      if (Object.hasOwn(v, 'detail')) text(v.detail, [...p, 'detail']);
+      break;
     case 'return':
     case 'break':
     case 'continue':
@@ -476,6 +487,7 @@ export function operation(
     'duration',
     'target',
     'delay',
+    'pc',
   ];
   for (const key of ids) {
     if (
