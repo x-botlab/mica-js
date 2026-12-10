@@ -147,13 +147,13 @@ class DirectHost implements DirectJitHost {
   private readonly _board: JitRuntimeHost;
   private readonly _instance: Instance;
   private readonly _layout: DirectJitLayout;
-  private readonly _frame: DirectJitFrame;
+  private readonly _frame: DirectFrame;
 
   constructor(
     board: JitRuntimeHost,
     instance: Instance,
     layout: DirectJitLayout,
-    frame: DirectJitFrame,
+    frame: DirectFrame,
   ) {
     this._board = board;
     this._instance = instance;
@@ -172,6 +172,7 @@ class DirectHost implements DirectJitHost {
 
   send(name: string, value: unknown): void {
     this._board.time = this._frame.time;
+    this._frame.invalidateWasmHost();
     this._instance.host.send(name, value);
   }
 
@@ -182,6 +183,7 @@ class DirectHost implements DirectJitHost {
 
   intent(pin: unknown, value: unknown): void {
     this._board.time = this._frame.time;
+    this._frame.invalidateWasmHost();
     if (this._instance.writeIntent(pin, value)) this._frame.publishPending = true;
   }
 
@@ -192,6 +194,7 @@ class DirectHost implements DirectJitHost {
 
   notify(name: string): void {
     this._board.time = this._frame.time;
+    this._frame.invalidateWasmHost();
     this._instance.host.notify(name);
   }
 
@@ -207,6 +210,7 @@ class DirectHost implements DirectJitHost {
 
   assert(condition: unknown, message: unknown): void {
     this._board.time = this._frame.time;
+    if (condition !== true) this._frame.invalidateWasmHost();
     this._instance.host.assert(condition, message);
   }
 }
@@ -215,7 +219,7 @@ function directHost(
   board: JitRuntimeHost,
   instance: Instance,
   layout: DirectJitLayout,
-  frame: DirectJitFrame,
+  frame: DirectFrame,
 ): DirectJitHost {
   return new DirectHost(board, instance, layout, frame);
 }
@@ -228,6 +232,7 @@ function directLayout(jit: Jit): DirectJitLayout {
   const memoryNames = [...instance.memories.keys()];
   const memories = new Map(memoryNames.map((name, index) => [name, index]));
   const memoryBanks = memoryNames.map((name) => instance.memory(name));
+  const memoryVersionSlots = memoryNames.map((name) => instance.memoryPlan(name).slot);
   const memoryViews = memoryBanks.map(
     (memory) => new DataView(memory.buffer, memory.byteOffset, memory.byteLength),
   );
@@ -243,6 +248,7 @@ function directLayout(jit: Jit): DirectJitLayout {
     memories,
     memoryBanks: Object.freeze(memoryBanks),
     memoryViews: Object.freeze(memoryViews),
+    memoryVersionSlots: Object.freeze(memoryVersionSlots),
     pinNames: Object.freeze(pinNames),
     pins,
     pinObjects: Object.freeze(pinObjects),
@@ -260,16 +266,43 @@ function flushDirect(
   board.time = frame.time;
   frame.publishPending = false;
   frame.fusedPending = false;
+  frame.wasmStatesValid = false;
+  frame.wasmMirrorsValid = false;
   let wrote = instance.commitDirectStates(frame.stateDirty);
+  const wasmMemDirty = frame.wasmMemoryDirty;
   for (let word = 0; word < frame.memoryDirty.length; word++) {
     let bits = frame.memoryDirty[word]!;
     if (bits === 0) continue;
     frame.memoryDirty[word] = 0;
+    if (wasmMemDirty !== undefined) {
+      wasmMemDirty[word] = (wasmMemDirty[word] ?? 0) & ~bits;
+    }
     while (bits !== 0) {
       const slot = word * 32 + 31 - Math.clz32(bits & -bits);
       instance.memoryChanged(layout.memoryNames[slot]!);
       bits &= bits - 1;
       wrote = true;
+    }
+  }
+  if (wasmMemDirty !== undefined) {
+    const memSlots = frame.memoryVersionSlots;
+    const syncedVers = frame.wasmSyncedMemVersions;
+    for (let word = 0; word < wasmMemDirty.length; word++) {
+      let bits = wasmMemDirty[word]!;
+      if (bits === 0) continue;
+      wasmMemDirty[word] = 0;
+      while (bits !== 0) {
+        const slot = word * 32 + 31 - Math.clz32(bits & -bits);
+        const vSlot = memSlots?.[slot];
+        const prev = syncedVers !== undefined && vSlot !== undefined ? syncedVers[slot]! : -1;
+        const wasSynced = syncedVers !== undefined && vSlot !== undefined && prev === vSlot.version;
+        instance.memoryChanged(layout.memoryNames[slot]!);
+        if (wasSynced && vSlot.version === prev + 1) {
+          syncedVers[slot] = vSlot.version;
+        }
+        bits &= bits - 1;
+        wrote = true;
+      }
     }
   }
   return wrote;
@@ -727,13 +760,10 @@ export function ensureDirectSession(board: JitRuntimeHost, jit: Jit): DirectExec
   // include work performed after it started observing its selected artifact cache.
   if (!directArtifactSnapshots.has(jit))
     directArtifactSnapshots.set(jit, compileDirectJit.artifactCacheStats(jit.artifactCache));
+  const binding = directBinding(board, jit, layout);
   let session: DirectJitSession | undefined;
   try {
-    session = compileDirectJit.createSession(
-      directBinding(board, jit, layout),
-      cache,
-      jit.artifactCache,
-    );
+    session = compileDirectJit.createSession(binding, cache, jit.artifactCache);
     if (admitted.length)
       session.add(admitted.map((instruction) => directInstruction(jit, instruction)));
     const initialDelays = directDelayLoops(jit, layout);
@@ -757,7 +787,7 @@ export function ensureDirectSession(board: JitRuntimeHost, jit: Jit): DirectExec
     barrier.memoryMask = new Int32Array(memoryMaskWords);
   syncDirectBarriers(jit);
 
-  const frame = createDirectFrame(board, jit, layout, session, barrier);
+  const frame = createDirectFrame(board, jit, layout, session, barrier, binding.wasmBridge);
   const hotLoops = hotLoopsFor(board, jit, layout);
   const writeLoopSelector = writeLoopsFor(board, jit, layout, (probing) =>
     hotLoops?.setSuspendedByWriteLoops(probing),
@@ -789,11 +819,13 @@ class DirectFrame implements RuntimeDirectFrame {
   states: unknown[];
   memories: Uint8Array[];
   readonly memoryViews: readonly DataView[];
+  readonly memoryVersionSlots: readonly { readonly version: number }[];
   readonly pins: readonly ElectricalPin[];
   resistors: unknown[];
   locals: unknown[];
   stateDirty: Int32Array;
   memoryDirty: Int32Array;
+  readonly wasmMemoryDirty: Int32Array | undefined;
   time: number;
   due: number;
   resume: number;
@@ -804,6 +836,8 @@ class DirectFrame implements RuntimeDirectFrame {
   batchFallbackPc: number | undefined;
   boundarySettled: boolean;
   customWriteIntent: boolean;
+  wasmStatesValid: boolean;
+  wasmMirrorsValid: boolean;
   readonly directMetrics: { spanRuns: number; loopRounds: number };
   readonly host: DirectJitHost;
   blockedStates: Int32Array;
@@ -821,6 +855,7 @@ class DirectFrame implements RuntimeDirectFrame {
   private readonly _switchedBySlot: readonly (SwitchedNet | undefined)[];
   private readonly _versionEpochBox: Float64Array;
   private readonly _fusionPlan: { switchedSolves: number };
+  private readonly _wasmBridge: ReturnType<typeof createBoardWasmBridge> | undefined;
 
   constructor(
     board: JitRuntimeHost,
@@ -829,17 +864,21 @@ class DirectFrame implements RuntimeDirectFrame {
     session: DirectJitSession,
     barrier: DirectBarriers,
     checkpointStats: DirectCheckpointStats | undefined,
+    wasmBridge: ReturnType<typeof createBoardWasmBridge> | undefined,
   ) {
     const instance = jit.instance;
     const pcIndex = layout.states.get(jit.options.pc)!;
     this.states = layout.stateValues;
     this.memories = [...layout.memoryBanks];
     this.memoryViews = layout.memoryViews;
+    this.memoryVersionSlots = layout.memoryVersionSlots;
     this.pins = layout.pinObjects;
     this.resistors = [];
     this.locals = new Array(session.localCount);
     this.stateDirty = new Int32Array(Math.ceil(layout.stateNames.length / 32));
-    this.memoryDirty = new Int32Array(Math.ceil(layout.memoryNames.length / 32));
+    const memDirtyWords = Math.ceil(layout.memoryNames.length / 32);
+    this.memoryDirty = new Int32Array(memDirtyWords);
+    this.wasmMemoryDirty = board.wasmShards ? new Int32Array(memDirtyWords) : undefined;
     this.time = board.time;
     this.due = board.time;
     this.resume = 0;
@@ -851,6 +890,8 @@ class DirectFrame implements RuntimeDirectFrame {
     this.batchFallbackPc = undefined;
     this.boundarySettled = false;
     this.customWriteIntent = Object.hasOwn(instance, 'writeIntent');
+    this.wasmStatesValid = false;
+    this.wasmMirrorsValid = false;
     this.directMetrics = { spanRuns: 0, loopRounds: 0 };
     this._board = board;
     this._jit = jit;
@@ -863,6 +904,7 @@ class DirectFrame implements RuntimeDirectFrame {
     this._switchedBySlot = board.switchedNetBySlot;
     this._versionEpochBox = board.versionEpochBox;
     this._fusionPlan = board.fusionPlan;
+    this._wasmBridge = wasmBridge;
     // Both masks are shared with every frame of this JIT and refreshed in place on guard churn.
     this.blockedStates = barrier.stateMask;
     this.blockedMemories = barrier.memoryMask;
@@ -933,6 +975,12 @@ class DirectFrame implements RuntimeDirectFrame {
     }
   }
 
+  invalidateWasmHost(): void {
+    this._wasmBridge?.flushOut(undefined, true);
+    this.wasmStatesValid = false;
+    this.wasmMirrorsValid = false;
+  }
+
   writeCode(
     memory: number,
     kind: 'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
@@ -940,6 +988,8 @@ class DirectFrame implements RuntimeDirectFrame {
     value: unknown,
   ): void {
     this._board.time = this.time;
+    this._wasmBridge?.flushOut(undefined, true);
+    this.wasmMirrorsValid = false;
     this._instance.host.store(kind, this._memoryNames[memory]!, offset, value);
     this.publishPending = true;
   }
@@ -964,6 +1014,7 @@ class DirectFrame implements RuntimeDirectFrame {
         return;
       }
       if (pin.intent === value) return;
+      this._wasmBridge?.flushOut(undefined, true);
       pin.intent = value as never;
       const switched = this._switchedBySlot[slot];
       if (switched !== undefined && deferSample !== true) {
@@ -1088,6 +1139,7 @@ class DirectFrame implements RuntimeDirectFrame {
       return;
     }
     board.time = this.time;
+    this._wasmBridge?.flushOut(undefined, true);
     const wrote = this._instance.writeIntent(this._pinNames[pinIndex]!, value);
     if (
       wrote ||
@@ -1112,10 +1164,11 @@ function createDirectFrame(
   layout: DirectJitLayout,
   session: DirectJitSession,
   barrier: DirectBarriers,
+  wasmBridge: ReturnType<typeof createBoardWasmBridge> | undefined,
 ): RuntimeDirectFrame {
   // Counters are created once, only when the benchmark opted in; legacy directStats is untouched.
   const checkpointStats = board.checkpointDiagnostics ? directCheckpointStats(jit) : undefined;
-  return new DirectFrame(board, jit, layout, session, barrier, checkpointStats);
+  return new DirectFrame(board, jit, layout, session, barrier, checkpointStats, wasmBridge);
 }
 
 type DirectOutcome = 'ran' | 'fallback' | 'assembly' | 'assembly-progressed' | 'declined';

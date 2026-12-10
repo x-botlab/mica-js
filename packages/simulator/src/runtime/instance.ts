@@ -256,7 +256,22 @@ class StateMirrorMap extends Map<string, unknown> {
   }
 
   override set(key: string, value: unknown): this {
-    if (this.pendingBox[0] !== 0) this.takeDirty(key);
+    if (this.indices.size !== 0) {
+      const index = this.indices.get(key);
+      if (index !== undefined) {
+        if (this.pendingBox[0] !== 0) {
+          const word = index >>> 5;
+          const mask = 1 << (index & 31);
+          const bits = this.dirty[word]!;
+          if (bits & mask) {
+            const remaining = bits & ~mask;
+            this.dirty[word] = remaining;
+            if (remaining === 0) this.pendingBox[0] = this.pendingBox[0]! - 1;
+          }
+        }
+        this.bankValues[index] = value;
+      }
+    }
     return super.set(key, value);
   }
 
@@ -949,8 +964,6 @@ export class Instance {
   private writeState(name: string, value: unknown, slot: ResourceSlot): void {
     const captured = snapshot(value);
     this.states.set(name, captured);
-    const index = this.directBank?.states.get(name);
-    if (index !== undefined) this.directBank!.stateValues[index] = captured;
     this.board.invalidate(slot);
   }
   private stateSlot(name: string): ResourceSlot {

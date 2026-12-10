@@ -381,6 +381,16 @@ export interface DirectJitFrame {
   memories: Uint8Array[];
   /** Optional per-bank wrappers prepared once by the runtime; absent in compiler-only frames. */
   readonly memoryViews?: readonly DataView[];
+  /** Optional per-memory resource version slots for tracking external mutations without re-copying. */
+  readonly memoryVersionSlots?: readonly { readonly version: number }[];
+  /** Per-frame mirror version table maintained by WasmSessionRuntime. */
+  wasmSyncedMemVersions?: Int32Array;
+  /** Dirty bitmap for mirrored memory writes emitted by Wasm shards (`undefined` outside Wasm-capable frames). */
+  readonly wasmMemoryDirty?: Int32Array | undefined;
+  /** True while WasmSessionRuntime linear memory holds the up-to-date frame state vector. */
+  wasmStatesValid?: boolean | undefined;
+  /** True while WasmSessionRuntime mirrored memory banks remain coherent without host writes. */
+  wasmMirrorsValid?: boolean | undefined;
   /** Apply a code store and report its byte range before a successor can use the old code. */
   writeCode?: (
     memory: number,

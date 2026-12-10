@@ -221,6 +221,7 @@ export interface DirectJitLayout {
   readonly memories: ReadonlyMap<string, number>;
   readonly memoryBanks: readonly Uint8Array[];
   readonly memoryViews: readonly DataView[];
+  readonly memoryVersionSlots: readonly ResourceSlot[];
   readonly pinNames: readonly string[];
   readonly pins: ReadonlyMap<string, number>;
   readonly pinObjects: readonly import('../electrical').ElectricalPin[];

@@ -9,6 +9,8 @@ import { createEnum, runtimeHelpers } from './values.js';
 import { RESUMABLE_RECEIVE, RESUMABLE_TICKS } from './types.js';
 import type { InternalGraph, ResumableCompileOptions, ResumableProgram } from './types.js';
 
+import { appendLines } from './direct-jit/helpers.js';
+
 const unsupported = Symbol('unsupported resumable body');
 
 /** Generated-block terminator. A suspended block records its own pc before returning. */
@@ -138,7 +140,7 @@ class ResumableEmitter extends Emitter {
     for (const block of this.blocks) {
       lines.push(`case ${block.id}: {`);
       for (const line of block.code) lines.push(line);
-      lines.push(...terminator(block));
+      appendLines(lines, terminator(block));
       lines.push('}');
     }
     lines.push('default: throw new TypeError("Unknown resumable continuation");', '}', '}', '}');
@@ -197,7 +199,7 @@ class ResumableEmitter extends Emitter {
     if (entry !== undefined) {
       if (chunks.length) {
         const block = this.blocks[entry]!;
-        for (const chunk of chunks) block.code.push(...chunk);
+        for (const chunk of chunks) appendLines(block.code, chunk);
         block.term = { kind: 'jump', to: next };
       } else if (entry !== next) this.blocks[entry]!.term = { kind: 'jump', to: next };
       return entry;
@@ -225,7 +227,7 @@ class ResumableEmitter extends Emitter {
   private flush(chunks: string[][], next: number): number {
     if (!chunks.length) return next;
     const block = this.open();
-    for (const chunk of chunks) block.code.push(...chunk);
+    for (const chunk of chunks) appendLines(block.code, chunk);
     this.current = undefined;
     block.term = { kind: 'jump', to: next };
     return block.id;
