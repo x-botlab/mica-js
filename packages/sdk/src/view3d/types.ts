@@ -350,7 +350,7 @@ export interface View3DNodeHandle {
   /** Updates the node, or a named mesh inside its GLB. */
   setEmissive(intensity: number, nodeName?: string): void;
   /** Updates the pixels of a mesh created with `texture` at runtime. */
-  updateTexture?(texture: View3DRasterTexture): void;
+  updateTexture(texture: View3DRasterTexture): void;
 }
 
 export interface View3DLed {
@@ -415,34 +415,42 @@ export interface View3DControlHandle {
   readonly onDidChange: Event<View3DControlChangeEvent>;
 }
 
+export type View3DOptionalPose<T extends { readonly pose: Scene3DPose }> = Omit<T, 'pose'> & {
+  readonly pose?: Scene3DPose;
+};
+
+export type View3DJointInput = Omit<View3DJoint, 'localPose'> & {
+  readonly localPose?: Scene3DPose;
+};
+
 export interface View3DContext {
   readonly props: Readonly<Record<string, unknown>>;
   readAsset(path: string): Promise<Uint8Array>;
-  addBody(body: View3DBody): void;
+  addBody(body: View3DOptionalPose<View3DBody>): void;
   addCollider(collider: View3DCollider): void;
-  addJoint(joint: View3DJoint): void;
+  addJoint(joint: View3DJointInput): void;
   addActuator(actuator: View3DActuator): void;
-  addConnector(connector: View3DConnector): void;
+  addConnector(connector: View3DOptionalPose<View3DConnector>): void;
   addContact(contact: View3DContact): void;
   addPinReference(reference: View3DPinReference): void;
-  addSnapSurface(surface: View3DSnapSurface): void;
-  addSampleRay(ray: View3DSampleRay): void;
-  addImu(imu: View3DImu): void;
+  addSnapSurface(surface: View3DOptionalPose<View3DSnapSurface>): void;
+  addSampleRay(ray: View3DOptionalPose<View3DSampleRay>): void;
+  addImu(imu: View3DOptionalPose<View3DImu>): void;
   addEncoder(encoder: View3DEncoder): void;
   addContactSensor(sensor: View3DContactSensor): void;
   addMagneticPath(path: View3DMagneticPath): void;
-  addMagnet(magnet: View3DMagnet): void;
-  addMagneticSensor(sensor: View3DMagneticSensor): void;
-  addGnss(gnss: View3DGnss): void;
-  addCamera(camera: View3DCamera): void;
+  addMagnet(magnet: View3DOptionalPose<View3DMagnet>): void;
+  addMagneticSensor(sensor: View3DOptionalPose<View3DMagneticSensor>): void;
+  addGnss(gnss: View3DOptionalPose<View3DGnss>): void;
+  addCamera(camera: View3DOptionalPose<View3DCamera>): void;
   addEqualityConstraint(constraint: View3DEqualityConstraint): void;
-  addRayArray(array: View3DRayArray): void;
-  addForceTorqueSensor(sensor: View3DForceTorqueSensor): void;
-  addDynamicWeld(weld: View3DDynamicWeld): void;
-  addScalarSource(source: View3DScalarSource): void;
-  addScalarSensor(sensor: View3DScalarSensor): void;
-  addBeacon(beacon: View3DBeacon): void;
-  addBeaconReceiver(receiver: View3DBeaconReceiver): void;
+  addRayArray(array: View3DOptionalPose<View3DRayArray>): void;
+  addForceTorqueSensor(sensor: View3DOptionalPose<View3DForceTorqueSensor>): void;
+  addDynamicWeld(weld: View3DOptionalPose<View3DDynamicWeld>): void;
+  addScalarSource(source: View3DOptionalPose<View3DScalarSource>): void;
+  addScalarSensor(sensor: View3DOptionalPose<View3DScalarSensor>): void;
+  addBeacon(beacon: View3DOptionalPose<View3DBeacon>): void;
+  addBeaconReceiver(receiver: View3DOptionalPose<View3DBeaconReceiver>): void;
   addMesh(mesh: View3DMesh): View3DNodeHandle;
   loadGlb(glb: View3DGlb): Promise<View3DNodeHandle>;
   addLed(led: View3DLed): View3DLedHandle;

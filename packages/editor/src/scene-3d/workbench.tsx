@@ -35,7 +35,13 @@ import {
 import { SidebarPart } from '../workbench/parts/sidebar';
 import { createContextKeyService } from '../workbench/context';
 import { ContributionRegistry } from '../workbench/contributions/registry';
-import { normalizeTheme, readCanvasTheme, resolveTheme, themeStyle } from '../workbench/theme';
+import {
+  normalizeTheme,
+  readCanvasTheme,
+  resolveTheme,
+  themeStyle,
+  type IWorkbenchTheme,
+} from '../workbench/theme';
 import { createHtmlViewHost, isHtmlViewError, type IHtmlViewHost } from '../fused/html';
 import type { FusedPresentationProps, IFusedModelClient } from '../fused/runtime/protocol';
 import type {
@@ -115,13 +121,38 @@ function sameEndpoint(a: Scene3DContactEndpoint, b: Scene3DContactEndpoint): boo
   return a.instance === b.instance && a.connector === b.connector && a.contact === b.contact;
 }
 
+const READONLY_BLOCKED_COMMANDS = new Set<string>([
+  'document.undo',
+  'document.redo',
+  'scene3d.setPhysics',
+  'scene3d.setPaths',
+  'scene3d.attach',
+  'scene3d.detach',
+  'scene3d.setPose',
+  'scene3d.setProperty',
+  'scene3d.rename',
+  'scene3d.connect',
+  'scene3d.disconnect',
+  'scene3d.setWireColor',
+  'scene3d.addWaypoint',
+  'scene3d.moveWaypoint',
+  'scene3d.removeWaypoint',
+  'scene3d.setWaypoints',
+  'scene3d.resetRoute',
+  'scene3d.delete',
+  'scene3d.placeDevice',
+  'scene3d.placeTemplate',
+]);
+
 export async function createScene3DWorkbench(
   host: HTMLElement,
   options: Scene3DWorkbenchOptions,
 ): Promise<Scene3DWorkbench> {
   const abort = new AbortController();
   const contentChanged = new Emitter<Scene3DDocument>();
+  const selectionChanged = new Emitter<readonly string[]>();
   const stateChanged = new Emitter<Scene3DWorkbenchState>();
+  const themeChanged = new Emitter<void>();
   const reported = new Emitter<IWorkbenchDiagnostic>();
   const failed = new Emitter<IWorkbenchOperationFailure>();
   const audioHost = createScene3DAudioHost(options.audio, (diag) => {
@@ -234,17 +265,24 @@ export async function createScene3DWorkbench(
   let previewSession: View3DSession<RenderScene> | undefined;
   let disposed = false;
   let busy = false;
+  const readOnly = Boolean(options.readOnly);
+  let currentTheme: IWorkbenchTheme = normalizeTheme(options.theme);
+  let selectedIds: readonly string[] = Object.freeze([]);
   let activeContainer: string | undefined;
   let tool: Scene3DTool = 'select';
   let placing = false;
   let selectionCount = 0;
   let handlers: CommandHandlers = {};
 
+  function requireEditable() {
+    if (readOnly) throw new Error('只读模式下不可编辑场景');
+  }
+
   function readState(): Scene3DWorkbenchState {
     return Object.freeze({
       mode: activeRun === undefined ? 'edit' : 'run',
       busy,
-      readOnly: false,
+      readOnly,
       canUndo: session.canUndo,
       canRedo: session.canRedo,
       activeContainer,
@@ -262,7 +300,7 @@ export async function createScene3DWorkbench(
     state = readState();
     keys.mode.set(state.mode);
     keys.busy.set(state.busy);
-    keys.editable.set(state.mode === 'edit' && !state.busy);
+    keys.editable.set(!readOnly && state.mode === 'edit' && !state.busy);
     keys.undo.set(state.canUndo);
     keys.redo.set(state.canRedo);
     keys.selection.set(selectionCount);
@@ -270,6 +308,16 @@ export async function createScene3DWorkbench(
     keys.tool.set(tool);
     keys.placing.set(placing);
     stateChanged.fire(state);
+  }
+
+  function publishSelection(ids: readonly string[]) {
+    const next = Object.freeze(ids.length === 0 ? [] : [ids[0]!]);
+    if (next.length === selectedIds.length && next.every((id, index) => id === selectedIds[index]))
+      return;
+    selectedIds = next;
+    selectionCount = next.length;
+    publishState();
+    selectionChanged.fire(selectedIds);
   }
 
   function openContainer(id: string | undefined) {
@@ -283,17 +331,18 @@ export async function createScene3DWorkbench(
   function syncContext(next: {
     readonly tool?: Scene3DTool;
     readonly placing?: boolean;
-    readonly selectionCount?: number;
+    readonly selectionIds?: readonly string[];
   }) {
+    if (next.selectionIds !== undefined) {
+      publishSelection(next.selectionIds);
+    }
     if (
       (next.tool === undefined || next.tool === tool) &&
-      (next.placing === undefined || next.placing === placing) &&
-      (next.selectionCount === undefined || next.selectionCount === selectionCount)
+      (next.placing === undefined || next.placing === placing)
     )
       return;
     if (next.tool !== undefined) tool = next.tool;
     if (next.placing !== undefined) placing = next.placing;
-    if (next.selectionCount !== undefined) selectionCount = next.selectionCount;
     publishState();
   }
 
@@ -738,6 +787,12 @@ export async function createScene3DWorkbench(
         for (const point of waypoints) list.push(waypointAt(point));
       });
     },
+    'scene3d.setTool': (params) => {
+      syncContext({ tool: (params as { readonly tool: Scene3DTool }).tool });
+    },
+    'scene3d.select': (params) => {
+      publishSelection((params as { readonly ids: readonly string[] }).ids);
+    },
     'scene3d.resetRoute': (params) => {
       const { id } = params as { readonly id: string };
       return commitWaypoints(id, (waypoints) => {
@@ -755,6 +810,13 @@ export async function createScene3DWorkbench(
     if (handler === undefined) throw new Error(`未知命令：${String(id)}`);
     try {
       const params = (args as readonly unknown[])[0];
+      if (READONLY_BLOCKED_COMMANDS.has(String(id))) requireEditable();
+      if (
+        id === 'scene3d.setTool' &&
+        (params as { readonly tool: Scene3DTool }).tool !== 'select'
+      ) {
+        requireEditable();
+      }
       return (await handler(params)) as (Scene3DCommandMap[K] & {
         readonly result: unknown;
       })['result'];
@@ -771,11 +833,26 @@ export async function createScene3DWorkbench(
   const workbench: Scene3DWorkbench = {
     contextKeys,
     onDidChangeContent: contentChanged.event,
+    onDidChangeSelection: selectionChanged.event,
     onDidChangeState: stateChanged.event,
     onDidReportDiagnostic: reported.event,
     onDidFailOperation: failed.event,
     getDocument: () => session.document,
     getState,
+    getSelection: () => selectedIds,
+    setSelection(ids) {
+      if (disposed) throw new Error('工作台已关闭');
+      publishSelection(ids);
+      if (handlers['scene3d.select'] !== undefined) {
+        void handlers['scene3d.select']({ ids: selectedIds });
+      }
+    },
+    getTheme: () => currentTheme,
+    setTheme(value) {
+      if (disposed) throw new Error('工作台已关闭');
+      currentTheme = normalizeTheme(value);
+      themeChanged.fire();
+    },
     executeCommand,
     audio: {
       get state() {
@@ -786,8 +863,14 @@ export async function createScene3DWorkbench(
       suspend: () => audioHost.suspend(),
       resume: () => audioHost.resume(),
     },
-    undo: () => perform(() => session.undo()),
-    redo: () => perform(() => session.redo()),
+    undo: () => {
+      requireEditable();
+      return perform(() => session.undo());
+    },
+    redo: () => {
+      requireEditable();
+      return perform(() => session.redo());
+    },
     save: () => session.save(),
     dispose() {
       if (disposed) return;
@@ -801,7 +884,9 @@ export async function createScene3DWorkbench(
       activeSensorDebugSub?.dispose();
       activeSensorDebugSub = undefined;
       contentChanged.dispose();
+      selectionChanged.dispose();
       stateChanged.dispose();
+      themeChanged.dispose();
       reported.dispose();
       failed.dispose();
       contextKeys.dispose();
@@ -907,6 +992,8 @@ export async function createScene3DWorkbench(
       controls={{
         getState,
         onDidChangeState: stateChanged.event,
+        getTheme: () => currentTheme,
+        onDidChangeTheme: themeChanged.event,
         perform,
         start,
         stop,
@@ -985,7 +1072,8 @@ function Workbench({
   readonly registry: ContributionRegistry<Scene3DWorkbenchExtensionContext>;
   readonly context: Scene3DWorkbenchExtensionContext;
   readonly htmlViews: IHtmlViewHost | undefined;
-  readonly controls: Pick<Scene3DWorkbench, 'getState' | 'onDidChangeState'> & {
+  readonly controls: Pick<Scene3DWorkbench, 'getState' | 'onDidChangeState' | 'getTheme'> & {
+    onDidChangeTheme: Event<void>;
     perform(operation: () => Promise<void>): Promise<void>;
     start(restart: boolean): Promise<void>;
     stop(): Promise<void>;
@@ -1004,7 +1092,7 @@ function Workbench({
     syncContext(next: {
       readonly tool?: Scene3DTool;
       readonly placing?: boolean;
-      readonly selectionCount?: number;
+      readonly selectionIds?: readonly string[];
     }): void;
     registerHandlers(handlers: Readonly<Record<string, (params: unknown) => unknown>>): void;
     hasWrench(): boolean;
@@ -1109,7 +1197,7 @@ function Workbench({
     const sub = controls.onDidChangeState(notify);
     return () => sub.dispose();
   }, controls.getState);
-  const { busy, mode, activeContainer, paused, timeScale, muted } = state;
+  const { busy, mode, readOnly, activeContainer, paused, timeScale, muted } = state;
   const running = mode === 'run';
   const hasWrench = running && controls.hasWrench();
   const hasElectricalProbe = running && controls.hasElectricalProbe();
@@ -1546,7 +1634,7 @@ function Workbench({
 
   const selected = document.instances.find(({ id }) => id === selection);
   const activeId = selected?.id;
-  const disabled = busy || running;
+  const disabled = busy || running || readOnly;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
   const wantsElectricalTelemetry =
@@ -1618,8 +1706,8 @@ function Workbench({
   const placing = placement?.base === document ? placement : undefined;
   useLayoutEffect(() => {
     viewport.current?.setScene(scene, document.connections, sceneStructure);
-    viewport.current?.setSelection(activeId, running ? 'select' : tool);
-  }, [scene, sceneStructure, activeId, running, tool, document.connections]);
+    viewport.current?.setSelection(activeId, running || readOnly ? 'select' : tool);
+  }, [scene, sceneStructure, activeId, running, readOnly, tool, document.connections]);
   useLayoutEffect(() => {
     viewport.current?.setWiring(pendingWire, selectedWire);
   }, [pendingWire, selectedWire, scene, sceneStructure]);
@@ -1647,10 +1735,10 @@ function Workbench({
     viewport.current?.setControlsEnabled(running && !busy && runTool === 'select');
   }, [running, busy, hasWrench, hasElectricalProbe, runTool]);
   useLayoutEffect(() => {
-    const active = !running && !busy && tool === 'translate' && placing === undefined;
+    const active = !disabled && tool === 'translate' && placing === undefined;
     viewport.current?.setMoveSnap(active && moveSnap);
     if (!active) setSnapStatus(undefined);
-  }, [running, busy, tool, placing, moveSnap]);
+  }, [disabled, tool, placing, moveSnap]);
   useLayoutEffect(() => {
     viewport.current?.setPlacement(placing?.preview, placementTarget, placing?.anchor);
     if (placement !== undefined && placing === undefined) {
@@ -2261,7 +2349,7 @@ function Workbench({
     controls.syncContext({
       tool,
       placing: placing !== undefined,
-      selectionCount: selection === undefined ? 0 : 1,
+      selectionIds: selection === undefined ? [] : [selection],
     });
   }, [controls, tool, placing, selection]);
 
@@ -2288,10 +2376,11 @@ function Workbench({
     viewport.current?.setView(next);
   }
 
-  const theme = resolveTheme(
-    normalizeTheme(options.theme),
-    matchMedia('(prefers-color-scheme: dark)').matches,
-  );
+  const themeInput = useSyncExternalStore((notify) => {
+    const sub = controls.onDidChangeTheme(notify);
+    return () => sub.dispose();
+  }, controls.getTheme);
+  const theme = resolveTheme(themeInput, matchMedia('(prefers-color-scheme: dark)').matches);
   useLayoutEffect(() => {
     if (htmlViews === undefined || sectionRef.current === null) return;
     htmlViews.setTheme({
@@ -2595,6 +2684,7 @@ function Workbench({
             viewRef={viewRef}
             running={running}
             busy={busy}
+            readOnly={readOnly}
             placing={placing !== undefined}
             paused={paused}
             timeScale={timeScale}

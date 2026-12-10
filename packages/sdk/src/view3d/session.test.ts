@@ -78,16 +78,20 @@ function load(source: Uint8Array): Promise<View3DModule> {
 
 function createTestRenderer() {
   const emissive = vi.fn();
+  const updateTexture = vi.fn();
   return {
     emissive,
-    addMesh: vi.fn<View3DRenderScene['addMesh']>(() => ({ setEmissive: emissive })),
+    addMesh: vi.fn<View3DRenderScene['addMesh']>(() => ({
+      setEmissive: emissive,
+      updateTexture,
+    })),
     loadGlb: vi.fn<View3DRenderScene['loadGlb']>(async (_id, _glb, bytes) => {
       const glb = Buffer.from(bytes);
       expect(glb.toString('ascii', 0, 4)).toBe('glTF');
       expect(glb.readUInt32LE(8)).toBe(bytes.length);
       const json = JSON.parse(glb.toString('utf8', 20, 20 + glb.readUInt32LE(12)));
       expect(json.nodes).toContainEqual(expect.objectContaining({ name: 'LED1' }));
-      return { setEmissive: emissive };
+      return { setEmissive: emissive, updateTexture };
     }),
     place: vi.fn<View3DRenderScene['place']>(),
     dispose: vi.fn(),

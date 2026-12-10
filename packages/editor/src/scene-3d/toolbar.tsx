@@ -19,6 +19,7 @@ export function Scene3DToolbar({
   viewRef,
   running,
   busy,
+  readOnly = false,
   placing,
   paused,
   timeScale,
@@ -52,6 +53,7 @@ export function Scene3DToolbar({
   readonly viewRef: RefObject<HTMLDivElement | null>;
   readonly running: boolean;
   readonly busy: boolean;
+  readonly readOnly?: boolean;
   readonly placing: boolean;
   readonly paused: boolean;
   readonly timeScale: number;
@@ -83,8 +85,8 @@ export function Scene3DToolbar({
   readonly onReportError: (cause: unknown) => void;
 }) {
   const toolbarRef = useRef<HTMLDivElement>(null);
-  const showSnapButton = !running && tool === 'translate';
-  const showPathKinds = !running && tool === 'path';
+  const showSnapButton = !running && !readOnly && tool === 'translate';
+  const showPathKinds = !running && !readOnly && tool === 'path';
 
   useLayoutEffect(() => {
     const viewEl = viewRef.current;
@@ -244,7 +246,7 @@ export function Scene3DToolbar({
               title={title}
               aria-label={title}
               aria-pressed={tool === id}
-              disabled={busy || placing}
+              disabled={busy || placing || (readOnly && id !== 'select')}
               onClick={() => onSetTool(id)}
             >
               <Icon name={icon} />

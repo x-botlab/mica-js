@@ -7,6 +7,7 @@ import type {
 } from '@mica-js/document/scene-3d';
 import type { VerifiedPackage } from '../fused/package.js';
 import { createHeadlessControlHandle, NOOP_LED_HANDLE } from './electrical.js';
+import { IDENTITY_POSE } from './helpers.js';
 import type {
   View3DActuator,
   View3DBeacon,
@@ -31,6 +32,7 @@ import type {
   View3DMagneticPath,
   View3DMagneticSensor,
   View3DNode,
+  View3DOptionalPose,
   View3DPinReference,
   View3DPlacement,
   View3DRasterTexture,
@@ -41,6 +43,12 @@ import type {
   View3DScalarSource,
   View3DSnapSurface,
 } from './types.js';
+
+function withDefaultPose<T extends { readonly pose: Scene3DPose }>(
+  input: View3DOptionalPose<T>,
+): T {
+  return { ...input, pose: input.pose ?? IDENTITY_POSE } as T;
+}
 
 export function createRegistration(
   scene: View3DRenderScene,
@@ -112,7 +120,7 @@ export function createRegistration(
       return device.read(path);
     },
     addBody(input) {
-      const body = add(bodies, input);
+      const body = add(bodies, withDefaultPose(input));
       checkPose(body.pose);
       if (body.kind !== 'fixed' && body.kind !== 'dynamic')
         throw new Error(`Invalid body kind for ${body.id}`);
@@ -214,7 +222,7 @@ export function createRegistration(
       }
     },
     addJoint(input) {
-      const joint = add(joints, input);
+      const joint = add(joints, { ...input, localPose: input.localPose ?? IDENTITY_POSE });
       checkPose(joint.localPose);
       if (
         joint.kind !== 'fixed' &&
@@ -289,7 +297,7 @@ export function createRegistration(
       }
     },
     addConnector(input) {
-      const connector = add(connectors, input);
+      const connector = add(connectors, withDefaultPose(input));
       checkPose(connector.pose);
       if (typeof connector.kind !== 'string' || connector.kind.trim() === '')
         throw new Error(`Connector ${connector.id} has an invalid kind`);
@@ -323,20 +331,20 @@ export function createRegistration(
       pinReferences.push({ pinId: input.pinId, voltage: input.voltage });
     },
     addSnapSurface(input) {
-      const surface = add(snapSurfaces, input);
+      const surface = add(snapSurfaces, withDefaultPose(input));
       checkPose(surface.pose);
       if (!finiteTuple(surface.sizeMm, 2) || surface.sizeMm.some((size) => size <= 0)) {
         throw new Error(`Snap surface ${surface.id} must have positive dimensions`);
       }
     },
     addSampleRay(input) {
-      const ray = add(sampleRays, input);
+      const ray = add(sampleRays, withDefaultPose(input));
       checkPose(ray.pose);
       if (!Number.isFinite(ray.lengthMm) || ray.lengthMm <= 0)
         throw new Error(`Sample ray ${ray.id} must have positive length`);
     },
     addImu(input) {
-      const imu = add(imus, input);
+      const imu = add(imus, withDefaultPose(input));
       checkPose(imu.pose);
       if (
         imu.noise?.accelStdMmS2 !== undefined &&
@@ -379,7 +387,7 @@ export function createRegistration(
       }
     },
     addMagnet(input) {
-      const magnet = add(magnets, input);
+      const magnet = add(magnets, withDefaultPose(input));
       checkPose(magnet.pose);
       if (
         magnet.channel !== undefined &&
@@ -394,7 +402,7 @@ export function createRegistration(
       }
     },
     addMagneticSensor(input) {
-      const sensor = add(magneticSensors, input);
+      const sensor = add(magneticSensors, withDefaultPose(input));
       checkPose(sensor.pose);
       if (
         sensor.channel !== undefined &&
@@ -416,7 +424,7 @@ export function createRegistration(
       }
     },
     addGnss(input) {
-      const gnss = add(gnssSensors, input);
+      const gnss = add(gnssSensors, withDefaultPose(input));
       checkPose(gnss.pose);
       for (const [key, val] of [
         ['horizontalStdM', gnss.horizontalStdM],
@@ -432,7 +440,7 @@ export function createRegistration(
       }
     },
     addCamera(input) {
-      const camera = add(cameras, input);
+      const camera = add(cameras, withDefaultPose(input));
       checkPose(camera.pose);
       if (!Number.isInteger(camera.width) || camera.width < 4 || camera.width > 320) {
         throw new Error(
@@ -494,7 +502,7 @@ export function createRegistration(
       if (eq.relPose !== undefined) checkPose(eq.relPose);
     },
     addRayArray(input) {
-      const arr = add(rayArrays, input);
+      const arr = add(rayArrays, withDefaultPose(input));
       checkPose(arr.pose);
       if (
         !Array.isArray(arr.azimuthDeg) ||
@@ -541,7 +549,7 @@ export function createRegistration(
       }
     },
     addForceTorqueSensor(input) {
-      const sensor = add(forceTorqueSensors, input);
+      const sensor = add(forceTorqueSensors, withDefaultPose(input));
       checkPose(sensor.pose);
       if (
         sensor.noise?.forceStdN !== undefined &&
@@ -561,7 +569,7 @@ export function createRegistration(
       }
     },
     addDynamicWeld(input) {
-      const weld = add(dynamicWelds, input);
+      const weld = add(dynamicWelds, withDefaultPose(input));
       checkPose(weld.pose);
       if (
         weld.maxDistanceMm !== undefined &&
@@ -575,7 +583,7 @@ export function createRegistration(
       }
     },
     addScalarSource(input) {
-      const src = add(scalarSources, input);
+      const src = add(scalarSources, withDefaultPose(input));
       if (typeof src.channel !== 'string' || src.channel.trim() === '') {
         throw new Error(
           `physics/invalid-sensor: ScalarSource ${src.id} requires a non-empty channel`,
@@ -601,7 +609,7 @@ export function createRegistration(
       }
     },
     addScalarSensor(input) {
-      const sensor = add(scalarSensors, input);
+      const sensor = add(scalarSensors, withDefaultPose(input));
       if (typeof sensor.channel !== 'string' || sensor.channel.trim() === '') {
         throw new Error(
           `physics/invalid-sensor: ScalarSensor ${sensor.id} requires a non-empty channel`,
@@ -626,7 +634,7 @@ export function createRegistration(
       }
     },
     addBeacon(input) {
-      const beacon = add(beacons, input);
+      const beacon = add(beacons, withDefaultPose(input));
       checkPose(beacon.pose);
       if (
         beacon.channel !== undefined &&
@@ -650,7 +658,7 @@ export function createRegistration(
       }
     },
     addBeaconReceiver(input) {
-      const receiver = add(beaconReceivers, input);
+      const receiver = add(beaconReceivers, withDefaultPose(input));
       checkPose(receiver.pose);
       if (
         receiver.channel !== undefined &&

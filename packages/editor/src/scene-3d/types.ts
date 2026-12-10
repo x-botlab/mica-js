@@ -14,11 +14,12 @@ import type {
   PhysicsSensorDebugRequest,
   PhysicsSensorDebugSnapshot,
   PhysicsWorldPoseFrame,
+  Scene3DElectricalSnapshot,
   View3DPlacement,
   View3DSessionOptions,
 } from '@mica-js/sdk/view3d';
 import type { IAssetProvider, IDeviceDataProvider } from '../fused/providers';
-import type { WorkbenchTheme } from '../workbench/theme';
+import type { IWorkbenchTheme, WorkbenchTheme } from '../workbench/theme';
 import type {
   IWorkbenchApi,
   IWorkbenchCommand,
@@ -34,33 +35,18 @@ import type { RenderScene } from './render-scene';
 import type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
 
 export type {
+  Scene3DElectricalFault,
+  Scene3DElectricalPinState,
+  Scene3DElectricalSnapshot,
+} from '@mica-js/sdk/view3d';
+export type {
   IWorkbenchDiagnostic,
   IWorkbenchOperationFailure,
   IWorkbenchViewContainer,
   WorkbenchMode,
 } from '../workbench/types';
-export type { WorkbenchTheme } from '../workbench/theme';
+export type { IWorkbenchTheme, WorkbenchTheme } from '../workbench/theme';
 export type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
-
-export interface Scene3DElectricalPinState {
-  readonly instanceId: string;
-  readonly pin: string;
-  readonly voltage: number | null;
-  readonly level: 'low' | 'high' | 'unknown';
-  readonly status: 'valid' | 'floating';
-}
-
-export interface Scene3DElectricalFault {
-  readonly code: string;
-  readonly message: string;
-  readonly instanceId?: string;
-}
-
-export interface Scene3DElectricalSnapshot {
-  readonly simTimeMs: number;
-  readonly pins: readonly Scene3DElectricalPinState[];
-  readonly faults: readonly Scene3DElectricalFault[];
-}
 
 export interface Scene3DRun {
   getModel(instanceId: string): RuntimeModelClient | undefined;
@@ -92,6 +78,7 @@ export interface Scene3DWorkbenchOptions extends Omit<
   'createRenderScene'
 > {
   readonly theme?: WorkbenchTheme;
+  readonly readOnly?: boolean;
   readonly contributions?: Scene3DWorkbenchContributions;
   readonly templates?: readonly Scene3DTemplate[];
   /** Absolute HTTP(S) directory template for sandboxed device HTML views (RFC 0023). */
@@ -201,6 +188,11 @@ export type Scene3DWorkbenchContributions =
 export interface Scene3DWorkbench
   extends Disposable, IWorkbenchApi<Scene3DDocument, Scene3DWorkbenchState, Scene3DCommandMap> {
   readonly audio: Scene3DAudioControls;
+  readonly onDidChangeSelection: Event<readonly string[]>;
+  getSelection(): readonly string[];
+  setSelection(ids: readonly string[]): void;
+  getTheme(): IWorkbenchTheme;
+  setTheme(theme: WorkbenchTheme): void;
   undo(): Promise<void>;
   redo(): Promise<void>;
   /** Serializes the current document for the host to persist. */

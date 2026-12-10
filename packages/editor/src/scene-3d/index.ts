@@ -3,6 +3,7 @@ export type { Scene3DAudioControls, Scene3DAudioOptions } from './audio';
 export type {
   IWorkbenchDiagnostic,
   IWorkbenchOperationFailure,
+  IWorkbenchTheme,
   IWorkbenchViewContainer,
   Scene3DCamera,
   Scene3DCommandMap,

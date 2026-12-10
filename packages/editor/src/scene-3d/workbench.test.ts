@@ -206,7 +206,11 @@ function createFakeAudioWorklet() {
 }
 
 async function createTestHarness(
-  options: { readonly withRunReset?: boolean; readonly failStartAttempts?: number } = {},
+  options: {
+    readonly withRunReset?: boolean;
+    readonly failStartAttempts?: number;
+    readonly readOnly?: boolean;
+  } = {},
 ) {
   const withRunReset = options.withRunReset ?? false;
   let remainingStartFailures = options.failStartAttempts ?? 0;
@@ -283,6 +287,7 @@ async function createTestHarness(
   const workbench = await createScene3DWorkbench(host, {
     document,
     registry,
+    ...(options.readOnly === undefined ? {} : { readOnly: options.readOnly }),
     loadModule: async (source) =>
       import(
         `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
@@ -645,5 +650,63 @@ describe('Scene3DWorkbench regression suite', () => {
     expect(brokenHost.docListeners.get('pointerdown')?.size ?? 0).toBe(0);
     brokenWorklet.dispose();
     expect(docListeners.get('pointerdown')?.size).toBe(1);
+  });
+
+  it('supports selection, theme APIs, and enforces readOnly restrictions', async () => {
+    const { workbench, fakeWorklet } = await createTestHarness({ readOnly: true });
+    cleanups.push(() => {
+      workbench.dispose();
+      fakeWorklet.dispose();
+    });
+
+    expect(workbench.getState().readOnly).toBe(true);
+    expect(workbench.contextKeys.getValue('document.editable')).toBe(false);
+
+    const selections: Array<readonly string[]> = [];
+    const sub = workbench.onDidChangeSelection((ids) => selections.push(ids));
+    expect(workbench.getSelection()).toEqual([]);
+
+    workbench.setSelection([BOARD_ID]);
+    expect(workbench.getSelection()).toEqual([BOARD_ID]);
+    expect(workbench.contextKeys.getValue('selection.count')).toBe(1);
+
+    await workbench.executeCommand('scene3d.select', { ids: [CHASSIS_ID] });
+    expect(workbench.getSelection()).toEqual([CHASSIS_ID]);
+
+    workbench.setSelection([]);
+    expect(workbench.getSelection()).toEqual([]);
+    expect(workbench.contextKeys.getValue('selection.count')).toBe(0);
+    expect(selections).toEqual([[BOARD_ID], [CHASSIS_ID], []]);
+    sub.dispose();
+
+    expect(workbench.getTheme()).toEqual({ appearance: 'dark', colors: {} });
+    workbench.setTheme('light');
+    expect(workbench.getTheme()).toEqual({ appearance: 'light', colors: {} });
+    workbench.setTheme({ appearance: 'dark', colors: { accent: '#ff0000' } });
+    expect(workbench.getTheme()).toEqual({
+      appearance: 'dark',
+      colors: { accent: '#ff0000' },
+    });
+
+    await expect(
+      workbench.executeCommand('scene3d.rename', { instanceId: BOARD_ID, name: 'Blocked' }),
+    ).rejects.toThrow('只读模式下不可编辑场景');
+    await expect(
+      workbench.executeCommand('scene3d.setPose', { id: BOARD_ID, pose: IDENTITY }),
+    ).rejects.toThrow('只读模式下不可编辑场景');
+    await expect(
+      workbench.executeCommand('scene3d.setTool', { tool: 'translate' }),
+    ).rejects.toThrow('只读模式下不可编辑场景');
+    await expect(workbench.executeCommand('document.undo')).rejects.toThrow(
+      '只读模式下不可编辑场景',
+    );
+    expect(() => workbench.undo()).toThrow('只读模式下不可编辑场景');
+
+    // Read-only mode still permits simulation and camera commands
+    await workbench.executeCommand('scene3d.setTool', { tool: 'select' });
+    await workbench.executeCommand('simulation.start');
+    expect(workbench.getState().mode).toBe('run');
+    await workbench.executeCommand('simulation.stop');
+    expect(workbench.getState().mode).toBe('edit');
   });
 });
