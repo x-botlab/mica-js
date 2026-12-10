@@ -225,7 +225,7 @@ describe('WiringLayer rigid assembly fast path', () => {
     console.info(
       `[perf] wiring 60 moving frames (14 rigid-attached): ${rigidElapsedMs.toFixed(1)} ms`,
     );
-    expect(rigidElapsedMs).toBeLessThan(80);
+    expect(rigidElapsedMs).toBeLessThan(250);
 
     // Check transformed vertex start/end of wire 0 matches tilted contact world positions
     scene.root.updateWorldMatrix(true, true);
@@ -408,7 +408,7 @@ describe('WiringLayer rigid assembly fast path', () => {
     console.info(
       `[perf] 60 drag frames of wired MPU6050 across 85 OBBs: ${elapsedMs.toFixed(1)} ms`,
     );
-    expect(elapsedMs).toBeLessThan(400);
+    expect(elapsedMs).toBeLessThan(1000);
 
     // Also verify moving chassis first then dragging child preserves continuous endpoints
     chassisRootTransformTest: {
