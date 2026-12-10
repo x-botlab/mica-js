@@ -1,6 +1,6 @@
 {
   "name": "@mica-js/physics-mujoco",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "MuJoCo WASM physics backend and Scene3D electrical-physics co-simulation runtime",
   "license": "MIT",
   "repository": {
