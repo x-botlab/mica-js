@@ -315,6 +315,13 @@ export type OperationIR = Located &
     /** 只在末条 JIT 指令尾路径出现；if / match 外层无后缀，循环或计算区域内拒绝。 */
     | { readonly kind: 'waitUntil'; readonly predicate: string }
     | { readonly kind: 'redirect'; readonly target: ResultId; readonly delay: ResultId }
+    | {
+        readonly kind: 'debugTrap';
+        readonly filter: string;
+        readonly reason: 'software-breakpoint' | 'exception';
+        readonly detail?: string;
+        readonly pc?: ResultId;
+      }
     | { readonly kind: 'return' | 'break' | 'continue' | 'stop' }
     | { readonly kind: 'returnValue' | 'yield'; readonly value: ResultId }
   );

@@ -541,3 +541,156 @@ test('loop local 合流身份稳定，并在证明丢失后收敛', () => {
   assert.equal(error.code, 'IR_TYPE');
   assert.equal(error.message, 'nonNull requires a dominating non-null proof.');
 });
+
+test('debugTrap 在 JIT 指令和 sync 辅助函数中有效且不终结控制流', () => {
+  const def = createDeviceBuilder({ name: 'Cpu' });
+  def.state({ name: 'flag', type: types.number, initial: 0 });
+  def.fn({ name: 'raiseFault', params: [{ name: 'pc', type: types.number }] }, (body, args) => {
+    body.debugTrap('hardfault', 'exception', 'HardFault vector', args.pc);
+    body.writeState('flag', 1);
+  });
+  const model = def.finish();
+
+  const jb = createJitBlockBuilder({ device: model });
+  jb.instruction({ pc: 0x100, nextPc: 0x102 }, (body) => {
+    body.debugTrap('bkpt', 'software-breakpoint');
+    body.call('raiseFault', 0x100);
+    body.debugTrap('bkpt', 'software-breakpoint', 'after call', 0x100);
+    body.writeState('flag', 2);
+  });
+  const ir = jb.finish();
+  const ops = ir.instructions[0].body.operations;
+  assert.ok(ops.some((op) => op.kind === 'debugTrap' && op.filter === 'bkpt'));
+  assert.ok(ops.some((op) => op.kind === 'write' && op.name === 'flag'));
+});
+
+test('debugTrap 参数约束、上下文约束与 IR Schema 校验', () => {
+  const badFilter = diagnostic(() => {
+    const jb = createJitBlockBuilder();
+    jb.instruction({ pc: 0, nextPc: 2 }, (b) => b.debugTrap('', 'exception'));
+    jb.finish();
+  });
+  assert.equal(badFilter.code, 'IR_SCHEMA');
+
+  const badReason = diagnostic(() => {
+    const jb = createJitBlockBuilder();
+    jb.instruction({ pc: 0, nextPc: 2 }, (b) => b.debugTrap('flt', 'step'));
+    jb.finish();
+  });
+  assert.equal(badReason.code, 'IR_SCHEMA');
+
+  const badDetail = diagnostic(() => {
+    const jb = createJitBlockBuilder();
+    jb.instruction({ pc: 0, nextPc: 2 }, (b) => b.debugTrap('flt', 'exception', 123));
+    jb.finish();
+  });
+  assert.equal(badDetail.code, 'IR_SCHEMA');
+
+  const nonNumPc = diagnostic(() => {
+    const jb = createJitBlockBuilder();
+    jb.instruction({ pc: 0, nextPc: 2 }, (b) => b.debugTrap('flt', 'exception', undefined, true));
+    jb.finish();
+  });
+  assert.equal(nonNumPc.code, 'IR_TYPE');
+
+  const inValueRegion = diagnostic(() => {
+    const jb = createJitBlockBuilder();
+    jb.instruction({ pc: 0, nextPc: 2 }, (b) => {
+      b.select(
+        types.number,
+        true,
+        (y) => {
+          y.debugTrap('flt', 'exception');
+          return 1;
+        },
+        () => 2,
+      );
+    });
+    jb.finish();
+  });
+  assert.equal(inValueRegion.code, 'IR_EFFECT');
+
+  const inPure = diagnostic(() => {
+    const d = createDeviceBuilder({ name: 'PureHost' });
+    d.pureFn({ name: 'bad', params: [], returns: types.number }, (b) => {
+      b.debugTrap('flt', 'exception');
+      b.returnValue(0);
+    });
+    d.finish();
+  });
+  assert.equal(inPure.code, 'IR_EFFECT');
+
+  const inProcess = diagnostic(() => {
+    const d = createDeviceBuilder({ name: 'ProcHost' });
+    d.start((b) => {
+      b.debugTrap('flt', 'exception');
+    });
+    d.finish();
+  });
+  assert.equal(inProcess.code, 'IR_EFFECT');
+
+  const inReactionViaCall = diagnostic(() => {
+    const d = createDeviceBuilder({ name: 'ReactHost' });
+    d.state({ name: 's', type: types.number, initial: 0 });
+    d.fn({ name: 'helper', params: [] }, (b) => {
+      b.debugTrap('flt', 'exception');
+    });
+    d.reaction(
+      {
+        name: 'r',
+        sourcePath: ['s'],
+        sourceType: types.number,
+        previous: 'prev',
+        current: 'curr',
+        captures: [],
+      },
+      {},
+      (b) => {
+        b.call('helper');
+      },
+    );
+    d.finish();
+  });
+  assert.equal(inReactionViaCall.code, 'IR_EFFECT');
+
+  const inProcessViaCall = diagnostic(() => {
+    const d = createDeviceBuilder({ name: 'ProcCallHost' });
+    d.fn({ name: 'helper', params: [] }, (b) => {
+      b.debugTrap('flt', 'exception');
+    });
+    d.start((b) => {
+      b.call('helper');
+    });
+    d.finish();
+  });
+  assert.equal(inProcessViaCall.code, 'IR_EFFECT');
+
+  assert.equal(
+    diagnostic(() =>
+      validateBlockIR(block([{ kind: 'debugTrap', filter: '', reason: 'exception' }])),
+    ).code,
+    'IR_SCHEMA',
+  );
+  assert.equal(
+    diagnostic(() =>
+      validateBlockIR(block([{ kind: 'debugTrap', filter: 'flt', reason: 'breakpoint' }])),
+    ).code,
+    'IR_SCHEMA',
+  );
+  assert.equal(
+    diagnostic(() =>
+      validateBlockIR(
+        block([{ kind: 'debugTrap', filter: 'flt', reason: 'exception', detail: 42 }]),
+      ),
+    ).code,
+    'IR_SCHEMA',
+  );
+  assert.equal(
+    diagnostic(() =>
+      validateBlockIR(
+        block([{ kind: 'debugTrap', filter: 'flt', reason: 'exception', pc: 'bad' }]),
+      ),
+    ).code,
+    'IR_SCHEMA',
+  );
+});

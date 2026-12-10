@@ -185,6 +185,22 @@ function createFakeRuntime(
     getModel: () => {
       throw new Error('unavailable');
     },
+    debug: {
+      getTargets: () => [],
+      onDidChangeTargets: () => ({ dispose() {} }),
+      onDidStop: () => ({ dispose() {} }),
+      onDidContinue: () => ({ dispose() {} }),
+      setBreakpoints: async () => [],
+      setExceptionBreakpoints: async () => undefined,
+      pause: async () => ({ reason: 'pause', simTime: 0 as never }),
+      continue: async () => undefined,
+      stepInstruction: async () => ({ outcome: 'waiting', simTime: 0 as never }),
+      reset: async () => undefined,
+      getExecutionState: async () => ({ pc: 0, halted: false, inIsr: false }),
+      readRegisters: async () => ({}),
+      readMemory: async () => new Uint8Array(),
+      disassemble: async () => [],
+    },
     display: {
       mode: options.mode ?? 'edit',
       instances: [],
@@ -739,5 +755,119 @@ describe('fused workbench disk image lifecycle', () => {
     expect(wb.getDocument().instances[0]?.properties).toEqual({
       eepromImage: { mode: 'deviceData', path: 'U1/eepromImage.bin' },
     });
+  });
+
+  it('exposes workbench.debug only in run mode and rejects in-flight calls with debug/disconnected on exit or dispose', async () => {
+    const dev = await makeDevicePackage('test:mcu', { x: 0, y: 0, width: 10, height: 8 });
+    const targetEvents: Array<readonly unknown[]> = [];
+    const stops: unknown[] = [];
+    const continues: unknown[] = [];
+
+    let resolvePendingStep!: (value: {
+      readonly outcome: 'waiting';
+      readonly simTime: number;
+    }) => void;
+    const pendingStepPromise = new Promise<{
+      readonly outcome: 'waiting';
+      readonly simTime: number;
+    }>((resolve) => {
+      resolvePendingStep = resolve;
+    });
+    const descriptor = {
+      instanceId: '11111111-1111-4111-8111-111111111111',
+      designator: 'U1',
+      deviceId: 'test:mcu',
+      kind: 'machine' as const,
+      architecture: 'arm-cortex-m4',
+      endianness: 'little' as const,
+      addressBits: 32 as const,
+      addressSpaces: [{ id: 'code', title: 'Code', start: 0, size: 64, default: true }],
+      exceptionFilters: [],
+      capabilities: {
+        breakpoints: true,
+        stepInstruction: true,
+        exceptionBreakpoints: false,
+        disassembly: false,
+      },
+      registerGroups: [],
+    };
+    let onTargetsListener: ((targets: readonly (typeof descriptor)[]) => void) | undefined;
+    let onStopListener:
+      ((event: { readonly reason: 'pause'; readonly simTime: number }) => void) | undefined;
+    let onContinueListener: ((event: { readonly simTime: number }) => void) | undefined;
+
+    mockCreateFusedRuntime.mockImplementation(async (opts: IFusedRuntimeOptions) => {
+      const entry = createFakeRuntime(opts, {
+        prepareDisplay: async (input) => {
+          if (input.mode === 'run') {
+            onTargetsListener?.([descriptor]);
+          }
+          return [];
+        },
+      });
+      return {
+        ...entry.runtime,
+        debug: {
+          ...entry.runtime.debug,
+          getTargets: () => [descriptor],
+          onDidChangeTargets: (
+            listener: Parameters<IFusedRuntime['debug']['onDidChangeTargets']>[0],
+          ) => {
+            onTargetsListener = listener as typeof onTargetsListener;
+            return { dispose() {} };
+          },
+          onDidStop: (listener: Parameters<IFusedRuntime['debug']['onDidStop']>[0]) => {
+            onStopListener = listener as typeof onStopListener;
+            return { dispose() {} };
+          },
+          onDidContinue: (listener: Parameters<IFusedRuntime['debug']['onDidContinue']>[0]) => {
+            onContinueListener = listener as typeof onContinueListener;
+            return { dispose() {} };
+          },
+          stepInstruction: () => pendingStepPromise as never,
+        },
+      };
+    });
+
+    const { workbench: wb } = await openTestWorkbench([dev]);
+    cleanups.push(() => wb.dispose());
+    await wb.executeCommand('device.add', {
+      device: dev.lock,
+      placement: { x: 0, y: 0, rotation: 0, width: 10, height: 8 },
+    });
+
+    wb.debug.onDidChangeTargets((targets) => targetEvents.push(targets));
+    wb.debug.onDidStop((event) => stops.push(event));
+    wb.debug.onDidContinue((event) => continues.push(event));
+
+    // Edit mode: no targets and async calls fail with debug/unavailable-state.
+    expect(wb.debug.getTargets()).toEqual([]);
+    await expect(wb.debug.pause()).rejects.toMatchObject({ code: 'debug/unavailable-state' });
+
+    // Enter run mode: attaches targets and forwards events.
+    await wb.setMode('run');
+    expect(wb.debug.getTargets()).toEqual([descriptor]);
+    expect(targetEvents.at(-1)).toEqual([descriptor]);
+    onStopListener?.({ reason: 'pause', simTime: 10 as never });
+    onContinueListener?.({ simTime: 10 as never });
+    expect(stops).toEqual([{ reason: 'pause', simTime: 10 }]);
+    expect(continues).toEqual([{ simTime: 10 }]);
+
+    // Start an in-flight call and exit to edit mode -> debug/disconnected & targets cleared.
+    const inFlight = expect(wb.debug.stepInstruction(descriptor.instanceId)).rejects.toMatchObject({
+      code: 'debug/disconnected',
+    });
+    await wb.setMode('edit');
+    await inFlight;
+    expect(wb.debug.getTargets()).toEqual([]);
+    expect(targetEvents.at(-1)).toEqual([]);
+
+    // Re-enter run mode and dispose while targets active -> clears targets and rejects post-dispose calls.
+    await wb.setMode('run');
+    expect(wb.debug.getTargets()).toEqual([descriptor]);
+    resolvePendingStep({ outcome: 'waiting', simTime: 0 });
+    await wb.dispose();
+    expect(targetEvents.at(-1)).toEqual([]);
+    await expect(wb.debug.pause()).rejects.toMatchObject({ code: 'debug/disconnected' });
   });
 });

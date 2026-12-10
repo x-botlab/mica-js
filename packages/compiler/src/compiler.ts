@@ -1035,6 +1035,16 @@ export class Emitter {
           } else this.line('host.assert(false, undefined);');
         });
         break;
+      case 'debugTrap': {
+        const pcExpr =
+          operation.pc === undefined ? 'undefined' : `H.checkPc(${this.val(operation.pc)})`;
+        const detailExpr =
+          operation.detail === undefined ? 'undefined' : this.capture(operation.detail);
+        this.line(
+          `host.debugTrap?.(${this.capture(operation.filter)}, ${this.capture(operation.reason)}, ${detailExpr}, ${pcExpr});`,
+        );
+        break;
+      }
       case 'wait':
       case 'elapse': {
         const duration = `duration${this.serial++}`;

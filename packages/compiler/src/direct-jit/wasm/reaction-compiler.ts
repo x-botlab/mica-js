@@ -135,6 +135,7 @@ const SUSPENSION_OPS = new Set([
   'wait',
   'waitUntil',
   'redirect',
+  'debugTrap',
   'stop',
   'tryRedirect',
 ]);

@@ -149,6 +149,8 @@ export function inputs(op: OperationIR): readonly number[] {
       return [op.duration];
     case 'redirect':
       return [op.target, op.delay];
+    case 'debugTrap':
+      return op.pc === undefined ? [] : [op.pc];
     default:
       return [];
   }
@@ -227,6 +229,7 @@ function effects(op: OperationIR): OperationEffects {
       'wait',
       'elapse',
       'redirect',
+      'debugTrap',
     ].includes(op.kind) ||
     op.kind.startsWith('load') ||
     op.kind.startsWith('store');

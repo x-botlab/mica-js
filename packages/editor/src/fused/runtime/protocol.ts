@@ -24,6 +24,13 @@ import type {
   Value,
 } from '@mica-js/document/fused';
 import type {
+  DebugExecutionState,
+  DebugStepOptions,
+  DebugStepResult,
+  DebugStopEvent,
+  DebugTargetDescriptor,
+  DisassembledInstruction,
+  MachineBreakpoint,
   ProgramArtifact,
   ProgramFile,
   ProgramTarget,
@@ -32,6 +39,7 @@ import type {
   ModelEvent,
   ResourceRequest,
   RuntimeDiagnostic,
+  VerifiedBreakpoint,
 } from '@mica-js/sdk/fused';
 
 /** Session status the host mirrors; `idle` means no models are mounted (edit mode). */
@@ -417,3 +425,36 @@ export interface IFusedHostAudioService {
 }
 
 export const fusedHostAudioService = defineRpcService<IFusedHostAudioService>('fused-host-audio');
+
+/** Machine-level debugging interface served by the simulation guest over RPC (RFC 0034). */
+export interface IFusedDebugService {
+  getTargets(): readonly DebugTargetDescriptor[];
+  setBreakpoints(
+    instanceId: string,
+    breakpoints: readonly MachineBreakpoint[],
+  ): Promise<readonly VerifiedBreakpoint[]>;
+  setExceptionBreakpoints(instanceId: string, filters: readonly string[]): Promise<void>;
+  pause(): Promise<DebugStopEvent>;
+  continue(): Promise<void>;
+  stepInstruction(instanceId: string, options?: DebugStepOptions): Promise<DebugStepResult>;
+  finishReset(halt: boolean): Promise<DebugStopEvent | undefined>;
+  getExecutionState(instanceId: string): Promise<DebugExecutionState>;
+  readRegisters(instanceId: string, groupId?: string): Promise<Readonly<Record<string, number>>>;
+  readMemory(
+    instanceId: string,
+    addressSpace: string,
+    address: number,
+    length: number,
+  ): Promise<Uint8Array>;
+  disassemble(
+    instanceId: string,
+    address: number,
+    count: number,
+  ): Promise<readonly DisassembledInstruction[]>;
+  onDidChangeTargets(listener: (targets: readonly DebugTargetDescriptor[]) => void): () => void;
+  onDidStop(listener: (event: DebugStopEvent) => void): () => void;
+  onDidContinue(listener: (event: { readonly simTime: TimePs }) => void): () => void;
+}
+
+/** Wire name of the machine debug service on the simulation guest. */
+export const fusedDebugService = defineRpcService<IFusedDebugService>('fused-debug');

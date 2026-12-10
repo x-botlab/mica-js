@@ -34,7 +34,14 @@ import {
   resolveInstanceProperties,
 } from '@mica-js/sdk/fused';
 import type {
+  DebugExecutionState,
+  DebugStepOptions,
+  DebugStepResult,
+  DebugStopEvent,
+  DebugTargetDescriptor,
+  DisassembledInstruction,
   DiskReader,
+  MachineBreakpoint,
   ProgramSources,
   ProgramArtifact,
   ProgramFile,
@@ -46,6 +53,7 @@ import type {
 } from '@mica-js/sdk/fused';
 import {
   FUSED_PLACEMENT_PREVIEW_ID,
+  fusedDebugService,
   fusedHostResourceService,
   fusedSimulationService,
 } from '../protocol';
@@ -60,7 +68,13 @@ import type {
   IFusedWarmupRequest,
 } from '../protocol';
 import { decodeSource, importCode, presentationProps } from '../values';
-import { FusedBridgeError, messageOf, toWireFailure, transferPresentationBytes } from '../wire';
+import {
+  FusedBridgeError,
+  messageOf,
+  toWireFailure,
+  transferDebugResult,
+  transferPresentationBytes,
+} from '../wire';
 import { createHostPackageGateway, packageLockKey } from '../packages';
 import { startSimulationModelChannel } from './model-channel';
 import type { IFusedSimulationModelChannel } from './model-channel';
@@ -127,6 +141,8 @@ interface Session {
   readonly pacing: FusedSimulationPacing;
   warmup: FusedWarmupProgress;
   run: ContinuousRun | undefined;
+  lastStop: DebugStopEvent | undefined;
+  stepInFlight: boolean;
 }
 
 /** Starts the simulation guest on the startup port of a sandbox worker. */
@@ -225,6 +241,10 @@ export function startFusedSimulationGuest(
     boot: IFusedBootCompletion | undefined;
   }>();
   const events = new Emitter<IFusedModelEventWire>();
+  const debugTargets = new Emitter<readonly DebugTargetDescriptor[]>();
+  const debugStop = new Emitter<DebugStopEvent>();
+  const debugContinue = new Emitter<{ readonly simTime: TimePs }>();
+  const inFlightDebug = new Set<(error: Error) => void>();
   const modelPort = options.ports?.[0];
   const modelChannel: IFusedSimulationModelChannel | undefined =
     modelPort === undefined
@@ -283,6 +303,186 @@ export function startFusedSimulationGuest(
     { transfer: transferPresentationBytes },
   );
 
+  endpoint.register(
+    fusedDebugService,
+    {
+      getTargets: () =>
+        closing || session === undefined ? [] : session.runtime.debug.getTargets(),
+      setBreakpoints: (instanceId: string, breakpoints: readonly MachineBreakpoint[]) => {
+        const target = requireDebugSession();
+        if (target.runtime.getState().status === 'faulted') {
+          throw toWireFailure(
+            new FusedBridgeError(
+              'debug/unavailable-state',
+              'setBreakpoints is not allowed while faulted; call reset first.',
+              { instanceId },
+            ),
+          );
+        }
+        return trackDebugCall(() => target.runtime.debug.setBreakpoints(instanceId, breakpoints));
+      },
+      setExceptionBreakpoints: (instanceId: string, filters: readonly string[]) => {
+        const target = requireDebugSession();
+        if (target.runtime.getState().status === 'faulted') {
+          throw toWireFailure(
+            new FusedBridgeError(
+              'debug/unavailable-state',
+              'setExceptionBreakpoints is not allowed while faulted; call reset first.',
+              { instanceId },
+            ),
+          );
+        }
+        return trackDebugCall(() =>
+          target.runtime.debug.setExceptionBreakpoints(instanceId, filters),
+        );
+      },
+      pause: async (): Promise<DebugStopEvent> => {
+        const target = requireDebugSession();
+        const current = target.runtime.getState();
+        if (current.status === 'faulted') {
+          throw toWireFailure(
+            new FusedBridgeError(
+              'debug/unavailable-state',
+              'pause is not allowed while faulted; call reset first.',
+            ),
+          );
+        }
+        if (target.run !== undefined) {
+          const boot = stopRun(target, 'cancelled');
+          const stop = await trackDebugCall(() => target.runtime.debug.pause());
+          if (target.lastStop === undefined) {
+            target.lastStop = stop;
+            setState({ status: 'paused', simTime: stop.simTime }, boot);
+            debugStop.fire(stop);
+          } else {
+            setState({ status: 'paused', simTime: target.lastStop.simTime }, boot);
+          }
+          return target.lastStop;
+        }
+        if (target.stepInFlight) {
+          const stop = await trackDebugCall(() => target.runtime.debug.pause());
+          return target.lastStop ?? stop;
+        }
+        if (target.lastStop === undefined) {
+          target.lastStop = Object.freeze({ reason: 'pause', simTime: current.simTime });
+        }
+        return target.lastStop;
+      },
+      continue: async (): Promise<void> => {
+        const target = requireDebugSession();
+        const current = target.runtime.getState();
+        if (current.status === 'faulted') {
+          throw toWireFailure(
+            new FusedBridgeError(
+              'debug/unavailable-state',
+              'continue is not allowed while faulted; call reset first.',
+            ),
+          );
+        }
+        if (target.stepInFlight) {
+          throw toWireFailure(
+            new FusedBridgeError(
+              'debug/unavailable-state',
+              'continue is not allowed while stepInstruction is in progress.',
+            ),
+          );
+        }
+        if (target.run !== undefined) {
+          return;
+        }
+        await trackDebugCall(() => resume());
+      },
+      stepInstruction: async (
+        instanceId: string,
+        stepOptions?: DebugStepOptions,
+      ): Promise<DebugStepResult> => {
+        const target = requireDebugSession();
+        if (
+          target.run !== undefined ||
+          target.stepInFlight ||
+          target.runtime.getState().status !== 'paused'
+        ) {
+          throw toWireFailure(
+            new FusedBridgeError(
+              'debug/unavailable-state',
+              'stepInstruction requires the paused state.',
+              { instanceId },
+            ),
+          );
+        }
+        target.lastStop = undefined;
+        target.stepInFlight = true;
+        try {
+          const result = await trackDebugCall(() =>
+            target.runtime.debug.stepInstruction(instanceId, stepOptions),
+          );
+          if (result.outcome === 'waiting') {
+            setState({ status: 'paused', simTime: result.simTime });
+          }
+          return result;
+        } finally {
+          target.stepInFlight = false;
+        }
+      },
+      finishReset: async (halt: boolean): Promise<DebugStopEvent | undefined> => {
+        const target = requireDebugSession();
+        const simTime = target.runtime.getState().simTime;
+        if (halt) {
+          const stop: DebugStopEvent = Object.freeze({ reason: 'reset', simTime });
+          target.lastStop = stop;
+          setState({ status: 'paused', simTime });
+          debugStop.fire(stop);
+          return stop;
+        }
+        target.lastStop = undefined;
+        return undefined;
+      },
+      getExecutionState: (instanceId: string): Promise<DebugExecutionState> => {
+        const target = requireInspectSession(instanceId);
+        return trackDebugCall(() => target.runtime.debug.getExecutionState(instanceId));
+      },
+      readRegisters: (
+        instanceId: string,
+        groupId?: string,
+      ): Promise<Readonly<Record<string, number>>> => {
+        const target = requireInspectSession(instanceId);
+        return trackDebugCall(() => target.runtime.debug.readRegisters(instanceId, groupId));
+      },
+      readMemory: (
+        instanceId: string,
+        addressSpace: string,
+        address: number,
+        length: number,
+      ): Promise<Uint8Array> => {
+        const target = requireInspectSession(instanceId);
+        return trackDebugCall(() =>
+          target.runtime.debug.readMemory(instanceId, addressSpace, address, length),
+        );
+      },
+      disassemble: (
+        instanceId: string,
+        address: number,
+        count: number,
+      ): Promise<readonly DisassembledInstruction[]> => {
+        const target = requireInspectSession(instanceId);
+        return trackDebugCall(() => target.runtime.debug.disassemble(instanceId, address, count));
+      },
+      onDidChangeTargets(listener) {
+        const subscription = debugTargets.event((value) => listener(value));
+        return () => subscription.dispose();
+      },
+      onDidStop(listener) {
+        const subscription = debugStop.event((value) => listener(value));
+        return () => subscription.dispose();
+      },
+      onDidContinue(listener) {
+        const subscription = debugContinue.event((value) => listener(value));
+        return () => subscription.dispose();
+      },
+    },
+    { transfer: transferDebugResult },
+  );
+
   return {
     rpc: endpoint,
     dispose,
@@ -321,6 +521,65 @@ export function startFusedSimulationGuest(
       );
     }
     return session;
+  }
+
+  function requireDebugSession(): Session {
+    if (closing || session === undefined) {
+      throw toWireFailure(
+        new FusedBridgeError(
+          'debug/disconnected',
+          closing ? 'The fused simulation guest is disposed.' : 'No active run session is mounted.',
+        ),
+      );
+    }
+    return session;
+  }
+
+  function requireInspectSession(instanceId: string): Session {
+    const target = requireDebugSession();
+    if (target.run !== undefined || target.stepInFlight) {
+      throw toWireFailure(
+        new FusedBridgeError(
+          'debug/unavailable-state',
+          'Inspection requires the paused or faulted state.',
+          { instanceId },
+        ),
+      );
+    }
+    return target;
+  }
+
+  function cancelInFlightDebug(message: string): void {
+    const err = toWireFailure(new FusedBridgeError('debug/disconnected', message));
+    for (const abort of [...inFlightDebug]) abort(err);
+    inFlightDebug.clear();
+  }
+
+  function trackDebugCall<T>(run: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const abort = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        inFlightDebug.delete(abort);
+        reject(err);
+      };
+      inFlightDebug.add(abort);
+      mapGuestCall(run).then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          inFlightDebug.delete(abort);
+          resolve(value);
+        },
+        (cause: unknown) => {
+          if (settled) return;
+          settled = true;
+          inFlightDebug.delete(abort);
+          reject(cause);
+        },
+      );
+    });
   }
 
   async function prepare(request: IFusedPrepareRequest): Promise<IFusedPrepareResult> {
@@ -776,6 +1035,7 @@ export function startFusedSimulationGuest(
     session = undefined;
     sessionToken = undefined;
     if (previous !== undefined) {
+      cancelInFlightDebug('Simulation session replaced.');
       // The candidate session exists before the running one is released, so a failed load keeps it.
       await releaseSession(previous, false);
     }
@@ -787,6 +1047,8 @@ export function startFusedSimulationGuest(
       pacing: pacing ?? 'unlimited',
       warmup: warmupProgress,
       run: undefined,
+      lastStop: undefined,
+      stepInFlight: false,
       subscriptions: [
         created.onDidChangeState((next) => {
           if (sessionToken !== token) return;
@@ -794,6 +1056,19 @@ export function startFusedSimulationGuest(
           if (next.status === 'paused' && adopted.run !== undefined) return;
           const boot = stopRun(adopted, next.status === 'faulted' ? 'failure' : 'cancelled');
           setState(next, boot);
+        }),
+        created.debug.onDidStop((stopEvent) => {
+          if (sessionToken !== token) return;
+          const boot = stopRun(adopted, stopEvent.reason === 'fault' ? 'failure' : 'cancelled');
+          adopted.lastStop = stopEvent;
+          setState(
+            {
+              status: stopEvent.reason === 'fault' ? 'faulted' : 'paused',
+              simTime: stopEvent.simTime,
+            },
+            boot,
+          );
+          debugStop.fire(stopEvent);
         }),
         created.onDidReportDiagnostic((entry) => {
           if (sessionToken === token) report(entry);
@@ -804,13 +1079,14 @@ export function startFusedSimulationGuest(
     for (const event of pending.splice(0)) publishModelEvent(event, request.stateGeneration);
     const initial = created.getState();
     setState({ status: initial.status, simTime: initial.simTime });
+    debugTargets.fire(created.debug.getTargets());
     onLoaded?.(document.instances.length);
     return state;
   }
 
   async function step(): Promise<IFusedSessionState> {
     const target = requireSession('step');
-    if (target.run !== undefined) {
+    if (target.run !== undefined || target.stepInFlight) {
       throw toWireFailure(
         new FusedBridgeError(
           'runtime/unavailable-state',
@@ -818,12 +1094,21 @@ export function startFusedSimulationGuest(
         ),
       );
     }
+    target.lastStop = undefined;
     await mapGuestCall(() => target.runtime.step());
     return state;
   }
 
   async function resume(context?: IFusedObservation): Promise<void> {
     const target = requireSession('resume');
+    if (target.stepInFlight) {
+      throw toWireFailure(
+        new FusedBridgeError(
+          'debug/unavailable-state',
+          'resume is not allowed while stepInstruction is in progress.',
+        ),
+      );
+    }
     if (target.run !== undefined) return;
     const current = target.runtime.getState();
     if (current.status === 'faulted') {
@@ -834,6 +1119,8 @@ export function startFusedSimulationGuest(
         ),
       );
     }
+    target.lastStop = undefined;
+    debugContinue.fire(Object.freeze({ simTime: current.simTime }));
     const startedAt = performance.now();
     const run: ContinuousRun = {
       wallStartMs: startedAt,
@@ -949,7 +1236,7 @@ export function startFusedSimulationGuest(
       for (let step = 0; step < MAX_STEPS_PER_SLICE && simTime + target.step <= limit; step++) {
         if (target.run !== run) return;
         await target.runtime.step();
-        simTime += target.step;
+        simTime = target.runtime.getState().simTime;
         if (performance.now() - startedAt >= SLICE_MS) break;
       }
     } catch {
@@ -988,13 +1275,26 @@ export function startFusedSimulationGuest(
 
   function pause(outcome: 'failure' | 'cancelled' = 'cancelled'): void {
     if (session === undefined) return;
+    if (session.stepInFlight) {
+      session.runtime.pause();
+      return;
+    }
+    const wasRunning = session.run !== undefined;
     const boot = stopRun(session, outcome);
-    setState(session.runtime.getState(), boot);
+    const nextState = session.runtime.getState();
+    setState(nextState, boot);
+    if (wasRunning && nextState.status === 'paused' && session.lastStop === undefined) {
+      session.lastStop = Object.freeze({ reason: 'pause', simTime: nextState.simTime });
+      debugStop.fire(session.lastStop);
+    }
   }
 
   async function reset(): Promise<void> {
     const target = requireSession('reset');
-    pause();
+    if (target.stepInFlight) target.runtime.pause();
+    const boot = stopRun(target, 'cancelled');
+    target.lastStop = undefined;
+    setState(target.runtime.getState(), boot);
     await mapGuestCall(() => target.runtime.reset());
   }
 
@@ -1041,6 +1341,9 @@ export function startFusedSimulationGuest(
     diskPreparation = undefined;
     modelChannel?.reset();
     setState(IDLE);
+    const hadTargets = (target?.runtime.debug.getTargets().length ?? 0) > 0;
+    cancelInFlightDebug('Simulation session released.');
+    if (hadTargets) debugTargets.fire(Object.freeze([]));
     if (target === undefined) return await releasing;
     const release = releaseSession(target, strict);
     releasing = release;
@@ -1104,6 +1407,9 @@ export function startFusedSimulationGuest(
       const target = session;
       session = undefined;
       sessionToken = undefined;
+      const hadTargets = (target?.runtime.debug.getTargets().length ?? 0) > 0;
+      cancelInFlightDebug('The fused simulation guest is disposed.');
+      if (hadTargets) debugTargets.fire(Object.freeze([]));
       const problems: unknown[] = [];
       try {
         await releasing;
@@ -1121,6 +1427,9 @@ export function startFusedSimulationGuest(
       diagnostics.dispose();
       states.dispose();
       events.dispose();
+      debugTargets.dispose();
+      debugStop.dispose();
+      debugContinue.dispose();
       if (problems.length > 0) throw problems[0];
     })();
     return disposal;

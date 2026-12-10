@@ -1,0 +1,45 @@
+{
+  "kind": "machine",
+  "architecture": "mcs51",
+  "chip": "iap15f2k61s2",
+  "programProperty": "firmware",
+  "endianness": "little",
+  "addressBits": 16,
+  "addressSpaces": [
+    {
+      "id": "code",
+      "title": "程序存储区",
+      "start": 0,
+      "size": 65536,
+      "default": true
+    },
+    {
+      "id": "iram",
+      "title": "内部 RAM",
+      "start": 0,
+      "size": 256,
+      "default": false
+    },
+    {
+      "id": "sfr",
+      "title": "特殊功能寄存器",
+      "start": 128,
+      "size": 128,
+      "default": false
+    },
+    {
+      "id": "xram",
+      "title": "片内扩展 RAM",
+      "start": 0,
+      "size": 1792,
+      "default": false
+    }
+  ],
+  "exceptionFilters": [],
+  "capabilities": {
+    "breakpoints": true,
+    "stepInstruction": true,
+    "exceptionBreakpoints": false,
+    "disassembly": true
+  }
+}
