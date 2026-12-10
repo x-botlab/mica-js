@@ -56,6 +56,29 @@ export {
   type Scene3DSamplePoint,
   type Vec3,
 } from './math';
+export {
+  Scene3DReplayError,
+  decodeReplaySensorDebugSnapshot,
+  encodeReplaySensorDebugSnapshot,
+  findReplayElectricalSnapshot,
+  findReplaySensorDebugSnapshot,
+  interpolateReplayPoseFrame,
+  parseScene3DReplayBundle,
+  serializeScene3DReplayBundle,
+  type Scene3DReplayBundle,
+  type Scene3DReplayCameraFrame,
+  type Scene3DReplayChannelPoint,
+  type Scene3DReplayFrame,
+  type Scene3DReplayMarker,
+  type Scene3DReplayMarkerKind,
+  type Scene3DReplayMeta,
+  type Scene3DReplayOption,
+  type Scene3DReplayRayArray,
+  type Scene3DReplayRecipe,
+  type Scene3DReplayRecordOptions,
+  type Scene3DReplaySensorDebugSnapshot,
+  type Scene3DReplayStimulus,
+} from './replay';
 export { ms, ns, ps, seconds, us } from '../time';
 export type { TimePs } from '@mica-js/core';
 export type { Disposable, Event } from '@mica-js/sdk/device';

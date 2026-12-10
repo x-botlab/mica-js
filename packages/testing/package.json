@@ -89,10 +89,14 @@
     "vite": "catalog:"
   },
   "peerDependencies": {
+    "@mica-js/editor": "^0.19.1",
     "@mica-js/physics-mujoco": "^0.0.2",
     "vitest": "^5.0.0"
   },
   "peerDependenciesMeta": {
+    "@mica-js/editor": {
+      "optional": true
+    },
     "@mica-js/physics-mujoco": {
       "optional": true
     },
@@ -101,6 +105,7 @@
     }
   },
   "devDependencies": {
+    "@mica-js/editor": "workspace:*",
     "@mica-js/physics-mujoco": "workspace:*",
     "@types/node": "^24.19.2",
     "typescript": "catalog:",

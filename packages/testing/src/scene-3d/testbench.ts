@@ -33,7 +33,9 @@ import {
   createInspectableView3DRenderScene,
   createScene3DCoSimulation,
   createView3DSession,
+  encodeReplaySensorDebugSnapshot,
   type InspectableView3DAudioHandle,
+  type InspectableView3DControlHandle,
   type InspectableView3DInstance,
   type InspectableView3DRenderScene,
   type PhysicsEngine,
@@ -44,6 +46,12 @@ import {
   type Scene3DElectricalPinState,
   type Scene3DElectricalSnapshot,
   type Scene3DImageDecoder,
+  type Scene3DReplayBundle,
+  type Scene3DReplayChannelPoint,
+  type Scene3DReplayFrame,
+  type Scene3DReplayMarker,
+  type Scene3DReplaySensorDebugSnapshot,
+  type Scene3DReplayStimulus,
   type View3DPlacement,
   type View3DRasterTexture,
   type View3DSession,
@@ -59,6 +67,7 @@ import {
   type Vec3,
 } from './math';
 import { applyScene3DOverrides, type Scene3DTestOverrides } from './overrides';
+import { normalizeReplayOption, type Scene3DReplayOption } from './replay';
 
 export type Scene3DTestbenchErrorCode =
   | 'testing/unknown-device'
@@ -203,6 +212,7 @@ export interface Scene3DTestbenchOptions<
   readonly binaryOverrides?: HeadlessRuntimeOptions['binaryOverrides'];
   readonly onDiagnostic?: HeadlessRuntimeOptions['onDiagnostic'];
   readonly batchExecution?: boolean;
+  readonly replay?: Scene3DReplayOption;
 }
 
 export interface Scene3DTestbench<
@@ -210,6 +220,10 @@ export interface Scene3DTestbench<
 > extends Scene3DTestbenchView {
   events(selector: Scene3DEventSelector): readonly ModelEvent<Value>[];
   series<K extends keyof Channels>(channel: K): readonly Scene3DSamplePoint<Channels[K]>[];
+  exportReplay(options?: {
+    readonly outcome?: 'passed' | 'failed';
+    readonly failureMessage?: string;
+  }): Scene3DReplayBundle;
   advanceFor(duration: TimePs): Promise<void>;
   advanceTo(target: TimePs): Promise<void>;
   advanceUntil(
@@ -365,6 +379,15 @@ export async function createScene3DTestbench<
     }
   }
 
+  const replayConfig = normalizeReplayOption(options.replay, step);
+  const replayRecordingActive = replayConfig.mode !== 'off';
+  const replayFrames: Scene3DReplayFrame[] = [];
+  const replayElectrical: Scene3DElectricalSnapshot[] = [];
+  const replaySensorDebug: Scene3DReplaySensorDebugSnapshot[] = [];
+  const replayStimuli: Scene3DReplayStimulus[] = [];
+  const replayMarkers: Scene3DReplayMarker[] = [];
+  let replayEmitted = false;
+
   const invariants = options.invariants ?? [];
   for (const inv of invariants) {
     if (typeof inv.name !== 'string' || inv.name.trim().length === 0) {
@@ -424,6 +447,10 @@ export async function createScene3DTestbench<
   }
 
   let cosim: Scene3DCoSimulation;
+  let runtimeStarted = false;
+  const currentSimTimeMs = () =>
+    runtimeStarted ? Number(cosim.runtime.getState().simTime) / 1e9 : 0;
+
   try {
     cosim = await createScene3DCoSimulation({
       document,
@@ -450,13 +477,26 @@ export async function createScene3DTestbench<
       ...(options.batchExecution === undefined ? {} : { batchExecution: options.batchExecution }),
       onModelEvent(event: RuntimeModelEvent) {
         const history = recordings.get(JSON.stringify([event.instanceId, event.event]));
-        history?.push(structuredClone(event.payload));
+        if (history !== undefined) {
+          history.push(structuredClone(event.payload));
+          replayMarkers.push({
+            timeMs: Number(event.payload.simTime) / 1e9,
+            kind: 'event',
+            label: `${event.instanceId}:${event.event}`,
+          });
+        }
       },
       onDiagnostic(diag) {
         diagnostics.push(structuredClone(diag));
+        replayMarkers.push({
+          timeMs: currentSimTimeMs(),
+          kind: 'fault',
+          label: `${diag.code}${diag.instanceId ? ` (${diag.instanceId})` : ''}`,
+        });
         options.onDiagnostic?.(diag);
       },
     });
+    runtimeStarted = true;
   } catch (error) {
     viewSession?.dispose();
     throw error;
@@ -607,6 +647,24 @@ export async function createScene3DTestbench<
             ...wrench,
             instanceId,
             bodyId: targetBodyId,
+          });
+          const timeMs = currentSimTimeMs();
+          replayStimuli.push({
+            timeMs,
+            kind: 'wrench',
+            instanceId,
+            bodyId: targetBodyId,
+            ...(wrench.forceN === undefined ? {} : { forceN: [...wrench.forceN] as const }),
+            ...(wrench.torqueNm === undefined ? {} : { torqueNm: [...wrench.torqueNm] as const }),
+            ...(wrench.localPointMm === undefined
+              ? {}
+              : { localPointMm: [...wrench.localPointMm] as const }),
+            ...(wrench.durationMs === undefined ? {} : { durationMs: wrench.durationMs }),
+          });
+          replayMarkers.push({
+            timeMs,
+            kind: 'wrench',
+            label: `${instanceRef}.${targetBodyId}`,
           });
         },
       };
@@ -894,14 +952,202 @@ export async function createScene3DTestbench<
       }
       const instanceId = resolveInstanceId(instanceRef);
       const inspectable = viewSession.renderScene.instance(instanceId);
+      const recordControl = (controlId: string, value: number) => {
+        const timeMs = currentSimTimeMs();
+        replayStimuli.push({
+          timeMs,
+          kind: 'control',
+          instanceId,
+          controlId,
+          value,
+        });
+        replayMarkers.push({
+          timeMs,
+          kind: 'event',
+          label: `${instanceRef}.${controlId}=${value}`,
+        });
+      };
+      const wrapControl = (
+        handle: InspectableView3DControlHandle,
+      ): InspectableView3DControlHandle => ({
+        id: handle.id,
+        definition: handle.definition,
+        get value() {
+          return handle.value;
+        },
+        get history() {
+          return handle.history;
+        },
+        set(value: number) {
+          const next = handle.set(value);
+          recordControl(handle.id, next);
+          return next;
+        },
+        press() {
+          const next = handle.press();
+          recordControl(handle.id, next);
+          return next;
+        },
+        release() {
+          const next = handle.release();
+          recordControl(handle.id, next);
+          return next;
+        },
+        toggle() {
+          const next = handle.toggle();
+          recordControl(handle.id, next);
+          return next;
+        },
+      });
       return {
-        ...inspectable,
+        instanceId: inspectable.instanceId,
+        placement: inspectable.placement,
+        control(id: string) {
+          return wrapControl(inspectable.control(id));
+        },
+        controls() {
+          return inspectable.controls().map(wrapControl);
+        },
+        led(id: string) {
+          return inspectable.led(id);
+        },
+        leds() {
+          return inspectable.leds();
+        },
+        mesh(id: string) {
+          return inspectable.mesh(id);
+        },
+        meshes() {
+          return inspectable.meshes();
+        },
         get audio() {
           return audioByInstance.get(instanceId);
         },
       };
     },
   };
+
+  function allFiniteNumbers(values: ArrayLike<number> | undefined): boolean {
+    if (values === undefined) return true;
+    for (let i = 0; i < values.length; i += 1) {
+      if (!Number.isFinite(values[i]!)) return false;
+    }
+    return true;
+  }
+
+  function tryBuildReplayFrame(simTimeMs: number): Scene3DReplayFrame | undefined {
+    try {
+      const frame = cosim.world.snapshotPoses(undefined, {
+        includeDebug: replayConfig.includeDebug,
+      });
+      if (!allFiniteNumbers(frame.bodyPoses)) return undefined;
+      const bodyComs = allFiniteNumbers(frame.bodyComs) ? frame.bodyComs : undefined;
+      const contactForces = allFiniteNumbers(frame.contactForces) ? frame.contactForces : undefined;
+      return {
+        simTimeMs,
+        bodyPoses: Array.from(frame.bodyPoses),
+        ...(bodyComs === undefined ? {} : { bodyComs: Array.from(bodyComs) }),
+        ...(contactForces === undefined ? {} : { contactForces: Array.from(contactForces) }),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  function captureReplayPoint(simTime: TimePs) {
+    const simTimeMs = Number(simTime) / 1e9;
+    const lastFrame = replayFrames[replayFrames.length - 1];
+    if (lastFrame === undefined || simTimeMs > lastFrame.simTimeMs) {
+      const frame = tryBuildReplayFrame(simTimeMs);
+      if (frame !== undefined) {
+        replayFrames.push(frame);
+      }
+    }
+    if (replayConfig.includeElectrical) {
+      const lastElec = replayElectrical[replayElectrical.length - 1];
+      if (lastElec === undefined || simTimeMs > lastElec.simTimeMs) {
+        try {
+          const elec = cosim.readElectricalSnapshot();
+          replayElectrical.push(structuredClone({ ...elec, simTimeMs }));
+        } catch {
+          // Ignore snapshot errors on already-faulted runtime teardown paths.
+        }
+      }
+    }
+    if (
+      replayConfig.sensorDebugRequest !== undefined &&
+      cosim.world.snapshotSensorDebug !== undefined
+    ) {
+      const lastDbg = replaySensorDebug[replaySensorDebug.length - 1];
+      if (lastDbg === undefined || simTimeMs > lastDbg.simTimeMs) {
+        try {
+          const rawDebug = cosim.world.snapshotSensorDebug(replayConfig.sensorDebugRequest);
+          replaySensorDebug.push(encodeReplaySensorDebugSnapshot({ ...rawDebug, simTimeMs }));
+        } catch {
+          // Ignore sensor debug read failures after divergence.
+        }
+      }
+    }
+  }
+
+  function buildReplayBundle(buildOptions?: {
+    readonly outcome?: 'passed' | 'failed';
+    readonly failureMessage?: string;
+  }): Scene3DReplayBundle {
+    const simTime = cosim.runtime.getState().simTime;
+    const currentMs = Number(simTime) / 1e9;
+    if (replayFrames.length === 0) {
+      const fallbackFrame = tryBuildReplayFrame(currentMs);
+      if (fallbackFrame !== undefined) {
+        replayFrames.push(fallbackFrame);
+      }
+    }
+    const lastFrameMs =
+      replayFrames.length > 0 ? replayFrames[replayFrames.length - 1]!.simTimeMs : 0;
+    const durationMs = Math.max(currentMs, lastFrameMs);
+    const outcome =
+      buildOptions?.outcome ??
+      (cosim.runtime.getState().status === 'faulted' ? 'failed' : 'passed');
+
+    let channels: Record<string, readonly Scene3DReplayChannelPoint[]> | undefined;
+    if (channelNames.length > 0) {
+      channels = Object.create(null) as Record<string, readonly Scene3DReplayChannelPoint[]>;
+      for (const name of channelNames) {
+        channels[name] = channelSeries.get(name)!.map((pt) => ({
+          simTimeMs: Number(pt.simTime) / 1e9,
+          value: structuredClone(pt.value),
+        }));
+      }
+    }
+
+    return {
+      version: 1,
+      meta: {
+        createdAt: new Date().toISOString(),
+        stepMs: physicsConfig.stepMs,
+        durationMs,
+        outcome,
+        ...(buildOptions?.failureMessage === undefined
+          ? {}
+          : { failureMessage: buildOptions.failureMessage }),
+      },
+      recipe: {
+        document: structuredClone(document),
+        seed,
+        stimuli: structuredClone(replayStimuli),
+      },
+      bodyOrder: cosim.bodyOrder.map((ref) => ({ ...ref })),
+      frames: structuredClone(replayFrames),
+      ...(replayElectrical.length === 0
+        ? {}
+        : { electricalSnapshots: structuredClone(replayElectrical) }),
+      ...(replaySensorDebug.length === 0
+        ? {}
+        : { sensorDebugSnapshots: structuredClone(replaySensorDebug) }),
+      ...(channels === undefined ? {} : { channels }),
+      ...(replayMarkers.length === 0 ? {} : { markers: structuredClone(replayMarkers) }),
+    };
+  }
 
   function captureSample(simTime: TimePs) {
     if (sampleChannels === undefined) return;
@@ -932,6 +1178,11 @@ export async function createScene3DTestbench<
                 .map((f) => `${f.code}${f.instanceId ? `(${f.instanceId})` : ''}: ${f.message}`)
                 .join('; ');
         const timeMs = (Number(simTime) / 1e9).toFixed(1);
+        replayMarkers.push({
+          timeMs: Number(simTime) / 1e9,
+          kind: 'invariant',
+          label: inv.name,
+        });
         const detailBlock = [
           `Invariant "${inv.name}" failed at t = ${timeMs} ms (step ${stepCount})`,
           ...(lines.length > 0 ? ['Recent sampled channels:', ...lines] : []),
@@ -950,6 +1201,9 @@ export async function createScene3DTestbench<
 
   if (options.sample !== undefined && (options.sample.includeInitial ?? true)) {
     captureSample(cosim.runtime.getState().simTime);
+  }
+  if (replayRecordingActive) {
+    captureReplayPoint(cosim.runtime.getState().simTime);
   }
 
   let busy = false;
@@ -977,11 +1231,42 @@ export async function createScene3DTestbench<
     }
   };
 
+  const runAdvance = (op: () => Promise<void>): Promise<void> =>
+    exclusive(async () => {
+      try {
+        await op();
+      } catch (error) {
+        if (error instanceof Scene3DTestbenchError && error.code === 'testing/timeout') {
+          replayMarkers.push({
+            timeMs: currentSimTimeMs(),
+            kind: 'fault',
+            label: 'testing/timeout',
+          });
+        }
+        if (
+          (replayConfig.mode === 'on-failure' || replayConfig.mode === 'always') &&
+          !replayEmitted
+        ) {
+          captureReplayPoint(cosim.runtime.getState().simTime);
+          const bundle = buildReplayBundle({
+            outcome: 'failed',
+            failureMessage: error instanceof Error ? error.message : String(error),
+          });
+          replayEmitted = true;
+          await replayConfig.onEmit?.(bundle);
+        }
+        throw error;
+      }
+    });
+
   const advanceOneStep = async () => {
     await cosim.step();
     const now = cosim.runtime.getState().simTime;
     if (options.sample !== undefined && stepCount % sampleStride === 0) {
       captureSample(now);
+    }
+    if (replayRecordingActive && stepCount % replayConfig.stride === 0) {
+      captureReplayPoint(now);
     }
     await checkInvariants(now);
   };
@@ -1042,10 +1327,13 @@ export async function createScene3DTestbench<
         value: pt.value,
       })) as readonly Scene3DSamplePoint<Channels[K]>[];
     },
-    advanceFor: (duration) => exclusive(() => advanceToTarget(targetAfter(duration))),
-    advanceTo: (target) => exclusive(() => advanceToTarget(target)),
+    exportReplay(exportOptions) {
+      return buildReplayBundle(exportOptions);
+    },
+    advanceFor: (duration) => runAdvance(() => advanceToTarget(targetAfter(duration))),
+    advanceTo: (target) => runAdvance(() => advanceToTarget(target)),
     advanceUntil: (predicate, { timeout }) =>
-      exclusive(async () => {
+      runAdvance(async () => {
         assertPaused();
         const target = targetAfter(timeout);
         for (;;) {
@@ -1069,6 +1357,12 @@ export async function createScene3DTestbench<
         for (const list of recordings.values()) list.length = 0;
         for (const list of channelSeries.values()) list.length = 0;
         diagnostics.length = 0;
+        replayFrames.length = 0;
+        replayElectrical.length = 0;
+        replaySensorDebug.length = 0;
+        replayStimuli.length = 0;
+        replayMarkers.length = 0;
+        replayEmitted = false;
         stepCount = 0;
         await cosim.reset();
         if (viewSession !== undefined) {
@@ -1077,6 +1371,9 @@ export async function createScene3DTestbench<
         }
         if (options.sample !== undefined && (options.sample.includeInitial ?? true)) {
           captureSample(cosim.runtime.getState().simTime);
+        }
+        if (replayRecordingActive) {
+          captureReplayPoint(cosim.runtime.getState().simTime);
         }
       }),
     dispose() {
@@ -1090,9 +1387,23 @@ export async function createScene3DTestbench<
         stepSub?.dispose();
         stepSub = undefined;
         try {
-          await cosim.dispose();
+          if (replayConfig.mode === 'always' && !replayEmitted) {
+            const state = cosim.runtime.getState();
+            if (state.status !== 'disposed') {
+              captureReplayPoint(state.simTime);
+              const bundle = buildReplayBundle({
+                outcome: state.status === 'faulted' ? 'failed' : 'passed',
+              });
+              replayEmitted = true;
+              await replayConfig.onEmit?.(bundle);
+            }
+          }
         } finally {
-          viewSession?.dispose();
+          try {
+            await cosim.dispose();
+          } finally {
+            viewSession?.dispose();
+          }
         }
       })();
       return disposal;
