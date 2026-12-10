@@ -1,3 +1,4 @@
+import { sampleScene3DPathPoints, type Scene3DPath } from '@mica-js/document/scene-3d';
 import type { View3DOpticalSurface, View3DRasterTexture } from '@mica-js/sdk/view3d';
 
 export interface CompiledOpticalSampler {
@@ -124,6 +125,127 @@ export function sampleGroundSurface(
     return undefined;
   }
   return sampleRasterTexture(ground.raster, u, v, fallbackColor, fallbackReflectance);
+}
+
+export interface CompiledSceneTapeSegment {
+  readonly ax: number;
+  readonly ay: number;
+  readonly az: number;
+  readonly bx: number;
+  readonly by: number;
+  readonly bz: number;
+  readonly lenSq: number;
+}
+
+export interface CompiledSceneTape {
+  readonly segments: readonly CompiledSceneTapeSegment[];
+  readonly halfWidthMm: number;
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly minZ: number;
+  readonly maxZ: number;
+  readonly color: readonly [number, number, number];
+  readonly reflectance: number;
+}
+
+export function compileSceneTapes(
+  paths: readonly Scene3DPath[] | undefined,
+): readonly CompiledSceneTape[] {
+  if (paths === undefined || paths.length === 0) return [];
+  const compiled: CompiledSceneTape[] = [];
+  for (const path of paths) {
+    if (path.kind !== 'tape') continue;
+    const pts = sampleScene3DPathPoints(path);
+    if (pts.length < 2) continue;
+    const halfWidthMm = (path.widthMm ?? 20) * 0.5;
+    const color = parseHexRgb(path.color ?? '#18181b');
+    const reflectance = path.reflectance ?? luminance(color[0], color[1], color[2]);
+    const segments: CompiledSceneTapeSegment[] = [];
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    const segCount = path.closed ? pts.length : pts.length - 1;
+    for (let i = 0; i < segCount; i += 1) {
+      const a = pts[i]!;
+      const b = pts[(i + 1) % pts.length]!;
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const dz = b[2] - a[2];
+      const lenSq = dx * dx + dy * dy + dz * dz;
+      segments.push({ ax: a[0], ay: a[1], az: a[2], bx: b[0], by: b[1], bz: b[2], lenSq });
+      minX = Math.min(minX, a[0], b[0]);
+      maxX = Math.max(maxX, a[0], b[0]);
+      minY = Math.min(minY, a[1], b[1]);
+      maxY = Math.max(maxY, a[1], b[1]);
+      minZ = Math.min(minZ, a[2], b[2]);
+      maxZ = Math.max(maxZ, a[2], b[2]);
+    }
+    if (segments.length === 0) continue;
+    compiled.push({
+      segments,
+      halfWidthMm,
+      minX: minX - halfWidthMm,
+      maxX: maxX + halfWidthMm,
+      minY: minY - 12,
+      maxY: maxY + 12,
+      minZ: minZ - halfWidthMm,
+      maxZ: maxZ + halfWidthMm,
+      color,
+      reflectance,
+    });
+  }
+  return compiled;
+}
+
+export function sampleSceneTapes(
+  tapes: readonly CompiledSceneTape[],
+  xMm: number,
+  yMm: number,
+  zMm: number,
+): { readonly reflectance: number; readonly color: readonly [number, number, number] } | undefined {
+  for (let ti = tapes.length - 1; ti >= 0; ti -= 1) {
+    const tape = tapes[ti]!;
+    if (
+      xMm < tape.minX ||
+      xMm > tape.maxX ||
+      yMm < tape.minY ||
+      yMm > tape.maxY ||
+      zMm < tape.minZ ||
+      zMm > tape.maxZ
+    ) {
+      continue;
+    }
+    const maxDistSq = tape.halfWidthMm * tape.halfWidthMm;
+    for (const seg of tape.segments) {
+      const dx = seg.bx - seg.ax;
+      const dy = seg.by - seg.ay;
+      const dz = seg.bz - seg.az;
+      const t =
+        seg.lenSq > 1e-6
+          ? Math.min(
+              1,
+              Math.max(
+                0,
+                ((xMm - seg.ax) * dx + (yMm - seg.ay) * dy + (zMm - seg.az) * dz) / seg.lenSq,
+              ),
+            )
+          : 0;
+      const cx = seg.ax + t * dx;
+      const cy = seg.ay + t * dy;
+      const cz = seg.az + t * dz;
+      if (Math.abs(yMm - cy) > 12) continue;
+      const horizSq = (xMm - cx) * (xMm - cx) + (zMm - cz) * (zMm - cz);
+      if (horizSq <= maxDistSq) {
+        return { reflectance: tape.reflectance, color: tape.color };
+      }
+    }
+  }
+  return undefined;
 }
 
 export function buildOpticalSampler(

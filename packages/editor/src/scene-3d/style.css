@@ -54,6 +54,8 @@
   display: flex;
 }
 .mica-scene3d-view {
+  container-type: inline-size;
+  container-name: scene3d-view;
   flex: 1;
   min-width: 0;
   position: relative;
@@ -83,9 +85,43 @@
   box-shadow: 0 2px 10px var(--mica-shadow);
 }
 .mica-scene3d-tools {
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 .mica-scene3d-tools .mica-wb-tools-inline {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  overflow: visible;
+}
+.mica-scene3d-tools[data-compact='true'] .mica-scene3d-tool-label,
+.mica-scene3d-tools[data-compact='true'] .mica-scene3d-mode-label {
+  display: none;
+}
+.mica-scene3d-tools[data-compact='true'] .mica-wb-mode > button {
+  padding: 5px 7px;
+}
+.mica-scene3d-tools[data-compact='true'] .mica-wb-mode > button.is-primary {
+  padding: 5px 9px;
+}
+.mica-scene3d-tools[data-compact='true'] .mica-wb-tools-inline > button {
+  padding: 5px 6px;
+}
+.mica-scene3d-tools[data-stacked='true'] {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+.mica-scene3d-tools[data-stacked='true'] .mica-wb-mode {
+  flex-wrap: wrap;
+  border-radius: 12px;
+}
+.mica-scene3d-tools[data-stacked='true'] > .mica-scene3d-tools-divider {
+  width: auto;
+  height: 1px;
+  margin: 1px 4px;
+  align-self: stretch;
+}
+.mica-scene3d-tools[data-stacked='true'] .mica-wb-tools-inline {
+  flex-shrink: 1;
   flex-wrap: wrap;
 }
 .mica-scene3d-camera {
@@ -621,15 +657,65 @@
 .mica-scene3d .mica-wb-property {
   padding: 4px 0;
 }
-.mica-scene3d-speed-select {
-  min-height: 28px;
-  padding: 2px 6px;
-  border: 1px solid var(--mica-border);
-  border-radius: 16px;
-  background: var(--mica-bg);
-  color: var(--mica-text);
+.mica-scene3d-speed-picker {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.mica-scene3d .mica-scene3d-speed-trigger {
+  anchor-name: var(--speed-picker-anchor);
+  gap: 3px;
+  padding: 5px 8px;
+  min-height: 26px;
+  border-radius: 20px;
   font-size: 12px;
-  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.mica-scene3d .mica-scene3d-speed-trigger[aria-expanded='true'] {
+  background: var(--mica-active);
+}
+.mica-scene3d .mica-scene3d-speed-trigger .codicon {
+  font-size: 11px;
+  opacity: 0.75;
+}
+.mica-scene3d-speed-menu {
+  position-anchor: var(--speed-picker-anchor);
+  inset: auto;
+  top: anchor(bottom);
+  left: anchor(left);
+  position-try-fallbacks:
+    flip-block,
+    flip-inline,
+    flip-block flip-inline;
+  margin: 6px 0;
+  min-width: 96px;
+  padding: 4px;
+  color: var(--mica-text);
+  background: var(--mica-bg);
+  border: 1px solid var(--mica-border);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px var(--mica-shadow);
+}
+.mica-scene3d-speed-menu:popover-open {
+  display: grid;
+  gap: 2px;
+}
+.mica-scene3d .mica-scene3d-speed-option {
+  width: 100%;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 26px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.mica-scene3d .mica-scene3d-speed-option[aria-checked='true'] {
+  background: var(--mica-active);
+  color: var(--mica-accent, var(--mica-text));
+}
+.mica-scene3d .mica-scene3d-speed-option .codicon-check {
+  font-size: 12px;
 }
 .mica-scene3d-physics-presets {
   display: flex;
@@ -654,9 +740,34 @@
 .mica-scene3d .mica-wb-resource-menu > button {
   justify-content: flex-start;
 }
+.mica-scene3d-canvas:focus {
+  outline: none;
+}
+.mica-scene3d-path-kinds {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.mica-scene3d-path-kinds > button[aria-pressed='true'] {
+  background: var(--mica-active);
+  color: var(--mica-text);
+  border-color: var(--mica-accent, var(--mica-border));
+}
 
-@container (width < 720px) {
-  .mica-scene3d-tool-label {
+@container scene3d-view (width < 560px) {
+  .mica-scene3d-tools {
+    top: 8px;
+    left: 8px;
+    max-width: calc(100% - 16px);
+  }
+  .mica-scene3d-stats {
+    gap: 8px;
+    padding: 5px 8px;
+  }
+  .mica-scene3d-stat-label {
     display: none;
+  }
+  .mica-scene3d-camera button {
+    padding: 4px 6px;
   }
 }

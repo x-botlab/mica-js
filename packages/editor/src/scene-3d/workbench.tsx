@@ -1,4 +1,13 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+} from 'react';
 import { createRoot } from 'react-dom/client';
 import { Emitter, type Disposable, type Event } from '@mica-js/core/lifecycle';
 import type {
@@ -12,7 +21,10 @@ import type {
   Scene3DDocument,
   Scene3DContactEndpoint,
   Scene3DMount,
+  Scene3DPath,
+  Scene3DPathKind,
   Scene3DPhysicsConfig,
+  Scene3DPoint3,
   Scene3DPose,
   Scene3DWaypoint,
 } from '@mica-js/document/scene-3d';
@@ -86,8 +98,14 @@ import {
   withPose,
 } from './editing';
 import { applyPose, IDENTITY_POSE, RenderScene } from './render-scene';
+import {
+  createScene3DAudioHost,
+  type Scene3DAudioControls,
+  type Scene3DAudioOptions,
+} from './audio';
 import { ObjectTree } from './object-tree';
 import { FramePicker } from './frame-picker';
+import { ScenePathPanel } from './path-panel';
 import { ScenePhysicsPanel } from './physics-panel';
 import type { PlacementKind } from './placement';
 import {
@@ -159,6 +177,7 @@ export interface Scene3DWorkbenchOptions extends Omit<
   readonly viewBaseUrlTemplate?: string;
   readonly assets?: IAssetProvider;
   readonly deviceData?: IDeviceDataProvider;
+  readonly audio?: Scene3DAudioOptions;
   readonly onOpenProject?: (projectId: string) => void;
   readonly startRun?: (
     document: Scene3DDocument,
@@ -171,6 +190,7 @@ export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
   readonly placing: boolean;
   readonly paused: boolean;
   readonly timeScale: number;
+  readonly muted: boolean;
 }
 
 export interface Scene3DCommandMap extends WorkbenchCommandBase {
@@ -238,6 +258,9 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
   'scene3d.setPhysics': IWorkbenchCommand<{
     readonly physics: Scene3DPhysicsConfig | undefined;
   }>;
+  'scene3d.setPaths': IWorkbenchCommand<{
+    readonly paths: readonly Scene3DPath[] | undefined;
+  }>;
   'simulation.start': IWorkbenchCommand;
   'simulation.stop': IWorkbenchCommand;
   'simulation.restart': IWorkbenchCommand;
@@ -245,12 +268,14 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
   'simulation.resume': IWorkbenchCommand;
   'simulation.step': IWorkbenchCommand<{ readonly steps?: number }>;
   'simulation.setTimeScale': IWorkbenchCommand<{ readonly timeScale: number }>;
+  'scene3d.setMuted': IWorkbenchCommand<{ readonly muted: boolean }>;
 }
 
 export type Scene3DWorkbenchExtensionContext = IWorkbenchExtensionContext<Scene3DWorkbench>;
 
 export interface Scene3DWorkbench
   extends Disposable, IWorkbenchApi<Scene3DDocument, Scene3DWorkbenchState, Scene3DCommandMap> {
+  readonly audio: Scene3DAudioControls;
   undo(): Promise<void>;
   redo(): Promise<void>;
   /** Serializes the current document for the host to persist. */
@@ -283,6 +308,47 @@ export async function createScene3DWorkbench(
   options: Scene3DWorkbenchOptions,
 ): Promise<Scene3DWorkbench> {
   const abort = new AbortController();
+  const contentChanged = new Emitter<Scene3DDocument>();
+  const stateChanged = new Emitter<Scene3DWorkbenchState>();
+  const reported = new Emitter<IWorkbenchDiagnostic>();
+  const failed = new Emitter<IWorkbenchOperationFailure>();
+  const audioHost = createScene3DAudioHost(options.audio, (diag) => {
+    reported.fire({
+      code: diag.code,
+      message: diag.message,
+      ...(diag.instanceId === undefined ? {} : { instanceId: diag.instanceId }),
+      severity: 'error',
+    });
+    options.onDiagnostic?.(new Error(diag.message));
+  });
+  if (options.audio !== undefined) {
+    const audioCtx = options.audio.context;
+    if (audioCtx !== undefined && typeof audioCtx.resume === 'function') {
+      let resuming = false;
+      const unlockAudio = (event: globalThis.Event) => {
+        if (!event.isTrusted || audioCtx.state !== 'suspended' || resuming) return;
+        if (event.type === 'pointerdown' && 'pointerType' in event && event.pointerType !== 'mouse')
+          return;
+        resuming = true;
+        void audioCtx
+          .resume()
+          .catch((reason: unknown) => {
+            const message = reason instanceof Error ? reason.message : String(reason);
+            reported.fire({ code: 'audio/failed', message, severity: 'error' });
+            options.onDiagnostic?.(new Error(message));
+          })
+          .finally(() => {
+            resuming = false;
+          });
+      };
+      for (const type of ['pointerdown', 'pointerup', 'keydown']) {
+        host.ownerDocument.addEventListener(type, unlockAudio, {
+          capture: true,
+          signal: abort.signal,
+        });
+      }
+    }
+  }
   const resolveResourceOption: ResourceResolver | undefined =
     options.resolveResource ??
     (options.assets === undefined
@@ -299,12 +365,24 @@ export async function createScene3DWorkbench(
       ? undefined
       : (path, signal) => options.deviceData!.read(path, signal ?? abort.signal));
   let invalidate: (() => void) | undefined;
-  const session = await createView3DSession({
-    ...options,
-    ...(resolveResourceOption === undefined ? {} : { resolveResource: resolveResourceOption }),
-    ...(readDiskOption === undefined ? {} : { readDisk: readDiskOption }),
-    createRenderScene: () => new RenderScene(() => invalidate?.()),
-  });
+  let session: View3DSession<RenderScene>;
+  try {
+    session = await createView3DSession({
+      ...options,
+      ...(resolveResourceOption === undefined ? {} : { resolveResource: resolveResourceOption }),
+      ...(readDiskOption === undefined ? {} : { readDisk: readDiskOption }),
+      openAudio: (instanceId) => audioHost.open(instanceId),
+      createRenderScene: () => new RenderScene(() => invalidate?.()),
+    });
+  } catch (cause) {
+    abort.abort();
+    audioHost.dispose();
+    contentChanged.dispose();
+    stateChanged.dispose();
+    reported.dispose();
+    failed.dispose();
+    throw cause;
+  }
   const contextKeys = createContextKeyService();
   const keys = {
     mode: contextKeys.createKey<WorkbenchMode>('workbench.mode', 'edit'),
@@ -322,10 +400,6 @@ export async function createScene3DWorkbench(
     { containers: BUILTIN_CONTAINERS },
     options.contributions,
   );
-  const contentChanged = new Emitter<Scene3DDocument>();
-  const stateChanged = new Emitter<Scene3DWorkbenchState>();
-  const reported = new Emitter<IWorkbenchDiagnostic>();
-  const failed = new Emitter<IWorkbenchOperationFailure>();
   let htmlViews: IHtmlViewHost | undefined;
   let document = session.document;
   let activeRun: Scene3DRun | undefined;
@@ -366,6 +440,7 @@ export async function createScene3DWorkbench(
       placing,
       paused,
       timeScale,
+      muted: audioHost.muted,
     });
   }
   let state = readState();
@@ -439,10 +514,12 @@ export async function createScene3DWorkbench(
       activeRun.setTimeScale?.(timeScale);
       await activeRun.reset();
       await session.restartRun((id) => activeRun?.getModel(id));
+      audioHost.resume();
       publishState();
       return;
     }
     if (restart) {
+      audioHost.suspend();
       activePoseSub?.dispose();
       activePoseSub = undefined;
       activeElectricalSub?.dispose();
@@ -469,6 +546,7 @@ export async function createScene3DWorkbench(
       if (restart) await session.restartRun(model);
       else await session.enterRun(model);
     } catch (cause) {
+      audioHost.suspend();
       await next.dispose();
       if (restart) await session.exitRun();
       throw cause;
@@ -507,12 +585,14 @@ export async function createScene3DWorkbench(
         sensorDebugSink?.(snapshot);
       });
     }
+    audioHost.resume();
     publishState();
     await old?.dispose();
   }
 
   async function stop() {
     paused = false;
+    audioHost.suspend();
     activePoseSub?.dispose();
     activePoseSub = undefined;
     activeElectricalSub?.dispose();
@@ -533,6 +613,7 @@ export async function createScene3DWorkbench(
     if (activeRun === undefined || activeRun.pause === undefined || paused) return;
     await activeRun.pause();
     paused = true;
+    audioHost.suspend();
     publishState();
   }
 
@@ -540,14 +621,22 @@ export async function createScene3DWorkbench(
     if (activeRun === undefined || activeRun.resume === undefined || !paused) return;
     await activeRun.resume();
     paused = false;
+    audioHost.resume();
     publishState();
   }
 
   async function stepRun(steps = 1) {
     if (activeRun === undefined || activeRun.step === undefined) return;
     paused = true;
+    audioHost.suspend();
     publishState();
     await activeRun.step(steps);
+  }
+
+  function setMuted(next: boolean) {
+    if (audioHost.muted === next) return;
+    audioHost.setMuted(next);
+    publishState();
   }
 
   function setTimeScale(nextScale: number) {
@@ -640,6 +729,7 @@ export async function createScene3DWorkbench(
     },
     'simulation.setTimeScale': (params) =>
       setTimeScale((params as { readonly timeScale: number }).timeScale),
+    'scene3d.setMuted': (params) => setMuted((params as { readonly muted: boolean }).muted),
     'scene3d.setPhysics': (params) => {
       const physics = (params as { readonly physics: Scene3DPhysicsConfig | undefined }).physics;
       const nextDoc: Scene3DDocument =
@@ -650,6 +740,18 @@ export async function createScene3DWorkbench(
               return rest;
             })()
           : { ...session.document, physics };
+      return perform(() => session.replaceDocument(nextDoc));
+    },
+    'scene3d.setPaths': (params) => {
+      const paths = (params as { readonly paths: readonly Scene3DPath[] | undefined }).paths;
+      const nextDoc: Scene3DDocument =
+        paths === undefined || paths.length === 0
+          ? (() => {
+              const rest = { ...session.document };
+              delete rest.paths;
+              return rest;
+            })()
+          : { ...session.document, paths };
       return perform(() => session.replaceDocument(nextDoc));
     },
     'scene3d.attach': (params) => {
@@ -863,6 +965,15 @@ export async function createScene3DWorkbench(
     getDocument: () => session.document,
     getState,
     executeCommand,
+    audio: {
+      get state() {
+        return audioHost.state;
+      },
+      setMuted,
+      setInstanceVolume: (instanceId, volume) => audioHost.setInstanceVolume(instanceId, volume),
+      suspend: () => audioHost.suspend(),
+      resume: () => audioHost.resume(),
+    },
     undo: () => perform(() => session.undo()),
     redo: () => perform(() => session.redo()),
     save: () => session.save(),
@@ -888,7 +999,11 @@ export async function createScene3DWorkbench(
         try {
           releasePreview();
         } finally {
-          session.dispose();
+          try {
+            session.dispose();
+          } finally {
+            audioHost.dispose();
+          }
         }
       } finally {
         void htmlViews?.dispose().catch(options.onDiagnostic ?? console.error);
@@ -987,6 +1102,7 @@ export async function createScene3DWorkbench(
         resume: resumeRun,
         step: stepRun,
         setTimeScale,
+        setMuted,
         hasTimeControls: () => activeRun?.pause !== undefined && activeRun?.resume !== undefined,
         resolveResourceOption,
         readDiskOption,
@@ -1047,7 +1163,94 @@ const TOOLS = [
   { id: 'translate', title: '移动', icon: 'move' },
   { id: 'rotate', title: '旋转', icon: 'discard' },
   { id: 'wire', title: '接线', icon: 'plug' },
+  { id: 'path', title: '铺设', icon: 'edit' },
 ] as const;
+
+const SPEED_OPTIONS = [0.1, 0.25, 0.5, 1] as const;
+
+function SpeedPicker({
+  value,
+  disabled,
+  onSelect,
+}: {
+  readonly value: number;
+  readonly disabled: boolean;
+  readonly onSelect: (scale: number) => void;
+}) {
+  const id = useId();
+  const anchor = `--speed-picker-${id.replace(/[^a-z0-9-]/gi, '')}`;
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    const el = menuRef.current;
+    if (el === null) return;
+    const sync = () => setOpen(el.matches(':popover-open'));
+    el.addEventListener('toggle', sync);
+    sync();
+    return () => el.removeEventListener('toggle', sync);
+  }, []);
+
+  return (
+    <div
+      className="mica-scene3d-speed-picker"
+      style={{ '--speed-picker-anchor': anchor } as CSSProperties}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || menuRef.current?.matches(':popover-open') !== true) return;
+        event.preventDefault();
+        event.stopPropagation();
+        menuRef.current.hidePopover();
+        triggerRef.current?.focus();
+      }}
+    >
+      <button
+        ref={triggerRef}
+        type="button"
+        className="mica-scene3d-speed-trigger"
+        aria-label={`仿真倍速：${value}×`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title="调整仿真时间倍速"
+        popoverTarget={id}
+        disabled={disabled}
+      >
+        <span>{`${value}×`}</span>
+        <Icon name="chevron-down" />
+      </button>
+      <div
+        id={id}
+        ref={menuRef}
+        popover="auto"
+        role="menu"
+        aria-label="仿真倍速"
+        className="mica-scene3d-speed-menu"
+      >
+        {SPEED_OPTIONS.map((option) => {
+          const checked = Math.abs(option - value) < 1e-6;
+          return (
+            <button
+              key={option}
+              type="button"
+              role="menuitemradio"
+              aria-checked={checked}
+              className="mica-scene3d-speed-option"
+              disabled={disabled}
+              onClick={() => {
+                menuRef.current?.hidePopover();
+                triggerRef.current?.focus();
+                onSelect(option);
+              }}
+            >
+              <span>{`${option}×`}</span>
+              {checked && <Icon name="check" />}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 function Workbench({
   options,
@@ -1071,6 +1274,7 @@ function Workbench({
     resume(): Promise<void>;
     step(steps?: number): Promise<void>;
     setTimeScale(nextScale: number): void;
+    setMuted(next: boolean): void;
     hasTimeControls(): boolean;
     readonly resolveResourceOption: ResourceResolver | undefined;
     readonly readDiskOption: DiskReader | undefined;
@@ -1159,6 +1363,9 @@ function Workbench({
   const [snapStatus, setSnapStatus] = useState<Scene3DSnapStatus>();
   const [pendingWire, setPendingWire] = useState<Scene3DContactEndpoint>();
   const [selectedWire, setSelectedWire] = useState<string>();
+  const [selectedPathId, setSelectedPathId] = useState<string>();
+  const [pathToolKind, setPathToolKind] = useState<Scene3DPathKind>('magnetic');
+  const [pathDraftCount, setPathDraftCount] = useState(0);
   const [hoverContact, setHoverContact] = useState<{
     readonly endpoint: Scene3DContactEndpoint;
     readonly x: number;
@@ -1183,7 +1390,7 @@ function Workbench({
     const sub = controls.onDidChangeState(notify);
     return () => sub.dispose();
   }, controls.getState);
-  const { busy, mode, activeContainer, paused, timeScale } = state;
+  const { busy, mode, activeContainer, paused, timeScale, muted } = state;
   const running = mode === 'run';
   const hasWrench = running && controls.hasWrench();
   const hasElectricalProbe = running && controls.hasElectricalProbe();
@@ -1214,6 +1421,8 @@ function Workbench({
     () => session.renderScene.structureVersion,
   );
   const viewportHost = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const viewport = useRef<ReturnType<typeof createViewport>>(undefined);
   const nameInput = useRef<HTMLInputElement>(null);
@@ -1346,6 +1555,7 @@ function Workbench({
   function select(id: string | undefined) {
     setSelection(id);
     if (id !== undefined) setSelectedWire(undefined);
+    setSelectedPathId(undefined);
     setDraftPose(undefined);
     if (id !== undefined && activeContainer !== 'mica.objects' && activeContainer !== 'mica.debug')
       controls.openContainer('mica.inspector');
@@ -1377,6 +1587,67 @@ function Workbench({
     );
   }
 
+  function selectPath(id: string | undefined) {
+    setSelectedPathId(id);
+    if (id !== undefined) {
+      setSelection(undefined);
+      setSelectedWire(undefined);
+      setPendingWire(undefined);
+      setDraftPose(undefined);
+      if (activeContainer !== 'mica.objects' && activeContainer !== 'mica.debug')
+        controls.openContainer('mica.inspector');
+    }
+  }
+
+  function replacePaths(nextPaths: readonly Scene3DPath[]) {
+    action(async () => {
+      const nextDoc: Scene3DDocument =
+        nextPaths.length === 0
+          ? (() => {
+              const rest = { ...session.document };
+              delete rest.paths;
+              return rest;
+            })()
+          : { ...session.document, paths: nextPaths };
+      await session.replaceDocument(nextDoc);
+    });
+  }
+
+  function commitPath(path: Scene3DPath) {
+    if (disabled) return;
+    const current = session.document.paths ?? [];
+    action(async () => {
+      await session.replaceDocument({
+        ...session.document,
+        paths: [...current, path],
+      });
+      selectPath(path.id);
+    });
+  }
+
+  function updatePath(nextPath: Scene3DPath) {
+    if (disabled) return;
+    const vp = viewport.current;
+    const conformed = vp === undefined ? nextPath : vp.reconformPath(nextPath);
+    const current = session.document.paths ?? [];
+    replacePaths(current.map((item) => (item.id === conformed.id ? conformed : item)));
+  }
+
+  function updatePathPoints(id: string, pointsMm: readonly Scene3DPoint3[]) {
+    if (disabled) return;
+    const current = session.document.paths ?? [];
+    const existing = current.find((item) => item.id === id);
+    if (existing === undefined) return;
+    updatePath({ ...existing, pointsMm });
+  }
+
+  function removePath(id: string) {
+    if (disabled) return;
+    const current = session.document.paths ?? [];
+    replacePaths(current.filter((item) => item.id !== id));
+    if (selectedPathId === id) setSelectedPathId(undefined);
+  }
+
   const handlers = useRef({
     select,
     transform,
@@ -1388,6 +1659,9 @@ function Workbench({
     addWaypoint,
     moveWaypoint,
     removeWaypoint,
+    selectPath,
+    commitPath,
+    updatePathPoints,
   });
   handlers.current = {
     select,
@@ -1400,7 +1674,30 @@ function Workbench({
     addWaypoint,
     moveWaypoint,
     removeWaypoint,
+    selectPath,
+    commitPath,
+    updatePathPoints,
   };
+  function samePathSamples(
+    a: readonly Scene3DPoint3[] | undefined,
+    b: readonly Scene3DPoint3[] | undefined,
+  ): boolean {
+    if (a === b) return true;
+    if (a === undefined || b === undefined || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      const pa = a[i]!;
+      const pb = b[i]!;
+      if (
+        Math.abs(pa[0] - pb[0]) > 0.2 ||
+        Math.abs(pa[1] - pb[1]) > 0.2 ||
+        Math.abs(pa[2] - pb[2]) > 0.2
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function transform(
     id: string,
     pose: Scene3DPose,
@@ -1414,10 +1711,30 @@ function Workbench({
     const previous = getPose(session.document, id);
     action(async () => {
       try {
-        const nextDoc =
+        let nextDoc =
           mountCommit !== undefined
             ? changeMount(session.document, id, pose, mountCommit.parent)
             : withPose(session.document, id, pose);
+        const vp = viewport.current;
+        if (
+          mountCommit === undefined &&
+          vp !== undefined &&
+          nextDoc.paths !== undefined &&
+          nextDoc.paths.length > 0
+        ) {
+          let anyPathChanged = false;
+          const nextPaths = nextDoc.paths.map((item) => {
+            const conformed = vp.reconformPath(item);
+            if (!samePathSamples(item.sampledPointsMm, conformed.sampledPointsMm)) {
+              anyPathChanged = true;
+              return conformed;
+            }
+            return item;
+          });
+          if (anyPathChanged) {
+            nextDoc = { ...nextDoc, paths: nextPaths };
+          }
+        }
         await session.replaceDocument(nextDoc);
       } catch (cause) {
         const object = session.renderScene.instance(id);
@@ -1457,6 +1774,10 @@ function Workbench({
         hoverWire: (id, x, y) => handlers.current.hoverWire(id, x, y),
         hoverControl: (info) => setHoverControlCallout(info),
         applyWrench: (wrench) => controls.applyWrench(wrench),
+        selectPath: (id) => handlers.current.selectPath(id),
+        commitPath: (path) => handlers.current.commitPath(path),
+        updatePathPoints: (id, pointsMm) => handlers.current.updatePathPoints(id, pointsMm),
+        pathDraftStatus: setPathDraftCount,
         onRenderFrame: (nowMs) => {
           renderFrameTimesRef.current.push(nowMs);
         },
@@ -1917,6 +2238,27 @@ function Workbench({
     selectedWire === undefined
       ? undefined
       : document.connections.find(({ id }) => id === selectedWire);
+  const activePath =
+    selectedPathId === undefined
+      ? undefined
+      : document.paths?.find(({ id }) => id === selectedPathId);
+
+  useLayoutEffect(() => {
+    viewport.current?.setPaths(document.paths, activePath?.id, running);
+  }, [document.paths, activePath?.id, running, scene, sceneStructure]);
+
+  useLayoutEffect(() => {
+    viewport.current?.setPathToolKind(pathToolKind);
+  }, [pathToolKind]);
+
+  useLayoutEffect(() => {
+    if (
+      selectedPathId !== undefined &&
+      !(document.paths?.some(({ id }) => id === selectedPathId) ?? false)
+    ) {
+      setSelectedPathId(undefined);
+    }
+  }, [document.paths, selectedPathId]);
   const hoveredContact =
     hoverContact === undefined
       ? undefined
@@ -2081,6 +2423,7 @@ function Workbench({
     if (current === undefined) {
       setPendingWire(endpoint);
       setSelectedWire(undefined);
+      setSelectedPathId(undefined);
       setSelection(undefined);
       if (activeContainer !== 'mica.objects' && activeContainer !== 'mica.debug')
         controls.openContainer('mica.inspector');
@@ -2160,17 +2503,24 @@ function Workbench({
     setSelectedWire(id);
     if (id !== undefined) {
       setSelection(undefined);
+      setSelectedPathId(undefined);
       if (activeContainer !== 'mica.objects' && activeContainer !== 'mica.debug')
         controls.openContainer('mica.inspector');
     }
   }
 
   useLayoutEffect(() => {
-    if (tool === 'wire') return;
-    setPendingWire(undefined);
-    setSelectedWire(undefined);
-    setHoverContact(undefined);
-    setHoverWireCallout(undefined);
+    if (tool === 'wire') {
+      setSelectedPathId(undefined);
+    } else {
+      setPendingWire(undefined);
+      setSelectedWire(undefined);
+      setHoverContact(undefined);
+      setHoverWireCallout(undefined);
+    }
+    if (tool !== 'path') {
+      setPathDraftCount(0);
+    }
   }, [tool]);
 
   useLayoutEffect(() => {
@@ -2423,6 +2773,43 @@ function Workbench({
     );
   const inspectorContainer = activeContainer === 'mica.inspector';
   const toolbarExtraItems = registry.toolbar.filter((item) => registry.visible(item));
+  const showStartRun = options.startRun !== undefined;
+  const showAudio = options.audio !== undefined;
+  const showSnapButton = !running && tool === 'translate';
+  const showPathKinds = !running && tool === 'path';
+
+  useLayoutEffect(() => {
+    const viewEl = viewRef.current;
+    const toolbarEl = toolbarRef.current;
+    if (viewEl === null || toolbarEl === null) return;
+    const updateToolbarLayout = () => {
+      const left = Number.parseFloat(getComputedStyle(toolbarEl).left) || 12;
+      const available = Math.max(0, viewEl.clientWidth - left * 2);
+      toolbarEl.dataset.compact = 'false';
+      toolbarEl.dataset.stacked = 'false';
+      if (toolbarEl.scrollWidth <= available) return;
+      toolbarEl.dataset.compact = 'true';
+      if (toolbarEl.scrollWidth > available) {
+        toolbarEl.dataset.stacked = 'true';
+      }
+    };
+    const observer = new ResizeObserver(updateToolbarLayout);
+    observer.observe(viewEl);
+    updateToolbarLayout();
+    return () => observer.disconnect();
+  }, [
+    running,
+    hasTimeControls,
+    hasWrench,
+    hasElectricalProbe,
+    showStartRun,
+    showAudio,
+    showSnapButton,
+    showPathKinds,
+    paused,
+    muted,
+    toolbarExtraItems.length,
+  ]);
   return (
     <section
       ref={sectionRef}
@@ -2449,6 +2836,34 @@ function Workbench({
           event.preventDefault();
           setPendingWire(undefined);
           setSelectedWire(undefined);
+          return;
+        }
+        if (tool === 'path' && !disabled && !event.defaultPrevented) {
+          const target = event.target;
+          const inField =
+            target instanceof HTMLElement &&
+            (target.matches('input,textarea,select') || target.isContentEditable);
+          if (!inField) {
+            if (event.key === 'Enter' && pathDraftCount >= 2) {
+              event.preventDefault();
+              viewport.current?.finishPathDraft(false);
+              return;
+            }
+            if (event.key === 'Backspace' && pathDraftCount > 0) {
+              event.preventDefault();
+              viewport.current?.popPathDraftPoint();
+              return;
+            }
+            if (event.key === 'Escape' && pathDraftCount > 0) {
+              event.preventDefault();
+              viewport.current?.cancelPathDraft();
+              return;
+            }
+          }
+        }
+        if (event.key === 'Escape' && !event.defaultPrevented && selectedPathId !== undefined) {
+          event.preventDefault();
+          setSelectedPathId(undefined);
           return;
         }
         if (
@@ -2478,7 +2893,7 @@ function Workbench({
           event.metaKey ||
           event.shiftKey ||
           disabled ||
-          (selectedWire === undefined && activeId === undefined) ||
+          (selectedWire === undefined && activeId === undefined && selectedPathId === undefined) ||
           viewport.current?.isTransforming()
         )
           return;
@@ -2491,6 +2906,7 @@ function Workbench({
         event.preventDefault();
         if (event.repeat) return;
         if (selectedWire !== undefined) removeWire(selectedWire);
+        else if (selectedPathId !== undefined) removePath(selectedPathId);
         else if (activeId !== undefined) remove(activeId);
       }}
       onKeyUp={(event) => {
@@ -2499,11 +2915,14 @@ function Workbench({
       }}
     >
       <div className="mica-scene3d-main">
-        <div className="mica-scene3d-view">
-          <div className="mica-scene3d-canvas" ref={viewportHost} />
+        <div className="mica-scene3d-view" ref={viewRef}>
+          <div className="mica-scene3d-canvas" ref={viewportHost} tabIndex={-1} />
           <div
+            ref={toolbarRef}
             role="toolbar"
             aria-label="3D 场景工具"
+            data-compact="false"
+            data-stacked="false"
             className="mica-wb-toolbar mica-scene3d-tools"
           >
             {options.startRun !== undefined && (
@@ -2522,30 +2941,28 @@ function Workbench({
                     <>
                       <button
                         type="button"
+                        aria-label={paused ? '继续' : '暂停'}
                         title={paused ? '继续仿真' : '暂停仿真'}
                         onClick={() => action(paused ? controls.resume : controls.pause)}
                         disabled={busy}
                       >
                         <Icon name={paused ? 'debug-continue' : 'debug-pause'} />
-                        {paused ? '继续' : '暂停'}
+                        <span className="mica-scene3d-mode-label">{paused ? '继续' : '暂停'}</span>
                       </button>
                       <button
                         type="button"
+                        aria-label="单步"
                         title="单步推进 1 步（Shift+点击 推进 10 步）"
                         onClick={(event) => action(() => controls.step(event.shiftKey ? 10 : 1))}
                         disabled={busy}
                       >
                         <Icon name="debug-step-over" />
-                        单步
+                        <span className="mica-scene3d-mode-label">单步</span>
                       </button>
-                      <select
-                        className="mica-scene3d-speed-select"
-                        aria-label="仿真倍速"
-                        title="调整仿真时间倍速"
-                        value={String(timeScale)}
+                      <SpeedPicker
+                        value={timeScale}
                         disabled={busy}
-                        onChange={(event) => {
-                          const next = Number(event.currentTarget.value);
+                        onSelect={(next) => {
                           setError(undefined);
                           try {
                             controls.setTimeScale(next);
@@ -2553,27 +2970,36 @@ function Workbench({
                             report(cause);
                           }
                         }}
-                      >
-                        <option value="0.1">0.1×</option>
-                        <option value="0.25">0.25×</option>
-                        <option value="0.5">0.5×</option>
-                        <option value="1">1×</option>
-                      </select>
+                      />
                     </>
                   )}
                   {running && (
                     <button
                       type="button"
+                      aria-label="重启"
                       title="重启仿真"
                       onClick={() => action(() => controls.start(true))}
                       disabled={busy}
                     >
                       <Icon name="debug-restart" />
-                      重启
+                      <span className="mica-scene3d-mode-label">重启</span>
+                    </button>
+                  )}
+                  {running && options.audio !== undefined && (
+                    <button
+                      type="button"
+                      title={muted ? '取消静音' : '静音'}
+                      aria-label={muted ? '取消静音' : '静音'}
+                      aria-pressed={muted}
+                      onClick={() => controls.setMuted(!muted)}
+                      disabled={busy}
+                    >
+                      <Icon name={muted ? 'mute' : 'unmute'} />
+                      <span className="mica-scene3d-mode-label">{muted ? '已静音' : '声音'}</span>
                     </button>
                   )}
                 </div>
-                <span className="mica-wb-toolbar-divider" />
+                <span className="mica-wb-toolbar-divider mica-scene3d-tools-divider" />
               </>
             )}
             <div className="mica-wb-tools-inline">
@@ -2653,6 +3079,30 @@ function Workbench({
                   </button>
                 </>
               )}
+              {!running && tool === 'path' && (
+                <>
+                  <span className="mica-wb-toolbar-divider" />
+                  <div className="mica-scene3d-path-kinds" role="group" aria-label="铺设类型">
+                    {(
+                      [
+                        { kind: 'magnetic', label: '电磁线' },
+                        { kind: 'tape', label: '循迹线' },
+                        { kind: 'wall', label: '围墙' },
+                      ] as const
+                    ).map(({ kind, label: kindText }) => (
+                      <button
+                        key={kind}
+                        type="button"
+                        aria-pressed={pathToolKind === kind}
+                        disabled={busy || placing !== undefined}
+                        onClick={() => setPathToolKind(kind)}
+                      >
+                        {kindText}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
               {toolbarExtraItems.map((item) => (
                 <button
                   type="button"
@@ -2666,7 +3116,9 @@ function Workbench({
                   }}
                 >
                   {item.icon !== undefined && <Icon name={item.icon} />}
-                  <span className="mica-scene3d-tool-label">{item.title}</span>
+                  <span className={item.icon === undefined ? undefined : 'mica-scene3d-tool-label'}>
+                    {item.title}
+                  </span>
                 </button>
               ))}
             </div>
@@ -2718,6 +3170,22 @@ function Workbench({
                         : '仅贴合位姿'}
               </span>
               <span className="mica-scene3d-snap-hint">Shift 临时切换</span>
+            </div>
+          )}
+          {!running && tool === 'path' && placing === undefined && snapStatus === undefined && (
+            <div className="mica-scene3d-snap-status" role="status">
+              <strong>
+                {pathToolKind === 'magnetic'
+                  ? '电磁线'
+                  : pathToolKind === 'tape'
+                    ? '循迹线'
+                    : '围墙'}
+              </strong>
+              <span>
+                {pathDraftCount > 0
+                  ? `已落 ${pathDraftCount} 点 · 单击继续 · 双击/Enter 完成 · 回到起点闭合 · Shift 45° · Backspace 退回 · Esc 取消`
+                  : '在地面或坡道单击落点 · 双击/Enter 完成 · 回到起点闭合 · Shift 45°'}
+              </span>
             </div>
           )}
           {calloutPoint !== undefined && callout !== undefined && (
@@ -3030,10 +3498,22 @@ function Workbench({
                               </button>
                             </div>
                           </>
+                        ) : activePath !== undefined ? (
+                          <ScenePathPanel
+                            path={activePath}
+                            disabled={disabled || placing !== undefined}
+                            onChange={updatePath}
+                            onDelete={() => removePath(activePath.id)}
+                            onDeselect={() => setSelectedPathId(undefined)}
+                          />
                         ) : activeId === undefined ? (
                           tool === 'wire' ? (
                             <p className="mica-scene3d-inspector-hint">
                               点击触点开始接线 · 点击导线选中 · Delete 删除
+                            </p>
+                          ) : tool === 'path' ? (
+                            <p className="mica-scene3d-inspector-hint">
+                              选择铺设类型后在地面或坡道单击落点，双击或按 Enter 完成。
                             </p>
                           ) : (
                             <ScenePhysicsPanel
@@ -3400,8 +3880,10 @@ function Workbench({
                   <ObjectTree
                     document={document}
                     selected={activeId}
+                    selectedPathId={activePath?.id}
                     label={label}
                     select={select}
+                    selectPath={selectPath}
                     inspect={() => controls.openContainer('mica.inspector')}
                   />
                 )}

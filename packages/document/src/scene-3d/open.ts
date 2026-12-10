@@ -29,6 +29,9 @@ import {
   type Scene3DInstance,
   type Scene3DMount,
   type Scene3DOpenResult,
+  type Scene3DPath,
+  type Scene3DPathKind,
+  type Scene3DPathMagneticOptions,
   type Scene3DPhysicsConfig,
   type Scene3DPose,
   type Scene3DWaypoint,
@@ -74,7 +77,7 @@ export function openScene3D(input: unknown, bodies?: Scene3DBodyRegistry): Scene
 
   forbidUnknownFields(
     value,
-    ['version', 'physics', 'dependencies', 'instances', 'mounts', 'connections'],
+    ['version', 'physics', 'dependencies', 'instances', 'mounts', 'connections', 'paths'],
     [],
     diagnostics,
   );
@@ -90,6 +93,9 @@ export function openScene3D(input: unknown, bodies?: Scene3DBodyRegistry): Scene
   const instances = readCollection(value, 'instances', diagnostics, readInstance);
   const mounts = readCollection(value, 'mounts', diagnostics, readMount);
   const connections = readCollection(value, 'connections', diagnostics, readConnection);
+  const paths = hasOwn(value, 'paths')
+    ? readCollection(value, 'paths', diagnostics, readScenePath)
+    : undefined;
   if (dependencies === undefined || diagnostics.length > 0 || physicsDiagnostics.length > 0) {
     return { ok: false, diagnostics: [...diagnostics, ...physicsDiagnostics] };
   }
@@ -101,6 +107,7 @@ export function openScene3D(input: unknown, bodies?: Scene3DBodyRegistry): Scene
     instances,
     mounts,
     connections,
+    ...(paths === undefined ? {} : { paths }),
   });
   return { ok: true, document, diagnostics: validateScene3D(document, bodies) };
 }
@@ -634,4 +641,220 @@ function readPhysicsField(
 
 function finite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
+}
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+function readPointListField(
+  value: Record<string, unknown>,
+  key: string,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+  required: boolean,
+): readonly (readonly [number, number, number])[] | undefined {
+  if (!hasOwn(value, key)) {
+    if (required) {
+      report(diagnostics, 'schema/missing-field', `Field "${key}" is required.`, [...path, key]);
+    }
+    return undefined;
+  }
+  const raw = readArrayField(value, key, path, diagnostics);
+  if (raw === undefined) return undefined;
+  const fieldPath = [...path, key];
+  if (raw.length < 2) {
+    report(
+      diagnostics,
+      'schema/invalid-value',
+      `Field "${key}" must contain at least 2 3D points.`,
+      fieldPath,
+    );
+    return undefined;
+  }
+  const points: (readonly [number, number, number])[] = [];
+  raw.forEach((entry, index) => {
+    const ptPath = [...fieldPath, String(index)];
+    if (
+      !Array.isArray(entry) ||
+      entry.length !== 3 ||
+      !finite(entry[0]) ||
+      !finite(entry[1]) ||
+      !finite(entry[2])
+    ) {
+      report(
+        diagnostics,
+        'schema/invalid-value',
+        'Expected three finite millimetre coordinates.',
+        ptPath,
+      );
+      return;
+    }
+    points.push([entry[0], entry[1], entry[2]]);
+  });
+  return points.length === raw.length ? points : undefined;
+}
+
+function readPositiveNumberField(
+  value: Record<string, unknown>,
+  key: string,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+): number | undefined {
+  if (!hasOwn(value, key)) return undefined;
+  const raw = value[key];
+  if (!finite(raw) || raw <= 0) {
+    report(
+      diagnostics,
+      'schema/invalid-value',
+      `Field "${key}" must be a positive finite number.`,
+      [...path, key],
+    );
+    return undefined;
+  }
+  return raw;
+}
+
+function readBooleanField(
+  value: Record<string, unknown>,
+  key: string,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+): boolean | undefined {
+  if (!hasOwn(value, key)) return undefined;
+  const raw = value[key];
+  if (typeof raw !== 'boolean') {
+    report(diagnostics, 'schema/invalid-type', `Field "${key}" must be a boolean.`, [...path, key]);
+    return undefined;
+  }
+  return raw;
+}
+
+function readScenePath(
+  value: Record<string, unknown>,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+): Scene3DPath | undefined {
+  forbidUnknownFields(
+    value,
+    [
+      'id',
+      'name',
+      'kind',
+      'pointsMm',
+      'closed',
+      'smooth',
+      'sampledPointsMm',
+      'widthMm',
+      'heightMm',
+      'thicknessMm',
+      'color',
+      'reflectance',
+      'magnetic',
+    ],
+    path,
+    diagnostics,
+  );
+  const id = readStringField(value, 'id', path, diagnostics, true, { nonEmpty: true });
+  const name = hasOwn(value, 'name')
+    ? readStringField(value, 'name', path, diagnostics, false, { nonEmpty: true })
+    : undefined;
+  const kindRaw = readStringField(value, 'kind', path, diagnostics, true, { nonEmpty: true });
+  let kind: Scene3DPathKind | undefined;
+  if (kindRaw !== undefined) {
+    if (kindRaw === 'magnetic' || kindRaw === 'tape' || kindRaw === 'wall') {
+      kind = kindRaw;
+    } else {
+      report(
+        diagnostics,
+        'schema/invalid-value',
+        `Unknown path kind "${kindRaw}"; expected "magnetic", "tape", or "wall".`,
+        [...path, 'kind'],
+      );
+    }
+  }
+  const pointsMm = readPointListField(value, 'pointsMm', path, diagnostics, true);
+  const sampledPointsMm = readPointListField(value, 'sampledPointsMm', path, diagnostics, false);
+  const closed = readBooleanField(value, 'closed', path, diagnostics);
+  const smooth = readBooleanField(value, 'smooth', path, diagnostics);
+  const widthMm = readPositiveNumberField(value, 'widthMm', path, diagnostics);
+  const heightMm = readPositiveNumberField(value, 'heightMm', path, diagnostics);
+  const thicknessMm = readPositiveNumberField(value, 'thicknessMm', path, diagnostics);
+
+  let color: string | undefined;
+  if (hasOwn(value, 'color')) {
+    const rawColor = readStringField(value, 'color', path, diagnostics, false);
+    if (rawColor !== undefined) {
+      if (!HEX_COLOR_RE.test(rawColor)) {
+        report(
+          diagnostics,
+          'schema/invalid-value',
+          'Field "color" must be a 6-digit hex color "#rrggbb".',
+          [...path, 'color'],
+        );
+      } else {
+        color = rawColor;
+      }
+    }
+  }
+
+  let reflectance: number | undefined;
+  if (hasOwn(value, 'reflectance')) {
+    const raw = value['reflectance'];
+    if (!finite(raw) || raw < 0 || raw > 1) {
+      report(
+        diagnostics,
+        'schema/invalid-value',
+        'Field "reflectance" must be a finite number in [0, 1].',
+        [...path, 'reflectance'],
+      );
+    } else {
+      reflectance = raw;
+    }
+  }
+
+  let magnetic: Scene3DPathMagneticOptions | undefined;
+  if (hasOwn(value, 'magnetic')) {
+    const magPath = [...path, 'magnetic'];
+    const magRaw = readObjectField(value, 'magnetic', path, diagnostics);
+    if (magRaw !== undefined) {
+      forbidUnknownFields(magRaw, ['channel', 'currentA'], magPath, diagnostics);
+      const channel = hasOwn(magRaw, 'channel')
+        ? readStringField(magRaw, 'channel', magPath, diagnostics, false, { nonEmpty: true })
+        : undefined;
+      let currentA: number | undefined;
+      if (hasOwn(magRaw, 'currentA')) {
+        const raw = magRaw['currentA'];
+        if (!finite(raw)) {
+          report(
+            diagnostics,
+            'schema/invalid-value',
+            'Magnetic currentA must be a finite number.',
+            [...magPath, 'currentA'],
+          );
+        } else {
+          currentA = raw;
+        }
+      }
+      magnetic = {
+        ...(channel === undefined ? {} : { channel }),
+        ...(currentA === undefined ? {} : { currentA }),
+      };
+    }
+  }
+
+  if (id === undefined || kind === undefined || pointsMm === undefined) return undefined;
+  return {
+    id,
+    ...(name === undefined ? {} : { name }),
+    kind,
+    pointsMm,
+    ...(closed === undefined ? {} : { closed }),
+    ...(smooth === undefined ? {} : { smooth }),
+    ...(sampledPointsMm === undefined ? {} : { sampledPointsMm }),
+    ...(widthMm === undefined ? {} : { widthMm }),
+    ...(heightMm === undefined ? {} : { heightMm }),
+    ...(thicknessMm === undefined ? {} : { thicknessMm }),
+    ...(color === undefined ? {} : { color }),
+    ...(reflectance === undefined ? {} : { reflectance }),
+    ...(magnetic === undefined ? {} : { magnetic }),
+  };
 }

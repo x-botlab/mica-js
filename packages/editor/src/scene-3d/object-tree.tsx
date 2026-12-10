@@ -1,21 +1,27 @@
 import { useState, type ReactNode } from 'react';
-import type { Scene3DDocument } from '@mica-js/document/scene-3d';
+import type { Scene3DDocument, Scene3DPath } from '@mica-js/document/scene-3d';
 import { Icon } from '../fused/parts/activity-bar-part';
+import { pathKindLabel } from './path-panel';
 
 export function ObjectTree({
   document,
   selected,
+  selectedPathId,
   label,
   select,
+  selectPath,
   inspect,
 }: {
   readonly document: Scene3DDocument;
   readonly selected: string | undefined;
+  readonly selectedPathId?: string | undefined;
   readonly label: (id: string) => string;
   readonly select: (id: string) => void;
+  readonly selectPath?: ((id: string) => void) | undefined;
   readonly inspect: () => void;
 }) {
   const { roots, children } = sceneHierarchy(document);
+  const paths: readonly Scene3DPath[] = document.paths ?? [];
 
   function renderInstance(id: string): ReactNode {
     const name = label(id);
@@ -65,7 +71,7 @@ export function ObjectTree({
     <ul className="mica-scene3d-tree" aria-label="场景层级">
       <Branch
         name="世界"
-        expandable={roots.length > 0}
+        expandable={roots.length > 0 || paths.length > 0}
         row={
           <span className="mica-scene3d-tree-frame" title="世界坐标系">
             <Icon name="globe" />
@@ -73,12 +79,31 @@ export function ObjectTree({
           </span>
         }
       >
-        {roots.length === 0 ? (
+        {roots.length === 0 && paths.length === 0 ? (
           <li>
             <span className="mica-scene3d-tree-empty">场景中没有器件</span>
           </li>
         ) : (
-          roots.map(renderInstance)
+          <>
+            {roots.map(renderInstance)}
+            {paths.map((path, index) => {
+              const title = path.name?.trim() || `${pathKindLabel(path.kind)} ${index + 1}`;
+              return (
+                <li key={`path:${path.id}`}>
+                  <button
+                    type="button"
+                    className="mica-scene3d-row"
+                    aria-pressed={selectedPathId === path.id}
+                    onClick={() => selectPath?.(path.id)}
+                    onDoubleClick={inspect}
+                  >
+                    <Icon name="edit" />
+                    {title}
+                  </button>
+                </li>
+              );
+            })}
+          </>
         )}
       </Branch>
     </ul>

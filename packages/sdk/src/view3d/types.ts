@@ -6,6 +6,24 @@ import type {
   UnifiedDeviceManifest,
 } from '@mica-js/document/fused';
 import type { Scene3DDocument, Scene3DMount, Scene3DPose } from '@mica-js/document/scene-3d';
+import type {
+  WidgetAudioApi,
+  WidgetAudioEndReason,
+  WidgetAudioEnded,
+  WidgetAudioFormat,
+  WidgetAudioRampOptions,
+  WidgetAudioState,
+  WidgetAudioStopOptions,
+  WidgetAudioStream,
+  WidgetAudioStreamOptions,
+  WidgetAudioStreamState,
+  WidgetAudioStreamStatus,
+  WidgetAudioTone,
+  WidgetAudioToneOptions,
+  WidgetAudioVoice,
+  WidgetAudioVoiceSettings,
+  WidgetOscillatorType,
+} from '@mica-js/widget/author';
 import type { RuntimeModelClient } from '../fused/models.js';
 import type { ProgramSources } from '../fused/program.js';
 import type { DiskReader, ResourceResolver } from '../fused/properties.js';
@@ -431,8 +449,41 @@ export interface View3DContext {
   addControl(control: View3DControl): View3DControlHandle;
 }
 
+export type {
+  WidgetAudioEndReason as View3DAudioEndReason,
+  WidgetAudioEnded as View3DAudioEnded,
+  WidgetAudioFormat as View3DAudioFormat,
+  WidgetAudioRampOptions as View3DAudioRampOptions,
+  WidgetAudioState as View3DAudioState,
+  WidgetAudioStopOptions as View3DAudioStopOptions,
+  WidgetAudioStreamOptions as View3DAudioStreamOptions,
+  WidgetAudioStreamState as View3DAudioStreamState,
+  WidgetAudioStreamStatus as View3DAudioStreamStatus,
+  WidgetAudioTone as View3DAudioTone,
+  WidgetAudioToneOptions as View3DAudioToneOptions,
+  WidgetAudioVoice as View3DAudioVoice,
+  WidgetAudioVoiceSettings as View3DAudioVoiceSettings,
+  WidgetOscillatorType as View3DOscillatorType,
+};
+
+export interface View3DAudioStream extends Omit<WidgetAudioStream, 'onDrain' | 'onStatus'> {
+  readonly onDidDrain: Event<void>;
+  readonly onDidChangeStatus: Event<WidgetAudioStreamStatus>;
+}
+
+/** Per-instance runtime audio API matching 2D fused widgets (standard stereo output). */
+export interface View3DAudio extends Omit<WidgetAudioApi, 'onStateChange' | 'createStream'> {
+  readonly onDidChangeState: Event<WidgetAudioState>;
+  createStream(options: WidgetAudioStreamOptions): View3DAudioStream;
+}
+
+export interface View3DAudioHandle extends Disposable {
+  readonly audio: View3DAudio;
+}
+
 export interface View3DInitializeContext {
   readonly model: RuntimeModelClient | undefined;
+  readonly audio: View3DAudio;
   track(subscription: Disposable): void;
 }
 
@@ -499,6 +550,7 @@ export interface View3DSessionOptions<S extends View3DRenderScene> {
   readonly resolveResource?: ResourceResolver;
   readonly readDisk?: DiskReader;
   readonly programs?: ProgramSources;
+  readonly openAudio?: (instanceId: string) => View3DAudioHandle | Promise<View3DAudioHandle>;
   readonly onDiagnostic?: (error: Error) => void;
 }
 

@@ -1,4 +1,5 @@
 export { createScene3DWorkbench } from './workbench';
+export type { Scene3DAudioControls, Scene3DAudioOptions } from './audio';
 export type {
   Scene3DCommandMap,
   Scene3DElectricalFault,

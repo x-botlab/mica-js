@@ -192,6 +192,41 @@ export function resolveScene3DPhysics(config?: Scene3DPhysicsConfig): ResolvedSc
   };
 }
 
+export type Scene3DPathKind = 'magnetic' | 'tape' | 'wall';
+
+export interface Scene3DPathMagneticOptions {
+  /** Magnetic channel (defaults to `'ac'`). */
+  readonly channel?: string;
+  /** Carrying current in Amperes (defaults to `1.0`). */
+  readonly currentA?: number;
+}
+
+export interface Scene3DPath {
+  readonly id: string;
+  readonly name?: string;
+  readonly kind: Scene3DPathKind;
+  /** World-space Mica control points `[x, y, z]` (mm); at least 2 points. */
+  readonly pointsMm: readonly (readonly [number, number, number])[];
+  /** Closes back to the first control point (defaults to `false`). */
+  readonly closed?: boolean;
+  /** Applies Catmull-Rom curve smoothing (defaults to `true` for magnetic/tape, `false` for wall). */
+  readonly smooth?: boolean;
+  /** Optional pre-draped 3D surface polyline (mm) computed by the editor across ramps/terrains. */
+  readonly sampledPointsMm?: readonly (readonly [number, number, number])[];
+  /** Optical tape width in mm (used when `kind === 'tape'`, defaults to `20`). */
+  readonly widthMm?: number;
+  /** Wall height in mm (used when `kind === 'wall'`, defaults to `100`). */
+  readonly heightMm?: number;
+  /** Wall thickness in mm (used when `kind === 'wall'`, defaults to `12`). */
+  readonly thicknessMm?: number;
+  /** `#rrggbb` color override. */
+  readonly color?: string;
+  /** Diffuse reflectance `[0, 1]` override for `tape`. */
+  readonly reflectance?: number;
+  /** Magnetic field config (active by default for `magnetic`, opt-in for `tape`). */
+  readonly magnetic?: Scene3DPathMagneticOptions;
+}
+
 export interface Scene3DDocument {
   readonly version: typeof SCENE_3D_VERSION;
   readonly physics?: Scene3DPhysicsConfig;
@@ -199,6 +234,7 @@ export interface Scene3DDocument {
   readonly instances: readonly Scene3DInstance[];
   readonly mounts: readonly Scene3DMount[];
   readonly connections: readonly Scene3DConnection[];
+  readonly paths?: readonly Scene3DPath[];
 }
 
 export interface Scene3DDiagnostic extends Pick<

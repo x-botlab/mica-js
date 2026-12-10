@@ -1,4 +1,4 @@
-import type { Scene3DPose } from '@mica-js/document/scene-3d';
+import { sampleScene3DPathPoints, type Scene3DPose } from '@mica-js/document/scene-3d';
 import type { ModelCameraFormat } from '@mica-js/sdk/fused';
 import {
   PhysicsRuntimeError,
@@ -990,6 +990,66 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
   for (const instance of document.instances) {
     if (mountsByChild.has(instance.id)) continue;
     emitInstance(worldbodyLines, '    ', instance.id, instance.pose ?? IDENTITY_POSE, true);
+  }
+
+  for (const path of document.paths ?? []) {
+    if (path.kind === 'magnetic' || path.magnetic !== undefined) {
+      magneticPaths.push({
+        instanceId: '__scene__',
+        pathId: path.id,
+        bodyMjName: 'world',
+        channel: path.magnetic?.channel ?? 'ac',
+        pointsMm: sampleScene3DPathPoints(path),
+        closed: Boolean(path.closed),
+        currentA: path.magnetic?.currentA ?? 1.0,
+      });
+    }
+    if (path.kind === 'wall') {
+      const pts = sampleScene3DPathPoints(path);
+      if (pts.length < 2) continue;
+      const hMm = path.heightMm ?? 100;
+      const tMm = path.thicknessMm ?? 12;
+      const color = path.color ?? '#64748b';
+      const segCount = path.closed ? pts.length : pts.length - 1;
+      for (let i = 0; i < segCount; i += 1) {
+        const a = pts[i]!;
+        const b = pts[(i + 1) % pts.length]!;
+        const dx = b[0] - a[0];
+        const dz = b[2] - a[2];
+        const len = Math.hypot(dx, dz);
+        if (len < 1) continue;
+        const mx = (a[0] + b[0]) * 0.5;
+        const mz = (a[2] + b[2]) * 0.5;
+        const minY = Math.min(a[1], b[1]);
+        const maxY = Math.max(a[1], b[1]) + hMm;
+        const my = (minY + maxY) * 0.5;
+        const halfH = (maxY - minY) * 0.5;
+        const yaw = Math.atan2(dx, dz);
+        const orientation: QuaternionXyzw = [0, Math.sin(yaw * 0.5), 0, Math.cos(yaw * 0.5)];
+        const hJ: readonly [number, number, number] = [
+          (tMm * 0.5) / 1000,
+          ((len + tMm) * 0.5) / 1000,
+          halfH / 1000,
+        ];
+        const mjPose = micaPoseToMujoco({ positionMm: [mx, my, mz], orientation });
+        const geomName = nextName('wall', `${path.id}_${i}`);
+        worldbodyLines.push(
+          `    <geom name="${escapeXml(geomName)}" type="box" size="${fmtVec(hJ)}" pos="${fmtVec(mjPose.positionM)}" quat="${fmtQuatWxyz(mjPose.orientation)}" condim="3" friction="0.6 0.005 0.0001" />`,
+        );
+        cameraGeoms.push({
+          geomMjName: geomName,
+          bodyMjName: 'world',
+          shape: { kind: 'box', halfExtentsJ: hJ },
+          boundRadiusM: Math.hypot(hJ[0], hJ[1], hJ[2]),
+          centerOffsetJ: [0, 0, 0],
+        });
+        opticalSurfaces.push({
+          geomMjName: geomName,
+          isZAligned: false,
+          surface: { color },
+        });
+      }
+    }
   }
 
   const equalityLines: string[] = [];
