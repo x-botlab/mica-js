@@ -32,7 +32,7 @@ function hasActiveSensorDebug(req: PhysicsSensorDebugRequest | undefined): boole
 }
 
 /**
- * Adapts a `Scene3DReplayBundle` (RFC 0033 v1) to the workbench `Scene3DRun` contract so the
+ * Adapts a `Scene3DReplayBundle` (RFC 0035 v1) to the workbench `Scene3DRun` contract so the
  * read-only 3D workbench can scrub, step, play back, and inspect recorded trajectories.
  */
 export function createScene3DReplayRun(

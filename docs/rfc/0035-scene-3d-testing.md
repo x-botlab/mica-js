@@ -176,7 +176,7 @@ bench.physics.body('chassis', 'frame').applyWrench({ forceN: [0, 0, 1.2], durati
 await bench.advanceFor(seconds(2.2));
 ```
 
-全字段回放包示例见 [0033-scene-3d-replay.json](./examples/0033-scene-3d-replay.json)。
+全字段回放包示例见 [0035-scene-3d-replay.json](./examples/0035-scene-3d-replay.json)。
 
 ## 范围
 

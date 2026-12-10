@@ -387,7 +387,7 @@ function validateSensorDebugSnapshot(
 }
 
 /**
- * Parses and validates a version-1 Scene3D replay bundle (RFC 0033).
+ * Parses and validates a version-1 Scene3D replay bundle (RFC 0035).
  * Rejects unknown versions or malformed structures with `Scene3DReplayError`
  * (`code: 'testing/unsupported-replay-version'`).
  */

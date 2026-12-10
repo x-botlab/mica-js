@@ -15,9 +15,9 @@ import {
 } from './index.js';
 
 describe('Scene3D replay schema, validation, and interpolation', () => {
-  it('parses and round-trips docs/rfc/examples/0033-scene-3d-replay.json', async () => {
+  it('parses and round-trips docs/rfc/examples/0035-scene-3d-replay.json', async () => {
     const examplePath = fileURLToPath(
-      new URL('../../../../docs/rfc/examples/0033-scene-3d-replay.json', import.meta.url),
+      new URL('../../../../docs/rfc/examples/0035-scene-3d-replay.json', import.meta.url),
     );
     const raw = await readFile(examplePath, 'utf8');
     const bundle = parseScene3DReplayBundle(raw);
@@ -62,7 +62,7 @@ describe('Scene3D replay schema, validation, and interpolation', () => {
 
   it('rejects unsupported versions and malformed bundles with Scene3DReplayError', async () => {
     const examplePath = fileURLToPath(
-      new URL('../../../../docs/rfc/examples/0033-scene-3d-replay.json', import.meta.url),
+      new URL('../../../../docs/rfc/examples/0035-scene-3d-replay.json', import.meta.url),
     );
     const base = parseScene3DReplayBundle(await readFile(examplePath, 'utf8'));
 
