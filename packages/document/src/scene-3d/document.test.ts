@@ -6,7 +6,9 @@ import {
   openScene3DSession,
   prepareScene3DRun,
   resolveScene3DPhysics,
+  sampleScene3DPathPoints,
   SCENE_3D_VERSION,
+  smoothScene3DPathPoints,
 } from './index';
 import type { Scene3DDocument, Scene3DOpenResult } from './index';
 
@@ -629,6 +631,119 @@ describe('module scene document', () => {
         { code: 'physics/invalid-config', pointer: '/physics/geoOrigin/lonDeg' },
         { code: 'physics/invalid-config', pointer: '/physics/geoOrigin/altM' },
         { code: 'physics/invalid-config', pointer: '/physics/earthMagneticFieldUt' },
+      ],
+    });
+  });
+
+  it('validates and samples scene paths (magnetic, tape, wall) including closed smooth curves', () => {
+    const valid = openScene3D({
+      ...empty,
+      paths: [
+        {
+          id: 'em-track',
+          name: '电磁引导线',
+          kind: 'magnetic',
+          pointsMm: [
+            [-200, 1, -200],
+            [200, 1, -200],
+            [200, 1, 200],
+            [-200, 1, 200],
+          ],
+          closed: true,
+          smooth: true,
+          magnetic: { channel: 'ac', currentA: 2.5 },
+        },
+        {
+          id: 'tape-1',
+          kind: 'tape',
+          pointsMm: [
+            [-100, 0, 0],
+            [0, 35, 0],
+            [100, 0, 0],
+          ],
+          sampledPointsMm: [
+            [-100, 0.6, 0],
+            [-50, 18.1, 0],
+            [0, 35.6, 0],
+            [50, 18.1, 0],
+            [100, 0.6, 0],
+          ],
+          widthMm: 22,
+          color: '#111111',
+          reflectance: 0.08,
+          magnetic: { currentA: 1.0 },
+        },
+        {
+          id: 'wall-1',
+          kind: 'wall',
+          pointsMm: [
+            [-300, 0, -300],
+            [300, 0, -300],
+          ],
+          heightMm: 120,
+          thicknessMm: 15,
+          color: '#475569',
+        },
+      ],
+    });
+    expect(valid).toMatchObject({ ok: true, diagnostics: [] });
+    const doc = documentOf(valid);
+    expect(doc.paths).toHaveLength(3);
+
+    const smoothed = smoothScene3DPathPoints(doc.paths![0]!.pointsMm, true, 40);
+    expect(smoothed.length).toBeGreaterThan(20);
+    expect(sampleScene3DPathPoints(doc.paths![1]!)).toEqual(doc.paths![1]!.sampledPointsMm);
+    expect(sampleScene3DPathPoints(doc.paths![2]!)).toEqual(doc.paths![2]!.pointsMm);
+
+    const duplicate = openScene3D({
+      ...empty,
+      paths: [
+        {
+          id: 'dup-path',
+          kind: 'magnetic',
+          pointsMm: [
+            [0, 0, 0],
+            [100, 0, 0],
+          ],
+        },
+        {
+          id: 'dup-path',
+          kind: 'wall',
+          pointsMm: [
+            [0, 0, 50],
+            [100, 0, 50],
+          ],
+        },
+      ],
+    });
+    expect(duplicate).toMatchObject({
+      ok: true,
+      diagnostics: [{ code: 'document/duplicate-id', pointer: '/paths/1/id' }],
+    });
+
+    const invalid = openScene3D({
+      ...empty,
+      paths: [
+        {
+          id: 'bad',
+          kind: 'laser' as unknown as 'magnetic',
+          pointsMm: [[0, 0, 0]],
+          widthMm: -5,
+          color: 'red',
+          reflectance: 2,
+          magnetic: { currentA: Number.NaN },
+        },
+      ],
+    });
+    expect(invalid).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'schema/invalid-value', pointer: '/paths/0/kind' },
+        { code: 'schema/invalid-value', pointer: '/paths/0/pointsMm' },
+        { code: 'schema/invalid-value', pointer: '/paths/0/widthMm' },
+        { code: 'schema/invalid-value', pointer: '/paths/0/color' },
+        { code: 'schema/invalid-value', pointer: '/paths/0/reflectance' },
+        { code: 'schema/invalid-value', pointer: '/paths/0/magnetic/currentA' },
       ],
     });
   });

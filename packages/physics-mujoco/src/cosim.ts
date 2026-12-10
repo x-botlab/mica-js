@@ -24,35 +24,20 @@ import {
   type PhysicsSensorDebugSnapshot,
   type PhysicsWorld,
   type PhysicsWorldPoseFrame,
+  type Scene3DElectricalFault,
+  type Scene3DElectricalPinState,
+  type Scene3DElectricalSnapshot,
   type View3DPlacement,
   type View3DRasterTexture,
 } from '@mica-js/sdk/view3d';
 import { createMujocoPhysicsEngine } from './engine.js';
 import { compileSceneToMjcf } from './mjcf.js';
 
+export type { Scene3DElectricalFault, Scene3DElectricalPinState, Scene3DElectricalSnapshot };
+
 export interface Scene3DBodyRef {
   readonly instanceId: string;
   readonly bodyId: string;
-}
-
-export interface Scene3DElectricalPinState {
-  readonly instanceId: string;
-  readonly pin: string;
-  readonly voltage: number | null;
-  readonly level: 'low' | 'high' | 'unknown';
-  readonly status: 'valid' | 'floating';
-}
-
-export interface Scene3DElectricalFault {
-  readonly code: string;
-  readonly message: string;
-  readonly instanceId?: string;
-}
-
-export interface Scene3DElectricalSnapshot {
-  readonly simTimeMs: number;
-  readonly pins: readonly Scene3DElectricalPinState[];
-  readonly faults: readonly Scene3DElectricalFault[];
 }
 
 export interface Scene3DCoSimulationOptions {

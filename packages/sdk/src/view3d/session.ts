@@ -5,6 +5,9 @@ import type { Scene3DDocument, Scene3DInstance, Scene3DMount } from '@mica-js/do
 import { openDevicePackage, type VerifiedPackage } from '../fused/package.js';
 import { resolveInstanceProperties } from '../fused/properties.js';
 import type {
+  View3DAudio,
+  View3DAudioStream,
+  View3DAudioTone,
   View3DInstance,
   View3DModule,
   View3DPlacement,
@@ -13,6 +16,48 @@ import type {
   View3DSessionOptions,
 } from './types.js';
 import { createRegistration, verifyReferences } from './registration.js';
+
+const NOOP_DISPOSABLE = { dispose() {} };
+
+function createUnavailableView3DAudio(): View3DAudio {
+  const ended = Promise.resolve({ reason: 'unavailable' as const });
+  return {
+    state: 'unavailable',
+    onDidChangeState: () => NOOP_DISPOSABLE,
+    tone(): View3DAudioTone {
+      return {
+        id: 'unavailable',
+        ended,
+        set() {},
+        stop() {},
+      };
+    },
+    createStream(options): View3DAudioStream {
+      const channels = options.channels ?? 1;
+      const format = options.format ?? 'f32';
+      return {
+        id: 'unavailable',
+        sampleRate: options.sampleRate,
+        channels,
+        format,
+        capacityFrames: 0,
+        startFrames: 0,
+        volume: options.volume ?? 1,
+        bufferedFrames: 0,
+        underruns: 0,
+        dropped: 0,
+        state: 'ended',
+        ended,
+        write: () => Promise.resolve(false),
+        clear() {},
+        end() {},
+        close() {},
+        onDidDrain: () => NOOP_DISPOSABLE,
+        onDidChangeStatus: () => NOOP_DISPOSABLE,
+      };
+    },
+  };
+}
 
 type GetModel = Parameters<View3DSession<View3DRenderScene>['enterRun']>[0];
 
@@ -253,8 +298,21 @@ export async function createView3DSession<S extends View3DRenderScene>(
             instanceId = placement.instanceId;
             if (disposed) throw new Error('Session was disposed');
             if (view.initialize !== undefined) {
+              let audio: View3DAudio;
+              if (options.openAudio !== undefined) {
+                const handle = await options.openAudio(instanceId);
+                if (disposed) {
+                  handle.dispose();
+                  throw new Error('Session was disposed');
+                }
+                subscriptions.add(handle);
+                audio = handle.audio;
+              } else {
+                audio = createUnavailableView3DAudio();
+              }
               await view.initialize({
                 model: getModel(instanceId),
+                audio,
                 track: (value) => {
                   subscriptions.add(value);
                 },

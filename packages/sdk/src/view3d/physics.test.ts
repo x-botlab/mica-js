@@ -7,7 +7,7 @@ import type {
   PackageFiles,
   UnifiedDeviceManifest,
 } from '@mica-js/document/fused';
-import type { Scene3DDocument } from '@mica-js/document/scene-3d';
+import type { Scene3DDocument, Scene3DPose } from '@mica-js/document/scene-3d';
 import { describe, expect, it } from 'vitest';
 import { createHeadlessRuntime, type RuntimeDiagnostic } from '../fused/index.js';
 import {
@@ -16,17 +16,7 @@ import {
   createHeadlessView3DRenderScene,
   createInstancePhysicsBridge,
   createView3DSession,
-  micaPointToMujoco,
-  micaPoseToMujoco,
-  micaQuatToMujoco,
-  micaVectorToMujoco,
-  mujocoPointToMica,
-  mujocoPoseToMica,
-  mujocoVectorToMica,
-  wxyzToXyzw,
-  xyzwToWxyz,
   type PhysicsWorld,
-  type QuaternionXyzw,
   type View3DPlacement,
 } from './index.js';
 
@@ -35,7 +25,7 @@ const SENSOR_DEVICE = 'test:sensor-3d';
 const MOTOR_ID = '11111111-1111-4111-8111-111111111111';
 const SENSOR_ID = '22222222-2222-4222-8222-222222222222';
 const WIRE_ID = '33333333-3333-4333-8333-333333333333';
-const IDENTITY: QuaternionXyzw = [0, 0, 0, 1];
+const IDENTITY: Scene3DPose['orientation'] = [0, 0, 0, 1];
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value === 'boolean' || typeof value === 'number') {
@@ -112,56 +102,11 @@ function buildRegistry(
   };
 }
 
-function rotateVector(
-  [qx, qy, qz, qw]: QuaternionXyzw,
-  [vx, vy, vz]: readonly [number, number, number],
-): readonly [number, number, number] {
-  const tx = 2 * (qy * vz - qz * vy);
-  const ty = 2 * (qz * vx - qx * vz);
-  const tz = 2 * (qx * vy - qy * vx);
-  return [
-    vx + qw * tx + (qy * tz - qz * ty),
-    vy + qw * ty + (qz * tx - qx * tz),
-    vz + qw * tz + (qx * ty - qy * tx),
-  ];
-}
-
 function loadJs(source: Uint8Array): Promise<unknown> {
   return import(
     /* @vite-ignore */ `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
   );
 }
-
-describe('view3d physics coordinate transforms', () => {
-  it('round-trips points, vectors, quaternions, poses, and preserves rotation equivariance', () => {
-    const point: readonly [number, number, number] = [125, -45, 320];
-    const backPoint = mujocoPointToMica(micaPointToMujoco(point));
-    expect(backPoint[0]).toBeCloseTo(point[0], 6);
-    expect(backPoint[1]).toBeCloseTo(point[1], 6);
-    expect(backPoint[2]).toBeCloseTo(point[2], 6);
-    expect(micaPointToMujoco(point)).toEqual([0.125, -0.32, -0.045]);
-
-    const vec: readonly [number, number, number] = [3, 7, -11];
-    expect(mujocoVectorToMica(micaVectorToMujoco(vec))).toEqual(vec);
-
-    const rawQ: QuaternionXyzw = [0.27, -0.45, 0.51, 0.68];
-    const norm = Math.hypot(...rawQ);
-    const qMica: QuaternionXyzw = [rawQ[0] / norm, rawQ[1] / norm, rawQ[2] / norm, rawQ[3] / norm];
-    const qMujoco = micaQuatToMujoco(qMica);
-    const rotatedThenConverted = micaVectorToMujoco(rotateVector(qMica, vec));
-    const convertedThenRotated = rotateVector(qMujoco, micaVectorToMujoco(vec));
-    expect(convertedThenRotated[0]).toBeCloseTo(rotatedThenConverted[0], 6);
-    expect(convertedThenRotated[1]).toBeCloseTo(rotatedThenConverted[1], 6);
-    expect(convertedThenRotated[2]).toBeCloseTo(rotatedThenConverted[2], 6);
-
-    const pose = { positionMm: point, orientation: qMica } as const;
-    const restored = mujocoPoseToMica(micaPoseToMujoco(pose));
-    restored.positionMm.forEach((v, i) => expect(v).toBeCloseTo(pose.positionMm[i]!, 6));
-    restored.orientation.forEach((v, i) => expect(v).toBeCloseTo(pose.orientation[i]!, 6));
-
-    expect(wxyzToXyzw(xyzwToWxyz(qMica))).toEqual(qMica);
-  });
-});
 
 describe('view3d physics declarations and bridge isolation', () => {
   it('registers colliders, inertial bodies, slide/hinge joints, actuators, and sensors', async () => {

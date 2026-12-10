@@ -1,0 +1,200 @@
+import type { Disposable, Event } from '@mica-js/core/lifecycle';
+import type { DeviceLock, PropertyValue } from '@mica-js/document/fused';
+import type {
+  Scene3DContactEndpoint,
+  Scene3DDocument,
+  Scene3DMount,
+  Scene3DPath,
+  Scene3DPhysicsConfig,
+  Scene3DPose,
+} from '@mica-js/document/scene-3d';
+import type { RuntimeModelClient } from '@mica-js/sdk/fused';
+import type {
+  PhysicsExternalWrench,
+  PhysicsSensorDebugRequest,
+  PhysicsSensorDebugSnapshot,
+  PhysicsWorldPoseFrame,
+  Scene3DElectricalSnapshot,
+  View3DPlacement,
+  View3DSessionOptions,
+} from '@mica-js/sdk/view3d';
+import type { IAssetProvider, IDeviceDataProvider } from '../fused/providers';
+import type { IWorkbenchTheme, WorkbenchTheme } from '../workbench/theme';
+import type {
+  IWorkbenchApi,
+  IWorkbenchCommand,
+  IWorkbenchContributions,
+  IWorkbenchExtensionContext,
+  IWorkbenchStateBase,
+  IWorkbenchToolbarItem,
+  IWorkbenchView,
+  WorkbenchCommandBase,
+} from '../workbench/types';
+import type { Scene3DAudioControls, Scene3DAudioOptions } from './audio';
+import type { RenderScene } from './render-scene';
+import type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
+
+export type {
+  Scene3DElectricalFault,
+  Scene3DElectricalPinState,
+  Scene3DElectricalSnapshot,
+} from '@mica-js/sdk/view3d';
+export type {
+  IWorkbenchDiagnostic,
+  IWorkbenchOperationFailure,
+  IWorkbenchViewContainer,
+  WorkbenchMode,
+} from '../workbench/types';
+export type { IWorkbenchTheme, WorkbenchTheme } from '../workbench/theme';
+export type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
+
+export interface Scene3DRun {
+  getModel(instanceId: string): RuntimeModelClient | undefined;
+  readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
+  readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
+  readonly onDidElectricalSnapshot?: Event<Scene3DElectricalSnapshot>;
+  readonly onDidSensorDebugSnapshot?: Event<PhysicsSensorDebugSnapshot>;
+  applyExternalWrench?(wrench: PhysicsExternalWrench): void;
+  setDebugTelemetry?(enabled: boolean): void;
+  setElectricalProbe?(enabled: boolean): void;
+  setSensorDebug?(request: PhysicsSensorDebugRequest | undefined): void;
+  pause?(): void | Promise<void>;
+  resume?(): void | Promise<void>;
+  step?(steps?: number): void | Promise<void>;
+  setTimeScale?(scale: number): void;
+  reset?(): void | Promise<void>;
+  dispose(): void | Promise<void>;
+}
+
+/** A prebuilt scene whose devices are mounted under exactly one root instance. */
+export interface Scene3DTemplate {
+  readonly id: string;
+  readonly title: string;
+  readonly document: Scene3DDocument;
+}
+
+export interface Scene3DWorkbenchOptions extends Omit<
+  View3DSessionOptions<RenderScene>,
+  'createRenderScene'
+> {
+  readonly theme?: WorkbenchTheme;
+  readonly readOnly?: boolean;
+  readonly contributions?: Scene3DWorkbenchContributions;
+  readonly templates?: readonly Scene3DTemplate[];
+  /** Absolute HTTP(S) directory template for sandboxed device HTML views (RFC 0023). */
+  readonly viewBaseUrlTemplate?: string;
+  readonly assets?: IAssetProvider;
+  readonly deviceData?: IDeviceDataProvider;
+  readonly audio?: Scene3DAudioOptions;
+  readonly onOpenProject?: (projectId: string) => void;
+  readonly startRun?: (
+    document: Scene3DDocument,
+    placements: ReadonlyMap<string, View3DPlacement>,
+  ) => Promise<Scene3DRun>;
+}
+
+export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
+  readonly tool: Scene3DTool;
+  readonly placing: boolean;
+  readonly paused: boolean;
+  readonly timeScale: number;
+  readonly muted: boolean;
+}
+
+export interface Scene3DCommandMap extends WorkbenchCommandBase {
+  'scene3d.setTool': IWorkbenchCommand<{ readonly tool: Scene3DTool }>;
+  'scene3d.connect': IWorkbenchCommand<
+    {
+      readonly from: Scene3DContactEndpoint;
+      readonly to: Scene3DContactEndpoint;
+      readonly color?: string;
+    },
+    string
+  >;
+  'scene3d.disconnect': IWorkbenchCommand<{ readonly id: string }>;
+  'scene3d.setWireColor': IWorkbenchCommand<{
+    readonly id: string;
+    /** `#RRGGBB` wire color; an empty string or omission clears the override. */
+    readonly color?: string;
+  }>;
+  'scene3d.addWaypoint': IWorkbenchCommand<{
+    readonly id: string;
+    readonly positionMm: Scene3DWaypointPoint;
+    /** Insertion index along the current route; appended when omitted. */
+    readonly index?: number;
+  }>;
+  'scene3d.moveWaypoint': IWorkbenchCommand<{
+    readonly id: string;
+    readonly index: number;
+    readonly positionMm: Scene3DWaypointPoint;
+  }>;
+  'scene3d.removeWaypoint': IWorkbenchCommand<{ readonly id: string; readonly index: number }>;
+  'scene3d.setWaypoints': IWorkbenchCommand<{
+    readonly id: string;
+    readonly waypoints: readonly Scene3DWaypointPoint[];
+  }>;
+  'scene3d.resetRoute': IWorkbenchCommand<{ readonly id: string }>;
+  'scene3d.setCamera': IWorkbenchCommand<{ readonly camera: Scene3DCamera }>;
+  'scene3d.fit': IWorkbenchCommand;
+  'scene3d.select': IWorkbenchCommand<{ readonly ids: readonly string[] }>;
+  'scene3d.delete': IWorkbenchCommand<{ readonly ids: readonly string[] }>;
+  'scene3d.placeDevice': IWorkbenchCommand<
+    { readonly lock: DeviceLock; readonly parent?: Scene3DMount['parent'] },
+    string
+  >;
+  'scene3d.placeTemplate': IWorkbenchCommand<
+    { readonly templateId: string; readonly parent?: Scene3DMount['parent'] },
+    readonly string[]
+  >;
+  'scene3d.attach': IWorkbenchCommand<{
+    readonly child: string;
+    readonly parent: Scene3DMount['parent'];
+    readonly localPose?: Scene3DPose;
+  }>;
+  'scene3d.detach': IWorkbenchCommand<{ readonly child: string }>;
+  'scene3d.setPose': IWorkbenchCommand<{ readonly id: string; readonly pose: Scene3DPose }>;
+  'scene3d.rename': IWorkbenchCommand<{
+    readonly instanceId: string;
+    /** Trimmed display name; an empty string or omission clears the override. */
+    readonly name?: string;
+  }>;
+  'scene3d.setProperty': IWorkbenchCommand<{
+    readonly instanceId: string;
+    readonly key: string;
+    readonly value: PropertyValue;
+  }>;
+  'scene3d.setPhysics': IWorkbenchCommand<{
+    readonly physics: Scene3DPhysicsConfig | undefined;
+  }>;
+  'scene3d.setPaths': IWorkbenchCommand<{
+    readonly paths: readonly Scene3DPath[] | undefined;
+  }>;
+  'simulation.start': IWorkbenchCommand;
+  'simulation.stop': IWorkbenchCommand;
+  'simulation.restart': IWorkbenchCommand;
+  'simulation.pause': IWorkbenchCommand;
+  'simulation.resume': IWorkbenchCommand;
+  'simulation.step': IWorkbenchCommand<{ readonly steps?: number }>;
+  'simulation.setTimeScale': IWorkbenchCommand<{ readonly timeScale: number }>;
+  'scene3d.setMuted': IWorkbenchCommand<{ readonly muted: boolean }>;
+}
+
+export type Scene3DWorkbenchExtensionContext = IWorkbenchExtensionContext<Scene3DWorkbench>;
+export type Scene3DWorkbenchView = IWorkbenchView<Scene3DWorkbenchExtensionContext>;
+export type Scene3DWorkbenchToolbarItem = IWorkbenchToolbarItem<Scene3DWorkbenchExtensionContext>;
+export type Scene3DWorkbenchContributions =
+  IWorkbenchContributions<Scene3DWorkbenchExtensionContext>;
+
+export interface Scene3DWorkbench
+  extends Disposable, IWorkbenchApi<Scene3DDocument, Scene3DWorkbenchState, Scene3DCommandMap> {
+  readonly audio: Scene3DAudioControls;
+  readonly onDidChangeSelection: Event<readonly string[]>;
+  getSelection(): readonly string[];
+  setSelection(ids: readonly string[]): void;
+  getTheme(): IWorkbenchTheme;
+  setTheme(theme: WorkbenchTheme): void;
+  undo(): Promise<void>;
+  redo(): Promise<void>;
+  /** Serializes the current document for the host to persist. */
+  save(): string;
+}

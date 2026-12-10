@@ -6,15 +6,14 @@ import type {
   ModelMagneticFieldSample,
   ModelScalarFieldSample,
 } from '@mica-js/sdk/fused';
+import { type PhysicsSensorDebugBeaconLink, type View3DScalarFalloff } from '@mica-js/sdk/view3d';
 import {
   micaVectorToMujoco,
   mujocoQuatToMica,
   mujocoVectorToMica,
   wxyzToXyzw,
-  type PhysicsSensorDebugBeaconLink,
   type QuaternionXyzw,
-  type View3DScalarFalloff,
-} from '@mica-js/sdk/view3d';
+} from './coords.js';
 
 export function rotateVecByXyzw(
   [qx, qy, qz, qw]: QuaternionXyzw,

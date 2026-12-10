@@ -1,17 +1,20 @@
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import type { ModelCameraFormat, ModelCameraFrame, ModelRayArraySample } from '@mica-js/sdk/fused';
-import { mujocoPointToMica } from '@mica-js/sdk/view3d';
+import { mujocoPointToMica } from './coords.js';
 import {
   sampleGroundSurface,
   sampleRasterTexture,
+  sampleSceneTapes,
   type CompiledGroundOpticalTexture,
   type CompiledOpticalSampler,
+  type CompiledSceneTape,
 } from './optical.js';
 
 export interface GroundCameraConfig {
   readonly enabled: boolean;
   readonly yM: number;
   readonly texture?: CompiledGroundOpticalTexture;
+  readonly tapes?: readonly CompiledSceneTape[];
 }
 import { readAttachmentWorldMicaM, rotateVecByXyzw } from './sensors.js';
 
@@ -656,8 +659,13 @@ export function renderCameraFrame(
         const hitXM = camOxJ + bestT * dxJ;
         const hitZMica = -(camOyJ + bestT * dyJ);
         const shade = 0.35 + 0.65 * Math.max(0, SUN_MICA[1]);
+        const tapeSample =
+          ground.tapes === undefined
+            ? undefined
+            : sampleSceneTapes(ground.tapes, hitXM * 1000, ground.yM * 1000, hitZMica * 1000);
         const sampled =
-          ground.texture === undefined
+          tapeSample ??
+          (ground.texture === undefined
             ? undefined
             : sampleGroundSurface(
                 ground.texture,
@@ -665,7 +673,7 @@ export function renderCameraFrame(
                 hitZMica * 1000,
                 [0.24, 0.24, 0.24],
                 0.24,
-              );
+              ));
         if (sampled !== undefined) {
           outR = Math.round(Math.min(255, Math.max(0, sampled.color[0] * shade * 255)));
           outG = Math.round(Math.min(255, Math.max(0, sampled.color[1] * shade * 255)));
@@ -706,8 +714,17 @@ export function renderCameraFrame(
           DEFAULT_ALBEDO_GRAY,
           DEFAULT_ALBEDO_GRAY,
         ];
+        const hitXMicaMm = (camOxJ + bestT * dxJ) * 1000;
+        const hitYMicaMm = (camOzJ + bestT * dzJ) * 1000;
+        const hitZMicaMm = -(camOyJ + bestT * dyJ) * 1000;
+        const tapeSample =
+          ground.tapes === undefined
+            ? undefined
+            : sampleSceneTapes(ground.tapes, hitXMicaMm, hitYMicaMm, hitZMicaMm);
         const sampler = hitGeom.meta.sampler;
-        if (sampler !== undefined) {
+        if (tapeSample !== undefined) {
+          baseColor = tapeSample.color;
+        } else if (sampler !== undefined) {
           if (sampler.map !== undefined && sampler.sizeMm !== undefined) {
             const localJ: readonly [number, number, number] = sampler.isZAligned
               ? [hitLocalX, -hitLocalZ, hitLocalY]

@@ -136,6 +136,10 @@ export function validateScene3D(
     }
   });
 
+  document.paths?.forEach(({ id }, index) => {
+    checkId(id, ['paths', String(index), 'id']);
+  });
+
   // Traverse all edges, including additional parents in damaged documents, without recursing.
   const active = new Set<string>();
   const complete = new Set<string>();
