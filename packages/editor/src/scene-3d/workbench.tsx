@@ -1,22 +1,7 @@
-import {
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type CSSProperties,
-} from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Emitter, type Disposable, type Event } from '@mica-js/core/lifecycle';
-import type {
-  DeviceLock,
-  DevicePropertyDescriptor,
-  InstanceViewLayout,
-  PropertyValue,
-  Value,
-} from '@mica-js/document/fused';
+import type { DeviceLock, InstanceViewLayout, PropertyValue, Value } from '@mica-js/document/fused';
 import type {
   Scene3DDocument,
   Scene3DContactEndpoint,
@@ -28,12 +13,7 @@ import type {
   Scene3DPose,
   Scene3DWaypoint,
 } from '@mica-js/document/scene-3d';
-import type {
-  DiskReader,
-  ModelEvent,
-  ResourceResolver,
-  RuntimeModelClient,
-} from '@mica-js/sdk/fused';
+import type { DiskReader, ModelEvent, ResourceResolver } from '@mica-js/sdk/fused';
 import { openDevicePackage, resolveInstanceProperties } from '@mica-js/sdk/fused';
 import {
   createView3DSession,
@@ -43,9 +23,7 @@ import {
   type PhysicsSensorDebugRequest,
   type PhysicsSensorDebugSnapshot,
   type PhysicsWorldPoseFrame,
-  type View3DPlacement,
   type View3DSession,
-  type View3DSessionOptions,
 } from '@mica-js/sdk/view3d';
 import { ActivityBarPart, Icon } from '../workbench/parts/activity-bar';
 import {
@@ -57,28 +35,14 @@ import {
 import { SidebarPart } from '../workbench/parts/sidebar';
 import { createContextKeyService } from '../workbench/context';
 import { ContributionRegistry } from '../workbench/contributions/registry';
-import {
-  normalizeTheme,
-  readCanvasTheme,
-  resolveTheme,
-  themeStyle,
-  type WorkbenchTheme,
-} from '../workbench/theme';
+import { normalizeTheme, readCanvasTheme, resolveTheme, themeStyle } from '../workbench/theme';
 import { createHtmlViewHost, isHtmlViewError, type IHtmlViewHost } from '../fused/html';
-import type { IAssetProvider, IDeviceDataProvider } from '../fused/providers';
 import type { FusedPresentationProps, IFusedModelClient } from '../fused/runtime/protocol';
-import { ResourceField } from '../fused/views/program';
 import type {
-  IWorkbenchApi,
-  IWorkbenchCommand,
-  IWorkbenchContributions,
   IWorkbenchDiagnostic,
-  IWorkbenchExtensionContext,
   IWorkbenchOperationFailure,
-  IWorkbenchStateBase,
   IWorkbenchViewContainer,
   WorkbenchCommandArgs,
-  WorkbenchCommandBase,
   WorkbenchMode,
 } from '../workbench/types';
 import {
@@ -88,26 +52,27 @@ import {
   sceneNameProblem,
   uniqueSceneName,
 } from '@mica-js/document/scene-3d';
-import {
-  AXES,
-  changeMount,
-  fromRotationDegrees,
-  getPose,
-  relativePose,
-  rotationDegrees,
-  withPose,
-} from './editing';
+import { changeMount, getPose, relativePose, withPose } from './editing';
 import { applyPose, IDENTITY_POSE, RenderScene } from './render-scene';
-import {
-  createScene3DAudioHost,
-  type Scene3DAudioControls,
-  type Scene3DAudioOptions,
-} from './audio';
+import { createScene3DAudioHost } from './audio';
 import { ObjectTree } from './object-tree';
 import { FramePicker } from './frame-picker';
 import { ScenePathPanel } from './path-panel';
 import { ScenePhysicsPanel } from './physics-panel';
 import type { PlacementKind } from './placement';
+import { PoseFields, PropertyField, WireColorInput } from './property-fields';
+import { SpeedPicker } from './speed-picker';
+import type {
+  Scene3DCommandMap,
+  Scene3DElectricalPinState,
+  Scene3DElectricalSnapshot,
+  Scene3DRun,
+  Scene3DTemplate,
+  Scene3DWorkbench,
+  Scene3DWorkbenchExtensionContext,
+  Scene3DWorkbenchOptions,
+  Scene3DWorkbenchState,
+} from './types';
 import {
   createViewport,
   type Scene3DCamera,
@@ -121,166 +86,18 @@ import { DEBUG_CAMERA_COLORS, type DebugOverlayLayers } from './debug-overlay';
 import { Scene3DCameraPreview, type Scene3DCameraDescriptor } from './camera-preview';
 import { contactKey, type WiringElectricalOverlay, type WiringElectricalWireStyle } from './wiring';
 
-export interface Scene3DElectricalPinState {
-  readonly instanceId: string;
-  readonly pin: string;
-  readonly voltage: number | null;
-  readonly level: 'low' | 'high' | 'unknown';
-  readonly status: 'valid' | 'floating';
-}
-
-export interface Scene3DElectricalFault {
-  readonly code: string;
-  readonly message: string;
-  readonly instanceId?: string;
-}
-
-export interface Scene3DElectricalSnapshot {
-  readonly simTimeMs: number;
-  readonly pins: readonly Scene3DElectricalPinState[];
-  readonly faults: readonly Scene3DElectricalFault[];
-}
-
-export interface Scene3DRun {
-  getModel(instanceId: string): RuntimeModelClient | undefined;
-  readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
-  readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
-  readonly onDidElectricalSnapshot?: Event<Scene3DElectricalSnapshot>;
-  readonly onDidSensorDebugSnapshot?: Event<PhysicsSensorDebugSnapshot>;
-  applyExternalWrench?(wrench: PhysicsExternalWrench): void;
-  setDebugTelemetry?(enabled: boolean): void;
-  setElectricalProbe?(enabled: boolean): void;
-  setSensorDebug?(request: PhysicsSensorDebugRequest | undefined): void;
-  pause?(): void | Promise<void>;
-  resume?(): void | Promise<void>;
-  step?(steps?: number): void | Promise<void>;
-  setTimeScale?(scale: number): void;
-  reset?(): void | Promise<void>;
-  dispose(): void | Promise<void>;
-}
-
-/** A prebuilt scene whose devices are mounted under exactly one root instance. */
-export interface Scene3DTemplate {
-  readonly id: string;
-  readonly title: string;
-  readonly document: Scene3DDocument;
-}
-
-export interface Scene3DWorkbenchOptions extends Omit<
-  View3DSessionOptions<RenderScene>,
-  'createRenderScene'
-> {
-  readonly theme?: WorkbenchTheme;
-  readonly contributions?: IWorkbenchContributions<Scene3DWorkbenchExtensionContext>;
-  readonly templates?: readonly Scene3DTemplate[];
-  /** Absolute HTTP(S) directory template for sandboxed device HTML views (RFC 0023). */
-  readonly viewBaseUrlTemplate?: string;
-  readonly assets?: IAssetProvider;
-  readonly deviceData?: IDeviceDataProvider;
-  readonly audio?: Scene3DAudioOptions;
-  readonly onOpenProject?: (projectId: string) => void;
-  readonly startRun?: (
-    document: Scene3DDocument,
-    placements: ReadonlyMap<string, View3DPlacement>,
-  ) => Promise<Scene3DRun>;
-}
-
-export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
-  readonly tool: Scene3DTool;
-  readonly placing: boolean;
-  readonly paused: boolean;
-  readonly timeScale: number;
-  readonly muted: boolean;
-}
-
-export interface Scene3DCommandMap extends WorkbenchCommandBase {
-  'scene3d.setTool': IWorkbenchCommand<{ readonly tool: Scene3DTool }>;
-  'scene3d.connect': IWorkbenchCommand<
-    {
-      readonly from: Scene3DContactEndpoint;
-      readonly to: Scene3DContactEndpoint;
-      readonly color?: string;
-    },
-    string
-  >;
-  'scene3d.disconnect': IWorkbenchCommand<{ readonly id: string }>;
-  'scene3d.setWireColor': IWorkbenchCommand<{
-    readonly id: string;
-    /** `#RRGGBB` wire color; an empty string or omission clears the override. */
-    readonly color?: string;
-  }>;
-  'scene3d.addWaypoint': IWorkbenchCommand<{
-    readonly id: string;
-    readonly positionMm: Scene3DWaypointPoint;
-    /** Insertion index along the current route; appended when omitted. */
-    readonly index?: number;
-  }>;
-  'scene3d.moveWaypoint': IWorkbenchCommand<{
-    readonly id: string;
-    readonly index: number;
-    readonly positionMm: Scene3DWaypointPoint;
-  }>;
-  'scene3d.removeWaypoint': IWorkbenchCommand<{ readonly id: string; readonly index: number }>;
-  'scene3d.setWaypoints': IWorkbenchCommand<{
-    readonly id: string;
-    readonly waypoints: readonly Scene3DWaypointPoint[];
-  }>;
-  'scene3d.resetRoute': IWorkbenchCommand<{ readonly id: string }>;
-  'scene3d.setCamera': IWorkbenchCommand<{ readonly camera: Scene3DCamera }>;
-  'scene3d.fit': IWorkbenchCommand;
-  'scene3d.select': IWorkbenchCommand<{ readonly ids: readonly string[] }>;
-  'scene3d.delete': IWorkbenchCommand<{ readonly ids: readonly string[] }>;
-  'scene3d.placeDevice': IWorkbenchCommand<
-    { readonly lock: DeviceLock; readonly parent?: Scene3DMount['parent'] },
-    string
-  >;
-  'scene3d.placeTemplate': IWorkbenchCommand<
-    { readonly templateId: string; readonly parent?: Scene3DMount['parent'] },
-    readonly string[]
-  >;
-  'scene3d.attach': IWorkbenchCommand<{
-    readonly child: string;
-    readonly parent: Scene3DMount['parent'];
-    readonly localPose?: Scene3DPose;
-  }>;
-  'scene3d.detach': IWorkbenchCommand<{ readonly child: string }>;
-  'scene3d.setPose': IWorkbenchCommand<{ readonly id: string; readonly pose: Scene3DPose }>;
-  'scene3d.rename': IWorkbenchCommand<{
-    readonly instanceId: string;
-    /** Trimmed display name; an empty string or omission clears the override. */
-    readonly name?: string;
-  }>;
-  'scene3d.setProperty': IWorkbenchCommand<{
-    readonly instanceId: string;
-    readonly key: string;
-    readonly value: PropertyValue;
-  }>;
-  'scene3d.setPhysics': IWorkbenchCommand<{
-    readonly physics: Scene3DPhysicsConfig | undefined;
-  }>;
-  'scene3d.setPaths': IWorkbenchCommand<{
-    readonly paths: readonly Scene3DPath[] | undefined;
-  }>;
-  'simulation.start': IWorkbenchCommand;
-  'simulation.stop': IWorkbenchCommand;
-  'simulation.restart': IWorkbenchCommand;
-  'simulation.pause': IWorkbenchCommand;
-  'simulation.resume': IWorkbenchCommand;
-  'simulation.step': IWorkbenchCommand<{ readonly steps?: number }>;
-  'simulation.setTimeScale': IWorkbenchCommand<{ readonly timeScale: number }>;
-  'scene3d.setMuted': IWorkbenchCommand<{ readonly muted: boolean }>;
-}
-
-export type Scene3DWorkbenchExtensionContext = IWorkbenchExtensionContext<Scene3DWorkbench>;
-
-export interface Scene3DWorkbench
-  extends Disposable, IWorkbenchApi<Scene3DDocument, Scene3DWorkbenchState, Scene3DCommandMap> {
-  readonly audio: Scene3DAudioControls;
-  undo(): Promise<void>;
-  redo(): Promise<void>;
-  /** Serializes the current document for the host to persist. */
-  save(): string;
-}
+export type {
+  Scene3DCommandMap,
+  Scene3DElectricalFault,
+  Scene3DElectricalPinState,
+  Scene3DElectricalSnapshot,
+  Scene3DRun,
+  Scene3DTemplate,
+  Scene3DWorkbench,
+  Scene3DWorkbenchExtensionContext,
+  Scene3DWorkbenchOptions,
+  Scene3DWorkbenchState,
+} from './types';
 
 type CommandHandler = (params: unknown) => unknown | Promise<unknown>;
 type CommandHandlers = Readonly<Record<string, CommandHandler>>;
@@ -1165,92 +982,6 @@ const TOOLS = [
   { id: 'wire', title: '接线', icon: 'plug' },
   { id: 'path', title: '铺设', icon: 'edit' },
 ] as const;
-
-const SPEED_OPTIONS = [0.1, 0.25, 0.5, 1] as const;
-
-function SpeedPicker({
-  value,
-  disabled,
-  onSelect,
-}: {
-  readonly value: number;
-  readonly disabled: boolean;
-  readonly onSelect: (scale: number) => void;
-}) {
-  const id = useId();
-  const anchor = `--speed-picker-${id.replace(/[^a-z0-9-]/gi, '')}`;
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
-
-  useEffect(() => {
-    const el = menuRef.current;
-    if (el === null) return;
-    const sync = () => setOpen(el.matches(':popover-open'));
-    el.addEventListener('toggle', sync);
-    sync();
-    return () => el.removeEventListener('toggle', sync);
-  }, []);
-
-  return (
-    <div
-      className="mica-scene3d-speed-picker"
-      style={{ '--speed-picker-anchor': anchor } as CSSProperties}
-      onKeyDown={(event) => {
-        if (event.key !== 'Escape' || menuRef.current?.matches(':popover-open') !== true) return;
-        event.preventDefault();
-        event.stopPropagation();
-        menuRef.current.hidePopover();
-        triggerRef.current?.focus();
-      }}
-    >
-      <button
-        ref={triggerRef}
-        type="button"
-        className="mica-scene3d-speed-trigger"
-        aria-label={`仿真倍速：${value}×`}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        title="调整仿真时间倍速"
-        popoverTarget={id}
-        disabled={disabled}
-      >
-        <span>{`${value}×`}</span>
-        <Icon name="chevron-down" />
-      </button>
-      <div
-        id={id}
-        ref={menuRef}
-        popover="auto"
-        role="menu"
-        aria-label="仿真倍速"
-        className="mica-scene3d-speed-menu"
-      >
-        {SPEED_OPTIONS.map((option) => {
-          const checked = Math.abs(option - value) < 1e-6;
-          return (
-            <button
-              key={option}
-              type="button"
-              role="menuitemradio"
-              aria-checked={checked}
-              className="mica-scene3d-speed-option"
-              disabled={disabled}
-              onClick={() => {
-                menuRef.current?.hidePopover();
-                triggerRef.current?.focus();
-                onSelect(option);
-              }}
-            >
-              <span>{`${option}×`}</span>
-              {checked && <Icon name="check" />}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
 
 function Workbench({
   options,
@@ -4080,260 +3811,5 @@ function Workbench({
         )}
       </div>
     </section>
-  );
-}
-
-function WireColorInput({
-  wireId,
-  color,
-  disabled,
-  onCommit,
-}: {
-  readonly wireId: string;
-  readonly color: string | undefined;
-  readonly disabled: boolean;
-  readonly onCommit: (nextColor: string) => void;
-}) {
-  const inputRef = useRef<HTMLInputElement>(null);
-  const [draft, setDraft] = useState<string>();
-  const latest = useRef({ color, onCommit });
-  latest.current = { color, onCommit };
-
-  useLayoutEffect(() => {
-    setDraft(undefined);
-  }, [wireId, color]);
-
-  useLayoutEffect(() => {
-    const element = inputRef.current;
-    if (element === null) return;
-    const handleNativeChange = () => {
-      const value = element.value;
-      setDraft(undefined);
-      if (value !== (latest.current.color ?? '#d9d9d9')) {
-        latest.current.onCommit(value);
-      }
-    };
-    element.addEventListener('change', handleNativeChange);
-    return () => element.removeEventListener('change', handleNativeChange);
-  }, []);
-
-  const displayed = draft ?? color ?? '#d9d9d9';
-  return (
-    <label className="mica-scene3d-wire-color" title="导线颜色">
-      <span>颜色</span>
-      <input
-        ref={inputRef}
-        type="color"
-        aria-label="导线颜色"
-        value={displayed}
-        disabled={disabled}
-        onChange={(event) => setDraft(event.currentTarget.value)}
-        onBlur={() => {
-          if (draft !== undefined && draft !== (color ?? '#d9d9d9')) {
-            const next = draft;
-            setDraft(undefined);
-            onCommit(next);
-          }
-        }}
-      />
-    </label>
-  );
-}
-
-function PoseFields({
-  value,
-  readOnly = false,
-  onChange,
-}: {
-  readonly value: Scene3DPose;
-  readonly readOnly?: boolean;
-  readonly onChange: (next: Scene3DPose) => void;
-}) {
-  const fields = (
-    label: string,
-    values: readonly [number, number, number],
-    commit: (next: [number, number, number]) => void,
-  ) => (
-    <div className="mica-scene3d-pose">
-      <span>{label}</span>
-      <div>
-        {AXES.map((axis, i) => (
-          <label key={axis}>
-            <span>{axis}</span>
-            {readOnly ? (
-              <output className="mica-scene3d-pose-value" aria-label={`${label} ${axis}`}>
-                {values[i]!.toFixed(1)}
-              </output>
-            ) : (
-              <ValueInput
-                key={values[i]}
-                numeric
-                label={`${label} ${axis}`}
-                value={Number(values[i]!.toFixed(3))}
-                commit={(number) => {
-                  const next: [number, number, number] = [...values];
-                  next[i] = Number(number);
-                  commit(next);
-                }}
-              />
-            )}
-          </label>
-        ))}
-      </div>
-    </div>
-  );
-  return (
-    <>
-      {fields('位置 (mm)', value.positionMm, (positionMm) => onChange({ ...value, positionMm }))}
-      {fields('旋转 (°)', rotationDegrees(value), (rotation) =>
-        onChange({ ...value, orientation: fromRotationDegrees(rotation) }),
-      )}
-    </>
-  );
-}
-
-function ValueInput({
-  numeric,
-  label,
-  value,
-  commit,
-}: {
-  readonly numeric: boolean;
-  readonly label: string;
-  readonly value: number | string;
-  readonly commit: (value: number | string) => void;
-}) {
-  return (
-    <input
-      type={numeric ? 'number' : 'text'}
-      step={numeric ? 'any' : undefined}
-      aria-label={label}
-      defaultValue={value}
-      onBlur={(event) => {
-        const input = event.currentTarget;
-        const parsed = numeric ? input.valueAsNumber : input.value;
-        input.value = String(value);
-        if (parsed === value || (typeof parsed === 'number' && !Number.isFinite(parsed))) return;
-        commit(parsed);
-      }}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter') event.currentTarget.blur();
-        if (event.key === 'Escape') {
-          event.currentTarget.value = String(value);
-          event.currentTarget.blur();
-        }
-      }}
-    />
-  );
-}
-
-function PropertyField({
-  name,
-  descriptor,
-  value,
-  overridden,
-  disabled,
-  deviceId,
-  designator,
-  packagePaths,
-  assets,
-  deviceData,
-  programs,
-  exclusiveAsset,
-  validateResource,
-  overwriteDisk,
-  onOpenProject,
-  onError,
-  reset,
-  commit,
-  commitResource,
-}: {
-  readonly name: string;
-  readonly descriptor: DevicePropertyDescriptor;
-  readonly value: PropertyValue | undefined;
-  readonly overridden: boolean;
-  readonly disabled: boolean;
-  readonly instanceId: string;
-  readonly deviceId: string;
-  readonly designator: string | undefined;
-  readonly packagePaths: readonly string[];
-  readonly assets: IAssetProvider | undefined;
-  readonly deviceData: IDeviceDataProvider | undefined;
-  readonly programs: Scene3DWorkbenchOptions['programs'];
-  readonly exclusiveAsset: (assetId: string | undefined) => string | undefined;
-  readonly validateResource: (
-    value: PropertyValue,
-    signal: AbortSignal,
-  ) => Promise<Uint8Array | undefined>;
-  readonly overwriteDisk?: ((bytes: Uint8Array, signal: AbortSignal) => Promise<void>) | undefined;
-  readonly onOpenProject: (id: string) => void;
-  readonly onError: (cause: unknown) => void;
-  readonly reset: () => void;
-  readonly commit: (value: PropertyValue) => void;
-  readonly commitResource: (value: PropertyValue, signal: AbortSignal) => Promise<void>;
-}) {
-  if (['program', 'image', 'binary', 'disk', 'firmware'].includes(descriptor.type)) {
-    return (
-      <ResourceField
-        name={name}
-        descriptor={descriptor}
-        value={value}
-        overridden={overridden}
-        target={{
-          deviceId,
-          property: name,
-          loader: descriptor.type === 'program' ? descriptor.loader! : 'memory',
-        }}
-        sources={programs}
-        assets={assets}
-        deviceData={deviceData}
-        designator={designator}
-        assetReplacement={exclusiveAsset}
-        packagePaths={packagePaths}
-        snapshot={undefined}
-        disabled={disabled}
-        set={commit}
-        reset={reset}
-        validate={validateResource}
-        commit={commitResource}
-        overwriteDisk={overwriteDisk}
-        onOpenProject={onOpenProject}
-        onError={onError}
-      />
-    );
-  }
-  const title = descriptor.title ?? name;
-  return (
-    <label className="mica-scene3d-property">
-      <span>{title}</span>
-      {descriptor.type === 'boolean' ? (
-        <input
-          type="checkbox"
-          checked={value === true}
-          onChange={(event) => commit(event.currentTarget.checked)}
-        />
-      ) : descriptor.type === 'enum' ? (
-        <select value={String(value ?? '')} onChange={(event) => commit(event.currentTarget.value)}>
-          {value === undefined && (
-            <option value="" disabled>
-              未设置
-            </option>
-          )}
-          {descriptor.options?.map((item) => (
-            <option key={item.value} value={item.value}>
-              {item.label}
-            </option>
-          ))}
-        </select>
-      ) : (
-        <ValueInput
-          key={String(value)}
-          label={title}
-          numeric={descriptor.type === 'number' || descriptor.type === 'integer'}
-          value={typeof value === 'number' ? value : String(value ?? '')}
-          commit={commit}
-        />
-      )}
-    </label>
   );
 }

@@ -1990,6 +1990,11 @@ export function createViewport(
       canvas.removeEventListener('pointercancel', cancelPointer);
       canvas.removeEventListener('dblclick', doubleClick);
       canvas.removeEventListener('wheel', wheelControl, { capture: true });
+      handles.detach();
+      ghost?.root.removeFromParent();
+      ghost = undefined;
+      displayed?.root.removeFromParent();
+      displayed = undefined;
       handles.dispose();
       orbit.dispose();
       clearGroundImage();
