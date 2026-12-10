@@ -127,6 +127,11 @@ export interface PhysicsExternalWrench {
   readonly durationMs?: number;
 }
 
+export interface Scene3DBodyRef {
+  readonly instanceId: string;
+  readonly bodyId: string;
+}
+
 export interface CompiledPhysicsScene {
   readonly document: Scene3DDocument;
   readonly config: ResolvedScene3DPhysicsConfig;
@@ -137,6 +142,7 @@ export interface CompiledPhysicsScene {
 
 export interface PhysicsWorld {
   readonly bodyCount: number;
+  readonly bodyOrder?: readonly Scene3DBodyRef[];
   bodyIndex(instanceId: string, bodyId: string): number | undefined;
   setActuator(instanceId: string, actuatorId: string, command: number): void;
   applyExternalWrench(wrench: PhysicsExternalWrench): void;

@@ -7,6 +7,8 @@ export {
   type Scene3DElectricalFault,
   type Scene3DElectricalPinState,
   type Scene3DElectricalSnapshot,
+  type Scene3DImageDecoder,
+  type Scene3DPhysicsStepEvent,
 } from './cosim.js';
 export {
   scene3dCosimService,

@@ -986,8 +986,13 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         }
       }
 
+      const bodyOrder = Object.freeze(
+        compiled.bodies.map(({ instanceId, bodyId }) => Object.freeze({ instanceId, bodyId })),
+      );
+
       return {
         bodyCount: compiled.bodies.length,
+        bodyOrder,
         bodyIndex(instanceId, bodyId) {
           return bodyIndexMap.get(`${instanceId}\u0000${bodyId}`);
         },

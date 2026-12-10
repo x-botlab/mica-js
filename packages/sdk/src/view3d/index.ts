@@ -25,6 +25,28 @@ export type {
   View3DPinHeaderPin,
   View3DSphereMeshOptions,
 } from './helpers.js';
+export {
+  createScene3DCoSimulation,
+  type Scene3DCoSimulation,
+  type Scene3DCoSimulationOptions,
+  type Scene3DImageDecoder,
+  type Scene3DPhysicsStepEvent,
+} from './cosim.js';
+export {
+  createInspectableView3DAudio,
+  createInspectableView3DRenderScene,
+  type InspectableView3DAudioHandle,
+  type InspectableView3DAudioOptions,
+  type InspectableView3DAudioStreamRecord,
+  type InspectableView3DAudioToneRecord,
+  type InspectableView3DAudioToneUpdate,
+  type InspectableView3DControlHandle,
+  type InspectableView3DInstance,
+  type InspectableView3DLedChange,
+  type InspectableView3DLedHandle,
+  type InspectableView3DMeshHandle,
+  type InspectableView3DRenderScene,
+} from './inspectable.js';
 export { PhysicsRuntimeError, createInstancePhysicsBridge } from './physics.js';
 export type {
   CompiledPhysicsScene,
@@ -41,6 +63,7 @@ export type {
   PhysicsSensorDebugWeld,
   PhysicsWorld,
   PhysicsWorldPoseFrame,
+  Scene3DBodyRef,
 } from './physics.js';
 export type { View3DDanglingEndpoint } from './registration.js';
 export { createView3DSession, View3DError } from './session.js';
