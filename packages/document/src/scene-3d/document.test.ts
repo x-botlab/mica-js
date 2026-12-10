@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import example from '../../../../docs/examples/robot-workbench.scene3d.json';
-import { openScene3D, openScene3DSession, prepareScene3DRun, SCENE_3D_VERSION } from './index';
+import {
+  DEFAULT_SCENE_3D_PHYSICS,
+  openScene3D,
+  openScene3DSession,
+  prepareScene3DRun,
+  resolveScene3DPhysics,
+  SCENE_3D_VERSION,
+} from './index';
 import type { Scene3DDocument, Scene3DOpenResult } from './index';
 
 const pose = { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] } as const;
@@ -357,6 +364,271 @@ describe('module scene document', () => {
         { code: 'schema/invalid-value', pointer: '/dependencies/demo:chassis/version' },
         { code: 'schema/invalid-value', pointer: '/dependencies/demo:chassis/integrity' },
         { code: 'schema/invalid-value', pointer: '/instances/0/pose/orientation' },
+      ],
+    });
+  });
+
+  it('parses optional top-level physics configuration, resolves defaults, and preserves it on template insert', () => {
+    const withPhysics = openScene3D({
+      ...empty,
+      physics: {
+        gravityMmS2: [0, -9810, 0],
+        stepMs: 2,
+        substeps: 4,
+        ground: { enabled: true, yMm: -5, friction: [0.95, 0.02], restitution: 0.1 },
+      },
+    });
+    expect(withPhysics).toMatchObject({ ok: true, diagnostics: [] });
+    const doc = documentOf(withPhysics);
+    expect(resolveScene3DPhysics(doc.physics)).toEqual({
+      gravityMmS2: [0, -9810, 0],
+      stepMs: 2,
+      substeps: 4,
+      ground: {
+        enabled: true,
+        yMm: -5,
+        friction: [0.95, 0.02, DEFAULT_SCENE_3D_PHYSICS.ground.friction[2]],
+        restitution: 0.1,
+      },
+      geoOrigin: DEFAULT_SCENE_3D_PHYSICS.geoOrigin,
+      earthMagneticFieldUt: DEFAULT_SCENE_3D_PHYSICS.earthMagneticFieldUt,
+    });
+    expect(resolveScene3DPhysics({ ground: false }).ground.enabled).toBe(false);
+    expect(resolveScene3DPhysics(undefined)).toEqual(DEFAULT_SCENE_3D_PHYSICS);
+
+    const session = sessionOf(doc);
+    expect(
+      session.execute({ type: 'insertTemplate', template: documentOf(openScene3D(example)) }).ok,
+    ).toBe(true);
+    expect(session.document.physics).toEqual(doc.physics);
+  });
+
+  it('rejects out-of-range physics fields with physics/invalid-config at exact JSON pointers', () => {
+    const bad = openScene3D({
+      ...empty,
+      physics: {
+        gravityMmS2: [0, Number.NaN, 0],
+        stepMs: 25,
+        substeps: 0,
+        ground: { yMm: Number.POSITIVE_INFINITY, friction: [-0.1], restitution: 1.5 },
+      },
+    });
+    expect(bad).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'physics/invalid-config', pointer: '/physics/gravityMmS2' },
+        { code: 'physics/invalid-config', pointer: '/physics/stepMs' },
+        { code: 'physics/invalid-config', pointer: '/physics/substeps' },
+        { code: 'physics/invalid-config', pointer: '/physics/ground/yMm' },
+        { code: 'physics/invalid-config', pointer: '/physics/ground/friction' },
+        { code: 'physics/invalid-config', pointer: '/physics/ground/restitution' },
+      ],
+    });
+  });
+
+  it('validates and resolves ground.texture with defaults and range checks', () => {
+    const withTexture = openScene3D({
+      ...empty,
+      physics: {
+        ground: {
+          enabled: true,
+          texture: { src: 'data:image/png;base64,iVBOR' },
+        },
+      },
+    });
+    expect(withTexture).toMatchObject({ ok: true, diagnostics: [] });
+    expect(resolveScene3DPhysics(documentOf(withTexture).physics).ground.texture).toEqual({
+      src: 'data:image/png;base64,iVBOR',
+      sizeMm: [1000, 1000],
+      repeat: false,
+    });
+
+    const withCustom = openScene3D({
+      ...empty,
+      physics: {
+        ground: {
+          texture: { src: 'https://example.com/track.png', sizeMm: [1800, 1200], repeat: true },
+        },
+      },
+    });
+    expect(withCustom).toMatchObject({ ok: true, diagnostics: [] });
+    expect(resolveScene3DPhysics(documentOf(withCustom).physics).ground.texture).toEqual({
+      src: 'https://example.com/track.png',
+      sizeMm: [1800, 1200],
+      repeat: true,
+    });
+
+    const badTexture = openScene3D({
+      ...empty,
+      physics: {
+        ground: {
+          texture: {
+            src: '   ',
+            sizeMm: [0, -10] as unknown as [number, number],
+            repeat: 'yes' as unknown as boolean,
+          },
+        },
+      },
+    });
+    expect(badTexture).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'physics/invalid-config', pointer: '/physics/ground/texture/src' },
+        { code: 'physics/invalid-config', pointer: '/physics/ground/texture/sizeMm' },
+        { code: 'physics/invalid-config', pointer: '/physics/ground/texture/repeat' },
+      ],
+    });
+
+    const withAsset = openScene3D({
+      ...empty,
+      physics: {
+        ground: {
+          texture: {
+            assetId: 'asset-track-1',
+            name: 'track.png',
+            sizeMm: [640, 420],
+            repeat: true,
+          },
+        },
+      },
+    });
+    expect(withAsset).toMatchObject({ ok: true, diagnostics: [] });
+    expect(resolveScene3DPhysics(documentOf(withAsset).physics).ground.texture).toEqual({
+      assetId: 'asset-track-1',
+      name: 'track.png',
+      sizeMm: [640, 420],
+      repeat: true,
+    });
+
+    expect(
+      openScene3D({
+        ...empty,
+        physics: {
+          ground: {
+            texture: { sizeMm: [640, 420] } as unknown as { src: string },
+          },
+        },
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [{ code: 'physics/invalid-config', pointer: '/physics/ground/texture' }],
+    });
+
+    expect(
+      openScene3D({
+        ...empty,
+        physics: {
+          ground: {
+            texture: { assetId: 'asset-track-1', src: 'data:image/png;base64,iVBOR' },
+          },
+        },
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [{ code: 'physics/invalid-config', pointer: '/physics/ground/texture' }],
+    });
+  });
+
+  it('persists optional instance.viewLayout without polluting undo/redo history', () => {
+    const baseDoc = documentOf(openScene3D(example));
+    const targetId = baseDoc.instances[0]!.id;
+    const layout = {
+      properties: { height: 220, collapsed: false },
+      views: [
+        { viewId: 'telemetry', location: 'floating' as const, height: 240, collapsed: false },
+      ],
+    };
+
+    const session = sessionOf({
+      ...baseDoc,
+      instances: baseDoc.instances.map((inst) =>
+        inst.id === targetId ? { ...inst, viewLayout: layout } : inst,
+      ),
+    });
+    expect(session.document.instances[0]?.viewLayout).toEqual(layout);
+    const savedInitial = session.execute({ type: 'save' });
+    if (!savedInitial.ok || savedInitial.text === undefined) {
+      throw new Error('Expected save to succeed');
+    }
+    expect(documentOf(openScene3D(savedInitial.text)).instances[0]?.viewLayout).toEqual(layout);
+
+    expect(session.canUndo).toBe(false);
+    const updatedLayout = {
+      properties: { height: 180, collapsed: true },
+      views: [{ viewId: 'telemetry', location: 'sidebar' as const, height: 200, collapsed: false }],
+    };
+    const setResult = session.execute({
+      type: 'setViewLayout',
+      instanceId: targetId,
+      layout: updatedLayout,
+    });
+    expect(setResult.ok).toBe(true);
+    expect(session.canUndo).toBe(false);
+    expect(session.canRedo).toBe(false);
+    expect(session.document.instances[0]?.viewLayout).toEqual(updatedLayout);
+
+    const cleared = session.execute({
+      type: 'setViewLayout',
+      instanceId: targetId,
+      layout: undefined,
+    });
+    expect(cleared.ok).toBe(true);
+    expect(session.document.instances[0]?.viewLayout).toBeUndefined();
+
+    expect(
+      openScene3D({
+        ...baseDoc,
+        instances: baseDoc.instances.map((inst) =>
+          inst.id === targetId
+            ? {
+                ...inst,
+                viewLayout: {
+                  properties: { height: 0, collapsed: false },
+                  views: [],
+                },
+              }
+            : inst,
+        ),
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [
+        {
+          code: 'document/invalid-view-layout',
+          pointer: '/instances/0/viewLayout/properties/height',
+        },
+      ],
+    });
+  });
+
+  it('parses optional geoOrigin and earthMagneticFieldUt and rejects invalid ranges', () => {
+    const valid = openScene3D({
+      ...empty,
+      physics: {
+        geoOrigin: { latDeg: 39.9042, lonDeg: 116.4074, altM: 43, headingDeg: 90 },
+        earthMagneticFieldUt: [1.5, -40, -28],
+      },
+    });
+    expect(valid).toMatchObject({ ok: true, diagnostics: [] });
+    expect(resolveScene3DPhysics(documentOf(valid).physics)).toMatchObject({
+      geoOrigin: { latDeg: 39.9042, lonDeg: 116.4074, altM: 43, headingDeg: 90 },
+      earthMagneticFieldUt: [1.5, -40, -28],
+    });
+
+    const invalid = openScene3D({
+      ...empty,
+      physics: {
+        geoOrigin: { latDeg: 95, lonDeg: -200, altM: Number.NaN },
+        earthMagneticFieldUt: [1, 2],
+      },
+    });
+    expect(invalid).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'physics/invalid-config', pointer: '/physics/geoOrigin/latDeg' },
+        { code: 'physics/invalid-config', pointer: '/physics/geoOrigin/lonDeg' },
+        { code: 'physics/invalid-config', pointer: '/physics/geoOrigin/altM' },
+        { code: 'physics/invalid-config', pointer: '/physics/earthMagneticFieldUt' },
       ],
     });
   });

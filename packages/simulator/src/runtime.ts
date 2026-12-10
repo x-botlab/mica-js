@@ -77,6 +77,7 @@ import {
   type Board,
   type BoardDescription,
   type BoardOptions,
+  type BoardPinSample,
   type BoardStatus,
   type DeviceAdapter,
   type DeviceLibrary,
@@ -2805,6 +2806,106 @@ class BoardRuntime implements Board {
       this.current = undefined;
       this.phase = 'idle';
     }
+  }
+  readPinSamples(): readonly BoardPinSample[] {
+    if (this.status === 'disposed') return [];
+    if (this.status === 'ready') {
+      if (this.deferredDeadLength !== 0) this.commitDeferredDeadWrites();
+      if (this.deferredElectricalLength !== 0) this.flushDeferredElectrical();
+    }
+    const pinBySlot: ElectricalPin[] = new Array(this.sampleSlotsBySlot.length);
+    for (const instance of this.instances) {
+      for (const pin of instance.pins.values()) {
+        const slot = this.electricalSlots.get(pin);
+        if (slot !== undefined) pinBySlot[slot] = pin;
+      }
+    }
+    const deadNetVoltages = new Map<number, number | null>();
+    const visiting = new Set<number>();
+    const resolveDeadNetVoltage = (netIdx: number): number | null => {
+      if (deadNetVoltages.has(netIdx)) return deadNetVoltages.get(netIdx)!;
+      if (visiting.has(netIdx)) return null;
+      visiting.add(netIdx);
+      let directV: number | null = null;
+      let sumG = 0;
+      let sumGV = 0;
+      const netSlots = this.fusionPlan?.netSlots[netIdx] ?? [];
+      for (let i = 0; i < netSlots.length; i++) {
+        const netSlot = netSlots[i]!;
+        const p = pinBySlot[netSlot];
+        if (p === undefined) continue;
+        const intent = p.intent;
+        for (let j = 0; j < intent.length; j++) {
+          const branch = intent[j]!;
+          const toSlot = this.electricalSlots.get(branch.to);
+          if (toSlot === undefined) continue;
+          const toNet = this.fusionPlan.slotNet[toSlot]!;
+          if (toNet === netIdx) continue;
+          const constSample = this.constantPinSamples[toSlot];
+          const toV =
+            constSample !== undefined
+              ? constSample.voltage
+              : this.deadElectricalSlots[toSlot] === 0
+                ? branch.to.sample.voltage
+                : resolveDeadNetVoltage(toNet);
+          if (toV === null) continue;
+          if (branch.resistance <= 0) {
+            directV = toV;
+            break;
+          }
+          const g = 1 / branch.resistance;
+          sumG += g;
+          sumGV += toV * g;
+        }
+        if (directV !== null) break;
+      }
+      visiting.delete(netIdx);
+      const resolved = directV !== null ? directV : sumG > 0 ? sumGV / sumG : null;
+      deadNetVoltages.set(netIdx, resolved);
+      return resolved;
+    };
+
+    const out: BoardPinSample[] = [];
+    for (const instance of this.instances) {
+      for (const pin of instance.pins.values()) {
+        const slot = this.electricalSlots.get(pin);
+        if (
+          slot !== undefined &&
+          this.deadElectricalSlots[slot] !== 0 &&
+          this.fusionPlan !== undefined
+        ) {
+          const netIdx = this.fusionPlan.slotNet[slot]!;
+          const v = resolveDeadNetVoltage(netIdx);
+          const cleanV = v === null ? null : v === 0 ? 0 : v;
+          const level: BoardPinSample['level'] =
+            cleanV === null || pin.low === undefined || pin.high === undefined
+              ? 'unknown'
+              : cleanV <= pin.low
+                ? 'low'
+                : cleanV >= pin.high
+                  ? 'high'
+                  : 'unknown';
+          out.push({
+            instanceId: pin.instance,
+            pin: pin.name,
+            voltage: cleanV,
+            level,
+            status: cleanV === null ? 'floating' : 'valid',
+          });
+          continue;
+        }
+        const sample =
+          (slot !== undefined ? this.constantPinSamples[slot] : undefined) ?? pin.sample;
+        out.push({
+          instanceId: pin.instance,
+          pin: pin.name,
+          voltage: sample.voltage,
+          level: sample.level,
+          status: sample.status,
+        });
+      }
+    }
+    return out;
   }
   dispose(): void {
     if (this.status === 'disposed') return;

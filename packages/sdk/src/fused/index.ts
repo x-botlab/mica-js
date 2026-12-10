@@ -19,14 +19,29 @@ export type {
   CompositeSubModelHandle,
   EventListeners,
   Methods,
+  ModelBeaconDetection,
+  ModelBeaconScan,
+  ModelCameraFormat,
+  ModelCameraFrame,
   ModelClient,
+  ModelContactSample,
   ModelContext,
+  ModelEncoderSample,
   ModelEvent,
   ModelEventEmitter,
   ModelEvents,
   ModelFactory,
+  ModelForceTorqueSample,
+  ModelGnssSample,
+  ModelImuSample,
   ModelInstance,
+  ModelMagneticFieldSample,
   ModelModule,
+  ModelPhysicsBridge,
+  ModelRayArraySample,
+  ModelSampleRayHit,
+  ModelScalarFieldSample,
+  ModelWeldState,
   Params,
   Result,
   Value,
@@ -99,5 +114,11 @@ export {
 export type { DeviceReleaseCandidate } from './version-resolution.js';
 export { resolveCompatibleDeviceLock, selectDeviceRelease } from './version-resolution.js';
 
-export type { HeadlessRuntime, HeadlessRuntimeOptions, RuntimeState } from './runtime.js';
+export type {
+  HeadlessRuntime,
+  HeadlessRuntimeOptions,
+  HeadlessRuntimePhysicsHooks,
+  RuntimePinSample,
+  RuntimeState,
+} from './runtime.js';
 export { createHeadlessRuntime, FusedRuntimeError } from './runtime.js';

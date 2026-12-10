@@ -1,9 +1,14 @@
 import type { Disposable, Event } from '@mica-js/core/lifecycle';
-import type { DeviceRegistry, PropertyValue, UnifiedDeviceManifest } from '@mica-js/document/fused';
+import type {
+  DeviceRegistry,
+  InstanceViewLayout,
+  PropertyValue,
+  UnifiedDeviceManifest,
+} from '@mica-js/document/fused';
 import type { Scene3DDocument, Scene3DMount, Scene3DPose } from '@mica-js/document/scene-3d';
 import type { RuntimeModelClient } from '../fused/models.js';
 import type { ProgramSources } from '../fused/program.js';
-import type { ResourceResolver } from '../fused/properties.js';
+import type { DiskReader, ResourceResolver } from '../fused/properties.js';
 
 export type View3DPoint = Scene3DPose['positionMm'];
 
@@ -11,20 +16,129 @@ export interface View3DBody {
   readonly id: string;
   readonly pose: Scene3DPose;
   readonly kind: 'fixed' | 'dynamic';
+  /** Mass in kilograms for dynamic bodies; omitted bodies integrate mass from colliders. */
+  readonly massKg?: number;
+  /** Body-local center of mass in millimetres; omitted centers are computed from colliders. */
+  readonly comMm?: View3DPoint;
+  /** Principal moments of inertia [Ixx, Iyy, Izz] in kg·mm²; omitted values come from colliders. */
+  readonly inertiaKgMm2?: readonly [number, number, number];
+}
+
+export type View3DColliderShape =
+  | { readonly type: 'box'; readonly halfExtentsMm: readonly [number, number, number] }
+  | { readonly type: 'cylinder'; readonly radiusMm: number; readonly halfLengthMm: number }
+  | { readonly type: 'sphere'; readonly radiusMm: number }
+  | { readonly type: 'capsule'; readonly radiusMm: number; readonly halfLengthMm: number }
+  | { readonly type: 'convexHull'; readonly verticesMm: readonly View3DPoint[] };
+
+export interface View3DPhysicsMaterial {
+  /** [sliding, torsional?, rolling?] friction coefficients. */
+  readonly friction?:
+    | readonly [sliding: number]
+    | readonly [sliding: number, torsional: number]
+    | readonly [sliding: number, torsional: number, rolling: number];
+  /** Coefficient of restitution in [0, 1]. */
+  readonly restitution?: number;
+  /** Material density in kg/m³. */
+  readonly densityKgM3?: number;
+}
+
+/**
+ * Headless 2D raster texture shared by visual meshes and optical `sampleRay` surfaces.
+ *
+ * Row `0` corresponds to `v = 0` (local `-Z` on a `+Y` surface) and column `0` to `u = 0` (`-X`).
+ */
+export interface View3DRasterTexture {
+  readonly width: number;
+  readonly height: number;
+  readonly format: 'gray' | 'rgba';
+  readonly data: Uint8Array;
+}
+
+/** Optical surface attributes sampled at hit points on a collider (e.g. line-following tracks). */
+export interface View3DOpticalSurface {
+  /** Uniform diffuse reflectance `[0, 1]`; also acts as fallback when `map` is absent or transparent. */
+  readonly reflectance?: number;
+  /** Uniform `#rrggbb` color; also acts as fallback when `map` is absent, transparent or out of bounds. */
+  readonly color?: string;
+  /** Raster reflectance / RGBA bitmap mapped across `sizeMm` in the collider's local XZ plane. */
+  readonly map?: View3DRasterTexture;
+  /** Physical `[widthMm, depthMm]` footprint for UV mapping; defaults to `[2 * halfExtentsMm[0], 2 * halfExtentsMm[2]]` for boxes. */
+  readonly sizeMm?: readonly [number, number];
+}
+
+export interface View3DCollider {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose?: Scene3DPose;
+  readonly shape: View3DColliderShape;
+  readonly material?: View3DPhysicsMaterial;
+  readonly surface?: View3DOpticalSurface;
+  readonly collisionGroup?: number;
+  readonly collisionMask?: number;
 }
 
 export interface View3DJoint {
   readonly id: string;
   readonly parentBody: string;
   readonly childBody: string;
-  readonly kind: 'fixed' | 'hinge';
-  /** Joint frame in parent-body coordinates. Hinges rotate about its local +Z. */
+  readonly kind: 'fixed' | 'hinge' | 'slide' | 'ball';
+  /** Joint frame in parent-body coordinates. Hinges rotate about local +Z; slides translate along +Z. */
   readonly localPose: Scene3DPose;
+  /** Joint limits [min, max] in rad (hinge/ball) or mm (slide). */
+  readonly limits?: readonly [number, number];
+  /** Viscous joint damping (>= 0). */
+  readonly damping?: number;
+  /** Dry Coulomb friction loss (>= 0). */
+  readonly frictionLoss?: number;
+  /** Reflected rotor/gearbox armature inertia (>= 0). */
+  readonly armature?: number;
+  /** Linear joint spring stiffness (>= 0; Nm/rad for hinge/ball, N/m for slide). */
+  readonly stiffness?: number;
+  /** Equilibrium rest position for spring stiffness (rad for hinge, mm for slide). */
+  readonly springRef?: number;
+}
+
+export interface View3DEqualityConstraint {
+  readonly id: string;
+  readonly kind: 'connect' | 'weld';
+  readonly bodyA: string;
+  readonly bodyB: string;
+  /** Shared anchor point in bodyA coordinates (mm), used for `connect` constraints. */
+  readonly anchorMm?: View3DPoint;
+  /** Target relative pose of bodyB in bodyA frame, used for `weld` constraints. */
+  readonly relPose?: Scene3DPose;
 }
 
 export interface View3DActuator {
   readonly id: string;
   readonly joint: string;
+  readonly mode?: 'torque' | 'velocity' | 'position';
+  readonly maxEffort?: number;
+  readonly kp?: number;
+  readonly kv?: number;
+  readonly gear?: number;
+}
+
+export interface View3DImu {
+  readonly id: string;
+  readonly body?: string;
+  /** Sensor local frame; upright resting posture outputs +9806.65 mm/s² along local +Y. */
+  readonly pose: Scene3DPose;
+  readonly noise?: {
+    readonly accelStdMmS2?: number;
+    readonly gyroStdRadS?: number;
+  };
+}
+
+export interface View3DEncoder {
+  readonly id: string;
+  readonly joint: string;
+}
+
+export interface View3DContactSensor {
+  readonly id: string;
+  readonly collider: string;
 }
 
 /** A connector or pad row; its frame is in body/root coordinates and local +Z is the exit direction. */
@@ -43,6 +157,13 @@ export interface View3DContact {
   readonly positionMm: View3DPoint;
   /** Device pin reached by this pad; omitted for pads used only for physical routing. */
   readonly pinId?: string;
+  /** Optional ideal DC voltage reference (V relative to global GND = 0 V) anchored on this contact. */
+  readonly voltage?: number;
+}
+
+export interface View3DPinReference {
+  readonly pinId: string;
+  readonly voltage: number;
 }
 
 export interface View3DSnapSurface {
@@ -61,6 +182,133 @@ export interface View3DSampleRay {
   readonly lengthMm: number;
 }
 
+export interface View3DMagneticPath {
+  readonly id: string;
+  readonly body?: string;
+  readonly channel: string;
+  readonly pointsMm: readonly View3DPoint[];
+  readonly closed?: boolean;
+  readonly currentA: number;
+}
+
+export interface View3DMagnet {
+  readonly id: string;
+  readonly body?: string;
+  readonly channel?: string;
+  readonly pose: Scene3DPose;
+  /** Magnetic dipole moment `[mx, my, mz]` in A·m² relative to the referenced frame. */
+  readonly momentAm2: readonly [number, number, number];
+}
+
+export interface View3DMagneticSensor {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+  readonly channel?: string;
+  readonly includeEarthField?: boolean;
+  readonly noiseStdUt?: number;
+}
+
+export interface View3DGnss {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+  readonly horizontalStdM?: number;
+  readonly verticalStdM?: number;
+  readonly velocityStdMS?: number;
+  readonly driftTauSec?: number;
+  readonly skyOcclusion?: boolean;
+}
+
+export type View3DCameraFormat = 'gray' | 'rgb' | 'depth';
+
+export interface View3DCamera {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+  readonly width: number;
+  readonly height: number;
+  readonly fovDeg?: number;
+  readonly nearMm?: number;
+  readonly farMm?: number;
+  readonly format?: View3DCameraFormat;
+}
+
+export interface View3DRayArray {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+  /** Horizontal scan angles around local +Y (deg; 0° points along local +Z). */
+  readonly azimuthDeg: readonly number[];
+  /** Vertical elevation angles (deg; defaults to `[0]`). */
+  readonly elevationDeg?: readonly number[];
+  readonly maxRangeMm: number;
+  readonly noiseStdMm?: number;
+}
+
+export interface View3DForceTorqueSensor {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+  readonly noise?: {
+    readonly forceStdN?: number;
+    readonly torqueStdNm?: number;
+  };
+}
+
+export interface View3DDynamicWeld {
+  readonly id: string;
+  readonly body?: string;
+  readonly pose: Scene3DPose;
+  readonly maxDistanceMm?: number;
+  /** Flush attach surface-distance threshold in mm (defaults to `6` when `pullForceN > 0`, or `maxDistanceMm` when `pullForceN === 0`). */
+  readonly attachDistanceMm?: number;
+  /** Maximum magnetic pull force in Newtons during approach (defaults to `8`; set `0` for immediate in-place weld). */
+  readonly pullForceN?: number;
+  /** Relative approach velocity damping in N·s/m during pull phase (defaults to `4`). */
+  readonly pullDamping?: number;
+}
+
+export type View3DScalarFalloff = 'inverseSquare' | 'gaussian' | 'linear';
+
+export interface View3DScalarSource {
+  readonly id: string;
+  readonly body?: string;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly intensity: number;
+  readonly falloff?: View3DScalarFalloff;
+  readonly radiusMm?: number;
+}
+
+export interface View3DScalarSensor {
+  readonly id: string;
+  readonly body?: string;
+  readonly channel: string;
+  readonly pose: Scene3DPose;
+  readonly ambient?: number;
+  readonly noiseStd?: number;
+}
+
+export interface View3DBeacon {
+  readonly id: string;
+  readonly body?: string;
+  readonly channel?: string;
+  readonly pose: Scene3DPose;
+  readonly txPowerDbm?: number;
+  readonly pathLossExp?: number;
+}
+
+export interface View3DBeaconReceiver {
+  readonly id: string;
+  readonly body?: string;
+  readonly channel?: string;
+  readonly pose: Scene3DPose;
+  readonly maxRangeMm?: number;
+  readonly rangeNoiseStdMm?: number;
+  readonly checkLos?: boolean;
+}
+
 export interface View3DNode {
   readonly id: string;
   readonly body?: string;
@@ -72,6 +320,8 @@ export interface View3DMesh extends View3DNode {
   /** Three zero-based vertex indices per triangle. */
   readonly triangles: readonly number[];
   readonly color: string;
+  readonly uvs?: readonly (readonly [number, number])[];
+  readonly texture?: View3DRasterTexture;
 }
 
 export interface View3DGlb extends View3DNode {
@@ -81,20 +331,104 @@ export interface View3DGlb extends View3DNode {
 export interface View3DNodeHandle {
   /** Updates the node, or a named mesh inside its GLB. */
   setEmissive(intensity: number, nodeName?: string): void;
+  /** Updates the pixels of a mesh created with `texture` at runtime. */
+  updateTexture?(texture: View3DRasterTexture): void;
+}
+
+export interface View3DLed {
+  readonly id: string;
+  readonly body?: string;
+  /** Optional named GLB/mesh node whose emissive core and halo center track this LED. */
+  readonly node?: string;
+  /** Local emitter pose (required when `node` is omitted; optional offset when `node` is given). */
+  readonly pose?: Scene3DPose;
+  /** Default `#rrggbb` color. */
+  readonly color: string;
+  /** Halo radius in millimetres (defaults to `4.5`). */
+  readonly radiusMm?: number;
+  /** Initial normalized intensity `>= 0` (defaults to `0`). */
+  readonly initialIntensity?: number;
+}
+
+export interface View3DLedHandle {
+  /** Sets normalized intensity (`0` = off, `1` = nominal full brightness, `> 1` = overdrive) and optional `#rrggbb` color. */
+  set(intensity: number, color?: string): void;
+}
+
+export interface View3DControlBase {
+  readonly id: string;
+  readonly label?: string;
+  readonly body?: string;
+  readonly node?: string;
+  readonly pose?: Scene3DPose;
+  readonly radiusMm?: number;
+  readonly defaultValue?: number;
+  readonly formatValue?: (value: number) => string;
+}
+
+export interface View3DKnobControl extends View3DControlBase {
+  readonly kind: 'knob';
+  /** Local rotation axis (defaults to `[0, 1, 0]`). */
+  readonly axis?: readonly [number, number, number];
+  /** Angle sweep in degrees from `value = 0` to `value = 1` (defaults to `[-135, 135]`). */
+  readonly angleRangeDeg?: readonly [number, number];
+  /** Unlimited rotary encoder mode emitting integer step counts instead of clamping `[0, 1]`. */
+  readonly continuous?: boolean;
+  /** Quantized detent count (>= 2); also sets steps per revolution when `continuous` is true. */
+  readonly steps?: number;
+}
+
+export interface View3DButtonControl extends View3DControlBase {
+  readonly kind: 'button' | 'toggle';
+  /** Local displacement in millimetres applied while active (`value = 1`). */
+  readonly travelMm?: readonly [number, number, number];
+}
+
+export type View3DControl = View3DKnobControl | View3DButtonControl;
+
+export interface View3DControlChangeEvent {
+  readonly value: number;
+  readonly delta: number;
+}
+
+export interface View3DControlHandle {
+  readonly value: number;
+  setValue(value: number): void;
+  readonly onDidChange: Event<View3DControlChangeEvent>;
 }
 
 export interface View3DContext {
   readonly props: Readonly<Record<string, unknown>>;
   readAsset(path: string): Promise<Uint8Array>;
   addBody(body: View3DBody): void;
+  addCollider(collider: View3DCollider): void;
   addJoint(joint: View3DJoint): void;
   addActuator(actuator: View3DActuator): void;
   addConnector(connector: View3DConnector): void;
   addContact(contact: View3DContact): void;
+  addPinReference(reference: View3DPinReference): void;
   addSnapSurface(surface: View3DSnapSurface): void;
   addSampleRay(ray: View3DSampleRay): void;
+  addImu(imu: View3DImu): void;
+  addEncoder(encoder: View3DEncoder): void;
+  addContactSensor(sensor: View3DContactSensor): void;
+  addMagneticPath(path: View3DMagneticPath): void;
+  addMagnet(magnet: View3DMagnet): void;
+  addMagneticSensor(sensor: View3DMagneticSensor): void;
+  addGnss(gnss: View3DGnss): void;
+  addCamera(camera: View3DCamera): void;
+  addEqualityConstraint(constraint: View3DEqualityConstraint): void;
+  addRayArray(array: View3DRayArray): void;
+  addForceTorqueSensor(sensor: View3DForceTorqueSensor): void;
+  addDynamicWeld(weld: View3DDynamicWeld): void;
+  addScalarSource(source: View3DScalarSource): void;
+  addScalarSensor(sensor: View3DScalarSensor): void;
+  addBeacon(beacon: View3DBeacon): void;
+  addBeaconReceiver(receiver: View3DBeaconReceiver): void;
   addMesh(mesh: View3DMesh): View3DNodeHandle;
   loadGlb(glb: View3DGlb): Promise<View3DNodeHandle>;
+  addLed(led: View3DLed): View3DLedHandle;
+  addControl(control: View3DControl): View3DControlHandle;
 }
 
 export interface View3DInitializeContext {
@@ -116,20 +450,44 @@ export interface View3DPlacement {
   readonly pose: Scene3DPose | undefined;
   readonly mount: Scene3DMount | undefined;
   readonly bodies: readonly View3DBody[];
+  readonly colliders: readonly View3DCollider[];
   readonly joints: readonly View3DJoint[];
   readonly actuators: readonly View3DActuator[];
   readonly connectors: readonly View3DConnector[];
   readonly contacts: readonly View3DContact[];
+  readonly pinReferences?: readonly View3DPinReference[];
   readonly snapSurfaces: readonly View3DSnapSurface[];
   readonly sampleRays: readonly View3DSampleRay[];
+  readonly imus: readonly View3DImu[];
+  readonly encoders: readonly View3DEncoder[];
+  readonly contactSensors: readonly View3DContactSensor[];
+  readonly magneticPaths?: readonly View3DMagneticPath[];
+  readonly magnets?: readonly View3DMagnet[];
+  readonly magneticSensors?: readonly View3DMagneticSensor[];
+  readonly gnssSensors?: readonly View3DGnss[];
+  readonly cameras?: readonly View3DCamera[];
+  readonly equalityConstraints?: readonly View3DEqualityConstraint[];
+  readonly rayArrays?: readonly View3DRayArray[];
+  readonly forceTorqueSensors?: readonly View3DForceTorqueSensor[];
+  readonly dynamicWelds?: readonly View3DDynamicWeld[];
+  readonly scalarSources?: readonly View3DScalarSource[];
+  readonly scalarSensors?: readonly View3DScalarSensor[];
+  readonly beacons?: readonly View3DBeacon[];
+  readonly beaconReceivers?: readonly View3DBeaconReceiver[];
 }
 
 /** Off-scene renderer workspace. Spatial values use mm except GLB geometry, which uses metres. */
 export interface View3DRenderScene extends Disposable {
   addMesh(instanceId: string, mesh: View3DMesh): View3DNodeHandle;
   loadGlb(instanceId: string, glb: View3DGlb, bytes: Uint8Array): Promise<View3DNodeHandle>;
+  addLed?(instanceId: string, led: View3DLed): View3DLedHandle;
+  addControl?(instanceId: string, control: View3DControl): View3DControlHandle;
   /** Attaches an instance to the scene or to its parent's already registered frame. */
   place(placement: View3DPlacement): void;
+  /** Updates an existing instance's world or mount-relative pose without rebuilding meshes. */
+  updatePlacement?(placement: View3DPlacement): void;
+  /** Disposes and detaches a single instance's nodes and subscriptions from the scene. */
+  removeInstance?(instanceId: string): void;
 }
 
 export interface View3DSessionOptions<S extends View3DRenderScene> {
@@ -139,6 +497,7 @@ export interface View3DSessionOptions<S extends View3DRenderScene> {
   readonly loadModule: (source: Uint8Array) => Promise<unknown>;
   readonly createRenderScene: () => S;
   readonly resolveResource?: ResourceResolver;
+  readonly readDisk?: DiskReader;
   readonly programs?: ProgramSources;
   readonly onDiagnostic?: (error: Error) => void;
 }
@@ -146,10 +505,13 @@ export interface View3DSessionOptions<S extends View3DRenderScene> {
 export interface View3DSession<S extends View3DRenderScene> extends Disposable {
   readonly document: Scene3DDocument;
   readonly renderScene: S;
+  readonly placements: ReadonlyMap<string, View3DPlacement>;
   readonly canUndo: boolean;
   readonly canRedo: boolean;
   readonly onDidChange: Event<void>;
   getManifest(instanceId: string): UnifiedDeviceManifest | undefined;
+  getPackagePaths(instanceId: string): readonly string[];
+  setViewLayout(instanceId: string, layout: InstanceViewLayout | undefined): void;
   replaceDocument(document: Scene3DDocument): Promise<void>;
   undo(): Promise<void>;
   redo(): Promise<void>;

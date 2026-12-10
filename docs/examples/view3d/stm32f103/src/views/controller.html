@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>平衡控制面板</title>
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <main class="panel">
+      <div class="row">
+        <div class="status-pills">
+          <span id="power-pill" class="pill">未供电</span>
+          <span id="imu-pill" class="pill">IMU 等待</span>
+          <span id="active-pill" class="pill">待机</span>
+        </div>
+        <label class="toggle">
+          <input id="balance-toggle" type="checkbox" checked />
+          <span>自平衡</span>
+        </label>
+      </div>
+      <div class="grid">
+        <div class="metric">
+          <div class="metric-label">倾角</div>
+          <div id="pitch" class="metric-value">0.0°</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">角速度</div>
+          <div id="rate" class="metric-value">0.0°/s</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">左 / 右编码器</div>
+          <div id="encoders" class="metric-value">0 / 0</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">输出力矩 (N·m)</div>
+          <div id="torque" class="metric-value">0.00 / 0.00</div>
+        </div>
+      </div>
+      <svg class="spark" viewBox="0 0 200 48" preserveAspectRatio="none" aria-label="倾角趋势">
+        <line
+          x1="0"
+          y1="24"
+          x2="200"
+          y2="24"
+          stroke="currentColor"
+          stroke-opacity="0.2"
+          stroke-dasharray="3 3"
+        />
+        <polyline
+          id="pitch-trace"
+          fill="none"
+          stroke="#38bdf8"
+          stroke-width="1.6"
+          points="0,24 200,24"
+        />
+      </svg>
+    </main>
+    <script type="module" src="./controller.js"></script>
+  </body>
+</html>

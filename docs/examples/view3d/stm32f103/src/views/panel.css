@@ -1,0 +1,86 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 10px;
+  color: var(--mica-text, #e5e7eb);
+  background: var(--mica-bg, #18181b);
+  font:
+    12px/1.45 system-ui,
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+.panel {
+  display: grid;
+  gap: 8px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.status-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.pill {
+  padding: 2px 7px;
+  border: 1px solid var(--mica-border, #3f3f46);
+  border-radius: 999px;
+  background: var(--mica-panel, #27272a);
+  color: var(--mica-muted, #a1a1aa);
+  font-size: 11px;
+}
+
+.pill.is-on {
+  color: var(--mica-text, #f4f4f5);
+  border-color: var(--mica-accent, #3b82f6);
+}
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.metric {
+  padding: 6px 8px;
+  border: 1px solid var(--mica-border, #3f3f46);
+  border-radius: 6px;
+  background: var(--mica-panel, #27272a);
+}
+
+.metric-label {
+  color: var(--mica-muted, #a1a1aa);
+  font-size: 11px;
+}
+
+.metric-value {
+  margin-top: 2px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.spark {
+  width: 100%;
+  height: 46px;
+  display: block;
+  border: 1px solid var(--mica-border, #3f3f46);
+  border-radius: 6px;
+  background: var(--mica-panel, #27272a);
+}

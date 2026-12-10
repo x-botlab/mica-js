@@ -39,6 +39,134 @@ export type ModelEvents<E extends Readonly<Record<string, Value>>> = {
   readonly [K in keyof E]: ModelEventEmitter<E[K]>;
 };
 
+/** IMU reading in sensor-local Mica coordinates (RFC 0032). */
+export interface ModelImuSample {
+  readonly accelMmS2: readonly [number, number, number];
+  readonly gyroRadS: readonly [number, number, number];
+  readonly orientation: readonly [number, number, number, number];
+}
+
+/** Joint encoder reading (RFC 0032). */
+export interface ModelEncoderSample {
+  readonly position: number;
+  readonly velocity: number;
+  readonly effort: number;
+}
+
+/** Physics raycast hit sample along local +Z (RFC 0032). */
+export interface ModelSampleRayHit {
+  readonly hit: boolean;
+  readonly distanceMm: number;
+  readonly normal: readonly [number, number, number];
+  /** Diffuse reflectance `[0, 1]` at the hit point, omitted on miss or untextured colliders. */
+  readonly reflectance?: number;
+  /** Linear-display sRGB `[r, g, b]` channels in `[0, 1]` at the hit point, if declared. */
+  readonly color?: readonly [number, number, number];
+}
+
+/** Contact sensor reading on a registered collider (RFC 0032). */
+export interface ModelContactSample {
+  readonly inContact: boolean;
+  readonly normalForceN: number;
+}
+
+/** 3-axis magnetic flux density reading in sensor-local Mica coordinates (µT). */
+export interface ModelMagneticFieldSample {
+  /** Magnetic flux density `[Bx, By, Bz]` in sensor-local Mica coordinates (µT). */
+  readonly fieldUt: readonly [number, number, number];
+  /** Magnitude `|B|` in microtesla (µT). */
+  readonly magnitudeUt: number;
+}
+
+/** GNSS receiver sample converted into WGS-84 and local ENU coordinates. */
+export interface ModelGnssSample {
+  readonly fix: 0 | 1 | 2;
+  readonly satellites: number;
+  readonly hdop: number;
+  readonly latDeg: number;
+  readonly lonDeg: number;
+  readonly altM: number;
+  readonly speedMS: number;
+  readonly courseDeg: number;
+  readonly enuM: readonly [eastM: number, northM: number, upM: number];
+}
+
+export type ModelCameraFormat = 'gray' | 'rgb' | 'depth';
+
+/** Rendered virtual camera frame (`gray`: 1B/px, `rgb`: 3B/px, `depth`: Float32 mm). */
+export interface ModelCameraFrame {
+  readonly width: number;
+  readonly height: number;
+  readonly format: ModelCameraFormat;
+  readonly data: Uint8Array | Float32Array;
+}
+
+/** Batch 2D/3D raycast array sample (e.g. LiDAR scan). */
+export interface ModelRayArraySample {
+  /** Row-major `[elevIdx * azimuthCount + azIdx]` distances in mm (`maxRangeMm` on miss). */
+  readonly distancesMm: Float32Array;
+  /** `1` = hit, `0` = miss, matching `distancesMm`. */
+  readonly hits: Uint8Array;
+  readonly azimuthCount: number;
+  readonly elevationCount: number;
+}
+
+/** 6-axis force/torque sensor sample in sensor-local Mica coordinates. */
+export interface ModelForceTorqueSample {
+  readonly forceN: readonly [number, number, number];
+  readonly torqueNm: readonly [number, number, number];
+}
+
+/** Status of a controllable dynamic magnetic/vacuum weld gripper. */
+export interface ModelWeldState {
+  readonly engaged: boolean;
+  readonly attached: boolean;
+  readonly targetInstanceId?: string;
+  readonly targetBodyId?: string;
+}
+
+/** Scalar physical field sample (e.g. thermal, light intensity, gas concentration). */
+export interface ModelScalarFieldSample {
+  readonly value: number;
+}
+
+/** One radio/optical beacon detection from a receiver. */
+export interface ModelBeaconDetection {
+  readonly beaconId: string;
+  readonly instanceId: string;
+  readonly distanceMm: number;
+  readonly azimuthDeg: number;
+  readonly elevationDeg: number;
+  readonly rssiDbm: number;
+  readonly lineOfSight: boolean;
+}
+
+/** Scan result of a directional/omnidirectional beacon receiver. */
+export interface ModelBeaconScan {
+  readonly detections: readonly ModelBeaconDetection[];
+}
+
+/**
+ * Same-thread synchronous physics bridge injected into `ModelContext.physics` during 3D
+ * co-simulation (RFC 0032). Undefined in 2D and pure-circuit headless sessions.
+ */
+export interface ModelPhysicsBridge {
+  setActuator(actuatorId: string, command: number): void;
+  readImu(imuId: string): ModelImuSample;
+  readEncoder(encoderId: string): ModelEncoderSample;
+  readSampleRay(rayId: string): ModelSampleRayHit;
+  readContact(sensorId: string): ModelContactSample;
+  readMagneticField(sensorId: string): ModelMagneticFieldSample;
+  readGnss(gnssId: string): ModelGnssSample;
+  readCamera(cameraId: string): ModelCameraFrame;
+  readRayArray(arrayId: string): ModelRayArraySample;
+  readForceTorque(sensorId: string): ModelForceTorqueSample;
+  setWeld(weldId: string, engaged: boolean): ModelWeldState;
+  readWeld(weldId: string): ModelWeldState;
+  readScalarField(sensorId: string): ModelScalarFieldSample;
+  readBeacon(receiverId: string): ModelBeaconScan;
+}
+
 /**
  * Model context: the core device context without `props` and the legacy `topics` bridge.
  *
@@ -52,6 +180,7 @@ export type ModelContext<
 > = Omit<C, 'props' | 'topics'> & {
   readonly props: Readonly<P>;
   readonly events: ModelEvents<E>;
+  readonly physics?: ModelPhysicsBridge;
 };
 
 /** Live model instance returned by the entry factory. */
@@ -59,6 +188,8 @@ export interface ModelInstance<M extends Methods, B> extends Disposable {
   readonly methods: M;
   /** Consumes the compiled adapter output of one virtual step. */
   sync(batch: B): void;
+  /** Synchronously reads updated physics sensors after each co-simulation step (RFC 0032). */
+  syncPhysics?(simTime: TimePs): void;
 }
 
 /** Shape of a model entry module: the device IR plus its synchronous factory. */

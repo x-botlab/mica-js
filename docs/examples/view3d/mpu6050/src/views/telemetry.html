@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>姿态传感器读数</title>
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <main class="panel">
+      <div class="row">
+        <strong>MPU6050 · 0x68</strong>
+        <span id="power-pill" class="pill">未供电</span>
+      </div>
+      <div class="metric">
+        <div class="metric-head">
+          <span>俯仰角 Pitch</span>
+          <strong id="pitch">0.0°</strong>
+        </div>
+        <div class="track">
+          <div id="pitch-bar" class="bar" style="left: 50%; width: 0%"></div>
+        </div>
+      </div>
+      <div class="metric">
+        <div class="metric-head">
+          <span>俯仰角速度 Gyro X</span>
+          <strong id="rate">0.0°/s</strong>
+        </div>
+        <div class="track">
+          <div id="rate-bar" class="bar" style="left: 50%; width: 0%"></div>
+        </div>
+      </div>
+    </main>
+    <script type="module" src="./telemetry.js"></script>
+  </body>
+</html>

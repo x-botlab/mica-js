@@ -1,25 +1,61 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Emitter, type Disposable } from '@mica-js/core/lifecycle';
-import type { DeviceLock, DevicePropertyDescriptor, PropertyValue } from '@mica-js/document/fused';
+import { Emitter, type Disposable, type Event } from '@mica-js/core/lifecycle';
+import type {
+  DeviceLock,
+  DevicePropertyDescriptor,
+  InstanceViewLayout,
+  PropertyValue,
+  Value,
+} from '@mica-js/document/fused';
 import type {
   Scene3DDocument,
   Scene3DContactEndpoint,
   Scene3DMount,
+  Scene3DPhysicsConfig,
   Scene3DPose,
   Scene3DWaypoint,
 } from '@mica-js/document/scene-3d';
-import type { RuntimeModelClient } from '@mica-js/sdk/fused';
+import type {
+  DiskReader,
+  ModelEvent,
+  ResourceResolver,
+  RuntimeModelClient,
+} from '@mica-js/sdk/fused';
+import { openDevicePackage, resolveInstanceProperties } from '@mica-js/sdk/fused';
 import {
   createView3DSession,
+  type PhysicsExternalWrench,
+  type PhysicsSensorDebugCameraFrame,
+  type PhysicsSensorDebugCameraRef,
+  type PhysicsSensorDebugRequest,
+  type PhysicsSensorDebugSnapshot,
+  type PhysicsWorldPoseFrame,
+  type View3DPlacement,
   type View3DSession,
   type View3DSessionOptions,
 } from '@mica-js/sdk/view3d';
 import { ActivityBarPart, Icon } from '../workbench/parts/activity-bar';
+import {
+  DeviceHtmlViewsPart,
+  FloatingHtmlViewsPart,
+  PanelResizer,
+  resolveViewLayout,
+} from '../workbench/parts/html-views';
 import { SidebarPart } from '../workbench/parts/sidebar';
 import { createContextKeyService } from '../workbench/context';
 import { ContributionRegistry } from '../workbench/contributions/registry';
-import { normalizeTheme, resolveTheme, themeStyle, type WorkbenchTheme } from '../workbench/theme';
+import {
+  normalizeTheme,
+  readCanvasTheme,
+  resolveTheme,
+  themeStyle,
+  type WorkbenchTheme,
+} from '../workbench/theme';
+import { createHtmlViewHost, isHtmlViewError, type IHtmlViewHost } from '../fused/html';
+import type { IAssetProvider, IDeviceDataProvider } from '../fused/providers';
+import type { FusedPresentationProps, IFusedModelClient } from '../fused/runtime/protocol';
+import { ResourceField } from '../fused/views/program';
 import type {
   IWorkbenchApi,
   IWorkbenchCommand,
@@ -35,6 +71,7 @@ import type {
 } from '../workbench/types';
 import {
   openScene3DSession,
+  resolveScene3DPhysics,
   SCENE_NAME_MAX_LENGTH,
   sceneNameProblem,
   uniqueSceneName,
@@ -51,16 +88,56 @@ import {
 import { applyPose, IDENTITY_POSE, RenderScene } from './render-scene';
 import { ObjectTree } from './object-tree';
 import { FramePicker } from './frame-picker';
+import { ScenePhysicsPanel } from './physics-panel';
 import type { PlacementKind } from './placement';
 import {
   createViewport,
   type Scene3DCamera,
+  type Scene3DControlHover,
+  type Scene3DMountCommit,
+  type Scene3DSnapStatus,
   type Scene3DTool,
   type Scene3DWaypointPoint,
 } from './viewport';
+import { DEBUG_CAMERA_COLORS, type DebugOverlayLayers } from './debug-overlay';
+import { Scene3DCameraPreview, type Scene3DCameraDescriptor } from './camera-preview';
+import { contactKey, type WiringElectricalOverlay, type WiringElectricalWireStyle } from './wiring';
+
+export interface Scene3DElectricalPinState {
+  readonly instanceId: string;
+  readonly pin: string;
+  readonly voltage: number | null;
+  readonly level: 'low' | 'high' | 'unknown';
+  readonly status: 'valid' | 'floating';
+}
+
+export interface Scene3DElectricalFault {
+  readonly code: string;
+  readonly message: string;
+  readonly instanceId?: string;
+}
+
+export interface Scene3DElectricalSnapshot {
+  readonly simTimeMs: number;
+  readonly pins: readonly Scene3DElectricalPinState[];
+  readonly faults: readonly Scene3DElectricalFault[];
+}
 
 export interface Scene3DRun {
   getModel(instanceId: string): RuntimeModelClient | undefined;
+  readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
+  readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
+  readonly onDidElectricalSnapshot?: Event<Scene3DElectricalSnapshot>;
+  readonly onDidSensorDebugSnapshot?: Event<PhysicsSensorDebugSnapshot>;
+  applyExternalWrench?(wrench: PhysicsExternalWrench): void;
+  setDebugTelemetry?(enabled: boolean): void;
+  setElectricalProbe?(enabled: boolean): void;
+  setSensorDebug?(request: PhysicsSensorDebugRequest | undefined): void;
+  pause?(): void | Promise<void>;
+  resume?(): void | Promise<void>;
+  step?(steps?: number): void | Promise<void>;
+  setTimeScale?(scale: number): void;
+  reset?(): void | Promise<void>;
   dispose(): void | Promise<void>;
 }
 
@@ -78,12 +155,22 @@ export interface Scene3DWorkbenchOptions extends Omit<
   readonly theme?: WorkbenchTheme;
   readonly contributions?: IWorkbenchContributions<Scene3DWorkbenchExtensionContext>;
   readonly templates?: readonly Scene3DTemplate[];
-  readonly startRun?: (document: Scene3DDocument) => Promise<Scene3DRun>;
+  /** Absolute HTTP(S) directory template for sandboxed device HTML views (RFC 0023). */
+  readonly viewBaseUrlTemplate?: string;
+  readonly assets?: IAssetProvider;
+  readonly deviceData?: IDeviceDataProvider;
+  readonly onOpenProject?: (projectId: string) => void;
+  readonly startRun?: (
+    document: Scene3DDocument,
+    placements: ReadonlyMap<string, View3DPlacement>,
+  ) => Promise<Scene3DRun>;
 }
 
 export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
   readonly tool: Scene3DTool;
   readonly placing: boolean;
+  readonly paused: boolean;
+  readonly timeScale: number;
 }
 
 export interface Scene3DCommandMap extends WorkbenchCommandBase {
@@ -97,6 +184,11 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
     string
   >;
   'scene3d.disconnect': IWorkbenchCommand<{ readonly id: string }>;
+  'scene3d.setWireColor': IWorkbenchCommand<{
+    readonly id: string;
+    /** `#RRGGBB` wire color; an empty string or omission clears the override. */
+    readonly color?: string;
+  }>;
   'scene3d.addWaypoint': IWorkbenchCommand<{
     readonly id: string;
     readonly positionMm: Scene3DWaypointPoint;
@@ -143,9 +235,16 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
     readonly key: string;
     readonly value: PropertyValue;
   }>;
+  'scene3d.setPhysics': IWorkbenchCommand<{
+    readonly physics: Scene3DPhysicsConfig | undefined;
+  }>;
   'simulation.start': IWorkbenchCommand;
   'simulation.stop': IWorkbenchCommand;
   'simulation.restart': IWorkbenchCommand;
+  'simulation.pause': IWorkbenchCommand;
+  'simulation.resume': IWorkbenchCommand;
+  'simulation.step': IWorkbenchCommand<{ readonly steps?: number }>;
+  'simulation.setTimeScale': IWorkbenchCommand<{ readonly timeScale: number }>;
 }
 
 export type Scene3DWorkbenchExtensionContext = IWorkbenchExtensionContext<Scene3DWorkbench>;
@@ -165,35 +264,47 @@ function sameEndpoint(a: Scene3DContactEndpoint, b: Scene3DContactEndpoint): boo
   return a.instance === b.instance && a.connector === b.connector && a.contact === b.contact;
 }
 
-const CALLOUT_WIDTH = 190;
-const CALLOUT_HEIGHT = 56;
+const CALLOUT_WIDTH = 220;
+const CALLOUT_HEIGHT = 76;
 
-/** Places the screen-space callout near a pad and bends the leader towards its edge. */
+/** Positions a Minecraft-style floating tooltip near the mouse cursor, flipping cleanly near edges. */
 function calloutLayout(x: number, y: number, host: HTMLElement | null) {
   const width = host?.clientWidth ?? 0;
   const height = host?.clientHeight ?? 0;
-  const right = x + 28 + CALLOUT_WIDTH <= width - 8 || x < width / 2;
-  const left = right ? x + 28 : Math.max(8, x - CALLOUT_WIDTH - 28);
-  const top = Math.min(
-    Math.max(y - CALLOUT_HEIGHT - 16, 8),
-    Math.max(8, height - CALLOUT_HEIGHT - 8),
-  );
-  const elbowY = top + 12;
-  const elbowX = right ? left - 12 : left + CALLOUT_WIDTH + 12;
-  const endX = right ? left : left + CALLOUT_WIDTH;
-  return { left, top, points: `${x},${y} ${elbowX},${elbowY} ${endX},${elbowY}` };
+  const placeRight = width <= 0 || x + 14 + CALLOUT_WIDTH <= width - 8;
+  const left = placeRight ? x + 14 : Math.max(8, x - CALLOUT_WIDTH - 12);
+  const placeBelow = height <= 0 || y + 14 + CALLOUT_HEIGHT <= height - 8;
+  const top = placeBelow ? y + 14 : Math.max(8, y - CALLOUT_HEIGHT - 12);
+  return { left, top };
 }
 
 export async function createScene3DWorkbench(
   host: HTMLElement,
   options: Scene3DWorkbenchOptions,
 ): Promise<Scene3DWorkbench> {
+  const abort = new AbortController();
+  const resolveResourceOption: ResourceResolver | undefined =
+    options.resolveResource ??
+    (options.assets === undefined
+      ? undefined
+      : (request) => {
+          if (request.reference.mode !== 'asset') {
+            throw new Error(`资源属性 ${request.property} 需要资产引用`);
+          }
+          return options.assets!.read(request.reference.assetId, abort.signal);
+        });
+  const readDiskOption: DiskReader | undefined =
+    options.readDisk ??
+    (options.deviceData === undefined
+      ? undefined
+      : (path, signal) => options.deviceData!.read(path, signal ?? abort.signal));
   let invalidate: (() => void) | undefined;
   const session = await createView3DSession({
     ...options,
+    ...(resolveResourceOption === undefined ? {} : { resolveResource: resolveResourceOption }),
+    ...(readDiskOption === undefined ? {} : { readDisk: readDiskOption }),
     createRenderScene: () => new RenderScene(() => invalidate?.()),
   });
-  const abort = new AbortController();
   const contextKeys = createContextKeyService();
   const keys = {
     mode: contextKeys.createKey<WorkbenchMode>('workbench.mode', 'edit'),
@@ -215,8 +326,25 @@ export async function createScene3DWorkbench(
   const stateChanged = new Emitter<Scene3DWorkbenchState>();
   const reported = new Emitter<IWorkbenchDiagnostic>();
   const failed = new Emitter<IWorkbenchOperationFailure>();
+  let htmlViews: IHtmlViewHost | undefined;
   let document = session.document;
   let activeRun: Scene3DRun | undefined;
+  let activePoseSub: Disposable | undefined;
+  let activeElectricalSub: Disposable | undefined;
+  let activeSensorDebugSub: Disposable | undefined;
+  let debugTelemetryWanted = false;
+  let electricalProbeWanted = false;
+  let sensorDebugWanted: PhysicsSensorDebugRequest | undefined;
+  let paused = false;
+  let timeScale = 1;
+  let physicsSink:
+    | ((
+        frame: PhysicsWorldPoseFrame | undefined,
+        order?: readonly { readonly instanceId: string; readonly bodyId: string }[],
+      ) => void)
+    | undefined;
+  let electricalSink: ((snapshot: Scene3DElectricalSnapshot | undefined) => void) | undefined;
+  let sensorDebugSink: ((snapshot: PhysicsSensorDebugSnapshot | undefined) => void) | undefined;
   let previewSession: View3DSession<RenderScene> | undefined;
   let disposed = false;
   let busy = false;
@@ -236,6 +364,8 @@ export async function createScene3DWorkbench(
       activeContainer,
       tool,
       placing,
+      paused,
+      timeScale,
     });
   }
   let state = readState();
@@ -303,7 +433,36 @@ export async function createScene3DWorkbench(
   async function start(restart: boolean) {
     const factory = options.startRun;
     if (factory === undefined) throw new Error('宿主未提供运行会话');
-    const next = await factory(session.document);
+    if (restart) htmlViews?.closeAll();
+    if (restart && activeRun?.reset !== undefined) {
+      paused = false;
+      activeRun.setTimeScale?.(timeScale);
+      await activeRun.reset();
+      await session.restartRun((id) => activeRun?.getModel(id));
+      publishState();
+      return;
+    }
+    if (restart) {
+      activePoseSub?.dispose();
+      activePoseSub = undefined;
+      activeElectricalSub?.dispose();
+      activeElectricalSub = undefined;
+      activeSensorDebugSub?.dispose();
+      activeSensorDebugSub = undefined;
+      physicsSink?.(undefined);
+      electricalSink?.(undefined);
+      sensorDebugSink?.(undefined);
+      const previous = activeRun;
+      activeRun = undefined;
+      await previous?.dispose();
+    }
+    let next: Scene3DRun;
+    try {
+      next = await factory(session.document, session.placements);
+    } catch (cause) {
+      if (restart) await session.exitRun();
+      throw cause;
+    }
     try {
       if (disposed) throw new Error('工作台已关闭');
       const model = (id: string) => next.getModel(id);
@@ -311,6 +470,7 @@ export async function createScene3DWorkbench(
       else await session.enterRun(model);
     } catch (cause) {
       await next.dispose();
+      if (restart) await session.exitRun();
       throw cause;
     }
     if (disposed) {
@@ -318,15 +478,85 @@ export async function createScene3DWorkbench(
       return;
     }
     const old = activeRun;
+    activePoseSub?.dispose();
+    activePoseSub = undefined;
+    activeElectricalSub?.dispose();
+    activeElectricalSub = undefined;
+    activeSensorDebugSub?.dispose();
+    activeSensorDebugSub = undefined;
     activeRun = next;
+    paused = false;
+    next.setTimeScale?.(timeScale);
+    next.setDebugTelemetry?.(debugTelemetryWanted);
+    next.setElectricalProbe?.(electricalProbeWanted);
+    next.setSensorDebug?.(sensorDebugWanted);
+    if (next.onDidPoseFrame !== undefined && next.bodyOrder !== undefined) {
+      const order = next.bodyOrder;
+      activePoseSub = next.onDidPoseFrame((frame) => {
+        session.renderScene.applyBodyPoses(frame, order);
+        physicsSink?.(frame, order);
+      });
+    }
+    if (next.onDidElectricalSnapshot !== undefined) {
+      activeElectricalSub = next.onDidElectricalSnapshot((snapshot) => {
+        electricalSink?.(snapshot);
+      });
+    }
+    if (next.onDidSensorDebugSnapshot !== undefined) {
+      activeSensorDebugSub = next.onDidSensorDebugSnapshot((snapshot) => {
+        sensorDebugSink?.(snapshot);
+      });
+    }
+    publishState();
     await old?.dispose();
   }
 
   async function stop() {
-    await session.exitRun();
+    paused = false;
+    activePoseSub?.dispose();
+    activePoseSub = undefined;
+    activeElectricalSub?.dispose();
+    activeElectricalSub = undefined;
+    activeSensorDebugSub?.dispose();
+    activeSensorDebugSub = undefined;
+    physicsSink?.(undefined);
+    electricalSink?.(undefined);
+    sensorDebugSink?.(undefined);
     const old = activeRun;
     activeRun = undefined;
+    htmlViews?.closeAll();
+    await session.exitRun();
     await old?.dispose();
+  }
+
+  async function pauseRun() {
+    if (activeRun === undefined || activeRun.pause === undefined || paused) return;
+    await activeRun.pause();
+    paused = true;
+    publishState();
+  }
+
+  async function resumeRun() {
+    if (activeRun === undefined || activeRun.resume === undefined || !paused) return;
+    await activeRun.resume();
+    paused = false;
+    publishState();
+  }
+
+  async function stepRun(steps = 1) {
+    if (activeRun === undefined || activeRun.step === undefined) return;
+    paused = true;
+    publishState();
+    await activeRun.step(steps);
+  }
+
+  function setTimeScale(nextScale: number) {
+    if (!Number.isFinite(nextScale) || nextScale <= 0) {
+      throw new Error('仿真倍速必须是大于 0 的有限数值');
+    }
+    timeScale = nextScale;
+    activeRun?.setTimeScale?.(nextScale);
+    publishState();
   }
 
   async function loadPreview(document: Scene3DDocument) {
@@ -402,6 +632,26 @@ export async function createScene3DWorkbench(
     'simulation.start': () => perform(() => start(false)),
     'simulation.stop': () => perform(stop),
     'simulation.restart': () => perform(() => start(true)),
+    'simulation.pause': () => perform(pauseRun),
+    'simulation.resume': () => perform(resumeRun),
+    'simulation.step': (params) => {
+      const steps = (params as { readonly steps?: number } | undefined)?.steps;
+      return perform(() => stepRun(steps));
+    },
+    'simulation.setTimeScale': (params) =>
+      setTimeScale((params as { readonly timeScale: number }).timeScale),
+    'scene3d.setPhysics': (params) => {
+      const physics = (params as { readonly physics: Scene3DPhysicsConfig | undefined }).physics;
+      const nextDoc: Scene3DDocument =
+        physics === undefined
+          ? (() => {
+              const rest = { ...session.document };
+              delete rest.physics;
+              return rest;
+            })()
+          : { ...session.document, physics };
+      return perform(() => session.replaceDocument(nextDoc));
+    },
     'scene3d.attach': (params) => {
       const { child, parent, localPose } = params as {
         readonly child: string;
@@ -512,6 +762,29 @@ export async function createScene3DWorkbench(
         }),
       );
     },
+    'scene3d.setWireColor': (params) => {
+      const { id, color } = params as { readonly id: string; readonly color?: string };
+      if (!session.document.connections.some((connection) => connection.id === id))
+        throw new Error(`找不到导线 ${id}`);
+      const trimmed = color?.trim() ?? '';
+      if (trimmed !== '' && !/^#[0-9a-f]{6}$/i.test(trimmed)) {
+        throw new Error('导线颜色必须为 #RRGGBB 格式');
+      }
+      return perform(() =>
+        session.replaceDocument({
+          ...session.document,
+          connections: session.document.connections.map((connection) => {
+            if (connection.id !== id) return connection;
+            if (trimmed === '') {
+              const rest = { ...connection };
+              delete rest.color;
+              return rest;
+            }
+            return { ...connection, color: trimmed };
+          }),
+        }),
+      );
+    },
     'scene3d.addWaypoint': (params) => {
       const { id, positionMm, index } = params as {
         readonly id: string;
@@ -598,6 +871,12 @@ export async function createScene3DWorkbench(
       disposed = true;
       abort.abort();
       subscription.dispose();
+      activePoseSub?.dispose();
+      activePoseSub = undefined;
+      activeElectricalSub?.dispose();
+      activeElectricalSub = undefined;
+      activeSensorDebugSub?.dispose();
+      activeSensorDebugSub = undefined;
       contentChanged.dispose();
       stateChanged.dispose();
       reported.dispose();
@@ -605,12 +884,14 @@ export async function createScene3DWorkbench(
       contextKeys.dispose();
       try {
         root.unmount();
+        mount.remove();
         try {
           releasePreview();
         } finally {
           session.dispose();
         }
       } finally {
+        void htmlViews?.dispose().catch(options.onDiagnostic ?? console.error);
         const run = activeRun;
         activeRun = undefined;
         if (run !== undefined) {
@@ -627,19 +908,88 @@ export async function createScene3DWorkbench(
     signal: abort.signal,
   };
 
-  const root = createRoot(host);
+  const mount = host.ownerDocument.createElement('div');
+  mount.className = 'mica-scene3d-mount';
+  host.append(mount);
+  if (options.viewBaseUrlTemplate !== undefined) {
+    htmlViews = createHtmlViewHost({
+      viewBaseUrlTemplate: options.viewBaseUrlTemplate,
+      container: host,
+      registry: options.registry,
+      describe(instanceId) {
+        if (disposed || busy || activeRun === undefined) return undefined;
+        const instance = document.instances.find((item) => item.id === instanceId);
+        const manifest = session.getManifest(instanceId);
+        if (instance === undefined || manifest === undefined) return undefined;
+        const dep = document.dependencies[instance.device];
+        if (dep === undefined) return undefined;
+        const props: Record<string, FusedPresentationProps[string]> = {};
+        for (const [name, descriptor] of Object.entries(manifest.properties ?? {})) {
+          const value = instance.properties?.[name] ?? descriptor.default;
+          if (
+            value === null ||
+            typeof value === 'string' ||
+            typeof value === 'number' ||
+            typeof value === 'boolean'
+          ) {
+            props[name] = value;
+          }
+        }
+        return {
+          device: instance.device,
+          lock: { id: instance.device, version: dep.version, integrity: dep.integrity },
+          props,
+          methods: Object.keys(manifest.model?.methods ?? {}),
+          events: Object.keys(manifest.model?.events ?? {}),
+          hasModel: manifest.model !== undefined,
+          views: manifest.view ?? {},
+        };
+      },
+      model(instanceId): IFusedModelClient | undefined {
+        const manifest = session.getManifest(instanceId);
+        if (manifest?.model === undefined) return undefined;
+        const client = activeRun?.getModel(instanceId);
+        if (client === undefined) throw new Error('The view model session is disconnected');
+        const events: Record<string, Event<ModelEvent<Value>>> = {};
+        for (const [name, outlet] of Object.entries(client.events)) {
+          if (outlet !== undefined) events[name] = outlet;
+        }
+        return { methods: client.methods, events };
+      },
+      onDiagnostic(failure) {
+        const message = `${failure.title}: ${failure.message}`;
+        reported.fire({
+          code: failure.code,
+          message,
+          instanceId: failure.instanceId,
+          severity: 'error',
+        });
+        options.onDiagnostic?.(new Error(message));
+      },
+    });
+  }
+
+  const root = createRoot(mount);
   root.render(
     <Workbench
       options={options}
       session={session}
       registry={registry}
       context={context}
+      htmlViews={htmlViews}
       controls={{
         getState,
         onDidChangeState: stateChanged.event,
         perform,
         start,
         stop,
+        pause: pauseRun,
+        resume: resumeRun,
+        step: stepRun,
+        setTimeScale,
+        hasTimeControls: () => activeRun?.pause !== undefined && activeRun?.resume !== undefined,
+        resolveResourceOption,
+        readDiskOption,
         loadPreview,
         releasePreview,
         openContainer,
@@ -651,6 +1001,32 @@ export async function createScene3DWorkbench(
           ),
         registerHandlers: (next) => {
           handlers = next;
+        },
+        hasWrench: () => activeRun?.applyExternalWrench !== undefined,
+        applyWrench: (wrench) => {
+          activeRun?.applyExternalWrench?.(wrench);
+        },
+        setDebugTelemetry: (enabled) => {
+          debugTelemetryWanted = enabled;
+          activeRun?.setDebugTelemetry?.(enabled);
+        },
+        registerPhysicsSink: (sink) => {
+          physicsSink = sink;
+        },
+        hasElectricalProbe: () => activeRun?.setElectricalProbe !== undefined,
+        setElectricalProbe: (enabled) => {
+          electricalProbeWanted = enabled;
+          activeRun?.setElectricalProbe?.(enabled);
+        },
+        registerElectricalSink: (sink) => {
+          electricalSink = sink;
+        },
+        setSensorDebug: (request) => {
+          sensorDebugWanted = request;
+          activeRun?.setSensorDebug?.(request);
+        },
+        registerSensorDebugSink: (sink) => {
+          sensorDebugSink = sink;
         },
       }}
       setInvalidation={(callback) => {
@@ -678,6 +1054,7 @@ function Workbench({
   session,
   registry,
   context,
+  htmlViews,
   controls,
   setInvalidation,
 }: {
@@ -685,10 +1062,18 @@ function Workbench({
   readonly session: View3DSession<RenderScene>;
   readonly registry: ContributionRegistry<Scene3DWorkbenchExtensionContext>;
   readonly context: Scene3DWorkbenchExtensionContext;
+  readonly htmlViews: IHtmlViewHost | undefined;
   readonly controls: Pick<Scene3DWorkbench, 'getState' | 'onDidChangeState'> & {
     perform(operation: () => Promise<void>): Promise<void>;
     start(restart: boolean): Promise<void>;
     stop(): Promise<void>;
+    pause(): Promise<void>;
+    resume(): Promise<void>;
+    step(steps?: number): Promise<void>;
+    setTimeScale(nextScale: number): void;
+    hasTimeControls(): boolean;
+    readonly resolveResourceOption: ResourceResolver | undefined;
+    readonly readDiskOption: DiskReader | undefined;
     loadPreview(document: Scene3DDocument): Promise<RenderScene>;
     releasePreview(): void;
     openContainer(id: string | undefined): void;
@@ -699,12 +1084,56 @@ function Workbench({
       readonly selectionCount?: number;
     }): void;
     registerHandlers(handlers: Readonly<Record<string, (params: unknown) => unknown>>): void;
+    hasWrench(): boolean;
+    applyWrench(wrench: PhysicsExternalWrench): void;
+    setDebugTelemetry(enabled: boolean): void;
+    registerPhysicsSink(
+      sink:
+        | ((
+            frame: PhysicsWorldPoseFrame | undefined,
+            order?: readonly { readonly instanceId: string; readonly bodyId: string }[],
+          ) => void)
+        | undefined,
+    ): void;
+    hasElectricalProbe(): boolean;
+    setElectricalProbe(enabled: boolean): void;
+    registerElectricalSink(
+      sink: ((snapshot: Scene3DElectricalSnapshot | undefined) => void) | undefined,
+    ): void;
+    setSensorDebug(request: PhysicsSensorDebugRequest | undefined): void;
+    registerSensorDebugSink(
+      sink: ((snapshot: PhysicsSensorDebugSnapshot | undefined) => void) | undefined,
+    ): void;
   };
   readonly setInvalidation: (callback: (() => void) | undefined) => void;
 }) {
   const [selection, setSelection] = useState<string>();
   const [tool, setTool] = useState<Scene3DTool>('select');
+  const [runTool, setRunTool] = useState<'select' | 'push' | 'probe'>('select');
+  const [livePinsExpanded, setLivePinsExpanded] = useState(false);
+  const [electricalSnapshot, setElectricalSnapshot] = useState<Scene3DElectricalSnapshot>();
+  const [livePose, setLivePose] = useState<Scene3DPose>();
+  const [debugLayers, setDebugLayers] = useState<DebugOverlayLayers>({
+    contacts: true,
+    colliders: true,
+    joints: true,
+    com: true,
+    contactForces: true,
+    rayArrays: true,
+    cameras: true,
+    magnetic: true,
+    fieldsAndWelds: true,
+    beaconsAndFt: true,
+  });
+  const [cameraPreviewEnabled, setCameraPreviewEnabled] = useState(false);
+  const [cameraPreviewMode, setCameraPreviewMode] = useState<'single' | 'grid'>('single');
+  const [selectedCameraKey, setSelectedCameraKey] = useState<string>();
+  const [cameraUserLocked, setCameraUserLocked] = useState(false);
+  const [cameraFrames, setCameraFrames] = useState<
+    ReadonlyMap<string, PhysicsSensorDebugCameraFrame>
+  >(() => new Map());
   const [camera, setCamera] = useState<Scene3DCamera>('perspective');
+  const [followCamera, setFollowCamera] = useState(false);
   const [draftPose, setDraftPose] = useState<Scene3DPose>();
   const [placement, setPlacement] = useState<
     | {
@@ -726,6 +1155,8 @@ function Workbench({
   >();
   const [placementTarget, setPlacementTarget] = useState<Scene3DMount['parent']>();
   const [placementKind, setPlacementKind] = useState<PlacementKind>();
+  const [moveSnap, setMoveSnap] = useState(false);
+  const [snapStatus, setSnapStatus] = useState<Scene3DSnapStatus>();
   const [pendingWire, setPendingWire] = useState<Scene3DContactEndpoint>();
   const [selectedWire, setSelectedWire] = useState<string>();
   const [hoverContact, setHoverContact] = useState<{
@@ -738,19 +1169,36 @@ function Workbench({
     readonly x: number;
     readonly y: number;
   }>();
-  const [jointPreview, setJointPreview] = useState<{
-    readonly scene: RenderScene;
-    readonly instance: string;
-    readonly joint: string;
-    readonly angle: number;
-  }>();
+  const [hoverControlCallout, setHoverControlCallout] = useState<Scene3DControlHover>();
   const [error, setError] = useState<string>();
+  const [propertyHeight, setPropertyHeight] = useState<number>();
+  const [emptyPropertiesCollapsed, setEmptyPropertiesCollapsed] = useState(false);
+  const [, setHtmlViewVersion] = useState(0);
+  useEffect(() => {
+    if (htmlViews === undefined) return;
+    const sub = htmlViews.onDidChange(() => setHtmlViewVersion((n) => n + 1));
+    return () => sub.dispose();
+  }, [htmlViews]);
   const state = useSyncExternalStore((notify) => {
     const sub = controls.onDidChangeState(notify);
     return () => sub.dispose();
   }, controls.getState);
-  const { busy, mode, activeContainer } = state;
+  const { busy, mode, activeContainer, paused, timeScale } = state;
   const running = mode === 'run';
+  const hasWrench = running && controls.hasWrench();
+  const hasElectricalProbe = running && controls.hasElectricalProbe();
+  const hasTimeControls = running && controls.hasTimeControls();
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const document = useSyncExternalStore(
+    (notify) => {
+      const sub = session.onDidChange(notify);
+      return () => sub.dispose();
+    },
+    () => session.document,
+  );
   const scene = useSyncExternalStore(
     (notify) => {
       const sub = session.onDidChange(notify);
@@ -758,9 +1206,121 @@ function Workbench({
     },
     () => session.renderScene,
   );
+  const sceneStructure = useSyncExternalStore(
+    (notify) => {
+      const sub = session.onDidChange(notify);
+      return () => sub.dispose();
+    },
+    () => session.renderScene.structureVersion,
+  );
   const viewportHost = useRef<HTMLDivElement>(null);
+  const sectionRef = useRef<HTMLElement>(null);
   const viewport = useRef<ReturnType<typeof createViewport>>(undefined);
   const nameInput = useRef<HTMLInputElement>(null);
+  const renderFrameTimesRef = useRef<number[]>([]);
+  const simSamplesRef = useRef<Array<{ readonly wallMs: number; readonly simTimeMs: number }>>([]);
+  const latestSimTimeMsRef = useRef(0);
+  const runningRef = useRef(running);
+  runningRef.current = running;
+  const [stats, setStats] = useState<{
+    readonly fps: number;
+    readonly speedText: string;
+    readonly simTimeMs: number;
+  }>({
+    fps: 0,
+    speedText: '—',
+    simTimeMs: 0,
+  });
+
+  useEffect(() => {
+    controls.registerElectricalSink((snap) => setElectricalSnapshot(snap));
+    return () => controls.registerElectricalSink(undefined);
+  }, [controls]);
+
+  useEffect(() => {
+    controls.registerSensorDebugSink((snapshot) => {
+      viewport.current?.setSensorDebug(snapshot);
+      if (snapshot === undefined) {
+        setCameraFrames((prev) => (prev.size === 0 ? prev : new Map()));
+        return;
+      }
+      if (snapshot.cameras !== undefined) {
+        setCameraFrames((prev) => {
+          const next = new Map(prev);
+          for (const frame of snapshot.cameras!) {
+            next.set(`${frame.instanceId}\u0000${frame.cameraId}`, frame);
+          }
+          return next;
+        });
+      }
+    });
+    return () => controls.registerSensorDebugSink(undefined);
+  }, [controls]);
+
+  useEffect(() => {
+    if (!running) {
+      simSamplesRef.current.length = 0;
+      latestSimTimeMsRef.current = 0;
+      setElectricalSnapshot(undefined);
+      setCameraFrames((prev) => (prev.size === 0 ? prev : new Map()));
+      viewport.current?.setSensorDebug(undefined);
+      setRunTool('select');
+    }
+  }, [running]);
+
+  useEffect(() => {
+    const sampleInterval = window.setInterval(() => {
+      const now = performance.now();
+      const cutoff = now - 1000;
+
+      const frames = renderFrameTimesRef.current;
+      let pruneFrames = 0;
+      while (pruneFrames < frames.length && frames[pruneFrames]! < cutoff) {
+        pruneFrames += 1;
+      }
+      if (pruneFrames > 0) frames.splice(0, pruneFrames);
+      let nextFps = 0;
+      if (frames.length > 0 && now - frames[frames.length - 1]! <= 400) {
+        if (frames.length < 2) {
+          nextFps = 1;
+        } else {
+          const first = frames[0]!;
+          const last = frames[frames.length - 1]!;
+          const span = Math.max(16, last - first, now - first - 32);
+          nextFps = Math.round(((frames.length - 1) * 1000) / span);
+        }
+      }
+
+      const samples = simSamplesRef.current;
+      let pruneSamples = 0;
+      while (pruneSamples < samples.length && samples[pruneSamples]!.wallMs < cutoff) {
+        pruneSamples += 1;
+      }
+      if (pruneSamples > 0) samples.splice(0, pruneSamples);
+      let nextSpeedText = '—';
+      if (runningRef.current && pausedRef.current) {
+        nextSpeedText = '已暂停';
+      } else if (runningRef.current && samples.length >= 2) {
+        const first = samples[0]!;
+        const last = samples[samples.length - 1]!;
+        if (now - last.wallMs <= 1000) {
+          const dtWall = last.wallMs - first.wallMs;
+          const dtSim = last.simTimeMs - first.simTimeMs;
+          if (dtWall >= 50 && dtSim >= 0) {
+            nextSpeedText = `${(dtSim / dtWall).toFixed(2)}×`;
+          }
+        }
+      }
+
+      const nextSimTimeMs = runningRef.current ? latestSimTimeMsRef.current : 0;
+      setStats((prev) =>
+        prev.fps === nextFps && prev.speedText === nextSpeedText && prev.simTimeMs === nextSimTimeMs
+          ? prev
+          : { fps: nextFps, speedText: nextSpeedText, simTimeMs: nextSimTimeMs },
+      );
+    }, 250);
+    return () => window.clearInterval(sampleInterval);
+  }, []);
 
   const report = (cause: unknown) => {
     const failure = cause instanceof Error ? cause : new Error(String(cause));
@@ -785,6 +1345,7 @@ function Workbench({
 
   function select(id: string | undefined) {
     setSelection(id);
+    if (id !== undefined) setSelectedWire(undefined);
     setDraftPose(undefined);
     if (id !== undefined && activeContainer !== 'mica.objects' && activeContainer !== 'mica.debug')
       controls.openContainer('mica.inspector');
@@ -827,7 +1388,6 @@ function Workbench({
     addWaypoint,
     moveWaypoint,
     removeWaypoint,
-    setWaypoints,
   });
   handlers.current = {
     select,
@@ -840,9 +1400,13 @@ function Workbench({
     addWaypoint,
     moveWaypoint,
     removeWaypoint,
-    setWaypoints,
   };
-  function transform(id: string, pose: Scene3DPose, commit: boolean) {
+  function transform(
+    id: string,
+    pose: Scene3DPose,
+    commit: boolean,
+    mountCommit?: Scene3DMountCommit,
+  ) {
     if (!commit) {
       setDraftPose(pose);
       return;
@@ -850,7 +1414,11 @@ function Workbench({
     const previous = getPose(session.document, id);
     action(async () => {
       try {
-        await session.replaceDocument(withPose(session.document, id, pose));
+        const nextDoc =
+          mountCommit !== undefined
+            ? changeMount(session.document, id, pose, mountCommit.parent)
+            : withPose(session.document, id, pose);
+        await session.replaceDocument(nextDoc);
       } catch (cause) {
         const object = session.renderScene.instance(id);
         if (object !== undefined) applyPose(object, previous);
@@ -862,13 +1430,21 @@ function Workbench({
     });
   }
 
+  useEffect(() => {
+    const clearModifier = () => viewport.current?.setSnapModifier(false);
+    window.addEventListener('blur', clearModifier);
+    return () => window.removeEventListener('blur', clearModifier);
+  }, []);
+
   useLayoutEffect(() => {
     if (viewportHost.current === null) return;
     try {
       const value = createViewport(viewportHost.current, {
         select: (id) => handlers.current.select(id),
-        transform: (id, pose, commit) => handlers.current.transform(id, pose, commit),
+        transform: (id, pose, commit, mountCommit) =>
+          handlers.current.transform(id, pose, commit, mountCommit),
         endTransform: () => setDraftPose(undefined),
+        snapStatus: setSnapStatus,
         preview: setPlacementKind,
         place: (pose) => handlers.current.place(pose),
         wire: (endpoint, waypoints) => handlers.current.wire(endpoint, waypoints),
@@ -877,15 +1453,49 @@ function Workbench({
         moveWaypoint: (id, index, positionMm) =>
           handlers.current.moveWaypoint(id, index, positionMm),
         removeWaypoint: (id, index) => handlers.current.removeWaypoint(id, index),
-        setWaypoints: (id, waypoints) => handlers.current.setWaypoints(id, waypoints),
         hover: (endpoint, x, y) => handlers.current.hover(endpoint, x, y),
         hoverWire: (id, x, y) => handlers.current.hoverWire(id, x, y),
+        hoverControl: (info) => setHoverControlCallout(info),
+        applyWrench: (wrench) => controls.applyWrench(wrench),
+        onRenderFrame: (nowMs) => {
+          renderFrameTimesRef.current.push(nowMs);
+        },
       });
       viewport.current = value;
+      controls.registerPhysicsSink((frame, order) => {
+        value.setPhysicsDebug(frame, order);
+        if (frame === undefined) {
+          simSamplesRef.current.length = 0;
+          latestSimTimeMsRef.current = 0;
+          return;
+        }
+        if (frame.simTimeMs !== undefined) {
+          latestSimTimeMsRef.current = frame.simTimeMs;
+          if (pausedRef.current) {
+            setStats((prev) => ({
+              ...prev,
+              speedText: '已暂停',
+              simTimeMs: frame.simTimeMs!,
+            }));
+          }
+          const wallMs = performance.now();
+          const samples = simSamplesRef.current;
+          const prev = samples.length > 0 ? samples[samples.length - 1] : undefined;
+          if (prev !== undefined && frame.simTimeMs < prev.simTimeMs) {
+            samples.length = 0;
+          }
+          samples.push({ wallMs, simTimeMs: frame.simTimeMs });
+        }
+      });
       setInvalidation(value.invalidate);
-      value.setScene(session.renderScene, session.document.connections);
+      value.setScene(
+        session.renderScene,
+        session.document.connections,
+        session.renderScene.structureVersion,
+      );
       value.fit();
       return () => {
+        controls.registerPhysicsSink(undefined);
         setInvalidation(undefined);
         viewport.current = undefined;
         value.dispose();
@@ -895,21 +1505,113 @@ function Workbench({
     }
   }, [session, setInvalidation]);
 
-  const document = session.document;
   const selected = document.instances.find(({ id }) => id === selection);
   const activeId = selected?.id;
   const disabled = busy || running;
+  const activeIdRef = useRef(activeId);
+  activeIdRef.current = activeId;
+  const wantsElectricalTelemetry =
+    running && (runTool === 'probe' || (activeId !== undefined && livePinsExpanded));
+  useEffect(() => {
+    controls.setElectricalProbe(wantsElectricalTelemetry);
+    return () => controls.setElectricalProbe(false);
+  }, [controls, wantsElectricalTelemetry]);
+  useEffect(() => {
+    if (htmlViews === undefined) return;
+    for (const view of htmlViews.views) {
+      if (view.location === 'sidebar' && view.instanceId !== activeId) {
+        view.close();
+      }
+    }
+  }, [htmlViews, activeId]);
+  const [groundTextureUrl, setGroundTextureUrl] = useState<string | undefined>(undefined);
+  const [groundAssetRevision, setGroundAssetRevision] = useState(0);
+  const groundTexture = resolveScene3DPhysics(document.physics).ground.texture;
+  useEffect(() => {
+    if (groundTexture === undefined) {
+      setGroundTextureUrl(undefined);
+      return;
+    }
+    if (groundTexture.src !== undefined) {
+      setGroundTextureUrl(groundTexture.src);
+      return;
+    }
+    const assetId = groundTexture.assetId;
+    if (assetId === undefined || options.assets === undefined) {
+      setGroundTextureUrl(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    void options.assets
+      .read(assetId, controller.signal)
+      .then((bytes) => {
+        if (controller.signal.aborted) return;
+        const lower = groundTexture.name?.toLowerCase();
+        const type = lower?.endsWith('.svg')
+          ? 'image/svg+xml'
+          : lower?.endsWith('.jpg') || lower?.endsWith('.jpeg')
+            ? 'image/jpeg'
+            : lower?.endsWith('.webp')
+              ? 'image/webp'
+              : lower?.endsWith('.gif')
+                ? 'image/gif'
+                : 'image/png';
+        objectUrl = URL.createObjectURL(new Blob([bytes.slice().buffer], { type }));
+        setGroundTextureUrl(objectUrl);
+      })
+      .catch((cause: unknown) => {
+        if (controller.signal.aborted) return;
+        reportRef.current(cause);
+        setGroundTextureUrl(undefined);
+      });
+    return () => {
+      controller.abort();
+      if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl);
+    };
+  }, [
+    groundTexture?.assetId,
+    groundTexture?.name,
+    groundTexture?.src,
+    options.assets,
+    groundAssetRevision,
+  ]);
   const placing = placement?.base === document ? placement : undefined;
   useLayoutEffect(() => {
-    viewport.current?.setScene(scene, document.connections);
-    viewport.current?.setSelection(activeId, disabled ? 'select' : tool);
-  }, [scene, activeId, disabled, tool, document.connections]);
+    viewport.current?.setScene(scene, document.connections, sceneStructure);
+    viewport.current?.setSelection(activeId, running ? 'select' : tool);
+  }, [scene, sceneStructure, activeId, running, tool, document.connections]);
   useLayoutEffect(() => {
     viewport.current?.setWiring(pendingWire, selectedWire);
-  }, [pendingWire, selectedWire, scene]);
+  }, [pendingWire, selectedWire, scene, sceneStructure]);
+  useLayoutEffect(() => {
+    viewport.current?.setGround(resolveScene3DPhysics(document.physics).ground, groundTextureUrl);
+  }, [document.physics, groundTextureUrl, scene]);
   useLayoutEffect(() => {
     viewport.current?.setDebug(activeContainer === 'mica.debug' ? document.connections : undefined);
-  }, [scene, activeContainer, document.connections]);
+    viewport.current?.setDebugLayers(debugLayers);
+    controls.setDebugTelemetry(
+      activeContainer === 'mica.debug' && Boolean(debugLayers.com || debugLayers.contactForces),
+    );
+  }, [
+    controls,
+    scene,
+    sceneStructure,
+    activeContainer,
+    document.connections,
+    debugLayers,
+    running,
+  ]);
+  useLayoutEffect(() => {
+    viewport.current?.setRunInteraction(hasWrench && runTool === 'push');
+    viewport.current?.setProbeMode(running && hasElectricalProbe && runTool === 'probe');
+    viewport.current?.setControlsEnabled(running && !busy && runTool === 'select');
+  }, [running, busy, hasWrench, hasElectricalProbe, runTool]);
+  useLayoutEffect(() => {
+    const active = !running && !busy && tool === 'translate' && placing === undefined;
+    viewport.current?.setMoveSnap(active && moveSnap);
+    if (!active) setSnapStatus(undefined);
+  }, [running, busy, tool, placing, moveSnap]);
   useLayoutEffect(() => {
     viewport.current?.setPlacement(placing?.preview, placementTarget, placing?.anchor);
     if (placement !== undefined && placing === undefined) {
@@ -927,6 +1629,125 @@ function Workbench({
   const mounted = document.mounts.find(({ child }) => child === activeId);
   const pose = activeId === undefined ? IDENTITY_POSE : (draftPose ?? getPose(document, activeId));
   const manifest = activeId === undefined ? undefined : session.getManifest(activeId);
+  const getViewLayout = (instanceId: string): InstanceViewLayout | undefined => {
+    const instanceManifest = session.getManifest(instanceId);
+    if (instanceManifest === undefined) return undefined;
+    const saved = document.instances.find((item) => item.id === instanceId)?.viewLayout;
+    const availableHeight = sectionRef.current?.clientHeight ?? 640;
+    return resolveViewLayout(saved, instanceManifest.view, availableHeight);
+  };
+  const changeViewLayout = (instanceId: string, next: InstanceViewLayout | undefined) => {
+    try {
+      session.setViewLayout(instanceId, next);
+    } catch (cause) {
+      report(cause);
+      return;
+    }
+    const instanceManifest = session.getManifest(instanceId);
+    const availableHeight = sectionRef.current?.clientHeight ?? 640;
+    const resolved =
+      instanceManifest === undefined
+        ? undefined
+        : resolveViewLayout(next, instanceManifest.view, availableHeight);
+    if (resolved !== undefined) {
+      for (const handle of htmlViews?.views ?? []) {
+        if (handle.instanceId !== instanceId) continue;
+        const target = resolved.views.find((view) => view.viewId === handle.viewId);
+        if (target === undefined) handle.close();
+        else {
+          handle.setLocation(target.location);
+          handle.setVisible(!target.collapsed || target.location === 'floating');
+        }
+      }
+    }
+  };
+  const openView = (instanceId: string, viewId: string, location?: 'sidebar' | 'floating') => {
+    if (!running || busy || htmlViews === undefined) return;
+    const currentLayout = getViewLayout(instanceId);
+    const target = currentLayout?.views.find((view) => view.viewId === viewId);
+    if (currentLayout === undefined || target === undefined) return;
+    const nextLocation = location ?? target.location;
+    if (target.collapsed || target.location !== nextLocation) {
+      changeViewLayout(instanceId, {
+        ...currentLayout,
+        views: currentLayout.views.map((view) =>
+          view.viewId === viewId ? { ...view, collapsed: false, location: nextLocation } : view,
+        ),
+      });
+    }
+    if (nextLocation === 'sidebar') {
+      setSelection(instanceId);
+      setSelectedWire(undefined);
+      controls.openContainer('mica.inspector');
+    }
+    const existing = htmlViews.get(instanceId, viewId);
+    if (existing !== undefined) {
+      existing.setLocation(nextLocation);
+      existing.setVisible(true);
+      existing.focus();
+      return;
+    }
+    void htmlViews
+      .open({ instanceId, viewId, location: nextLocation })
+      .then((handle) => {
+        handle.setLocation(nextLocation);
+        handle.setVisible(true);
+        handle.focus();
+      })
+      .catch((cause: unknown) => {
+        if (context.signal.aborted) return;
+        if (isHtmlViewError(cause) && cause.code === 'view/unavailable-mode') return;
+        report(cause);
+      });
+  };
+  const setViewLocation = (
+    instanceId: string,
+    viewId: string,
+    location: 'sidebar' | 'floating',
+  ) => {
+    const currentLayout = getViewLayout(instanceId);
+    if (currentLayout === undefined) return;
+    changeViewLayout(instanceId, {
+      ...currentLayout,
+      views: currentLayout.views.map((view) =>
+        view.viewId === viewId ? { ...view, location, collapsed: false } : view,
+      ),
+    });
+    if (location === 'sidebar') {
+      setSelection(instanceId);
+      setSelectedWire(undefined);
+      controls.openContainer('mica.inspector');
+    }
+    if (running && !busy && htmlViews !== undefined) {
+      const existing = htmlViews.get(instanceId, viewId);
+      if (existing !== undefined) {
+        existing.setLocation(location);
+        existing.setVisible(true);
+        existing.focus();
+      } else {
+        openView(instanceId, viewId, location);
+      }
+    }
+  };
+  const firstDynamicId = document.instances.find(({ id }) =>
+    scene.placements.get(id)?.bodies.some(({ kind }) => kind === 'dynamic'),
+  )?.id;
+  const followTargetId = followCamera ? (activeId ?? firstDynamicId) : undefined;
+  useLayoutEffect(() => {
+    viewport.current?.setFollowTarget(followTargetId);
+  }, [followTargetId, scene]);
+
+  useEffect(() => {
+    if (!running || activeContainer !== 'mica.inspector' || activeId === undefined) {
+      setLivePose(undefined);
+      return;
+    }
+    setLivePose(scene.liveWorldPose(activeId));
+    const timer = window.setInterval(() => {
+      setLivePose(scene.liveWorldPose(activeId));
+    }, 120);
+    return () => window.clearInterval(timer);
+  }, [running, activeContainer, activeId, scene]);
   const labels = new Map<string, string>();
   {
     const counts = new Map<string, number>();
@@ -938,6 +1759,160 @@ function Workbench({
     }
   }
   const label = (id: string) => labels.get(id) ?? id;
+  const sensorCaps = useMemo(() => {
+    let hasRayArrays = false;
+    let hasCameras = false;
+    let hasMagnetic = false;
+    let hasFieldsAndWelds = false;
+    let hasBeaconsAndFt = false;
+    let hasDynamicWelds = false;
+    let hasBeaconReceivers = false;
+    let hasForceTorque = false;
+    for (const p of scene.placements.values()) {
+      if ((p.rayArrays?.length ?? 0) > 0) hasRayArrays = true;
+      if ((p.cameras?.length ?? 0) > 0) hasCameras = true;
+      if (
+        (p.magneticPaths?.length ?? 0) > 0 ||
+        (p.magnets?.length ?? 0) > 0 ||
+        (p.magneticSensors?.length ?? 0) > 0
+      ) {
+        hasMagnetic = true;
+      }
+      if ((p.dynamicWelds?.length ?? 0) > 0) hasDynamicWelds = true;
+      if (
+        (p.scalarSources?.length ?? 0) > 0 ||
+        (p.scalarSensors?.length ?? 0) > 0 ||
+        (p.dynamicWelds?.length ?? 0) > 0
+      ) {
+        hasFieldsAndWelds = true;
+      }
+      if ((p.beaconReceivers?.length ?? 0) > 0) hasBeaconReceivers = true;
+      if ((p.forceTorqueSensors?.length ?? 0) > 0) hasForceTorque = true;
+      if (
+        (p.beacons?.length ?? 0) > 0 ||
+        (p.beaconReceivers?.length ?? 0) > 0 ||
+        (p.gnssSensors?.length ?? 0) > 0 ||
+        (p.forceTorqueSensors?.length ?? 0) > 0
+      ) {
+        hasBeaconsAndFt = true;
+      }
+    }
+    return {
+      hasAny: hasRayArrays || hasCameras || hasMagnetic || hasFieldsAndWelds || hasBeaconsAndFt,
+      hasRayArrays,
+      hasCameras,
+      hasMagnetic,
+      hasFieldsAndWelds,
+      hasBeaconsAndFt,
+      hasDynamicWelds,
+      hasBeaconReceivers,
+      hasForceTorque,
+    };
+  }, [scene, sceneStructure]);
+
+  const sceneCameras = useMemo<readonly Scene3DCameraDescriptor[]>(() => {
+    const list: Scene3DCameraDescriptor[] = [];
+    let colorIdx = 0;
+    for (const placement of scene.placements.values()) {
+      for (const cam of placement.cameras ?? []) {
+        const key = `${placement.instanceId}\u0000${cam.id}`;
+        const color = DEBUG_CAMERA_COLORS[colorIdx % DEBUG_CAMERA_COLORS.length]!;
+        colorIdx += 1;
+        list.push({
+          key,
+          instanceId: placement.instanceId,
+          cameraId: cam.id,
+          label: `${label(placement.instanceId)} · ${cam.id}`,
+          color,
+          width: cam.width,
+          height: cam.height,
+          format: cam.format ?? 'gray',
+          nearMm: cam.nearMm ?? 10,
+          farMm: cam.farMm ?? 1000,
+        });
+      }
+    }
+    return list;
+  }, [scene, sceneStructure, document]);
+
+  const resolvedCameraKey = useMemo(() => {
+    if (sceneCameras.length === 0) return '';
+    if (
+      selectedCameraKey !== undefined &&
+      sceneCameras.some(({ key }) => key === selectedCameraKey)
+    ) {
+      return selectedCameraKey;
+    }
+    return sceneCameras[0]!.key;
+  }, [sceneCameras, selectedCameraKey]);
+
+  useEffect(() => {
+    if (sceneCameras.length === 0) {
+      setSelectedCameraKey(undefined);
+      setCameraUserLocked(false);
+      return;
+    }
+    if (activeId !== undefined && !cameraUserLocked) {
+      const match = sceneCameras.find(({ instanceId }) => instanceId === activeId);
+      if (match !== undefined && match.key !== selectedCameraKey) {
+        setSelectedCameraKey(match.key);
+      }
+    }
+  }, [activeId, cameraUserLocked, sceneCameras, selectedCameraKey]);
+
+  const wantedCameras = useMemo<readonly PhysicsSensorDebugCameraRef[] | undefined>(() => {
+    if (!running || !cameraPreviewEnabled || sceneCameras.length === 0) return undefined;
+    if (cameraPreviewMode === 'grid' && sceneCameras.length > 1) {
+      return sceneCameras.slice(0, 4).map(({ instanceId, cameraId }) => ({ instanceId, cameraId }));
+    }
+    const active = sceneCameras.find(({ key }) => key === resolvedCameraKey) ?? sceneCameras[0];
+    return active === undefined
+      ? undefined
+      : [{ instanceId: active.instanceId, cameraId: active.cameraId }];
+  }, [running, cameraPreviewEnabled, cameraPreviewMode, sceneCameras, resolvedCameraKey]);
+
+  const activeSensorLayers = running && activeContainer === 'mica.debug';
+  const sensorDebugRequest = useMemo<PhysicsSensorDebugRequest | undefined>(() => {
+    if (!running) return undefined;
+    const rayArrays =
+      activeSensorLayers && sensorCaps.hasRayArrays && (debugLayers.rayArrays ?? true);
+    const dynamicWelds =
+      activeSensorLayers && sensorCaps.hasDynamicWelds && (debugLayers.fieldsAndWelds ?? true);
+    const beacons =
+      activeSensorLayers && sensorCaps.hasBeaconReceivers && (debugLayers.beaconsAndFt ?? true);
+    const forceTorque =
+      activeSensorLayers && sensorCaps.hasForceTorque && (debugLayers.beaconsAndFt ?? true);
+    const cameras = wantedCameras;
+    if (
+      !rayArrays &&
+      !dynamicWelds &&
+      !beacons &&
+      !forceTorque &&
+      (cameras === undefined || cameras.length === 0)
+    ) {
+      return undefined;
+    }
+    return {
+      ...(rayArrays ? { rayArrays: true } : {}),
+      ...(dynamicWelds ? { dynamicWelds: true } : {}),
+      ...(beacons ? { beacons: true } : {}),
+      ...(forceTorque ? { forceTorque: true } : {}),
+      ...(cameras !== undefined && cameras.length > 0 ? { cameras } : {}),
+    };
+  }, [running, activeSensorLayers, sensorCaps, debugLayers, wantedCameras]);
+
+  useEffect(() => {
+    controls.setSensorDebug(sensorDebugRequest);
+    if (sensorDebugRequest === undefined) {
+      viewport.current?.setSensorDebug(undefined);
+    }
+  }, [controls, sensorDebugRequest]);
+  const formatEndpoint = (endpoint: Scene3DContactEndpoint) =>
+    `${label(endpoint.instance)} · ${
+      endpoint.connector === undefined
+        ? endpoint.contact
+        : `${endpoint.connector} / ${endpoint.contact}`
+    }`;
   const activeWire =
     selectedWire === undefined
       ? undefined
@@ -1105,6 +2080,10 @@ function Workbench({
     const current = pendingWire;
     if (current === undefined) {
       setPendingWire(endpoint);
+      setSelectedWire(undefined);
+      setSelection(undefined);
+      if (activeContainer !== 'mica.objects' && activeContainer !== 'mica.debug')
+        controls.openContainer('mica.inspector');
       return;
     }
     setPendingWire(undefined);
@@ -1147,7 +2126,7 @@ function Workbench({
           },
         ],
       });
-      setSelectedWire(id);
+      selectWire(id);
     });
   }
 
@@ -1172,13 +2151,6 @@ function Workbench({
       .catch((cause: unknown) => report(cause));
   }
 
-  function setWaypoints(id: string, waypoints: readonly Scene3DWaypointPoint[]) {
-    setError(undefined);
-    void controls
-      .runCommand('scene3d.setWaypoints', { id, waypoints })
-      .catch((cause: unknown) => report(cause));
-  }
-
   function resetRoute(id: string) {
     setError(undefined);
     void controls.runCommand('scene3d.resetRoute', { id }).catch((cause: unknown) => report(cause));
@@ -1186,7 +2158,11 @@ function Workbench({
 
   function selectWire(id: string | undefined) {
     setSelectedWire(id);
-    if (id !== undefined) setSelection(undefined);
+    if (id !== undefined) {
+      setSelection(undefined);
+      if (activeContainer !== 'mica.objects' && activeContainer !== 'mica.debug')
+        controls.openContainer('mica.inspector');
+    }
   }
 
   useLayoutEffect(() => {
@@ -1248,23 +2224,213 @@ function Workbench({
     normalizeTheme(options.theme),
     matchMedia('(prefers-color-scheme: dark)').matches,
   );
-  const callout =
-    hoverContact !== undefined
-      ? calloutLayout(hoverContact.x, hoverContact.y, viewportHost.current)
-      : hoverWireCallout === undefined
-        ? undefined
-        : calloutLayout(hoverWireCallout.x, hoverWireCallout.y, viewportHost.current);
+  useLayoutEffect(() => {
+    if (htmlViews === undefined || sectionRef.current === null) return;
+    htmlViews.setTheme({
+      appearance: theme.appearance,
+      colors: readCanvasTheme(sectionRef.current),
+    });
+  }, [htmlViews, theme]);
   const wireCallout =
     hoverWireCallout === undefined
       ? undefined
       : document.connections.find(({ id }) => id === hoverWireCallout.id);
-  const calloutPoint = hoverContact ?? hoverWireCallout;
+  const pinStateMap = useMemo(() => {
+    const map = new Map<string, Scene3DElectricalPinState>();
+    for (const pin of electricalSnapshot?.pins ?? []) {
+      map.set(`${pin.instanceId}\u0000${pin.pin}`, pin);
+    }
+    return map;
+  }, [electricalSnapshot]);
+
+  const faultInstanceIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of electricalSnapshot?.faults ?? []) {
+      if (f.instanceId !== undefined) set.add(f.instanceId);
+    }
+    return set;
+  }, [electricalSnapshot]);
+
+  const probeStyleOf = (
+    sample: Scene3DElectricalPinState | undefined,
+    faulted: boolean,
+  ): WiringElectricalWireStyle => {
+    if (faulted) return { color: '#ff2d55', emissive: '#ff2d55', emissiveIntensity: 0.75 };
+    if (sample === undefined || sample.status === 'floating' || sample.voltage === null) {
+      return { color: '#a855f7', emissive: '#a855f7', emissiveIntensity: 0.25 };
+    }
+    const v = sample.voltage;
+    if (Math.abs(v) < 0.15) return { color: '#64748b', emissive: '#000000', emissiveIntensity: 0 };
+    if (v < 1.5) return { color: '#38bdf8', emissive: '#0ea5e9', emissiveIntensity: 0.2 };
+    if (v <= 4.2) return { color: '#f59e0b', emissive: '#f59e0b', emissiveIntensity: 0.35 };
+    return { color: '#ef4444', emissive: '#ef4444', emissiveIntensity: 0.45 };
+  };
+
+  const formatPinVoltage = (sample: Scene3DElectricalPinState | undefined): string => {
+    if (sample === undefined) return '未采集';
+    if (sample.status === 'floating' || sample.voltage === null) return '浮空 (Z)';
+    const lvl = sample.level === 'high' ? ' · HIGH' : sample.level === 'low' ? ' · LOW' : '';
+    return `${sample.voltage.toFixed(2)} V${lvl}`;
+  };
+
+  const electricalOverlay = useMemo<WiringElectricalOverlay | undefined>(() => {
+    const showProbe = running && runTool === 'probe' && electricalSnapshot !== undefined;
+    const hasFault = running && faultInstanceIds.size > 0;
+    if (!showProbe && !hasFault) return undefined;
+    const wireColors = new Map<string, WiringElectricalWireStyle>();
+    const padColors = new Map<string, string>();
+
+    for (const [instId, instPlacement] of scene.placements) {
+      const faulted = faultInstanceIds.has(instId);
+      for (const contact of instPlacement.contacts) {
+        if (!showProbe && !faulted) continue;
+        const sample =
+          contact.pinId === undefined
+            ? undefined
+            : pinStateMap.get(`${instId}\u0000${contact.pinId}`);
+        padColors.set(contactKey(instId, contact.id), probeStyleOf(sample, faulted).color);
+      }
+    }
+
+    for (const conn of document.connections) {
+      const fromContact = scene.placements
+        .get(conn.from.instance)
+        ?.contacts.find(({ id }) => id === conn.from.contact);
+      const toContact = scene.placements
+        .get(conn.to.instance)
+        ?.contacts.find(({ id }) => id === conn.to.contact);
+      const faulted =
+        faultInstanceIds.has(conn.from.instance) || faultInstanceIds.has(conn.to.instance);
+      if (!showProbe && !faulted) continue;
+      const sFrom =
+        fromContact?.pinId === undefined
+          ? undefined
+          : pinStateMap.get(`${conn.from.instance}\u0000${fromContact.pinId}`);
+      const sTo =
+        toContact?.pinId === undefined
+          ? undefined
+          : pinStateMap.get(`${conn.to.instance}\u0000${toContact.pinId}`);
+      const chosen = sFrom !== undefined && sFrom.voltage !== null ? sFrom : sTo;
+      wireColors.set(conn.id, probeStyleOf(chosen, faulted));
+    }
+
+    return { wireColors, padColors };
+  }, [
+    running,
+    runTool,
+    electricalSnapshot,
+    faultInstanceIds,
+    scene.placements,
+    document.connections,
+    pinStateMap,
+  ]);
+
+  useLayoutEffect(() => {
+    viewport.current?.setElectricalOverlay(electricalOverlay);
+  }, [electricalOverlay, scene]);
+
+  const calloutPoint = hoverControlCallout ?? hoverContact ?? hoverWireCallout;
+  const callout =
+    calloutPoint === undefined
+      ? undefined
+      : calloutLayout(calloutPoint.x, calloutPoint.y, viewportHost.current);
+  const activeLayout =
+    activeId === undefined || manifest === undefined ? undefined : getViewLayout(activeId);
+  const propertyCollapsed = activeLayout?.properties.collapsed ?? emptyPropertiesCollapsed;
+  const toggleProperties = (collapsed: boolean) => {
+    if (activeId === undefined || activeLayout === undefined)
+      setEmptyPropertiesCollapsed(collapsed);
+    else
+      changeViewLayout(activeId, {
+        ...activeLayout,
+        properties: { ...activeLayout.properties, collapsed },
+      });
+  };
+  const deviceViewIds = new Set<string>();
+  const floatingViews = new Map<
+    string,
+    {
+      readonly instanceId: string;
+      readonly viewId: string;
+      readonly title: string;
+      readonly icon: string | undefined;
+    }
+  >();
+  if (running && htmlViews !== undefined) {
+    for (const view of activeLayout?.views ?? []) {
+      const definition = manifest?.view?.[view.viewId];
+      if (activeId === undefined || definition === undefined) continue;
+      const key = `${activeId}/${view.viewId}`;
+      deviceViewIds.add(key);
+      if (view.location === 'floating')
+        floatingViews.set(key, {
+          instanceId: activeId,
+          viewId: view.viewId,
+          title: definition.title,
+          icon: definition.icon,
+        });
+    }
+    for (const handle of htmlViews.views) {
+      if (handle.location !== 'floating' || handle.state === 'closed') continue;
+      deviceViewIds.add(`${handle.instanceId}/${handle.viewId}`);
+      floatingViews.set(`${handle.instanceId}/${handle.viewId}`, {
+        instanceId: handle.instanceId,
+        viewId: handle.viewId,
+        title: handle.title,
+        icon: undefined,
+      });
+    }
+  }
+  const multipleInfoViews =
+    deviceViewIds.size > 0 ||
+    registry.views.some((view) => view.containerId === 'mica.inspector' && registry.visible(view));
+  const propertyActions =
+    activeId === undefined || activeLayout === undefined ? undefined : (
+      <button
+        type="button"
+        title="恢复视图布局"
+        aria-label="恢复视图布局"
+        onClick={() => changeViewLayout(activeId, undefined)}
+      >
+        <Icon name="discard" />
+      </button>
+    );
+  const floatingActions =
+    htmlViews === undefined
+      ? []
+      : [...floatingViews]
+          .filter(([, view]) => htmlViews.get(view.instanceId, view.viewId) === undefined)
+          .map(([key, view]) => (
+            <button
+              type="button"
+              key={key}
+              title={view.title}
+              aria-label={`${label(view.instanceId)} ${view.title}`}
+              disabled={busy}
+              onClick={() => openView(view.instanceId, view.viewId, 'floating')}
+            >
+              <Icon name={view.icon ?? 'link-external'} />
+            </button>
+          ));
+  const fillInspector =
+    !running ||
+    htmlViews === undefined ||
+    !activeLayout?.views.some(
+      (view) =>
+        view.location === 'sidebar' &&
+        !view.collapsed &&
+        manifest?.view?.[view.viewId] !== undefined,
+    );
+  const inspectorContainer = activeContainer === 'mica.inspector';
+  const toolbarExtraItems = registry.toolbar.filter((item) => registry.visible(item));
   return (
     <section
+      ref={sectionRef}
       className="mica-scene3d mica-wb-shell"
       style={themeStyle(theme)}
       aria-label="3D 工作台"
       onKeyDown={(event) => {
+        if (event.key === 'Shift') viewport.current?.setSnapModifier(true);
         if (placing !== undefined) {
           // An open popover consumes Escape; only a second Escape leaves placement.
           const popover = globalThis.document.querySelector('[popover]:popover-open');
@@ -1329,38 +2495,130 @@ function Workbench({
       }}
       onKeyUp={(event) => {
         if (event.key === 'Alt') viewport.current?.setFreePlacement(false);
+        if (event.key === 'Shift') viewport.current?.setSnapModifier(false);
       }}
     >
       <div className="mica-scene3d-main">
         <div className="mica-scene3d-view">
           <div className="mica-scene3d-canvas" ref={viewportHost} />
-          <div role="toolbar" aria-label="3D 场景工具" className="mica-scene3d-tools">
+          <div
+            role="toolbar"
+            aria-label="3D 场景工具"
+            className="mica-wb-toolbar mica-scene3d-tools"
+          >
             {options.startRun !== undefined && (
               <>
-                <button
-                  type="button"
-                  className="mica-scene3d-run is-primary"
-                  onClick={() => action(running ? controls.stop : () => controls.start(false))}
-                  disabled={busy || placing !== undefined}
-                >
-                  <Icon name={running ? 'debug-stop' : 'play'} />
-                  {running ? '停止' : '运行'}
-                </button>
-                {running && (
+                <div className="mica-wb-mode" role="group" aria-label="仿真控制">
                   <button
                     type="button"
-                    onClick={() => action(() => controls.start(true))}
-                    disabled={busy}
+                    className="is-primary"
+                    onClick={() => action(running ? controls.stop : () => controls.start(false))}
+                    disabled={busy || placing !== undefined}
                   >
-                    <Icon name="debug-restart" />
-                    重启
+                    <Icon name={running ? 'debug-stop' : 'play'} />
+                    {running ? '停止' : '运行'}
                   </button>
-                )}
+                  {hasTimeControls && (
+                    <>
+                      <button
+                        type="button"
+                        title={paused ? '继续仿真' : '暂停仿真'}
+                        onClick={() => action(paused ? controls.resume : controls.pause)}
+                        disabled={busy}
+                      >
+                        <Icon name={paused ? 'debug-continue' : 'debug-pause'} />
+                        {paused ? '继续' : '暂停'}
+                      </button>
+                      <button
+                        type="button"
+                        title="单步推进 1 步（Shift+点击 推进 10 步）"
+                        onClick={(event) => action(() => controls.step(event.shiftKey ? 10 : 1))}
+                        disabled={busy}
+                      >
+                        <Icon name="debug-step-over" />
+                        单步
+                      </button>
+                      <select
+                        className="mica-scene3d-speed-select"
+                        aria-label="仿真倍速"
+                        title="调整仿真时间倍速"
+                        value={String(timeScale)}
+                        disabled={busy}
+                        onChange={(event) => {
+                          const next = Number(event.currentTarget.value);
+                          setError(undefined);
+                          try {
+                            controls.setTimeScale(next);
+                          } catch (cause) {
+                            report(cause);
+                          }
+                        }}
+                      >
+                        <option value="0.1">0.1×</option>
+                        <option value="0.25">0.25×</option>
+                        <option value="0.5">0.5×</option>
+                        <option value="1">1×</option>
+                      </select>
+                    </>
+                  )}
+                  {running && (
+                    <button
+                      type="button"
+                      title="重启仿真"
+                      onClick={() => action(() => controls.start(true))}
+                      disabled={busy}
+                    >
+                      <Icon name="debug-restart" />
+                      重启
+                    </button>
+                  )}
+                </div>
+                <span className="mica-wb-toolbar-divider" />
               </>
             )}
-            {!running && (
-              <>
-                {TOOLS.map(({ id, title, icon }) => (
+            <div className="mica-wb-tools-inline">
+              {running ? (
+                <>
+                  <button
+                    type="button"
+                    title="选择器件：左键点击选中器件并在检查器查看信息"
+                    aria-label="选择"
+                    aria-pressed={runTool === 'select'}
+                    disabled={busy}
+                    onClick={() => setRunTool('select')}
+                  >
+                    <Icon name="cursor" />
+                    <span className="mica-scene3d-tool-label">选择</span>
+                  </button>
+                  {hasWrench && (
+                    <button
+                      type="button"
+                      title="推拽刚体：左键点击轻推，左键拖拽施力"
+                      aria-label="推拽"
+                      aria-pressed={runTool === 'push'}
+                      disabled={busy}
+                      onClick={() => setRunTool('push')}
+                    >
+                      <Icon name="move" />
+                      <span className="mica-scene3d-tool-label">推拽</span>
+                    </button>
+                  )}
+                  {hasElectricalProbe && (
+                    <button
+                      type="button"
+                      title="电气探针：悬停查看实时电压与逻辑电平，连线按电位着色"
+                      aria-label="探针"
+                      aria-pressed={runTool === 'probe'}
+                      disabled={busy}
+                      onClick={() => setRunTool('probe')}
+                    >
+                      <Icon name="pulse" />
+                      <span className="mica-scene3d-tool-label">探针</span>
+                    </button>
+                  )}
+                </>
+              ) : (
+                TOOLS.map(({ id, title, icon }) => (
                   <button
                     type="button"
                     key={id}
@@ -1373,27 +2631,45 @@ function Workbench({
                     <Icon name={icon} />
                     <span className="mica-scene3d-tool-label">{title}</span>
                   </button>
-                ))}
-                {registry.toolbar
-                  .filter((item) => registry.visible(item))
-                  .map((item) => (
-                    <button
-                      type="button"
-                      key={item.id}
-                      title={item.title}
-                      aria-label={item.title}
-                      disabled={busy || placing !== undefined || !registry.enabled(item)}
-                      onClick={() => {
-                        setError(undefined);
-                        void Promise.resolve(item.execute(context)).catch(report);
-                      }}
-                    >
-                      {item.icon !== undefined && <Icon name={item.icon} />}
-                      <span className="mica-scene3d-tool-label">{item.title}</span>
-                    </button>
-                  ))}
-              </>
-            )}
+                ))
+              )}
+              {!running && tool === 'translate' && (
+                <>
+                  <span className="mica-wb-toolbar-divider" />
+                  <button
+                    type="button"
+                    title={
+                      moveSnap
+                        ? '面吸附已开启（拖拽自动贴合表面，按住 Shift 临时关闭）'
+                        : '面吸附（开启后拖拽贴合表面，也可拖拽时按住 Shift 临时开启）'
+                    }
+                    aria-label="吸附"
+                    aria-pressed={moveSnap}
+                    disabled={busy || placing !== undefined}
+                    onClick={() => setMoveSnap((prev) => !prev)}
+                  >
+                    <Icon name="magnet" />
+                    <span className="mica-scene3d-tool-label">吸附</span>
+                  </button>
+                </>
+              )}
+              {toolbarExtraItems.map((item) => (
+                <button
+                  type="button"
+                  key={item.id}
+                  title={item.title}
+                  aria-label={item.title}
+                  disabled={busy || placing !== undefined || !registry.enabled(item)}
+                  onClick={() => {
+                    setError(undefined);
+                    void Promise.resolve(item.execute(context)).catch(report);
+                  }}
+                >
+                  {item.icon !== undefined && <Icon name={item.icon} />}
+                  <span className="mica-scene3d-tool-label">{item.title}</span>
+                </button>
+              ))}
+            </div>
           </div>
           {placing !== undefined && (
             <div className="mica-scene3d-placement" aria-label="器件放置">
@@ -1423,79 +2699,145 @@ function Workbench({
               </span>
             </div>
           )}
-          {tool === 'wire' && placing === undefined && (
-            <div className="mica-scene3d-wiring" role="status">
-              {pendingWire !== undefined ? (
-                <>
-                  <span>
-                    {`接线：${label(pendingWire.instance)} · ${pendingWire.contact} → 左键落拐点，点击目标触点结束`}
-                  </span>
-                  <button type="button" onClick={() => setPendingWire(undefined)}>
-                    取消
-                  </button>
-                </>
-              ) : activeWire !== undefined ? (
-                <>
-                  <span>
-                    {`导线：${label(activeWire.from.instance)} · ${activeWire.from.contact} ↔ ${label(activeWire.to.instance)} · ${activeWire.to.contact}`}
-                  </span>
-                  {activeWire.waypoints !== undefined && activeWire.waypoints.length > 0 && (
-                    <button type="button" disabled={busy} onClick={() => resetRoute(activeWire.id)}>
-                      自动布线
-                    </button>
-                  )}
-                  <button type="button" disabled={busy} onClick={() => removeWire(activeWire.id)}>
-                    删除
-                  </button>
-                  <button type="button" onClick={() => setSelectedWire(undefined)}>
-                    取消选择
-                  </button>
-                  <span className="mica-scene3d-hint">
-                    拖箭头移动线段 · 拖动拐点调整 · 双击拐点删除 · 双击导线加拐点
-                  </span>
-                </>
-              ) : (
-                <span>点击触点开始接线 · 点击导线选中 · Delete 删除</span>
-              )}
+          {snapStatus !== undefined && (
+            <div className="mica-scene3d-snap-status" role="status">
+              <strong>面吸附</strong>
+              <span>
+                {snapStatus.detachToWorld
+                  ? '脱离挂载 · 世界地面'
+                  : snapStatus.isFloor
+                    ? '仅贴合位姿 · 世界地面'
+                    : snapStatus.autoMount && snapStatus.targetInstanceId !== undefined
+                      ? `挂载到 ${label(snapStatus.targetInstanceId)}${
+                          snapStatus.targetBodyId === undefined
+                            ? ''
+                            : ` · ${snapStatus.targetBodyId}`
+                        }`
+                      : snapStatus.targetInstanceId !== undefined
+                        ? `仅贴合位姿 · ${label(snapStatus.targetInstanceId)}`
+                        : '仅贴合位姿'}
+              </span>
+              <span className="mica-scene3d-snap-hint">Shift 临时切换</span>
             </div>
           )}
           {calloutPoint !== undefined && callout !== undefined && (
-            <>
-              <svg className="mica-scene3d-callout-leader" aria-hidden="true">
-                <circle cx={calloutPoint.x} cy={calloutPoint.y} r="2.5" />
-                <polyline points={callout.points} />
-              </svg>
-              <div
-                role="tooltip"
-                className="mica-scene3d-callout"
-                style={{ left: callout.left, top: callout.top }}
-              >
-                {hoverContact !== undefined ? (
-                  <>
-                    <strong>{label(hoverContact.endpoint.instance)}</strong>
-                    <span>
-                      {[hoverContact.endpoint.connector, hoverContact.endpoint.contact]
-                        .filter((part) => part !== undefined)
-                        .join(' · ')}
+            <div
+              role="tooltip"
+              className="mica-scene3d-callout"
+              style={{ left: callout.left, top: callout.top }}
+            >
+              {hoverControlCallout !== undefined ? (
+                <>
+                  <strong>{`${label(hoverControlCallout.instanceId)} · ${hoverControlCallout.label}`}</strong>
+                  <span>{hoverControlCallout.valueText}</span>
+                  <span>{hoverControlCallout.hint}</span>
+                </>
+              ) : hoverContact !== undefined ? (
+                <>
+                  <strong>{label(hoverContact.endpoint.instance)}</strong>
+                  <span>
+                    {[hoverContact.endpoint.connector, hoverContact.endpoint.contact]
+                      .filter((part) => part !== undefined)
+                      .join(' · ')}
+                  </span>
+                  {hoveredContact?.pinId !== undefined && <span>引脚 {hoveredContact.pinId}</span>}
+                  {running && hoveredContact?.pinId !== undefined && (
+                    <span className="mica-scene3d-callout-voltage">
+                      {formatPinVoltage(
+                        pinStateMap.get(
+                          `${hoverContact.endpoint.instance}\u0000${hoveredContact.pinId}`,
+                        ),
+                      )}
                     </span>
-                    {hoveredContact?.pinId !== undefined && (
-                      <span>引脚 {hoveredContact.pinId}</span>
+                  )}
+                  {running && faultInstanceIds.has(hoverContact.endpoint.instance) && (
+                    <span className="mica-scene3d-callout-fault">存在电气故障</span>
+                  )}
+                </>
+              ) : wireCallout !== undefined ? (
+                <>
+                  <strong>导线</strong>
+                  <span>{`${label(wireCallout.from.instance)} · ${wireCallout.from.connector === undefined ? wireCallout.from.contact : `${wireCallout.from.connector}/${wireCallout.from.contact}`}`}</span>
+                  <span>{`↔ ${label(wireCallout.to.instance)} · ${wireCallout.to.connector === undefined ? wireCallout.to.contact : `${wireCallout.to.connector}/${wireCallout.to.contact}`}`}</span>
+                  {running &&
+                    (() => {
+                      const cFrom = scene.placements
+                        .get(wireCallout.from.instance)
+                        ?.contacts.find(({ id }) => id === wireCallout.from.contact);
+                      const cTo = scene.placements
+                        .get(wireCallout.to.instance)
+                        ?.contacts.find(({ id }) => id === wireCallout.to.contact);
+                      const sFrom =
+                        cFrom?.pinId === undefined
+                          ? undefined
+                          : pinStateMap.get(`${wireCallout.from.instance}\u0000${cFrom.pinId}`);
+                      const sTo =
+                        cTo?.pinId === undefined
+                          ? undefined
+                          : pinStateMap.get(`${wireCallout.to.instance}\u0000${cTo.pinId}`);
+                      const sample = sFrom !== undefined && sFrom.voltage !== null ? sFrom : sTo;
+                      return (
+                        <span className="mica-scene3d-callout-voltage">
+                          {formatPinVoltage(sample)}
+                        </span>
+                      );
+                    })()}
+                  {running &&
+                    (faultInstanceIds.has(wireCallout.from.instance) ||
+                      faultInstanceIds.has(wireCallout.to.instance)) && (
+                      <span className="mica-scene3d-callout-fault">故障网络</span>
                     )}
-                  </>
-                ) : wireCallout !== undefined ? (
-                  <>
-                    <strong>导线</strong>
-                    <span>{`${label(wireCallout.from.instance)} · ${wireCallout.from.connector === undefined ? wireCallout.from.contact : `${wireCallout.from.connector}/${wireCallout.from.contact}`}`}</span>
-                    <span>{`↔ ${label(wireCallout.to.instance)} · ${wireCallout.to.connector === undefined ? wireCallout.to.contact : `${wireCallout.to.connector}/${wireCallout.to.contact}`}`}</span>
-                  </>
-                ) : null}
-              </div>
-            </>
+                </>
+              ) : null}
+            </div>
+          )}
+          {running && (electricalSnapshot?.faults.length ?? 0) > 0 && (
+            <div role="alert" className="mica-scene3d-fault">
+              {electricalSnapshot!.faults.slice(0, 3).map((f, idx) => (
+                <div key={`${f.code}-${idx}`}>
+                  {`[电气故障 ${f.code}]${f.instanceId ? ` ${label(f.instanceId)}：` : ' '}${f.message}`}
+                </div>
+              ))}
+            </div>
           )}
           {error !== undefined && activeContainer !== 'mica.problems' && (
             <div role="alert" className="mica-scene3d-error">
               {error}
             </div>
+          )}
+          <div className="mica-scene3d-stats" role="status" aria-label="性能指标">
+            <span className="mica-scene3d-stat">
+              <span className="mica-scene3d-stat-label">帧率</span>
+              <span>{`${stats.fps} FPS`}</span>
+            </span>
+            <span className="mica-scene3d-stat">
+              <span className="mica-scene3d-stat-label">速度</span>
+              <span>{running && paused ? '已暂停' : stats.speedText}</span>
+            </span>
+            {running && (
+              <span className="mica-scene3d-stat">
+                <span className="mica-scene3d-stat-label">时间</span>
+                <span>
+                  {stats.simTimeMs < 10000
+                    ? `${stats.simTimeMs.toFixed(1)} ms`
+                    : `${(stats.simTimeMs / 1000).toFixed(2)} s`}
+                </span>
+              </span>
+            )}
+          </div>
+          {running && cameraPreviewEnabled && sceneCameras.length > 0 && (
+            <Scene3DCameraPreview
+              cameras={sceneCameras}
+              activeKey={resolvedCameraKey}
+              mode={cameraPreviewMode}
+              frames={cameraFrames}
+              onSelectCamera={(key, lock) => {
+                setSelectedCameraKey(key);
+                setCameraUserLocked(lock);
+              }}
+              onToggleMode={() => setCameraPreviewMode((m) => (m === 'grid' ? 'single' : 'grid'))}
+              onClose={() => setCameraPreviewEnabled(false)}
+            />
           )}
           <div className="mica-scene3d-camera" aria-label="视口控制">
             <button
@@ -1511,13 +2853,30 @@ function Workbench({
             <button type="button" onClick={() => viewport.current?.fit()}>
               适应
             </button>
+            <button
+              type="button"
+              title="跟随选中器件（未选中时自动跟随动态刚体）"
+              aria-pressed={followCamera}
+              onClick={() => setFollowCamera((current) => !current)}
+            >
+              跟随
+            </button>
           </div>
         </div>
         {activeContainer !== undefined && (
           <SidebarPart
             placement="inline"
+            properties={inspectorContainer}
             container={
               registry.containers.find(({ id }) => id === activeContainer) ?? BUILTIN_CONTAINERS[0]!
+            }
+            title={inspectorContainer ? (multipleInfoViews ? '信息' : '检查器') : undefined}
+            actions={
+              inspectorContainer
+                ? multipleInfoViews
+                  ? floatingActions
+                  : propertyActions
+                : undefined
             }
             views={registry.views.filter(
               (view) => view.containerId === activeContainer && registry.visible(view),
@@ -1528,132 +2887,515 @@ function Workbench({
               setError(diagnostic.message);
               options.onDiagnostic?.(new Error(diagnostic.message));
             }}
-            singleView={activeContainer.startsWith('mica.')}
+            singleView={
+              inspectorContainer ? !multipleInfoViews : activeContainer.startsWith('mica.')
+            }
           >
-            {activeContainer.startsWith('mica.') && (
-              <div className="mica-scene3d-panel-content">
-                {activeContainer === 'mica.inspector' && (
-                  <>
-                    {activeId === undefined ? (
-                      <p>选择一个器件</p>
-                    ) : (
-                      <>
-                        <label className="mica-scene3d-name">
-                          <span>名称</span>
-                          <input
-                            key={`${activeId}:${selected?.name ?? ''}`}
-                            ref={nameInput}
-                            type="text"
-                            aria-label="器件名称"
-                            defaultValue={selected?.name ?? ''}
-                            placeholder={manifest?.displayName ?? activeId}
-                            maxLength={SCENE_NAME_MAX_LENGTH}
-                            disabled={disabled || placing !== undefined}
-                            onKeyDown={(event) => {
-                              if (event.key === 'Enter') {
-                                event.preventDefault();
-                                event.currentTarget.blur();
-                              } else if (event.key === 'Escape') {
-                                event.preventDefault();
-                                event.currentTarget.value = selected?.name ?? '';
-                                event.currentTarget.blur();
-                              }
-                            }}
-                            onBlur={(event) => {
-                              const input = event.currentTarget;
-                              const value = input.value;
-                              if (value === (selected?.name ?? '')) return;
-                              setError(undefined);
-                              void controls
-                                .runCommand('scene3d.rename', { instanceId: activeId, name: value })
-                                .catch((cause: unknown) => {
-                                  input.value = selected?.name ?? '';
-                                  report(cause);
-                                });
-                            }}
-                          />
-                        </label>
-                        <fieldset disabled={disabled || placing !== undefined}>
-                          <legend>{mounted === undefined ? '世界位姿' : '局部位姿'}</legend>
-                          <PoseFields
-                            value={pose}
-                            onChange={(next) => transform(activeId, next, true)}
-                          />
-                        </fieldset>
-                        <div className="mica-scene3d-mount-target">
-                          <FramePicker
-                            title="挂载目标"
-                            rootLabel="世界（脱离）"
-                            document={document}
-                            scene={scene}
-                            label={label}
-                            value={mounted?.parent}
-                            exclude={activeId}
-                            disabled={disabled || placing !== undefined}
-                            onSelect={(target) => {
-                              if (
-                                target?.instance === mounted?.parent.instance &&
-                                target?.body === mounted?.parent.body
-                              )
-                                return;
-                              action(() =>
-                                session.replaceDocument(
-                                  changeMount(
-                                    document,
-                                    activeId,
-                                    relativePose(scene, activeId, target),
-                                    target,
-                                  ),
-                                ),
-                              );
-                            }}
-                          />
-                        </div>
-                        {Object.keys(manifest?.properties ?? {}).length > 0 && (
-                          <fieldset disabled={disabled || placing !== undefined}>
-                            <legend>器件属性</legend>
-                            {Object.entries(manifest?.properties ?? {}).map(
-                              ([name, descriptor]) => (
-                                <PropertyField
-                                  key={`${activeId}:${name}`}
-                                  name={name}
-                                  descriptor={descriptor}
-                                  value={selected?.properties?.[name] ?? descriptor.default}
-                                  commit={(value) =>
-                                    action(() =>
-                                      session.setProperties(activeId, {
-                                        ...selected?.properties,
-                                        [name]: value,
-                                      }),
-                                    )
-                                  }
+            {inspectorContainer && (
+              <>
+                <section
+                  className={`mica-wb-inspector${fillInspector && (!multipleInfoViews || !propertyCollapsed) ? ' is-fill' : ''}`}
+                  aria-label="检查器"
+                  data-view-id="mica.inspector"
+                >
+                  <details
+                    open={!multipleInfoViews || !propertyCollapsed}
+                    onToggle={(event) => {
+                      if (multipleInfoViews && event.currentTarget.open === propertyCollapsed)
+                        toggleProperties(!event.currentTarget.open);
+                    }}
+                  >
+                    <summary
+                      className="mica-wb-panel-title"
+                      style={multipleInfoViews ? undefined : { display: 'none' }}
+                    >
+                      <span className="mica-wb-panel-caption">
+                        <Icon name={propertyCollapsed ? 'chevron-right' : 'chevron-down'} />
+                        属性
+                      </span>
+                      <span
+                        className="mica-wb-panel-actions"
+                        onClick={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                        }}
+                      >
+                        {multipleInfoViews ? propertyActions : undefined}
+                      </span>
+                    </summary>
+                    <div
+                      className="mica-wb-property-fields"
+                      style={{
+                        height: fillInspector
+                          ? undefined
+                          : (propertyHeight ?? activeLayout?.properties.height),
+                      }}
+                    >
+                      <div className="mica-scene3d-panel-content">
+                        {pendingWire !== undefined ? (
+                          <>
+                            <fieldset className="mica-scene3d-wire-info">
+                              <legend>正在接线</legend>
+                              <div className="mica-scene3d-wire-row">
+                                <span>起点</span>
+                                <span>{formatEndpoint(pendingWire)}</span>
+                              </div>
+                            </fieldset>
+                            <p className="mica-scene3d-inspector-hint">
+                              左键在视口落钉点，点击目标触点完成接线，Esc 取消。
+                            </p>
+                            <div className="mica-scene3d-actions">
+                              <button type="button" onClick={() => setPendingWire(undefined)}>
+                                取消接线
+                              </button>
+                            </div>
+                          </>
+                        ) : activeWire !== undefined ? (
+                          <>
+                            <fieldset className="mica-scene3d-wire-info">
+                              <legend>导线</legend>
+                              <div className="mica-scene3d-wire-row">
+                                <span>起点</span>
+                                <span>{formatEndpoint(activeWire.from)}</span>
+                              </div>
+                              <div className="mica-scene3d-wire-row">
+                                <span>终点</span>
+                                <span>{formatEndpoint(activeWire.to)}</span>
+                              </div>
+                              {(activeWire.waypoints?.length ?? 0) > 0 && (
+                                <div className="mica-scene3d-wire-row">
+                                  <span>钉点</span>
+                                  <span>{`${activeWire.waypoints!.length} 个`}</span>
+                                </div>
+                              )}
+                            </fieldset>
+                            <fieldset disabled={busy}>
+                              <legend>外观</legend>
+                              <div className="mica-scene3d-wire-color-row">
+                                <WireColorInput
+                                  wireId={activeWire.id}
+                                  color={activeWire.color}
+                                  disabled={busy}
+                                  onCommit={(nextColor) => {
+                                    setError(undefined);
+                                    void controls
+                                      .runCommand('scene3d.setWireColor', {
+                                        id: activeWire.id,
+                                        color: nextColor,
+                                      })
+                                      .catch((cause: unknown) => report(cause));
+                                  }}
                                 />
-                              ),
+                                {activeWire.color !== undefined && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setError(undefined);
+                                      void controls
+                                        .runCommand('scene3d.setWireColor', { id: activeWire.id })
+                                        .catch((cause: unknown) => report(cause));
+                                    }}
+                                  >
+                                    默认色
+                                  </button>
+                                )}
+                              </div>
+                            </fieldset>
+                            <p className="mica-scene3d-inspector-hint">
+                              拖动钉点理线 · 双击钉点删除 · 双击导线加钉点
+                            </p>
+                            <div className="mica-scene3d-actions">
+                              {activeWire.waypoints !== undefined &&
+                                activeWire.waypoints.length > 0 && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => resetRoute(activeWire.id)}
+                                  >
+                                    自动布线
+                                  </button>
+                                )}
+                              <button type="button" onClick={() => setSelectedWire(undefined)}>
+                                取消选择
+                              </button>
+                              <button
+                                type="button"
+                                aria-keyshortcuts="Delete"
+                                title="删除 (Delete)"
+                                disabled={busy}
+                                onClick={() => removeWire(activeWire.id)}
+                              >
+                                删除
+                              </button>
+                            </div>
+                          </>
+                        ) : activeId === undefined ? (
+                          tool === 'wire' ? (
+                            <p className="mica-scene3d-inspector-hint">
+                              点击触点开始接线 · 点击导线选中 · Delete 删除
+                            </p>
+                          ) : (
+                            <ScenePhysicsPanel
+                              physics={document.physics}
+                              disabled={disabled || placing !== undefined}
+                              assets={options.assets}
+                              previewUrl={groundTextureUrl}
+                              assetReplacement={(assetId) => {
+                                if (assetId === undefined) return undefined;
+                                for (const inst of document.instances) {
+                                  for (const propVal of Object.values(inst.properties ?? {})) {
+                                    if (
+                                      propVal !== null &&
+                                      typeof propVal === 'object' &&
+                                      !Array.isArray(propVal) &&
+                                      'assetId' in propVal &&
+                                      propVal.assetId === assetId
+                                    ) {
+                                      return undefined;
+                                    }
+                                  }
+                                }
+                                return assetId;
+                              }}
+                              onAssetUpdated={() => setGroundAssetRevision((v) => v + 1)}
+                              onError={report}
+                              onChange={(nextPhysics) => {
+                                setError(undefined);
+                                void controls
+                                  .runCommand('scene3d.setPhysics', { physics: nextPhysics })
+                                  .catch((cause: unknown) => report(cause));
+                              }}
+                            />
+                          )
+                        ) : (
+                          <>
+                            <label className="mica-scene3d-name">
+                              <span>名称</span>
+                              <input
+                                key={`${activeId}:${selected?.name ?? ''}`}
+                                ref={nameInput}
+                                type="text"
+                                aria-label="器件名称"
+                                defaultValue={selected?.name ?? ''}
+                                placeholder={manifest?.displayName ?? activeId}
+                                maxLength={SCENE_NAME_MAX_LENGTH}
+                                disabled={disabled || placing !== undefined}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter') {
+                                    event.preventDefault();
+                                    event.currentTarget.blur();
+                                  } else if (event.key === 'Escape') {
+                                    event.preventDefault();
+                                    event.currentTarget.value = selected?.name ?? '';
+                                    event.currentTarget.blur();
+                                  }
+                                }}
+                                onBlur={(event) => {
+                                  const input = event.currentTarget;
+                                  const value = input.value;
+                                  if (value === (selected?.name ?? '')) return;
+                                  setError(undefined);
+                                  void controls
+                                    .runCommand('scene3d.rename', {
+                                      instanceId: activeId,
+                                      name: value,
+                                    })
+                                    .catch((cause: unknown) => {
+                                      input.value = selected?.name ?? '';
+                                      report(cause);
+                                    });
+                                }}
+                              />
+                            </label>
+                            <fieldset disabled={disabled || placing !== undefined}>
+                              <legend>
+                                {running
+                                  ? '实时世界位姿'
+                                  : mounted === undefined
+                                    ? '世界位姿'
+                                    : '局部位姿'}
+                              </legend>
+                              <PoseFields
+                                value={running ? (livePose ?? pose) : pose}
+                                readOnly={running}
+                                onChange={(next) => transform(activeId, next, true)}
+                              />
+                            </fieldset>
+                            <div className="mica-scene3d-mount-target">
+                              <FramePicker
+                                title="挂载目标"
+                                rootLabel="世界（脱离）"
+                                document={document}
+                                scene={scene}
+                                label={label}
+                                value={mounted?.parent}
+                                exclude={activeId}
+                                disabled={disabled || placing !== undefined}
+                                onSelect={(target) => {
+                                  if (
+                                    target?.instance === mounted?.parent.instance &&
+                                    target?.body === mounted?.parent.body
+                                  )
+                                    return;
+                                  action(() =>
+                                    session.replaceDocument(
+                                      changeMount(
+                                        document,
+                                        activeId,
+                                        relativePose(scene, activeId, target),
+                                        target,
+                                      ),
+                                    ),
+                                  );
+                                }}
+                              />
+                            </div>
+                            {Object.keys(manifest?.properties ?? {}).length > 0 &&
+                              selected !== undefined && (
+                                <fieldset disabled={disabled || placing !== undefined}>
+                                  <legend>器件属性</legend>
+                                  {Object.entries(manifest?.properties ?? {}).map(
+                                    ([name, descriptor]) => (
+                                      <PropertyField
+                                        key={`${activeId}:${name}`}
+                                        name={name}
+                                        descriptor={descriptor}
+                                        value={
+                                          Object.hasOwn(selected.properties ?? {}, name)
+                                            ? selected.properties?.[name]
+                                            : descriptor.default
+                                        }
+                                        overridden={Object.hasOwn(selected.properties ?? {}, name)}
+                                        disabled={disabled || placing !== undefined}
+                                        instanceId={activeId}
+                                        deviceId={selected.device}
+                                        designator={selected.name ?? activeId}
+                                        packagePaths={session.getPackagePaths(activeId)}
+                                        assets={options.assets}
+                                        deviceData={options.deviceData}
+                                        programs={options.programs}
+                                        onOpenProject={(id) => options.onOpenProject?.(id)}
+                                        onError={report}
+                                        exclusiveAsset={(assetId) => {
+                                          if (assetId === undefined) return undefined;
+                                          for (const inst of document.instances) {
+                                            for (const [propKey, propVal] of Object.entries(
+                                              inst.properties ?? {},
+                                            )) {
+                                              if (inst.id === activeId && propKey === name)
+                                                continue;
+                                              if (
+                                                propVal !== null &&
+                                                typeof propVal === 'object' &&
+                                                !Array.isArray(propVal) &&
+                                                'assetId' in propVal &&
+                                                propVal.assetId === assetId
+                                              ) {
+                                                return undefined;
+                                              }
+                                            }
+                                          }
+                                          return assetId;
+                                        }}
+                                        validateResource={async (val, signal) => {
+                                          const dep = document.dependencies[selected.device];
+                                          if (dep === undefined) return undefined;
+                                          const verified = await openDevicePackage(
+                                            options.registry,
+                                            {
+                                              id: selected.device,
+                                              ...dep,
+                                            },
+                                          );
+                                          signal.throwIfAborted();
+                                          const resolved = await resolveInstanceProperties({
+                                            instanceId: activeId,
+                                            package: verified,
+                                            descriptors: { [name]: descriptor },
+                                            overrides: { [name]: val },
+                                            irProperties: new Map(),
+                                            pointer: ['properties'],
+                                            signal,
+                                            ...(options.programs === undefined
+                                              ? {}
+                                              : { programs: options.programs }),
+                                            ...(controls.resolveResourceOption === undefined
+                                              ? {}
+                                              : {
+                                                  resolveResource: controls.resolveResourceOption,
+                                                }),
+                                            ...(controls.readDiskOption === undefined
+                                              ? {}
+                                              : { readDisk: controls.readDiskOption }),
+                                          });
+                                          signal.throwIfAborted();
+                                          const res = resolved.props[name];
+                                          if (
+                                            res &&
+                                            typeof res === 'object' &&
+                                            'slice' in res &&
+                                            typeof res.slice === 'function'
+                                          ) {
+                                            const bytes: unknown = res.slice();
+                                            if (bytes instanceof Uint8Array) return bytes;
+                                          }
+                                          return undefined;
+                                        }}
+                                        overwriteDisk={
+                                          options.deviceData === undefined
+                                            ? undefined
+                                            : async (bytes, signal) => {
+                                                signal.throwIfAborted();
+                                                const existing = selected.properties?.[name];
+                                                if (
+                                                  existing === null ||
+                                                  typeof existing !== 'object' ||
+                                                  Array.isArray(existing) ||
+                                                  existing.mode !== 'deviceData'
+                                                ) {
+                                                  throw new Error(
+                                                    '该磁盘属性尚未绑定工作区镜像路径',
+                                                  );
+                                                }
+                                                await options.deviceData!.write(
+                                                  existing.path,
+                                                  bytes,
+                                                );
+                                              }
+                                        }
+                                        reset={() => {
+                                          const nextProps = { ...selected.properties };
+                                          delete nextProps[name];
+                                          action(() => session.setProperties(activeId, nextProps));
+                                        }}
+                                        commit={(value) =>
+                                          action(() =>
+                                            session.setProperties(activeId, {
+                                              ...selected.properties,
+                                              [name]: value,
+                                            }),
+                                          )
+                                        }
+                                        commitResource={async (value) => {
+                                          await session.setProperties(activeId, {
+                                            ...selected.properties,
+                                            [name]: value,
+                                          });
+                                        }}
+                                      />
+                                    ),
+                                  )}
+                                </fieldset>
+                              )}
+                            {running && hasElectricalProbe && (
+                              <fieldset>
+                                <button
+                                  type="button"
+                                  className="mica-scene3d-pin-toggle"
+                                  aria-expanded={livePinsExpanded}
+                                  onClick={() => setLivePinsExpanded((prev) => !prev)}
+                                >
+                                  <span>实时引脚电平</span>
+                                  <span>{livePinsExpanded ? '▾' : '▸'}</span>
+                                </button>
+                                {livePinsExpanded && (
+                                  <div className="mica-scene3d-pin-table">
+                                    {(() => {
+                                      const instPins = (electricalSnapshot?.pins ?? []).filter(
+                                        (p) => p.instanceId === activeId,
+                                      );
+                                      if (instPins.length === 0) {
+                                        return (
+                                          <span className="mica-scene3d-inspector-hint">
+                                            正在读取或无电气引脚…
+                                          </span>
+                                        );
+                                      }
+                                      const faulted = faultInstanceIds.has(activeId);
+                                      return instPins.map((pin) => (
+                                        <div
+                                          key={pin.pin}
+                                          className={`mica-scene3d-pin-row${faulted ? ' is-fault' : ''}`}
+                                        >
+                                          <span>{pin.pin}</span>
+                                          <span>
+                                            {pin.status === 'floating' || pin.voltage === null
+                                              ? 'Z'
+                                              : `${pin.voltage.toFixed(2)}V`}
+                                          </span>
+                                          <span>{pin.level.toUpperCase()}</span>
+                                        </div>
+                                      ));
+                                    })()}
+                                  </div>
+                                )}
+                              </fieldset>
                             )}
-                          </fieldset>
+                            {!running && (
+                              <div className="mica-scene3d-actions">
+                                <button
+                                  type="button"
+                                  disabled={disabled || placing !== undefined}
+                                  onClick={() => duplicate(activeId)}
+                                >
+                                  复制
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-keyshortcuts="Delete"
+                                  title="删除 (Delete)"
+                                  disabled={disabled || placing !== undefined}
+                                  onClick={() => remove(activeId)}
+                                >
+                                  删除
+                                </button>
+                              </div>
+                            )}
+                          </>
                         )}
-                        <div className="mica-scene3d-actions">
-                          <button
-                            type="button"
-                            disabled={disabled || placing !== undefined}
-                            onClick={() => duplicate(activeId)}
-                          >
-                            复制
-                          </button>
-                          <button
-                            type="button"
-                            aria-keyshortcuts="Delete"
-                            title="删除 (Delete)"
-                            disabled={disabled || placing !== undefined}
-                            onClick={() => remove(activeId)}
-                          >
-                            删除
-                          </button>
-                        </div>
-                      </>
+                      </div>
+                    </div>
+                  </details>
+                </section>
+                {activeId !== undefined && manifest !== undefined && activeLayout !== undefined && (
+                  <>
+                    {multipleInfoViews && !activeLayout.properties.collapsed && (
+                      <PanelResizer
+                        height={activeLayout.properties.height}
+                        onPreview={setPropertyHeight}
+                        onCommit={(height) =>
+                          changeViewLayout(activeId, {
+                            ...activeLayout,
+                            properties: { ...activeLayout.properties, height },
+                          })
+                        }
+                      />
+                    )}
+                    {running && htmlViews !== undefined && (
+                      <DeviceHtmlViewsPart
+                        htmlViews={htmlViews}
+                        instanceId={activeId}
+                        views={manifest.view}
+                        layout={activeLayout}
+                        running={running && !busy}
+                        aborted={context.signal.aborted}
+                        ignoreUnavailableMode={() =>
+                          !runningRef.current || busyRef.current || activeIdRef.current !== activeId
+                        }
+                        onChangeLayout={(next) => changeViewLayout(activeId, next)}
+                        onSetLocation={(viewId, location) =>
+                          setViewLocation(activeId, viewId, location)
+                        }
+                        onError={report}
+                      />
                     )}
                   </>
                 )}
+              </>
+            )}
+            {activeContainer.startsWith('mica.') && !inspectorContainer && (
+              <div className="mica-scene3d-panel-content">
                 {activeContainer === 'mica.objects' && (
                   <ObjectTree
                     document={document}
@@ -1665,62 +3407,162 @@ function Workbench({
                 )}
                 {activeContainer === 'mica.debug' && (
                   <>
-                    <ul className="mica-scene3d-debug-legend">
-                      <li>黄色标记 · 接线锚点</li>
-                      <li>青色箭头 · 采样方向</li>
-                    </ul>
-                    <h3>关节</h3>
-                    {!running && <p>运行场景后可预览铰链转动。</p>}
-                    {Array.from(scene.placements.values()).every(
-                      ({ joints }) => joints.length === 0,
-                    ) && <p>场景中没有关节。</p>}
-                    {Array.from(
-                      scene.placements.values(),
-                      ({ instanceId, joints }) =>
-                        joints.length > 0 && (
-                          <fieldset key={instanceId} disabled={disabled && (!running || busy)}>
-                            <legend>{label(instanceId)}</legend>
-                            {joints.map((joint) => {
-                              const angle =
-                                jointPreview?.scene === scene &&
-                                jointPreview.instance === instanceId &&
-                                jointPreview.joint === joint.id
-                                  ? jointPreview.angle
-                                  : 0;
-                              return joint.kind === 'fixed' ? (
-                                <div key={joint.id}>{joint.id} · 固定</div>
-                              ) : (
-                                <label key={joint.id} className="mica-scene3d-joint">
-                                  <span>
-                                    {joint.id} · 预览角度 <output>{angle}°</output>
-                                  </span>
-                                  <input
-                                    type="range"
-                                    aria-label={`${label(instanceId)} · ${joint.id} 预览角度`}
-                                    min={-90}
-                                    max={90}
-                                    value={angle}
-                                    disabled={!running || busy}
-                                    onChange={(event) => {
-                                      const next = Number(event.currentTarget.value);
-                                      scene.previewHinge(
-                                        instanceId,
-                                        joint.id,
-                                        (next * Math.PI) / 180,
-                                      );
-                                      setJointPreview({
-                                        scene,
-                                        instance: instanceId,
-                                        joint: joint.id,
-                                        angle: next,
-                                      });
-                                    }}
-                                  />
-                                </label>
-                              );
-                            })}
-                          </fieldset>
-                        ),
+                    <div className="mica-scene3d-debug-layers">
+                      {(
+                        [
+                          { key: 'contacts', label: '接线锚点与采样', color: '#ffd57c' },
+                          { key: 'colliders', label: '碰撞体线框', color: '#7ee787' },
+                          { key: 'joints', label: '关节轴', color: '#ff7b72' },
+                          { key: 'com', label: '合并质心 (COM)', color: '#ffd166' },
+                          { key: 'contactForces', label: '接触法向力', color: '#ff5a36' },
+                        ] as const
+                      ).map(({ key, label: text, color }) => (
+                        <label key={key} className="mica-scene3d-debug-layer">
+                          <input
+                            type="checkbox"
+                            checked={debugLayers[key] ?? true}
+                            onChange={(event) => {
+                              const checked = event.currentTarget.checked;
+                              setDebugLayers((current) => ({ ...current, [key]: checked }));
+                            }}
+                          />
+                          <span
+                            className="mica-scene3d-debug-swatch"
+                            style={{ backgroundColor: color }}
+                          />
+                          <span>{text}</span>
+                        </label>
+                      ))}
+                    </div>
+                    {sensorCaps.hasAny && (
+                      <>
+                        <div className="mica-scene3d-debug-section-title">高阶传感器调试</div>
+                        <div className="mica-scene3d-debug-layers">
+                          {sensorCaps.hasRayArrays && (
+                            <label className="mica-scene3d-debug-layer">
+                              <input
+                                type="checkbox"
+                                checked={debugLayers.rayArrays ?? true}
+                                onChange={(event) => {
+                                  const checked = event.currentTarget.checked;
+                                  setDebugLayers((current) => ({
+                                    ...current,
+                                    rayArrays: checked,
+                                  }));
+                                }}
+                              />
+                              <span
+                                className="mica-scene3d-debug-swatch"
+                                style={{ backgroundColor: '#22d3ee' }}
+                              />
+                              <span>雷达射线与点云</span>
+                            </label>
+                          )}
+                          {sensorCaps.hasCameras && (
+                            <label className="mica-scene3d-debug-layer">
+                              <input
+                                type="checkbox"
+                                checked={debugLayers.cameras ?? true}
+                                onChange={(event) => {
+                                  const checked = event.currentTarget.checked;
+                                  setDebugLayers((current) => ({ ...current, cameras: checked }));
+                                }}
+                              />
+                              <span
+                                className="mica-scene3d-debug-swatch"
+                                style={{ backgroundColor: '#a855f7' }}
+                              />
+                              <span>相机视锥</span>
+                            </label>
+                          )}
+                          {sensorCaps.hasMagnetic && (
+                            <label className="mica-scene3d-debug-layer">
+                              <input
+                                type="checkbox"
+                                checked={debugLayers.magnetic ?? true}
+                                onChange={(event) => {
+                                  const checked = event.currentTarget.checked;
+                                  setDebugLayers((current) => ({
+                                    ...current,
+                                    magnetic: checked,
+                                  }));
+                                }}
+                              />
+                              <span
+                                className="mica-scene3d-debug-swatch"
+                                style={{ backgroundColor: '#f59e0b' }}
+                              />
+                              <span>磁场与载流路径</span>
+                            </label>
+                          )}
+                          {sensorCaps.hasFieldsAndWelds && (
+                            <label className="mica-scene3d-debug-layer">
+                              <input
+                                type="checkbox"
+                                checked={debugLayers.fieldsAndWelds ?? true}
+                                onChange={(event) => {
+                                  const checked = event.currentTarget.checked;
+                                  setDebugLayers((current) => ({
+                                    ...current,
+                                    fieldsAndWelds: checked,
+                                  }));
+                                }}
+                              />
+                              <span
+                                className="mica-scene3d-debug-swatch"
+                                style={{ backgroundColor: '#f43f5e' }}
+                              />
+                              <span>标量场与吸盘</span>
+                            </label>
+                          )}
+                          {sensorCaps.hasBeaconsAndFt && (
+                            <label className="mica-scene3d-debug-layer">
+                              <input
+                                type="checkbox"
+                                checked={debugLayers.beaconsAndFt ?? true}
+                                onChange={(event) => {
+                                  const checked = event.currentTarget.checked;
+                                  setDebugLayers((current) => ({
+                                    ...current,
+                                    beaconsAndFt: checked,
+                                  }));
+                                }}
+                              />
+                              <span
+                                className="mica-scene3d-debug-swatch"
+                                style={{ backgroundColor: '#22c55e' }}
+                              />
+                              <span>信标与力传感</span>
+                            </label>
+                          )}
+                          {sensorCaps.hasCameras && (
+                            <label className="mica-scene3d-debug-layer">
+                              <input
+                                type="checkbox"
+                                checked={cameraPreviewEnabled}
+                                onChange={(event) =>
+                                  setCameraPreviewEnabled(event.currentTarget.checked)
+                                }
+                              />
+                              <span
+                                className="mica-scene3d-debug-swatch"
+                                style={{ backgroundColor: '#ec4899' }}
+                              />
+                              <span>相机实时画面 (PiP)</span>
+                            </label>
+                          )}
+                        </div>
+                        {sensorCaps.hasCameras && (
+                          <p className="mica-scene3d-debug-note">
+                            勾选「相机实时画面」后，即使切换到检查器等侧栏也会在视口右下角保留预览窗。
+                          </p>
+                        )}
+                      </>
+                    )}
+                    {hasWrench && (
+                      <p className="mica-scene3d-debug-note">
+                        运行态切换到「推拽」模式后，左键点击轻推或拖拽车体可施加外力（右键旋转，中键平移）。
+                      </p>
                     )}
                   </>
                 )}
@@ -1735,16 +3577,94 @@ function Workbench({
           problemCount={error === undefined ? 0 : 1}
           onActivate={(id) => controls.openContainer(activeContainer === id ? undefined : id)}
         />
+        {htmlViews !== undefined && (
+          <FloatingHtmlViewsPart
+            htmlViews={htmlViews}
+            getInstanceLabel={label}
+            getViewLayout={getViewLayout}
+            onChangeLayout={changeViewLayout}
+            onSetLocation={setViewLocation}
+            onOperationFailure={(_, cause) => {
+              if (
+                isHtmlViewError(cause) &&
+                cause.code === 'view/unavailable-mode' &&
+                (!runningRef.current || busyRef.current)
+              ) {
+                return;
+              }
+              report(cause);
+            }}
+          />
+        )}
       </div>
     </section>
   );
 }
 
+function WireColorInput({
+  wireId,
+  color,
+  disabled,
+  onCommit,
+}: {
+  readonly wireId: string;
+  readonly color: string | undefined;
+  readonly disabled: boolean;
+  readonly onCommit: (nextColor: string) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [draft, setDraft] = useState<string>();
+  const latest = useRef({ color, onCommit });
+  latest.current = { color, onCommit };
+
+  useLayoutEffect(() => {
+    setDraft(undefined);
+  }, [wireId, color]);
+
+  useLayoutEffect(() => {
+    const element = inputRef.current;
+    if (element === null) return;
+    const handleNativeChange = () => {
+      const value = element.value;
+      setDraft(undefined);
+      if (value !== (latest.current.color ?? '#d9d9d9')) {
+        latest.current.onCommit(value);
+      }
+    };
+    element.addEventListener('change', handleNativeChange);
+    return () => element.removeEventListener('change', handleNativeChange);
+  }, []);
+
+  const displayed = draft ?? color ?? '#d9d9d9';
+  return (
+    <label className="mica-scene3d-wire-color" title="导线颜色">
+      <span>颜色</span>
+      <input
+        ref={inputRef}
+        type="color"
+        aria-label="导线颜色"
+        value={displayed}
+        disabled={disabled}
+        onChange={(event) => setDraft(event.currentTarget.value)}
+        onBlur={() => {
+          if (draft !== undefined && draft !== (color ?? '#d9d9d9')) {
+            const next = draft;
+            setDraft(undefined);
+            onCommit(next);
+          }
+        }}
+      />
+    </label>
+  );
+}
+
 function PoseFields({
   value,
+  readOnly = false,
   onChange,
 }: {
   readonly value: Scene3DPose;
+  readonly readOnly?: boolean;
   readonly onChange: (next: Scene3DPose) => void;
 }) {
   const fields = (
@@ -1758,17 +3678,23 @@ function PoseFields({
         {AXES.map((axis, i) => (
           <label key={axis}>
             <span>{axis}</span>
-            <ValueInput
-              key={values[i]}
-              numeric
-              label={`${label} ${axis}`}
-              value={Number(values[i]!.toFixed(3))}
-              commit={(number) => {
-                const next: [number, number, number] = [...values];
-                next[i] = Number(number);
-                commit(next);
-              }}
-            />
+            {readOnly ? (
+              <output className="mica-scene3d-pose-value" aria-label={`${label} ${axis}`}>
+                {values[i]!.toFixed(1)}
+              </output>
+            ) : (
+              <ValueInput
+                key={values[i]}
+                numeric
+                label={`${label} ${axis}`}
+                value={Number(values[i]!.toFixed(3))}
+                commit={(number) => {
+                  const next: [number, number, number] = [...values];
+                  next[i] = Number(number);
+                  commit(next);
+                }}
+              />
+            )}
           </label>
         ))}
       </div>
@@ -1823,13 +3749,77 @@ function PropertyField({
   name,
   descriptor,
   value,
+  overridden,
+  disabled,
+  deviceId,
+  designator,
+  packagePaths,
+  assets,
+  deviceData,
+  programs,
+  exclusiveAsset,
+  validateResource,
+  overwriteDisk,
+  onOpenProject,
+  onError,
+  reset,
   commit,
+  commitResource,
 }: {
   readonly name: string;
   readonly descriptor: DevicePropertyDescriptor;
   readonly value: PropertyValue | undefined;
+  readonly overridden: boolean;
+  readonly disabled: boolean;
+  readonly instanceId: string;
+  readonly deviceId: string;
+  readonly designator: string | undefined;
+  readonly packagePaths: readonly string[];
+  readonly assets: IAssetProvider | undefined;
+  readonly deviceData: IDeviceDataProvider | undefined;
+  readonly programs: Scene3DWorkbenchOptions['programs'];
+  readonly exclusiveAsset: (assetId: string | undefined) => string | undefined;
+  readonly validateResource: (
+    value: PropertyValue,
+    signal: AbortSignal,
+  ) => Promise<Uint8Array | undefined>;
+  readonly overwriteDisk?: ((bytes: Uint8Array, signal: AbortSignal) => Promise<void>) | undefined;
+  readonly onOpenProject: (id: string) => void;
+  readonly onError: (cause: unknown) => void;
+  readonly reset: () => void;
   readonly commit: (value: PropertyValue) => void;
+  readonly commitResource: (value: PropertyValue, signal: AbortSignal) => Promise<void>;
 }) {
+  if (['program', 'image', 'binary', 'disk', 'firmware'].includes(descriptor.type)) {
+    return (
+      <ResourceField
+        name={name}
+        descriptor={descriptor}
+        value={value}
+        overridden={overridden}
+        target={{
+          deviceId,
+          property: name,
+          loader: descriptor.type === 'program' ? descriptor.loader! : 'memory',
+        }}
+        sources={programs}
+        assets={assets}
+        deviceData={deviceData}
+        designator={designator}
+        assetReplacement={exclusiveAsset}
+        packagePaths={packagePaths}
+        snapshot={undefined}
+        disabled={disabled}
+        set={commit}
+        reset={reset}
+        validate={validateResource}
+        commit={commitResource}
+        overwriteDisk={overwriteDisk}
+        onOpenProject={onOpenProject}
+        onError={onError}
+      />
+    );
+  }
   const title = descriptor.title ?? name;
   return (
     <label className="mica-scene3d-property">
@@ -1853,9 +3843,6 @@ function PropertyField({
             </option>
           ))}
         </select>
-      ) : typeof value === 'object' ||
-        ['program', 'image', 'binary', 'disk', 'firmware'].includes(descriptor.type) ? (
-        <span>{value == null ? '未设置' : '资源引用'}</span>
       ) : (
         <ValueInput
           key={String(value)}

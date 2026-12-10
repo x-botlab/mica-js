@@ -1,142 +1,453 @@
-import { Box3, Vector3, type Curve } from 'three';
-import { describe, expect, it } from 'vitest';
-import { buildWirePath, shiftSegment } from './wiring';
+import { BoxGeometry, Mesh, MeshBasicMaterial, Quaternion, Vector3 } from 'three';
+import { describe, expect, it, vi } from 'vitest';
+import type { View3DPlacement } from '@mica-js/sdk/view3d';
+import { RenderScene } from './render-scene';
+import { RibbonWireSim } from './wire-ribbon';
+import { WiringLayer } from './wiring';
 
-const from = { position: new Vector3(0, 0, 0), normal: new Vector3(0, 0, 1) };
-const to = { position: new Vector3(100, 0, 0), normal: new Vector3(0, 0, 1) };
-const obstacle = {
-  instance: 'block',
-  box: new Box3(new Vector3(40, -10, -20), new Vector3(60, 20, 20)),
-};
+const IDENTITY = [0, 0, 0, 1] as const;
 
-function sample(curve: Curve<Vector3>, count: number): Vector3[] {
-  return Array.from({ length: count + 1 }, (_, index) => curve.getPointAt(index / count));
+function makePlacement(
+  instanceId: string,
+  overrides: Partial<View3DPlacement> = {},
+): View3DPlacement {
+  return {
+    instanceId,
+    pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] },
+    mount: undefined,
+    bodies: [],
+    colliders: [],
+    joints: [],
+    actuators: [],
+    connectors: [],
+    contacts: [],
+    snapSurfaces: [],
+    sampleRays: [],
+    imus: [],
+    encoders: [],
+    contactSensors: [],
+    ...overrides,
+  };
 }
 
-describe('wire routing', () => {
-  it('lifts a right-angle route above obstacles and keeps both ends fixed', () => {
-    const curve = buildWirePath(from, to, 'route-1', 100, [obstacle], 'a', 'b');
-    for (const point of sample(curve, 400)) {
-      if (point.x <= 40 || point.x >= 60 || point.z <= -20 || point.z >= 20) continue;
-      expect(point.y).toBeGreaterThanOrEqual(20);
+function boxMesh(id: string, body: string | undefined, hx: number, hy: number, hz: number) {
+  const verticesMm = [
+    [-hx, -hy, -hz],
+    [hx, -hy, -hz],
+    [hx, hy, -hz],
+    [-hx, hy, -hz],
+    [-hx, -hy, hz],
+    [hx, -hy, hz],
+    [hx, hy, hz],
+    [-hx, hy, hz],
+  ] as const;
+  const triangles = [
+    0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1, 1, 5, 6, 1, 6, 2, 2, 6, 7, 2, 7, 3, 3, 7,
+    4, 3, 4, 0,
+  ] as const;
+  return {
+    id,
+    kind: 'mesh' as const,
+    pose: { positionMm: [0, 0, 0] as const, orientation: [0, 0, 0, 1] as const },
+    color: '#64748b',
+    verticesMm,
+    triangles,
+    ...(body === undefined ? {} : { body }),
+  };
+}
+
+describe('WiringLayer rigid assembly fast path', () => {
+  it('tracks 14 same-assembly ribbon wires rigidly and isolates cross-body wires', () => {
+    const scene = new RenderScene(() => {});
+    const identity = [0, 0, 0, 1] as const;
+
+    const addContacts = (prefix: string, count: number, y: number, z: number, body?: string) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `${prefix}-${idx}`,
+        positionMm: [-30 + idx * 4.5, y, z] as const,
+        pinId: `${prefix}-${idx}`,
+        ...(body === undefined ? {} : { body }),
+      }));
+
+    scene.place(
+      makePlacement('chassis', {
+        pose: { positionMm: [0, 34, 0], orientation: identity },
+        bodies: [
+          {
+            id: 'frame',
+            kind: 'dynamic',
+            massKg: 1,
+            pose: { positionMm: [0, 0, 0], orientation: identity },
+          },
+          {
+            id: 'wheel',
+            kind: 'dynamic',
+            massKg: 0.2,
+            pose: { positionMm: [0, -10, 0], orientation: identity },
+          },
+        ],
+        contacts: addContacts('ch', 15, 20, -10, 'frame'),
+      }),
+    );
+    scene.addMesh('chassis', boxMesh('chassis-box', 'frame', 60, 4, 25));
+
+    scene.place(
+      makePlacement('stm32', {
+        pose: { positionMm: [-16, 65.5, 0], orientation: identity },
+        mount: {
+          child: 'stm32',
+          parent: { instance: 'chassis', body: 'frame' },
+          localPose: { positionMm: [-16, 65.5, 0], orientation: identity },
+        },
+        contacts: addContacts('mcu', 14, 4, 10),
+      }),
+    );
+    scene.addMesh('stm32', boxMesh('stm32-box', undefined, 28, 2, 14));
+
+    scene.place(
+      makePlacement('probe', {
+        pose: { positionMm: [90, 20, 0], orientation: identity },
+        bodies: [
+          {
+            id: 'tip',
+            kind: 'dynamic',
+            massKg: 0.1,
+            pose: { positionMm: [0, 0, 0], orientation: identity },
+          },
+        ],
+        contacts: [{ id: 'p0', body: 'tip', positionMm: [0, 5, 0], pinId: 'p0' }],
+      }),
+    );
+    scene.addMesh('probe', boxMesh('probe-box', 'tip', 10, 4, 10));
+
+    const connections = [
+      ...Array.from({ length: 14 }, (_, idx) => ({
+        id: `wire-rigid-${idx}`,
+        from: { instance: 'chassis', contact: `ch-${idx}` },
+        to: { instance: 'stm32', contact: `mcu-${idx}` },
+      })),
+      {
+        id: 'wire-cross',
+        from: { instance: 'chassis', contact: 'ch-14' },
+        to: { instance: 'probe', contact: 'p0' },
+      },
+    ];
+
+    const wiring = new WiringLayer(() => {});
+    wiring.setScene(scene, connections);
+    expect(wiring.update(1 / 60)).toBe(false);
+
+    // Move only chassis/frame rigidly to a 90° tilt + translation while keeping child fixed.
+    const tilt = new Quaternion().setFromAxisAngle(new Vector3(1, 0, 0), Math.PI / 2);
+    const bodyOrder = [
+      { instanceId: 'chassis', bodyId: 'frame' },
+      { instanceId: 'chassis', bodyId: 'wheel' },
+      { instanceId: 'probe', bodyId: 'tip' },
+    ];
+    const startMs = performance.now();
+    for (let step = 1; step <= 60; step += 1) {
+      const t = step / 60;
+      const q = new Quaternion().slerpQuaternions(new Quaternion(), tilt, t);
+      scene.applyBodyPoses(
+        {
+          bodyPoses: new Float32Array([
+            t * 25,
+            34,
+            t * 40,
+            q.x,
+            q.y,
+            q.z,
+            q.w,
+            0,
+            24,
+            0,
+            0,
+            0,
+            0,
+            1,
+            90,
+            20,
+            0,
+            0,
+            0,
+            0,
+            1,
+          ]),
+        },
+        bodyOrder,
+      );
+      wiring.update(1 / 60);
     }
-    expect(curve.getPointAt(0).distanceTo(from.position)).toBeLessThan(0.01);
-    expect(curve.getPointAt(1).distanceTo(to.position)).toBeLessThan(0.01);
+    const elapsedMs = performance.now() - startMs;
+    console.info(
+      `[perf] wiring 60 moving frames (14 rigid + 1 cross-body): ${elapsedMs.toFixed(1)} ms`,
+    );
+
+    // Now test 60 purely rigid-attached moving frames (only the 14 assembly wires)
+    const rigidOnly = new WiringLayer(() => {});
+    rigidOnly.setScene(scene, connections.slice(0, 14));
+    expect(rigidOnly.update(1 / 60)).toBe(false);
+    const rigidStart = performance.now();
+    for (let step = 1; step <= 60; step += 1) {
+      const t = step / 60;
+      const q = new Quaternion().slerpQuaternions(new Quaternion(), tilt, t);
+      scene.applyBodyPoses(
+        {
+          bodyPoses: new Float32Array([
+            t * 25,
+            34 + Math.sin(t) * 2,
+            t * 40,
+            q.x,
+            q.y,
+            q.z,
+            q.w,
+            0,
+            24,
+            0,
+            0,
+            0,
+            0,
+            1,
+            90,
+            20,
+            0,
+            0,
+            0,
+            0,
+            1,
+          ]),
+        },
+        bodyOrder,
+      );
+      expect(rigidOnly.update(1 / 60)).toBe(false);
+    }
+    const rigidElapsedMs = performance.now() - rigidStart;
+    console.info(
+      `[perf] wiring 60 moving frames (14 rigid-attached): ${rigidElapsedMs.toFixed(1)} ms`,
+    );
+    expect(rigidElapsedMs).toBeLessThan(250);
+
+    // Check transformed vertex start/end of wire 0 matches tilted contact world positions
+    scene.root.updateWorldMatrix(true, true);
+    const expectedFrom = new Vector3().setFromMatrixPosition(
+      scene.contact('chassis', 'ch-0')!.matrixWorld,
+    );
+    const expectedTo = new Vector3().setFromMatrixPosition(
+      scene.contact('stm32', 'mcu-0')!.matrixWorld,
+    );
+    const wireMesh0 = rigidOnly.root.children.find(
+      (obj): obj is Mesh => obj instanceof Mesh && obj.userData['wiring']?.id === 'wire-rigid-0',
+    )!;
+    const posAttr = wireMesh0.geometry.getAttribute('position');
+    const actualStart = new Vector3(posAttr.getX(0), posAttr.getY(0), posAttr.getZ(0)).applyMatrix4(
+      wireMesh0.matrixWorld,
+    );
+    const lastIdx = posAttr.count - 1;
+    const actualEnd = new Vector3(
+      posAttr.getX(lastIdx),
+      posAttr.getY(lastIdx),
+      posAttr.getZ(lastIdx),
+    ).applyMatrix4(wireMesh0.matrixWorld);
+    expect(actualStart.distanceTo(expectedFrom)).toBeLessThan(1.0);
+    expect(actualEnd.distanceTo(expectedTo)).toBeLessThan(1.0);
+
+    // Moving the mounted child relative to chassis/frame must detach cleanly and re-solve
+    const childRoot = scene.instance('stm32')!;
+    childRoot.position.x += 18;
+    childRoot.position.y += 12;
+    scene.root.updateWorldMatrix(true, true);
+    rigidOnly.update(1 / 60);
+    const movedTo = new Vector3().setFromMatrixPosition(
+      scene.contact('stm32', 'mcu-0')!.matrixWorld,
+    );
+    const afterEnd = new Vector3(
+      posAttr.getX(lastIdx),
+      posAttr.getY(lastIdx),
+      posAttr.getZ(lastIdx),
+    ).applyMatrix4(wireMesh0.matrixWorld);
+    expect(afterEnd.distanceTo(movedTo)).toBeLessThan(1.0);
+
+    const draft = wiring.draftRibbon(
+      { position: new Vector3(-20, 40, 0), normal: new Vector3(0, 1, 0) },
+      { position: new Vector3(20, 40, 0), normal: new Vector3(0, 1, 0) },
+      [],
+      'chassis',
+      'stm32',
+    );
+    wiring.setDraft(draft);
+    wiring.setDraft(undefined);
+
+    wiring.dispose();
+    rigidOnly.dispose();
+    scene.dispose();
   });
 
-  it('runs horizontal legs along one height instead of sagging', () => {
-    const curve = buildWirePath(from, to, 'route-2', 100, [], 'a', 'b');
-    const middle = sample(curve, 400)
-      .filter((point) => point.x > 3 && point.x < 97)
-      .map((point) => point.y);
-    expect(middle.length).toBeGreaterThan(0);
-    for (const height of middle) expect(height).toBeCloseTo(middle[0] ?? 0, 2);
-    expect(middle[0]).toBeGreaterThan(0);
-  });
+  it('keeps wired mounted-board drag fast with 80+ static OBB parts via per-instance cache and broadphase', () => {
+    const scene = new RenderScene(vi.fn());
 
-  it('passes under a floating obstacle instead of climbing over it', () => {
-    const floating = {
-      instance: 'block',
-      box: new Box3(new Vector3(40, 100, -20), new Vector3(60, 140, 20)),
-    };
-    const curve = buildWirePath(from, to, 'route-3', 100, [floating], 'a', 'b');
-    expect(curve.getPointAt(0.5).y).toBeLessThan(100);
-  });
+    // Simulate balance-robot: 40 static parts on chassis + 35 static parts on stm32, plus 10-part mpu6050
+    const chassisBody = {
+      id: 'frame',
+      kind: 'dynamic',
+      pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+    } as const;
+    const stmContacts = Array.from({ length: 14 }, (_, i) => ({
+      id: `mcu-${i}`,
+      body: 'pcb',
+      positionMm: [(i - 7) * 2.5, 2, 0] as const,
+      orientation: IDENTITY,
+    }));
+    const imuContacts = Array.from({ length: 4 }, (_, i) => ({
+      id: `imu-${i}`,
+      body: 'pcb',
+      positionMm: [(i - 1.5) * 2.5, 1.5, 0] as const,
+      orientation: IDENTITY,
+    }));
 
-  it('keeps every manual waypoint and skips automatic avoidance', () => {
-    const waypoints = [new Vector3(20, 30, 10), new Vector3(60, 30, 10)];
-    const tall = {
-      instance: 'block',
-      box: new Box3(new Vector3(40, -10, -20), new Vector3(60, 60, 20)),
-    };
-    const curve = buildWirePath(from, to, 'route-4', 100, [tall], 'a', 'b', waypoints);
-    const points = sample(curve, 600);
-    for (const waypoint of waypoints)
-      expect(Math.min(...points.map((point) => point.distanceTo(waypoint)))).toBeLessThan(2.5);
-    expect(Math.max(...points.map((point) => point.y))).toBeLessThan(40);
-    expect(curve.getPointAt(0).distanceTo(from.position)).toBeLessThan(0.01);
-    expect(curve.getPointAt(1).distanceTo(to.position)).toBeLessThan(0.01);
-  });
+    scene.place({
+      instanceId: 'chassis',
+      pose: { positionMm: [0, 34, 0], orientation: IDENTITY },
+      mount: undefined,
+      bodies: [chassisBody],
+      colliders: [],
+      joints: [],
+      actuators: [],
+      connectors: [],
+      contacts: [],
+      snapSurfaces: [],
+      sampleRays: [],
+      imus: [],
+      encoders: [],
+      contactSensors: [],
+    });
+    const chassisFrame = scene.frame('chassis', 'frame')!;
+    for (let i = 0; i < 40; i += 1) {
+      const part = new Mesh(new BoxGeometry(10, 4, 10), new MeshBasicMaterial());
+      part.position.set(((i % 8) - 4) * 18, 20, (Math.floor(i / 8) - 2) * 18);
+      chassisFrame.add(part);
+    }
 
-  it('folds offsets smaller than the minimum plane width', () => {
-    const waypoints = [new Vector3(20, 30, 10), new Vector3(60, 32, 10)];
-    const curve = buildWirePath(from, to, 'route-5', 100, [], 'a', 'b', waypoints);
-    const middle = sample(curve, 400)
-      .filter((point) => point.x > 5 && point.x < 55)
-      .map((point) => point.y);
-    expect(middle.length).toBeGreaterThan(0);
-    for (const height of middle) expect(height).toBeCloseTo(middle[0] ?? 0, 1);
-  });
+    scene.place({
+      instanceId: 'stm32',
+      pose: undefined,
+      mount: {
+        child: 'stm32',
+        parent: { instance: 'chassis', body: 'frame' },
+        localPose: { positionMm: [-25, 65.5, 0], orientation: IDENTITY },
+      },
+      bodies: [
+        { id: 'pcb', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+      ],
+      colliders: [],
+      joints: [],
+      actuators: [],
+      connectors: [],
+      contacts: stmContacts,
+      snapSurfaces: [],
+      sampleRays: [],
+      imus: [],
+      encoders: [],
+      contactSensors: [],
+    });
+    const stmFrame = scene.frame('stm32', 'pcb')!;
+    for (let i = 0; i < 35; i += 1) {
+      const part = new Mesh(new BoxGeometry(4, 2, 4), new MeshBasicMaterial());
+      part.position.set(((i % 7) - 3) * 5, 1, (Math.floor(i / 7) - 2) * 5);
+      stmFrame.add(part);
+    }
 
-  it('keeps offsets wider than the minimum plane width', () => {
-    const waypoints = [new Vector3(20, 30, 10), new Vector3(60, 40, 10)];
-    const curve = buildWirePath(from, to, 'route-6', 100, [], 'a', 'b', waypoints);
-    const middle = sample(curve, 400)
-      .filter((point) => point.x > 5 && point.x < 95)
-      .map((point) => point.y);
-    expect(Math.max(...middle) - Math.min(...middle)).toBeGreaterThan(5);
-  });
-});
+    scene.place({
+      instanceId: 'mpu6050',
+      pose: undefined,
+      mount: {
+        child: 'mpu6050',
+        parent: { instance: 'chassis', body: 'frame' },
+        localPose: { positionMm: [28, 65.5, 0], orientation: IDENTITY },
+      },
+      bodies: [
+        { id: 'pcb', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+      ],
+      colliders: [],
+      joints: [],
+      actuators: [],
+      connectors: [],
+      contacts: imuContacts,
+      snapSurfaces: [],
+      sampleRays: [],
+      imus: [],
+      encoders: [],
+      contactSensors: [],
+    });
+    const imuFrame = scene.frame('mpu6050', 'pcb')!;
+    for (let i = 0; i < 10; i += 1) {
+      const part = new Mesh(new BoxGeometry(3, 1.5, 3), new MeshBasicMaterial());
+      part.position.set((i % 5) * 3 - 6, 0.75, Math.floor(i / 5) * 3 - 1.5);
+      imuFrame.add(part);
+    }
 
-describe('segment dragging', () => {
-  const corners = [
-    new Vector3(0, 0, 0),
-    new Vector3(0, 0, 10),
-    new Vector3(10, 0, 10),
-    new Vector3(10, 0, 20),
-    new Vector3(0, 0, 20),
-  ];
+    const wiring = new WiringLayer(vi.fn());
+    const connections = imuContacts.map((contact, i) => ({
+      id: `w-${i}`,
+      from: { instance: 'mpu6050', contact: contact.id },
+      to: { instance: 'stm32', contact: `mcu-${i}` },
+      color: '#38bdf8',
+    }));
+    wiring.setScene(scene, connections);
+    scene.root.updateWorldMatrix(true, true);
+    wiring.update(1 / 60);
 
-  it('moves a segment and absorbs the offset into parallel neighbours', () => {
-    const moved = shiftSegment(corners, 1, 'z', 5);
-    expect(moved?.map((point) => point.toArray())).toEqual([
-      [0, 0, 0],
-      [0, 0, 15],
-      [10, 0, 15],
-      [10, 0, 20],
-      [0, 0, 20],
-    ]);
-  });
+    const imuRoot = scene.instance('mpu6050')!;
+    const start = performance.now();
+    for (let f = 0; f < 60; f += 1) {
+      imuRoot.position.x = 28 - f * 0.5;
+      imuRoot.position.z = Math.sin(f * 0.2) * 8;
+      scene.root.updateWorldMatrix(true, true);
+      wiring.update(1 / 60);
+    }
+    const elapsedMs = performance.now() - start;
+    console.info(
+      `[perf] 60 drag frames of wired MPU6050 across 85 OBBs: ${elapsedMs.toFixed(1)} ms`,
+    );
+    expect(elapsedMs).toBeLessThan(1000);
 
-  it('inserts elbows when perpendicular neighbours cannot absorb the offset', () => {
-    const shape = [
-      new Vector3(0, 0, 0),
-      new Vector3(10, 0, 0),
-      new Vector3(10, 5, 0),
-      new Vector3(10, 5, 10),
-      new Vector3(0, 5, 10),
-    ];
-    const moved = shiftSegment(shape, 2, 'x', 3);
-    expect(moved?.map((point) => point.toArray())).toEqual([
-      [0, 0, 0],
-      [10, 0, 0],
-      [10, 5, 0],
-      [13, 5, 0],
-      [13, 5, 10],
-      [0, 5, 10],
-    ]);
-  });
+    // Also verify moving chassis first then dragging child preserves continuous endpoints
+    chassisRootTransformTest: {
+      const chassisRoot = scene.instance('chassis')!;
+      chassisRoot.position.set(120, 44, -80);
+      scene.root.updateWorldMatrix(true, true);
+      wiring.update(1 / 60);
+      imuRoot.position.x += 10;
+      scene.root.updateWorldMatrix(true, true);
+      wiring.update(1 / 60);
+      const fromPos = new Vector3().setFromMatrixPosition(
+        scene.contact('mpu6050', 'imu-0')!.matrixWorld,
+      );
+      const wire0 = wiring.root.children.find(
+        (obj): obj is Mesh => obj instanceof Mesh && obj.userData['wiring']?.id === 'w-0',
+      )!;
+      const pAttr = wire0.geometry.getAttribute('position');
+      const startPt = new Vector3(pAttr.getX(0), pAttr.getY(0), pAttr.getZ(0)).applyMatrix4(
+        wire0.matrixWorld,
+      );
+      expect(startPt.distanceTo(fromPos)).toBeLessThan(2.0);
+      break chassisRootTransformTest;
+    }
 
-  it('inserts a node on both sides of a drag that has no parallel neighbour', () => {
-    const shape = [
-      new Vector3(0, 0, 0),
-      new Vector3(0, 0, 10),
-      new Vector3(10, 0, 10),
-      new Vector3(10, 0, 20),
-    ];
-    const moved = shiftSegment(shape, 1, 'y', 5);
-    expect(moved?.map((point) => point.toArray())).toEqual([
-      [0, 0, 0],
-      [0, 0, 10],
-      [0, 5, 10],
-      [10, 5, 10],
-      [10, 0, 10],
-      [10, 0, 20],
-    ]);
-  });
+    // Rebuilding WiringLayer with cloned connections preserves warm rigid-attached sims without 50-step warmup
+    while (wiring.update(1 / 60)) {
+      // Wait for wire ribbons to re-attach rigidly onto chassis/frame
+    }
+    const initSpy = vi.spyOn(RibbonWireSim.prototype, 'initialize');
+    try {
+      const clonedConnections = connections.map((c) => ({ ...c, color: '#22c55e' }));
+      wiring.setScene(scene, clonedConnections);
+      wiring.update(1 / 60);
+      expect(initSpy).not.toHaveBeenCalled();
+    } finally {
+      initSpy.mockRestore();
+    }
 
-  it('rejects a drag that would move a fixed pad', () => {
-    expect(shiftSegment(corners, 0, 'x', 5)).toBeUndefined();
-    expect(shiftSegment(corners, 1, 'x', 5)).toBeUndefined();
+    wiring.dispose();
+    scene.dispose();
   });
 });

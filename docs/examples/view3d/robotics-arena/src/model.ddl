@@ -1,0 +1,3 @@
+device RoboticsArena() {
+  pin GND;
+}

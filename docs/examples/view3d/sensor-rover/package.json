@@ -1,0 +1,105 @@
+{
+  "publisher": "demo",
+  "name": "sensor-rover",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "多传感器巡检车",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {
+    "GRIP_CMD": {},
+    "GAIN_IN": {},
+    "GND": {}
+  },
+  "model": {
+    "entry": "model.js",
+    "methods": {
+      "getTelemetry": {
+        "params": {
+          "type": "null"
+        },
+        "returns": {
+          "type": "object",
+          "properties": {
+            "gripOn": {
+              "type": "boolean"
+            },
+            "weldAttached": {
+              "type": "boolean"
+            },
+            "gainNorm": {
+              "type": "number"
+            },
+            "frontRangeMm": {
+              "type": "number"
+            },
+            "uwbNearestMm": {
+              "type": "number"
+            },
+            "thermalVal": {
+              "type": "number"
+            },
+            "magUt": {
+              "type": "number"
+            },
+            "satellites": {
+              "type": "number"
+            },
+            "ftForceN": {
+              "type": "number"
+            },
+            "camPreviewRgb": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      }
+    },
+    "events": {
+      "onDidTelemetry": {
+        "type": "object",
+        "properties": {
+          "gripOn": {
+            "type": "boolean"
+          },
+          "weldAttached": {
+            "type": "boolean"
+          },
+          "gainNorm": {
+            "type": "number"
+          },
+          "frontRangeMm": {
+            "type": "number"
+          },
+          "uwbNearestMm": {
+            "type": "number"
+          },
+          "thermalVal": {
+            "type": "number"
+          },
+          "magUt": {
+            "type": "number"
+          },
+          "satellites": {
+            "type": "number"
+          },
+          "ftForceN": {
+            "type": "number"
+          },
+          "camPreviewRgb": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    }
+  }
+}

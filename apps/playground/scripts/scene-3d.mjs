@@ -1,6 +1,6 @@
 import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDevice } from '@mica-js/sdk/device-build';
 import { readDirectoryPackage } from '@mica-js/sdk/fused/node';
@@ -15,11 +15,18 @@ try {
   for (const [directory, label] of [
     ['ramp', '参数化坡道'],
     ['stm32', 'STM32 板卡'],
+    ['stm32f103', 'STM32F103C8T6 核心板'],
+    ['balance-chassis', '平衡车底盘'],
+    ['lipo-3s', '3S 锂电池包'],
+    ['mpu6050', 'MPU6050 姿态模块'],
     ['chassis', '底盘'],
     ['probe', '探头'],
     ['arm', '机械臂'],
     ['range-probe', '测距探头'],
     ['servo', '舵机'],
+    ['control-console', '交互控制面板'],
+    ['robotics-arena', '综合测试场'],
+    ['sensor-rover', '多传感器巡检车'],
   ]) {
     const root = join(staging, directory);
     await cp(join(examples, directory), root, { recursive: true });
@@ -32,7 +39,21 @@ try {
   for (const { directory } of catalog) {
     await cp(join(staging, directory, 'dist'), join(assets, directory), { recursive: true });
   }
+  await cp(
+    fileURLToPath(
+      new URL(
+        '../../../packages/physics-mujoco/node_modules/@mujoco/mujoco/mujoco.wasm',
+        import.meta.url,
+      ),
+    ),
+    join(assets, 'mujoco.wasm'),
+  );
   await writeFile(join(assets, 'catalog.json'), JSON.stringify(catalog));
+  await cp(
+    resolve(app, '..', '..', 'packages', 'editor', 'dist', 'view-environment'),
+    join(assets, 'environment'),
+    { recursive: true },
+  );
 } finally {
   await rm(staging, { recursive: true, force: true });
 }

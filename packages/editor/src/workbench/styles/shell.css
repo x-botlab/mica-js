@@ -189,3 +189,434 @@
   flex: 0 0 var(--mica-sidebar-width);
   height: 100%;
 }
+.mica-wb-property-fields {
+  overflow: auto;
+  min-height: 64px;
+}
+.mica-wb-sidebar-properties > .mica-wb-sidebar-content {
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+.mica-wb-sidebar-properties .mica-wb-inspector,
+.mica-wb-sidebar-properties > .mica-wb-sidebar-content > .mica-wb-panel-resizer {
+  flex-shrink: 0;
+}
+.mica-wb-html-views {
+  display: contents;
+}
+.mica-wb-inspector.is-fill {
+  flex: 1 0 96px;
+  min-height: 96px;
+}
+.mica-wb-inspector.is-fill > details {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.mica-wb-inspector.is-fill > details::details-content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.mica-wb-inspector.is-fill > details > summary {
+  flex-shrink: 0;
+}
+.mica-wb-inspector.is-fill .mica-wb-property-fields {
+  height: 100%;
+}
+.mica-wb-inspector details > summary {
+  cursor: pointer;
+  padding: 3px 8px;
+  font-weight: 400;
+  list-style: none;
+  border-bottom: 1px solid var(--mica-border);
+}
+.mica-wb-inspector details > summary::-webkit-details-marker {
+  display: none;
+}
+.mica-wb-empty {
+  color: var(--mica-muted);
+  padding: 12px;
+}
+.mica-wb-html-view {
+  flex-shrink: 0;
+}
+.mica-wb-html-view.is-fill {
+  flex: 1 0 101px;
+  min-height: 101px;
+  display: flex;
+  flex-direction: column;
+}
+.mica-wb-html-view.is-fill > .mica-wb-html-slot {
+  flex: 1;
+}
+.mica-wb-html-view > .mica-wb-panel-title {
+  padding: 0;
+  gap: 0;
+}
+.mica-wb-html-view > .mica-wb-panel-title > button {
+  flex: 1;
+  align-self: stretch;
+  padding: 4px 8px;
+  border-radius: 0;
+  text-align: left;
+  justify-content: flex-start;
+}
+.mica-wb-html-view > .mica-wb-panel-title > button:hover {
+  background: transparent;
+}
+.mica-wb-html-view > .mica-wb-panel-title > .mica-wb-panel-actions {
+  padding-right: 4px;
+}
+.mica-wb-inspector summary,
+.mica-wb-panel-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+}
+.mica-wb-panel-title {
+  padding: 4px 8px;
+  background: var(--mica-panel);
+  border-bottom: 1px solid var(--mica-border);
+}
+.mica-wb-panel-title > button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mica-wb-panel-caption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mica-wb-panel-resizer {
+  height: 5px;
+  cursor: ns-resize;
+  background: var(--mica-border);
+  touch-action: none;
+}
+.mica-wb-panel-resizer:hover {
+  background: var(--mica-accent);
+}
+.mica-wb-html-slot {
+  position: relative;
+  min-height: 64px;
+  overflow: hidden;
+  background: var(--mica-panel);
+}
+.mica-wb-html-slot > p {
+  margin: 12px;
+}
+.mica-wb-floating-layer {
+  position: absolute;
+  inset: 0 40px 0 0;
+  z-index: 8;
+  pointer-events: none;
+  overflow: hidden;
+}
+.mica-wb-floating-view {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  min-height: 100px;
+  border: 1px solid var(--mica-border);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--mica-bg);
+  box-shadow: 0 6px 24px var(--mica-shadow);
+  pointer-events: auto;
+}
+.mica-wb-floating-view > .mica-wb-panel-title {
+  cursor: move;
+  flex-shrink: 0;
+  touch-action: none;
+}
+.mica-wb-floating-view > .mica-wb-html-slot {
+  flex: 1;
+  min-height: 0;
+  margin: 0 6px 6px;
+}
+.mica-wb-floating-resizer {
+  position: absolute;
+  touch-action: none;
+}
+.mica-wb-floating-resizer-n,
+.mica-wb-floating-resizer-s {
+  left: 10px;
+  right: 10px;
+  height: 5px;
+  cursor: ns-resize;
+}
+.mica-wb-floating-resizer-n {
+  top: 0;
+}
+.mica-wb-floating-resizer-s {
+  bottom: 0;
+}
+.mica-wb-floating-resizer-e,
+.mica-wb-floating-resizer-w {
+  top: 10px;
+  bottom: 10px;
+  width: 5px;
+  cursor: ew-resize;
+}
+.mica-wb-floating-resizer-e {
+  right: 0;
+}
+.mica-wb-floating-resizer-w {
+  left: 0;
+}
+.mica-wb-floating-resizer-ne,
+.mica-wb-floating-resizer-se,
+.mica-wb-floating-resizer-sw,
+.mica-wb-floating-resizer-nw {
+  width: 10px;
+  height: 10px;
+}
+.mica-wb-floating-resizer-ne,
+.mica-wb-floating-resizer-se {
+  right: 0;
+}
+.mica-wb-floating-resizer-sw,
+.mica-wb-floating-resizer-nw {
+  left: 0;
+}
+.mica-wb-floating-resizer-ne,
+.mica-wb-floating-resizer-nw {
+  top: 0;
+}
+.mica-wb-floating-resizer-se,
+.mica-wb-floating-resizer-sw {
+  bottom: 0;
+}
+.mica-wb-floating-resizer-ne,
+.mica-wb-floating-resizer-sw {
+  cursor: nesw-resize;
+}
+.mica-wb-floating-resizer-se,
+.mica-wb-floating-resizer-nw {
+  cursor: nwse-resize;
+}
+.mica-wb-floating-resizer-se {
+  border-right: 2px solid var(--mica-muted);
+  border-bottom: 2px solid var(--mica-muted);
+}
+.mica-wb-floating-resizer:focus-visible {
+  outline: 1px solid var(--mica-focus);
+  outline-offset: -2px;
+}
+.mica-wb-toolbar {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px;
+  max-width: calc(100% - 24px);
+  background: var(--mica-bg);
+  border: 1px solid var(--mica-border);
+  border-radius: 12px;
+  box-shadow: 0 3px 15px var(--mica-shadow);
+  z-index: 4;
+}
+.mica-wb-mode {
+  display: flex;
+  flex-shrink: 0;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 20px;
+  background: var(--mica-panel);
+}
+.mica-wb-mode > button {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 20px;
+  padding: 6px 10px;
+  white-space: nowrap;
+  transition: color 180ms ease;
+}
+.mica-wb-toolbar-divider {
+  flex-shrink: 0;
+  width: 1px;
+  align-self: stretch;
+  margin: 3px;
+  background: var(--mica-border);
+}
+.mica-wb-tools-inline {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow: hidden;
+}
+.mica-wb-tools-inline > button {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 7px;
+  flex-shrink: 0;
+}
+.mica-wb-tools-inline button[aria-pressed='true'] {
+  color: var(--mica-accent);
+  background: var(--mica-active);
+}
+@media (prefers-reduced-motion: reduce) {
+  .mica-wb-mode > button {
+    transition: none;
+  }
+}
+@container (max-width: 720px) {
+  .mica-wb-toolbar {
+    top: 8px;
+    left: 8px;
+    max-width: calc(100% - 16px);
+  }
+  .mica-wb-mode > button {
+    padding: 6px 9px;
+  }
+}
+
+.mica-wb-property {
+  padding: 8px 12px;
+}
+.mica-wb-property > label {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--mica-muted);
+}
+.mica-wb-property-control {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.mica-wb-property-control > button,
+.mica-wb-resource-control > button {
+  padding: 5px;
+  flex-shrink: 0;
+}
+.mica-wb-resource-control {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  width: 100%;
+}
+.mica-wb-property-fields.is-file-drag .mica-wb-resource-field {
+  outline: 1px dashed color-mix(in srgb, var(--mica-focus) 55%, transparent);
+  outline-offset: -2px;
+}
+.mica-wb-resource-field {
+  position: relative;
+  border-radius: 4px;
+}
+.mica-wb-resource-field.is-drop-target {
+  outline: 2px dashed var(--mica-focus);
+  outline-offset: -2px;
+  background: color-mix(in srgb, var(--mica-focus) 8%, transparent);
+}
+.mica-wb-resource-drop {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--mica-bg) 82%, transparent);
+  color: var(--mica-text);
+  font-size: 11px;
+  pointer-events: none;
+}
+.mica-wb-program-control {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+.mica-wb-program-control select,
+.mica-wb-program-control input {
+  min-width: 0;
+}
+.mica-wb-resource-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.mica-wb-resource-summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+.mica-wb-resource-summary small {
+  color: var(--mica-muted);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.mica-wb-resource-source,
+.mica-wb-resource-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.mica-wb-resource-source {
+  color: var(--mica-muted);
+}
+.mica-wb-resource-action {
+  width: 28px;
+  height: 28px;
+}
+.mica-wb-resource-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  border: 1px solid var(--mica-border);
+  border-radius: 5px;
+  background: var(--mica-bg);
+  color: var(--mica-text);
+  box-shadow: 0 6px 20px #0005;
+}
+.mica-wb-resource-popover:not(:popover-open) {
+  display: none;
+}
+.mica-wb-resource-menu {
+  display: grid;
+  gap: 2px;
+  padding: 4px;
+  min-width: 180px;
+  width: max-content;
+}
+.mica-wb-resource-menu > button {
+  text-align: left;
+  padding: 7px 8px;
+}
+.mica-wb-resource-details {
+  display: grid;
+  gap: 6px;
+  color: var(--mica-muted);
+}
+.mica-wb-resource-popover.mica-wb-resource-details {
+  width: 300px;
+  padding: 10px;
+}
+.mica-wb-resource-preview {
+  width: 36px;
+  height: 36px;
+  object-fit: contain;
+  flex-shrink: 0;
+}

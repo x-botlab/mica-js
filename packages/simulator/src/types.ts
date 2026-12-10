@@ -545,6 +545,14 @@ export class SimulationError extends Error {
   }
 }
 
+export interface BoardPinSample {
+  readonly instanceId: string;
+  readonly pin: string;
+  readonly voltage: number | null;
+  readonly level: 'low' | 'high' | 'unknown';
+  readonly status: 'valid' | 'floating';
+}
+
 export interface Board extends Disposable {
   readonly time: number;
   readonly status: BoardStatus;
@@ -552,6 +560,7 @@ export interface Board extends Disposable {
   readonly onDidError: Event<RuntimeDiagnostic>;
   readonly onDidDiagnostic: Event<RuntimeDiagnostic>;
   runUntil(target: number): void;
+  readPinSamples?(): readonly BoardPinSample[];
 }
 /** 同步捕获配置、建立资源与调用工厂；成功后才返回 ready 板。 */
 export declare function createBoard(

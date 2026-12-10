@@ -1,5 +1,6 @@
 import { isUuidV4 } from '../format/uuid';
 import type { FusedDiagnostic } from '../fused/diagnostics';
+import { readViewLayout } from '../fused/document';
 import { readDependencies, readProperties } from '../fused/instance-data';
 import {
   deepFreeze,
@@ -19,10 +20,16 @@ import {
   type Scene3DBodyRegistry,
   type Scene3DConnection,
   type Scene3DContactEndpoint,
+  type Scene3DDiagnostic,
   type Scene3DDocument,
+  type Scene3DFriction,
+  type Scene3DGeoOrigin,
+  type Scene3DGroundConfig,
+  type Scene3DGroundTexture,
   type Scene3DInstance,
   type Scene3DMount,
   type Scene3DOpenResult,
+  type Scene3DPhysicsConfig,
   type Scene3DPose,
   type Scene3DWaypoint,
 } from './types';
@@ -67,10 +74,14 @@ export function openScene3D(input: unknown, bodies?: Scene3DBodyRegistry): Scene
 
   forbidUnknownFields(
     value,
-    ['version', 'dependencies', 'instances', 'mounts', 'connections'],
+    ['version', 'physics', 'dependencies', 'instances', 'mounts', 'connections'],
     [],
     diagnostics,
   );
+  const physicsDiagnostics: Scene3DDiagnostic[] = [];
+  const physics = hasOwn(value, 'physics')
+    ? readPhysicsField(value['physics'], ['physics'], diagnostics, physicsDiagnostics)
+    : undefined;
   const dependencies = readDependencies(
     readObjectField(value, 'dependencies', [], diagnostics),
     ['dependencies'],
@@ -79,10 +90,13 @@ export function openScene3D(input: unknown, bodies?: Scene3DBodyRegistry): Scene
   const instances = readCollection(value, 'instances', diagnostics, readInstance);
   const mounts = readCollection(value, 'mounts', diagnostics, readMount);
   const connections = readCollection(value, 'connections', diagnostics, readConnection);
-  if (dependencies === undefined || diagnostics.length > 0) return { ok: false, diagnostics };
+  if (dependencies === undefined || diagnostics.length > 0 || physicsDiagnostics.length > 0) {
+    return { ok: false, diagnostics: [...diagnostics, ...physicsDiagnostics] };
+  }
 
   const document = deepFreeze<Scene3DDocument>({
     version,
+    ...(physics === undefined ? {} : { physics }),
     dependencies,
     instances,
     mounts,
@@ -126,7 +140,12 @@ function readInstance(
   path: Path,
   diagnostics: FusedDiagnostic[],
 ): Scene3DInstance | undefined {
-  forbidUnknownFields(value, ['id', 'device', 'name', 'properties', 'pose'], path, diagnostics);
+  forbidUnknownFields(
+    value,
+    ['id', 'device', 'name', 'properties', 'pose', 'viewLayout'],
+    path,
+    diagnostics,
+  );
   const id = readStringField(value, 'id', path, diagnostics, true, { nonEmpty: true });
   const device = readStringField(value, 'device', path, diagnostics, true, { nonEmpty: true });
   const name = readStringField(value, 'name', path, diagnostics, false);
@@ -138,6 +157,9 @@ function readInstance(
   const properties = hasOwn(value, 'properties')
     ? readProperties(value['properties'], [...path, 'properties'], diagnostics)
     : undefined;
+  const viewLayout = hasOwn(value, 'viewLayout')
+    ? readViewLayout(value['viewLayout'], [...path, 'viewLayout'], diagnostics)
+    : undefined;
   if (id === undefined || device === undefined) return undefined;
   return {
     id,
@@ -145,6 +167,7 @@ function readInstance(
     ...(name === undefined ? {} : { name: name.trim() }),
     ...(properties === undefined ? {} : { properties }),
     ...(pose === undefined ? {} : { pose }),
+    ...(viewLayout === undefined ? {} : { viewLayout }),
   };
 }
 
@@ -302,6 +325,311 @@ function readPoseField(
   return positionValid && orientationValid
     ? { positionMm: [px, py, pz], orientation: [x, y, z, w] }
     : undefined;
+}
+
+function readPhysicsField(
+  raw: unknown,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+  physicsDiagnostics: Scene3DDiagnostic[],
+): Scene3DPhysicsConfig | undefined {
+  const reportPhysics = (subpath: Path, message: string) => {
+    physicsDiagnostics.push(sceneDiagnostic('physics/invalid-config', subpath, message));
+  };
+  if (!isRecord(raw)) {
+    reportPhysics(path, 'Physics configuration must be an object.');
+    return undefined;
+  }
+  forbidUnknownFields(
+    raw,
+    ['gravityMmS2', 'stepMs', 'substeps', 'ground', 'geoOrigin', 'earthMagneticFieldUt'],
+    path,
+    diagnostics,
+  );
+
+  let gravityMmS2: readonly [number, number, number] | undefined;
+  if (hasOwn(raw, 'gravityMmS2')) {
+    const value = raw['gravityMmS2'];
+    if (
+      !Array.isArray(value) ||
+      value.length !== 3 ||
+      !finite(value[0]) ||
+      !finite(value[1]) ||
+      !finite(value[2])
+    ) {
+      reportPhysics(
+        [...path, 'gravityMmS2'],
+        'Expected three finite gravity acceleration components in mm/s².',
+      );
+    } else {
+      gravityMmS2 = [value[0], value[1], value[2]];
+    }
+  }
+
+  let stepMs: number | undefined;
+  if (hasOwn(raw, 'stepMs')) {
+    const value = raw['stepMs'];
+    if (!finite(value) || value < 0.1 || value > 20) {
+      reportPhysics([...path, 'stepMs'], 'Physics stepMs must be within [0.1, 20] ms.');
+    } else {
+      stepMs = value;
+    }
+  }
+
+  let substeps: number | undefined;
+  if (hasOwn(raw, 'substeps')) {
+    const value = raw['substeps'];
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 16) {
+      reportPhysics([...path, 'substeps'], 'Physics substeps must be an integer in [1, 16].');
+    } else {
+      substeps = value;
+    }
+  }
+
+  let ground: boolean | Scene3DGroundConfig | undefined;
+  if (hasOwn(raw, 'ground')) {
+    const groundPath = [...path, 'ground'];
+    const groundRaw = raw['ground'];
+    if (typeof groundRaw === 'boolean') {
+      ground = groundRaw;
+    } else if (!isRecord(groundRaw)) {
+      reportPhysics(groundPath, 'Physics ground must be a boolean or an object.');
+    } else {
+      forbidUnknownFields(
+        groundRaw,
+        ['enabled', 'yMm', 'friction', 'restitution', 'texture'],
+        groundPath,
+        diagnostics,
+      );
+      let enabled: boolean | undefined;
+      if (hasOwn(groundRaw, 'enabled')) {
+        if (typeof groundRaw['enabled'] !== 'boolean') {
+          reportPhysics([...groundPath, 'enabled'], 'Ground enabled must be a boolean.');
+        } else {
+          enabled = groundRaw['enabled'];
+        }
+      }
+      let yMm: number | undefined;
+      if (hasOwn(groundRaw, 'yMm')) {
+        if (!finite(groundRaw['yMm'])) {
+          reportPhysics([...groundPath, 'yMm'], 'Ground yMm must be a finite number.');
+        } else {
+          yMm = groundRaw['yMm'];
+        }
+      }
+      let friction: Scene3DFriction | undefined;
+      if (hasOwn(groundRaw, 'friction')) {
+        const value = groundRaw['friction'];
+        if (
+          !Array.isArray(value) ||
+          value.length < 1 ||
+          value.length > 3 ||
+          value.some((entry) => !finite(entry) || entry < 0)
+        ) {
+          reportPhysics(
+            [...groundPath, 'friction'],
+            'Ground friction must be 1 to 3 finite non-negative numbers.',
+          );
+        } else if (value.length === 1) {
+          friction = [value[0]!];
+        } else if (value.length === 2) {
+          friction = [value[0]!, value[1]!];
+        } else {
+          friction = [value[0]!, value[1]!, value[2]!];
+        }
+      }
+      let restitution: number | undefined;
+      if (hasOwn(groundRaw, 'restitution')) {
+        const value = groundRaw['restitution'];
+        if (!finite(value) || value < 0 || value > 1) {
+          reportPhysics(
+            [...groundPath, 'restitution'],
+            'Ground restitution must be a finite number in [0, 1].',
+          );
+        } else {
+          restitution = value;
+        }
+      }
+      let texture: Scene3DGroundTexture | undefined;
+      if (hasOwn(groundRaw, 'texture')) {
+        const texPath = [...groundPath, 'texture'];
+        const texRaw = groundRaw['texture'];
+        if (!isRecord(texRaw)) {
+          reportPhysics(texPath, 'Ground texture must be an object.');
+        } else {
+          forbidUnknownFields(
+            texRaw,
+            ['assetId', 'name', 'src', 'sizeMm', 'repeat'],
+            texPath,
+            diagnostics,
+          );
+          const hasAssetId = hasOwn(texRaw, 'assetId');
+          const hasSrc = hasOwn(texRaw, 'src');
+          let assetId: string | undefined;
+          let name: string | undefined;
+          let src: string | undefined;
+          if (hasAssetId) {
+            if (typeof texRaw['assetId'] !== 'string' || texRaw['assetId'].trim() === '') {
+              reportPhysics(
+                [...texPath, 'assetId'],
+                'Ground texture assetId must be a non-empty string.',
+              );
+            } else {
+              assetId = texRaw['assetId'];
+            }
+          }
+          if (hasOwn(texRaw, 'name')) {
+            if (typeof texRaw['name'] !== 'string' || texRaw['name'].trim() === '') {
+              reportPhysics(
+                [...texPath, 'name'],
+                'Ground texture name must be a non-empty string.',
+              );
+            } else {
+              name = texRaw['name'];
+            }
+          }
+          if (hasSrc) {
+            if (typeof texRaw['src'] !== 'string' || texRaw['src'].trim() === '') {
+              reportPhysics([...texPath, 'src'], 'Ground texture src must be a non-empty string.');
+            } else {
+              src = texRaw['src'];
+            }
+          }
+          if (hasAssetId === hasSrc) {
+            reportPhysics(
+              texPath,
+              'Ground texture must provide exactly one of "assetId" or "src".',
+            );
+          }
+          let sizeMm: readonly [number, number] | undefined;
+          if (hasOwn(texRaw, 'sizeMm')) {
+            const val = texRaw['sizeMm'];
+            if (
+              !Array.isArray(val) ||
+              val.length !== 2 ||
+              !finite(val[0]) ||
+              val[0] <= 0 ||
+              !finite(val[1]) ||
+              val[1] <= 0
+            ) {
+              reportPhysics(
+                [...texPath, 'sizeMm'],
+                'Ground texture sizeMm must be 2 positive finite numbers.',
+              );
+            } else {
+              sizeMm = [val[0], val[1]];
+            }
+          }
+          let repeat: boolean | undefined;
+          if (hasOwn(texRaw, 'repeat')) {
+            if (typeof texRaw['repeat'] !== 'boolean') {
+              reportPhysics([...texPath, 'repeat'], 'Ground texture repeat must be a boolean.');
+            } else {
+              repeat = texRaw['repeat'];
+            }
+          }
+          if ((assetId !== undefined) !== (src !== undefined)) {
+            texture = {
+              ...(assetId === undefined ? {} : { assetId }),
+              ...(name === undefined ? {} : { name }),
+              ...(src === undefined ? {} : { src }),
+              ...(sizeMm === undefined ? {} : { sizeMm }),
+              ...(repeat === undefined ? {} : { repeat }),
+            };
+          }
+        }
+      }
+      ground = {
+        ...(enabled === undefined ? {} : { enabled }),
+        ...(yMm === undefined ? {} : { yMm }),
+        ...(friction === undefined ? {} : { friction }),
+        ...(restitution === undefined ? {} : { restitution }),
+        ...(texture === undefined ? {} : { texture }),
+      };
+    }
+  }
+
+  let geoOrigin: Scene3DGeoOrigin | undefined;
+  if (hasOwn(raw, 'geoOrigin')) {
+    const geoPath = [...path, 'geoOrigin'];
+    const geoRaw = raw['geoOrigin'];
+    if (!isRecord(geoRaw)) {
+      reportPhysics(geoPath, 'Geo origin must be an object.');
+    } else {
+      forbidUnknownFields(geoRaw, ['latDeg', 'lonDeg', 'altM', 'headingDeg'], geoPath, diagnostics);
+      const lat = geoRaw['latDeg'];
+      const lon = geoRaw['lonDeg'];
+      let valid = true;
+      if (!finite(lat) || lat < -90 || lat > 90) {
+        reportPhysics([...geoPath, 'latDeg'], 'Latitude latDeg must be within [-90, 90] degrees.');
+        valid = false;
+      }
+      if (!finite(lon) || lon < -180 || lon > 180) {
+        reportPhysics(
+          [...geoPath, 'lonDeg'],
+          'Longitude lonDeg must be within [-180, 180] degrees.',
+        );
+        valid = false;
+      }
+      let altM: number | undefined;
+      if (hasOwn(geoRaw, 'altM')) {
+        if (!finite(geoRaw['altM'])) {
+          reportPhysics([...geoPath, 'altM'], 'Geo origin altM must be a finite number.');
+          valid = false;
+        } else {
+          altM = geoRaw['altM'];
+        }
+      }
+      let headingDeg: number | undefined;
+      if (hasOwn(geoRaw, 'headingDeg')) {
+        if (!finite(geoRaw['headingDeg'])) {
+          reportPhysics(
+            [...geoPath, 'headingDeg'],
+            'Geo origin headingDeg must be a finite number.',
+          );
+          valid = false;
+        } else {
+          headingDeg = geoRaw['headingDeg'];
+        }
+      }
+      if (valid) {
+        geoOrigin = {
+          latDeg: lat as number,
+          lonDeg: lon as number,
+          ...(altM === undefined ? {} : { altM }),
+          ...(headingDeg === undefined ? {} : { headingDeg }),
+        };
+      }
+    }
+  }
+
+  let earthMagneticFieldUt: readonly [number, number, number] | undefined;
+  if (hasOwn(raw, 'earthMagneticFieldUt')) {
+    const value = raw['earthMagneticFieldUt'];
+    if (
+      !Array.isArray(value) ||
+      value.length !== 3 ||
+      !finite(value[0]) ||
+      !finite(value[1]) ||
+      !finite(value[2])
+    ) {
+      reportPhysics(
+        [...path, 'earthMagneticFieldUt'],
+        'Expected three finite magnetic field components in µT.',
+      );
+    } else {
+      earthMagneticFieldUt = [value[0], value[1], value[2]];
+    }
+  }
+
+  return {
+    ...(gravityMmS2 === undefined ? {} : { gravityMmS2 }),
+    ...(stepMs === undefined ? {} : { stepMs }),
+    ...(substeps === undefined ? {} : { substeps }),
+    ...(ground === undefined ? {} : { ground }),
+    ...(geoOrigin === undefined ? {} : { geoOrigin }),
+    ...(earthMagneticFieldUt === undefined ? {} : { earthMagneticFieldUt }),
+  };
 }
 
 function finite(value: unknown): value is number {

@@ -28,4 +28,23 @@ export default defineConfig([
       },
     },
   },
+  {
+    // Device HTML view scripts run in browser iframes with injected acquireDeviceViewApi.
+    files: ['docs/examples/**/src/views/**/*.js'],
+    languageOptions: {
+      globals: {
+        acquireDeviceViewApi: 'readonly',
+        cancelAnimationFrame: 'readonly',
+        clearInterval: 'readonly',
+        clearTimeout: 'readonly',
+        document: 'readonly',
+        HTMLElement: 'readonly',
+        HTMLInputElement: 'readonly',
+        requestAnimationFrame: 'readonly',
+        setInterval: 'readonly',
+        setTimeout: 'readonly',
+        window: 'readonly',
+      },
+    },
+  },
 ]);
