@@ -11,4 +11,4 @@ export type {
   Scene3DWorkbenchExtensionContext,
   Scene3DWorkbenchOptions,
   Scene3DWorkbenchState,
-} from './workbench';
+} from './types';

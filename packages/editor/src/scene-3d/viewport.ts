@@ -2,7 +2,6 @@ import {
   ArrowHelper,
   Box3,
   Box3Helper,
-  ClampToEdgeWrapping,
   Color,
   DirectionalLight,
   DoubleSide,
@@ -12,22 +11,16 @@ import {
   MOUSE,
   Mesh,
   MeshBasicMaterial,
-  MeshStandardMaterial,
   NeutralToneMapping,
   Object3D,
   PerspectiveCamera,
   Plane,
-  PlaneGeometry,
   PMREMGenerator,
   Quaternion,
   Raycaster,
-  RepeatWrapping,
   RingGeometry,
   Scene,
   Sphere,
-  SRGBColorSpace,
-  Texture,
-  TextureLoader,
   Vector2,
   Vector3,
   WebGLRenderer,
@@ -35,6 +28,13 @@ import {
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { createGroundPlaneController } from './ground-plane';
+import {
+  isClosingPathSnap,
+  sameConnections,
+  sameContact,
+  snapPathCursorPoint,
+} from './viewport-utils';
 import type {
   ResolvedScene3DGroundConfig,
   Scene3DConnection,
@@ -97,43 +97,6 @@ export interface Scene3DControlHover {
   readonly active: boolean;
   readonly x: number;
   readonly y: number;
-}
-
-function sameContact(
-  a: Scene3DContactEndpoint | undefined,
-  b: Scene3DContactEndpoint | undefined,
-): boolean {
-  if (a === undefined || b === undefined) return a === b;
-  return a.instance === b.instance && a.connector === b.connector && a.contact === b.contact;
-}
-
-function sameConnections(
-  a: readonly Scene3DConnection[] | undefined,
-  b: readonly Scene3DConnection[] | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a === undefined || b === undefined || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    const x = a[i]!;
-    const y = b[i]!;
-    if (
-      x.id !== y.id ||
-      x.color !== y.color ||
-      !sameContact(x.from, y.from) ||
-      !sameContact(x.to, y.to)
-    ) {
-      return false;
-    }
-    const wx = x.waypoints ?? [];
-    const wy = y.waypoints ?? [];
-    if (wx.length !== wy.length) return false;
-    for (let j = 0; j < wx.length; j += 1) {
-      const px = wx[j]!.positionMm;
-      const py = wy[j]!.positionMm;
-      if (px[0] !== py[0] || px[1] !== py[1] || px[2] !== py[2]) return false;
-    }
-  }
-  return true;
 }
 
 export function createViewport(
@@ -266,12 +229,7 @@ export function createViewport(
   const _followDelta = new Vector3();
   let freePlacement = false;
   let floorY = 0;
-  let viewportDisposed = false;
-  const groundLoader = new TextureLoader();
-  let groundMesh: Mesh | undefined;
-  let groundTexture: Texture | undefined;
-  let groundSrc: string | undefined;
-  let groundLoadToken = 0;
+  const groundPlane = createGroundPlaneController(scene, renderer, floor, invalidate);
   let moveSnap = false;
   let snapShiftHeld = false;
   let lastSnapStatusKey = '';
@@ -628,109 +586,17 @@ export function createViewport(
       clearHoveredControl();
     }
   }
-  function clearGroundImage() {
-    groundLoadToken += 1;
-    groundSrc = undefined;
-    if (groundMesh !== undefined) {
-      groundMesh.removeFromParent();
-      groundMesh.geometry.dispose();
-      const mat = groundMesh.material;
-      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-      else mat.dispose();
-      groundMesh = undefined;
-    }
-    if (groundTexture !== undefined) {
-      groundTexture.dispose();
-      groundTexture = undefined;
-    }
-  }
   function setGround(ground: ResolvedScene3DGroundConfig, resolvedTextureUrl?: string) {
     floorY = ground.yMm;
     wiring.setFloorY(ground.yMm);
     pathsLayer.setPaths(scenePaths, selectedPathId, pathsRunning, floorY);
-    const effectiveSrc = resolvedTextureUrl ?? ground.texture?.src;
-    const hasTex = ground.enabled && ground.texture !== undefined && effectiveSrc !== undefined;
-    floor.visible = !hasTex;
-    floor.position.y = ground.yMm - 0.05;
-    if (!hasTex || ground.texture === undefined || effectiveSrc === undefined) {
-      if (groundMesh !== undefined || groundTexture !== undefined) {
-        clearGroundImage();
-        invalidate();
-      } else {
-        invalidate();
-      }
-      return;
-    }
-
-    const { sizeMm, repeat } = ground.texture;
-    const [widthMm, depthMm] = sizeMm;
-    const tilesX = repeat ? 2 * Math.max(5, Math.ceil(6000 / widthMm)) + 1 : 1;
-    const tilesZ = repeat ? 2 * Math.max(5, Math.ceil(6000 / depthMm)) + 1 : 1;
-    const planeW = tilesX * widthMm;
-    const planeD = tilesZ * depthMm;
-
-    if (effectiveSrc !== groundSrc || groundTexture === undefined) {
-      clearGroundImage();
-      groundSrc = effectiveSrc;
-      const token = ++groundLoadToken;
-      groundTexture = groundLoader.load(
-        effectiveSrc,
-        (loaded) => {
-          if (viewportDisposed || token !== groundLoadToken) {
-            loaded.dispose();
-            return;
-          }
-          invalidate();
-        },
-        undefined,
-        () => {
-          if (viewportDisposed || token !== groundLoadToken) return;
-          invalidate();
-        },
-      );
-      groundTexture.colorSpace = SRGBColorSpace;
-      groundTexture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-    }
-
-    groundTexture.wrapS = repeat ? RepeatWrapping : ClampToEdgeWrapping;
-    groundTexture.wrapT = repeat ? RepeatWrapping : ClampToEdgeWrapping;
-    groundTexture.repeat.set(tilesX, tilesZ);
-    groundTexture.needsUpdate = true;
-
-    const geometry = new PlaneGeometry(planeW, planeD);
-    if (groundMesh === undefined) {
-      const material = new MeshStandardMaterial({
-        map: groundTexture,
-        color: '#ffffff',
-        roughness: 1,
-        metalness: 0,
-        envMapIntensity: 0.35,
-        polygonOffset: true,
-        polygonOffsetFactor: 1,
-        polygonOffsetUnits: 1,
-      });
-      groundMesh = new Mesh(geometry, material);
-      groundMesh.rotation.x = -Math.PI / 2;
-      scene.add(groundMesh);
-    } else {
-      groundMesh.geometry.dispose();
-      groundMesh.geometry = geometry;
-      const mat = groundMesh.material as MeshStandardMaterial;
-      if (mat.map !== groundTexture) {
-        mat.map = groundTexture;
-        mat.needsUpdate = true;
-      }
-    }
-    groundMesh.position.set(0, ground.yMm, 0);
-    invalidate();
+    groundPlane.setGround(ground, resolvedTextureUrl);
   }
   function setFloorY(yMm: number) {
     floorY = yMm;
-    floor.position.y = yMm - (groundMesh !== undefined ? 0.15 : 0.05);
-    if (groundMesh !== undefined) groundMesh.position.y = yMm;
     wiring.setFloorY(yMm);
     pathsLayer.setPaths(scenePaths, selectedPathId, pathsRunning, floorY);
-    invalidate();
+    groundPlane.setFloorY(yMm);
   }
   function isSnapActive(): boolean {
     return (
@@ -1110,23 +976,6 @@ export function createViewport(
     wiring.setElectricalOverlay(overlay);
   }
 
-  function snapPathCursorPoint(rawPt: Scene3DPoint3, shiftKey: boolean): Scene3DPoint3 {
-    if (!shiftKey || pathDraft.length === 0) return rawPt;
-    const prev = pathDraft.at(-1)!;
-    const dx = rawPt[0] - prev[0];
-    const dz = rawPt[2] - prev[2];
-    const dist = Math.hypot(dx, dz);
-    if (dist < 1) return rawPt;
-    const angle = Math.round(Math.atan2(dz, dx) / (Math.PI / 4)) * (Math.PI / 4);
-    return [prev[0] + Math.cos(angle) * dist, rawPt[1], prev[2] + Math.sin(angle) * dist];
-  }
-
-  function isClosingPathSnap(pt: Scene3DPoint3): boolean {
-    if (pathDraft.length < 3) return false;
-    const first = pathDraft[0]!;
-    return Math.hypot(pt[0] - first[0], pt[2] - first[2]) < 18;
-  }
-
   function refreshPathDraft(shiftKey = false) {
     if (tool !== 'path' || pathsRunning || ghost !== undefined) {
       pathsLayer.setDraft(undefined);
@@ -1139,8 +988,9 @@ export function createViewport(
       pointRay(pointer);
       rawCursor = pickPathSurfacePoint(picks, displayed, floorY);
     }
-    const cursor = rawCursor === undefined ? undefined : snapPathCursorPoint(rawCursor, shiftKey);
-    const closingSnap = cursor !== undefined && isClosingPathSnap(cursor);
+    const cursor =
+      rawCursor === undefined ? undefined : snapPathCursorPoint(pathDraft, rawCursor, shiftKey);
+    const closingSnap = cursor !== undefined && isClosingPathSnap(pathDraft, cursor);
     pathsLayer.setDraft({
       kind: pathToolKind,
       points: pathDraft,
@@ -1563,8 +1413,8 @@ export function createViewport(
     if (tool === 'path' && !pathsRunning) {
       const rawPt = pickPathSurfacePoint(picks, displayed, floorY);
       if (rawPt === undefined) return;
-      const pt = snapPathCursorPoint(rawPt, event.shiftKey);
-      if (isClosingPathSnap(pt)) {
+      const pt = snapPathCursorPoint(pathDraft, rawPt, event.shiftKey);
+      if (isClosingPathSnap(pathDraft, pt)) {
         finishPathDraft(true);
         return;
       }
@@ -1980,7 +1830,6 @@ export function createViewport(
     cancelPathDraft,
     finishPathDraft,
     dispose() {
-      viewportDisposed = true;
       cancelAnimationFrame(frame);
       resize.disconnect();
       canvas.removeEventListener('pointerdown', pointerDown);
@@ -1997,7 +1846,7 @@ export function createViewport(
       displayed = undefined;
       handles.dispose();
       orbit.dispose();
-      clearGroundImage();
+      groundPlane.dispose();
       floor.dispose();
       highlight.dispose();
       wrenchArrow.dispose();

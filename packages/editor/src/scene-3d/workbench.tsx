@@ -55,13 +55,22 @@ import {
 import { changeMount, getPose, relativePose, withPose } from './editing';
 import { applyPose, IDENTITY_POSE, RenderScene } from './render-scene';
 import { createScene3DAudioHost } from './audio';
-import { ObjectTree } from './object-tree';
 import { FramePicker } from './frame-picker';
+import { ObjectTree } from './object-tree';
 import { ScenePathPanel } from './path-panel';
 import { ScenePhysicsPanel } from './physics-panel';
 import type { PlacementKind } from './placement';
-import { PoseFields, PropertyField, WireColorInput } from './property-fields';
-import { SpeedPicker } from './speed-picker';
+import { PoseFields, PropertyField } from './property-fields';
+import { Scene3DToolbar } from './toolbar';
+import { SceneDebugPanel } from './debug-panel';
+import {
+  Scene3DBottomBars,
+  Scene3DHoverCallout,
+  Scene3DPlacementBanner,
+  Scene3DSnapHintPill,
+  calloutLayout,
+} from './viewport-overlays';
+import { ScenePendingWirePanel, SceneWirePanel } from './wire-panel';
 import type {
   Scene3DCommandMap,
   Scene3DElectricalPinState,
@@ -104,20 +113,6 @@ type CommandHandlers = Readonly<Record<string, CommandHandler>>;
 
 function sameEndpoint(a: Scene3DContactEndpoint, b: Scene3DContactEndpoint): boolean {
   return a.instance === b.instance && a.connector === b.connector && a.contact === b.contact;
-}
-
-const CALLOUT_WIDTH = 220;
-const CALLOUT_HEIGHT = 76;
-
-/** Positions a Minecraft-style floating tooltip near the mouse cursor, flipping cleanly near edges. */
-function calloutLayout(x: number, y: number, host: HTMLElement | null) {
-  const width = host?.clientWidth ?? 0;
-  const height = host?.clientHeight ?? 0;
-  const placeRight = width <= 0 || x + 14 + CALLOUT_WIDTH <= width - 8;
-  const left = placeRight ? x + 14 : Math.max(8, x - CALLOUT_WIDTH - 12);
-  const placeBelow = height <= 0 || y + 14 + CALLOUT_HEIGHT <= height - 8;
-  const top = placeBelow ? y + 14 : Math.max(8, y - CALLOUT_HEIGHT - 12);
-  return { left, top };
 }
 
 export async function createScene3DWorkbench(
@@ -975,13 +970,6 @@ const BUILTIN_CONTAINERS: readonly IWorkbenchViewContainer[] = [
   { id: 'mica.debug', title: '调试', icon: 'debug-alt', order: 200 },
   { id: 'mica.problems', title: '问题', icon: 'warning', order: 300 },
 ];
-const TOOLS = [
-  { id: 'select', title: '选择', icon: 'cursor' },
-  { id: 'translate', title: '移动', icon: 'move' },
-  { id: 'rotate', title: '旋转', icon: 'discard' },
-  { id: 'wire', title: '接线', icon: 'plug' },
-  { id: 'path', title: '铺设', icon: 'edit' },
-] as const;
 
 function Workbench({
   options,
@@ -1153,7 +1141,6 @@ function Workbench({
   );
   const viewportHost = useRef<HTMLDivElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
-  const toolbarRef = useRef<HTMLDivElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const viewport = useRef<ReturnType<typeof createViewport>>(undefined);
   const nameInput = useRef<HTMLInputElement>(null);
@@ -2347,13 +2334,6 @@ function Workbench({
     return { color: '#ef4444', emissive: '#ef4444', emissiveIntensity: 0.45 };
   };
 
-  const formatPinVoltage = (sample: Scene3DElectricalPinState | undefined): string => {
-    if (sample === undefined) return '未采集';
-    if (sample.status === 'floating' || sample.voltage === null) return '浮空 (Z)';
-    const lvl = sample.level === 'high' ? ' · HIGH' : sample.level === 'low' ? ' · LOW' : '';
-    return `${sample.voltage.toFixed(2)} V${lvl}`;
-  };
-
   const electricalOverlay = useMemo<WiringElectricalOverlay | undefined>(() => {
     const showProbe = running && runTool === 'probe' && electricalSnapshot !== undefined;
     const hasFault = running && faultInstanceIds.size > 0;
@@ -2504,43 +2484,6 @@ function Workbench({
     );
   const inspectorContainer = activeContainer === 'mica.inspector';
   const toolbarExtraItems = registry.toolbar.filter((item) => registry.visible(item));
-  const showStartRun = options.startRun !== undefined;
-  const showAudio = options.audio !== undefined;
-  const showSnapButton = !running && tool === 'translate';
-  const showPathKinds = !running && tool === 'path';
-
-  useLayoutEffect(() => {
-    const viewEl = viewRef.current;
-    const toolbarEl = toolbarRef.current;
-    if (viewEl === null || toolbarEl === null) return;
-    const updateToolbarLayout = () => {
-      const left = Number.parseFloat(getComputedStyle(toolbarEl).left) || 12;
-      const available = Math.max(0, viewEl.clientWidth - left * 2);
-      toolbarEl.dataset.compact = 'false';
-      toolbarEl.dataset.stacked = 'false';
-      if (toolbarEl.scrollWidth <= available) return;
-      toolbarEl.dataset.compact = 'true';
-      if (toolbarEl.scrollWidth > available) {
-        toolbarEl.dataset.stacked = 'true';
-      }
-    };
-    const observer = new ResizeObserver(updateToolbarLayout);
-    observer.observe(viewEl);
-    updateToolbarLayout();
-    return () => observer.disconnect();
-  }, [
-    running,
-    hasTimeControls,
-    hasWrench,
-    hasElectricalProbe,
-    showStartRun,
-    showAudio,
-    showSnapButton,
-    showPathKinds,
-    paused,
-    muted,
-    toolbarExtraItems.length,
-  ]);
   return (
     <section
       ref={sectionRef}
@@ -2648,347 +2591,84 @@ function Workbench({
       <div className="mica-scene3d-main">
         <div className="mica-scene3d-view" ref={viewRef}>
           <div className="mica-scene3d-canvas" ref={viewportHost} tabIndex={-1} />
-          <div
-            ref={toolbarRef}
-            role="toolbar"
-            aria-label="3D 场景工具"
-            data-compact="false"
-            data-stacked="false"
-            className="mica-wb-toolbar mica-scene3d-tools"
-          >
-            {options.startRun !== undefined && (
-              <>
-                <div className="mica-wb-mode" role="group" aria-label="仿真控制">
-                  <button
-                    type="button"
-                    className="is-primary"
-                    onClick={() => action(running ? controls.stop : () => controls.start(false))}
-                    disabled={busy || placing !== undefined}
-                  >
-                    <Icon name={running ? 'debug-stop' : 'play'} />
-                    {running ? '停止' : '运行'}
-                  </button>
-                  {hasTimeControls && (
-                    <>
-                      <button
-                        type="button"
-                        aria-label={paused ? '继续' : '暂停'}
-                        title={paused ? '继续仿真' : '暂停仿真'}
-                        onClick={() => action(paused ? controls.resume : controls.pause)}
-                        disabled={busy}
-                      >
-                        <Icon name={paused ? 'debug-continue' : 'debug-pause'} />
-                        <span className="mica-scene3d-mode-label">{paused ? '继续' : '暂停'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="单步"
-                        title="单步推进 1 步（Shift+点击 推进 10 步）"
-                        onClick={(event) => action(() => controls.step(event.shiftKey ? 10 : 1))}
-                        disabled={busy}
-                      >
-                        <Icon name="debug-step-over" />
-                        <span className="mica-scene3d-mode-label">单步</span>
-                      </button>
-                      <SpeedPicker
-                        value={timeScale}
-                        disabled={busy}
-                        onSelect={(next) => {
-                          setError(undefined);
-                          try {
-                            controls.setTimeScale(next);
-                          } catch (cause) {
-                            report(cause);
-                          }
-                        }}
-                      />
-                    </>
-                  )}
-                  {running && (
-                    <button
-                      type="button"
-                      aria-label="重启"
-                      title="重启仿真"
-                      onClick={() => action(() => controls.start(true))}
-                      disabled={busy}
-                    >
-                      <Icon name="debug-restart" />
-                      <span className="mica-scene3d-mode-label">重启</span>
-                    </button>
-                  )}
-                  {running && options.audio !== undefined && (
-                    <button
-                      type="button"
-                      title={muted ? '取消静音' : '静音'}
-                      aria-label={muted ? '取消静音' : '静音'}
-                      aria-pressed={muted}
-                      onClick={() => controls.setMuted(!muted)}
-                      disabled={busy}
-                    >
-                      <Icon name={muted ? 'mute' : 'unmute'} />
-                      <span className="mica-scene3d-mode-label">{muted ? '已静音' : '声音'}</span>
-                    </button>
-                  )}
-                </div>
-                <span className="mica-wb-toolbar-divider mica-scene3d-tools-divider" />
-              </>
-            )}
-            <div className="mica-wb-tools-inline">
-              {running ? (
-                <>
-                  <button
-                    type="button"
-                    title="选择器件：左键点击选中器件并在检查器查看信息"
-                    aria-label="选择"
-                    aria-pressed={runTool === 'select'}
-                    disabled={busy}
-                    onClick={() => setRunTool('select')}
-                  >
-                    <Icon name="cursor" />
-                    <span className="mica-scene3d-tool-label">选择</span>
-                  </button>
-                  {hasWrench && (
-                    <button
-                      type="button"
-                      title="推拽刚体：左键点击轻推，左键拖拽施力"
-                      aria-label="推拽"
-                      aria-pressed={runTool === 'push'}
-                      disabled={busy}
-                      onClick={() => setRunTool('push')}
-                    >
-                      <Icon name="move" />
-                      <span className="mica-scene3d-tool-label">推拽</span>
-                    </button>
-                  )}
-                  {hasElectricalProbe && (
-                    <button
-                      type="button"
-                      title="电气探针：悬停查看实时电压与逻辑电平，连线按电位着色"
-                      aria-label="探针"
-                      aria-pressed={runTool === 'probe'}
-                      disabled={busy}
-                      onClick={() => setRunTool('probe')}
-                    >
-                      <Icon name="pulse" />
-                      <span className="mica-scene3d-tool-label">探针</span>
-                    </button>
-                  )}
-                </>
-              ) : (
-                TOOLS.map(({ id, title, icon }) => (
-                  <button
-                    type="button"
-                    key={id}
-                    title={title}
-                    aria-label={title}
-                    aria-pressed={tool === id}
-                    disabled={busy || placing !== undefined}
-                    onClick={() => setTool(id)}
-                  >
-                    <Icon name={icon} />
-                    <span className="mica-scene3d-tool-label">{title}</span>
-                  </button>
-                ))
-              )}
-              {!running && tool === 'translate' && (
-                <>
-                  <span className="mica-wb-toolbar-divider" />
-                  <button
-                    type="button"
-                    title={
-                      moveSnap
-                        ? '面吸附已开启（拖拽自动贴合表面，按住 Shift 临时关闭）'
-                        : '面吸附（开启后拖拽贴合表面，也可拖拽时按住 Shift 临时开启）'
-                    }
-                    aria-label="吸附"
-                    aria-pressed={moveSnap}
-                    disabled={busy || placing !== undefined}
-                    onClick={() => setMoveSnap((prev) => !prev)}
-                  >
-                    <Icon name="magnet" />
-                    <span className="mica-scene3d-tool-label">吸附</span>
-                  </button>
-                </>
-              )}
-              {!running && tool === 'path' && (
-                <>
-                  <span className="mica-wb-toolbar-divider" />
-                  <div className="mica-scene3d-path-kinds" role="group" aria-label="铺设类型">
-                    {(
-                      [
-                        { kind: 'magnetic', label: '电磁线' },
-                        { kind: 'tape', label: '循迹线' },
-                        { kind: 'wall', label: '围墙' },
-                      ] as const
-                    ).map(({ kind, label: kindText }) => (
-                      <button
-                        key={kind}
-                        type="button"
-                        aria-pressed={pathToolKind === kind}
-                        disabled={busy || placing !== undefined}
-                        onClick={() => setPathToolKind(kind)}
-                      >
-                        {kindText}
-                      </button>
-                    ))}
-                  </div>
-                </>
-              )}
-              {toolbarExtraItems.map((item) => (
-                <button
-                  type="button"
-                  key={item.id}
-                  title={item.title}
-                  aria-label={item.title}
-                  disabled={busy || placing !== undefined || !registry.enabled(item)}
-                  onClick={() => {
-                    setError(undefined);
-                    void Promise.resolve(item.execute(context)).catch(report);
-                  }}
-                >
-                  {item.icon !== undefined && <Icon name={item.icon} />}
-                  <span className={item.icon === undefined ? undefined : 'mica-scene3d-tool-label'}>
-                    {item.title}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
+          <Scene3DToolbar
+            viewRef={viewRef}
+            running={running}
+            busy={busy}
+            placing={placing !== undefined}
+            paused={paused}
+            timeScale={timeScale}
+            muted={muted}
+            hasStartRun={options.startRun !== undefined}
+            hasTimeControls={hasTimeControls}
+            hasAudio={options.audio !== undefined}
+            hasWrench={hasWrench}
+            hasElectricalProbe={hasElectricalProbe}
+            tool={tool}
+            runTool={runTool}
+            moveSnap={moveSnap}
+            pathToolKind={pathToolKind}
+            extraItems={toolbarExtraItems}
+            registry={registry}
+            context={context}
+            onStart={() => action(() => controls.start(false))}
+            onStop={() => action(controls.stop)}
+            onRestart={() => action(() => controls.start(true))}
+            onPause={() => action(controls.pause)}
+            onResume={() => action(controls.resume)}
+            onStep={(steps) => action(() => controls.step(steps))}
+            onSetTimeScale={(next) => {
+              setError(undefined);
+              try {
+                controls.setTimeScale(next);
+              } catch (cause) {
+                report(cause);
+              }
+            }}
+            onSetMuted={(next) => controls.setMuted(next)}
+            onSetTool={setTool}
+            onSetRunTool={setRunTool}
+            onToggleMoveSnap={() => setMoveSnap((prev) => !prev)}
+            onSetPathToolKind={setPathToolKind}
+            onReportError={(cause) => {
+              setError(undefined);
+              report(cause);
+            }}
+          />
           {placing !== undefined && (
-            <div className="mica-scene3d-placement" aria-label="器件放置">
-              <strong>
-                {placing.kind === 'device' ? placing.lock.id : placing.template.title}
-              </strong>
-              <FramePicker
-                title="放置目标"
-                rootLabel="世界"
-                document={document}
-                scene={scene}
-                label={label}
-                value={placementTarget}
-                disabled={busy}
-                onSelect={setPlacementTarget}
-              />
-              <button type="button" disabled={busy} onClick={cancelPlacement}>
-                取消
-              </button>
-              <span role="status">
-                {placementKind === 'snap'
-                  ? '已对齐吸附面'
-                  : placementKind === 'free'
-                    ? '自由放置'
-                    : '移动光标预览'}
-                {' · 点击视口确认 · Alt 自由放置 · Esc 取消'}
-              </span>
-            </div>
+            <Scene3DPlacementBanner
+              title={placing.kind === 'device' ? placing.lock.id : placing.template.title}
+              document={document}
+              scene={scene}
+              label={label}
+              target={placementTarget}
+              kind={placementKind}
+              busy={busy}
+              onSelectTarget={setPlacementTarget}
+              onCancel={cancelPlacement}
+            />
           )}
-          {snapStatus !== undefined && (
-            <div className="mica-scene3d-snap-status" role="status">
-              <strong>面吸附</strong>
-              <span>
-                {snapStatus.detachToWorld
-                  ? '脱离挂载 · 世界地面'
-                  : snapStatus.isFloor
-                    ? '仅贴合位姿 · 世界地面'
-                    : snapStatus.autoMount && snapStatus.targetInstanceId !== undefined
-                      ? `挂载到 ${label(snapStatus.targetInstanceId)}${
-                          snapStatus.targetBodyId === undefined
-                            ? ''
-                            : ` · ${snapStatus.targetBodyId}`
-                        }`
-                      : snapStatus.targetInstanceId !== undefined
-                        ? `仅贴合位姿 · ${label(snapStatus.targetInstanceId)}`
-                        : '仅贴合位姿'}
-              </span>
-              <span className="mica-scene3d-snap-hint">Shift 临时切换</span>
-            </div>
-          )}
-          {!running && tool === 'path' && placing === undefined && snapStatus === undefined && (
-            <div className="mica-scene3d-snap-status" role="status">
-              <strong>
-                {pathToolKind === 'magnetic'
-                  ? '电磁线'
-                  : pathToolKind === 'tape'
-                    ? '循迹线'
-                    : '围墙'}
-              </strong>
-              <span>
-                {pathDraftCount > 0
-                  ? `已落 ${pathDraftCount} 点 · 单击继续 · 双击/Enter 完成 · 回到起点闭合 · Shift 45° · Backspace 退回 · Esc 取消`
-                  : '在地面或坡道单击落点 · 双击/Enter 完成 · 回到起点闭合 · Shift 45°'}
-              </span>
-            </div>
-          )}
+          <Scene3DSnapHintPill
+            snapStatus={snapStatus}
+            pathKind={
+              !running && tool === 'path' && placing === undefined ? pathToolKind : undefined
+            }
+            pathDraftCount={pathDraftCount}
+            label={label}
+          />
           {calloutPoint !== undefined && callout !== undefined && (
-            <div
-              role="tooltip"
-              className="mica-scene3d-callout"
-              style={{ left: callout.left, top: callout.top }}
-            >
-              {hoverControlCallout !== undefined ? (
-                <>
-                  <strong>{`${label(hoverControlCallout.instanceId)} · ${hoverControlCallout.label}`}</strong>
-                  <span>{hoverControlCallout.valueText}</span>
-                  <span>{hoverControlCallout.hint}</span>
-                </>
-              ) : hoverContact !== undefined ? (
-                <>
-                  <strong>{label(hoverContact.endpoint.instance)}</strong>
-                  <span>
-                    {[hoverContact.endpoint.connector, hoverContact.endpoint.contact]
-                      .filter((part) => part !== undefined)
-                      .join(' · ')}
-                  </span>
-                  {hoveredContact?.pinId !== undefined && <span>引脚 {hoveredContact.pinId}</span>}
-                  {running && hoveredContact?.pinId !== undefined && (
-                    <span className="mica-scene3d-callout-voltage">
-                      {formatPinVoltage(
-                        pinStateMap.get(
-                          `${hoverContact.endpoint.instance}\u0000${hoveredContact.pinId}`,
-                        ),
-                      )}
-                    </span>
-                  )}
-                  {running && faultInstanceIds.has(hoverContact.endpoint.instance) && (
-                    <span className="mica-scene3d-callout-fault">存在电气故障</span>
-                  )}
-                </>
-              ) : wireCallout !== undefined ? (
-                <>
-                  <strong>导线</strong>
-                  <span>{`${label(wireCallout.from.instance)} · ${wireCallout.from.connector === undefined ? wireCallout.from.contact : `${wireCallout.from.connector}/${wireCallout.from.contact}`}`}</span>
-                  <span>{`↔ ${label(wireCallout.to.instance)} · ${wireCallout.to.connector === undefined ? wireCallout.to.contact : `${wireCallout.to.connector}/${wireCallout.to.contact}`}`}</span>
-                  {running &&
-                    (() => {
-                      const cFrom = scene.placements
-                        .get(wireCallout.from.instance)
-                        ?.contacts.find(({ id }) => id === wireCallout.from.contact);
-                      const cTo = scene.placements
-                        .get(wireCallout.to.instance)
-                        ?.contacts.find(({ id }) => id === wireCallout.to.contact);
-                      const sFrom =
-                        cFrom?.pinId === undefined
-                          ? undefined
-                          : pinStateMap.get(`${wireCallout.from.instance}\u0000${cFrom.pinId}`);
-                      const sTo =
-                        cTo?.pinId === undefined
-                          ? undefined
-                          : pinStateMap.get(`${wireCallout.to.instance}\u0000${cTo.pinId}`);
-                      const sample = sFrom !== undefined && sFrom.voltage !== null ? sFrom : sTo;
-                      return (
-                        <span className="mica-scene3d-callout-voltage">
-                          {formatPinVoltage(sample)}
-                        </span>
-                      );
-                    })()}
-                  {running &&
-                    (faultInstanceIds.has(wireCallout.from.instance) ||
-                      faultInstanceIds.has(wireCallout.to.instance)) && (
-                      <span className="mica-scene3d-callout-fault">故障网络</span>
-                    )}
-                </>
-              ) : null}
-            </div>
+            <Scene3DHoverCallout
+              callout={callout}
+              running={running}
+              hoverControl={hoverControlCallout}
+              hoverContact={hoverContact?.endpoint}
+              hoveredContactDef={hoveredContact}
+              wireCallout={wireCallout}
+              scene={scene}
+              pinStateMap={pinStateMap}
+              faultInstanceIds={faultInstanceIds}
+              label={label}
+            />
           )}
           {running && (electricalSnapshot?.faults.length ?? 0) > 0 && (
             <div role="alert" className="mica-scene3d-fault">
@@ -3004,26 +2684,6 @@ function Workbench({
               {error}
             </div>
           )}
-          <div className="mica-scene3d-stats" role="status" aria-label="性能指标">
-            <span className="mica-scene3d-stat">
-              <span className="mica-scene3d-stat-label">帧率</span>
-              <span>{`${stats.fps} FPS`}</span>
-            </span>
-            <span className="mica-scene3d-stat">
-              <span className="mica-scene3d-stat-label">速度</span>
-              <span>{running && paused ? '已暂停' : stats.speedText}</span>
-            </span>
-            {running && (
-              <span className="mica-scene3d-stat">
-                <span className="mica-scene3d-stat-label">时间</span>
-                <span>
-                  {stats.simTimeMs < 10000
-                    ? `${stats.simTimeMs.toFixed(1)} ms`
-                    : `${(stats.simTimeMs / 1000).toFixed(2)} s`}
-                </span>
-              </span>
-            )}
-          </div>
           {running && cameraPreviewEnabled && sceneCameras.length > 0 && (
             <Scene3DCameraPreview
               cameras={sceneCameras}
@@ -3038,29 +2698,18 @@ function Workbench({
               onClose={() => setCameraPreviewEnabled(false)}
             />
           )}
-          <div className="mica-scene3d-camera" aria-label="视口控制">
-            <button
-              type="button"
-              aria-pressed={camera === 'perspective'}
-              onClick={() => setView('perspective')}
-            >
-              透视
-            </button>
-            <button type="button" aria-pressed={camera === 'top'} onClick={() => setView('top')}>
-              俯视
-            </button>
-            <button type="button" onClick={() => viewport.current?.fit()}>
-              适应
-            </button>
-            <button
-              type="button"
-              title="跟随选中器件（未选中时自动跟随动态刚体）"
-              aria-pressed={followCamera}
-              onClick={() => setFollowCamera((current) => !current)}
-            >
-              跟随
-            </button>
-          </div>
+          <Scene3DBottomBars
+            fps={stats.fps}
+            speedText={stats.speedText}
+            simTimeMs={stats.simTimeMs}
+            running={running}
+            paused={paused}
+            camera={camera}
+            followCamera={followCamera}
+            onSetView={setView}
+            onFit={() => viewport.current?.fit()}
+            onToggleFollow={() => setFollowCamera((current) => !current)}
+          />
         </div>
         {activeContainer !== undefined && (
           <SidebarPart
@@ -3132,103 +2781,28 @@ function Workbench({
                     >
                       <div className="mica-scene3d-panel-content">
                         {pendingWire !== undefined ? (
-                          <>
-                            <fieldset className="mica-scene3d-wire-info">
-                              <legend>正在接线</legend>
-                              <div className="mica-scene3d-wire-row">
-                                <span>起点</span>
-                                <span>{formatEndpoint(pendingWire)}</span>
-                              </div>
-                            </fieldset>
-                            <p className="mica-scene3d-inspector-hint">
-                              左键在视口落钉点，点击目标触点完成接线，Esc 取消。
-                            </p>
-                            <div className="mica-scene3d-actions">
-                              <button type="button" onClick={() => setPendingWire(undefined)}>
-                                取消接线
-                              </button>
-                            </div>
-                          </>
+                          <ScenePendingWirePanel
+                            fromLabel={formatEndpoint(pendingWire)}
+                            onCancel={() => setPendingWire(undefined)}
+                          />
                         ) : activeWire !== undefined ? (
-                          <>
-                            <fieldset className="mica-scene3d-wire-info">
-                              <legend>导线</legend>
-                              <div className="mica-scene3d-wire-row">
-                                <span>起点</span>
-                                <span>{formatEndpoint(activeWire.from)}</span>
-                              </div>
-                              <div className="mica-scene3d-wire-row">
-                                <span>终点</span>
-                                <span>{formatEndpoint(activeWire.to)}</span>
-                              </div>
-                              {(activeWire.waypoints?.length ?? 0) > 0 && (
-                                <div className="mica-scene3d-wire-row">
-                                  <span>钉点</span>
-                                  <span>{`${activeWire.waypoints!.length} 个`}</span>
-                                </div>
-                              )}
-                            </fieldset>
-                            <fieldset disabled={busy}>
-                              <legend>外观</legend>
-                              <div className="mica-scene3d-wire-color-row">
-                                <WireColorInput
-                                  wireId={activeWire.id}
-                                  color={activeWire.color}
-                                  disabled={busy}
-                                  onCommit={(nextColor) => {
-                                    setError(undefined);
-                                    void controls
-                                      .runCommand('scene3d.setWireColor', {
-                                        id: activeWire.id,
-                                        color: nextColor,
-                                      })
-                                      .catch((cause: unknown) => report(cause));
-                                  }}
-                                />
-                                {activeWire.color !== undefined && (
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() => {
-                                      setError(undefined);
-                                      void controls
-                                        .runCommand('scene3d.setWireColor', { id: activeWire.id })
-                                        .catch((cause: unknown) => report(cause));
-                                    }}
-                                  >
-                                    默认色
-                                  </button>
-                                )}
-                              </div>
-                            </fieldset>
-                            <p className="mica-scene3d-inspector-hint">
-                              拖动钉点理线 · 双击钉点删除 · 双击导线加钉点
-                            </p>
-                            <div className="mica-scene3d-actions">
-                              {activeWire.waypoints !== undefined &&
-                                activeWire.waypoints.length > 0 && (
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() => resetRoute(activeWire.id)}
-                                  >
-                                    自动布线
-                                  </button>
-                                )}
-                              <button type="button" onClick={() => setSelectedWire(undefined)}>
-                                取消选择
-                              </button>
-                              <button
-                                type="button"
-                                aria-keyshortcuts="Delete"
-                                title="删除 (Delete)"
-                                disabled={busy}
-                                onClick={() => removeWire(activeWire.id)}
-                              >
-                                删除
-                              </button>
-                            </div>
-                          </>
+                          <SceneWirePanel
+                            wire={activeWire}
+                            busy={busy}
+                            formatEndpoint={formatEndpoint}
+                            onSetColor={(id, color) => {
+                              setError(undefined);
+                              void controls
+                                .runCommand(
+                                  'scene3d.setWireColor',
+                                  color === undefined ? { id } : { id, color },
+                                )
+                                .catch((cause: unknown) => report(cause));
+                            }}
+                            onResetRoute={resetRoute}
+                            onDeselect={() => setSelectedWire(undefined)}
+                            onDelete={removeWire}
+                          />
                         ) : activePath !== undefined ? (
                           <ScenePathPanel
                             path={activePath}
@@ -3619,165 +3193,14 @@ function Workbench({
                   />
                 )}
                 {activeContainer === 'mica.debug' && (
-                  <>
-                    <div className="mica-scene3d-debug-layers">
-                      {(
-                        [
-                          { key: 'contacts', label: '接线锚点与采样', color: '#ffd57c' },
-                          { key: 'colliders', label: '碰撞体线框', color: '#7ee787' },
-                          { key: 'joints', label: '关节轴', color: '#ff7b72' },
-                          { key: 'com', label: '合并质心 (COM)', color: '#ffd166' },
-                          { key: 'contactForces', label: '接触法向力', color: '#ff5a36' },
-                        ] as const
-                      ).map(({ key, label: text, color }) => (
-                        <label key={key} className="mica-scene3d-debug-layer">
-                          <input
-                            type="checkbox"
-                            checked={debugLayers[key] ?? true}
-                            onChange={(event) => {
-                              const checked = event.currentTarget.checked;
-                              setDebugLayers((current) => ({ ...current, [key]: checked }));
-                            }}
-                          />
-                          <span
-                            className="mica-scene3d-debug-swatch"
-                            style={{ backgroundColor: color }}
-                          />
-                          <span>{text}</span>
-                        </label>
-                      ))}
-                    </div>
-                    {sensorCaps.hasAny && (
-                      <>
-                        <div className="mica-scene3d-debug-section-title">高阶传感器调试</div>
-                        <div className="mica-scene3d-debug-layers">
-                          {sensorCaps.hasRayArrays && (
-                            <label className="mica-scene3d-debug-layer">
-                              <input
-                                type="checkbox"
-                                checked={debugLayers.rayArrays ?? true}
-                                onChange={(event) => {
-                                  const checked = event.currentTarget.checked;
-                                  setDebugLayers((current) => ({
-                                    ...current,
-                                    rayArrays: checked,
-                                  }));
-                                }}
-                              />
-                              <span
-                                className="mica-scene3d-debug-swatch"
-                                style={{ backgroundColor: '#22d3ee' }}
-                              />
-                              <span>雷达射线与点云</span>
-                            </label>
-                          )}
-                          {sensorCaps.hasCameras && (
-                            <label className="mica-scene3d-debug-layer">
-                              <input
-                                type="checkbox"
-                                checked={debugLayers.cameras ?? true}
-                                onChange={(event) => {
-                                  const checked = event.currentTarget.checked;
-                                  setDebugLayers((current) => ({ ...current, cameras: checked }));
-                                }}
-                              />
-                              <span
-                                className="mica-scene3d-debug-swatch"
-                                style={{ backgroundColor: '#a855f7' }}
-                              />
-                              <span>相机视锥</span>
-                            </label>
-                          )}
-                          {sensorCaps.hasMagnetic && (
-                            <label className="mica-scene3d-debug-layer">
-                              <input
-                                type="checkbox"
-                                checked={debugLayers.magnetic ?? true}
-                                onChange={(event) => {
-                                  const checked = event.currentTarget.checked;
-                                  setDebugLayers((current) => ({
-                                    ...current,
-                                    magnetic: checked,
-                                  }));
-                                }}
-                              />
-                              <span
-                                className="mica-scene3d-debug-swatch"
-                                style={{ backgroundColor: '#f59e0b' }}
-                              />
-                              <span>磁场与载流路径</span>
-                            </label>
-                          )}
-                          {sensorCaps.hasFieldsAndWelds && (
-                            <label className="mica-scene3d-debug-layer">
-                              <input
-                                type="checkbox"
-                                checked={debugLayers.fieldsAndWelds ?? true}
-                                onChange={(event) => {
-                                  const checked = event.currentTarget.checked;
-                                  setDebugLayers((current) => ({
-                                    ...current,
-                                    fieldsAndWelds: checked,
-                                  }));
-                                }}
-                              />
-                              <span
-                                className="mica-scene3d-debug-swatch"
-                                style={{ backgroundColor: '#f43f5e' }}
-                              />
-                              <span>标量场与吸盘</span>
-                            </label>
-                          )}
-                          {sensorCaps.hasBeaconsAndFt && (
-                            <label className="mica-scene3d-debug-layer">
-                              <input
-                                type="checkbox"
-                                checked={debugLayers.beaconsAndFt ?? true}
-                                onChange={(event) => {
-                                  const checked = event.currentTarget.checked;
-                                  setDebugLayers((current) => ({
-                                    ...current,
-                                    beaconsAndFt: checked,
-                                  }));
-                                }}
-                              />
-                              <span
-                                className="mica-scene3d-debug-swatch"
-                                style={{ backgroundColor: '#22c55e' }}
-                              />
-                              <span>信标与力传感</span>
-                            </label>
-                          )}
-                          {sensorCaps.hasCameras && (
-                            <label className="mica-scene3d-debug-layer">
-                              <input
-                                type="checkbox"
-                                checked={cameraPreviewEnabled}
-                                onChange={(event) =>
-                                  setCameraPreviewEnabled(event.currentTarget.checked)
-                                }
-                              />
-                              <span
-                                className="mica-scene3d-debug-swatch"
-                                style={{ backgroundColor: '#ec4899' }}
-                              />
-                              <span>相机实时画面 (PiP)</span>
-                            </label>
-                          )}
-                        </div>
-                        {sensorCaps.hasCameras && (
-                          <p className="mica-scene3d-debug-note">
-                            勾选「相机实时画面」后，即使切换到检查器等侧栏也会在视口右下角保留预览窗。
-                          </p>
-                        )}
-                      </>
-                    )}
-                    {hasWrench && (
-                      <p className="mica-scene3d-debug-note">
-                        运行态切换到「推拽」模式后，左键点击轻推或拖拽车体可施加外力（右键旋转，中键平移）。
-                      </p>
-                    )}
-                  </>
+                  <SceneDebugPanel
+                    debugLayers={debugLayers}
+                    sensorCaps={sensorCaps}
+                    cameraPreviewEnabled={cameraPreviewEnabled}
+                    hasWrench={hasWrench}
+                    onChangeLayers={setDebugLayers}
+                    onChangeCameraPreview={setCameraPreviewEnabled}
+                  />
                 )}
                 {activeContainer === 'mica.problems' && <p>{error ?? '没有问题'}</p>}
               </div>

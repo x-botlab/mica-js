@@ -1,11 +1,18 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import type { Scene3DPath, Scene3DPhysicsConfig } from '@mica-js/document/scene-3d';
+import type {
+  Scene3DConnection,
+  Scene3DPath,
+  Scene3DPhysicsConfig,
+} from '@mica-js/document/scene-3d';
+import { SceneDebugPanel } from './debug-panel';
 import { PoseFields, PropertyField } from './property-fields';
 import { ScenePathPanel } from './path-panel';
 import { ScenePhysicsPanel } from './physics-panel';
 import { SpeedPicker } from './speed-picker';
+import { isClosingPathSnap, sameConnections, snapPathCursorPoint } from './viewport-utils';
+import { ScenePendingWirePanel, SceneWirePanel } from './wire-panel';
 
 describe('ScenePathPanel & ScenePhysicsPanel', () => {
   it('renders magnetic strength presets, smooth and closed options for magnetic paths', () => {
@@ -196,5 +203,98 @@ describe('ScenePathPanel & ScenePhysicsPanel', () => {
     expect(propHtml).toContain('工作模式');
     expect(propHtml).toContain('高速');
     expect(propHtml).toContain('节能');
+  });
+
+  it('renders SceneWirePanel, ScenePendingWirePanel, and SceneDebugPanel cleanly', () => {
+    const pendingHtml = renderToStaticMarkup(
+      createElement(ScenePendingWirePanel, {
+        fromLabel: '主控 · PA1',
+        onCancel: vi.fn(),
+      }),
+    );
+    expect(pendingHtml).toContain('正在接线');
+    expect(pendingHtml).toContain('主控 · PA1');
+
+    const wire: Scene3DConnection = {
+      id: 'w-1',
+      from: { instance: 'a', contact: 'p1' },
+      to: { instance: 'b', contact: 'p2' },
+      color: '#ff5500',
+      waypoints: [{ positionMm: [1, 2, 3] }],
+    };
+    const wireHtml = renderToStaticMarkup(
+      createElement(SceneWirePanel, {
+        wire,
+        busy: false,
+        formatEndpoint: (ep) => `${ep.instance}.${ep.contact}`,
+        onSetColor: vi.fn(),
+        onResetRoute: vi.fn(),
+        onDeselect: vi.fn(),
+        onDelete: vi.fn(),
+      }),
+    );
+    expect(wireHtml).toContain('a.p1');
+    expect(wireHtml).toContain('b.p2');
+    expect(wireHtml).toContain('1 个');
+    expect(wireHtml).toContain('自动布线');
+    expect(wireHtml).toContain('默认色');
+
+    const debugHtml = renderToStaticMarkup(
+      createElement(SceneDebugPanel, {
+        debugLayers: {
+          contacts: true,
+          colliders: false,
+          joints: true,
+          com: true,
+          contactForces: true,
+          cameras: true,
+        },
+        sensorCaps: {
+          hasAny: true,
+          hasRayArrays: false,
+          hasCameras: true,
+          hasMagnetic: true,
+          hasFieldsAndWelds: false,
+          hasBeaconsAndFt: false,
+          hasDynamicWelds: false,
+          hasBeaconReceivers: false,
+          hasForceTorque: false,
+        },
+        cameraPreviewEnabled: true,
+        hasWrench: true,
+        onChangeLayers: vi.fn(),
+        onChangeCameraPreview: vi.fn(),
+      }),
+    );
+    expect(debugHtml).toContain('高阶传感器调试');
+    expect(debugHtml).toContain('相机视锥');
+    expect(debugHtml).toContain('磁场与载流路径');
+    expect(debugHtml).toContain('相机实时画面 (PiP)');
+    expect(debugHtml).toContain('推拽');
+    expect(debugHtml).not.toContain('雷达射线与点云');
+  });
+
+  it('snaps 45-degree path points, closes loops within 18mm, and compares connections structurally', () => {
+    const snapped = snapPathCursorPoint([[0, 0, 0]], [100, 5, 2], true);
+    expect(snapped[1]).toBe(5);
+    expect(Math.abs(snapped[2])).toBeLessThan(1e-6);
+    expect(snapped[0]).toBeCloseTo(Math.hypot(100, 2), 4);
+
+    const openLoop = [
+      [0, 0, 0],
+      [50, 0, 0],
+      [50, 0, 50],
+    ] as const;
+    expect(isClosingPathSnap(openLoop, [5, 0, 5])).toBe(true);
+    expect(isClosingPathSnap(openLoop, [25, 0, 0])).toBe(false);
+
+    const a: Scene3DConnection[] = [
+      { id: '1', from: { instance: 'a', contact: 'x' }, to: { instance: 'b', contact: 'y' } },
+    ];
+    const b: Scene3DConnection[] = [
+      { id: '1', from: { instance: 'a', contact: 'x' }, to: { instance: 'b', contact: 'y' } },
+    ];
+    expect(sameConnections(a, b)).toBe(true);
+    expect(sameConnections(a, [{ ...b[0]!, color: '#ffffff' }])).toBe(false);
   });
 });
