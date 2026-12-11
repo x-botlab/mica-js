@@ -2,14 +2,9 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/pr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { DeviceRegistry } from '@mica-js/document/fused';
 import sharp from 'sharp';
 import { afterEach, expect, it } from 'vitest';
-import { readDirectoryPackage } from '../fused/node.js';
-import { releaseIntegrity } from '../fused/package.js';
-import { discoverDevicePreview, readDevicePreview } from '../view3d/index.js';
 import { buildDevice } from './unified-build.js';
-import { createRelease } from './unified-package.js';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -50,25 +45,9 @@ async function fixture() {
   };
 }
 
-async function open(outDir: string) {
-  const pkg = await readDirectoryPackage(outDir);
-  const registry: DeviceRegistry = {
-    open: async () => ({
-      ...pkg,
-      read: async (path) => new Uint8Array(await readFile(join(outDir, path))),
-    }),
-  };
-  return { lock: pkg.lock, registry };
-}
-
-it('publishes a textured icon from the default part poses without requiring a preview GLB', async () => {
+it('publishes a textured icon from the default part poses', async () => {
   const { build, outDir } = await fixture();
   const { release } = await build();
-  const { registry, lock } = await open(outDir);
-  expect(await discoverDevicePreview(registry, lock)).toMatchObject({
-    supportsView3d: true,
-    preview: undefined,
-  });
   const manifest = JSON.parse(await readFile(join(outDir, 'package.json'), 'utf8'));
   expect(manifest.icon).toBe('preview/cover.png');
   expect(manifest).not.toHaveProperty('preview3d');
@@ -99,19 +78,12 @@ it('publishes a textured icon from the default part poses without requiring a pr
   );
 });
 
-it('uses the authored override without executing the original 3D entry and blocks invalid overrides', async () => {
+it('uses the authored icon without executing the original 3D entry', async () => {
   const { root, manifest, build, outDir } = await fixture();
-  const replacement = await readFile(
-    new URL('../../../../docs/examples/view3d/balance-chassis/preview-low.glb', import.meta.url),
-  );
-  await writeFile(join(root, 'src', 'low.glb'), replacement);
   const icon =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>';
   await writeFile(join(root, 'src', 'device.svg'), icon);
-  await writeFile(
-    join(root, 'package.json'),
-    JSON.stringify({ ...manifest, icon: 'device.svg', preview3d: { src: 'low.glb' } }),
-  );
+  await writeFile(join(root, 'package.json'), JSON.stringify({ ...manifest, icon: 'device.svg' }));
   await writeFile(
     join(root, 'src', 'view3d.js'),
     `export function create() { throw new Error('original view') }`,
@@ -119,42 +91,13 @@ it('uses the authored override without executing the original 3D entry and block
   const result = await build();
   expect(result.release.files['preview/cover.png']).toBeUndefined();
   expect(await readFile(join(outDir, 'device.svg'), 'utf8')).toBe(icon);
-  const { registry, lock } = await open(outDir);
-  expect(await readDevicePreview(registry, lock)).toEqual(new Uint8Array(replacement));
   expect(await readFile(join(outDir, 'view3d.js'), 'utf8')).toContain('original view');
-  await writeFile(join(outDir, 'low.glb'), 'corrupt');
-  await expect(readDevicePreview(registry, lock)).rejects.toMatchObject({
-    code: 'preview3d/corrupt',
-  });
-  await writeFile(join(root, 'src', 'low.glb'), 'invalid');
-  await expect(build()).rejects.toThrow(/preview3d\.src 'low\.glb': Expected a GLB/);
 });
 
-it('distinguishes a release without preview and fails a 3D build that cannot extract one', async () => {
-  const { root, manifest, build } = await fixture();
+it('fails a 3D build that cannot generate a cover', async () => {
+  const { root, build } = await fixture();
   await writeFile(join(root, 'src', 'view3d.js'), 'export function create() { return {}; }');
   await expect(build()).rejects.toThrow(/entries\.view3d.*Supply a device image in icon/);
-  const contents = new Map([
-    ['package.json', new TextEncoder().encode(JSON.stringify(manifest))],
-    ['view3d.js', new TextEncoder().encode('export function create() {}')],
-  ]);
-  const release = createRelease(
-    manifest,
-    [...contents].map(([path, data]) => ({ path, data })),
-  );
-  const lock = {
-    id: release.id,
-    version: release.version,
-    integrity: await releaseIntegrity(release),
-  };
-  const registry: DeviceRegistry = {
-    open: async () => ({ lock, files: release.files, read: async (path) => contents.get(path)! }),
-  };
-  expect(await discoverDevicePreview(registry, lock)).toMatchObject({
-    supportsView3d: true,
-    preview: undefined,
-  });
-  expect(await readDevicePreview(registry, lock)).toBeUndefined();
 });
 
 it('builds covers within budget for the 3D demo packages', async () => {

@@ -36,11 +36,6 @@
       "source": "./src/scene-3d/style.css",
       "default": "./dist/scene-3d/style.css"
     },
-    "./device-preview": {
-      "source": "./src/scene-3d/preview.ts",
-      "types": "./dist/device-preview.d.ts",
-      "import": "./dist/device-preview.js"
-    },
     "./fused/runtime": {
       "source": "./src/fused/runtime/index.ts",
       "types": "./dist/fused-runtime.d.ts",
@@ -102,10 +97,6 @@
         "import": "./dist/scene-3d.js"
       },
       "./scene-3d/style.css": "./dist/scene-3d/style.css",
-      "./device-preview": {
-        "types": "./dist/device-preview.d.ts",
-        "import": "./dist/device-preview.js"
-      },
       "./fused/runtime": {
         "types": "./dist/fused-runtime.d.ts",
         "import": "./dist/fused-runtime.js"

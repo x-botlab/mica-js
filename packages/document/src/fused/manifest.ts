@@ -61,7 +61,6 @@ const DEVICE_ROOT_FIELDS = [
   'icon',
   'designatorPrefix',
   'entries',
-  'preview3d',
   'properties',
   'pins',
   'model',
@@ -153,21 +152,6 @@ function readManifest(
   const entries = hasOwn(value, 'entries')
     ? readEntries(value['entries'], ['entries'], diagnostics)
     : undefined;
-  const preview = hasOwn(value, 'preview3d')
-    ? readObjectField(value, 'preview3d', [], diagnostics)
-    : undefined;
-  const previewSrc =
-    preview === undefined
-      ? undefined
-      : readPackageFilePath(
-          preview,
-          'src',
-          ['preview3d'],
-          diagnostics,
-          ['.glb'],
-          'package/invalid-path',
-        );
-  if (preview !== undefined) forbidUnknownFields(preview, ['src'], ['preview3d'], diagnostics);
   const hasProperties = hasOwn(value, 'properties');
   const properties = hasProperties
     ? readPropertyDescriptors(value['properties'], ['properties'], diagnostics)
@@ -223,7 +207,6 @@ function readManifest(
     ...(icon === undefined ? {} : { icon }),
     ...(designatorPrefix === undefined ? {} : { designatorPrefix }),
     ...(entries === undefined ? {} : { entries }),
-    ...(previewSrc === undefined ? {} : { preview3d: { src: previewSrc } }),
     ...(properties === undefined ? {} : { properties }),
     ...(pins === undefined ? {} : { pins }),
     ...(model === undefined ? {} : { model }),

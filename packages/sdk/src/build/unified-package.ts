@@ -228,20 +228,6 @@ export async function collectDevicePackage(
       await emitReference(packageDirectory(entry), reference, label);
   }
 
-  const preview = manifest.preview3d;
-  if (preview !== undefined) {
-    try {
-      const { validateDevicePreviewGlb } = await import('../view3d/preview-glb.js');
-      await claimSource(preview.src, 'preview3d.src');
-      await validateDevicePreviewGlb(claims.get(preview.src)!.data);
-    } catch (error) {
-      throw new Error(
-        `preview3d: preview3d.src '${preview.src}': ${error instanceof Error ? error.message : String(error)}`,
-        { cause: error },
-      );
-    }
-  }
-
   if (view3d !== undefined && manifest.icon === undefined) {
     try {
       const { generateDeviceCover, GENERATED_COVER_PATH } = await import('./device-preview.js');

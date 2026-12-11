@@ -4,6 +4,7 @@ import {
   Logger,
   NodeIO,
   Verbosity,
+  type GLTF,
   type Node,
   type Scene,
 } from '@gltf-transform/core';
@@ -13,7 +14,6 @@ import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import sharp from 'sharp';
 import { openDevicePackage, releaseIntegrity } from '../fused/package.js';
 import { resolveInstanceProperties } from '../fused/properties.js';
-import { readGlbJson } from '../view3d/preview-glb.js';
 import { createRegistration } from '../view3d/registration.js';
 import type {
   View3DModule,
@@ -148,7 +148,7 @@ export async function generateDeviceCover(
       const node = newNode(input);
       let model = models.get(input.src);
       if (model === undefined) {
-        readGlbJson(bytes);
+        requireEmbeddedGlb(bytes);
         model = io.readBinary(bytes);
         models.set(input.src, model);
       }
@@ -233,4 +233,28 @@ function encodeRaster({
   })
     .png()
     .toBuffer();
+}
+
+function requireEmbeddedGlb(bytes: Uint8Array): void {
+  const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (
+    bytes.byteLength < 20 ||
+    header.getUint32(0, true) !== 0x46546c67 ||
+    header.getUint32(4, true) !== 2 ||
+    header.getUint32(8, true) !== bytes.byteLength ||
+    header.getUint32(16, true) !== 0x4e4f534a
+  )
+    throw new Error('Expected a GLB 2.0 container');
+  const length = header.getUint32(12, true);
+  if (length > bytes.byteLength - 20) throw new Error('Truncated GLB JSON chunk');
+  const json = JSON.parse(
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(20, 20 + length)),
+  ) as GLTF.IGLTF;
+  if (
+    json.asset?.version !== '2.0' ||
+    json.buffers?.length !== 1 ||
+    json.buffers.some((buffer) => buffer.uri !== undefined) ||
+    json.images?.some((image) => image.uri !== undefined || image.bufferView === undefined)
+  )
+    throw new Error('GLB geometry and images must be embedded');
 }

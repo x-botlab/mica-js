@@ -75,7 +75,6 @@ export default defineConfig({
         'fused-runtime': 'src/fused/runtime/index.ts',
         'fused-html': 'src/fused/html/index.ts',
         'scene-3d': 'src/scene-3d/index.ts',
-        'device-preview': 'src/scene-3d/preview.ts',
       },
       formats: ['es'],
       fileName: (_format, name) => `${name}.js`,
