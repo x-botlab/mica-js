@@ -1094,4 +1094,114 @@ describe('electrical block and island updates', () => {
       board.dispose();
     }
   });
+
+  it('preserves all eager batch solves when flushDeferredSlots runs inside solveBatchOrDefer (#444)', () => {
+    const buildBoard = (execution: 'throughput' | 'precise') => {
+      const builder = createDeviceBuilder({ name: 'DeferredFlushAliasing' });
+      builder.pin({ name: 'vcc' });
+      builder.pin({ name: 'gnd' });
+      builder.pin({
+        name: 'leaf',
+        initial: (body) =>
+          body.returnValue(body.resistor(body.pin('gnd'), body.constant(types.number, 25))),
+      });
+      builder.pin({
+        name: 'e0',
+        initial: (body) =>
+          body.returnValue(body.resistor(body.pin('gnd'), body.constant(types.number, 25))),
+      });
+      builder.pin({
+        name: 'e1',
+        initial: (body) =>
+          body.returnValue(body.resistor(body.pin('gnd'), body.constant(types.number, 25))),
+      });
+      // Give e0/e1 active observers so boardCanDefer declines them and routes them through eagerSlots.
+      builder.derived({ name: 'obsE0', type: types.logic }, (b) =>
+        b.returnValue(b.field(b.readSample('e0'), 'level')),
+      );
+      builder.derived({ name: 'obsE1', type: types.logic }, (b) =>
+        b.returnValue(b.field(b.readSample('e1'), 'level')),
+      );
+      builder.reaction(
+        {
+          name: 'watchE0',
+          sourcePath: ['obsE0'],
+          sourceType: types.logic,
+          previous: 'prev',
+          current: 'curr',
+          captures: [],
+        },
+        {},
+        () => {},
+      );
+      builder.reaction(
+        {
+          name: 'watchE1',
+          sourcePath: ['obsE1'],
+          sourceType: types.logic,
+          previous: 'prev',
+          current: 'curr',
+          captures: [],
+        },
+        {},
+        () => {},
+      );
+      const lib = createDeviceLibrary([
+        { id: 'dut', model: builder.finish(), create: () => ({ sync() {}, dispose() {} }) },
+      ]);
+      return createBoard(
+        lib,
+        {
+          instances: [{ id: 'dut', type: 'dut' }],
+          nets: [
+            { id: 'vcc', voltage: 3.3, pins: [{ instance: 'dut', pin: 'vcc' }] },
+            { id: 'gnd', voltage: 0, pins: [{ instance: 'dut', pin: 'gnd' }] },
+          ],
+        },
+        { execution, boardFusion: true },
+      );
+    };
+
+    for (const execution of ['throughput', 'precise'] as const) {
+      const board = buildBoard(execution);
+      try {
+        board.runUntil(0);
+        const runtime = board as unknown as JitRuntimeHost & {
+          readonly instances: readonly Instance[];
+          readonly deferredElectricalLength: number;
+          markElectricalDirty(slot: number): void;
+          promoteDeadPin(slot: number): void;
+        };
+        const { pins } = runtime.instances[0]!;
+        const vcc = pins.get('vcc')!;
+        const leaf = pins.get('leaf')!;
+        const e0 = pins.get('e0')!;
+        const e1 = pins.get('e1')!;
+        const leafSlot = runtime.electricalSlot(leaf);
+        const e0Slot = runtime.electricalSlot(e0);
+        const e1Slot = runtime.electricalSlot(e1);
+        runtime.promoteDeadPin(leafSlot);
+        runtime.promoteDeadPin(e0Slot);
+        runtime.promoteDeadPin(e1Slot);
+
+        // Step 1: change `leaf` so it becomes deferred in throughput mode (or eager in precise mode).
+        leaf.intent = [{ to: vcc, resistance: 25 }];
+        runtime.markElectricalDirty(leafSlot);
+        runtime.boundary();
+
+        // Step 2: update two eager observed pins in one batch; flushDeferredSlots must not clobber eagerSlots[0].
+        e0.intent = [{ to: vcc, resistance: 25 }];
+        e1.intent = [{ to: vcc, resistance: 25 }];
+        runtime.markElectricalDirty(e0Slot);
+        runtime.markElectricalDirty(e1Slot);
+        runtime.boundary();
+
+        expect(leaf.sample.voltage).toBe(3.3);
+        expect(e0.sample.voltage).toBe(3.3);
+        expect(e1.sample.voltage).toBe(3.3);
+      } finally {
+        board.dispose();
+      }
+    }
+  });
 });

@@ -1387,6 +1387,7 @@ export function createElectricalNetwork(
   /** Last topology check for the single-slot entry, independent of intent identity. */
   const leafEpochs = new Int32Array(pins.length);
   const eagerSlots = new Int32Array(pins.length);
+  const flushSlots = new Int32Array(pins.length);
   const deferredSlots: number[] = [];
   const deferredOutputs: (readonly number[])[] = [];
   let leafEpoch = 1;
@@ -2255,11 +2256,11 @@ export function createElectricalNetwork(
         intents[slot] = intent;
         continue;
       }
-      eagerSlots[changed++] = slot;
+      flushSlots[changed++] = slot;
     }
     if (changed === 0) return;
-    if (changed === 1) solveSlotInto(eagerSlots[0]!, boardPublish);
-    else solveSlotBatchInto(eagerSlots, changed, boardPublish);
+    if (changed === 1) solveSlotInto(flushSlots[0]!, boardPublish);
+    else solveSlotBatchInto(flushSlots, changed, boardPublish);
   }
 
   const network: ElectricalNetwork = {

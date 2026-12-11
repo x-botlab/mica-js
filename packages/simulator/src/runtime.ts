@@ -893,6 +893,9 @@ class BoardRuntime implements Board {
     return facade;
   }
   private enqueue(process: Process): void {
+    if (this.oscillatorParking?.parkedCount) {
+      this.oscillatorParking.wakeForProcess(process, this.time);
+    }
     if (process.state === 'idle') {
       process.state = 'queued';
       this.models.push(process);
@@ -1418,6 +1421,7 @@ class BoardRuntime implements Board {
         this.publishSlot(slots[i]!);
       } else {
         const resource = this.sampleSlotsBySlot[slots[i]!]!;
+        if (resource.oscillatorState) this.wakeParkedResource(resource);
         resource.version++;
         this.versionEpochBox[0]!++;
       }
@@ -1561,6 +1565,7 @@ class BoardRuntime implements Board {
       !(prev0.level === s0.level && prev0.voltage === s0.voltage && prev0.status === s0.status)
     ) {
       p0.sample = s0;
+      if (fast.sampleSlot0.oscillatorState) this.wakeParkedResource(fast.sampleSlot0, true);
       fast.sampleSlot0.version++;
       bumped = true;
     }
@@ -1572,6 +1577,7 @@ class BoardRuntime implements Board {
       !(prev1.level === s1.level && prev1.voltage === s1.voltage && prev1.status === s1.status)
     ) {
       p1.sample = s1;
+      if (fast.sampleSlot1.oscillatorState) this.wakeParkedResource(fast.sampleSlot1, true);
       fast.sampleSlot1.version++;
       bumped = true;
     }
@@ -1728,6 +1734,7 @@ class BoardRuntime implements Board {
             )
           ) {
             p0.sample = s0;
+            if (fast.sampleSlot0.oscillatorState) this.wakeParkedResource(fast.sampleSlot0, true);
             fast.sampleSlot0.version++;
             bumped = true;
           }
@@ -1742,6 +1749,7 @@ class BoardRuntime implements Board {
             )
           ) {
             p1.sample = s1;
+            if (fast.sampleSlot1.oscillatorState) this.wakeParkedResource(fast.sampleSlot1, true);
             fast.sampleSlot1.version++;
             bumped = true;
           }
@@ -2186,6 +2194,7 @@ class BoardRuntime implements Board {
       const p = affected[i]!;
       this.deferredSampleMask[p] = 1;
       const resource = this.sampleSlotsBySlot[p]!;
+      if (resource.oscillatorState) this.wakeParkedResource(resource);
       resource.version++;
       this.versionEpochBox[0]!++;
     }
@@ -2286,30 +2295,31 @@ class BoardRuntime implements Board {
     if (this.deferredDeadLength !== 0) this.commitDeferredDeadWrites();
     if (this.pendingFusedLength !== 0) this.flushPendingFusedToSwitched();
     if (this.pendingSwitchedLength !== 0) this.publishSwitchedNets();
-    const pending = this.pendingElectricalSlot;
-    if (pending === -1) return;
-    if (!this.reDeferPendingSlot(pending)) {
-      if (this.deferredElectricalLength !== 0) this.flushOverlappingDeferred(pending);
-      if (pending >= 0) {
-        this.electricalDeferral.solveSlotOrDefer(pending);
-      } else {
-        this.electricalDeferral.solveBatchOrDefer(
-          this.dirtyElectricalSlots,
-          this.dirtyElectricalLength,
-        );
-        this.dirtyElectricalLength = 0;
+    while (this.pendingElectricalSlot !== -1) {
+      const pending = this.pendingElectricalSlot;
+      const dirtyLength = this.dirtyElectricalLength;
+      this.pendingElectricalSlot = -1;
+      this.dirtyElectricalLength = 0;
+      // A new epoch retires every stamp, including the single pending slot's own mark,
+      // before solving so callbacks like publishSlot can re-dirty newly woken oscillator pins.
+      if (++this.dirtyElectricalEpoch === 0x7fffffff) {
+        this.dirtyElectricalStamps.fill(0);
+        this.dirtyElectricalEpoch = 1;
+      }
+      if (!this.reDeferPendingSlot(pending)) {
+        if (this.deferredElectricalLength !== 0) this.flushOverlappingDeferred(pending);
+        if (pending >= 0) {
+          this.electricalDeferral.solveSlotOrDefer(pending);
+        } else {
+          this.electricalDeferral.solveBatchOrDefer(this.dirtyElectricalSlots, dirtyLength);
+        }
       }
     }
-    // A new epoch retires every stamp, including the single pending slot's own mark.
-    if (++this.dirtyElectricalEpoch === 0x7fffffff) {
-      this.dirtyElectricalStamps.fill(0);
-      this.dirtyElectricalEpoch = 1;
-    }
-    this.pendingElectricalSlot = -1;
   }
   /** Publication sink: enter the observation queue for one published board slot. */
   private readonly publishSlot = (slot: number): void => {
     const resource = this.sampleSlotsBySlot[slot]!;
+    if (resource.oscillatorState) this.wakeParkedResource(resource);
     resource.version++;
     this.versionEpochBox[0]!++;
     const waiters = resource.waiters;
@@ -2740,6 +2750,7 @@ class BoardRuntime implements Board {
         this.boundary('process');
         process.execution = undefined;
         process.state = 'idle';
+        this.oscillatorParking?.resetHistory(process);
         if (process.pending) {
           process.pending = false;
           this.enqueue(process);
@@ -2830,6 +2841,7 @@ class BoardRuntime implements Board {
         )
           this.boundary('process');
         process.state = 'idle';
+        this.oscillatorParking?.resetHistory(process);
         if (process.pending) {
           process.pending = false;
           this.enqueue(process);

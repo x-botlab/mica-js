@@ -841,8 +841,11 @@ export function createBoardWasmBridge(
 
       let noWaiters = true;
       for (let k = 0; k < entry.netSlots.length; k++) {
-        const waiters = entry.netSlots[k]!.waiters;
-        if (waiters !== undefined && waiters.size !== 0) {
+        const slot = entry.netSlots[k]!;
+        if (
+          (slot.waiters !== undefined && slot.waiters.size !== 0) ||
+          (board.hasParkedOscillators && slot.oscillatorState)
+        ) {
           noWaiters = false;
           break;
         }
