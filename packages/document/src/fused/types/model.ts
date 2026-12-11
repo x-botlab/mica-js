@@ -41,6 +41,49 @@ export interface MethodDefinition {
  */
 export type ModelKind = 'device' | 'composite';
 
+/** Byte order of a debuggable machine target (RFC 0033). */
+export type DebugEndianness = 'little' | 'big';
+
+/** Supported machine address widths in bits (RFC 0033). */
+export type DebugAddressBits = 16 | 32 | 53;
+
+/** Declared address space exposed for machine-level debugging (RFC 0033). */
+export interface DebugAddressSpace {
+  readonly id: string;
+  readonly title?: string;
+  readonly start: number;
+  readonly size: number;
+  readonly default?: boolean;
+}
+
+/** Declared exception/trap filter for machine-level debugging (RFC 0033). */
+export interface DebugExceptionFilter {
+  readonly id: string;
+  readonly title: string;
+  readonly default?: boolean;
+}
+
+/** Static debug capability flags declared by a device manifest (RFC 0033). */
+export interface DebugCapabilities {
+  readonly breakpoints: boolean;
+  readonly stepInstruction: boolean;
+  readonly exceptionBreakpoints: boolean;
+  readonly disassembly: boolean;
+}
+
+/** Static debug metadata declared at `model.debug` in a device manifest (RFC 0033). */
+export interface ModelDebugDeclaration {
+  readonly kind: 'machine';
+  readonly architecture: string;
+  readonly chip?: string;
+  readonly programProperty?: string;
+  readonly endianness: DebugEndianness;
+  readonly addressBits: DebugAddressBits;
+  readonly addressSpaces: readonly DebugAddressSpace[];
+  readonly exceptionFilters?: readonly DebugExceptionFilter[];
+  readonly capabilities: DebugCapabilities;
+}
+
 export interface ModelDefinition {
   /** Package-root relative `.js` path of the model entry. */
   readonly entry: string;
@@ -48,4 +91,5 @@ export interface ModelDefinition {
   readonly types?: Readonly<Record<string, ValueType>>;
   readonly methods?: Readonly<Record<string, MethodDefinition>>;
   readonly events?: Readonly<Record<string, ValueType>>;
+  readonly debug?: ModelDebugDeclaration;
 }

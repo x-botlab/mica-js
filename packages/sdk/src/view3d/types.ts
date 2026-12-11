@@ -6,6 +6,24 @@ import type {
   UnifiedDeviceManifest,
 } from '@mica-js/document/fused';
 import type { Scene3DDocument, Scene3DMount, Scene3DPose } from '@mica-js/document/scene-3d';
+import type {
+  WidgetAudioApi,
+  WidgetAudioEndReason,
+  WidgetAudioEnded,
+  WidgetAudioFormat,
+  WidgetAudioRampOptions,
+  WidgetAudioState,
+  WidgetAudioStopOptions,
+  WidgetAudioStream,
+  WidgetAudioStreamOptions,
+  WidgetAudioStreamState,
+  WidgetAudioStreamStatus,
+  WidgetAudioTone,
+  WidgetAudioToneOptions,
+  WidgetAudioVoice,
+  WidgetAudioVoiceSettings,
+  WidgetOscillatorType,
+} from '@mica-js/widget/author';
 import type { RuntimeModelClient } from '../fused/models.js';
 import type { ProgramSources } from '../fused/program.js';
 import type { DiskReader, ResourceResolver } from '../fused/properties.js';
@@ -332,7 +350,7 @@ export interface View3DNodeHandle {
   /** Updates the node, or a named mesh inside its GLB. */
   setEmissive(intensity: number, nodeName?: string): void;
   /** Updates the pixels of a mesh created with `texture` at runtime. */
-  updateTexture?(texture: View3DRasterTexture): void;
+  updateTexture(texture: View3DRasterTexture): void;
 }
 
 export interface View3DLed {
@@ -397,42 +415,83 @@ export interface View3DControlHandle {
   readonly onDidChange: Event<View3DControlChangeEvent>;
 }
 
+export type View3DOptionalPose<T extends { readonly pose: Scene3DPose }> = Omit<T, 'pose'> & {
+  readonly pose?: Scene3DPose;
+};
+
+export type View3DJointInput = Omit<View3DJoint, 'localPose'> & {
+  readonly localPose?: Scene3DPose;
+};
+
 export interface View3DContext {
   readonly props: Readonly<Record<string, unknown>>;
   readAsset(path: string): Promise<Uint8Array>;
-  addBody(body: View3DBody): void;
+  addBody(body: View3DOptionalPose<View3DBody>): void;
   addCollider(collider: View3DCollider): void;
-  addJoint(joint: View3DJoint): void;
+  addJoint(joint: View3DJointInput): void;
   addActuator(actuator: View3DActuator): void;
-  addConnector(connector: View3DConnector): void;
+  addConnector(connector: View3DOptionalPose<View3DConnector>): void;
   addContact(contact: View3DContact): void;
   addPinReference(reference: View3DPinReference): void;
-  addSnapSurface(surface: View3DSnapSurface): void;
-  addSampleRay(ray: View3DSampleRay): void;
-  addImu(imu: View3DImu): void;
+  addSnapSurface(surface: View3DOptionalPose<View3DSnapSurface>): void;
+  addSampleRay(ray: View3DOptionalPose<View3DSampleRay>): void;
+  addImu(imu: View3DOptionalPose<View3DImu>): void;
   addEncoder(encoder: View3DEncoder): void;
   addContactSensor(sensor: View3DContactSensor): void;
   addMagneticPath(path: View3DMagneticPath): void;
-  addMagnet(magnet: View3DMagnet): void;
-  addMagneticSensor(sensor: View3DMagneticSensor): void;
-  addGnss(gnss: View3DGnss): void;
-  addCamera(camera: View3DCamera): void;
+  addMagnet(magnet: View3DOptionalPose<View3DMagnet>): void;
+  addMagneticSensor(sensor: View3DOptionalPose<View3DMagneticSensor>): void;
+  addGnss(gnss: View3DOptionalPose<View3DGnss>): void;
+  addCamera(camera: View3DOptionalPose<View3DCamera>): void;
   addEqualityConstraint(constraint: View3DEqualityConstraint): void;
-  addRayArray(array: View3DRayArray): void;
-  addForceTorqueSensor(sensor: View3DForceTorqueSensor): void;
-  addDynamicWeld(weld: View3DDynamicWeld): void;
-  addScalarSource(source: View3DScalarSource): void;
-  addScalarSensor(sensor: View3DScalarSensor): void;
-  addBeacon(beacon: View3DBeacon): void;
-  addBeaconReceiver(receiver: View3DBeaconReceiver): void;
+  addRayArray(array: View3DOptionalPose<View3DRayArray>): void;
+  addForceTorqueSensor(sensor: View3DOptionalPose<View3DForceTorqueSensor>): void;
+  addDynamicWeld(weld: View3DOptionalPose<View3DDynamicWeld>): void;
+  addScalarSource(source: View3DOptionalPose<View3DScalarSource>): void;
+  addScalarSensor(sensor: View3DOptionalPose<View3DScalarSensor>): void;
+  addBeacon(beacon: View3DOptionalPose<View3DBeacon>): void;
+  addBeaconReceiver(receiver: View3DOptionalPose<View3DBeaconReceiver>): void;
   addMesh(mesh: View3DMesh): View3DNodeHandle;
   loadGlb(glb: View3DGlb): Promise<View3DNodeHandle>;
   addLed(led: View3DLed): View3DLedHandle;
   addControl(control: View3DControl): View3DControlHandle;
 }
 
+export type {
+  WidgetAudioEndReason as View3DAudioEndReason,
+  WidgetAudioEnded as View3DAudioEnded,
+  WidgetAudioFormat as View3DAudioFormat,
+  WidgetAudioRampOptions as View3DAudioRampOptions,
+  WidgetAudioState as View3DAudioState,
+  WidgetAudioStopOptions as View3DAudioStopOptions,
+  WidgetAudioStreamOptions as View3DAudioStreamOptions,
+  WidgetAudioStreamState as View3DAudioStreamState,
+  WidgetAudioStreamStatus as View3DAudioStreamStatus,
+  WidgetAudioTone as View3DAudioTone,
+  WidgetAudioToneOptions as View3DAudioToneOptions,
+  WidgetAudioVoice as View3DAudioVoice,
+  WidgetAudioVoiceSettings as View3DAudioVoiceSettings,
+  WidgetOscillatorType as View3DOscillatorType,
+};
+
+export interface View3DAudioStream extends Omit<WidgetAudioStream, 'onDrain' | 'onStatus'> {
+  readonly onDidDrain: Event<void>;
+  readonly onDidChangeStatus: Event<WidgetAudioStreamStatus>;
+}
+
+/** Per-instance runtime audio API matching 2D fused widgets (standard stereo output). */
+export interface View3DAudio extends Omit<WidgetAudioApi, 'onStateChange' | 'createStream'> {
+  readonly onDidChangeState: Event<WidgetAudioState>;
+  createStream(options: WidgetAudioStreamOptions): View3DAudioStream;
+}
+
+export interface View3DAudioHandle extends Disposable {
+  readonly audio: View3DAudio;
+}
+
 export interface View3DInitializeContext {
   readonly model: RuntimeModelClient | undefined;
+  readonly audio: View3DAudio;
   track(subscription: Disposable): void;
 }
 
@@ -499,6 +558,7 @@ export interface View3DSessionOptions<S extends View3DRenderScene> {
   readonly resolveResource?: ResourceResolver;
   readonly readDisk?: DiskReader;
   readonly programs?: ProgramSources;
+  readonly openAudio?: (instanceId: string) => View3DAudioHandle | Promise<View3DAudioHandle>;
   readonly onDiagnostic?: (error: Error) => void;
 }
 

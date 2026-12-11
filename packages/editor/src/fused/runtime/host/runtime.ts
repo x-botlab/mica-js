@@ -7,14 +7,24 @@
  * Every asynchronous transition is numbered: a preparation, reset or disposal that was superseded
  * never applies its result, and a frame produced for a replaced presentation is closed, not shown.
  */
-import { timePs } from '@mica-js/core';
+import { timePs, type TimePs } from '@mica-js/core';
 import { Emitter } from '@mica-js/core/lifecycle';
 import { parseGeometry2D, parseStrictJson, type DeviceLock } from '@mica-js/document/fused';
 import {
   openDevicePackage,
   PreparationError,
   resolveInstanceProperties,
+  type DebugExecutionState,
+  type DebugResetOptions,
+  type DebugStepOptions,
+  type DebugStepResult,
+  type DebugStopEvent,
+  type DebugTargetDescriptor,
+  type DisassembledInstruction,
+  type IWorkbenchDebugService,
+  type MachineBreakpoint,
   type RuntimeDiagnostic,
+  type VerifiedBreakpoint,
   type VerifiedPackage,
 } from '@mica-js/sdk/fused';
 import {
@@ -150,6 +160,249 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     void connection.simulation.invalidatePrograms(projectId, fingerprint).catch(() => undefined);
   });
 
+  const EMPTY_DEBUG_TARGETS: readonly DebugTargetDescriptor[] = Object.freeze([]);
+  let guestDebugTargets: readonly DebugTargetDescriptor[] = EMPTY_DEBUG_TARGETS;
+  let exposedDebugTargets: readonly DebugTargetDescriptor[] = EMPTY_DEBUG_TARGETS;
+  let resetReloading = false;
+  const debugTargetsEmitter = new Emitter<readonly DebugTargetDescriptor[]>();
+  const debugStopEmitter = new Emitter<DebugStopEvent>();
+  const debugContinueEmitter = new Emitter<{ readonly simTime: TimePs }>();
+  const inFlightDebug = new Set<(err: Error) => void>();
+  const savedBreakpoints = new Map<string, readonly MachineBreakpoint[]>();
+  const savedExceptionFilters = new Map<string, readonly string[]>();
+
+  function publishDebugTargets(next: readonly DebugTargetDescriptor[]): void {
+    if (next === exposedDebugTargets) return;
+    const hadExposed = exposedDebugTargets.length > 0;
+    exposedDebugTargets = next;
+    if (next.length > 0 || hadExposed) {
+      debugTargetsEmitter.fire(next);
+    }
+  }
+
+  function abortInFlightDebug(message: string): void {
+    const err = new FusedBridgeError('debug/disconnected', message);
+    for (const abort of [...inFlightDebug]) abort(err);
+    inFlightDebug.clear();
+  }
+
+  function clearDebugSession(reason: string): void {
+    guestDebugTargets = EMPTY_DEBUG_TARGETS;
+    abortInFlightDebug(reason);
+    savedBreakpoints.clear();
+    savedExceptionFilters.clear();
+    publishDebugTargets(EMPTY_DEBUG_TARGETS);
+  }
+
+  function trackHostDebugCall<T>(run: () => Promise<T>): Promise<T> {
+    if (closed) {
+      return Promise.reject(
+        new FusedBridgeError('debug/disconnected', 'The fused runtime is disposed.'),
+      );
+    }
+    if (mode !== 'run') {
+      return Promise.reject(
+        new FusedBridgeError('debug/unavailable-state', 'Debugging requires run mode.'),
+      );
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const abort = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        inFlightDebug.delete(abort);
+        reject(err);
+      };
+      inFlightDebug.add(abort);
+      Promise.resolve()
+        .then(run)
+        .then(
+          (value) => {
+            if (settled) return;
+            settled = true;
+            inFlightDebug.delete(abort);
+            resolve(value);
+          },
+          (cause: unknown) => {
+            if (settled) return;
+            settled = true;
+            inFlightDebug.delete(abort);
+            reject(cause);
+          },
+        );
+    });
+  }
+
+  function assertDebugRun(): void {
+    if (closed) {
+      throw new FusedBridgeError('debug/disconnected', 'The fused runtime is disposed.');
+    }
+    if (mode !== 'run') {
+      throw new FusedBridgeError('debug/unavailable-state', 'Debugging requires run mode.');
+    }
+  }
+
+  async function restoreSavedDebugConfig(): Promise<void> {
+    for (const [instanceId, breakpoints] of savedBreakpoints) {
+      await mapWireFailure(() => connection.debug.setBreakpoints(instanceId, breakpoints));
+    }
+    for (const [instanceId, filters] of savedExceptionFilters) {
+      await mapWireFailure(() => connection.debug.setExceptionBreakpoints(instanceId, filters));
+    }
+  }
+
+  const stopDebugTargets = connection.debug.onDidChangeTargets((targets) => {
+    if (closed) return;
+    guestDebugTargets = targets;
+    if (mode === 'run' && !resetReloading) {
+      publishDebugTargets(targets);
+    }
+  });
+  const stopDebugStop = connection.debug.onDidStop((event) => {
+    if (!closed && mode === 'run') {
+      debugStopEmitter.fire(event);
+    }
+  });
+  const stopDebugContinue = connection.debug.onDidContinue((event) => {
+    if (!closed && mode === 'run') {
+      debugContinueEmitter.fire(event);
+    }
+  });
+
+  const debugService: IWorkbenchDebugService = {
+    getTargets: () => (closed || mode !== 'run' ? EMPTY_DEBUG_TARGETS : exposedDebugTargets),
+    onDidChangeTargets: debugTargetsEmitter.event,
+    onDidStop: debugStopEmitter.event,
+    onDidContinue: debugContinueEmitter.event,
+    setBreakpoints: (
+      instanceId: string,
+      breakpoints: readonly MachineBreakpoint[],
+    ): Promise<readonly VerifiedBreakpoint[]> =>
+      trackHostDebugCall(async () => {
+        const verified = await mapWireFailure(() =>
+          connection.debug.setBreakpoints(instanceId, breakpoints),
+        );
+        savedBreakpoints.set(
+          instanceId,
+          breakpoints.map((bp) => ({ ...bp })),
+        );
+        return verified;
+      }),
+    setExceptionBreakpoints: (instanceId: string, filters: readonly string[]): Promise<void> =>
+      trackHostDebugCall(async () => {
+        await mapWireFailure(() => connection.debug.setExceptionBreakpoints(instanceId, filters));
+        savedExceptionFilters.set(instanceId, [...filters]);
+      }),
+    pause: (): Promise<DebugStopEvent> =>
+      trackHostDebugCall(() =>
+        control(async () => {
+          assertDebugRun();
+          const stop = await mapWireFailure(() => connection.debug.pause());
+          if (startup?.awaitingFirstStep) finishStartup('cancelled');
+          await deviceState?.checkpoint(
+            state.status === 'faulted'
+              ? undefined
+              : (id, method) => mapWireFailure(() => connection.simulation.call(id, method, null)),
+          );
+          return stop;
+        }),
+      ),
+    continue: (): Promise<void> =>
+      trackHostDebugCall(() =>
+        control(async () => {
+          assertDebugRun();
+          if (state.status === 'faulted') {
+            throw new FusedBridgeError(
+              'debug/unavailable-state',
+              'continue is not allowed while faulted; call reset first.',
+            );
+          }
+          if (
+            state.status === 'starting' ||
+            state.status === 'running' ||
+            startup?.awaitingFirstStep
+          ) {
+            return;
+          }
+          const attempt = beginStartup('resume');
+          try {
+            await startAdvancing(attempt);
+          } catch (cause) {
+            if (startup === attempt) finishStartup('failure', cause);
+            throw cause;
+          }
+        }),
+      ),
+    stepInstruction: (
+      instanceId: string,
+      stepOptions?: DebugStepOptions,
+    ): Promise<DebugStepResult> =>
+      trackHostDebugCall(() =>
+        mapWireFailure(() => connection.debug.stepInstruction(instanceId, stepOptions)),
+      ),
+    reset: (resetOptions?: DebugResetOptions): Promise<DebugStopEvent | undefined> =>
+      trackHostDebugCall(() => {
+        const halt = parseResetHalt(resetOptions);
+        return control(async () => {
+          assertDebugRun();
+          if (deviceState !== undefined) {
+            const startupAttempt = halt ? undefined : beginStartup('restart');
+            try {
+              await prepareMode({ mode: 'run' }, startupAttempt, {
+                startPaused: halt,
+                restoreDebug: true,
+              });
+              return await mapWireFailure(() => connection.debug.finishReset(halt));
+            } catch (cause) {
+              if (startupAttempt !== undefined && startup === startupAttempt) {
+                finishStartup('failure', cause);
+              }
+              throw cause;
+            }
+          }
+          const startupAttempt = halt ? undefined : beginStartup('restart');
+          try {
+            return await resetModels(startupAttempt, halt);
+          } catch (cause) {
+            if (startupAttempt !== undefined && startup === startupAttempt) {
+              finishStartup('failure', cause);
+            }
+            throw cause;
+          }
+        });
+      }),
+    getExecutionState: (instanceId: string): Promise<DebugExecutionState> =>
+      trackHostDebugCall(() =>
+        mapWireFailure(() => connection.debug.getExecutionState(instanceId)),
+      ),
+    readRegisters: (
+      instanceId: string,
+      groupId?: string,
+    ): Promise<Readonly<Record<string, number>>> =>
+      trackHostDebugCall(() =>
+        mapWireFailure(() => connection.debug.readRegisters(instanceId, groupId)),
+      ),
+    readMemory: (
+      instanceId: string,
+      addressSpace: string,
+      address: number,
+      length: number,
+    ): Promise<Uint8Array> =>
+      trackHostDebugCall(() =>
+        mapWireFailure(() =>
+          connection.debug.readMemory(instanceId, addressSpace, address, length),
+        ),
+      ),
+    disassemble: (
+      instanceId: string,
+      address: number,
+      count: number,
+    ): Promise<readonly DisassembledInstruction[]> =>
+      trackHostDebugCall(() =>
+        mapWireFailure(() => connection.debug.disassemble(instanceId, address, count)),
+      ),
+  };
+
   const runtime: IFusedRuntime = {
     audio: connection.audio,
     getState: () => state,
@@ -157,6 +410,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     onDidReportDiagnostic: diagnostics.event,
     onDidRenderOverlay: overlays.event,
     getModel,
+    debug: debugService,
     display: displayHost.display,
     preparePlacementPreview,
     renderPlacementPreview: () => displayHost.renderPreview(),
@@ -452,102 +706,122 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
   async function prepareMode(
     input: IFusedDisplayPrepareInput,
     startupAttempt: IStartup | undefined,
+    modeOptions?: { readonly startPaused?: boolean; readonly restoreDebug?: boolean },
   ) {
     const attempt = ++preparation;
-    connection.audio.suspend();
-    connection.audio.clear();
-    const current = (): boolean => !closed && attempt === preparation;
-    if (mode === 'run' && deviceState !== undefined) await pause();
-    if (!current()) return prepared;
-    const releaseBeforePreparing = mode === 'run' && options.writeDisk !== undefined;
-    if (releaseBeforePreparing) {
-      // Finish the current session before a new preparation can read its deviceData images.
-      await mapWireFailure(() => connection.simulation.dispose());
+    const prevResetReloading = resetReloading;
+    if (modeOptions?.restoreDebug) resetReloading = true;
+    try {
+      connection.audio.suspend();
+      connection.audio.clear();
+      const current = (): boolean => !closed && attempt === preparation;
+      if (mode === 'run' && deviceState !== undefined) await pause();
       if (!current()) return prepared;
-    }
-    if (input.mode === 'run' && stopProgramChanges === undefined) {
-      // 没有变更通知：进入运行前先作废缓存的程序产物，下一次解析才拿得到新固件。
-      await mapWireFailure(() => connection.simulation.invalidatePrograms());
-    }
-    const boot = input.mode === 'run' ? await deviceState?.read() : undefined;
-    if (!current()) return prepared;
-    const context = observation();
-    const described = await mapWireFailure(() =>
-      connection.simulation.prepare({
-        document: options.document,
-        mode: input.mode,
-        preparationId: attempt,
-        ...(context === undefined ? {} : { observation: context }),
-        ...(boot === undefined ? {} : { deviceState: boot.requests.map(copyImage) }),
-      }),
-    );
-    if (!current()) return prepared;
-    if (input.mode === 'edit') {
-      // Edit mode mounts presentation only: the models are released before any view is created.
-      if (!releaseBeforePreparing) {
+      const releaseBeforePreparing = mode === 'run' && options.writeDisk !== undefined;
+      if (releaseBeforePreparing) {
+        // Finish the current session before a new preparation can read its deviceData images.
         await mapWireFailure(() => connection.simulation.dispose());
         if (!current()) return prepared;
       }
-      deviceState?.clear();
-      sessionId = undefined;
-      runId = undefined;
-    }
-    // Factories run before the models exist, so their subscriptions observe the initial events.
-    await displayHost.prepare({ mode: input.mode }, described.instances);
-    if (!current()) return prepared;
-    if (input.mode === 'run') {
-      const rollback =
-        boot === undefined
-          ? undefined
-          : deviceState?.activate(attempt, boot.slots, described.deviceState ?? []);
-      try {
-        const loaded = await mapWireFailure(() =>
-          connection.simulation.load({
-            document: options.document,
-            step: options.step,
-            preparationId: attempt,
-            writableDisks: options.writeDisk !== undefined,
-            ...(context === undefined ? {} : { observation: context }),
-            ...(boot === undefined
-              ? {}
-              : {
-                  deviceState: boot.requests.map(copyImage),
-                  stateGeneration: attempt,
-                }),
-            ...(options.simulationPacing === undefined
-              ? {}
-              : { simulationPacing: options.simulationPacing }),
-            ...(options.batchExecution === undefined
-              ? {}
-              : { batchExecution: options.batchExecution }),
-            ...(options.wasmShards === undefined ? {} : { wasmShards: options.wasmShards }),
-          }),
-        );
-        if (!current()) return prepared;
-        setState(loaded);
-      } catch (cause) {
-        if (current()) rollback?.();
-        // The factories of a session that never mounted must not keep drawing a dead model lane.
-        if (current()) {
-          await displayHost.prepare({ mode: mode ?? input.mode }, prepared).catch(() => undefined);
-          if (mode === 'run') await displayHost.activate().catch(() => undefined);
-        }
-        throw cause;
+      if (input.mode === 'run' && stopProgramChanges === undefined) {
+        // 没有变更通知：进入运行前先作废缓存的程序产物，下一次解析才拿得到新固件。
+        await mapWireFailure(() => connection.simulation.invalidatePrograms());
       }
+      const boot = input.mode === 'run' ? await deviceState?.read() : undefined;
+      if (!current()) return prepared;
+      const context = observation();
+      const described = await mapWireFailure(() =>
+        connection.simulation.prepare({
+          document: options.document,
+          mode: input.mode,
+          preparationId: attempt,
+          ...(context === undefined ? {} : { observation: context }),
+          ...(boot === undefined ? {} : { deviceState: boot.requests.map(copyImage) }),
+        }),
+      );
+      if (!current()) return prepared;
+      if (input.mode === 'edit') {
+        // Edit mode mounts presentation only: the models are released before any view is created.
+        if (!releaseBeforePreparing) {
+          await mapWireFailure(() => connection.simulation.dispose());
+          if (!current()) return prepared;
+        }
+        deviceState?.clear();
+        sessionId = undefined;
+        runId = undefined;
+        clearDebugSession('Exited run mode.');
+      }
+      // Factories run before the models exist, so their subscriptions observe the initial events.
+      await displayHost.prepare({ mode: input.mode }, described.instances);
+      if (!current()) return prepared;
+      if (input.mode === 'run') {
+        const rollback =
+          boot === undefined
+            ? undefined
+            : deviceState?.activate(attempt, boot.slots, described.deviceState ?? []);
+        try {
+          const loaded = await mapWireFailure(() =>
+            connection.simulation.load({
+              document: options.document,
+              step: options.step,
+              preparationId: attempt,
+              writableDisks: options.writeDisk !== undefined,
+              ...(context === undefined ? {} : { observation: context }),
+              ...(boot === undefined
+                ? {}
+                : {
+                    deviceState: boot.requests.map(copyImage),
+                    stateGeneration: attempt,
+                  }),
+              ...(options.simulationPacing === undefined
+                ? {}
+                : { simulationPacing: options.simulationPacing }),
+              ...(options.batchExecution === undefined
+                ? {}
+                : { batchExecution: options.batchExecution }),
+              ...(options.wasmShards === undefined ? {} : { wasmShards: options.wasmShards }),
+            }),
+          );
+          if (!current()) return prepared;
+          setState(loaded);
+        } catch (cause) {
+          if (mode !== 'run') guestDebugTargets = EMPTY_DEBUG_TARGETS;
+          if (current()) rollback?.();
+          // The factories of a session that never mounted must not keep drawing a dead model lane.
+          if (current()) {
+            await displayHost
+              .prepare({ mode: mode ?? input.mode }, prepared)
+              .catch(() => undefined);
+            if (mode === 'run') await displayHost.activate().catch(() => undefined);
+          }
+          throw cause;
+        }
+      }
+      prepared = described.instances;
+      mode = input.mode;
+      clients.clear();
+      // `initialize` runs after the models mounted and delivered their initial events.
+      await displayHost.activate();
+      if (!current()) return prepared;
+      // Static views need an initial frame even when they never invalidate themselves.
+      displayHost.display.invalidate();
+      if (input.mode === 'run') {
+        if (!resetReloading) {
+          publishDebugTargets(guestDebugTargets);
+        }
+        if (modeOptions?.restoreDebug) {
+          await restoreSavedDebugConfig();
+          if (!current()) return prepared;
+        }
+        if (!modeOptions?.startPaused) {
+          // A run session starts advancing once every presentation subscribed to its model.
+          await startAdvancing(startupAttempt);
+        }
+      }
+      return prepared;
+    } finally {
+      resetReloading = prevResetReloading;
     }
-    prepared = described.instances;
-    mode = input.mode;
-    clients.clear();
-    // `initialize` runs after the models mounted and delivered their initial events.
-    await displayHost.activate();
-    if (!current()) return prepared;
-    // Static views need an initial frame even when they never invalidate themselves.
-    displayHost.display.invalidate();
-    if (input.mode === 'run') {
-      // A run session starts advancing once every presentation subscribed to its model.
-      await startAdvancing(startupAttempt);
-    }
-    return prepared;
   }
 
   /**
@@ -621,7 +895,10 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     }
   }
 
-  async function resetModels(startupAttempt: IStartup | undefined): Promise<void> {
+  async function resetModels(
+    startupAttempt: IStartup | undefined,
+    halt = false,
+  ): Promise<DebugStopEvent | undefined> {
     connection.audio.suspend();
     connection.audio.clear();
     const attempt = ++preparation;
@@ -629,14 +906,19 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     const instances = prepared;
     // The rebuilt presentation subscribes first; the replacement models then deliver initial events.
     await displayHost.prepare({ mode: 'run' }, instances);
-    if (!current()) return;
+    if (!current()) return undefined;
     clients.clear();
     await mapWireFailure(() => connection.simulation.reset());
-    if (!current()) return;
+    if (!current()) return undefined;
     await displayHost.activate();
-    if (!current()) return;
+    if (!current()) return undefined;
     displayHost.display.invalidate();
+    if (halt) {
+      return await mapWireFailure(() => connection.debug.finishReset(true));
+    }
+    await mapWireFailure(() => connection.debug.finishReset(false));
     await startAdvancing(startupAttempt);
+    return undefined;
   }
 
   function dispose(): Promise<void> {
@@ -647,6 +929,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
       if (!hadRunSession) cancelWarmup();
       closed = true;
       finishStartup('cancelled');
+      clearDebugSession('The fused runtime is disposed.');
       connection.audio.dispose();
       stopDeviceState?.();
       deviceState?.dispose();
@@ -674,12 +957,30 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
       } catch (cause) {
         problems.push(cause);
       }
+      try {
+        stopDebugTargets();
+      } catch (cause) {
+        problems.push(cause);
+      }
+      try {
+        stopDebugStop();
+      } catch (cause) {
+        problems.push(cause);
+      }
+      try {
+        stopDebugContinue();
+      } catch (cause) {
+        problems.push(cause);
+      }
       models.dispose();
       try {
         await connection.dispose();
       } catch (cause) {
         problems.push(cause);
       }
+      debugTargetsEmitter.dispose();
+      debugStopEmitter.dispose();
+      debugContinueEmitter.dispose();
       states.dispose();
       diagnostics.dispose();
       overlays.dispose();
@@ -692,6 +993,17 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     });
     return disposal;
   }
+}
+
+function parseResetHalt(options: DebugResetOptions | undefined): boolean {
+  if (options === undefined) return false;
+  if (typeof options !== 'object' || options === null) {
+    throw new FusedBridgeError('debug/invalid-options', 'reset options must be an object.');
+  }
+  if (options.halt !== undefined && typeof options.halt !== 'boolean') {
+    throw new FusedBridgeError('debug/invalid-options', 'reset option "halt" must be a boolean.');
+  }
+  return options.halt ?? false;
 }
 
 function copyImage<T extends { readonly image?: Uint8Array }>(entry: T): T {

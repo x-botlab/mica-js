@@ -442,6 +442,9 @@ class SynchronousEmitter extends Emitter {
             this.boolTestIds.add(op.condition);
             if (op.message) scanUses(op.message.body);
             break;
+          case 'debugTrap':
+            if (op.pc !== undefined) bump(op.pc);
+            break;
           default:
             break;
         }
@@ -625,6 +628,10 @@ class SynchronousEmitter extends Emitter {
             consume(op.condition);
             candidates.clear();
             if (op.message) markChain(op.message.body);
+            break;
+          case 'debugTrap':
+            if (op.pc !== undefined) consume(op.pc);
+            candidates.clear();
             break;
           default:
             candidates.clear();

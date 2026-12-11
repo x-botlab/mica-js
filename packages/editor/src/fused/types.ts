@@ -1,6 +1,6 @@
 import type { Event } from '@mica-js/core/lifecycle';
 import type { TimePs } from '@mica-js/core';
-import type { ProgramSources } from '@mica-js/sdk/fused';
+import type { IWorkbenchDebugService, ProgramSources } from '@mica-js/sdk/fused';
 import type { IFusedAudioOptions } from './runtime/audio';
 import type { IFusedObservabilityOptions, IFusedStartupSummary } from './runtime/observability';
 import type {
@@ -197,6 +197,7 @@ export interface IWorkbench extends IWorkbenchApi<
   setTheme(theme: WorkbenchTheme): void;
   setSelection(targets: readonly IWorkbenchTarget[]): void;
   setMode(mode: WorkbenchMode): Promise<void>;
+  readonly debug: IWorkbenchDebugService;
   save(): Promise<void>;
   dispose(): Promise<void>;
 }

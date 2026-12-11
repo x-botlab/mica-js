@@ -78,16 +78,20 @@ function load(source: Uint8Array): Promise<View3DModule> {
 
 function createTestRenderer() {
   const emissive = vi.fn();
+  const updateTexture = vi.fn();
   return {
     emissive,
-    addMesh: vi.fn<View3DRenderScene['addMesh']>(() => ({ setEmissive: emissive })),
+    addMesh: vi.fn<View3DRenderScene['addMesh']>(() => ({
+      setEmissive: emissive,
+      updateTexture,
+    })),
     loadGlb: vi.fn<View3DRenderScene['loadGlb']>(async (_id, _glb, bytes) => {
       const glb = Buffer.from(bytes);
       expect(glb.toString('ascii', 0, 4)).toBe('glTF');
       expect(glb.readUInt32LE(8)).toBe(bytes.length);
       const json = JSON.parse(glb.toString('utf8', 20, 20 + glb.readUInt32LE(12)));
       expect(json.nodes).toContainEqual(expect.objectContaining({ name: 'LED1' }));
-      return { setEmissive: emissive };
+      return { setEmissive: emissive, updateTexture };
     }),
     place: vi.fn<View3DRenderScene['place']>(),
     dispose: vi.fn(),
@@ -437,6 +441,114 @@ it('rebuilds only dirty instances on property edit, preserves mounted children, 
     await session.setProperties(ramp, { riseMm: 45 });
     expect(session.placements.get(ramp)?.bodies.length).toBeGreaterThan(0);
     expect(session.placements.get(board)?.mount).toEqual(document.mounts[0]);
+  } finally {
+    session.dispose();
+  }
+});
+
+it('provides unavailable audio fallback by default and manages openAudio lifecycle across run/restart/exit/failure', async () => {
+  const { options } = incrementalHarness();
+  const opened: Array<{
+    readonly instanceId: string;
+    readonly gen: number;
+    disposed: boolean;
+  }> = [];
+  let gen = 0;
+
+  const sessionNoAudio = await createView3DSession({
+    ...options,
+    loadModule: async (source) => {
+      const mod = (await import(
+        `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+      )) as View3DModule;
+      return {
+        async create(ctx) {
+          const base = await mod.create(ctx);
+          return {
+            ...base,
+            async initialize(initCtx) {
+              expect(initCtx.audio.state).toBe('unavailable');
+              const voice = initCtx.audio.tone({ frequency: 440 });
+              expect(await voice.ended).toEqual({ reason: 'unavailable' });
+              const stream = initCtx.audio.createStream({ sampleRate: 16000 });
+              expect(await stream.write(new Float32Array(16))).toBe(false);
+              expect(stream.end()).toBeUndefined();
+              expect(await stream.ended).toEqual({ reason: 'unavailable' });
+            },
+          };
+        },
+      } satisfies View3DModule;
+    },
+  });
+  try {
+    await sessionNoAudio.enterRun(() => undefined);
+    await sessionNoAudio.exitRun();
+  } finally {
+    sessionNoAudio.dispose();
+  }
+
+  let failInit = false;
+  const session = await createView3DSession({
+    ...options,
+    loadModule: async (source) => {
+      const mod = (await import(
+        `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+      )) as View3DModule;
+      return {
+        async create(ctx) {
+          const base = await mod.create(ctx);
+          return {
+            ...base,
+            async initialize(initCtx) {
+              if (failInit) throw new Error('boom during init');
+              expect(initCtx.audio.state).toBe('running');
+            },
+          };
+        },
+      } satisfies View3DModule;
+    },
+    openAudio: (instanceId) => {
+      const entry = { instanceId, gen: ++gen, disposed: false };
+      opened.push(entry);
+      return {
+        audio: {
+          state: 'running',
+          onDidChangeState: () => ({ dispose() {} }),
+          tone: () => ({
+            id: `v-${entry.gen}`,
+            ended: new Promise(() => {}),
+            set() {},
+            stop() {},
+          }),
+          createStream: () => {
+            throw new Error('unused');
+          },
+        },
+        dispose() {
+          entry.disposed = true;
+        },
+      };
+    },
+  });
+  try {
+    await session.enterRun(() => undefined);
+    expect(opened).toHaveLength(2);
+    expect(opened.every((e) => !e.disposed)).toBe(true);
+
+    await session.restartRun(() => undefined);
+    expect(opened).toHaveLength(4);
+    expect(opened[0]!.disposed).toBe(true);
+    expect(opened[1]!.disposed).toBe(true);
+    expect(opened[2]!.disposed).toBe(false);
+    expect(opened[3]!.disposed).toBe(false);
+
+    await session.exitRun();
+    expect(opened.every((e) => e.disposed)).toBe(true);
+
+    failInit = true;
+    await expect(session.enterRun(() => undefined)).rejects.toThrow('boom during init');
+    expect(opened).toHaveLength(5);
+    expect(opened[4]!.disposed).toBe(true);
   } finally {
     session.dispose();
   }

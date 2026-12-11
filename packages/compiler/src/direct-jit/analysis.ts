@@ -803,6 +803,9 @@ export function findUsedValues(
         addUsed(op.condition);
         if (op.message !== undefined) markValueRegion(op.message);
         return;
+      case 'debugTrap':
+        if (op.pc !== undefined) addUsed(op.pc);
+        return;
       case 'wait':
       case 'elapse':
         addUsed(op.duration);
@@ -1075,6 +1078,11 @@ export function optimizeStraightLineIR(ops: readonly OperationIR[]): StraightLin
         const target = resolve(op.target);
         const delay = resolve(op.delay);
         return target === op.target && delay === op.delay ? op : { ...op, target, delay };
+      }
+      case 'debugTrap': {
+        if (op.pc === undefined) return op;
+        const pc = resolve(op.pc);
+        return pc === op.pc ? op : { ...op, pc };
       }
       default:
         return op;

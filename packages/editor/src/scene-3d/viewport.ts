@@ -2,7 +2,6 @@ import {
   ArrowHelper,
   Box3,
   Box3Helper,
-  ClampToEdgeWrapping,
   Color,
   DirectionalLight,
   DoubleSide,
@@ -12,22 +11,16 @@ import {
   MOUSE,
   Mesh,
   MeshBasicMaterial,
-  MeshStandardMaterial,
   NeutralToneMapping,
   Object3D,
   PerspectiveCamera,
   Plane,
-  PlaneGeometry,
   PMREMGenerator,
   Quaternion,
   Raycaster,
-  RepeatWrapping,
   RingGeometry,
   Scene,
   Sphere,
-  SRGBColorSpace,
-  Texture,
-  TextureLoader,
   Vector2,
   Vector3,
   WebGLRenderer,
@@ -35,11 +28,21 @@ import {
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { createGroundPlaneController } from './ground-plane';
+import {
+  isClosingPathSnap,
+  sameConnections,
+  sameContact,
+  snapPathCursorPoint,
+} from './viewport-utils';
 import type {
   ResolvedScene3DGroundConfig,
   Scene3DConnection,
   Scene3DContactEndpoint,
   Scene3DMount,
+  Scene3DPath,
+  Scene3DPathKind,
+  Scene3DPoint3,
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
 import type {
@@ -60,9 +63,16 @@ import {
   type SurfaceSnapTargetIndex,
 } from './surface-snap';
 import { DebugOverlay, type DebugOverlayLayers } from './debug-overlay';
+import {
+  conformPathToSurfaces,
+  pathInsertionIndex,
+  pickPathSurfacePoint,
+  ScenePathsLayer,
+} from './scene-paths';
 import { WiringLayer, WIRE_STUB_MM, type WiringElectricalOverlay } from './wiring';
 
-export type Scene3DTool = 'select' | 'translate' | 'rotate' | 'wire';
+export type Scene3DTool = 'select' | 'translate' | 'rotate' | 'wire' | 'path';
+export type Scene3DPathToolKind = Scene3DPathKind;
 export type Scene3DCamera = 'perspective' | 'top';
 export type Scene3DWaypointPoint = readonly [number, number, number];
 
@@ -89,43 +99,6 @@ export interface Scene3DControlHover {
   readonly y: number;
 }
 
-function sameContact(
-  a: Scene3DContactEndpoint | undefined,
-  b: Scene3DContactEndpoint | undefined,
-): boolean {
-  if (a === undefined || b === undefined) return a === b;
-  return a.instance === b.instance && a.connector === b.connector && a.contact === b.contact;
-}
-
-function sameConnections(
-  a: readonly Scene3DConnection[] | undefined,
-  b: readonly Scene3DConnection[] | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a === undefined || b === undefined || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    const x = a[i]!;
-    const y = b[i]!;
-    if (
-      x.id !== y.id ||
-      x.color !== y.color ||
-      !sameContact(x.from, y.from) ||
-      !sameContact(x.to, y.to)
-    ) {
-      return false;
-    }
-    const wx = x.waypoints ?? [];
-    const wy = y.waypoints ?? [];
-    if (wx.length !== wy.length) return false;
-    for (let j = 0; j < wx.length; j += 1) {
-      const px = wx[j]!.positionMm;
-      const py = wy[j]!.positionMm;
-      if (px[0] !== py[0] || px[1] !== py[1] || px[2] !== py[2]) return false;
-    }
-  }
-  return true;
-}
-
 export function createViewport(
   host: HTMLElement,
   actions: {
@@ -149,6 +122,10 @@ export function createViewport(
     hoverWire(id: string | undefined, x: number, y: number): void;
     hoverControl?(info: Scene3DControlHover | undefined): void;
     applyWrench?(wrench: PhysicsExternalWrench): void;
+    selectPath?(id: string | undefined): void;
+    commitPath?(path: Scene3DPath): void;
+    updatePathPoints?(id: string, pointsMm: readonly Scene3DPoint3[]): void;
+    pathDraftStatus?(count: number): void;
     onRenderFrame?(nowMs: number): void;
   },
 ) {
@@ -190,6 +167,8 @@ export function createViewport(
   scene.add(highlight);
   const wiring = new WiringLayer(invalidate);
   scene.add(wiring.root);
+  const pathsLayer = new ScenePathsLayer();
+  scene.add(pathsLayer.root);
   const wrenchArrow = new ArrowHelper(new Vector3(0, 1, 0), undefined, 20, 0x38bdf8, 8, 5);
   wrenchArrow.visible = false;
   wrenchArrow.frustumCulled = false;
@@ -250,15 +229,24 @@ export function createViewport(
   const _followDelta = new Vector3();
   let freePlacement = false;
   let floorY = 0;
-  let viewportDisposed = false;
-  const groundLoader = new TextureLoader();
-  let groundMesh: Mesh | undefined;
-  let groundTexture: Texture | undefined;
-  let groundSrc: string | undefined;
-  let groundLoadToken = 0;
+  const groundPlane = createGroundPlaneController(scene, renderer, floor, invalidate);
   let moveSnap = false;
   let snapShiftHeld = false;
   let lastSnapStatusKey = '';
+  let scenePaths: readonly Scene3DPath[] = [];
+  let selectedPathId: string | undefined;
+  let pathsRunning = false;
+  let pathToolKind: Scene3DPathKind = 'magnetic';
+  const pathDraft: Scene3DPoint3[] = [];
+  let pathHandleDrag:
+    | {
+        readonly pathId: string;
+        readonly index: number;
+        currentPoints: Scene3DPoint3[];
+        readonly screenStart: Vector2;
+        moved: boolean;
+      }
+    | undefined;
   let lastDraftPoseTime = 0;
   const DRAFT_POSE_INTERVAL_MS = 66;
   let dragContext:
@@ -598,107 +586,17 @@ export function createViewport(
       clearHoveredControl();
     }
   }
-  function clearGroundImage() {
-    groundLoadToken += 1;
-    groundSrc = undefined;
-    if (groundMesh !== undefined) {
-      groundMesh.removeFromParent();
-      groundMesh.geometry.dispose();
-      const mat = groundMesh.material;
-      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-      else mat.dispose();
-      groundMesh = undefined;
-    }
-    if (groundTexture !== undefined) {
-      groundTexture.dispose();
-      groundTexture = undefined;
-    }
-  }
   function setGround(ground: ResolvedScene3DGroundConfig, resolvedTextureUrl?: string) {
     floorY = ground.yMm;
     wiring.setFloorY(ground.yMm);
-    const effectiveSrc = resolvedTextureUrl ?? ground.texture?.src;
-    const hasTex = ground.enabled && ground.texture !== undefined && effectiveSrc !== undefined;
-    floor.visible = !hasTex;
-    floor.position.y = ground.yMm - 0.05;
-    if (!hasTex || ground.texture === undefined || effectiveSrc === undefined) {
-      if (groundMesh !== undefined || groundTexture !== undefined) {
-        clearGroundImage();
-        invalidate();
-      } else {
-        invalidate();
-      }
-      return;
-    }
-
-    const { sizeMm, repeat } = ground.texture;
-    const [widthMm, depthMm] = sizeMm;
-    const tilesX = repeat ? 2 * Math.max(5, Math.ceil(6000 / widthMm)) + 1 : 1;
-    const tilesZ = repeat ? 2 * Math.max(5, Math.ceil(6000 / depthMm)) + 1 : 1;
-    const planeW = tilesX * widthMm;
-    const planeD = tilesZ * depthMm;
-
-    if (effectiveSrc !== groundSrc || groundTexture === undefined) {
-      clearGroundImage();
-      groundSrc = effectiveSrc;
-      const token = ++groundLoadToken;
-      groundTexture = groundLoader.load(
-        effectiveSrc,
-        (loaded) => {
-          if (viewportDisposed || token !== groundLoadToken) {
-            loaded.dispose();
-            return;
-          }
-          invalidate();
-        },
-        undefined,
-        () => {
-          if (viewportDisposed || token !== groundLoadToken) return;
-          invalidate();
-        },
-      );
-      groundTexture.colorSpace = SRGBColorSpace;
-      groundTexture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-    }
-
-    groundTexture.wrapS = repeat ? RepeatWrapping : ClampToEdgeWrapping;
-    groundTexture.wrapT = repeat ? RepeatWrapping : ClampToEdgeWrapping;
-    groundTexture.repeat.set(tilesX, tilesZ);
-    groundTexture.needsUpdate = true;
-
-    const geometry = new PlaneGeometry(planeW, planeD);
-    if (groundMesh === undefined) {
-      const material = new MeshStandardMaterial({
-        map: groundTexture,
-        color: '#ffffff',
-        roughness: 1,
-        metalness: 0,
-        envMapIntensity: 0.35,
-        polygonOffset: true,
-        polygonOffsetFactor: 1,
-        polygonOffsetUnits: 1,
-      });
-      groundMesh = new Mesh(geometry, material);
-      groundMesh.rotation.x = -Math.PI / 2;
-      scene.add(groundMesh);
-    } else {
-      groundMesh.geometry.dispose();
-      groundMesh.geometry = geometry;
-      const mat = groundMesh.material as MeshStandardMaterial;
-      if (mat.map !== groundTexture) {
-        mat.map = groundTexture;
-        mat.needsUpdate = true;
-      }
-    }
-    groundMesh.position.set(0, ground.yMm, 0);
-    invalidate();
+    pathsLayer.setPaths(scenePaths, selectedPathId, pathsRunning, floorY);
+    groundPlane.setGround(ground, resolvedTextureUrl);
   }
   function setFloorY(yMm: number) {
     floorY = yMm;
-    floor.position.y = yMm - (groundMesh !== undefined ? 0.15 : 0.05);
-    if (groundMesh !== undefined) groundMesh.position.y = yMm;
     wiring.setFloorY(yMm);
-    invalidate();
+    pathsLayer.setPaths(scenePaths, selectedPathId, pathsRunning, floorY);
+    groundPlane.setFloorY(yMm);
   }
   function isSnapActive(): boolean {
     return (
@@ -856,6 +754,7 @@ export function createViewport(
     if (snapShiftHeld === held) return;
     snapShiftHeld = held;
     refreshActiveSnapDrag();
+    if (tool === 'path' && !pathsRunning) refreshPathDraft(snapShiftHeld);
   }
   function attachHandles() {
     handles.detach();
@@ -1032,6 +931,14 @@ export function createViewport(
       wiring.setDraft(undefined);
       wiring.setPending(undefined);
     }
+    if (mode !== 'path' && pathDraft.length > 0) {
+      pathDraft.length = 0;
+      pathsLayer.setDraft(undefined);
+      actions.pathDraftStatus?.(0);
+    } else if (mode !== 'path') {
+      pathsLayer.setDraft(undefined);
+    }
+    canvas.style.cursor = mode === 'path' ? 'crosshair' : '';
     if (mode !== 'translate') {
       clearSnapFeedback();
     }
@@ -1067,6 +974,88 @@ export function createViewport(
 
   function setElectricalOverlay(overlay: WiringElectricalOverlay | undefined) {
     wiring.setElectricalOverlay(overlay);
+  }
+
+  function refreshPathDraft(shiftKey = false) {
+    if (tool !== 'path' || pathsRunning || ghost !== undefined) {
+      pathsLayer.setDraft(undefined);
+      actions.pathDraftStatus?.(0);
+      invalidate();
+      return;
+    }
+    let rawCursor: Scene3DPoint3 | undefined;
+    if (pointer !== undefined) {
+      pointRay(pointer);
+      rawCursor = pickPathSurfacePoint(picks, displayed, floorY);
+    }
+    const cursor =
+      rawCursor === undefined ? undefined : snapPathCursorPoint(pathDraft, rawCursor, shiftKey);
+    const closingSnap = cursor !== undefined && isClosingPathSnap(pathDraft, cursor);
+    pathsLayer.setDraft({
+      kind: pathToolKind,
+      points: pathDraft,
+      ...(cursor === undefined ? {} : { cursorPoint: cursor }),
+      closingSnap,
+      smooth: pathToolKind !== 'wall',
+    });
+    actions.pathDraftStatus?.(pathDraft.length);
+    invalidate();
+  }
+
+  function cancelPathDraft() {
+    pathDraft.length = 0;
+    refreshPathDraft();
+  }
+
+  function popPathDraftPoint() {
+    if (pathDraft.length === 0) return;
+    pathDraft.pop();
+    refreshPathDraft();
+  }
+
+  function finishPathDraft(closed: boolean) {
+    if (pathDraft.length < 2) return;
+    const base: Scene3DPath = {
+      id: crypto.randomUUID(),
+      kind: pathToolKind,
+      pointsMm: [...pathDraft],
+      closed,
+      smooth: pathToolKind !== 'wall',
+      ...(pathToolKind === 'magnetic' ? { magnetic: { channel: 'ac', currentA: 1.0 } } : {}),
+      ...(pathToolKind === 'tape' ? { widthMm: 20, color: '#18181b', reflectance: 0.08 } : {}),
+      ...(pathToolKind === 'wall' ? { heightMm: 100, thicknessMm: 12, color: '#64748b' } : {}),
+    };
+    const conformed = conformPathToSurfaces(base, displayed, floorY);
+    pathDraft.length = 0;
+    refreshPathDraft();
+    actions.commitPath?.(conformed);
+  }
+
+  function setPaths(
+    nextPaths: readonly Scene3DPath[] | undefined,
+    nextSelectedId: string | undefined,
+    running: boolean,
+  ) {
+    scenePaths = nextPaths ?? [];
+    selectedPathId = nextSelectedId;
+    pathsRunning = running;
+    pathsLayer.setPaths(scenePaths, selectedPathId, pathsRunning, floorY);
+    if (running && pathDraft.length > 0) {
+      pathDraft.length = 0;
+      pathsLayer.setDraft(undefined);
+      actions.pathDraftStatus?.(0);
+    }
+    invalidate();
+  }
+
+  function setPathToolKind(kind: Scene3DPathKind) {
+    if (pathToolKind === kind) return;
+    pathToolKind = kind;
+    if (tool === 'path') refreshPathDraft();
+  }
+
+  function reconformPath(path: Scene3DPath): Scene3DPath {
+    return conformPathToSurfaces(path, displayed, floorY);
   }
 
   function setWiring(
@@ -1264,6 +1253,32 @@ export function createViewport(
         return;
       }
     }
+    if (
+      !pathsRunning &&
+      (tool === 'select' || tool === 'path') &&
+      ghost === undefined &&
+      selectedPathId !== undefined &&
+      displayed !== undefined
+    ) {
+      const point = new Vector2(event.clientX, event.clientY);
+      pointRay(point);
+      const handle = pathsLayer.pickHandle(picks);
+      const path =
+        handle === undefined ? undefined : scenePaths.find((p) => p.id === handle.pathId);
+      if (handle !== undefined && path !== undefined) {
+        pathHandleDrag = {
+          pathId: handle.pathId,
+          index: handle.index,
+          currentPoints: path.pointsMm.map(([x, y, z]) => [x, y, z] as const),
+          screenStart: point,
+          moved: false,
+        };
+        orbit.enabled = false;
+        canvas.setPointerCapture(event.pointerId);
+        clickStart = undefined;
+        return;
+      }
+    }
     snapShiftHeld = event.shiftKey;
     if (!dragging && isSnapActive() && selection !== undefined && displayed !== undefined) {
       const point = new Vector2(event.clientX, event.clientY);
@@ -1289,6 +1304,20 @@ export function createViewport(
   }
   function pointerUp(event: PointerEvent) {
     if (event.button !== 0) return;
+    if (pathHandleDrag !== undefined) {
+      const drag = pathHandleDrag;
+      pathHandleDrag = undefined;
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      orbit.enabled = true;
+      clickStart = undefined;
+      if (drag.moved) {
+        actions.updatePathPoints?.(drag.pathId, drag.currentPoints);
+      } else {
+        pathsLayer.setPaths(scenePaths, selectedPathId, pathsRunning, floorY);
+        invalidate();
+      }
+      return;
+    }
     if (surfaceDrag !== undefined) {
       const drag = surfaceDrag;
       surfaceDrag = undefined;
@@ -1381,6 +1410,24 @@ export function createViewport(
       return;
     }
     pointRay(point);
+    if (tool === 'path' && !pathsRunning) {
+      const rawPt = pickPathSurfacePoint(picks, displayed, floorY);
+      if (rawPt === undefined) return;
+      const pt = snapPathCursorPoint(pathDraft, rawPt, event.shiftKey);
+      if (isClosingPathSnap(pathDraft, pt)) {
+        finishPathDraft(true);
+        return;
+      }
+      const prev = pathDraft.at(-1);
+      if (
+        prev === undefined ||
+        Math.hypot(pt[0] - prev[0], pt[1] - prev[1], pt[2] - prev[2]) >= 2
+      ) {
+        pathDraft.push(pt);
+        refreshPathDraft(event.shiftKey);
+      }
+      return;
+    }
     if (tool === 'wire') {
       if (pending !== undefined) {
         const hit = wiring.pick(picks);
@@ -1419,7 +1466,17 @@ export function createViewport(
       return;
     }
     const hit = picks.intersectObject(displayed.root, true)[0];
-    actions.select(hit === undefined ? undefined : displayed.pick(hit.object));
+    const pickedId = hit === undefined ? undefined : displayed.pick(hit.object);
+    if (pickedId !== undefined) {
+      actions.select(pickedId);
+      return;
+    }
+    const pathHit = pathsLayer.pickPath(picks);
+    if (pathHit !== undefined && actions.selectPath !== undefined) {
+      actions.selectPath(pathHit.pathId);
+      return;
+    }
+    actions.select(undefined);
   }
   function pointerMove(event: PointerEvent) {
     pointer = new Vector2(event.clientX, event.clientY);
@@ -1485,6 +1542,33 @@ export function createViewport(
       }
       return;
     }
+    if (pathHandleDrag !== undefined) {
+      if (!pathHandleDrag.moved && pointer.distanceToSquared(pathHandleDrag.screenStart) > 4) {
+        pathHandleDrag.moved = true;
+      }
+      if (pathHandleDrag.moved) {
+        pointRay(pointer);
+        const rawPt = pickPathSurfacePoint(picks, displayed, floorY);
+        const path = scenePaths.find((p) => p.id === pathHandleDrag!.pathId);
+        if (rawPt !== undefined && path !== undefined) {
+          const updated = path.pointsMm.map((pt, i) => (i === pathHandleDrag!.index ? rawPt : pt));
+          const conformed = conformPathToSurfaces(
+            { ...path, pointsMm: updated },
+            displayed,
+            floorY,
+          );
+          pathHandleDrag.currentPoints = [...conformed.pointsMm];
+          pathsLayer.setPaths(
+            scenePaths.map((p) => (p.id === conformed.id ? conformed : p)),
+            selectedPathId,
+            pathsRunning,
+            floorY,
+          );
+          invalidate();
+        }
+      }
+      return;
+    }
     if (ghost !== undefined) {
       freePlacement = event.altKey;
       invalidate();
@@ -1502,6 +1586,10 @@ export function createViewport(
         return;
       }
       clearHoveredControl();
+      return;
+    }
+    if (tool === 'path' && !pathsRunning && ghost === undefined && displayed !== undefined) {
+      refreshPathDraft(event.shiftKey);
       return;
     }
     if ((tool !== 'wire' && !probeMode) || displayed === undefined) return;
@@ -1557,6 +1645,40 @@ export function createViewport(
         return;
       }
     }
+    if (tool === 'path' && !pathsRunning && ghost === undefined) {
+      if (pathDraft.length >= 2) finishPathDraft(false);
+      return;
+    }
+    if (
+      tool === 'select' &&
+      !pathsRunning &&
+      selectedPathId !== undefined &&
+      displayed !== undefined
+    ) {
+      const point = new Vector2(event.clientX, event.clientY);
+      pointRay(point);
+      const handle = pathsLayer.pickHandle(picks);
+      if (handle !== undefined) {
+        const path = scenePaths.find((p) => p.id === handle.pathId);
+        if (path !== undefined && path.pointsMm.length > 2) {
+          const nextPoints = path.pointsMm.filter((_, idx) => idx !== handle.index);
+          actions.updatePathPoints?.(path.id, nextPoints);
+          return;
+        }
+      }
+      const pathHit = pathsLayer.pickPath(picks);
+      if (pathHit !== undefined) {
+        const path = scenePaths.find((p) => p.id === pathHit.pathId);
+        if (path !== undefined) {
+          const pt: Scene3DPoint3 = [pathHit.point.x, pathHit.point.y, pathHit.point.z];
+          const insertAt = pathInsertionIndex(path, pt);
+          const nextPoints = [...path.pointsMm];
+          nextPoints.splice(insertAt, 0, pt);
+          actions.updatePathPoints?.(path.id, nextPoints);
+          return;
+        }
+      }
+    }
     if (tool !== 'wire' || displayed === undefined || pending !== undefined) return;
     const point = new Vector2(event.clientX, event.clientY);
     pointRay(point);
@@ -1609,6 +1731,7 @@ export function createViewport(
       actions.hoverWire(undefined, 0, 0);
     }
     if (drawing()) refreshDraft();
+    if (tool === 'path' && !pathsRunning) refreshPathDraft();
     if (ghost !== undefined) invalidate();
   }
   function cancelPointer() {
@@ -1637,6 +1760,13 @@ export function createViewport(
       orbit.enabled = true;
       wiring.clearWaypointPreview();
       invalidate();
+    }
+    if (pathHandleDrag !== undefined) {
+      pathHandleDrag = undefined;
+      orbit.enabled = true;
+      pathsLayer.setPaths(scenePaths, selectedPathId, pathsRunning, floorY);
+      invalidate();
+      return;
     }
     if (surfaceDrag !== undefined) {
       const drag = surfaceDrag;
@@ -1693,8 +1823,13 @@ export function createViewport(
     setControlsEnabled,
     setGround,
     setFloorY,
+    setPaths,
+    setPathToolKind,
+    reconformPath,
+    popPathDraftPoint,
+    cancelPathDraft,
+    finishPathDraft,
     dispose() {
-      viewportDisposed = true;
       cancelAnimationFrame(frame);
       resize.disconnect();
       canvas.removeEventListener('pointerdown', pointerDown);
@@ -1704,9 +1839,14 @@ export function createViewport(
       canvas.removeEventListener('pointercancel', cancelPointer);
       canvas.removeEventListener('dblclick', doubleClick);
       canvas.removeEventListener('wheel', wheelControl, { capture: true });
+      handles.detach();
+      ghost?.root.removeFromParent();
+      ghost = undefined;
+      displayed?.root.removeFromParent();
+      displayed = undefined;
       handles.dispose();
       orbit.dispose();
-      clearGroundImage();
+      groundPlane.dispose();
       floor.dispose();
       highlight.dispose();
       wrenchArrow.dispose();
@@ -1715,6 +1855,7 @@ export function createViewport(
       snapNormalArrow.dispose();
       overlay?.dispose();
       wiring.dispose();
+      pathsLayer.dispose();
       envTarget.dispose();
       pmrem.dispose();
       renderer.dispose();

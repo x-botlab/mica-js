@@ -99,6 +99,7 @@ export const hosted = new Set([
   'resistor',
   'random',
   'assert',
+  'debugTrap',
 ]);
 
 export function offset(memory: Uint8Array, value: unknown): number {

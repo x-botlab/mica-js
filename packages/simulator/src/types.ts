@@ -170,6 +170,7 @@ export interface JitTranslateInput extends JitDirectTimingInput {
    * 每次翻译都必须重新提交标记，即使复用已缓存块；非法或重复标记只取消该入口的优化。
    */
   readonly markBatchLoop?: (mark: JitBatchMark) => void;
+  readonly debug?: JitDebugTranslateHint;
 }
 export type JitTranslate = (input: JitTranslateInput, builder: JitBlockBuilder) => BlockIR;
 export interface InstructionHook {
@@ -260,6 +261,35 @@ export interface JitCodeMetadataInput {
 }
 export type JitCodeMetadataProvider = (input: JitCodeMetadataInput) => JitCodeMetadata;
 
+export interface JitDebugOptions {
+  readonly isGuestPc?: (pc: number) => boolean;
+}
+export interface JitDebugTranslateHint {
+  readonly singleInstruction: boolean;
+  readonly breakpoints: ReadonlySet<number>;
+}
+export interface JitDebugController {
+  setBreakpoints(pcs: ReadonlySet<number>): void;
+  setTrapFilters(filters: ReadonlySet<string>): void;
+  armStep(mode: 'continue' | 'instruction'): void;
+}
+export interface DeviceDebugAccess {
+  readState(name: string): unknown;
+  readMemory(name: string, offset: number, length: number): Uint8Array;
+  getJitController(entry: string): JitDebugController;
+}
+export type BoardTrapReason = 'breakpoint' | 'step' | 'software-breakpoint' | 'exception';
+export type BoardStopReason =
+  | { readonly kind: 'target' }
+  | {
+      readonly kind: 'trap';
+      readonly instanceId: string;
+      readonly entry: string;
+      readonly reason: BoardTrapReason;
+      readonly pc: number;
+      readonly detail?: string;
+    };
+
 export interface JitOptions {
   readonly entry: string;
   readonly code: string;
@@ -310,6 +340,7 @@ export interface JitOptions {
    * 成功完成的真实指令达到正安全整数 `promoteAfter` 后晋升。
    */
   readonly directTier?: { readonly promoteAfter: number };
+  readonly debug?: JitDebugOptions;
   readonly translate: JitTranslate;
 }
 /** Host operations available only while a decoded template is running. */
@@ -380,6 +411,7 @@ export interface DeviceContext<
   readonly inputs: Readonly<Inputs>;
   readonly memory: Readonly<Memory>;
   readonly topics: TopicBridge;
+  readonly debug?: DeviceDebugAccess;
   reportError(error: unknown): void;
   /**
    * 登记本实例过程循环的合批候选；仅在该器件的同步工厂初始化期间调用。
@@ -556,6 +588,7 @@ export interface BoardPinSample {
 export interface Board extends Disposable {
   readonly time: number;
   readonly status: BoardStatus;
+  readonly lastStop?: BoardStopReason | undefined;
   readonly topics: TopicBridge;
   readonly onDidError: Event<RuntimeDiagnostic>;
   readonly onDidDiagnostic: Event<RuntimeDiagnostic>;

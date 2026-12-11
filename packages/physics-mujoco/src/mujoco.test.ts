@@ -17,9 +17,9 @@ import {
 import {
   type CompiledPhysicsScene,
   type PhysicsWorldPoseFrame,
-  type QuaternionXyzw,
   type View3DPlacement,
 } from '@mica-js/sdk/view3d';
+import type { QuaternionXyzw } from './coords.js';
 import { createScene3DCoSimulation } from './cosim.js';
 import { createMujocoPhysicsEngine } from './engine.js';
 
@@ -2158,6 +2158,189 @@ device CoSimEncoder() {
     } finally {
       wDebug.dispose();
       wClean.dispose();
+    }
+  });
+
+  it('evaluates scene-level magnetic paths (including ramps), optical tapes, and collision walls', async () => {
+    const engine = createMujocoPhysicsEngine();
+    const downQuat: QuaternionXyzw = [Math.SQRT1_2, 0, 0, Math.SQRT1_2];
+    const placements = new Map<string, View3DPlacement>([
+      [
+        'ramp',
+        makePlacement('ramp', {
+          bodies: [{ id: 'base', kind: 'fixed', pose: IDENTITY_POSE }],
+          colliders: [
+            {
+              id: 'deck',
+              body: 'base',
+              pose: { positionMm: [0, 20, 0], orientation: IDENTITY_QUAT },
+              shape: { type: 'box', halfExtentsMm: [80, 20, 80] },
+              surface: { color: '#f8fafc', reflectance: 0.9 },
+            },
+          ],
+        }),
+      ],
+      [
+        'probe',
+        makePlacement('probe', {
+          pose: { positionMm: [0, 55, 0], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'rig', kind: 'fixed', pose: IDENTITY_POSE }],
+          sampleRays: [
+            {
+              id: 'irOnTape',
+              body: 'rig',
+              pose: { positionMm: [0, 0, 0], orientation: downQuat },
+              lengthMm: 60,
+            },
+            {
+              id: 'irOffTape',
+              body: 'rig',
+              pose: { positionMm: [45, 0, 0], orientation: downQuat },
+              lengthMm: 60,
+            },
+          ],
+          magneticSensors: [
+            {
+              id: 'acCoil',
+              body: 'rig',
+              pose: { positionMm: [0, 0, 0], orientation: IDENTITY_QUAT },
+              channel: 'ac',
+            },
+          ],
+          cameras: [
+            {
+              id: 'downCam',
+              body: 'rig',
+              pose: { positionMm: [0, 25, 0], orientation: downQuat },
+              width: 16,
+              height: 16,
+              fovDeg: 70,
+              nearMm: 5,
+              farMm: 500,
+              format: 'rgb',
+            },
+          ],
+          rayArrays: [
+            {
+              id: 'lidar',
+              body: 'rig',
+              pose: { positionMm: [0, 0, 0], orientation: IDENTITY_QUAT },
+              azimuthDeg: [0],
+              maxRangeMm: 1000,
+            },
+          ],
+        }),
+      ],
+      [
+        'mover',
+        makePlacement('mover', {
+          pose: { positionMm: [140, 20, 140], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'box', kind: 'dynamic', pose: IDENTITY_POSE, massKg: 0.5 }],
+          colliders: [
+            { id: 'hull', body: 'box', shape: { type: 'box', halfExtentsMm: [20, 20, 20] } },
+          ],
+        }),
+      ],
+    ]);
+
+    const world = await engine.compile({
+      document: {
+        version: 2,
+        dependencies: {},
+        instances: [
+          { id: 'ramp', device: 'test:ramp', pose: IDENTITY_POSE },
+          {
+            id: 'probe',
+            device: 'test:probe',
+            pose: { positionMm: [0, 55, 0], orientation: IDENTITY_QUAT },
+          },
+          {
+            id: 'mover',
+            device: 'test:mover',
+            pose: { positionMm: [140, 20, 140], orientation: IDENTITY_QUAT },
+          },
+        ],
+        mounts: [],
+        connections: [],
+        paths: [
+          {
+            id: 'ramp-tape-em',
+            kind: 'tape',
+            pointsMm: [
+              [0, 0.6, -160],
+              [0, 40.6, 0],
+              [0, 0.6, 160],
+            ],
+            sampledPointsMm: [
+              [0, 0.6, -160],
+              [0, 40.6, -60],
+              [0, 40.6, 0],
+              [0, 40.6, 60],
+              [0, 0.6, 160],
+            ],
+            widthMm: 24,
+            color: '#111111',
+            reflectance: 0.05,
+            magnetic: { channel: 'ac', currentA: 2.0 },
+          },
+          {
+            id: 'front-wall',
+            kind: 'wall',
+            pointsMm: [
+              [-150, 0, 220],
+              [150, 0, 220],
+            ],
+            heightMm: 120,
+            thicknessMm: 16,
+            color: '#ef4444',
+          },
+        ],
+      },
+      config: DEFAULT_SCENE_3D_PHYSICS,
+      placements,
+    });
+
+    try {
+      // 1. SampleRay hits dark tape draped atop ramp (y = 40.6) vs bright ramp deck outside tape
+      const onTape = world.readSampleRay('probe', 'irOnTape');
+      const offTape = world.readSampleRay('probe', 'irOffTape');
+      expect(onTape.hit).toBe(true);
+      expect(onTape.reflectance).toBeCloseTo(0.05, 3);
+      expect(offTape.hit).toBe(true);
+      expect(offTape.reflectance).toBeCloseTo(0.9, 3);
+
+      // 2. Magnetic sensor reads non-zero AC field from the elevated 3D tape/wire over the ramp
+      const mag = world.readMagneticField!('probe', 'acCoil');
+      expect(mag.magnitudeUt).toBeGreaterThan(5);
+
+      // 3. Camera sees the dark tape strip at center pixel (dark) vs bright deck edge
+      const cam = world.readCamera!('probe', 'downCam');
+      const centerIdx = (8 * 16 + 8) * 3;
+      const sideIdx = (8 * 16 + 1) * 3;
+      expect(cam.data[centerIdx]!).toBeLessThan(40);
+      expect(cam.data[sideIdx]!).toBeGreaterThan(150);
+
+      // 4. Wall path blocks LiDAR ray at z = 220 - 8 = 212 mm
+      const scan = world.readRayArray!('probe', 'lidar');
+      expect(scan.hits[0]).toBe(1);
+      expect(scan.distancesMm[0]!).toBeCloseTo(212, 1);
+
+      // 5. Dynamic box launched toward +Z stops before crossing the wall at z = 212
+      world.applyExternalWrench({
+        instanceId: 'mover',
+        bodyId: 'box',
+        forceN: [0, 0, 25],
+        durationMs: 250,
+      });
+      for (let i = 0; i < 60; i += 1) {
+        world.step(0.005, 2);
+      }
+      const frame = world.snapshotPoses();
+      const moverIdx = world.bodyIndex('mover', 'box')!;
+      const zMm = frame.bodyPoses[moverIdx * 7 + 2]!;
+      expect(zMm).toBeLessThan(205);
+    } finally {
+      world.dispose();
     }
   });
 });

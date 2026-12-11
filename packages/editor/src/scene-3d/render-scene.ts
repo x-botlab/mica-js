@@ -387,6 +387,7 @@ export class RenderScene implements View3DRenderScene {
         });
         this.invalidate();
       },
+      updateTexture: () => {},
     };
   }
 

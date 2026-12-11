@@ -6776,7 +6776,8 @@ export function compileWasmShardArtifact(
         op.kind === 'send' ||
         op.kind === 'notify' ||
         op.kind === 'random' ||
-        op.kind === 'assert'
+        op.kind === 'assert' ||
+        op.kind === 'debugTrap'
       ) {
         return true;
       }

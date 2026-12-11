@@ -1,15 +1,5 @@
 export { createMujocoPhysicsEngine, type MujocoPhysicsEngineOptions } from './engine.js';
 export {
-  compileSceneToMjcf,
-  type CompiledMjcfActuator,
-  type CompiledMjcfBody,
-  type CompiledMjcfEncoder,
-  type CompiledMjcfImu,
-  type CompiledMjcfJoint,
-  type CompiledMjcfModel,
-  type CompiledMjcfOpticalSurface,
-} from './mjcf.js';
-export {
   createScene3DCoSimulation,
   type Scene3DBodyRef,
   type Scene3DCoSimulation,

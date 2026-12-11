@@ -10,6 +10,26 @@ import type {
   View3DRenderScene,
 } from './types.js';
 
+export interface Scene3DElectricalPinState {
+  readonly instanceId: string;
+  readonly pin: string;
+  readonly voltage: number | null;
+  readonly level: 'low' | 'high' | 'unknown';
+  readonly status: 'valid' | 'floating';
+}
+
+export interface Scene3DElectricalFault {
+  readonly code: string;
+  readonly message: string;
+  readonly instanceId?: string;
+}
+
+export interface Scene3DElectricalSnapshot {
+  readonly simTimeMs: number;
+  readonly pins: readonly Scene3DElectricalPinState[];
+  readonly faults: readonly Scene3DElectricalFault[];
+}
+
 export interface Scene3DContactDiagnostic {
   readonly code: 'physics/contact-unresolved';
   readonly severity: 'error';

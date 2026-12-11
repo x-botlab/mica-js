@@ -533,12 +533,14 @@ try {
     },
   };
 
+  const audioContext = typeof AudioContext === 'undefined' ? undefined : new AudioContext();
   const workbench = await createScene3DWorkbench(host, {
     document: opened.document,
     registry,
     loadModule,
     templates,
     assets: demoAssets,
+    ...(audioContext === undefined ? {} : { audio: { context: audioContext } }),
     viewBaseUrlTemplate: `${location.protocol}//\${id}.localhost${location.port ? `:${location.port}` : ''}${base}environment/`,
     contributions: {
       containers: [{ id: 'demo.library', title: '器件库', icon: 'library', order: -50 }],

@@ -44,6 +44,7 @@ import {
   syncDirectBarriers,
   updateDirectDelays,
 } from './marks';
+import { DebugSkipInstruction, DebugTrapInterrupt, handleJitDebugTrap } from './debug';
 
 /** Settle one checkpoint boundary and attribute it to its source when diagnostics are on. */
 function checkpointBoundary(
@@ -145,17 +146,20 @@ export function refreshDirectGuards(jit: Jit, hookReads?: Dependencies, running 
  */
 class DirectHost implements DirectJitHost {
   private readonly _board: JitRuntimeHost;
+  private readonly _jit: Jit;
   private readonly _instance: Instance;
   private readonly _layout: DirectJitLayout;
   private readonly _frame: DirectFrame;
 
   constructor(
     board: JitRuntimeHost,
+    jit: Jit,
     instance: Instance,
     layout: DirectJitLayout,
     frame: DirectFrame,
   ) {
     this._board = board;
+    this._jit = jit;
     this._instance = instance;
     this._layout = layout;
     this._frame = frame;
@@ -213,15 +217,28 @@ class DirectHost implements DirectJitHost {
     if (condition !== true) this._frame.invalidateWasmHost();
     this._instance.host.assert(condition, message);
   }
+
+  debugTrap(
+    filter: string,
+    reason: 'software-breakpoint' | 'exception',
+    detail?: string,
+    pc?: number,
+  ): void {
+    if (!this._jit.debug.active || !this._jit.debug.trapFilters.has(filter)) return;
+    this._board.time = this._frame.time;
+    this._frame.invalidateWasmHost();
+    handleJitDebugTrap(this._jit, filter, reason, detail, pc);
+  }
 }
 
 function directHost(
   board: JitRuntimeHost,
+  jit: Jit,
   instance: Instance,
   layout: DirectJitLayout,
   frame: DirectFrame,
 ): DirectJitHost {
-  return new DirectHost(board, instance, layout, frame);
+  return new DirectHost(board, jit, instance, layout, frame);
 }
 
 /** Build the numeric bank layout once; rebuilds then only need the cached instruction bodies. */
@@ -788,15 +805,17 @@ export function ensureDirectSession(board: JitRuntimeHost, jit: Jit): DirectExec
   syncDirectBarriers(jit);
 
   const frame = createDirectFrame(board, jit, layout, session, barrier, binding.wasmBridge);
-  const hotLoops = hotLoopsFor(board, jit, layout);
-  const writeLoopSelector = writeLoopsFor(board, jit, layout, (probing) =>
-    hotLoops?.setSuspendedByWriteLoops(probing),
-  );
+  const disableTraceLoops = jit.debug.breakpoints.size > 0 || jit.debug.stepMode === 'instruction';
+  const hotLoops = disableTraceLoops ? undefined : hotLoopsFor(board, jit, layout);
+  const writeLoopSelector = disableTraceLoops
+    ? undefined
+    : writeLoopsFor(board, jit, layout, (probing) => hotLoops?.setSuspendedByWriteLoops(probing));
   const execution: DirectExecution = {
     session,
-    pollLoops: jit.options.beforeInstruction
-      ? undefined
-      : new PollLoops(board, jit, layout.states.get(jit.options.pc)!),
+    pollLoops:
+      disableTraceLoops || jit.options.beforeInstruction
+        ? undefined
+        : new PollLoops(board, jit, layout.states.get(jit.options.pc)!),
     hotLoops,
     writeLoopSelector,
     writeLoops: writeLoopSelector?.hasHead(admitted) ? writeLoopSelector : undefined,
@@ -908,7 +927,7 @@ class DirectFrame implements RuntimeDirectFrame {
     // Both masks are shared with every frame of this JIT and refreshed in place on guard churn.
     this.blockedStates = barrier.stateMask;
     this.blockedMemories = barrier.memoryMask;
-    this.host = directHost(board, instance, layout, this);
+    this.host = directHost(board, jit, instance, layout, this);
     this.publishCheckpoint = () => {
       if (checkpointStats !== undefined) checkpointStats.publications++;
       flushDirect(board, instance, layout, this);
@@ -1191,6 +1210,8 @@ export function runDirect(
       jit.directStale = false;
     }
     const pc = finite(instance.states.get(jit.options.pc), 'pc');
+    if (jit.debug.active && (jit.debug.stepMode === 'instruction' || jit.debug.breakpoints.has(pc)))
+      return 'declined';
     const region = codeRegionFor(jit, pc);
     const current = jit.cache.get(pc);
     if (
@@ -1241,6 +1262,8 @@ export function runDirect(
     const start = board.time;
     let reason: ReturnType<DirectJitSession['run']>;
     let wrote: boolean;
+    let trapError: DebugTrapInterrupt | undefined;
+    let skipped = false;
     const stats = directStats(jit);
     const metrics = frame.directMetrics;
     const beforeSpanRuns = metrics?.spanRuns ?? 0;
@@ -1251,7 +1274,19 @@ export function runDirect(
       // Resource barriers exclude intermediate observers; real events retain exact deadlines.
       const sampleDeadline = direct.hotLoops?.sampleDeadline(board.time) ?? Infinity;
       const runDeadline = Math.min(board.executionEnd, board.events.time, sampleDeadline);
-      reason = direct.session.run(frame, runDeadline);
+      try {
+        reason = direct.session.run(frame, runDeadline);
+      } catch (cause) {
+        if (cause instanceof DebugTrapInterrupt) {
+          trapError = cause;
+          reason = 'invalidated';
+        } else if (cause instanceof DebugSkipInstruction) {
+          skipped = true;
+          reason = 'invalidated';
+        } else {
+          throw cause;
+        }
+      }
     } finally {
       frame.running = false;
       frame.batchFallbackPc = undefined;
@@ -1267,6 +1302,24 @@ export function runDirect(
           syncDirectSessionStats(jit, direct.session);
         }
       }
+    }
+    if (trapError !== undefined) {
+      frame.resume = 0;
+      frame.stopAfterInstruction = false;
+      instance.host.write(jit.options.pc, trapError.trap.pc);
+      if (frame.boundarySettled) frame.boundarySettled = false;
+      else board.boundary('runDirect');
+      board.queueJit(jit);
+      throw trapError;
+    }
+    if (skipped) {
+      frame.resume = 0;
+      frame.stopAfterInstruction = false;
+      if (board.time > start) direct.lastRunElapsedPs += board.time - start;
+      if (frame.boundarySettled) frame.boundarySettled = false;
+      else board.boundary('runDirect');
+      board.queueJit(jit);
+      return 'ran';
     }
     const progressed = wrote || board.time !== start;
     if (board.time > start) direct.lastRunElapsedPs += board.time - start;
@@ -1342,6 +1395,8 @@ export function runDirect(
 
 /** A PC is ready for direct execution when its translation is not polling or secondary. */
 export function directPcAdmitted(jit: Jit, pc: number): boolean {
+  if (jit.debug.active && (jit.debug.stepMode === 'instruction' || jit.debug.breakpoints.has(pc)))
+    return false;
   const region = codeRegionFor(jit, pc);
   if (region !== undefined && region.memory !== jit.options.code) return false;
   if (effectivePolling(jit).has(pc)) return false;

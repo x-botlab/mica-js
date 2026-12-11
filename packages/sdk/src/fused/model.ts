@@ -9,6 +9,7 @@ import type { TimePs } from '@mica-js/core';
 import type { Disposable, Event } from '@mica-js/core/lifecycle';
 import type { DeviceIR } from '@mica-js/device-model';
 import type { Value, ValueType } from '@mica-js/document/fused';
+import type { ModelDebugTarget } from './debug.js';
 
 /** Declared method map of one model instance. */
 export type Methods = Readonly<Record<string, (params: never) => Value>>;
@@ -190,6 +191,8 @@ export interface ModelInstance<M extends Methods, B> extends Disposable {
   sync(batch: B): void;
   /** Synchronously reads updated physics sensors after each co-simulation step (RFC 0032). */
   syncPhysics?(simTime: TimePs): void;
+  /** Optional machine-level debug target required when `model.debug` is declared (RFC 0033). */
+  readonly debug?: ModelDebugTarget;
 }
 
 /** Shape of a model entry module: the device IR plus its synchronous factory. */
@@ -324,6 +327,7 @@ export interface CompositeSubModelHandle {
   readonly id: string;
   readonly methods: Readonly<Record<string, (params?: Value) => Value>>;
   onEvent(name: string, listener: (payload: Value) => void): Disposable;
+  readonly debug?: ModelDebugTarget | undefined;
 }
 
 /** Coordinator context passed to `CompositeBoardDefinition.bind`. */
@@ -339,6 +343,7 @@ export interface CompositeOuterContext<
 /** Live outer adapter returned by `CompositeBoardDefinition.bind`. */
 export interface CompositeOuterAdapter<M extends Methods = Methods> {
   readonly methods: M;
+  readonly debug?: ModelDebugTarget;
   dispose?(): void;
 }
 
@@ -355,3 +360,13 @@ export interface CompositeBoardDefinition<
 }
 
 export type { Value, ValueType };
+export type {
+  RegisterFieldDescriptor,
+  RegisterDescriptor,
+  RegisterGroupDescriptor,
+  MachineBreakpoint,
+  VerifiedBreakpoint,
+  DebugExecutionState,
+  DisassembledInstruction,
+  ModelDebugTarget,
+} from './debug.js';

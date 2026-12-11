@@ -1122,6 +1122,11 @@ class Validator {
           get(op.delay, numberType);
           state = undefined;
           break;
+        case 'debugTrap':
+          if (!['jit', 'sync'].includes(c.mode) || c.valueRegion)
+            this.error('IR_EFFECT', 'debugTrap is not permitted in this context.', q, op);
+          if (op.pc !== undefined) get(op.pc, numberType);
+          break;
         case 'stop':
           if (c.mode !== 'jit' || c.valueRegion)
             this.error('IR_EFFECT', 'stop requires a JIT statement region.', q, op);
@@ -1192,6 +1197,7 @@ class Validator {
           'waitUntil',
           'stop',
           'redirect',
+          'debugTrap',
           ...stores,
         ].includes(op.kind);
         if (pure && effect)
@@ -1216,6 +1222,8 @@ class Validator {
           );
         if (['reaction', 'process'].includes(mode) && op.kind === 'redirect')
           this.error('IR_EFFECT', 'Control redirection requires a bound JIT entry.', p, op);
+        if (['reaction', 'process'].includes(mode) && op.kind === 'debugTrap')
+          this.error('IR_EFFECT', 'debugTrap requires a JIT-capable context.', p, op);
         if (
           ['sync', 'reaction', 'pure'].includes(mode) &&
           ['wait', 'receive', 'elapse', 'waitUntil', 'stop'].includes(op.kind)

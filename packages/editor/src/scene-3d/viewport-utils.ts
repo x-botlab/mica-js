@@ -1,0 +1,68 @@
+import type {
+  Scene3DConnection,
+  Scene3DContactEndpoint,
+  Scene3DPoint3,
+} from '@mica-js/document/scene-3d';
+
+export function sameContact(
+  a: Scene3DContactEndpoint | undefined,
+  b: Scene3DContactEndpoint | undefined,
+): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return a.instance === b.instance && a.connector === b.connector && a.contact === b.contact;
+}
+
+export function sameConnections(
+  a: readonly Scene3DConnection[] | undefined,
+  b: readonly Scene3DConnection[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (
+      x.id !== y.id ||
+      x.color !== y.color ||
+      !sameContact(x.from, y.from) ||
+      !sameContact(x.to, y.to)
+    ) {
+      return false;
+    }
+    const wx = x.waypoints ?? [];
+    const wy = y.waypoints ?? [];
+    if (wx.length !== wy.length) return false;
+    for (let j = 0; j < wx.length; j += 1) {
+      const px = wx[j]!.positionMm;
+      const py = wy[j]!.positionMm;
+      if (px[0] !== py[0] || px[1] !== py[1] || px[2] !== py[2]) return false;
+    }
+  }
+  return true;
+}
+
+/** Snaps a path cursor point to 45-degree XZ increments around the previous draft point. */
+export function snapPathCursorPoint(
+  draftPoints: readonly Scene3DPoint3[],
+  rawPt: Scene3DPoint3,
+  shiftKey: boolean,
+): Scene3DPoint3 {
+  if (!shiftKey || draftPoints.length === 0) return rawPt;
+  const prev = draftPoints[draftPoints.length - 1]!;
+  const dx = rawPt[0] - prev[0];
+  const dz = rawPt[2] - prev[2];
+  const dist = Math.hypot(dx, dz);
+  if (dist < 1) return rawPt;
+  const angle = Math.round(Math.atan2(dz, dx) / (Math.PI / 4)) * (Math.PI / 4);
+  return [prev[0] + Math.cos(angle) * dist, rawPt[1], prev[2] + Math.sin(angle) * dist];
+}
+
+/** Checks whether the cursor point is close enough to close a >= 3-point open draft loop. */
+export function isClosingPathSnap(
+  draftPoints: readonly Scene3DPoint3[],
+  pt: Scene3DPoint3,
+): boolean {
+  if (draftPoints.length < 3) return false;
+  const first = draftPoints[0]!;
+  return Math.hypot(pt[0] - first[0], pt[2] - first[2]) < 18;
+}

@@ -16,7 +16,10 @@ import { body, computation, resumable, resumableBatch, synchronousBody, time } f
 import { acceptSync, electricalNumber, ElectricalParameterError } from './errors';
 import {
   clearPromotions,
+  createDeviceDebugAccess,
+  createJitDebugState,
   disposeDirect,
+  handleJitDebugTrap,
   invalidateDirect,
   requestJitAot,
   installJitTemplates,
@@ -99,6 +102,9 @@ export interface InstanceBoard {
   assertCallAllowed(instance?: Instance): void;
   /** Admission for a read-only entry point: a faulted board stays inspectable. */
   assertReadAllowed(instance?: Instance): void;
+  /** Admission for idle debug state/memory inspection on ready or faulted boards. */
+  assertDebugInspectAllowed(instance?: Instance): void;
+  queueJit(jit: Jit): void;
   error(
     code: RuntimeDiagnosticCode,
     message: string,
@@ -153,6 +159,7 @@ function hasEvery(
   return true;
 }
 function createContext(owner: Instance, board: InstanceBoard): DeviceContext {
+  const debug = createDeviceDebugAccess(owner, board);
   return Object.freeze({
     get props() {
       board.assertReadAllowed(owner);
@@ -169,6 +176,7 @@ function createContext(owner: Instance, board: InstanceBoard): DeviceContext {
       return owner.publicMemory();
     },
     topics: board.topicBridge(owner),
+    debug,
     reportError: (error: unknown) => board.report(owner, error),
     attachJit: (options: JitOptions) => owner.attach(options),
     registerProcessBatch: (registration: ProcessBatchRegistration) =>
@@ -832,10 +840,10 @@ export class Instance {
       this.evaluating.delete(name);
     }
   }
-  invoke(name: string, args: readonly unknown[] = []): Execution {
+  invoke(name: string, args: readonly unknown[] = [], host: ExecutionHost = this.host): Execution {
     const fn = this.declarations.get(name);
     if (fn?.kind !== 'function') throw new TypeError(`Unknown function ${name}`);
-    return body(fn.body)(this.host, args);
+    return body(fn.body)(host, args);
   }
   syncCall(name: string, args: readonly unknown[] = []): unknown {
     const step = this.invoke(name, args).next();
@@ -2013,6 +2021,7 @@ export class Instance {
       'shareDirectArtifacts',
       'translationIdentity',
       'directTier',
+      'debug',
       'translate',
     ]);
     identity(options.entry);
@@ -2027,6 +2036,14 @@ export class Instance {
       typeof options.translate !== 'function'
     )
       throw this.board.error('INVALID_BINDING', 'Invalid JIT binding', this);
+    if (Object.hasOwn(options, 'debug')) {
+      dataObject(options.debug, ['isGuestPc']);
+      if (
+        Object.hasOwn(options.debug!, 'isGuestPc') &&
+        typeof options.debug!.isGuestPc !== 'function'
+      )
+        throw new TypeError('debug.isGuestPc must be a function');
+    }
     const codeRegions = this.captureCodeRegions(options);
     if (Object.hasOwn(options, 'codeMetadata')) {
       if (typeof options.codeMetadata !== 'function')
@@ -2106,7 +2123,6 @@ export class Instance {
     }
     let model = base;
     let functions: Map<string, Decl<'function'>> | undefined;
-    let host = this.host;
     const append = (factory: NonNullable<JitOptions['functions']>) => {
       const declarations = factory(model);
       acceptSync(declarations);
@@ -2121,15 +2137,17 @@ export class Instance {
       return local;
     };
     if (emit) append(emit);
-    if (emit || groups.size !== 0) {
-      host = {
-        ...this.host,
-        call: (name, args) => {
-          const fn = functions?.get(name);
-          return fn ? body(fn.body)(host, args) : this.invoke(name, args);
-        },
-      };
-    }
+    const jitRef: { current?: Jit } = {};
+    const host: ExecutionHost = {
+      ...this.host,
+      call: (name, args) => {
+        const fn = functions?.get(name);
+        return fn ? body(fn.body)(host, args) : this.invoke(name, args, host);
+      },
+      debugTrap: (filter, reason, detail, pc) => {
+        handleJitDebugTrap(jitRef.current!, filter, reason, detail, pc);
+      },
+    };
     const directTiming = Object.hasOwn(options, 'directTiming')
       ? this.captureDirectTiming(options.directTiming, functions)
       : undefined;
@@ -2177,7 +2195,9 @@ export class Instance {
         ...(directTiming === undefined ? {} : { directTiming }),
         ...(translationIdentity === undefined ? {} : { translationIdentity }),
         ...(directTier === undefined ? {} : { directTier }),
+        ...(options.debug === undefined ? {} : { debug: Object.freeze({ ...options.debug }) }),
       }),
+      debug: createJitDebugState(options.debug),
       codeRegions: codeRegions.all,
       cache: new Map(),
       cacheMemories: new Set(),
@@ -2212,6 +2232,7 @@ export class Instance {
       execution: undefined,
       genericInstruction: undefined,
     };
+    jitRef.current = jit;
     this.jits.push(jit);
     this.board.jits.push(jit);
     for (const region of jit.codeRegions) this.codeMemories.add(region.memory);

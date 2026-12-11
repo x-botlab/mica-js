@@ -22,13 +22,6 @@ import type {
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import {
   PhysicsRuntimeError,
-  micaPointToMujoco,
-  micaPoseToMujoco,
-  micaVectorToMujoco,
-  mujocoPointToMica,
-  mujocoQuatToMica,
-  mujocoVectorToMica,
-  wxyzToXyzw,
   type CompiledPhysicsScene,
   type PhysicsEngine,
   type PhysicsExternalWrench,
@@ -41,6 +34,15 @@ import {
   type PhysicsSensorDebugWeld,
   type PhysicsWorld,
 } from '@mica-js/sdk/view3d';
+import {
+  micaPointToMujoco,
+  micaPoseToMujoco,
+  micaVectorToMujoco,
+  mujocoPointToMica,
+  mujocoQuatToMica,
+  mujocoVectorToMica,
+  wxyzToXyzw,
+} from './coords.js';
 import {
   compileSceneToMjcf,
   type CompiledMjcfForceTorqueSensor,
@@ -58,8 +60,10 @@ import {
 } from './camera.js';
 import {
   buildOpticalSampler,
+  compileSceneTapes,
   sampleGroundSurface,
   sampleRasterTexture,
+  sampleSceneTapes,
   type CompiledGroundOpticalTexture,
   type CompiledOpticalSampler,
 } from './optical.js';
@@ -415,6 +419,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
       }
 
       const resolveBodyId = (mjName: string): number => {
+        if (mjName === 'world') return 0;
         let bodyId = bodyIdByMjName.get(mjName);
         if (bodyId === undefined) {
           bodyId = requireId(OBJ_BODY, mjName, 'body');
@@ -459,10 +464,12 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
               repeat: scene.config.ground.texture.repeat,
             }
           : undefined;
+      const sceneTapes = compileSceneTapes(scene.document.paths);
       const groundCameraConfig: GroundCameraConfig = {
         enabled: scene.config.ground.enabled,
         yM: scene.config.ground.yMm / 1000,
         ...(groundTexture === undefined ? {} : { texture: groundTexture }),
+        ...(sceneTapes.length === 0 ? {} : { tapes: sceneTapes }),
       };
 
       const pathsByChannel = new Map<string, LiveMagneticPathSource[]>();
@@ -1433,11 +1440,18 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             const sampler = hitGeomId >= 0 ? opticalSurfaceByGeomId.get(hitGeomId) : undefined;
             let reflectance: number | undefined;
             let color: readonly [number, number, number] | undefined;
-            if (hitGeomId === groundGeomId && groundTexture !== undefined) {
-              const hitX = origin[0]! + distM * worldDirJ[0];
-              const hitY = origin[1]! + distM * worldDirJ[1];
-              const hitZ = origin[2]! + distM * worldDirJ[2];
-              const [hitXMicaMm, , hitZMicaMm] = mujocoPointToMica([hitX, hitY, hitZ]);
+            const hitX = origin[0]! + distM * worldDirJ[0];
+            const hitY = origin[1]! + distM * worldDirJ[1];
+            const hitZ = origin[2]! + distM * worldDirJ[2];
+            const [hitXMicaMm, hitYMicaMm, hitZMicaMm] = mujocoPointToMica([hitX, hitY, hitZ]);
+            const tapeHit =
+              sceneTapes.length === 0
+                ? undefined
+                : sampleSceneTapes(sceneTapes, hitXMicaMm, hitYMicaMm, hitZMicaMm);
+            if (tapeHit !== undefined) {
+              reflectance = tapeHit.reflectance;
+              color = tapeHit.color;
+            } else if (hitGeomId === groundGeomId && groundTexture !== undefined) {
               const sampled = sampleGroundSurface(
                 groundTexture,
                 hitXMicaMm,
@@ -1451,9 +1465,6 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
               }
             } else if (sampler !== undefined) {
               if (sampler.map !== undefined && sampler.sizeMm !== undefined) {
-                const hitX = origin[0]! + distM * worldDirJ[0];
-                const hitY = origin[1]! + distM * worldDirJ[1];
-                const hitZ = origin[2]! + distM * worldDirJ[2];
                 const geomPos = data.geom_xpos as Float64Array;
                 const geomMat = data.geom_xmat as Float64Array;
                 const g3 = hitGeomId * 3;

@@ -522,6 +522,7 @@ const rejected = new Set<OperationIR['kind']>([
   'callValue',
   'waitUntil',
   'redirect',
+  'debugTrap',
   'stop',
   'yield',
 ]);

@@ -1,0 +1,712 @@
+import { Emitter } from '@mica-js/core/lifecycle';
+import { createRpc, defineRpcService } from '@mica-js/core/rpc';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type {
+  DeviceLock,
+  DeviceRegistry,
+  PackageFiles,
+  UnifiedDeviceManifest,
+} from '@mica-js/document/fused';
+import {
+  openScene3D,
+  type Scene3DDocument,
+  type Scene3DPath,
+  type Scene3DPhysicsConfig,
+  type Scene3DPose,
+} from '@mica-js/document/scene-3d';
+import type { View3DAudioState, View3DModule } from '@mica-js/sdk/view3d';
+
+const renderedNodes = vi.hoisted(() => ({ unmountCount: 0, renderCount: 0 }));
+
+vi.mock('react-dom/client', () => ({
+  createRoot: () => ({
+    render() {
+      renderedNodes.renderCount += 1;
+    },
+    unmount() {
+      renderedNodes.unmountCount += 1;
+    },
+  }),
+}));
+
+import { createScene3DWorkbench } from './workbench';
+import type { Scene3DRun } from './workbench';
+
+const IDENTITY: Scene3DPose = { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] };
+const CHASSIS_ID = '11111111-1111-4111-8111-111111111111';
+const BOARD_ID = '22222222-2222-4222-8222-222222222222';
+const WIRE_ID_PATTERN = /^[0-9a-f-]{36}$/i;
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value === 'boolean' || typeof value === 'number') {
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  }
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+    .join(',')}}`;
+}
+
+async function sha256(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0'));
+  return `sha256:${hex.join('')}`;
+}
+
+async function makeView3DPackage(
+  id: string,
+  options: {
+    readonly properties?: UnifiedDeviceManifest['properties'];
+    readonly contactPrefix?: string;
+    readonly withDeckBody?: boolean;
+  } = {},
+) {
+  const [publisher, name] = id.split(':') as [string, string];
+  const manifest: UnifiedDeviceManifest = {
+    publisher,
+    name,
+    version: '1.0.0',
+    engines: { mica: '^1.0.0' },
+    displayName: name,
+    properties: options.properties ?? {},
+    pins: {},
+    entries: { view3d: 'view3d.js' },
+  };
+  const bodyBlock = options.withDeckBody
+    ? `ctx.addBody({ id: 'deck', kind: 'fixed', pose: { positionMm: [0, 10, 0], orientation: [0, 0, 0, 1] } });`
+    : '';
+  const contacts = [
+    `ctx.addContact({ id: '${options.contactPrefix ?? name}-a', positionMm: [0, 0, 0] });`,
+    `ctx.addContact({ id: '${options.contactPrefix ?? name}-b', positionMm: [10, 0, 0] });`,
+  ].join('\n');
+  const viewSource = `
+    export function create(ctx) {
+      ${bodyBlock}
+      ${contacts}
+      return {
+        initialize(initCtx) {
+          globalThis.__micaLastInitAudio?.push({ instance: '${name}', state: initCtx.audio.state });
+        },
+        dispose() {},
+      };
+    }
+  `;
+  const files: Record<string, Uint8Array> = {
+    'package.json': new TextEncoder().encode(JSON.stringify(manifest, null, 2)),
+    'view3d.js': new TextEncoder().encode(viewSource),
+  };
+  const table: Record<string, { size: number; integrity: string }> = {};
+  for (const [path, bytes] of Object.entries(files)) {
+    table[path] = { size: bytes.length, integrity: await sha256(new TextDecoder().decode(bytes)) };
+  }
+  const integrity = await sha256(canonicalJson({ id, version: manifest.version, files: table }));
+  return { lock: { id, version: manifest.version, integrity } satisfies DeviceLock, files };
+}
+
+function createHostElement() {
+  const docListeners = new Map<string, Set<(e: unknown) => void>>();
+  return {
+    docListeners,
+    host: {
+      append() {},
+      ownerDocument: {
+        createElement() {
+          return { className: '', style: {}, append() {}, remove() {} };
+        },
+        addEventListener(
+          type: string,
+          listener: (e: unknown) => void,
+          opts?: { signal?: AbortSignal },
+        ) {
+          let set = docListeners.get(type);
+          if (set === undefined) docListeners.set(type, (set = new Set()));
+          set.add(listener);
+          opts?.signal?.addEventListener('abort', () => set?.delete(listener));
+        },
+      },
+    } as unknown as HTMLElement,
+  };
+}
+
+class FakeAudioContext {
+  readonly sampleRate = 48000;
+  readonly destination = { connect() {} };
+  state = 'suspended';
+  readonly audioWorklet = { addModule: async () => {} };
+  readonly resume = vi.fn(async () => {
+    this.state = 'running';
+  });
+  addEventListener() {}
+  removeEventListener() {}
+}
+
+const audioControlService = defineRpcService<{
+  openSession(init: { readonly session: string }): void;
+  closeSession(session: string): void;
+  setSessionVolume(session: string, volume: number): void;
+  setMuted(muted: boolean): void;
+  suspend(): void;
+  resume(): void;
+  attachGuestPort(runtimeId: string, port: MessagePort): void;
+  detachGuestPort(runtimeId: string): void;
+  onDidDiagnostic: (listener: (diagnostic: unknown) => void) => () => void;
+}>('audio-control');
+
+function createFakeAudioWorklet() {
+  const channel = new MessageChannel();
+  const rpc = createRpc(channel.port1);
+  const diag = new Emitter<unknown>();
+  const openSessions = new Set<string>();
+  let guestPort: MessagePort | undefined;
+  rpc.register(audioControlService, {
+    openSession(init) {
+      openSessions.add(init.session);
+    },
+    closeSession(session) {
+      openSessions.delete(session);
+    },
+    setSessionVolume() {},
+    setMuted() {},
+    suspend() {},
+    resume() {},
+    attachGuestPort(_runtimeId, port) {
+      guestPort?.close();
+      guestPort = port;
+    },
+    detachGuestPort() {
+      guestPort?.close();
+      guestPort = undefined;
+    },
+    onDidDiagnostic: (listener) => {
+      const sub = diag.event(listener);
+      return () => sub.dispose();
+    },
+  });
+  return {
+    openSessions,
+    getAudioWorklet: async () =>
+      ({
+        port: channel.port2,
+        connect() {},
+        disconnect() {},
+      }) as unknown as AudioWorkletNode,
+    dispose() {
+      guestPort?.close();
+      rpc.dispose();
+      channel.port1.close();
+      channel.port2.close();
+      diag.dispose();
+    },
+  };
+}
+
+async function createTestHarness(
+  options: {
+    readonly withRunReset?: boolean;
+    readonly failStartAttempts?: number;
+    readonly readOnly?: boolean;
+  } = {},
+) {
+  const withRunReset = options.withRunReset ?? false;
+  let remainingStartFailures = options.failStartAttempts ?? 0;
+  const pkgChassis = await makeView3DPackage('demo:chassis', { withDeckBody: true });
+  const pkgBoard = await makeView3DPackage('demo:board', {
+    properties: { gain: { type: 'number', title: 'Gain', default: 1 } },
+  });
+  const byId = new Map<string, Record<string, Uint8Array>>([
+    [pkgChassis.lock.id, pkgChassis.files],
+    [pkgBoard.lock.id, pkgBoard.files],
+  ]);
+  const registry: DeviceRegistry = {
+    async open(lock): Promise<PackageFiles> {
+      const files = byId.get(lock.id);
+      if (files === undefined) throw new Error(`Missing ${lock.id}`);
+      return {
+        lock,
+        files: Object.fromEntries(
+          await Promise.all(
+            Object.entries(files).map(async ([p, bytes]) => [
+              p,
+              { size: bytes.length, integrity: await sha256(new TextDecoder().decode(bytes)) },
+            ]),
+          ),
+        ),
+        read: async (path) => {
+          const bytes = files[path];
+          if (bytes === undefined) throw new Error(`Missing file ${path}`);
+          return Uint8Array.from(bytes);
+        },
+      };
+    },
+  };
+
+  const document: Scene3DDocument = {
+    version: 2,
+    dependencies: {
+      'demo:chassis': {
+        version: pkgChassis.lock.version,
+        integrity: pkgChassis.lock.integrity,
+      },
+      'demo:board': {
+        version: pkgBoard.lock.version,
+        integrity: pkgBoard.lock.integrity,
+      },
+    },
+    instances: [
+      { id: CHASSIS_ID, device: 'demo:chassis', pose: IDENTITY },
+      {
+        id: BOARD_ID,
+        device: 'demo:board',
+        pose: { positionMm: [10, 20, 30], orientation: [0, 0, 0, 1] },
+      },
+    ],
+    mounts: [],
+    connections: [],
+  };
+
+  const initAudios: Array<{ readonly instance: string; readonly state: View3DAudioState }> = [];
+  (globalThis as { __micaLastInitAudio?: typeof initAudios }).__micaLastInitAudio = initAudios;
+
+  const runs: Array<{
+    readonly pause: ReturnType<typeof vi.fn>;
+    readonly resume: ReturnType<typeof vi.fn>;
+    readonly step: ReturnType<typeof vi.fn>;
+    readonly setTimeScale: ReturnType<typeof vi.fn>;
+    readonly reset: ReturnType<typeof vi.fn> | undefined;
+    readonly dispose: ReturnType<typeof vi.fn>;
+  }> = [];
+
+  const audioCtx = new FakeAudioContext();
+  const fakeWorklet = createFakeAudioWorklet();
+  const { host, docListeners } = createHostElement();
+  const workbench = await createScene3DWorkbench(host, {
+    document,
+    registry,
+    ...(options.readOnly === undefined ? {} : { readOnly: options.readOnly }),
+    loadModule: async (source) =>
+      import(
+        `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+      ) as Promise<View3DModule>,
+    audio: {
+      context: audioCtx as unknown as AudioContext,
+      getAudioWorklet: fakeWorklet.getAudioWorklet,
+    },
+    startRun: async (): Promise<Scene3DRun> => {
+      if (remainingStartFailures > 0) {
+        remainingStartFailures -= 1;
+        throw new Error('simulated startRun failure');
+      }
+      const pause = vi.fn(async () => undefined);
+      const resume = vi.fn(async () => undefined);
+      const step = vi.fn(async () => undefined);
+      const setTimeScale = vi.fn();
+      const reset = withRunReset ? vi.fn(async () => undefined) : undefined;
+      const dispose = vi.fn(async () => undefined);
+      runs.push({ pause, resume, step, setTimeScale, reset, dispose });
+      return {
+        getModel: () => undefined,
+        pause,
+        resume,
+        step,
+        setTimeScale,
+        ...(reset === undefined ? {} : { reset }),
+        dispose,
+      };
+    },
+  });
+
+  return { workbench, runs, initAudios, audioCtx, fakeWorklet, docListeners, document, registry };
+}
+
+describe('Scene3DWorkbench regression suite', () => {
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) {
+      cleanups.pop()!();
+    }
+    delete (globalThis as { __micaLastInitAudio?: unknown }).__micaLastInitAudio;
+  });
+
+  it('executes pose, mount, rename, property, physics, and paths commands with undo/redo and round-trip save', async () => {
+    const { workbench, fakeWorklet } = await createTestHarness();
+    cleanups.push(() => {
+      workbench.dispose();
+      fakeWorklet.dispose();
+    });
+
+    const movedPose: Scene3DPose = { positionMm: [40, 5, -15], orientation: [0, 0, 0, 1] };
+    await workbench.executeCommand('scene3d.setPose', { id: BOARD_ID, pose: movedPose });
+    expect(workbench.getDocument().instances.find((i) => i.id === BOARD_ID)?.pose).toEqual(
+      movedPose,
+    );
+    expect(workbench.getState().canUndo).toBe(true);
+
+    // Attach to fixed deck body and detach back to world
+    await workbench.executeCommand('scene3d.attach', {
+      child: BOARD_ID,
+      parent: { instance: CHASSIS_ID, body: 'deck' },
+      localPose: IDENTITY,
+    });
+    expect(workbench.getDocument().mounts).toHaveLength(1);
+    await workbench.executeCommand('scene3d.detach', { child: BOARD_ID });
+    expect(workbench.getDocument().mounts).toHaveLength(0);
+
+    // Rename validation & clear
+    await workbench.executeCommand('scene3d.rename', { instanceId: BOARD_ID, name: '  主控板  ' });
+    expect(workbench.getDocument().instances.find((i) => i.id === BOARD_ID)?.name).toBe('主控板');
+    await expect(
+      workbench.executeCommand('scene3d.rename', { instanceId: CHASSIS_ID, name: '主控板' }),
+    ).rejects.toThrow('已被其他器件使用');
+    await workbench.executeCommand('scene3d.rename', { instanceId: BOARD_ID, name: '  ' });
+    expect(workbench.getDocument().instances.find((i) => i.id === BOARD_ID)?.name).toBeUndefined();
+
+    // Property override
+    await workbench.executeCommand('scene3d.setProperty', {
+      instanceId: BOARD_ID,
+      key: 'gain',
+      value: 4,
+    });
+    expect(workbench.getDocument().instances.find((i) => i.id === BOARD_ID)?.properties).toEqual({
+      gain: 4,
+    });
+
+    // Physics set & clear
+    const physics: Scene3DPhysicsConfig = {
+      gravityMmS2: [0, -1620, 0],
+      ground: { enabled: true, yMm: 0, friction: [0.8], restitution: 0.1 },
+    };
+    await workbench.executeCommand('scene3d.setPhysics', { physics });
+    expect(workbench.getDocument().physics).toEqual(physics);
+
+    // Unified paths set & clear
+    const paths: readonly Scene3DPath[] = [
+      {
+        id: 'track-1',
+        kind: 'tape',
+        pointsMm: [
+          [-100, 0, 0],
+          [100, 0, 0],
+        ],
+        smooth: false,
+        magnetic: { channel: 'ac', currentA: 2.5 },
+      },
+      {
+        id: 'wall-1',
+        kind: 'wall',
+        pointsMm: [
+          [-50, 0, 80],
+          [50, 0, 80],
+        ],
+        heightMm: 100,
+        thicknessMm: 12,
+      },
+    ];
+    await workbench.executeCommand('scene3d.setPaths', { paths });
+    expect(workbench.getDocument().paths).toEqual(paths);
+
+    // Saved text re-opens cleanly via openScene3D
+    const saved = workbench.save();
+    const reopened = openScene3D(saved);
+    expect(reopened.ok).toBe(true);
+    if (reopened.ok) {
+      expect(reopened.document.paths).toEqual(paths);
+      expect(reopened.document.physics).toEqual(physics);
+    }
+
+    // Undo / redo clearing paths
+    await workbench.executeCommand('scene3d.setPaths', { paths: [] });
+    expect(workbench.getDocument().paths).toBeUndefined();
+    await workbench.undo();
+    expect(workbench.getDocument().paths).toEqual(paths);
+    await workbench.redo();
+    expect(workbench.getDocument().paths).toBeUndefined();
+  });
+
+  it('manages wires, colors, waypoints, and rejects invalid wiring edits', async () => {
+    const { workbench, fakeWorklet } = await createTestHarness();
+    cleanups.push(() => {
+      workbench.dispose();
+      fakeWorklet.dispose();
+    });
+
+    const wireId = await workbench.executeCommand('scene3d.connect', {
+      from: { instance: CHASSIS_ID, contact: 'chassis-a' },
+      to: { instance: BOARD_ID, contact: 'board-a' },
+      color: '#ff00aa',
+    });
+    expect(wireId).toMatch(WIRE_ID_PATTERN);
+    expect(workbench.getDocument().connections).toHaveLength(1);
+
+    await expect(
+      workbench.executeCommand('scene3d.connect', {
+        from: { instance: BOARD_ID, contact: 'board-a' },
+        to: { instance: CHASSIS_ID, contact: 'chassis-a' },
+      }),
+    ).rejects.toThrow('已经有导线');
+
+    await expect(
+      workbench.executeCommand('scene3d.connect', {
+        from: { instance: CHASSIS_ID, contact: 'chassis-a' },
+        to: { instance: CHASSIS_ID, contact: 'chassis-a' },
+      }),
+    ).rejects.toThrow('接到自身');
+
+    await expect(
+      workbench.executeCommand('scene3d.setWireColor', { id: wireId, color: 'not-hex' }),
+    ).rejects.toThrow('#RRGGBB');
+
+    await workbench.executeCommand('scene3d.setWireColor', { id: wireId });
+    expect(workbench.getDocument().connections[0]?.color).toBeUndefined();
+
+    await workbench.executeCommand('scene3d.addWaypoint', {
+      id: wireId,
+      positionMm: [5, 10, 15],
+    });
+    await workbench.executeCommand('scene3d.moveWaypoint', {
+      id: wireId,
+      index: 0,
+      positionMm: [6, 11, 16],
+    });
+    expect(workbench.getDocument().connections[0]?.waypoints).toEqual([
+      { positionMm: [6, 11, 16] },
+    ]);
+
+    await workbench.executeCommand('scene3d.removeWaypoint', { id: wireId, index: 0 });
+    expect(workbench.getDocument().connections[0]?.waypoints).toBeUndefined();
+
+    await workbench.executeCommand('scene3d.setWaypoints', {
+      id: wireId,
+      waypoints: [
+        [1, 2, 3],
+        [4, 5, 6],
+      ],
+    });
+    expect(workbench.getDocument().connections[0]?.waypoints).toHaveLength(2);
+    await workbench.executeCommand('scene3d.resetRoute', { id: wireId });
+    expect(workbench.getDocument().connections[0]?.waypoints).toBeUndefined();
+
+    await workbench.executeCommand('scene3d.disconnect', { id: wireId });
+    expect(workbench.getDocument().connections).toHaveLength(0);
+  });
+
+  it('enforces run-mode edit guards, synchronizes audio/pause/timeScale/restart, and disposes cleanly', async () => {
+    const { workbench, runs, initAudios, fakeWorklet } = await createTestHarness({
+      withRunReset: true,
+    });
+    cleanups.push(() => {
+      workbench.dispose();
+      fakeWorklet.dispose();
+    });
+
+    const failures: string[] = [];
+    const diagSub = workbench.onDidFailOperation((f) => failures.push(f.operation));
+
+    await workbench.executeCommand('simulation.start');
+    expect(workbench.getState().mode).toBe('run');
+    expect(initAudios.length).toBeGreaterThanOrEqual(2);
+    expect(runs).toHaveLength(1);
+
+    // Edit operations must fail in run mode
+    await expect(workbench.executeCommand('scene3d.setPaths', { paths: [] })).rejects.toThrow();
+    await expect(workbench.executeCommand('document.undo')).rejects.toThrow();
+    expect(failures).toEqual(['scene3d.setPaths', 'document.undo']);
+
+    // Pause / resume / step / timeScale / mute sync
+    await workbench.executeCommand('simulation.pause');
+    expect(workbench.getState().paused).toBe(true);
+    expect(runs[0]!.pause).toHaveBeenCalledOnce();
+    expect(workbench.audio.state).toBe('suspended');
+
+    await workbench.executeCommand('simulation.resume');
+    expect(workbench.getState().paused).toBe(false);
+    expect(runs[0]!.resume).toHaveBeenCalledOnce();
+
+    await workbench.executeCommand('simulation.step', { steps: 5 });
+    expect(workbench.getState().paused).toBe(true);
+    expect(runs[0]!.step).toHaveBeenCalledWith(5);
+
+    await workbench.executeCommand('simulation.setTimeScale', { timeScale: 0.25 });
+    expect(workbench.getState().timeScale).toBe(0.25);
+    expect(runs[0]!.setTimeScale).toHaveBeenCalledWith(0.25);
+    await expect(
+      workbench.executeCommand('simulation.setTimeScale', { timeScale: 0 }),
+    ).rejects.toThrow();
+
+    await workbench.executeCommand('scene3d.setMuted', { muted: true });
+    expect(workbench.getState().muted).toBe(true);
+    workbench.audio.setMuted(false);
+    expect(workbench.getState().muted).toBe(false);
+
+    // Resettable restart reuses existing run without recreating it
+    await workbench.executeCommand('simulation.restart');
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.reset).toHaveBeenCalledOnce();
+    expect(workbench.getState().paused).toBe(false);
+
+    // Stop exits run mode and disposes run
+    await workbench.executeCommand('simulation.stop');
+    expect(workbench.getState().mode).toBe('edit');
+    expect(runs[0]!.dispose).toHaveBeenCalledOnce();
+
+    // Unknown container check
+    await workbench.executeCommand('workbench.openContainer', { id: 'mica.inspector' });
+    expect(workbench.getState().activeContainer).toBe('mica.inspector');
+    await expect(
+      workbench.executeCommand('workbench.openContainer', { id: 'missing.panel' }),
+    ).rejects.toThrow('未知容器');
+    await workbench.executeCommand('workbench.closeContainer');
+    expect(workbench.getState().activeContainer).toBeUndefined();
+
+    diagSub.dispose();
+    const unmountsBefore = renderedNodes.unmountCount;
+    workbench.dispose();
+    fakeWorklet.dispose();
+    cleanups.pop();
+    expect(renderedNodes.unmountCount).toBe(unmountsBefore + 1);
+    expect(workbench.audio.state).toBe('unavailable');
+    await expect(workbench.executeCommand('simulation.start')).rejects.toThrow('工作台已关闭');
+  });
+
+  it('survives 10 run/restart/stop cycles with zero leaked runs or audio sessions', async () => {
+    const { workbench, runs, fakeWorklet, docListeners } = await createTestHarness({
+      withRunReset: false,
+    });
+    cleanups.push(() => {
+      workbench.dispose();
+      fakeWorklet.dispose();
+    });
+
+    expect(docListeners.get('pointerdown')?.size).toBe(1);
+
+    for (let cycle = 0; cycle < 10; cycle += 1) {
+      await workbench.executeCommand('simulation.start');
+      expect(workbench.getState().mode).toBe('run');
+      await workbench.executeCommand('simulation.pause');
+      await workbench.executeCommand('simulation.resume');
+      await workbench.executeCommand('simulation.restart');
+      expect(workbench.getState().mode).toBe('run');
+      expect(workbench.getState().paused).toBe(false);
+      await workbench.executeCommand('simulation.stop');
+      expect(workbench.getState().mode).toBe('edit');
+    }
+
+    // Wait one macrotask so async closeSession RPC drains.
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    expect(runs).toHaveLength(20);
+    for (const run of runs) {
+      expect(run.dispose).toHaveBeenCalledOnce();
+    }
+    expect(fakeWorklet.openSessions.size).toBe(0);
+
+    workbench.dispose();
+    fakeWorklet.dispose();
+    cleanups.pop();
+    expect(docListeners.get('pointerdown')?.size ?? 0).toBe(0);
+  });
+
+  it('recovers cleanly from failed startRun and cleans up listeners on startup error', async () => {
+    const { workbench, runs, fakeWorklet, document, registry, docListeners } =
+      await createTestHarness({ failStartAttempts: 1 });
+    cleanups.push(() => {
+      workbench.dispose();
+      fakeWorklet.dispose();
+    });
+
+    await expect(workbench.executeCommand('simulation.start')).rejects.toThrow(
+      'simulated startRun failure',
+    );
+    expect(workbench.getState().mode).toBe('edit');
+    expect(workbench.getState().busy).toBe(false);
+    expect(workbench.audio.state).toBe('suspended');
+    expect(runs).toHaveLength(0);
+
+    await workbench.executeCommand('simulation.start');
+    expect(workbench.getState().mode).toBe('run');
+    expect(runs).toHaveLength(1);
+    await workbench.executeCommand('simulation.stop');
+
+    const brokenHost = createHostElement();
+    const brokenWorklet = createFakeAudioWorklet();
+    await expect(
+      createScene3DWorkbench(brokenHost.host, {
+        document: {
+          ...document,
+          instances: [{ id: 'bad', device: 'missing:device', pose: IDENTITY }],
+        },
+        registry,
+        loadModule: async () => ({ create: () => ({}) }),
+        audio: {
+          context: new FakeAudioContext() as unknown as AudioContext,
+          getAudioWorklet: brokenWorklet.getAudioWorklet,
+        },
+      }),
+    ).rejects.toThrow();
+    expect(brokenHost.docListeners.get('pointerdown')?.size ?? 0).toBe(0);
+    brokenWorklet.dispose();
+    expect(docListeners.get('pointerdown')?.size).toBe(1);
+  });
+
+  it('supports selection, theme APIs, and enforces readOnly restrictions', async () => {
+    const { workbench, fakeWorklet } = await createTestHarness({ readOnly: true });
+    cleanups.push(() => {
+      workbench.dispose();
+      fakeWorklet.dispose();
+    });
+
+    expect(workbench.getState().readOnly).toBe(true);
+    expect(workbench.contextKeys.getValue('document.editable')).toBe(false);
+
+    const selections: Array<readonly string[]> = [];
+    const sub = workbench.onDidChangeSelection((ids) => selections.push(ids));
+    expect(workbench.getSelection()).toEqual([]);
+
+    workbench.setSelection([BOARD_ID]);
+    expect(workbench.getSelection()).toEqual([BOARD_ID]);
+    expect(workbench.contextKeys.getValue('selection.count')).toBe(1);
+
+    await workbench.executeCommand('scene3d.select', { ids: [CHASSIS_ID] });
+    expect(workbench.getSelection()).toEqual([CHASSIS_ID]);
+
+    workbench.setSelection([]);
+    expect(workbench.getSelection()).toEqual([]);
+    expect(workbench.contextKeys.getValue('selection.count')).toBe(0);
+    expect(selections).toEqual([[BOARD_ID], [CHASSIS_ID], []]);
+    sub.dispose();
+
+    expect(workbench.getTheme()).toEqual({ appearance: 'dark', colors: {} });
+    workbench.setTheme('light');
+    expect(workbench.getTheme()).toEqual({ appearance: 'light', colors: {} });
+    workbench.setTheme({ appearance: 'dark', colors: { accent: '#ff0000' } });
+    expect(workbench.getTheme()).toEqual({
+      appearance: 'dark',
+      colors: { accent: '#ff0000' },
+    });
+
+    await expect(
+      workbench.executeCommand('scene3d.rename', { instanceId: BOARD_ID, name: 'Blocked' }),
+    ).rejects.toThrow('只读模式下不可编辑场景');
+    await expect(
+      workbench.executeCommand('scene3d.setPose', { id: BOARD_ID, pose: IDENTITY }),
+    ).rejects.toThrow('只读模式下不可编辑场景');
+    await expect(
+      workbench.executeCommand('scene3d.setTool', { tool: 'translate' }),
+    ).rejects.toThrow('只读模式下不可编辑场景');
+    await expect(workbench.executeCommand('document.undo')).rejects.toThrow(
+      '只读模式下不可编辑场景',
+    );
+    expect(() => workbench.undo()).toThrow('只读模式下不可编辑场景');
+
+    // Read-only mode still permits simulation and camera commands
+    await workbench.executeCommand('scene3d.setTool', { tool: 'select' });
+    await workbench.executeCommand('simulation.start');
+    expect(workbench.getState().mode).toBe('run');
+    await workbench.executeCommand('simulation.stop');
+    expect(workbench.getState().mode).toBe('edit');
+  });
+});

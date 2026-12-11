@@ -40,6 +40,7 @@ import {
   reconcilePromotions,
   resolveBatchDirectConflicts,
 } from './marks';
+import { hasActiveDebugTranslateHint } from './debug';
 import {
   commitDirectTranslation,
   ensureDirectSession,
@@ -403,6 +404,14 @@ export function translateBlock(
         code,
         codeBase: codeRegion?.base ?? 0,
         codeVersion: jit.instance.codeVersion(codeMemory),
+        ...(hasActiveDebugTranslateHint(jit.debug)
+          ? {
+              debug: Object.freeze({
+                singleInstruction: jit.debug.stepMode === 'instruction',
+                breakpoints: jit.debug.breakpoints,
+              }),
+            }
+          : {}),
         ...(loadFunctionGroups === undefined
           ? {}
           : {
