@@ -1,5 +1,11 @@
 # @mica-js/document
 
+## 0.9.0
+
+### Minor Changes
+
+- 9aa3161: 发布 `@mica-js/document/scene-3d` 的物理配置解析与路径采样 API，并同步更新 3D 编辑器和 MuJoCo Worker 对文档包的精确依赖，修复消费端 ESM 导入及生产构建的缺失导出错误。
+
 ## 0.8.0
 
 ### Minor Changes
