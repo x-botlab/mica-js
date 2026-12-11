@@ -1,5 +1,12 @@
 # @mica-js/widget
 
+## 0.6.5
+
+### Patch Changes
+
+- Updated dependencies [9aa3161]
+  - @mica-js/document@0.9.0
+
 ## 0.6.4
 
 ### Patch Changes
