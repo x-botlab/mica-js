@@ -687,4 +687,83 @@ describe('two-tier Direct promotion', () => {
       first.dispose();
     }
   });
+
+  it('issue #424: syncs external instance.states.set writes into directBank after start process binds direct bank', () => {
+    const runCase = (execution: 'throughput' | 'precise', wasmShards: boolean): number => {
+      const builder = createDeviceBuilder({ name: 'Issue424Cpu' });
+      builder.memory({ name: 'code', length: 16 });
+      for (const name of ['pc', 'r0', 'r1', 'r2', 'apsr']) {
+        builder.state({ name, type: types.number, initial: 0 });
+      }
+      builder.start((b) => {
+        b.writeState('pc', b.constant(types.number, 0));
+      });
+      const translate: JitTranslate = ({ pc }, block) => {
+        if (pc === 0) {
+          block.instruction({ pc: 0, nextPc: 4 }, (b) => {
+            const left = b.bitOr(b.readState('r1', types.number), b.constant(types.number, 0));
+            const right = b.bitOr(b.readState('r2', types.number), b.constant(types.number, 0));
+            const sum = b.add(left, right);
+            const high = b.greaterThan(sum, b.constant(types.number, 0x7fffffff));
+            const low = b.lessThan(sum, b.constant(types.number, -0x80000000));
+            const saturated = b.select(
+              types.number,
+              high,
+              (inner) => inner.constant(types.number, 0x7fffffff),
+              (inner) =>
+                inner.select(
+                  types.number,
+                  low,
+                  (lowBody) => lowBody.constant(types.number, 0x80000000),
+                  () => sum,
+                ),
+            );
+            b.writeState('r0', b.shiftRightUnsigned(saturated, b.constant(types.number, 0)));
+            b.elapse(1);
+          });
+        } else {
+          block.instruction({ pc, nextPc: pc }, (b) => {
+            b.elapse(1);
+          });
+        }
+        return block.finish();
+      };
+      const library = createDeviceLibrary([
+        {
+          id: 'Issue424Cpu',
+          model: builder.finish(),
+          create: (context) => {
+            const registration = context.attachJit({
+              entry: 'Issue424Cpu',
+              code: 'code',
+              pc: 'pc',
+              translate,
+            });
+            context.loadBytes('code', new Uint8Array([1, 2, 3, 4]));
+            return { sync() {}, dispose: () => registration.dispose() };
+          },
+        },
+      ]);
+      const board = createBoard(
+        library,
+        { instances: [{ id: 'cpu', type: 'Issue424Cpu' }], nets: [] },
+        { execution, wasmShards },
+      );
+      try {
+        const instance = (board as unknown as { instances: readonly Instance[] }).instances[0]!;
+        board.runUntil(0);
+        instance.states.set('pc', 0);
+        instance.states.set('r1', 0x100);
+        instance.states.set('r2', 2);
+        board.runUntil(2);
+        return instance.states.get('r0') as number;
+      } finally {
+        board.dispose();
+      }
+    };
+
+    expect(runCase('precise', false)).toBe(258);
+    expect(runCase('throughput', false)).toBe(258);
+    expect(runCase('throughput', true)).toBe(258);
+  });
 });

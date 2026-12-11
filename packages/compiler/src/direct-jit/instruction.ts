@@ -25,6 +25,7 @@ import {
   OUTLINE_MIN_LINES,
   OUTLINE_MIN_RATIO,
   afterString,
+  appendLines,
   binary,
   comparisons,
   constantsOf,
@@ -91,6 +92,8 @@ const BARRIER_DEFERRABLE_OPS = new Set<OperationIR['kind']>([
   'combineIntents',
   'parameter',
 ]);
+
+const supportedLocalKinds = new Set(['number', 'bool', 'sample', 'intent', 'optional', 'enum']);
 
 export type ResolveFunction = (name: string) => {
   readonly target: string;
@@ -197,7 +200,7 @@ export class Instruction {
     const result: string[] = [];
     for (let i = start; i < end; i++) {
       const parts = indexed.get(i);
-      if (parts) result.push(...state.render(parts, this));
+      if (parts) appendLines(result, state.render(parts, this));
       else result.push(lines[i]!);
     }
     return result;
@@ -336,8 +339,6 @@ export class Instruction {
         this.prefix,
       );
       this.flushPendingBarriers(this.prefix);
-      // Loops in instructions use special publication fences; decline them in helpers.
-      if (this.isolated) throw unsupported;
       this.compact();
       const params = fn.params.map((_, index) => `a${index}`);
       const lines = [...functionPrelude(this.slots, this.prefix), ...this.prefix];
@@ -733,24 +734,23 @@ export class Instruction {
     for (const { start, end } of outlineBranches.sort((a, b) => a.start - b.start)) {
       if (start < cursor) continue;
       const name = `outlined${helpers.length}`;
-      lines.push(...this.render(this.prefix, state, cursor, start));
+      appendLines(lines, this.render(this.prefix, state, cursor, start));
       const call = `${name}(${params});`;
       if (slots) {
-        lines.push(...(state?.call(`const result = ${call}`) ?? [`const result = ${call}`]));
+        appendLines(lines, state?.call(`const result = ${call}`) ?? [`const result = ${call}`]);
         this.slots.forEach((slot, index) => lines.push(`${slot} = result[${index}];`));
-      } else lines.push(...(state?.call(call) ?? [call]));
+      } else appendLines(lines, state?.call(call) ?? [call]);
       // Compact slot names are already fixed. Pass them by value and copy them back
       // on normal return. State and memory banks (including dirty masks) are shared
       // directly, so completed writes remain visible if the helper throws.
-      helpers.push([
-        `function ${name}(${params}) {`,
-        ...this.prefix.slice(start, end),
-        ...(slots ? [`return [${slots}];`] : []),
-        '}',
-      ]);
+      const helperLines = [`function ${name}(${params}) {`];
+      for (let i = start; i < end; i++) helperLines.push(this.prefix[i]!);
+      if (slots) helperLines.push(`return [${slots}];`);
+      helperLines.push('}');
+      helpers.push(helperLines);
       cursor = end;
     }
-    lines.push(...this.render(this.prefix, state, cursor));
+    appendLines(lines, this.render(this.prefix, state, cursor));
     return lines;
   }
 
@@ -1113,6 +1113,8 @@ export class Instruction {
         const slot = this.locals.get(operation.local);
         if (slot === undefined) return false;
         if (this.booleanLocals.has(operation.local)) this.booleanResults.add(operation.result);
+        if (referenceResults.has(operation.type.kind)) this.references.add(operation.result);
+        if (operation.type.kind === 'intent') this.intentResults.add(operation.result);
         this.values.set(operation.result, slot);
         this.foldedOperations++;
         return true;
@@ -1528,6 +1530,8 @@ export class Instruction {
         const slot = this.locals.get(operation.local);
         if (!slot) return false;
         if (this.booleanLocals.has(operation.local)) this.booleanResults.add(operation.result);
+        if (referenceResults.has(operation.type.kind)) this.references.add(operation.result);
+        if (operation.type.kind === 'intent') this.intentResults.add(operation.result);
         values.set(operation.result, slot);
         return true;
       }
@@ -1764,6 +1768,7 @@ export class Instruction {
       if (kind !== 'number' && kind !== 'bool') {
         const allowed =
           wideResults.has(operation.kind) ||
+          (operation.kind === 'localRead' && supportedLocalKinds.has(kind)) ||
           (kind === 'enum' &&
             (operation.kind === 'callValue' ||
               operation.kind === 'parameter' ||
@@ -1973,7 +1978,8 @@ export class Instruction {
               Number.isInteger(rightFold) &&
               rightFold >= 0 &&
               rightFold <= 0x7fffffff) ||
-            (this.uint32Results.has(operation.left) && this.uint32Results.has(operation.right))
+            (this.uint32Results.has(operation.left) && this.int32Results.has(operation.left)) ||
+            (this.uint32Results.has(operation.right) && this.int32Results.has(operation.right))
           ) {
             this.uint32Results.add(operation.result);
           }
@@ -2150,7 +2156,7 @@ export class Instruction {
         break;
       }
       case 'local': {
-        if (operation.type.kind !== 'number' && operation.type.kind !== 'bool') throw unsupported;
+        if (!supportedLocalKinds.has(operation.type.kind)) throw unsupported;
         const slot = this.slot();
         this.locals.set(operation.local, slot);
         if (
@@ -2167,6 +2173,8 @@ export class Instruction {
         const slot = this.locals.get(operation.local);
         if (!slot) throw unsupported;
         if (this.booleanLocals.has(operation.local)) this.booleanResults.add(operation.result);
+        if (referenceResults.has(operation.type.kind)) this.references.add(operation.result);
+        if (operation.type.kind === 'intent') this.intentResults.add(operation.result);
         assign(slot);
         break;
       }
@@ -2420,6 +2428,7 @@ export class Instruction {
         this.region(operation.test.body, lines, { slot: condition, label });
         lines.push('}', `if (!${guard(condition)}) break;`);
         this.region(operation.body, lines);
+        this.flushPendingBarriers(lines);
         this.dirtyStates.clear();
         this.checkedBarrierStates.clear();
         (this.backedges ??= []).push({ lines, head, tail: lines.length });
@@ -2814,6 +2823,7 @@ export class Instruction {
         if (kind !== 'number' && kind !== 'bool') {
           const allowed =
             wideResults.has(op.kind) ||
+            (op.kind === 'localRead' && supportedLocalKinds.has(kind)) ||
             (op.kind === 'constant' && (kind === 'string' || kind === 'enum' || kind === 'bytes'));
           if (!allowed) throw unsupported;
         }

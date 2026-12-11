@@ -259,6 +259,12 @@ export const helpers = Object.freeze({
 
 export const unsupported = Symbol('unsupported direct instruction');
 
+export function appendLines<T>(target: T[], items: readonly T[]): void {
+  for (let i = 0; i < items.length; i++) {
+    target.push(items[i]!);
+  }
+}
+
 export function constantsOf(body: RegionIR): ReadonlyMap<number, Primitive> {
   return shapeOf(body).constants;
 }

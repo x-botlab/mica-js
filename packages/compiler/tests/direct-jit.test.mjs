@@ -7764,7 +7764,14 @@ test('binding.constants folds const reads in instructions and functions and keys
       operations: [
         { kind: 'parameter', index: 0, result: 0, type: { kind: 'number' } },
         { kind: 'read', resource: 'const', name: 'kMul', result: 1, type: { kind: 'number' } },
-        { kind: 'binary', operator: 'multiply', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+        {
+          kind: 'binary',
+          operator: 'multiply',
+          left: 0,
+          right: 1,
+          result: 2,
+          type: { kind: 'number' },
+        },
         { kind: 'returnValue', value: 2 },
       ],
     },
@@ -7783,7 +7790,14 @@ test('binding.constants folds const reads in instructions and functions and keys
   const artifact = compileDirectJit.createArtifactCache();
   const functions = new Map([['addScaled', addScaled]]);
   const s1 = compileDirectJit.createSession(
-    { ...binding, functions, constants: new Map([['kBias', 10], ['kMul', 3]]) },
+    {
+      ...binding,
+      functions,
+      constants: new Map([
+        ['kBias', 10],
+        ['kMul', 3],
+      ]),
+    },
     compileDirectJit.createCache(),
     artifact,
   );
@@ -7796,7 +7810,14 @@ test('binding.constants folds const reads in instructions and functions and keys
   assert.equal(s1.stats().routes, 1);
 
   const s2 = compileDirectJit.createSession(
-    { ...binding, functions, constants: new Map([['kBias', 20], ['kMul', 5]]) },
+    {
+      ...binding,
+      functions,
+      constants: new Map([
+        ['kBias', 20],
+        ['kMul', 5],
+      ]),
+    },
     compileDirectJit.createCache(),
     artifact,
   );
@@ -7808,7 +7829,14 @@ test('binding.constants folds const reads in instructions and functions and keys
   assert.equal(f2.states[stateNames.indexOf('y')], 40);
 
   const s3 = compileDirectJit.createSession(
-    { ...binding, functions, constants: new Map([['kBias', 20], ['kMul', 5]]) },
+    {
+      ...binding,
+      functions,
+      constants: new Map([
+        ['kBias', 20],
+        ['kMul', 5],
+      ]),
+    },
     compileDirectJit.createCache(),
     artifact,
   );
@@ -7901,13 +7929,23 @@ test('Direct JIT compiles functions with enum parameters and return values', () 
     condition: isFast,
     yes: {
       operations: [
-        { kind: 'constant', result: 200, type: { kind: 'number' }, constant: { kind: 'number', value: 100 } },
+        {
+          kind: 'constant',
+          result: 200,
+          type: { kind: 'number' },
+          constant: { kind: 'number', value: 100 },
+        },
         { kind: 'write', resource: 'state', name: 'marker', value: 200 },
       ],
     },
     no: {
       operations: [
-        { kind: 'constant', result: 201, type: { kind: 'number' }, constant: { kind: 'number', value: 200 } },
+        {
+          kind: 'constant',
+          result: 201,
+          type: { kind: 'number' },
+          constant: { kind: 'number', value: 200 },
+        },
         { kind: 'write', resource: 'state', name: 'marker', value: 201 },
       ],
     },
@@ -7991,5 +8029,412 @@ test('multiple concurrent internal traces share one resident shard and dispose i
   assert.equal(seenA.length, seenACount);
   assert.equal(seenB.length, seenBCount);
   assert.equal(f3.states[1], 3);
+  session.dispose();
+});
+
+test('issue #434: bitAnd with 0xffffffff on high-bit uint32 preserves >>> 0 in Direct JIT instructions and helpers', () => {
+  const helper = {
+    kind: 'function',
+    name: 'timDistance',
+    params: [],
+    returns: { kind: 'number' },
+    pure: false,
+    body: {
+      operations: [
+        {
+          kind: 'constant',
+          result: 0,
+          type: { kind: 'number' },
+          constant: { kind: 'number', value: 0 },
+        },
+        {
+          kind: 'constant',
+          result: 1,
+          type: { kind: 'number' },
+          constant: { kind: 'number', value: 4 },
+        },
+        { kind: 'load32le', result: 2, type: { kind: 'number' }, memory: ram, offset: 0 },
+        { kind: 'load32le', result: 3, type: { kind: 'number' }, memory: ram, offset: 1 },
+        {
+          kind: 'constant',
+          result: 4,
+          type: { kind: 'number' },
+          constant: { kind: 'number', value: 0xffffffff },
+        },
+        {
+          kind: 'binary',
+          result: 5,
+          type: { kind: 'number' },
+          operator: 'bitAnd',
+          left: 2,
+          right: 4,
+        },
+        {
+          kind: 'binary',
+          result: 6,
+          type: { kind: 'number' },
+          operator: 'shiftRightUnsigned',
+          left: 5,
+          right: 0,
+        },
+        {
+          kind: 'binary',
+          result: 7,
+          type: { kind: 'number' },
+          operator: 'bitAnd',
+          left: 3,
+          right: 4,
+        },
+        {
+          kind: 'binary',
+          result: 8,
+          type: { kind: 'number' },
+          operator: 'shiftRightUnsigned',
+          left: 7,
+          right: 0,
+        },
+        {
+          kind: 'binary',
+          result: 9,
+          type: { kind: 'number' },
+          operator: 'subtract',
+          left: 8,
+          right: 6,
+        },
+        { kind: 'returnValue', value: 9 },
+      ],
+    },
+  };
+
+  const inst = builder();
+  const c0 = inst.constant(0);
+  const c4 = inst.constant(4);
+  const cMask = inst.constant(0xffffffff);
+  const cnt = inst.value({ kind: 'load32le', memory: ram, offset: c0 });
+  const arr = inst.value({ kind: 'load32le', memory: ram, offset: c4 });
+  const maskedCnt = inst.binary('bitAnd', cnt, cMask);
+  const u32Cnt = inst.binary('shiftRightUnsigned', maskedCnt, c0);
+  const maskedArr = inst.binary('bitAnd', arr, cMask);
+  const u32Arr = inst.binary('shiftRightUnsigned', maskedArr, c0);
+  const diff = inst.binary('subtract', u32Arr, u32Cnt);
+  inst.write('x', diff);
+  const helperDiff = inst.value({ kind: 'callValue', name: 'timDistance', args: [] });
+  inst.write('y', helperDiff);
+  inst.delay(1);
+
+  const session = compileDirectJit.createSession(
+    { ...binding, functions: new Map([['timDistance', helper]]) },
+    compileDirectJit.createCache(),
+  );
+  session.add([inst.instruction(0, 2)]);
+  const f = frame(session, undefined, new Array(8).fill(0));
+  const view = new DataView(f.memories[0].buffer);
+  view.setUint32(0, 0xfffffffe, true);
+  view.setUint32(4, 0xffffffff, true);
+  assert.equal(session.run(f, 1), 'deadline');
+  assert.equal(f.states[1], 1);
+  assert.equal(f.states[2], 1);
+
+  // Also ensure 0xfffffff0 - 0xfffffffe handles bit-31 operands without negative wrap.
+  view.setUint32(0, 0xfffffff0, true);
+  view.setUint32(4, 0xfffffffe, true);
+  f.states[0] = 0;
+  assert.equal(session.run(f, 2), 'deadline');
+  assert.equal(f.states[1], 14);
+  assert.equal(f.states[2], 14);
+  session.dispose();
+});
+
+test('issue #435: residentShardProgram, stagedEntryProgram, and outlinePrefix handle >130k emitted lines without stack overflow', () => {
+  const b = builder();
+  const flagVal = b.read('flag', 'bool');
+
+  const noOps = [];
+  let nid = 0;
+  const nConst = (val) => {
+    const result = 1000 + nid++;
+    noOps.push({
+      kind: 'constant',
+      result,
+      type: { kind: 'number' },
+      constant: { kind: 'number', value: val },
+    });
+    return result;
+  };
+  const off = nConst(0);
+  const byteVal = nConst(42);
+  // 45_000 store8 operations emit 135_000 JS lines (> V8 function argument limit).
+  for (let i = 0; i < 45_000; i++) {
+    noOps.push({ kind: 'store8', memory: ram, offset: off, value: byteVal });
+  }
+  const yesOps = [
+    {
+      kind: 'constant',
+      result: 200_000,
+      type: { kind: 'number' },
+      constant: { kind: 'number', value: 7 },
+    },
+    { kind: 'write', name: 'x', value: 200_000 },
+  ];
+  b.operations.push({
+    kind: 'if',
+    condition: flagVal,
+    yes: { operations: yesOps },
+    no: { operations: noOps },
+  });
+  b.delay(0);
+
+  const largeInst = b.instruction(0, 2);
+  const follow = builder();
+  follow.write('y', follow.constant(2));
+  follow.delay(1);
+  const followInst = follow.instruction(2, 2);
+
+  // 1) residentShardProgram + outlinePrefix (>130k outlined lines)
+  const residentSession = compileDirectJit.createSession(binding, compileDirectJit.createCache());
+  residentSession.add([largeInst, followInst]);
+  const fResident = frame(residentSession, [0, 0, 0, true, 0, 0], [0, 0, 0]);
+  assert.equal(residentSession.run(fResident, 1), 'deadline');
+  assert.equal(fResident.states[1], 7);
+  assert.equal(fResident.states[2], 2);
+
+  const fOutlined = frame(residentSession, [0, 0, 0, false, 0, 0], [0, 0, 0]);
+  assert.equal(residentSession.run(fOutlined, 1), 'deadline');
+  assert.equal(fOutlined.memories[0][0], 42);
+  assert.equal(fOutlined.states[2], 2);
+  residentSession.dispose();
+
+  // 2) stagedEntryProgram (single entry with deferShardPacking: true)
+  const stagedSession = compileDirectJit.createSession(
+    { ...binding, deferShardPacking: true },
+    compileDirectJit.createCache(),
+  );
+  stagedSession.add([largeInst]);
+  stagedSession.add([followInst]);
+  const fStaged = frame(stagedSession, [0, 0, 0, false, 0, 0], [0, 0, 0]);
+  assert.equal(stagedSession.run(fStaged, 1), 'deadline');
+  assert.equal(fStaged.memories[0][0], 42);
+  assert.equal(fStaged.states[2], 2);
+  stagedSession.dispose();
+});
+
+test('Direct JIT compiles helpers containing while loops with exact interpreted parity', () => {
+  let id = 0;
+  const nVal = { kind: 'parameter', index: 0, result: id++, type: { kind: 'number' } };
+  const zero = {
+    kind: 'constant',
+    constant: { kind: 'number', value: 0 },
+    result: id++,
+    type: { kind: 'number' },
+  };
+  const one = {
+    kind: 'constant',
+    constant: { kind: 'number', value: 1 },
+    result: id++,
+    type: { kind: 'number' },
+  };
+  const iReadTest = { kind: 'localRead', local: 0, result: id++, type: { kind: 'number' } };
+  const condVal = {
+    kind: 'binary',
+    operator: 'lessThan',
+    left: iReadTest.result,
+    right: nVal.result,
+    result: id++,
+    type: { kind: 'bool' },
+  };
+  const iReadBody = { kind: 'localRead', local: 0, result: id++, type: { kind: 'number' } };
+  const yRead = {
+    kind: 'read',
+    resource: 'state',
+    name: 'y',
+    result: id++,
+    type: { kind: 'number' },
+  };
+  const inc1 = {
+    kind: 'binary',
+    operator: 'add',
+    left: iReadBody.result,
+    right: one.result,
+    result: id++,
+    type: { kind: 'number' },
+  };
+  const yNext = {
+    kind: 'binary',
+    operator: 'add',
+    left: yRead.result,
+    right: inc1.result,
+    result: id++,
+    type: { kind: 'number' },
+  };
+  const iNext = {
+    kind: 'binary',
+    operator: 'add',
+    left: iReadBody.result,
+    right: one.result,
+    result: id++,
+    type: { kind: 'number' },
+  };
+  const retRead = {
+    kind: 'read',
+    resource: 'state',
+    name: 'y',
+    result: id,
+    type: { kind: 'number' },
+  };
+
+  const helperFn = {
+    params: [{ name: 'n', type: { kind: 'number' } }],
+    returns: { kind: 'number' },
+    body: {
+      operations: [
+        nVal,
+        zero,
+        one,
+        { kind: 'local', local: 0, type: { kind: 'number' }, initial: zero.result },
+        {
+          kind: 'while',
+          test: {
+            type: { kind: 'bool' },
+            body: {
+              operations: [iReadTest, condVal, { kind: 'yield', value: condVal.result }],
+            },
+          },
+          body: {
+            operations: [
+              iReadBody,
+              yRead,
+              inc1,
+              yNext,
+              { kind: 'write', name: 'y', value: yNext.result },
+              { kind: 'store8', memory: ram, offset: iReadBody.result, value: inc1.result },
+              iNext,
+              { kind: 'localWrite', local: 0, value: iNext.result },
+            ],
+          },
+        },
+        retRead,
+        { kind: 'returnValue', value: retRead.result },
+      ],
+    },
+  };
+
+  const caller = builder();
+  const arg = caller.constant(4);
+  const res = caller.value({
+    kind: 'callValue',
+    name: 'sumSteps',
+    args: [{ kind: 'value', value: arg }],
+  });
+  caller.write('x', res);
+  caller.delay(1);
+
+  const session = compileDirectJit.createSession({
+    ...binding,
+    functions: new Map([['sumSteps', helperFn]]),
+  });
+  const sources = captureFactories(() => session.add([caller.instruction(0, 99)]));
+  const helperSrc = sources.find((s) => s.includes('return function(F,a0)'));
+  assert.ok(helperSrc, 'while helper should compile directly to JS helper function');
+
+  const f = frame(session, [0, 0, 10, true, 0, 0], [0, 0, 0, 0, 0]);
+  f.blockedStates = [1 << stateNames.indexOf('y')];
+  assert.equal(session.run(f, 5), 'invalidated');
+  assert.equal(f.states[stateNames.indexOf('x')], 20);
+  assert.equal(f.states[stateNames.indexOf('y')], 20);
+  assert.deepEqual([...f.memories[0].slice(0, 4)], [1, 2, 3, 4]);
+  assert.equal(f.publishPending, true);
+  session.dispose();
+});
+
+test('Direct JIT supports sample, intent, optional, and enum locals with reference parity', () => {
+  const b = builder();
+  const sampleVal = b.value({ kind: 'readSample', pin: { kind: 'pin', name: 'p1' } }, 'sample');
+  b.operations.push({ kind: 'local', local: 0, type: { kind: 'sample' }, initial: sampleVal });
+  const sampleRead = b.value({ kind: 'localRead', local: 0 }, 'sample');
+  const levelStr = b.value({ kind: 'field', value: sampleRead, field: 'level' }, 'string');
+  const highStr = b.value(
+    { kind: 'constant', constant: { kind: 'string', value: 'high' } },
+    'string',
+  );
+  const levelHigh = b.binary('equal', levelStr, highStr, 'bool');
+
+  const resA = b.value(
+    { kind: 'resistor', to: { kind: 'pin', name: 'p2' }, resistance: b.constant(100) },
+    'intent',
+  );
+  const resB = b.value({ kind: 'combineIntents', values: [] }, 'intent');
+  b.operations.push({ kind: 'local', local: 1, type: { kind: 'intent' }, initial: resA });
+  const intentFirst = b.value({ kind: 'localRead', local: 1 }, 'intent');
+  const intentSame = b.binary('equal', intentFirst, resA, 'bool');
+  b.operations.push({ kind: 'localWrite', local: 1, value: resB });
+  const intentSecond = b.value({ kind: 'localRead', local: 1 }, 'intent');
+  const intentDiff = b.binary('equal', intentSecond, resA, 'bool');
+  b.operations.push({ kind: 'writeIntent', pin: { kind: 'pin', name: 'p2' }, value: intentSecond });
+
+  const optNone = b.value({ kind: 'field', value: sampleRead, field: 'empty' }, 'optional');
+  const optVal = b.value({ kind: 'optional', value: b.constant(11) }, 'optional');
+  b.operations.push({ kind: 'local', local: 2, type: { kind: 'optional' }, initial: optNone });
+  const optFirst = b.value({ kind: 'localRead', local: 2 }, 'optional');
+  const wasNone = b.value({ kind: 'isNone', value: optFirst }, 'bool');
+  b.operations.push({ kind: 'localWrite', local: 2, value: optVal });
+  const optSecond = b.value({ kind: 'localRead', local: 2 }, 'optional');
+  const optEq = b.binary('equal', optSecond, optVal, 'bool');
+  const unpacked = b.value({ kind: 'nonNull', value: optSecond }, 'number');
+
+  const modeFast = b.value(
+    { kind: 'constant', constant: { kind: 'enum', name: 'Mode', member: 'Fast' } },
+    'enum',
+  );
+  b.operations.push({ kind: 'local', local: 3, type: { kind: 'enum' }, initial: modeFast });
+  const modeRead = b.value({ kind: 'localRead', local: 3 }, 'enum');
+  b.write('marker', modeRead);
+  b.write('x', unpacked);
+  b.write(
+    'flag',
+    b.binary(
+      'equal',
+      b.binary('equal', levelHigh, intentSame, 'bool'),
+      b.binary('equal', wasNone, optEq, 'bool'),
+      'bool',
+    ),
+  );
+  b.write('y', b.binary('equal', intentDiff, b.constant(false), 'bool'));
+  b.delay(1);
+
+  const instructions = [b.instruction(0, 99)];
+  const session = compileDirectJit.createSession(hostBinding, compileDirectJit.createCache());
+  session.add(instructions);
+  assert.equal(
+    session.stats().routes,
+    1,
+    'instruction with non-scalar locals should compile directly',
+  );
+
+  const f = frame(session, [0, 0, false, false, 0, 0]);
+  const jitRecorder = hostRecorder(() => f.time);
+  f.host = jitRecorder;
+  const reference = generic(instructions, f.states, f.memories, (machine) =>
+    hostRecorder(() => machine.time),
+  );
+  assert.equal(session.run(f, 5), 'untranslated');
+  assert.equal(reference.run(5), 'fallback');
+  assert.deepEqual(f.states, reference.states);
+  assert.deepEqual(jitRecorder.entries, reference.log);
+
+  const pair = duet(instructions, {
+    binding: hostBinding,
+    host: true,
+    states: [0, 0, false, false, 0, 0],
+  });
+  assert.equal(pair.run(5), 'fallback');
+
+  assert.equal(f.states[stateNames.indexOf('x')], 11);
+  assert.equal(f.states[stateNames.indexOf('y')], true);
+  assert.equal(f.states[stateNames.indexOf('flag')], true);
+  assert.equal(f.states[stateNames.indexOf('marker')], 'Fast');
+  assert.equal(
+    jitRecorder.entries.some((entry) => entry[0] === 'intent' && entry[1] === 'p2'),
+    true,
+  );
   session.dispose();
 });

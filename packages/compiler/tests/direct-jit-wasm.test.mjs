@@ -144,7 +144,11 @@ function assertFramesEqual(jsF, wasmF) {
   assert.equal(wasmF.fusedPending, jsF.fusedPending);
   assert.equal(wasmF.stopAfterInstruction, jsF.stopAfterInstruction);
   assert.deepEqual(wasmF.stateDirty, jsF.stateDirty);
-  assert.deepEqual(wasmF.memoryDirty, jsF.memoryDirty);
+  const effectiveMemDirty = (f) =>
+    f.wasmMemoryDirty === undefined
+      ? f.memoryDirty
+      : f.memoryDirty.map((w, i) => w | (f.wasmMemoryDirty[i] ?? 0));
+  assert.deepEqual(effectiveMemDirty(wasmF), effectiveMemDirty(jsF));
   assert.deepEqual(wasmF.memories, jsF.memories);
   for (let i = 0; i < jsF.states.length; i++) {
     assert.ok(
@@ -2951,4 +2955,1573 @@ test('wasmShards: non-host helper call preserves constant-PC dispatch, static fa
   assert.equal(wF.states[0], 99);
   assert.equal(wF.states[4] > 0, true);
   assertFramesEqual(jsF, wF);
+});
+
+test('wasmShards: bitAnd with 0xffffffff followed by shiftRightUnsigned(0) preserves unsigned 32-bit value', () => {
+  const ops = [
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0 },
+      result: 0,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 4 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'load32le',
+      memory: { kind: 'memory', name: 'ram' },
+      offset: 0,
+      result: 2,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'load32le',
+      memory: { kind: 'memory', name: 'ram' },
+      offset: 1,
+      result: 3,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0xffffffff },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'bitAnd', left: 2, right: 4, result: 5, type: { kind: 'number' } },
+    {
+      kind: 'binary',
+      operator: 'shiftRightUnsigned',
+      left: 5,
+      right: 0,
+      result: 6,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'bitAnd', left: 3, right: 4, result: 7, type: { kind: 'number' } },
+    {
+      kind: 'binary',
+      operator: 'shiftRightUnsigned',
+      left: 7,
+      right: 0,
+      result: 8,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'binary',
+      operator: 'subtract',
+      left: 8,
+      right: 6,
+      result: 9,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'acc', value: 9 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 10,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 10 },
+  ];
+  const { jsSession, wasmSession } = createSessionHarness(
+    { memoryLengths: new Map([['ram', 64]]) },
+    [{ pc: 0, nextPc: 0, body: { operations: ops } }],
+  );
+  const jsF = makeFrame(jsSession);
+  const wF = makeFrame(wasmSession);
+  new DataView(jsF.memories[0].buffer).setUint32(0, 0xfffffffe, true);
+  new DataView(jsF.memories[0].buffer).setUint32(4, 0xffffffff, true);
+  new DataView(wF.memories[0].buffer).setUint32(0, 0xfffffffe, true);
+  new DataView(wF.memories[0].buffer).setUint32(4, 0xffffffff, true);
+  assert.equal(wasmSession.run(wF, 1), jsSession.run(jsF, 1));
+  assert.equal(wF.states[4], 1);
+  assertFramesEqual(jsF, wF);
+});
+
+test('wasmShards: inlineHotWasmEdge selectively slices huge target chains while preserving parity and shadow eviction', () => {
+  const heavyIncAcc = (delta) => {
+    const ops = [
+      { kind: 'read', resource: 'state', name: 'acc', result: 0, type: { kind: 'number' } },
+      { kind: 'read', resource: 'state', name: 'x', result: 1, type: { kind: 'number' } },
+      { kind: 'read', resource: 'state', name: 'y', result: 2, type: { kind: 'number' } },
+    ];
+    let nextId = 3;
+    let cur = 0;
+    for (let i = 0; i < 40; i++) {
+      const c = nextId++;
+      ops.push({
+        kind: 'constant',
+        constant: { kind: 'number', value: delta + i },
+        result: c,
+        type: { kind: 'number' },
+      });
+      const xored = nextId++;
+      ops.push({
+        kind: 'binary',
+        operator: 'bitXor',
+        left: cur,
+        right: (i & 1) === 0 ? 1 : 2,
+        result: xored,
+        type: { kind: 'number' },
+      });
+      const added = nextId++;
+      ops.push({
+        kind: 'binary',
+        operator: 'add',
+        left: xored,
+        right: c,
+        result: added,
+        type: { kind: 'number' },
+      });
+      cur = added;
+    }
+    ops.push({ kind: 'write', name: 'acc', value: cur });
+    ops.push({ kind: 'elapse', duration: 3 });
+    return ops;
+  };
+  const incX = (delta) => [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: delta },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 2 },
+    { kind: 'elapse', duration: 3 },
+  ];
+  const branchToZeroWhenPos = () => [
+    { kind: 'read', resource: 'state', name: 'acc', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'ne', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    {
+      kind: 'if',
+      condition: 2,
+      yes: {
+        operations: [
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 0 },
+            result: 3,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'pc', value: 3 },
+        ],
+      },
+      no: { operations: [] },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+
+  // Caller looping shard at pc 0 -> 1 -> 200 (hot edge), while target cold shard has a single
+  // chain 200 -> 201 -> ... -> 259 whose total source size exceeds 48 KB (~100 KB), with pc 201
+  // conditionally returning to pc 0 while nextPc continues down 202..259.
+  const instructions = [
+    { pc: 0, nextPc: 1, body: { operations: incX(1) } },
+    { pc: 1, nextPc: 200, body: { operations: incX(2) } },
+    { pc: 200, nextPc: 201, body: { operations: heavyIncAcc(1) } },
+    { pc: 201, nextPc: 202, body: { operations: branchToZeroWhenPos() } },
+  ];
+  for (let pc = 202; pc < 260; pc++) {
+    instructions.push({
+      pc,
+      nextPc: pc === 259 ? 0 : pc + 1,
+      body: { operations: heavyIncAcc((pc - 200) & 7) },
+    });
+  }
+
+  const binding = {
+    deferShardPacking: true,
+    shardSize: 128,
+    codeMemories: new Set(['code']),
+    memoryLengths: new Map([
+      ['ram', 64],
+      ['code', 64],
+    ]),
+  };
+  const { jsSession, wasmSession } = createSessionHarness(binding);
+  for (const inst of instructions) {
+    jsSession.add([inst]);
+    wasmSession.add([inst]);
+  }
+
+  const jsF = makeFrame(jsSession);
+  const wasmF = makeFrame(wasmSession);
+  for (let d = 200; d <= 3600; d += 200) {
+    assert.equal(wasmSession.run(wasmF, d), jsSession.run(jsF, d));
+  }
+  assertFramesEqual(jsF, wasmF);
+  assert.ok(wasmSession.stats().compiledShards >= 2);
+
+  // Mutating an inlined head entry (pc 200) and a truncated tail entry (pc 259) preserves parity.
+  const updated200 = { pc: 200, nextPc: 201, body: { operations: heavyIncAcc(5) } };
+  const updated259 = { pc: 259, nextPc: 0, body: { operations: heavyIncAcc(9) } };
+  jsSession.add([updated200, updated259]);
+  wasmSession.add([updated200, updated259]);
+  assert.equal(wasmSession.run(wasmF, 4800), jsSession.run(jsF, 4800));
+  assertFramesEqual(jsF, wasmF);
+});
+
+test('wasmShards: multi-shard Wasm trampoline chaining preserves stateDirty bits and handles mid-chain STATUS_RELOAD_FALLBACK', () => {
+  const num = (value) => ({
+    kind: 'constant',
+    constant: { kind: 'number', value },
+    type: { kind: 'number' },
+  });
+
+  // Shard A (pc 0 -> 1 -> loop to 0 or jump to shard B at pc 10)
+  // Entry 0: x (U32 via >>> 0), y (NUMBER += 0.5), flag (BOOL = !flag)
+  const ops0 = [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    { ...num(1), result: 1 },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { ...num(0), result: 3 },
+    {
+      kind: 'binary',
+      operator: 'shiftRightUnsigned',
+      left: 2,
+      right: 3,
+      result: 4,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'x', value: 4 },
+    { kind: 'read', resource: 'state', name: 'y', result: 5, type: { kind: 'number' } },
+    { ...num(0.5), result: 6 },
+    { kind: 'binary', operator: 'add', left: 5, right: 6, result: 7, type: { kind: 'number' } },
+    { kind: 'write', name: 'y', value: 7 },
+    { kind: 'read', resource: 'state', name: 'flag', result: 8, type: { kind: 'bool' } },
+    { kind: 'unary', operator: 'not', value: 8, result: 9, type: { kind: 'bool' } },
+    { kind: 'write', name: 'flag', value: 9 },
+    { ...num(2), result: 10 },
+    { kind: 'elapse', duration: 10 },
+  ];
+  // Entry 1: increments cnt; if cnt === 5 writes tickState = -1 to trigger U32 reload fallback in Shard B;
+  // loops back to 0 when (cnt & 1) === 1 else jumps out to Shard B at pc 10.
+  const ops1 = [
+    { kind: 'read', resource: 'state', name: 'cnt', result: 0, type: { kind: 'number' } },
+    { ...num(1), result: 1 },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'cnt', value: 2 },
+    { ...num(5), result: 3 },
+    { kind: 'binary', operator: 'equal', left: 2, right: 3, result: 4, type: { kind: 'bool' } },
+    {
+      kind: 'if',
+      condition: 4,
+      yes: {
+        operations: [
+          { ...num(-1), result: 5 },
+          { kind: 'write', name: 'tickState', value: 5 },
+        ],
+      },
+      no: { operations: [] },
+    },
+    { kind: 'binary', operator: 'bitAnd', left: 2, right: 1, result: 6, type: { kind: 'number' } },
+    { kind: 'binary', operator: 'equal', left: 6, right: 1, result: 7, type: { kind: 'bool' } },
+    {
+      kind: 'if',
+      condition: 7,
+      yes: {
+        operations: [
+          { ...num(0), result: 8 },
+          { kind: 'write', name: 'pc', value: 8 },
+        ],
+      },
+      no: { operations: [] },
+    },
+    { ...num(2), result: 9 },
+    { kind: 'elapse', duration: 9 },
+  ];
+
+  // Shard B (pc 10 -> 11 -> loops back to 10 once, or chains back to Shard A at pc 0)
+  // Entry 10: promotes tickState as U32 (>>> 0 & +3) and updates acc (I32 via | 0)
+  const ops10 = [
+    { kind: 'read', resource: 'state', name: 'tickState', result: 0, type: { kind: 'number' } },
+    { ...num(0), result: 1 },
+    {
+      kind: 'binary',
+      operator: 'shiftRightUnsigned',
+      left: 0,
+      right: 1,
+      result: 2,
+      type: { kind: 'number' },
+    },
+    { ...num(3), result: 3 },
+    { kind: 'binary', operator: 'add', left: 2, right: 3, result: 4, type: { kind: 'number' } },
+    {
+      kind: 'binary',
+      operator: 'shiftRightUnsigned',
+      left: 4,
+      right: 1,
+      result: 5,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'tickState', value: 5 },
+    { kind: 'read', resource: 'state', name: 'acc', result: 6, type: { kind: 'number' } },
+    {
+      kind: 'binary',
+      operator: 'subtract',
+      left: 6,
+      right: 3,
+      result: 7,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'bitOr', left: 7, right: 1, result: 8, type: { kind: 'number' } },
+    { kind: 'write', name: 'acc', value: 8 },
+    { ...num(2), result: 9 },
+    { kind: 'elapse', duration: 9 },
+  ];
+  // Entry 11: loops back to 10 if acc === -3 else chains back to Shard A (pc 0)
+  const ops11 = [
+    { kind: 'read', resource: 'state', name: 'acc', result: 0, type: { kind: 'number' } },
+    { ...num(-3), result: 1 },
+    { kind: 'binary', operator: 'equal', left: 0, right: 1, result: 2, type: { kind: 'bool' } },
+    {
+      kind: 'if',
+      condition: 2,
+      yes: {
+        operations: [
+          { ...num(10), result: 3 },
+          { kind: 'write', name: 'pc', value: 3 },
+        ],
+      },
+      no: { operations: [] },
+    },
+    { ...num(2), result: 4 },
+    { kind: 'elapse', duration: 4 },
+  ];
+
+  const { jsSession, wasmSession } = createSessionHarness({ shardSize: 2 }, [
+    { pc: 0, nextPc: 1, body: { operations: ops0 } },
+    { pc: 1, nextPc: 10, body: { operations: ops1 } },
+    { pc: 10, nextPc: 11, body: { operations: ops10 } },
+    { pc: 11, nextPc: 0, body: { operations: ops11 } },
+  ]);
+  assert.equal(wasmSession.shardCount, 2);
+
+  // Run before fallback trigger: chains A -> B, preserving stateDirty bits from both shards
+  const jsF = makeFrame(jsSession, [0, 0x8000_0000, 1.25, true, 0, 0, 1, 100, false]);
+  const wasmF = makeFrame(wasmSession, [0, 0x8000_0000, 1.25, true, 0, 0, 1, 100, false]);
+  assert.equal(wasmSession.run(wasmF, 12), jsSession.run(jsF, 12));
+  assertFramesEqual(jsF, wasmF);
+  // Dirty mask must retain bits 0(pc),1(x),2(y),3(flag),4(acc),5(cnt),6(tickState) = 0x7f
+  assert.equal(wasmF.stateDirty[0] & 0x7f, 0x7f);
+
+  // Run through cnt === 5 where Shard A sets tickState = -1 and chains to Shard B (U32 reload fallback)
+  assert.equal(wasmSession.run(wasmF, 48), jsSession.run(jsF, 48));
+  assertFramesEqual(jsF, wasmF);
+});
+
+test('wasmShards: mirrored 8/16/32-bit memory fast-path, BM barriers, OOB parity, version slots, and wasmMemoryDirty', () => {
+  const num = (value) => ({
+    kind: 'constant',
+    constant: { kind: 'number', value },
+    type: { kind: 'number' },
+  });
+  const ram = { kind: 'memory', name: 'ram' };
+
+  // Loop shard pc 0 -> 1 -> 0 doing unaligned 8/16/32-bit LE stores & loads on mirrored ram,
+  // controlled by `cnt` (= offset) so we can exercise normal, unaligned, BM barrier, and OOB paths.
+  // Jump to pc 20 when x === 99 to test JS -> flushDirect -> Wasm coherency.
+  const ops0 = [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    { ...num(99), result: 1 },
+    { kind: 'binary', operator: 'equal', left: 0, right: 1, result: 2, type: { kind: 'bool' } },
+    {
+      kind: 'if',
+      condition: 2,
+      yes: {
+        operations: [
+          { ...num(20), result: 3 },
+          { kind: 'write', name: 'pc', value: 3 },
+        ],
+      },
+      no: {
+        operations: [
+          { kind: 'read', resource: 'state', name: 'cnt', result: 4, type: { kind: 'number' } },
+          { ...num(0xa1), result: 5 },
+          { kind: 'store8', memory: ram, offset: 4, value: 5 },
+          { ...num(1), result: 6 },
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 4,
+            right: 6,
+            result: 7,
+            type: { kind: 'number' },
+          },
+          { ...num(0x1234), result: 8 },
+          { kind: 'store16le', memory: ram, offset: 7, value: 8 },
+          { ...num(3), result: 9 },
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 4,
+            right: 9,
+            result: 10,
+            type: { kind: 'number' },
+          },
+          { ...num(0x89ab_cdef), result: 11 },
+          { kind: 'store32le', memory: ram, offset: 10, value: 11 },
+          { kind: 'load8', memory: ram, offset: 4, result: 12, type: { kind: 'number' } },
+          { kind: 'load16le', memory: ram, offset: 7, result: 13, type: { kind: 'number' } },
+          { kind: 'load32le', memory: ram, offset: 10, result: 14, type: { kind: 'number' } },
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 12,
+            right: 13,
+            result: 15,
+            type: { kind: 'number' },
+          },
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 15,
+            right: 14,
+            result: 16,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'acc', value: 16 },
+        ],
+      },
+    },
+    { ...num(5), result: 17 },
+    { kind: 'elapse', duration: 17 },
+  ];
+  const ops1 = [
+    { kind: 'read', resource: 'state', name: 'y', result: 0, type: { kind: 'number' } },
+    { ...num(1), result: 1 },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'y', value: 2 },
+    { ...num(5), result: 3 },
+    { kind: 'elapse', duration: 3 },
+  ];
+  // Unsupported Wasm op (send) at pc 20: JS shard that writes ram[24] via store8 -> forces JS execution before returning to pc 0
+  const ops20 = [
+    { ...num(0), result: 0 },
+    { kind: 'send', channel: 'tx', value: 0 },
+    { ...num(24), result: 1 },
+    { ...num(0x5a), result: 2 },
+    { kind: 'store8', memory: ram, offset: 1, value: 2 },
+    { ...num(24), result: 3 },
+    { kind: 'write', name: 'cnt', value: 3 },
+    { ...num(0), result: 4 },
+    { kind: 'write', name: 'x', value: 4 },
+    { ...num(5), result: 5 },
+    { kind: 'elapse', duration: 5 },
+  ];
+
+  const { jsSession, wasmSession } = createSessionHarness(
+    {
+      codeMemories: new Set(['code']),
+      memoryLengths: new Map([
+        ['ram', 64],
+        ['code', 64],
+      ]),
+    },
+    [
+      { pc: 0, nextPc: 1, body: { operations: ops0 } },
+      { pc: 1, nextPc: 0, body: { operations: ops1 } },
+      { pc: 20, nextPc: 0, body: { operations: ops20 } },
+    ],
+  );
+
+  const attachSlots = (frame) => {
+    const slots = [{ version: 1 }, { version: 1 }];
+    frame.memoryVersionSlots = slots;
+    return slots;
+  };
+  const jsF = makeFrame(jsSession, [0, 0, 0, false, 0, 2, 0, 100, false]);
+  const wasmF = {
+    ...makeFrame(wasmSession, [0, 0, 0, false, 0, 2, 0, 100, false]),
+    wasmMemoryDirty: new Int32Array(1),
+  };
+  const jsSlots = attachSlots(jsF);
+  const wasmSlots = attachSlots(wasmF);
+
+  // 1. Unaligned 8/16/32-bit store/load fast-path + dirty range commit via wasmMemoryDirty
+  const w1 = wasmSession.run(wasmF, 10);
+  const j1 = jsSession.run(jsF, 10);
+  assert.equal(w1, 'deadline');
+  assert.equal(w1, j1);
+  assertFramesEqual(jsF, wasmF);
+  assert.equal(wasmF.wasmMemoryDirty[0], 1);
+  assert.equal(wasmF.memoryDirty[0], 0);
+
+  // Simulate flushDirect two-bank flush: memoryDirty clears matching wasmMemoryDirty bits without
+  // advancing wasmSyncedMemVersions; pure wasmMemoryDirty advances version 1 -> 2 and updates sync.
+  const simulateFlush = (f, slots) => {
+    f.publishPending = false;
+    f.fusedPending = false;
+    const jsBits = f.memoryDirty[0] & 1;
+    if (jsBits !== 0) {
+      f.memoryDirty[0] = 0;
+      if (f.wasmMemoryDirty !== undefined) f.wasmMemoryDirty[0] &= ~jsBits;
+      slots[0].version++;
+    }
+    if (f.wasmMemoryDirty !== undefined && (f.wasmMemoryDirty[0] & 1) !== 0) {
+      f.wasmMemoryDirty[0] = 0;
+      const synced = f.wasmSyncedMemVersions;
+      const prev = synced ? synced[0] : -1;
+      const wasSynced = synced !== undefined && prev === slots[0].version;
+      slots[0].version++;
+      if (wasSynced && slots[0].version === prev + 1) {
+        synced[0] = slots[0].version;
+      }
+    }
+  };
+  simulateFlush(jsF, jsSlots);
+  simulateFlush(wasmF, wasmSlots);
+
+  // 2. External memory mutation + version bump forces Wasm mirror resync
+  jsF.memories[0].fill(0x33, 2, 10);
+  wasmF.memories[0].fill(0x33, 2, 10);
+  jsSlots[0].version++;
+  wasmSlots[0].version++;
+  jsF.states[5] = 10; // cnt = 10
+  wasmF.states[5] = 10;
+  const w2 = wasmSession.run(wasmF, 20);
+  const j2 = jsSession.run(jsF, 20);
+  assert.equal(w2, 'deadline');
+  assert.equal(w2, j2);
+  assertFramesEqual(jsF, wasmF);
+  simulateFlush(jsF, jsSlots);
+  simulateFlush(wasmF, wasmSlots);
+
+  // 3. BM memory barrier stops in Wasm with identical parity ('invalidated')
+  jsF.blockedMemories[0] = 1;
+  wasmF.blockedMemories[0] = 1;
+  const w3 = wasmSession.run(wasmF, 30);
+  const j3 = jsSession.run(jsF, 30);
+  assert.equal(w3, 'invalidated');
+  assert.equal(w3, j3);
+  assertFramesEqual(jsF, wasmF);
+  jsF.blockedMemories[0] = 0;
+  wasmF.blockedMemories[0] = 0;
+  jsF.stopAfterInstruction = false;
+  wasmF.stopAfterInstruction = false;
+  jsF.resume = 0;
+  wasmF.resume = 0;
+  simulateFlush(jsF, jsSlots);
+  simulateFlush(wasmF, wasmSlots);
+
+  // 4. JS shard mutates ram[24]=0x5a (marking memoryDirty), simulates flushDirect without
+  //    advancing wasmSyncedMemVersions, then returns to Wasm shard; Wasm must resync ram!
+  jsF.states[1] = 99;
+  wasmF.states[1] = 99;
+  jsF.states[0] = 0;
+  wasmF.states[0] = 0;
+  // First step hits pc 0 -> branches to pc 20 -> writes ram[24]=0x5a, cnt=24, x=0 -> returns at deadline=35
+  const w4a = wasmSession.run(wasmF, 35);
+  const j4a = jsSession.run(jsF, 35);
+  assert.equal(w4a, 'deadline');
+  assert.equal(w4a, j4a);
+  assertFramesEqual(jsF, wasmF);
+  assert.equal(wasmF.memories[0][24], 0x5a);
+  assert.equal(wasmF.memoryDirty[0], 1);
+  // Flush JS write at deadline 35: bumps version without advancing wasmSyncedMemVersions
+  simulateFlush(jsF, jsSlots);
+  simulateFlush(wasmF, wasmSlots);
+  // Re-enter Wasm at pc 0: Wasm must resync ram and read ram[24] cleanly
+  const w4b = wasmSession.run(wasmF, 45);
+  const j4b = jsSession.run(jsF, 45);
+  assert.equal(w4b, 'deadline');
+  assert.equal(w4b, j4b);
+  assertFramesEqual(jsF, wasmF);
+
+  // 5. Out-of-bounds store32le parity (cnt = 62 -> offset 65 exceeds length 64)
+  jsF.states[0] = 0;
+  wasmF.states[0] = 0;
+  jsF.states[5] = 62;
+  wasmF.states[5] = 62;
+  jsF.resume = 0;
+  wasmF.resume = 0;
+  assert.throws(() => jsSession.run(jsF, 60), RangeError);
+  assert.throws(() => wasmSession.run(wasmF, 60), RangeError);
+  assertFramesEqual(jsF, wasmF);
+});
+
+test('wasmShards: trace-aware Wasm shard keeps non-head PCs routed in Wasm and yields to trace head on backedge', () => {
+  // pc=0: x += 1, nextPc=2; pc=2: acc += x, nextPc=4; pc=4: cnt += 1, nextPc=0
+  const ops0 = [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+  const ops2 = [
+    { kind: 'read', resource: 'state', name: 'acc', result: 0, type: { kind: 'number' } },
+    { kind: 'read', resource: 'state', name: 'x', result: 1, type: { kind: 'number' } },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'acc', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+  const ops4 = [
+    { kind: 'read', resource: 'state', name: 'cnt', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'cnt', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+
+  let shardInstantiations = 0;
+  let lastShardCallHelperCalls = 0;
+  const OrigInstance = globalThis.WebAssembly.Instance;
+  globalThis.WebAssembly.Instance = function SpyInstance(module, imports) {
+    const env = imports?.env;
+    if (env && typeof env.callHelper === 'function') {
+      shardInstantiations++;
+      const origCallHelper = env.callHelper;
+      env.callHelper = (...args) => {
+        lastShardCallHelperCalls++;
+        return origCallHelper(...args);
+      };
+    }
+    return new OrigInstance(module, imports);
+  };
+
+  try {
+    const { jsSession, wasmSession } = createSessionHarness({}, [
+      { pc: 0, nextPc: 2, body: { operations: ops0 } },
+      { pc: 2, nextPc: 4, body: { operations: ops2 } },
+      { pc: 4, nextPc: 0, body: { operations: ops4 } },
+    ]);
+
+    const jsF = makeFrame(jsSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+    const wF = makeFrame(wasmSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+
+    let attemptCalls = 0;
+    const attempt = (f, deadline) => {
+      attemptCalls++;
+      // Intercept odd hits when pc=0; on even hits fall back to compiled route at pc=0.
+      if (attemptCalls >= 2 && f.time + 2 <= deadline) {
+        f.states[1] = f.states[1] + 10;
+        f.states[0] = 2;
+        f.stateDirty[0] |= 3;
+        f.time += 2;
+        return 2;
+      }
+      return undefined;
+    };
+
+    const jsLease = jsSession.installTrace(0, attempt, true);
+    const wasmLease = wasmSession.installTrace(0, attempt, true);
+    assert.ok(jsLease && wasmLease);
+    assert.equal(shardInstantiations, 1, 'dynamic trace bitmask must not recompile Wasm shard');
+
+    attemptCalls = 0;
+    assert.equal(jsSession.run(jsF, 24), 'deadline');
+    const jsAttemptCalls = attemptCalls;
+
+    attemptCalls = 0;
+    assert.equal(wasmSession.run(wF, 24), 'deadline');
+    const wasmAttemptCalls = attemptCalls;
+
+    assert.equal(wasmAttemptCalls, jsAttemptCalls);
+    assert.ok(wasmAttemptCalls >= 2, 'Wasm backedge at pc=4->0 must yield back to trace head');
+    assertFramesEqual(jsF, wF);
+
+    // Installing a second simultaneous trace head at pc=2 in the same shard also avoids recompile
+    let secondCalls = 0;
+    const attempt2 = () => {
+      secondCalls++;
+      return undefined;
+    };
+    const jsLease2 = jsSession.installTrace(2, attempt2, true);
+    const wasmLease2 = wasmSession.installTrace(2, attempt2, true);
+    assert.ok(jsLease2 && wasmLease2);
+    assert.equal(shardInstantiations, 1, 'second simultaneous trace head must not recompile shard');
+
+    attemptCalls = 0;
+    secondCalls = 0;
+    assert.equal(jsSession.run(jsF, 36), 'deadline');
+    const jsMulti = [attemptCalls, secondCalls];
+
+    attemptCalls = 0;
+    secondCalls = 0;
+    assert.equal(wasmSession.run(wF, 36), 'deadline');
+    assert.deepEqual([attemptCalls, secondCalls], jsMulti);
+    assert.ok(secondCalls >= 1);
+    assertFramesEqual(jsF, wF);
+
+    // Disposing both traces restores normal Wasm execution without recompiling or invoking attempts
+    jsLease2.dispose();
+    wasmLease2.dispose();
+    jsLease.dispose();
+    wasmLease.dispose();
+    assert.equal(shardInstantiations, 1);
+    const afterDisposeCalls = attemptCalls;
+    const afterDisposeSecond = secondCalls;
+    assert.equal(jsSession.run(jsF, 48), 'deadline');
+    assert.equal(wasmSession.run(wF, 48), 'deadline');
+    assert.equal(attemptCalls, afterDisposeCalls);
+    assert.equal(secondCalls, afterDisposeSecond);
+    assert.equal(lastShardCallHelperCalls, 0);
+    assertFramesEqual(jsF, wF);
+  } finally {
+    globalThis.WebAssembly.Instance = OrigInstance;
+  }
+});
+
+test('wasmShards: nested native Wasm helpers with while, mirrored mem, BS/BM barriers, and OOB parity', () => {
+  const ram = { kind: 'memory', name: 'ram' };
+  const functions = new Map([
+    [
+      'leafStep',
+      {
+        name: 'leafStep',
+        params: [
+          { name: 'limit', type: { kind: 'number' } },
+          { name: 'doOob', type: { kind: 'bool' } },
+        ],
+        returns: { kind: 'number' },
+        body: {
+          operations: [
+            { kind: 'parameter', index: 0, result: 0, type: { kind: 'number' } },
+            { kind: 'parameter', index: 1, result: 1, type: { kind: 'bool' } },
+            {
+              kind: 'constant',
+              constant: { kind: 'number', value: 0 },
+              result: 2,
+              type: { kind: 'number' },
+            },
+            {
+              kind: 'constant',
+              constant: { kind: 'number', value: 2 },
+              result: 3,
+              type: { kind: 'number' },
+            },
+            {
+              kind: 'constant',
+              constant: { kind: 'number', value: 1 },
+              result: 4,
+              type: { kind: 'number' },
+            },
+            { kind: 'local', local: 0, type: { kind: 'number' }, initial: 2 },
+            {
+              kind: 'while',
+              test: {
+                type: { kind: 'bool' },
+                body: {
+                  operations: [
+                    { kind: 'localRead', local: 0, result: 5, type: { kind: 'number' } },
+                    {
+                      kind: 'binary',
+                      operator: 'lessThan',
+                      left: 5,
+                      right: 0,
+                      result: 6,
+                      type: { kind: 'bool' },
+                    },
+                    { kind: 'yield', value: 6 },
+                  ],
+                },
+              },
+              body: {
+                operations: [
+                  { kind: 'localRead', local: 0, result: 7, type: { kind: 'number' } },
+                  {
+                    kind: 'binary',
+                    operator: 'multiply',
+                    left: 7,
+                    right: 3,
+                    result: 8,
+                    type: { kind: 'number' },
+                  },
+                  {
+                    kind: 'binary',
+                    operator: 'add',
+                    left: 7,
+                    right: 4,
+                    result: 9,
+                    type: { kind: 'number' },
+                  },
+                  { kind: 'store16le', memory: ram, offset: 8, value: 9 },
+                  {
+                    kind: 'load16le',
+                    memory: ram,
+                    offset: 8,
+                    result: 10,
+                    type: { kind: 'number' },
+                  },
+                  {
+                    kind: 'read',
+                    resource: 'state',
+                    name: 'acc',
+                    result: 11,
+                    type: { kind: 'number' },
+                  },
+                  {
+                    kind: 'binary',
+                    operator: 'add',
+                    left: 11,
+                    right: 10,
+                    result: 12,
+                    type: { kind: 'number' },
+                  },
+                  { kind: 'write', name: 'acc', value: 12 },
+                  { kind: 'localWrite', local: 0, value: 9 },
+                ],
+              },
+            },
+            {
+              kind: 'if',
+              condition: 1,
+              yes: {
+                operations: [
+                  {
+                    kind: 'constant',
+                    constant: { kind: 'number', value: 999 },
+                    result: 13,
+                    type: { kind: 'number' },
+                  },
+                  { kind: 'store8', memory: ram, offset: 13, value: 4 },
+                ],
+              },
+            },
+            { kind: 'read', resource: 'state', name: 'acc', result: 14, type: { kind: 'number' } },
+            { kind: 'returnValue', value: 14 },
+          ],
+        },
+      },
+    ],
+    [
+      'outerStep',
+      {
+        name: 'outerStep',
+        params: [
+          { name: 'a', type: { kind: 'number' } },
+          { name: 'b', type: { kind: 'number' } },
+          { name: 'flag', type: { kind: 'bool' } },
+          { name: 'c', type: { kind: 'number' } },
+          { name: 'd', type: { kind: 'number' } },
+        ],
+        returns: { kind: 'number' },
+        body: {
+          operations: [
+            { kind: 'parameter', index: 0, result: 0, type: { kind: 'number' } },
+            { kind: 'parameter', index: 1, result: 1, type: { kind: 'number' } },
+            { kind: 'parameter', index: 2, result: 2, type: { kind: 'bool' } },
+            { kind: 'parameter', index: 3, result: 3, type: { kind: 'number' } },
+            { kind: 'parameter', index: 4, result: 4, type: { kind: 'number' } },
+            {
+              kind: 'binary',
+              operator: 'add',
+              left: 0,
+              right: 3,
+              result: 5,
+              type: { kind: 'number' },
+            },
+            {
+              kind: 'binary',
+              operator: 'add',
+              left: 5,
+              right: 4,
+              result: 6,
+              type: { kind: 'number' },
+            },
+            { kind: 'write', name: 'x', value: 6 },
+            {
+              kind: 'callValue',
+              name: 'leafStep',
+              args: [
+                { kind: 'value', value: 1 },
+                { kind: 'value', value: 2 },
+              ],
+              result: 7,
+              type: { kind: 'number' },
+            },
+            { kind: 'write', name: 'y', value: 7 },
+            { kind: 'returnValue', value: 7 },
+          ],
+        },
+      },
+    ],
+  ]);
+
+  // pc=0 calls 5-arg outerStep, pc=2 updates cnt and jumps back to pc=0
+  const ops0 = [
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 0,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 3 },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'read', resource: 'state', name: 'flag', result: 2, type: { kind: 'bool' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 4 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 5 },
+      result: 4,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'callValue',
+      name: 'outerStep',
+      args: [
+        { kind: 'value', value: 0 },
+        { kind: 'value', value: 1 },
+        { kind: 'value', value: 2 },
+        { kind: 'value', value: 3 },
+        { kind: 'value', value: 4 },
+      ],
+      result: 5,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'cnt', value: 5 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 6,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 6 },
+  ];
+  const ops2 = [
+    { kind: 'read', resource: 'state', name: 'y', result: 0, type: { kind: 'number' } },
+    { kind: 'read', resource: 'state', name: 'x', result: 1, type: { kind: 'number' } },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+
+  const envHistory = [];
+  let jsHelperCalls = 0;
+  const OrigInstance = globalThis.WebAssembly.Instance;
+  globalThis.WebAssembly.Instance = function SpyInstance(module, imports) {
+    const env = imports?.env;
+    if (env) {
+      envHistory.push(Object.keys(env));
+      if (typeof env.callHelper === 'function') {
+        const orig = env.callHelper;
+        env.callHelper = (...args) => {
+          jsHelperCalls++;
+          return orig(...args);
+        };
+      }
+    }
+    return new OrigInstance(module, imports);
+  };
+
+  try {
+    const { jsSession, wasmSession } = createSessionHarness(
+      {},
+      [
+        { pc: 0, nextPc: 2, body: { operations: ops0 } },
+        { pc: 2, nextPc: 0, body: { operations: ops2 } },
+      ],
+      functions,
+    );
+
+    // 1) Normal multi-round execution parity + native wiring check
+    const jsF = makeFrame(jsSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+    const wF = makeFrame(wasmSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+    assert.equal(wasmSession.run(wF, 8), jsSession.run(jsF, 8));
+    assert.equal(
+      jsHelperCalls,
+      0,
+      'native helpers must run directly in Wasm without env.callHelper',
+    );
+    assert.equal(
+      envHistory.some((keys) => keys.includes('nh:outerStep')),
+      true,
+    );
+    assert.equal(
+      envHistory.some((keys) => keys.includes('nh:leafStep')),
+      true,
+    );
+    assert.equal(wF.states[4], 12);
+    assert.equal(wF.memories[0][0], 1);
+    assert.equal(wF.memories[0][2], 2);
+    assert.equal(wF.memories[0][4], 3);
+    assertFramesEqual(jsF, wF);
+
+    // 2) BS state barrier triggered inside nested native helper (acc = slot 4)
+    const jsBs = makeFrame(jsSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+    const wBs = makeFrame(wasmSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+    jsBs.blockedStates[0] = 1 << 4;
+    wBs.blockedStates[0] = 1 << 4;
+    assert.equal(wasmSession.run(wBs, 8), jsSession.run(jsBs, 8));
+    assert.equal(wBs.publishPending, true);
+    assertFramesEqual(jsBs, wBs);
+
+    // 3) BM memory barrier triggered inside nested native helper (ram = bank 0)
+    const jsBm = makeFrame(jsSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+    const wBm = makeFrame(wasmSession, [0, 0, 0, false, 0, 0, 0, 100, false]);
+    jsBm.blockedMemories[0] = 1;
+    wBm.blockedMemories[0] = 1;
+    assert.equal(wasmSession.run(wBm, 8), jsSession.run(jsBm, 8));
+    assert.equal(wBm.publishPending, true);
+    assertFramesEqual(jsBm, wBm);
+
+    // 4) OOB store inside nested native helper throws RangeError and preserves pre-OOB state writes
+    const jsOob = makeFrame(jsSession, [0, 0, 0, true, 0, 0, 0, 100, false]);
+    const wOob = makeFrame(wasmSession, [0, 0, 0, true, 0, 0, 0, 100, false]);
+    assert.throws(() => jsSession.run(jsOob, 8), RangeError);
+    assert.throws(() => wasmSession.run(wOob, 8), RangeError);
+    assert.equal(wOob.states[1], 10);
+    assert.equal(wOob.states[4], 6);
+    assertFramesEqual(jsOob, wOob);
+  } finally {
+    globalThis.WebAssembly.Instance = OrigInstance;
+  }
+});
+
+function inspectWasmCodeSection(bytes) {
+  let off = 8;
+  const readU32 = () => {
+    let result = 0;
+    let shift = 0;
+    while (off < bytes.length) {
+      const b = bytes[off++];
+      result |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return result >>> 0;
+      shift += 7;
+    }
+    return result >>> 0;
+  };
+  while (off < bytes.length) {
+    const id = bytes[off++];
+    const size = readU32();
+    const secEnd = off + size;
+    if (id === 10) {
+      const fnCount = readU32();
+      const localCounts = [];
+      for (let i = 0; i < fnCount; i++) {
+        const bodyLen = readU32();
+        const bodyEnd = off + bodyLen;
+        const runCount = readU32();
+        let total = 0;
+        for (let r = 0; r < runCount; r++) {
+          total += readU32();
+          off++; // valType
+        }
+        localCounts.push(total);
+        off = bodyEnd;
+      }
+      return { fnCount, localCounts };
+    }
+    off = secEnd;
+  }
+  return { fnCount: 0, localCounts: [] };
+}
+
+test('wasmShards: native helper SSA local reuse stays compact and preserves >2^31 add parity', () => {
+  const helperOps = [
+    { kind: 'parameter', index: 0, result: 0, type: { kind: 'number' } },
+    { kind: 'parameter', index: 1, result: 1, type: { kind: 'bool' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 10 },
+      result: 2,
+      type: { kind: 'number' },
+    },
+  ];
+  let curId = 0;
+  let nextId = 3;
+  // 70 chained non-bitwise adds starting above INT32_MAX (seed=2147483640)
+  for (let i = 0; i < 70; i++) {
+    const out = nextId++;
+    helperOps.push({
+      kind: 'binary',
+      operator: 'add',
+      left: curId,
+      right: 2,
+      result: out,
+      type: { kind: 'number' },
+    });
+    curId = out;
+  }
+  const maskConst = nextId++;
+  helperOps.push({
+    kind: 'constant',
+    constant: { kind: 'number', value: 0xffff },
+    result: maskConst,
+    type: { kind: 'number' },
+  });
+  const afterBranch = curId;
+  helperOps.push({
+    kind: 'if',
+    condition: 1,
+    yes: {
+      operations: [
+        {
+          kind: 'binary',
+          operator: 'bitAnd',
+          left: afterBranch,
+          right: maskConst,
+          result: nextId,
+          type: { kind: 'number' },
+        },
+        { kind: 'write', name: 'y', value: nextId },
+      ],
+    },
+    no: {
+      operations: [{ kind: 'write', name: 'y', value: afterBranch }],
+    },
+  });
+  helperOps.push({ kind: 'write', name: 'acc', value: afterBranch });
+  helperOps.push({ kind: 'returnValue', value: afterBranch });
+
+  const functions = new Map([
+    [
+      'longChain',
+      {
+        name: 'longChain',
+        params: [
+          { name: 'seed', type: { kind: 'number' } },
+          { name: 'cond', type: { kind: 'bool' } },
+        ],
+        returns: { kind: 'number' },
+        body: { operations: helperOps },
+      },
+    ],
+  ]);
+
+  const ops0 = [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    { kind: 'read', resource: 'state', name: 'flag', result: 1, type: { kind: 'bool' } },
+    {
+      kind: 'callValue',
+      name: 'longChain',
+      args: [
+        { kind: 'value', value: 0 },
+        { kind: 'value', value: 1 },
+      ],
+      result: 2,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'cnt', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+  const ops2 = [
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 0,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 0 },
+  ];
+
+  const capturedModules = [];
+  let jsHelperCalls = 0;
+  const OrigModule = globalThis.WebAssembly.Module;
+  const OrigInstance = globalThis.WebAssembly.Instance;
+  globalThis.WebAssembly.Module = function SpyModule(bytes) {
+    const mod = new OrigModule(bytes);
+    capturedModules.push({ mod, info: inspectWasmCodeSection(bytes) });
+    return mod;
+  };
+  globalThis.WebAssembly.Instance = function SpyInstance(module, imports) {
+    const env = imports?.env;
+    if (env && typeof env.callHelper === 'function') {
+      const orig = env.callHelper;
+      env.callHelper = (...args) => {
+        jsHelperCalls++;
+        return orig(...args);
+      };
+    }
+    return new OrigInstance(module, imports);
+  };
+
+  try {
+    const { jsSession, wasmSession } = createSessionHarness(
+      {},
+      [
+        { pc: 0, nextPc: 2, body: { operations: ops0 } },
+        { pc: 2, nextPc: 0, body: { operations: ops2 } },
+      ],
+      functions,
+    );
+    const jsF = makeFrame(jsSession, [0, 2147483640, 0, false, 0, 0, 0, 100, false]);
+    const wF = makeFrame(wasmSession, [0, 2147483640, 0, false, 0, 0, 0, 100, false]);
+    assert.equal(wasmSession.run(wF, 4), jsSession.run(jsF, 4));
+    assert.equal(jsHelperCalls, 0);
+    // Non-bitwise adds >2^31 must not wrap in i32: 2147483640 + 70*10 = 2147484340
+    assert.equal(wF.states[4], 2147484340);
+    assert.equal(wF.states[2], 2147484340);
+    assert.equal(wF.states[5], 2147484340);
+    assertFramesEqual(jsF, wF);
+
+    // The standalone native helper artifact uses fnCount=2 ([toInt32Slow, fn]) with recycled locals
+    const helperMod = capturedModules.find((m) => m.info.fnCount === 2);
+    assert.ok(helperMod, 'expected compiled native helper Wasm module');
+    assert.ok(
+      helperMod.info.localCounts[1] < 48,
+      `expected < 48 locals with SSA reuse in 70-op chain, got ${helperMod.info.localCounts[1]}`,
+    );
+  } finally {
+    globalThis.WebAssembly.Module = OrigModule;
+    globalThis.WebAssembly.Instance = OrigInstance;
+  }
+});
+
+test('wasmShards: cold else-branch outlining splits large cold else and else-if trees with full parity', () => {
+  const ram = { kind: 'memory', name: 'ram' };
+  const functions = new Map([
+    [
+      'bumpCold',
+      {
+        name: 'bumpCold',
+        params: [{ name: 'delta', type: { kind: 'number' } }],
+        returns: { kind: 'number' },
+        body: {
+          operations: [
+            { kind: 'parameter', index: 0, result: 0, type: { kind: 'number' } },
+            { kind: 'read', resource: 'state', name: 'acc', result: 1, type: { kind: 'number' } },
+            {
+              kind: 'binary',
+              operator: 'add',
+              left: 1,
+              right: 0,
+              result: 2,
+              type: { kind: 'number' },
+            },
+            { kind: 'write', name: 'acc', value: 2 },
+            { kind: 'returnValue', value: 2 },
+          ],
+        },
+      },
+    ],
+  ]);
+
+  // Build >= 40 ops cold else arm using outer free vars (id=0 x, id=4 v1), local, mem, native helper, and conditional OOB
+  const coldOps = [
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 3 },
+      result: 50,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 500 },
+      result: 51,
+      type: { kind: 'number' },
+    },
+    { kind: 'local', local: 0, type: { kind: 'number' }, initial: 4 },
+  ];
+  let coldCur = 4;
+  let coldNext = 52;
+  for (let i = 0; i < 36; i++) {
+    const out = coldNext++;
+    coldOps.push({
+      kind: 'binary',
+      operator: 'add',
+      left: coldCur,
+      right: 50,
+      result: out,
+      type: { kind: 'number' },
+    });
+    coldCur = out;
+  }
+  const lrId = coldNext++;
+  coldOps.push({ kind: 'localWrite', local: 0, value: coldCur });
+  coldOps.push({ kind: 'localRead', local: 0, result: lrId, type: { kind: 'number' } });
+  const maskId = coldNext++;
+  const maskedId = coldNext++;
+  coldOps.push({
+    kind: 'constant',
+    constant: { kind: 'number', value: 0xffff },
+    result: maskId,
+    type: { kind: 'number' },
+  });
+  coldOps.push({
+    kind: 'binary',
+    operator: 'bitAnd',
+    left: lrId,
+    right: maskId,
+    result: maskedId,
+    type: { kind: 'number' },
+  });
+  // Write maskedId BEFORE conditional OOB store so pre-OOB state write parity is verified
+  coldOps.push({ kind: 'write', name: 'y', value: maskedId });
+  const memOffId = coldNext++;
+  const memValId = coldNext++;
+  coldOps.push({
+    kind: 'constant',
+    constant: { kind: 'number', value: 4 },
+    result: memOffId,
+    type: { kind: 'number' },
+  });
+  coldOps.push({ kind: 'store16le', memory: ram, offset: memOffId, value: maskedId });
+  coldOps.push({
+    kind: 'load16le',
+    memory: ram,
+    offset: memOffId,
+    result: memValId,
+    type: { kind: 'number' },
+  });
+  const helperResId = coldNext++;
+  coldOps.push({
+    kind: 'callValue',
+    name: 'bumpCold',
+    args: [{ kind: 'value', value: memValId }],
+    result: helperResId,
+    type: { kind: 'number' },
+  });
+  const oobCondId = coldNext++;
+  const oobOffId = coldNext++;
+  const oobValId = coldNext;
+  coldOps.push({
+    kind: 'binary',
+    operator: 'greaterThan',
+    left: 0,
+    right: 51,
+    result: oobCondId,
+    type: { kind: 'bool' },
+  });
+  coldOps.push({
+    kind: 'constant',
+    constant: { kind: 'number', value: 999 },
+    result: oobOffId,
+    type: { kind: 'number' },
+  });
+  coldOps.push({
+    kind: 'constant',
+    constant: { kind: 'number', value: 7 },
+    result: oobValId,
+    type: { kind: 'number' },
+  });
+  coldOps.push({
+    kind: 'if',
+    condition: oobCondId,
+    yes: { operations: [{ kind: 'store8', memory: ram, offset: oobOffId, value: oobValId }] },
+  });
+
+  const ops0 = [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    { kind: 'read', resource: 'state', name: 'flag', result: 1, type: { kind: 'bool' } },
+    { kind: 'read', resource: 'state', name: 'cnt', result: 2, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 1 },
+      result: 10,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 11,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 0 },
+      result: 12,
+      type: { kind: 'number' },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 777 },
+      result: 13,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 10, result: 3, type: { kind: 'number' } }, // v0 = x + 1
+    { kind: 'binary', operator: 'add', left: 3, right: 11, result: 4, type: { kind: 'number' } }, // v1 = v0 + 2
+    { kind: 'write', name: 'cnt', value: 4 },
+    {
+      kind: 'if',
+      condition: 1,
+      yes: {
+        operations: [
+          { kind: 'write', name: 'y', value: 3 },
+          { kind: 'write', name: 'acc', value: 4 },
+        ],
+      },
+      no: {
+        operations: [
+          {
+            kind: 'binary',
+            operator: 'lessThan',
+            left: 2,
+            right: 12,
+            result: 20,
+            type: { kind: 'bool' },
+          },
+          {
+            kind: 'if',
+            condition: 20,
+            yes: { operations: [{ kind: 'write', name: 'y', value: 13 }] },
+            no: { operations: coldOps },
+          },
+        ],
+      },
+    },
+    // Read y & acc after `if` so reloadLocalIndices + post-if uses are exercised
+    { kind: 'read', resource: 'state', name: 'y', result: 300, type: { kind: 'number' } },
+    { kind: 'read', resource: 'state', name: 'acc', result: 301, type: { kind: 'number' } },
+    {
+      kind: 'binary',
+      operator: 'add',
+      left: 300,
+      right: 301,
+      result: 302,
+      type: { kind: 'number' },
+    },
+    { kind: 'write', name: 'acc', value: 302 },
+    { kind: 'write', name: 'x', value: 3 },
+    { kind: 'elapse', duration: 11 },
+  ];
+  const ops2 = [
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 2 },
+      result: 0,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 0 },
+  ];
+
+  const shardCodeInfos = [];
+  let jsHelperCalls = 0;
+  const OrigModule = globalThis.WebAssembly.Module;
+  const OrigInstance = globalThis.WebAssembly.Instance;
+  globalThis.WebAssembly.Module = function SpyModule(bytes) {
+    const info = inspectWasmCodeSection(bytes);
+    shardCodeInfos.push(info);
+    return new OrigModule(bytes);
+  };
+  globalThis.WebAssembly.Instance = function SpyInstance(module, imports) {
+    const env = imports?.env;
+    if (env && typeof env.callHelper === 'function') {
+      const orig = env.callHelper;
+      env.callHelper = (...args) => {
+        jsHelperCalls++;
+        return orig(...args);
+      };
+    }
+    return new OrigInstance(module, imports);
+  };
+
+  try {
+    const { jsSession, wasmSession } = createSessionHarness(
+      {},
+      [
+        { pc: 0, nextPc: 2, body: { operations: ops0 } },
+        { pc: 2, nextPc: 0, body: { operations: ops2 } },
+      ],
+      functions,
+    );
+
+    // Shard module must contain >= 3 functions (toInt32Slow + outlined cold else + step)
+    assert.ok(
+      shardCodeInfos.some((info) => info.fnCount >= 3),
+      `expected cold else branch outlined into separate Wasm function (fnCount>=3), got ${JSON.stringify(shardCodeInfos)}`,
+    );
+
+    // 1) Hot `yes` arm
+    const jsHot = makeFrame(jsSession, [0, 10, 0, true, 0, 0, 0, 100, false]);
+    const wHot = makeFrame(wasmSession, [0, 10, 0, true, 0, 0, 0, 100, false]);
+    assert.equal(wasmSession.run(wHot, 8), jsSession.run(jsHot, 8));
+    assertFramesEqual(jsHot, wHot);
+
+    // 2) Cold `else` arm (flag=false, cnt>=0): mirrored mem, native helper, state reload
+    const jsCold = makeFrame(jsSession, [0, 10, 0, false, 0, 5, 0, 100, false]);
+    const wCold = makeFrame(wasmSession, [0, 10, 0, false, 0, 5, 0, 100, false]);
+    assert.equal(wasmSession.run(wCold, 8), jsSession.run(jsCold, 8));
+    assert.equal(jsHelperCalls, 0);
+    assert.ok(wCold.states[2] > 100);
+    assert.ok(wCold.states[4] > wCold.states[2]);
+    assertFramesEqual(jsCold, wCold);
+
+    // 3) `else-if` middle fast arm (flag=false, cnt<0) stays fast & matches JS
+    const jsMid = makeFrame(jsSession, [0, 10, 0, false, 0, -5, 0, 100, false]);
+    const wMid = makeFrame(wasmSession, [0, 10, 0, false, 0, -5, 0, 100, false]);
+    assert.equal(wasmSession.run(wMid, 4), jsSession.run(jsMid, 4));
+    assert.equal(wMid.states[2], 777);
+    assertFramesEqual(jsMid, wMid);
+
+    // 4) BS barrier inside outlined cold branch (y = slot 2)
+    const jsBs = makeFrame(jsSession, [0, 10, 0, false, 0, 5, 0, 100, false]);
+    const wBs = makeFrame(wasmSession, [0, 10, 0, false, 0, 5, 0, 100, false]);
+    jsBs.blockedStates[0] = 1 << 2;
+    wBs.blockedStates[0] = 1 << 2;
+    assert.equal(wasmSession.run(wBs, 8), jsSession.run(jsBs, 8));
+    assert.equal(wBs.publishPending, true);
+    assertFramesEqual(jsBs, wBs);
+
+    // 5) BM barrier inside outlined cold branch (ram = bank 0)
+    const jsBm = makeFrame(jsSession, [0, 10, 0, false, 0, 5, 0, 100, false]);
+    const wBm = makeFrame(wasmSession, [0, 10, 0, false, 0, 5, 0, 100, false]);
+    jsBm.blockedMemories[0] = 1;
+    wBm.blockedMemories[0] = 1;
+    assert.equal(wasmSession.run(wBm, 8), jsSession.run(jsBm, 8));
+    assert.equal(wBm.publishPending, true);
+    assertFramesEqual(jsBm, wBm);
+
+    // 6) OOB RangeError inside outlined cold branch (x=600 > 500) preserves pre-if and in-branch writes
+    const jsOob = makeFrame(jsSession, [0, 600, 0, false, 0, 5, 0, 100, false]);
+    const wOob = makeFrame(wasmSession, [0, 600, 0, false, 0, 5, 0, 100, false]);
+    assert.throws(() => jsSession.run(jsOob, 8), RangeError);
+    assert.throws(() => wasmSession.run(wOob, 8), RangeError);
+    assert.equal(wOob.states[5], 603);
+    assert.equal(wOob.states[2], (603 + 36 * 3) & 0xffff);
+    assertFramesEqual(jsOob, wOob);
+  } finally {
+    globalThis.WebAssembly.Module = OrigModule;
+    globalThis.WebAssembly.Instance = OrigInstance;
+  }
 });

@@ -9,6 +9,7 @@ import {
   type CallEffects,
   type FrameLine,
   SHARD_CODE_BUDGET,
+  appendLines,
   dirty,
   emitShardRoutes,
   finish,
@@ -29,7 +30,12 @@ import {
   artifactShardFactory,
   shardSourceKey,
 } from './artifacts.js';
-import { compileWasmResidentShard } from './wasm/index.js';
+import {
+  type WasmRegisteredShard,
+  type WasmSessionRuntime,
+  compileWasmResidentShard,
+  createWasmSessionRuntime,
+} from './wasm/index.js';
 
 /**
  * Statements per IR operation, the acceptance metric of #256. `statements` counts the
@@ -98,26 +104,23 @@ export function monolithicProgram(
   registers: readonly string[],
 ): string[] {
   const fence = fenceAfterResume(entries, `S[${binding.pc.index}]`);
-  const lines = [
-    'function run(F, deadline) {',
-    ...prelude(registers),
+  const lines = ['function run(F, deadline) {'];
+  appendLines(lines, prelude(registers));
+  lines.push(
     'while (true) {',
     'if (F.time >= deadline) return "deadline";',
     'if (F.resume !== 0) {',
     'if (F.due >= deadline) { F.time = deadline; return "deadline"; }',
     'F.time = Math.max(F.time, F.due);',
     'switch (F.resume) {',
-  ];
+  );
   entries.forEach((entry, index) => {
     lines.push(`case ${index + 1}: {`);
     entry.slots.forEach((slot, slotIndex) => lines.push(`${slot} = L[${slotIndex}];`));
-    lines.push(
-      'F.resume = 0;',
-      ...entry.suffix,
-      ...(entry.stop ? [] : fence),
-      entry.isolated ? publish : finish(entry.stop),
-      '}',
-    );
+    lines.push('F.resume = 0;');
+    appendLines(lines, entry.suffix);
+    if (!entry.stop) appendLines(lines, fence);
+    lines.push(entry.isolated ? publish : finish(entry.stop), '}');
   });
   lines.push(
     'default: throw new TypeError("Unknown direct JIT continuation");',
@@ -127,16 +130,14 @@ export function monolithicProgram(
     `switch (H.checkPc(S[${binding.pc.index}])) {`,
   );
   entries.forEach((entry, index) => {
-    lines.push(
-      `case ${entry.pc}: {`,
-      ...entry.barrier,
-      ...entry.guard,
-      `S[${binding.pc.index}] = ${entry.nextPc};`,
-      dirty('SD', binding.pc.index),
-      ...entry.prefix,
-    );
-    if (entry.duration !== undefined) lines.push(...elapsed(entry, index + 1));
-    lines.push(...entry.suffix, entry.isolated ? publish : finish(entry.stop), '}');
+    lines.push(`case ${entry.pc}: {`);
+    appendLines(lines, entry.barrier);
+    appendLines(lines, entry.guard);
+    lines.push(`S[${binding.pc.index}] = ${entry.nextPc};`, dirty('SD', binding.pc.index));
+    appendLines(lines, entry.prefix);
+    if (entry.duration !== undefined) appendLines(lines, elapsed(entry, index + 1));
+    appendLines(lines, entry.suffix);
+    lines.push(entry.isolated ? publish : finish(entry.stop), '}');
   });
   lines.push('default: return "fallback";', '}', '}', '}');
   return lines;
@@ -170,10 +171,14 @@ export function shardProgram(
   if (current.length) groups.push(current);
   let start = 0;
   const shards = groups.map((slice) => {
+    let maxSlots = 0;
+    for (const entry of slice) {
+      if (entry.slots.length > maxSlots) maxSlots = entry.slots.length;
+    }
     const shard = {
       start,
       entries: slice,
-      maxSlots: Math.max(...slice.map((entry) => entry.slots.length)),
+      maxSlots,
       lastPc: slice[slice.length - 1]!.pc,
       lastResume: start + slice.length,
       resumable: slice.some((entry) => entry.duration !== undefined),
@@ -186,22 +191,18 @@ export function shardProgram(
   const lines: string[] = [];
   shards.forEach((shard, shardIndex) => {
     const lower = shardIndex ? shards[shardIndex - 1]!.lastPc : undefined;
-    lines.push(
-      `function stepShard${shardIndex}(F, deadline, pc) {`,
-      ...prelude(registers(shard.maxSlots)),
-      'while (true) {',
-      'switch (pc) {',
-    );
+    lines.push(`function stepShard${shardIndex}(F, deadline, pc) {`);
+    appendLines(lines, prelude(registers(shard.maxSlots)));
+    lines.push('while (true) {', 'switch (pc) {');
     shard.entries.forEach((entry, offset) => {
+      lines.push(`case ${entry.pc}: {`);
+      appendLines(lines, entry.barrier);
+      appendLines(lines, entry.guard);
+      lines.push(`S[${binding.pc.index}] = ${entry.nextPc};`, dirty('SD', binding.pc.index));
+      appendLines(lines, entry.prefix);
+      appendLines(lines, elapsed(entry, shard.start + offset + 1));
+      appendLines(lines, entry.suffix);
       lines.push(
-        `case ${entry.pc}: {`,
-        ...entry.barrier,
-        ...entry.guard,
-        `S[${binding.pc.index}] = ${entry.nextPc};`,
-        dirty('SD', binding.pc.index),
-        ...entry.prefix,
-        ...elapsed(entry, shard.start + offset + 1),
-        ...entry.suffix,
         entry.isolated ? publish : stepFinish(entry.stop, lower, shard.lastPc, binding.pc.index),
         '}',
       );
@@ -210,22 +211,17 @@ export function shardProgram(
   });
   shards.forEach((shard, shardIndex) => {
     if (!shard.resumable) return;
-    lines.push(
-      `function resumeShard${shardIndex}(F, resume) {`,
-      ...prelude(registers(shard.maxSlots)),
-      'switch (resume) {',
-    );
+    lines.push(`function resumeShard${shardIndex}(F, resume) {`);
+    appendLines(lines, prelude(registers(shard.maxSlots)));
+    lines.push('switch (resume) {');
     shard.entries.forEach((entry, offset) => {
       if (entry.duration === undefined) return;
       lines.push(`case ${shard.start + offset + 1}: {`);
       entry.slots.forEach((slot, slotIndex) => lines.push(`${slot} = L[${slotIndex}];`));
-      lines.push(
-        'F.resume = 0;',
-        ...entry.suffix,
-        ...(entry.stop ? [] : fence),
-        entry.isolated ? publish : splitFinish(entry.stop),
-        '}',
-      );
+      lines.push('F.resume = 0;');
+      appendLines(lines, entry.suffix);
+      if (!entry.stop) appendLines(lines, fence);
+      lines.push(entry.isolated ? publish : splitFinish(entry.stop), '}');
     });
     lines.push('default: throw new TypeError("Unknown direct JIT continuation");', '}', '}');
   });
@@ -284,7 +280,11 @@ export function sameInstructions(
 export function refreshShard(shard: ResidentShard): void {
   shard.entries.sort((left, right) => left.pcValue - right.pcValue);
   shard.sourceSize = shard.entries.reduce((sum, entry) => sum + entry.residentSize, 0);
-  shard.maxSlots = Math.max(0, ...shard.entries.map((entry) => entry.slots.length));
+  let maxSlots = 0;
+  for (const entry of shard.entries) {
+    if (entry.slots.length > maxSlots) maxSlots = entry.slots.length;
+  }
+  shard.maxSlots = maxSlots;
   shard.resumable = shard.entries.some((entry) => entry.duration !== undefined);
 }
 
@@ -368,7 +368,7 @@ export function buildEntryChains(
   return chains;
 }
 
-function orderShardEntries(entries: readonly Instruction[]): readonly Instruction[] {
+export function orderShardEntries(entries: readonly Instruction[]): readonly Instruction[] {
   if (entries.length <= 2) return entries;
   return buildEntryChains(entries).flat();
 }
@@ -403,6 +403,8 @@ export function syncResidentShards(
       shard.dirty = true;
     }
     if (!next.length) {
+      shard.wasmReg?.release();
+      shard.wasmReg = undefined;
       state.shards.splice(shardIndex, 1);
       continue;
     }
@@ -819,28 +821,28 @@ export function residentShardProgram(
     );
   const sharedPause = needsPause && state !== undefined;
   const outlined: string[][] = [];
-  const lines = [
-    `function stepShard${shard.id}(F, deadline, pc, C) {`,
-    ...prelude(registers),
-    ...(traceHeads === undefined ? [] : ['let enterTracePc = pc;']),
-    ...(state === undefined ? [] : [state.prelude(), 'try {']),
-    ...(sharedPause ? ['let pauseResume = 0, pausePositive = false;'] : []),
-    'while (true) {',
-    'switch (pc) {',
-  ];
+  const lines = [`function stepShard${shard.id}(F, deadline, pc, C) {`];
+  appendLines(lines, prelude(registers));
+  if (traceHeads !== undefined) lines.push('let enterTracePc = pc;');
+  if (state !== undefined) lines.push(state.prelude(), 'try {');
+  if (sharedPause) lines.push('let pauseResume = 0, pausePositive = false;');
+  lines.push('while (true) {', 'switch (pc) {');
   orderedEntries.forEach((entry, index) => {
     const fallthrough = orderedEntries[index + 1];
+    lines.push(`case ${entry.pc}: {`);
+    if (traceHeads?.has(entry.pcValue)) {
+      lines.push(`if (enterTracePc !== ${entry.pc}) return ${entry.pc}; enterTracePc = NaN;`);
+    }
+    appendLines(lines, entry.barrier);
+    appendLines(lines, entry.render(entry.guard, state));
     lines.push(
-      `case ${entry.pc}: {`,
-      ...(traceHeads?.has(entry.pcValue)
-        ? [`if (enterTracePc !== ${entry.pc}) return ${entry.pc}; enterTracePc = NaN;`]
-        : []),
-      ...entry.barrier,
-      ...entry.render(entry.guard, state),
       `${state?.slot(binding.pc.index) ?? `S[${binding.pc.index}]`} = ${entry.nextPc};`,
       state?.dirty(binding.pc.index) ?? dirty('SD', binding.pc.index),
-      ...entry.outlinePrefix(outlined, state),
-      ...elapsed(
+    );
+    appendLines(lines, entry.outlinePrefix(outlined, state));
+    appendLines(
+      lines,
+      elapsed(
         entry,
         entry.resumeId,
         binding.host === true,
@@ -848,7 +850,9 @@ export function residentShardProgram(
         needsPause ? 'H.pauseInline' : undefined,
         sharedPause,
       ),
-      ...entry.render(entry.suffix, state),
+    );
+    appendLines(lines, entry.render(entry.suffix, state));
+    lines.push(
       entry.isolated
         ? publish
         : residentStepFinish(entry, stepInside, binding, fallthrough, state, needsPause),
@@ -859,8 +863,9 @@ export function residentShardProgram(
   // makes the range above a fast path rather than an ownership claim.
   lines.push('default: return pc;', '}');
   if (sharedPause) {
-    lines.push(
-      ...state.sharedPause(
+    appendLines(
+      lines,
+      state.sharedPause(
         'H.pauseInline(F, deadline, pauseResume, pausePositive)',
         binding.pc.index,
         stepInside,
@@ -868,31 +873,33 @@ export function residentShardProgram(
     );
   }
   lines.push('}');
-  if (state !== undefined) lines.push('} finally {', ...state.exit(), '}');
+  if (state !== undefined) {
+    lines.push('} finally {');
+    appendLines(lines, state.exit());
+    lines.push('}');
+  }
   lines.push('}');
-  if (state !== undefined) lines.push(...state.helper());
+  if (state !== undefined) appendLines(lines, state.helper());
   if (shard.resumable) {
-    lines.push(
-      `function resumeShard${shard.id}(F, resume, C) {`,
-      ...prelude(registers),
-      'switch (resume) {',
-    );
+    lines.push(`function resumeShard${shard.id}(F, resume, C) {`);
+    appendLines(lines, prelude(registers));
+    lines.push('switch (resume) {');
     shard.entries.forEach((entry) => {
       if (entry.duration === undefined) return;
       lines.push(`case ${entry.resumeId}: {`);
       if (entry.suffix.length > 0) {
         entry.slots.forEach((slot, slotIndex) => lines.push(`${slot} = L[${slotIndex}];`));
       }
+      lines.push('F.resume = 0;');
+      appendLines(lines, entry.suffix);
       lines.push(
-        'F.resume = 0;',
-        ...entry.suffix,
         entry.isolated ? publish : residentResumeFinish(entry.stop, binding.pc.index),
         '}',
       );
     });
     lines.push('default: throw new TypeError("Unknown direct JIT continuation");', '}', '}');
   }
-  for (const helper of outlined) lines.push(...helper);
+  for (const helper of outlined) appendLines(lines, helper);
   return lines;
 }
 
@@ -904,33 +911,26 @@ export function stagedEntryProgram(
   const pcIndex = binding.pc.index;
   const registers = Array.from({ length: entry.slots.length }, (_, index) => `v${index}`);
   const outlined: string[][] = [];
-  const lines = [
-    `function stepEntry${id}(F, deadline, _pc, C) {`,
-    ...prelude(registers),
-    ...entry.barrier,
-    ...entry.guard,
-    `S[${pcIndex}] = ${entry.nextPc};`,
-    dirty('SD', pcIndex),
-    ...entry.outlinePrefix(outlined),
-    ...elapsed(entry, entry.resumeId, binding.host === true),
-    ...entry.suffix,
-    entry.isolated ? publish : residentStepFinish(entry, undefined, binding),
-    '}',
-  ];
+  const lines = [`function stepEntry${id}(F, deadline, _pc, C) {`];
+  appendLines(lines, prelude(registers));
+  appendLines(lines, entry.barrier);
+  appendLines(lines, entry.guard);
+  lines.push(`S[${pcIndex}] = ${entry.nextPc};`, dirty('SD', pcIndex));
+  appendLines(lines, entry.outlinePrefix(outlined));
+  appendLines(lines, elapsed(entry, entry.resumeId, binding.host === true));
+  appendLines(lines, entry.suffix);
+  lines.push(entry.isolated ? publish : residentStepFinish(entry, undefined, binding), '}');
   if (entry.duration !== undefined) {
-    lines.push(
-      `function resumeEntry${id}(F, resume, C) {`,
-      ...prelude(registers),
-      ...(entry.suffix.length > 0
-        ? entry.slots.map((slot, slotIndex) => `${slot} = L[${slotIndex}];`)
-        : []),
-      'F.resume = 0;',
-      ...entry.suffix,
-      entry.isolated ? publish : residentResumeFinish(entry.stop, pcIndex),
-      '}',
-    );
+    lines.push(`function resumeEntry${id}(F, resume, C) {`);
+    appendLines(lines, prelude(registers));
+    if (entry.suffix.length > 0) {
+      entry.slots.forEach((slot, slotIndex) => lines.push(`${slot} = L[${slotIndex}];`));
+    }
+    lines.push('F.resume = 0;');
+    appendLines(lines, entry.suffix);
+    lines.push(entry.isolated ? publish : residentResumeFinish(entry.stop, pcIndex), '}');
   }
-  for (const helper of outlined) lines.push(...helper);
+  for (const helper of outlined) appendLines(lines, helper);
   return lines;
 }
 
@@ -949,32 +949,51 @@ export function sharedBodyProgram(
   const entry = variant.instruction;
   const registers = Array.from({ length: entry.slots.length }, (_, index) => `v${index}`);
   const outlined: string[][] = [];
-  const lines = [
-    `function stepShared${variant.id}(F, deadline, nextPc, C) {`,
-    ...prelude(registers),
-    ...entry.barrier,
-    ...entry.guard,
-    `S[${pcIndex}] = nextPc;`,
-    dirty('SD', pcIndex),
-    ...entry.outlinePrefix(outlined),
-    ...elapsed(entry, variant.resumeId, binding.host === true),
-    ...entry.suffix,
-    entry.isolated ? publish : residentStepFinish(entry, undefined, binding),
-    '}',
-  ];
+  const lines = [`function stepShared${variant.id}(F, deadline, nextPc, C) {`];
+  appendLines(lines, prelude(registers));
+  appendLines(lines, entry.barrier);
+  appendLines(lines, entry.guard);
+  lines.push(`S[${pcIndex}] = nextPc;`, dirty('SD', pcIndex));
+  appendLines(lines, entry.outlinePrefix(outlined));
+  appendLines(lines, elapsed(entry, variant.resumeId, binding.host === true));
+  appendLines(lines, entry.suffix);
+  lines.push(entry.isolated ? publish : residentStepFinish(entry, undefined, binding), '}');
   if (entry.duration !== undefined) {
-    lines.push(
-      `function resumeShared${variant.id}(F, resume, C) {`,
-      ...prelude(registers),
-      ...entry.slots.map((slot, slotIndex) => `${slot} = L[${slotIndex}];`),
-      'F.resume = 0;',
-      ...entry.suffix,
-      entry.isolated ? publish : residentResumeFinish(entry.stop, pcIndex),
-      '}',
-    );
+    lines.push(`function resumeShared${variant.id}(F, resume, C) {`);
+    appendLines(lines, prelude(registers));
+    entry.slots.forEach((slot, slotIndex) => lines.push(`${slot} = L[${slotIndex}];`));
+    lines.push('F.resume = 0;');
+    appendLines(lines, entry.suffix);
+    lines.push(entry.isolated ? publish : residentResumeFinish(entry.stop, pcIndex), '}');
   }
-  for (const helper of outlined) lines.push(...helper);
+  for (const helper of outlined) appendLines(lines, helper);
   return lines;
+}
+
+export function ensureWasmSession(
+  state: DirectJitCacheState,
+  binding: DirectJitBinding,
+): WasmSessionRuntime | undefined {
+  if (binding.wasmShards !== true || binding.host !== true) return undefined;
+  if (state.wasmSession !== undefined && state.wasmBridgeRef === binding.wasmBridge) {
+    return state.wasmSession;
+  }
+  if (state.wasmSession !== undefined || state.wasmBridgeRef !== undefined) {
+    for (const shard of state.shards) {
+      shard.wasmReg?.release();
+      shard.wasmReg = undefined;
+      if (shard.wasmCompiled === true) {
+        shard.functions = undefined;
+        shard.wasmCompiled = false;
+        shard.wasmBytes = 0;
+        shard.dirty = true;
+      }
+    }
+  }
+  const runtime = createWasmSessionRuntime(binding);
+  state.wasmSession = runtime;
+  state.wasmBridgeRef = runtime !== undefined ? binding.wasmBridge : undefined;
+  return runtime;
 }
 
 export function compileResidentShard(
@@ -983,14 +1002,20 @@ export function compileResidentShard(
   binding: DirectJitBinding,
   artifact: ArtifactCacheState,
   context: ArtifactBindingContext,
-  isWasmPc?: (pc: number) => boolean,
+  wasmSession?: WasmSessionRuntime,
+  edgeTrack = false,
 ): number {
+  shard.wasmReg?.release();
+  shard.wasmReg = undefined;
+  shard.edgeHits = undefined;
+  shard.edgeTrackRemaining = undefined;
   const buildFallbackSource = (): string => {
     const lines = residentShardProgram(shard, binding);
     const resume = shard.resumable ? `resumeShard${shard.id}` : 'undefined';
     return `"use strict";\n${lines.join('\n')}\nreturn [stepShard${shard.id}, ${resume}];`;
   };
   if (
+    wasmSession !== undefined &&
     binding.wasmShards === true &&
     binding.host === true &&
     (binding.deferShardPacking !== true || shard.hot === true) &&
@@ -1010,10 +1035,12 @@ export function compileResidentShard(
         artifact,
         context,
         buildFallbackSource,
-        isWasmPc,
+        wasmSession,
+        edgeTrack,
       );
       if (wasm !== undefined) {
         shard.functions = wasm.functions;
+        shard.wasmReg = wasm.registration;
         shard.wasmCompiled = true;
         shard.wasmBytes = wasm.bytes;
         shard.signature = Object.freeze([...shard.entries]);
@@ -1047,17 +1074,36 @@ function residentDispatcherProgram(
   shards: readonly ResidentShard[],
   entries: readonly Instruction[],
   binding: DirectJitBinding,
+  hasWasm = false,
 ): string[] {
   const shardIndex = new Map<number, number>();
   shards.forEach((shard, index) => {
     for (const entry of shard.entries) shardIndex.set(entry.pcValue, index);
   });
   const sorted = [...entries].sort((left, right) => left.pcValue - right.pcValue);
-  const lines = shards.map((_, index) => `const D${index} = SH[${index}];`);
+  const wasmShards = new Set<number>();
+  const jsShards = new Set<number>();
+  const wasmEntries = new Set<Instruction>();
+  for (const entry of sorted) {
+    const index = shardIndex.get(entry.pcValue)!;
+    const shard = shards[index]!;
+    if (hasWasm && shard.wasmReg !== undefined && shard.wasmReg.wasmPcSet.has(entry.pcValue)) {
+      wasmShards.add(index);
+      wasmEntries.add(entry);
+    } else {
+      jsShards.add(index);
+    }
+  }
+  const lines: string[] = [];
+  for (let index = 0; index < shards.length; index++) {
+    if (wasmShards.has(index)) lines.push(`const R${index} = WREG[${index}];`);
+    if (jsShards.has(index)) lines.push(`const D${index} = SH[${index}];`);
+  }
   lines.push(
     'function run(F, deadline) {',
     'const S = F.states;',
     'if (F.time >= deadline) return "deadline";',
+    ...(hasWasm ? ['F.wasmStatesValid = false;', 'F.wasmMirrorsValid = false;'] : []),
     'let pc;',
     'if (F.resume !== 0) {',
     'if (F.due >= deadline) { F.time = deadline; return "deadline"; }',
@@ -1077,16 +1123,26 @@ function residentDispatcherProgram(
     'let next;',
     'switch (pc) {',
   );
-  let current = -1;
+  const emitDispatch = (index: number, isWasm: boolean): void => {
+    if (isWasm) {
+      lines.push(`next = WASM(F, deadline, pc, R${index}, C, WLOOKUP); break;`);
+    } else {
+      lines.push(`next = D${index}(F, deadline, pc, C); break;`);
+    }
+  };
+  let currentIndex = -1;
+  let currentWasm = false;
   for (const entry of sorted) {
     const index = shardIndex.get(entry.pcValue)!;
-    if (index !== current) {
-      if (current >= 0) lines.push(`next = D${current}(F, deadline, pc, C); break;`);
-      current = index;
+    const isWasm = wasmEntries.has(entry);
+    if (index !== currentIndex || isWasm !== currentWasm) {
+      if (currentIndex >= 0) emitDispatch(currentIndex, currentWasm);
+      currentIndex = index;
+      currentWasm = isWasm;
     }
     lines.push(`case ${entry.pc}:`);
   }
-  if (current >= 0) lines.push(`next = D${current}(F, deadline, pc, C); break;`);
+  if (currentIndex >= 0) emitDispatch(currentIndex, currentWasm);
   lines.push(
     'default: return "fallback";',
     '}',
@@ -1108,6 +1164,7 @@ export function residentProgram(
 ): DirectJitProgram | undefined {
   syncResidentShards(state, entries, shardSize);
   if (!state.shards.length) return undefined;
+  const wasmSession = ensureWasmSession(state, binding);
   for (const shard of state.shards) {
     if (
       shard.functions !== undefined &&
@@ -1117,19 +1174,45 @@ export function residentProgram(
       state.stats.reusedShards++;
       continue;
     }
-    compileResidentShard(state, shard, binding, artifact, context);
+    compileResidentShard(state, shard, binding, artifact, context, wasmSession, false);
   }
 
-  const lines = residentDispatcherProgram(state.shards, entries, binding);
+  let wasmLookup: ((pc: number) => WasmRegisteredShard | undefined) | undefined;
+  let wasmRegs: readonly (WasmRegisteredShard | undefined)[] | undefined;
+  if (wasmSession !== undefined) {
+    const pcToWasmReg = new Map<number, WasmRegisteredShard>();
+    for (const shard of state.shards) {
+      shard.wasmReg?.setEdgeTrack(false);
+      if (shard.wasmReg !== undefined) {
+        for (const entry of shard.entries) {
+          if (shard.wasmReg.wasmPcSet.has(entry.pcValue)) {
+            pcToWasmReg.set(entry.pcValue, shard.wasmReg);
+          }
+        }
+      }
+    }
+    if (pcToWasmReg.size > 0) {
+      wasmSession.invalidateDispatchCache();
+      wasmLookup = (pc: number) => pcToWasmReg.get(pc);
+      wasmRegs = Object.freeze(state.shards.map((shard) => shard.wasmReg));
+    }
+  }
+
+  const hasWasm = wasmSession !== undefined && wasmLookup !== undefined;
+  const lines = residentDispatcherProgram(state.shards, entries, binding, hasWasm);
   const factory = new Function(
     'SH',
     'RES',
     'C',
+    ...(hasWasm ? ['WASM', 'WREG', 'WLOOKUP'] : []),
     `"use strict";\n${lines.join('\n')}\nreturn run;`,
   ) as (
     shards: readonly ResidentStep[],
     resumes: readonly (ResidentResume | undefined)[],
     constants: readonly unknown[],
+    runChain?: WasmSessionRuntime['runChain'],
+    wreg?: readonly (WasmRegisteredShard | undefined)[],
+    wlookup?: (pc: number) => WasmRegisteredShard | undefined,
   ) => (frame: DirectJitFrame, deadline: number) => DirectJitReason;
   const steps = Object.freeze(state.shards.map((shard) => shard.functions!.step));
   const resumeCount = state.nextResume;
@@ -1142,7 +1225,16 @@ export function residentProgram(
   let localCount = 0;
   for (const entry of entries) if (entry.slots.length > localCount) localCount = entry.slots.length;
   const program = {
-    run: factory(steps, Object.freeze(resumes), Object.freeze([...state.constants])),
+    run: hasWasm
+      ? factory(
+          steps,
+          Object.freeze(resumes),
+          Object.freeze([...state.constants]),
+          wasmSession.runChain,
+          wasmRegs,
+          wasmLookup,
+        )
+      : factory(steps, Object.freeze(resumes), Object.freeze([...state.constants])),
     shards: state.shards.length,
     pcs: Object.freeze(entries.map((entry) => entry.pcValue)),
     localCount,

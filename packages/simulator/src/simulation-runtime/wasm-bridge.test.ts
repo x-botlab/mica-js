@@ -29,6 +29,7 @@ function buildMcuLayout(host: JitRuntimeHost, mcu: Instance): DirectJitLayout {
     memories: new Map(),
     memoryBanks: [],
     memoryViews: [],
+    memoryVersionSlots: [],
     pinNames,
     pins: new Map(pinNames.map((n, i) => [n, i])),
     pinObjects,
@@ -625,7 +626,8 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
     pullBuilder.pin({ name: 'ref' });
     pullBuilder.pin({
       name: 'node',
-      initial: (b) => b.returnValue(b.combineIntents(b.resistor(b.pin('ref'), b.constant(types.number, 10_000)))),
+      initial: (b) =>
+        b.returnValue(b.combineIntents(b.resistor(b.pin('ref'), b.constant(types.number, 10_000)))),
     });
     const pullModel = pullBuilder.finish();
     const mcuModel = makeMcuModel();
@@ -775,7 +777,11 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
           'stored',
           body.select(
             types.number,
-            body.equal(types.logic, body.field(body.readSample('d0'), 'level'), types.logic.members.high),
+            body.equal(
+              types.logic,
+              body.field(body.readSample('d0'), 'level'),
+              types.logic.members.high,
+            ),
             (t) => t.constant(types.number, 1),
             (f) => f.constant(types.number, 0),
           ),
@@ -800,7 +806,11 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
               'stored',
               rising.select(
                 types.number,
-                rising.equal(types.logic, rising.field(rising.readSample('d0'), 'level'), types.logic.members.high),
+                rising.equal(
+                  types.logic,
+                  rising.field(rising.readSample('d0'), 'level'),
+                  types.logic.members.high,
+                ),
                 (t) => t.constant(types.number, 1),
                 (f) => f.constant(types.number, 0),
               ),
@@ -812,7 +822,11 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
                 'stored',
                 falling.select(
                   types.number,
-                  falling.equal(types.logic, falling.field(falling.readSample('d0'), 'level'), types.logic.members.high),
+                  falling.equal(
+                    types.logic,
+                    falling.field(falling.readSample('d0'), 'level'),
+                    types.logic.members.high,
+                  ),
                   (t) => t.constant(types.number, 1),
                   (f) => f.constant(types.number, 0),
                 ),
@@ -830,8 +844,12 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
       if (pc === 0) {
         // Init: LE=low, d0=high, cs=low, wr=high
         block.instruction({ pc: 0, nextPc: 1 }, (body) => {
-          const low = body.combineIntents(body.resistor(body.pin('gnd'), body.constant(types.number, 25)));
-          const high = body.combineIntents(body.resistor(body.pin('vdd'), body.constant(types.number, 25)));
+          const low = body.combineIntents(
+            body.resistor(body.pin('gnd'), body.constant(types.number, 25)),
+          );
+          const high = body.combineIntents(
+            body.resistor(body.pin('vdd'), body.constant(types.number, 25)),
+          );
           body.writeIntent('ack', low);
           body.writeIntent('d0', high);
           body.writeIntent('cs', low);
@@ -841,7 +859,9 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
       } else if (pc === 1) {
         // Loop 40 times toggling d0 while LE=low -> stays inside Wasm bridge
         block.instruction({ pc: 1, nextPc: 2 }, (body) => {
-          const low = body.combineIntents(body.resistor(body.pin('gnd'), body.constant(types.number, 25)));
+          const low = body.combineIntents(
+            body.resistor(body.pin('gnd'), body.constant(types.number, 25)),
+          );
           const cnt = body.readState('trigger', types.number);
           const next = body.add(cnt, body.constant(types.number, 1));
           body.writeState('trigger', next);
@@ -854,11 +874,16 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
         });
       } else if (pc === 2) {
         block.instruction({ pc: 2, nextPc: 1 }, (body) => {
-          const high = body.combineIntents(body.resistor(body.pin('vdd'), body.constant(types.number, 25)));
+          const high = body.combineIntents(
+            body.resistor(body.pin('vdd'), body.constant(types.number, 25)),
+          );
           body.writeIntent('d0', high);
           body.writeIntent('wr', high);
           body.if(
-            body.greaterThanOrEqual(body.readState('trigger', types.number), body.constant(types.number, 40)),
+            body.greaterThanOrEqual(
+              body.readState('trigger', types.number),
+              body.constant(types.number, 40),
+            ),
             (done) => {
               done.writeState('pc', done.constant(types.number, 3));
             },
@@ -868,8 +893,12 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
       } else if (pc === 3) {
         // Raise LE=high (fallback turns on follow0), toggle d0=low -> d0=high while LE=high, then LE=low
         block.instruction({ pc: 3, nextPc: 4 }, (body) => {
-          const high = body.combineIntents(body.resistor(body.pin('vdd'), body.constant(types.number, 25)));
-          const low = body.combineIntents(body.resistor(body.pin('gnd'), body.constant(types.number, 25)));
+          const high = body.combineIntents(
+            body.resistor(body.pin('vdd'), body.constant(types.number, 25)),
+          );
+          const low = body.combineIntents(
+            body.resistor(body.pin('gnd'), body.constant(types.number, 25)),
+          );
           body.writeIntent('ack', high);
           body.writeIntent('d0', low);
           body.elapse(body.constant(types.number, 5));
@@ -877,20 +906,26 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
       } else if (pc === 4) {
         // Explicitly test high while LE=high when follow0 previously saw high BEFORE LE=low (tests reaction.previous sync!)
         block.instruction({ pc: 4, nextPc: 5 }, (body) => {
-          const high = body.combineIntents(body.resistor(body.pin('vdd'), body.constant(types.number, 25)));
+          const high = body.combineIntents(
+            body.resistor(body.pin('vdd'), body.constant(types.number, 25)),
+          );
           body.writeIntent('d0', high);
           body.elapse(body.constant(types.number, 5));
         });
       } else if (pc === 5) {
         // Drop LE=low while d0=high (latchEdge captures stored=1), then drive d0=low in pc=6 inside Wasm bridge
         block.instruction({ pc: 5, nextPc: 6 }, (body) => {
-          const low = body.combineIntents(body.resistor(body.pin('gnd'), body.constant(types.number, 25)));
+          const low = body.combineIntents(
+            body.resistor(body.pin('gnd'), body.constant(types.number, 25)),
+          );
           body.writeIntent('ack', low);
           body.elapse(body.constant(types.number, 5));
         });
       } else if (pc === 6) {
         block.instruction({ pc: 6, nextPc: 7 }, (body) => {
-          const low = body.combineIntents(body.resistor(body.pin('gnd'), body.constant(types.number, 25)));
+          const low = body.combineIntents(
+            body.resistor(body.pin('gnd'), body.constant(types.number, 25)),
+          );
           body.writeIntent('d0', low);
           body.elapse(body.constant(types.number, 5));
         });
@@ -908,7 +943,12 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
           id: 'mcu',
           model: mcuModel,
           create: (ctx) => {
-            const reg = ctx.attachJit({ entry: 'cpu', code: 'code', pc: 'pc', translate: translateShared });
+            const reg = ctx.attachJit({
+              entry: 'cpu',
+              code: 'code',
+              pc: 'pc',
+              translate: translateShared,
+            });
             return { sync() {}, dispose: () => reg.dispose() };
           },
         },

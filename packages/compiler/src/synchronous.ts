@@ -19,6 +19,7 @@ import type {
   ResourceHandle,
 } from './types.js';
 import { createEnum, runtimeHelpers } from './values.js';
+import { appendLines } from './direct-jit/helpers.js';
 
 /**
  * Synchronous reaction/function compiler.
@@ -1080,7 +1081,7 @@ export function compileSynchronousBody(
       const paramCount = index === 0 ? 0 : regionParamCount(body.region);
       const emitted = emitter.emitFunction(index, body.region, paramCount);
       constIntentCounts[index] = emitted.constIntents;
-      fnLines.push(...emitted.lines);
+      appendLines(fnLines, emitted.lines);
     }
     if (usedHelpers.has('rs')) {
       lines.push(
@@ -1213,7 +1214,7 @@ export function compileSynchronousBody(
         '}',
       );
     }
-    lines.push(...fnLines);
+    appendLines(lines, fnLines);
     lines.push('return f0;');
     const source = `"use strict";\n${lines.join('\n')}`;
     // Only compiler templates enter Function; model constants and names stay in `C`.
