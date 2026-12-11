@@ -4,6 +4,7 @@ import type { DirectJitBinding, DirectJitDelay, DirectJitPinSample } from '../..
 import { isPureEliminableOp, isValueUsed } from '../analysis.js';
 import { type DirectFunctionIR, MAX_TIME, validIndex } from '../helpers.js';
 import type { Instruction, ResolveFunction, WasmEntrySource } from '../instruction.js';
+import { PIN_LEVEL_HIGH, PIN_LEVEL_LOW, PIN_LEVEL_UNKNOWN } from './bridge-layout.js';
 import {
   BLOCK_VOID,
   ByteWriter,
@@ -153,6 +154,8 @@ interface FoldContext {
   readonly foldedNulls: Set<number>;
   readonly constantSamples: Map<number, DirectJitPinSample>;
   readonly sampleDerived: Set<number>;
+  readonly dynamicSamplePins: Map<number, number>;
+  readonly dynamicPinLevels: Map<number, number>;
 }
 
 function createFoldContext(binding: DirectJitBinding, source: WasmEntrySource): FoldContext {
@@ -163,7 +166,29 @@ function createFoldContext(binding: DirectJitBinding, source: WasmEntrySource): 
     foldedNulls: new Set(),
     constantSamples: new Map(),
     sampleDerived: new Set(),
+    dynamicSamplePins: new Map(),
+    dynamicPinLevels: new Map(),
   };
+}
+
+function logicLevelEnumCode(value: unknown): number | undefined {
+  if (value === 'low') return PIN_LEVEL_LOW;
+  if (value === 'high') return PIN_LEVEL_HIGH;
+  if (value === 'unknown') return PIN_LEVEL_UNKNOWN;
+  return undefined;
+}
+
+function isDynamicLevelComparison(
+  op: Extract<OperationIR, { kind: 'binary' }>,
+  foldCtx: FoldContext,
+): boolean {
+  if (op.operator !== 'equal' && op.operator !== 'notEqual') return false;
+  if (!foldCtx.dynamicPinLevels.has(op.left) && !foldCtx.dynamicPinLevels.has(op.right)) {
+    return false;
+  }
+  const ok = (id: number): boolean =>
+    foldCtx.dynamicPinLevels.has(id) || logicLevelEnumCode(foldCtx.constants.get(id)) !== undefined;
+  return ok(op.left) && ok(op.right);
 }
 
 function foldStaticOp(ctx: FoldContext, op: OperationIR): boolean {
@@ -188,13 +213,22 @@ function foldStaticOp(ctx: FoldContext, op: OperationIR): boolean {
     case 'readSample': {
       if (op.pin.kind !== 'pin') return false;
       const sample = ctx.binding.constantPinSamples?.get(op.pin.name);
-      if (sample === undefined) return false;
+      if (sample === undefined) {
+        const pinIdx = ctx.binding.pins?.get(op.pin.name);
+        if (validIndex(pinIdx)) ctx.dynamicSamplePins.set(op.result, pinIdx);
+        return false;
+      }
       ctx.constantSamples.set(op.result, sample);
       return true;
     }
     case 'field': {
       const sample = ctx.constantSamples.get(op.value);
-      if (sample === undefined) return false;
+      if (sample === undefined) {
+        if (op.field === 'level' && ctx.dynamicSamplePins.has(op.value)) {
+          ctx.dynamicPinLevels.set(op.result, ctx.dynamicSamplePins.get(op.value)!);
+        }
+        return false;
+      }
       ctx.sampleDerived.add(op.result);
       if (op.field === 'voltage') {
         if (sample.voltage === null) {
@@ -409,6 +443,8 @@ function analyzeNativeHelper(
     foldedNulls: new Set(),
     constantSamples: new Map(),
     sampleDerived: new Set(),
+    dynamicSamplePins: new Map(),
+    dynamicPinLevels: new Map(),
   };
   const localKinds = new Map<number, StateValueKind>();
   const valueKinds = new Map<number, StateValueKind>();
@@ -429,7 +465,10 @@ function analyzeNativeHelper(
   };
 
   const isNonNumericFolded = (id: number): boolean =>
-    foldCtx.foldedNulls.has(id) || typeof foldCtx.constants.get(id) === 'string';
+    foldCtx.foldedNulls.has(id) ||
+    typeof foldCtx.constants.get(id) === 'string' ||
+    foldCtx.dynamicSamplePins.has(id) ||
+    foldCtx.dynamicPinLevels.has(id);
 
   const walkRegion = (region: RegionIR, allowYield: boolean): boolean => {
     for (const op of region.operations) {
@@ -456,9 +495,22 @@ function analyzeNativeHelper(
           if (op.left.kind === 'parameter' || op.right.kind === 'parameter') return false;
           break;
         case 'readSample':
-          if (op.pin.kind !== 'pin' || !foldCtx.constantSamples.has(op.result)) return false;
+          if (
+            op.pin.kind !== 'pin' ||
+            (!foldCtx.constantSamples.has(op.result) && !foldCtx.dynamicSamplePins.has(op.result))
+          ) {
+            return false;
+          }
           break;
         case 'field':
+          if (foldCtx.dynamicPinLevels.has(op.result)) {
+            bumpSsaInt32(op.value);
+            break;
+          }
+          if (!foldCtx.constants.has(op.result) && !foldCtx.foldedNulls.has(op.result)) {
+            return false;
+          }
+          break;
         case 'isNone':
         case 'nonNull':
         case 'optional':
@@ -510,6 +562,11 @@ function analyzeNativeHelper(
           break;
         case 'binary':
           if (foldCtx.constants.has(op.result) || foldCtx.constBools.has(op.result)) break;
+          if (isDynamicLevelComparison(op, foldCtx)) {
+            if (foldCtx.dynamicPinLevels.has(op.left)) bumpSsaInt32(op.left);
+            if (foldCtx.dynamicPinLevels.has(op.right)) bumpSsaInt32(op.right);
+            break;
+          }
           if (
             !isSupportedBinary(op.operator) ||
             isNonNumericFolded(op.left) ||
@@ -616,12 +673,23 @@ function analyzeNativeHelper(
           break;
         }
         case 'match': {
-          bumpSsa(op.value);
+          const isDynamicLevel = foldCtx.dynamicPinLevels.has(op.value);
+          if (isDynamicLevel) bumpSsaInt32(op.value);
+          else bumpSsa(op.value);
           if (!op.arms.length && !op.otherwise) return false;
           if ('result' in op) return false;
           for (const arm of op.arms) {
             if ('result' in arm.body) return false;
-            if (arm.pattern.kind !== 'number' && arm.pattern.kind !== 'bool') return false;
+            if (isDynamicLevel) {
+              if (
+                arm.pattern.kind !== 'enum' ||
+                logicLevelEnumCode(arm.pattern.member) === undefined
+              ) {
+                return false;
+              }
+            } else if (arm.pattern.kind !== 'number' && arm.pattern.kind !== 'bool') {
+              return false;
+            }
             if (!walkRegion(arm.body, allowYield)) return false;
           }
           if (op.otherwise && !walkRegion(op.otherwise, allowYield)) return false;
@@ -1293,6 +1361,12 @@ function analyzeEntryForBinding(
           }
           break;
         case 'binary':
+          if (isDynamicLevelComparison(op, foldCtx)) {
+            if (foldCtx.dynamicPinLevels.has(op.left)) useBitwise(op.left);
+            if (foldCtx.dynamicPinLevels.has(op.right)) useBitwise(op.right);
+            if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
+            break;
+          }
           if (!isSupportedBinary(op.operator)) return false;
           if (op.type.kind !== 'number' && op.type.kind !== 'bool') return false;
           if (
@@ -1377,10 +1451,25 @@ function analyzeEntryForBinding(
           if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
           break;
         case 'readSample':
-          if (op.pin.kind !== 'pin' || !foldCtx.constantSamples.has(op.result)) return false;
+          if (
+            op.pin.kind !== 'pin' ||
+            (!foldCtx.constantSamples.has(op.result) && !foldCtx.dynamicSamplePins.has(op.result))
+          ) {
+            return false;
+          }
           if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
           break;
         case 'field':
+          if (foldCtx.dynamicPinLevels.has(op.result)) {
+            useBitwise(op.value);
+            if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
+            break;
+          }
+          if (!foldCtx.constants.has(op.result) && !foldCtx.foldedNulls.has(op.result)) {
+            return false;
+          }
+          if (cU32 || cI32) ssaPromo.set(op.result, combineConstPromo(PROMO_NONE, cU32, cI32));
+          break;
         case 'isNone':
         case 'nonNull':
         case 'optional':
@@ -1619,12 +1708,18 @@ function analyzeEntryForBinding(
           break;
         }
         case 'match': {
-          useGeneral(op.value);
+          const isDynamicLevel = foldCtx.dynamicPinLevels.has(op.value);
+          if (isDynamicLevel) useBitwise(op.value);
+          else useGeneral(op.value);
           if (!op.arms.length && !op.otherwise) return false;
           for (const arm of op.arms) {
             if ('result' in arm.body) return false;
             const pat = arm.pattern;
-            if (pat.kind !== 'number' && pat.kind !== 'bool') {
+            if (isDynamicLevel) {
+              if (pat.kind !== 'enum' || logicLevelEnumCode(pat.member) === undefined) {
+                return false;
+              }
+            } else if (pat.kind !== 'number' && pat.kind !== 'bool') {
               return false;
             }
             if (!checkRegion(arm.body, allowYield)) return false;
@@ -2060,6 +2155,7 @@ class WasmStepEmitter {
       readonly mathRound: number;
       readonly mathMin: number;
       readonly mathMax: number;
+      readonly readPinLevel: number;
       readonly memLoad: number;
       readonly memStore: number;
       readonly writeCode: number;
@@ -3394,6 +3490,8 @@ class WasmStepEmitter {
       this.emitExitViaFlush(STATUS_INVALIDATED);
       this.popControl();
 
+      this.emitTrySettleFusedWasm();
+
       // if (fusedPending && !settleFusedFull(shardTime)) flags |= FLAG_PUBLISH_PENDING
       this.code.u8(OP_LOCAL_GET);
       this.code.u32(this.lFlags);
@@ -3540,6 +3638,60 @@ class WasmStepEmitter {
     this.code.u8(OP_LOCAL_SET);
     this.code.u32(this.lExitDur);
     this.emitElapseBranchToSlow(meta, false);
+    this.popControl();
+  }
+
+  /**
+   * Try settling a pending fused net inside the Wasm bridge before falling back to JS.
+   * Leaves `FLAG_FUSED_PENDING` set on return value `1` (bailout/fallback) so the caller's
+   * `settleFusedFull` slow path executes losslessly.
+   */
+  private emitTrySettleFusedWasm(): void {
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(FLAG_PUBLISH_PENDING | FLAG_FUSED_PENDING | FLAG_HAS_WASM_BRIDGE);
+    this.code.u8(OP_I32_AND);
+    this.code.i32Const(FLAG_FUSED_PENDING | FLAG_HAS_WASM_BRIDGE);
+    this.code.u8(OP_I32_EQ);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTime);
+    this.code.u8(OP_CALL);
+    this.code.u32(this.imports.settleFusedWasm);
+    this.code.u8(OP_LOCAL_TEE);
+    this.code.u32(this.lTmpI32B);
+    this.code.i32Const(0);
+    this.code.u8(OP_I32_EQ);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(~FLAG_FUSED_PENDING);
+    this.code.u8(OP_I32_AND);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lFlags);
+    this.emitElse();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTmpI32B);
+    this.code.i32Const(2);
+    this.code.u8(OP_I32_EQ);
+    this.pushControl('if');
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lFlags);
+    this.code.i32Const(~FLAG_FUSED_PENDING);
+    this.code.u8(OP_I32_AND);
+    this.code.i32Const(FLAG_PUBLISH_PENDING);
+    this.code.u8(OP_I32_OR);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(this.lFlags);
+    this.emitElse();
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(this.lTmpI32B);
+    this.code.i32Const(0);
+    this.code.u8(OP_I32_LT_S);
+    this.code.u8(OP_BR_IF);
+    this.code.u32(this.controlStack.length - 1);
+    this.popControl();
+    this.popControl();
     this.popControl();
   }
 
@@ -3753,6 +3905,7 @@ class WasmStepEmitter {
     this.code.u8(OP_LOCAL_GET);
     this.code.u32(this.lElapseDyn);
     this.pushControl('if');
+    this.emitTrySettleFusedWasm();
     this.code.u8(OP_LOCAL_GET);
     this.code.u32(this.lFlags);
     this.code.i32Const(FLAG_FUSED_PENDING);
@@ -3941,8 +4094,8 @@ class WasmStepEmitter {
         return;
       }
       if (
-        op.kind === 'readSample' ||
-        op.kind === 'field' ||
+        (op.kind === 'readSample' && !foldCtx.dynamicSamplePins.has(op.result)) ||
+        (op.kind === 'field' && !foldCtx.dynamicPinLevels.has(op.result)) ||
         op.kind === 'isNone' ||
         op.kind === 'nonNull' ||
         op.kind === 'optional'
@@ -3974,6 +4127,21 @@ class WasmStepEmitter {
             op.left.name === op.right.name,
         });
         return;
+      case 'readSample': {
+        const pinIdx = foldCtx.dynamicSamplePins.get(op.result);
+        if (pinIdx === undefined) return;
+        this.code.i32Const(pinIdx);
+        this.code.u8(OP_CALL);
+        this.code.u32(this.imports.readPinLevel);
+        this.bindComputed(op.result, 'i32_u');
+        return;
+      }
+      case 'field': {
+        if (!foldCtx.dynamicPinLevels.has(op.result)) return;
+        this.emitValueOnStack(op.value, foldCtx);
+        this.bindComputed(op.result, 'i32_u');
+        return;
+      }
       case 'now':
         this.code.u8(OP_LOCAL_GET);
         this.code.u32(this.lTime);
@@ -5074,8 +5242,10 @@ class WasmStepEmitter {
       }
       case 'match': {
         this.pushLocalScope();
-        const matchVal = this.allocLocal(VAL_F64);
-        this.emitAsF64(op.value, foldCtx);
+        const isDynamicLevel = foldCtx.dynamicPinLevels.has(op.value);
+        const matchVal = this.allocLocal(isDynamicLevel ? VAL_I32 : VAL_F64);
+        if (isDynamicLevel) this.emitValueOnStack(op.value, foldCtx);
+        else this.emitAsF64(op.value, foldCtx);
         this.code.u8(OP_LOCAL_SET);
         this.code.u32(matchVal);
         const baseDirty = new Set(this.dirtyStates);
@@ -5086,10 +5256,16 @@ class WasmStepEmitter {
         for (const arm of op.arms) {
           this.code.u8(OP_LOCAL_GET);
           this.code.u32(matchVal);
-          const pat = arm.pattern as Extract<MatchPatternIR, { kind: 'number' | 'bool' }>;
-          const pv = pat.kind === 'bool' ? (pat.value ? 1 : 0) : pat.value;
-          this.code.f64Const(pv);
-          this.code.u8(OP_F64_EQ);
+          if (isDynamicLevel) {
+            const pat = arm.pattern as Extract<MatchPatternIR, { kind: 'enum' }>;
+            this.code.i32Const(logicLevelEnumCode(pat.member)!);
+            this.code.u8(OP_I32_EQ);
+          } else {
+            const pat = arm.pattern as Extract<MatchPatternIR, { kind: 'number' | 'bool' }>;
+            const pv = pat.kind === 'bool' ? (pat.value ? 1 : 0) : pat.value;
+            this.code.f64Const(pv);
+            this.code.u8(OP_F64_EQ);
+          }
           this.pushControl('if');
           depth++;
           this.dirtyStates.clear();
@@ -5248,7 +5424,10 @@ class WasmStepEmitter {
     let usesTime = false;
 
     const isNonNumericFolded = (id: number): boolean =>
-      foldCtx.foldedNulls.has(id) || typeof foldCtx.constants.get(id) === 'string';
+      foldCtx.foldedNulls.has(id) ||
+      typeof foldCtx.constants.get(id) === 'string' ||
+      foldCtx.dynamicSamplePins.has(id) ||
+      foldCtx.dynamicPinLevels.has(id);
 
     const recordUse = (id: number, int32Bitwise: boolean): boolean => {
       if (id > ssaMaxId) ssaMaxId = id;
@@ -5521,6 +5700,7 @@ class WasmStepEmitter {
             break;
           }
           case 'match': {
+            if (foldCtx.dynamicPinLevels.has(op.value)) return false;
             if (!recordUse(op.value, false)) return false;
             if (!op.arms.length && !op.otherwise) return false;
             if ('result' in op) return false;
@@ -5669,6 +5849,23 @@ class WasmStepEmitter {
     rightId: number,
     foldCtx: FoldContext,
   ): void {
+    if (
+      (operator === 'equal' || operator === 'notEqual') &&
+      (foldCtx.dynamicPinLevels.has(leftId) || foldCtx.dynamicPinLevels.has(rightId))
+    ) {
+      const emitLevel = (id: number): void => {
+        if (foldCtx.dynamicPinLevels.has(id)) {
+          this.emitValueOnStack(id, foldCtx);
+        } else {
+          this.code.i32Const(logicLevelEnumCode(foldCtx.constants.get(id))!);
+        }
+      };
+      emitLevel(leftId);
+      emitLevel(rightId);
+      this.code.u8(operator === 'equal' ? OP_I32_EQ : OP_I32_NE);
+      this.bindComputed(resultId, 'bool');
+      return;
+    }
     switch (operator) {
       case 'bitAnd': {
         const lConst = this.constNumOf(leftId, foldCtx);
@@ -6084,6 +6281,8 @@ class WasmStepEmitter {
         foldedNulls: new Set(),
         constantSamples: new Map(),
         sampleDerived: new Set(),
+        dynamicSamplePins: new Map(),
+        dynamicPinLevels: new Map(),
       };
       this.valuesMap = gValues;
       this.trackingSsaUses = false;
@@ -6843,6 +7042,7 @@ export function compileWasmShardArtifact(
   void helperBodyCallsHost;
 
   const nameCallsHost = (fn: DirectFunctionIR, name: string): boolean => {
+    if (isNativeWasmHelperEligible(binding, name)) return false;
     const cached = helperCallsHostMemo.get(fn);
     if (cached !== undefined) return cached;
     const subCycle = { hit: false };
@@ -6960,6 +7160,7 @@ export function compileWasmShardArtifact(
   const mathRound = builder.addImport('env', 'mathRound', [VAL_F64], [VAL_F64]);
   const mathMin = builder.addImport('env', 'mathMin', [VAL_F64, VAL_F64], [VAL_F64]);
   const mathMax = builder.addImport('env', 'mathMax', [VAL_F64, VAL_F64], [VAL_F64]);
+  const readPinLevel = builder.addImport('env', 'readPinLevel', [VAL_I32], [VAL_I32]);
   const memLoad = builder.addImport(
     'env',
     'memLoad',
@@ -7082,6 +7283,7 @@ export function compileWasmShardArtifact(
       mathRound,
       mathMin,
       mathMax,
+      readPinLevel,
       memLoad,
       memStore,
       writeCode,
@@ -7176,6 +7378,7 @@ export function compileNativeWasmHelperArtifact(
   const mathRound = builder.addImport('env', 'mathRound', [VAL_F64], [VAL_F64]);
   const mathMin = builder.addImport('env', 'mathMin', [VAL_F64, VAL_F64], [VAL_F64]);
   const mathMax = builder.addImport('env', 'mathMax', [VAL_F64, VAL_F64], [VAL_F64]);
+  const readPinLevel = builder.addImport('env', 'readPinLevel', [VAL_I32], [VAL_I32]);
   const memLoad = builder.addImport(
     'env',
     'memLoad',
@@ -7295,6 +7498,7 @@ export function compileNativeWasmHelperArtifact(
       mathRound,
       mathMin,
       mathMax,
+      readPinLevel,
       memLoad,
       memStore,
       writeCode,

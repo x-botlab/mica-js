@@ -27,6 +27,7 @@ export interface PinEffectCallbacks {
   onReadPin(pin: string | null): void;
   onWritePin(pin: string | null, targets: IntentPinTargets): void;
   onCall?(name: string): void;
+  onReadDerived?(name: string): void;
   onWriteState?(name: string): void;
   onWriteMemory?(name: string | null): void;
   onSideEffect?(): void;
@@ -102,6 +103,14 @@ export interface FusedNetSyncPlan {
   readonly writesSwitchedNets: readonly number[];
 }
 
+export interface ConstantNetBranch {
+  readonly pin: ElectricalPin;
+  readonly voltage: number;
+  readonly branch: ResistorBranch;
+}
+
+const EMPTY_CONSTANT_BRANCHES: readonly ConstantNetBranch[] = Object.freeze([]);
+
 export interface SwitchedNet {
   readonly netIdx: number;
   readonly slots: readonly number[];
@@ -109,6 +118,7 @@ export interface SwitchedNet {
   readonly pin0: ElectricalPin | undefined;
   readonly pin1: ElectricalPin | undefined;
   readonly floatingSamples: readonly PinSample[];
+  readonly constantBranches: readonly ConstantNetBranch[];
   active: boolean;
   pending: boolean;
   fusedPending: boolean;
@@ -150,6 +160,7 @@ export interface BoardFusionPlan {
   readonly constantVoltages: Float64Array;
   readonly switchedNetBySlot: (SwitchedNet | undefined)[];
   readonly switchedNetsByNet: (SwitchedNet | undefined)[];
+  readonly constantPinSwitchedNets: readonly (readonly SwitchedNet[] | undefined)[];
   readonly slotNet: Int32Array;
   readonly netSlots: readonly (readonly number[])[];
   readonly netIds: readonly string[];
@@ -228,6 +239,9 @@ export function scanRegionPinEffects(region: RegionIR, callbacks: PinEffectCallb
         callbacks.onWritePin(op.pin.kind === 'pin' ? op.pin.name : null, targets);
         return;
       }
+      case 'read':
+        if (op.resource === 'derived') callbacks.onReadDerived?.(op.name);
+        return;
       case 'write':
         callbacks.onWriteState?.(op.name);
         return;
@@ -374,6 +388,7 @@ export function analyzeBoardFusion(
       constantVoltages,
       switchedNetBySlot,
       switchedNetsByNet,
+      constantPinSwitchedNets: [],
       slotNet,
       netSlots,
       netIds,
@@ -405,6 +420,9 @@ export function analyzeBoardFusion(
   const coupling = Array.from({ length: netCount }, () => new Set<number>());
   // Non-constant nets that observe a cross-net or unknown resistor branch, so not single-node-switched.
   const coupledNets = new Uint8Array(netCount);
+  const dynamicWrittenConstSlots = new Uint8Array(totalSlots);
+  const constantBranchesByNet: (ConstantNetBranch[] | undefined)[] = new Array(netCount);
+  const constantPinSwitchedNets: (SwitchedNet[] | undefined)[] = new Array(totalSlots);
 
   const instanceNonConstantNets = new Map<Instance, number[]>();
   for (const instance of instances) {
@@ -449,6 +467,10 @@ export function analyzeBoardFusion(
 
     const onWritePin = (pinName: string | null, targets: IntentPinTargets): void => {
       if (pinName === null) {
+        for (const pin of instance.pins.values()) {
+          const slot = electricalSlotOf(pin);
+          if (isConstantNet(slotNet[slot]!)) dynamicWrittenConstSlots[slot] = 1;
+        }
         if (targets === 'unknown') {
           coupleAllInstanceNonConstant(instance);
           return;
@@ -467,6 +489,7 @@ export function analyzeBoardFusion(
       }
       const srcNet = nonConstantNetOf(instance, pinName);
       if (srcNet === undefined) {
+        dynamicWrittenConstSlots[electricalSlotOf(instance.pins.get(pinName)!)] = 1;
         // Writing on a constant net may still attach a resistor to a non-constant target.
         if (targets === 'unknown') {
           coupleAllInstanceNonConstant(instance);
@@ -545,13 +568,22 @@ export function analyzeBoardFusion(
     // Also include materialized `pin.initial` resistor intents across pins on this instance.
     for (const pin of instance.pins.values()) {
       if (pin.intent.length === 0) continue;
-      const srcNet = slotNet[electricalSlotOf(pin)]!;
+      const srcSlot = electricalSlotOf(pin);
+      const srcNet = slotNet[srcSlot]!;
       for (const branch of pin.intent) {
         const dstNet = slotNet[electricalSlotOf(branch.to)]!;
         if (!isConstantNet(srcNet) && !isConstantNet(dstNet) && srcNet !== dstNet) {
           couplePair(srcNet, dstNet);
         } else if (isConstantNet(srcNet) && !isConstantNet(dstNet)) {
-          coupledNets[dstNet] = 1;
+          if (dynamicWrittenConstSlots[srcSlot] !== 0) {
+            coupledNets[dstNet] = 1;
+          } else {
+            (constantBranchesByNet[dstNet] ??= []).push({
+              pin,
+              voltage: netVoltages[srcNet]!,
+              branch,
+            });
+          }
         }
       }
     }
@@ -593,6 +625,7 @@ export function analyzeBoardFusion(
       netKinds[netIdx] = 'single-node-switched';
       counts.singleNodeSwitched++;
       const pins = slots.map((slot) => slotPin[slot]!);
+      const branches = constantBranchesByNet[netIdx];
       const switched: SwitchedNet = {
         netIdx,
         slots,
@@ -600,6 +633,8 @@ export function analyzeBoardFusion(
         pin0: pins.length === 2 ? pins[0] : undefined,
         pin1: pins.length === 2 ? pins[1] : undefined,
         floatingSamples: pins.map(() => FLOATING_SAMPLE),
+        constantBranches:
+          branches === undefined ? EMPTY_CONSTANT_BRANCHES : Object.freeze(branches),
         active: true,
         pending: false,
         fusedPending: false,
@@ -617,6 +652,11 @@ export function analyzeBoardFusion(
       };
       switchedNetsByNet[netIdx] = switched;
       for (const slot of slots) switchedNetBySlot[slot] = switched;
+      for (const cb of switched.constantBranches) {
+        const dependents = (constantPinSwitchedNets[electricalSlotOf(cb.pin)] ??= []);
+        // All branches for one switched net are indexed together.
+        if (dependents[dependents.length - 1] !== switched) dependents.push(switched);
+      }
     } else {
       netKinds[netIdx] = 'residual';
       counts.residual++;
@@ -630,6 +670,7 @@ export function analyzeBoardFusion(
     constantVoltages,
     switchedNetBySlot,
     switchedNetsByNet,
+    constantPinSwitchedNets,
     slotNet,
     netSlots,
     netIds,
@@ -664,6 +705,7 @@ export function evaluateSwitchedNetVoltage(
   constantVoltages: Float64Array,
 ): SwitchedVoltageResult {
   const pins = net.pins;
+  const constantBranches = net.constantBranches;
   let branchCount = 0;
   let firstVoltage = 0;
   let sameVoltage = true;
@@ -696,6 +738,16 @@ export function evaluateSwitchedNetVoltage(
       branchCount++;
     }
   }
+  for (let i = 0; i < constantBranches.length; i++) {
+    const cb = constantBranches[i]!;
+    const r = cb.branch.resistance;
+    if (!Number.isFinite(r) || r < 0.001 || r > 1_000_000_000) {
+      validateResistance(r, { instanceId: cb.pin.instance, resource: cb.pin.name });
+    }
+    if (branchCount === 0) firstVoltage = cb.voltage;
+    else if (cb.voltage !== firstVoltage) sameVoltage = false;
+    branchCount++;
+  }
 
   if (branchCount === 0) return { kind: 'voltage', voltage: null };
   if (sameVoltage) return { kind: 'voltage', voltage: cleanZero(firstVoltage) };
@@ -715,6 +767,13 @@ export function evaluateSwitchedNetVoltage(
       if (av > vScale) vScale = av;
     }
   }
+  for (let i = 0; i < constantBranches.length; i++) {
+    const cb = constantBranches[i]!;
+    const g = 1 / cb.branch.resistance;
+    if (g > gScale) gScale = g;
+    const av = Math.abs(cb.voltage);
+    if (av > vScale) vScale = av;
+  }
 
   if (vScale === 0) return { kind: 'voltage', voltage: 0 };
   if (!(gScale > 0)) return { kind: 'demote', coupledNetIdx: -1 };
@@ -732,6 +791,12 @@ export function evaluateSwitchedNetVoltage(
       gTotal += gs;
       rhs += gs * (v / vScale);
     }
+  }
+  for (let i = 0; i < constantBranches.length; i++) {
+    const cb = constantBranches[i]!;
+    const gs = 1 / cb.branch.resistance / gScale;
+    gTotal += gs;
+    rhs += gs * (cb.voltage / vScale);
   }
 
   if (!(gTotal > 0) || !Number.isFinite(gTotal) || !Number.isFinite(rhs)) {

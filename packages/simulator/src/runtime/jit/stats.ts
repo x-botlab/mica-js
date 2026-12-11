@@ -525,6 +525,12 @@ export interface JitRuntimeHost extends Pick<
   | 'electricalSlot'
   | 'deadElectricalSlots'
   | 'promoteDeadPin'
+  | 'parkedPinMask'
+  | 'hasParkedOscillators'
+  | 'touchPinIntent'
+  | 'wakeAllParkedOscillators'
+  | 'deferredSampleMask'
+  | 'ensurePinFresh'
 > {
   time: number;
   phase: string;
@@ -533,6 +539,7 @@ export interface JitRuntimeHost extends Pick<
   readonly boardFusion: boolean;
   readonly wasmShards: boolean;
   readonly constantPinSamples: readonly (ElectricalPin['sample'] | undefined)[];
+  readonly constantPinSwitchedNets: readonly (readonly SwitchedNet[] | undefined)[];
   readonly switchedNetBySlot: readonly (SwitchedNet | undefined)[];
   readonly fusionSlotNet: Int32Array;
   readonly sampleSlotsBySlot: readonly ResourceSlot[];
@@ -560,6 +567,7 @@ export interface JitRuntimeHost extends Pick<
   ): 0 | 1 | 2;
   stageFusedSwitched(net: SwitchedNet): boolean;
   settleFusedSwitched(time: number, callerInstance?: Instance): boolean;
+  demoteConstantPinSwitchedNets(slot: number, syncImmediate: boolean): void;
   demoteSwitchedNet(netIdx: number, coupledNetIdx?: number, syncImmediate?: boolean): void;
   stageDeferredDeadWrite(pin: ElectricalPin, slot: number, value: readonly ResistorBranch[]): void;
   readonly executionEnd: number;
@@ -579,6 +587,7 @@ export interface JitRuntimeHost extends Pick<
   boundary(source?: BoundarySource): void;
   boundaryIsClean(): boolean;
   flushDeferredElectrical(): void;
+  flushDeferredElectricalForSlots(slots: readonly number[] | undefined, unknown: boolean): void;
   canContinueDirect(jit: Jit, horizon: number): boolean;
   /** Validate the scheduler window and reserve one one-shot batch commit. */
   prepareBatch(batch: BoundBatch, schedulerYieldAt?: number): PreparedBatch | undefined;

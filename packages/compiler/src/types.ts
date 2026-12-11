@@ -139,6 +139,8 @@ export interface ResumableFrame {
   direct?: DirectResumableResources | null | undefined;
   /** Per-frame memoized constant resistor intents when `hoistConstResistors` is enabled. */
   constIntents?: unknown[] | undefined;
+  /** Per-frame bound synchronous callee runners when `resolveFunction` is provided. */
+  callees?: readonly ((args?: readonly unknown[]) => unknown)[] | undefined;
 }
 
 /** Returns true when the body suspended, false when it completed. */
@@ -171,6 +173,8 @@ export interface ResumableCompileOptions extends CompileOptions {
   readonly hoistConstResistors?: boolean;
   /** Emit flat typed-bank fast paths backed by `ExecutionHost.bindDirect` alongside `R[index]`. */
   readonly directResources?: boolean;
+  /** Static function resolver for synchronous helpers; unresolved, recursive, or suspending callees reject the body as a whole. */
+  readonly resolveFunction?: (name: string) => RegionIR | undefined;
 }
 
 export type CompiledComputation = (host: ExecutionHost) => unknown;
@@ -265,6 +269,7 @@ export interface DirectJitPinSample {
 export interface WasmSwitchedBridge {
   readonly writePinWasm: (pinIdx: number, handle: number, singleWrite: number) => number;
   readonly settleFusedWasm: (time: number) => number;
+  readPinLevel?(pinIdx: number): number;
   syncIn(frame: DirectJitFrame, shardKey?: object): boolean;
   flushOut(frame?: DirectJitFrame, invalidateSync?: boolean): void;
   learnPinHandle(pinIdx: number, handle: number, intentObj: unknown, shardKey?: object): void;
@@ -412,6 +417,8 @@ export interface DirectJitFrame {
   ) => void;
   /** Optional prebound pin objects indexed by `DirectJitBinding.pins`. */
   readonly pins?: readonly { readonly sample: unknown }[];
+  /** Optional bridge-aware pin level reader used by compiled Wasm shards (`-1` if invalid). */
+  readPinLevel?(pinIdx: number): number;
   /** Optional per-frame cache for constant resistor intents. */
   resistors?: unknown[];
   /** Optional prebound pin-intent writer indexed by `DirectJitBinding.pins`. */

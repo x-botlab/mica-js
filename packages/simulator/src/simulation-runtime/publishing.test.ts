@@ -4,7 +4,9 @@ import { compileDDL } from '@mica-js/ddl';
 import { createDeviceBuilder, types, type DeviceIR } from '@mica-js/device-model';
 import type { DeviceMetadata } from '@mica-js/document/schematic';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ElectricalNetwork } from '../electrical';
 import { createBoard, createDeviceLibrary } from '../runtime';
+import type { Instance } from '../runtime/instance';
 import { publishGate } from '../runtime/publish-gate';
 import type { DeviceAdapter, DeviceContext, InstanceDescription, TopicMessage } from '../types';
 import { copyPayload } from './payload';
@@ -386,6 +388,133 @@ describe('topic publishing', () => {
     expect(guardedPublish(jit, false)).toBe('INVALID_CALL_STATE');
     expect(guardedPublish(jit, true)).toBe('INVALID_CALL_STATE');
   });
+
+  it.each(['select', 'early return'])(
+    'subscribes to a hoisted pin read only past the %s gate',
+    (form) => {
+      const builder = createDeviceBuilder({ name: 'GatedSample' });
+      builder.pin({ name: 'vcc' });
+      builder.pin({ name: 'gnd' });
+      builder.pin({
+        name: 'q',
+        initial: (body) =>
+          body.returnValue(body.resistor(body.pin('p'), body.constant(types.number, 100))),
+      });
+      builder.pin({
+        name: 'p',
+        low: 0.8,
+        high: 2,
+        initial: (body) =>
+          body.returnValue(body.resistor(body.pin('gnd'), body.constant(types.number, 25))),
+      });
+      builder.state({ name: 'gate', type: types.bool, initial: false });
+      builder.state({ name: 'seen', type: types.number, initial: -1 });
+      const reaction = {
+        name: 'recordSample',
+        sourcePath: ['sampleWhenEnabled'] as const,
+        previous: 'previous',
+        current: 'current',
+        captures: [],
+      };
+      if (form === 'select') {
+        builder.derived({ name: 'sampleWhenEnabled', type: types.bool }, (body) => {
+          const level = body.field(body.readSample('p'), 'level');
+          body.returnValue(
+            body.select(
+              types.bool,
+              body.readState('gate', types.bool),
+              (yes) => yes.equal(types.logic, level, types.logic.members.high),
+              (no) => no.constant(types.bool, false),
+            ),
+          );
+        });
+        builder.reaction({ ...reaction, sourceType: types.bool }, {}, (body, { current }) => {
+          const seen = body.select(
+            types.number,
+            current,
+            (high) => high.constant(types.number, 1),
+            (low) => low.constant(types.number, 0),
+          );
+          body.writeState('seen', seen);
+        });
+      } else {
+        builder.derived({ name: 'sampleWhenEnabled', type: types.number }, (body) => {
+          const level = body.field(body.readSample('p'), 'level');
+          body.if(body.not(body.readState('gate', types.bool)), (disabled) =>
+            disabled.returnValue(disabled.constant(types.number, -1)),
+          );
+          body.returnValue(
+            body.select(
+              types.number,
+              body.equal(types.logic, level, types.logic.members.high),
+              (high) => high.constant(types.number, 1),
+              (low) => low.constant(types.number, 0),
+            ),
+          );
+        });
+        builder.reaction({ ...reaction, sourceType: types.number }, {}, (body, { current }) => {
+          body.writeState('seen', current);
+        });
+      }
+      const library = createDeviceLibrary([
+        { id: 'dut', model: builder.finish(), create: () => ({ sync() {}, dispose() {} }) },
+      ]);
+      const board = createBoard(
+        library,
+        {
+          instances: [{ id: 'dut', type: 'dut' }],
+          nets: [
+            { id: 'vcc', voltage: 3.3, pins: [{ instance: 'dut', pin: 'vcc' }] },
+            { id: 'gnd', voltage: 0, pins: [{ instance: 'dut', pin: 'gnd' }] },
+          ],
+        },
+        { execution: 'throughput', boardFusion: false },
+      );
+      try {
+        board.runUntil(0);
+        const runtime = board as unknown as {
+          readonly instances: readonly Instance[];
+          readonly network: ElectricalNetwork;
+          readonly deferredElectricalLength: number;
+          electricalSlot: Instance['board']['electricalSlot'];
+          markElectricalDirty(slot: number): void;
+          boundary(): void;
+        };
+        const instance = runtime.instances[0]!;
+        const pin = instance.pins.get('p')!;
+        const sampleSlot = instance.sampleResources.get('p')!;
+        const slot = runtime.electricalSlot(pin);
+        expect(sampleSlot.subscribers.size).toBe(0);
+
+        // Cache both micro-island configurations before deferring the next transition.
+        const low = pin.intent;
+        const high = [{ to: instance.pins.get('vcc')!, resistance: 25 }];
+        for (const intent of [high, low]) {
+          pin.intent = intent;
+          runtime.network.solveSlot(slot);
+        }
+        pin.intent = high;
+        runtime.markElectricalDirty(slot);
+        runtime.boundary();
+        expect(runtime.deferredElectricalLength).toBe(1);
+        expect(pin.sample.level).toBe('low');
+        expect(instance.states.get('seen')).toBe(-1);
+
+        instance.host.write('gate', true);
+        runtime.boundary();
+        expect(runtime.deferredElectricalLength).toBe(0);
+        expect(sampleSlot.subscribers.size).toBe(1);
+        expect(pin.sample.level).toBe('high');
+        expect(instance.states.get('seen')).toBe(1);
+
+        instance.host.write('gate', false);
+        runtime.boundary();
+        expect(sampleSlot.subscribers.size).toBe(0);
+      } finally {
+        board.dispose();
+      }
+    },
+  );
 
   it('drops the flush-stage copies and messages, not the delivered stream, without a listener', async () => {
     async function run(listener: boolean) {

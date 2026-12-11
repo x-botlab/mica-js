@@ -19,6 +19,7 @@ export const BRIDGE_HDR_ERROR_CODE = 36; // i32 (0=ok, 1=RangeError OOB, 2=TypeE
 export const BRIDGE_HDR_MCU_PIN_COUNT = 40; // i32
 export const BRIDGE_HDR_STAGED_OLD_PREV = 44; // i32
 export const BRIDGE_HDR_NEED_PUBLISH = 48; // i32 (0 | 1)
+export const BRIDGE_HDR_BAILOUT = 52; // i32 (0 | 1)
 
 export const BRIDGE_PIN_TABLE_OFFSET = 64;
 export const BRIDGE_PIN_STRIDE = 64;
@@ -38,6 +39,8 @@ export const PIN_OFF_REACT_FN_IDX = 40; // i32 (-1 if none)
 export const PIN_OFF_DIRTY = 44; // i32 (bit 0=intentDirty, bit 1=sampleDirty, bit 2=reactPrevDirty)
 export const PIN_OFF_VER_DELTA0 = 48; // i32
 export const PIN_OFF_VER_DELTA1 = 52; // i32
+export const PIN_OFF_GUARD_ADDR = 56; // i32 (byte offset of tracked guard curLevel >= 64, 0 if none)
+export const PIN_OFF_GUARD_UNBLOCK = 60; // i32 ((isForbid ? 4 : 0) | (levelCode & 3))
 
 export const PIN_META_SLOT0_L0_SHIFT = 0;
 export const PIN_META_SLOT0_L1_SHIFT = 2;
@@ -95,6 +98,7 @@ export interface WasmBridgeTargetSpec {
   readonly memoryNames: readonly string[];
   readonly memoryLengths: readonly number[];
   readonly functions: ReadonlyMap<string, Extract<DeclarationIR, { kind: 'function' }>>;
+  readonly derived?: ReadonlyMap<string, Extract<DeclarationIR, { kind: 'derived' }>>;
 }
 
 export interface WasmBridgeReactionSpec {

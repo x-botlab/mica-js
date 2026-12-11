@@ -30,6 +30,7 @@ import {
   VAL_I32,
   WasmModuleBuilder,
 } from './encode.js';
+import { PIN_LEVEL_UNKNOWN, pinLevelToCode } from './bridge-layout.js';
 import {
   FLAG_CUSTOM_WRITE_INTENT,
   FLAG_FUSED_PENDING,
@@ -739,6 +740,15 @@ export function createWasmSessionRuntime(
     mathMax(a: number, b: number): number {
       return Math.max(a, b);
     },
+    readPinLevel(pinIdx: number): number {
+      const F = activeFrame!;
+      if (F.readPinLevel !== undefined) return F.readPinLevel(pinIdx);
+      const lv = wasmBridge?.readPinLevel?.(pinIdx) ?? -1;
+      if (lv >= 0) return lv;
+      const pin = F.pins?.[pinIdx] as
+        { readonly sample?: { readonly level?: unknown } } | undefined;
+      return pin?.sample === undefined ? PIN_LEVEL_UNKNOWN : pinLevelToCode(pin.sample.level);
+    },
     memLoad(memIdx: number, off: number, size: number, little: number): number {
       try {
         const F = activeFrame!;
@@ -1264,12 +1274,21 @@ export function createWasmSessionRuntime(
   ): number | DirectJitReason => {
     const F = rawFrame as RuntimeDirectFrameExt;
     if (!startReg.wasmPcSet.has(startPc) || inUse) {
-      wasmBridge?.flushOut(F, true);
-      F.wasmStatesValid = false;
-      F.wasmMirrorsValid = false;
-      const res = startReg.getFallbackStep()(F, deadline, startPc, C);
-      invalidateJsDirtyMemories(F);
-      return res;
+      if (inUse) {
+        wasmBridge?.flushOut(F, true);
+        F.wasmStatesValid = false;
+        F.wasmMirrorsValid = false;
+      }
+      try {
+        const res = startReg.getFallbackStep()(F, deadline, startPc, C);
+        invalidateJsDirtyMemories(F);
+        return res;
+      } catch (err) {
+        wasmBridge?.flushOut(F, true);
+        F.wasmStatesValid = false;
+        F.wasmMirrorsValid = false;
+        throw err;
+      }
     }
 
     inUse = true;

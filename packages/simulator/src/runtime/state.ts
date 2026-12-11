@@ -33,6 +33,8 @@ export type Execution = Generator<ExecutionSignal, unknown, unknown>;
 export type Dependencies = ReadonlyMap<ResourceSlot, number>;
 export interface ResourceSlot {
   version: number;
+  /** May be read or written by a process that can park. Use guarded state handles. */
+  oscillatorState?: true;
   readonly subscribers: Set<Observation>;
   /** Sole subscriber when `subscribers.size === 1`; avoids iterating the Set on publish. */
   soleSubscriber?: Observation | undefined;
@@ -300,7 +302,9 @@ export interface Jit {
   /** Bank names and maps are stable for the lifetime of a JIT. */
   directLayout?: DirectJitLayout;
   direct: DirectExecution | undefined;
-  readsSamples?: boolean;
+  readElectricalSlots?: number[];
+  readElectricalSlotSet?: Set<number>;
+  readsUnknownSample?: boolean;
   directSkip: number | undefined;
   /**
    * The active session must not accept new routes or start another instruction. A

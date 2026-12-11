@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { createBoard, createDeviceLibrary } from '../runtime';
 import { FUSION_PROBE, type BoardFusionReport } from '../runtime/board-fusion';
 import type { Instance } from '../runtime/instance';
-import { SimulationError, type Board, type JitTranslate } from '../types';
+import { SimulationError, type Board, type BoardOptions, type JitTranslate } from '../types';
 
 function fusionReport(board: Board): BoardFusionReport {
   return (board as unknown as Record<symbol, () => BoardFusionReport>)[FUSION_PROBE]!();
@@ -11,6 +11,149 @@ function fusionReport(board: Board): BoardFusionReport {
 
 function networkSolves(board: Board): number {
   return (board as unknown as { network: { stats: { solves: number } } }).network.stats.solves;
+}
+
+function createLedBoard(
+  options: BoardOptions,
+  subscribe: boolean,
+  constantWrite?: 'model' | 'jit',
+): Board {
+  const driver = createDeviceBuilder({ name: 'LedDriver' });
+  driver.memory({ name: 'code', length: 8 });
+  driver.state({ name: 'pc', type: types.number, initial: 0 });
+  driver.pin({ name: 'vcc' });
+  driver.pin({ name: 'gnd' });
+  driver.pin({ name: 'q', low: 0.8, high: 2.0 });
+  const drive: JitTranslate = ({ pc }, block) => {
+    block.instruction({ pc, nextPc: (pc + 1) % 3 }, (b) => {
+      b.writeIntent(
+        'q',
+        pc === 2
+          ? b.combineIntents()
+          : b.combineIntents(
+              b.resistor(b.pin(pc === 0 ? 'vcc' : 'gnd'), b.constant(types.number, 25)),
+            ),
+      );
+      b.elapse(10);
+    });
+    return block.finish();
+  };
+
+  const led = createDeviceBuilder({ name: 'Led' });
+  led.pin({ name: 'anode', low: 0.8, high: 2.0 });
+  led.pin({
+    name: 'pullUp',
+    initial: (b) => {
+      b.returnValue(b.combineIntents(b.resistor(b.pin('anode'), b.constant(types.number, 500))));
+    },
+  });
+  if (subscribe) {
+    led.state({ name: 'rises', type: types.number, initial: 0 });
+    led.reaction(
+      {
+        name: 'onAnodeRise',
+        sourcePath: ['anode', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'prev',
+        current: 'next',
+        captures: [],
+      },
+      {},
+      (b, { previous, current }) => {
+        b.if(
+          b.and(b.equal(types.logic, previous, types.logic.members.low), (r) =>
+            r.equal(types.logic, current, types.logic.members.high),
+          ),
+          (t) =>
+            t.writeState(
+              'rises',
+              t.add(t.readState('rises', types.number), t.constant(types.number, 1)),
+            ),
+        );
+      },
+    );
+  } else {
+    led.derived({ name: 'anodeLevel', type: types.logic }, (b) => {
+      b.returnValue(b.field(b.readSample('anode'), 'level'));
+    });
+  }
+  if (constantWrite === 'model') {
+    led.start((b) => {
+      b.wait(15);
+      b.writeIntent('pullUp', b.combineIntents());
+    });
+  } else if (constantWrite === 'jit') {
+    led.memory({ name: 'code', length: 8 });
+    led.state({ name: 'pc', type: types.number, initial: 0 });
+  }
+  const disconnect: JitTranslate = ({ pc }, block) => {
+    block.instruction({ pc, nextPc: 1 }, (b) => {
+      if (pc === 1) {
+        b.elapse(2);
+        b.writeIntent('pullUp', b.combineIntents());
+      }
+      b.elapse(pc === 0 ? 15 : 10);
+    });
+    return block.finish();
+  };
+
+  const library = createDeviceLibrary([
+    {
+      id: 'driver',
+      model: driver.finish(),
+      create: (ctx) => {
+        const reg = ctx.attachJit({ entry: 'cpu', code: 'code', pc: 'pc', translate: drive });
+        return { sync() {}, dispose: () => reg.dispose() };
+      },
+    },
+    {
+      id: 'led',
+      model: led.finish(),
+      create: (ctx) => {
+        const reg =
+          constantWrite === 'jit'
+            ? ctx.attachJit({ entry: 'cpu', code: 'code', pc: 'pc', translate: disconnect })
+            : undefined;
+        return { sync() {}, dispose: () => reg?.dispose() };
+      },
+    },
+  ]);
+  return createBoard(
+    library,
+    {
+      instances: [
+        { id: 'u6', type: 'driver' },
+        { id: 'led', type: 'led' },
+      ],
+      nets: [
+        {
+          id: 'vcc',
+          voltage: 3.3,
+          pins: [
+            { instance: 'u6', pin: 'vcc' },
+            { instance: 'led', pin: 'pullUp' },
+          ],
+        },
+        { id: 'gnd', voltage: 0, pins: [{ instance: 'u6', pin: 'gnd' }] },
+        {
+          id: 'l1',
+          pins: [
+            { instance: 'u6', pin: 'q' },
+            { instance: 'led', pin: 'anode' },
+          ],
+        },
+      ],
+    },
+    options,
+  );
+}
+
+function ledInstance(board: Board): Instance {
+  return (board as unknown as { instances: readonly Instance[] }).instances[1]!;
+}
+
+function ledNetClassification(board: Board) {
+  return fusionReport(board).nets.find((net) => net.id === 'l1')?.classification;
 }
 
 describe('RFC 0031 Phase 1 board fusion', () => {
@@ -203,6 +346,109 @@ describe('RFC 0031 Phase 1 board fusion', () => {
       residual: 2,
     });
     board.dispose();
+  });
+
+  it.each([
+    { wasmShards: false, subscribe: false },
+    { wasmShards: false, subscribe: true },
+    { wasmShards: true, subscribe: false },
+    { wasmShards: true, subscribe: true },
+  ])(
+    'fuses the LED pull-up (wasmShards=$wasmShards, subscriber=$subscribe)',
+    ({ wasmShards, subscribe }) => {
+      const baseline = createLedBoard({ boardFusion: false, wasmShards }, subscribe);
+      const fused = createLedBoard({ boardFusion: true, wasmShards }, subscribe);
+      try {
+        expect(ledNetClassification(fused)).toBe('single-node-switched');
+        baseline.runUntil(0);
+        fused.runUntil(0);
+        const initialSolves = networkSolves(fused);
+        for (const [time, level, voltage] of [
+          [0, 'high', 3.3],
+          [1, 'high', 3.3],
+          [11, 'low', 3.3 / 21],
+          [21, 'high', 3.3],
+          [31, 'high', 3.3],
+          [41, 'low', 3.3 / 21],
+          [51, 'high', 3.3],
+        ] as const) {
+          baseline.runUntil(time);
+          fused.runUntil(time);
+          const samples = fused.readPinSamples!();
+          expect(samples).toEqual(baseline.readPinSamples!());
+          const anode = samples.find(
+            (sample) => sample.instanceId === 'led' && sample.pin === 'anode',
+          );
+          expect(anode?.level).toBe(level);
+          expect(anode?.voltage).toBeCloseTo(voltage, 12);
+        }
+        if (subscribe) {
+          expect(ledInstance(fused).states.get('rises')).toBe(2);
+          expect(ledInstance(baseline).states.get('rises')).toBe(2);
+        }
+        expect(fusionReport(fused).demotions).toBe(0);
+        expect(networkSolves(fused) - initialSolves).toBe(0);
+      } finally {
+        baseline.dispose();
+        fused.dispose();
+      }
+    },
+  );
+
+  it.each(['runtime', 'jit'] as const)(
+    'demotes the LED net when a %s write disconnects the pull-up',
+    (mode) => {
+      const constantWrite = mode === 'jit' ? 'jit' : undefined;
+      const baseline = createLedBoard({ boardFusion: false }, true, constantWrite);
+      const fused = createLedBoard({ boardFusion: true }, true, constantWrite);
+      try {
+        baseline.runUntil(11);
+        fused.runUntil(11);
+        expect(ledNetClassification(fused)).toBe('single-node-switched');
+
+        if (mode === 'runtime') {
+          ledInstance(baseline).writeIntent('pullUp', []);
+          ledInstance(fused).writeIntent('pullUp', []);
+          expect(ledNetClassification(fused)).toBe('residual');
+          // Publish the intents as a scheduler checkpoint would after an in-frame write.
+          (baseline as Board & { boundary(): void }).boundary();
+          (fused as Board & { boundary(): void }).boundary();
+        } else {
+          baseline.runUntil(16);
+          fused.runUntil(16);
+          // JIT admission demotes the net before the translated write at time 17.
+          expect(ledNetClassification(fused)).toBe('residual');
+          expect(fused.readPinSamples!()).toEqual(baseline.readPinSamples!());
+        }
+        for (const [time, voltage] of [
+          [18, 0],
+          [21, null],
+        ] as const) {
+          baseline.runUntil(time);
+          fused.runUntil(time);
+          const samples = fused.readPinSamples!();
+          expect(samples).toEqual(baseline.readPinSamples!());
+          expect(
+            samples.find((sample) => sample.instanceId === 'led' && sample.pin === 'anode')
+              ?.voltage,
+          ).toBe(voltage);
+        }
+        expect(ledNetClassification(fused)).toBe('residual');
+        expect(fusionReport(fused).demotions).toBe(1);
+      } finally {
+        baseline.dispose();
+        fused.dispose();
+      }
+    },
+  );
+
+  it('keeps the LED net residual when a model process can disconnect the pull-up', () => {
+    const board = createLedBoard({ boardFusion: true }, false, 'model');
+    try {
+      expect(ledNetClassification(board)).toBe('residual');
+    } finally {
+      board.dispose();
+    }
   });
 
   it('elides dead-net electrical solves while preserving assembly conflict & dynamic resistance errors', () => {

@@ -52,8 +52,26 @@ function intFlags(value, exprObj) {
 }
 
 function literal(value) {
+  if (typeof value === 'string')
+    return {
+      value,
+      src: JSON.stringify(value)
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029'),
+      constant: true,
+    };
   if (typeof value !== 'boolean' && value !== null && !Number.isFinite(value)) throw decline;
-  return intFlags(value, { value, src: Object.is(value, -0) ? '(-0)' : String(value), constant: true });
+  return intFlags(value, {
+    value,
+    src: Object.is(value, -0) ? '(-0)' : String(value),
+    constant: true,
+  });
+}
+
+function constantLiteral(constant) {
+  if (constant.kind === 'enum') return literal(constant.member);
+  if (constant.kind === 'none') return literal(null);
+  return literal(constant.value);
 }
 
 function dirtyWords(slots) {
@@ -185,7 +203,9 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
       return literal(v.value & 0x80000000);
     }
     if (typeof v.value !== 'number') throw decline;
-    return v.constant ? literal(v.value & 0x80000000) : expr(`(${v.src} & 0x80000000)`, v.value & 0x80000000, [v]);
+    return v.constant
+      ? literal(v.value & 0x80000000)
+      : expr(`(${v.src} & 0x80000000)`, v.value & 0x80000000, [v]);
   }
   function boundCompare(a, b, token, outcome) {
     const da = a.indStep ?? 0;
@@ -232,7 +252,8 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
     return literal(outcome);
   }
   function branch(v) {
-    if (v.bitOp || v.indStep || typeof v.value !== 'boolean') throw decline;
+    if (v.kind === 'pinSample' || v.bitOp || v.indStep || typeof v.value !== 'boolean')
+      throw decline;
     if (!v.constant) guard(v.value ? v.src : '!' + v.src, v);
     return v.value;
   }
@@ -258,6 +279,7 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
   function write(slot, value) {
     if (
       slot === undefined ||
+      value.kind === 'pinSample' ||
       value.bitOp ||
       !(typeof value.value === 'number' || typeof value.value === 'boolean')
     )
@@ -337,13 +359,41 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
         let result;
         switch (op.kind) {
           case 'constant':
-            result = literal(op.constant.value);
+            result = constantLiteral(op.constant);
             break;
           case 'read':
             if (op.resource === 'state') result = read(layout.states.get(op.name));
             else if (op.resource === 'const') result = literal(jit.instance.constants.get(op.name));
             else throw decline;
             break;
+          case 'readSample': {
+            if (op.pin.kind !== 'pin') throw decline;
+            const pinIndex = layout.pins.get(op.pin.name);
+            if (pinIndex === undefined) throw decline;
+            const sample = frame.pins[pinIndex]?.sample;
+            const electricalSlot = layout.pinElectricalSlots[pinIndex];
+            if (
+              sample === undefined ||
+              electricalSlot === undefined ||
+              jit.instance.board.deadElectricalSlots[electricalSlot] !== 0
+            )
+              throw decline;
+            result = { kind: 'pinSample', pinIndex, sample };
+            break;
+          }
+          case 'field': {
+            if (v?.kind !== 'pinSample' || !['level', 'status', 'voltage'].includes(op.field))
+              throw decline;
+            const val = v.sample[op.field];
+            if (
+              op.field === 'voltage'
+                ? val !== null && !Number.isFinite(val)
+                : typeof val !== 'string'
+            )
+              throw decline;
+            result = expr(`P[${v.pinIndex}].sample.${op.field}`, val, []);
+            break;
+          }
           case 'write':
             if (op.resource !== 'state') throw decline;
             write(layout.states.get(op.name), v);
@@ -364,7 +414,13 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
             const a = values[op.left],
               b = values[op.right],
               token = operators[op.operator];
-            if (!token) throw decline;
+            if (!token || a.kind === 'pinSample' || b.kind === 'pinSample') throw decline;
+            if (
+              (typeof a.value === 'string' || typeof b.value === 'string') &&
+              token !== '===' &&
+              token !== '!=='
+            )
+              throw decline;
             let fn = evaluate.get(token);
             if (!fn) {
               fn = new Function('a', 'b', `return a ${token} b;`);
@@ -374,7 +430,10 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
             if (polling && (a.indStep || b.indStep || a.bitOp || b.bitOp)) {
               if (a.clock || b.clock || typeof a.value !== 'number' || typeof b.value !== 'number')
                 throw decline;
-              if (token === '&' && ((a.constant && a.value === 0x80000000) || (b.constant && b.value === 0x80000000))) {
+              if (
+                token === '&' &&
+                ((a.constant && a.value === 0x80000000) || (b.constant && b.value === 0x80000000))
+              ) {
                 result = constSignBit(a.constant && a.value === 0x80000000 ? b : a);
               } else if (token === '&' || token === '|' || token === '^') {
                 const maskSide =
@@ -467,7 +526,10 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
               ((token === '>>>' && b.constant && b.value === 0 && a.u32) ||
                 (token === '&' && b.constant && b.value === -1 && a.i32) ||
                 (token === '|' && b.constant && b.value === 0 && a.i32) ||
-                ((token === '+' || token === '-') && b.constant && b.value === 0 && (a.u32 || a.i32)))
+                ((token === '+' || token === '-') &&
+                  b.constant &&
+                  b.value === 0 &&
+                  (a.u32 || a.i32)))
             ) {
               result = a;
             } else if (
@@ -489,9 +551,14 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
                   ? literal(n)
                   : expr(`(${a.src} ${token} ${b.src})`, n, [a, b]);
               if (!polling && typeof n === 'number' && Number.isInteger(n)) {
-                if (token === '>>>' && b.constant && b.value === 0 && n >>> 0 === n) result.u32 = true;
+                if (token === '>>>' && b.constant && b.value === 0 && n >>> 0 === n)
+                  result.u32 = true;
                 else if (
-                  (token === '&' || token === '|' || token === '^' || token === '<<' || token === '>>') &&
+                  (token === '&' ||
+                    token === '|' ||
+                    token === '^' ||
+                    token === '<<' ||
+                    token === '>>') &&
                   (n | 0) === n
                 )
                   result.i32 = true;
@@ -520,7 +587,14 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
           }
           case 'unary': {
             const token = { negate: '-', not: '!', bitNot: '~' }[op.operator];
-            if (!token || v.clock || v.bitOp) throw decline;
+            if (
+              !token ||
+              v.kind === 'pinSample' ||
+              typeof v.value === 'string' ||
+              v.clock ||
+              v.bitOp
+            )
+              throw decline;
             if (v.indStep) {
               if (token !== '-') throw decline;
               const n = -v.value;
@@ -542,6 +616,22 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
             if (exit) return exit;
             break;
           }
+          case 'match': {
+            if (v.clock || v.indStep || v.bitOp || v.kind === 'pinSample') throw decline;
+            let selected = op.otherwise;
+            for (const { pattern, body } of op.arms) {
+              const pat = constantLiteral(pattern);
+              const matched = v.value === pat.value;
+              if (!v.constant) guard(`${v.src} ${matched ? '===' : '!=='} ${pat.src}`, v);
+              if (matched) {
+                selected = body;
+                break;
+              }
+            }
+            const exit = selected && visit(selected);
+            if (exit) return exit;
+            break;
+          }
           case 'select':
             result = visit((branch(values[op.condition]) ? op.yes : op.no).body).value;
             break;
@@ -553,9 +643,10 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
                 : values[op.left];
             break;
           case 'yield':
+            if (v.kind === 'pinSample') throw decline;
             return { value: v };
           case 'returnValue':
-            if (!depth) throw decline;
+            if (!depth || v.kind === 'pinSample') throw decline;
             return { value: v };
           case 'return':
             if (!depth) throw decline;
@@ -564,13 +655,13 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
             result = v;
             break;
           case 'isNone':
-            if (v.clock || v.indStep || v.bitOp) throw decline;
+            if (v.clock || v.indStep || v.bitOp || v.kind === 'pinSample') throw decline;
             result = v.constant
               ? literal(v.value === null)
               : expr(`${v.src} === null`, v.value === null, [v]);
             break;
           case 'nonNull':
-            if (v.indStep || v.bitOp || v.value === null) throw decline;
+            if (v.indStep || v.bitOp || v.kind === 'pinSample' || v.value === null) throw decline;
             if (!v.constant) guard(`${v.src} !== null`, v);
             result = v;
             break;
@@ -597,7 +688,12 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
               offset = values[op.offset];
             const view = frame.memoryViews[bank];
             const store = op.kind.startsWith('store');
-            if (offset.clock || offset.indStep || offset.bitOp || (store && (v.clock || v.indStep || v.bitOp)))
+            if (
+              offset.clock ||
+              offset.indStep ||
+              offset.bitOp ||
+              (store && (v.clock || v.indStep || v.bitOp))
+            )
               throw decline;
             const width = op.kind.endsWith('8') ? 1 : op.kind.endsWith('32le') ? 4 : 2;
             if (
@@ -673,9 +769,7 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
 
   let pc = start;
   // A round may invoke one service repeatedly before returning to its original head.
-  const seen = polling ? new Set() : undefined;
   for (let count = 0; count < policy.maxBlocks && (!count || pc !== start); count++) {
-    if (seen?.has(pc)) break;
     const entry = jit.cache.get(pc);
     if (
       !entry ||
@@ -691,8 +785,8 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
     )
       break;
     if (entry.body.operations.at(-1)?.kind !== 'elapse') break;
-    seen?.add(pc);
-    if (polling && entry.codeRegion?.memory !== jit.options.code) throw decline;
+    if (polling && entry.codeRegion !== undefined && entry.codeRegion.memory !== jit.options.code)
+      throw decline;
     write(pcSlot, literal(entry.nextPc));
     traceBody(entry.body);
     const next = state.get(pcSlot);
@@ -747,7 +841,8 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
       if (polling || !loop) iterationGuards.push(ready);
     }
     timingGuards.push(`if (${active}) end = Math.min(end, F.time + (${deadline} - ${pending}));`);
-    if (polling || !loop) iterationGuards.push(`(!(${active}) || ${pending} + ${elapsed} < ${deadline})`);
+    if (polling || !loop)
+      iterationGuards.push(`(!(${active}) || ${pending} + ${elapsed} < ${deadline})`);
     horizonSpecs.push({ deadlineSlot, pendingSlot, activeSlot, blockedSlot });
   }
   if (polling) {
@@ -921,6 +1016,7 @@ function recordPath(jit, frame, start, mode, policy, pendingSlot, induction) {
     'end',
     `"use strict";
     const S=F.states, V=F.memoryViews;
+    const P = F.pins;
     ${barrier.join('\n')}
     ${timingGuards.join('\n')}
     ${code}`,
@@ -953,6 +1049,7 @@ function emitPollingPath(elapsed, pendingSlot, induction, writes, prefix, barrie
     'end',
     `"use strict";
       const S = F.states, V = F.memoryViews, period = ${elapsed};
+      const P = F.pins;
       ${barrier.join('\n')}
       const windowPs = end - F.time;
       if (!Number.isSafeInteger(F.time) || !Number.isSafeInteger(end) || windowPs <= period) return 0;

@@ -5,9 +5,15 @@ import type { Node } from './analysis.js';
 import { proveProcessBatchLoop } from './batch.js';
 import type { ProcessBatchPlan } from './batch.js';
 import { Emitter, local, value } from './compiler.js';
+import { compileSynchronousBody, type SynchronousProgram } from './synchronous.js';
 import { createEnum, runtimeHelpers } from './values.js';
 import { RESUMABLE_RECEIVE, RESUMABLE_TICKS } from './types.js';
-import type { InternalGraph, ResumableCompileOptions, ResumableProgram } from './types.js';
+import type {
+  GeneratedPosition,
+  InternalGraph,
+  ResumableCompileOptions,
+  ResumableProgram,
+} from './types.js';
 
 import { appendLines } from './direct-jit/helpers.js';
 
@@ -44,7 +50,8 @@ export function compileResumableBody(
   region: RegionIR,
   options: ResumableCompileOptions = {},
 ): ResumableProgram | undefined {
-  if (!pureValueRegions(region)) return undefined;
+  const allowCalls = options.resolveFunction !== undefined;
+  if (!pureValueRegions(region, allowCalls)) return undefined;
   try {
     return new ResumableEmitter(analyzeBody(region, options, false), options, false).compileMachine(
       region,
@@ -61,16 +68,24 @@ class ResumableEmitter extends Emitter {
   /** Fixed resources in first-use order; the frame binds them once per instance. */
   private readonly resources: [string, string][] = [];
   private readonly resourceIndex = new Map<string, number>();
+  private readonly calleePrograms: SynchronousProgram[] = [];
+  private readonly calleeIndex = new Map<string, number>();
   private current: Block | undefined;
   private graph: InternalGraph | undefined;
   private batchOrdinals: Map<OperationIR, number> | undefined;
   private batchLoops: (ProcessBatchPlan | undefined)[] | undefined;
   private resumeBlocks: Map<OperationIR, number> | undefined;
   private readonly batchEnabled: boolean;
+  private readonly bindResourcesEnabled: boolean;
+  private readonly resolveFunction: ((name: string) => RegionIR | undefined) | undefined;
+  private readonly allowCalls: boolean;
 
   constructor(analysis: BodyAnalysis, options: ResumableCompileOptions, captureMetadata: boolean) {
     super(analysis, options, captureMetadata);
     this.batchEnabled = options.batchLoops === true;
+    this.bindResourcesEnabled = options.bindResources === true;
+    this.resolveFunction = options.resolveFunction;
+    this.allowCalls = options.resolveFunction !== undefined;
     if (options.bindResources) {
       this.bindingFor = (kind, name) => this.bindResource(kind, name);
       if (options.directResources) {
@@ -79,6 +94,41 @@ class ResumableEmitter extends Emitter {
       }
       this.hoistConstResistors = options.hoistConstResistors === true;
     }
+  }
+
+  private compileCallee(name: string): number {
+    const existing = this.calleeIndex.get(name);
+    if (existing !== undefined) return existing;
+    const body = this.resolveFunction?.(name);
+    if (body === undefined) throw unsupported;
+    const program = compileSynchronousBody(body, {
+      bindResources: this.bindResourcesEnabled,
+      directResources: this.directBindingFor !== undefined,
+      hoistConstResistors: this.hoistConstResistors,
+      ...(this.resolveFunction !== undefined ? { resolveFunction: this.resolveFunction } : {}),
+    });
+    if (program === undefined) throw unsupported;
+    const index = this.calleePrograms.push(program) - 1;
+    this.calleeIndex.set(name, index);
+    return index;
+  }
+
+  protected override emitOperation(
+    operation: OperationIR,
+    path: InputPath,
+    position: GeneratedPosition | undefined,
+    output?: { slot: string; label: string },
+  ): void {
+    if (operation.kind === 'call' || operation.kind === 'callValue') {
+      const index = this.compileCallee(operation.name);
+      const args = operation.args.map((argument) => this.argument(argument)).join(', ');
+      const callExpr = args.length > 0 ? `FN[${index}]([${args}])` : `FN[${index}]()`;
+      if (operation.kind === 'callValue')
+        this.line(`const ${value(operation.result)} = ${callExpr};`);
+      else this.line(`${callExpr};`);
+      return;
+    }
+    super.emitOperation(operation, path, position, output);
   }
 
   private bindResourceIndex(kind: 'pin' | 'state' | 'memory', name: string): number {
@@ -116,6 +166,10 @@ class ResumableEmitter extends Emitter {
     const locals = [...this.locals()].sort();
     const specsCapture =
       this.resources.length > 0 ? this.capture(Object.freeze(this.resources.slice())) : undefined;
+    const calleesCapture =
+      this.calleePrograms.length > 0
+        ? this.capture(Object.freeze(this.calleePrograms.slice()))
+        : undefined;
     const directLines =
       specsCapture === undefined
         ? []
@@ -130,6 +184,9 @@ class ResumableEmitter extends Emitter {
       'function resumableBody(host, args = [], reaction, F) {',
       ...(locals.length ? [`let ${locals.join(', ')};`] : []),
       ...directLines,
+      ...(calleesCapture !== undefined
+        ? [`const FN = (F.callees ??= ${calleesCapture}.map((program) => program.bind(host)));`]
+        : []),
       ...(this.constIntentCount > 0
         ? [`const CI = (F.constIntents ??= new Array(${this.constIntentCount}).fill(undefined));`]
         : []),
@@ -188,7 +245,7 @@ class ResumableEmitter extends Emitter {
     for (let index = region.operations.length - 1; index >= 0; index--) {
       const operation = region.operations[index]!;
       const operationPath: InputPath = [...path, 'operations', index];
-      if (inlineable(operation, this.analysis)) {
+      if (inlineable(operation, this.analysis, this.allowCalls)) {
         chunks.unshift(this.emitStraight(operation, operationPath));
         continue;
       }
@@ -518,8 +575,6 @@ const control = new Set<OperationIR['kind']>([
 /** Suspension and termination shapes this emitter does not model; they reject the body. */
 const rejected = new Set<OperationIR['kind']>([
   'elapse',
-  'call',
-  'callValue',
   'waitUntil',
   'redirect',
   'debugTrap',
@@ -527,22 +582,27 @@ const rejected = new Set<OperationIR['kind']>([
   'yield',
 ]);
 
+function isRejected(kind: OperationIR['kind'], allowCalls: boolean): boolean {
+  if (!allowCalls && (kind === 'call' || kind === 'callValue')) return true;
+  return rejected.has(kind);
+}
+
 /**
  * Whether one machine block can carry this statement as plain JavaScript.
  *
  * Only control flow whose subtree has no suspension point fuses, because a suspension is
  * what actually ends an inline fragment; without one both forms are observably equal.
  */
-function inlineable(operation: OperationIR, analysis: BodyAnalysis): boolean {
+function inlineable(operation: OperationIR, analysis: BodyAnalysis, allowCalls: boolean): boolean {
   switch (operation.kind) {
     case 'if':
     case 'match':
     case 'while':
     case 'loop':
-      return fusable(operation, analysis, false);
+      return fusable(operation, analysis, false, allowCalls);
     default:
       // `break`, `continue`, `return` and `returnValue` keep their own machine blocks.
-      return !control.has(operation.kind) && !rejected.has(operation.kind);
+      return !control.has(operation.kind) && !isRejected(operation.kind, allowCalls);
   }
 }
 
@@ -551,8 +611,13 @@ function inlineable(operation: OperationIR, analysis: BodyAnalysis): boolean {
  * where a source `break`/`continue` would leave the structured statement rather than the
  * machine switch, so it must stay in blocks.
  */
-function fusable(operation: OperationIR, analysis: BodyAnalysis, guarded: boolean): boolean {
-  if (!control.has(operation.kind)) return !rejected.has(operation.kind);
+function fusable(
+  operation: OperationIR,
+  analysis: BodyAnalysis,
+  guarded: boolean,
+  allowCalls: boolean,
+): boolean {
+  if (!control.has(operation.kind)) return !isRejected(operation.kind, allowCalls);
   switch (operation.kind) {
     case 'if':
     case 'match':
@@ -562,22 +627,22 @@ function fusable(operation: OperationIR, analysis: BodyAnalysis, guarded: boolea
       switch (operation.kind) {
         case 'if':
           return (
-            fusableRegion(operation.yes, analysis, true) &&
-            (operation.no === undefined || fusableRegion(operation.no, analysis, true))
+            fusableRegion(operation.yes, analysis, true, allowCalls) &&
+            (operation.no === undefined || fusableRegion(operation.no, analysis, true, allowCalls))
           );
         case 'match':
           return (
-            operation.arms.every((arm) => fusableRegion(arm.body, analysis, true)) &&
+            operation.arms.every((arm) => fusableRegion(arm.body, analysis, true, allowCalls)) &&
             (operation.otherwise === undefined ||
-              fusableRegion(operation.otherwise, analysis, true))
+              fusableRegion(operation.otherwise, analysis, true, allowCalls))
           );
         case 'while':
           return (
-            fusableRegion(operation.test.body, analysis, true) &&
-            fusableRegion(operation.body, analysis, guarded)
+            fusableRegion(operation.test.body, analysis, true, allowCalls) &&
+            fusableRegion(operation.body, analysis, guarded, allowCalls)
           );
         default:
-          return fusableRegion(operation.body, analysis, guarded);
+          return fusableRegion(operation.body, analysis, guarded, allowCalls);
       }
     }
     case 'break':
@@ -590,39 +655,47 @@ function fusable(operation: OperationIR, analysis: BodyAnalysis, guarded: boolea
   }
 }
 
-function fusableRegion(region: RegionIR, analysis: BodyAnalysis, guarded: boolean): boolean {
-  return region.operations.every((operation) => fusable(operation, analysis, guarded));
+function fusableRegion(
+  region: RegionIR,
+  analysis: BodyAnalysis,
+  guarded: boolean,
+  allowCalls: boolean,
+): boolean {
+  return region.operations.every((operation) => fusable(operation, analysis, guarded, allowCalls));
 }
 
 /** Whole-body admission also requires suspension-free value regions. */
-function pureValueRegions(region: RegionIR): boolean {
+function pureValueRegions(region: RegionIR, allowCalls: boolean): boolean {
   for (const operation of region.operations) {
     switch (operation.kind) {
       case 'if':
-        if (!pureValueRegions(operation.yes)) return false;
-        if (operation.no && !pureValueRegions(operation.no)) return false;
+        if (!pureValueRegions(operation.yes, allowCalls)) return false;
+        if (operation.no && !pureValueRegions(operation.no, allowCalls)) return false;
         break;
       case 'match':
-        for (const arm of operation.arms) if (!pureValueRegions(arm.body)) return false;
-        if (operation.otherwise && !pureValueRegions(operation.otherwise)) return false;
+        for (const arm of operation.arms) if (!pureValueRegions(arm.body, allowCalls)) return false;
+        if (operation.otherwise && !pureValueRegions(operation.otherwise, allowCalls)) return false;
         break;
       case 'while':
-        if (!pureValueRegion(operation.test.body)) return false;
-        if (!pureValueRegions(operation.body)) return false;
+        if (!pureValueRegion(operation.test.body, allowCalls)) return false;
+        if (!pureValueRegions(operation.body, allowCalls)) return false;
         break;
       case 'loop':
-        if (!pureValueRegions(operation.body)) return false;
+        if (!pureValueRegions(operation.body, allowCalls)) return false;
         break;
       case 'and':
       case 'or':
-        if (!pureValueRegion(operation.right.body)) return false;
+        if (!pureValueRegion(operation.right.body, allowCalls)) return false;
         break;
       case 'select':
-        if (!pureValueRegion(operation.yes.body) || !pureValueRegion(operation.no.body))
+        if (
+          !pureValueRegion(operation.yes.body, allowCalls) ||
+          !pureValueRegion(operation.no.body, allowCalls)
+        )
           return false;
         break;
       case 'assert':
-        if (operation.message && !pureValueRegion(operation.message.body)) return false;
+        if (operation.message && !pureValueRegion(operation.message.body, allowCalls)) return false;
         break;
       default:
         break;
@@ -631,11 +704,11 @@ function pureValueRegions(region: RegionIR): boolean {
   return true;
 }
 
-function pureValueRegion(region: RegionIR): boolean {
+function pureValueRegion(region: RegionIR, allowCalls: boolean): boolean {
   for (const operation of region.operations) {
     if (operation.kind === 'yield') continue;
-    if (control.has(operation.kind) || rejected.has(operation.kind)) return false;
-    if (!pureValueRegions({ operations: [operation] })) return false;
+    if (control.has(operation.kind) || isRejected(operation.kind, allowCalls)) return false;
+    if (!pureValueRegions({ operations: [operation] }, allowCalls)) return false;
   }
   return true;
 }

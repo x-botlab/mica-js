@@ -168,6 +168,335 @@ function reject(reason: string): never {
   throw new Unsupported(reason);
 }
 
+type ResultId = Extract<OperationIR, { result: number }>['result'];
+
+function isPureSinkable(op: OperationIR, pureChildren: boolean): boolean {
+  switch (op.kind) {
+    case 'constant':
+    case 'field':
+    case 'unary':
+    case 'binary':
+    case 'isNone':
+    case 'optional':
+    case 'record':
+    case 'bytes':
+    case 'length':
+      return true;
+    case 'read':
+      return op.resource === 'state' || op.resource === 'const' || op.resource === 'property';
+    case 'readSample':
+      return op.pin.kind === 'pin';
+    case 'select':
+    case 'and':
+    case 'or':
+      return pureChildren;
+    default:
+      return false;
+  }
+}
+
+function collectDirectUses(op: OperationIR, use: (id: ResultId) => void): void {
+  switch (op.kind) {
+    case 'field':
+    case 'unary':
+    case 'length':
+    case 'isNone':
+    case 'optional':
+    case 'nonNull':
+    case 'match':
+    case 'localWrite':
+    case 'write':
+    case 'writeIntent':
+    case 'send':
+    case 'returnValue':
+    case 'yield':
+      use(op.value);
+      break;
+    case 'binary':
+      use(op.left);
+      use(op.right);
+      break;
+    case 'and':
+    case 'or':
+      use(op.left);
+      break;
+    case 'if':
+    case 'select':
+    case 'assert':
+      use(op.condition);
+      break;
+    case 'index':
+      use(op.value);
+      use(op.index);
+      break;
+    case 'record':
+      for (const field of op.fields) use(field.value);
+      break;
+    case 'bytes':
+      op.elements.forEach(use);
+      break;
+    case 'numeric':
+      op.args.forEach(use);
+      break;
+    case 'call':
+    case 'callValue':
+      for (const arg of op.args) if (arg.kind === 'value') use(arg.value);
+      break;
+    case 'local':
+      use(op.initial);
+      break;
+    case 'resistor':
+      use(op.resistance);
+      break;
+    case 'combineIntents':
+      op.values.forEach(use);
+      break;
+    case 'store8':
+    case 'store16le':
+    case 'store16be':
+    case 'store32le':
+    case 'store32be':
+      use(op.offset);
+      use(op.value);
+      break;
+    case 'elapse':
+    case 'wait':
+      use(op.duration);
+      break;
+    case 'redirect':
+      use(op.target);
+      use(op.delay);
+      break;
+    case 'copyBytes':
+      use(op.offset);
+      use(op.length);
+      break;
+    case 'load8':
+    case 'load16le':
+    case 'load16be':
+    case 'load32le':
+    case 'load32be':
+      use(op.offset);
+      break;
+    case 'constant':
+    case 'read':
+    case 'readSample':
+    case 'parameter':
+    case 'localRead':
+    case 'memoryLength':
+    case 'refEqual':
+    case 'reactionValue':
+    case 'reactionCapture':
+    case 'notify':
+    case 'receive':
+    case 'now':
+    case 'random':
+    case 'waitUntil':
+    case 'debugTrap':
+    case 'stop':
+    case 'while':
+    case 'loop':
+    case 'return':
+    case 'break':
+    case 'continue':
+      break;
+    default: {
+      const unhandled: never = op;
+      void unhandled;
+    }
+  }
+}
+
+/** Visit children in a stable order, preserving the operation when no child changes. */
+function remapChildBranches(
+  op: OperationIR,
+  map: (region: RegionIR, conditional: boolean) => RegionIR,
+): OperationIR {
+  const value = (region: ValueRegionIR, conditional: boolean): ValueRegionIR => {
+    const body = map(region.body, conditional);
+    return body === region.body ? region : { ...region, body };
+  };
+  switch (op.kind) {
+    case 'if': {
+      const yes = map(op.yes, true);
+      const no = op.no && map(op.no, true);
+      return yes === op.yes && no === op.no ? op : { ...op, yes, ...(no && { no }) };
+    }
+    case 'match': {
+      const arms = op.arms.map((arm) => {
+        const body = map(arm.body, true);
+        return body === arm.body ? arm : { ...arm, body };
+      });
+      const otherwise = op.otherwise && map(op.otherwise, true);
+      return otherwise === op.otherwise && arms.every((arm, i) => arm === op.arms[i])
+        ? op
+        : { ...op, arms, ...(otherwise && { otherwise }) };
+    }
+    case 'select': {
+      const yes = value(op.yes, true);
+      const no = value(op.no, true);
+      return yes === op.yes && no === op.no ? op : { ...op, yes, no };
+    }
+    case 'and':
+    case 'or': {
+      const right = value(op.right, true);
+      return right === op.right ? op : { ...op, right };
+    }
+    case 'while': {
+      const test = value(op.test, false);
+      const body = map(op.body, false);
+      return test === op.test && body === op.body ? op : { ...op, test, body };
+    }
+    case 'loop': {
+      const body = map(op.body, false);
+      return body === op.body ? op : { ...op, body };
+    }
+    case 'assert': {
+      if (op.message === undefined) return op;
+      const message = value(op.message, false);
+      return message === op.message ? op : { ...op, message };
+    }
+    default:
+      return op;
+  }
+}
+
+interface SunkRegion {
+  region: RegionIR;
+  /** Uses of results defined outside this region. */
+  uses: ReadonlySet<ResultId>;
+  pure: boolean;
+}
+
+interface SinkBranch extends SunkRegion {
+  conditional: boolean;
+  /** In reverse SSA order, so prepending an entire chain takes linear time. */
+  prefix: SinkEntry[];
+}
+
+interface SinkEntry {
+  op: OperationIR;
+  branches: SinkBranch[];
+  pure: boolean;
+}
+
+function materializeSunkOperation({ op, branches }: SinkEntry): OperationIR {
+  let childIndex = 0;
+  return remapChildBranches(op, (body) => {
+    const prefix = branches[childIndex++]!.prefix;
+    return prefix.length === 0
+      ? body
+      : {
+          ...body,
+          operations: [...prefix.reverse().map(materializeSunkOperation), ...body.operations],
+        };
+  });
+}
+
+interface SuffixUse {
+  /** An integer for an original operation; index + 0.5 for the gap after it. */
+  first: number;
+  /** Set only if every use is in the same eligible child branch. */
+  branch: SinkBranch | undefined;
+}
+
+function collectRegionUses(region: RegionIR): SunkRegion {
+  const entries = region.operations.map((original): SinkEntry => {
+    const branches: SinkBranch[] = [];
+    const op = remapChildBranches(original, (body, conditional) => {
+      const child = collectRegionUses(body);
+      branches.push({ ...child, conditional, prefix: [] });
+      return child.region;
+    });
+    return {
+      op,
+      branches,
+      pure: isPureSinkable(
+        op,
+        branches.every((branch) => branch.pure),
+      ),
+    };
+  });
+
+  const earlyReturnBefore: number[] = [];
+  let lastReturn = -1;
+  for (let i = 0; i < entries.length; i++) {
+    earlyReturnBefore.push(lastReturn);
+    const { op } = entries[i]!;
+    if (op.kind === 'if' && op.no === undefined) {
+      const end = op.yes.operations.at(-1)?.kind;
+      if (end === 'return' || end === 'returnValue') lastReturn = i;
+    }
+  }
+
+  const uses = new Map<ResultId, SuffixUse>();
+  const markUse = (id: ResultId, at: number, branch?: SinkBranch): void => {
+    const use = uses.get(id);
+    if (use === undefined) uses.set(id, { first: at, branch });
+    else {
+      use.first = Math.min(use.first, at);
+      if (use.branch !== branch) use.branch = undefined;
+    }
+  };
+  const after = new Map<number, SinkEntry[]>();
+  const kept = new Uint8Array(entries.length);
+  let pure = true;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    const { op, branches, pure: sinkable } = entry;
+    const result = 'result' in op ? op.result : undefined;
+    const use = result === undefined ? undefined : uses.get(result);
+    if (result !== undefined) uses.delete(result);
+    if (sinkable && result !== undefined && use === undefined) continue;
+
+    let branch: SinkBranch | undefined;
+    let at = i;
+    if (sinkable && use !== undefined) {
+      branch = use.branch;
+      if (branch !== undefined) at = use.first;
+      else {
+        const guard = earlyReturnBefore[Math.ceil(use.first)]!;
+        if (guard > i) at = guard + 0.5;
+      }
+    }
+
+    // Dependencies of a moved operation now belong to its destination. Walking
+    // backward lets each producer follow its consumer without rescanning the suffix.
+    collectDirectUses(op, (id) => markUse(id, at, branch));
+    for (const child of branches)
+      for (const id of child.uses) markUse(id, at, at === i && child.conditional ? child : branch);
+
+    if (branch !== undefined) branch.prefix.push(entry);
+    else if (at !== i) {
+      const guard = Math.floor(at);
+      const pending = after.get(guard);
+      if (pending) pending.push(entry);
+      else after.set(guard, [entry]);
+    } else {
+      kept[i] = 1;
+      if (!sinkable && op.kind !== 'yield') pure = false;
+    }
+  }
+  const operations: OperationIR[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    if (kept[i]) operations.push(materializeSunkOperation(entries[i]!));
+    const pending = after.get(i);
+    if (pending)
+      for (let j = pending.length - 1; j >= 0; j--)
+        operations.push(materializeSunkOperation(pending[j]!));
+  }
+  const body =
+    operations.length === region.operations.length &&
+    operations.every((op, index) => op === region.operations[index])
+      ? region
+      : { ...region, operations };
+  return { region: body, uses: new Set(uses.keys()), pure };
+}
+
+function sinkPureReads(region: RegionIR): RegionIR {
+  return collectRegionUses(region).region;
+}
+
 /** Emits one generated reader; every unsupported operation rejects the whole plan. */
 class ReaderEmitter {
   private readonly bindings: unknown[] = [];
@@ -291,7 +620,9 @@ class ReaderEmitter {
     this.named.set(key, name);
     this.visiting.add(key);
     try {
-      this.nestedSource(name, [], () => this.region(declaration.value.body, undefined));
+      this.nestedSource(name, [], () =>
+        this.region(sinkPureReads(declaration.value.body), undefined),
+      );
     } finally {
       this.visiting.delete(key);
     }
@@ -315,7 +646,7 @@ class ReaderEmitter {
         const outer = this.params;
         this.params = params;
         try {
-          this.region(declaration.body, undefined);
+          this.region(sinkPureReads(declaration.body), undefined);
         } finally {
           this.params = outer;
         }

@@ -95,6 +95,30 @@ const BARRIER_DEFERRABLE_OPS = new Set<OperationIR['kind']>([
 
 const supportedLocalKinds = new Set(['number', 'bool', 'sample', 'intent', 'optional', 'enum']);
 
+function regionAlwaysOverridesPc(region: RegionIR, pcName: string): boolean {
+  for (const op of region.operations) {
+    if (op.kind === 'write' && op.name === pcName) return true;
+    if (op.kind === 'redirect' || op.kind === 'stop') return true;
+    if (
+      op.kind === 'if' &&
+      op.no !== undefined &&
+      regionAlwaysOverridesPc(op.yes, pcName) &&
+      regionAlwaysOverridesPc(op.no, pcName)
+    ) {
+      return true;
+    }
+    if (
+      op.kind === 'match' &&
+      op.otherwise !== undefined &&
+      op.arms.every((arm) => regionAlwaysOverridesPc(arm.body, pcName)) &&
+      regionAlwaysOverridesPc(op.otherwise, pcName)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export type ResolveFunction = (name: string) => {
   readonly target: string;
   readonly run: unknown;
@@ -232,6 +256,7 @@ export class Instruction {
   /** Numeric instruction key; shards sort by it while `pc` holds the emitted literal. */
   pcValue = 0;
   nextPcValue = 0;
+  unconditionalPcWrite = false;
   pc = '';
   nextPc = '';
   /**
@@ -369,6 +394,7 @@ export class Instruction {
       );
     }
     this.nextPcValue = instruction.nextPc;
+    this.unconditionalPcWrite = regionAlwaysOverridesPc(instruction.body, this.binding.pc.name);
     const memo = bindingScanMemo(this.binding);
     this.deferPinPublish = regionReadsSample(
       instruction.body,
@@ -588,6 +614,7 @@ export class Instruction {
       suffix: this.suffix,
       pcValue: this.pcValue,
       nextPcValue: this.nextPcValue,
+      unconditionalPcWrite: this.unconditionalPcWrite,
       pc: this.pc,
       nextPc: this.nextPc,
       artifactKey: this.artifactKey,

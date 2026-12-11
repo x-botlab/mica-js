@@ -3171,6 +3171,304 @@ test('wasmShards: inlineHotWasmEdge selectively slices huge target chains while 
   assertFramesEqual(jsF, wasmF);
 });
 
+test('wasmShards: inlineHotWasmEdge only inlines control-flow reachable subgraph from targetPc', () => {
+  const incX = (delta) => [
+    { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: delta },
+      result: 1,
+      type: { kind: 'number' },
+    },
+    { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: { kind: 'number' } },
+    { kind: 'write', name: 'x', value: 2 },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 3 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+  const branchOnFlag = () => [
+    { kind: 'read', resource: 'state', name: 'flag', result: 0, type: { kind: 'bool' } },
+    {
+      kind: 'if',
+      condition: 0,
+      yes: {
+        operations: [
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 200 },
+            result: 1,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'pc', value: 1 },
+        ],
+      },
+      no: {
+        operations: [
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 0 },
+            result: 2,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'pc', value: 2 },
+        ],
+      },
+    },
+    {
+      kind: 'constant',
+      constant: { kind: 'number', value: 3 },
+      result: 3,
+      type: { kind: 'number' },
+    },
+    { kind: 'elapse', duration: 3 },
+  ];
+
+  const binding = {
+    deferShardPacking: true,
+    shardSize: 4,
+    codeMemories: new Set(['code']),
+    memoryLengths: new Map([
+      ['ram', 64],
+      ['code', 64],
+    ]),
+  };
+  const { jsSession, wasmSession } = createSessionHarness(binding, [
+    // Phase 1 (4 entries = 1 full shard): caller loop pc 0 -> 1 -> 2 -> 3 -> (flag ? 200 : 0)
+    { pc: 0, nextPc: 1, body: { operations: incX(1) } },
+    { pc: 1, nextPc: 2, body: { operations: incX(1) } },
+    { pc: 2, nextPc: 3, body: { operations: incX(1) } },
+    { pc: 3, nextPc: 0, body: { operations: branchOnFlag() } },
+  ]);
+
+  const jsF = makeFrame(jsSession);
+  const wasmF = makeFrame(wasmSession);
+  // Warm Shard 1 (0..3) into a sealed Wasm shard before introducing target blocks.
+  for (let i = 1; i <= 140; i++) {
+    const d = i * 20;
+    assert.equal(wasmSession.run(wasmF, d), jsSession.run(jsF, d));
+  }
+
+  // Phase 2 (4 entries = 1 full shard): weakly connected component {199 -> 200 -> 0}
+  // plus disconnected {300 -> 301 -> 0}. Even though 200 has no forward edge to 199, 199 is part of
+  // the component while 300/301 are disconnected.
+  const targetShardEntries = [
+    { pc: 199, nextPc: 200, body: { operations: incX(1) } },
+    { pc: 200, nextPc: 0, body: { operations: incX(2) } },
+    { pc: 300, nextPc: 301, body: { operations: incX(7) } },
+    { pc: 301, nextPc: 0, body: { operations: incX(9) } },
+  ];
+  jsSession.add(targetShardEntries);
+  wasmSession.add(targetShardEntries);
+
+  // Execute pc 300 briefly, then switch flag=true and run the loop so hot edge 3 -> 200 inlines.
+  jsF.states[0] = 300;
+  wasmF.states[0] = 300;
+  const coldDue = jsF.time + 20;
+  assert.equal(wasmSession.run(wasmF, coldDue), jsSession.run(jsF, coldDue));
+  jsF.states[0] = 0;
+  wasmF.states[0] = 0;
+  jsF.states[3] = true;
+  wasmF.states[3] = true;
+  const phase2Base = jsF.time;
+  for (let i = 1; i <= 120; i++) {
+    const d = phase2Base + i * 30;
+    assert.equal(wasmSession.run(wasmF, d), jsSession.run(jsF, d));
+  }
+  assertFramesEqual(jsF, wasmF);
+
+  const targetOwner = wasmSession.owners.get(200);
+  assert.ok(targetOwner !== undefined);
+  assert.equal(wasmSession.owners.get(199), targetOwner);
+  assert.equal(wasmSession.owners.get(300), targetOwner);
+
+  const callerReg = wasmSession.wasmPcMap.get(0);
+  assert.ok(callerReg !== undefined);
+  assert.equal(callerReg.wasmPcSet.has(199), true);
+  assert.equal(callerReg.wasmPcSet.has(200), true);
+  assert.equal(callerReg.wasmPcSet.has(300), false);
+  assert.equal(callerReg.wasmPcSet.has(301), false);
+});
+
+test('wasmShards: inlineHotWasmEdge ignores false nextPcValue edges on unconditional-PC-write blocks', () => {
+  const binding = {
+    deferShardPacking: true,
+    shardSize: 2,
+    codeMemories: new Set(['code']),
+    memoryLengths: new Map([
+      ['ram', 64],
+      ['code', 64],
+    ]),
+  };
+  const { jsSession, wasmSession } = createSessionHarness(binding, [
+    // Phase 1 (2 entries = 1 full shard): caller loop pc 0 -> 1 -> (flag ? 200 : 0) with y = 0 return address
+    {
+      pc: 0,
+      nextPc: 1,
+      body: {
+        operations: [
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 0 },
+            result: 0,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'y', value: 0 },
+          { kind: 'read', resource: 'state', name: 'x', result: 1, type: { kind: 'number' } },
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 1 },
+            result: 2,
+            type: { kind: 'number' },
+          },
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 1,
+            right: 2,
+            result: 3,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'x', value: 3 },
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 3 },
+            result: 4,
+            type: { kind: 'number' },
+          },
+          { kind: 'elapse', duration: 4 },
+        ],
+      },
+    },
+    {
+      pc: 1,
+      nextPc: 0,
+      body: {
+        operations: [
+          { kind: 'read', resource: 'state', name: 'flag', result: 0, type: { kind: 'bool' } },
+          {
+            kind: 'if',
+            condition: 0,
+            yes: {
+              operations: [
+                {
+                  kind: 'constant',
+                  constant: { kind: 'number', value: 200 },
+                  result: 1,
+                  type: { kind: 'number' },
+                },
+                { kind: 'write', name: 'pc', value: 1 },
+              ],
+            },
+          },
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 3 },
+            result: 2,
+            type: { kind: 'number' },
+          },
+          { kind: 'elapse', duration: 2 },
+        ],
+      },
+    },
+  ]);
+
+  const jsF = makeFrame(jsSession);
+  const wasmF = makeFrame(wasmSession);
+  for (let i = 1; i <= 140; i++) {
+    const d = i * 20;
+    assert.equal(wasmSession.run(wasmF, d), jsSession.run(jsF, d));
+  }
+
+  // Phase 2 (2 entries = 1 full shard): synthetic service block 200 has static nextPc: 201,
+  // but unconditionally writes `pc = y` so it never falls through into 201.
+  const serviceEntries = [
+    {
+      pc: 200,
+      nextPc: 201,
+      body: {
+        operations: [
+          { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 2 },
+            result: 1,
+            type: { kind: 'number' },
+          },
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 0,
+            right: 1,
+            result: 2,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'x', value: 2 },
+          { kind: 'read', resource: 'state', name: 'y', result: 3, type: { kind: 'number' } },
+          { kind: 'write', name: 'pc', value: 3 },
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 3 },
+            result: 4,
+            type: { kind: 'number' },
+          },
+          { kind: 'elapse', duration: 4 },
+        ],
+      },
+    },
+    {
+      pc: 201,
+      nextPc: 0,
+      body: {
+        operations: [
+          { kind: 'read', resource: 'state', name: 'x', result: 0, type: { kind: 'number' } },
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 100 },
+            result: 1,
+            type: { kind: 'number' },
+          },
+          {
+            kind: 'binary',
+            operator: 'add',
+            left: 0,
+            right: 1,
+            result: 2,
+            type: { kind: 'number' },
+          },
+          { kind: 'write', name: 'x', value: 2 },
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 3 },
+            result: 3,
+            type: { kind: 'number' },
+          },
+          { kind: 'elapse', duration: 3 },
+        ],
+      },
+    },
+  ];
+  jsSession.add(serviceEntries);
+  wasmSession.add(serviceEntries);
+
+  jsF.states[3] = true;
+  wasmF.states[3] = true;
+  const phase2Base = jsF.time;
+  for (let i = 1; i <= 120; i++) {
+    const d = phase2Base + i * 30;
+    assert.equal(wasmSession.run(wasmF, d), jsSession.run(jsF, d));
+  }
+  assertFramesEqual(jsF, wasmF);
+
+  const callerReg = wasmSession.wasmPcMap.get(0);
+  assert.ok(callerReg !== undefined);
+  assert.equal(callerReg.wasmPcSet.has(200), true);
+  assert.equal(callerReg.wasmPcSet.has(201), false);
+});
+
 test('wasmShards: multi-shard Wasm trampoline chaining preserves stateDirty bits and handles mid-chain STATUS_RELOAD_FALLBACK', () => {
   const num = (value) => ({
     kind: 'constant',

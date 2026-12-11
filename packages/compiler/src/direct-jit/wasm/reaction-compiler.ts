@@ -9,6 +9,7 @@ import {
   BRIDGE_ERR_INVALID_INT,
   BRIDGE_ERR_RANGE_OOB,
   BRIDGE_HDR_ANY_DIRTY,
+  BRIDGE_HDR_BAILOUT,
   BRIDGE_HDR_ERROR_CODE,
   BRIDGE_HDR_FUSED_DISPATCHES_DELTA,
   BRIDGE_HDR_FUSED_SKIPS_DELTA,
@@ -31,7 +32,6 @@ import {
   PIN_DIRTY_INTENT_BIT,
   PIN_DIRTY_REACT_PREV_BIT,
   PIN_DIRTY_SAMPLE_BIT,
-  PIN_META_HAS_EDGE_GUARD_BIT,
   PIN_META_HAS_FORBID_CURR_BIT,
   PIN_META_HAS_REQ_CURR_BIT,
   PIN_META_HAS_REQ_PREV_BIT,
@@ -43,6 +43,8 @@ import {
   PIN_OFF_CUR_SLOT,
   PIN_OFF_DIRTY,
   PIN_OFF_ENABLED,
+  PIN_OFF_GUARD_ADDR,
+  PIN_OFF_GUARD_UNBLOCK,
   PIN_OFF_HANDLE0,
   PIN_OFF_HANDLE1,
   PIN_OFF_IS_FUSED,
@@ -176,6 +178,7 @@ interface ResolvedBodyInfo {
   readonly region: RegionIR;
   readonly paramKinds: readonly PrimitiveKind[];
   readonly returnKind: PrimitiveKind | undefined;
+  readonly mutates: boolean;
 }
 
 interface AnalyzedReaction {
@@ -185,6 +188,124 @@ interface AnalyzedReaction {
   readonly callees: ReadonlyMap<string, ResolvedBodyInfo>;
   readonly calleeOrder: readonly string[];
   readonly usedMemories: ReadonlySet<number>;
+  readonly bailoutRegions: ReadonlySet<RegionIR>;
+}
+
+function containsSuspension(region: RegionIR): boolean {
+  for (const op of region.operations) {
+    if (SUSPENSION_OPS.has(op.kind)) return true;
+    switch (op.kind) {
+      case 'if':
+        if (containsSuspension(op.yes) || (op.no !== undefined && containsSuspension(op.no))) {
+          return true;
+        }
+        break;
+      case 'select':
+        if (containsSuspension(op.yes.body) || containsSuspension(op.no.body)) return true;
+        break;
+      case 'and':
+      case 'or':
+        if (containsSuspension(op.right.body)) return true;
+        break;
+      case 'match':
+        for (const arm of op.arms) {
+          if (containsSuspension(arm.body)) return true;
+        }
+        if (op.otherwise !== undefined && containsSuspension(op.otherwise)) return true;
+        break;
+      case 'while':
+        if (containsSuspension(op.test.body) || containsSuspension(op.body)) return true;
+        break;
+      case 'loop':
+        if (containsSuspension(op.body)) return true;
+        break;
+      case 'assert':
+        if (op.message !== undefined && containsSuspension(op.message.body)) return true;
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+function regionMayMutate(
+  region: RegionIR,
+  functions: WasmBridgeTargetSpec['functions'],
+  visited: Set<string>,
+): boolean {
+  for (const op of region.operations) {
+    switch (op.kind) {
+      case 'write':
+      case 'store8':
+      case 'store16le':
+      case 'store16be':
+      case 'store32le':
+      case 'store32be':
+      case 'writeIntent':
+      case 'send':
+      case 'notify':
+        return true;
+      case 'call':
+      case 'callValue': {
+        if (visited.has(op.name)) continue;
+        const decl = functions.get(op.name);
+        if (decl === undefined) return true;
+        visited.add(op.name);
+        const mut = regionMayMutate(decl.body, functions, visited);
+        visited.delete(op.name);
+        if (mut) return true;
+        break;
+      }
+      case 'if':
+        if (
+          regionMayMutate(op.yes, functions, visited) ||
+          (op.no !== undefined && regionMayMutate(op.no, functions, visited))
+        ) {
+          return true;
+        }
+        break;
+      case 'select':
+        if (
+          regionMayMutate(op.yes.body, functions, visited) ||
+          regionMayMutate(op.no.body, functions, visited)
+        ) {
+          return true;
+        }
+        break;
+      case 'and':
+      case 'or':
+        if (regionMayMutate(op.right.body, functions, visited)) return true;
+        break;
+      case 'match':
+        for (const arm of op.arms) {
+          if (regionMayMutate(arm.body, functions, visited)) return true;
+        }
+        if (op.otherwise !== undefined && regionMayMutate(op.otherwise, functions, visited)) {
+          return true;
+        }
+        break;
+      case 'while':
+        if (
+          regionMayMutate(op.test.body, functions, visited) ||
+          regionMayMutate(op.body, functions, visited)
+        ) {
+          return true;
+        }
+        break;
+      case 'loop':
+        if (regionMayMutate(op.body, functions, visited)) return true;
+        break;
+      case 'assert':
+        if (op.message !== undefined && regionMayMutate(op.message.body, functions, visited)) {
+          return true;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
 }
 
 function align8(n: number): number {
@@ -249,6 +370,13 @@ function analyzeReaction(
   const callees = new Map<string, ResolvedBodyInfo>();
   const calleeOrder: string[] = [];
   const visiting = new Set<string>();
+  const bailoutRegions = new Set<RegionIR>();
+
+  interface VisitOutcome {
+    readonly yieldedKind: ReactValKind | undefined;
+    readonly mutated: boolean;
+    readonly alwaysBails: boolean;
+  }
 
   const analyzeBody = (region: RegionIR, isRoot: boolean): ResolvedBodyInfo | undefined => {
     const valueKinds = new Map<number, ReactValKind>();
@@ -258,8 +386,23 @@ function analyzeReaction(
     let returnKind: PrimitiveKind | undefined;
     let sawReturn = false;
 
-    const visit = (body: RegionIR, isValueRegion: boolean): ReactValKind | undefined => {
+    const rollbackBranch = (savedMems: ReadonlySet<number>, savedCalleeLen: number): void => {
+      usedMemories.clear();
+      for (const m of savedMems) usedMemories.add(m);
+      while (calleeOrder.length > savedCalleeLen) {
+        const removed = calleeOrder.pop()!;
+        callees.delete(removed);
+      }
+    };
+
+    const visit = (
+      body: RegionIR,
+      isValueRegion: boolean,
+      outerMutated: boolean,
+    ): VisitOutcome | undefined => {
       let yieldedKind: ReactValKind | undefined;
+      let mutated = outerMutated;
+      let alwaysBails = false;
       for (const op of body.operations) {
         if (SUSPENSION_OPS.has(op.kind)) return undefined;
         switch (op.kind) {
@@ -317,6 +460,28 @@ function analyzeReaction(
               const cv = target.constValues.get(op.name);
               if (cv === undefined) return undefined;
               valueKinds.set(op.result, typeof cv === 'boolean' ? 'bool' : 'f64');
+            } else if (op.resource === 'derived') {
+              const decl = target.derived?.get(op.name);
+              if (decl === undefined) return undefined;
+              const key = `\0derived:${op.name}`;
+              if (visiting.has(key)) return undefined;
+              let dInfo = callees.get(key);
+              if (dInfo === undefined) {
+                visiting.add(key);
+                dInfo = analyzeBody(decl.value.body, false);
+                visiting.delete(key);
+                if (
+                  dInfo === undefined ||
+                  dInfo.mutates ||
+                  dInfo.paramKinds.length !== 0 ||
+                  dInfo.returnKind === undefined
+                ) {
+                  return undefined;
+                }
+                callees.set(key, dInfo);
+                calleeOrder.push(key);
+              }
+              valueKinds.set(op.result, dInfo.returnKind!);
             } else {
               return undefined;
             }
@@ -329,6 +494,7 @@ function analyzeReaction(
             if (vk === undefined || vk === 'sample' || vk === 'enum') return undefined;
             const sk = target.stateKinds[sIdx]!;
             if ((sk === 'bool') !== (vk === 'bool')) return undefined;
+            mutated = true;
             break;
           }
           case 'load8':
@@ -358,6 +524,7 @@ function analyzeReaction(
               return undefined;
             }
             usedMemories.add(mIdx);
+            mutated = true;
             break;
           }
           case 'unary': {
@@ -424,30 +591,83 @@ function analyzeReaction(
           }
           case 'if': {
             if (valueKinds.get(op.condition) !== 'bool') return undefined;
-            if (!visit(op.yes, false)) return undefined;
-            if (op.no !== undefined && !visit(op.no, false)) return undefined;
+            const preMutated = mutated;
+            const preMems = new Set(usedMemories);
+            const preCalleeLen = calleeOrder.length;
+            const yesRes = visit(op.yes, false, preMutated);
+            let yesBails: boolean;
+            let yesMutated = false;
+            if (yesRes === undefined) {
+              if (isRoot && !preMutated && !containsSuspension(op.yes)) {
+                rollbackBranch(preMems, preCalleeLen);
+                bailoutRegions.add(op.yes);
+                yesBails = true;
+              } else {
+                return undefined;
+              }
+            } else {
+              yesBails = yesRes.alwaysBails;
+              yesMutated = yesRes.mutated;
+            }
+
+            let noBails = false;
+            let noMutated = false;
+            if (op.no !== undefined) {
+              const preMemsNo = new Set(usedMemories);
+              const preCalleeLenNo = calleeOrder.length;
+              const noRes = visit(op.no, false, preMutated);
+              if (noRes === undefined) {
+                if (isRoot && !preMutated && !containsSuspension(op.no)) {
+                  rollbackBranch(preMemsNo, preCalleeLenNo);
+                  bailoutRegions.add(op.no);
+                  noBails = true;
+                } else {
+                  return undefined;
+                }
+              } else {
+                noBails = noRes.alwaysBails;
+                noMutated = noRes.mutated;
+              }
+            }
+            mutated = preMutated || yesMutated || noMutated;
+            if (op.no !== undefined && yesBails && noBails) {
+              alwaysBails = true;
+            }
             break;
           }
           case 'select': {
             if (valueKinds.get(op.condition) !== 'bool') return undefined;
             const outKind = classifyValueType(op.type);
             if (outKind === undefined || outKind === 'sample') return undefined;
-            const yk = visit(op.yes.body, true);
-            const nk = visit(op.no.body, true);
-            if (yk !== outKind || nk !== outKind) return undefined;
+            const yRes = visit(op.yes.body, true, mutated);
+            const nRes = visit(op.no.body, true, mutated);
+            if (
+              yRes === undefined ||
+              nRes === undefined ||
+              yRes.yieldedKind !== outKind ||
+              nRes.yieldedKind !== outKind
+            ) {
+              return undefined;
+            }
+            if (yRes.mutated || nRes.mutated) mutated = true;
             valueKinds.set(op.result, outKind);
             break;
           }
           case 'and':
           case 'or': {
             if (valueKinds.get(op.left) !== 'bool') return undefined;
-            if (visit(op.right.body, true) !== 'bool') return undefined;
+            const rRes = visit(op.right.body, true, mutated);
+            if (rRes === undefined || rRes.yieldedKind !== 'bool') return undefined;
+            if (rRes.mutated) mutated = true;
             valueKinds.set(op.result, 'bool');
             break;
           }
           case 'match': {
             const mk = valueKinds.get(op.value);
             if (mk === undefined || mk === 'sample') return undefined;
+            const preMutated = mutated;
+            let anyArmMutated = false;
+            let allArmsBail = op.otherwise !== undefined;
             for (const arm of op.arms) {
               const pat = arm.pattern;
               if (pat.kind === 'number' && mk !== 'f64') return undefined;
@@ -459,18 +679,65 @@ function analyzeReaction(
               if (pat.kind !== 'number' && pat.kind !== 'bool' && pat.kind !== 'enum') {
                 return undefined;
               }
-              if (!visit(arm.body, false)) return undefined;
+              const preMems = new Set(usedMemories);
+              const preCalleeLen = calleeOrder.length;
+              const armRes = visit(arm.body, false, preMutated);
+              if (armRes === undefined) {
+                if (isRoot && !preMutated && !containsSuspension(arm.body)) {
+                  rollbackBranch(preMems, preCalleeLen);
+                  bailoutRegions.add(arm.body);
+                } else {
+                  return undefined;
+                }
+              } else {
+                if (armRes.mutated) anyArmMutated = true;
+                if (!armRes.alwaysBails) allArmsBail = false;
+              }
             }
-            if (op.otherwise !== undefined && !visit(op.otherwise, false)) return undefined;
+            let otherwiseMutated = false;
+            if (op.otherwise !== undefined) {
+              const preMems = new Set(usedMemories);
+              const preCalleeLen = calleeOrder.length;
+              const othRes = visit(op.otherwise, false, preMutated);
+              if (othRes === undefined) {
+                if (isRoot && !preMutated && !containsSuspension(op.otherwise)) {
+                  rollbackBranch(preMems, preCalleeLen);
+                  bailoutRegions.add(op.otherwise);
+                } else {
+                  return undefined;
+                }
+              } else {
+                otherwiseMutated = othRes.mutated;
+                if (!othRes.alwaysBails) allArmsBail = false;
+              }
+            }
+            mutated = preMutated || anyArmMutated || otherwiseMutated;
+            if (op.otherwise !== undefined && allArmsBail) {
+              alwaysBails = true;
+            }
             break;
           }
           case 'while': {
-            if (visit(op.test.body, true) !== 'bool') return undefined;
-            if (!visit(op.body, false)) return undefined;
+            if (
+              regionMayMutate(op.test.body, target.functions, new Set()) ||
+              regionMayMutate(op.body, target.functions, new Set())
+            ) {
+              mutated = true;
+            }
+            const tRes = visit(op.test.body, true, mutated);
+            if (tRes === undefined || tRes.yieldedKind !== 'bool') return undefined;
+            const bRes = visit(op.body, false, mutated || tRes.mutated);
+            if (bRes === undefined) return undefined;
+            if (tRes.mutated || bRes.mutated) mutated = true;
             break;
           }
           case 'loop': {
-            if (!visit(op.body, false)) return undefined;
+            if (regionMayMutate(op.body, target.functions, new Set())) {
+              mutated = true;
+            }
+            const bRes = visit(op.body, false, mutated);
+            if (bRes === undefined) return undefined;
+            if (bRes.mutated) mutated = true;
             break;
           }
           case 'break':
@@ -496,10 +763,16 @@ function analyzeReaction(
               if (arg.kind !== 'value') return undefined;
               if (valueKinds.get(arg.value) !== calleeInfo.paramKinds[i]) return undefined;
             }
+            if (calleeInfo.mutates) mutated = true;
             if (op.kind === 'callValue') {
               if (calleeInfo.returnKind === undefined) return undefined;
               valueKinds.set(op.result, calleeInfo.returnKind);
             }
+            break;
+          }
+          case 'return': {
+            if (sawReturn && returnKind !== undefined) return undefined;
+            sawReturn = true;
             break;
           }
           case 'returnValue': {
@@ -521,16 +794,17 @@ function analyzeReaction(
             return undefined;
         }
       }
-      return isValueRegion ? yieldedKind : 'f64';
+      return { yieldedKind, mutated, alwaysBails };
     };
 
-    if (visit(region, false) === undefined) return undefined;
-    return { region, paramKinds, returnKind };
+    const res = visit(region, false, false);
+    if (res === undefined || (isRoot && res.alwaysBails)) return undefined;
+    return { region, paramKinds, returnKind, mutates: res.mutated };
   };
 
   const root = analyzeBody(spec.body, true);
   if (root === undefined || root.returnKind !== undefined) return undefined;
-  return { specIdx, spec, root, callees, calleeOrder, usedMemories };
+  return { specIdx, spec, root, callees, calleeOrder, usedMemories, bailoutRegions };
 }
 
 function emitToInt32SlowHelper(builder: WasmModuleBuilder): number {
@@ -610,6 +884,7 @@ class ReactionWasmEmitter {
     private readonly calleeIndices: ReadonlyMap<string, number>,
     private readonly calleeInfos: ReadonlyMap<string, ResolvedBodyInfo>,
     private readonly toInt32Fn: number,
+    private readonly bailoutRegions: ReadonlySet<RegionIR>,
   ) {
     this.lTmpI32 = this.allocLocal(VAL_I32);
     this.lTmpI32B = this.allocLocal(VAL_I32);
@@ -820,6 +1095,13 @@ class ReactionWasmEmitter {
   }
 
   emitRegion(region: RegionIR): void {
+    if (this.bailoutRegions.has(region)) {
+      this.code.i32Const(BRIDGE_HDR_BAILOUT);
+      this.code.i32Const(1);
+      this.code.i32Store(0, 2);
+      this.emitDefaultReturn();
+      return;
+    }
     for (const op of region.operations) {
       this.emitOperation(op);
     }
@@ -939,6 +1221,20 @@ class ReactionWasmEmitter {
             this.code.u8(OP_F64_NE);
           }
           this.emitStoreValue(op.result, kind);
+        } else if (op.resource === 'derived') {
+          const key = `\0derived:${op.name}`;
+          const calleeIdx = this.calleeIndices.get(key)!;
+          const calleeInfo = this.calleeInfos.get(key)!;
+          this.code.u8(OP_LOCAL_GET);
+          this.code.u32(this.timeParamLocal);
+          this.code.u8(OP_CALL);
+          this.code.u32(calleeIdx);
+          this.emitStoreValue(op.result, calleeInfo.returnKind!);
+          this.code.i32Const(BRIDGE_HDR_ERROR_CODE);
+          this.code.i32Load(0, 2);
+          this.pushControl('if');
+          this.emitDefaultReturn();
+          this.popControl();
         } else {
           const cv = this.targetSpec.constValues.get(op.name)!;
           if (typeof cv === 'boolean') {
@@ -1555,6 +1851,10 @@ class ReactionWasmEmitter {
         this.popControl();
         return;
       }
+      case 'return': {
+        this.emitDefaultReturn();
+        return;
+      }
       case 'returnValue': {
         this.emitGet(op.value);
         this.code.u8(OP_RETURN);
@@ -1580,6 +1880,7 @@ function emitReactionOrHelper(
   calleeIndices: ReadonlyMap<string, number>,
   calleeInfos: ReadonlyMap<string, ResolvedBodyInfo>,
   toInt32Fn: number,
+  bailoutRegions: ReadonlySet<RegionIR>,
 ): number {
   const params: ValType[] = isRoot
     ? [VAL_I32, VAL_I32, VAL_F64]
@@ -1599,6 +1900,7 @@ function emitReactionOrHelper(
     calleeIndices,
     calleeInfos,
     toInt32Fn,
+    bailoutRegions,
   );
   emitter.emitRegion(info.region);
   if (results.length > 0) {
@@ -1624,6 +1926,8 @@ function emitWritePinWasm(builder: WasmModuleBuilder): number {
   const lNextLevel = 13;
   const lChanged = 14;
   const lMatched = 15;
+  const lGuardAddr = 16;
+  const lGuardUnblock = 17;
 
   // if (pinIdx >=u mcuPinCount || handle < 0) return 2;
   w.u8(OP_LOCAL_GET);
@@ -1798,6 +2102,40 @@ function emitWritePinWasm(builder: WasmModuleBuilder): number {
   w.u8(OP_I32_EQZ);
   w.u8(OP_IF);
   w.u8(BLOCK_VOID);
+  w.u8(OP_LOCAL_GET);
+  w.u32(lBase);
+  w.i32Load(PIN_OFF_GUARD_ADDR, 2);
+  w.u8(OP_LOCAL_TEE);
+  w.u32(lGuardAddr);
+  w.i32Const(0);
+  w.u8(OP_I32_GT_S);
+  w.u8(OP_IF);
+  w.u8(BLOCK_VOID);
+  w.u8(OP_LOCAL_GET);
+  w.u32(lBase);
+  w.i32Load(PIN_OFF_GUARD_UNBLOCK, 2);
+  w.u8(OP_LOCAL_SET);
+  w.u32(lGuardUnblock);
+  w.u8(OP_LOCAL_GET);
+  w.u32(lGuardAddr);
+  w.i32Load(0, 2);
+  w.u8(OP_LOCAL_GET);
+  w.u32(lGuardUnblock);
+  w.i32Const(3);
+  w.u8(OP_I32_AND);
+  w.u8(OP_I32_EQ);
+  w.u8(OP_LOCAL_GET);
+  w.u32(lGuardUnblock);
+  w.i32Const(4);
+  w.u8(OP_I32_AND);
+  w.u8(OP_I32_EQZ);
+  w.u8(OP_I32_EQ);
+  w.u8(OP_IF);
+  w.u8(BLOCK_VOID);
+  w.i32Const(2);
+  w.u8(OP_RETURN);
+  w.u8(OP_END);
+  w.u8(OP_END);
   emitCommitSwitchedInWrite(
     w,
     lBase,
@@ -1813,16 +2151,10 @@ function emitWritePinWasm(builder: WasmModuleBuilder): number {
   w.u8(OP_RETURN);
   w.u8(OP_END);
 
-  // Fused net: require singleWrite !== 0, hasEdgeGuard !== 0, no staged net, known reactPrev
+  // Fused net: require singleWrite !== 0, no staged net, known reactPrev
   w.u8(OP_LOCAL_GET);
   w.u32(2);
   w.u8(OP_I32_EQZ);
-  w.u8(OP_LOCAL_GET);
-  w.u32(lMeta);
-  w.i32Const(PIN_META_HAS_EDGE_GUARD_BIT);
-  w.u8(OP_I32_AND);
-  w.u8(OP_I32_EQZ);
-  w.u8(OP_I32_OR);
   w.i32Const(BRIDGE_HDR_STAGED_PIN_IDX);
   w.i32Load(0, 2);
   w.i32Const(0);
@@ -2048,7 +2380,7 @@ function emitWritePinWasm(builder: WasmModuleBuilder): number {
   return builder.addFunction(
     [VAL_I32, VAL_I32, VAL_I32],
     [VAL_I32],
-    Array.from({ length: 13 }, () => VAL_I32),
+    Array.from({ length: 15 }, () => VAL_I32),
     w,
   );
 }
@@ -2159,6 +2491,8 @@ function emitSettleFusedWasm(
   const lB0 = 11;
   const lB1 = 12;
   const lFnIdx = 13;
+  const lOldL0 = 14;
+  const lOldL1 = 15;
 
   // pinIdx = stagedPinIdx; if (pinIdx < 0) return 1;
   w.i32Const(BRIDGE_HDR_STAGED_PIN_IDX);
@@ -2173,14 +2507,14 @@ function emitSettleFusedWasm(
   w.u8(OP_RETURN);
   w.u8(OP_END);
 
-  // Clear staged, error code & needPublish flag
-  w.i32Const(BRIDGE_HDR_STAGED_PIN_IDX);
-  w.i32Const(-1);
-  w.i32Store(0, 2);
+  // Clear error code, needPublish & bailout flags; staged remains intact until reaction commits
   w.i32Const(BRIDGE_HDR_ERROR_CODE);
   w.i32Const(0);
   w.i32Store(0, 2);
   w.i32Const(BRIDGE_HDR_NEED_PUBLISH);
+  w.i32Const(0);
+  w.i32Store(0, 2);
+  w.i32Const(BRIDGE_HDR_BAILOUT);
   w.i32Const(0);
   w.i32Store(0, 2);
 
@@ -2282,12 +2616,18 @@ function emitSettleFusedWasm(
   w.u8(OP_LOCAL_SET);
   w.u32(lB1);
 
-  // Commit samples + reactPrev + counters
+  // Save current levels and temporarily expose next levels while running reaction
   w.u8(OP_LOCAL_GET);
   w.u32(lBase);
+  w.i32Load(PIN_OFF_CUR_LEVEL0, 2);
+  w.u8(OP_LOCAL_SET);
+  w.u32(lOldL0);
+
   w.u8(OP_LOCAL_GET);
-  w.u32(lNewSlot);
-  w.i32Store(PIN_OFF_CUR_SLOT, 2);
+  w.u32(lBase);
+  w.i32Load(PIN_OFF_CUR_LEVEL1, 2);
+  w.u8(OP_LOCAL_SET);
+  w.u32(lOldL1);
 
   w.u8(OP_LOCAL_GET);
   w.u32(lBase);
@@ -2300,6 +2640,69 @@ function emitSettleFusedWasm(
   w.u8(OP_LOCAL_GET);
   w.u32(lNextL1);
   w.i32Store(PIN_OFF_CUR_LEVEL1, 2);
+
+  // Dispatch to compiled reaction
+  w.u8(OP_LOCAL_GET);
+  w.u32(lBase);
+  w.i32Load(PIN_OFF_REACT_FN_IDX, 2);
+  w.u8(OP_LOCAL_SET);
+  w.u32(lFnIdx);
+
+  if (compiledReactFnIds.length > 0) {
+    let depth = 0;
+    for (let i = 0; i < compiledReactFnIds.length; i++) {
+      w.u8(OP_LOCAL_GET);
+      w.u32(lFnIdx);
+      w.i32Const(i);
+      w.u8(OP_I32_EQ);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+      depth++;
+      w.u8(OP_LOCAL_GET);
+      w.u32(lOldPrev);
+      w.u8(OP_LOCAL_GET);
+      w.u32(lNextLevel);
+      w.u8(OP_LOCAL_GET);
+      w.u32(0);
+      w.u8(OP_CALL);
+      w.u32(compiledReactFnIds[i]!);
+      w.u8(OP_ELSE);
+    }
+    while (depth-- > 0) w.u8(OP_END);
+  }
+
+  // If reaction bailed out cleanly, restore old levels and preserve staged pin for JS fallback
+  w.i32Const(BRIDGE_HDR_BAILOUT);
+  w.i32Load(0, 2);
+  w.u8(OP_IF);
+  w.u8(BLOCK_VOID);
+  w.i32Const(BRIDGE_HDR_BAILOUT);
+  w.i32Const(0);
+  w.i32Store(0, 2);
+  w.u8(OP_LOCAL_GET);
+  w.u32(lBase);
+  w.u8(OP_LOCAL_GET);
+  w.u32(lOldL0);
+  w.i32Store(PIN_OFF_CUR_LEVEL0, 2);
+  w.u8(OP_LOCAL_GET);
+  w.u32(lBase);
+  w.u8(OP_LOCAL_GET);
+  w.u32(lOldL1);
+  w.i32Store(PIN_OFF_CUR_LEVEL1, 2);
+  w.i32Const(1);
+  w.u8(OP_RETURN);
+  w.u8(OP_END);
+
+  // Commit staged settle: clear staged pin, commit slot, reactPrev, dirty & counters
+  w.i32Const(BRIDGE_HDR_STAGED_PIN_IDX);
+  w.i32Const(-1);
+  w.i32Store(0, 2);
+
+  w.u8(OP_LOCAL_GET);
+  w.u32(lBase);
+  w.u8(OP_LOCAL_GET);
+  w.u32(lNewSlot);
+  w.i32Store(PIN_OFF_CUR_SLOT, 2);
 
   w.u8(OP_LOCAL_GET);
   w.u32(lBase);
@@ -2365,36 +2768,6 @@ function emitSettleFusedWasm(
   w.i32Const(1);
   w.i32Store(0, 2);
 
-  // Dispatch to compiled reaction
-  w.u8(OP_LOCAL_GET);
-  w.u32(lBase);
-  w.i32Load(PIN_OFF_REACT_FN_IDX, 2);
-  w.u8(OP_LOCAL_SET);
-  w.u32(lFnIdx);
-
-  if (compiledReactFnIds.length > 0) {
-    let depth = 0;
-    for (let i = 0; i < compiledReactFnIds.length; i++) {
-      w.u8(OP_LOCAL_GET);
-      w.u32(lFnIdx);
-      w.i32Const(i);
-      w.u8(OP_I32_EQ);
-      w.u8(OP_IF);
-      w.u8(BLOCK_VOID);
-      depth++;
-      w.u8(OP_LOCAL_GET);
-      w.u32(lOldPrev);
-      w.u8(OP_LOCAL_GET);
-      w.u32(lNextLevel);
-      w.u8(OP_LOCAL_GET);
-      w.u32(0);
-      w.u8(OP_CALL);
-      w.u32(compiledReactFnIds[i]!);
-      w.u8(OP_ELSE);
-    }
-    while (depth-- > 0) w.u8(OP_END);
-  }
-
   w.i32Const(BRIDGE_HDR_ERROR_CODE);
   w.i32Load(0, 2);
   w.u8(OP_IF);
@@ -2415,7 +2788,7 @@ function emitSettleFusedWasm(
   return builder.addFunction(
     [VAL_F64],
     [VAL_I32],
-    Array.from({ length: 13 }, () => VAL_I32),
+    Array.from({ length: 15 }, () => VAL_I32),
     w,
   );
 }
@@ -2564,6 +2937,7 @@ export function compileWasmBoardBridge(
   const compiledReactionIndices = new Array<number>(spec.reactions.length).fill(-1);
   const compiledReactFnIds: number[] = [];
 
+  const emptyBailouts = new Set<RegionIR>();
   for (let i = 0; i < analyzed.length; i++) {
     const a = analyzed[i];
     if (a === undefined) continue;
@@ -2587,6 +2961,7 @@ export function compileWasmBoardBridge(
         calleeIndices,
         a.callees,
         toInt32,
+        emptyBailouts,
       );
       calleeIndices.set(cName, fnIdx);
     }
@@ -2603,6 +2978,7 @@ export function compileWasmBoardBridge(
       calleeIndices,
       a.callees,
       toInt32,
+      a.bailoutRegions,
     );
     compiledReactionIndices[i] = compiledReactFnIds.length;
     compiledReactFnIds.push(rootFnIdx);

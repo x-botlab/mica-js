@@ -117,6 +117,12 @@ export interface InstanceBoard {
   topicBridge(owner?: Instance): TopicBridge;
   electricalSlot(pin: ElectricalPin): number;
   readonly deadElectricalSlots: Uint8Array;
+  readonly parkedPinMask: Uint32Array;
+  readonly hasParkedOscillators: boolean;
+  wakeParkedResource(slot: ResourceSlot, flush?: boolean): boolean;
+  wakeAllParkedOscillators(now: number): boolean;
+  touchPinIntent(slot: number, value: readonly ResistorBranch[], now?: number): boolean;
+  ensureDependenciesFresh(dependencies: Dependencies): void;
   promoteDeadPin(slot: number): void;
   stageDeferredDeadWrite(pin: ElectricalPin, slot: number, value: readonly ResistorBranch[]): void;
   readonly deferredSampleMask: Uint8Array;
@@ -701,17 +707,21 @@ export class Instance {
       const pin = declaration.kind === 'pin' ? this.pin(declaration.name) : undefined;
       if (pin && path[1] !== 'sample') throw new TypeError(`Invalid source ${path.join('.')}`);
       const pinSlot = pin ? this.board.electricalSlot(pin) : -1;
+      const slot = resources.get(declaration.name)!;
       // Published samples are immutable; state values may contain byte snapshots.
       const read = () => {
         if (pin) this.board.ensurePinFresh(pinSlot);
+        else if (slot.oscillatorState) this.board.wakeParkedResource(slot, true);
         let value: unknown = pin ? pin.sample : this.states.get(declaration.name);
         for (let index = pin ? 2 : 1; index < path.length; index++)
           value = (value as Record<string, unknown>)[path[index]!];
         return pin ? value : snapshot(value);
       };
       const value = read();
-      const slot = resources.get(declaration.name)!;
-      if (addSlotSubscriber(slot, observation)) this.observerRevision++;
+      if (addSlotSubscriber(slot, observation)) {
+        this.observerRevision++;
+        this.board.wakeParkedResource(slot);
+      }
       this.staticObservations.set(observation, read);
       return value;
     }
@@ -747,7 +757,10 @@ export class Instance {
           }
       for (const slot of target.keys())
         if (!previous?.has(slot)) {
-          if (addSlotSubscriber(slot, observation)) this.observerRevision++;
+          if (addSlotSubscriber(slot, observation)) {
+            this.observerRevision++;
+            this.board.wakeParkedResource(slot);
+          }
         }
     }
     this.observations.set(observation, target);
@@ -758,7 +771,9 @@ export class Instance {
   }
   read(kind: string, name: string): unknown {
     if (kind === 'state') {
-      this.trackSlot(this.stateSlot(name));
+      const slot = this.stateSlot(name);
+      if (slot.oscillatorState) this.board.wakeParkedResource(slot, true);
+      this.trackSlot(slot);
       return this.states.get(name);
     }
     if (kind === 'derived') {
@@ -766,6 +781,8 @@ export class Instance {
       // saves the string-keyed lookup. Every writer of `derived` goes through `setDerived`,
       // so the memo can never disagree with the table.
       let cached = name === this.derivedName ? this.derivedEntry : this.derived.get(name);
+      if (cached !== undefined && this.board.hasParkedOscillators)
+        this.board.ensureDependenciesFresh(cached.dependencies);
       const epoch = this.board.resourceEpoch;
       if (
         cached === undefined ||
@@ -856,7 +873,7 @@ export class Instance {
     return pin;
   }
   /** Shared by the generic host and direct JIT, which needs to know whether to publish. */
-  writeIntent(ref: unknown, value: unknown): boolean {
+  writeIntent(ref: unknown, value: unknown, skipParkingTouch = false): boolean {
     const name = typeof ref === 'string' ? ref : String(ref);
     const board = this.board;
     let entry = this.intentEntries.get(name);
@@ -866,10 +883,14 @@ export class Instance {
       this.intentEntries.set(name, entry);
     }
     if (board.deadElectricalSlots[entry.slot] !== 0) {
+      if (!skipParkingTouch && board.hasParkedOscillators)
+        board.touchPinIntent(entry.slot, value as readonly ResistorBranch[]);
       board.stageDeferredDeadWrite(entry.pin, entry.slot, value as readonly ResistorBranch[]);
       return false;
     }
     if (entry.pin.intent === value) return false;
+    if (!skipParkingTouch && board.hasParkedOscillators)
+      board.touchPinIntent(entry.slot, value as readonly ResistorBranch[]);
     entry.pin.intent = value as readonly ResistorBranch[];
     board.markElectricalDirty(entry.slot);
     return true;
@@ -912,8 +933,11 @@ export class Instance {
     }
     if (this.board.deadElectricalSlots[entry.electricalSlot] !== 0)
       this.board.promoteDeadPin(entry.electricalSlot);
-    if (this.board.deferredSampleMask[entry.electricalSlot] !== 0)
-      this.board.flushDeferredElectrical();
+    if (
+      this.board.parkedPinMask[entry.electricalSlot] !== 0 ||
+      this.board.deferredSampleMask[entry.electricalSlot] !== 0
+    )
+      this.board.ensurePinFresh(entry.electricalSlot);
     const dependencies = this.dependencies();
     if (dependencies) dependencies.set(entry.slot, entry.slot.version);
     return entry.pin.sample;
@@ -971,6 +995,7 @@ export class Instance {
   }
   private writeState(name: string, value: unknown, slot: ResourceSlot): void {
     const captured = snapshot(value);
+    if (slot.oscillatorState) this.board.wakeParkedResource(slot);
     this.states.set(name, captured);
     this.board.invalidate(slot);
   }
@@ -1169,9 +1194,10 @@ export class Instance {
           (declaration.type.kind === 'number' || declaration.type.kind === 'bool')
         ) {
           const stateIndex = bank.states.get(name);
-          if (stateIndex !== undefined) {
+          const slot = this.stateResources.get(name)!;
+          if (stateIndex !== undefined && !slot.oscillatorState) {
             stateIndices[index] = stateIndex;
-            stateSlots[index] = this.stateResources.get(name);
+            stateSlots[index] = slot;
           }
         }
       } else if (kind === 'pin') {
@@ -1272,13 +1298,16 @@ export class Instance {
         const boundSample = sample!;
         return Object.freeze({
           sample: () => {
-            if (deferredMask[boundSlot] !== 0) board.flushDeferredElectrical();
+            if (deferredMask[boundSlot] !== 0 || board.parkedPinMask[boundSlot] !== 0)
+              return this.readSample(name);
             if (depStack.length !== 0)
               depStack[depStack.length - 1]!.set(boundSample, boundSample.version);
             return boundPin.sample;
           },
           intent: (value: unknown) => {
             if (boundPin.intent === value) return;
+            if (board.hasParkedOscillators)
+              board.touchPinIntent(boundSlot, value as readonly ResistorBranch[]);
             boundPin.intent = value as readonly ResistorBranch[];
             board.markElectricalDirty(boundSlot);
           },
@@ -1296,7 +1325,8 @@ export class Instance {
       return Object.freeze({
         sample: () => {
           const current = resolve();
-          if (deferredMask[slot] !== 0) board.flushDeferredElectrical();
+          if (deferredMask[slot] !== 0 || board.parkedPinMask[slot] !== 0)
+            return this.readSample(name);
           const dependencies = this.dependencies();
           if (dependencies) dependencies.set(sample!, sample!.version);
           return current.sample;
@@ -1304,6 +1334,8 @@ export class Instance {
         intent: (value: unknown) => {
           const current = resolve();
           if (current.intent === value) return;
+          if (board.hasParkedOscillators)
+            board.touchPinIntent(slot, value as readonly ResistorBranch[]);
           current.intent = value as readonly ResistorBranch[];
           board.markElectricalDirty(slot);
         },
@@ -1314,7 +1346,10 @@ export class Instance {
       if (this.states.has(name)) {
         const slot = this.stateResources.get(name)!;
         const declaration = this.declarations.get(name) as Decl<'state'>;
-        if (declaration.type.kind === 'number' || declaration.type.kind === 'bool') {
+        if (
+          !slot.oscillatorState &&
+          (declaration.type.kind === 'number' || declaration.type.kind === 'bool')
+        ) {
           const bank = this.directStateBank();
           const index = bank.states.get(name)!;
           const values = bank.stateValues;
@@ -1352,6 +1387,7 @@ export class Instance {
         const depStack = this.dependencyStack;
         return Object.freeze({
           read: () => {
+            if (slot.oscillatorState) this.board.wakeParkedResource(slot, true);
             if (depStack.length !== 0) depStack[depStack.length - 1]!.set(slot, slot.version);
             return states.get(name);
           },
@@ -1575,7 +1611,7 @@ export class Instance {
           this.processes.push({
             instance: this,
             declaration,
-            resumable: resumable(declaration.body),
+            resumable: resumable(this, declaration.body),
             batch: undefined,
             ...(declaration.kind === 'on' ? { source: declaration.sourcePath } : {}),
             state: 'idle',
@@ -2316,10 +2352,10 @@ export class Instance {
     let value: unknown;
     let firstField = 1;
     if (declaration?.kind === 'pin') {
-      this.track(this.sampleResources, declaration.name);
       if (path[1] !== 'sample') throw new TypeError(`Invalid source ${path.join('.')}`);
       const pin = this.pin(declaration.name);
       this.board.ensurePinFresh(this.board.electricalSlot(pin));
+      this.track(this.sampleResources, declaration.name);
       value = pin.sample;
       firstField = 2;
     } else if (declaration?.kind === 'state' || declaration?.kind === 'derived')
