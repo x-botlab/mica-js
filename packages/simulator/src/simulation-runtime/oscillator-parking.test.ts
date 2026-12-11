@@ -660,4 +660,219 @@ describe('unobserved pin oscillator parking', () => {
       }
     }
   });
+
+  it('parks CT107D NE555 with synchronous drivePhase() call and assert(isSafeInteger(next) && next <= maxTime)', () => {
+    function buildNe555Model(options: {
+      readonly maxTime: number;
+      readonly tHigh?: number;
+      readonly tLow?: number;
+      readonly waitVariant?: 'subNow' | 'select' | 'dynamicPeriod';
+      readonly unsafeMode?: 'none' | 'ifGuard' | 'unboundedAssert';
+    }) {
+      const {
+        maxTime,
+        tHigh = 60,
+        tLow = 40,
+        waitVariant = 'subNow',
+        unsafeMode = 'none',
+      } = options;
+      const d = createDeviceBuilder({ name: 'Ct107dNe555' });
+      d.pin({ name: 'VCC' });
+      d.pin({ name: 'GND' });
+      d.pin({ name: 'RESET', low: 0.8, high: 2.0 });
+      d.pin({ name: 'OUT' });
+      d.property({ name: 'tHigh', type: number, default: tHigh });
+      d.property({ name: 'tLow', type: number, default: tLow });
+      d.constant({ name: 'maxTime', type: number, value: maxTime });
+      d.state({ name: 'dynTHigh', type: number, initial: tHigh });
+      d.state({ name: 'dynTLow', type: number, initial: tLow });
+      d.state({ name: 'dynOffset', type: number, initial: 50 });
+      d.state({ name: 'high', type: bool, initial: false });
+      d.state({ name: 'armed', type: bool, initial: false });
+      d.start((b) => {
+        b.writeState('armed', true);
+      });
+      d.derived({ name: 'running', type: bool }, (b) => {
+        b.returnValue(
+          b.and(b.readState('armed', bool), (c) =>
+            c.equal(logic, c.field(c.readSample('RESET'), 'level'), logic.members.high),
+          ),
+        );
+      });
+      d.fn({ name: 'drivePhase', params: [] }, (b) => {
+        const nextHigh = b.not(b.readState('high', bool));
+        b.writeState('high', nextHigh);
+        b.if(
+          nextHigh,
+          (yes) => {
+            yes.writeIntent('OUT', yes.resistor('VCC', 0.05));
+          },
+          (no) => {
+            no.writeIntent('OUT', no.resistor('GND', 0.05));
+          },
+        );
+      });
+      d.on({ name: 'oscillate', sourcePath: ['running'] }, (b) => {
+        b.if(b.readDerived('running', bool), (active) => {
+          active.while(
+            (cond) => cond.readDerived('running', bool),
+            (loop) => {
+              loop.call('drivePhase');
+              const delay =
+                waitVariant === 'dynamicPeriod'
+                  ? loop.select(
+                      number,
+                      loop.readState('high', bool),
+                      (c) => c.readState('dynTHigh', number),
+                      (c) => c.readState('dynTLow', number),
+                    )
+                  : loop.select(
+                      number,
+                      loop.readState('high', bool),
+                      (c) => c.readProperty('tHigh', number),
+                      (c) => c.readProperty('tLow', number),
+                    );
+              const next = loop.add(loop.now(), delay);
+              if (unsafeMode === 'ifGuard') {
+                loop.if(loop.lessThanOrEqual(next, loop.readConst('maxTime', number)), (yes) =>
+                  yes.writeState('high', yes.readState('high', bool)),
+                );
+              } else if (unsafeMode === 'unboundedAssert') {
+                const farNext = loop.add(loop.now(), loop.readState('dynOffset', number));
+                loop.assert(loop.lessThanOrEqual(farNext, loop.readConst('maxTime', number)));
+              } else {
+                loop.assert(
+                  loop.and(loop.isSafeInteger(next), (c) =>
+                    c.lessThanOrEqual(next, c.readConst('maxTime', number)),
+                  ),
+                  () => 'ne555 time overflow',
+                );
+              }
+              if (waitVariant === 'subNow' || waitVariant === 'dynamicPeriod') {
+                loop.wait(loop.subtract(next, loop.now()));
+              } else {
+                loop.wait(
+                  loop.select(
+                    number,
+                    loop.readState('high', bool),
+                    (c) => c.readProperty('tHigh', number),
+                    (c) => c.readProperty('tLow', number),
+                  ),
+                );
+              }
+            },
+          );
+        });
+      });
+      return d.finish();
+    }
+
+    function buildNe555Board(model: ReturnType<typeof buildNe555Model>, boardFusion: boolean) {
+      const resetPull = (() => {
+        const d = createDeviceBuilder({ name: 'ResetPullUp' });
+        d.pin({ name: 'VCC' });
+        d.pin({ name: 'OUT', initial: (b) => b.returnValue(b.resistor('VCC', 100)) });
+        return d.finish();
+      })();
+      const library = createDeviceLibrary([
+        { id: 'NE555', model, create: adapter },
+        { id: 'PullUp', model: resetPull, create: adapter },
+      ]);
+      return createBoard(
+        library,
+        {
+          instances: [
+            { id: 'u15', type: 'NE555' },
+            { id: 'pull', type: 'PullUp' },
+          ],
+          nets: [
+            {
+              id: 'VCC',
+              voltage: 5,
+              pins: [
+                { instance: 'u15', pin: 'VCC' },
+                { instance: 'pull', pin: 'VCC' },
+              ],
+            },
+            { id: 'GND', voltage: 0, pins: [{ instance: 'u15', pin: 'GND' }] },
+            {
+              id: 'NET_RST',
+              pins: [
+                { instance: 'u15', pin: 'RESET' },
+                { instance: 'pull', pin: 'OUT' },
+              ],
+            },
+          ],
+        },
+        { boardFusion },
+      ) as TestBoard;
+    }
+
+    // 1. Property-bounded wait(next - now()), wait(select), and state-based wait(next - now()) all park and match baseline.
+    for (const waitVariant of ['subNow', 'select', 'dynamicPeriod'] as const) {
+      const model = buildNe555Model({ maxTime: 7_200_000_000_000_000, waitVariant });
+      const parked = buildNe555Board(model, true);
+      const baseline = buildNe555Board(model, false);
+      try {
+        expect(parked.instances[0]!.processes[1]!.resumable).toBeDefined();
+        expect(
+          (parked as unknown as { oscillatorParking: unknown }).oscillatorParking,
+        ).toBeDefined();
+        for (const t of [500, 1200, 1250]) {
+          parked.runUntil(t);
+          baseline.runUntil(t);
+          expect(snapshot(parked)).toEqual(snapshot(baseline));
+        }
+        expect(parked[PROCESS_PROBE]().oscillatorParks).toBeGreaterThan(0);
+      } finally {
+        parked.dispose();
+        baseline.dispose();
+      }
+    }
+
+    // 2. Small maxTime allows parking strictly below boundary, then declines and fails at the exact overflowing cycle.
+    const boundedModel = buildNe555Model({ maxTime: 350, tHigh: 60, tLow: 40 });
+    const boundedParked = buildNe555Board(boundedModel, true);
+    const boundedBaseline = buildNe555Board(boundedModel, false);
+    try {
+      boundedParked.runUntil(280);
+      boundedBaseline.runUntil(280);
+      expect(snapshot(boundedParked)).toEqual(snapshot(boundedBaseline));
+      expect(boundedParked[PROCESS_PROBE]().oscillatorParks).toBeGreaterThan(0);
+
+      let parkedErr: unknown;
+      let baselineErr: unknown;
+      try {
+        boundedParked.runUntil(400);
+      } catch (err) {
+        parkedErr = err;
+      }
+      try {
+        boundedBaseline.runUntil(400);
+      } catch (err) {
+        baselineErr = err;
+      }
+      expect(parkedErr).toBeInstanceOf(Error);
+      expect(baselineErr).toBeInstanceOf(Error);
+      expect((parkedErr as Error).message).toBe((baselineErr as Error).message);
+      expect(boundedParked.time).toBe(boundedBaseline.time);
+    } finally {
+      boundedParked.dispose();
+      boundedBaseline.dispose();
+    }
+
+    // 3. Rejects unsafe branch guards (`if (next <= maxTime)`) and unbounded dynamic assert offsets.
+    for (const unsafeMode of ['ifGuard', 'unboundedAssert'] as const) {
+      const unsafeBoard = buildNe555Board(
+        buildNe555Model({ maxTime: 1_000_000, unsafeMode }),
+        true,
+      );
+      try {
+        unsafeBoard.runUntil(1000);
+        expect(unsafeBoard[PROCESS_PROBE]().oscillatorParks).toBe(0);
+      } finally {
+        unsafeBoard.dispose();
+      }
+    }
+  });
 });

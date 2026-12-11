@@ -97,8 +97,91 @@ const localsModel = await compileDDL(`device Locals {
   }
 }`);
 
-// Call delegation is not part of this round's admission, so a body containing a call
-// falls back whole and keeps running on the generator path with the same output.
+function maxResultId(region) {
+  let max = -1;
+  const walk = (r) => {
+    for (const op of r.operations) {
+      if ('result' in op && op.result > max) max = op.result;
+      if (op.kind === 'if') {
+        walk(op.yes);
+        if (op.no) walk(op.no);
+      } else if (op.kind === 'match') {
+        for (const arm of op.arms) walk(arm.body);
+        if (op.otherwise) walk(op.otherwise);
+      } else if (op.kind === 'while') {
+        walk(op.test.body);
+        walk(op.body);
+      } else if (op.kind === 'loop') {
+        walk(op.body);
+      } else if (op.kind === 'select') {
+        walk(op.yes.body);
+        walk(op.no.body);
+      } else if (op.kind === 'and' || op.kind === 'or') {
+        walk(op.right.body);
+      } else if (op.kind === 'assert' && op.message) {
+        walk(op.message.body);
+      }
+    }
+  };
+  walk(region);
+  return max;
+}
+
+function withGenericStart(model) {
+  return {
+    ...model,
+    declarations: model.declarations.map((decl) => {
+      if (decl.kind !== 'start') return decl;
+      const base = maxResultId(decl.body) + 1;
+      const ok = base;
+      const never = base + 1;
+      const msg = base + 2;
+      return {
+        ...decl,
+        body: {
+          ...decl.body,
+          operations: [
+            {
+              kind: 'constant',
+              constant: { kind: 'bool', value: true },
+              result: ok,
+              type: { kind: 'bool' },
+            },
+            {
+              kind: 'assert',
+              condition: ok,
+              message: {
+                type: { kind: 'string' },
+                body: {
+                  operations: [
+                    {
+                      kind: 'constant',
+                      constant: { kind: 'bool', value: false },
+                      result: never,
+                      type: { kind: 'bool' },
+                    },
+                    { kind: 'if', condition: never, yes: { operations: [] } },
+                    {
+                      kind: 'constant',
+                      constant: { kind: 'string', value: '' },
+                      result: msg,
+                      type: { kind: 'string' },
+                    },
+                    { kind: 'yield', value: msg },
+                  ],
+                },
+              },
+            },
+            ...decl.body.operations,
+          ],
+        },
+      };
+    }),
+  };
+}
+
+// Synchronous calls compile inline into the resumable frame, while unsupported IR shapes
+// (such as control flow inside an assert message value region) fall back whole to generic.
 const callModel = await compileDDL(`device Caller {
   state n: number = 0;
   output channel out: number(capacity: 64);
@@ -111,6 +194,8 @@ const callModel = await compileDDL(`device Caller {
     out.send(n);
   }
 }`);
+
+const fallbackModel = withGenericStart(callModel);
 
 // Zero-length waits end the fragment and re-queue the process at the same instant.
 const sameInstantModel = await compileDDL(`device Order {
@@ -190,9 +275,10 @@ const endpointModel = await compileDDL(`device Step {
   }
 }`);
 
-test('supported process bodies run as resumable blocks and calls fall back whole', () => {
+test('supported process bodies (including synchronous calls) run as resumable blocks and unsupported shapes fall back whole', () => {
   const machine = create(machineModel);
   const caller = create(callModel);
+  const fallback = create(fallbackModel);
   try {
     machine.board.runUntil(20);
     assert.equal(machine.board.status, 'ready');
@@ -203,12 +289,19 @@ test('supported process bodies run as resumable blocks and calls fall back whole
 
     caller.board.runUntil(20);
     assert.equal(caller.board.status, 'ready');
-    assert.deepEqual(admission(caller.board).generic, ['probe/start']);
-    assert.deepEqual(admission(caller.board).resumable, []);
-    assert.deepEqual(caller.messages, [1], 'the fallback path keeps its behaviour');
+    assert.deepEqual(admission(caller.board).resumable, ['probe/start']);
+    assert.deepEqual(admission(caller.board).generic, []);
+    assert.deepEqual(caller.messages, [1], 'the synchronous call keeps its behaviour');
+
+    fallback.board.runUntil(20);
+    assert.equal(fallback.board.status, 'ready');
+    assert.deepEqual(admission(fallback.board).generic, ['probe/start']);
+    assert.deepEqual(admission(fallback.board).resumable, []);
+    assert.deepEqual(fallback.messages, [1], 'the fallback path keeps its behaviour');
   } finally {
     machine.board.dispose();
     caller.board.dispose();
+    fallback.board.dispose();
   }
 });
 
@@ -327,10 +420,10 @@ test('a wake exactly on the endpoint runs once and repeats stably', () => {
 
 // One model combines nested loops with a `continue`, a bytes and a number local that
 // both cross a suspension, a second process that mutates the state the reader observes,
-// and a reaction capture. Its isomorphic twin only adds a side-effect-free call, which
-// keeps the whole `start` body on the generator path; messages, simulated time and
-// public RAM must stay identical either way.
-function combinedModel(waitPs, call) {
+// and a reaction capture. Its isomorphic twin prepends an unsupported-shape assert message
+// region, keeping `start` on the generator path; messages, simulated time and public RAM
+// must stay identical either way.
+function combinedModel(waitPs) {
   return `device Combined {
   state shared: number = 0;
   state passes: number = 0;
@@ -343,9 +436,8 @@ function combinedModel(waitPs, call) {
   reaction onSnap on snap as (previous, current) capture seen = shared {
     out.send(1000 + seen);
   }
-  ${call ? 'fn noOp() { }' : ''}
 
-  process start {${call ? ' noOp();' : ''}
+  process start {
     store8(ram, 0, 7);
     store8(ram, 1, 8);
     let row = 0;
@@ -378,12 +470,15 @@ function combinedModel(waitPs, call) {
 }
 
 const combinedVariants = await Promise.all(
-  [0, 1, 2, 0, 1, 2].map(async (waitPs, seed) => ({
-    waitPs,
-    seed,
-    admitted: await compileDDL(combinedModel(waitPs, false)),
-    fallback: await compileDDL(combinedModel(waitPs, true)),
-  })),
+  [0, 1, 2, 0, 1, 2].map(async (waitPs, seed) => {
+    const admitted = await compileDDL(combinedModel(waitPs));
+    return {
+      waitPs,
+      seed,
+      admitted,
+      fallback: withGenericStart(admitted),
+    };
+  }),
 );
 
 test('a seeded combined model equals its whole-body fallback twin', () => {

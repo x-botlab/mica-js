@@ -652,3 +652,180 @@ test('M3: directResources fallback, enum/field/record inlining, and boolean/dura
     );
   }
 });
+
+test('resolveFunction compiles synchronous helpers into ResumableProgram and preserves per-frame isolation', () => {
+  const leafOps = [];
+  const leafB = builder(leafOps);
+  const arg0 = nextResultId++;
+  leafOps.push({ kind: 'parameter', index: 0, result: arg0, type: numberType });
+  leafOps.push({
+    kind: 'returnValue',
+    value: leafB.binary('add', arg0, leafB.constant(10)),
+  });
+  const leafRegion = { operations: leafOps };
+
+  const helperOps = [];
+  const helperB = builder(helperOps);
+  const deltaId = nextResultId++;
+  helperOps.push({
+    kind: 'callValue',
+    name: 'leaf',
+    args: [{ kind: 'value', value: helperB.constant(5) }],
+    result: deltaId,
+    type: numberType,
+  });
+  helperB.write('count', helperB.binary('add', helperB.read('count'), deltaId));
+  helperB.send('out', helperB.read('count'));
+  helperOps.push({ kind: 'return' });
+  const helperRegion = { operations: helperOps };
+
+  const checkOps = [];
+  const checkB = builder(checkOps);
+  const belowId = nextResultId++;
+  checkOps.push({
+    kind: 'binary',
+    operator: 'lessThan',
+    left: checkB.read('count'),
+    right: checkB.constant(30),
+    result: belowId,
+    type: booleanType,
+  });
+  checkOps.push({ kind: 'returnValue', value: belowId });
+  const checkRegion = { operations: checkOps };
+
+  const functions = new Map([
+    ['leaf', leafRegion],
+    ['stepCount', helperRegion],
+    ['keepGoing', checkRegion],
+  ]);
+
+  const bodyOps = [];
+  const bodyB = builder(bodyOps);
+  const testOps = [];
+  const condCall = nextResultId++;
+  testOps.push({
+    kind: 'callValue',
+    name: 'keepGoing',
+    args: [],
+    result: condCall,
+    type: booleanType,
+  });
+  testOps.push({ kind: 'yield', value: condCall });
+  bodyOps.push({
+    kind: 'while',
+    test: { type: booleanType, body: { operations: testOps } },
+    body: {
+      operations: [
+        { kind: 'call', name: 'stepCount', args: [] },
+        { kind: 'wait', duration: bodyB.constant(1) },
+      ],
+    },
+  });
+  bodyB.send('out', bodyB.constant(999));
+  bodyB.return();
+  const rootRegion = { operations: bodyOps };
+
+  // Without resolveFunction (and with batchLoops), calls remain rejected.
+  assert.equal(compileResumableBody(rootRegion), undefined);
+  assert.equal(compileResumableBody(rootRegion, { batchLoops: true }), undefined);
+
+  const resolveFunction = (name) => functions.get(name);
+  const program = compileResumableBody(rootRegion, {
+    bindResources: true,
+    directResources: true,
+    hoistConstResistors: true,
+    resolveFunction,
+  });
+  assert.ok(program);
+
+  const makeBoundHost = (initialCount) => {
+    const states = new Map([['count', initialCount]]);
+    const events = [];
+    const callHost = {
+      states,
+      events,
+      bind: (specs) =>
+        specs.map(([, name]) => ({
+          read: () => states.get(name),
+          write: (val) => states.set(name, val),
+        })),
+      read: (_, name) => states.get(name),
+      write: (name, val) => {
+        events.push(['write', name, val]);
+        states.set(name, val);
+      },
+      send: (ch, val) => events.push(['send', ch, val]),
+      call(name, args) {
+        const region = functions.get(name);
+        return compileBody(region)(callHost, args);
+      },
+    };
+    return callHost;
+  };
+
+  // Differential check against generator execution.
+  const genHost = makeBoundHost(0);
+  const iter = compileBody(rootRegion)(genHost);
+  const stack = [iter];
+  for (let guard = 0; guard < 1000 && stack.length > 0;) {
+    const step = stack.at(-1).next();
+    if (step.done) {
+      stack.pop();
+      if (stack.length > 0) {
+        const resumed = stack.at(-1).next(step.value);
+        if (resumed.done) stack.pop();
+        else if (resumed.value && typeof resumed.value.next === 'function')
+          stack.push(resumed.value);
+      }
+      continue;
+    }
+    if (step.value && typeof step.value.next === 'function') {
+      stack.push(step.value);
+      continue;
+    }
+    guard++;
+  }
+
+  // Per-frame isolation: two separate frames sharing the same compiled program stay independent.
+  const hostA = makeBoundHost(0);
+  const hostB = makeBoundHost(15);
+  runResumable(program, hostA);
+  runResumable(program, hostB);
+
+  assert.deepEqual(
+    hostA.events.filter(([kind]) => kind === 'send'),
+    genHost.events.filter(([kind]) => kind === 'send'),
+  );
+  assert.equal(hostA.states.get('count'), 30);
+  assert.equal(hostB.states.get('count'), 30);
+});
+
+test('resolveFunction rejects bodies whose helpers are missing, suspending, or recursive', () => {
+  const suspendingOps = [];
+  const suspendingB = builder(suspendingOps);
+  suspendingB.wait(suspendingB.constant(5));
+  suspendingB.return();
+
+  const selfRecursiveOps = [];
+  selfRecursiveOps.push({ kind: 'call', name: 'selfRec', args: [] });
+  selfRecursiveOps.push({ kind: 'return' });
+
+  const mutualAOps = [{ kind: 'call', name: 'mutualB', args: [] }, { kind: 'return' }];
+  const mutualBOps = [{ kind: 'call', name: 'mutualA', args: [] }, { kind: 'return' }];
+
+  const funcs = new Map([
+    ['suspending', { operations: suspendingOps }],
+    ['selfRec', { operations: selfRecursiveOps }],
+    ['mutualA', { operations: mutualAOps }],
+    ['mutualB', { operations: mutualBOps }],
+  ]);
+  const resolveFunction = (name) => funcs.get(name);
+
+  for (const name of ['missing', 'suspending', 'selfRec', 'mutualA']) {
+    const rootOps = [
+      { kind: 'call', name, args: [] },
+      { kind: 'wait', duration: builder([]).constant(1) },
+    ];
+    assert.equal(compileResumableBody({ operations: rootOps }, { resolveFunction }), undefined);
+  }
+});

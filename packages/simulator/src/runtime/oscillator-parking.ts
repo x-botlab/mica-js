@@ -4,6 +4,13 @@ import { MAX_TIME } from './execution';
 import type { Instance } from './instance';
 import type { Jit, Process, ResourceSlot } from './state';
 
+interface TimeAssertBound {
+  readonly maxTime: number;
+  readonly constOffset: number;
+  readonly usesPeriod: boolean;
+  readonly stateName?: string;
+}
+
 interface OscillatorDescriptor {
   readonly outputPins: readonly ElectricalPin[];
   readonly outputSlots: readonly number[];
@@ -13,6 +20,7 @@ interface OscillatorDescriptor {
   readonly readExternalPinSlots: readonly ResourceSlot[];
   readonly allExternalSlots: readonly ResourceSlot[];
   readonly usesNow: boolean;
+  readonly timeAssertBounds: readonly TimeAssertBound[];
 }
 
 const SLOPE_INV = 0;
@@ -56,47 +64,315 @@ function joinSlope(left: TimeSlope | undefined, right: TimeSlope): TimeSlope {
   return SLOPE_AFF;
 }
 
+type AffBound =
+  | { readonly kind: 'const'; readonly offset: number }
+  | { readonly kind: 'period'; readonly constOffset: number }
+  | { readonly kind: 'state'; readonly stateName: string; readonly constOffset: number };
+
+function toAssertBound(bound: AffBound, maxTime: number): TimeAssertBound {
+  if (bound.kind === 'state') {
+    return {
+      maxTime,
+      constOffset: bound.constOffset,
+      usesPeriod: false,
+      stateName: bound.stateName,
+    };
+  }
+  return {
+    maxTime,
+    constOffset: bound.kind === 'const' ? bound.offset : bound.constOffset,
+    usesPeriod: bound.kind === 'period',
+  };
+}
+
+function joinAffBound(
+  left: AffBound | undefined,
+  right: AffBound | undefined,
+): AffBound | undefined {
+  if (left === undefined || right === undefined) return undefined;
+  if (left.kind === 'state' || right.kind === 'state') {
+    if (left.kind === 'state' && right.kind === 'state' && left.stateName === right.stateName) {
+      return {
+        kind: 'state',
+        stateName: left.stateName,
+        constOffset: Math.max(left.constOffset, right.constOffset),
+      };
+    }
+    return undefined;
+  }
+  if (left.kind === 'period' || right.kind === 'period') {
+    const lo = left.kind === 'const' ? left.offset : left.constOffset;
+    const ro = right.kind === 'const' ? right.offset : right.constOffset;
+    return { kind: 'period', constOffset: Math.max(lo, ro) };
+  }
+  return { kind: 'const', offset: Math.max(left.offset, right.offset) };
+}
+
+function collectWaitDurationInfo(
+  instance: Instance,
+  rootBody: RegionIR,
+  writtenStates: ReadonlySet<string>,
+): {
+  readonly waitDurationKeys: ReadonlySet<string>;
+  readonly waitTargetKeys: ReadonlySet<string>;
+  readonly waitDurationIdsByBody: ReadonlyMap<RegionIR, ReadonlySet<number>>;
+  readonly waitTargetIdsByBody: ReadonlyMap<RegionIR, ReadonlySet<number>>;
+} {
+  const waitDurationKeys = new Set<string>();
+  const waitTargetKeys = new Set<string>();
+  const waitDurationIdsByBody = new Map<RegionIR, Set<number>>();
+  const waitTargetIdsByBody = new Map<RegionIR, Set<number>>();
+  const visiting = new Set<string>();
+
+  const scanBody = (body: RegionIR, inLoop = false): string | undefined => {
+    const keys = new Map<number, string>();
+    const nowIds = new Set<number>();
+    const subtractLhs = new Map<number, string>();
+    const subtractLhsId = new Map<number, number>();
+    const locals = new Map<number, string>();
+    let durationIds = waitDurationIdsByBody.get(body);
+    let targetIds = waitTargetIdsByBody.get(body);
+    let outKey: string | undefined;
+
+    const visit = (region: RegionIR, insideLoop: boolean): void => {
+      for (const op of region.operations) {
+        switch (op.kind) {
+          case 'constant': {
+            const c = op.constant;
+            if (c.kind === 'number' || c.kind === 'bool' || c.kind === 'string') {
+              keys.set(op.result, `c:${c.kind}:${String(c.value)}`);
+            } else if (c.kind === 'none') {
+              keys.set(op.result, 'c:none');
+            } else if (c.kind === 'enum') {
+              keys.set(op.result, `c:enum:${c.name}:${c.member}`);
+            }
+            break;
+          }
+          case 'now':
+            nowIds.add(op.result);
+            keys.set(op.result, 'now');
+            break;
+          case 'read':
+            if (op.resource !== 'state' || !writtenStates.has(op.name)) {
+              keys.set(op.result, `r:${op.resource}:${op.name}`);
+            }
+            break;
+          case 'readSample':
+            if (op.pin.kind === 'pin') keys.set(op.result, `s:${op.pin.name}`);
+            break;
+          case 'local': {
+            const k = keys.get(op.initial);
+            if (!insideLoop && k !== undefined) locals.set(op.local, k);
+            else locals.delete(op.local);
+            break;
+          }
+          case 'localRead': {
+            const k = locals.get(op.local);
+            if (k !== undefined) keys.set(op.result, k);
+            break;
+          }
+          case 'localWrite':
+            locals.delete(op.local);
+            break;
+          case 'unary': {
+            const k = keys.get(op.value);
+            if (k !== undefined) keys.set(op.result, `u:${op.operator}(${k})`);
+            break;
+          }
+          case 'binary': {
+            const lk = keys.get(op.left);
+            const rk = keys.get(op.right);
+            if (lk !== undefined && rk !== undefined) {
+              keys.set(op.result, `b:${op.operator}(${lk},${rk})`);
+              if (op.operator === 'subtract' && rk === 'now') subtractLhs.set(op.result, lk);
+            }
+            if (op.operator === 'subtract' && nowIds.has(op.right)) {
+              subtractLhsId.set(op.result, op.left);
+            }
+            break;
+          }
+          case 'field': {
+            const k = keys.get(op.value);
+            if (k !== undefined) keys.set(op.result, `f(${k},${op.field})`);
+            break;
+          }
+          case 'select': {
+            const ck = keys.get(op.condition);
+            const yk = scanBody(op.yes.body, insideLoop);
+            const nk = scanBody(op.no.body, insideLoop);
+            if (ck !== undefined && yk !== undefined && nk !== undefined) {
+              keys.set(op.result, `sel(${ck},${yk},${nk})`);
+            }
+            break;
+          }
+          case 'wait': {
+            if (durationIds === undefined) {
+              durationIds = new Set();
+              waitDurationIdsByBody.set(body, durationIds);
+            }
+            durationIds.add(op.duration);
+            const dk = keys.get(op.duration);
+            if (dk !== undefined) waitDurationKeys.add(dk);
+            const lhsId = subtractLhsId.get(op.duration);
+            if (lhsId !== undefined) {
+              if (targetIds === undefined) {
+                targetIds = new Set();
+                waitTargetIdsByBody.set(body, targetIds);
+              }
+              targetIds.add(lhsId);
+            }
+            const lhsKey = subtractLhs.get(op.duration);
+            if (lhsKey !== undefined) waitTargetKeys.add(lhsKey);
+            break;
+          }
+          case 'yield':
+            outKey = keys.get(op.value);
+            break;
+          case 'if':
+            visit(op.yes, insideLoop);
+            if (op.no !== undefined) visit(op.no, insideLoop);
+            break;
+          case 'match':
+            for (const arm of op.arms) visit(arm.body, insideLoop);
+            if (op.otherwise !== undefined) visit(op.otherwise, insideLoop);
+            break;
+          case 'while':
+            visit(op.test.body, true);
+            visit(op.body, true);
+            break;
+          case 'loop':
+            visit(op.body, true);
+            break;
+          case 'call':
+          case 'callValue': {
+            if (visiting.has(op.name)) break;
+            const fn = instance.declarations.get(op.name);
+            if (fn?.kind !== 'function') break;
+            visiting.add(op.name);
+            scanBody(fn.body, insideLoop);
+            visiting.delete(op.name);
+            break;
+          }
+          default:
+            break;
+        }
+      }
+    };
+
+    visit(body, inLoop);
+    return outKey;
+  };
+
+  scanBody(rootBody);
+  return { waitDurationKeys, waitTargetKeys, waitDurationIdsByBody, waitTargetIdsByBody };
+}
+
 function verifyTimeAffine(
   instance: Instance,
   rootBody: RegionIR,
   writtenStates: ReadonlySet<string>,
-): boolean {
+): readonly TimeAssertBound[] | undefined {
+  const { waitDurationKeys, waitTargetKeys, waitDurationIdsByBody, waitTargetIdsByBody } =
+    collectWaitDurationInfo(instance, rootBody, writtenStates);
   const stateSlope = new Map<string, TimeSlope>();
   let stateChanged = true;
+  let collectedBounds: TimeAssertBound[] = [];
 
   const analyzeBody = (
     body: RegionIR,
     argSlopes: readonly TimeSlope[],
     visiting: Set<string>,
-  ): TimeSlope | undefined => {
+  ):
+    | {
+        readonly slope: TimeSlope;
+        readonly constNum: number | undefined;
+        readonly nonNegUpper: number | undefined;
+        readonly exprKey: string | undefined;
+        readonly affBound: AffBound | undefined;
+      }
+    | undefined => {
     const localSlope = new Map<number, TimeSlope>();
     const valueSlope = new Map<number, TimeSlope>();
+    const valueConst = new Map<number, number>();
+    const localConst = new Map<number, number>();
+    const valueNonNegUpper = new Map<number, number>();
+    const localNonNegUpper = new Map<number, number>();
+    const valueExprKey = new Map<number, string>();
+    const localExprKey = new Map<number, string>();
+    const valueAffBound = new Map<number, AffBound>();
+    const localAffBound = new Map<number, AffBound>();
+    const valueAssertGuard = new Map<number, readonly TimeAssertBound[]>();
+    const bodyWaitDurationIds = waitDurationIdsByBody.get(body);
+    const bodyWaitTargetIds = waitTargetIdsByBody.get(body);
+
     let localChanged = false;
     let bodyOutSlope: TimeSlope | undefined;
+    let bodyOutConst: number | undefined;
+    let bodyOutNonNegUpper: number | undefined;
+    let bodyOutExprKey: string | undefined;
+    let bodyOutAffBound: AffBound | undefined;
+    let bodyOutGuard: readonly TimeAssertBound[] | undefined;
+    let allowGuardYield = false;
+    let sawOutValue = false;
 
     const slopeOf = (id: number): TimeSlope => valueSlope.get(id) ?? SLOPE_INV;
+    const upperOf = (id: number): number | undefined => {
+      const c = valueConst.get(id);
+      if (c !== undefined) return c >= 0 ? c : undefined;
+      return valueNonNegUpper.get(id);
+    };
 
     const visit = (region: RegionIR): boolean => {
       for (const op of region.operations) {
         switch (op.kind) {
-          case 'constant':
+          case 'constant': {
+            valueSlope.set(op.result, SLOPE_INV);
+            const c = op.constant;
+            if (c.kind === 'number' && Number.isFinite(c.value)) {
+              valueConst.set(op.result, c.value);
+              if (c.value >= 0) valueNonNegUpper.set(op.result, c.value);
+            }
+            if (c.kind === 'number' || c.kind === 'bool' || c.kind === 'string') {
+              valueExprKey.set(op.result, `c:${c.kind}:${String(c.value)}`);
+            } else if (c.kind === 'none') {
+              valueExprKey.set(op.result, 'c:none');
+            } else if (c.kind === 'enum') {
+              valueExprKey.set(op.result, `c:enum:${c.name}:${c.member}`);
+            }
+            break;
+          }
           case 'bytes':
           case 'record':
+            valueSlope.set(op.result, SLOPE_INV);
+            break;
           case 'readSample':
             valueSlope.set(op.result, SLOPE_INV);
+            if (op.pin.kind === 'pin') valueExprKey.set(op.result, `s:${op.pin.name}`);
             break;
           case 'now':
             valueSlope.set(op.result, SLOPE_AFF);
+            valueExprKey.set(op.result, 'now');
+            valueAffBound.set(op.result, { kind: 'const', offset: 0 });
             break;
           case 'parameter':
             valueSlope.set(op.result, argSlopes[op.index] ?? SLOPE_INV);
             break;
           case 'read': {
             if (op.resource === 'state') {
-              valueSlope.set(
-                op.result,
-                writtenStates.has(op.name) ? (stateSlope.get(op.name) ?? SLOPE_INV) : SLOPE_INV,
-              );
+              const s = writtenStates.has(op.name)
+                ? (stateSlope.get(op.name) ?? SLOPE_INV)
+                : SLOPE_INV;
+              valueSlope.set(op.result, s);
+              if (s === SLOPE_AFF) {
+                valueAffBound.set(op.result, {
+                  kind: 'state',
+                  stateName: op.name,
+                  constOffset: 0,
+                });
+              }
+              if (!writtenStates.has(op.name)) {
+                valueExprKey.set(op.result, `r:state:${op.name}`);
+              }
             } else if (op.resource === 'derived') {
               const key = `\0derived:${op.name}`;
               if (visiting.has(key)) return false;
@@ -105,10 +381,25 @@ function verifyTimeAffine(
               visiting.add(key);
               const out = analyzeBody(decl.value.body, [], visiting);
               visiting.delete(key);
-              if (out === undefined || out === SLOPE_UNSAFE) return false;
-              valueSlope.set(op.result, out);
+              if (out === undefined || out.slope === SLOPE_UNSAFE) return false;
+              valueSlope.set(op.result, out.slope);
+              if (out.constNum !== undefined) valueConst.set(op.result, out.constNum);
+              if (out.nonNegUpper !== undefined) valueNonNegUpper.set(op.result, out.nonNegUpper);
+              if (out.affBound !== undefined) valueAffBound.set(op.result, out.affBound);
+              valueExprKey.set(op.result, `r:derived:${op.name}`);
             } else {
               valueSlope.set(op.result, SLOPE_INV);
+              const raw =
+                op.resource === 'const'
+                  ? instance.constants.get(op.name)
+                  : op.resource === 'property'
+                    ? instance.props.get(op.name)
+                    : undefined;
+              if (typeof raw === 'number' && Number.isFinite(raw)) {
+                valueConst.set(op.result, raw);
+                if (raw >= 0) valueNonNegUpper.set(op.result, raw);
+              }
+              valueExprKey.set(op.result, `r:${op.resource}:${op.name}`);
             }
             break;
           }
@@ -125,11 +416,33 @@ function verifyTimeAffine(
             const s = slopeOf(op.initial);
             if (s === SLOPE_UNSAFE) return false;
             localSlope.set(op.local, s);
+            const c = valueConst.get(op.initial);
+            if (c !== undefined) localConst.set(op.local, c);
+            else localConst.delete(op.local);
+            const u = upperOf(op.initial);
+            if (u !== undefined) localNonNegUpper.set(op.local, u);
+            else localNonNegUpper.delete(op.local);
+            const ek = valueExprKey.get(op.initial);
+            if (ek !== undefined) localExprKey.set(op.local, ek);
+            else localExprKey.delete(op.local);
+            const ab = valueAffBound.get(op.initial);
+            if (s === SLOPE_AFF && ab !== undefined) localAffBound.set(op.local, ab);
+            else localAffBound.delete(op.local);
             break;
           }
-          case 'localRead':
-            valueSlope.set(op.result, localSlope.get(op.local) ?? SLOPE_INV);
+          case 'localRead': {
+            const s = localSlope.get(op.local) ?? SLOPE_INV;
+            valueSlope.set(op.result, s);
+            const c = localConst.get(op.local);
+            if (c !== undefined) valueConst.set(op.result, c);
+            const u = localNonNegUpper.get(op.local);
+            if (u !== undefined) valueNonNegUpper.set(op.result, u);
+            const ek = localExprKey.get(op.local);
+            if (ek !== undefined) valueExprKey.set(op.result, ek);
+            const ab = localAffBound.get(op.local);
+            if (s === SLOPE_AFF && ab !== undefined) valueAffBound.set(op.result, ab);
             break;
+          }
           case 'localWrite': {
             const s = slopeOf(op.value);
             if (s === SLOPE_UNSAFE) return false;
@@ -137,9 +450,29 @@ function verifyTimeAffine(
               localSlope.set(op.local, SLOPE_AFF);
               localChanged = true;
             }
+            const c = valueConst.get(op.value);
+            if (c === undefined || localConst.get(op.local) !== c) {
+              localConst.delete(op.local);
+            }
+            localNonNegUpper.delete(op.local);
+            localExprKey.delete(op.local);
+            const prevAb = localAffBound.get(op.local);
+            const nextAb = valueAffBound.get(op.value);
+            if (prevAb !== undefined && nextAb !== undefined && s === SLOPE_AFF) {
+              const joined = joinAffBound(prevAb, nextAb);
+              if (joined === undefined) localAffBound.delete(op.local);
+              else localAffBound.set(op.local, joined);
+            } else {
+              localAffBound.delete(op.local);
+            }
             break;
           }
-          case 'field':
+          case 'field': {
+            valueSlope.set(op.result, slopeOf(op.value) === SLOPE_INV ? SLOPE_INV : SLOPE_UNSAFE);
+            const ek = valueExprKey.get(op.value);
+            if (ek !== undefined) valueExprKey.set(op.result, `f(${ek},${op.field})`);
+            break;
+          }
           case 'optional':
           case 'nonNull':
             valueSlope.set(op.result, slopeOf(op.value) === SLOPE_INV ? SLOPE_INV : SLOPE_UNSAFE);
@@ -159,28 +492,169 @@ function verifyTimeAffine(
           case 'isNone':
             valueSlope.set(op.result, slopeOf(op.value) === SLOPE_INV ? SLOPE_INV : SLOPE_UNSAFE);
             break;
-          case 'unary':
-            valueSlope.set(
-              op.result,
-              op.operator === 'positive'
-                ? slopeOf(op.value)
-                : slopeOf(op.value) === SLOPE_INV
-                  ? SLOPE_INV
-                  : SLOPE_UNSAFE,
-            );
+          case 'unary': {
+            const vs = slopeOf(op.value);
+            if (op.operator === 'positive') {
+              valueSlope.set(op.result, vs);
+              const c = valueConst.get(op.value);
+              if (c !== undefined) valueConst.set(op.result, c);
+              const u = valueNonNegUpper.get(op.value);
+              if (u !== undefined) valueNonNegUpper.set(op.result, u);
+              const ab = valueAffBound.get(op.value);
+              if (vs === SLOPE_AFF && ab !== undefined) valueAffBound.set(op.result, ab);
+            } else {
+              valueSlope.set(op.result, vs === SLOPE_INV ? SLOPE_INV : SLOPE_UNSAFE);
+              if (op.operator === 'negate' && vs === SLOPE_INV) {
+                const c = valueConst.get(op.value);
+                if (c !== undefined) {
+                  const neg = -c;
+                  valueConst.set(op.result, neg);
+                  if (neg >= 0) valueNonNegUpper.set(op.result, neg);
+                }
+              }
+            }
+            const ek = valueExprKey.get(op.value);
+            if (ek !== undefined) valueExprKey.set(op.result, `u:${op.operator}(${ek})`);
             break;
+          }
           case 'binary': {
             const ls = slopeOf(op.left);
             const rs = slopeOf(op.right);
+            const lk = valueExprKey.get(op.left);
+            const rk = valueExprKey.get(op.right);
+            const ek =
+              lk !== undefined && rk !== undefined ? `b:${op.operator}(${lk},${rk})` : undefined;
+            if (ek !== undefined) valueExprKey.set(op.result, ek);
+
             if (ADDITIVE_OPS.has(op.operator)) {
-              valueSlope.set(op.result, combineAdditiveSlope(ls, rs, op.operator === 'subtract'));
+              const isSub = op.operator === 'subtract';
+              const resSlope = combineAdditiveSlope(ls, rs, isSub);
+              valueSlope.set(op.result, resSlope);
+              if (resSlope === SLOPE_INV) {
+                const lc = valueConst.get(op.left);
+                const rc = valueConst.get(op.right);
+                if (lc !== undefined && rc !== undefined) {
+                  const v = isSub ? lc - rc : lc + rc;
+                  if (Number.isFinite(v)) {
+                    valueConst.set(op.result, v);
+                    if (v >= 0) valueNonNegUpper.set(op.result, v);
+                  }
+                } else if (!isSub) {
+                  const lu = upperOf(op.left);
+                  const ru = upperOf(op.right);
+                  if (lu !== undefined && ru !== undefined && Number.isFinite(lu + ru)) {
+                    valueNonNegUpper.set(op.result, lu + ru);
+                  }
+                }
+              } else if (resSlope === SLOPE_AFF) {
+                const lb = valueAffBound.get(op.left);
+                const rb = valueAffBound.get(op.right);
+                const inWaitTargets =
+                  (ek !== undefined && waitTargetKeys.has(ek)) ||
+                  (bodyWaitTargetIds?.has(op.result) ?? false);
+                if (!isSub) {
+                  const affIsLeft = ls === SLOPE_AFF;
+                  const ab = affIsLeft ? lb : rb;
+                  const invId = affIsLeft ? op.right : op.left;
+                  const invKey = affIsLeft ? rk : lk;
+                  const invUpper = upperOf(invId);
+                  const isWaitDuration =
+                    (invKey !== undefined && waitDurationKeys.has(invKey)) ||
+                    (bodyWaitDurationIds?.has(invId) ?? false);
+                  if (ab !== undefined) {
+                    if (invUpper !== undefined && Number.isFinite(invUpper)) {
+                      valueAffBound.set(
+                        op.result,
+                        ab.kind === 'const'
+                          ? { kind: 'const', offset: ab.offset + invUpper }
+                          : ab.kind === 'period'
+                            ? { kind: 'period', constOffset: ab.constOffset + invUpper }
+                            : {
+                                kind: 'state',
+                                stateName: ab.stateName,
+                                constOffset: ab.constOffset + invUpper,
+                              },
+                      );
+                    } else if (ab.kind === 'const' && (inWaitTargets || isWaitDuration)) {
+                      valueAffBound.set(op.result, {
+                        kind: 'period',
+                        constOffset: ab.offset,
+                      });
+                    }
+                  } else if (inWaitTargets) {
+                    valueAffBound.set(op.result, { kind: 'period', constOffset: 0 });
+                  }
+                } else if (ls === SLOPE_AFF && rs === SLOPE_INV && lb !== undefined) {
+                  const rc = valueConst.get(op.right);
+                  if (rc !== undefined && rc >= 0) {
+                    if (lb.kind === 'const') {
+                      valueAffBound.set(op.result, {
+                        kind: 'const',
+                        offset: Math.max(0, lb.offset - rc),
+                      });
+                    } else {
+                      valueAffBound.set(op.result, lb);
+                    }
+                  }
+                }
+              }
             } else if (COMPARE_OPS.has(op.operator)) {
-              valueSlope.set(op.result, combineCompareSlope(ls, rs));
+              const resSlope = combineCompareSlope(ls, rs);
+              valueSlope.set(op.result, resSlope);
+              if (resSlope === SLOPE_UNSAFE) {
+                const lc = valueConst.get(op.left);
+                const rc = valueConst.get(op.right);
+                const lb = ls === SLOPE_AFF ? valueAffBound.get(op.left) : undefined;
+                const rb = rs === SLOPE_AFF ? valueAffBound.get(op.right) : undefined;
+                const upperBoundFor = (c: number, strict: boolean): number =>
+                  strict ? (Number.isInteger(c) ? c - 1 : Math.floor(c)) : c;
+                if (
+                  (op.operator === 'lessThanOrEqual' || op.operator === 'lessThan') &&
+                  ls === SLOPE_AFF &&
+                  rs === SLOPE_INV &&
+                  lb !== undefined &&
+                  rc !== undefined
+                ) {
+                  const bound = upperBoundFor(rc, op.operator === 'lessThan');
+                  if (Number.isFinite(bound)) {
+                    valueAssertGuard.set(op.result, [toAssertBound(lb, bound)]);
+                  }
+                } else if (
+                  (op.operator === 'greaterThanOrEqual' || op.operator === 'greaterThan') &&
+                  ls === SLOPE_INV &&
+                  rs === SLOPE_AFF &&
+                  rb !== undefined &&
+                  lc !== undefined
+                ) {
+                  const bound = upperBoundFor(lc, op.operator === 'greaterThan');
+                  if (Number.isFinite(bound)) {
+                    valueAssertGuard.set(op.result, [toAssertBound(rb, bound)]);
+                  }
+                }
+              }
             } else {
-              valueSlope.set(
-                op.result,
-                ls === SLOPE_INV && rs === SLOPE_INV ? SLOPE_INV : SLOPE_UNSAFE,
-              );
+              const resSlope = ls === SLOPE_INV && rs === SLOPE_INV ? SLOPE_INV : SLOPE_UNSAFE;
+              valueSlope.set(op.result, resSlope);
+              if (resSlope === SLOPE_INV) {
+                const lc = valueConst.get(op.left);
+                const rc = valueConst.get(op.right);
+                if (lc !== undefined && rc !== undefined) {
+                  let v: number | undefined;
+                  if (op.operator === 'multiply') v = lc * rc;
+                  else if (op.operator === 'divide' && rc !== 0) v = lc / rc;
+                  else if (op.operator === 'remainder' && rc !== 0) v = lc % rc;
+                  if (v !== undefined && Number.isFinite(v)) {
+                    valueConst.set(op.result, v);
+                    if (v >= 0) valueNonNegUpper.set(op.result, v);
+                  }
+                } else if (op.operator === 'multiply') {
+                  const lu = upperOf(op.left);
+                  const ru = upperOf(op.right);
+                  if (lu !== undefined && ru !== undefined && Number.isFinite(lu * ru)) {
+                    valueNonNegUpper.set(op.result, lu * ru);
+                  }
+                }
+              }
             }
             break;
           }
@@ -196,9 +670,31 @@ function verifyTimeAffine(
                 unified = s;
               }
               valueSlope.set(op.result, unified ?? SLOPE_INV);
+              if ((unified ?? SLOPE_INV) === SLOPE_INV && op.args.length > 0) {
+                const upperVals = op.args.map(upperOf);
+                if (upperVals.every((v): v is number => v !== undefined)) {
+                  valueNonNegUpper.set(
+                    op.result,
+                    op.builtin === 'max' ? Math.max(...upperVals) : Math.min(...upperVals),
+                  );
+                }
+              }
             } else {
               const allInv = op.args.every((argId) => slopeOf(argId) === SLOPE_INV);
               valueSlope.set(op.result, allInv ? SLOPE_INV : SLOPE_UNSAFE);
+              if (
+                !allInv &&
+                (op.builtin === 'isSafeInteger' ||
+                  op.builtin === 'isFinite' ||
+                  op.builtin === 'isInteger') &&
+                op.args.length === 1
+              ) {
+                const argId = op.args[0]!;
+                const ab = slopeOf(argId) === SLOPE_AFF ? valueAffBound.get(argId) : undefined;
+                if (ab !== undefined) {
+                  valueAssertGuard.set(op.result, [toAssertBound(ab, Number.MAX_SAFE_INTEGER)]);
+                }
+              }
             }
             break;
           }
@@ -216,10 +712,16 @@ function verifyTimeAffine(
           case 'wait':
             if (slopeOf(op.duration) !== SLOPE_INV) return false;
             break;
-          case 'assert':
-            if (slopeOf(op.condition) !== SLOPE_INV) return false;
+          case 'assert': {
+            const cs = slopeOf(op.condition);
+            if (cs !== SLOPE_INV) {
+              const guards = valueAssertGuard.get(op.condition);
+              if (guards === undefined) return false;
+              collectedBounds.push(...guards);
+            }
             if (op.message !== undefined && !visit(op.message.body)) return false;
             break;
+          }
           case 'if':
             if (slopeOf(op.condition) !== SLOPE_INV) return false;
             if (!visit(op.yes) || (op.no !== undefined && !visit(op.no))) return false;
@@ -236,40 +738,154 @@ function verifyTimeAffine(
           case 'select': {
             if (slopeOf(op.condition) !== SLOPE_INV) return false;
             const prevOut = bodyOutSlope;
+            const prevConst = bodyOutConst;
+            const prevUpper = bodyOutNonNegUpper;
+            const prevExprKey = bodyOutExprKey;
+            const prevAffBound = bodyOutAffBound;
+            const prevAllowGuard = allowGuardYield;
+            const prevOutGuard = bodyOutGuard;
+            const prevSawOut = sawOutValue;
+
+            allowGuardYield = false;
             bodyOutSlope = undefined;
+            bodyOutConst = undefined;
+            bodyOutNonNegUpper = undefined;
+            bodyOutExprKey = undefined;
+            bodyOutAffBound = undefined;
+            bodyOutGuard = undefined;
+            sawOutValue = false;
             if (!visit(op.yes.body)) return false;
             const ys = bodyOutSlope ?? SLOPE_INV;
+            const yu = bodyOutNonNegUpper;
+            const yk = bodyOutExprKey;
+            const yab = bodyOutAffBound;
+
             bodyOutSlope = undefined;
+            bodyOutConst = undefined;
+            bodyOutNonNegUpper = undefined;
+            bodyOutExprKey = undefined;
+            bodyOutAffBound = undefined;
+            bodyOutGuard = undefined;
+            sawOutValue = false;
             if (!visit(op.no.body)) return false;
             const ns = bodyOutSlope ?? SLOPE_INV;
+            const nu = bodyOutNonNegUpper;
+            const nk = bodyOutExprKey;
+            const nab = bodyOutAffBound;
+
+            allowGuardYield = prevAllowGuard;
             bodyOutSlope = prevOut;
-            valueSlope.set(op.result, joinSlope(ys, ns));
+            bodyOutConst = prevConst;
+            bodyOutNonNegUpper = prevUpper;
+            bodyOutExprKey = prevExprKey;
+            bodyOutAffBound = prevAffBound;
+            bodyOutGuard = prevOutGuard;
+            sawOutValue = prevSawOut;
+
+            const joined = joinSlope(ys, ns);
+            valueSlope.set(op.result, joined);
+            if (joined === SLOPE_INV && yu !== undefined && nu !== undefined) {
+              valueNonNegUpper.set(op.result, Math.max(yu, nu));
+            } else if (joined === SLOPE_AFF) {
+              const joinedAb = joinAffBound(yab, nab);
+              if (joinedAb !== undefined) valueAffBound.set(op.result, joinedAb);
+            }
+            const ck = valueExprKey.get(op.condition);
+            if (ck !== undefined && yk !== undefined && nk !== undefined) {
+              valueExprKey.set(op.result, `sel(${ck},${yk},${nk})`);
+            }
             break;
           }
           case 'and':
           case 'or': {
-            if (slopeOf(op.left) !== SLOPE_INV) return false;
+            const ls = slopeOf(op.left);
+            const lg = op.kind === 'and' ? valueAssertGuard.get(op.left) : undefined;
+            if (ls !== SLOPE_INV && lg === undefined) return false;
             const prevOut = bodyOutSlope;
+            const prevConst = bodyOutConst;
+            const prevUpper = bodyOutNonNegUpper;
+            const prevExprKey = bodyOutExprKey;
+            const prevAffBound = bodyOutAffBound;
+            const prevAllowGuard = allowGuardYield;
+            const prevOutGuard = bodyOutGuard;
+            const prevSawOut = sawOutValue;
+
+            allowGuardYield = op.kind === 'and';
             bodyOutSlope = undefined;
-            if (!visit(op.right.body)) return false;
+            bodyOutConst = undefined;
+            bodyOutNonNegUpper = undefined;
+            bodyOutExprKey = undefined;
+            bodyOutAffBound = undefined;
+            bodyOutGuard = undefined;
+            sawOutValue = false;
+            const ok = visit(op.right.body);
             const rs = bodyOutSlope ?? SLOPE_INV;
+            const rg = bodyOutGuard;
+
+            allowGuardYield = prevAllowGuard;
             bodyOutSlope = prevOut;
-            valueSlope.set(op.result, rs === SLOPE_INV ? SLOPE_INV : SLOPE_UNSAFE);
+            bodyOutConst = prevConst;
+            bodyOutNonNegUpper = prevUpper;
+            bodyOutExprKey = prevExprKey;
+            bodyOutAffBound = prevAffBound;
+            bodyOutGuard = prevOutGuard;
+            sawOutValue = prevSawOut;
+
+            if (!ok) return false;
+            if (ls === SLOPE_INV && rs === SLOPE_INV) {
+              valueSlope.set(op.result, SLOPE_INV);
+            } else if (op.kind === 'and' && rg !== undefined) {
+              valueSlope.set(op.result, SLOPE_UNSAFE);
+              valueAssertGuard.set(op.result, [...(lg ?? []), ...rg]);
+            } else if (op.kind === 'and' && lg !== undefined && rs === SLOPE_INV) {
+              valueSlope.set(op.result, SLOPE_UNSAFE);
+              valueAssertGuard.set(op.result, lg);
+            } else {
+              valueSlope.set(op.result, SLOPE_UNSAFE);
+            }
             break;
           }
           case 'while': {
             const prevOut = bodyOutSlope;
+            const prevConst = bodyOutConst;
+            const prevUpper = bodyOutNonNegUpper;
+            const prevExprKey = bodyOutExprKey;
+            const prevAffBound = bodyOutAffBound;
+            const prevAllowGuard = allowGuardYield;
+            const prevOutGuard = bodyOutGuard;
+            const prevSawOut = sawOutValue;
             for (let iter = 0; iter < 16; iter++) {
               localChanged = false;
+              allowGuardYield = false;
               bodyOutSlope = undefined;
+              bodyOutConst = undefined;
+              bodyOutNonNegUpper = undefined;
+              bodyOutExprKey = undefined;
+              bodyOutAffBound = undefined;
+              bodyOutGuard = undefined;
+              sawOutValue = false;
               if (!visit(op.test.body)) return false;
               if ((bodyOutSlope ?? SLOPE_INV) !== SLOPE_INV) return false;
+              allowGuardYield = prevAllowGuard;
               bodyOutSlope = prevOut;
+              bodyOutConst = prevConst;
+              bodyOutNonNegUpper = prevUpper;
+              bodyOutExprKey = prevExprKey;
+              bodyOutAffBound = prevAffBound;
+              bodyOutGuard = prevOutGuard;
+              sawOutValue = prevSawOut;
               if (!visit(op.body)) return false;
               if (!localChanged) break;
             }
             if (localChanged) return false;
+            allowGuardYield = prevAllowGuard;
             bodyOutSlope = prevOut;
+            bodyOutConst = prevConst;
+            bodyOutNonNegUpper = prevUpper;
+            bodyOutExprKey = prevExprKey;
+            bodyOutAffBound = prevAffBound;
+            bodyOutGuard = prevOutGuard;
+            sawOutValue = prevSawOut;
             break;
           }
           case 'loop': {
@@ -288,8 +904,37 @@ function verifyTimeAffine(
           case 'returnValue':
           case 'yield': {
             const s = slopeOf(op.value);
-            if (s === SLOPE_UNSAFE) return false;
+            if (s === SLOPE_UNSAFE) {
+              if (op.kind === 'yield' && allowGuardYield) {
+                const g = valueAssertGuard.get(op.value);
+                if (g !== undefined) {
+                  bodyOutSlope = SLOPE_UNSAFE;
+                  bodyOutGuard = g;
+                  break;
+                }
+              }
+              return false;
+            }
             bodyOutSlope = joinSlope(bodyOutSlope, s);
+            const c = valueConst.get(op.value);
+            const u = upperOf(op.value);
+            const ek = valueExprKey.get(op.value);
+            const ab = s === SLOPE_AFF ? valueAffBound.get(op.value) : undefined;
+            if (!sawOutValue) {
+              sawOutValue = true;
+              bodyOutConst = c;
+              bodyOutNonNegUpper = u;
+              bodyOutExprKey = ek;
+              bodyOutAffBound = ab;
+            } else {
+              if (c === undefined || bodyOutConst !== c) bodyOutConst = undefined;
+              bodyOutNonNegUpper =
+                bodyOutNonNegUpper !== undefined && u !== undefined
+                  ? Math.max(bodyOutNonNegUpper, u)
+                  : undefined;
+              if (ek === undefined || bodyOutExprKey !== ek) bodyOutExprKey = undefined;
+              bodyOutAffBound = joinAffBound(bodyOutAffBound, ab);
+            }
             break;
           }
           case 'call':
@@ -307,8 +952,13 @@ function verifyTimeAffine(
             visiting.add(op.name);
             const ret = analyzeBody(fn.body, nextArgs, visiting);
             visiting.delete(op.name);
-            if (ret === undefined || ret === SLOPE_UNSAFE) return false;
-            if (op.kind === 'callValue') valueSlope.set(op.result, ret);
+            if (ret === undefined || ret.slope === SLOPE_UNSAFE) return false;
+            if (op.kind === 'callValue') {
+              valueSlope.set(op.result, ret.slope);
+              if (ret.constNum !== undefined) valueConst.set(op.result, ret.constNum);
+              if (ret.nonNegUpper !== undefined) valueNonNegUpper.set(op.result, ret.nonNegUpper);
+              if (ret.affBound !== undefined) valueAffBound.set(op.result, ret.affBound);
+            }
             break;
           }
           default:
@@ -319,16 +969,24 @@ function verifyTimeAffine(
     };
 
     if (!visit(body)) return undefined;
-    return bodyOutSlope ?? SLOPE_INV;
+    return {
+      slope: bodyOutSlope ?? SLOPE_INV,
+      constNum: bodyOutConst,
+      nonNegUpper: bodyOutNonNegUpper,
+      exprKey: bodyOutExprKey,
+      affBound: bodyOutAffBound,
+    };
   };
 
   const maxPasses = writtenStates.size + 4;
   for (let pass = 0; pass < maxPasses && stateChanged; pass++) {
     stateChanged = false;
+    collectedBounds = [];
     const out = analyzeBody(rootBody, [], new Set());
-    if (out === undefined) return false;
+    if (out === undefined) return undefined;
   }
-  return !stateChanged;
+  if (stateChanged) return undefined;
+  return collectedBounds;
 }
 
 export function analyzeOscillatorProcess(
@@ -467,7 +1125,12 @@ export function analyzeOscillatorProcess(
     readPins.push(pin);
   }
 
-  if (usesNow && !verifyTimeAffine(instance, decl.body, written)) return;
+  let timeAssertBounds: readonly TimeAssertBound[] = [];
+  if (usesNow) {
+    const bounds = verifyTimeAffine(instance, decl.body, written);
+    if (bounds === undefined) return;
+    timeAssertBounds = bounds;
+  }
 
   const outputPins = [...pins];
   const writtenStateNames = [...written];
@@ -488,6 +1151,7 @@ export function analyzeOscillatorProcess(
     readExternalPinSlots,
     allExternalSlots,
     usesNow,
+    timeAssertBounds,
   };
 }
 
@@ -821,6 +1485,7 @@ export class OscillatorParking {
     affineOwnStates?: readonly (readonly boolean[])[],
     affineFrameSlots?: readonly (readonly boolean[])[],
   ): boolean {
+    const { descriptor } = tracker;
     const period = phases.reduce((sum, phase) => sum + phase.duration, 0);
     // Let the ordinary scheduler report the first out-of-range suspension near MAX_TIME.
     if (
@@ -829,6 +1494,34 @@ export class OscillatorParking {
       due > this.board.executionEnd
     ) {
       return false;
+    }
+    for (const bound of descriptor.timeAssertBounds) {
+      if (bound.stateName !== undefined) {
+        const stateIndex = descriptor.writtenStateNames.indexOf(bound.stateName);
+        if (stateIndex < 0) return false;
+        for (let i = 0; i < phases.length; i++) {
+          const phase = phases[i]!;
+          const maxShift = Math.max(0, this.board.executionEnd - phase.at) + period;
+          const v = phase.ownStateValues[stateIndex];
+          if (
+            typeof v !== 'number' ||
+            !Number.isSafeInteger(v + maxShift + bound.constOffset) ||
+            v + maxShift + bound.constOffset > bound.maxTime
+          ) {
+            return false;
+          }
+        }
+      } else {
+        const margin = bound.constOffset + (bound.usesPeriod ? period : 0);
+        if (
+          !Number.isFinite(margin) ||
+          margin < 0 ||
+          this.board.executionEnd > bound.maxTime - margin ||
+          !Number.isSafeInteger(this.board.executionEnd + margin)
+        ) {
+          return false;
+        }
+      }
     }
     if (affineOwnStates !== undefined && affineFrameSlots !== undefined) {
       for (let i = 0; i < phases.length; i++) {
@@ -848,7 +1541,6 @@ export class OscillatorParking {
         }
       }
     }
-    const { descriptor } = tracker;
     const pinSlots = new Set(phases.flatMap((phase) => phase.affected));
     if (!this.board.canDeferAffected([...pinSlots])) return false;
     const resources = new Set([

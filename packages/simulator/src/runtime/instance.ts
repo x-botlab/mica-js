@@ -1611,7 +1611,7 @@ export class Instance {
           this.processes.push({
             instance: this,
             declaration,
-            resumable: resumable(declaration.body),
+            resumable: resumable(this, declaration.body),
             batch: undefined,
             ...(declaration.kind === 'on' ? { source: declaration.sourcePath } : {}),
             state: 'idle',
