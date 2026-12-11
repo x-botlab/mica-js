@@ -15,6 +15,7 @@ import { createContextKeyService } from './context';
 import {
   allocateDiskImagePath,
   collectDocumentDiskPaths,
+  diskExtension,
   initializeDeviceDiskImages,
   validateDiskBytes,
 } from './disk-images';
@@ -1475,6 +1476,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
         collectDocumentDiskPaths(current),
         deviceData,
         signal,
+        diskExtension(descriptor),
       );
       await deviceData.write(path, copy);
       signal.throwIfAborted();

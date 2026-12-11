@@ -3,9 +3,9 @@
  *
  * Every declared property is resolved from the document override or the manifest default before a
  * model factory runs: resources become independent byte snapshots, firmware becomes a parsed
- * read-only image, `disk` images are captured through the deviceData reader, and scalar values are
- * checked against the descriptor constraints. The same resolution feeds the board (IR-declared
- * plain properties) and the model snapshot.
+ * read-only image, `disk` images are captured from `deviceData/` as mutable `Uint8Array` buffers,
+ * and scalar values are checked against the descriptor constraints. The same resolution feeds the
+ * board (IR-declared plain properties) and the model snapshot.
  */
 import { deviceDataPathProblem } from '@mica-js/document/fused';
 import type {
@@ -45,6 +45,7 @@ import {
   type ProgramTarget,
 } from './program.js';
 import { decodeMemoryProgram } from './program-memory.js';
+import { Fat32Error, validateFat32Image } from './fat32.js';
 
 /** Property value handed to the simulator board; IR properties only. */
 export type BoardPropertyValue = number | boolean | string | null | Uint8Array;
@@ -98,7 +99,7 @@ export interface PropertyResolutionInput {
   /** Property declarations of the model IR, keyed by name. */
   readonly irProperties: ReadonlyMap<string, ValueTypeIR>;
   readonly resolveResource?: ResourceResolver;
-  /** Reads the document's `deviceData/` images; required for a non-null disk. */
+  /** Reads the document's `deviceData/` images; required for non-null `disk` properties. */
   readonly readDisk?: DiskReader;
   readonly programs?: ProgramSources;
   readonly signal?: AbortSignal;
@@ -198,17 +199,13 @@ export async function resolveInstanceProperties(
     if (descriptor.type === 'disk') {
       const image = await resolveDisk(input, name, descriptor, raw, problems, pointer);
       if (image === undefined) continue;
-      if (descriptor.access === 'read-write') {
-        writableDisks.push({
-          property: name,
-          path: image.path,
-          initial: image.bytes.slice(),
-          bytes: image.bytes,
-        });
-        props[name] = image.bytes;
-      } else {
-        props[name] = readonlyBytes(image.bytes);
-      }
+      writableDisks.push({
+        property: name,
+        path: image.path,
+        initial: image.bytes.slice(),
+        bytes: image.bytes,
+      });
+      props[name] = image.bytes;
       continue;
     }
     if (descriptor.type === 'image' || descriptor.type === 'binary') {
@@ -545,7 +542,7 @@ async function resolveDisk(
   raw: PropertyValue,
   problems: PreparationProblem[],
   pointer: string,
-): Promise<{ bytes: Uint8Array; path: string } | undefined> {
+): Promise<{ readonly bytes: Uint8Array; readonly path: string } | undefined> {
   if (!isDeviceDataReference(raw)) {
     problems.push(
       problem(
@@ -611,6 +608,21 @@ async function resolveDisk(
       problem('disk/empty-image', 'A ROM image must contain at least one byte.', pointer),
     );
     return undefined;
+  }
+  if (descriptor.format === 'fat32') {
+    try {
+      validateFat32Image(bytes);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      problems.push(
+        problem(
+          cause instanceof Fat32Error ? cause.code : 'disk/invalid-filesystem',
+          message,
+          pointer,
+        ),
+      );
+      return undefined;
+    }
   }
   return { bytes, path: raw.path };
 }

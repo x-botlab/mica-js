@@ -1,12 +1,22 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createElement } from 'react';
+import { FAT32_MIN_IMAGE_BYTES, formatFat32Image } from '@mica-js/sdk/fused';
 import {
   ResourceField,
   programPackageCandidates,
   resourceAcceptsFile,
+  selectDiskAsset,
   validateProgramProjects,
 } from './program';
+import {
+  createFat32Directory,
+  exportFat32File,
+  importFat32File,
+  loadFat32Directory,
+  reformatFat32Disk,
+  removeFat32Entry,
+} from './fat32-browser';
 
 describe('program source selection', () => {
   it('lists only asset files matching accepted formats and derives exact directory prefixes', () => {
@@ -58,11 +68,11 @@ describe('program source selection', () => {
     expect(resourceAcceptsFile(image, false, 'no-extension')).toBe(false);
   });
 
-  it('renders a deviceData disk in overwrite-only mode without source menu or clear/reset actions', () => {
+  it('renders a deviceData disk with source menu and details without package picker', () => {
     const html = renderToStaticMarkup(
       createElement(ResourceField, {
         name: 'rom',
-        descriptor: { type: 'disk', access: 'read-write', nullable: true, default: null },
+        descriptor: { type: 'disk', nullable: true, default: null },
         value: { mode: 'deviceData', path: 'U1/demo.rom' },
         target: { deviceId: 'test:device', property: 'rom', loader: 'memory' },
         sources: undefined,
@@ -90,19 +100,64 @@ describe('program source selection', () => {
     );
     expect(html).toContain('U1/demo.rom');
     expect(html).toContain('aria-label="器件数据"');
-    expect(html).toContain('aria-label="覆写镜像"');
-    expect(html).not.toContain('从器件数据选择');
-    expect(html).not.toContain('恢复默认');
-    expect(html).not.toContain('>清除<');
+    expect(html).toContain('aria-label="更换rom来源"');
+    expect(html).toContain('aria-label="资源详情"');
+    expect(html).not.toContain('管理盘内文件');
+    expect(html).not.toContain('从内置资源选择');
   });
 
-  it('prompts for overwrite when a disk property is currently unbound', () => {
-    const html = renderToStaticMarkup(
+  it('renders a fat32 disk with file browser trigger and overwrite prompt when unbound', () => {
+    const boundHtml = renderToStaticMarkup(
       createElement(ResourceField, {
-        name: 'rom',
-        descriptor: { type: 'disk', access: 'read-write', nullable: true, default: null },
+        name: 'sdCard',
+        descriptor: {
+          type: 'disk',
+          format: 'fat32',
+          maxBytes: FAT32_MIN_IMAGE_BYTES,
+          nullable: true,
+          default: null,
+        },
+        value: { mode: 'deviceData', path: 'U1/sdCard.img' },
+        target: { deviceId: 'test:device', property: 'sdCard', loader: 'memory' },
+        sources: undefined,
+        packagePaths: [],
+        snapshot: undefined,
+        disabled: false,
+        overridden: true,
+        assets: undefined,
+        deviceData: {
+          async read() {
+            return new Uint8Array(0);
+          },
+          async write() {},
+        },
+        designator: 'U1',
+        assetReplacement: () => undefined,
+        validate: async () => undefined,
+        commit: async () => {},
+        overwriteDisk: async () => {},
+        reset() {},
+        set() {},
+        onOpenProject() {},
+        onError() {},
+      }),
+    );
+    expect(boundHtml).toContain('U1/sdCard.img');
+    expect(boundHtml).toContain('aria-label="管理盘内文件"');
+    expect(boundHtml).toContain('aria-label="上传并覆写镜像…"');
+
+    const unboundHtml = renderToStaticMarkup(
+      createElement(ResourceField, {
+        name: 'sdCard',
+        descriptor: {
+          type: 'disk',
+          format: 'fat32',
+          maxBytes: FAT32_MIN_IMAGE_BYTES,
+          nullable: true,
+          default: null,
+        },
         value: null,
-        target: { deviceId: 'test:device', property: 'rom', loader: 'memory' },
+        target: { deviceId: 'test:device', property: 'sdCard', loader: 'memory' },
         sources: undefined,
         packagePaths: [],
         snapshot: undefined,
@@ -126,8 +181,81 @@ describe('program source selection', () => {
         onError() {},
       }),
     );
-    expect(html).toContain('未绑定 · 可拖入文件覆写');
-    expect(html).toContain('aria-label="覆写镜像"');
+    expect(unboundHtml).toContain('未绑定 · 可拖入文件覆写');
+    expect(unboundHtml).toContain('aria-label="选择sdCard来源"');
+    expect(unboundHtml).toContain('aria-label="上传镜像…"');
+    expect(unboundHtml).not.toContain('管理盘内文件');
+  });
+
+  it('reads selected asset bytes to overwrite disk images without keeping asset references', async () => {
+    const signal = new AbortController().signal;
+    const select = vi.fn(async () => ({ id: 'asset-seed', name: 'seed.rom' }));
+    const read = vi.fn(async () => Uint8Array.of(0xde, 0xad, 0xbe, 0xef));
+
+    const bytes = await selectDiskAsset({ assets: { select, read }, signal });
+    expect(select).toHaveBeenCalledWith({ kind: 'binary', signal });
+    expect(read).toHaveBeenCalledWith('asset-seed', signal);
+    expect(bytes).toEqual(Uint8Array.of(0xde, 0xad, 0xbe, 0xef));
+
+    const cancelled = await selectDiskAsset({
+      assets: { select: async () => undefined, read },
+      signal,
+    });
+    expect(cancelled).toBeUndefined();
+
+    await expect(
+      selectDiskAsset({
+        assets: { select: async () => ({ id: ' ', name: 'bad.rom' }), read },
+        signal,
+      }),
+    ).rejects.toThrow('asset/invalid-selection');
+  });
+
+  it('imports, exports, creates directories, deletes entries, and reformats FAT32 disk images', async () => {
+    let image = formatFat32Image(FAT32_MIN_IMAGE_BYTES);
+    const deviceData = {
+      async read(_path: string, signal?: AbortSignal): Promise<Uint8Array> {
+        signal?.throwIfAborted();
+        return image.slice();
+      },
+      async write(_path: string, next: Uint8Array): Promise<void> {
+        image = next.slice();
+      },
+    };
+    const overwriteDisk = async (next: Uint8Array) => {
+      image = next.slice();
+    };
+    const signal = new AbortController().signal;
+
+    await createFat32Directory(deviceData, 'U1/sd.img', '/logs', overwriteDisk, signal);
+    await importFat32File(
+      deviceData,
+      'U1/sd.img',
+      '/logs/hello.txt',
+      new TextEncoder().encode('fat32-ok'),
+      overwriteDisk,
+      signal,
+    );
+    const rootListing = await loadFat32Directory(deviceData, 'U1/sd.img', '/', signal);
+    expect(rootListing.entries).toEqual([
+      { name: 'logs', path: '/logs', kind: 'directory', size: 0 },
+    ]);
+    const exported = await exportFat32File(deviceData, 'U1/sd.img', '/logs/hello.txt', signal);
+    expect(new TextDecoder().decode(exported)).toBe('fat32-ok');
+
+    await removeFat32Entry(deviceData, 'U1/sd.img', '/logs', overwriteDisk, signal);
+    expect((await loadFat32Directory(deviceData, 'U1/sd.img', '/', signal)).entries).toEqual([]);
+
+    await importFat32File(
+      deviceData,
+      'U1/sd.img',
+      '/temp.bin',
+      Uint8Array.of(1, 2, 3),
+      overwriteDisk,
+      signal,
+    );
+    await reformatFat32Disk(FAT32_MIN_IMAGE_BYTES, overwriteDisk, signal);
+    expect((await loadFat32Directory(deviceData, 'U1/sd.img', '/', signal)).entries).toEqual([]);
   });
 
   it('retains unavailable project references and keeps opening available while editing is disabled', () => {

@@ -1,7 +1,13 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Emitter, type Disposable, type Event } from '@mica-js/core/lifecycle';
-import type { DeviceLock, InstanceViewLayout, PropertyValue, Value } from '@mica-js/document/fused';
+import {
+  deviceDataPathProblem,
+  type DeviceLock,
+  type InstanceViewLayout,
+  type PropertyValue,
+  type Value,
+} from '@mica-js/document/fused';
 import type {
   Scene3DDocument,
   Scene3DContactEndpoint,
@@ -43,6 +49,12 @@ import {
   type IWorkbenchTheme,
 } from '../workbench/theme';
 import { createHtmlViewHost, isHtmlViewError, type IHtmlViewHost } from '../fused/html';
+import {
+  allocateDiskImagePath,
+  collectDocumentDiskPaths,
+  diskExtension,
+  validateDiskBytes,
+} from '../fused/disk-images';
 import type { FusedPresentationProps, IFusedModelClient } from '../fused/runtime/protocol';
 import type {
   IWorkbenchDiagnostic,
@@ -3122,21 +3134,43 @@ function Workbench({
                                             ? undefined
                                             : async (bytes, signal) => {
                                                 signal.throwIfAborted();
+                                                const copy = bytes.slice();
+                                                validateDiskBytes(name, descriptor, copy);
                                                 const existing = selected.properties?.[name];
                                                 if (
-                                                  existing === null ||
-                                                  typeof existing !== 'object' ||
-                                                  Array.isArray(existing) ||
-                                                  existing.mode !== 'deviceData'
+                                                  existing !== null &&
+                                                  typeof existing === 'object' &&
+                                                  !Array.isArray(existing) &&
+                                                  existing.mode === 'deviceData'
                                                 ) {
-                                                  throw new Error(
-                                                    '该磁盘属性尚未绑定工作区镜像路径',
+                                                  const problem = deviceDataPathProblem(
+                                                    existing.path,
                                                   );
+                                                  if (problem !== undefined) {
+                                                    throw new Error(
+                                                      `schema/invalid-value: A disk path ${problem}.`,
+                                                    );
+                                                  }
+                                                  await options.deviceData!.write(
+                                                    existing.path,
+                                                    copy,
+                                                  );
+                                                  return;
                                                 }
-                                                await options.deviceData!.write(
-                                                  existing.path,
-                                                  bytes,
+                                                const path = await allocateDiskImagePath(
+                                                  selected.name ?? activeId,
+                                                  name,
+                                                  collectDocumentDiskPaths(document),
+                                                  options.deviceData!,
+                                                  signal,
+                                                  diskExtension(descriptor),
                                                 );
+                                                await options.deviceData!.write(path, copy);
+                                                signal.throwIfAborted();
+                                                await session.setProperties(activeId, {
+                                                  ...selected.properties,
+                                                  [name]: { mode: 'deviceData', path },
+                                                });
                                               }
                                         }
                                         reset={() => {

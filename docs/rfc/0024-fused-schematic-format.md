@@ -80,7 +80,7 @@ interface FusedInstance {
 
 - `PropertyValue` 使用 [RFC 0009](./0009-device-properties.md) 的持久属性值，包资源按 [RFC 0020](./0020-unified-device-package.md) 扩展，程序按 [RFC 0026](./0026-firmware-properties.md) 扩展，`deviceData` 引用按 [RFC 0029](./0029-disk-properties.md) 扩展。
 - `project` 仅用于 `program`；BIN 允许空间与基址覆盖，HEX 仅允许空间覆盖，省略覆盖使用属性 `defaults`；ELF 和文件集拒绝覆盖。装载方式来自属性声明，不写入引用。
-- `deviceData` 模式引用同级 `deviceData/` 目录中的器件数据文件，保存相对于该目录的非空 POSIX `path`；`disk` 的非 `null` 值仅接受 `deviceData` 引用，字段见 [RFC 0029](./0029-disk-properties.md#来源与实例覆盖)。
+- `deviceData` 模式引用同级 `deviceData/` 目录中的器件数据文件，保存相对于该目录的非空 POSIX `path`；`disk` 的非 `null` 值仅接受 `deviceData` 引用，字段与语义见 [RFC 0029](./0029-disk-properties.md#来源与实例覆盖)。
 - `package` 指包内文件或程序根目录。`asset` 保存资产身份与名称，程序文件名带格式扩展名，文件集资产为 ZIP。项目保存非空 `projectId` 与可选展示名称 `name`，解析失败保留引用，产物与打开状态属于会话。
 - 坐标单位是场景 mm，`x` 向右、`y` 向下，旋转为顺时针度数，绕器件局部原点。
 - 自由展示对象的区域同样使用场景单位表达布局，不推断其具有真实封装尺寸。

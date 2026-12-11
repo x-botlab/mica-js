@@ -10,6 +10,8 @@
 
 修订（2026-12-06）：补充 [RFC 0029](./0029-disk-properties.md) 的 `disk` 属性类型投影与模型 IR 校验约束。
 
+修订（2026-12-11）：随 [RFC 0029](./0029-disk-properties.md) 移除 `disk` 的 `access` 字段，`disk` 统一投影为 `Uint8Array`。
+
 ## 声明
 
 ### 项目与生成类型
@@ -32,7 +34,7 @@
 | `DevicePinId`        | 清单引脚 ID 的字符串字面量联合；无引脚时为 `never`             |
 
 - `integer` 与 `number` 生成 `number`，`color` 生成字符串，枚举生成选项值字面量联合；`nullable: true` 加入 `null`，已补全的属性键保持必需。
-- `image` / `binary` 与 `access: "read-only"` 的 `disk` 使用核心 `ReadonlyBytes`，`access: "read-write"` 的 `disk` 使用 `Uint8Array`；`program` 的 `loader: "memory"` 使用 [RFC 0026](./0026-firmware-properties.md) 的 `MemoryProgram`，`loader: "filesystem"` 使用 `ProgramFiles`；可空时分别加入 `null`，作者直接使用确定的装载结果类型，文档引用不投影为工厂属性。
+- `image` / `binary` 使用核心 `ReadonlyBytes`，`disk` 统一使用 `Uint8Array`；`program` 的 `loader: "memory"` 使用 [RFC 0026](./0026-firmware-properties.md) 的 `MemoryProgram`，`loader: "filesystem"` 使用 `ProgramFiles`；可空时分别加入 `null`，作者直接使用确定的装载结果类型，文档引用不投影为工厂属性。
 - `DeviceMethods` 保持同步签名，`DeviceClient.methods` 将同一参数与结果投影为 Promise 调用；无参数或结果按 [RFC 0021](./0021-device-model-api.md) 使用 `null`。
 - 模型事件出口按 `DeviceEvents` 生成 `.fire(value)` 与 `.fireTransferred(value, buffers)`；订阅端将同一载荷包装为含 `value`、`simTime`、`sequence` 的单个事件参数。
 
@@ -122,7 +124,7 @@ declare global {
 - 包清单、身份、属性及引脚声明由 [RFC 0020](./0020-unified-device-package.md) 规定。
 - 工厂、方法、事件及二进制所有权由 [RFC 0021](./0021-device-model-api.md) 规定。
 - 程序镜像、文件集和模型工厂装载由 [RFC 0026](./0026-firmware-properties.md) 规定。
-- `disk` ROM 镜像声明、访问模式与运行时字节交付由 [RFC 0029](./0029-disk-properties.md) 规定。
+- `disk` 镜像声明、格式与运行时字节交付由 [RFC 0029](./0029-disk-properties.md) 规定。
 
 ## 关联
 

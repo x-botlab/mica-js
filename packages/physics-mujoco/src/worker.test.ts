@@ -535,7 +535,6 @@ device ResourceMcu(calib: bytes? default none) {
         },
         eeprom: {
           type: 'disk',
-          access: 'read-write',
           maxBytes: 1024,
           nullable: true,
           default: null,

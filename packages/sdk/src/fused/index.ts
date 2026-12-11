@@ -74,6 +74,7 @@ export type {
   ProgramLoader,
   ProgramFormat,
   ProgramReference,
+  DiskFormat,
   DebugAddressBits,
   DebugAddressSpace,
   DebugCapabilities,
@@ -115,6 +116,16 @@ export type {
 } from './program.js';
 export { PROGRAM_LIMITS, ProgramError, checkProgramPath, createProgramFiles } from './program.js';
 export { decodeMemoryProgram } from './program-memory.js';
+export type { Fat32Entry, Fat32ErrorCode, Fat32Stats, Fat32Volume } from './fat32.js';
+export {
+  FAT32_MIN_CLUSTERS,
+  FAT32_MIN_IMAGE_BYTES,
+  FAT32_SECTOR_SIZE,
+  Fat32Error,
+  formatFat32Image,
+  openFat32Volume,
+  validateFat32Image,
+} from './fat32.js';
 
 export type {
   BoardPropertyValue,

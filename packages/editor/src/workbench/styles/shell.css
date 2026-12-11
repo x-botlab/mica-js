@@ -620,3 +620,68 @@
   object-fit: contain;
   flex-shrink: 0;
 }
+.mica-wb-fat32-browser {
+  width: 340px;
+  padding: 10px;
+  display: grid;
+  gap: 8px;
+}
+.mica-wb-fat32-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mica-wb-fat32-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mica-mono, monospace);
+}
+.mica-wb-fat32-stats {
+  color: var(--mica-muted);
+  white-space: nowrap;
+}
+.mica-wb-fat32-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.mica-wb-fat32-mkdir {
+  display: flex;
+  flex: 1;
+  min-width: 120px;
+  gap: 4px;
+}
+.mica-wb-fat32-mkdir > input {
+  flex: 1;
+  min-width: 0;
+}
+.mica-wb-fat32-entries {
+  display: grid;
+  gap: 4px;
+  max-height: 240px;
+  overflow: auto;
+}
+.mica-wb-fat32-entry {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mica-wb-fat32-entry-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mica-wb-fat32-empty {
+  color: var(--mica-muted);
+  padding: 6px 0;
+}

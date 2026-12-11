@@ -50,7 +50,7 @@ const TYPE_FIELDS: Readonly<Record<DevicePropertyType, readonly string[]>> = {
   enum: [...COMMON_FIELDS, 'options'],
   image: [...COMMON_FIELDS, 'maxBytes', 'maxPixels'],
   binary: [...COMMON_FIELDS, 'maxBytes', 'extensions'],
-  disk: [...COMMON_FIELDS, 'maxBytes', 'access'],
+  disk: [...COMMON_FIELDS, 'maxBytes', 'format'],
   firmware: [...COMMON_FIELDS, 'maxBytes', 'addressSpaces', 'addressSpace', 'loadAddress'],
   program: [...COMMON_FIELDS, 'loader', 'formats', 'addressSpaces', 'defaults', 'templates'],
 };
@@ -220,15 +220,34 @@ function readPropertyDescriptor(
       } else if (maxBytes !== undefined) {
         draft.maxBytes = maxBytes;
       }
-      if (type === 'disk' && hasOwn(value, 'access')) {
-        const access = value['access'];
-        if (access === 'read-only' || access === 'read-write') {
-          draft.access = access;
+      if (type === 'disk' && hasOwn(value, 'format')) {
+        const format = value['format'];
+        if (format === 'raw' || format === 'fat32') {
+          draft.format = format;
         } else {
-          report(diagnostics, 'package/invalid-manifest', 'Invalid disk access mode.', [
+          report(diagnostics, 'package/invalid-manifest', 'Invalid disk format.', [
             ...path,
-            'access',
+            'format',
           ]);
+          failed = true;
+        }
+      }
+      if (type === 'disk' && draft.format === 'fat32') {
+        if (draft.maxBytes === undefined) {
+          report(
+            diagnostics,
+            'package/invalid-manifest',
+            'FAT32 disk properties require maxBytes.',
+            [...path, 'maxBytes'],
+          );
+          failed = true;
+        } else if (draft.maxBytes % 512 !== 0 || draft.maxBytes < 37_748_736) {
+          report(
+            diagnostics,
+            'package/invalid-manifest',
+            'FAT32 disk maxBytes must be a 512-byte multiple of at least 37748736 bytes.',
+            [...path, 'maxBytes'],
+          );
           failed = true;
         }
       }
@@ -793,7 +812,7 @@ function checkDefault(
           );
     }
     case 'disk':
-      return fail('A disk default must be null. Bind a deviceData image on the instance.');
+      return fail('A disk default must be null. Bind a disk image on the instance.');
     case 'image':
     case 'binary': {
       const reference = checkPackageReference(value, path, diagnostics);
