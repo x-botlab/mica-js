@@ -20,6 +20,7 @@ import type {
   ModelWeldState,
 } from '@mica-js/sdk/fused';
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
+import { addImuNoise, createNormalSampler, hashSeed } from './sensor-noise.js';
 import {
   PhysicsRuntimeError,
   type CompiledPhysicsScene,
@@ -111,31 +112,6 @@ async function loadDefaultMujoco(wasmUrl?: string): Promise<MainModule> {
     cachedModules.set(key, cached);
   }
   return cached;
-}
-
-function hashSeed(baseSeed: number, instanceId: string, sensorId: string): number {
-  let h = (baseSeed ^ 2166136261) >>> 0;
-  for (const text of [instanceId, '\u0000', sensorId]) {
-    for (let i = 0; i < text.length; i += 1) {
-      h = Math.imul(h ^ text.charCodeAt(i), 16777619) >>> 0;
-    }
-  }
-  return h || 1;
-}
-
-function createNormalSampler(seed: number): () => number {
-  let state = seed >>> 0;
-  const nextUniform = () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  return () => {
-    const u1 = Math.max(1e-12, nextUniform());
-    const u2 = nextUniform();
-    return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-  };
 }
 
 function allFinite(values: ArrayLike<number>): boolean {
@@ -1329,7 +1305,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             ...(camerasOut === undefined ? {} : { cameras: camerasOut }),
           };
         },
-        readImu(instanceId, imuId): ModelImuSample {
+        readImu(instanceId, imuId, options): ModelImuSample {
           requireAlive();
           const entry = imuMap.get(`${instanceId}\u0000${imuId}`);
           if (entry === undefined) {
@@ -1353,21 +1329,12 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
 
           const accelBase = mujocoVectorToMica([ax, ay, az]);
           const gyroBase = mujocoVectorToMica([gx, gy, gz]);
-          const aStd = entry.meta.noise?.accelStdMmS2 ?? 0;
-          const gStd = entry.meta.noise?.gyroStdRadS ?? 0;
-
-          const accelMmS2: readonly [number, number, number] = [
-            accelBase[0] * 1000 + (aStd > 0 ? entry.sampleNoise() * aStd : 0),
-            accelBase[1] * 1000 + (aStd > 0 ? entry.sampleNoise() * aStd : 0),
-            accelBase[2] * 1000 + (aStd > 0 ? entry.sampleNoise() * aStd : 0),
-          ];
-          const gyroRadS: readonly [number, number, number] = [
-            gyroBase[0] + (gStd > 0 ? entry.sampleNoise() * gStd : 0),
-            gyroBase[1] + (gStd > 0 ? entry.sampleNoise() * gStd : 0),
-            gyroBase[2] + (gStd > 0 ? entry.sampleNoise() * gStd : 0),
-          ];
-          const orientation = mujocoQuatToMica(wxyzToXyzw([qw, qx, qy, qz]));
-          return { accelMmS2, gyroRadS, orientation };
+          const sample: ModelImuSample = {
+            accelMmS2: [accelBase[0] * 1000, accelBase[1] * 1000, accelBase[2] * 1000],
+            gyroRadS: gyroBase,
+            orientation: mujocoQuatToMica(wxyzToXyzw([qw, qx, qy, qz])),
+          };
+          return options?.raw ? sample : addImuNoise(sample, entry.meta.noise, entry.sampleNoise);
         },
         readEncoder(instanceId, encoderId): ModelEncoderSample {
           requireAlive();

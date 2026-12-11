@@ -60,6 +60,8 @@ export interface HeadlessRuntimePhysicsHooks {
   getBridge(instanceId: string): ModelPhysicsBridge | undefined;
   /** Advances the physics world synchronously after each electrical step. */
   step(stepSec: number): void;
+  /** Hands the post-physics callback to a host that supplies physics feedback out of process. */
+  deferFeedback?(sync: () => Promise<void>): void;
   /** Resets the physics world synchronously during `runtime.reset()`. */
   reset?(): void;
   /** Releases physics resources during `runtime.dispose()`. */
@@ -818,7 +820,30 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         const elapsed = session.board.time - from;
         if (elapsed > 0) {
           this.#physics.step(elapsed / 1e12);
-          session.syncPhysics(timePs(session.board.time));
+          const at = timePs(session.board.time);
+          if (this.#physics.deferFeedback === undefined) {
+            session.syncPhysics(at);
+          } else {
+            this.#physics.deferFeedback(() =>
+              this.#schedule(() => {
+                this.#assertAdvanceAllowed('syncPhysics');
+                if (this.#session !== session || session.board.time !== at) {
+                  throw new FusedRuntimeError(
+                    'runtime/unavailable-state',
+                    'Physics feedback is stale.',
+                  );
+                }
+                this.#modelInputAllowed = true;
+                try {
+                  session.syncPhysics(at);
+                } catch (cause) {
+                  throw this.#faultFrom(cause);
+                } finally {
+                  this.#modelInputAllowed = false;
+                }
+              }),
+            );
+          }
         }
       }
     } catch (cause) {
