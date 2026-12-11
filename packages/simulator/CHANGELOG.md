@@ -1,5 +1,13 @@
 # @mica-js/simulator
 
+## 2.19.2
+
+### Patch Changes
+
+- dded17c: 修复外部 `instance.states.set` 未同步回 `directBank` 导致 Direct JIT 读取陈旧寄存器值（#424）、`bitAnd(..., 0xffffffff)` 误标 `uint32Results` 省略 `>>> 0`（#434）以及大块代码拼接展开导致 V8 栈溢出（#435）；同时优化 Wasm 分片跨片调度、零重编译 trace 位图、原生 helper SSA 复用与冷分支 outlining（#436）。
+- Updated dependencies [dded17c]
+  - @mica-js/compiler@0.15.3
+
 ## 2.19.1
 
 ### Patch Changes
