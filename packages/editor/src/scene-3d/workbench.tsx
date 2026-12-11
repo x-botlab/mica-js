@@ -52,6 +52,7 @@ import { createHtmlViewHost, isHtmlViewError, type IHtmlViewHost } from '../fuse
 import {
   allocateDiskImagePath,
   collectDocumentDiskPaths,
+  diskExtension,
   validateDiskBytes,
 } from '../fused/disk-images';
 import type { FusedPresentationProps, IFusedModelClient } from '../fused/runtime/protocol';
@@ -3162,6 +3163,7 @@ function Workbench({
                                                   collectDocumentDiskPaths(document),
                                                   options.deviceData!,
                                                   signal,
+                                                  diskExtension(descriptor),
                                                 );
                                                 await options.deviceData!.write(path, copy);
                                                 signal.throwIfAborted();

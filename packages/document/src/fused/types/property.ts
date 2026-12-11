@@ -43,8 +43,7 @@ export type ProgramReference = ProgramFileReference | ProgramProjectReference;
  * Device data file next to the schematic (RFC 0024 / RFC 0029).
  *
  * `path` is a directory-root relative POSIX path inside the document's sibling `deviceData/`
- * directory. A `read-write` `disk` property accepts only this reference for a non-null value,
- * while a `read-only` `disk` accepts either this reference or an `asset` `ResourceReference`.
+ * directory. A `disk` property accepts only this reference for a non-null value.
  */
 export interface DeviceDataReference {
   readonly mode: 'deviceData';

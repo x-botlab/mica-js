@@ -44,7 +44,7 @@ await workbench.dispose();
 
 `assetProvider.select({ kind, formats, signal })` 打开宿主资产库 UI，返回 `{ id, name }` 或以 `undefined` 取消；`name` 包含文件扩展名。`read(id, signal)` 返回二进制，编辑器不枚举资产。普通资源仅支持 `asset` / `package`；`program` 另支持 `project`，使用 `programs.projects.select({ ...target, templateIds }, signal)` 选择项目、`resolve(id, target, signal?)` 取得程序产物。项目选择能力可省略，已有引用仍可解析；程序文件集资产使用 ZIP，校验解包后交给模型只读访问。
 
-`deviceData` 为文档同级 `deviceData/` 目录提供 `read(path, signal?)`、`write(path, bytes)`。只读 `disk` 属性可通过 `assetProvider` 选择或上传并绑定 `{ mode: 'asset', assetId, name }`（同时兼容既有 `deviceData` 引用）；读写 `disk` 属性在放置器件时按 `maxBytes` 自动生成全 `0xFF` 初始镜像，也可通过本地上传或 `assetProvider` 选择初始镜像写入 `deviceData/`，运行准备按来源读取，仿真结束等待变更的读写镜像写回原路径。合同见 [RFC 0029](../../docs/rfc/0029-disk-properties.md)。
+`deviceData` 为文档同级 `deviceData/` 目录提供 `read(path, signal?)`、`write(path, bytes)`。`disk` 属性统一引用 `{ mode: 'deviceData', path }`，放置器件时按 `maxBytes` 自动生成初始镜像（`raw` 全 `0xFF`，`fat32` 为空白 FAT32 卷），本地上传、拖入与从 `assetProvider` 选择均校验后覆写 `deviceData/` 文件；`format: 'fat32'` 支持盘内文件浏览、导入、导出、删除与格式化；运行准备按路径读取并向模型交付定长 `Uint8Array`，仿真结束等待变更镜像写回原路径。合同见 [RFC 0029](../../docs/rfc/0029-disk-properties.md)。
 
 属性字段以单行显示来源图标、引用名称和默认标记，通过同行图标打开来源菜单或内存装载设置浮层；新内容读取校验成功后才提交，取消和失败保留原值。项目选择的请求包含 `templateIds`，按属性的 `templates` 顺序传递，未声明时为空数组；宿主负责模板展示与项目创建，编辑器只保存返回的项目引用。内置资源从当前器件包选择，项目可独立打开。宿主接口合同见 [RFC 0028](../../docs/rfc/0028-workbench-host-resources.md)。
 

@@ -571,28 +571,27 @@ describe('fused workbench disk image lifecycle', () => {
     };
   }
 
-  it('auto-creates 0xFF disk images for read-write disks on device.add in one undo step', async () => {
+  it('auto-creates raw 0xFF and formatted fat32 disk images on device.add in one undo step', async () => {
+    const { FAT32_MIN_IMAGE_BYTES, validateFat32Image } = await import('@mica-js/sdk/fused');
     const devDisk = await makeDevicePackage(
       'test:eeprom',
       { x: 0, y: 0, width: 10, height: 8 },
       {
         eepromImage: {
           type: 'disk',
-          access: 'read-write',
           maxBytes: 256,
           default: null,
           nullable: true,
         },
-        readOnlyRom: {
+        sdCard: {
           type: 'disk',
-          access: 'read-only',
-          maxBytes: 64,
+          format: 'fat32',
+          maxBytes: FAT32_MIN_IMAGE_BYTES,
           default: null,
           nullable: true,
         },
         unboundedDisk: {
           type: 'disk',
-          access: 'read-write',
           default: null,
           nullable: true,
         },
@@ -615,10 +614,11 @@ describe('fused workbench disk image lifecycle', () => {
     expect(instance?.designator).toBe('U1');
     expect(instance?.properties).toEqual({
       eepromImage: { mode: 'deviceData', path: 'U1/eepromImage-2.bin' },
+      sdCard: { mode: 'deviceData', path: 'U1/sdCard.img' },
     });
     expect(deviceData.files.get('U1/eepromImage-2.bin')).toEqual(new Uint8Array(256).fill(0xff));
     expect(deviceData.files.get('U1/eepromImage.bin')).toEqual(Uint8Array.of(0x11));
-    expect(deviceData.files.has('U1/readOnlyRom.bin')).toBe(false);
+    expect(() => validateFat32Image(deviceData.files.get('U1/sdCard.img')!)).not.toThrow();
     expect(deviceData.files.has('U1/unboundedDisk.bin')).toBe(false);
 
     // Instance creation and initial disk binding undo atomically together.
@@ -633,7 +633,6 @@ describe('fused workbench disk image lifecycle', () => {
       {
         eepromImage: {
           type: 'disk',
-          access: 'read-write',
           maxBytes: 256,
           default: null,
           nullable: true,
@@ -661,7 +660,6 @@ describe('fused workbench disk image lifecycle', () => {
       {
         eepromImage: {
           type: 'disk',
-          access: 'read-write',
           maxBytes: 8,
           default: null,
           nullable: true,
@@ -711,7 +709,6 @@ describe('fused workbench disk image lifecycle', () => {
       {
         eepromImage: {
           type: 'disk',
-          access: 'read-write',
           maxBytes: 8,
           default: null,
           nullable: true,
@@ -757,15 +754,16 @@ describe('fused workbench disk image lifecycle', () => {
     });
   });
 
-  it('validates and commits an asset reference for a read-only disk property', async () => {
+  it('rejects non-deviceData references and invalid fat32 payloads for disk properties', async () => {
+    const { FAT32_MIN_IMAGE_BYTES } = await import('@mica-js/sdk/fused');
     const devDisk = await makeDevicePackage(
-      'test:rom',
+      'test:sd',
       { x: 0, y: 0, width: 10, height: 8 },
       {
-        rom: {
+        sdCard: {
           type: 'disk',
-          access: 'read-only',
-          maxBytes: 4,
+          format: 'fat32',
+          maxBytes: FAT32_MIN_IMAGE_BYTES,
           default: null,
           nullable: true,
         },
@@ -774,52 +772,26 @@ describe('fused workbench disk image lifecycle', () => {
     mockCreateFusedRuntime.mockImplementation(
       async (options: IFusedRuntimeOptions) => createFakeRuntime(options).runtime,
     );
-    const assetBytes = new Map<string, Uint8Array>([
-      ['asset-valid', Uint8Array.of(1, 2, 3, 4)],
-      ['asset-empty', new Uint8Array(0)],
-      ['asset-big', Uint8Array.of(1, 2, 3, 4, 5)],
-    ]);
-    const { workbench: wb } = await openTestWorkbench([devDisk], {
-      assetProvider: {
-        async select() {
-          return undefined;
-        },
-        async read(assetId) {
-          const data = assetBytes.get(assetId);
-          if (data === undefined) throw new Error('missing asset');
-          return data.slice();
-        },
-      },
-    });
+    const deviceData = createMemoryDeviceData();
+    const { workbench: wb } = await openTestWorkbench([devDisk], { deviceData });
     const id = await wb.executeCommand('device.add', {
       device: devDisk.lock,
       placement: { x: 0, y: 0, rotation: 0, width: 10, height: 8 },
     });
-
     const signal = new AbortController().signal;
-    const validRef = { mode: 'asset', assetId: 'asset-valid', name: 'bios.rom' } as const;
-    await expect(latestUi.current!.validateResource(id, 'rom', validRef, signal)).resolves.toEqual(
-      Uint8Array.of(1, 2, 3, 4),
-    );
-    await latestUi.current!.commitResource(id, 'rom', undefined, validRef, signal);
-    expect(wb.getDocument().instances[0]?.properties).toEqual({ rom: validRef });
 
     await expect(
       latestUi.current!.validateResource(
         id,
-        'rom',
-        { mode: 'asset', assetId: 'asset-empty', name: 'empty.rom' },
+        'sdCard',
+        { mode: 'asset', assetId: 'asset-1', name: 'sd.img' },
         signal,
       ),
-    ).rejects.toThrow('disk/empty-image');
+    ).rejects.toThrow('schema/invalid-value');
+
     await expect(
-      latestUi.current!.validateResource(
-        id,
-        'rom',
-        { mode: 'asset', assetId: 'asset-big', name: 'big.rom' },
-        signal,
-      ),
-    ).rejects.toThrow('package/resource-limit');
+      latestUi.current!.overwriteDisk(id, 'sdCard', new Uint8Array(FAT32_MIN_IMAGE_BYTES), signal),
+    ).rejects.toThrow('disk/invalid-filesystem');
   });
 
   it('exposes workbench.debug only in run mode and rejects in-flight calls with debug/disconnected on exit or dispose', async () => {

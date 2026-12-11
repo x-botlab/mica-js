@@ -12,7 +12,7 @@
 
 修订（2026-12-07）：文档同级目录与引用 `mode` 统一改为 `deviceData`；宿主入口名 `deviceData` 不变。
 
-修订（2026-12-11）：随 [RFC 0029](./0029-disk-properties.md) 支持 `disk` 通过 `IAssetProvider`（`select` / `upload` / `read`）进行只读资产绑定与读写初始源导入。
+修订（2026-12-11）：随 [RFC 0029](./0029-disk-properties.md) 移除 `disk` 的 `access` 字段；`disk` 持久化保持为 `deviceData/` 目录，可通过 `IAssetProvider`（`select` / `read`）读取资产作为覆盖 `deviceData/` 文件的数据源。
 
 ## 声明
 
@@ -81,7 +81,7 @@ interface IDeviceDataProvider {
 - `save()` 调用可选的 `saveDocument`；缺失时拒绝为 `save/unavailable`，回调拒绝为 `save/failed`，失败保持未保存标记。
 - 保存与编辑按文档事务顺序处理；保存成功仅标记传给回调的版本，后续修改继续显示未保存。
 - 点击“从资产库选择”调用 `select`，宿主打开选择 UI；取消返回 `undefined`，保留原值与历史。
-- 只读 `disk` 属性通过 `assetProvider` 选择或上传并提交 `asset` 引用；读写 `disk` 属性通过 `deviceData` 的 `read` / `write` 读写，并可通过 `assetProvider.select` 与 `read` 导入初始镜像到 `deviceData/`；镜像校验与提交语义见 [RFC 0029](./0029-disk-properties.md)。
+- `disk` 属性持久化使用 `deviceData/` 目录并通过 `deviceData` 的 `read` / `write` 读写（仿真结束且变化时写回原路径）；编辑器可通过 `assetProvider.select` 与 `read`（`kind: 'binary'`、省略 `formats`）读取资产作为数据源覆盖写入 `deviceData/`，不保存资产引用；镜像校验、格式化与盘内文件管理见 [RFC 0029](./0029-disk-properties.md)。
 - 选择返回后框架按 ID 读取并校验内容，成功后以一次可撤销事务提交引用；读取失败保留原引用并显示错误。
 - 已保存引用在重新打开或新运行准备时直接调用 `read`；当前运行和复位使用捕获快照。
 - 目标属性改变、退出编辑或关闭工作台时取消在途选择；过期返回不得覆盖新值。
