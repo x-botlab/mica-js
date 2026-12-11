@@ -611,6 +611,12 @@ importers:
         specifier: 'catalog:'
         version: 8.3.4(@types/node@24.19.2)(jiti@2.7.0)(yaml@2.9.1)
     devDependencies:
+      '@mica-js/editor':
+        specifier: workspace:*
+        version: link:../editor
+      '@mica-js/physics-mujoco':
+        specifier: workspace:*
+        version: link:../physics-mujoco
       '@types/node':
         specifier: ^24.19.2
         version: 24.19.2

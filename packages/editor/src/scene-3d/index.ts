@@ -1,4 +1,7 @@
 export { createScene3DWorkbench } from './workbench';
+export { createScene3DReplayRun, type Scene3DReplayRunOptions } from './replay';
+export { Scene3DReplayTimeline } from './replay-timeline';
+export { parseScene3DReplayBundle, Scene3DReplayError } from '@mica-js/sdk/view3d';
 export type { Scene3DAudioControls, Scene3DAudioOptions } from './audio';
 export type {
   IWorkbenchDiagnostic,
@@ -10,6 +13,9 @@ export type {
   Scene3DElectricalFault,
   Scene3DElectricalPinState,
   Scene3DElectricalSnapshot,
+  Scene3DReplayBundle,
+  Scene3DReplayMarker,
+  Scene3DReplayMarkerKind,
   Scene3DRun,
   Scene3DTemplate,
   Scene3DTool,

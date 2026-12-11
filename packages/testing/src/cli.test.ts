@@ -72,3 +72,42 @@ it('prepares only .mitest outputs while preserving co-located author configurati
     'declare const AuthorDevice: string;',
   );
 });
+
+it('parses replay CLI arguments and rejects invalid flag combinations', async () => {
+  const parsed = parseCliArguments([
+    'replay',
+    'artifacts/fail.replay.json',
+    '--port',
+    '4321',
+    '--host=0.0.0.0',
+    '--device',
+    'demo:bot=devices/bot/dist',
+    '--no-open',
+  ]);
+  expect(parsed).toMatchObject({
+    command: 'replay',
+    replayFile: 'artifacts/fail.replay.json',
+    port: 4321,
+    host: '0.0.0.0',
+    devices: { 'demo:bot': 'devices/bot/dist' },
+    open: false,
+  });
+
+  expect(() => parseCliArguments(['replay'])).toThrow('Missing replay bundle file path');
+  expect(() => parseCliArguments(['replay', 'a.json', '--watch'])).toThrow('not supported');
+  expect(() => parseCliArguments(['prepare', '--port', '4000'])).toThrow('only supported');
+  expect(() => parseCliArguments(['replay', 'a.json', '--device', 'invalid'])).toThrow(
+    'Invalid --device',
+  );
+  expect(() => parseCliArguments(['replay', 'a.json', '--port', '99999'])).toThrow(
+    'Invalid --port',
+  );
+
+  const err: string[] = [];
+  const code = await runCli(['replay', 'missing.replay.json'], {
+    out: { write() {} },
+    err: { write: (text: string) => err.push(text) },
+  });
+  expect(code).toBe(1);
+  expect(err.join('')).toContain('mitest replay:');
+});

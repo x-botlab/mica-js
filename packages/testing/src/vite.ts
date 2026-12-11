@@ -144,12 +144,17 @@ export function mitest(options: MitestPluginOptions = {}): Plugin {
       for (const file of inputs) this.addWatchFile(file);
     },
     async load(id) {
-      if (!id.endsWith('.sch')) return;
+      if (!id.endsWith('.sch') && !id.endsWith('.scene3d')) return;
       await refresh();
       const file = pathKey(id);
       const target = documents.get(file);
-      if (target === undefined)
-        throw new Error(`Schematic ${file} is not configured in mitest.config.ts`);
+      if (target === undefined) {
+        throw new Error(
+          id.endsWith('.scene3d')
+            ? `Scene3D document ${file} is not configured in mitest.config.ts`
+            : `Schematic ${file} is not configured in mitest.config.ts`,
+        );
+      }
       for (const dependency of dependencies.get(file) ?? []) this.addWatchFile(dependency);
       return `export { createTestbench as default } from ${JSON.stringify(target)};`;
     },

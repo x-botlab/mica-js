@@ -771,3 +771,128 @@
     padding: 4px 6px;
   }
 }
+
+.mica-scene3d-timeline {
+  left: 50%;
+  bottom: 52px;
+  transform: translateX(-50%);
+  width: min(680px, calc(100% - 20px));
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--mica-text);
+}
+.mica-scene3d-timeline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mica-scene3d-timeline-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mica-scene3d-timeline-controls button {
+  min-width: 26px;
+  height: 24px;
+  padding: 2px 6px;
+}
+.mica-scene3d-timeline-scrubber {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  min-width: 120px;
+  height: 22px;
+}
+.mica-scene3d-timeline-scrubber input[type='range'] {
+  width: 100%;
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--mica-accent, #3b82f6);
+}
+.mica-scene3d-timeline-ticks {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 0;
+  height: 6px;
+  pointer-events: none;
+}
+.mica-scene3d-timeline-tick {
+  position: absolute;
+  bottom: 0;
+  width: 4px;
+  height: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 1px;
+  transform: translateX(-50%);
+  pointer-events: auto;
+  cursor: pointer;
+  background: #94a3b8;
+}
+.mica-scene3d-timeline-tick.is-wrench,
+.mica-scene3d-timeline-marker.is-wrench {
+  --mica-marker-color: #f59e0b;
+}
+.mica-scene3d-timeline-tick.is-fault,
+.mica-scene3d-timeline-marker.is-fault {
+  --mica-marker-color: #ef4444;
+}
+.mica-scene3d-timeline-tick.is-invariant,
+.mica-scene3d-timeline-marker.is-invariant {
+  --mica-marker-color: #ec4899;
+}
+.mica-scene3d-timeline-tick.is-event,
+.mica-scene3d-timeline-marker.is-event {
+  --mica-marker-color: #38bdf8;
+}
+.mica-scene3d-timeline-tick {
+  background: var(--mica-marker-color, #94a3b8);
+}
+.mica-scene3d-timeline-readout {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--mica-muted);
+}
+.mica-scene3d-timeline-outcome {
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+.mica-scene3d-timeline-outcome.is-passed {
+  background: rgba(34, 197, 94, 0.2);
+  color: #4ade80;
+}
+.mica-scene3d-timeline-outcome.is-failed {
+  background: rgba(239, 68, 68, 0.22);
+  color: #f87171;
+}
+.mica-scene3d-timeline-failure {
+  color: #fca5a5;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mica-scene3d-timeline-markers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.mica-scene3d-timeline-marker {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-left: 3px solid var(--mica-marker-color, #94a3b8);
+  max-width: 180px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

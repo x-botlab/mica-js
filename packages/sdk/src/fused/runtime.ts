@@ -60,6 +60,8 @@ export interface HeadlessRuntimePhysicsHooks {
   getBridge(instanceId: string): ModelPhysicsBridge | undefined;
   /** Advances the physics world synchronously after each electrical step. */
   step(stepSec: number): void;
+  /** Invoked synchronously after `syncPhysics()` completes for the current step. */
+  afterSyncPhysics?(simTime: TimePs, stepSec: number): void;
   /** Resets the physics world synchronously during `runtime.reset()`. */
   reset?(): void;
   /** Releases physics resources during `runtime.dispose()`. */
@@ -818,7 +820,9 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         const elapsed = session.board.time - from;
         if (elapsed > 0) {
           this.#physics.step(elapsed / 1e12);
-          session.syncPhysics(timePs(session.board.time));
+          const currentTime = timePs(session.board.time);
+          session.syncPhysics(currentTime);
+          this.#physics.afterSyncPhysics?.(currentTime, elapsed / 1e12);
         }
       }
     } catch (cause) {
@@ -1514,7 +1518,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       return error;
     }
     const error = new FusedRuntimeError(
-      'model/execution-failed',
+      physicsErrorCode(cause) ?? 'model/execution-failed',
       `Method "${name}" failed: ${messageOf(cause)}`,
       binding.instanceId,
     );

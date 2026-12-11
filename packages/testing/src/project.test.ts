@@ -122,6 +122,8 @@ function diagnostics(root: string): string[] {
               ['@mica-js/testing', '../src/index.ts'],
               ['@mica-js/testing/node', '../src/node.ts'],
               ['@mica-js/testing/config', '../src/config.ts'],
+              ['@mica-js/testing/scene-3d', '../src/scene-3d/index.ts'],
+              ['@mica-js/testing/scene-3d/node', '../src/scene-3d/node.ts'],
             ] as const
           ).map(([key, path]) => [key, [fileURLToPath(new URL(path, import.meta.url))]]),
         ),
@@ -526,3 +528,213 @@ it('keeps colliding and reserved names accessible only through explicit namespac
   expect(facade.press()).toBe(1);
   expect(facade.onDidPressed()).toBe(2);
 });
+
+it('prepares strict .scene3d types, executes generated factory with live getters, and loads via mitest Vite plugin', async () => {
+  const root = await mkdtemp(fileURLToPath(new URL('../.tmp-project-', import.meta.url)));
+  roots.push(root);
+
+  const botDir = join(root, 'bot');
+  await mkdir(join(botDir, 'src'), { recursive: true });
+  await writeFile(
+    join(botDir, 'package.json'),
+    JSON.stringify(
+      {
+        publisher: 'test',
+        name: 'bot-chassis',
+        version: '1.0.0',
+        engines: { mica: '^1.0.0' },
+        displayName: 'Bot Chassis',
+        entries: { view3d: 'view3d.js' },
+        model: {
+          entry: 'model.js',
+          types: { DriveMode: { type: 'number' } },
+          methods: {
+            setSpeed: { params: { ref: 'DriveMode' }, returns: { type: 'number' } },
+          },
+          events: {
+            onDidDrive: { ref: 'DriveMode' },
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  await writeFile(
+    join(botDir, 'mica.config.ts'),
+    `export default { device: { manifest: 'package.json', model: 'src/model.ddl' } };`,
+  );
+  await writeFile(
+    join(botDir, 'src', 'model.ddl'),
+    `device BotChassis() {
+      input channel cmd: number(capacity: 8);
+      output channel applied: number(capacity: 8);
+      process start {
+        loop {
+          const v = await cmd.receive();
+          applied.send(v);
+        }
+      }
+    }`,
+  );
+  await writeFile(
+    join(botDir, 'src', 'view3d.js'),
+    `export function create(ctx) {
+      ctx.addBody({ id: 'frame', kind: 'dynamic', massKg: 1 });
+      ctx.addBody({ id: 'wheel', kind: 'dynamic', massKg: 0.2 });
+      ctx.addJoint({ id: 'axle', parentBody: 'frame', childBody: 'wheel', kind: 'hinge' });
+      ctx.addActuator({ id: 'drive', joint: 'axle', mode: 'torque', maxEffort: 10 });
+      return {};
+    }`,
+  );
+  await writeFile(
+    join(botDir, 'src', 'model.ts'),
+    `export const create = (ctx) => {
+      let current = 0;
+      return {
+        methods: {
+          setSpeed(v) {
+            ctx.inputs.cmd.send(v);
+            return current;
+          },
+        },
+        sync(batch) {
+          for (const msg of batch.outputs.applied ?? []) {
+            current = msg.value;
+            ctx.physics?.setActuator('drive', current);
+            ctx.events.onDidDrive.fire(current);
+          }
+        },
+        dispose() {},
+      };
+    };`,
+  );
+
+  const errors: string[] = [];
+  const buildCode = await runSdkCli(['build', '--root', botDir], {
+    out: { write() {} },
+    err: { write: (msg) => errors.push(msg) },
+  });
+  expect(buildCode, errors.join('')).toBe(0);
+
+  const botInstanceId = '11111111-1111-4111-8111-111111111111';
+  const sceneFile = join(root, 'scenes', 'bot.scene3d');
+  await mkdir(join(root, 'scenes'), { recursive: true });
+  await writeFile(
+    sceneFile,
+    JSON.stringify(
+      {
+        version: 2,
+        physics: { stepMs: 2, substeps: 1 },
+        dependencies: {},
+        instances: [
+          {
+            id: botInstanceId,
+            device: 'test:bot-chassis',
+            name: 'Robot',
+            pose: { positionMm: [0, 10, 0], orientation: [0, 0, 0, 1] },
+          },
+        ],
+        mounts: [],
+        connections: [],
+      },
+      null,
+      2,
+    ),
+  );
+  await writeFile(
+    join(root, 'mitest.config.ts'),
+    `export default {
+      testbenches: {
+        botScene: {
+          document: 'scenes/bot.scene3d',
+          devices: { 'test:bot-chassis': 'bot/dist' },
+          aliases: { bot: ${JSON.stringify(botInstanceId)} },
+        },
+      },
+    };`,
+  );
+  await mkdir(join(root, 'tests'), { recursive: true });
+
+  const cliMessages: string[] = [];
+  const cliExit = await runCli(['prepare', '--root', root, '--update-lock'], {
+    out: { write: (text) => cliMessages.push(text) },
+    err: { write: (text) => cliMessages.push(text) },
+  });
+  expect(cliExit, cliMessages.join('')).toBe(0);
+
+  await writeFile(
+    join(root, 'tests', 'scene.ts'),
+    `
+    import createBotScene from '../scenes/bot.scene3d';
+    import { ms, createMockPhysicsEngine } from '@mica-js/testing/scene-3d';
+    import type { Event, ModelEvent, Disposable } from '@mica-js/testing';
+    export async function verifyTypes() {
+      const bench = await createBotScene({
+        engine: createMockPhysicsEngine(),
+        sample: { channels: { height: (s) => s.physics.body('bot', 'frame').pose.positionMm[1] } },
+      });
+      const prev: number = await bench.devices.bot.setSpeed(2);
+      const byName: number = await bench.devices.Robot.methods.setSpeed(3);
+      const ev: Event<ModelEvent<number>> = bench.devices.bot.onDidDrive;
+      const sub: Disposable = ev(({ value }) => { const n: number = value; return n; });
+      const series = bench.series('height');
+      // @ts-expect-error -- unknown alias is rejected statically
+      bench.devices.Missing;
+      // @ts-expect-error -- method expects number
+      await bench.devices.bot.setSpeed('fast');
+      return { prev, byName, sub, series };
+    }
+    `,
+  );
+  expect(diagnostics(root)).toEqual([]);
+
+  const generated = join(root, '.mitest', 'testbenches', 'botScene.ts');
+  const generatedSource = await readFile(generated, 'utf8');
+  expect(generatedSource).not.toContain('@mica-js/sdk');
+  expect(generatedSource).toContain('@mica-js/testing/scene-3d/node');
+
+  // Verify Vite plugin loads .scene3d without error
+  const plugin = mitest({ root });
+  await (plugin.configResolved as (config: unknown) => void)?.({ root, test: {} });
+  await (plugin.buildStart as () => Promise<void>)?.call({ addWatchFile() {} });
+  const loadedVirtual = await (plugin.load as (id: string) => Promise<string | undefined>)?.call(
+    { addWatchFile() {} },
+    sceneFile,
+  );
+  expect(loadedVirtual).toContain('createTestbench as default');
+
+  // Execute generated factory and check live simTime getter + channels + actuator + stale guard
+  const mod = await import(/* @vite-ignore */ pathToFileURL(generated).href);
+  const { createMockPhysicsEngine } = await import('./scene-3d/mock-physics');
+  const mockEngine = createMockPhysicsEngine();
+  const bench = await mod.createTestbench({
+    engine: mockEngine,
+    sample: {
+      channels: {
+        y: (s: {
+          physics: { body: (a: string, b: string) => { pose: { positionMm: readonly number[] } } };
+        }) => s.physics.body('bot', 'frame').pose.positionMm[1],
+      },
+    },
+  });
+  try {
+    expect(bench.simTime).toBe(0);
+    await bench.devices.bot.setSpeed(1.5);
+    await bench.advanceFor(ms(4));
+    expect(bench.simTime).toBe(ms(4));
+    expect(bench.stepCount).toBe(2);
+    expect(mockEngine.world?.getActuatorCommand(botInstanceId, 'drive')).toBe(1.5);
+    expect(bench.series('y')).toHaveLength(3);
+  } finally {
+    await bench.dispose();
+  }
+
+  // Mutating document triggers stale dependency check cleanly
+  const rawScene = JSON.parse(await readFile(sceneFile, 'utf8'));
+  rawScene.dependencies['test:bot-chassis'].version = '9.9.9';
+  await writeFile(sceneFile, JSON.stringify(rawScene));
+  await expect(mod.createTestbench({ engine: createMockPhysicsEngine() })).rejects.toThrow(
+    'stale; run mitest prepare',
+  );
+}, 60_000);
