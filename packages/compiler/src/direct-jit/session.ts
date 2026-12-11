@@ -2561,40 +2561,100 @@ export class DirectJitSessionImpl implements DirectJitSession {
         return total;
       };
 
-      const wholeSource = sumSource(candidates);
-      let addedSource = wholeSource;
-      if (candidates.length > 16 || !fitsBudget(candidates.length, wholeSource)) {
-        const sorted = [...candidates].sort((left, right) => left.pcValue - right.pcValue);
-        const chains = buildEntryChains(sorted);
-        const targetChain = chains.find((chain) => chain.some((entry) => entry.pcValue === tPc));
-        const chainSource = targetChain !== undefined ? sumSource(targetChain) : Infinity;
-        if (targetChain !== undefined && fitsBudget(targetChain.length, chainSource)) {
-          candidates = targetChain;
-          addedSource = chainSource;
+      const entryByPc = new Map<number, Instruction>();
+      for (const entry of candidates) {
+        entryByPc.set(entry.pcValue, entry);
+      }
+      const startEntry = entryByPc.get(tPc);
+      if (startEntry === undefined) {
+        triedEdges?.add(tPc);
+        continue;
+      }
+
+      const undirectedAdj = new Map<number, number[]>();
+      const linkUndirected = (a: number, b: number): void => {
+        if (a === b || !entryByPc.has(a) || !entryByPc.has(b)) return;
+        let la = undirectedAdj.get(a);
+        if (la === undefined) undirectedAdj.set(a, (la = []));
+        la.push(b);
+        let lb = undirectedAdj.get(b);
+        if (lb === undefined) undirectedAdj.set(b, (lb = []));
+        lb.push(a);
+      };
+      for (const entry of candidates) {
+        for (const nextPc of entry.targets) linkUndirected(entry.pcValue, nextPc);
+        if (!entry.unconditionalPcWrite) linkUndirected(entry.pcValue, entry.nextPcValue);
+      }
+
+      const collectBfs = (
+        getNeighbors: (entry: Instruction) => Iterable<number>,
+      ): Instruction[] => {
+        const out: Instruction[] = [];
+        const seen = new Set<number>([tPc]);
+        const queue: Instruction[] = [startEntry];
+        for (let head = 0; head < queue.length; head++) {
+          const entry = queue[head]!;
+          out.push(entry);
+          for (const nextPc of getNeighbors(entry)) {
+            if (seen.has(nextPc)) continue;
+            const nextEntry = entryByPc.get(nextPc);
+            if (nextEntry === undefined) continue;
+            seen.add(nextPc);
+            queue.push(nextEntry);
+          }
+        }
+        return out;
+      };
+
+      // Tier 1: weakly connected CFG component inside candidates (preserves loop-header predecessors
+      // while still excluding disconnected cold blocks in the same target shard).
+      const component = collectBfs((entry) => undirectedAdj.get(entry.pcValue) ?? []);
+      const componentSource = sumSource(component);
+      let addedSource = componentSource;
+      if (fitsBudget(component.length, componentSource)) {
+        candidates = component;
+      } else {
+        // Tier 2: forward control-flow reachable subgraph from targetPc.
+        const reachable = collectBfs((entry) =>
+          !entry.unconditionalPcWrite && entry.nextPcValue !== entry.pcValue
+            ? [...entry.targets, entry.nextPcValue]
+            : entry.targets,
+        );
+        const reachableSource = sumSource(reachable);
+        if (fitsBudget(reachable.length, reachableSource)) {
+          candidates = reachable;
+          addedSource = reachableSource;
         } else {
-          const entryByPc = new Map<number, Instruction>();
-          for (const entry of candidates) {
-            entryByPc.set(entry.pcValue, entry);
+          // Tier 3: linear entry chain containing targetPc.
+          const sorted = [...component].sort((left, right) => left.pcValue - right.pcValue);
+          const chains = buildEntryChains(sorted);
+          const targetChain = chains.find((chain) => chain.some((entry) => entry.pcValue === tPc));
+          const chainSource = targetChain !== undefined ? sumSource(targetChain) : Infinity;
+          if (targetChain !== undefined && fitsBudget(targetChain.length, chainSource)) {
+            candidates = targetChain;
+            addedSource = chainSource;
+          } else {
+            // Tier 4: direct nextPcValue slice from targetPc.
+            const slice: Instruction[] = [];
+            const sliceSeen = new Set<number>();
+            let sliceSource = 0;
+            let cursorPc: number | undefined = tPc;
+            while (cursorPc !== undefined && !sliceSeen.has(cursorPc)) {
+              const entry = entryByPc.get(cursorPc);
+              if (entry === undefined) break;
+              if (!fitsBudget(slice.length + 1, sliceSource + entry.residentSize)) break;
+              slice.push(entry);
+              sliceSeen.add(entry.pcValue);
+              sliceSource += entry.residentSize;
+              cursorPc = entry.unconditionalPcWrite ? undefined : entry.nextPcValue;
+            }
+            if (slice.length === 0) {
+              triedEdges?.add(tPc);
+              continue;
+            }
+            candidates = slice;
+            addedSource = sliceSource;
           }
-          const slice: Instruction[] = [];
-          const sliceSeen = new Set<number>();
-          let sliceSource = 0;
-          let cursorPc: number | undefined = tPc;
-          while (cursorPc !== undefined && !sliceSeen.has(cursorPc)) {
-            const entry = entryByPc.get(cursorPc);
-            if (entry === undefined) break;
-            if (!fitsBudget(slice.length + 1, sliceSource + entry.residentSize)) break;
-            slice.push(entry);
-            sliceSeen.add(entry.pcValue);
-            sliceSource += entry.residentSize;
-            cursorPc = entry.nextPcValue;
-          }
-          if (slice.length === 0) {
-            triedEdges?.add(tPc);
-            continue;
-          }
-          candidates = slice;
-          addedSource = sliceSource;
         }
       }
       if (

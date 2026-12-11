@@ -7,6 +7,7 @@ import {
   type DirectJitSession,
   type DirectJitTiming,
   compileDirectJit,
+  pinLevelToCode,
 } from '@mica-js/compiler';
 import type { Instance } from '../instance';
 import { hotLoopsFor } from '../hot-loops';
@@ -1262,11 +1263,25 @@ class DirectFrame implements RuntimeDirectFrame {
       this.publishPending = true;
   }
 
+  readPinLevel(pinIdx: number): number {
+    if (this._wasmBridge !== undefined) {
+      const level = this._wasmBridge.readPinLevel?.(pinIdx) ?? -1;
+      if (level >= 0) return level;
+    }
+    const slot = this._pinElectricalSlots[pinIdx]!;
+    if (this._deadSlots[slot] !== 0) this._board.promoteDeadPin(slot);
+    if (this._parkedPinMask[slot] !== 0 || this._board.deferredSampleMask[slot] !== 0)
+      this._board.ensurePinFresh(slot);
+    return pinLevelToCode(this._pinObjects[pinIdx]!.sample.level);
+  }
+
   // Direct routes use the primary code generation, whose aliases are refreshed together.
   // Code writes mark the active session stale before this checkpoint can resume it.
   settleFused(time: number): boolean {
     if (!this.fusedPending) return true;
     this.fusedPending = false;
+    this._wasmBridge?.flushOut(undefined, true);
+    this.wasmMirrorsValid = false;
     if (this.publishPending || this._jit.options.beforeInstruction !== undefined) return false;
     return this._board.settleFusedSwitched(time, this._instance);
   }

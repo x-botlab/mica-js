@@ -2,8 +2,10 @@ import { combineIntents } from '@mica-js/compiler';
 import { createDeviceBuilder, types } from '@mica-js/device-model';
 import { describe, expect, it } from 'vitest';
 import { createBoard, createDeviceLibrary } from '../runtime';
+import type { ResistorBranch } from '../electrical';
 import { FUSION_PROBE, type BoardFusionReport } from '../runtime/board-fusion';
 import type { Instance } from '../runtime/instance';
+import { directJitStats } from '../runtime/jit/stats';
 import type { JitRuntimeHost } from '../runtime/jit/stats';
 import type { DirectJitLayout } from '../runtime/state';
 import { createBoardWasmBridge, wasmBridgeDiagnostics } from '../runtime/wasm-bridge';
@@ -1039,6 +1041,1391 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
       expect(diag.admittedMcuPinIndices).toContain(d0Idx);
     } finally {
       precise.board.dispose();
+      js.board.dispose();
+      wasm.board.dispose();
+    }
+  });
+
+  it('relearns bidirectional bus pin handles after transient peer drive releases (#445)', () => {
+    const mcuBuilder = createDeviceBuilder({ name: 'BidiMcu' });
+    mcuBuilder.memory({ name: 'code', length: 16 });
+    mcuBuilder.state({ name: 'pc', type: types.number, initial: 0 });
+    mcuBuilder.state({ name: 'cycles', type: types.number, initial: 0 });
+    mcuBuilder.pin({ name: 'vdd' });
+    mcuBuilder.pin({ name: 'gnd' });
+    mcuBuilder.pin({ name: 'd0', low: 0.8, high: 2.0 });
+    const mcuModel = mcuBuilder.finish();
+
+    const lcdBuilder = createDeviceBuilder({ name: 'BidiLcd' });
+    lcdBuilder.pin({ name: 'gnd' });
+    lcdBuilder.pin({ name: 'd0', low: 0.8, high: 2.0 });
+    lcdBuilder.state({ name: 'seen', type: types.number, initial: 0 });
+    lcdBuilder.state({ name: 'latched', type: types.bool, initial: false });
+    // Keep bus0 live in board-fusion without triggering extra reactions during data toggling.
+    lcdBuilder.reaction(
+      {
+        name: 'sampleD0',
+        sourcePath: ['seen'],
+        sourceType: types.number,
+        previous: 'prev',
+        current: 'curr',
+        captures: [],
+      },
+      {},
+      (body) => {
+        body.writeState(
+          'latched',
+          body.equal(
+            types.logic,
+            body.field(body.readSample('d0'), 'level'),
+            types.logic.members.high,
+          ),
+        );
+      },
+    );
+    lcdBuilder.start((body) => {
+      // Simulate transient peer drive at initialization followed by releasing back to Hi-Z.
+      body.writeIntent('d0', body.combineIntents(body.resistor(body.pin('gnd'), 25)));
+      body.wait(body.constant(types.number, 15));
+      body.writeIntent('d0', body.combineIntents());
+    });
+    const lcdModel = lcdBuilder.finish();
+
+    const runCase = (wasmShards: boolean) => {
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create: (ctx) => {
+            const reg = ctx.attachJit({
+              entry: 'cpu',
+              code: 'code',
+              pc: 'pc',
+              translate: (({ pc }, block) => {
+                const nextPc = pc === 0 ? 1 : 2;
+                block.instruction({ pc, nextPc }, (body) => {
+                  const target = pc === 1 ? 'gnd' : 'vdd';
+                  body.writeIntent('d0', body.combineIntents(body.resistor(body.pin(target), 25)));
+                  body.writeState(
+                    'cycles',
+                    body.add(
+                      body.readState('cycles', types.number),
+                      body.constant(types.number, 1),
+                    ),
+                  );
+                  body.if(
+                    body.equal(types.number, body.readState('pc', types.number), 0),
+                    () => {},
+                  );
+                  // After initialization window, loop pc 1 <-> 2.
+                  body.if(body.equal(types.number, body.constant(types.number, pc), 2), (yes) => {
+                    yes.writeState('pc', yes.constant(types.number, 1));
+                  });
+                  body.elapse(body.constant(types.number, 10));
+                });
+                return block.finish();
+              }) as JitTranslate,
+            });
+            return { sync() {}, dispose: () => reg.dispose() };
+          },
+        },
+        { id: 'lcd', model: lcdModel, create: () => ({ sync() {}, dispose() {} }) },
+      ]);
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'mcu', type: 'mcu' },
+            { id: 'lcd', type: 'lcd' },
+          ],
+          nets: [
+            {
+              id: 'vdd',
+              voltage: 3.3,
+              pins: [{ instance: 'mcu', pin: 'vdd' }],
+            },
+            {
+              id: 'gnd',
+              voltage: 0,
+              pins: [
+                { instance: 'mcu', pin: 'gnd' },
+                { instance: 'lcd', pin: 'gnd' },
+              ],
+            },
+            {
+              id: 'bus0',
+              pins: [
+                { instance: 'mcu', pin: 'd0' },
+                { instance: 'lcd', pin: 'd0' },
+              ],
+            },
+          ],
+        },
+        { execution: 'throughput', wasmShards },
+      );
+      const instances = (board as unknown as { instances: readonly Instance[] }).instances;
+      return { board, mcu: instances[0]!, lcd: instances[1]! };
+    };
+
+    const js = runCase(false);
+    const wasm = runCase(true);
+    try {
+      js.board.runUntil(2_000);
+      wasm.board.runUntil(2_000);
+      expect([...wasm.mcu.states]).toEqual([...js.mcu.states]);
+      expect(wasm.board.readPinSamples!()).toEqual(js.board.readPinSamples!());
+      const jitStats = directJitStats(wasm.mcu.jits[0]!);
+      expect(jitStats?.directCalls ?? 0).toBeGreaterThan(0);
+
+      // Direct multi-shard epoch test on the bridge: transient peer intent -> fresh empty array.
+      const host = wasm.board as unknown as JitRuntimeHost;
+      const layout = buildMcuLayout(host, wasm.mcu);
+      const bridge = createBoardWasmBridge(host, wasm.mcu, layout)!;
+      const d0Idx = layout.pins.get('d0')!;
+      const d0Pin = wasm.mcu.pin('d0');
+      const lcdD0 = wasm.lcd.pin('d0');
+      const gndIntent = combineIntents([
+        { to: wasm.mcu.pin('gnd'), resistance: 25 },
+      ]) as unknown as readonly ResistorBranch[];
+      const vddIntent = combineIntents([
+        { to: wasm.mcu.pin('vdd'), resistance: 25 },
+      ]) as unknown as readonly ResistorBranch[];
+      const lcdGnd: readonly ResistorBranch[] = [{ to: wasm.lcd.pin('gnd'), resistance: 25 }];
+      const shardA = {};
+      const shardB = {};
+      const frame = {
+        time: 0,
+        due: 0,
+        resume: 0,
+        stopAfterInstruction: false,
+        publishPending: false,
+        fusedPending: false,
+        states: [],
+        locals: [],
+        stateDirty: new Int32Array(1),
+        memories: [],
+        memoryDirty: new Int32Array(1),
+      };
+
+      lcdD0.intent = lcdGnd;
+      d0Pin.intent = gndIntent;
+      bridge.learnPinHandle(d0Idx, 1, gndIntent, shardA);
+      expect(bridge.syncIn(frame, shardA)).toBe(true);
+      expect(bridge.writePinWasm(d0Idx, 1, 0)).toBe(0);
+
+      // Peer switches back to a distinct empty intent array; old handle should miss until relearned.
+      lcdD0.intent = [];
+      host.versionEpochBox[0]!++;
+      expect(bridge.syncIn(frame, shardA)).toBe(true);
+      expect(bridge.writePinWasm(d0Idx, 1, 0)).toBe(2);
+
+      // Relearn slot0 under shardA and verify shardB invalidates old epoch and relearns cleanly.
+      d0Pin.intent = vddIntent;
+      bridge.learnPinHandle(d0Idx, 2, vddIntent, shardA);
+      expect(bridge.syncIn(frame, shardA)).toBe(true);
+      expect(bridge.writePinWasm(d0Idx, 2, 0)).toBe(0);
+      expect(bridge.syncIn(frame, shardB)).toBe(true);
+      expect(bridge.writePinWasm(d0Idx, 1, 0)).toBe(2);
+      bridge.learnPinHandle(d0Idx, 2, vddIntent, shardB);
+      expect(bridge.syncIn(frame, shardB)).toBe(true);
+      expect(bridge.writePinWasm(d0Idx, 2, 0)).toBe(0);
+      bridge.flushOut(frame, true);
+    } finally {
+      js.board.dispose();
+      wasm.board.dispose();
+    }
+  });
+
+  it('admits unguarded pure-numeric fastReaction (74HC573 LE latch) and safely falls back otherwise (#446-B)', () => {
+    const makeMcu = () => {
+      const b = createDeviceBuilder({ name: 'LatchMcu' });
+      b.memory({ name: 'code', length: 16 });
+      b.state({ name: 'pc', type: types.number, initial: 0 });
+      b.state({ name: 'step', type: types.number, initial: 0 });
+      b.pin({ name: 'vdd' });
+      b.pin({ name: 'gnd' });
+      b.pin({ name: 'd0', low: 0.8, high: 2.0 });
+      b.pin({ name: 'le', low: 0.8, high: 2.0 });
+      b.pin({ name: 'aux', low: 0.8, high: 2.0 });
+      return b.finish();
+    };
+
+    const makeLatch = (guardedWritableAux: boolean) => {
+      const b = createDeviceBuilder({ name: 'Latch573' });
+      b.state({ name: 'q', type: types.number, initial: 0 });
+      b.state({ name: 'calls', type: types.number, initial: 0 });
+      b.pin({ name: 'd0', low: 0.8, high: 2.0 });
+      b.pin({ name: 'le', low: 0.8, high: 2.0 });
+      b.pin({ name: 'vdd' });
+      b.pin({ name: 'gnd' });
+      b.pin({ name: 'auxOut', low: 0.8, high: 2.0 });
+      // No edgeGuard: triggers on every level change of `le` (guards: ['reaction']).
+      b.reaction(
+        {
+          name: 'latchOnLe',
+          sourcePath: ['le', 'sample', 'level'],
+          sourceType: types.logic,
+          previous: 'prev',
+          current: 'curr',
+          captures: [],
+        },
+        {},
+        (body, { current }) => {
+          body.writeState(
+            'calls',
+            body.add(body.readState('calls', types.number), body.constant(types.number, 1)),
+          );
+          body.if(body.equal(types.logic, current, types.logic.members.high), (yes) => {
+            yes.writeState(
+              'q',
+              yes.select(
+                types.number,
+                yes.equal(
+                  types.logic,
+                  yes.field(yes.readSample('d0'), 'level'),
+                  types.logic.members.high,
+                ),
+                (y) => y.constant(types.number, 1),
+                (n) => n.constant(types.number, 0),
+              ),
+            );
+            if (guardedWritableAux) {
+              yes.writeIntent('auxOut', yes.combineIntents(yes.resistor(yes.pin('vdd'), 25)));
+            }
+          });
+        },
+      );
+      return b.finish();
+    };
+
+    const runScenario = (guardedWritableAux: boolean, wasmShards: boolean) => {
+      const mcuModel = makeMcu();
+      const latchModel = makeLatch(guardedWritableAux);
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create: (ctx) => {
+            const reg = ctx.attachJit({
+              entry: 'cpu',
+              code: 'code',
+              pc: 'pc',
+              translate: (({ pc }, block) => {
+                const nextPc = (pc + 1) & 3;
+                block.instruction({ pc, nextPc }, (body) => {
+                  const gnd = body.combineIntents(body.resistor(body.pin('gnd'), 25));
+                  const vdd = body.combineIntents(body.resistor(body.pin('vdd'), 25));
+                  if (pc === 0) {
+                    body.writeIntent('d0', vdd);
+                    body.writeIntent('le', vdd);
+                  } else if (pc === 1) {
+                    // Same level write on `le` (high -> high): skipped in Wasm even without edgeGuard.
+                    body.writeIntent('le', vdd);
+                  } else if (pc === 2) {
+                    body.writeIntent('d0', gnd);
+                    body.writeIntent('le', gnd);
+                  } else {
+                    body.writeIntent('le', gnd);
+                  }
+                  body.writeState(
+                    'step',
+                    body.add(body.readState('step', types.number), body.constant(types.number, 1)),
+                  );
+                  body.elapse(body.constant(types.number, 10));
+                });
+                return block.finish();
+              }) as JitTranslate,
+            });
+            return { sync() {}, dispose: () => reg.dispose() };
+          },
+        },
+        { id: 'latch', model: latchModel, create: () => ({ sync() {}, dispose() {} }) },
+      ]);
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'mcu', type: 'mcu' },
+            { id: 'latch', type: 'latch' },
+          ],
+          nets: [
+            {
+              id: 'vdd',
+              voltage: 3.3,
+              pins: [
+                { instance: 'mcu', pin: 'vdd' },
+                { instance: 'latch', pin: 'vdd' },
+              ],
+            },
+            {
+              id: 'gnd',
+              voltage: 0,
+              pins: [
+                { instance: 'mcu', pin: 'gnd' },
+                { instance: 'latch', pin: 'gnd' },
+              ],
+            },
+            {
+              id: 'd0',
+              pins: [
+                { instance: 'mcu', pin: 'd0' },
+                { instance: 'latch', pin: 'd0' },
+              ],
+            },
+            {
+              id: 'le',
+              pins: [
+                { instance: 'mcu', pin: 'le' },
+                { instance: 'latch', pin: 'le' },
+              ],
+            },
+            {
+              id: 'aux',
+              pins: [
+                { instance: 'mcu', pin: 'aux' },
+                { instance: 'latch', pin: 'auxOut' },
+              ],
+            },
+          ],
+        },
+        { execution: 'throughput', wasmShards },
+      );
+      const instances = (board as unknown as { instances: readonly Instance[] }).instances;
+      return { board, mcu: instances[0]!, latch: instances[1]! };
+    };
+
+    const pureJs = runScenario(false, false);
+    const pureWasm = runScenario(false, true);
+    const nonCompJs = runScenario(true, false);
+    const nonCompWasm = runScenario(true, true);
+    try {
+      for (const b of [pureJs, pureWasm, nonCompJs, nonCompWasm]) b.board.runUntil(2_000);
+      expect([...pureWasm.mcu.states]).toEqual([...pureJs.mcu.states]);
+      expect([...pureWasm.latch.states]).toEqual([...pureJs.latch.states]);
+      expect(pureWasm.board.readPinSamples!()).toEqual(pureJs.board.readPinSamples!());
+      expect(directJitStats(pureWasm.mcu.jits[0]!)?.directCalls ?? 0).toBeGreaterThan(0);
+
+      const pureHost = pureWasm.board as unknown as JitRuntimeHost;
+      const pureLayout = buildMcuLayout(pureHost, pureWasm.mcu);
+      const pureBridge = createBoardWasmBridge(pureHost, pureWasm.mcu, pureLayout)!;
+      const pureDiag = wasmBridgeDiagnostics.get(pureBridge)!;
+      expect(pureDiag.compiledReactionCount).toBe(1);
+      expect(pureDiag.compiledReactionIndices).toContain(pureLayout.pins.get('le')!);
+
+      // Non-compilable unguarded reaction (contains writeIntent) must fall back safely with parity.
+      expect([...nonCompWasm.mcu.states]).toEqual([...nonCompJs.mcu.states]);
+      expect([...nonCompWasm.latch.states]).toEqual([...nonCompJs.latch.states]);
+      expect(nonCompWasm.board.readPinSamples!()).toEqual(nonCompJs.board.readPinSamples!());
+      const fbHost = nonCompWasm.board as unknown as JitRuntimeHost;
+      const fbLayout = buildMcuLayout(fbHost, nonCompWasm.mcu);
+      const fbBridge = createBoardWasmBridge(fbHost, nonCompWasm.mcu, fbLayout)!;
+      expect(wasmBridgeDiagnostics.get(fbBridge)!.compiledReactionCount).toBe(0);
+    } finally {
+      pureJs.board.dispose();
+      pureWasm.board.dispose();
+      nonCompJs.board.dispose();
+      nonCompWasm.board.dispose();
+    }
+  });
+
+  it('compiles dynamic readSample(pin).level in Wasm instructions/helpers and keeps fallback coherent (#446-A)', () => {
+    const mcuBuilder = createDeviceBuilder({ name: 'ReadSampleMcu' });
+    mcuBuilder.memory({ name: 'code', length: 16 });
+    mcuBuilder.state({ name: 'pc', type: types.number, initial: 0 });
+    mcuBuilder.state({ name: 'hiCount', type: types.number, initial: 0 });
+    mcuBuilder.state({ name: 'matchScore', type: types.number, initial: 0 });
+    mcuBuilder.state({ name: 'd0Score', type: types.number, initial: 0 });
+    mcuBuilder.state({ name: 'beforeWriteOk', type: types.number, initial: 0 });
+    mcuBuilder.state({ name: 'voltReads', type: types.number, initial: 0 });
+    mcuBuilder.pin({ name: 'vdd' });
+    mcuBuilder.pin({ name: 'gnd' });
+    mcuBuilder.pin({ name: 'btn', low: 0.8, high: 2.0 });
+    mcuBuilder.pin({ name: 'd0', low: 0.8, high: 2.0 });
+
+    // Native helper reading dynamic pin level via both `equal` and `match`.
+    mcuBuilder.fn(
+      {
+        name: 'readBtnEncoded',
+        params: [{ name: 'useMatch', type: types.bool }],
+        returns: types.number,
+      },
+      (body, { useMatch }) => {
+        const lvl = body.field(body.readSample('btn'), 'level');
+        body.if(
+          useMatch,
+          (yes) => {
+            yes.match(
+              lvl,
+              [
+                {
+                  pattern: types.logic.members.high,
+                  emit: (arm) => arm.returnValue(arm.constant(types.number, 2)),
+                },
+                {
+                  pattern: types.logic.members.low,
+                  emit: (arm) => arm.returnValue(arm.constant(types.number, 1)),
+                },
+              ],
+              (other) => other.returnValue(other.constant(types.number, 0)),
+            );
+          },
+          (no) => {
+            no.if(no.equal(types.logic, lvl, types.logic.members.high), (t) => {
+              t.returnValue(t.constant(types.number, 1));
+            });
+          },
+        );
+        body.returnValue(body.constant(types.number, 0));
+      },
+    );
+
+    const extBuilder = createDeviceBuilder({ name: 'BtnDriver' });
+    extBuilder.pin({ name: 'vdd' });
+    extBuilder.pin({ name: 'gnd' });
+    extBuilder.pin({ name: 'out', low: 0.8, high: 2.0 });
+    extBuilder.start((body) => {
+      body.loop((p) => {
+        p.writeIntent('out', p.combineIntents(p.resistor(p.pin('vdd'), 100)));
+        p.wait(p.constant(types.number, 35));
+        p.writeIntent('out', p.combineIntents(p.resistor(p.pin('gnd'), 100)));
+        p.wait(p.constant(types.number, 35));
+      });
+    });
+
+    const loadBuilder = createDeviceBuilder({ name: 'DummyLoad' });
+    loadBuilder.pin({ name: 'in', low: 0.8, high: 2.0 });
+    loadBuilder.state({ name: 'gate', type: types.number, initial: 0 });
+    loadBuilder.state({ name: 'seen', type: types.bool, initial: false });
+    loadBuilder.reaction(
+      {
+        name: 'keepLive',
+        sourcePath: ['gate'],
+        sourceType: types.number,
+        previous: 'prev',
+        current: 'curr',
+        captures: [],
+      },
+      {},
+      (body) => {
+        body.writeState(
+          'seen',
+          body.equal(
+            types.logic,
+            body.field(body.readSample('in'), 'level'),
+            types.logic.members.high,
+          ),
+        );
+      },
+    );
+
+    const mcuModel = mcuBuilder.finish();
+    const extModel = extBuilder.finish();
+    const loadModel = loadBuilder.finish();
+
+    const runCase = (wasmShards: boolean) => {
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create: (ctx) => {
+            const reg = ctx.attachJit({
+              entry: 'cpu',
+              code: 'code',
+              pc: 'pc',
+              translate: (({ pc }, block) => {
+                if (pc === 0) {
+                  // Instruction 0: drive `d0` high purely inside Wasm bridge.
+                  block.instruction({ pc: 0, nextPc: 1 }, (body) => {
+                    body.writeIntent('d0', body.combineIntents(body.resistor(body.pin('vdd'), 25)));
+                    body.elapse(body.constant(types.number, 10));
+                  });
+                } else if (pc === 1) {
+                  // Instruction 1: read bridge-updated `d0` sample BEFORE driving `d0` low, call `readBtnEncoded`
+                  // (`equal` & `match` on `btn`), drive `d0` low (deferred publish), and re-read `d0` in same cycle.
+                  block.instruction({ pc: 1, nextPc: 2 }, (body) => {
+                    const pre = body.field(body.readSample('d0'), 'level');
+                    body.if(body.equal(types.logic, pre, types.logic.members.high), (yes) => {
+                      yes.writeState(
+                        'beforeWriteOk',
+                        yes.add(
+                          yes.readState('beforeWriteOk', types.number),
+                          yes.constant(types.number, 1),
+                        ),
+                      );
+                    });
+                    const isHi = body.callValue('readBtnEncoded', types.number, false);
+                    body.writeState(
+                      'hiCount',
+                      body.add(body.readState('hiCount', types.number), isHi),
+                    );
+                    const code = body.callValue('readBtnEncoded', types.number, true);
+                    body.writeState(
+                      'matchScore',
+                      body.add(body.readState('matchScore', types.number), code),
+                    );
+                    body.writeIntent('d0', body.combineIntents(body.resistor(body.pin('gnd'), 25)));
+                    const sameCycle = body.field(body.readSample('d0'), 'level');
+                    body.if(body.equal(types.logic, sameCycle, types.logic.members.high), (yes) => {
+                      yes.writeState(
+                        'beforeWriteOk',
+                        yes.add(
+                          yes.readState('beforeWriteOk', types.number),
+                          yes.constant(types.number, 1),
+                        ),
+                      );
+                    });
+                    body.elapse(body.constant(types.number, 10));
+                  });
+                } else {
+                  // Instruction 2: read `d0` after elapse (now low) + JS fallback reading `.voltage`, then back to PC 0.
+                  block.instruction({ pc: 2, nextPc: 0 }, (body) => {
+                    const post = body.field(body.readSample('d0'), 'level');
+                    body.if(body.notEqual(types.logic, post, types.logic.members.high), (yes) => {
+                      yes.writeState(
+                        'd0Score',
+                        yes.add(
+                          yes.readState('d0Score', types.number),
+                          yes.constant(types.number, 1),
+                        ),
+                      );
+                    });
+                    const v = body.field(body.readSample('btn'), 'voltage');
+                    body.if(
+                      body.and(body.not(body.isNone(v)), (c) =>
+                        c.greaterThan(c.nonNull(v), c.constant(types.number, 1.5)),
+                      ),
+                      (yes) => {
+                        yes.writeState(
+                          'voltReads',
+                          yes.add(
+                            yes.readState('voltReads', types.number),
+                            yes.constant(types.number, 1),
+                          ),
+                        );
+                      },
+                    );
+                    body.elapse(body.constant(types.number, 10));
+                  });
+                }
+                return block.finish();
+              }) as JitTranslate,
+            });
+            return { sync() {}, dispose: () => reg.dispose() };
+          },
+        },
+        { id: 'ext', model: extModel, create: () => ({ sync() {}, dispose() {} }) },
+        { id: 'load', model: loadModel, create: () => ({ sync() {}, dispose() {} }) },
+      ]);
+
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'mcu', type: 'mcu' },
+            { id: 'ext', type: 'ext' },
+            { id: 'load', type: 'load' },
+          ],
+          nets: [
+            {
+              id: 'vdd',
+              voltage: 3.3,
+              pins: [
+                { instance: 'mcu', pin: 'vdd' },
+                { instance: 'ext', pin: 'vdd' },
+              ],
+            },
+            {
+              id: 'gnd',
+              voltage: 0,
+              pins: [
+                { instance: 'mcu', pin: 'gnd' },
+                { instance: 'ext', pin: 'gnd' },
+              ],
+            },
+            {
+              id: 'btnNet',
+              pins: [
+                { instance: 'mcu', pin: 'btn' },
+                { instance: 'ext', pin: 'out' },
+              ],
+            },
+            {
+              id: 'd0Net',
+              pins: [
+                { instance: 'mcu', pin: 'd0' },
+                { instance: 'load', pin: 'in' },
+              ],
+            },
+          ],
+        },
+        { execution: 'throughput', wasmShards },
+      );
+      const instances = (board as unknown as { instances: readonly Instance[] }).instances;
+      return { board, mcu: instances[0]! };
+    };
+
+    const js = runCase(false);
+    const wasm = runCase(true);
+    try {
+      js.board.runUntil(3_000);
+      wasm.board.runUntil(3_000);
+      expect([...wasm.mcu.states]).toEqual([...js.mcu.states]);
+      expect(wasm.board.readPinSamples!()).toEqual(js.board.readPinSamples!());
+      expect(wasm.mcu.states.get('hiCount') as number).toBeGreaterThan(0);
+      expect(wasm.mcu.states.get('beforeWriteOk') as number).toBeGreaterThan(0);
+      expect(wasm.mcu.states.get('d0Score') as number).toBeGreaterThan(0);
+      expect(wasm.mcu.states.get('voltReads')).toBe(wasm.mcu.states.get('hiCount'));
+
+      const jit = wasm.mcu.jits[0]!;
+      const wasmPcMap = (
+        jit.direct?.session as unknown as { wasmPcMap?: ReadonlyMap<number, unknown> } | undefined
+      )?.wasmPcMap;
+      expect(wasmPcMap).toBeDefined();
+      expect(wasmPcMap!.has(0)).toBe(true);
+      expect(wasmPcMap!.has(1)).toBe(true);
+      expect(wasmPcMap!.has(2)).toBe(false);
+      expect(directJitStats(jit)?.directCalls ?? 0).toBeGreaterThan(0);
+    } finally {
+      js.board.dispose();
+      wasm.board.dispose();
+    }
+  });
+
+  it('compiles 74HC573 derived + branch-bailout latch reaction and checks dynamic skipGuard in Wasm (#446-B)', () => {
+    const makeMcu = () => {
+      const b = createDeviceBuilder({ name: 'Hc573Mcu' });
+      b.memory({ name: 'code', length: 16 });
+      b.state({ name: 'pc', type: types.number, initial: 0 });
+      b.state({ name: 'phase', type: types.number, initial: 0 });
+      b.pin({ name: 'vdd' });
+      b.pin({ name: 'gnd' });
+      b.pin({ name: 'd0', low: 0.8, high: 2.0 });
+      b.pin({ name: 'le', low: 0.8, high: 2.0 });
+      b.pin({ name: 'qIn', low: 0.8, high: 2.0 });
+      return b.finish();
+    };
+
+    const makeLatch = () => {
+      const b = createDeviceBuilder({ name: 'Hc573Latch' });
+      b.pin({ name: 'd0', low: 0.8, high: 2.0 });
+      b.pin({ name: 'le', low: 0.8, high: 2.0 });
+      b.pin({ name: 'oe', low: 0.8, high: 2.0 });
+      b.pin({ name: 'q0' });
+      b.pin({ name: 'vdd' });
+      b.pin({ name: 'gnd' });
+      b.channel({
+        name: 'latch',
+        direction: 'output',
+        type: types.number,
+        capacity: 8,
+      });
+      b.state({ name: 'stored', type: types.number, initial: 0 });
+      b.state({ name: 'followState', type: types.number, initial: 0 });
+
+      b.pureFn(
+        {
+          name: 'bit',
+          params: [{ name: 'level', type: types.logic }],
+          returns: types.number,
+        },
+        (body, { level }) => {
+          body.if(body.equal(types.logic, level, types.logic.members.high), (y) => {
+            y.returnValue(y.constant(types.number, 1));
+          });
+          body.returnValue(body.constant(types.number, 0));
+        },
+      );
+
+      b.pureFn(
+        {
+          name: 'dataByte',
+          params: [],
+          returns: types.number,
+        },
+        (body) => {
+          body.returnValue(
+            body.callPureValue('bit', types.number, body.field(body.readSample('d0'), 'level')),
+          );
+        },
+      );
+
+      b.derived({ name: 'outputsEnabled', type: types.bool }, (body) => {
+        body.returnValue(
+          body.equal(
+            types.logic,
+            body.field(body.readSample('oe'), 'level'),
+            types.logic.members.low,
+          ),
+        );
+      });
+
+      b.derived({ name: 'inputs', type: types.number }, (body) => {
+        body.returnValue(body.callPureValue('dataByte', types.number));
+      });
+
+      b.fn({ name: 'publishQ', params: [] }, (body) => {
+        body.if(
+          body.not(body.readDerived('outputsEnabled', types.bool)),
+          (y) => {
+            y.writeIntent('q0', y.combineIntents());
+          },
+          (n) => {
+            n.if(
+              n.equal(
+                types.number,
+                n.readState('stored', types.number),
+                n.constant(types.number, 1),
+              ),
+              (hi) => {
+                hi.writeIntent('q0', hi.combineIntents(hi.resistor(hi.pin('vdd'), 25)));
+              },
+              (lo) => {
+                lo.writeIntent('q0', lo.combineIntents(lo.resistor(lo.pin('gnd'), 25)));
+              },
+            );
+          },
+        );
+      });
+
+      b.start((body) => {
+        body.send('latch', body.readState('stored', types.number));
+        body.call('publishQ');
+      });
+
+      b.on({ name: 'follow', sourcePath: ['followState'] }, (body) => {
+        body.if(
+          body.notEqual(
+            types.logic,
+            body.field(body.readSample('le'), 'level'),
+            types.logic.members.high,
+          ),
+          (y) => {
+            y.return();
+          },
+        );
+        const cur = body.readDerived('inputs', types.number);
+        body.if(body.notEqual(types.number, cur, body.readState('stored', types.number)), (y) => {
+          y.writeState('stored', cur);
+          y.send('latch', cur);
+          y.call('publishQ');
+        });
+      });
+
+      b.reaction(
+        {
+          name: 'follow0',
+          sourcePath: ['d0', 'sample', 'level'],
+          sourceType: types.logic,
+          previous: 'previous',
+          current: 'current',
+          captures: [],
+        },
+        {},
+        (body) => {
+          body.if(
+            body.notEqual(
+              types.logic,
+              body.field(body.readSample('le'), 'level'),
+              types.logic.members.high,
+            ),
+            (y) => {
+              y.return();
+            },
+          );
+          body.writeState(
+            'followState',
+            body.add(body.readState('followState', types.number), body.constant(types.number, 1)),
+          );
+        },
+      );
+
+      b.reaction(
+        {
+          name: 'latchEdge',
+          sourcePath: ['le', 'sample', 'level'],
+          sourceType: types.logic,
+          previous: 'previous',
+          current: 'current',
+          captures: [],
+        },
+        {},
+        (body, { previous, current }) => {
+          body.if(
+            body.and(body.equal(types.logic, current, types.logic.members.high), (r) =>
+              r.notEqual(types.logic, previous, types.logic.members.high),
+            ),
+            (y) => {
+              const value = y.readDerived('inputs', types.number);
+              y.if(y.notEqual(types.number, value, y.readState('stored', types.number)), (ch) => {
+                ch.writeState('stored', value);
+                ch.send('latch', value);
+                ch.call('publishQ');
+              });
+            },
+            (n) => {
+              n.if(
+                n.and(n.notEqual(types.logic, current, types.logic.members.high), (r) =>
+                  r.equal(types.logic, previous, types.logic.members.high),
+                ),
+                (y) => {
+                  const value = y.readDerived('inputs', types.number);
+                  y.if(
+                    y.notEqual(types.number, value, y.readState('stored', types.number)),
+                    (ch) => {
+                      ch.writeState('stored', value);
+                      ch.send('latch', value);
+                      ch.call('publishQ');
+                    },
+                  );
+                },
+              );
+            },
+          );
+        },
+      );
+
+      return b.finish();
+    };
+
+    const runCase = (wasmShards: boolean) => {
+      const mcuModel = makeMcu();
+      const latchModel = makeLatch();
+      const sent: unknown[] = [];
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create: (ctx) => {
+            const reg = ctx.attachJit({
+              entry: 'cpu',
+              code: 'code',
+              pc: 'pc',
+              translate: (({ pc }, block) => {
+                // Sequence across phases:
+                // 0: initialize d0=0, le=0
+                // 1..20: pulse le high/low while d0=0 (value === stored === 0 -> no bailout)
+                // 21: set d0=1 while le=0 (guarded follow0 skipped in Wasm)
+                // 22: pulse le=1 (value=1 !== stored=0 -> branch bailout -> q0=high, send(1))
+                // 23..40: drop le=0 and repeat pulses while d0=1 (value === stored === 1 -> no bailout)
+                // 41: raise le=1 (transparent), then 42: change d0=0 while le=1 (dynamic skipGuard -> follow0 runs)
+                // 43: drop le=0, hold
+                const nextPc = pc < 43 ? pc + 1 : 43;
+                block.instruction({ pc, nextPc }, (body) => {
+                  const gnd = body.combineIntents(body.resistor(body.pin('gnd'), 25));
+                  const vdd = body.combineIntents(body.resistor(body.pin('vdd'), 25));
+                  if (pc === 0) {
+                    body.writeIntent('d0', gnd);
+                    body.writeIntent('le', gnd);
+                  } else if (pc >= 1 && pc <= 20) {
+                    body.writeIntent('le', (pc & 1) === 1 ? vdd : gnd);
+                  } else if (pc === 21) {
+                    body.writeIntent('d0', vdd);
+                  } else if (pc === 22) {
+                    body.writeIntent('le', vdd);
+                  } else if (pc >= 23 && pc <= 40) {
+                    body.writeIntent('le', (pc & 1) === 1 ? gnd : vdd);
+                  } else if (pc === 41) {
+                    body.writeIntent('le', vdd);
+                  } else if (pc === 42) {
+                    body.writeIntent('d0', gnd);
+                  } else {
+                    body.writeIntent('le', gnd);
+                  }
+                  body.writeState('phase', body.constant(types.number, pc));
+                  body.elapse(body.constant(types.number, 10));
+                });
+                return block.finish();
+              }) as JitTranslate,
+            });
+            return { sync() {}, dispose: () => reg.dispose() };
+          },
+        },
+        {
+          id: 'latch',
+          model: latchModel,
+          create: () => ({
+            sync: (batch) => {
+              for (const msg of batch.outputs.latch ?? []) sent.push(msg.value);
+            },
+            dispose() {},
+          }),
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'mcu', type: 'mcu' },
+            { id: 'latch', type: 'latch' },
+          ],
+          nets: [
+            {
+              id: 'vdd',
+              voltage: 3.3,
+              pins: [
+                { instance: 'mcu', pin: 'vdd' },
+                { instance: 'latch', pin: 'vdd' },
+              ],
+            },
+            {
+              id: 'gnd',
+              voltage: 0,
+              pins: [
+                { instance: 'mcu', pin: 'gnd' },
+                { instance: 'latch', pin: 'gnd' },
+                { instance: 'latch', pin: 'oe' },
+              ],
+            },
+            {
+              id: 'd0',
+              pins: [
+                { instance: 'mcu', pin: 'd0' },
+                { instance: 'latch', pin: 'd0' },
+              ],
+            },
+            {
+              id: 'le',
+              pins: [
+                { instance: 'mcu', pin: 'le' },
+                { instance: 'latch', pin: 'le' },
+              ],
+            },
+            {
+              id: 'q0',
+              pins: [
+                { instance: 'mcu', pin: 'qIn' },
+                { instance: 'latch', pin: 'q0' },
+              ],
+            },
+          ],
+        },
+        { execution: 'throughput', wasmShards },
+      );
+      const instances = (board as unknown as { instances: readonly Instance[] }).instances;
+      return { board, mcu: instances[0]!, latch: instances[1]!, sent };
+    };
+
+    const js = runCase(false);
+    const wasm = runCase(true);
+    try {
+      js.board.runUntil(230);
+      wasm.board.runUntil(230);
+      expect([...wasm.mcu.states]).toEqual([...js.mcu.states]);
+      expect([...wasm.latch.states]).toEqual([...js.latch.states]);
+      expect(wasm.sent).toEqual([0, 1]);
+      expect(wasm.sent).toEqual(js.sent);
+
+      js.board.runUntil(600);
+      wasm.board.runUntil(600);
+      expect([...wasm.mcu.states]).toEqual([...js.mcu.states]);
+      expect([...wasm.latch.states]).toEqual([...js.latch.states]);
+      expect(wasm.board.readPinSamples!()).toEqual(js.board.readPinSamples!());
+      expect(wasm.sent).toEqual([0, 1, 0]);
+      expect(wasm.sent).toEqual(js.sent);
+
+      const host = wasm.board as unknown as JitRuntimeHost;
+      const layout = buildMcuLayout(host, wasm.mcu);
+      const bridge = createBoardWasmBridge(host, wasm.mcu, layout)!;
+      const diag = wasmBridgeDiagnostics.get(bridge)!;
+      expect(diag.compiledReactionIndices).toContain(layout.pins.get('le')!);
+    } finally {
+      js.board.dispose();
+      wasm.board.dispose();
+    }
+  });
+
+  it('settles zero-duration redirect fused writes via Wasm bridge and falls back cleanly on bailout (#446-B)', () => {
+    const mcuModel = (() => {
+      const b = createDeviceBuilder({ name: 'ZeroDurHc573Mcu' });
+      b.memory({ name: 'code', length: 16 });
+      b.state({ name: 'pc', type: types.number, initial: 0 });
+      b.state({ name: 'rounds', type: types.number, initial: 0 });
+      b.pin({ name: 'vdd' });
+      b.pin({ name: 'gnd' });
+      b.pin({ name: 'd0', low: 0.8, high: 2.0 });
+      b.pin({ name: 'le', low: 0.8, high: 2.0 });
+      b.pin({ name: 'qIn', low: 0.8, high: 2.0 });
+      return b.finish();
+    })();
+
+    const latchModel = (() => {
+      const b = createDeviceBuilder({ name: 'ZeroDurHc573Latch' });
+      b.pin({ name: 'd0', low: 0.8, high: 2.0 });
+      b.pin({ name: 'le', low: 0.8, high: 2.0 });
+      b.pin({ name: 'oe', low: 0.8, high: 2.0 });
+      b.pin({ name: 'q0' });
+      b.pin({ name: 'vdd' });
+      b.pin({ name: 'gnd' });
+      b.channel({ name: 'latch', direction: 'output', type: types.number, capacity: 8 });
+      b.state({ name: 'stored', type: types.number, initial: 0 });
+      b.state({ name: 'checks', type: types.number, initial: 0 });
+
+      b.derived({ name: 'inputs', type: types.number }, (body) => {
+        body.if(
+          body.equal(
+            types.logic,
+            body.field(body.readSample('d0'), 'level'),
+            types.logic.members.high,
+          ),
+          (y) => y.returnValue(y.constant(types.number, 1)),
+        );
+        body.returnValue(body.constant(types.number, 0));
+      });
+
+      b.fn({ name: 'publishQ', params: [] }, (body) => {
+        body.if(
+          body.equal(
+            types.number,
+            body.readState('stored', types.number),
+            body.constant(types.number, 1),
+          ),
+          (hi) => hi.writeIntent('q0', hi.combineIntents(hi.resistor(hi.pin('vdd'), 25))),
+          (lo) => lo.writeIntent('q0', lo.combineIntents(lo.resistor(lo.pin('gnd'), 25))),
+        );
+      });
+
+      b.start((body) => {
+        body.send('latch', body.readState('stored', types.number));
+        body.call('publishQ');
+      });
+
+      b.reaction(
+        {
+          name: 'latchEdge',
+          sourcePath: ['le', 'sample', 'level'],
+          sourceType: types.logic,
+          previous: 'previous',
+          current: 'current',
+          captures: [],
+        },
+        {},
+        (body, { previous, current }) => {
+          body.writeState(
+            'checks',
+            body.add(body.readState('checks', types.number), body.constant(types.number, 1)),
+          );
+          body.if(
+            body.and(body.equal(types.logic, current, types.logic.members.high), (r) =>
+              r.notEqual(types.logic, previous, types.logic.members.high),
+            ),
+            (y) => {
+              const v = y.readDerived('inputs', types.number);
+              y.if(y.notEqual(types.number, v, y.readState('stored', types.number)), (ch) => {
+                ch.writeState('stored', v);
+                ch.send('latch', v);
+                ch.call('publishQ');
+              });
+            },
+          );
+        },
+      );
+
+      return b.finish();
+    })();
+
+    const runCase = (wasmShards: boolean) => {
+      const sent: unknown[] = [];
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create: (ctx) => {
+            const reg = ctx.attachJit({
+              entry: 'cpu',
+              code: 'code',
+              pc: 'pc',
+              translate: (({ pc }, block) => {
+                // pc 0: initialize d0=0, le=0 (10ps)
+                // pc 1: toggle le=1 with zero-duration redirect(2, 0) (non-bailout: d0 === stored === 0)
+                // pc 2: drop le=0 (10ps), increment rounds; on round 5 set d0=1 -> round 6 bails out at pc 1!
+                if (pc === 0) {
+                  block.instruction({ pc, nextPc: 1 }, (body) => {
+                    const gnd = body.combineIntents(body.resistor(body.pin('gnd'), 25));
+                    body.writeIntent('d0', gnd);
+                    body.writeIntent('le', gnd);
+                    body.elapse(body.constant(types.number, 10));
+                  });
+                } else if (pc === 1) {
+                  block.instruction({ pc, nextPc: 2 }, (body) => {
+                    const vdd = body.combineIntents(body.resistor(body.pin('vdd'), 25));
+                    body.writeIntent('le', vdd);
+                    body.redirect(body.constant(types.number, 2), body.constant(types.number, 0));
+                  });
+                } else {
+                  block.instruction({ pc: 2, nextPc: 1 }, (body) => {
+                    const gnd = body.combineIntents(body.resistor(body.pin('gnd'), 25));
+                    const vdd = body.combineIntents(body.resistor(body.pin('vdd'), 25));
+                    const nextRound = body.add(
+                      body.readState('rounds', types.number),
+                      body.constant(types.number, 1),
+                    );
+                    body.writeState('rounds', nextRound);
+                    body.writeIntent('le', gnd);
+                    body.if(
+                      body.equal(types.number, nextRound, body.constant(types.number, 5)),
+                      (y) => y.writeIntent('d0', vdd),
+                    );
+                    body.elapse(body.constant(types.number, 10));
+                  });
+                }
+                return block.finish();
+              }) as JitTranslate,
+            });
+            return { sync() {}, dispose: () => reg.dispose() };
+          },
+        },
+        {
+          id: 'latch',
+          model: latchModel,
+          create: () => ({
+            sync: (batch) => {
+              for (const msg of batch.outputs.latch ?? []) sent.push(msg.value);
+            },
+            dispose() {},
+          }),
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'mcu', type: 'mcu' },
+            { id: 'latch', type: 'latch' },
+          ],
+          nets: [
+            {
+              id: 'vdd',
+              voltage: 3.3,
+              pins: [
+                { instance: 'mcu', pin: 'vdd' },
+                { instance: 'latch', pin: 'vdd' },
+              ],
+            },
+            {
+              id: 'gnd',
+              voltage: 0,
+              pins: [
+                { instance: 'mcu', pin: 'gnd' },
+                { instance: 'latch', pin: 'gnd' },
+                { instance: 'latch', pin: 'oe' },
+              ],
+            },
+            {
+              id: 'd0',
+              pins: [
+                { instance: 'mcu', pin: 'd0' },
+                { instance: 'latch', pin: 'd0' },
+              ],
+            },
+            {
+              id: 'le',
+              pins: [
+                { instance: 'mcu', pin: 'le' },
+                { instance: 'latch', pin: 'le' },
+              ],
+            },
+            {
+              id: 'q0',
+              pins: [
+                { instance: 'mcu', pin: 'qIn' },
+                { instance: 'latch', pin: 'q0' },
+              ],
+            },
+          ],
+        },
+        { execution: 'throughput', wasmShards },
+      );
+      const instances = (board as unknown as { instances: readonly Instance[] }).instances;
+      return { board, mcu: instances[0]!, latch: instances[1]!, sent };
+    };
+
+    const js = runCase(false);
+    const wasm = runCase(true);
+    try {
+      js.board.runUntil(200);
+      wasm.board.runUntil(200);
+      expect([...wasm.mcu.states]).toEqual([...js.mcu.states]);
+      expect([...wasm.latch.states]).toEqual([...js.latch.states]);
+      expect(wasm.board.readPinSamples!()).toEqual(js.board.readPinSamples!());
+      expect(wasm.sent).toEqual([0, 1]);
+      expect(wasm.sent).toEqual(js.sent);
+      expect(wasm.latch.states.get('checks') as number).toBeGreaterThanOrEqual(30);
+    } finally {
+      js.board.dispose();
+      wasm.board.dispose();
+    }
+  });
+
+  it('never routes threshold-mismatched tracked switched-net pins through stale extPins (#446-B)', () => {
+    const mcuModel = (() => {
+      const b = createDeviceBuilder({ name: 'McuMismatchedThreshold' });
+      b.memory({ name: 'code', length: 16 });
+      b.state({ name: 'pc', type: types.number, initial: 0 });
+      b.state({ name: 'rounds', type: types.number, initial: 0 });
+      b.pin({ name: 'vdd' });
+      b.pin({ name: 'gnd' });
+      b.pin({ name: 'd0', low: 0.8, high: 2.0 });
+      b.pin({ name: 'le', low: 0.8, high: 2.0 });
+      return b.finish();
+    })();
+
+    const peerModel = (() => {
+      const b = createDeviceBuilder({ name: 'BusObserverPeer' });
+      b.pin({ name: 'p', low: 0.8, high: 2.0 });
+      b.derived({ name: 'pLevel', type: types.logic }, (body) => {
+        body.returnValue(body.field(body.readSample('p'), 'level'));
+      });
+      return b.finish();
+    })();
+
+    const latchModel = (() => {
+      const b = createDeviceBuilder({ name: 'LatchDifferentThreshold' });
+      b.pin({ name: 'le', low: 0.8, high: 2.0 });
+      // Intentionally different threshold from peerModel.p so it cannot alias pinSlotToMcuSource on a 3-pin net.
+      b.pin({ name: 'd0', low: 1.0, high: 2.2 });
+      b.state({ name: 'stored', type: types.number, initial: -1 });
+      b.state({ name: 'checks', type: types.number, initial: 0 });
+      b.reaction(
+        {
+          name: 'onLeChange',
+          sourcePath: ['le', 'sample', 'level'],
+          sourceType: types.logic,
+          previous: 'previous',
+          current: 'current',
+          captures: [],
+        },
+        {},
+        (body, { current }) => {
+          body.writeState(
+            'checks',
+            body.add(body.readState('checks', types.number), body.constant(types.number, 1)),
+          );
+          body.if(body.equal(types.logic, current, types.logic.members.high), (yes) => {
+            yes.writeState(
+              'stored',
+              yes.select(
+                types.number,
+                yes.equal(
+                  types.logic,
+                  yes.field(yes.readSample('d0'), 'level'),
+                  types.logic.members.high,
+                ),
+                (h) => h.constant(types.number, 1),
+                (l) => l.constant(types.number, 0),
+              ),
+            );
+          });
+        },
+      );
+      return b.finish();
+    })();
+
+    const runCase = (wasmShards: boolean) => {
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create: (ctx) => {
+            const reg = ctx.attachJit({
+              entry: 'cpu',
+              code: 'code',
+              pc: 'pc',
+              translate: (({ pc }, block) => {
+                // Alternate d0 high/low before raising le=1 each round inside Wasm.
+                if (pc === 0) {
+                  block.instruction({ pc: 0, nextPc: 1 }, (body) => {
+                    const gnd = body.combineIntents(body.resistor(body.pin('gnd'), 25));
+                    const vdd = body.combineIntents(body.resistor(body.pin('vdd'), 25));
+                    const r = body.readState('rounds', types.number);
+                    body.writeIntent('le', gnd);
+                    body.if(
+                      body.equal(
+                        types.number,
+                        body.remainder(r, body.constant(types.number, 2)),
+                        body.constant(types.number, 0),
+                      ),
+                      (even) => even.writeIntent('d0', vdd),
+                      (odd) => odd.writeIntent('d0', gnd),
+                    );
+                    body.elapse(body.constant(types.number, 10));
+                  });
+                } else {
+                  block.instruction({ pc: 1, nextPc: 0 }, (body) => {
+                    const vdd = body.combineIntents(body.resistor(body.pin('vdd'), 25));
+                    body.writeIntent('le', vdd);
+                    body.writeState(
+                      'rounds',
+                      body.add(
+                        body.readState('rounds', types.number),
+                        body.constant(types.number, 1),
+                      ),
+                    );
+                    body.elapse(body.constant(types.number, 10));
+                  });
+                }
+                return block.finish();
+              }) as JitTranslate,
+            });
+            return { sync() {}, dispose: () => reg.dispose() };
+          },
+        },
+        { id: 'peer', model: peerModel, create: () => ({ sync() {}, dispose() {} }) },
+        { id: 'latch', model: latchModel, create: () => ({ sync() {}, dispose() {} }) },
+      ]);
+
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'mcu', type: 'mcu' },
+            { id: 'peerA', type: 'peer' },
+            { id: 'latch', type: 'latch' },
+          ],
+          nets: [
+            { id: 'vdd', voltage: 3.3, pins: [{ instance: 'mcu', pin: 'vdd' }] },
+            { id: 'gnd', voltage: 0, pins: [{ instance: 'mcu', pin: 'gnd' }] },
+            {
+              id: 'd0',
+              pins: [
+                { instance: 'mcu', pin: 'd0' },
+                { instance: 'peerA', pin: 'p' },
+                { instance: 'latch', pin: 'd0' },
+              ],
+            },
+            {
+              id: 'le',
+              pins: [
+                { instance: 'mcu', pin: 'le' },
+                { instance: 'latch', pin: 'le' },
+              ],
+            },
+          ],
+        },
+        { execution: 'throughput', wasmShards },
+      );
+      const instances = (board as unknown as { instances: readonly Instance[] }).instances;
+      return { board, mcu: instances[0]!, latch: instances[2]! };
+    };
+
+    const js = runCase(false);
+    const wasm = runCase(true);
+    try {
+      // Check parity across even (d0=1 -> stored=1) and odd (d0=0 -> stored=0) cycles.
+      js.board.runUntil(210);
+      wasm.board.runUntil(210);
+      expect([...wasm.mcu.states]).toEqual([...js.mcu.states]);
+      expect([...wasm.latch.states]).toEqual([...js.latch.states]);
+      expect(wasm.board.readPinSamples!()).toEqual(js.board.readPinSamples!());
+
+      js.board.runUntil(230);
+      wasm.board.runUntil(230);
+      expect([...wasm.mcu.states]).toEqual([...js.mcu.states]);
+      expect([...wasm.latch.states]).toEqual([...js.latch.states]);
+      expect(wasm.board.readPinSamples!()).toEqual(js.board.readPinSamples!());
+      expect(wasm.latch.states.get('checks') as number).toBeGreaterThanOrEqual(20);
+    } finally {
       js.board.dispose();
       wasm.board.dispose();
     }

@@ -27,6 +27,7 @@ export interface PinEffectCallbacks {
   onReadPin(pin: string | null): void;
   onWritePin(pin: string | null, targets: IntentPinTargets): void;
   onCall?(name: string): void;
+  onReadDerived?(name: string): void;
   onWriteState?(name: string): void;
   onWriteMemory?(name: string | null): void;
   onSideEffect?(): void;
@@ -238,6 +239,9 @@ export function scanRegionPinEffects(region: RegionIR, callbacks: PinEffectCallb
         callbacks.onWritePin(op.pin.kind === 'pin' ? op.pin.name : null, targets);
         return;
       }
+      case 'read':
+        if (op.resource === 'derived') callbacks.onReadDerived?.(op.name);
+        return;
       case 'write':
         callbacks.onWriteState?.(op.name);
         return;

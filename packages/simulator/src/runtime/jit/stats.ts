@@ -529,6 +529,7 @@ export interface JitRuntimeHost extends Pick<
   | 'hasParkedOscillators'
   | 'touchPinIntent'
   | 'wakeAllParkedOscillators'
+  | 'deferredSampleMask'
   | 'ensurePinFresh'
 > {
   time: number;

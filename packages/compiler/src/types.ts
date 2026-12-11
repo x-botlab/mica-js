@@ -265,6 +265,7 @@ export interface DirectJitPinSample {
 export interface WasmSwitchedBridge {
   readonly writePinWasm: (pinIdx: number, handle: number, singleWrite: number) => number;
   readonly settleFusedWasm: (time: number) => number;
+  readPinLevel?(pinIdx: number): number;
   syncIn(frame: DirectJitFrame, shardKey?: object): boolean;
   flushOut(frame?: DirectJitFrame, invalidateSync?: boolean): void;
   learnPinHandle(pinIdx: number, handle: number, intentObj: unknown, shardKey?: object): void;
@@ -412,6 +413,8 @@ export interface DirectJitFrame {
   ) => void;
   /** Optional prebound pin objects indexed by `DirectJitBinding.pins`. */
   readonly pins?: readonly { readonly sample: unknown }[];
+  /** Optional bridge-aware pin level reader used by compiled Wasm shards (`-1` if invalid). */
+  readPinLevel?(pinIdx: number): number;
   /** Optional per-frame cache for constant resistor intents. */
   resistors?: unknown[];
   /** Optional prebound pin-intent writer indexed by `DirectJitBinding.pins`. */
