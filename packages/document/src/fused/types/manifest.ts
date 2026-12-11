@@ -147,6 +147,8 @@ export interface UnifiedDeviceManifest {
   /** Reference designator prefix; defaults to `U`. */
   readonly designatorPrefix?: string;
   readonly entries?: UnifiedDeviceEntries;
+  /** Package-root relative static GLB for a locked release's device preview. */
+  readonly preview3d?: { readonly src: string };
   readonly properties?: Readonly<Record<string, DevicePropertyDescriptor>>;
   readonly pins?: Readonly<Record<string, PinDeclaration>>;
   readonly model?: ModelDefinition;

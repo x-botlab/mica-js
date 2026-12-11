@@ -418,6 +418,28 @@ dist/
 
 任一文件与 `release.json` 记录的大小或 `sha256` 不符、文件缺失，或 `outDir` 没有 `release.json` 时，命令直接失败且不写出 ZIP。默认输出到工程根目录的 `<publisher>-<name>-<version>.zip`，可用 `--out` 改路径；成功时输出一行 `mica pack: <绝对路径>`。
 
+### 3D 器件封面与交互预览
+
+`mica build` 使用器件清单的 `icon` 作为列表封面。声明了 `entries.view3d` 且省略 `icon` 时，构建工具从默认姿态生成透明的 `preview/cover.png`，并将其写入产物的 `package.json` 的 `icon` 字段。自动提取在可信作者的构建环境执行 `view3d.create(ctx)`，使用默认属性和部件姿态，保留基础色贴图与 UV。生成图为 512 × 512，最多 50 KiB。生成失败时构建报错，作者可提供符合既有规则的 PNG 或自包含静态 SVG。
+
+列表使用发布包的 `icon`，旧发布缺少图标时使用宿主的通用图标。详情页可选用交互模型。将专用低模放进 `sourceDir`，并在作者的 `package.json` 声明 `"preview3d": { "src": "preview-low.glb" }`。`release.json.files` 记录图标和交互模型的大小和摘要。
+
+交互模型使用带内嵌资源的 GLB 2.0，支持静态三角网格和 PNG/JPEG 基础色贴图。每个模型最多 **640 KiB、12,000 个三角面、32 个网格图元和 4 张贴图**，贴图最长边为 **512 px**。超限时可合并材质、减面或缩小贴图，重试 `mica build`。
+
+宿主使用 `@mica-js/sdk/view3d` 的 `discoverDevicePreview(registry, lock)` 获取 3D 能力和预览元数据。`readDevicePreview(registry, lock)` 返回校验后的 GLB，无预览返回 `undefined`，声明的资源损坏时抛出 `DevicePreviewError`。同一个 `DeviceLock` 用于放置器件。
+
+```ts
+import { readDevicePreview } from '@mica-js/sdk/view3d';
+import { createDevicePreviewViewport } from '@mica-js/editor/device-preview';
+
+const bytes = await readDevicePreview(registry, lock);
+if (bytes !== undefined) {
+  const viewport = await createDevicePreviewViewport(container, bytes, { signal });
+  resetButton.onclick = () => viewport.resetView();
+  // 切换版本或卸载时取消 signal，或调用 viewport.dispose()。
+}
+```
+
 ## 统一器件无头运行
 
 `@mica-js/sdk/fused` 的 `createHeadlessRuntime({ document, registry, loadModule, step })` 使用正式电气求解器运行 `.sch v2`。`registry` 提供锁定包的文件表与字节；准备阶段校验身份、文件摘要、清单、拓扑及模型 IR 后，才创建模型。`loadModule` 接收已校验的包读取接口与模型入口路径，返回该模块的导出。

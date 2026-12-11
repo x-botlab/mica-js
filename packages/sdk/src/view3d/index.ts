@@ -44,4 +44,7 @@ export type {
 } from './physics.js';
 export type { View3DDanglingEndpoint } from './registration.js';
 export { createView3DSession, View3DError } from './session.js';
+export { DEVICE_PREVIEW_LIMITS, validateDevicePreviewGlb } from './preview-glb.js';
+export { DevicePreviewError, discoverDevicePreview, readDevicePreview } from './preview.js';
+export type { DevicePreviewInfo } from './preview.js';
 export type * from './types.js';

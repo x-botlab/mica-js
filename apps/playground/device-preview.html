@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>器件 3D 预览</title>
+    <style>
+      body {
+        max-width: 44rem;
+        margin: 2rem auto;
+        padding: 0 1rem;
+        font-family: system-ui, sans-serif;
+      }
+      #model {
+        height: min(55vh, 25rem);
+        background: #e5edf5;
+        border-radius: 0.5rem;
+      }
+      #status {
+        min-height: 1.5em;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>器件 3D 预览</h1>
+      <label for="release">发布版本</label>
+      <select id="release"></select>
+      <button id="reset" type="button" disabled>重置视角</button>
+      <p>拖动旋转，滚轮缩放。</p>
+      <div id="model"></div>
+      <p id="status" role="status">正在读取发布列表…</p>
+    </main>
+    <script type="module" src="/src/device-preview-demo.ts"></script>
+  </body>
+</html>
