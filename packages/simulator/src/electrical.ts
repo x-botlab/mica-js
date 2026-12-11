@@ -97,9 +97,12 @@ export interface ElectricalDeferral {
     canDefer: (affected: readonly number[]) => boolean,
     onDefer: (slot: number, affected: readonly number[]) => void,
     flushDeferred: () => void,
+    deferLeaves?: boolean,
   ): void;
   solveSlotOrDefer(slot: number): void;
   solveBatchOrDefer(slots: ArrayLike<number>, length: number): void;
+  flushDeferredSlots(slots: ArrayLike<number>, length: number): void;
+  affectedSlots(slot: number): readonly number[] | undefined;
 }
 
 export interface ElectricalNetwork {
@@ -681,7 +684,7 @@ interface IslandPlan {
   readonly outputPinSlots: readonly number[];
   readonly outputPins: readonly ElectricalPin[];
   readonly outputNodeIndex: readonly number[];
-  readonly lut: IslandLutEntry[];
+  lut: IslandLutEntry[];
   lutCursor: number;
 }
 
@@ -1327,8 +1330,22 @@ export function createElectricalNetwork(
   const replacedEdges: Edge[] = [];
   const seenSlots = new Int32Array(pins.length);
   let seenStamp = 0;
-  /** Only the matrix partition is out of date; component arrays and buckets stay valid. */
-  let blocksStale = false;
+  /** Fast paths commit edges without rebinding the corresponding prepared blocks. */
+  let staleBlockMarks = new Uint8Array(0);
+  let anyBlockStale = false;
+  let forceFullRebuild = false;
+  const markSlotStale = (slot: number): void => {
+    const blocks = prepared?.edgeBlocks[slot];
+    if (blocks === undefined || blocks.length === 0) {
+      forceFullRebuild = true;
+      return;
+    }
+    for (let i = 0; i < blocks.length; i++) {
+      const index = blocks[i];
+      if (index !== undefined) staleBlockMarks[index] = 1;
+    }
+    anyBlockStale = true;
+  };
   const syncDegrees = (previous: readonly Edge[], next: readonly Edge[]): void => {
     for (const edge of previous) {
       if (next.indexOf(edge) === -1) {
@@ -1370,6 +1387,8 @@ export function createElectricalNetwork(
   /** Last topology check for the single-slot entry, independent of intent identity. */
   const leafEpochs = new Int32Array(pins.length);
   const eagerSlots = new Int32Array(pins.length);
+  const deferredSlots: number[] = [];
+  const deferredOutputs: (readonly number[])[] = [];
   let leafEpoch = 1;
   const leafSlots: number[] = [];
   const leafIntents: (readonly ResistorBranch[])[] = [];
@@ -1399,9 +1418,29 @@ export function createElectricalNetwork(
   const islandBatchEntries: IslandLutEntry[] = [];
   const islandPendingLutCommit: number[] = [];
   const rebuildIslands = (): void => {
-    islandPartition = buildMicroIslands(pins, nodes, nodeSlots, pinNodes, pinEdges);
-    if (islandSeenMarks.length < islandPartition.islands.length) {
-      islandSeenMarks = new Int32Array(islandPartition.islands.length);
+    const oldIslands = islandPartition?.islands;
+    const next = buildMicroIslands(pins, nodes, nodeSlots, pinNodes, pinEdges);
+    if (oldIslands !== undefined && oldIslands.length !== 0) {
+      // Islands have disjoint unknown nodes, so the first unknown identifies a candidate.
+      const byFirstUnknown = new Map<number, IslandPlan>();
+      for (const island of oldIslands) byFirstUnknown.set(island.u0, island);
+      for (const island of next.islands) {
+        const old = byFirstUnknown.get(island.u0);
+        if (
+          old === undefined ||
+          old.unknownCount !== island.unknownCount ||
+          old.memberPinSlots.length !== island.memberPinSlots.length ||
+          !island.unknownNodes.every((node, index) => node === old.unknownNodes[index]) ||
+          !island.memberPinSlots.every((slot, index) => slot === old.memberPinSlots[index])
+        )
+          continue;
+        island.lut = old.lut;
+        island.lutCursor = old.lutCursor;
+      }
+    }
+    islandPartition = next;
+    if (islandSeenMarks.length < next.islands.length) {
+      islandSeenMarks = new Int32Array(next.islands.length);
       islandSeenStamp = 0;
     }
   };
@@ -1544,6 +1583,20 @@ export function createElectricalNetwork(
     }
     return undefined;
   };
+  const findLeafPlan = (
+    slot: number,
+    intent: readonly ResistorBranch[],
+  ): LeafPropagation | undefined => {
+    if (leafEpochs[slot] === leafEpoch) {
+      const plans = leafPlans[slot]!;
+      const first = plans[0]!;
+      const cached = first.intent === intent ? first : plans[1];
+      if (cached?.intent === intent) return cached;
+    }
+    const plan = matchLeaf(slot, intent);
+    if (plan !== undefined) leafEpochs[slot] = leafEpoch;
+    return plan;
+  };
   /**
    * Appends one changed slot. A whole corrected batch is ordered once, after collecting,
    * so each leaf contributes its pins without paying for an insertion pass per pin.
@@ -1591,6 +1644,7 @@ export function createElectricalNetwork(
     publishedVoltages[pinNodes[slot]!] = voltage;
     intents[slot] = intent;
     pinEdges[slot] = edges;
+    markSlotStale(slot);
     if (precomputedHash !== undefined) {
       const previous = pinHashes[slot]!;
       if (precomputedHash !== previous) {
@@ -1601,9 +1655,6 @@ export function createElectricalNetwork(
     } else setPinHash(slot, edges);
   };
   const finishLeaf = (): void => {
-    // The general solver can rebuild the partition from the committed edges without
-    // discarding the admitted graphs or the numerical cache.
-    blocksStale = true;
     statistics.solves++;
     statistics.leafPropagations++;
   };
@@ -1638,6 +1689,7 @@ export function createElectricalNetwork(
     }
     intents[slot] = intent;
     pinEdges[slot] = plan.edges;
+    markSlotStale(slot);
     const previousHash = pinHashes[slot]!;
     if (edgeHash !== previousHash) {
       pinHashes[slot] = edgeHash;
@@ -1749,13 +1801,13 @@ export function createElectricalNetwork(
     island: IslandPlan,
     intent: readonly ResistorBranch[],
   ): boolean => {
-    const pin = pins[slot]!;
     const nodeIslands = islandPartition!.nodeIslands;
     for (let index = 0; index < intent.length; index++) {
       const branch = intent[index]!;
-      if (!validResistance(branch.resistance))
-        validateResistance(branch.resistance, pinLocation(pin));
-      const to = pinNodes[requireEndpoint(branch.to, pin)]!;
+      if (!validResistance(branch.resistance)) return false;
+      const endpoint = pinSlots.get(branch.to);
+      if (endpoint === undefined) return false;
+      const to = pinNodes[endpoint]!;
       if (nodes[to]!.reference === undefined && nodeIslands[to] !== island) return false;
     }
     return true;
@@ -1875,6 +1927,7 @@ export function createElectricalNetwork(
       syncDegrees(pinEdges[m]!, edges);
       intents[m] = intent;
       pinEdges[m] = edges;
+      markSlotStale(m);
       setPinHashValue(m, entry.hashesByMember[j]!);
     }
   };
@@ -1899,45 +1952,29 @@ export function createElectricalNetwork(
     if (computed === undefined) return false;
     changedCount = 0;
     commitIslandEntry(island, computed.entry, computed.admit);
-    blocksStale = true;
     statistics.solves++;
     return true;
   };
-  const solveIslandBatch = (slots: ArrayLike<number>, length: number): boolean => {
-    if (islandPartition === undefined) return false;
-    const pinIslands = islandPartition.pinIslands;
-    if (++islandSeenStamp === 0x7fffffff) {
-      islandSeenMarks.fill(0);
-      islandSeenStamp = 1;
+  const solveIslandBatch = (leafCount: number): boolean => {
+    // A current leaf can still belong to an older island partition. In that case the
+    // island calculation would read and publish the leaf too, so solve them together.
+    for (let i = 0; i < leafCount; i++) {
+      const island = islandPartition!.pinIslands[leafSlots[i]!];
+      if (island !== undefined && islandSeenMarks[island.id] === islandSeenStamp) return false;
     }
-    const stamp = islandSeenStamp;
-    islandDirtyPlans.length = 0;
     islandBatchEntries.length = 0;
     islandPendingLutCommit.length = 0;
-    const slotStamp = nextStamp();
-    for (let position = 0; position < length; position++) {
-      const slot = slots[position]!;
-      if (seenSlots[slot] === slotStamp) continue;
-      seenSlots[slot] = slotStamp;
-      const intent = pins[slot]!.intent;
-      if (intent === intents[slot]) continue;
-      const island = pinIslands[slot];
-      if (island === undefined) return false;
-      if (!validateIslandSlot(slot, island, intent)) return false;
-      if (isLeafShapeSwitch(slot, intent)) return false;
-      if (islandSeenMarks[island.id] !== stamp) {
-        islandSeenMarks[island.id] = stamp;
-        islandDirtyPlans.push(island);
-      }
-    }
-    if (islandDirtyPlans.length === 0) return false;
     for (let i = 0; i < islandDirtyPlans.length; i++) {
       const computed = computeIslandEntry(islandDirtyPlans[i]!);
       if (computed === undefined) return false;
       islandBatchEntries.push(computed.entry);
       islandPendingLutCommit.push(computed.admit ? 1 : 0);
     }
-    changedCount = 0;
+    if (leafCount > 0) applyLeaf(leafCount);
+    else {
+      changedCount = 0;
+      statistics.solves++;
+    }
     for (let i = 0; i < islandDirtyPlans.length; i++) {
       commitIslandEntry(
         islandDirtyPlans[i]!,
@@ -1945,8 +1982,6 @@ export function createElectricalNetwork(
         islandPendingLutCommit[i] === 1,
       );
     }
-    blocksStale = true;
-    statistics.solves++;
     return true;
   };
 
@@ -1954,22 +1989,10 @@ export function createElectricalNetwork(
   function solveSingleSlot(slot: number): void {
     const intent = pins[slot]!.intent;
     if (intent !== intents[slot]) {
-      const plans = leafPlans[slot];
-      if (plans !== undefined) {
-        if (leafEpochs[slot] === leafEpoch) {
-          const first = plans[0]!;
-          const plan = first.intent === intent ? first : plans[1];
-          if (plan?.intent === intent) {
-            applySingleLeaf(slot, intent, plan);
-            return;
-          }
-        }
-        const plan = matchLeaf(slot, intent);
-        if (plan !== undefined) {
-          leafEpochs[slot] = leafEpoch;
-          applySingleLeaf(slot, intent, plan);
-          return;
-        }
+      const plan = findLeafPlan(slot, intent);
+      if (plan !== undefined) {
+        applySingleLeaf(slot, intent, plan);
+        return;
       }
       if (solveIslandSingle(slot, intent)) return;
     }
@@ -1979,54 +2002,55 @@ export function createElectricalNetwork(
   }
 
   /**
-   * One admitted-shape probe over `slots[0, length)`. A slot whose shape this epoch already
-   * proved resolves through the same two-plan pointer comparison as `solveSingleSlot`; only
-   * the first switch of a shape pays for `matchLeaf`. Any slot without an admitted shape
-   * hands the whole batch to the general solver, which repeats the match.
+   * Match every dirty slot before publishing. Admitted leaves can share a batch with
+   * independent islands, whose LUT entries must all be ready before the first commit.
    */
   function solveBatch(slots: ArrayLike<number>, length: number): void {
     if (prepared !== undefined) {
       const stamp = nextStamp();
-      let count = 0;
-      let complete = true;
+      let leafCount = 0;
+      islandDirtyPlans.length = 0;
       for (let position = 0; position < length; position++) {
         const slot = slots[position]!;
         if (seenSlots[slot] === stamp) continue;
         seenSlots[slot] = stamp;
         const intent = pins[slot]!.intent;
         if (intent === intents[slot]) continue;
-        let plan: LeafPropagation | undefined;
-        if (leafEpochs[slot] === leafEpoch) {
-          const plans = leafPlans[slot]!;
-          const first = plans[0]!;
-          const cached = first.intent === intent ? first : plans[1];
-          if (cached?.intent === intent) plan = cached;
+        const plan = findLeafPlan(slot, intent);
+        if (plan !== undefined) {
+          leafSlots[leafCount] = slot;
+          leafIntents[leafCount] = intent;
+          leafEdges[leafCount] = plan.edges;
+          leafTargets[leafCount] = plan.target;
+          leafPayloads[leafCount++] = plan;
+          continue;
         }
-        if (plan === undefined) {
-          plan = matchLeaf(slot, intent);
-          if (plan === undefined) {
-            complete = false;
-            break;
-          }
-          leafEpochs[slot] = leafEpoch;
-        }
-        leafSlots[count] = slot;
-        leafIntents[count] = intent;
-        leafEdges[count] = plan.edges;
-        leafTargets[count] = plan.target;
-        leafPayloads[count] = plan;
-        count++;
-      }
-      if (complete) {
-        if (count === 0) {
+
+        const island = islandPartition?.pinIslands[slot];
+        if (
+          island === undefined ||
+          !validateIslandSlot(slot, island, intent) ||
+          isLeafShapeSwitch(slot, intent)
+        ) {
           fillInput(slots, length);
           runSolve(inputSlots);
           return;
         }
-        applyLeaf(count);
+        if (islandDirtyPlans.length === 0 && ++islandSeenStamp === 0x7fffffff) {
+          islandSeenMarks.fill(0);
+          islandSeenStamp = 1;
+        }
+        if (islandSeenMarks[island.id] !== islandSeenStamp) {
+          islandSeenMarks[island.id] = islandSeenStamp;
+          islandDirtyPlans.push(island);
+        }
+      }
+      if (islandDirtyPlans.length !== 0) {
+        if (solveIslandBatch(leafCount)) return;
+      } else if (leafCount > 0) {
+        applyLeaf(leafCount);
         return;
       }
-      if (solveIslandBatch(slots, length)) return;
     }
     fillInput(slots, length);
     runSolve(inputSlots);
@@ -2055,17 +2079,17 @@ export function createElectricalNetwork(
     if (islandPartition === undefined) return undefined;
     const island = islandPartition.pinIslands[slot];
     if (island === undefined) return undefined;
-    const nodeIslands = islandPartition.nodeIslands;
-    for (let index = 0; index < intent.length; index++) {
-      const branch = intent[index]!;
-      if (!validResistance(branch.resistance)) return undefined;
-      const targetSlot = pinSlots.get(branch.to);
-      if (targetSlot === undefined) return undefined;
-      const to = pinNodes[targetSlot]!;
-      if (nodes[to]!.reference === undefined && nodeIslands[to] !== island) return undefined;
-    }
+    if (!validateIslandSlot(slot, island, intent)) return undefined;
     if (island.unknownCount > 1 && matchIslandLut(island) === undefined) return undefined;
     if (isLeafShapeSwitch(slot, intent)) return undefined;
+    // The first drive of a floating leaf has no previous edge or cached leaf plan.
+    if (
+      intent.length === 1 &&
+      nodeDegree[pinNodes[slot]!] === 0 &&
+      nodes[pinNodes[pinSlots.get(intent[0]!.to)!]!]!.reference !== undefined &&
+      !boardDeferLeaves
+    )
+      return undefined;
     return island;
   };
 
@@ -2073,17 +2097,20 @@ export function createElectricalNetwork(
   let boardCanDefer: ((affected: readonly number[]) => boolean) | undefined;
   let boardOnDefer: ((slot: number, affected: readonly number[]) => void) | undefined;
   let boardFlushDeferred: (() => void) | undefined;
+  let boardDeferLeaves = true;
 
   const configureDeferral = (
     publish: (slot: number) => void,
     canDefer: (affected: readonly number[]) => boolean,
     onDefer: (slot: number, affected: readonly number[]) => void,
     flushDeferred: () => void,
+    deferLeaves = true,
   ): void => {
     boardPublish = publish;
     boardCanDefer = canDefer;
     boardOnDefer = onDefer;
     boardFlushDeferred = flushDeferred;
+    boardDeferLeaves = deferLeaves;
   };
 
   function solveSlotNonLeaf(slot: number, intent: readonly ResistorBranch[]): boolean {
@@ -2101,47 +2128,98 @@ export function createElectricalNetwork(
     return false;
   }
 
-  function solveBatchNonLeaf(slots: ArrayLike<number>, length: number): void {
+  function solveBatchOrDefer(slots: ArrayLike<number>, length: number): void {
+    if (prepared === undefined || length === 0) {
+      boardFlushDeferred!();
+      solveSlotBatchInto(slots, length, boardPublish);
+      return;
+    }
     const batchStamp = nextStamp();
     let eagerCount = 0;
+    deferredSlots.length = 0;
+    deferredOutputs.length = 0;
     for (let position = 0; position < length; position++) {
       const slot = slots[position]!;
       if (seenSlots[slot] === batchStamp) continue;
       seenSlots[slot] = batchStamp;
-      const intent = pins[slot]!.intent;
-      const island = intent !== intents[slot] ? canDeferNonLeafIsland(slot, intent) : undefined;
-      if (island !== undefined && boardCanDefer!(island.outputPinSlots)) {
-        boardOnDefer!(slot, island.outputPinSlots);
+      const pin = pins[slot]!;
+      const intent = pin.intent;
+      if (intent === intents[slot]) continue;
+      const leaf = boardDeferLeaves ? findLeafPlan(slot, intent) : undefined;
+      const affected = leaf?.slots ?? canDeferNonLeafIsland(slot, intent)?.outputPinSlots;
+      if (affected !== undefined && boardCanDefer!(affected)) {
+        deferredSlots.push(slot);
+        deferredOutputs.push(affected);
         continue;
+      }
+      if (affected === undefined) {
+        // Reject invalid intents before flushing any previously deferred work.
+        for (const branch of intent) {
+          if (!validResistance(branch.resistance))
+            validateResistance(branch.resistance, pinLocation(pin));
+          requireEndpoint(branch.to, pin);
+        }
       }
       eagerSlots[eagerCount++] = slot;
     }
-    if (eagerCount === 0) return;
-    boardFlushDeferred!();
-    if (eagerCount === 1) solveSlotInto(eagerSlots[0]!, boardPublish);
-    else solveSlotBatchInto(eagerSlots, eagerCount, boardPublish);
+    if (eagerCount === 0 && deferredSlots.length === 0) {
+      boardFlushDeferred!();
+      runSolve(emptySlots);
+      return;
+    }
+    if (eagerCount !== 0) {
+      if (deferredSlots.length !== 0 && eagerTouchesDeferred(eagerCount)) {
+        for (const slot of deferredSlots) eagerSlots[eagerCount++] = slot;
+        deferredSlots.length = 0;
+      }
+      boardFlushDeferred!();
+      if (eagerCount === 1) solveSlotInto(eagerSlots[0]!, boardPublish);
+      else solveSlotBatchInto(eagerSlots, eagerCount, boardPublish);
+    }
+    // A flush drains the board's backlog. Register this batch's new deferrals after
+    // the eager solve succeeds, so the new slots stay deferred and errors publish none.
+    for (let i = 0; i < deferredSlots.length; i++) {
+      const slot = deferredSlots[i]!;
+      if (pins[slot]!.intent !== intents[slot]) boardOnDefer!(slot, deferredOutputs[i]!);
+    }
+  }
+
+  function eagerTouchesDeferred(eagerCount: number): boolean {
+    const deferredNodes = new Set<number>();
+    for (const outputs of deferredOutputs) {
+      for (const slot of outputs) deferredNodes.add(pinNodes[slot]!);
+    }
+    for (let i = 0; i < eagerCount; i++) {
+      const slot = eagerSlots[i]!;
+      const intent = pins[slot]!.intent;
+      if (intent === intents[slot]) continue;
+      // An island solve reads all its members, and a structural change can attach
+      // an eager pin to the deferred node even if they were in different islands.
+      const island = islandPartition?.pinIslands[slot];
+      if (island?.unknownNodes.some((node) => deferredNodes.has(node))) return true;
+      if (deferredNodes.has(pinNodes[slot]!)) return true;
+      for (const edge of pinEdges[slot]!) {
+        if (deferredNodes.has(edge.to)) return true;
+      }
+      for (const branch of intent) {
+        if (deferredNodes.has(pinNodes[pinSlots.get(branch.to)!]!)) return true;
+      }
+    }
+    return false;
   }
 
   function solveSlotOrDefer(slot: number): void {
     if (prepared !== undefined) {
       const intent = pins[slot]!.intent;
       if (intent !== intents[slot]) {
-        const plans = leafPlans[slot];
-        if (plans !== undefined) {
-          if (leafEpochs[slot] === leafEpoch) {
-            const first = plans[0]!;
-            const plan = first.intent === intent ? first : plans[1];
-            if (plan?.intent === intent) {
-              applySingleLeafDirect(slot, intent, plan, boardPublish!);
-              return;
-            }
-          }
-          const plan = matchLeaf(slot, intent);
-          if (plan !== undefined) {
-            leafEpochs[slot] = leafEpoch;
+        const plan = findLeafPlan(slot, intent);
+        if (plan !== undefined) {
+          if (boardDeferLeaves && boardCanDefer!(plan.slots)) {
+            boardOnDefer!(slot, plan.slots);
+          } else {
             applySingleLeafDirect(slot, intent, plan, boardPublish!);
-            return;
           }
+          return;
         }
         if (solveSlotNonLeaf(slot, intent)) return;
       }
@@ -2150,91 +2228,38 @@ export function createElectricalNetwork(
     solveSlotInto(slot, boardPublish);
   }
 
-  function solveBatchOrDefer(slots: ArrayLike<number>, length: number): void {
-    if (length === 0) {
-      boardFlushDeferred!();
-      solveSlotBatchInto(slots, 0, boardPublish);
+  function sameBranchList(a: readonly ResistorBranch[], b: readonly ResistorBranch[]): boolean {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      const left = a[i]!;
+      const right = b[i]!;
+      if (left.to !== right.to || left.resistance !== right.resistance) return false;
+    }
+    return true;
+  }
+
+  function flushDeferredSlots(slots: ArrayLike<number>, length: number): void {
+    if (length === 0) return;
+    if (prepared === undefined) {
+      if (length === 1) solveSlotInto(slots[0]!, boardPublish);
+      else solveSlotBatchInto(slots, length, boardPublish);
       return;
     }
-    if (prepared !== undefined) {
-      let matchedCount = 0;
-      let complete = true;
-      for (let position = 0; position < length; position++) {
-        const slot = slots[position]!;
-        const intent = pins[slot]!.intent;
-        if (intent === intents[slot]) {
-          leafPayloads[position] = undefined;
-          continue;
-        }
-        let plan: LeafPropagation | undefined;
-        if (leafEpochs[slot] === leafEpoch) {
-          const plans = leafPlans[slot]!;
-          const first = plans[0]!;
-          const cached = first.intent === intent ? first : plans[1];
-          if (cached?.intent === intent) plan = cached;
-        }
-        if (plan === undefined) {
-          plan = matchLeaf(slot, intent);
-          if (plan === undefined) {
-            complete = false;
-            break;
-          }
-          leafEpochs[slot] = leafEpoch;
-        }
-        leafPayloads[position] = plan;
-        matchedCount++;
+    let changed = 0;
+    for (let i = 0; i < length; i++) {
+      const slot = slots[i]!;
+      const intent = pins[slot]!.intent;
+      const committed = intents[slot];
+      if (committed !== undefined && sameBranchList(intent, committed)) {
+        intents[slot] = intent;
+        continue;
       }
-      if (complete) {
-        if (matchedCount > 0) {
-          const publish = boardPublish!;
-          for (let position = 0; position < length; position++) {
-            const plan = leafPayloads[position];
-            if (plan === undefined) continue;
-            const slot = slots[position]!;
-            const intent = pins[slot]!.intent;
-            if (intent === intents[slot]) continue;
-            const { node, target, voltage, edgeHash } = plan;
-            if (publishedVoltages[node] !== voltage) {
-              const planSlots = plan.slots;
-              const planPins = plan.pins;
-              const planSamples = plan.samples;
-              for (let at = 0; at < planSlots.length; at++) {
-                const pinned = planPins[at]!;
-                const sample = planSamples[at]!;
-                if (pinned.sample === sample) continue;
-                pinned.sample = sample;
-                publish(planSlots[at]!);
-              }
-              publishedVoltages[node] = voltage;
-            }
-            const previousTarget = pinEdges[slot]![0]!.to;
-            if (previousTarget !== target) {
-              nodeDegree[previousTarget] = nodeDegree[previousTarget]! - 1;
-              nodeDegree[target] = nodeDegree[target]! + 1;
-            }
-            intents[slot] = intent;
-            pinEdges[slot] = plan.edges;
-            const previousHash = pinHashes[slot]!;
-            if (edgeHash !== previousHash) {
-              pinHashes[slot] = edgeHash;
-              topologyHash += edgeHash - previousHash;
-              topologySpread ^= previousHash ^ edgeHash;
-            }
-          }
-          finishLeaf();
-          return;
-        }
-        boardFlushDeferred!();
-        fillInput(slots, length);
-        runSolve(inputSlots);
-        if (changedCount !== 0) emitChanged(boardPublish!);
-        return;
-      }
-      solveBatchNonLeaf(slots, length);
-      return;
+      eagerSlots[changed++] = slot;
     }
-    boardFlushDeferred!();
-    solveSlotBatchInto(slots, length, boardPublish);
+    if (changed === 0) return;
+    if (changed === 1) solveSlotInto(eagerSlots[0]!, boardPublish);
+    else solveSlotBatchInto(eagerSlots, changed, boardPublish);
   }
 
   const network: ElectricalNetwork = {
@@ -2286,6 +2311,15 @@ export function createElectricalNetwork(
       configure: configureDeferral,
       solveSlotOrDefer,
       solveBatchOrDefer,
+      flushDeferredSlots,
+      affectedSlots(slot) {
+        if (prepared === undefined) return undefined;
+        const intent = pins[slot]!.intent;
+        return (
+          canDeferNonLeafIsland(slot, intent)?.outputPinSlots ??
+          (boardDeferLeaves ? findLeafPlan(slot, intent)?.slots : undefined)
+        );
+      },
     }),
     enumerable: false,
   });
@@ -2317,9 +2351,9 @@ export function createElectricalNetwork(
     const initial = prepared === undefined;
     pendingAdmissions.length = 0;
     changedCount = 0;
-    if (prepared !== undefined && !blocksStale && input !== undefined && input.length === 0) {
+    if (!initial && input !== undefined && input.length === 0) {
       statistics.solves++;
-      statistics.cacheHits += prepared.blocks.length;
+      if (!anyBlockStale && !forceFullRebuild) statistics.cacheHits += prepared!.blocks.length;
       return;
     }
     updatedSlots.length = 0;
@@ -2433,24 +2467,34 @@ export function createElectricalNetwork(
       applyLeaf(updatedSlots.length);
       return;
     }
-    if (blocksStale) {
-      // The partition is rebuilt from pinEdges, but neither the buckets nor the numerical
-      // cache is discarded. Every retained entry is revalidated by layout, fixed
-      // potentials, edges and resistance before reuse, and its factorization is reused
-      // only when the normalized matrix and anchors are identical.
-      topologyChanged = true;
-    }
     const updated = updatedSlots.length;
     if (prepared !== undefined && !topologyChanged && replacedEdges.length === 0) {
       for (let position = 0; position < updated; position++) {
-        const index = updatedSlots[position]!;
-        intents[index] = updatedIntents[position]!;
-        pinEdges[index] = updatedEdges[position]!;
+        intents[updatedSlots[position]!] = updatedIntents[position]!;
       }
       statistics.solves++;
-      statistics.cacheHits += prepared.blocks.length;
+      if (!anyBlockStale && !forceFullRebuild) statistics.cacheHits += prepared.blocks.length;
       flushAdmissions();
       return;
+    }
+    topologyChanged ||= forceFullRebuild;
+    const dirty = topologyChanged ? undefined : new Set<number>();
+    if (dirty !== undefined) {
+      for (const edge of replacedEdges) {
+        const blocks = prepared!.edgeBlocks[edge.pin];
+        const index = blocks?.[edge.index];
+        if (index !== undefined) dirty.add(index);
+        // A branch added by a fast path may not have its own index in this partition.
+        if (
+          anyBlockStale &&
+          (index === undefined
+            ? blocks?.some((block) => block !== undefined && staleBlockMarks[block] === 1)
+            : staleBlockMarks[index] === 1)
+        ) {
+          topologyChanged = true;
+          break;
+        }
+      }
     }
     let topology = prepared;
     let bucket: string | undefined;
@@ -2492,12 +2536,7 @@ export function createElectricalNetwork(
         topologyPrepares++;
       }
     } else {
-      const dirty = new Set<number>();
-      for (const edge of replacedEdges) {
-        const index = topology!.edgeBlocks[edge.pin]?.[edge.index];
-        if (index !== undefined) dirty.add(index);
-      }
-      for (const index of dirty) {
+      for (const index of dirty!) {
         dirtyBlocks.set(index, rebindBlock(topology!.blocks[index]!, pinEdges, updatedEdgeLists));
       }
     }
@@ -2505,7 +2544,9 @@ export function createElectricalNetwork(
     const pendingVoltages = new Map<number, number | null>();
     let factorizations = 0;
     let factorizationReuses = 0;
-    let cacheHits = topologyChanged ? 0 : topology!.blocks.length - dirtyBlocks.size;
+    // Only count actual cache lookups while some untouched blocks are stale.
+    let cacheHits =
+      topologyChanged || anyBlockStale ? 0 : topology!.blocks.length - dirtyBlocks.size;
     for (const block of topologyChanged ? topology!.blocks : dirtyBlocks.values()) {
       const { component, key } = block;
       const previous = cache.get(key);
@@ -2692,10 +2733,10 @@ export function createElectricalNetwork(
       for (const [index, block] of dirtyBlocks) topology!.blocks[index] = block;
     }
     prepared = topology!;
-    // A rejected solve leaves the stale flag set, so a retry rebuilds and revalidates the
-    // partition instead of trusting blocks it never committed.
-    blocksStale = false;
     if (topologyChanged) {
+      staleBlockMarks = new Uint8Array(topology!.blocks.length);
+      anyBlockStale = false;
+      forceFullRebuild = false;
       const admitted: TopologySnapshot =
         restored !== undefined && topology === restored.topology
           ? restored

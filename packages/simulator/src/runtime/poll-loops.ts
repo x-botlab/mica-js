@@ -68,6 +68,7 @@ export class PollLoops {
         frame.resume ||
         frame.stopAfterInstruction ||
         frame.publishPending ||
+        frame.fusedPending ||
         !board.boundaryIsClean() ||
         !board.canContinueDirect(jit, frame.time)
       )
