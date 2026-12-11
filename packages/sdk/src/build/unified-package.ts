@@ -59,8 +59,8 @@ const CSS_IMPORT = /@import\s+(?:url\(\s*)?(?:"([^"]*)"|'([^']*)')/gi;
  *
  * Each declared JS entry becomes one self-contained ESM module; declared and referenced assets are
  * copied at their package path; HTML is copied together with its relative resources, and a
- * referenced script module is bundled like any other entry. The authored manifest is emitted as
- * the package manifest, so the package never ships different content than the validated manifest.
+ * referenced script module is bundled like any other entry. A generated device icon is declared
+ * in the emitted package manifest before the release inventories the files.
  */
 export async function collectDevicePackage(
   options: CollectDeviceOptions,
@@ -226,6 +226,29 @@ export async function collectDevicePackage(
     claim(entry, source, data);
     for (const reference of htmlReferences(Buffer.from(data).toString('utf8')))
       await emitReference(packageDirectory(entry), reference, label);
+  }
+
+  if (view3d !== undefined && manifest.icon === undefined) {
+    try {
+      const { generateDeviceCover, GENERATED_COVER_PATH } = await import('./device-preview.js');
+      const bytes = await generateDeviceCover(
+        manifest,
+        [...claims].map(([path, { data }]) => ({ path, data })),
+        view3d,
+      );
+      claim(GENERATED_COVER_PATH, 'generated device icon', bytes);
+      claims.set('package.json', {
+        origin: 'device manifest',
+        data: Buffer.from(
+          `${JSON.stringify({ ...(device.authored as Record<string, unknown>), icon: GENERATED_COVER_PATH }, null, 2)}\n`,
+        ),
+      });
+    } catch (error) {
+      throw new Error(
+        `icon: entries.view3d '${view3d}': ${error instanceof Error ? error.message : String(error)}. Supply a device image in icon.`,
+        { cause: error },
+      );
+    }
   }
 
   return [...claims.entries()]

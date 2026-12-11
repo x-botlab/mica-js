@@ -1,4 +1,4 @@
-import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,7 +33,8 @@ try {
     const outDir = join(root, 'dist');
     await buildDevice({ root, manifest: 'package.json', model: 'src/model.ddl', outDir });
     const { lock, files } = await readDirectoryPackage(outDir);
-    catalog.push({ directory, label, lock, files });
+    const { icon } = JSON.parse(await readFile(join(outDir, 'package.json'), 'utf8'));
+    catalog.push({ directory, label, lock, files, icon });
   }
   await mkdir(assets, { recursive: true });
   for (const { directory } of catalog) {

@@ -138,6 +138,8 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@gltf-transform/core": "^4.5.1",
+    "@gltf-transform/functions": "^4.5.1",
     "@mica-js/core": "workspace:*",
     "@mica-js/ddl": "workspace:*",
     "@mica-js/device-model": "workspace:*",
@@ -149,6 +151,7 @@
     "fflate": "^0.8.2",
     "rolldown": "catalog:",
     "semver": "^7.8.5",
+    "sharp": "^0.35.6",
     "vite": "catalog:"
   },
   "devDependencies": {
