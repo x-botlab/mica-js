@@ -115,6 +115,21 @@ LCD 初始化后清为蓝底，依次显示白色十字、矩形、圆和 `Hello
 打开 [`?demo=wrist`](http://127.0.0.1:5194/scene-3d.html?demo=wrist)，运行后在右侧「调试」中改变 `wrist`
 预览角度。测距探头、接线锚点和青色采样箭头随腕部转动。角度只在当前运行预览中有效。
 
+### 下游 Playground 的 3D 包版本
+
+x-botlab/xbotlab#1316 的本地验证使用 `@mica-js/editor@0.19.3` 和 `@mica-js/physics-mujoco@0.0.4`。
+两个 tarball 都精确依赖 `@mica-js/document@0.9.0`。此前的 `document@0.8.0` 早于物理配置解析和路径采样 API，
+而 `editor@0.19.2` 和 `physics-mujoco@0.0.3` 已经使用这些 API。
+
+发版前联调可在临时副本中运行 `pnpm run version-packages` 和 `pnpm run pack-packages`，从
+`.release-pack/packages/` 一起安装 document、editor、physics-mujoco、sdk（0.20.3）、simulator（2.19.3）
+和 widget（0.6.5）的 `.tgz`。消费项目还需安装编辑器使用的 React 19 和 React DOM 19。
+
+已在工作区外的空 npm 项目中验证：Node 24 的 ESM 可直接导入 `@mica-js/editor/scene-3d`，并从文档子路径导入
+`resolveScene3DPhysics` 和 `sampleScene3DPathPoints`。Vite 8.3.4 使用发布入口构建编辑器和
+[物理 Worker](src/scene-3d-worker.ts)，生成主线程 JS、独立 Worker JS 和 MuJoCo WASM，无 `MISSING_EXPORT`。
+此验证覆盖生产打包，浏览器内的联合仿真运行另行验收。
+
 ## 引脚融合交互原型
 
 `/fusion-demo.html` 以 AT89C52、LED 和 16 个独立轻触开关组成 4×4 矩阵，演示单一场景中的逐引脚接线：
