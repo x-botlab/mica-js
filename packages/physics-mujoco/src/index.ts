@@ -20,6 +20,7 @@ export {
 } from './worker-protocol.js';
 export {
   attachScene3DCosimWorker,
+  attachScene3DElectricalWorker,
   createScene3DCosimWorkerClient,
   type Scene3DCosimWorkerAttachOptions,
   type Scene3DCosimWorkerClient,

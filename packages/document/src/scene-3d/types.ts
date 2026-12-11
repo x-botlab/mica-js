@@ -90,6 +90,7 @@ export interface ResolvedScene3DGeoOrigin {
 }
 
 export interface Scene3DPhysicsConfig {
+  readonly accuracy?: 'precise' | 'fast';
   readonly gravityMmS2?: readonly [x: number, y: number, z: number];
   readonly stepMs?: number;
   readonly substeps?: number;
@@ -97,6 +98,8 @@ export interface Scene3DPhysicsConfig {
   readonly geoOrigin?: Scene3DGeoOrigin;
   readonly earthMagneticFieldUt?: readonly [x: number, y: number, z: number];
 }
+
+export const DEFAULT_SCENE_3D_PHYSICS_ACCURACY = 'fast';
 
 export interface ResolvedScene3DGroundConfig {
   readonly enabled: boolean;

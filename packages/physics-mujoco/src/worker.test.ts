@@ -721,11 +721,12 @@ device ResourceMcu(calib: bytes? default none) {
         eepromBytes: [1, 2, 3, 4],
       });
 
-      // Multi-step while paused advances simTimeMs deterministically
+      // An unset accuracy uses the 2 ms fast step even when stepMs is configured.
       await client.step(1);
-      expect(frames.at(-1)?.simTimeMs).toBeCloseTo(1, 6);
+      expect(frames.at(-1)?.simTimeMs).toBeCloseTo(2, 6);
       await client.step(5);
-      expect(frames.at(-1)?.simTimeMs).toBeCloseTo(6, 6);
+      const pausedEnd = 12;
+      expect(frames.at(-1)?.simTimeMs).toBeCloseTo(pausedEnd, 6);
 
       // Slow-motion vs normal resume/pause pacing
       client.setTimeScale(0.1);
@@ -739,7 +740,7 @@ device ResourceMcu(calib: bytes? default none) {
       await new Promise((r) => setTimeout(r, 80));
       await client.pause();
       const fastDelta = (frames.at(-1)?.simTimeMs ?? 0) - slowEnd;
-      const slowDelta = slowEnd - 6;
+      const slowDelta = slowEnd - pausedEnd;
       expect(slowDelta).toBeGreaterThanOrEqual(0);
       expect(fastDelta).toBeGreaterThan(slowDelta * 2);
 

@@ -2,6 +2,7 @@ import { toTimePs } from '@mica-js/core';
 import { Emitter, type Event } from '@mica-js/core/lifecycle';
 import type { DeviceRegistry, VoltageReference } from '@mica-js/document/fused';
 import {
+  DEFAULT_SCENE_3D_PHYSICS_ACCURACY,
   resolveScene3DPhysics,
   type ResolvedScene3DGroundTexture,
   type Scene3DDocument,
@@ -31,6 +32,10 @@ import {
   type View3DRasterTexture,
 } from '@mica-js/sdk/view3d';
 import { createMujocoPhysicsEngine } from './engine.js';
+import {
+  createElectricalCoordinator,
+  type ElectricalCoordinatorOptions,
+} from './electrical-coordinator.js';
 import { compileSceneToMjcf } from './mjcf.js';
 
 export type { Scene3DElectricalFault, Scene3DElectricalPinState, Scene3DElectricalSnapshot };
@@ -62,8 +67,9 @@ export interface Scene3DCoSimulationOptions {
   readonly batchExecution?: boolean;
 }
 
-export interface Scene3DCoSimulation {
-  readonly runtime: HeadlessRuntime;
+export interface Scene3DCoSimulation<R = HeadlessRuntime> {
+  readonly runtime: R;
+  readonly stepMs: number;
   readonly world: PhysicsWorld;
   readonly bodyOrder: readonly Scene3DBodyRef[];
   readonly placements: ReadonlyMap<string, View3DPlacement>;
@@ -73,10 +79,10 @@ export interface Scene3DCoSimulation {
   getModel(instanceId: string): RuntimeModelClient;
   applyExternalWrench(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry(enabled: boolean): void;
-  setElectricalProbe(enabled: boolean): void;
+  setElectricalProbe(enabled: boolean): void | Promise<void>;
   setSensorDebug(request: PhysicsSensorDebugRequest | undefined): void;
   readElectricalSnapshot(): Scene3DElectricalSnapshot;
-  step(): Promise<void>;
+  step(forceTelemetry?: boolean): Promise<void>;
   resume(): Promise<void>;
   pause(): void;
   reset(): Promise<void>;
@@ -87,10 +93,22 @@ export interface Scene3DCoSimulation {
  * Prepares and runs a deterministic electrical + rigid-body physics co-simulation session
  * for a `.scene3d` v2 document (RFC 0032).
  */
+type ElectricalCoordinator = NonNullable<Awaited<ReturnType<typeof createElectricalCoordinator>>>;
+
+export function createScene3DCoSimulation(
+  options: Scene3DCoSimulationOptions,
+): Promise<Scene3DCoSimulation>;
+export function createScene3DCoSimulation(
+  options: Scene3DCoSimulationOptions,
+  electrical: ElectricalCoordinatorOptions | undefined,
+): Promise<Scene3DCoSimulation<HeadlessRuntime | ElectricalCoordinator>>;
 export async function createScene3DCoSimulation(
   options: Scene3DCoSimulationOptions,
-): Promise<Scene3DCoSimulation> {
-  const config = resolveScene3DPhysics(options.document.physics);
+  electrical?: ElectricalCoordinatorOptions,
+): Promise<Scene3DCoSimulation<HeadlessRuntime | ElectricalCoordinator>> {
+  const preciseConfig = resolveScene3DPhysics(options.document.physics);
+  const fast = (options.document.physics?.accuracy ?? DEFAULT_SCENE_3D_PHYSICS_ACCURACY) === 'fast';
+  const config = fast ? { ...preciseConfig, stepMs: 2, substeps: 4 } : preciseConfig;
   let extractedSession: Awaited<ReturnType<typeof createView3DSession>> | undefined;
   let placements: ReadonlyMap<string, View3DPlacement>;
   if (options.placements !== undefined) {
@@ -223,9 +241,10 @@ export async function createScene3DCoSimulation(
       options.loadModelModule ??
       (async (files, path) => options.loadModule(await files.read(path)));
 
-    let runtime: HeadlessRuntime;
+    let runtime: HeadlessRuntime | ElectricalCoordinator;
+    let parallel: ElectricalCoordinator | undefined;
     try {
-      runtime = await createHeadlessRuntime({
+      const runtimeOptions: HeadlessRuntimeOptions = {
         document: assembled.document,
         registry: options.registry,
         loadModule: loadModelModule,
@@ -259,9 +278,11 @@ export async function createScene3DCoSimulation(
             }
             world.step(stepSec, config.substeps);
             simTimeMs += stepSec * 1000;
-            emitPose(false);
-            if (electricalProbe) emitElectrical(false);
-            if (hasSensorDebug) emitSensorDebug(false);
+            if (parallel === undefined) {
+              emitPose(false);
+              if (electricalProbe) emitElectrical(false);
+              if (hasSensorDebug) emitSensorDebug(false);
+            }
           },
           reset() {
             queuedWrenches.length = 0;
@@ -278,7 +299,19 @@ export async function createScene3DCoSimulation(
             world.dispose();
           },
         },
-      });
+      };
+      if (electrical !== undefined) {
+        parallel = await createElectricalCoordinator(
+          electrical,
+          runtimeOptions,
+          world,
+          placements,
+          options.simulationSeed ?? 0,
+          () => electricalProbe,
+          fast,
+        );
+      }
+      runtime = parallel ?? (await createHeadlessRuntime(runtimeOptions));
     } catch (cause) {
       sensorDebugEmitter.dispose();
       electricalEmitter.dispose();
@@ -306,6 +339,7 @@ export async function createScene3DCoSimulation(
 
     return {
       runtime,
+      stepMs: config.stepMs,
       world,
       bodyOrder,
       placements,
@@ -328,6 +362,8 @@ export async function createScene3DCoSimulation(
         const next = Boolean(enabled);
         electricalProbe = next;
         if (next) {
+          if (parallel !== undefined)
+            return parallel.refreshPins().then(() => emitElectrical(true));
           emitElectrical(true);
         }
       },
@@ -339,15 +375,19 @@ export async function createScene3DCoSimulation(
         }
       },
       readElectricalSnapshot: buildElectricalSnapshot,
-      async step() {
+      async step(forceTelemetry = true) {
         emittedInStep = false;
         await runtime.step();
-        if (!emittedInStep) emitPose(true);
-        if (electricalProbe) emitElectrical(true);
-        if (hasSensorDebug) emitSensorDebug(true);
+        if (!emittedInStep && (forceTelemetry || parallel !== undefined)) emitPose(forceTelemetry);
+        if (electricalProbe && (forceTelemetry || parallel !== undefined))
+          emitElectrical(forceTelemetry);
+        if (hasSensorDebug && (forceTelemetry || parallel !== undefined))
+          emitSensorDebug(forceTelemetry);
       },
-      resume: () => runtime.resume(),
-      pause: () => runtime.pause(),
+      resume: () => ('resume' in runtime ? runtime.resume() : runtime.step()),
+      pause: () => {
+        if ('pause' in runtime) runtime.pause();
+      },
       async reset() {
         await runtime.reset();
       },

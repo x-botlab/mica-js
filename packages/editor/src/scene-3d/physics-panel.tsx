@@ -1,5 +1,9 @@
 import { useEffect, useId, useRef, useState, type DragEvent } from 'react';
-import { resolveScene3DPhysics, type Scene3DPhysicsConfig } from '@mica-js/document/scene-3d';
+import {
+  DEFAULT_SCENE_3D_PHYSICS_ACCURACY,
+  resolveScene3DPhysics,
+  type Scene3DPhysicsConfig,
+} from '@mica-js/document/scene-3d';
 import { Icon } from '../fused/parts/activity-bar-part';
 import type { IAssetProvider } from '../fused/providers';
 import { ResourcePopover } from '../fused/views/program';
@@ -43,7 +47,11 @@ export function ScenePhysicsPanel({
   readonly onError?: ((cause: unknown) => void) | undefined;
   readonly onChange: (next: Scene3DPhysicsConfig | undefined) => void;
 }) {
-  const resolved = resolveScene3DPhysics(physics);
+  const accuracy = physics?.accuracy ?? DEFAULT_SCENE_3D_PHYSICS_ACCURACY;
+  const resolved = {
+    ...resolveScene3DPhysics(physics),
+    ...(physics?.accuracy === undefined ? {} : { accuracy: physics.accuracy }),
+  };
   const tex = resolved.ground.texture;
   const menuId = useId();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -155,6 +163,19 @@ export function ScenePhysicsPanel({
   return (
     <fieldset disabled={disabled || uploading}>
       <legend>场景设置</legend>
+      <label className="mica-scene3d-property">
+        <span>仿真精度</span>
+        <select
+          value={accuracy}
+          onChange={(event) => {
+            const value = event.currentTarget.value;
+            if (value === 'fast' || value === 'precise') onChange({ ...physics, accuracy: value });
+          }}
+        >
+          <option value="fast">快速</option>
+          <option value="precise">精确</option>
+        </select>
+      </label>
       <div className="mica-scene3d-pose">
         <span>重力</span>
         <div className="mica-scene3d-physics-presets">

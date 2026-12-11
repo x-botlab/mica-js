@@ -140,7 +140,7 @@ export interface PhysicsWorld {
   bodyIndex(instanceId: string, bodyId: string): number | undefined;
   setActuator(instanceId: string, actuatorId: string, command: number): void;
   applyExternalWrench(wrench: PhysicsExternalWrench): void;
-  readImu(instanceId: string, imuId: string): ModelImuSample;
+  readImu(instanceId: string, imuId: string, options?: { readonly raw?: boolean }): ModelImuSample;
   readEncoder(instanceId: string, encoderId: string): ModelEncoderSample;
   readSampleRay(instanceId: string, rayId: string): ModelSampleRayHit;
   readContact(instanceId: string, sensorId: string): ModelContactSample;

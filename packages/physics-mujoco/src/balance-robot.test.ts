@@ -7,8 +7,13 @@ import type { DeviceRegistry, PackageFiles } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
 import { buildDevice } from '@mica-js/sdk/device-build';
 import { readDirectoryPackage } from '@mica-js/sdk/fused/node';
-import { createScene3DCoSimulation } from './cosim.js';
+import { createScene3DCoSimulation, type Scene3DElectricalSnapshot } from './cosim.js';
 import { createMujocoPhysicsEngine } from './engine.js';
+import {
+  attachScene3DCosimWorker,
+  attachScene3DElectricalWorker,
+  createScene3DCosimWorkerClient,
+} from './worker.js';
 
 const IDENTITY = [0, 0, 0, 1] as const;
 
@@ -56,7 +61,10 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
     },
   };
 
-  function makeDocument(connectBattery = true): Scene3DDocument {
+  function makeDocument(
+    connectBattery = true,
+    accuracy?: NonNullable<Scene3DDocument['physics']>['accuracy'],
+  ): Scene3DDocument {
     const deps: Record<string, { version: string; integrity: string }> = {};
     for (const [id, pkg] of packages) {
       deps[id] = { version: pkg.lock.version, integrity: pkg.lock.integrity };
@@ -140,6 +148,7 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
     return {
       version: 2,
       physics: {
+        ...(accuracy === undefined ? {} : { accuracy }),
         gravityMmS2: [0, -9806.65, 0],
         stepMs: 1,
         substeps: 2,
@@ -182,6 +191,124 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
       /* @vite-ignore */ `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
     );
 
+  it.each([
+    [undefined, 2],
+    ['precise', 1],
+  ] as const)(
+    'advances independent cars with accuracy %s and resets their shared world',
+    async (accuracy, stepMs) => {
+      const base = makeDocument(true, accuracy);
+      const ids = new Map(
+        base.instances.map((instance, index) => [instance.id, uuid(100 + index)]),
+      );
+      const remap = (id: string) => ids.get(id)!;
+      const document: Scene3DDocument = {
+        ...base,
+        instances: [
+          ...base.instances,
+          ...base.instances.map((instance) => ({
+            ...instance,
+            id: remap(instance.id),
+            ...(instance.id === CHASSIS_ID
+              ? { pose: { positionMm: [500, 34, 0] as const, orientation: IDENTITY } }
+              : {}),
+          })),
+        ],
+        mounts: [
+          ...(base.mounts ?? []),
+          ...(base.mounts ?? []).map((mount) => ({
+            ...mount,
+            child: remap(mount.child),
+            parent: { ...mount.parent, instance: remap(mount.parent.instance) },
+          })),
+        ],
+        connections: [
+          ...base.connections,
+          ...base.connections.map((wire, index) => ({
+            ...wire,
+            id: uuid(200 + index),
+            from: { ...wire.from, instance: remap(wire.from.instance) },
+            to: { ...wire.to, instance: remap(wire.to.instance) },
+          })),
+        ],
+      };
+      const { port1, port2 } = new MessageChannel();
+      let workerCount = 0;
+      let closedCount = 0;
+      const detach = attachScene3DCosimWorker(port2, {
+        loadModule,
+        spawnElectricalWorker() {
+          const channel = new MessageChannel();
+          const release = attachScene3DElectricalWorker(channel.port2, { loadModule });
+          workerCount++;
+          return {
+            port: channel.port1,
+            dispose() {
+              release();
+              channel.port1.close();
+              channel.port2.close();
+              closedCount++;
+            },
+          };
+        },
+      });
+      const reference =
+        accuracy === 'precise'
+          ? await createScene3DCoSimulation({ document, registry, loadModule, simulationSeed: 42 })
+          : undefined;
+      const client = await createScene3DCosimWorkerClient(port1, {
+        document,
+        registry,
+        simulationSeed: 42,
+      });
+      try {
+        expect(workerCount).toBe(2);
+        let latestFrame = client.initialFrame;
+        const sub = client.onDidPoseFrame((frame) => {
+          latestFrame = frame;
+        });
+        const probe = new Promise<Scene3DElectricalSnapshot>((resolve) => {
+          const subscription = client.onDidElectricalSnapshot((snapshot) => {
+            subscription.dispose();
+            resolve(snapshot);
+          });
+        });
+        client.setElectricalProbe(true);
+        expect(new Set((await probe).pins.map((pin) => pin.instanceId))).toEqual(
+          new Set(document.instances.map(({ id }) => id)),
+        );
+        await client.step(200);
+        expect(latestFrame.simTimeMs).toBeCloseTo(200 * stepMs);
+        expect(latestFrame.bodyPoses.every(Number.isFinite)).toBe(true);
+        if (reference !== undefined) {
+          for (let i = 0; i < 200; i++) await reference.step();
+          expect(latestFrame.bodyPoses).toEqual(reference.world.snapshotPoses().bodyPoses);
+        }
+        for (const id of [MCU_ID, remap(MCU_ID)]) {
+          const state = await client.getModel(id)?.methods['getControllerState']?.(null);
+          expect(state).toMatchObject({ imuValid: true });
+          if (reference !== undefined) {
+            expect(state).toEqual(
+              await reference.getModel(id).methods['getControllerState']?.(null),
+            );
+          }
+        }
+        await client.reset();
+        expect(latestFrame.simTimeMs).toBe(0);
+        expect(latestFrame.bodyPoses).toEqual(client.initialFrame.bodyPoses);
+        expect(workerCount).toBe(2);
+        sub.dispose();
+      } finally {
+        await client.dispose();
+        await reference?.dispose();
+        detach();
+        port1.close();
+        port2.close();
+      }
+      expect(closedCount).toBe(2);
+    },
+  );
+
   function framePitchRad(cosim: Awaited<ReturnType<typeof createScene3DCoSimulation>>): number {
     const idx = cosim.bodyOrder.findIndex(
       (b) => b.instanceId === CHASSIS_ID && b.bodyId === 'frame',
@@ -200,7 +327,7 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
   it('balances via real open-drain I2C IMU and quadrature AB encoders', async () => {
     const t0 = performance.now();
     const cosim = await createScene3DCoSimulation({
-      document: makeDocument(true),
+      document: makeDocument(true, 'precise'),
       registry,
       loadModule,
       engine: createMujocoPhysicsEngine(),
@@ -265,7 +392,7 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
 
   it('stays unpowered and topples when the battery pack is disconnected', async () => {
     const cosim = await createScene3DCoSimulation({
-      document: makeDocument(false),
+      document: makeDocument(false, 'precise'),
       registry,
       loadModule,
       engine: createMujocoPhysicsEngine(),

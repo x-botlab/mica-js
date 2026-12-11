@@ -627,7 +627,7 @@ device CoSimEncoder() {
 
     const document: Scene3DDocument = {
       version: 2,
-      physics: { stepMs: 5, substeps: 5, ground: false },
+      physics: { accuracy: 'precise', stepMs: 5, substeps: 5, ground: false },
       dependencies,
       instances: [
         {
