@@ -793,7 +793,7 @@ function checkDefault(
           );
     }
     case 'disk':
-      return fail('A disk default must be null. Bind a deviceData image on the instance.');
+      return fail('A disk default must be null. Bind a disk image on the instance.');
     case 'image':
     case 'binary': {
       const reference = checkPackageReference(value, path, diagnostics);

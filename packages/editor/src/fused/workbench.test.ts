@@ -757,6 +757,71 @@ describe('fused workbench disk image lifecycle', () => {
     });
   });
 
+  it('validates and commits an asset reference for a read-only disk property', async () => {
+    const devDisk = await makeDevicePackage(
+      'test:rom',
+      { x: 0, y: 0, width: 10, height: 8 },
+      {
+        rom: {
+          type: 'disk',
+          access: 'read-only',
+          maxBytes: 4,
+          default: null,
+          nullable: true,
+        },
+      },
+    );
+    mockCreateFusedRuntime.mockImplementation(
+      async (options: IFusedRuntimeOptions) => createFakeRuntime(options).runtime,
+    );
+    const assetBytes = new Map<string, Uint8Array>([
+      ['asset-valid', Uint8Array.of(1, 2, 3, 4)],
+      ['asset-empty', new Uint8Array(0)],
+      ['asset-big', Uint8Array.of(1, 2, 3, 4, 5)],
+    ]);
+    const { workbench: wb } = await openTestWorkbench([devDisk], {
+      assetProvider: {
+        async select() {
+          return undefined;
+        },
+        async read(assetId) {
+          const data = assetBytes.get(assetId);
+          if (data === undefined) throw new Error('missing asset');
+          return data.slice();
+        },
+      },
+    });
+    const id = await wb.executeCommand('device.add', {
+      device: devDisk.lock,
+      placement: { x: 0, y: 0, rotation: 0, width: 10, height: 8 },
+    });
+
+    const signal = new AbortController().signal;
+    const validRef = { mode: 'asset', assetId: 'asset-valid', name: 'bios.rom' } as const;
+    await expect(latestUi.current!.validateResource(id, 'rom', validRef, signal)).resolves.toEqual(
+      Uint8Array.of(1, 2, 3, 4),
+    );
+    await latestUi.current!.commitResource(id, 'rom', undefined, validRef, signal);
+    expect(wb.getDocument().instances[0]?.properties).toEqual({ rom: validRef });
+
+    await expect(
+      latestUi.current!.validateResource(
+        id,
+        'rom',
+        { mode: 'asset', assetId: 'asset-empty', name: 'empty.rom' },
+        signal,
+      ),
+    ).rejects.toThrow('disk/empty-image');
+    await expect(
+      latestUi.current!.validateResource(
+        id,
+        'rom',
+        { mode: 'asset', assetId: 'asset-big', name: 'big.rom' },
+        signal,
+      ),
+    ).rejects.toThrow('package/resource-limit');
+  });
+
   it('exposes workbench.debug only in run mode and rejects in-flight calls with debug/disconnected on exit or dispose', async () => {
     const dev = await makeDevicePackage('test:mcu', { x: 0, y: 0, width: 10, height: 8 });
     const targetEvents: Array<readonly unknown[]> = [];

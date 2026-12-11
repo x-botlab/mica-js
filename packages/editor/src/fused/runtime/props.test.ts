@@ -319,6 +319,129 @@ describe('fused presentation props', () => {
     await runtime.dispose();
   });
 
+  it('loads a read-only disk from an asset reference via resolveResource without requiring an extension', async () => {
+    const bytes = Uint8Array.of(9, 8, 7);
+    const requests: unknown[] = [];
+    const modelImages: unknown[] = [];
+    const reference = { mode: 'asset', assetId: 'rom-asset-1', name: 'rom' } as const;
+    const runtime = await start('run', {
+      manifest: {
+        ...ASSET_MANIFEST,
+        model: { entry: 'model.js' },
+        properties: { rom: { type: 'disk', nullable: true, default: null } },
+      },
+      overrides: { [INSTANCE_ID]: { rom: reference } },
+      createModel({ props }) {
+        modelImages.push(props['rom']);
+        return emptyModel();
+      },
+      resources: {
+        resolveResource: async (request) => {
+          requests.push(request);
+          return bytes;
+        },
+      },
+    });
+
+    expect(requests).toEqual([{ instanceId: INSTANCE_ID, property: 'rom', reference }]);
+    expect(bytesOf(runtime.display.instances[0]!.props, 'rom')).toEqual([9, 8, 7]);
+    expect(modelImages[0]).not.toBeInstanceOf(Uint8Array);
+    expect(Array.from(modelImages[0] as ArrayLike<number>)).toEqual([9, 8, 7]);
+    expect(modelImages[1]).toBeNull();
+    await runtime.dispose();
+  });
+
+  it('rejects an asset reference on a read-write disk during run preparation', async () => {
+    const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
+    let modelsCreated = 0;
+    await expect(
+      start('run', {
+        diagnostics,
+        manifest: {
+          ...ASSET_MANIFEST,
+          model: { entry: 'model.js' },
+          properties: {
+            rom: { type: 'disk', access: 'read-write', nullable: true, default: null },
+          },
+        },
+        overrides: {
+          [INSTANCE_ID]: { rom: { mode: 'asset', assetId: 'rom-id', name: 'rom.bin' } },
+        },
+        createModel() {
+          modelsCreated += 1;
+          return emptyModel();
+        },
+        resources: {
+          resolveResource: async () => Uint8Array.of(1, 2),
+          readDisk: async () => Uint8Array.of(1, 2),
+          writeDisk: async () => {},
+        },
+      }),
+    ).rejects.toThrow('A writable disk requires a {"mode": "deviceData", "path": ...} reference.');
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'schema/invalid-value', instanceId: INSTANCE_ID }),
+    );
+    expect(modelsCreated).toBe(0);
+  });
+
+  it('rejects empty, oversized, and unresolved asset images for read-only disks', async () => {
+    const emptyDiagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
+    await expect(
+      start('run', {
+        diagnostics: emptyDiagnostics,
+        manifest: {
+          ...ASSET_MANIFEST,
+          model: { entry: 'model.js' },
+          properties: { rom: { type: 'disk', maxBytes: 4, nullable: true, default: null } },
+        },
+        overrides: {
+          [INSTANCE_ID]: { rom: { mode: 'asset', assetId: 'rom-empty', name: 'empty.bin' } },
+        },
+        resources: { resolveResource: async () => new Uint8Array(0) },
+      }),
+    ).rejects.toThrow('A ROM image must contain at least one byte.');
+    expect(emptyDiagnostics).toContainEqual(
+      expect.objectContaining({ code: 'disk/empty-image', instanceId: INSTANCE_ID }),
+    );
+
+    const limitDiagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
+    await expect(
+      start('run', {
+        diagnostics: limitDiagnostics,
+        manifest: {
+          ...ASSET_MANIFEST,
+          model: { entry: 'model.js' },
+          properties: { rom: { type: 'disk', maxBytes: 4, nullable: true, default: null } },
+        },
+        overrides: {
+          [INSTANCE_ID]: { rom: { mode: 'asset', assetId: 'rom-big', name: 'big.bin' } },
+        },
+        resources: { resolveResource: async () => Uint8Array.of(1, 2, 3, 4, 5) },
+      }),
+    ).rejects.toThrow('above the declared limit of 4');
+    expect(limitDiagnostics).toContainEqual(
+      expect.objectContaining({ code: 'package/resource-limit', instanceId: INSTANCE_ID }),
+    );
+
+    const missingDiagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
+    await expect(
+      start('run', {
+        diagnostics: missingDiagnostics,
+        manifest: {
+          ...ASSET_MANIFEST,
+          model: { entry: 'model.js' },
+          properties: { rom: { type: 'disk', nullable: true, default: null } },
+        },
+        overrides: {
+          [INSTANCE_ID]: { rom: { mode: 'asset', assetId: 'rom-missing', name: 'missing.bin' } },
+        },
+      }),
+    ).rejects.toThrow('No resource resolver is configured');
+    expect(missingDiagnostics).toContainEqual(
+      expect.objectContaining({ code: 'disk/source-resolve-failed', instanceId: INSTANCE_ID }),
+    );
+  });
+
   it.each([
     { mode: 'package', src: 'firmware.bin' },
     { mode: 'project', projectId: 'rom-project' },
@@ -340,11 +463,29 @@ describe('fused presentation props', () => {
           return emptyModel();
         },
       }),
-    ).rejects.toThrow('A disk requires a {"mode": "deviceData", "path": ...} reference.');
+    ).rejects.toThrow(
+      'A read-only disk requires a {"mode": "deviceData", "path": ...} or {"mode": "asset", "assetId": ..., "name": ...} reference.',
+    );
     expect(diagnostics).toContainEqual(
       expect.objectContaining({ code: 'schema/invalid-value', instanceId: INSTANCE_ID }),
     );
     expect(modelsCreated).toBe(0);
+  });
+
+  it.each([
+    { mode: 'asset', assetId: '', name: 'rom.bin' },
+    { mode: 'asset', assetId: 'rom-id', name: '' },
+  ] as const)('rejects empty asset identity or name in disk references (%j)', async (reference) => {
+    await expect(
+      start('run', {
+        manifest: {
+          ...ASSET_MANIFEST,
+          model: { entry: 'model.js' },
+          properties: { rom: { type: 'disk', nullable: true, default: null } },
+        },
+        overrides: { [INSTANCE_ID]: { rom: reference } },
+      }),
+    ).rejects.toThrow('schema/invalid-value');
   });
 
   it('rejects two writable disks that target the same deviceData path', async () => {
