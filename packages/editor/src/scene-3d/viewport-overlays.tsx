@@ -232,7 +232,6 @@ export function Scene3DBottomBars({
   simTimeMs,
   running,
   paused,
-  camera,
   followCamera,
   onSetView,
   onFit,
@@ -243,7 +242,6 @@ export function Scene3DBottomBars({
   readonly simTimeMs: number;
   readonly running: boolean;
   readonly paused: boolean;
-  readonly camera: Scene3DCamera;
   readonly followCamera: boolean;
   readonly onSetView: (camera: Scene3DCamera) => void;
   readonly onFit: () => void;
@@ -276,18 +274,11 @@ export function Scene3DBottomBars({
           type="button"
           aria-label="透视"
           title="透视视图"
-          aria-pressed={camera === 'perspective'}
           onClick={() => onSetView('perspective')}
         >
           <Icon name="package" />
         </button>
-        <button
-          type="button"
-          aria-label="俯视"
-          title="俯视图"
-          aria-pressed={camera === 'top'}
-          onClick={() => onSetView('top')}
-        >
+        <button type="button" aria-label="俯视" title="俯视图" onClick={() => onSetView('top')}>
           <Icon name="map" />
         </button>
         <button type="button" aria-label="适应" title="适应场景范围" onClick={onFit}>
@@ -296,8 +287,8 @@ export function Scene3DBottomBars({
         <button
           type="button"
           aria-label="跟随"
-          title="跟随选中器件（未选中时自动跟随动态刚体）"
           aria-pressed={followCamera}
+          title={followCamera ? '退出跟随' : '跟随选中器件（未选中时自动跟随动态刚体）'}
           onClick={onToggleFollow}
         >
           <Icon name="target" />

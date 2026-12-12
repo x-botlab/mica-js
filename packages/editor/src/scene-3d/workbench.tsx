@@ -278,6 +278,7 @@ export async function createScene3DWorkbench(
   let disposed = false;
   let busy = false;
   const readOnly = Boolean(options.readOnly);
+  let followCamera = false;
   let currentTheme: IWorkbenchTheme = normalizeTheme(options.theme);
   let selectedIds: readonly string[] = Object.freeze([]);
   let activeContainer: string | undefined;
@@ -287,6 +288,7 @@ export async function createScene3DWorkbench(
   let handlers: CommandHandlers = {};
 
   function requireEditable() {
+    if (followCamera) throw new Error('跟随模式下不可编辑场景');
     if (readOnly) throw new Error('只读模式下不可编辑场景');
   }
 
@@ -294,9 +296,10 @@ export async function createScene3DWorkbench(
     return Object.freeze({
       mode: activeRun === undefined ? 'edit' : 'run',
       busy,
-      readOnly,
-      canUndo: session.canUndo,
-      canRedo: session.canRedo,
+      readOnly: readOnly || followCamera,
+      followCamera,
+      canUndo: !followCamera && session.canUndo,
+      canRedo: !followCamera && session.canRedo,
       activeContainer,
       tool,
       placing,
@@ -312,7 +315,7 @@ export async function createScene3DWorkbench(
     state = readState();
     keys.mode.set(state.mode);
     keys.busy.set(state.busy);
-    keys.editable.set(!readOnly && state.mode === 'edit' && !state.busy);
+    keys.editable.set(!state.readOnly && state.mode === 'edit' && !state.busy);
     keys.undo.set(state.canUndo);
     keys.redo.set(state.canRedo);
     keys.selection.set(selectionCount);
@@ -527,9 +530,9 @@ export async function createScene3DWorkbench(
       document,
       createRenderScene: () => new RenderScene(() => invalidate?.()),
     });
-    if (disposed) {
+    if (disposed || followCamera) {
       preview.dispose();
-      throw new Error('工作台已关闭');
+      throw new Error(disposed ? '工作台已关闭' : '跟随模式下不可放置器件');
     }
     previewSession = preview;
     preview.renderScene.makeTranslucent();
@@ -1019,6 +1022,10 @@ export async function createScene3DWorkbench(
         readDiskOption,
         loadPreview,
         releasePreview,
+        toggleFollow() {
+          followCamera = !followCamera;
+          publishState();
+        },
         openContainer,
         syncContext,
         runCommand: (id, params) =>
@@ -1099,6 +1106,7 @@ function Workbench({
     readonly readDiskOption: DiskReader | undefined;
     loadPreview(document: Scene3DDocument): Promise<RenderScene>;
     releasePreview(): void;
+    toggleFollow(): void;
     openContainer(id: string | undefined): void;
     runCommand(id: string, params?: unknown): Promise<unknown>;
     syncContext(next: {
@@ -1155,8 +1163,6 @@ function Workbench({
   const [cameraFrames, setCameraFrames] = useState<
     ReadonlyMap<string, PhysicsSensorDebugCameraFrame>
   >(() => new Map());
-  const [camera, setCamera] = useState<Scene3DCamera>('perspective');
-  const [followCamera, setFollowCamera] = useState(false);
   const [draftPose, setDraftPose] = useState<Scene3DPose>();
   const [placement, setPlacement] = useState<
     | {
@@ -1209,7 +1215,7 @@ function Workbench({
     const sub = controls.onDidChangeState(notify);
     return () => sub.dispose();
   }, controls.getState);
-  const { busy, mode, readOnly, activeContainer, paused, timeScale, muted } = state;
+  const { busy, mode, readOnly, followCamera, activeContainer, paused, timeScale, muted } = state;
   const running = mode === 'run';
   const hasWrench = running && controls.hasWrench();
   const hasElectricalProbe = running && controls.hasElectricalProbe();
@@ -1722,10 +1728,11 @@ function Workbench({
   useLayoutEffect(() => {
     if (placing && panelLayout !== 'inline') controls.openContainer(undefined);
   }, [placing, panelLayout]);
+  const viewportTool = running ? 'select' : followCamera ? undefined : readOnly ? 'select' : tool;
   useLayoutEffect(() => {
     viewport.current?.setScene(scene, document.connections, sceneStructure);
-    viewport.current?.setSelection(activeId, running || readOnly ? 'select' : tool);
-  }, [scene, sceneStructure, activeId, running, readOnly, tool, document.connections]);
+    viewport.current?.setSelection(activeId, viewportTool);
+  }, [scene, sceneStructure, activeId, viewportTool, document.connections]);
   useLayoutEffect(() => {
     viewport.current?.setWiring(pendingWire, selectedWire);
   }, [pendingWire, selectedWire, scene, sceneStructure]);
@@ -2388,8 +2395,16 @@ function Workbench({
   });
 
   function setView(next: Scene3DCamera) {
-    setCamera(next);
     viewport.current?.setView(next);
+  }
+
+  function toggleFollow() {
+    if (!followCamera) {
+      if (placing !== undefined) cancelPlacement();
+      setTool('select');
+      setSelectedPathId(undefined);
+    }
+    controls.toggleFollow();
   }
 
   const themeInput = useSyncExternalStore((notify) => {
@@ -2701,6 +2716,7 @@ function Workbench({
             running={running}
             busy={busy}
             readOnly={readOnly}
+            followCamera={followCamera}
             placing={placing !== undefined}
             paused={paused}
             timeScale={timeScale}
@@ -2810,11 +2826,10 @@ function Workbench({
             simTimeMs={stats.simTimeMs}
             running={running}
             paused={paused}
-            camera={camera}
             followCamera={followCamera}
             onSetView={setView}
             onFit={() => viewport.current?.fit()}
-            onToggleFollow={() => setFollowCamera((current) => !current)}
+            onToggleFollow={toggleFollow}
           />
         </div>
         {activeContainer !== undefined && (

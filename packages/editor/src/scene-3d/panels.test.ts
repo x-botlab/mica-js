@@ -1,5 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { PerspectiveCamera } from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   Scene3DConnection,
@@ -13,7 +15,13 @@ import { ScenePhysicsPanel } from './physics-panel';
 import { scenePanelLayout } from './scene-sidebar';
 import { SpeedPicker } from './speed-picker';
 import { groupSceneTools, TOOLS } from './toolbar';
-import { isClosingPathSnap, sameConnections, snapPathCursorPoint } from './viewport-utils';
+import { Scene3DBottomBars } from './viewport-overlays';
+import {
+  isClosingPathSnap,
+  maintainOrbitDistance,
+  sameConnections,
+  snapPathCursorPoint,
+} from './viewport-utils';
 import { ScenePendingWirePanel, SceneWirePanel } from './wire-panel';
 
 describe('scene panels', () => {
@@ -21,6 +29,45 @@ describe('scene panels', () => {
     expect(scenePanelLayout(390, 844)).toBe('sheet');
     expect(scenePanelLayout(844, 390)).toBe('overlay');
     expect(scenePanelLayout(844, 700)).toBe('inline');
+  });
+});
+
+describe('scene camera', () => {
+  it('keeps moving past the original pivot without slowing pan or dolly to a stop', () => {
+    const camera = new PerspectiveCamera(42);
+    camera.position.z = 100;
+    const orbit = new OrbitControls(camera);
+    orbit.domElement = { clientHeight: 800 } as HTMLElement;
+    orbit.minDistance = 0.5;
+    orbit.addEventListener('change', () => maintainOrbitDistance(orbit));
+    orbit.dollyIn(0.95);
+    expect(camera.position.z).toBeCloseTo(95);
+    expect(orbit.target.z).toBe(0);
+    for (let i = 0; i < 110; i++) orbit.dollyIn(0.95);
+    const z = camera.position.z;
+    expect(z).toBeLessThan(0);
+    orbit.pan(100, 0);
+    expect(Math.abs(camera.position.x)).toBeGreaterThan(1);
+    orbit.dollyIn(0.95);
+    expect(camera.position.z).toBeLessThan(z);
+  });
+
+  it.each([false, true])('only exposes follow as a toggle (following: %s)', (followCamera) => {
+    const html = renderToStaticMarkup(
+      createElement(Scene3DBottomBars, {
+        fps: 0,
+        speedText: '',
+        simTimeMs: 0,
+        running: false,
+        paused: false,
+        followCamera,
+        onSetView: vi.fn(),
+        onFit: vi.fn(),
+        onToggleFollow: vi.fn(),
+      }),
+    );
+    expect(html.match(/aria-pressed=/g)).toHaveLength(1);
+    expect(html).toMatch(new RegExp(`aria-label="跟随"[^>]*aria-pressed="${followCamera}"`));
   });
 });
 
