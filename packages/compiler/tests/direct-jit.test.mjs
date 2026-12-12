@@ -7978,6 +7978,8 @@ test('multiple concurrent internal traces share one resident shard and dispose i
     directBlock(4, 6, 3),
     directBlock(6, 0, 4),
   ]);
+  assert.equal(session.shardCount, 1);
+  const compiled = session.stats().compiledShards;
   const seenA = [];
   const seenB = [];
   const traceA = session.installTrace(
@@ -7998,6 +8000,7 @@ test('multiple concurrent internal traces share one resident shard and dispose i
   );
   assert.ok(traceA?.active);
   assert.ok(traceB?.active);
+  assert.equal(session.stats().compiledShards, compiled, 'installation only changes routes');
 
   const f1 = frame(session);
   f1.states[0] = 2;
@@ -8008,10 +8011,12 @@ test('multiple concurrent internal traces share one resident shard and dispose i
   ]);
   assert.deepEqual(seenA, [[3, 0]]);
   assert.equal(f1.states[1], 3);
+  assert.equal(session.stats().compiledShards, compiled + 1, 'one fallback for both heads');
 
   traceA.dispose();
   assert.equal(traceA.active, false);
   assert.equal(traceB.active, true);
+  assert.equal(session.stats().compiledShards, compiled + 1);
   const seenACount = seenA.length;
   const f2 = frame(session);
   f2.states[0] = 2;
@@ -8019,6 +8024,7 @@ test('multiple concurrent internal traces share one resident shard and dispose i
   assert.equal(seenA.length, seenACount);
   assert.equal(seenB.length, 4);
   assert.equal(f2.states[1], 3);
+  assert.equal(session.stats().compiledShards, compiled + 2, 'fallback for the remaining head');
 
   traceB.dispose();
   assert.equal(traceB.active, false);
@@ -8029,6 +8035,85 @@ test('multiple concurrent internal traces share one resident shard and dispose i
   assert.equal(seenA.length, seenACount);
   assert.equal(seenB.length, seenBCount);
   assert.equal(f3.states[1], 3);
+  assert.equal(session.stats().compiledShards, compiled + 2, 'last release restores the base');
+  session.dispose();
+});
+
+test('internal trace hits and bulk release leave no unused fallbacks and preserve an old suffix', () => {
+  const session = compileDirectJit.createSession(binding, compileDirectJit.createCache());
+  const withSuffix = (value) => {
+    const b = builder();
+    b.delay(3);
+    b.write('marker', b.constant(value));
+    return b.instruction(0, 2);
+  };
+  session.add([withSuffix(41), directBlock(2, 4, 2), directBlock(4, 0, 3)]);
+  assert.equal(session.shardCount, 1);
+  const compiled = session.stats().compiledShards;
+  const hit = (f) => {
+    f.states[0] = 8;
+    f.stateDirty[0] |= 1;
+    f.time++;
+    return 8;
+  };
+  for (let round = 0; round < 3; round++) {
+    const traces = [0, 2, 4].map((pc) => session.installTrace(pc, hit, true));
+    assert.ok(traces.every((trace) => trace?.active));
+    assert.equal(session.run(frame(session), 2), 'untranslated');
+    for (const trace of traces) trace.dispose();
+    assert.equal(session.stats().compiledShards, compiled);
+  }
+
+  const stale = [0, 2, 4].map((pc) => session.installTrace(pc, () => undefined, true));
+  const suspended = frame(session);
+  assert.equal(session.run(suspended, 1), 'deadline');
+  assert.notEqual(suspended.resume, 0);
+  assert.equal(suspended.states[5], 0);
+  assert.equal(session.stats().compiledShards, compiled + 1);
+  session.add([withSuffix(42)]);
+  assert.ok(stale.every((trace) => !trace.active));
+  assert.equal(session.stats().compiledShards, compiled + 2, 'only the replacement shard');
+  assert.equal(session.run(suspended, 4), 'deadline');
+  assert.equal(suspended.states[5], 41);
+  const fresh = frame(session);
+  assert.equal(session.run(fresh, 4), 'deadline');
+  assert.equal(fresh.states[5], 42);
+
+  const pending = [0, 2, 4].map((pc) => session.installTrace(pc, () => undefined, true));
+  assert.ok(pending.every((trace) => trace?.active));
+  session.dispose();
+  assert.ok(pending.every((trace) => !trace.active));
+  assert.equal(session.stats().compiledShards, compiled + 2);
+});
+
+test('an entry trace keeps using the current internal trace fallback', () => {
+  const session = compileDirectJit.createSession(binding, compileDirectJit.createCache());
+  session.add([directBlock(0, 2, 1), directBlock(2, 4, 2), directBlock(4, 0, 3)]);
+  const compiled = session.stats().compiledShards;
+  const first = session.installTrace(0, () => undefined, true);
+  const entry = session.installTrace(2, () => undefined);
+  const seen = [];
+  const next = session.installTrace(
+    4,
+    (f) => {
+      seen.push(f.time);
+      return undefined;
+    },
+    true,
+  );
+  assert.ok(first?.active && entry?.active && next?.active);
+  first.dispose();
+  const startAtEntry = () => frame(session, [2, 0, 0, true, 0, 0]);
+  assert.equal(session.run(startAtEntry(), 2), 'deadline');
+  assert.deepEqual(seen, [1]);
+  assert.equal(session.stats().compiledShards, compiled + 1);
+
+  next.dispose();
+  assert.equal(session.run(startAtEntry(), 2), 'deadline');
+  entry.dispose();
+  assert.equal(session.run(startAtEntry(), 2), 'deadline');
+  assert.deepEqual(seen, [1]);
+  assert.equal(session.stats().compiledShards, compiled + 1);
   session.dispose();
 });
 

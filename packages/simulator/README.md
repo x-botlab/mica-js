@@ -153,9 +153,47 @@ pnpm --filter @mica-js/simulator bench:propagation
 pnpm --filter @mica-js/simulator... run build
 node packages/simulator/bench/direct-batch.mjs disabled-marked 64
 node packages/simulator/bench/direct-batch.mjs active 64
+node packages/simulator/bench/direct-batch.mjs phases active 12
+node packages/simulator/bench/direct-batch.mjs diagnostics active 64 12
 ```
 
 两组使用相同模型，分别关闭和开启合批。另有 `disabled`（关闭且无标记）、`no-mark`（开启但无标记）和 `always-decline`（运行时拒绝）对照。预热 0.05 ms 后，每窗推进 0.2 ms；最后一个参数改为 5000 即连续推进 1 秒。只计入 `runUntil` 的墙钟时间，在计时外根据各核就绪时间核对执行量，并验证寄存器、标志、恢复位置和 SRAM 计数。该负载不包含具体芯片的外设、总线或完整指令集开销。
+
+`phases active 12` 分别测量创建夹具、首次推进 0.05 ms，以及同一块板上连续 12 段的运行时间。每段固定为 64 窗（12.8 ms）。第一段与上面的短基准口径一致；后半程用于观察预热后的表现。分段结果和 CYT4BB7 的接入限制见[测量与接入分析](../../docs/direct-batch-cyt4bb7-report.md)。
+
+`diagnostics active 64 12` 单独采集 12 段、每段 64 窗的计数，逐段核对工作量，不输出耗时。可从 `@mica-js/sdk` 或 `@mica-js/simulator` 的根入口创建带诊断的板，在同一块板上按窗口取差：
+
+```ts
+const board = createBoard(library, description, {
+  execution: 'throughput',
+  batchExecution: true,
+  directBatchDiagnostics: true,
+});
+try {
+  board.runUntil(50_000_000);
+  const before = board.readDirectBatchStats()![0]!;
+  board.runUntil(board.time + 200_000_000);
+  const after = board.readDirectBatchStats()![0]!;
+  console.log(after.hits - before.hits, after.instructions - before.instructions);
+} finally {
+  board.dispose();
+}
+```
+
+示例假设板上只有一个 JIT。多 JIT 的快照按 `instanceId` 和 `entry` 区分当前注册；释放后同名重新注册会重新计数。精确模式和多 JIT 下也可以读取 `directGenericInstructions`，跨窗口恢复的指令只在开始执行时计一次。未开启诊断时读取返回 `undefined`。可单独打开诊断并关闭合批，以核对 Direct 调用、回退和通用指令数。正式计时关闭诊断。
+
+### Direct 合批候选规模
+
+在根目录使用同一份发布构建，先验证候选实际命中，再单独计时：
+
+```sh
+node packages/simulator/bench/direct-batch-scale.mjs diagnostics 8,32,128 512 10
+node packages/simulator/bench/direct-batch-scale.mjs timing 8,32,128 512 10
+```
+
+参数依次为模式、候选数列表、每段圈数和段数。每个规模新建两块板，分别不标记和标记候选。每次翻译只返回一个 PC，每个 PC 连续发射 8 次；摘要可折叠前 7 次，最后一次由原指令跳到下一入口。两组运行相同的客体工作量。
+
+首圈 `discovery` 包含逐块翻译、加入路由和首次执行。第二圈 `firstRevisit` 单独测量首次回访，随后 `laterSegments` 在同一块板上连续运行指定段数。计时模式关闭诊断，`laterHalf.wallMs` 是后半程总耗时，`totalWallMs` 包含首圈和首次回访，最终进度在计时外核对。诊断模式逐段核对进度，并另跑一圈逐个检查每个 PC 是否命中，不受快照的 64 项明细上限影响。比较版本时保持相同规模顺序，交替启动多个独立进程。
 
 ### 合批执行基准
 

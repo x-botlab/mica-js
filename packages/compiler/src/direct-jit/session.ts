@@ -514,9 +514,10 @@ interface StagedEntryRecord {
 }
 
 interface ShardTraceGroup {
-  readonly base: SessionRoute;
-  readonly heads: Map<number, ResidentStep>;
+  readonly base: ResidentStep;
+  readonly heads: Set<number>;
   fallback: ResidentStep;
+  pending: boolean;
 }
 
 export class DirectJitSessionImpl implements DirectJitSession {
@@ -680,6 +681,30 @@ export class DirectJitSessionImpl implements DirectJitSession {
     return factory(helpers);
   }
 
+  private setTraceFallback(shard: ResidentShard, group: ShardTraceGroup, step: ResidentStep): void {
+    const previous = group.fallback;
+    group.fallback = step;
+    for (const { pcValue } of shard.entries) {
+      if (this.routes.get(pcValue) === previous) this.routes.set(pcValue, step);
+    }
+  }
+
+  private deferTraceFallback(shard: ResidentShard, group: ShardTraceGroup): void {
+    if (group.pending) return;
+    group.pending = true;
+    // Many leases can change before the ordinary shard is needed. Compile the current heads
+    // once, then replace this temporary route so future dispatch calls the shard directly.
+    const deferred: ResidentStep = (frame, deadline, at, constants) => {
+      // An optimized route can retain this function across a later fallback change.
+      if (group.fallback !== deferred) return group.fallback(frame, deadline, at, constants);
+      const step = this.compileTraceFallbackShard(shard, group.heads);
+      this.setTraceFallback(shard, group, step);
+      group.pending = false;
+      return step(frame, deadline, at, constants);
+    };
+    this.setTraceFallback(shard, group, deferred);
+  }
+
   private syncWasmRoute(pc: number): void {
     if (this.wasmSession === undefined) return;
     const owner = this.owners.get(pc);
@@ -786,15 +811,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
         if (other === ownerShard && internalEntries) continue;
         const otherGroup = this.shardTraces.get(other);
         if (otherGroup !== undefined) {
-          const prevFallback = otherGroup.fallback;
-          const rebuilt = this.compileTraceFallbackShard(other, new Set(otherGroup.heads.keys()));
-          otherGroup.fallback = rebuilt;
-          for (const entry of other.entries) {
-            const entryPc = entry.pcValue;
-            if (!otherGroup.heads.has(entryPc) && this.routes.get(entryPc) === prevFallback) {
-              this.routes.set(entryPc, rebuilt);
-            }
-          }
+          this.deferTraceFallback(other, otherGroup);
         } else {
           this.releaseShardWasm(other);
           this.counters.shardBytes += compileResidentShard(
@@ -824,6 +841,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
         for (const shadow of curShadows) shadow.wasmReg?.setTracePc(pc, false);
       }
     };
+    const ownerGroup = ownerShard === undefined ? undefined : this.shardTraces.get(ownerShard);
     // Only a proven hot loop requests internal back edges. Wasm shards handle internal trace
     // heads dynamically via linear-memory bitmasks without recompiling; JS shards use ShardTraceGroup.
     if (internalEntries) {
@@ -834,7 +852,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
         shard.wasmReg.allEntriesCovered &&
         shard.wasmReg.wasmPcSet.has(pc) &&
         shard.installedStep === normal &&
-        !this.shardTraces.has(shard) &&
+        ownerGroup === undefined &&
         this.wasmSession !== undefined
       ) {
         const reg = shard.wasmReg;
@@ -877,40 +895,33 @@ export class DirectJitSessionImpl implements DirectJitSession {
           dispose,
         };
       }
-      const existingGroup = shard === undefined ? undefined : this.shardTraces.get(shard);
-      const shardEligible =
+      if (
         shard !== undefined &&
+        typeof normal === 'function' &&
         shard.entries.length > 0 &&
-        (existingGroup !== undefined
-          ? normal === existingGroup.fallback
-          : shard.functions?.step === normal || shard.installedStep === normal);
-      if (shardEligible && shard !== undefined) {
+        (ownerGroup !== undefined
+          ? normal === ownerGroup.fallback
+          : shard.functions?.step === normal || shard.installedStep === normal)
+      ) {
         if (
-          existingGroup === undefined &&
+          ownerGroup === undefined &&
           shard.entries.some((entry) => this.traces.has(entry.pcValue))
         ) {
           clearShadowTraces();
           return undefined;
         }
-        const group: ShardTraceGroup = existingGroup ?? {
+        const group: ShardTraceGroup = ownerGroup ?? {
           base: normal,
-          heads: new Map(),
-          fallback: normal as ResidentStep,
+          heads: new Set(),
+          fallback: normal,
+          pending: false,
         };
-        const prevFallback = group.fallback;
         const step: ResidentStep = (frame, deadline, at, constants) =>
           attempt(frame, deadline) ?? group.fallback(frame, deadline, at, constants);
-        group.heads.set(pc, step);
-        const built = this.compileTraceFallbackShard(shard, new Set(group.heads.keys()));
-        group.fallback = built;
-        if (existingGroup === undefined) this.shardTraces.set(shard, group);
-        for (const entry of shard.entries) {
-          const entryPc = entry.pcValue;
-          if (entryPc === pc) this.routes.set(entryPc, step);
-          else if (!group.heads.has(entryPc) && this.routes.get(entryPc) === prevFallback) {
-            this.routes.set(entryPc, built);
-          }
-        }
+        group.heads.add(pc);
+        if (ownerGroup === undefined) this.shardTraces.set(shard, group);
+        this.routes.set(pc, step);
+        this.deferTraceFallback(shard, group);
         let active = true;
         const dispose = () => {
           if (!active) return;
@@ -918,33 +929,15 @@ export class DirectJitSessionImpl implements DirectJitSession {
           this.traces.delete(pc);
           clearShadowTraces();
           group.heads.delete(pc);
-          const currentFallback = group.fallback;
+          if (this.routes.get(pc) === step) this.routes.set(pc, group.fallback);
           if (group.heads.size === 0) {
             this.shardTraces.delete(shard);
-            for (const entry of shard.entries) {
-              const entryPc = entry.pcValue;
-              const current = this.routes.get(entryPc);
-              if (current === step || current === currentFallback) {
-                this.routes.set(entryPc, group.base);
-              }
-              this.syncWasmRoute(entryPc);
-            }
-            return;
+            this.setTraceFallback(shard, group, group.base);
+            group.pending = false;
+          } else {
+            this.deferTraceFallback(shard, group);
           }
-          const rebuilt = this.compileTraceFallbackShard(shard, new Set(group.heads.keys()));
-          group.fallback = rebuilt;
-          for (const entry of shard.entries) {
-            const entryPc = entry.pcValue;
-            if (group.heads.has(entryPc)) {
-              this.syncWasmRoute(entryPc);
-              continue;
-            }
-            const current = this.routes.get(entryPc);
-            if (current === step || current === currentFallback) {
-              this.routes.set(entryPc, rebuilt);
-            }
-            this.syncWasmRoute(entryPc);
-          }
+          for (const entry of shard.entries) this.syncWasmRoute(entry.pcValue);
         };
         this.traces.set(pc, dispose);
         for (const entry of shard.entries) this.syncWasmRoute(entry.pcValue);
@@ -956,17 +949,20 @@ export class DirectJitSessionImpl implements DirectJitSession {
         };
       }
     }
+    // An entry-only trace can temporarily cover a sibling route in an internal trace group.
+    // Its miss and release must use the current fallback, not the one present at install time.
+    const entryFallbackGroup = normal === ownerGroup?.fallback ? ownerGroup : undefined;
     const step: ResidentStep = (frame, deadline, at, constants) =>
       attempt(frame, deadline) ??
       (typeof normal === 'function'
-        ? normal(frame, deadline, at, constants)
+        ? (entryFallbackGroup?.fallback ?? normal)(frame, deadline, at, constants)
         : normal.step(frame, deadline, normal.nextPc, constants));
     this.routes.set(pc, step);
     let active = true;
     const dispose = () => {
       if (!active) return;
       active = false;
-      if (this.routes.get(pc) === step) this.routes.set(pc, normal);
+      if (this.routes.get(pc) === step) this.routes.set(pc, entryFallbackGroup?.fallback ?? normal);
       this.traces.delete(pc);
       clearShadowTraces();
       this.syncWasmRoute(pc);

@@ -12,6 +12,7 @@ import {
   type DeviceBatch,
   type DeviceContext,
   type DeviceFactory,
+  type DirectBatchStats,
   type InputChannel,
   type InputNotification,
   type JitCodeRegion,
@@ -202,6 +203,7 @@ const validOptions: BoardOptions = {
   execution: 'throughput',
   cpuQuantum: 10_000_000,
   batchExecution: true,
+  directBatchDiagnostics: true,
   boardFusion: true,
   wasmShards: false,
 };
@@ -211,12 +213,14 @@ const onlyOption: Record<keyof BoardOptions, number> = {
   execution: 0,
   cpuQuantum: 0,
   batchExecution: 0,
+  directBatchDiagnostics: 0,
   boardFusion: 0,
   wasmShards: 0,
 };
 void onlyOption;
 const board: Board = createBoard(library, description, validOptions);
-void board;
+const directBatchStats: readonly DirectBatchStats[] | undefined = board.readDirectBatchStats();
+void directBatchStats;
 const errorEvent: Event<RuntimeDiagnostic> = board.onDidError;
 const diagnosticEvent: Event<RuntimeDiagnostic> = board.onDidDiagnostic;
 const subscription: Disposable = errorEvent((diagnostic) => {
@@ -276,6 +280,11 @@ function rejectsWrongShapes(
   const nullBatch: BoardOptions = { batchExecution: null };
   // @ts-expect-error Batch execution is not a mode name.
   const stringBatch: BoardOptions = { batchExecution: 'on' };
+  // @ts-expect-error Explicit undefined is not omission.
+  const undefinedBatchDiagnostics: BoardOptions = { directBatchDiagnostics: undefined };
+  // @ts-expect-error Diagnostics are an explicit boolean.
+  const stringBatchDiagnostics: BoardOptions = { directBatchDiagnostics: 'on' };
+  void [undefinedBatchDiagnostics, stringBatchDiagnostics];
   // @ts-expect-error A start target requires its declared index.
   const badBatchTarget: ProcessBatchRegistration = { process: { kind: 'start' }, loop: 0 };
   const nullStopBefore: ProcessBatchRegistration = {

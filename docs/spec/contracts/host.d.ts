@@ -413,6 +413,8 @@ export interface BoardOptions {
    * 仅在 `execution: 'throughput'` 时生效，创建期配置错误使用 `INVALID_CONFIGURATION`。
    */
   readonly batchExecution?: boolean;
+  /** Collect Direct batch diagnostics. Defaults to false, independently of batchExecution. */
+  readonly directBatchDiagnostics?: boolean;
   /**
    * 启用静态网表自动板级融合；省略为 `true`，存在时必须为布尔值。
    * 仅在 `execution: 'throughput'` 时生效，创建期配置错误使用 `INVALID_CONFIGURATION`。
@@ -478,6 +480,53 @@ export declare class SimulationError extends Error {
   constructor(diagnostic: RuntimeDiagnostic);
 }
 
+export type DirectBatchBindingDeclineReason =
+  | 'invalidMark'
+  | 'missingMember'
+  | 'unsupportedMember'
+  | 'unsupportedSummary'
+  | 'writeSet'
+  | 'conflict'
+  | 'stale';
+
+export type DirectBatchRuntimeDeclineReason =
+  'scheduler' | 'resource' | 'stale' | 'none' | 'result';
+
+export interface DirectBatchDeclines {
+  /** Rejected marks or bindings; may include repeated checks of the same entry. */
+  readonly binding: Readonly<Partial<Record<DirectBatchBindingDeclineReason, number>>>;
+  /** Declines after reaching an installed candidate. Does not count skipped cooldown entries. */
+  readonly runtime: Readonly<Partial<Record<DirectBatchRuntimeDeclineReason, number>>>;
+}
+
+export interface DirectBatchEntryStats {
+  readonly pc: number;
+  /** Trials of installed candidates, including trials that declined. */
+  readonly attempts: number;
+  readonly hits: number;
+  /** Equivalent original instructions reported by successful summaries. */
+  readonly instructions: number;
+  readonly advancedPs: number;
+  readonly declined: DirectBatchDeclines;
+  /** First successful batch after one or more Direct checkpoint publications for this JIT. */
+  readonly reentries: number;
+}
+
+/** Cumulative diagnostics for one JIT registration, including PCs omitted from entries. */
+export interface DirectBatchStats extends Omit<DirectBatchEntryStats, 'pc'> {
+  readonly instanceId: string;
+  readonly entry: string;
+  readonly directCompiles: number;
+  readonly directCalls: number;
+  readonly directFallbacks: number;
+  /** Generic JIT instructions started, including precise execution and boards with multiple JITs. */
+  readonly directGenericInstructions: number;
+  /** Entries into the Direct publish checkpoint, including checkpoints that yielded. */
+  readonly publications: number;
+  /** Up to the first 64 candidate PCs observed, in encounter order. */
+  readonly entries: readonly DirectBatchEntryStats[];
+}
+
 export interface Board extends Disposable {
   readonly time: number;
   readonly status: BoardStatus;
@@ -485,6 +534,8 @@ export interface Board extends Disposable {
   readonly onDidError: Event<RuntimeDiagnostic>;
   readonly onDidDiagnostic: Event<RuntimeDiagnostic>;
   runUntil(target: number): void;
+  /** An independent frozen snapshot of active registrations while idle; undefined unless diagnostics were enabled. */
+  readDirectBatchStats(): readonly DirectBatchStats[] | undefined;
 }
 /** 同步捕获配置、建立资源与调用工厂；成功后才返回 ready 板。 */
 export declare function createBoard(

@@ -36,6 +36,7 @@ import {
   cancelPollingReservation,
   invalidateJitForFusion,
   prepareJitStartup,
+  snapshotDirectBatchStats,
   readDirectCheckpointStats,
   runJit,
   syncJitCall,
@@ -82,6 +83,7 @@ import {
   type BoardPinSample,
   type BoardStatus,
   type BoardStopReason,
+  type DirectBatchStats,
   type DeviceAdapter,
   type DeviceLibrary,
   type DeviceLibraryEntry,
@@ -324,6 +326,7 @@ class BoardRuntime implements Board {
   readonly execution: 'throughput' | 'precise';
   /** Effective process/JIT batch admission; false in precise mode even if requested. */
   readonly batchExecution: boolean;
+  readonly directBatchDiagnostics: boolean;
   /** Effective board fusion admission; true in throughput mode unless opted out or blocked by hooks. */
   readonly boardFusion: boolean;
   /** Opt-in WebAssembly compilation for eligible looping resident shards. */
@@ -365,6 +368,7 @@ class BoardRuntime implements Board {
         'execution',
         'cpuQuantum',
         'batchExecution',
+        'directBatchDiagnostics',
         'boardFusion',
         'wasmShards',
         'directTracePolicy',
@@ -381,6 +385,12 @@ class BoardRuntime implements Board {
       if (typeof requestedBatchExecution !== 'boolean')
         throw new TypeError('batchExecution must be a boolean');
       this.batchExecution = requestedBatchExecution && execution === 'throughput';
+      const requestedDirectBatchDiagnostics = Object.hasOwn(options, 'directBatchDiagnostics')
+        ? options.directBatchDiagnostics
+        : false;
+      if (typeof requestedDirectBatchDiagnostics !== 'boolean')
+        throw new TypeError('directBatchDiagnostics must be a boolean');
+      this.directBatchDiagnostics = requestedDirectBatchDiagnostics;
       const requestedBoardFusion = Object.hasOwn(options, 'boardFusion')
         ? options.boardFusion
         : true;
@@ -688,7 +698,7 @@ class BoardRuntime implements Board {
       checkpoints: Object.freeze(
         this.instances.flatMap((instance) =>
           instance.jits.map((jit) => {
-            const stats = readDirectCheckpointStats(jit);
+            const stats = this.checkpointDiagnostics ? readDirectCheckpointStats(jit) : undefined;
             return Object.freeze({
               instance: instance.id,
               publications: stats?.publications ?? 0,
@@ -3107,6 +3117,13 @@ class BoardRuntime implements Board {
       this.current = undefined;
       this.phase = 'idle';
     }
+  }
+  readDirectBatchStats(): readonly DirectBatchStats[] | undefined {
+    this.assertDebugInspectAllowed();
+    if (!this.directBatchDiagnostics) return undefined;
+    const snapshots: DirectBatchStats[] = [];
+    for (const jit of this.jits) if (jit.active) snapshots.push(snapshotDirectBatchStats(jit));
+    return Object.freeze(snapshots);
   }
   readPinSamples(): readonly BoardPinSample[] {
     if (this.status === 'disposed') return [];

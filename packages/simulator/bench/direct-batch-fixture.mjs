@@ -31,6 +31,7 @@ function stateFields(types) {
 export function createDirectBatchFixture(api, modelApi, options = {}) {
   const {
     batchExecution = false,
+    directBatchDiagnostics,
     execution = 'throughput',
     cpuQuantum,
     mark = 'none',
@@ -246,6 +247,7 @@ export function createDirectBatchFixture(api, modelApi, options = {}) {
     {
       execution,
       batchExecution,
+      ...(directBatchDiagnostics === undefined ? {} : { directBatchDiagnostics }),
       ...(cpuQuantum === undefined ? {} : { cpuQuantum }),
     },
   );

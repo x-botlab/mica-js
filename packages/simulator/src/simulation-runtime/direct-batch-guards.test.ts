@@ -1,9 +1,7 @@
 import { createDeviceBuilder, types } from '@mica-js/device-model';
 import { describe, expect, it } from 'vitest';
 import { createBoard, createDeviceLibrary } from '../runtime';
-import type { Instance } from '../runtime/instance';
-import { readDirectBatchStats } from '../runtime/jit';
-import type { JitTranslate } from '../types';
+import type { DeviceDebugAccess, JitTranslate } from '../types';
 
 type Scenario = 'continuation' | 'observer' | 'invalidTime' | 'replacedMember';
 
@@ -14,6 +12,7 @@ function setup(scenario: Scenario, batchExecution: boolean, cpuQuantum = 1000) {
   for (const name of ['pc', 'count', 'scratch']) device.state({ name, type: number, initial: 0 });
   device.state({ name: 'detour', type: bool, initial: false });
   const values: [number, unknown][] = [];
+  let debug: DeviceDebugAccess;
   if (scenario === 'observer') {
     device.channel({ name: 'scratchChange', type: number, direction: 'output', capacity: 64 });
     device.on({ name: 'observeScratch', sourcePath: ['scratch'] }, (body) => {
@@ -116,6 +115,7 @@ function setup(scenario: Scenario, batchExecution: boolean, cpuQuantum = 1000) {
         id: 'dut',
         model: device.finish(),
         create(context) {
+          debug = context.debug;
           const registration = context.attachJit({
             entry: 'cpu',
             code: 'code',
@@ -133,16 +133,15 @@ function setup(scenario: Scenario, batchExecution: boolean, cpuQuantum = 1000) {
       },
     ]),
     { instances: [{ id: 'dut', type: 'dut' }], nets: [] },
-    { batchExecution, cpuQuantum },
+    { batchExecution, cpuQuantum, directBatchDiagnostics: true },
   );
-  const instance = (board as unknown as { instances: readonly Instance[] }).instances[0]!;
   return {
     board,
     values,
-    stats: () => readDirectBatchStats(instance.jits[0]!)!,
+    stats: () => board.readDirectBatchStats()![0]!,
     snapshot: () => [
       board.time,
-      ...['pc', 'count', 'scratch', 'detour'].map((name) => instance.states.get(name)),
+      ...['pc', 'count', 'scratch', 'detour'].map((name) => debug.readState(name)),
     ],
   };
 }
@@ -187,7 +186,7 @@ describe('Direct batch guard and continuation boundaries', () => {
       for (const at of [9, 10, 11, 40]) advance(at);
       expect(enabled.values.length).toBeGreaterThan(0);
       expect(enabled.stats().hits).toBe(0);
-      expect(enabled.stats().declined.resource).toBeGreaterThan(0);
+      expect(enabled.stats().declined.runtime.resource).toBeGreaterThan(0);
     });
   });
 
@@ -195,7 +194,7 @@ describe('Direct batch guard and continuation boundaries', () => {
     compare('invalidTime', (advance, enabled) => {
       for (const at of [9, 10, 11, 31]) advance(at);
       expect(enabled.stats().hits).toBe(0);
-      expect(enabled.stats().declined.result).toBeGreaterThan(0);
+      expect(enabled.stats().declined.runtime.result).toBeGreaterThan(0);
     });
   });
 
@@ -206,7 +205,7 @@ describe('Direct batch guard and continuation boundaries', () => {
       expect(hits).toBeGreaterThan(0);
       for (const at of [42, 53, 100]) advance(at);
       expect(enabled.stats().hits).toBe(hits);
-      expect(enabled.stats().declined.stale).toBeGreaterThan(0);
+      expect(enabled.stats().declined.binding.stale).toBeGreaterThan(0);
     });
   });
 });

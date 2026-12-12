@@ -1305,8 +1305,11 @@ function createDirectFrame(
   barrier: DirectBarriers,
   wasmBridge: ReturnType<typeof createBoardWasmBridge> | undefined,
 ): RuntimeDirectFrame {
-  // Counters are created once, only when the benchmark opted in; legacy directStats is untouched.
-  const checkpointStats = board.checkpointDiagnostics ? directCheckpointStats(jit) : undefined;
+  // Both diagnostic readers use the same opt-in checkpoint counts.
+  const checkpointStats =
+    board.checkpointDiagnostics || board.directBatchDiagnostics
+      ? directCheckpointStats(jit)
+      : undefined;
   return new DirectFrame(board, jit, layout, session, barrier, checkpointStats, wasmBridge);
 }
 

@@ -556,7 +556,12 @@ export function translateBlock(
       jit.cacheMemories.add(entry.codeRegion?.memory ?? jit.options.code);
     }
     if (directBatchMarks !== undefined || jit.directBatches !== undefined)
-      commitDirectBatchMarks(jit, instructions, directBatchMarks ?? []);
+      commitDirectBatchMarks(
+        jit,
+        instructions,
+        directBatchMarks ?? [],
+        board.directBatchDiagnostics,
+      );
     if (jit.options.directTier !== undefined) reconcilePromotions(jit, instructions, oldEntries);
     // A block may legally span multiple PCs. Every entry gets its own logical region; direct
     // sessions only admit primary/fallback entries. The start region only supplies the

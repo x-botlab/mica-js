@@ -4,7 +4,11 @@ import {
   analyzeDirectBatchInstruction,
   compileDirectBatchSummary,
 } from '@mica-js/compiler';
-import type { JitDirectBatchMark } from '../../types';
+import type {
+  DirectBatchBindingDeclineReason,
+  DirectBatchRuntimeDeclineReason,
+  JitDirectBatchMark,
+} from '../../types';
 import { dataObject } from '../../values';
 import { MAX_TIME } from '../execution';
 import type {
@@ -17,32 +21,18 @@ import type {
 } from '../state';
 import type { mergedDirectFunctions } from './direct';
 import { codeRegionFor, effectiveDelays, effectivePolling } from './marks';
-import type { JitRuntimeHost } from './stats';
+import {
+  type DirectBatchCounters,
+  type JitRuntimeHost,
+  createDirectBatchCounters,
+  directBatchEntryCounters,
+} from './stats';
 import { hasJitTemplates } from './templates';
 
 type Lease = NonNullable<ReturnType<DirectJitSession['installTrace']>>;
 type Binding = Parameters<typeof compileDirectBatchSummary>[1];
 type Summary = NonNullable<ReturnType<typeof compileDirectBatchSummary>>;
-type Decline =
-  | 'invalidMark'
-  | 'missingMember'
-  | 'unsupportedMember'
-  | 'unsupportedSummary'
-  | 'writeSet'
-  | 'conflict'
-  | 'scheduler'
-  | 'resource'
-  | 'stale'
-  | 'none'
-  | 'result';
-
-export interface DirectBatchStats {
-  readonly attempts: number;
-  readonly hits: number;
-  readonly instructions: number;
-  readonly advancedPs: number;
-  readonly declined: Readonly<Partial<Record<Decline, number>>>;
-}
+type EntryCounters = ReturnType<typeof directBatchEntryCounters>;
 
 interface Candidate {
   readonly mark: JitDirectBatchMark;
@@ -57,6 +47,7 @@ interface Candidate {
 
 interface BindingCache {
   readonly binding: Binding;
+  readonly staticRejects: WeakSet<Candidate>;
   readonly summaries: WeakMap<Decl<'function'>, Summary | undefined>;
   readonly effects: WeakMap<
     JitInstruction['body'],
@@ -73,25 +64,26 @@ export interface DirectBatchRegistry {
   changed: boolean;
   needsIdle: boolean;
   bindingCache?: BindingCache;
-  readonly stats: {
-    attempts: number;
-    hits: number;
-    instructions: number;
-    advancedPs: number;
-    declined: Partial<Record<Decline, number>>;
-  };
+  readonly diagnostics: DirectBatchCounters | undefined;
 }
 
-export function readDirectBatchStats(jit: Jit): DirectBatchStats | undefined {
-  const stats = jit.directBatches?.stats;
-  return stats === undefined
-    ? undefined
-    : Object.freeze({ ...stats, declined: Object.freeze({ ...stats.declined }) });
+function bindingDecline(
+  counters: DirectBatchCounters | undefined,
+  entry: EntryCounters,
+  reason: DirectBatchBindingDeclineReason,
+): undefined {
+  if (counters !== undefined) counters.binding[reason] = (counters.binding[reason] ?? 0) + 1;
+  if (entry !== undefined) entry.binding[reason] = (entry.binding[reason] ?? 0) + 1;
+  return undefined;
 }
 
-function decline(registry: DirectBatchRegistry, reason: Decline): undefined {
-  const counts = registry.stats.declined;
-  counts[reason] = (counts[reason] ?? 0) + 1;
+function runtimeDecline(
+  counters: DirectBatchCounters | undefined,
+  entry: EntryCounters,
+  reason: DirectBatchRuntimeDeclineReason,
+): undefined {
+  if (counters !== undefined) counters.runtime[reason] = (counters.runtime[reason] ?? 0) + 1;
+  if (entry !== undefined) entry.runtime[reason] = (entry.runtime[reason] ?? 0) + 1;
   return undefined;
 }
 
@@ -158,6 +150,7 @@ export function commitDirectBatchMarks(
   jit: Jit,
   instructions: readonly JitInstruction[],
   marks: readonly CapturedDirectBatchMark[],
+  diagnostics: boolean,
 ): void {
   const oldRegistry = jit.directBatches;
   if (oldRegistry === undefined && marks.length === 0) return;
@@ -170,7 +163,7 @@ export function commitDirectBatchMarks(
     changed: true,
     needsIdle: false,
     session: undefined,
-    stats: { attempts: 0, hits: 0, instructions: 0, advancedPs: 0, declined: {} },
+    diagnostics: diagnostics ? createDirectBatchCounters(jit) : undefined,
   });
   if (registry.version !== version) {
     registry.candidates.clear();
@@ -201,12 +194,16 @@ export function commitDirectBatchMarks(
   for (const { pc } of instructions) occurrences.set(pc, (occurrences.get(pc) ?? 0) + 1);
   const marked = new Set<number>();
   for (const { pc, mark } of marks) {
+    const entry =
+      pc === undefined || !occurrences.has(pc)
+        ? undefined
+        : directBatchEntryCounters(registry.diagnostics, pc);
     if (pc === undefined || marked.has(pc) || mark === undefined || occurrences.get(pc) !== 1) {
       if (pc !== undefined) {
         marked.add(pc);
         if (occurrences.has(pc)) candidates.delete(pc);
       }
-      decline(registry, 'invalidMark');
+      bindingDecline(registry.diagnostics, entry, 'invalidMark');
       continue;
     }
     marked.add(pc);
@@ -231,30 +228,34 @@ export function releaseDirectBatchLeases(jit: Jit): void {
   registry.needsIdle = false;
 }
 
-function installCandidate(
-  board: JitRuntimeHost,
+interface BoundBatchEffects {
+  readonly summary: Summary;
+  readonly pcIndex: number;
+  readonly guardedWrites: readonly ResourceSlot[];
+  readonly externalInputs: readonly ResourceSlot[];
+  readonly writesOscillator: boolean;
+  readonly readsOscillator: boolean;
+}
+
+/** Resolve the translated members and all state slots the summary may affect. */
+function bindCandidateEffects(
   jit: Jit,
-  direct: DirectExecution,
+  session: DirectJitSession,
   layout: DirectJitLayout,
   cache: BindingCache,
-  registry: DirectBatchRegistry,
   candidate: Candidate,
-): Lease | undefined {
+  version: number,
+): BoundBatchEffects | DirectBatchBindingDeclineReason {
+  if (candidate.stale) return 'stale';
   const { mark, members } = candidate;
-  const { session } = direct;
-  const instance = jit.instance;
   const { binding, effects, summaries } = cache;
-  const primaryCode = jit.options.code;
   const pcName = jit.options.pc;
-  const pcIndex = layout.states.get(pcName)!;
   const reads = new Set<string>();
   const writes = new Set([pcName]);
-  if (candidate.stale) return decline(registry, 'stale');
   for (const member of members) {
-    if (member === undefined) return decline(registry, 'missingMember');
-    if (jit.cache.get(member.pc) !== member || member.codeVersion !== registry.version)
-      return decline(registry, 'stale');
-    if (member.directBatchPrimary !== true) return decline(registry, 'unsupportedMember');
+    if (member === undefined) return 'missingMember';
+    if (jit.cache.get(member.pc) !== member || member.codeVersion !== version) return 'stale';
+    if (member.directBatchPrimary !== true) return 'unsupportedMember';
     if (
       member.batch !== undefined ||
       member.loop !== undefined ||
@@ -264,72 +265,191 @@ function installCandidate(
       effectivePolling(jit).has(member.pc) ||
       effectiveDelays(jit).has(member.pc)
     )
-      return decline(registry, 'conflict');
-    if (!session.has(member.pc)) return decline(registry, 'unsupportedMember');
+      return 'conflict';
+    if (!session.has(member.pc)) return 'unsupportedMember';
     const body = member.body;
     if (!effects.has(body)) effects.set(body, analyzeDirectBatchInstruction(body, binding));
     const effect = effects.get(body);
-    if (effect === undefined) return decline(registry, 'unsupportedMember');
+    if (effect === undefined) return 'unsupportedMember';
     for (const name of effect.reads) reads.add(name);
     for (const name of effect.writes) writes.add(name);
   }
   const declaration = binding.functions?.get(mark.summarize);
-  if (declaration === undefined) return decline(registry, 'unsupportedSummary');
+  if (declaration === undefined) return 'unsupportedSummary';
   if (!summaries.has(declaration))
     summaries.set(declaration, compileDirectBatchSummary(declaration, binding));
   const summary = summaries.get(declaration);
-  if (summary === undefined) return decline(registry, 'unsupportedSummary');
+  if (summary === undefined) return 'unsupportedSummary';
+
   for (const { name } of summary.reads) reads.add(name);
   const guardedWrites = [...writes].map((name) => layout.stateSlots[layout.states.get(name)!]!);
   const externalInputs = summary.reads
     .filter(({ name }) => !writes.has(name))
     .map(({ index }) => layout.stateSlots[index]!);
   writes.delete(pcName);
-  for (const { name } of summary.writes)
-    if (!writes.delete(name)) return decline(registry, 'writeSet');
-  for (const name of mark.transientWrites ?? [])
-    if (!writes.delete(name)) return decline(registry, 'writeSet');
-  if (writes.size !== 0) return decline(registry, 'writeSet');
-  // The board marks oscillator resources before registering any Direct routes. Their
-  // identities are fixed; only whether an oscillator is currently parked can change.
-  const writesOscillator = guardedWrites.some((slot) => slot.oscillatorState);
-  const readsOscillator = [...reads].some(
-    (name) => layout.stateSlots[layout.states.get(name)!]!.oscillatorState,
-  );
+  for (const { name } of summary.writes) if (!writes.delete(name)) return 'writeSet';
+  for (const name of mark.transientWrites ?? []) if (!writes.delete(name)) return 'writeSet';
+  if (writes.size !== 0) return 'writeSet';
+  // Oscillator resources are fixed before Direct runs. Only whether they are parked can change.
+  return {
+    summary,
+    pcIndex: layout.states.get(pcName)!,
+    guardedWrites,
+    externalInputs,
+    writesOscillator: guardedWrites.some((slot) => slot.oscillatorState),
+    readsOscillator: [...reads].some(
+      (name) => layout.stateSlots[layout.states.get(name)!]!.oscillatorState,
+    ),
+  };
+}
+
+type SummaryRunner = ReturnType<Summary['createRunner']>;
+type BatchAttempt = Parameters<DirectJitSession['installTrace']>[1];
+
+function startCooldown(
+  registry: DirectBatchRegistry,
+  candidate: Candidate,
+  now: number,
+  delay: number,
+  observerRevision: number,
+): void {
+  candidate.retryAt = Math.min(MAX_TIME, now + delay);
+  candidate.missedObserverRevision = observerRevision;
+  registry.cooling.add(candidate);
+}
+
+function clearCooldown(registry: DirectBatchRegistry, candidate: Candidate): void {
+  candidate.retryAt = 0;
+  candidate.retryInputs = undefined;
+  registry.cooling.delete(candidate);
+}
+
+/** Trial execution only changes the runner's scratch. Check every output before the commit. */
+function trialBatch(
+  jit: Jit,
+  runner: SummaryRunner,
+  outputs: Summary['writes'],
+  states: readonly unknown[],
+  now: number,
+  end: number,
+  pc: number,
+): 'none' | 'result' | undefined {
+  try {
+    if (!runner.run(states, now, end, pc)) return 'none';
+  } catch {
+    // Invalid arithmetic or a result the runner could not represent.
+    return 'result';
+  }
+  const { nextAtPs, nextPc, instructions, values } = runner;
+  if (
+    !Number.isSafeInteger(nextAtPs) ||
+    nextAtPs <= now ||
+    nextAtPs >= end ||
+    !isPc(nextPc) ||
+    codeRegionFor(jit, nextPc) === undefined ||
+    !Number.isSafeInteger(instructions) ||
+    instructions <= 0
+  )
+    return 'result';
+  for (let index = 0; index < outputs.length; index++) {
+    const value = values[index];
+    if (
+      outputs[index]!.type === 'bool'
+        ? typeof value !== 'boolean'
+        : typeof value !== 'number' || !Number.isFinite(value)
+    )
+      return 'result';
+  }
+  return undefined;
+}
+
+/** Publish the updated bank and PC at the usual Direct boundary. */
+function commitBatch(
+  frame: DirectJitFrame,
+  pcIndex: number,
+  outputs: Summary['writes'],
+  runner: SummaryRunner,
+): number {
+  const { values, nextPc, nextAtPs } = runner;
+  for (let index = 0; index < outputs.length; index++) {
+    const slot = outputs[index]!.index;
+    frame.states[slot] = values[index];
+    frame.stateDirty[slot >>> 5]! |= 1 << (slot & 31);
+  }
+  frame.states[pcIndex] = nextPc;
+  frame.stateDirty[pcIndex >>> 5]! |= 1 << (pcIndex & 31);
+  frame.time = nextAtPs;
+  return nextPc;
+}
+
+function recordBatchHit(
+  counters: DirectBatchCounters,
+  entry: EntryCounters,
+  instructions: number,
+  advancedPs: number,
+): void {
+  counters.hits++;
+  counters.instructions += instructions;
+  counters.advancedPs += advancedPs;
+  if (entry !== undefined) {
+    entry.hits++;
+    entry.instructions += instructions;
+    entry.advancedPs += advancedPs;
+  }
+  const published = counters.checkpoint.publications;
+  if (published !== counters.lastMatchedPublication) {
+    counters.lastMatchedPublication = published;
+    counters.reentries++;
+    if (entry !== undefined) entry.reentries++;
+  }
+}
+
+function createBatchAttempt(
+  board: JitRuntimeHost,
+  jit: Jit,
+  direct: DirectExecution,
+  registry: DirectBatchRegistry,
+  candidate: Candidate,
+  bound: BoundBatchEffects,
+  entry: EntryCounters,
+): BatchAttempt {
+  const { summary, pcIndex, guardedWrites, externalInputs, writesOscillator, readsOscillator } =
+    bound;
+  const counters = registry.diagnostics;
+  const instance = jit.instance;
+  const primaryCode = jit.options.code;
+  const pc = candidate.mark.pc;
+  const revision = jit.revision;
+  const version = registry.version;
+  const runner = summary.createRunner();
+  const outputs = summary.writes;
+  const { missLimit, retryPs } = board.directTracePolicy;
   let observerRevision = -1;
   let writesObserved = false;
-  const runner = summary.createRunner();
-  const version = registry.version;
-  const revision = jit.revision;
-  const outputs = summary.writes;
-  const missLimit = board.directTracePolicy.missLimit;
-  const retryDelay = board.directTracePolicy.retryPs;
   const miss = (now: number, reason: 'none' | 'resource' | 'result'): undefined => {
     if (++candidate.consecutiveMisses >= missLimit) {
-      candidate.retryAt = Math.min(MAX_TIME, now + retryDelay);
-      candidate.missedObserverRevision = instance.observerRevision;
+      startCooldown(registry, candidate, now, retryPs, instance.observerRevision);
       // Changes outside the folded write set may make a previously declined summary useful.
       candidate.retryInputs = externalInputs.map((slot) => ({ slot, version: slot.version }));
       candidate.consecutiveMisses = 0;
-      registry.cooling.add(candidate);
       registry.needsIdle = true;
     }
-    return decline(registry, reason);
+    return runtimeDecline(counters, entry, reason);
   };
-  const attempt = (frame: DirectJitFrame, deadline: number): number | undefined => {
+  return (frame, deadline) => {
     const now = frame.time;
     if (candidate.retryAt > now && candidate.missedObserverRevision === instance.observerRevision)
       return undefined;
-    const stats = registry.stats;
-    stats.attempts++;
+    if (counters !== undefined) counters.attempts++;
+    if (entry !== undefined) entry.attempts++;
     if (
       jit.direct !== direct ||
       jit.directStale ||
       revision !== jit.revision ||
       version !== instance.codeVersion(primaryCode) ||
-      frame.states[pcIndex] !== mark.pc
+      frame.states[pcIndex] !== pc
     )
-      return decline(registry, 'stale');
+      return runtimeDecline(counters, entry, 'stale');
     if (
       jit.debug.active ||
       jit.execution !== undefined ||
@@ -339,73 +459,64 @@ function installCandidate(
       frame.publishPending ||
       frame.fusedPending
     )
-      return decline(registry, 'scheduler');
+      return runtimeDecline(counters, entry, 'scheduler');
     const end = board.directBatchLimit(jit, now, deadline);
-    if (end === undefined) return decline(registry, 'scheduler');
-    // Admission excludes every parked JIT, so none of these slots can have a JIT waiter.
-    // Read the live revision: observations can change while settling an earlier boundary.
+    if (end === undefined) return runtimeDecline(counters, entry, 'scheduler');
+    // The scheduler has excluded parked JITs. A previous checkpoint may still have changed
+    // state subscribers, so compare the live observer revision before using the cached result.
     if (observerRevision !== instance.observerRevision) {
       observerRevision = instance.observerRevision;
       writesObserved = guardedWrites.some((slot) => slot.subscribers.size !== 0);
     }
     if (writesObserved || writesOscillator || (readsOscillator && board.hasParkedOscillators))
       return miss(now, 'resource');
-    try {
-      if (!runner.run(frame.states, now, end, mark.pc)) return miss(now, 'none');
-    } catch {
-      // Invalid arithmetic or a result the compiler could not represent. Trial output is
-      // scratch owned by this runner, so ordinary execution still starts at the same PC.
-      return miss(now, 'result');
-    }
-    const { nextAtPs, nextPc, instructions, values } = runner;
-    if (
-      !Number.isSafeInteger(nextAtPs) ||
-      nextAtPs <= now ||
-      nextAtPs >= end ||
-      !isPc(nextPc) ||
-      codeRegionFor(jit, nextPc) === undefined ||
-      !Number.isSafeInteger(instructions) ||
-      instructions <= 0
-    )
-      return miss(now, 'result');
-    for (let index = 0; index < outputs.length; index++) {
-      const value = values[index];
-      if (
-        outputs[index]!.type === 'bool'
-          ? typeof value !== 'boolean'
-          : typeof value !== 'number' || !Number.isFinite(value)
-      )
-        return miss(now, 'result');
-    }
+    const decline = trialBatch(jit, runner, outputs, frame.states, now, end, pc);
+    if (decline !== undefined) return miss(now, decline);
 
-    // Publish this bank and PC through the usual Direct boundary after advancing the frame.
-    for (let index = 0; index < outputs.length; index++) {
-      const slot = outputs[index]!.index;
-      frame.states[slot] = values[index];
-      frame.stateDirty[slot >>> 5]! |= 1 << (slot & 31);
-    }
-    frame.states[pcIndex] = nextPc;
-    frame.stateDirty[pcIndex >>> 5]! |= 1 << (pcIndex & 31);
-    frame.time = nextAtPs;
+    const nextPc = commitBatch(frame, pcIndex, outputs, runner);
     candidate.consecutiveMisses = 0;
-    if (candidate.retryAt !== 0) {
-      candidate.retryAt = 0;
-      candidate.retryInputs = undefined;
-      registry.cooling.delete(candidate);
-    }
-    stats.hits++;
-    stats.instructions += instructions;
-    stats.advancedPs += nextAtPs - now;
+    if (candidate.retryAt !== 0) clearCooldown(registry, candidate);
+    if (counters !== undefined)
+      recordBatchHit(counters, entry, runner.instructions, frame.time - now);
     return nextPc;
   };
-  const lease = session.installTrace(mark.pc, attempt, true);
+}
+
+function installCandidate(
+  board: JitRuntimeHost,
+  jit: Jit,
+  direct: DirectExecution,
+  layout: DirectJitLayout,
+  cache: BindingCache,
+  registry: DirectBatchRegistry,
+  candidate: Candidate,
+): Lease | undefined {
+  // The bound helper table and member IR cannot change within this candidate. A stale
+  // replacement still goes through binding so it cannot be confused with a summary rejection.
+  if (!candidate.stale && cache.staticRejects.has(candidate)) return undefined;
+  const pc = candidate.mark.pc;
+  const counters = registry.diagnostics;
+  const entry = directBatchEntryCounters(counters, pc);
+  const { session } = direct;
+  const bound = bindCandidateEffects(jit, session, layout, cache, candidate, registry.version);
+  if (typeof bound === 'string') {
+    // These reasons are reached only after all members resolved. Route and timing conflicts,
+    // missing members, and all other admission failures can change on the next binding.
+    if (bound === 'unsupportedSummary' || bound === 'writeSet') cache.staticRejects.add(candidate);
+    return bindingDecline(counters, entry, bound);
+  }
+  const attempt = createBatchAttempt(board, jit, direct, registry, candidate, bound, entry);
+  const lease = session.installTrace(pc, attempt, true);
   if (lease !== undefined) return lease;
-  // An automatic trace already owns this head, or its shard cannot support an
-  // internal trace yet. Give the existing route priority and revisit it later.
-  candidate.retryAt = Math.min(MAX_TIME, board.time + retryDelay);
-  candidate.missedObserverRevision = instance.observerRevision;
-  registry.cooling.add(candidate);
-  return decline(registry, 'conflict');
+  // Give an existing trace priority and revisit the entry once its cooldown expires.
+  startCooldown(
+    registry,
+    candidate,
+    board.time,
+    board.directTracePolicy.retryPs,
+    jit.instance.observerRevision,
+  );
+  return bindingDecline(counters, entry, 'conflict');
 }
 
 function bindingFor(
@@ -434,6 +545,7 @@ function bindingFor(
       ...(functions === undefined ? {} : { functions }),
       constants: jit.instance.constants,
     },
+    staticRejects: new WeakSet(),
     summaries: new WeakMap(),
     effects: new WeakMap(),
   });
@@ -471,9 +583,7 @@ export function prepareDirectBatches(
       leases.get(pc)?.dispose();
       leases.delete(pc);
     } else {
-      candidate.retryAt = 0;
-      candidate.retryInputs = undefined;
-      registry.cooling.delete(candidate);
+      clearCooldown(registry, candidate);
       if (!leases.has(pc)) needBinding = true;
     }
   }
@@ -497,7 +607,10 @@ export function prepareDirectBatches(
       hasJitTemplates(jit) ||
       jit.debug.active
     ) {
-      decline(registry, 'conflict');
+      const counters = registry.diagnostics;
+      if (counters !== undefined)
+        for (const pc of candidates.keys())
+          bindingDecline(counters, directBatchEntryCounters(counters, pc), 'conflict');
       return Infinity;
     }
     const cache = bindingFor(

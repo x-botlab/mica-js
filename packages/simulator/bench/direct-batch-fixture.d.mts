@@ -5,6 +5,7 @@ export const FIRST_READY_PS: readonly number[];
 export const RELOAD: readonly number[];
 export interface DirectBatchFixtureOptions {
   readonly batchExecution?: boolean;
+  readonly directBatchDiagnostics?: boolean;
   readonly execution?: 'throughput' | 'precise';
   readonly cpuQuantum?: number;
   readonly mark?: 'none' | 'summary' | 'decline' | 'unsupported';
