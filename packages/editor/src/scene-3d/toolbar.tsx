@@ -27,6 +27,7 @@ export function Scene3DToolbar({
   running,
   busy,
   readOnly = false,
+  followCamera,
   placing,
   paused,
   timeScale,
@@ -61,6 +62,7 @@ export function Scene3DToolbar({
   readonly running: boolean;
   readonly busy: boolean;
   readonly readOnly?: boolean;
+  readonly followCamera: boolean;
   readonly placing: boolean;
   readonly paused: boolean;
   readonly timeScale: number;
@@ -296,8 +298,8 @@ export function Scene3DToolbar({
                 type="button"
                 title={title}
                 aria-label={title}
-                aria-pressed={tool === id}
-                disabled={busy || placing || (readOnly && id !== 'select')}
+                aria-pressed={!followCamera && tool === id}
+                disabled={busy || placing || followCamera || (readOnly && id !== 'select')}
                 onClick={() => onSetTool(id)}
               >
                 <Icon name={icon} />

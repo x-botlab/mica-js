@@ -94,6 +94,7 @@ export interface Scene3DWorkbenchOptions extends Omit<
 }
 
 export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
+  readonly followCamera: boolean;
   readonly tool: Scene3DTool;
   readonly placing: boolean;
   readonly paused: boolean;
