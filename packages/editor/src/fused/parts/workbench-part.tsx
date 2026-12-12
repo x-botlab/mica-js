@@ -16,6 +16,7 @@ import type {
 } from '../types';
 import type { ICanvasDevice } from '../canvas/geometry';
 import type { ContributionRegistry } from '../contributions/registry';
+import { SimulationLoadingOverlay } from '../../workbench/parts/simulation-loading-overlay';
 import { ActivityBarPart } from './activity-bar-part';
 import { CanvasPart, type ICanvasHandle, type IViewInput } from './canvas-part';
 import { SidebarPart } from './sidebar-part';
@@ -399,7 +400,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
           onOperationFailure={ui.failOperation}
         />
         {state.mode === 'run' && !state.busy && state.simulationStatus === 'starting' && (
-          <SimulationStarting />
+          <SimulationLoadingOverlay phase="starting" />
         )}
         <div className="mica-wb-canvas-status">
           {state.mode === 'run' && !state.busy && state.simulationStatus !== undefined && (
@@ -615,39 +616,6 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
         }}
       />
       <FloatingViewsPart ui={ui} />
-    </div>
-  );
-}
-
-function SimulationStarting() {
-  const segments = [
-    ['M148 263 L499 90 L499 177 L231 308 Z', '0;0;0.105;0.73;0.87;0.96;1'],
-    ['M532 90 L891 267 L805 309 L532 177 Z', '0;0.13;0.235;0.73;0.87;0.96;1'],
-    [
-      'M118 290 L465 469 L465 922 L118 738 Z M191 411 L191 691 L392 797 L392 515 Z',
-      '0;0.26;0.365;0.73;0.87;0.96;1',
-    ],
-    [
-      'M532 399 L604 362 L604 545 L905 395 L905 740 L532 934 Z M604 632 L604 808 L832 692 L832 518 Z',
-      '0;0.39;0.495;0.73;0.87;0.96;1',
-    ],
-  ];
-  return (
-    <div className="mica-wb-simulation-starting" role="status">
-      <svg viewBox="0 0 1024 1024" width="72" height="72" fill="currentColor" aria-hidden="true">
-        {segments.map(([path, keyTimes]) => (
-          <path key={path} d={path} fillRule="evenodd" opacity="0">
-            <animate
-              attributeName="opacity"
-              dur="3s"
-              repeatCount="indefinite"
-              values="0;0;1;1;1;0;0"
-              keyTimes={keyTimes}
-            />
-          </path>
-        ))}
-      </svg>
-      <span>仿真启动中…</span>
     </div>
   );
 }
