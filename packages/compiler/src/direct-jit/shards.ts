@@ -631,8 +631,42 @@ function residentHasLoop(entries: readonly Instruction[]): boolean {
 /** Keep frequently accessed scalar state live across entries in one resident shard. */
 export class ResidentState {
   private readonly locals = new Map<number, { name: string; word: string; bit: number }>();
+  private readonly readOnly = new Map<number, string>();
   private readonly dirtyWords: string[];
   private readonly clearDirty: string;
+
+  static timeOnly(): ResidentState {
+    return new ResidentState([], []);
+  }
+
+  static forFused(
+    bodies: readonly Instruction[],
+    closed: boolean,
+    binding: DirectJitBinding,
+  ): ResidentState {
+    const pc = binding.pc.index;
+    const writeSlots = new Set<number>([pc]);
+    const readSlots = new Set<number>();
+    for (const body of bodies) {
+      for (const name of body.writeStates) {
+        const slot = binding.states.get(name);
+        if (slot !== undefined) writeSlots.add(slot);
+      }
+      for (const name of body.readStates) {
+        const slot = binding.states.get(name);
+        if (slot !== undefined) readSlots.add(slot);
+      }
+    }
+    if (!closed || writeSlots.size > 8) return ResidentState.timeOnly();
+
+    const indices = [...writeSlots].sort((a, b) => a - b);
+    const readOnlyIndices: number[] = [];
+    for (const slot of readSlots) {
+      if (!writeSlots.has(slot)) readOnlyIndices.push(slot);
+    }
+    readOnlyIndices.sort((a, b) => a - b);
+    return new ResidentState(indices, readOnlyIndices);
+  }
 
   static forShard(
     entries: readonly Instruction[],
@@ -678,7 +712,7 @@ export class ResidentState {
     if (indices.length !== 0) return new ResidentState(indices);
   }
 
-  private constructor(indices: readonly number[]) {
+  private constructor(indices: readonly number[], readOnlyIndices: readonly number[] = []) {
     this.dirtyWords = Array.from({ length: Math.ceil(indices.length / 32) }, (_, word) =>
       word === 0 ? 'localDirty' : `localDirty${word}`,
     );
@@ -689,15 +723,39 @@ export class ResidentState {
         word: this.dirtyWords[ordinal >>> 5]!,
         bit: 1 << (ordinal & 31),
       });
+    for (const index of readOnlyIndices) {
+      if (!this.locals.has(index)) this.readOnly.set(index, `r${index}`);
+    }
   }
 
   slot(index: number): string | undefined {
-    return this.locals.get(index)?.name;
+    return this.locals.get(index)?.name ?? this.readOnly.get(index);
+  }
+
+  renderGuard(parts: FrameLine): string {
+    return parts
+      .map((part) =>
+        typeof part === 'string'
+          ? part
+          : part.kind === 'state'
+            ? (this.slot(part.slot) ?? part.source)
+            : part.source,
+      )
+      .join('');
   }
 
   prelude(): string {
+    if (this.locals.size === 0) {
+      const line = 'let shardTime = F.time;';
+      if (this.readOnly.size === 0) return line;
+      const ro = [...this.readOnly].map(([index, name]) => `${name} = S[${index}]`);
+      return `${line}\nconst ${ro.join(', ')};`;
+    }
     const locals = [...this.locals].map(([index, { name }]) => `${name} = S[${index}]`);
-    return `let ${this.clearDirty}, checkpointResult, shardTime = F.time, ${locals.join(', ')};`;
+    const line = `let ${this.clearDirty}, checkpointResult, shardTime = F.time, ${locals.join(', ')};`;
+    if (this.readOnly.size === 0) return line;
+    const ro = [...this.readOnly].map(([index, name]) => `${name} = S[${index}]`);
+    return `${line}\nconst ${ro.join(', ')};`;
   }
 
   private flush(accesses?: ReadonlySet<number>): string[] {
@@ -717,15 +775,18 @@ export class ResidentState {
   }
 
   private commit(): string {
+    if (this.locals.size === 0) return 'false';
     const values = [...this.locals.values()].map(({ name }) => name);
     return `(${this.dirtyWords.join(' | ')}) && commitState(S, SD, ${this.dirtyWords.join(', ')}, ${values.join(', ')})`;
   }
 
   exit(): string[] {
+    if (this.locals.size === 0) return ['F.time = shardTime;'];
     return ['F.time = shardTime;', `${this.commit()};`];
   }
 
   helper(): string[] {
+    if (this.locals.size === 0) return [];
     const values = [...this.locals.values()].map(({ name }) => name);
     return [
       `function commitState(S, SD, ${this.dirtyWords.join(', ')}, ${values.join(', ')}) {`,

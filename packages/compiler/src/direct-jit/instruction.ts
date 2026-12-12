@@ -147,6 +147,15 @@ export interface WasmEntrySource {
   readonly resolvedFunctions: ReadonlyMap<string, NonNullable<ReturnType<ResolveFunction>>>;
 }
 
+export interface GuardedFastPath {
+  readonly guardName: string;
+  readonly guardReadSlots: ReadonlySet<number>;
+  /** Rendered with ResidentState; undefined falls back to `${guardTarget}(F)`. */
+  readonly guardParts: FrameLine | undefined;
+  readonly guardTarget: string;
+  readonly fast: Instruction;
+}
+
 export class Instruction {
   readonly readStates = new Set<string>();
   readonly writeStates = new Set<string>();
@@ -155,7 +164,14 @@ export class Instruction {
   readonly stateCalls = new Map<string, CallEffects>();
   readonly targets = new Set<number>();
   readonly frameUses = new Map<number, number>();
+  guardedFastPath?: GuardedFastPath;
   private callsHost = false;
+  get hasHostCall(): boolean {
+    return this.callsHost;
+  }
+  get hasConditionalExit(): boolean {
+    return this.exitLabel !== undefined;
+  }
   private readonly operands: FrameOperand[] = [];
   private readonly frameLines = new Map<readonly string[], Map<number, FrameLine>>();
 
@@ -334,6 +350,7 @@ export class Instruction {
     private readonly resistorSlot?: (pin: string, resistance: number) => number,
     private readonly resolveFunction?: ResolveFunction,
     private readonly fn?: DirectFunctionIR,
+    private readonly omitStateBarriers = false,
   ) {}
 
   compileFunction(constants: readonly unknown[]): unknown {
@@ -462,7 +479,7 @@ export class Instruction {
     }
     let output = this.prefix;
     let terminal = false;
-    this.dirtyStates = new Set([this.binding.pc.index]);
+    this.dirtyStates = new Set(this.omitStateBarriers ? [] : [this.binding.pc.index]);
     this.checkedBarrierStates = new Set();
     this.pendingBarrierStates.clear();
     const captureWasm = this.binding.wasmShards === true;
@@ -487,6 +504,7 @@ export class Instruction {
       // path that did not redirect. One labeled body plus a shared duration slot turns the
       // conditional redirects and the tail elapse into a single continuation.
       this.compileConditional(operations);
+      this.extractGuardedFastPath(instruction, operations);
     } else {
       for (const operation of operations) {
         if (this.deadOps.has(operation)) continue;
@@ -503,7 +521,22 @@ export class Instruction {
           if (this.terminated) throw unsupported;
           const delay = this.delay(operation.delay);
           const pcIdx = this.binding.pc.index;
-          output.push(`${this.stateRef(pcIdx)} = H.checkPc(${this.value(operation.target)});`);
+          const targetExpr = this.value(operation.target);
+          if (this.omitStateBarriers) {
+            if (/^-?(?:\d+(?:\.\d+)?)$/.test(targetExpr)) {
+              output.push(`${this.stateRef(pcIdx)} = ${targetExpr};`);
+            } else if (/^v\d+$/.test(targetExpr)) {
+              output.push(
+                `${this.stateRef(pcIdx)} = typeof ${targetExpr} === "number" && ${targetExpr} < Infinity && ${targetExpr} > -Infinity ? ${targetExpr} : H.checkPc(${targetExpr});`,
+              );
+            } else {
+              output.push(
+                `{ const _pc = ${targetExpr}; ${this.stateRef(pcIdx)} = typeof _pc === "number" && _pc < Infinity && _pc > -Infinity ? _pc : H.checkPc(_pc); }`,
+              );
+            }
+          } else {
+            output.push(`${this.stateRef(pcIdx)} = H.checkPc(${targetExpr});`);
+          }
           if (!this.dirtyStates.has(pcIdx)) {
             output.push(this.stateDirty(pcIdx));
             this.dirtyStates.add(pcIdx);
@@ -629,6 +662,8 @@ export class Instruction {
       exitDuration: this.exitDuration,
       labels: this.labels,
       wasmSource: this.wasmSource,
+      callsHost: this.callsHost,
+      guardedFastPath: this.guardedFastPath,
     });
     return clone;
   }
@@ -1938,7 +1973,7 @@ export class Instruction {
         }
         if (stop) {
           lines.push('F.publishPending = true;', 'F.stopAfterInstruction = true;');
-        } else if (!this.checkedBarrierStates.has(index)) {
+        } else if (!this.omitStateBarriers && !this.checkedBarrierStates.has(index)) {
           this.pendingBarrierStates.set(
             word,
             ((this.pendingBarrierStates.get(word) ?? 0) | mask) >>> 0,
@@ -2974,4 +3009,422 @@ export class Instruction {
     }
     return true;
   }
+
+  private extractGuardedFastPath(
+    instruction: DirectJitInstruction,
+    operations: readonly OperationIR[],
+  ): void {
+    if (this.fn !== undefined || this.binding.host !== true || this.omitStateBarriers) return;
+    const liveOps: OperationIR[] = [];
+    for (const op of operations) {
+      if (!this.deadOps.has(op)) liveOps.push(op);
+    }
+    let k = 0;
+    while (k < liveOps.length && liveOps[k]!.kind === 'constant') k++;
+    const callOp = liveOps[k];
+    const ifOp = liveOps[k + 1];
+    if (
+      callOp?.kind !== 'callValue' ||
+      callOp.args.length !== 0 ||
+      callOp.type.kind !== 'bool' ||
+      ifOp?.kind !== 'if' ||
+      ifOp.condition !== callOp.result ||
+      ifOp.yes.operations.at(-1)?.kind !== 'redirect'
+    ) {
+      return;
+    }
+    const compiled = this.resolveFunction?.(callOp.name);
+    if (
+      compiled?.fn === undefined ||
+      compiled.fn.params.length !== 0 ||
+      compiled.fn.returns?.kind !== 'bool'
+    ) {
+      return;
+    }
+    let guardParts: FrameLine | undefined;
+    let guardReadSlots: Set<number>;
+    const inlined = this.compilePureBoolGuard(compiled.fn);
+    if (inlined !== undefined) {
+      guardParts = inlined.parts;
+      guardReadSlots = inlined.readSlots;
+    } else {
+      const guardBody = compiled.body;
+      if (
+        guardBody.writeStates.size !== 0 ||
+        guardBody.readMemories.size !== 0 ||
+        guardBody.writeMemories.size !== 0 ||
+        guardBody.hasHostCall ||
+        guardBody.stateCalls.size !== 0 ||
+        guardBody.usesTime
+      ) {
+        return;
+      }
+      guardReadSlots = new Set<number>();
+      for (const name of guardBody.readStates) {
+        const slot = this.binding.states.get(name);
+        if (!validIndex(slot)) return;
+        guardReadSlots.add(slot);
+      }
+      guardParts = undefined;
+    }
+
+    let fastInst: Instruction;
+    try {
+      fastInst = new Instruction(
+        this.binding,
+        this.capture,
+        this.resistorSlot,
+        this.resolveFunction,
+        undefined,
+        true,
+      ).compile({
+        pc: instruction.pc,
+        nextPc: instruction.nextPc,
+        body: { operations: [...liveOps.slice(0, k), ...ifOp.yes.operations] },
+      });
+    } catch (error) {
+      if (error === unsupported) return;
+      throw error;
+    }
+
+    if (
+      fastInst.hasHostCall ||
+      fastInst.stateCalls.size !== 0 ||
+      fastInst.readMemories.size !== 0 ||
+      fastInst.writeMemories.size !== 0 ||
+      fastInst.isolated ||
+      fastInst.stop ||
+      fastInst.guard.length !== 0 ||
+      fastInst.suffix.length !== 0 ||
+      fastInst.exitLabel !== undefined ||
+      regionReadsState(ifOp.yes, this.binding.pc.name)
+    ) {
+      return;
+    }
+    const blocked = this.binding.entryBlockedStates;
+    if (blocked !== undefined && blocked.size > 0) {
+      for (const name of fastInst.writeStates) {
+        if (blocked.has(name)) return;
+      }
+    }
+
+    this.guardedFastPath = Object.freeze({
+      guardName: callOp.name,
+      guardReadSlots,
+      guardParts,
+      guardTarget: compiled.target,
+      fast: fastInst,
+    });
+  }
+
+  private compilePureBoolGuard(
+    fn: DirectFunctionIR,
+    depth = 0,
+    active = new Set<string>(),
+  ): { parts: FrameLine; readSlots: Set<number> } | undefined {
+    const MAX_GUARD_CHARS = 2_500;
+    if (fn.params.length !== 0 || fn.returns?.kind !== 'bool' || depth > 3 || active.has(fn.name)) {
+      return undefined;
+    }
+    const nextActive = new Set(active);
+    nextActive.add(fn.name);
+
+    type GuardPart = string | FrameOperand;
+    const readSlots = new Set<number>();
+
+    const partLen = (parts: readonly GuardPart[]): number => {
+      let total = 0;
+      for (const part of parts)
+        total += typeof part === 'string' ? part.length : part.source.length;
+      return total;
+    };
+
+    const mergeParts = (
+      ...groups: (readonly GuardPart[] | GuardPart)[]
+    ): GuardPart[] | undefined => {
+      const out: GuardPart[] = [];
+      let len = 0;
+      const push = (part: GuardPart): boolean => {
+        const l = typeof part === 'string' ? part.length : part.source.length;
+        len += l;
+        if (len > MAX_GUARD_CHARS) return false;
+        if (typeof part === 'string' && out.length > 0 && typeof out[out.length - 1] === 'string') {
+          out[out.length - 1] = (out[out.length - 1] as string) + part;
+        } else {
+          out.push(part);
+        }
+        return true;
+      };
+      for (const group of groups) {
+        if (Array.isArray(group)) {
+          for (const item of group) if (!push(item)) return undefined;
+        } else {
+          if (!push(group as GuardPart)) return undefined;
+        }
+      }
+      return out;
+    };
+
+    const ensureBool = (
+      parts: readonly GuardPart[],
+      guaranteed: boolean,
+    ): GuardPart[] | undefined => {
+      if (guaranteed) return [...parts];
+      if (parts.length === 1 && typeof parts[0] !== 'string') {
+        const op = parts[0]!;
+        return mergeParts('(typeof ', op, ' === "boolean" ? ', op, ' : H.checkBoolean(', op, '))');
+      }
+      return mergeParts('H.checkBoolean(', parts, ')');
+    };
+
+    const lowerPureOp = (
+      op: OperationIR,
+      values: Map<number, GuardPart[]>,
+      boolValues: Set<number>,
+    ): boolean => {
+      if (!('result' in op)) return false;
+      switch (op.kind) {
+        case 'constant': {
+          const c = op.constant;
+          if (
+            c.kind !== 'number' &&
+            c.kind !== 'bool' &&
+            c.kind !== 'string' &&
+            c.kind !== 'enum'
+          ) {
+            return false;
+          }
+          const lit = this.literal(c.kind === 'enum' ? c.member : c.value);
+          if (lit.length > MAX_GUARD_CHARS) return false;
+          if (c.kind === 'bool') boolValues.add(op.result);
+          values.set(op.result, [lit]);
+          return true;
+        }
+        case 'read': {
+          if (op.resource === 'state') {
+            const slot = this.binding.states.get(op.name);
+            if (!validIndex(slot)) return false;
+            readSlots.add(slot);
+            values.set(op.result, [{ kind: 'state', slot, source: `S[${slot}]` }]);
+            return true;
+          }
+          if (op.resource === 'const') {
+            const constant = this.bindingConstant(op.name);
+            if (
+              constant === undefined ||
+              (typeof constant !== 'number' &&
+                typeof constant !== 'boolean' &&
+                typeof constant !== 'string')
+            ) {
+              return false;
+            }
+            const lit = this.literal(constant);
+            if (lit.length > MAX_GUARD_CHARS) return false;
+            if (typeof constant === 'boolean') boolValues.add(op.result);
+            values.set(op.result, [lit]);
+            return true;
+          }
+          return false;
+        }
+        case 'unary': {
+          const operator = unary[op.operator];
+          const val = values.get(op.value);
+          if (!operator || !val) return false;
+          const expr = mergeParts(`(${operator}`, val, ')');
+          if (!expr) return false;
+          if (op.operator === 'not') boolValues.add(op.result);
+          values.set(op.result, expr);
+          return true;
+        }
+        case 'binary': {
+          const operator = binary[op.operator];
+          const left = values.get(op.left);
+          const right = values.get(op.right);
+          if (!operator || !left || !right) return false;
+          let expr: GuardPart[] | undefined;
+          if (op.operator === 'shiftRightUnsigned') {
+            expr = mergeParts('H.shr(', left, ',', right, ')');
+          } else if (op.operator === 'bitAnd' && right.length === 1 && right[0] === '255') {
+            expr = mergeParts('H.u8(', left, ')');
+          } else {
+            expr = mergeParts('(', left, ` ${operator} `, right, ')');
+          }
+          if (!expr) return false;
+          if (comparisons.has(op.operator)) boolValues.add(op.result);
+          values.set(op.result, expr);
+          return true;
+        }
+        case 'numeric': {
+          if (!numeric.has(op.builtin)) return false;
+          const groups: (readonly GuardPart[] | GuardPart)[] = [];
+          const owner = predicates.has(op.builtin) ? 'Number' : 'Math';
+          groups.push(`${owner}.${op.builtin}(`);
+          for (let i = 0; i < op.args.length; i++) {
+            const arg = values.get(op.args[i]!);
+            if (!arg) return false;
+            if (i > 0) groups.push(',');
+            groups.push(arg);
+          }
+          groups.push(')');
+          const expr = mergeParts(...groups);
+          if (!expr) return false;
+          if (predicates.has(op.builtin)) boolValues.add(op.result);
+          values.set(op.result, expr);
+          return true;
+        }
+        case 'and':
+        case 'or': {
+          const left = values.get(op.left);
+          if (!left) return false;
+          const checkedLeft = ensureBool(left, boolValues.has(op.left));
+          if (!checkedLeft) return false;
+          const right = lowerValueRegion(op.right, values, boolValues);
+          if (!right) return false;
+          const checkedRight = ensureBool(right.parts, right.isBool);
+          if (!checkedRight) return false;
+          const expr = mergeParts(
+            '(',
+            checkedLeft,
+            op.kind === 'and' ? ' && ' : ' || ',
+            checkedRight,
+            ')',
+          );
+          if (!expr) return false;
+          boolValues.add(op.result);
+          values.set(op.result, expr);
+          return true;
+        }
+        case 'select': {
+          const cond = values.get(op.condition);
+          if (!cond) return false;
+          const checkedCond = ensureBool(cond, boolValues.has(op.condition));
+          if (!checkedCond) return false;
+          const yes = lowerValueRegion(op.yes, values, boolValues);
+          const no = yes ? lowerValueRegion(op.no, values, boolValues) : undefined;
+          if (!yes || !no) return false;
+          if (op.type.kind === 'bool' && no.parts.length === 1 && no.parts[0] === 'false') {
+            const checkedYes = ensureBool(yes.parts, yes.isBool);
+            if (!checkedYes) return false;
+            const expr = mergeParts('(', checkedCond, ' && ', checkedYes, ')');
+            if (!expr) return false;
+            boolValues.add(op.result);
+            values.set(op.result, expr);
+            return true;
+          }
+          if (op.type.kind === 'bool' && yes.parts.length === 1 && yes.parts[0] === 'true') {
+            const checkedNo = ensureBool(no.parts, no.isBool);
+            if (!checkedNo) return false;
+            const expr = mergeParts('(', checkedCond, ' || ', checkedNo, ')');
+            if (!expr) return false;
+            boolValues.add(op.result);
+            values.set(op.result, expr);
+            return true;
+          }
+          const expr = mergeParts('(', checkedCond, ' ? ', yes.parts, ' : ', no.parts, ')');
+          if (!expr) return false;
+          if (op.type.kind === 'bool' && yes.isBool && no.isBool) boolValues.add(op.result);
+          values.set(op.result, expr);
+          return true;
+        }
+        case 'callValue': {
+          if (op.args.length !== 0 || op.type.kind !== 'bool') return false;
+          const sub = this.resolveFunction?.(op.name);
+          if (
+            sub?.fn === undefined ||
+            sub.fn.params.length !== 0 ||
+            sub.fn.returns?.kind !== 'bool'
+          ) {
+            return false;
+          }
+          const subRes = this.compilePureBoolGuard(sub.fn, depth + 1, nextActive);
+          if (!subRes) return false;
+          for (const s of subRes.readSlots) readSlots.add(s);
+          boolValues.add(op.result);
+          values.set(op.result, [...subRes.parts]);
+          return partLen(subRes.parts) <= MAX_GUARD_CHARS;
+        }
+        default:
+          return false;
+      }
+    };
+
+    const lowerValueRegion = (
+      vr: ValueRegionIR,
+      outerValues: ReadonlyMap<number, GuardPart[]>,
+      outerBools: ReadonlySet<number>,
+    ): { parts: GuardPart[]; isBool: boolean } | undefined => {
+      const k = vr.type.kind;
+      if (k !== 'number' && k !== 'bool' && k !== 'string' && k !== 'enum') return undefined;
+      const ops = vr.body.operations;
+      const last = ops[ops.length - 1];
+      if (last?.kind !== 'yield') return undefined;
+      const values = new Map(outerValues);
+      const boolValues = new Set(outerBools);
+      for (let i = 0; i < ops.length - 1; i++) {
+        if (!lowerPureOp(ops[i]!, values, boolValues)) return undefined;
+      }
+      const res = values.get(last.value);
+      if (!res) return undefined;
+      return { parts: res, isBool: boolValues.has(last.value) };
+    };
+
+    const lowerBlock = (
+      ops: readonly OperationIR[],
+      outerValues: ReadonlyMap<number, GuardPart[]>,
+      outerBools: ReadonlySet<number>,
+    ): GuardPart[] | undefined => {
+      const values = new Map(outerValues);
+      const boolValues = new Set(outerBools);
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i]!;
+        if (op.kind === 'returnValue') {
+          const res = values.get(op.value);
+          if (!res) return undefined;
+          return ensureBool(res, boolValues.has(op.value));
+        }
+        if (op.kind === 'if') {
+          const cond = values.get(op.condition);
+          if (!cond) return undefined;
+          const checkedCond = ensureBool(cond, boolValues.has(op.condition));
+          if (!checkedCond) return undefined;
+          const yesParts = lowerBlock(op.yes.operations, values, boolValues);
+          if (!yesParts) return undefined;
+          const noParts =
+            op.no !== undefined
+              ? lowerBlock(op.no.operations, values, boolValues)
+              : lowerBlock(ops.slice(i + 1), values, boolValues);
+          if (!noParts) return undefined;
+          return mergeParts('(', checkedCond, ' ? ', yesParts, ' : ', noParts, ')');
+        }
+        if (!lowerPureOp(op, values, boolValues)) return undefined;
+      }
+      return undefined;
+    };
+
+    const parts = lowerBlock(fn.body.operations, new Map(), new Set());
+    if (!parts || partLen(parts) > MAX_GUARD_CHARS) return undefined;
+    return { parts: Object.freeze(parts), readSlots };
+  }
+}
+
+function regionReadsState(region: RegionIR, name: string): boolean {
+  for (const op of region.operations) {
+    if (op.kind === 'read' && op.resource === 'state' && op.name === name) return true;
+    if (op.kind === 'if') {
+      if (regionReadsState(op.yes, name)) return true;
+      if (op.no !== undefined && regionReadsState(op.no, name)) return true;
+    } else if (op.kind === 'match') {
+      for (const arm of op.arms) {
+        if (regionReadsState(arm.body, name)) return true;
+      }
+      if (op.otherwise !== undefined && regionReadsState(op.otherwise, name)) return true;
+    } else if (op.kind === 'loop') {
+      if (regionReadsState(op.body, name)) return true;
+    } else if (op.kind === 'select') {
+      if (regionReadsState(op.yes.body, name) || regionReadsState(op.no.body, name)) return true;
+    } else if (op.kind === 'and' || op.kind === 'or') {
+      if (regionReadsState(op.right.body, name)) return true;
+    }
+  }
+  return false;
 }

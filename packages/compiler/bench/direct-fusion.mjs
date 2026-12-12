@@ -244,6 +244,10 @@ function refAt(deadline, quiet = true) {
 // Warmup and trigger edge probes -> fusion.
 const warm = makeFrame();
 assert.equal(session.run(warm, config.warmupRounds * roundPs), 'deadline');
+const probeReport = session[FUSION_PROBE]();
+assert.equal(probeReport.active, 1, 'expected 1 active closed ring');
+assert.equal(probeReport.routes[0]?.closed, true, 'expected closed ring route');
+assert.equal(probeReport.routes[0]?.memberPcs.length, 4, 'expected 4-PC ring');
 
 // Verify +-1 ps boundaries on fused session.
 for (let deadline = 1; deadline <= 60; deadline++) {

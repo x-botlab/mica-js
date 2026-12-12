@@ -103,9 +103,10 @@ import {
   type FusedCounters,
   type FusedRoute,
   MAX_FUSED_ROUTES,
+  MAX_FUSION_CHAIN,
+  MAX_FUSION_RING_WITH_FEEDER,
   canFuseInstruction,
-  canFusePair,
-  compileFusedPair,
+  compileFusedChain,
 } from './fusion.js';
 import {
   type InstalledWrapper,
@@ -607,9 +608,23 @@ export class DirectJitSessionImpl implements DirectJitSession {
   private readonly spanCandidates = new Set<number>();
   private nextOptimizedId = 1;
   private readonly fusedRoutes = new Map<number, FusedRoute>();
-  private readonly fusedDeps = new Map<number, Set<number>>();
-  private readonly edgeProbes = new Map<number, () => void>();
+  private readonly fusedDeps = new Map<number, Set<FusedRoute>>();
+  private readonly edgeProbes = new Map<
+    number,
+    { readonly cancel: () => void; readonly normal: ResidentStep; readonly step: ResidentStep }
+  >();
   private readonly probedPcs = new Set<number>();
+  private readonly dominantEdges = new Map<number, number>();
+  private readonly fusedCodeCache = new Map<
+    string,
+    {
+      readonly id: number;
+      readonly step: ResidentStep;
+      readonly normals: ResidentStep[];
+      readonly entryPcs: readonly number[];
+      readonly sourceSize: number;
+    }
+  >();
   private nextFusedId = 1;
   private readonly fusionCounters: FusedCounters = {
     probes: 0,
@@ -1436,7 +1451,13 @@ export class DirectJitSessionImpl implements DirectJitSession {
 
   private baseRoute(pc: number): ResidentStep | undefined {
     const fused = this.fusedRoutes.get(pc);
-    if (fused !== undefined && this.routes.get(pc) === fused.step) return fused.normalHead;
+    if (fused !== undefined && this.routes.get(pc) === fused.step) {
+      return fused.normalHeads.get(pc);
+    }
+    const probe = this.edgeProbes.get(pc);
+    if (probe !== undefined && this.routes.get(pc) === probe.step) {
+      return probe.normal;
+    }
     const wrapper = this.wrappers.get(pc);
     const current = this.routes.get(pc);
     if (wrapper !== undefined && current === wrapper.wrapper) return wrapper.normal;
@@ -3086,18 +3107,21 @@ export class DirectJitSessionImpl implements DirectJitSession {
   }
 
   [DIRECT_FUSION_PROBE](): DirectFusionReport {
+    const unique = [...new Set(this.fusedRoutes.values())];
     return Object.freeze({
       probes: this.fusionCounters.probes,
       installed: this.fusionCounters.installed,
-      active: this.fusedRoutes.size,
+      active: unique.length,
       detaches: this.fusionCounters.detaches,
       sourceBytes: this.fusionCounters.sourceBytes,
       routes: Object.freeze(
-        [...this.fusedRoutes.values()].map((route) =>
+        unique.map((route) =>
           Object.freeze({
             id: route.id,
             headPc: route.headPc,
-            memberPcs: Object.freeze([...route.memberPcs]),
+            entryPcs: route.entryPcs,
+            memberPcs: route.memberPcs,
+            closed: route.closed,
             sourceSize: route.sourceSize,
           }),
         ),
@@ -3105,37 +3129,57 @@ export class DirectJitSessionImpl implements DirectJitSession {
     });
   }
 
-  private detachFusion(headPc: number): void {
-    const fused = this.fusedRoutes.get(headPc);
-    if (fused === undefined) return;
-    this.fusedRoutes.delete(headPc);
-    this.probedPcs.delete(headPc);
-    if (this.routes.get(headPc) === fused.step) {
-      this.routes.set(headPc, fused.normalHead);
+  private detachFusion(route: FusedRoute): void {
+    let attached = false;
+    for (const epc of route.entryPcs) {
+      if (this.fusedRoutes.get(epc) === route) {
+        attached = true;
+        this.fusedRoutes.delete(epc);
+        this.probedPcs.delete(epc);
+        if (this.routes.get(epc) === route.step) {
+          const normal = route.normalHeads.get(epc);
+          if (normal !== undefined) this.routes.set(epc, normal);
+        }
+      }
     }
-    for (const memberPc of fused.memberPcs) {
+    if (!attached) return;
+    for (const memberPc of route.memberPcs) {
       const deps = this.fusedDeps.get(memberPc);
       if (deps === undefined) continue;
-      deps.delete(headPc);
+      deps.delete(route);
       if (deps.size === 0) this.fusedDeps.delete(memberPc);
     }
     this.fusionCounters.detaches++;
   }
 
   private detachFusionsFor(pc: number): void {
-    this.edgeProbes.get(pc)?.();
+    this.edgeProbes.get(pc)?.cancel();
     this.probedPcs.delete(pc);
+    this.dominantEdges.delete(pc);
+    for (const [pred, tgt] of [...this.dominantEdges]) {
+      if (tgt === pc) this.dominantEdges.delete(pred);
+    }
+    const entryRoute = this.fusedRoutes.get(pc);
+    if (entryRoute !== undefined) this.detachFusion(entryRoute);
     const deps = this.fusedDeps.get(pc);
     if (deps === undefined) return;
-    for (const headPc of [...deps]) this.detachFusion(headPc);
+    for (const route of [...deps]) this.detachFusion(route);
   }
 
   private detachAllFusions(clearProbed: boolean): void {
-    for (const cancel of [...this.edgeProbes.values()]) cancel();
+    for (const { cancel } of [...this.edgeProbes.values()]) cancel();
     this.edgeProbes.clear();
-    for (const headPc of [...this.fusedRoutes.keys()]) this.detachFusion(headPc);
+    for (const route of new Set(this.fusedRoutes.values())) this.detachFusion(route);
     this.fusedDeps.clear();
-    if (clearProbed) this.probedPcs.clear();
+    this.dominantEdges.clear();
+    if (clearProbed) {
+      this.probedPcs.clear();
+      this.fusedCodeCache.clear();
+    }
+  }
+
+  private activeFusionCount(): number {
+    return new Set(this.fusedRoutes.values()).size;
   }
 
   private armCrossShardProbes(): void {
@@ -3144,7 +3188,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
       this.binding.host !== true ||
       this.binding.wasmShards === true ||
       this.state.shards.length < 2 ||
-      this.fusedRoutes.size >= MAX_FUSED_ROUTES
+      this.activeFusionCount() >= MAX_FUSED_ROUTES
     ) {
       return;
     }
@@ -3180,7 +3224,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
           this.edgeProbes.delete(pc);
           this.probedPcs.add(pc);
           if (!this.closed) {
-            this.tryInstallFusedPair(pc, entry, normal, targets, samples);
+            this.onProbeComplete(pc, targets, samples);
           }
         }
         return next;
@@ -3189,24 +3233,36 @@ export class DirectJitSessionImpl implements DirectJitSession {
         if (this.routes.get(pc) === probeStep) this.routes.set(pc, normal);
         this.edgeProbes.delete(pc);
       };
-      this.edgeProbes.set(pc, cancel);
+      this.edgeProbes.set(pc, { cancel, normal, step: probeStep });
       this.routes.set(pc, probeStep);
       this.fusionCounters.probes++;
     }
   }
 
-  private tryInstallFusedPair(
+  private canMemberParticipate(pc: number): Instruction | undefined {
+    if (
+      this.traces.has(pc) ||
+      this.wrappers.has(pc) ||
+      this.sharedRoutes.has(pc) ||
+      this.stagedEntries.has(pc) ||
+      this.edgeProbes.has(pc)
+    ) {
+      return undefined;
+    }
+    const entry = this.state.entries.get(pc)?.instruction;
+    if (entry === undefined || !canFuseInstruction(entry)) return undefined;
+    if (entry.duration !== undefined && !this.resumes.has(entry.resumeId)) return undefined;
+    return entry;
+  }
+
+  private onProbeComplete(
     headPc: number,
-    sourceEntry: Instruction,
-    normalHead: ResidentStep,
     targets: ReadonlyMap<number, number>,
     samples: number,
   ): void {
-    if (this.fusedRoutes.size >= MAX_FUSED_ROUTES) return;
-    if (this.routes.get(headPc) !== normalHead) return;
-    if (sourceEntry.duration !== undefined && !this.resumes.has(sourceEntry.resumeId)) return;
     const headOwner = this.owners.get(headPc);
     if (headOwner === undefined) return;
+    if (this.canMemberParticipate(headPc) === undefined) return;
 
     const candidates = [...targets.entries()].sort((left, right) => right[1] - left[1]);
     for (const [targetPc, count] of candidates) {
@@ -3223,37 +3279,282 @@ export class DirectJitSessionImpl implements DirectJitSession {
         continue;
       }
       const targetEntry = this.state.entries.get(targetPc)?.instruction;
-      if (targetEntry === undefined || !canFusePair(sourceEntry, targetEntry)) continue;
+      if (targetEntry === undefined || !canFuseInstruction(targetEntry)) continue;
       if (targetEntry.duration !== undefined && !this.resumes.has(targetEntry.resumeId)) continue;
+      this.dominantEdges.set(headPc, targetPc);
+      break;
+    }
 
-      const compiled = compileFusedPair(
-        this.nextFusedId++,
-        sourceEntry,
-        targetEntry,
-        this.compileBinding,
-      );
-      const id = this.nextFusedId - 1;
-      const fused: FusedRoute = {
-        id,
-        headPc,
-        memberPcs: Object.freeze([headPc, targetPc]),
-        normalHead,
-        step: compiled.step,
-        sourceSize: compiled.sourceSize,
-      };
-      this.fusedRoutes.set(headPc, fused);
-      for (const memberPc of fused.memberPcs) {
-        let deps = this.fusedDeps.get(memberPc);
-        if (deps === undefined) {
-          deps = new Set();
-          this.fusedDeps.set(memberPc, deps);
-        }
-        deps.add(headPc);
+    this.tryAssembleFrom(headPc);
+
+    // Also re-check predecessors whose chain walks through headPc within MAX_FUSION_CHAIN hops.
+    const reverse = new Map<number, number[]>();
+    for (const [src, dst] of this.dominantEdges) {
+      let list = reverse.get(dst);
+      if (list === undefined) {
+        list = [];
+        reverse.set(dst, list);
       }
-      this.routes.set(headPc, fused.step);
-      this.fusionCounters.installed++;
-      this.fusionCounters.sourceBytes += compiled.sourceSize;
-      return;
+      list.push(src);
+    }
+    const visited = new Set<number>([headPc]);
+    const queue: { pc: number; depth: number }[] = [{ pc: headPc, depth: 0 }];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (cur.depth >= MAX_FUSION_CHAIN) continue;
+      for (const pred of reverse.get(cur.pc) ?? []) {
+        if (visited.has(pred)) continue;
+        visited.add(pred);
+        if (!this.edgeProbes.has(pred)) this.tryAssembleFrom(pred);
+        queue.push({ pc: pred, depth: cur.depth + 1 });
+      }
+    }
+  }
+
+  private compileOrReuseFusedChain(
+    entries: readonly Instruction[],
+    normalHeads: readonly ResidentStep[],
+    closed: boolean,
+  ):
+    | {
+        readonly id: number;
+        readonly step: ResidentStep;
+        readonly entryPcs: readonly number[];
+        readonly sourceSize: number;
+        readonly reused: boolean;
+      }
+    | undefined {
+    const key = closed
+      ? `RS:${[...entries]
+          .sort((left, right) => left.pcValue - right.pcValue)
+          .map((entry) => `${entry.pcValue}@${entry.artifactKey}:${entry.resumeId}`)
+          .join(',')}`
+      : `O:${entries
+          .map((entry) => `${entry.pcValue}@${entry.artifactKey}:${entry.resumeId}`)
+          .join(',')}`;
+    const cached = this.fusedCodeCache.get(key);
+    if (cached !== undefined) {
+      const normalByPc = new Map<number, ResidentStep>(
+        entries.map((entry, idx) => [entry.pcValue, normalHeads[idx]!]),
+      );
+      for (let i = 0; i < cached.entryPcs.length; i++) {
+        cached.normals[i] = normalByPc.get(cached.entryPcs[i]!)!;
+      }
+      return {
+        id: cached.id,
+        step: cached.step,
+        entryPcs: cached.entryPcs,
+        sourceSize: cached.sourceSize,
+        reused: true,
+      };
+    }
+    const id = this.nextFusedId++;
+    const normals = [...normalHeads];
+    const entryPcs = Object.freeze(entries.map((entry) => entry.pcValue));
+    const compiled = compileFusedChain(id, entries, normals, closed, this.compileBinding);
+    if (compiled === undefined) return undefined;
+    if (this.fusedCodeCache.size >= 64) {
+      const oldest = this.fusedCodeCache.keys().next().value;
+      if (oldest !== undefined) this.fusedCodeCache.delete(oldest);
+    }
+    this.fusedCodeCache.set(key, {
+      id,
+      step: compiled.step,
+      normals,
+      entryPcs,
+      sourceSize: compiled.sourceSize,
+    });
+    return { id, step: compiled.step, entryPcs, sourceSize: compiled.sourceSize, reused: false };
+  }
+
+  private installFusedRoute(route: FusedRoute, reused = false): void {
+    const normals = route.normalHeads;
+    for (const epc of route.entryPcs) {
+      if (this.routes.get(epc) !== normals.get(epc)) return;
+    }
+    this.fusedRoutes.set(route.headPc, route);
+    for (const epc of route.entryPcs) {
+      this.fusedRoutes.set(epc, route);
+      this.routes.set(epc, route.step);
+    }
+    for (const memberPc of route.memberPcs) {
+      let deps = this.fusedDeps.get(memberPc);
+      if (deps === undefined) {
+        deps = new Set();
+        this.fusedDeps.set(memberPc, deps);
+      }
+      deps.add(route);
+    }
+    this.fusionCounters.installed++;
+    if (!reused) this.fusionCounters.sourceBytes += route.sourceSize;
+  }
+
+  private tryAssembleFrom(startPc: number): void {
+    if (this.closed || this.edgeProbes.has(startPc)) return;
+    if (this.fusedRoutes.get(startPc)?.closed) return;
+    if (this.canMemberParticipate(startPc) === undefined) return;
+
+    const chain: number[] = [startPc];
+    let cur = startPc;
+    let isClosed = false;
+    while (true) {
+      const next = this.dominantEdges.get(cur);
+      if (next === undefined) break;
+      if (next === startPc && chain.length >= 2) {
+        isClosed = true;
+        break;
+      }
+      if (chain.includes(next)) break;
+      if (this.edgeProbes.has(next)) return;
+      if (chain.length >= MAX_FUSION_CHAIN) break;
+      if (this.canMemberParticipate(next) === undefined) break;
+      chain.push(next);
+      cur = next;
+      if (this.fusedRoutes.get(next)?.closed) break;
+    }
+
+    if (isClosed) {
+      if (chain.some((p) => this.fusedRoutes.get(p)?.closed)) return;
+      const ordered = canonicalizeRing(chain);
+      const entries = ordered.map((p) => this.state.entries.get(p)!.instruction!);
+      const normalHeads: ResidentStep[] = [];
+      for (const p of ordered) {
+        const normal = this.baseRoute(p);
+        if (normal === undefined) return;
+        normalHeads.push(normal);
+      }
+      const compiled = this.compileOrReuseFusedChain(entries, normalHeads, true);
+      if (compiled !== undefined) {
+        const normalByPc = new Map<number, ResidentStep>(
+          ordered.map((p, idx) => [p, normalHeads[idx]!]),
+        );
+        for (const p of ordered) {
+          const prev = this.fusedRoutes.get(p);
+          if (prev !== undefined) this.detachFusion(prev);
+        }
+        if (this.activeFusionCount() >= MAX_FUSED_ROUTES) return;
+        const memberPcs = compiled.entryPcs;
+        const normalMap = new Map<number, ResidentStep>(
+          memberPcs.map((p) => [p, normalByPc.get(p)!]),
+        );
+        this.installFusedRoute(
+          {
+            id: compiled.id,
+            headPc: memberPcs[0]!,
+            entryPcs: memberPcs,
+            memberPcs,
+            closed: true,
+            normalHeads: normalMap,
+            step: compiled.step,
+            sourceSize: compiled.sourceSize,
+          },
+          compiled.reused,
+        );
+        if (memberPcs.length < MAX_FUSION_RING_WITH_FEEDER) {
+          const memberSet = new Set(memberPcs);
+          for (const [pred, tgt] of this.dominantEdges) {
+            if (!memberSet.has(pred) && memberSet.has(tgt) && !this.edgeProbes.has(pred)) {
+              this.tryAssembleFrom(pred);
+              if (this.fusedRoutes.get(tgt)?.memberPcs.length === MAX_FUSION_RING_WITH_FEEDER)
+                break;
+            }
+          }
+        }
+        return;
+      }
+    }
+
+    // Try upgrading an immediate predecessor feeder into an existing closed ring (up to 5 PCs).
+    const existingStart = this.fusedRoutes.get(startPc);
+    if (existingStart === undefined || !existingStart.closed) {
+      const feederTarget = this.dominantEdges.get(startPc);
+      const targetRing =
+        feederTarget !== undefined ? this.fusedRoutes.get(feederTarget) : undefined;
+      if (
+        feederTarget !== undefined &&
+        targetRing !== undefined &&
+        targetRing.closed &&
+        targetRing.memberPcs.length < MAX_FUSION_RING_WITH_FEEDER &&
+        !targetRing.memberPcs.includes(startPc)
+      ) {
+        const upgraded = [startPc, ...canonicalizeRing(targetRing.memberPcs)];
+        const entries: Instruction[] = [];
+        const normalHeads: ResidentStep[] = [];
+        let ok = true;
+        for (const p of upgraded) {
+          const entry = this.canMemberParticipate(p);
+          const normal = this.baseRoute(p);
+          if (entry === undefined || normal === undefined) {
+            ok = false;
+            break;
+          }
+          entries.push(entry);
+          normalHeads.push(normal);
+        }
+        if (ok) {
+          const compiled = this.compileOrReuseFusedChain(entries, normalHeads, true);
+          if (compiled !== undefined) {
+            const normalByPc = new Map<number, ResidentStep>(
+              upgraded.map((p, idx) => [p, normalHeads[idx]!]),
+            );
+            if (existingStart !== undefined) this.detachFusion(existingStart);
+            this.detachFusion(targetRing);
+            if (this.activeFusionCount() < MAX_FUSED_ROUTES) {
+              const memberPcs = compiled.entryPcs;
+              const normalMap = new Map<number, ResidentStep>(
+                memberPcs.map((p) => [p, normalByPc.get(p)!]),
+              );
+              this.installFusedRoute(
+                {
+                  id: compiled.id,
+                  headPc: memberPcs[0]!,
+                  entryPcs: memberPcs,
+                  memberPcs,
+                  closed: true,
+                  normalHeads: normalMap,
+                  step: compiled.step,
+                  sourceSize: compiled.sourceSize,
+                },
+                compiled.reused,
+              );
+              return;
+            }
+          }
+        }
+      }
+    }
+
+    if (this.fusedRoutes.has(startPc)) return;
+    if (this.activeFusionCount() >= MAX_FUSED_ROUTES) return;
+    const normalHead = this.baseRoute(startPc);
+    if (normalHead === undefined || this.routes.get(startPc) !== normalHead) return;
+    for (let len = chain.length; len >= 2; len--) {
+      const slicePcs = chain.slice(0, len);
+      const sliceEntries = slicePcs.map((p) => this.state.entries.get(p)!.instruction!);
+      const sliceNormals: ResidentStep[] = [normalHead];
+      for (let i = 1; i < len; i++) {
+        const n = this.baseRoute(slicePcs[i]!);
+        if (n === undefined) return;
+        sliceNormals.push(n);
+      }
+      const compiled = this.compileOrReuseFusedChain(sliceEntries, sliceNormals, false);
+      if (compiled !== undefined) {
+        const normalMap = new Map<number, ResidentStep>([[startPc, normalHead]]);
+        this.installFusedRoute(
+          {
+            id: compiled.id,
+            headPc: startPc,
+            entryPcs: Object.freeze([startPc]),
+            memberPcs: Object.freeze(slicePcs),
+            closed: false,
+            normalHeads: normalMap,
+            step: compiled.step,
+            sourceSize: compiled.sourceSize,
+          },
+          compiled.reused,
+        );
+        return;
+      }
     }
   }
 
@@ -3327,4 +3628,18 @@ function createDirectJitSession(
   );
   directJitSessions.set(cache, session);
   return session;
+}
+
+function canonicalizeRing(chain: readonly number[]): number[] {
+  if (chain.length <= 1) return [...chain];
+  let bestIdx = 0;
+  let bestPc = chain[0]!;
+  for (let i = 1; i < chain.length; i++) {
+    const pc = chain[i]!;
+    if (pc < bestPc) {
+      bestPc = pc;
+      bestIdx = i;
+    }
+  }
+  return bestIdx === 0 ? [...chain] : [...chain.slice(bestIdx), ...chain.slice(0, bestIdx)];
 }

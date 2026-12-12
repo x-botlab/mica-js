@@ -193,8 +193,13 @@ test('cross-shard pair fusion activates after probe, handles +-1 ps deadlines an
   // Run long enough to trigger EDGE_PROBE_SAMPLES (24) and execute fused routes.
   assert.equal(session.run(frame, 400), 'deadline');
   const report = session[FUSION_PROBE]();
-  assert(report.installed >= 2, `expected >= 2 fused routes installed, got ${report.installed}`);
-  assert(report.active >= 2);
+  assert(report.installed >= 1, `expected >= 1 fused route installed, got ${report.installed}`);
+  assert.equal(report.active, 1);
+  assert.equal(report.routes[0]?.closed, true);
+  assert.deepEqual(
+    [...report.routes[0].memberPcs].sort((x, y) => x - y),
+    [0, 10],
+  );
   const expected400 = runReferenceUntil(400);
   assert.deepEqual(
     {
@@ -258,7 +263,8 @@ test('cross-shard pair fusion respects runtime BS observers on both members', ()
   session.add(makeCrossShardPairProgram());
   const { frame: warm } = makeFrame(session);
   assert.equal(session.run(warm, 300), 'deadline');
-  assert(session[FUSION_PROBE]().active >= 2);
+  assert.equal(session[FUSION_PROBE]().active, 1);
+  assert.equal(session[FUSION_PROBE]().routes[0]?.closed, true);
 
   // Observe state 'b' (slot 2 -> bit 4) mid-run: instruction at pc=10 must publish at due=8,
   // while instruction at pc=0 (writes 'a', slot 1) does not trigger BS publish.
@@ -318,7 +324,8 @@ test('fusion detaches cleanly on installTrace (internalEntries), add, remove, up
   assert.equal(session.shardCount, 2);
   const { frame } = makeFrame(session);
   assert.equal(session.run(frame, 200), 'deadline');
-  assert.equal(session[FUSION_PROBE]().active, 2);
+  assert.equal(session[FUSION_PROBE]().active, 1);
+  assert.equal(session[FUSION_PROBE]().routes[0]?.closed, true);
 
   // Installing an internal trace on pc=10 must detach both 0->10 and 10->0, and preserve ShardTraceGroup.
   let traceHits = 0;
@@ -390,7 +397,7 @@ test('entry-only installTrace(pcB, ..., false) detaches fusion and re-arms both 
 
   const { frame } = makeFrame(session);
   assert.equal(session.run(frame, 200), 'deadline');
-  assert.equal(session[FUSION_PROBE]().active, 2);
+  assert.equal(session[FUSION_PROBE]().active, 1);
 
   let traceHits = 0;
   const lease = session.installTrace(
@@ -409,11 +416,415 @@ test('entry-only installTrace(pcB, ..., false) detaches fusion and re-arms both 
 
   lease.dispose();
   assert.equal(session.run(frame, 440), 'deadline');
-  assert.equal(session[FUSION_PROBE]().active, 2);
-  const routes = session[FUSION_PROBE]()
-    .routes.map((r) => r.memberPcs.join('->'))
-    .sort();
-  assert.deepEqual(routes, ['0->10', '10->0']);
+  assert.equal(session[FUSION_PROBE]().active, 1);
+  const route = session[FUSION_PROBE]().routes[0];
+  assert.equal(route?.closed, true);
+  assert.deepEqual(
+    [...route.memberPcs].sort((x, y) => x - y),
+    [0, 10],
+  );
 
   session.dispose();
+});
+
+function makeGuardedFixture(options = {}) {
+  const names = ['pc', 'a', 'b', 'c', 'd', 'slow', 'quiet', 'cycle', 'ready', 'blocked'];
+  const binding = {
+    states: new Map(names.map((name, index) => [name, index])),
+    memories: new Map([['ram', 0]]),
+    pc: { name: 'pc', index: 0 },
+    host: true,
+    split: true,
+    shardSize: 1,
+    ...(options.functions ? { functions: options.functions } : {}),
+    ...(options.entryBlockedStates ? { entryBlockedStates: options.entryBlockedStates } : {}),
+  };
+
+  // Build pure guard fn where `cycle` (or `c` if mutating) is read > 1 time plus boolean logic.
+  const makeGuardFn = (name, cycleName = 'cycle') => {
+    const ops = [
+      { kind: 'read', resource: 'state', name: 'quiet', result: 0, type: { kind: 'bool' } },
+      { kind: 'read', resource: 'state', name: cycleName, result: 1, type: { kind: 'number' } },
+      {
+        kind: 'constant',
+        constant: { kind: 'number', value: 1 },
+        result: 2,
+        type: { kind: 'number' },
+      },
+      {
+        kind: 'constant',
+        constant: { kind: 'number', value: 100 },
+        result: 3,
+        type: { kind: 'number' },
+      },
+      {
+        kind: 'binary',
+        operator: 'greaterThanOrEqual',
+        left: 1,
+        right: 2,
+        result: 4,
+        type: { kind: 'bool' },
+      },
+      {
+        kind: 'and',
+        left: 0,
+        right: {
+          type: { kind: 'bool' },
+          body: {
+            operations: [
+              {
+                kind: 'binary',
+                operator: 'lessThan',
+                left: 1,
+                right: 3,
+                result: 5,
+                type: { kind: 'bool' },
+              },
+              { kind: 'yield', value: 5 },
+            ],
+          },
+        },
+        result: 6,
+        type: { kind: 'bool' },
+      },
+      {
+        kind: 'and',
+        left: 6,
+        right: { type: { kind: 'bool' }, body: { operations: [{ kind: 'yield', value: 4 }] } },
+        result: 7,
+        type: { kind: 'bool' },
+      },
+      { kind: 'returnValue', value: 7 },
+    ];
+    return {
+      kind: 'function',
+      name,
+      pure: true,
+      params: [],
+      returns: { kind: 'bool' },
+      body: { operations: ops },
+    };
+  };
+
+  const makeGuardedStep = (
+    pc,
+    nextPc,
+    targetPc,
+    guardName,
+    writeName,
+    delta,
+    delay,
+    writeBlocked = false,
+  ) => {
+    let s = 0;
+    const ops = [];
+    const val = (op, type = 'number', out = ops) => {
+      const r = s++;
+      out.push({ ...op, result: r, type: { kind: type } });
+      return r;
+    };
+    const c = (v, out = ops) =>
+      val(
+        {
+          kind: 'constant',
+          constant: { kind: typeof v === 'boolean' ? 'bool' : 'number', value: v },
+        },
+        typeof v === 'boolean' ? 'bool' : 'number',
+        out,
+      );
+    const guardCall = val({ kind: 'callValue', pure: true, name: guardName, args: [] }, 'bool');
+    const yesOps = [];
+    const cur = val({ kind: 'read', resource: 'state', name: writeName }, 'number', yesOps);
+    const nextVal = val(
+      { kind: 'binary', operator: 'add', left: cur, right: c(delta, yesOps) },
+      'number',
+      yesOps,
+    );
+    yesOps.push({ kind: 'write', name: writeName, value: nextVal });
+    if (writeBlocked) {
+      const bCur = val({ kind: 'read', resource: 'state', name: 'blocked' }, 'number', yesOps);
+      yesOps.push({
+        kind: 'write',
+        name: 'blocked',
+        value: val(
+          { kind: 'binary', operator: 'add', left: bCur, right: c(1, yesOps) },
+          'number',
+          yesOps,
+        ),
+      });
+    }
+    const rdy = val({ kind: 'read', resource: 'state', name: 'ready' }, 'number', yesOps);
+    const cyc = val({ kind: 'read', resource: 'state', name: 'cycle' }, 'number', yesOps);
+    yesOps.push({
+      kind: 'write',
+      name: 'ready',
+      value: val({ kind: 'binary', operator: 'add', left: rdy, right: cyc }, 'number', yesOps),
+    });
+    yesOps.push({ kind: 'redirect', target: c(targetPc, yesOps), delay: c(delay, yesOps) });
+    ops.push({ kind: 'if', condition: guardCall, yes: { operations: yesOps } });
+
+    const slowCur = val({ kind: 'read', resource: 'state', name: 'slow' });
+    ops.push({
+      kind: 'write',
+      name: 'slow',
+      value: val({ kind: 'binary', operator: 'add', left: slowCur, right: c(1) }),
+    });
+    ops.push({ kind: 'write', name: 'pc', value: c(targetPc) });
+    ops.push({ kind: 'elapse', duration: c(delay) });
+    return { pc, nextPc, body: { operations: ops } };
+  };
+
+  return { binding, makeGuardFn, makeGuardedStep };
+}
+
+test('P5.1b Tier A: 4-PC closed ring forms, handles +-1 ps boundaries, ring-invariant guard CSE, and miss fallback', () => {
+  const base = makeGuardedFixture();
+  const binding = makeGuardedFixture({
+    functions: new Map([
+      ['canFastA', base.makeGuardFn('canFastA')],
+      ['canFastB', base.makeGuardFn('canFastB')],
+    ]),
+  }).binding;
+  const { makeGuardedStep } = base;
+  const session = compileDirectJit.createSession(binding);
+  session.add([
+    makeGuardedStep(0, 2, 10, 'canFastA', 'a', 1, 2),
+    makeGuardedStep(10, 12, 20, 'canFastB', 'b', 2, 3),
+    makeGuardedStep(20, 22, 30, 'canFastA', 'c', 3, 5),
+    makeGuardedStep(30, 32, 0, 'canFastB', 'd', 4, 7),
+  ]);
+  const makeF = (quiet = true, cycle = 4) =>
+    makeFrame(session, [0, 0, 0, 0, 0, 0, quiet, cycle, 0, 0]).frame;
+
+  // Warmup triggers all 4 probes -> upgrades to 1 closed 4-PC ring (>= 24 full rounds * 17 ps = 408 ps).
+  const warm = makeF(true, 4);
+  assert.equal(session.run(warm, 450), 'deadline');
+  const report = session[FUSION_PROBE]();
+  assert.equal(report.active, 1, `expected 1 active closed ring, got ${JSON.stringify(report)}`);
+  assert.equal(report.routes[0]?.closed, true);
+  assert.deepEqual(
+    [...report.routes[0].memberPcs].sort((x, y) => x - y),
+    [0, 10, 20, 30],
+  );
+
+  const refRun = (deadline, quiet = true, cycle = 4) => {
+    const s = [0, 0, 0, 0, 0, 0, quiet, cycle, 0, 0];
+    let t = 0;
+    let resume = false;
+    const steps = [
+      { idx: 1, delta: 1, next: 10, delay: 2 },
+      { idx: 2, delta: 2, next: 20, delay: 3 },
+      { idx: 3, delta: 3, next: 30, delay: 5 },
+      { idx: 4, delta: 4, next: 0, delay: 7 },
+    ];
+    let step = 0;
+    while (t < deadline) {
+      const st = steps[step];
+      if (quiet && cycle >= 1 && cycle < 100) {
+        s[st.idx] += st.delta;
+        s[8] += cycle;
+      } else {
+        s[5] += 1;
+      }
+      s[0] = st.next;
+      const due = t + st.delay;
+      if (due >= deadline) {
+        t = deadline;
+        resume = true;
+        break;
+      }
+      t = due;
+      step = (step + 1) & 3;
+    }
+    return { states: s, time: t, resume };
+  };
+
+  for (let d = 1; d <= 75; d++) {
+    const f = makeF(true, 4);
+    for (let x = 1; x <= d; x++) {
+      assert.equal(session.run(f, x), 'deadline');
+      assert.equal(session.run(f, x), 'deadline');
+    }
+    const exp = refRun(d, true, 4);
+    assert.deepEqual(f.states, exp.states, `states mismatch at ${d}`);
+    assert.equal(f.time, exp.time);
+    assert.equal(f.resume !== 0, exp.resume);
+  }
+
+  // Step-0 guard miss delegates cleanly to slow path without losing increments or double-counting.
+  const slowF = makeF(false, 4);
+  assert.equal(session.run(slowF, 50), 'deadline');
+  const slowExp = refRun(50, false, 4);
+  assert.deepEqual(slowF.states, slowExp.states);
+  assert.equal(slowF.time, slowExp.time);
+
+  // Guard type mismatch falls back safely without corrupting state.
+  const nanF = makeF(true, 200);
+  assert.equal(session.run(nanF, 35), 'deadline');
+  const nanExp = refRun(35, true, 200);
+  assert.deepEqual(nanF.states, nanExp.states);
+  session.dispose();
+});
+
+test('P5.1b: dynamic guard mutation invalidates CSE and detects mid-chain guard miss', () => {
+  const base = makeGuardedFixture();
+  const { makeGuardedStep } = base;
+  // Guard reads `c` (`c >= 1 && c < 100`); step 0 writes `c += 1` so `c === 99` passes step 0 and fails step 10!
+  const session = compileDirectJit.createSession(
+    makeGuardedFixture({
+      functions: new Map([['dynGuard', base.makeGuardFn('dynGuard', 'c')]]),
+    }).binding,
+  );
+  session.add([
+    makeGuardedStep(0, 2, 10, 'dynGuard', 'c', 1, 2),
+    makeGuardedStep(10, 12, 0, 'dynGuard', 'b', 5, 3),
+  ]);
+  const f = makeFrame(session, [0, 0, 0, 1, 0, 0, true, 1, 0, 0]).frame;
+  assert.equal(session.run(f, 200), 'deadline');
+  assert.equal(session[FUSION_PROBE]().active, 1);
+
+  // Run starting with c = 99: step 0 passes (99 < 100) and writes c = 100; step 10 must MISS fast path and hit slow!
+  const midMiss = makeFrame(session, [0, 0, 0, 99, 0, 0, true, 1, 0, 0]).frame;
+  assert.equal(session.run(midMiss, 5), 'deadline');
+  assert.equal(midMiss.states[3], 100, 'step 0 fast write to c must be preserved');
+  assert.equal(midMiss.states[2], 0, 'step 10 fast write to b must not run when c becomes 100');
+  assert.equal(midMiss.states[5], 1, 'step 10 must fall back to slow path on guard miss');
+  assert.equal(midMiss.states[0], 0);
+  assert.equal(midMiss.time, 5);
+  session.dispose();
+});
+
+test('P5.1b: entryBlockedStates write in fast path disables GuardedFastPath extraction', () => {
+  const base = makeGuardedFixture();
+  const { binding, makeGuardedStep } = makeGuardedFixture({
+    entryBlockedStates: new Set(['blocked']),
+    functions: new Map([['canFast', base.makeGuardFn('canFast')]]),
+  });
+  const session = compileDirectJit.createSession(binding);
+  // Both guards still call external helper so guardedFastPath extraction must be skipped due to blocked write.
+  session.add([
+    makeGuardedStep(0, 2, 10, 'canFast', 'a', 1, 2, true),
+    makeGuardedStep(10, 12, 0, 'canFast', 'b', 2, 3, false),
+  ]);
+  const { frame, publications } = makeFrame(session, [0, 0, 0, 0, 0, 0, true, 4, 0, 0]);
+  frame.blockedStates[0] = 1 << 9; // block state 'blocked' (slot 9) at runtime
+  assert.equal(session.run(frame, 100), 'fallback');
+  assert.equal(publications.length, 0);
+  assert.equal(session[FUSION_PROBE]().installed, 0);
+  session.dispose();
+});
+
+test('P5.1b: coalesced BS runtime observer delegates cleanly on ring members', () => {
+  const base = makeGuardedFixture();
+  const { binding, makeGuardedStep } = makeGuardedFixture({
+    functions: new Map([['canFast', base.makeGuardFn('canFast')]]),
+  });
+  const session = compileDirectJit.createSession(binding);
+  session.add([
+    makeGuardedStep(0, 2, 10, 'canFast', 'a', 1, 2),
+    makeGuardedStep(10, 12, 0, 'canFast', 'b', 2, 3),
+  ]);
+  const { frame } = makeFrame(session, [0, 0, 0, 0, 0, 0, true, 4, 0, 0]);
+  assert.equal(session.run(frame, 200), 'deadline');
+  assert.equal(session[FUSION_PROBE]().active, 1);
+
+  // Set BS observer bit for slot 2 ('b', written ONLY by pc=10).
+  const {
+    frame: obs,
+    publications,
+    finishes,
+  } = makeFrame(session, [0, 0, 0, 0, 0, 0, true, 4, 0, 0]);
+  obs.blockedStates[0] = 1 << 2;
+  assert.equal(session.run(obs, 12), 'deadline');
+  assert(publications.length >= 2, `expected runtime BS publications, got ${publications.length}`);
+  // First publish occurs during pc=10 (before F.time = due = 5, finishCheckpoint sees time = 5).
+  assert.equal(publications[0].time, 2);
+  assert.equal(finishes[0].time, 5);
+  assert.equal(publications[0].states[1], 1);
+  assert.equal(publications[0].states[2], 2);
+  session.dispose();
+});
+
+test('P5.1b: exception commit safety preserves prior ring steps and F.time on H.checkPc throw', () => {
+  const names = ['pc', 'a', 'b', 'target'];
+  const binding = {
+    states: new Map(names.map((n, i) => [n, i])),
+    memories: new Map([['ram', 0]]),
+    pc: { name: 'pc', index: 0 },
+    host: true,
+    split: true,
+    shardSize: 1,
+  };
+  const b0 = makeIrBuilder();
+  b0.write('a', b0.bin('add', b0.read('a'), b0.c(1)));
+  b0.redirect(b0.c(10), b0.c(2));
+  const b10 = makeIrBuilder();
+  b10.write('b', b10.bin('add', b10.read('b'), b10.c(3)));
+  b10.redirect(b10.read('target'), b10.c(5));
+
+  const session = compileDirectJit.createSession(binding);
+  session.add([b0.finish(0, 2), b10.finish(10, 12)]);
+  const makeF = (target = 0) => ({
+    states: [0, 0, 0, target],
+    memories: [new Uint8Array(4)],
+    memoryViews: [new DataView(new ArrayBuffer(4))],
+    stateDirty: [0],
+    memoryDirty: [0],
+    blockedStates: [0],
+    blockedMemories: [0],
+    locals: new Array(Math.max(16, session.localCount)),
+    time: 0,
+    due: 0,
+    resume: 0,
+    publishPending: false,
+    fusedPending: false,
+    stopAfterInstruction: false,
+  });
+
+  const warm = makeF(0);
+  assert.equal(session.run(warm, 200), 'deadline');
+  assert.equal(session[FUSION_PROBE]().active, 1);
+
+  const errF = makeF(Number.NaN);
+  assert.throws(() => session.run(errF, 20), /Redirect target must be a finite number/);
+  assert.equal(errF.states[1], 1, 'pc=0 increment to a must be committed');
+  assert.equal(errF.states[2], 3, 'pc=10 pre-redirect increment to b must be committed');
+  assert.equal(
+    errF.states[0],
+    12,
+    'S[pcIdx] keeps b10.nextPc written before redirect target threw',
+  );
+  assert.equal(errF.time, 2, 'F.time must reflect pc=0 elapse');
+  session.dispose();
+});
+
+test('P5.1b: artifact cache emissionClone preserves guardedFastPath across sessions', () => {
+  const base = makeGuardedFixture();
+  const guardFn = base.makeGuardFn('canFast');
+  const { binding, makeGuardedStep } = makeGuardedFixture({
+    functions: new Map([['canFast', guardFn]]),
+  });
+  const artifact = compileDirectJit.createArtifactCache();
+  const insts = [
+    makeGuardedStep(0, 2, 10, 'canFast', 'a', 1, 2),
+    makeGuardedStep(10, 12, 0, 'canFast', 'b', 2, 3),
+  ];
+
+  const s1 = compileDirectJit.createSession(binding, compileDirectJit.createCache(), artifact);
+  s1.add(insts);
+  const f1 = makeFrame(s1, [0, 0, 0, 0, 0, 0, true, 4, 0, 0]).frame;
+  assert.equal(s1.run(f1, 200), 'deadline');
+  assert.equal(s1[FUSION_PROBE]().active, 1);
+  s1.dispose();
+
+  const s2 = compileDirectJit.createSession(binding, compileDirectJit.createCache(), artifact);
+  s2.add(insts);
+  const f2 = makeFrame(s2, [0, 0, 0, 0, 0, 0, true, 4, 0, 0]).frame;
+  assert.equal(s2.run(f2, 200), 'deadline');
+  const r2 = s2[FUSION_PROBE]();
+  assert.equal(r2.active, 1);
+  assert.equal(r2.routes[0]?.closed, true);
+  assert.deepEqual(f2.states, f1.states);
+  assert.equal(f2.time, f1.time);
+  s2.dispose();
 });
