@@ -118,6 +118,28 @@ workbench.setTheme({
 `onDidChangeContent`、`onDidChangeState` 获取文档和状态，通过 `undo()`、`redo()` 执行历史操作。
 `save()` 返回序列化的场景，由宿主持久化。
 
+### 导出 3D 封面
+
+浏览器或 CLI 的浏览器页面可将编辑态场景渲染为纯黑背景的封面，无需挂载工作台、引入 CSS 或启动仿真。
+`Scene3DCoverOptions` 的文档、器件包与资源加载参数沿用 `Scene3DWorkbenchOptions`，`resolveResource` 可省略。
+
+```ts
+import { renderScene3DCover } from '@mica-js/editor/scene-3d';
+
+const blob = await renderScene3DCover({
+  document,
+  registry,
+  loadModule,
+  resolveResource,
+  width: 1200,
+  height: 630,
+  quality: 0.85,
+});
+```
+
+宽、高和质量均可省略，默认值如上。宽高为正整数像素，质量范围为 0 至 1。
+返回 `Promise<Blob>`（`image/webp`）。需要 WebGL 2 和 Canvas WebP 编码支持，编码失败时拒绝 Promise。
+
 ### 扩展点
 
 `contributions` 与融合工作台结构一致：`containers`、`views` 和 `toolbar`，ID 使用宿主命名空间。

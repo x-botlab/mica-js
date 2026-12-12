@@ -3,19 +3,15 @@ import {
   Box3,
   Box3Helper,
   Color,
-  DirectionalLight,
   DoubleSide,
   GridHelper,
   Group,
-  HemisphereLight,
   MOUSE,
   Mesh,
   MeshBasicMaterial,
-  NeutralToneMapping,
   Object3D,
   PerspectiveCamera,
   Plane,
-  PMREMGenerator,
   Quaternion,
   Raycaster,
   RingGeometry,
@@ -26,8 +22,8 @@ import {
   WebGLRenderer,
 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { setupSceneLighting } from './lighting';
 import { createGroundPlaneController } from './ground-plane';
 import {
   isClosingPathSnap,
@@ -135,26 +131,17 @@ export function createViewport(
   const renderer = new WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.setClearColor(new Color(background || '#151515'));
-  renderer.toneMapping = NeutralToneMapping;
-  renderer.toneMappingExposure = 1.0;
   const canvas = renderer.domElement;
   canvas.setAttribute('aria-label', '3D 场景');
   canvas.tabIndex = -1;
   host.append(canvas);
 
   const scene = new Scene();
-  const pmrem = new PMREMGenerator(renderer);
-  const roomEnv = new RoomEnvironment();
-  const envTarget = pmrem.fromScene(roomEnv, 0.04);
-  roomEnv.dispose();
-  scene.environment = envTarget.texture;
-  scene.environmentIntensity = 0.45;
+  const lighting = setupSceneLighting(scene, renderer);
   const camera = new PerspectiveCamera(42, 1, 0.5, 50_000);
   const floor = new GridHelper(1000, 100, grid || '#303030', grid || '#303030');
   floor.position.y = -0.05;
-  const light = new DirectionalLight(0xffffff, 1.35);
-  light.position.set(140, 200, 180);
-  scene.add(floor, new HemisphereLight(0xf5f8ff, 0x6b778d, 0.85), light);
+  scene.add(floor);
 
   const orbit = new OrbitControls(camera, canvas);
   orbit.mouseButtons = { LEFT: null, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.ROTATE };
@@ -1856,8 +1843,7 @@ export function createViewport(
       overlay?.dispose();
       wiring.dispose();
       pathsLayer.dispose();
-      envTarget.dispose();
-      pmrem.dispose();
+      lighting.dispose();
       renderer.dispose();
       canvas.remove();
     },
