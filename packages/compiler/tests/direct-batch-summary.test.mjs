@@ -188,6 +188,48 @@ test('binds actual state dependencies and reuses scratch without changing the st
   assert.deepEqual(a.values, [false, 7]);
 });
 
+test('captures ordered member PCs in each runner and rejects invalid signatures or arguments', () => {
+  const params = [number, number, number, number, number];
+  const operations = [
+    parameter(0, 0),
+    parameter(3, 1),
+    parameter(4, 2),
+    literal(true, 3),
+    {
+      kind: 'record',
+      result: 4,
+      type: record,
+      fields: [
+        { name: 'nextAtPs', value: 0 },
+        { name: 'nextPc', value: 1 },
+        { name: 'instructions', value: 2 },
+        { name: 'ready', value: 3 },
+        { name: counter, value: 1 },
+      ],
+    },
+    { kind: 'optional', type: optional, result: 5, value: 4 },
+    returned(5),
+  ];
+  const program = compileDirectBatchSummary(fn('summarize', params, optional, operations), layout);
+  assert.ok(program);
+  assert.equal(program.memberPcCount, 2);
+  const first = [37, 21];
+  const a = program.createRunner(first);
+  first.reverse();
+  const b = program.createRunner(first);
+  assert.equal(a.run([], 10, 100, 5), true);
+  assert.equal(b.run([], 11, 100, 6), true);
+  assert.deepEqual([a.nextAtPs, a.nextPc, a.instructions], [10, 37, 21]);
+  assert.deepEqual([b.nextAtPs, b.nextPc, b.instructions], [11, 21, 37]);
+  for (const invalid of [undefined, [1], [1, 2, 3], [1, -2], new Array(2)])
+    assert.throws(() => program.createRunner(invalid), RangeError);
+  for (const invalid of [[...params.slice(0, -1), bool], new Array(68).fill(number)])
+    assert.equal(
+      compileDirectBatchSummary(fn('summarize', invalid, optional, operations), layout),
+      undefined,
+    );
+});
+
 test('rejects effects in untaken branches and in helpers declared pure', () => {
   const injectIntoUnusedBranch = (op) =>
     fn('summarize', [number, number, number], optional, [

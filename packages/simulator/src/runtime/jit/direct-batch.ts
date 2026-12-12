@@ -230,6 +230,7 @@ export function releaseDirectBatchLeases(jit: Jit): void {
 
 interface BoundBatchEffects {
   readonly summary: Summary;
+  readonly memberPcs: readonly number[] | undefined;
   readonly guards: ReadonlySet<DirectBatchPathGuard> | undefined;
   readonly pcIndex: number;
   readonly guardedWrites: readonly ResourceSlot[];
@@ -282,7 +283,11 @@ function bindCandidateEffects(
   if (!summaries.has(declaration))
     summaries.set(declaration, compileDirectBatchSummary(declaration, binding));
   const summary = summaries.get(declaration);
-  if (summary === undefined) return 'unsupportedSummary';
+  if (
+    summary === undefined ||
+    (summary.memberPcCount !== 0 && summary.memberPcCount !== mark.members.length)
+  )
+    return 'unsupportedSummary';
 
   for (const { name } of summary.reads) reads.add(name);
   const guardedWrites = [...writes].map((name) => layout.stateSlots[layout.states.get(name)!]!);
@@ -311,6 +316,7 @@ function bindCandidateEffects(
   // Oscillator resources are fixed before Direct runs. Only whether they are parked can change.
   return {
     summary,
+    memberPcs: summary.memberPcCount === 0 ? undefined : mark.members,
     guards,
     pcIndex: layout.states.get(pcName)!,
     guardedWrites,
@@ -325,8 +331,8 @@ function bindCandidateEffects(
 type SummaryRunner = ReturnType<Summary['createRunner']>;
 type BatchAttempt = Parameters<DirectJitSession['installTrace']>[1];
 
-function createSummaryRunner({ summary, guards }: BoundBatchEffects): SummaryRunner {
-  const runner = summary.createRunner();
+function createSummaryRunner({ summary, memberPcs, guards }: BoundBatchEffects): SummaryRunner {
+  const runner = summary.createRunner(memberPcs);
   if (guards !== undefined) {
     const run = runner.run.bind(runner);
     const tests = [...guards];

@@ -100,8 +100,10 @@ export interface JitBatchMark {
  * the summary may replace. Members in other blocks must first be translated normally.
  * Re-report the mark whenever translating the entry, including translation cache hits.
  *
- * `summarize` names a synchronous pure IR function with three number parameters
- * `(nowPs, endExclusivePs, entryPc)`. Return none to run the original instruction, or a
+ * `summarize` names a synchronous pure IR function with number parameters
+ * `(nowPs, endExclusivePs, entryPc)`. It may also take one number parameter for each
+ * member PC (up to 64), in `members` order, from the current verified code generation.
+ * Return none to run the original instruction, or a
  * record with number fields `nextAtPs`, `nextPc`, and `instructions`, followed by the
  * number or bool states to commit. The model is responsible for equivalence to the
  * original sequence, including instruction order, timing and the first unexecuted PC.

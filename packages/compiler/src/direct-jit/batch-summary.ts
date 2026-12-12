@@ -46,8 +46,10 @@ export interface DirectBatchSummary {
   readonly reads: readonly DirectBatchStateSlot[];
   /** Final state updates, excluding the implicit logical PC update. */
   readonly writes: readonly DirectBatchStateSlot[];
+  /** Extra scalar arguments supplied from the bound mark, or zero for the base signature. */
+  readonly memberPcCount: number;
   /** Scratch belongs to one runner and is reused on every attempt. */
-  createRunner(): DirectBatchRunner;
+  createRunner(memberPcs?: readonly number[]): DirectBatchRunner;
 }
 
 export interface DirectBatchInstructionEffects {
@@ -70,6 +72,8 @@ export interface DirectBatchMemberEffects extends DirectBatchInstructionEffects 
 // These bounds also limit source size and recursion in the compiler.
 const maxOperations = 16_384;
 const maxDepth = 64;
+const baseParameterCount = 3;
+const maxMemberPcCount = 64;
 const unsupported = Symbol('Unsupported Direct batch IR');
 const headers = ['nextAtPs', 'nextPc', 'instructions'] as const;
 const unboundRun: DirectBatchRunner['run'] = () => false;
@@ -110,11 +114,13 @@ export function compileDirectBatchSummary(
   binding: DirectBatchSummaryBinding,
 ): DirectBatchSummary | undefined {
   try {
+    if (declaration.kind !== 'function' || declaration.pure !== true) return undefined;
     const returns = declaration.returns;
+    const parameterCount = declaration.params.length;
+    const memberPcCount = parameterCount - baseParameterCount;
     if (
-      declaration.kind !== 'function' ||
-      declaration.pure !== true ||
-      declaration.params.length !== 3 ||
+      memberPcCount < 0 ||
+      memberPcCount > maxMemberPcCount ||
       !declaration.params.every((param) => param.type.kind === 'number') ||
       returns?.kind !== 'optional' ||
       returns.inner.kind !== 'record'
@@ -140,7 +146,13 @@ export function compileDirectBatchSummary(
     compiler.scan(declaration.body, 'summary');
     const reads = Object.freeze([...compiler.reads.values()]);
     const helpers = compiler.emitHelpers();
-    const source = new SummaryEmitter(compiler, declaration.body).source('summarize', 3);
+    const source = new SummaryEmitter(compiler, declaration.body).source(
+      'summarize',
+      parameterCount,
+    );
+    const memberNames = Array.from({ length: memberPcCount }, (_, index) => `m${index}`);
+    const memberBindings = memberNames.map((name, index) => `const ${name}=M[${index}];`).join('');
+    const memberArgs = memberNames.map((name) => `,${name}`).join('');
     const guard = mismatchedStateTypes(reads);
     const output = [
       ...headers.map((name) => `O.${name}=result[${fields.get(name)!.index}];`),
@@ -154,12 +166,13 @@ export function compileDirectBatchSummary(
       'R',
       'C',
       'H',
+      'M',
       `"use strict";
       ${helpers.join('\n')}
-      ${source}
+      ${source}${memberBindings}
       return (S,a0,a1,a2) => {
         if (typeof a0 !== "number" || typeof a1 !== "number" || typeof a2 !== "number"${guard ? ` || ${guard}` : ''}) return false;
-        const result = summarize(S,a0,a1,a2);
+        const result = summarize(S,a0,a1,a2${memberArgs});
         if (result === null) return false;
         ${output}
         return true;
@@ -170,6 +183,7 @@ export function compileDirectBatchSummary(
       records: Scalar[][],
       constants: readonly unknown[],
       helpers: typeof runtimeHelpers,
+      memberPcs: readonly number[] | undefined,
     ) => DirectBatchRunner['run'];
     const recordSizes = Object.freeze(compiler.recordSizes);
     const constants = Object.freeze(compiler.constants);
@@ -177,7 +191,17 @@ export function compileDirectBatchSummary(
     return Object.freeze({
       reads,
       writes,
-      createRunner(): DirectBatchRunner {
+      memberPcCount,
+      createRunner(memberPcs?: readonly number[]): DirectBatchRunner {
+        if ((memberPcs?.length ?? 0) !== memberPcCount)
+          throw new RangeError('Wrong number of Direct batch member PCs');
+        const boundPcs = memberPcCount === 0 ? undefined : new Array<number>(memberPcCount);
+        if (boundPcs !== undefined)
+          for (let i = 0; i < memberPcCount; i++) {
+            const pc = memberPcs![i];
+            if (!validIndex(pc)) throw new RangeError('Invalid Direct batch member PC');
+            boundPcs[i] = pc;
+          }
         const values = writes.map(({ type }) => (type === 'bool' ? false : 0));
         const runner = {
           nextAtPs: 0,
@@ -192,6 +216,7 @@ export function compileDirectBatchSummary(
           recordSizes.map((length) => new Array<Scalar>(length)),
           constants,
           runtimeHelpers,
+          boundPcs,
         );
         return runner;
       },
