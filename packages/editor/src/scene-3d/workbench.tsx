@@ -38,7 +38,7 @@ import {
   PanelResizer,
   resolveViewLayout,
 } from '../workbench/parts/html-views';
-import { SidebarPart } from '../workbench/parts/sidebar';
+import { SceneSidebar, useScenePanelLayout } from './scene-sidebar';
 import { createContextKeyService } from '../workbench/context';
 import { ContributionRegistry } from '../workbench/contributions/registry';
 import {
@@ -1242,6 +1242,11 @@ function Workbench({
   const viewportHost = useRef<HTMLDivElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
+  const panelLayout = useScenePanelLayout(sectionRef);
+  const autoInspect =
+    panelLayout === 'inline' &&
+    activeContainer !== 'mica.objects' &&
+    activeContainer !== 'mica.debug';
   const viewport = useRef<ReturnType<typeof createViewport>>(undefined);
   const nameInput = useRef<HTMLInputElement>(null);
   const renderFrameTimesRef = useRef<number[]>([]);
@@ -1375,8 +1380,7 @@ function Workbench({
     if (id !== undefined) setSelectedWire(undefined);
     setSelectedPathId(undefined);
     setDraftPose(undefined);
-    if (id !== undefined && activeContainer !== 'mica.objects' && activeContainer !== 'mica.debug')
-      controls.openContainer('mica.inspector');
+    if (id !== undefined && autoInspect) controls.openContainer('mica.inspector');
   }
 
   function hover(endpoint: Scene3DContactEndpoint | undefined, x: number, y: number) {
@@ -1412,8 +1416,7 @@ function Workbench({
       setSelectedWire(undefined);
       setPendingWire(undefined);
       setDraftPose(undefined);
-      if (activeContainer !== 'mica.objects' && activeContainer !== 'mica.debug')
-        controls.openContainer('mica.inspector');
+      if (autoInspect) controls.openContainer('mica.inspector');
     }
   }
 
@@ -1716,6 +1719,9 @@ function Workbench({
     groundAssetRevision,
   ]);
   const placing = placement?.base === document ? placement : undefined;
+  useLayoutEffect(() => {
+    if (placing && panelLayout !== 'inline') controls.openContainer(undefined);
+  }, [placing, panelLayout]);
   useLayoutEffect(() => {
     viewport.current?.setScene(scene, document.connections, sceneStructure);
     viewport.current?.setSelection(activeId, running || readOnly ? 'select' : tool);
@@ -2243,8 +2249,7 @@ function Workbench({
       setSelectedWire(undefined);
       setSelectedPathId(undefined);
       setSelection(undefined);
-      if (activeContainer !== 'mica.objects' && activeContainer !== 'mica.debug')
-        controls.openContainer('mica.inspector');
+      if (autoInspect) controls.openContainer('mica.inspector');
       return;
     }
     setPendingWire(undefined);
@@ -2322,8 +2327,7 @@ function Workbench({
     if (id !== undefined) {
       setSelection(undefined);
       setSelectedPathId(undefined);
-      if (activeContainer !== 'mica.objects' && activeContainer !== 'mica.debug')
-        controls.openContainer('mica.inspector');
+      if (autoInspect) controls.openContainer('mica.inspector');
     }
   }
 
@@ -2689,7 +2693,7 @@ function Workbench({
         if (event.key === 'Shift') viewport.current?.setSnapModifier(false);
       }}
     >
-      <div className="mica-scene3d-main">
+      <div className="mica-scene3d-main" data-panels={panelLayout}>
         <div className="mica-scene3d-view" ref={viewRef}>
           <div className="mica-scene3d-canvas" ref={viewportHost} tabIndex={-1} />
           <Scene3DToolbar
@@ -2814,8 +2818,8 @@ function Workbench({
           />
         </div>
         {activeContainer !== undefined && (
-          <SidebarPart
-            placement="inline"
+          <SceneSidebar
+            layout={panelLayout}
             properties={inspectorContainer}
             container={
               registry.containers.find(({ id }) => id === activeContainer) ?? BUILTIN_CONTAINERS[0]!
@@ -3329,7 +3333,7 @@ function Workbench({
                 {activeContainer === 'mica.problems' && <p>{error ?? '没有问题'}</p>}
               </div>
             )}
-          </SidebarPart>
+          </SceneSidebar>
         )}
         <ActivityBarPart
           containers={registry.containers.filter((container) => registry.visible(container))}
