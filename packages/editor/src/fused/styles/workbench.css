@@ -1,5 +1,6 @@
 @import '@vscode/codicons/dist/codicon.css';
 @import '../../workbench/styles/shell.css';
+@import '../../workbench/styles/operation-guide.css';
 
 .mica-workbench {
   --mica-sidebar-width: 320px;
@@ -162,9 +163,38 @@
   pointer-events: none;
   user-select: none;
 }
+.mica-workbench .mica-guide {
+  z-index: 10;
+}
+.mica-wb-canvas-status:has(.mica-wb-operation) {
+  bottom: 62px;
+  max-width: calc(100% - 24px);
+  z-index: 3;
+}
+.mica-wb-operation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+.mica-wb-operation label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 8em);
+  align-items: center;
+  gap: 6px;
+  pointer-events: auto;
+}
+.mica-wb-operation button {
+  min-width: 44px;
+  min-height: 36px;
+  color: var(--mica-text);
+  background: var(--mica-active);
+  pointer-events: auto;
+}
 .mica-wb-viewport-controls {
   position: absolute;
-  right: 12px;
+  right: 64px;
   bottom: 12px;
   display: flex;
   align-items: center;
@@ -236,6 +266,14 @@
 .mica-wb-diagnostic summary {
   width: fit-content;
   cursor: pointer;
+}
+@container (max-width: 370px) {
+  .mica-wb-canvas-status {
+    bottom: 62px;
+  }
+  .mica-wb-viewport-controls span {
+    display: none;
+  }
 }
 @container (max-width: 720px) {
   .mica-workbench.mica-wb-sidebar-open > .mica-wb-canvas-part {
