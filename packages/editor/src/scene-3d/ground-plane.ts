@@ -1,6 +1,5 @@
 import {
   ClampToEdgeWrapping,
-  type GridHelper,
   Mesh,
   MeshStandardMaterial,
   PlaneGeometry,
@@ -23,7 +22,7 @@ export interface GroundPlaneController {
 export function createGroundPlaneController(
   scene: Scene,
   renderer: WebGLRenderer,
-  floor: GridHelper,
+  floor: Mesh,
   invalidate: () => void,
 ): GroundPlaneController {
   const groundLoader = new TextureLoader();

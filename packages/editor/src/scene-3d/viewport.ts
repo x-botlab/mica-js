@@ -2,9 +2,7 @@ import {
   ArrowHelper,
   Box3,
   Box3Helper,
-  Color,
   DoubleSide,
-  GridHelper,
   Group,
   MOUSE,
   Mesh,
@@ -25,6 +23,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { setupSceneLighting } from './lighting';
 import { createGroundPlaneController } from './ground-plane';
+import { createNebula } from './nebula';
 import {
   isClosingPathSnap,
   sameConnections,
@@ -125,12 +124,9 @@ export function createViewport(
     onRenderFrame?(nowMs: number): void;
   },
 ) {
-  const background = getComputedStyle(host).getPropertyValue('--mica-canvas-background').trim();
-  const grid = getComputedStyle(host).getPropertyValue('--mica-canvas-grid').trim();
   const accent = getComputedStyle(host).getPropertyValue('--mica-canvas-selection').trim();
   const renderer = new WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-  renderer.setClearColor(new Color(background || '#151515'));
   const canvas = renderer.domElement;
   canvas.setAttribute('aria-label', '3D 场景');
   canvas.tabIndex = -1;
@@ -139,9 +135,10 @@ export function createViewport(
   const scene = new Scene();
   const lighting = setupSceneLighting(scene, renderer);
   const camera = new PerspectiveCamera(42, 1, 0.5, 50_000);
-  const floor = new GridHelper(1000, 100, grid || '#303030', grid || '#303030');
+  const nebula = createNebula();
+  const { sky, floor } = nebula;
   floor.position.y = -0.05;
-  scene.add(floor);
+  scene.add(sky, floor);
 
   const orbit = new OrbitControls(camera, canvas);
   orbit.mouseButtons = { LEFT: null, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.ROTATE };
@@ -1060,7 +1057,7 @@ export function createViewport(
     invalidate();
   }
   function orient(distance: number) {
-    const direction = view === 'top' ? new Vector3(0, 1, 0.00001) : new Vector3(1, 0.82, 1);
+    const direction = view === 'top' ? new Vector3(0, 1, 0.00001) : new Vector3(1, 0.27, 1);
     camera.position.copy(orbit.target).addScaledVector(direction.normalize(), distance);
     orbit.update();
     invalidate();
@@ -1834,7 +1831,7 @@ export function createViewport(
       handles.dispose();
       orbit.dispose();
       groundPlane.dispose();
-      floor.dispose();
+      nebula.dispose();
       highlight.dispose();
       wrenchArrow.dispose();
       snapRing.geometry.dispose();
