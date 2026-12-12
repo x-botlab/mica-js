@@ -10,9 +10,29 @@ import { SceneDebugPanel } from './debug-panel';
 import { PoseFields, PropertyField } from './property-fields';
 import { ScenePathPanel } from './path-panel';
 import { ScenePhysicsPanel } from './physics-panel';
+import { scenePanelLayout } from './scene-sidebar';
 import { SpeedPicker } from './speed-picker';
+import { groupSceneTools, TOOLS } from './toolbar';
 import { isClosingPathSnap, sameConnections, snapPathCursorPoint } from './viewport-utils';
 import { ScenePendingWirePanel, SceneWirePanel } from './wire-panel';
+
+describe('scene panels', () => {
+  it('overlays the canvas on phones and keeps the desktop sidebar inline', () => {
+    expect(scenePanelLayout(390, 844)).toBe('sheet');
+    expect(scenePanelLayout(844, 390)).toBe('overlay');
+    expect(scenePanelLayout(844, 700)).toBe('inline');
+  });
+});
+
+describe('scene toolbar', () => {
+  it('keeps the active tool accessible when shrinking and restores the full rail when growing', () => {
+    const { rail, overflow } = groupSceneTools('path', true);
+    expect(rail.map(({ id }) => id)).toEqual(['select', 'translate', 'path']);
+    expect(overflow.map(({ id }) => id)).toEqual(['rotate', 'wire']);
+    expect(groupSceneTools('wire', true).overflow.map(({ id }) => id)).toContain('path');
+    expect(groupSceneTools('wire', false)).toEqual({ rail: TOOLS, overflow: [] });
+  });
+});
 
 describe('ScenePathPanel & ScenePhysicsPanel', () => {
   it('renders magnetic strength presets, smooth and closed options for magnetic paths', () => {

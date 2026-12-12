@@ -6,6 +6,7 @@ import type {
   Scene3DPathKind,
 } from '@mica-js/document/scene-3d';
 import type { View3DContact } from '@mica-js/sdk/view3d';
+import { Icon } from '../workbench/parts/activity-bar';
 import { FramePicker } from './frame-picker';
 import type { PlacementKind } from './placement';
 import type { RenderScene } from './render-scene';
@@ -270,27 +271,36 @@ export function Scene3DBottomBars({
           </span>
         )}
       </div>
-      <div className="mica-scene3d-camera" aria-label="视口控制">
+      <div className="mica-scene3d-camera" role="group" aria-label="视口控制">
         <button
           type="button"
+          aria-label="透视"
+          title="透视视图"
           aria-pressed={camera === 'perspective'}
           onClick={() => onSetView('perspective')}
         >
-          透视
-        </button>
-        <button type="button" aria-pressed={camera === 'top'} onClick={() => onSetView('top')}>
-          俯视
-        </button>
-        <button type="button" onClick={onFit}>
-          适应
+          <Icon name="package" />
         </button>
         <button
           type="button"
+          aria-label="俯视"
+          title="俯视图"
+          aria-pressed={camera === 'top'}
+          onClick={() => onSetView('top')}
+        >
+          <Icon name="map" />
+        </button>
+        <button type="button" aria-label="适应" title="适应场景范围" onClick={onFit}>
+          <Icon name="screen-full" />
+        </button>
+        <button
+          type="button"
+          aria-label="跟随"
           title="跟随选中器件（未选中时自动跟随动态刚体）"
           aria-pressed={followCamera}
           onClick={onToggleFollow}
         >
-          跟随
+          <Icon name="target" />
         </button>
       </div>
     </>
