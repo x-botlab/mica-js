@@ -1,5 +1,17 @@
 # @mica-js/simulator
 
+## 2.19.4
+
+### Patch Changes
+
+- 2eea27a: 修复直接执行跟踪和延迟刷新缓冲区隔离问题，优化稳态电气求解与振荡器停泊，并校验停泊期间的仿真时间边界。
+- 2eea27a: 修复 Direct JIT 中可恢复执行体的同步调用、双向总线重载和精准边内联问题，修正 Wasm Bridge 读取引脚与锁存值时的回退行为。
+- Updated dependencies [2eea27a]
+- Updated dependencies [2eea27a]
+- Updated dependencies [2eea27a]
+  - @mica-js/document@0.10.0
+  - @mica-js/compiler@0.15.4
+
 ## 2.19.3
 
 ### Patch Changes

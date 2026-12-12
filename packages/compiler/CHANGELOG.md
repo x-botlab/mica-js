@@ -1,5 +1,11 @@
 # @mica-js/compiler
 
+## 0.15.4
+
+### Patch Changes
+
+- 2eea27a: 修复 Direct JIT 中可恢复执行体的同步调用、双向总线重载和精准边内联问题，修正 Wasm Bridge 读取引脚与锁存值时的回退行为。
+
 ## 0.15.3
 
 ### Patch Changes
