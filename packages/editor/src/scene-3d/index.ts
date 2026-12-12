@@ -1,4 +1,5 @@
 export { createScene3DWorkbench } from './workbench';
+export { renderScene3DCover, type Scene3DCoverOptions } from './cover';
 export type { Scene3DAudioControls, Scene3DAudioOptions } from './audio';
 export type {
   IWorkbenchDiagnostic,
