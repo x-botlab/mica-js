@@ -348,7 +348,7 @@ export async function createScene3DCoSimulation(
       onDidSensorDebugSnapshot: sensorDebugEmitter.event,
       getModel: (instanceId) => runtime.getModel(instanceId),
       applyExternalWrench(wrench) {
-        if (wrench.durationMs === undefined) {
+        if (wrench.upright || wrench.drag !== undefined || wrench.durationMs === undefined) {
           world.applyExternalWrench(wrench);
           return;
         }

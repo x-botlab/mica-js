@@ -257,6 +257,8 @@ export interface PhysicsAwareModelInstance<M extends Methods, B> extends ModelIn
 export interface PhysicsWorldPoseFrame {
   /** 按编译期注册顺序排列的刚体世界位姿：[pxMm, pyMm, pzMm, qx, qy, qz, qw] × bodyCount。 */
   readonly bodyPoses: Float32Array;
+  /** 正在扶正的自由组合体根实例，辅助结束后省略。 */
+  readonly rightingInstanceId?: string;
 }
 
 export interface PhysicsExternalWrench {
@@ -266,8 +268,17 @@ export interface PhysicsExternalWrench {
   readonly forceN?: readonly [number, number, number];
   /** 世界坐标系下的力矩（N·m）。 */
   readonly torqueNm?: readonly [number, number, number];
-  /** 可选施力点（刚体局部毫米坐标）；省略表示作用于质心。 */
+  /** 刚体局部毫米坐标。普通外力默认作用于质心，抓取默认选取刚体原点。 */
   readonly localPointMm?: readonly [number, number, number];
+  /** 请求一次扶正，优先于同一消息的其他外力字段。 */
+  readonly upright?: true;
+  /** 抓取目标为世界坐标（毫米）；null 释放指定刚体。 */
+  readonly drag?: {
+    readonly mode: 'stable' | 'point';
+    readonly targetMm: readonly [number, number, number];
+  } | null;
+  /** 普通外力的持续时间（仿真毫秒），默认单步。 */
+  readonly durationMs?: number;
 }
 
 export interface PhysicsWorld {
@@ -347,7 +358,12 @@ export interface PhysicsEngine {
 
 - **主线程位姿应用**：主线程收到 `PhysicsWorldPoseFrame` 后，根据 `bodyIndex(instanceId, bodyId)` 批量更新 `RenderScene` 中各刚体组的世界/局部变换；挂载在刚体上的子器件自动随父级场景图移动，同时触发 `WiringLayer` 跟随重绘导线。
 - **调试可视化**：3D 编辑器的 `DebugOverlay` SHOULD 在调试面板提供开关，用于展示碰撞体线框、合并后刚体质心与主轴标记、关节旋转/平动轴、以及运行期接触法向力箭头。
-- **外力交互**：运行态视口允许用户通过交互工具对指定刚体施加瞬时推力或拖拽力矩；该操作仅通过 RPC 向 Worker 投递 `PhysicsExternalWrench`，MUST NOT 改动持久化 `.scene3d` 文档。
+- **外力交互**：运行态视口仅通过 RPC 向 Worker 投递 `PhysicsExternalWrench`，MUST NOT 改动持久化 `.scene3d` 文档。
+- **抓取更新**：指定 `drag` 时，消息只控制抓取。每个世界 MUST 按物理步跟随唯一的最新目标；同一刚体和模式的更新保留初始抓取点，切换刚体或模式时重新抓取。
+- **抓取方式**：`stable` 使自由运动的组合体跟随目标位移并抑制相对初始姿态的旋转；`point` 和固定基座机构按局部抓取点施力。
+- **抓取结束**：视口在松开或取消时发送 `drag: null`。物理世界在收到匹配的释放消息或重置时 MUST 清除抓取目标。
+- **扶正**：`upright: true` 请求按仿真时间抬升、摆正并放回所选刚体所属的自由组合体，尽量保留水平位置与朝向。固定基座机构忽略此请求。
+- **辅助结束**：扶正与抓取互相替代，重置清除辅助状态。扶正 MUST 在接触支撑面并短暂稳定后或超时后逐渐撤力，保留器件运行状态。
 - **复位（`reset`）与停止（`stop`）**：
   - `reset()` 同步重置电气 `Board`、将 `PhysicsWorld` 恢复到初始静止零速度位姿、清空执行器与外力队列并重置传感器噪声种子；
   - 停止运行回到编辑态时销毁 `PhysicsWorld` 与电路 `Board`（并按 RFC 0029 写回变更的 `disk` 镜像），恢复显示 `.scene3d` 编辑态初始位姿。
@@ -560,6 +576,8 @@ export function create(ctx) {
 - [RFC 0031](./0031-automatic-board-fusion.md)：规定电气网表的自动板级融合优化，3D 接线推导网表直接复用该能力。
 
 ### 变更记录
+
+- 2026-12-13：为避免偏心抓取失稳并在实验中恢复倒地物体，增加按物理步跟随的抓取目标、释放与扶正语义。关联议题 [#355](https://github.com/x-botlab/mica-js/issues/355)。
 
 - 2026-12-09：初版草案，定义 `.scene3d` 物理世界配置、`entries.view3d` 动力学与传感器扩展、3D 接线电气装配、`ModelContext.physics` 同步桥接、以及 MuJoCo WASM 电气-物理锁步联仿契约。
 - 2026-12-12：为多 MCU 场景增加 `physics.accuracy` 与并行推进契约。版本 2 文档省略该字段时采用 `fast`，需要沿用原有时序和配置步长的场景可显式选择 `precise`。关联议题 [#355](https://github.com/x-botlab/mica-js/issues/355)。

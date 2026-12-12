@@ -109,6 +109,8 @@ export interface PhysicsSensorDebugSnapshot {
 export interface PhysicsWorldPoseFrame {
   /** Body world poses in compilation order: `[pxMm, pyMm, pzMm, qx, qy, qz, qw] × bodyCount`. */
   readonly bodyPoses: Float32Array;
+  /** Root instance currently being righted, until support is released. */
+  readonly rightingInstanceId?: string;
   /** Elapsed simulation time in milliseconds when this frame was captured. */
   readonly simTimeMs?: number;
   /** Merged center of mass per body in world mm (`[cxMm, cyMm, czMm] × bodyCount`). */
@@ -123,6 +125,13 @@ export interface PhysicsExternalWrench {
   readonly forceN?: readonly [number, number, number];
   readonly torqueNm?: readonly [number, number, number];
   readonly localPointMm?: readonly [number, number, number];
+  /** Start a one-shot assisted recovery of the picked free assembly. */
+  readonly upright?: true;
+  /** Replace the active drag target in world mm, or release it with null. Uses localPointMm as the grab point. */
+  readonly drag?: {
+    readonly mode: 'stable' | 'point';
+    readonly targetMm: readonly [number, number, number];
+  } | null;
   /** Optional duration in simulation ms (defaults to the current step when omitted). */
   readonly durationMs?: number;
 }

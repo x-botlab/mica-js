@@ -9,6 +9,7 @@ import { buildDevice } from '@mica-js/sdk/device-build';
 import { readDirectoryPackage } from '@mica-js/sdk/fused/node';
 import { createScene3DCoSimulation, type Scene3DElectricalSnapshot } from './cosim.js';
 import { createMujocoPhysicsEngine } from './engine.js';
+import { rotateVecByXyzw } from './sensors.js';
 import {
   attachScene3DCosimWorker,
   attachScene3DElectricalWorker,
@@ -389,6 +390,109 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
       await cosim.dispose();
     }
   });
+
+  it.each(['frame', 'right-wheel'])(
+    'lifts the robot without spinning from the %s',
+    async (bodyId) => {
+      const cosim = await createScene3DCoSimulation({
+        document: makeDocument(true, 'precise'),
+        registry,
+        loadModule,
+        engine: createMujocoPhysicsEngine(),
+        simulationSeed: 42,
+      });
+      try {
+        for (let i = 0; i < 200; i++) await cosim.step();
+        const frame = cosim.world.bodyIndex(CHASSIS_ID, 'frame')! * 7;
+        const picked = cosim.world.bodyIndex(CHASSIS_ID, bodyId)! * 7;
+        const localPointMm = bodyId === 'frame' ? ([50, 64, 26] as const) : ([0, 30, 10] as const);
+        const start = cosim.world.snapshotPoses().bodyPoses;
+        const offset = rotateVecByXyzw(
+          [start[picked + 3]!, start[picked + 4]!, start[picked + 5]!, start[picked + 6]!],
+          localPointMm,
+        );
+        const targetMm = [
+          start[picked]! + offset[0],
+          start[picked + 1]! + offset[1] + 200,
+          start[picked + 2]! + offset[2],
+        ] as const;
+        let maxAngle = 0;
+        for (let i = 0; i < 600; i++) {
+          // Compare high-rate updates with holding the pointer still after a single move.
+          if (i === 0 || (bodyId === 'frame' && i % 8 === 0)) {
+            cosim.applyExternalWrench({
+              instanceId: CHASSIS_ID,
+              bodyId,
+              localPointMm,
+              drag: { mode: 'stable', targetMm },
+            });
+          }
+          await cosim.step();
+          const poses = cosim.world.snapshotPoses().bodyPoses;
+          maxAngle = Math.max(maxAngle, 2 * Math.acos(Math.abs(poses[frame + 6]!)));
+        }
+        const height = () => cosim.world.snapshotPoses().bodyPoses[frame + 1]!;
+        expect(maxAngle).toBeLessThan(0.3);
+        expect(Math.abs(height() - start[frame + 1]! - 200)).toBeLessThan(5);
+        cosim.applyExternalWrench({ instanceId: CHASSIS_ID, bodyId, drag: null });
+        for (let i = 0; i < 100; i++) await cosim.step();
+        expect(height()).toBeLessThan(205);
+      } finally {
+        await cosim.dispose();
+      }
+    },
+  );
+
+  it.each(['precise', 'fast'] as const)(
+    'rights a fallen powered robot via the wheel in %s mode',
+    async (accuracy) => {
+      const doc = makeDocument(true, accuracy);
+      const cosim = await createScene3DCoSimulation({
+        document: {
+          ...doc,
+          instances: doc.instances.map((instance) =>
+            instance.id !== CHASSIS_ID
+              ? instance
+              : {
+                  ...instance,
+                  pose: { positionMm: [0, 36, 0], orientation: [Math.SQRT1_2, 0, 0, Math.SQRT1_2] },
+                },
+          ),
+        },
+        registry,
+        loadModule,
+        engine: createMujocoPhysicsEngine(),
+        simulationSeed: 42,
+      });
+      try {
+        for (let ms = 0; ms < 400; ms += cosim.stepMs) await cosim.step();
+        expect(Math.abs(framePitchRad(cosim))).toBeGreaterThan(1);
+        const mcu = cosim.getModel(MCU_ID);
+        cosim.applyExternalWrench({ instanceId: CHASSIS_ID, bodyId: 'right-wheel', upright: true });
+        const index = cosim.world.bodyIndex(CHASSIS_ID, 'frame')! * 7;
+        let peakTilt = 0;
+        for (let ms = 0; ms < 2000; ms += cosim.stepMs) {
+          await cosim.step();
+          if (ms >= 600 && cosim.world.snapshotPoses().rightingInstanceId !== undefined) {
+            peakTilt = Math.max(peakTilt, Math.abs(framePitchRad(cosim)));
+          }
+          if (ms === 350) {
+            const frame = cosim.world.snapshotPoses();
+            expect(frame.rightingInstanceId).toBe(CHASSIS_ID);
+            expect(frame.bodyPoses[index + 1]).toBeGreaterThan(65);
+          }
+        }
+        const frame = cosim.world.snapshotPoses();
+        expect(frame.rightingInstanceId).toBeUndefined();
+        expect(peakTilt).toBeLessThan((2 * Math.PI) / 180);
+        expect(Math.abs(framePitchRad(cosim))).toBeLessThan(0.15);
+        expect(frame.bodyPoses[index + 1]).toBeCloseTo(34, 0);
+        expect(cosim.getModel(MCU_ID)).toBe(mcu);
+      } finally {
+        await cosim.dispose();
+      }
+    },
+  );
 
   it('stays unpowered and topples when the battery pack is disconnected', async () => {
     const cosim = await createScene3DCoSimulation({
