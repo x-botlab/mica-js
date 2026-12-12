@@ -56,6 +56,16 @@ export interface DirectBatchInstructionEffects {
   readonly writes: ReadonlySet<string>;
 }
 
+export interface DirectBatchPathGuard {
+  readonly reads: readonly DirectBatchStateSlot[];
+  test(states: readonly unknown[]): boolean;
+}
+
+export interface DirectBatchMemberEffects extends DirectBatchInstructionEffects {
+  /** When present, these effects describe only the instruction's guarded true path. */
+  readonly guard?: DirectBatchPathGuard;
+}
+
 // Count operations at all call sites (even when a helper's emitted body is reused).
 // These bounds also limit source size and recursion in the compiler.
 const maxOperations = 16_384;
@@ -70,6 +80,12 @@ function scalar(type: unknown): type is ScalarType {
 
 function validIndex(index: unknown): index is number {
   return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0;
+}
+
+function mismatchedStateTypes(reads: readonly DirectBatchStateSlot[]): string {
+  return reads
+    .map(({ index, type }) => `typeof S[${index}] !== "${type === 'bool' ? 'boolean' : 'number'}"`)
+    .join(' || ');
 }
 
 function fieldLayout(
@@ -123,15 +139,9 @@ export function compileDirectBatchSummary(
 
     compiler.scan(declaration.body, 'summary');
     const reads = Object.freeze([...compiler.reads.values()]);
-    const helpers = compiler.helpers.map(({ id, declaration }) =>
-      new SummaryEmitter(compiler, declaration.body).source(`f${id}`, declaration.params.length),
-    );
+    const helpers = compiler.emitHelpers();
     const source = new SummaryEmitter(compiler, declaration.body).source('summarize', 3);
-    const guard = reads
-      .map(
-        ({ index, type }) => `typeof S[${index}] !== "${type === 'bool' ? 'boolean' : 'number'}"`,
-      )
-      .join(' || ');
+    const guard = mismatchedStateTypes(reads);
     const output = [
       ...headers.map((name) => `O.${name}=result[${fields.get(name)!.index}];`),
       ...writeFields.map((field, index) => `V[${index}]=result[${field}];`),
@@ -211,6 +221,83 @@ export function analyzeDirectBatchInstruction(
   }
 }
 
+/**
+ * Analyze members against one validated Direct binding. If only the true path
+ * qualifies, the caller must prove the guard's reads are invariant across the
+ * whole batch and run its test on live state before every attempt.
+ */
+export function createDirectBatchMemberAnalyzer(
+  binding: DirectBatchSummaryBinding,
+): (body: RegionIR) => DirectBatchMemberEffects | undefined {
+  const guards = new Map<string, DirectBatchPathGuard | undefined>();
+  return (body) => {
+    const ordinary = analyzeDirectBatchInstruction(body, binding);
+    if (ordinary !== undefined) return ordinary;
+
+    // There is no prelude, argument evaluation or alternate branch before the
+    // original route. A true guard unconditionally redirects past that route.
+    const [call, branch] = body.operations;
+    if (
+      call?.kind !== 'callValue' ||
+      call.pure !== true ||
+      call.args.length !== 0 ||
+      call.type.kind !== 'bool' ||
+      !validIndex(call.result) ||
+      branch?.kind !== 'if' ||
+      branch.condition !== call.result ||
+      branch.no !== undefined ||
+      branch.yes.operations.at(-1)?.kind !== 'redirect' ||
+      body.operations.at(-1)?.kind !== 'elapse'
+    )
+      return undefined;
+    try {
+      const path = new BatchCompiler(binding);
+      path.scan(branch.yes, 'guardedInstruction');
+      if (!guards.has(call.name)) guards.set(call.name, compilePathGuard(call.name, binding));
+      const guard = guards.get(call.name);
+      if (guard === undefined) return undefined;
+      return { reads: new Set(path.reads.keys()), writes: path.writes, guard };
+    } catch (error) {
+      if (error === unsupported) return undefined;
+      throw error;
+    }
+  };
+}
+
+function compilePathGuard(
+  name: string,
+  binding: DirectBatchSummaryBinding,
+): DirectBatchPathGuard | undefined {
+  const declaration = binding.functions?.get(name);
+  if (declaration?.params.length !== 0 || declaration.returns?.kind !== 'bool') return undefined;
+  try {
+    const compiler = new BatchCompiler(binding, binding);
+    const entry = compiler.helper(name);
+    const reads = Object.freeze([...compiler.reads.values()]);
+    const typeMismatch = mismatchedStateTypes(reads);
+    const bind = new Function(
+      'C',
+      'H',
+      `"use strict";
+      ${compiler.emitHelpers().join('\n')}
+      return (S) => {
+        ${typeMismatch ? `if (${typeMismatch}) return false;` : ''}
+        return f${entry.id}(S) === true;
+      };`,
+    ) as (
+      constants: readonly unknown[],
+      helpers: typeof runtimeHelpers,
+    ) => DirectBatchPathGuard['test'];
+    return Object.freeze({
+      reads,
+      test: bind(Object.freeze(compiler.constants), runtimeHelpers),
+    });
+  } catch (error) {
+    if (error === unsupported) return undefined;
+    throw error;
+  }
+}
+
 interface Helper {
   readonly id: number;
   readonly declaration: DirectFunctionIR;
@@ -263,6 +350,12 @@ class BatchCompiler {
     return helper;
   }
 
+  emitHelpers(): string[] {
+    return this.helpers.map(({ id, declaration }) =>
+      new SummaryEmitter(this, declaration.body).source(`f${id}`, declaration.params.length),
+    );
+  }
+
   fields(name: string): ReturnType<typeof fieldLayout> {
     let layout = this.layouts.get(name);
     if (layout === undefined) {
@@ -304,8 +397,13 @@ class BatchCompiler {
    * restricts effects and cost, collects dependencies, and checks emitted identifiers.
    * Always scan all branches, including those the emitter could fold away.
    */
-  scan(region: RegionIR, mode: 'summary' | 'helper' | 'instruction', depth = 0): void {
+  scan(
+    region: RegionIR,
+    mode: 'summary' | 'helper' | 'instruction' | 'guardedInstruction',
+    depth = 0,
+  ): void {
     if (depth > maxDepth) throw unsupported;
+    const instruction = mode === 'instruction' || mode === 'guardedInstruction';
     const child = (body: RegionIR) => this.scan(body, mode, depth + 1);
     const checkType = (type: ValueTypeIR) => {
       const inner = type.kind === 'optional' ? type.inner : type;
@@ -313,7 +411,8 @@ class BatchCompiler {
       if (mode !== 'summary' || inner.kind !== 'record') throw unsupported;
       this.fields(inner.name);
     };
-    for (const op of region.operations) {
+    for (let index = 0; index < region.operations.length; index++) {
+      const op = region.operations[index]!;
       this.consume(1);
       if ('result' in op) {
         if (!validIndex(op.result)) throw unsupported;
@@ -331,7 +430,7 @@ class BatchCompiler {
             throw unsupported;
           break;
         case 'parameter':
-          if (mode === 'instruction' || !validIndex(op.index)) throw unsupported;
+          if (instruction || !validIndex(op.index)) throw unsupported;
           break;
         case 'read': {
           const type = op.type.kind;
@@ -385,18 +484,33 @@ class BatchCompiler {
         }
         case 'optional':
         case 'isNone':
+          break;
         case 'yield':
+          if (mode === 'guardedInstruction' && depth === 0) throw unsupported;
+          break;
         case 'returnValue':
         case 'return':
+          if (mode === 'guardedInstruction') throw unsupported;
           break;
         case 'write':
-          if (mode !== 'instruction' || op.resource !== 'state') throw unsupported;
+          if (!instruction || op.resource !== 'state') throw unsupported;
           this.state(op.name);
           this.writes.add(op.name);
           break;
         case 'elapse':
-        case 'redirect':
           if (mode !== 'instruction') throw unsupported;
+          break;
+        case 'redirect':
+          if (
+            mode === 'guardedInstruction' &&
+            depth === 0 &&
+            index === region.operations.length - 1
+          )
+            break;
+          if (mode !== 'instruction') throw unsupported;
+          break;
+        case 'now':
+          if (mode !== 'guardedInstruction') throw unsupported;
           break;
         default:
           throw unsupported;

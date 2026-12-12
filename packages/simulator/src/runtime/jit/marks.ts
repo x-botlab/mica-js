@@ -98,8 +98,11 @@ export function disposeDirect(jit: Jit): void {
 
 /** Region that supplies bytes for a logical PC; undefined means the service-PC fallback. */
 export function codeRegionFor(jit: Jit, pc: number): JitCodeRegion | undefined {
-  for (const region of jit.codeRegions)
+  const regions = jit.codeRegions;
+  for (let index = 0; index < regions.length; index++) {
+    const region = regions[index]!;
     if (pc >= region.base && pc < region.base + region.size) return region;
+  }
   return undefined;
 }
 

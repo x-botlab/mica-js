@@ -8,7 +8,9 @@ export { compileDirectJit } from './direct-jit.js';
 export {
   analyzeDirectBatchInstruction,
   compileDirectBatchSummary,
+  createDirectBatchMemberAnalyzer,
   type DirectBatchInstructionEffects,
+  type DirectBatchPathGuard,
   type DirectBatchRunner,
   type DirectBatchStateSlot,
   type DirectBatchSummary,

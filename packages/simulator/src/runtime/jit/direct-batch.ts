@@ -1,8 +1,9 @@
 import {
+  type DirectBatchPathGuard,
   type DirectJitFrame,
   type DirectJitSession,
-  analyzeDirectBatchInstruction,
   compileDirectBatchSummary,
+  createDirectBatchMemberAnalyzer,
 } from '@mica-js/compiler';
 import type {
   DirectBatchBindingDeclineReason,
@@ -32,6 +33,7 @@ import { hasJitTemplates } from './templates';
 type Lease = NonNullable<ReturnType<DirectJitSession['installTrace']>>;
 type Binding = Parameters<typeof compileDirectBatchSummary>[1];
 type Summary = NonNullable<ReturnType<typeof compileDirectBatchSummary>>;
+type AnalyzeMember = ReturnType<typeof createDirectBatchMemberAnalyzer>;
 type EntryCounters = ReturnType<typeof directBatchEntryCounters>;
 
 interface Candidate {
@@ -49,10 +51,8 @@ interface BindingCache {
   readonly binding: Binding;
   readonly staticRejects: WeakSet<Candidate>;
   readonly summaries: WeakMap<Decl<'function'>, Summary | undefined>;
-  readonly effects: WeakMap<
-    JitInstruction['body'],
-    ReturnType<typeof analyzeDirectBatchInstruction>
-  >;
+  readonly analyzeMember: AnalyzeMember;
+  readonly effects: WeakMap<JitInstruction['body'], ReturnType<AnalyzeMember>>;
 }
 
 export interface DirectBatchRegistry {
@@ -230,6 +230,7 @@ export function releaseDirectBatchLeases(jit: Jit): void {
 
 interface BoundBatchEffects {
   readonly summary: Summary;
+  readonly guards: ReadonlySet<DirectBatchPathGuard> | undefined;
   readonly pcIndex: number;
   readonly guardedWrites: readonly ResourceSlot[];
   readonly externalInputs: readonly ResourceSlot[];
@@ -252,6 +253,7 @@ function bindCandidateEffects(
   const pcName = jit.options.pc;
   const reads = new Set<string>();
   const writes = new Set([pcName]);
+  let guards: Set<DirectBatchPathGuard> | undefined;
   for (const member of members) {
     if (member === undefined) return 'missingMember';
     if (jit.cache.get(member.pc) !== member || member.codeVersion !== version) return 'stale';
@@ -268,11 +270,12 @@ function bindCandidateEffects(
       return 'conflict';
     if (!session.has(member.pc)) return 'unsupportedMember';
     const body = member.body;
-    if (!effects.has(body)) effects.set(body, analyzeDirectBatchInstruction(body, binding));
+    if (!effects.has(body)) effects.set(body, cache.analyzeMember(body));
     const effect = effects.get(body);
     if (effect === undefined) return 'unsupportedMember';
     for (const name of effect.reads) reads.add(name);
     for (const name of effect.writes) writes.add(name);
+    if (effect.guard !== undefined) (guards ??= new Set()).add(effect.guard);
   }
   const declaration = binding.functions?.get(mark.summarize);
   if (declaration === undefined) return 'unsupportedSummary';
@@ -286,6 +289,21 @@ function bindCandidateEffects(
   const externalInputs = summary.reads
     .filter(({ name }) => !writes.has(name))
     .map(({ index }) => layout.stateSlots[index]!);
+  if (guards !== undefined) {
+    const externalSlots = new Set(externalInputs);
+    for (const guard of guards)
+      for (const { name, index } of guard.reads) {
+        // A guard must stay true throughout the batch, including between members
+        // that write and then restore a transient or advance the implicit PC.
+        if (writes.has(name)) return 'unsupportedMember';
+        reads.add(name);
+        const slot = layout.stateSlots[index]!;
+        if (!externalSlots.has(slot)) {
+          externalSlots.add(slot);
+          externalInputs.push(slot);
+        }
+      }
+  }
   writes.delete(pcName);
   for (const { name } of summary.writes) if (!writes.delete(name)) return 'writeSet';
   for (const name of mark.transientWrites ?? []) if (!writes.delete(name)) return 'writeSet';
@@ -293,6 +311,7 @@ function bindCandidateEffects(
   // Oscillator resources are fixed before Direct runs. Only whether they are parked can change.
   return {
     summary,
+    guards,
     pcIndex: layout.states.get(pcName)!,
     guardedWrites,
     externalInputs,
@@ -305,6 +324,19 @@ function bindCandidateEffects(
 
 type SummaryRunner = ReturnType<Summary['createRunner']>;
 type BatchAttempt = Parameters<DirectJitSession['installTrace']>[1];
+
+function createSummaryRunner({ summary, guards }: BoundBatchEffects): SummaryRunner {
+  const runner = summary.createRunner();
+  if (guards !== undefined) {
+    const run = runner.run.bind(runner);
+    const tests = [...guards];
+    runner.run = (states, now, end, pc) => {
+      for (let i = 0; i < tests.length; i++) if (!tests[i]!.test(states)) return false;
+      return run(states, now, end, pc);
+    };
+  }
+  return runner;
+}
 
 function startCooldown(
   registry: DirectBatchRegistry,
@@ -337,7 +369,7 @@ function trialBatch(
   try {
     if (!runner.run(states, now, end, pc)) return 'none';
   } catch {
-    // Invalid arithmetic or a result the runner could not represent.
+    // A path guard or the summary could not finish speculative evaluation.
     return 'result';
   }
   const { nextAtPs, nextPc, instructions, values } = runner;
@@ -421,7 +453,7 @@ function createBatchAttempt(
   const pc = candidate.mark.pc;
   const revision = jit.revision;
   const version = registry.version;
-  const runner = summary.createRunner();
+  const runner = createSummaryRunner(bound);
   const outputs = summary.writes;
   const { missLimit, retryPs } = board.directTracePolicy;
   let observerRevision = -1;
@@ -537,16 +569,18 @@ function bindingFor(
     )
       stateTypes.set(declaration.name, declaration.type.kind);
   }
+  const binding: Binding = {
+    states: layout.states,
+    stateTypes,
+    records,
+    ...(functions === undefined ? {} : { functions }),
+    constants: jit.instance.constants,
+  };
   return (registry.bindingCache = {
-    binding: {
-      states: layout.states,
-      stateTypes,
-      records,
-      ...(functions === undefined ? {} : { functions }),
-      constants: jit.instance.constants,
-    },
+    binding,
     staticRejects: new WeakSet(),
     summaries: new WeakMap(),
+    analyzeMember: createDirectBatchMemberAnalyzer(binding),
     effects: new WeakMap(),
   });
 }

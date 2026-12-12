@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { analyzeDirectBatchInstruction, compileDirectBatchSummary } from '../dist/index.js';
+import {
+  analyzeDirectBatchInstruction,
+  compileDirectBatchSummary,
+  createDirectBatchMemberAnalyzer,
+} from '../dist/index.js';
 
 const number = { kind: 'number' };
 const bool = { kind: 'bool' };
@@ -253,4 +257,110 @@ test('instruction analysis includes intermediate writes and both branches', () =
   });
   operations[2].no.operations.push({ kind: 'notify', notification: 'visible' });
   assert.equal(analyzeDirectBatchInstruction({ operations }, layout), undefined);
+});
+
+const callBool = (name, result) => ({
+  kind: 'callValue',
+  name,
+  pure: true,
+  args: [],
+  type: bool,
+  result,
+});
+
+const quietGuard = fn('quiet', [], bool, [callBool('readReady', 0), returned(0)]);
+const readReady = fn('readReady', [], bool, [read('ready', 0, bool), returned(0)]);
+
+function guardedBinding(nested = readReady) {
+  return {
+    ...layout,
+    functions: new Map([
+      [quietGuard.name, quietGuard],
+      [nested.name, nested],
+    ]),
+  };
+}
+
+function guardedInstruction() {
+  return {
+    operations: [
+      callBool(quietGuard.name, 0),
+      {
+        kind: 'if',
+        condition: 0,
+        yes: {
+          operations: [
+            { kind: 'now', result: 1, type: number },
+            { kind: 'write', resource: 'state', name: counter, value: 1 },
+            literal(0, 2),
+            literal(3, 3),
+            { kind: 'redirect', target: 2, delay: 3 },
+          ],
+        },
+      },
+      { kind: 'notify', notification: 'visible' },
+      literal(3, 4),
+      { kind: 'elapse', duration: 4 },
+    ],
+  };
+}
+
+test('guarded member analysis supplies a live predicate but ordinary analysis keeps all effects', () => {
+  const binding = guardedBinding();
+  const analyzeMember = createDirectBatchMemberAnalyzer(binding);
+  const body = guardedInstruction();
+  assert.equal(analyzeDirectBatchInstruction(body, binding), undefined);
+  const effect = analyzeMember(body);
+  assert.deepEqual([...effect.writes], [counter]);
+  assert.deepEqual(effect.guard.reads, [{ name: 'ready', index: 3, type: 'bool' }]);
+  const state = [0, 0, 0, false];
+  assert.equal(effect.guard.test(state), false);
+  state[3] = true;
+  assert.equal(effect.guard.test(state), true);
+  state[3] = 1;
+  assert.equal(effect.guard.test(state), false);
+  assert.equal(analyzeMember(guardedInstruction()).guard, effect.guard);
+});
+
+test('guarded member rejects an ambiguous prefix or any other exit in the true path', () => {
+  const analyzeMember = createDirectBatchMemberAnalyzer(guardedBinding());
+  const tests = [
+    (ops) => ops.unshift(literal(1, 5)),
+    (ops) => {
+      ops[1].condition = 5;
+    },
+    (ops) => {
+      ops[1].no = { operations: [] };
+    },
+    (ops) => ops.pop(),
+    (ops) => ops[1].yes.operations.splice(4, 0, { kind: 'elapse', duration: 3 }),
+    (ops) =>
+      ops[1].yes.operations.splice(4, 0, {
+        kind: 'if',
+        condition: 0,
+        yes: { operations: [{ kind: 'redirect', target: 2, delay: 3 }] },
+      }),
+  ];
+  for (const alter of tests) {
+    const body = guardedInstruction();
+    alter(body.operations);
+    assert.equal(analyzeMember(body), undefined);
+  }
+});
+
+test('every helper in the guard closure must be pure and independent of the clock and IO', () => {
+  for (const nested of [
+    fn('readReady', [], bool, [
+      { kind: 'now', result: 0, type: number },
+      literal(0, 1),
+      bin('greaterThan', 0, 1, 2, bool),
+      returned(2),
+    ]),
+    fn('readReady', [], bool, [{ ...read('ready', 0, bool), resource: 'derived' }, returned(0)]),
+    { ...readReady, pure: false },
+    fn('readReady', [], bool, [callBool('quiet', 0), returned(0)]),
+  ]) {
+    const analyzeMember = createDirectBatchMemberAnalyzer(guardedBinding(nested));
+    assert.equal(analyzeMember(guardedInstruction()), undefined);
+  }
 });
