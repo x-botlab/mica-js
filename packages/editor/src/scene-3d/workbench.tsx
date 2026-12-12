@@ -32,6 +32,7 @@ import {
   type View3DSession,
 } from '@mica-js/sdk/view3d';
 import { ActivityBarPart, Icon } from '../workbench/parts/activity-bar';
+import { SimulationLoadingOverlay } from '../workbench/parts/simulation-loading-overlay';
 import {
   DeviceHtmlViewsPart,
   FloatingHtmlViewsPart,
@@ -277,6 +278,7 @@ export async function createScene3DWorkbench(
   let previewSession: View3DSession<RenderScene> | undefined;
   let disposed = false;
   let busy = false;
+  let simulationTransition: Scene3DWorkbenchState['simulationTransition'];
   const readOnly = Boolean(options.readOnly);
   let followCamera = false;
   let currentTheme: IWorkbenchTheme = normalizeTheme(options.theme);
@@ -296,6 +298,7 @@ export async function createScene3DWorkbench(
     return Object.freeze({
       mode: activeRun === undefined ? 'edit' : 'run',
       busy,
+      ...(simulationTransition && { simulationTransition }),
       readOnly: readOnly || followCamera,
       followCamera,
       canUndo: !followCamera && session.canUndo,
@@ -368,14 +371,19 @@ export async function createScene3DWorkbench(
     contentChanged.fire(document);
   });
 
-  async function perform(operation: () => Promise<void>) {
+  async function perform(
+    operation: () => Promise<void>,
+    transition?: Scene3DWorkbenchState['simulationTransition'],
+  ) {
     if (disposed) throw new Error('工作台已关闭');
     if (busy) throw new Error('工作台正在处理另一项操作');
     busy = true;
+    simulationTransition = transition;
     try {
       publishState();
       await operation();
     } finally {
+      simulationTransition = undefined;
       busy = false;
       if (!disposed) publishState();
     }
@@ -594,9 +602,9 @@ export async function createScene3DWorkbench(
     'document.save': () => {
       session.save();
     },
-    'simulation.start': () => perform(() => start(false)),
-    'simulation.stop': () => perform(stop),
-    'simulation.restart': () => perform(() => start(true)),
+    'simulation.start': () => perform(() => start(false), 'starting'),
+    'simulation.stop': () => perform(stop, 'stopping'),
+    'simulation.restart': () => perform(() => start(true), 'restarting'),
     'simulation.pause': () => perform(pauseRun),
     'simulation.resume': () => perform(resumeRun),
     'simulation.step': (params) => {
@@ -1010,8 +1018,6 @@ export async function createScene3DWorkbench(
         getTheme: () => currentTheme,
         onDidChangeTheme: themeChanged.event,
         perform,
-        start,
-        stop,
         pause: pauseRun,
         resume: resumeRun,
         step: stepRun,
@@ -1094,8 +1100,6 @@ function Workbench({
   readonly controls: Pick<Scene3DWorkbench, 'getState' | 'onDidChangeState' | 'getTheme'> & {
     onDidChangeTheme: Event<void>;
     perform(operation: () => Promise<void>): Promise<void>;
-    start(restart: boolean): Promise<void>;
-    stop(): Promise<void>;
     pause(): Promise<void>;
     resume(): Promise<void>;
     step(steps?: number): Promise<void>;
@@ -1367,6 +1371,11 @@ function Workbench({
   };
   const reportRef = useRef(report);
   reportRef.current = report;
+
+  function switchSimulation(id: 'simulation.start' | 'simulation.stop' | 'simulation.restart') {
+    setError(undefined);
+    void controls.runCommand(id).catch(report);
+  }
 
   function action(operation: () => Promise<void>) {
     setError(undefined);
@@ -2608,6 +2617,7 @@ function Workbench({
     <section
       ref={sectionRef}
       className="mica-scene3d mica-wb-shell"
+      data-appearance={theme.appearance}
       style={themeStyle(theme)}
       aria-label="3D 工作台"
       onKeyDown={(event) => {
@@ -2733,9 +2743,9 @@ function Workbench({
             extraItems={toolbarExtraItems}
             registry={registry}
             context={context}
-            onStart={() => action(() => controls.start(false))}
-            onStop={() => action(controls.stop)}
-            onRestart={() => action(() => controls.start(true))}
+            onStart={() => switchSimulation('simulation.start')}
+            onStop={() => switchSimulation('simulation.stop')}
+            onRestart={() => switchSimulation('simulation.restart')}
             onPause={() => action(controls.pause)}
             onResume={() => action(controls.resume)}
             onStep={(steps) => action(() => controls.step(steps))}
@@ -2831,6 +2841,7 @@ function Workbench({
             onFit={() => viewport.current?.fit()}
             onToggleFollow={toggleFollow}
           />
+          <SimulationLoadingOverlay phase={state.simulationTransition} />
         </div>
         {activeContainer !== undefined && (
           <SceneSidebar

@@ -1,4 +1,49 @@
 /* Shared workbench chrome: activity bar, contributed views and base controls. */
+.mica-wb-simulation-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: rgb(0 0 0 / 65%);
+  backdrop-filter: blur(12px) saturate(150%);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  pointer-events: none;
+  animation: mica-simulation-in 150ms ease-out;
+}
+.mica-wb-simulation-loading[aria-hidden='true'] {
+  animation: mica-simulation-out 200ms ease-in forwards;
+}
+@keyframes mica-simulation-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes mica-simulation-out {
+  to {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mica-wb-simulation-loading > svg {
+    display: none;
+  }
+  .mica-wb-simulation-loading[aria-hidden] {
+    animation-duration: 0s;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .mica-wb-simulation-loading {
+    background: #181a20;
+    backdrop-filter: none;
+  }
+}
+
 .mica-wb-shell,
 .mica-wb-shell *,
 .mica-wb-shell *::before,
