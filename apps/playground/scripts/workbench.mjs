@@ -44,6 +44,8 @@ const ct117e = await publishPackage(
   resolve(fixtures, 'ct117e-m4'),
   'assets/ct117e-m4.svg',
 );
+const sdCard = await publishPackage('sd-card', resolve(fixtures, 'sd-card'), 'body.svg');
+await writeFile(resolve(artifacts, 'sd-card.json'), JSON.stringify([sdCard]));
 const ct107dPath = process.argv[3];
 const ct107d =
   ct107dPath === undefined ? undefined : await publishPackage('ct107d', resolve(ct107dPath));
@@ -100,6 +102,26 @@ const document = {
 await writeFile(
   resolve(artifacts, 'catalog.json'),
   JSON.stringify([...devices, ct117e, ...(ct107d === undefined ? [] : [ct107d])]),
+);
+await writeFile(
+  resolve(artifacts, 'sd-card.sch'),
+  JSON.stringify({
+    ...document,
+    dependencies: {
+      [sdCard.lock.id]: { version: sdCard.lock.version, integrity: sdCard.lock.integrity },
+    },
+    instances: [
+      {
+        id: '5287c405-8f5c-4c04-bba3-19dad3452efe',
+        device: sdCard.lock.id,
+        designator: 'SD1',
+        placement: { x: 0, y: 0, rotation: 0 },
+        properties: { image: { mode: 'deviceData', path: 'SD1.img' } },
+      },
+    ],
+    wires: [],
+    references: [],
+  }),
 );
 if (ct107d !== undefined) {
   const { id, version, integrity } = ct107d.lock;

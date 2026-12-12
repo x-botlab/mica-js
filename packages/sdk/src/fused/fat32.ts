@@ -1,9 +1,11 @@
 /**
- * Minimal zero-dependency FAT32 filesystem engine for `disk` properties (RFC 0029).
+ * FAT32 filesystem engine for `disk` properties (RFC 0029).
  *
  * Supports formatting blank FAT32 volumes, validating raw FAT32 volumes and single-partition MBR
  * images, and browsing/reading/writing/deleting files and directories with VFAT long filenames.
  */
+
+import { zipSync } from 'fflate';
 
 export const FAT32_SECTOR_SIZE = 512;
 export const FAT32_MIN_CLUSTERS = 65525;
@@ -810,6 +812,42 @@ class Fat32VolumeImpl implements Fat32Volume {
     if (entry === undefined || (entry.attr & ATTR_DIRECTORY) !== 0) {
       throw new Fat32Error('disk/file-not-found', `File "${filePath}" not found.`);
     }
+    return this.readEntry(entry, filePath);
+  }
+
+  exportZip(): Uint8Array {
+    const files: Record<string, Uint8Array> = Object.create(null);
+    const pending = [{ cluster: this.layout.rootClus, prefix: '' }];
+    const visited = new Set<number>();
+    let remaining = this.bytes.length;
+    let count = 0;
+    while (pending.length) {
+      const { cluster, prefix } = pending.pop()!;
+      if (visited.has(cluster)) {
+        throw new Fat32Error('disk/invalid-filesystem', 'Repeated FAT32 directory cluster.');
+      }
+      visited.add(cluster);
+      for (const entry of this.readDirectory(cluster).entries) {
+        validateFileName(entry.name);
+        const directory = (entry.attr & ATTR_DIRECTORY) !== 0;
+        const path = prefix + entry.name + (directory ? '/' : '');
+        if (++count > 65535) throw new Error('文件和目录数量超过 ZIP 格式上限');
+        if (Object.hasOwn(files, path) || (!directory && entry.size > remaining)) {
+          throw new Fat32Error('disk/invalid-filesystem', `Invalid archive entry: ${path}`);
+        }
+        if (directory) {
+          files[path] = new Uint8Array();
+          pending.push({ cluster: entry.firstCluster, prefix: path });
+        } else {
+          remaining -= entry.size;
+          files[path] = this.readEntry(entry, path);
+        }
+      }
+    }
+    return zipSync(files, { level: 1 });
+  }
+
+  private readEntry(entry: RawDirEntry, filePath: string): Uint8Array {
     const result = new Uint8Array(entry.size);
     if (entry.size === 0 || entry.firstCluster === 0) return result;
     const chain = this.getChain(entry.firstCluster);
@@ -941,6 +979,11 @@ class Fat32VolumeImpl implements Fat32Volume {
   toBytes(): Uint8Array {
     return this.bytes.slice();
   }
+}
+
+/** Packs the whole volume as a ZIP with relative paths, including empty directories. */
+export function exportFat32Zip(bytes: Uint8Array): Uint8Array {
+  return new Fat32VolumeImpl(bytes).exportZip();
 }
 
 /** Opens an existing FAT32 disk image (raw volume or single-partition MBR) on an isolated copy. */

@@ -61,6 +61,8 @@ export interface IDeviceDataImportRequest {
  * inspector image overwrites. `select` and `import` are optional legacy hooks.
  */
 export interface IDeviceDataProvider {
+  /** Actual image size in bytes, without loading its contents into the inspector. */
+  stat?(path: string, signal?: AbortSignal): Promise<{ readonly size: number }>;
   read(path: string, signal?: AbortSignal): Promise<Uint8Array>;
   write(path: string, bytes: Uint8Array): Promise<void>;
   select?(request: IDeviceDataSelectRequest): Promise<string | undefined>;

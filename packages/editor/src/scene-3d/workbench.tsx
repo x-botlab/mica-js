@@ -78,7 +78,7 @@ import { ObjectTree } from './object-tree';
 import { ScenePathPanel } from './path-panel';
 import { ScenePhysicsPanel } from './physics-panel';
 import type { PlacementKind } from './placement';
-import { PoseFields, PropertyField } from './property-fields';
+import { InspectorGroup, PoseFields, PropertyField } from './property-fields';
 import { Scene3DToolbar } from './toolbar';
 import { SceneDebugPanel } from './debug-panel';
 import {
@@ -1719,6 +1719,7 @@ function Workbench({
     groundAssetRevision,
   ]);
   const placing = placement?.base === document ? placement : undefined;
+  const deviceDisabled = disabled || placing !== undefined;
   useLayoutEffect(() => {
     if (placing && panelLayout !== 'inline') controls.openContainer(undefined);
   }, [placing, panelLayout]);
@@ -2622,7 +2623,10 @@ function Workbench({
           const inField =
             target instanceof HTMLElement &&
             (target.matches('input,textarea,select') || target.isContentEditable);
-          if (!inField) {
+          if (
+            !inField &&
+            !(target instanceof HTMLElement && target.closest('.mica-scene3d-device'))
+          ) {
             if (event.key === 'Enter' && pathDraftCount >= 2) {
               event.preventDefault();
               viewport.current?.finishPathDraft(false);
@@ -2659,6 +2663,13 @@ function Workbench({
           )
             return;
           event.preventDefault();
+          for (
+            let group = nameInput.current.closest('details');
+            group;
+            group = group.parentElement?.closest('details') ?? null
+          ) {
+            group.open = true;
+          }
           nameInput.current.focus();
           nameInput.current.select();
           return;
@@ -2960,60 +2971,48 @@ function Workbench({
                             />
                           )
                         ) : (
-                          <>
-                            <label className="mica-scene3d-name">
-                              <span>名称</span>
-                              <input
-                                key={`${activeId}:${selected?.name ?? ''}`}
-                                ref={nameInput}
-                                type="text"
-                                aria-label="器件名称"
-                                defaultValue={selected?.name ?? ''}
-                                placeholder={manifest?.displayName ?? activeId}
-                                maxLength={SCENE_NAME_MAX_LENGTH}
-                                disabled={disabled || placing !== undefined}
-                                onKeyDown={(event) => {
-                                  if (event.key === 'Enter') {
-                                    event.preventDefault();
-                                    event.currentTarget.blur();
-                                  } else if (event.key === 'Escape') {
-                                    event.preventDefault();
-                                    event.currentTarget.value = selected?.name ?? '';
-                                    event.currentTarget.blur();
-                                  }
-                                }}
-                                onBlur={(event) => {
-                                  const input = event.currentTarget;
-                                  const value = input.value;
-                                  if (value === (selected?.name ?? '')) return;
-                                  setError(undefined);
-                                  void controls
-                                    .runCommand('scene3d.rename', {
-                                      instanceId: activeId,
-                                      name: value,
-                                    })
-                                    .catch((cause: unknown) => {
-                                      input.value = selected?.name ?? '';
-                                      report(cause);
-                                    });
-                                }}
-                              />
-                            </label>
-                            <fieldset disabled={disabled || placing !== undefined}>
-                              <legend>
-                                {running
-                                  ? '实时世界位姿'
-                                  : mounted === undefined
-                                    ? '世界位姿'
-                                    : '局部位姿'}
-                              </legend>
-                              <PoseFields
-                                value={running ? (livePose ?? pose) : pose}
-                                readOnly={running}
-                                onChange={(next) => transform(activeId, next, true)}
-                              />
-                            </fieldset>
-                            <div className="mica-scene3d-mount-target">
+                          <div className="mica-scene3d-device">
+                            <InspectorGroup title="基本信息" icon="circuit-board">
+                              <label className="mica-scene3d-device-row">
+                                <span>名称</span>
+                                <input
+                                  key={`${activeId}:${selected?.name ?? ''}`}
+                                  ref={nameInput}
+                                  type="text"
+                                  aria-label="器件名称"
+                                  defaultValue={selected?.name ?? ''}
+                                  placeholder={manifest?.displayName ?? activeId}
+                                  maxLength={SCENE_NAME_MAX_LENGTH}
+                                  aria-keyshortcuts="F2"
+                                  disabled={deviceDisabled}
+                                  onKeyDown={(event) => {
+                                    if (event.nativeEvent.isComposing) return;
+                                    if (event.key === 'Enter') {
+                                      event.preventDefault();
+                                      event.currentTarget.blur();
+                                    } else if (event.key === 'Escape') {
+                                      event.preventDefault();
+                                      event.currentTarget.value = selected?.name ?? '';
+                                      event.currentTarget.blur();
+                                    }
+                                  }}
+                                  onBlur={(event) => {
+                                    const input = event.currentTarget;
+                                    const value = input.value;
+                                    if (deviceDisabled || value === (selected?.name ?? '')) return;
+                                    setError(undefined);
+                                    void controls
+                                      .runCommand('scene3d.rename', {
+                                        instanceId: activeId,
+                                        name: value,
+                                      })
+                                      .catch((cause: unknown) => {
+                                        input.value = selected?.name ?? '';
+                                        report(cause);
+                                      });
+                                  }}
+                                />
+                              </label>
                               <FramePicker
                                 title="挂载目标"
                                 rootLabel="世界（脱离）"
@@ -3022,7 +3021,7 @@ function Workbench({
                                 label={label}
                                 value={mounted?.parent}
                                 exclude={activeId}
-                                disabled={disabled || placing !== undefined}
+                                disabled={deviceDisabled}
                                 onSelect={(target) => {
                                   if (
                                     target?.instance === mounted?.parent.instance &&
@@ -3041,11 +3040,28 @@ function Workbench({
                                   );
                                 }}
                               />
-                            </div>
+                            </InspectorGroup>
+                            <InspectorGroup
+                              title="空间变换"
+                              icon="move"
+                              status={
+                                running
+                                  ? '运行中 · 世界位姿'
+                                  : mounted === undefined
+                                    ? '世界位姿'
+                                    : '局部位姿'
+                              }
+                            >
+                              <PoseFields
+                                value={running ? (livePose ?? pose) : pose}
+                                readOnly={running}
+                                disabled={deviceDisabled}
+                                onChange={(next) => transform(activeId, next, true)}
+                              />
+                            </InspectorGroup>
                             {Object.keys(manifest?.properties ?? {}).length > 0 &&
                               selected !== undefined && (
-                                <fieldset disabled={disabled || placing !== undefined}>
-                                  <legend>器件属性</legend>
+                                <InspectorGroup title="器件属性" icon="symbol-property">
                                   {Object.entries(manifest?.properties ?? {}).map(
                                     ([name, descriptor]) => (
                                       <PropertyField
@@ -3058,7 +3074,7 @@ function Workbench({
                                             : descriptor.default
                                         }
                                         overridden={Object.hasOwn(selected.properties ?? {}, name)}
-                                        disabled={disabled || placing !== undefined}
+                                        disabled={deviceDisabled}
                                         instanceId={activeId}
                                         deviceId={selected.device}
                                         designator={selected.name ?? activeId}
@@ -3199,7 +3215,7 @@ function Workbench({
                                       />
                                     ),
                                   )}
-                                </fieldset>
+                                </InspectorGroup>
                               )}
                             {running && hasElectricalProbe && (
                               <fieldset>
@@ -3249,23 +3265,26 @@ function Workbench({
                               <div className="mica-scene3d-actions">
                                 <button
                                   type="button"
-                                  disabled={disabled || placing !== undefined}
+                                  disabled={deviceDisabled}
                                   onClick={() => duplicate(activeId)}
                                 >
+                                  <Icon name="copy" />
                                   复制
                                 </button>
                                 <button
                                   type="button"
+                                  className="mica-scene3d-delete"
                                   aria-keyshortcuts="Delete"
                                   title="删除 (Delete)"
-                                  disabled={disabled || placing !== undefined}
+                                  disabled={deviceDisabled}
                                   onClick={() => remove(activeId)}
                                 >
+                                  <Icon name="trash" />
                                   删除
                                 </button>
                               </div>
                             )}
-                          </>
+                          </div>
                         )}
                       </div>
                     </div>

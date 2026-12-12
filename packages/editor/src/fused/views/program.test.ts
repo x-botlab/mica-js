@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createElement } from 'react';
+import { formatDiskBytes } from './disk-size';
 import { FAT32_MIN_IMAGE_BYTES, formatFat32Image } from '@mica-js/sdk/fused';
 import {
   ResourceField,
@@ -68,7 +69,7 @@ describe('program source selection', () => {
     expect(resourceAcceptsFile(image, false, 'no-extension')).toBe(false);
   });
 
-  it('renders a deviceData disk with source menu and details without package picker', () => {
+  it('shows disk I/O and details instead of a resource path or source selector', () => {
     const html = renderToStaticMarkup(
       createElement(ResourceField, {
         name: 'rom',
@@ -98,15 +99,25 @@ describe('program source selection', () => {
         onError() {},
       }),
     );
-    expect(html).toContain('U1/demo.rom');
+    expect(html).not.toContain('U1/demo.rom');
+    expect(html).not.toMatch(/绑定|来源/);
     expect(html).toContain('aria-label="器件数据"');
-    expect(html).toContain('aria-label="更换rom来源"');
+    expect(html).toContain('aria-label="rom读写"');
     expect(html).toContain('aria-label="资源详情"');
     expect(html).not.toContain('管理盘内文件');
     expect(html).not.toContain('从内置资源选择');
   });
 
-  it('renders a fat32 disk with file browser trigger and overwrite prompt when unbound', () => {
+  it('formats actual image sizes using binary units without trailing zeroes', () => {
+    expect([256, 1536, 32 * 1024 ** 2, 1024 ** 3].map(formatDiskBytes)).toEqual([
+      '256 B',
+      '1.5 KiB',
+      '32 MiB',
+      '1 GiB',
+    ]);
+  });
+
+  it('offers file management only for bound FAT32 disks', () => {
     const boundHtml = renderToStaticMarkup(
       createElement(ResourceField, {
         name: 'sdCard',
@@ -142,9 +153,10 @@ describe('program source selection', () => {
         onError() {},
       }),
     );
-    expect(boundHtml).toContain('U1/sdCard.img');
+    expect(boundHtml).not.toContain('U1/sdCard.img');
+    expect(boundHtml).toContain('· FAT32');
     expect(boundHtml).toContain('aria-label="管理盘内文件"');
-    expect(boundHtml).toContain('aria-label="上传并覆写镜像…"');
+    expect(boundHtml).toContain('aria-label="从本地写入镜像…"');
 
     const unboundHtml = renderToStaticMarkup(
       createElement(ResourceField, {
@@ -181,9 +193,9 @@ describe('program source selection', () => {
         onError() {},
       }),
     );
-    expect(unboundHtml).toContain('未绑定 · 可拖入文件覆写');
-    expect(unboundHtml).toContain('aria-label="选择sdCard来源"');
-    expect(unboundHtml).toContain('aria-label="上传镜像…"');
+    expect(unboundHtml).not.toMatch(/绑定|来源|可拖入文件覆写/);
+    expect(unboundHtml).toContain('aria-label="sdCard读写"');
+    expect(unboundHtml).toContain('aria-label="从本地写入镜像…"');
     expect(unboundHtml).not.toContain('管理盘内文件');
   });
 
