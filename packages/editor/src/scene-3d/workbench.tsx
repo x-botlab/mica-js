@@ -80,7 +80,7 @@ import { ScenePathPanel } from './path-panel';
 import { ScenePhysicsPanel } from './physics-panel';
 import type { PlacementKind } from './placement';
 import { InspectorGroup, PoseFields, PropertyField } from './property-fields';
-import { Scene3DToolbar } from './toolbar';
+import { Scene3DToolbar, type RunTool } from './toolbar';
 import { SceneDebugPanel } from './debug-panel';
 import {
   Scene3DBottomBars,
@@ -1144,7 +1144,7 @@ function Workbench({
 }) {
   const [selection, setSelection] = useState<string>();
   const [tool, setTool] = useState<Scene3DTool>('select');
-  const [runTool, setRunTool] = useState<'select' | 'push' | 'probe'>('select');
+  const [runTool, setRunTool] = useState<RunTool>('select');
   const [livePinsExpanded, setLivePinsExpanded] = useState(false);
   const [electricalSnapshot, setElectricalSnapshot] = useState<Scene3DElectricalSnapshot>();
   const [livePose, setLivePose] = useState<Scene3DPose>();
@@ -1765,7 +1765,9 @@ function Workbench({
     running,
   ]);
   useLayoutEffect(() => {
-    viewport.current?.setRunInteraction(hasWrench && runTool === 'push');
+    viewport.current?.setRunInteraction(
+      hasWrench && (runTool === 'push' || runTool === 'upright') ? runTool : false,
+    );
     viewport.current?.setProbeMode(running && hasElectricalProbe && runTool === 'probe');
     viewport.current?.setControlsEnabled(running && !busy && runTool === 'select');
   }, [running, busy, hasWrench, hasElectricalProbe, runTool]);

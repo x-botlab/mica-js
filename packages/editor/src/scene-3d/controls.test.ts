@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { View3DControl, View3DKnobControl } from '@mica-js/sdk/view3d';
 import {
+  beginWrenchGesture,
   controlHintText,
   defaultControlValue,
   formatControlValue,
@@ -11,6 +12,43 @@ import {
   stepKnobDetent,
   stepKnobDrag,
 } from './controls';
+
+describe('scene-3d touch grab', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('arms point drag after a hold with finger jitter and suppresses the tap', () => {
+    vi.useFakeTimers();
+    const feedback = vi.fn();
+    const grab = beginWrenchGesture(true, false, feedback);
+    grab.move(5 ** 2);
+    vi.advanceTimersByTime(399);
+    expect(grab.tap).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(feedback).toHaveBeenCalledOnce();
+    expect(grab.tap).toBe(false);
+    expect(grab.moved).toBe(false);
+    grab.move(20 ** 2);
+    expect(grab.mode).toBe('point');
+    expect(grab.moved).toBe(true);
+  });
+
+  it('cancels the hold on direct drag or release and preserves mouse Shift', () => {
+    vi.useFakeTimers();
+    const feedback = vi.fn();
+    const drag = beginWrenchGesture(true, false, feedback);
+    drag.move(12 ** 2);
+    const tap = beginWrenchGesture(true, false, feedback);
+    tap.dispose();
+    vi.advanceTimersByTime(500);
+    expect(feedback).not.toHaveBeenCalled();
+    expect(drag.mode).toBe('stable');
+    expect(drag.tap).toBe(false);
+    expect(tap.tap).toBe(true);
+    expect(beginWrenchGesture(false, true, feedback).mode).toBe('point');
+  });
+});
 
 describe('scene-3d interactive controls math', () => {
   const pot: View3DKnobControl = {

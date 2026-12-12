@@ -22,6 +22,8 @@ export function groupSceneTools(tool: Scene3DTool, short: boolean) {
   return { rail, overflow: TOOLS.filter((item) => !rail.includes(item)) };
 }
 
+export type RunTool = 'select' | 'push' | 'upright' | 'probe';
+
 export function Scene3DToolbar({
   viewRef,
   running,
@@ -73,7 +75,7 @@ export function Scene3DToolbar({
   readonly hasWrench: boolean;
   readonly hasElectricalProbe: boolean;
   readonly tool: Scene3DTool;
-  readonly runTool: 'select' | 'push' | 'probe';
+  readonly runTool: RunTool;
   readonly moveSnap: boolean;
   readonly pathToolKind: Scene3DPathKind;
   readonly extraItems: readonly IWorkbenchToolbarItem<Scene3DWorkbenchExtensionContext>[];
@@ -88,7 +90,7 @@ export function Scene3DToolbar({
   readonly onSetTimeScale: (scale: number) => void;
   readonly onSetMuted: (muted: boolean) => void;
   readonly onSetTool: (tool: Scene3DTool) => void;
-  readonly onSetRunTool: (tool: 'select' | 'push' | 'probe') => void;
+  readonly onSetRunTool: (tool: RunTool) => void;
   readonly onToggleMoveSnap: () => void;
   readonly onSetPathToolKind: (kind: Scene3DPathKind) => void;
   readonly onReportError: (cause: unknown) => void;
@@ -269,13 +271,25 @@ export function Scene3DToolbar({
             {hasWrench && (
               <button
                 type="button"
-                title="推拽刚体：左键点击轻推，左键拖拽施力"
+                title="推拽刚体：点击轻推，拖拽稳定抓取，按住 Shift 或长按 400 毫秒后拖拽按抓取点施力"
                 aria-label="推拽"
                 aria-pressed={runTool === 'push'}
                 disabled={busy}
                 onClick={() => onSetRunTool('push')}
               >
                 <Icon name="move" />
+              </button>
+            )}
+            {hasWrench && (
+              <button
+                type="button"
+                title="扶正：点击倒下的物体，将其抬起、摆正并放回地面"
+                aria-label="扶正"
+                aria-pressed={runTool === 'upright'}
+                disabled={busy}
+                onClick={() => onSetRunTool('upright')}
+              >
+                <Icon name="arrow-up" />
               </button>
             )}
             {hasElectricalProbe && (

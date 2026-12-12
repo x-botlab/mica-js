@@ -21,6 +21,7 @@ import type {
 } from '@mica-js/sdk/fused';
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import { addImuNoise, createNormalSampler, hashSeed } from './sensor-noise.js';
+import { beginDrag, beginRighting } from './drag.js';
 import {
   PhysicsRuntimeError,
   type CompiledPhysicsScene,
@@ -873,6 +874,8 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         : -1;
       const opt = model.opt;
       let lastTimestep = -1;
+      let drag: ReturnType<typeof beginDrag> | undefined;
+      let righting: { instanceId: string; step: ReturnType<typeof beginRighting> } | undefined;
       const cfBuffer: DoubleBuffer = new mj.DoubleBuffer(6);
       const rayGeomBuffer: IntBuffer = new mj.IntBuffer(1);
       const rayNormalBuffer: DoubleBuffer = new mj.DoubleBuffer(3);
@@ -992,6 +995,49 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             );
           }
           const mjBodyId = bodyMjIdByIndex[idx]!;
+          if (wrench.upright) {
+            const root = model.body_rootid[mjBodyId] as number;
+            const joint = model.body_jntadr[root] as number;
+            if (joint < 0 || model.jnt_type[joint] !== mj.mjtJoint.mjJNT_FREE.value) return;
+            const owner = compiled.bodies[bodyMjIdByIndex.indexOf(root)]!;
+            const body = scene.placements
+              .get(owner.instanceId)!
+              .bodies.find((b) => b.id === owner.bodyId)!;
+            drag = undefined;
+            righting = {
+              instanceId: owner.instanceId,
+              step: beginRighting(
+                model,
+                data,
+                root,
+                micaPoseToMujoco(body.pose).orientation,
+                mj.mjtJoint.mjJNT_FREE.value,
+                mj.mjtJoint.mjJNT_HINGE.value,
+                micaPointToMujoco(scene.config.gravityMmS2),
+              ),
+            };
+            return;
+          }
+          if (wrench.drag !== undefined) {
+            if (wrench.drag === null) {
+              if (drag?.picked === mjBodyId) drag = undefined;
+              return;
+            }
+            righting = undefined;
+            if (drag?.picked !== mjBodyId || drag.mode !== wrench.drag.mode) {
+              drag = beginDrag(
+                model,
+                data,
+                mjBodyId,
+                wrench.drag.mode,
+                wrench.localPointMm ?? [0, 0, 0],
+                mj.mjtJoint.mjJNT_FREE.value,
+                micaPointToMujoco(scene.config.gravityMmS2),
+              );
+            }
+            drag.target = micaPointToMujoco(wrench.drag.targetMm);
+            return;
+          }
           const base = mjBodyId * 6;
           const xfrc = data.xfrc_applied as Float64Array;
           let fxJ = 0;
@@ -1040,6 +1086,8 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             opt.timestep = nextTimestep;
             lastTimestep = nextTimestep;
           }
+          if (righting && !righting.step(stepSec)) righting = undefined;
+          drag?.apply();
           if (dynamicWeldMap.size > 0) {
             applyDynamicWeldPullForces();
           }
@@ -1047,6 +1095,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             mj.mj_step(model, data);
           }
           (data.xfrc_applied as Float64Array).fill(0);
+          if (righting) (data.qfrc_applied as Float64Array).fill(0);
           if (
             !allFinite(data.qpos as Float64Array) ||
             !allFinite(data.qvel as Float64Array) ||
@@ -1124,7 +1173,10 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
               bodyComs[cBase + 2] = comMm[2];
             }
           }
-          if (bodyComs === undefined) return { bodyPoses };
+          const frame = righting
+            ? { bodyPoses, rightingInstanceId: righting.instanceId }
+            : { bodyPoses };
+          if (bodyComs === undefined) return frame;
           ensureContacts();
           const contactForcesOut = new Float32Array(activeContacts.length * 7);
           for (let i = 0; i < activeContacts.length; i += 1) {
@@ -1138,7 +1190,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             contactForcesOut[cBase + 5] = c.normal[2];
             contactForcesOut[cBase + 6] = c.forceN;
           }
-          return { bodyPoses, bodyComs, contactForces: contactForcesOut };
+          return { ...frame, bodyComs, contactForces: contactForcesOut };
         },
         snapshotSensorDebug(request: PhysicsSensorDebugRequest): PhysicsSensorDebugSnapshot {
           requireAlive();
@@ -1699,6 +1751,8 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         },
         reset() {
           requireAlive();
+          drag = undefined;
+          righting = undefined;
           for (const entry of dynamicWeldMap.values()) {
             if (entry.activeCandidate !== undefined) {
               (data.eq_active as Uint8Array)[entry.activeCandidate.eqId] = 0;
