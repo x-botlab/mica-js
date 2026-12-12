@@ -579,6 +579,44 @@ export function maxSlots(entries: readonly { readonly slots: readonly string[] }
   return total;
 }
 
+export function registersOf(count: number): string[] {
+  return Array.from({ length: count }, (_, index) => `v${index}`);
+}
+
+/**
+ * Label identifiers emitted by `Instruction` are function-scoped. A fused body joins several
+ * instructions into one function, so each member's labels receive a stable tag. String literals
+ * are data and stay untouched.
+ */
+export function renameLabels(lines: readonly string[], tag: string): string[] {
+  return lines.map((line) => {
+    let output = '';
+    let cursor = 0;
+    let scan = 0;
+    while (scan < line.length) {
+      const code = line.charCodeAt(scan);
+      if (code === 34) {
+        scan = afterString(line, scan);
+        continue;
+      }
+      if (!isWordCode(code)) {
+        scan++;
+        continue;
+      }
+      let end = scan;
+      while (end < line.length && isWordCode(line.charCodeAt(end))) end++;
+      const token = line.slice(scan, end);
+      const replaced = token.replace(/^(exit|select|loopTest|and|or)(\d+)$/, `$1_${tag}_$2`);
+      if (replaced !== token) {
+        output += line.slice(cursor, scan) + replaced;
+        cursor = end;
+      }
+      scan = end;
+    }
+    return cursor === 0 ? line : output + line.slice(cursor);
+  });
+}
+
 export interface ResidentStateView {
   slot(index: number): string | undefined;
   dirty(index: number): string;

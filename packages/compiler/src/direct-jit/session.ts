@@ -96,6 +96,18 @@ import {
 } from './shards.js';
 import { type WasmRegisteredShard, type WasmSessionRuntime } from './wasm/index.js';
 import {
+  DIRECT_FUSION_PROBE,
+  type DirectFusionReport,
+  EDGE_MIN_HITS,
+  EDGE_PROBE_SAMPLES,
+  type FusedCounters,
+  type FusedRoute,
+  MAX_FUSED_ROUTES,
+  canFuseInstruction,
+  canFusePair,
+  compileFusedPair,
+} from './fusion.js';
+import {
   type InstalledWrapper,
   type LoopPlan,
   type OptimizedStepFactory,
@@ -594,6 +606,17 @@ export class DirectJitSessionImpl implements DirectJitSession {
   private readonly loopCandidates = new Set<number>();
   private readonly spanCandidates = new Set<number>();
   private nextOptimizedId = 1;
+  private readonly fusedRoutes = new Map<number, FusedRoute>();
+  private readonly fusedDeps = new Map<number, Set<number>>();
+  private readonly edgeProbes = new Map<number, () => void>();
+  private readonly probedPcs = new Set<number>();
+  private nextFusedId = 1;
+  private readonly fusionCounters: FusedCounters = {
+    probes: 0,
+    installed: 0,
+    detaches: 0,
+    sourceBytes: 0,
+  };
   private timing: PreparedTiming | undefined;
   private timingValid = true;
   private delays: ReadonlyMap<number, DirectJitDelay> | undefined;
@@ -683,11 +706,13 @@ export class DirectJitSessionImpl implements DirectJitSession {
   }
 
   private setTraceFallback(shard: ResidentShard, group: ShardTraceGroup, step: ResidentStep): void {
+    for (const { pcValue } of shard.entries) this.detachFusionsFor(pcValue);
     const previous = group.fallback;
     group.fallback = step;
     for (const { pcValue } of shard.entries) {
       if (this.routes.get(pcValue) === previous) this.routes.set(pcValue, step);
     }
+    if (!group.pending) this.armCrossShardProbes();
   }
 
   private deferTraceFallback(shard: ResidentShard, group: ShardTraceGroup): void {
@@ -699,8 +724,8 @@ export class DirectJitSessionImpl implements DirectJitSession {
       // An optimized route can retain this function across a later fallback change.
       if (group.fallback !== deferred) return group.fallback(frame, deadline, at, constants);
       const step = this.compileTraceFallbackShard(shard, group.heads);
-      this.setTraceFallback(shard, group, step);
       group.pending = false;
+      this.setTraceFallback(shard, group, step);
       return step(frame, deadline, at, constants);
     };
     this.setTraceFallback(shard, group, deferred);
@@ -779,6 +804,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     attempt: (frame: DirectJitFrame, deadline: number) => number | undefined,
     internalEntries = false,
   ): ReturnType<DirectJitSession['installTrace']> {
+    this.detachFusionsFor(pc);
     const normal = this.routes.get(pc);
     if (!normal || this.isolated.has(pc) || this.wrappers.has(pc) || this.traces.has(pc))
       return undefined;
@@ -933,8 +959,8 @@ export class DirectJitSessionImpl implements DirectJitSession {
           if (this.routes.get(pc) === step) this.routes.set(pc, group.fallback);
           if (group.heads.size === 0) {
             this.shardTraces.delete(shard);
-            this.setTraceFallback(shard, group, group.base);
             group.pending = false;
+            this.setTraceFallback(shard, group, group.base);
           } else {
             this.deferTraceFallback(shard, group);
           }
@@ -967,6 +993,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
       this.traces.delete(pc);
       clearShadowTraces();
       this.syncWasmRoute(pc);
+      this.armCrossShardProbes();
     };
     this.traces.set(pc, dispose);
     this.syncWasmRoute(pc);
@@ -1195,6 +1222,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
   clear(): void {
     this.assertActive();
     this.detachTraces();
+    this.detachAllFusions(true);
     this.counters.routeRemovals += this.routes.size;
     this.routes.clear();
     this.wasmPcMap.clear();
@@ -1283,6 +1311,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     if (this.closed) return;
     this.closed = true;
     this.detachTraces();
+    this.detachAllFusions(true);
     this.routes.clear();
     this.wasmPcMap.clear();
     this.wasmShardByTable.clear();
@@ -1406,6 +1435,8 @@ export class DirectJitSessionImpl implements DirectJitSession {
   }
 
   private baseRoute(pc: number): ResidentStep | undefined {
+    const fused = this.fusedRoutes.get(pc);
+    if (fused !== undefined && this.routes.get(pc) === fused.step) return fused.normalHead;
     const wrapper = this.wrappers.get(pc);
     const current = this.routes.get(pc);
     if (wrapper !== undefined && current === wrapper.wrapper) return wrapper.normal;
@@ -1526,6 +1557,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
   }
 
   private dropWrapper(pc: number): void {
+    this.detachFusionsFor(pc);
     const wrapper = this.wrappers.get(pc);
     if (wrapper === undefined) return;
     this.wrappers.delete(pc);
@@ -1543,6 +1575,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     normal: ResidentStep,
     source: (id: number) => string,
   ): void {
+    this.detachFusionsFor(pc);
     const previous = this.wrappers.get(pc);
     if (
       previous !== undefined &&
@@ -1896,6 +1929,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
 
   private commitChanges(staged: ReadonlyMap<number, StagedChange>, sharingTouched: boolean): void {
     if (this.traces.size) this.detachTraces();
+    this.detachAllFusions(true);
     const affectedKeys = new Set<string>();
     for (const pc of staged.keys()) {
       const key = this.candidateKeys.get(pc);
@@ -1915,6 +1949,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     if (!sharing) {
       this.applyShardChanges(staged);
       this.refreshOptimizations();
+      this.armCrossShardProbes();
       this.emitStatsValue = undefined;
       return;
     }
@@ -1931,6 +1966,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.reconcileSharedLayout(affectedKeys, new Set(staged.keys()));
     this.applyIncrementalSharedLayout(staged, layoutPcs, previousRoutes);
     this.refreshOptimizations();
+    this.armCrossShardProbes();
     this.emitStatsValue = undefined;
   }
 
@@ -2735,6 +2771,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     if (this.loopCandidates.size > 0 || this.spanCandidates.size > 0) {
       this.refreshOptimizations();
     }
+    this.armCrossShardProbes();
   }
 
   private packStagedPredicate(
@@ -2978,6 +3015,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     shard.installedStep = stepFn;
     for (const entry of shard.entries) {
       this.traces.get(entry.pcValue)?.();
+      this.detachFusionsFor(entry.pcValue);
       this.owners.set(entry.pcValue, shard);
       if (this.routes.get(entry.pcValue) !== stepFn) {
         this.routes.set(entry.pcValue, stepFn);
@@ -2999,6 +3037,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
   }
 
   private rebuildAll(): void {
+    this.detachAllFusions(true);
     this.rebuildCandidateIndex();
     let sharing =
       this.candidatesByKey.size > 0 || this.shareStates.size > 0 || this.sharedRoutes.size > 0;
@@ -3015,6 +3054,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
       );
       this.reconcileResidentLayout();
       this.refreshOptimizations();
+      this.armCrossShardProbes();
       return;
     }
     const entries: Instruction[] = [];
@@ -3041,7 +3081,180 @@ export class DirectJitSessionImpl implements DirectJitSession {
       if (record.instruction !== undefined && record.instruction.slots.length > this.localSlots)
         this.localSlots = record.instruction.slots.length;
     this.refreshOptimizations();
+    this.armCrossShardProbes();
     this.refreshPcs();
+  }
+
+  [DIRECT_FUSION_PROBE](): DirectFusionReport {
+    return Object.freeze({
+      probes: this.fusionCounters.probes,
+      installed: this.fusionCounters.installed,
+      active: this.fusedRoutes.size,
+      detaches: this.fusionCounters.detaches,
+      sourceBytes: this.fusionCounters.sourceBytes,
+      routes: Object.freeze(
+        [...this.fusedRoutes.values()].map((route) =>
+          Object.freeze({
+            id: route.id,
+            headPc: route.headPc,
+            memberPcs: Object.freeze([...route.memberPcs]),
+            sourceSize: route.sourceSize,
+          }),
+        ),
+      ),
+    });
+  }
+
+  private detachFusion(headPc: number): void {
+    const fused = this.fusedRoutes.get(headPc);
+    if (fused === undefined) return;
+    this.fusedRoutes.delete(headPc);
+    this.probedPcs.delete(headPc);
+    if (this.routes.get(headPc) === fused.step) {
+      this.routes.set(headPc, fused.normalHead);
+    }
+    for (const memberPc of fused.memberPcs) {
+      const deps = this.fusedDeps.get(memberPc);
+      if (deps === undefined) continue;
+      deps.delete(headPc);
+      if (deps.size === 0) this.fusedDeps.delete(memberPc);
+    }
+    this.fusionCounters.detaches++;
+  }
+
+  private detachFusionsFor(pc: number): void {
+    this.edgeProbes.get(pc)?.();
+    this.probedPcs.delete(pc);
+    const deps = this.fusedDeps.get(pc);
+    if (deps === undefined) return;
+    for (const headPc of [...deps]) this.detachFusion(headPc);
+  }
+
+  private detachAllFusions(clearProbed: boolean): void {
+    for (const cancel of [...this.edgeProbes.values()]) cancel();
+    this.edgeProbes.clear();
+    for (const headPc of [...this.fusedRoutes.keys()]) this.detachFusion(headPc);
+    this.fusedDeps.clear();
+    if (clearProbed) this.probedPcs.clear();
+  }
+
+  private armCrossShardProbes(): void {
+    if (
+      this.closed ||
+      this.binding.host !== true ||
+      this.binding.wasmShards === true ||
+      this.state.shards.length < 2 ||
+      this.fusedRoutes.size >= MAX_FUSED_ROUTES
+    ) {
+      return;
+    }
+    for (const [pc, owner] of this.owners) {
+      if (
+        this.traces.has(pc) ||
+        this.wrappers.has(pc) ||
+        this.sharedRoutes.has(pc) ||
+        this.stagedEntries.has(pc) ||
+        this.fusedRoutes.has(pc) ||
+        this.edgeProbes.has(pc) ||
+        this.probedPcs.has(pc)
+      ) {
+        continue;
+      }
+      const route = this.routes.get(pc);
+      if (typeof route !== 'function') continue;
+      const ownerGroup = this.shardTraces.get(owner);
+      if (ownerGroup !== undefined && ownerGroup.pending && route === ownerGroup.fallback) continue;
+      const entry = this.state.entries.get(pc)?.instruction;
+      if (entry === undefined || !canFuseInstruction(entry)) continue;
+
+      let samples = 0;
+      const targets = new Map<number, number>();
+      const normal = route;
+      const probeStep: ResidentStep = (frame, deadline, at, constants) => {
+        const next = normal(frame, deadline, at, constants);
+        if (typeof next === 'number') {
+          targets.set(next, (targets.get(next) ?? 0) + 1);
+        }
+        if (++samples >= EDGE_PROBE_SAMPLES) {
+          if (this.routes.get(pc) === probeStep) this.routes.set(pc, normal);
+          this.edgeProbes.delete(pc);
+          this.probedPcs.add(pc);
+          if (!this.closed) {
+            this.tryInstallFusedPair(pc, entry, normal, targets, samples);
+          }
+        }
+        return next;
+      };
+      const cancel = (): void => {
+        if (this.routes.get(pc) === probeStep) this.routes.set(pc, normal);
+        this.edgeProbes.delete(pc);
+      };
+      this.edgeProbes.set(pc, cancel);
+      this.routes.set(pc, probeStep);
+      this.fusionCounters.probes++;
+    }
+  }
+
+  private tryInstallFusedPair(
+    headPc: number,
+    sourceEntry: Instruction,
+    normalHead: ResidentStep,
+    targets: ReadonlyMap<number, number>,
+    samples: number,
+  ): void {
+    if (this.fusedRoutes.size >= MAX_FUSED_ROUTES) return;
+    if (this.routes.get(headPc) !== normalHead) return;
+    if (sourceEntry.duration !== undefined && !this.resumes.has(sourceEntry.resumeId)) return;
+    const headOwner = this.owners.get(headPc);
+    if (headOwner === undefined) return;
+
+    const candidates = [...targets.entries()].sort((left, right) => right[1] - left[1]);
+    for (const [targetPc, count] of candidates) {
+      if (count < EDGE_MIN_HITS || count * 4 < samples) break;
+      if (targetPc === headPc) continue;
+      const targetOwner = this.owners.get(targetPc);
+      if (targetOwner === undefined || targetOwner === headOwner) continue;
+      if (
+        this.traces.has(targetPc) ||
+        this.wrappers.has(targetPc) ||
+        this.sharedRoutes.has(targetPc) ||
+        this.stagedEntries.has(targetPc)
+      ) {
+        continue;
+      }
+      const targetEntry = this.state.entries.get(targetPc)?.instruction;
+      if (targetEntry === undefined || !canFusePair(sourceEntry, targetEntry)) continue;
+      if (targetEntry.duration !== undefined && !this.resumes.has(targetEntry.resumeId)) continue;
+
+      const compiled = compileFusedPair(
+        this.nextFusedId++,
+        sourceEntry,
+        targetEntry,
+        this.compileBinding,
+      );
+      const id = this.nextFusedId - 1;
+      const fused: FusedRoute = {
+        id,
+        headPc,
+        memberPcs: Object.freeze([headPc, targetPc]),
+        normalHead,
+        step: compiled.step,
+        sourceSize: compiled.sourceSize,
+      };
+      this.fusedRoutes.set(headPc, fused);
+      for (const memberPc of fused.memberPcs) {
+        let deps = this.fusedDeps.get(memberPc);
+        if (deps === undefined) {
+          deps = new Set();
+          this.fusedDeps.set(memberPc, deps);
+        }
+        deps.add(headPc);
+      }
+      this.routes.set(headPc, fused.step);
+      this.fusionCounters.installed++;
+      this.fusionCounters.sourceBytes += compiled.sourceSize;
+      return;
+    }
   }
 
   private refreshPcs(): void {
