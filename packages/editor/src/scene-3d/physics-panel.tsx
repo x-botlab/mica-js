@@ -161,24 +161,32 @@ export function ScenePhysicsPanel({
   const displayName = tex === undefined ? undefined : (tex.name ?? tex.assetId ?? tex.src);
 
   return (
-    <fieldset disabled={disabled || uploading}>
+    <fieldset className="mica-scene3d-physics" disabled={disabled || uploading}>
       <legend>场景设置</legend>
-      <label className="mica-scene3d-property">
+      <h3>
+        <Icon name="settings" />
+        物理仿真
+      </h3>
+      <div className="mica-scene3d-physics-row" role="group" aria-label="仿真精度">
         <span>仿真精度</span>
-        <select
-          value={accuracy}
-          onChange={(event) => {
-            const value = event.currentTarget.value;
-            if (value === 'fast' || value === 'precise') onChange({ ...physics, accuracy: value });
-          }}
-        >
-          <option value="fast">快速</option>
-          <option value="precise">精确</option>
-        </select>
-      </label>
-      <div className="mica-scene3d-pose">
+        <div className="mica-scene3d-segments">
+          {(['fast', 'precise'] as const).map((value) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={accuracy === value}
+              onClick={() => {
+                if (accuracy !== value) onChange({ ...physics, accuracy: value });
+              }}
+            >
+              {value === 'fast' ? '快速' : '精确'}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="mica-scene3d-physics-row" role="group" aria-label="重力">
         <span>重力</span>
-        <div className="mica-scene3d-physics-presets">
+        <div className="mica-scene3d-segments">
           {GRAVITY_PRESETS.map((preset) => (
             <button
               key={preset.label}
@@ -196,8 +204,12 @@ export function ScenePhysicsPanel({
           ))}
         </div>
       </div>
-      <label className="mica-scene3d-property">
-        <span>地面摩擦</span>
+      <h3>
+        <Icon name="layers" />
+        地面属性
+      </h3>
+      <label className="mica-scene3d-physics-row">
+        <span>摩擦系数</span>
         <input
           type="number"
           step="0.05"
@@ -227,8 +239,8 @@ export function ScenePhysicsPanel({
           }}
         />
       </label>
-      <label className="mica-scene3d-property">
-        <span>地面弹性</span>
+      <label className="mica-scene3d-physics-row">
+        <span>弹性系数</span>
         <input
           type="number"
           step="0.05"
@@ -255,7 +267,7 @@ export function ScenePhysicsPanel({
       {showGroundImage && (
         <>
           <div
-            className={`mica-wb-property mica-wb-resource-field${dragging ? ' is-drop-target' : ''}`}
+            className={`mica-scene3d-physics-row mica-wb-resource-field${dragging ? ' is-drop-target' : ''}`}
             onKeyDown={(event) => {
               if (event.key === 'Escape' && menuOpen) {
                 setMenuOpen(false);
@@ -284,8 +296,8 @@ export function ScenePhysicsPanel({
               if (file !== undefined) handleUpload(file);
             }}
           >
-            <label>地面图片</label>
-            <div className="mica-wb-property-control">
+            <span>地面图片</span>
+            <div className="mica-wb-program-control">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -304,87 +316,82 @@ export function ScenePhysicsPanel({
                   {tex === undefined ? '松开以上传图片' : '松开以替换当前图片'}
                 </span>
               )}
-              <div className="mica-wb-program-control">
-                <div className="mica-wb-resource-control">
-                  {previewUrl && (
-                    <img className="mica-wb-resource-preview" src={previewUrl} alt="地面贴图预览" />
-                  )}
-                  <div className="mica-wb-resource-summary">
-                    {tex?.assetId !== undefined && (
-                      <span className="mica-wb-resource-source" title="资产库" aria-label="资产库">
-                        <Icon name="cloud" />
-                      </span>
-                    )}
-                    <span className="mica-wb-resource-name" title={displayName}>
-                      {displayName ?? (canUpload ? '未设置 · 可拖入文件' : '未设置')}
-                    </span>
-                  </div>
+              <button
+                ref={menuButtonRef}
+                type="button"
+                className="mica-scene3d-ground-image"
+                aria-label={tex === undefined ? '选择地面图片' : `更换地面图片：${displayName}`}
+                title={canUpload ? '选择来源或拖入图片' : '选择来源'}
+                aria-controls={menuId}
+                aria-expanded={menuOpen}
+                onClick={() => setMenuOpen((prev) => !prev)}
+              >
+                {previewUrl ? (
+                  <img className="mica-wb-resource-preview" src={previewUrl} alt="地面贴图预览" />
+                ) : (
+                  <Icon name="file-media" />
+                )}
+                {tex?.assetId !== undefined && (
+                  <span className="mica-wb-resource-source" title="资产库" aria-label="资产库">
+                    <Icon name="cloud" />
+                  </span>
+                )}
+                <span className="mica-wb-resource-name" title={displayName}>
+                  {displayName ?? '选择图片'}
+                </span>
+                <Icon name="chevron-down" />
+              </button>
+              <ResourcePopover
+                id={menuId}
+                anchor={menuButtonRef}
+                open={menuOpen}
+                onClose={() => setMenuOpen(false)}
+                className="mica-wb-resource-menu"
+                label="地面图片来源"
+              >
+                {canUpload && (
                   <button
-                    ref={menuButtonRef}
                     type="button"
-                    className="mica-wb-resource-action"
-                    aria-label={`${tex === undefined ? '选择' : '更换'}地面图片`}
-                    title={`${tex === undefined ? '选择' : '更换'}来源`}
-                    aria-controls={menuId}
-                    aria-expanded={menuOpen}
-                    disabled={disabled || uploading}
-                    onClick={() => setMenuOpen((prev) => !prev)}
+                    disabled={disabled}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      fileInputRef.current?.click();
+                    }}
                   >
-                    <Icon name="chevron-down" />
+                    {tex === undefined ? '上传图片…' : '上传替换当前图片…'}
                   </button>
-                </div>
-                <ResourcePopover
-                  id={menuId}
-                  anchor={menuButtonRef}
-                  open={menuOpen}
-                  onClose={() => setMenuOpen(false)}
-                  className="mica-wb-resource-menu"
-                  label="地面图片来源"
-                >
-                  {canUpload && (
-                    <button
-                      type="button"
-                      disabled={disabled}
-                      onClick={() => {
-                        setMenuOpen(false);
-                        fileInputRef.current?.click();
-                      }}
-                    >
-                      {tex === undefined ? '上传图片…' : '上传替换当前图片…'}
-                    </button>
-                  )}
-                  {assets !== undefined && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        handleSelectAsset();
-                      }}
-                    >
-                      从资产库选择…
-                    </button>
-                  )}
-                  {tex !== undefined && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        const { enabled, yMm, friction, restitution } = resolved.ground;
-                        onChange({
-                          ...resolved,
-                          ground: { enabled, yMm, friction, restitution },
-                        });
-                      }}
-                    >
-                      清除
-                    </button>
-                  )}
-                </ResourcePopover>
-              </div>
+                )}
+                {assets !== undefined && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      handleSelectAsset();
+                    }}
+                  >
+                    从资产库选择…
+                  </button>
+                )}
+                {tex !== undefined && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      const { enabled, yMm, friction, restitution } = resolved.ground;
+                      onChange({
+                        ...resolved,
+                        ground: { enabled, yMm, friction, restitution },
+                      });
+                    }}
+                  >
+                    清除
+                  </button>
+                )}
+              </ResourcePopover>
             </div>
           </div>
           {tex !== undefined && (
-            <label className="mica-scene3d-property">
+            <label className="mica-scene3d-physics-row">
               <span>平铺重复</span>
               <input
                 type="checkbox"

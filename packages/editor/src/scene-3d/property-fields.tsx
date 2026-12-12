@@ -1,8 +1,9 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { DevicePropertyDescriptor, PropertyValue } from '@mica-js/document/fused';
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import type { IAssetProvider, IDeviceDataProvider } from '../fused/providers';
 import { ResourceField } from '../fused/views/program';
+import { Icon } from '../workbench/parts/activity-bar';
 import { AXES, fromRotationDegrees, rotationDegrees } from './editing';
 import type { Scene3DWorkbenchOptions } from './types';
 
@@ -63,13 +64,39 @@ export function WireColorInput({
   );
 }
 
+export function InspectorGroup({
+  title,
+  icon,
+  status,
+  children,
+}: {
+  readonly title: string;
+  readonly icon: string;
+  readonly status?: string;
+  readonly children: ReactNode;
+}) {
+  return (
+    <details className="mica-scene3d-group" open>
+      <summary>
+        <Icon name="chevron-right" />
+        <Icon name={icon} />
+        {title}
+        {status && <span>{status}</span>}
+      </summary>
+      <div>{children}</div>
+    </details>
+  );
+}
+
 export function PoseFields({
   value,
   readOnly = false,
+  disabled = false,
   onChange,
 }: {
   readonly value: Scene3DPose;
   readonly readOnly?: boolean;
+  readonly disabled?: boolean;
   readonly onChange: (next: Scene3DPose) => void;
 }) {
   const fields = (
@@ -81,16 +108,21 @@ export function PoseFields({
       <span>{label}</span>
       <div>
         {AXES.map((axis, i) => (
-          <label key={axis}>
+          <label key={axis} data-axis={axis}>
             <span>{axis}</span>
             {readOnly ? (
-              <output className="mica-scene3d-pose-value" aria-label={`${label} ${axis}`}>
+              <output
+                className="mica-scene3d-pose-value"
+                aria-label={`${label} ${axis}`}
+                title={values[i]!.toFixed(1)}
+              >
                 {values[i]!.toFixed(1)}
               </output>
             ) : (
               <ValueInput
                 key={values[i]}
                 numeric
+                disabled={disabled}
                 label={`${label} ${axis}`}
                 value={Number(values[i]!.toFixed(3))}
                 commit={(number) => {
@@ -117,11 +149,13 @@ export function PoseFields({
 
 export function ValueInput({
   numeric,
+  disabled,
   label,
   value,
   commit,
 }: {
   readonly numeric: boolean;
+  readonly disabled: boolean;
   readonly label: string;
   readonly value: number | string;
   readonly commit: (value: number | string) => void;
@@ -130,21 +164,27 @@ export function ValueInput({
     <input
       type={numeric ? 'number' : 'text'}
       step={numeric ? 'any' : undefined}
+      disabled={disabled}
       aria-label={label}
       defaultValue={value}
       onBlur={(event) => {
         const input = event.currentTarget;
         const parsed = numeric ? input.valueAsNumber : input.value;
         input.value = String(value);
-        if (parsed === value || (typeof parsed === 'number' && !Number.isFinite(parsed))) return;
+        if (
+          disabled ||
+          parsed === value ||
+          (typeof parsed === 'number' && !Number.isFinite(parsed))
+        )
+          return;
         commit(parsed);
       }}
       onKeyDown={(event) => {
-        if (event.key === 'Enter') event.currentTarget.blur();
-        if (event.key === 'Escape') {
-          event.currentTarget.value = String(value);
-          event.currentTarget.blur();
-        }
+        if (event.nativeEvent.isComposing || (event.key !== 'Enter' && event.key !== 'Escape'))
+          return;
+        event.preventDefault();
+        if (event.key === 'Escape') event.currentTarget.value = String(value);
+        event.currentTarget.blur();
       }}
     />
   );
@@ -226,17 +266,27 @@ export function PropertyField({
     );
   }
   const title = descriptor.title ?? name;
+  const unit = descriptor.unit;
+  const label =
+    unit && !title.endsWith(`(${unit})`) && !title.endsWith(`（${unit}）`)
+      ? `${title} (${unit})`
+      : title;
   return (
-    <label className="mica-scene3d-property">
-      <span>{title}</span>
+    <label className="mica-scene3d-device-row">
+      <span title={descriptor.description ?? name}>{label}</span>
       {descriptor.type === 'boolean' ? (
         <input
           type="checkbox"
+          disabled={disabled}
           checked={value === true}
           onChange={(event) => commit(event.currentTarget.checked)}
         />
       ) : descriptor.type === 'enum' ? (
-        <select value={String(value ?? '')} onChange={(event) => commit(event.currentTarget.value)}>
+        <select
+          disabled={disabled}
+          value={String(value ?? '')}
+          onChange={(event) => commit(event.currentTarget.value)}
+        >
           {value === undefined && (
             <option value="" disabled>
               未设置
@@ -251,7 +301,8 @@ export function PropertyField({
       ) : (
         <ValueInput
           key={String(value)}
-          label={title}
+          label={label}
+          disabled={disabled}
           numeric={descriptor.type === 'number' || descriptor.type === 'integer'}
           value={typeof value === 'number' ? value : String(value ?? '')}
           commit={commit}

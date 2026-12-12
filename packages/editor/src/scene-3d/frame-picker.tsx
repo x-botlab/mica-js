@@ -115,6 +115,7 @@ export function FramePicker({
         type="button"
         className="mica-scene3d-frame-trigger"
         aria-label={`${title}：${summary}`}
+        title={summary}
         aria-expanded={open}
         popoverTarget={id}
         disabled={disabled}

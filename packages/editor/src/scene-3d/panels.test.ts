@@ -9,7 +9,7 @@ import type {
   Scene3DPhysicsConfig,
 } from '@mica-js/document/scene-3d';
 import { SceneDebugPanel } from './debug-panel';
-import { PoseFields, PropertyField } from './property-fields';
+import { InspectorGroup, PoseFields, PropertyField } from './property-fields';
 import { ScenePathPanel } from './path-panel';
 import { ScenePhysicsPanel } from './physics-panel';
 import { scenePanelLayout } from './scene-sidebar';
@@ -224,6 +224,77 @@ describe('ScenePathPanel & ScenePhysicsPanel', () => {
     expect(html).toContain('aria-checked="true"');
   });
 
+  const propertyProps = {
+    overridden: true,
+    disabled: true,
+    instanceId: 'inst-1',
+    deviceId: 'demo:bot',
+    designator: undefined,
+    packagePaths: [],
+    assets: undefined,
+    deviceData: undefined,
+    programs: undefined,
+    exclusiveAsset: (id: string | undefined) => id,
+    validateResource: async () => undefined,
+    onOpenProject: vi.fn(),
+    onError: vi.fn(),
+    reset: vi.fn(),
+    commit: vi.fn(),
+    commitResource: async () => undefined,
+  };
+
+  it('disables individual editors while keeping the FAT32 browser available', () => {
+    const html = renderToStaticMarkup(
+      createElement(InspectorGroup, {
+        title: '器件属性',
+        icon: 'symbol-property',
+        children: createElement(PropertyField, {
+          ...propertyProps,
+          name: 'card',
+          descriptor: { type: 'disk', format: 'fat32' },
+          value: { mode: 'deviceData', path: 'card.img' },
+          deviceData: { read: vi.fn(), write: vi.fn() },
+        }),
+      }),
+    );
+    expect(html).not.toMatch(/<fieldset[^>]*disabled/);
+    expect(html).toMatch(/<button(?![^>]*disabled)[^>]*aria-label="管理盘内文件"/);
+
+    for (const type of ['boolean', 'enum', 'string', 'number'] as const) {
+      const field = renderToStaticMarkup(
+        createElement(PropertyField, {
+          ...propertyProps,
+          name: 'test',
+          descriptor: { type },
+          value: undefined,
+        }),
+      );
+      expect(field).toMatch(/<(input|select)[^>]*disabled/);
+    }
+    const pose = renderToStaticMarkup(
+      createElement(PoseFields, {
+        value: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] },
+        disabled: true,
+        onChange: vi.fn(),
+      }),
+    );
+    expect(pose.match(/<input[^>]*disabled/g)).toHaveLength(6);
+  });
+
+  it('includes the unit once in numeric property labels', () => {
+    for (const title of ['高度', '高度 (mm)']) {
+      const field = renderToStaticMarkup(
+        createElement(PropertyField, {
+          ...propertyProps,
+          name: 'riseMm',
+          descriptor: { type: 'number', title, unit: 'mm' },
+          value: 30,
+        }),
+      );
+      expect(field).toContain('aria-label="高度 (mm)"');
+    }
+  });
+
   it('renders PoseFields and PropertyField controls cleanly', () => {
     const poseHtml = renderToStaticMarkup(
       createElement(PoseFields, {
@@ -239,6 +310,7 @@ describe('ScenePathPanel & ScenePhysicsPanel', () => {
 
     const propHtml = renderToStaticMarkup(
       createElement(PropertyField, {
+        ...propertyProps,
         name: 'mode',
         descriptor: {
           type: 'enum',
@@ -249,22 +321,7 @@ describe('ScenePathPanel & ScenePhysicsPanel', () => {
           ],
         },
         value: 'fast',
-        overridden: true,
         disabled: false,
-        instanceId: 'inst-1',
-        deviceId: 'demo:bot',
-        designator: undefined,
-        packagePaths: [],
-        assets: undefined,
-        deviceData: undefined,
-        programs: undefined,
-        exclusiveAsset: (id) => id,
-        validateResource: async () => undefined,
-        onOpenProject: vi.fn(),
-        onError: vi.fn(),
-        reset: vi.fn(),
-        commit: vi.fn(),
-        commitResource: async () => undefined,
       }),
     );
     expect(propHtml).toContain('工作模式');

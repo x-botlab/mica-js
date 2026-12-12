@@ -557,6 +557,28 @@
   outline: 1px dashed color-mix(in srgb, var(--mica-focus) 55%, transparent);
   outline-offset: -2px;
 }
+.mica-wb-disk-control {
+  gap: 0;
+  padding-inline: 8px 2px;
+  border: 1px solid var(--mica-border);
+  border-radius: 4px;
+  background: var(--mica-bg);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.mica-wb-disk-control .mica-wb-resource-name {
+  flex: 0 1 auto;
+}
+.mica-wb-disk-control .mica-wb-resource-summary {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+.mica-wb-disk-control .mica-wb-resource-summary small {
+  font-size: inherit;
+}
+.mica-wb-disk-control:focus-within {
+  border-color: var(--mica-focus);
+}
 .mica-wb-resource-field {
   position: relative;
   border-radius: 4px;
@@ -666,67 +688,169 @@
   flex-shrink: 0;
 }
 .mica-wb-fat32-browser {
-  width: 340px;
-  padding: 10px;
-  display: grid;
-  gap: 8px;
+  --fat32-action: 30px;
+  width: min(380px, calc(100vw - 16px));
+  padding: 8px 10px;
+}
+.mica-wb-fat32-browser.is-drop-target {
+  outline: 2px dashed var(--mica-focus);
+  outline-offset: -4px;
+  background: color-mix(in srgb, var(--mica-focus) 8%, var(--mica-bg));
+}
+.mica-wb-fat32-header,
+.mica-wb-fat32-header small,
+.mica-wb-fat32-toolbar,
+.mica-wb-fat32-mkdir,
+.mica-wb-fat32-entry-name,
+.mica-wb-fat32-path > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 .mica-wb-fat32-header {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+  min-height: var(--fat32-action);
 }
-.mica-wb-fat32-path {
-  flex: 1;
-  min-width: 0;
+.mica-wb-fat32-header > strong,
+.mica-wb-fat32-entry-name > span:last-child,
+.mica-wb-fat32-path > span > :last-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--mica-mono, monospace);
+}
+.mica-wb-fat32-header > strong {
+  flex: 1;
+}
+.mica-wb-fat32-header small,
+.mica-wb-fat32-stats,
+.mica-wb-fat32-entry > small,
+.mica-wb-fat32-status {
+  color: var(--mica-muted);
+  font-variant-numeric: tabular-nums;
+}
+.mica-wb-fat32-header small {
+  gap: 3px;
+  white-space: nowrap;
+}
+.mica-wb-fat32-header > .codicon,
+.mica-wb-fat32-entry-name > .codicon-folder {
+  color: var(--mica-accent);
+}
+.mica-wb-fat32-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--fat32-action);
+  height: var(--fat32-action);
+  padding: 0;
+}
+.mica-wb-fat32-icon[aria-expanded='true'],
+.mica-wb-fat32-entry:focus-within,
+.mica-wb-fat32-entry:hover {
+  background: var(--mica-active);
 }
 .mica-wb-fat32-stats {
-  color: var(--mica-muted);
-  white-space: nowrap;
-}
-.mica-wb-fat32-toolbar {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  margin: 5px 2px 10px;
+}
+.mica-wb-fat32-stats progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--mica-accent);
+}
+.mica-wb-fat32-toolbar {
+  gap: 2px;
+  padding: 1px 0;
+  border-block: 1px solid var(--mica-border);
+}
+.mica-wb-fat32-path {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding: 3px;
+}
+.mica-wb-fat32-path > span {
+  flex: none;
+  gap: 1px;
+  max-width: 100%;
+}
+.mica-wb-fat32-path > span > :last-child {
+  padding: 5px 3px;
+}
+.mica-wb-fat32-path .codicon {
+  color: var(--mica-muted);
+  font-size: 12px;
 }
 .mica-wb-fat32-mkdir {
-  display: flex;
-  flex: 1;
-  min-width: 120px;
-  gap: 4px;
-}
-.mica-wb-fat32-mkdir > input {
-  flex: 1;
-  min-width: 0;
+  padding: 6px 3px;
 }
 .mica-wb-fat32-entries {
-  display: grid;
-  gap: 4px;
-  max-height: 240px;
+  max-height: min(300px, 48vh);
   overflow: auto;
+  overscroll-behavior: contain;
+  padding: 3px;
 }
 .mica-wb-fat32-entry {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto var(--fat32-action);
   align-items: center;
   gap: 6px;
+  border-radius: 4px;
 }
 .mica-wb-fat32-entry-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-height: calc(var(--fat32-action) + 2px);
+  padding: 0 4px;
   text-align: left;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
 }
-.mica-wb-fat32-empty {
-  color: var(--mica-muted);
+.mica-wb-fat32-entry > small {
+  text-align: right;
+  white-space: nowrap;
+}
+.mica-wb-fat32-status {
+  display: grid;
+  place-items: center;
+  gap: 6px;
+  padding: 22px 0;
+}
+.mica-wb-fat32-status .codicon {
+  font-size: 24px;
+}
+.mica-wb-fat32-menu {
+  padding: 4px;
+}
+.mica-wb-fat32-menu > div > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 108px;
+  padding: 8px;
+}
+.mica-wb-fat32-confirm {
+  width: min(250px, calc(100vw - 30px));
+  padding: 6px;
+  text-align: right;
+}
+.mica-wb-fat32-confirm > button {
+  padding: 7px 10px;
+}
+.mica-wb-fat32-confirm > div,
+.mica-wb-fat32-error {
   padding: 6px 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.mica-wb-fat32-menu .mica-wb-fat32-danger,
+.mica-wb-fat32-error {
+  color: var(--mica-error);
+}
+@media (pointer: coarse) {
+  .mica-wb-fat32-browser {
+    --fat32-action: 38px;
+  }
 }

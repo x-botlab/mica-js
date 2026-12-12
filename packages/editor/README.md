@@ -46,7 +46,11 @@ await workbench.dispose();
 
 `deviceData` 为文档同级 `deviceData/` 目录提供 `read(path, signal?)`、`write(path, bytes)`。`disk` 属性统一引用 `{ mode: 'deviceData', path }`，放置器件时按 `maxBytes` 自动生成初始镜像（`raw` 全 `0xFF`，`fat32` 为空白 FAT32 卷），本地上传、拖入与从 `assetProvider` 选择均校验后覆写 `deviceData/` 文件；`format: 'fat32'` 支持盘内文件浏览、导入、导出、删除与格式化；运行准备按路径读取并向模型交付定长 `Uint8Array`，仿真结束等待变更镜像写回原路径。合同见 [RFC 0029](../../docs/rfc/0029-disk-properties.md)。
 
-属性字段以单行显示来源图标、引用名称和默认标记，通过同行图标打开来源菜单或内存装载设置浮层；新内容读取校验成功后才提交，取消和失败保留原值。项目选择的请求包含 `templateIds`，按属性的 `templates` 顺序传递，未声明时为空数组；宿主负责模板展示与项目创建，编辑器只保存返回的项目引用。内置资源从当前器件包选择，项目可独立打开。宿主接口合同见 [RFC 0028](../../docs/rfc/0028-workbench-host-resources.md)。
+2D 和 3D 检查器通过可选的 `deviceData.stat(path, signal?)` 查询镜像实际大小，返回 `Promise<{ size: number }>`，单位为字节。未提供该接口或镜像尚未写入时，大小以「—」占位，不会整盘读取或用 `maxBytes` 代替实际大小。通过「镜像读写」菜单可以读取并下载当前镜像，或从本地文件、资产库写入镜像。资源详情显示路径、精确字节数和容量上限。
+
+将文件拖到磁盘属性上会覆写整个镜像；拖到 FAT32 文件管理器内则导入当前目录。点击右上角「磁盘更多操作 → 打包并导出」可下载整盘文件的 ZIP 压缩包，保留目录结构和空目录。运行时可以浏览和导出，写入操作隐藏。删除条目和格式化需再次确认。
+
+其他资源字段以单行显示来源图标、引用名称和默认标记，通过同行图标打开来源菜单或内存装载设置浮层；新内容读取校验成功后才提交，取消和失败保留原值。项目选择的请求包含 `templateIds`，按属性的 `templates` 顺序传递，未声明时为空数组；宿主负责模板展示与项目创建，编辑器只保存返回的项目引用。内置资源从当前器件包选择，项目可独立打开。宿主接口合同见 [RFC 0028](../../docs/rfc/0028-workbench-host-resources.md)。
 
 `contributions.containers`、`views`、`toolbar` 为宿主扩展点，ID 使用宿主命名空间，`mica.*` 保留。视图的 `mount` 接收 DOM 容器与带取消信号的作用域，返回 Disposable。工具条按钮可以执行 `workbench.openContainer`，例如打开器件库并聚焦搜索；编辑器不要求特定的器件库角色。`when` 与 `enablement` 使用 Context Key 条件，宿主通过 `workbench.contextKeys` 注册自己的 Key；内置模式、编辑权限、撤销状态与选择 Key 由工作台维护。
 

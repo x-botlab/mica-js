@@ -1,0 +1,18 @@
+{
+  "id": "workbench:sd-card",
+  "version": "1.0.0",
+  "files": {
+    "body.svg": {
+      "size": 896,
+      "integrity": "sha256:9b27ab24ad1c630774d20848c224dc04b6b6f486a0c954dad90440ce8c9c7ce3"
+    },
+    "geometry.json": {
+      "size": 190,
+      "integrity": "sha256:0149e1e320ba5e3051111a195a4f870438b4be9a9917b950f9d0b9c1cb5e7737"
+    },
+    "package.json": {
+      "size": 430,
+      "integrity": "sha256:e513281342280d964699e10de41029b97b1a6b5bd0fff71034cba6f6a2b517a8"
+    }
+  }
+}
