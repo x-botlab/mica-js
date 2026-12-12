@@ -2,6 +2,8 @@ import type { Event } from '@mica-js/core/lifecycle';
 import type { TimePs } from '@mica-js/core';
 import type { IWorkbenchDebugService, ProgramSources } from '@mica-js/sdk/fused';
 import type { IFusedAudioOptions } from './runtime/audio';
+import type { IFusedTimeLimitOptions } from './runtime/host/types';
+import type { VirtualTimeLimitProps } from '../workbench/parts/virtual-time-limit';
 import type { IFusedObservabilityOptions, IFusedStartupSummary } from './runtime/observability';
 import type {
   FusedSessionStatus,
@@ -56,6 +58,7 @@ export interface IWorkbenchTarget {
 export interface IWorkbenchState extends IWorkbenchStateBase {
   /** Status of the mounted run session; undefined when no run session is mounted (edit mode). */
   readonly simulationStatus: FusedSessionStatus | undefined;
+  readonly timeLimit?: VirtualTimeLimitProps;
   readonly dirty: boolean;
   readonly tool: WorkbenchTool;
 }
@@ -143,7 +146,7 @@ export type IWorkbenchView = SharedWorkbenchView<IWorkbenchExtensionContext>;
 export type IWorkbenchToolbarItem = SharedWorkbenchToolbarItem<IWorkbenchExtensionContext>;
 export type IWorkbenchContributions = SharedWorkbenchContributions<IWorkbenchExtensionContext>;
 
-export interface IWorkbenchOptions {
+export interface IWorkbenchOptions extends IFusedTimeLimitOptions {
   readonly observability?: IFusedObservabilityOptions;
   readonly deviceStateProvider?: import('./runtime/host/device-state').IDeviceStateProvider;
   /** Caller-owned browser context, automatically resumed on document-wide user gestures. */

@@ -3,8 +3,9 @@ import type { Scene3DPathKind } from '@mica-js/document/scene-3d';
 import type { ContributionRegistry } from '../workbench/contributions/registry';
 import type { IWorkbenchToolbarItem } from '../workbench/types';
 import { Icon } from '../workbench/parts/activity-bar';
+import { VirtualTimeLimit } from '../workbench/parts/virtual-time-limit';
 import { SpeedPicker } from './speed-picker';
-import type { Scene3DWorkbenchExtensionContext } from './types';
+import type { Scene3DWorkbenchExtensionContext, Scene3DWorkbenchState } from './types';
 import type { Scene3DTool } from './viewport';
 
 export const TOOLS = [
@@ -32,6 +33,7 @@ export function Scene3DToolbar({
   followCamera,
   placing,
   paused,
+  timeLimit,
   timeScale,
   muted,
   hasStartRun,
@@ -67,6 +69,7 @@ export function Scene3DToolbar({
   readonly followCamera: boolean;
   readonly placing: boolean;
   readonly paused: boolean;
+  readonly timeLimit: Scene3DWorkbenchState['timeLimit'];
   readonly timeScale: number;
   readonly muted: boolean;
   readonly hasStartRun: boolean;
@@ -113,13 +116,14 @@ export function Scene3DToolbar({
   }, [viewRef]);
 
   const { rail, overflow } = groupSceneTools(tool, short && !running);
+  const reached = timeLimit?.phase === 'reached';
   const step = hasStartRun && hasTimeControls && (
     <button
       type="button"
       aria-label="单步"
       title="单步推进 1 步（Shift+点击 推进 10 步）"
       onClick={(event) => onStep(event.shiftKey ? 10 : 1)}
-      disabled={busy}
+      disabled={busy || reached}
     >
       <Icon name="debug-step-over" />
       {narrow && '单步'}
@@ -173,7 +177,7 @@ export function Scene3DToolbar({
                   aria-label={paused ? '继续' : '暂停'}
                   title={paused ? '继续仿真' : '暂停仿真'}
                   onClick={paused ? onResume : onPause}
-                  disabled={busy}
+                  disabled={busy || reached}
                 >
                   <Icon name={paused ? 'triangle-right' : 'debug-pause'} />
                 </button>
@@ -182,6 +186,12 @@ export function Scene3DToolbar({
               {!narrow && restart}
               {(!running || hasTimeControls) && (
                 <SpeedPicker value={timeScale} disabled={busy} onSelect={onSetTimeScale} />
+              )}
+              {running && timeLimit !== undefined && (
+                <VirtualTimeLimit
+                  maxVirtualTimePs={timeLimit.maxVirtualTimePs}
+                  phase={timeLimit.phase}
+                />
               )}
             </>
           )}

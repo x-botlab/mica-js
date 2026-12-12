@@ -76,6 +76,50 @@ await workbench.dispose();
 
 部署时把构建产物 `dist/view-environment/` 中的五个文件（`index.html`、`content.html`、`environment.js`、`environment-sw.js`、`content.js`）部署到 `viewBaseUrlTemplate` 对应目录；需要 HTTPS 或开发用的 `*.localhost` 安全上下文、独立子域名及 Service Worker 支持。宿主构建从源码消费时启用 `micaSandboxPlugins()`；发布包已内联 worker 脚本与内层 bootstrap。
 
+### 2D 与 3D 虚拟时间上限
+
+上限是本轮仿真从零开始的整数皮秒数（`@mica-js/core` 的 `TimePs`）。`undefined` 表示不限，`timePs(0)` 表示立即停止。两种文档都按 `document.instances` 读取已放置实例，`instance.device` 是 `publisher:name`，`document.dependencies[instance.device]` 是版本锁。按实例计数时不要使用依赖表的大小。
+
+2D 将以下选项传给 `createWorkbench`。每次开始和重启都传入当前运行文档，预热、暂停、继续和单步不重新计算。解析失败会中止启动。
+
+```ts
+import { toTimePs } from '@mica-js/core';
+import type { IWorkbenchOptions } from '@mica-js/editor/fused';
+
+const limits: Partial<IWorkbenchOptions> = {
+  async resolveMaxVirtualTimePs(document) {
+    return document.instances.length > 10 ? toTimePs(60, 's') : undefined;
+  },
+  onTimeLimitReached({ nowPs, maxVirtualTimePs }) {
+    console.log('仿真已到限', nowPs, maxVirtualTimePs);
+  },
+};
+```
+
+3D 在 `startRun(scene, placements)` 内用本次 `scene` 计算上限，再传入 `createScene3DCosimWorkerClient`。示例中的 `workerOptions` 包含现有的 `registry`、资源解析等选项。即便本轮不限，也要向工作台透传事件，以便重启时重新调用 `startRun`。
+
+```ts
+const maxVirtualTimePs = await resolveMaxVirtualTimePs(scene);
+const client = await createScene3DCosimWorkerClient(port, {
+  ...workerOptions,
+  document: scene,
+  placements,
+  maxVirtualTimePs,
+});
+const sub = client.onDidReachTimeLimit(({ nowPs }) => console.log('仿真已到限', nowPs));
+await client.resume();
+return {
+  ...client,
+  maxVirtualTimePs,
+  async dispose() {
+    sub.dispose();
+    await client.dispose();
+  },
+};
+```
+
+工具栏显示本轮上限，达到 90% 时提示临近。最后一步只推进剩余时间，到限时停止调度、保留模型与画面，继续和单步均无法推进。宿主每轮只收到一次到限通知；3D 客户端在本轮到限后向新订阅者回放通知和最终姿态。两种工作台均可执行 `workbench.executeCommand('simulation.restart')` 重新仿真。直接复用 3D 客户端时，`await client.reset()` 清零并沿用原上限，随后 `await client.resume()`；更改上限需创建新客户端。
+
 ### 主题与颜色 Token
 
 信息容器固定在活动栏首位。当前模式只有属性视图时，容器头部合并为“属性”及其操作，内容始终展开，保留收起整个侧栏的操作；包含器件视图时，头部显示“信息”，各视图保留自己的标题并支持折叠。最后一个展开的视图填满剩余高度，其后的折叠标题随之推到底部，保持视图顺序；空间不足时在容器内滚动。归属浮动且未打开的视图在头部显示入口。折叠、停靠和浮动均不改变可用视图的计数；属性视图固定在首位。

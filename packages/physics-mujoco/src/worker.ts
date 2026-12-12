@@ -1,3 +1,4 @@
+import type { TimePs } from '@mica-js/core';
 import { Emitter, type Event } from '@mica-js/core/lifecycle';
 import { createRpc, type RpcPort, type RpcProxy } from '@mica-js/core/rpc';
 import type { DeviceLock, DeviceRegistry, PackageFile, Value } from '@mica-js/document/fused';
@@ -24,8 +25,10 @@ import type {
 } from '@mica-js/sdk/view3d';
 import {
   createScene3DCoSimulation,
+  validateTimeLimit,
   type Scene3DBodyRef,
   type Scene3DElectricalSnapshot,
+  type Scene3DTimeLimitEvent,
 } from './cosim.js';
 import type { Scene3DElectricalWorkerConnection } from './electrical-coordinator.js';
 import { connectElectricalWorker } from './electrical-worker.js';
@@ -78,6 +81,7 @@ export interface Scene3DCosimWorkerClientOptions {
   readonly poseThrottleMs?: number;
   readonly debugTelemetry?: boolean;
   readonly timeScale?: number;
+  readonly maxVirtualTimePs?: TimePs | undefined;
   readonly resolveResource?: ResourceResolver;
   readonly readDisk?: DiskReader;
   readonly writeDisk?: DiskWriter;
@@ -92,6 +96,8 @@ export interface Scene3DCosimWorkerClient {
   readonly onDidElectricalSnapshot: Event<Scene3DElectricalSnapshot>;
   readonly onDidSensorDebugSnapshot: Event<PhysicsSensorDebugSnapshot>;
   readonly onDidFault: Event<Scene3DCosimWorkerFault>;
+  /** Replays the current run's limit immediately to late subscribers, until reset. */
+  readonly onDidReachTimeLimit: Event<Scene3DTimeLimitEvent>;
   getModel(instanceId: string): RuntimeModelClient | undefined;
   applyExternalWrench(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry(enabled: boolean): void;
@@ -240,6 +246,7 @@ export function attachScene3DCosimWorker(
   const electricalEmitter = new Emitter<Scene3DElectricalSnapshot>();
   const sensorDebugEmitter = new Emitter<PhysicsSensorDebugSnapshot>();
   const modelEventEmitter = new Emitter<RuntimeModelEvent>();
+  const limitEmitter = new Emitter<Scene3DTimeLimitEvent>();
   const faultEmitter = new Emitter<Scene3DCosimWorkerFault>();
 
   let cosim: Awaited<ReturnType<typeof createScene3DCoSimulation>> | undefined;
@@ -340,6 +347,7 @@ export function attachScene3DCosimWorker(
       const next = await createScene3DCoSimulation(
         {
           document: request.document,
+          maxVirtualTimePs: request.maxVirtualTimePs,
           registry: createRpcRegistry(hostProxy),
           loadModule,
           ...(placements === undefined ? {} : { placements }),
@@ -385,6 +393,10 @@ export function attachScene3DCosimWorker(
       stepMs = next.stepMs;
       fast = (request.document.physics?.accuracy ?? DEFAULT_SCENE_3D_PHYSICS_ACCURACY) === 'fast';
       timeScale = clampTimeScale(request.timeScale ?? 1);
+      next.onDidReachTimeLimit((event) => {
+        running = false;
+        limitEmitter.fire(event);
+      });
       poseSub = next.onDidPoseFrame((frame) => poseEmitter.fire(frame));
       electricalSub = next.onDidElectricalSnapshot((snap) => electricalEmitter.fire(snap));
       sensorDebugSub = next.onDidSensorDebugSnapshot((snap) => sensorDebugEmitter.fire(snap));
@@ -434,13 +446,13 @@ export function attachScene3DCosimWorker(
       if (cosim === undefined) throw new Error('Co-simulation has not started.');
       await stopLoop();
       const count = Math.max(1, Math.min(200, Math.round(Number.isFinite(steps) ? steps : 1)));
-      for (let i = 0; i < count; i += 1) {
+      for (let i = 0; i < count && !cosim.timeLimitReached; i += 1) {
         await cosim.step();
       }
     },
     async resume() {
       if (cosim === undefined) throw new Error('Co-simulation has not started.');
-      if (running) return;
+      if (running || cosim.timeLimitReached) return;
       running = true;
       accumulatorMs = stepMs;
       lastNow = performance.now();
@@ -466,7 +478,12 @@ export function attachScene3DCosimWorker(
       electricalEmitter.dispose();
       sensorDebugEmitter.dispose();
       modelEventEmitter.dispose();
+      limitEmitter.dispose();
       faultEmitter.dispose();
+    },
+    onDidReachTimeLimit: (listener) => {
+      const sub = limitEmitter.event(listener);
+      return () => sub.dispose();
     },
     onDidPoseFrame: (listener) => {
       const sub = poseEmitter.event(listener);
@@ -538,6 +555,7 @@ export function attachScene3DCosimWorker(
     electricalEmitter.dispose();
     sensorDebugEmitter.dispose();
     modelEventEmitter.dispose();
+    limitEmitter.dispose();
     faultEmitter.dispose();
     rpc.dispose();
   };
@@ -550,6 +568,7 @@ export async function createScene3DCosimWorkerClient(
   port: RpcPort,
   options: Scene3DCosimWorkerClientOptions,
 ): Promise<Scene3DCosimWorkerClient> {
+  validateTimeLimit(options.maxVirtualTimePs);
   const rpc = createRpc(port);
   const openCache = new Map<string, Awaited<ReturnType<DeviceRegistry['open']>>>();
   const lockKey = (lock: DeviceLock) => `${lock.id}@${lock.version}:${lock.integrity}`;
@@ -644,8 +663,18 @@ export async function createScene3DCosimWorkerClient(
   const sensorDebugEmitter = new Emitter<PhysicsSensorDebugSnapshot>();
   const faultEmitter = new Emitter<Scene3DCosimWorkerFault>();
   const eventEmitters = new Map<string, Map<string, Emitter<ModelEvent<Value>>>>();
+  const limitEmitter = new Emitter<Scene3DTimeLimitEvent>();
+  let reachedLimit: Scene3DTimeLimitEvent | undefined;
+  const limitUnsub = proxy.onDidReachTimeLimit((event) => {
+    reachedLimit = event;
+    limitEmitter.fire(event);
+  });
 
-  const poseUnsub = proxy.onDidPoseFrame((frame) => poseEmitter.fire(frame));
+  let latestPose: PhysicsWorldPoseFrame | undefined;
+  const poseUnsub = proxy.onDidPoseFrame((frame) => {
+    if (options.maxVirtualTimePs !== undefined) latestPose = frame;
+    poseEmitter.fire(frame);
+  });
   const electricalUnsub = proxy.onDidElectricalSnapshot((snap) => electricalEmitter.fire(snap));
   const sensorDebugUnsub = proxy.onDidSensorDebugSnapshot((snap) => sensorDebugEmitter.fire(snap));
   const faultUnsub = proxy.onDidFault((fault) => faultEmitter.fire(fault));
@@ -665,6 +694,7 @@ export async function createScene3DCosimWorkerClient(
   try {
     const started = await proxy.start({
       document: options.document,
+      maxVirtualTimePs: options.maxVirtualTimePs,
       ...(options.placements === undefined ? {} : { placements: [...options.placements.values()] }),
       ...(options.wasmUrl === undefined ? {} : { wasmUrl: options.wasmUrl }),
       ...(options.simulationSeed === undefined ? {} : { simulationSeed: options.simulationSeed }),
@@ -702,10 +732,19 @@ export async function createScene3DCosimWorkerClient(
     return {
       bodyOrder: started.bodyOrder,
       initialFrame: started.initialFrame,
-      onDidPoseFrame: poseEmitter.event,
+      onDidPoseFrame(listener, thisArgs, disposables) {
+        const sub = poseEmitter.event(listener, thisArgs, disposables);
+        if (!disposed && reachedLimit && latestPose) listener.call(thisArgs, latestPose);
+        return sub;
+      },
       onDidElectricalSnapshot: electricalEmitter.event,
       onDidSensorDebugSnapshot: sensorDebugEmitter.event,
       onDidFault: faultEmitter.event,
+      onDidReachTimeLimit(listener, thisArgs, disposables) {
+        const sub = limitEmitter.event(listener, thisArgs, disposables);
+        if (!disposed && reachedLimit !== undefined) listener.call(thisArgs, reachedLimit);
+        return sub;
+      },
       getModel: (instanceId) => models.get(instanceId),
       applyExternalWrench(wrench) {
         if (disposed) return;
@@ -730,7 +769,10 @@ export async function createScene3DCosimWorkerClient(
         if (disposed) return;
         void proxy.setTimeScale(scale).catch((cause) => faultEmitter.fire(asFault(cause)));
       },
-      reset: () => proxy.reset(),
+      async reset() {
+        await proxy.reset();
+        reachedLimit = undefined;
+      },
       async dispose() {
         if (disposed) return;
         disposed = true;
@@ -743,6 +785,8 @@ export async function createScene3DCosimWorkerClient(
           electricalUnsub();
           sensorDebugUnsub();
           faultUnsub();
+          limitUnsub();
+          limitEmitter.dispose();
           modelUnsub();
           hostReg.dispose();
           for (const inst of eventEmitters.values()) {
@@ -762,6 +806,8 @@ export async function createScene3DCosimWorkerClient(
     electricalUnsub();
     sensorDebugUnsub();
     faultUnsub();
+    limitUnsub();
+    limitEmitter.dispose();
     modelUnsub();
     hostReg.dispose();
     poseEmitter.dispose();

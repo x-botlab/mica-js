@@ -136,6 +136,7 @@ interface ContinuousRun {
 
 interface Session {
   readonly runtime: HeadlessRuntime;
+  readonly maxVirtualTimePs: TimePs | undefined;
   readonly subscriptions: Disposable[];
   readonly step: TimePs;
   readonly pacing: FusedSimulationPacing;
@@ -493,10 +494,16 @@ export function startFusedSimulationGuest(
   }
 
   function setState(next: IFusedSessionState, boot?: IFusedBootCompletion): void {
-    if (boot === undefined && next.status === state.status && next.simTime === state.simTime)
+    const maxVirtualTimePs = session?.maxVirtualTimePs;
+    if (
+      boot === undefined &&
+      next.status === state.status &&
+      next.simTime === state.simTime &&
+      state.maxVirtualTimePs === maxVirtualTimePs
+    )
       return;
-    state = next;
-    states.fire({ state: next, boot });
+    state = maxVirtualTimePs === undefined ? next : { ...next, maxVirtualTimePs };
+    states.fire({ state, boot });
   }
 
   function assertOpen(): void {
@@ -1006,6 +1013,7 @@ export function startFusedSimulationGuest(
         registry: verifiedRegistry(request.observation),
         loadModule,
         step,
+        maxVirtualTimePs: request.maxVirtualTimePs,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
         ...(request.wasmShards === undefined ? {} : { wasmShards: request.wasmShards }),
         resolveResource,
@@ -1043,6 +1051,7 @@ export function startFusedSimulationGuest(
     sessionToken = token;
     const adopted: Session = {
       runtime: created,
+      maxVirtualTimePs: request.maxVirtualTimePs,
       step,
       pacing: pacing ?? 'unlimited',
       warmup: warmupProgress,
@@ -1053,8 +1062,12 @@ export function startFusedSimulationGuest(
         created.onDidChangeState((next) => {
           if (sessionToken !== token) return;
           // The SDK stays paused between explicit steps. A continuous run publishes once per slice.
-          if (next.status === 'paused' && adopted.run !== undefined) return;
-          const boot = stopRun(adopted, next.status === 'faulted' ? 'failure' : 'cancelled');
+          const reached = next.status === 'paused' && next.simTime === adopted.maxVirtualTimePs;
+          if (next.status === 'paused' && adopted.run !== undefined && !reached) return;
+          const boot = stopRun(
+            adopted,
+            reached ? 'success' : next.status === 'faulted' ? 'failure' : 'cancelled',
+          );
           setState(next, boot);
         }),
         created.debug.onDidStop((stopEvent) => {
@@ -1111,6 +1124,7 @@ export function startFusedSimulationGuest(
     }
     if (target.run !== undefined) return;
     const current = target.runtime.getState();
+    if (current.simTime === target.maxVirtualTimePs) return;
     if (current.status === 'faulted') {
       throw toWireFailure(
         new FusedBridgeError(
@@ -1204,7 +1218,10 @@ export function startFusedSimulationGuest(
   function scheduleSlice(target: Session, run: ContinuousRun, lastStartedAt: number): void {
     let delay = 0;
     if (target.pacing === 'realtime') {
-      const nextPs = target.runtime.getState().simTime + target.step;
+      const nextPs = Math.min(
+        target.runtime.getState().simTime + target.step,
+        target.maxVirtualTimePs ?? Infinity,
+      );
       const due = run.wallStartMs + (nextPs - run.simStartPs) / PS_PER_MS;
       // One browser timer can cover many fixed steps, including the default 10 µs steps.
       delay = Math.max(0, Math.ceil(Math.max(due, lastStartedAt + SLICE_MS) - performance.now()));
@@ -1233,7 +1250,12 @@ export function startFusedSimulationGuest(
     }
     let simTime: number = from;
     try {
-      for (let step = 0; step < MAX_STEPS_PER_SLICE && simTime + target.step <= limit; step++) {
+      for (
+        let step = 0;
+        step < MAX_STEPS_PER_SLICE &&
+        Math.min(simTime + target.step, target.maxVirtualTimePs ?? Infinity) <= limit;
+        step++
+      ) {
         if (target.run !== run) return;
         await target.runtime.step();
         simTime = target.runtime.getState().simTime;
@@ -1251,7 +1273,7 @@ export function startFusedSimulationGuest(
 
   function stopRun(
     target: Session,
-    outcome: 'failure' | 'cancelled' = 'cancelled',
+    outcome: FusedStartupOutcome = 'cancelled',
   ): IFusedBootCompletion | undefined {
     const run = target.run;
     target.run = undefined;

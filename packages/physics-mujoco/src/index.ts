@@ -4,6 +4,7 @@ export {
   type Scene3DBodyRef,
   type Scene3DCoSimulation,
   type Scene3DCoSimulationOptions,
+  type Scene3DTimeLimitEvent,
   type Scene3DElectricalFault,
   type Scene3DElectricalPinState,
   type Scene3DElectricalSnapshot,
