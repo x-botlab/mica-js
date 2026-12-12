@@ -78,6 +78,7 @@ import {
 } from './artifacts.js';
 import {
   buildEntryChains,
+  chainOverflowsShard,
   compileResidentShard,
   emitStats,
   ensureWasmSession,
@@ -2265,7 +2266,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
       const instruction = record.instruction;
       if (instruction !== undefined && !this.sharedRoutes.has(pc)) entries.push(instruction);
     }
-    syncResidentShards(this.state, entries, this.shardSize);
+    syncResidentShards(this.state, entries, this.shardSize, this.binding);
     try {
       this.compileShards();
     } catch (error) {
@@ -2857,17 +2858,14 @@ export class DirectJitSessionImpl implements DirectJitSession {
   private appendPending(pending: Instruction[]): void {
     if (!pending.length) return;
     pending.sort((left, right) => left.pcValue - right.pcValue);
+    const shardSize = this.shardSize;
     const chains = buildEntryChains(pending);
     for (const chain of chains) {
-      const chainSize = chain.reduce((sum, entry) => sum + entry.residentSize, 0);
       const tail = this.state.shards[this.state.shards.length - 1];
       if (
         tail !== undefined &&
         tail.entries.length > 0 &&
-        (tail.sealed === true ||
-          (chain.length <= this.shardSize &&
-            chainSize <= SHARD_CODE_BUDGET &&
-            tail.sourceSize + chainSize > SHARD_CODE_BUDGET))
+        (tail.sealed === true || chainOverflowsShard(tail, chain, shardSize, this.binding))
       ) {
         this.newShard();
       }
@@ -2875,7 +2873,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
         let shard = this.state.shards[this.state.shards.length - 1];
         if (
           shard === undefined ||
-          (shard.entries.length > 0 && !shardCanAccept(shard, entry, this.shardSize))
+          (shard.entries.length > 0 && !shardCanAccept(shard, entry, shardSize, this.binding))
         ) {
           shard = this.newShard();
         }
@@ -2895,6 +2893,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
       sourceSize: 0,
       maxSlots: 0,
       resumable: false,
+      hasDynamicDuration: false,
       functions: undefined,
       signature: undefined,
       dirty: true,
@@ -3021,7 +3020,7 @@ export class DirectJitSessionImpl implements DirectJitSession {
     const entries: Instruction[] = [];
     for (const record of this.state.entries.values())
       if (record.instruction !== undefined) entries.push(record.instruction);
-    syncResidentShards(this.state, entries, this.shardSize);
+    syncResidentShards(this.state, entries, this.shardSize, this.binding);
     this.compileShards();
     this.routes.clear();
     this.wasmPcMap.clear();

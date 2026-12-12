@@ -3433,6 +3433,43 @@ test('resident shards rebuild only the open tail and keep closed functions reusa
   assert.deepEqual(run(expanded), expected);
 });
 
+test('JS host shards keep a dynamic timing chain together within the smaller budget', () => {
+  const marker = 'x'.repeat(3300);
+  const block = (pc, nextPc, dynamic) => {
+    const b = builder();
+    const text = b.value(
+      { kind: 'constant', constant: { kind: 'string', value: marker } },
+      'string',
+    );
+    b.write('marker', text);
+    b.operations.push({ kind: 'elapse', duration: dynamic ? b.read('offset') : b.constant(1) });
+    b.write('x', b.binary('add', b.read('x'), b.constant(1)));
+    return b.instruction(pc, nextPc);
+  };
+  const options = { ...binding, host: true, split: true };
+  const instructions = [block(0, 3, true), block(1, 2, false), block(2, 3, true)];
+  const cache = compileDirectJit.createCache();
+  const session = compileDirectJit.createSession(options, cache);
+  session.add(instructions.slice(0, 1));
+  session.add(instructions.slice(1));
+  assert.equal(session.stats().shards, 2);
+  assert.equal(session.stats().reusedShards, 1, 'the whole chain starts in a fresh shard');
+
+  const f = frame(session, [1, 0, 0, true, 2, 0]);
+  assert.equal(session.run(f, 2), 'deadline');
+  assert.equal(f.due, 3);
+  assert.notEqual(f.resume, 0);
+  assert.equal(session.run(f, 4), 'untranslated');
+  assert.deepEqual([f.time, f.states[1], f.states[5]], [3, 2, marker]);
+
+  const full = (blocks, settings) =>
+    compileDirectJit(blocks, { ...options, ...settings }, compileDirectJit.createCache()).shards;
+  assert.equal(full(instructions), 2);
+  assert.equal(full(instructions, { host: false }), 1);
+  assert.equal(full(instructions, { wasmShards: true }), 1);
+  assert.equal(full([block(0, 3, false), instructions[1], block(2, 3, false)]), 1);
+});
+
 test('resident delay-guard changes rebuild only the affected shard', () => {
   const cache = compileDirectJit.createCache();
   const first = scalarLoop()[0];

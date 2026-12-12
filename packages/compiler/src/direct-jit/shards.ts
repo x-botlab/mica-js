@@ -279,24 +279,61 @@ export function sameInstructions(
 
 export function refreshShard(shard: ResidentShard): void {
   shard.entries.sort((left, right) => left.pcValue - right.pcValue);
-  shard.sourceSize = shard.entries.reduce((sum, entry) => sum + entry.residentSize, 0);
+  let sourceSize = 0;
   let maxSlots = 0;
+  let resumable = false;
+  let hasDynamicDuration = false;
   for (const entry of shard.entries) {
+    sourceSize += entry.residentSize;
     if (entry.slots.length > maxSlots) maxSlots = entry.slots.length;
+    resumable ||= entry.duration !== undefined;
+    hasDynamicDuration ||= entry.dynamicDuration;
   }
+  shard.sourceSize = sourceSize;
   shard.maxSlots = maxSlots;
-  shard.resumable = shard.entries.some((entry) => entry.duration !== undefined);
+  shard.resumable = resumable;
+  shard.hasDynamicDuration = hasDynamicDuration;
+}
+
+/** Smaller JS host shards limit the code reoptimized when a cold timing branch is first taken. */
+function residentShardCodeBudget(binding: DirectJitBinding, hasDynamicDuration: boolean): number {
+  return hasDynamicDuration && binding.host === true && binding.wasmShards !== true
+    ? 8_000
+    : SHARD_CODE_BUDGET;
 }
 
 export function shardCanAccept(
   shard: ResidentShard,
   entry: Instruction,
   shardSize: number,
+  binding: DirectJitBinding,
 ): boolean {
   return (
     shard.sealed !== true &&
     shard.entries.length < shardSize &&
-    shard.sourceSize + entry.residentSize <= SHARD_CODE_BUDGET
+    shard.sourceSize + entry.residentSize <=
+      residentShardCodeBudget(binding, shard.hasDynamicDuration || entry.dynamicDuration)
+  );
+}
+
+/** Start a fresh shard for a chain that fits the budget by itself but would overflow the tail. */
+export function chainOverflowsShard(
+  shard: ResidentShard,
+  chain: readonly Instruction[],
+  shardSize: number,
+  binding: DirectJitBinding,
+): boolean {
+  if (chain.length > shardSize) return false;
+  let chainSize = 0;
+  let hasDynamicDuration = false;
+  for (const entry of chain) {
+    chainSize += entry.residentSize;
+    hasDynamicDuration ||= entry.dynamicDuration;
+  }
+  return (
+    chainSize <= residentShardCodeBudget(binding, hasDynamicDuration) &&
+    shard.sourceSize + chainSize >
+      residentShardCodeBudget(binding, shard.hasDynamicDuration || hasDynamicDuration)
   );
 }
 
@@ -381,6 +418,7 @@ export function syncResidentShards(
   state: DirectJitCacheState,
   entries: readonly Instruction[],
   shardSize: number,
+  binding: DirectJitBinding,
 ): void {
   const active = new Map(entries.map((entry) => [entry.pcValue, entry]));
   const owners = new Map<number, ResidentShard>();
@@ -417,16 +455,11 @@ export function syncResidentShards(
     .sort((left, right) => left.pcValue - right.pcValue);
   const chains = buildEntryChains(pending);
   for (const chain of chains) {
-    const chainSize = chain.reduce((sum, entry) => sum + entry.residentSize, 0);
     let tail = state.shards[state.shards.length - 1];
-    // Keep a connected control-flow chain together when it fits in one fresh shard budget
-    // but would be split across the remaining byte budget of the current tail shard.
     if (
       tail !== undefined &&
       tail.entries.length > 0 &&
-      chain.length <= shardSize &&
-      chainSize <= SHARD_CODE_BUDGET &&
-      tail.sourceSize + chainSize > SHARD_CODE_BUDGET
+      chainOverflowsShard(tail, chain, shardSize, binding)
     ) {
       tail = {
         id: state.nextShard++,
@@ -434,6 +467,7 @@ export function syncResidentShards(
         sourceSize: 0,
         maxSlots: 0,
         resumable: false,
+        hasDynamicDuration: false,
         functions: undefined,
         signature: undefined,
         dirty: true,
@@ -442,13 +476,14 @@ export function syncResidentShards(
     }
     for (const entry of chain) {
       let shard = state.shards[state.shards.length - 1];
-      if (shard === undefined || !shardCanAccept(shard, entry, shardSize)) {
+      if (shard === undefined || !shardCanAccept(shard, entry, shardSize, binding)) {
         shard = {
           id: state.nextShard++,
           entries: [],
           sourceSize: 0,
           maxSlots: 0,
           resumable: false,
+          hasDynamicDuration: false,
           functions: undefined,
           signature: undefined,
           dirty: true,
@@ -1162,7 +1197,7 @@ export function residentProgram(
   artifact: ArtifactCacheState,
   context: ArtifactBindingContext,
 ): DirectJitProgram | undefined {
-  syncResidentShards(state, entries, shardSize);
+  syncResidentShards(state, entries, shardSize, binding);
   if (!state.shards.length) return undefined;
   const wasmSession = ensureWasmSession(state, binding);
   for (const shard of state.shards) {

@@ -368,11 +368,8 @@ export class Instance {
   >();
   /** 按 memory 维护的代码代际；只有 code region 内写入才递增。 */
   private readonly codeVersions = new Map<string, number>();
-  /**
-   * Every memory name any attached JIT binds as a code region. A write outside this set
-   * cannot affect a JIT, so the store path skips the region scans entirely.
-   */
-  readonly codeMemories = new Set<string>();
+  /** Registered JITs per code memory, in attachment order, with their widest physical range. */
+  readonly codeMemories = new Map<string, { readonly jit: Jit; readonly size: number }[]>();
   private readonly directMemoryMasks: {
     readonly names: readonly string[];
     readonly mask: Uint8Array;
@@ -1033,20 +1030,12 @@ export class Instance {
     return this.codeVersions.get(name) ?? 0;
   }
   private intersectsCodeRegion(
-    region: JitCodeRegion,
+    regionSize: number,
     offset: number | undefined,
     size: number | undefined,
   ): boolean {
     if (offset === undefined || size === undefined) return true;
-    return offset < region.size && offset + size > 0;
-  }
-  private hasCodeRegion(name: string, offset?: number, size?: number): boolean {
-    for (const jit of this.jits) {
-      if (!jit.active) continue;
-      for (const region of jit.codeRegions)
-        if (region.memory === name && this.intersectsCodeRegion(region, offset, size)) return true;
-    }
-    return false;
+    return offset < regionSize && offset + size > 0;
   }
   private addMetadataChange(state: JitMetadataRegion, change: JitCodeChange): void {
     const pending = state.pending;
@@ -1082,7 +1071,7 @@ export class Instance {
         // that alias's logical window; changes still carry only the actual write range.
         state.dirty = true;
       }
-      if (!this.intersectsCodeRegion(region, offset, size)) continue;
+      if (!this.intersectsCodeRegion(region.size, offset, size)) continue;
       state.dirty = true;
       const start = offset === undefined ? 0 : Math.max(0, offset);
       const end = offset === undefined ? region.size : Math.min(region.size, offset + (size ?? 0));
@@ -1107,21 +1096,24 @@ export class Instance {
     size?: number,
   ): void {
     this.board.invalidate(slot);
-    if (!this.isWasmBridgeTarget && slot.subscribers.size === 0 && !this.codeMemories.has(name)) {
-      this.board.noteDirectNonTargetBump();
+    const bindings = this.codeMemories.get(name);
+    if (bindings === undefined) {
+      if (!this.isWasmBridgeTarget && slot.subscribers.size === 0)
+        this.board.noteDirectNonTargetBump();
+      return;
     }
-    // Data memories are never bound as code, so no JIT region, cache or metadata can care.
-    if (!this.codeMemories.has(name)) return;
-    if (this.hasCodeRegion(name, offset, size))
-      this.codeVersions.set(name, this.codeVersion(name) + 1);
-    for (const jit of this.jits) {
-      let affected = false;
-      for (const region of jit.codeRegions)
-        if (region.memory === name && this.intersectsCodeRegion(region, offset, size)) {
-          affected = true;
-          break;
-        }
-      if (!affected) continue;
+    // Bump once for live code before invalidating registrations in attachment order.
+    for (let index = 0; index < bindings.length; index++) {
+      const binding = bindings[index]!;
+      if (binding.jit.active && this.intersectsCodeRegion(binding.size, offset, size)) {
+        this.codeVersions.set(name, this.codeVersion(name) + 1);
+        break;
+      }
+    }
+    for (let index = 0; index < bindings.length; index++) {
+      const binding = bindings[index]!;
+      if (!this.intersectsCodeRegion(binding.size, offset, size)) continue;
+      const { jit } = binding;
       this.markMetadataChanged(jit, name, offset, size);
       if (jit.options.code === name) {
         // Primary code keeps the exact legacy invalidation and active-instruction contract.
@@ -2272,7 +2264,16 @@ export class Instance {
     jitRef.current = jit;
     this.jits.push(jit);
     this.board.jits.push(jit);
-    for (const region of jit.codeRegions) this.codeMemories.add(region.memory);
+    // Every alias starts at physical offset zero, so their union is the widest range.
+    const codeSizes = new Map<string, number>();
+    for (const { memory, size } of jit.codeRegions)
+      codeSizes.set(memory, Math.max(codeSizes.get(memory) ?? 0, size));
+    for (const [memory, size] of codeSizes) {
+      const bindings = this.codeMemories.get(memory);
+      const binding = { jit, size };
+      if (bindings === undefined) this.codeMemories.set(memory, [binding]);
+      else bindings.push(binding);
+    }
     for (const entry of this.directMemoryMasks) {
       for (let i = 0; i < entry.names.length; i++) {
         const mem = entry.names[i];
