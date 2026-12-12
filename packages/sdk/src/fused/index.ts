@@ -122,6 +122,7 @@ export {
   FAT32_MIN_IMAGE_BYTES,
   FAT32_SECTOR_SIZE,
   Fat32Error,
+  exportFat32Zip,
   formatFat32Image,
   openFat32Volume,
   validateFat32Image,

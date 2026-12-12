@@ -32,6 +32,7 @@ import {
   type View3DSession,
 } from '@mica-js/sdk/view3d';
 import { ActivityBarPart, Icon } from '../workbench/parts/activity-bar';
+import { SimulationLoadingOverlay } from '../workbench/parts/simulation-loading-overlay';
 import {
   DeviceHtmlViewsPart,
   FloatingHtmlViewsPart,
@@ -78,7 +79,7 @@ import { ObjectTree } from './object-tree';
 import { ScenePathPanel } from './path-panel';
 import { ScenePhysicsPanel } from './physics-panel';
 import type { PlacementKind } from './placement';
-import { PoseFields, PropertyField } from './property-fields';
+import { InspectorGroup, PoseFields, PropertyField } from './property-fields';
 import { Scene3DToolbar, type RunTool } from './toolbar';
 import { SceneDebugPanel } from './debug-panel';
 import {
@@ -277,7 +278,9 @@ export async function createScene3DWorkbench(
   let previewSession: View3DSession<RenderScene> | undefined;
   let disposed = false;
   let busy = false;
+  let simulationTransition: Scene3DWorkbenchState['simulationTransition'];
   const readOnly = Boolean(options.readOnly);
+  let followCamera = false;
   let currentTheme: IWorkbenchTheme = normalizeTheme(options.theme);
   let selectedIds: readonly string[] = Object.freeze([]);
   let activeContainer: string | undefined;
@@ -287,6 +290,7 @@ export async function createScene3DWorkbench(
   let handlers: CommandHandlers = {};
 
   function requireEditable() {
+    if (followCamera) throw new Error('跟随模式下不可编辑场景');
     if (readOnly) throw new Error('只读模式下不可编辑场景');
   }
 
@@ -294,9 +298,11 @@ export async function createScene3DWorkbench(
     return Object.freeze({
       mode: activeRun === undefined ? 'edit' : 'run',
       busy,
-      readOnly,
-      canUndo: session.canUndo,
-      canRedo: session.canRedo,
+      ...(simulationTransition && { simulationTransition }),
+      readOnly: readOnly || followCamera,
+      followCamera,
+      canUndo: !followCamera && session.canUndo,
+      canRedo: !followCamera && session.canRedo,
       activeContainer,
       tool,
       placing,
@@ -312,7 +318,7 @@ export async function createScene3DWorkbench(
     state = readState();
     keys.mode.set(state.mode);
     keys.busy.set(state.busy);
-    keys.editable.set(!readOnly && state.mode === 'edit' && !state.busy);
+    keys.editable.set(!state.readOnly && state.mode === 'edit' && !state.busy);
     keys.undo.set(state.canUndo);
     keys.redo.set(state.canRedo);
     keys.selection.set(selectionCount);
@@ -365,14 +371,19 @@ export async function createScene3DWorkbench(
     contentChanged.fire(document);
   });
 
-  async function perform(operation: () => Promise<void>) {
+  async function perform(
+    operation: () => Promise<void>,
+    transition?: Scene3DWorkbenchState['simulationTransition'],
+  ) {
     if (disposed) throw new Error('工作台已关闭');
     if (busy) throw new Error('工作台正在处理另一项操作');
     busy = true;
+    simulationTransition = transition;
     try {
       publishState();
       await operation();
     } finally {
+      simulationTransition = undefined;
       busy = false;
       if (!disposed) publishState();
     }
@@ -527,9 +538,9 @@ export async function createScene3DWorkbench(
       document,
       createRenderScene: () => new RenderScene(() => invalidate?.()),
     });
-    if (disposed) {
+    if (disposed || followCamera) {
       preview.dispose();
-      throw new Error('工作台已关闭');
+      throw new Error(disposed ? '工作台已关闭' : '跟随模式下不可放置器件');
     }
     previewSession = preview;
     preview.renderScene.makeTranslucent();
@@ -591,9 +602,9 @@ export async function createScene3DWorkbench(
     'document.save': () => {
       session.save();
     },
-    'simulation.start': () => perform(() => start(false)),
-    'simulation.stop': () => perform(stop),
-    'simulation.restart': () => perform(() => start(true)),
+    'simulation.start': () => perform(() => start(false), 'starting'),
+    'simulation.stop': () => perform(stop, 'stopping'),
+    'simulation.restart': () => perform(() => start(true), 'restarting'),
     'simulation.pause': () => perform(pauseRun),
     'simulation.resume': () => perform(resumeRun),
     'simulation.step': (params) => {
@@ -1007,8 +1018,6 @@ export async function createScene3DWorkbench(
         getTheme: () => currentTheme,
         onDidChangeTheme: themeChanged.event,
         perform,
-        start,
-        stop,
         pause: pauseRun,
         resume: resumeRun,
         step: stepRun,
@@ -1019,6 +1028,10 @@ export async function createScene3DWorkbench(
         readDiskOption,
         loadPreview,
         releasePreview,
+        toggleFollow() {
+          followCamera = !followCamera;
+          publishState();
+        },
         openContainer,
         syncContext,
         runCommand: (id, params) =>
@@ -1087,8 +1100,6 @@ function Workbench({
   readonly controls: Pick<Scene3DWorkbench, 'getState' | 'onDidChangeState' | 'getTheme'> & {
     onDidChangeTheme: Event<void>;
     perform(operation: () => Promise<void>): Promise<void>;
-    start(restart: boolean): Promise<void>;
-    stop(): Promise<void>;
     pause(): Promise<void>;
     resume(): Promise<void>;
     step(steps?: number): Promise<void>;
@@ -1099,6 +1110,7 @@ function Workbench({
     readonly readDiskOption: DiskReader | undefined;
     loadPreview(document: Scene3DDocument): Promise<RenderScene>;
     releasePreview(): void;
+    toggleFollow(): void;
     openContainer(id: string | undefined): void;
     runCommand(id: string, params?: unknown): Promise<unknown>;
     syncContext(next: {
@@ -1155,8 +1167,6 @@ function Workbench({
   const [cameraFrames, setCameraFrames] = useState<
     ReadonlyMap<string, PhysicsSensorDebugCameraFrame>
   >(() => new Map());
-  const [camera, setCamera] = useState<Scene3DCamera>('perspective');
-  const [followCamera, setFollowCamera] = useState(false);
   const [draftPose, setDraftPose] = useState<Scene3DPose>();
   const [placement, setPlacement] = useState<
     | {
@@ -1209,7 +1219,7 @@ function Workbench({
     const sub = controls.onDidChangeState(notify);
     return () => sub.dispose();
   }, controls.getState);
-  const { busy, mode, readOnly, activeContainer, paused, timeScale, muted } = state;
+  const { busy, mode, readOnly, followCamera, activeContainer, paused, timeScale, muted } = state;
   const running = mode === 'run';
   const hasWrench = running && controls.hasWrench();
   const hasElectricalProbe = running && controls.hasElectricalProbe();
@@ -1361,6 +1371,11 @@ function Workbench({
   };
   const reportRef = useRef(report);
   reportRef.current = report;
+
+  function switchSimulation(id: 'simulation.start' | 'simulation.stop' | 'simulation.restart') {
+    setError(undefined);
+    void controls.runCommand(id).catch(report);
+  }
 
   function action(operation: () => Promise<void>) {
     setError(undefined);
@@ -1719,13 +1734,15 @@ function Workbench({
     groundAssetRevision,
   ]);
   const placing = placement?.base === document ? placement : undefined;
+  const deviceDisabled = disabled || placing !== undefined;
   useLayoutEffect(() => {
     if (placing && panelLayout !== 'inline') controls.openContainer(undefined);
   }, [placing, panelLayout]);
+  const viewportTool = running ? 'select' : followCamera ? undefined : readOnly ? 'select' : tool;
   useLayoutEffect(() => {
     viewport.current?.setScene(scene, document.connections, sceneStructure);
-    viewport.current?.setSelection(activeId, running || readOnly ? 'select' : tool);
-  }, [scene, sceneStructure, activeId, running, readOnly, tool, document.connections]);
+    viewport.current?.setSelection(activeId, viewportTool);
+  }, [scene, sceneStructure, activeId, viewportTool, document.connections]);
   useLayoutEffect(() => {
     viewport.current?.setWiring(pendingWire, selectedWire);
   }, [pendingWire, selectedWire, scene, sceneStructure]);
@@ -2390,8 +2407,16 @@ function Workbench({
   });
 
   function setView(next: Scene3DCamera) {
-    setCamera(next);
     viewport.current?.setView(next);
+  }
+
+  function toggleFollow() {
+    if (!followCamera) {
+      if (placing !== undefined) cancelPlacement();
+      setTool('select');
+      setSelectedPathId(undefined);
+    }
+    controls.toggleFollow();
   }
 
   const themeInput = useSyncExternalStore((notify) => {
@@ -2595,6 +2620,7 @@ function Workbench({
     <section
       ref={sectionRef}
       className="mica-scene3d mica-wb-shell"
+      data-appearance={theme.appearance}
       style={themeStyle(theme)}
       aria-label="3D 工作台"
       onKeyDown={(event) => {
@@ -2624,7 +2650,10 @@ function Workbench({
           const inField =
             target instanceof HTMLElement &&
             (target.matches('input,textarea,select') || target.isContentEditable);
-          if (!inField) {
+          if (
+            !inField &&
+            !(target instanceof HTMLElement && target.closest('.mica-scene3d-device'))
+          ) {
             if (event.key === 'Enter' && pathDraftCount >= 2) {
               event.preventDefault();
               viewport.current?.finishPathDraft(false);
@@ -2661,6 +2690,13 @@ function Workbench({
           )
             return;
           event.preventDefault();
+          for (
+            let group = nameInput.current.closest('details');
+            group;
+            group = group.parentElement?.closest('details') ?? null
+          ) {
+            group.open = true;
+          }
           nameInput.current.focus();
           nameInput.current.select();
           return;
@@ -2703,6 +2739,7 @@ function Workbench({
             running={running}
             busy={busy}
             readOnly={readOnly}
+            followCamera={followCamera}
             placing={placing !== undefined}
             paused={paused}
             timeScale={timeScale}
@@ -2719,9 +2756,9 @@ function Workbench({
             extraItems={toolbarExtraItems}
             registry={registry}
             context={context}
-            onStart={() => action(() => controls.start(false))}
-            onStop={() => action(controls.stop)}
-            onRestart={() => action(() => controls.start(true))}
+            onStart={() => switchSimulation('simulation.start')}
+            onStop={() => switchSimulation('simulation.stop')}
+            onRestart={() => switchSimulation('simulation.restart')}
             onPause={() => action(controls.pause)}
             onResume={() => action(controls.resume)}
             onStep={(steps) => action(() => controls.step(steps))}
@@ -2812,12 +2849,12 @@ function Workbench({
             simTimeMs={stats.simTimeMs}
             running={running}
             paused={paused}
-            camera={camera}
             followCamera={followCamera}
             onSetView={setView}
             onFit={() => viewport.current?.fit()}
-            onToggleFollow={() => setFollowCamera((current) => !current)}
+            onToggleFollow={toggleFollow}
           />
+          <SimulationLoadingOverlay phase={state.simulationTransition} />
         </div>
         {activeContainer !== undefined && (
           <SceneSidebar
@@ -2962,60 +2999,48 @@ function Workbench({
                             />
                           )
                         ) : (
-                          <>
-                            <label className="mica-scene3d-name">
-                              <span>名称</span>
-                              <input
-                                key={`${activeId}:${selected?.name ?? ''}`}
-                                ref={nameInput}
-                                type="text"
-                                aria-label="器件名称"
-                                defaultValue={selected?.name ?? ''}
-                                placeholder={manifest?.displayName ?? activeId}
-                                maxLength={SCENE_NAME_MAX_LENGTH}
-                                disabled={disabled || placing !== undefined}
-                                onKeyDown={(event) => {
-                                  if (event.key === 'Enter') {
-                                    event.preventDefault();
-                                    event.currentTarget.blur();
-                                  } else if (event.key === 'Escape') {
-                                    event.preventDefault();
-                                    event.currentTarget.value = selected?.name ?? '';
-                                    event.currentTarget.blur();
-                                  }
-                                }}
-                                onBlur={(event) => {
-                                  const input = event.currentTarget;
-                                  const value = input.value;
-                                  if (value === (selected?.name ?? '')) return;
-                                  setError(undefined);
-                                  void controls
-                                    .runCommand('scene3d.rename', {
-                                      instanceId: activeId,
-                                      name: value,
-                                    })
-                                    .catch((cause: unknown) => {
-                                      input.value = selected?.name ?? '';
-                                      report(cause);
-                                    });
-                                }}
-                              />
-                            </label>
-                            <fieldset disabled={disabled || placing !== undefined}>
-                              <legend>
-                                {running
-                                  ? '实时世界位姿'
-                                  : mounted === undefined
-                                    ? '世界位姿'
-                                    : '局部位姿'}
-                              </legend>
-                              <PoseFields
-                                value={running ? (livePose ?? pose) : pose}
-                                readOnly={running}
-                                onChange={(next) => transform(activeId, next, true)}
-                              />
-                            </fieldset>
-                            <div className="mica-scene3d-mount-target">
+                          <div className="mica-scene3d-device">
+                            <InspectorGroup title="基本信息" icon="circuit-board">
+                              <label className="mica-scene3d-device-row">
+                                <span>名称</span>
+                                <input
+                                  key={`${activeId}:${selected?.name ?? ''}`}
+                                  ref={nameInput}
+                                  type="text"
+                                  aria-label="器件名称"
+                                  defaultValue={selected?.name ?? ''}
+                                  placeholder={manifest?.displayName ?? activeId}
+                                  maxLength={SCENE_NAME_MAX_LENGTH}
+                                  aria-keyshortcuts="F2"
+                                  disabled={deviceDisabled}
+                                  onKeyDown={(event) => {
+                                    if (event.nativeEvent.isComposing) return;
+                                    if (event.key === 'Enter') {
+                                      event.preventDefault();
+                                      event.currentTarget.blur();
+                                    } else if (event.key === 'Escape') {
+                                      event.preventDefault();
+                                      event.currentTarget.value = selected?.name ?? '';
+                                      event.currentTarget.blur();
+                                    }
+                                  }}
+                                  onBlur={(event) => {
+                                    const input = event.currentTarget;
+                                    const value = input.value;
+                                    if (deviceDisabled || value === (selected?.name ?? '')) return;
+                                    setError(undefined);
+                                    void controls
+                                      .runCommand('scene3d.rename', {
+                                        instanceId: activeId,
+                                        name: value,
+                                      })
+                                      .catch((cause: unknown) => {
+                                        input.value = selected?.name ?? '';
+                                        report(cause);
+                                      });
+                                  }}
+                                />
+                              </label>
                               <FramePicker
                                 title="挂载目标"
                                 rootLabel="世界（脱离）"
@@ -3024,7 +3049,7 @@ function Workbench({
                                 label={label}
                                 value={mounted?.parent}
                                 exclude={activeId}
-                                disabled={disabled || placing !== undefined}
+                                disabled={deviceDisabled}
                                 onSelect={(target) => {
                                   if (
                                     target?.instance === mounted?.parent.instance &&
@@ -3043,11 +3068,28 @@ function Workbench({
                                   );
                                 }}
                               />
-                            </div>
+                            </InspectorGroup>
+                            <InspectorGroup
+                              title="空间变换"
+                              icon="move"
+                              status={
+                                running
+                                  ? '运行中 · 世界位姿'
+                                  : mounted === undefined
+                                    ? '世界位姿'
+                                    : '局部位姿'
+                              }
+                            >
+                              <PoseFields
+                                value={running ? (livePose ?? pose) : pose}
+                                readOnly={running}
+                                disabled={deviceDisabled}
+                                onChange={(next) => transform(activeId, next, true)}
+                              />
+                            </InspectorGroup>
                             {Object.keys(manifest?.properties ?? {}).length > 0 &&
                               selected !== undefined && (
-                                <fieldset disabled={disabled || placing !== undefined}>
-                                  <legend>器件属性</legend>
+                                <InspectorGroup title="器件属性" icon="symbol-property">
                                   {Object.entries(manifest?.properties ?? {}).map(
                                     ([name, descriptor]) => (
                                       <PropertyField
@@ -3060,7 +3102,7 @@ function Workbench({
                                             : descriptor.default
                                         }
                                         overridden={Object.hasOwn(selected.properties ?? {}, name)}
-                                        disabled={disabled || placing !== undefined}
+                                        disabled={deviceDisabled}
                                         instanceId={activeId}
                                         deviceId={selected.device}
                                         designator={selected.name ?? activeId}
@@ -3201,7 +3243,7 @@ function Workbench({
                                       />
                                     ),
                                   )}
-                                </fieldset>
+                                </InspectorGroup>
                               )}
                             {running && hasElectricalProbe && (
                               <fieldset>
@@ -3251,23 +3293,26 @@ function Workbench({
                               <div className="mica-scene3d-actions">
                                 <button
                                   type="button"
-                                  disabled={disabled || placing !== undefined}
+                                  disabled={deviceDisabled}
                                   onClick={() => duplicate(activeId)}
                                 >
+                                  <Icon name="copy" />
                                   复制
                                 </button>
                                 <button
                                   type="button"
+                                  className="mica-scene3d-delete"
                                   aria-keyshortcuts="Delete"
                                   title="删除 (Delete)"
-                                  disabled={disabled || placing !== undefined}
+                                  disabled={deviceDisabled}
                                   onClick={() => remove(activeId)}
                                 >
+                                  <Icon name="trash" />
                                   删除
                                 </button>
                               </div>
                             )}
-                          </>
+                          </div>
                         )}
                       </div>
                     </div>

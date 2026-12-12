@@ -506,8 +506,13 @@ describe('Scene3DWorkbench regression suite', () => {
 
     const failures: string[] = [];
     const diagSub = workbench.onDidFailOperation((f) => failures.push(f.operation));
+    const phases = new Set<string>();
+    const sub = workbench.onDidChangeState(({ simulationTransition }) => {
+      if (simulationTransition) phases.add(simulationTransition);
+    });
 
     await workbench.executeCommand('simulation.start');
+    expect(workbench.getState().simulationTransition).toBeUndefined();
     expect(workbench.getState().mode).toBe('run');
     expect(initAudios.length).toBeGreaterThanOrEqual(2);
     expect(runs).toHaveLength(1);
@@ -543,14 +548,19 @@ describe('Scene3DWorkbench regression suite', () => {
     workbench.audio.setMuted(false);
     expect(workbench.getState().muted).toBe(false);
 
+    expect([...phases]).toEqual(['starting']);
     // Resettable restart reuses existing run without recreating it
     await workbench.executeCommand('simulation.restart');
+    expect([...phases]).toEqual(['starting', 'restarting']);
     expect(runs).toHaveLength(1);
     expect(runs[0]!.reset).toHaveBeenCalledOnce();
     expect(workbench.getState().paused).toBe(false);
 
     // Stop exits run mode and disposes run
     await workbench.executeCommand('simulation.stop');
+    expect([...phases]).toEqual(['starting', 'restarting', 'stopping']);
+    expect(workbench.getState().simulationTransition).toBeUndefined();
+    sub.dispose();
     expect(workbench.getState().mode).toBe('edit');
     expect(runs[0]!.dispose).toHaveBeenCalledOnce();
 
@@ -623,6 +633,7 @@ describe('Scene3DWorkbench regression suite', () => {
     );
     expect(workbench.getState().mode).toBe('edit');
     expect(workbench.getState().busy).toBe(false);
+    expect(workbench.getState().simulationTransition).toBeUndefined();
     expect(workbench.audio.state).toBe('suspended');
     expect(runs).toHaveLength(0);
 

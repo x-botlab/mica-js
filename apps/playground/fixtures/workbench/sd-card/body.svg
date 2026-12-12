@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="320" viewBox="0 0 240 320">
+  <path fill="#20252c" stroke="#58616b" stroke-width="3" d="M3 11Q3 3 11 3H181L237 59V309Q237 317 229 317H11Q3 317 3 309V118H10V83H3Z"/>
+  <path fill="#bbbfc3" d="M3 85H12V105H3Z"/>
+  <path fill="#8e99a6" d="M36 40L48 18L60 40Z"/>
+  <rect x="24" y="67" width="192" height="222" rx="10" fill="#f3f4ed"/>
+  <path fill="#11746f" d="M24 77Q24 67 34 67H206Q216 67 216 77V145L24 195Z"/>
+  <path fill="#e0ae49" d="M24 194L216 144V155L24 205Z"/>
+  <g font-family="Arial,sans-serif" font-weight="bold">
+    <text x="41" y="110" fill="white" font-size="30">MICA</text>
+    <text x="42" y="142" fill="white" font-size="17">SD CARD</text>
+    <text x="40" y="246" fill="#20252c" font-size="43">36 <tspan font-size="25">MiB</tspan></text>
+    <text x="42" y="272" fill="#11746f" font-size="17">FAT32</text>
+  </g>
+</svg>

@@ -26,6 +26,7 @@ import { createGroundPlaneController } from './ground-plane';
 import { createNebula } from './nebula';
 import {
   isClosingPathSnap,
+  maintainOrbitDistance,
   sameConnections,
   sameContact,
   snapPathCursorPoint,
@@ -208,7 +209,7 @@ export function createViewport(
   let debugVersion = -1;
   let debugConnections: readonly Scene3DConnection[] | undefined;
   let selection: string | undefined;
-  let tool: Scene3DTool = 'select';
+  let tool: Scene3DTool | undefined = 'select';
   let view: Scene3DCamera = 'perspective';
   let frame = 0;
   let lastDrawTime = 0;
@@ -909,8 +910,9 @@ export function createViewport(
     actions.preview(hit?.kind);
     return hit?.pose;
   }
-  function setSelection(id: string | undefined, mode: Scene3DTool) {
+  function setSelection(id: string | undefined, mode: Scene3DTool | undefined) {
     if (selection === id && tool === mode) return;
+    if (mode === undefined) cancelPointer();
     selection = id;
     tool = mode;
     overlay?.setSelectedInstance(id);
@@ -1114,7 +1116,10 @@ export function createViewport(
   const resize = new ResizeObserver(resizeViewport);
   resize.observe(host);
   resizeViewport();
-  orbit.addEventListener('change', invalidate);
+  orbit.addEventListener('change', () => {
+    maintainOrbitDistance(orbit);
+    invalidate();
+  });
   handles.addEventListener('change', invalidate);
   handles.addEventListener('mouseDown', () => {
     if (handles.object === undefined) return;
@@ -1170,7 +1175,7 @@ export function createViewport(
     if (touchRing.isConnected) event.preventDefault();
   }
   function pointerDown(event: PointerEvent) {
-    if (event.button !== 0 || wrenchDrag !== undefined) return;
+    if (event.button !== 0 || tool === undefined || wrenchDrag !== undefined) return;
     if (runInteraction && event.pointerType === 'touch' && !event.isPrimary) return;
     canvas.focus({ preventScroll: true });
     if (runInteraction === 'upright') {
@@ -1781,7 +1786,7 @@ export function createViewport(
   function lostCapture(event: PointerEvent) {
     if (event.pointerId === wrenchDrag?.pointerId) endWrenchDrag();
   }
-  function cancelPointer(event: PointerEvent) {
+  function cancelPointer(event?: PointerEvent) {
     clickStart = undefined;
     if (controlDrag !== undefined) {
       const drag = controlDrag;
@@ -1794,7 +1799,7 @@ export function createViewport(
       return;
     }
     if (wrenchDrag !== undefined) {
-      lostCapture(event);
+      if (event === undefined || event.pointerId === wrenchDrag.pointerId) endWrenchDrag();
       return;
     }
     if (handleDrag !== undefined) {

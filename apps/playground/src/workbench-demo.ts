@@ -13,7 +13,7 @@ import {
   type IWorkbenchAccessProvider,
 } from '@mica-js/editor/fused';
 import '@mica-js/editor/fused/style.css';
-import { selectDeviceRelease } from '@mica-js/sdk/fused';
+import { formatFat32Image, openFat32Volume, selectDeviceRelease } from '@mica-js/sdk/fused';
 import type {
   DeviceReleaseCandidate,
   ProgramArtifact,
@@ -321,7 +321,24 @@ const assets = new Map<string, DemoAsset>([
     },
   ],
 ]);
-// `disk` 属性的绑定目标：空白 EEPROM 映像，仿真停止后由设备数据提供者写回。
+function createSdCardData() {
+  const volume = openFat32Volume(formatFat32Image(36 * 1024 ** 2));
+  const text = new TextEncoder();
+  volume.mkdir('/logs');
+  volume.mkdir('/samples');
+  volume.writeFile('/logs/boot.txt', text.encode('SD1 mounted successfully.\n'));
+  volume.writeFile('/samples/temperature.csv', text.encode('time_s,temp_c\n0,24.2\n1,24.5\n'));
+  volume.writeFile('/config.json', text.encode('{"sampleRate": 1000}\n'));
+  volume.writeFile('/README.txt', text.encode('Mica FAT32 demo\n'));
+  volume.writeFile('/capture.bin', new Uint8Array(4 * 1024 ** 2));
+  return createPlaygroundDeviceData({
+    initial: { 'SD1.img': volume.toBytes() },
+    choose: async () => undefined,
+    storage: null,
+  });
+}
+
+// 仿真停止后由设备数据提供者写回 EEPROM 映像。
 const deviceData = createPlaygroundDeviceData({
   initial: {
     'U4_EEPROM.bin': new Uint8Array(256),
@@ -467,6 +484,7 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
   const hasCt117e = circuit.instances.some(
     (instance) => instance.device === 'zerobit-lab:ct117e-m4',
   );
+  const card = circuit.instances.find((instance) => instance.device === 'workbench:sd-card');
   const stateKey = ({ instanceId, device, slot, formatVersion }: IDeviceStateKey): string =>
     JSON.stringify([
       'mica-workbench-device-state',
@@ -558,7 +576,7 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
         return { id, name: path };
       },
     },
-    deviceData,
+    deviceData: card ? createSdCardData() : deviceData,
     viewBaseUrlTemplate: `${location.protocol}//\${id}.localhost${location.port ? `:${location.port}` : ''}${base}environment/`,
     accessProvider: policy,
     programs: {
@@ -703,6 +721,10 @@ async function open(bytes: Uint8Array, documentKey = storageKey): Promise<void> 
     },
   });
   workbench = result;
+  if (card) {
+    result.setSelection([{ kind: 'instance', id: card.id }]);
+    await result.executeCommand('workbench.openContainer', { id: 'mica.properties', focus: true });
+  }
   activeDocumentKey = documentKey;
   updateTheme();
   const update = () => {
@@ -779,7 +801,13 @@ run(
       JSON.parse(new TextDecoder().decode(await fetchBytes(`${base}catalog.json`))),
     );
     const demo = new URLSearchParams(location.search).get('demo');
-    if (demo === 'ct107d') {
+    if (demo === 'sd-card') {
+      const cardCatalog = parseCatalog(
+        JSON.parse(new TextDecoder().decode(await fetchBytes(`${base}sd-card.json`))),
+      );
+      catalog = [...catalog, ...cardCatalog];
+      await open(await fetchBytes(`${base}sd-card.sch`), `${storageKey}:sd-card`);
+    } else if (demo === 'ct107d') {
       const documentKey = `${storageKey}:ct107d`;
       const saved = localStorage.getItem(documentKey);
       await open(

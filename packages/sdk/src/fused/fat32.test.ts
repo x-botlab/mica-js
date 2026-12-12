@@ -1,8 +1,10 @@
+import { unzipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import {
   FAT32_MIN_IMAGE_BYTES,
   FAT32_SECTOR_SIZE,
   Fat32Error,
+  exportFat32Zip,
   formatFat32Image,
   openFat32Volume,
   validateFat32Image,
@@ -23,6 +25,20 @@ function wrapInMbr(volume: Uint8Array, partitionStartLba = 2048): Uint8Array {
 }
 
 describe('FAT32 filesystem engine', () => {
+  it('exports a ZIP with root files, Unicode paths and empty directories', () => {
+    const volume = openFat32Volume(formatFat32Image(FAT32_MIN_IMAGE_BYTES));
+    volume.mkdir('/日志');
+    volume.mkdir('/日志/空目录');
+    volume.writeFile('/日志/data.bin', Uint8Array.of(0, 255));
+    volume.writeFile('/README.txt', Uint8Array.of(65));
+    expect(unzipSync(exportFat32Zip(volume.toBytes()))).toEqual({
+      '日志/': new Uint8Array(),
+      '日志/空目录/': new Uint8Array(),
+      '日志/data.bin': Uint8Array.of(0, 255),
+      'README.txt': Uint8Array.of(65),
+    });
+  });
+
   it('formats a valid 36 MiB FAT32 volume and supports VFAT long names, nested dirs, and removal', () => {
     const formatted = formatFat32Image(FAT32_MIN_IMAGE_BYTES, { label: 'SDCARD' });
     expect(formatted.byteLength).toBe(FAT32_MIN_IMAGE_BYTES);
