@@ -77,7 +77,16 @@ export interface IFusedDisplay {
   dispose(): Promise<void>;
 }
 
-export interface IFusedRuntimeOptions {
+export interface IFusedTimeLimitOptions {
+  /** Evaluated only for new runs, including restarts. Undefined means unlimited. */
+  readonly resolveMaxVirtualTimePs?: (document: FusedDocument) => Promise<TimePs | undefined>;
+  readonly onTimeLimitReached?: (event: {
+    readonly nowPs: TimePs;
+    readonly maxVirtualTimePs: TimePs;
+  }) => void;
+}
+
+export interface IFusedRuntimeOptions extends IFusedTimeLimitOptions {
   readonly observability?: IFusedObservabilityOptions;
   /** Optional request time for an initial run, in the host's Performance timeline. */
   readonly requestedAt?: number;

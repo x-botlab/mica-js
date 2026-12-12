@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Emitter, type Disposable, type Event } from '@mica-js/core/lifecycle';
+import { DisposableStore, Emitter, type Event } from '@mica-js/core/lifecycle';
 import {
   deviceDataPathProblem,
   type DeviceLock,
@@ -259,9 +259,8 @@ export async function createScene3DWorkbench(
   let htmlViews: IHtmlViewHost | undefined;
   let document = session.document;
   let activeRun: Scene3DRun | undefined;
-  let activePoseSub: Disposable | undefined;
-  let activeElectricalSub: Disposable | undefined;
-  let activeSensorDebugSub: Disposable | undefined;
+  const runSubscriptions = new DisposableStore();
+  let timeLimit: Scene3DWorkbenchState['timeLimit'];
   let debugTelemetryWanted = false;
   let electricalProbeWanted = false;
   let sensorDebugWanted: PhysicsSensorDebugRequest | undefined;
@@ -307,6 +306,7 @@ export async function createScene3DWorkbench(
       tool,
       placing,
       paused,
+      ...(timeLimit && { timeLimit }),
       timeScale,
       muted: audioHost.muted,
     });
@@ -389,11 +389,34 @@ export async function createScene3DWorkbench(
     }
   }
 
+  function detachRun() {
+    const previous = activeRun;
+    activeRun = undefined;
+    paused = false;
+    timeLimit = undefined;
+    audioHost.suspend();
+    runSubscriptions.clear();
+    physicsSink?.(undefined);
+    electricalSink?.(undefined);
+    sensorDebugSink?.(undefined);
+    return previous;
+  }
+
+  function reachedTimeLimit() {
+    return timeLimit?.phase === 'reached';
+  }
+
   async function start(restart: boolean) {
     const factory = options.startRun;
     if (factory === undefined) throw new Error('宿主未提供运行会话');
     if (restart) htmlViews?.closeAll();
-    if (restart && activeRun?.reset !== undefined) {
+    // A limit-aware host must recompute its policy even if this run was unlimited.
+    if (
+      restart &&
+      activeRun?.reset !== undefined &&
+      activeRun.maxVirtualTimePs === undefined &&
+      activeRun.onDidReachTimeLimit === undefined
+    ) {
       paused = false;
       activeRun.setTimeScale?.(timeScale);
       await activeRun.reset();
@@ -402,21 +425,7 @@ export async function createScene3DWorkbench(
       publishState();
       return;
     }
-    if (restart) {
-      audioHost.suspend();
-      activePoseSub?.dispose();
-      activePoseSub = undefined;
-      activeElectricalSub?.dispose();
-      activeElectricalSub = undefined;
-      activeSensorDebugSub?.dispose();
-      activeSensorDebugSub = undefined;
-      physicsSink?.(undefined);
-      electricalSink?.(undefined);
-      sensorDebugSink?.(undefined);
-      const previous = activeRun;
-      activeRun = undefined;
-      await previous?.dispose();
-    }
+    if (restart) await detachRun()?.dispose();
     let next: Scene3DRun;
     try {
       next = await factory(session.document, session.placements);
@@ -440,54 +449,61 @@ export async function createScene3DWorkbench(
       return;
     }
     const old = activeRun;
-    activePoseSub?.dispose();
-    activePoseSub = undefined;
-    activeElectricalSub?.dispose();
-    activeElectricalSub = undefined;
-    activeSensorDebugSub?.dispose();
-    activeSensorDebugSub = undefined;
+    runSubscriptions.clear();
     activeRun = next;
     paused = false;
+    const { maxVirtualTimePs } = next;
+    timeLimit = maxVirtualTimePs === undefined ? undefined : { maxVirtualTimePs, phase: 'normal' };
     next.setTimeScale?.(timeScale);
     next.setDebugTelemetry?.(debugTelemetryWanted);
     next.setElectricalProbe?.(electricalProbeWanted);
     next.setSensorDebug?.(sensorDebugWanted);
-    if (next.onDidPoseFrame !== undefined && next.bodyOrder !== undefined) {
+    if (next.onDidReachTimeLimit !== undefined) {
+      runSubscriptions.add(
+        next.onDidReachTimeLimit(({ maxVirtualTimePs }) => {
+          if (disposed || activeRun !== next || reachedTimeLimit()) return;
+          timeLimit = { maxVirtualTimePs, phase: 'reached' };
+          paused = true;
+          audioHost.suspend();
+          publishState();
+        }),
+      );
+    }
+    if (next.onDidPoseFrame !== undefined) {
       const order = next.bodyOrder;
-      activePoseSub = next.onDidPoseFrame((frame) => {
-        session.renderScene.applyBodyPoses(frame, order);
-        physicsSink?.(frame, order);
-      });
+      runSubscriptions.add(
+        next.onDidPoseFrame((frame) => {
+          if (disposed || activeRun !== next) return;
+          if (order !== undefined) {
+            session.renderScene.applyBodyPoses(frame, order);
+            physicsSink?.(frame, order);
+          }
+          if (
+            timeLimit?.phase === 'normal' &&
+            frame.simTimeMs !== undefined &&
+            frame.simTimeMs * 1_000_000_000 >= timeLimit.maxVirtualTimePs * 0.9
+          ) {
+            timeLimit = { ...timeLimit, phase: 'near' };
+            publishState();
+          }
+        }),
+      );
     }
     if (next.onDidElectricalSnapshot !== undefined) {
-      activeElectricalSub = next.onDidElectricalSnapshot((snapshot) => {
-        electricalSink?.(snapshot);
-      });
+      runSubscriptions.add(next.onDidElectricalSnapshot((snapshot) => electricalSink?.(snapshot)));
     }
     if (next.onDidSensorDebugSnapshot !== undefined) {
-      activeSensorDebugSub = next.onDidSensorDebugSnapshot((snapshot) => {
-        sensorDebugSink?.(snapshot);
-      });
+      runSubscriptions.add(
+        next.onDidSensorDebugSnapshot((snapshot) => sensorDebugSink?.(snapshot)),
+      );
     }
-    audioHost.resume();
+    if (!reachedTimeLimit()) audioHost.resume();
     publishState();
     await old?.dispose();
   }
 
   async function stop() {
-    paused = false;
-    audioHost.suspend();
-    activePoseSub?.dispose();
-    activePoseSub = undefined;
-    activeElectricalSub?.dispose();
-    activeElectricalSub = undefined;
-    activeSensorDebugSub?.dispose();
-    activeSensorDebugSub = undefined;
-    physicsSink?.(undefined);
-    electricalSink?.(undefined);
-    sensorDebugSink?.(undefined);
-    const old = activeRun;
-    activeRun = undefined;
+    const old = detachRun();
     htmlViews?.closeAll();
     await session.exitRun();
     await old?.dispose();
@@ -502,15 +518,16 @@ export async function createScene3DWorkbench(
   }
 
   async function resumeRun() {
-    if (activeRun === undefined || activeRun.resume === undefined || !paused) return;
+    if (activeRun?.resume === undefined || !paused || reachedTimeLimit()) return;
     await activeRun.resume();
+    if (disposed || reachedTimeLimit()) return;
     paused = false;
     audioHost.resume();
     publishState();
   }
 
   async function stepRun(steps = 1) {
-    if (activeRun === undefined || activeRun.step === undefined) return;
+    if (activeRun?.step === undefined || reachedTimeLimit()) return;
     paused = true;
     audioHost.suspend();
     publishState();
@@ -884,7 +901,9 @@ export async function createScene3DWorkbench(
       setMuted,
       setInstanceVolume: (instanceId, volume) => audioHost.setInstanceVolume(instanceId, volume),
       suspend: () => audioHost.suspend(),
-      resume: () => audioHost.resume(),
+      resume() {
+        if (!reachedTimeLimit()) audioHost.resume();
+      },
     },
     undo: () => {
       requireEditable();
@@ -900,12 +919,7 @@ export async function createScene3DWorkbench(
       disposed = true;
       abort.abort();
       subscription.dispose();
-      activePoseSub?.dispose();
-      activePoseSub = undefined;
-      activeElectricalSub?.dispose();
-      activeElectricalSub = undefined;
-      activeSensorDebugSub?.dispose();
-      activeSensorDebugSub = undefined;
+      runSubscriptions.dispose();
       contentChanged.dispose();
       selectionChanged.dispose();
       stateChanged.dispose();
@@ -2742,6 +2756,7 @@ function Workbench({
             followCamera={followCamera}
             placing={placing !== undefined}
             paused={paused}
+            timeLimit={state.timeLimit}
             timeScale={timeScale}
             muted={muted}
             hasStartRun={options.startRun !== undefined}

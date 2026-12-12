@@ -77,6 +77,8 @@ export interface HeadlessRuntimeOptions {
   readonly loadModule: (files: PackageFiles, path: string) => Promise<unknown>;
   /** Fixed positive step of every advance; constant for the whole session. */
   readonly step: TimePs;
+  /** Absolute inclusive virtual-time ceiling, also applied to debugger advancement. */
+  readonly maxVirtualTimePs?: TimePs | undefined;
   /** Explicit resolver of asset-library property resources. */
   readonly resolveResource?: ResourceResolver;
   /** Reads `deviceData/` images of the document sibling directory (RFC 0029). */
@@ -357,6 +359,7 @@ interface SessionHooks {
 class HeadlessRuntimeImpl implements HeadlessRuntime {
   readonly #prepared: PreparedSession;
   readonly #step: number;
+  readonly #maxVirtualTimePs: TimePs | undefined;
   readonly #batchExecution: boolean | undefined;
   readonly #physics: HeadlessRuntimePhysicsHooks | undefined;
   readonly #wasmShards: boolean | undefined;
@@ -399,6 +402,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   ) {
     this.#prepared = prepared;
     this.#step = step;
+    this.#maxVirtualTimePs = options.maxVirtualTimePs;
     this.#batchExecution = batchExecution;
     this.#physics = options.physics;
     this.#wasmShards = wasmShards;
@@ -481,7 +485,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
 
   async resume(): Promise<void> {
     this.#assertAdvanceAllowed('resume');
-    if (this.#status === 'running') {
+    if (this.#status === 'running' || this.getState().simTime === this.#maxVirtualTimePs) {
       return;
     }
     this.#lastStopEvent = undefined;
@@ -800,7 +804,8 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       throw new FusedRuntimeError('runtime/unavailable-state', 'No session is prepared.');
     }
     const from = session.board.time;
-    const target = from + amount;
+    const target = Math.min(from + amount, this.#maxVirtualTimePs ?? Infinity);
+    if (target <= from) return;
     if (target > MAX_TIME_PS) {
       const error = new FusedRuntimeError(
         'runtime/invalid-time',
@@ -877,6 +882,17 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       this.#emitState();
       this.#debugStopEmitter.fire(stopEvent);
       return stopEvent;
+    }
+    if (session.board.time === this.#maxVirtualTimePs) {
+      const stop: DebugStopEvent = Object.freeze({
+        reason: 'pause',
+        simTime: this.#maxVirtualTimePs,
+      });
+      this.#lastStopEvent = stop;
+      this.#status = 'paused';
+      this.#emitState();
+      this.#debugStopEmitter.fire(stop);
+      return stop;
     }
     this.#emitState();
     return undefined;
@@ -1081,7 +1097,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
           'continue is not allowed while stepInstruction is in progress.',
         );
       }
-      if (this.#status === 'running') {
+      if (this.#status === 'running' || this.getState().simTime === this.#maxVirtualTimePs) {
         return;
       }
       this.#lastStopEvent = undefined;
@@ -1201,7 +1217,14 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         }
         const session = this.#session!;
         const startTime = timePs(session.board.time);
-        deadline = startTime + maxWaitPs;
+        if (startTime === this.#maxVirtualTimePs) {
+          throw new FusedRuntimeError(
+            'debug/unavailable-state',
+            'Virtual time limit reached.',
+            instanceId,
+          );
+        }
+        deadline = Math.min(startTime + maxWaitPs, this.#maxVirtualTimePs ?? Infinity);
         if (deadline > MAX_TIME_PS) {
           throw new FusedRuntimeError(
             'debug/invalid-options',
@@ -1304,7 +1327,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       }
       this.#rebuildSession();
       const simTime = timePs(this.#session?.board.time ?? 0);
-      if (halt) {
+      if (halt || simTime === this.#maxVirtualTimePs) {
         const stop: DebugStopEvent = Object.freeze({ reason: 'reset', simTime });
         this.#lastStopEvent = stop;
         this.#emitState();
@@ -1850,6 +1873,7 @@ export async function createHeadlessRuntime(
   let step: number;
   try {
     step = timePs(options.step);
+    if (options.maxVirtualTimePs !== undefined) timePs(options.maxVirtualTimePs);
   } catch (cause) {
     const entry = diagnostic('runtime/invalid-time', messageOf(cause));
     options.onDiagnostic?.(entry);

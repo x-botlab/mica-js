@@ -41,7 +41,7 @@ export interface ElectricalWorkerStart {
 
 interface ElectricalService {
   start(request: ElectricalWorkerStart): Promise<readonly Scene3DWorkerModelDescriptor[]>;
-  advance(): Promise<Commands>;
+  advance(by: HeadlessRuntimeOptions['step']): Promise<Commands>;
   feedback(sensors: SensorFrame, probe: boolean): Promise<ElectricalResult>;
   readPins(): readonly RuntimePinSample[];
   call(instanceId: string, method: string, params: Value): Promise<Value>;
@@ -207,11 +207,11 @@ export function connectElectricalWorker(
         };
       });
     },
-    async advance() {
+    async advance(by) {
       if (advancing !== undefined || pending !== undefined) {
         throw new Error('Previous electrical step has not received physics feedback');
       }
-      const step = current().step().then(takeCommands);
+      const step = current().step(by).then(takeCommands);
       advancing = step;
       try {
         return await step;

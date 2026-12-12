@@ -1,3 +1,4 @@
+import type { TimePs } from '@mica-js/core';
 import { defineRpcService } from '@mica-js/core/rpc';
 import type { DeviceLock, PackageFile, Value } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
@@ -14,7 +15,7 @@ import type {
   PhysicsWorldPoseFrame,
   View3DPlacement,
 } from '@mica-js/sdk/view3d';
-import type { Scene3DBodyRef, Scene3DElectricalSnapshot } from './cosim.js';
+import type { Scene3DBodyRef, Scene3DElectricalSnapshot, Scene3DTimeLimitEvent } from './cosim.js';
 
 export interface Scene3DWorkerBinaryOverride {
   readonly instanceId: string;
@@ -36,6 +37,7 @@ export interface Scene3DCosimWorkerStartRequest {
   readonly poseThrottleMs?: number;
   readonly debugTelemetry?: boolean;
   readonly timeScale?: number;
+  readonly maxVirtualTimePs?: TimePs | undefined;
   readonly hasResolveResource?: boolean;
   readonly hasReadDisk?: boolean;
   readonly hasWriteDisk?: boolean;
@@ -77,6 +79,7 @@ export interface IScene3DCosimService {
   reset(): Promise<void>;
   dispose(): Promise<void>;
   onDidPoseFrame(listener: (frame: PhysicsWorldPoseFrame) => void): () => void;
+  onDidReachTimeLimit(listener: (event: Scene3DTimeLimitEvent) => void): () => void;
   onDidElectricalSnapshot(listener: (snapshot: Scene3DElectricalSnapshot) => void): () => void;
   onDidSensorDebugSnapshot(listener: (snapshot: PhysicsSensorDebugSnapshot) => void): () => void;
   onDidModelEvent(listener: (event: RuntimeModelEvent) => void): () => void;

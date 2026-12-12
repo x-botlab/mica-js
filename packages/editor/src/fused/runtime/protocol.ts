@@ -101,6 +101,7 @@ export type FusedPresentationProps = Readonly<Record<string, FusedPresentationVa
 export interface IFusedSessionState {
   readonly status: FusedSessionStatus;
   readonly simTime: TimePs;
+  readonly maxVirtualTimePs?: TimePs;
 }
 
 /**
@@ -161,6 +162,7 @@ export interface IFusedLoadRequest {
   readonly document: FusedDocument;
   /** Fixed positive step of every advance, in picoseconds. */
   readonly step: TimePs;
+  readonly maxVirtualTimePs?: TimePs | undefined;
   readonly simulationPacing?: FusedSimulationPacing;
   /** Explicit simulator batch-execution switch; omitted uses the board default. */
   readonly batchExecution?: boolean;

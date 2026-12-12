@@ -11,6 +11,8 @@ it('sends feedback to a slow board before its reply and uses motor commands on t
   };
   const commands = new Map<string, number>();
   const applied: number[][] = [];
+  const physicsSteps: number[] = [];
+  const boardSteps = new Map<string, number[]>();
   const world: PhysicsWorld = {
     bodyCount: 0,
     bodyIndex: () => undefined,
@@ -22,7 +24,8 @@ it('sends feedback to a slow board before its reply and uses motor commands on t
     readEncoder: unavailable,
     readSampleRay: unavailable,
     readContact: unavailable,
-    step: () => {
+    step: (seconds) => {
+      physicsSteps.push(seconds);
       applied.push([commands.get('a') ?? 0, commands.get('b') ?? 0]);
     },
     snapshotPoses: unavailable,
@@ -47,9 +50,11 @@ it('sends feedback to a slow board before its reply and uses motor commands on t
         rpc.register(electricalService, {
           async start(request) {
             id = request.document.instances[0]!.id;
+            boardSteps.set(id, []);
             return [];
           },
-          async advance() {
+          async advance(by) {
+            boardSteps.get(id)!.push(by);
             if (id === 'b') {
               await new Promise<void>((resolve, reject) => {
                 const timer = setTimeout(
@@ -117,9 +122,13 @@ it('sends feedback to a slow board before its reply and uses motor commands on t
   if (runtime === undefined) throw new Error('Expected fast mode to create electrical workers');
   try {
     await runtime.step();
-    await runtime.step();
+    await runtime.step(toTimePs(17, 'ps'));
     await runtime.reset();
     await runtime.step();
+    expect(physicsSteps).toEqual([0.002, 17e-12, 0.002]);
+    for (const id of ['a', 'b']) {
+      expect(boardSteps.get(id)).toEqual([2_000_000_000, 17, 2_000_000_000]);
+    }
     expect(applied).toEqual([
       [0, 0],
       [1, 2],

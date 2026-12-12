@@ -222,7 +222,6 @@ export async function createElectricalCoordinator(
       workers.map(({ proxy }, i) => proxy.feedback(snapshots[i]!, probe)),
     );
   };
-  const stepPhysics = () => physics.step(options.step / 1e12);
   return {
     onDidReportDiagnostic: diagnostics.event,
     getModel(instanceId: string) {
@@ -235,11 +234,14 @@ export async function createElectricalCoordinator(
       atBoundary(async () => {
         pins = (await Promise.all(workers.map(({ proxy }) => proxy.readPins()))).flat();
       }),
-    step: () =>
+    step: (by = options.step) =>
       atBoundary(async () => {
         if (faulted) throw new Error('Electrical workers are faulted; reset the simulation first');
+        const stepPhysics = () => physics.step(by / 1e12);
         try {
-          const electricalStep = collectWorkerResults(workers.map(({ proxy }) => proxy.advance()));
+          const electricalStep = collectWorkerResults(
+            workers.map(({ proxy }) => proxy.advance(by)),
+          );
           let finished;
           if (fast) {
             // Send snapshots as soon as physics completes. Each board applies its feedback

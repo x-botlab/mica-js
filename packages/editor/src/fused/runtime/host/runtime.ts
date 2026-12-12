@@ -345,7 +345,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
         const halt = parseResetHalt(resetOptions);
         return control(async () => {
           assertDebugRun();
-          if (deviceState !== undefined) {
+          if (deviceState !== undefined || options.resolveMaxVirtualTimePs !== undefined) {
             const startupAttempt = halt ? undefined : beginStartup('restart');
             try {
               await prepareMode({ mode: 'run' }, startupAttempt, {
@@ -440,9 +440,20 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
       finishStartup(boot.outcome, undefined, boot.warmup);
     if (next.status === 'running') connection.audio.resume();
     else connection.audio.suspend();
-    if (next.status === state.status && next.simTime === state.simTime) return;
+    if (
+      next.status === state.status &&
+      next.simTime === state.simTime &&
+      next.maxVirtualTimePs === state.maxVirtualTimePs
+    )
+      return;
     state = next;
     states.fire(next);
+    if (next.simTime > 0 && next.simTime === next.maxVirtualTimePs && next.status === 'paused') {
+      options.onTimeLimitReached?.({
+        nowPs: next.simTime,
+        maxVirtualTimePs: next.maxVirtualTimePs,
+      });
+    }
   }
 
   function ids() {
@@ -545,6 +556,10 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
   }
 
   async function startAdvancing(attempt: IStartup | undefined): Promise<void> {
+    if (state.simTime === state.maxVirtualTimePs) {
+      if (attempt !== undefined && startup === attempt) finishStartup('success');
+      return;
+    }
     if (attempt !== undefined && startup === attempt) attempt.awaitingFirstStep = true;
     await mapWireFailure(() => connection.simulation.resume(attempt?.context));
   }
@@ -712,9 +727,15 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
     const prevResetReloading = resetReloading;
     if (modeOptions?.restoreDebug) resetReloading = true;
     try {
+      const current = (): boolean => !closed && attempt === preparation;
+      const maxVirtualTimePs =
+        input.mode === 'run' && options.resolveMaxVirtualTimePs
+          ? await options.resolveMaxVirtualTimePs(options.document)
+          : undefined;
+      if (!current()) return prepared;
+      if (maxVirtualTimePs !== undefined) timePs(maxVirtualTimePs);
       connection.audio.suspend();
       connection.audio.clear();
-      const current = (): boolean => !closed && attempt === preparation;
       if (mode === 'run' && deviceState !== undefined) await pause();
       if (!current()) return prepared;
       const releaseBeforePreparing = mode === 'run' && options.writeDisk !== undefined;
@@ -764,6 +785,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
             connection.simulation.load({
               document: options.document,
               step: options.step,
+              maxVirtualTimePs,
               preparationId: attempt,
               writableDisks: options.writeDisk !== undefined,
               ...(context === undefined ? {} : { observation: context }),
@@ -812,6 +834,9 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
         if (modeOptions?.restoreDebug) {
           await restoreSavedDebugConfig();
           if (!current()) return prepared;
+        }
+        if (maxVirtualTimePs === 0) {
+          options.onTimeLimitReached?.({ nowPs: maxVirtualTimePs, maxVirtualTimePs });
         }
         if (!modeOptions?.startPaused) {
           // A run session starts advancing once every presentation subscribed to its model.
@@ -882,7 +907,7 @@ export async function createFusedRuntime(options: IFusedRuntimeOptions): Promise
 
   async function reset(): Promise<void> {
     assertRun('reset');
-    if (deviceState !== undefined) {
+    if (deviceState !== undefined || options.resolveMaxVirtualTimePs !== undefined) {
       await prepareDisplay({ mode: 'run' });
       return;
     }
