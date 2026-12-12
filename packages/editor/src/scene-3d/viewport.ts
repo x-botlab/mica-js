@@ -1461,6 +1461,8 @@ export function createViewport(
           if (!sameContact(hit.endpoint, pending)) finishWire(hit.endpoint);
           return;
         }
+        // A touch tap can land without any preceding pointermove.
+        pointer = point;
         commitCorner();
         return;
       }

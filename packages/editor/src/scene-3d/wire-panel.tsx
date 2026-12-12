@@ -18,7 +18,8 @@ export function ScenePendingWirePanel({
         </div>
       </fieldset>
       <p className="mica-scene3d-inspector-hint">
-        左键在视口落钉点，点击目标触点完成接线，Esc 取消。
+        点击空白处落钉点，点击目标触点完成接线。
+        <span className="mica-scene3d-key-hint">Esc 取消。</span>
       </p>
       <div className="mica-scene3d-actions">
         <button type="button" onClick={onCancel}>

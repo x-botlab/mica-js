@@ -80,6 +80,10 @@ export interface ICanvasPartProps {
   readonly onOperationFailure: (operation: string, error: unknown) => void;
   readonly onFocus: (focused: boolean) => void;
   readonly onViewport: () => void;
+  readonly renderOperations: (
+    wiring: boolean,
+    finishWire: (() => void) | undefined,
+  ) => React.ReactNode;
   readonly children?: React.ReactNode;
 }
 
@@ -446,6 +450,7 @@ export function CanvasPart(props: ICanvasPartProps) {
       setConnection({ endpoint, bends: [] });
       return;
     }
+    setPointer(anchorPoint(endpoint));
     pendingWireStart.current = endpoint;
     commit('canvas.setTool', async () => {
       try {
@@ -471,6 +476,7 @@ export function CanvasPart(props: ICanvasPartProps) {
       buttons: type === 'pointerup' ? 0 : event.buttons,
     });
   }
+  const lastBend = connection?.bends.at(-1);
   return (
     <div className="mica-wb-canvas-part" ref={host}>
       <canvas
@@ -489,7 +495,9 @@ export function CanvasPart(props: ICanvasPartProps) {
           props.onCancel();
         }}
         onKeyDown={(event) => {
+          if (event.defaultPrevented || event.nativeEvent.isComposing) return;
           if (event.key === 'Escape') {
+            event.preventDefault();
             setConnection(undefined);
             setCandidates([]);
             cancelGesture();
@@ -513,7 +521,7 @@ export function CanvasPart(props: ICanvasPartProps) {
           event.currentTarget.focus();
           const screen = local(event);
           const point = toScene(screen, viewport);
-          if (event.button === 1) {
+          const pan = () => {
             gesture.current = {
               kind: 'pan',
               pointerId: event.pointerId,
@@ -522,9 +530,11 @@ export function CanvasPart(props: ICanvasPartProps) {
             };
             event.currentTarget.setPointerCapture(event.pointerId);
             event.preventDefault();
-            return;
-          }
+          };
+          if (event.button === 1) return pan();
           if (event.button !== 0 || props.state.busy || committing.current) return;
+          if (event.pointerType === 'touch' && props.state.tool === 'wire')
+            setPointer(anchorPoint(snappedAnchor(point, event.altKey)));
           if (props.state.mode === 'run') {
             const instance = pickInstance(
               props.document,
@@ -729,6 +739,7 @@ export function CanvasPart(props: ICanvasPartProps) {
           }
           const wire = pickWireSegment(props.document, props.devices, point, 6 / viewport.scale);
           props.onSelection(wire === undefined ? [] : [{ kind: 'wire', id: wire.wireId }]);
+          if (wire === undefined && event.pointerType === 'touch') return pan();
           if (wire !== undefined && !props.state.readOnly) {
             gesture.current = {
               kind: 'wire',
@@ -973,6 +984,7 @@ export function CanvasPart(props: ICanvasPartProps) {
         </button>
       </div>
       {props.children}
+      {props.renderOperations(connection !== undefined, lastBend && (() => useEndpoint(lastBend)))}
     </div>
   );
 }

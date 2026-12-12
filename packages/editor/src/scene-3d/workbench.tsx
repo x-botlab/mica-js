@@ -39,6 +39,8 @@ import {
   PanelResizer,
   resolveViewLayout,
 } from '../workbench/parts/html-views';
+import { OperationGuide } from '../workbench/operation-guide.js';
+import { sceneGuideChapters } from './operation-guide';
 import { SceneSidebar, useScenePanelLayout } from './scene-sidebar';
 import { createContextKeyService } from '../workbench/context';
 import { ContributionRegistry } from '../workbench/contributions/registry';
@@ -1253,6 +1255,15 @@ function Workbench({
   const viewRef = useRef<HTMLDivElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const panelLayout = useScenePanelLayout(sectionRef);
+  const mobile = panelLayout !== 'inline';
+  const [guideOpen, setGuideOpen] = useState(false);
+  useLayoutEffect(() => {
+    if (mobile && activeContainer !== undefined) setGuideOpen(false);
+  }, [mobile, activeContainer]);
+  function changeGuideOpen(open: boolean) {
+    if (open && mobile) controls.openContainer(undefined);
+    setGuideOpen(open);
+  }
   const autoInspect =
     panelLayout === 'inline' &&
     activeContainer !== 'mica.objects' &&
@@ -2616,6 +2627,17 @@ function Workbench({
     );
   const inspectorContainer = activeContainer === 'mica.inspector';
   const toolbarExtraItems = registry.toolbar.filter((item) => registry.visible(item));
+  function guideContext(): (typeof sceneGuideChapters)[number]['id'] {
+    if (placing) return 'place';
+    if (hasWrench && (runTool === 'push' || runTool === 'upright')) return 'body';
+    if (running) return 'run';
+    if (viewportTool === undefined) return 'view';
+    if (viewportTool === 'wire' || viewportTool === 'path') return viewportTool;
+    if (viewportTool === 'translate' || viewportTool === 'rotate') return 'transform';
+    if (selectedWire !== undefined) return 'wire';
+    if (selectedPathId !== undefined) return 'path';
+    return activeId === undefined ? 'view' : 'select';
+  }
   return (
     <section
       ref={sectionRef}
@@ -2624,6 +2646,12 @@ function Workbench({
       style={themeStyle(theme)}
       aria-label="3D 工作台"
       onKeyDown={(event) => {
+        if (
+          event.defaultPrevented ||
+          event.nativeEvent.isComposing ||
+          (event.target instanceof Element && event.target.closest('.mica-guide'))
+        )
+          return;
         if (event.key === 'Shift') viewport.current?.setSnapModifier(true);
         if (placing !== undefined) {
           // An open popover consumes Escape; only a second Escape leaves placement.
@@ -2654,6 +2682,8 @@ function Workbench({
             !inField &&
             !(target instanceof HTMLElement && target.closest('.mica-scene3d-device'))
           ) {
+            if (event.key === 'Enter' && target instanceof Element && target.closest('button'))
+              return;
             if (event.key === 'Enter' && pathDraftCount >= 2) {
               event.preventDefault();
               viewport.current?.finishPathDraft(false);
@@ -2795,10 +2825,14 @@ function Workbench({
           )}
           <Scene3DSnapHintPill
             snapStatus={snapStatus}
-            pathKind={
-              !running && tool === 'path' && placing === undefined ? pathToolKind : undefined
-            }
+            pathKind={viewportTool === 'path' && placing === undefined ? pathToolKind : undefined}
             pathDraftCount={pathDraftCount}
+            wiring={viewportTool === 'wire' && placing === undefined && pendingWire !== undefined}
+            busy={busy}
+            onCancelWire={() => setPendingWire(undefined)}
+            onPopPoint={() => viewport.current?.popPathDraftPoint()}
+            onCancelPath={() => viewport.current?.cancelPathDraft()}
+            onFinishPath={() => viewport.current?.finishPathDraft(false)}
             label={label}
           />
           {calloutPoint !== undefined && callout !== undefined && (
@@ -2853,6 +2887,13 @@ function Workbench({
             onSetView={setView}
             onFit={() => viewport.current?.fit()}
             onToggleFollow={toggleFollow}
+          />
+          <OperationGuide
+            chapters={sceneGuideChapters}
+            context={guideContext()}
+            layout={panelLayout === 'sheet' ? 'bottom' : mobile ? 'side' : 'desktop'}
+            open={guideOpen}
+            onOpenChange={changeGuideOpen}
           />
           <SimulationLoadingOverlay phase={state.simulationTransition} />
         </div>
@@ -2959,11 +3000,14 @@ function Workbench({
                         ) : activeId === undefined ? (
                           tool === 'wire' ? (
                             <p className="mica-scene3d-inspector-hint">
-                              点击触点开始接线 · 点击导线选中 · Delete 删除
+                              点击触点开始接线 · 点击导线选中
+                              <span className="mica-scene3d-key-hint"> · Delete 删除</span>
                             </p>
                           ) : tool === 'path' ? (
                             <p className="mica-scene3d-inspector-hint">
-                              选择铺设类型后在地面或坡道单击落点，双击或按 Enter 完成。
+                              选择铺设类型后，点击地面或坡道落点。
+                              <span className="mica-scene3d-key-hint">双击或按 Enter 完成。</span>
+                              <span className="mica-scene3d-touch-hint">至少两点后点“完成”。</span>
                             </p>
                           ) : (
                             <ScenePhysicsPanel

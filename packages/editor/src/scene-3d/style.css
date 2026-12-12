@@ -1,5 +1,6 @@
 @import '@vscode/codicons/dist/codicon.css';
 @import '../workbench/styles/shell.css';
+@import '../workbench/styles/operation-guide.css';
 
 .mica-scene3d {
   container-type: inline-size;
@@ -260,8 +261,12 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.mica-scene3d-camera {
+.mica-scene3d-view .mica-guide-trigger {
   right: 10px;
+  bottom: 10px;
+}
+.mica-scene3d-camera {
+  right: 62px;
   bottom: 10px;
 }
 .mica-scene3d-stats {
@@ -319,6 +324,34 @@
 }
 .mica-scene3d-snap-hint {
   color: var(--mica-muted);
+}
+.mica-scene3d-main:not([data-panels='inline']) {
+  --scene-touch-display: flex;
+  --scene-key-display: none;
+}
+@media (pointer: coarse) {
+  .mica-scene3d-main {
+    --scene-touch-display: flex;
+    --scene-key-display: none;
+  }
+}
+.mica-scene3d-key-hint {
+  display: var(--scene-key-display, inline);
+}
+.mica-scene3d-touch-hint {
+  display: var(--scene-touch-display, none);
+  gap: 4px;
+}
+.mica-scene3d-snap-status button {
+  pointer-events: auto;
+  min-width: 44px;
+  min-height: 44px;
+  background: var(--mica-bg);
+  border: 1px solid var(--mica-border);
+}
+.mica-scene3d-snap-status:has(button) {
+  gap: 4px;
+  padding: 4px 6px;
 }
 .mica-scene3d-wire-info {
   display: grid;
@@ -1167,22 +1200,31 @@
 }
 @container scene3d-view (height < 440px) {
   .mica-scene3d-snap-status {
-    display: none;
+    display: var(--scene-touch-display, none);
+    left: calc(var(--scene-tool-size) + 26px);
+    max-width: calc(100% - var(--scene-tool-size) - 36px);
   }
 }
-@container scene3d-view (width < 440px) {
+@container scene3d-view (width < 500px) {
   .mica-scene3d-stat:nth-child(2) {
     display: none;
   }
 }
-@container scene3d-view (width < 360px) {
+@container scene3d-view (width < 420px) {
   .mica-scene3d-stat:nth-child(3) {
     display: none;
   }
 }
-@container scene3d-view (width < 290px) {
-  .mica-scene3d-run-label,
+@container scene3d-view (width < 350px) {
   .mica-scene3d-stats {
+    display: none;
+  }
+  .mica-scene3d-snap-status {
+    flex-wrap: wrap;
+  }
+}
+@container scene3d-view (width < 290px) {
+  .mica-scene3d-run-label {
     display: none;
   }
 }
