@@ -2243,6 +2243,7 @@ export class Instance {
       delays: options.delays ?? new Map(),
       revision: 0,
       directObserverRevision: -1,
+      directPcObserved: false,
       directStateGuards: new Set(),
       directMemoryGuards: new Set(),
       directHookReads: new Set(),

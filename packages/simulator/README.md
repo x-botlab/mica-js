@@ -141,6 +141,22 @@ pnpm --filter @mica-js/simulator bench:propagation
 
 运行时基准检查结果正确性，再报告两次预热、20 次采样的中位数及 P95/P99：跨最大时间范围的稀疏推进、100,000 个连续定时边界、1,000 个休眠实例、derived 与直接 state 的反应扇出及干净观察源、存储和通道快照。堆变化包含自动 GC，不代表峰值占用。
 
+### Direct 多时钟寄存器合批原型
+
+单 JIT 的吞吐板显式设置 `batchExecution: true` 后，器件可以在翻译期间调用 `input.markDirectBatch?.({ pc, members, summarize })`。模型用纯函数计算同一段板时间内各组私有寄存器的最终值和下一发射位置。参见[调度和提交合同](../../docs/spec/jit/throughput.rst)及[三时钟示例](bench/direct-batch-fixture.mjs)。合批只替代已证明安全的寄存器指令，SRAM 读写、代码失效和发布仍执行原指令路径。
+
+原型支持 JS Direct 主代码区域内的指令和别名。成员不得同时标记指令体共享、通用合批、Direct 合块或忙等，也不得作为轮询或延时入口。启用调试、指令前钩子、Direct 定时服务、追踪提示、模板、分级执行或 Wasm 分片时，候选保守回退。摘要拒绝不改变原执行位置；连续拒绝时暂停尝试，等待重试时间、观察关系或外部输入发生变化。
+
+在仓库根目录运行 Node 发布构建基准：
+
+```sh
+pnpm --filter @mica-js/simulator... run build
+node packages/simulator/bench/direct-batch.mjs disabled-marked 64
+node packages/simulator/bench/direct-batch.mjs active 64
+```
+
+两组使用相同模型，分别关闭和开启合批。另有 `disabled`（关闭且无标记）、`no-mark`（开启但无标记）和 `always-decline`（运行时拒绝）对照。预热 0.05 ms 后，每窗推进 0.2 ms；最后一个参数改为 5000 即连续推进 1 秒。只计入 `runUntil` 的墙钟时间，在计时外根据各核就绪时间核对执行量，并验证寄存器、标志、恢复位置和 SRAM 计数。该负载不包含具体芯片的外设、总线或完整指令集开销。
+
 ### 合批执行基准
 
 [合批执行基准](bench/batch-execution.mjs)通过发布配置构建后的 Node ESM 运行最小验收负载：一个无订阅过程连续执行 65,536 次 `store8`，每轮等待 10 ps，`done` 发送最终 `cursor`。默认一次 `runUntil(655370)` 到结束，期望公开内存全部为 42、`cursor = 65536`、完成消息时间为 655360 ps。脚本同时比较三组：`batchExecution: false` 且使用同一过程注册（验证关闭功能时的声明绑定和建板成本）、`batchExecution: true` 且按 `{ process: { kind: 'start', index: 0 }, loop: 0 }` 注册、以及开启但无注册的对照。基线 SHA 构建不能注册，保持无注册。每组先核对字节、cursor 和完成时间，再参与计时；建板在计时外，仅 `runUntil` 进入稳态样本，默认 5 次预热和 25 轮轮换顺序的配对样本，报告中位数、P95/P99、新板建板至完成、逐对比值和阈值判定。

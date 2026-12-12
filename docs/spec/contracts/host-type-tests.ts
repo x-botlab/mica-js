@@ -18,6 +18,7 @@ import {
   type JitCodeMetadataInput,
   type JitCodeMetadataProvider,
   type JitBatchMark,
+  type JitDirectBatchMark,
   type JitDirectTiming,
   type JitLoopAddress,
   type JitLoopCandidate,
@@ -99,11 +100,20 @@ const createNode: DeviceFactory<NodeContext, NodeBatch> = (context) => {
       };
       const dependencies: readonly JitTranslationDependency[] = [{ offset: 0, length: 1 }];
       const batchMark: JitBatchMark = { pc: 0, stopBefore: 'deadline' };
+      const directBatchMark: JitDirectBatchMark = {
+        pc: input.pc,
+        members: [input.pc, input.pc + 1],
+        summarize: 'summarize',
+        transientWrites: ['scratch'],
+      };
       mark?.(input.pc, input.code.length);
       input.markDirectSpan?.(input.pc, 2);
       input.markDirectLoop?.(input.pc, loopCandidate);
       input.markTranslationDependencies?.(dependencies);
       input.markBatchLoop?.(batchMark);
+      input.markDirectBatch?.(directBatchMark);
+      // @ts-expect-error Direct batches must declare all translated members.
+      input.markDirectBatch?.({ pc: input.pc, summarize: 'summarize' });
       void [byte, base, version, mark, loopAddress, loopCandidate, dependencies, batchMark];
       builder.instruction({ pc: input.pc, nextPc: input.pc + 1 }, (body) => body.stop());
       return builder.finish();
@@ -187,16 +197,22 @@ const description: BoardDescription = {
   nets: [{ id: 'ground', voltage: 0, pins: [{ instance: 'node', pin: 'reference' }] }],
 };
 const validOptions: BoardOptions = {
+  directTracePolicy: { samplePs: 10_000_000, maxOperations: 128 },
   seed: 0,
   execution: 'throughput',
   cpuQuantum: 10_000_000,
   batchExecution: true,
+  boardFusion: true,
+  wasmShards: false,
 };
 const onlyOption: Record<keyof BoardOptions, number> = {
+  directTracePolicy: 0,
   seed: 0,
   execution: 0,
   cpuQuantum: 0,
   batchExecution: 0,
+  boardFusion: 0,
+  wasmShards: 0,
 };
 void onlyOption;
 const board: Board = createBoard(library, description, validOptions);

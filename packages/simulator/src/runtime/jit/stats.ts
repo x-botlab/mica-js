@@ -589,6 +589,8 @@ export interface JitRuntimeHost extends Pick<
   flushDeferredElectrical(): void;
   flushDeferredElectricalForSlots(slots: readonly number[] | undefined, unknown: boolean): void;
   canContinueDirect(jit: Jit, horizon: number): boolean;
+  /** Read-only admission for a private Direct batch starting at frame time. */
+  directBatchLimit(jit: Jit, now: number, deadline: number): number | undefined;
   /** Validate the scheduler window and reserve one one-shot batch commit. */
   prepareBatch(batch: BoundBatch, schedulerYieldAt?: number): PreparedBatch | undefined;
   stageBatchPublication(instance: Instance, kind: BatchKind): void;

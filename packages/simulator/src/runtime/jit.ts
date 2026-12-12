@@ -21,6 +21,7 @@ import {
 } from './jit/polling';
 import { runTemplateSequence } from './jit/templates';
 import { DebugSkipInstruction, DebugTrapInterrupt, beforeJitInstructionDebug } from './jit/debug';
+export { type DirectBatchStats, readDirectBatchStats } from './jit/direct-batch';
 export {
   type BoundarySource,
   type DirectCheckpointStats,

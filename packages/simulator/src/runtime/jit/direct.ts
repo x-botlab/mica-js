@@ -46,6 +46,7 @@ import {
   updateDirectDelays,
 } from './marks';
 import { DebugSkipInstruction, DebugTrapInterrupt, handleJitDebugTrap } from './debug';
+import { prepareDirectBatches } from './direct-batch';
 
 /** Settle one checkpoint boundary and attribute it to its source when diagnostics are on. */
 function checkpointBoundary(
@@ -111,6 +112,7 @@ export function refreshDirectGuards(jit: Jit, hookReads?: Dependencies, running 
   )
     return false;
   jit.directObserverRevision = instance.observerRevision;
+  jit.directPcObserved = instance.stateResources.get(jit.options.pc)!.subscribers.size > 0;
   for (const [name, slot] of instance.stateResources) {
     // Hook reads are entry barriers; only ordinary subscribers publish dynamically.
     const blocked = slot.subscribers.size > 0;
@@ -547,7 +549,7 @@ const mergedFunctionsCache = new WeakMap<
 >();
 
 /** Merge model-level functions and JIT-appended helper functions (JIT helpers win on conflicts). */
-function mergedDirectFunctions(
+export function mergedDirectFunctions(
   declarations: ReadonlyMap<string, import('@mica-js/device-model').DeclarationIR>,
   jitFunctions: Jit['functions'],
 ):
@@ -1045,6 +1047,14 @@ class DirectFrame implements RuntimeDirectFrame {
             return false;
           }
         }
+        // Direct tracks the implicit next-PC write as dirty; unlike explicit state writes it
+        // does not checkpoint on a subscriber. A newly watched PC needs the scheduler's
+        // instruction boundaries. A cooling trace also needs an idle turn before detaching.
+        if (jit.directPcObserved || jit.directBatches?.needsIdle) {
+          this.boundarySettled = true;
+          if (checkpointStats !== undefined) checkpointStats.exits++;
+          return false;
+        }
         this.stopAfterInstruction = false;
         board.flushDeferredElectricalForSlots(
           jit.readElectricalSlots,
@@ -1336,6 +1346,7 @@ export function runDirect(
     )
       return 'declined';
     refreshDirectGuards(jit, hookReads);
+    if (jit.directPcObserved) return 'declined';
     if (jit.directSkip === pc) return 'declined';
     if (jit.options.directTier !== undefined && !directTierAdmitted(jit, jit.cache.get(pc))) {
       // The PC has not reached its promotion threshold yet. Only a translated, admitted
@@ -1346,6 +1357,10 @@ export function runDirect(
     }
     if (jit.direct === undefined && ensureDirectSession(board, jit) === undefined)
       return 'declined';
+  } else if (jit.directObserverRevision !== instance.observerRevision) {
+    // The old suffix must finish once. Refresh the flag so its final checkpoint yields if
+    // an observer began watching PC while this instruction was suspended.
+    refreshDirectGuards(jit);
   }
   const direct = jit.direct!;
   const frame = direct.frame as RuntimeDirectFrame;
@@ -1363,6 +1378,10 @@ export function runDirect(
     direct.lastRunElapsedPs = 0;
   }
   const layout = jit.directLayout!;
+  const batchDeadline =
+    jit.directBatches === undefined
+      ? Infinity
+      : prepareDirectBatches(board, jit, direct, layout, mergedDirectFunctions);
   for (;;) {
     if (jit.options.beforeInstruction !== undefined) board.flushDeferredElectrical();
     else
@@ -1389,7 +1408,10 @@ export function runDirect(
       const sampleDeadline = direct.hotLoops?.sampleDeadline(board.time) ?? Infinity;
       const runDeadline = Math.min(board.executionEnd, board.events.time, sampleDeadline);
       try {
-        reason = direct.session.run(frame, runDeadline);
+        reason = direct.session.run(
+          frame,
+          batchDeadline === Infinity ? runDeadline : Math.min(runDeadline, batchDeadline),
+        );
       } catch (cause) {
         if (cause instanceof DebugTrapInterrupt) {
           trapError = cause;
@@ -1491,7 +1513,7 @@ export function runDirect(
     // marks the session stale before a successor can use the new generation.
     if (frame.resume) {
       const wake = Math.max(frame.due, board.time);
-      if (!jit.directStale && board.canContinueDirect(jit, wake)) {
+      if (!jit.directStale && wake < batchDeadline && board.canContinueDirect(jit, wake)) {
         board.time = wake;
         board.current = instance;
         pending = true;

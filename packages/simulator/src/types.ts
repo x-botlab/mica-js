@@ -93,6 +93,29 @@ export interface JitBatchMark {
     readonly transientWrites?: readonly string[];
   };
 }
+/**
+ * Candidate for advancing a private register sequence inside Direct execution.
+ *
+ * `pc` is an entry in this translation, and `members` includes it and every instruction
+ * the summary may replace. Members in other blocks must first be translated normally.
+ * Re-report the mark whenever translating the entry, including translation cache hits.
+ *
+ * `summarize` names a synchronous pure IR function with three number parameters
+ * `(nowPs, endExclusivePs, entryPc)`. Return none to run the original instruction, or a
+ * record with number fields `nextAtPs`, `nextPc`, and `instructions`, followed by the
+ * number or bool states to commit. The model is responsible for equivalence to the
+ * original sequence, including instruction order, timing and the first unexecuted PC.
+ * `nextAtPs` must be strictly between the supplied times. The host writes the JIT PC.
+ *
+ * List any states written and restored by the original instructions in `transientWrites`.
+ * The host protects all original writes, including transient writes and the implicit PC.
+ */
+export interface JitDirectBatchMark {
+  readonly pc: number;
+  readonly members: readonly number[];
+  readonly summarize: string;
+  readonly transientWrites?: readonly string[];
+}
 /** Direct 时间准入声明；`service` 引用本实例 number 状态，`blocked` 引用安静的 pure fn 且依赖 `service`。 */
 export interface JitDirectTiming {
   /**
@@ -170,6 +193,11 @@ export interface JitTranslateInput extends JitDirectTimingInput {
    * 每次翻译都必须重新提交标记，即使复用已缓存块；非法或重复标记只取消该入口的优化。
    */
   readonly markBatchLoop?: (mark: JitBatchMark) => void;
+  /**
+   * Report a Direct register batch candidate during synchronous translation. Available
+   * only for throughput execution with `batchExecution` and a single JIT.
+   */
+  readonly markDirectBatch?: (mark: JitDirectBatchMark) => void;
   readonly debug?: JitDebugTranslateHint;
 }
 export type JitTranslate = (input: JitTranslateInput, builder: JitBlockBuilder) => BlockIR;

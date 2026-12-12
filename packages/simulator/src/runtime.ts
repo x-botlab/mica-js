@@ -933,6 +933,22 @@ class BoardRuntime implements Board {
       this.events.nextTime > horizon
     );
   }
+  private hasBatchOwner(instance: Instance): boolean {
+    return (
+      this.batchExecution && this.dispatchDepth === 0 && this.current === instance && instance.valid
+    );
+  }
+  directBatchLimit(jit: Jit, now: number, deadline: number): number | undefined {
+    if (
+      !Number.isSafeInteger(now) ||
+      !this.hasBatchOwner(jit.instance) ||
+      !this.canContinueDirect(jit, now) ||
+      !this.boundaryIsClean()
+    )
+      return undefined;
+    const end = Math.min(deadline, this.executionEnd, this.events.nextTime);
+    return Number.isSafeInteger(end) && end > now ? end : undefined;
+  }
   recordBatch(kind: BatchKind, stage: BatchStage): void {
     const stats = this.batchStats?.[kind];
     if (stats !== undefined) stats[stage]++;
@@ -956,14 +972,7 @@ class BoardRuntime implements Board {
   prepareBatch(batch: BoundBatch, schedulerYieldAt?: number): PreparedBatch | undefined {
     const kind = batch.resumeBlock === undefined ? 'jit' : 'process';
     if (kind === 'process') this.recordBatch(kind, 'attempts');
-    if (
-      !this.batchExecution ||
-      this.status !== 'ready' ||
-      this.phase !== 'execute' ||
-      this.dispatchDepth !== 0 ||
-      this.current !== batch.instance ||
-      !batch.instance.valid
-    )
+    if (this.status !== 'ready' || this.phase !== 'execute' || !this.hasBatchOwner(batch.instance))
       return this.declineBatch(kind, 'scheduler');
     if (this.models.length !== 0 || this.readyJits.length !== 0)
       return this.declineBatch(kind, 'ready');
@@ -976,14 +985,7 @@ class BoardRuntime implements Board {
         !waiter.instance.dependenciesCurrent(waiter.dependencies)
       )
         return this.declineBatch(kind, 'waiter');
-    if (
-      this.pendingElectricalSlot !== -1 ||
-      this.pendingSwitchedLength !== 0 ||
-      this.pendingFusedLength !== 0 ||
-      this.deferredDeadLength !== 0 ||
-      this.observations.size !== 0
-    )
-      return this.declineBatch(kind, 'publication');
+    if (!this.boundaryIsClean()) return this.declineBatch(kind, 'publication');
     if (
       this.oscillatorParking?.parkedCount &&
       this.oscillatorParking.wakeForBatch(batch.instance, batch.writes, this.time)

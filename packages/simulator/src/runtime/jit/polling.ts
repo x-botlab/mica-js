@@ -6,7 +6,7 @@ import type {
   ResourceSlot,
 } from '../state';
 import type { ExecutionSignal } from '@mica-js/compiler';
-import type { JitLoopCandidate, JitTranslationDependency } from '../../types';
+import type { JitDirectBatchMark, JitLoopCandidate, JitTranslationDependency } from '../../types';
 import { MAX_TIME, time } from '../execution';
 import { acceptSync } from '../errors';
 import { borrowedBytesView, dataObject, finite } from '../../values';
@@ -41,6 +41,11 @@ import {
   resolveBatchDirectConflicts,
 } from './marks';
 import { hasActiveDebugTranslateHint } from './debug';
+import {
+  type CapturedDirectBatchMark,
+  captureDirectBatchMark,
+  commitDirectBatchMarks,
+} from './direct-batch';
 import {
   commitDirectTranslation,
   ensureDirectSession,
@@ -390,6 +395,8 @@ export function translateBlock(
       jit.options.directTiming !== undefined ? [] : undefined;
     const batchMarks: CapturedBatchMark[] | undefined =
       board.batchExecution && board.execution === 'throughput' ? [] : undefined;
+    const directBatchEnabled = batchMarks !== undefined && board.jits.length === 1;
+    let directBatchMarks: CapturedDirectBatchMark[] | undefined;
     const dependencyMarks = jit.options.translationIdentity !== undefined;
     const loadFunctionGroups = jit.loadFunctionGroups;
     marking =
@@ -457,6 +464,14 @@ export function translateBlock(
                 batchMarks.push(captureBatchMark(mark));
               },
             }),
+        ...(!directBatchEnabled
+          ? {}
+          : {
+              markDirectBatch: (mark: JitDirectBatchMark): void => {
+                if (!marking) return;
+                (directBatchMarks ??= []).push(captureDirectBatchMark(mark));
+              },
+            }),
         ...(!dependencyMarks
           ? {}
           : {
@@ -503,6 +518,7 @@ export function translateBlock(
     marking = false;
     const block = validateBoundBlockIR(result, jit.model);
     if (block.instructions[0]?.pc !== pc) throw new TypeError('Translated first pc does not match');
+    const primaryView = directBatchEnabled && codeRegion?.memory === jit.options.code;
     const instructions = block.instructions.map((instruction) => {
       const region = codeRegionFor(jit, instruction.pc);
       return {
@@ -512,6 +528,7 @@ export function translateBlock(
         polling: isPollingInstruction(instruction.body, instruction.pc, jit.options.pc),
         codeRegion: region,
         codeVersion: jit.instance.codeVersion(region?.memory ?? jit.options.code),
+        ...(primaryView && region === codeRegion ? { directBatchPrimary: true as const } : {}),
       };
     });
     // Batch routes are attached first so the Direct timing pass can distinguish a span
@@ -538,6 +555,8 @@ export function translateBlock(
       jit.cache.set(entry.pc, entry);
       jit.cacheMemories.add(entry.codeRegion?.memory ?? jit.options.code);
     }
+    if (directBatchMarks !== undefined || jit.directBatches !== undefined)
+      commitDirectBatchMarks(jit, instructions, directBatchMarks ?? []);
     if (jit.options.directTier !== undefined) reconcilePromotions(jit, instructions, oldEntries);
     // A block may legally span multiple PCs. Every entry gets its own logical region; direct
     // sessions only admit primary/fallback entries. The start region only supplies the
