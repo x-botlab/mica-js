@@ -2629,6 +2629,7 @@ function Workbench({
   const toolbarExtraItems = registry.toolbar.filter((item) => registry.visible(item));
   function guideContext(): (typeof sceneGuideChapters)[number]['id'] {
     if (placing) return 'place';
+    if (hasWrench && (runTool === 'push' || runTool === 'upright')) return 'body';
     if (running) return 'run';
     if (viewportTool === undefined) return 'view';
     if (viewportTool === 'wire' || viewportTool === 'path') return viewportTool;

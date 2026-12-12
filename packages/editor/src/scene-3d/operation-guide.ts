@@ -102,12 +102,34 @@ export const sceneGuideChapters = [
       { label: '器件控件', action: '用“选择”按住按钮、点按开关或拖动旋钮' },
       { label: '精调旋钮', action: '按住 `Shift` 拖动，或悬停时按住 `Alt` 滚动滚轮', touch: null },
       { label: '复位旋钮', action: '双击非连续旋钮', touch: null },
-      { label: '推拽', action: '用“推拽”点动态刚体轻推，或拖动施力' },
+      { label: '刚体交互', action: '支持施力的仿真可使用“推拽”和“扶正”工具' },
       {
         label: '电气探针',
         action: '用“探针”悬停在触点或导线上查看电压',
         touch: '开启“探针”查看导线的电位着色',
       },
+    ],
+  },
+  {
+    id: 'body',
+    diagram: 'upright',
+    title: '推拽与扶正',
+    icon: 'arrow-up',
+    rows: [
+      { label: '轻推', action: '运行时选“推拽”，轻点动态刚体' },
+      { label: '稳定抓取', action: '用“推拽”直接拖动刚体，松开结束抓取' },
+      {
+        label: '按抓取点施力',
+        action: '在“推拽”中按住 `Shift` 再拖动刚体',
+        touch: '在“推拽”中长按刚体 400 毫秒，蓝环变橙后拖动',
+      },
+      {
+        label: '结束抓取',
+        action: '松开鼠标左键',
+        touch: '松手或按下第二指。双指捏合或张开可缩放视角',
+      },
+      { label: '一键扶正', action: '选“扶正”，点倒下的车身或车轮。绿框和向上箭头表示正在扶正' },
+      { label: '中断扶正', action: '切回“推拽”，重新拖动刚体' },
     ],
   },
 ] as const satisfies readonly GuideChapter[];

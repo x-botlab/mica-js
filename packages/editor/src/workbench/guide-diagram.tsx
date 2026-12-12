@@ -12,6 +12,7 @@ const captions = {
   select: '点选器件，显示选中轮廓',
   label: '点导线，放置网标',
   run: '按住按钮，观察指示灯',
+  upright: '选“扶正”，点倒下的车身',
 };
 export type DiagramKind = keyof typeof captions;
 const duration = 5;
@@ -148,6 +149,56 @@ function Device({ solid }: { solid: boolean }) {
 
 function Demo({ kind, touch }: { kind: DiagramKind; touch: boolean }) {
   if (kind === 'wire' || kind === 'path') return <Route wire={kind === 'wire'} touch={touch} />;
+  if (kind === 'upright')
+    return (
+      <>
+        <path d="M53 80H227" stroke={muted} />
+        <g>
+          <animateTransform
+            {...cycle}
+            attributeName="transform"
+            type="translate"
+            keyTimes="0;.2;.4;.6;.78;1"
+            values="140 65;140 65;140 36;140 36;140 52;140 52"
+          />
+          <g>
+            <animateTransform
+              {...cycle}
+              attributeName="transform"
+              type="rotate"
+              keyTimes="0;.32;.58;1"
+              values="90;90;0;0"
+            />
+            <rect
+              x="-15"
+              y="-24"
+              width="30"
+              height="44"
+              rx="5"
+              fill={surface}
+              stroke="currentColor"
+            />
+            <path d="M-8 -15H8V-8H-8Z" fill="currentColor" />
+            <circle cy="17" r="11" fill={surface} stroke="currentColor" strokeWidth="2" />
+          </g>
+          <g stroke="#4ade80" strokeWidth="2" fill="none">
+            <animate
+              {...cycle}
+              attributeName="opacity"
+              calcMode="discrete"
+              keyTimes="0;.2;.78;1"
+              values="0;1;0;0"
+            />
+            <rect x="-34" y="-30" width="68" height="62" rx="3" />
+            <path d="M49 13V-14M42 -7L49 -14L56 -7" />
+          </g>
+        </g>
+        <g transform="translate(146 64)">
+          <Tap at={0.18} />
+          <Pointer touch={touch} />
+        </g>
+      </>
+    );
   if (kind === 'run')
     return (
       <g transform="translate(80 44)">
