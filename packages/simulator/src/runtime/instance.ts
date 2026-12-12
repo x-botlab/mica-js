@@ -368,6 +368,7 @@ export class Instance {
   >();
   /** 按 memory 维护的代码代际；只有 code region 内写入才递增。 */
   private readonly codeVersions = new Map<string, number>();
+  private readonly codeVersionBoxes = new Map<string, { value: number }>();
   /** Registered JITs per code memory, in attachment order, with their widest physical range. */
   readonly codeMemories = new Map<string, { readonly jit: Jit; readonly size: number }[]>();
   private readonly directMemoryMasks: {
@@ -1029,6 +1030,14 @@ export class Instance {
   codeVersion(name: string): number {
     return this.codeVersions.get(name) ?? 0;
   }
+  codeVersionBox(name: string): { readonly value: number } {
+    let box = this.codeVersionBoxes.get(name);
+    if (box === undefined) {
+      box = { value: this.codeVersions.get(name) ?? 0 };
+      this.codeVersionBoxes.set(name, box);
+    }
+    return box;
+  }
   private intersectsCodeRegion(
     regionSize: number,
     offset: number | undefined,
@@ -1106,7 +1115,10 @@ export class Instance {
     for (let index = 0; index < bindings.length; index++) {
       const binding = bindings[index]!;
       if (binding.jit.active && this.intersectsCodeRegion(binding.size, offset, size)) {
-        this.codeVersions.set(name, this.codeVersion(name) + 1);
+        const nextVersion = this.codeVersion(name) + 1;
+        this.codeVersions.set(name, nextVersion);
+        const box = this.codeVersionBoxes.get(name);
+        if (box !== undefined) box.value = nextVersion;
         break;
       }
     }

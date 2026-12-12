@@ -828,3 +828,1092 @@ test('P5.1b: artifact cache emissionClone preserves guardedFastPath across sessi
   assert.equal(f2.time, f1.time);
   s2.dispose();
 });
+
+test('P5.1c: guard implication subsumption and assumedStates specialization with sound fallback', () => {
+  const names = ['pc', 'a', 'b', 'slow', 'solo', 'mode', 'stepPs', 'ready'];
+  const buildBoolFn = (fnName, condOpBuilder) => {
+    let id = 0;
+    const ops = [];
+    const val = (op, type = 'bool') => {
+      const r = id++;
+      ops.push({ ...op, result: r, type: { kind: type } });
+      return r;
+    };
+    const c = (v) =>
+      val(
+        {
+          kind: 'constant',
+          constant: { kind: typeof v === 'boolean' ? 'bool' : 'number', value: v },
+        },
+        typeof v === 'boolean' ? 'bool' : 'number',
+      );
+    const r = (name) => val({ kind: 'read', resource: 'state', name }, 'number');
+    const out = condOpBuilder({ val, c, r });
+    ops.push({ kind: 'returnValue', value: out });
+    return {
+      kind: 'function',
+      name: fnName,
+      pure: true,
+      params: [],
+      returns: { kind: 'bool' },
+      body: { operations: ops },
+    };
+  };
+
+  // guardStrong: mode === 7 && stepPs === 4000
+  const guardStrong = buildBoolFn('guardStrong', ({ val, c, r }) => {
+    const m = r('mode');
+    const s = r('stepPs');
+    const eq7 = val({ kind: 'binary', operator: 'equal', left: m, right: c(7) });
+    const eqStep = val({ kind: 'binary', operator: 'equal', left: s, right: c(4000) });
+    return val({
+      kind: 'and',
+      left: eq7,
+      right: { type: { kind: 'bool' }, body: { operations: [{ kind: 'yield', value: eqStep }] } },
+    });
+  });
+
+  // guardWeak: (mode === 2 || mode === 7) && stepPs === 4000
+  const guardWeak = buildBoolFn('guardWeak', ({ val, c, r }) => {
+    const m = r('mode');
+    const s = r('stepPs');
+    const eq2 = val({ kind: 'binary', operator: 'equal', left: m, right: c(2) });
+    const eq7 = val({ kind: 'binary', operator: 'equal', left: m, right: c(7) });
+    const orMode = val({
+      kind: 'or',
+      left: eq2,
+      right: { type: { kind: 'bool' }, body: { operations: [{ kind: 'yield', value: eq7 }] } },
+    });
+    const eqStep = val({ kind: 'binary', operator: 'equal', left: s, right: c(4000) });
+    return val({
+      kind: 'and',
+      left: orMode,
+      right: { type: { kind: 'bool' }, body: { operations: [{ kind: 'yield', value: eqStep }] } },
+    });
+  });
+
+  const makeSpecInst = (
+    pc,
+    nextPc,
+    targetPc,
+    guardName,
+    withSoloBranch,
+    writeName,
+    delta,
+    delay,
+  ) => {
+    let id = 0;
+    const ops = [];
+    const val = (op, type = 'number', out = ops) => {
+      const r = id++;
+      out.push({ ...op, result: r, type: { kind: type } });
+      return r;
+    };
+    const c = (v, out = ops) =>
+      val(
+        {
+          kind: 'constant',
+          constant: { kind: typeof v === 'boolean' ? 'bool' : 'number', value: v },
+        },
+        typeof v === 'boolean' ? 'bool' : 'number',
+        out,
+      );
+    const cond = val({ kind: 'callValue', pure: true, name: guardName, args: [] }, 'bool');
+    const yesOps = [];
+    if (withSoloBranch) {
+      const m = val({ kind: 'read', resource: 'state', name: 'mode' }, 'number', yesOps);
+      const isSolo = val(
+        { kind: 'binary', operator: 'equal', left: m, right: c(2, yesOps) },
+        'bool',
+        yesOps,
+      );
+      const soloCur = val({ kind: 'read', resource: 'state', name: 'solo' }, 'number', yesOps);
+      const soloNext = val(
+        { kind: 'binary', operator: 'add', left: soloCur, right: c(1, yesOps) },
+        'number',
+        yesOps,
+      );
+      const wCur = val({ kind: 'read', resource: 'state', name: writeName }, 'number', yesOps);
+      const wNext = val(
+        { kind: 'binary', operator: 'add', left: wCur, right: c(delta, yesOps) },
+        'number',
+        yesOps,
+      );
+      yesOps.push({
+        kind: 'if',
+        condition: isSolo,
+        yes: { operations: [{ kind: 'write', name: 'solo', value: soloNext }] },
+        no: { operations: [{ kind: 'write', name: writeName, value: wNext }] },
+      });
+    } else {
+      const wCur = val({ kind: 'read', resource: 'state', name: writeName }, 'number', yesOps);
+      const wNext = val(
+        { kind: 'binary', operator: 'add', left: wCur, right: c(delta, yesOps) },
+        'number',
+        yesOps,
+      );
+      yesOps.push({ kind: 'write', name: writeName, value: wNext });
+    }
+    const rdy = val({ kind: 'read', resource: 'state', name: 'ready' }, 'number', yesOps);
+    const stp = val({ kind: 'read', resource: 'state', name: 'stepPs' }, 'number', yesOps);
+    const mult = val(
+      { kind: 'binary', operator: 'multiply', left: c(1, yesOps), right: stp },
+      'number',
+      yesOps,
+    );
+    const rdyNext = val(
+      { kind: 'binary', operator: 'add', left: rdy, right: mult },
+      'number',
+      yesOps,
+    );
+    yesOps.push({ kind: 'write', name: 'ready', value: rdyNext });
+    yesOps.push({ kind: 'redirect', target: c(targetPc, yesOps), delay: c(delay, yesOps) });
+    ops.push({ kind: 'if', condition: cond, yes: { operations: yesOps } });
+
+    const slowCur = val({ kind: 'read', resource: 'state', name: 'slow' });
+    ops.push({
+      kind: 'write',
+      name: 'slow',
+      value: val({ kind: 'binary', operator: 'add', left: slowCur, right: c(1) }),
+    });
+    ops.push({ kind: 'write', name: 'pc', value: c(targetPc) });
+    ops.push({ kind: 'elapse', duration: c(delay) });
+    return { pc, nextPc, body: { operations: ops } };
+  };
+
+  const session = compileDirectJit.createSession({
+    states: new Map(names.map((n, i) => [n, i])),
+    memories: new Map(),
+    pc: { name: 'pc', index: 0 },
+    functions: new Map([
+      ['guardStrong', guardStrong],
+      ['guardWeak', guardWeak],
+    ]),
+    host: true,
+    split: true,
+    shardSize: 1,
+  });
+  session.add([
+    makeSpecInst(0, 2, 10, 'guardStrong', false, 'a', 1, 2),
+    makeSpecInst(10, 12, 0, 'guardWeak', true, 'b', 2, 3),
+  ]);
+
+  const refRun = (deadline, startPc, mode, stepPs = 4000) => {
+    const s = [startPc, 0, 0, 0, 0, mode, stepPs, 0];
+    let time = 0;
+    let resume = false;
+    while (time < deadline) {
+      const pc = s[0];
+      const ok =
+        pc === 0 ? mode === 7 && stepPs === 4000 : (mode === 2 || mode === 7) && stepPs === 4000;
+      if (ok) {
+        if (pc === 0) s[1] += 1;
+        else if (mode === 2) s[4] += 1;
+        else s[2] += 2;
+        s[7] += stepPs;
+      } else {
+        s[3] += 1;
+      }
+      const next = pc === 0 ? 10 : 0;
+      const delay = pc === 0 ? 2 : 3;
+      s[0] = next;
+      const due = time + delay;
+      if (due >= deadline) {
+        time = deadline;
+        resume = true;
+        break;
+      }
+      time = due;
+    }
+    return { states: s, time, resume };
+  };
+
+  // Warmup builds closed 2-PC ring where guardStrong subsumes guardWeak.
+  const warm = makeFrame(session, [0, 0, 0, 0, 0, 7, 4000, 0], []).frame;
+  assert.equal(session.run(warm, 300), 'deadline');
+  const rep = session[FUSION_PROBE]();
+  assert.equal(rep.active, 1);
+  assert.equal(rep.routes[0]?.closed, true);
+
+  // Verify +-1 ps parity in specialized mode (mode === 7).
+  for (let d = 1; d <= 30; d++) {
+    const f = makeFrame(session, [0, 0, 0, 0, 0, 7, 4000, 0], []).frame;
+    assert.equal(session.run(f, d), 'deadline');
+    const exp = refRun(d, 0, 7);
+    assert.deepEqual(f.states, exp.states, `mode 7 mismatch at ${d}`);
+    assert.equal(f.time, exp.time);
+    assert.equal(f.resume !== 0, exp.resume);
+  }
+
+  // Verify sound fallback when mode === 2 (guardStrong false, guardWeak true!), entering directly at PC 10.
+  const fSolo = makeFrame(session, [10, 0, 0, 0, 0, 2, 4000, 0], []).frame;
+  assert.equal(session.run(fSolo, 25), 'deadline');
+  const expSolo = refRun(25, 10, 2);
+  assert.deepEqual(
+    fSolo.states,
+    expSolo.states,
+    'mode 2 fallback entering at pc=10 must run solo branch safely',
+  );
+  assert.equal(fSolo.time, expSolo.time);
+  assert.equal(fSolo.states[4] > 0, true);
+  assert.equal(fSolo.states[2], 0);
+  session.dispose();
+});
+
+test('P5.1c: trace-aware GuardedFastPath closed ring avoids double-invoke and cleans up on dispose', () => {
+  const base = makeGuardedFixture();
+  const { makeGuardedStep } = base;
+  const { binding } = makeGuardedFixture({
+    functions: new Map([['canFast', base.makeGuardFn('canFast')]]),
+  });
+  const session = compileDirectJit.createSession(binding);
+  session.add([
+    makeGuardedStep(0, 2, 10, 'canFast', 'a', 1, 2),
+    makeGuardedStep(10, 12, 0, 'canFast', 'b', 2, 3),
+  ]);
+
+  let attemptCalls = 0;
+  let attemptHits = 0;
+  const lease = session.installTrace(
+    0,
+    (frame, deadline) => {
+      attemptCalls++;
+      // Hit on every 3rd call when a is even and time + 2 < deadline
+      if (attemptCalls % 3 === 0 && frame.time + 2 < deadline && frame.states[1] % 2 === 0) {
+        attemptHits++;
+        frame.states[1] += 10;
+        frame.stateDirty[0] |= 1 << 1;
+        frame.states[0] = 10;
+        frame.stateDirty[0] |= 1 << 0;
+        frame.time += 2;
+        return 10;
+      }
+      return undefined;
+    },
+    true,
+  );
+  assert(lease);
+
+  const warm = makeFrame(session, [0, 0, 0, 0, 0, 0, true, 4, 0, 0]).frame;
+  assert.equal(session.run(warm, 400), 'deadline');
+  const report = session[FUSION_PROBE]();
+  assert.equal(report.active, 1, 'traced GuardedFastPath ring must fuse');
+  assert.equal(report.routes[0]?.closed, true);
+  assert.deepEqual(
+    [...report.routes[0].memberPcs].sort((x, y) => x - y),
+    [0, 10],
+  );
+
+  // Rejected installTrace on already-traced PC=0 must leave active closed ring untouched!
+  const beforeDetaches = report.detaches;
+  assert.equal(
+    session.installTrace(0, () => undefined, false),
+    undefined,
+  );
+  assert.equal(session[FUSION_PROBE]().active, 1);
+  assert.equal(session[FUSION_PROBE]().detaches, beforeDetaches);
+
+  const refRun = (deadline, quiet) => {
+    const s = [0, 0, 0, 0, 0, 0, quiet, 4, 0, 0];
+    let t = 0;
+    let resume = false;
+    let calls = 0;
+    let hits = 0;
+    while (t < deadline) {
+      const pc = s[0];
+      if (pc === 0) {
+        calls++;
+        if (calls % 3 === 0 && t + 2 < deadline && s[1] % 2 === 0) {
+          hits++;
+          s[1] += 10;
+          s[0] = 10;
+          t += 2;
+          continue;
+        }
+      }
+      if (quiet) {
+        if (pc === 0) s[1] += 1;
+        else s[2] += 2;
+        s[8] += 4;
+      } else {
+        s[5] += 1;
+      }
+      const next = pc === 0 ? 10 : 0;
+      const delay = pc === 0 ? 2 : 3;
+      s[0] = next;
+      const due = t + delay;
+      if (due >= deadline) {
+        t = deadline;
+        resume = true;
+        break;
+      }
+      t = due;
+    }
+    return { states: s, time: t, resume, calls, hits };
+  };
+
+  for (const d of [1, 2, 3, 5, 19, 40, 41, 42]) {
+    attemptCalls = 0;
+    attemptHits = 0;
+    const f = makeFrame(session, [0, 0, 0, 0, 0, 0, true, 4, 0, 0]).frame;
+    assert.equal(session.run(f, d), 'deadline');
+    const exp = refRun(d, true);
+    assert.deepEqual(f.states, exp.states, `traced ring fast state mismatch at ${d}`);
+    assert.equal(f.time, exp.time);
+    assert.equal(f.resume !== 0, exp.resume);
+    assert.equal(attemptCalls, exp.calls, `attempt call count mismatch at ${d}`);
+    assert.equal(attemptHits, exp.hits);
+  }
+
+  // Slow path: attempt declines and guard ALSO misses -> attempt must NOT be double-invoked!
+  attemptCalls = 0;
+  attemptHits = 0;
+  const slowF = makeFrame(session, [0, 0, 0, 0, 0, 0, false, 4, 0, 0]).frame;
+  assert.equal(session.run(slowF, 50), 'deadline');
+  const slowExp = refRun(50, false);
+  assert.deepEqual(slowF.states, slowExp.states);
+  assert.equal(slowF.time, slowExp.time);
+  assert.equal(attemptCalls, slowExp.calls, 'must never double-invoke trace attempt on guard miss');
+
+  // Disposing trace detaches and lets ring re-fuse without calling old attempt.
+  lease.dispose();
+  const callsAfterDispose = attemptCalls;
+  const fAfter = makeFrame(session, [0, 0, 0, 0, 0, 0, true, 4, 0, 0]).frame;
+  assert.equal(session.run(fAfter, 250), 'deadline');
+  assert.equal(attemptCalls, callsAfterDispose);
+  assert.equal(session[FUSION_PROBE]().active, 1);
+  session.dispose();
+});
+
+test('P5.1c: dead call pruning and tryEmitGuardedCall void if/else fast-write inlining preserve barriers and aliasing', () => {
+  const names = ['pc', 'x', 'ready', 'mode', 'coldCalls'];
+  const buildFn = (fnName, build) => {
+    let id = 0;
+    const ops = [];
+    const val = (op, type = 'number', out = ops) => {
+      const r = id++;
+      out.push({ ...op, result: r, type: { kind: type } });
+      return r;
+    };
+    const c = (v, out = ops) =>
+      val(
+        {
+          kind: 'constant',
+          constant: { kind: typeof v === 'boolean' ? 'bool' : 'number', value: v },
+        },
+        typeof v === 'boolean' ? 'bool' : 'number',
+        out,
+      );
+    const read = (name, out = ops) => val({ kind: 'read', resource: 'state', name }, 'number', out);
+    build({ val, c, read, ops });
+    return {
+      kind: 'function',
+      name: fnName,
+      pure: false,
+      params: [],
+      body: { operations: ops },
+    };
+  };
+
+  const coldHelper = buildFn('coldHelper', ({ val, c, read, ops }) => {
+    const curC = read('coldCalls');
+    const nextC = val({ kind: 'binary', operator: 'add', left: curC, right: c(1) });
+    ops.push({ kind: 'write', name: 'coldCalls', value: nextC });
+    const curX = read('x');
+    const nextX = val({ kind: 'binary', operator: 'add', left: curX, right: c(100) });
+    ops.push({ kind: 'write', name: 'x', value: nextX });
+    ops.push({ kind: 'return' });
+  });
+
+  // selectNext reads `x` into preamble (`oldX`), then in fast branch writes `x = oldX + 1` and `ready = oldX * 10`
+  // (exercises read-before-write aliasing protection!) or calls coldHelper() when mode !== 1.
+  const selectNext = buildFn('selectNext', ({ val, c, read, ops }) => {
+    const oldX = read('x');
+    const m = read('mode');
+    const eq1 = val({ kind: 'binary', operator: 'equal', left: m, right: c(1) }, 'bool');
+    const yesOps = [];
+    const xPlus1 = val(
+      { kind: 'binary', operator: 'add', left: oldX, right: c(1) },
+      'number',
+      yesOps,
+    );
+    yesOps.push({ kind: 'write', name: 'x', value: xPlus1 });
+    const xTimes10 = val(
+      { kind: 'binary', operator: 'multiply', left: oldX, right: c(10) },
+      'number',
+      yesOps,
+    );
+    yesOps.push({ kind: 'write', name: 'ready', value: xTimes10 });
+    const noOps = [];
+    const noC = read('coldCalls', noOps);
+    const noNext = val(
+      { kind: 'binary', operator: 'add', left: noC, right: c(0, noOps) },
+      'number',
+      noOps,
+    );
+    noOps.push({ kind: 'write', name: 'coldCalls', value: noNext });
+    noOps.push({ kind: 'call', name: 'coldHelper', args: [] });
+    ops.push({
+      kind: 'if',
+      condition: eq1,
+      yes: { operations: yesOps },
+      no: { operations: noOps },
+    });
+    ops.push({ kind: 'return' });
+  });
+
+  const b0 = makeIrBuilder();
+  const cTrue = b0.c(true);
+  b0.operations.push({
+    kind: 'if',
+    condition: cTrue,
+    yes: { operations: [{ kind: 'call', name: 'selectNext', args: [] }] },
+    no: { operations: [{ kind: 'call', name: 'coldHelper', args: [] }] },
+  });
+  b0.elapse(b0.c(2));
+
+  const session = compileDirectJit.createSession({
+    states: new Map(names.map((n, i) => [n, i])),
+    memories: new Map(),
+    pc: { name: 'pc', index: 0 },
+    functions: new Map([
+      ['coldHelper', coldHelper],
+      ['selectNext', selectNext],
+    ]),
+    host: true,
+    split: false,
+  });
+  session.add([b0.finish(0, 0)]);
+
+  // Fast path: x: 5 -> 6, ready must read OLD x (5 * 10 = 50), coldCalls stays 0.
+  const fFast = makeFrame(session, [0, 5, 0, 1, 0], []).frame;
+  assert.equal(session.run(fFast, 2), 'deadline');
+  assert.deepEqual(fFast.states, [0, 6, 50, 1, 0]);
+  assert.equal(fFast.publishPending, false);
+
+  // Runtime BS observer on `x` (slot 1) sets publishPending = true during inlined fast write.
+  const fObs = makeFrame(session, [0, 5, 0, 1, 0], []).frame;
+  fObs.blockedStates[0] = 1 << 1;
+  fObs.publishCheckpoint = () => false;
+  assert.equal(session.run(fObs, 4), 'invalidated');
+  assert.equal(fObs.publishPending, true);
+  assert.deepEqual(fObs.states, [0, 6, 50, 1, 0]);
+
+  // Cold path (mode = 0) invokes coldHelper.
+  const fCold = makeFrame(session, [0, 5, 0, 0, 0], []).frame;
+  assert.equal(session.run(fCold, 2), 'deadline');
+  assert.deepEqual(fCold.states, [0, 105, 0, 0, 1]);
+  session.dispose();
+
+  // Dead branch referencing a missing callee still fails compilation loudly (soundness check).
+  const bad = makeIrBuilder();
+  const cT = bad.c(true);
+  bad.operations.push({
+    kind: 'if',
+    condition: cT,
+    yes: { operations: [] },
+    no: { operations: [{ kind: 'call', name: 'missingCallee', args: [] }] },
+  });
+  bad.elapse(bad.c(2));
+  assert.throws(() =>
+    compileDirectJit({
+      binding: {
+        states: new Map(names.map((n, i) => [n, i])),
+        memories: new Map(),
+        pc: { name: 'pc', index: 0 },
+        functions: new Map(),
+        host: true,
+      },
+      instructions: [bad.finish(0, 0)],
+    }),
+  );
+});
+
+test('P5.2: multi-core model-proved schedule specialization matches dynamic arbitration parity across frequency, mask, event, and tie-break changes', () => {
+  // 3-core model (100 / 250 / 250 MHz -> 10000 / 4000 / 4000 ps):
+  // Relative ready times (r0, r1, r2) with eventAtPs & runnableMask prove next core dispatch order without global time.
+  const names = [
+    'pc',
+    'c0',
+    'c1',
+    'c2',
+    'r0',
+    'r1',
+    'r2',
+    'cycle0',
+    'cycle1',
+    'cycle2',
+    'mask',
+    'lastCore',
+    'eventAtPs',
+    'arbitrations',
+  ];
+  const buildBool = (fnName, build) => {
+    let id = 0;
+    const ops = [];
+    const val = (op, type = 'bool') => {
+      const r = id++;
+      ops.push({ ...op, result: r, type: { kind: type } });
+      return r;
+    };
+    const c = (v) =>
+      val(
+        {
+          kind: 'constant',
+          constant: { kind: typeof v === 'boolean' ? 'bool' : 'number', value: v },
+        },
+        typeof v === 'boolean' ? 'bool' : 'number',
+      );
+    const read = (n) => val({ kind: 'read', resource: 'state', name: n }, 'number');
+    const andAll = (conds) => {
+      let cur = conds[0];
+      for (let i = 1; i < conds.length; i++) {
+        cur = val({
+          kind: 'and',
+          left: cur,
+          right: {
+            type: { kind: 'bool' },
+            body: { operations: [{ kind: 'yield', value: conds[i] }] },
+          },
+        });
+      }
+      return cur;
+    };
+    const out = build({ val, c, read, andAll });
+    ops.push({ kind: 'returnValue', value: out });
+    return {
+      kind: 'function',
+      name: fnName,
+      pure: true,
+      params: [],
+      returns: { kind: 'bool' },
+      body: { operations: ops },
+    };
+  };
+
+  // Ring sequence: 10000 / 5000 / 5000 ps (1:2:2 = 5 PCs) plus fallback on perturbation.
+  const arbitrateRef = (s) => {
+    // Dynamic reference scheduler picks earliest ready core enabled in mask; ties avoid lastCore cleanly.
+    const r = [s[4], s[5], s[6]];
+    const m = s[10];
+    let best = -1;
+    for (let c = 0; c < 3; c++) {
+      if ((m & (1 << c)) === 0) continue;
+      if (best === -1 || r[c] < r[best] || (r[c] === r[best] && best === s[11])) {
+        best = c;
+      }
+    }
+    return best === 0
+      ? s[0] === 0
+        ? 0
+        : 0
+      : best === 1
+        ? s[5] % 10000 === 0
+          ? 10
+          : 12
+        : s[6] % 10000 === 0
+          ? 20
+          : 22;
+  };
+
+  // Pure schedule guard specialized for nominal 10000/5000/5000 (5-PC closed cycle)
+  const makeStaticGuard5 = () =>
+    buildBool('canStatic5', ({ val, c, read, andAll }) =>
+      andAll([
+        val({ kind: 'binary', operator: 'equal', left: read('mask'), right: c(7) }),
+        val({ kind: 'binary', operator: 'equal', left: read('cycle0'), right: c(10000) }),
+        val({ kind: 'binary', operator: 'equal', left: read('cycle1'), right: c(5000) }),
+        val({ kind: 'binary', operator: 'equal', left: read('cycle2'), right: c(5000) }),
+        val({ kind: 'binary', operator: 'equal', left: read('eventAtPs'), right: c(0) }),
+      ]),
+    );
+
+  const makePerStepGuard5 = (fnName, checkFn) =>
+    buildBool(fnName, ({ val, c, read, andAll }) => {
+      const baseOk = val({ kind: 'callValue', pure: true, name: 'canStatic5', args: [] });
+      return andAll([baseOk, ...checkFn({ val, c, read })]);
+    });
+
+  const guardAfter0 = makePerStepGuard5('guardAfter0', ({ val, c, read }) => [
+    val({ kind: 'binary', operator: 'lessThanOrEqual', left: read('r1'), right: read('r2') }),
+    val({
+      kind: 'binary',
+      operator: 'lessThanOrEqual',
+      left: read('r1'),
+      right: val({ kind: 'binary', operator: 'add', left: read('r0'), right: read('cycle0') }),
+    }),
+    val({ kind: 'binary', operator: 'notEqual', left: read('lastCore'), right: c(1) }),
+  ]);
+  const guardAfter10 = makePerStepGuard5('guardAfter10', ({ val, c, read }) => [
+    val({ kind: 'binary', operator: 'lessThanOrEqual', left: read('r2'), right: read('r0') }),
+    val({
+      kind: 'binary',
+      operator: 'lessThanOrEqual',
+      left: read('r2'),
+      right: val({ kind: 'binary', operator: 'add', left: read('r1'), right: read('cycle1') }),
+    }),
+    val({ kind: 'binary', operator: 'notEqual', left: read('lastCore'), right: c(2) }),
+  ]);
+  const guardAfter20 = makePerStepGuard5('guardAfter20', ({ val, read }) => [
+    val({
+      kind: 'binary',
+      operator: 'lessThanOrEqual',
+      left: read('r1'),
+      right: val({ kind: 'binary', operator: 'add', left: read('r2'), right: read('cycle2') }),
+    }),
+    val({ kind: 'binary', operator: 'lessThan', left: read('r1'), right: read('r0') }),
+  ]);
+  const guardAfter12 = makePerStepGuard5('guardAfter12', ({ val, read }) => [
+    val({ kind: 'binary', operator: 'lessThan', left: read('r2'), right: read('r0') }),
+    val({
+      kind: 'binary',
+      operator: 'lessThan',
+      left: read('r2'),
+      right: val({ kind: 'binary', operator: 'add', left: read('r1'), right: read('cycle1') }),
+    }),
+  ]);
+  const guardAfter22 = makePerStepGuard5('guardAfter22', ({ val, c, read }) => [
+    val({ kind: 'binary', operator: 'lessThanOrEqual', left: read('r0'), right: read('r1') }),
+    val({
+      kind: 'binary',
+      operator: 'lessThanOrEqual',
+      left: read('r0'),
+      right: val({ kind: 'binary', operator: 'add', left: read('r2'), right: read('cycle2') }),
+    }),
+    val({ kind: 'binary', operator: 'notEqual', left: read('lastCore'), right: c(0) }),
+  ]);
+
+  const makeCoreStep = (pc, coreIdx, guardName, nextPc, nextTarget, countDelay) => {
+    let id = 0;
+    const ops = [];
+    const val = (op, type = 'number', out = ops) => {
+      const r = id++;
+      out.push({ ...op, result: r, type: { kind: type } });
+      return r;
+    };
+    const c = (v, out = ops) =>
+      val(
+        {
+          kind: 'constant',
+          constant: { kind: typeof v === 'boolean' ? 'bool' : 'number', value: v },
+        },
+        typeof v === 'boolean' ? 'bool' : 'number',
+        out,
+      );
+    const read = (n, out = ops) => val({ kind: 'read', resource: 'state', name: n }, 'number', out);
+    const cond = val({ kind: 'callValue', pure: true, name: guardName, args: [] }, 'bool');
+
+    const countState = `c${coreIdx}`;
+    const readyState = `r${coreIdx}`;
+    const cycleState = `cycle${coreIdx}`;
+
+    const emitCoreWork = (targetArr) => {
+      const cc = read(countState, targetArr);
+      targetArr.push({
+        kind: 'write',
+        name: countState,
+        value: val(
+          { kind: 'binary', operator: 'add', left: cc, right: c(1, targetArr) },
+          'number',
+          targetArr,
+        ),
+      });
+      const rc = read(readyState, targetArr);
+      const cy = read(cycleState, targetArr);
+      targetArr.push({
+        kind: 'write',
+        name: readyState,
+        value: val({ kind: 'binary', operator: 'add', left: rc, right: cy }, 'number', targetArr),
+      });
+      targetArr.push({ kind: 'write', name: 'lastCore', value: c(coreIdx, targetArr) });
+    };
+
+    const yesOps = [];
+    emitCoreWork(yesOps);
+    yesOps.push({ kind: 'redirect', target: c(nextTarget, yesOps), delay: c(countDelay, yesOps) });
+    ops.push({ kind: 'if', condition: cond, yes: { operations: yesOps } });
+
+    // Dynamic arbitration slow path: count work (if guard failed on entry, work wasn't done yet!)
+    // Use `arbitrations += 1` so we observe dynamic fallback, then select dynamic nextPc cleanly.
+    emitCoreWork(ops);
+    const arb = read('arbitrations');
+    ops.push({
+      kind: 'write',
+      name: 'arbitrations',
+      value: val({ kind: 'binary', operator: 'add', left: arb, right: c(1) }),
+    });
+    // Pick dynamic next core in pure IR over (r0, r1, r2, mask, lastCore)
+    const r0 = read('r0');
+    const r1 = read('r1');
+    const r2 = read('r2');
+    const m = read('mask');
+    const lc = read('lastCore');
+    const c1En = val(
+      {
+        kind: 'binary',
+        operator: 'notEqual',
+        left: val({ kind: 'binary', operator: 'bitAnd', left: m, right: c(2) }),
+        right: c(0),
+      },
+      'bool',
+    );
+    const c2En = val(
+      {
+        kind: 'binary',
+        operator: 'notEqual',
+        left: val({ kind: 'binary', operator: 'bitAnd', left: m, right: c(4) }),
+        right: c(0),
+      },
+      'bool',
+    );
+    const c0En = val(
+      {
+        kind: 'binary',
+        operator: 'notEqual',
+        left: val({ kind: 'binary', operator: 'bitAnd', left: m, right: c(1) }),
+        right: c(0),
+      },
+      'bool',
+    );
+    // For dynamic test, compute next PC dynamically matching arbitrateRef rules:
+    const dynPc = val({
+      kind: 'select',
+      condition: val(
+        {
+          kind: 'and',
+          left: c1En,
+          right: {
+            type: { kind: 'bool' },
+            body: {
+              operations: [
+                {
+                  kind: 'binary',
+                  operator: 'lessThan',
+                  left: r1,
+                  right: r0,
+                  result: 900,
+                  type: { kind: 'bool' },
+                },
+                {
+                  kind: 'and',
+                  left: 900,
+                  right: {
+                    type: { kind: 'bool' },
+                    body: {
+                      operations: [
+                        {
+                          kind: 'binary',
+                          operator: 'lessThanOrEqual',
+                          left: r1,
+                          right: r2,
+                          result: 901,
+                          type: { kind: 'bool' },
+                        },
+                        {
+                          kind: 'and',
+                          left: 901,
+                          right: {
+                            type: { kind: 'bool' },
+                            body: {
+                              operations: [
+                                {
+                                  kind: 'constant',
+                                  constant: { kind: 'number', value: 1 },
+                                  result: 902,
+                                  type: { kind: 'number' },
+                                },
+                                {
+                                  kind: 'binary',
+                                  operator: 'notEqual',
+                                  left: lc,
+                                  right: 902,
+                                  result: 903,
+                                  type: { kind: 'bool' },
+                                },
+                                { kind: 'yield', value: 903 },
+                              ],
+                            },
+                          },
+                          result: 904,
+                          type: { kind: 'bool' },
+                        },
+                        { kind: 'yield', value: 904 },
+                      ],
+                    },
+                  },
+                  result: 905,
+                  type: { kind: 'bool' },
+                },
+                { kind: 'yield', value: 905 },
+              ],
+            },
+          },
+        },
+        'bool',
+      ),
+      yes: {
+        type: { kind: 'number' },
+        body: {
+          operations: [
+            {
+              kind: 'constant',
+              constant: { kind: 'number', value: 10 },
+              result: 910,
+              type: { kind: 'number' },
+            },
+            { kind: 'yield', value: 910 },
+          ],
+        },
+      },
+      no: {
+        type: { kind: 'number' },
+        body: {
+          operations: [
+            {
+              kind: 'select',
+              condition: c2En,
+              yes: {
+                type: { kind: 'number' },
+                body: {
+                  operations: [
+                    {
+                      kind: 'constant',
+                      constant: { kind: 'number', value: 20 },
+                      result: 911,
+                      type: { kind: 'number' },
+                    },
+                    { kind: 'yield', value: 911 },
+                  ],
+                },
+              },
+              no: {
+                type: { kind: 'number' },
+                body: {
+                  operations: [
+                    {
+                      kind: 'constant',
+                      constant: { kind: 'number', value: 0 },
+                      result: 912,
+                      type: { kind: 'number' },
+                    },
+                    { kind: 'yield', value: 912 },
+                  ],
+                },
+              },
+              result: 913,
+              type: { kind: 'number' },
+            },
+            { kind: 'yield', value: 913 },
+          ],
+        },
+      },
+    });
+    // Also read c0En so unused read doesn't complain; if both c1/c2 false or r0 minimum pick 0.
+    const finalPc = val({
+      kind: 'select',
+      condition: val(
+        {
+          kind: 'and',
+          left: c0En,
+          right: {
+            type: { kind: 'bool' },
+            body: {
+              operations: [
+                {
+                  kind: 'binary',
+                  operator: 'lessThanOrEqual',
+                  left: r0,
+                  right: r1,
+                  result: 920,
+                  type: { kind: 'bool' },
+                },
+                {
+                  kind: 'and',
+                  left: 920,
+                  right: {
+                    type: { kind: 'bool' },
+                    body: {
+                      operations: [
+                        {
+                          kind: 'binary',
+                          operator: 'lessThanOrEqual',
+                          left: r0,
+                          right: r2,
+                          result: 921,
+                          type: { kind: 'bool' },
+                        },
+                        {
+                          kind: 'and',
+                          left: 921,
+                          right: {
+                            type: { kind: 'bool' },
+                            body: {
+                              operations: [
+                                {
+                                  kind: 'constant',
+                                  constant: { kind: 'number', value: 0 },
+                                  result: 922,
+                                  type: { kind: 'number' },
+                                },
+                                {
+                                  kind: 'binary',
+                                  operator: 'notEqual',
+                                  left: lc,
+                                  right: 922,
+                                  result: 923,
+                                  type: { kind: 'bool' },
+                                },
+                                { kind: 'yield', value: 923 },
+                              ],
+                            },
+                          },
+                          result: 924,
+                          type: { kind: 'bool' },
+                        },
+                        { kind: 'yield', value: 924 },
+                      ],
+                    },
+                  },
+                  result: 925,
+                  type: { kind: 'bool' },
+                },
+                { kind: 'yield', value: 925 },
+              ],
+            },
+          },
+        },
+        'bool',
+      ),
+      yes: {
+        type: { kind: 'number' },
+        body: {
+          operations: [
+            {
+              kind: 'constant',
+              constant: { kind: 'number', value: 0 },
+              result: 930,
+              type: { kind: 'number' },
+            },
+            { kind: 'yield', value: 930 },
+          ],
+        },
+      },
+      no: { type: { kind: 'number' }, body: { operations: [{ kind: 'yield', value: dynPc }] } },
+    });
+    ops.push({ kind: 'write', name: 'pc', value: finalPc });
+    ops.push({ kind: 'elapse', duration: c(countDelay) });
+    return { pc, nextPc, body: { operations: ops } };
+  };
+
+  const session = compileDirectJit.createSession({
+    states: new Map(names.map((n, i) => [n, i])),
+    memories: new Map(),
+    pc: { name: 'pc', index: 0 },
+    functions: new Map([
+      ['canStatic5', makeStaticGuard5()],
+      ['guardAfter0', guardAfter0],
+      ['guardAfter10', guardAfter10],
+      ['guardAfter20', guardAfter20],
+      ['guardAfter12', guardAfter12],
+      ['guardAfter22', guardAfter22],
+    ]),
+    host: true,
+    split: true,
+    shardSize: 1,
+  });
+  session.add([
+    makeCoreStep(0, 0, 'guardAfter0', 2, 10, 4),
+    makeCoreStep(10, 1, 'guardAfter10', 12, 20, 4),
+    makeCoreStep(20, 2, 'guardAfter20', 22, 12, 4),
+    makeCoreStep(12, 1, 'guardAfter12', 14, 22, 4),
+    makeCoreStep(22, 2, 'guardAfter22', 0, 0, 4),
+  ]);
+
+  const nominal = [0, 0, 0, 0, 0, 0, 0, 10000, 5000, 5000, 7, 2, 0, 0];
+  const warm = makeFrame(session, nominal, []).frame;
+  assert.equal(session.run(warm, 600), 'deadline');
+  const rep = session[FUSION_PROBE]();
+  assert.equal(
+    rep.active,
+    1,
+    `expected 5-PC closed multi-core schedule ring, got ${JSON.stringify(rep)}`,
+  );
+  assert.equal(rep.routes[0]?.closed, true);
+  assert.equal(rep.routes[0]?.memberPcs.length, 5);
+  assert.equal(warm.states[13], 0, 'steady cadence must incur 0 dynamic arbitrations after warmup');
+
+  // Compare fused specialized execution against exact unfused dynamic baseline across:
+  // (a) steady cadence with +-1 ps deadlines, (b) frequency change, (c) mask change, (d) eventAtPs, (e) lastCore tie-break.
+  const makeDynamicRefSession = () => {
+    // Same model but with high probe threshold (or single non-split shard) -> zero fusion, identical IR semantics!
+    const ref = compileDirectJit.createSession({
+      states: new Map(names.map((n, i) => [n, i])),
+      memories: new Map(),
+      pc: { name: 'pc', index: 0 },
+      functions: new Map([
+        ['canStatic5', makeStaticGuard5()],
+        ['guardAfter0', guardAfter0],
+        ['guardAfter10', guardAfter10],
+        ['guardAfter20', guardAfter20],
+        ['guardAfter12', guardAfter12],
+        ['guardAfter22', guardAfter22],
+      ]),
+      host: true,
+      split: false,
+    });
+    ref.add([
+      makeCoreStep(0, 0, 'guardAfter0', 2, 10, 4),
+      makeCoreStep(10, 1, 'guardAfter10', 12, 20, 4),
+      makeCoreStep(20, 2, 'guardAfter20', 22, 12, 4),
+      makeCoreStep(12, 1, 'guardAfter12', 14, 22, 4),
+      makeCoreStep(22, 2, 'guardAfter22', 0, 0, 4),
+    ]);
+    return ref;
+  };
+  const refSession = makeDynamicRefSession();
+
+  const scenarios = [
+    { name: 'steady_27ps', states: nominal, deadline: 27 },
+    { name: 'steady_100ps', states: nominal, deadline: 100 },
+    {
+      name: 'freq_change',
+      states: [0, 0, 0, 0, 0, 0, 0, 10000, 4000, 4000, 7, 2, 0, 0],
+      deadline: 40,
+    },
+    {
+      name: 'mask_change',
+      states: [0, 0, 0, 0, 0, 0, 0, 10000, 5000, 5000, 3, 2, 0, 0],
+      deadline: 40,
+    },
+    {
+      name: 'event_arrival',
+      states: [0, 0, 0, 0, 0, 0, 0, 10000, 5000, 5000, 7, 2, 1, 0],
+      deadline: 40,
+    },
+    {
+      name: 'tie_break_change',
+      states: [0, 0, 0, 0, 0, 0, 0, 10000, 5000, 5000, 7, 1, 0, 0],
+      deadline: 40,
+    },
+  ];
+  for (const sc of scenarios) {
+    const fActual = makeFrame(session, sc.states, []).frame;
+    const fRef = makeFrame(refSession, sc.states, []).frame;
+    for (let d = 1; d <= sc.deadline; d++) {
+      assert.equal(session.run(fActual, d), 'deadline');
+      assert.equal(refSession.run(fRef, d), 'deadline');
+    }
+    assert.deepEqual(fActual.states, fRef.states, `${sc.name}: states parity mismatch`);
+    assert.equal(fActual.time, fRef.time, `${sc.name}: time parity mismatch`);
+    assert.equal(fActual.resume !== 0, fRef.resume !== 0, `${sc.name}: resume parity mismatch`);
+    if (!sc.name.startsWith('steady')) {
+      assert(
+        fActual.states[13] > 0,
+        `${sc.name}: expected guard miss to fall back to dynamic arbitration`,
+      );
+    }
+  }
+  assert(typeof arbitrateRef === 'function');
+  refSession.dispose();
+  session.dispose();
+});

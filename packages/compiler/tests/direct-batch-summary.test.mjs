@@ -406,3 +406,54 @@ test('every helper in the guard closure must be pure and independent of the cloc
     assert.equal(analyzeMember(guardedInstruction()), undefined);
   }
 });
+
+test('guarded member subsumes weaker guards syntactically when read sets cover target', () => {
+  const strongFn = fn('guardStrong', [], bool, [
+    read('ready', 0, bool),
+    read(counter, 1, number),
+    literal(7, 2),
+    bin('equal', 1, 2, 3, bool),
+    {
+      kind: 'and',
+      left: 0,
+      right: { type: bool, body: { operations: [{ kind: 'yield', value: 3 }] } },
+      result: 4,
+      type: bool,
+    },
+    returned(4),
+  ]);
+  const weakFn = fn('guardWeak', [], bool, [
+    read('ready', 0, bool),
+    read(counter, 1, number),
+    literal(0, 2),
+    bin('greaterThan', 1, 2, 3, bool),
+    {
+      kind: 'and',
+      left: 0,
+      right: { type: bool, body: { operations: [{ kind: 'yield', value: 3 }] } },
+      result: 4,
+      type: bool,
+    },
+    returned(4),
+  ]);
+  const binding = {
+    ...layout,
+    functions: new Map([
+      [strongFn.name, strongFn],
+      [weakFn.name, weakFn],
+    ]),
+  };
+  const analyzeMember = createDirectBatchMemberAnalyzer(binding);
+  const inst = (name) => {
+    const base = guardedInstruction();
+    base.operations[0] = callBool(name, 0);
+    return base;
+  };
+  const strong = analyzeMember(inst('guardStrong')).guard;
+  const weak = analyzeMember(inst('guardWeak')).guard;
+  assert.equal(strong.subsumes?.(weak), true);
+  assert.equal(weak.subsumes?.(strong), false);
+  assert.equal(strong.test([7, 0, 0, true]), true);
+  assert.equal(weak.test([7, 0, 0, true]), true);
+  assert.equal(strong.test([7, 0, 0, 'bad']), false);
+});

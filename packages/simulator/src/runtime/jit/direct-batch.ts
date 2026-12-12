@@ -1,6 +1,5 @@
 import {
   type DirectBatchPathGuard,
-  type DirectJitFrame,
   type DirectJitSession,
   compileDirectBatchSummary,
   createDirectBatchMemberAnalyzer,
@@ -333,13 +332,34 @@ type BatchAttempt = Parameters<DirectJitSession['installTrace']>[1];
 
 function createSummaryRunner({ summary, memberPcs, guards }: BoundBatchEffects): SummaryRunner {
   const runner = summary.createRunner(memberPcs);
-  if (guards !== undefined) {
-    const run = runner.run.bind(runner);
-    const tests = [...guards];
-    runner.run = (states, now, end, pc) => {
-      for (let i = 0; i < tests.length; i++) if (!tests[i]!.test(states)) return false;
-      return run(states, now, end, pc);
-    };
+  if (guards !== undefined && guards.size > 0) {
+    const raw = [...guards];
+    const kept: DirectBatchPathGuard[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const candidate = raw[i]!;
+      let subsumed = false;
+      for (let j = 0; j < raw.length; j++) {
+        if (i === j) continue;
+        const other = raw[j]!;
+        if (other.subsumes?.(candidate)) {
+          if (!candidate.subsumes?.(other) || j < i) {
+            subsumed = true;
+            break;
+          }
+        }
+      }
+      if (!subsumed) kept.push(candidate);
+    }
+    const run = runner.run;
+    if (kept.length === 1) {
+      const test0 = kept[0]!;
+      runner.run = (states, now, end, pc) => test0.test(states) && run(states, now, end, pc);
+    } else if (kept.length > 1) {
+      runner.run = (states, now, end, pc) => {
+        for (let i = 0; i < kept.length; i++) if (!kept[i]!.test(states)) return false;
+        return run(states, now, end, pc);
+      };
+    }
   }
   return runner;
 }
@@ -360,64 +380,6 @@ function clearCooldown(registry: DirectBatchRegistry, candidate: Candidate): voi
   candidate.retryAt = 0;
   candidate.retryInputs = undefined;
   registry.cooling.delete(candidate);
-}
-
-/** Trial execution only changes the runner's scratch. Check every output before the commit. */
-function trialBatch(
-  jit: Jit,
-  runner: SummaryRunner,
-  outputs: Summary['writes'],
-  states: readonly unknown[],
-  now: number,
-  end: number,
-  pc: number,
-): 'none' | 'result' | undefined {
-  try {
-    if (!runner.run(states, now, end, pc)) return 'none';
-  } catch {
-    // A path guard or the summary could not finish speculative evaluation.
-    return 'result';
-  }
-  const { nextAtPs, nextPc, instructions, values } = runner;
-  if (
-    !Number.isSafeInteger(nextAtPs) ||
-    nextAtPs <= now ||
-    nextAtPs >= end ||
-    !isPc(nextPc) ||
-    codeRegionFor(jit, nextPc) === undefined ||
-    !Number.isSafeInteger(instructions) ||
-    instructions <= 0
-  )
-    return 'result';
-  for (let index = 0; index < outputs.length; index++) {
-    const value = values[index];
-    if (
-      outputs[index]!.type === 'bool'
-        ? typeof value !== 'boolean'
-        : typeof value !== 'number' || !Number.isFinite(value)
-    )
-      return 'result';
-  }
-  return undefined;
-}
-
-/** Publish the updated bank and PC at the usual Direct boundary. */
-function commitBatch(
-  frame: DirectJitFrame,
-  pcIndex: number,
-  outputs: Summary['writes'],
-  runner: SummaryRunner,
-): number {
-  const { values, nextPc, nextAtPs } = runner;
-  for (let index = 0; index < outputs.length; index++) {
-    const slot = outputs[index]!.index;
-    frame.states[slot] = values[index];
-    frame.stateDirty[slot >>> 5]! |= 1 << (slot & 31);
-  }
-  frame.states[pcIndex] = nextPc;
-  frame.stateDirty[pcIndex >>> 5]! |= 1 << (pcIndex & 31);
-  frame.time = nextAtPs;
-  return nextPc;
 }
 
 function recordBatchHit(
@@ -456,11 +418,31 @@ function createBatchAttempt(
   const counters = registry.diagnostics;
   const instance = jit.instance;
   const primaryCode = jit.options.code;
+  const primaryCodeVersion = instance.codeVersionBox(primaryCode);
   const pc = candidate.mark.pc;
   const revision = jit.revision;
   const version = registry.version;
   const runner = createSummaryRunner(bound);
   const outputs = summary.writes;
+  const outputIndices = new Int32Array(outputs.length);
+  const outputIsBool = new Uint8Array(outputs.length);
+  const dirtyWordsMap = new Map<number, number>();
+  const addDirtyWord = (slot: number): void => {
+    const word = slot >>> 5;
+    dirtyWordsMap.set(word, ((dirtyWordsMap.get(word) ?? 0) | (1 << (slot & 31))) >>> 0);
+  };
+  for (let index = 0; index < outputs.length; index++) {
+    const out = outputs[index]!;
+    outputIndices[index] = out.index;
+    outputIsBool[index] = out.type === 'bool' ? 1 : 0;
+    addDirtyWord(out.index);
+  }
+  addDirtyWord(pcIndex);
+  const dirtyEntries = [...dirtyWordsMap].sort(([a], [b]) => a - b);
+  const dirtyWords = Int32Array.from(dirtyEntries, ([word]) => word);
+  const dirtyMasks = Int32Array.from(dirtyEntries, ([, mask]) => mask);
+  let lastRegionBase = -1;
+  let lastRegionEnd = -1;
   const { missLimit, retryPs } = board.directTracePolicy;
   let observerRevision = -1;
   let writesObserved = false;
@@ -484,7 +466,7 @@ function createBatchAttempt(
       jit.direct !== direct ||
       jit.directStale ||
       revision !== jit.revision ||
-      version !== instance.codeVersion(primaryCode) ||
+      version !== primaryCodeVersion.value ||
       frame.states[pcIndex] !== pc
     )
       return runtimeDecline(counters, entry, 'stale');
@@ -508,10 +490,49 @@ function createBatchAttempt(
     }
     if (writesObserved || writesOscillator || (readsOscillator && board.hasParkedOscillators))
       return miss(now, 'resource');
-    const decline = trialBatch(jit, runner, outputs, frame.states, now, end, pc);
-    if (decline !== undefined) return miss(now, decline);
+    try {
+      if (!runner.run(frame.states, now, end, pc)) return miss(now, 'none');
+    } catch {
+      return miss(now, 'result');
+    }
+    const { nextAtPs, nextPc, instructions, values } = runner;
+    if (
+      !Number.isSafeInteger(nextAtPs) ||
+      nextAtPs <= now ||
+      nextAtPs >= end ||
+      !isPc(nextPc) ||
+      !Number.isSafeInteger(instructions) ||
+      instructions <= 0
+    ) {
+      return miss(now, 'result');
+    }
+    if (nextPc < lastRegionBase || nextPc >= lastRegionEnd) {
+      const region = codeRegionFor(jit, nextPc);
+      if (region === undefined) return miss(now, 'result');
+      lastRegionBase = region.base;
+      lastRegionEnd = region.base + region.size;
+    }
+    for (let index = 0; index < outputIndices.length; index++) {
+      const value = values[index];
+      if (
+        outputIsBool[index] === 1
+          ? typeof value !== 'boolean'
+          : typeof value !== 'number' || !Number.isFinite(value)
+      ) {
+        return miss(now, 'result');
+      }
+    }
 
-    const nextPc = commitBatch(frame, pcIndex, outputs, runner);
+    const states = frame.states;
+    const stateDirty = frame.stateDirty;
+    for (let index = 0; index < outputIndices.length; index++) {
+      states[outputIndices[index]!] = values[index];
+    }
+    states[pcIndex] = nextPc;
+    for (let index = 0; index < dirtyWords.length; index++) {
+      stateDirty[dirtyWords[index]!]! |= dirtyMasks[index]!;
+    }
+    frame.time = nextAtPs;
     candidate.consecutiveMisses = 0;
     if (candidate.retryAt !== 0) clearCooldown(registry, candidate);
     if (counters !== undefined)

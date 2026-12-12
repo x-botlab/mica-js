@@ -9,6 +9,7 @@ import { analyzeBody, inputs } from '../analysis.js';
 import { Emitter, value } from '../compiler.js';
 import type { GeneratedPosition } from '../types.js';
 import { runtimeHelpers } from '../values.js';
+import { type GuardFacts, compilePureBoolGuardIR, guardImplies } from './guard-facts.js';
 import { binary, numeric, unary, type DirectFunctionIR } from './helpers.js';
 
 type Scalar = number | boolean;
@@ -61,7 +62,16 @@ export interface DirectBatchInstructionEffects {
 export interface DirectBatchPathGuard {
   readonly reads: readonly DirectBatchStateSlot[];
   test(states: readonly unknown[]): boolean;
+  readonly subsumes?: (other: DirectBatchPathGuard) => boolean;
 }
+
+const pathGuardMeta = new WeakMap<
+  DirectBatchPathGuard,
+  {
+    readonly facts: GuardFacts;
+    readonly reads: ReadonlyMap<number, ScalarType>;
+  }
+>();
 
 export interface DirectBatchMemberEffects extends DirectBatchInstructionEffects {
   /** When present, these effects describe only the instruction's guarded true path. */
@@ -299,24 +309,92 @@ function compilePathGuard(
     const compiler = new BatchCompiler(binding, binding);
     const entry = compiler.helper(name);
     const reads = Object.freeze([...compiler.reads.values()]);
+    const readTypeBySlot = new Map<number, ScalarType>();
+    const guaranteedBoolStates = new Set<string>();
+    for (const r of reads) {
+      readTypeBySlot.set(r.index, r.type);
+      if (r.type === 'bool') guaranteedBoolStates.add(r.name);
+    }
     const typeMismatch = mismatchedStateTypes(reads);
-    const bind = new Function(
-      'C',
-      'H',
-      `"use strict";
-      ${compiler.emitHelpers().join('\n')}
-      return (S) => {
-        ${typeMismatch ? `if (${typeMismatch}) return false;` : ''}
-        return f${entry.id}(S) === true;
-      };`,
-    ) as (
-      constants: readonly unknown[],
-      helpers: typeof runtimeHelpers,
-    ) => DirectBatchPathGuard['test'];
-    return Object.freeze({
-      reads,
-      test: bind(Object.freeze(compiler.constants), runtimeHelpers),
+
+    const flatConstants: unknown[] = [];
+    const pure = compilePureBoolGuardIR(declaration, {
+      states: binding.states,
+      bindingConstant: (constName) => {
+        const val = binding.constants?.get(constName);
+        if (
+          typeof val === 'boolean' ||
+          typeof val === 'string' ||
+          (typeof val === 'number' && Number.isFinite(val))
+        ) {
+          return val;
+        }
+        return undefined;
+      },
+      literal: (value) => {
+        if (typeof value === 'boolean') return value ? 'true' : 'false';
+        if (typeof value === 'number' && Number.isSafeInteger(value)) {
+          return Object.is(value, -0) ? '-0' : String(value);
+        }
+        if (typeof value === 'string') {
+          return JSON.stringify(value)
+            .replace(/\u2028/g, '\\u2028')
+            .replace(/\u2029/g, '\\u2029');
+        }
+        return `C[${flatConstants.push(value) - 1}]`;
+      },
+      resolveFn: (callee) => binding.functions?.get(callee),
+      useBitHelpers: false,
+      guaranteedBoolStates,
     });
+
+    const pureCoversReads =
+      pure !== undefined && [...pure.readSlots].every((slot) => readTypeBySlot.has(slot));
+    let test: DirectBatchPathGuard['test'];
+    if (pure !== undefined && pureCoversReads && !pure.needsHelper && flatConstants.length === 0) {
+      const expr = pure.parts
+        .map((part) => (typeof part === 'string' ? part : part.source))
+        .join('');
+      test = new Function(
+        `"use strict";
+        return (S) => {
+          ${typeMismatch ? `if (${typeMismatch}) return false;` : ''}
+          return (${expr}) === true;
+        };`,
+      )() as DirectBatchPathGuard['test'];
+    } else {
+      const bind = new Function(
+        'C',
+        'H',
+        `"use strict";
+        ${compiler.emitHelpers().join('\n')}
+        return (S) => {
+          ${typeMismatch ? `if (${typeMismatch}) return false;` : ''}
+          return f${entry.id}(S) === true;
+        };`,
+      ) as (
+        constants: readonly unknown[],
+        helpers: typeof runtimeHelpers,
+      ) => DirectBatchPathGuard['test'];
+      test = bind(Object.freeze(compiler.constants), runtimeHelpers);
+    }
+
+    if (pure !== undefined && pureCoversReads) {
+      const subsumes = (other: DirectBatchPathGuard): boolean => {
+        const otherMeta = pathGuardMeta.get(other);
+        if (otherMeta === undefined) return false;
+        if (!guardImplies(pure.facts, otherMeta.facts)) return false;
+        for (const [slot, type] of otherMeta.reads) {
+          if (readTypeBySlot.get(slot) !== type) return false;
+        }
+        return true;
+      };
+      const guardObj: DirectBatchPathGuard = Object.freeze({ reads, test, subsumes });
+      pathGuardMeta.set(guardObj, { facts: pure.facts, reads: readTypeBySlot });
+      return guardObj;
+    }
+
+    return Object.freeze({ reads, test });
   } catch (error) {
     if (error === unsupported) return undefined;
     throw error;

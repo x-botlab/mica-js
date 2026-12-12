@@ -1,12 +1,26 @@
-import type { DirectJitBinding } from '../types.js';
+import type { DirectJitBinding, DirectJitFrame } from '../types.js';
 import type { ResidentStep } from './artifacts.js';
+import { guardImplies } from './guard-facts.js';
 import { appendLines, helpers, maxSlots, registersOf, renameLabels } from './helpers.js';
-import type { Instruction } from './instruction.js';
+import type { GuardedFastPath, Instruction } from './instruction.js';
 import { ResidentState } from './shards.js';
+
+export type ResidentTraceAttempt = (frame: DirectJitFrame, deadline: number) => number | undefined;
+
+export interface CompileFusedChainOptions {
+  readonly traceAttempts?: readonly (ResidentTraceAttempt | undefined)[] | undefined;
+  readonly traceFallbacks?: readonly (ResidentStep | undefined)[] | undefined;
+  readonly specializeFastPath?:
+    | ((
+        gfp: GuardedFastPath,
+        assumed: ReadonlyMap<string, number | boolean>,
+      ) => Instruction | undefined)
+    | undefined;
+}
 
 export const FUSION_CODE_BUDGET = 8_000;
 export const MAX_FUSION_CHAIN = 4;
-export const MAX_FUSION_RING_WITH_FEEDER = 5;
+export const MAX_FUSION_RING_WITH_FEEDER = 6;
 export const MAX_FUSED_ROUTES = 32;
 export const EDGE_PROBE_SAMPLES = 24;
 export const EDGE_MIN_HITS = 6;
@@ -14,7 +28,7 @@ export const EDGE_MIN_HITS = 6;
 export const DIRECT_FUSION_PROBE = Symbol.for('mica-js.compiler/direct-fusion');
 
 export function fusionBudgetForLength(length: number): number {
-  return Math.min(20_000, FUSION_CODE_BUDGET + Math.max(0, length - 2) * 4_000);
+  return Math.min(24_000, FUSION_CODE_BUDGET + Math.max(0, length - 2) * 4_000);
 }
 
 export interface FusedRoute {
@@ -118,11 +132,112 @@ export function compileFusedChain(
   normalHeads: readonly ResidentStep[],
   closed: boolean,
   binding: DirectJitBinding,
+  options?: CompileFusedChainOptions,
 ): { readonly step: ResidentStep; readonly sourceSize: number } | undefined {
   if (entries.length < 2 || entries.length !== normalHeads.length) return undefined;
+  const traceAttempts = options?.traceAttempts;
+  const traceFallbacks = options?.traceFallbacks;
+  const hasTraced =
+    traceAttempts !== undefined && traceAttempts.some((attempt) => attempt !== undefined);
+  if (hasTraced) {
+    if (!closed) return undefined;
+    for (let i = 0; i < entries.length; i++) {
+      if (traceAttempts![i] !== undefined) {
+        if (entries[i]!.guardedFastPath === undefined || traceFallbacks?.[i] === undefined) {
+          return undefined;
+        }
+      }
+    }
+  }
   const pcIndex = binding.pc.index;
-  const bodies = entries.map((entry) => entry.guardedFastPath?.fast ?? entry);
-  const state = ResidentState.forFused(bodies, closed, binding);
+  const baseBodies = entries.map((entry) => entry.guardedFastPath?.fast ?? entry);
+  const allWriteSlots = new Set<number>([pcIndex]);
+  for (const body of baseBodies) {
+    for (const slot of bodyWriteSlots(body, binding)) allWriteSlots.add(slot);
+  }
+
+  // Ring-invariant guards (for closed rings) skip repeated evaluation after first pass,
+  // subsume weaker guards, and supply specialization constants for guarded member bodies.
+  const invariantGuards = new Map<string, GuardedFastPath>();
+  if (closed) {
+    for (const entry of entries) {
+      const gfp = entry.guardedFastPath;
+      if (gfp !== undefined && disjointSets(gfp.guardReadSlots, allWriteSlots)) {
+        if (!invariantGuards.has(gfp.guardName)) invariantGuards.set(gfp.guardName, gfp);
+      }
+    }
+  }
+  const effectiveGuardOf = new Map<string, GuardedFastPath>();
+  if (invariantGuards.size > 0) {
+    for (const weak of invariantGuards.values()) {
+      let best = weak;
+      let bestConjuncts = weak.guardFacts?.conjuncts.size ?? -1;
+      for (const strong of invariantGuards.values()) {
+        if (strong.guardName === weak.guardName) continue;
+        if (
+          strong.guardFacts === undefined ||
+          weak.guardFacts === undefined ||
+          !guardImplies(strong.guardFacts, weak.guardFacts)
+        ) {
+          continue;
+        }
+        const conjuncts = strong.guardFacts.conjuncts.size;
+        if (
+          conjuncts > bestConjuncts ||
+          (conjuncts === bestConjuncts && strong.guardName < best.guardName)
+        ) {
+          best = strong;
+          bestConjuncts = conjuncts;
+        }
+      }
+      effectiveGuardOf.set(weak.guardName, best);
+    }
+  }
+  const ringInvariantFlags = new Map<string, string>();
+  for (const eff of effectiveGuardOf.values()) {
+    if (!ringInvariantFlags.has(eff.guardName)) {
+      ringInvariantFlags.set(eff.guardName, `g${ringInvariantFlags.size}`);
+    }
+  }
+
+  const specialize = options?.specializeFastPath;
+  const bodies = baseBodies.map((base, i) => {
+    const gfp = entries[i]!.guardedFastPath;
+    if (!closed || gfp === undefined || specialize === undefined) return base;
+    const eff = effectiveGuardOf.get(gfp.guardName);
+    if (eff?.guardFacts === undefined || eff.guardFacts.stateConstants.size === 0) return base;
+    const assumed = new Map<string, number | boolean>();
+    for (const [stateName, val] of eff.guardFacts.stateConstants) {
+      const slot = binding.states.get(stateName);
+      if (slot === undefined || allWriteSlots.has(slot)) continue;
+      if (binding.entryBlockedStates?.has(stateName)) continue;
+      assumed.set(stateName, val);
+    }
+    if (assumed.size === 0) return base;
+    const spec = specialize(gfp, assumed);
+    if (
+      spec === undefined ||
+      spec.hasHostCall ||
+      spec.stateCalls.size !== 0 ||
+      spec.readMemories.size !== 0 ||
+      spec.writeMemories.size !== 0 ||
+      spec.isolated ||
+      spec.stop ||
+      spec.guard.length !== 0 ||
+      spec.suffix.length !== 0 ||
+      spec.hasConditionalExit
+    ) {
+      return base;
+    }
+    for (const slot of bodyWriteSlots(spec, binding)) {
+      if (!allWriteSlots.has(slot)) return base;
+    }
+    return spec;
+  });
+
+  const state = hasTraced
+    ? ResidentState.timeOnly()
+    : ResidentState.forFused(bodies, closed, binding);
   const pcLocal = state.slot(pcIndex) ?? `S[${pcIndex}]`;
   const regs = registersOf(maxSlots(bodies));
 
@@ -131,34 +246,20 @@ export function compileFusedChain(
   if (bsCheck !== undefined) entryConditions.push(bsCheck);
   const entryGuard = entryConditions.join(' || ');
 
-  // Ring-invariant guards (for closed rings) skip repeated evaluation after first pass.
-  const allWriteSlots = new Set<number>([pcIndex]);
-  for (const body of bodies) {
-    for (const slot of bodyWriteSlots(body, binding)) allWriteSlots.add(slot);
-  }
-  const ringInvariantFlags = new Map<string, string>();
-  if (closed) {
-    for (const entry of entries) {
-      const gfp = entry.guardedFastPath;
-      if (gfp === undefined || ringInvariantFlags.has(gfp.guardName)) continue;
-      if (disjointSets(gfp.guardReadSlots, allWriteSlots)) {
-        ringInvariantFlags.set(gfp.guardName, `g${ringInvariantFlags.size}`);
-      }
-    }
-  }
-
   // When running in time-only mode (no resident locals), factor duplicated guard expressions into inner helpers.
   const factoredGuards = new Map<string, { readonly name: string; readonly expr: string }>();
   if (state.slot(pcIndex) === undefined) {
     const guardCounts = new Map<string, { count: number; expr: string }>();
     for (const entry of entries) {
       const gfp = entry.guardedFastPath;
-      if (gfp === undefined || gfp.guardParts === undefined) continue;
-      const existing = guardCounts.get(gfp.guardName);
+      if (gfp === undefined) continue;
+      const eff = (closed ? effectiveGuardOf.get(gfp.guardName) : undefined) ?? gfp;
+      if (eff.guardParts === undefined) continue;
+      const existing = guardCounts.get(eff.guardName);
       if (existing !== undefined) {
         existing.count++;
       } else {
-        guardCounts.set(gfp.guardName, { count: 1, expr: state.renderGuard(gfp.guardParts) });
+        guardCounts.set(eff.guardName, { count: 1, expr: state.renderGuard(eff.guardParts) });
       }
     }
     for (const [guardName, info] of guardCounts) {
@@ -171,6 +272,10 @@ export function compileFusedChain(
   const provenGuards = new Map<string, ReadonlySet<number>>();
   const outlined: string[][] = [];
   const allMemberCond = entries.map((entry) => `pc === ${entry.pc}`).join(' || ');
+  const resetRingFlags =
+    ringInvariantFlags.size > 0
+      ? `${[...ringInvariantFlags.values()].map((f) => `${f} = false`).join('; ')};`
+      : '';
 
   const lines: string[] = [`function stepFused${id}(F, deadline, pc, C) {`];
   lines.push('const S = F.states, SD = F.stateDirty, BS = F.blockedStates ?? [];');
@@ -189,7 +294,11 @@ export function compileFusedChain(
   if (ringInvariantFlags.size > 0) {
     lines.push(`let ${[...ringInvariantFlags.values()].map((f) => `${f} = false`).join(', ')};`);
   }
-  lines.push('let ran = false, fallbackIdx = -1, exitResult = pc;');
+  lines.push(
+    hasTraced
+      ? 'let ran = false, fallbackIdx = -1, traceFallbackIdx = -1, exitResult = pc;'
+      : 'let ran = false, fallbackIdx = -1, exitResult = pc;',
+  );
   lines.push('try {');
   lines.push(closed ? 'fusedLoop: for (;;) {' : 'fusedLoop: {');
   if (closed) lines.push('switch (pc) {');
@@ -198,22 +307,42 @@ export function compileFusedChain(
     const entry = entries[i]!;
     const gfp = entry.guardedFastPath;
     const body = bodies[i]!;
+    const isTraced = hasTraced && traceAttempts![i] !== undefined;
     const stepWriteSlots = bodyWriteSlots(body, binding);
 
     lines.push(closed ? `case ${entry.pc}: {` : '{');
 
+    if (isTraced) {
+      lines.push(
+        'if (ran) { F.time = shardTime; ran = false; }',
+        `const tr = T[${i}](F, deadline);`,
+        'if (tr !== undefined) {',
+        'if (typeof tr !== "number") { exitResult = tr; break fusedLoop; }',
+        'shardTime = F.time;',
+        'if (shardTime >= deadline) { exitResult = "deadline"; break fusedLoop; }',
+        `if (${entryGuard}) { exitResult = tr; break fusedLoop; }`,
+        ...(resetRingFlags ? [resetRingFlags] : []),
+        'pc = tr;',
+        `if (${allMemberCond}) continue fusedLoop;`,
+        'exitResult = pc; break fusedLoop;',
+        '}',
+      );
+    }
+
     if (gfp !== undefined) {
-      const factored = factoredGuards.get(gfp.guardName);
+      const effGfp = (closed ? effectiveGuardOf.get(gfp.guardName) : undefined) ?? gfp;
+      const factored = factoredGuards.get(effGfp.guardName);
       const guardExpr =
         factored !== undefined
           ? `${factored.name}(S)`
-          : gfp.guardParts !== undefined
-            ? state.renderGuard(gfp.guardParts)
-            : `${gfp.guardTarget}(F)`;
+          : effGfp.guardParts !== undefined
+            ? state.renderGuard(effGfp.guardParts)
+            : `${effGfp.guardTarget}(F)`;
       const missFallback = closed || i === 0 ? i : -1;
-      const missAction = `{ fallbackIdx = ${missFallback}; exitResult = ${entry.pc}; pc = ${entry.pc}; break fusedLoop; }`;
+      const missField = isTraced ? 'traceFallbackIdx' : 'fallbackIdx';
+      const missAction = `{ ${missField} = ${missFallback}; exitResult = ${entry.pc}; pc = ${entry.pc}; break fusedLoop; }`;
       if (closed) {
-        const flag = ringInvariantFlags.get(gfp.guardName);
+        const flag = ringInvariantFlags.get(effGfp.guardName);
         if (flag !== undefined) {
           lines.push(`if (!${flag}) { if (!(${guardExpr})) ${missAction} ${flag} = true; }`);
         } else {
@@ -280,6 +409,9 @@ export function compileFusedChain(
   lines.push(...state.exit());
   lines.push('}');
   lines.push('}');
+  if (hasTraced) {
+    lines.push('if (traceFallbackIdx >= 0) return G[traceFallbackIdx](F, deadline, pc, C);');
+  }
   lines.push('if (fallbackIdx >= 0) return N[fallbackIdx](F, deadline, pc, C);');
   lines.push('return exitResult;');
   lines.push('}');
@@ -291,6 +423,18 @@ export function compileFusedChain(
 
   const source = `"use strict";\n${lines.join('\n')}\nreturn stepFused${id};`;
   if (source.length > fusionBudgetForLength(entries.length)) return undefined;
+  if (hasTraced) {
+    const factory = new Function('H', 'N', 'T', 'G', source) as (
+      runtime: typeof helpers,
+      normals: readonly ResidentStep[],
+      traces: readonly (ResidentTraceAttempt | undefined)[],
+      fallbacks: readonly (ResidentStep | undefined)[],
+    ) => ResidentStep;
+    return {
+      step: factory(helpers, normalHeads, traceAttempts!, traceFallbacks!),
+      sourceSize: source.length,
+    };
+  }
   const factory = new Function('H', 'N', source) as (
     runtime: typeof helpers,
     normals: readonly ResidentStep[],

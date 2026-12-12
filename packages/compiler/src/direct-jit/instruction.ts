@@ -65,6 +65,7 @@ import {
   optimizeStraightLineIR,
   regionReadsSample,
 } from './analysis.js';
+import { type GuardFacts, compilePureBoolGuardIR } from './guard-facts.js';
 import type { ResidentStateView } from './helpers.js';
 
 const EMPTY_FUNCTION_CONSTANTS: readonly unknown[] = Object.freeze([]);
@@ -154,6 +155,8 @@ export interface GuardedFastPath {
   readonly guardParts: FrameLine | undefined;
   readonly guardTarget: string;
   readonly fast: Instruction;
+  readonly guardFacts: GuardFacts | undefined;
+  readonly fastInstruction: DirectJitInstruction;
 }
 
 export class Instruction {
@@ -351,6 +354,7 @@ export class Instruction {
     private readonly resolveFunction?: ResolveFunction,
     private readonly fn?: DirectFunctionIR,
     private readonly omitStateBarriers = false,
+    private readonly assumedStates?: ReadonlyMap<string, number | boolean>,
   ) {}
 
   compileFunction(constants: readonly unknown[]): unknown {
@@ -1163,6 +1167,13 @@ export class Instruction {
         return false;
       }
       case 'read': {
+        if (operation.resource === 'state') {
+          const assumed = this.assumedStates?.get(operation.name);
+          if (assumed === undefined) return false;
+          if (typeof assumed === 'boolean') this.booleanResults.add(operation.result);
+          this.ensureDynamicConstants();
+          return this.foldConstant(operation.result, assumed);
+        }
         if (operation.resource !== 'const') return false;
         const constant = this.bindingConstant(operation.name);
         if (constant === undefined) return false;
@@ -1305,7 +1316,8 @@ export class Instruction {
         return false;
       }
       case 'select': {
-        if (!this.sampleDerived?.has(operation.condition)) return false;
+        if (!this.sampleDerived?.has(operation.condition) && this.assumedStates === undefined)
+          return false;
         const cond = this.folded.get(operation.condition);
         if (cond === undefined || typeof cond.value !== 'boolean') return false;
         const taken = cond.value ? operation.yes : operation.no;
@@ -1313,7 +1325,7 @@ export class Instruction {
         if (!this.canPruneDeadRegion(dead.body, true)) return false;
         const value = this.foldPureValueRegion(taken.body);
         if (value === undefined) return false;
-        this.markSampleDerived(operation.result);
+        if (this.sampleDerived?.has(operation.condition)) this.markSampleDerived(operation.result);
         if (value.value === null) {
           this.foldedNulls.add(operation.result);
           this.recordDynamicConstant(operation.result, null);
@@ -1356,6 +1368,7 @@ export class Instruction {
     const operations = region.operations;
     const last = operations[operations.length - 1];
     if (last?.kind !== 'yield') return undefined;
+    let needsPureRegion = false;
     for (let index = 0; index < operations.length - 1; index++) {
       const op = operations[index]!;
       if (
@@ -1363,16 +1376,25 @@ export class Instruction {
         op.kind !== 'unary' &&
         op.kind !== 'binary' &&
         op.kind !== 'numeric'
-      )
+      ) {
+        if (op.kind === 'read' && (op.resource === 'const' || op.resource === 'state')) {
+          needsPureRegion = true;
+          continue;
+        }
         return undefined;
+      }
       if (!('result' in op)) return undefined;
       if (op.kind === 'constant') {
         const { kind } = op.constant;
         if (kind !== 'number' && kind !== 'bool' && kind !== 'string' && kind !== 'enum')
           return undefined;
-      } else if (!this.constants?.has(op.result)) {
-        return undefined;
+      } else if (!(this.constants?.has(op.result) || this.dynamicConstants?.has(op.result))) {
+        needsPureRegion = true;
       }
+    }
+    if (needsPureRegion) {
+      const res = this.foldPureValueRegion(region);
+      return res !== undefined && typeof res.value === 'boolean' ? res.value : undefined;
     }
     const val = this.constants?.get(last.value) ?? this.folded.get(last.value)?.value;
     return typeof val === 'boolean' ? val : undefined;
@@ -1408,6 +1430,21 @@ export class Instruction {
     for (let index = 0; index < operations.length - 1; index++) {
       const op = operations[index]!;
       if (!('result' in op)) return undefined;
+      if (op.kind === 'read') {
+        if (op.resource === 'const') {
+          const constant = this.bindingConstant(op.name);
+          if (constant === undefined) return undefined;
+          localKnown.set(op.result, constant);
+          continue;
+        }
+        if (op.resource === 'state') {
+          const assumed = this.assumedStates?.get(op.name);
+          if (assumed === undefined) return undefined;
+          localKnown.set(op.result, assumed);
+          continue;
+        }
+        return undefined;
+      }
       if (op.kind === 'readSample') {
         if (op.pin.kind !== 'pin') return undefined;
         const sample = this.binding.constantPinSamples?.get(op.pin.name);
@@ -1583,6 +1620,13 @@ export class Instruction {
             operation.result,
             `${this.hostRef('F.host.read')}(${this.literal(operation.resource)}, ${this.literal(operation.name)})`,
           );
+          return true;
+        }
+        const assumed = this.assumedStates?.get(operation.name);
+        if (assumed !== undefined) {
+          if (typeof assumed === 'boolean') this.booleanResults.add(operation.result);
+          else constNumbers.set(operation.result, assumed);
+          values.set(operation.result, this.literal(assumed));
           return true;
         }
         values.set(operation.result, `${this.stateRef(this.state(operation.name, false))}`);
@@ -1872,7 +1916,6 @@ export class Instruction {
           return this.value(arg.value);
         });
         if (
-          this.fn === undefined &&
           !compiled.body.callsHost &&
           compiled.fn !== undefined &&
           this.tryEmitGuardedCall(operation, compiled, args, result, lines)
@@ -2614,11 +2657,22 @@ export class Instruction {
       return false;
     }
     const guardOp = ops[ops.length - 2]!;
-    if (guardOp.kind !== 'if' || guardOp.no !== undefined || guardOp.yes.operations.length < 4) {
-      return false;
+    if (guardOp.kind !== 'if') return false;
+    let fastOnYes: boolean | undefined;
+    if (guardOp.no === undefined) {
+      if (guardOp.yes.operations.length < 4) return false;
+    } else {
+      if (operation.kind !== 'call') return false;
+      const yesLen = guardOp.yes.operations.length;
+      const noLen = guardOp.no.operations.length;
+      if (yesLen >= 1 && yesLen <= 8 && noLen >= 4) fastOnYes = true;
+      else if (noLen >= 1 && noLen <= 8 && yesLen >= 4) fastOnYes = false;
+      else return false;
     }
     const condId = guardOp.condition;
     const preamble = ops.slice(0, ops.length - 2);
+    const fastOps =
+      fastOnYes === undefined ? undefined : (fastOnYes ? guardOp.yes : guardOp.no)!.operations;
 
     const defined = new Set<number>();
     const useCount = new Map<number, number>();
@@ -2737,6 +2791,28 @@ export class Instruction {
     }
     if (!addUse(condId)) return false;
     if (retId !== undefined && !addUse(retId)) return false;
+    const fastWrittenStates = new Set<string>();
+    if (fastOps !== undefined) {
+      let writeCount = 0;
+      for (const op of fastOps) {
+        if (op.kind === 'write') {
+          const slot = this.binding.states.get(op.name);
+          if (
+            !validIndex(slot) ||
+            this.binding.entryBlockedStates?.has(op.name) ||
+            this.tracksEntryBlockedState(op.name) ||
+            !addUse(op.value)
+          ) {
+            return false;
+          }
+          fastWrittenStates.add(op.name);
+          if (++writeCount > 4) return false;
+          continue;
+        }
+        if (!validatePreambleOp(op, false)) return false;
+      }
+      if (writeCount === 0) return false;
+    }
 
     const localExprs = new Map<number, string>();
     const localBools = new Set<number>();
@@ -2828,9 +2904,8 @@ export class Instruction {
         localExprs.set(op.result, result!);
         if (localBools.has(op.result)) this.booleanResults.add(operation.result);
       } else if (
-        op.kind !== 'constant' &&
-        op.kind !== 'parameter' &&
-        (useCount.get(op.result) ?? 0) > 1
+        (op.kind === 'read' && op.resource === 'state' && fastWrittenStates.has(op.name)) ||
+        (op.kind !== 'constant' && op.kind !== 'parameter' && (useCount.get(op.result) ?? 0) > 1)
       ) {
         const slot = this.slot();
         lines.push(`${slot} = ${expr};`);
@@ -2868,8 +2943,49 @@ export class Instruction {
     for (const name of compiled.body.writeStates)
       this.dirtyStates.delete(this.binding.states.get(name)!);
 
-    lines.push(`if (${boolExpr(condId)}) {`);
     const call = `${target}(F${args.map((arg) => `, ${arg}`).join('')})`;
+    if (fastOps !== undefined) {
+      const fastLines: string[] = [];
+      const branchDirty = new Set(this.dirtyStates);
+      const branchBarriers = new Map<number, number>();
+      for (const op of fastOps) {
+        if (op.kind === 'write') {
+          const idx = this.state(op.name, true);
+          fastLines.push(`${this.stateRef(idx)} = ${localExprs.get(op.value)!};`);
+          if (!branchDirty.has(idx)) {
+            fastLines.push(this.stateDirty(idx));
+            branchDirty.add(idx);
+          }
+          if (!this.omitStateBarriers && !this.checkedBarrierStates.has(idx)) {
+            const word = idx >>> 5;
+            branchBarriers.set(word, ((branchBarriers.get(word) ?? 0) | (1 << (idx & 31))) >>> 0);
+          }
+          continue;
+        }
+        if (!('result' in op)) continue;
+        const expr = emitExprOp(op);
+        if (
+          (op.kind === 'read' && op.resource === 'state' && fastWrittenStates.has(op.name)) ||
+          (op.kind !== 'constant' && op.kind !== 'parameter' && (useCount.get(op.result) ?? 0) > 1)
+        ) {
+          const slot = this.slot();
+          fastLines.push(`${slot} = ${expr};`);
+          localExprs.set(op.result, slot);
+        } else {
+          localExprs.set(op.result, expr);
+        }
+      }
+      for (const [word, mask] of [...branchBarriers].sort(([a], [b]) => a - b)) {
+        fastLines.push(`if (BS[${word}] & ${mask >>> 0}) F.publishPending = true;`);
+      }
+      if (fastOnYes) {
+        lines.push(`if (${boolExpr(condId)}) {`, ...fastLines, '} else {', `${call};`, '}');
+      } else {
+        lines.push(`if (${boolExpr(condId)}) {`, `${call};`, '} else {', ...fastLines, '}');
+      }
+      return true;
+    }
+    lines.push(`if (${boolExpr(condId)}) {`);
     if (operation.kind === 'callValue') lines.push(`${result!} = ${call};`);
     else lines.push(`${call};`);
     lines.push('}');
@@ -2886,6 +3002,7 @@ export class Instruction {
           const allowed =
             wideResults.has(op.kind) ||
             (op.kind === 'localRead' && supportedLocalKinds.has(kind)) ||
+            (op.kind === 'callValue' && kind === 'enum') ||
             (op.kind === 'constant' && (kind === 'string' || kind === 'enum' || kind === 'bytes'));
           if (!allowed) throw unsupported;
         }
@@ -2999,6 +3116,17 @@ export class Instruction {
           if (op.right.body.operations.at(-1)?.kind !== 'yield') throw unsupported;
           if (!this.canPruneDeadRegion(op.right.body, true)) return false;
           break;
+        case 'call':
+        case 'callValue': {
+          if (this.resolveFunction === undefined) return false;
+          for (const arg of op.args) {
+            if (arg.kind !== 'value') throw unsupported;
+          }
+          const compiled = this.resolveFunction(op.name);
+          if (!compiled) throw unsupported;
+          if (compiled.body.callsHost) this.requireHost();
+          break;
+        }
         case 'elapse':
         case 'stop':
         case 'loop':
@@ -3043,10 +3171,18 @@ export class Instruction {
     }
     let guardParts: FrameLine | undefined;
     let guardReadSlots: Set<number>;
-    const inlined = this.compilePureBoolGuard(compiled.fn);
+    let guardFacts: GuardFacts | undefined;
+    const inlined = compilePureBoolGuardIR(compiled.fn, {
+      states: this.binding.states,
+      bindingConstant: (name) => this.bindingConstant(name),
+      literal: (value) => this.literal(value),
+      resolveFn: (name) => this.resolveFunction?.(name)?.fn,
+      useBitHelpers: true,
+    });
     if (inlined !== undefined) {
       guardParts = inlined.parts;
-      guardReadSlots = inlined.readSlots;
+      guardReadSlots = new Set(inlined.readSlots);
+      guardFacts = inlined.facts;
     } else {
       const guardBody = compiled.body;
       if (
@@ -3066,8 +3202,14 @@ export class Instruction {
         guardReadSlots.add(slot);
       }
       guardParts = undefined;
+      guardFacts = undefined;
     }
 
+    const fastInstruction: DirectJitInstruction = {
+      pc: instruction.pc,
+      nextPc: instruction.nextPc,
+      body: { operations: [...liveOps.slice(0, k), ...ifOp.yes.operations] },
+    };
     let fastInst: Instruction;
     try {
       fastInst = new Instruction(
@@ -3077,11 +3219,7 @@ export class Instruction {
         this.resolveFunction,
         undefined,
         true,
-      ).compile({
-        pc: instruction.pc,
-        nextPc: instruction.nextPc,
-        body: { operations: [...liveOps.slice(0, k), ...ifOp.yes.operations] },
-      });
+      ).compile(fastInstruction);
     } catch (error) {
       if (error === unsupported) return;
       throw error;
@@ -3114,296 +3252,9 @@ export class Instruction {
       guardParts,
       guardTarget: compiled.target,
       fast: fastInst,
+      guardFacts,
+      fastInstruction,
     });
-  }
-
-  private compilePureBoolGuard(
-    fn: DirectFunctionIR,
-    depth = 0,
-    active = new Set<string>(),
-  ): { parts: FrameLine; readSlots: Set<number> } | undefined {
-    const MAX_GUARD_CHARS = 2_500;
-    if (fn.params.length !== 0 || fn.returns?.kind !== 'bool' || depth > 3 || active.has(fn.name)) {
-      return undefined;
-    }
-    const nextActive = new Set(active);
-    nextActive.add(fn.name);
-
-    type GuardPart = string | FrameOperand;
-    const readSlots = new Set<number>();
-
-    const partLen = (parts: readonly GuardPart[]): number => {
-      let total = 0;
-      for (const part of parts)
-        total += typeof part === 'string' ? part.length : part.source.length;
-      return total;
-    };
-
-    const mergeParts = (
-      ...groups: (readonly GuardPart[] | GuardPart)[]
-    ): GuardPart[] | undefined => {
-      const out: GuardPart[] = [];
-      let len = 0;
-      const push = (part: GuardPart): boolean => {
-        const l = typeof part === 'string' ? part.length : part.source.length;
-        len += l;
-        if (len > MAX_GUARD_CHARS) return false;
-        if (typeof part === 'string' && out.length > 0 && typeof out[out.length - 1] === 'string') {
-          out[out.length - 1] = (out[out.length - 1] as string) + part;
-        } else {
-          out.push(part);
-        }
-        return true;
-      };
-      for (const group of groups) {
-        if (Array.isArray(group)) {
-          for (const item of group) if (!push(item)) return undefined;
-        } else {
-          if (!push(group as GuardPart)) return undefined;
-        }
-      }
-      return out;
-    };
-
-    const ensureBool = (
-      parts: readonly GuardPart[],
-      guaranteed: boolean,
-    ): GuardPart[] | undefined => {
-      if (guaranteed) return [...parts];
-      if (parts.length === 1 && typeof parts[0] !== 'string') {
-        const op = parts[0]!;
-        return mergeParts('(typeof ', op, ' === "boolean" ? ', op, ' : H.checkBoolean(', op, '))');
-      }
-      return mergeParts('H.checkBoolean(', parts, ')');
-    };
-
-    const lowerPureOp = (
-      op: OperationIR,
-      values: Map<number, GuardPart[]>,
-      boolValues: Set<number>,
-    ): boolean => {
-      if (!('result' in op)) return false;
-      switch (op.kind) {
-        case 'constant': {
-          const c = op.constant;
-          if (
-            c.kind !== 'number' &&
-            c.kind !== 'bool' &&
-            c.kind !== 'string' &&
-            c.kind !== 'enum'
-          ) {
-            return false;
-          }
-          const lit = this.literal(c.kind === 'enum' ? c.member : c.value);
-          if (lit.length > MAX_GUARD_CHARS) return false;
-          if (c.kind === 'bool') boolValues.add(op.result);
-          values.set(op.result, [lit]);
-          return true;
-        }
-        case 'read': {
-          if (op.resource === 'state') {
-            const slot = this.binding.states.get(op.name);
-            if (!validIndex(slot)) return false;
-            readSlots.add(slot);
-            values.set(op.result, [{ kind: 'state', slot, source: `S[${slot}]` }]);
-            return true;
-          }
-          if (op.resource === 'const') {
-            const constant = this.bindingConstant(op.name);
-            if (
-              constant === undefined ||
-              (typeof constant !== 'number' &&
-                typeof constant !== 'boolean' &&
-                typeof constant !== 'string')
-            ) {
-              return false;
-            }
-            const lit = this.literal(constant);
-            if (lit.length > MAX_GUARD_CHARS) return false;
-            if (typeof constant === 'boolean') boolValues.add(op.result);
-            values.set(op.result, [lit]);
-            return true;
-          }
-          return false;
-        }
-        case 'unary': {
-          const operator = unary[op.operator];
-          const val = values.get(op.value);
-          if (!operator || !val) return false;
-          const expr = mergeParts(`(${operator}`, val, ')');
-          if (!expr) return false;
-          if (op.operator === 'not') boolValues.add(op.result);
-          values.set(op.result, expr);
-          return true;
-        }
-        case 'binary': {
-          const operator = binary[op.operator];
-          const left = values.get(op.left);
-          const right = values.get(op.right);
-          if (!operator || !left || !right) return false;
-          let expr: GuardPart[] | undefined;
-          if (op.operator === 'shiftRightUnsigned') {
-            expr = mergeParts('H.shr(', left, ',', right, ')');
-          } else if (op.operator === 'bitAnd' && right.length === 1 && right[0] === '255') {
-            expr = mergeParts('H.u8(', left, ')');
-          } else {
-            expr = mergeParts('(', left, ` ${operator} `, right, ')');
-          }
-          if (!expr) return false;
-          if (comparisons.has(op.operator)) boolValues.add(op.result);
-          values.set(op.result, expr);
-          return true;
-        }
-        case 'numeric': {
-          if (!numeric.has(op.builtin)) return false;
-          const groups: (readonly GuardPart[] | GuardPart)[] = [];
-          const owner = predicates.has(op.builtin) ? 'Number' : 'Math';
-          groups.push(`${owner}.${op.builtin}(`);
-          for (let i = 0; i < op.args.length; i++) {
-            const arg = values.get(op.args[i]!);
-            if (!arg) return false;
-            if (i > 0) groups.push(',');
-            groups.push(arg);
-          }
-          groups.push(')');
-          const expr = mergeParts(...groups);
-          if (!expr) return false;
-          if (predicates.has(op.builtin)) boolValues.add(op.result);
-          values.set(op.result, expr);
-          return true;
-        }
-        case 'and':
-        case 'or': {
-          const left = values.get(op.left);
-          if (!left) return false;
-          const checkedLeft = ensureBool(left, boolValues.has(op.left));
-          if (!checkedLeft) return false;
-          const right = lowerValueRegion(op.right, values, boolValues);
-          if (!right) return false;
-          const checkedRight = ensureBool(right.parts, right.isBool);
-          if (!checkedRight) return false;
-          const expr = mergeParts(
-            '(',
-            checkedLeft,
-            op.kind === 'and' ? ' && ' : ' || ',
-            checkedRight,
-            ')',
-          );
-          if (!expr) return false;
-          boolValues.add(op.result);
-          values.set(op.result, expr);
-          return true;
-        }
-        case 'select': {
-          const cond = values.get(op.condition);
-          if (!cond) return false;
-          const checkedCond = ensureBool(cond, boolValues.has(op.condition));
-          if (!checkedCond) return false;
-          const yes = lowerValueRegion(op.yes, values, boolValues);
-          const no = yes ? lowerValueRegion(op.no, values, boolValues) : undefined;
-          if (!yes || !no) return false;
-          if (op.type.kind === 'bool' && no.parts.length === 1 && no.parts[0] === 'false') {
-            const checkedYes = ensureBool(yes.parts, yes.isBool);
-            if (!checkedYes) return false;
-            const expr = mergeParts('(', checkedCond, ' && ', checkedYes, ')');
-            if (!expr) return false;
-            boolValues.add(op.result);
-            values.set(op.result, expr);
-            return true;
-          }
-          if (op.type.kind === 'bool' && yes.parts.length === 1 && yes.parts[0] === 'true') {
-            const checkedNo = ensureBool(no.parts, no.isBool);
-            if (!checkedNo) return false;
-            const expr = mergeParts('(', checkedCond, ' || ', checkedNo, ')');
-            if (!expr) return false;
-            boolValues.add(op.result);
-            values.set(op.result, expr);
-            return true;
-          }
-          const expr = mergeParts('(', checkedCond, ' ? ', yes.parts, ' : ', no.parts, ')');
-          if (!expr) return false;
-          if (op.type.kind === 'bool' && yes.isBool && no.isBool) boolValues.add(op.result);
-          values.set(op.result, expr);
-          return true;
-        }
-        case 'callValue': {
-          if (op.args.length !== 0 || op.type.kind !== 'bool') return false;
-          const sub = this.resolveFunction?.(op.name);
-          if (
-            sub?.fn === undefined ||
-            sub.fn.params.length !== 0 ||
-            sub.fn.returns?.kind !== 'bool'
-          ) {
-            return false;
-          }
-          const subRes = this.compilePureBoolGuard(sub.fn, depth + 1, nextActive);
-          if (!subRes) return false;
-          for (const s of subRes.readSlots) readSlots.add(s);
-          boolValues.add(op.result);
-          values.set(op.result, [...subRes.parts]);
-          return partLen(subRes.parts) <= MAX_GUARD_CHARS;
-        }
-        default:
-          return false;
-      }
-    };
-
-    const lowerValueRegion = (
-      vr: ValueRegionIR,
-      outerValues: ReadonlyMap<number, GuardPart[]>,
-      outerBools: ReadonlySet<number>,
-    ): { parts: GuardPart[]; isBool: boolean } | undefined => {
-      const k = vr.type.kind;
-      if (k !== 'number' && k !== 'bool' && k !== 'string' && k !== 'enum') return undefined;
-      const ops = vr.body.operations;
-      const last = ops[ops.length - 1];
-      if (last?.kind !== 'yield') return undefined;
-      const values = new Map(outerValues);
-      const boolValues = new Set(outerBools);
-      for (let i = 0; i < ops.length - 1; i++) {
-        if (!lowerPureOp(ops[i]!, values, boolValues)) return undefined;
-      }
-      const res = values.get(last.value);
-      if (!res) return undefined;
-      return { parts: res, isBool: boolValues.has(last.value) };
-    };
-
-    const lowerBlock = (
-      ops: readonly OperationIR[],
-      outerValues: ReadonlyMap<number, GuardPart[]>,
-      outerBools: ReadonlySet<number>,
-    ): GuardPart[] | undefined => {
-      const values = new Map(outerValues);
-      const boolValues = new Set(outerBools);
-      for (let i = 0; i < ops.length; i++) {
-        const op = ops[i]!;
-        if (op.kind === 'returnValue') {
-          const res = values.get(op.value);
-          if (!res) return undefined;
-          return ensureBool(res, boolValues.has(op.value));
-        }
-        if (op.kind === 'if') {
-          const cond = values.get(op.condition);
-          if (!cond) return undefined;
-          const checkedCond = ensureBool(cond, boolValues.has(op.condition));
-          if (!checkedCond) return undefined;
-          const yesParts = lowerBlock(op.yes.operations, values, boolValues);
-          if (!yesParts) return undefined;
-          const noParts =
-            op.no !== undefined
-              ? lowerBlock(op.no.operations, values, boolValues)
-              : lowerBlock(ops.slice(i + 1), values, boolValues);
-          if (!noParts) return undefined;
-          return mergeParts('(', checkedCond, ' ? ', yesParts, ' : ', noParts, ')');
-        }
-        if (!lowerPureOp(op, values, boolValues)) return undefined;
-      }
-      return undefined;
-    };
-
-    const parts = lowerBlock(fn.body.operations, new Map(), new Set());
-    if (!parts || partLen(parts) > MAX_GUARD_CHARS) return undefined;
-    return { parts: Object.freeze(parts), readSlots };
   }
 }
 
