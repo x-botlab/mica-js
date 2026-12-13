@@ -39,6 +39,7 @@ export function createDirectBatchFixture(api, modelApi, options = {}) {
     rewriteAt,
     observer,
     observePcFrom,
+    observeSram = false,
     competitorAt,
     enableBatchAt,
   } = options;
@@ -102,6 +103,14 @@ export function createDirectBatchFixture(api, modelApi, options = {}) {
           ? body.readState(source, number)
           : body.readDerived(source, number);
       body.send('observed', value);
+    });
+  }
+  if (observeSram) {
+    builder.derived({ name: 'sramWatch', type: number }, (body) =>
+      body.returnValue(body.load32le('sram', 0)),
+    );
+    builder.on({ name: 'watchSram', sourcePath: ['sramWatch'] }, (body) => {
+      body.readDerived('sramWatch', number);
     });
   }
   if (rewriteAt !== undefined) {

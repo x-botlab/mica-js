@@ -110,7 +110,7 @@ describe('bounded Direct batching on a three-clock register loop', () => {
   );
 
   it('batches again after each of several executable SRAM publications', () => {
-    const { candidate, reference, dispose } = pair({ reportStores: true });
+    const { candidate, reference, dispose } = pair({ reportStores: true, observeSram: true });
     try {
       for (let store = 0; store < 4; store++) {
         const at = firstSramAt + store * storePeriod;
@@ -127,6 +127,25 @@ describe('bounded Direct batching on a three-clock register loop', () => {
       expect(diagnostic.reentries).toBe(
         diagnostic.entries.reduce((total, entry) => total + entry.reentries, 0),
       );
+    } finally {
+      dispose();
+    }
+  });
+
+  it('skips empty publications on unobserved uncached executable SRAM writes while batching cleanly', () => {
+    const { candidate, reference, dispose } = pair({ reportStores: true });
+    try {
+      for (let store = 0; store < 4; store++) {
+        const at = firstSramAt + store * storePeriod;
+        runPair(candidate, reference, at + 1);
+        expect(candidate.effects).toContainEqual(['store', at, (store + 1) * 3 + 2]);
+        const before = stats(candidate)?.hits ?? 0;
+        runPair(candidate, reference, at + 100_001);
+        expect(stats(candidate)?.hits).toBeGreaterThan(before);
+      }
+      const diagnostic = stats(candidate)!;
+      expect(diagnostic.publications).toBe(0);
+      expect(diagnostic.hits).toBeGreaterThan(0);
     } finally {
       dispose();
     }
@@ -240,7 +259,11 @@ describe('bounded Direct batching on a three-clock register loop', () => {
   it('backs off repeated declines and resumes when the guest enables the summary', () => {
     const cpuQuantum = 1_000_000;
     const enableBatchAt = 6 * cpuQuantum + 1;
-    const { candidate, reference, dispose } = pair({ cpuQuantum, enableBatchAt });
+    const { candidate, reference, dispose } = pair({
+      cpuQuantum,
+      enableBatchAt,
+      observeSram: true,
+    });
     try {
       runPair(candidate, reference, 2 * cpuQuantum + 1);
       const before = stats(candidate);

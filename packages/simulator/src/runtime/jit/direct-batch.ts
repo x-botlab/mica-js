@@ -56,6 +56,7 @@ interface BindingCache {
 
 export interface DirectBatchRegistry {
   version: number;
+  readonly codeVersionBox: { readonly value: number };
   readonly candidates: Map<number, Candidate>;
   readonly cooling: Set<Candidate>;
   readonly leases: Map<number, Lease>;
@@ -153,9 +154,11 @@ export function commitDirectBatchMarks(
 ): void {
   const oldRegistry = jit.directBatches;
   if (oldRegistry === undefined && marks.length === 0) return;
-  const version = jit.instance.codeVersion(jit.options.code);
+  const codeVersionBox = jit.instance.codeVersionBox(jit.options.code);
+  const version = codeVersionBox.value;
   const registry = (jit.directBatches ??= {
     version,
+    codeVersionBox,
     candidates: new Map(),
     cooling: new Set(),
     leases: new Map(),
@@ -629,7 +632,7 @@ export function prepareDirectBatches(
   }
   const { candidates, leases } = registry;
   registry.needsIdle = false;
-  if (candidates.size === 0 || registry.version !== jit.instance.codeVersion(jit.options.code)) {
+  if (candidates.size === 0 || registry.version !== registry.codeVersionBox.value) {
     releaseDirectBatchLeases(jit);
     return Infinity;
   }

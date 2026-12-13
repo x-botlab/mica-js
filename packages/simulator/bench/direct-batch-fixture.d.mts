@@ -13,6 +13,7 @@ export interface DirectBatchFixtureOptions {
   readonly rewriteAt?: number;
   readonly observer?: 'pc' | 'lastCore';
   readonly observePcFrom?: number;
+  readonly observeSram?: boolean;
   readonly competitorAt?: number;
   readonly enableBatchAt?: number;
 }

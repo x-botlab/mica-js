@@ -519,7 +519,7 @@ export function translateBlock(
     const block = validateBoundBlockIR(result, jit.model);
     if (block.instructions[0]?.pc !== pc) throw new TypeError('Translated first pc does not match');
     const primaryView = directBatchEnabled && codeRegion?.memory === jit.options.code;
-    const instructions = block.instructions.map((instruction) => {
+    const instructions: JitInstruction[] = block.instructions.map((instruction) => {
       const region = codeRegionFor(jit, instruction.pc);
       return {
         pc: instruction.pc,
@@ -553,7 +553,10 @@ export function translateBlock(
     for (let index = instructions.length - 1; index >= 0; index--) {
       const entry = instructions[index]!;
       jit.cache.set(entry.pc, entry);
-      jit.cacheMemories.add(entry.codeRegion?.memory ?? jit.options.code);
+      const mem = entry.codeRegion?.memory ?? jit.options.code;
+      jit.cacheMemories.add(mem);
+      if (mem !== jit.options.code) jit.hasSecondaryCodeCache = true;
+      if (entry.batch !== undefined) jit.hasInstructionBatch = true;
     }
     if (directBatchMarks !== undefined || jit.directBatches !== undefined)
       commitDirectBatchMarks(
@@ -630,6 +633,8 @@ export function prepareJitStartup(board: JitRuntimeHost, jit: Jit): void {
     // A speculative compiler failure must not leave entries that can poison normal assembly.
     jit.cache.clear();
     jit.cacheMemories.clear();
+    jit.hasInstructionBatch = false;
+    jit.hasSecondaryCodeCache = false;
     clearPromotions(jit, false);
     invalidateDirect(jit, true);
   }

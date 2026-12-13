@@ -2315,9 +2315,8 @@ export class Instruction {
       case 'store8': {
         const index = this.memory(operation);
         if (operation.memory.kind === 'memory' && this.tracksCodeWrite(operation.memory.name)) {
-          this.usesTime = true;
           lines.push(
-            `${this.hostRef('F.writeCode')}(${index}, "store8", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
+            `${this.stateFreeHostRef('F.writeCode')}(${index}, "store8", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
           );
           break;
         }
@@ -2357,9 +2356,8 @@ export class Instruction {
       case 'store32be': {
         const index = this.memory(operation);
         if (operation.memory.kind === 'memory' && this.tracksCodeWrite(operation.memory.name)) {
-          this.usesTime = true;
           lines.push(
-            `${this.hostRef('F.writeCode')}(${index}, "${operation.kind}", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
+            `${this.stateFreeHostRef('F.writeCode')}(${index}, "${operation.kind}", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
           );
           break;
         }

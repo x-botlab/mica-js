@@ -681,6 +681,7 @@ export interface JitRuntimeHost extends Pick<
   unparkWaiter(jit: Jit): void;
   readonly events: Pick<EventQueue<() => void>, 'time' | 'push'>;
   readonly checkpointDiagnostics: boolean;
+  readonly hasBoundaryStats?: boolean;
   boundary(source?: BoundarySource): void;
   boundaryIsClean(): boolean;
   flushDeferredElectrical(): void;

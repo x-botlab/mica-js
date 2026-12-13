@@ -1,4 +1,11 @@
-import type { Dependencies, DirectExecution, DirectJitLayout, Jit, JitInstruction } from '../state';
+import type {
+  Dependencies,
+  DirectExecution,
+  DirectJitLayout,
+  Jit,
+  JitInstruction,
+  ResourceSlot,
+} from '../state';
 import {
   type DirectJitBinding,
   type DirectJitFrame,
@@ -14,7 +21,7 @@ import { hotLoopsFor } from '../hot-loops';
 import { PollLoops } from '../poll-loops';
 import type { RegionIR } from '@mica-js/device-model';
 import type { ElectricalPin, ResistorBranch } from '../../electrical';
-import { finite } from '../../values';
+import { finite, integer, range } from '../../values';
 import { type SwitchedNet, scanRegionPinEffects } from '../board-fusion';
 import { createBoardWasmBridge } from '../wasm-bridge';
 import { writeLoopsFor } from '../write-loops';
@@ -55,6 +62,7 @@ function checkpointBoundary(
   source: 'checkpointPublish' | 'checkpointFinish',
 ): void {
   if (stats !== undefined) stats.boundaryCalls++;
+  if (!board.hasBoundaryStats && board.boundaryIsClean()) return;
   board.boundary(source);
 }
 
@@ -303,18 +311,41 @@ function flushDirect(
   frame.wasmMirrorsValid = false;
   let wrote = instance.commitDirectStates(frame.stateDirty);
   const wasmMemDirty = frame.wasmMemoryDirty;
-  for (let word = 0; word < frame.memoryDirty.length; word++) {
-    let bits = frame.memoryDirty[word]!;
-    if (bits === 0) continue;
-    frame.memoryDirty[word] = 0;
-    if (wasmMemDirty !== undefined) {
-      wasmMemDirty[word] = (wasmMemDirty[word] ?? 0) & ~bits;
+  const memDirty = frame.memoryDirty;
+  if (memDirty.length === 1) {
+    let bits = memDirty[0]!;
+    if (bits !== 0) {
+      memDirty[0] = 0;
+      if (wasmMemDirty !== undefined) {
+        wasmMemDirty[0] = (wasmMemDirty[0] ?? 0) & ~bits;
+      }
+      while (bits !== 0) {
+        const slot = 31 - Math.clz32(bits & -bits);
+        instance.memoryChangedSlotDirect(
+          layout.memoryNames[slot]!,
+          layout.memoryVersionSlots[slot]!,
+        );
+        bits &= bits - 1;
+        wrote = true;
+      }
     }
-    while (bits !== 0) {
-      const slot = word * 32 + 31 - Math.clz32(bits & -bits);
-      instance.memoryChanged(layout.memoryNames[slot]!);
-      bits &= bits - 1;
-      wrote = true;
+  } else {
+    for (let word = 0; word < memDirty.length; word++) {
+      let bits = memDirty[word]!;
+      if (bits === 0) continue;
+      memDirty[word] = 0;
+      if (wasmMemDirty !== undefined) {
+        wasmMemDirty[word] = (wasmMemDirty[word] ?? 0) & ~bits;
+      }
+      while (bits !== 0) {
+        const slot = word * 32 + 31 - Math.clz32(bits & -bits);
+        instance.memoryChangedSlotDirect(
+          layout.memoryNames[slot]!,
+          layout.memoryVersionSlots[slot]!,
+        );
+        bits &= bits - 1;
+        wrote = true;
+      }
     }
   }
   if (wasmMemDirty !== undefined) {
@@ -927,6 +958,14 @@ class DirectFrame implements RuntimeDirectFrame {
   private readonly _pinObjects: readonly ElectricalPin[];
   private readonly _pinElectricalSlots: Int32Array;
   private readonly _memoryNames: readonly string[];
+  private readonly _memorySlots: readonly ResourceSlot[];
+  private readonly _memoryCodeBindings: readonly (
+    readonly { readonly jit: Jit; readonly size: number }[] | undefined
+  )[];
+  private readonly _memoryCodeVersionBoxes: readonly ({ value: number } | undefined)[];
+  private readonly _primaryCodeMemoryMask: Uint8Array;
+  private readonly _entryBlockedMemoryMask: Uint8Array;
+  private readonly _memorySingleCodeSize: Int32Array;
   private readonly _deadSlots: Uint8Array;
   private readonly _parkedPinMask: Uint32Array;
   private readonly _switchedBySlot: readonly (SwitchedNet | undefined)[];
@@ -977,6 +1016,39 @@ class DirectFrame implements RuntimeDirectFrame {
     this._pinObjects = layout.pinObjects;
     this._pinElectricalSlots = layout.pinElectricalSlots;
     this._memoryNames = layout.memoryNames;
+    this._memorySlots = layout.memoryVersionSlots;
+    const memoryCount = layout.memoryNames.length;
+    const codeBindings = new Array<
+      readonly { readonly jit: Jit; readonly size: number }[] | undefined
+    >(memoryCount);
+    const codeVersionBoxes = new Array<{ value: number } | undefined>(memoryCount);
+    const primaryCodeMemoryMask = new Uint8Array(memoryCount);
+    const entryBlockedMemoryMask = new Uint8Array(memoryCount);
+    const memorySingleCodeSize = new Int32Array(memoryCount).fill(-1);
+    const primaryCode = jit.options.code;
+    const hookReads = jit.directHookReads;
+    for (let i = 0; i < memoryCount; i++) {
+      const memName = layout.memoryNames[i]!;
+      const bindings = instance.codeMemories.get(memName);
+      codeBindings[i] = bindings;
+      if (bindings !== undefined) codeVersionBoxes[i] = instance.mutableCodeVersionBox(memName);
+      if (memName === primaryCode) primaryCodeMemoryMask[i] = 1;
+      if (hookReads.has(layout.memoryVersionSlots[i]!)) entryBlockedMemoryMask[i] = 1;
+      if (
+        bindings !== undefined &&
+        bindings.length === 1 &&
+        bindings[0]!.jit === jit &&
+        memName !== primaryCode &&
+        jit.metadata === undefined
+      ) {
+        memorySingleCodeSize[i] = bindings[0]!.size;
+      }
+    }
+    this._memoryCodeBindings = codeBindings;
+    this._memoryCodeVersionBoxes = codeVersionBoxes;
+    this._primaryCodeMemoryMask = primaryCodeMemoryMask;
+    this._entryBlockedMemoryMask = entryBlockedMemoryMask;
+    this._memorySingleCodeSize = memorySingleCodeSize;
     this._deadSlots = board.deadElectricalSlots;
     this._parkedPinMask = board.parkedPinMask;
     this._switchedBySlot = board.switchedNetBySlot;
@@ -1021,16 +1093,22 @@ class DirectFrame implements RuntimeDirectFrame {
         if (emptySuffix) board.time = this.time;
         else flushDirect(board, instance, layout, this);
         checkpointBoundary(board, checkpointStats, 'checkpointFinish');
-        const nextPc = this.states[pcIndex] as number;
         if (
           jit.directStale ||
           jit.direct?.session !== session ||
-          !session.has(nextPc) ||
-          jit.cache.get(nextPc)?.batch !== undefined ||
-          jit.directSkip === nextPc ||
           this.time >= deadline ||
           board.events.time < deadline ||
           (!emptySuffix && !board.canContinueDirect(jit, this.time))
+        ) {
+          this.boundarySettled = true;
+          if (checkpointStats !== undefined) checkpointStats.exits++;
+          return false;
+        }
+        const nextPc = this.states[pcIndex] as number;
+        if (
+          !session.has(nextPc) ||
+          (jit.hasInstructionBatch && jit.cache.get(nextPc)?.batch !== undefined) ||
+          jit.directSkip === nextPc
         ) {
           this.boundarySettled = true;
           if (checkpointStats !== undefined) checkpointStats.exits++;
@@ -1082,8 +1160,56 @@ class DirectFrame implements RuntimeDirectFrame {
     this._board.time = this.time;
     this._wasmBridge?.flushOut(undefined, true);
     this.wasmMirrorsValid = false;
-    this._instance.host.store(kind, this._memoryNames[memory]!, offset, value);
-    this.publishPending = true;
+    const bytes = this.memories[memory]!;
+    const size = kind === 'store8' ? 1 : kind === 'store16le' || kind === 'store16be' ? 2 : 4;
+    const at =
+      typeof offset === 'number' && offset >>> 0 === offset && offset <= bytes.length - size
+        ? offset
+        : range(bytes, offset, size);
+    const n =
+      typeof value === 'number' && Number.isSafeInteger(value)
+        ? value
+        : integer(value, 'stored value');
+    if (size === 1) bytes[at] = n;
+    else if (size === 2) this.memoryViews[memory]!.setUint16(at, n, kind === 'store16le');
+    else this.memoryViews[memory]!.setUint32(at, n, kind === 'store32le');
+    const slot = this._memorySlots[memory]!;
+    const singleSize = this._memorySingleCodeSize[memory]!;
+    if (
+      singleSize >= 0 &&
+      !this._jit.hasSecondaryCodeCache &&
+      this._entryBlockedMemoryMask[memory] === 0 &&
+      slot.subscribers.size === 0 &&
+      (slot.waiters === undefined || slot.waiters.size === 0) &&
+      !slot.oscillatorState
+    ) {
+      slot.version++;
+      this._versionEpochBox[0]!++;
+      if (at < singleSize) this._memoryCodeVersionBoxes[memory]!.value++;
+      if (this._jit.directStale || !this._board.boundaryIsClean()) this.publishPending = true;
+      return;
+    }
+    const codeInvalidated = this._instance.memoryChangedDirect(
+      this._memoryNames[memory]!,
+      slot,
+      at,
+      size,
+      this._memoryCodeBindings[memory],
+      this._memoryCodeVersionBoxes[memory],
+    );
+    if (
+      codeInvalidated ||
+      this._primaryCodeMemoryMask[memory] !== 0 ||
+      this._entryBlockedMemoryMask[memory] !== 0 ||
+      slot.subscribers.size !== 0 ||
+      (this.blockedMemories[memory >>> 5]! & (1 << (memory & 31))) !== 0 ||
+      this._jit.directStale ||
+      slot.oscillatorState ||
+      (slot.waiters !== undefined && slot.waiters.size !== 0) ||
+      !this._board.boundaryIsClean()
+    ) {
+      this.publishPending = true;
+    }
   }
 
   writePinIntent(

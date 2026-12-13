@@ -290,6 +290,10 @@ export interface Jit {
   readonly metadata: JitMetadataState | undefined;
   /** Validated delay-loop descriptors, keyed by loop-head PC. */
   readonly delays: ReadonlyMap<number, JitDelay>;
+  /** True once any cached instruction carries a legacy per-instruction `batch`. */
+  hasInstructionBatch: boolean;
+  /** True when `cacheMemories` contains any non-primary code memory. */
+  hasSecondaryCodeCache: boolean;
   revision: number;
   directObserverRevision: number;
   directPcObserved: boolean;

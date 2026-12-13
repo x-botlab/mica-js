@@ -294,7 +294,7 @@ function run() {
       for (const block of blocks) {
         ok(block.delta.directCalls > 0, 'no Direct execution in measured block');
         strictEqual(block.delta.directGenericInstructions, 0, 'measured block ran generic code');
-        strictEqual(block.delta.publications, variant === 'publish' ? sum(block.stores) : 0);
+        strictEqual(block.delta.publications, 0);
       }
     }
     return {

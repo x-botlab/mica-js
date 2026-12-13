@@ -6958,16 +6958,54 @@ test('pauseInline handles zero dynamicDuration with fusedPending, publishPending
   assert.equal(checkpoints, 0);
   assert.equal(f.states[stateNames.indexOf('y')], 2);
 
-  // Case 2: dynamic duration 0, publishPending causes invalidated return without checkpoint.
+  // Case 2: dynamic duration 0, publishPending consults finishCheckpoint(deadline, false).
   f.time = 0;
   f.due = 0;
   f.resume = 0;
   f.states[binding.pc.index] = 0;
   f.fusedPending = true;
   f.settleFused = () => false;
+  let finishArgs = null;
+  f.finishCheckpoint = (deadline, emptySuffix) => {
+    checkpoints++;
+    finishArgs = [deadline, emptySuffix];
+    return false;
+  };
   assert.equal(session.run(f, 2), 'invalidated');
   assert.equal(f.publishPending, true);
-  assert.equal(checkpoints, 0);
+  assert.equal(checkpoints, 1);
+  assert.deepEqual(finishArgs, [2, false]);
+
+  // Case 3: dynamic duration 0, publishPending continues in-place when finishCheckpoint returns true.
+  f.time = 0;
+  f.due = 0;
+  f.resume = 0;
+  f.states[binding.pc.index] = 0;
+  f.states[stateNames.indexOf('y')] = 0;
+  f.publishPending = true;
+  f.fusedPending = false;
+  f.stopAfterInstruction = false;
+  f.finishCheckpoint = (deadline, emptySuffix) => {
+    checkpoints++;
+    finishArgs = [deadline, emptySuffix];
+    f.publishPending = false;
+    return true;
+  };
+  assert.equal(session.run(f, 2), 'deadline');
+  assert.equal(checkpoints, 2);
+  assert.deepEqual(finishArgs, [2, false]);
+  assert.equal(f.states[stateNames.indexOf('y')], 2);
+
+  // Case 4: dynamic duration 0, stopAfterInstruction exits immediately without finishCheckpoint.
+  f.time = 0;
+  f.due = 0;
+  f.resume = 0;
+  f.states[binding.pc.index] = 0;
+  f.publishPending = true;
+  f.fusedPending = false;
+  f.stopAfterInstruction = true;
+  assert.equal(session.run(f, 2), 'invalidated');
+  assert.equal(checkpoints, 2);
   session.dispose();
 });
 

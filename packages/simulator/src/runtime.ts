@@ -948,12 +948,37 @@ class BoardRuntime implements Board {
       this.batchExecution && this.dispatchDepth === 0 && this.current === instance && instance.valid
     );
   }
+  get hasBoundaryStats(): boolean {
+    return this.boundaryStats !== undefined;
+  }
   directBatchLimit(jit: Jit, now: number, deadline: number): number | undefined {
+    const instance = jit.instance;
     if (
       !Number.isSafeInteger(now) ||
-      !this.hasBatchOwner(jit.instance) ||
-      !this.canContinueDirect(jit, now) ||
-      !this.boundaryIsClean()
+      !this.batchExecution ||
+      this.dispatchDepth !== 0 ||
+      this.current !== instance ||
+      !instance.valid ||
+      this.status !== 'ready' ||
+      this.phase !== 'execute' ||
+      this.isFaulted ||
+      this.execution !== 'throughput' ||
+      this.jits.length !== 1 ||
+      this.jits[0] !== jit ||
+      !jit.active ||
+      jit.stopped ||
+      jit.queued ||
+      this.readyJits.length !== 0 ||
+      this.models.length !== 0 ||
+      this.waitingJits.size !== 0 ||
+      this.time >= this.executionEnd ||
+      now < this.time ||
+      this.events.nextTime <= now ||
+      this.pendingElectricalSlot !== -1 ||
+      this.pendingSwitchedLength !== 0 ||
+      this.pendingFusedLength !== 0 ||
+      this.deferredDeadLength !== 0 ||
+      this.observations.size !== 0
     )
       return undefined;
     const end = Math.min(deadline, this.executionEnd, this.events.nextTime);
@@ -1011,8 +1036,8 @@ class BoardRuntime implements Board {
   public bumpVersionEpoch(): void {
     this.versionEpochBox[0]!++;
   }
-  public noteDirectNonTargetBump(): void {
-    this.directNonTargetVersionBumps++;
+  public noteDirectNonTargetBump(count = 1): void {
+    this.directNonTargetVersionBumps += count;
   }
   noteFastSwitchedCommit(changed: boolean): void {
     if (changed) this.versionEpochBox[0]!++;

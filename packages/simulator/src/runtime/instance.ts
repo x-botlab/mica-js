@@ -131,7 +131,7 @@ export interface InstanceBoard {
   flushDeferredElectrical(): void;
   readonly versionEpochBox?: Float64Array;
   bumpVersionEpoch(): void;
-  noteDirectNonTargetBump(): void;
+  noteDirectNonTargetBump(count?: number): void;
   invalidate(slot: ResourceSlot): void;
 }
 
@@ -367,7 +367,6 @@ export class Instance {
     { name: string; bytes: Uint8Array; view: DataView; slot: ResourceSlot }
   >();
   /** 按 memory 维护的代码代际；只有 code region 内写入才递增。 */
-  private readonly codeVersions = new Map<string, number>();
   private readonly codeVersionBoxes = new Map<string, { value: number }>();
   /** Registered JITs per code memory, in attachment order, with their widest physical range. */
   readonly codeMemories = new Map<string, { readonly jit: Jit; readonly size: number }[]>();
@@ -971,6 +970,7 @@ export class Instance {
     const states = this.states;
     const board = this.board;
     let wrote = false;
+    let fastBumps = 0;
     for (let word = 0; word < dirty.length; word++) {
       let bits = dirty[word]!;
       if (bits === 0) continue;
@@ -983,11 +983,21 @@ export class Instance {
         const slot = stateSlots[index]!;
         if (slot.subscribers.size === 0) {
           slot.version++;
-          board.noteResourceVersion(slot);
-          if (!this.isWasmBridgeTarget) board.noteDirectNonTargetBump();
+          if (slot.oscillatorState || (slot.waiters !== undefined && slot.waiters.size !== 0)) {
+            board.noteResourceVersion(slot);
+            if (!this.isWasmBridgeTarget) board.noteDirectNonTargetBump();
+          } else {
+            fastBumps++;
+          }
         } else board.invalidate(slot);
         bits &= bits - 1;
       }
+    }
+    if (fastBumps !== 0) {
+      const box = board.versionEpochBox;
+      if (box !== undefined) box[0]! += fastBumps;
+      else for (let i = 0; i < fastBumps; i++) board.bumpVersionEpoch();
+      if (!this.isWasmBridgeTarget) board.noteDirectNonTargetBump(fastBumps);
     }
     return wrote;
   }
@@ -1028,12 +1038,15 @@ export class Instance {
     return plan;
   }
   codeVersion(name: string): number {
-    return this.codeVersions.get(name) ?? 0;
+    return this.codeVersionBoxes.get(name)?.value ?? 0;
   }
   codeVersionBox(name: string): { readonly value: number } {
+    return this.mutableCodeVersionBox(name);
+  }
+  mutableCodeVersionBox(name: string): { value: number } {
     let box = this.codeVersionBoxes.get(name);
     if (box === undefined) {
-      box = { value: this.codeVersions.get(name) ?? 0 };
+      box = { value: 0 };
       this.codeVersionBoxes.set(name, box);
     }
     return box;
@@ -1104,21 +1117,57 @@ export class Instance {
     offset?: number,
     size?: number,
   ): void {
-    this.board.invalidate(slot);
     const bindings = this.codeMemories.get(name);
-    if (bindings === undefined) {
-      if (!this.isWasmBridgeTarget && slot.subscribers.size === 0)
-        this.board.noteDirectNonTargetBump();
-      return;
+    this.memoryChangedDirect(
+      name,
+      slot,
+      offset,
+      size,
+      bindings,
+      bindings === undefined ? undefined : this.mutableCodeVersionBox(name),
+    );
+  }
+  memoryChangedSlotDirect(name: string, slot: ResourceSlot): void {
+    const bindings = this.codeMemories.get(name);
+    this.memoryChangedDirect(
+      name,
+      slot,
+      undefined,
+      undefined,
+      bindings,
+      bindings === undefined ? undefined : this.mutableCodeVersionBox(name),
+    );
+  }
+  memoryChangedDirect(
+    name: string,
+    slot: ResourceSlot,
+    offset: number | undefined,
+    size: number | undefined,
+    bindings: readonly { readonly jit: Jit; readonly size: number }[] | undefined,
+    versionBox: { value: number } | undefined,
+  ): boolean {
+    if (
+      slot.subscribers.size === 0 &&
+      (slot.waiters === undefined || slot.waiters.size === 0) &&
+      !slot.oscillatorState
+    ) {
+      slot.version++;
+      this.board.bumpVersionEpoch();
+      if (bindings === undefined) {
+        if (!this.isWasmBridgeTarget) this.board.noteDirectNonTargetBump();
+        return false;
+      }
+    } else {
+      this.board.invalidate(slot);
+      if (bindings === undefined) return false;
     }
     // Bump once for live code before invalidating registrations in attachment order.
+    let codeInvalidated = false;
     for (let index = 0; index < bindings.length; index++) {
       const binding = bindings[index]!;
       if (binding.jit.active && this.intersectsCodeRegion(binding.size, offset, size)) {
-        const nextVersion = this.codeVersion(name) + 1;
-        this.codeVersions.set(name, nextVersion);
-        const box = this.codeVersionBoxes.get(name);
-        if (box !== undefined) box.value = nextVersion;
+        const box = versionBox ?? this.mutableCodeVersionBox(name);
+        box.value++;
         break;
       }
     }
@@ -1131,11 +1180,14 @@ export class Instance {
         // Primary code keeps the exact legacy invalidation and active-instruction contract.
         jit.cache.clear();
         jit.cacheMemories.clear();
+        jit.hasInstructionBatch = false;
+        jit.hasSecondaryCodeCache = false;
         jit.revision++;
         // Promotion counts and routes belong to the replaced code generation.
         clearPromotions(jit);
         // Bodies in the shared compiler cache were emitted from the replaced bytes.
         invalidateDirect(jit, true);
+        codeInvalidated = true;
       } else if (jit.cacheMemories.has(name)) {
         // Additional regions are conservatively invalidated as a whole. Direct admission
         // only covers the primary memory today; a future admitted entry from here still
@@ -1143,10 +1195,20 @@ export class Instance {
         for (const [pc, instruction] of jit.cache)
           if (instruction.codeRegion?.memory === name) jit.cache.delete(pc);
         jit.cacheMemories.delete(name);
+        let hasSecondary = false;
+        for (const cachedMem of jit.cacheMemories) {
+          if (cachedMem !== jit.options.code) {
+            hasSecondary = true;
+            break;
+          }
+        }
+        jit.hasSecondaryCodeCache = hasSecondary;
         if (jit.directMemories.has(name)) invalidateDirect(jit, false);
         jit.directMemories.delete(name);
+        codeInvalidated = true;
       }
     }
+    return codeInvalidated;
   }
   /**
    * Handles for the fixed names a resumable process body uses. They live on the instance,
@@ -2245,6 +2307,8 @@ export class Instance {
       metadata,
       polling,
       delays: options.delays ?? new Map(),
+      hasInstructionBatch: false,
+      hasSecondaryCodeCache: false,
       revision: 0,
       directObserverRevision: -1,
       directPcObserved: false,
@@ -2303,6 +2367,8 @@ export class Instance {
         this.board.unparkWaiter(jit);
         jit.cache.clear();
         jit.cacheMemories.clear();
+        jit.hasInstructionBatch = false;
+        jit.hasSecondaryCodeCache = false;
         disposeDirect(jit);
         jit.pollReads = undefined;
       },

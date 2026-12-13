@@ -202,8 +202,12 @@ function pauseInline(
       F.time = deadline;
       return 'deadline';
     }
+    if (F.stopAfterInstruction) return 'invalidated';
     if (F.fusedPending && !F.settleFused?.(F.time)) F.publishPending = true;
-    if (F.publishPending) return 'invalidated';
+    if (F.publishPending) {
+      if (F.finishCheckpoint?.(deadline, false) === true) return undefined;
+      return 'invalidated';
+    }
     return undefined;
   }
   F.resume = resume;
