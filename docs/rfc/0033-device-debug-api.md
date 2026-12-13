@@ -1,7 +1,7 @@
 # 器件调试接口
 
 - Start Date: 2026-12-10
-- Reference Issues: —（尚未实现）
+- Reference Issues: #469
 - Implementation PR: —（尚未实现）
 
 规定可调试 MCU 类统一器件的清单调试声明、仿真内核调试原语、器件侧调试目标接口与复合板代理合同；本文为待实现的合同草案，工作台宿主侧调试会话接口见 [RFC 0034](./0034-workbench-debug-host.md)。本文中的 `MUST` / `MUST NOT` 为强制要求，`SHOULD` 为推荐，`MAY` 为可选。
@@ -39,16 +39,14 @@
 
 ```ts
 type BoardTrapReason = 'breakpoint' | 'step' | 'software-breakpoint' | 'exception';
-type BoardStopReason =
-  | { readonly kind: 'target' }
-  | {
-      readonly kind: 'trap';
-      readonly instanceId: string;
-      readonly entry: string;
-      readonly reason: BoardTrapReason;
-      readonly pc: number;
-      readonly detail?: string;
-    };
+interface BoardTrapEvent {
+  readonly instanceId: string;
+  readonly entry: string;
+  readonly reason: BoardTrapReason;
+  readonly pc: number;
+  readonly time: number;
+  readonly detail?: string;
+}
 interface JitDebugOptions {
   readonly isGuestPc?: (pc: number) => boolean;
 }
@@ -57,9 +55,12 @@ interface JitDebugTranslateHint {
   readonly breakpoints: ReadonlySet<number>;
 }
 interface JitDebugController {
+  readonly halted: boolean;
   setBreakpoints(pcs: ReadonlySet<number>): void;
   setTrapFilters(filters: ReadonlySet<string>): void;
   armStep(mode: 'continue' | 'instruction'): void;
+  halt(): void;
+  resume(): void;
 }
 interface DeviceDebugAccess {
   readState(name: string): unknown;
@@ -68,7 +69,8 @@ interface DeviceDebugAccess {
 }
 ```
 
-- `Board.runUntil(target)` 保持返回 `void`；`Board` 新增只读属性 `readonly lastStop?: BoardStopReason`，每次 `runUntil` 完成后更新为 `{ kind: 'target' }` 或触发停驻的 `{ kind: 'trap', ... }`。
+- `Board` 新增只读事件 `readonly onDidTrap: Event<BoardTrapEvent>` 与实例级复位方法 `resetInstance(instanceId: string): void`；`Board.runUntil(target)` 持续推进至 `target`，不因单实例陷阱提前中止。
+- `JitDebugController` 在板存活期间可读 `halted` 并提供 `halt()` / `resume()` 控制目标 JIT 核的挂起与恢复；器件外设可根据 `halted` 决定自身门控行为。
 - 动态翻译注册选项新增可选 `debug?: JitDebugOptions`；`isGuestPc` 省略时，以已声明代码区域覆盖的地址范围判定客体 PC。
 - 动态翻译输入新增可选 `debug?: JitDebugTranslateHint`。
 - `DeviceContext` 新增可选 `readonly debug?: DeviceDebugAccess`（运行板实例始终提供）；`getJitController(entry)` 返回对应已挂载入口的控制器。
@@ -125,6 +127,8 @@ interface ModelDebugTarget {
   setBreakpoints(breakpoints: readonly MachineBreakpoint[]): readonly VerifiedBreakpoint[];
   setExceptionBreakpoints(filters: readonly string[]): void;
   armStep(mode: 'continue' | 'instruction'): void;
+  halt(): void;
+  resume(): void;
   getExecutionState(): DebugExecutionState;
   readRegisters(groupId?: string): Readonly<Record<string, number>>;
   readMemory(addressSpace: string, address: number, length: number): Uint8Array;
@@ -139,17 +143,19 @@ interface ModelDebugTarget {
 
 ## 运行时
 
-### 陷阱停驻与单步
+### 器件级停驻、恢复与芯片复位
 
 - 执行断点与 `debugTrap` 在当前指令产生可观察效果前触发，并仅对 `isGuestPc(pc)` 为 `true` 的客体 PC 生效。
-- 停驻后下一次 `continue` 或 `stepInstruction` 按停驻原因放行一次：`breakpoint` 放行原指令并随后恢复同位置断点检测；`software-breakpoint` 越过该软件断点指令继续执行而不永久停机；`exception` 放行并转入架构异常处理入口。其中 `stepInstruction` 在对应客体指令完成时触发 `step` 陷阱。
+- 任一陷阱在虚拟时刻 `t` 触发时，仅挂起触发该陷阱的目标 JIT（`halted = true`、暂停后续指令执行、保持最后引脚驱动意图）；`Board.runUntil(target)` 不因单实例停驻提前中止，虚拟时间与其余实例继续推进至 `target`。当 `runUntil` 结束并回到 `idle` 阶段后，按时间顺序派发 `Board.onDidTrap`（携带精确时刻 `time: t`）；复合板内部子实例陷阱的 `instanceId` 还原为外层实例 ID。
+- 停驻后下一次 `resume()` 或 `stepInstruction` 按停驻原因放行一次：`breakpoint` 放行原指令并随后恢复同位置断点检测；`software-breakpoint` 越过该软件断点指令继续执行；`exception` 放行并转入架构异常处理入口。其中 `stepInstruction` 在对应客体指令完成时再次触发 `step` 陷阱并回到 `halted`。
+- `resume()` 从当前板级时刻恢复目标 JIT 执行，不补偿停驻期间流逝的虚拟时间；器件外设与适配器可通过 `JitDebugController.halted` 决定核停驻期间的时钟门控行为（类比 `DBGMCU` 冻结控制）。
 - `stepInstruction` 执行恰好一条客体指令；推进期间遇 `isGuestPc(pc)` 为 `false` 的内部服务 PC 时自动连续通过，直至下一条客体指令边界才触发 `step` 陷阱。
 - `debugTrap` 仅在对应 `filter` 已启用时触发陷阱并保持执行入口可恢复；未启用时按器件原有硬件语义执行。
-- 任一陷阱在虚拟时刻 `t` 触发时，`runUntil(target)` 立即于 `t` 停驻并使 `Board.lastStop` 等于 `{ kind: 'trap', ... }`，板维持 `ready` 状态，提交延迟电气变化并按 `[from, t]` 捕获和交付各实例 `sync(batch)`；复合板内部子实例的陷阱 `instanceId` 还原为外层实例 ID。
+- `Board.resetInstance(instanceId)` 在当前板级时刻就地复位指定实例的状态、存储、引脚驱动意图、进程、响应体、随机数状态与适配器，保留其余实例状态与板级时间不变；处于 `halted` 状态时该实例复位为未停驻初态，调用方可按需要重新挂起。
 
 ### 翻译边界与优化降级
 
-- 无活动断点、异常过滤与单步请求时，翻译输入省略 `debug`，执行优化与 [RFC 0031](./0031-automatic-board-fusion.md) 自动板级融合按原路径运行。
+- 无活动断点、异常过滤与单步请求时，翻译输入省略 `debug`，执行优化与 [RFC 0031](./0031-automatic-board-fusion.md) 自动板级融合按原路径运行；启用调试后的优化降级路径须保证单个实例停驻不影响同一融合单元内其余实例推进。
 - `debug.breakpoints` 非空时，多指令翻译块 MUST 在集合内任意非首条指令 PC 前截断；优化执行路径在断点 PC 处让位于陷阱出口。
 - `debug.singleInstruction` 为 `true` 时，翻译块 MUST 最多包含一条客体指令，调度按逐指令边界执行。
 - 变更断点集合、异常过滤或单步模式仅失效受影响的翻译缓存，保持代码存储版本不变。
@@ -202,7 +208,12 @@ export function create(ctx) {
       },
       setExceptionBreakpoints: (filters) => controller.setTrapFilters(new Set(filters)),
       armStep: (mode) => controller.armStep(mode),
-      getExecutionState: () => ({ pc: Number(ctx.debug.readState('pc')), halted: false }),
+      halt: () => controller.halt(),
+      resume: () => controller.resume(),
+      getExecutionState: () => ({
+        pc: Number(ctx.debug.readState('pc')),
+        halted: controller.halted,
+      }),
       readRegisters: () => ({ pc: Number(ctx.debug.readState('pc')) }),
       readMemory: (_space, addr, len) => ctx.debug.readMemory('code', addr - 0x08000000, len),
       disassemble: () => [],
@@ -225,3 +236,4 @@ export function create(ctx) {
 
 - [RFC 0025](./0025-fused-runtime.md)：规定模型实例在运行态、暂停态与故障态的生命周期。
 - [RFC 0034](./0034-workbench-debug-host.md)：消费本合同 `ModelDebugTarget` 的宿主级调试服务。
+- 本合同依据 `#469` 从整板停驻修订为器件级核停驻、按需芯片复位与独立恢复语义。

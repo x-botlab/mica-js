@@ -1,10 +1,10 @@
 # 工作台调试宿主接口
 
 - Start Date: 2026-12-10
-- Reference Issues: —（尚未实现）
+- Reference Issues: #469
 - Implementation PR: —（尚未实现）
 
-规定融合运行时与工作台面向外部宿主提供的强类型机器级调试接口，涵盖目标发现、随时附着、断点与异常配置、整板虚拟时间停驻、单步推进、复位控制与暂停态只读检视；器件侧清单声明、内核原语与器件调试目标接口见 [RFC 0033](./0033-device-debug-api.md)。本文中的 `MUST` / `MUST NOT` 为强制要求，`SHOULD` 为推荐，`MAY` 为可选。
+规定融合运行时与工作台面向外部宿主提供的强类型机器级调试接口，涵盖目标发现、随时附着、断点与异常配置、器件级核停驻、单步推进、芯片级复位与检视；器件侧清单声明、内核原语与器件调试目标接口见 [RFC 0033](./0033-device-debug-api.md)。本文中的 `MUST` / `MUST NOT` 为强制要求，`SHOULD` 为推荐，`MAY` 为可选。
 
 ## 声明
 
@@ -30,16 +30,21 @@
 | `capabilities`       | object  | 是   | 调试能力开关映射，结构见 [RFC 0033](./0033-device-debug-api.md)                                                                          |
 | `registerGroups`     | array   | 是   | 器件寄存器分组与位域描述列表，结构见 [RFC 0033](./0033-device-debug-api.md)                                                              |
 
-停驻通知与复位结果使用统一的 `DebugStopEvent`：
+停驻通知、恢复通知与复位结果使用统一的 `DebugStopEvent` 与 `DebugContinueEvent`：
 
 | 字段               | 类型    | 必填 | 约束                                                                                |
 | ------------------ | ------- | ---- | ----------------------------------------------------------------------------------- |
 | `reason`           | enum    | 是   | `breakpoint`、`step`、`software-breakpoint`、`exception`、`pause`、`reset`、`fault` |
-| `simTime`          | integer | 是   | 整板停驻时刻的整数皮秒时间戳，见 [RFC 0001](./0001-virtual-time.md)                 |
-| `instanceId`       | string  | 条件 | 触发本次停驻的目标实例 ID；`pause`、`reset` 或非归属故障时省略                      |
-| `pc`               | integer | 条件 | `instanceId` 存在时必填，归属目标停驻时的逻辑程序计数器                             |
+| `simTime`          | integer | 是   | 目标停驻发生时刻的整数皮秒时间戳，见 [RFC 0001](./0001-virtual-time.md)             |
+| `instanceId`       | string  | 是   | 触发或执行本次停驻的目标实例 ID                                                     |
+| `pc`               | integer | 条件 | 目标执行态可读时必填，给出停驻时的逻辑程序计数器                                    |
 | `hitBreakpointIds` | array   | 条件 | `reason` 为 `breakpoint` 时必填，给出命中的 `MachineBreakpoint.id` 列表；其余省略   |
 | `detail`           | string  | 否   | 异常、软件断点或故障的可读附加说明                                                  |
+
+| 字段         | 类型    | 必填 | 约束                                                                |
+| ------------ | ------- | ---- | ------------------------------------------------------------------- |
+| `instanceId` | string  | 是   | 恢复运行的目标实例 ID                                               |
+| `simTime`    | integer | 是   | 恢复发生时刻的整数皮秒时间戳，见 [RFC 0001](./0001-virtual-time.md) |
 
 ### 宿主调试服务
 
@@ -56,8 +61,13 @@ interface DebugStepOptions {
 }
 
 interface DebugResetOptions {
-  /** 为 true 时复位后停驻在 0 ps，不自动恢复推进；默认 false。 */
+  /** 为 true 时复位后目标芯片保持 halted，不自动恢复执行；默认 false。 */
   readonly halt?: boolean;
+}
+
+interface DebugContinueEvent {
+  readonly instanceId: string;
+  readonly simTime: TimePs;
 }
 
 type DebugStepResult =
@@ -68,16 +78,16 @@ interface IWorkbenchDebugService {
   getTargets(): readonly DebugTargetDescriptor[];
   readonly onDidChangeTargets: Event<readonly DebugTargetDescriptor[]>;
   readonly onDidStop: Event<DebugStopEvent>;
-  readonly onDidContinue: Event<{ readonly simTime: TimePs }>;
+  readonly onDidContinue: Event<DebugContinueEvent>;
   setBreakpoints(
     instanceId: string,
     breakpoints: readonly MachineBreakpoint[],
   ): Promise<readonly VerifiedBreakpoint[]>;
   setExceptionBreakpoints(instanceId: string, filters: readonly string[]): Promise<void>;
-  pause(): Promise<DebugStopEvent>;
-  continue(): Promise<void>;
+  pause(instanceId: string): Promise<DebugStopEvent>;
+  continue(instanceId: string): Promise<void>;
   stepInstruction(instanceId: string, options?: DebugStepOptions): Promise<DebugStepResult>;
-  reset(options?: DebugResetOptions): Promise<DebugStopEvent | undefined>;
+  reset(instanceId: string, options?: DebugResetOptions): Promise<DebugStopEvent | undefined>;
   getExecutionState(instanceId: string): Promise<DebugExecutionState>;
   readRegisters(instanceId: string, groupId?: string): Promise<Readonly<Record<string, number>>>;
   readMemory(
@@ -105,20 +115,19 @@ interface IWorkbenchDebugService {
 - 进入运行态完成模型装载与初始求解后，框架发布 `onDidChangeTargets` 列出当前全部可调试目标；退出运行态清空目标表并发布空数组。
 - 宿主 MAY 在运行态任意时刻（连续推进中或已暂停时）通过 `getTargets()` 与调试方法随时附着当前会话，并下发断点、暂停、继续或复位。
 - `setBreakpoints` 与 `setExceptionBreakpoints` 按 `instanceId` 整体替换当前配置，并返回经器件验证的结果。
-- 同一运行会话内执行 `reset` 重建模型时，框架 MUST 在恢复推进或停驻入口前自动重装当前已保存的断点与异常过滤器。
+- 同一运行会话内对目标执行 `reset(instanceId)` 时，框架 MUST 在恢复执行或停驻入口前自动重装该目标已保存的断点与异常过滤器。
 
-### 整板停驻、单步与复位
+### 器件停驻、单步与芯片复位
 
-- **整板停驻**：任一可调试目标触发断点、单步或异常陷阱时，运行时立即终止连续推进并在精确皮秒时刻 `t` 冻结整板，交付 `[from, t]` 的模型事件与展示同步，会话转为 `paused` 状态并派发 `onDidStop`。因模型故障进入 `faulted` 状态时同样派发 `onDidStop`（`reason: 'fault'`），保留只读检视能力直至 `reset` 或退出运行。
-- **`pause` 与 `continue`**：`pause()` 在最近安全边界暂停推进并派发 `onDidStop`（`reason: 'pause'`）；已处于 `paused` 状态时保持 `simTime` 不变并返回当前停驻事件。`continue()` 从当前 `simTime` 恢复连续推进并派发 `onDidContinue`；已处于 `running` 状态时保持推进并立即完成。
-- **时间网格衔接**：陷阱停驻或单步完成后，`simTime` 保留精确停驻值 `t`；后续 `continue()` 从 `t` 直接恢复推进，不要求对齐固定步长网格。
-- **`stepInstruction`**：仅在 `paused` 状态允许，以 `maxWaitPs`（默认 `10_000_000_000` ps）为单次最大虚拟推进窗。目标完成一条客体指令或任一目标先触发陷阱时返回 `{ outcome: 'stopped', simTime, stop }` 并派发 `onDidStop`；到达窗口上限目标仍处于休眠或停机状态时返回 `{ outcome: 'waiting', simTime }` 并保持 `paused`。
-- **`reset`**：按 [RFC 0025](./0025-fused-runtime.md) 复用已捕获程序快照重建模型并自动重装断点与异常过滤器。`halt: true` 时停驻在 `0` ps、派发并返回 `DebugStopEvent`（`reason: 'reset'`）；`halt: false`（默认）时立即启动连续推进、派发 `onDidContinue` 并返回 `undefined`。
+- **器件级停驻**：任一可调试目标触发断点、单步、软件断点或异常陷阱时，仅该目标芯片的执行核在精确皮秒时刻 `t` 进入 `halted` 状态并派发 `onDidStop`；运行时保持推进状态，虚拟时间、物理世界、音频与其余器件继续前进。因模型故障进入 `faulted` 状态时派发 `onDidStop`（`reason: 'fault'`），保留只读检视能力直至整场仿真复位或退出运行。
+- **`pause` 与 `continue`**：`pause(instanceId)` 在最近同步边界挂起目标执行核（`halted: true`）并派发 `onDidStop`（`reason: 'pause'`）；目标已停驻时返回当前停驻事件。`continue(instanceId)` 解除目标核挂起、从当前板级时刻继续执行（不补偿停驻期间流逝的虚拟时间）并派发 `onDidContinue`；目标未停驻时直接完成。仿真级整体暂停由运行控制独立提供。
+- **`stepInstruction`**：要求目标处于 `halted` 状态，以 `maxWaitPs`（默认 `10_000_000_000` ps）为最大虚拟推进窗放行目标执行一条客体指令；完成后再次进入 `halted` 并返回 `{ outcome: 'stopped', simTime, stop }` 与 `onDidStop`。遇等待类指令（如 `WFI`）且窗口耗尽时返回 `{ outcome: 'waiting', simTime }` 并重新回到 `halted`。
+- **`reset`**：按芯片级复位（NRST / `SYSRESETREQ`）语义复用已捕获程序快照在当前 `simTime` 重建目标实例并自动重装其断点与异常过滤器，不重启整场仿真、不影响其余器件。`halt: true` 时复位后令目标保持 `halted: true`、派发并返回 `DebugStopEvent`（`reason: 'reset'`）；`halt: false`（默认）时恢复执行、派发 `onDidContinue` 并返回 `undefined`。
 
-### 暂停态检视与并发边界
+### 检视与并发边界
 
-- `getExecutionState`、`readRegisters`、`readMemory` 与 `disassemble` 仅在 `paused` 与 `faulted` 状态允许调用，并与模型方法、模式切换共用同一安全边界串行队列。
-- 暂停期间场景展示与 HTML 视图调用模型方法照常在安全边界执行并保持 `simTime` 不变，对模型产生的新输入在后续时间推进时生效。
+- `readRegisters` 与 `disassemble` 要求目标处于 `halted` 状态（或运行时 `faulted` 状态）；`getExecutionState` 与 `readMemory` 在目标运行与停驻期间均允许调用，可延迟到最近同步边界执行，返回该边界时刻的快照，并与模型方法共用同一安全边界串行队列。
+- 目标停驻期间场景展示、物理世界、音频与其余器件照常工作，工作台调用模型方法保持在安全边界执行。
 - 退出运行、替换会话或销毁工作台时，在途控制与检视调用以 `debug/disconnected` 拒绝，已销毁会话不再派发后续事件。
 
 ## 校验
@@ -215,14 +224,14 @@ sequenceDiagram
     IDE->>WB: getTargets()（运行中随时附着）
     IDE->>WB: setBreakpoints("u1", [bp1])
     WB->>SIM: 验证并下发断点
-    IDE->>WB: reset({ halt: false })
-    WB->>SIM: 重建模型、重装断点并推进
-    SIM-->>WB: 命中断点，在精确时间 t 停驻
-    WB-->>IDE: onDidStop({ reason: "breakpoint", simTime: t, ... })
+    IDE->>WB: reset("u1", { halt: false })
+    WB->>SIM: 芯片复位、重装断点并恢复运行
+    SIM-->>WB: "u1" 命中断点，核心于 t 停驻（世界继续推进）
+    WB-->>IDE: onDidStop({ reason: "breakpoint", instanceId: "u1", simTime: t, ... })
     IDE->>WB: readRegisters("u1") / readMemory(...) / disassemble(...)
     IDE->>WB: stepInstruction("u1")
     WB-->>IDE: { outcome: "stopped", simTime: t2, stop }
-    IDE->>WB: continue()
+    IDE->>WB: continue("u1")
 ```
 
 ## 范围
@@ -237,3 +246,4 @@ sequenceDiagram
 
 - [RFC 0021](./0021-device-model-api.md)：器件模型异步方法、事件订阅与故障边界约定。
 - [RFC 0033](./0033-device-debug-api.md)：本服务在器件与仿真内核侧对应的实现接口契约。
+- 本合同依据 `#469` 从整板停驻修订为器件级核停驻、按需芯片复位与运行时内存读取语义。
