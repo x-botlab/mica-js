@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import type { Scene3DDocument, Scene3DPath } from '@mica-js/document/scene-3d';
-import { Icon } from '../fused/parts/activity-bar-part';
+import { Icon } from '../workbench/parts/activity-bar';
 import { pathKindLabel } from './path-panel';
 
 export function ObjectTree({

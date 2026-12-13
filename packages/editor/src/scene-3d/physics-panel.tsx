@@ -4,9 +4,9 @@ import {
   resolveScene3DPhysics,
   type Scene3DPhysicsConfig,
 } from '@mica-js/document/scene-3d';
-import { Icon } from '../fused/parts/activity-bar-part';
-import type { IAssetProvider } from '../fused/providers';
-import { ResourcePopover } from '../fused/views/program';
+import { Icon } from '../workbench/parts/activity-bar';
+import type { IAssetProvider } from '../workbench/providers';
+import { ResourcePopover } from '../workbench/views/program';
 
 const GRAVITY_PRESETS: ReadonlyArray<{
   readonly label: string;

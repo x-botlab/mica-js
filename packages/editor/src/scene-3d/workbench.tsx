@@ -51,14 +51,14 @@ import {
   themeStyle,
   type IWorkbenchTheme,
 } from '../workbench/theme';
-import { createHtmlViewHost, isHtmlViewError, type IHtmlViewHost } from '../fused/html';
+import { createHtmlViewHost, isHtmlViewError, type IHtmlViewHost } from '../workbench/html';
 import {
   allocateDiskImagePath,
   collectDocumentDiskPaths,
   diskExtension,
   validateDiskBytes,
-} from '../fused/disk-images';
-import type { FusedPresentationProps, IFusedModelClient } from '../fused/runtime/protocol';
+} from '../workbench/disk-images';
+import type { FusedPresentationProps, IFusedModelClient } from '../workbench/runtime/protocol';
 import type {
   IWorkbenchDiagnostic,
   IWorkbenchOperationFailure,

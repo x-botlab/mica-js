@@ -26,7 +26,7 @@ import type {
   IAssetProvider,
   IDeviceDataProvider,
   IWorkbenchAccessProvider,
-} from './providers';
+} from '../workbench/providers';
 import type { IWorkbenchTheme, WorkbenchTheme } from './theme';
 import type {
   IWorkbenchApi,

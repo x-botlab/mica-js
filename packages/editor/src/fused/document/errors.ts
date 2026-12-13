@@ -7,7 +7,7 @@
  */
 import { FusedDocumentError } from '@mica-js/document/fused';
 import { PreparationError } from '@mica-js/sdk/fused';
-import type { AccessDecision } from '../providers';
+import type { AccessDecision } from '../../workbench/providers';
 
 /** One problem behind a rejected document operation. */
 export interface IFusedSessionProblem {

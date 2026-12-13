@@ -18,7 +18,7 @@ import {
   diskExtension,
   initializeDeviceDiskImages,
   validateDiskBytes,
-} from './disk-images';
+} from '../workbench/disk-images';
 import { FusedDocumentSession } from './document';
 import {
   addLabel,
@@ -41,10 +41,10 @@ import {
 } from './wiring';
 import { ContributionRegistry } from './contributions/registry';
 import { findBodyOverlaps } from './canvas/geometry';
-import { createHtmlViewHost, type IHtmlViewHost } from './html';
+import { createHtmlViewHost, type IHtmlViewHost } from '../workbench/html';
 import { resolveViewLayout } from './views/layout';
 import { normalizeTheme, type WorkbenchTheme } from './theme';
-import { createWorkbenchDebugBridge } from './debug';
+import { createWorkbenchDebugBridge } from '../workbench/debug';
 import { createSimulationControl } from './simulation';
 import { createFusedRuntime, type IFusedRuntime } from './runtime';
 import { FUSED_PLACEMENT_PREVIEW_ID } from './runtime/protocol';
@@ -55,7 +55,7 @@ import {
   writeWorkbenchConsole,
 } from './runtime/observability';
 import type { IFusedObservabilityOptions, IFusedStartupSample } from './runtime/observability';
-import type { IWorkbenchAccessProvider } from './providers';
+import type { IWorkbenchAccessProvider } from '../workbench/providers';
 import type {
   IWorkbench,
   IWorkbenchCommandMap,

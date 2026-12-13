@@ -9,12 +9,16 @@ import type {
   IWorkbenchDebugService,
   MachineBreakpoint,
 } from '@mica-js/sdk/fused';
-import type { IFusedRuntime } from './runtime';
 import { FusedBridgeError } from './runtime/wire';
+
+/** Run session whose machine debug service the bridge forwards to. */
+export interface IDebuggableRuntime {
+  readonly debug: IWorkbenchDebugService;
+}
 
 export interface IWorkbenchDebugBridge {
   readonly service: IWorkbenchDebugService;
-  attach(runtime: IFusedRuntime): void;
+  attach(runtime: IDebuggableRuntime): void;
   detach(): void;
   dispose(): void;
 }
@@ -22,7 +26,7 @@ export interface IWorkbenchDebugBridge {
 const EMPTY_TARGETS: readonly DebugTargetDescriptor[] = Object.freeze([]);
 
 /**
- * Bridges `workbench.debug` to the currently mounted run-session `IFusedRuntime`.
+ * Bridges `workbench.debug` to the currently mounted run-session {@link IDebuggableRuntime}.
  *
  * In edit mode (detached), `getTargets()` returns `[]` and async debug operations reject with
  * `debug/unavailable-state`. Returning to edit mode or disposing rejects any in-flight debug call
@@ -34,7 +38,7 @@ export function createWorkbenchDebugBridge(): IWorkbenchDebugBridge {
   const continued = new Emitter<{ readonly simTime: TimePs }>();
   const inFlight = new Set<(err: Error) => void>();
   let subscriptions: Disposable[] = [];
-  let active: IFusedRuntime | undefined;
+  let active: IDebuggableRuntime | undefined;
   let lastEmitted: readonly DebugTargetDescriptor[] = EMPTY_TARGETS;
   let disposed = false;
 
@@ -53,7 +57,7 @@ export function createWorkbenchDebugBridge(): IWorkbenchDebugBridge {
     targets.fire(next);
   }
 
-  function trackCall<T>(invoke: (runtime: IFusedRuntime) => Promise<T>): Promise<T> {
+  function trackCall<T>(invoke: (runtime: IDebuggableRuntime) => Promise<T>): Promise<T> {
     if (disposed) {
       return Promise.reject(new FusedBridgeError('debug/disconnected', 'Workbench is disposed.'));
     }
@@ -118,7 +122,7 @@ export function createWorkbenchDebugBridge(): IWorkbenchDebugBridge {
 
   return {
     service,
-    attach(runtime: IFusedRuntime): void {
+    attach(runtime: IDebuggableRuntime): void {
       if (disposed || active === runtime) return;
       if (active !== undefined) {
         clearSubscriptions();

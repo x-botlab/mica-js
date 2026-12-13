@@ -1,8 +1,8 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { DevicePropertyDescriptor, PropertyValue } from '@mica-js/document/fused';
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
-import type { IAssetProvider, IDeviceDataProvider } from '../fused/providers';
-import { ResourceField } from '../fused/views/program';
+import type { IAssetProvider, IDeviceDataProvider } from '../workbench/providers';
+import { ResourceField } from '../workbench/views/program';
 import { Icon } from '../workbench/parts/activity-bar';
 import { AXES, fromRotationDegrees, rotationDegrees } from './editing';
 import type { Scene3DWorkbenchOptions } from './types';

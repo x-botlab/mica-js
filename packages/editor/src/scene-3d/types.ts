@@ -19,7 +19,7 @@ import type {
   View3DPlacement,
   View3DSessionOptions,
 } from '@mica-js/sdk/view3d';
-import type { IAssetProvider, IDeviceDataProvider } from '../fused/providers';
+import type { IAssetProvider, IDeviceDataProvider } from '../workbench/providers';
 import type { IWorkbenchTheme, WorkbenchTheme } from '../workbench/theme';
 import type {
   IWorkbenchApi,

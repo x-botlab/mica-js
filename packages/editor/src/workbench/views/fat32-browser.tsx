@@ -9,7 +9,7 @@ import {
   type Fat32Volume,
 } from '@mica-js/sdk/fused';
 import type { IDeviceDataProvider } from '../providers';
-import { Icon } from '../parts/activity-bar-part';
+import { Icon } from '../parts/activity-bar';
 import { formatDiskBytes } from './disk-size';
 import { ResourcePopover } from './program';
 

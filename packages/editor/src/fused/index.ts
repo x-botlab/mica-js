@@ -17,7 +17,7 @@ export type {
   IFusedStartupSummary,
 } from './runtime/observability';
 export type { FusedSimulationPacing } from './runtime/protocol';
-export type * from './providers';
+export type * from '../workbench/providers';
 export type {
   IWorkbenchTheme,
   IResolvedWorkbenchTheme,
