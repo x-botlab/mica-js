@@ -1917,3 +1917,74 @@ test('P5.2: multi-core model-proved schedule specialization matches dynamic arbi
   refSession.dispose();
   session.dispose();
 });
+
+test('P5.4a: disposing entry-only installTrace restores cached closed ring directly and rejects stale rings on edit', () => {
+  const b0 = makeIrBuilder();
+  b0.write('a', b0.bin('add', b0.read('a'), b0.c(1)));
+  b0.redirect(b0.c(10), b0.c(3));
+  const b1 = makeIrBuilder();
+  b1.write('b', b1.bin('add', b1.read('b'), b1.c(2)));
+  b1.redirect(b1.c(0), b1.c(5));
+  const step0 = b0.finish(0, 10);
+  const step1 = b1.finish(10, 0);
+
+  const session = compileDirectJit.createSession(makeBinding({ shardSize: 1 }));
+  session.add([step0, step1]);
+  const warm = makeFrame(session).frame;
+  assert.equal(session.run(warm, 400), 'deadline');
+
+  const initial = session[FUSION_PROBE]();
+  assert.equal(initial.active, 1);
+  assert.equal(initial.routes[0]?.closed, true);
+  assert.deepEqual(
+    [...initial.routes[0].memberPcs].sort((x, y) => x - y),
+    [0, 10],
+  );
+  const initialInstalled = initial.installed;
+  const initialSourceBytes = initial.sourceBytes;
+
+  // Entry-only trace on a ring member suspends the closed ring; dispose restores it directly from cache.
+  const lease = session.installTrace(0, () => undefined, false);
+  assert(lease);
+  assert.equal(session[FUSION_PROBE]().active, 0);
+  lease.dispose();
+
+  const restored = session[FUSION_PROBE]();
+  assert.equal(restored.active, 1);
+  assert.equal(restored.routes[0]?.closed, true);
+  assert.deepEqual(
+    [...restored.routes[0].memberPcs].sort((x, y) => x - y),
+    [0, 10],
+  );
+  assert.equal(
+    restored.installed,
+    initialInstalled + 1,
+    'must restore closed ring directly without intermediate open chains',
+  );
+  assert.equal(
+    restored.sourceBytes,
+    initialSourceBytes,
+    'restored closed ring must reuse fusedCodeCache',
+  );
+
+  // If a ring member is replaced while the entry-only trace is active, dispose must NOT restore the stale ring.
+  const lease2 = session.installTrace(0, () => undefined, false);
+  assert(lease2);
+  const b1Alt = makeIrBuilder();
+  b1Alt.write('b', b1Alt.bin('add', b1Alt.read('b'), b1Alt.c(9)));
+  b1Alt.redirect(b1Alt.c(20), b1Alt.c(5));
+  const b2 = makeIrBuilder();
+  b2.write('c', b2.bin('add', b2.read('c'), b2.c(1)));
+  b2.redirect(b2.c(0), b2.c(2));
+  session.add([b1Alt.finish(10, 20), b2.finish(20, 0)]);
+  lease2.dispose();
+
+  const afterEdit = session[FUSION_PROBE]();
+  for (const r of afterEdit.routes) {
+    assert.notDeepEqual(
+      [...r.memberPcs].sort((x, y) => x - y),
+      [0, 10],
+    );
+  }
+  session.dispose();
+});

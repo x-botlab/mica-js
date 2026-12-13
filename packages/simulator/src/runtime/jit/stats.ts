@@ -708,4 +708,8 @@ export interface RuntimeDirectFrame extends DirectJitFrame {
   boundarySettled: boolean;
   /** Cached per-run check for instance-level `writeIntent` hook overrides. */
   customWriteIntent: boolean;
+  /** Validated direct-batch ceiling for the active `session.run` turn; `-1` when dirty/stale. */
+  batchFastLimit: number;
+  /** Minimum timestamp where `batchFastLimit` applies (the `board.time` at turn start). */
+  batchFastMinTime: number;
 }

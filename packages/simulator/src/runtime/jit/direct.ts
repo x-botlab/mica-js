@@ -179,6 +179,7 @@ class DirectHost implements DirectJitHost {
   read(resource: 'property' | 'const' | 'state' | 'derived', name: string): unknown {
     this._board.time = this._frame.time;
     if (resource === 'derived') {
+      this._frame.batchFastLimit = -1;
       flushDirect(this._board, this._instance, this._layout, this._frame);
       this._board.flushDeferredElectrical();
     }
@@ -187,17 +188,20 @@ class DirectHost implements DirectJitHost {
 
   send(name: string, value: unknown): void {
     this._board.time = this._frame.time;
+    this._frame.batchFastLimit = -1;
     this._frame.invalidateWasmHost();
     this._instance.host.send(name, value);
   }
 
   sample(pin: unknown): unknown {
     this._board.time = this._frame.time;
+    this._frame.batchFastLimit = -1;
     return this._instance.host.sample(pin);
   }
 
   intent(pin: unknown, value: unknown): void {
     this._board.time = this._frame.time;
+    this._frame.batchFastLimit = -1;
     this._frame.invalidateWasmHost();
     let woke = false;
     if (this._board.hasParkedOscillators) {
@@ -222,6 +226,7 @@ class DirectHost implements DirectJitHost {
 
   notify(name: string): void {
     this._board.time = this._frame.time;
+    this._frame.batchFastLimit = -1;
     this._frame.invalidateWasmHost();
     this._instance.host.notify(name);
   }
@@ -250,6 +255,7 @@ class DirectHost implements DirectJitHost {
   ): void {
     if (!this._jit.debug.active || !this._jit.debug.trapFilters.has(filter)) return;
     this._board.time = this._frame.time;
+    this._frame.batchFastLimit = -1;
     this._frame.invalidateWasmHost();
     handleJitDebugTrap(this._jit, filter, reason, detail, pc);
   }
@@ -943,6 +949,8 @@ class DirectFrame implements RuntimeDirectFrame {
   batchFallbackPc: number | undefined;
   boundarySettled: boolean;
   customWriteIntent: boolean;
+  batchFastLimit: number;
+  batchFastMinTime: number;
   wasmStatesValid: boolean;
   wasmMirrorsValid: boolean;
   readonly directMetrics: { spanRuns: number; loopRounds: number };
@@ -1006,6 +1014,8 @@ class DirectFrame implements RuntimeDirectFrame {
     this.batchFallbackPc = undefined;
     this.boundarySettled = false;
     this.customWriteIntent = Object.hasOwn(instance, 'writeIntent');
+    this.batchFastLimit = -1;
+    this.batchFastMinTime = Infinity;
     this.wasmStatesValid = false;
     this.wasmMirrorsValid = false;
     this.directMetrics = { spanRuns: 0, loopRounds: 0 };
@@ -1060,6 +1070,7 @@ class DirectFrame implements RuntimeDirectFrame {
     this.blockedMemories = barrier.memoryMask;
     this.host = directHost(board, jit, instance, layout, this);
     this.publishCheckpoint = () => {
+      this.batchFastLimit = -1;
       if (checkpointStats !== undefined) checkpointStats.publications++;
       flushDirect(board, instance, layout, this);
       // Writeback has completed before the boundary observes the published state.
@@ -1084,6 +1095,7 @@ class DirectFrame implements RuntimeDirectFrame {
     };
     if (jit.options.beforeInstruction === undefined) {
       this.finishCheckpoint = (deadline, emptySuffix) => {
+        this.batchFastLimit = -1;
         if (checkpointStats !== undefined) {
           checkpointStats.finishes++;
           if (emptySuffix) checkpointStats.emptySuffixes++;
@@ -1186,9 +1198,13 @@ class DirectFrame implements RuntimeDirectFrame {
       slot.version++;
       this._versionEpochBox[0]!++;
       if (at < singleSize) this._memoryCodeVersionBoxes[memory]!.value++;
-      if (this._jit.directStale || !this._board.boundaryIsClean()) this.publishPending = true;
+      if (this._jit.directStale || !this._board.boundaryIsClean()) {
+        this.publishPending = true;
+        this.batchFastLimit = -1;
+      }
       return;
     }
+    this.batchFastLimit = -1;
     const codeInvalidated = this._instance.memoryChangedDirect(
       this._memoryNames[memory]!,
       slot,
@@ -1231,10 +1247,12 @@ class DirectFrame implements RuntimeDirectFrame {
         ) {
           this.stopAfterInstruction = true;
           this.publishPending = true;
+          this.batchFastLimit = -1;
         }
         if (deferSample === true) {
           board.stageDeferredDeadWrite(pin, slot, value as readonly ResistorBranch[]);
           this.publishPending = true;
+          this.batchFastLimit = -1;
         } else if (pin.intent !== value) {
           pin.intent = value as never;
         }
@@ -1257,6 +1275,7 @@ class DirectFrame implements RuntimeDirectFrame {
       ) {
         this.stopAfterInstruction = true;
         this.publishPending = true;
+        this.batchFastLimit = -1;
       }
       this._wasmBridge?.flushOut(undefined, true);
       pin.intent = value as never;
@@ -1323,6 +1342,7 @@ class DirectFrame implements RuntimeDirectFrame {
               }
             }
           }
+          this.batchFastLimit = -1;
           try {
             if (board.settleSwitchedNetInPlace(switched)) {
               return;
@@ -1332,6 +1352,7 @@ class DirectFrame implements RuntimeDirectFrame {
             throw cause;
           }
         } else {
+          this.batchFastLimit = -1;
           const tryFastSkip = singleWrite === true && switched.fastReaction !== undefined;
           const cachedSamples = tryFastSkip
             ? value === switched.cachedIntent0
@@ -1378,10 +1399,12 @@ class DirectFrame implements RuntimeDirectFrame {
         }
       }
       // This also demotes switched nets that depend on a written constant pin's initial intent.
+      this.batchFastLimit = -1;
       this._instance.board.markElectricalDirty(slot);
       this.publishPending = true;
       return;
     }
+    this.batchFastLimit = -1;
     if (
       (this._parkedPinMask[slot] !== 0 || board.hasParkedOscillators) &&
       board.touchPinIntent(slot, value as readonly ResistorBranch[], this.time)
@@ -1405,9 +1428,14 @@ class DirectFrame implements RuntimeDirectFrame {
       if (level >= 0) return level;
     }
     const slot = this._pinElectricalSlots[pinIdx]!;
-    if (this._deadSlots[slot] !== 0) this._board.promoteDeadPin(slot);
-    if (this._parkedPinMask[slot] !== 0 || this._board.deferredSampleMask[slot] !== 0)
+    if (this._deadSlots[slot] !== 0) {
+      this.batchFastLimit = -1;
+      this._board.promoteDeadPin(slot);
+    }
+    if (this._parkedPinMask[slot] !== 0 || this._board.deferredSampleMask[slot] !== 0) {
+      this.batchFastLimit = -1;
       this._board.ensurePinFresh(slot);
+    }
     return pinLevelToCode(this._pinObjects[pinIdx]!.sample.level);
   }
 
@@ -1415,6 +1443,7 @@ class DirectFrame implements RuntimeDirectFrame {
   // Code writes mark the active session stale before this checkpoint can resume it.
   settleFused(time: number): boolean {
     if (!this.fusedPending) return true;
+    this.batchFastLimit = -1;
     this.fusedPending = false;
     this._wasmBridge?.flushOut(undefined, true);
     this.wasmMirrorsValid = false;
@@ -1536,11 +1565,24 @@ export function runDirect(
       // Resource barriers exclude intermediate observers; real events retain exact deadlines.
       const sampleDeadline = direct.hotLoops?.sampleDeadline(board.time) ?? Infinity;
       const runDeadline = Math.min(board.executionEnd, board.events.time, sampleDeadline);
+      const effectiveDeadline =
+        batchDeadline === Infinity ? runDeadline : Math.min(runDeadline, batchDeadline);
+      if (jit.directBatches !== undefined && jit.directBatches.leases.size !== 0) {
+        const fastEnd =
+          !jit.debug.active &&
+          jit.execution === undefined &&
+          jit.pollingReservation === undefined &&
+          !jit.directStale &&
+          jit.direct === direct
+            ? board.directBatchLimit(jit, board.time, effectiveDeadline)
+            : undefined;
+        frame.batchFastLimit = fastEnd ?? -1;
+        frame.batchFastMinTime = board.time;
+      } else {
+        frame.batchFastLimit = -1;
+      }
       try {
-        reason = direct.session.run(
-          frame,
-          batchDeadline === Infinity ? runDeadline : Math.min(runDeadline, batchDeadline),
-        );
+        reason = direct.session.run(frame, effectiveDeadline);
       } catch (cause) {
         if (cause instanceof DebugTrapInterrupt) {
           trapError = cause;
@@ -1555,6 +1597,7 @@ export function runDirect(
     } finally {
       frame.running = false;
       frame.batchFallbackPc = undefined;
+      frame.batchFastLimit = -1;
       try {
         wrote = flushDirect(board, instance, layout, frame);
       } finally {

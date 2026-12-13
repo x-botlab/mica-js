@@ -8,6 +8,7 @@ import {
   type DirectBatchFixtureOptions,
 } from '../../bench/direct-batch-fixture.mjs';
 import * as simulator from '../runtime';
+import type { JitRuntimeHost } from '../runtime/jit';
 import type { BoardOptions, DeviceContext, DeviceDebugAccess, JitTranslate } from '../types';
 
 const firstSramAt = 574_000;
@@ -534,4 +535,326 @@ describe('public Direct batch diagnostics', () => {
       }
     },
   );
+
+  it('P5.4a: suppresses PollLoops and HotLoops probing on active directBatches members and resumes once cooled', () => {
+    const { bool, number } = model.types;
+    const builder = model.createDeviceBuilder({ name: 'DirectBatchLoopSuppression' });
+    builder.memory({ name: 'code', length: 8 });
+    builder.state({ name: 'pc', type: number, initial: 0 });
+    builder.state({ name: 'count', type: number, initial: 0 });
+    builder.state({ name: 'allowBatch', type: bool, initial: true });
+    builder.state({ name: 'pollTick', type: number, initial: 0 });
+    const record = builder.record({
+      name: 'LoopStep',
+      fields: { nextAtPs: number, nextPc: number, instructions: number, count: number },
+    });
+    const withSummary = (base: model.DeviceIR) =>
+      model.buildJitFunctions(base, (functions) => {
+        functions.pureFn(
+          {
+            name: 'summarize',
+            params: [
+              { name: 'nowPs', type: number },
+              { name: 'endPs', type: number },
+              { name: 'entryPc', type: number },
+            ],
+            returns: model.types.optional(record),
+          },
+          (body, { nowPs, endPs }) => {
+            body.if(body.not(body.readState('allowBatch', bool)), (no) => no.returnValue(null));
+            const nextAtPs = body.add(nowPs!, 30);
+            body.if(body.lessThanOrEqual(endPs!, nextAtPs), (late) => late.returnValue(null));
+            body.returnValue(
+              body.optional(
+                body.record(record, {
+                  nextAtPs,
+                  nextPc: body.constant(number, 0),
+                  instructions: body.constant(number, 3),
+                  count: body.add(body.readState('count', number), 1),
+                }),
+              ),
+            );
+          },
+        );
+      });
+
+    const board = simulator.createBoard(
+      simulator.createDeviceLibrary([
+        {
+          id: 'cpu',
+          model: builder.finish(),
+          create(context: DeviceContext) {
+            const jit = context.attachJit({
+              entry: 'cpu',
+              code: 'code',
+              pc: 'pc',
+              functions: withSummary,
+              translate(input, block) {
+                const { pc } = input;
+                if (pc === 0) {
+                  // Multi-PC loop members [0, 1, 2]; mark head is PC=0, non-head members are 1 and 2.
+                  input.markDirectBatch?.({ pc: 0, members: [0, 1, 2], summarize: 'summarize' });
+                }
+                if (pc < 3) {
+                  block.instruction({ pc, nextPc: (pc + 1) % 3 }, (body) => {
+                    if (pc === 0) {
+                      body.writeState('count', body.add(body.readState('count', number), 1));
+                    }
+                    body.elapse(10);
+                  });
+                } else {
+                  block.instruction({ pc, nextPc: pc }, (body) => {
+                    body.writeState('pc', 0);
+                    body.elapse(10);
+                  });
+                }
+                return block.finish();
+              },
+            });
+            return { sync() {}, dispose: () => jit.dispose() };
+          },
+        },
+      ]),
+      { instances: [{ id: 'cpu', type: 'cpu' }], nets: [] },
+      {
+        batchExecution: true,
+        directBatchDiagnostics: true,
+        cpuQuantum: 1_200,
+        directTracePolicy: { samplePs: 600, reviewPs: 2_000 },
+      },
+    );
+    try {
+      // Phase 1: batching active -> runs past many 500ps samples without probing PollLoops/HotLoops.
+      board.runUntil(10_000);
+      const bStats = board.readDirectBatchStats()![0]!;
+      expect(bStats.hits).toBeGreaterThan(0);
+      const jit = (board as unknown as JitRuntimeHost).jits[0]!;
+      const direct = jit.direct!;
+      expect(direct.pollLoops!.stats.recordings).toBe(0);
+      expect(direct.hotLoops!.stats.recordings).toBe(0);
+      expect(direct.hotLoops!.stats.promoted).toBe(0);
+      expect(jit.directBatches!.activeMembers.has(0)).toBe(true);
+      expect(jit.directBatches!.activeMembers.has(1)).toBe(true);
+      expect(jit.directBatches!.activeMembers.has(2)).toBe(true);
+
+      // Even sampling directly on a non-head active member (PC=1) is suppressed while lease is active.
+      const savedPc = direct.frame.states[jit.directLayout!.states.get('pc')!];
+      direct.frame.states[jit.directLayout!.states.get('pc')!] = 1;
+      direct.pollLoops!.sample(direct.session, direct.frame);
+      direct.pollLoops!.sample(direct.session, direct.frame);
+      direct.hotLoops!.sample(direct.session, direct.frame, 500, direct.pollLoops);
+      direct.hotLoops!.sample(direct.session, direct.frame, 500, direct.pollLoops);
+      expect(direct.pollLoops!.stats.recordings).toBe(0);
+      expect(direct.hotLoops!.stats.recordings).toBe(0);
+      direct.frame.states[jit.directLayout!.states.get('pc')!] = savedPc;
+
+      // Phase 2: disable batching -> consecutive misses put candidate into cooldown and release lease,
+      // after which HotLoops / PollLoops are free to probe the loop across subsequent dispatches.
+      jit.instance.host.write('allowBatch', false);
+      board.runUntil(11_200);
+      board.runUntil(12_400);
+      expect(jit.directBatches!.leases.size).toBe(0);
+      expect(jit.directBatches!.activeMembers.size).toBe(0);
+      for (let t = 13_600; t <= 24_400; t += 1_200) board.runUntil(t);
+      expect(
+        direct.pollLoops!.stats.recordings + direct.hotLoops!.stats.recordings,
+      ).toBeGreaterThan(0);
+    } finally {
+      board.dispose();
+    }
+  });
+
+  it('P5.4b: invalidates batchFastLimit on dynamic output/pin writes, checkpoint observers, and same-time events', () => {
+    const { bool, number } = model.types;
+    const makeScenario = (batchExecution: boolean, execution: 'throughput' | 'precise') => {
+      const cpu = model.createDeviceBuilder({ name: 'FastLimitCpu' });
+      cpu.memory({ name: 'code', length: 16 });
+      cpu.pin({ name: 'vcc' });
+      cpu.pin({ name: 'outPin' });
+      cpu.state({ name: 'pc', type: number, initial: 0 });
+      cpu.state({ name: 'count', type: number, initial: 0 });
+      cpu.state({ name: 'watched', type: number, initial: 0 });
+      cpu.state({ name: 'seenDerived', type: number, initial: 0 });
+      cpu.state({ name: 'batchReady', type: bool, initial: true });
+      cpu.channel({ name: 'tx', direction: 'output', type: number, capacity: 16 });
+      cpu.derived({ name: 'doubled', type: number }, (body) => {
+        body.returnValue(body.multiply(body.readState('watched', number), 2));
+      });
+      cpu.on({ name: 'onWatched', sourcePath: ['watched'] }, (body) => {
+        body.if(body.equal(number, body.readState('watched', number), 1), (yes) => {
+          yes.writeState('batchReady', false);
+        });
+      });
+
+      const comp = model.createDeviceBuilder({ name: 'Peer' });
+      comp.pin({ name: 'inPin', low: 0.8, high: 2 });
+      comp.state({ name: 'pinSeen', type: number, initial: 0 });
+      comp.on({ name: 'onPin', sourcePath: ['inPin', 'sample', 'level'] }, (body) => {
+        body.writeState('pinSeen', body.add(body.readState('pinSeen', number), 1));
+      });
+
+      const record = cpu.record({
+        name: 'FastStep',
+        fields: { nextAtPs: number, nextPc: number, instructions: number, count: number },
+      });
+      const withSummary = (base: model.DeviceIR) =>
+        model.buildJitFunctions(base, (functions) => {
+          functions.pureFn(
+            {
+              name: 'summarize',
+              params: [
+                { name: 'nowPs', type: number },
+                { name: 'endPs', type: number },
+                { name: 'entryPc', type: number },
+              ],
+              returns: model.types.optional(record),
+            },
+            (body, { nowPs, endPs }) => {
+              body.if(body.not(body.readState('batchReady', bool)), (no) => no.returnValue(null));
+              const count = body.readState('count', number);
+              body.if(body.greaterThanOrEqual(count, 4), (no) => no.returnValue(null));
+              const nextCount = body.add(count, 1);
+              const nextAtPs = body.add(nowPs!, 10);
+              body.if(body.lessThanOrEqual(endPs!, nextAtPs), (late) => late.returnValue(null));
+              const nextPc = body.select(
+                number,
+                body.lessThan(nextCount, 4),
+                (yes) => yes.constant(number, 0),
+                (no) => no.constant(number, 1),
+              );
+              body.returnValue(
+                body.optional(
+                  body.record(record, {
+                    nextAtPs,
+                    nextPc,
+                    instructions: body.constant(number, 1),
+                    count: nextCount,
+                  }),
+                ),
+              );
+            },
+          );
+        });
+
+      const sent: [number, number][] = [];
+      let cpuDebug!: DeviceDebugAccess;
+      let compDebug!: DeviceDebugAccess;
+      const board = simulator.createBoard(
+        simulator.createDeviceLibrary([
+          {
+            id: 'cpu',
+            model: cpu.finish(),
+            create(context: DeviceContext) {
+              cpuDebug = context.debug!;
+              const jit = context.attachJit({
+                entry: 'cpu',
+                code: 'code',
+                pc: 'pc',
+                functions: withSummary,
+                translate(input, block) {
+                  const { pc } = input;
+                  if (pc === 0) {
+                    input.markDirectBatch?.({ pc: 0, members: [0], summarize: 'summarize' });
+                    block.instruction({ pc: 0, nextPc: 1 }, (body) => {
+                      const c = body.add(body.readState('count', number), 1);
+                      body.writeState('count', c);
+                      body.if(body.lessThan(c, 4), (loop) => loop.writeState('pc', 0));
+                      body.elapse(10);
+                    });
+                  } else if (pc === 1) {
+                    block.instruction({ pc: 1, nextPc: 2 }, (body) => {
+                      // Mid-turn I/O, pin intent, watched state write, and derived read after batch hits!
+                      const c = body.add(body.readState('count', number), 1);
+                      body.writeState('count', c);
+                      body.send('tx', c);
+                      body.writeIntent('outPin', body.combineIntents(body.resistor('vcc', 100)));
+                      body.writeState('watched', body.add(body.readState('watched', number), 1));
+                      body.writeState('seenDerived', body.readDerived('doubled', number));
+                      body.elapse(5);
+                    });
+                  } else {
+                    block.instruction({ pc, nextPc: 2 }, (body) => body.elapse(5));
+                  }
+                  return block.finish();
+                },
+              });
+              return {
+                sync(batch) {
+                  for (const m of batch.outputs.tx ?? []) sent.push([m.time, m.value as number]);
+                },
+                dispose: () => jit.dispose(),
+              };
+            },
+          },
+          {
+            id: 'comp',
+            model: comp.finish(),
+            create(context: DeviceContext) {
+              compDebug = context.debug!;
+              return { sync() {}, dispose() {} };
+            },
+          },
+        ]),
+        {
+          instances: [
+            { id: 'cpu', type: 'cpu' },
+            { id: 'comp', type: 'comp' },
+          ],
+          nets: [
+            { id: 'vcc', voltage: 3.3, pins: [{ instance: 'cpu', pin: 'vcc' }] },
+            {
+              id: 'signal',
+              pins: [
+                { instance: 'cpu', pin: 'outPin' },
+                { instance: 'comp', pin: 'inPin' },
+              ],
+            },
+          ],
+        },
+        {
+          execution,
+          batchExecution,
+          directBatchDiagnostics: batchExecution,
+          cpuQuantum: 1_000,
+        },
+      );
+      return { board, cpuDebug, compDebug, sent };
+    };
+
+    const direct = makeScenario(true, 'throughput');
+    const precise = makeScenario(false, 'precise');
+    try {
+      // Schedule a competitor event at exact boundary t=120 to test boundary invalidation & parity.
+      for (const s of [direct, precise]) {
+        const scheduler = s.board as unknown as JitRuntimeHost;
+        const host = scheduler.jits[0]!.instance.host;
+        scheduler.events.push(120, () => {
+          host.write('watched', 100);
+          host.write('count', 0);
+          host.write('batchReady', true);
+          host.write('pc', 0);
+        });
+      }
+      for (const target of [25, 40, 50, 80, 120, 150, 300]) {
+        direct.board.runUntil(target);
+        precise.board.runUntil(target);
+        expect(direct.board.time).toBe(precise.board.time);
+        for (const key of ['pc', 'count', 'watched', 'seenDerived', 'batchReady']) {
+          expect(direct.cpuDebug.readState(key)).toBe(precise.cpuDebug.readState(key));
+        }
+        expect(direct.compDebug.readState('pinSeen')).toBe(precise.compDebug.readState('pinSeen'));
+        expect(direct.sent).toEqual(precise.sent);
+      }
+      expect(direct.cpuDebug.readState('seenDerived')).toBe(202);
+      expect(direct.compDebug.readState('pinSeen')).toBeGreaterThanOrEqual(1);
+      expect(direct.sent).toEqual([
+        [40, 5],
+        [160, 5],
+      ]);
+      expect(direct.board.readDirectBatchStats()![0]!.hits).toBeGreaterThan(0);
+    } finally {
+      direct.board.dispose();
+      precise.board.dispose();
+    }
+  });
 });

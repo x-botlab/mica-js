@@ -1,4 +1,5 @@
 import {
+  type DirectBatchCodeRegion,
   type DirectBatchPathGuard,
   type DirectJitSession,
   compileDirectBatchSummary,
@@ -21,12 +22,8 @@ import type {
 } from '../state';
 import type { mergedDirectFunctions } from './direct';
 import { codeRegionFor, effectiveDelays, effectivePolling } from './marks';
-import {
-  type DirectBatchCounters,
-  type JitRuntimeHost,
-  createDirectBatchCounters,
-  directBatchEntryCounters,
-} from './stats';
+import type { DirectBatchCounters, JitRuntimeHost, RuntimeDirectFrame } from './stats';
+import { createDirectBatchCounters, directBatchEntryCounters } from './stats';
 import { hasJitTemplates } from './templates';
 
 type Lease = NonNullable<ReturnType<DirectJitSession['installTrace']>>;
@@ -60,6 +57,7 @@ export interface DirectBatchRegistry {
   readonly candidates: Map<number, Candidate>;
   readonly cooling: Set<Candidate>;
   readonly leases: Map<number, Lease>;
+  readonly activeMembers: Set<number>;
   session: DirectJitSession | undefined;
   changed: boolean;
   needsIdle: boolean;
@@ -162,6 +160,7 @@ export function commitDirectBatchMarks(
     candidates: new Map(),
     cooling: new Set(),
     leases: new Map(),
+    activeMembers: new Set(),
     changed: true,
     needsIdle: false,
     session: undefined,
@@ -221,11 +220,27 @@ export function commitDirectBatchMarks(
   }
 }
 
+function syncActiveMembers(registry: DirectBatchRegistry): void {
+  const active = registry.activeMembers;
+  active.clear();
+  for (const pc of registry.leases.keys()) {
+    const candidate = registry.candidates.get(pc);
+    if (candidate === undefined) continue;
+    const members = candidate.mark.members;
+    for (let i = 0; i < members.length; i++) active.add(members[i]!);
+  }
+}
+
+export function hasActiveDirectBatchMember(jit: Jit, pc: number): boolean {
+  return jit.directBatches?.activeMembers.has(pc) === true;
+}
+
 export function releaseDirectBatchLeases(jit: Jit): void {
   const registry = jit.directBatches;
   if (registry === undefined) return;
   for (const lease of registry.leases.values()) lease.dispose();
   registry.leases.clear();
+  registry.activeMembers.clear();
   registry.session = undefined;
   registry.needsIdle = false;
 }
@@ -333,11 +348,43 @@ function bindCandidateEffects(
 type SummaryRunner = ReturnType<Summary['createRunner']>;
 type BatchAttempt = Parameters<DirectJitSession['installTrace']>[1];
 
-function createSummaryRunner({ summary, memberPcs, guards }: BoundBatchEffects): SummaryRunner {
-  const runner = summary.createRunner(memberPcs);
+function mergeCodeRegions(
+  regions: readonly { readonly base: number; readonly size: number }[],
+): readonly DirectBatchCodeRegion[] {
+  const sorted = regions
+    .filter((region) => region.size > 0)
+    .map((region) => ({ base: region.base, end: region.base + region.size }))
+    .sort((a, b) => a.base - b.base);
+  const merged: { base: number; end: number }[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const region = sorted[i]!;
+    const prev = merged[merged.length - 1];
+    if (prev !== undefined && region.base <= prev.end) {
+      if (region.end > prev.end) prev.end = region.end;
+    } else {
+      merged.push(region);
+    }
+  }
+  return merged;
+}
+
+function createBatchRunner(
+  { summary, memberPcs, guards }: BoundBatchEffects,
+  stateValues: readonly unknown[],
+  pcIndex: number,
+  dirtyWords: readonly number[],
+  dirtyMasks: readonly number[],
+  codeRegions: readonly DirectBatchCodeRegion[],
+  trackStats: boolean,
+): {
+  runner: SummaryRunner;
+  guardReads: readonly { readonly index: number; readonly type: 'number' | 'bool' }[];
+} {
+  let kept: DirectBatchPathGuard[] | undefined;
+  const guardReads: { index: number; type: 'number' | 'bool' }[] = [];
   if (guards !== undefined && guards.size > 0) {
     const raw = [...guards];
-    const kept: DirectBatchPathGuard[] = [];
+    kept = [];
     for (let i = 0; i < raw.length; i++) {
       const candidate = raw[i]!;
       let subsumed = false;
@@ -351,20 +398,41 @@ function createSummaryRunner({ summary, memberPcs, guards }: BoundBatchEffects):
           }
         }
       }
-      if (!subsumed) kept.push(candidate);
-    }
-    const run = runner.run;
-    if (kept.length === 1) {
-      const test0 = kept[0]!;
-      runner.run = (states, now, end, pc) => test0.test(states) && run(states, now, end, pc);
-    } else if (kept.length > 1) {
-      runner.run = (states, now, end, pc) => {
-        for (let i = 0; i < kept.length; i++) if (!kept[i]!.test(states)) return false;
-        return run(states, now, end, pc);
-      };
+      if (!subsumed) {
+        kept.push(candidate);
+        for (const r of candidate.reads) guardReads.push({ index: r.index, type: r.type });
+      }
     }
   }
-  return runner;
+  let trustedStates = true;
+  for (const r of summary.reads) {
+    const actual = stateValues[r.index];
+    if (typeof actual !== (r.type === 'bool' ? 'boolean' : 'number')) {
+      trustedStates = false;
+      break;
+    }
+  }
+  if (trustedStates) {
+    for (const r of guardReads) {
+      const actual = stateValues[r.index];
+      if (typeof actual !== (r.type === 'bool' ? 'boolean' : 'number')) {
+        trustedStates = false;
+        break;
+      }
+    }
+  }
+  const runner = summary.createRunner(memberPcs, {
+    ...(kept === undefined ? {} : { guards: kept }),
+    trustedStates,
+    commit: {
+      pcIndex,
+      dirtyWords,
+      dirtyMasks,
+      ...(codeRegions.length > 0 ? { codeRegions } : {}),
+      trackStats,
+    },
+  });
+  return { runner, guardReads };
 }
 
 function startCooldown(
@@ -425,25 +493,30 @@ function createBatchAttempt(
   const pc = candidate.mark.pc;
   const revision = jit.revision;
   const version = registry.version;
-  const runner = createSummaryRunner(bound);
   const outputs = summary.writes;
-  const outputIndices = new Int32Array(outputs.length);
-  const outputIsBool = new Uint8Array(outputs.length);
   const dirtyWordsMap = new Map<number, number>();
   const addDirtyWord = (slot: number): void => {
     const word = slot >>> 5;
     dirtyWordsMap.set(word, ((dirtyWordsMap.get(word) ?? 0) | (1 << (slot & 31))) >>> 0);
   };
-  for (let index = 0; index < outputs.length; index++) {
-    const out = outputs[index]!;
-    outputIndices[index] = out.index;
-    outputIsBool[index] = out.type === 'bool' ? 1 : 0;
-    addDirtyWord(out.index);
-  }
+  for (let index = 0; index < outputs.length; index++) addDirtyWord(outputs[index]!.index);
   addDirtyWord(pcIndex);
   const dirtyEntries = [...dirtyWordsMap].sort(([a], [b]) => a - b);
-  const dirtyWords = Int32Array.from(dirtyEntries, ([word]) => word);
-  const dirtyMasks = Int32Array.from(dirtyEntries, ([, mask]) => mask);
+  const dirtyWords = dirtyEntries.map(([word]) => word);
+  const dirtyMasks = dirtyEntries.map(([, mask]) => mask);
+  const codeRegions = mergeCodeRegions(jit.codeRegions);
+  const { runner } = createBatchRunner(
+    bound,
+    instance.directStateBank().stateValues,
+    pcIndex,
+    dirtyWords,
+    dirtyMasks,
+    codeRegions,
+    counters !== undefined,
+  );
+  const runCommitFrame = runner.runCommitFrame;
+  const runCommit = runner.runCommit!;
+  const commitPending = runner.commitPending!;
   let lastRegionBase = -1;
   let lastRegionEnd = -1;
   const { missLimit, retryPs } = board.directTracePolicy;
@@ -461,6 +534,35 @@ function createBatchAttempt(
   };
   return (frame, deadline) => {
     const now = frame.time;
+    const runtimeFrame = frame as RuntimeDirectFrame;
+    const fastLimit = runtimeFrame.batchFastLimit;
+    if (
+      runCommitFrame !== undefined &&
+      counters === undefined &&
+      candidate.retryAt === 0 &&
+      fastLimit > now &&
+      now >= runtimeFrame.batchFastMinTime &&
+      revision === jit.revision &&
+      frame.states[pcIndex] === pc &&
+      frame.resume === 0 &&
+      !frame.stopAfterInstruction &&
+      !frame.publishPending &&
+      !frame.fusedPending &&
+      observerRevision === instance.observerRevision &&
+      !writesObserved &&
+      !writesOscillator &&
+      !(readsOscillator && board.hasParkedOscillators)
+    ) {
+      const end = deadline < fastLimit ? deadline : fastLimit;
+      if (Number.isSafeInteger(now) && Number.isSafeInteger(end) && end > now) {
+        const nextPc = runCommitFrame(runtimeFrame, now, end, pc);
+        if (nextPc >= 0) {
+          if (candidate.consecutiveMisses !== 0) candidate.consecutiveMisses = 0;
+          return nextPc;
+        }
+        return miss(now, nextPc === -1 ? 'none' : 'result');
+      }
+    }
     if (candidate.retryAt > now && candidate.missedObserverRevision === instance.observerRevision)
       return undefined;
     if (counters !== undefined) counters.attempts++;
@@ -483,7 +585,15 @@ function createBatchAttempt(
       frame.fusedPending
     )
       return runtimeDecline(counters, entry, 'scheduler');
-    const end = board.directBatchLimit(jit, now, deadline);
+    let end: number | undefined;
+    if (fastLimit > now && now >= runtimeFrame.batchFastMinTime) {
+      const candidateEnd = deadline < fastLimit ? deadline : fastLimit;
+      if (Number.isSafeInteger(now) && Number.isSafeInteger(candidateEnd) && candidateEnd > now) {
+        end = candidateEnd;
+      }
+    } else {
+      end = board.directBatchLimit(jit, now, deadline);
+    }
     if (end === undefined) return runtimeDecline(counters, entry, 'scheduler');
     // The scheduler has excluded parked JITs. A previous checkpoint may still have changed
     // state subscribers, so compare the live observer revision before using the cached result.
@@ -493,54 +603,44 @@ function createBatchAttempt(
     }
     if (writesObserved || writesOscillator || (readsOscillator && board.hasParkedOscillators))
       return miss(now, 'resource');
+    if (runCommitFrame !== undefined) {
+      let nextPc: number;
+      try {
+        nextPc = runCommitFrame(runtimeFrame, now, end, pc);
+      } catch {
+        return miss(now, 'result');
+      }
+      if (nextPc === -1) return miss(now, 'none');
+      if (nextPc < -1) return miss(now, 'result');
+      candidate.consecutiveMisses = 0;
+      if (candidate.retryAt !== 0) clearCooldown(registry, candidate);
+      if (counters !== undefined)
+        recordBatchHit(counters, entry, runner.instructions, runtimeFrame.time - now);
+      return nextPc;
+    }
+    let rc: number;
     try {
-      if (!runner.run(frame.states, now, end, pc)) return miss(now, 'none');
+      rc = runCommit(frame.states, frame.stateDirty, now, end, pc, lastRegionBase, lastRegionEnd);
     } catch {
       return miss(now, 'result');
     }
-    const { nextAtPs, nextPc, instructions, values } = runner;
-    if (
-      !Number.isSafeInteger(nextAtPs) ||
-      nextAtPs <= now ||
-      nextAtPs >= end ||
-      !isPc(nextPc) ||
-      !Number.isSafeInteger(instructions) ||
-      instructions <= 0
-    ) {
-      return miss(now, 'result');
-    }
-    if (nextPc < lastRegionBase || nextPc >= lastRegionEnd) {
+    if (rc === 0) return miss(now, 'none');
+    if (rc < -1) {
+      const nextPc = runner.nextPc;
       const region = codeRegionFor(jit, nextPc);
       if (region === undefined) return miss(now, 'result');
       lastRegionBase = region.base;
       lastRegionEnd = region.base + region.size;
+      commitPending(frame.states, frame.stateDirty);
+    } else if (rc !== 1) {
+      return miss(now, 'result');
     }
-    for (let index = 0; index < outputIndices.length; index++) {
-      const value = values[index];
-      if (
-        outputIsBool[index] === 1
-          ? typeof value !== 'boolean'
-          : typeof value !== 'number' || !Number.isFinite(value)
-      ) {
-        return miss(now, 'result');
-      }
-    }
-
-    const states = frame.states;
-    const stateDirty = frame.stateDirty;
-    for (let index = 0; index < outputIndices.length; index++) {
-      states[outputIndices[index]!] = values[index];
-    }
-    states[pcIndex] = nextPc;
-    for (let index = 0; index < dirtyWords.length; index++) {
-      stateDirty[dirtyWords[index]!]! |= dirtyMasks[index]!;
-    }
-    frame.time = nextAtPs;
+    frame.time = runner.nextAtPs;
     candidate.consecutiveMisses = 0;
     if (candidate.retryAt !== 0) clearCooldown(registry, candidate);
     if (counters !== undefined)
       recordBatchHit(counters, entry, runner.instructions, frame.time - now);
-    return nextPc;
+    return runner.nextPc;
   };
 }
 
@@ -637,6 +737,7 @@ export function prepareDirectBatches(
     return Infinity;
   }
   let needBinding = registry.changed || registry.session !== direct.session;
+  let activeChanged = false;
   for (const candidate of registry.cooling) {
     const pc = candidate.mark.pc;
     if (
@@ -644,8 +745,12 @@ export function prepareDirectBatches(
       candidate.missedObserverRevision === jit.instance.observerRevision &&
       !candidate.retryInputs?.some(({ slot, version }) => slot.version !== version)
     ) {
-      leases.get(pc)?.dispose();
-      leases.delete(pc);
+      const lease = leases.get(pc);
+      if (lease !== undefined) {
+        lease.dispose();
+        leases.delete(pc);
+        activeChanged = true;
+      }
     } else {
       clearCooldown(registry, candidate);
       if (!leases.has(pc)) needBinding = true;
@@ -688,6 +793,9 @@ export function prepareDirectBatches(
       const lease = installCandidate(board, jit, direct, layout, cache, registry, candidate);
       if (lease !== undefined) leases.set(pc, lease);
     }
+    syncActiveMembers(registry);
+  } else if (activeChanged) {
+    syncActiveMembers(registry);
   }
   if (leases.size === 0) return Infinity;
   return batchTurnEnd(board);

@@ -3,6 +3,7 @@ import type {
   InputPath,
   OperationIR,
   RegionIR,
+  ValueRegionIR,
   ValueTypeIR,
 } from '@mica-js/device-model';
 import { analyzeBody, inputs } from '../analysis.js';
@@ -10,7 +11,7 @@ import { Emitter, value } from '../compiler.js';
 import type { GeneratedPosition } from '../types.js';
 import { runtimeHelpers } from '../values.js';
 import { type GuardFacts, compilePureBoolGuardIR, guardImplies } from './guard-facts.js';
-import { binary, numeric, unary, type DirectFunctionIR } from './helpers.js';
+import { binary, numeric, predicates, unary, type DirectFunctionIR } from './helpers.js';
 
 type Scalar = number | boolean;
 type ScalarType = 'number' | 'bool';
@@ -33,6 +34,25 @@ export interface DirectBatchStateSlot {
   readonly type: ScalarType;
 }
 
+export interface DirectBatchCodeRegion {
+  readonly base: number;
+  readonly end: number;
+}
+
+export interface DirectBatchCommitLayout {
+  readonly pcIndex: number;
+  readonly dirtyWords: readonly number[];
+  readonly dirtyMasks: readonly number[];
+  readonly codeRegions?: readonly DirectBatchCodeRegion[];
+  readonly trackStats?: boolean;
+}
+
+export interface DirectBatchRunnerOptions {
+  readonly guards?: readonly DirectBatchPathGuard[];
+  readonly trustedStates?: boolean;
+  readonly commit?: DirectBatchCommitLayout;
+}
+
 export interface DirectBatchRunner {
   readonly nextAtPs: number;
   readonly nextPc: number;
@@ -40,6 +60,26 @@ export interface DirectBatchRunner {
   /** Values align with summary.writes and are available after a successful run. */
   readonly values: readonly Scalar[];
   run(states: readonly unknown[], nowPs: number, endExclusivePs: number, entryPc: number): boolean;
+  readonly runCommit?: (
+    states: unknown[],
+    stateDirty: Int32Array | number[],
+    nowPs: number,
+    endExclusivePs: number,
+    entryPc: number,
+    regionBase: number,
+    regionEnd: number,
+  ) => number;
+  readonly commitPending?: (states: unknown[], stateDirty: Int32Array | number[]) => void;
+  readonly runCommitFrame?: (
+    frame: {
+      readonly states: unknown[];
+      readonly stateDirty: Int32Array | number[];
+      time: number;
+    },
+    nowPs: number,
+    endExclusivePs: number,
+    entryPc: number,
+  ) => number;
 }
 
 export interface DirectBatchSummary {
@@ -50,7 +90,10 @@ export interface DirectBatchSummary {
   /** Extra scalar arguments supplied from the bound mark, or zero for the base signature. */
   readonly memberPcCount: number;
   /** Scratch belongs to one runner and is reused on every attempt. */
-  createRunner(memberPcs?: readonly number[]): DirectBatchRunner;
+  createRunner(
+    memberPcs?: readonly number[],
+    options?: DirectBatchRunnerOptions,
+  ): DirectBatchRunner;
 }
 
 export interface DirectBatchInstructionEffects {
@@ -70,6 +113,7 @@ const pathGuardMeta = new WeakMap<
   {
     readonly facts: GuardFacts;
     readonly reads: ReadonlyMap<number, ScalarType>;
+    readonly pureExpr?: string;
   }
 >();
 
@@ -195,14 +239,172 @@ export function compileDirectBatchSummary(
       helpers: typeof runtimeHelpers,
       memberPcs: readonly number[] | undefined,
     ) => DirectBatchRunner['run'];
+    const atFieldIndex = fields.get('nextAtPs')!.index;
+    const pcFieldIndex = fields.get('nextPc')!.index;
+    const instFieldIndex = fields.get('instructions')!.index;
     const recordSizes = Object.freeze(compiler.recordSizes);
     const constants = Object.freeze(compiler.constants);
     Object.freeze(writes);
+    const compileSpecializedFactory = (
+      options: DirectBatchRunnerOptions,
+    ): {
+      readonly fallbackGuards: readonly DirectBatchPathGuard[];
+      readonly bindSpecialized: (
+        output: DirectBatchRunner,
+        values: Scalar[],
+        records: Scalar[][],
+        consts: readonly unknown[],
+        helperRuntime: typeof runtimeHelpers,
+        memberPcs: readonly number[] | undefined,
+        guards: readonly DirectBatchPathGuard[],
+      ) => {
+        readonly run: DirectBatchRunner['run'];
+        readonly runCommit?: DirectBatchRunner['runCommit'];
+        readonly commitPending?: DirectBatchRunner['commitPending'];
+        readonly runCommitFrame?: DirectBatchRunner['runCommitFrame'];
+      };
+    } => {
+      const trusted = options.trustedStates === true;
+      const fallbackGuards: DirectBatchPathGuard[] = [];
+      const guardChecks: string[] = [];
+      for (const candidateGuard of options.guards ?? []) {
+        const meta = trusted ? pathGuardMeta.get(candidateGuard) : undefined;
+        if (meta?.pureExpr !== undefined) {
+          guardChecks.push(`if (!((${meta.pureExpr}) === true))`);
+        } else {
+          const idx = fallbackGuards.push(candidateGuard) - 1;
+          guardChecks.push(`if (!G[${idx}].test(S))`);
+        }
+      }
+      const guardFalseLines = guardChecks.map((check) => `${check} return false;`).join('\n');
+      const guardZeroLines = guardChecks.map((check) => `${check} return 0;`).join('\n');
+      const guardNegOneLines = guardChecks.map((check) => `${check} return -1;`).join('\n');
+      const runCheck = trusted
+        ? ''
+        : `if (typeof a0 !== "number" || typeof a1 !== "number" || typeof a2 !== "number"${guard ? ` || ${guard}` : ''}) return false;`;
+      const runCommitCheck = trusted
+        ? ''
+        : `if (typeof a0 !== "number" || typeof a1 !== "number" || typeof a2 !== "number"${guard ? ` || ${guard}` : ''}) return 0;`;
+      const runCommitFrameCheck = trusted
+        ? ''
+        : `if (typeof a0 !== "number" || typeof a1 !== "number" || typeof a2 !== "number"${guard ? ` || ${guard}` : ''}) return -1;`;
+      let commitBody = '';
+      let hasRunCommitFrame = false;
+      if (options.commit !== undefined) {
+        const { pcIndex, dirtyWords, dirtyMasks, codeRegions, trackStats } = options.commit;
+        const makeExtractLines = (failReturn: string) =>
+          writeFields
+            .map((fieldIdx, i) => {
+              const typeCheck =
+                writes[i]!.type === 'bool'
+                  ? `typeof w${i} !== "boolean"`
+                  : `typeof w${i} !== "number" || !Number.isFinite(w${i})`;
+              return `const w${i} = result[${fieldIdx}];\nif (${typeCheck}) ${failReturn}`;
+            })
+            .join('\n');
+        const extractLines = makeExtractLines('return -1;');
+        const stashValues = writeFields.map((_, i) => `V[${i}] = w${i};`).join(' ');
+        const writeStatesInline = writes
+          .map(({ index }, i) => `S[${index}] = w${i};`)
+          .concat([`S[${pcIndex}] = nPc;`])
+          .join('\n');
+        const markDirtyInline = dirtyWords
+          .map((word, i) => `SD[${word}] |= ${dirtyMasks[i]!};`)
+          .join('\n');
+        const pendingStates = writes
+          .map(({ index }, i) => `S[${index}] = V[${i}];`)
+          .concat([`S[${pcIndex}] = O.nextPc;`])
+          .join('\n');
+        let frameBody = '';
+        if (codeRegions !== undefined && codeRegions.length > 0) {
+          hasRunCommitFrame = true;
+          const regionCheck = codeRegions
+            .map(({ base, end }) => `(nPc >= ${base} && nPc < ${end})`)
+            .join(' || ');
+          const extractFrameLines = makeExtractLines('return -2;');
+          const updateStatsLines =
+            trackStats === false
+              ? ''
+              : `O.nextAtPs = nAt;\nO.nextPc = nPc;\nO.instructions = nInst;`;
+          frameBody = `
+        const runCommitFrame = (F, a0, a1, a2) => {
+          const S = F.states;
+          ${runCommitFrameCheck}
+          ${guardNegOneLines}
+          const result = summarize(S, a0, a1, a2${memberArgs});
+          if (result === null) return -1;
+          const nAt = result[${atFieldIndex}];
+          const nPc = result[${pcFieldIndex}];
+          const nInst = result[${instFieldIndex}];
+          if (!Number.isSafeInteger(nAt) || nAt <= a0 || nAt >= a1 || typeof nPc !== "number" || !Number.isSafeInteger(nPc) || nPc < 0 || !Number.isSafeInteger(nInst) || nInst <= 0 || !(${regionCheck})) return -2;
+          ${extractFrameLines}
+          ${updateStatsLines}
+          F.time = nAt;
+          const SD = F.stateDirty;
+          ${writeStatesInline}
+          ${markDirtyInline}
+          return nPc;
+        };`;
+        }
+        commitBody = `
+        const runCommit = (S, SD, a0, a1, a2, rBase, rEnd) => {
+          ${runCommitCheck}
+          ${guardZeroLines}
+          const result = summarize(S, a0, a1, a2${memberArgs});
+          if (result === null) return 0;
+          const nAt = result[${atFieldIndex}];
+          const nPc = result[${pcFieldIndex}];
+          const nInst = result[${instFieldIndex}];
+          if (!Number.isSafeInteger(nAt) || nAt <= a0 || nAt >= a1 || typeof nPc !== "number" || !Number.isSafeInteger(nPc) || nPc < 0 || !Number.isSafeInteger(nInst) || nInst <= 0) return -1;
+          ${extractLines}
+          O.nextAtPs = nAt;
+          O.nextPc = nPc;
+          O.instructions = nInst;
+          if (nPc < rBase || nPc >= rEnd) {
+            ${stashValues}
+            return -2;
+          }
+          ${writeStatesInline}
+          ${markDirtyInline}
+          return 1;
+        };
+        const commitPending = (S, SD) => {
+          ${pendingStates}
+          ${markDirtyInline}
+        };${frameBody}`;
+      }
+      const bindSpecialized = new Function(
+        'O',
+        'V',
+        'R',
+        'C',
+        'H',
+        'M',
+        'G',
+        `"use strict";
+        ${helpers.join('\n')}
+        ${source}${memberBindings}
+        const run = (S, a0, a1, a2) => {
+          ${runCheck}
+          ${guardFalseLines}
+          const result = summarize(S, a0, a1, a2${memberArgs});
+          if (result === null) return false;
+          ${output}
+          return true;
+        };
+        ${commitBody}
+        return { run${options.commit !== undefined ? ', runCommit, commitPending' : ''}${hasRunCommitFrame ? ', runCommitFrame' : ''} };`,
+      ) as ReturnType<typeof compileSpecializedFactory>['bindSpecialized'];
+      return { fallbackGuards, bindSpecialized };
+    };
     return Object.freeze({
       reads,
       writes,
       memberPcCount,
-      createRunner(memberPcs?: readonly number[]): DirectBatchRunner {
+      createRunner(
+        memberPcs?: readonly number[],
+        options?: DirectBatchRunnerOptions,
+      ): DirectBatchRunner {
         if ((memberPcs?.length ?? 0) !== memberPcCount)
           throw new RangeError('Wrong number of Direct batch member PCs');
         const boundPcs = memberPcCount === 0 ? undefined : new Array<number>(memberPcCount);
@@ -213,22 +415,51 @@ export function compileDirectBatchSummary(
             boundPcs[i] = pc;
           }
         const values = writes.map(({ type }) => (type === 'bool' ? false : 0));
-        const runner = {
+        type MutableRunner = {
+          nextAtPs: number;
+          nextPc: number;
+          instructions: number;
+          values: Scalar[];
+          run: DirectBatchRunner['run'];
+          runCommit?: DirectBatchRunner['runCommit'] | undefined;
+          commitPending?: DirectBatchRunner['commitPending'] | undefined;
+          runCommitFrame?: DirectBatchRunner['runCommitFrame'] | undefined;
+        };
+        const runner: MutableRunner = {
           nextAtPs: 0,
           nextPc: 0,
           instructions: 0,
           values,
           run: unboundRun,
         };
-        runner.run = bind(
-          runner,
-          values,
-          recordSizes.map((length) => new Array<Scalar>(length)),
-          constants,
-          runtimeHelpers,
-          boundPcs,
-        );
-        return runner;
+        const records = recordSizes.map((length) => new Array<Scalar>(length));
+        if (options === undefined) {
+          runner.run = bind(
+            runner as DirectBatchRunner,
+            values,
+            records,
+            constants,
+            runtimeHelpers,
+            boundPcs,
+          );
+        } else {
+          const { fallbackGuards, bindSpecialized } = compileSpecializedFactory(options);
+          const compiled = bindSpecialized(
+            runner as DirectBatchRunner,
+            values,
+            records,
+            constants,
+            runtimeHelpers,
+            boundPcs,
+            fallbackGuards,
+          );
+          runner.run = compiled.run;
+          if (compiled.runCommit !== undefined) runner.runCommit = compiled.runCommit;
+          if (compiled.commitPending !== undefined) runner.commitPending = compiled.commitPending;
+          if (compiled.runCommitFrame !== undefined)
+            runner.runCommitFrame = compiled.runCommitFrame;
+        }
+        return runner as DirectBatchRunner;
       },
     });
   } catch (error) {
@@ -350,16 +581,17 @@ function compilePathGuard(
 
     const pureCoversReads =
       pure !== undefined && [...pure.readSlots].every((slot) => readTypeBySlot.has(slot));
+    const pureExpr =
+      pure !== undefined && pureCoversReads && !pure.needsHelper && flatConstants.length === 0
+        ? pure.parts.map((part) => (typeof part === 'string' ? part : part.source)).join('')
+        : undefined;
     let test: DirectBatchPathGuard['test'];
-    if (pure !== undefined && pureCoversReads && !pure.needsHelper && flatConstants.length === 0) {
-      const expr = pure.parts
-        .map((part) => (typeof part === 'string' ? part : part.source))
-        .join('');
+    if (pureExpr !== undefined) {
       test = new Function(
         `"use strict";
         return (S) => {
           ${typeMismatch ? `if (${typeMismatch}) return false;` : ''}
-          return (${expr}) === true;
+          return (${pureExpr}) === true;
         };`,
       )() as DirectBatchPathGuard['test'];
     } else {
@@ -390,7 +622,11 @@ function compilePathGuard(
         return true;
       };
       const guardObj: DirectBatchPathGuard = Object.freeze({ reads, test, subsumes });
-      pathGuardMeta.set(guardObj, { facts: pure.facts, reads: readTypeBySlot });
+      pathGuardMeta.set(guardObj, {
+        facts: pure.facts,
+        reads: readTypeBySlot,
+        ...(pureExpr === undefined ? {} : { pureExpr }),
+      });
       return guardObj;
     }
 
@@ -622,7 +858,98 @@ class BatchCompiler {
   }
 }
 
+function summaryInlineScalarLiteral(val: unknown): string | undefined {
+  if (typeof val === 'boolean') return val ? 'true' : 'false';
+  if (val === null) return 'null';
+  if (typeof val === 'number' && Number.isSafeInteger(val) && !Object.is(val, -0)) {
+    return val < 0 ? `(${val})` : String(val);
+  }
+  return undefined;
+}
+
+function isTotalSinkableSubOp(op: OperationIR): boolean {
+  return op.kind === 'yield' || isTotalSinkableOp(op);
+}
+
+function isTotalSinkableOp(op: OperationIR): boolean {
+  switch (op.kind) {
+    case 'constant':
+    case 'parameter':
+    case 'read':
+    case 'unary':
+    case 'binary':
+    case 'numeric':
+    case 'optional':
+    case 'isNone':
+      return true;
+    case 'select':
+      return (
+        op.yes.body.operations.every(isTotalSinkableSubOp) &&
+        op.no.body.operations.every(isTotalSinkableSubOp)
+      );
+    case 'and':
+    case 'or':
+      return op.right.body.operations.every(isTotalSinkableSubOp);
+    default:
+      return false;
+  }
+}
+
+function collectOpRefs(op: OperationIR, out: Set<number>): void {
+  for (const id of inputs(op)) out.add(id);
+  switch (op.kind) {
+    case 'if':
+      collectRegionRefs(op.yes, out);
+      if (op.no !== undefined) collectRegionRefs(op.no, out);
+      break;
+    case 'select':
+      collectRegionRefs(op.yes.body, out);
+      collectRegionRefs(op.no.body, out);
+      break;
+    case 'and':
+    case 'or':
+      collectRegionRefs(op.right.body, out);
+      break;
+    default:
+      break;
+  }
+}
+
+function collectRegionRefs(region: RegionIR, out: Set<number>): void {
+  for (let i = 0; i < region.operations.length; i++) {
+    collectOpRefs(region.operations[i]!, out);
+  }
+}
+
+function countOpRefs(op: OperationIR, counts: Map<number, number>): void {
+  for (const id of inputs(op)) counts.set(id, (counts.get(id) ?? 0) + 1);
+  switch (op.kind) {
+    case 'if':
+      countRegionRefs(op.yes, counts);
+      if (op.no !== undefined) countRegionRefs(op.no, counts);
+      break;
+    case 'select':
+      countRegionRefs(op.yes.body, counts);
+      countRegionRefs(op.no.body, counts);
+      break;
+    case 'and':
+    case 'or':
+      countRegionRefs(op.right.body, counts);
+      break;
+    default:
+      break;
+  }
+}
+
+function countRegionRefs(region: RegionIR, counts: Map<number, number>): void {
+  for (let i = 0; i < region.operations.length; i++) {
+    countOpRefs(region.operations[i]!, counts);
+  }
+}
+
 class SummaryEmitter extends Emitter {
+  private readonly inlinedExprs = new Map<number, string>();
+
   constructor(
     private readonly compiler: BatchCompiler,
     private readonly body: RegionIR,
@@ -637,6 +964,79 @@ class SummaryEmitter extends Emitter {
     for (const { operation } of this.analysis.nodes) {
       if ('result' in operation && operation.type.kind === 'bool')
         this.knownBooleans.add(operation.result);
+    }
+  }
+
+  protected override val(id: number): string {
+    return this.inlinedExprs.get(id) ?? super.val(id);
+  }
+
+  protected override region(
+    region: RegionIR,
+    path: InputPath,
+    output?: { slot: string; label: string },
+  ): void {
+    const ops = region.operations;
+    if (ops.length <= 2) {
+      super.region(region, path, output);
+      return;
+    }
+    const sinkableDefs = new Map<number, OperationIR>();
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i]!;
+      if (!('result' in op) || !isTotalSinkableOp(op)) continue;
+      if (op.kind === 'parameter') {
+        this.types.set(op.result, op.type);
+        this.inlinedExprs.set(op.result, `a${op.index}`);
+        continue;
+      }
+      if (op.kind === 'constant') {
+        const lit =
+          op.constant.kind === 'none'
+            ? 'null'
+            : op.constant.kind === 'bool' || op.constant.kind === 'number'
+              ? summaryInlineScalarLiteral(op.constant.value)
+              : undefined;
+        if (lit !== undefined) {
+          this.types.set(op.result, op.type);
+          this.inlinedExprs.set(op.result, lit);
+          continue;
+        }
+      }
+      if (op.kind === 'read' && op.resource === 'const') {
+        const lit = summaryInlineScalarLiteral(this.compiler.constValue(op.name));
+        if (lit !== undefined) {
+          this.types.set(op.result, op.type);
+          this.inlinedExprs.set(op.result, lit);
+          continue;
+        }
+      }
+      sinkableDefs.set(op.result, op);
+    }
+    if (sinkableDefs.size === 0 && this.inlinedExprs.size === 0) {
+      super.region(region, path, output);
+      return;
+    }
+    const emitted = new Set<number>();
+    const emitNeeded = (id: number): void => {
+      const def = sinkableDefs.get(id);
+      if (def === undefined || emitted.has(id)) return;
+      emitted.add(id);
+      const refs = new Set<number>();
+      collectOpRefs(def, refs);
+      for (const ref of refs) emitNeeded(ref);
+      this.operation(def, path, undefined);
+    };
+    const refs = new Set<number>();
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i]!;
+      if ('result' in op && (sinkableDefs.has(op.result) || this.inlinedExprs.has(op.result))) {
+        continue;
+      }
+      refs.clear();
+      collectOpRefs(op, refs);
+      for (const ref of refs) emitNeeded(ref);
+      this.operation(op, path, output);
     }
   }
 
@@ -655,7 +1055,8 @@ class SummaryEmitter extends Emitter {
   }
 
   protected override emitDirectConstReadExpr(_index: number, _kind: string, name: string): string {
-    return this.capture(this.compiler.constValue(name));
+    const val = this.compiler.constValue(name);
+    return summaryInlineScalarLiteral(val) ?? this.capture(val);
   }
 
   protected override emitOperation(
@@ -668,6 +1069,54 @@ class SummaryEmitter extends Emitter {
       case 'parameter':
         this.line(`const ${value(operation.result)}=a${operation.index};`);
         break;
+      case 'select': {
+        const condId = operation.condition;
+        const yesExpr = this.tryPureValueRegionExpr(
+          operation.yes,
+          new Map(),
+          new Map(),
+          new Set(),
+          0,
+        );
+        const noExpr =
+          yesExpr === undefined
+            ? undefined
+            : this.tryPureValueRegionExpr(operation.no, new Map(), new Map(), new Set(), 0);
+        if (yesExpr !== undefined && noExpr !== undefined) {
+          this.line(
+            `const ${value(operation.result)}=(${this.boolTest(condId)} ? ${yesExpr} : ${noExpr});`,
+          );
+          break;
+        }
+        super.emitOperation(operation, path, position, output);
+        break;
+      }
+      case 'and':
+      case 'or': {
+        const rightBools = new Set<number>();
+        const rightExpr = this.tryPureValueRegionExpr(
+          operation.right,
+          new Map(),
+          new Map(),
+          rightBools,
+          0,
+        );
+        if (rightExpr !== undefined) {
+          const yieldOp =
+            operation.right.body.operations[operation.right.body.operations.length - 1]!;
+          const yieldId = yieldOp.kind === 'yield' ? yieldOp.value : -1;
+          const rightBool =
+            rightBools.has(yieldId) || this.knownBooleans.has(yieldId)
+              ? rightExpr
+              : `H.checkBoolean(${rightExpr})`;
+          this.line(
+            `const ${value(operation.result)}=(${this.boolTest(operation.left)} ${operation.kind === 'and' ? '&&' : '||'} ${rightBool});`,
+          );
+          break;
+        }
+        super.emitOperation(operation, path, position, output);
+        break;
+      }
       case 'record': {
         if (operation.type.kind !== 'record') throw unsupported;
         const fields = this.compiler.fields(operation.type.name);
@@ -695,5 +1144,158 @@ class SummaryEmitter extends Emitter {
       default:
         super.emitOperation(operation, path, position, output);
     }
+  }
+
+  private tryPureValueRegionExpr(
+    vr: ValueRegionIR,
+    env: ReadonlyMap<number, string>,
+    localTypes: ReadonlyMap<number, ValueTypeIR>,
+    subBools: Set<number>,
+    depth: number,
+  ): string | undefined {
+    if (depth > 8) return undefined;
+    const ops = vr.body.operations;
+    if (ops.length < 1 || ops.length > 64) return undefined;
+    const yieldOp = ops[ops.length - 1]!;
+    if (yieldOp.kind !== 'yield') return undefined;
+    const counts = new Map<number, number>();
+    countRegionRefs(vr.body, counts);
+    const subEnv = new Map(env);
+    const subTypes = new Map(localTypes);
+    const localBoolIds = new Set(subBools);
+    const resolve = (id: number): string => subEnv.get(id) ?? this.val(id);
+    const resolveType = (id: number): ValueTypeIR | undefined =>
+      subTypes.get(id) ?? this.types.get(id);
+    const asBool = (id: number): string => {
+      const expr = resolve(id);
+      return localBoolIds.has(id) || this.knownBooleans.has(id) ? expr : `H.checkBoolean(${expr})`;
+    };
+    for (let i = 0; i < ops.length - 1; i++) {
+      const op = ops[i]!;
+      if (!('result' in op)) return undefined;
+      if (op.kind !== 'constant' && op.kind !== 'parameter' && (counts.get(op.result) ?? 0) > 1) {
+        return undefined;
+      }
+      subTypes.set(op.result, op.type);
+      let expr: string | undefined;
+      switch (op.kind) {
+        case 'constant':
+          expr =
+            op.constant.kind === 'none'
+              ? 'null'
+              : op.constant.kind === 'bool' || op.constant.kind === 'number'
+                ? summaryInlineScalarLiteral(op.constant.value)
+                : undefined;
+          if (op.constant.kind === 'bool') localBoolIds.add(op.result);
+          break;
+        case 'parameter':
+          expr = `a${op.index}`;
+          break;
+        case 'read':
+          if (op.resource === 'state') {
+            const slot = this.compiler.reads.get(op.name);
+            if (slot === undefined) return undefined;
+            expr = `S[${slot.index}]`;
+          } else if (op.resource === 'const') {
+            const val = this.compiler.constValue(op.name);
+            expr = summaryInlineScalarLiteral(val) ?? this.capture(val);
+          } else {
+            return undefined;
+          }
+          break;
+        case 'unary': {
+          const operator = unary[op.operator];
+          if (operator === undefined) return undefined;
+          if (op.operator === 'not') localBoolIds.add(op.result);
+          expr = `(${operator}${resolve(op.value)})`;
+          break;
+        }
+        case 'binary': {
+          if (op.operator === 'equal' || op.operator === 'notEqual') {
+            const lt = resolveType(op.left)?.kind;
+            const rt = resolveType(op.right)?.kind;
+            if ((lt !== 'number' && lt !== 'bool') || (rt !== 'number' && rt !== 'bool')) {
+              return undefined;
+            }
+            localBoolIds.add(op.result);
+            expr = `(${resolve(op.left)} ${op.operator === 'equal' ? '===' : '!=='} ${resolve(op.right)})`;
+            break;
+          }
+          const operator = binary[op.operator];
+          if (operator === undefined) return undefined;
+          if (
+            op.operator === 'lessThan' ||
+            op.operator === 'lessThanOrEqual' ||
+            op.operator === 'greaterThan' ||
+            op.operator === 'greaterThanOrEqual'
+          ) {
+            localBoolIds.add(op.result);
+          }
+          expr = `(${resolve(op.left)} ${operator} ${resolve(op.right)})`;
+          break;
+        }
+        case 'numeric': {
+          if (!numeric.has(op.builtin)) return undefined;
+          const isPred = predicates.has(op.builtin);
+          if (isPred) localBoolIds.add(op.result);
+          const receiver = isPred ? 'Number' : 'Math';
+          expr = `${receiver}.${op.builtin}(${op.args.map(resolve).join(', ')})`;
+          break;
+        }
+        case 'optional':
+          expr = resolve(op.value);
+          break;
+        case 'isNone':
+          localBoolIds.add(op.result);
+          expr = `(${resolve(op.value)} === null)`;
+          break;
+        case 'callValue': {
+          const helper = this.compiler.boundHelper(op.name);
+          if (!op.args.every((arg) => arg.kind === 'value')) return undefined;
+          const args = op.args
+            .map((arg) => `,${resolve((arg as { value: number }).value)}`)
+            .join('');
+          expr = `f${helper.id}(S${args})`;
+          break;
+        }
+        case 'and':
+        case 'or': {
+          const rBools = new Set(localBoolIds);
+          const rExpr = this.tryPureValueRegionExpr(op.right, subEnv, subTypes, rBools, depth + 1);
+          if (rExpr === undefined) return undefined;
+          const rOps = op.right.body.operations;
+          const rYield = rOps[rOps.length - 1]!;
+          const rYieldId = rYield.kind === 'yield' ? rYield.value : -1;
+          const rightBool = rBools.has(rYieldId) ? rExpr : `H.checkBoolean(${rExpr})`;
+          localBoolIds.add(op.result);
+          expr = `(${asBool(op.left)} ${op.kind === 'and' ? '&&' : '||'} ${rightBool})`;
+          break;
+        }
+        case 'select': {
+          const yExpr = this.tryPureValueRegionExpr(
+            op.yes,
+            subEnv,
+            subTypes,
+            localBoolIds,
+            depth + 1,
+          );
+          const nExpr =
+            yExpr === undefined
+              ? undefined
+              : this.tryPureValueRegionExpr(op.no, subEnv, subTypes, localBoolIds, depth + 1);
+          if (yExpr === undefined || nExpr === undefined) return undefined;
+          expr = `(${asBool(op.condition)} ? ${yExpr} : ${nExpr})`;
+          break;
+        }
+        default:
+          return undefined;
+      }
+      if (expr === undefined) return undefined;
+      subEnv.set(op.result, expr);
+    }
+    if (localBoolIds.has(yieldOp.value) || this.knownBooleans.has(yieldOp.value)) {
+      subBools.add(yieldOp.value);
+    }
+    return resolve(yieldOp.value);
   }
 }

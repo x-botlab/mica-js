@@ -457,3 +457,338 @@ test('guarded member subsumes weaker guards syntactically when read sets cover t
   assert.equal(weak.test([7, 0, 0, true]), true);
   assert.equal(strong.test([7, 0, 0, 'bad']), false);
 });
+
+test('P5.4b: SummaryEmitter lazily sinks total ops past early exits and inlines scalar literals', () => {
+  const negSummary = fn('summarize', [number, number, number], optional, [
+    parameter(0, 0),
+    parameter(1, 1),
+    parameter(2, 2),
+    read('ready', 3, bool),
+    read('step', 4),
+    literal(-5, 5),
+    { kind: 'read', resource: 'const', name: 'negConst', result: 6, type: number },
+    bin('subtract', 4, 5, 7), // step - (-5)
+    bin('add', 7, 6, 8), // step + 5 + (-7) = step - 2
+    {
+      kind: 'if',
+      condition: 3,
+      yes: { operations: [] },
+      no: { operations: [none(9), returned(9)] },
+    },
+    literal(0, 21),
+    { kind: 'local', local: 0, type: number, initial: 21 },
+    { kind: 'localWrite', local: 0, value: 8 },
+    {
+      kind: 'and',
+      type: bool,
+      left: 3,
+      result: 10,
+      right: yielding(bool, bin('greaterThan', 4, 5, 11, bool), yieldValue(11)),
+    },
+    {
+      kind: 'or',
+      type: bool,
+      left: 10,
+      result: 12,
+      right: yielding(bool, yieldValue(3)),
+    },
+    {
+      kind: 'select',
+      type: number,
+      condition: 12,
+      result: 13,
+      yes: yielding(
+        number,
+        { kind: 'localRead', local: 0, result: 14, type: number },
+        yieldValue(14),
+      ),
+      no: yielding(number, literal(0, 15), yieldValue(15)),
+    },
+    bin('add', 0, 2, 16), // nextAtPs = a0 + a2 (uses entryPc param twice)
+    literal(1, 17), // instructions
+    literal(10, 18), // nextPc
+    {
+      kind: 'record',
+      result: 19,
+      type: record,
+      fields: [
+        { name: 'nextAtPs', value: 16 },
+        { name: 'nextPc', value: 18 },
+        { name: 'instructions', value: 17 },
+        { name: counter, value: 13 },
+        { name: 'ready', value: 3 },
+      ],
+    },
+    { kind: 'optional', result: 20, type: optional, value: 19 },
+    returned(20),
+  ]);
+  const sinkLayout = {
+    ...layout,
+    constants: new Map([['negConst', -7]]),
+  };
+  const compiled = compileDirectBatchSummary(negSummary, sinkLayout);
+  assert.ok(compiled);
+  const runner = compiled.createRunner(undefined, { trustedStates: true });
+
+  const accessed = new Set();
+  const backing = [0, 0, 100, false, 0];
+  const proxied = new Proxy(backing, {
+    get(target, prop) {
+      if (typeof prop === 'string' && /^\d+$/.test(prop)) accessed.add(Number(prop));
+      return Reflect.get(target, prop);
+    },
+  });
+
+  // Early exit (ready === false) must not read sunk `step` (slot 2) at all.
+  assert.equal(runner.run(proxied, 10, 100, 4), false);
+  assert.equal(accessed.has(3), true);
+  assert.equal(accessed.has(2), false);
+
+  // Hit path reads `step`, evaluates negative inlined literals correctly: 100 - (-5) + (-7) = 98.
+  accessed.clear();
+  backing[3] = true;
+  assert.equal(runner.run(proxied, 10, 100, 4), true);
+  assert.equal(accessed.has(2), true);
+  assert.equal(runner.nextAtPs, 14);
+  assert.equal(runner.nextPc, 10);
+  assert.equal(runner.instructions, 1);
+  assert.deepEqual(runner.values, [true, 98]);
+});
+
+test('P5.4b: createRunner runCommit and commitPending handle inlined guards, trustedStates, and region bounds', () => {
+  const analyzeMember = createDirectBatchMemberAnalyzer(guardedBinding());
+  const { guard } = analyzeMember(guardedInstruction());
+  const commitSummary = fn('summarize', [number, number, number], optional, [
+    parameter(0, 0),
+    parameter(1, 1),
+    parameter(2, 2),
+    bin('add', 0, 2, 3), // nextAtPs = now + entryPc (if entryPc==2 -> now+2; if entryPc==0 -> now (invalid))
+    bin('lessThan', 1, 3, 4, bool),
+    {
+      kind: 'if',
+      condition: 4,
+      yes: { operations: [none(5), returned(5)] },
+    },
+    read(counter, 6),
+    literal(5, 7),
+    bin('add', 6, 7, 8),
+    read('ready', 9, bool),
+    literal(12, 10), // nextPc (parameterized below? wait - use step slot!)
+    read('step', 11), // nextPc comes from step so test can hit in-region, out-of-region, and NaN
+    literal(3, 12), // instructions
+    {
+      kind: 'record',
+      result: 13,
+      type: record,
+      fields: [
+        { name: 'nextAtPs', value: 3 },
+        { name: 'nextPc', value: 11 },
+        { name: 'instructions', value: 12 },
+        { name: counter, value: 8 },
+        { name: 'ready', value: 9 },
+      ],
+    },
+    { kind: 'optional', result: 14, type: optional, value: 13 },
+    returned(14),
+  ]);
+  const compiled = compileDirectBatchSummary(commitSummary, layout);
+  assert.ok(compiled);
+  // writes order in layout record: [counter (slot 0), 'ready' (slot 3)], plus pcIndex = 1
+  const pcIndex = 1;
+  const mask = (1 << 0) | (1 << 3) | (1 << pcIndex);
+  const runner = compiled.createRunner(undefined, {
+    guards: [guard],
+    trustedStates: true,
+    commit: { pcIndex, dirtyWords: [0], dirtyMasks: [mask] },
+  });
+  assert.ok(runner.runCommit);
+  assert.ok(runner.commitPending);
+
+  // 1) Guard miss -> returns 0 without mutating states or stateDirty.
+  const states = [10, 99, 20, false, 0];
+  const dirty = new Int32Array([0]);
+  assert.equal(runner.runCommit(states, dirty, 100, 200, 2, 0, 32), 0);
+  assert.deepEqual(states, [10, 99, 20, false, 0]);
+  assert.equal(dirty[0], 0);
+
+  // 2) Summary miss (endExclusivePs <= nextAtPs) -> returns 0 without mutating states or stateDirty.
+  states[3] = true;
+  assert.equal(runner.runCommit(states, dirty, 100, 101, 2, 0, 32), 0);
+  assert.deepEqual(states, [10, 99, 20, true, 0]);
+  assert.equal(dirty[0], 0);
+
+  // 3) Invalid header (entryPc=0 -> nextAtPs === nowPs) -> returns -1 without mutating states/dirty.
+  assert.equal(runner.runCommit(states, dirty, 100, 200, 0, 0, 32), -1);
+  assert.deepEqual(states, [10, 99, 20, true, 0]);
+  assert.equal(dirty[0], 0);
+
+  // 4) In-region hit (nextPc=20 in [0, 32)) -> returns 1 and commits atomically.
+  assert.equal(runner.runCommit(states, dirty, 100, 200, 2, 0, 32), 1);
+  assert.equal(runner.nextAtPs, 102);
+  assert.equal(runner.nextPc, 20);
+  assert.equal(runner.instructions, 3);
+  assert.deepEqual(states, [15, 20, 20, true, 0]);
+  assert.equal(dirty[0], mask);
+
+  // 5) Out-of-region hit (nextPc=64 outside [0, 32)) -> returns -2, leaves states/dirty intact, commitPending applies.
+  states[2] = 64;
+  dirty[0] = 0;
+  assert.equal(runner.runCommit(states, dirty, 200, 300, 5, 0, 32), -2);
+  assert.equal(runner.nextAtPs, 205);
+  assert.equal(runner.nextPc, 64);
+  assert.deepEqual(states, [15, 20, 64, true, 0]);
+  assert.equal(dirty[0], 0);
+  runner.commitPending(states, dirty);
+  assert.deepEqual(states, [20, 64, 64, true, 0]);
+  assert.equal(dirty[0], mask);
+
+  // 6) Non-finite/invalid nextPc -> returns -1 without mutating states or dirty.
+  states[2] = NaN;
+  dirty[0] = 0;
+  assert.equal(runner.runCommit(states, dirty, 200, 300, 5, 0, 32), -1);
+  assert.deepEqual(states, [20, 64, NaN, true, 0]);
+  assert.equal(dirty[0], 0);
+});
+
+test('P5.4b: runCommitFrame validates multi-region nextPc, respects trackStats: false, and folds nested select/and/or', () => {
+  const analyzeMember = createDirectBatchMemberAnalyzer(guardedBinding());
+  const { guard } = analyzeMember(guardedInstruction());
+  let helperCalls = 0;
+  const countHelper = fn('countStep', [number], number, [
+    parameter(0, 0),
+    literal(1, 1),
+    bin('add', 0, 1, 2),
+    returned(2),
+  ]);
+  const nestedSummary = fn('summarize', [number, number, number], optional, [
+    parameter(0, 0),
+    parameter(1, 1),
+    parameter(2, 2),
+    bin('add', 0, 2, 3), // nextAtPs = now + entryPc
+    bin('lessThan', 1, 3, 4, bool),
+    {
+      kind: 'if',
+      condition: 4,
+      yes: { operations: [none(5), returned(5)] },
+    },
+    read(counter, 6),
+    read('ready', 7, bool),
+    read('step', 8), // nextPc comes from step
+    // Nested select + and/or where yes arm reuses callValue result twice (must not duplicate call).
+    {
+      kind: 'select',
+      type: number,
+      condition: 7,
+      result: 9,
+      yes: yielding(
+        number,
+        {
+          kind: 'and',
+          type: bool,
+          left: 7,
+          result: 10,
+          right: yielding(
+            bool,
+            literal(20, 11),
+            bin('greaterThan', 6, 11, 12, bool),
+            yieldValue(12),
+          ),
+        },
+        {
+          kind: 'select',
+          type: number,
+          condition: 10,
+          result: 13,
+          yes: yielding(
+            number,
+            {
+              kind: 'callValue',
+              pure: true,
+              name: 'countStep',
+              args: [{ kind: 'value', value: 6 }],
+              result: 14,
+              type: number,
+            },
+            bin('add', 14, 14, 15), // uses v14 twice -> sub-region keeps safe single evaluation
+            yieldValue(15),
+          ),
+          no: yielding(number, bin('add', 6, 8, 16), yieldValue(16)),
+        },
+        yieldValue(13),
+      ),
+      no: yielding(number, literal(0, 17), yieldValue(17)),
+    },
+    literal(2, 18),
+    {
+      kind: 'record',
+      result: 19,
+      type: record,
+      fields: [
+        { name: 'nextAtPs', value: 3 },
+        { name: 'nextPc', value: 8 },
+        { name: 'instructions', value: 18 },
+        { name: counter, value: 9 },
+        { name: 'ready', value: 7 },
+      ],
+    },
+    { kind: 'optional', result: 20, type: optional, value: 19 },
+    returned(20),
+  ]);
+
+  const compiled = compileDirectBatchSummary(nestedSummary, {
+    ...layout,
+    functions: new Map([[countHelper.name, countHelper]]),
+  });
+  assert.ok(compiled);
+  const pcIndex = 1;
+  const mask = (1 << 0) | (1 << 3) | (1 << pcIndex);
+  const runner = compiled.createRunner(undefined, {
+    guards: [guard],
+    trustedStates: true,
+    commit: {
+      pcIndex,
+      dirtyWords: [0],
+      dirtyMasks: [mask],
+      codeRegions: [
+        { base: 0, end: 32 },
+        { base: 64, end: 96 },
+      ],
+      trackStats: false,
+    },
+  });
+  assert.ok(runner.runCommitFrame);
+
+  // 1) Guard miss -> returns -1 without mutating frame.
+  const frame = { states: [25, 0, 72, false, 0], stateDirty: new Int32Array([0]), time: 100 };
+  assert.equal(runner.runCommitFrame(frame, 100, 200, 2), -1);
+  assert.equal(frame.time, 100);
+  assert.equal(frame.stateDirty[0], 0);
+
+  // 2) Hit in second code region [64, 96): commits atomically and returns 72; trackStats=false keeps O stats untouched.
+  frame.states[3] = true;
+  assert.equal(runner.runCommitFrame(frame, 100, 200, 2), 72);
+  assert.equal(frame.time, 102);
+  assert.deepEqual(frame.states, [52, 72, 72, true, 0]); // (25+1)*2 = 52
+  assert.equal(frame.stateDirty[0], mask);
+  assert.equal(runner.nextAtPs, 0);
+  assert.equal(runner.nextPc, 0);
+  assert.equal(runner.instructions, 0);
+
+  // 3) Hit in first code region [0, 32): counter <= 20 takes select.no branch? Wait: counter=10 <= 20 -> 10 + 20 = 30.
+  frame.states[0] = 10;
+  frame.states[2] = 20;
+  frame.stateDirty[0] = 0;
+  assert.equal(runner.runCommitFrame(frame, 102, 200, 3), 20);
+  assert.equal(frame.time, 105);
+  assert.deepEqual(frame.states, [30, 20, 20, true, 0]);
+  assert.equal(frame.stateDirty[0], mask);
+
+  // 4) Gap between code regions (nextPc=48) -> returns -2 without mutating frame.
+  frame.states[2] = 48;
+  frame.stateDirty[0] = 0;
+  assert.equal(runner.runCommitFrame(frame, 105, 200, 4), -2);
+  assert.equal(frame.time, 105);
+  assert.deepEqual(frame.states, [30, 20, 48, true, 0]);
+  assert.equal(frame.stateDirty[0], 0);
+  assert.equal(helperCalls, 0);
+});

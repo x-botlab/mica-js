@@ -865,8 +865,9 @@ export class DirectJitSessionImpl implements DirectJitSession {
         return undefined;
       }
     }
+    let suspendedClosedRings: (readonly number[])[] = [];
     if (internalEntries) this.detachFusionsFor(pc);
-    else this.suspendFusionsFor(pc);
+    else suspendedClosedRings = this.suspendFusionsFor(pc);
     const normal = this.routes.get(pc);
     if (!normal) return undefined;
     const shadowSet = this.shadowOwners.get(pc);
@@ -1057,7 +1058,12 @@ export class DirectJitSessionImpl implements DirectJitSession {
       clearShadowTraces();
       this.syncWasmRoute(pc);
       if (!this.closed) {
-        this.tryAssembleFrom(pc);
+        for (const ringPcs of suspendedClosedRings) {
+          this.tryInstallClosedRingPcs(ringPcs);
+        }
+        if (!this.fusedRoutes.get(pc)?.closed) {
+          this.tryAssembleFrom(pc);
+        }
         if (!this.fusedRoutes.get(pc)?.closed) {
           for (const memberPc of this.dominantEdges.keys()) {
             if (
@@ -3220,13 +3226,65 @@ export class DirectJitSessionImpl implements DirectJitSession {
     this.fusionCounters.detaches++;
   }
 
-  private suspendFusionsFor(pc: number): void {
+  private suspendFusionsFor(pc: number): (readonly number[])[] {
     this.edgeProbes.get(pc)?.cancel();
+    const suspendedClosed: (readonly number[])[] = [];
+    const seen = new Set<FusedRoute>();
+    const suspendRoute = (route: FusedRoute): void => {
+      if (seen.has(route)) return;
+      seen.add(route);
+      if (route.closed) suspendedClosed.push(route.memberPcs);
+      this.detachFusion(route);
+    };
     const entryRoute = this.fusedRoutes.get(pc);
-    if (entryRoute !== undefined) this.detachFusion(entryRoute);
+    if (entryRoute !== undefined) suspendRoute(entryRoute);
     const deps = this.fusedDeps.get(pc);
-    if (deps === undefined) return;
-    for (const route of [...deps]) this.detachFusion(route);
+    if (deps !== undefined) {
+      for (const route of [...deps]) suspendRoute(route);
+    }
+    return suspendedClosed;
+  }
+
+  private tryInstallClosedRingPcs(pcs: readonly number[]): boolean {
+    if (pcs.length < 2 || this.activeFusionCount() >= MAX_FUSED_ROUTES) return false;
+    const entries: Instruction[] = [];
+    const normalHeads: ResidentStep[] = [];
+    for (let i = 0; i < pcs.length; i++) {
+      const p = pcs[i]!;
+      if (this.fusedRoutes.get(p)?.closed) return false;
+      if (this.dominantEdges.get(p) !== pcs[(i + 1) % pcs.length]) return false;
+      const entry = this.canMemberParticipate(p);
+      const normal = this.baseRoute(p);
+      if (entry === undefined || normal === undefined) return false;
+      entries.push(entry);
+      normalHeads.push(normal);
+    }
+    const compiled = this.compileOrReuseFusedChain(entries, normalHeads, true);
+    if (compiled === undefined) return false;
+    const normalByPc = new Map<number, ResidentStep>(pcs.map((p, idx) => [p, normalHeads[idx]!]));
+    for (const p of pcs) {
+      this.edgeProbes.get(p)?.cancel();
+      const prev = this.fusedRoutes.get(p);
+      if (prev !== undefined) this.detachFusion(prev);
+    }
+    if (this.activeFusionCount() >= MAX_FUSED_ROUTES) return false;
+    const memberPcs = compiled.entryPcs;
+    const normalMap = new Map<number, ResidentStep>(memberPcs.map((p) => [p, normalByPc.get(p)!]));
+    this.installFusedRoute(
+      {
+        id: compiled.id,
+        headPc: memberPcs[0]!,
+        entryPcs: memberPcs,
+        memberPcs,
+        closed: true,
+        normalHeads: normalMap,
+        step: compiled.step,
+        sourceSize: compiled.sourceSize,
+      },
+      compiled.reused,
+    );
+    this.tryExpandClosedRing(memberPcs[0]!);
+    return true;
   }
 
   private detachFusionsFor(pc: number): void {
