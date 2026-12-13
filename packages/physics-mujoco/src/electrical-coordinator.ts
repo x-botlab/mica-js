@@ -1,15 +1,26 @@
 import { Emitter } from '@mica-js/core/lifecycle';
 import { createRpc } from '@mica-js/core/rpc';
 import type { FusedDocument, Value } from '@mica-js/document/fused';
-import type {
-  HeadlessRuntimeOptions,
-  RuntimeDiagnostic,
-  RuntimeModelClient,
-  RuntimePinSample,
+import {
+  FusedRuntimeError,
+  type DebugContinueEvent,
+  type DebugStepResult,
+  type DebugStopEvent,
+  type DebugTargetDescriptor,
+  type HeadlessRuntimeOptions,
+  type IWorkbenchDebugService,
+  type RuntimeDiagnostic,
+  type RuntimeModelClient,
+  type RuntimePinSample,
 } from '@mica-js/sdk/fused';
 import type { PhysicsWorld, View3DPlacement } from '@mica-js/sdk/view3d';
+import { unwrapDebugRpcCall } from './debug-wire.js';
 import { electricalService, sampleSensors, supportsElectricalWorker } from './electrical-worker.js';
-import { scene3dPackageHostService, type IScene3DPackageHostService } from './worker-protocol.js';
+import {
+  scene3dDebugService,
+  scene3dPackageHostService,
+  type IScene3DPackageHostService,
+} from './worker-protocol.js';
 
 export interface Scene3DElectricalWorkerConnection {
   readonly port: MessagePort;
@@ -92,12 +103,30 @@ export async function createElectricalCoordinator(
     return undefined;
   }
   const diagnostics = new Emitter<RuntimeDiagnostic>();
+  const debugTargetsEmitter = new Emitter<readonly DebugTargetDescriptor[]>();
+  const debugStopEmitter = new Emitter<DebugStopEvent>();
+  const debugContinueEmitter = new Emitter<DebugContinueEvent>();
   const models = new Map<string, RuntimeModelClient>();
+  const workerByInstance = new Map<string, ReturnType<typeof spawn>>();
+  const debugInstanceSet = new Set<string>();
+  const targetsByWorker = new Map<object, readonly DebugTargetDescriptor[]>();
+  const inFlightSteps = new Set<(err: Error) => void>();
+  let allTargets: readonly DebugTargetDescriptor[] = Object.freeze([]);
+  let disposed = false;
   let tail: Promise<unknown> = Promise.resolve();
   const atBoundary = <T>(fn: () => Promise<T>): Promise<T> => {
     const next = tail.then(fn);
     tail = next.catch(() => undefined);
     return next;
+  };
+  const rebuildAllTargets = (): readonly DebugTargetDescriptor[] => {
+    const combined: DebugTargetDescriptor[] = [];
+    for (const worker of workers) {
+      const slice = targetsByWorker.get(worker);
+      if (slice !== undefined) combined.push(...slice);
+    }
+    allTargets = Object.freeze(combined);
+    return allTargets;
   };
   const spawn = (document: FusedDocument) => {
     const connection = transport.spawn();
@@ -142,24 +171,49 @@ export async function createElectricalCoordinator(
             ].flatMap((values) => [...values.values()].map((bytes) => bytes.buffer as ArrayBuffer))
           : [],
     });
-    proxy.onDidDiagnostic((entry) => diagnostics.fire(entry));
-    proxy.onDidModelEvent((entry) => options.onModelEvent?.(entry));
-    return {
+    const debugProxy = rpc.getProxy(scene3dDebugService);
+    const entry = {
       document,
       rpc,
       proxy,
+      debugProxy,
       ownedPlacements,
+      unsubs: [] as Array<() => void>,
       close() {
+        for (const unsub of this.unsubs.splice(0)) {
+          try {
+            unsub();
+          } catch {
+            // Endpoint may already be closed.
+          }
+        }
         rpc.dispose();
         connection.dispose();
       },
     };
+    entry.unsubs.push(
+      proxy.onDidDiagnostic((diag) => diagnostics.fire(diag)),
+      proxy.onDidModelEvent((ev) => options.onModelEvent?.(ev)),
+      debugProxy.onDidStop((stop) => {
+        if (!disposed) debugStopEmitter.fire(stop);
+      }),
+      debugProxy.onDidContinue((cont) => {
+        if (!disposed) debugContinueEmitter.fire(cont);
+      }),
+      debugProxy.onDidChangeTargets((next) => {
+        if (disposed) return;
+        targetsByWorker.set(entry, next);
+        debugTargetsEmitter.fire(rebuildAllTargets());
+      }),
+    );
+    return entry;
   };
   const workers: ReturnType<typeof spawn>[] = [];
   try {
     for (const document of docs) workers.push(spawn(document));
     await Promise.all(
-      workers.map(async ({ document, proxy, ownedPlacements }) => {
+      workers.map(async (worker) => {
+        const { document, proxy, ownedPlacements } = worker;
         const overrides = new Map(
           document.instances.flatMap(({ id }) => {
             const values = options.binaryOverrides?.get(id);
@@ -173,7 +227,7 @@ export async function createElectricalCoordinator(
                 ];
           }),
         );
-        const descriptors = await proxy.start({
+        const started = await proxy.start({
           document,
           placements: ownedPlacements,
           step: options.step,
@@ -186,7 +240,14 @@ export async function createElectricalCoordinator(
           binaryOverrides: overrides.size ? overrides : undefined,
           batchExecution: options.batchExecution,
         });
-        for (const { instanceId, methods, events } of descriptors) {
+        for (const { id } of document.instances) {
+          workerByInstance.set(id, worker);
+        }
+        targetsByWorker.set(worker, started.debugTargets);
+        for (const target of started.debugTargets) {
+          debugInstanceSet.add(target.instanceId);
+        }
+        for (const { instanceId, methods, events } of started.models) {
           models.set(instanceId, {
             methods: Object.fromEntries(
               methods.map((name) => [
@@ -199,9 +260,13 @@ export async function createElectricalCoordinator(
         }
       }),
     );
+    rebuildAllTargets();
   } catch (cause) {
     for (const worker of workers) worker.close();
     diagnostics.dispose();
+    debugTargetsEmitter.dispose();
+    debugStopEmitter.dispose();
+    debugContinueEmitter.dispose();
     throw cause;
   }
 
@@ -222,8 +287,101 @@ export async function createElectricalCoordinator(
       workers.map(({ proxy }, i) => proxy.feedback(snapshots[i]!, probe)),
     );
   };
+  const resolveDebugWorker = (instanceId: string) => {
+    if (disposed) {
+      throw new FusedRuntimeError('debug/disconnected', 'The runtime is disposed.', instanceId);
+    }
+    const worker = debugInstanceSet.has(instanceId) ? workerByInstance.get(instanceId) : undefined;
+    if (worker === undefined) {
+      throw new FusedRuntimeError(
+        'debug/unknown-target',
+        `Unknown debug target "${instanceId}".`,
+        instanceId,
+      );
+    }
+    return worker;
+  };
+  const routeDebugAtBoundary = <T>(
+    instanceId: string,
+    call: (worker: ReturnType<typeof spawn>) => Promise<T>,
+  ): Promise<T> => {
+    resolveDebugWorker(instanceId);
+    return atBoundary(() => {
+      const current = resolveDebugWorker(instanceId);
+      return unwrapDebugRpcCall(() => call(current));
+    });
+  };
+  const debugService: IWorkbenchDebugService = Object.freeze<IWorkbenchDebugService>({
+    getTargets: () => (disposed ? [] : allTargets),
+    onDidChangeTargets: debugTargetsEmitter.event,
+    onDidStop: debugStopEmitter.event,
+    onDidContinue: debugContinueEmitter.event,
+    setBreakpoints: (instanceId, breakpoints) =>
+      routeDebugAtBoundary(instanceId, (w) => w.debugProxy.setBreakpoints(instanceId, breakpoints)),
+    setExceptionBreakpoints: (instanceId, filters) =>
+      routeDebugAtBoundary(instanceId, (w) =>
+        w.debugProxy.setExceptionBreakpoints(instanceId, filters),
+      ),
+    pause: (instanceId) => routeDebugAtBoundary(instanceId, (w) => w.debugProxy.pause(instanceId)),
+    continue: (instanceId) =>
+      routeDebugAtBoundary(instanceId, (w) => w.debugProxy.continue(instanceId)),
+    stepInstruction: (instanceId, stepOptions) => {
+      const worker = resolveDebugWorker(instanceId);
+      return new Promise<DebugStepResult>((resolve, reject) => {
+        let settled = false;
+        const abort = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          inFlightSteps.delete(abort);
+          reject(err);
+        };
+        inFlightSteps.add(abort);
+        // Enter cleanly at a boundary, then release `atBoundary` so `coordinator.step` can advance.
+        atBoundary(async () => undefined)
+          .then(() => {
+            if (disposed) {
+              throw new FusedRuntimeError(
+                'debug/disconnected',
+                'The runtime is disposed.',
+                instanceId,
+              );
+            }
+            return unwrapDebugRpcCall(() =>
+              worker.debugProxy.stepInstruction(instanceId, stepOptions),
+            );
+          })
+          .then(
+            (res) => {
+              if (settled) return;
+              settled = true;
+              inFlightSteps.delete(abort);
+              resolve(res);
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              inFlightSteps.delete(abort);
+              reject(err);
+            },
+          );
+      });
+    },
+    reset: (instanceId, resetOptions) =>
+      routeDebugAtBoundary(instanceId, (w) => w.debugProxy.reset(instanceId, resetOptions)),
+    getExecutionState: (instanceId) =>
+      routeDebugAtBoundary(instanceId, (w) => w.debugProxy.getExecutionState(instanceId)),
+    readRegisters: (instanceId, groupId) =>
+      routeDebugAtBoundary(instanceId, (w) => w.debugProxy.readRegisters(instanceId, groupId)),
+    readMemory: (instanceId, addressSpace, address, length) =>
+      routeDebugAtBoundary(instanceId, (w) =>
+        w.debugProxy.readMemory(instanceId, addressSpace, address, length),
+      ),
+    disassemble: (instanceId, address, count) =>
+      routeDebugAtBoundary(instanceId, (w) => w.debugProxy.disassemble(instanceId, address, count)),
+  });
   return {
     onDidReportDiagnostic: diagnostics.event,
+    debug: debugService,
     getModel(instanceId: string) {
       const model = models.get(instanceId);
       if (model === undefined) throw new Error(`No live model for instance "${instanceId}"`);
@@ -281,14 +439,28 @@ export async function createElectricalCoordinator(
         );
         faulted = false;
       }),
-    dispose: () =>
-      atBoundary(async () => {
+    dispose: () => {
+      const hadTargets = allTargets.length > 0;
+      disposed = true;
+      for (const abort of [...inFlightSteps]) {
+        abort(new FusedRuntimeError('debug/disconnected', 'The runtime is disposed.'));
+      }
+      inFlightSteps.clear();
+      return atBoundary(async () => {
         const results = await Promise.allSettled(workers.map(({ proxy }) => proxy.dispose()));
         for (const worker of workers) worker.close();
+        if (hadTargets) {
+          allTargets = Object.freeze([]);
+          debugTargetsEmitter.fire(allTargets);
+        }
         diagnostics.dispose();
+        debugTargetsEmitter.dispose();
+        debugStopEmitter.dispose();
+        debugContinueEmitter.dispose();
         physics.dispose?.();
         const failed = results.find((result) => result.status === 'rejected');
         if (failed !== undefined) throw failed.reason;
-      }),
+      });
+    },
   };
 }

@@ -51,7 +51,7 @@ it('sends feedback to a slow board before its reply and uses motor commands on t
           async start(request) {
             id = request.document.instances[0]!.id;
             boardSteps.set(id, []);
-            return [];
+            return { models: [], debugTargets: [] };
           },
           async advance(by) {
             boardSteps.get(id)!.push(by);

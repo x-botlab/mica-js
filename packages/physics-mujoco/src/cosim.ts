@@ -11,6 +11,7 @@ import {
   createHeadlessRuntime,
   type HeadlessRuntime,
   type HeadlessRuntimeOptions,
+  type IWorkbenchDebugService,
   type ResourceResolver,
   type RuntimeModelClient,
 } from '@mica-js/sdk/fused';
@@ -78,10 +79,12 @@ export interface Scene3DCoSimulationOptions {
   readonly onModelEvent?: HeadlessRuntimeOptions['onModelEvent'];
   readonly onDiagnostic?: HeadlessRuntimeOptions['onDiagnostic'];
   readonly batchExecution?: boolean;
+  readonly isExternallyRunning?: () => boolean;
 }
 
 export interface Scene3DCoSimulation<R = HeadlessRuntime> {
   readonly runtime: R;
+  readonly debug: IWorkbenchDebugService;
   readonly stepMs: number;
   readonly world: PhysicsWorld;
   readonly bodyOrder: readonly Scene3DBodyRef[];
@@ -282,6 +285,9 @@ export async function createScene3DCoSimulation(
         ...(options.onModelEvent === undefined ? {} : { onModelEvent: options.onModelEvent }),
         ...(options.onDiagnostic === undefined ? {} : { onDiagnostic: options.onDiagnostic }),
         ...(options.batchExecution === undefined ? {} : { batchExecution: options.batchExecution }),
+        ...(options.isExternallyRunning === undefined
+          ? {}
+          : { isExternallyRunning: options.isExternallyRunning }),
         physics: {
           getBridge(instanceId) {
             const placement = placements.get(instanceId);
@@ -416,6 +422,7 @@ export async function createScene3DCoSimulation(
 
     return {
       runtime,
+      debug: parallel !== undefined ? parallel.debug : (runtime as HeadlessRuntime).debug,
       stepMs: config.stepMs,
       world,
       bodyOrder,

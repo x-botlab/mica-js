@@ -6,15 +6,20 @@ import {
   DEFAULT_SCENE_3D_PHYSICS_ACCURACY,
   type Scene3DDocument,
 } from '@mica-js/document/scene-3d';
-import type {
-  DiskReader,
-  DiskWriter,
-  ModelEvent,
-  ProgramArtifact,
-  ProgramSources,
-  ResourceResolver,
-  RuntimeModelClient,
-  RuntimeModelEvent,
+import {
+  FusedRuntimeError,
+  type DebugContinueEvent,
+  type DebugStopEvent,
+  type DebugTargetDescriptor,
+  type DiskReader,
+  type DiskWriter,
+  type IWorkbenchDebugService,
+  type ModelEvent,
+  type ProgramArtifact,
+  type ProgramSources,
+  type ResourceResolver,
+  type RuntimeModelClient,
+  type RuntimeModelEvent,
 } from '@mica-js/sdk/fused';
 import type {
   PhysicsExternalWrench,
@@ -30,11 +35,13 @@ import {
   type Scene3DElectricalSnapshot,
   type Scene3DTimeLimitEvent,
 } from './cosim.js';
+import { transferDebugResult, unwrapDebugRpcCall, wrapDebugRpcCall } from './debug-wire.js';
 import type { Scene3DElectricalWorkerConnection } from './electrical-coordinator.js';
 import { connectElectricalWorker } from './electrical-worker.js';
 import { createMujocoPhysicsEngine } from './engine.js';
 import {
   scene3dCosimService,
+  scene3dDebugService,
   scene3dPackageHostService,
   type IScene3DCosimService,
   type IScene3DPackageHostService,
@@ -92,6 +99,7 @@ export interface Scene3DCosimWorkerClientOptions {
 export interface Scene3DCosimWorkerClient {
   readonly bodyOrder: readonly Scene3DBodyRef[];
   readonly initialFrame: PhysicsWorldPoseFrame;
+  readonly debug: IWorkbenchDebugService;
   readonly onDidPoseFrame: Event<PhysicsWorldPoseFrame>;
   readonly onDidElectricalSnapshot: Event<Scene3DElectricalSnapshot>;
   readonly onDidSensorDebugSnapshot: Event<PhysicsSensorDebugSnapshot>;
@@ -257,16 +265,23 @@ export function attachScene3DCosimWorker(
   const modelEventEmitter = new Emitter<RuntimeModelEvent>();
   const limitEmitter = new Emitter<Scene3DTimeLimitEvent>();
   const faultEmitter = new Emitter<Scene3DCosimWorkerFault>();
+  const debugTargetsEmitter = new Emitter<readonly DebugTargetDescriptor[]>();
+  const debugStopEmitter = new Emitter<DebugStopEvent>();
+  const debugContinueEmitter = new Emitter<DebugContinueEvent>();
 
   let cosim: Awaited<ReturnType<typeof createScene3DCoSimulation>> | undefined;
   let poseSub: { dispose(): void } | undefined;
   let electricalSub: { dispose(): void } | undefined;
   let sensorDebugSub: { dispose(): void } | undefined;
+  let debugSubs: Array<{ dispose(): void }> = [];
   let stepMs = 1;
   let fast = false;
   let timeScale = 1;
   let running = false;
   let stepping = false;
+  let stepPumpCount = 0;
+  let stepPumpCancelled = false;
+  const stepPumps = new Set<Promise<void>>();
   let pumpPromise: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let accumulatorMs = 0;
@@ -275,12 +290,16 @@ export function attachScene3DCosimWorker(
 
   const stopLoop = async () => {
     running = false;
+    stepPumpCancelled = true;
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
     }
     if (pumpPromise !== undefined) {
       await pumpPromise;
+    }
+    if (stepPumps.size > 0) {
+      await Promise.all([...stepPumps]);
     }
   };
 
@@ -329,6 +348,7 @@ export function attachScene3DCosimWorker(
     electricalSub = undefined;
     sensorDebugSub?.dispose();
     sensorDebugSub = undefined;
+    for (const sub of debugSubs.splice(0)) sub.dispose();
     const current = cosim;
     cosim = undefined;
     await current?.dispose();
@@ -389,6 +409,7 @@ export function attachScene3DCosimWorker(
               }
             : {}),
           ...(binaryOverrides === undefined ? {} : { binaryOverrides }),
+          isExternallyRunning: () => running || stepPumpCount > 0,
           onModelEvent: (event) => modelEventEmitter.fire(event),
         },
         options.spawnElectricalWorker === undefined
@@ -409,6 +430,12 @@ export function attachScene3DCosimWorker(
       poseSub = next.onDidPoseFrame((frame) => poseEmitter.fire(frame));
       electricalSub = next.onDidElectricalSnapshot((snap) => electricalEmitter.fire(snap));
       sensorDebugSub = next.onDidSensorDebugSnapshot((snap) => sensorDebugEmitter.fire(snap));
+      for (const sub of debugSubs.splice(0)) sub.dispose();
+      debugSubs = [
+        next.debug.onDidChangeTargets((targets) => debugTargetsEmitter.fire(targets)),
+        next.debug.onDidStop((stop) => debugStopEmitter.fire(stop)),
+        next.debug.onDidContinue((cont) => debugContinueEmitter.fire(cont)),
+      ];
 
       const models = request.document.instances.map(({ id }) => {
         const client = next.getModel(id);
@@ -428,6 +455,7 @@ export function attachScene3DCosimWorker(
       return {
         bodyOrder: next.bodyOrder,
         models,
+        debugTargets: next.debug.getTargets(),
         initialFrame,
       };
     },
@@ -489,6 +517,9 @@ export function attachScene3DCosimWorker(
       modelEventEmitter.dispose();
       limitEmitter.dispose();
       faultEmitter.dispose();
+      debugTargetsEmitter.dispose();
+      debugStopEmitter.dispose();
+      debugContinueEmitter.dispose();
     },
     onDidReachTimeLimit: (listener) => {
       const sub = limitEmitter.event(listener);
@@ -554,18 +585,112 @@ export function attachScene3DCosimWorker(
     },
   );
 
+  const requireCosimDebug = (): IWorkbenchDebugService => {
+    if (disposed || cosim === undefined) {
+      throw new FusedRuntimeError('debug/disconnected', 'Co-simulation is not active.');
+    }
+    return cosim.debug;
+  };
+  const debugReg = rpc.register(
+    scene3dDebugService,
+    {
+      getTargets: () => (disposed || cosim === undefined ? [] : cosim.debug.getTargets()),
+      setBreakpoints: (instanceId, breakpoints) =>
+        wrapDebugRpcCall(() => requireCosimDebug().setBreakpoints(instanceId, breakpoints)),
+      setExceptionBreakpoints: (instanceId, filters) =>
+        wrapDebugRpcCall(() => requireCosimDebug().setExceptionBreakpoints(instanceId, filters)),
+      pause: (instanceId) => wrapDebugRpcCall(() => requireCosimDebug().pause(instanceId)),
+      continue: (instanceId) => wrapDebugRpcCall(() => requireCosimDebug().continue(instanceId)),
+      stepInstruction: (instanceId, stepOptions) =>
+        wrapDebugRpcCall(async () => {
+          const current = requireCosimDebug();
+          const activeCosim = cosim;
+          const driveWhilePaused =
+            !running && activeCosim !== undefined && !activeCosim.timeLimitReached;
+          if (driveWhilePaused) {
+            stepPumpCancelled = false;
+          }
+          stepPumpCount += 1;
+          let settled = false;
+          const pending = current.stepInstruction(instanceId, stepOptions).finally(() => {
+            settled = true;
+            stepPumpCount = Math.max(0, stepPumpCount - 1);
+          });
+          if (driveWhilePaused) {
+            const drive = (async () => {
+              await Promise.resolve();
+              while (
+                !settled &&
+                !stepPumpCancelled &&
+                !running &&
+                !disposed &&
+                cosim === activeCosim &&
+                !activeCosim.timeLimitReached
+              ) {
+                await activeCosim.step(false);
+                if (
+                  !settled &&
+                  !stepPumpCancelled &&
+                  !running &&
+                  !disposed &&
+                  cosim === activeCosim &&
+                  !activeCosim.timeLimitReached
+                ) {
+                  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+                }
+              }
+            })();
+            const trackedDrive = drive.finally(() => {
+              stepPumps.delete(trackedDrive);
+            });
+            stepPumps.add(trackedDrive);
+          }
+          return await pending;
+        }),
+      reset: (instanceId, resetOptions) =>
+        wrapDebugRpcCall(() => requireCosimDebug().reset(instanceId, resetOptions)),
+      getExecutionState: (instanceId) =>
+        wrapDebugRpcCall(() => requireCosimDebug().getExecutionState(instanceId)),
+      readRegisters: (instanceId, groupId) =>
+        wrapDebugRpcCall(() => requireCosimDebug().readRegisters(instanceId, groupId)),
+      readMemory: (instanceId, addressSpace, address, length) =>
+        wrapDebugRpcCall(() =>
+          requireCosimDebug().readMemory(instanceId, addressSpace, address, length),
+        ),
+      disassemble: (instanceId, address, count) =>
+        wrapDebugRpcCall(() => requireCosimDebug().disassemble(instanceId, address, count)),
+      onDidChangeTargets: (listener) => {
+        const sub = debugTargetsEmitter.event(listener);
+        return () => sub.dispose();
+      },
+      onDidStop: (listener) => {
+        const sub = debugStopEmitter.event(listener);
+        return () => sub.dispose();
+      },
+      onDidContinue: (listener) => {
+        const sub = debugContinueEmitter.event(listener);
+        return () => sub.dispose();
+      },
+    },
+    { transfer: transferDebugResult },
+  );
+
   return () => {
     disposed = true;
     void serialize(teardownCosim)().catch((cause) =>
       console.error('Scene3D teardown failed', cause),
     );
     reg.dispose();
+    debugReg.dispose();
     poseEmitter.dispose();
     electricalEmitter.dispose();
     sensorDebugEmitter.dispose();
     modelEventEmitter.dispose();
     limitEmitter.dispose();
     faultEmitter.dispose();
+    debugTargetsEmitter.dispose();
+    debugStopEmitter.dispose();
+    debugContinueEmitter.dispose();
     rpc.dispose();
   };
 }
@@ -667,10 +792,15 @@ export async function createScene3DCosimWorkerClient(
       return transfers;
     },
   });
+  const debugProxy = rpc.getProxy(scene3dDebugService);
   const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
   const electricalEmitter = new Emitter<Scene3DElectricalSnapshot>();
   const sensorDebugEmitter = new Emitter<PhysicsSensorDebugSnapshot>();
   const faultEmitter = new Emitter<Scene3DCosimWorkerFault>();
+  const debugTargetsEmitter = new Emitter<readonly DebugTargetDescriptor[]>();
+  const debugStopEmitter = new Emitter<DebugStopEvent>();
+  const debugContinueEmitter = new Emitter<DebugContinueEvent>();
+  let currentDebugTargets: readonly DebugTargetDescriptor[] = Object.freeze([]);
   const eventEmitters = new Map<string, Map<string, Emitter<ModelEvent<Value>>>>();
   const limitEmitter = new Emitter<Scene3DTimeLimitEvent>();
   let reachedLimit: Scene3DTimeLimitEvent | undefined;
@@ -690,6 +820,12 @@ export async function createScene3DCosimWorkerClient(
   const modelUnsub = proxy.onDidModelEvent((entry) => {
     eventEmitters.get(entry.instanceId)?.get(entry.event)?.fire(entry.payload);
   });
+  const debugTargetsUnsub = debugProxy.onDidChangeTargets((targets) => {
+    currentDebugTargets = targets;
+    debugTargetsEmitter.fire(targets);
+  });
+  const debugStopUnsub = debugProxy.onDidStop((stop) => debugStopEmitter.fire(stop));
+  const debugContinueUnsub = debugProxy.onDidContinue((cont) => debugContinueEmitter.fire(cont));
 
   const serializedBinaryOverrides: Scene3DWorkerBinaryOverride[] = [];
   if (options.binaryOverrides !== undefined) {
@@ -736,11 +872,49 @@ export async function createScene3DCosimWorkerClient(
       models.set(descriptor.instanceId, { methods, events });
     }
 
+    currentDebugTargets = started.debugTargets;
     let disposed = false;
+
+    const callDebug = <T>(instanceId: string | undefined, fn: () => Promise<T>): Promise<T> => {
+      if (disposed) {
+        return Promise.reject(
+          new FusedRuntimeError('debug/disconnected', 'The runtime is disposed.', instanceId),
+        );
+      }
+      return unwrapDebugRpcCall(fn);
+    };
+
+    const debugService: IWorkbenchDebugService = Object.freeze<IWorkbenchDebugService>({
+      getTargets: () => (disposed ? [] : currentDebugTargets),
+      onDidChangeTargets: debugTargetsEmitter.event,
+      onDidStop: debugStopEmitter.event,
+      onDidContinue: debugContinueEmitter.event,
+      setBreakpoints: (instanceId, breakpoints) =>
+        callDebug(instanceId, () => debugProxy.setBreakpoints(instanceId, breakpoints)),
+      setExceptionBreakpoints: (instanceId, filters) =>
+        callDebug(instanceId, () => debugProxy.setExceptionBreakpoints(instanceId, filters)),
+      pause: (instanceId) => callDebug(instanceId, () => debugProxy.pause(instanceId)),
+      continue: (instanceId) => callDebug(instanceId, () => debugProxy.continue(instanceId)),
+      stepInstruction: (instanceId, stepOptions) =>
+        callDebug(instanceId, () => debugProxy.stepInstruction(instanceId, stepOptions)),
+      reset: (instanceId, resetOptions) =>
+        callDebug(instanceId, () => debugProxy.reset(instanceId, resetOptions)),
+      getExecutionState: (instanceId) =>
+        callDebug(instanceId, () => debugProxy.getExecutionState(instanceId)),
+      readRegisters: (instanceId, groupId) =>
+        callDebug(instanceId, () => debugProxy.readRegisters(instanceId, groupId)),
+      readMemory: (instanceId, addressSpace, address, length) =>
+        callDebug(instanceId, () =>
+          debugProxy.readMemory(instanceId, addressSpace, address, length),
+        ),
+      disassemble: (instanceId, address, count) =>
+        callDebug(instanceId, () => debugProxy.disassemble(instanceId, address, count)),
+    });
 
     return {
       bodyOrder: started.bodyOrder,
       initialFrame: started.initialFrame,
+      debug: debugService,
       onDidPoseFrame(listener, thisArgs, disposables) {
         const sub = poseEmitter.event(listener, thisArgs, disposables);
         if (!disposed && reachedLimit && latestPose) listener.call(thisArgs, latestPose);
@@ -784,7 +958,9 @@ export async function createScene3DCosimWorkerClient(
       },
       async dispose() {
         if (disposed) return;
+        const hadTargets = currentDebugTargets.length > 0;
         disposed = true;
+        currentDebugTargets = Object.freeze([]);
         try {
           await proxy.dispose();
         } catch {
@@ -795,6 +971,13 @@ export async function createScene3DCosimWorkerClient(
           sensorDebugUnsub();
           faultUnsub();
           limitUnsub();
+          debugTargetsUnsub();
+          debugStopUnsub();
+          debugContinueUnsub();
+          if (hadTargets) debugTargetsEmitter.fire(currentDebugTargets);
+          debugTargetsEmitter.dispose();
+          debugStopEmitter.dispose();
+          debugContinueEmitter.dispose();
           limitEmitter.dispose();
           modelUnsub();
           hostReg.dispose();
@@ -816,6 +999,12 @@ export async function createScene3DCosimWorkerClient(
     sensorDebugUnsub();
     faultUnsub();
     limitUnsub();
+    debugTargetsUnsub();
+    debugStopUnsub();
+    debugContinueUnsub();
+    debugTargetsEmitter.dispose();
+    debugStopEmitter.dispose();
+    debugContinueEmitter.dispose();
     limitEmitter.dispose();
     modelUnsub();
     hostReg.dispose();

@@ -11,8 +11,10 @@ export {
 } from './cosim.js';
 export {
   scene3dCosimService,
+  scene3dDebugService,
   scene3dPackageHostService,
   type IScene3DCosimService,
+  type IScene3DDebugService,
   type IScene3DPackageHostService,
   type Scene3DCosimWorkerFault,
   type Scene3DCosimWorkerStartRequest,
