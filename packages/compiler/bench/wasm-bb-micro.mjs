@@ -145,7 +145,7 @@ function makeSubsBneSteps({ subsPc, bnePc, loopTargetPc, fallthroughPc, cyclePs 
   ];
 }
 
-function benchWorkload(name, input, totalIterations, setup) {
+function benchWorkload(name, input, totalIterations, setup, { selfLoop = false } = {}) {
   const layout = computeWasmBlockMemoryLayout({
     coreCount: 1,
     states: [
@@ -158,14 +158,17 @@ function benchWorkload(name, input, totalIterations, setup) {
       { name: 'd1', kind: 'f64' },
       { name: 'd2', kind: 'f64' },
     ],
-    memories: [{ name: 'ram', byteLength: 64 * 1024 }],
+    memories: [
+      { name: 'ram', byteLength: 64 * 1024 },
+      { name: 'vfp', byteLength: 256 },
+    ],
   });
 
   const opt = optimizeWasmBasicBlock(input);
   assert.equal(opt.ok, true);
 
   const backing = createWasmBlockMemoryBacking(layout);
-  const session = createWasmBlockSession(backing);
+  const session = createWasmBlockSession(backing, { selfLoop });
   session.compileAndRegisterBlock(input);
 
   const runOnce = () => {
@@ -318,4 +321,135 @@ const m3 = benchWorkload(
   },
 );
 
-assert.ok(m1 > 0 && m2 > 0 && m3 > 0);
+const vmlaVfp = makeStepBuilder();
+const vd0 = vmlaVfp.load('loadF64le', 'vfp', vmlaVfp.cNum(0));
+const vd1 = vmlaVfp.load('loadF64le', 'vfp', vmlaVfp.cNum(8));
+const vd2 = vmlaVfp.load('loadF64le', 'vfp', vmlaVfp.cNum(16));
+vmlaVfp.store(
+  'storeF64le',
+  'vfp',
+  vmlaVfp.cNum(0),
+  vmlaVfp.bin('add', vd0, vmlaVfp.bin('multiply', vd1, vd2)),
+);
+vmlaVfp.elapse(vmlaVfp.cNum(4000));
+
+const vfpLoopInput = {
+  entryPc: 0x400,
+  fallthroughPc: 0x406,
+  pcState: 'pc',
+  steps: [
+    { pc: 0x400, body: vmlaVfp.finish() },
+    ...makeSubsBneSteps({
+      subsPc: 0x402,
+      bnePc: 0x404,
+      loopTargetPc: 0x400,
+      fallthroughPc: 0x406,
+    }),
+  ],
+};
+
+const setupVfp = (backing) => {
+  const vfp = backing.guestMemories.get('vfp');
+  const view = new DataView(vfp.buffer, vfp.byteOffset, vfp.byteLength);
+  view.setFloat64(0, 1.0, true);
+  view.setFloat64(8, 0.25, true);
+  view.setFloat64(16, 0.5, true);
+};
+
+const m4 = benchWorkload(
+  'vmla_f64_vfp_mem_subs_bne (selfLoop=0)',
+  vfpLoopInput,
+  1_066_667,
+  setupVfp,
+  {
+    selfLoop: false,
+  },
+);
+
+const m1Loop = benchWorkload(
+  'subs_bne (selfLoop=1)',
+  {
+    entryPc: 0x100,
+    fallthroughPc: 0x104,
+    pcState: 'pc',
+    steps: makeSubsBneSteps({
+      subsPc: 0x100,
+      bnePc: 0x102,
+      loopTargetPc: 0x100,
+      fallthroughPc: 0x104,
+    }),
+  },
+  1_600_000,
+  () => {},
+  { selfLoop: true },
+);
+
+const m2Loop = benchWorkload(
+  'vmla_f64_reg_subs_bne (selfLoop=1)',
+  {
+    entryPc: 0x200,
+    fallthroughPc: 0x206,
+    pcState: 'pc',
+    steps: [
+      { pc: 0x200, body: vmlaReg.finish() },
+      ...makeSubsBneSteps({
+        subsPc: 0x202,
+        bnePc: 0x204,
+        loopTargetPc: 0x200,
+        fallthroughPc: 0x206,
+      }),
+    ],
+  },
+  1_066_667,
+  (backing) => {
+    backing.writeState('d0', 1.0);
+    backing.writeState('d1', 0.25);
+    backing.writeState('d2', 0.5);
+  },
+  { selfLoop: true },
+);
+
+const m3Loop = benchWorkload(
+  'vldr_vmla_vstr_subs_bne (selfLoop=1)',
+  {
+    entryPc: 0x300,
+    fallthroughPc: 0x30a,
+    pcState: 'pc',
+    steps: [
+      { pc: 0x300, body: vldrStep.finish() },
+      { pc: 0x302, body: vmlaMemStep.finish() },
+      { pc: 0x304, body: vstrStep.finish() },
+      ...makeSubsBneSteps({
+        subsPc: 0x306,
+        bnePc: 0x308,
+        loopTargetPc: 0x300,
+        fallthroughPc: 0x30a,
+      }),
+    ],
+  },
+  640_000,
+  (backing) => {
+    const ram = backing.guestMemories.get('ram');
+    new DataView(ram.buffer, ram.byteOffset, ram.byteLength).setFloat64(64, 0.25, true);
+    backing.writeState('r1', 64);
+    backing.writeState('r2', 128);
+    backing.writeState('d0', 1.0);
+    backing.writeState('d1', 0);
+    backing.writeState('d2', 0.5);
+  },
+  { selfLoop: true },
+);
+
+const m4Loop = benchWorkload(
+  'vmla_f64_vfp_mem_subs_bne (selfLoop=1)',
+  vfpLoopInput,
+  1_066_667,
+  setupVfp,
+  {
+    selfLoop: true,
+  },
+);
+
+assert.ok(
+  m1 > 0 && m2 > 0 && m3 > 0 && m4 > 0 && m1Loop > 0 && m2Loop > 0 && m3Loop > 0 && m4Loop > 0,
+);

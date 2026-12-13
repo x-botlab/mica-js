@@ -524,7 +524,7 @@ class BoardRuntime implements Board {
             }
           }
           const layout = computeWasmBlockMemoryLayout({
-            coreCount: Math.max(1, this.instances.length),
+            coreCount: Math.max(8, this.instances.length),
             states: stateSpecs,
             memories: memorySpecs,
           });

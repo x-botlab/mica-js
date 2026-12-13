@@ -1,8 +1,13 @@
-import { createDeviceBuilder, types, type JitInstructionBuilder } from '@mica-js/device-model';
+import {
+  createDeviceBuilder,
+  createJitBlockBuilder,
+  types,
+  type JitInstructionBuilder,
+} from '@mica-js/device-model';
 import type { WasmBlockMemoryBacking } from '@mica-js/compiler';
 import { describe, expect, it } from 'vitest';
 import { createBoard, createDeviceLibrary } from '../runtime';
-import type { JitTranslate } from '../types';
+import type { DeviceDebugAccess, JitTranslate, JitWasmBlockProvider } from '../types';
 
 interface WasmBlockRuntimeView {
   readonly wasmBlockJit: boolean;
@@ -132,5 +137,184 @@ describe('wasmBlockJit shared WebAssembly.Memory backing in BoardRuntime', () =>
         { execution: 'throughput', wasmBlockJit: 'yes' as unknown as boolean },
       ),
     ).toThrow(/wasmBlockJit/);
+  });
+
+  it('executes solo JitWasmBlockProvider across multiple windows with bit-exact precise parity', () => {
+    const builder = createDeviceBuilder({ name: 'WasmBbSoloMcu' });
+    for (const [name, initial] of [
+      ['pc', 0],
+      ['taggedPc', 0],
+      ['r0', 50],
+      ['readyAtPs', 0],
+      ['readyRemainder', 0],
+      ['cyclePs', 4000],
+      ['runnableMask', 1],
+      ['wakeMask', 0],
+      ['resetRequest', 0],
+      ['lastCore', 0],
+      ['eventAtPs', Number.MAX_SAFE_INTEGER - 100],
+    ] as const) {
+      builder.state({ name, type: types.number, initial });
+    }
+    for (const name of ['reschedule', 'resetHeld', 'padsChanged', 'irqDirty'] as const) {
+      builder.state({ name, type: types.bool, initial: false });
+    }
+    builder.memory({ name: 'code', length: 4096 });
+    builder.memory({ name: 'sram', length: 4096, public: true });
+    const model = builder.finish();
+
+    const makeStep1 = () => {
+      const bb = createJitBlockBuilder();
+      bb.instruction({ pc: 0, nextPc: 2 }, (b) => {
+        b.store32le('sram', 0, b.add(b.load32le('sram', 0), b.constant(types.number, 1)));
+        b.writeState(
+          'r0',
+          b.subtract(b.readState('r0', types.number), b.constant(types.number, 1)),
+        );
+        b.writeState('pc', b.constant(types.number, 2));
+        b.elapse(4000);
+      });
+      return bb.finish().instructions[0]!.body;
+    };
+    const makeStep2 = () => {
+      const bb = createJitBlockBuilder();
+      bb.instruction({ pc: 2, nextPc: 4 }, (b) => {
+        b.if(
+          b.notEqual(types.number, b.readState('r0', types.number), b.constant(types.number, 0)),
+          (t) => t.writeState('pc', t.constant(types.number, 0)),
+          (f) => f.writeState('pc', f.constant(types.number, 4)),
+        );
+        b.elapse(4000);
+      });
+      return bb.finish().instructions[0]!.body;
+    };
+    const step1Body = makeStep1();
+    const step2Body = makeStep2();
+
+    const wasmBlocks: JitWasmBlockProvider = {
+      cores: [
+        {
+          coreIndex: 0,
+          runnableBit: 0,
+          pcState: 'pc',
+          taggedPcState: 'taggedPc',
+          readyAtPsState: 'readyAtPs',
+          readyRemainderState: 'readyRemainder',
+          cyclePsState: 'cyclePs',
+          irqDirtyState: 'irqDirty',
+          syncStates: ['r0', 'pc'],
+          u32States: ['r0', 'pc'],
+          writableCodeMemories: ['sram'],
+        },
+      ],
+      runnableMaskState: 'runnableMask',
+      wakeMaskState: 'wakeMask',
+      rescheduleState: 'reschedule',
+      resetRequestState: 'resetRequest',
+      resetHeldState: 'resetHeld',
+      padsChangedState: 'padsChanged',
+      eventAtPsState: 'eventAtPs',
+      lastCoreState: 'lastCore',
+      faultRedirectPc: 4,
+      decodeActivePc: (jitPc) =>
+        jitPc >= 0 && jitPc < 4 ? { coreIndex: 0, guestPc: jitPc, codeMemory: 'code' } : undefined,
+      encodeActivePc: (_core, guestPc) => ({ taggedPc: guestPc, jitPc: guestPc }),
+      translateBlock: ({ guestPc }) =>
+        guestPc === 0
+          ? {
+              entryPc: 0,
+              fallthroughPc: 4,
+              pcState: 'pc',
+              steps: [
+                { pc: 0, cycles: 1, body: step1Body },
+                { pc: 2, cycles: 1, body: step2Body },
+              ],
+            }
+          : undefined,
+    };
+
+    const runWith = (options: Parameters<typeof createBoard>[2]) => {
+      let debug!: DeviceDebugAccess;
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model,
+          create(ctx) {
+            debug = ctx.debug!;
+            const jit = ctx.attachJit({
+              entry: 'cpu',
+              code: 'code',
+              pc: 'pc',
+              wasmBlocks,
+              translate: ((input, block) => {
+                if (input.pc === 0) {
+                  block.instruction({ pc: 0, nextPc: 2 }, (b) => {
+                    b.store32le(
+                      'sram',
+                      0,
+                      b.add(b.load32le('sram', 0), b.constant(types.number, 1)),
+                    );
+                    b.writeState(
+                      'r0',
+                      b.subtract(b.readState('r0', types.number), b.constant(types.number, 1)),
+                    );
+                    b.elapse(4000);
+                  });
+                } else if (input.pc === 2) {
+                  block.instruction({ pc: 2, nextPc: 4 }, (b) => {
+                    b.if(
+                      b.notEqual(
+                        types.number,
+                        b.readState('r0', types.number),
+                        b.constant(types.number, 0),
+                      ),
+                      (t) => t.writeState('pc', t.constant(types.number, 0)),
+                    );
+                    b.elapse(4000);
+                  });
+                } else {
+                  block.instruction({ pc: 4, nextPc: 4 }, (b) => {
+                    b.elapse(4000);
+                  });
+                }
+                return block.finish();
+              }) as JitTranslate,
+            });
+            ctx.loadBytes('code', new Uint8Array(4096));
+            return { sync() {}, dispose: () => jit.dispose() };
+          },
+        },
+      ]);
+      const board = createBoard(lib, { instances: [{ id: 'u1', type: 'mcu' }], nets: [] }, options);
+      try {
+        board.runUntil(100_000);
+        const mid = {
+          time: board.time,
+          r0: debug.readState('r0'),
+          pc: debug.readState('pc'),
+          sram0: new DataView(debug.readMemory('sram', 0, 4).buffer).getUint32(0, true),
+        };
+        board.runUntil(500_000);
+        const end = {
+          time: board.time,
+          r0: debug.readState('r0'),
+          pc: debug.readState('pc'),
+          sram0: new DataView(debug.readMemory('sram', 0, 4).buffer).getUint32(0, true),
+        };
+        return { mid, end };
+      } finally {
+        board.dispose();
+      }
+    };
+
+    const ref = runWith({ execution: 'precise' });
+    const fast = runWith({ execution: 'throughput', wasmBlockJit: true, wasmBlockSelfLoop: true });
+    expect(fast).toEqual(ref);
+    expect(fast.mid.r0).toBe(37); // 100_000 / 8000 = 12.5 iters -> 12 complete iters (96_000) + 13th step 1 (100_000)
+    expect(fast.mid.pc).toBe(2);
+    expect(fast.mid.sram0).toBe(13);
+    expect(fast.end.r0).toBe(0);
+    expect(fast.end.pc).toBe(4);
+    expect(fast.end.sram0).toBe(50);
   });
 });

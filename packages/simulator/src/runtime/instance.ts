@@ -2208,6 +2208,7 @@ export class Instance {
       'shareDirectArtifacts',
       'translationIdentity',
       'directTier',
+      'wasmBlocks',
       'debug',
       'translate',
     ]);
@@ -2223,6 +2224,15 @@ export class Instance {
       typeof options.translate !== 'function'
     )
       throw this.board.error('INVALID_BINDING', 'Invalid JIT binding', this);
+    if (Object.hasOwn(options, 'wasmBlocks') && options.wasmBlocks !== undefined) {
+      if (
+        typeof options.wasmBlocks !== 'object' ||
+        options.wasmBlocks === null ||
+        typeof options.wasmBlocks.translateBlock !== 'function' ||
+        !Array.isArray(options.wasmBlocks.cores)
+      )
+        throw this.board.error('INVALID_BINDING', 'Invalid wasmBlocks provider', this);
+    }
     if (Object.hasOwn(options, 'debug')) {
       dataObject(options.debug, ['isGuestPc']);
       if (

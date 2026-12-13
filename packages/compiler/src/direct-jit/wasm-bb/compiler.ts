@@ -2,6 +2,7 @@ import type { LoadKind, StoreKind } from '@mica-js/device-model';
 import {
   BLOCK_VOID,
   ByteWriter,
+  OP_BR_IF,
   OP_ELSE,
   OP_END,
   OP_F32_DEMOTE_F64,
@@ -62,6 +63,7 @@ import {
   OP_LOCAL_GET,
   OP_LOCAL_SET,
   OP_LOCAL_TEE,
+  OP_LOOP,
   OP_RETURN,
   OP_SELECT,
   VAL_F64,
@@ -104,6 +106,10 @@ export interface CompiledWasmBasicBlock {
   readonly selfPc: number | null;
   readonly wasmBytes: Uint8Array;
   readonly stats: OptimizedWasmBasicBlock['stats'];
+}
+
+export interface WasmBlockCompileOptions {
+  readonly selfLoop?: boolean;
 }
 
 export type WasmBlockCompileResult =
@@ -217,6 +223,9 @@ function collectConsumers(
           scan(op.yes);
           scan(op.no);
           break;
+        case 'localSet':
+          touch(op.value).ops.push(op);
+          break;
       }
     }
   };
@@ -232,6 +241,17 @@ function collectConsumers(
   return consumers;
 }
 
+interface StaticMemSlotPlan {
+  readonly key: string;
+  readonly memory: string;
+  readonly offset: number;
+  readonly kind: 'u8' | 'u16le' | 'u32le' | 'f32le' | 'f64le';
+  readonly size: 1 | 2 | 4 | 8;
+  readonly hasRead: boolean;
+  readonly hasWrite: boolean;
+  readonly localIndex: number;
+}
+
 class BlockCodegen {
   private readonly w = new ByteWriter(1024);
   private readonly locals: ValType[] = [];
@@ -239,6 +259,7 @@ class BlockCodegen {
   private readonly valKind = new Map<number, ExprValKind>();
   private readonly opById = new Map<number, WasmBbOp>();
   private readonly consumers: Map<number, { ops: WasmBbOp[]; usedInExitOrDeferred: boolean }>;
+  private readonly mutatedLocalSlotLocals = new Map<number, { kind: ExprValKind; local: number }>();
 
   // Parameter 0 is coreCtxOffset: i32
   private readonly coreCtxLocal = 0;
@@ -250,10 +271,28 @@ class BlockCodegen {
   private readonly nextPcLocal: number;
   private readonly budgetLocal: number;
   private readonly newTimePsLocal: number;
+  private readonly deadlinePsLocal: number;
+  private readonly execCyclesLocal: number;
+  private readonly stepGuardPsLocal: number;
+
+  // Self-loop promotion state (active only when selfLoopActive === true)
+  private selfLoopActive = false;
+  private readonly promotedStates = new Map<
+    string,
+    {
+      readonly kind: WasmBlockStateKind;
+      readonly offset: number;
+      readonly local: number;
+      readonly written: boolean;
+    }
+  >();
+  private readonly staticMemSlotsByOp = new Map<number, StaticMemSlotPlan>();
+  private readonly staticMemSlotList: StaticMemSlotPlan[] = [];
 
   constructor(
     private readonly block: OptimizedWasmBasicBlock,
     private readonly layout: WasmBlockMemoryLayout,
+    private readonly options: WasmBlockCompileOptions = {},
   ) {
     this.tmpI32A = this.allocLocal(VAL_I32);
     this.tmpI32B = this.allocLocal(VAL_I32);
@@ -263,6 +302,9 @@ class BlockCodegen {
     this.nextPcLocal = this.allocLocal(VAL_I32);
     this.budgetLocal = this.allocLocal(VAL_I32);
     this.newTimePsLocal = this.allocLocal(VAL_I64);
+    this.deadlinePsLocal = this.allocLocal(VAL_I64);
+    this.execCyclesLocal = this.allocLocal(VAL_I64);
+    this.stepGuardPsLocal = this.allocLocal(VAL_I64);
 
     const allOps = [...block.hotOps, ...block.deferredOps];
     const indexOps = (list: readonly WasmBbOp[]): void => {
@@ -276,6 +318,14 @@ class BlockCodegen {
     };
     indexOps(allOps);
     this.consumers = collectConsumers(allOps, block.deferredWrites, block.exitTarget);
+
+    for (const [slot, valType] of block.localSlotTypes) {
+      const exprKind: ExprValKind = valType === 'bool' ? 'bool' : 'f64';
+      this.mutatedLocalSlotLocals.set(slot, {
+        kind: exprKind,
+        local: this.allocLocal(exprKind === 'f64' ? VAL_F64 : VAL_I32),
+      });
+    }
   }
 
   private allocLocal(type: ValType): number {
@@ -392,6 +442,11 @@ class BlockCodegen {
             break;
         }
         break;
+      case 'localGet': {
+        const entry = this.mutatedLocalSlotLocals.get(op.slot);
+        kind = entry?.kind ?? (op.valType === 'bool' ? 'bool' : 'f64');
+        break;
+      }
       case 'select': {
         const yk = this.kindOf(op.yes);
         const nk = this.kindOf(op.no);
@@ -493,7 +548,93 @@ class BlockCodegen {
     }
   }
 
+  private emitFlushPromotedToMemory(): void {
+    if (!this.selfLoopActive) return;
+    for (const p of this.promotedStates.values()) {
+      if (!p.written) continue;
+      this.w.i32Const(p.offset);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(p.local);
+      if (p.kind === 'f64') this.w.f64Store(0);
+      else this.w.i32Store(0);
+    }
+    for (const slot of this.staticMemSlotList) {
+      if (!slot.hasWrite) continue;
+      const region = this.layout.memoryByName.get(slot.memory)!;
+      const absOff = region.dataOffset + slot.offset;
+      if (slot.kind === 'f32le') {
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(slot.localIndex);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(slot.localIndex);
+        this.w.u8(OP_F64_NE);
+        this.w.u8(OP_IF);
+        this.w.u8(BLOCK_VOID);
+        this.w.i32Const(absOff);
+        this.w.i32Const(CANONICAL_F32_NAN_BITS | 0);
+        this.w.i32Store(0, 0);
+        this.w.u8(OP_ELSE);
+        this.w.i32Const(absOff);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(slot.localIndex);
+        this.w.u8(OP_F32_DEMOTE_F64);
+        this.w.f32Store(0, 0);
+        this.w.u8(OP_END);
+      } else if (slot.kind === 'f64le') {
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(slot.localIndex);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(slot.localIndex);
+        this.w.u8(OP_F64_NE);
+        this.w.u8(OP_IF);
+        this.w.u8(BLOCK_VOID);
+        this.w.i32Const(absOff);
+        this.w.i64Const(CANONICAL_F64_NAN_BITS);
+        this.w.i64Store(0, 0);
+        this.w.u8(OP_ELSE);
+        this.w.i32Const(absOff);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(slot.localIndex);
+        this.w.f64Store(0, 0);
+        this.w.u8(OP_END);
+      } else if (slot.kind === 'u8') {
+        this.w.i32Const(absOff);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(slot.localIndex);
+        this.w.i32Store8(0, 0);
+      } else if (slot.kind === 'u16le') {
+        this.w.i32Const(absOff);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(slot.localIndex);
+        this.w.i32Store16(0, 0);
+      } else {
+        this.w.i32Const(absOff);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(slot.localIndex);
+        this.w.i32Store(0, 0);
+      }
+    }
+    this.w.u8(OP_LOCAL_GET);
+    this.w.u32(this.coreCtxLocal);
+    this.w.u8(OP_LOCAL_GET);
+    this.w.u32(this.newTimePsLocal);
+    this.w.i64Store(CORE_TIME_PS_OFFSET);
+
+    this.w.u8(OP_LOCAL_GET);
+    this.w.u32(this.coreCtxLocal);
+    this.w.u8(OP_LOCAL_GET);
+    this.w.u32(this.execCyclesLocal);
+    this.w.i64Store(CORE_EXECUTED_CYCLES_OFFSET);
+
+    this.w.u8(OP_LOCAL_GET);
+    this.w.u32(this.coreCtxLocal);
+    this.w.u8(OP_LOCAL_GET);
+    this.w.u32(this.budgetLocal);
+    this.w.i32Store(CORE_BUDGET_CYCLES_OFFSET);
+  }
+
   private emitTrapReturn(trapCodeExpr: () => void): void {
+    this.emitFlushPromotedToMemory();
     // Store diagnostic tag / addr, entryPc, and exit reason, then return trapCode.
     this.w.i32Const(this.layout.headerOffset);
     trapCodeExpr();
@@ -685,30 +826,74 @@ class BlockCodegen {
         break;
       }
       case 'readState': {
-        const slot = this.layout.stateByName.get(op.state);
-        if (!slot) throw new Error(`Unknown state ${op.state}`);
         const dst = this.localFor(op.id);
-        this.w.i32Const(slot.offset);
-        if (slot.kind === 'f64') {
-          this.w.f64Load(0);
+        const promoted = this.selfLoopActive ? this.promotedStates.get(op.state) : undefined;
+        if (promoted !== undefined) {
+          this.w.u8(OP_LOCAL_GET);
+          this.w.u32(promoted.local);
         } else {
-          this.w.i32Load(0);
+          const slot = this.layout.stateByName.get(op.state);
+          if (!slot) throw new Error(`Unknown state ${op.state}`);
+          this.w.i32Const(slot.offset);
+          if (slot.kind === 'f64') {
+            this.w.f64Load(0);
+          } else {
+            this.w.i32Load(0);
+          }
         }
         this.w.u8(OP_LOCAL_SET);
         this.w.u32(dst);
         break;
       }
       case 'writeState': {
-        const slot = this.layout.stateByName.get(op.state);
-        if (!slot) throw new Error(`Unknown state ${op.state}`);
-        this.emitWriteStateSlot(slot.offset, slot.kind, op.value);
+        const promoted = this.selfLoopActive ? this.promotedStates.get(op.state) : undefined;
+        if (promoted !== undefined) {
+          if (promoted.kind === 'f64') this.emitAsF64(op.value);
+          else if (promoted.kind === 'bool') this.emitAsBool(op.value);
+          else this.emitAsI32(op.value);
+          this.w.u8(OP_LOCAL_SET);
+          this.w.u32(promoted.local);
+        } else {
+          const slot = this.layout.stateByName.get(op.state);
+          if (!slot) throw new Error(`Unknown state ${op.state}`);
+          this.emitWriteStateSlot(slot.offset, slot.kind, op.value);
+        }
+        break;
+      }
+      case 'localGet': {
+        const entry = this.mutatedLocalSlotLocals.get(op.slot);
+        if (!entry) throw new Error(`Unknown mutable local slot ${op.slot}`);
+        const dst = this.localFor(op.id);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(entry.local);
+        this.w.u8(OP_LOCAL_SET);
+        this.w.u32(dst);
+        break;
+      }
+      case 'localSet': {
+        const entry = this.mutatedLocalSlotLocals.get(op.slot);
+        if (!entry) throw new Error(`Unknown mutable local slot ${op.slot}`);
+        if (entry.kind === 'f64') this.emitAsF64(op.value);
+        else if (entry.kind === 'bool') this.emitAsBool(op.value);
+        else this.emitAsI32(op.value);
+        this.w.u8(OP_LOCAL_SET);
+        this.w.u32(entry.local);
+        break;
+      }
+      case 'trap': {
+        this.emitTrapReturn(() => this.w.i32Const(op.exitReason));
         break;
       }
       case 'now': {
         const dst = this.localFor(op.id);
-        this.w.u8(OP_LOCAL_GET);
-        this.w.u32(this.coreCtxLocal);
-        this.w.i64Load(CORE_TIME_PS_OFFSET);
+        if (this.selfLoopActive) {
+          this.w.u8(OP_LOCAL_GET);
+          this.w.u32(this.newTimePsLocal);
+        } else {
+          this.w.u8(OP_LOCAL_GET);
+          this.w.u32(this.coreCtxLocal);
+          this.w.i64Load(CORE_TIME_PS_OFFSET);
+        }
         this.w.u8(OP_F64_CONVERT_I64_S);
         this.w.u8(OP_LOCAL_SET);
         this.w.u32(dst);
@@ -860,12 +1045,26 @@ class BlockCodegen {
     const kind = this.kindOf(op.id);
 
     switch (op.operator) {
+      case 'shiftRightUnsigned': {
+        const rightOp = this.opById.get(op.right);
+        if (
+          rightOp?.kind === 'constNum' &&
+          rightOp.value === 0 &&
+          is32BitIntKind(this.kindOf(op.left))
+        ) {
+          this.emitGet(op.left);
+          break;
+        }
+        this.emitAsI32(op.left);
+        this.emitAsI32(op.right);
+        this.w.u8(OP_I32_SHR_U);
+        break;
+      }
       case 'bitAnd':
       case 'bitOr':
       case 'bitXor':
       case 'shiftLeft':
-      case 'shiftRight':
-      case 'shiftRightUnsigned': {
+      case 'shiftRight': {
         this.emitAsI32(op.left);
         this.emitAsI32(op.right);
         const code =
@@ -877,9 +1076,7 @@ class BlockCodegen {
                 ? OP_I32_XOR
                 : op.operator === 'shiftLeft'
                   ? OP_I32_SHL
-                  : op.operator === 'shiftRight'
-                    ? OP_I32_SHR_S
-                    : OP_I32_SHR_U;
+                  : OP_I32_SHR_S;
         this.w.u8(code);
         break;
       }
@@ -1107,6 +1304,15 @@ class BlockCodegen {
   }
 
   private emitLoad(op: Extract<WasmBbOp, { kind: LoadKind }>): void {
+    const promotedSlot = this.selfLoopActive ? this.staticMemSlotsByOp.get(op.id) : undefined;
+    if (promotedSlot !== undefined) {
+      const dst = this.localFor(op.id);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(promotedSlot.localIndex);
+      this.w.u8(OP_LOCAL_SET);
+      this.w.u32(dst);
+      return;
+    }
     const size =
       op.kind === 'load8'
         ? 1
@@ -1190,6 +1396,17 @@ class BlockCodegen {
   }
 
   private emitStore(op: Extract<WasmBbOp, { kind: StoreKind }>): void {
+    const promotedSlot = this.selfLoopActive ? this.staticMemSlotsByOp.get(op.id) : undefined;
+    if (promotedSlot !== undefined) {
+      if (promotedSlot.kind === 'f32le' || promotedSlot.kind === 'f64le') {
+        this.emitAsF64(op.value);
+      } else {
+        this.emitAsI32(op.value);
+      }
+      this.w.u8(OP_LOCAL_SET);
+      this.w.u32(promotedSlot.localIndex);
+      return;
+    }
     const size =
       op.kind === 'store8'
         ? 1
@@ -1317,49 +1534,369 @@ class BlockCodegen {
     }
   }
 
-  compile(): Uint8Array {
-    // elapsedPs starts at 0
-    this.w.i64Const(0n);
+  private hasStopOrTrapOnly(): boolean {
+    const hasStop = (list: readonly WasmBbOp[]): boolean =>
+      list.some(
+        (op) => op.kind === 'stop' || (op.kind === 'if' && (hasStop(op.yes) || hasStop(op.no))),
+      );
+    return hasStop(this.block.hotOps);
+  }
+
+  private isSelfLoopEligible(): boolean {
+    if (this.options.selfLoop !== true) return false;
+    if (this.block.selfPc === null || this.block.selfPc !== this.block.entryPc) return false;
+    if (
+      this.block.exitTarget.kind !== 'conditional' &&
+      !(
+        this.block.exitTarget.kind === 'constant' &&
+        this.block.exitTarget.targetPc === this.block.entryPc
+      )
+    ) {
+      return false;
+    }
+    return !this.hasStopOrTrapOnly();
+  }
+
+  private prepareSelfLoopPromotions(): void {
+    const readStates = new Set<string>();
+    const writtenStates = new Set<string>();
+
+    const scanStates = (list: readonly WasmBbOp[]): void => {
+      for (const op of list) {
+        if (op.kind === 'readState') {
+          if (op.state !== this.block.pcState) readStates.add(op.state);
+        } else if (op.kind === 'writeState') {
+          if (op.state !== this.block.pcState) writtenStates.add(op.state);
+        } else if (op.kind === 'if') {
+          scanStates(op.yes);
+          scanStates(op.no);
+        }
+      }
+    };
+    scanStates(this.block.hotOps);
+
+    for (const name of new Set([...readStates, ...writtenStates])) {
+      const slot = this.layout.stateByName.get(name);
+      if (!slot) continue;
+      this.promotedStates.set(name, {
+        kind: slot.kind,
+        offset: slot.offset,
+        local: this.allocLocal(slot.kind === 'f64' ? VAL_F64 : VAL_I32),
+        written: writtenStates.has(name),
+      });
+    }
+
+    // Identify static constant-offset memory regions safe for register promotion
+    const memEligible = new Map<string, boolean>();
+    const memAccesses = new Map<
+      string,
+      {
+        opId: number;
+        offset: number;
+        kind: 'u8' | 'u16le' | 'u32le' | 'f32le' | 'f64le';
+        size: 1 | 2 | 4 | 8;
+        isWrite: boolean;
+      }[]
+    >();
+
+    const slotKindOf = (
+      kind: LoadKind | StoreKind,
+    ): {
+      slotKind: 'u8' | 'u16le' | 'u32le' | 'f32le' | 'f64le';
+      size: 1 | 2 | 4 | 8;
+      isWrite: boolean;
+    } | null => {
+      switch (kind) {
+        case 'load8':
+          return { slotKind: 'u8', size: 1, isWrite: false };
+        case 'store8':
+          return { slotKind: 'u8', size: 1, isWrite: true };
+        case 'load16le':
+          return { slotKind: 'u16le', size: 2, isWrite: false };
+        case 'store16le':
+          return { slotKind: 'u16le', size: 2, isWrite: true };
+        case 'load32le':
+          return { slotKind: 'u32le', size: 4, isWrite: false };
+        case 'store32le':
+          return { slotKind: 'u32le', size: 4, isWrite: true };
+        case 'loadF32le':
+          return { slotKind: 'f32le', size: 4, isWrite: false };
+        case 'storeF32le':
+          return { slotKind: 'f32le', size: 4, isWrite: true };
+        case 'loadF64le':
+          return { slotKind: 'f64le', size: 8, isWrite: false };
+        case 'storeF64le':
+          return { slotKind: 'f64le', size: 8, isWrite: true };
+        default:
+          return null;
+      }
+    };
+
+    const scanMem = (list: readonly WasmBbOp[], inBranch: boolean): void => {
+      for (const op of list) {
+        if (op.kind === 'if') {
+          scanMem(op.yes, true);
+          scanMem(op.no, true);
+          continue;
+        }
+        if (
+          op.kind === 'load8' ||
+          op.kind === 'load16le' ||
+          op.kind === 'load16be' ||
+          op.kind === 'load32le' ||
+          op.kind === 'load32be' ||
+          op.kind === 'loadF32le' ||
+          op.kind === 'loadF64le' ||
+          op.kind === 'store8' ||
+          op.kind === 'store16le' ||
+          op.kind === 'store16be' ||
+          op.kind === 'store32le' ||
+          op.kind === 'store32be' ||
+          op.kind === 'storeF32le' ||
+          op.kind === 'storeF64le'
+        ) {
+          const sk = slotKindOf(op.kind);
+          const offOp = this.opById.get(op.offset);
+          const region = this.layout.memoryByName.get(op.memory);
+          if (
+            sk === null ||
+            (sk.isWrite && inBranch) ||
+            offOp?.kind !== 'constNum' ||
+            !Number.isSafeInteger(offOp.value) ||
+            offOp.value < 0 ||
+            !region ||
+            offOp.value + sk.size > region.byteLength
+          ) {
+            memEligible.set(op.memory, false);
+            continue;
+          }
+          if (!memEligible.has(op.memory)) memEligible.set(op.memory, true);
+          let arr = memAccesses.get(op.memory);
+          if (!arr) {
+            arr = [];
+            memAccesses.set(op.memory, arr);
+          }
+          arr.push({
+            opId: op.id,
+            offset: offOp.value,
+            kind: sk.slotKind,
+            size: sk.size,
+            isWrite: sk.isWrite,
+          });
+        }
+      }
+    };
+    scanMem(this.block.hotOps, false);
+
+    for (const [memName, ok] of memEligible) {
+      if (!ok) continue;
+      const list = memAccesses.get(memName);
+      if (!list || list.length === 0) continue;
+
+      const byOffset = new Map<
+        number,
+        {
+          kind: 'u8' | 'u16le' | 'u32le' | 'f32le' | 'f64le';
+          size: 1 | 2 | 4 | 8;
+          hasRead: boolean;
+          hasWrite: boolean;
+          opIds: number[];
+        }
+      >();
+      let compatible = true;
+      for (const acc of list) {
+        let entry = byOffset.get(acc.offset);
+        if (!entry) {
+          entry = {
+            kind: acc.kind,
+            size: acc.size,
+            hasRead: !acc.isWrite,
+            hasWrite: acc.isWrite,
+            opIds: [acc.opId],
+          };
+          byOffset.set(acc.offset, entry);
+        } else if (entry.kind !== acc.kind) {
+          compatible = false;
+          break;
+        } else {
+          if (acc.isWrite) entry.hasWrite = true;
+          else entry.hasRead = true;
+          entry.opIds.push(acc.opId);
+        }
+      }
+      if (!compatible) continue;
+
+      // Verify non-overlapping ranges across all static offsets of memName
+      const sorted = Array.from(byOffset.entries()).sort((a, b) => a[0] - b[0]);
+      for (let i = 1; i < sorted.length; i++) {
+        const [prevOff, prevEntry] = sorted[i - 1]!;
+        const [curOff] = sorted[i]!;
+        if (prevOff + prevEntry.size > curOff) {
+          compatible = false;
+          break;
+        }
+      }
+      if (!compatible) continue;
+
+      for (const [offset, info] of sorted) {
+        const valType = info.kind === 'f32le' || info.kind === 'f64le' ? VAL_F64 : VAL_I32;
+        const plan: StaticMemSlotPlan = {
+          key: `${memName}\0${offset}`,
+          memory: memName,
+          offset,
+          kind: info.kind,
+          size: info.size,
+          hasRead: info.hasRead,
+          hasWrite: info.hasWrite,
+          localIndex: this.allocLocal(valType),
+        };
+        this.staticMemSlotList.push(plan);
+        for (const opId of info.opIds) {
+          this.staticMemSlotsByOp.set(opId, plan);
+        }
+      }
+    }
+  }
+
+  private emitComputeStepGuardPs(): void {
+    if (this.block.staticElapsedPs !== null) {
+      this.w.i64Const(this.block.staticElapsedPs > 0n ? this.block.staticElapsedPs : 1n);
+    } else if (this.block.cyclePsState !== undefined) {
+      const slot = this.layout.stateByName.get(this.block.cyclePsState);
+      if (slot !== undefined) {
+        this.w.i32Const(slot.offset);
+        if (slot.kind === 'f64') {
+          this.w.f64Load(0);
+        } else if (slot.kind === 'u32') {
+          this.w.i32Load(0);
+          this.w.u8(OP_F64_CONVERT_I32_U);
+        } else {
+          this.w.i32Load(0);
+          this.w.u8(OP_F64_CONVERT_I32_S);
+        }
+        this.w.f64Const(Math.max(1, this.block.blockCycles));
+        this.w.u8(OP_F64_MUL);
+        this.w.u8(OP_FC_PREFIX);
+        this.w.u32(OP_I64_TRUNC_SAT_F64_S);
+        this.w.u8(OP_LOCAL_TEE);
+        this.w.u32(this.stepGuardPsLocal);
+        this.w.i64Const(1n);
+        this.w.u8(OP_I64_LT_S);
+        this.w.u8(OP_IF);
+        this.w.u8(BLOCK_VOID);
+        this.w.i64Const(1n);
+        this.w.u8(OP_LOCAL_SET);
+        this.w.u32(this.stepGuardPsLocal);
+        this.w.u8(OP_END);
+        return;
+      } else {
+        this.w.i64Const(1n);
+      }
+    } else {
+      this.w.i64Const(1n);
+    }
     this.w.u8(OP_LOCAL_SET);
-    this.w.u32(this.elapsedPsLocal);
+    this.w.u32(this.stepGuardPsLocal);
+  }
 
-    // 1. Hot basic block body
-    this.emitOps(this.block.hotOps);
+  private emitStaticSlotPreload(slot: StaticMemSlotPlan): void {
+    const region = this.layout.memoryByName.get(slot.memory)!;
+    const isWrite = slot.hasWrite;
 
-    // 2. Update timePs, executedCycles, budgetCycles
-    this.w.u8(OP_LOCAL_GET);
-    this.w.u32(this.coreCtxLocal);
-    this.w.u8(OP_LOCAL_GET);
-    this.w.u32(this.coreCtxLocal);
-    this.w.i64Load(CORE_TIME_PS_OFFSET);
-    this.w.u8(OP_LOCAL_GET);
-    this.w.u32(this.elapsedPsLocal);
-    this.w.u8(OP_I64_ADD);
-    this.w.u8(OP_LOCAL_TEE);
-    this.w.u32(this.newTimePsLocal);
-    this.w.i64Store(CORE_TIME_PS_OFFSET);
+    const checkPageAt = (pageAddr: number): void => {
+      const page = pageAddr >>> PAGE_SHIFT;
+      this.w.i32Const(page);
+      this.w.i32Load8U(region.pageTableOffset);
+      this.w.u8(OP_LOCAL_TEE);
+      this.w.u32(this.tmpI32B);
+      if (isWrite) {
+        this.w.i32Const(PAGE_TAG_RW_RAM);
+        this.w.u8(OP_I32_NE);
+      } else {
+        this.w.i32Const(1);
+        this.w.u8(OP_I32_SUB);
+        this.w.i32Const(2);
+        this.w.u8(OP_I32_GT_U);
+      }
+      this.w.u8(OP_IF);
+      this.w.u8(BLOCK_VOID);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.coreCtxLocal);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.tmpI32B);
+      this.w.i32Store(CORE_LAST_PAGE_TAG_OFFSET);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.coreCtxLocal);
+      this.w.i32Const(slot.offset | 0);
+      this.w.i32Store(CORE_TRAP_ADDR_OFFSET);
 
-    this.w.u8(OP_LOCAL_GET);
-    this.w.u32(this.coreCtxLocal);
-    this.w.u8(OP_LOCAL_GET);
-    this.w.u32(this.coreCtxLocal);
-    this.w.i64Load(CORE_EXECUTED_CYCLES_OFFSET);
-    this.w.i64Const(BigInt(this.block.stepCount));
-    this.w.u8(OP_I64_ADD);
-    this.w.i64Store(CORE_EXECUTED_CYCLES_OFFSET);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.tmpI32B);
+      this.w.i32Const(PAGE_TAG_MMIO);
+      this.w.u8(OP_I32_EQ);
+      this.w.u8(OP_IF);
+      this.w.u8(BLOCK_VOID);
+      this.emitTrapReturn(() => this.w.i32Const(BB_EXIT_TRAP_MMIO));
+      this.w.u8(OP_END);
 
-    this.w.u8(OP_LOCAL_GET);
-    this.w.u32(this.coreCtxLocal);
-    this.w.u8(OP_LOCAL_GET);
-    this.w.u32(this.coreCtxLocal);
-    this.w.i32Load(CORE_BUDGET_CYCLES_OFFSET);
-    this.w.i32Const(this.block.stepCount);
-    this.w.u8(OP_I32_SUB);
-    this.w.u8(OP_LOCAL_TEE);
-    this.w.u32(this.budgetLocal);
-    this.w.i32Store(CORE_BUDGET_CYCLES_OFFSET);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.tmpI32B);
+      this.w.i32Const(PAGE_TAG_SHARED_SYNC);
+      this.w.u8(OP_I32_EQ);
+      this.w.u8(OP_IF);
+      this.w.u8(BLOCK_VOID);
+      this.emitTrapReturn(() => this.w.i32Const(BB_EXIT_TRAP_SYNC));
+      this.w.u8(OP_END);
 
-    // 3. Resolve & store nextPc in CORE_PC_OFFSET + pcState slot
+      if (isWrite) {
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(this.tmpI32B);
+        this.w.i32Const(PAGE_TAG_CODE_EXEC);
+        this.w.u8(OP_I32_EQ);
+        this.w.u8(OP_IF);
+        this.w.u8(BLOCK_VOID);
+        this.emitTrapReturn(() => this.w.i32Const(BB_EXIT_TRAP_SMC));
+        this.w.u8(OP_END);
+      }
+      this.emitTrapReturn(() => this.w.i32Const(BB_EXIT_TRAP_FAULT));
+      this.w.u8(OP_END);
+    };
+
+    checkPageAt(slot.offset);
+    if (
+      slot.size > 1 &&
+      (slot.offset + slot.size - 1) >>> PAGE_SHIFT !== slot.offset >>> PAGE_SHIFT
+    ) {
+      checkPageAt(slot.offset + slot.size - 1);
+    }
+
+    if (slot.hasRead) {
+      const absOff = region.dataOffset + slot.offset;
+      this.w.i32Const(absOff);
+      switch (slot.kind) {
+        case 'u8':
+          this.w.i32Load8U(0, 0);
+          break;
+        case 'u16le':
+          this.w.i32Load16U(0, 0);
+          break;
+        case 'u32le':
+          this.w.i32Load(0, 0);
+          break;
+        case 'f32le':
+          this.w.f32Load(0, 0);
+          this.w.u8(OP_F64_PROMOTE_F32);
+          break;
+        case 'f64le':
+          this.w.f64Load(0, 0);
+          break;
+      }
+      this.w.u8(OP_LOCAL_SET);
+      this.w.u32(slot.localIndex);
+    }
+  }
+
+  private emitResolveNextPc(): void {
     if (this.block.exitTarget.kind === 'constant') {
       this.w.i32Const(this.block.exitTarget.targetPc | 0);
     } else if (this.block.exitTarget.kind === 'conditional') {
@@ -1372,7 +1909,9 @@ class BlockCodegen {
     }
     this.w.u8(OP_LOCAL_SET);
     this.w.u32(this.nextPcLocal);
+  }
 
+  private emitStoreNextPcAndSlot(): void {
     this.w.u8(OP_LOCAL_GET);
     this.w.u32(this.coreCtxLocal);
     this.w.u8(OP_LOCAL_GET);
@@ -1393,48 +1932,251 @@ class BlockCodegen {
         this.w.i32Store(0);
       }
     }
+  }
 
-    // 4. Cold exit materialization for self-edge sunk flag writes
-    if (this.block.deferredWrites.length > 0 && this.block.selfPc !== null) {
+  compile(): Uint8Array {
+    this.emitComputeStepGuardPs();
+
+    // Load deadlinePs and check whether a single block step fits before deadlinePs
+    this.w.i32Const(this.layout.headerOffset);
+    this.w.i64Load(HEADER_DEADLINE_PS_OFFSET);
+    this.w.u8(OP_LOCAL_SET);
+    this.w.u32(this.deadlinePsLocal);
+
+    this.w.u8(OP_LOCAL_GET);
+    this.w.u32(this.coreCtxLocal);
+    this.w.i64Load(CORE_TIME_PS_OFFSET);
+    this.w.u8(OP_LOCAL_TEE);
+    this.w.u32(this.newTimePsLocal);
+    this.w.u8(OP_LOCAL_GET);
+    this.w.u32(this.stepGuardPsLocal);
+    this.w.u8(OP_I64_ADD);
+    this.w.u8(OP_LOCAL_GET);
+    this.w.u32(this.deadlinePsLocal);
+    this.w.u8(OP_I64_GT_S);
+    this.w.u8(OP_IF);
+    this.w.u8(BLOCK_VOID);
+    this.w.i32Const(BB_EXIT_DEADLINE);
+    this.w.u8(OP_RETURN);
+    this.w.u8(OP_END);
+
+    if (this.isSelfLoopEligible()) {
+      this.prepareSelfLoopPromotions();
+
+      // Load execCycles, budget, promoted states, and preload static memory slots BEFORE entering self-loop
+      // Keep selfLoopActive=false during preload so pre-loop traps never flush uninitialized locals.
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.coreCtxLocal);
+      this.w.i64Load(CORE_EXECUTED_CYCLES_OFFSET);
+      this.w.u8(OP_LOCAL_SET);
+      this.w.u32(this.execCyclesLocal);
+
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.coreCtxLocal);
+      this.w.i32Load(CORE_BUDGET_CYCLES_OFFSET);
+      this.w.u8(OP_LOCAL_SET);
+      this.w.u32(this.budgetLocal);
+
+      for (const p of this.promotedStates.values()) {
+        this.w.i32Const(p.offset);
+        if (p.kind === 'f64') this.w.f64Load(0);
+        else this.w.i32Load(0);
+        this.w.u8(OP_LOCAL_SET);
+        this.w.u32(p.local);
+      }
+
+      for (const slot of this.staticMemSlotList) {
+        this.emitStaticSlotPreload(slot);
+      }
+
+      this.selfLoopActive = true;
+
+      // Inner self-loop
+      this.w.u8(OP_LOOP);
+      this.w.u8(BLOCK_VOID);
+
+      if (this.block.staticElapsedPs === null) {
+        this.w.i64Const(0n);
+        this.w.u8(OP_LOCAL_SET);
+        this.w.u32(this.elapsedPsLocal);
+        this.emitOps(this.block.hotOps);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(this.newTimePsLocal);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(this.elapsedPsLocal);
+        this.w.u8(OP_I64_ADD);
+        this.w.u8(OP_LOCAL_SET);
+        this.w.u32(this.newTimePsLocal);
+      } else {
+        this.emitOps(this.block.hotOps.filter((op) => op.kind !== 'elapse'));
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(this.newTimePsLocal);
+        this.w.i64Const(this.block.staticElapsedPs);
+        this.w.u8(OP_I64_ADD);
+        this.w.u8(OP_LOCAL_SET);
+        this.w.u32(this.newTimePsLocal);
+      }
+
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.execCyclesLocal);
+      this.w.i64Const(BigInt(this.block.blockCycles));
+      this.w.u8(OP_I64_ADD);
+      this.w.u8(OP_LOCAL_SET);
+      this.w.u32(this.execCyclesLocal);
+
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.budgetLocal);
+      this.w.i32Const(this.block.blockCycles);
+      this.w.u8(OP_I32_SUB);
+      this.w.u8(OP_LOCAL_SET);
+      this.w.u32(this.budgetLocal);
+
+      this.emitResolveNextPc();
+
+      // Continue self-loop iff nextPc == selfPc && budget > 0 && newTimePs + stepGuardPs <= deadlinePs
       this.w.u8(OP_LOCAL_GET);
       this.w.u32(this.nextPcLocal);
-      this.w.i32Const(this.block.selfPc | 0);
+      this.w.i32Const(this.block.selfPc! | 0);
       this.w.u8(OP_I32_EQ);
-      this.w.u8(OP_IF);
-      this.w.u8(BLOCK_VOID);
+
       this.w.u8(OP_LOCAL_GET);
       this.w.u32(this.budgetLocal);
       this.w.i32Const(0);
       this.w.u8(OP_I32_GT_S);
-      this.w.u8(OP_IF);
-      this.w.u8(BLOCK_VOID);
+      this.w.u8(OP_I32_AND);
+
       this.w.u8(OP_LOCAL_GET);
       this.w.u32(this.newTimePsLocal);
-      this.w.i32Const(this.layout.headerOffset);
-      this.w.i64Load(HEADER_DEADLINE_PS_OFFSET);
-      this.w.u8(OP_I64_LT_S);
-      this.w.u8(OP_IF);
-      this.w.u8(BLOCK_VOID);
-      this.w.i32Const(BB_EXIT_OK);
-      this.w.u8(OP_RETURN);
-      this.w.u8(OP_END);
-      this.w.u8(OP_END);
-      this.w.u8(OP_END);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.stepGuardPsLocal);
+      this.w.u8(OP_I64_ADD);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.deadlinePsLocal);
+      this.w.u8(OP_I64_LE_S);
+      this.w.u8(OP_I32_AND);
 
-      this.emitOps(this.block.deferredOps);
-      for (const dw of this.block.deferredWrites) {
-        const slot = this.layout.stateByName.get(dw.state);
-        if (!slot) throw new Error(`Unknown deferred state ${dw.state}`);
-        this.emitWriteStateSlot(slot.offset, slot.kind, dw.valueOpId);
+      this.w.u8(OP_BR_IF);
+      this.w.u32(0);
+
+      this.w.u8(OP_END); // end loop
+
+      // Loop exited: flush promoted state & counters once, then materialize deferred writes once!
+      this.selfLoopActive = false;
+      this.emitFlushPromotedToMemoryDirect();
+      this.emitStoreNextPcAndSlot();
+
+      if (this.block.deferredWrites.length > 0) {
+        this.emitOps(this.block.deferredOps);
+        for (const dw of this.block.deferredWrites) {
+          const slot = this.layout.stateByName.get(dw.state);
+          if (!slot) throw new Error(`Unknown deferred state ${dw.state}`);
+          this.emitWriteStateSlot(slot.offset, slot.kind, dw.valueOpId);
+        }
+      }
+    } else {
+      // Pure basic block mode (selfLoop=0 or non-self-looping block)
+      this.w.i64Const(0n);
+      this.w.u8(OP_LOCAL_SET);
+      this.w.u32(this.elapsedPsLocal);
+
+      this.emitOps(this.block.hotOps);
+
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.coreCtxLocal);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.newTimePsLocal);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.elapsedPsLocal);
+      this.w.u8(OP_I64_ADD);
+      this.w.u8(OP_LOCAL_TEE);
+      this.w.u32(this.newTimePsLocal);
+      this.w.i64Store(CORE_TIME_PS_OFFSET);
+
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.coreCtxLocal);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.coreCtxLocal);
+      this.w.i64Load(CORE_EXECUTED_CYCLES_OFFSET);
+      this.w.i64Const(BigInt(this.block.blockCycles));
+      this.w.u8(OP_I64_ADD);
+      this.w.i64Store(CORE_EXECUTED_CYCLES_OFFSET);
+
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.coreCtxLocal);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.coreCtxLocal);
+      this.w.i32Load(CORE_BUDGET_CYCLES_OFFSET);
+      this.w.i32Const(this.block.blockCycles);
+      this.w.u8(OP_I32_SUB);
+      this.w.u8(OP_LOCAL_TEE);
+      this.w.u32(this.budgetLocal);
+      this.w.i32Store(CORE_BUDGET_CYCLES_OFFSET);
+
+      this.emitResolveNextPc();
+      this.emitStoreNextPcAndSlot();
+
+      if (this.block.deferredWrites.length > 0 && this.block.selfPc !== null) {
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(this.nextPcLocal);
+        this.w.i32Const(this.block.selfPc | 0);
+        this.w.u8(OP_I32_EQ);
+        this.w.u8(OP_IF);
+        this.w.u8(BLOCK_VOID);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(this.budgetLocal);
+        this.w.i32Const(0);
+        this.w.u8(OP_I32_GT_S);
+        this.w.u8(OP_IF);
+        this.w.u8(BLOCK_VOID);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(this.newTimePsLocal);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(this.stepGuardPsLocal);
+        this.w.u8(OP_I64_ADD);
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(this.deadlinePsLocal);
+        this.w.u8(OP_I64_LE_S);
+        this.w.u8(OP_IF);
+        this.w.u8(BLOCK_VOID);
+        this.w.i32Const(BB_EXIT_OK);
+        this.w.u8(OP_RETURN);
+        this.w.u8(OP_END);
+        this.w.u8(OP_END);
+        this.w.u8(OP_END);
+
+        this.emitOps(this.block.deferredOps);
+        for (const dw of this.block.deferredWrites) {
+          const slot = this.layout.stateByName.get(dw.state);
+          if (!slot) throw new Error(`Unknown deferred state ${dw.state}`);
+          this.emitWriteStateSlot(slot.offset, slot.kind, dw.valueOpId);
+        }
       }
     }
 
     // 5. Return deadline / quantum / ok status
+    // Only stop for stepGuardPs when staying on selfPc (or if already at/past deadline);
+    // transitioning to a different shorter block is safe since every block checks its own entry guard.
     this.w.u8(OP_LOCAL_GET);
     this.w.u32(this.newTimePsLocal);
-    this.w.i32Const(this.layout.headerOffset);
-    this.w.i64Load(HEADER_DEADLINE_PS_OFFSET);
+    this.w.u8(OP_LOCAL_GET);
+    this.w.u32(this.deadlinePsLocal);
     this.w.u8(OP_I64_GE_S);
+    if (this.block.selfPc !== null) {
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.nextPcLocal);
+      this.w.i32Const(this.block.selfPc | 0);
+      this.w.u8(OP_I32_EQ);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.newTimePsLocal);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.stepGuardPsLocal);
+      this.w.u8(OP_I64_ADD);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.deadlinePsLocal);
+      this.w.u8(OP_I64_GT_S);
+      this.w.u8(OP_I32_AND);
+      this.w.u8(OP_I32_OR);
+    }
     this.w.u8(OP_IF);
     this.w.u8(BLOCK_VOID);
     this.w.i32Const(BB_EXIT_DEADLINE);
@@ -1460,6 +2202,12 @@ class BlockCodegen {
     builder.exportFunction('step', fnIdx);
     return builder.finish();
   }
+
+  private emitFlushPromotedToMemoryDirect(): void {
+    this.selfLoopActive = true;
+    this.emitFlushPromotedToMemory();
+    this.selfLoopActive = false;
+  }
 }
 
 /**
@@ -1468,6 +2216,7 @@ class BlockCodegen {
 export function compileWasmBasicBlock(
   block: OptimizedWasmBasicBlock,
   layout: WasmBlockMemoryLayout,
+  options: WasmBlockCompileOptions = {},
 ): WasmBlockCompileResult {
   try {
     for (const stateName of block.usedStates) {
@@ -1478,7 +2227,7 @@ export function compileWasmBasicBlock(
         };
       }
     }
-    const gen = new BlockCodegen(block, layout);
+    const gen = new BlockCodegen(block, layout, options);
     const wasmBytes = gen.compile();
     return {
       ok: true,

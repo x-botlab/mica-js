@@ -19,6 +19,7 @@ import {
   type WasmBlockMemoryLayout,
   type WasmBlockMemoryRegionLayout,
   type WasmBlockMemorySpec,
+  type WasmBlockStateKind,
   type WasmBlockStateSlot,
   type WasmBlockStateSpec,
 } from './abi.js';
@@ -190,6 +191,7 @@ export interface WasmBlockMemoryBacking {
   getHeaderExitPc(): number;
   readState(name: string): number | boolean;
   writeState(name: string, value: number | boolean): void;
+  reclassifyStates(kinds: ReadonlyMap<string, WasmBlockStateKind>): void;
   setPageTag(memoryName: string, offset: number, byteLength: number, tag: number): void;
   getPageTag(memoryName: string, offset: number): number;
   resetDispatchCache(coreIndex?: number): void;
@@ -244,6 +246,39 @@ export function createWasmBlockMemoryBacking(
   };
   resetDispatchCache();
 
+  const readState = (name: string): number | boolean => {
+    const slot = layout.stateByName.get(name);
+    if (!slot) throw new RangeError(`Unknown wasm-bb state: ${name}`);
+    switch (slot.kind) {
+      case 'bool':
+        return i32[slot.offset >> 2] !== 0;
+      case 'i32':
+        return i32[slot.offset >> 2]!;
+      case 'u32':
+        return u32[slot.offset >> 2]!;
+      case 'f64':
+        return f64[slot.offset >> 3]!;
+    }
+  };
+  const writeState = (name: string, value: number | boolean): void => {
+    const slot = layout.stateByName.get(name);
+    if (!slot) throw new RangeError(`Unknown wasm-bb state: ${name}`);
+    switch (slot.kind) {
+      case 'bool':
+        i32[slot.offset >> 2] = value ? 1 : 0;
+        return;
+      case 'i32':
+        i32[slot.offset >> 2] = Number(value) | 0;
+        return;
+      case 'u32':
+        u32[slot.offset >> 2] = Number(value) >>> 0;
+        return;
+      case 'f64':
+        f64[slot.offset >> 3] = Number(value);
+        return;
+    }
+  };
+
   return {
     layout,
     memory,
@@ -286,36 +321,19 @@ export function createWasmBlockMemoryBacking(
     getHeaderExitPc(): number {
       return view.getInt32(layout.headerOffset + HEADER_EXIT_PC_OFFSET, true);
     },
-    readState(name: string): number | boolean {
-      const slot = layout.stateByName.get(name);
-      if (!slot) throw new RangeError(`Unknown wasm-bb state: ${name}`);
-      switch (slot.kind) {
-        case 'bool':
-          return i32[slot.offset >> 2] !== 0;
-        case 'i32':
-          return i32[slot.offset >> 2]!;
-        case 'u32':
-          return u32[slot.offset >> 2]!;
-        case 'f64':
-          return f64[slot.offset >> 3]!;
-      }
-    },
-    writeState(name: string, value: number | boolean): void {
-      const slot = layout.stateByName.get(name);
-      if (!slot) throw new RangeError(`Unknown wasm-bb state: ${name}`);
-      switch (slot.kind) {
-        case 'bool':
-          i32[slot.offset >> 2] = value ? 1 : 0;
-          return;
-        case 'i32':
-          i32[slot.offset >> 2] = Number(value) | 0;
-          return;
-        case 'u32':
-          u32[slot.offset >> 2] = Number(value) >>> 0;
-          return;
-        case 'f64':
-          f64[slot.offset >> 3] = Number(value);
-          return;
+    readState,
+    writeState,
+    reclassifyStates(kinds: ReadonlyMap<string, WasmBlockStateKind>): void {
+      for (const [name, nextKind] of kinds) {
+        const slot = layout.stateByName.get(name) as
+          { kind: WasmBlockStateKind; readonly byteSize: number } | undefined;
+        if (!slot || slot.kind === nextKind) continue;
+        if (nextKind === 'f64' && slot.byteSize < 8) {
+          throw new RangeError(`Cannot reclassify 4-byte wasm-bb state '${name}' to f64`);
+        }
+        const current = readState(name);
+        slot.kind = nextKind;
+        writeState(name, current);
       }
     },
     setPageTag(memoryName: string, offset: number, byteLength: number, tag: number): void {

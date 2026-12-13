@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   BB_EXIT_DEADLINE,
+  BB_EXIT_MISS,
   BB_EXIT_QUANTUM_DONE,
   BB_EXIT_TRAP_FAULT,
   BB_EXIT_TRAP_MMIO,
@@ -373,20 +374,20 @@ test('wasm-bb dead-flag elimination + self-edge sinking matches compileBody on S
     );
     ref.stepUntilExit(10);
 
-    assert.equal(sliceRes.exitReason, BB_EXIT_QUANTUM_DONE);
+    assert.equal(sliceRes.exitReason, initR0 < 5 ? BB_EXIT_MISS : BB_EXIT_QUANTUM_DONE);
     assert.equal(backing.readState('r0'), ref.states.get('r0'));
     assert.equal(backing.readState('apsr'), ref.states.get('apsr'));
     assert.equal(backing.readState('pc'), ref.states.get('pc'));
     assert.equal(Number(sliceRes.timePs), ref.now);
 
-    // Finish remaining iterations if small count
-    if (initR0 <= 1000) {
+    // Finish remaining iterations if small count and not yet finished
+    if (initR0 >= 5 && initR0 <= 1000) {
       const doneRes = session.runCore(0, {
         budgetCycles: 10_000,
         deadlinePs: 1_000_000_000n,
       });
       ref.stepUntilExit(10_000);
-      assert.equal(sliceRes.exitReason, BB_EXIT_QUANTUM_DONE);
+      assert.equal(doneRes.exitReason, BB_EXIT_MISS);
       assert.equal(backing.readState('r0'), ref.states.get('r0'));
       assert.equal(backing.readState('apsr'), ref.states.get('apsr'));
       assert.equal(backing.readState('pc'), 0x104);
@@ -685,4 +686,316 @@ test('wasm-bb normalizes terminal if/redirect blocks and enforces deadline', () 
   assert.equal(res.exitReason, BB_EXIT_DEADLINE);
   assert.equal(res.timePs, 16_000n);
   assert.equal(backing.readState('r0'), 6);
+});
+
+test('wasm-bb selfLoop + APSR_T + Cortex-M fallthrough-then-if-branch matches compileBody', () => {
+  // Build isa-cortex-m shape:
+  // SUBS r0, #1 with APSR_T = 0x01000000 OR'd into apsr
+  // BNE with writeState('pc', 0x104); if (Z == 0) { writeState('pc', 0x100) }; elapse(4000)
+  const subs = makeStepBuilder();
+  const r0Pre = subs.readState('r0');
+  const one = subs.cNum(1);
+  const diff = subs.bin('subtract', r0Pre, one);
+  const r0New = subs.bin('shiftRightUnsigned', diff, subs.cNum(0));
+  subs.writeState('r0', r0New);
+  const apsrPre = subs.readState('apsr');
+  const bit31 = subs.cNum(0x80000000);
+  const zero = subs.cNum(0);
+  const newN = subs.selConst(
+    subs.cmp('notEqual', subs.bin('bitAnd', r0New, bit31), zero),
+    0x80000000,
+    0,
+  );
+  const newZ = subs.selConst(subs.cmp('equal', r0New, zero), 0x40000000, 0);
+  const newC = subs.selConst(subs.cmp('greaterThanOrEqual', r0Pre, one), 0x20000000, 0);
+  const ov = subs.bin('bitAnd', subs.bin('bitXor', r0Pre, one), subs.bin('bitXor', r0Pre, r0New));
+  const newV = subs.selConst(
+    subs.cmp('notEqual', subs.bin('bitAnd', ov, bit31), zero),
+    0x10000000,
+    0,
+  );
+  let apsr = subs.bin('bitAnd', apsrPre, subs.cNum(0x0fffffff));
+  apsr = subs.bin('bitOr', apsr, newN);
+  apsr = subs.bin('bitOr', apsr, newZ);
+  apsr = subs.bin('bitOr', apsr, newC);
+  apsr = subs.bin('bitOr', apsr, newV);
+  apsr = subs.bin('bitOr', apsr, subs.cNum(0x01000000)); // APSR_T
+  subs.writeState('apsr', apsr);
+  subs.elapse(subs.cNum(4000));
+
+  const bne = makeStepBuilder();
+  bne.writeState('pc', bne.cNum(0x104));
+  const zFlag = bne.cmp(
+    'equal',
+    bne.bin('bitAnd', bne.readState('apsr'), bne.cNum(0x40000000)),
+    bne.cNum(0),
+  );
+  bne.ops.push({
+    kind: 'if',
+    condition: zFlag,
+    yes: { operations: [{ kind: 'write', resource: 'state', name: 'pc', value: bne.cNum(0x100) }] },
+    no: { operations: [] },
+  });
+  bne.elapse(bne.cNum(4000));
+
+  const steps = [
+    { pc: 0x100, cycles: 1, body: subs.finish() },
+    { pc: 0x102, cycles: 1, body: bne.finish() },
+  ];
+
+  const layout = computeWasmBlockMemoryLayout({
+    coreCount: 1,
+    states: [
+      { name: 'pc', kind: 'u32' },
+      { name: 'r0', kind: 'u32' },
+      { name: 'apsr', kind: 'u32' },
+    ],
+    memories: [{ name: 'ram', byteLength: 4096 }],
+  });
+  const backing = createWasmBlockMemoryBacking(layout);
+  const session = createWasmBlockSession(backing, { selfLoop: true });
+  const compiled = session.compileAndRegisterBlock({
+    entryPc: 0x100,
+    fallthroughPc: 0x104,
+    pcState: 'pc',
+    steps,
+  });
+  assert.equal(compiled.selfPc, 0x100);
+  assert.equal(compiled.stats.deferredWriteCount, 1);
+
+  backing.writeState('pc', 0x100);
+  backing.writeState('r0', 50);
+  backing.writeState('apsr', 0x01000000);
+  session.setCoreState(0, 0x100, 0n);
+
+  const ref = makeReferenceRunner(
+    new Map([
+      [0x100, steps[0].body],
+      [0x102, steps[1].body],
+    ]),
+    new Map([
+      ['pc', 0x100],
+      ['r0', 50],
+      ['apsr', 0x01000000],
+    ]),
+  );
+
+  // Mid-loop quantum preemption (20 cycles = 10 iterations)
+  const mid = session.runCore(0, { budgetCycles: 20, deadlinePs: 1_000_000_000n });
+  ref.stepUntilExit(20);
+  assert.equal(mid.exitReason, BB_EXIT_QUANTUM_DONE);
+  assert.equal(backing.readState('r0'), ref.states.get('r0'));
+  assert.equal(backing.readState('apsr'), ref.states.get('apsr'));
+  assert.equal(backing.readState('pc'), ref.states.get('pc'));
+  assert.equal(Number(mid.timePs), ref.now);
+
+  // Complete remaining iterations to 0x104
+  const done = session.runCore(0, { budgetCycles: 1000, deadlinePs: 1_000_000_000n });
+  ref.stepUntilExit(1000);
+  assert.equal(done.exitReason, BB_EXIT_MISS);
+  assert.equal(done.exitPc, 0x104);
+  assert.equal(backing.readState('r0'), 0);
+  assert.equal(backing.readState('apsr'), ref.states.get('apsr'));
+  assert.equal(Number(done.timePs), ref.now);
+});
+
+test('wasm-bb deadline transition allows shorter next block before deadlinePs', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    coreCount: 1,
+    states: [
+      { name: 'pc', kind: 'u32' },
+      { name: 'r0', kind: 'u32' },
+    ],
+    memories: [{ name: 'ram', byteLength: 4096 }],
+  });
+
+  // Block at 0x100 takes 12,000 ps and branches to 0x104
+  const b1 = makeStepBuilder();
+  b1.writeState('r0', b1.bin('add', b1.readState('r0'), b1.cNum(1)));
+  b1.writeState('pc', b1.cNum(0x104));
+  b1.elapse(b1.cNum(12000));
+
+  // Block at 0x104 takes 4,000 ps and branches to 0x108
+  const b2 = makeStepBuilder();
+  b2.writeState('r0', b2.bin('add', b2.readState('r0'), b2.cNum(10)));
+  b2.writeState('pc', b2.cNum(0x108));
+  b2.elapse(b2.cNum(4000));
+
+  const backing = createWasmBlockMemoryBacking(layout);
+  const session = createWasmBlockSession(backing, { selfLoop: true });
+  session.compileAndRegisterBlock({
+    entryPc: 0x100,
+    fallthroughPc: 0x104,
+    pcState: 'pc',
+    steps: [{ pc: 0x100, cycles: 3, body: b1.finish() }],
+  });
+  session.compileAndRegisterBlock({
+    entryPc: 0x104,
+    fallthroughPc: 0x108,
+    pcState: 'pc',
+    steps: [{ pc: 0x104, cycles: 1, body: b2.finish() }],
+  });
+
+  backing.writeState('pc', 0x100);
+  backing.writeState('r0', 0);
+  session.setCoreState(0, 0x100, 0n);
+
+  // Deadline is 16_000 ps: b1 (12_000 ps) should NOT stop early for deadline since b2 (4_000 ps) fits!
+  // After b2 finishes at 16_000 ps == deadlinePs, runCore exits with BB_EXIT_DEADLINE and exitPc=0x108.
+  const res = session.runCore(0, { budgetCycles: 100, deadlinePs: 16_000n });
+  assert.equal(res.exitReason, BB_EXIT_DEADLINE);
+  assert.equal(res.exitPc, 0x108);
+  assert.equal(res.timePs, 16_000n);
+  assert.equal(backing.readState('r0'), 11);
+});
+
+test('wasm-bb selfLoop promotes static-offset vfp memory slots across VMLA.F64 loop', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    coreCount: 1,
+    states: [
+      { name: 'pc', kind: 'u32' },
+      { name: 'r0', kind: 'u32' },
+      { name: 'apsr', kind: 'u32' },
+    ],
+    memories: [{ name: 'vfp', byteLength: 256 }],
+  });
+
+  const vmla = makeStepBuilder();
+  const d0 = vmla.load('loadF64le', 'vfp', vmla.cNum(0));
+  const d1 = vmla.load('loadF64le', 'vfp', vmla.cNum(8));
+  const d2 = vmla.load('loadF64le', 'vfp', vmla.cNum(16));
+  vmla.store('storeF64le', 'vfp', vmla.cNum(0), vmla.bin('add', d0, vmla.bin('multiply', d1, d2)));
+  vmla.elapse(vmla.cNum(4000));
+
+  const steps = [
+    { pc: 0x200, cycles: 1, body: vmla.finish() },
+    ...makeSubsBneSteps({
+      subsPc: 0x204,
+      bnePc: 0x206,
+      loopTargetPc: 0x200,
+      fallthroughPc: 0x208,
+    }),
+  ];
+
+  const backing = createWasmBlockMemoryBacking(layout);
+  const vfpView = new DataView(
+    backing.guestMemories.get('vfp').buffer,
+    backing.guestMemories.get('vfp').byteOffset,
+    256,
+  );
+  vfpView.setFloat64(0, 1.0, true);
+  vfpView.setFloat64(8, 1.5, true);
+  vfpView.setFloat64(16, 0.5, true);
+  backing.writeState('pc', 0x200);
+  backing.writeState('r0', 100);
+  backing.writeState('apsr', 0);
+
+  const session = createWasmBlockSession(backing, { selfLoop: true });
+  const compiled = session.compileAndRegisterBlock({
+    entryPc: 0x200,
+    fallthroughPc: 0x208,
+    pcState: 'pc',
+    steps,
+  });
+  assert.equal(compiled.selfPc, 0x200);
+
+  session.setCoreState(0, 0x200, 0n);
+  // Preempt mid-loop at 15 cycles (5 iterations = 3 cycles * 5) and verify memory flush
+  const mid = session.runCore(0, { budgetCycles: 15, deadlinePs: 1_000_000_000n });
+  assert.equal(mid.exitReason, BB_EXIT_QUANTUM_DONE);
+  assert.equal(vfpView.getFloat64(0, true), 1.0 + 5 * 0.75);
+  assert.equal(backing.readState('r0'), 95);
+
+  const done = session.runCore(0, { budgetCycles: 1000, deadlinePs: 1_000_000_000n });
+  assert.equal(done.exitReason, BB_EXIT_MISS);
+  assert.equal(done.exitPc, 0x208);
+  assert.equal(vfpView.getFloat64(0, true), 1.0 + 100 * 0.75);
+  assert.equal(backing.readState('r0'), 0);
+});
+
+test('wasm-bb supports mutable locals across if, trapCallNames, and per-core coreIndex isolation', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    coreCount: 2,
+    states: [
+      { name: 'c0_pc', kind: 'u32' },
+      { name: 'c0_r0', kind: 'u32' },
+      { name: 'c1_pc', kind: 'u32' },
+      { name: 'c1_r0', kind: 'u32' },
+    ],
+    memories: [{ name: 'ram', byteLength: 4096 }],
+  });
+
+  // Core 0: local slot set inside if, then written to c0_r0; or trap if c0_r0 === 99
+  const b0 = makeStepBuilder();
+  const r0Val = b0.readState('c0_r0');
+  const condTrap = b0.cmp('equal', r0Val, b0.cNum(99));
+  const loc = b0.nextLocal();
+  const locZero = b0.cNum(0);
+  b0.ops.push({ kind: 'local', local: loc, initial: locZero, type: { kind: 'number' } });
+  const cAdd = b0.cNum(7);
+  b0.ops.push({
+    kind: 'if',
+    condition: condTrap,
+    yes: { operations: [{ kind: 'call', name: '__wasmBbTrapMmio', args: [] }] },
+    no: {
+      operations: [{ kind: 'localWrite', local: loc, value: cAdd }],
+    },
+  });
+  const readLoc = b0.ops.length + 100;
+  b0.ops.push({ kind: 'localRead', local: loc, result: readLoc, type: { kind: 'number' } });
+  b0.writeState('c0_r0', readLoc);
+  b0.writeState('c0_pc', b0.cNum(0x104));
+  b0.elapse(b0.cNum(4000));
+
+  // Core 1 at the exact same entryPc=0x100 writes +100 to c1_r0
+  const b1 = makeStepBuilder();
+  b1.writeState('c1_r0', b1.bin('add', b1.readState('c1_r0'), b1.cNum(100)));
+  b1.writeState('c1_pc', b1.cNum(0x104));
+  b1.elapse(b1.cNum(4000));
+
+  const backing = createWasmBlockMemoryBacking(layout);
+  const s0 = createWasmBlockSession(backing, { coreIndex: 0, selfLoop: true });
+  const s1 = createWasmBlockSession(backing, { coreIndex: 1, selfLoop: true });
+
+  s0.compileAndRegisterBlock({
+    entryPc: 0x100,
+    fallthroughPc: 0x104,
+    pcState: 'c0_pc',
+    trapCallNames: new Map([['__wasmBbTrapMmio', BB_EXIT_TRAP_MMIO]]),
+    steps: [{ pc: 0x100, body: b0.finish() }],
+  });
+  s1.compileAndRegisterBlock({
+    entryPc: 0x100,
+    fallthroughPc: 0x104,
+    pcState: 'c1_pc',
+    steps: [{ pc: 0x100, body: b1.finish() }],
+  });
+
+  // Core 0 normal execution
+  backing.writeState('c0_pc', 0x100);
+  backing.writeState('c0_r0', 1);
+  backing.writeState('c1_pc', 0x100);
+  backing.writeState('c1_r0', 5);
+  s0.setCoreState(0, 0x100, 0n);
+  s1.setCoreState(1, 0x100, 0n);
+
+  const res0 = s0.runCore(0, { budgetCycles: 10, deadlinePs: 100_000n });
+  assert.equal(res0.exitReason, BB_EXIT_MISS);
+  assert.equal(backing.readState('c0_r0'), 7);
+  assert.equal(res0.timePs, 4000n);
+
+  // Core 1 independent block at same PC 0x100
+  const res1 = s1.runCore(1, { budgetCycles: 10, deadlinePs: 100_000n });
+  assert.equal(res1.exitReason, BB_EXIT_MISS);
+  assert.equal(backing.readState('c1_r0'), 105);
+
+  // Core 0 trap path leaves c0_r0 & time untouched
+  backing.writeState('c0_pc', 0x100);
+  backing.writeState('c0_r0', 99);
+  s0.setCoreState(0, 0x100, 10_000n);
+  const trapRes = s0.runCore(0, { budgetCycles: 10, deadlinePs: 100_000n });
+  assert.equal(trapRes.exitReason, BB_EXIT_TRAP_MMIO);
+  assert.equal(trapRes.exitPc, 0x100);
+  assert.equal(trapRes.timePs, 10_000n);
+  assert.equal(backing.readState('c0_r0'), 99);
 });

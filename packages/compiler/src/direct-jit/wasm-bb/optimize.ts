@@ -13,6 +13,7 @@ export interface WasmBasicBlockStep {
   readonly pc: number;
   readonly body: RegionIR;
   readonly delayPs?: number;
+  readonly cycles?: number;
 }
 
 export interface WasmBasicBlockInput {
@@ -21,9 +22,12 @@ export interface WasmBasicBlockInput {
   readonly pcState: string;
   readonly cyclePsState?: string;
   readonly steps: readonly WasmBasicBlockStep[];
+  readonly statePrefix?: string;
+  readonly memoryPrefix?: string;
   readonly stateKinds?: ReadonlyMap<string, WasmBlockStateKind>;
   readonly constants?: ReadonlyMap<string, number | boolean>;
   readonly memoryNamesByIndex?: readonly string[];
+  readonly trapCallNames?: ReadonlyMap<string, number>;
 }
 
 export type WasmBbOp =
@@ -91,6 +95,20 @@ export type WasmBbOp =
       readonly yes: readonly WasmBbOp[];
       readonly no: readonly WasmBbOp[];
     }
+  | { readonly id: number; readonly kind: 'trap'; readonly exitReason: number }
+  | {
+      readonly id: number;
+      readonly kind: 'localGet';
+      readonly slot: number;
+      readonly valType: 'number' | 'bool';
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'localSet';
+      readonly slot: number;
+      readonly value: number;
+      readonly valType: 'number' | 'bool';
+    }
   | { readonly id: number; readonly kind: 'stop' };
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -117,6 +135,8 @@ export interface OptimizedWasmBasicBlock {
   readonly pcState: string;
   readonly cyclePsState: string | undefined;
   readonly stepCount: number;
+  readonly blockCycles: number;
+  readonly staticElapsedPs: bigint | null;
   readonly selfPc: number | null;
   readonly ops: readonly WasmBbOp[];
   readonly hotOps: readonly WasmBbOp[];
@@ -124,6 +144,7 @@ export interface OptimizedWasmBasicBlock {
   readonly deferredWrites: readonly DeferredStateWrite[];
   readonly exitTarget: WasmBlockExitTarget;
   readonly nextId: number;
+  readonly localSlotTypes: ReadonlyMap<number, 'number' | 'bool'>;
   readonly hasMemoryOps: boolean;
   readonly usedStates: ReadonlySet<string>;
   readonly stats: {
@@ -170,6 +191,7 @@ function isTrappingOp(op: WasmBbOp): boolean {
     case 'storeF64le':
     case 'stop':
     case 'if':
+    case 'trap':
       return true;
     default:
       return false;
@@ -200,6 +222,9 @@ function opInputs(op: WasmBbOp): readonly number[] {
     case 'readState':
     case 'now':
     case 'memoryLength':
+    case 'localGet':
+    case 'localSet':
+    case 'trap':
     case 'stop':
       return [];
     case 'unary':
@@ -237,27 +262,48 @@ function opInputs(op: WasmBbOp): readonly number[] {
   }
 }
 
+function opInputsWithLocals(op: WasmBbOp): readonly number[] {
+  if (op.kind === 'localSet') return [op.value];
+  return opInputs(op);
+}
+
 class BbLoweringContext {
   nextId = 1;
+  nextLocalSlot = 1;
   rawOpCount = 0;
   readonly opsById = new Map<number, WasmBbOp>();
   readonly knownBits = new Map<number, KnownBits>();
+  readonly localSlotTypes = new Map<number, 'number' | 'bool'>();
 
   private readonly stateEnv = new Map<string, number>();
+  private readonly statePrefix: string;
+  private readonly memoryPrefix: string;
   private readonly constants: ReadonlyMap<string, number | boolean>;
   private readonly memoryNamesByIndex: readonly string[];
+  private readonly trapCallNames: ReadonlyMap<string, number>;
 
   constructor(
     constants: ReadonlyMap<string, number | boolean>,
     memoryNamesByIndex: readonly string[],
+    statePrefix = '',
+    memoryPrefix = '',
+    trapCallNames: ReadonlyMap<string, number> = new Map(),
   ) {
     this.constants = constants;
     this.memoryNamesByIndex = memoryNamesByIndex;
+    this.statePrefix = statePrefix;
+    this.memoryPrefix = memoryPrefix;
+    this.trapCallNames = trapCallNames;
+  }
+
+  prefixState(name: string): string {
+    return this.statePrefix ? `${this.statePrefix}${name}` : name;
   }
 
   private resolveMemoryName(ref: MemoryRefIR): string | undefined {
-    if (ref.kind === 'memory') return ref.name;
-    return this.memoryNamesByIndex[ref.index];
+    const raw = ref.kind === 'memory' ? ref.name : this.memoryNamesByIndex[ref.index];
+    if (raw === undefined) return undefined;
+    return this.memoryPrefix ? `${this.memoryPrefix}${raw}` : raw;
   }
 
   private computeKnownBits(op: WasmBbOp): KnownBits {
@@ -460,6 +506,20 @@ class BbLoweringContext {
     if (operator === 'add' || operator === 'subtract') {
       if (rc === 0) return left;
     }
+    if (operator === 'shiftRightUnsigned' && rc === 0) {
+      const leftOp = this.opsById.get(left);
+      if (
+        leftOp !== undefined &&
+        ((leftOp.kind === 'binary' && leftOp.operator === 'shiftRightUnsigned') ||
+          leftOp.kind === 'load8' ||
+          leftOp.kind === 'load16le' ||
+          leftOp.kind === 'load16be' ||
+          leftOp.kind === 'load32le' ||
+          leftOp.kind === 'load32be')
+      ) {
+        return left;
+      }
+    }
     if (operator === 'equal' || operator === 'notEqual') {
       // Simplify (select(cond, A, B) == K) or (select(cond, A, B) != K) when A,B,K are known constants
       const leftOp = this.opsById.get(left);
@@ -520,6 +580,8 @@ class BbLoweringContext {
     localEnv: Map<number, number>,
     allowStateForwarding: boolean,
     parentResMap: ReadonlyMap<number, number> = new Map(),
+    mutatedLocals: ReadonlySet<number> = new Set(),
+    localSlotMap: Map<number, number> = new Map(),
   ): { ok: true; exitValue?: number } | { ok: false; reason: string } {
     const resMap = new Map<number, number>(parentResMap);
     const mapRes = (id: number): number => resMap.get(id) ?? id;
@@ -553,33 +615,50 @@ class BbLoweringContext {
           if (op.resource !== 'state') {
             return { ok: false, reason: `Unsupported read resource: ${op.resource}` };
           }
+          const stateName = this.prefixState(op.name);
           if (allowStateForwarding) {
-            const forwarded = this.stateEnv.get(op.name);
+            const forwarded = this.stateEnv.get(stateName);
             if (forwarded !== undefined) {
               resMap.set(op.result, forwarded);
               break;
             }
           }
-          const readId = this.emit({ kind: 'readState', state: op.name }, out);
+          const readId = this.emit({ kind: 'readState', state: stateName }, out);
           if (allowStateForwarding) {
-            this.stateEnv.set(op.name, readId);
+            this.stateEnv.set(stateName, readId);
           }
           resMap.set(op.result, readId);
           break;
         }
         case 'write': {
           const val = mapRes(op.value);
+          const stateName = this.prefixState(op.name);
           if (allowStateForwarding) {
-            this.stateEnv.set(op.name, val);
+            this.stateEnv.set(stateName, val);
           }
-          this.emit({ kind: 'writeState', state: op.name, value: val }, out);
+          this.emit({ kind: 'writeState', state: stateName, value: val }, out);
           break;
         }
         case 'local': {
-          localEnv.set(op.local, mapRes(op.initial));
+          const initId = mapRes(op.initial);
+          if (mutatedLocals.has(op.local)) {
+            const valType = op.type.kind === 'bool' ? 'bool' : 'number';
+            const slot = this.nextLocalSlot++;
+            localSlotMap.set(op.local, slot);
+            this.localSlotTypes.set(slot, valType);
+            this.emit({ kind: 'localSet', slot, value: initId, valType }, out);
+          } else {
+            localEnv.set(op.local, initId);
+          }
           break;
         }
         case 'localRead': {
+          const slot = localSlotMap.get(op.local);
+          if (slot !== undefined) {
+            const valType = this.localSlotTypes.get(slot) ?? 'number';
+            resMap.set(op.result, this.emit({ kind: 'localGet', slot, valType }, out));
+            break;
+          }
           const v = localEnv.get(op.local);
           if (v === undefined) {
             return { ok: false, reason: `Read of uninitialized local ${op.local}` };
@@ -588,7 +667,14 @@ class BbLoweringContext {
           break;
         }
         case 'localWrite': {
-          localEnv.set(op.local, mapRes(op.value));
+          const valId = mapRes(op.value);
+          const slot = localSlotMap.get(op.local);
+          if (slot !== undefined) {
+            const valType = this.localSlotTypes.get(slot) ?? 'number';
+            this.emit({ kind: 'localSet', slot, value: valId, valType }, out);
+          } else {
+            localEnv.set(op.local, valId);
+          }
           break;
         }
         case 'now': {
@@ -636,6 +722,8 @@ class BbLoweringContext {
             new Map(localEnv),
             allowStateForwarding,
             resMap,
+            mutatedLocals,
+            new Map(localSlotMap),
           );
           if (!sub.ok) return sub;
           if (sub.exitValue === undefined) {
@@ -665,6 +753,8 @@ class BbLoweringContext {
             new Map(localEnv),
             allowStateForwarding,
             resMap,
+            mutatedLocals,
+            new Map(localSlotMap),
           );
           if (!sub.ok) return sub;
           if (sub.exitValue === undefined) {
@@ -691,6 +781,8 @@ class BbLoweringContext {
               new Map(localEnv),
               allowStateForwarding,
               resMap,
+              mutatedLocals,
+              new Map(localSlotMap),
             );
             if (!sub.ok) return sub;
             if (sub.exitValue === undefined)
@@ -705,6 +797,8 @@ class BbLoweringContext {
               new Map(localEnv),
               allowStateForwarding,
               resMap,
+              mutatedLocals,
+              new Map(localSlotMap),
             );
             if (!sub.ok) return sub;
             if (sub.exitValue === undefined)
@@ -722,6 +816,8 @@ class BbLoweringContext {
             new Map(localEnv),
             allowStateForwarding,
             resMap,
+            mutatedLocals,
+            new Map(localSlotMap),
           );
           const yesWrites = yesOps.some((x) => !isPureValueOp(x));
           const noEnvSnapshot = new Map(yesSavedEnv);
@@ -733,6 +829,8 @@ class BbLoweringContext {
             new Map(localEnv),
             allowStateForwarding,
             resMap,
+            mutatedLocals,
+            new Map(localSlotMap),
           );
           const noWrites = noOps.some((x) => !isPureValueOp(x));
           if (!yesRes.ok) return yesRes;
@@ -813,6 +911,18 @@ class BbLoweringContext {
         case 'return': {
           return { ok: true };
         }
+        case 'call':
+        case 'callValue': {
+          const exitReason = this.trapCallNames.get(op.name);
+          if (exitReason === undefined) {
+            return { ok: false, reason: `Unsupported ${op.kind} in wasm-bb: ${op.name}` };
+          }
+          this.emit({ kind: 'trap', exitReason }, out);
+          if (op.kind === 'callValue') {
+            resMap.set(op.result, this.emit({ kind: 'constNum', value: 0 }, out));
+          }
+          break;
+        }
         case 'if': {
           const cond = mapRes(op.condition);
           const cb = this.asConstBool(cond);
@@ -823,6 +933,8 @@ class BbLoweringContext {
               new Map(localEnv),
               allowStateForwarding,
               resMap,
+              mutatedLocals,
+              new Map(localSlotMap),
             );
             if (!y.ok) return y;
             break;
@@ -835,6 +947,8 @@ class BbLoweringContext {
                 new Map(localEnv),
                 allowStateForwarding,
                 resMap,
+                mutatedLocals,
+                new Map(localSlotMap),
               );
               if (!n.ok) return n;
             }
@@ -844,10 +958,26 @@ class BbLoweringContext {
           this.stateEnv.clear();
           const yesOps: WasmBbOp[] = [];
           const noOps: WasmBbOp[] = [];
-          const y = this.lowerRegion(op.yes, yesOps, new Map(localEnv), false, resMap);
+          const y = this.lowerRegion(
+            op.yes,
+            yesOps,
+            new Map(localEnv),
+            false,
+            resMap,
+            mutatedLocals,
+            new Map(localSlotMap),
+          );
           if (!y.ok) return y;
           if (op.no) {
-            const n = this.lowerRegion(op.no, noOps, new Map(localEnv), false, resMap);
+            const n = this.lowerRegion(
+              op.no,
+              noOps,
+              new Map(localEnv),
+              false,
+              resMap,
+              mutatedLocals,
+              new Map(localSlotMap),
+            );
             if (!n.ok) return n;
           }
           this.stateEnv.clear();
@@ -1011,7 +1141,7 @@ function analyzeSelfKilledWrite(
     const termId = terms[idx]!;
     if (exprDependsOnStateRead(termId, stateName, opsById)) return null;
     const updateKb = knownBits.get(termId) ?? UNKNOWN_BITS;
-    if ((updateKb.zero & keepMask) !== keepMask) return null;
+    if (((updateKb.zero | updateKb.one) & keepMask) !== keepMask) return null;
   }
 
   return {
@@ -1038,7 +1168,7 @@ function collectUsedOpIds(
     for (const op of list) {
       if (!isPureValueOp(op)) {
         used.add(op.id);
-        for (const input of opInputs(op)) markId(input);
+        for (const input of opInputsWithLocals(op)) markId(input);
         if (op.kind === 'if') {
           walkList(op.yes);
           walkList(op.no);
@@ -1054,13 +1184,35 @@ function collectUsedOpIds(
     const id = stack.pop()!;
     const op = opsById.get(id);
     if (!op) continue;
-    for (const input of opInputs(op)) markId(input);
+    for (const input of opInputsWithLocals(op)) markId(input);
   }
   return used;
 }
 
+function findMutatedLocals(region: RegionIR): Set<number> {
+  const mutated = new Set<number>();
+  const scan = (reg: RegionIR, inBranch: boolean): void => {
+    for (const op of reg.operations) {
+      if (op.kind === 'localWrite' && inBranch) {
+        mutated.add(op.local);
+      } else if (op.kind === 'if') {
+        scan(op.yes, true);
+        if (op.no) scan(op.no, true);
+      } else if (op.kind === 'select') {
+        scan(op.yes.body, true);
+        scan(op.no.body, true);
+      } else if (op.kind === 'and' || op.kind === 'or') {
+        scan(op.right.body, true);
+      }
+    }
+  };
+  scan(region, false);
+  return mutated;
+}
+
 /**
- * Normalizes a terminal `if (cond) { write pc / redirect / elapse } else { ... }` into linear ops + exitTarget.
+ * Normalizes trailing `redirect` or `if (cond) { write pc / redirect / elapse } else { ... }`
+ * (including before trailing `elapse` ops emitted by Cortex-M branch instructions) into linear ops + exitTarget.
  */
 function normalizeTerminalControlFlow(
   ops: WasmBbOp[],
@@ -1068,20 +1220,31 @@ function normalizeTerminalControlFlow(
   pcState: string,
   fallthroughPc: number,
 ): WasmBlockExitTarget {
+  // Locate last non-pure, non-elapse control op at the tail
+  let ctrlIdx = ops.length - 1;
+  while (ctrlIdx >= 0) {
+    const candidate = ops[ctrlIdx]!;
+    if (isPureValueOp(candidate) || candidate.kind === 'elapse') {
+      ctrlIdx--;
+    } else {
+      break;
+    }
+  }
+  const tailCtrl = ctrlIdx >= 0 ? ops[ctrlIdx] : undefined;
+
   // Check trailing redirect
-  const lastOp = ops[ops.length - 1];
-  if (lastOp?.kind === 'redirect') {
-    const replacement: WasmBbOp = { id: lastOp.id, kind: 'elapse', duration: lastOp.delay };
-    ops[ops.length - 1] = replacement;
-    ctx.opsById.set(lastOp.id, replacement);
-    const tc = ctx.asConstNum(lastOp.target);
+  if (tailCtrl?.kind === 'redirect') {
+    const replacement: WasmBbOp = { id: tailCtrl.id, kind: 'elapse', duration: tailCtrl.delay };
+    ops[ctrlIdx] = replacement;
+    ctx.opsById.set(tailCtrl.id, replacement);
+    const tc = ctx.asConstNum(tailCtrl.target);
     return tc !== undefined
       ? { kind: 'constant', targetPc: tc >>> 0 }
-      : { kind: 'dynamic', targetOpId: lastOp.target };
+      : { kind: 'dynamic', targetOpId: tailCtrl.target };
   }
 
-  // Check if trailing `if` sets pc / redirects in arms with no side effects outside elapse/pc
-  if (lastOp?.kind === 'if') {
+  // Check if tailCtrl is an `if` that sets pc / redirects with no other side effects
+  if (tailCtrl?.kind === 'if') {
     const extractBranch = (
       branchOps: readonly WasmBbOp[],
     ): { ok: boolean; targetOpId?: number; delayOpId?: number } => {
@@ -1107,46 +1270,79 @@ function normalizeTerminalControlFlow(
       };
     };
 
-    const yInfo = extractBranch(lastOp.yes);
-    const nInfo = extractBranch(lastOp.no);
-    if (yInfo.ok && nInfo.ok) {
-      ops.pop();
-      // Keep any pure ops defined inside yes/no
-      for (const bop of lastOp.yes) if (isPureValueOp(bop)) ops.push(bop);
-      for (const bop of lastOp.no) if (isPureValueOp(bop)) ops.push(bop);
-      const yTarget = yInfo.targetOpId ?? ctx.emit({ kind: 'constNum', value: fallthroughPc }, ops);
-      const nTarget = nInfo.targetOpId ?? ctx.emit({ kind: 'constNum', value: fallthroughPc }, ops);
+    const yInfo = extractBranch(tailCtrl.yes);
+    const nInfo = extractBranch(tailCtrl.no);
+    if (
+      yInfo.ok &&
+      nInfo.ok &&
+      (yInfo.targetOpId !== undefined || nInfo.targetOpId !== undefined)
+    ) {
+      // Check if an unconditional preceding writeState(pcState, val) sets the default target
+      let prevPcWriteIdx = -1;
+      for (let i = ctrlIdx - 1; i >= 0; i--) {
+        const earlier = ops[i]!;
+        if (isTrappingOp(earlier)) break;
+        if (earlier.kind === 'writeState' && earlier.state === pcState) {
+          prevPcWriteIdx = i;
+          break;
+        }
+      }
+      const prevPcValueId =
+        prevPcWriteIdx >= 0
+          ? (ops[prevPcWriteIdx] as Extract<WasmBbOp, { kind: 'writeState' }>).value
+          : undefined;
+      if (prevPcWriteIdx >= 0) {
+        ops.splice(prevPcWriteIdx, 1);
+        ctrlIdx--;
+      }
+
+      const pureTail: WasmBbOp[] = [];
+      for (const bop of tailCtrl.yes) if (isPureValueOp(bop)) pureTail.push(bop);
+      for (const bop of tailCtrl.no) if (isPureValueOp(bop)) pureTail.push(bop);
+      const emittedTail: WasmBbOp[] = [];
+      const fallbackId =
+        prevPcValueId ?? ctx.emit({ kind: 'constNum', value: fallthroughPc }, emittedTail);
+      const yTarget = yInfo.targetOpId ?? fallbackId;
+      const nTarget = nInfo.targetOpId ?? fallbackId;
       if (yInfo.delayOpId !== undefined || nInfo.delayOpId !== undefined) {
-        const yDur = yInfo.delayOpId ?? ctx.emit({ kind: 'constNum', value: 0 }, ops);
-        const nDur = nInfo.delayOpId ?? ctx.emit({ kind: 'constNum', value: 0 }, ops);
+        const yDur = yInfo.delayOpId ?? ctx.emit({ kind: 'constNum', value: 0 }, emittedTail);
+        const nDur = nInfo.delayOpId ?? ctx.emit({ kind: 'constNum', value: 0 }, emittedTail);
         const durId =
           yDur === nDur
             ? yDur
-            : ctx.emit({ kind: 'select', condition: lastOp.condition, yes: yDur, no: nDur }, ops);
-        ctx.emit({ kind: 'elapse', duration: durId }, ops);
+            : ctx.emit(
+                { kind: 'select', condition: tailCtrl.condition, yes: yDur, no: nDur },
+                emittedTail,
+              );
+        ctx.emit({ kind: 'elapse', duration: durId }, emittedTail);
       }
       const yt = ctx.asConstNum(yTarget);
       const nt = ctx.asConstNum(nTarget);
+      let exitRes: WasmBlockExitTarget;
       if (yt !== undefined && nt !== undefined) {
-        return yt >>> 0 === nt >>> 0
-          ? { kind: 'constant', targetPc: yt >>> 0 }
-          : {
-              kind: 'conditional',
-              condition: lastOp.condition,
-              truePc: yt >>> 0,
-              falsePc: nt >>> 0,
-            };
+        exitRes =
+          yt >>> 0 === nt >>> 0
+            ? { kind: 'constant', targetPc: yt >>> 0 }
+            : {
+                kind: 'conditional',
+                condition: tailCtrl.condition,
+                truePc: yt >>> 0,
+                falsePc: nt >>> 0,
+              };
+      } else {
+        const pcSel = ctx.emit(
+          {
+            kind: 'select',
+            condition: tailCtrl.condition,
+            yes: yTarget,
+            no: nTarget,
+          },
+          emittedTail,
+        );
+        exitRes = { kind: 'dynamic', targetOpId: pcSel };
       }
-      const pcSel = ctx.emit(
-        {
-          kind: 'select',
-          condition: lastOp.condition,
-          yes: yTarget,
-          no: nTarget,
-        },
-        ops,
-      );
-      return { kind: 'dynamic', targetOpId: pcSel };
+      ops.splice(ctrlIdx, 1, ...pureTail, ...emittedTail);
+      return exitRes;
     }
   }
 
@@ -1198,15 +1394,35 @@ export function optimizeWasmBasicBlock(input: WasmBasicBlockInput): WasmBlockOpt
 
   const constants = input.constants ?? new Map<string, number | boolean>();
   const memoryNamesByIndex = input.memoryNamesByIndex ?? [];
-  const ctx = new BbLoweringContext(constants, memoryNamesByIndex);
+  const ctx = new BbLoweringContext(
+    constants,
+    memoryNamesByIndex,
+    input.statePrefix ?? '',
+    input.memoryPrefix ?? '',
+    input.trapCallNames,
+  );
+  const effectivePcState = ctx.prefixState(input.pcState);
+  const effectiveCyclePsState =
+    input.cyclePsState !== undefined ? ctx.prefixState(input.cyclePsState) : undefined;
   const ops: WasmBbOp[] = [];
+  let blockCycles = 0;
 
   for (const step of input.steps) {
+    blockCycles += step.cycles ?? 1;
     // Keep sequential PC synced before lowering each step in case step reads pcState.
     const pcConstId = ctx.emit({ kind: 'constNum', value: step.pc >>> 0 }, ops);
-    ctx.setStateValue(input.pcState, pcConstId);
+    ctx.setStateValue(effectivePcState, pcConstId);
 
-    const stepRes = ctx.lowerRegion(step.body, ops, new Map<number, number>(), true);
+    const mutatedLocals = findMutatedLocals(step.body);
+    const stepRes = ctx.lowerRegion(
+      step.body,
+      ops,
+      new Map<number, number>(),
+      true,
+      new Map<number, number>(),
+      mutatedLocals,
+      new Map<number, number>(),
+    );
     if (!stepRes.ok) return stepRes;
     if (step.delayPs !== undefined && step.delayPs > 0) {
       const hasStepElapse = step.body.operations.some(
@@ -1220,7 +1436,7 @@ export function optimizeWasmBasicBlock(input: WasmBasicBlockInput): WasmBlockOpt
   }
 
   // Pass 2a: Eliminate intermediate overwritten writes to pcState / scalar states inside the block.
-  const exitTarget = normalizeTerminalControlFlow(ops, ctx, input.pcState, input.fallthroughPc);
+  const exitTarget = normalizeTerminalControlFlow(ops, ctx, effectivePcState, input.fallthroughPc);
 
   const lastWriteIdxByState = new Map<string, number>();
   for (let i = 0; i < ops.length; i++) {
@@ -1284,7 +1500,7 @@ export function optimizeWasmBasicBlock(input: WasmBasicBlockInput): WasmBlockOpt
     for (let i = filteredOps.length - 1; i > lastTrapIdx; i--) {
       const op = filteredOps[i]!;
       if (op.kind !== 'writeState') continue;
-      if (op.state === input.pcState) continue;
+      if (op.state === effectivePcState) continue;
 
       // Only sink the final write to a given state when no intervening side effects read it.
       const pattern = analyzeSelfKilledWrite(op.state, op.value, ctx.opsById, ctx.knownBits, (id) =>
@@ -1299,7 +1515,7 @@ export function optimizeWasmBasicBlock(input: WasmBasicBlockInput): WasmBlockOpt
       const hotRoots = [...exitRoots];
       for (const hop of remainingHotOps) {
         if (!isPureValueOp(hop)) {
-          for (const inp of opInputs(hop)) hotRoots.push(inp);
+          for (const inp of opInputsWithLocals(hop)) hotRoots.push(inp);
         }
       }
       const hotNeeded = collectUsedOpIds(remainingHotOps, hotRoots, ctx.opsById);
@@ -1330,7 +1546,7 @@ export function optimizeWasmBasicBlock(input: WasmBasicBlockInput): WasmBlockOpt
         : [];
   for (const hop of hotSideOps) {
     if (!isPureValueOp(hop)) {
-      for (const inp of opInputs(hop)) hotRoots.push(inp);
+      for (const inp of opInputsWithLocals(hop)) hotRoots.push(inp);
     }
   }
   const hotUsedIds = collectUsedOpIds(hotSideOps, hotRoots, ctx.opsById);
@@ -1357,7 +1573,7 @@ export function optimizeWasmBasicBlock(input: WasmBasicBlockInput): WasmBlockOpt
       if (hotUsedIds.has(id)) continue;
       const op = ctx.opsById.get(id);
       if (!op) continue;
-      for (const inp of opInputs(op)) {
+      for (const inp of opInputsWithLocals(op)) {
         if (!needed.has(inp)) {
           needed.add(inp);
           stack.push(inp);
@@ -1397,7 +1613,7 @@ export function optimizeWasmBasicBlock(input: WasmBasicBlockInput): WasmBlockOpt
     }
   }
 
-  const usedStates = new Set<string>([input.pcState]);
+  const usedStates = new Set<string>([effectivePcState]);
   let hasMemoryOps = false;
   const recordStatesAndMem = (list: readonly WasmBbOp[]): void => {
     for (const op of list) {
@@ -1419,14 +1635,40 @@ export function optimizeWasmBasicBlock(input: WasmBasicBlockInput): WasmBlockOpt
   const eliminatedFlagOps =
     deferredOps.length + Math.max(0, ctx.rawOpCount - (hotOps.length + deferredOps.length));
 
+  let staticElapsedPs: bigint | null = 0n;
+  for (const op of hotOps) {
+    if (op.kind === 'elapse') {
+      const dur = ctx.asConstNum(op.duration);
+      if (dur === undefined || !Number.isSafeInteger(dur) || dur < 0) {
+        staticElapsedPs = null;
+        break;
+      }
+      staticElapsedPs += BigInt(dur);
+    } else if (op.kind === 'if') {
+      const hasNestedElapse = (list: readonly WasmBbOp[]): boolean =>
+        list.some(
+          (x) =>
+            x.kind === 'elapse' ||
+            x.kind === 'redirect' ||
+            (x.kind === 'if' && (hasNestedElapse(x.yes) || hasNestedElapse(x.no))),
+        );
+      if (hasNestedElapse(op.yes) || hasNestedElapse(op.no)) {
+        staticElapsedPs = null;
+        break;
+      }
+    }
+  }
+
   return {
     ok: true,
     block: {
       entryPc: input.entryPc >>> 0,
       fallthroughPc: input.fallthroughPc >>> 0,
-      pcState: input.pcState,
-      cyclePsState: input.cyclePsState,
+      pcState: effectivePcState,
+      cyclePsState: effectiveCyclePsState,
       stepCount: input.steps.length,
+      blockCycles,
+      staticElapsedPs,
       selfPc,
       ops: filteredOps,
       hotOps,
@@ -1434,6 +1676,7 @@ export function optimizeWasmBasicBlock(input: WasmBasicBlockInput): WasmBlockOpt
       deferredWrites,
       exitTarget,
       nextId: ctx.nextId,
+      localSlotTypes: ctx.localSlotTypes,
       hasMemoryOps,
       usedStates,
       stats: {

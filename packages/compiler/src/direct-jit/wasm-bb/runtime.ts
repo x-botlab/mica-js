@@ -33,6 +33,7 @@ import {
   CORE_PC_OFFSET,
   CORE_TIME_PS_OFFSET,
   CORE_TRAP_ADDR_OFFSET,
+  DISPATCH_CACHE_ENTRIES,
   DISPATCH_CACHE_ENTRY_BYTES,
   DISPATCH_CACHE_MASK,
   HEADER_DEADLINE_PS_OFFSET,
@@ -60,6 +61,8 @@ export interface WasmBlockSessionRunResult {
 
 export interface WasmBlockSessionOptions {
   readonly initialTableCapacity?: number;
+  readonly selfLoop?: boolean;
+  readonly coreIndex?: number;
 }
 
 export interface WasmBlockSession {
@@ -243,6 +246,13 @@ export function createWasmBlockSession(
     throw new Error('WebAssembly runtime is unavailable in this environment');
   }
   const layout = backing.layout;
+  const boundCore = options.coreIndex;
+  if (
+    boundCore !== undefined &&
+    (!Number.isInteger(boundCore) || boundCore < 0 || boundCore >= layout.coreCount)
+  ) {
+    throw new RangeError(`Invalid bound coreIndex ${boundCore} for coreCount=${layout.coreCount}`);
+  }
   const initialTableCapacity = Math.max(256, options.initialTableCapacity ?? 2048);
   const table = new wasmApi.Table({
     element: 'anyfunc',
@@ -306,7 +316,7 @@ export function createWasmBlockSession(
 
     table.set(tableIndex, stepFn);
     blocks.set(pc, { compiled, tableIndex });
-    seedDispatchCache(pc, tableIndex);
+    seedDispatchCache(pc, tableIndex, boundCore);
     return tableIndex;
   };
 
@@ -317,7 +327,9 @@ export function createWasmBlockSession(
         `Failed to optimize wasm-bb block at 0x${(input.entryPc >>> 0).toString(16)}: ${opt.reason}`,
       );
     }
-    const compiled = compileWasmBasicBlock(opt.block, layout);
+    const compiled = compileWasmBasicBlock(opt.block, layout, {
+      selfLoop: options.selfLoop === true,
+    });
     if (!compiled.ok) {
       throw new Error(
         `Failed to compile wasm-bb block at 0x${(input.entryPc >>> 0).toString(16)}: ${compiled.reason}`,
@@ -335,7 +347,9 @@ export function createWasmBlockSession(
     table.set(entry.tableIndex, null);
     freeSlots.push(entry.tableIndex);
     const slotOffset = ((key >>> 1) & DISPATCH_CACHE_MASK) * DISPATCH_CACHE_ENTRY_BYTES;
-    for (let core = 0; core < layout.coreCount; core++) {
+    const start = boundCore ?? 0;
+    const end = boundCore === undefined ? layout.coreCount : boundCore + 1;
+    for (let core = start; core < end; core++) {
       const ctxOffset = backing.coreContextOffset(core);
       const cachePtr = backing.view.getInt32(ctxOffset + CORE_DISPATCH_CACHE_OFFSET, true);
       if (backing.view.getInt32(cachePtr + slotOffset, true) >>> 0 === key) {
@@ -352,7 +366,17 @@ export function createWasmBlockSession(
       freeSlots.push(entry.tableIndex);
     }
     blocks.clear();
-    backing.resetDispatchCache();
+    if (boundCore === undefined) {
+      backing.resetDispatchCache();
+    } else {
+      const ctxOffset = backing.coreContextOffset(boundCore);
+      const cachePtr = backing.view.getInt32(ctxOffset + CORE_DISPATCH_CACHE_OFFSET, true);
+      for (let i = 0; i < DISPATCH_CACHE_ENTRIES; i++) {
+        const off = cachePtr + i * DISPATCH_CACHE_ENTRY_BYTES;
+        backing.view.setInt32(off, -1, true);
+        backing.view.setInt32(off + 4, -1, true);
+      }
+    }
   };
 
   const setCoreState = (coreIndex: number, pc: number, timePs: bigint): void => {
