@@ -1,14 +1,24 @@
 import {
   BB_EXIT_DEADLINE,
   BB_EXIT_MISS,
+  BB_EXIT_TRAP_MMIO,
+  BB_EXIT_TRAP_SMC,
+  BB_EXIT_TRAP_SYNC,
   compileWasmBasicBlock,
   CORE_BUDGET_CYCLES_OFFSET,
   CORE_CYCLE_PS_OFFSET,
   CORE_EXECUTED_CYCLES_OFFSET,
   CORE_PC_OFFSET,
   CORE_TIME_PS_OFFSET,
+  CORE_TRAP_ADDR_OFFSET,
+  CORE_TRAP_MEMORY_OFFSET,
   createWasmBlockSession,
   optimizeWasmBasicBlock,
+  PAGE_SHIFT,
+  PAGE_SIZE,
+  PAGE_TAG_CODE_EXEC,
+  PAGE_TAG_RW_RAM,
+  PAGE_TAG_SHARED_SYNC,
   type WasmBlockMemoryBacking,
   type WasmBlockSession,
   type WasmBlockStateKind,
@@ -18,6 +28,9 @@ import type { Instance } from '../instance';
 import type { Jit, ResourceSlot } from '../state';
 import type { JitWasmBlockCoreSpec, JitWasmBlockProvider } from '../../types';
 import type { JitRuntimeHost } from './stats';
+
+const WASM_BB_HOT_THRESHOLD = 4;
+const WASM_BB_LONG_HORIZON_CYCLES = 256;
 
 interface SyncedStateEntry {
   readonly name: string;
@@ -36,9 +49,12 @@ interface CoreRuntime {
   readonly readyAtPsSlot: ResourceSlot;
   readonly syncEntries: readonly SyncedStateEntry[];
   readonly zeroStateNames: readonly string[];
+  readonly maskedZeroStates: readonly { readonly state: string; readonly mask: number }[];
   readonly writableCodeMemories: readonly string[];
+  readonly writableCodeMemorySet: ReadonlySet<string>;
   readonly declinedPcs: Set<number>;
   readonly bounceCounts: Map<number, number>;
+  readonly hotCounts: Map<number, number>;
   readonly singleStepCache: Map<number, ((coreCtxOffset: number) => number) | null>;
   readonly compiledCodeVersion: Map<string, number>;
   compiledCyclePs: number;
@@ -48,12 +64,19 @@ interface WasmBlockJitRuntime {
   readonly provider: JitWasmBlockProvider;
   readonly backing: WasmBlockMemoryBacking;
   readonly session: WasmBlockSession;
+  readonly prefix: string;
   readonly readMemory: (name: string) => Uint8Array | undefined;
   readonly cores: readonly CoreRuntime[];
   readonly coresByIndex: Map<number, CoreRuntime>;
   readonly lastCoreSlot: ResourceSlot;
   readonly activeCoreSlot: ResourceSlot | undefined;
   readonly jitPcSlot: ResourceSlot;
+  readonly observedSlots: readonly ResourceSlot[];
+  readonly sharedMemorySet: ReadonlySet<string>;
+  readonly execTaggedPages: Map<string, Set<number>>;
+  checkedObserverRevision: number;
+  hasActiveObservers: boolean;
+  multiCoreSharedMode: boolean;
 }
 
 const wasmBlockRuntimes = new WeakMap<Jit, WasmBlockJitRuntime>();
@@ -114,6 +137,15 @@ function resolveBackingSlot(
   return slot;
 }
 
+function hasAnyObserver(slots: readonly ResourceSlot[]): boolean {
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i]!;
+    if (slot.subscribers.size > 0) return true;
+    if (slot.waiters !== undefined && slot.waiters.size > 0) return true;
+  }
+  return false;
+}
+
 function initWasmBlockRuntime(
   board: JitRuntimeHost,
   jit: Jit,
@@ -142,32 +174,72 @@ function initWasmBlockRuntime(
   const readMemory = (name: string) => instance.memories.get(name);
   const cores: CoreRuntime[] = [];
   const coresByIndex = new Map<number, CoreRuntime>();
+  const observedSlotSet = new Set<ResourceSlot>();
+
+  const addObservedState = (name: string | undefined): void => {
+    if (name === undefined) return;
+    const slot = instance.stateResources.get(name);
+    if (slot !== undefined) observedSlotSet.add(slot);
+  };
+
+  addObservedState(provider.runnableMaskState);
+  addObservedState(provider.wakeMaskState);
+  addObservedState(provider.rescheduleState);
+  addObservedState(provider.resetRequestState);
+  addObservedState(provider.resetHeldState);
+  addObservedState(provider.padsChangedState);
+  addObservedState(provider.eventAtPsState);
+  addObservedState(provider.lastCoreState);
+  addObservedState(provider.activeCoreState);
+  addObservedState(jit.options.pc);
+  for (const memSlot of instance.memoryResources.values()) {
+    observedSlotSet.add(memSlot);
+  }
 
   for (const spec of provider.cores) {
     const syncEntries: SyncedStateEntry[] = [];
     for (const name of spec.syncStates) {
       if (name === spec.pcState) continue;
       if (!instance.stateResources.has(name)) continue;
+      const slot = resolveStateSlot(instance, name);
+      observedSlotSet.add(slot);
       syncEntries.push({
         name,
-        slot: resolveStateSlot(instance, name),
+        slot,
         backingSlot: resolveBackingSlot(backing, `${prefix}${name}`),
         lastSyncedValue: undefined,
       });
     }
+    const pcSlot = resolveStateSlot(instance, spec.pcState);
+    const taggedPcSlot = resolveStateSlot(instance, spec.taggedPcState);
+    const readyAtPsSlot = resolveStateSlot(instance, spec.readyAtPsState);
+    observedSlotSet.add(pcSlot);
+    observedSlotSet.add(taggedPcSlot);
+    observedSlotSet.add(readyAtPsSlot);
+    addObservedState(spec.cyclePsState);
+    addObservedState(spec.irqDirtyState);
+    addObservedState(spec.readyRemainderState);
+    for (const zeroName of spec.zeroStates ?? []) addObservedState(zeroName);
+    const maskedZeroStates = spec.maskedZeroStates ?? [];
+    for (const guard of maskedZeroStates) addObservedState(guard.state);
+
+    const writableCodeMemories = spec.writableCodeMemories ?? [];
     const coreRt: CoreRuntime = {
       spec,
       ctxOffset: backing.coreContextOffset(spec.coreIndex),
       prefix,
-      pcSlot: resolveStateSlot(instance, spec.pcState),
+      pcSlot,
       pcBackingSlot: resolveBackingSlot(backing, `${prefix}${spec.pcState}`),
-      taggedPcSlot: resolveStateSlot(instance, spec.taggedPcState),
-      readyAtPsSlot: resolveStateSlot(instance, spec.readyAtPsState),
+      taggedPcSlot,
+      readyAtPsSlot,
       syncEntries,
       zeroStateNames: spec.zeroStates ?? [],
-      writableCodeMemories: spec.writableCodeMemories ?? [],
+      maskedZeroStates,
+      writableCodeMemories,
+      writableCodeMemorySet: new Set(writableCodeMemories),
       declinedPcs: new Set(),
       bounceCounts: new Map(),
+      hotCounts: new Map(),
       singleStepCache: new Map(),
       compiledCodeVersion: new Map(),
       compiledCyclePs: Number.NaN,
@@ -180,6 +252,7 @@ function initWasmBlockRuntime(
     provider,
     backing,
     session,
+    prefix,
     readMemory,
     cores,
     coresByIndex,
@@ -189,6 +262,12 @@ function initWasmBlockRuntime(
         ? resolveStateSlot(instance, provider.activeCoreState)
         : undefined,
     jitPcSlot: resolveStateSlot(instance, jit.options.pc),
+    observedSlots: Array.from(observedSlotSet),
+    sharedMemorySet: new Set(provider.sharedMemories ?? []),
+    execTaggedPages: new Map(),
+    checkedObserverRevision: -1,
+    hasActiveObservers: false,
+    multiCoreSharedMode: false,
   };
   wasmBlockRuntimes.set(jit, runtime);
   return runtime;
@@ -212,6 +291,87 @@ function readCoreExecutedCycles(backing: WasmBlockMemoryBacking, coreRt: CoreRun
 
 function readCorePc(backing: WasmBlockMemoryBacking, coreRt: CoreRuntime): number {
   return backing.view.getInt32(coreRt.ctxOffset + CORE_PC_OFFSET, true) >>> 0;
+}
+
+function setSharedMemoriesMultiCoreMode(runtime: WasmBlockJitRuntime, enabled: boolean): void {
+  if (runtime.sharedMemorySet.size === 0 || runtime.multiCoreSharedMode === enabled) return;
+  const targetTag = enabled ? PAGE_TAG_SHARED_SYNC : PAGE_TAG_RW_RAM;
+  const sourceTag = enabled ? PAGE_TAG_RW_RAM : PAGE_TAG_SHARED_SYNC;
+  const bytes = runtime.backing.bytes;
+  for (const memName of runtime.sharedMemorySet) {
+    const region = runtime.backing.layout.memoryByName.get(`${runtime.prefix}${memName}`);
+    if (region === undefined) continue;
+    const base = region.pageTableOffset;
+    for (let p = 0; p < region.pageCount; p++) {
+      if (bytes[base + p] === sourceTag) {
+        bytes[base + p] = targetTag;
+      }
+    }
+  }
+  runtime.multiCoreSharedMode = enabled;
+}
+
+function tagWritableCodePages(
+  runtime: WasmBlockJitRuntime,
+  coreRt: CoreRuntime,
+  missPc: number,
+  fallthroughPc: number,
+  stepCount: number,
+): void {
+  if (coreRt.writableCodeMemorySet.size === 0) return;
+  const { jitPc } = runtime.provider.encodeActivePc(coreRt.spec.coreIndex, missPc);
+  const decoded = runtime.provider.decodeActivePc(jitPc);
+  if (
+    decoded === undefined ||
+    decoded.codeOffset === undefined ||
+    !coreRt.writableCodeMemorySet.has(decoded.codeMemory)
+  ) {
+    return;
+  }
+  const region = runtime.backing.layout.memoryByName.get(`${runtime.prefix}${decoded.codeMemory}`);
+  if (region === undefined || region.pageCount <= 0) return;
+
+  const spanBytes = Math.max(4, (fallthroughPc - missPc) >>> 0 || stepCount * 4);
+  const startPage = Math.max(0, decoded.codeOffset >>> PAGE_SHIFT);
+  const endPage = Math.min(
+    region.pageCount - 1,
+    (decoded.codeOffset + spanBytes - 1) >>> PAGE_SHIFT,
+  );
+
+  let pageSet = runtime.execTaggedPages.get(decoded.codeMemory);
+  if (pageSet === undefined) {
+    pageSet = new Set();
+    runtime.execTaggedPages.set(decoded.codeMemory, pageSet);
+  }
+  for (let p = startPage; p <= endPage; p++) {
+    runtime.backing.setPageTag(region.name, p * PAGE_SIZE, PAGE_SIZE, PAGE_TAG_CODE_EXEC);
+    pageSet.add(p);
+  }
+}
+
+function handleSmcTrap(runtime: WasmBlockJitRuntime, instance: Instance): void {
+  for (const [memName, pages] of runtime.execTaggedPages) {
+    const prefixedName = `${runtime.prefix}${memName}`;
+    const restoreTag =
+      runtime.multiCoreSharedMode && runtime.sharedMemorySet.has(memName)
+        ? PAGE_TAG_SHARED_SYNC
+        : PAGE_TAG_RW_RAM;
+    for (const p of pages) {
+      runtime.backing.setPageTag(prefixedName, p * PAGE_SIZE, PAGE_SIZE, restoreTag);
+    }
+    if (instance.memories.has(memName)) {
+      instance.memoryChanged(memName);
+    }
+  }
+  runtime.execTaggedPages.clear();
+  runtime.session.invalidateAll();
+  for (let i = 0; i < runtime.cores.length; i++) {
+    const c = runtime.cores[i]!;
+    c.singleStepCache.clear();
+    c.declinedPcs.clear();
+    c.bounceCounts.clear();
+    c.hotCounts.clear();
+  }
 }
 
 function resolveCompiledBlock(
@@ -251,6 +411,7 @@ function resolveCompiledBlock(
     if (maxSteps === undefined) coreRt.declinedPcs.add(missPc);
     return undefined;
   }
+  tagWritableCodePages(runtime, coreRt, input.entryPc, input.fallthroughPc, input.steps.length);
   return compiled.block;
 }
 
@@ -259,9 +420,11 @@ function tryFinishSingleStep(
   board: JitRuntimeHost,
   coreRt: CoreRuntime,
   deadlinePs: bigint,
-): boolean {
+): { readonly progressed: boolean; readonly status: number } {
   const coreTimePs = readCoreTimePs(runtime.backing, coreRt);
-  if (deadlinePs - coreTimePs < BigInt(coreRt.compiledCyclePs)) return false;
+  if (deadlinePs - coreTimePs < BigInt(coreRt.compiledCyclePs)) {
+    return { progressed: false, status: BB_EXIT_DEADLINE };
+  }
 
   const stepPc = readCorePc(runtime.backing, coreRt);
   let stepFn = coreRt.singleStepCache.get(stepPc);
@@ -270,13 +433,62 @@ function tryFinishSingleStep(
     stepFn = compiled ? runtime.session.compileStandaloneStep(compiled) : null;
     coreRt.singleStepCache.set(stepPc, stepFn);
   }
-  if (stepFn === null) return false;
+  if (stepFn === null) return { progressed: false, status: BB_EXIT_MISS };
 
   const preCycles = readCoreExecutedCycles(runtime.backing, coreRt);
   runtime.backing.setHeaderDeadlinePs(deadlinePs);
-  runtime.backing.view.setInt32(coreRt.ctxOffset + CORE_BUDGET_CYCLES_OFFSET, 1, true);
-  stepFn(coreRt.ctxOffset);
-  return readCoreExecutedCycles(runtime.backing, coreRt) > preCycles;
+  runtime.backing.view.setInt32(coreRt.ctxOffset + CORE_BUDGET_CYCLES_OFFSET, 0x3fff_ffff, true);
+  const status = stepFn(coreRt.ctxOffset);
+  return {
+    progressed: readCoreExecutedCycles(runtime.backing, coreRt) > preCycles,
+    status,
+  };
+}
+
+function tryServiceSharedSyncStep(
+  runtime: WasmBlockJitRuntime,
+  board: JitRuntimeHost,
+  coreRt: CoreRuntime,
+  trapMemoryIndex: number,
+  trapAddr: number,
+  deadlinePs: bigint,
+  peerMask: number,
+  admitted: readonly AdmittedCore[],
+): { readonly progressed: boolean; readonly status: number } {
+  const coreTimePs = readCoreTimePs(runtime.backing, coreRt);
+  for (let i = 0; i < admitted.length; i++) {
+    const peer = admitted[i]!.coreRt;
+    if (peer === coreRt || (peerMask & (1 << peer.spec.coreIndex)) === 0) continue;
+    if (readCoreTimePs(runtime.backing, peer) < coreTimePs) {
+      return { progressed: false, status: BB_EXIT_TRAP_SYNC };
+    }
+  }
+
+  const memRegion = runtime.backing.layout.memories[trapMemoryIndex];
+  if (memRegion === undefined || memRegion.pageCount <= 0) {
+    return { progressed: false, status: BB_EXIT_TRAP_SYNC };
+  }
+  const p0 = trapAddr >>> PAGE_SHIFT;
+  if (p0 < 0 || p0 >= memRegion.pageCount) {
+    return { progressed: false, status: BB_EXIT_TRAP_SYNC };
+  }
+  const p1 = Math.min(memRegion.pageCount - 1, (trapAddr + 7) >>> PAGE_SHIFT);
+  const bytes = runtime.backing.bytes;
+  const ptBase = memRegion.pageTableOffset;
+  const tag0 = bytes[ptBase + p0]!;
+  const tag1 = bytes[ptBase + p1]!;
+  if (tag0 !== PAGE_TAG_SHARED_SYNC && tag1 !== PAGE_TAG_SHARED_SYNC) {
+    return { progressed: false, status: BB_EXIT_TRAP_SYNC };
+  }
+
+  try {
+    if (tag0 === PAGE_TAG_SHARED_SYNC) bytes[ptBase + p0] = PAGE_TAG_RW_RAM;
+    if (tag1 === PAGE_TAG_SHARED_SYNC) bytes[ptBase + p1] = PAGE_TAG_RW_RAM;
+    return tryFinishSingleStep(runtime, board, coreRt, deadlinePs);
+  } finally {
+    bytes[ptBase + p0] = tag0;
+    bytes[ptBase + p1] = tag1;
+  }
 }
 
 function selectNextCoreInOrder(
@@ -293,14 +505,13 @@ function selectNextCoreInOrder(
     if (!admittedByIndex.has(candidate.spec.coreIndex)) continue;
     if (endTimeByCore.get(candidate) === minTimePs) return candidate;
   }
-  // Unreachable because at least one admitted core equals minTimePs
   return cores[0]!;
 }
 
 /**
  * Attempts to execute all currently runnable CPU cores directly in `wasm-bb` up to the
  * earliest scheduler event deadline or trap boundary.
- * Returns `'fallback'` untouched when any admission guard fails or nothing ran,
+ * Returns `'fallback'` untouched when any admission/observer/hotness guard fails or nothing ran,
  * `'deadline-straddle'` when the next Wasm block cannot fit before deadlinePs,
  * or `'ran'` after advancing state and time.
  */
@@ -336,11 +547,18 @@ export function runWasmBlock(
   if (runtime === undefined) {
     runtime = initWasmBlockRuntime(board, jit, provider, backing);
   }
+
+  const instance = jit.instance;
+  if (runtime.checkedObserverRevision !== instance.observerRevision) {
+    runtime.checkedObserverRevision = instance.observerRevision;
+    runtime.hasActiveObservers = hasAnyObserver(runtime.observedSlots);
+  }
+  if (runtime.hasActiveObservers) return 'fallback';
+
   const activeCoreRt = runtime.coresByIndex.get(active.coreIndex);
   if (activeCoreRt === undefined) return 'fallback';
   if (activeCoreRt.declinedPcs.has(active.guestPc)) return 'fallback';
 
-  const instance = jit.instance;
   const states = instance.states;
 
   // Fail-closed board scheduler guards
@@ -381,6 +599,11 @@ export function runWasmBlock(
     if (states.get(spec.readyRemainderState) !== 0) return 'fallback';
     for (let z = 0; z < coreRt.zeroStateNames.length; z++) {
       if (states.get(coreRt.zeroStateNames[z]!) !== 0) return 'fallback';
+    }
+    for (let z = 0; z < coreRt.maskedZeroStates.length; z++) {
+      const guard = coreRt.maskedZeroStates[z]!;
+      const raw = states.get(guard.state);
+      if (typeof raw !== 'number' || (raw & guard.mask) !== 0) return 'fallback';
     }
 
     const cyclePs = states.get(spec.cyclePsState);
@@ -426,6 +649,15 @@ export function runWasmBlock(
     return 'fallback';
   }
 
+  if (!runtime.session.hasBlock(active.guestPc, active.coreIndex)) {
+    const hits = (activeCoreRt.hotCounts.get(active.guestPc) ?? 0) + 1;
+    const horizonCycles = Math.floor((deadlinePs - board.time) / activeEntry.cyclePs);
+    if (hits < WASM_BB_HOT_THRESHOLD && horizonCycles < WASM_BB_LONG_HORIZON_CYCLES) {
+      activeCoreRt.hotCounts.set(active.guestPc, hits);
+      return 'fallback';
+    }
+  }
+
   // Per-core cache invalidation on clock or code memory change
   for (let i = 0; i < admitted.length; i++) {
     const { coreRt, codeMemory, cyclePs } = admitted[i]!;
@@ -437,11 +669,15 @@ export function runWasmBlock(
       runtime.session.invalidateCore(coreRt.spec.coreIndex);
       coreRt.declinedPcs.clear();
       coreRt.bounceCounts.clear();
+      coreRt.hotCounts.clear();
       coreRt.singleStepCache.clear();
       coreRt.compiledCyclePs = cyclePs;
       coreRt.compiledCodeVersion.set(codeMemory, codeVersion);
     }
   }
+
+  // Toggle SHARED_SYNC page protection only when runnable core count crosses 1 <-> 2+
+  setSharedMemoriesMultiCoreMode(runtime, admitted.length >= 2);
 
   // Sync every admitted core's scalar architectural states and initialize CoreContext
   for (let i = 0; i < admitted.length; i++) {
@@ -464,12 +700,14 @@ export function runWasmBlock(
   const rawLastCore = states.get(provider.lastCoreState);
   let lastCore =
     typeof rawLastCore === 'number' && Number.isInteger(rawLastCore) ? rawLastCore : -1;
-  let exitReason = BB_EXIT_DEADLINE;
+  let exitReason: number;
   let exitCore = activeCoreRt.spec.coreIndex;
   let exitPc = active.guestPc;
 
   const resolveForMultiCore = (coreIndex: number, missPc: number) =>
     resolveCompiledBlock(runtime, board, coreIndex, missPc);
+  const resolveSingleStepForMultiCore = (coreIndex: number, missPc: number) =>
+    resolveCompiledBlock(runtime, board, coreIndex, missPc, 1);
 
   if (admitted.length === 1) {
     const solo = admitted[0]!.coreRt;
@@ -497,9 +735,14 @@ export function runWasmBlock(
         lastCore = solo.spec.coreIndex;
       }
       if (res.exitReason === BB_EXIT_DEADLINE) {
-        if (tryFinishSingleStep(runtime, board, solo, deadlineBigInt)) {
+        const stepRes = tryFinishSingleStep(runtime, board, solo, deadlineBigInt);
+        if (stepRes.progressed) {
           lastCore = solo.spec.coreIndex;
           continue;
+        }
+        if (stepRes.status === BB_EXIT_TRAP_SMC || stepRes.status === BB_EXIT_TRAP_MMIO) {
+          exitReason = stepRes.status;
+          exitPc = readCorePc(backing, solo);
         }
         break;
       }
@@ -511,34 +754,88 @@ export function runWasmBlock(
       activeCoreMask |= 1 << admitted[i]!.coreRt.spec.coreIndex;
     }
     const quantumBigInt = BigInt(Math.max(1, board.cpuQuantum));
-    const currentMask = activeCoreMask;
 
-    while (currentMask !== 0) {
+    while (true) {
       const res = runtime.session.runMultiCore({
-        activeCoreMask: currentMask,
+        activeCoreMask,
         lastCore,
         deadlinePs: deadlineBigInt,
         quantumPs: quantumBigInt,
         resolveBlock: resolveForMultiCore,
+        resolveSingleStep: resolveSingleStepForMultiCore,
       });
       lastCore = res.lastCore;
       exitReason = res.exitReason;
       exitCore = res.exitCore;
       exitPc = res.exitPc;
 
-      if (res.exitReason === BB_EXIT_DEADLINE) {
-        const stalled = runtime.coresByIndex.get(res.exitCore);
-        if (stalled !== undefined && tryFinishSingleStep(runtime, board, stalled, deadlineBigInt)) {
-          lastCore = stalled.spec.coreIndex;
-          continue;
+      if (res.exitReason === BB_EXIT_TRAP_SYNC) {
+        const syncCoreRt = runtime.coresByIndex.get(res.exitCore);
+        if (syncCoreRt !== undefined) {
+          const svc = tryServiceSharedSyncStep(
+            runtime,
+            board,
+            syncCoreRt,
+            res.trapMemoryIndex,
+            res.trapAddr,
+            deadlineBigInt,
+            activeCoreMask,
+            admitted,
+          );
+          if (svc.progressed) {
+            lastCore = syncCoreRt.spec.coreIndex;
+            continue;
+          }
+          if (svc.status === BB_EXIT_TRAP_SMC || svc.status === BB_EXIT_TRAP_MMIO) {
+            exitReason = svc.status;
+          }
         }
-        break;
+      } else if (res.exitReason === BB_EXIT_DEADLINE) {
+        const stalled = runtime.coresByIndex.get(res.exitCore);
+        if (stalled !== undefined) {
+          const stepRes = tryFinishSingleStep(runtime, board, stalled, deadlineBigInt);
+          if (stepRes.progressed) {
+            lastCore = stalled.spec.coreIndex;
+            continue;
+          }
+          if (stepRes.status === BB_EXIT_TRAP_SYNC) {
+            const trapMemIdx = backing.view.getInt32(
+              stalled.ctxOffset + CORE_TRAP_MEMORY_OFFSET,
+              true,
+            );
+            const trapAddr =
+              backing.view.getInt32(stalled.ctxOffset + CORE_TRAP_ADDR_OFFSET, true) >>> 0;
+            const svc = tryServiceSharedSyncStep(
+              runtime,
+              board,
+              stalled,
+              trapMemIdx,
+              trapAddr,
+              deadlineBigInt,
+              activeCoreMask,
+              admitted,
+            );
+            if (svc.progressed) {
+              lastCore = stalled.spec.coreIndex;
+              continue;
+            }
+            exitReason = svc.status;
+            exitPc = readCorePc(backing, stalled);
+          } else if (stepRes.status === BB_EXIT_TRAP_SMC || stepRes.status === BB_EXIT_TRAP_MMIO) {
+            exitReason = stepRes.status;
+            exitPc = readCorePc(backing, stalled);
+          } else {
+            break;
+          }
+        } else {
+          break;
+        }
       }
 
       // Trap or unresolved miss: ensure all peer cores catch up to trapTimePs without overshooting
-      let earliestCore = res.exitCore;
-      let earliestReason = res.exitReason;
-      let earliestPc = res.exitPc;
+      let earliestCore = exitCore;
+      let earliestReason = exitReason;
+      let earliestPc = exitPc;
       const earliestCoreRt = runtime.coresByIndex.get(earliestCore);
       if (earliestCoreRt !== undefined) {
         let earliestTimePs = readCoreTimePs(backing, earliestCoreRt);
@@ -563,17 +860,70 @@ export function runWasmBlock(
             deadlinePs: earliestTimePs,
             quantumPs: quantumBigInt,
             resolveBlock: resolveForMultiCore,
+            resolveSingleStep: resolveSingleStepForMultiCore,
           });
           lastCore = catchRes.lastCore;
 
-          if (catchRes.exitReason === BB_EXIT_DEADLINE) {
-            const stalled = runtime.coresByIndex.get(catchRes.exitCore);
-            if (
-              stalled !== undefined &&
-              tryFinishSingleStep(runtime, board, stalled, earliestTimePs)
-            ) {
-              lastCore = stalled.spec.coreIndex;
+          if (catchRes.exitReason === BB_EXIT_TRAP_SYNC) {
+            const syncPeerRt = runtime.coresByIndex.get(catchRes.exitCore);
+            if (syncPeerRt !== undefined) {
+              const svc = tryServiceSharedSyncStep(
+                runtime,
+                board,
+                syncPeerRt,
+                catchRes.trapMemoryIndex,
+                catchRes.trapAddr,
+                earliestTimePs,
+                activeCoreMask,
+                admitted,
+              );
+              if (svc.progressed) {
+                lastCore = syncPeerRt.spec.coreIndex;
+                continue;
+              }
+              earliestCore = catchRes.exitCore;
+              earliestReason = svc.status;
+              earliestPc = readCorePc(backing, syncPeerRt);
+              earliestTimePs = readCoreTimePs(backing, syncPeerRt);
+              catchupMask = activeCoreMask & ~(1 << earliestCore);
               continue;
+            }
+          } else if (catchRes.exitReason === BB_EXIT_DEADLINE) {
+            const stalled = runtime.coresByIndex.get(catchRes.exitCore);
+            if (stalled !== undefined) {
+              const stepRes = tryFinishSingleStep(runtime, board, stalled, earliestTimePs);
+              if (stepRes.progressed) {
+                lastCore = stalled.spec.coreIndex;
+                continue;
+              }
+              if (stepRes.status === BB_EXIT_TRAP_SYNC) {
+                const trapMemIdx = backing.view.getInt32(
+                  stalled.ctxOffset + CORE_TRAP_MEMORY_OFFSET,
+                  true,
+                );
+                const trapAddr =
+                  backing.view.getInt32(stalled.ctxOffset + CORE_TRAP_ADDR_OFFSET, true) >>> 0;
+                const svc = tryServiceSharedSyncStep(
+                  runtime,
+                  board,
+                  stalled,
+                  trapMemIdx,
+                  trapAddr,
+                  earliestTimePs,
+                  activeCoreMask,
+                  admitted,
+                );
+                if (svc.progressed) {
+                  lastCore = stalled.spec.coreIndex;
+                  continue;
+                }
+                earliestCore = catchRes.exitCore;
+                earliestReason = svc.status;
+                earliestPc = readCorePc(backing, stalled);
+                earliestTimePs = readCoreTimePs(backing, stalled);
+                catchupMask = activeCoreMask & ~(1 << earliestCore);
+                continue;
+              }
             }
             catchupMask &= ~(1 << catchRes.exitCore);
             continue;
@@ -597,6 +947,11 @@ export function runWasmBlock(
       }
       break;
     }
+  }
+
+  // Always release CODE_EXEC page protections & caches on SMC before possibly falling back
+  if (exitReason === BB_EXIT_TRAP_SMC) {
+    handleSmcTrap(runtime, instance);
   }
 
   let totalExecutedCycles = 0n;

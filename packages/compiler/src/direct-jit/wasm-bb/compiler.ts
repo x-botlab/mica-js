@@ -88,6 +88,7 @@ import {
   CORE_PC_OFFSET,
   CORE_TIME_PS_OFFSET,
   CORE_TRAP_ADDR_OFFSET,
+  CORE_TRAP_MEMORY_OFFSET,
   HEADER_DEADLINE_PS_OFFSET,
   HEADER_EXIT_PC_OFFSET,
   HEADER_EXIT_REASON_OFFSET,
@@ -686,6 +687,10 @@ class BlockCodegen {
       this.w.i32Const(BB_EXIT_TRAP_FAULT);
       this.w.u8(OP_LOCAL_SET);
       this.w.u32(this.tmpI32C);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.coreCtxLocal);
+      this.w.i32Const(region.index);
+      this.w.i32Store(CORE_TRAP_MEMORY_OFFSET);
       this.emitTrapReturn(() => {
         this.w.u8(OP_LOCAL_GET);
         this.w.u32(this.tmpI32C);
@@ -712,6 +717,10 @@ class BlockCodegen {
     this.w.u8(OP_LOCAL_GET);
     this.w.u32(this.tmpI32A);
     this.w.i32Store(CORE_TRAP_ADDR_OFFSET);
+    this.w.u8(OP_LOCAL_GET);
+    this.w.u32(this.coreCtxLocal);
+    this.w.i32Const(region.index);
+    this.w.i32Store(CORE_TRAP_MEMORY_OFFSET);
     this.emitTrapReturn(() => this.w.i32Const(BB_EXIT_TRAP_FAULT));
     this.w.u8(OP_END);
 
@@ -746,6 +755,10 @@ class BlockCodegen {
       this.w.u8(OP_LOCAL_GET);
       this.w.u32(this.tmpI32A);
       this.w.i32Store(CORE_TRAP_ADDR_OFFSET);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.coreCtxLocal);
+      this.w.i32Const(region.index);
+      this.w.i32Store(CORE_TRAP_MEMORY_OFFSET);
 
       // Dispatch trap exit code by page tag
       // tag === MMIO (4) -> BB_EXIT_TRAP_MMIO
@@ -881,6 +894,10 @@ class BlockCodegen {
         break;
       }
       case 'trap': {
+        this.w.u8(OP_LOCAL_GET);
+        this.w.u32(this.coreCtxLocal);
+        this.w.i32Const(-1);
+        this.w.i32Store(CORE_TRAP_MEMORY_OFFSET);
         this.emitTrapReturn(() => this.w.i32Const(op.exitReason));
         break;
       }
@@ -988,6 +1005,10 @@ class BlockCodegen {
         break;
       }
       case 'redirect': {
+        const pcSlot = this.layout.stateByName.get(this.block.pcState);
+        if (pcSlot) {
+          this.emitWriteStateSlot(pcSlot.offset, pcSlot.kind, op.target);
+        }
         this.w.u8(OP_LOCAL_GET);
         this.w.u32(this.elapsedPsLocal);
         this.emitAsI64(op.delay);
@@ -1829,6 +1850,10 @@ class BlockCodegen {
       this.w.u32(this.coreCtxLocal);
       this.w.i32Const(slot.offset | 0);
       this.w.i32Store(CORE_TRAP_ADDR_OFFSET);
+      this.w.u8(OP_LOCAL_GET);
+      this.w.u32(this.coreCtxLocal);
+      this.w.i32Const(region.index);
+      this.w.i32Store(CORE_TRAP_MEMORY_OFFSET);
 
       this.w.u8(OP_LOCAL_GET);
       this.w.u32(this.tmpI32B);

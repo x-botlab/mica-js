@@ -339,6 +339,8 @@ export interface JitWasmBlockCoreSpec {
   readonly irqDirtyState: string;
   /** Optional per-core u32 states that must be 0 on solo entry (e.g. 'cm7a_itState'). */
   readonly zeroStates?: readonly string[];
+  /** Optional bitmask guards requiring `(Number(state) & mask) === 0` to admit this core (e.g. Cortex-M `itState & 0xf`). */
+  readonly maskedZeroStates?: readonly { readonly state: string; readonly mask: number }[];
   /** Per-core architectural scalar state names to sync in/out (e.g. r0..r12, sp, lr, pc, apsr, primask, fpscr, fpexc, itState). */
   readonly syncStates: readonly string[];
   /** Subset of numeric states that fit in u32 (reclassified in WasmBlockMemoryBacking for native i32 loads/stores). */
@@ -367,13 +369,18 @@ export interface JitWasmBlockProvider {
   readonly eventAtPsState: string;
   readonly lastCoreState: string;
   readonly activeCoreState?: string;
+  /** Writable guest memories shared across multiple cores (receive `PAGE_TAG_SHARED_SYNC` when 2+ cores are runnable). */
+  readonly sharedMemories?: readonly string[];
   /** Service/arbitrate PC to jump to if exitPc is outside valid executable windows. */
   readonly faultRedirectPc: number;
-  /** Decode current JIT PC into `{ coreIndex, guestPc, codeMemory }` or `undefined` if service/non-guest PC. */
-  readonly decodeActivePc: (
-    jitPc: number,
-  ) =>
-    | { readonly coreIndex: number; readonly guestPc: number; readonly codeMemory: string }
+  /** Decode current JIT PC into `{ coreIndex, guestPc, codeMemory, codeOffset }` or `undefined` if service/non-guest PC. */
+  readonly decodeActivePc: (jitPc: number) =>
+    | {
+        readonly coreIndex: number;
+        readonly guestPc: number;
+        readonly codeMemory: string;
+        readonly codeOffset?: number;
+      }
     | undefined;
   /** Encode guest PC back to `{ taggedPc, jitPc }`; return `taggedPc: -1, jitPc: faultRedirectPc` if invalid. */
   readonly encodeActivePc: (

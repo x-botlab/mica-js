@@ -26,15 +26,23 @@ export const CORE_PC_OFFSET = 12; // i32
 export const CORE_FLAGS_OFFSET = 16; // i32
 export const CORE_BUDGET_CYCLES_OFFSET = 20; // i32
 export const CORE_DISPATCH_CACHE_OFFSET = 24; // i32
+export const CORE_SINGLE_STEP_CACHE_OFFSET = 28; // i32
 export const CORE_EXECUTED_CYCLES_OFFSET = 32; // i64
 export const CORE_LAST_PAGE_TAG_OFFSET = 40; // i32 (diagnostics)
 export const CORE_TRAP_ADDR_OFFSET = 44; // i32 (diagnostics: failing guest addr / pc)
+export const CORE_TRAP_MEMORY_OFFSET = 52; // i32 (index in layout.memories, -1 if none)
+export const CORE_START_TIME_PS_OFFSET = 56; // i64
+export const CORE_RECONCILE_ISSUE_PS_OFFSET = 64; // i64
 
 export const DISPATCH_CACHE_ENTRIES = 2048;
 export const DISPATCH_CACHE_MASK = DISPATCH_CACHE_ENTRIES - 1;
 /** Direct-mapped dispatch cache slot: { expectedPc: i32, tableIndex: i32 } (8 bytes). */
 export const DISPATCH_CACHE_ENTRY_BYTES = 8;
 export const DISPATCH_CACHE_BYTE_SIZE = DISPATCH_CACHE_ENTRIES * DISPATCH_CACHE_ENTRY_BYTES;
+
+export const SINGLE_STEP_CACHE_ENTRIES = 512;
+export const SINGLE_STEP_CACHE_MASK = SINGLE_STEP_CACHE_ENTRIES - 1;
+export const SINGLE_STEP_CACHE_BYTE_SIZE = SINGLE_STEP_CACHE_ENTRIES * DISPATCH_CACHE_ENTRY_BYTES;
 
 export const CORE_FLAG_RUNNABLE = 1 << 0;
 export const CORE_FLAG_SLEEP = 1 << 1;
@@ -49,6 +57,8 @@ export const BB_EXIT_TRAP_SMC = 5;
 export const BB_EXIT_TRAP_SYNC = 6;
 export const BB_EXIT_TRAP_WFI = 7;
 export const BB_EXIT_TRAP_FAULT = 8;
+export const BB_EXIT_SINGLE_STEP_MISS_DEADLINE = 9;
+export const BB_EXIT_SINGLE_STEP_MISS_SYNC = 10;
 
 export const PAGE_SHIFT = 12;
 export const PAGE_SIZE = 4096;
@@ -96,6 +106,7 @@ export interface WasmBlockStateSlot {
 }
 
 export interface WasmBlockMemoryRegionLayout {
+  readonly index: number;
   readonly name: string;
   readonly byteLength: number;
   readonly dataOffset: number;
@@ -109,6 +120,7 @@ export interface WasmBlockMemoryLayout {
   readonly headerOffset: number;
   readonly coreContextsOffset: number;
   readonly dispatchCachesOffset: number;
+  readonly singleStepCachesOffset: number;
   readonly typedStatesOffset: number;
   readonly typedStatesByteLength: number;
   readonly pageTableOffset: number;

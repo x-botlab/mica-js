@@ -96,6 +96,7 @@ export const OP_I64_SUB = 0x7d;
 export const OP_I64_MUL = 0x7e;
 export const OP_I64_DIV_S = 0x7f;
 export const OP_I64_DIV_U = 0x80;
+export const OP_I64_REM_S = 0x81;
 export const OP_I64_AND = 0x83;
 export const OP_I64_OR = 0x84;
 export const OP_I64_SHL = 0x86;

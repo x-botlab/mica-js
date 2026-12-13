@@ -10,6 +10,7 @@ import {
   BB_EXIT_TRAP_SYNC,
   CORE_CYCLE_PS_OFFSET,
   CORE_EXECUTED_CYCLES_OFFSET,
+  CORE_PC_OFFSET,
   CORE_TIME_PS_OFFSET,
   PAGE_TAG_CODE_EXEC,
   PAGE_TAG_MMIO,
@@ -565,6 +566,7 @@ test('wasm-bb enforces 4KB page tags, traps accurately, and supports dynamic blo
   assert.equal(res.exitReason, BB_EXIT_TRAP_SMC);
   assert.equal(res.trapAddr, 0x1004);
   assert.equal(res.trapPageTag, PAGE_TAG_CODE_EXEC);
+  assert.equal(res.trapMemoryIndex, 0);
 
   // SYNC store trap on SHARED_SYNC page
   backing.writeState('addr', 0x3000);
@@ -572,6 +574,7 @@ test('wasm-bb enforces 4KB page tags, traps accurately, and supports dynamic blo
   res = session.runCore(0, { budgetCycles: 5, deadlinePs: 100_000n });
   assert.equal(res.exitReason, BB_EXIT_TRAP_SYNC);
   assert.equal(res.trapPageTag, PAGE_TAG_SHARED_SYNC);
+  assert.equal(res.trapMemoryIndex, 0);
 
   // MMIO load trap
   backing.writeState('addr', 0x2010);
@@ -579,6 +582,7 @@ test('wasm-bb enforces 4KB page tags, traps accurately, and supports dynamic blo
   res = session.runCore(0, { budgetCycles: 5, deadlinePs: 100_000n });
   assert.equal(res.exitReason, BB_EXIT_TRAP_MMIO);
   assert.equal(res.trapPageTag, PAGE_TAG_MMIO);
+  assert.equal(res.trapMemoryIndex, 0);
 
   // UNMAPPED page fault & out-of-bounds fault
   backing.setPageTag('mem', 0x0000, 4096, PAGE_TAG_UNMAPPED);
@@ -586,11 +590,13 @@ test('wasm-bb enforces 4KB page tags, traps accurately, and supports dynamic blo
   session.setCoreState(0, 0x500, 0n);
   res = session.runCore(0, { budgetCycles: 5, deadlinePs: 100_000n });
   assert.equal(res.exitReason, BB_EXIT_TRAP_FAULT);
+  assert.equal(res.trapMemoryIndex, 0);
 
   backing.writeState('addr', 20000);
   session.setCoreState(0, 0x500, 0n);
   res = session.runCore(0, { budgetCycles: 5, deadlinePs: 100_000n });
   assert.equal(res.exitReason, BB_EXIT_TRAP_FAULT);
+  assert.equal(res.trapMemoryIndex, 0);
 
   // invalidateBlock recompilation
   assert.equal(session.invalidateBlock(0x500), true);
@@ -1199,6 +1205,7 @@ test('wasm-bb runMultiCore parks PAGE_TAG_SHARED_SYNC core until peer catches up
   assert.equal(res.exitPc, 0x104);
   assert.equal(res.trapPageTag, PAGE_TAG_SHARED_SYNC);
   assert.equal(res.trapAddr, 0x10);
+  assert.equal(res.trapMemoryIndex, 1);
   assert.equal(
     backing.view.getBigInt64(backing.coreContextOffset(0) + CORE_TIME_PS_OFFSET, true),
     4_000n,
@@ -1209,4 +1216,436 @@ test('wasm-bb runMultiCore parks PAGE_TAG_SHARED_SYNC core until peer catches up
   );
   assert.equal(backing.readState('c0_r0'), 1);
   assert.equal(backing.readState('c1_r0'), 1);
+});
+
+test('wasm-bb preserves nested pcState writes across structured if (Cortex-M bx lr)', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    states: [
+      { name: 'pc', kind: 'u32' },
+      { name: 'lr', kind: 'u32' },
+    ],
+    memories: [{ name: 'sram', byteLength: 4096 }],
+  });
+
+  // Mirror Cortex-M `bx lr` lowered IR:
+  //   writeState(pc, 0x102);
+  //   if ((lr >>> 0) < 0xffffffe0) {
+  //     writeState(pc, lr & ~1);
+  //   } else {
+  //     if ((lr & 0xf) === 1) { call(__wasmBbTrapMmio) } else { writeState(pc, lr & ~1) }
+  //   }
+  const b = makeStepBuilder();
+  b.writeState('pc', b.cNum(0x102));
+  const lr = b.readState('lr');
+  const lrMasked = b.bin('bitAnd', lr, b.cNum(0xffff_fffe));
+  const isNormal = b.cmp(
+    'lessThan',
+    b.bin('shiftRightUnsigned', lr, b.cNum(0)),
+    b.cNum(0xffff_ffe0),
+  );
+  const isExcReturn = b.cmp('equal', b.bin('bitAnd', lr, b.cNum(0xf)), b.cNum(1));
+  b.ops.push({
+    kind: 'if',
+    condition: isNormal,
+    yes: {
+      operations: [{ kind: 'write', resource: 'state', name: 'pc', value: lrMasked }],
+    },
+    no: {
+      operations: [
+        {
+          kind: 'if',
+          condition: isExcReturn,
+          yes: { operations: [{ kind: 'call', name: '__wasmBbTrapMmio', args: [] }] },
+          no: {
+            operations: [{ kind: 'write', resource: 'state', name: 'pc', value: lrMasked }],
+          },
+        },
+      ],
+    },
+  });
+  b.elapse(b.cNum(4000));
+
+  const backing = createWasmBlockMemoryBacking(layout);
+  const session = createWasmBlockSession(backing, { selfLoop: true });
+  session.compileAndRegisterBlock({
+    entryPc: 0x100,
+    fallthroughPc: 0x102,
+    pcState: 'pc',
+    trapCallNames: new Map([['__wasmBbTrapMmio', BB_EXIT_TRAP_MMIO]]),
+    steps: [{ pc: 0x100, body: b.finish() }],
+  });
+
+  // 1) Normal return: jumps to lr & ~1 (NOT fallthroughPc 0x102)
+  backing.writeState('pc', 0x100);
+  backing.writeState('lr', 0x205);
+  session.setCoreState(0, 0x100, 0n);
+  const normal = session.runCore(0, { budgetCycles: 10, deadlinePs: 100_000n });
+  assert.equal(normal.exitReason, BB_EXIT_MISS);
+  assert.equal(normal.exitPc, 0x204);
+  assert.equal(backing.readState('pc'), 0x204);
+
+  // 2) Exception return: traps MMIO cleanly with CORE_PC and pcState at entryPc
+  backing.writeState('pc', 0x100);
+  backing.writeState('lr', 0xffff_fff1);
+  session.setCoreState(0, 0x100, 10_000n);
+  const exc = session.runCore(0, { budgetCycles: 10, deadlinePs: 100_000n });
+  assert.equal(exc.exitReason, BB_EXIT_TRAP_MMIO);
+  assert.equal(exc.exitPc, 0x100);
+  assert.equal(backing.readState('pc'), 0x100);
+  assert.equal(
+    backing.view.getInt32(backing.coreContextOffset(0) + CORE_PC_OFFSET, true) >>> 0,
+    0x100,
+  );
+});
+
+test('wasm-bb handles conditional partial pcState write inside one-armed if', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    states: [
+      { name: 'pc', kind: 'u32' },
+      { name: 'r0', kind: 'u32' },
+    ],
+    memories: [{ name: 'sram', byteLength: 4096 }],
+  });
+
+  const b = makeStepBuilder();
+  const r0 = b.readState('r0');
+  const take = b.cmp('notEqual', r0, b.cNum(0));
+  b.ops.push({
+    kind: 'if',
+    condition: take,
+    yes: {
+      operations: [
+        { kind: 'write', resource: 'state', name: 'pc', value: b.cNum(0x300) },
+        { kind: 'write', resource: 'state', name: 'r0', value: b.cNum(1) },
+      ],
+    },
+  });
+  b.elapse(b.cNum(4000));
+
+  const backing = createWasmBlockMemoryBacking(layout);
+  const session = createWasmBlockSession(backing, { selfLoop: true });
+  session.compileAndRegisterBlock({
+    entryPc: 0x100,
+    fallthroughPc: 0x104,
+    pcState: 'pc',
+    steps: [{ pc: 0x100, body: b.finish() }],
+  });
+
+  // Condition true -> jumps to 0x300
+  backing.writeState('pc', 0x100);
+  backing.writeState('r0', 5);
+  session.setCoreState(0, 0x100, 0n);
+  const taken = session.runCore(0, { budgetCycles: 10, deadlinePs: 100_000n });
+  assert.equal(taken.exitReason, BB_EXIT_MISS);
+  assert.equal(taken.exitPc, 0x300);
+  assert.equal(backing.readState('pc'), 0x300);
+  assert.equal(backing.readState('r0'), 1);
+
+  // Condition false -> falls through to 0x104
+  backing.writeState('pc', 0x100);
+  backing.writeState('r0', 0);
+  session.setCoreState(0, 0x100, 0n);
+  const fall = session.runCore(0, { budgetCycles: 10, deadlinePs: 100_000n });
+  assert.equal(fall.exitReason, BB_EXIT_MISS);
+  assert.equal(fall.exitPc, 0x104);
+  assert.equal(backing.readState('pc'), 0x104);
+  assert.equal(backing.readState('r0'), 0);
+});
+
+test('wasm-bb runMultiCore realigns lagging core at nearest peer timestamp without flipping lastCore', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    coreCount: 3,
+    states: [
+      { name: 'c1_pc', kind: 'u32' },
+      { name: 'c1_r0', kind: 'i32' },
+      { name: 'c2_pc', kind: 'u32' },
+      { name: 'c2_r0', kind: 'i32' },
+    ],
+    memories: [{ name: 'sram', byteLength: 4096 }],
+  });
+  const backing = createWasmBlockMemoryBacking(layout);
+  const session = createWasmBlockSession(backing, { selfLoop: true });
+
+  const makeLoop = (coreIndex, cyclePs) => {
+    const entryPc = 0x100 + coreIndex * 0x10;
+    const b = makeStepBuilder();
+    b.writeState(`c${coreIndex}_r0`, b.bin('add', b.readState(`c${coreIndex}_r0`), b.cNum(1)));
+    b.writeState(`c${coreIndex}_pc`, b.cNum(entryPc));
+    b.elapse(b.cNum(cyclePs));
+    return {
+      entryPc,
+      fallthroughPc: entryPc + 4,
+      pcState: `c${coreIndex}_pc`,
+      steps: [{ pc: entryPc, body: b.finish() }],
+    };
+  };
+
+  for (const c of [1, 2]) {
+    backing.writeState(`c${c}_pc`, 0x100 + c * 0x10);
+    backing.writeState(`c${c}_r0`, 0);
+    backing.view.setInt32(backing.coreContextOffset(c) + CORE_CYCLE_PS_OFFSET, 4_000, true);
+  }
+  // Core 1 already at 4_000n, Core 2 lagging at 0n, lastCore = 1.
+  // Core 2 must catch up only to 4_000n (not quantum-overshoot past Core 1), setting lastCore = 2
+  // before both execute tied cycles cleanly and finish at 40_000n with lastCore = 2.
+  session.setCoreState(1, 0x110, 4_000n);
+  session.setCoreState(2, 0x120, 0n);
+
+  const res = session.runMultiCore({
+    activeCoreMask: 0b110,
+    lastCore: 1,
+    deadlinePs: 40_000n,
+    quantumPs: 20_000n,
+    resolveBlock: (coreIndex) => makeLoop(coreIndex, 4_000),
+  });
+
+  assert.equal(res.exitReason, BB_EXIT_DEADLINE);
+  assert.equal(res.lastCore, 2);
+  assert.equal(backing.readState('c1_r0'), 9);
+  assert.equal(backing.readState('c2_r0'), 10);
+});
+
+test('wasm-bb runMultiCore services PAGE_TAG_SHARED_SYNC and straddles in-Wasm across 3 staggered cores', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    coreCount: 3,
+    states: [
+      { name: 'c0_pc', kind: 'u32' },
+      { name: 'c0_r0', kind: 'u32' },
+      { name: 'c0_r2', kind: 'u32' },
+      { name: 'c1_pc', kind: 'u32' },
+      { name: 'c1_r0', kind: 'u32' },
+      { name: 'c1_r2', kind: 'u32' },
+      { name: 'c2_pc', kind: 'u32' },
+      { name: 'c2_r0', kind: 'u32' },
+      { name: 'c2_r2', kind: 'u32' },
+    ],
+    memories: [{ name: 'sram', byteLength: 4096, initialTag: PAGE_TAG_SHARED_SYNC }],
+  });
+
+  const periods = [10_000, 4_000, 4_000];
+  const starts = [0n, 0n, 2_000n];
+  const iters = [3, 5, 4];
+
+  const makeStepsForCore = (c) => {
+    const cyclePs = periods[c];
+    const base = 0x1000 + c * 0x100;
+    const pcState = `c${c}_pc`;
+    const r0State = `c${c}_r0`;
+    const r2State = `c${c}_r2`;
+
+    const s0 = makeStepBuilder();
+    s0.writeState(r2State, s0.bin('subtract', s0.readState(r2State), s0.cNum(1)));
+    s0.writeState(pcState, s0.cNum(base + 4));
+    s0.elapse(s0.cNum(cyclePs));
+
+    const s1 = makeStepBuilder();
+    const loopMore = s1.cmp('notEqual', s1.readState(r2State), s1.cNum(0));
+    s1.writeState(pcState, s1.selConst(loopMore, base, base + 8));
+    s1.elapse(s1.cNum(cyclePs));
+
+    const s2 = makeStepBuilder();
+    s2.writeState(r0State, s2.load('load32le', 'sram', s2.cNum(0)));
+    s2.writeState(pcState, s2.cNum(base + 12));
+    s2.elapse(s2.cNum(cyclePs));
+
+    const s3 = makeStepBuilder();
+    s3.writeState(r0State, s3.bin('add', s3.readState(r0State), s3.cNum(c + 1)));
+    s3.writeState(pcState, s3.cNum(base + 16));
+    s3.elapse(s3.cNum(cyclePs));
+
+    const s4 = makeStepBuilder();
+    s4.store('store32le', 'sram', s4.cNum(0), s4.readState(r0State));
+    s4.writeState(r2State, s4.cNum(iters[c]));
+    s4.writeState(pcState, s4.cNum(base));
+    s4.elapse(s4.cNum(cyclePs));
+
+    const steps = [
+      { pc: base, body: s0.finish() },
+      { pc: base + 4, body: s1.finish() },
+      { pc: base + 8, body: s2.finish() },
+      { pc: base + 12, body: s3.finish() },
+      { pc: base + 16, body: s4.finish() },
+    ];
+    return new Map([
+      [base, { entryPc: base, fallthroughPc: base + 8, pcState, steps: steps.slice(0, 2) }],
+      [base + 4, { entryPc: base + 4, fallthroughPc: base + 8, pcState, steps: steps.slice(1, 2) }],
+      [
+        base + 8,
+        { entryPc: base + 8, fallthroughPc: base + 16, pcState, steps: steps.slice(2, 4) },
+      ],
+      [
+        base + 12,
+        { entryPc: base + 12, fallthroughPc: base + 16, pcState, steps: steps.slice(3, 4) },
+      ],
+      [
+        base + 16,
+        { entryPc: base + 16, fallthroughPc: base + 20, pcState, steps: steps.slice(4, 5) },
+      ],
+    ]);
+  };
+
+  const blocksByCore = [0, 1, 2].map(makeStepsForCore);
+
+  // Strict chronological cycle-by-cycle reference model
+  const runReferenceWindow = (refState, deadlinePs) => {
+    while (true) {
+      let bestCore = -1;
+      let bestTime = deadlinePs;
+      for (let off = 1; off <= 3; off++) {
+        const c = (refState.lastCore + off) % 3;
+        if (refState.timePs[c] < bestTime) {
+          bestTime = refState.timePs[c];
+          bestCore = c;
+        }
+      }
+      if (bestCore < 0) return { exitCore: refState.lastCore, lastCore: refState.lastCore };
+      if (bestTime + BigInt(periods[bestCore]) > deadlinePs) {
+        return { exitCore: bestCore, lastCore: refState.lastCore };
+      }
+      const base = 0x1000 + bestCore * 0x100;
+      const stepOff = (refState.pc[bestCore] - base) >>> 0;
+      if (stepOff === 0) {
+        refState.r2[bestCore] = (refState.r2[bestCore] - 1) >>> 0;
+        refState.pc[bestCore] = base + 4;
+      } else if (stepOff === 4) {
+        refState.pc[bestCore] = refState.r2[bestCore] !== 0 ? base : base + 8;
+      } else if (stepOff === 8) {
+        refState.r0[bestCore] = refState.sram0 >>> 0;
+        refState.pc[bestCore] = base + 12;
+      } else if (stepOff === 12) {
+        refState.r0[bestCore] = (refState.r0[bestCore] + bestCore + 1) >>> 0;
+        refState.pc[bestCore] = base + 16;
+      } else if (stepOff === 16) {
+        refState.sram0 = refState.r0[bestCore] >>> 0;
+        refState.r2[bestCore] = iters[bestCore];
+        refState.pc[bestCore] = base;
+      }
+      refState.timePs[bestCore] += BigInt(periods[bestCore]);
+      refState.lastCore = bestCore;
+    }
+  };
+
+  const refState = {
+    timePs: [...starts],
+    pc: [0, 1, 2].map((c) => 0x1000 + c * 0x100),
+    r0: [0, 0, 0],
+    r2: [...iters],
+    sram0: 0,
+    lastCore: 2,
+  };
+
+  const backing = createWasmBlockMemoryBacking(layout);
+  const session = createWasmBlockSession(backing, { selfLoop: true });
+  for (let c = 0; c < 3; c++) {
+    const base = 0x1000 + c * 0x100;
+    backing.writeState(`c${c}_pc`, base);
+    backing.writeState(`c${c}_r0`, 0);
+    backing.writeState(`c${c}_r2`, iters[c]);
+    session.setCoreState(c, base, starts[c]);
+    backing.view.setInt32(backing.coreContextOffset(c) + CORE_CYCLE_PS_OFFSET, periods[c], true);
+  }
+
+  const resolveBlock = (coreIndex, pc) => blocksByCore[coreIndex].get(pc);
+  const resolveSingleStep = (coreIndex, pc) => {
+    const blk = blocksByCore[coreIndex].get(pc);
+    return blk ? { ...blk, fallthroughPc: blk.steps[0].pc + 4, steps: [blk.steps[0]] } : undefined;
+  };
+
+  const snapshot = () => {
+    const sramRegion = layout.memoryByName.get('sram');
+    return {
+      sram0: backing.view.getUint32(sramRegion.dataOffset, true),
+      timePs: [0, 1, 2].map((c) =>
+        backing.view.getBigInt64(backing.coreContextOffset(c) + CORE_TIME_PS_OFFSET, true),
+      ),
+      pc: [0, 1, 2].map((c) => backing.readState(`c${c}_pc`)),
+      r0: [0, 1, 2].map((c) => backing.readState(`c${c}_r0`)),
+      r2: [0, 1, 2].map((c) => backing.readState(`c${c}_r2`)),
+    };
+  };
+
+  // Window 1: compiles blocks and single steps on demand, finishes in one runMultiCore call
+  const refW1 = runReferenceWindow(refState, 200_000n);
+  const res1 = session.runMultiCore({
+    activeCoreMask: 0b111,
+    lastCore: 2,
+    deadlinePs: 200_000n,
+    quantumPs: 40_000n,
+    resolveBlock,
+    resolveSingleStep,
+  });
+  assert.equal(res1.exitReason, BB_EXIT_DEADLINE);
+  assert.equal(res1.exitCore, refW1.exitCore);
+  assert.equal(res1.lastCore, refW1.lastCore);
+  assert.deepEqual(snapshot(), {
+    sram0: refState.sram0,
+    timePs: refState.timePs,
+    pc: refState.pc,
+    r0: refState.r0,
+    r2: refState.r2,
+  });
+
+  // Window 2 & 3: verify warm caches converge to 1 Wasm dispatch per window (0 JS trap exits)
+  const refW2 = runReferenceWindow(refState, 400_000n);
+  const res2 = session.runMultiCore({
+    activeCoreMask: 0b111,
+    lastCore: res1.lastCore,
+    deadlinePs: 400_000n,
+    quantumPs: 40_000n,
+    resolveBlock,
+    resolveSingleStep,
+  });
+  assert.equal(res2.exitReason, BB_EXIT_DEADLINE);
+  assert.equal(res2.exitCore, refW2.exitCore);
+  assert.equal(res2.lastCore, refW2.lastCore);
+  assert.deepEqual(snapshot(), {
+    sram0: refState.sram0,
+    timePs: refState.timePs,
+    pc: refState.pc,
+    r0: refState.r0,
+    r2: refState.r2,
+  });
+
+  const refW3 = runReferenceWindow(refState, 800_000n);
+  const res3 = session.runMultiCore({
+    activeCoreMask: 0b111,
+    lastCore: res2.lastCore,
+    deadlinePs: 800_000n,
+    quantumPs: 40_000n,
+    resolveBlock,
+    resolveSingleStep,
+  });
+  assert.equal(res3.exitReason, BB_EXIT_DEADLINE);
+  assert.equal(res3.exitCore, refW3.exitCore);
+  assert.equal(res3.lastCore, refW3.lastCore);
+  assert.equal(res3.dispatches, res3.blocksCompiled + 1);
+  assert.deepEqual(snapshot(), {
+    sram0: refState.sram0,
+    timePs: refState.timePs,
+    pc: refState.pc,
+    r0: refState.r0,
+    r2: refState.r2,
+  });
+
+  const refW4 = runReferenceWindow(refState, 1_600_000n);
+  const res4 = session.runMultiCore({
+    activeCoreMask: 0b111,
+    lastCore: res3.lastCore,
+    deadlinePs: 1_600_000n,
+    quantumPs: 40_000n,
+    resolveBlock,
+    resolveSingleStep,
+  });
+  assert.equal(res4.exitReason, BB_EXIT_DEADLINE);
+  assert.equal(res4.exitCore, refW4.exitCore);
+  assert.equal(res4.lastCore, refW4.lastCore);
+  assert.equal(res4.blocksCompiled, 0);
+  assert.equal(res4.dispatches, 1);
+  assert.deepEqual(snapshot(), {
+    sram0: refState.sram0,
+    timePs: refState.timePs,
+    pc: refState.pc,
+    r0: refState.r0,
+    r2: refState.r2,
+  });
 });

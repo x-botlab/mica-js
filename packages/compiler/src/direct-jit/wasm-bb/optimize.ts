@@ -1210,6 +1210,20 @@ function findMutatedLocals(region: RegionIR): Set<number> {
   return mutated;
 }
 
+function containsPcMutation(list: readonly WasmBbOp[], pcState: string): boolean {
+  for (const op of list) {
+    if (op.kind === 'redirect') return true;
+    if (op.kind === 'writeState' && op.state === pcState) return true;
+    if (
+      op.kind === 'if' &&
+      (containsPcMutation(op.yes, pcState) || containsPcMutation(op.no, pcState))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Normalizes trailing `redirect` or `if (cond) { write pc / redirect / elapse } else { ... }`
  * (including before trailing `elapse` ops emitted by Cortex-M branch instructions) into linear ops + exitTarget.
@@ -1287,62 +1301,70 @@ function normalizeTerminalControlFlow(
           break;
         }
       }
-      const prevPcValueId =
-        prevPcWriteIdx >= 0
-          ? (ops[prevPcWriteIdx] as Extract<WasmBbOp, { kind: 'writeState' }>).value
-          : undefined;
-      if (prevPcWriteIdx >= 0) {
-        ops.splice(prevPcWriteIdx, 1);
-        ctrlIdx--;
-      }
+      const hasEarlierNestedPcMut =
+        (yInfo.targetOpId === undefined || nInfo.targetOpId === undefined) &&
+        prevPcWriteIdx === -1 &&
+        ops
+          .slice(0, ctrlIdx)
+          .some((earlier) => earlier.kind === 'if' && containsPcMutation([earlier], pcState));
+      if (!hasEarlierNestedPcMut) {
+        const prevPcValueId =
+          prevPcWriteIdx >= 0
+            ? (ops[prevPcWriteIdx] as Extract<WasmBbOp, { kind: 'writeState' }>).value
+            : undefined;
+        if (prevPcWriteIdx >= 0) {
+          ops.splice(prevPcWriteIdx, 1);
+          ctrlIdx--;
+        }
 
-      const pureTail: WasmBbOp[] = [];
-      for (const bop of tailCtrl.yes) if (isPureValueOp(bop)) pureTail.push(bop);
-      for (const bop of tailCtrl.no) if (isPureValueOp(bop)) pureTail.push(bop);
-      const emittedTail: WasmBbOp[] = [];
-      const fallbackId =
-        prevPcValueId ?? ctx.emit({ kind: 'constNum', value: fallthroughPc }, emittedTail);
-      const yTarget = yInfo.targetOpId ?? fallbackId;
-      const nTarget = nInfo.targetOpId ?? fallbackId;
-      if (yInfo.delayOpId !== undefined || nInfo.delayOpId !== undefined) {
-        const yDur = yInfo.delayOpId ?? ctx.emit({ kind: 'constNum', value: 0 }, emittedTail);
-        const nDur = nInfo.delayOpId ?? ctx.emit({ kind: 'constNum', value: 0 }, emittedTail);
-        const durId =
-          yDur === nDur
-            ? yDur
-            : ctx.emit(
-                { kind: 'select', condition: tailCtrl.condition, yes: yDur, no: nDur },
-                emittedTail,
-              );
-        ctx.emit({ kind: 'elapse', duration: durId }, emittedTail);
+        const pureTail: WasmBbOp[] = [];
+        for (const bop of tailCtrl.yes) if (isPureValueOp(bop)) pureTail.push(bop);
+        for (const bop of tailCtrl.no) if (isPureValueOp(bop)) pureTail.push(bop);
+        const emittedTail: WasmBbOp[] = [];
+        const fallbackId =
+          prevPcValueId ?? ctx.emit({ kind: 'constNum', value: fallthroughPc }, emittedTail);
+        const yTarget = yInfo.targetOpId ?? fallbackId;
+        const nTarget = nInfo.targetOpId ?? fallbackId;
+        if (yInfo.delayOpId !== undefined || nInfo.delayOpId !== undefined) {
+          const yDur = yInfo.delayOpId ?? ctx.emit({ kind: 'constNum', value: 0 }, emittedTail);
+          const nDur = nInfo.delayOpId ?? ctx.emit({ kind: 'constNum', value: 0 }, emittedTail);
+          const durId =
+            yDur === nDur
+              ? yDur
+              : ctx.emit(
+                  { kind: 'select', condition: tailCtrl.condition, yes: yDur, no: nDur },
+                  emittedTail,
+                );
+          ctx.emit({ kind: 'elapse', duration: durId }, emittedTail);
+        }
+        const yt = ctx.asConstNum(yTarget);
+        const nt = ctx.asConstNum(nTarget);
+        let exitRes: WasmBlockExitTarget;
+        if (yt !== undefined && nt !== undefined) {
+          exitRes =
+            yt >>> 0 === nt >>> 0
+              ? { kind: 'constant', targetPc: yt >>> 0 }
+              : {
+                  kind: 'conditional',
+                  condition: tailCtrl.condition,
+                  truePc: yt >>> 0,
+                  falsePc: nt >>> 0,
+                };
+        } else {
+          const pcSel = ctx.emit(
+            {
+              kind: 'select',
+              condition: tailCtrl.condition,
+              yes: yTarget,
+              no: nTarget,
+            },
+            emittedTail,
+          );
+          exitRes = { kind: 'dynamic', targetOpId: pcSel };
+        }
+        ops.splice(ctrlIdx, 1, ...pureTail, ...emittedTail);
+        return exitRes;
       }
-      const yt = ctx.asConstNum(yTarget);
-      const nt = ctx.asConstNum(nTarget);
-      let exitRes: WasmBlockExitTarget;
-      if (yt !== undefined && nt !== undefined) {
-        exitRes =
-          yt >>> 0 === nt >>> 0
-            ? { kind: 'constant', targetPc: yt >>> 0 }
-            : {
-                kind: 'conditional',
-                condition: tailCtrl.condition,
-                truePc: yt >>> 0,
-                falsePc: nt >>> 0,
-              };
-      } else {
-        const pcSel = ctx.emit(
-          {
-            kind: 'select',
-            condition: tailCtrl.condition,
-            yes: yTarget,
-            no: nTarget,
-          },
-          emittedTail,
-        );
-        exitRes = { kind: 'dynamic', targetOpId: pcSel };
-      }
-      ops.splice(ctrlIdx, 1, ...pureTail, ...emittedTail);
-      return exitRes;
     }
   }
 
@@ -1354,6 +1376,29 @@ function normalizeTerminalControlFlow(
       lastPcWriteIdx = i;
       break;
     }
+  }
+
+  let firstNestedPcMutIdx = -1;
+  for (let i = lastPcWriteIdx + 1; i < ops.length; i++) {
+    const op = ops[i]!;
+    if (
+      op.kind === 'if' &&
+      (containsPcMutation(op.yes, pcState) || containsPcMutation(op.no, pcState))
+    ) {
+      firstNestedPcMutIdx = i;
+      break;
+    }
+  }
+
+  if (firstNestedPcMutIdx !== -1) {
+    if (lastPcWriteIdx === -1) {
+      const initOps: WasmBbOp[] = [];
+      const fallId = ctx.emit({ kind: 'constNum', value: fallthroughPc >>> 0 }, initOps);
+      ctx.emit({ kind: 'writeState', state: pcState, value: fallId }, initOps);
+      ops.splice(firstNestedPcMutIdx, 0, ...initOps);
+    }
+    const finalPcId = ctx.emit({ kind: 'readState', state: pcState }, ops);
+    return { kind: 'dynamic', targetOpId: finalPcId };
   }
 
   if (lastPcWriteIdx === -1) {

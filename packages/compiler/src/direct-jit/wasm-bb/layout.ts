@@ -2,6 +2,8 @@ import { getWasmHostApi, type WasmMemoryHandle } from '../wasm/layout.js';
 import {
   CORE_CTX_STRIDE,
   CORE_DISPATCH_CACHE_OFFSET,
+  CORE_SINGLE_STEP_CACHE_OFFSET,
+  CORE_TRAP_MEMORY_OFFSET,
   DISPATCH_CACHE_BYTE_SIZE,
   DISPATCH_CACHE_ENTRIES,
   DISPATCH_CACHE_ENTRY_BYTES,
@@ -17,6 +19,8 @@ import {
   PAGE_SIZE,
   PAGE_TAG_RO_FLASH,
   PAGE_TAG_RW_RAM,
+  SINGLE_STEP_CACHE_BYTE_SIZE,
+  SINGLE_STEP_CACHE_ENTRIES,
   type WasmBlockMemoryLayout,
   type WasmBlockMemoryRegionLayout,
   type WasmBlockMemorySpec,
@@ -57,8 +61,12 @@ export function computeWasmBlockMemoryLayout(
   const headerOffset = 0;
   const coreContextsOffset = alignUp(HEADER_BYTE_SIZE, 64);
   const dispatchCachesOffset = alignUp(coreContextsOffset + coreCount * CORE_CTX_STRIDE, 64);
-  const typedStatesOffset = alignUp(
+  const singleStepCachesOffset = alignUp(
     dispatchCachesOffset + coreCount * DISPATCH_CACHE_BYTE_SIZE,
+    64,
+  );
+  const typedStatesOffset = alignUp(
+    singleStepCachesOffset + coreCount * SINGLE_STEP_CACHE_BYTE_SIZE,
     64,
   );
 
@@ -135,6 +143,7 @@ export function computeWasmBlockMemoryLayout(
   for (const meta of pageMeta) {
     memCursor = alignUp(memCursor, 64);
     const region: WasmBlockMemoryRegionLayout = {
+      index: memories.length,
       name: meta.name,
       byteLength: meta.byteLength,
       dataOffset: memCursor,
@@ -156,6 +165,7 @@ export function computeWasmBlockMemoryLayout(
     headerOffset,
     coreContextsOffset,
     dispatchCachesOffset,
+    singleStepCachesOffset,
     typedStatesOffset,
     typedStatesByteLength,
     pageTableOffset,
@@ -235,16 +245,23 @@ export function createWasmBlockMemoryBacking(
   for (let core = 0; core < layout.coreCount; core++) {
     const ctxOffset = layout.coreContextsOffset + core * CORE_CTX_STRIDE;
     const cacheOffset = layout.dispatchCachesOffset + core * DISPATCH_CACHE_BYTE_SIZE;
+    const singleStepCacheOffset =
+      layout.singleStepCachesOffset + core * SINGLE_STEP_CACHE_BYTE_SIZE;
     view.setInt32(ctxOffset + CORE_DISPATCH_CACHE_OFFSET, cacheOffset, true);
+    view.setInt32(ctxOffset + CORE_SINGLE_STEP_CACHE_OFFSET, singleStepCacheOffset, true);
+    view.setInt32(ctxOffset + CORE_TRAP_MEMORY_OFFSET, -1, true);
   }
 
   const resetDispatchCache = (coreIndex?: number): void => {
     const start = coreIndex === undefined ? 0 : coreIndex;
     const end = coreIndex === undefined ? layout.coreCount : coreIndex + 1;
+    const totalWords = (DISPATCH_CACHE_ENTRIES * DISPATCH_CACHE_ENTRY_BYTES) >> 2;
+    const totalSingleStepWords = (SINGLE_STEP_CACHE_ENTRIES * DISPATCH_CACHE_ENTRY_BYTES) >> 2;
     for (let core = start; core < end; core++) {
       const base = (layout.dispatchCachesOffset + core * DISPATCH_CACHE_BYTE_SIZE) >> 2;
-      const totalWords = (DISPATCH_CACHE_ENTRIES * DISPATCH_CACHE_ENTRY_BYTES) >> 2;
       i32.fill(-1, base, base + totalWords);
+      const ssBase = (layout.singleStepCachesOffset + core * SINGLE_STEP_CACHE_BYTE_SIZE) >> 2;
+      i32.fill(-1, ssBase, ssBase + totalSingleStepWords);
     }
   };
   resetDispatchCache();
