@@ -1,5 +1,16 @@
 # @mica-js/sdk
 
+## 0.22.0
+
+### Minor Changes
+
+- c4f9b68: 支持 Direct 多时钟寄存器循环合批（`markDirectBatch`、`directBatchDiagnostics`、`batchExecution`）与跨分片短路径融合执行。
+
+### Patch Changes
+
+- Updated dependencies [c4f9b68]
+  - @mica-js/simulator@2.20.0
+
 ## 0.21.0
 
 ### Minor Changes
