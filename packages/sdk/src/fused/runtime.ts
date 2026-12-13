@@ -17,6 +17,7 @@ import {
   CompositeFlattenError,
   buildFlattenedBoardPlan,
   type CompositeAttachment,
+  type FlattenedBoardPlan,
 } from './composite.js';
 import { diagnostic, FusedRuntimeError } from './diagnostics.js';
 import type { DiagnosticSink, RuntimeDiagnostic } from './diagnostics.js';
@@ -32,6 +33,7 @@ import {
   validateMemoryRead,
   validateResetOptions,
   validateStepOptions,
+  type DebugContinueEvent,
   type DebugExecutionState,
   type DebugResetOptions,
   type DebugStepOptions,
@@ -44,6 +46,8 @@ import {
   type ModelDebugTarget,
   type VerifiedBreakpoint,
 } from './debug.js';
+import type { BoardTrapEvent } from '@mica-js/simulator';
+import type { Disposable } from '@mica-js/core/lifecycle';
 import { ModelBinding, ModelDisconnectedError, ModelFault } from './models.js';
 import { MethodError, isMethodError, type ModelPhysicsBridge } from './model.js';
 import type { RuntimeModelClient, RuntimeModelEvent } from './models.js';
@@ -105,6 +109,8 @@ export interface HeadlessRuntimeOptions {
    * Validated before preparation, forwarded to every board this session creates and kept across reset.
    */
   readonly wasmShards?: boolean;
+  /** Optional predicate returning true when an external driver continuously steps this runtime. */
+  readonly isExternallyRunning?: () => boolean;
 }
 
 export interface RuntimeState {
@@ -156,11 +162,23 @@ interface LiveDebugTarget {
   readonly target: ModelDebugTarget;
 }
 
+interface PendingStepTracker {
+  readonly instanceId: string;
+  readonly armedSession: Session;
+  readonly deadline: number;
+  readonly resolve: (result: DebugStepResult) => void;
+  readonly reject: (reason: Error) => void;
+  settled: boolean;
+}
+
 class Session {
   readonly board: Board;
+  readonly #plan: FlattenedBoardPlan;
   readonly #bindings = new Map<string, ModelBinding>();
   readonly #compositeBindings: ModelBinding[] = [];
+  readonly #compositeAttachments: readonly CompositeAttachment[];
   readonly #subInstanceToOuter: ReadonlyMap<string, string>;
+  readonly #debugSimInstanceIds = new Map<string, readonly string[]>();
   readonly #debugTargets = new Map<string, LiveDebugTarget>();
   readonly #debugDescriptors: readonly DebugTargetDescriptor[];
 
@@ -210,6 +228,8 @@ class Session {
       return binding;
     });
     this.#subInstanceToOuter = plan.subInstanceToOuter;
+    this.#compositeAttachments = plan.compositeAttachments;
+    this.#plan = plan;
 
     try {
       this.board = createBoard(
@@ -231,6 +251,7 @@ class Session {
     }
 
     const descriptors: DebugTargetDescriptor[] = [];
+    const compositeDebugSubIds = new Map<string, readonly string[]>();
     try {
       for (const attachment of plan.compositeAttachments as readonly CompositeAttachment[]) {
         attachment.binding.attachComposite((events) =>
@@ -241,14 +262,15 @@ class Session {
           }),
         );
         attachment.flushStartupEvents();
+        compositeDebugSubIds.set(attachment.instance.instanceId, attachment.debugSimInstanceIds());
       }
       for (const instance of prepared.instances) {
         const device = prepared.devices.get(instance.deviceId);
         const debugDecl = device?.package.manifest.model?.debug;
         if (debugDecl === undefined) continue;
         const binding = this.#bindings.get(instance.instanceId);
-        const target = binding?.debug;
-        if (target === undefined) {
+        const initialTarget = binding?.debug;
+        if (binding === undefined || initialTarget === undefined) {
           throw new ModelFault(
             'model/invalid-interface',
             `Model ${instance.instanceId} declares model.debug but exposes no debug target`,
@@ -256,7 +278,10 @@ class Session {
         }
         let registerGroups: ReturnType<typeof snapshotRegisterGroups>;
         try {
-          registerGroups = snapshotRegisterGroups(instance.instanceId, target.describeRegisters());
+          registerGroups = snapshotRegisterGroups(
+            instance.instanceId,
+            initialTarget.describeRegisters(),
+          );
         } catch (cause) {
           const message = `Debug target ${instance.instanceId} describeRegisters() failed: ${messageOf(cause)}`;
           hooks.report(diagnostic('model/invalid-interface', message, instance.instanceId));
@@ -288,7 +313,20 @@ class Session {
           registerGroups,
         });
         descriptors.push(descriptor);
-        this.#debugTargets.set(instance.instanceId, { descriptor, target });
+        this.#debugSimInstanceIds.set(
+          instance.instanceId,
+          Object.freeze(compositeDebugSubIds.get(instance.instanceId) ?? [instance.instanceId]),
+        );
+        this.#debugTargets.set(instance.instanceId, {
+          descriptor,
+          get target(): ModelDebugTarget {
+            const current = binding.debug;
+            if (current === undefined) {
+              throw new ModelDisconnectedError();
+            }
+            return current;
+          },
+        });
       }
     } catch (cause) {
       try {
@@ -315,6 +353,19 @@ class Session {
     return this.#debugTargets.get(instanceId);
   }
 
+  debugSimInstanceIds(outerId: string): readonly string[] {
+    return this.#debugSimInstanceIds.get(outerId) ?? [];
+  }
+
+  resetSimInstance(simId: string): void {
+    this.#plan.prepareInstanceReset(simId);
+    try {
+      this.board.resetInstance(simId);
+    } finally {
+      this.#plan.finishInstanceReset(simId);
+    }
+  }
+
   binding(instanceId: string): ModelBinding | undefined {
     return this.#bindings.get(instanceId);
   }
@@ -331,6 +382,9 @@ class Session {
   }
 
   disposeOuterBindings(): void {
+    for (const attachment of this.#compositeAttachments) {
+      attachment.release();
+    }
     for (const binding of this.#compositeBindings) {
       binding.dispose();
     }
@@ -341,6 +395,7 @@ class Session {
       binding.invalidate();
     }
     this.#debugTargets.clear();
+    this.#debugSimInstanceIds.clear();
     this.#bindings.clear();
     this.#compositeBindings.length = 0;
   }
@@ -363,6 +418,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   readonly #batchExecution: boolean | undefined;
   readonly #physics: HeadlessRuntimePhysicsHooks | undefined;
   readonly #wasmShards: boolean | undefined;
+  readonly #isExternallyRunning: (() => boolean) | undefined;
   readonly #onModelEvent: ((event: RuntimeModelEvent) => void) | undefined;
   readonly #onDiagnostic: DiagnosticSink | undefined;
   readonly #writeDisk: DiskWriter | undefined;
@@ -370,7 +426,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   readonly #diagnosticEmitter = new Emitter<RuntimeDiagnostic>();
   readonly #debugTargetsEmitter = new Emitter<readonly DebugTargetDescriptor[]>();
   readonly #debugStopEmitter = new Emitter<DebugStopEvent>();
-  readonly #debugContinueEmitter = new Emitter<{ readonly simTime: TimePs }>();
+  readonly #debugContinueEmitter = new Emitter<DebugContinueEvent>();
   readonly #queue: (() => void)[] = [];
   readonly #savedBreakpoints = new Map<
     string,
@@ -378,6 +434,10 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   >();
   readonly #verifiedBreakpoints = new Map<string, readonly VerifiedBreakpoint[]>();
   readonly #savedExceptionFilters = new Map<string, readonly string[]>();
+  readonly #lastStopByTarget = new Map<string, DebugStopEvent>();
+  readonly #pendingSteps = new Map<string, PendingStepTracker>();
+  readonly #pendingTraps: BoardTrapEvent[] = [];
+  #trapSubscription: Disposable | undefined;
   #status: RuntimeState['status'] = 'paused';
   #session: Session | undefined;
   #pumping = false;
@@ -385,9 +445,6 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   #resetLock: Promise<void> = Promise.resolve();
   #modelInputAllowed = false;
   #disposal: Promise<void> | undefined;
-  #lastStopEvent: DebugStopEvent | undefined;
-  #stepInFlight = false;
-  #stepCancel: ((reason: 'pause' | 'disconnect', stop?: DebugStopEvent) => void) | undefined;
 
   readonly onDidChangeState: Event<RuntimeState> = this.#stateEmitter.event;
   readonly onDidReportDiagnostic: Event<RuntimeDiagnostic> = this.#diagnosticEmitter.event;
@@ -406,10 +463,11 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     this.#batchExecution = batchExecution;
     this.#physics = options.physics;
     this.#wasmShards = wasmShards;
+    this.#isExternallyRunning = options.isExternallyRunning;
     this.#onModelEvent = options.onModelEvent;
     this.#onDiagnostic = options.onDiagnostic;
     this.#writeDisk = options.writeDisk;
-    this.#session = this.#createSession();
+    this.#mountSession(this.#createSession());
     this.debug = Object.freeze({
       getTargets: (): readonly DebugTargetDescriptor[] =>
         this.#status === 'disposed' ? [] : (this.#session?.debugDescriptors() ?? []),
@@ -420,11 +478,12 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         this.#debugSetBreakpoints(instanceId, breakpoints),
       setExceptionBreakpoints: (instanceId: string, filters: readonly string[]) =>
         this.#debugSetExceptionBreakpoints(instanceId, filters),
-      pause: () => this.#debugPause(),
-      continue: () => this.#debugContinue(),
+      pause: (instanceId: string) => this.#debugPause(instanceId),
+      continue: (instanceId: string) => this.#debugContinue(instanceId),
       stepInstruction: (instanceId: string, stepOptions?: DebugStepOptions) =>
         this.#debugStepInstruction(instanceId, stepOptions),
-      reset: (resetOptions?: DebugResetOptions) => this.#debugReset(resetOptions),
+      reset: (instanceId: string, resetOptions?: DebugResetOptions) =>
+        this.#debugReset(instanceId, resetOptions),
       getExecutionState: (instanceId: string) => this.#debugGetExecutionState(instanceId),
       readRegisters: (instanceId: string, groupId?: string) =>
         this.#debugReadRegisters(instanceId, groupId),
@@ -488,10 +547,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     if (this.#status === 'running' || this.getState().simTime === this.#maxVirtualTimePs) {
       return;
     }
-    this.#lastStopEvent = undefined;
-    const simTime = timePs(this.#session?.board.time ?? 0);
     this.#setStatus('running');
-    this.#debugContinueEmitter.fire(Object.freeze({ simTime }));
     await this.#schedule(() => {
       if (this.#status === 'running') {
         this.#advance();
@@ -502,20 +558,6 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   pause(): void {
     if (this.#status === 'running') {
       this.#setStatus('paused');
-      const stop: DebugStopEvent = Object.freeze({
-        reason: 'pause',
-        simTime: timePs(this.#session?.board.time ?? 0),
-      });
-      this.#lastStopEvent = stop;
-      this.#debugStopEmitter.fire(stop);
-    } else if (this.#stepInFlight && this.#stepCancel !== undefined) {
-      const stop: DebugStopEvent = Object.freeze({
-        reason: 'pause',
-        simTime: timePs(this.#session?.board.time ?? 0),
-      });
-      this.#lastStopEvent = stop;
-      this.#debugStopEmitter.fire(stop);
-      this.#stepCancel('pause', stop);
     }
   }
 
@@ -527,15 +569,18 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       if (this.#status === 'disposed') {
         throw new FusedRuntimeError('runtime/unavailable-state', 'The runtime is disposed.');
       }
-      this.#stepCancel?.('disconnect');
+      this.#cancelAllPendingSteps('debug/disconnected', 'Debug step invalidated by reset.');
       this.#setStatus('paused');
       await this.#settle();
       if (this.#isDisposed()) {
         throw new FusedRuntimeError('runtime/unavailable-state', 'The runtime is disposed.');
       }
-      this.#lastStopEvent = undefined;
-      this.#rebuildSession();
+      const resumedIds = this.#rebuildSession();
       this.#emitState();
+      const simTime = timePs(this.#session?.board.time ?? 0);
+      for (const instanceId of resumedIds) {
+        this.#debugContinueEmitter.fire(Object.freeze({ instanceId, simTime }));
+      }
     });
   }
 
@@ -552,8 +597,53 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     return next;
   }
 
-  #rebuildSession(): void {
+  #mountSession(session: Session): void {
+    this.#trapSubscription?.dispose();
+    this.#trapSubscription = session.board.onDidTrap((trap) => {
+      if (this.#session === session) {
+        this.#pendingTraps.push(trap);
+      }
+    });
+    this.#session = session;
+  }
+
+  #cancelAllPendingSteps(
+    code: 'debug/disconnected' | 'debug/execution-failed',
+    reason: string,
+  ): void {
+    for (const [instanceId, tracker] of [...this.#pendingSteps]) {
+      this.#pendingSteps.delete(instanceId);
+      if (tracker.settled) continue;
+      tracker.settled = true;
+      tracker.reject(new FusedRuntimeError(code, reason, instanceId));
+    }
+  }
+
+  #rebuildSession(): readonly string[] {
     const previous = this.#session;
+    const previouslyHalted: string[] = [];
+    if (previous !== undefined) {
+      for (const descriptor of previous.debugDescriptors()) {
+        const live = previous.debugTarget(descriptor.instanceId);
+        if (live === undefined) continue;
+        try {
+          if (
+            live.target.getExecutionState().halted ||
+            this.#lastStopByTarget.has(descriptor.instanceId)
+          ) {
+            previouslyHalted.push(descriptor.instanceId);
+          }
+        } catch {
+          if (this.#lastStopByTarget.has(descriptor.instanceId)) {
+            previouslyHalted.push(descriptor.instanceId);
+          }
+        }
+      }
+    }
+    this.#trapSubscription?.dispose();
+    this.#trapSubscription = undefined;
+    this.#pendingTraps.length = 0;
+    this.#lastStopByTarget.clear();
     this.#session = undefined;
     if (previous !== undefined) {
       // The board owns the adapters, so it disposes the models before the clients go stale.
@@ -591,8 +681,9 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       }
     }
     const nextSession = this.#createSession();
-    this.#session = nextSession;
+    this.#mountSession(nextSession);
     this.#reinstallDebugConfig(nextSession);
+    return previouslyHalted.filter((id) => nextSession.debugTarget(id) !== undefined);
   }
 
   #reinstallDebugConfig(session: Session): void {
@@ -644,7 +735,10 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   }
 
   async #dispose(saveDisks: boolean): Promise<void> {
-    this.#stepCancel?.('disconnect');
+    this.#cancelAllPendingSteps('debug/disconnected', 'The runtime is disposed.');
+    this.#trapSubscription?.dispose();
+    this.#trapSubscription = undefined;
+    this.#pendingTraps.length = 0;
     this.#setStatus('disposed');
     await this.#settle();
     const session = this.#session;
@@ -733,7 +827,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     this.#savedBreakpoints.clear();
     this.#verifiedBreakpoints.clear();
     this.#savedExceptionFilters.clear();
-    this.#lastStopEvent = undefined;
+    this.#lastStopByTarget.clear();
     for (const entry of problems) this.#diagnosticEmitter.fire(entry);
     this.#debugTargetsEmitter.dispose();
     this.#debugStopEmitter.dispose();
@@ -798,7 +892,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     }
   }
 
-  #advance(amount: number = this.#step): DebugStopEvent | undefined {
+  #advance(amount: number = this.#step): void {
     const session = this.#session;
     if (session === undefined) {
       throw new FusedRuntimeError('runtime/unavailable-state', 'No session is prepared.');
@@ -817,9 +911,9 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       }
       throw error;
     }
+    this.#pendingTraps.length = 0;
     this.#modelInputAllowed = true;
     try {
-      this.#lastStopEvent = undefined;
       session.board.runUntil(target);
       if (this.#physics !== undefined) {
         const elapsed = session.board.time - from;
@@ -852,50 +946,121 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         }
       }
     } catch (cause) {
+      this.#pendingTraps.length = 0;
       throw this.#faultFrom(cause);
     } finally {
       this.#modelInputAllowed = false;
     }
-    const lastStop = session.board.lastStop;
-    if (lastStop?.kind === 'trap') {
-      const outerId = session.outerInstanceId(lastStop.instanceId) ?? lastStop.instanceId;
-      const simTime = timePs(session.board.time);
+
+    const traps = this.#pendingTraps.splice(0);
+    for (const trap of traps) {
+      const outerId = session.outerInstanceId(trap.instanceId) ?? trap.instanceId;
+      const simTime = timePs(trap.time);
       let hitBreakpointIds: readonly string[] | undefined;
-      if (lastStop.reason === 'breakpoint') {
+      if (trap.reason === 'breakpoint') {
         const verified = this.#verifiedBreakpoints.get(outerId) ?? [];
         hitBreakpointIds = Object.freeze(
-          verified.filter((bp) => bp.verified && bp.address === lastStop.pc).map((bp) => bp.id),
+          verified.filter((bp) => bp.verified && bp.address === trap.pc).map((bp) => bp.id),
         );
       }
       const stopEvent: DebugStopEvent = Object.freeze({
-        reason: lastStop.reason,
+        reason: trap.reason,
         simTime,
         instanceId: outerId,
-        pc: lastStop.pc,
+        pc: trap.pc,
         ...(hitBreakpointIds === undefined ? {} : { hitBreakpointIds }),
-        ...(lastStop.detail === undefined ? {} : { detail: lastStop.detail }),
+        ...(trap.detail === undefined ? {} : { detail: trap.detail }),
       });
-      this.#lastStopEvent = stopEvent;
-      if (this.#status === 'running') {
-        this.#status = 'paused';
+      this.#lastStopByTarget.set(outerId, stopEvent);
+      const pending = this.#pendingSteps.get(outerId);
+      if (pending !== undefined && pending.armedSession === session && !pending.settled) {
+        this.#pendingSteps.delete(outerId);
+        pending.settled = true;
+        this.#disarmStepAtBoundary(session, outerId);
+        this.#debugStopEmitter.fire(stopEvent);
+        pending.resolve(Object.freeze({ outcome: 'stopped' as const, simTime, stop: stopEvent }));
+      } else {
+        this.#debugStopEmitter.fire(stopEvent);
       }
-      this.#emitState();
-      this.#debugStopEmitter.fire(stopEvent);
-      return stopEvent;
     }
-    if (session.board.time === this.#maxVirtualTimePs) {
-      const stop: DebugStopEvent = Object.freeze({
-        reason: 'pause',
-        simTime: this.#maxVirtualTimePs,
-      });
-      this.#lastStopEvent = stop;
+
+    const nowTime = timePs(session.board.time);
+    const atLimit = this.#maxVirtualTimePs !== undefined && nowTime === this.#maxVirtualTimePs;
+    for (const [stepId, pending] of [...this.#pendingSteps]) {
+      if (pending.armedSession !== session || pending.settled) continue;
+      if (atLimit) {
+        this.#pendingSteps.delete(stepId);
+        pending.settled = true;
+        const pc = this.#haltAndReadPc(session, stepId);
+        const stopEvent: DebugStopEvent = Object.freeze({
+          reason: 'pause',
+          simTime: nowTime,
+          instanceId: stepId,
+          ...(pc === undefined ? {} : { pc }),
+        });
+        this.#lastStopByTarget.set(stepId, stopEvent);
+        this.#debugStopEmitter.fire(stopEvent);
+        pending.resolve(
+          Object.freeze({ outcome: 'stopped' as const, simTime: nowTime, stop: stopEvent }),
+        );
+      } else if (nowTime >= pending.deadline) {
+        this.#pendingSteps.delete(stepId);
+        pending.settled = true;
+        this.#haltAtBoundary(session, stepId);
+        pending.resolve(Object.freeze({ outcome: 'waiting' as const, simTime: nowTime }));
+      }
+    }
+
+    if (atLimit) {
       this.#status = 'paused';
-      this.#emitState();
-      this.#debugStopEmitter.fire(stop);
-      return stop;
     }
     this.#emitState();
-    return undefined;
+  }
+
+  #disarmStepAtBoundary(session: Session, instanceId: string): void {
+    const live = session.debugTarget(instanceId);
+    if (live === undefined) return;
+    this.#modelInputAllowed = true;
+    try {
+      live.target.armStep('continue');
+    } catch {
+      /* Disarm best-effort on cleanup. */
+    } finally {
+      this.#modelInputAllowed = false;
+    }
+  }
+
+  #haltAtBoundary(session: Session, instanceId: string): void {
+    const live = session.debugTarget(instanceId);
+    if (live === undefined) return;
+    this.#modelInputAllowed = true;
+    try {
+      live.target.armStep('continue');
+      live.target.halt();
+    } catch {
+      /* Halt best-effort on step timeout. */
+    } finally {
+      this.#modelInputAllowed = false;
+    }
+  }
+
+  #haltAndReadPc(session: Session, instanceId: string): number | undefined {
+    const live = session.debugTarget(instanceId);
+    if (live === undefined) return undefined;
+    this.#modelInputAllowed = true;
+    try {
+      live.target.armStep('continue');
+      live.target.halt();
+    } catch {
+      /* Best-effort halt at limit. */
+    } finally {
+      this.#modelInputAllowed = false;
+    }
+    try {
+      return snapshotExecutionState(instanceId, live.target.getExecutionState()).pc;
+    } catch {
+      return undefined;
+    }
   }
 
   #requireLiveDebugTarget(instanceId: string): LiveDebugTarget {
@@ -1015,95 +1180,152 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     });
   }
 
-  async #debugPause(): Promise<DebugStopEvent> {
-    if (this.#status === 'disposed') {
-      throw new FusedRuntimeError('debug/disconnected', 'The runtime is disposed.');
-    }
+  async #debugPause(instanceId: string): Promise<DebugStopEvent> {
+    this.#requireLiveDebugTarget(instanceId);
     if (this.#status === 'faulted') {
       throw new FusedRuntimeError(
         'debug/unavailable-state',
         'pause is not allowed while faulted; call reset first.',
+        instanceId,
       );
     }
     return this.#scheduleDebug(() => {
-      if (this.#status === 'disposed') {
-        throw new FusedRuntimeError('debug/disconnected', 'The runtime is disposed.');
-      }
+      const live = this.#requireLiveDebugTarget(instanceId);
       if (this.#status === 'faulted') {
         throw new FusedRuntimeError(
           'debug/unavailable-state',
           'pause is not allowed while faulted; call reset first.',
+          instanceId,
         );
       }
-      if (this.#status === 'running') {
-        this.#setStatus('paused');
+      const simTime = timePs(this.#session?.board.time ?? 0);
+      const pending = this.#pendingSteps.get(instanceId);
+      if (pending !== undefined && !pending.settled) {
+        this.#pendingSteps.delete(instanceId);
+        pending.settled = true;
+        this.#modelInputAllowed = true;
+        try {
+          live.target.armStep('continue');
+          live.target.halt();
+        } catch (cause) {
+          const err = new FusedRuntimeError(
+            'debug/execution-failed',
+            `pause failed on "${instanceId}": ${messageOf(cause)}`,
+            instanceId,
+          );
+          pending.reject(err);
+          throw err;
+        } finally {
+          this.#modelInputAllowed = false;
+        }
+        const execState = snapshotExecutionState(instanceId, live.target.getExecutionState());
         const stop: DebugStopEvent = Object.freeze({
           reason: 'pause',
-          simTime: timePs(this.#session?.board.time ?? 0),
+          simTime,
+          instanceId,
+          pc: execState.pc,
         });
-        this.#lastStopEvent = stop;
+        this.#lastStopByTarget.set(instanceId, stop);
         this.#debugStopEmitter.fire(stop);
+        pending.resolve(Object.freeze({ outcome: 'stopped' as const, simTime, stop }));
         return stop;
       }
-      if (this.#stepInFlight && this.#stepCancel !== undefined) {
-        const stop: DebugStopEvent = Object.freeze({
-          reason: 'pause',
-          simTime: timePs(this.#session?.board.time ?? 0),
-        });
-        this.#lastStopEvent = stop;
-        this.#debugStopEmitter.fire(stop);
-        this.#stepCancel('pause', stop);
-        return stop;
+
+      const execState = snapshotExecutionState(instanceId, live.target.getExecutionState());
+      if (execState.halted) {
+        let existing = this.#lastStopByTarget.get(instanceId);
+        if (existing === undefined) {
+          existing = Object.freeze({
+            reason: 'pause',
+            simTime,
+            instanceId,
+            pc: execState.pc,
+          });
+          this.#lastStopByTarget.set(instanceId, existing);
+        }
+        return existing;
       }
-      if (this.#lastStopEvent === undefined) {
-        this.#lastStopEvent = Object.freeze({
-          reason: 'pause',
-          simTime: timePs(this.#session?.board.time ?? 0),
-        });
+
+      this.#modelInputAllowed = true;
+      try {
+        live.target.halt();
+      } catch (cause) {
+        const err = new FusedRuntimeError(
+          'debug/execution-failed',
+          `pause failed on "${instanceId}": ${messageOf(cause)}`,
+          instanceId,
+        );
+        this.#report(diagnostic(err.code, err.message, instanceId));
+        throw err;
+      } finally {
+        this.#modelInputAllowed = false;
       }
-      return this.#lastStopEvent;
+      const haltedState = snapshotExecutionState(instanceId, live.target.getExecutionState());
+      const stop: DebugStopEvent = Object.freeze({
+        reason: 'pause',
+        simTime,
+        instanceId,
+        pc: haltedState.pc,
+      });
+      this.#lastStopByTarget.set(instanceId, stop);
+      this.#debugStopEmitter.fire(stop);
+      return stop;
     });
   }
 
-  async #debugContinue(): Promise<void> {
-    if (this.#status === 'disposed') {
-      throw new FusedRuntimeError('debug/disconnected', 'The runtime is disposed.');
-    }
+  async #debugContinue(instanceId: string): Promise<void> {
+    this.#requireLiveDebugTarget(instanceId);
     if (this.#status === 'faulted') {
       throw new FusedRuntimeError(
         'debug/unavailable-state',
         'continue is not allowed while faulted; call reset first.',
+        instanceId,
       );
     }
-    if (this.#stepInFlight) {
+    if (this.#pendingSteps.has(instanceId)) {
       throw new FusedRuntimeError(
         'debug/unavailable-state',
         'continue is not allowed while stepInstruction is in progress.',
+        instanceId,
       );
     }
     await this.#scheduleDebug(() => {
-      if (this.#status === 'disposed') {
-        throw new FusedRuntimeError('debug/disconnected', 'The runtime is disposed.');
-      }
+      const live = this.#requireLiveDebugTarget(instanceId);
       if (this.#status === 'faulted') {
         throw new FusedRuntimeError(
           'debug/unavailable-state',
           'continue is not allowed while faulted; call reset first.',
+          instanceId,
         );
       }
-      if (this.#stepInFlight) {
+      if (this.#pendingSteps.has(instanceId)) {
         throw new FusedRuntimeError(
           'debug/unavailable-state',
           'continue is not allowed while stepInstruction is in progress.',
+          instanceId,
         );
       }
-      if (this.#status === 'running' || this.getState().simTime === this.#maxVirtualTimePs) {
+      const execState = snapshotExecutionState(instanceId, live.target.getExecutionState());
+      if (!execState.halted) {
         return;
       }
-      this.#lastStopEvent = undefined;
+      this.#lastStopByTarget.delete(instanceId);
+      this.#modelInputAllowed = true;
+      try {
+        live.target.resume();
+      } catch (cause) {
+        const err = new FusedRuntimeError(
+          'debug/execution-failed',
+          `continue failed on "${instanceId}": ${messageOf(cause)}`,
+          instanceId,
+        );
+        this.#report(diagnostic(err.code, err.message, instanceId));
+        throw err;
+      } finally {
+        this.#modelInputAllowed = false;
+      }
       const simTime = timePs(this.#session?.board.time ?? 0);
-      this.#setStatus('running');
-      this.#debugContinueEmitter.fire(Object.freeze({ simTime }));
+      this.#debugContinueEmitter.fire(Object.freeze({ instanceId, simTime }));
     });
   }
 
@@ -1119,234 +1341,278 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         instanceId,
       );
     }
-    if (this.#status !== 'paused' || this.#stepInFlight) {
+    if (this.#status === 'faulted') {
       throw new FusedRuntimeError(
         'debug/unavailable-state',
-        'stepInstruction requires the paused state.',
+        'stepInstruction is not allowed while faulted; call reset first.',
+        instanceId,
+      );
+    }
+    if (this.#pendingSteps.has(instanceId)) {
+      throw new FusedRuntimeError(
+        'debug/unavailable-state',
+        'stepInstruction is already in progress for this target.',
         instanceId,
       );
     }
     const maxWaitPs = validateStepOptions(options);
 
-    let armedSession: Session | undefined;
-    let activeStep:
-      | {
-          aborted: boolean;
-          reason: 'pause' | 'disconnect';
-          pauseStop?: DebugStopEvent;
-        }
-      | undefined;
+    let tracker!: PendingStepTracker;
+    const stepPromise = new Promise<DebugStepResult>((resolve, reject) => {
+      tracker = {
+        instanceId,
+        armedSession: undefined as unknown as Session,
+        deadline: 0,
+        resolve,
+        reject,
+        settled: false,
+      };
+    });
 
-    const runWindowSlice = (deadline: number): DebugStepResult | undefined => {
+    const runWindowSlice = (): void => {
       const session = this.#session;
-      const currentLive = session?.debugTarget(instanceId);
       if (
+        tracker.settled ||
         session === undefined ||
-        session !== armedSession ||
-        currentLive === undefined ||
-        this.#status !== 'paused' ||
-        activeStep === undefined
+        session !== tracker.armedSession ||
+        this.#status !== 'paused'
       ) {
-        throw new FusedRuntimeError('debug/disconnected', 'Debug step invalidated.', instanceId);
+        return;
       }
       const wallStart = performance.now();
-      while (!activeStep.aborted && session.board.time < deadline) {
-        const remaining = deadline - session.board.time;
+      while (!tracker.settled && session.board.time < tracker.deadline) {
+        const remaining = tracker.deadline - session.board.time;
         const chunk = Math.min(this.#step, remaining);
-        let stop: DebugStopEvent | undefined;
         try {
-          stop = this.#advance(chunk);
+          this.#advance(chunk);
         } catch (cause) {
-          throw new FusedRuntimeError('debug/execution-failed', messageOf(cause), instanceId);
+          if (!tracker.settled) {
+            this.#pendingSteps.delete(instanceId);
+            tracker.settled = true;
+            tracker.reject(
+              new FusedRuntimeError('debug/execution-failed', messageOf(cause), instanceId),
+            );
+          }
+          return;
         }
-        if (stop !== undefined) {
-          return Object.freeze({ outcome: 'stopped' as const, simTime: stop.simTime, stop });
-        }
+        if (tracker.settled || this.#status !== 'paused') return;
         if (performance.now() - wallStart >= 4) break;
       }
-      if (activeStep.aborted) {
-        if (activeStep.reason === 'pause') {
-          const stop =
-            activeStep.pauseStop ??
-            this.#lastStopEvent ??
-            Object.freeze({ reason: 'pause' as const, simTime: timePs(session.board.time) });
-          return Object.freeze({ outcome: 'stopped' as const, simTime: stop.simTime, stop });
-        }
-        throw new FusedRuntimeError('debug/disconnected', 'Debug step interrupted.', instanceId);
-      }
-      if (session.board.time >= deadline) {
-        return Object.freeze({
-          outcome: 'waiting' as const,
-          simTime: timePs(session.board.time),
-        });
-      }
-      return undefined;
     };
 
-    const disarmStepAtBoundary = (): void => {
-      if (this.#status !== 'paused') return;
-      const live = this.#session?.debugTarget(instanceId);
-      if (live === undefined) return;
+    let externallyDriven = false;
+    await this.#scheduleDebug(() => {
+      const live = this.#requireLiveDebugTarget(instanceId);
+      if (this.#status === 'faulted') {
+        throw new FusedRuntimeError(
+          'debug/unavailable-state',
+          'stepInstruction is not allowed while faulted; call reset first.',
+          instanceId,
+        );
+      }
+      if (this.#pendingSteps.has(instanceId)) {
+        throw new FusedRuntimeError(
+          'debug/unavailable-state',
+          'stepInstruction is already in progress for this target.',
+          instanceId,
+        );
+      }
+      const execState = snapshotExecutionState(instanceId, live.target.getExecutionState());
+      if (!execState.halted) {
+        throw new FusedRuntimeError(
+          'debug/unavailable-state',
+          'stepInstruction requires the target core to be halted.',
+          instanceId,
+        );
+      }
+      const session = this.#session!;
+      const startTime = timePs(session.board.time);
+      if (startTime === this.#maxVirtualTimePs) {
+        throw new FusedRuntimeError(
+          'debug/unavailable-state',
+          'Virtual time limit reached.',
+          instanceId,
+        );
+      }
+      const deadline = Math.min(startTime + maxWaitPs, this.#maxVirtualTimePs ?? Infinity);
+      if (deadline > MAX_TIME_PS) {
+        throw new FusedRuntimeError(
+          'debug/invalid-options',
+          `stepInstruction window from ${startTime} ps exceeds supported simulation time range.`,
+          instanceId,
+        );
+      }
+      (tracker as { armedSession: Session }).armedSession = session;
+      (tracker as { deadline: number }).deadline = deadline;
+      this.#pendingSteps.set(instanceId, tracker);
+      this.#lastStopByTarget.delete(instanceId);
       this.#modelInputAllowed = true;
       try {
-        live.target.armStep('continue');
-      } catch {
-        /* Disarm best-effort on cleanup. */
+        live.target.armStep('instruction');
+        live.target.resume();
+      } catch (cause) {
+        this.#pendingSteps.delete(instanceId);
+        tracker.settled = true;
+        const err = new FusedRuntimeError(
+          'debug/execution-failed',
+          `armStep failed on "${instanceId}": ${messageOf(cause)}`,
+          instanceId,
+        );
+        this.#report(diagnostic(err.code, err.message, instanceId));
+        throw err;
       } finally {
         this.#modelInputAllowed = false;
       }
-    };
+      externallyDriven = this.#status === 'running' || this.#isExternallyRunning?.() === true;
+      if (!externallyDriven) {
+        runWindowSlice();
+      }
+    }).catch((cause) => {
+      if (!tracker.settled) {
+        this.#pendingSteps.delete(instanceId);
+        tracker.settled = true;
+      }
+      throw cause;
+    });
 
-    try {
-      let deadline = 0;
-      const firstResult = await this.#scheduleDebug((): DebugStepResult | undefined => {
-        const live = this.#requireLiveDebugTarget(instanceId);
-        if (!live.descriptor.capabilities.stepInstruction) {
-          throw new FusedRuntimeError(
-            'debug/unsupported-capability',
-            `Target "${instanceId}" does not support stepInstruction.`,
-            instanceId,
+    if (tracker.settled || externallyDriven) {
+      return stepPromise;
+    }
+
+    while (!tracker.settled) {
+      await yieldToHost();
+      if (tracker.settled) break;
+      if (this.#isDisposed()) {
+        if (!tracker.settled) {
+          this.#pendingSteps.delete(instanceId);
+          tracker.settled = true;
+          tracker.reject(
+            new FusedRuntimeError('debug/disconnected', 'The runtime is disposed.', instanceId),
           );
         }
-        if (this.#status !== 'paused' || this.#stepInFlight) {
-          throw new FusedRuntimeError(
-            'debug/unavailable-state',
-            'stepInstruction requires the paused state.',
-            instanceId,
+        break;
+      }
+      if (this.#status === 'running' || this.#isExternallyRunning?.() === true) {
+        break;
+      }
+      await this.#scheduleDebug(() => {
+        runWindowSlice();
+      }).catch((cause) => {
+        if (!tracker.settled) {
+          this.#pendingSteps.delete(instanceId);
+          tracker.settled = true;
+          tracker.reject(
+            cause instanceof Error
+              ? cause
+              : new FusedRuntimeError('debug/execution-failed', String(cause), instanceId),
           );
-        }
-        const session = this.#session!;
-        const startTime = timePs(session.board.time);
-        if (startTime === this.#maxVirtualTimePs) {
-          throw new FusedRuntimeError(
-            'debug/unavailable-state',
-            'Virtual time limit reached.',
-            instanceId,
-          );
-        }
-        deadline = Math.min(startTime + maxWaitPs, this.#maxVirtualTimePs ?? Infinity);
-        if (deadline > MAX_TIME_PS) {
-          throw new FusedRuntimeError(
-            'debug/invalid-options',
-            `stepInstruction window from ${startTime} ps exceeds supported simulation time range.`,
-            instanceId,
-          );
-        }
-        armedSession = session;
-        activeStep = { aborted: false, reason: 'disconnect' };
-        this.#stepInFlight = true;
-        this.#stepCancel = (reason, stop) => {
-          if (activeStep === undefined || activeStep.aborted) return;
-          activeStep.aborted = true;
-          activeStep.reason = reason;
-          if (stop !== undefined) activeStep.pauseStop = stop;
-        };
-        this.#modelInputAllowed = true;
-        try {
-          live.target.armStep('instruction');
-        } catch (cause) {
-          const err = new FusedRuntimeError(
-            'debug/execution-failed',
-            `armStep failed on "${instanceId}": ${messageOf(cause)}`,
-            instanceId,
-          );
-          this.#report(diagnostic(err.code, err.message, instanceId));
-          throw err;
-        } finally {
-          this.#modelInputAllowed = false;
-        }
-        try {
-          const outcome = runWindowSlice(deadline);
-          if (outcome !== undefined) disarmStepAtBoundary();
-          return outcome;
-        } catch (cause) {
-          disarmStepAtBoundary();
-          throw cause;
         }
       });
-
-      if (firstResult !== undefined) {
-        return firstResult;
-      }
-
-      for (;;) {
-        await yieldToHost();
-        if (this.#isDisposed()) {
-          throw new FusedRuntimeError('debug/disconnected', 'The runtime is disposed.', instanceId);
-        }
-        if (activeStep?.aborted) {
-          if (activeStep.reason === 'pause') {
-            await this.#scheduleDebug(disarmStepAtBoundary).catch(() => undefined);
-            const stop =
-              activeStep.pauseStop ??
-              this.#lastStopEvent ??
-              Object.freeze({
-                reason: 'pause' as const,
-                simTime: timePs(this.#session?.board.time ?? 0),
-              });
-            return Object.freeze({ outcome: 'stopped' as const, simTime: stop.simTime, stop });
-          }
-          throw new FusedRuntimeError('debug/disconnected', 'Debug step interrupted.', instanceId);
-        }
-        const sliceResult = await this.#scheduleDebug((): DebugStepResult | undefined => {
-          try {
-            const outcome = runWindowSlice(deadline);
-            if (outcome !== undefined) disarmStepAtBoundary();
-            return outcome;
-          } catch (cause) {
-            disarmStepAtBoundary();
-            throw cause;
-          }
-        });
-        if (sliceResult !== undefined) {
-          return sliceResult;
-        }
-      }
-    } finally {
-      if (activeStep !== undefined) {
-        this.#stepCancel = undefined;
-        this.#stepInFlight = false;
-      }
     }
+    return stepPromise;
   }
 
-  async #debugReset(options?: DebugResetOptions): Promise<DebugStopEvent | undefined> {
+  async #debugReset(
+    instanceId: string,
+    options?: DebugResetOptions,
+  ): Promise<DebugStopEvent | undefined> {
+    this.#requireLiveDebugTarget(instanceId);
     const { halt } = validateResetOptions(options);
-    if (this.#status === 'disposed') {
-      throw new FusedRuntimeError('debug/disconnected', 'The runtime is disposed.');
+    if (this.#status === 'faulted') {
+      throw new FusedRuntimeError(
+        'debug/unavailable-state',
+        'reset is not allowed while faulted; call runtime reset first.',
+        instanceId,
+      );
     }
-    return this.#runResetLocked(async () => {
-      if (this.#isDisposed()) {
-        throw new FusedRuntimeError('debug/disconnected', 'The runtime is disposed.');
+    return this.#scheduleDebug(() => {
+      const live = this.#requireLiveDebugTarget(instanceId);
+      if (this.#status === 'faulted') {
+        throw new FusedRuntimeError(
+          'debug/unavailable-state',
+          'reset is not allowed while faulted; call runtime reset first.',
+          instanceId,
+        );
       }
-      this.#stepCancel?.('disconnect');
-      this.#status = 'paused';
-      await this.#settle();
-      if (this.#isDisposed()) {
-        throw new FusedRuntimeError('debug/disconnected', 'The runtime is disposed.');
+      const session = this.#session!;
+      const pending = this.#pendingSteps.get(instanceId);
+      if (pending !== undefined) {
+        this.#pendingSteps.delete(instanceId);
+        if (!pending.settled) {
+          pending.settled = true;
+          pending.reject(
+            new FusedRuntimeError(
+              'debug/disconnected',
+              'Debug step interrupted by chip reset.',
+              instanceId,
+            ),
+          );
+        }
       }
-      this.#rebuildSession();
-      const simTime = timePs(this.#session?.board.time ?? 0);
-      if (halt || simTime === this.#maxVirtualTimePs) {
-        const stop: DebugStopEvent = Object.freeze({ reason: 'reset', simTime });
-        this.#lastStopEvent = stop;
-        this.#emitState();
-        this.#debugStopEmitter.fire(stop);
-        return stop;
+      const simIds = session.debugSimInstanceIds(instanceId);
+      const bindingsToReset = simIds
+        .map((id) => session.binding(id))
+        .filter((b): b is ModelBinding => b !== undefined);
+      this.#modelInputAllowed = true;
+      for (const binding of bindingsToReset) binding.setResetting(true);
+      try {
+        for (const simId of simIds) {
+          session.resetSimInstance(simId);
+        }
+        this.#reinstallTargetDebugConfig(instanceId, live);
+        const simTime = timePs(session.board.time);
+        if (halt) {
+          live.target.halt();
+          const execState = snapshotExecutionState(instanceId, live.target.getExecutionState());
+          const stop: DebugStopEvent = Object.freeze({
+            reason: 'reset',
+            simTime,
+            instanceId,
+            pc: execState.pc,
+          });
+          this.#lastStopByTarget.set(instanceId, stop);
+          this.#debugStopEmitter.fire(stop);
+          return stop;
+        }
+        this.#lastStopByTarget.delete(instanceId);
+        this.#debugContinueEmitter.fire(Object.freeze({ instanceId, simTime }));
+        return undefined;
+      } catch (cause) {
+        if (cause instanceof FusedRuntimeError) throw cause;
+        const err = new FusedRuntimeError(
+          'debug/execution-failed',
+          `reset failed on "${instanceId}": ${messageOf(cause)}`,
+          instanceId,
+        );
+        this.#report(diagnostic(err.code, err.message, instanceId));
+        throw err;
+      } finally {
+        for (const binding of bindingsToReset) binding.setResetting(false);
+        this.#modelInputAllowed = false;
       }
-      this.#lastStopEvent = undefined;
-      this.#status = 'running';
-      this.#emitState();
-      this.#debugContinueEmitter.fire(Object.freeze({ simTime }));
-      this.#start();
-      return undefined;
     });
   }
 
+  #reinstallTargetDebugConfig(instanceId: string, live: LiveDebugTarget): void {
+    const breakpoints = this.#savedBreakpoints.get(instanceId);
+    if (breakpoints !== undefined && live.descriptor.capabilities.breakpoints) {
+      const verified = snapshotVerifiedBreakpoints(
+        instanceId,
+        breakpoints,
+        live.target.setBreakpoints(breakpoints),
+      );
+      this.#verifiedBreakpoints.set(instanceId, verified);
+    }
+    const filters = this.#savedExceptionFilters.get(instanceId);
+    if (filters !== undefined && live.descriptor.capabilities.exceptionBreakpoints) {
+      live.target.setExceptionBreakpoints(filters);
+    }
+  }
+
   async #debugGetExecutionState(instanceId: string): Promise<DebugExecutionState> {
-    this.#requireInspectState(instanceId);
+    this.#requireLiveDebugTarget(instanceId);
     return this.#scheduleDebug(() => {
-      const live = this.#requireInspectState(instanceId);
+      const live = this.#requireLiveDebugTarget(instanceId);
       try {
         return snapshotExecutionState(instanceId, live.target.getExecutionState());
       } catch (cause) {
@@ -1365,7 +1631,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     instanceId: string,
     groupId?: string,
   ): Promise<Readonly<Record<string, number>>> {
-    const initial = this.#requireInspectState(instanceId);
+    const initial = this.#requireLiveDebugTarget(instanceId);
     if (
       groupId !== undefined &&
       (typeof groupId !== 'string' ||
@@ -1377,8 +1643,15 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         instanceId,
       );
     }
+    if (this.#pendingSteps.has(instanceId)) {
+      throw new FusedRuntimeError(
+        'debug/unavailable-state',
+        'readRegisters is not allowed while stepInstruction is in progress.',
+        instanceId,
+      );
+    }
     return this.#scheduleDebug(() => {
-      const live = this.#requireInspectState(instanceId);
+      const live = this.#requireInspectHalted(instanceId);
       try {
         const raw =
           groupId === undefined ? live.target.readRegisters() : live.target.readRegisters(groupId);
@@ -1401,10 +1674,10 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     address: number,
     length: number,
   ): Promise<Uint8Array> {
-    const initial = this.#requireInspectState(instanceId);
+    const initial = this.#requireLiveDebugTarget(instanceId);
     validateMemoryRead(initial.descriptor, addressSpace, address, length);
     return this.#scheduleDebug(() => {
-      const live = this.#requireInspectState(instanceId);
+      const live = this.#requireLiveDebugTarget(instanceId);
       try {
         const raw = live.target.readMemory(addressSpace, address, length);
         if (!(raw instanceof Uint8Array) || raw.byteLength !== length) {
@@ -1440,14 +1713,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         instanceId,
       );
     }
-    if (this.#status !== 'paused' && this.#status !== 'faulted') {
-      throw new FusedRuntimeError(
-        'debug/unavailable-state',
-        'disassemble requires the paused or faulted state.',
-        instanceId,
-      );
-    }
-    if (this.#stepInFlight) {
+    if (this.#pendingSteps.has(instanceId)) {
       throw new FusedRuntimeError(
         'debug/unavailable-state',
         'disassemble is not allowed while stepInstruction is in progress.',
@@ -1456,7 +1722,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     }
     validateDisassembleArgs(initial.descriptor, address, count);
     return this.#scheduleDebug(() => {
-      const live = this.#requireInspectState(instanceId);
+      const live = this.#requireInspectHalted(instanceId);
       try {
         return snapshotDisassembly(instanceId, count, live.target.disassemble(address, count));
       } catch (cause) {
@@ -1471,21 +1737,24 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     });
   }
 
-  #requireInspectState(instanceId: string): LiveDebugTarget {
+  #requireInspectHalted(instanceId: string): LiveDebugTarget {
     const live = this.#requireLiveDebugTarget(instanceId);
-    if (this.#status !== 'paused' && this.#status !== 'faulted') {
-      throw new FusedRuntimeError(
-        'debug/unavailable-state',
-        'Inspection requires the paused or faulted state.',
-        instanceId,
-      );
-    }
-    if (this.#stepInFlight) {
+    if (this.#pendingSteps.has(instanceId)) {
       throw new FusedRuntimeError(
         'debug/unavailable-state',
         'Inspection is not allowed while stepInstruction is in progress.',
         instanceId,
       );
+    }
+    if (this.#status !== 'faulted') {
+      const execState = snapshotExecutionState(instanceId, live.target.getExecutionState());
+      if (!execState.halted) {
+        throw new FusedRuntimeError(
+          'debug/unavailable-state',
+          'Inspection requires the target core to be halted or the runtime to be faulted.',
+          instanceId,
+        );
+      }
     }
     return live;
   }
@@ -1624,32 +1893,41 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       this.#report(diagnostic(error.code, error.message, error.instanceId));
     }
     if (this.#status === 'running' || this.#status === 'paused') {
+      this.#cancelAllPendingSteps('debug/execution-failed', error.message);
       const session = this.#session;
       const simTime = timePs(session?.board.time ?? 0);
-      let instanceId: string | undefined;
-      let pc: number | undefined;
-      if (error.instanceId !== undefined && session !== undefined) {
-        const mappedId = session.outerInstanceId(error.instanceId) ?? error.instanceId;
-        const live = session.debugTarget(mappedId);
-        if (live !== undefined) {
-          try {
-            const execState = snapshotExecutionState(mappedId, live.target.getExecutionState());
-            instanceId = mappedId;
-            pc = execState.pc;
-          } catch {
-            /* Target cannot inspect state on fault; omit attribution so pc requirement holds. */
-          }
-        }
-      }
-      const stopEvent: DebugStopEvent = Object.freeze({
-        reason: 'fault',
-        simTime,
-        ...(instanceId === undefined || pc === undefined ? {} : { instanceId, pc }),
-        detail: error.message,
-      });
-      this.#lastStopEvent = stopEvent;
       this.#setStatus('faulted');
-      this.#debugStopEmitter.fire(stopEvent);
+      if (session === undefined) return;
+      const mappedId =
+        error.instanceId === undefined
+          ? undefined
+          : (session.outerInstanceId(error.instanceId) ?? error.instanceId);
+      const attributed = mappedId === undefined ? undefined : session.debugTarget(mappedId);
+      const targets =
+        attributed !== undefined
+          ? [attributed]
+          : session.debugDescriptors().flatMap((d) => {
+              const live = session.debugTarget(d.instanceId);
+              return live === undefined ? [] : [live];
+            });
+      for (const live of targets) {
+        const instanceId = live.descriptor.instanceId;
+        let pc: number | undefined;
+        try {
+          pc = snapshotExecutionState(instanceId, live.target.getExecutionState()).pc;
+        } catch {
+          /* Target cannot inspect state on fault; omit pc if unreadable. */
+        }
+        const stopEvent: DebugStopEvent = Object.freeze({
+          reason: 'fault',
+          simTime,
+          instanceId,
+          ...(pc === undefined ? {} : { pc }),
+          detail: error.message,
+        });
+        this.#lastStopByTarget.set(instanceId, stopEvent);
+        this.#debugStopEmitter.fire(stopEvent);
+      }
     }
   }
 
