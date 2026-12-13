@@ -74,7 +74,7 @@ await workbench.dispose();
 
 工作台主题以计算后的颜色转发给每个环境：`--mica-*` 变量与 `color-scheme` 在任意作者脚本执行前注入内层文档根，之后主题或系统明暗变化就地更新同一文档根，不重载 frame，也不丢失作者输入、模型会话或文档历史。加载期的底色也不会白闪：加载中的视图由容器槽位绘制当前视图背景（`panel.background`，即 `--mica-panel`，同时保留既有加载提示），owner 在加载期间保持透明，frame 在作者文档写入并应用主题前保持隐藏（`visibility`，不卸载、不重建，脚本照常运行），因此浏览器为未着色子文档绘制的白色画布不会被看到；环境报告就绪后 owner 取得当前主题底色并显示 frame。这条链路由 `setTheme` / 主题中继实时重绘，所以外层模块或内层 bootstrap 被延迟时切换主题，显示的始终是最新颜色而不是首次快照。没有转发主题的独立宿主使用完整暗色默认值，示例监视器的 `body` 也使用同一 `--mica-panel`，作者样式加载前后底色一致。
 
-部署时把构建产物 `dist/view-environment/` 中的五个文件（`index.html`、`content.html`、`environment.js`、`environment-sw.js`、`content.js`）部署到 `viewBaseUrlTemplate` 对应目录；需要 HTTPS 或开发用的 `*.localhost` 安全上下文、独立子域名及 Service Worker 支持。宿主构建从源码消费时启用 `micaSandboxPlugins()`；发布包已内联 worker 脚本与内层 bootstrap。
+部署时把构建产物 `dist/view-environment/` 中的五个文件（`index.html`、`content.html`、`environment.js`、`environment-sw.js`、`content.js`）部署到 `viewBaseUrlTemplate` 对应目录；需要 HTTPS 或开发用的 `*.localhost` 安全上下文、独立子域名及 Service Worker 支持。推荐通过 `@mica-js/editor/view-environment/*` 子路径引用（原 `@mica-js/editor/fused/view-environment/*` 保留并指向同一产物）。宿主构建从源码消费时启用 `micaSandboxPlugins()`；发布包已内联 worker 脚本与内层 bootstrap。
 
 ### 2D 与 3D 虚拟时间上限
 

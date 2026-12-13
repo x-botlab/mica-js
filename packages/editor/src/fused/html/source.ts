@@ -10,8 +10,8 @@
 import type { HtmlViewDefinition, UnifiedDeviceManifest } from '@mica-js/document/fused';
 import type { IFusedInstancePresentation, IFusedModelClient } from '../runtime/protocol';
 import type { IFusedRuntime } from '../runtime/host/types';
-import { HtmlViewError } from './protocol';
-import type { IHtmlViewInstance } from './host';
+import { HtmlViewError } from '../../workbench/html/protocol';
+import type { IHtmlViewInstance } from '../../workbench/html/host';
 
 /** Declared HTML views and model presence of one device, normally read from its manifest. */
 export interface IHtmlViewDeviceDeclaration {

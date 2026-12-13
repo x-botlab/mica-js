@@ -12,7 +12,6 @@
  */
 import { defineRpcService } from '@mica-js/core/rpc';
 import type { TimePs } from '@mica-js/core';
-import type { Event } from '@mica-js/core/lifecycle';
 import type { WidgetAudioMountInfo, WidgetAudioState } from '@mica-js/widget/audio-guest';
 import type { IFusedAudio } from './audio';
 import type {
@@ -32,15 +31,30 @@ import type {
   DisassembledInstruction,
   MachineBreakpoint,
   ProgramArtifact,
-  ProgramFile,
   ProgramTarget,
-  MemoryProgram,
-  ProgramFiles,
-  ModelEvent,
   ResourceRequest,
   RuntimeDiagnostic,
   VerifiedBreakpoint,
 } from '@mica-js/sdk/fused';
+import type {
+  FusedPresentationProps,
+  FusedResolvedPresentationProps,
+  IFusedModelClient,
+  IFusedModelEventWire,
+} from '../../workbench/runtime/protocol';
+
+export type {
+  FusedModelEvents,
+  FusedModelMethods,
+  FusedPresentationProps,
+  FusedPresentationValue,
+  FusedResolvedPresentationProps,
+  IFusedFirmwareSegment,
+  IFusedFirmwareSnapshot,
+  IFusedModelClient,
+  IFusedModelEventWire,
+  IFusedProgramFilesSnapshot,
+} from '../../workbench/runtime/protocol';
 
 /** Session status the host mirrors; `idle` means no models are mounted (edit mode). */
 export type FusedSessionStatus =
@@ -54,48 +68,6 @@ export type FusedDisplayMode = 'edit' | 'run';
 
 /** Stable identity of the temporary instance shown while placing a device. */
 export const FUSED_PLACEMENT_PREVIEW_ID = '__preview__';
-
-/** One loaded firmware segment of a presentation snapshot (RFC 0026). */
-export interface IFusedFirmwareSegment {
-  readonly addressSpace: string;
-  readonly address: number;
-  /** Segment bytes; an independent copy owned by the presentation snapshot. */
-  readonly bytes: Uint8Array;
-}
-
-/** Read-only firmware snapshot a presentation may read (RFC 0026). */
-export interface IFusedFirmwareSnapshot {
-  readonly kind: 'firmware';
-  readonly segments: readonly IFusedFirmwareSegment[];
-}
-
-export interface IFusedProgramFilesSnapshot {
-  readonly kind: 'filesystem';
-  readonly files: readonly ProgramFile[];
-}
-
-/**
- * One resolved property value a presentation may read.
- *
- * Scalars stay plain; `image` and `binary` properties are their resolved bytes; `firmware`
- * properties are the loaded, segment-addressable snapshot. Resolution happens in the simulation
- * worker, so an unresolved property rejects the presentation instead of shrinking its props.
- */
-export type FusedPresentationValue =
-  | string
-  | number
-  | boolean
-  | null
-  | Uint8Array
-  | IFusedFirmwareSnapshot
-  | IFusedProgramFilesSnapshot;
-
-export type FusedResolvedPresentationProps = Readonly<
-  Record<string, string | number | boolean | null | Uint8Array | MemoryProgram | ProgramFiles>
->;
-
-/** Read-only plain property snapshot handed to a 2D presentation. */
-export type FusedPresentationProps = Readonly<Record<string, FusedPresentationValue>>;
 
 /** State of the simulation session as the host sees it. */
 export interface IFusedSessionState {
@@ -182,31 +154,6 @@ export interface IFusedWarmupRequest {
   readonly batchExecution?: boolean;
   /** Explicit simulator Wasm hot-shard switch; omitted uses the board default. */
   readonly wasmShards?: boolean;
-}
-
-/** One model event as it crosses the sandbox boundary. */
-export interface IFusedModelEventWire {
-  readonly instanceId: string;
-  readonly event: string;
-  readonly payload: ModelEvent<Value>;
-  readonly stateGeneration?: number;
-}
-
-/** Dynamic methods of one display-side model client; only declared names resolve. */
-export type FusedModelMethods = Readonly<Record<string, (params: Value) => Promise<Value>>>;
-
-/** Declared event outlets of one model client. */
-export type FusedModelEvents = Readonly<Record<string, Event<ModelEvent<Value>>>>;
-
-/**
- * Model client handed to a presentation or to the editor.
- *
- * Structurally the RFC 0021 `ModelClient` of a dynamically declared interface: methods are
- * asynchronous and every event is a core `Event` of a `ModelEvent` payload.
- */
-export interface IFusedModelClient {
-  readonly methods: FusedModelMethods;
-  readonly events: FusedModelEvents;
 }
 
 /** Package resources one presentation may read (RFC 0022 `ViewAssets`). */

@@ -27,7 +27,7 @@ function htmlEnvironmentAssets(): Plugin {
             emptyOutDir: false,
             target: 'es2022',
             lib: {
-              entry: `src/fused/html/environment/${entry}.ts`,
+              entry: `src/workbench/html/environment/${entry}.ts`,
               formats: ['es'],
               fileName: () => `${name}.js`,
             },
@@ -37,7 +37,7 @@ function htmlEnvironmentAssets(): Plugin {
       }
       for (const document of ['index.html', 'content.html'])
         await copyFile(
-          new URL(`./src/fused/html/environment/${document}`, import.meta.url),
+          new URL(`./src/workbench/html/environment/${document}`, import.meta.url),
           new URL(`./dist/view-environment/${document}`, import.meta.url),
         );
     },
