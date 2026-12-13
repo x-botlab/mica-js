@@ -101,6 +101,12 @@ export interface InstanceBoard {
   readonly current: Instance | undefined;
   /** Effective batch admission: option enabled and execution mode is throughput. */
   readonly batchExecution: boolean;
+  /** Effective board fusion admission; true in throughput mode unless opted out or blocked by hooks. */
+  readonly boardFusion: boolean;
+  /** Opt-in shared Wasm basic-block JIT backing & runtime; false in precise mode. */
+  readonly wasmBlockJit: boolean;
+  /** Opt-in Wasm basic-block self-loop codegen; false in precise mode. */
+  readonly wasmBlockSelfLoop: boolean;
   recordBatch(kind: BatchKind, stage: BatchStage): void;
   declineBatch(kind: BatchKind, reason: BatchDecline): undefined;
   /** Monotonic count of resource-version mutations on the whole board. */
@@ -340,7 +346,7 @@ export class Instance {
   >;
   readonly memories = new Map<string, Uint8Array>();
   private readonly memoryViews = new Map<string, DataView>();
-  private readonly memorySizes = new Map<string, number>();
+  readonly memorySizes = new Map<string, number>();
   readonly pins = new Map<string, ElectricalPin>();
   readonly channels = new Map<string, Channel>();
   readonly notificationInputs = new Set<string>();
@@ -1824,11 +1830,11 @@ export class Instance {
       if (!step.done) throw new TypeError('Creation assertion suspended');
     }
   }
-  allocate(): void {
+  allocate(prebuiltMemories?: ReadonlyMap<string, Uint8Array>): void {
     for (const [name, length] of this.memorySizes) {
-      const bytes = new Uint8Array(length);
+      const bytes = prebuiltMemories?.get(name) ?? new Uint8Array(length);
       this.memories.set(name, bytes);
-      this.memoryViews.set(name, new DataView(bytes.buffer));
+      this.memoryViews.set(name, new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength));
     }
     this.memorySizes.clear();
   }

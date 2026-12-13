@@ -2,10 +2,15 @@ import { captureTracePolicy } from './runtime/trace-policy';
 import { Emitter, type Event, type Disposable } from '@mica-js/core/lifecycle';
 import { BuildError, validateDeviceIR, type DeviceIR } from '@mica-js/device-model';
 import {
+  computeWasmBlockMemoryLayout,
+  createWasmBlockMemoryBacking,
   RESUMABLE_RECEIVE,
   RESUMABLE_TICKS,
   type ResumableProgram,
   type SynchronousRunner,
+  type WasmBlockMemoryBacking,
+  type WasmBlockMemorySpec,
+  type WasmBlockStateSpec,
 } from '@mica-js/compiler';
 import {
   createElectricalNetwork,
@@ -331,6 +336,12 @@ class BoardRuntime implements Board {
   readonly boardFusion: boolean;
   /** Opt-in WebAssembly compilation for eligible looping resident shards. */
   readonly wasmShards: boolean;
+  /** Opt-in experimental shared WebAssembly.Memory backing for decoupled basic-block JIT. */
+  readonly wasmBlockJit: boolean;
+  /** Opt-in experimental basic-block self-loop dispatch mode. */
+  readonly wasmBlockSelfLoop: boolean;
+  /** Zero-copy shared WebAssembly.Memory backing when `wasmBlockJit` is enabled in throughput mode. */
+  readonly wasmBlockBacking: WasmBlockMemoryBacking | undefined;
   /** CPU execution quantum in integer picoseconds, also used as a JIT batch ceiling. */
   readonly directTracePolicy: ReturnType<typeof captureTracePolicy>;
   readonly cpuQuantum: number;
@@ -371,6 +382,8 @@ class BoardRuntime implements Board {
         'directBatchDiagnostics',
         'boardFusion',
         'wasmShards',
+        'wasmBlockJit',
+        'wasmBlockSelfLoop',
         'directTracePolicy',
       ]);
       this.checkpointDiagnostics = checkpointDiagnosticsEnabled();
@@ -402,6 +415,19 @@ class BoardRuntime implements Board {
       if (typeof requestedWasmShards !== 'boolean')
         throw new TypeError('wasmShards must be a boolean');
       this.wasmShards = requestedWasmShards && execution === 'throughput';
+      const requestedWasmBlockJit = Object.hasOwn(options, 'wasmBlockJit')
+        ? options.wasmBlockJit
+        : false;
+      if (typeof requestedWasmBlockJit !== 'boolean')
+        throw new TypeError('wasmBlockJit must be a boolean');
+      this.wasmBlockJit = requestedWasmBlockJit && execution === 'throughput';
+      const requestedWasmBlockSelfLoop = Object.hasOwn(options, 'wasmBlockSelfLoop')
+        ? options.wasmBlockSelfLoop
+        : false;
+      if (typeof requestedWasmBlockSelfLoop !== 'boolean')
+        throw new TypeError('wasmBlockSelfLoop must be a boolean');
+      this.wasmBlockSelfLoop = requestedWasmBlockSelfLoop && this.wasmBlockJit;
+      this.wasmBlockBacking = undefined;
       this.batchPublications = this.checkpointDiagnostics ? new Map() : undefined;
       this.batchStats = this.checkpointDiagnostics
         ? { process: batchStats(), jit: batchStats() }
@@ -480,9 +506,46 @@ class BoardRuntime implements Board {
           this.current = instance;
           instance.assertCreation();
         }
-        for (const instance of this.instances) {
-          this.current = instance;
-          instance.allocate();
+        if (this.wasmBlockJit) {
+          const stateSpecs: WasmBlockStateSpec[] = [];
+          const memorySpecs: WasmBlockMemorySpec[] = [];
+          for (const instance of this.instances) {
+            for (const declaration of instance.entry.model.declarations) {
+              if (declaration.kind === 'state') {
+                if (declaration.type.kind === 'bool') {
+                  stateSpecs.push({ name: `${instance.id}\0${declaration.name}`, kind: 'bool' });
+                } else if (declaration.type.kind === 'number') {
+                  stateSpecs.push({ name: `${instance.id}\0${declaration.name}`, kind: 'f64' });
+                }
+              }
+            }
+            for (const [memName, byteLength] of instance.memorySizes) {
+              memorySpecs.push({ name: `${instance.id}\0${memName}`, byteLength });
+            }
+          }
+          const layout = computeWasmBlockMemoryLayout({
+            coreCount: Math.max(1, this.instances.length),
+            states: stateSpecs,
+            memories: memorySpecs,
+          });
+          const backing = createWasmBlockMemoryBacking(layout);
+          (this as { wasmBlockBacking: WasmBlockMemoryBacking | undefined }).wasmBlockBacking =
+            backing;
+          for (const instance of this.instances) {
+            this.current = instance;
+            const instanceMemories = new Map<string, Uint8Array>();
+            for (const memName of instance.memorySizes.keys()) {
+              const slice = backing.guestMemories.get(`${instance.id}\0${memName}`);
+              if (slice) instanceMemories.set(memName, slice);
+            }
+            instance.allocate(instanceMemories);
+            this.syncStatesToWasmBlock(instance);
+          }
+        } else {
+          for (const instance of this.instances) {
+            this.current = instance;
+            instance.allocate();
+          }
         }
       } catch (cause) {
         throw this.wrap(cause, 'MODEL_EXECUTION_FAILED', 'assembly', this.current);
@@ -599,6 +662,35 @@ class BoardRuntime implements Board {
       this.primary = error;
       const cleanupErrors = this.cleanup();
       throw cleanupErrors.length ? this.aggregate(error, cleanupErrors) : error;
+    }
+  }
+  syncStatesToWasmBlock(target?: Instance): void {
+    const backing = this.wasmBlockBacking;
+    if (!backing) return;
+    const list = target ? [target] : this.instances;
+    for (const instance of list) {
+      for (const declaration of instance.entry.model.declarations) {
+        if (declaration.kind !== 'state') continue;
+        if (declaration.type.kind !== 'bool' && declaration.type.kind !== 'number') continue;
+        const val = instance.states.get(declaration.name);
+        if (typeof val === 'number' || typeof val === 'boolean') {
+          backing.writeState(`${instance.id}\0${declaration.name}`, val);
+        }
+      }
+    }
+  }
+  syncStatesFromWasmBlock(target?: Instance): void {
+    const backing = this.wasmBlockBacking;
+    if (!backing) return;
+    const list = target ? [target] : this.instances;
+    for (const instance of list) {
+      for (const declaration of instance.entry.model.declarations) {
+        if (declaration.kind !== 'state') continue;
+        if (declaration.type.kind !== 'bool' && declaration.type.kind !== 'number') continue;
+        const key = `${instance.id}\0${declaration.name}`;
+        if (!backing.layout.stateByName.has(key)) continue;
+        instance.states.set(declaration.name, backing.readState(key));
+      }
     }
   }
   private get isFaulted(): boolean {

@@ -548,6 +548,15 @@ export interface BoardOptions {
    * 仅在 `execution: 'throughput'` 时生效，创建期配置错误使用 `INVALID_CONFIGURATION`。
    */
   readonly wasmShards?: boolean;
+  /**
+   * 启用实验性解耦基本块 WebAssembly JIT 共享线性内存与运行时骨架；省略为 `false`。
+   * 仅在 `execution: 'throughput'` 时生效，创建期配置错误使用 `INVALID_CONFIGURATION`。
+   */
+  readonly wasmBlockJit?: boolean;
+  /**
+   * 启用 `wasm-bb` 单块自循环优化（Step 3+）；省略为 `false`。
+   */
+  readonly wasmBlockSelfLoop?: boolean;
 }
 export type BoardStatus = 'ready' | 'faulted' | 'disposed';
 export type RuntimePhase =

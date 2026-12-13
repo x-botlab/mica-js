@@ -15,7 +15,7 @@ export const HEADER_EXIT_REASON_OFFSET = 16; // i32
 export const HEADER_EXIT_CORE_OFFSET = 20; // i32
 export const HEADER_EXIT_PC_OFFSET = 24; // i32
 export const HEADER_ACTIVE_CORES_OFFSET = 28; // i32
-export const HEADER_QUANTUM_PS_OFFSET = 32; // i32
+export const HEADER_QUANTUM_PS_OFFSET = 32; // i64
 export const HEADER_BYTE_SIZE = 64;
 
 export const CORE_CTX_STRIDE = 128;
@@ -26,6 +26,14 @@ export const CORE_FLAGS_OFFSET = 16; // i32
 export const CORE_BUDGET_CYCLES_OFFSET = 20; // i32
 export const CORE_DISPATCH_CACHE_OFFSET = 24; // i32
 export const CORE_EXECUTED_CYCLES_OFFSET = 32; // i64
+export const CORE_LAST_PAGE_TAG_OFFSET = 40; // i32 (diagnostics)
+export const CORE_TRAP_ADDR_OFFSET = 44; // i32 (diagnostics: failing guest addr / pc)
+
+export const DISPATCH_CACHE_ENTRIES = 2048;
+export const DISPATCH_CACHE_MASK = DISPATCH_CACHE_ENTRIES - 1;
+/** Direct-mapped dispatch cache slot: { expectedPc: i32, tableIndex: i32 } (8 bytes). */
+export const DISPATCH_CACHE_ENTRY_BYTES = 8;
+export const DISPATCH_CACHE_BYTE_SIZE = DISPATCH_CACHE_ENTRIES * DISPATCH_CACHE_ENTRY_BYTES;
 
 export const CORE_FLAG_RUNNABLE = 1 << 0;
 export const CORE_FLAG_SLEEP = 1 << 1;
@@ -52,6 +60,19 @@ export const PAGE_TAG_MMIO = 4;
 export const PAGE_TAG_SHARED_SYNC = 5;
 export const PAGE_TAG_WATCHED = 6;
 
+export type WasmBlockStateKind = 'bool' | 'u32' | 'i32' | 'f64';
+
+export interface WasmBlockStateSpec {
+  readonly name: string;
+  readonly kind: WasmBlockStateKind;
+}
+
+export interface WasmBlockMemorySpec {
+  readonly name: string;
+  readonly byteLength: number;
+  readonly initialTag?: number;
+}
+
 export interface WasmBlockJitOptions {
   readonly wasmBlockJit?: boolean;
   readonly wasmBlockSelfLoop?: boolean;
@@ -66,12 +87,37 @@ export interface WasmBlockCoreDescriptor {
   readonly runnableMaskBit: number;
 }
 
+export interface WasmBlockStateSlot {
+  readonly name: string;
+  readonly kind: WasmBlockStateKind;
+  readonly offset: number;
+  readonly byteSize: number;
+}
+
+export interface WasmBlockMemoryRegionLayout {
+  readonly name: string;
+  readonly byteLength: number;
+  readonly dataOffset: number;
+  readonly pageTableOffset: number;
+  readonly pageCount: number;
+  readonly initialTag: number;
+}
+
 export interface WasmBlockMemoryLayout {
   readonly coreCount: number;
   readonly headerOffset: number;
   readonly coreContextsOffset: number;
+  readonly dispatchCachesOffset: number;
   readonly typedStatesOffset: number;
+  readonly typedStatesByteLength: number;
   readonly pageTableOffset: number;
+  readonly pageTableByteLength: number;
   readonly guestMemoriesOffset: number;
+  readonly guestMemoriesByteLength: number;
   readonly totalBytes: number;
+  readonly wasmPages: number;
+  readonly states: readonly WasmBlockStateSlot[];
+  readonly stateByName: ReadonlyMap<string, WasmBlockStateSlot>;
+  readonly memories: readonly WasmBlockMemoryRegionLayout[];
+  readonly memoryByName: ReadonlyMap<string, WasmBlockMemoryRegionLayout>;
 }

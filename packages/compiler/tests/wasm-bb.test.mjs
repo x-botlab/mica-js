@@ -1,0 +1,688 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  BB_EXIT_DEADLINE,
+  BB_EXIT_QUANTUM_DONE,
+  BB_EXIT_TRAP_FAULT,
+  BB_EXIT_TRAP_MMIO,
+  BB_EXIT_TRAP_SMC,
+  BB_EXIT_TRAP_SYNC,
+  PAGE_TAG_CODE_EXEC,
+  PAGE_TAG_MMIO,
+  PAGE_TAG_RO_FLASH,
+  PAGE_TAG_RW_RAM,
+  PAGE_TAG_SHARED_SYNC,
+  PAGE_TAG_UNMAPPED,
+  compileBody,
+  compileWasmBasicBlock,
+  computeWasmBlockMemoryLayout,
+  createWasmBlockMemoryBacking,
+  createWasmBlockSession,
+  optimizeWasmBasicBlock,
+} from '../dist/index.js';
+
+function num(value) {
+  return { kind: 'number', value };
+}
+
+function makeStepBuilder() {
+  let id = 0;
+  let local = 0;
+  const ops = [];
+  const nextId = () => id++;
+  const cNum = (value) => {
+    const r = nextId();
+    ops.push({ kind: 'constant', constant: num(value), result: r, type: { kind: 'number' } });
+    return r;
+  };
+  const cBool = (value) => {
+    const r = nextId();
+    ops.push({
+      kind: 'constant',
+      constant: { kind: 'bool', value },
+      result: r,
+      type: { kind: 'bool' },
+    });
+    return r;
+  };
+  const readState = (name, type = 'number') => {
+    const r = nextId();
+    ops.push({ kind: 'read', resource: 'state', name, result: r, type: { kind: type } });
+    return r;
+  };
+  const writeState = (name, value) => {
+    ops.push({ kind: 'write', resource: 'state', name, value });
+  };
+  const bin = (operator, left, right, type = 'number') => {
+    const r = nextId();
+    ops.push({ kind: 'binary', operator, left, right, result: r, type: { kind: type } });
+    return r;
+  };
+  const cmp = (operator, left, right) => bin(operator, left, right, 'bool');
+  const sel = (condition, yesVal, noVal, type = 'number') => {
+    const r = nextId();
+    const yOps = [];
+    const nOps = [];
+    const yRes = yesVal(yOps, nextId);
+    const nRes = noVal(nOps, nextId);
+    yOps.push({ kind: 'yield', value: yRes });
+    nOps.push({ kind: 'yield', value: nRes });
+    ops.push({
+      kind: 'select',
+      condition,
+      yes: { type: { kind: type }, body: { operations: yOps } },
+      no: { type: { kind: type }, body: { operations: nOps } },
+      result: r,
+      type: { kind: type },
+    });
+    return r;
+  };
+  const selConst = (condition, yesConst, noConst) =>
+    sel(
+      condition,
+      (sub, alloc) => {
+        const res = alloc();
+        sub.push({
+          kind: 'constant',
+          constant: num(yesConst),
+          result: res,
+          type: { kind: 'number' },
+        });
+        return res;
+      },
+      (sub, alloc) => {
+        const res = alloc();
+        sub.push({
+          kind: 'constant',
+          constant: num(noConst),
+          result: res,
+          type: { kind: 'number' },
+        });
+        return res;
+      },
+    );
+  const elapse = (durationId) => ops.push({ kind: 'elapse', duration: durationId });
+  const load = (kind, memName, offsetId) => {
+    const r = nextId();
+    const type = kind === 'loadF32le' || kind === 'loadF64le' ? 'number' : 'number';
+    ops.push({
+      kind,
+      memory: { kind: 'memory', name: memName },
+      offset: offsetId,
+      result: r,
+      type: { kind: type },
+    });
+    return r;
+  };
+  const store = (kind, memName, offsetId, valId) => {
+    ops.push({ kind, memory: { kind: 'memory', name: memName }, offset: offsetId, value: valId });
+  };
+  return {
+    ops,
+    cNum,
+    cBool,
+    readState,
+    writeState,
+    bin,
+    cmp,
+    sel,
+    selConst,
+    elapse,
+    load,
+    store,
+    nextLocal: () => local++,
+    finish: () => ({ operations: ops }),
+  };
+}
+
+/** Builds Cortex-M `SUBS R0, #1` + `BNE targetPc` step bodies. */
+function makeSubsBneSteps({ subsPc, bnePc, loopTargetPc, fallthroughPc, cyclePs = 4000 }) {
+  const subs = makeStepBuilder();
+  const r0Pre = subs.readState('r0');
+  const one = subs.cNum(1);
+  const diff = subs.bin('subtract', r0Pre, one);
+  const r0New = subs.bin('shiftRightUnsigned', diff, subs.cNum(0));
+  subs.writeState('r0', r0New);
+
+  const apsrPre = subs.readState('apsr');
+  const bit31 = subs.cNum(0x80000000);
+  const zero = subs.cNum(0);
+  const newN = subs.selConst(
+    subs.cmp('notEqual', subs.bin('bitAnd', r0New, bit31), zero),
+    0x80000000,
+    0,
+  );
+  const newZ = subs.selConst(subs.cmp('equal', r0New, zero), 0x40000000, 0);
+  const newC = subs.selConst(subs.cmp('greaterThanOrEqual', r0Pre, one), 0x20000000, 0);
+  const ov = subs.bin('bitAnd', subs.bin('bitXor', r0Pre, one), subs.bin('bitXor', r0Pre, r0New));
+  const newV = subs.selConst(
+    subs.cmp('notEqual', subs.bin('bitAnd', ov, bit31), zero),
+    0x10000000,
+    0,
+  );
+
+  // Left-associative APSR composition matching isa-cortex-m
+  let apsr = subs.bin('bitAnd', apsrPre, subs.cNum(0x0fffffff));
+  apsr = subs.bin('bitOr', apsr, newN);
+  apsr = subs.bin('bitOr', apsr, newZ);
+  apsr = subs.bin('bitOr', apsr, newC);
+  apsr = subs.bin('bitOr', apsr, newV);
+  subs.writeState('apsr', apsr);
+  subs.elapse(subs.cNum(cyclePs));
+
+  const bne = makeStepBuilder();
+  const apsrCur = bne.readState('apsr');
+  const cond = bne.cmp('equal', bne.bin('bitAnd', apsrCur, bne.cNum(0x40000000)), bne.cNum(0));
+  const nextPc = bne.selConst(cond, loopTargetPc, fallthroughPc);
+  bne.writeState('pc', nextPc);
+  bne.elapse(bne.cNum(cyclePs));
+
+  return [
+    { pc: subsPc, body: subs.finish() },
+    { pc: bnePc, body: bne.finish() },
+  ];
+}
+
+function makeReferenceRunner(bodiesByPc, initialStates, memories = new Map()) {
+  const states = new Map(initialStates);
+  let now = 0;
+  const compiled = new Map();
+  for (const [pc, region] of bodiesByPc) {
+    compiled.set(pc, compileBody(region));
+  }
+  const makeHost = () => ({
+    read: (_res, name) => states.get(name),
+    write: (name, value) => states.set(name, value),
+    sample: () => undefined,
+    intent: () => {},
+    resistor: () => [],
+    memoryLength: (mem) => memories.get(typeof mem === 'string' ? mem : mem.name).length,
+    load: (kind, mem, offset) => {
+      const bytes = memories.get(typeof mem === 'string' ? mem : mem.name);
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (kind === 'load8') return bytes[offset];
+      if (kind === 'load16le') return view.getUint16(offset, true);
+      if (kind === 'load16be') return view.getUint16(offset, false);
+      if (kind === 'load32le') return view.getUint32(offset, true);
+      if (kind === 'load32be') return view.getUint32(offset, false);
+      if (kind === 'loadF32le') return view.getFloat32(offset, true);
+      if (kind === 'loadF64le') return view.getFloat64(offset, true);
+      throw new Error(`Unsupported load ${kind}`);
+    },
+    store: (kind, mem, offset, value) => {
+      const bytes = memories.get(typeof mem === 'string' ? mem : mem.name);
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (kind === 'store8') bytes[offset] = value & 0xff;
+      else if (kind === 'store16le') view.setUint16(offset, value, true);
+      else if (kind === 'store16be') view.setUint16(offset, value, false);
+      else if (kind === 'store32le') view.setUint32(offset, value, true);
+      else if (kind === 'store32be') view.setUint32(offset, value, false);
+      else if (kind === 'storeF32le') {
+        if (value === value) view.setFloat32(offset, value, true);
+        else view.setUint32(offset, 0x7fc00000, true);
+      } else if (kind === 'storeF64le') {
+        if (value === value) view.setFloat64(offset, value, true);
+        else {
+          view.setUint32(offset, 0, true);
+          view.setUint32(offset + 4, 0x7ff80000, true);
+        }
+      }
+    },
+    copyBytes: () => new Uint8Array(),
+    send: () => {},
+    notify: () => {},
+    now: () => now,
+    random: () => 0,
+    call: () => undefined,
+    assert: () => {},
+    debugTrap: () => {},
+  });
+
+  return {
+    states,
+    get now() {
+      return now;
+    },
+    stepUntilExit(maxSteps) {
+      let steps = 0;
+      while (steps < maxSteps) {
+        const pc = states.get('pc');
+        const artifact = compiled.get(pc);
+        if (!artifact) break;
+        const seqPc = pc + 2;
+        states.set('pc', seqPc);
+        const gen = artifact(makeHost());
+        let step = gen.next();
+        while (!step.done) {
+          if (step.value.kind === 'elapse') {
+            now += step.value.duration;
+          } else if (step.value.kind === 'redirect') {
+            now += step.value.delay;
+            states.set('pc', step.value.target);
+          }
+          step = gen.next();
+        }
+        steps++;
+      }
+      return steps;
+    },
+  };
+}
+
+test('wasm-bb layout supports >512KB guest memory and zero-copy typed slices', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    coreCount: 3,
+    states: [
+      { name: 'pc', kind: 'u32' },
+      { name: 'r0', kind: 'u32' },
+      { name: 'd0', kind: 'f64' },
+    ],
+    memories: [
+      { name: 'flash', byteLength: 256 * 1024 },
+      { name: 'ram', byteLength: 1024 * 1024 },
+    ],
+  });
+  assert.ok(layout.guestMemoriesByteLength >= 1280 * 1024);
+  assert.ok(layout.wasmPages >= 20);
+
+  const backing = createWasmBlockMemoryBacking(layout);
+  const ram = backing.guestMemories.get('ram');
+  const flash = backing.guestMemories.get('flash');
+  assert.equal(ram.buffer, backing.memory.buffer);
+  assert.equal(flash.buffer, backing.memory.buffer);
+  assert.equal(ram.length, 1024 * 1024);
+  assert.equal(backing.getPageTag('flash', 0), PAGE_TAG_RO_FLASH);
+  assert.equal(backing.getPageTag('ram', 0), PAGE_TAG_RW_RAM);
+
+  backing.setPageTag('ram', 4096, 4096, PAGE_TAG_MMIO);
+  assert.equal(backing.getPageTag('ram', 4096), PAGE_TAG_MMIO);
+  assert.equal(backing.getPageTag('ram', 0), PAGE_TAG_RW_RAM);
+});
+
+test('wasm-bb dead-flag elimination + self-edge sinking matches compileBody on SUBS+BNE (including quantum preemption)', () => {
+  const steps = makeSubsBneSteps({
+    subsPc: 0x100,
+    bnePc: 0x102,
+    loopTargetPc: 0x100,
+    fallthroughPc: 0x104,
+  });
+
+  const opt = optimizeWasmBasicBlock({
+    entryPc: 0x100,
+    fallthroughPc: 0x104,
+    pcState: 'pc',
+    steps,
+  });
+  assert.equal(opt.ok, true);
+  assert.equal(opt.block.selfPc, 0x100);
+  assert.equal(opt.block.deferredWrites.length, 1);
+  assert.equal(opt.block.deferredWrites[0].state, 'apsr');
+  assert.equal(
+    opt.block.hotOps.some((o) => o.kind === 'readState' && o.state === 'apsr'),
+    false,
+  );
+  assert.equal(
+    opt.block.hotOps.some((o) => o.kind === 'writeState' && o.state === 'apsr'),
+    false,
+  );
+
+  for (const [initR0, initApsr] of [
+    [1, 0x0a5a5a5a],
+    [5, 0x0a5a5a5a],
+    [1000, 0x0a5a5a5a],
+    [0x80000001, 0x01234567], // tests overflow/N/C on first step if limited by budget
+  ]) {
+    const layout = computeWasmBlockMemoryLayout({
+      coreCount: 1,
+      states: [
+        { name: 'pc', kind: 'u32' },
+        { name: 'r0', kind: 'u32' },
+        { name: 'apsr', kind: 'u32' },
+      ],
+      memories: [{ name: 'ram', byteLength: 4096 }],
+    });
+    const backing = createWasmBlockMemoryBacking(layout);
+    const session = createWasmBlockSession(backing);
+    session.compileAndRegisterBlock({
+      entryPc: 0x100,
+      fallthroughPc: 0x104,
+      pcState: 'pc',
+      steps,
+    });
+
+    backing.writeState('pc', 0x100);
+    backing.writeState('r0', initR0);
+    backing.writeState('apsr', initApsr);
+    session.setCoreState(0, 0x100, 0n);
+
+    // Preempt mid-loop after 10 instructions (5 iterations), check exact APSR materialization!
+    const sliceRes = session.runCore(0, {
+      budgetCycles: 10,
+      deadlinePs: 1_000_000_000n,
+    });
+    const ref = makeReferenceRunner(
+      new Map([
+        [0x100, steps[0].body],
+        [0x102, steps[1].body],
+      ]),
+      new Map([
+        ['pc', 0x100],
+        ['r0', initR0],
+        ['apsr', initApsr],
+      ]),
+    );
+    ref.stepUntilExit(10);
+
+    assert.equal(sliceRes.exitReason, BB_EXIT_QUANTUM_DONE);
+    assert.equal(backing.readState('r0'), ref.states.get('r0'));
+    assert.equal(backing.readState('apsr'), ref.states.get('apsr'));
+    assert.equal(backing.readState('pc'), ref.states.get('pc'));
+    assert.equal(Number(sliceRes.timePs), ref.now);
+
+    // Finish remaining iterations if small count
+    if (initR0 <= 1000) {
+      const doneRes = session.runCore(0, {
+        budgetCycles: 10_000,
+        deadlinePs: 1_000_000_000n,
+      });
+      ref.stepUntilExit(10_000);
+      assert.equal(sliceRes.exitReason, BB_EXIT_QUANTUM_DONE);
+      assert.equal(backing.readState('r0'), ref.states.get('r0'));
+      assert.equal(backing.readState('apsr'), ref.states.get('apsr'));
+      assert.equal(backing.readState('pc'), 0x104);
+      assert.equal(doneRes.exitPc, 0x104);
+      assert.equal(Number(doneRes.timePs), ref.now);
+    }
+  }
+});
+
+test('wasm-bb matches compileBody on VLDR.F64 + VMLA.F64 + VSTR.F64 + SUBS + BNE and canonical NaN', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    coreCount: 1,
+    states: [
+      { name: 'pc', kind: 'u32' },
+      { name: 'r0', kind: 'u32' },
+      { name: 'r1', kind: 'u32' },
+      { name: 'r2', kind: 'u32' },
+      { name: 'apsr', kind: 'u32' },
+      { name: 'd0', kind: 'f64' },
+      { name: 'd1', kind: 'f64' },
+    ],
+    memories: [{ name: 'ram', byteLength: 8192 }],
+  });
+
+  // Step A (0x200): VLDR.F64 d1, [r1]
+  const vldr = makeStepBuilder();
+  vldr.writeState('d1', vldr.load('loadF64le', 'ram', vldr.readState('r1')));
+  vldr.elapse(vldr.cNum(4000));
+
+  // Step B (0x202): d0 += d1 * 1.125; VSTR.F64 d0, [r2]
+  const vmla = makeStepBuilder();
+  const d0New = vmla.bin(
+    'add',
+    vmla.readState('d0'),
+    vmla.bin('multiply', vmla.readState('d1'), vmla.cNum(1.125)),
+  );
+  vmla.writeState('d0', d0New);
+  vmla.store('storeF64le', 'ram', vmla.readState('r2'), d0New);
+  vmla.elapse(vmla.cNum(4000));
+
+  const subsBne = makeSubsBneSteps({
+    subsPc: 0x204,
+    bnePc: 0x206,
+    loopTargetPc: 0x200,
+    fallthroughPc: 0x208,
+  });
+
+  const blockSteps = [
+    { pc: 0x200, body: vldr.finish() },
+    { pc: 0x202, body: vmla.finish() },
+    ...subsBne,
+  ];
+
+  const backing = createWasmBlockMemoryBacking(layout);
+  const ram = backing.guestMemories.get('ram');
+  new DataView(ram.buffer, ram.byteOffset, ram.byteLength).setFloat64(64, 0.375, true);
+
+  const session = createWasmBlockSession(backing);
+  session.compileAndRegisterBlock({
+    entryPc: 0x200,
+    fallthroughPc: 0x208,
+    pcState: 'pc',
+    steps: blockSteps,
+  });
+
+  backing.writeState('pc', 0x200);
+  backing.writeState('r0', 200);
+  backing.writeState('r1', 64);
+  backing.writeState('r2', 128);
+  backing.writeState('apsr', 0x05555555);
+  backing.writeState('d0', 1.5);
+  backing.writeState('d1', 0);
+  session.setCoreState(0, 0x200, 0n);
+
+  const refRam = new Uint8Array(ram);
+  const ref = makeReferenceRunner(
+    new Map([
+      [0x200, blockSteps[0].body],
+      [0x202, blockSteps[1].body],
+      [0x204, blockSteps[2].body],
+      [0x206, blockSteps[3].body],
+    ]),
+    new Map([
+      ['pc', 0x200],
+      ['r0', 200],
+      ['r1', 64],
+      ['r2', 128],
+      ['apsr', 0x05555555],
+      ['d0', 1.5],
+      ['d1', 0],
+    ]),
+    new Map([['ram', refRam]]),
+  );
+
+  const wasmRes = session.runCore(0, {
+    budgetCycles: 10_000,
+    deadlinePs: 1_000_000_000n,
+  });
+  ref.stepUntilExit(10_000);
+
+  assert.equal(backing.readState('r0'), ref.states.get('r0'));
+  assert.equal(backing.readState('d0'), ref.states.get('d0'));
+  assert.equal(backing.readState('apsr'), ref.states.get('apsr'));
+  assert.equal(wasmRes.exitPc, 0x208);
+  assert.equal(Number(wasmRes.timePs), ref.now);
+  assert.equal(
+    new DataView(ram.buffer, ram.byteOffset, ram.byteLength).getFloat64(128, true),
+    new DataView(refRam.buffer).getFloat64(128, true),
+  );
+
+  // Canonical NaN test for storeF32le and storeF64le
+  const nanB = makeStepBuilder();
+  nanB.store('storeF32le', 'ram', nanB.cNum(0), nanB.cNum(NaN));
+  nanB.store('storeF64le', 'ram', nanB.cNum(8), nanB.cNum(NaN));
+  nanB.elapse(nanB.cNum(4000));
+  session.compileAndRegisterBlock({
+    entryPc: 0x300,
+    fallthroughPc: 0x304,
+    pcState: 'pc',
+    steps: [{ pc: 0x300, body: nanB.finish() }],
+  });
+  session.setCoreState(0, 0x300, 0n);
+  session.runCore(0, { budgetCycles: 10, deadlinePs: 1_000_000n });
+  const ramView = new DataView(ram.buffer, ram.byteOffset, ram.byteLength);
+  assert.equal(ramView.getUint32(0, true), 0x7fc00000);
+  assert.equal(ramView.getUint32(8, true), 0x00000000);
+  assert.equal(ramView.getUint32(12, true), 0x7ff80000);
+});
+
+test('wasm-bb enforces 4KB page tags, traps accurately, and supports dynamic block invalidation', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    coreCount: 1,
+    states: [
+      { name: 'pc', kind: 'u32' },
+      { name: 'addr', kind: 'u32' },
+      { name: 'out', kind: 'u32' },
+    ],
+    memories: [{ name: 'mem', byteLength: 16384 }],
+  });
+  const backing = createWasmBlockMemoryBacking(layout);
+  backing.setPageTag('mem', 0x0000, 4096, PAGE_TAG_RW_RAM);
+  backing.setPageTag('mem', 0x1000, 4096, PAGE_TAG_CODE_EXEC);
+  backing.setPageTag('mem', 0x2000, 4096, PAGE_TAG_MMIO);
+  backing.setPageTag('mem', 0x3000, 4096, PAGE_TAG_SHARED_SYNC);
+
+  const session = createWasmBlockSession(backing);
+
+  const storeB = makeStepBuilder();
+  storeB.store('store32le', 'mem', storeB.readState('addr'), storeB.cNum(0x12345678));
+  storeB.elapse(storeB.cNum(4000));
+  session.compileAndRegisterBlock({
+    entryPc: 0x400,
+    fallthroughPc: 0x404,
+    pcState: 'pc',
+    steps: [{ pc: 0x400, body: storeB.finish() }],
+  });
+
+  const loadB = makeStepBuilder();
+  loadB.writeState('out', loadB.load('load32le', 'mem', loadB.readState('addr')));
+  loadB.elapse(loadB.cNum(4000));
+  session.compileAndRegisterBlock({
+    entryPc: 0x500,
+    fallthroughPc: 0x504,
+    pcState: 'pc',
+    steps: [{ pc: 0x500, body: loadB.finish() }],
+  });
+
+  // SMC store trap on CODE_EXEC page
+  backing.writeState('addr', 0x1004);
+  session.setCoreState(0, 0x400, 0n);
+  let res = session.runCore(0, { budgetCycles: 5, deadlinePs: 100_000n });
+  assert.equal(res.exitReason, BB_EXIT_TRAP_SMC);
+  assert.equal(res.trapAddr, 0x1004);
+  assert.equal(res.trapPageTag, PAGE_TAG_CODE_EXEC);
+
+  // SYNC store trap on SHARED_SYNC page
+  backing.writeState('addr', 0x3000);
+  session.setCoreState(0, 0x400, 0n);
+  res = session.runCore(0, { budgetCycles: 5, deadlinePs: 100_000n });
+  assert.equal(res.exitReason, BB_EXIT_TRAP_SYNC);
+  assert.equal(res.trapPageTag, PAGE_TAG_SHARED_SYNC);
+
+  // MMIO load trap
+  backing.writeState('addr', 0x2010);
+  session.setCoreState(0, 0x500, 0n);
+  res = session.runCore(0, { budgetCycles: 5, deadlinePs: 100_000n });
+  assert.equal(res.exitReason, BB_EXIT_TRAP_MMIO);
+  assert.equal(res.trapPageTag, PAGE_TAG_MMIO);
+
+  // UNMAPPED page fault & out-of-bounds fault
+  backing.setPageTag('mem', 0x0000, 4096, PAGE_TAG_UNMAPPED);
+  backing.writeState('addr', 0x10);
+  session.setCoreState(0, 0x500, 0n);
+  res = session.runCore(0, { budgetCycles: 5, deadlinePs: 100_000n });
+  assert.equal(res.exitReason, BB_EXIT_TRAP_FAULT);
+
+  backing.writeState('addr', 20000);
+  session.setCoreState(0, 0x500, 0n);
+  res = session.runCore(0, { budgetCycles: 5, deadlinePs: 100_000n });
+  assert.equal(res.exitReason, BB_EXIT_TRAP_FAULT);
+
+  // invalidateBlock recompilation
+  assert.equal(session.invalidateBlock(0x500), true);
+  assert.equal(session.hasBlock(0x500), false);
+  backing.setPageTag('mem', 0x0000, 4096, PAGE_TAG_RW_RAM);
+  const ram = backing.guestMemories.get('mem');
+  new DataView(ram.buffer, ram.byteOffset, ram.byteLength).setUint32(0x10, 0xdeadbeef, true);
+  backing.writeState('addr', 0x10);
+  session.setCoreState(0, 0x500, 0n);
+  res = session.runCore(0, {
+    budgetCycles: 1,
+    deadlinePs: 100_000n,
+    resolveBlock: (pc) =>
+      pc === 0x500
+        ? {
+            entryPc: 0x500,
+            fallthroughPc: 0x504,
+            pcState: 'pc',
+            steps: [{ pc: 0x500, body: loadB.finish() }],
+          }
+        : undefined,
+  });
+  assert.equal(res.blocksCompiled, 1);
+  assert.equal(backing.readState('out'), 0xdeadbeef);
+});
+
+test('wasm-bb normalizes terminal if/redirect blocks and enforces deadline', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    coreCount: 1,
+    states: [
+      { name: 'pc', kind: 'u32' },
+      { name: 'r0', kind: 'u32' },
+    ],
+    memories: [{ name: 'ram', byteLength: 4096 }],
+  });
+
+  // Single step using `if (r0 > 1) { r0 -= 1? Wait: put decrement before if, then if (r0 !== 0) redirect(0x600, 4000) else elapse(4000) }`
+  let id = 0;
+  const r0 = id++;
+  const one = id++;
+  const r0New = id++;
+  const zero = id++;
+  const cond = id++;
+  const tTarget = id++;
+  const delay = id;
+  const stepBody = {
+    operations: [
+      { kind: 'read', resource: 'state', name: 'r0', result: r0, type: { kind: 'number' } },
+      { kind: 'constant', constant: num(1), result: one, type: { kind: 'number' } },
+      {
+        kind: 'binary',
+        operator: 'subtract',
+        left: r0,
+        right: one,
+        result: r0New,
+        type: { kind: 'number' },
+      },
+      { kind: 'write', resource: 'state', name: 'r0', value: r0New },
+      { kind: 'constant', constant: num(0), result: zero, type: { kind: 'number' } },
+      {
+        kind: 'binary',
+        operator: 'notEqual',
+        left: r0New,
+        right: zero,
+        result: cond,
+        type: { kind: 'bool' },
+      },
+      { kind: 'constant', constant: num(0x600), result: tTarget, type: { kind: 'number' } },
+      { kind: 'constant', constant: num(4000), result: delay, type: { kind: 'number' } },
+      {
+        kind: 'if',
+        condition: cond,
+        yes: { operations: [{ kind: 'redirect', target: tTarget, delay }] },
+        no: { operations: [{ kind: 'elapse', duration: delay }] },
+      },
+    ],
+  };
+
+  const opt = optimizeWasmBasicBlock({
+    entryPc: 0x600,
+    fallthroughPc: 0x602,
+    pcState: 'pc',
+    steps: [{ pc: 0x600, body: stepBody }],
+  });
+  assert.equal(opt.ok, true);
+  assert.equal(opt.block.exitTarget.kind, 'conditional');
+  assert.equal(opt.block.selfPc, 0x600);
+
+  const backing = createWasmBlockMemoryBacking(layout);
+  const session = createWasmBlockSession(backing);
+  session.registerBlock(compileWasmBasicBlock(opt.block, layout).block);
+
+  backing.writeState('r0', 10);
+  session.setCoreState(0, 0x600, 0n);
+  const res = session.runCore(0, { budgetCycles: 100, deadlinePs: 16_000n });
+  assert.equal(res.exitReason, BB_EXIT_DEADLINE);
+  assert.equal(res.timePs, 16_000n);
+  assert.equal(backing.readState('r0'), 6);
+});
