@@ -13,7 +13,9 @@ import type {
   Value,
 } from '@mica-js/document/fused';
 import type {
+  DebugContinueEvent,
   DebugExecutionState,
+  DebugResetOptions,
   DebugStepOptions,
   DebugStepResult,
   DebugStopEvent,
@@ -303,10 +305,10 @@ export interface IFusedDebugService {
     breakpoints: readonly MachineBreakpoint[],
   ): Promise<readonly VerifiedBreakpoint[]>;
   setExceptionBreakpoints(instanceId: string, filters: readonly string[]): Promise<void>;
-  pause(): Promise<DebugStopEvent>;
-  continue(): Promise<void>;
+  pause(instanceId: string): Promise<DebugStopEvent>;
+  continue(instanceId: string): Promise<void>;
   stepInstruction(instanceId: string, options?: DebugStepOptions): Promise<DebugStepResult>;
-  finishReset(halt: boolean): Promise<DebugStopEvent | undefined>;
+  reset(instanceId: string, options?: DebugResetOptions): Promise<DebugStopEvent | undefined>;
   getExecutionState(instanceId: string): Promise<DebugExecutionState>;
   readRegisters(instanceId: string, groupId?: string): Promise<Readonly<Record<string, number>>>;
   readMemory(
@@ -322,7 +324,7 @@ export interface IFusedDebugService {
   ): Promise<readonly DisassembledInstruction[]>;
   onDidChangeTargets(listener: (targets: readonly DebugTargetDescriptor[]) => void): () => void;
   onDidStop(listener: (event: DebugStopEvent) => void): () => void;
-  onDidContinue(listener: (event: { readonly simTime: TimePs }) => void): () => void;
+  onDidContinue(listener: (event: DebugContinueEvent) => void): () => void;
 }
 
 /** Wire name of the machine debug service on the simulation guest. */

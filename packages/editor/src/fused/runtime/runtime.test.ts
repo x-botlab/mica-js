@@ -1188,7 +1188,6 @@ describe('fused runtime bridge', () => {
     expect(onTimeLimitReached).toHaveBeenCalledWith({ nowPs: cap, maxVirtualTimePs: cap });
     await runtime.resume();
     await runtime.step();
-    await runtime.debug.continue();
     expect(runtime.getState().simTime).toBe(cap);
     expect(onTimeLimitReached).toHaveBeenCalledTimes(1);
     expect(resolveMaxVirtualTimePs).toHaveBeenCalledTimes(1);

@@ -192,7 +192,7 @@ function createFakeRuntime(
       onDidContinue: () => ({ dispose() {} }),
       setBreakpoints: async () => [],
       setExceptionBreakpoints: async () => undefined,
-      pause: async () => ({ reason: 'pause', simTime: 0 as never }),
+      pause: async (instanceId) => ({ instanceId, reason: 'pause', simTime: 0 as never }),
       continue: async () => undefined,
       stepInstruction: async () => ({ outcome: 'waiting', simTime: 0 as never }),
       reset: async () => undefined,
@@ -830,8 +830,14 @@ describe('fused workbench disk image lifecycle', () => {
     };
     let onTargetsListener: ((targets: readonly (typeof descriptor)[]) => void) | undefined;
     let onStopListener:
-      ((event: { readonly reason: 'pause'; readonly simTime: number }) => void) | undefined;
-    let onContinueListener: ((event: { readonly simTime: number }) => void) | undefined;
+      | ((event: {
+          readonly instanceId: string;
+          readonly reason: 'pause';
+          readonly simTime: number;
+        }) => void)
+      | undefined;
+    let onContinueListener:
+      ((event: { readonly instanceId: string; readonly simTime: number }) => void) | undefined;
 
     mockCreateFusedRuntime.mockImplementation(async (opts: IFusedRuntimeOptions) => {
       const entry = createFakeRuntime(opts, {
@@ -879,16 +885,18 @@ describe('fused workbench disk image lifecycle', () => {
 
     // Edit mode: no targets and async calls fail with debug/unavailable-state.
     expect(wb.debug.getTargets()).toEqual([]);
-    await expect(wb.debug.pause()).rejects.toMatchObject({ code: 'debug/unavailable-state' });
+    await expect(wb.debug.pause(descriptor.instanceId)).rejects.toMatchObject({
+      code: 'debug/unavailable-state',
+    });
 
     // Enter run mode: attaches targets and forwards events.
     await wb.setMode('run');
     expect(wb.debug.getTargets()).toEqual([descriptor]);
     expect(targetEvents.at(-1)).toEqual([descriptor]);
-    onStopListener?.({ reason: 'pause', simTime: 10 as never });
-    onContinueListener?.({ simTime: 10 as never });
-    expect(stops).toEqual([{ reason: 'pause', simTime: 10 }]);
-    expect(continues).toEqual([{ simTime: 10 }]);
+    onStopListener?.({ instanceId: descriptor.instanceId, reason: 'pause', simTime: 10 as never });
+    onContinueListener?.({ instanceId: descriptor.instanceId, simTime: 10 as never });
+    expect(stops).toEqual([{ instanceId: descriptor.instanceId, reason: 'pause', simTime: 10 }]);
+    expect(continues).toEqual([{ instanceId: descriptor.instanceId, simTime: 10 }]);
 
     // Start an in-flight call and exit to edit mode -> debug/disconnected & targets cleared.
     const inFlight = expect(wb.debug.stepInstruction(descriptor.instanceId)).rejects.toMatchObject({
@@ -905,6 +913,8 @@ describe('fused workbench disk image lifecycle', () => {
     resolvePendingStep({ outcome: 'waiting', simTime: 0 });
     await wb.dispose();
     expect(targetEvents.at(-1)).toEqual([]);
-    await expect(wb.debug.pause()).rejects.toMatchObject({ code: 'debug/disconnected' });
+    await expect(wb.debug.pause(descriptor.instanceId)).rejects.toMatchObject({
+      code: 'debug/disconnected',
+    });
   });
 });

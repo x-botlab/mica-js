@@ -11,7 +11,7 @@ import type {
   JitDebugController,
   RegisterGroupDescriptor,
 } from '@mica-js/sdk/device';
-import type { DebugStopEvent, DebugTargetDescriptor } from '@mica-js/sdk/fused';
+import type { DebugContinueEvent, DebugStopEvent, DebugTargetDescriptor } from '@mica-js/sdk/fused';
 import { afterEach, describe, expect, it } from 'vitest';
 import { startFusedDisplayGuest } from './display/guest';
 import type { IFusedOverlaySurface } from './display/view';
@@ -263,10 +263,12 @@ function createDebugMcuModelNamespace(options?: { readonly onResetOrStep?: () =>
             return verified;
           },
           setExceptionBreakpoints: () => {},
+          halt: () => controller.halt(),
+          resume: () => controller.resume(),
           getExecutionState: () => ({
             pc: Number(dbg.readState('pc')),
             sp: Number(dbg.readState('sp')),
-            halted: Boolean(dbg.readState('halted')),
+            halted: controller.halted || Boolean(dbg.readState('halted')),
             inIsr: false,
           }),
           readRegisters: () => ({
@@ -416,7 +418,7 @@ describe('fused runtime machine-level debug (RFC 0033 / RFC 0034)', () => {
     const data = await createMcuFixture('normal');
     const targetEvents: Array<readonly DebugTargetDescriptor[]> = [];
     const stops: DebugStopEvent[] = [];
-    const continues: Array<{ readonly simTime: number }> = [];
+    const continues: DebugContinueEvent[] = [];
 
     const runtime: IFusedRuntime = await createFusedRuntime({
       ...data,
@@ -432,7 +434,9 @@ describe('fused runtime machine-level debug (RFC 0033 / RFC 0034)', () => {
 
     // Edit mode: no targets and async calls fail with debug/unavailable-state.
     expect(runtime.debug.getTargets()).toEqual([]);
-    await expect(runtime.debug.pause()).rejects.toMatchObject({ code: 'debug/unavailable-state' });
+    await expect(runtime.debug.pause(INSTANCE_ID)).rejects.toMatchObject({
+      code: 'debug/unavailable-state',
+    });
 
     // Enter run mode: emits targets with machine descriptor.
     await runtime.prepareDisplay({ mode: 'run' });
@@ -453,21 +457,22 @@ describe('fused runtime machine-level debug (RFC 0033 / RFC 0034)', () => {
     // Wait until continuous execution settles into running.
     await waitFor(() => runtime.getState().status === 'running');
 
-    // Attach while running and hit breakpoint at PC=4.
+    // Attach while running and hit breakpoint at PC=4; board keeps advancing.
     const verified = await runtime.debug.setBreakpoints(INSTANCE_ID, [{ id: 'bp-4', address: 4 }]);
     expect(verified).toEqual([{ id: 'bp-4', verified: true, address: 4, addressSpace: 'code' }]);
     await waitFor(() => stops.some((entry) => entry.reason === 'breakpoint'));
     const bpStop = stops.at(-1)!;
+    expect(bpStop.instanceId).toBe(INSTANCE_ID);
     expect(bpStop.reason).toBe('breakpoint');
     expect(bpStop.pc).toBe(4);
     expect(bpStop.hitBreakpointIds).toEqual(['bp-4']);
-    expect(runtime.getState().status).toBe('paused');
+    expect(runtime.getState().status).toBe('running');
 
-    // Inspect registers, memory (transferred Uint8Array), and disassembly.
+    // Inspect registers, memory (transferred Uint8Array), and disassembly while halted (board running).
     expect(await runtime.debug.getExecutionState(INSTANCE_ID)).toEqual({
       pc: 4,
       sp: 0x2000_0100,
-      halted: false,
+      halted: true,
       inIsr: false,
     });
     expect(await runtime.debug.readRegisters(INSTANCE_ID)).toEqual({
@@ -484,34 +489,43 @@ describe('fused runtime machine-level debug (RFC 0033 / RFC 0034)', () => {
     expect(dis).toHaveLength(2);
     expect(Array.from(dis[0]!.bytes)).toEqual([0x01, 0x20]);
 
-    // Step one instruction (PC=4 -> PC=6).
+    // Step one instruction (PC=4 -> PC=6) while board is still running.
     const stepRes = await runtime.debug.stepInstruction(INSTANCE_ID);
     expect(stepRes).toMatchObject({
       outcome: 'stopped',
       stop: { reason: 'step', instanceId: INSTANCE_ID, pc: 6 },
     });
 
-    // Clear breakpoint so continue runs freely, then pause cleanly.
+    // Clear breakpoint so continue runs freely; readMemory works while running, readRegisters rejects, then pause(INSTANCE_ID).
     await runtime.debug.setBreakpoints(INSTANCE_ID, []);
     const continueCountBefore = continues.length;
-    await runtime.debug.continue();
+    await runtime.debug.continue(INSTANCE_ID);
     expect(continues.length).toBeGreaterThan(continueCountBefore);
-    await waitFor(() => runtime.getState().status === 'running');
-    const pausedStop = await runtime.debug.pause();
+    expect(continues.at(-1)!.instanceId).toBe(INSTANCE_ID);
+    await expect(runtime.debug.readRegisters(INSTANCE_ID)).rejects.toMatchObject({
+      code: 'debug/unavailable-state',
+    });
+    expect(await runtime.debug.readMemory(INSTANCE_ID, 'code', 0, 2)).toBeInstanceOf(Uint8Array);
+    const pausedStop = await runtime.debug.pause(INSTANCE_ID);
+    expect(pausedStop.instanceId).toBe(INSTANCE_ID);
     expect(pausedStop.reason).toBe('pause');
-    expect(runtime.getState().status).toBe('paused');
+    expect(runtime.getState().status).toBe('running');
 
-    // Re-arm breakpoint and verify reset({ halt: true }) & reset({ halt: false }).
+    // Re-arm breakpoint and verify chip-level reset({ halt: true }) & reset({ halt: false }).
     await runtime.debug.setBreakpoints(INSTANCE_ID, [{ id: 'bp-4', address: 4 }]);
-    const haltStop = await runtime.debug.reset({ halt: true });
-    expect(haltStop).toEqual({ reason: 'reset', simTime: 0 });
-    expect(runtime.getState()).toEqual({ status: 'paused', simTime: 0 });
+    const haltStop = await runtime.debug.reset(INSTANCE_ID, { halt: true });
+    expect(haltStop).toMatchObject({ instanceId: INSTANCE_ID, reason: 'reset' });
     expect((await runtime.debug.getExecutionState(INSTANCE_ID)).pc).toBe(0);
+    expect((await runtime.debug.getExecutionState(INSTANCE_ID)).halted).toBe(true);
 
     const stopsBeforeReset = stops.length;
-    expect(await runtime.debug.reset({ halt: false })).toBeUndefined();
+    expect(await runtime.debug.reset(INSTANCE_ID, { halt: false })).toBeUndefined();
     await waitFor(() => stops.length > stopsBeforeReset);
-    expect(stops.at(-1)!).toMatchObject({ reason: 'breakpoint', pc: 4, simTime: 20_000 });
+    expect(stops.at(-1)!).toMatchObject({
+      instanceId: INSTANCE_ID,
+      reason: 'breakpoint',
+      pc: 4,
+    });
     expect(Array.from(await runtime.debug.readMemory(INSTANCE_ID, 'ram', 0x2000_0000, 4))).toEqual([
       0x11, 0x22, 0x00, 0x00,
     ]);
@@ -520,7 +534,9 @@ describe('fused runtime machine-level debug (RFC 0033 / RFC 0034)', () => {
     await runtime.prepareDisplay({ mode: 'edit' });
     expect(runtime.debug.getTargets()).toEqual([]);
     expect(targetEvents.at(-1)).toEqual([]);
-    await expect(runtime.debug.pause()).rejects.toMatchObject({ code: 'debug/unavailable-state' });
+    await expect(runtime.debug.pause(INSTANCE_ID)).rejects.toMatchObject({
+      code: 'debug/unavailable-state',
+    });
   });
 
   it('supports sleeping step waiting, concurrent pause interruption, and dispose disconnect across RPC', async () => {
@@ -540,28 +556,31 @@ describe('fused runtime machine-level debug (RFC 0033 / RFC 0034)', () => {
     runtime.debug.onDidStop((event) => stops.push(event));
 
     await waitFor(() => runtime.getState().status === 'running');
-    await runtime.debug.pause();
+    await runtime.pause();
 
-    // Advance into 0x100 non-guest sleep loop cleanly via reset + single step from t=0.
-    await runtime.debug.reset({ halt: true });
+    // Advance into 0x100 non-guest sleep loop cleanly via reset + single step while board is paused.
+    await runtime.debug.reset(INSTANCE_ID, { halt: true });
     expect((await runtime.debug.stepInstruction(INSTANCE_ID)).outcome).toBe('stopped'); // 0 -> 2
     expect(
       (await runtime.debug.stepInstruction(INSTANCE_ID, { maxWaitPs: timePs(500_000) })).outcome,
     ).toBe('waiting'); // enters 0x100
 
-    // Longer waiting step interrupted by pause() resolves cleanly.
-    const longStep = runtime.debug.stepInstruction(INSTANCE_ID, { maxWaitPs: toTimePs(1, 's') });
-    const pauseResult = await runtime.debug.pause();
+    // Longer waiting step interrupted by pause(INSTANCE_ID) resolves cleanly.
+    await runtime.resume();
+    const longStep = runtime.debug.stepInstruction(INSTANCE_ID, { maxWaitPs: toTimePs(10, 's') });
+    const pauseResult = await runtime.debug.pause(INSTANCE_ID);
     expect(pauseResult.reason).toBe('pause');
+    expect(pauseResult.instanceId).toBe(INSTANCE_ID);
     const stepAfterPause = await longStep;
     expect(stepAfterPause.outcome).toBe('stopped');
     if (stepAfterPause.outcome === 'stopped') {
       expect(stepAfterPause.stop.reason).toBe('pause');
+      expect(stepAfterPause.stop.instanceId).toBe(INSTANCE_ID);
     }
 
     // Disposing rejects an in-flight call with debug/disconnected and clears targets.
     const inFlightExpectation = expect(
-      runtime.debug.stepInstruction(INSTANCE_ID, { maxWaitPs: toTimePs(1, 's') }),
+      runtime.debug.stepInstruction(INSTANCE_ID, { maxWaitPs: toTimePs(10, 's') }),
     ).rejects.toMatchObject({ code: 'debug/disconnected' });
     await runtime.dispose();
     await inFlightExpectation;

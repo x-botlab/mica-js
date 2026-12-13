@@ -1,7 +1,7 @@
 import { Emitter } from '@mica-js/core/lifecycle';
 import type { Disposable } from '@mica-js/core/lifecycle';
-import type { TimePs } from '@mica-js/core';
 import type {
+  DebugContinueEvent,
   DebugResetOptions,
   DebugStepOptions,
   DebugStopEvent,
@@ -35,7 +35,7 @@ const EMPTY_TARGETS: readonly DebugTargetDescriptor[] = Object.freeze([]);
 export function createWorkbenchDebugBridge(): IWorkbenchDebugBridge {
   const targets = new Emitter<readonly DebugTargetDescriptor[]>();
   const stop = new Emitter<DebugStopEvent>();
-  const continued = new Emitter<{ readonly simTime: TimePs }>();
+  const continued = new Emitter<DebugContinueEvent>();
   const inFlight = new Set<(err: Error) => void>();
   let subscriptions: Disposable[] = [];
   let active: IDebuggableRuntime | undefined;
@@ -105,11 +105,12 @@ export function createWorkbenchDebugBridge(): IWorkbenchDebugBridge {
       trackCall((runtime) => runtime.debug.setBreakpoints(instanceId, breakpoints)),
     setExceptionBreakpoints: (instanceId: string, filters: readonly string[]) =>
       trackCall((runtime) => runtime.debug.setExceptionBreakpoints(instanceId, filters)),
-    pause: () => trackCall((runtime) => runtime.debug.pause()),
-    continue: () => trackCall((runtime) => runtime.debug.continue()),
+    pause: (instanceId: string) => trackCall((runtime) => runtime.debug.pause(instanceId)),
+    continue: (instanceId: string) => trackCall((runtime) => runtime.debug.continue(instanceId)),
     stepInstruction: (instanceId: string, options?: DebugStepOptions) =>
       trackCall((runtime) => runtime.debug.stepInstruction(instanceId, options)),
-    reset: (options?: DebugResetOptions) => trackCall((runtime) => runtime.debug.reset(options)),
+    reset: (instanceId: string, options?: DebugResetOptions) =>
+      trackCall((runtime) => runtime.debug.reset(instanceId, options)),
     getExecutionState: (instanceId: string) =>
       trackCall((runtime) => runtime.debug.getExecutionState(instanceId)),
     readRegisters: (instanceId: string, groupId?: string) =>

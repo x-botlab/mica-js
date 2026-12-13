@@ -57,6 +57,7 @@ export type {
   DebugAddressBits,
   DebugAddressSpace,
   DebugCapabilities,
+  DebugContinueEvent,
   DebugEndianness,
   DebugExceptionFilter,
   DebugExecutionState,
