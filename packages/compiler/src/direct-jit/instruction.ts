@@ -65,6 +65,7 @@ import {
   optimizeStraightLineIR,
   regionReadsSample,
 } from './analysis.js';
+import { type GuardFacts, compilePureBoolGuardIR } from './guard-facts.js';
 import type { ResidentStateView } from './helpers.js';
 
 const EMPTY_FUNCTION_CONSTANTS: readonly unknown[] = Object.freeze([]);
@@ -147,6 +148,17 @@ export interface WasmEntrySource {
   readonly resolvedFunctions: ReadonlyMap<string, NonNullable<ReturnType<ResolveFunction>>>;
 }
 
+export interface GuardedFastPath {
+  readonly guardName: string;
+  readonly guardReadSlots: ReadonlySet<number>;
+  /** Rendered with ResidentState; undefined falls back to `${guardTarget}(F)`. */
+  readonly guardParts: FrameLine | undefined;
+  readonly guardTarget: string;
+  readonly fast: Instruction;
+  readonly guardFacts: GuardFacts | undefined;
+  readonly fastInstruction: DirectJitInstruction;
+}
+
 export class Instruction {
   readonly readStates = new Set<string>();
   readonly writeStates = new Set<string>();
@@ -155,7 +167,14 @@ export class Instruction {
   readonly stateCalls = new Map<string, CallEffects>();
   readonly targets = new Set<number>();
   readonly frameUses = new Map<number, number>();
+  guardedFastPath?: GuardedFastPath;
   private callsHost = false;
+  get hasHostCall(): boolean {
+    return this.callsHost;
+  }
+  get hasConditionalExit(): boolean {
+    return this.exitLabel !== undefined;
+  }
   private readonly operands: FrameOperand[] = [];
   private readonly frameLines = new Map<readonly string[], Map<number, FrameLine>>();
 
@@ -334,6 +353,8 @@ export class Instruction {
     private readonly resistorSlot?: (pin: string, resistance: number) => number,
     private readonly resolveFunction?: ResolveFunction,
     private readonly fn?: DirectFunctionIR,
+    private readonly omitStateBarriers = false,
+    private readonly assumedStates?: ReadonlyMap<string, number | boolean>,
   ) {}
 
   compileFunction(constants: readonly unknown[]): unknown {
@@ -462,7 +483,7 @@ export class Instruction {
     }
     let output = this.prefix;
     let terminal = false;
-    this.dirtyStates = new Set([this.binding.pc.index]);
+    this.dirtyStates = new Set(this.omitStateBarriers ? [] : [this.binding.pc.index]);
     this.checkedBarrierStates = new Set();
     this.pendingBarrierStates.clear();
     const captureWasm = this.binding.wasmShards === true;
@@ -487,6 +508,7 @@ export class Instruction {
       // path that did not redirect. One labeled body plus a shared duration slot turns the
       // conditional redirects and the tail elapse into a single continuation.
       this.compileConditional(operations);
+      this.extractGuardedFastPath(instruction, operations);
     } else {
       for (const operation of operations) {
         if (this.deadOps.has(operation)) continue;
@@ -503,7 +525,22 @@ export class Instruction {
           if (this.terminated) throw unsupported;
           const delay = this.delay(operation.delay);
           const pcIdx = this.binding.pc.index;
-          output.push(`${this.stateRef(pcIdx)} = H.checkPc(${this.value(operation.target)});`);
+          const targetExpr = this.value(operation.target);
+          if (this.omitStateBarriers) {
+            if (/^-?(?:\d+(?:\.\d+)?)$/.test(targetExpr)) {
+              output.push(`${this.stateRef(pcIdx)} = ${targetExpr};`);
+            } else if (/^v\d+$/.test(targetExpr)) {
+              output.push(
+                `${this.stateRef(pcIdx)} = typeof ${targetExpr} === "number" && ${targetExpr} < Infinity && ${targetExpr} > -Infinity ? ${targetExpr} : H.checkPc(${targetExpr});`,
+              );
+            } else {
+              output.push(
+                `{ const _pc = ${targetExpr}; ${this.stateRef(pcIdx)} = typeof _pc === "number" && _pc < Infinity && _pc > -Infinity ? _pc : H.checkPc(_pc); }`,
+              );
+            }
+          } else {
+            output.push(`${this.stateRef(pcIdx)} = H.checkPc(${targetExpr});`);
+          }
           if (!this.dirtyStates.has(pcIdx)) {
             output.push(this.stateDirty(pcIdx));
             this.dirtyStates.add(pcIdx);
@@ -629,6 +666,8 @@ export class Instruction {
       exitDuration: this.exitDuration,
       labels: this.labels,
       wasmSource: this.wasmSource,
+      callsHost: this.callsHost,
+      guardedFastPath: this.guardedFastPath,
     });
     return clone;
   }
@@ -1128,6 +1167,13 @@ export class Instruction {
         return false;
       }
       case 'read': {
+        if (operation.resource === 'state') {
+          const assumed = this.assumedStates?.get(operation.name);
+          if (assumed === undefined) return false;
+          if (typeof assumed === 'boolean') this.booleanResults.add(operation.result);
+          this.ensureDynamicConstants();
+          return this.foldConstant(operation.result, assumed);
+        }
         if (operation.resource !== 'const') return false;
         const constant = this.bindingConstant(operation.name);
         if (constant === undefined) return false;
@@ -1270,7 +1316,8 @@ export class Instruction {
         return false;
       }
       case 'select': {
-        if (!this.sampleDerived?.has(operation.condition)) return false;
+        if (!this.sampleDerived?.has(operation.condition) && this.assumedStates === undefined)
+          return false;
         const cond = this.folded.get(operation.condition);
         if (cond === undefined || typeof cond.value !== 'boolean') return false;
         const taken = cond.value ? operation.yes : operation.no;
@@ -1278,7 +1325,7 @@ export class Instruction {
         if (!this.canPruneDeadRegion(dead.body, true)) return false;
         const value = this.foldPureValueRegion(taken.body);
         if (value === undefined) return false;
-        this.markSampleDerived(operation.result);
+        if (this.sampleDerived?.has(operation.condition)) this.markSampleDerived(operation.result);
         if (value.value === null) {
           this.foldedNulls.add(operation.result);
           this.recordDynamicConstant(operation.result, null);
@@ -1321,6 +1368,7 @@ export class Instruction {
     const operations = region.operations;
     const last = operations[operations.length - 1];
     if (last?.kind !== 'yield') return undefined;
+    let needsPureRegion = false;
     for (let index = 0; index < operations.length - 1; index++) {
       const op = operations[index]!;
       if (
@@ -1328,16 +1376,25 @@ export class Instruction {
         op.kind !== 'unary' &&
         op.kind !== 'binary' &&
         op.kind !== 'numeric'
-      )
+      ) {
+        if (op.kind === 'read' && (op.resource === 'const' || op.resource === 'state')) {
+          needsPureRegion = true;
+          continue;
+        }
         return undefined;
+      }
       if (!('result' in op)) return undefined;
       if (op.kind === 'constant') {
         const { kind } = op.constant;
         if (kind !== 'number' && kind !== 'bool' && kind !== 'string' && kind !== 'enum')
           return undefined;
-      } else if (!this.constants?.has(op.result)) {
-        return undefined;
+      } else if (!(this.constants?.has(op.result) || this.dynamicConstants?.has(op.result))) {
+        needsPureRegion = true;
       }
+    }
+    if (needsPureRegion) {
+      const res = this.foldPureValueRegion(region);
+      return res !== undefined && typeof res.value === 'boolean' ? res.value : undefined;
     }
     const val = this.constants?.get(last.value) ?? this.folded.get(last.value)?.value;
     return typeof val === 'boolean' ? val : undefined;
@@ -1373,6 +1430,21 @@ export class Instruction {
     for (let index = 0; index < operations.length - 1; index++) {
       const op = operations[index]!;
       if (!('result' in op)) return undefined;
+      if (op.kind === 'read') {
+        if (op.resource === 'const') {
+          const constant = this.bindingConstant(op.name);
+          if (constant === undefined) return undefined;
+          localKnown.set(op.result, constant);
+          continue;
+        }
+        if (op.resource === 'state') {
+          const assumed = this.assumedStates?.get(op.name);
+          if (assumed === undefined) return undefined;
+          localKnown.set(op.result, assumed);
+          continue;
+        }
+        return undefined;
+      }
       if (op.kind === 'readSample') {
         if (op.pin.kind !== 'pin') return undefined;
         const sample = this.binding.constantPinSamples?.get(op.pin.name);
@@ -1548,6 +1620,13 @@ export class Instruction {
             operation.result,
             `${this.hostRef('F.host.read')}(${this.literal(operation.resource)}, ${this.literal(operation.name)})`,
           );
+          return true;
+        }
+        const assumed = this.assumedStates?.get(operation.name);
+        if (assumed !== undefined) {
+          if (typeof assumed === 'boolean') this.booleanResults.add(operation.result);
+          else constNumbers.set(operation.result, assumed);
+          values.set(operation.result, this.literal(assumed));
           return true;
         }
         values.set(operation.result, `${this.stateRef(this.state(operation.name, false))}`);
@@ -1837,7 +1916,6 @@ export class Instruction {
           return this.value(arg.value);
         });
         if (
-          this.fn === undefined &&
           !compiled.body.callsHost &&
           compiled.fn !== undefined &&
           this.tryEmitGuardedCall(operation, compiled, args, result, lines)
@@ -1938,7 +2016,7 @@ export class Instruction {
         }
         if (stop) {
           lines.push('F.publishPending = true;', 'F.stopAfterInstruction = true;');
-        } else if (!this.checkedBarrierStates.has(index)) {
+        } else if (!this.omitStateBarriers && !this.checkedBarrierStates.has(index)) {
           this.pendingBarrierStates.set(
             word,
             ((this.pendingBarrierStates.get(word) ?? 0) | mask) >>> 0,
@@ -2237,9 +2315,8 @@ export class Instruction {
       case 'store8': {
         const index = this.memory(operation);
         if (operation.memory.kind === 'memory' && this.tracksCodeWrite(operation.memory.name)) {
-          this.usesTime = true;
           lines.push(
-            `${this.hostRef('F.writeCode')}(${index}, "store8", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
+            `${this.stateFreeHostRef('F.writeCode')}(${index}, "store8", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
           );
           break;
         }
@@ -2279,9 +2356,8 @@ export class Instruction {
       case 'store32be': {
         const index = this.memory(operation);
         if (operation.memory.kind === 'memory' && this.tracksCodeWrite(operation.memory.name)) {
-          this.usesTime = true;
           lines.push(
-            `${this.hostRef('F.writeCode')}(${index}, "${operation.kind}", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
+            `${this.stateFreeHostRef('F.writeCode')}(${index}, "${operation.kind}", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
           );
           break;
         }
@@ -2579,11 +2655,22 @@ export class Instruction {
       return false;
     }
     const guardOp = ops[ops.length - 2]!;
-    if (guardOp.kind !== 'if' || guardOp.no !== undefined || guardOp.yes.operations.length < 4) {
-      return false;
+    if (guardOp.kind !== 'if') return false;
+    let fastOnYes: boolean | undefined;
+    if (guardOp.no === undefined) {
+      if (guardOp.yes.operations.length < 4) return false;
+    } else {
+      if (operation.kind !== 'call') return false;
+      const yesLen = guardOp.yes.operations.length;
+      const noLen = guardOp.no.operations.length;
+      if (yesLen >= 1 && yesLen <= 8 && noLen >= 4) fastOnYes = true;
+      else if (noLen >= 1 && noLen <= 8 && yesLen >= 4) fastOnYes = false;
+      else return false;
     }
     const condId = guardOp.condition;
     const preamble = ops.slice(0, ops.length - 2);
+    const fastOps =
+      fastOnYes === undefined ? undefined : (fastOnYes ? guardOp.yes : guardOp.no)!.operations;
 
     const defined = new Set<number>();
     const useCount = new Map<number, number>();
@@ -2702,6 +2789,28 @@ export class Instruction {
     }
     if (!addUse(condId)) return false;
     if (retId !== undefined && !addUse(retId)) return false;
+    const fastWrittenStates = new Set<string>();
+    if (fastOps !== undefined) {
+      let writeCount = 0;
+      for (const op of fastOps) {
+        if (op.kind === 'write') {
+          const slot = this.binding.states.get(op.name);
+          if (
+            !validIndex(slot) ||
+            this.binding.entryBlockedStates?.has(op.name) ||
+            this.tracksEntryBlockedState(op.name) ||
+            !addUse(op.value)
+          ) {
+            return false;
+          }
+          fastWrittenStates.add(op.name);
+          if (++writeCount > 4) return false;
+          continue;
+        }
+        if (!validatePreambleOp(op, false)) return false;
+      }
+      if (writeCount === 0) return false;
+    }
 
     const localExprs = new Map<number, string>();
     const localBools = new Set<number>();
@@ -2793,9 +2902,8 @@ export class Instruction {
         localExprs.set(op.result, result!);
         if (localBools.has(op.result)) this.booleanResults.add(operation.result);
       } else if (
-        op.kind !== 'constant' &&
-        op.kind !== 'parameter' &&
-        (useCount.get(op.result) ?? 0) > 1
+        (op.kind === 'read' && op.resource === 'state' && fastWrittenStates.has(op.name)) ||
+        (op.kind !== 'constant' && op.kind !== 'parameter' && (useCount.get(op.result) ?? 0) > 1)
       ) {
         const slot = this.slot();
         lines.push(`${slot} = ${expr};`);
@@ -2833,8 +2941,49 @@ export class Instruction {
     for (const name of compiled.body.writeStates)
       this.dirtyStates.delete(this.binding.states.get(name)!);
 
-    lines.push(`if (${boolExpr(condId)}) {`);
     const call = `${target}(F${args.map((arg) => `, ${arg}`).join('')})`;
+    if (fastOps !== undefined) {
+      const fastLines: string[] = [];
+      const branchDirty = new Set(this.dirtyStates);
+      const branchBarriers = new Map<number, number>();
+      for (const op of fastOps) {
+        if (op.kind === 'write') {
+          const idx = this.state(op.name, true);
+          fastLines.push(`${this.stateRef(idx)} = ${localExprs.get(op.value)!};`);
+          if (!branchDirty.has(idx)) {
+            fastLines.push(this.stateDirty(idx));
+            branchDirty.add(idx);
+          }
+          if (!this.omitStateBarriers && !this.checkedBarrierStates.has(idx)) {
+            const word = idx >>> 5;
+            branchBarriers.set(word, ((branchBarriers.get(word) ?? 0) | (1 << (idx & 31))) >>> 0);
+          }
+          continue;
+        }
+        if (!('result' in op)) continue;
+        const expr = emitExprOp(op);
+        if (
+          (op.kind === 'read' && op.resource === 'state' && fastWrittenStates.has(op.name)) ||
+          (op.kind !== 'constant' && op.kind !== 'parameter' && (useCount.get(op.result) ?? 0) > 1)
+        ) {
+          const slot = this.slot();
+          fastLines.push(`${slot} = ${expr};`);
+          localExprs.set(op.result, slot);
+        } else {
+          localExprs.set(op.result, expr);
+        }
+      }
+      for (const [word, mask] of [...branchBarriers].sort(([a], [b]) => a - b)) {
+        fastLines.push(`if (BS[${word}] & ${mask >>> 0}) F.publishPending = true;`);
+      }
+      if (fastOnYes) {
+        lines.push(`if (${boolExpr(condId)}) {`, ...fastLines, '} else {', `${call};`, '}');
+      } else {
+        lines.push(`if (${boolExpr(condId)}) {`, `${call};`, '} else {', ...fastLines, '}');
+      }
+      return true;
+    }
+    lines.push(`if (${boolExpr(condId)}) {`);
     if (operation.kind === 'callValue') lines.push(`${result!} = ${call};`);
     else lines.push(`${call};`);
     lines.push('}');
@@ -2851,6 +3000,7 @@ export class Instruction {
           const allowed =
             wideResults.has(op.kind) ||
             (op.kind === 'localRead' && supportedLocalKinds.has(kind)) ||
+            (op.kind === 'callValue' && kind === 'enum') ||
             (op.kind === 'constant' && (kind === 'string' || kind === 'enum' || kind === 'bytes'));
           if (!allowed) throw unsupported;
         }
@@ -2964,6 +3114,17 @@ export class Instruction {
           if (op.right.body.operations.at(-1)?.kind !== 'yield') throw unsupported;
           if (!this.canPruneDeadRegion(op.right.body, true)) return false;
           break;
+        case 'call':
+        case 'callValue': {
+          if (this.resolveFunction === undefined) return false;
+          for (const arg of op.args) {
+            if (arg.kind !== 'value') throw unsupported;
+          }
+          const compiled = this.resolveFunction(op.name);
+          if (!compiled) throw unsupported;
+          if (compiled.body.callsHost) this.requireHost();
+          break;
+        }
         case 'elapse':
         case 'stop':
         case 'loop':
@@ -2974,4 +3135,145 @@ export class Instruction {
     }
     return true;
   }
+
+  private extractGuardedFastPath(
+    instruction: DirectJitInstruction,
+    operations: readonly OperationIR[],
+  ): void {
+    if (this.fn !== undefined || this.binding.host !== true || this.omitStateBarriers) return;
+    const liveOps: OperationIR[] = [];
+    for (const op of operations) {
+      if (!this.deadOps.has(op)) liveOps.push(op);
+    }
+    let k = 0;
+    while (k < liveOps.length && liveOps[k]!.kind === 'constant') k++;
+    const callOp = liveOps[k];
+    const ifOp = liveOps[k + 1];
+    if (
+      callOp?.kind !== 'callValue' ||
+      callOp.args.length !== 0 ||
+      callOp.type.kind !== 'bool' ||
+      ifOp?.kind !== 'if' ||
+      ifOp.condition !== callOp.result ||
+      ifOp.yes.operations.at(-1)?.kind !== 'redirect'
+    ) {
+      return;
+    }
+    const compiled = this.resolveFunction?.(callOp.name);
+    if (
+      compiled?.fn === undefined ||
+      compiled.fn.params.length !== 0 ||
+      compiled.fn.returns?.kind !== 'bool'
+    ) {
+      return;
+    }
+    let guardParts: FrameLine | undefined;
+    let guardReadSlots: Set<number>;
+    let guardFacts: GuardFacts | undefined;
+    const inlined = compilePureBoolGuardIR(compiled.fn, {
+      states: this.binding.states,
+      bindingConstant: (name) => this.bindingConstant(name),
+      literal: (value) => this.literal(value),
+      resolveFn: (name) => this.resolveFunction?.(name)?.fn,
+      useBitHelpers: true,
+    });
+    if (inlined !== undefined) {
+      guardParts = inlined.parts;
+      guardReadSlots = new Set(inlined.readSlots);
+      guardFacts = inlined.facts;
+    } else {
+      const guardBody = compiled.body;
+      if (
+        guardBody.writeStates.size !== 0 ||
+        guardBody.readMemories.size !== 0 ||
+        guardBody.writeMemories.size !== 0 ||
+        guardBody.hasHostCall ||
+        guardBody.stateCalls.size !== 0 ||
+        guardBody.usesTime
+      ) {
+        return;
+      }
+      guardReadSlots = new Set<number>();
+      for (const name of guardBody.readStates) {
+        const slot = this.binding.states.get(name);
+        if (!validIndex(slot)) return;
+        guardReadSlots.add(slot);
+      }
+      guardParts = undefined;
+      guardFacts = undefined;
+    }
+
+    const fastInstruction: DirectJitInstruction = {
+      pc: instruction.pc,
+      nextPc: instruction.nextPc,
+      body: { operations: [...liveOps.slice(0, k), ...ifOp.yes.operations] },
+    };
+    let fastInst: Instruction;
+    try {
+      fastInst = new Instruction(
+        this.binding,
+        this.capture,
+        this.resistorSlot,
+        this.resolveFunction,
+        undefined,
+        true,
+      ).compile(fastInstruction);
+    } catch (error) {
+      if (error === unsupported) return;
+      throw error;
+    }
+
+    if (
+      fastInst.hasHostCall ||
+      fastInst.stateCalls.size !== 0 ||
+      fastInst.readMemories.size !== 0 ||
+      fastInst.writeMemories.size !== 0 ||
+      fastInst.isolated ||
+      fastInst.stop ||
+      fastInst.guard.length !== 0 ||
+      fastInst.suffix.length !== 0 ||
+      fastInst.exitLabel !== undefined ||
+      regionReadsState(ifOp.yes, this.binding.pc.name)
+    ) {
+      return;
+    }
+    const blocked = this.binding.entryBlockedStates;
+    if (blocked !== undefined && blocked.size > 0) {
+      for (const name of fastInst.writeStates) {
+        if (blocked.has(name)) return;
+      }
+    }
+
+    this.guardedFastPath = Object.freeze({
+      guardName: callOp.name,
+      guardReadSlots,
+      guardParts,
+      guardTarget: compiled.target,
+      fast: fastInst,
+      guardFacts,
+      fastInstruction,
+    });
+  }
+}
+
+function regionReadsState(region: RegionIR, name: string): boolean {
+  for (const op of region.operations) {
+    if (op.kind === 'read' && op.resource === 'state' && op.name === name) return true;
+    if (op.kind === 'if') {
+      if (regionReadsState(op.yes, name)) return true;
+      if (op.no !== undefined && regionReadsState(op.no, name)) return true;
+    } else if (op.kind === 'match') {
+      for (const arm of op.arms) {
+        if (regionReadsState(arm.body, name)) return true;
+      }
+      if (op.otherwise !== undefined && regionReadsState(op.otherwise, name)) return true;
+    } else if (op.kind === 'loop') {
+      if (regionReadsState(op.body, name)) return true;
+    } else if (op.kind === 'select') {
+      if (regionReadsState(op.yes.body, name) || regionReadsState(op.no.body, name)) return true;
+    } else if (op.kind === 'and' || op.kind === 'or') {
+      if (regionReadsState(op.right.body, name)) return true;
+    }
+  }
+  return false;
 }

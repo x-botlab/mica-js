@@ -3,14 +3,14 @@ import type { MemoryRefIR, OperationIR, RegionIR } from '@mica-js/device-model';
 import type { Primitive } from '../analysis.js';
 import {
   MAX_TIME,
-  afterString,
   constantsOf,
   dirty,
   helpers,
-  isWordCode,
   maxSlots,
   prelude,
   publish,
+  registersOf,
+  renameLabels,
   validIndex,
 } from './helpers.js';
 import { Instruction } from './instruction.js';
@@ -100,44 +100,6 @@ export function barrierWords(
     .map(
       ([word, mask]) => `if (${bank}[${word}] & ${mask >>> 0}) return NORMAL(F, deadline, pc, C);`,
     );
-}
-
-/**
- * Label identifiers emitted by `Instruction` are function-scoped. A fused span joins several
- * bodies into one function, so each member's labels receive a stable tag. String literals are
- * data and stay untouched.
- */
-function renameLabels(lines: readonly string[], tag: string): string[] {
-  return lines.map((line) => {
-    let output = '';
-    let cursor = 0;
-    let scan = 0;
-    while (scan < line.length) {
-      const code = line.charCodeAt(scan);
-      if (code === 34) {
-        scan = afterString(line, scan);
-        continue;
-      }
-      if (!isWordCode(code)) {
-        scan++;
-        continue;
-      }
-      let end = scan;
-      while (end < line.length && isWordCode(line.charCodeAt(end))) end++;
-      const token = line.slice(scan, end);
-      const replaced = token.replace(/^(exit|select|loopTest|and|or)(\d+)$/, `$1_${tag}_$2`);
-      if (replaced !== token) {
-        output += line.slice(cursor, scan) + replaced;
-        cursor = end;
-      }
-      scan = end;
-    }
-    return cursor === 0 ? line : output + line.slice(cursor);
-  });
-}
-
-function registersOf(count: number): string[] {
-  return Array.from({ length: count }, (_, index) => `v${index}`);
 }
 
 /** Generated span step: timing admission, one observer check, then fused members. */

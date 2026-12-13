@@ -38,6 +38,10 @@ interface TemplateRegistration {
 
 const templateRegistrations = new WeakMap<Jit, TemplateRegistration>();
 
+export function hasJitTemplates(jit: Jit): boolean {
+  return templateRegistrations.has(jit);
+}
+
 export function installJitTemplates(jit: Jit, decode: JitTemplateDecoder): void {
   if (typeof decode !== 'function' || templateRegistrations.has(jit))
     throw new TypeError('Expected one JIT template decoder');
