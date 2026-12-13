@@ -10,6 +10,7 @@ import {
   HEADER_EXIT_CORE_OFFSET,
   HEADER_EXIT_PC_OFFSET,
   HEADER_EXIT_REASON_OFFSET,
+  HEADER_LAST_CORE_OFFSET,
   HEADER_NEXT_EVENT_PS_OFFSET,
   HEADER_QUANTUM_PS_OFFSET,
   PAGE_SHIFT,
@@ -189,6 +190,8 @@ export interface WasmBlockMemoryBacking {
   getHeaderExitReason(): number;
   getHeaderExitCore(): number;
   getHeaderExitPc(): number;
+  getHeaderLastCore(): number;
+  setHeaderLastCore(value: number): void;
   readState(name: string): number | boolean;
   writeState(name: string, value: number | boolean): void;
   reclassifyStates(kinds: ReadonlyMap<string, WasmBlockStateKind>): void;
@@ -320,6 +323,12 @@ export function createWasmBlockMemoryBacking(
     },
     getHeaderExitPc(): number {
       return view.getInt32(layout.headerOffset + HEADER_EXIT_PC_OFFSET, true);
+    },
+    getHeaderLastCore(): number {
+      return view.getInt32(layout.headerOffset + HEADER_LAST_CORE_OFFSET, true);
+    },
+    setHeaderLastCore(value: number): void {
+      view.setInt32(layout.headerOffset + HEADER_LAST_CORE_OFFSET, value | 0, true);
     },
     readState,
     writeState,

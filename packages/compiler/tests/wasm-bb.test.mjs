@@ -8,6 +8,9 @@ import {
   BB_EXIT_TRAP_MMIO,
   BB_EXIT_TRAP_SMC,
   BB_EXIT_TRAP_SYNC,
+  CORE_CYCLE_PS_OFFSET,
+  CORE_EXECUTED_CYCLES_OFFSET,
+  CORE_TIME_PS_OFFSET,
   PAGE_TAG_CODE_EXEC,
   PAGE_TAG_MMIO,
   PAGE_TAG_RO_FLASH,
@@ -998,4 +1001,212 @@ test('wasm-bb supports mutable locals across if, trapCallNames, and per-core cor
   assert.equal(trapRes.exitPc, 0x100);
   assert.equal(trapRes.timePs, 10_000n);
   assert.equal(backing.readState('c0_r0'), 99);
+});
+
+test('wasm-bb runMultiCore schedules 3 staggered clocks with round-robin fairness', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    coreCount: 3,
+    states: [
+      { name: 'c0_pc', kind: 'u32' },
+      { name: 'c0_r0', kind: 'i32' },
+      { name: 'c1_pc', kind: 'u32' },
+      { name: 'c1_r0', kind: 'i32' },
+      { name: 'c2_pc', kind: 'u32' },
+      { name: 'c2_r0', kind: 'i32' },
+    ],
+    memories: [{ name: 'sram', byteLength: 4096 }],
+  });
+  const backing = createWasmBlockMemoryBacking(layout);
+  const session = createWasmBlockSession(backing, { selfLoop: true });
+
+  const makeLoopBlock = (coreIndex, cyclePs) => {
+    const pcState = `c${coreIndex}_pc`;
+    const r0State = `c${coreIndex}_r0`;
+    const entryPc = 0x100 + coreIndex * 0x10;
+    const b = makeStepBuilder();
+    b.writeState(r0State, b.bin('add', b.readState(r0State), b.cNum(1)));
+    b.writeState(pcState, b.cNum(entryPc));
+    b.elapse(b.cNum(cyclePs));
+    return {
+      entryPc,
+      fallthroughPc: entryPc + 4,
+      pcState,
+      steps: [{ pc: entryPc, body: b.finish() }],
+    };
+  };
+
+  // Staggered periods matching 100 MHz + 2x250 MHz with staggered initial phases:
+  // core 0: 10_000 ps starting at 0 ps -> ends at 200_000 ps (20 cycles)
+  // core 1: 4_000 ps starting at 2_000 ps -> 49 cycles -> ends at 198_000 ps (next at 202_000 > 200_000)
+  // core 2: 4_000 ps starting at 6_000 ps -> 48 cycles -> ends at 198_000 ps (next at 202_000 > 200_000)
+  const periods = [10_000, 4_000, 4_000];
+  const starts = [0n, 2_000n, 6_000n];
+  for (let c = 0; c < 3; c++) {
+    const entryPc = 0x100 + c * 0x10;
+    backing.writeState(`c${c}_pc`, entryPc);
+    backing.writeState(`c${c}_r0`, 0);
+    session.setCoreState(c, entryPc, starts[c]);
+    backing.view.setInt32(backing.coreContextOffset(c) + CORE_CYCLE_PS_OFFSET, periods[c], true);
+  }
+
+  const res = session.runMultiCore({
+    activeCoreMask: 0b111,
+    lastCore: 2,
+    deadlinePs: 200_000n,
+    quantumPs: 20_000n,
+    resolveBlock: (coreIndex) => makeLoopBlock(coreIndex, periods[coreIndex]),
+  });
+
+  // First zero-progress boundary occurs when core 1 reaches 198_000 ps (remaining 2_000 < 4_000).
+  // Core 0 ran [180_000 .. 200_000) in its preceding quantum slice because 180_000 < 182_000.
+  assert.equal(res.exitReason, BB_EXIT_DEADLINE);
+  assert.equal(res.exitCore, 1);
+  assert.equal(res.blocksCompiled, 3);
+  assert.equal(
+    backing.view.getBigInt64(backing.coreContextOffset(0) + CORE_TIME_PS_OFFSET, true),
+    200_000n,
+  );
+  assert.equal(
+    backing.view.getBigInt64(backing.coreContextOffset(1) + CORE_TIME_PS_OFFSET, true),
+    198_000n,
+  );
+
+  // Core 1 cannot make further progress before 200_000 ps; exclude core 1 and finish core 2.
+  const res2 = session.runMultiCore({
+    activeCoreMask: 0b101,
+    lastCore: res.lastCore,
+    deadlinePs: 200_000n,
+    quantumPs: 20_000n,
+  });
+  assert.equal(res2.exitReason, BB_EXIT_DEADLINE);
+  assert.equal(res2.exitCore, 2);
+  assert.equal(
+    backing.view.getBigInt64(backing.coreContextOffset(0) + CORE_TIME_PS_OFFSET, true),
+    200_000n,
+  );
+  assert.equal(
+    backing.view.getBigInt64(backing.coreContextOffset(2) + CORE_TIME_PS_OFFSET, true),
+    198_000n,
+  );
+
+  // Exclude core 2 as well -> only core 0 left at 200_000 -> immediate BB_EXIT_DEADLINE
+  const res3 = session.runMultiCore({
+    activeCoreMask: 0b001,
+    lastCore: res2.lastCore,
+    deadlinePs: 200_000n,
+    quantumPs: 20_000n,
+  });
+  assert.equal(res3.exitReason, BB_EXIT_DEADLINE);
+  assert.equal(backing.readState('c0_r0'), 20);
+  assert.equal(backing.readState('c1_r0'), 49);
+  assert.equal(backing.readState('c2_r0'), 48);
+  assert.equal(
+    backing.view.getBigInt64(backing.coreContextOffset(0) + CORE_EXECUTED_CYCLES_OFFSET, true),
+    20n,
+  );
+  assert.equal(
+    backing.view.getBigInt64(backing.coreContextOffset(1) + CORE_EXECUTED_CYCLES_OFFSET, true),
+    49n,
+  );
+  assert.equal(
+    backing.view.getBigInt64(backing.coreContextOffset(2) + CORE_EXECUTED_CYCLES_OFFSET, true),
+    48n,
+  );
+});
+
+test('wasm-bb runMultiCore parks PAGE_TAG_SHARED_SYNC core until peer catches up', () => {
+  const layout = computeWasmBlockMemoryLayout({
+    coreCount: 2,
+    states: [
+      { name: 'c0_pc', kind: 'u32' },
+      { name: 'c0_r0', kind: 'i32' },
+      { name: 'c1_pc', kind: 'u32' },
+      { name: 'c1_r0', kind: 'i32' },
+    ],
+    memories: [
+      { name: 'ram', byteLength: 4096, initialTag: PAGE_TAG_RW_RAM },
+      { name: 'shared', byteLength: 4096, initialTag: PAGE_TAG_SHARED_SYNC },
+    ],
+  });
+  const backing = createWasmBlockMemoryBacking(layout);
+  const session = createWasmBlockSession(backing, { selfLoop: true });
+
+  // Core 0: step at 0x100 writes to RAM (+1) -> moves to 0x104;
+  // step at 0x104 writes to shared sync memory (traps BB_EXIT_TRAP_SYNC at t=4000).
+  const c0Step1 = makeStepBuilder();
+  c0Step1.writeState('c0_r0', c0Step1.bin('add', c0Step1.readState('c0_r0'), c0Step1.cNum(1)));
+  c0Step1.writeState('c0_pc', c0Step1.cNum(0x104));
+  c0Step1.elapse(c0Step1.cNum(4_000));
+
+  const c0Step2 = makeStepBuilder();
+  c0Step2.store('store32le', 'shared', c0Step2.cNum(0x10), c0Step2.cNum(42));
+  c0Step2.writeState('c0_pc', c0Step2.cNum(0x108));
+  c0Step2.elapse(c0Step2.cNum(4_000));
+
+  // Core 1: pure self-loop incrementing c1_r0 in 4_000 ps steps
+  const c1Step = makeStepBuilder();
+  c1Step.writeState('c1_r0', c1Step.bin('add', c1Step.readState('c1_r0'), c1Step.cNum(1)));
+  c1Step.writeState('c1_pc', c1Step.cNum(0x200));
+  c1Step.elapse(c1Step.cNum(4_000));
+
+  session.compileAndRegisterBlock(
+    {
+      entryPc: 0x100,
+      fallthroughPc: 0x104,
+      pcState: 'c0_pc',
+      steps: [{ pc: 0x100, body: c0Step1.finish() }],
+    },
+    0,
+  );
+  session.compileAndRegisterBlock(
+    {
+      entryPc: 0x104,
+      fallthroughPc: 0x108,
+      pcState: 'c0_pc',
+      steps: [{ pc: 0x104, body: c0Step2.finish() }],
+    },
+    0,
+  );
+  session.compileAndRegisterBlock(
+    {
+      entryPc: 0x200,
+      fallthroughPc: 0x204,
+      pcState: 'c1_pc',
+      steps: [{ pc: 0x200, body: c1Step.finish() }],
+    },
+    1,
+  );
+
+  backing.writeState('c0_pc', 0x100);
+  backing.writeState('c0_r0', 0);
+  backing.writeState('c1_pc', 0x200);
+  backing.writeState('c1_r0', 0);
+  session.setCoreState(0, 0x100, 0n);
+  session.setCoreState(1, 0x200, 0n);
+  backing.view.setInt32(backing.coreContextOffset(0) + CORE_CYCLE_PS_OFFSET, 4_000, true);
+  backing.view.setInt32(backing.coreContextOffset(1) + CORE_CYCLE_PS_OFFSET, 4_000, true);
+
+  const res = session.runMultiCore({
+    activeCoreMask: 0b11,
+    lastCore: 1,
+    deadlinePs: 40_000n,
+    quantumPs: 16_000n,
+  });
+
+  // Core 0 hit BB_EXIT_TRAP_SYNC at t=4000, parked until Core 1 caught up to exactly t=4000 (1 cycle).
+  assert.equal(res.exitReason, BB_EXIT_TRAP_SYNC);
+  assert.equal(res.exitCore, 0);
+  assert.equal(res.exitPc, 0x104);
+  assert.equal(res.trapPageTag, PAGE_TAG_SHARED_SYNC);
+  assert.equal(res.trapAddr, 0x10);
+  assert.equal(
+    backing.view.getBigInt64(backing.coreContextOffset(0) + CORE_TIME_PS_OFFSET, true),
+    4_000n,
+  );
+  assert.equal(
+    backing.view.getBigInt64(backing.coreContextOffset(1) + CORE_TIME_PS_OFFSET, true),
+    4_000n,
+  );
+  assert.equal(backing.readState('c0_r0'), 1);
+  assert.equal(backing.readState('c1_r0'), 1);
 });

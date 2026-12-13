@@ -351,6 +351,7 @@ export interface JitWasmBlockTranslateInput {
   readonly coreIndex: number;
   readonly guestPc: number;
   readonly cyclePs: number;
+  readonly maxSteps?: number;
   readonly readMemory: (name: string) => Uint8Array | undefined;
 }
 
@@ -365,6 +366,7 @@ export interface JitWasmBlockProvider {
   readonly padsChangedState: string;
   readonly eventAtPsState: string;
   readonly lastCoreState: string;
+  readonly activeCoreState?: string;
   /** Service/arbitrate PC to jump to if exitPc is outside valid executable windows. */
   readonly faultRedirectPc: number;
   /** Decode current JIT PC into `{ coreIndex, guestPc, codeMemory }` or `undefined` if service/non-guest PC. */

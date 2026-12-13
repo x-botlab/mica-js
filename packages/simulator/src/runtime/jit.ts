@@ -20,7 +20,7 @@ import {
   waitForPolling,
 } from './jit/polling';
 import { runTemplateSequence } from './jit/templates';
-import { runWasmBlockSolo } from './jit/wasm-bb';
+import { runWasmBlock } from './jit/wasm-bb';
 import { DebugSkipInstruction, DebugTrapInterrupt, beforeJitInstructionDebug } from './jit/debug';
 export {
   type BoundarySource,
@@ -225,7 +225,7 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
         board.wasmBlockJit &&
         jit.options.wasmBlocks !== undefined
       ) {
-        const wasmOutcome = runWasmBlockSolo(board, jit, pc);
+        const wasmOutcome = runWasmBlock(board, jit, pc);
         if (wasmOutcome === 'ran') return;
         if (wasmOutcome === 'deadline-straddle') skipDirectForBoundary = true;
       }

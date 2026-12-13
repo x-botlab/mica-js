@@ -16,6 +16,7 @@ export const HEADER_EXIT_CORE_OFFSET = 20; // i32
 export const HEADER_EXIT_PC_OFFSET = 24; // i32
 export const HEADER_ACTIVE_CORES_OFFSET = 28; // i32
 export const HEADER_QUANTUM_PS_OFFSET = 32; // i64
+export const HEADER_LAST_CORE_OFFSET = 40; // i32
 export const HEADER_BYTE_SIZE = 64;
 
 export const CORE_CTX_STRIDE = 128;
