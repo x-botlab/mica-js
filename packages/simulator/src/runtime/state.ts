@@ -262,6 +262,7 @@ export interface JitDebugState {
   stepMode: 'continue' | 'instruction';
   bypass: JitDebugBypass | undefined;
   stepArmed: boolean;
+  halted: boolean;
   active: boolean;
 }
 export interface Jit {
@@ -329,6 +330,8 @@ export interface Jit {
   active: boolean;
   stopped: boolean;
   queued: boolean;
+  wakeToken: number;
+  wakeDue: number | undefined;
   execution: Execution | undefined;
   /** 拥有 `execution` 的通用指令；`beforeInstruction` 钩子执行时为 undefined。 */
   genericInstruction: JitInstruction | undefined;

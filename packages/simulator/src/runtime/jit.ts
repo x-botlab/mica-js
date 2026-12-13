@@ -108,7 +108,8 @@ function retryDirectAfterAssembly(board: JitRuntimeHost, jit: Jit, progressed: b
 
 export function runJit(board: JitRuntimeHost, jit: Jit): void {
   jit.queued = false;
-  if (!jit.active || jit.stopped) return;
+  if (!jit.active || jit.stopped || jit.debug.halted) return;
+  jit.wakeDue = undefined;
   board.current = jit.instance;
   const reservation = jit.pollingReservation;
   if (reservation !== undefined) {
@@ -167,7 +168,14 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
       // hook even though the entry metadata was already checked at the top of this turn.
       ensureMetadataForPc(board, jit, pc);
     }
-    if (jit.debug.active) beforeJitInstructionDebug(board, jit, pc);
+    if (jit.debug.active) {
+      const trap = beforeJitInstructionDebug(board, jit, pc);
+      if (trap !== undefined) {
+        board.boundary('runJit');
+        board.recordTrap(trap);
+        return;
+      }
+    }
     if (board.execution === 'throughput') {
       const declaration = effectivePolling(jit).get(pc);
       const checkpoints = declaration?.wait?.checkpoints;
@@ -307,8 +315,8 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
       if (jit.options.directTier !== undefined) jit.genericInstruction = undefined;
       jit.instance.host.write(jit.options.pc, cause.trap.pc);
       board.boundary('runJit');
-      board.queueJit(jit);
-      throw cause;
+      board.recordTrap(cause.trap);
+      return;
     }
     if (cause instanceof DebugSkipInstruction) {
       jit.execution = undefined;

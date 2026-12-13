@@ -32,7 +32,6 @@ import {
   type PreparedBatch,
 } from './runtime/batch';
 import {
-  DebugTrapInterrupt,
   cancelPollingReservation,
   invalidateJitForFusion,
   prepareJitStartup,
@@ -81,7 +80,7 @@ import {
   type BoardOptions,
   type BoardPinSample,
   type BoardStatus,
-  type BoardStopReason,
+  type BoardTrapEvent,
   type DeviceAdapter,
   type DeviceLibrary,
   type DeviceLibraryEntry,
@@ -217,12 +216,9 @@ interface MutableReactionFrame {
   captures: unknown[];
 }
 
-const TARGET_STOP: BoardStopReason = Object.freeze({ kind: 'target' });
-
 class BoardRuntime implements Board {
   time = 0;
   status: BoardStatus = 'ready';
-  lastStop: BoardStopReason | undefined = undefined;
   phase = 'assembly';
   current: Instance | undefined;
   /** -1: clean; -2: initial solve or multiple dirty slots; otherwise the only dirty slot. */
@@ -284,6 +280,8 @@ class BoardRuntime implements Board {
   private initialized = false;
   private readonly errors = new Emitter<RuntimeDiagnostic>();
   private readonly diagnostics = new Emitter<RuntimeDiagnostic>();
+  private readonly trapEmitter = new Emitter<BoardTrapEvent>();
+  private readonly pendingTraps: BoardTrapEvent[] = [];
   private readonly listeners = new Set<TopicListener>();
   /** Owner-less listeners of the shared set: the host's direct subscriptions on `topics`. */
   private hostListeners = 0;
@@ -351,6 +349,18 @@ class BoardRuntime implements Board {
           listener.call(thisArgs, diagnostic);
         } catch (cause) {
           this.fallback(cause);
+        }
+      },
+      undefined,
+      disposables,
+    );
+  readonly onDidTrap: Event<BoardTrapEvent> = (listener, thisArgs, disposables) =>
+    this.trapEmitter.event(
+      (trap) => {
+        try {
+          listener.call(thisArgs, trap);
+        } catch (cause) {
+          this.diagnostic('HOST_LISTENER_FAILED', cause);
         }
       },
       undefined,
@@ -902,10 +912,25 @@ class BoardRuntime implements Board {
     } else if (process.state !== 'queued') process.pending = true;
   }
   queueJit(jit: Jit): void {
-    if (jit.active && !jit.stopped && !jit.queued) {
+    if (jit.active && !jit.stopped && !jit.queued && !jit.debug.halted) {
       jit.queued = true;
       this.readyJits.push(jit);
     }
+  }
+  scheduleJitWake(jit: Jit, due: number): void {
+    const token = ++jit.wakeToken;
+    jit.wakeDue = due;
+    this.events.push(due, () => {
+      if (token !== jit.wakeToken || !jit.active || jit.stopped || jit.debug.halted) return;
+      jit.wakeDue = undefined;
+      this.queueJit(jit);
+    });
+  }
+  bumpWaiterEpoch(): void {
+    this.waiterEpoch++;
+  }
+  recordTrap(trap: BoardTrapEvent): void {
+    this.pendingTraps.push(Object.freeze(trap));
   }
   /**
    * Fail-closed admission for resuming generated code without a scheduler round trip.
@@ -924,6 +949,7 @@ class BoardRuntime implements Board {
       jit.active &&
       !jit.stopped &&
       !jit.queued &&
+      !jit.debug.halted &&
       this.readyJits.length === 0 &&
       this.models.length === 0 &&
       this.waitingJits.size === 0 &&
@@ -970,12 +996,14 @@ class BoardRuntime implements Board {
     // A sleeping JIT owns no dispatch before its next timer or dependency write. The
     // timer is part of events.time and the bound plan guards every written slot.
     // Automatically folded polls also have a scheduler-computed boundary.
-    for (const waiter of this.waitingJits)
+    for (const waiter of this.waitingJits) {
+      if (waiter.debug.halted) continue;
       if (
         (waiter.pollingWait && waiter.pollingPeriod > 0) ||
         !waiter.instance.dependenciesCurrent(waiter.dependencies)
       )
         return this.declineBatch(kind, 'waiter');
+    }
     if (
       this.pendingElectricalSlot !== -1 ||
       this.pendingSwitchedLength !== 0 ||
@@ -2907,7 +2935,7 @@ class BoardRuntime implements Board {
     const from = this.time;
     this.phase = 'execute';
     this.executionEnd = end;
-    let stop: BoardStopReason = TARGET_STOP;
+    this.pendingTraps.length = 0;
     try {
       if (!this.initialized) {
         this.baseline();
@@ -2972,7 +3000,8 @@ class BoardRuntime implements Board {
           this.waitingScanEpoch = this.waiterEpoch;
           for (let index = 0; index < this.jits.length; index++) {
             const jit = this.jits[index]!;
-            if (!jit.active || jit.stopped || !this.waitingJits.has(jit)) continue;
+            if (!jit.active || jit.stopped || jit.debug.halted || !this.waitingJits.has(jit))
+              continue;
             this.watchWaiter(jit);
             const periodic = jit.pollingWait && jit.pollingPeriod > 0;
             if (!jit.dependencyDirty && !periodic) continue;
@@ -3022,15 +3051,7 @@ class BoardRuntime implements Board {
           }
         }
         if (this.time < end && this.readyJits.length) {
-          try {
-            runJit(this, this.readyJits.shift());
-          } catch (cause) {
-            if (cause instanceof DebugTrapInterrupt) {
-              stop = Object.freeze({ kind: 'trap', ...cause.trap });
-              break;
-            }
-            throw cause;
-          }
+          runJit(this, this.readyJits.shift());
           if (this.isFaulted) throw this.primary!;
           continue;
         }
@@ -3091,14 +3112,117 @@ class BoardRuntime implements Board {
           this.batchPublications!.delete(instance);
         }
       }
-      this.lastStop = stop;
     } catch (cause) {
+      this.pendingTraps.length = 0;
       const error = this.wrap(
         cause,
         'MODEL_EXECUTION_FAILED',
         this.phase === 'sync' ? 'sync' : 'execute',
         this.current,
       );
+      this.fault(error);
+      throw error;
+    } finally {
+      this.current = undefined;
+      this.phase = 'idle';
+    }
+    if (this.pendingTraps.length !== 0) {
+      const traps = this.pendingTraps.splice(0);
+      for (const trap of traps) this.trapEmitter.fire(trap);
+    }
+  }
+  private rebaselineInstanceObservations(instance: Instance): void {
+    for (const chain of this.plans) {
+      if (chain.instance !== instance) continue;
+      const value = this.evaluateChain(chain, false);
+      const current = chain.plan.needsSnapshot ? snapshot(value) : value;
+      chain.previous = current;
+      for (const member of chain.members) member.previous = current;
+    }
+    for (const process of instance.processes) {
+      if (process.readSource !== undefined && process.source !== undefined) {
+        process.previous = instance.observe(process, process.source);
+      }
+    }
+    for (const reaction of instance.reactions) {
+      if (reaction.readSource !== undefined) {
+        reaction.previous = instance.observe(reaction, reaction.declaration.sourcePath);
+      }
+    }
+  }
+  resetInstance(instanceId: string): void {
+    this.assertAlive();
+    if (this.phase !== 'idle' || this.dispatchDepth)
+      throw this.error('INVALID_CALL_STATE', 'Board is busy');
+    if (this.status === 'faulted') throw this.error('BOARD_FAULTED', 'Board is faulted');
+    const instance = this.byId.get(instanceId);
+    if (!instance) throw this.error('INVALID_BINDING', `Unknown instance ${String(instanceId)}`);
+    try {
+      this.wakeAllParkedOscillators(this.time);
+      if (this.deferredDeadLength !== 0) this.commitDeferredDeadWrites();
+      if (this.deferredElectricalLength !== 0) this.flushDeferredElectrical();
+      this.phase = 'dispose';
+      this.current = instance;
+      if (instance.adapter) {
+        acceptSync(instance.adapter.dispose());
+        delete instance.adapter;
+      }
+      for (const resource of [...instance.resources].reverse()) resource.dispose();
+      instance.resources.length = 0;
+      for (let i = this.jits.length - 1; i >= 0; i--) {
+        const jit = this.jits[i]!;
+        if (jit.instance !== instance) continue;
+        jit.active = false;
+        jit.wakeToken++;
+        jit.pollingToken++;
+        if (jit.pollingReservation !== undefined) {
+          jit.pollingReservation.cancelled = true;
+          jit.pollingReservation = undefined;
+        }
+        this.unparkWaiter(jit);
+        this.jits.splice(i, 1);
+      }
+      this.readyJits.removeIf((jit) => jit.instance === instance);
+      instance.jits.length = 0;
+      instance.codeMemories.clear();
+      this.events.removeIf((event) => typeof event !== 'function' && event.instance === instance);
+      this.models.removeIf((process) => process.instance === instance);
+      if (this.oscillatorParking !== undefined) {
+        for (const process of instance.processes) this.oscillatorParking.resetHistory(process);
+      }
+      this.phase = 'assembly';
+      instance.resetInPlace();
+      for (const pin of instance.pins.values()) {
+        const slot = this.electricalSlot(pin);
+        if (this.deadElectricalSlots[slot] !== 0 && pin.intent.length !== 0)
+          this.promoteDeadPin(slot);
+        this.markElectricalDirty(slot);
+      }
+      this.publish();
+      this.flushDeferredElectrical();
+      this.rebaselineInstanceObservations(instance);
+      this.phase = 'initialize';
+      const adapter = instance.entry.create(instance.context);
+      acceptSync(adapter);
+      if (
+        adapter === null ||
+        typeof adapter !== 'object' ||
+        typeof (adapter as DeviceAdapter).sync !== 'function' ||
+        typeof (adapter as DeviceAdapter).dispose !== 'function'
+      )
+        throw new TypeError('Invalid device adapter');
+      instance.adapter = adapter as DeviceAdapter;
+      if (this.isFaulted) throw this.primary!;
+      this.phase = 'idle';
+      this.current = undefined;
+      this.boundary('other');
+      if (this.initialized) {
+        for (const process of instance.processes)
+          if (process.declaration.kind === 'start') this.enqueue(process);
+        for (const jit of instance.jits) this.queueJit(jit);
+      }
+    } catch (cause) {
+      const error = this.wrap(cause, 'MODEL_EXECUTION_FAILED', 'execute', instance);
       this.fault(error);
       throw error;
     } finally {
@@ -3261,6 +3385,8 @@ class BoardRuntime implements Board {
     this.hostListeners = 0;
     this.errors.dispose();
     this.diagnostics.dispose();
+    this.trapEmitter.dispose();
+    this.pendingTraps.length = 0;
     this.status = 'disposed';
     this.phase = 'idle';
     return errors;

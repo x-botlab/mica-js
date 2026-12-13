@@ -241,7 +241,7 @@ class DirectHost implements DirectJitHost {
     if (!this._jit.debug.active || !this._jit.debug.trapFilters.has(filter)) return;
     this._board.time = this._frame.time;
     this._frame.invalidateWasmHost();
-    handleJitDebugTrap(this._jit, filter, reason, detail, pc);
+    handleJitDebugTrap(this._board, this._jit, filter, reason, detail, pc);
   }
 }
 
@@ -1423,8 +1423,8 @@ export function runDirect(
       instance.host.write(jit.options.pc, trapError.trap.pc);
       if (frame.boundarySettled) frame.boundarySettled = false;
       else board.boundary('runDirect');
-      board.queueJit(jit);
-      throw trapError;
+      board.recordTrap(trapError.trap);
+      return 'ran';
     }
     if (skipped) {
       frame.resume = 0;
@@ -1498,7 +1498,7 @@ export function runDirect(
         continue;
       }
       if (wake > board.time) {
-        board.events.push(wake, () => board.queueJit(jit));
+        board.scheduleJitWake(jit, wake);
         return 'ran';
       }
     }

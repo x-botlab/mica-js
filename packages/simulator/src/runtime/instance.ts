@@ -105,6 +105,8 @@ export interface InstanceBoard {
   /** Admission for idle debug state/memory inspection on ready or faulted boards. */
   assertDebugInspectAllowed(instance?: Instance): void;
   queueJit(jit: Jit): void;
+  scheduleJitWake(jit: Jit, due: number): void;
+  bumpWaiterEpoch(): void;
   error(
     code: RuntimeDiagnosticCode,
     message: string,
@@ -382,6 +384,8 @@ export class Instance {
     { first: Map<ResourceSlot, number>; second: Map<ResourceSlot, number>; alternate: boolean }
   >();
   readonly evaluating = new Set<string>();
+  readonly initialSeed: number;
+  readonly initialRandomOverride: readonly number[] | undefined;
   readonly random: Uint32Array;
   readonly host: ExecutionHost;
   readonly context: DeviceContext;
@@ -396,6 +400,8 @@ export class Instance {
     seed: number,
     override?: readonly number[],
   ) {
+    this.initialSeed = seed;
+    this.initialRandomOverride = override === undefined ? undefined : [...override];
     for (const declaration of entry.model.declarations) {
       if ('name' in declaration) this.declarations.set(declaration.name, declaration);
       if (
@@ -2181,7 +2187,7 @@ export class Instance {
         return fn ? body(fn.body)(host, args) : this.invoke(name, args, host);
       },
       debugTrap: (filter, reason, detail, pc) => {
-        handleJitDebugTrap(jitRef.current!, filter, reason, detail, pc);
+        handleJitDebugTrap(this.board, jitRef.current!, filter, reason, detail, pc);
       },
     };
     const directTiming = Object.hasOwn(options, 'directTiming')
@@ -2265,6 +2271,8 @@ export class Instance {
       active: true,
       stopped: false,
       queued: false,
+      wakeToken: 0,
+      wakeDue: undefined,
       execution: undefined,
       genericInstruction: undefined,
     };
@@ -2345,6 +2353,50 @@ export class Instance {
     if (bytes.length) {
       memory.set(bytes.slice(), at);
       this.memoryChanged(name, at, bytes.length);
+    }
+  }
+  resetInPlace(): void {
+    this.derived.clear();
+    this.derivedName = undefined;
+    this.derivedEntry = undefined;
+    this.derivedBuffers.clear();
+    this.resistorIntents.clear();
+    this.codeVersions.clear();
+    this.notificationInputs.clear();
+    for (const key of this.notificationOutputs.keys()) this.notificationOutputs.set(key, null);
+    for (const channel of this.channels.values()) {
+      channel.incoming.clear();
+      channel.pending.clear();
+      channel.outgoing.clear();
+      channel.receiver = undefined;
+    }
+    this.random.set(randomState(this.initialSeed, this.id, this.initialRandomOverride));
+    this.processBatchRegistrations?.clear();
+    for (const declaration of this.entry.model.declarations) {
+      if (declaration.kind === 'state') {
+        this.states.set(declaration.name, snapshot(computation(declaration.initial, this.host)));
+        this.board.invalidate(this.stateResources.get(declaration.name)!);
+      } else if (declaration.kind === 'pin') {
+        const pin = this.pins.get(declaration.name)!;
+        pin.intent = declaration.initial
+          ? (computation(declaration.initial, this.host) as readonly ResistorBranch[])
+          : [];
+      }
+    }
+    for (const [name, bytes] of this.memories) {
+      bytes.fill(0);
+      this.board.invalidate(this.memoryResources.get(name)!);
+    }
+    for (const process of this.processes) {
+      process.state = 'idle';
+      process.pending = false;
+      process.execution = undefined;
+      process.frame = undefined;
+      process.resumeValue = undefined;
+      process.batch = undefined;
+    }
+    for (const reaction of this.reactions) {
+      reaction.frame = undefined;
     }
   }
   source(path: readonly string[]): unknown {

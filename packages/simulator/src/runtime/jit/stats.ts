@@ -593,6 +593,9 @@ export interface JitRuntimeHost extends Pick<
   prepareBatch(batch: BoundBatch, schedulerYieldAt?: number): PreparedBatch | undefined;
   stageBatchPublication(instance: Instance, kind: BatchKind): void;
   queueJit(jit: Jit): void;
+  scheduleJitWake(jit: Jit, due: number): void;
+  bumpWaiterEpoch(): void;
+  recordTrap(trap: import('../../types').BoardTrapEvent): void;
   wrap(
     cause: unknown,
     code: RuntimeDiagnosticCode,
