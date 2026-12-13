@@ -694,3 +694,25 @@ test('debugTrap 参数约束、上下文约束与 IR Schema 校验', () => {
     'IR_SCHEMA',
   );
 });
+
+test('IEEE-754 浮点内存读写原语通过 Builder 与结构校验', () => {
+  const d = createDeviceBuilder({ name: 'FloatMemoryDevice' });
+  d.memory({ name: 'vfp', length: 32 });
+  d.state({ name: 'out32', type: types.number, initial: 0 });
+  d.state({ name: 'out64', type: types.number, initial: 0 });
+  d.start((b) => {
+    b.storeF32le('vfp', 0, 1.5);
+    b.storeF64le('vfp', 8, -0.125);
+    b.writeState('out32', b.loadF32le('vfp', 0));
+    b.writeState('out64', b.loadF64le('vfp', 8));
+  });
+  const ir = d.finish();
+  assert.doesNotThrow(() => validateDeviceIR(ir));
+
+  const jb = createJitBlockBuilder();
+  jb.instruction({ pc: 0, nextPc: 2 }, (b) => {
+    b.storeF32le('vfp', 0, b.loadF32le('vfp', 4));
+    b.storeF64le('vfp', 8, b.loadF64le('vfp', 16));
+  });
+  assert.doesNotThrow(() => validateBoundBlockIR(jb.finish(), ir));
+});

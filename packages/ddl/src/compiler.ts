@@ -94,11 +94,15 @@ const reserved = new Set([
   'load16be',
   'load32le',
   'load32be',
+  'loadF32le',
+  'loadF64le',
   'store8',
   'store16le',
   'store16be',
   'store32le',
   'store32be',
+  'storeF32le',
+  'storeF64le',
   'copyBytes',
   'resistor',
   'random',
@@ -882,7 +886,7 @@ export class DDLCompiler {
       this.args(context, node, [], []);
       return this.value(context, node, numberType, { kind: name });
     }
-    if (/^(load|store)(8|16le|16be|32le|32be)$/.test(name) || name === 'copyBytes') {
+    if (/^(load|store)(8|16le|16be|32le|32be|F32le|F64le)$/.test(name) || name === 'copyBytes') {
       const store = name.startsWith('store');
       const names = store
         ? ['memory', 'offset', 'value']

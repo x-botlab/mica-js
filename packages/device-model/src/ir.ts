@@ -159,8 +159,10 @@ export type NumericBuiltin =
   | 'min'
   | 'max'
   | 'pow';
-export type LoadKind = 'load8' | 'load16le' | 'load16be' | 'load32le' | 'load32be';
-export type StoreKind = 'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be';
+export type LoadKind =
+  'load8' | 'load16le' | 'load16be' | 'load32le' | 'load32be' | 'loadF32le' | 'loadF64le';
+export type StoreKind =
+  'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be' | 'storeF32le' | 'storeF64le';
 
 export type MatchPatternIR =
   | { readonly kind: 'number'; readonly value: number }

@@ -250,6 +250,8 @@ export function scanRegionPinEffects(region: RegionIR, callbacks: PinEffectCallb
       case 'store16be':
       case 'store32le':
       case 'store32be':
+      case 'storeF32le':
+      case 'storeF64le':
         callbacks.onWriteMemory?.(op.memory.kind === 'memory' ? op.memory.name : null);
         return;
       case 'send':
