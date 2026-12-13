@@ -412,6 +412,11 @@ class BoardRuntime implements Board {
       if (cpuQuantum < 1 || cpuQuantum > 10_000_000)
         throw new RangeError('cpuQuantum outside [1, 10000000]');
       this.cpuQuantum = cpuQuantum;
+      // Prime picosecond timestamps with HeapNumber representation so >2^30 ps doesn't deprecate maps / deopt.
+      this.time = 0.5;
+      this.time = 0;
+      this.executionEnd = 0.5;
+      this.executionEnd = 0;
       this.directTracePolicy = captureTracePolicy(
         Object.hasOwn(options, 'directTracePolicy') ? options.directTracePolicy : undefined,
       );

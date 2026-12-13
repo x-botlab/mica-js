@@ -757,6 +757,8 @@ test('P5.4b: runCommitFrame validates multi-region nextPc, respects trackStats: 
     },
   });
   assert.ok(runner.runCommitFrame);
+  assert.equal(runner.runCommit, undefined);
+  assert.equal(runner.commitPending, undefined);
 
   // 1) Guard miss -> returns -1 without mutating frame.
   const frame = { states: [25, 0, 72, false, 0], stateDirty: new Int32Array([0]), time: 100 };
@@ -791,4 +793,104 @@ test('P5.4b: runCommitFrame validates multi-region nextPc, respects trackStats: 
   assert.deepEqual(frame.states, [30, 20, 48, true, 0]);
   assert.equal(frame.stateDirty[0], 0);
   assert.equal(helperCalls, 0);
+});
+
+test('P5.4c-1: SummaryEmitter hoists untainted multi-use sub-ops, preserves lazy Proxy skips for branch reads, and inlines single-use pure ops', () => {
+  const hoistSummary = fn('summarize', [number, number, number], optional, [
+    parameter(0, 0),
+    parameter(1, 1),
+    parameter(2, 2),
+    read('ready', 3, bool),
+    { kind: 'unary', operator: 'not', value: 3, result: 4, type: bool },
+    { kind: 'if', condition: 4, yes: { operations: [none(5), returned(5)] } },
+    // Multi-use untainted sub-op in select.yes (`v = a0 - 4000`, `v >= a1 ? v : -1`),
+    // plus branch-local `read('step')` inside select.no (must NOT be hoisted or read when yes taken!).
+    literal(0, 6),
+    bin('greaterThan', 2, 6, 7, bool), // a2 > 0
+    {
+      kind: 'select',
+      type: number,
+      condition: 7,
+      result: 8,
+      yes: yielding(
+        number,
+        literal(4000, 9),
+        bin('subtract', 0, 9, 10), // untainted multi-use: used twice below
+        bin('greaterThanOrEqual', 10, 1, 11, bool),
+        {
+          kind: 'select',
+          type: number,
+          condition: 11,
+          result: 12,
+          yes: yielding(number, yieldValue(10)),
+          no: yielding(number, literal(-1, 13), yieldValue(13)),
+        },
+        yieldValue(12),
+      ),
+      no: yielding(
+        number,
+        read('step', 14),
+        literal(5, 15),
+        bin('add', 14, 15, 16), // uses tainted step twice -> sub-region keeps branch-local lazy read!
+        bin('add', 16, 14, 17),
+        yieldValue(17),
+      ),
+    },
+    // Single-use pure chain for nextAtPs and instructions
+    bin('add', 0, 2, 18),
+    bin('add', 18, 6, 19),
+    literal(10, 20),
+    literal(1, 21),
+    {
+      kind: 'record',
+      result: 22,
+      type: record,
+      fields: [
+        { name: 'nextAtPs', value: 19 },
+        { name: 'nextPc', value: 20 },
+        { name: 'instructions', value: 21 },
+        { name: counter, value: 8 },
+        { name: 'ready', value: 3 },
+      ],
+    },
+    { kind: 'optional', result: 23, type: optional, value: 22 },
+    returned(23),
+  ]);
+  const compiled = compileDirectBatchSummary(hoistSummary, layout);
+  assert.ok(compiled);
+  const runner = compiled.createRunner(undefined, { trustedStates: true });
+
+  const accessed = new Set();
+  const backing = [0, 0, 77, false, 0];
+  const proxied = new Proxy(backing, {
+    get(target, prop) {
+      if (typeof prop === 'string' && /^\d+$/.test(prop)) accessed.add(Number(prop));
+      return Reflect.get(target, prop);
+    },
+  });
+
+  // Early exit: ready === false -> skips `step` (slot 2) completely.
+  assert.equal(runner.run(proxied, 5000, 2000, 4), false);
+  assert.equal(accessed.has(2), false);
+
+  // Taken `yes` branch (a2 = 4 > 0): hoisted untainted `v = 5000 - 4000 = 1000`, `1000 < 2000 -> -1`;
+  // `step` (slot 2) in `no` branch is NOT read!
+  accessed.clear();
+  backing[3] = true;
+  assert.equal(runner.run(proxied, 5000, 2000, 4), true);
+  assert.equal(accessed.has(2), false);
+  assert.equal(runner.nextAtPs, 5004);
+  assert.deepEqual(runner.values, [true, -1]);
+
+  // Taken `yes` inner true arm (5000 - 4000 = 1000 >= 500): returns 1000; `step` still NOT read!
+  accessed.clear();
+  assert.equal(runner.run(proxied, 5000, 500, 4), true);
+  assert.equal(accessed.has(2), false);
+  assert.deepEqual(runner.values, [true, 1000]);
+
+  // Taken `no` branch (a2 = 0 <= 0): reads `step` (77 + 5 + 77 = 159).
+  accessed.clear();
+  assert.equal(runner.run(proxied, 5000, 6000, 0), true);
+  assert.equal(accessed.has(2), true);
+  assert.deepEqual(runner.values, [true, 159]);
 });

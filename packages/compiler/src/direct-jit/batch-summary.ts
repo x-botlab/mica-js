@@ -290,6 +290,7 @@ export function compileDirectBatchSummary(
         : `if (typeof a0 !== "number" || typeof a1 !== "number" || typeof a2 !== "number"${guard ? ` || ${guard}` : ''}) return -1;`;
       let commitBody = '';
       let hasRunCommitFrame = false;
+      let hasLegacyCommit = false;
       if (options.commit !== undefined) {
         const { pcIndex, dirtyWords, dirtyMasks, codeRegions, trackStats } = options.commit;
         const makeExtractLines = (failReturn: string) =>
@@ -302,8 +303,6 @@ export function compileDirectBatchSummary(
               return `const w${i} = result[${fieldIdx}];\nif (${typeCheck}) ${failReturn}`;
             })
             .join('\n');
-        const extractLines = makeExtractLines('return -1;');
-        const stashValues = writeFields.map((_, i) => `V[${i}] = w${i};`).join(' ');
         const writeStatesInline = writes
           .map(({ index }, i) => `S[${index}] = w${i};`)
           .concat([`S[${pcIndex}] = nPc;`])
@@ -311,11 +310,6 @@ export function compileDirectBatchSummary(
         const markDirtyInline = dirtyWords
           .map((word, i) => `SD[${word}] |= ${dirtyMasks[i]!};`)
           .join('\n');
-        const pendingStates = writes
-          .map(({ index }, i) => `S[${index}] = V[${i}];`)
-          .concat([`S[${pcIndex}] = O.nextPc;`])
-          .join('\n');
-        let frameBody = '';
         if (codeRegions !== undefined && codeRegions.length > 0) {
           hasRunCommitFrame = true;
           const regionCheck = codeRegions
@@ -326,7 +320,7 @@ export function compileDirectBatchSummary(
             trackStats === false
               ? ''
               : `O.nextAtPs = nAt;\nO.nextPc = nPc;\nO.instructions = nInst;`;
-          frameBody = `
+          commitBody = `
         const runCommitFrame = (F, a0, a1, a2) => {
           const S = F.states;
           ${runCommitFrameCheck}
@@ -345,8 +339,15 @@ export function compileDirectBatchSummary(
           ${markDirtyInline}
           return nPc;
         };`;
-        }
-        commitBody = `
+        } else {
+          hasLegacyCommit = true;
+          const extractLines = makeExtractLines('return -1;');
+          const stashValues = writeFields.map((_, i) => `V[${i}] = w${i};`).join(' ');
+          const pendingStates = writes
+            .map(({ index }, i) => `S[${index}] = V[${i}];`)
+            .concat([`S[${pcIndex}] = O.nextPc;`])
+            .join('\n');
+          commitBody = `
         const runCommit = (S, SD, a0, a1, a2, rBase, rEnd) => {
           ${runCommitCheck}
           ${guardZeroLines}
@@ -371,7 +372,8 @@ export function compileDirectBatchSummary(
         const commitPending = (S, SD) => {
           ${pendingStates}
           ${markDirtyInline}
-        };${frameBody}`;
+        };`;
+        }
       }
       const bindSpecialized = new Function(
         'O',
@@ -393,7 +395,7 @@ export function compileDirectBatchSummary(
           return true;
         };
         ${commitBody}
-        return { run${options.commit !== undefined ? ', runCommit, commitPending' : ''}${hasRunCommitFrame ? ', runCommitFrame' : ''} };`,
+        return { run${hasLegacyCommit ? ', runCommit, commitPending' : ''}${hasRunCommitFrame ? ', runCommitFrame' : ''} };`,
       ) as ReturnType<typeof compileSpecializedFactory>['bindSpecialized'];
       return { fallbackGuards, bindSpecialized };
     };
@@ -432,6 +434,8 @@ export function compileDirectBatchSummary(
           values,
           run: unboundRun,
         };
+        runner.nextAtPs = 0.5;
+        runner.nextAtPs = 0;
         const records = recordSizes.map((length) => new Array<Scalar>(length));
         if (options === undefined) {
           runner.run = bind(
@@ -949,6 +953,8 @@ function countRegionRefs(region: RegionIR, counts: Map<number, number>): void {
 
 class SummaryEmitter extends Emitter {
   private readonly inlinedExprs = new Map<number, string>();
+  private readonly bodyUses = new Map<number, number>();
+  private readonly deferredStateIds = new Set<number>();
 
   constructor(
     private readonly compiler: BatchCompiler,
@@ -961,6 +967,7 @@ class SummaryEmitter extends Emitter {
       if (kind === 'const') return 0;
       return undefined;
     };
+    countRegionRefs(body, this.bodyUses);
     for (const { operation } of this.analysis.nodes) {
       if ('result' in operation && operation.type.kind === 'bool')
         this.knownBooleans.add(operation.result);
@@ -969,6 +976,13 @@ class SummaryEmitter extends Emitter {
 
   protected override val(id: number): string {
     return this.inlinedExprs.get(id) ?? super.val(id);
+  }
+
+  protected override boolTest(id: number): string {
+    if (!this.knownBooleans.has(id) && this.inlinedExprs.has(id)) {
+      return `H.checkBoolean(${this.val(id)})`;
+    }
+    return super.boolTest(id);
   }
 
   protected override region(
@@ -1025,6 +1039,24 @@ class SummaryEmitter extends Emitter {
       const refs = new Set<number>();
       collectOpRefs(def, refs);
       for (const ref of refs) emitNeeded(ref);
+      if ((this.bodyUses.get(id) ?? 0) === 1) {
+        const expr = this.tryInlineSingleUseOp(def);
+        if (expr !== undefined) {
+          if ('type' in def) this.types.set(id, def.type);
+          this.inlinedExprs.set(id, expr);
+          if (def.kind === 'read' && def.resource === 'state') {
+            this.deferredStateIds.add(id);
+          } else {
+            for (const ref of refs) {
+              if (this.deferredStateIds.has(ref)) {
+                this.deferredStateIds.add(id);
+                break;
+              }
+            }
+          }
+          return;
+        }
+      }
       this.operation(def, path, undefined);
     };
     const refs = new Set<number>();
@@ -1038,6 +1070,131 @@ class SummaryEmitter extends Emitter {
       for (const ref of refs) emitNeeded(ref);
       this.operation(op, path, output);
     }
+  }
+
+  private tryInlineSingleUseOp(op: OperationIR): string | undefined {
+    let expr: string | undefined;
+    switch (op.kind) {
+      case 'read':
+        if (op.resource === 'state') {
+          const slot = this.compiler.reads.get(op.name);
+          if (slot !== undefined) expr = `S[${slot.index}]`;
+        } else if (op.resource === 'const') {
+          const val = this.compiler.constValue(op.name);
+          expr = summaryInlineScalarLiteral(val) ?? this.capture(val);
+        }
+        break;
+      case 'unary': {
+        const operator = unary[op.operator];
+        if (operator !== undefined) expr = `(${operator}${this.val(op.value)})`;
+        break;
+      }
+      case 'binary': {
+        if (op.operator === 'equal' || op.operator === 'notEqual') {
+          const lt = this.types.get(op.left)?.kind;
+          const rt = this.types.get(op.right)?.kind;
+          if ((lt === 'number' || lt === 'bool') && (rt === 'number' || rt === 'bool')) {
+            expr = `(${this.val(op.left)} ${op.operator === 'equal' ? '===' : '!=='} ${this.val(op.right)})`;
+          }
+        } else {
+          const operator = binary[op.operator];
+          if (operator !== undefined) {
+            expr = `(${this.val(op.left)} ${operator} ${this.val(op.right)})`;
+          }
+        }
+        break;
+      }
+      case 'numeric': {
+        if (numeric.has(op.builtin)) {
+          const receiver = predicates.has(op.builtin) ? 'Number' : 'Math';
+          expr = `${receiver}.${op.builtin}(${op.args.map((id) => this.val(id)).join(', ')})`;
+        }
+        break;
+      }
+      case 'optional':
+        expr = this.val(op.value);
+        break;
+      case 'isNone':
+        expr = `(${this.val(op.value)} === null)`;
+        break;
+      case 'select': {
+        const hoisted: string[] = [];
+        const hoistedIds = new Set<number>();
+        const yBools = new Set<number>();
+        const nBools = new Set<number>();
+        const yExpr = this.tryPureValueRegionExpr(
+          op.yes,
+          new Map(),
+          new Map(),
+          yBools,
+          hoisted,
+          hoistedIds,
+          new Set(),
+          0,
+        );
+        const nExpr =
+          yExpr === undefined
+            ? undefined
+            : this.tryPureValueRegionExpr(
+                op.no,
+                new Map(),
+                new Map(),
+                nBools,
+                hoisted,
+                hoistedIds,
+                new Set(),
+                0,
+              );
+        if (yExpr !== undefined && nExpr !== undefined && hoisted.length === 0) {
+          const yOps = op.yes.body.operations;
+          const nOps = op.no.body.operations;
+          const yYield = yOps[yOps.length - 1]!;
+          const nYield = nOps[nOps.length - 1]!;
+          const yBool =
+            yYield.kind === 'yield' &&
+            (yBools.has(yYield.value) || this.knownBooleans.has(yYield.value));
+          const nBool =
+            nYield.kind === 'yield' &&
+            (nBools.has(nYield.value) || this.knownBooleans.has(nYield.value));
+          const cond = this.boolTest(op.condition);
+          if (nExpr === 'false' && yBool) expr = `(${cond} && ${yExpr})`;
+          else if (yExpr === 'true' && nBool) expr = `(${cond} || ${nExpr})`;
+          else expr = `(${cond} ? ${yExpr} : ${nExpr})`;
+        }
+        break;
+      }
+      case 'and':
+      case 'or': {
+        const hoisted: string[] = [];
+        const hoistedIds = new Set<number>();
+        const rBools = new Set<number>();
+        const rExpr = this.tryPureValueRegionExpr(
+          op.right,
+          new Map(),
+          new Map(),
+          rBools,
+          hoisted,
+          hoistedIds,
+          new Set(),
+          0,
+        );
+        if (rExpr !== undefined && hoisted.length === 0) {
+          const rOps = op.right.body.operations;
+          const rYield = rOps[rOps.length - 1]!;
+          const rYieldId = rYield.kind === 'yield' ? rYield.value : -1;
+          const rightBool =
+            rBools.has(rYieldId) || this.knownBooleans.has(rYieldId)
+              ? rExpr
+              : `H.checkBoolean(${rExpr})`;
+          expr = `(${this.boolTest(op.left)} ${op.kind === 'and' ? '&&' : '||'} ${rightBool})`;
+        }
+        break;
+      }
+      default:
+        return undefined;
+    }
+    if (expr === undefined || expr.length > 160) return undefined;
+    return expr;
   }
 
   source(name: string, parameterCount: number): string {
@@ -1069,23 +1226,72 @@ class SummaryEmitter extends Emitter {
       case 'parameter':
         this.line(`const ${value(operation.result)}=a${operation.index};`);
         break;
+      case 'if': {
+        if (operation.no === undefined) {
+          const yesOps = operation.yes.operations;
+          const isNullReturn =
+            (yesOps.length === 2 &&
+              yesOps[0]!.kind === 'constant' &&
+              yesOps[0]!.constant.kind === 'none' &&
+              yesOps[1]!.kind === 'returnValue' &&
+              yesOps[1]!.value === yesOps[0]!.result) ||
+            (yesOps.length === 1 &&
+              yesOps[0]!.kind === 'returnValue' &&
+              this.val(yesOps[0]!.value) === 'null');
+          if (isNullReturn) {
+            this.line(`if (${this.boolTest(operation.condition)}) return null;`);
+            break;
+          }
+        }
+        super.emitOperation(operation, path, position, output);
+        break;
+      }
       case 'select': {
-        const condId = operation.condition;
+        const hoisted: string[] = [];
+        const hoistedIds = new Set<number>();
+        const yBools = new Set<number>();
+        const nBools = new Set<number>();
         const yesExpr = this.tryPureValueRegionExpr(
           operation.yes,
           new Map(),
           new Map(),
+          yBools,
+          hoisted,
+          hoistedIds,
           new Set(),
           0,
         );
         const noExpr =
           yesExpr === undefined
             ? undefined
-            : this.tryPureValueRegionExpr(operation.no, new Map(), new Map(), new Set(), 0);
+            : this.tryPureValueRegionExpr(
+                operation.no,
+                new Map(),
+                new Map(),
+                nBools,
+                hoisted,
+                hoistedIds,
+                new Set(),
+                0,
+              );
         if (yesExpr !== undefined && noExpr !== undefined) {
-          this.line(
-            `const ${value(operation.result)}=(${this.boolTest(condId)} ? ${yesExpr} : ${noExpr});`,
-          );
+          for (const stmt of hoisted) this.line(stmt);
+          const yOps = operation.yes.body.operations;
+          const nOps = operation.no.body.operations;
+          const yYield = yOps[yOps.length - 1]!;
+          const nYield = nOps[nOps.length - 1]!;
+          const yBool =
+            yYield.kind === 'yield' &&
+            (yBools.has(yYield.value) || this.knownBooleans.has(yYield.value));
+          const nBool =
+            nYield.kind === 'yield' &&
+            (nBools.has(nYield.value) || this.knownBooleans.has(nYield.value));
+          const cond = this.boolTest(operation.condition);
+          let combined: string;
+          if (noExpr === 'false' && yBool) combined = `(${cond} && ${yesExpr})`;
+          else if (yesExpr === 'true' && nBool) combined = `(${cond} || ${noExpr})`;
+          else combined = `(${cond} ? ${yesExpr} : ${noExpr})`;
+          this.line(`const ${value(operation.result)}=${combined};`);
           break;
         }
         super.emitOperation(operation, path, position, output);
@@ -1093,15 +1299,21 @@ class SummaryEmitter extends Emitter {
       }
       case 'and':
       case 'or': {
+        const hoisted: string[] = [];
+        const hoistedIds = new Set<number>();
         const rightBools = new Set<number>();
         const rightExpr = this.tryPureValueRegionExpr(
           operation.right,
           new Map(),
           new Map(),
           rightBools,
+          hoisted,
+          hoistedIds,
+          new Set(),
           0,
         );
         if (rightExpr !== undefined) {
+          for (const stmt of hoisted) this.line(stmt);
           const yieldOp =
             operation.right.body.operations[operation.right.body.operations.length - 1]!;
           const yieldId = yieldOp.kind === 'yield' ? yieldOp.value : -1;
@@ -1151,6 +1363,9 @@ class SummaryEmitter extends Emitter {
     env: ReadonlyMap<number, string>,
     localTypes: ReadonlyMap<number, ValueTypeIR>,
     subBools: Set<number>,
+    hoisted: string[],
+    hoistedIds: Set<number>,
+    branchTainted: ReadonlySet<number>,
     depth: number,
   ): string | undefined {
     if (depth > 8) return undefined;
@@ -1163,19 +1378,27 @@ class SummaryEmitter extends Emitter {
     const subEnv = new Map(env);
     const subTypes = new Map(localTypes);
     const localBoolIds = new Set(subBools);
+    const localTainted = new Set(branchTainted);
     const resolve = (id: number): string => subEnv.get(id) ?? this.val(id);
     const resolveType = (id: number): ValueTypeIR | undefined =>
       subTypes.get(id) ?? this.types.get(id);
+    const isInputTainted = (id: number): boolean =>
+      localTainted.has(id) || (!subEnv.has(id) && this.deferredStateIds.has(id));
     const asBool = (id: number): string => {
       const expr = resolve(id);
       return localBoolIds.has(id) || this.knownBooleans.has(id) ? expr : `H.checkBoolean(${expr})`;
     };
+    const opInputsTainted = (op: OperationIR): boolean => {
+      for (const id of inputs(op)) {
+        if (isInputTainted(id)) return true;
+      }
+      return false;
+    };
     for (let i = 0; i < ops.length - 1; i++) {
       const op = ops[i]!;
       if (!('result' in op)) return undefined;
-      if (op.kind !== 'constant' && op.kind !== 'parameter' && (counts.get(op.result) ?? 0) > 1) {
-        return undefined;
-      }
+      const multiUse = (counts.get(op.result) ?? 0) > 1;
+      let isTainted = opInputsTainted(op);
       subTypes.set(op.result, op.type);
       let expr: string | undefined;
       switch (op.kind) {
@@ -1193,6 +1416,7 @@ class SummaryEmitter extends Emitter {
           break;
         case 'read':
           if (op.resource === 'state') {
+            isTainted = true;
             const slot = this.compiler.reads.get(op.name);
             if (slot === undefined) return undefined;
             expr = `S[${slot.index}]`;
@@ -1250,6 +1474,7 @@ class SummaryEmitter extends Emitter {
           expr = `(${resolve(op.value)} === null)`;
           break;
         case 'callValue': {
+          isTainted = true;
           const helper = this.compiler.boundHelper(op.name);
           if (!op.args.every((arg) => arg.kind === 'value')) return undefined;
           const args = op.args
@@ -1261,40 +1486,108 @@ class SummaryEmitter extends Emitter {
         case 'and':
         case 'or': {
           const rBools = new Set(localBoolIds);
-          const rExpr = this.tryPureValueRegionExpr(op.right, subEnv, subTypes, rBools, depth + 1);
+          rBools.delete(-1);
+          const rExpr = this.tryPureValueRegionExpr(
+            op.right,
+            subEnv,
+            subTypes,
+            rBools,
+            hoisted,
+            hoistedIds,
+            localTainted,
+            depth + 1,
+          );
           if (rExpr === undefined) return undefined;
           const rOps = op.right.body.operations;
           const rYield = rOps[rOps.length - 1]!;
           const rYieldId = rYield.kind === 'yield' ? rYield.value : -1;
           const rightBool = rBools.has(rYieldId) ? rExpr : `H.checkBoolean(${rExpr})`;
+          isTainted = isTainted || rBools.has(-1);
           localBoolIds.add(op.result);
           expr = `(${asBool(op.left)} ${op.kind === 'and' ? '&&' : '||'} ${rightBool})`;
           break;
         }
         case 'select': {
+          const yBools = new Set(localBoolIds);
+          yBools.delete(-1);
+          const nBools = new Set(localBoolIds);
+          nBools.delete(-1);
           const yExpr = this.tryPureValueRegionExpr(
             op.yes,
             subEnv,
             subTypes,
-            localBoolIds,
+            yBools,
+            hoisted,
+            hoistedIds,
+            localTainted,
             depth + 1,
           );
           const nExpr =
             yExpr === undefined
               ? undefined
-              : this.tryPureValueRegionExpr(op.no, subEnv, subTypes, localBoolIds, depth + 1);
+              : this.tryPureValueRegionExpr(
+                  op.no,
+                  subEnv,
+                  subTypes,
+                  nBools,
+                  hoisted,
+                  hoistedIds,
+                  localTainted,
+                  depth + 1,
+                );
           if (yExpr === undefined || nExpr === undefined) return undefined;
-          expr = `(${asBool(op.condition)} ? ${yExpr} : ${nExpr})`;
+          if (yBools.has(-1) || nBools.has(-1)) isTainted = true;
+          const yOps = op.yes.body.operations;
+          const nOps = op.no.body.operations;
+          const yYield = yOps[yOps.length - 1]!;
+          const nYield = nOps[nOps.length - 1]!;
+          const yBool =
+            yYield.kind === 'yield' &&
+            (yBools.has(yYield.value) || this.knownBooleans.has(yYield.value));
+          const nBool =
+            nYield.kind === 'yield' &&
+            (nBools.has(nYield.value) || this.knownBooleans.has(nYield.value));
+          const cond = asBool(op.condition);
+          if (nExpr === 'false' && yBool) {
+            localBoolIds.add(op.result);
+            expr = `(${cond} && ${yExpr})`;
+          } else if (yExpr === 'true' && nBool) {
+            localBoolIds.add(op.result);
+            expr = `(${cond} || ${nExpr})`;
+          } else {
+            expr = `(${cond} ? ${yExpr} : ${nExpr})`;
+          }
           break;
         }
         default:
           return undefined;
       }
       if (expr === undefined) return undefined;
-      subEnv.set(op.result, expr);
+      if (isTainted) localTainted.add(op.result);
+      if (multiUse && op.kind !== 'constant' && op.kind !== 'parameter') {
+        if (
+          !isTainted &&
+          (op.kind === 'unary' || op.kind === 'binary' || op.kind === 'numeric') &&
+          hoisted.length < 32
+        ) {
+          const sym = value(op.result);
+          if (!hoistedIds.has(op.result)) {
+            hoistedIds.add(op.result);
+            hoisted.push(`const ${sym}=${expr};`);
+          }
+          subEnv.set(op.result, sym);
+        } else {
+          return undefined;
+        }
+      } else {
+        subEnv.set(op.result, expr);
+      }
     }
     if (localBoolIds.has(yieldOp.value) || this.knownBooleans.has(yieldOp.value)) {
       subBools.add(yieldOp.value);
+    }
+    if (isInputTainted(yieldOp.value)) {
+      subBools.add(-1);
     }
     return resolve(yieldOp.value);
   }

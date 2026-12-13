@@ -1003,7 +1003,9 @@ class DirectFrame implements RuntimeDirectFrame {
     const memDirtyWords = Math.ceil(layout.memoryNames.length / 32);
     this.memoryDirty = new Int32Array(memDirtyWords);
     this.wasmMemoryDirty = board.wasmShards ? new Int32Array(memDirtyWords) : undefined;
+    this.time = 0.5;
     this.time = board.time;
+    this.due = 0.5;
     this.due = board.time;
     this.resume = 0;
     // First resumption must not add a property to a frame already seen by hot shards.
@@ -1014,7 +1016,9 @@ class DirectFrame implements RuntimeDirectFrame {
     this.batchFallbackPc = undefined;
     this.boundarySettled = false;
     this.customWriteIntent = Object.hasOwn(instance, 'writeIntent');
+    this.batchFastLimit = 0.5;
     this.batchFastLimit = -1;
+    this.batchFastMinTime = 0.5;
     this.batchFastMinTime = Infinity;
     this.wasmStatesValid = false;
     this.wasmMirrorsValid = false;
