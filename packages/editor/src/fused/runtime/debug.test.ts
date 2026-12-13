@@ -18,7 +18,7 @@ import type { IFusedOverlaySurface } from './display/view';
 import { createFusedRuntime } from './host/runtime';
 import type { IFusedRuntime, IFusedWorker, IFusedWorkerFactories } from './host/types';
 import type { IFusedView2D } from './protocol';
-import { startFusedSimulationGuest } from './simulation/guest';
+import { startFusedSimulationGuest } from '../../workbench/runtime/simulation/guest';
 import { transferDebugResult } from './wire';
 
 const DEVICE = 'test:debug-mcu';

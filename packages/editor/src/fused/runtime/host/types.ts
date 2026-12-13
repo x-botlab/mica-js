@@ -9,8 +9,8 @@ import type {
   ResourceResolver,
   RuntimeDiagnostic,
 } from '@mica-js/sdk/fused';
-import type { SandboxWorkerError } from '@mica-js/sandbox';
-import type { IFusedObservabilityOptions } from '../observability';
+import type { IFusedObservabilityOptions } from '../../../workbench/runtime/observability';
+import type { IFusedWorker, IFusedWorkerOptions } from '../../../workbench/runtime/host/services';
 import type {
   FusedDisplayMode,
   FusedSimulationPacing,
@@ -23,21 +23,7 @@ import type {
   IFusedViewInput,
 } from '../protocol';
 
-/** Sandbox worker the runtime drives; `@mica-js/sandbox`'s `SandboxWorker` satisfies it. */
-export interface IFusedWorker {
-  readonly state: 'ready' | 'terminated';
-  readonly ready: Promise<void>;
-  onError?(listener: (error: SandboxWorkerError) => void): () => void;
-  postMessage(message: unknown, options?: readonly Transferable[]): void;
-  terminate(reason?: string): Promise<void>;
-}
-
-/** Worker construction options the runtime forwards to the generated sandbox class. */
-export interface IFusedWorkerOptions {
-  /** Element that hosts the hidden sandbox iframe. */
-  readonly container?: HTMLElement;
-  readonly name?: string;
-}
+export type { IFusedWorker, IFusedWorkerOptions } from '../../../workbench/runtime/host/services';
 
 /** One simulation worker and one presentation worker per workbench. */
 export interface IFusedWorkerFactories {
@@ -90,7 +76,7 @@ export interface IFusedRuntimeOptions extends IFusedTimeLimitOptions {
   readonly observability?: IFusedObservabilityOptions;
   /** Optional request time for an initial run, in the host's Performance timeline. */
   readonly requestedAt?: number;
-  readonly deviceStateProvider?: import('./device-state').IDeviceStateProvider;
+  readonly deviceStateProvider?: import('../../../workbench/runtime/device-state').IDeviceStateProvider;
   /** Caller-owned browser context; resume it directly within a user gesture for autoplay. */
   readonly audio?: IFusedAudioOptions;
   /** Fused `.sch` version 2 document; the simulation guest snapshots it. */

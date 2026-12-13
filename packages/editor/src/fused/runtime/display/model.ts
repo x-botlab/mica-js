@@ -10,7 +10,7 @@ import type { RpcEndpoint } from '@mica-js/core/rpc';
 import type { Event } from '@mica-js/core/lifecycle';
 import type { Value } from '@mica-js/document/fused';
 import type { ModelEvent } from '@mica-js/sdk/fused';
-import { createModelEventRouter } from '../model-events';
+import { createModelEventRouter } from '../../../workbench/runtime/model-events';
 import { fusedModelChannelService, fusedModelSinkService } from '../protocol';
 import type {
   IFusedInstancePresentation,

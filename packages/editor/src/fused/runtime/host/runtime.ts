@@ -34,16 +34,20 @@ import {
   type IFusedOverlayFrame,
   type IFusedSessionState,
 } from '../protocol';
-import { packageLockKey } from '../packages';
-import { decodeSource, presentationProps } from '../values';
+import { packageLockKey } from '../../../workbench/runtime/packages';
+import { decodeSource, presentationProps } from '../../../workbench/runtime/values';
 import { connectFusedWorkbench } from './connection';
 import { createFusedDisplay } from './display';
-import { createHostModelRouter } from './model';
-import { createDeviceState } from './device-state';
+import { createHostModelRouter } from '../../../workbench/runtime/host/model';
+import { createDeviceState } from '../../../workbench/runtime/device-state';
 import type { IFusedDisplayPrepareInput, IFusedRuntime, IFusedRuntimeOptions } from './types';
 import type { IFusedWorkerFactories } from './types';
 import { FusedBridgeError, mapWireFailure, messageOf } from '../wire';
-import { loggedStartupFailures, startStartupSpan, writeFusedLog } from '../observability';
+import {
+  loggedStartupFailures,
+  startStartupSpan,
+  writeFusedLog,
+} from '../../../workbench/runtime/observability';
 import type {
   FusedLogSource,
   FusedStartupKind,
@@ -51,7 +55,7 @@ import type {
   IFusedBootCompletion,
   IFusedObservation,
   IFusedStartupSample,
-} from '../observability';
+} from '../../../workbench/runtime/observability';
 
 const IDLE: IFusedSessionState = Object.freeze({ status: 'idle', simTime: timePs(0) });
 let nextRun = 0;

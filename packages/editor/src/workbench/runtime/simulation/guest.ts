@@ -140,6 +140,7 @@ interface Session {
   readonly subscriptions: Disposable[];
   readonly step: TimePs;
   readonly pacing: FusedSimulationPacing;
+  timeScale: number;
   warmup: FusedWarmupProgress;
   run: ContinuousRun | undefined;
   lastStop: DebugStopEvent | undefined;
@@ -280,6 +281,7 @@ export function startFusedSimulationGuest(
       step,
       resume,
       pause: () => pause(),
+      setTimeScale,
       reset,
       dispose: releaseModels,
       invalidatePrograms: async (projectId, fingerprint) => {
@@ -603,6 +605,7 @@ export function startFusedSimulationGuest(
     const problems: RuntimeDiagnostic[] = [];
     const instances: IFusedInstancePresentation[] = [];
     const stateImages = new Map(request.deviceState?.map((image) => [image.instanceId, image]));
+    const includePresentations = request.includePresentations !== false;
     const deviceState: NonNullable<IFusedPrepareResult['deviceState']>[number][] = [];
     for (const [index, instance] of document.instances.entries()) {
       try {
@@ -616,6 +619,7 @@ export function startFusedSimulationGuest(
           request.observation,
           resolveResource,
           readDisk,
+          includePresentations,
         );
         if (described !== undefined) instances.push(described);
       } catch (cause) {
@@ -680,6 +684,7 @@ export function startFusedSimulationGuest(
         undefined,
         resources.createScopedResolver(),
         resources.createScopedDiskReader(),
+        true,
       );
     } catch (cause) {
       throw toWireFailure(cause);
@@ -695,6 +700,7 @@ export function startFusedSimulationGuest(
     observation: IFusedObservation | undefined,
     resolveResource: ResourceResolver,
     readDisk: DiskReader,
+    includePresentations: boolean,
   ): Promise<IFusedInstancePresentation | undefined> {
     const dependency = document.dependencies[instance.device];
     if (dependency === undefined) {
@@ -755,6 +761,7 @@ export function startFusedSimulationGuest(
       }
       deviceState.push({ instanceId: instance.id, image });
     }
+    if (!includePresentations) return undefined;
     const view = verified.manifest.view2d;
     if (view === undefined) {
       report({
@@ -1054,6 +1061,7 @@ export function startFusedSimulationGuest(
       maxVirtualTimePs: request.maxVirtualTimePs,
       step,
       pacing: pacing ?? 'unlimited',
+      timeScale: 1,
       warmup: warmupProgress,
       run: undefined,
       lastStop: undefined,
@@ -1215,14 +1223,24 @@ export function startFusedSimulationGuest(
     });
   }
 
+  function setTimeScale(scale: number): void {
+    if (session === undefined || !Number.isFinite(scale) || scale <= 0) return;
+    session.timeScale = scale;
+    if (session.run !== undefined) {
+      session.run.wallStartMs = performance.now();
+      session.run.simStartPs = session.runtime.getState().simTime;
+    }
+  }
+
   function scheduleSlice(target: Session, run: ContinuousRun, lastStartedAt: number): void {
     let delay = 0;
     if (target.pacing === 'realtime') {
+      const psPerMs = PS_PER_MS * target.timeScale;
       const nextPs = Math.min(
         target.runtime.getState().simTime + target.step,
         target.maxVirtualTimePs ?? Infinity,
       );
-      const due = run.wallStartMs + (nextPs - run.simStartPs) / PS_PER_MS;
+      const due = run.wallStartMs + (nextPs - run.simStartPs) / psPerMs;
       // One browser timer can cover many fixed steps, including the default 10 µs steps.
       delay = Math.max(0, Math.ceil(Math.max(due, lastStartedAt + SLICE_MS) - performance.now()));
     }
@@ -1238,15 +1256,16 @@ export function startFusedSimulationGuest(
     const from = target.runtime.getState().simTime;
     let limit = from + target.step;
     if (target.pacing === 'realtime') {
+      const psPerMs = PS_PER_MS * target.timeScale;
       let elapsedMs = startedAt - run.wallStartMs;
-      const maxLagMs = Math.max(MAX_CATCH_UP_MS, target.step / PS_PER_MS);
-      if (elapsedMs - (from - run.simStartPs) / PS_PER_MS > maxLagMs) {
+      const maxLagMs = Math.max(MAX_CATCH_UP_MS, target.step / psPerMs);
+      if (elapsedMs - (from - run.simStartPs) / psPerMs > maxLagMs) {
         // Rebase after a long stall, such as a throttled browser tab.
         run.wallStartMs = startedAt - maxLagMs;
         run.simStartPs = from;
         elapsedMs = maxLagMs;
       }
-      limit = run.simStartPs + Math.floor(elapsedMs * PS_PER_MS);
+      limit = run.simStartPs + Math.floor(elapsedMs * psPerMs);
     }
     let simTime: number = from;
     try {

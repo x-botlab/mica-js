@@ -7,12 +7,12 @@
  */
 import type { SandboxWorker } from '@mica-js/sandbox';
 import DisplayEntry from './display/entry.ts?sandbox-worker';
-import SimulationEntry from './simulation/entry.ts?sandbox-worker';
+import { createSimulationSandboxWorker } from '../../workbench/runtime/simulation-worker';
 import type { IFusedWorkerFactories } from './host/types';
 
 export const fusedWorkerFactories: IFusedWorkerFactories = {
   createSimulationWorker(options = {}): SandboxWorker {
-    return new SimulationEntry({ name: 'fused-simulation', ...options });
+    return createSimulationSandboxWorker(options);
   },
   createDisplayWorker(options = {}): SandboxWorker {
     return new DisplayEntry({ name: 'fused-display', ...options });

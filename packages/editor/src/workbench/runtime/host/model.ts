@@ -20,7 +20,9 @@ import { FusedBridgeError, mapWireFailure } from '../wire';
 
 /** Model clients of one runtime, keyed by the instance they belong to. */
 export interface IFusedHostModelRouter {
-  client(instance: IFusedInstancePresentation): IFusedModelClient;
+  client(
+    instance: Pick<IFusedInstancePresentation, 'instanceId' | 'methods' | 'events'>,
+  ): IFusedModelClient;
   release(instanceId: string): void;
   dispose(): void;
 }

@@ -53,8 +53,11 @@ import {
   summarizeStartup,
   writeFusedLog,
   writeWorkbenchConsole,
-} from './runtime/observability';
-import type { IFusedObservabilityOptions, IFusedStartupSample } from './runtime/observability';
+} from '../workbench/runtime/observability';
+import type {
+  IFusedObservabilityOptions,
+  IFusedStartupSample,
+} from '../workbench/runtime/observability';
 import type { IWorkbenchAccessProvider } from '../workbench/providers';
 import type {
   IWorkbench,

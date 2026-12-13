@@ -14,12 +14,12 @@ import { startFusedDisplayGuest } from './display/guest';
 import type { IFusedOverlaySurface } from './display/view';
 import { createFusedRuntime } from './host/runtime';
 import type { IFusedRuntime, IFusedWorker, IFusedWorkerFactories } from './host/types';
-import { summarizeStartup } from './observability';
+import { summarizeStartup } from '../../workbench/runtime/observability';
 import type {
   IFusedLogRecord,
   IFusedObservabilityOptions,
   IFusedStartupSample,
-} from './observability';
+} from '../../workbench/runtime/observability';
 import type {
   FusedSimulationPacing,
   IFusedModelClient,
@@ -34,7 +34,7 @@ import {
   fusedHostResourceService,
   fusedSimulationService,
 } from './protocol';
-import { startFusedSimulationGuest } from './simulation/guest';
+import { startFusedSimulationGuest } from '../../workbench/runtime/simulation/guest';
 import { transferOverlayFrame, transferPresentationBytes, transferResourceBytes } from './wire';
 import {
   createWorkletNode,

@@ -26,8 +26,8 @@ import type {
   IFusedRenderRequest,
   IFusedViewInput,
 } from '../protocol';
-import { createHostPackageGateway } from '../packages';
-import { importCode } from '../values';
+import { createHostPackageGateway } from '../../../workbench/runtime/packages';
+import { importCode } from '../../../workbench/runtime/values';
 import {
   FusedBridgeError,
   isImageBitmap,

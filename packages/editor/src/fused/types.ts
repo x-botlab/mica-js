@@ -4,7 +4,10 @@ import type { IWorkbenchDebugService, ProgramSources } from '@mica-js/sdk/fused'
 import type { IFusedAudioOptions } from './runtime/audio';
 import type { IFusedTimeLimitOptions } from './runtime/host/types';
 import type { VirtualTimeLimitProps } from '../workbench/parts/virtual-time-limit';
-import type { IFusedObservabilityOptions, IFusedStartupSummary } from './runtime/observability';
+import type {
+  IFusedObservabilityOptions,
+  IFusedStartupSummary,
+} from '../workbench/runtime/observability';
 import type {
   FusedSessionStatus,
   FusedSimulationPacing,
@@ -148,7 +151,7 @@ export type IWorkbenchContributions = SharedWorkbenchContributions<IWorkbenchExt
 
 export interface IWorkbenchOptions extends IFusedTimeLimitOptions {
   readonly observability?: IFusedObservabilityOptions;
-  readonly deviceStateProvider?: import('./runtime/host/device-state').IDeviceStateProvider;
+  readonly deviceStateProvider?: import('../workbench/runtime/device-state').IDeviceStateProvider;
   /** Caller-owned browser context, automatically resumed on document-wide user gestures. */
   readonly audio?: IFusedAudioOptions;
   readonly container: HTMLElement;
