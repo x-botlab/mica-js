@@ -80,16 +80,18 @@ export interface IDocumentAccess {
   readonly run: AccessDecision;
 }
 
-export interface IDocumentAccessContext {
-  readonly document: FusedDocument;
+export interface IDocumentAccessContext<TDocument = FusedDocument> {
+  readonly document: TDocument;
 }
 
-export interface IDeviceAdditionContext extends IDocumentAccessContext {
+export interface IDeviceAdditionContext<
+  TDocument = FusedDocument,
+> extends IDocumentAccessContext<TDocument> {
   readonly device: DeviceLock;
 }
 
-export interface IWorkbenchAccessProvider {
-  evaluateDocument(context: IDocumentAccessContext): Promise<IDocumentAccess>;
-  canAddDevice(context: IDeviceAdditionContext): Promise<AccessDecision>;
+export interface IWorkbenchAccessProvider<TDocument = FusedDocument> {
+  evaluateDocument(context: IDocumentAccessContext<TDocument>): Promise<IDocumentAccess>;
+  canAddDevice(context: IDeviceAdditionContext<TDocument>): Promise<AccessDecision>;
   readonly onDidChange: Event<void>;
 }

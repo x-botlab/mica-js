@@ -2,6 +2,33 @@ export { createScene3DWorkbench } from './workbench';
 export { renderScene3DCover, type Scene3DCoverOptions } from './cover';
 export type { Scene3DAudioControls, Scene3DAudioOptions } from './audio';
 export type {
+  Scene3DPhysicsRuntimeOptions,
+  Scene3DPhysicsWorkerConnection,
+} from './physics-runtime';
+export type {
+  AccessDecision,
+  IDeviceAdditionContext,
+  IDocumentAccess,
+  IDocumentAccessContext,
+  IWorkbenchAccessProvider,
+} from '../workbench/providers';
+export type {
+  IDeviceStateBinding,
+  IDeviceStateKey,
+  IDeviceStateProvider,
+} from '../workbench/runtime/device-state';
+export type { IFusedWorker, IFusedWorkerOptions } from '../workbench/runtime/host/services';
+export type {
+  FusedStartupKind,
+  FusedStartupOutcome,
+  FusedWarmupProgress,
+  IFusedLogRecord,
+  IFusedObservabilityOptions,
+  IFusedStartupSample,
+  IFusedStartupSummary,
+} from '../workbench/runtime/observability';
+export type { FusedSimulationPacing } from '../workbench/runtime/protocol';
+export type {
   IWorkbenchDiagnostic,
   IWorkbenchOperationFailure,
   IWorkbenchTheme,

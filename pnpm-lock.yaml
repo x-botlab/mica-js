@@ -438,6 +438,9 @@ importers:
         specifier: ^0.187.0
         version: 0.187.0
     devDependencies:
+      '@mica-js/physics-mujoco':
+        specifier: workspace:*
+        version: link:../physics-mujoco
       '@types/react':
         specifier: ^19.2.2
         version: 19.3.0

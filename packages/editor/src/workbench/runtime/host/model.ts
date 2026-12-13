@@ -5,7 +5,6 @@
  * lazy: one wire listener serves every local subscription and is released with the last of them.
  */
 import type { Event } from '@mica-js/core/lifecycle';
-import type { RpcProxy } from '@mica-js/core/rpc';
 import type { Value } from '@mica-js/document/fused';
 import type { ModelEvent } from '@mica-js/sdk/fused';
 import { createModelEventRouter } from '../model-events';
@@ -28,7 +27,7 @@ export interface IFusedHostModelRouter {
 }
 
 export function createHostModelRouter(
-  proxy: RpcProxy<IFusedSimulationService>,
+  proxy: Pick<IFusedSimulationService, 'call' | 'onDidModelEvent'>,
 ): IFusedHostModelRouter {
   let router: IFusedModelEventRouter | undefined;
   let subscriptions = 0;
