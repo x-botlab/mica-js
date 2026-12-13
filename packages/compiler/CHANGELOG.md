@@ -1,5 +1,11 @@
 # @mica-js/compiler
 
+## 0.16.1
+
+### Patch Changes
+
+- a18136e: Fix synchronous emitter referencing eliminated operands when `analysis.folded` produces a non-integer constant.
+
 ## 0.16.0
 
 ### Minor Changes
