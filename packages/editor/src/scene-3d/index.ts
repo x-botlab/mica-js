@@ -29,6 +29,29 @@ export type {
 } from '../workbench/runtime/observability';
 export type { FusedSimulationPacing } from '../workbench/runtime/protocol';
 export type {
+  DebugAddressBits,
+  DebugAddressSpace,
+  DebugCapabilities,
+  DebugContinueEvent,
+  DebugEndianness,
+  DebugExceptionFilter,
+  DebugExecutionState,
+  DebugResetOptions,
+  DebugStepOptions,
+  DebugStepResult,
+  DebugStopEvent,
+  DebugStopReason,
+  DebugTargetDescriptor,
+  DisassembledInstruction,
+  IWorkbenchDebugService,
+  MachineBreakpoint,
+  ModelDebugDeclaration,
+  RegisterDescriptor,
+  RegisterFieldDescriptor,
+  RegisterGroupDescriptor,
+  VerifiedBreakpoint,
+} from '@mica-js/sdk/fused';
+export type {
   IWorkbenchDiagnostic,
   IWorkbenchOperationFailure,
   IWorkbenchTheme,

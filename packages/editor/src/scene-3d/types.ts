@@ -9,7 +9,7 @@ import type {
   Scene3DPhysicsConfig,
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
-import type { DiskWriter, RuntimeModelClient } from '@mica-js/sdk/fused';
+import type { DiskWriter, IWorkbenchDebugService, RuntimeModelClient } from '@mica-js/sdk/fused';
 import type {
   PhysicsExternalWrench,
   PhysicsSensorDebugRequest,
@@ -63,6 +63,7 @@ export type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewpor
 
 export interface Scene3DRun {
   getModel(instanceId: string): RuntimeModelClient | undefined;
+  readonly debug?: IWorkbenchDebugService;
   readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
   readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
   readonly onDidChangeSimTime?: Event<TimePs>;
@@ -238,6 +239,7 @@ export type Scene3DWorkbenchContributions =
 export interface Scene3DWorkbench
   extends Disposable, IWorkbenchApi<Scene3DDocument, Scene3DWorkbenchState, Scene3DCommandMap> {
   readonly audio: Scene3DAudioControls;
+  readonly debug: IWorkbenchDebugService;
   readonly onDidChangeSelection: Event<readonly string[]>;
   getSelection(): readonly string[];
   setSelection(ids: readonly string[]): void;

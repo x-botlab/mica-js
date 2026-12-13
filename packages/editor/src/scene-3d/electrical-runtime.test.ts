@@ -460,6 +460,22 @@ describe('Scene3D built-in electrical & lazy physics runtimes', () => {
       onDidFault: faultEmitter.event,
       onDidReachTimeLimit: limitEmitter.event,
       getModel: () => undefined,
+      debug: {
+        getTargets: () => [],
+        onDidChangeTargets: () => ({ dispose() {} }),
+        onDidStop: () => ({ dispose() {} }),
+        onDidContinue: () => ({ dispose() {} }),
+        setBreakpoints: async () => [],
+        setExceptionBreakpoints: async () => undefined,
+        pause: async (instanceId) => ({ instanceId, reason: 'pause', simTime: timePs(0) }),
+        continue: async () => undefined,
+        stepInstruction: async () => ({ outcome: 'waiting', simTime: timePs(0) }),
+        reset: async () => undefined,
+        getExecutionState: async () => ({ pc: 0, halted: false, inIsr: false }),
+        readRegisters: async () => ({}),
+        readMemory: async () => new Uint8Array(),
+        disassemble: async () => [],
+      },
       applyExternalWrench: vi.fn(),
       setDebugTelemetry: vi.fn(),
       setElectricalProbe: vi.fn(),
@@ -536,5 +552,237 @@ describe('Scene3D built-in electrical & lazy physics runtimes', () => {
     expect(clientDispose).toHaveBeenCalledTimes(1);
     expect(workerDispose).toHaveBeenCalledTimes(1);
     expect(workbench.getState().mode).toBe('edit');
+  });
+
+  it('exposes run.debug on the built-in pure electrical controller and disconnects on dispose', async () => {
+    const modelIR = await compileDDL(`
+device DebugChip() {
+  memory code[16];
+  memory ram[16];
+  state pc: number = 0;
+  state r0: number = 0;
+}
+`);
+    const modelSource = 'debug-chip-model';
+    const manifest: UnifiedDeviceManifest = {
+      publisher: 'demo',
+      name: 'debug-chip',
+      version: '1.0.0',
+      engines: { mica: '^1.0.0' },
+      displayName: 'Debug Chip',
+      designatorPrefix: 'U',
+      properties: {},
+      pins: {},
+      model: {
+        entry: 'model.js',
+        debug: {
+          kind: 'machine',
+          architecture: 'arm-cortex-m4',
+          chip: 'debug-chip',
+          endianness: 'little',
+          addressBits: 32,
+          addressSpaces: [
+            { id: 'code', title: 'Code', start: 0, size: 16, default: true },
+            { id: 'ram', title: 'RAM', start: 0x2000_0000, size: 16, default: false },
+          ],
+          exceptionFilters: [],
+          capabilities: {
+            breakpoints: true,
+            stepInstruction: true,
+            exceptionBreakpoints: false,
+            disassembly: false,
+          },
+        },
+      },
+    };
+    const { pkg, lock } = await (async () => {
+      const manifestJson = JSON.stringify(manifest);
+      const files: Record<string, Uint8Array> = {
+        'package.json': new TextEncoder().encode(manifestJson),
+        'model.js': new TextEncoder().encode(modelSource),
+      };
+      const table: Record<string, { size: number; integrity: string }> = {
+        'package.json': {
+          size: files['package.json']!.length,
+          integrity: await sha256(manifestJson),
+        },
+        'model.js': { size: files['model.js']!.length, integrity: await sha256(modelSource) },
+      };
+      const integrity = await sha256(
+        canonicalJson({ id: 'demo:debug-chip', version: manifest.version, files: table }),
+      );
+      const l = { id: 'demo:debug-chip', version: manifest.version, integrity };
+      return {
+        lock: l,
+        pkg: {
+          lock: l,
+          files: table,
+          async read(path: string) {
+            return files[path]!.slice();
+          },
+        } satisfies PackageFiles,
+      };
+    })();
+    const registry: DeviceRegistry = {
+      async open(req) {
+        if (req.id !== 'demo:debug-chip') throw new Error(`Unknown ${req.id}`);
+        return pkg;
+      },
+    };
+    const controller = createScene3DElectricalController({
+      registry,
+      workers: {
+        createSimulationWorker: () =>
+          createFakeSimulationWorker(async (code) => {
+            if (code === modelSource) {
+              return {
+                model: modelIR,
+                create: (ctx: {
+                  attachJit: (spec: unknown) => void;
+                  loadBytes: (space: string, data: Uint8Array) => void;
+                  debug: {
+                    getJitController: (id: string) => {
+                      readonly halted: boolean;
+                      halt: () => void;
+                      resume: () => void;
+                      setBreakpoints: (bps: ReadonlySet<number>) => void;
+                      armStep: (m: 'continue' | 'instruction') => void;
+                    };
+                    readState: (name: string) => number | boolean;
+                    readMemory: (space: string, off: number, len: number) => Uint8Array;
+                  };
+                }) => {
+                  const dbg = ctx.debug;
+                  ctx.attachJit({
+                    entry: 'cpu',
+                    code: 'code',
+                    pc: 'pc',
+                    translate(
+                      input: { readonly pc: number },
+                      builder: {
+                        instruction: (
+                          meta: { readonly pc: number; readonly nextPc: number },
+                          fn: (body: {
+                            writeState: (k: string, v: number) => void;
+                            store8: (m: string, off: number, v: number) => void;
+                            elapse: (ps: number) => void;
+                          }) => void,
+                        ) => void;
+                        finish: () => unknown;
+                      },
+                    ) {
+                      const pc = input.pc;
+                      builder.instruction({ pc, nextPc: pc === 0 ? 2 : 0 }, (body) => {
+                        body.writeState('r0', pc === 0 ? 42 : 99);
+                        body.store8('ram', 0, pc === 0 ? 0xaa : 0xbb);
+                        body.elapse(1_000_000);
+                      });
+                      return builder.finish();
+                    },
+                  });
+                  ctx.loadBytes('code', new Uint8Array(16));
+                  const jc = dbg.getJitController('cpu');
+                  return {
+                    methods: {},
+                    sync() {},
+                    dispose() {},
+                    debug: {
+                      describeRegisters: () => [
+                        {
+                          id: 'core',
+                          title: 'Core',
+                          registers: [{ id: 'r0', name: 'R0', bits: 32, role: 'general' }],
+                        },
+                      ],
+                      setBreakpoints: (
+                        bps: readonly { id: string; address: number; addressSpace?: string }[],
+                      ) => {
+                        const set = new Set<number>(bps.map((b) => b.address));
+                        jc.setBreakpoints(set);
+                        return bps.map((b) => ({
+                          id: b.id,
+                          verified: true,
+                          address: b.address,
+                          addressSpace: 'code',
+                        }));
+                      },
+                      setExceptionBreakpoints: () => {},
+                      halt: () => jc.halt(),
+                      resume: () => jc.resume(),
+                      getExecutionState: () => ({
+                        pc: Number(dbg.readState('pc')),
+                        halted: jc.halted,
+                        inIsr: false,
+                      }),
+                      readRegisters: () => ({ r0: Number(dbg.readState('r0')) }),
+                      readMemory: (space: string, address: number, length: number) =>
+                        dbg.readMemory(
+                          space,
+                          space === 'ram' ? address - 0x2000_0000 : address,
+                          length,
+                        ),
+                      disassemble: () => [],
+                      armStep: (m: 'continue' | 'instruction') => jc.armStep(m),
+                    },
+                  };
+                },
+              };
+            }
+            throw new Error('Unexpected module');
+          }, cleanups),
+      },
+    });
+    cleanups.push(() => controller.dispose());
+
+    const doc: Scene3DDocument = {
+      version: 2,
+      dependencies: { 'demo:debug-chip': { version: lock.version, integrity: lock.integrity } },
+      instances: [{ id: CHIP_ID, device: 'demo:debug-chip', pose: IDENTITY }],
+      mounts: [],
+      connections: [],
+    };
+    const placements = new Map<string, View3DPlacement>([
+      [
+        CHIP_ID,
+        {
+          instanceId: CHIP_ID,
+          pose: IDENTITY,
+          mount: undefined,
+          bodies: [],
+          colliders: [],
+          joints: [],
+          actuators: [],
+          connectors: [],
+          contacts: [],
+          snapSurfaces: [],
+          sampleRays: [],
+          imus: [],
+          encoders: [],
+          contactSensors: [],
+        },
+      ],
+    ]);
+
+    const run = await controller.startRun(doc, placements, new Map());
+    expect(run.debug).toBeDefined();
+    expect(run.debug!.getTargets()).toHaveLength(1);
+
+    const stops: unknown[] = [];
+    const targetChanges: Array<readonly unknown[]> = [];
+    run.debug!.onDidStop((e) => stops.push(e));
+    run.debug!.onDidChangeTargets((t) => targetChanges.push(t));
+
+    await run.debug!.setBreakpoints(CHIP_ID, [{ id: 'bp-2', address: 2, addressSpace: 'code' }]);
+    await run.activate?.();
+    await vi.waitFor(() => expect(stops.length).toBeGreaterThanOrEqual(1));
+    expect(await run.debug!.getExecutionState(CHIP_ID)).toMatchObject({ halted: true, pc: 2 });
+    expect(await run.debug!.readRegisters(CHIP_ID)).toEqual({ r0: 42 });
+    expect((await run.debug!.readMemory(CHIP_ID, 'ram', 0x2000_0000, 1))[0]).toBe(0xaa);
+
+    await run.dispose();
+    expect(targetChanges.at(-1)).toEqual([]);
+    await expect(run.debug!.readRegisters(CHIP_ID)).rejects.toMatchObject({
+      code: 'debug/disconnected',
+    });
   });
 });

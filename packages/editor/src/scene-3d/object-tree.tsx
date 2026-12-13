@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import type { Scene3DDocument, Scene3DPath } from '@mica-js/document/scene-3d';
+import type { DebugStopEvent } from '@mica-js/sdk/fused';
 import { Icon } from '../workbench/parts/activity-bar';
 import { pathKindLabel } from './path-panel';
 
@@ -7,6 +8,7 @@ export function ObjectTree({
   document,
   selected,
   selectedPathId,
+  haltedInstances,
   label,
   select,
   selectPath,
@@ -15,6 +17,7 @@ export function ObjectTree({
   readonly document: Scene3DDocument;
   readonly selected: string | undefined;
   readonly selectedPathId?: string | undefined;
+  readonly haltedInstances?: ReadonlyMap<string, DebugStopEvent> | undefined;
   readonly label: (id: string) => string;
   readonly select: (id: string) => void;
   readonly selectPath?: ((id: string) => void) | undefined;
@@ -41,6 +44,12 @@ export function ObjectTree({
           >
             <Icon name="circuit-board" />
             {name}
+            {haltedInstances?.has(id) && (
+              <span className="mica-scene3d-halted-badge" title="内核已暂停">
+                <Icon name="debug-pause" />
+                已暂停
+              </span>
+            )}
           </button>
         }
       >

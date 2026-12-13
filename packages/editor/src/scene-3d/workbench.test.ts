@@ -977,4 +977,130 @@ describe('Scene3DWorkbench regression suite', () => {
     cleanups.push(() => wbLocked.dispose());
     expect(wbLocked.getDocument().dependencies['demo:chassis']?.version).toBe('1.0.0');
   });
+
+  it('attaches workbench.debug on simulation.start, forwards events, and disconnects on stop/dispose', async () => {
+    const descriptor = {
+      instanceId: BOARD_ID,
+      designator: 'U1',
+      deviceId: 'demo:board',
+      kind: 'machine' as const,
+      architecture: 'arm-cortex-m4',
+      endianness: 'little' as const,
+      addressBits: 32 as const,
+      addressSpaces: [{ id: 'code', title: 'Code', start: 0, size: 64, default: true }],
+      exceptionFilters: [],
+      capabilities: {
+        breakpoints: true,
+        stepInstruction: true,
+        exceptionBreakpoints: false,
+        disassembly: false,
+      },
+      registerGroups: [],
+    };
+    const targetsEmitter = new Emitter<readonly (typeof descriptor)[]>();
+    const stopEmitter = new Emitter<{
+      readonly instanceId: string;
+      readonly reason: 'pause';
+      readonly simTime: TimePs;
+    }>();
+    const continueEmitter = new Emitter<{
+      readonly instanceId: string;
+      readonly simTime: TimePs;
+    }>();
+    let resolvePendingStep!: (value: {
+      readonly outcome: 'waiting';
+      readonly simTime: TimePs;
+    }) => void;
+    const pendingStep = new Promise<{ readonly outcome: 'waiting'; readonly simTime: TimePs }>(
+      (resolve) => {
+        resolvePendingStep = resolve;
+      },
+    );
+
+    const hostEl = createHostElement();
+    const { host, document, registry, loadModule, fakeWorklet } = await (async () => {
+      const harness = await createTestHarness();
+      harness.workbench.dispose();
+      return {
+        host: hostEl.host,
+        document: harness.document,
+        registry: harness.registry,
+        loadModule: async (source: Uint8Array) =>
+          import(
+            `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+          ) as Promise<View3DModule>,
+        fakeWorklet: harness.fakeWorklet,
+      };
+    })();
+    const workbench = await createScene3DWorkbench(host, {
+      document,
+      registry,
+      loadModule,
+      startRun: async () => ({
+        getModel: () => undefined,
+        debug: {
+          getTargets: () => [descriptor],
+          onDidChangeTargets: targetsEmitter.event,
+          onDidStop: stopEmitter.event,
+          onDidContinue: continueEmitter.event,
+          setBreakpoints: async () => [],
+          setExceptionBreakpoints: async () => undefined,
+          pause: async (instanceId) => ({ instanceId, reason: 'pause', simTime: timePs(0) }),
+          continue: async () => undefined,
+          stepInstruction: () => pendingStep as never,
+          reset: async () => undefined,
+          getExecutionState: async () => ({ pc: 0, halted: false, inIsr: false }),
+          readRegisters: async () => ({}),
+          readMemory: async () => new Uint8Array(),
+          disassemble: async () => [],
+        },
+        dispose: async () => undefined,
+      }),
+    });
+    cleanups.push(() => {
+      workbench.dispose();
+      fakeWorklet.dispose();
+      targetsEmitter.dispose();
+      stopEmitter.dispose();
+      continueEmitter.dispose();
+    });
+
+    const targetEvents: Array<readonly unknown[]> = [];
+    const stops: unknown[] = [];
+    const continues: unknown[] = [];
+    workbench.debug.onDidChangeTargets((targets) => targetEvents.push(targets));
+    workbench.debug.onDidStop((event) => stops.push(event));
+    workbench.debug.onDidContinue((event) => continues.push(event));
+
+    expect(workbench.debug.getTargets()).toEqual([]);
+    await expect(workbench.debug.pause(BOARD_ID)).rejects.toMatchObject({
+      code: 'debug/unavailable-state',
+    });
+
+    await workbench.executeCommand('simulation.start');
+    expect(workbench.debug.getTargets()).toEqual([descriptor]);
+    expect(targetEvents.at(-1)).toEqual([descriptor]);
+
+    stopEmitter.fire({ instanceId: BOARD_ID, reason: 'pause', simTime: timePs(10) });
+    continueEmitter.fire({ instanceId: BOARD_ID, simTime: timePs(20) });
+    expect(stops).toEqual([{ instanceId: BOARD_ID, reason: 'pause', simTime: 10 }]);
+    expect(continues).toEqual([{ instanceId: BOARD_ID, simTime: 20 }]);
+
+    const inFlight = expect(workbench.debug.stepInstruction(BOARD_ID)).rejects.toMatchObject({
+      code: 'debug/disconnected',
+    });
+    await workbench.executeCommand('simulation.stop');
+    await inFlight;
+    expect(workbench.debug.getTargets()).toEqual([]);
+    expect(targetEvents.at(-1)).toEqual([]);
+
+    await workbench.executeCommand('simulation.start');
+    expect(workbench.debug.getTargets()).toEqual([descriptor]);
+    resolvePendingStep({ outcome: 'waiting', simTime: timePs(0) });
+    workbench.dispose();
+    expect(targetEvents.at(-1)).toEqual([]);
+    await expect(workbench.debug.pause(BOARD_ID)).rejects.toMatchObject({
+      code: 'debug/disconnected',
+    });
+  });
 });

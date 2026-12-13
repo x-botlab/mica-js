@@ -22,7 +22,13 @@ import type {
   Scene3DPose,
   Scene3DWaypoint,
 } from '@mica-js/document/scene-3d';
-import type { DiskReader, DiskWriter, ModelEvent, ResourceResolver } from '@mica-js/sdk/fused';
+import type {
+  DebugStopEvent,
+  DiskReader,
+  DiskWriter,
+  ModelEvent,
+  ResourceResolver,
+} from '@mica-js/sdk/fused';
 import {
   openDevicePackage,
   resolveCompatibleDeviceLock,
@@ -50,6 +56,7 @@ import { OperationGuide } from '../workbench/operation-guide.js';
 import { sceneGuideChapters } from './operation-guide';
 import { SceneSidebar, useScenePanelLayout } from './scene-sidebar';
 import { createContextKeyService } from '../workbench/context';
+import { createWorkbenchDebugBridge } from '../workbench/debug';
 import { ContributionRegistry } from '../workbench/contributions/registry';
 import type {
   AccessDecision,
@@ -423,6 +430,7 @@ export async function createScene3DWorkbench(
   let document = session.document;
   let activeRun: Scene3DRun | undefined;
   const runSubscriptions = new DisposableStore();
+  const debugBridge = createWorkbenchDebugBridge();
   let timeLimit: Scene3DWorkbenchState['timeLimit'];
   let debugTelemetryWanted = false;
   let electricalProbeWanted = false;
@@ -654,6 +662,7 @@ export async function createScene3DWorkbench(
     timeLimit = undefined;
     audioHost.suspend();
     runSubscriptions.clear();
+    debugBridge.detach();
     physicsSink?.(undefined);
     electricalSink?.(undefined);
     sensorDebugSink?.(undefined);
@@ -683,6 +692,9 @@ export async function createScene3DWorkbench(
       paused = false;
       activeRun.setTimeScale?.(timeScale);
       await activeRun.reset();
+      if (activeRun.debug !== undefined) {
+        debugBridge.attach({ debug: activeRun.debug });
+      }
       await session.restartRun((id) => activeRun?.getModel(id));
       audioHost.resume();
       publishState();
@@ -767,6 +779,11 @@ export async function createScene3DWorkbench(
     runSubscriptions.clear();
     activeRun = next;
     paused = false;
+    if (next.debug !== undefined) {
+      debugBridge.attach({ debug: next.debug });
+    } else {
+      debugBridge.detach();
+    }
     const { maxVirtualTimePs } = next;
     timeLimit = maxVirtualTimePs === undefined ? undefined : { maxVirtualTimePs, phase: 'normal' };
     next.setTimeScale?.(timeScale);
@@ -1217,6 +1234,7 @@ export async function createScene3DWorkbench(
 
   const workbench: Scene3DWorkbench = {
     contextKeys,
+    debug: debugBridge.service,
     onDidChangeContent: contentChanged.event,
     onDidChangeSelection: selectionChanged.event,
     onDidChangeState: stateChanged.event,
@@ -1269,6 +1287,7 @@ export async function createScene3DWorkbench(
       defaultAccessChanged.dispose();
       subscription.dispose();
       runSubscriptions.dispose();
+      debugBridge.dispose();
       contentChanged.dispose();
       selectionChanged.dispose();
       stateChanged.dispose();
@@ -1389,6 +1408,7 @@ export async function createScene3DWorkbench(
       context={context}
       htmlViews={htmlViews}
       controls={{
+        debug: debugBridge.service,
         getState,
         onDidChangeState: stateChanged.event,
         getTheme: () => currentTheme,
@@ -1481,7 +1501,10 @@ function Workbench({
   readonly registry: ContributionRegistry<Scene3DWorkbenchExtensionContext>;
   readonly context: Scene3DWorkbenchExtensionContext;
   readonly htmlViews: IHtmlViewHost | undefined;
-  readonly controls: Pick<Scene3DWorkbench, 'getState' | 'onDidChangeState' | 'getTheme'> & {
+  readonly controls: Pick<
+    Scene3DWorkbench,
+    'getState' | 'onDidChangeState' | 'getTheme' | 'debug'
+  > & {
     onDidChangeTheme: Event<void>;
     perform(operation: () => Promise<void>): Promise<void>;
     pause(): Promise<void>;
@@ -1533,6 +1556,9 @@ function Workbench({
   const [livePinsExpanded, setLivePinsExpanded] = useState(false);
   const [electricalSnapshot, setElectricalSnapshot] = useState<Scene3DElectricalSnapshot>();
   const [livePose, setLivePose] = useState<Scene3DPose>();
+  const [haltedInstances, setHaltedInstances] = useState<ReadonlyMap<string, DebugStopEvent>>(
+    () => new Map(),
+  );
   const [debugLayers, setDebugLayers] = useState<DebugOverlayLayers>({
     contacts: true,
     colliders: true,
@@ -1600,6 +1626,40 @@ function Workbench({
     const sub = htmlViews.onDidChange(() => setHtmlViewVersion((n) => n + 1));
     return () => sub.dispose();
   }, [htmlViews]);
+  useEffect(() => {
+    const subStop = controls.debug.onDidStop((event) => {
+      setHaltedInstances((prev) => {
+        const next = new Map(prev);
+        next.set(event.instanceId, event);
+        return next;
+      });
+    });
+    const subContinue = controls.debug.onDidContinue((event) => {
+      setHaltedInstances((prev) => {
+        if (!prev.has(event.instanceId)) return prev;
+        const next = new Map(prev);
+        next.delete(event.instanceId);
+        return next;
+      });
+    });
+    const subTargets = controls.debug.onDidChangeTargets((targets) => {
+      setHaltedInstances((prev) => {
+        if (prev.size === 0) return prev;
+        if (targets.length === 0) return new Map();
+        const active = new Set(targets.map((target) => target.instanceId));
+        const next = new Map<string, DebugStopEvent>();
+        for (const [id, ev] of prev) {
+          if (active.has(id)) next.set(id, ev);
+        }
+        return next.size === prev.size ? prev : next;
+      });
+    });
+    return () => {
+      subStop.dispose();
+      subContinue.dispose();
+      subTargets.dispose();
+    };
+  }, [controls.debug]);
   const state = useSyncExternalStore((notify) => {
     const sub = controls.onDidChangeState(notify);
     return () => sub.dispose();
@@ -2916,9 +2976,15 @@ function Workbench({
     pinStateMap,
   ]);
 
+  const haltedInstanceIds = useMemo(() => new Set(haltedInstances.keys()), [haltedInstances]);
+
   useLayoutEffect(() => {
     viewport.current?.setElectricalOverlay(electricalOverlay);
   }, [electricalOverlay, scene]);
+
+  useLayoutEffect(() => {
+    viewport.current?.setHaltedInstances(running ? haltedInstanceIds : new Set());
+  }, [running, haltedInstanceIds, scene]);
 
   const calloutPoint = hoverControlCallout ?? hoverContact ?? hoverWireCallout;
   const callout =
@@ -3234,6 +3300,7 @@ function Workbench({
               scene={scene}
               pinStateMap={pinStateMap}
               faultInstanceIds={faultInstanceIds}
+              haltedInstances={haltedInstances}
               label={label}
             />
           )}
@@ -3793,6 +3860,7 @@ function Workbench({
                     document={document}
                     selected={activeId}
                     selectedPathId={activePath?.id}
+                    haltedInstances={running ? haltedInstances : undefined}
                     label={label}
                     select={select}
                     selectPath={selectPath}

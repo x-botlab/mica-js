@@ -198,6 +198,7 @@ export async function startScene3DPhysicsRun(
 
   return {
     getModel: (id) => client.getModel(id),
+    debug: client.debug,
     bodyOrder: client.bodyOrder,
     maxVirtualTimePs,
     onDidPoseFrame: client.onDidPoseFrame,

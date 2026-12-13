@@ -11,8 +11,12 @@ import { loggerService } from '@mica-js/core/logging';
 import type { DeviceRegistry, UnifiedDeviceManifest } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
 import type {
+  DebugContinueEvent,
+  DebugStopEvent,
+  DebugTargetDescriptor,
   DiskReader,
   DiskWriter,
+  IWorkbenchDebugService,
   ProgramSources,
   ResourceResolver,
   RuntimeDiagnostic,
@@ -37,8 +41,10 @@ import {
   type IFusedStartupSample,
 } from '../workbench/runtime/observability';
 import {
+  fusedDebugService,
   fusedSimulationService,
   type FusedSimulationPacing,
+  type IFusedDebugService,
   type IFusedDeviceStateImage,
   type IFusedModelEventWire,
   type IFusedSessionState,
@@ -48,6 +54,7 @@ import {
   FusedBridgeError,
   mapWireFailure,
   messageOf,
+  transferDebugResult,
   transferDeviceState,
 } from '../workbench/runtime/wire';
 import type { Scene3DRun } from './types';
@@ -102,6 +109,7 @@ interface WorkerConnection {
   readonly worker: IFusedWorker;
   readonly rpc: RpcEndpoint;
   readonly simulation: RpcProxy<IFusedSimulationService>;
+  readonly debug: RpcProxy<IFusedDebugService>;
   dispose(reason: string): Promise<void>;
 }
 
@@ -133,6 +141,9 @@ export function createScene3DElectricalController(
   let activeStateListener:
     ((next: IFusedSessionState, boot?: IFusedBootCompletion) => void) | undefined;
   let activeModelEventListener: ((event: IFusedModelEventWire) => void) | undefined;
+  let activeDebugTargetsListener: ((targets: readonly DebugTargetDescriptor[]) => void) | undefined;
+  let activeDebugStopListener: ((event: DebugStopEvent) => void) | undefined;
+  let activeDebugContinueListener: ((event: DebugContinueEvent) => void) | undefined;
   let disposed = false;
 
   function ids() {
@@ -300,6 +311,9 @@ export function createScene3DElectricalController(
       const simulation = rpc.getProxy(fusedSimulationService, {
         transfer: transferDeviceState,
       });
+      const debug = rpc.getProxy(fusedDebugService, {
+        transfer: transferDebugResult,
+      });
       subscriptions.push(
         simulation.onDidReportDiagnostic((entry) => {
           activeDiagnosticListener?.(entry);
@@ -315,6 +329,15 @@ export function createScene3DElectricalController(
         simulation.onDidModelEvent((event) => {
           activeModelEventListener?.(event);
         }),
+        debug.onDidChangeTargets((targets) => {
+          activeDebugTargetsListener?.(targets);
+        }),
+        debug.onDidStop((event) => {
+          activeDebugStopListener?.(event);
+        }),
+        debug.onDidContinue((event) => {
+          activeDebugContinueListener?.(event);
+        }),
       );
 
       const ownedRpc = rpc;
@@ -323,6 +346,7 @@ export function createScene3DElectricalController(
         worker,
         rpc: ownedRpc,
         simulation,
+        debug,
         dispose(reason: string) {
           return (connDisposal ??= (async () => {
             for (const stop of subscriptions.splice(0)) {
@@ -491,6 +515,11 @@ export function createScene3DElectricalController(
         options.onTimeLimitReached?.(reachedLimit);
       }
 
+      let currentDebugTargets: readonly DebugTargetDescriptor[] = [];
+      const debugTargetsEmitter = new Emitter<readonly DebugTargetDescriptor[]>();
+      const debugStopEmitter = new Emitter<DebugStopEvent>();
+      const debugContinueEmitter = new Emitter<DebugContinueEvent>();
+
       try {
         if (options.writeDisk !== undefined) {
           await mapWireFailure(() => conn.simulation.dispose());
@@ -540,6 +569,20 @@ export function createScene3DElectricalController(
           }
         };
 
+        activeDebugTargetsListener = (targets) => {
+          if (activeRunToken !== runToken || runDisposed) return;
+          currentDebugTargets = targets;
+          debugTargetsEmitter.fire(targets);
+        };
+        activeDebugStopListener = (event) => {
+          if (activeRunToken !== runToken || runDisposed) return;
+          debugStopEmitter.fire(event);
+        };
+        activeDebugContinueListener = (event) => {
+          if (activeRunToken !== runToken || runDisposed) return;
+          debugContinueEmitter.fire(event);
+        };
+
         const loaded = await mapWireFailure(() =>
           conn.simulation.load({
             document: assembled.document,
@@ -566,15 +609,56 @@ export function createScene3DElectricalController(
           activeRunToken = undefined;
           activeModelEventListener = undefined;
           activeStateListener = undefined;
+          activeDebugTargetsListener = undefined;
+          activeDebugStopListener = undefined;
+          activeDebugContinueListener = undefined;
         }
         rollbackState?.();
         deviceState?.dispose();
         modelRouter.dispose();
         simTimeEmitter.dispose();
         limitEmitter.dispose();
+        debugTargetsEmitter.dispose();
+        debugStopEmitter.dispose();
+        debugContinueEmitter.dispose();
         if (startup === startupAttempt) finishStartup('failure', cause);
         throw cause;
       }
+
+      const callDebug = <T>(call: () => Promise<T>): Promise<T> => {
+        if (disposed || runDisposed || activeRunToken !== runToken) {
+          return Promise.reject(
+            new FusedBridgeError('debug/disconnected', 'The Scene3D electrical run is disposed.'),
+          );
+        }
+        return mapWireFailure(call);
+      };
+
+      const runDebugService: IWorkbenchDebugService = Object.freeze<IWorkbenchDebugService>({
+        getTargets: () =>
+          disposed || runDisposed || activeRunToken !== runToken ? [] : currentDebugTargets,
+        onDidChangeTargets: debugTargetsEmitter.event,
+        onDidStop: debugStopEmitter.event,
+        onDidContinue: debugContinueEmitter.event,
+        setBreakpoints: (instanceId, breakpoints) =>
+          callDebug(() => conn.debug.setBreakpoints(instanceId, breakpoints)),
+        setExceptionBreakpoints: (instanceId, filters) =>
+          callDebug(() => conn.debug.setExceptionBreakpoints(instanceId, filters)),
+        pause: (instanceId) => callDebug(() => conn.debug.pause(instanceId)),
+        continue: (instanceId) => callDebug(() => conn.debug.continue(instanceId)),
+        stepInstruction: (instanceId, stepOptions) =>
+          callDebug(() => conn.debug.stepInstruction(instanceId, stepOptions)),
+        reset: (instanceId, resetOptions) =>
+          callDebug(() => conn.debug.reset(instanceId, resetOptions)),
+        getExecutionState: (instanceId) =>
+          callDebug(() => conn.debug.getExecutionState(instanceId)),
+        readRegisters: (instanceId, groupId) =>
+          callDebug(() => conn.debug.readRegisters(instanceId, groupId)),
+        readMemory: (instanceId, addressSpace, address, length) =>
+          callDebug(() => conn.debug.readMemory(instanceId, addressSpace, address, length)),
+        disassemble: (instanceId, address, count) =>
+          callDebug(() => conn.debug.disassemble(instanceId, address, count)),
+      });
 
       let activationPromise: Promise<void> | undefined;
       let runDisposal: Promise<void> | undefined;
@@ -590,6 +674,7 @@ export function createScene3DElectricalController(
 
       return {
         getModel: (instanceId) => models.get(instanceId),
+        debug: runDebugService,
         maxVirtualTimePs,
         onDidChangeSimTime: simTimeEmitter.event,
         onDidReachTimeLimit(listener, thisArgs, disposables) {
@@ -678,6 +763,13 @@ export function createScene3DElectricalController(
               activeModelEventListener = undefined;
               activeStateListener = undefined;
               activeDiagnosticListener = undefined;
+              activeDebugTargetsListener = undefined;
+              activeDebugStopListener = undefined;
+              activeDebugContinueListener = undefined;
+            }
+            if (currentDebugTargets.length > 0) {
+              currentDebugTargets = [];
+              debugTargetsEmitter.fire([]);
             }
             try {
               if (deviceState !== undefined) {
@@ -690,6 +782,9 @@ export function createScene3DElectricalController(
               modelRouter.dispose();
               simTimeEmitter.dispose();
               limitEmitter.dispose();
+              debugTargetsEmitter.dispose();
+              debugStopEmitter.dispose();
+              debugContinueEmitter.dispose();
             }
           })());
         },
@@ -704,6 +799,9 @@ export function createScene3DElectricalController(
       activeModelEventListener = undefined;
       activeStateListener = undefined;
       activeDiagnosticListener = undefined;
+      activeDebugTargetsListener = undefined;
+      activeDebugStopListener = undefined;
+      activeDebugContinueListener = undefined;
       finishStartup('cancelled');
       await resetWorker('scene-3d electrical controller disposed');
     },

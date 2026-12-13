@@ -449,6 +449,10 @@
   color: #ff6b81 !important;
   font-weight: 600;
 }
+.mica-scene3d-callout-halted {
+  color: #f59e0b !important;
+  font-weight: 600;
+}
 .mica-scene3d-pin-toggle {
   display: flex;
   align-items: center;
@@ -681,6 +685,20 @@
   display: block;
   padding: 4px 8px;
   color: var(--mica-muted);
+}
+.mica-scene3d-halted-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-inline-start: auto;
+  padding: 1px 6px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #f59e0b;
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
 }
 .mica-scene3d-name {
   display: grid;
