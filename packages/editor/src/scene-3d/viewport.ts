@@ -37,7 +37,9 @@ import {
   perspectiveDistanceFromOrthoHeight,
   sameConnections,
   sameContact,
+  selectMarqueeInstances,
   snapPathCursorPoint,
+  type ScreenRect,
 } from './viewport-utils';
 import type {
   ResolvedScene3DGroundConfig,
@@ -128,7 +130,8 @@ const PERSPECTIVE_DIRECTION = new Vector3(1, 0.27, 1).normalize();
 export function createViewport(
   host: HTMLElement,
   actions: {
-    select(id: string | undefined): void;
+    select(id: string | undefined, additive?: boolean): void;
+    selectMany?(ids: readonly string[]): void;
     transform(
       id: string,
       pose: Scene3DPose,
@@ -212,6 +215,11 @@ export function createViewport(
   scene.add(handles.getHelper());
   const highlight = new Box3Helper(new Box3(), accent || '#eeeeee');
   scene.add(highlight);
+  const multiHighlights: Box3Helper[] = [];
+  const marqueeBox = document.createElement('div');
+  marqueeBox.className = 'mica-scene3d-marquee';
+  marqueeBox.hidden = true;
+  host.append(marqueeBox);
   const uprightBox = new Box3Helper(new Box3(), 0x4ade80);
   const uprightArrow = new ArrowHelper(new Vector3(0, 1, 0), undefined, 32, 0x4ade80, 10, 7);
   scene.add(uprightBox, uprightArrow);
@@ -305,6 +313,7 @@ export function createViewport(
   let debugVersion = -1;
   let debugConnections: readonly Scene3DConnection[] | undefined;
   let selection: string | undefined;
+  let selectedSet: ReadonlySet<string> = new Set();
   let tool: Scene3DTool | undefined = 'select';
   let view: Scene3DCamera = 'perspective';
   let frame = 0;
@@ -353,6 +362,14 @@ export function createViewport(
     | undefined;
   let pendingSnapEval:
     { readonly object: Object3D; readonly constrainAxis?: 'X' | 'Y' | 'Z' } | undefined;
+  let marquee:
+    | {
+        readonly pointerId: number;
+        readonly startLocal: { readonly x: number; readonly y: number };
+        currentLocal: { readonly x: number; readonly y: number };
+        moved: boolean;
+      }
+    | undefined;
   let surfaceDrag:
     | {
         readonly id: string;
@@ -486,6 +503,24 @@ export function createViewport(
       }
     } else {
       highlight.visible = false;
+    }
+    let multiIdx = 0;
+    if (!runInteraction && ghost === undefined && displayed !== undefined && selectedSet.size > 1) {
+      for (const id of selectedSet) {
+        if (id === selection) continue;
+        let boxHelper = multiHighlights[multiIdx];
+        if (boxHelper === undefined) {
+          boxHelper = new Box3Helper(new Box3(), accent || '#eeeeee');
+          scene.add(boxHelper);
+          multiHighlights.push(boxHelper);
+        }
+        const empty = displayed.instanceBoundingBox(id, boxHelper.box, true).isEmpty();
+        boxHelper.visible = !empty;
+        if (!empty) multiIdx += 1;
+      }
+    }
+    for (let i = multiIdx; i < multiHighlights.length; i += 1) {
+      multiHighlights[i]!.visible = false;
     }
     const righting = lastPhysicsDebug?.frame?.rightingInstanceId;
     uprightBox.visible = uprightArrow.visible =
@@ -1062,12 +1097,21 @@ export function createViewport(
     actions.preview(hit?.kind);
     return hit?.pose;
   }
-  function setSelection(id: string | undefined, mode: Scene3DTool | undefined) {
-    if (selection === id && tool === mode) return;
+  function setSelection(
+    ids: string | readonly string[] | undefined,
+    mode: Scene3DTool | undefined,
+  ) {
+    const normalized = ids === undefined ? [] : typeof ids === 'string' ? [ids] : ids;
+    const primary = normalized[0];
+    const nextSet = new Set(normalized);
+    const sameSet =
+      nextSet.size === selectedSet.size && [...nextSet].every((id) => selectedSet.has(id));
+    if (selection === primary && sameSet && tool === mode) return;
     if (mode === undefined) cancelPointer();
-    selection = id;
+    selection = primary;
+    selectedSet = nextSet;
     tool = mode;
-    overlay?.setSelectedInstance(id);
+    overlay?.setSelectedInstance(primary);
     if (mode !== 'wire') {
       pending = undefined;
       draft.length = 0;
@@ -1523,10 +1567,117 @@ export function createViewport(
         }
       }
     }
+    if (
+      !dragging &&
+      tool === 'select' &&
+      !runInteraction &&
+      ghost === undefined &&
+      displayed !== undefined
+    ) {
+      const point = new Vector2(event.clientX, event.clientY);
+      pointRay(point);
+      const hit = picks.intersectObject(displayed.root, true)[0];
+      const pickedId = hit === undefined ? undefined : displayed.pick(hit.object);
+      const pathHit = pickedId === undefined ? pathsLayer.pickPath(picks) : undefined;
+      if (pickedId === undefined && pathHit === undefined) {
+        const local = pointerLocal(point);
+        marquee = {
+          pointerId: event.pointerId,
+          startLocal: local,
+          currentLocal: local,
+          moved: false,
+        };
+        canvas.setPointerCapture(event.pointerId);
+        clickStart = point;
+        return;
+      }
+    }
     if (!dragging) clickStart = new Vector2(event.clientX, event.clientY);
+  }
+  function projectInstanceScreenRect(id: string): ScreenRect | undefined {
+    if (displayed === undefined) return undefined;
+    const box = displayed.instanceBoundingBox(id, new Box3(), true);
+    if (box.isEmpty()) return undefined;
+    const width = Math.max(1, host.clientWidth);
+    const height = Math.max(1, host.clientHeight);
+    camera.updateMatrixWorld();
+    const corner = new Vector3();
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let visibleCorners = 0;
+    for (let ix = 0; ix < 2; ix += 1) {
+      for (let iy = 0; iy < 2; iy += 1) {
+        for (let iz = 0; iz < 2; iz += 1) {
+          corner.set(
+            ix === 0 ? box.min.x : box.max.x,
+            iy === 0 ? box.min.y : box.max.y,
+            iz === 0 ? box.min.z : box.max.z,
+          );
+          corner.project(camera);
+          if (corner.z > 1 || corner.z < -1) continue;
+          const sx = (corner.x * 0.5 + 0.5) * width;
+          const sy = (-corner.y * 0.5 + 0.5) * height;
+          minX = Math.min(minX, sx);
+          minY = Math.min(minY, sy);
+          maxX = Math.max(maxX, sx);
+          maxY = Math.max(maxY, sy);
+          visibleCorners += 1;
+        }
+      }
+    }
+    return visibleCorners === 0 ? undefined : { minX, minY, maxX, maxY };
+  }
+  function updateMarqueeOverlay() {
+    if (marquee === undefined || !marquee.moved) {
+      marqueeBox.hidden = true;
+      return;
+    }
+    const left = Math.min(marquee.startLocal.x, marquee.currentLocal.x);
+    const top = Math.min(marquee.startLocal.y, marquee.currentLocal.y);
+    const width = Math.abs(marquee.currentLocal.x - marquee.startLocal.x);
+    const height = Math.abs(marquee.currentLocal.y - marquee.startLocal.y);
+    marqueeBox.hidden = false;
+    marqueeBox.style.left = `${left}px`;
+    marqueeBox.style.top = `${top}px`;
+    marqueeBox.style.width = `${width}px`;
+    marqueeBox.style.height = `${height}px`;
   }
   function pointerUp(event: PointerEvent) {
     if (event.button !== 0) return;
+    if (marquee !== undefined) {
+      const m = marquee;
+      marquee = undefined;
+      marqueeBox.hidden = true;
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      orbit.enabled = true;
+      if (m.moved && displayed !== undefined) {
+        clickStart = undefined;
+        const rect: ScreenRect = {
+          minX: m.startLocal.x,
+          minY: m.startLocal.y,
+          maxX: m.currentLocal.x,
+          maxY: m.currentLocal.y,
+        };
+        const items = Array.from(displayed.placements.keys()).map((id) => ({
+          id,
+          bounds: projectInstanceScreenRect(id),
+        }));
+        const nextIds = selectMarqueeInstances(
+          items,
+          rect,
+          Array.from(selectedSet),
+          event.shiftKey,
+        );
+        if (actions.selectMany !== undefined) {
+          actions.selectMany(nextIds);
+        } else {
+          actions.select(nextIds[0]);
+        }
+        return;
+      }
+    }
     if (pathHandleDrag !== undefined) {
       const drag = pathHandleDrag;
       pathHandleDrag = undefined;
@@ -1698,7 +1849,7 @@ export function createViewport(
     const hit = picks.intersectObject(displayed.root, true)[0];
     const pickedId = hit === undefined ? undefined : displayed.pick(hit.object);
     if (pickedId !== undefined) {
-      actions.select(pickedId);
+      actions.select(pickedId, event.shiftKey);
       return;
     }
     const pathHit = pathsLayer.pickPath(picks);
@@ -1706,11 +1857,26 @@ export function createViewport(
       actions.selectPath(pathHit.pathId);
       return;
     }
-    actions.select(undefined);
+    if (!event.shiftKey) actions.select(undefined);
   }
   function pointerMove(event: PointerEvent) {
     if (wrenchDrag !== undefined && event.pointerId !== wrenchDrag.pointerId) return;
     pointer = new Vector2(event.clientX, event.clientY);
+    if (marquee !== undefined) {
+      marquee.currentLocal = pointerLocal(pointer);
+      if (
+        !marquee.moved &&
+        Math.hypot(
+          marquee.currentLocal.x - marquee.startLocal.x,
+          marquee.currentLocal.y - marquee.startLocal.y,
+        ) > 4
+      ) {
+        marquee.moved = true;
+        orbit.enabled = false;
+      }
+      updateMarqueeOverlay();
+      return;
+    }
     if (event.shiftKey !== snapShiftHeld) {
       snapShiftHeld = event.shiftKey;
       refreshActiveSnapDrag();
@@ -2012,6 +2178,13 @@ export function createViewport(
       wiring.clearWaypointPreview();
       invalidate();
     }
+    if (marquee !== undefined) {
+      const m = marquee;
+      marquee = undefined;
+      marqueeBox.hidden = true;
+      orbit.enabled = true;
+      if (canvas.hasPointerCapture(m.pointerId)) canvas.releasePointerCapture(m.pointerId);
+    }
     if (pathHandleDrag !== undefined) {
       pathHandleDrag = undefined;
       orbit.enabled = true;
@@ -2112,6 +2285,12 @@ export function createViewport(
       groundPlane.dispose();
       nebula.dispose();
       highlight.dispose();
+      for (const boxHelper of multiHighlights) {
+        boxHelper.removeFromParent();
+        boxHelper.dispose();
+      }
+      multiHighlights.length = 0;
+      marqueeBox.remove();
       uprightBox.dispose();
       uprightArrow.dispose();
       for (const marker of haltedMarkers) {

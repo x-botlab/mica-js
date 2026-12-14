@@ -101,9 +101,19 @@ import {
   resolveScene3DPhysics,
   SCENE_NAME_MAX_LENGTH,
   sceneNameProblem,
-  uniqueSceneName,
 } from '@mica-js/document/scene-3d';
-import { changeMount, getPose, relativePose, withPose } from './editing';
+import {
+  changeMount,
+  copySubtree,
+  getPose,
+  pasteSubtree,
+  relativePose,
+  removeInstanceProperty,
+  removeInstances,
+  rotateInstancesY,
+  withPose,
+  type Scene3DClipboardData,
+} from './editing';
 import { applyPose, IDENTITY_POSE, RenderScene } from './render-scene';
 import { createScene3DAudioHost } from './audio';
 import { FramePicker } from './frame-picker';
@@ -176,7 +186,9 @@ const READONLY_BLOCKED_COMMANDS = new Set<string>([
   'scene3d.attach',
   'scene3d.detach',
   'scene3d.setPose',
+  'scene3d.rotateSelection',
   'scene3d.setProperty',
+  'scene3d.removeProperty',
   'scene3d.rename',
   'scene3d.connect',
   'scene3d.disconnect',
@@ -186,6 +198,8 @@ const READONLY_BLOCKED_COMMANDS = new Set<string>([
   'scene3d.removeWaypoint',
   'scene3d.setWaypoints',
   'scene3d.resetRoute',
+  'scene3d.paste',
+  'scene3d.duplicate',
   'scene3d.delete',
   'scene3d.placeDevice',
   'scene3d.placeTemplate',
@@ -454,6 +468,7 @@ export async function createScene3DWorkbench(
   let followCamera = false;
   let currentTheme: IWorkbenchTheme = normalizeTheme(options.theme);
   let selectedIds: readonly string[] = Object.freeze([]);
+  let clipboard: Scene3DClipboardData | undefined;
   let activeContainer: string | undefined;
   let tool: Scene3DTool = 'select';
   let placing = false;
@@ -505,7 +520,7 @@ export async function createScene3DWorkbench(
   }
 
   function publishSelection(ids: readonly string[]) {
-    const next = Object.freeze(ids.length === 0 ? [] : [ids[0]!]);
+    const next = Object.freeze([...new Set(ids)]);
     if (next.length === selectedIds.length && next.every((id, index) => id === selectedIds[index]))
       return;
     selectedIds = next;
@@ -1093,6 +1108,18 @@ export async function createScene3DWorkbench(
       const { id, pose } = params as { readonly id: string; readonly pose: Scene3DPose };
       return perform(() => session.replaceDocument(withPose(session.document, id, pose)));
     },
+    'scene3d.rotateSelection': (params) => {
+      const { ids, deltaDeg } = params as {
+        readonly ids?: readonly string[];
+        readonly deltaDeg: number;
+      };
+      const targetIds = ids ?? selectedIds;
+      return perform(() =>
+        session.replaceDocument(
+          rotateInstancesY(session.document, targetIds, deltaDeg, session.renderScene),
+        ),
+      );
+    },
     'scene3d.setProperty': (params) => {
       const { instanceId, key, value } = params as {
         readonly instanceId: string;
@@ -1101,7 +1128,18 @@ export async function createScene3DWorkbench(
       };
       const instance = session.document.instances.find(({ id }) => id === instanceId);
       if (instance === undefined) throw new Error(`找不到器件 ${instanceId}`);
-      return session.setProperties(instanceId, { ...instance.properties, [key]: value });
+      return perform(() =>
+        session.setProperties(instanceId, { ...instance.properties, [key]: value }),
+      );
+    },
+    'scene3d.removeProperty': (params) => {
+      const { instanceId, name } = params as {
+        readonly instanceId: string;
+        readonly name: string;
+      };
+      return perform(() =>
+        session.replaceDocument(removeInstanceProperty(session.document, instanceId, name)),
+      );
     },
     'scene3d.rename': (params) => {
       const { instanceId, name } = params as {
@@ -1241,6 +1279,53 @@ export async function createScene3DWorkbench(
     },
     'scene3d.select': (params) => {
       publishSelection((params as { readonly ids: readonly string[] }).ids);
+    },
+    'scene3d.copy': (params) => {
+      const ids = (params as { readonly ids?: readonly string[] } | undefined)?.ids ?? selectedIds;
+      const snapshot = copySubtree(session.document, ids, session.renderScene);
+      if (snapshot === undefined) {
+        clipboard = undefined;
+        return [];
+      }
+      clipboard = snapshot;
+      return snapshot.instances.map((inst) => inst.id);
+    },
+    'scene3d.paste': (params) => {
+      if (clipboard === undefined) return [];
+      const offsetMm = (params as { readonly offsetMm?: readonly [number, number] } | undefined)
+        ?.offsetMm;
+      const result = pasteSubtree(session.document, clipboard, {
+        ...(offsetMm === undefined ? {} : { offsetMm }),
+      });
+      return perform(() => session.replaceDocument(result.document)).then(() => {
+        publishSelection(result.pastedRootIds);
+        void handlers['scene3d.select']?.({ ids: selectedIds });
+        return result.pastedRootIds;
+      });
+    },
+    'scene3d.duplicate': (params) => {
+      const opts = params as
+        | { readonly ids?: readonly string[]; readonly offsetMm?: readonly [number, number] }
+        | undefined;
+      const snapshot = copySubtree(session.document, opts?.ids ?? selectedIds, session.renderScene);
+      if (snapshot === undefined) return [];
+      const result = pasteSubtree(session.document, snapshot, {
+        ...(opts?.offsetMm === undefined ? {} : { offsetMm: opts.offsetMm }),
+      });
+      return perform(() => session.replaceDocument(result.document)).then(() => {
+        publishSelection(result.pastedRootIds);
+        void handlers['scene3d.select']?.({ ids: selectedIds });
+        return result.pastedRootIds;
+      });
+    },
+    'scene3d.delete': (params) => {
+      const ids = (params as { readonly ids: readonly string[] }).ids;
+      return perform(() =>
+        session.replaceDocument(removeInstances(session.document, ids, session.renderScene)),
+      ).then(() => {
+        publishSelection([]);
+        void handlers['scene3d.select']?.({ ids: [] });
+      });
     },
     'scene3d.resetRoute': (params) => {
       const { id } = params as { readonly id: string };
@@ -1610,7 +1695,7 @@ function Workbench({
   };
   readonly setInvalidation: (callback: (() => void) | undefined) => void;
 }) {
-  const [selection, setSelection] = useState<string>();
+  const [selection, setSelection] = useState<readonly string[]>(() => []);
   const [tool, setTool] = useState<Scene3DTool>('select');
   const [runTool, setRunTool] = useState<RunTool>('select');
   const [livePinsExpanded, setLivePinsExpanded] = useState(false);
@@ -1899,20 +1984,28 @@ function Workbench({
     void controls.perform(operation).catch(report);
   }
 
-  function command(operation: () => Promise<void>) {
-    setError(undefined);
-    return controls.perform(operation).catch((cause: unknown) => {
-      report(cause);
-      throw cause;
-    });
-  }
-
-  function select(id: string | undefined) {
-    setSelection(id);
+  function select(id: string | undefined, additive = false) {
+    if (id === undefined) {
+      setSelection([]);
+    } else if (additive) {
+      setSelection((prev) =>
+        prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+      );
+    } else {
+      setSelection([id]);
+    }
     if (id !== undefined) setSelectedWire(undefined);
     setSelectedPathId(undefined);
     setDraftPose(undefined);
     if (id !== undefined && autoInspect) controls.openContainer('mica.inspector');
+  }
+
+  function selectMany(ids: readonly string[]) {
+    setSelection([...new Set(ids)]);
+    if (ids.length > 0) setSelectedWire(undefined);
+    setSelectedPathId(undefined);
+    setDraftPose(undefined);
+    if (ids.length > 0 && autoInspect) controls.openContainer('mica.inspector');
   }
 
   function hover(endpoint: Scene3DContactEndpoint | undefined, x: number, y: number) {
@@ -1944,7 +2037,7 @@ function Workbench({
   function selectPath(id: string | undefined) {
     setSelectedPathId(id);
     if (id !== undefined) {
-      setSelection(undefined);
+      setSelection([]);
       setSelectedWire(undefined);
       setPendingWire(undefined);
       setDraftPose(undefined);
@@ -2003,6 +2096,7 @@ function Workbench({
 
   const handlers = useRef({
     select,
+    selectMany,
     transform,
     place,
     wire,
@@ -2018,6 +2112,7 @@ function Workbench({
   });
   handlers.current = {
     select,
+    selectMany,
     transform,
     place,
     wire,
@@ -2112,7 +2207,8 @@ function Workbench({
       const value = createViewport(
         viewportHost.current,
         {
-          select: (id) => handlers.current.select(id),
+          select: (id, additive) => handlers.current.select(id, additive),
+          selectMany: (ids) => handlers.current.selectMany(ids),
           transform: (id, pose, commit, mountCommit) =>
             handlers.current.transform(id, pose, commit, mountCommit),
           endTransform: () => setDraftPose(undefined),
@@ -2188,8 +2284,14 @@ function Workbench({
     }
   }, [session, setInvalidation]);
 
-  const selected = document.instances.find(({ id }) => id === selection);
-  const activeId = selected?.id;
+  const validSelection = useMemo(() => {
+    const known = new Set(document.instances.map(({ id }) => id));
+    return selection.filter((id) => known.has(id));
+  }, [document.instances, selection]);
+  const selectedIdSet = useMemo(() => new Set(validSelection), [validSelection]);
+  const activeId = validSelection[0];
+  const selected =
+    activeId === undefined ? undefined : document.instances.find(({ id }) => id === activeId);
   const disabled = busy || running || readOnly;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
@@ -2267,8 +2369,8 @@ function Workbench({
   const viewportTool = running ? 'select' : followCamera ? undefined : readOnly ? 'select' : tool;
   useLayoutEffect(() => {
     viewport.current?.setScene(scene, document.connections, sceneStructure);
-    viewport.current?.setSelection(activeId, viewportTool);
-  }, [scene, sceneStructure, activeId, viewportTool, document.connections]);
+    viewport.current?.setSelection(validSelection, viewportTool);
+  }, [scene, sceneStructure, validSelection, viewportTool, document.connections]);
   useLayoutEffect(() => {
     viewport.current?.setWiring(pendingWire, selectedWire);
   }, [pendingWire, selectedWire, scene, sceneStructure]);
@@ -2366,7 +2468,7 @@ function Workbench({
       });
     }
     if (nextLocation === 'sidebar') {
-      setSelection(instanceId);
+      setSelection([instanceId]);
       setSelectedWire(undefined);
       controls.openContainer('mica.inspector');
     }
@@ -2404,7 +2506,7 @@ function Workbench({
       ),
     });
     if (location === 'sidebar') {
-      setSelection(instanceId);
+      setSelection([instanceId]);
       setSelectedWire(undefined);
       controls.openContainer('mica.inspector');
     }
@@ -2730,52 +2832,24 @@ function Workbench({
     });
   }
 
-  function duplicate(id: string) {
-    action(() => applyDuplicate(id));
+  function duplicateSelection(ids: readonly string[] = validSelection) {
+    if (ids.length === 0) return;
+    setError(undefined);
+    void controls.runCommand('scene3d.duplicate', { ids }).catch((cause: unknown) => report(cause));
   }
 
-  async function applyDuplicate(id: string) {
-    const original = document.instances.find((instance) => instance.id === id);
-    if (original === undefined) throw new Error(`找不到器件 ${id}`);
-    const copy = crypto.randomUUID();
-    const world = relativePose(scene, id);
-    const [x, y, z] = world.positionMm;
-    const taken = new Set(
-      document.instances.flatMap(({ name }) => (name === undefined ? [] : [name])),
-    );
-    const name = uniqueSceneName(
-      taken,
-      original.name ?? session.getManifest(id)?.displayName ?? id,
-    );
-    await session.replaceDocument({
-      ...document,
-      instances: [
-        ...document.instances,
-        { ...original, id: copy, name, pose: { ...world, positionMm: [x + 20, y, z] } },
-      ],
-    });
-    select(copy);
+  function removeSelection(ids: readonly string[] = validSelection) {
+    if (ids.length === 0) return;
+    setError(undefined);
+    void controls.runCommand('scene3d.delete', { ids }).catch((cause: unknown) => report(cause));
   }
 
-  function remove(id: string) {
-    action(() => applyRemove(id));
-  }
-
-  async function applyRemove(id: string) {
-    let candidate = document;
-    for (const { child, parent } of document.mounts) {
-      if (parent.instance === id)
-        candidate = changeMount(candidate, child, relativePose(scene, child));
-    }
-    await session.replaceDocument({
-      ...candidate,
-      instances: candidate.instances.filter((instance) => instance.id !== id),
-      mounts: candidate.mounts.filter(({ child }) => child !== id),
-      connections: candidate.connections.filter(
-        ({ from, to }) => from.instance !== id && to.instance !== id,
-      ),
-    });
-    select(undefined);
+  function rotateSelection(deltaDeg: number, ids: readonly string[] = validSelection) {
+    if (ids.length === 0) return;
+    setError(undefined);
+    void controls
+      .runCommand('scene3d.rotateSelection', { ids, deltaDeg })
+      .catch((cause: unknown) => report(cause));
   }
 
   function removeWire(id: string) {
@@ -2797,7 +2871,7 @@ function Workbench({
       setPendingWire(endpoint);
       setSelectedWire(undefined);
       setSelectedPathId(undefined);
-      setSelection(undefined);
+      setSelection([]);
       if (autoInspect) controls.openContainer('mica.inspector');
       return;
     }
@@ -2874,7 +2948,7 @@ function Workbench({
   function selectWire(id: string | undefined) {
     setSelectedWire(id);
     if (id !== undefined) {
-      setSelection(undefined);
+      setSelection([]);
       setSelectedPathId(undefined);
       if (autoInspect) controls.openContainer('mica.inspector');
     }
@@ -2914,9 +2988,9 @@ function Workbench({
     controls.syncContext({
       tool,
       placing: placing !== undefined,
-      selectionIds: selection === undefined ? [] : [selection],
+      selectionIds: validSelection,
     });
-  }, [controls, tool, placing, selection]);
+  }, [controls, tool, placing, validSelection]);
 
   useLayoutEffect(() => {
     controls.registerHandlers({
@@ -2924,11 +2998,7 @@ function Workbench({
       'scene3d.setCamera': (params) =>
         setView((params as { readonly camera: Scene3DCamera }).camera),
       'scene3d.fit': () => viewport.current?.fit(),
-      'scene3d.select': (params) => select((params as { readonly ids: readonly string[] }).ids[0]),
-      'scene3d.delete': async (params) => {
-        for (const id of (params as { readonly ids: readonly string[] }).ids)
-          await command(() => applyRemove(id));
-      },
+      'scene3d.select': (params) => selectMany((params as { readonly ids: readonly string[] }).ids),
       'scene3d.placeDevice': (params) =>
         preparePlacement((params as { readonly lock: DeviceLock }).lock),
       'scene3d.placeTemplate': (params) =>
@@ -3257,6 +3327,38 @@ function Workbench({
           return;
         }
         if (
+          (event.ctrlKey || event.metaKey) &&
+          !event.altKey &&
+          !event.defaultPrevented &&
+          !event.nativeEvent.isComposing &&
+          viewRef.current !== null &&
+          event.target instanceof Node &&
+          viewRef.current.contains(event.target)
+        ) {
+          const target = event.target;
+          const inField =
+            target instanceof HTMLElement &&
+            (target.matches('input,textarea,select') || target.isContentEditable);
+          if (!inField) {
+            const key = event.key.toLowerCase();
+            if (key === 'c' && validSelection.length > 0) {
+              event.preventDefault();
+              void controls.runCommand('scene3d.copy', { ids: validSelection }).catch(report);
+              return;
+            }
+            if (key === 'v' && !disabled) {
+              event.preventDefault();
+              void controls.runCommand('scene3d.paste').catch(report);
+              return;
+            }
+            if (key === 'd' && !disabled && validSelection.length > 0) {
+              event.preventDefault();
+              void controls.runCommand('scene3d.duplicate', { ids: validSelection }).catch(report);
+              return;
+            }
+          }
+        }
+        if (
           event.key !== 'Delete' ||
           event.defaultPrevented ||
           event.nativeEvent.isComposing ||
@@ -3265,7 +3367,9 @@ function Workbench({
           event.metaKey ||
           event.shiftKey ||
           disabled ||
-          (selectedWire === undefined && activeId === undefined && selectedPathId === undefined) ||
+          (selectedWire === undefined &&
+            validSelection.length === 0 &&
+            selectedPathId === undefined) ||
           viewport.current?.isTransforming()
         )
           return;
@@ -3279,7 +3383,7 @@ function Workbench({
         if (event.repeat) return;
         if (selectedWire !== undefined) removeWire(selectedWire);
         else if (selectedPathId !== undefined) removePath(selectedPathId);
-        else if (activeId !== undefined) remove(activeId);
+        else if (validSelection.length > 0) removeSelection(validSelection);
       }}
       onKeyUp={(event) => {
         if (event.key === 'Alt') viewport.current?.setFreePlacement(false);
@@ -3590,6 +3694,45 @@ function Workbench({
                           )
                         ) : (
                           <div className="mica-scene3d-device">
+                            {validSelection.length > 1 && (
+                              <InspectorGroup
+                                title={`多选（${validSelection.length} 项）`}
+                                icon="layers"
+                              >
+                                <div className="mica-scene3d-multi-select">
+                                  <div className="mica-scene3d-multi-select-actions">
+                                    <button
+                                      type="button"
+                                      disabled={deviceDisabled}
+                                      onClick={() => rotateSelection(-90)}
+                                    >
+                                      逆时针 90°
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={deviceDisabled}
+                                      onClick={() => rotateSelection(90)}
+                                    >
+                                      顺时针 90°
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={deviceDisabled}
+                                      onClick={() => duplicateSelection()}
+                                    >
+                                      复制副本
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={deviceDisabled}
+                                      onClick={() => removeSelection()}
+                                    >
+                                      删除所选
+                                    </button>
+                                  </div>
+                                </div>
+                              </InspectorGroup>
+                            )}
                             <InspectorGroup title="基本信息" icon="circuit-board">
                               <label className="mica-scene3d-device-row">
                                 <span>名称</span>
@@ -3812,9 +3955,13 @@ function Workbench({
                                               }
                                         }
                                         reset={() => {
-                                          const nextProps = { ...selected.properties };
-                                          delete nextProps[name];
-                                          action(() => session.setProperties(activeId, nextProps));
+                                          setError(undefined);
+                                          void controls
+                                            .runCommand('scene3d.removeProperty', {
+                                              instanceId: activeId,
+                                              name,
+                                            })
+                                            .catch((cause: unknown) => report(cause));
                                         }}
                                         commit={(value) =>
                                           action(() =>
@@ -3884,7 +4031,7 @@ function Workbench({
                                 <button
                                   type="button"
                                   disabled={deviceDisabled}
-                                  onClick={() => duplicate(activeId)}
+                                  onClick={() => duplicateSelection([activeId])}
                                 >
                                   <Icon name="copy" />
                                   复制
@@ -3895,7 +4042,7 @@ function Workbench({
                                   aria-keyshortcuts="Delete"
                                   title="删除 (Delete)"
                                   disabled={deviceDisabled}
-                                  onClick={() => remove(activeId)}
+                                  onClick={() => removeSelection([activeId])}
                                 >
                                   <Icon name="trash" />
                                   删除
@@ -3950,6 +4097,7 @@ function Workbench({
                   <ObjectTree
                     document={document}
                     selected={activeId}
+                    selectedIds={selectedIdSet}
                     selectedPathId={activePath?.id}
                     haltedInstances={running ? haltedInstances : undefined}
                     label={label}

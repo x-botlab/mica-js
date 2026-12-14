@@ -208,6 +208,18 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
   'scene3d.setCamera': IWorkbenchCommand<{ readonly camera: Scene3DCamera }>;
   'scene3d.fit': IWorkbenchCommand;
   'scene3d.select': IWorkbenchCommand<{ readonly ids: readonly string[] }>;
+  'scene3d.copy': IWorkbenchCommand<
+    { readonly ids?: readonly string[] } | undefined,
+    readonly string[]
+  >;
+  'scene3d.paste': IWorkbenchCommand<
+    { readonly offsetMm?: readonly [number, number] } | undefined,
+    readonly string[]
+  >;
+  'scene3d.duplicate': IWorkbenchCommand<
+    { readonly ids?: readonly string[]; readonly offsetMm?: readonly [number, number] } | undefined,
+    readonly string[]
+  >;
   'scene3d.delete': IWorkbenchCommand<{ readonly ids: readonly string[] }>;
   'scene3d.placeDevice': IWorkbenchCommand<
     { readonly lock: DeviceLock; readonly parent?: Scene3DMount['parent'] },
@@ -224,6 +236,10 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
   }>;
   'scene3d.detach': IWorkbenchCommand<{ readonly child: string }>;
   'scene3d.setPose': IWorkbenchCommand<{ readonly id: string; readonly pose: Scene3DPose }>;
+  'scene3d.rotateSelection': IWorkbenchCommand<{
+    readonly ids?: readonly string[];
+    readonly deltaDeg: number;
+  }>;
   'scene3d.rename': IWorkbenchCommand<{
     readonly instanceId: string;
     /** Trimmed display name; an empty string or omission clears the override. */
@@ -233,6 +249,10 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
     readonly instanceId: string;
     readonly key: string;
     readonly value: PropertyValue;
+  }>;
+  'scene3d.removeProperty': IWorkbenchCommand<{
+    readonly instanceId: string;
+    readonly name: string;
   }>;
   'scene3d.setPhysics': IWorkbenchCommand<{
     readonly physics: Scene3DPhysicsConfig | undefined;

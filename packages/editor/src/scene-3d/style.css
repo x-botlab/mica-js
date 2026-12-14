@@ -101,6 +101,32 @@
   font-size: 13px;
   background: color-mix(in srgb, var(--mica-canvas-background, #000) 72%, transparent);
 }
+.mica-scene3d-marquee {
+  position: absolute;
+  z-index: 4;
+  border: 1px solid var(--mica-canvas-selection, #38bdf8);
+  background: rgba(56, 189, 248, 0.14);
+  pointer-events: none;
+  box-sizing: border-box;
+}
+.mica-scene3d-multi-select {
+  display: grid;
+  gap: 8px;
+}
+.mica-scene3d-multi-select-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mica-scene3d-multi-select-actions button {
+  padding: 4px 8px;
+  border: 1px solid var(--mica-border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mica-text);
+  font-size: 12px;
+  cursor: pointer;
+}
 .mica-scene3d-view > .mica-wb-simulation-loading {
   z-index: 6;
 }

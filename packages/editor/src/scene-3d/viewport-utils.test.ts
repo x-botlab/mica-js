@@ -4,6 +4,8 @@ import {
   orthoHeightFromPerspective,
   orthoVisibleHeight,
   perspectiveDistanceFromOrthoHeight,
+  rectsIntersect,
+  selectMarqueeInstances,
 } from './viewport-utils';
 
 describe('viewport orthographic conversion helpers', () => {
@@ -41,5 +43,33 @@ describe('viewport orthographic conversion helpers', () => {
   it('accounts for zoom in orthoVisibleHeight', () => {
     expect(orthoVisibleHeight({ top: 90, bottom: -90, zoom: 1 })).toBe(180);
     expect(orthoVisibleHeight({ top: 90, bottom: -90, zoom: 2.5 })).toBeCloseTo(72, 10);
+  });
+
+  it('computes marquee rect intersections and additive Shift selection', () => {
+    expect(
+      rectsIntersect(
+        { minX: 10, minY: 10, maxX: 50, maxY: 50 },
+        { minX: 45, minY: 45, maxX: 80, maxY: 80 },
+      ),
+    ).toBe(true);
+    expect(
+      rectsIntersect(
+        { minX: 10, minY: 10, maxX: 40, maxY: 40 },
+        { minX: 45, minY: 45, maxX: 80, maxY: 80 },
+      ),
+    ).toBe(false);
+
+    const items = [
+      { id: 'a', bounds: { minX: 0, minY: 0, maxX: 30, maxY: 30 } },
+      { id: 'b', bounds: { minX: 100, minY: 100, maxX: 140, maxY: 140 } },
+      { id: 'c', bounds: undefined },
+    ];
+    // Inverted drag rectangle (max < min) still matches cleanly.
+    expect(selectMarqueeInstances(items, { minX: 120, minY: 120, maxX: 80, maxY: 80 })).toEqual([
+      'b',
+    ]);
+    expect(
+      selectMarqueeInstances(items, { minX: 80, minY: 80, maxX: 120, maxY: 120 }, ['a'], true),
+    ).toEqual(['a', 'b']);
   });
 });
