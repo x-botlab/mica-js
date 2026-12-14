@@ -20,6 +20,7 @@ import type {
 } from '../../types';
 import { acceptSync } from '../errors';
 import { borrowedBytesView, dataObject } from '../../values';
+import { releaseDirectBatchLeases } from './direct-batch';
 import {
   type JitRuntimeHost,
   type RuntimeDirectFrame,
@@ -38,6 +39,7 @@ export function releaseDirectSession(jit: Jit): void {
     syncDirectSessionStats(jit, direct.session);
     jit.direct = undefined;
     direct.session.dispose();
+    releaseDirectBatchLeases(jit);
     directSessionSnapshots.delete(jit);
     jit.directMemories.clear();
   }
@@ -86,6 +88,8 @@ export function invalidateJitForFusion(jit: Jit): void {
 /** Release the session on explicit registration/board disposal. */
 export function disposeDirect(jit: Jit): void {
   releaseDirectSession(jit);
+  jit.directBatches?.candidates.clear();
+  jit.directBatches?.cooling.clear();
   jit.directStale = false;
   jit.directSkip = undefined;
   jit.directMemories.clear();
@@ -94,8 +98,11 @@ export function disposeDirect(jit: Jit): void {
 
 /** Region that supplies bytes for a logical PC; undefined means the service-PC fallback. */
 export function codeRegionFor(jit: Jit, pc: number): JitCodeRegion | undefined {
-  for (const region of jit.codeRegions)
+  const regions = jit.codeRegions;
+  for (let index = 0; index < regions.length; index++) {
+    const region = regions[index]!;
     if (pc >= region.base && pc < region.base + region.size) return region;
+  }
   return undefined;
 }
 
@@ -1034,6 +1041,7 @@ export function updateDirectDelays(jit: Jit): void {
   if (direct === undefined || jit.directStale) return;
   // A suspended suffix keeps its old function and locals; only the route table may change.
   direct.session.updateDelays(directDelayLoops(jit, jit.directLayout!));
+  if (jit.directBatches !== undefined) jit.directBatches.changed = true;
   growDirectLocals(direct);
   syncDirectSessionStats(jit, direct.session);
 }

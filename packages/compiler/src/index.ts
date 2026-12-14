@@ -6,6 +6,20 @@ export {
 } from './compiler.js';
 export { compileDirectJit } from './direct-jit.js';
 export {
+  analyzeDirectBatchInstruction,
+  compileDirectBatchSummary,
+  createDirectBatchMemberAnalyzer,
+  type DirectBatchCodeRegion,
+  type DirectBatchCommitLayout,
+  type DirectBatchInstructionEffects,
+  type DirectBatchPathGuard,
+  type DirectBatchRunner,
+  type DirectBatchRunnerOptions,
+  type DirectBatchStateSlot,
+  type DirectBatchSummary,
+  type DirectBatchSummaryBinding,
+} from './direct-jit/batch-summary.js';
+export {
   BRIDGE_ERR_INVALID_BOOL,
   BRIDGE_ERR_INVALID_INT,
   BRIDGE_ERR_NONE,

@@ -1561,3 +1561,85 @@ test('synchronous compiler preserves non-leaf select barrier around state mutati
   assert.equal(stateValues[0], 100);
   assert.equal(stateValues[2], 16); // (10 + 1) + 5, NOT (100 + 1) + 5
 });
+
+test('synchronous compiler handles folded non-integer float constants without referencing eliminated operands', () => {
+  // Case 1: exact ds18b20 rounding pattern: single-use unary('negate', constant(0.5))
+  // analysis.ts folds the negate to -0.5 and eliminates constant(0.5); synchronous emitter must not
+  // fall through to single-use folding (which would emit `(-vX)` referencing eliminated operand).
+  const round = regionBuilder();
+  const a0 = round.value({ kind: 'parameter', index: 0 }, 'number');
+  const trunc = round.value({ kind: 'numeric', builtin: 'trunc', args: [a0] }, 'number');
+  round.local(0, trunc);
+  const frac = round.binary('subtract', a0, round.localRead(0));
+  round.local(1, frac);
+  const posHalf = round.constant(0.5);
+  round.if(
+    round.binary('greaterThanOrEqual', round.localRead(1), posHalf, 'bool'),
+    block((y) => {
+      y.returnValue(y.binary('add', y.localRead(0), y.constant(1)));
+    }),
+  );
+  const halfConst = round.constant(0.5);
+  const negHalf = round.unary('negate', halfConst);
+  round.if(
+    round.binary('lessThanOrEqual', round.localRead(1), negHalf, 'bool'),
+    block((y) => {
+      y.returnValue(y.binary('subtract', y.localRead(0), y.constant(1)));
+    }),
+  );
+  round.returnValue(round.localRead(0));
+
+  const root1 = regionBuilder();
+  const x = root1.read('x', 'number', 'state');
+  const r = root1.callValue('round', [x]);
+  root1.write('out', r);
+
+  const prog1 = compileSynchronousBody(
+    { operations: root1.operations },
+    {
+      resolveFunction: (name) => (name === 'round' ? { operations: round.operations } : undefined),
+    },
+  );
+  assert.ok(prog1);
+
+  for (const [input, expected] of [
+    [-0.6, -1],
+    [-0.5, -1],
+    [-0.2, -0],
+    [0.2, 0],
+    [0.5, 1],
+    [0.6, 1],
+  ]) {
+    const host = makeHost({ states: { x: input, out: 0 } });
+    const runner = prog1.bind(host);
+    runner();
+    assert.equal(host.state.get('out'), expected, `round(${input}) should be ${expected}`);
+  }
+
+  // Case 2: folded non-integer binary op (1 / 4 = 0.25) used both in comparison and as callValue arg
+  const idFn = regionBuilder();
+  idFn.returnValue(idFn.value({ kind: 'parameter', index: 0 }, 'number'));
+
+  const root2 = regionBuilder();
+  const quarterExpr = root2.binary('divide', root2.constant(1), root2.constant(4));
+  const scaled = root2.callValue('id', [quarterExpr]);
+  const quarterCmp = root2.binary('divide', root2.constant(1), root2.constant(4));
+  const val = root2.read('x', 'number', 'state');
+  const flag = root2.binary('lessThanOrEqual', val, quarterCmp, 'bool');
+  root2.write('out', scaled);
+  root2.write('flag', flag);
+
+  const prog2 = compileSynchronousBody(
+    { operations: root2.operations },
+    {
+      resolveFunction: (name) => (name === 'id' ? { operations: idFn.operations } : undefined),
+    },
+  );
+  assert.ok(prog2);
+
+  const host2 = makeHost({ states: { x: 0.25, out: 0, flag: false } });
+  const runner2 = prog2.bind(host2);
+  runner2();
+  assert.equal(host2.state.get('out'), 0.25);
+  assert.equal(host2.state.get('flag'), true);
+});

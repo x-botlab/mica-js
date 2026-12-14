@@ -471,6 +471,95 @@ describe('code regions', () => {
     }
   });
 
+  it('invalidates each SRAM binding across its own write range and keeps per-alias changes', () => {
+    const shortAlias = SRAM_BASE;
+    const longAlias = SRAM_BASE + 0x100;
+    const builder = createDeviceBuilder({ name: 'SramWriteRanges' });
+    builder.memory({ name: 'code', length: 8 });
+    builder.memory({ name: 'sram', length: 12 });
+    builder.state({ name: 'widePc', type: types.number, initial: longAlias });
+    builder.state({ name: 'narrowPc', type: types.number, initial: shortAlias });
+    const short = { memory: 'sram', base: shortAlias, size: 3 };
+    const long = { memory: 'sram', base: longAlias, size: 8 };
+    let load!: (offset: number) => void;
+    let disposeWide!: () => void;
+    const library = createDeviceLibrary([
+      {
+        id: 'probe',
+        model: builder.finish(),
+        create: (context) => {
+          const attach = (pc: string, codeRegions: readonly JitCodeRegion[]) =>
+            context.attachJit({
+              entry: pc,
+              code: 'code',
+              pc,
+              codeRegions,
+              codeMetadata: () => ({ polling: [], delays: new Map() }),
+              translate(input: JitTranslateInput, block: JitBlockBuilder) {
+                block.instruction({ pc: input.pc, nextPc: shortAlias }, (body) => {
+                  if (input.pc === longAlias) body.elapse(1);
+                  else body.stop();
+                });
+                return block.finish();
+              },
+            });
+          const wide = attach('widePc', [long, short]);
+          const narrow = attach('narrowPc', [short]);
+          load = (offset) => context.loadBytes('sram', new Uint8Array([1]), offset);
+          disposeWide = () => wide.dispose();
+          return {
+            sync() {},
+            dispose() {
+              wide.dispose();
+              narrow.dispose();
+            },
+          };
+        },
+      },
+    ]);
+    const board = createBoard(library, { instances: [{ id: 'probe', type: 'probe' }], nets: [] });
+    try {
+      board.runUntil(2);
+      const instance = instanceOf(board);
+      const [wide, narrow] = instance.jits as [Jit, Jit];
+      const metadataAt = (jit: Jit, base: number) =>
+        [...jit.metadata!.regions.values()].find((entry) => entry.region.base === base)!;
+      const resource = instance.memoryResources.get('sram')!;
+      const resourceVersion = resource.version;
+      const codeVersion = instance.codeVersion('sram');
+      expect([...wide.cache.keys()]).toEqual([longAlias, shortAlias]);
+      expect(narrow.cache.has(shortAlias)).toBe(true);
+
+      load(8); // The write touches the physical memory, just outside all code regions.
+      expect(resource.version).toBe(resourceVersion + 1);
+      expect(instance.codeVersion('sram')).toBe(codeVersion);
+      expect(wide.cache.size).toBe(2);
+      expect(narrow.cache.size).toBe(1);
+
+      load(4); // Within the long alias only, even though the short alias was listed last.
+      expect(instance.codeVersion('sram')).toBe(codeVersion + 1);
+      expect(wide.cache.size).toBe(0);
+      expect(narrow.cache.size).toBe(1);
+      expect(metadataAt(wide, longAlias).pending).toEqual([
+        { memory: 'sram', offset: 4, length: 1 },
+      ]);
+      expect(metadataAt(wide, shortAlias).pending).toEqual([]);
+
+      load(0); // Both JITs use these bytes; the code generation still increments once.
+      expect(instance.codeVersion('sram')).toBe(codeVersion + 2);
+      expect(narrow.cache.size).toBe(0);
+      expect(metadataAt(narrow, shortAlias).pending).toEqual([
+        { memory: 'sram', offset: 0, length: 1 },
+      ]);
+
+      disposeWide();
+      load(6); // Only the disposed JIT had these bytes in one of its code regions.
+      expect(instance.codeVersion('sram')).toBe(codeVersion + 2);
+    } finally {
+      board.dispose();
+    }
+  });
+
   it('keeps service-PC fallback entries in the primary cache without region attribution', () => {
     const servicePc = 4;
     const builder = createDeviceBuilder({ name: 'ServiceFallbackBlock' });

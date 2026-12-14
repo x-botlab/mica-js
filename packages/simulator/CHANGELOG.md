@@ -1,5 +1,23 @@
 # @mica-js/simulator
 
+## 2.20.1
+
+### Patch Changes
+
+- Updated dependencies [a18136e]
+  - @mica-js/compiler@0.16.1
+
+## 2.20.0
+
+### Minor Changes
+
+- c4f9b68: 支持 Direct 多时钟寄存器循环合批（`markDirectBatch`、`directBatchDiagnostics`、`batchExecution`）与跨分片短路径融合执行。
+
+### Patch Changes
+
+- Updated dependencies [c4f9b68]
+  - @mica-js/compiler@0.16.0
+
 ## 2.19.4
 
 ### Patch Changes

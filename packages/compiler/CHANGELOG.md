@@ -1,5 +1,17 @@
 # @mica-js/compiler
 
+## 0.16.1
+
+### Patch Changes
+
+- a18136e: Fix synchronous emitter referencing eliminated operands when `analysis.folded` produces a non-integer constant.
+
+## 0.16.0
+
+### Minor Changes
+
+- c4f9b68: 支持 Direct 多时钟寄存器循环合批（`markDirectBatch`、`directBatchDiagnostics`、`batchExecution`）与跨分片短路径融合执行。
+
 ## 0.15.4
 
 ### Patch Changes

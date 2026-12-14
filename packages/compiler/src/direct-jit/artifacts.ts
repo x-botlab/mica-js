@@ -293,6 +293,7 @@ export interface ResidentShard {
   sourceSize: number;
   maxSlots: number;
   resumable: boolean;
+  hasDynamicDuration: boolean;
   functions: ResidentFunctions | undefined;
   /** Exact instruction sequence represented by `functions`; cache hits compare references. */
   signature: readonly Instruction[] | undefined;

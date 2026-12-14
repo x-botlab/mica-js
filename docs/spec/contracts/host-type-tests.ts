@@ -12,12 +12,14 @@ import {
   type DeviceBatch,
   type DeviceContext,
   type DeviceFactory,
+  type DirectBatchStats,
   type InputChannel,
   type InputNotification,
   type JitCodeRegion,
   type JitCodeMetadataInput,
   type JitCodeMetadataProvider,
   type JitBatchMark,
+  type JitDirectBatchMark,
   type JitDirectTiming,
   type JitLoopAddress,
   type JitLoopCandidate,
@@ -99,11 +101,20 @@ const createNode: DeviceFactory<NodeContext, NodeBatch> = (context) => {
       };
       const dependencies: readonly JitTranslationDependency[] = [{ offset: 0, length: 1 }];
       const batchMark: JitBatchMark = { pc: 0, stopBefore: 'deadline' };
+      const directBatchMark: JitDirectBatchMark = {
+        pc: input.pc,
+        members: [input.pc, input.pc + 1],
+        summarize: 'summarize',
+        transientWrites: ['scratch'],
+      };
       mark?.(input.pc, input.code.length);
       input.markDirectSpan?.(input.pc, 2);
       input.markDirectLoop?.(input.pc, loopCandidate);
       input.markTranslationDependencies?.(dependencies);
       input.markBatchLoop?.(batchMark);
+      input.markDirectBatch?.(directBatchMark);
+      // @ts-expect-error Direct batches must declare all translated members.
+      input.markDirectBatch?.({ pc: input.pc, summarize: 'summarize' });
       void [byte, base, version, mark, loopAddress, loopCandidate, dependencies, batchMark];
       builder.instruction({ pc: input.pc, nextPc: input.pc + 1 }, (body) => body.stop());
       return builder.finish();
@@ -187,20 +198,29 @@ const description: BoardDescription = {
   nets: [{ id: 'ground', voltage: 0, pins: [{ instance: 'node', pin: 'reference' }] }],
 };
 const validOptions: BoardOptions = {
+  directTracePolicy: { samplePs: 10_000_000, maxOperations: 128 },
   seed: 0,
   execution: 'throughput',
   cpuQuantum: 10_000_000,
   batchExecution: true,
+  directBatchDiagnostics: true,
+  boardFusion: true,
+  wasmShards: false,
 };
 const onlyOption: Record<keyof BoardOptions, number> = {
+  directTracePolicy: 0,
   seed: 0,
   execution: 0,
   cpuQuantum: 0,
   batchExecution: 0,
+  directBatchDiagnostics: 0,
+  boardFusion: 0,
+  wasmShards: 0,
 };
 void onlyOption;
 const board: Board = createBoard(library, description, validOptions);
-void board;
+const directBatchStats: readonly DirectBatchStats[] | undefined = board.readDirectBatchStats();
+void directBatchStats;
 const errorEvent: Event<RuntimeDiagnostic> = board.onDidError;
 const diagnosticEvent: Event<RuntimeDiagnostic> = board.onDidDiagnostic;
 const subscription: Disposable = errorEvent((diagnostic) => {
@@ -260,6 +280,11 @@ function rejectsWrongShapes(
   const nullBatch: BoardOptions = { batchExecution: null };
   // @ts-expect-error Batch execution is not a mode name.
   const stringBatch: BoardOptions = { batchExecution: 'on' };
+  // @ts-expect-error Explicit undefined is not omission.
+  const undefinedBatchDiagnostics: BoardOptions = { directBatchDiagnostics: undefined };
+  // @ts-expect-error Diagnostics are an explicit boolean.
+  const stringBatchDiagnostics: BoardOptions = { directBatchDiagnostics: 'on' };
+  void [undefinedBatchDiagnostics, stringBatchDiagnostics];
   // @ts-expect-error A start target requires its declared index.
   const badBatchTarget: ProcessBatchRegistration = { process: { kind: 'start' }, loop: 0 };
   const nullStopBefore: ProcessBatchRegistration = {

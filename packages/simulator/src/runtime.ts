@@ -35,11 +35,13 @@ import {
   cancelPollingReservation,
   invalidateJitForFusion,
   prepareJitStartup,
+  snapshotDirectBatchStats,
   readDirectCheckpointStats,
   runJit,
   syncJitCall,
   type BoundarySource,
 } from './runtime/jit';
+import { releaseDirectSession } from './runtime/jit/marks';
 import {
   analyzeBoardFusion,
   buildFusionReport,
@@ -81,6 +83,7 @@ import {
   type BoardPinSample,
   type BoardStatus,
   type BoardTrapEvent,
+  type DirectBatchStats,
   type DeviceAdapter,
   type DeviceLibrary,
   type DeviceLibraryEntry,
@@ -322,6 +325,7 @@ class BoardRuntime implements Board {
   readonly execution: 'throughput' | 'precise';
   /** Effective process/JIT batch admission; false in precise mode even if requested. */
   readonly batchExecution: boolean;
+  readonly directBatchDiagnostics: boolean;
   /** Effective board fusion admission; true in throughput mode unless opted out or blocked by hooks. */
   readonly boardFusion: boolean;
   /** Opt-in WebAssembly compilation for eligible looping resident shards. */
@@ -375,6 +379,7 @@ class BoardRuntime implements Board {
         'execution',
         'cpuQuantum',
         'batchExecution',
+        'directBatchDiagnostics',
         'boardFusion',
         'wasmShards',
         'directTracePolicy',
@@ -391,6 +396,12 @@ class BoardRuntime implements Board {
       if (typeof requestedBatchExecution !== 'boolean')
         throw new TypeError('batchExecution must be a boolean');
       this.batchExecution = requestedBatchExecution && execution === 'throughput';
+      const requestedDirectBatchDiagnostics = Object.hasOwn(options, 'directBatchDiagnostics')
+        ? options.directBatchDiagnostics
+        : false;
+      if (typeof requestedDirectBatchDiagnostics !== 'boolean')
+        throw new TypeError('directBatchDiagnostics must be a boolean');
+      this.directBatchDiagnostics = requestedDirectBatchDiagnostics;
       const requestedBoardFusion = Object.hasOwn(options, 'boardFusion')
         ? options.boardFusion
         : true;
@@ -412,6 +423,11 @@ class BoardRuntime implements Board {
       if (cpuQuantum < 1 || cpuQuantum > 10_000_000)
         throw new RangeError('cpuQuantum outside [1, 10000000]');
       this.cpuQuantum = cpuQuantum;
+      // Prime picosecond timestamps with HeapNumber representation so >2^30 ps doesn't deprecate maps / deopt.
+      this.time = 0.5;
+      this.time = 0;
+      this.executionEnd = 0.5;
+      this.executionEnd = 0;
       this.directTracePolicy = captureTracePolicy(
         Object.hasOwn(options, 'directTracePolicy') ? options.directTracePolicy : undefined,
       );
@@ -698,7 +714,7 @@ class BoardRuntime implements Board {
       checkpoints: Object.freeze(
         this.instances.flatMap((instance) =>
           instance.jits.map((jit) => {
-            const stats = readDirectCheckpointStats(jit);
+            const stats = this.checkpointDiagnostics ? readDirectCheckpointStats(jit) : undefined;
             return Object.freeze({
               instance: instance.id,
               publications: stats?.publications ?? 0,
@@ -959,6 +975,47 @@ class BoardRuntime implements Board {
       this.events.nextTime > horizon
     );
   }
+  private hasBatchOwner(instance: Instance): boolean {
+    return (
+      this.batchExecution && this.dispatchDepth === 0 && this.current === instance && instance.valid
+    );
+  }
+  get hasBoundaryStats(): boolean {
+    return this.boundaryStats !== undefined;
+  }
+  directBatchLimit(jit: Jit, now: number, deadline: number): number | undefined {
+    const instance = jit.instance;
+    if (
+      !Number.isSafeInteger(now) ||
+      !this.batchExecution ||
+      this.dispatchDepth !== 0 ||
+      this.current !== instance ||
+      !instance.valid ||
+      this.status !== 'ready' ||
+      this.phase !== 'execute' ||
+      this.isFaulted ||
+      this.execution !== 'throughput' ||
+      this.jits.length !== 1 ||
+      this.jits[0] !== jit ||
+      !jit.active ||
+      jit.stopped ||
+      jit.queued ||
+      this.readyJits.length !== 0 ||
+      this.models.length !== 0 ||
+      this.waitingJits.size !== 0 ||
+      this.time >= this.executionEnd ||
+      now < this.time ||
+      this.events.nextTime <= now ||
+      this.pendingElectricalSlot !== -1 ||
+      this.pendingSwitchedLength !== 0 ||
+      this.pendingFusedLength !== 0 ||
+      this.deferredDeadLength !== 0 ||
+      this.observations.size !== 0
+    )
+      return undefined;
+    const end = Math.min(deadline, this.executionEnd, this.events.nextTime);
+    return Number.isSafeInteger(end) && end > now ? end : undefined;
+  }
   recordBatch(kind: BatchKind, stage: BatchStage): void {
     const stats = this.batchStats?.[kind];
     if (stats !== undefined) stats[stage]++;
@@ -982,14 +1039,7 @@ class BoardRuntime implements Board {
   prepareBatch(batch: BoundBatch, schedulerYieldAt?: number): PreparedBatch | undefined {
     const kind = batch.resumeBlock === undefined ? 'jit' : 'process';
     if (kind === 'process') this.recordBatch(kind, 'attempts');
-    if (
-      !this.batchExecution ||
-      this.status !== 'ready' ||
-      this.phase !== 'execute' ||
-      this.dispatchDepth !== 0 ||
-      this.current !== batch.instance ||
-      !batch.instance.valid
-    )
+    if (this.status !== 'ready' || this.phase !== 'execute' || !this.hasBatchOwner(batch.instance))
       return this.declineBatch(kind, 'scheduler');
     if (this.models.length !== 0 || this.readyJits.length !== 0)
       return this.declineBatch(kind, 'ready');
@@ -1004,14 +1054,7 @@ class BoardRuntime implements Board {
       )
         return this.declineBatch(kind, 'waiter');
     }
-    if (
-      this.pendingElectricalSlot !== -1 ||
-      this.pendingSwitchedLength !== 0 ||
-      this.pendingFusedLength !== 0 ||
-      this.deferredDeadLength !== 0 ||
-      this.observations.size !== 0
-    )
-      return this.declineBatch(kind, 'publication');
+    if (!this.boundaryIsClean()) return this.declineBatch(kind, 'publication');
     if (
       this.oscillatorParking?.parkedCount &&
       this.oscillatorParking.wakeForBatch(batch.instance, batch.writes, this.time)
@@ -1027,8 +1070,8 @@ class BoardRuntime implements Board {
   public bumpVersionEpoch(): void {
     this.versionEpochBox[0]!++;
   }
-  public noteDirectNonTargetBump(): void {
-    this.directNonTargetVersionBumps++;
+  public noteDirectNonTargetBump(count = 1): void {
+    this.directNonTargetVersionBumps += count;
   }
   noteFastSwitchedCommit(changed: boolean): void {
     if (changed) this.versionEpochBox[0]!++;
@@ -3180,6 +3223,7 @@ class BoardRuntime implements Board {
           jit.pollingReservation = undefined;
         }
         this.unparkWaiter(jit);
+        releaseDirectSession(jit);
         this.jits.splice(i, 1);
       }
       this.readyJits.removeIf((jit) => jit.instance === instance);
@@ -3229,6 +3273,13 @@ class BoardRuntime implements Board {
       this.current = undefined;
       this.phase = 'idle';
     }
+  }
+  readDirectBatchStats(): readonly DirectBatchStats[] | undefined {
+    this.assertDebugInspectAllowed();
+    if (!this.directBatchDiagnostics) return undefined;
+    const snapshots: DirectBatchStats[] = [];
+    for (const jit of this.jits) if (jit.active) snapshots.push(snapshotDirectBatchStats(jit));
+    return Object.freeze(snapshots);
   }
   readPinSamples(): readonly BoardPinSample[] {
     if (this.status === 'disposed') return [];

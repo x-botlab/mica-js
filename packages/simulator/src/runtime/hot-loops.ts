@@ -3,6 +3,7 @@ import type { JitRuntimeHost } from './jit';
 import type { PollLoops } from './poll-loops';
 import type { DirectJitLayout, Jit } from './state';
 import { decline, recordLoopPath } from './direct-trace.mjs';
+import { hasActiveDirectBatchMember } from './jit/direct-batch';
 
 type Lease = NonNullable<ReturnType<DirectJitSession['installTrace']>>;
 
@@ -106,6 +107,10 @@ export class HotLoops {
     if (this.revision !== jit.revision) {
       this.retryAt.clear();
       this.revision = jit.revision;
+    }
+    if (hasActiveDirectBatchMember(jit, pc)) {
+      this.previous = undefined;
+      return true;
     }
     let expiredSamePc = false;
     for (const [head, entry] of this.heads) {

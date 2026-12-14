@@ -279,24 +279,61 @@ export function sameInstructions(
 
 export function refreshShard(shard: ResidentShard): void {
   shard.entries.sort((left, right) => left.pcValue - right.pcValue);
-  shard.sourceSize = shard.entries.reduce((sum, entry) => sum + entry.residentSize, 0);
+  let sourceSize = 0;
   let maxSlots = 0;
+  let resumable = false;
+  let hasDynamicDuration = false;
   for (const entry of shard.entries) {
+    sourceSize += entry.residentSize;
     if (entry.slots.length > maxSlots) maxSlots = entry.slots.length;
+    resumable ||= entry.duration !== undefined;
+    hasDynamicDuration ||= entry.dynamicDuration;
   }
+  shard.sourceSize = sourceSize;
   shard.maxSlots = maxSlots;
-  shard.resumable = shard.entries.some((entry) => entry.duration !== undefined);
+  shard.resumable = resumable;
+  shard.hasDynamicDuration = hasDynamicDuration;
+}
+
+/** Smaller JS host shards limit the code reoptimized when a cold timing branch is first taken. */
+function residentShardCodeBudget(binding: DirectJitBinding, hasDynamicDuration: boolean): number {
+  return hasDynamicDuration && binding.host === true && binding.wasmShards !== true
+    ? 8_000
+    : SHARD_CODE_BUDGET;
 }
 
 export function shardCanAccept(
   shard: ResidentShard,
   entry: Instruction,
   shardSize: number,
+  binding: DirectJitBinding,
 ): boolean {
   return (
     shard.sealed !== true &&
     shard.entries.length < shardSize &&
-    shard.sourceSize + entry.residentSize <= SHARD_CODE_BUDGET
+    shard.sourceSize + entry.residentSize <=
+      residentShardCodeBudget(binding, shard.hasDynamicDuration || entry.dynamicDuration)
+  );
+}
+
+/** Start a fresh shard for a chain that fits the budget by itself but would overflow the tail. */
+export function chainOverflowsShard(
+  shard: ResidentShard,
+  chain: readonly Instruction[],
+  shardSize: number,
+  binding: DirectJitBinding,
+): boolean {
+  if (chain.length > shardSize) return false;
+  let chainSize = 0;
+  let hasDynamicDuration = false;
+  for (const entry of chain) {
+    chainSize += entry.residentSize;
+    hasDynamicDuration ||= entry.dynamicDuration;
+  }
+  return (
+    chainSize <= residentShardCodeBudget(binding, hasDynamicDuration) &&
+    shard.sourceSize + chainSize >
+      residentShardCodeBudget(binding, shard.hasDynamicDuration || hasDynamicDuration)
   );
 }
 
@@ -381,6 +418,7 @@ export function syncResidentShards(
   state: DirectJitCacheState,
   entries: readonly Instruction[],
   shardSize: number,
+  binding: DirectJitBinding,
 ): void {
   const active = new Map(entries.map((entry) => [entry.pcValue, entry]));
   const owners = new Map<number, ResidentShard>();
@@ -417,16 +455,11 @@ export function syncResidentShards(
     .sort((left, right) => left.pcValue - right.pcValue);
   const chains = buildEntryChains(pending);
   for (const chain of chains) {
-    const chainSize = chain.reduce((sum, entry) => sum + entry.residentSize, 0);
     let tail = state.shards[state.shards.length - 1];
-    // Keep a connected control-flow chain together when it fits in one fresh shard budget
-    // but would be split across the remaining byte budget of the current tail shard.
     if (
       tail !== undefined &&
       tail.entries.length > 0 &&
-      chain.length <= shardSize &&
-      chainSize <= SHARD_CODE_BUDGET &&
-      tail.sourceSize + chainSize > SHARD_CODE_BUDGET
+      chainOverflowsShard(tail, chain, shardSize, binding)
     ) {
       tail = {
         id: state.nextShard++,
@@ -434,6 +467,7 @@ export function syncResidentShards(
         sourceSize: 0,
         maxSlots: 0,
         resumable: false,
+        hasDynamicDuration: false,
         functions: undefined,
         signature: undefined,
         dirty: true,
@@ -442,13 +476,14 @@ export function syncResidentShards(
     }
     for (const entry of chain) {
       let shard = state.shards[state.shards.length - 1];
-      if (shard === undefined || !shardCanAccept(shard, entry, shardSize)) {
+      if (shard === undefined || !shardCanAccept(shard, entry, shardSize, binding)) {
         shard = {
           id: state.nextShard++,
           entries: [],
           sourceSize: 0,
           maxSlots: 0,
           resumable: false,
+          hasDynamicDuration: false,
           functions: undefined,
           signature: undefined,
           dirty: true,
@@ -596,8 +631,42 @@ function residentHasLoop(entries: readonly Instruction[]): boolean {
 /** Keep frequently accessed scalar state live across entries in one resident shard. */
 export class ResidentState {
   private readonly locals = new Map<number, { name: string; word: string; bit: number }>();
+  private readonly readOnly = new Map<number, string>();
   private readonly dirtyWords: string[];
   private readonly clearDirty: string;
+
+  static timeOnly(): ResidentState {
+    return new ResidentState([], []);
+  }
+
+  static forFused(
+    bodies: readonly Instruction[],
+    closed: boolean,
+    binding: DirectJitBinding,
+  ): ResidentState {
+    const pc = binding.pc.index;
+    const writeSlots = new Set<number>([pc]);
+    const readSlots = new Set<number>();
+    for (const body of bodies) {
+      for (const name of body.writeStates) {
+        const slot = binding.states.get(name);
+        if (slot !== undefined) writeSlots.add(slot);
+      }
+      for (const name of body.readStates) {
+        const slot = binding.states.get(name);
+        if (slot !== undefined) readSlots.add(slot);
+      }
+    }
+    if (!closed || writeSlots.size > 8) return ResidentState.timeOnly();
+
+    const indices = [...writeSlots].sort((a, b) => a - b);
+    const readOnlyIndices: number[] = [];
+    for (const slot of readSlots) {
+      if (!writeSlots.has(slot)) readOnlyIndices.push(slot);
+    }
+    readOnlyIndices.sort((a, b) => a - b);
+    return new ResidentState(indices, readOnlyIndices);
+  }
 
   static forShard(
     entries: readonly Instruction[],
@@ -643,7 +712,7 @@ export class ResidentState {
     if (indices.length !== 0) return new ResidentState(indices);
   }
 
-  private constructor(indices: readonly number[]) {
+  private constructor(indices: readonly number[], readOnlyIndices: readonly number[] = []) {
     this.dirtyWords = Array.from({ length: Math.ceil(indices.length / 32) }, (_, word) =>
       word === 0 ? 'localDirty' : `localDirty${word}`,
     );
@@ -654,15 +723,39 @@ export class ResidentState {
         word: this.dirtyWords[ordinal >>> 5]!,
         bit: 1 << (ordinal & 31),
       });
+    for (const index of readOnlyIndices) {
+      if (!this.locals.has(index)) this.readOnly.set(index, `r${index}`);
+    }
   }
 
   slot(index: number): string | undefined {
-    return this.locals.get(index)?.name;
+    return this.locals.get(index)?.name ?? this.readOnly.get(index);
+  }
+
+  renderGuard(parts: FrameLine): string {
+    return parts
+      .map((part) =>
+        typeof part === 'string'
+          ? part
+          : part.kind === 'state'
+            ? (this.slot(part.slot) ?? part.source)
+            : part.source,
+      )
+      .join('');
   }
 
   prelude(): string {
+    if (this.locals.size === 0) {
+      const line = 'let shardTime = F.time;';
+      if (this.readOnly.size === 0) return line;
+      const ro = [...this.readOnly].map(([index, name]) => `${name} = S[${index}]`);
+      return `${line}\nconst ${ro.join(', ')};`;
+    }
     const locals = [...this.locals].map(([index, { name }]) => `${name} = S[${index}]`);
-    return `let ${this.clearDirty}, checkpointResult, shardTime = F.time, ${locals.join(', ')};`;
+    const line = `let ${this.clearDirty}, checkpointResult, shardTime = F.time, ${locals.join(', ')};`;
+    if (this.readOnly.size === 0) return line;
+    const ro = [...this.readOnly].map(([index, name]) => `${name} = S[${index}]`);
+    return `${line}\nconst ${ro.join(', ')};`;
   }
 
   private flush(accesses?: ReadonlySet<number>): string[] {
@@ -682,15 +775,18 @@ export class ResidentState {
   }
 
   private commit(): string {
+    if (this.locals.size === 0) return 'false';
     const values = [...this.locals.values()].map(({ name }) => name);
     return `(${this.dirtyWords.join(' | ')}) && commitState(S, SD, ${this.dirtyWords.join(', ')}, ${values.join(', ')})`;
   }
 
   exit(): string[] {
+    if (this.locals.size === 0) return ['F.time = shardTime;'];
     return ['F.time = shardTime;', `${this.commit()};`];
   }
 
   helper(): string[] {
+    if (this.locals.size === 0) return [];
     const values = [...this.locals.values()].map(({ name }) => name);
     return [
       `function commitState(S, SD, ${this.dirtyWords.join(', ')}, ${values.join(', ')}) {`,
@@ -1162,7 +1258,7 @@ export function residentProgram(
   artifact: ArtifactCacheState,
   context: ArtifactBindingContext,
 ): DirectJitProgram | undefined {
-  syncResidentShards(state, entries, shardSize);
+  syncResidentShards(state, entries, shardSize, binding);
   if (!state.shards.length) return undefined;
   const wasmSession = ensureWasmSession(state, binding);
   for (const shard of state.shards) {
