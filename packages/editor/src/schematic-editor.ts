@@ -58,7 +58,11 @@ export interface ISchematicEditor {
   dispose(): Promise<void>;
 }
 
-/** Loads one document and mounts one schematic view; the returned instance owns all internal services. */
+/**
+ * Loads one document and mounts one schematic view; the returned instance owns all internal services.
+ *
+ * @deprecated 旧 2D 原理图根入口已冻结演进，仅保留用于既有集成兼容；新项目请使用 `@mica-js/editor/scene-3d` 的 `createScene3DWorkbench`。
+ */
 export async function createSchematicEditor(
   options: ISchematicEditorOptions,
 ): Promise<ISchematicEditor> {

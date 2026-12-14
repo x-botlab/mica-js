@@ -48,6 +48,7 @@ import type { Scene3DAudioControls, Scene3DAudioOptions } from './audio';
 import type { Scene3DPhysicsRuntimeOptions } from './physics-runtime';
 import type { RenderScene } from './render-scene';
 import type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
+import type { Scene3DRenderQuality } from './webgl-guard';
 
 export type {
   Scene3DElectricalFault,
@@ -72,6 +73,7 @@ export type {
   Scene3DBackendRunInput,
 } from '@mica-js/backend';
 export type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
+export type { Scene3DRenderQuality } from './webgl-guard';
 
 export interface Scene3DRun {
   getModel(instanceId: string): RuntimeModelClient | undefined;
@@ -146,6 +148,11 @@ export interface Scene3DWorkbenchOptions extends Omit<
   readonly wasmShards?: boolean;
   /** Background boot-path warmup in edit mode; defaults to `true`. */
   readonly warmup?: boolean;
+  /**
+   * Viewport rendering tier; defaults to `'high'`. Caps the device pixel ratio at 2 / 1.5 / 1,
+   * and `'low'` also drops antialiasing and the prefiltered environment lighting.
+   */
+  readonly renderQuality?: Scene3DRenderQuality;
   readonly resolveMaxVirtualTimePs?: (document: Scene3DDocument) => Promise<TimePs | undefined>;
   readonly onTimeLimitReached?: (event: {
     readonly nowPs: TimePs;
@@ -215,6 +222,18 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
   'scene3d.setCamera': IWorkbenchCommand<{ readonly camera: Scene3DCamera }>;
   'scene3d.fit': IWorkbenchCommand;
   'scene3d.select': IWorkbenchCommand<{ readonly ids: readonly string[] }>;
+  'scene3d.copy': IWorkbenchCommand<
+    { readonly ids?: readonly string[] } | undefined,
+    readonly string[]
+  >;
+  'scene3d.paste': IWorkbenchCommand<
+    { readonly offsetMm?: readonly [number, number] } | undefined,
+    readonly string[]
+  >;
+  'scene3d.duplicate': IWorkbenchCommand<
+    { readonly ids?: readonly string[]; readonly offsetMm?: readonly [number, number] } | undefined,
+    readonly string[]
+  >;
   'scene3d.delete': IWorkbenchCommand<{ readonly ids: readonly string[] }>;
   'scene3d.placeDevice': IWorkbenchCommand<
     { readonly lock: DeviceLock; readonly parent?: Scene3DMount['parent'] },
@@ -231,6 +250,10 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
   }>;
   'scene3d.detach': IWorkbenchCommand<{ readonly child: string }>;
   'scene3d.setPose': IWorkbenchCommand<{ readonly id: string; readonly pose: Scene3DPose }>;
+  'scene3d.rotateSelection': IWorkbenchCommand<{
+    readonly ids?: readonly string[];
+    readonly deltaDeg: number;
+  }>;
   'scene3d.rename': IWorkbenchCommand<{
     readonly instanceId: string;
     /** Trimmed display name; an empty string or omission clears the override. */
@@ -240,6 +263,10 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
     readonly instanceId: string;
     readonly key: string;
     readonly value: PropertyValue;
+  }>;
+  'scene3d.removeProperty': IWorkbenchCommand<{
+    readonly instanceId: string;
+    readonly name: string;
   }>;
   'scene3d.setPhysics': IWorkbenchCommand<{
     readonly physics: Scene3DPhysicsConfig | undefined;

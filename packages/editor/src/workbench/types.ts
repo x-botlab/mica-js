@@ -44,7 +44,9 @@ export type WorkbenchCommandArgs<C extends { readonly params: unknown }> = [C['p
   void,
 ]
   ? []
-  : [params: C['params']];
+  : undefined extends C['params']
+    ? [params?: C['params']]
+    : [params: C['params']];
 
 /** Host-facing surface shared by every editor; `TCommandMap` carries the editor commands. */
 export interface IWorkbenchApi<

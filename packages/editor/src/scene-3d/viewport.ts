@@ -9,6 +9,7 @@ import {
   Mesh,
   MeshBasicMaterial,
   Object3D,
+  OrthographicCamera,
   PerspectiveCamera,
   Plane,
   Quaternion,
@@ -30,9 +31,16 @@ import { createNebula } from './nebula';
 import {
   isClosingPathSnap,
   maintainOrbitDistance,
+  orthoFrustum,
+  orthoHeightFromPerspective,
+  orthoVisibleHeight,
+  perspectiveDistanceFromOrthoHeight,
   sameConnections,
   sameContact,
+  selectMarqueeInstances,
   snapPathCursorPoint,
+  topViewRotationDeltaRad,
+  type ScreenRect,
 } from './viewport-utils';
 import type {
   ResolvedScene3DGroundConfig,
@@ -69,6 +77,12 @@ import {
   ScenePathsLayer,
 } from './scene-paths';
 import { WiringLayer, WIRE_STUB_MM, type WiringElectricalOverlay } from './wiring';
+import {
+  clampPixelRatio,
+  resolveRenderQuality,
+  watchWebGLContext,
+  type Scene3DRenderQuality,
+} from './webgl-guard';
 
 export type Scene3DTool = 'select' | 'translate' | 'rotate' | 'wire' | 'path';
 export type Scene3DPathToolKind = Scene3DPathKind;
@@ -98,10 +112,27 @@ export interface Scene3DControlHover {
   readonly y: number;
 }
 
+export interface Scene3DViewportOptions {
+  /** Defaults to `'high'`. */
+  readonly renderQuality?: Scene3DRenderQuality;
+}
+
+const ORTHO_NEAR_MM = 1;
+const ORTHO_FAR_MM = 200_000;
+/**
+ * Height of the orthographic top camera above its focus: inside `orbit.maxDistance` (which
+ * OrbitControls clamps to) and far enough that tall assemblies stay below the near plane.
+ */
+const ORTHO_CAMERA_LIFT_MM = 20_000;
+// A hair of Z keeps `lookAt` away from the degenerate straight-down case.
+const TOP_DIRECTION = new Vector3(0, 1, 0.00001).normalize();
+const PERSPECTIVE_DIRECTION = new Vector3(1, 0.27, 1).normalize();
+
 export function createViewport(
   host: HTMLElement,
   actions: {
-    select(id: string | undefined): void;
+    select(id: string | undefined, additive?: boolean): void;
+    selectMany?(ids: readonly string[]): void;
     transform(
       id: string,
       pose: Scene3DPose,
@@ -127,32 +158,69 @@ export function createViewport(
     pathDraftStatus?(count: number): void;
     onRenderFrame?(nowMs: number): void;
   },
+  options: Scene3DViewportOptions = {},
 ) {
   const accent = getComputedStyle(host).getPropertyValue('--mica-canvas-selection').trim();
-  const renderer = new WebGLRenderer({ antialias: true });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  const quality = resolveRenderQuality(options.renderQuality);
+  const renderer = new WebGLRenderer({ antialias: quality.antialias });
+  renderer.setPixelRatio(clampPixelRatio(devicePixelRatio, options.renderQuality));
   const canvas = renderer.domElement;
   canvas.setAttribute('aria-label', '3D 场景');
   canvas.tabIndex = -1;
   host.append(canvas);
 
   const scene = new Scene();
-  const lighting = setupSceneLighting(scene, renderer);
-  const camera = new PerspectiveCamera(42, 1, 0.5, 50_000);
+  let lighting = setupSceneLighting(scene, renderer, {
+    environment: quality.environmentLighting,
+  });
+  const contextGuard = watchWebGLContext(canvas);
+  const contextNotice = document.createElement('div');
+  contextNotice.className = 'mica-scene3d-context-lost';
+  contextNotice.setAttribute('role', 'status');
+  contextNotice.textContent = '渲染上下文已丢失，正在恢复…';
+  contextGuard.onDidLoseContext(() => {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    host.append(contextNotice);
+  });
+  contextGuard.onDidRestoreContext(() => {
+    contextNotice.remove();
+    // Render-target contents (the prefiltered environment map) do not survive a context loss.
+    lighting.dispose();
+    lighting = setupSceneLighting(scene, renderer, {
+      environment: quality.environmentLighting,
+    });
+    invalidate();
+  });
+  const perspectiveCamera = new PerspectiveCamera(42, 1, 0.5, 50_000);
+  // Fixed, generous depth range: the top view sits far above its focus so nothing is clipped.
+  const orthoCamera = new OrthographicCamera(-1, 1, 1, -1, ORTHO_NEAR_MM, ORTHO_FAR_MM);
+  /** Camera used for rendering, picking, gizmos and controls; switched by {@link setView}. */
+  let camera: PerspectiveCamera | OrthographicCamera = perspectiveCamera;
+  let viewAspect = 1;
+  let orthoHeight = orthoHeightFromPerspective(180, perspectiveCamera.fov);
+  let lastPerspectiveDirection: Vector3 | undefined;
   const nebula = createNebula();
   const { sky, floor } = nebula;
   floor.position.y = -0.05;
   scene.add(sky, floor);
 
-  const orbit = new OrbitControls(camera, canvas);
+  const orbit = new OrbitControls<PerspectiveCamera | OrthographicCamera>(camera, canvas);
   orbit.mouseButtons = { LEFT: null, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.ROTATE };
   orbit.minDistance = 0.5;
   orbit.maxDistance = 50_000;
+  orbit.minZoom = 0.01;
+  orbit.maxZoom = 1_000;
   const handles = new TransformControls(camera, canvas);
   handles.setSize(0.75);
   scene.add(handles.getHelper());
   const highlight = new Box3Helper(new Box3(), accent || '#eeeeee');
   scene.add(highlight);
+  const multiHighlights: Box3Helper[] = [];
+  const marqueeBox = document.createElement('div');
+  marqueeBox.className = 'mica-scene3d-marquee';
+  marqueeBox.hidden = true;
+  host.append(marqueeBox);
   const uprightBox = new Box3Helper(new Box3(), 0x4ade80);
   const uprightArrow = new ArrowHelper(new Vector3(0, 1, 0), undefined, 32, 0x4ade80, 10, 7);
   scene.add(uprightBox, uprightArrow);
@@ -246,12 +314,31 @@ export function createViewport(
   let debugVersion = -1;
   let debugConnections: readonly Scene3DConnection[] | undefined;
   let selection: string | undefined;
+  let selectedSet: ReadonlySet<string> = new Set();
   let tool: Scene3DTool | undefined = 'select';
   let view: Scene3DCamera = 'perspective';
   let frame = 0;
   let lastDrawTime = 0;
   let dragging = false;
   let startPose: Scene3DPose | undefined;
+  let lastPointer: { x: number; y: number } | undefined;
+  const _topRotateUp = new Vector3(0, 1, 0);
+  const _topRotatePlane = new Plane(_topRotateUp, 0);
+  const _topRotateHit = new Vector3();
+  const _topRotateWorldPos = new Vector3();
+  const _topRotateParentQuat = new Quaternion();
+  const _topRotateDeltaQuat = new Quaternion();
+  let topRotateDrag:
+    | {
+        readonly centerX: number;
+        readonly centerY: number;
+        readonly centerZ: number;
+        readonly startX: number;
+        readonly startZ: number;
+        readonly startWorldQuat: Quaternion;
+        readonly parentInvQuat: Quaternion;
+      }
+    | undefined;
   let clickStart: Vector2 | undefined;
   let pointer: Vector2 | undefined;
   let followTargetId: string | undefined;
@@ -294,6 +381,14 @@ export function createViewport(
     | undefined;
   let pendingSnapEval:
     { readonly object: Object3D; readonly constrainAxis?: 'X' | 'Y' | 'Z' } | undefined;
+  let marquee:
+    | {
+        readonly pointerId: number;
+        readonly startLocal: { readonly x: number; readonly y: number };
+        currentLocal: { readonly x: number; readonly y: number };
+        moved: boolean;
+      }
+    | undefined;
   let surfaceDrag:
     | {
         readonly id: string;
@@ -372,16 +467,18 @@ export function createViewport(
         applySnapPreview(pendingSnap.object, pendingSnap.constrainAxis, now);
       }
     }
-    const cameraDist = camera.position.distanceTo(orbit.target);
-    const nextNear = Math.min(40, Math.max(0.5, cameraDist * 0.005));
-    const nextFar = Math.max(25_000, cameraDist * 40);
-    if (
-      Math.abs(nextNear - camera.near) / camera.near > 0.05 ||
-      Math.abs(nextFar - camera.far) / camera.far > 0.05
-    ) {
-      camera.near = nextNear;
-      camera.far = nextFar;
-      camera.updateProjectionMatrix();
+    if (camera === perspectiveCamera) {
+      const cameraDist = perspectiveCamera.position.distanceTo(orbit.target);
+      const nextNear = Math.min(40, Math.max(0.5, cameraDist * 0.005));
+      const nextFar = Math.max(25_000, cameraDist * 40);
+      if (
+        Math.abs(nextNear - perspectiveCamera.near) / perspectiveCamera.near > 0.05 ||
+        Math.abs(nextFar - perspectiveCamera.far) / perspectiveCamera.far > 0.05
+      ) {
+        perspectiveCamera.near = nextNear;
+        perspectiveCamera.far = nextFar;
+        perspectiveCamera.updateProjectionMatrix();
+      }
     }
     // Update world matrices across all placements (including mounted children and contacts) before bounds/wiring.
     displayed?.root.updateWorldMatrix(true, true);
@@ -425,6 +522,24 @@ export function createViewport(
       }
     } else {
       highlight.visible = false;
+    }
+    let multiIdx = 0;
+    if (!runInteraction && ghost === undefined && displayed !== undefined && selectedSet.size > 1) {
+      for (const id of selectedSet) {
+        if (id === selection) continue;
+        let boxHelper = multiHighlights[multiIdx];
+        if (boxHelper === undefined) {
+          boxHelper = new Box3Helper(new Box3(), accent || '#eeeeee');
+          scene.add(boxHelper);
+          multiHighlights.push(boxHelper);
+        }
+        const empty = displayed.instanceBoundingBox(id, boxHelper.box, true).isEmpty();
+        boxHelper.visible = !empty;
+        if (!empty) multiIdx += 1;
+      }
+    }
+    for (let i = multiIdx; i < multiHighlights.length; i += 1) {
+      multiHighlights[i]!.visible = false;
     }
     const righting = lastPhysicsDebug?.frame?.rightingInstanceId;
     uprightBox.visible = uprightArrow.visible =
@@ -491,11 +606,13 @@ export function createViewport(
     const wiresActive = wiring.update(dtSec, camera.quaternion, true);
     renderer.render(scene, camera);
     actions.onRenderFrame?.(now);
-    if (wiresActive) {
+    // Keep animating only while a wire ribbon is still settling; idle edit mode stays on-demand.
+    if (wiresActive && !contextGuard.lost) {
       frame = requestAnimationFrame(draw);
     }
   }
   function invalidate() {
+    if (contextGuard.lost) return;
     if (!frame) {
       lastDrawTime = 0;
       frame = requestAnimationFrame(draw);
@@ -660,7 +777,11 @@ export function createViewport(
   }
   function isSnapActive(): boolean {
     return (
-      tool === 'translate' && !runInteraction && ghost === undefined && moveSnap !== snapShiftHeld
+      view !== 'top' &&
+      tool === 'translate' &&
+      !runInteraction &&
+      ghost === undefined &&
+      moveSnap !== snapShiftHeld
     );
   }
   function beginDragContext(id: string, object: Object3D) {
@@ -826,7 +947,16 @@ export function createViewport(
       ghost === undefined
     ) {
       handles.setMode(tool);
-      handles.setSpace(tool === 'translate' ? 'world' : 'local');
+      handles.setSpace(view === 'top' || tool === 'translate' ? 'world' : 'local');
+      if (view === 'top') {
+        handles.showX = tool === 'translate';
+        handles.showY = tool === 'rotate';
+        handles.showZ = tool === 'translate';
+      } else {
+        handles.showX = true;
+        handles.showY = true;
+        handles.showZ = true;
+      }
       handles.attach(object);
     }
   }
@@ -973,19 +1103,34 @@ export function createViewport(
     const hit =
       pointer === undefined
         ? undefined
-        : findPlacement(displayed, pointRay(pointer), target, freePlacement);
+        : findPlacement(
+            displayed,
+            pointRay(pointer),
+            target,
+            view === 'top' && target === undefined ? true : freePlacement,
+            floorY,
+          );
     ghost.root.visible = hit !== undefined;
     if (hit !== undefined)
       applyPose(ghost.instance(placementAnchor ?? '') ?? ghost.root, hit.worldPose);
     actions.preview(hit?.kind);
     return hit?.pose;
   }
-  function setSelection(id: string | undefined, mode: Scene3DTool | undefined) {
-    if (selection === id && tool === mode) return;
+  function setSelection(
+    ids: string | readonly string[] | undefined,
+    mode: Scene3DTool | undefined,
+  ) {
+    const normalized = ids === undefined ? [] : typeof ids === 'string' ? [ids] : ids;
+    const primary = normalized[0];
+    const nextSet = new Set(normalized);
+    const sameSet =
+      nextSet.size === selectedSet.size && [...nextSet].every((id) => selectedSet.has(id));
+    if (selection === primary && sameSet && tool === mode) return;
     if (mode === undefined) cancelPointer();
-    selection = id;
+    selection = primary;
+    selectedSet = nextSet;
     tool = mode;
-    overlay?.setSelectedInstance(id);
+    overlay?.setSelectedInstance(primary);
     if (mode !== 'wire') {
       pending = undefined;
       draft.length = 0;
@@ -1133,9 +1278,29 @@ export function createViewport(
     wiring.setSelectedWire(selected);
     invalidate();
   }
-  function orient(distance: number) {
-    const direction = view === 'top' ? new Vector3(0, 1, 0.00001) : new Vector3(1, 0.27, 1);
-    camera.position.copy(orbit.target).addScaledVector(direction.normalize(), distance);
+  function updateOrthoFrustum() {
+    const frustum = orthoFrustum(orthoHeight, viewAspect);
+    orthoCamera.left = frustum.left;
+    orthoCamera.right = frustum.right;
+    orthoCamera.top = frustum.top;
+    orthoCamera.bottom = frustum.bottom;
+    orthoCamera.updateProjectionMatrix();
+  }
+  /** Perspective-equivalent focus distance of the active view, so view switches keep the scale. */
+  function viewDistance(): number {
+    return camera === orthoCamera
+      ? perspectiveDistanceFromOrthoHeight(orthoVisibleHeight(orthoCamera), perspectiveCamera.fov)
+      : perspectiveCamera.position.distanceTo(orbit.target);
+  }
+  function orient(distance: number, direction: Vector3 = PERSPECTIVE_DIRECTION) {
+    if (camera === orthoCamera) {
+      orthoHeight = orthoHeightFromPerspective(distance, perspectiveCamera.fov);
+      orthoCamera.zoom = 1;
+      updateOrthoFrustum();
+      orthoCamera.position.copy(orbit.target).addScaledVector(TOP_DIRECTION, ORTHO_CAMERA_LIFT_MM);
+    } else {
+      perspectiveCamera.position.copy(orbit.target).addScaledVector(direction, distance);
+    }
     orbit.update();
     invalidate();
   }
@@ -1149,12 +1314,40 @@ export function createViewport(
     }
     const size = box.getBoundingSphere(new Sphere());
     orbit.target.copy(size.center);
-    const halfFov = Math.atan(Math.tan((camera.fov * Math.PI) / 360) * Math.min(1, camera.aspect));
+    const halfFov = Math.atan(
+      Math.tan((perspectiveCamera.fov * Math.PI) / 360) * Math.min(1, perspectiveCamera.aspect),
+    );
     orient(Math.max(15, (size.radius * 1.13) / Math.sin(halfFov)));
   }
+  function activateCamera(next: PerspectiveCamera | OrthographicCamera) {
+    if (camera === next) return;
+    camera = next;
+    orbit.object = next;
+    handles.camera = next;
+    next.updateMatrixWorld();
+  }
   function setView(next: Scene3DCamera) {
+    const distance = viewDistance();
+    const top = next === 'top';
+    // Returning from the top view restores the orbit direction it was entered from.
+    let direction = PERSPECTIVE_DIRECTION;
+    if (top && camera === perspectiveCamera) {
+      lastPerspectiveDirection = perspectiveCamera.position.clone().sub(orbit.target).normalize();
+    } else if (!top && camera === orthoCamera && lastPerspectiveDirection !== undefined) {
+      direction = lastPerspectiveDirection;
+    }
     view = next;
-    orient(camera.position.distanceTo(orbit.target));
+    activateCamera(top ? orthoCamera : perspectiveCamera);
+    // The 2D top view only pans (middle or right drag) and zooms.
+    orbit.enableRotate = !top;
+    orbit.mouseButtons = {
+      LEFT: null,
+      MIDDLE: MOUSE.PAN,
+      RIGHT: top ? MOUSE.PAN : MOUSE.ROTATE,
+    };
+    if (top) clearSnapFeedback();
+    attachHandles();
+    orient(distance, direction);
   }
   function setFollowTarget(id: string | undefined) {
     if (followTargetId === id) return;
@@ -1179,8 +1372,10 @@ export function createViewport(
     const width = Math.max(1, host.clientWidth);
     const height = Math.max(1, host.clientHeight);
     renderer.setSize(width, height, false);
-    camera.aspect = width / height;
-    camera.updateProjectionMatrix();
+    viewAspect = width / height;
+    perspectiveCamera.aspect = viewAspect;
+    perspectiveCamera.updateProjectionMatrix();
+    updateOrthoFrustum();
     invalidate();
   }
   const resize = new ResizeObserver(resizeViewport);
@@ -1190,17 +1385,90 @@ export function createViewport(
     maintainOrbitDistance(orbit);
     invalidate();
   });
+  function recordLastPointer(event: PointerEvent) {
+    lastPointer = { x: event.clientX, y: event.clientY };
+  }
+  function intersectHorizontalPlane(
+    clientX: number,
+    clientY: number,
+    planeY: number,
+    out: Vector3,
+  ): Vector3 | undefined {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return undefined;
+    const ray = pointRay(new Vector2(clientX, clientY));
+    _topRotatePlane.set(_topRotateUp, -planeY);
+    return ray.intersectPlane(_topRotatePlane, out) ?? undefined;
+  }
+
   handles.addEventListener('change', invalidate);
   handles.addEventListener('mouseDown', () => {
+    topRotateDrag = undefined;
     if (handles.object === undefined) return;
     startPose = readPose(handles.object);
     if (selection !== undefined) beginDragContext(selection, handles.object);
     else dragContext = undefined;
+    if (view === 'top' && tool === 'rotate' && lastPointer !== undefined) {
+      handles.object.updateWorldMatrix(true, false);
+      handles.object.getWorldPosition(_topRotateWorldPos);
+      const startWorldQuat = handles.object.getWorldQuaternion(new Quaternion());
+      const parentInvQuat = new Quaternion();
+      if (handles.object.parent !== null) {
+        handles.object.parent.updateWorldMatrix(true, false);
+        handles.object.parent.getWorldQuaternion(_topRotateParentQuat);
+        parentInvQuat.copy(_topRotateParentQuat).invert();
+      }
+      const hit = intersectHorizontalPlane(
+        lastPointer.x,
+        lastPointer.y,
+        _topRotateWorldPos.y,
+        _topRotateHit,
+      );
+      if (hit !== undefined) {
+        topRotateDrag = {
+          centerX: _topRotateWorldPos.x,
+          centerY: _topRotateWorldPos.y,
+          centerZ: _topRotateWorldPos.z,
+          startX: hit.x,
+          startZ: hit.z,
+          startWorldQuat,
+          parentInvQuat,
+        };
+      }
+    }
     dragging = true;
     orbit.enabled = false;
   });
   handles.addEventListener('objectChange', () => {
     if (!dragging || selection === undefined || handles.object === undefined) return;
+    if (topRotateDrag !== undefined && lastPointer !== undefined) {
+      const hit = intersectHorizontalPlane(
+        lastPointer.x,
+        lastPointer.y,
+        topRotateDrag.centerY,
+        _topRotateHit,
+      );
+      if (hit !== undefined) {
+        const delta = topViewRotationDeltaRad(
+          topRotateDrag.centerX,
+          topRotateDrag.centerZ,
+          topRotateDrag.startX,
+          topRotateDrag.startZ,
+          hit.x,
+          hit.z,
+        );
+        if (delta !== undefined) {
+          _topRotateDeltaQuat
+            .setFromAxisAngle(_topRotateUp, delta)
+            .multiply(topRotateDrag.startWorldQuat);
+          handles.object.quaternion
+            .copy(topRotateDrag.parentInvQuat)
+            .multiply(_topRotateDeltaQuat)
+            .normalize();
+          handles.object.updateMatrixWorld(true);
+        }
+      }
+    }
     if (isSnapActive()) {
       const axis = handles.axis;
       const constrainAxis = axis === 'X' || axis === 'Y' || axis === 'Z' ? axis : undefined;
@@ -1221,6 +1489,7 @@ export function createViewport(
     const id = selection;
     const before = startPose;
     const ctx = dragContext;
+    topRotateDrag = undefined;
     startPose = undefined;
     dragging = false;
     orbit.enabled = true;
@@ -1391,10 +1660,117 @@ export function createViewport(
         }
       }
     }
+    if (
+      !dragging &&
+      tool === 'select' &&
+      !runInteraction &&
+      ghost === undefined &&
+      displayed !== undefined
+    ) {
+      const point = new Vector2(event.clientX, event.clientY);
+      pointRay(point);
+      const hit = picks.intersectObject(displayed.root, true)[0];
+      const pickedId = hit === undefined ? undefined : displayed.pick(hit.object);
+      const pathHit = pickedId === undefined ? pathsLayer.pickPath(picks) : undefined;
+      if (pickedId === undefined && pathHit === undefined) {
+        const local = pointerLocal(point);
+        marquee = {
+          pointerId: event.pointerId,
+          startLocal: local,
+          currentLocal: local,
+          moved: false,
+        };
+        canvas.setPointerCapture(event.pointerId);
+        clickStart = point;
+        return;
+      }
+    }
     if (!dragging) clickStart = new Vector2(event.clientX, event.clientY);
+  }
+  function projectInstanceScreenRect(id: string): ScreenRect | undefined {
+    if (displayed === undefined) return undefined;
+    const box = displayed.instanceBoundingBox(id, new Box3(), true);
+    if (box.isEmpty()) return undefined;
+    const width = Math.max(1, host.clientWidth);
+    const height = Math.max(1, host.clientHeight);
+    camera.updateMatrixWorld();
+    const corner = new Vector3();
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let visibleCorners = 0;
+    for (let ix = 0; ix < 2; ix += 1) {
+      for (let iy = 0; iy < 2; iy += 1) {
+        for (let iz = 0; iz < 2; iz += 1) {
+          corner.set(
+            ix === 0 ? box.min.x : box.max.x,
+            iy === 0 ? box.min.y : box.max.y,
+            iz === 0 ? box.min.z : box.max.z,
+          );
+          corner.project(camera);
+          if (corner.z > 1 || corner.z < -1) continue;
+          const sx = (corner.x * 0.5 + 0.5) * width;
+          const sy = (-corner.y * 0.5 + 0.5) * height;
+          minX = Math.min(minX, sx);
+          minY = Math.min(minY, sy);
+          maxX = Math.max(maxX, sx);
+          maxY = Math.max(maxY, sy);
+          visibleCorners += 1;
+        }
+      }
+    }
+    return visibleCorners === 0 ? undefined : { minX, minY, maxX, maxY };
+  }
+  function updateMarqueeOverlay() {
+    if (marquee === undefined || !marquee.moved) {
+      marqueeBox.hidden = true;
+      return;
+    }
+    const left = Math.min(marquee.startLocal.x, marquee.currentLocal.x);
+    const top = Math.min(marquee.startLocal.y, marquee.currentLocal.y);
+    const width = Math.abs(marquee.currentLocal.x - marquee.startLocal.x);
+    const height = Math.abs(marquee.currentLocal.y - marquee.startLocal.y);
+    marqueeBox.hidden = false;
+    marqueeBox.style.left = `${left}px`;
+    marqueeBox.style.top = `${top}px`;
+    marqueeBox.style.width = `${width}px`;
+    marqueeBox.style.height = `${height}px`;
   }
   function pointerUp(event: PointerEvent) {
     if (event.button !== 0) return;
+    if (marquee !== undefined) {
+      const m = marquee;
+      marquee = undefined;
+      marqueeBox.hidden = true;
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      orbit.enabled = true;
+      if (m.moved && displayed !== undefined) {
+        clickStart = undefined;
+        const rect: ScreenRect = {
+          minX: m.startLocal.x,
+          minY: m.startLocal.y,
+          maxX: m.currentLocal.x,
+          maxY: m.currentLocal.y,
+        };
+        const items = Array.from(displayed.placements.keys()).map((id) => ({
+          id,
+          bounds: projectInstanceScreenRect(id),
+        }));
+        const nextIds = selectMarqueeInstances(
+          items,
+          rect,
+          Array.from(selectedSet),
+          event.shiftKey,
+        );
+        if (actions.selectMany !== undefined) {
+          actions.selectMany(nextIds);
+        } else {
+          actions.select(nextIds[0]);
+        }
+        return;
+      }
+    }
     if (pathHandleDrag !== undefined) {
       const drag = pathHandleDrag;
       pathHandleDrag = undefined;
@@ -1566,7 +1942,7 @@ export function createViewport(
     const hit = picks.intersectObject(displayed.root, true)[0];
     const pickedId = hit === undefined ? undefined : displayed.pick(hit.object);
     if (pickedId !== undefined) {
-      actions.select(pickedId);
+      actions.select(pickedId, event.shiftKey);
       return;
     }
     const pathHit = pathsLayer.pickPath(picks);
@@ -1574,11 +1950,26 @@ export function createViewport(
       actions.selectPath(pathHit.pathId);
       return;
     }
-    actions.select(undefined);
+    if (!event.shiftKey) actions.select(undefined);
   }
   function pointerMove(event: PointerEvent) {
     if (wrenchDrag !== undefined && event.pointerId !== wrenchDrag.pointerId) return;
     pointer = new Vector2(event.clientX, event.clientY);
+    if (marquee !== undefined) {
+      marquee.currentLocal = pointerLocal(pointer);
+      if (
+        !marquee.moved &&
+        Math.hypot(
+          marquee.currentLocal.x - marquee.startLocal.x,
+          marquee.currentLocal.y - marquee.startLocal.y,
+        ) > 4
+      ) {
+        marquee.moved = true;
+        orbit.enabled = false;
+      }
+      updateMarqueeOverlay();
+      return;
+    }
     if (event.shiftKey !== snapShiftHeld) {
       snapShiftHeld = event.shiftKey;
       refreshActiveSnapDrag();
@@ -1880,6 +2271,13 @@ export function createViewport(
       wiring.clearWaypointPreview();
       invalidate();
     }
+    if (marquee !== undefined) {
+      const m = marquee;
+      marquee = undefined;
+      marqueeBox.hidden = true;
+      orbit.enabled = true;
+      if (canvas.hasPointerCapture(m.pointerId)) canvas.releasePointerCapture(m.pointerId);
+    }
     if (pathHandleDrag !== undefined) {
       pathHandleDrag = undefined;
       orbit.enabled = true;
@@ -1904,12 +2302,15 @@ export function createViewport(
       return;
     }
     if (!dragging) return;
+    topRotateDrag = undefined;
     clearSnapFeedback();
     dragContext = undefined;
     if (handles.object !== undefined && startPose !== undefined)
       applyPose(handles.object, startPose);
     handles.pointerUp(null);
   }
+  canvas.addEventListener('pointerdown', recordLastPointer, true);
+  window.addEventListener('pointermove', recordLastPointer, true);
   canvas.addEventListener('pointerdown', handOffPinch, true);
   canvas.addEventListener('contextmenu', preventGrabMenu);
   canvas.addEventListener('pointerdown', pointerDown);
@@ -1955,10 +2356,14 @@ export function createViewport(
     finishPathDraft,
     dispose() {
       endWrenchDrag();
+      contextGuard.dispose();
+      contextNotice.remove();
       canvas.removeEventListener('lostpointercapture', lostCapture);
       window.removeEventListener('blur', endWrenchDrag);
       cancelAnimationFrame(frame);
       resize.disconnect();
+      canvas.removeEventListener('pointerdown', recordLastPointer, true);
+      window.removeEventListener('pointermove', recordLastPointer, true);
       canvas.removeEventListener('pointerdown', handOffPinch, true);
       canvas.removeEventListener('contextmenu', preventGrabMenu);
       canvas.removeEventListener('pointerdown', pointerDown);
@@ -1978,6 +2383,12 @@ export function createViewport(
       groundPlane.dispose();
       nebula.dispose();
       highlight.dispose();
+      for (const boxHelper of multiHighlights) {
+        boxHelper.removeFromParent();
+        boxHelper.dispose();
+      }
+      multiHighlights.length = 0;
+      marqueeBox.remove();
       uprightBox.dispose();
       uprightArrow.dispose();
       for (const marker of haltedMarkers) {

@@ -184,6 +184,11 @@ export interface ICanvasEditor {
   dispose(): Promise<void>;
 }
 
+/**
+ * 加载 `.cnv` 画布文档并挂载 2D 画布编辑器。
+ *
+ * @deprecated 旧 2D 画布根入口已冻结演进，仅保留用于既有集成兼容；新项目请使用 `@mica-js/editor/scene-3d` 的 `createScene3DWorkbench`。
+ */
 export async function createCanvasEditor(options: ICanvasEditorOptions): Promise<ICanvasEditor> {
   const references = options.voltageReferences;
   if (

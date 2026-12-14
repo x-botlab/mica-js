@@ -7,6 +7,7 @@ import { pathKindLabel } from './path-panel';
 export function ObjectTree({
   document,
   selected,
+  selectedIds,
   selectedPathId,
   haltedInstances,
   label,
@@ -16,10 +17,11 @@ export function ObjectTree({
 }: {
   readonly document: Scene3DDocument;
   readonly selected: string | undefined;
+  readonly selectedIds?: ReadonlySet<string> | undefined;
   readonly selectedPathId?: string | undefined;
   readonly haltedInstances?: ReadonlyMap<string, DebugStopEvent> | undefined;
   readonly label: (id: string) => string;
-  readonly select: (id: string) => void;
+  readonly select: (id: string, additive?: boolean) => void;
   readonly selectPath?: ((id: string) => void) | undefined;
   readonly inspect: () => void;
 }) {
@@ -38,8 +40,8 @@ export function ObjectTree({
           <button
             type="button"
             className="mica-scene3d-row"
-            aria-pressed={selected === id}
-            onClick={() => select(id)}
+            aria-pressed={selectedIds !== undefined ? selectedIds.has(id) : selected === id}
+            onClick={(event) => select(id, event.shiftKey)}
             onDoubleClick={inspect}
           >
             <Icon name="circuit-board" />
