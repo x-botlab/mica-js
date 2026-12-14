@@ -9,7 +9,8 @@ import type {
   Scene3DPhysicsConfig,
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
-import type { RuntimeModelClient } from '@mica-js/sdk/fused';
+import type { BackendCapabilities, Scene3DBackend } from '@mica-js/backend';
+import type { IWorkbenchDebugService, RuntimeModelClient } from '@mica-js/sdk/fused';
 import type {
   PhysicsExternalWrench,
   PhysicsSensorDebugRequest,
@@ -51,10 +52,18 @@ export type {
   WorkbenchMode,
 } from '../workbench/types';
 export type { IWorkbenchTheme, WorkbenchTheme } from '../workbench/theme';
+export type {
+  BackendCapabilities,
+  Scene3DBackend,
+  Scene3DBackendRun,
+  Scene3DBackendRunInput,
+} from '@mica-js/backend';
 export type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
 
 export interface Scene3DRun {
   getModel(instanceId: string): RuntimeModelClient | undefined;
+  readonly capabilities?: BackendCapabilities;
+  readonly debug?: IWorkbenchDebugService;
   readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
   readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
   readonly maxVirtualTimePs?: TimePs | undefined;
@@ -107,6 +116,8 @@ export interface Scene3DWorkbenchOptions extends Omit<
   readonly deviceData?: IDeviceDataProvider;
   readonly audio?: Scene3DAudioOptions;
   readonly onOpenProject?: (projectId: string) => void;
+  /** Engine-agnostic simulation backend (e.g. Web MuJoCo Worker or native `mica-bedrock`). */
+  readonly backend?: Scene3DBackend;
   readonly startRun?: (
     document: Scene3DDocument,
     placements: ReadonlyMap<string, View3DPlacement>,

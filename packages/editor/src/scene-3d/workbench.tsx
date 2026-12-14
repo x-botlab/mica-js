@@ -411,7 +411,24 @@ export async function createScene3DWorkbench(
   }
 
   async function start(restart: boolean) {
-    const factory = options.startRun;
+    const factory =
+      options.startRun ??
+      (options.backend === undefined
+        ? undefined
+        : (document: Scene3DDocument, placements: typeof session.placements) =>
+            options.backend!.startRun({
+              document,
+              placements,
+              registry: options.registry,
+              ...(resolveResourceOption === undefined
+                ? {}
+                : { resolveResource: resolveResourceOption }),
+              ...(readDiskOption === undefined ? {} : { readDisk: readDiskOption }),
+              ...(options.deviceData?.write === undefined
+                ? {}
+                : { writeDisk: (path, bytes) => options.deviceData!.write!(path, bytes) }),
+              ...(options.programs === undefined ? {} : { programs: options.programs }),
+            }));
     if (factory === undefined) throw new Error('宿主未提供运行会话');
     if (restart) htmlViews?.closeAll();
     // A limit-aware host must recompute its policy even if this run was unlimited.
@@ -2856,7 +2873,7 @@ function Workbench({
             timeLimit={state.timeLimit}
             timeScale={timeScale}
             muted={muted}
-            hasStartRun={options.startRun !== undefined}
+            hasStartRun={options.startRun !== undefined || options.backend !== undefined}
             hasTimeControls={hasTimeControls}
             hasAudio={options.audio !== undefined}
             hasWrench={hasWrench}

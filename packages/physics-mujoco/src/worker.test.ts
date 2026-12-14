@@ -17,7 +17,13 @@ import {
   type View3DPlacement,
 } from '@mica-js/sdk/view3d';
 import { createScene3DCoSimulation, type Scene3DTimeLimitEvent } from './cosim.js';
-import { attachScene3DCosimWorker, createScene3DCosimWorkerClient } from './worker.js';
+import {
+  attachScene3DCosimWorker,
+  createScene3DCosimWorkerClient,
+  createWebMujocoBackend,
+} from './worker.js';
+import { scene3dCosimService } from './worker-protocol.js';
+import { createRpc } from '@mica-js/core/rpc';
 
 const IDENTITY = [0, 0, 0, 1] as const;
 
@@ -1415,5 +1421,82 @@ device P2Arena() {
       channel.port1.close();
       channel.port2.close();
     }
+  });
+
+  it('exposes handshake() and createWebMujocoBackend lifecycle with worker termination', async () => {
+    const handshakeChannel = new MessageChannel();
+    const detachHandshake = attachScene3DCosimWorker(handshakeChannel.port2, { loadModule });
+    const rpc = createRpc(handshakeChannel.port1);
+    try {
+      const caps = await rpc.getProxy(scene3dCosimService).handshake();
+      expect(caps).toEqual({
+        protocolVersion: 1,
+        backendId: 'web-mujoco',
+        backendVersion: '0.1.2',
+        parallelPartitions: false,
+        debug: false,
+        hardwareBridge: false,
+        maxTimeScale: 4,
+      });
+    } finally {
+      rpc.dispose();
+      detachHandshake();
+      handshakeChannel.port1.close();
+      handshakeChannel.port2.close();
+    }
+
+    const emptyDoc: Scene3DDocument = {
+      version: 2,
+      dependencies: {},
+      instances: [],
+      mounts: [],
+      connections: [],
+    };
+    const { port1, port2 } = new MessageChannel();
+    const detachDirect = attachScene3DCosimWorker(port2, { loadModule });
+    const directClient = await createScene3DCosimWorkerClient(port1, {
+      document: emptyDoc,
+      registry,
+    });
+    expect(directClient.capabilities?.backendId).toBe('web-mujoco');
+    await directClient.dispose();
+    detachDirect();
+    port1.close();
+    port2.close();
+
+    let terminatedCount = 0;
+    const backend = createWebMujocoBackend({
+      autoResume: false,
+      createWorker() {
+        let detach: (() => void) | undefined;
+        let workerPort: MessagePort | undefined;
+        const mockWorker = {
+          postMessage(msg: { port: MessagePort }) {
+            workerPort = msg.port;
+            detach = attachScene3DCosimWorker(workerPort, { loadModule });
+          },
+          terminate() {
+            terminatedCount += 1;
+            detach?.();
+            workerPort?.close();
+          },
+        };
+        return mockWorker as unknown as Worker;
+      },
+    });
+
+    const caps = await backend.handshake();
+    expect(caps.backendId).toBe('web-mujoco');
+    expect(terminatedCount).toBe(1);
+
+    const run = await backend.startRun({
+      document: emptyDoc,
+      placements: new Map(),
+      registry,
+    });
+    expect(run.capabilities?.backendId).toBe('web-mujoco');
+    expect(run.paused).toBe(true);
+    await run.dispose();
+    expect(terminatedCount).toBe(2);
   });
 });

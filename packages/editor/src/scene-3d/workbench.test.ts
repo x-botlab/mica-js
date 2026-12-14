@@ -31,7 +31,7 @@ vi.mock('react-dom/client', () => ({
 }));
 
 import { createScene3DWorkbench } from './workbench';
-import type { Scene3DRun } from './workbench';
+import type { Scene3DBackend, Scene3DBackendRunInput, Scene3DRun } from './types';
 
 const IDENTITY: Scene3DPose = { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] };
 const CHASSIS_ID = '11111111-1111-4111-8111-111111111111';
@@ -760,5 +760,107 @@ describe('Scene3DWorkbench regression suite', () => {
     expect(workbench.getState().mode).toBe('run');
     await workbench.executeCommand('simulation.stop');
     expect(workbench.getState().mode).toBe('edit');
+  });
+
+  it('starts and stops simulation using options.backend without startRun', async () => {
+    const { document, registry, workbench: baseWorkbench, fakeWorklet } = await createTestHarness();
+    baseWorkbench.dispose();
+    fakeWorklet.dispose();
+
+    const startInputs: Scene3DBackendRunInput[] = [];
+    const dispose = vi.fn(async () => undefined);
+    const writtenDisks: Array<{ path: string; bytes: Uint8Array }> = [];
+
+    const mockBackend: Scene3DBackend = {
+      id: 'mica-bedrock',
+      async handshake() {
+        return {
+          protocolVersion: 1,
+          backendId: 'mica-bedrock',
+          backendVersion: '0.1.0',
+          parallelPartitions: true,
+          debug: true,
+          hardwareBridge: true,
+          maxTimeScale: 16,
+        };
+      },
+      async startRun(input) {
+        startInputs.push(input);
+        return {
+          getModel: () => undefined,
+          capabilities: {
+            protocolVersion: 1,
+            backendId: 'mica-bedrock',
+            backendVersion: '0.1.0',
+            parallelPartitions: true,
+            debug: true,
+            hardwareBridge: true,
+            maxTimeScale: 16,
+          },
+          dispose,
+        };
+      },
+    };
+
+    const { host } = createHostElement();
+    const audioWorklet = createFakeAudioWorklet();
+    const backendWorkbench = await createScene3DWorkbench(host, {
+      document,
+      registry,
+      loadModule: async (source) =>
+        import(
+          `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+        ) as Promise<View3DModule>,
+      audio: {
+        context: new FakeAudioContext() as unknown as AudioContext,
+        getAudioWorklet: audioWorklet.getAudioWorklet,
+      },
+      assets: {
+        select: async () => undefined,
+        read: async () => new Uint8Array([9, 8, 7]),
+      },
+      deviceData: {
+        read: async () => new Uint8Array([1, 2]),
+        write: async (path, bytes) => {
+          writtenDisks.push({ path, bytes });
+        },
+      },
+      programs: {
+        projects: {
+          resolve: async (projectId) => ({
+            kind: 'memory',
+            format: 'elf',
+            fingerprint: `sha256:${projectId}`,
+            data: new Uint8Array([0x7f, 0x45, 0x4c, 0x46]),
+          }),
+        },
+      },
+      backend: mockBackend,
+    });
+
+    cleanups.push(() => {
+      backendWorkbench.dispose();
+      audioWorklet.dispose();
+    });
+
+    await backendWorkbench.executeCommand('simulation.start');
+    expect(backendWorkbench.getState().mode).toBe('run');
+    expect(startInputs).toHaveLength(1);
+    const input = startInputs[0]!;
+    expect(input.document).toEqual(document);
+    expect(input.placements.size).toBe(2);
+    expect(input.registry).toBe(registry);
+    expect(input.resolveResource).toBeTypeOf('function');
+    expect(input.readDisk).toBeTypeOf('function');
+    expect(input.writeDisk).toBeTypeOf('function');
+    expect(input.programs?.projects).toBeDefined();
+
+    await input.writeDisk?.('sd0.img', new Uint8Array([0xaa, 0xbb]));
+    expect(writtenDisks).toHaveLength(1);
+    expect(writtenDisks[0]!.path).toBe('sd0.img');
+
+    await backendWorkbench.executeCommand('simulation.stop');
+    expect(backendWorkbench.getState().mode).toBe('edit');
+    expect(dispose).toHaveBeenCalledTimes(1);
   });
 });

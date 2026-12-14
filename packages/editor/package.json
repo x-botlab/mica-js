@@ -114,6 +114,7 @@
     }
   },
   "dependencies": {
+    "@mica-js/backend": "workspace:*",
     "@mica-js/core": "workspace:*",
     "@mica-js/simulator": "workspace:*",
     "@mica-js/sdk": "workspace:*",

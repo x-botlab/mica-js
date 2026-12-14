@@ -25,7 +25,9 @@ export {
   attachScene3DCosimWorker,
   attachScene3DElectricalWorker,
   createScene3DCosimWorkerClient,
+  createWebMujocoBackend,
   type Scene3DCosimWorkerAttachOptions,
   type Scene3DCosimWorkerClient,
   type Scene3DCosimWorkerClientOptions,
+  type WebMujocoBackendOptions,
 } from './worker.js';
