@@ -1,8 +1,10 @@
 import type { RpcPort } from '@mica-js/core/rpc';
 import { createRpc } from '@mica-js/core/rpc';
+import type { Value } from '@mica-js/document/fused';
 import { decodeCbor, encodeCbor } from './cbor.js';
 import { createBackendClient } from './client.js';
 import { backendSimService, type BackendCapabilities } from './protocol.js';
+import { buildBackendClientOptions, createBackendRunFromClient } from './run-helpers.js';
 import type { Scene3DBackend, Scene3DBackendRun, Scene3DBackendRunInput } from './types.js';
 
 export interface WebSocketLike {
@@ -87,6 +89,8 @@ export interface WebSocketBackendOptions {
   readonly poseThrottleMs?: number;
   /** Whether to automatically resume the run right after `start()` (default `true`). */
   readonly autoResume?: boolean;
+  /** Default backend engine options merged before per-run `input.engineOptions`. */
+  readonly engineOptions?: Readonly<Record<string, Value>>;
 }
 
 function openSocket(
@@ -169,27 +173,15 @@ export function createWebSocketBackend(options: WebSocketBackendOptions): Scene3
       const port = createWebSocketRpcPort(socket);
       let client: Awaited<ReturnType<typeof createBackendClient>>;
       try {
-        client = await createBackendClient(port, {
-          document: input.document,
-          placements: input.placements,
-          registry: input.registry,
-          poseThrottleMs: input.poseThrottleMs ?? options.poseThrottleMs ?? 8,
-          ...(input.simulationSeed === undefined ? {} : { simulationSeed: input.simulationSeed }),
-          ...(input.debugTelemetry === undefined ? {} : { debugTelemetry: input.debugTelemetry }),
-          ...(input.timeScale === undefined ? {} : { timeScale: input.timeScale }),
-          ...(input.maxVirtualTimePs === undefined
-            ? {}
-            : { maxVirtualTimePs: input.maxVirtualTimePs }),
-          ...(input.resolveResource === undefined
-            ? {}
-            : { resolveResource: input.resolveResource }),
-          ...(input.readDisk === undefined ? {} : { readDisk: input.readDisk }),
-          ...(input.writeDisk === undefined ? {} : { writeDisk: input.writeDisk }),
-          ...(input.programs === undefined ? {} : { programs: input.programs }),
-          ...(input.binaryOverrides === undefined
-            ? {}
-            : { binaryOverrides: input.binaryOverrides }),
-        });
+        client = await createBackendClient(
+          port,
+          buildBackendClientOptions(input, {
+            poseThrottleMs: options.poseThrottleMs ?? 8,
+            ...(options.engineOptions === undefined
+              ? {}
+              : { engineOptions: options.engineOptions }),
+          }),
+        );
       } catch (cause) {
         socket.close();
         throw cause;
@@ -205,43 +197,9 @@ export function createWebSocketBackend(options: WebSocketBackendOptions): Scene3
         }
       }
 
-      return {
-        getModel: (instanceId) => client.getModel(instanceId),
-        ...(client.capabilities === undefined ? {} : { capabilities: client.capabilities }),
-        ...(client.debug === undefined ? {} : { debug: client.debug }),
-        bodyOrder: client.bodyOrder,
-        initialFrame: client.initialFrame,
-        onDidPoseFrame: client.onDidPoseFrame,
-        ...(autoResume ? {} : { paused: true }),
-        ...(input.maxVirtualTimePs === undefined
-          ? {}
-          : {
-              maxVirtualTimePs: input.maxVirtualTimePs,
-              onDidReachTimeLimit: client.onDidReachTimeLimit,
-            }),
-        onDidElectricalSnapshot: client.onDidElectricalSnapshot,
-        onDidSensorDebugSnapshot: client.onDidSensorDebugSnapshot,
-        onDidFault: client.onDidFault,
-        applyExternalWrench: (wrench) => client.applyExternalWrench(wrench),
-        setDebugTelemetry: (enabled) => client.setDebugTelemetry(enabled),
-        setElectricalProbe: (enabled) => client.setElectricalProbe(enabled),
-        setSensorDebug: (request) => client.setSensorDebug(request),
-        pause: () => client.pause(),
-        resume: () => client.resume(),
-        step: (steps) => client.step(steps),
-        setTimeScale: (scale) => client.setTimeScale(scale),
-        async reset() {
-          await client.reset();
-          if (autoResume) await client.resume();
-        },
-        async dispose() {
-          try {
-            await client.dispose();
-          } finally {
-            socket.close();
-          }
-        },
-      };
+      return createBackendRunFromClient(client, input, autoResume, () => {
+        socket.close();
+      });
     },
   };
 }

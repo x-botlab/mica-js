@@ -30,7 +30,10 @@
 
 ### 引擎无关选项与启动契约
 
-引擎专属配置（例如 Web 后端的 `wasmUrl`）MUST 通过 `BackendStartRequest.engineOptions` 传递，MUST NOT 污染通用协议字段。
+引擎专属配置（例如 Web 后端的 `wasmUrl`，或本机原生后端的本地快路径键 `localPackageDirs`、`localPackageRoots`、`localDiskPaths`）MUST 通过 `BackendStartRequest.engineOptions` 传递，MUST NOT 污染通用协议字段。
+
+- `BackendBinaryOverride`（`instanceId`、`property`、`bytes`）用于按实例覆盖二进制属性：针对 `firmware` 与内存型 `program` 属性，后端 MUST 依据器件清单的 `addressSpaces` 与默认装载参数将原始 BIN 或 Intel HEX 字节解析为分段固件映像 `{ segments }`；针对 `binary` 属性，后端 MUST 原样交付为 `Uint8Array`。
+- 具有本地文件系统访问权限的原生后端在配置 `localPackageDirs`、`localPackageRoots` 或 `localDiskPaths` 时，本地快路径优先于 `mica.backend.host.v1` 远程读取，且 MUST 校验相对路径并拒绝向根目录之外的路径穿越访问。
 
 ```ts
 export interface BackendStartRequest {
@@ -121,6 +124,8 @@ export interface IBackendHostService {
 | `Float32Array`      | tag `85`（little-endian）  | 4        |
 | `Float64Array`      | tag `86`（little-endian）  | 8        |
 
+- **本机原生后端（Stdio 帧定界 CBOR）**：适用于由宿主拉起的本机伴生进程（Sidecar）场景，每条经由 `stdin` / `stdout` 传输的 RPC 消息 MUST 采用「4 字节小端无符号整数（`uint32`）负载长度 + 定长编码 CBOR 负载」帧格式；帧长为 `0` 或超出最大帧长限制（默认 `64 MiB`）时 MUST 关闭传输通道并上报错；`stdin` EOF MUST 触发会话干净退出；后端运行日志 MUST 仅输出到 `stderr` 而不得污染 `stdout`。
+
 - 帧内所有数组、字节串、文本串与 Map MUST 使用确定长度（definite-length）CBOR 编码，且 Map 键 MUST 为 UTF-8 文本串。
 - `TimePs`、地址与长度等整数字段 MUST 保持在 JS 安全整数范围 `[0, 2^53 - 1]` 内。
 - 64 位整数（包含皮秒级 `TimePs`）使用 CBOR 64 位无符号/负整数（major type `0` / `1`）编码。
@@ -133,7 +138,7 @@ export interface IBackendHostService {
 1. **握手阶段**：工作台或宿主 MAY 在启动仿真前调用 `handshake()` 获取 `BackendCapabilities`，据此展示后端能力或决定是否启用调试器与时间倍率上限。
 2. **启动阶段**：宿主先在本地注册 `mica.backend.host.v1` 并订阅 `mica.backend.sim.v1` 事件，随后调用 `start(request)`。后端在 `start()` 期间通过 `mica.backend.host.v1` 按需拉取器件包、资源、磁盘与固件，返回 `BackendStartResult`。
 3. **调试附着**：当 `capabilities.debug === true` 时，宿主获取 `mica.backend.debug.v1` 代理并在 `start()` 返回前完成 `getTargets()` 初始目标列表同步。
-4. **运行控制与清理**：当后端以自动运行模式启动时，宿主在 `start()` 成功后立即调用 `resume()`（并在 `reset()` 后恢复）；`dispose()` 先尝试通知远端清理，再关闭底层 `MessagePort` 或 `WebSocket` 连接。
+4. **运行控制与清理**：当后端以自动运行模式启动时，宿主在 `start()` 成功后立即调用 `resume()`（并在 `reset()` 后恢复）；`dispose()` 先尝试通知远端清理，再关闭底层 `MessagePort`、`WebSocket` 或 Stdio `stdin` 通道以等待伴生进程退出。
 
 ## 示例
 

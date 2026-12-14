@@ -1,6 +1,6 @@
 import type { TimePs } from '@mica-js/core';
 import type { Event } from '@mica-js/core/lifecycle';
-import type { DeviceRegistry } from '@mica-js/document/fused';
+import type { DeviceRegistry, Value } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
 import type {
   DiskReader,
@@ -37,6 +37,7 @@ export interface Scene3DBackendRunInput {
   readonly writeDisk?: DiskWriter;
   readonly programs?: ProgramSources;
   readonly binaryOverrides?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
+  readonly engineOptions?: Readonly<Record<string, Value>>;
 }
 
 export interface Scene3DBackendRun {
