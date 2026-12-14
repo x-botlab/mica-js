@@ -2,7 +2,13 @@ export type RpcMessage =
   | { kind: 'call' | 'listen'; id: number; service: string; member: string; args: unknown[] }
   | { kind: 'unlisten'; id: number }
   | { kind: 'result'; id: number; value: unknown }
-  | { kind: 'error' | 'subscription-error'; id: number; name: string; message: string }
+  | {
+      kind: 'error' | 'subscription-error';
+      id: number;
+      name: string;
+      message: string;
+      code?: string;
+    }
   | { kind: 'event'; id: number; args: unknown[] }
   | { kind: 'close' };
 
@@ -28,7 +34,11 @@ export function isRpcMessage(value: unknown): value is RpcMessage {
       return Object.hasOwn(message, 'value');
     case 'error':
     case 'subscription-error':
-      return typeof message.name === 'string' && typeof message.message === 'string';
+      return (
+        typeof message.name === 'string' &&
+        typeof message.message === 'string' &&
+        (message.code === undefined || typeof message.code === 'string')
+      );
     case 'event':
       return Array.isArray(message.args);
     default:

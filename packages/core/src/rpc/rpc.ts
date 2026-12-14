@@ -26,8 +26,9 @@ type Subscription<TTransfer> = {
   stop: (() => void) | undefined;
 };
 
-function rpcError(name: string, message: string): Error {
-  return Object.assign(new Error(message), { name });
+function rpcError(name: string, message: string, code?: string): Error {
+  const err = Object.assign(new Error(message), { name });
+  return code === undefined ? err : Object.assign(err, { code });
 }
 
 function findMethod(service: object, member: string): Callable {
@@ -132,8 +133,15 @@ export function createRpc<TTransfer = Transferable>(
   function sendFailure(kind: 'error' | 'subscription-error', id: number, error: unknown): void {
     if (closed) return;
     const failure = asError(error);
+    const code = (failure as { readonly code?: unknown }).code;
     try {
-      send({ kind, id, name: failure.name, message: failure.message });
+      send({
+        kind,
+        id,
+        name: failure.name,
+        message: failure.message,
+        ...(typeof code === 'string' && code.length > 0 ? { code } : {}),
+      });
     } catch (sendError) {
       report(sendError);
       disconnect();
@@ -239,10 +247,10 @@ export function createRpc<TTransfer = Transferable>(
         settle(message.id)?.resolve(message.value);
         break;
       case 'error':
-        settle(message.id)?.reject(rpcError(message.name, message.message));
+        settle(message.id)?.reject(rpcError(message.name, message.message, message.code));
         break;
       case 'subscription-error': {
-        const failure = rpcError(message.name, message.message);
+        const failure = rpcError(message.name, message.message, message.code);
         const active = listeners.delete(message.id);
         const entry = settle(message.id);
         if (entry) entry.reject(failure);

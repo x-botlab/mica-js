@@ -229,6 +229,9 @@ importers:
 
   apps/playground:
     dependencies:
+      '@mica-js/backend':
+        specifier: workspace:*
+        version: link:../../packages/backend
       '@mica-js/core':
         specifier: workspace:*
         version: link:../../packages/core
@@ -311,6 +314,28 @@ importers:
       '@mica-js/simulator':
         specifier: workspace:*
         version: link:../../packages/simulator
+      '@types/node':
+        specifier: ^24.19.2
+        version: 24.19.2
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.0.5(@types/node@24.19.2)(vite@8.3.4(@types/node@24.19.2)(jiti@2.7.0)(yaml@2.9.1))
+
+  packages/backend:
+    dependencies:
+      '@mica-js/core':
+        specifier: workspace:*
+        version: link:../core
+      '@mica-js/document':
+        specifier: workspace:*
+        version: link:../document
+      '@mica-js/sdk':
+        specifier: workspace:*
+        version: link:../sdk
+    devDependencies:
       '@types/node':
         specifier: ^24.19.2
         version: 24.19.2
@@ -413,6 +438,9 @@ importers:
 
   packages/editor:
     dependencies:
+      '@mica-js/backend':
+        specifier: workspace:*
+        version: link:../backend
       '@mica-js/core':
         specifier: workspace:*
         version: link:../core
@@ -471,6 +499,9 @@ importers:
 
   packages/physics-mujoco:
     dependencies:
+      '@mica-js/backend':
+        specifier: workspace:*
+        version: link:../backend
       '@mica-js/core':
         specifier: workspace:*
         version: link:../core

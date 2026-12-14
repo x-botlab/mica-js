@@ -474,6 +474,9 @@ export async function createScene3DWorkbench(
       mode: activeRun === undefined ? 'edit' : 'run',
       busy,
       ...(simulationTransition && { simulationTransition }),
+      ...(activeRun?.capabilities === undefined
+        ? {}
+        : { backendCapabilities: activeRun.capabilities }),
       readOnly: !currentAccess.edit.allowed || followCamera,
       followCamera,
       canUndo: !followCamera && session.canUndo,
@@ -605,6 +608,7 @@ export async function createScene3DWorkbench(
       busy ||
       activeRun !== undefined ||
       options.startRun !== undefined ||
+      options.backend !== undefined ||
       options.warmup === false ||
       session.document.physics !== undefined ||
       meteredConnection()
@@ -619,6 +623,7 @@ export async function createScene3DWorkbench(
         busy ||
         activeRun !== undefined ||
         options.startRun !== undefined ||
+        options.backend !== undefined ||
         session.document.physics !== undefined
       ) {
         return;
@@ -698,6 +703,10 @@ export async function createScene3DWorkbench(
         debugBridge.attach({ debug: activeRun.debug });
       }
       paused = activeRun.paused === true;
+      if (activeRun.initialFrame !== undefined && activeRun.bodyOrder !== undefined) {
+        session.renderScene.applyBodyPoses(activeRun.initialFrame, activeRun.bodyOrder);
+        physicsSink?.(activeRun.initialFrame, activeRun.bodyOrder);
+      }
       await session.restartRun((id) => activeRun?.getModel(id));
       if (paused) audioHost.suspend();
       else audioHost.resume();
@@ -717,6 +726,19 @@ export async function createScene3DWorkbench(
     const createRun = (): Promise<Scene3DRun> => {
       if (options.startRun !== undefined) {
         return options.startRun(runDocument, session.placements);
+      }
+      if (options.backend !== undefined) {
+        return options.backend.startRun({
+          document: runDocument,
+          placements: session.placements,
+          registry: options.registry,
+          ...(resolveResourceOption === undefined
+            ? {}
+            : { resolveResource: resolveResourceOption }),
+          ...(readDiskOption === undefined ? {} : { readDisk: readDiskOption }),
+          ...(writeDiskOption === undefined ? {} : { writeDisk: writeDiskOption }),
+          ...(options.programs === undefined ? {} : { programs: options.programs }),
+        });
       }
       if (runDocument.physics !== undefined) {
         return startScene3DPhysicsRun({
@@ -794,6 +816,23 @@ export async function createScene3DWorkbench(
     next.setDebugTelemetry?.(debugTelemetryWanted);
     next.setElectricalProbe?.(electricalProbeWanted);
     next.setSensorDebug?.(sensorDebugWanted);
+    if (next.initialFrame !== undefined && next.bodyOrder !== undefined) {
+      session.renderScene.applyBodyPoses(next.initialFrame, next.bodyOrder);
+      physicsSink?.(next.initialFrame, next.bodyOrder);
+    }
+    if (next.onDidFault !== undefined) {
+      runSubscriptions.add(
+        next.onDidFault((fault) => {
+          if (disposed || activeRun !== next) return;
+          reported.fire({
+            code: fault.code ?? 'scene3d/backend-fault',
+            message: fault.message,
+            severity: 'error',
+          });
+          options.onDiagnostic?.(new Error(fault.message));
+        }),
+      );
+    }
     if (next.onDidReachTimeLimit !== undefined) {
       runSubscriptions.add(
         next.onDidReachTimeLimit(({ maxVirtualTimePs }) => {
@@ -3294,8 +3333,11 @@ function Workbench({
             paused={paused}
             timeLimit={state.timeLimit}
             timeScale={timeScale}
+            {...(state.backendCapabilities?.maxTimeScale === undefined
+              ? {}
+              : { maxTimeScale: state.backendCapabilities.maxTimeScale })}
             muted={muted}
-            hasStartRun={options.startRun !== undefined}
+            hasStartRun={options.startRun !== undefined || options.backend !== undefined}
             hasTimeControls={hasTimeControls}
             hasAudio={options.audio !== undefined}
             hasWrench={hasWrench}
