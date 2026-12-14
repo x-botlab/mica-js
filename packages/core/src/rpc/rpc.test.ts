@@ -184,3 +184,38 @@ test('disconnect rejects pending and subsequent calls and releases subscriptions
     rpc.close();
   }
 });
+
+test('remote error code is preserved when present and omitted otherwise', async () => {
+  const rpc = pair();
+  try {
+    rpc.server.register(serviceService, {
+      withCode() {
+        throw Object.assign(new Error('unknown target'), {
+          name: 'DebugError',
+          code: 'debug/unknown-target',
+        });
+      },
+      withoutCode() {
+        throw Object.assign(new Error('plain error'), { name: 'PlainError' });
+      },
+    });
+    const proxy = rpc.client.getProxy<{
+      withCode(): Promise<void>;
+      withoutCode(): Promise<void>;
+    }>(serviceService);
+    await assert.rejects(proxy.withCode(), {
+      name: 'DebugError',
+      message: 'unknown target',
+      code: 'debug/unknown-target',
+    });
+    try {
+      await proxy.withoutCode();
+      assert.fail('expected rejection');
+    } catch (cause) {
+      assert.equal((cause as Error).name, 'PlainError');
+      assert.equal((cause as { code?: unknown }).code, undefined);
+    }
+  } finally {
+    rpc.close();
+  }
+});
