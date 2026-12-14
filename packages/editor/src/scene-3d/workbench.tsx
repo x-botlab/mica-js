@@ -1716,6 +1716,7 @@ function Workbench({
     fieldsAndWelds: true,
     beaconsAndFt: true,
   });
+  const [cameraView, setCameraView] = useState<Scene3DCamera>('perspective');
   const [cameraPreviewEnabled, setCameraPreviewEnabled] = useState(false);
   const [cameraPreviewMode, setCameraPreviewMode] = useState<'single' | 'grid'>('single');
   const [selectedCameraKey, setSelectedCameraKey] = useState<string>();
@@ -3007,6 +3008,7 @@ function Workbench({
   });
 
   function setView(next: Scene3DCamera) {
+    setCameraView(next);
     viewport.current?.setView(next);
   }
 
@@ -3534,6 +3536,7 @@ function Workbench({
             running={running}
             paused={paused}
             followCamera={followCamera}
+            cameraView={cameraView}
             onSetView={setView}
             onFit={() => viewport.current?.fit()}
             onToggleFollow={toggleFollow}
