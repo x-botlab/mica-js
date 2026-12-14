@@ -120,9 +120,12 @@ export interface IBackendHostService {
 | `Float32Array`      | tag `85`（little-endian）  | 4        |
 | `Float64Array`      | tag `86`（little-endian）  | 8        |
 
+- 帧内所有数组、字节串、文本串与 Map MUST 使用确定长度（definite-length）CBOR 编码，且 Map 键 MUST 为 UTF-8 文本串。
+- `TimePs`、地址与长度等整数字段 MUST 保持在 JS 安全整数范围 `[0, 2^53 - 1]` 内。
 - 64 位整数（包含皮秒级 `TimePs`）使用 CBOR 64 位无符号/负整数（major type `0` / `1`）编码。
 - Map 中值为 `undefined` 的属性（包括 `void` RPC 返回 `{ kind: 'result', id, value: undefined }`）MUST 编码为 CBOR `undefined`（`0xf7`）以保留 `Object.hasOwn(msg, 'value')` 键存在性。
-- 接收端解码单条 CBOR 帧时 MUST 校验无尾随多余字节，并将畸形帧交由 RPC 协议错误通道处理。
+- RPC `error` 与 `subscription-error` 消息 MAY 携带可选 `code?: string` 字段（解码端还原到 `Error.code`），用于跨进程透传 [RFC 0034](./0034-workbench-debug-host.md) `debug/*` 诊断码。
+- 接收端解码单条 CBOR 帧时 MUST 校验无尾随多余字节；畸形 CBOR 帧或非预期传输层断连 MUST 通过 `onDidFault` 上报（其中非预期断连使用 `code: 'backend/disconnected'`）。
 
 ## 运行时
 

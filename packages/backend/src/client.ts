@@ -201,6 +201,18 @@ export async function createBackendClient(
   const faultEmitter = new Emitter<BackendFault>();
   const eventEmitters = new Map<string, Map<string, Emitter<ModelEvent<Value>>>>();
   const limitEmitter = new Emitter<Scene3DTimeLimitEvent>();
+  let disposed = false;
+  const rpcErrorSub = rpc.onDidError((error) => {
+    if (!disposed) faultEmitter.fire(asFault(error));
+  });
+  const rpcCloseSub = rpc.onDidClose(() => {
+    if (!disposed) {
+      faultEmitter.fire({
+        code: 'backend/disconnected',
+        message: 'Backend connection closed unexpectedly.',
+      });
+    }
+  });
   let reachedLimit: Scene3DTimeLimitEvent | undefined;
   const limitUnsub = proxy.onDidReachTimeLimit((event) => {
     reachedLimit = event;
@@ -290,30 +302,46 @@ export async function createBackendClient(
         continueEmitter.dispose();
       };
 
+      const makeDebugError = (code: string, message: string) =>
+        Object.assign(new Error(message), { name: 'BackendDebugError', code });
+      const invokeDebug = async <T>(call: () => Promise<T>): Promise<T> => {
+        if (disposed) {
+          throw makeDebugError('debug/disconnected', 'Debug session disconnected.');
+        }
+        try {
+          return await call();
+        } catch (cause) {
+          if (cause instanceof Error && cause.name === 'RpcDisconnectedError') {
+            throw makeDebugError('debug/disconnected', cause.message);
+          }
+          throw cause;
+        }
+      };
+
       debugService = {
         getTargets: () => cachedTargets,
         onDidChangeTargets: targetsEmitter.event,
         onDidStop: stopEmitter.event,
         onDidContinue: continueEmitter.event,
         setBreakpoints: (instanceId, breakpoints) =>
-          debugProxy.setBreakpoints(instanceId, breakpoints),
+          invokeDebug(() => debugProxy.setBreakpoints(instanceId, breakpoints)),
         setExceptionBreakpoints: (instanceId, filters) =>
-          debugProxy.setExceptionBreakpoints(instanceId, filters),
-        pause: () => debugProxy.pause(),
-        continue: () => debugProxy.continue(),
+          invokeDebug(() => debugProxy.setExceptionBreakpoints(instanceId, filters)),
+        pause: () => invokeDebug(() => debugProxy.pause()),
+        continue: () => invokeDebug(() => debugProxy.continue()),
         stepInstruction: (instanceId, stepOptions) =>
-          debugProxy.stepInstruction(instanceId, stepOptions),
-        reset: (resetOptions) => debugProxy.reset(resetOptions),
-        getExecutionState: (instanceId) => debugProxy.getExecutionState(instanceId),
-        readRegisters: (instanceId, groupId) => debugProxy.readRegisters(instanceId, groupId),
+          invokeDebug(() => debugProxy.stepInstruction(instanceId, stepOptions)),
+        reset: (resetOptions) => invokeDebug(() => debugProxy.reset(resetOptions)),
+        getExecutionState: (instanceId) =>
+          invokeDebug(() => debugProxy.getExecutionState(instanceId)),
+        readRegisters: (instanceId, groupId) =>
+          invokeDebug(() => debugProxy.readRegisters(instanceId, groupId)),
         readMemory: (instanceId, addressSpace, address, length) =>
-          debugProxy.readMemory(instanceId, addressSpace, address, length),
+          invokeDebug(() => debugProxy.readMemory(instanceId, addressSpace, address, length)),
         disassemble: (instanceId, address, count) =>
-          debugProxy.disassemble(instanceId, address, count),
+          invokeDebug(() => debugProxy.disassemble(instanceId, address, count)),
       };
     }
-
-    let disposed = false;
 
     return {
       ...(started.capabilities === undefined ? {} : { capabilities: started.capabilities }),
@@ -370,6 +398,8 @@ export async function createBackendClient(
           /* Best-effort remote teardown before closing the RPC port. */
         } finally {
           debugCleanup?.();
+          rpcErrorSub.dispose();
+          rpcCloseSub.dispose();
           poseUnsub();
           electricalUnsub();
           sensorDebugUnsub();
@@ -391,7 +421,10 @@ export async function createBackendClient(
       },
     };
   } catch (cause) {
+    disposed = true;
     debugCleanup?.();
+    rpcErrorSub.dispose();
+    rpcCloseSub.dispose();
     poseUnsub();
     electricalUnsub();
     sensorDebugUnsub();

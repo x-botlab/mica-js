@@ -215,8 +215,10 @@ export function createWebSocketBackend(options: WebSocketBackendOptions): Scene3
         ...(autoResume ? {} : { paused: true }),
         ...(input.maxVirtualTimePs === undefined
           ? {}
-          : { maxVirtualTimePs: input.maxVirtualTimePs }),
-        onDidReachTimeLimit: client.onDidReachTimeLimit,
+          : {
+              maxVirtualTimePs: input.maxVirtualTimePs,
+              onDidReachTimeLimit: client.onDidReachTimeLimit,
+            }),
         onDidElectricalSnapshot: client.onDidElectricalSnapshot,
         onDidSensorDebugSnapshot: client.onDidSensorDebugSnapshot,
         onDidFault: client.onDidFault,

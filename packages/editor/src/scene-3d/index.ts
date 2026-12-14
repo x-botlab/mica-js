@@ -18,6 +18,7 @@ export type {
   Scene3DReplayMarker,
   Scene3DReplayMarkerKind,
   BackendCapabilities,
+  BackendFault,
   Scene3DBackend,
   Scene3DBackendRun,
   Scene3DBackendRunInput,

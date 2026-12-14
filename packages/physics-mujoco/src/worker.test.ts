@@ -1496,6 +1496,7 @@ device P2Arena() {
     });
     expect(run.capabilities?.backendId).toBe('web-mujoco');
     expect(run.paused).toBe(true);
+    expect(run.onDidReachTimeLimit).toBeUndefined();
     await run.dispose();
     expect(terminatedCount).toBe(2);
   });

@@ -9,7 +9,7 @@ import type {
   Scene3DPhysicsConfig,
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
-import type { BackendCapabilities, Scene3DBackend } from '@mica-js/backend';
+import type { BackendCapabilities, BackendFault, Scene3DBackend } from '@mica-js/backend';
 import type { IWorkbenchDebugService, RuntimeModelClient } from '@mica-js/sdk/fused';
 import type {
   PhysicsExternalWrench,
@@ -54,6 +54,7 @@ export type {
 export type { IWorkbenchTheme, WorkbenchTheme } from '../workbench/theme';
 export type {
   BackendCapabilities,
+  BackendFault,
   Scene3DBackend,
   Scene3DBackendRun,
   Scene3DBackendRunInput,
@@ -65,6 +66,7 @@ export interface Scene3DRun {
   readonly capabilities?: BackendCapabilities;
   readonly debug?: IWorkbenchDebugService;
   readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
+  readonly initialFrame?: PhysicsWorldPoseFrame;
   readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
   readonly maxVirtualTimePs?: TimePs | undefined;
   /** An already started worker may replay this event synchronously on subscription. */
@@ -74,6 +76,7 @@ export interface Scene3DRun {
   }>;
   readonly onDidElectricalSnapshot?: Event<Scene3DElectricalSnapshot>;
   readonly onDidSensorDebugSnapshot?: Event<PhysicsSensorDebugSnapshot>;
+  readonly onDidFault?: Event<BackendFault>;
   readonly durationMs?: number;
   readonly markers?: readonly Scene3DReplayMarker[];
   readonly replayMeta?: {
@@ -127,6 +130,7 @@ export interface Scene3DWorkbenchOptions extends Omit<
 export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
   readonly followCamera: boolean;
   readonly simulationTransition?: 'starting' | 'stopping' | 'restarting';
+  readonly backendCapabilities?: BackendCapabilities;
   readonly tool: Scene3DTool;
   readonly placing: boolean;
   readonly paused: boolean;
@@ -226,6 +230,7 @@ export type Scene3DWorkbenchContributions =
 export interface Scene3DWorkbench
   extends Disposable, IWorkbenchApi<Scene3DDocument, Scene3DWorkbenchState, Scene3DCommandMap> {
   readonly audio: Scene3DAudioControls;
+  readonly debug: IWorkbenchDebugService;
   readonly onDidChangeSelection: Event<readonly string[]>;
   getSelection(): readonly string[];
   setSelection(ids: readonly string[]): void;

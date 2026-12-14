@@ -580,4 +580,182 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
     expect(errors[0]!.name).toBe('RpcProtocolError');
     clientRpc.dispose();
   });
+
+  it('fires backend/disconnected on unexpected close, preserves debug error codes, and toggles time limit handler', async () => {
+    const [clientSock, serverSock] = createMockWebSocketPair();
+    const serverRpc = createRpc(createWebSocketRpcPort(serverSock));
+
+    const caps: BackendCapabilities = {
+      protocolVersion: BACKEND_PROTOCOL_VERSION,
+      backendId: 'mica-bedrock',
+      backendVersion: '0.1.0',
+      parallelPartitions: false,
+      debug: true,
+      hardwareBridge: false,
+      maxTimeScale: 4,
+    };
+
+    serverRpc.register(backendSimService, {
+      async handshake() {
+        return caps;
+      },
+      async start() {
+        return {
+          bodyOrder: [],
+          models: [],
+          initialFrame: { bodyPoses: new Float32Array(0) },
+          capabilities: caps,
+        };
+      },
+      async callModelMethod() {
+        return null;
+      },
+      applyExternalWrench() {},
+      setDebugTelemetry() {},
+      setElectricalProbe() {},
+      setSensorDebug() {},
+      async step() {},
+      async resume() {},
+      async pause() {},
+      setTimeScale() {},
+      async reset() {},
+      async dispose() {},
+      onDidPoseFrame: () => () => {},
+      onDidReachTimeLimit: () => () => {},
+      onDidElectricalSnapshot: () => () => {},
+      onDidSensorDebugSnapshot: () => () => {},
+      onDidModelEvent: () => () => {},
+      onDidFault: () => () => {},
+    });
+
+    serverRpc.register(backendDebugService, {
+      async getTargets() {
+        return [];
+      },
+      async setBreakpoints() {
+        throw Object.assign(new Error('unknown target'), {
+          name: 'DebugError',
+          code: 'debug/unknown-target',
+        });
+      },
+      async setExceptionBreakpoints() {},
+      async pause() {
+        throw Object.assign(new Error('bad state'), { code: 'debug/unavailable-state' });
+      },
+      async continue() {},
+      async stepInstruction() {
+        return { outcome: 'waiting', simTime: timePs(0) };
+      },
+      async reset() {
+        return undefined;
+      },
+      async getExecutionState() {
+        return { pc: 0, halted: true };
+      },
+      async readRegisters() {
+        return {};
+      },
+      async readMemory() {
+        return new Uint8Array(0);
+      },
+      async disassemble() {
+        return [];
+      },
+      onDidChangeTargets: () => () => {},
+      onDidStop: () => () => {},
+      onDidContinue: () => () => {},
+    });
+
+    const client = await createBackendClient(createWebSocketRpcPort(clientSock), {
+      document: emptyDoc,
+      registry: emptyRegistry,
+    });
+    const faults: Array<{ code?: string; message: string }> = [];
+    const faultSub = client.onDidFault((fault) => faults.push(fault));
+
+    await expect(client.debug!.setBreakpoints('missing', [])).rejects.toMatchObject({
+      code: 'debug/unknown-target',
+    });
+
+    // Unexpected peer socket close triggers backend/disconnected fault
+    serverSock.close();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(faults).toEqual([
+      {
+        code: 'backend/disconnected',
+        message: 'Backend connection closed unexpectedly.',
+      },
+    ]);
+
+    // Subsequent debug calls after disconnect reject with debug/disconnected
+    await expect(client.debug!.pause()).rejects.toMatchObject({
+      code: 'debug/disconnected',
+    });
+
+    faultSub.dispose();
+    await client.dispose();
+    serverRpc.dispose();
+
+    // Intentional dispose must NOT emit backend/disconnected; and maxVirtualTimePs gates onDidReachTimeLimit
+    const makeLimitedBackend = () =>
+      createWebSocketBackend({
+        url: 'ws://127.0.0.1:9420',
+        createSocket() {
+          const [cSock, sSock] = createMockWebSocketPair();
+          const sRpc = createRpc(createWebSocketRpcPort(sSock));
+          sRpc.register(backendSimService, {
+            async handshake() {
+              return caps;
+            },
+            async start() {
+              return {
+                bodyOrder: [],
+                models: [],
+                initialFrame: { bodyPoses: new Float32Array(0) },
+              };
+            },
+            async callModelMethod() {
+              return null;
+            },
+            applyExternalWrench() {},
+            setDebugTelemetry() {},
+            setElectricalProbe() {},
+            setSensorDebug() {},
+            async step() {},
+            async resume() {},
+            async pause() {},
+            setTimeScale() {},
+            async reset() {},
+            async dispose() {},
+            onDidPoseFrame: () => () => {},
+            onDidReachTimeLimit: () => () => {},
+            onDidElectricalSnapshot: () => () => {},
+            onDidSensorDebugSnapshot: () => () => {},
+            onDidModelEvent: () => () => {},
+            onDidFault: () => () => {},
+          });
+          return cSock;
+        },
+      });
+
+    const unlimitedRun = await makeLimitedBackend().startRun({
+      document: emptyDoc,
+      placements: new Map(),
+      registry: emptyRegistry,
+    });
+    const intentionalFaults: unknown[] = [];
+    unlimitedRun.onDidFault?.((f) => intentionalFaults.push(f));
+    expect(unlimitedRun.onDidReachTimeLimit).toBeUndefined();
+    await unlimitedRun.dispose();
+    expect(intentionalFaults).toEqual([]);
+
+    const limitedRun = await makeLimitedBackend().startRun({
+      document: emptyDoc,
+      placements: new Map(),
+      registry: emptyRegistry,
+      maxVirtualTimePs: timePs(1000),
+    });
+    expect(limitedRun.onDidReachTimeLimit).toBeDefined();
+    await limitedRun.dispose();
+  });
 });

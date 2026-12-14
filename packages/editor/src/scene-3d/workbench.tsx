@@ -76,6 +76,7 @@ import {
 import { changeMount, getPose, relativePose, withPose } from './editing';
 import { applyPose, IDENTITY_POSE, RenderScene } from './render-scene';
 import { createScene3DAudioHost } from './audio';
+import { createScene3DDebugBridge } from './debug-bridge';
 import { FramePicker } from './frame-picker';
 import { ObjectTree } from './object-tree';
 import { ScenePathPanel } from './path-panel';
@@ -263,6 +264,7 @@ export async function createScene3DWorkbench(
   let htmlViews: IHtmlViewHost | undefined;
   let document = session.document;
   let activeRun: Scene3DRun | undefined;
+  const debugBridge = createScene3DDebugBridge();
   const runSubscriptions = new DisposableStore();
   let timeLimit: Scene3DWorkbenchState['timeLimit'];
   let debugTelemetryWanted = false;
@@ -302,6 +304,9 @@ export async function createScene3DWorkbench(
       mode: activeRun === undefined ? 'edit' : 'run',
       busy,
       ...(simulationTransition && { simulationTransition }),
+      ...(activeRun?.capabilities === undefined
+        ? {}
+        : { backendCapabilities: activeRun.capabilities }),
       readOnly: readOnly || followCamera,
       followCamera,
       canUndo: !followCamera && session.canUndo,
@@ -396,6 +401,7 @@ export async function createScene3DWorkbench(
   function detachRun() {
     const previous = activeRun;
     activeRun = undefined;
+    debugBridge.detach();
     paused = false;
     timeLimit = undefined;
     audioHost.suspend();
@@ -442,6 +448,10 @@ export async function createScene3DWorkbench(
       activeRun.setTimeScale?.(timeScale);
       await activeRun.reset();
       paused = activeRun.paused === true;
+      if (activeRun.initialFrame !== undefined && activeRun.bodyOrder !== undefined) {
+        session.renderScene.applyBodyPoses(activeRun.initialFrame, activeRun.bodyOrder);
+        physicsSink?.(activeRun.initialFrame, activeRun.bodyOrder);
+      }
       await session.restartRun((id) => activeRun?.getModel(id));
       if (paused) audioHost.suspend();
       else audioHost.resume();
@@ -474,6 +484,7 @@ export async function createScene3DWorkbench(
     const old = activeRun;
     runSubscriptions.clear();
     activeRun = next;
+    debugBridge.attach(next.debug);
     paused = next.paused === true;
     const { maxVirtualTimePs } = next;
     timeLimit = maxVirtualTimePs === undefined ? undefined : { maxVirtualTimePs, phase: 'normal' };
@@ -481,6 +492,23 @@ export async function createScene3DWorkbench(
     next.setDebugTelemetry?.(debugTelemetryWanted);
     next.setElectricalProbe?.(electricalProbeWanted);
     next.setSensorDebug?.(sensorDebugWanted);
+    if (next.initialFrame !== undefined && next.bodyOrder !== undefined) {
+      session.renderScene.applyBodyPoses(next.initialFrame, next.bodyOrder);
+      physicsSink?.(next.initialFrame, next.bodyOrder);
+    }
+    if (next.onDidFault !== undefined) {
+      runSubscriptions.add(
+        next.onDidFault((fault) => {
+          if (disposed || activeRun !== next) return;
+          reported.fire({
+            code: fault.code ?? 'scene3d/backend-fault',
+            message: fault.message,
+            severity: 'error',
+          });
+          options.onDiagnostic?.(new Error(fault.message));
+        }),
+      );
+    }
     if (next.onDidReachTimeLimit !== undefined) {
       runSubscriptions.add(
         next.onDidReachTimeLimit(({ maxVirtualTimePs }) => {
@@ -938,6 +966,7 @@ export async function createScene3DWorkbench(
 
   const workbench: Scene3DWorkbench = {
     contextKeys,
+    debug: debugBridge.service,
     onDidChangeContent: contentChanged.event,
     onDidChangeSelection: selectionChanged.event,
     onDidChangeState: stateChanged.event,
@@ -984,6 +1013,7 @@ export async function createScene3DWorkbench(
       if (disposed) return;
       disposed = true;
       abort.abort();
+      debugBridge.dispose();
       subscription.dispose();
       runSubscriptions.dispose();
       contentChanged.dispose();
@@ -2872,6 +2902,9 @@ function Workbench({
             paused={paused}
             timeLimit={state.timeLimit}
             timeScale={timeScale}
+            {...(state.backendCapabilities?.maxTimeScale === undefined
+              ? {}
+              : { maxTimeScale: state.backendCapabilities.maxTimeScale })}
             muted={muted}
             hasStartRun={options.startRun !== undefined || options.backend !== undefined}
             hasTimeControls={hasTimeControls}
