@@ -47,8 +47,8 @@ JSON；依赖与资源全部内联，产物不含运行时模块导入、动态�
 ## 预置器件包
 
 工作台演示使用 `apps/playground/fixtures/workbench/` 中提交的发布包（button、led、at89c52、
-buzzer、ct117e-m4），它们由独立仓库 `x-botlab/mica-devices` 构建后拷入；本仓库不再构建
-器件源码。更新器件时，从该仓库重新导出对应 `dist/` 与 `release.json` 覆盖此目录。
+buzzer、ct117e-m4），它们为预先构建好的统一器件发布包；本仓库不维护这些器件的源码，
+更新器件时用对应的 `dist/` 与 `release.json` 构建产物覆盖此目录。
 
 ## 独立 2D 融合工作台（已冻结）
 
