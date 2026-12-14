@@ -56,6 +56,14 @@
       #scene-status {
         color: #a3a3a3;
       }
+      #scene-demo-select {
+        padding: 3px 8px;
+        border: 1px solid #444;
+        border-radius: 5px;
+        color: inherit;
+        background: #262626;
+        font: inherit;
+      }
       .demo-scene-catalog {
         display: grid;
         gap: 2px;
@@ -123,6 +131,14 @@
   <body>
     <header class="scene-demo-header">
       <strong id="scene-title">ramp-demo.scene3d</strong>
+      <select id="scene-demo-select" aria-label="切换示例场景">
+        <option value="">坡道与板卡（纯电气 · 零 MuJoCo）</option>
+        <option value="stm32f103">STM32F103 纯电气电路（零 MuJoCo）</option>
+        <option value="mcu-debug">MCU 器件级断点调试（物理联仿）</option>
+        <option value="robotics-arena">综合测试场（物理 + 多分区联仿）</option>
+        <option value="balance-robot">自平衡车（物理 + 电气联仿）</option>
+        <option value="wrist">机械臂与探头（多级挂载）</option>
+      </select>
       <span id="scene-status" role="status">加载中</span>
       <span id="scene-error" role="alert" hidden></span>
       <div class="scene-demo-backend">

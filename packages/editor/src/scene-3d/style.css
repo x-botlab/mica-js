@@ -90,6 +90,43 @@
 .mica-scene3d-grab[data-mode='point'] {
   border-color: #fb923c;
 }
+.mica-scene3d-context-lost {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  color: var(--mica-fg, white);
+  font-size: 13px;
+  background: color-mix(in srgb, var(--mica-canvas-background, #000) 72%, transparent);
+}
+.mica-scene3d-marquee {
+  position: absolute;
+  z-index: 4;
+  border: 1px solid var(--mica-canvas-selection, #38bdf8);
+  background: rgba(56, 189, 248, 0.14);
+  pointer-events: none;
+  box-sizing: border-box;
+}
+.mica-scene3d-multi-select {
+  display: grid;
+  gap: 8px;
+}
+.mica-scene3d-multi-select-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mica-scene3d-multi-select-actions button {
+  padding: 4px 8px;
+  border: 1px solid var(--mica-border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mica-text);
+  font-size: 12px;
+  cursor: pointer;
+}
 .mica-scene3d-view > .mica-wb-simulation-loading {
   z-index: 6;
 }
@@ -219,7 +256,7 @@
     background: color-mix(in srgb, var(--scene-glass-ink) 10%, transparent);
   }
   &[aria-pressed='true'],
-  &[aria-expanded='true'],
+  &:not(.mica-scene3d-tree-toggle)[aria-expanded='true'],
   &[aria-checked='true'],
   &.mica-scene3d-resume {
     background: color-mix(in srgb, var(--scene-glass-ink) 18%, transparent);
@@ -243,12 +280,20 @@
   padding-inline: 8px;
   gap: 3px;
 }
+.mica-scene3d .mica-scene3d-more-trigger {
+  anchor-name: var(--more-menu-anchor);
+}
 .mica-scene3d-more:popover-open {
   position: fixed;
+  position-anchor: var(--more-menu-anchor);
   inset: auto;
   top: anchor(bottom);
   right: anchor(right);
-  margin: 10px 0;
+  position-try-fallbacks:
+    flip-block,
+    flip-inline,
+    flip-block flip-inline;
+  margin: 6px 0;
   flex-direction: column;
   min-width: 120px;
   max-width: min(260px, 90cqw);
@@ -755,12 +800,25 @@
     flip-inline,
     flip-block flip-inline;
   margin: 4px 0;
-  width: max(220px, anchor-size(width));
-  max-width: calc(100vw - 12px);
+  min-width: max(240px, anchor-size(width));
+  width: max-content;
+  max-width: min(340px, calc(100vw - 12px));
   max-height: min(300px, 45vh);
   overflow: auto;
   padding: 4px;
   color: var(--mica-text);
+}
+.mica-scene3d-frame-menu .mica-scene3d-row {
+  white-space: nowrap;
+}
+.mica-scene3d-frame-menu .mica-scene3d-row .codicon {
+  flex-shrink: 0;
+}
+.mica-scene3d-frame-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .mica-scene3d-frame-menu .codicon-check {
   margin-inline-start: auto;

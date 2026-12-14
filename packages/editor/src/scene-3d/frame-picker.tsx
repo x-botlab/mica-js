@@ -50,6 +50,7 @@ export function FramePicker({
         type="button"
         className="mica-scene3d-row"
         aria-pressed={selected}
+        title={name}
         disabled={disabled}
         onClick={() => {
           menu.current?.hidePopover();
@@ -58,7 +59,7 @@ export function FramePicker({
         }}
       >
         <Icon name={icon} />
-        {name}
+        <span className="mica-scene3d-frame-label">{name}</span>
         {selected && <Icon name="check" />}
       </button>
     );

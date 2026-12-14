@@ -13,6 +13,7 @@ export function findPlacement(
   ray: Ray,
   parent: Scene3DMount['parent'] | undefined,
   free: boolean,
+  floorY = 0,
 ): { kind: PlacementKind; worldPose: Scene3DPose; pose: Scene3DPose } | undefined {
   const frame = parent === undefined ? scene.root : scene.frame(parent.instance, parent.body);
   if (frame === undefined) return;
@@ -58,12 +59,13 @@ export function findPlacement(
     };
   }
 
+  const targetY = parent === undefined ? floorY : 0;
   const localRay = ray.clone().applyMatrix4(worldFrame.clone().invert());
   if (Math.abs(localRay.direction.y) < 1e-8) return;
-  const distance = -localRay.origin.y / localRay.direction.y;
+  const distance = (targetY - localRay.origin.y) / localRay.direction.y;
   if (distance < 0) return;
   const point = localRay.at(distance, new Vector3());
-  point.y = 0;
+  point.y = targetY;
   return {
     kind: 'free',
     worldPose: poseInFrame(worldFrame.clone().setPosition(point.clone().applyMatrix4(worldFrame))),

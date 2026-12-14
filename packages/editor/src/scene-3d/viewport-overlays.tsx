@@ -293,6 +293,7 @@ export function Scene3DBottomBars({
   running,
   paused,
   followCamera,
+  cameraView = 'perspective',
   onSetView,
   onFit,
   onToggleFollow,
@@ -303,6 +304,7 @@ export function Scene3DBottomBars({
   readonly running: boolean;
   readonly paused: boolean;
   readonly followCamera: boolean;
+  readonly cameraView?: Scene3DCamera;
   readonly onSetView: (camera: Scene3DCamera) => void;
   readonly onFit: () => void;
   readonly onToggleFollow: () => void;
@@ -332,14 +334,15 @@ export function Scene3DBottomBars({
       <div className="mica-scene3d-camera" role="group" aria-label="视口控制">
         <button
           type="button"
-          aria-label="透视"
-          title="透视视图"
-          onClick={() => onSetView('perspective')}
+          aria-label={cameraView === 'top' ? '俯视视图' : '透视视图'}
+          title={
+            cameraView === 'top'
+              ? '当前：2D 俯视（点击切换为 3D 透视）'
+              : '当前：3D 透视（点击切换为 2D 俯视）'
+          }
+          onClick={() => onSetView(cameraView === 'top' ? 'perspective' : 'top')}
         >
-          <Icon name="package" />
-        </button>
-        <button type="button" aria-label="俯视" title="俯视图" onClick={() => onSetView('top')}>
-          <Icon name="map" />
+          <Icon name={cameraView === 'top' ? 'map' : 'package'} />
         </button>
         <button type="button" aria-label="适应" title="适应场景范围" onClick={onFit}>
           <Icon name="screen-full" />

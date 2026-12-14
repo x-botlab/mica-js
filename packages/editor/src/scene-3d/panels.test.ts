@@ -69,6 +69,44 @@ describe('scene camera', () => {
     expect(html.match(/aria-pressed=/g)).toHaveLength(1);
     expect(html).toMatch(new RegExp(`aria-label="跟随"[^>]*aria-pressed="${followCamera}"`));
   });
+
+  it('renders a single camera mode toggle button reflecting perspective or top mode', () => {
+    const perspectiveHtml = renderToStaticMarkup(
+      createElement(Scene3DBottomBars, {
+        fps: 0,
+        speedText: '',
+        simTimeMs: 0,
+        running: false,
+        paused: false,
+        followCamera: false,
+        cameraView: 'perspective',
+        onSetView: vi.fn(),
+        onFit: vi.fn(),
+        onToggleFollow: vi.fn(),
+      }),
+    );
+    expect(perspectiveHtml).toContain('aria-label="透视视图"');
+    expect(perspectiveHtml).toContain('codicon-package');
+    expect(perspectiveHtml).not.toContain('aria-label="俯视视图"');
+
+    const topHtml = renderToStaticMarkup(
+      createElement(Scene3DBottomBars, {
+        fps: 0,
+        speedText: '',
+        simTimeMs: 0,
+        running: false,
+        paused: false,
+        followCamera: false,
+        cameraView: 'top',
+        onSetView: vi.fn(),
+        onFit: vi.fn(),
+        onToggleFollow: vi.fn(),
+      }),
+    );
+    expect(topHtml).toContain('aria-label="俯视视图"');
+    expect(topHtml).toContain('codicon-map');
+    expect(topHtml).not.toContain('aria-label="透视视图"');
+  });
 });
 
 describe('scene toolbar', () => {

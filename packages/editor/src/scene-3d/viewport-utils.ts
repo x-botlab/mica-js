@@ -52,6 +52,42 @@ export function sameConnections(
   return true;
 }
 
+/**
+ * Visible world height of an orthographic view that matches a perspective camera at `distance`
+ * from its focus: the height of the perspective frustum slice through the focus point.
+ */
+export function orthoHeightFromPerspective(distance: number, fovDeg: number): number {
+  return 2 * distance * Math.tan((fovDeg * Math.PI) / 360);
+}
+
+/** Inverse of {@link orthoHeightFromPerspective}: the focus distance showing `height` of world. */
+export function perspectiveDistanceFromOrthoHeight(height: number, fovDeg: number): number {
+  return height / (2 * Math.tan((fovDeg * Math.PI) / 360));
+}
+
+export interface OrthoFrustum {
+  readonly left: number;
+  readonly right: number;
+  readonly top: number;
+  readonly bottom: number;
+}
+
+/** Centered orthographic frustum showing `height` world units vertically at `aspect` (w / h). */
+export function orthoFrustum(height: number, aspect: number): OrthoFrustum {
+  const halfHeight = height / 2;
+  const halfWidth = halfHeight * (Number.isFinite(aspect) && aspect > 0 ? aspect : 1);
+  return { left: -halfWidth, right: halfWidth, top: halfHeight, bottom: -halfHeight };
+}
+
+/** World height currently visible through an orthographic camera, accounting for its zoom. */
+export function orthoVisibleHeight(camera: {
+  readonly top: number;
+  readonly bottom: number;
+  readonly zoom: number;
+}): number {
+  return (camera.top - camera.bottom) / camera.zoom;
+}
+
 /** Snaps a path cursor point to 45-degree XZ increments around the previous draft point. */
 export function snapPathCursorPoint(
   draftPoints: readonly Scene3DPoint3[],
@@ -68,6 +104,42 @@ export function snapPathCursorPoint(
   return [prev[0] + Math.cos(angle) * dist, rawPt[1], prev[2] + Math.sin(angle) * dist];
 }
 
+export interface ScreenRect {
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+}
+
+export function rectsIntersect(a: ScreenRect, b: ScreenRect): boolean {
+  return a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY;
+}
+
+/** Resolves marquee drag selection against projected instance rects, supporting additive Shift mode. */
+export function selectMarqueeInstances(
+  items: readonly { readonly id: string; readonly bounds?: ScreenRect | undefined }[],
+  rect: ScreenRect,
+  existingSelection: readonly string[] = [],
+  additive = false,
+): string[] {
+  const normalized: ScreenRect = {
+    minX: Math.min(rect.minX, rect.maxX),
+    minY: Math.min(rect.minY, rect.maxY),
+    maxX: Math.max(rect.minX, rect.maxX),
+    maxY: Math.max(rect.minY, rect.maxY),
+  };
+  const hits: string[] = [];
+  for (const item of items) {
+    if (item.bounds !== undefined && rectsIntersect(item.bounds, normalized)) {
+      hits.push(item.id);
+    }
+  }
+  if (!additive) return hits;
+  const merged = new Set(existingSelection);
+  for (const id of hits) merged.add(id);
+  return [...merged];
+}
+
 /** Checks whether the cursor point is close enough to close a >= 3-point open draft loop. */
 export function isClosingPathSnap(
   draftPoints: readonly Scene3DPoint3[],
@@ -76,4 +148,24 @@ export function isClosingPathSnap(
   if (draftPoints.length < 3) return false;
   const first = draftPoints[0]!;
   return Math.hypot(pt[0] - first[0], pt[2] - first[2]) < 18;
+}
+
+/**
+ * Computes the signed 1:1 polar-angle rotation delta (radians around +Y)
+ * in the horizontal XZ plane around `(centerX, centerZ)` from start to current.
+ */
+export function topViewRotationDeltaRad(
+  centerX: number,
+  centerZ: number,
+  startX: number,
+  startZ: number,
+  currentX: number,
+  currentZ: number,
+): number | undefined {
+  const sx = startX - centerX;
+  const sz = startZ - centerZ;
+  const cx = currentX - centerX;
+  const cz = currentZ - centerZ;
+  if (Math.hypot(sx, sz) < 1e-3 || Math.hypot(cx, cz) < 1e-3) return undefined;
+  return Math.atan2(-cz, cx) - Math.atan2(-sz, sx);
 }

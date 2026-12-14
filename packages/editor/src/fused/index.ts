@@ -1,3 +1,7 @@
+/**
+ * @deprecated `@mica-js/editor/fused` 2D 融合编辑器入口已冻结演进，仅保留源码与既有能力兼容。
+ * 新项目请使用推荐主入口 `@mica-js/editor/scene-3d`（`createScene3DWorkbench`）。
+ */
 export type {
   IDeviceStateBinding,
   IDeviceStateKey,

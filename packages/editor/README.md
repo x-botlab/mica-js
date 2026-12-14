@@ -1,6 +1,151 @@
 # @mica-js/editor
 
-独立组合根的编辑器。原理图工厂提供 URI 加载、器件解析、Canvas 渲染、编辑、撤销与重做；画布工厂提供 widget 合成、布局编辑和仿真会话。两个工厂分别拥有服务容器和内部实现。
+Mica 的编辑器与工作台包。**推荐主入口为 `@mica-js/editor/scene-3d`（`createScene3DWorkbench`）**，统一承接纯电气电路、MCU 固件与多体物理联仿实验台场景。
+
+> **2D 入口冻结说明（`@deprecated`）**：`@mica-js/editor/fused`（`createWorkbench`）以及根入口 `@mica-js/editor` 的旧 2D 工厂（`createSchematicEditor`、`createCanvasEditor`）已标记为 `@deprecated` 并冻结新特性演进；源码与原有测试完整保留用于既有集成兼容，但不再作为后续演进主线。
+
+## 3D 工作台（推荐主入口）
+
+从 `@mica-js/editor/scene-3d` 导入 `createScene3DWorkbench(host, options)`，并按需导入 `@mica-js/editor/scene-3d/style.css`。宿主提供场景文档、锁定器件包 registry 和 `loadModule`。
+
+### 开箱即用的内置运行时与宿主选项
+
+- **内置运行器（默认 `startRun`）**：无需宿主手工拼装运行器即可运行仿真：
+  - **纯电气路径（`document.physics === undefined`）**：内置沙箱电气运行时自动运行，**零加载 MuJoCo WASM**，支持 `step`、`simulationPacing`、`wasmShards`、`warmup`、`deviceStateProvider`、`getStartupPerformance()` 与 `observability`。
+  - **物理联仿路径（`document.physics !== undefined`）**：通过 `options.physics`（`Scene3DPhysicsRuntimeOptions`）按需懒加载 `@mica-js/physics-mujoco`，同时仍保留 `options.startRun` 覆盖能力。
+- **MCU 器件级调试（`workbench.debug`）**：对外暴露 `IWorkbenchDebugService`，按芯片级停驻语义工作——断点、单步与异常仅停驻目标器件实例自身（在视口与对象树显示停驻标记），仿真虚拟时间、物理刚体、音频与其余器件持续推进；支持单步、运行期同步边界读内存、寄存器检查与芯片级独立复位。
+- **宿主契约对齐**：支持 `accessProvider`、`deviceVersionPolicy`（`'compatible' | 'locked'`）、`deviceStateProvider`、`saveDocument` 与 `'document.save'`、`assets`、`deviceData`、`writeDisk`、`audio`、`resolveMaxVirtualTimePs` / `onTimeLimitReached` 等完整集成能力。
+
+### 3D / 2D 视口、批量编辑与渲染护栏
+
+工作台在 WebGL 视口中显示器件，以毫米和角度编辑位姿，挂载后的数值相对于父节点或刚体。
+
+- **双模式视角切换**：右下角视口控制在 3D 透视视图（默认带程序化星云、星空和淡入地平线的工程网格）与真 2D 正交俯视视图（`OrthographicCamera`，消除透视畸变，锁定 XZ 平面拖拽/放置及 1:1 极角旋转）间切换；近距离放大时旋转中心沿视线前移。
+- **多选与子树编辑**：支持画布空白处拖框多选（含 `Shift` 加选）、对象树多选与批量高亮；支持子树复制 / 粘贴 / 复刻（`scene3d.copy` / `paste` / `duplicate` 及 `Ctrl/Cmd+C/V/D` 快捷键，重生成 UUID 并保留内部挂载与内部连线）、属性覆盖移除（`scene3d.removeProperty`）及批量绕 Y 轴旋转（`scene3d.rotateSelection`），均支持完整 Undo/Redo。
+- **并行导线散开与低配机护栏**：无手动拐点的并行直连导线自动按器件对在水平面侧向弧形分散，提升 2D 俯视图可读性；编辑态严格按脏标记按需渲染，提供 `renderQuality`（`'high' | 'medium' | 'low'`）画质档位，并监听 `webglcontextlost` / `webglcontextrestored` 实现上下文丢失保护与恢复。
+
+```typescript
+import { createScene3DWorkbench } from '@mica-js/editor/scene-3d';
+import '@mica-js/editor/scene-3d/style.css';
+
+const workbench = await createScene3DWorkbench(host, {
+  document,
+  registry,
+  loadModule,
+  saveDocument: async (snapshot) => host.save(snapshot),
+  assets,
+  physics: { wasmUrl: '/assets/mujoco.wasm' }, // 仅当文档含 physics 时才按需加载
+  renderQuality: 'high',
+});
+```
+
+自定义地面贴图会替换网格。星空仅用于视口背景，不参与模型光照、拾取或物理仿真。
+视口手柄跟随器件在场景中的位置，拖动结束后提交位姿。
+顶部仿真条可在运行前预设倍速。启动后，播放控件切换为图标，暂停时高亮「继续」。左侧工具栏按当前工具展开面吸附或铺设类型。
+视口工具栏、菜单、状态提示和相机预览使用随主题变化的毛玻璃背景，系统要求减少透明度时改用实色。
+启动、停止和重启仿真时，视口显示与 2D 工作台共用的加载动画。宿主可通过 `getState().simulationTransition` 区分 `starting`、`stopping` 和 `restarting`，操作结束或失败后该字段恢复为 `undefined`。暂停、继续和单步保持即时反馈。
+右下角视角按钮单键切换 3D 透视 / 2D 俯视，适应场景范围按钮执行一次视野自适应，跟随按钮显示选中状态。
+跟随模式会停止当前编辑并暂时禁用编辑工具，仍可调整视角和控制仿真。再次点击跟随按钮退出，编辑模式回到选择工具。
+视口宽度不足 360px 时，单步和重启移入「更多操作」；高度不足 380px 时，左侧保留选择、移动和当前编辑工具，其余编辑工具移入同一菜单。宿主扩展操作也从该菜单进入。
+工作台按容器尺寸切换面板布局。窄屏竖向布局使用底部导航，点击打开半屏抽屉，点击或拖动顶部手柄切换半屏和展开，下拉半屏抽屉或再次点击当前导航项可关闭。横向小窗口使用覆盖式右栏，桌面使用并排右栏。两种移动布局下，选中对象不会自动弹出检查器，开始放置器件或模板时自动收起面板。
+
+宿主负责标题、保存状态和文档操作栏。通过 `getDocument()`、`getState()` 和
+`onDidChangeContent`、`onDidChangeState` 获取文档和状态，通过 `undo()`、`redo()` 执行历史操作。
+`save()` 返回序列化的场景，由宿主持久化。
+
+### 导出 3D 封面
+
+浏览器或 CLI 的浏览器页面可将编辑态场景渲染为纯黑背景的封面，无需挂载工作台、引入 CSS 或启动仿真。
+`Scene3DCoverOptions` 的文档、器件包与资源加载参数沿用 `Scene3DWorkbenchOptions`，`resolveResource` 可省略。
+
+```ts
+import { renderScene3DCover } from '@mica-js/editor/scene-3d';
+
+const blob = await renderScene3DCover({
+  document,
+  registry,
+  loadModule,
+  resolveResource,
+  width: 1200,
+  height: 630,
+  quality: 0.85,
+});
+```
+
+宽、高和质量均可省略，默认值如上。宽高为正整数像素，质量范围为 0 至 1。
+返回 `Promise<Blob>`（`image/webp`）。需要 WebGL 2 和 Canvas WebP 编码支持，编码失败时拒绝 Promise。
+
+### 扩展点
+
+`contributions` 与融合工作台结构一致：`containers`、`views` 和 `toolbar`，ID 使用宿主命名空间。
+`views[].mount(element, context)` 返回 `Disposable`，`context.workbench` 提供命令、文档和状态。
+条件表达式使用 `when`／`enablement`，可读取 `workbench.mode`、`workbench.busy`、
+`document.editable`、`history.canUndo`、`history.canRedo`、`selection.count`、
+`viewContainer.active`、`scene3d.tool` 和 `scene3d.placing`。
+
+3D 命令：
+
+| 命令                                         | 参数                                                                | 结果            |
+| -------------------------------------------- | ------------------------------------------------------------------- | --------------- |
+| `workbench.openContainer` / `closeContainer` | `{ id, focus? }` / —                                                | —               |
+| `document.undo` / `redo`                     | —                                                                   | —               |
+| `document.save`                              | —                                                                   | —               |
+| `scene3d.setTool`                            | `{ tool: 'select' \| 'translate' \| 'rotate' \| 'wire' \| 'path' }` | —               |
+| `scene3d.connect`                            | `{ from, to, color?, waypoints? }`，端点含实例、接插件与触点        | 导线 ID         |
+| `scene3d.disconnect`                         | `{ id }`                                                            | —               |
+| `scene3d.addWaypoint`                        | `{ id, positionMm, index? }`，坐标在 `from` 实例根坐标系            | —               |
+| `scene3d.moveWaypoint`                       | `{ id, index, positionMm }`                                         | —               |
+| `scene3d.removeWaypoint`                     | `{ id, index }`                                                     | —               |
+| `scene3d.setWaypoints`                       | `{ id, waypoints }`，整组替换拐点                                   | —               |
+| `scene3d.resetRoute`                         | `{ id }`，清除拐点回到自动布线                                      | —               |
+| `scene3d.setCamera`                          | `{ camera: 'perspective' \| 'top' }`                                | —               |
+| `scene3d.fit`                                | —                                                                   | —               |
+| `scene3d.select`                             | `{ ids }`                                                           | —               |
+| `scene3d.copy` / `paste` / `duplicate`       | `{ ids? }` / — / `{ ids? }`                                         | 新增 ID 列表    |
+| `scene3d.rotateSelection`                    | `{ ids?, deltaDeg }`，绕世界 Y 轴批量旋转                           | —               |
+| `scene3d.delete`                             | `{ ids }`，一次撤销恢复                                             | —               |
+| `scene3d.placeDevice`                        | `{ lock, parent? }`                                                 | 待放置实例 ID   |
+| `scene3d.placeTemplate`                      | `{ templateId, parent? }`                                           | 新增的根实例 ID |
+| `scene3d.attach` / `detach`                  | `{ child, parent, localPose? }` / `{ child }`                       | —               |
+| `scene3d.setPose`                            | `{ id, pose }`                                                      | —               |
+| `scene3d.rename`                             | `{ instanceId, name? }`，空名称清除覆盖                             | —               |
+| `scene3d.setProperty` / `removeProperty`     | `{ instanceId, key, value }` / `{ instanceId, key }`                | —               |
+| `simulation.start` / `stop` / `restart`      | —                                                                   | —               |
+
+放置类命令进入交互预览：移动光标对齐吸附面，按住 `Alt` 自由放置，点击视口确认，`Esc` 取消。
+挂载器件保存相对目标的局部位姿；放置目标和挂载目标按世界、器件和刚体的层级选择。
+
+### 接线
+
+接线工具显示触点焊盘，悬停焊盘或导线时以屏幕空间引线卡片显示实例、接插件、触点和引脚，
+卡片始终朝向用户。点击起点触点进入绘制状态：第一段沿触点出线轴随指针伸缩，此后每次左键落一个
+途经点，落点与上一途经点之间按世界坐标轴补齐线段，点击目标触点完成连接；再次点击起点或按 `Esc`
+取消。导线保持正交走线，拐角以小半径圆角过渡，使用带清漆高光的绝缘管体。共用焊盘的多根导线在
+焊盘范围内扇出；无手工拐点的多根并行直连导线自动按器件对散开水平弯曲，便于在 2D 俯视图中区分与选中。自动布线按两端触点和障碍包围盒抬升水平段，手动路径以拐点为途经点并跳过自动避让。
+
+点击导线选中并显示拐点手柄：沿入线轴拖动调整，双击手柄删除，双击导线插入途经点，提示条可清除
+全部拐点回到自动布线，`Delete` 或提示条按钮删除整根导线。选中后每段可移动导线中点显示两根互相
+垂直的箭头，按世界轴着色（X 红、Y 绿、Z 蓝）；拖动箭头沿该轴平移线段，拖拽过程中节点与线段
+实时重排，相邻拐点自动伸缩，整条路径保持正交；松手后折点作为拐点写入文档。手动路径保持正交：
+相邻拐点之间补齐轴向肘点，小于最小平面宽度的偏移并入相邻段，避免细碎折返。`scene3d.connect`
+校验触点存在、接插件归属且两端不同；单次提交即可撤销。导线端点保存实例、接插件与触点，拐点
+坐标相对 `from` 实例根坐标系。触点或接插件失效时保留原端点记录，工作台通过 `onDiagnostic` 报告
+并禁止用该端点建立新连接。
+
+### 实例名称
+
+实例可有可选的 `name`，去除首尾空白后 1–64 个字符，在各实例间唯一。检查器顶部输入名称，
+回车或失焦提交，`Esc` 还原；选中实例后按 `F2` 直接聚焦名称输入框。清空输入恢复为器件清单名称。
+对象列表按 `name`、清单名称、实例 ID 依次回退，同名时显示序号后缀。复制器件和插入模板会自动追加
+数字后缀避免重名。
+
+### 预置模板
+
+`templates` 提供展开前的场景。每份模板的根节点下恰好一个器件，其余器件经挂载归入该根器件。
+确认后一次写入全部器件、挂载和接线，并为每次插入生成新的实例与导线 ID，可一步撤销。
+器件包锁版本冲突时命令失败，场景保持不变。
+
+未传 `startRun` 时使用内置电气/物理联仿运行器；也可传入自定义 `startRun` 为运行提供实例模型和清理回调。调试面板可查看接线锚点、采样方向和关节，并在运行中预览单个铰链转动。调用 `dispose()` 可释放当前场景、运行会话和渲染资源。
 
 ## 操作指南
 
@@ -12,7 +157,9 @@
 
 3D 仿真中使用「推拽」或「扶正」时，指南定位到「推拽与扶正」。直接拖动可稳定抓取；按住 `Shift` 再拖动，或在触屏上长按 400 毫秒待蓝环变橙后拖动，可按抓取点施力。选择「扶正」后点倒下的车身或车轮即可扶正。
 
-## 融合工作台
+## 融合工作台（已废弃 / 冻结）
+
+> **状态说明（`@deprecated`）**：`@mica-js/editor/fused` 已冻结演进，仅保留既有 2D `.sch` 场景兼容，新场景请使用 `@mica-js/editor/scene-3d`。
 
 `@mica-js/editor/fused` 提供 React 19 工作台，直接编辑融合 `.sch` v2 文档。器件底图、逐引脚接线与动态覆盖共用实例坐标；主线程处理文档和交互，模型与 `view2d.js` 分别运行在现有 `SandboxWorker` 中。进入「运行」自动启动，切回「编辑」释放运行会话，下次运行从初态开始。暂停与继续只作为宿主 API 提供，工具条不显示相应控件：`workbench.executeCommand('simulation.pause')` 在仿真端确认后停止推进，保留模型、视图和订阅，实例音频随之暂停；`workbench.executeCommand('simulation.resume')` 在同一会话上继续。两个命令都串行于模式切换，编辑模式下拒绝，已处于目标状态时不重复操作。`getState().simulationStatus` 与 `onDidChangeState` 报告运行会话的实际状态，编辑模式下为 `undefined`。
 
@@ -164,122 +311,13 @@ workbench.setTheme({
 
 `WorkbenchColorToken` 与 `WorkbenchThemeColors` 提供 Token 类型；`WORKBENCH_DARK_COLORS`、`WORKBENCH_LIGHT_COLORS` 和 `WORKBENCH_THEME_CSS_VARIABLES` 提供默认色板及 CSS 变量映射。器件底图与动态业务图形由器件作者绘制，工作台主题不改写这些资源；HTML 视图不同，环境会把同一组语义 Token 作为 `--mica-*` 变量注入作者文档根，作者用 `var(--mica-bg)` 之类的写法即可跟随工作台明暗。示例监视器就是这样去掉硬编码暗色的。
 
-可运行的按钮、LED 与 HTML 监视器示例：先构建 SDK 依赖及编辑器，再运行 `pnpm --filter @mica-js/playground dev:workbench`，打开 `http://127.0.0.1:5193/workbench.html`。示例宿主提供宽度、主题、强调色和付费授权切换，以及保存、重开和器件库扩展。
+> **状态说明（`@deprecated`）**：`@mica-js/editor` 根入口导出的 `createSchematicEditor` 与 `createCanvasEditor` 已冻结演进，仅保留用于既有 2D 原理图/画布集成兼容；推荐改用 `@mica-js/editor/scene-3d`。
 
-## 3D 工作台
+独立组合根的旧 2D 编辑器。原理图工厂提供 URI 加载、器件解析、Canvas 渲染、编辑、撤销与重做；画布工厂提供 widget 合成、布局编辑和仿真会话。两个工厂分别拥有服务容器和内部实现。
 
-从 `@mica-js/editor/scene-3d` 导入 `createScene3DWorkbench(host, options)`，并按需导入
-`@mica-js/editor/scene-3d/style.css`。宿主提供场景文档、锁定器件包 registry 和 `loadModule`。
-工作台在 WebGL 视口中显示器件，以毫米和角度编辑位姿，挂载后的数值相对于父节点或刚体。
-透视视图默认显示程序化星云、星空和淡入地平线的工程网格；切换俯视可查看平面布局。
-自定义地面贴图会替换网格。星空仅用于视口背景，不参与模型光照、拾取或物理仿真。
-视口手柄跟随器件在场景中的位置，拖动结束后提交位姿。
-顶部仿真条可在运行前预设倍速。启动后，播放控件切换为图标，暂停时高亮「继续」。左侧工具栏按当前工具展开面吸附或铺设类型。
-视口工具栏、菜单、状态提示和相机预览使用随主题变化的毛玻璃背景，系统要求减少透明度时改用实色。
-启动、停止和重启仿真时，视口显示与 2D 工作台共用的加载动画。宿主可通过 `getState().simulationTransition` 区分 `starting`、`stopping` 和 `restarting`，操作结束或失败后该字段恢复为 `undefined`。暂停、继续和单步保持即时反馈。
-右下角的透视、俯视和适应场景范围按钮只执行一次操作，只有跟随按钮显示选中状态。近距离放大时，旋转中心沿视线前移，保持平移和缩放的灵敏度。
-跟随模式会停止当前编辑并暂时禁用编辑工具，仍可调整视角和控制仿真。再次点击跟随按钮退出，编辑模式回到选择工具。
-视口宽度不足 360px 时，单步和重启移入「更多操作」；高度不足 380px 时，左侧保留选择、移动和当前编辑工具，其余编辑工具移入同一菜单。宿主扩展操作也从该菜单进入。
-工作台按容器尺寸切换面板布局。窄屏竖向布局使用底部导航，点击打开半屏抽屉，点击或拖动顶部手柄切换半屏和展开，下拉半屏抽屉或再次点击当前导航项可关闭。横向小窗口使用覆盖式右栏，桌面使用并排右栏。两种移动布局下，选中对象不会自动弹出检查器，开始放置器件或模板时自动收起面板。
+可运行的按钮、LED 与 HTML 监视器旧 2D 示例：先构建 SDK 依赖及编辑器，再运行 `pnpm --filter @mica-js/playground dev:workbench-2d`，打开 `http://127.0.0.1:5193/workbench.html`（默认 `dev:workbench` 已切换至 3D 工作台）。示例宿主提供宽度、主题、强调色和付费授权切换，以及保存、重开和器件库扩展。
 
-宿主负责标题、保存状态和文档操作栏。通过 `getDocument()`、`getState()` 和
-`onDidChangeContent`、`onDidChangeState` 获取文档和状态，通过 `undo()`、`redo()` 执行历史操作。
-`save()` 返回序列化的场景，由宿主持久化。
-
-### 导出 3D 封面
-
-浏览器或 CLI 的浏览器页面可将编辑态场景渲染为纯黑背景的封面，无需挂载工作台、引入 CSS 或启动仿真。
-`Scene3DCoverOptions` 的文档、器件包与资源加载参数沿用 `Scene3DWorkbenchOptions`，`resolveResource` 可省略。
-
-```ts
-import { renderScene3DCover } from '@mica-js/editor/scene-3d';
-
-const blob = await renderScene3DCover({
-  document,
-  registry,
-  loadModule,
-  resolveResource,
-  width: 1200,
-  height: 630,
-  quality: 0.85,
-});
-```
-
-宽、高和质量均可省略，默认值如上。宽高为正整数像素，质量范围为 0 至 1。
-返回 `Promise<Blob>`（`image/webp`）。需要 WebGL 2 和 Canvas WebP 编码支持，编码失败时拒绝 Promise。
-
-### 扩展点
-
-`contributions` 与融合工作台结构一致：`containers`、`views` 和 `toolbar`，ID 使用宿主命名空间。
-`views[].mount(element, context)` 返回 `Disposable`，`context.workbench` 提供命令、文档和状态。
-条件表达式使用 `when`／`enablement`，可读取 `workbench.mode`、`workbench.busy`、
-`document.editable`、`history.canUndo`、`history.canRedo`、`selection.count`、
-`viewContainer.active`、`scene3d.tool` 和 `scene3d.placing`。
-
-3D 命令：
-
-| 命令                                         | 参数                                                         | 结果            |
-| -------------------------------------------- | ------------------------------------------------------------ | --------------- |
-| `workbench.openContainer` / `closeContainer` | `{ id, focus? }` / —                                         | —               |
-| `document.undo` / `redo`                     | —                                                            | —               |
-| `document.save`                              | —                                                            | —               |
-| `scene3d.setTool`                            | `{ tool: 'select' \| 'translate' \| 'rotate' \| 'wire' }`    | —               |
-| `scene3d.connect`                            | `{ from, to, color?, waypoints? }`，端点含实例、接插件与触点 | 导线 ID         |
-| `scene3d.disconnect`                         | `{ id }`                                                     | —               |
-| `scene3d.addWaypoint`                        | `{ id, positionMm, index? }`，坐标在 `from` 实例根坐标系     | —               |
-| `scene3d.moveWaypoint`                       | `{ id, index, positionMm }`                                  | —               |
-| `scene3d.removeWaypoint`                     | `{ id, index }`                                              | —               |
-| `scene3d.setWaypoints`                       | `{ id, waypoints }`，整组替换拐点                            | —               |
-| `scene3d.resetRoute`                         | `{ id }`，清除拐点回到自动布线                               | —               |
-| `scene3d.setCamera`                          | `{ camera: 'perspective' \| 'top' }`                         | —               |
-| `scene3d.fit`                                | —                                                            | —               |
-| `scene3d.select`                             | `{ ids }`                                                    | —               |
-| `scene3d.delete`                             | `{ ids }`，一次撤销恢复                                      | —               |
-| `scene3d.placeDevice`                        | `{ lock, parent? }`                                          | 待放置实例 ID   |
-| `scene3d.placeTemplate`                      | `{ templateId, parent? }`                                    | 新增的根实例 ID |
-| `scene3d.attach` / `detach`                  | `{ child, parent, localPose? }` / `{ child }`                | —               |
-| `scene3d.setPose`                            | `{ id, pose }`                                               | —               |
-| `scene3d.rename`                             | `{ instanceId, name? }`，空名称清除覆盖                      | —               |
-| `scene3d.setProperty`                        | `{ instanceId, key, value }`                                 | —               |
-| `simulation.start` / `stop` / `restart`      | —                                                            | —               |
-
-放置类命令进入交互预览：移动光标对齐吸附面，按住 `Alt` 自由放置，点击视口确认，`Esc` 取消。
-挂载器件保存相对目标的局部位姿；放置目标和挂载目标按世界、器件和刚体的层级选择。
-
-### 接线
-
-接线工具显示触点焊盘，悬停焊盘或导线时以屏幕空间引线卡片显示实例、接插件、触点和引脚，
-卡片始终朝向用户。点击起点触点进入绘制状态：第一段沿触点出线轴随指针伸缩，此后每次左键落一个
-途经点，落点与上一途经点之间按世界坐标轴补齐线段，点击目标触点完成连接；再次点击起点或按 `Esc`
-取消。导线保持正交走线，拐角以小半径圆角过渡，使用带清漆高光的绝缘管体。共用焊盘的多根导线在
-焊盘范围内扇出。自动布线按两端触点和障碍包围盒抬升水平段，手动路径以拐点为途经点并跳过自动避让。
-
-点击导线选中并显示拐点手柄：沿入线轴拖动调整，双击手柄删除，双击导线插入途经点，提示条可清除
-全部拐点回到自动布线，`Delete` 或提示条按钮删除整根导线。选中后每段可移动导线中点显示两根互相
-垂直的箭头，按世界轴着色（X 红、Y 绿、Z 蓝）；拖动箭头沿该轴平移线段，拖拽过程中节点与线段
-实时重排，相邻拐点自动伸缩，整条路径保持正交；松手后折点作为拐点写入文档。手动路径保持正交：
-相邻拐点之间补齐轴向肘点，小于最小平面宽度的偏移并入相邻段，避免细碎折返。`scene3d.connect`
-校验触点存在、接插件归属且两端不同；单次提交即可撤销。导线端点保存实例、接插件与触点，拐点
-坐标相对 `from` 实例根坐标系。触点或接插件失效时保留原端点记录，工作台通过 `onDiagnostic` 报告
-并禁止用该端点建立新连接。
-
-### 实例名称
-
-实例可有可选的 `name`，去除首尾空白后 1–64 个字符，在各实例间唯一。检查器顶部输入名称，
-回车或失焦提交，`Esc` 还原；选中实例后按 `F2` 直接聚焦名称输入框。清空输入恢复为器件清单名称。
-对象列表按 `name`、清单名称、实例 ID 依次回退，同名时显示序号后缀。复制器件和插入模板会自动追加
-数字后缀避免重名。
-
-### 预置模板
-
-`templates` 提供展开前的场景。每份模板的根节点下恰好一个器件，其余器件经挂载归入该根器件。
-确认后一次写入全部器件、挂载和接线，并为每次插入生成新的实例与导线 ID，可一步撤销。
-器件包锁版本冲突时命令失败，场景保持不变。
-
-`startRun` 为运行提供实例模型和清理回调。调试面板可查看接线锚点、采样方向和关节，
-并在运行中预览单个铰链转动。调用 `dispose()` 可释放当前场景、运行会话和渲染资源。
-
-## 使用
+## 旧 2D 原理图与画布使用（已废弃）
 
 ```ts
 import '@mica-js/editor/style.css';

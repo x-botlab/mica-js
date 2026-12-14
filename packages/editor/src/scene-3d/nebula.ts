@@ -110,7 +110,9 @@ export function createNebula() {
         varying vec3 ray;
         void main() {
           vec2 scale = vec2(projectionMatrix[0][0], projectionMatrix[1][1]);
-          ray = vec3(position.xy / scale, -1.0) * mat3(viewMatrix);
+          // Orthographic projections share one view direction for every pixel.
+          vec2 spread = projectionMatrix[3][3] == 1.0 ? vec2(0.0) : position.xy / scale;
+          ray = vec3(spread, -1.0) * mat3(viewMatrix);
           gl_Position = vec4(position.xy, 1.0, 1.0);
         }
       `,

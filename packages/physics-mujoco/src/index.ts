@@ -26,12 +26,14 @@ export {
 export {
   attachScene3DCosimWorker,
   attachScene3DElectricalWorker,
-  createDefaultScene3DCosimWorker,
   createScene3DCosimWorkerClient,
   createWebMujocoBackend,
   type Scene3DCosimWorkerAttachOptions,
   type Scene3DCosimWorkerClient,
   type Scene3DCosimWorkerClientOptions,
-  type Scene3DCosimWorkerConnection,
   type WebMujocoBackendOptions,
 } from './worker.js';
+export {
+  createDefaultScene3DCosimWorker,
+  type Scene3DCosimWorkerConnection,
+} from './default-worker.js';

@@ -64,6 +64,7 @@ export type {
   Scene3DElectricalFault,
   Scene3DElectricalPinState,
   Scene3DElectricalSnapshot,
+  Scene3DRenderQuality,
   Scene3DReplayBundle,
   Scene3DReplayMarker,
   Scene3DReplayMarkerKind,

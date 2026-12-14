@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { View3DPlacement } from '@mica-js/sdk/view3d';
 import { RenderScene } from './render-scene';
 import { RibbonWireSim } from './wire-ribbon';
-import { WiringLayer } from './wiring';
+import { WiringLayer, wireLateralBows } from './wiring';
 
 const IDENTITY = [0, 0, 0, 1] as const;
 
@@ -449,5 +449,51 @@ describe('WiringLayer rigid assembly fast path', () => {
 
     wiring.dispose();
     scene.dispose();
+  });
+});
+
+describe('wireLateralBows', () => {
+  it('assigns distinct deterministic lateral bows to parallel wires between the same instances', () => {
+    const connections = [
+      {
+        id: 'w-a',
+        from: { instance: 'stm32', contact: 'pb6' },
+        to: { instance: 'mpu6050', contact: 'scl' },
+      },
+      {
+        id: 'w-b',
+        from: { instance: 'stm32', contact: 'pb7' },
+        to: { instance: 'mpu6050', contact: 'sda' },
+      },
+      {
+        id: 'w-c',
+        from: { instance: 'mpu6050', contact: 'vcc' },
+        to: { instance: 'stm32', contact: 'v33' },
+      },
+      {
+        id: 'w-d',
+        from: { instance: 'stm32', contact: 'gnd' },
+        to: { instance: 'mpu6050', contact: 'gnd' },
+      },
+      {
+        id: 'w-solo',
+        from: { instance: 'stm32', contact: 'pa0' },
+        to: { instance: 'servo', contact: 'sig' },
+      },
+    ] as const;
+
+    const bows1 = wireLateralBows(connections);
+    const bows2 = wireLateralBows([...connections].reverse());
+    for (const id of ['w-a', 'w-b', 'w-c', 'w-d', 'w-solo']) {
+      expect(bows1.get(id)).toBe(bows2.get(id));
+    }
+
+    const groupBows = ['w-a', 'w-b', 'w-c', 'w-d'].map((id) => bows1.get(id)!);
+    // All parallel wires stay clearly separated horizontally (pair diffs >= 2 mm)
+    const sorted = [...groupBows].sort((a, b) => a - b);
+    for (let i = 1; i < sorted.length; i += 1) {
+      expect(sorted[i]! - sorted[i - 1]!).toBeGreaterThan(2.0);
+    }
+    expect(Math.abs(bows1.get('w-solo')!)).toBeGreaterThanOrEqual(2.5);
   });
 });

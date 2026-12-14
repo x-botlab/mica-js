@@ -1,5 +1,4 @@
 import { createWebSocketBackend } from '@mica-js/backend';
-import { toTimePs } from '@mica-js/core';
 import type { DeviceLock, DeviceRegistry, PackageFile } from '@mica-js/document/fused';
 import { openScene3D, type Scene3DDocument } from '@mica-js/document/scene-3d';
 import {
@@ -9,9 +8,6 @@ import {
   type Scene3DWorkbenchExtensionContext,
 } from '@mica-js/editor/scene-3d';
 import '@mica-js/editor/scene-3d/style.css';
-import { createWebMujocoBackend } from '@mica-js/physics-mujoco';
-import { createHeadlessRuntime } from '@mica-js/sdk/fused';
-import { assembleScene3DElectrical } from '@mica-js/sdk/view3d';
 
 interface CatalogItem {
   readonly label: string;
@@ -29,6 +25,7 @@ function element<T extends HTMLElement>(id: string, type: new () => T): T {
 
 const host = element('scene', HTMLElement);
 const status = element('scene-status', HTMLElement);
+const demoSelect = element('scene-demo-select', HTMLSelectElement);
 const errorOutput = element('scene-error', HTMLElement);
 const backendSelect = element('scene-backend', HTMLSelectElement);
 const backendUrlInput = element('scene-backend-url', HTMLInputElement);
@@ -38,6 +35,13 @@ const save = element('scene-save', HTMLButtonElement);
 const base = `${import.meta.env.BASE_URL}components/scene-3d/`;
 const searchParams = new URLSearchParams(location.search);
 const demoParam = searchParams.get('demo');
+demoSelect.value = demoParam ?? '';
+demoSelect.addEventListener('change', () => {
+  const url = new URL(location.href);
+  if (demoSelect.value) url.searchParams.set('demo', demoSelect.value);
+  else url.searchParams.delete('demo');
+  location.href = url.toString();
+});
 const backendParam = searchParams.get('backend')?.trim() ?? '';
 if (backendParam.startsWith('ws://') || backendParam.startsWith('wss://')) {
   backendSelect.value = 'ws';
@@ -49,11 +53,17 @@ const syncBackendControls = () => {
   backendUrlInput.hidden = backendSelect.value !== 'ws';
 };
 syncBackendControls();
-backendSelect.addEventListener('change', syncBackendControls);
+backendSelect.addEventListener('change', () => {
+  const url = new URL(location.href);
+  if (backendSelect.value === 'ws') url.searchParams.set('backend', 'ws');
+  else url.searchParams.delete('backend');
+  location.href = url.toString();
+});
 const debugDemo = demoParam === 'wrist';
 const stm32F103Demo = demoParam === 'stm32f103';
+const mcuDebugDemo = demoParam === 'mcu-debug';
 const balanceChassisDemo = demoParam === 'balance-chassis';
-const balanceRobotDemo = demoParam === 'balance-robot';
+const balanceRobotDemo = demoParam === 'balance-robot' || mcuDebugDemo;
 const roboticsArenaDemo = demoParam === 'robotics-arena';
 const identity = [0, 0, 0, 1] as const;
 const ramp = '11111111-1111-4111-8111-111111111111';
@@ -446,10 +456,13 @@ try {
   if (debugDemo) element('scene-title', HTMLElement).textContent = 'wrist-demo.scene3d';
   else if (stm32F103Demo)
     element('scene-title', HTMLElement).textContent = 'stm32f103-demo.scene3d';
+  else if (mcuDebugDemo) element('scene-title', HTMLElement).textContent = 'mcu-debug-demo.scene3d';
   else if (balanceChassisDemo)
     element('scene-title', HTMLElement).textContent = 'balance-chassis-demo.scene3d';
   else if (balanceRobotDemo)
     element('scene-title', HTMLElement).textContent = 'balance-robot-demo.scene3d';
+  else if (roboticsArenaDemo)
+    element('scene-title', HTMLElement).textContent = 'robotics-arena-demo.scene3d';
   const saved = localStorage.getItem(key);
   const opened = openScene3D(saved ?? fixture);
   if (!opened.ok) throw new Error(opened.diagnostics.map(({ message }) => message).join('\n'));
@@ -512,7 +525,6 @@ try {
     },
   ];
 
-  let activePush: ((dir: 1 | -1) => void) | undefined;
   const assetStore = new Map<
     string,
     { readonly kind?: string; readonly name: string; bytes: Uint8Array }
@@ -552,86 +564,11 @@ try {
   };
 
   const audioContext = typeof AudioContext === 'undefined' ? undefined : new AudioContext();
-  const webBackend = createWebMujocoBackend({
-    wasmUrl: new URL(`${base}mujoco.wasm`, window.location.href).href,
-    poseThrottleMs: 8,
-    createWorker: () =>
-      new Worker(new URL('./scene-3d-worker.ts', import.meta.url), { type: 'module' }),
-  });
-  const activeBackend = (): Scene3DBackend =>
-    backendSelect.value === 'ws'
-      ? createWebSocketBackend({
-          url: backendUrlInput.value.trim() || 'ws://127.0.0.1:9420',
-          poseThrottleMs: 8,
-        })
-      : webBackend;
-  const playgroundBackend: Scene3DBackend = {
-    id: 'playground',
-    handshake: () => activeBackend().handshake(),
-    async startRun(input) {
-      errorOutput.hidden = true;
-      errorOutput.textContent = '';
-      if (input.document.physics !== undefined) {
-        const run = await activeBackend().startRun(input);
-        activePush = (dir) => {
-          for (const inst of input.document.instances.filter(
-            ({ device }) => device === 'demo:balance-chassis',
-          )) {
-            run.applyExternalWrench?.({
-              instanceId: inst.id,
-              bodyId: 'frame',
-              forceN: [0, 0, dir * 1.2],
-              torqueNm: [dir * 0.07, 0, 0],
-              durationMs: 70,
-            });
-          }
-        };
-        return {
-          ...run,
-          async dispose() {
-            activePush = undefined;
-            errorOutput.hidden = true;
-            errorOutput.textContent = '';
-            await run.dispose();
-          },
-        };
-      }
-
-      const assembled = assembleScene3DElectrical(input.document, input.placements);
-      if (!assembled.ok) {
-        throw new Error(
-          assembled.diagnostics.map(({ pointer, message }) => `${pointer}: ${message}`).join('\n'),
-        );
-      }
-      const runtime = await createHeadlessRuntime({
-        document: assembled.document,
-        registry,
-        loadModule: async (files, path) => loadModule(await files.read(path)),
-        step: toTimePs(1, 'ms'),
-      });
-      const LEDs = input.document.instances
-        .filter(({ device }) => device === 'demo:stm32' || device === 'demo:stm32f103')
-        .map(({ id }) => runtime.getModel(id).methods['setLedState']);
-      let mask = 0;
-      let interval: ReturnType<typeof setInterval> | undefined;
-      if (LEDs.length > 0) {
-        interval = setInterval(() => {
-          mask ^= 1;
-          void Promise.all(LEDs.map((set) => set?.(mask))).catch((error: unknown) => {
-            clearInterval(interval);
-            console.error('STM32 LED 更新失败', error);
-          });
-        }, 700);
-      }
-      return {
-        getModel: (id) => runtime.getModel(id),
-        async dispose() {
-          clearInterval(interval);
-          await runtime.dispose();
-        },
-      };
-    },
-  };
+  const wsBackend = (): Scene3DBackend =>
+    createWebSocketBackend({
+      url: backendUrlInput.value.trim() || 'ws://127.0.0.1:9420',
+      poseThrottleMs: 8,
+    });
   const workbench = await createScene3DWorkbench(host, {
     document: opened.document,
     registry,
@@ -734,26 +671,46 @@ try {
               focus: true,
             }),
         },
-        {
-          id: 'demo.pushForward',
-          title: '前推',
-          icon: 'arrow-right',
-          group: 'run',
-          when: "workbench.mode == 'run'",
-          execute: () => activePush?.(1),
-        },
-        {
-          id: 'demo.pushBackward',
-          title: '后推',
-          icon: 'arrow-left',
-          group: 'run',
-          when: "workbench.mode == 'run'",
-          execute: () => activePush?.(-1),
-        },
       ],
     },
-    backend: playgroundBackend,
+    ...(backendSelect.value === 'ws'
+      ? {
+          backend: {
+            id: 'mica-bedrock',
+            handshake: () => wsBackend().handshake(),
+            startRun: (input) => wsBackend().startRun(input),
+          } satisfies Scene3DBackend,
+        }
+      : {
+          physics: {
+            wasmUrl: new URL(`${base}mujoco.wasm`, window.location.href).href,
+            poseThrottleMs: 8,
+            createWorker() {
+              const worker = new Worker(new URL('./scene-3d-worker.ts', import.meta.url), {
+                type: 'module',
+              });
+              const channel = new MessageChannel();
+              worker.postMessage({ port: channel.port2 }, [channel.port2]);
+              return {
+                port: channel.port1,
+                onError: (listener) => {
+                  const onError = (event: ErrorEvent) => listener({ message: event.message });
+                  worker.addEventListener('error', onError);
+                  return () => worker.removeEventListener('error', onError);
+                },
+                dispose() {
+                  channel.port1.close();
+                  worker.terminate();
+                },
+              };
+            },
+          },
+        }),
   });
+  (globalThis as { scene3dDemo?: unknown }).scene3dDemo = {
+    workbench,
+    debug: workbench.debug,
+  };
   let savedDocument = workbench.getDocument();
   const updateHeader = () => {
     const { mode, busy, canUndo, canRedo, backendCapabilities } = workbench.getState();

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   RIBBON_HALF_THICKNESS_MM,
   RIBBON_HALF_WIDTH_MM,
+  RIBBON_MAX_AWAKE_STEPS,
   RIBBON_STUB_MM,
   RibbonWireSim,
   createRibbonBufferGeometry,
@@ -87,6 +88,24 @@ describe('RibbonWireSim', () => {
       expect(Number.isFinite(node.y)).toBe(true);
       expect(Number.isFinite(node.z)).toBe(true);
     }
+  });
+
+  it('falls asleep within the settling budget even when constraints keep fighting', () => {
+    const start = anchor([0, 20, 0]);
+    const sim = new RibbonWireSim();
+    sim.initialize(start, anchor([140, 20, 0]), [], [], 0);
+    sim.setAnchors(start, anchor([140, 20, 40]), [], [], 0);
+    expect(sim.isAwake).toBe(true);
+    // An obstacle flickering across the span every step never lets the ribbon calm down.
+    const blocker = new Box3(new Vector3(40, -10, -40), new Vector3(100, 60, 60));
+    let steps = 0;
+    while (sim.step(1 / 60, steps % 2 === 0 ? [blocker] : [], 0)) {
+      steps += 1;
+      if (steps > RIBBON_MAX_AWAKE_STEPS) break;
+    }
+    expect(sim.isAwake).toBe(false);
+    // The flicker defeats the calm detector, so only the settling budget stops the ribbon.
+    expect(steps).toBe(RIBBON_MAX_AWAKE_STEPS - 1);
   });
 
   it('honors manual pin waypoints and pushes free nodes clear of box obstacles', () => {
@@ -254,6 +273,31 @@ describe('RibbonWireSim', () => {
 
     const mid = sim.nodes[Math.floor(sim.nodes.length / 2)]!;
     expect(mid.distanceTo(new Vector3(0, 35, -10).addScaledVector(n45, 6))).toBeLessThan(12);
+  });
+
+  it('bows interior nodes horizontally in the XZ plane while keeping stubs pinned and direction canonical', () => {
+    const start = anchor([0, 30, 0]);
+    const end = anchor([120, 30, 0]);
+
+    const straightSim = new RibbonWireSim();
+    straightSim.initialize(start, end, [], [], 0);
+    const straightMid = straightSim.nodes[Math.floor(straightSim.nodes.length / 2)]!;
+    expect(Math.abs(straightMid.z)).toBeLessThan(1e-3);
+
+    const posBowSim = new RibbonWireSim();
+    posBowSim.initialize(start, end, [], [], 0, [], 10);
+    expect(posBowSim.nodes[0]!.distanceTo(start.position)).toBeLessThan(1e-5);
+    expect(posBowSim.nodes[1]!.distanceTo(new Vector3(0, 30 + RIBBON_STUB_MM, 0))).toBeLessThan(
+      1e-5,
+    );
+    const posMid = posBowSim.nodes[Math.floor(posBowSim.nodes.length / 2)]!;
+    expect(posMid.z).toBeGreaterThan(3);
+
+    // Reversed A->B vs B->A anchors share canonical horizontal axis so opposite signs bow to opposite sides.
+    const negBowReversedSim = new RibbonWireSim();
+    negBowReversedSim.initialize(end, start, [], [], 0, [], -10);
+    const negMid = negBowReversedSim.nodes[Math.floor(negBowReversedSim.nodes.length / 2)]!;
+    expect(negMid.z).toBeLessThan(-3);
   });
 });
 

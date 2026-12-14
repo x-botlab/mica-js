@@ -1106,6 +1106,126 @@ describe('Scene3DWorkbench regression suite', () => {
     });
   });
 
+  it('supports multi-selection, subtree copy/paste/duplicate, removeProperty, and batch rotateSelection with single Undo/Redo', async () => {
+    const { workbench, fakeWorklet } = await createTestHarness();
+    cleanups.push(() => {
+      workbench.dispose();
+      fakeWorklet.dispose();
+    });
+
+    await workbench.executeCommand('scene3d.attach', {
+      child: BOARD_ID,
+      parent: { instance: CHASSIS_ID, body: 'deck' },
+      localPose: { positionMm: [2, 3, 4], orientation: [0, 0, 0, 1] },
+    });
+    const wireId = await workbench.executeCommand('scene3d.connect', {
+      from: { instance: CHASSIS_ID, contact: 'chassis-a' },
+      to: { instance: BOARD_ID, contact: 'board-a' },
+    });
+    expect(wireId).toMatch(WIRE_ID_PATTERN);
+
+    // Multi-selection preserves all selected IDs.
+    await workbench.executeCommand('scene3d.select', { ids: [CHASSIS_ID, BOARD_ID] });
+    expect(workbench.getSelection()).toEqual([CHASSIS_ID, BOARD_ID]);
+    expect(workbench.contextKeys.getValue('selection.count')).toBe(2);
+
+    // Subtree copy & paste regenerates UUIDs, clones internal mount + wire, and undoes/redoes in ONE step.
+    const copiedIds = await workbench.executeCommand('scene3d.copy');
+    expect(copiedIds).toEqual([CHASSIS_ID, BOARD_ID]);
+    const pastedRoots = await workbench.executeCommand('scene3d.paste');
+    expect(pastedRoots).toHaveLength(1);
+    const clonedChassisId = pastedRoots[0]!;
+    expect(clonedChassisId).not.toBe(CHASSIS_ID);
+
+    const afterPaste = workbench.getDocument();
+    expect(afterPaste.instances).toHaveLength(4);
+    expect(afterPaste.mounts).toHaveLength(2);
+    expect(afterPaste.connections).toHaveLength(2);
+    const clonedMount = afterPaste.mounts.find((m) => m.parent.instance === clonedChassisId);
+    expect(clonedMount).toBeDefined();
+    expect(clonedMount!.child).not.toBe(BOARD_ID);
+    expect(workbench.getSelection()).toEqual([clonedChassisId]);
+
+    await workbench.undo();
+    expect(workbench.getDocument().instances).toHaveLength(2);
+    expect(workbench.getDocument().connections).toHaveLength(1);
+    await workbench.redo();
+    expect(workbench.getDocument().instances).toHaveLength(4);
+    expect(workbench.getDocument().connections).toHaveLength(2);
+
+    // Duplicate creates a second subtree clone in one undoable edit.
+    const dupRoots = await workbench.executeCommand('scene3d.duplicate', {
+      ids: [CHASSIS_ID],
+      offsetMm: [40, 0],
+    });
+    expect(dupRoots).toHaveLength(1);
+    expect(workbench.getDocument().instances).toHaveLength(6);
+    await workbench.undo();
+    expect(workbench.getDocument().instances).toHaveLength(4);
+
+    // removeProperty deletes override cleanly so property reverts to manifest default, with Undo/Redo.
+    await workbench.executeCommand('scene3d.setProperty', {
+      instanceId: BOARD_ID,
+      key: 'gain',
+      value: 5,
+    });
+    expect(workbench.getDocument().instances.find((i) => i.id === BOARD_ID)?.properties?.gain).toBe(
+      5,
+    );
+    await workbench.executeCommand('scene3d.removeProperty', {
+      instanceId: BOARD_ID,
+      name: 'gain',
+    });
+    expect(
+      workbench.getDocument().instances.find((i) => i.id === BOARD_ID)?.properties,
+    ).toBeUndefined();
+    await workbench.undo();
+    expect(workbench.getDocument().instances.find((i) => i.id === BOARD_ID)?.properties?.gain).toBe(
+      5,
+    );
+
+    // Batch rotateSelection rotates CHASSIS_ID & clonedChassisId around shared XZ centroid in one Undo step.
+    const cBefore = workbench.getDocument().instances.find((i) => i.id === clonedChassisId)!.pose!
+      .positionMm;
+    expect(cBefore[0]).toBeCloseTo(20, 4);
+    await workbench.executeCommand('scene3d.rotateSelection', {
+      ids: [CHASSIS_ID, clonedChassisId],
+      deltaDeg: 90,
+    });
+    const origAfter = workbench.getDocument().instances.find((i) => i.id === CHASSIS_ID)!.pose!;
+    const cloneAfter = workbench
+      .getDocument()
+      .instances.find((i) => i.id === clonedChassisId)!.pose!;
+    // Centroid is (10, 10): (0, 0) -> (0, 20), (20, 20) -> (20, 0).
+    expect(origAfter.positionMm[0]).toBeCloseTo(0, 4);
+    expect(origAfter.positionMm[2]).toBeCloseTo(20, 4);
+    expect(cloneAfter.positionMm[0]).toBeCloseTo(20, 4);
+    expect(cloneAfter.positionMm[2]).toBeCloseTo(0, 4);
+    await workbench.undo();
+    expect(
+      workbench.getDocument().instances.find((i) => i.id === clonedChassisId)!.pose!.positionMm[2],
+    ).toBeCloseTo(20, 4);
+
+    // ReadOnly mode rejects paste, duplicate, removeProperty, and rotateSelection.
+    const ro = await createTestHarness({ readOnly: true });
+    cleanups.push(() => {
+      ro.workbench.dispose();
+      ro.fakeWorklet.dispose();
+    });
+    await expect(ro.workbench.executeCommand('scene3d.paste')).rejects.toThrow(
+      '只读模式下不可编辑场景',
+    );
+    await expect(ro.workbench.executeCommand('scene3d.duplicate')).rejects.toThrow(
+      '只读模式下不可编辑场景',
+    );
+    await expect(
+      ro.workbench.executeCommand('scene3d.removeProperty', { instanceId: BOARD_ID, name: 'gain' }),
+    ).rejects.toThrow('只读模式下不可编辑场景');
+    await expect(
+      ro.workbench.executeCommand('scene3d.rotateSelection', { ids: [BOARD_ID], deltaDeg: 90 }),
+    ).rejects.toThrow('只读模式下不可编辑场景');
+  });
+
   it('starts and stops simulation using options.backend without startRun', async () => {
     const { document, registry, workbench: baseWorkbench, fakeWorklet } = await createTestHarness();
     baseWorkbench.dispose();

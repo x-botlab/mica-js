@@ -132,6 +132,7 @@ export class WiringLayer {
   #sceneSignature: number | undefined;
   #obstaclesSignature: number | undefined;
   #slots: ReadonlyMap<string, { index: number; count: number }> = new Map();
+  #bows: ReadonlyMap<string, number> = new Map();
   #obstacleByInstance = new Map<
     string,
     {
@@ -197,6 +198,7 @@ export class WiringLayer {
     this.#scene = scene;
     this.#connections = connections;
     this.#slots = fanSlots(connections);
+    this.#bows = wireLateralBows(connections);
     this.#sceneSignature = undefined;
     this.#obstaclesSignature = undefined;
     this.#obstacles = [];
@@ -462,6 +464,7 @@ export class WiringLayer {
         return point;
       });
 
+      const bow = this.#bows.get(wire.connection.id) ?? 0;
       const rigidFrame = hasPreview
         ? undefined
         : scene.sharedRigidFrame(wire.connection.from, wire.connection.to);
@@ -479,7 +482,7 @@ export class WiringLayer {
           waypoints.length === 0
             ? ''
             : `|${waypoints.map((wp) => round(_localPos.copy(wp).applyMatrix4(_rigidInv))).join(';')}`;
-        localKey = `${lf}|${ln}|${lt}|${ltn}${lwp}`;
+        localKey = `${lf}|${ln}|${lt}|${ltn}${lwp}|${bow.toFixed(2)}`;
       }
 
       const rigidReady =
@@ -506,7 +509,7 @@ export class WiringLayer {
         this.#detachWire(wire, wire.attachedFrame !== rigidFrame);
       }
 
-      const key = `${round(from.position)}|${round(from.normal)}|${round(to.position)}|${round(to.normal)}|${waypoints.map(round).join(';')}`;
+      const key = `${round(from.position)}|${round(from.normal)}|${round(to.position)}|${round(to.normal)}|${waypoints.map(round).join(';')}|${bow.toFixed(2)}`;
 
       const ribbonStart = toRibbonAnchor(from);
       const ribbonEnd = toRibbonAnchor(to);
@@ -534,6 +537,7 @@ export class WiringLayer {
             split.external,
             this.#floorY,
             split.self,
+            bow,
           );
           wire.ribbonInitialized = true;
         } else {
@@ -544,6 +548,7 @@ export class WiringLayer {
             split.external,
             this.#floorY,
             split.self,
+            bow,
           );
         }
         geomDirty = true;
@@ -979,6 +984,52 @@ function fanSlots(
       slots.set(`${key}|${id}`, { index, count: ids.length });
   }
   return slots;
+}
+
+function hashUnitSigned(id: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i += 1) {
+    h = Math.imul(h ^ id.charCodeAt(i), 16777619);
+  }
+  return ((h >>> 0) / 0xffffffff) * 2 - 1;
+}
+
+/**
+ * Assigns each wire a deterministic horizontal (XZ) lateral bow so parallel
+ * wires between the same instances fan to distinct arcs in 2D top view.
+ */
+export function wireLateralBows(
+  connections: readonly Scene3DConnection[],
+): ReadonlyMap<string, number> {
+  const grouped = new Map<string, string[]>();
+  for (const connection of connections) {
+    const a = connection.from.instance;
+    const b = connection.to.instance;
+    const pairKey = a <= b ? `${a}|${b}` : `${b}|${a}`;
+    const list = grouped.get(pairKey);
+    if (list === undefined) grouped.set(pairKey, [connection.id]);
+    else list.push(connection.id);
+  }
+  const bows = new Map<string, number>();
+  for (const ids of grouped.values()) {
+    ids.sort();
+    const count = ids.length;
+    if (count === 1) {
+      const id = ids[0]!;
+      const jitter = hashUnitSigned(id);
+      const sign = jitter >= 0 ? 1 : -1;
+      bows.set(id, sign * (2.5 + Math.abs(jitter) * 2.5));
+      continue;
+    }
+    const step = Math.min(4.2, 40 / (count - 1));
+    for (let rank = 0; rank < count; rank += 1) {
+      const id = ids[rank]!;
+      const lane = (rank - (count - 1) / 2) * step;
+      const organic = hashUnitSigned(id) * Math.min(1.1, step * 0.25);
+      bows.set(id, lane + organic);
+    }
+  }
+  return bows;
 }
 
 function orthogonalTangent(normal: Vector3, rawTangent?: Vector3): Vector3 {
