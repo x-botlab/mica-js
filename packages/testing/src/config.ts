@@ -5,6 +5,7 @@ import { loadConfigFromFile } from 'vite';
 export interface TestbenchProjectOptions {
   readonly document: string;
   readonly devices: Readonly<Record<string, string>>;
+  readonly aliases?: Readonly<Record<string, string>>;
 }
 
 export interface MitestConfig {
@@ -80,7 +81,7 @@ function validateConfig(value: unknown): MitestConfig {
       invalid('testbenches', 'ASCII alphanumeric names beginning with a letter');
     const field = `testbenches.${name}`;
     const entry = plainObject(entries[name], field);
-    knownKeys(entry, ['document', 'devices'], field);
+    knownKeys(entry, ['document', 'devices', 'aliases'], field);
     if (typeof entry.document !== 'string' || entry.document.trim().length === 0)
       invalid(`${field}.document`, 'a nonempty path');
     const sources = plainObject(entry.devices, `${field}.devices`);
@@ -94,7 +95,28 @@ function validateConfig(value: unknown): MitestConfig {
         invalid(`${field}.devices`, 'device IDs mapped to nonempty directory paths');
       devices[id] = sources[id];
     }
-    result[name] = { document: entry.document, devices };
+    let aliases: Record<string, string> | undefined;
+    if (entry.aliases !== undefined) {
+      const rawAliases = plainObject(entry.aliases, `${field}.aliases`);
+      aliases = Object.create(null) as Record<string, string>;
+      for (const alias of Reflect.ownKeys(rawAliases)) {
+        const target = typeof alias === 'string' ? rawAliases[alias] : undefined;
+        if (
+          typeof alias !== 'string' ||
+          alias.trim().length === 0 ||
+          typeof target !== 'string' ||
+          target.trim().length === 0
+        ) {
+          invalid(`${field}.aliases`, 'nonempty alias names mapped to nonempty instance IDs');
+        }
+        aliases[alias] = target;
+      }
+    }
+    result[name] = {
+      document: entry.document,
+      devices,
+      ...(aliases === undefined ? {} : { aliases }),
+    };
   }
   return { testbenches: result };
 }

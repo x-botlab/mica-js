@@ -60,6 +60,8 @@ export interface HeadlessRuntimePhysicsHooks {
   getBridge(instanceId: string): ModelPhysicsBridge | undefined;
   /** Advances the physics world synchronously after each electrical step. */
   step(stepSec: number): void;
+  /** Invoked synchronously after `syncPhysics()` completes for the current step. */
+  afterSyncPhysics?(simTime: TimePs, stepSec: number): void;
   /** Hands the post-physics callback to a host that supplies physics feedback out of process. */
   deferFeedback?(sync: () => Promise<void>): void;
   /** Resets the physics world synchronously during `runtime.reset()`. */
@@ -824,12 +826,17 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       if (this.#physics !== undefined) {
         const elapsed = session.board.time - from;
         if (elapsed > 0) {
-          this.#physics.step(elapsed / 1e12);
+          const physics = this.#physics;
+          physics.step(elapsed / 1e12);
           const at = timePs(session.board.time);
-          if (this.#physics.deferFeedback === undefined) {
+          const sync = () => {
             session.syncPhysics(at);
+            physics.afterSyncPhysics?.(at, elapsed / 1e12);
+          };
+          if (physics.deferFeedback === undefined) {
+            sync();
           } else {
-            this.#physics.deferFeedback(() =>
+            physics.deferFeedback(() =>
               this.#schedule(() => {
                 this.#assertAdvanceAllowed('syncPhysics');
                 if (this.#session !== session || session.board.time !== at) {
@@ -840,7 +847,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
                 }
                 this.#modelInputAllowed = true;
                 try {
-                  session.syncPhysics(at);
+                  sync();
                 } catch (cause) {
                   throw this.#faultFrom(cause);
                 } finally {
@@ -1562,7 +1569,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       return error;
     }
     const error = new FusedRuntimeError(
-      'model/execution-failed',
+      physicsErrorCode(cause) ?? 'model/execution-failed',
       `Method "${name}" failed: ${messageOf(cause)}`,
       binding.instanceId,
     );

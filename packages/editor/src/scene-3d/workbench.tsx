@@ -84,6 +84,7 @@ import type { PlacementKind } from './placement';
 import { InspectorGroup, PoseFields, PropertyField } from './property-fields';
 import { Scene3DToolbar, type RunTool } from './toolbar';
 import { SceneDebugPanel } from './debug-panel';
+import { Scene3DReplayTimeline } from './replay-timeline';
 import {
   Scene3DBottomBars,
   Scene3DHoverCallout,
@@ -96,6 +97,7 @@ import type {
   Scene3DCommandMap,
   Scene3DElectricalPinState,
   Scene3DElectricalSnapshot,
+  Scene3DReplayMarker,
   Scene3DRun,
   Scene3DTemplate,
   Scene3DWorkbench,
@@ -422,8 +424,10 @@ export async function createScene3DWorkbench(
       paused = false;
       activeRun.setTimeScale?.(timeScale);
       await activeRun.reset();
+      paused = activeRun.paused === true;
       await session.restartRun((id) => activeRun?.getModel(id));
-      audioHost.resume();
+      if (paused) audioHost.suspend();
+      else audioHost.resume();
       publishState();
       return;
     }
@@ -453,7 +457,7 @@ export async function createScene3DWorkbench(
     const old = activeRun;
     runSubscriptions.clear();
     activeRun = next;
-    paused = false;
+    paused = next.paused === true;
     const { maxVirtualTimePs } = next;
     timeLimit = maxVirtualTimePs === undefined ? undefined : { maxVirtualTimePs, phase: 'normal' };
     next.setTimeScale?.(timeScale);
@@ -499,7 +503,20 @@ export async function createScene3DWorkbench(
         next.onDidSensorDebugSnapshot((snapshot) => sensorDebugSink?.(snapshot)),
       );
     }
-    if (!reachedTimeLimit()) audioHost.resume();
+    if (next.onDidChangePaused !== undefined) {
+      runSubscriptions.add(
+        next.onDidChangePaused((nextPaused) => {
+          if (disposed || activeRun !== next || reachedTimeLimit() || paused === nextPaused) return;
+          paused = nextPaused;
+          if (paused) audioHost.suspend();
+          else audioHost.resume();
+          publishState();
+        }),
+      );
+    }
+    if (next.durationMs !== undefined && next.seek !== undefined) await next.seek(0);
+    if (paused || reachedTimeLimit()) audioHost.suspend();
+    else audioHost.resume();
     publishState();
     await old?.dispose();
   }
@@ -534,6 +551,35 @@ export async function createScene3DWorkbench(
     audioHost.suspend();
     publishState();
     await activeRun.step(steps);
+  }
+
+  async function seekRun(timeMs: number) {
+    if (activeRun === undefined || activeRun.seek === undefined) return;
+    await activeRun.seek(timeMs);
+  }
+
+  function getReplayInfo():
+    | {
+        readonly durationMs: number;
+        readonly markers: readonly Scene3DReplayMarker[];
+        readonly replayMeta?: {
+          readonly outcome: 'passed' | 'failed';
+          readonly failureMessage?: string;
+        };
+      }
+    | undefined {
+    if (
+      activeRun === undefined ||
+      activeRun.durationMs === undefined ||
+      activeRun.seek === undefined
+    ) {
+      return undefined;
+    }
+    return {
+      durationMs: activeRun.durationMs,
+      markers: activeRun.markers ?? [],
+      ...(activeRun.replayMeta === undefined ? {} : { replayMeta: activeRun.replayMeta }),
+    };
   }
 
   function setMuted(next: boolean) {
@@ -630,6 +676,7 @@ export async function createScene3DWorkbench(
       const steps = (params as { readonly steps?: number } | undefined)?.steps;
       return perform(() => stepRun(steps));
     },
+    'simulation.seek': (params) => seekRun((params as { readonly timeMs: number }).timeMs),
     'simulation.setTimeScale': (params) =>
       setTimeScale((params as { readonly timeScale: number }).timeScale),
     'scene3d.setMuted': (params) => setMuted((params as { readonly muted: boolean }).muted),
@@ -1037,6 +1084,8 @@ export async function createScene3DWorkbench(
         pause: pauseRun,
         resume: resumeRun,
         step: stepRun,
+        seek: seekRun,
+        getReplayInfo,
         setTimeScale,
         setMuted,
         hasTimeControls: () => activeRun?.pause !== undefined && activeRun?.resume !== undefined,
@@ -1119,6 +1168,17 @@ function Workbench({
     pause(): Promise<void>;
     resume(): Promise<void>;
     step(steps?: number): Promise<void>;
+    seek(timeMs: number): Promise<void>;
+    getReplayInfo():
+      | {
+          readonly durationMs: number;
+          readonly markers: readonly Scene3DReplayMarker[];
+          readonly replayMeta?: {
+            readonly outcome: 'passed' | 'failed';
+            readonly failureMessage?: string;
+          };
+        }
+      | undefined;
     setTimeScale(nextScale: number): void;
     setMuted(next: boolean): void;
     hasTimeControls(): boolean;
@@ -1240,6 +1300,8 @@ function Workbench({
   const hasWrench = running && controls.hasWrench();
   const hasElectricalProbe = running && controls.hasElectricalProbe();
   const hasTimeControls = running && controls.hasTimeControls();
+  const replayInfo = running ? controls.getReplayInfo() : undefined;
+  const [replayTimeMs, setReplayTimeMs] = useState(0);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const busyRef = useRef(busy);
@@ -1328,6 +1390,7 @@ function Workbench({
     if (!running) {
       simSamplesRef.current.length = 0;
       latestSimTimeMsRef.current = 0;
+      setReplayTimeMs(0);
       setElectricalSnapshot(undefined);
       setCameraFrames((prev) => (prev.size === 0 ? prev : new Map()));
       viewport.current?.setSensorDebug(undefined);
@@ -1649,10 +1712,14 @@ function Workbench({
         if (frame === undefined) {
           simSamplesRef.current.length = 0;
           latestSimTimeMsRef.current = 0;
+          setReplayTimeMs(0);
           return;
         }
         if (frame.simTimeMs !== undefined) {
           latestSimTimeMsRef.current = frame.simTimeMs;
+          if (controls.getReplayInfo() !== undefined) {
+            setReplayTimeMs(frame.simTimeMs);
+          }
           if (pausedRef.current) {
             setStats((prev) => ({
               ...prev,
@@ -2890,6 +2957,25 @@ function Workbench({
               }}
               onToggleMode={() => setCameraPreviewMode((m) => (m === 'grid' ? 'single' : 'grid'))}
               onClose={() => setCameraPreviewEnabled(false)}
+            />
+          )}
+          {running && replayInfo !== undefined && (
+            <Scene3DReplayTimeline
+              durationMs={replayInfo.durationMs}
+              currentTimeMs={replayTimeMs}
+              paused={paused}
+              busy={busy}
+              markers={replayInfo.markers}
+              {...(replayInfo.replayMeta === undefined
+                ? {}
+                : { replayMeta: replayInfo.replayMeta })}
+              onPause={() => action(controls.pause)}
+              onResume={() => action(controls.resume)}
+              onStep={(steps) => action(() => controls.step(steps))}
+              onSeek={(timeMs) => {
+                setReplayTimeMs(timeMs);
+                void controls.seek(timeMs).catch(report);
+              }}
             />
           )}
           <Scene3DBottomBars
