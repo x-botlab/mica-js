@@ -1,0 +1,173 @@
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import {
+  Scene3DReplayError,
+  decodeReplaySensorDebugSnapshot,
+  encodeReplaySensorDebugSnapshot,
+  findReplayElectricalSnapshot,
+  findReplaySensorDebugSnapshot,
+  interpolateReplayPoseFrame,
+  parseScene3DReplayBundle,
+  serializeScene3DReplayBundle,
+  type PhysicsSensorDebugSnapshot,
+  type Scene3DReplayBundle,
+} from './index.js';
+
+describe('Scene3D replay schema, validation, and interpolation', () => {
+  it('parses and round-trips docs/rfc/examples/0035-scene-3d-replay.json', async () => {
+    const examplePath = fileURLToPath(
+      new URL('../../../../docs/rfc/examples/0035-scene-3d-replay.json', import.meta.url),
+    );
+    const raw = await readFile(examplePath, 'utf8');
+    const bundle = parseScene3DReplayBundle(raw);
+    expect(bundle.version).toBe(1);
+    expect(bundle.meta.outcome).toBe('failed');
+    expect(bundle.meta.durationMs).toBe(450);
+    expect(bundle.bodyOrder).toHaveLength(1);
+    expect(bundle.frames).toHaveLength(2);
+    expect(bundle.markers).toHaveLength(2);
+
+    const serialized = serializeScene3DReplayBundle(bundle, { pretty: true });
+    expect(parseScene3DReplayBundle(serialized)).toEqual(bundle);
+
+    // Midpoint linear translation and SLERP orientation check
+    const mid = interpolateReplayPoseFrame(bundle, 225);
+    expect(mid.simTimeMs).toBe(225);
+    expect(mid.bodyPoses[0]).toBeCloseTo(0, 5);
+    expect(mid.bodyPoses[1]).toBeCloseTo(33.25, 5);
+    expect(mid.bodyPoses[2]).toBeCloseTo(24, 5);
+    const qNorm = Math.hypot(
+      mid.bodyPoses[3]!,
+      mid.bodyPoses[4]!,
+      mid.bodyPoses[5]!,
+      mid.bodyPoses[6]!,
+    );
+    expect(qNorm).toBeCloseTo(1, 5);
+    expect(mid.bodyPoses[3]!).toBeGreaterThan(0);
+
+    // Clamping outside [0, durationMs]
+    expect(interpolateReplayPoseFrame(bundle, -50).simTimeMs).toBe(0);
+    expect(interpolateReplayPoseFrame(bundle, 9999).simTimeMs).toBe(450);
+
+    // Electrical and sensor debug snapshots lookup
+    const elec = findReplayElectricalSnapshot(bundle, 100);
+    expect(elec?.simTimeMs).toBe(0);
+    expect(elec?.pins[0]?.voltage).toBe(3.3);
+    const sdbg = findReplaySensorDebugSnapshot(bundle, 100);
+    expect(sdbg?.rayArrays?.[0]?.rayArrayId).toBe('lidar');
+    expect(sdbg?.rayArrays?.[0]?.endpointsMm).toBeInstanceOf(Float32Array);
+    expect(sdbg?.rayArrays?.[0]?.hits).toBeInstanceOf(Uint8Array);
+  });
+
+  it('rejects unsupported versions and malformed bundles with Scene3DReplayError', async () => {
+    const examplePath = fileURLToPath(
+      new URL('../../../../docs/rfc/examples/0035-scene-3d-replay.json', import.meta.url),
+    );
+    const base = parseScene3DReplayBundle(await readFile(examplePath, 'utf8'));
+
+    const expectInvalid = (candidate: unknown) => {
+      let caught: unknown;
+      try {
+        parseScene3DReplayBundle(candidate);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Scene3DReplayError);
+      expect((caught as Scene3DReplayError).code).toBe('testing/unsupported-replay-version');
+    };
+
+    expectInvalid('{not-json');
+    expectInvalid({ ...base, version: 2 });
+    expectInvalid({
+      ...base,
+      frames: [base.frames[1]!, base.frames[0]!],
+    });
+    expectInvalid({
+      ...base,
+      frames: [{ simTimeMs: 0, bodyPoses: [1, 2] }],
+    });
+    expectInvalid({
+      ...base,
+      markers: [{ timeMs: 0, kind: 'unknown', label: 'x' }],
+    });
+    expectInvalid({
+      ...base,
+      recipe: { ...base.recipe, document: { version: 99 } },
+    });
+  });
+
+  it('interpolates shortest-arc SLERP across antipodal quaternions and round-trips sensor debug', () => {
+    const bundle: Scene3DReplayBundle = {
+      version: 1,
+      meta: { createdAt: '2026-12-10T00:00:00.000Z', stepMs: 1, durationMs: 10, outcome: 'passed' },
+      recipe: {
+        document: {
+          version: 2,
+          dependencies: {},
+          instances: [],
+          mounts: [],
+          connections: [],
+        },
+        seed: 0,
+        stimuli: [],
+      },
+      bodyOrder: [{ instanceId: '11111111-1111-4111-8111-111111111111', bodyId: 'a' }],
+      frames: [
+        {
+          simTimeMs: 0,
+          bodyPoses: [0, 0, 0, 0, 0, 0, 1],
+          bodyComs: [0, 0, 0],
+          contactForces: [0, 0, 0, 0, 1, 0, 1],
+        },
+        {
+          simTimeMs: 10,
+          // Negated quaternion representing the exact same identity rotation (dot < 0)
+          bodyPoses: [10, 20, 30, 0, 0, 0, -1],
+          bodyComs: [2, 4, 6],
+          contactForces: [10, 0, 0, 0, 1, 0, 2],
+        },
+      ],
+    };
+
+    const q1 = interpolateReplayPoseFrame(bundle, 2);
+    expect(q1.bodyPoses[0]).toBeCloseTo(2, 5);
+    expect(Math.abs(q1.bodyPoses[6]!)).toBeCloseTo(1, 5);
+    expect(q1.bodyComs?.[0]).toBeCloseTo(0.4, 5);
+    expect(q1.contactForces?.[6]).toBe(1);
+
+    const q2 = interpolateReplayPoseFrame(bundle, 8);
+    expect(q2.contactForces?.[6]).toBe(2);
+
+    const snapshot: PhysicsSensorDebugSnapshot = {
+      simTimeMs: 4,
+      rayArrays: [
+        {
+          instanceId: 'u1',
+          rayArrayId: 'lidar',
+          originMm: [1, 2, 3],
+          endpointsMm: new Float32Array([4, 5, 6]),
+          hits: new Uint8Array([1]),
+        },
+      ],
+      cameras: [
+        {
+          instanceId: 'u1',
+          cameraId: 'cam',
+          width: 1,
+          height: 1,
+          format: 'depth',
+          nearMm: 10,
+          farMm: 1000,
+          data: new Float32Array([0.5]),
+        },
+      ],
+    };
+    const encoded = encodeReplaySensorDebugSnapshot(snapshot);
+    const decoded = decodeReplaySensorDebugSnapshot(encoded);
+    expect(decoded.rayArrays?.[0]?.endpointsMm).toBeInstanceOf(Float32Array);
+    expect(Array.from(decoded.rayArrays![0]!.endpointsMm)).toEqual([4, 5, 6]);
+    expect(decoded.cameras?.[0]?.data).toBeInstanceOf(Float32Array);
+    expect(Array.from(decoded.cameras![0]!.data)).toEqual([0.5]);
+  });
+});

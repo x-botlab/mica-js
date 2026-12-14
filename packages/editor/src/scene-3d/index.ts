@@ -1,4 +1,7 @@
 export { createScene3DWorkbench } from './workbench';
+export { createScene3DReplayRun, type Scene3DReplayRunOptions } from './replay';
+export { Scene3DReplayTimeline } from './replay-timeline';
+export { parseScene3DReplayBundle, Scene3DReplayError } from '@mica-js/sdk/view3d';
 export { renderScene3DCover, type Scene3DCoverOptions } from './cover';
 export type { Scene3DAudioControls, Scene3DAudioOptions } from './audio';
 export type {
@@ -62,6 +65,9 @@ export type {
   Scene3DElectricalPinState,
   Scene3DElectricalSnapshot,
   Scene3DRenderQuality,
+  Scene3DReplayBundle,
+  Scene3DReplayMarker,
+  Scene3DReplayMarkerKind,
   Scene3DRun,
   Scene3DTemplate,
   Scene3DTool,

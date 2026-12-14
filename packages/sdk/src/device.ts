@@ -5,6 +5,7 @@ export type {
   ProcessBatchTarget,
   ProcessBatchRegistration,
   JitBatchMark,
+  JitDirectBatchMark,
   ChannelMessage,
   Notification,
   DeviceAdapter,

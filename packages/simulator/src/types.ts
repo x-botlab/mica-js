@@ -93,6 +93,31 @@ export interface JitBatchMark {
     readonly transientWrites?: readonly string[];
   };
 }
+/**
+ * Candidate for advancing a private register sequence inside Direct execution.
+ *
+ * `pc` is an entry in this translation, and `members` includes it and every instruction
+ * the summary may replace. Members in other blocks must first be translated normally.
+ * Re-report the mark whenever translating the entry, including translation cache hits.
+ *
+ * `summarize` names a synchronous pure IR function with number parameters
+ * `(nowPs, endExclusivePs, entryPc)`. It may also take one number parameter for each
+ * member PC (up to 64), in `members` order, from the current verified code generation.
+ * Return none to run the original instruction, or a
+ * record with number fields `nextAtPs`, `nextPc`, and `instructions`, followed by the
+ * number or bool states to commit. The model is responsible for equivalence to the
+ * original sequence, including instruction order, timing and the first unexecuted PC.
+ * `nextAtPs` must be strictly between the supplied times. The host writes the JIT PC.
+ *
+ * List any states written and restored by the original instructions in `transientWrites`.
+ * The host protects all original writes, including transient writes and the implicit PC.
+ */
+export interface JitDirectBatchMark {
+  readonly pc: number;
+  readonly members: readonly number[];
+  readonly summarize: string;
+  readonly transientWrites?: readonly string[];
+}
 /** Direct 时间准入声明；`service` 引用本实例 number 状态，`blocked` 引用安静的 pure fn 且依赖 `service`。 */
 export interface JitDirectTiming {
   /**
@@ -170,6 +195,11 @@ export interface JitTranslateInput extends JitDirectTimingInput {
    * 每次翻译都必须重新提交标记，即使复用已缓存块；非法或重复标记只取消该入口的优化。
    */
   readonly markBatchLoop?: (mark: JitBatchMark) => void;
+  /**
+   * Report a Direct register batch candidate during synchronous translation. Available
+   * only for throughput execution with `batchExecution` and a single JIT.
+   */
+  readonly markDirectBatch?: (mark: JitDirectBatchMark) => void;
   readonly debug?: JitDebugTranslateHint;
 }
 export type JitTranslate = (input: JitTranslateInput, builder: JitBlockBuilder) => BlockIR;
@@ -507,6 +537,8 @@ export interface BoardOptions {
    * 仅在 `execution: 'throughput'` 时生效，创建期配置错误使用 `INVALID_CONFIGURATION`。
    */
   readonly batchExecution?: boolean;
+  /** Collect Direct batch diagnostics. Defaults to false, independently of batchExecution. */
+  readonly directBatchDiagnostics?: boolean;
   /**
    * 启用静态网表自动板级融合；省略为 `true`，存在时必须为布尔值。
    * 仅在 `execution: 'throughput'` 时生效，创建期配置错误使用 `INVALID_CONFIGURATION`。
@@ -586,6 +618,53 @@ export interface BoardPinSample {
   readonly status: 'valid' | 'floating';
 }
 
+export type DirectBatchBindingDeclineReason =
+  | 'invalidMark'
+  | 'missingMember'
+  | 'unsupportedMember'
+  | 'unsupportedSummary'
+  | 'writeSet'
+  | 'conflict'
+  | 'stale';
+
+export type DirectBatchRuntimeDeclineReason =
+  'scheduler' | 'resource' | 'stale' | 'none' | 'result';
+
+export interface DirectBatchDeclines {
+  /** Rejected marks or bindings; may include repeated checks of the same entry. */
+  readonly binding: Readonly<Partial<Record<DirectBatchBindingDeclineReason, number>>>;
+  /** Declines after reaching an installed candidate. Does not count skipped cooldown entries. */
+  readonly runtime: Readonly<Partial<Record<DirectBatchRuntimeDeclineReason, number>>>;
+}
+
+export interface DirectBatchEntryStats {
+  readonly pc: number;
+  /** Trials of installed candidates, including trials that declined. */
+  readonly attempts: number;
+  readonly hits: number;
+  /** Equivalent original instructions reported by successful summaries. */
+  readonly instructions: number;
+  readonly advancedPs: number;
+  readonly declined: DirectBatchDeclines;
+  /** First successful batch after one or more Direct checkpoint publications for this JIT. */
+  readonly reentries: number;
+}
+
+/** Cumulative diagnostics for one JIT registration, including PCs omitted from entries. */
+export interface DirectBatchStats extends Omit<DirectBatchEntryStats, 'pc'> {
+  readonly instanceId: string;
+  readonly entry: string;
+  readonly directCompiles: number;
+  readonly directCalls: number;
+  readonly directFallbacks: number;
+  /** Generic JIT instructions started, including precise execution and boards with multiple JITs. */
+  readonly directGenericInstructions: number;
+  /** Entries into the Direct publish checkpoint, including checkpoints that yielded. */
+  readonly publications: number;
+  /** Up to the first 64 candidate PCs observed, in encounter order. */
+  readonly entries: readonly DirectBatchEntryStats[];
+}
+
 export interface Board extends Disposable {
   readonly time: number;
   readonly status: BoardStatus;
@@ -595,6 +674,8 @@ export interface Board extends Disposable {
   readonly onDidTrap: Event<BoardTrapEvent>;
   runUntil(target: number): void;
   resetInstance(instanceId: string): void;
+  /** An independent frozen snapshot of active registrations while idle; undefined unless diagnostics were enabled. */
+  readDirectBatchStats(): readonly DirectBatchStats[] | undefined;
   readPinSamples?(): readonly BoardPinSample[];
 }
 /** 同步捕获配置、建立资源与调用工厂；成功后才返回 ready 板。 */

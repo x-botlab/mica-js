@@ -160,6 +160,8 @@ export interface JitInstruction {
   readonly codeRegion: JitCodeRegion | undefined;
   /** 按该 entry 的代码 memory 在翻译时读取的版本。 */
   readonly codeVersion: number;
+  /** This instruction was translated using its own view of the primary code. */
+  readonly directBatchPrimary?: true;
   /** 通过运行时校验的 Direct 指令体共享候选。 */
   readonly share?: DirectJitShareCandidate;
   /** 通过运行时校验的 Direct 合块候选。 */
@@ -289,8 +291,13 @@ export interface Jit {
   readonly metadata: JitMetadataState | undefined;
   /** Validated delay-loop descriptors, keyed by loop-head PC. */
   readonly delays: ReadonlyMap<number, JitDelay>;
+  /** True once any cached instruction carries a legacy per-instruction `batch`. */
+  hasInstructionBatch: boolean;
+  /** True when `cacheMemories` contains any non-primary code memory. */
+  hasSecondaryCodeCache: boolean;
   revision: number;
   directObserverRevision: number;
+  directPcObserved: boolean;
   readonly directStateGuards: Set<string>;
   readonly directMemoryGuards: Set<string>;
   readonly directHookReads: Set<ResourceSlot>;
@@ -300,6 +307,8 @@ export interface Jit {
   artifactCache: DirectJitArtifactCache;
   /** Opaque compiler-owned incremental body cache; initialized on the first build. */
   directCache?: DirectJitCache;
+  /** Only created when a translation reports a Direct batch candidate. */
+  directBatches?: import('./jit/direct-batch').DirectBatchRegistry;
   /** Bank names and maps are stable for the lifetime of a JIT. */
   directLayout?: DirectJitLayout;
   direct: DirectExecution | undefined;

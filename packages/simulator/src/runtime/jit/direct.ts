@@ -1,4 +1,11 @@
-import type { Dependencies, DirectExecution, DirectJitLayout, Jit, JitInstruction } from '../state';
+import type {
+  Dependencies,
+  DirectExecution,
+  DirectJitLayout,
+  Jit,
+  JitInstruction,
+  ResourceSlot,
+} from '../state';
 import {
   type DirectJitBinding,
   type DirectJitFrame,
@@ -14,7 +21,7 @@ import { hotLoopsFor } from '../hot-loops';
 import { PollLoops } from '../poll-loops';
 import type { RegionIR } from '@mica-js/device-model';
 import type { ElectricalPin, ResistorBranch } from '../../electrical';
-import { finite } from '../../values';
+import { finite, integer, range } from '../../values';
 import { type SwitchedNet, scanRegionPinEffects } from '../board-fusion';
 import { createBoardWasmBridge } from '../wasm-bridge';
 import { writeLoopsFor } from '../write-loops';
@@ -46,6 +53,7 @@ import {
   updateDirectDelays,
 } from './marks';
 import { DebugSkipInstruction, DebugTrapInterrupt, handleJitDebugTrap } from './debug';
+import { prepareDirectBatches } from './direct-batch';
 
 /** Settle one checkpoint boundary and attribute it to its source when diagnostics are on. */
 function checkpointBoundary(
@@ -54,6 +62,7 @@ function checkpointBoundary(
   source: 'checkpointPublish' | 'checkpointFinish',
 ): void {
   if (stats !== undefined) stats.boundaryCalls++;
+  if (!board.hasBoundaryStats && board.boundaryIsClean()) return;
   board.boundary(source);
 }
 
@@ -111,6 +120,7 @@ export function refreshDirectGuards(jit: Jit, hookReads?: Dependencies, running 
   )
     return false;
   jit.directObserverRevision = instance.observerRevision;
+  jit.directPcObserved = instance.stateResources.get(jit.options.pc)!.subscribers.size > 0;
   for (const [name, slot] of instance.stateResources) {
     // Hook reads are entry barriers; only ordinary subscribers publish dynamically.
     const blocked = slot.subscribers.size > 0;
@@ -169,6 +179,7 @@ class DirectHost implements DirectJitHost {
   read(resource: 'property' | 'const' | 'state' | 'derived', name: string): unknown {
     this._board.time = this._frame.time;
     if (resource === 'derived') {
+      this._frame.batchFastLimit = -1;
       flushDirect(this._board, this._instance, this._layout, this._frame);
       this._board.flushDeferredElectrical();
     }
@@ -177,17 +188,20 @@ class DirectHost implements DirectJitHost {
 
   send(name: string, value: unknown): void {
     this._board.time = this._frame.time;
+    this._frame.batchFastLimit = -1;
     this._frame.invalidateWasmHost();
     this._instance.host.send(name, value);
   }
 
   sample(pin: unknown): unknown {
     this._board.time = this._frame.time;
+    this._frame.batchFastLimit = -1;
     return this._instance.host.sample(pin);
   }
 
   intent(pin: unknown, value: unknown): void {
     this._board.time = this._frame.time;
+    this._frame.batchFastLimit = -1;
     this._frame.invalidateWasmHost();
     let woke = false;
     if (this._board.hasParkedOscillators) {
@@ -212,6 +226,7 @@ class DirectHost implements DirectJitHost {
 
   notify(name: string): void {
     this._board.time = this._frame.time;
+    this._frame.batchFastLimit = -1;
     this._frame.invalidateWasmHost();
     this._instance.host.notify(name);
   }
@@ -240,6 +255,7 @@ class DirectHost implements DirectJitHost {
   ): void {
     if (!this._jit.debug.active || !this._jit.debug.trapFilters.has(filter)) return;
     this._board.time = this._frame.time;
+    this._frame.batchFastLimit = -1;
     this._frame.invalidateWasmHost();
     handleJitDebugTrap(this._board, this._jit, filter, reason, detail, pc);
   }
@@ -301,18 +317,41 @@ function flushDirect(
   frame.wasmMirrorsValid = false;
   let wrote = instance.commitDirectStates(frame.stateDirty);
   const wasmMemDirty = frame.wasmMemoryDirty;
-  for (let word = 0; word < frame.memoryDirty.length; word++) {
-    let bits = frame.memoryDirty[word]!;
-    if (bits === 0) continue;
-    frame.memoryDirty[word] = 0;
-    if (wasmMemDirty !== undefined) {
-      wasmMemDirty[word] = (wasmMemDirty[word] ?? 0) & ~bits;
+  const memDirty = frame.memoryDirty;
+  if (memDirty.length === 1) {
+    let bits = memDirty[0]!;
+    if (bits !== 0) {
+      memDirty[0] = 0;
+      if (wasmMemDirty !== undefined) {
+        wasmMemDirty[0] = (wasmMemDirty[0] ?? 0) & ~bits;
+      }
+      while (bits !== 0) {
+        const slot = 31 - Math.clz32(bits & -bits);
+        instance.memoryChangedSlotDirect(
+          layout.memoryNames[slot]!,
+          layout.memoryVersionSlots[slot]!,
+        );
+        bits &= bits - 1;
+        wrote = true;
+      }
     }
-    while (bits !== 0) {
-      const slot = word * 32 + 31 - Math.clz32(bits & -bits);
-      instance.memoryChanged(layout.memoryNames[slot]!);
-      bits &= bits - 1;
-      wrote = true;
+  } else {
+    for (let word = 0; word < memDirty.length; word++) {
+      let bits = memDirty[word]!;
+      if (bits === 0) continue;
+      memDirty[word] = 0;
+      if (wasmMemDirty !== undefined) {
+        wasmMemDirty[word] = (wasmMemDirty[word] ?? 0) & ~bits;
+      }
+      while (bits !== 0) {
+        const slot = word * 32 + 31 - Math.clz32(bits & -bits);
+        instance.memoryChangedSlotDirect(
+          layout.memoryNames[slot]!,
+          layout.memoryVersionSlots[slot]!,
+        );
+        bits &= bits - 1;
+        wrote = true;
+      }
     }
   }
   if (wasmMemDirty !== undefined) {
@@ -547,7 +586,7 @@ const mergedFunctionsCache = new WeakMap<
 >();
 
 /** Merge model-level functions and JIT-appended helper functions (JIT helpers win on conflicts). */
-function mergedDirectFunctions(
+export function mergedDirectFunctions(
   declarations: ReadonlyMap<string, import('@mica-js/device-model').DeclarationIR>,
   jitFunctions: Jit['functions'],
 ):
@@ -910,6 +949,8 @@ class DirectFrame implements RuntimeDirectFrame {
   batchFallbackPc: number | undefined;
   boundarySettled: boolean;
   customWriteIntent: boolean;
+  batchFastLimit: number;
+  batchFastMinTime: number;
   wasmStatesValid: boolean;
   wasmMirrorsValid: boolean;
   readonly directMetrics: { spanRuns: number; loopRounds: number };
@@ -925,6 +966,14 @@ class DirectFrame implements RuntimeDirectFrame {
   private readonly _pinObjects: readonly ElectricalPin[];
   private readonly _pinElectricalSlots: Int32Array;
   private readonly _memoryNames: readonly string[];
+  private readonly _memorySlots: readonly ResourceSlot[];
+  private readonly _memoryCodeBindings: readonly (
+    readonly { readonly jit: Jit; readonly size: number }[] | undefined
+  )[];
+  private readonly _memoryCodeVersionBoxes: readonly ({ value: number } | undefined)[];
+  private readonly _primaryCodeMemoryMask: Uint8Array;
+  private readonly _entryBlockedMemoryMask: Uint8Array;
+  private readonly _memorySingleCodeSize: Int32Array;
   private readonly _deadSlots: Uint8Array;
   private readonly _parkedPinMask: Uint32Array;
   private readonly _switchedBySlot: readonly (SwitchedNet | undefined)[];
@@ -954,7 +1003,9 @@ class DirectFrame implements RuntimeDirectFrame {
     const memDirtyWords = Math.ceil(layout.memoryNames.length / 32);
     this.memoryDirty = new Int32Array(memDirtyWords);
     this.wasmMemoryDirty = board.wasmShards ? new Int32Array(memDirtyWords) : undefined;
+    this.time = 0.5;
     this.time = board.time;
+    this.due = 0.5;
     this.due = board.time;
     this.resume = 0;
     // First resumption must not add a property to a frame already seen by hot shards.
@@ -965,6 +1016,10 @@ class DirectFrame implements RuntimeDirectFrame {
     this.batchFallbackPc = undefined;
     this.boundarySettled = false;
     this.customWriteIntent = Object.hasOwn(instance, 'writeIntent');
+    this.batchFastLimit = 0.5;
+    this.batchFastLimit = -1;
+    this.batchFastMinTime = 0.5;
+    this.batchFastMinTime = Infinity;
     this.wasmStatesValid = false;
     this.wasmMirrorsValid = false;
     this.directMetrics = { spanRuns: 0, loopRounds: 0 };
@@ -975,6 +1030,39 @@ class DirectFrame implements RuntimeDirectFrame {
     this._pinObjects = layout.pinObjects;
     this._pinElectricalSlots = layout.pinElectricalSlots;
     this._memoryNames = layout.memoryNames;
+    this._memorySlots = layout.memoryVersionSlots;
+    const memoryCount = layout.memoryNames.length;
+    const codeBindings = new Array<
+      readonly { readonly jit: Jit; readonly size: number }[] | undefined
+    >(memoryCount);
+    const codeVersionBoxes = new Array<{ value: number } | undefined>(memoryCount);
+    const primaryCodeMemoryMask = new Uint8Array(memoryCount);
+    const entryBlockedMemoryMask = new Uint8Array(memoryCount);
+    const memorySingleCodeSize = new Int32Array(memoryCount).fill(-1);
+    const primaryCode = jit.options.code;
+    const hookReads = jit.directHookReads;
+    for (let i = 0; i < memoryCount; i++) {
+      const memName = layout.memoryNames[i]!;
+      const bindings = instance.codeMemories.get(memName);
+      codeBindings[i] = bindings;
+      if (bindings !== undefined) codeVersionBoxes[i] = instance.mutableCodeVersionBox(memName);
+      if (memName === primaryCode) primaryCodeMemoryMask[i] = 1;
+      if (hookReads.has(layout.memoryVersionSlots[i]!)) entryBlockedMemoryMask[i] = 1;
+      if (
+        bindings !== undefined &&
+        bindings.length === 1 &&
+        bindings[0]!.jit === jit &&
+        memName !== primaryCode &&
+        jit.metadata === undefined
+      ) {
+        memorySingleCodeSize[i] = bindings[0]!.size;
+      }
+    }
+    this._memoryCodeBindings = codeBindings;
+    this._memoryCodeVersionBoxes = codeVersionBoxes;
+    this._primaryCodeMemoryMask = primaryCodeMemoryMask;
+    this._entryBlockedMemoryMask = entryBlockedMemoryMask;
+    this._memorySingleCodeSize = memorySingleCodeSize;
     this._deadSlots = board.deadElectricalSlots;
     this._parkedPinMask = board.parkedPinMask;
     this._switchedBySlot = board.switchedNetBySlot;
@@ -986,6 +1074,7 @@ class DirectFrame implements RuntimeDirectFrame {
     this.blockedMemories = barrier.memoryMask;
     this.host = directHost(board, jit, instance, layout, this);
     this.publishCheckpoint = () => {
+      this.batchFastLimit = -1;
       if (checkpointStats !== undefined) checkpointStats.publications++;
       flushDirect(board, instance, layout, this);
       // Writeback has completed before the boundary observes the published state.
@@ -1010,6 +1099,7 @@ class DirectFrame implements RuntimeDirectFrame {
     };
     if (jit.options.beforeInstruction === undefined) {
       this.finishCheckpoint = (deadline, emptySuffix) => {
+        this.batchFastLimit = -1;
         if (checkpointStats !== undefined) {
           checkpointStats.finishes++;
           if (emptySuffix) checkpointStats.emptySuffixes++;
@@ -1019,16 +1109,22 @@ class DirectFrame implements RuntimeDirectFrame {
         if (emptySuffix) board.time = this.time;
         else flushDirect(board, instance, layout, this);
         checkpointBoundary(board, checkpointStats, 'checkpointFinish');
-        const nextPc = this.states[pcIndex] as number;
         if (
           jit.directStale ||
           jit.direct?.session !== session ||
-          !session.has(nextPc) ||
-          jit.cache.get(nextPc)?.batch !== undefined ||
-          jit.directSkip === nextPc ||
           this.time >= deadline ||
           board.events.time < deadline ||
           (!emptySuffix && !board.canContinueDirect(jit, this.time))
+        ) {
+          this.boundarySettled = true;
+          if (checkpointStats !== undefined) checkpointStats.exits++;
+          return false;
+        }
+        const nextPc = this.states[pcIndex] as number;
+        if (
+          !session.has(nextPc) ||
+          (jit.hasInstructionBatch && jit.cache.get(nextPc)?.batch !== undefined) ||
+          jit.directSkip === nextPc
         ) {
           this.boundarySettled = true;
           if (checkpointStats !== undefined) checkpointStats.exits++;
@@ -1044,6 +1140,14 @@ class DirectFrame implements RuntimeDirectFrame {
             if (checkpointStats !== undefined) checkpointStats.exits++;
             return false;
           }
+        }
+        // Direct tracks the implicit next-PC write as dirty; unlike explicit state writes it
+        // does not checkpoint on a subscriber. A newly watched PC needs the scheduler's
+        // instruction boundaries. A cooling trace also needs an idle turn before detaching.
+        if (jit.directPcObserved || jit.directBatches?.needsIdle) {
+          this.boundarySettled = true;
+          if (checkpointStats !== undefined) checkpointStats.exits++;
+          return false;
         }
         this.stopAfterInstruction = false;
         board.flushDeferredElectricalForSlots(
@@ -1072,8 +1176,60 @@ class DirectFrame implements RuntimeDirectFrame {
     this._board.time = this.time;
     this._wasmBridge?.flushOut(undefined, true);
     this.wasmMirrorsValid = false;
-    this._instance.host.store(kind, this._memoryNames[memory]!, offset, value);
-    this.publishPending = true;
+    const bytes = this.memories[memory]!;
+    const size = kind === 'store8' ? 1 : kind === 'store16le' || kind === 'store16be' ? 2 : 4;
+    const at =
+      typeof offset === 'number' && offset >>> 0 === offset && offset <= bytes.length - size
+        ? offset
+        : range(bytes, offset, size);
+    const n =
+      typeof value === 'number' && Number.isSafeInteger(value)
+        ? value
+        : integer(value, 'stored value');
+    if (size === 1) bytes[at] = n;
+    else if (size === 2) this.memoryViews[memory]!.setUint16(at, n, kind === 'store16le');
+    else this.memoryViews[memory]!.setUint32(at, n, kind === 'store32le');
+    const slot = this._memorySlots[memory]!;
+    const singleSize = this._memorySingleCodeSize[memory]!;
+    if (
+      singleSize >= 0 &&
+      !this._jit.hasSecondaryCodeCache &&
+      this._entryBlockedMemoryMask[memory] === 0 &&
+      slot.subscribers.size === 0 &&
+      (slot.waiters === undefined || slot.waiters.size === 0) &&
+      !slot.oscillatorState
+    ) {
+      slot.version++;
+      this._versionEpochBox[0]!++;
+      if (at < singleSize) this._memoryCodeVersionBoxes[memory]!.value++;
+      if (this._jit.directStale || !this._board.boundaryIsClean()) {
+        this.publishPending = true;
+        this.batchFastLimit = -1;
+      }
+      return;
+    }
+    this.batchFastLimit = -1;
+    const codeInvalidated = this._instance.memoryChangedDirect(
+      this._memoryNames[memory]!,
+      slot,
+      at,
+      size,
+      this._memoryCodeBindings[memory],
+      this._memoryCodeVersionBoxes[memory],
+    );
+    if (
+      codeInvalidated ||
+      this._primaryCodeMemoryMask[memory] !== 0 ||
+      this._entryBlockedMemoryMask[memory] !== 0 ||
+      slot.subscribers.size !== 0 ||
+      (this.blockedMemories[memory >>> 5]! & (1 << (memory & 31))) !== 0 ||
+      this._jit.directStale ||
+      slot.oscillatorState ||
+      (slot.waiters !== undefined && slot.waiters.size !== 0) ||
+      !this._board.boundaryIsClean()
+    ) {
+      this.publishPending = true;
+    }
   }
 
   writePinIntent(
@@ -1095,10 +1251,12 @@ class DirectFrame implements RuntimeDirectFrame {
         ) {
           this.stopAfterInstruction = true;
           this.publishPending = true;
+          this.batchFastLimit = -1;
         }
         if (deferSample === true) {
           board.stageDeferredDeadWrite(pin, slot, value as readonly ResistorBranch[]);
           this.publishPending = true;
+          this.batchFastLimit = -1;
         } else if (pin.intent !== value) {
           pin.intent = value as never;
         }
@@ -1121,6 +1279,7 @@ class DirectFrame implements RuntimeDirectFrame {
       ) {
         this.stopAfterInstruction = true;
         this.publishPending = true;
+        this.batchFastLimit = -1;
       }
       this._wasmBridge?.flushOut(undefined, true);
       pin.intent = value as never;
@@ -1187,6 +1346,7 @@ class DirectFrame implements RuntimeDirectFrame {
               }
             }
           }
+          this.batchFastLimit = -1;
           try {
             if (board.settleSwitchedNetInPlace(switched)) {
               return;
@@ -1196,6 +1356,7 @@ class DirectFrame implements RuntimeDirectFrame {
             throw cause;
           }
         } else {
+          this.batchFastLimit = -1;
           const tryFastSkip = singleWrite === true && switched.fastReaction !== undefined;
           const cachedSamples = tryFastSkip
             ? value === switched.cachedIntent0
@@ -1242,10 +1403,12 @@ class DirectFrame implements RuntimeDirectFrame {
         }
       }
       // This also demotes switched nets that depend on a written constant pin's initial intent.
+      this.batchFastLimit = -1;
       this._instance.board.markElectricalDirty(slot);
       this.publishPending = true;
       return;
     }
+    this.batchFastLimit = -1;
     if (
       (this._parkedPinMask[slot] !== 0 || board.hasParkedOscillators) &&
       board.touchPinIntent(slot, value as readonly ResistorBranch[], this.time)
@@ -1269,9 +1432,14 @@ class DirectFrame implements RuntimeDirectFrame {
       if (level >= 0) return level;
     }
     const slot = this._pinElectricalSlots[pinIdx]!;
-    if (this._deadSlots[slot] !== 0) this._board.promoteDeadPin(slot);
-    if (this._parkedPinMask[slot] !== 0 || this._board.deferredSampleMask[slot] !== 0)
+    if (this._deadSlots[slot] !== 0) {
+      this.batchFastLimit = -1;
+      this._board.promoteDeadPin(slot);
+    }
+    if (this._parkedPinMask[slot] !== 0 || this._board.deferredSampleMask[slot] !== 0) {
+      this.batchFastLimit = -1;
       this._board.ensurePinFresh(slot);
+    }
     return pinLevelToCode(this._pinObjects[pinIdx]!.sample.level);
   }
 
@@ -1279,6 +1447,7 @@ class DirectFrame implements RuntimeDirectFrame {
   // Code writes mark the active session stale before this checkpoint can resume it.
   settleFused(time: number): boolean {
     if (!this.fusedPending) return true;
+    this.batchFastLimit = -1;
     this.fusedPending = false;
     this._wasmBridge?.flushOut(undefined, true);
     this.wasmMirrorsValid = false;
@@ -1295,8 +1464,11 @@ function createDirectFrame(
   barrier: DirectBarriers,
   wasmBridge: ReturnType<typeof createBoardWasmBridge> | undefined,
 ): RuntimeDirectFrame {
-  // Counters are created once, only when the benchmark opted in; legacy directStats is untouched.
-  const checkpointStats = board.checkpointDiagnostics ? directCheckpointStats(jit) : undefined;
+  // Both diagnostic readers use the same opt-in checkpoint counts.
+  const checkpointStats =
+    board.checkpointDiagnostics || board.directBatchDiagnostics
+      ? directCheckpointStats(jit)
+      : undefined;
   return new DirectFrame(board, jit, layout, session, barrier, checkpointStats, wasmBridge);
 }
 
@@ -1336,6 +1508,7 @@ export function runDirect(
     )
       return 'declined';
     refreshDirectGuards(jit, hookReads);
+    if (jit.directPcObserved) return 'declined';
     if (jit.directSkip === pc) return 'declined';
     if (jit.options.directTier !== undefined && !directTierAdmitted(jit, jit.cache.get(pc))) {
       // The PC has not reached its promotion threshold yet. Only a translated, admitted
@@ -1346,6 +1519,10 @@ export function runDirect(
     }
     if (jit.direct === undefined && ensureDirectSession(board, jit) === undefined)
       return 'declined';
+  } else if (jit.directObserverRevision !== instance.observerRevision) {
+    // The old suffix must finish once. Refresh the flag so its final checkpoint yields if
+    // an observer began watching PC while this instruction was suspended.
+    refreshDirectGuards(jit);
   }
   const direct = jit.direct!;
   const frame = direct.frame as RuntimeDirectFrame;
@@ -1363,6 +1540,10 @@ export function runDirect(
     direct.lastRunElapsedPs = 0;
   }
   const layout = jit.directLayout!;
+  const batchDeadline =
+    jit.directBatches === undefined
+      ? Infinity
+      : prepareDirectBatches(board, jit, direct, layout, mergedDirectFunctions);
   for (;;) {
     if (jit.options.beforeInstruction !== undefined) board.flushDeferredElectrical();
     else
@@ -1388,8 +1569,24 @@ export function runDirect(
       // Resource barriers exclude intermediate observers; real events retain exact deadlines.
       const sampleDeadline = direct.hotLoops?.sampleDeadline(board.time) ?? Infinity;
       const runDeadline = Math.min(board.executionEnd, board.events.time, sampleDeadline);
+      const effectiveDeadline =
+        batchDeadline === Infinity ? runDeadline : Math.min(runDeadline, batchDeadline);
+      if (jit.directBatches !== undefined && jit.directBatches.leases.size !== 0) {
+        const fastEnd =
+          !jit.debug.active &&
+          jit.execution === undefined &&
+          jit.pollingReservation === undefined &&
+          !jit.directStale &&
+          jit.direct === direct
+            ? board.directBatchLimit(jit, board.time, effectiveDeadline)
+            : undefined;
+        frame.batchFastLimit = fastEnd ?? -1;
+        frame.batchFastMinTime = board.time;
+      } else {
+        frame.batchFastLimit = -1;
+      }
       try {
-        reason = direct.session.run(frame, runDeadline);
+        reason = direct.session.run(frame, effectiveDeadline);
       } catch (cause) {
         if (cause instanceof DebugTrapInterrupt) {
           trapError = cause;
@@ -1404,6 +1601,7 @@ export function runDirect(
     } finally {
       frame.running = false;
       frame.batchFallbackPc = undefined;
+      frame.batchFastLimit = -1;
       try {
         wrote = flushDirect(board, instance, layout, frame);
       } finally {
@@ -1491,7 +1689,7 @@ export function runDirect(
     // marks the session stale before a successor can use the new generation.
     if (frame.resume) {
       const wake = Math.max(frame.due, board.time);
-      if (!jit.directStale && board.canContinueDirect(jit, wake)) {
+      if (!jit.directStale && wake < batchDeadline && board.canContinueDirect(jit, wake)) {
         board.time = wake;
         board.current = instance;
         pending = true;

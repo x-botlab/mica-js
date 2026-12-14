@@ -3,6 +3,11 @@ export type {
   Board,
   BoardDescription,
   BoardOptions,
+  DirectBatchBindingDeclineReason,
+  DirectBatchDeclines,
+  DirectBatchEntryStats,
+  DirectBatchRuntimeDeclineReason,
+  DirectBatchStats,
   DeviceLibrary,
   DeviceLibraryEntry,
 } from '@mica-js/simulator';

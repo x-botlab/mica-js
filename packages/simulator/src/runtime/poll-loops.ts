@@ -2,6 +2,7 @@ import type { DirectJitFrame, DirectJitSession } from '@mica-js/compiler';
 import type { JitRuntimeHost } from './jit';
 import type { Jit } from './state';
 import { decline, recordPollingPath } from './direct-trace.mjs';
+import { hasActiveDirectBatchMember } from './jit/direct-batch';
 
 type Lease = NonNullable<ReturnType<DirectJitSession['installTrace']>>;
 
@@ -38,6 +39,10 @@ export class PollLoops {
     if (this.revision !== jit.revision) {
       this.retryAt.clear();
       this.revision = jit.revision;
+    }
+    if (hasActiveDirectBatchMember(jit, pc)) {
+      this.previous = undefined;
+      return;
     }
     const previous = this.previous;
     this.previous = pc;

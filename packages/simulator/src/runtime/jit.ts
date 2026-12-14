@@ -36,6 +36,7 @@ export {
   directJitStats,
   readDirectCheckpointStats,
   readJitBatchStats,
+  snapshotDirectBatchStats,
   requestJitAot,
   resolveDirectArtifactCache,
   syncJitCall,
@@ -255,14 +256,9 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
       }
     }
     jit.currentPc = pc;
-    if (board.execution === 'throughput' && board.jits.length === 1)
-      directStats(jit).directGenericInstructions++;
+    const singleThroughput = board.execution === 'throughput' && board.jits.length === 1;
     jit.automaticPolling =
-      board.execution === 'throughput' &&
-      board.jits.length === 1 &&
-      instruction.polling &&
-      !hookPending &&
-      (!hook || hookReads !== undefined);
+      singleThroughput && instruction.polling && !hookPending && (!hook || hookReads !== undefined);
     jit.pollReads = hookReads;
     // Compile a generic body only when this instruction actually falls back to it. The
     // compiled body is cached on the translated entry so repeated generic executions pay
@@ -278,6 +274,8 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
     jit.instance.host.write(jit.options.pc, instruction.nextPc);
     if (jit.options.directTier !== undefined) jit.genericInstruction = instruction;
     jit.execution = execute(jit.host);
+    if (singleThroughput || board.directBatchDiagnostics)
+      directStats(jit).directGenericInstructions++;
   }
   try {
     for (;;) {

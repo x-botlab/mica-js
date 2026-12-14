@@ -12,7 +12,15 @@ import type { ElectricalPin, PinSample, ResistorBranch } from '../../electrical'
 import type { EventQueue } from '../../queue';
 import type { Instance, InstanceBoard } from '../instance';
 import type { Jit, ResourceSlot } from '../state';
-import type { RuntimeDiagnosticCode, RuntimePhase, SimulationError } from '../../types';
+import type {
+  DirectBatchBindingDeclineReason,
+  DirectBatchEntryStats,
+  DirectBatchRuntimeDeclineReason,
+  DirectBatchStats,
+  RuntimeDiagnosticCode,
+  RuntimePhase,
+  SimulationError,
+} from '../../types';
 import type { BoardFusionPlan, SwitchedNet } from '../board-fusion';
 
 /** Large programs dispatch through shards; small ones stay on the faster monolithic form. */
@@ -290,6 +298,94 @@ export function readDirectCheckpointStats(jit: Jit): DirectCheckpointStats | und
 }
 
 type CountedJit = Jit & { directStats?: DirectJitStats };
+
+interface DirectBatchCounts {
+  attempts: number;
+  hits: number;
+  instructions: number;
+  advancedPs: number;
+  reentries: number;
+  readonly binding: Partial<Record<DirectBatchBindingDeclineReason, number>>;
+  readonly runtime: Partial<Record<DirectBatchRuntimeDeclineReason, number>>;
+}
+
+export interface DirectBatchCounters extends DirectBatchCounts {
+  readonly entries: Map<number, DirectBatchCounts>;
+  readonly checkpoint: DirectCheckpointStats;
+  lastMatchedPublication: number;
+}
+
+const maxDirectBatchEntries = 64;
+
+function newDirectBatchCounts(): DirectBatchCounts {
+  return {
+    attempts: 0,
+    hits: 0,
+    instructions: 0,
+    advancedPs: 0,
+    reentries: 0,
+    binding: {},
+    runtime: {},
+  };
+}
+
+export function createDirectBatchCounters(jit: Jit): DirectBatchCounters {
+  return {
+    ...newDirectBatchCounts(),
+    entries: new Map(),
+    checkpoint: directCheckpointStats(jit),
+    lastMatchedPublication: 0,
+  };
+}
+
+export function directBatchEntryCounters(
+  counters: DirectBatchCounters | undefined,
+  pc: number | undefined,
+): DirectBatchCounts | undefined {
+  if (counters === undefined || pc === undefined) return undefined;
+  const { entries } = counters;
+  let entry = entries.get(pc);
+  if (entry === undefined && entries.size < maxDirectBatchEntries) {
+    entry = newDirectBatchCounts();
+    entries.set(pc, entry);
+  }
+  return entry;
+}
+
+function copyDirectBatchCounts(counters?: DirectBatchCounts): Omit<DirectBatchEntryStats, 'pc'> {
+  return {
+    attempts: counters?.attempts ?? 0,
+    hits: counters?.hits ?? 0,
+    instructions: counters?.instructions ?? 0,
+    advancedPs: counters?.advancedPs ?? 0,
+    reentries: counters?.reentries ?? 0,
+    declined: Object.freeze({
+      binding: Object.freeze({ ...counters?.binding }),
+      runtime: Object.freeze({ ...counters?.runtime }),
+    }),
+  };
+}
+
+/** Copy diagnostic counters without touching the Direct session or synchronizing compiler stats. */
+export function snapshotDirectBatchStats(jit: Jit): DirectBatchStats {
+  const counters = jit.directBatches?.diagnostics;
+  const direct = (jit as CountedJit).directStats;
+  return Object.freeze({
+    instanceId: jit.instance.id,
+    entry: jit.options.entry,
+    ...copyDirectBatchCounts(counters),
+    directCompiles: direct?.directCompiles ?? 0,
+    directCalls: direct?.directCalls ?? 0,
+    directFallbacks: direct?.directFallbacks ?? 0,
+    directGenericInstructions: direct?.directGenericInstructions ?? 0,
+    publications: readDirectCheckpointStats(jit)?.publications ?? 0,
+    entries: Object.freeze(
+      Array.from(counters?.entries ?? [], ([pc, entry]) =>
+        Object.freeze({ pc, ...copyDirectBatchCounts(entry) }),
+      ),
+    ),
+  });
+}
 
 /** Word masks written by compiled blocks to trigger instruction-boundary publication. */
 export interface DirectBarriers {
@@ -573,6 +669,7 @@ export interface JitRuntimeHost extends Pick<
   readonly executionEnd: number;
   /** Effective batch admission; already false in precise mode. */
   readonly batchExecution: boolean;
+  readonly directBatchDiagnostics: boolean;
   /** Per-entry CPU budget for one JIT dispatch, in integer picoseconds. */
   readonly directTracePolicy: import('../trace-policy').TracePolicy;
   readonly cpuQuantum: number;
@@ -584,11 +681,14 @@ export interface JitRuntimeHost extends Pick<
   unparkWaiter(jit: Jit): void;
   readonly events: Pick<EventQueue<() => void>, 'time' | 'push'>;
   readonly checkpointDiagnostics: boolean;
+  readonly hasBoundaryStats?: boolean;
   boundary(source?: BoundarySource): void;
   boundaryIsClean(): boolean;
   flushDeferredElectrical(): void;
   flushDeferredElectricalForSlots(slots: readonly number[] | undefined, unknown: boolean): void;
   canContinueDirect(jit: Jit, horizon: number): boolean;
+  /** Read-only admission for a private Direct batch starting at frame time. */
+  directBatchLimit(jit: Jit, now: number, deadline: number): number | undefined;
   /** Validate the scheduler window and reserve one one-shot batch commit. */
   prepareBatch(batch: BoundBatch, schedulerYieldAt?: number): PreparedBatch | undefined;
   stageBatchPublication(instance: Instance, kind: BatchKind): void;
@@ -611,4 +711,8 @@ export interface RuntimeDirectFrame extends DirectJitFrame {
   boundarySettled: boolean;
   /** Cached per-run check for instance-level `writeIntent` hook overrides. */
   customWriteIntent: boolean;
+  /** Validated direct-batch ceiling for the active `session.run` turn; `-1` when dirty/stale. */
+  batchFastLimit: number;
+  /** Minimum timestamp where `batchFastLimit` applies (the `board.time` at turn start). */
+  batchFastMinTime: number;
 }
