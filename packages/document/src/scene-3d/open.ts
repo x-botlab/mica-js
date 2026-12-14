@@ -9,11 +9,14 @@ import {
   isRecord,
   parseJsonInput,
   readArrayField,
+  readBooleanField as readRequiredBooleanField,
   readIntegerField,
+  readNumberField,
   readObjectField,
   readStringField,
   report,
 } from '../fused/read';
+import type { FloatingBounds } from '../fused/types/document';
 import { deviceIdProblem, isColor } from '../fused/rules';
 import {
   SCENE_3D_VERSION,
@@ -22,6 +25,11 @@ import {
   type Scene3DContactEndpoint,
   type Scene3DDiagnostic,
   type Scene3DDocument,
+  type Scene3DEditorCamera,
+  type Scene3DEditorCameraMode,
+  type Scene3DEditorCameraPreview,
+  type Scene3DEditorDebugLayers,
+  type Scene3DEditorState,
   type Scene3DFriction,
   type Scene3DGeoOrigin,
   type Scene3DGroundConfig,
@@ -34,6 +42,8 @@ import {
   type Scene3DPathMagneticOptions,
   type Scene3DPhysicsConfig,
   type Scene3DPose,
+  type Scene3DScreenFilter,
+  type Scene3DScreenLayout,
   type Scene3DWaypoint,
 } from './types';
 import { sceneDiagnostic, validateScene3D } from './validation';
@@ -77,7 +87,7 @@ export function openScene3D(input: unknown, bodies?: Scene3DBodyRegistry): Scene
 
   forbidUnknownFields(
     value,
-    ['version', 'physics', 'dependencies', 'instances', 'mounts', 'connections', 'paths'],
+    ['version', 'physics', 'dependencies', 'instances', 'mounts', 'connections', 'paths', 'editor'],
     [],
     diagnostics,
   );
@@ -96,6 +106,9 @@ export function openScene3D(input: unknown, bodies?: Scene3DBodyRegistry): Scene
   const paths = hasOwn(value, 'paths')
     ? readCollection(value, 'paths', diagnostics, readScenePath)
     : undefined;
+  const editor = hasOwn(value, 'editor')
+    ? readEditorState(value['editor'], ['editor'], diagnostics)
+    : undefined;
   if (dependencies === undefined || diagnostics.length > 0 || physicsDiagnostics.length > 0) {
     return { ok: false, diagnostics: [...diagnostics, ...physicsDiagnostics] };
   }
@@ -108,6 +121,7 @@ export function openScene3D(input: unknown, bodies?: Scene3DBodyRegistry): Scene
     mounts,
     connections,
     ...(paths === undefined ? {} : { paths }),
+    ...(editor === undefined ? {} : { editor }),
   });
   return { ok: true, document, diagnostics: validateScene3D(document, bodies) };
 }
@@ -116,6 +130,19 @@ export function openScene3D(input: unknown, bodies?: Scene3DBodyRegistry): Scene
 export function prepareScene3DRun(input: unknown, bodies: Scene3DBodyRegistry): Scene3DOpenResult {
   const opened = openScene3D(input, bodies);
   return opened.diagnostics.length === 0 ? opened : { ok: false, diagnostics: opened.diagnostics };
+}
+
+/** Validates and freezes an optional `editor` block without re-parsing the rest of a scene document. */
+export function parseScene3DEditor(
+  input: unknown,
+):
+  | { readonly ok: true; readonly editor: Scene3DEditorState | undefined }
+  | { readonly ok: false; readonly diagnostics: readonly Scene3DDiagnostic[] } {
+  if (input === undefined) return { ok: true, editor: undefined };
+  const diagnostics: FusedDiagnostic[] = [];
+  const editor = readEditorState(input, ['editor'], diagnostics);
+  if (diagnostics.length > 0) return { ok: false, diagnostics };
+  return { ok: true, editor: editor === undefined ? undefined : deepFreeze(editor) };
 }
 
 function readCollection<T>(
@@ -872,5 +899,357 @@ function readScenePath(
     ...(color === undefined ? {} : { color }),
     ...(reflectance === undefined ? {} : { reflectance }),
     ...(magnetic === undefined ? {} : { magnetic }),
+  };
+}
+
+const DEBUG_LAYER_KEYS = [
+  'contacts',
+  'colliders',
+  'joints',
+  'com',
+  'contactForces',
+  'rayArrays',
+  'cameras',
+  'magnetic',
+  'fieldsAndWelds',
+  'beaconsAndFt',
+] as const;
+
+function readPoint3Field(
+  value: Record<string, unknown>,
+  key: string,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+  required: boolean,
+): readonly [number, number, number] | undefined {
+  if (!hasOwn(value, key)) {
+    if (required) {
+      report(diagnostics, 'schema/missing-field', `Missing required field "${key}".`, [
+        ...path,
+        key,
+      ]);
+    }
+    return undefined;
+  }
+  const raw = readArrayField(value, key, path, diagnostics);
+  if (raw === undefined) return undefined;
+  const [x, y, z] = raw;
+  if (raw.length !== 3 || !finite(x) || !finite(y) || !finite(z)) {
+    report(diagnostics, 'schema/invalid-value', 'Expected three finite millimetre coordinates.', [
+      ...path,
+      key,
+    ]);
+    return undefined;
+  }
+  return [x, y, z];
+}
+
+function readFloatingBoundsField(
+  raw: unknown,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+): FloatingBounds | undefined {
+  if (!isRecord(raw)) {
+    report(diagnostics, 'schema/invalid-type', 'Field "floatingBounds" must be an object.', path);
+    return undefined;
+  }
+  forbidUnknownFields(raw, ['x', 'y', 'width', 'height'], path, diagnostics);
+  const x = readNumberField(raw, 'x', path, diagnostics);
+  const y = readNumberField(raw, 'y', path, diagnostics);
+  const width = readNumberField(raw, 'width', path, diagnostics);
+  const height = readNumberField(raw, 'height', path, diagnostics);
+  let valid = x !== undefined && y !== undefined && width !== undefined && height !== undefined;
+  if (width !== undefined && width <= 0) {
+    report(
+      diagnostics,
+      'schema/invalid-value',
+      'Floating bounds "width" must be a finite positive number.',
+      [...path, 'width'],
+    );
+    valid = false;
+  }
+  if (height !== undefined && height <= 0) {
+    report(
+      diagnostics,
+      'schema/invalid-value',
+      'Floating bounds "height" must be a finite positive number.',
+      [...path, 'height'],
+    );
+    valid = false;
+  }
+  return valid ? { x: x!, y: y!, width: width!, height: height! } : undefined;
+}
+
+function readEditorCamera(
+  raw: unknown,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+): Scene3DEditorCamera | undefined {
+  if (!isRecord(raw)) {
+    report(diagnostics, 'schema/invalid-type', 'Field "camera" must be an object.', path);
+    return undefined;
+  }
+  forbidUnknownFields(
+    raw,
+    ['mode', 'targetMm', 'positionMm', 'orthoHeightMm', 'follow'],
+    path,
+    diagnostics,
+  );
+  const modeRaw = readStringField(raw, 'mode', path, diagnostics, true, { nonEmpty: true });
+  let mode: Scene3DEditorCameraMode | undefined;
+  if (modeRaw !== undefined) {
+    if (modeRaw === 'perspective' || modeRaw === 'top') {
+      mode = modeRaw;
+    } else {
+      report(
+        diagnostics,
+        'schema/invalid-value',
+        `Unknown camera mode "${modeRaw}"; expected "perspective" or "top".`,
+        [...path, 'mode'],
+      );
+    }
+  }
+  const targetMm = readPoint3Field(raw, 'targetMm', path, diagnostics, true);
+  const positionMm = readPoint3Field(raw, 'positionMm', path, diagnostics, mode === 'perspective');
+  if (
+    targetMm !== undefined &&
+    positionMm !== undefined &&
+    Math.hypot(
+      positionMm[0] - targetMm[0],
+      positionMm[1] - targetMm[1],
+      positionMm[2] - targetMm[2],
+    ) <= 1e-3
+  ) {
+    report(
+      diagnostics,
+      'schema/invalid-value',
+      'Camera "positionMm" must be distinct from "targetMm".',
+      [...path, 'positionMm'],
+    );
+  }
+  let orthoHeightMm: number | undefined;
+  if (hasOwn(raw, 'orthoHeightMm')) {
+    orthoHeightMm = readPositiveNumberField(raw, 'orthoHeightMm', path, diagnostics);
+  } else if (mode === 'top') {
+    report(diagnostics, 'schema/missing-field', 'Missing required field "orthoHeightMm".', [
+      ...path,
+      'orthoHeightMm',
+    ]);
+  }
+  const follow = readBooleanField(raw, 'follow', path, diagnostics);
+
+  if (mode === undefined || targetMm === undefined) return undefined;
+  if (mode === 'perspective' && positionMm === undefined) return undefined;
+  if (mode === 'top' && orthoHeightMm === undefined) return undefined;
+  return {
+    mode,
+    targetMm,
+    ...(positionMm === undefined ? {} : { positionMm }),
+    ...(orthoHeightMm === undefined ? {} : { orthoHeightMm }),
+    ...(follow === undefined ? {} : { follow }),
+  };
+}
+
+function readEditorScreenLayout(
+  raw: Record<string, unknown>,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+): Scene3DScreenLayout | undefined {
+  forbidUnknownFields(
+    raw,
+    ['instance', 'screen', 'location', 'height', 'collapsed', 'floatingBounds', 'filterOverride'],
+    path,
+    diagnostics,
+  );
+  const instance = readStringField(raw, 'instance', path, diagnostics, true, { nonEmpty: true });
+  const screen = readStringField(raw, 'screen', path, diagnostics, true, { nonEmpty: true });
+  const locationRaw = readStringField(raw, 'location', path, diagnostics, true, { nonEmpty: true });
+  let location: 'sidebar' | 'floating' | undefined;
+  if (locationRaw !== undefined) {
+    if (locationRaw === 'sidebar' || locationRaw === 'floating') {
+      location = locationRaw;
+    } else {
+      report(
+        diagnostics,
+        'schema/invalid-value',
+        'Field "location" must be "sidebar" or "floating".',
+        [...path, 'location'],
+      );
+    }
+  }
+  const height = readPositiveNumberField(raw, 'height', path, diagnostics);
+  const collapsed = readBooleanField(raw, 'collapsed', path, diagnostics);
+  const floatingBounds = hasOwn(raw, 'floatingBounds')
+    ? readFloatingBoundsField(raw['floatingBounds'], [...path, 'floatingBounds'], diagnostics)
+    : undefined;
+  const filterRaw = hasOwn(raw, 'filterOverride')
+    ? readStringField(raw, 'filterOverride', path, diagnostics, false, { nonEmpty: true })
+    : undefined;
+  let filterOverride: Scene3DScreenFilter | undefined;
+  if (filterRaw !== undefined) {
+    if (filterRaw === 'nearest' || filterRaw === 'linear') {
+      filterOverride = filterRaw;
+    } else {
+      report(
+        diagnostics,
+        'schema/invalid-value',
+        'Field "filterOverride" must be "nearest" or "linear".',
+        [...path, 'filterOverride'],
+      );
+    }
+  }
+  if (instance === undefined || screen === undefined || location === undefined) return undefined;
+  return {
+    instance,
+    screen,
+    location,
+    ...(height === undefined ? {} : { height }),
+    ...(collapsed === undefined ? {} : { collapsed }),
+    ...(floatingBounds === undefined ? {} : { floatingBounds }),
+    ...(filterOverride === undefined ? {} : { filterOverride }),
+  };
+}
+
+function readEditorScreens(
+  raw: unknown,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+): readonly Scene3DScreenLayout[] | undefined {
+  if (!Array.isArray(raw)) {
+    report(diagnostics, 'schema/invalid-type', 'Field "screens" must be an array.', path);
+    return undefined;
+  }
+  const screens: Scene3DScreenLayout[] = [];
+  const seen = new Set<string>();
+  raw.forEach((entry, index) => {
+    const itemPath = [...path, String(index)];
+    if (!isRecord(entry)) {
+      report(diagnostics, 'schema/invalid-type', 'Expected a screen layout object.', itemPath);
+      return;
+    }
+    const item = readEditorScreenLayout(entry, itemPath, diagnostics);
+    if (item === undefined) return;
+    const key = `${item.instance}\u0000${item.screen}`;
+    if (seen.has(key)) {
+      report(
+        diagnostics,
+        'schema/invalid-value',
+        `Screen "${item.screen}" on instance "${item.instance}" is laid out more than once.`,
+        itemPath,
+      );
+      return;
+    }
+    seen.add(key);
+    screens.push(item);
+  });
+  return screens.length > 0 ? screens : undefined;
+}
+
+function readEditorCameraPreview(
+  raw: unknown,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+): Scene3DEditorCameraPreview | undefined {
+  if (!isRecord(raw)) {
+    report(diagnostics, 'schema/invalid-type', 'Field "cameraPreview" must be an object.', path);
+    return undefined;
+  }
+  forbidUnknownFields(raw, ['enabled', 'mode', 'camera'], path, diagnostics);
+  const enabled = readRequiredBooleanField(raw, 'enabled', path, diagnostics, true);
+  const modeRaw = hasOwn(raw, 'mode')
+    ? readStringField(raw, 'mode', path, diagnostics, false, { nonEmpty: true })
+    : undefined;
+  let mode: 'single' | 'grid' | undefined;
+  if (modeRaw !== undefined) {
+    if (modeRaw === 'single' || modeRaw === 'grid') {
+      mode = modeRaw;
+    } else {
+      report(diagnostics, 'schema/invalid-value', 'Field "mode" must be "single" or "grid".', [
+        ...path,
+        'mode',
+      ]);
+    }
+  }
+  let camera: { readonly instance: string; readonly id: string } | undefined;
+  if (hasOwn(raw, 'camera')) {
+    const camPath = [...path, 'camera'];
+    const camRaw = readObjectField(raw, 'camera', path, diagnostics);
+    if (camRaw !== undefined) {
+      forbidUnknownFields(camRaw, ['instance', 'id'], camPath, diagnostics);
+      const instance = readStringField(camRaw, 'instance', camPath, diagnostics, true, {
+        nonEmpty: true,
+      });
+      const id = readStringField(camRaw, 'id', camPath, diagnostics, true, { nonEmpty: true });
+      if (instance !== undefined && id !== undefined) {
+        camera = { instance, id };
+      }
+    }
+  }
+  if (enabled === undefined) return undefined;
+  return {
+    enabled,
+    ...(mode === undefined ? {} : { mode }),
+    ...(camera === undefined ? {} : { camera }),
+  };
+}
+
+function readEditorDebugLayers(
+  raw: unknown,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+): Scene3DEditorDebugLayers | undefined {
+  if (!isRecord(raw)) {
+    report(diagnostics, 'schema/invalid-type', 'Field "debugLayers" must be an object.', path);
+    return undefined;
+  }
+  forbidUnknownFields(raw, DEBUG_LAYER_KEYS, path, diagnostics);
+  const result: Record<string, boolean> = {};
+  for (const key of DEBUG_LAYER_KEYS) {
+    const value = readBooleanField(raw, key, path, diagnostics);
+    if (value !== undefined) result[key] = value;
+  }
+  return Object.keys(result).length > 0 ? (result as Scene3DEditorDebugLayers) : undefined;
+}
+
+function readEditorState(
+  raw: unknown,
+  path: Path,
+  diagnostics: FusedDiagnostic[],
+): Scene3DEditorState | undefined {
+  if (!isRecord(raw)) {
+    report(diagnostics, 'schema/invalid-type', 'Field "editor" must be an object.', path);
+    return undefined;
+  }
+  forbidUnknownFields(
+    raw,
+    ['camera', 'screens', 'cameraPreview', 'debugLayers'],
+    path,
+    diagnostics,
+  );
+  const camera = hasOwn(raw, 'camera')
+    ? readEditorCamera(raw['camera'], [...path, 'camera'], diagnostics)
+    : undefined;
+  const screens = hasOwn(raw, 'screens')
+    ? readEditorScreens(raw['screens'], [...path, 'screens'], diagnostics)
+    : undefined;
+  const cameraPreview = hasOwn(raw, 'cameraPreview')
+    ? readEditorCameraPreview(raw['cameraPreview'], [...path, 'cameraPreview'], diagnostics)
+    : undefined;
+  const debugLayers = hasOwn(raw, 'debugLayers')
+    ? readEditorDebugLayers(raw['debugLayers'], [...path, 'debugLayers'], diagnostics)
+    : undefined;
+  if (
+    camera === undefined &&
+    screens === undefined &&
+    cameraPreview === undefined &&
+    debugLayers === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(camera === undefined ? {} : { camera }),
+    ...(screens === undefined ? {} : { screens }),
+    ...(cameraPreview === undefined ? {} : { cameraPreview }),
+    ...(debugLayers === undefined ? {} : { debugLayers }),
   };
 }

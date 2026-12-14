@@ -46,6 +46,7 @@ import type {
   ResolvedScene3DGroundConfig,
   Scene3DConnection,
   Scene3DContactEndpoint,
+  Scene3DEditorCamera,
   Scene3DMount,
   Scene3DPath,
   Scene3DPathKind,
@@ -157,6 +158,7 @@ export function createViewport(
     updatePathPoints?(id: string, pointsMm: readonly Scene3DPoint3[]): void;
     pathDraftStatus?(count: number): void;
     onRenderFrame?(nowMs: number): void;
+    onCameraChange?(camera: Scene3DEditorCamera): void;
   },
   options: Scene3DViewportOptions = {},
 ) {
@@ -200,6 +202,10 @@ export function createViewport(
   let viewAspect = 1;
   let orthoHeight = orthoHeightFromPerspective(180, perspectiveCamera.fov);
   let lastPerspectiveDirection: Vector3 | undefined;
+  let suppressCameraNotify = false;
+  let orbitInteracting = false;
+  let cameraDebounceTimer: number | undefined;
+  let lastEmittedCamera: Scene3DEditorCamera | undefined;
   const nebula = createNebula();
   const { sky, floor } = nebula;
   floor.position.y = -0.05;
@@ -1278,6 +1284,78 @@ export function createViewport(
     wiring.setSelectedWire(selected);
     invalidate();
   }
+  function roundCoord(value: number): number {
+    const rounded = Math.round(value * 100) / 100;
+    return rounded === 0 ? 0 : rounded;
+  }
+  function roundPoint3(v: Vector3): readonly [number, number, number] {
+    return [roundCoord(v.x), roundCoord(v.y), roundCoord(v.z)];
+  }
+  function pointsClose(
+    a: readonly [number, number, number] | undefined,
+    b: readonly [number, number, number] | undefined,
+  ): boolean {
+    if (a === undefined || b === undefined) return a === b;
+    return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) <= 0.05;
+  }
+  function cameraStatesClose(a: Scene3DEditorCamera, b: Scene3DEditorCamera): boolean {
+    if (a.mode !== b.mode) return false;
+    if (!pointsClose(a.targetMm, b.targetMm)) return false;
+    if (!pointsClose(a.positionMm, b.positionMm)) return false;
+    if (a.orthoHeightMm !== undefined && b.orthoHeightMm !== undefined) {
+      const denom = Math.max(1, Math.abs(b.orthoHeightMm));
+      if (Math.abs(a.orthoHeightMm - b.orthoHeightMm) / denom > 0.001) return false;
+    } else if (a.orthoHeightMm !== b.orthoHeightMm) {
+      return false;
+    }
+    return true;
+  }
+  function clearCameraDebounce() {
+    if (cameraDebounceTimer !== undefined) {
+      window.clearTimeout(cameraDebounceTimer);
+      cameraDebounceTimer = undefined;
+    }
+  }
+  function withSuppressedCameraNotify(fn: () => void) {
+    const prev = suppressCameraNotify;
+    suppressCameraNotify = true;
+    clearCameraDebounce();
+    try {
+      fn();
+    } finally {
+      suppressCameraNotify = prev;
+    }
+  }
+  function getCameraState(): Scene3DEditorCamera {
+    const targetMm = roundPoint3(orbit.target);
+    if (view === 'top') {
+      const orthoHeightMm = Math.max(0.01, roundCoord(orthoVisibleHeight(orthoCamera)));
+      const dir = lastPerspectiveDirection ?? PERSPECTIVE_DIRECTION;
+      const dist = Math.max(
+        1,
+        perspectiveDistanceFromOrthoHeight(orthoHeightMm, perspectiveCamera.fov),
+      );
+      const pos = orbit.target.clone().addScaledVector(dir, dist);
+      return {
+        mode: 'top',
+        targetMm,
+        orthoHeightMm,
+        positionMm: roundPoint3(pos),
+      };
+    }
+    return {
+      mode: 'perspective',
+      targetMm,
+      positionMm: roundPoint3(perspectiveCamera.position),
+    };
+  }
+  function emitCameraChange() {
+    if (suppressCameraNotify) return;
+    const next = getCameraState();
+    if (lastEmittedCamera !== undefined && cameraStatesClose(next, lastEmittedCamera)) return;
+    lastEmittedCamera = next;
+    actions.onCameraChange?.(next);
+  }
   function updateOrthoFrustum() {
     const frustum = orthoFrustum(orthoHeight, viewAspect);
     orthoCamera.left = frustum.left;
@@ -1293,31 +1371,40 @@ export function createViewport(
       : perspectiveCamera.position.distanceTo(orbit.target);
   }
   function orient(distance: number, direction: Vector3 = PERSPECTIVE_DIRECTION) {
-    if (camera === orthoCamera) {
-      orthoHeight = orthoHeightFromPerspective(distance, perspectiveCamera.fov);
-      orthoCamera.zoom = 1;
-      updateOrthoFrustum();
-      orthoCamera.position.copy(orbit.target).addScaledVector(TOP_DIRECTION, ORTHO_CAMERA_LIFT_MM);
-    } else {
-      perspectiveCamera.position.copy(orbit.target).addScaledVector(direction, distance);
-    }
-    orbit.update();
+    withSuppressedCameraNotify(() => {
+      if (camera === orthoCamera) {
+        orthoHeight = orthoHeightFromPerspective(distance, perspectiveCamera.fov);
+        orthoCamera.zoom = 1;
+        updateOrthoFrustum();
+        orthoCamera.position
+          .copy(orbit.target)
+          .addScaledVector(TOP_DIRECTION, ORTHO_CAMERA_LIFT_MM);
+      } else {
+        perspectiveCamera.position.copy(orbit.target).addScaledVector(direction, distance);
+      }
+      orbit.update();
+    });
     invalidate();
   }
-  function fit() {
+  function fit(options?: { readonly notify?: boolean }) {
     if (followTargetId !== undefined) lastFollowPos = undefined;
     const box = displayed === undefined ? new Box3() : new Box3().setFromObject(displayed.root);
     if (box.isEmpty()) {
       orbit.target.set(0, 0, 0);
       orient(180);
-      return;
+    } else {
+      const size = box.getBoundingSphere(new Sphere());
+      orbit.target.copy(size.center);
+      const halfFov = Math.atan(
+        Math.tan((perspectiveCamera.fov * Math.PI) / 360) * Math.min(1, perspectiveCamera.aspect),
+      );
+      orient(Math.max(15, (size.radius * 1.13) / Math.sin(halfFov)));
     }
-    const size = box.getBoundingSphere(new Sphere());
-    orbit.target.copy(size.center);
-    const halfFov = Math.atan(
-      Math.tan((perspectiveCamera.fov * Math.PI) / 360) * Math.min(1, perspectiveCamera.aspect),
-    );
-    orient(Math.max(15, (size.radius * 1.13) / Math.sin(halfFov)));
+    if (options?.notify === false) {
+      lastEmittedCamera = getCameraState();
+    } else {
+      emitCameraChange();
+    }
   }
   function activateCamera(next: PerspectiveCamera | OrthographicCamera) {
     if (camera === next) return;
@@ -1348,6 +1435,55 @@ export function createViewport(
     if (top) clearSnapFeedback();
     attachHandles();
     orient(distance, direction);
+    emitCameraChange();
+  }
+  function setCameraState(state: Scene3DEditorCamera) {
+    withSuppressedCameraNotify(() => {
+      if (followTargetId !== undefined) lastFollowPos = undefined;
+      orbit.target.set(...state.targetMm);
+      const top = state.mode === 'top';
+      if (top) {
+        if (state.positionMm !== undefined) {
+          const dir = new Vector3(...state.positionMm).sub(orbit.target);
+          if (dir.lengthSq() > 1e-6) {
+            lastPerspectiveDirection = dir.normalize();
+          }
+        }
+        view = 'top';
+        activateCamera(orthoCamera);
+        orbit.enableRotate = false;
+        orbit.mouseButtons = { LEFT: null, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.PAN };
+        clearSnapFeedback();
+        attachHandles();
+        orthoHeight = state.orthoHeightMm ?? orthoHeightFromPerspective(180, perspectiveCamera.fov);
+        orthoCamera.zoom = 1;
+        updateOrthoFrustum();
+        orthoCamera.position
+          .copy(orbit.target)
+          .addScaledVector(TOP_DIRECTION, ORTHO_CAMERA_LIFT_MM);
+        orbit.update();
+      } else {
+        view = 'perspective';
+        activateCamera(perspectiveCamera);
+        orbit.enableRotate = true;
+        orbit.mouseButtons = { LEFT: null, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.ROTATE };
+        attachHandles();
+        if (state.positionMm !== undefined) {
+          perspectiveCamera.position.set(...state.positionMm);
+          if (perspectiveCamera.position.distanceTo(orbit.target) <= 1e-3) {
+            perspectiveCamera.position
+              .copy(orbit.target)
+              .addScaledVector(PERSPECTIVE_DIRECTION, 180);
+          }
+        } else {
+          perspectiveCamera.position.copy(orbit.target).addScaledVector(PERSPECTIVE_DIRECTION, 180);
+        }
+        lastPerspectiveDirection = perspectiveCamera.position.clone().sub(orbit.target).normalize();
+        orbit.update();
+      }
+      lastEmittedCamera = getCameraState();
+    });
+    invalidate();
   }
   function setFollowTarget(id: string | undefined) {
     if (followTargetId === id) return;
@@ -1381,9 +1517,25 @@ export function createViewport(
   const resize = new ResizeObserver(resizeViewport);
   resize.observe(host);
   resizeViewport();
+  orbit.addEventListener('start', () => {
+    orbitInteracting = true;
+    clearCameraDebounce();
+  });
+  orbit.addEventListener('end', () => {
+    orbitInteracting = false;
+    clearCameraDebounce();
+    emitCameraChange();
+  });
   orbit.addEventListener('change', () => {
     maintainOrbitDistance(orbit);
     invalidate();
+    if (!orbitInteracting && !suppressCameraNotify) {
+      clearCameraDebounce();
+      cameraDebounceTimer = window.setTimeout(() => {
+        cameraDebounceTimer = undefined;
+        emitCameraChange();
+      }, 300);
+    }
   });
   function recordLastPointer(event: PointerEvent) {
     lastPointer = { x: event.clientX, y: event.clientY };
@@ -2329,6 +2481,8 @@ export function createViewport(
     setScene,
     setSelection,
     setView,
+    getCameraState,
+    setCameraState,
     setFollowTarget,
     fit,
     setPlacement,
@@ -2355,6 +2509,7 @@ export function createViewport(
     cancelPathDraft,
     finishPathDraft,
     dispose() {
+      clearCameraDebounce();
       endWrenchDrag();
       contextGuard.dispose();
       contextNotice.remove();

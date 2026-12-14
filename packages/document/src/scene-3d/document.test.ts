@@ -760,4 +760,189 @@ describe('module scene document', () => {
       ],
     });
   });
+
+  it('parses, validates, and round-trips optional top-level editor state with tolerant references', () => {
+    const baseDoc = documentOf(openScene3D(example));
+    const targetId = baseDoc.instances[0]!.id;
+    const editor = {
+      camera: {
+        mode: 'perspective' as const,
+        targetMm: [10, 20, -5] as const,
+        positionMm: [210, 140, 180] as const,
+        follow: true,
+      },
+      screens: [
+        {
+          instance: targetId,
+          screen: 'oled',
+          location: 'floating' as const,
+          height: 200,
+          collapsed: false,
+          floatingBounds: { x: 40, y: 30, width: 300, height: 180 },
+          filterOverride: 'linear' as const,
+        },
+        {
+          // Tolerant reference to a non-existent instance does not block open or run
+          instance: 'missing-instance',
+          screen: 'aux',
+          location: 'sidebar' as const,
+          collapsed: true,
+        },
+      ],
+      cameraPreview: {
+        enabled: true,
+        mode: 'grid' as const,
+        camera: { instance: 'missing-instance', id: 'front_cam' },
+      },
+      debugLayers: {
+        contacts: false,
+        rayArrays: false,
+      },
+    };
+
+    const opened = openScene3D({ ...baseDoc, editor });
+    expect(opened).toMatchObject({ ok: true, diagnostics: [] });
+    expect(documentOf(opened).editor).toEqual(editor);
+
+    const runReady = prepareScene3DRun({ ...baseDoc, editor }, bodies);
+    expect(runReady).toMatchObject({ ok: true, diagnostics: [] });
+
+    const topDoc = openScene3D({
+      ...empty,
+      editor: {
+        camera: {
+          mode: 'top',
+          targetMm: [0, 0, 0],
+          orthoHeightMm: 320,
+          positionMm: [100, 50, 100],
+        },
+      },
+    });
+    expect(topDoc).toMatchObject({ ok: true, diagnostics: [] });
+
+    expect(
+      openScene3D({
+        ...empty,
+        editor: {
+          unknownField: 1,
+          camera: {
+            mode: 'perspective',
+            targetMm: [0, 0, 0],
+            positionMm: [0, 0, 0],
+          },
+          screens: [
+            {
+              instance: 'a',
+              screen: 's',
+              location: 'floating',
+              floatingBounds: { x: 0, y: 0, width: 0, height: 100 },
+            },
+            { instance: 'a', screen: 's', location: 'sidebar', filterOverride: 'cubic' },
+          ],
+          cameraPreview: { enabled: true, mode: 'quad' },
+          debugLayers: { nope: true },
+        },
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [
+        { code: 'schema/unknown-field', pointer: '/editor/unknownField' },
+        { code: 'schema/invalid-value', pointer: '/editor/camera/positionMm' },
+        { code: 'schema/invalid-value', pointer: '/editor/screens/0/floatingBounds/width' },
+        { code: 'schema/invalid-value', pointer: '/editor/screens/1/filterOverride' },
+        { code: 'schema/invalid-value', pointer: '/editor/screens/1' },
+        { code: 'schema/invalid-value', pointer: '/editor/cameraPreview/mode' },
+        { code: 'schema/unknown-field', pointer: '/editor/debugLayers/nope' },
+      ],
+    });
+
+    expect(
+      openScene3D({
+        ...empty,
+        editor: {
+          camera: { mode: 'top', targetMm: [0, 0, 0] },
+        },
+      }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [{ code: 'schema/missing-field', pointer: '/editor/camera/orthoHeightMm' }],
+    });
+  });
+
+  it('persists editor state without polluting undo/redo, preserves it across undo/redo, and isolates templates', () => {
+    const baseDoc = documentOf(openScene3D(example));
+    const firstId = baseDoc.instances[0]!.id;
+    const session = sessionOf(baseDoc);
+
+    // Add a new instance via replace so undo stack has an entry
+    const addedId = 'added-inst';
+    const withAdded = session.execute({
+      type: 'replace',
+      document: {
+        ...baseDoc,
+        instances: [
+          ...baseDoc.instances,
+          { id: addedId, device: baseDoc.instances[0]!.device, pose },
+        ],
+      },
+    });
+    expect(withAdded.ok).toBe(true);
+    expect(session.canUndo).toBe(true);
+
+    // Update editor state via setEditorState: must NOT add an undo entry or clear redo
+    const editorAfter = {
+      camera: {
+        mode: 'perspective' as const,
+        targetMm: [5, 0, 5] as const,
+        positionMm: [100, 80, 100] as const,
+      },
+      screens: [
+        { instance: firstId, screen: 'main', location: 'floating' as const },
+        { instance: addedId, screen: 'oled', location: 'floating' as const },
+      ],
+      cameraPreview: { enabled: true, camera: { instance: addedId, id: 'cam0' } },
+      debugLayers: { contacts: false },
+    };
+    const setRes = session.execute({ type: 'setEditorState', editor: editorAfter });
+    expect(setRes.ok).toBe(true);
+    expect(session.document.editor).toEqual(editorAfter);
+
+    const saved = session.execute({ type: 'save' });
+    expect(saved.ok).toBe(true);
+    if (saved.ok && saved.text !== undefined) {
+      expect(documentOf(openScene3D(saved.text)).editor).toEqual(editorAfter);
+    }
+
+    // Undo reverts the added instance, preserves camera/debugLayers/surviving screens, and prunes removed instance refs
+    const undone = session.execute({ type: 'undo' });
+    expect(undone.ok).toBe(true);
+    expect(session.document.instances).toHaveLength(baseDoc.instances.length);
+    expect(session.document.editor).toEqual({
+      camera: editorAfter.camera,
+      screens: [{ instance: firstId, screen: 'main', location: 'floating' }],
+      cameraPreview: { enabled: true },
+      debugLayers: { contacts: false },
+    });
+
+    // Redo preserves current editor state
+    const redone = session.execute({ type: 'redo' });
+    expect(redone.ok).toBe(true);
+    expect(session.document.instances).toHaveLength(baseDoc.instances.length + 1);
+    expect(session.document.editor?.camera).toEqual(editorAfter.camera);
+
+    // Template insertion keeps host editor and ignores template editor
+    const inserted = session.execute({
+      type: 'insertTemplate',
+      template: {
+        ...empty,
+        editor: {
+          camera: { mode: 'top', targetMm: [999, 0, 999], orthoHeightMm: 500 },
+          debugLayers: { colliders: false },
+        },
+      },
+    });
+    expect(inserted.ok).toBe(true);
+    expect(session.document.editor?.camera).toEqual(editorAfter.camera);
+    expect(session.document.editor?.debugLayers).toEqual({ contacts: false });
+  });
 });

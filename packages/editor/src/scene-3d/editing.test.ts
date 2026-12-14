@@ -250,4 +250,38 @@ describe('scene-3d editing helpers', () => {
     expect(rotationDegrees(poseB)[1]).toBeCloseTo(90, 4);
     expect(poseChild.positionMm).toEqual([4, 0, 0]);
   });
+
+  it('prunes deleted instance references from document.editor when removing instances', () => {
+    const base = sampleDocument();
+    const withEditor: Scene3DDocument = {
+      ...base,
+      instances: [...base.instances, { id: 'c', device: 'demo:stm32', pose: IDENTITY }],
+      editor: {
+        camera: { mode: 'perspective', targetMm: [0, 0, 0], positionMm: [100, 100, 100] },
+        screens: [
+          { instance: 'a', screen: 'oled', location: 'floating' },
+          { instance: 'c', screen: 'lcd', location: 'sidebar', collapsed: true },
+        ],
+        cameraPreview: { enabled: true, mode: 'single', camera: { instance: 'a', id: 'cam0' } },
+      },
+    };
+
+    const afterDeleteA = removeInstances(withEditor, ['a']);
+    expect(afterDeleteA.editor).toEqual({
+      camera: { mode: 'perspective', targetMm: [0, 0, 0], positionMm: [100, 100, 100] },
+      screens: [{ instance: 'c', screen: 'lcd', location: 'sidebar', collapsed: true }],
+      cameraPreview: { enabled: true, mode: 'single' },
+    });
+    expect(openScene3D(afterDeleteA).ok).toBe(true);
+
+    const bare: Scene3DDocument = {
+      ...base,
+      editor: {
+        screens: [{ instance: 'a', screen: 'oled', location: 'floating' }],
+      },
+    };
+    const afterDeleteAll = removeInstances(bare, ['a']);
+    expect(afterDeleteAll.editor).toBeUndefined();
+    expect(openScene3D(afterDeleteAll).ok).toBe(true);
+  });
 });

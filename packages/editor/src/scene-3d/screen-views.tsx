@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FloatingBounds } from '@mica-js/document/fused';
+import type { Scene3DScreenLayout } from '@mica-js/document/scene-3d';
 import type { View3DScreenFilter, View3DScreenRotationDeg } from '@mica-js/sdk/view3d';
 import { Icon } from '../workbench/parts/activity-bar';
 import { PanelResizer } from '../workbench/parts/html-views';
@@ -60,6 +61,80 @@ export function clearInstanceScreenLayouts(
     else next[key] = value;
   }
   return changed ? next : layouts;
+}
+
+export function screenLayoutsFromDocument(
+  entries: readonly Scene3DScreenLayout[] | undefined,
+): Readonly<Record<string, ScreenViewSessionLayout>> {
+  if (entries === undefined || entries.length === 0) return {};
+  const result: Record<string, ScreenViewSessionLayout> = {};
+  for (const entry of entries) {
+    result[screenLayoutKey(entry.instance, entry.screen)] = {
+      location: entry.location,
+      height: entry.height ?? DEFAULT_SCREEN_SIDEBAR_HEIGHT,
+      collapsed: entry.collapsed ?? false,
+      ...(entry.floatingBounds === undefined ? {} : { floatingBounds: entry.floatingBounds }),
+      ...(entry.filterOverride === undefined ? {} : { filterOverride: entry.filterOverride }),
+    };
+  }
+  return result;
+}
+
+function roundBounds(bounds: FloatingBounds): FloatingBounds {
+  return {
+    x: Math.round(bounds.x),
+    y: Math.round(bounds.y),
+    width: Math.max(1, Math.round(bounds.width)),
+    height: Math.max(1, Math.round(bounds.height)),
+  };
+}
+
+export function screenLayoutsToDocument(
+  layouts: Readonly<Record<string, ScreenViewSessionLayout>>,
+): readonly Scene3DScreenLayout[] | undefined {
+  const entries: Scene3DScreenLayout[] = [];
+  for (const [key, layout] of Object.entries(layouts)) {
+    const sep = key.indexOf('\u0000');
+    if (sep <= 0 || sep >= key.length - 1) continue;
+    const instance = key.slice(0, sep);
+    const screen = key.slice(sep + 1);
+    const height = Math.max(1, Math.round(layout.height));
+    const hasCustomHeight = height !== DEFAULT_SCREEN_SIDEBAR_HEIGHT;
+    const hasCollapsed = layout.collapsed === true;
+    const hasFloatingBounds = layout.floatingBounds !== undefined;
+    const hasFilter = layout.filterOverride !== undefined;
+    if (
+      layout.location === 'sidebar' &&
+      !hasCustomHeight &&
+      !hasCollapsed &&
+      !hasFloatingBounds &&
+      !hasFilter
+    ) {
+      continue;
+    }
+    entries.push({
+      instance,
+      screen,
+      location: layout.location,
+      ...(hasCustomHeight ? { height } : {}),
+      ...(hasCollapsed ? { collapsed: true } : {}),
+      ...(hasFloatingBounds ? { floatingBounds: roundBounds(layout.floatingBounds!) } : {}),
+      ...(hasFilter ? { filterOverride: layout.filterOverride } : {}),
+    });
+  }
+  if (entries.length === 0) return undefined;
+  entries.sort((a, b) =>
+    a.instance !== b.instance
+      ? a.instance < b.instance
+        ? -1
+        : 1
+      : a.screen < b.screen
+        ? -1
+        : a.screen > b.screen
+          ? 1
+          : 0,
+  );
+  return entries;
 }
 
 export function resolveWorkbenchScreenState({

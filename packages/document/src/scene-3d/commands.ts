@@ -1,7 +1,7 @@
 import type { InstanceViewLayout } from '../fused/types/document';
-import { openScene3D } from './open';
+import { openScene3D, parseScene3DEditor } from './open';
 import { uniqueSceneName } from './naming';
-import type { Scene3DDiagnostic, Scene3DDocument } from './types';
+import type { Scene3DDiagnostic, Scene3DDocument, Scene3DEditorState } from './types';
 import { sceneDiagnostic } from './validation';
 
 export type Scene3DCommand =
@@ -12,6 +12,7 @@ export type Scene3DCommand =
       readonly instanceId: string;
       readonly layout: InstanceViewLayout | undefined;
     }
+  | { readonly type: 'setEditorState'; readonly editor: Scene3DEditorState | undefined }
   | { readonly type: 'undo' }
   | { readonly type: 'redo' }
   | { readonly type: 'save' };
@@ -59,10 +60,16 @@ export function openScene3DSession(input: unknown): Scene3DSessionResult {
       return redo.length > 0;
     },
     get undoDocument() {
-      return undo.at(-1)?.document;
+      const previous = undo.at(-1);
+      return previous === undefined
+        ? undefined
+        : carryEditorState(previous, current.document.editor).document;
     },
     get redoDocument() {
-      return redo.at(-1)?.document;
+      const next = redo.at(-1);
+      return next === undefined
+        ? undefined
+        : carryEditorState(next, current.document.editor).document;
     },
     execute(command) {
       switch (command.type) {
@@ -71,17 +78,28 @@ export function openScene3DSession(input: unknown): Scene3DSessionResult {
         case 'undo': {
           const previous = undo.pop();
           if (previous !== undefined) {
+            const editor = current.document.editor;
             redo.push(current);
-            current = previous;
+            current = carryEditorState(previous, editor);
           }
           return current;
         }
         case 'redo': {
           const next = redo.pop();
           if (next !== undefined) {
+            const editor = current.document.editor;
             undo.push(current);
-            current = next;
+            current = carryEditorState(next, editor);
           }
+          return current;
+        }
+        case 'setEditorState': {
+          const parsed = parseScene3DEditor(command.editor);
+          if (!parsed.ok) {
+            return { ok: false, diagnostics: parsed.diagnostics };
+          }
+          const nextDocument = Object.freeze(withDocumentEditor(current.document, parsed.editor));
+          current = { ...current, document: nextDocument };
           return current;
         }
         case 'setViewLayout': {
@@ -211,4 +229,64 @@ function insertTemplate(document: Scene3DDocument, input: Scene3DDocument) {
       })),
     ],
   } satisfies Scene3DDocument);
+}
+
+function withDocumentEditor(
+  document: Scene3DDocument,
+  editor: Scene3DEditorState | undefined,
+): Scene3DDocument {
+  if (editor === undefined) {
+    const rest = { ...document };
+    delete rest.editor;
+    return rest;
+  }
+  return { ...document, editor };
+}
+
+function pruneEditorForDocument(
+  editor: Scene3DEditorState | undefined,
+  document: Scene3DDocument,
+): Scene3DEditorState | undefined {
+  if (editor === undefined) return undefined;
+  const instanceIds = new Set(document.instances.map(({ id }) => id));
+  const screens = editor.screens?.filter(({ instance }) => instanceIds.has(instance));
+  const nextScreens = screens !== undefined && screens.length > 0 ? screens : undefined;
+  let nextCameraPreview = editor.cameraPreview;
+  if (
+    nextCameraPreview?.camera !== undefined &&
+    !instanceIds.has(nextCameraPreview.camera.instance)
+  ) {
+    const restPreview = { ...nextCameraPreview };
+    delete restPreview.camera;
+    nextCameraPreview = restPreview;
+  }
+  if (
+    editor.camera === undefined &&
+    nextScreens === undefined &&
+    nextCameraPreview === undefined &&
+    editor.debugLayers === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(editor.camera === undefined ? {} : { camera: editor.camera }),
+    ...(nextScreens === undefined ? {} : { screens: nextScreens }),
+    ...(nextCameraPreview === undefined ? {} : { cameraPreview: nextCameraPreview }),
+    ...(editor.debugLayers === undefined ? {} : { debugLayers: editor.debugLayers }),
+  };
+}
+
+function carryEditorState<
+  T extends {
+    readonly ok: true;
+    readonly document: Scene3DDocument;
+    readonly diagnostics: readonly Scene3DDiagnostic[];
+  },
+>(snapshot: T, sourceEditor: Scene3DEditorState | undefined): T {
+  const carried = pruneEditorForDocument(sourceEditor, snapshot.document);
+  if (carried === snapshot.document.editor) return snapshot;
+  const parsed = parseScene3DEditor(carried);
+  if (!parsed.ok) return snapshot;
+  const nextDocument = Object.freeze(withDocumentEditor(snapshot.document, parsed.editor));
+  return { ...snapshot, document: nextDocument } as T;
 }
