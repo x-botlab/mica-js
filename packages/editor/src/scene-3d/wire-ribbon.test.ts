@@ -274,6 +274,31 @@ describe('RibbonWireSim', () => {
     const mid = sim.nodes[Math.floor(sim.nodes.length / 2)]!;
     expect(mid.distanceTo(new Vector3(0, 35, -10).addScaledVector(n45, 6))).toBeLessThan(12);
   });
+
+  it('bows interior nodes horizontally in the XZ plane while keeping stubs pinned and direction canonical', () => {
+    const start = anchor([0, 30, 0]);
+    const end = anchor([120, 30, 0]);
+
+    const straightSim = new RibbonWireSim();
+    straightSim.initialize(start, end, [], [], 0);
+    const straightMid = straightSim.nodes[Math.floor(straightSim.nodes.length / 2)]!;
+    expect(Math.abs(straightMid.z)).toBeLessThan(1e-3);
+
+    const posBowSim = new RibbonWireSim();
+    posBowSim.initialize(start, end, [], [], 0, [], 10);
+    expect(posBowSim.nodes[0]!.distanceTo(start.position)).toBeLessThan(1e-5);
+    expect(posBowSim.nodes[1]!.distanceTo(new Vector3(0, 30 + RIBBON_STUB_MM, 0))).toBeLessThan(
+      1e-5,
+    );
+    const posMid = posBowSim.nodes[Math.floor(posBowSim.nodes.length / 2)]!;
+    expect(posMid.z).toBeGreaterThan(3);
+
+    // Reversed A->B vs B->A anchors share canonical horizontal axis so opposite signs bow to opposite sides.
+    const negBowReversedSim = new RibbonWireSim();
+    negBowReversedSim.initialize(end, start, [], [], 0, [], -10);
+    const negMid = negBowReversedSim.nodes[Math.floor(negBowReversedSim.nodes.length / 2)]!;
+    expect(negMid.z).toBeLessThan(-3);
+  });
 });
 
 describe('ribbon geometry builder', () => {

@@ -256,6 +256,7 @@ export class RibbonWireSim {
   #pinSet = new Set<number>();
   #spans: RibbonSpan[] = [];
   #waypointCount = -1;
+  #lateralBowMm = 0;
   #awake = false;
   #calmFrames = 0;
   #awakeSteps = 0;
@@ -288,10 +289,12 @@ export class RibbonWireSim {
     obstacles: readonly RibbonObstacle[],
     floorY: number,
     selfObstacles: readonly RibbonObstacle[] = [],
+    lateralBowMm = 0,
   ): void {
     const m = waypoints.length;
     const nodeCount = Math.max(20, (m + 1) * 6 + 2);
     this.#waypointCount = m;
+    this.#lateralBowMm = lateralBowMm;
     this.#startNormal.copy(start.normal);
     if (this.#startNormal.lengthSq() > 1e-6) this.#startNormal.normalize();
     else this.#startNormal.set(0, 1, 0);
@@ -423,10 +426,17 @@ export class RibbonWireSim {
     obstacles: readonly RibbonObstacle[],
     floorY: number,
     selfObstacles: readonly RibbonObstacle[] = [],
+    lateralBowMm = 0,
   ): void {
     if (this.#curr.length === 0 || waypoints.length !== this.#waypointCount) {
-      this.initialize(start, end, waypoints, obstacles, floorY, selfObstacles);
+      this.initialize(start, end, waypoints, obstacles, floorY, selfObstacles, lateralBowMm);
       return;
+    }
+
+    let movedSq = 0;
+    if (Math.abs(lateralBowMm - this.#lateralBowMm) > 1e-4) {
+      this.#lateralBowMm = lateralBowMm;
+      movedSq = 1;
     }
 
     this.#startNormal.copy(start.normal);
@@ -436,7 +446,6 @@ export class RibbonWireSim {
     if (this.#endNormal.lengthSq() > 1e-6) this.#endNormal.normalize();
     else this.#endNormal.set(0, 1, 0);
 
-    let movedSq = 0;
     const setPin = (pinIdx: number, x: number, y: number, z: number) => {
       const target = this.#pins[pinIdx]!.target;
       const dx = x - target.x;
@@ -571,6 +580,24 @@ export class RibbonWireSim {
         if (_m1.lengthSq() > 1e-6) _m1.normalize().multiplyScalar(wpTanLen);
       }
 
+      let sideX = 0;
+      let sideZ = 0;
+      let effectiveBow = 0;
+      if (this.#waypointCount === 0 && Math.abs(this.#lateralBowMm) > 1e-4) {
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const horizLen = Math.hypot(dx, dz);
+        if (horizLen > 1e-3) {
+          const flip = dx < -1e-4 || (Math.abs(dx) <= 1e-4 && dz < 0);
+          const cdx = flip ? -dx : dx;
+          const cdz = flip ? -dz : dz;
+          sideX = -cdz / horizLen;
+          sideZ = cdx / horizLen;
+          effectiveBow =
+            Math.sign(this.#lateralBowMm) * Math.min(Math.abs(this.#lateralBowMm), horizLen * 0.28);
+        }
+      }
+
       for (let i = span.startIdx + 1; i < span.endIdx; i += 1) {
         const t = (i - span.startIdx) / segCount;
         const t2 = t * t;
@@ -585,6 +612,12 @@ export class RibbonWireSim {
           h00 * a.y + h10 * _m0.y + h01 * b.y + h11 * _m1.y,
           h00 * a.z + h10 * _m0.z + h01 * b.z + h11 * _m1.z,
         );
+        if (effectiveBow !== 0) {
+          const s = Math.sin(Math.PI * t);
+          const bell = s * s;
+          target.x += sideX * effectiveBow * bell;
+          target.z += sideZ * effectiveBow * bell;
+        }
         if (target.y < minY) target.y = minY;
       }
     }
