@@ -149,3 +149,23 @@ export function isClosingPathSnap(
   const first = draftPoints[0]!;
   return Math.hypot(pt[0] - first[0], pt[2] - first[2]) < 18;
 }
+
+/**
+ * Computes the signed 1:1 polar-angle rotation delta (radians around +Y)
+ * in the horizontal XZ plane around `(centerX, centerZ)` from start to current.
+ */
+export function topViewRotationDeltaRad(
+  centerX: number,
+  centerZ: number,
+  startX: number,
+  startZ: number,
+  currentX: number,
+  currentZ: number,
+): number | undefined {
+  const sx = startX - centerX;
+  const sz = startZ - centerZ;
+  const cx = currentX - centerX;
+  const cz = currentZ - centerZ;
+  if (Math.hypot(sx, sz) < 1e-3 || Math.hypot(cx, cz) < 1e-3) return undefined;
+  return Math.atan2(-cz, cx) - Math.atan2(-sz, sx);
+}

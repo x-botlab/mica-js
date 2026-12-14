@@ -39,6 +39,7 @@ import {
   sameContact,
   selectMarqueeInstances,
   snapPathCursorPoint,
+  topViewRotationDeltaRad,
   type ScreenRect,
 } from './viewport-utils';
 import type {
@@ -320,6 +321,24 @@ export function createViewport(
   let lastDrawTime = 0;
   let dragging = false;
   let startPose: Scene3DPose | undefined;
+  let lastPointer: { x: number; y: number } | undefined;
+  const _topRotateUp = new Vector3(0, 1, 0);
+  const _topRotatePlane = new Plane(_topRotateUp, 0);
+  const _topRotateHit = new Vector3();
+  const _topRotateWorldPos = new Vector3();
+  const _topRotateParentQuat = new Quaternion();
+  const _topRotateDeltaQuat = new Quaternion();
+  let topRotateDrag:
+    | {
+        readonly centerX: number;
+        readonly centerY: number;
+        readonly centerZ: number;
+        readonly startX: number;
+        readonly startZ: number;
+        readonly startWorldQuat: Quaternion;
+        readonly parentInvQuat: Quaternion;
+      }
+    | undefined;
   let clickStart: Vector2 | undefined;
   let pointer: Vector2 | undefined;
   let followTargetId: string | undefined;
@@ -928,7 +947,7 @@ export function createViewport(
       ghost === undefined
     ) {
       handles.setMode(tool);
-      handles.setSpace(tool === 'translate' ? 'world' : 'local');
+      handles.setSpace(view === 'top' || tool === 'translate' ? 'world' : 'local');
       if (view === 'top') {
         handles.showX = tool === 'translate';
         handles.showY = tool === 'rotate';
@@ -1366,17 +1385,90 @@ export function createViewport(
     maintainOrbitDistance(orbit);
     invalidate();
   });
+  function recordLastPointer(event: PointerEvent) {
+    lastPointer = { x: event.clientX, y: event.clientY };
+  }
+  function intersectHorizontalPlane(
+    clientX: number,
+    clientY: number,
+    planeY: number,
+    out: Vector3,
+  ): Vector3 | undefined {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return undefined;
+    const ray = pointRay(new Vector2(clientX, clientY));
+    _topRotatePlane.set(_topRotateUp, -planeY);
+    return ray.intersectPlane(_topRotatePlane, out) ?? undefined;
+  }
+
   handles.addEventListener('change', invalidate);
   handles.addEventListener('mouseDown', () => {
+    topRotateDrag = undefined;
     if (handles.object === undefined) return;
     startPose = readPose(handles.object);
     if (selection !== undefined) beginDragContext(selection, handles.object);
     else dragContext = undefined;
+    if (view === 'top' && tool === 'rotate' && lastPointer !== undefined) {
+      handles.object.updateWorldMatrix(true, false);
+      handles.object.getWorldPosition(_topRotateWorldPos);
+      const startWorldQuat = handles.object.getWorldQuaternion(new Quaternion());
+      const parentInvQuat = new Quaternion();
+      if (handles.object.parent !== null) {
+        handles.object.parent.updateWorldMatrix(true, false);
+        handles.object.parent.getWorldQuaternion(_topRotateParentQuat);
+        parentInvQuat.copy(_topRotateParentQuat).invert();
+      }
+      const hit = intersectHorizontalPlane(
+        lastPointer.x,
+        lastPointer.y,
+        _topRotateWorldPos.y,
+        _topRotateHit,
+      );
+      if (hit !== undefined) {
+        topRotateDrag = {
+          centerX: _topRotateWorldPos.x,
+          centerY: _topRotateWorldPos.y,
+          centerZ: _topRotateWorldPos.z,
+          startX: hit.x,
+          startZ: hit.z,
+          startWorldQuat,
+          parentInvQuat,
+        };
+      }
+    }
     dragging = true;
     orbit.enabled = false;
   });
   handles.addEventListener('objectChange', () => {
     if (!dragging || selection === undefined || handles.object === undefined) return;
+    if (topRotateDrag !== undefined && lastPointer !== undefined) {
+      const hit = intersectHorizontalPlane(
+        lastPointer.x,
+        lastPointer.y,
+        topRotateDrag.centerY,
+        _topRotateHit,
+      );
+      if (hit !== undefined) {
+        const delta = topViewRotationDeltaRad(
+          topRotateDrag.centerX,
+          topRotateDrag.centerZ,
+          topRotateDrag.startX,
+          topRotateDrag.startZ,
+          hit.x,
+          hit.z,
+        );
+        if (delta !== undefined) {
+          _topRotateDeltaQuat
+            .setFromAxisAngle(_topRotateUp, delta)
+            .multiply(topRotateDrag.startWorldQuat);
+          handles.object.quaternion
+            .copy(topRotateDrag.parentInvQuat)
+            .multiply(_topRotateDeltaQuat)
+            .normalize();
+          handles.object.updateMatrixWorld(true);
+        }
+      }
+    }
     if (isSnapActive()) {
       const axis = handles.axis;
       const constrainAxis = axis === 'X' || axis === 'Y' || axis === 'Z' ? axis : undefined;
@@ -1397,6 +1489,7 @@ export function createViewport(
     const id = selection;
     const before = startPose;
     const ctx = dragContext;
+    topRotateDrag = undefined;
     startPose = undefined;
     dragging = false;
     orbit.enabled = true;
@@ -2209,12 +2302,15 @@ export function createViewport(
       return;
     }
     if (!dragging) return;
+    topRotateDrag = undefined;
     clearSnapFeedback();
     dragContext = undefined;
     if (handles.object !== undefined && startPose !== undefined)
       applyPose(handles.object, startPose);
     handles.pointerUp(null);
   }
+  canvas.addEventListener('pointerdown', recordLastPointer, true);
+  window.addEventListener('pointermove', recordLastPointer, true);
   canvas.addEventListener('pointerdown', handOffPinch, true);
   canvas.addEventListener('contextmenu', preventGrabMenu);
   canvas.addEventListener('pointerdown', pointerDown);
@@ -2266,6 +2362,8 @@ export function createViewport(
       window.removeEventListener('blur', endWrenchDrag);
       cancelAnimationFrame(frame);
       resize.disconnect();
+      canvas.removeEventListener('pointerdown', recordLastPointer, true);
+      window.removeEventListener('pointermove', recordLastPointer, true);
       canvas.removeEventListener('pointerdown', handOffPinch, true);
       canvas.removeEventListener('contextmenu', preventGrabMenu);
       canvas.removeEventListener('pointerdown', pointerDown);

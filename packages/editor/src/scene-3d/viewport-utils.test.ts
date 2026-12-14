@@ -6,6 +6,7 @@ import {
   perspectiveDistanceFromOrthoHeight,
   rectsIntersect,
   selectMarqueeInstances,
+  topViewRotationDeltaRad,
 } from './viewport-utils';
 
 describe('viewport orthographic conversion helpers', () => {
@@ -71,5 +72,15 @@ describe('viewport orthographic conversion helpers', () => {
     expect(
       selectMarqueeInstances(items, { minX: 80, minY: 80, maxX: 120, maxY: 120 }, ['a'], true),
     ).toEqual(['a', 'b']);
+  });
+});
+
+describe('topViewRotationDeltaRad', () => {
+  it('computes 1:1 signed +Y polar angle deltas and rejects degenerate zero-radius points', () => {
+    expect(topViewRotationDeltaRad(10, 20, 20, 20, 10, 10)).toBeCloseTo(Math.PI / 2);
+    expect(topViewRotationDeltaRad(10, 20, 20, 20, 10, 30)).toBeCloseTo(-Math.PI / 2);
+    expect(Math.abs(topViewRotationDeltaRad(0, 0, 15, 0, -15, 0)!)).toBeCloseTo(Math.PI);
+    expect(topViewRotationDeltaRad(5, 5, 5, 5, 10, 5)).toBeUndefined();
+    expect(topViewRotationDeltaRad(5, 5, 10, 5, 5, 5)).toBeUndefined();
   });
 });
