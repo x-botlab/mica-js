@@ -20,6 +20,8 @@ import type {
   ModelWeldState,
 } from '@mica-js/sdk/fused';
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
+import { addImuNoise, createNormalSampler, hashSeed } from './sensor-noise.js';
+import { beginDrag, beginRighting } from './drag.js';
 import {
   PhysicsRuntimeError,
   type CompiledPhysicsScene,
@@ -111,31 +113,6 @@ async function loadDefaultMujoco(wasmUrl?: string): Promise<MainModule> {
     cachedModules.set(key, cached);
   }
   return cached;
-}
-
-function hashSeed(baseSeed: number, instanceId: string, sensorId: string): number {
-  let h = (baseSeed ^ 2166136261) >>> 0;
-  for (const text of [instanceId, '\u0000', sensorId]) {
-    for (let i = 0; i < text.length; i += 1) {
-      h = Math.imul(h ^ text.charCodeAt(i), 16777619) >>> 0;
-    }
-  }
-  return h || 1;
-}
-
-function createNormalSampler(seed: number): () => number {
-  let state = seed >>> 0;
-  const nextUniform = () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  return () => {
-    const u1 = Math.max(1e-12, nextUniform());
-    const u2 = nextUniform();
-    return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-  };
 }
 
 function allFinite(values: ArrayLike<number>): boolean {
@@ -897,6 +874,8 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         : -1;
       const opt = model.opt;
       let lastTimestep = -1;
+      let drag: ReturnType<typeof beginDrag> | undefined;
+      let righting: { instanceId: string; step: ReturnType<typeof beginRighting> } | undefined;
       const cfBuffer: DoubleBuffer = new mj.DoubleBuffer(6);
       const rayGeomBuffer: IntBuffer = new mj.IntBuffer(1);
       const rayNormalBuffer: DoubleBuffer = new mj.DoubleBuffer(3);
@@ -1021,6 +1000,49 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             );
           }
           const mjBodyId = bodyMjIdByIndex[idx]!;
+          if (wrench.upright) {
+            const root = model.body_rootid[mjBodyId] as number;
+            const joint = model.body_jntadr[root] as number;
+            if (joint < 0 || model.jnt_type[joint] !== mj.mjtJoint.mjJNT_FREE.value) return;
+            const owner = compiled.bodies[bodyMjIdByIndex.indexOf(root)]!;
+            const body = scene.placements
+              .get(owner.instanceId)!
+              .bodies.find((b) => b.id === owner.bodyId)!;
+            drag = undefined;
+            righting = {
+              instanceId: owner.instanceId,
+              step: beginRighting(
+                model,
+                data,
+                root,
+                micaPoseToMujoco(body.pose).orientation,
+                mj.mjtJoint.mjJNT_FREE.value,
+                mj.mjtJoint.mjJNT_HINGE.value,
+                micaPointToMujoco(scene.config.gravityMmS2),
+              ),
+            };
+            return;
+          }
+          if (wrench.drag !== undefined) {
+            if (wrench.drag === null) {
+              if (drag?.picked === mjBodyId) drag = undefined;
+              return;
+            }
+            righting = undefined;
+            if (drag?.picked !== mjBodyId || drag.mode !== wrench.drag.mode) {
+              drag = beginDrag(
+                model,
+                data,
+                mjBodyId,
+                wrench.drag.mode,
+                wrench.localPointMm ?? [0, 0, 0],
+                mj.mjtJoint.mjJNT_FREE.value,
+                micaPointToMujoco(scene.config.gravityMmS2),
+              );
+            }
+            drag.target = micaPointToMujoco(wrench.drag.targetMm);
+            return;
+          }
           const base = mjBodyId * 6;
           const xfrc = data.xfrc_applied as Float64Array;
           let fxJ = 0;
@@ -1069,6 +1091,8 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             opt.timestep = nextTimestep;
             lastTimestep = nextTimestep;
           }
+          if (righting && !righting.step(stepSec)) righting = undefined;
+          drag?.apply();
           if (dynamicWeldMap.size > 0) {
             applyDynamicWeldPullForces();
           }
@@ -1076,6 +1100,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             mj.mj_step(model, data);
           }
           (data.xfrc_applied as Float64Array).fill(0);
+          if (righting) (data.qfrc_applied as Float64Array).fill(0);
           if (
             !allFinite(data.qpos as Float64Array) ||
             !allFinite(data.qvel as Float64Array) ||
@@ -1153,7 +1178,10 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
               bodyComs[cBase + 2] = comMm[2];
             }
           }
-          if (bodyComs === undefined) return { bodyPoses };
+          const frame = righting
+            ? { bodyPoses, rightingInstanceId: righting.instanceId }
+            : { bodyPoses };
+          if (bodyComs === undefined) return frame;
           ensureContacts();
           const contactForcesOut = new Float32Array(activeContacts.length * 7);
           for (let i = 0; i < activeContacts.length; i += 1) {
@@ -1167,7 +1195,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             contactForcesOut[cBase + 5] = c.normal[2];
             contactForcesOut[cBase + 6] = c.forceN;
           }
-          return { bodyPoses, bodyComs, contactForces: contactForcesOut };
+          return { ...frame, bodyComs, contactForces: contactForcesOut };
         },
         snapshotSensorDebug(request: PhysicsSensorDebugRequest): PhysicsSensorDebugSnapshot {
           requireAlive();
@@ -1334,7 +1362,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             ...(camerasOut === undefined ? {} : { cameras: camerasOut }),
           };
         },
-        readImu(instanceId, imuId): ModelImuSample {
+        readImu(instanceId, imuId, options): ModelImuSample {
           requireAlive();
           const entry = imuMap.get(`${instanceId}\u0000${imuId}`);
           if (entry === undefined) {
@@ -1358,21 +1386,12 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
 
           const accelBase = mujocoVectorToMica([ax, ay, az]);
           const gyroBase = mujocoVectorToMica([gx, gy, gz]);
-          const aStd = entry.meta.noise?.accelStdMmS2 ?? 0;
-          const gStd = entry.meta.noise?.gyroStdRadS ?? 0;
-
-          const accelMmS2: readonly [number, number, number] = [
-            accelBase[0] * 1000 + (aStd > 0 ? entry.sampleNoise() * aStd : 0),
-            accelBase[1] * 1000 + (aStd > 0 ? entry.sampleNoise() * aStd : 0),
-            accelBase[2] * 1000 + (aStd > 0 ? entry.sampleNoise() * aStd : 0),
-          ];
-          const gyroRadS: readonly [number, number, number] = [
-            gyroBase[0] + (gStd > 0 ? entry.sampleNoise() * gStd : 0),
-            gyroBase[1] + (gStd > 0 ? entry.sampleNoise() * gStd : 0),
-            gyroBase[2] + (gStd > 0 ? entry.sampleNoise() * gStd : 0),
-          ];
-          const orientation = mujocoQuatToMica(wxyzToXyzw([qw, qx, qy, qz]));
-          return { accelMmS2, gyroRadS, orientation };
+          const sample: ModelImuSample = {
+            accelMmS2: [accelBase[0] * 1000, accelBase[1] * 1000, accelBase[2] * 1000],
+            gyroRadS: gyroBase,
+            orientation: mujocoQuatToMica(wxyzToXyzw([qw, qx, qy, qz])),
+          };
+          return options?.raw ? sample : addImuNoise(sample, entry.meta.noise, entry.sampleNoise);
         },
         readEncoder(instanceId, encoderId): ModelEncoderSample {
           requireAlive();
@@ -1737,6 +1756,8 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         },
         reset() {
           requireAlive();
+          drag = undefined;
+          righting = undefined;
           for (const entry of dynamicWeldMap.values()) {
             if (entry.activeCandidate !== undefined) {
               (data.eq_active as Uint8Array)[entry.activeCandidate.eqId] = 0;

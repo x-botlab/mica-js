@@ -1,5 +1,6 @@
 @import '@vscode/codicons/dist/codicon.css';
 @import '../workbench/styles/shell.css';
+@import '../workbench/styles/operation-guide.css';
 
 .mica-scene3d {
   container-type: inline-size;
@@ -54,8 +55,11 @@
   display: flex;
 }
 .mica-scene3d-view {
-  container-type: inline-size;
+  container-type: size;
   container-name: scene3d-view;
+  --scene-tool-size: 36px;
+  --scene-compact-size: 28px;
+  --scene-bottom-offset: calc(var(--scene-tool-size) + 28px);
   flex: 1;
   min-width: 0;
   position: relative;
@@ -69,6 +73,83 @@
   display: block;
   width: 100%;
   height: 100%;
+  -webkit-touch-callout: none;
+}
+.mica-scene3d-grab {
+  position: absolute;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  border: 3px solid #38bdf8;
+  box-shadow:
+    0 0 0 1px #0008,
+    inset 0 0 0 1px #0008;
+}
+.mica-scene3d-grab[data-mode='point'] {
+  border-color: #fb923c;
+}
+.mica-scene3d-view > .mica-wb-simulation-loading {
+  z-index: 6;
+}
+.mica-scene3d-view > .mica-wb-simulation-loading[aria-hidden='false'] {
+  pointer-events: auto;
+  cursor: progress;
+}
+.mica-scene3d {
+  --scene-glass-base: color-mix(in srgb, var(--mica-bg) 80%, #10182c);
+  --scene-glass-ink: white;
+}
+.mica-scene3d[data-appearance='light'] {
+  --scene-glass-base: var(--mica-bg);
+  --scene-glass-ink: #142035;
+}
+.mica-scene3d-camera,
+.mica-scene3d-stats,
+.mica-scene3d-placement,
+.mica-scene3d-snap-status,
+.mica-scene3d-error,
+.mica-scene3d-simulation,
+.mica-scene3d-tools,
+.mica-scene3d-options,
+.mica-scene3d-more,
+.mica-scene3d-speed-menu,
+.mica-scene3d-frame-menu,
+.mica-scene3d-callout,
+.mica-scene3d-cam-pip {
+  border: 1px solid var(--mica-border);
+  border-radius: 8px;
+  background: var(--mica-bg);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 6%),
+    0 4px 16px var(--mica-shadow);
+  @supports (backdrop-filter: blur(1px)) and (color: color-mix(in srgb, white, black)) {
+    @media not (prefers-reduced-transparency: reduce) {
+      background: color-mix(
+        in srgb,
+        var(--scene-glass-base) var(--glass-opacity, 60%),
+        transparent
+      );
+      border-color: color-mix(in srgb, var(--scene-glass-ink) 14%, transparent);
+      backdrop-filter: blur(var(--glass-blur, 20px)) saturate(140%);
+    }
+  }
+}
+.mica-scene3d-options,
+.mica-scene3d-more,
+.mica-scene3d-speed-menu,
+.mica-scene3d-frame-menu {
+  --glass-opacity: 75%;
+  --glass-blur: 24px;
+}
+.mica-scene3d-callout,
+.mica-scene3d-cam-pip,
+.mica-scene3d-placement,
+.mica-scene3d-snap-status,
+.mica-scene3d-error {
+  --glass-opacity: 65%;
+  --glass-blur: 16px;
 }
 .mica-scene3d-camera,
 .mica-scene3d-stats,
@@ -79,56 +160,118 @@
   display: flex;
   gap: 3px;
   padding: 4px;
-  border: 1px solid var(--mica-border);
-  border-radius: 8px;
-  background: var(--mica-bg);
-  box-shadow: 0 2px 10px var(--mica-shadow);
+}
+@media (any-pointer: coarse) {
+  .mica-scene3d-view {
+    --scene-tool-size: 44px;
+    --scene-compact-size: 44px;
+  }
+}
+.mica-scene3d-simulation,
+.mica-scene3d-tools,
+.mica-scene3d-options,
+.mica-scene3d-more:popover-open {
+  position: absolute;
+  display: flex;
+  gap: 2px;
+  padding: 4px;
+  color: var(--mica-text);
+}
+.mica-scene3d-simulation {
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+}
+.mica-scene3d-camera,
+.mica-scene3d-simulation {
+  gap: 2px;
+  padding: 3px;
 }
 .mica-scene3d-tools {
-  flex-wrap: nowrap;
-}
-.mica-scene3d-tools .mica-wb-tools-inline {
-  flex-shrink: 0;
-  flex-wrap: nowrap;
-  overflow: visible;
-}
-.mica-scene3d-tools[data-compact='true'] .mica-scene3d-tool-label,
-.mica-scene3d-tools[data-compact='true'] .mica-scene3d-mode-label {
-  display: none;
-}
-.mica-scene3d-tools[data-compact='true'] .mica-wb-mode > button {
-  padding: 5px 7px;
-}
-.mica-scene3d-tools[data-compact='true'] .mica-wb-mode > button.is-primary {
-  padding: 5px 9px;
-}
-.mica-scene3d-tools[data-compact='true'] .mica-wb-tools-inline > button {
-  padding: 5px 6px;
-}
-.mica-scene3d-tools[data-stacked='true'] {
+  top: calc(var(--scene-tool-size) + 26px);
+  left: 8px;
   flex-direction: column;
-  align-items: stretch;
-  gap: 4px;
 }
-.mica-scene3d-tools[data-stacked='true'] .mica-wb-mode {
-  flex-wrap: wrap;
-  border-radius: 12px;
+.mica-scene3d-tool {
+  position: relative;
+  display: flex;
 }
-.mica-scene3d-tools[data-stacked='true'] > .mica-scene3d-tools-divider {
-  width: auto;
-  height: 1px;
-  margin: 1px 4px;
-  align-self: stretch;
-}
-.mica-scene3d-tools[data-stacked='true'] .mica-wb-tools-inline {
-  flex-shrink: 1;
+.mica-scene3d-options {
+  left: calc(100% + 12px);
+  bottom: -5px;
+  width: max-content;
+  max-width: calc(100cqw - var(--scene-tool-size) - 34px);
   flex-wrap: wrap;
 }
-.mica-scene3d-camera {
+.mica-scene3d-tools button,
+.mica-scene3d-simulation button {
+  min-width: var(--scene-tool-size);
+  min-height: var(--scene-tool-size);
+}
+.mica-scene3d
+  :is(.mica-scene3d-tools, .mica-scene3d-camera, .mica-scene3d-simulation, .mica-scene3d-frame-menu)
+  button {
+  transition:
+    background-color 120ms,
+    border-color 120ms;
+  &:enabled:hover {
+    background: color-mix(in srgb, var(--scene-glass-ink) 10%, transparent);
+  }
+  &[aria-pressed='true'],
+  &[aria-expanded='true'],
+  &[aria-checked='true'],
+  &.mica-scene3d-resume {
+    background: color-mix(in srgb, var(--scene-glass-ink) 18%, transparent);
+  }
+  &:enabled:active {
+    background: rgb(0 0 0 / 22%);
+  }
+}
+.mica-scene3d-tools button[aria-pressed='true'] {
+  box-shadow: inset 0 0 0 1px var(--mica-accent);
+}
+.mica-scene3d-camera button,
+.mica-scene3d-simulation > button,
+.mica-scene3d-simulation .mica-scene3d-speed-trigger {
+  min-width: var(--scene-compact-size);
+  min-height: var(--scene-compact-size);
+  padding: 0 6px;
+  border-radius: 4px;
+}
+.mica-scene3d-simulation > .mica-scene3d-run {
+  padding-inline: 8px;
+  gap: 3px;
+}
+.mica-scene3d-more:popover-open {
+  position: fixed;
+  inset: auto;
+  top: anchor(bottom);
+  right: anchor(right);
+  margin: 10px 0;
+  flex-direction: column;
+  min-width: 120px;
+  max-width: min(260px, 90cqw);
+  max-height: min(calc(100cqh - 80px), 360px);
+  overflow-y: auto;
+}
+.mica-scene3d-more button {
+  justify-content: flex-start;
+  gap: 8px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mica-scene3d-view .mica-guide-trigger {
   right: 10px;
   bottom: 10px;
 }
+.mica-scene3d-camera {
+  right: 62px;
+  bottom: 10px;
+}
 .mica-scene3d-stats {
+  --glass-opacity: 45%;
+  --glass-blur: 12px;
   left: 10px;
   bottom: 10px;
   align-items: center;
@@ -150,9 +293,9 @@
   color: var(--mica-muted);
 }
 .mica-scene3d-placement {
-  left: 10px;
-  bottom: 52px;
-  max-width: calc(100% - 20px);
+  left: calc(var(--scene-tool-size) + 26px);
+  bottom: var(--scene-bottom-offset);
+  max-width: calc(100% - var(--scene-tool-size) - 36px);
   align-items: center;
   flex-wrap: wrap;
   gap: 4px 8px;
@@ -169,7 +312,8 @@
 }
 .mica-scene3d-snap-status {
   left: 10px;
-  bottom: 52px;
+  bottom: var(--scene-bottom-offset);
+  max-width: calc(100% - 20px);
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
@@ -180,6 +324,34 @@
 }
 .mica-scene3d-snap-hint {
   color: var(--mica-muted);
+}
+.mica-scene3d-main:not([data-panels='inline']) {
+  --scene-touch-display: flex;
+  --scene-key-display: none;
+}
+@media (pointer: coarse) {
+  .mica-scene3d-main {
+    --scene-touch-display: flex;
+    --scene-key-display: none;
+  }
+}
+.mica-scene3d-key-hint {
+  display: var(--scene-key-display, inline);
+}
+.mica-scene3d-touch-hint {
+  display: var(--scene-touch-display, none);
+  gap: 4px;
+}
+.mica-scene3d-snap-status button {
+  pointer-events: auto;
+  min-width: 44px;
+  min-height: 44px;
+  background: var(--mica-bg);
+  border: 1px solid var(--mica-border);
+}
+.mica-scene3d-snap-status:has(button) {
+  gap: 4px;
+  padding: 4px 6px;
 }
 .mica-scene3d-wire-info {
   display: grid;
@@ -235,11 +407,6 @@
   max-width: 260px;
   box-sizing: border-box;
   padding: 6px 9px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  border-radius: 6px;
-  background: rgba(15, 18, 24, 0.94);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(6px);
   color: var(--mica-text);
   font-size: 11px;
   line-height: 1.35;
@@ -250,7 +417,7 @@
 }
 .mica-scene3d-error {
   left: 10px;
-  bottom: 52px;
+  bottom: var(--scene-bottom-offset);
   max-width: calc(100% - 20px);
   padding: 8px;
   color: var(--mica-error);
@@ -261,10 +428,10 @@
 }
 .mica-scene3d-fault {
   position: absolute;
-  left: 10px;
-  top: 52px;
+  left: calc(var(--scene-tool-size) + 26px);
+  top: calc(var(--scene-tool-size) + 26px);
   z-index: 4;
-  max-width: min(440px, calc(100% - 20px));
+  max-width: min(440px, calc(100% - var(--scene-tool-size) - 36px));
   padding: 6px 10px;
   border: 1px solid #ff4d6d;
   border-radius: 6px;
@@ -328,42 +495,130 @@
 .mica-scene3d .mica-wb-sidebar legend {
   padding: 0 5px 0 0;
 }
-.mica-scene3d-pose + .mica-scene3d-pose,
+.mica-scene3d-panel-content:has(> .mica-scene3d-device) {
+  padding: 12px;
+  container-type: inline-size;
+}
+.mica-scene3d-device {
+  font-size: 12px;
+}
+.mica-scene3d-group + .mica-scene3d-group,
+.mica-scene3d-device > .mica-scene3d-actions {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--mica-border);
+}
+.mica-scene3d-device .mica-scene3d-group > summary {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  font-weight: 600;
+}
+.mica-scene3d-group > summary:hover {
+  background: var(--mica-active);
+}
+.mica-scene3d-group > summary .codicon {
+  color: var(--mica-muted);
+}
+.mica-scene3d-group[open] > summary .codicon-chevron-right {
+  transform: rotate(90deg);
+}
+.mica-scene3d-group > summary > span:not(.codicon) {
+  margin-inline-start: auto;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--mica-muted);
+}
+.mica-scene3d-group > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding-top: 8px;
+}
+.mica-scene3d-device-row,
+.mica-scene3d-device .mica-scene3d-frame-picker {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+}
+.mica-scene3d-device-row > span,
+.mica-scene3d-device .mica-scene3d-frame-picker > span {
+  color: var(--mica-muted);
+  overflow-wrap: anywhere;
+}
+.mica-scene3d-device-row > input:not([type='checkbox']),
+.mica-scene3d-device-row > select,
+.mica-scene3d-device .mica-scene3d-frame-trigger {
+  height: 28px;
+}
+.mica-scene3d-device-row > input[type='checkbox'] {
+  justify-self: start;
+  margin: 0;
+}
+.mica-scene3d-device > .mica-scene3d-actions {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 12px;
+}
+.mica-scene3d-device .mica-scene3d-actions .mica-scene3d-delete {
+  color: var(--mica-error);
+}
+.mica-scene3d-device .mica-scene3d-delete:not(:disabled):hover {
+  background: color-mix(in srgb, var(--mica-error) 12%, var(--mica-bg));
+  border-color: var(--mica-error);
+}
 .mica-scene3d-property + .mica-scene3d-property {
   margin-top: 7px;
 }
 .mica-scene3d-pose > span {
+  display: block;
+  margin-bottom: 4px;
   color: var(--mica-muted);
 }
 .mica-scene3d-pose > div {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 5px;
+  gap: 8px;
 }
 .mica-scene3d-pose label {
   display: flex;
   align-items: center;
   min-width: 0;
+  height: 28px;
   padding-inline-start: 6px;
   border: 1px solid var(--mica-border);
   border-radius: 4px;
   background: var(--mica-bg);
   transition: border-color 120ms ease;
 }
-.mica-scene3d-pose label:focus-within {
-  border-color: var(--mica-focus);
-}
 .mica-scene3d-pose label:hover {
   border-color: var(--mica-muted);
 }
+.mica-scene3d-pose label:focus-within {
+  border-color: var(--mica-focus);
+}
 .mica-scene3d-pose label > span {
   font-size: 11px;
-  color: var(--mica-muted);
+  font-weight: 600;
+}
+.mica-scene3d-pose [data-axis='X'] > span {
+  color: var(--mica-error);
+}
+.mica-scene3d-pose [data-axis='Y'] > span {
+  color: color-mix(in srgb, #20b76a 65%, var(--mica-text));
+}
+.mica-scene3d-pose [data-axis='Z'] > span {
+  color: color-mix(in srgb, #4285ff 65%, var(--mica-text));
 }
 .mica-scene3d-pose input {
   flex: 1;
   width: auto;
-  padding: 3px 6px;
+  padding: 3px 4px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -436,10 +691,25 @@
   color: var(--mica-muted);
   font-size: 12px;
 }
-.mica-scene3d-mount-target {
-  margin-top: 12px;
-  padding-top: 8px;
-  border-top: 1px solid var(--mica-border);
+@container (max-width: 205px) {
+  .mica-scene3d-device-row,
+  .mica-scene3d-device .mica-scene3d-frame-picker {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .mica-scene3d-pose > div {
+    gap: 4px;
+  }
+  .mica-scene3d-pose label {
+    padding-inline-start: 3px;
+  }
+  .mica-scene3d-pose input,
+  .mica-scene3d-pose .mica-scene3d-pose-value {
+    padding-inline: 2px;
+  }
+  .mica-scene3d-device .mica-scene3d-actions button {
+    padding-inline: 2px;
+  }
 }
 .mica-scene3d-frame-picker {
   display: grid;
@@ -473,10 +743,6 @@
   overflow: auto;
   padding: 4px;
   color: var(--mica-text);
-  background: var(--mica-bg);
-  border: 1px solid var(--mica-border);
-  border-radius: 5px;
-  box-shadow: 0 6px 20px var(--mica-shadow);
 }
 .mica-scene3d-frame-menu .codicon-check {
   margin-inline-start: auto;
@@ -516,15 +782,11 @@
 .mica-scene3d-cam-pip {
   position: absolute;
   right: 10px;
-  bottom: 52px;
+  bottom: var(--scene-bottom-offset);
+  max-width: calc(100% - var(--scene-tool-size) - 36px);
   z-index: 4;
   width: 224px;
   padding: 6px;
-  border: 1px solid var(--mica-border);
-  border-radius: 6px;
-  background: rgba(15, 18, 24, 0.92);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(6px);
   color: var(--mica-text);
   font-size: 11px;
   display: grid;
@@ -646,13 +908,118 @@
 .mica-scene3d-pose-value {
   flex: 1;
   min-width: 0;
-  padding: 3px 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 3px 4px;
   text-align: end;
   font-variant-numeric: tabular-nums;
   color: var(--mica-text);
 }
 .mica-scene3d .mica-wb-activity-bar > button {
   padding: 0;
+}
+.mica-scene3d-sidebar {
+  display: contents;
+}
+.mica-scene3d-main[data-panels='sheet'] {
+  --scene-nav-height: calc(58px + env(safe-area-inset-bottom, 0px));
+  flex-direction: column;
+}
+.mica-scene3d-main[data-panels='sheet'] .mica-scene3d-view {
+  min-height: 0;
+}
+.mica-scene3d-main[data-panels='sheet'] .mica-wb-activity-bar {
+  flex: 0 0 var(--scene-nav-height);
+  flex-direction: row;
+  border-left: 0;
+  border-top: 1px solid var(--mica-border);
+  padding: 3px 4px calc(3px + env(safe-area-inset-bottom, 0px));
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.mica-scene3d-main[data-panels='sheet'] .mica-wb-activity-bar > button {
+  flex: 1 0 58px;
+  height: 48px;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  gap: 3px;
+}
+.mica-scene3d-main[data-panels='sheet'] .mica-wb-activity-bar > button::after {
+  content: attr(aria-label);
+  font-size: 12px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mica-scene3d-main[data-panels='sheet'] .mica-scene3d-sidebar {
+  position: absolute;
+  inset: auto 0 var(--scene-nav-height);
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  height: calc((100% - var(--scene-nav-height)) * 0.5);
+  max-height: calc((100% - var(--scene-nav-height)) * 0.9);
+  min-height: 76px;
+  background: var(--mica-panel);
+  border-top: 1px solid var(--mica-border);
+  border-radius: 8px 8px 0 0;
+  box-shadow: 0 -4px 12px var(--mica-shadow);
+  overflow: hidden;
+}
+.mica-scene3d-main[data-panels='sheet'] .mica-scene3d-sidebar[data-expanded='true'] {
+  height: 100%;
+}
+.mica-scene3d .mica-scene3d-grip {
+  flex: 0 0 32px;
+  touch-action: none;
+  cursor: ns-resize;
+  user-select: none;
+  outline-offset: -2px;
+}
+.mica-scene3d-grip::before {
+  content: '';
+  width: 40px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--mica-muted);
+}
+.mica-scene3d-main[data-panels='sheet'] .mica-wb-sidebar {
+  flex: 1;
+  width: 100%;
+  height: auto;
+  border-left: none;
+}
+.mica-scene3d-main[data-panels='sheet'] .mica-wb-sidebar-resizer {
+  display: none;
+}
+.mica-scene3d-main[data-panels='sheet'] .mica-wb-sidebar-header .codicon-chevron-right {
+  transform: rotate(90deg);
+}
+.mica-scene3d-main[data-panels='overlay'] .mica-wb-activity-bar {
+  flex: 0 0 52px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.mica-scene3d-main[data-panels='overlay'] .mica-wb-activity-bar > button {
+  flex: 0 0 44px;
+  width: 44px;
+}
+.mica-scene3d-main[data-panels='overlay'] .mica-wb-sidebar {
+  right: 52px;
+  z-index: 6;
+  max-width: calc(100% - 52px);
+  box-shadow: -4px 0 12px var(--mica-shadow);
+}
+.mica-scene3d-main:not([data-panels='inline']) .mica-wb-sidebar-header {
+  min-height: 44px;
+}
+.mica-scene3d-main:not([data-panels='inline'])
+  .mica-wb-sidebar-header
+  .mica-wb-panel-actions
+  button {
+  width: 40px;
+  height: 40px;
 }
 .mica-scene3d .mica-wb-property {
   padding: 4px 0;
@@ -662,17 +1029,18 @@
   align-items: center;
   flex-shrink: 0;
 }
+.mica-scene3d-speed-picker::before {
+  content: '';
+  width: 1px;
+  height: 14px;
+  margin-inline: 3px 5px;
+  background: var(--mica-border);
+}
 .mica-scene3d .mica-scene3d-speed-trigger {
   anchor-name: var(--speed-picker-anchor);
   gap: 3px;
-  padding: 5px 8px;
-  min-height: 26px;
-  border-radius: 20px;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-}
-.mica-scene3d .mica-scene3d-speed-trigger[aria-expanded='true'] {
-  background: var(--mica-active);
 }
 .mica-scene3d .mica-scene3d-speed-trigger .codicon {
   font-size: 11px;
@@ -691,10 +1059,6 @@
   min-width: 96px;
   padding: 4px;
   color: var(--mica-text);
-  background: var(--mica-bg);
-  border: 1px solid var(--mica-border);
-  border-radius: 8px;
-  box-shadow: 0 6px 20px var(--mica-shadow);
 }
 .mica-scene3d-speed-menu:popover-open {
   display: grid;
@@ -711,11 +1075,102 @@
   font-variant-numeric: tabular-nums;
 }
 .mica-scene3d .mica-scene3d-speed-option[aria-checked='true'] {
-  background: var(--mica-active);
   color: var(--mica-accent, var(--mica-text));
 }
 .mica-scene3d .mica-scene3d-speed-option .codicon-check {
   font-size: 12px;
+}
+.mica-scene3d-panel-content:has(> .mica-scene3d-physics) {
+  padding: 12px;
+  container-type: inline-size;
+}
+.mica-scene3d .mica-wb-sidebar .mica-scene3d-physics {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 12px;
+}
+.mica-scene3d .mica-scene3d-physics > legend {
+  width: 100%;
+  padding: 0 0 10px;
+  border-bottom: 1px solid var(--mica-border);
+  font-size: 13px;
+  font-weight: 600;
+}
+.mica-scene3d-physics > h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 2px;
+  padding-top: 12px;
+  font-size: inherit;
+  font-weight: 600;
+}
+.mica-scene3d-physics > h3 ~ h3 {
+  border-top: 1px solid var(--mica-border);
+}
+.mica-scene3d-physics-row {
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+.mica-scene3d-physics-row > span,
+.mica-scene3d-physics .codicon {
+  color: var(--mica-muted);
+}
+.mica-scene3d-physics-row input[type='checkbox'] {
+  justify-self: start;
+  margin: 0;
+}
+.mica-scene3d-physics-row input[type='number'] {
+  height: 28px;
+  appearance: auto;
+}
+.mica-scene3d-physics-row input[type='number']::-webkit-inner-spin-button {
+  appearance: auto;
+  opacity: 1;
+}
+.mica-scene3d-segments,
+.mica-scene3d-physics .mica-scene3d-ground-image {
+  display: flex;
+  min-width: 0;
+  height: 28px;
+  border: 1px solid var(--mica-border);
+  border-radius: 4px;
+  background: var(--mica-bg);
+}
+.mica-scene3d-segments {
+  gap: 2px;
+  padding: 2px;
+}
+.mica-scene3d-segments > button {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border-radius: 3px;
+}
+.mica-scene3d-physics .mica-scene3d-segments > button[aria-pressed='true'] {
+  background: var(--mica-accent);
+  color: var(--mica-accent-foreground);
+  font-weight: 600;
+}
+.mica-scene3d-ground-image {
+  text-align: start;
+}
+.mica-scene3d-ground-image .mica-wb-resource-preview {
+  width: 20px;
+  height: 20px;
+}
+@container (max-width: 205px) {
+  .mica-scene3d-physics-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
 }
 .mica-scene3d-physics-presets {
   display: flex;
@@ -743,32 +1198,46 @@
 .mica-scene3d-canvas:focus {
   outline: none;
 }
-.mica-scene3d-path-kinds {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-.mica-scene3d-path-kinds > button[aria-pressed='true'] {
-  background: var(--mica-active);
-  color: var(--mica-text);
-  border-color: var(--mica-accent, var(--mica-border));
-}
-
-@container scene3d-view (width < 560px) {
-  .mica-scene3d-tools {
-    top: 8px;
-    left: 8px;
-    max-width: calc(100% - 16px);
+@container scene3d-view (height < 440px) {
+  .mica-scene3d-snap-status {
+    display: var(--scene-touch-display, none);
+    left: calc(var(--scene-tool-size) + 26px);
+    max-width: calc(100% - var(--scene-tool-size) - 36px);
   }
+}
+@container scene3d-view (width < 500px) {
+  .mica-scene3d-stat:nth-child(2) {
+    display: none;
+  }
+}
+@container scene3d-view (width < 420px) {
+  .mica-scene3d-stat:nth-child(3) {
+    display: none;
+  }
+}
+@container scene3d-view (width < 350px) {
+  .mica-scene3d-stats {
+    display: none;
+  }
+  .mica-scene3d-snap-status {
+    flex-wrap: wrap;
+  }
+}
+@container scene3d-view (width < 290px) {
+  .mica-scene3d-run-label {
+    display: none;
+  }
+}
+.mica-scene3d-snap-status strong {
+  white-space: nowrap;
+}
+@container scene3d-view (width < 560px) {
   .mica-scene3d-stats {
     gap: 8px;
     padding: 5px 8px;
   }
   .mica-scene3d-stat-label {
     display: none;
-  }
-  .mica-scene3d-camera button {
-    padding: 4px 6px;
   }
 }
 

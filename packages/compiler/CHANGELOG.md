@@ -1,5 +1,29 @@
 # @mica-js/compiler
 
+## 0.16.1
+
+### Patch Changes
+
+- a18136e: Fix synchronous emitter referencing eliminated operands when `analysis.folded` produces a non-integer constant.
+
+## 0.16.0
+
+### Minor Changes
+
+- c4f9b68: 支持 Direct 多时钟寄存器循环合批（`markDirectBatch`、`directBatchDiagnostics`、`batchExecution`）与跨分片短路径融合执行。
+
+## 0.15.4
+
+### Patch Changes
+
+- 2eea27a: 修复 Direct JIT 中可恢复执行体的同步调用、双向总线重载和精准边内联问题，修正 Wasm Bridge 读取引脚与锁存值时的回退行为。
+
+## 0.15.3
+
+### Patch Changes
+
+- dded17c: 修复外部 `instance.states.set` 未同步回 `directBank` 导致 Direct JIT 读取陈旧寄存器值（#424）、`bitAnd(..., 0xffffffff)` 误标 `uint32Results` 省略 `>>> 0`（#434）以及大块代码拼接展开导致 V8 栈溢出（#435）；同时优化 Wasm 分片跨片调度、零重编译 trace 位图、原生 helper SSA 复用与冷分支 outlining（#436）。
+
 ## 0.15.2
 
 ### Patch Changes

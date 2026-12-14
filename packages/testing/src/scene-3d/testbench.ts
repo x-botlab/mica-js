@@ -1,12 +1,7 @@
 import { addTime, timePs, toTimePs, type TimePs } from '@mica-js/core';
 import type { Disposable } from '@mica-js/core/lifecycle';
 import type { DeviceRegistry, Value, VoltageReference } from '@mica-js/document/fused';
-import {
-  openScene3D,
-  resolveScene3DPhysics,
-  type Scene3DDocument,
-  type Scene3DPose,
-} from '@mica-js/document/scene-3d';
+import { openScene3D, type Scene3DDocument, type Scene3DPose } from '@mica-js/document/scene-3d';
 import {
   FusedRuntimeError,
   type HeadlessRuntimeOptions,
@@ -32,6 +27,7 @@ import {
   createInspectableView3DAudio,
   createInspectableView3DRenderScene,
   createScene3DCoSimulation,
+  resolveScene3DCoSimulationConfig,
   createView3DSession,
   encodeReplaySensorDebugSnapshot,
   type InspectableView3DAudioHandle,
@@ -361,7 +357,7 @@ export async function createScene3DTestbench<
     options.aliases,
   );
   const document = applyScene3DOverrides(opened.document, options.overrides, resolveInstanceId);
-  const physicsConfig = resolveScene3DPhysics(document.physics);
+  const { config: physicsConfig } = resolveScene3DCoSimulationConfig(document.physics);
   const step = toTimePs(physicsConfig.stepMs, 'ms');
   if (step <= 0) {
     throw new RangeError('Scene3D testbench step must be positive');

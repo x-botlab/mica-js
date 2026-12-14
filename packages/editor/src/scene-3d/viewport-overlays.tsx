@@ -6,6 +6,7 @@ import type {
   Scene3DPathKind,
 } from '@mica-js/document/scene-3d';
 import type { View3DContact } from '@mica-js/sdk/view3d';
+import { Icon } from '../workbench/parts/activity-bar';
 import { FramePicker } from './frame-picker';
 import type { PlacementKind } from './placement';
 import type { RenderScene } from './render-scene';
@@ -71,8 +72,11 @@ export function Scene3DPlacementBanner({
         取消
       </button>
       <span role="status">
-        {kind === 'snap' ? '已对齐吸附面' : kind === 'free' ? '自由放置' : '移动光标预览'}
-        {' · 点击视口确认 · Alt 自由放置 · Esc 取消'}
+        <span className="mica-scene3d-key-hint">
+          {kind === 'snap' ? '已对齐吸附面' : kind === 'free' ? '自由放置' : '移动光标预览'}
+          {' · 点击视口确认 · Alt 自由放置 · Esc 取消'}
+        </span>
+        <span className="mica-scene3d-touch-hint">选择放置目标后，轻点视口确认</span>
       </span>
     </div>
   );
@@ -82,11 +86,23 @@ export function Scene3DSnapHintPill({
   snapStatus,
   pathKind,
   pathDraftCount,
+  wiring,
+  busy,
+  onCancelWire,
+  onPopPoint,
+  onCancelPath,
+  onFinishPath,
   label,
 }: {
   readonly snapStatus: Scene3DSnapStatus | undefined;
   readonly pathKind: Scene3DPathKind | undefined;
   readonly pathDraftCount: number;
+  readonly wiring: boolean;
+  readonly busy: boolean;
+  readonly onCancelWire: () => void;
+  readonly onPopPoint: () => void;
+  readonly onCancelPath: () => void;
+  readonly onFinishPath: () => void;
   readonly label: (id: string) => string;
 }) {
   if (snapStatus !== undefined) {
@@ -106,7 +122,17 @@ export function Scene3DSnapHintPill({
                   ? `仅贴合位姿 · ${label(snapStatus.targetInstanceId)}`
                   : '仅贴合位姿'}
         </span>
-        <span className="mica-scene3d-snap-hint">Shift 临时切换</span>
+        <span className="mica-scene3d-snap-hint mica-scene3d-key-hint">Shift 临时切换</span>
+      </div>
+    );
+  }
+  if (wiring) {
+    return (
+      <div className="mica-scene3d-snap-status mica-scene3d-touch-hint">
+        <span role="status">点空白处落钉点，点目标触点完成接线</span>
+        <button type="button" disabled={busy} onClick={onCancelWire}>
+          取消
+        </button>
       </div>
     );
   }
@@ -116,11 +142,29 @@ export function Scene3DSnapHintPill({
       <strong>
         {pathKind === 'magnetic' ? '电磁线' : pathKind === 'tape' ? '循迹线' : '围墙'}
       </strong>
-      <span>
+      <span className="mica-scene3d-key-hint">
         {pathDraftCount > 0
           ? `已落 ${pathDraftCount} 点 · 单击继续 · 双击/Enter 完成 · 回到起点闭合 · Shift 45° · Backspace 退回 · Esc 取消`
           : '在地面或坡道单击落点 · 双击/Enter 完成 · 回到起点闭合 · Shift 45°'}
       </span>
+      <span className="mica-scene3d-touch-hint">
+        {pathDraftCount === 0
+          ? '轻点地面或坡道落点'
+          : `已落 ${pathDraftCount} 点${pathDraftCount >= 3 ? ' · 点起点闭合' : ' · 轻点继续'}`}
+      </span>
+      {pathDraftCount > 0 && (
+        <div className="mica-scene3d-touch-hint">
+          <button type="button" disabled={busy} onClick={onPopPoint}>
+            退回
+          </button>
+          <button type="button" disabled={busy} onClick={onCancelPath}>
+            取消
+          </button>
+          <button type="button" disabled={busy || pathDraftCount < 2} onClick={onFinishPath}>
+            完成
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -231,7 +275,6 @@ export function Scene3DBottomBars({
   simTimeMs,
   running,
   paused,
-  camera,
   followCamera,
   onSetView,
   onFit,
@@ -242,7 +285,6 @@ export function Scene3DBottomBars({
   readonly simTimeMs: number;
   readonly running: boolean;
   readonly paused: boolean;
-  readonly camera: Scene3DCamera;
   readonly followCamera: boolean;
   readonly onSetView: (camera: Scene3DCamera) => void;
   readonly onFit: () => void;
@@ -270,27 +312,29 @@ export function Scene3DBottomBars({
           </span>
         )}
       </div>
-      <div className="mica-scene3d-camera" aria-label="视口控制">
+      <div className="mica-scene3d-camera" role="group" aria-label="视口控制">
         <button
           type="button"
-          aria-pressed={camera === 'perspective'}
+          aria-label="透视"
+          title="透视视图"
           onClick={() => onSetView('perspective')}
         >
-          透视
+          <Icon name="package" />
         </button>
-        <button type="button" aria-pressed={camera === 'top'} onClick={() => onSetView('top')}>
-          俯视
+        <button type="button" aria-label="俯视" title="俯视图" onClick={() => onSetView('top')}>
+          <Icon name="map" />
         </button>
-        <button type="button" onClick={onFit}>
-          适应
+        <button type="button" aria-label="适应" title="适应场景范围" onClick={onFit}>
+          <Icon name="screen-full" />
         </button>
         <button
           type="button"
-          title="跟随选中器件（未选中时自动跟随动态刚体）"
+          aria-label="跟随"
           aria-pressed={followCamera}
+          title={followCamera ? '退出跟随' : '跟随选中器件（未选中时自动跟随动态刚体）'}
           onClick={onToggleFollow}
         >
-          跟随
+          <Icon name="target" />
         </button>
       </div>
     </>

@@ -6,6 +6,40 @@ export const DEFAULT_CONTINUOUS_STEPS = 20;
 export const DEFAULT_KNOB_RANGE_DEG = [-135, 135] as const;
 export const DEFAULT_KNOB_AXIS = [0, 1, 0] as const;
 
+export function beginWrenchGesture(touch: boolean, shift: boolean, onLongPress: () => void) {
+  let mode: 'stable' | 'point' = shift ? 'point' : 'stable';
+  let moved = false;
+  let held = false;
+  const timer =
+    touch && !shift
+      ? setTimeout(() => {
+          held = true;
+          mode = 'point';
+          onLongPress();
+        }, 400)
+      : undefined;
+  return {
+    get mode() {
+      return mode;
+    },
+    get moved() {
+      return moved;
+    },
+    get tap() {
+      return !moved && !held;
+    },
+    move(distanceSquared: number) {
+      if (!moved && distanceSquared > (touch ? 8 : 4) ** 2) {
+        clearTimeout(timer);
+        moved = true;
+      }
+    },
+    dispose() {
+      clearTimeout(timer);
+    },
+  };
+}
+
 function clampUnit(value: number): number {
   return Math.min(1, Math.max(0, value));
 }

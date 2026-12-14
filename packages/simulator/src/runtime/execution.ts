@@ -26,7 +26,7 @@ export interface GenericBodyStats {
 export function genericBodyStats(): GenericBodyStats {
   return genericBodies;
 }
-const resumablePrograms = new WeakMap<RegionIR, ResumableProgram | null>();
+const resumablePrograms = new WeakMap<DeviceIR, WeakMap<RegionIR, ResumableProgram | null>>();
 /**
  * Separate cache for the opt-in process-batch machine. The plans and the pcs they name
  * belong to the same generated program, so registration adopts this exact program.
@@ -90,16 +90,26 @@ export function synchronousBody(
   cache.set(region, program ?? null);
   return program;
 }
-export function resumable(region: RegionIR): ResumableProgram | undefined {
-  let result = resumablePrograms.get(region);
+export function resumable(instance: Instance, region: RegionIR): ResumableProgram | undefined {
+  const model = instance.entry.model;
+  let cache = resumablePrograms.get(model);
+  if (cache === undefined) {
+    cache = new WeakMap();
+    resumablePrograms.set(model, cache);
+  }
+  let result = cache.get(region);
   if (result === undefined) {
     result =
       compileResumableBody(region, {
         bindResources: true,
         directResources: true,
         hoistConstResistors: true,
+        resolveFunction: (name) => {
+          const declaration = instance.declarations.get(name);
+          return declaration?.kind === 'function' ? declaration.body : undefined;
+        },
       }) ?? null;
-    resumablePrograms.set(region, result);
+    cache.set(region, result);
   }
   return result ?? undefined;
 }

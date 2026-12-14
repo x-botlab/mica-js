@@ -3,6 +3,7 @@ import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { timePs, type TimePs } from '@mica-js/core';
 import { compileDDL } from '@mica-js/sdk/ddl';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { DeviceRegistry, PackageFiles } from '@mica-js/document/fused';
@@ -15,6 +16,7 @@ import {
   type PhysicsWorldPoseFrame,
   type View3DPlacement,
 } from '@mica-js/sdk/view3d';
+import { createScene3DCoSimulation, type Scene3DTimeLimitEvent } from './cosim.js';
 import { attachScene3DCosimWorker, createScene3DCosimWorkerClient } from './worker.js';
 
 const IDENTITY = [0, 0, 0, 1] as const;
@@ -31,6 +33,118 @@ function uuid(n: number): string {
 function pitchFromQuat(qx: number, qy: number, qz: number, qw: number): number {
   return Math.atan2(2 * (qw * qx - qy * qz), 1 - 2 * (qx * qx + qz * qz));
 }
+
+describe('Scene3D virtual time limit', () => {
+  const unavailable = () => {
+    throw new Error('Unexpected device request');
+  };
+  const options = {
+    document: {
+      version: 2,
+      dependencies: {},
+      instances: [],
+      mounts: [],
+      connections: [],
+      physics: { accuracy: 'precise', stepMs: 1 },
+    } satisfies Scene3DDocument,
+    placements: new Map<string, View3DPlacement>(),
+    registry: { open: unavailable },
+    poseThrottleMs: Infinity,
+  };
+
+  it('clips concurrent steps and resumed physics to the remaining electrical time', async () => {
+    const maxVirtualTimePs = timePs(2_000_000_017);
+    const sim = await createScene3DCoSimulation({
+      ...options,
+      loadModule: unavailable,
+      maxVirtualTimePs,
+    });
+    const frames: (number | undefined)[] = [];
+    const limits: Scene3DTimeLimitEvent[] = [];
+    const steps: number[] = [];
+    sim.onDidPhysicsStep(({ simTime }) => steps.push(simTime));
+    sim.onDidPoseFrame(({ simTimeMs }) => frames.push(simTimeMs));
+    sim.onDidReachTimeLimit((event) => limits.push(event));
+    try {
+      await sim.resume();
+      sim.pause();
+      expect(sim.runtime.getState().simTime).toBe(1_000_000_000);
+      await Promise.all([sim.step(false), sim.step(false), sim.step(false)]);
+      expect(sim.runtime.getState().simTime).toBe(maxVirtualTimePs);
+      expect(sim.readElectricalSnapshot().simTimeMs).toBe(maxVirtualTimePs / 1e9);
+      expect(frames).toEqual([1, maxVirtualTimePs / 1e9]);
+      expect(steps).toEqual([1_000_000_000, 2_000_000_000, maxVirtualTimePs]);
+      expect(limits).toEqual([{ nowPs: maxVirtualTimePs, maxVirtualTimePs }]);
+      await sim.reset();
+      expect(sim.runtime.getState().simTime).toBe(0);
+      const reached = new Promise<void>((resolve) => sim.onDidReachTimeLimit(() => resolve()));
+      await sim.resume();
+      await reached;
+      expect(sim.runtime.getState().simTime).toBe(maxVirtualTimePs);
+      expect(limits).toHaveLength(2);
+    } finally {
+      await sim.dispose();
+    }
+  });
+
+  it.each([0, 123_456_789, 1_000_000_000])(
+    'replays %i ps once after host resume, until reset',
+    async (ps) => {
+      const { port1, port2 } = new MessageChannel();
+      const detach = attachScene3DCosimWorker(port2);
+      const maxVirtualTimePs = timePs(ps);
+      const client = await createScene3DCosimWorkerClient(port1, { ...options, maxVirtualTimePs });
+      const events: (number | undefined | Scene3DTimeLimitEvent)[] = [];
+      const expected = { nowPs: ps, maxVirtualTimePs };
+      client.onDidPoseFrame(({ simTimeMs }) => events.push(simTimeMs));
+      client.onDidReachTimeLimit((event) => events.push(event));
+      try {
+        await client.resume();
+        const replay: Scene3DTimeLimitEvent[] = [];
+        const sub = client.onDidReachTimeLimit((event) => replay.push(event));
+        expect(replay).toEqual([expected]);
+        const lateFrames: (number | undefined)[] = [];
+        client.onDidPoseFrame(({ simTimeMs }) => lateFrames.push(simTimeMs)).dispose();
+        expect(lateFrames).toEqual([ps / 1e9]);
+        await client.pause();
+        await client.step(200);
+        await client.resume();
+        expect(events).toEqual([ps / 1e9, expected]);
+        sub.dispose();
+        await client.reset();
+        const next: Scene3DTimeLimitEvent[] = [];
+        client.onDidReachTimeLimit((event) => next.push(event));
+        expect(next).toEqual([]);
+        await client.step(200);
+        expect(events).toEqual([ps / 1e9, expected, 0, ps / 1e9, expected]);
+        expect(next).toEqual([expected]);
+        expect(replay).toEqual([expected]);
+      } finally {
+        await client.dispose();
+        detach();
+        port1.close();
+        port2.close();
+      }
+    },
+  );
+
+  it('rejects invalid time limits before connecting', async () => {
+    const { port1, port2 } = new MessageChannel();
+    try {
+      for (const value of [-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+        await expect(
+          createScene3DCosimWorkerClient(port1, {
+            ...options,
+            maxVirtualTimePs: value as TimePs,
+          }),
+        ).rejects.toThrow(/maxVirtualTimePs/);
+      }
+    } finally {
+      port1.close();
+      port2.close();
+    }
+  });
+});
 
 describe('Scene3D RPC worker co-simulation', () => {
   let tempRoot = '';
@@ -535,7 +649,6 @@ device ResourceMcu(calib: bytes? default none) {
         },
         eeprom: {
           type: 'disk',
-          access: 'read-write',
           maxBytes: 1024,
           nullable: true,
           default: null,
@@ -722,11 +835,12 @@ device ResourceMcu(calib: bytes? default none) {
         eepromBytes: [1, 2, 3, 4],
       });
 
-      // Multi-step while paused advances simTimeMs deterministically
+      // An unset accuracy uses the 2 ms fast step even when stepMs is configured.
       await client.step(1);
-      expect(frames.at(-1)?.simTimeMs).toBeCloseTo(1, 6);
+      expect(frames.at(-1)?.simTimeMs).toBeCloseTo(2, 6);
       await client.step(5);
-      expect(frames.at(-1)?.simTimeMs).toBeCloseTo(6, 6);
+      const pausedEnd = 12;
+      expect(frames.at(-1)?.simTimeMs).toBeCloseTo(pausedEnd, 6);
 
       // Slow-motion vs normal resume/pause pacing
       client.setTimeScale(0.1);
@@ -740,7 +854,7 @@ device ResourceMcu(calib: bytes? default none) {
       await new Promise((r) => setTimeout(r, 80));
       await client.pause();
       const fastDelta = (frames.at(-1)?.simTimeMs ?? 0) - slowEnd;
-      const slowDelta = slowEnd - 6;
+      const slowDelta = slowEnd - pausedEnd;
       expect(slowDelta).toBeGreaterThanOrEqual(0);
       expect(fastDelta).toBeGreaterThan(slowDelta * 2);
 

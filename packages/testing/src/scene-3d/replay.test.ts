@@ -94,7 +94,7 @@ async function makeFixture(): Promise<{
   };
   const document: Scene3DDocument = {
     version: 2,
-    physics: { stepMs: 2, substeps: 1 },
+    physics: { accuracy: 'fast', stepMs: 1, substeps: 1 },
     dependencies: { [id]: { version: lock.version, integrity: lock.integrity } },
     instances: [
       {
@@ -177,6 +177,7 @@ describe('Scene3D replay recording, auto-dump, and replay HTTP server', () => {
       expect(emitted).toHaveLength(1);
       const bundle = parseScene3DReplayBundle(emitted[0]);
       expect(bundle.meta.outcome).toBe('failed');
+      expect(bundle.meta.stepMs).toBe(2);
       expect(bundle.meta.durationMs).toBe(8);
       expect(bundle.meta.failureMessage).toContain('Invariant "upright" failed');
       expect(bundle.frames.map((f) => f.simTimeMs)).toEqual([0, 2, 4, 6, 8]);

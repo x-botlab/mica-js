@@ -1,7 +1,8 @@
-import { toTimePs, type TimePs } from '@mica-js/core';
+import { MAX_TIME_PS, timePs, toTimePs, type TimePs } from '@mica-js/core';
 import { Emitter, type Event } from '@mica-js/core/lifecycle';
 import type { DeviceRegistry, VoltageReference } from '@mica-js/document/fused';
 import {
+  DEFAULT_SCENE_3D_PHYSICS_ACCURACY,
   resolveScene3DPhysics,
   type ResolvedScene3DGroundTexture,
   type Scene3DDocument,
@@ -48,8 +49,21 @@ export interface Scene3DPhysicsStepEvent {
   readonly stepSec: number;
 }
 
+export interface Scene3DTimeLimitEvent {
+  readonly nowPs: TimePs;
+  readonly maxVirtualTimePs: TimePs;
+}
+
+export function validateTimeLimit(limit: TimePs | undefined): void {
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 0 || limit > MAX_TIME_PS)) {
+    throw new RangeError(`maxVirtualTimePs must be an integer in [0, ${MAX_TIME_PS}] ps.`);
+  }
+}
+
 export interface Scene3DCoSimulationOptions {
   readonly document: Scene3DDocument;
+  /** Inclusive virtual time ceiling per run. Zero stops before the first advance. */
+  readonly maxVirtualTimePs?: TimePs | undefined;
   readonly registry: DeviceRegistry;
   readonly loadModule: (source: Uint8Array) => Promise<unknown>;
   readonly engine: PhysicsEngine;
@@ -71,22 +85,25 @@ export interface Scene3DCoSimulationOptions {
   readonly batchExecution?: boolean;
 }
 
-export interface Scene3DCoSimulation {
-  readonly runtime: HeadlessRuntime;
+export interface Scene3DCoSimulation<R = HeadlessRuntime> {
+  readonly runtime: R;
+  readonly stepMs: number;
   readonly world: PhysicsWorld;
   readonly bodyOrder: readonly Scene3DBodyRef[];
   readonly placements: ReadonlyMap<string, View3DPlacement>;
   readonly onDidPhysicsStep: Event<Scene3DPhysicsStepEvent>;
   readonly onDidPoseFrame: Event<PhysicsWorldPoseFrame>;
+  readonly onDidReachTimeLimit: Event<Scene3DTimeLimitEvent>;
+  readonly timeLimitReached: boolean;
   readonly onDidElectricalSnapshot: Event<Scene3DElectricalSnapshot>;
   readonly onDidSensorDebugSnapshot: Event<PhysicsSensorDebugSnapshot>;
   getModel(instanceId: string): RuntimeModelClient;
   applyExternalWrench(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry(enabled: boolean): void;
-  setElectricalProbe(enabled: boolean): void;
+  setElectricalProbe(enabled: boolean): void | Promise<void>;
   setSensorDebug(request: PhysicsSensorDebugRequest | undefined): void;
   readElectricalSnapshot(): Scene3DElectricalSnapshot;
-  step(): Promise<void>;
+  step(forceTelemetry?: boolean): Promise<void>;
   resume(): Promise<void>;
   pause(): void;
   reset(): Promise<void>;
@@ -113,14 +130,41 @@ function resolveBodyOrder(
   return indexed.map(({ ref }) => ref);
 }
 
-/**
- * Prepares and runs a deterministic electrical + rigid-body physics co-simulation session
- * for a `.scene3d` v2 document (RFC 0032).
- */
-export async function createScene3DCoSimulation(
+type ElectricalCoordinator = Pick<
+  HeadlessRuntime,
+  'onDidReportDiagnostic' | 'getModel' | 'readPinSamples' | 'step' | 'reset' | 'dispose'
+> & { refreshPins(): Promise<void> };
+
+export function resolveScene3DCoSimulationConfig(physics: Scene3DDocument['physics']) {
+  const precise = resolveScene3DPhysics(physics);
+  const fast = (physics?.accuracy ?? DEFAULT_SCENE_3D_PHYSICS_ACCURACY) === 'fast';
+  return { fast, config: fast ? { ...precise, stepMs: 2, substeps: 4 } : precise };
+}
+
+type CoordinatorFactory<R> = (
+  runtime: HeadlessRuntimeOptions,
+  world: PhysicsWorld,
+  placements: ReadonlyMap<string, View3DPlacement>,
+  seed: number,
+  probeEnabled: () => boolean,
+  fast: boolean,
+) => Promise<R | undefined>;
+
+/** Runs electrical + rigid-body physics co-simulation for a `.scene3d` v2 document (RFC 0032). */
+export function createScene3DCoSimulation(
   options: Scene3DCoSimulationOptions,
-): Promise<Scene3DCoSimulation> {
-  const config = resolveScene3DPhysics(options.document.physics);
+): Promise<Scene3DCoSimulation>;
+export function createScene3DCoSimulation<R extends ElectricalCoordinator>(
+  options: Scene3DCoSimulationOptions,
+  createCoordinator: CoordinatorFactory<R> | undefined,
+): Promise<Scene3DCoSimulation<HeadlessRuntime | R>>;
+export async function createScene3DCoSimulation<R extends ElectricalCoordinator>(
+  options: Scene3DCoSimulationOptions,
+  createCoordinator?: CoordinatorFactory<R>,
+): Promise<Scene3DCoSimulation<HeadlessRuntime | R>> {
+  const { maxVirtualTimePs } = options;
+  validateTimeLimit(maxVirtualTimePs);
+  const { fast, config } = resolveScene3DCoSimulationConfig(options.document.physics);
   let extractedSession: Awaited<ReturnType<typeof createView3DSession>> | undefined;
   let placements: ReadonlyMap<string, View3DPlacement>;
   if (options.placements !== undefined) {
@@ -171,7 +215,10 @@ export async function createScene3DCoSimulation(
     });
     const bodyOrder = resolveBodyOrder(world, placements);
 
+    const stepPs = toTimePs(config.stepMs, 'ms');
     const physicsStepEmitter = new Emitter<Scene3DPhysicsStepEvent>();
+    let stepIndex = 0;
+    const limitEmitter = new Emitter<Scene3DTimeLimitEvent>();
     const poseEmitter = new Emitter<PhysicsWorldPoseFrame>();
     const electricalEmitter = new Emitter<Scene3DElectricalSnapshot>();
     const sensorDebugEmitter = new Emitter<PhysicsSensorDebugSnapshot>();
@@ -184,8 +231,8 @@ export async function createScene3DCoSimulation(
     const faults: Scene3DElectricalFault[] = [];
     const faultKeys = new Set<string>();
     const queuedWrenches: { readonly wrench: PhysicsExternalWrench; stepsRemaining: number }[] = [];
-    let simTimeMs = 0;
-    let stepIndex = 0;
+    let nowPs = 0;
+    let timeLimitReached = false;
     let lastEmitAt = -Infinity;
     let lastElectricalEmitAt = -Infinity;
     let lastSensorDebugEmitAt = -Infinity;
@@ -215,12 +262,12 @@ export async function createScene3DCoSimulation(
       lastSensorDebugEmitAt = now;
       sensorDebugEmitter.fire({
         ...world.snapshotSensorDebug(sensorDebugRequest),
-        simTimeMs,
+        simTimeMs: nowPs / 1e9,
       });
     };
 
     const buildElectricalSnapshot = (): Scene3DElectricalSnapshot => ({
-      simTimeMs,
+      simTimeMs: nowPs / 1e9,
       pins: runtime.readPinSamples?.() ?? [],
       faults: [...faults],
     });
@@ -240,7 +287,7 @@ export async function createScene3DCoSimulation(
       emittedInStep = true;
       poseEmitter.fire({
         ...world.snapshotPoses(undefined, { includeDebug: debugTelemetry }),
-        simTimeMs,
+        simTimeMs: nowPs / 1e9,
       });
     };
 
@@ -248,13 +295,15 @@ export async function createScene3DCoSimulation(
       options.loadModelModule ??
       (async (files, path) => options.loadModule(await files.read(path)));
 
-    let runtime: HeadlessRuntime;
+    let runtime: HeadlessRuntime | R;
+    let parallel: R | undefined;
     try {
-      runtime = await createHeadlessRuntime({
+      const runtimeOptions: HeadlessRuntimeOptions = {
         document: assembled.document,
         registry: options.registry,
         loadModule: loadModelModule,
-        step: toTimePs(config.stepMs, 'ms'),
+        step: stepPs,
+        maxVirtualTimePs,
         ...(options.resolveResource === undefined
           ? {}
           : { resolveResource: options.resolveResource }),
@@ -283,10 +332,13 @@ export async function createScene3DCoSimulation(
               if (entry.stepsRemaining <= 0) queuedWrenches.splice(i, 1);
             }
             world.step(stepSec, config.substeps);
-            simTimeMs += stepSec * 1000;
-            emitPose(false);
-            if (electricalProbe) emitElectrical(false);
-            if (hasSensorDebug) emitSensorDebug(false);
+            nowPs += Math.round(stepSec * 1e12);
+            // The final snapshots must wait for electrical feedback and bypass throttling.
+            if (parallel === undefined && nowPs !== maxVirtualTimePs) {
+              emitPose(false);
+              if (electricalProbe) emitElectrical(false);
+              if (hasSensorDebug) emitSensorDebug(false);
+            }
           },
           afterSyncPhysics(simTime, stepSec) {
             stepIndex += 1;
@@ -301,8 +353,9 @@ export async function createScene3DCoSimulation(
             queuedWrenches.length = 0;
             faults.length = 0;
             faultKeys.clear();
-            simTimeMs = 0;
+            nowPs = 0;
             stepIndex = 0;
+            timeLimitReached = false;
             world.reset();
             emitPose(true);
             emitElectrical(true);
@@ -313,9 +366,21 @@ export async function createScene3DCoSimulation(
             world.dispose();
           },
         },
-      });
+      };
+      if (createCoordinator !== undefined) {
+        parallel = await createCoordinator(
+          runtimeOptions,
+          world,
+          placements,
+          options.simulationSeed ?? 0,
+          () => electricalProbe,
+          fast,
+        );
+      }
+      runtime = parallel ?? (await createHeadlessRuntime(runtimeOptions));
     } catch (cause) {
       physicsStepEmitter.dispose();
+      limitEmitter.dispose();
       sensorDebugEmitter.dispose();
       electricalEmitter.dispose();
       poseEmitter.dispose();
@@ -340,18 +405,76 @@ export async function createScene3DCoSimulation(
     extractedSession?.dispose();
     extractedSession = undefined;
 
+    const advance = async (forceTelemetry: boolean) => {
+      if (timeLimitReached) return;
+      const by =
+        maxVirtualTimePs === undefined
+          ? stepPs
+          : timePs(Math.min(stepPs, maxVirtualTimePs - nowPs));
+      emittedInStep = false;
+      if (by > 0) await runtime.step(by);
+      timeLimitReached = nowPs === maxVirtualTimePs;
+      const force = forceTelemetry || timeLimitReached;
+      if (!emittedInStep && (force || parallel !== undefined)) emitPose(force);
+      if (electricalProbe && (force || parallel !== undefined)) emitElectrical(force);
+      if (hasSensorDebug && (force || parallel !== undefined)) emitSensorDebug(force);
+      if (timeLimitReached && maxVirtualTimePs !== undefined) {
+        limitEmitter.fire({ nowPs: maxVirtualTimePs, maxVirtualTimePs });
+      }
+    };
+
+    // Compute the remaining budget only after earlier steps (including feedback) settle.
+    let tail = Promise.resolve();
+    const enqueue = (run: () => Promise<void>) => {
+      const next = tail.then(run);
+      tail = next.catch(() => undefined);
+      return next;
+    };
+    const step = (forceTelemetry = true) =>
+      maxVirtualTimePs === undefined
+        ? advance(forceTelemetry)
+        : enqueue(() => advance(forceTelemetry));
+
+    // Keep bounded continuous runs on the same feedback and final-frame path as manual steps.
+    let activeRun: object | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const pause = () => {
+      activeRun = undefined;
+      clearTimeout(timer);
+      if ('pause' in runtime) runtime.pause();
+    };
+    const pump = async (run: object) => {
+      try {
+        await step(false);
+      } catch (cause) {
+        if (activeRun === run) pause();
+        throw cause;
+      }
+      if (activeRun !== run) return;
+      if (timeLimitReached) {
+        activeRun = undefined;
+        return;
+      }
+      timer = setTimeout(() => void pump(run).catch(() => {}), 0);
+    };
+
     return {
       runtime,
+      stepMs: config.stepMs,
       world,
       bodyOrder,
       placements,
       onDidPhysicsStep: physicsStepEmitter.event,
       onDidPoseFrame: poseEmitter.event,
+      onDidReachTimeLimit: limitEmitter.event,
+      get timeLimitReached() {
+        return timeLimitReached;
+      },
       onDidElectricalSnapshot: electricalEmitter.event,
       onDidSensorDebugSnapshot: sensorDebugEmitter.event,
       getModel: (instanceId) => runtime.getModel(instanceId),
       applyExternalWrench(wrench) {
-        if (wrench.durationMs === undefined) {
+        if (wrench.upright || wrench.drag !== undefined || wrench.durationMs === undefined) {
           world.applyExternalWrench(wrench);
           return;
         }
@@ -365,6 +488,8 @@ export async function createScene3DCoSimulation(
         const next = Boolean(enabled);
         electricalProbe = next;
         if (next) {
+          if (parallel !== undefined)
+            return parallel.refreshPins().then(() => emitElectrical(true));
           emitElectrical(true);
         }
       },
@@ -376,24 +501,32 @@ export async function createScene3DCoSimulation(
         }
       },
       readElectricalSnapshot: buildElectricalSnapshot,
-      async step() {
-        emittedInStep = false;
-        await runtime.step();
-        if (!emittedInStep) emitPose(true);
-        if (electricalProbe) emitElectrical(true);
-        if (hasSensorDebug) emitSensorDebug(true);
+      step,
+      async resume() {
+        if (maxVirtualTimePs === undefined) {
+          return 'resume' in runtime ? runtime.resume() : runtime.step();
+        }
+        if (activeRun !== undefined || timeLimitReached) return;
+        activeRun = {};
+        await pump(activeRun);
       },
-      resume: () => runtime.resume(),
-      pause: () => runtime.pause(),
-      async reset() {
-        await runtime.reset();
+      pause,
+      reset() {
+        if (maxVirtualTimePs === undefined) return runtime.reset();
+        pause();
+        return enqueue(() => runtime.reset());
       },
       async dispose() {
+        if (maxVirtualTimePs !== undefined) {
+          pause();
+          await tail;
+        }
         diagSub.dispose();
         try {
           await runtime.dispose();
         } finally {
           physicsStepEmitter.dispose();
+          limitEmitter.dispose();
           sensorDebugEmitter.dispose();
           electricalEmitter.dispose();
           poseEmitter.dispose();

@@ -32,6 +32,30 @@ function fixture(status: FusedSessionStatus = 'running') {
 }
 
 describe('fused simulation control', () => {
+  it('refreshes the toolbar on threshold changes, not on every tick', () => {
+    const bench = fixture();
+    const changed = vi.fn();
+    const control = createSimulationControl(changed);
+    const tick = (ps: number) =>
+      bench.setState({
+        status: ps === 100 ? 'paused' : 'running',
+        simTime: timePs(ps),
+        maxVirtualTimePs: timePs(100),
+      });
+    tick(0);
+    control.attach(bench.runtime);
+    tick(89);
+    expect(control.timeLimit?.phase).toBe('normal');
+    tick(90);
+    tick(99);
+    expect(control.timeLimit?.phase).toBe('near');
+    tick(100);
+    expect(control.timeLimit?.phase).toBe('reached');
+    expect(changed).toHaveBeenCalledTimes(3);
+    control.dispose();
+    bench.dispose();
+  });
+
   it('restarts the mounted session from the captured bytes', async () => {
     const bench = fixture('paused');
     const changes: Array<FusedSessionStatus | undefined> = [];

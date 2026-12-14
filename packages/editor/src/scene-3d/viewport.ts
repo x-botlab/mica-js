@@ -2,20 +2,14 @@ import {
   ArrowHelper,
   Box3,
   Box3Helper,
-  Color,
-  DirectionalLight,
   DoubleSide,
-  GridHelper,
   Group,
-  HemisphereLight,
   MOUSE,
   Mesh,
   MeshBasicMaterial,
-  NeutralToneMapping,
   Object3D,
   PerspectiveCamera,
   Plane,
-  PMREMGenerator,
   Quaternion,
   Raycaster,
   RingGeometry,
@@ -26,11 +20,13 @@ import {
   WebGLRenderer,
 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { setupSceneLighting } from './lighting';
 import { createGroundPlaneController } from './ground-plane';
+import { createNebula } from './nebula';
 import {
   isClosingPathSnap,
+  maintainOrbitDistance,
   sameConnections,
   sameContact,
   snapPathCursorPoint,
@@ -52,7 +48,7 @@ import type {
 } from '@mica-js/sdk/view3d';
 import { applyPose, readPose, type RenderScene, type Scene3DLiveControl } from './render-scene';
 import { poseInFrame } from './editing';
-import { stepKnobDetent, stepKnobDrag } from './controls';
+import { beginWrenchGesture, stepKnobDetent, stepKnobDrag } from './controls';
 import { findPlacement, type PlacementKind } from './placement';
 import {
   buildSurfaceSnapTargets,
@@ -129,32 +125,21 @@ export function createViewport(
     onRenderFrame?(nowMs: number): void;
   },
 ) {
-  const background = getComputedStyle(host).getPropertyValue('--mica-canvas-background').trim();
-  const grid = getComputedStyle(host).getPropertyValue('--mica-canvas-grid').trim();
   const accent = getComputedStyle(host).getPropertyValue('--mica-canvas-selection').trim();
   const renderer = new WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-  renderer.setClearColor(new Color(background || '#151515'));
-  renderer.toneMapping = NeutralToneMapping;
-  renderer.toneMappingExposure = 1.0;
   const canvas = renderer.domElement;
   canvas.setAttribute('aria-label', '3D 场景');
   canvas.tabIndex = -1;
   host.append(canvas);
 
   const scene = new Scene();
-  const pmrem = new PMREMGenerator(renderer);
-  const roomEnv = new RoomEnvironment();
-  const envTarget = pmrem.fromScene(roomEnv, 0.04);
-  roomEnv.dispose();
-  scene.environment = envTarget.texture;
-  scene.environmentIntensity = 0.45;
+  const lighting = setupSceneLighting(scene, renderer);
   const camera = new PerspectiveCamera(42, 1, 0.5, 50_000);
-  const floor = new GridHelper(1000, 100, grid || '#303030', grid || '#303030');
+  const nebula = createNebula();
+  const { sky, floor } = nebula;
   floor.position.y = -0.05;
-  const light = new DirectionalLight(0xffffff, 1.35);
-  light.position.set(140, 200, 180);
-  scene.add(floor, new HemisphereLight(0xf5f8ff, 0x6b778d, 0.85), light);
+  scene.add(sky, floor);
 
   const orbit = new OrbitControls(camera, canvas);
   orbit.mouseButtons = { LEFT: null, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.ROTATE };
@@ -165,6 +150,9 @@ export function createViewport(
   scene.add(handles.getHelper());
   const highlight = new Box3Helper(new Box3(), accent || '#eeeeee');
   scene.add(highlight);
+  const uprightBox = new Box3Helper(new Box3(), 0x4ade80);
+  const uprightArrow = new ArrowHelper(new Vector3(0, 1, 0), undefined, 32, 0x4ade80, 10, 7);
+  scene.add(uprightBox, uprightArrow);
   const wiring = new WiringLayer(invalidate);
   scene.add(wiring.root);
   const pathsLayer = new ScenePathsLayer();
@@ -176,6 +164,12 @@ export function createViewport(
   if ('depthTest' in wrenchArrow.line.material) wrenchArrow.line.material.depthTest = false;
   if ('depthTest' in wrenchArrow.cone.material) wrenchArrow.cone.material.depthTest = false;
   scene.add(wrenchArrow);
+  const touchRing = document.createElement('div');
+  touchRing.className = 'mica-scene3d-grab';
+  function positionTouchRing(event: PointerEvent) {
+    touchRing.style.left = `${event.offsetX}px`;
+    touchRing.style.top = `${event.offsetY}px`;
+  }
 
   const snapMarker = new Group();
   snapMarker.visible = false;
@@ -215,7 +209,7 @@ export function createViewport(
   let debugVersion = -1;
   let debugConnections: readonly Scene3DConnection[] | undefined;
   let selection: string | undefined;
-  let tool: Scene3DTool = 'select';
+  let tool: Scene3DTool | undefined = 'select';
   let view: Scene3DCamera = 'perspective';
   let frame = 0;
   let lastDrawTime = 0;
@@ -283,7 +277,7 @@ export function createViewport(
       }
     | undefined;
   let lastSensorDebug: PhysicsSensorDebugSnapshot | undefined;
-  let runInteraction = false;
+  let runInteraction: 'push' | 'upright' | false = false;
   let probeMode = false;
   let controlsEnabled = false;
   let hoveredControl:
@@ -304,13 +298,13 @@ export function createViewport(
         readonly instanceId: string;
         readonly bodyId: string;
         readonly bodyGroup: Object3D;
+        readonly gesture: ReturnType<typeof beginWrenchGesture>;
         readonly localPointMm: readonly [number, number, number];
         readonly plane: Plane;
         readonly screenStart: Vector2;
         readonly targetWorld: Vector3;
         readonly rayDirection: Vector3;
         readonly pointerId: number;
-        moved: boolean;
       }
     | undefined;
   let hovered: Scene3DContactEndpoint | undefined;
@@ -395,8 +389,17 @@ export function createViewport(
     } else {
       highlight.visible = false;
     }
+    const righting = lastPhysicsDebug?.frame?.rightingInstanceId;
+    uprightBox.visible = uprightArrow.visible =
+      righting !== undefined &&
+      displayed !== undefined &&
+      !displayed.instanceBoundingBox(righting, uprightBox.box, true).isEmpty();
+    if (uprightBox.visible) {
+      uprightBox.box.getCenter(uprightArrow.position);
+      uprightArrow.position.y = uprightBox.box.max.y;
+    }
     if (ghost !== undefined) updatePlacement();
-    if (wrenchDrag !== undefined && wrenchDrag.moved && actions.applyWrench !== undefined) {
+    if (wrenchDrag?.gesture.moved) {
       const anchorWorld = new Vector3(...wrenchDrag.localPointMm).applyMatrix4(
         wrenchDrag.bodyGroup.matrixWorld,
       );
@@ -408,14 +411,6 @@ export function createViewport(
         wrenchArrow.position.copy(anchorWorld);
         wrenchArrow.setDirection(dir);
         wrenchArrow.setLength(Math.min(90, dist), 8, 5);
-        const forceMag = Math.min(8.0, dist * 0.045);
-        actions.applyWrench({
-          instanceId: wrenchDrag.instanceId,
-          bodyId: wrenchDrag.bodyId,
-          forceN: [dir.x * forceMag, dir.y * forceMag, dir.z * forceMag],
-          localPointMm: wrenchDrag.localPointMm,
-          durationMs: 30,
-        });
       } else {
         wrenchArrow.visible = false;
       }
@@ -426,7 +421,7 @@ export function createViewport(
     const wiresActive = wiring.update(dtSec, camera.quaternion, true);
     renderer.render(scene, camera);
     actions.onRenderFrame?.(now);
-    if (wiresActive || wrenchDrag?.moved) {
+    if (wiresActive) {
       frame = requestAnimationFrame(draw);
     }
   }
@@ -443,6 +438,7 @@ export function createViewport(
   ) {
     const swapped = next !== displayed;
     const rebuilt = swapped || structureVersion !== displayedVersion;
+    if (rebuilt) endWrenchDrag();
     if (swapped) {
       handles.detach();
       displayed?.root.removeFromParent();
@@ -526,18 +522,12 @@ export function createViewport(
     overlay?.setSensorDebug(snapshot);
     invalidate();
   }
-  function setRunInteraction(enabled: boolean) {
-    if (runInteraction === enabled) return;
-    runInteraction = enabled;
-    if (!enabled && wrenchDrag !== undefined) {
-      if (canvas.hasPointerCapture(wrenchDrag.pointerId)) {
-        canvas.releasePointerCapture(wrenchDrag.pointerId);
-      }
-      wrenchDrag = undefined;
-      wrenchArrow.visible = false;
-      orbit.enabled = true;
-    }
-    if (enabled) {
+  function setRunInteraction(mode: 'push' | 'upright' | false) {
+    if (runInteraction === mode) return;
+    runInteraction = mode;
+    clickStart = undefined;
+    endWrenchDrag();
+    if (mode) {
       clearHoveredControl();
       clearSnapFeedback();
     }
@@ -920,8 +910,9 @@ export function createViewport(
     actions.preview(hit?.kind);
     return hit?.pose;
   }
-  function setSelection(id: string | undefined, mode: Scene3DTool) {
+  function setSelection(id: string | undefined, mode: Scene3DTool | undefined) {
     if (selection === id && tool === mode) return;
+    if (mode === undefined) cancelPointer();
     selection = id;
     tool = mode;
     overlay?.setSelectedInstance(id);
@@ -1073,7 +1064,7 @@ export function createViewport(
     invalidate();
   }
   function orient(distance: number) {
-    const direction = view === 'top' ? new Vector3(0, 1, 0.00001) : new Vector3(1, 0.82, 1);
+    const direction = view === 'top' ? new Vector3(0, 1, 0.00001) : new Vector3(1, 0.27, 1);
     camera.position.copy(orbit.target).addScaledVector(direction.normalize(), distance);
     orbit.update();
     invalidate();
@@ -1125,7 +1116,10 @@ export function createViewport(
   const resize = new ResizeObserver(resizeViewport);
   resize.observe(host);
   resizeViewport();
-  orbit.addEventListener('change', invalidate);
+  orbit.addEventListener('change', () => {
+    maintainOrbitDistance(orbit);
+    invalidate();
+  });
   handles.addEventListener('change', invalidate);
   handles.addEventListener('mouseDown', () => {
     if (handles.object === undefined) return;
@@ -1170,10 +1164,25 @@ export function createViewport(
     dragContext = undefined;
   });
 
+  // Re-enable OrbitControls before its pointerdown listener handles the second finger.
+  function handOffPinch(event: PointerEvent) {
+    if (runInteraction && event.pointerType === 'touch' && !event.isPrimary) {
+      clickStart = undefined;
+      if (touchRing.isConnected) endWrenchDrag();
+    }
+  }
+  function preventGrabMenu(event: MouseEvent) {
+    if (touchRing.isConnected) event.preventDefault();
+  }
   function pointerDown(event: PointerEvent) {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || tool === undefined || wrenchDrag !== undefined) return;
+    if (runInteraction && event.pointerType === 'touch' && !event.isPrimary) return;
     canvas.focus({ preventScroll: true });
-    if (runInteraction && displayed !== undefined && actions.applyWrench !== undefined) {
+    if (runInteraction === 'upright') {
+      clickStart = new Vector2(event.clientX, event.clientY);
+      return;
+    }
+    if (runInteraction === 'push' && displayed !== undefined && actions.applyWrench !== undefined) {
       const point = new Vector2(event.clientX, event.clientY);
       pointRay(point);
       const hit = picks.intersectObject(displayed.root, true)[0];
@@ -1183,10 +1192,23 @@ export function createViewport(
         body === undefined ? undefined : displayed.frame(body.instanceId, body.bodyId);
       if (hit !== undefined && body !== undefined && bodyGroup !== undefined) {
         const localPoint = hit.point.clone().applyMatrix4(bodyGroup.matrixWorld.clone().invert());
+        const touch = event.pointerType === 'touch';
+        const gesture = beginWrenchGesture(touch, event.shiftKey, () => {
+          touchRing.dataset.mode = 'point';
+          wrenchArrow.setColor(0xfb923c);
+          navigator.vibrate?.(12);
+        });
+        wrenchArrow.setColor(gesture.mode === 'point' ? 0xfb923c : 0x38bdf8);
+        if (touch) {
+          positionTouchRing(event);
+          touchRing.dataset.mode = gesture.mode;
+          host.append(touchRing);
+        }
         wrenchDrag = {
           instanceId: body.instanceId,
           bodyId: body.bodyId,
           bodyGroup,
+          gesture,
           localPointMm: [localPoint.x, localPoint.y, localPoint.z],
           plane: new Plane().setFromNormalAndCoplanarPoint(
             camera.getWorldDirection(new Vector3()),
@@ -1196,7 +1218,6 @@ export function createViewport(
           targetWorld: hit.point.clone(),
           rayDirection: picks.ray.direction.clone(),
           pointerId: event.pointerId,
-          moved: false,
         };
         orbit.enabled = false;
         canvas.setPointerCapture(event.pointerId);
@@ -1339,13 +1360,10 @@ export function createViewport(
       dragContext = undefined;
     }
     if (wrenchDrag !== undefined) {
+      if (event.pointerId !== wrenchDrag.pointerId) return;
       const drag = wrenchDrag;
-      wrenchDrag = undefined;
-      wrenchArrow.visible = false;
-      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
-      orbit.enabled = true;
-      clickStart = undefined;
-      if (!drag.moved && actions.applyWrench !== undefined) {
+      endWrenchDrag();
+      if (drag.gesture.tap && actions.applyWrench !== undefined) {
         const dir = drag.rayDirection;
         actions.applyWrench({
           instanceId: drag.instanceId,
@@ -1397,10 +1415,18 @@ export function createViewport(
       dragging ||
       start === undefined ||
       displayed === undefined ||
-      start.distanceToSquared(new Vector2(event.clientX, event.clientY)) > 16
+      start.distanceToSquared(new Vector2(event.clientX, event.clientY)) >
+        (runInteraction === 'upright' && event.pointerType === 'touch' ? 64 : 16)
     )
       return;
     const point = new Vector2(event.clientX, event.clientY);
+    if (runInteraction === 'upright') {
+      pointRay(point);
+      const hit = picks.intersectObject(displayed.root, true)[0];
+      const body = hit && displayed.pickBody(hit.object, { dynamicOnly: true });
+      if (body) actions.applyWrench?.({ ...body, upright: true });
+      return;
+    }
     if (ghost !== undefined) {
       pointer = point;
       freePlacement = event.altKey;
@@ -1435,6 +1461,8 @@ export function createViewport(
           if (!sameContact(hit.endpoint, pending)) finishWire(hit.endpoint);
           return;
         }
+        // A touch tap can land without any preceding pointermove.
+        pointer = point;
         commitCorner();
         return;
       }
@@ -1479,6 +1507,7 @@ export function createViewport(
     actions.select(undefined);
   }
   function pointerMove(event: PointerEvent) {
+    if (wrenchDrag !== undefined && event.pointerId !== wrenchDrag.pointerId) return;
     pointer = new Vector2(event.clientX, event.clientY);
     if (event.shiftKey !== snapShiftHeld) {
       snapShiftHeld = event.shiftKey;
@@ -1524,12 +1553,20 @@ export function createViewport(
       return;
     }
     if (wrenchDrag !== undefined) {
-      if (!wrenchDrag.moved && pointer.distanceToSquared(wrenchDrag.screenStart) > 16) {
-        wrenchDrag.moved = true;
-      }
+      wrenchDrag.gesture.move(pointer.distanceToSquared(wrenchDrag.screenStart));
+      if (!wrenchDrag.gesture.moved) return;
+      if (event.pointerType === 'touch') positionTouchRing(event);
       pointRay(pointer);
       const hitPoint = picks.ray.intersectPlane(wrenchDrag.plane, new Vector3());
-      if (hitPoint !== null) wrenchDrag.targetWorld.copy(hitPoint);
+      if (hitPoint !== null) {
+        wrenchDrag.targetWorld.copy(hitPoint);
+        actions.applyWrench?.({
+          instanceId: wrenchDrag.instanceId,
+          bodyId: wrenchDrag.bodyId,
+          localPointMm: wrenchDrag.localPointMm,
+          drag: { mode: wrenchDrag.gesture.mode, targetMm: hitPoint.toArray() },
+        });
+      }
       invalidate();
       return;
     }
@@ -1734,7 +1771,24 @@ export function createViewport(
     if (tool === 'path' && !pathsRunning) refreshPathDraft();
     if (ghost !== undefined) invalidate();
   }
-  function cancelPointer() {
+  function endWrenchDrag() {
+    const drag = wrenchDrag;
+    if (drag === undefined) return;
+    wrenchDrag = undefined;
+    drag.gesture.dispose();
+    touchRing.remove();
+    wrenchArrow.visible = false;
+    orbit.enabled = true;
+    if (canvas.hasPointerCapture(drag.pointerId)) canvas.releasePointerCapture(drag.pointerId);
+    if (drag.gesture.moved) {
+      actions.applyWrench?.({ instanceId: drag.instanceId, bodyId: drag.bodyId, drag: null });
+    }
+    invalidate();
+  }
+  function lostCapture(event: PointerEvent) {
+    if (event.pointerId === wrenchDrag?.pointerId) endWrenchDrag();
+  }
+  function cancelPointer(event?: PointerEvent) {
     clickStart = undefined;
     if (controlDrag !== undefined) {
       const drag = controlDrag;
@@ -1747,12 +1801,7 @@ export function createViewport(
       return;
     }
     if (wrenchDrag !== undefined) {
-      const drag = wrenchDrag;
-      wrenchDrag = undefined;
-      wrenchArrow.visible = false;
-      orbit.enabled = true;
-      if (canvas.hasPointerCapture(drag.pointerId)) canvas.releasePointerCapture(drag.pointerId);
-      invalidate();
+      if (event === undefined || event.pointerId === wrenchDrag.pointerId) endWrenchDrag();
       return;
     }
     if (handleDrag !== undefined) {
@@ -1791,11 +1840,15 @@ export function createViewport(
       applyPose(handles.object, startPose);
     handles.pointerUp(null);
   }
+  canvas.addEventListener('pointerdown', handOffPinch, true);
+  canvas.addEventListener('contextmenu', preventGrabMenu);
   canvas.addEventListener('pointerdown', pointerDown);
   canvas.addEventListener('pointerup', pointerUp);
   canvas.addEventListener('pointermove', pointerMove);
   canvas.addEventListener('pointerleave', pointerLeave);
   canvas.addEventListener('pointercancel', cancelPointer);
+  canvas.addEventListener('lostpointercapture', lostCapture);
+  window.addEventListener('blur', endWrenchDrag);
   canvas.addEventListener('dblclick', doubleClick);
   canvas.addEventListener('wheel', wheelControl, { capture: true, passive: false });
   orient(180);
@@ -1830,8 +1883,13 @@ export function createViewport(
     cancelPathDraft,
     finishPathDraft,
     dispose() {
+      endWrenchDrag();
+      canvas.removeEventListener('lostpointercapture', lostCapture);
+      window.removeEventListener('blur', endWrenchDrag);
       cancelAnimationFrame(frame);
       resize.disconnect();
+      canvas.removeEventListener('pointerdown', handOffPinch, true);
+      canvas.removeEventListener('contextmenu', preventGrabMenu);
       canvas.removeEventListener('pointerdown', pointerDown);
       canvas.removeEventListener('pointerup', pointerUp);
       canvas.removeEventListener('pointermove', pointerMove);
@@ -1847,8 +1905,10 @@ export function createViewport(
       handles.dispose();
       orbit.dispose();
       groundPlane.dispose();
-      floor.dispose();
+      nebula.dispose();
       highlight.dispose();
+      uprightBox.dispose();
+      uprightArrow.dispose();
       wrenchArrow.dispose();
       snapRing.geometry.dispose();
       snapRing.material.dispose();
@@ -1856,8 +1916,7 @@ export function createViewport(
       overlay?.dispose();
       wiring.dispose();
       pathsLayer.dispose();
-      envTarget.dispose();
-      pmrem.dispose();
+      lighting.dispose();
       renderer.dispose();
       canvas.remove();
     },

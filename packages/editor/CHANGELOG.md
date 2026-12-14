@@ -1,5 +1,61 @@
 # @mica-js/editor
 
+## 0.20.2
+
+### Patch Changes
+
+- @mica-js/simulator@2.20.1
+  - @mica-js/sdk@0.22.1
+
+## 0.20.1
+
+### Patch Changes
+
+- Updated dependencies [c4f9b68]
+  - @mica-js/simulator@2.20.0
+  - @mica-js/sdk@0.22.0
+
+## 0.20.0
+
+### Minor Changes
+
+- a5c2ad7: 支持为 2D 融合仿真和 3D MuJoCo 联合仿真设置虚拟时间上限。宿主可按当前文档为每轮仿真指定上限。工作台在临近上限时提示，到限后停止推进、保留结果并通知宿主。
+- 2eea27a: 3D 联合仿真支持多电气分区并行执行。场景可通过 `physics.accuracy` 选择 `fast`（默认）或 `precise`。工作台和物理接口支持稳定拖拽、触屏按点施力与一键扶正。
+- 2eea27a: 2D 和 3D 工作台新增情境操作指南与动画演示。3D 工作台支持导出 WebP 场景封面，新增星云天空盒、无限工程网格、毛玻璃浮层和仿真切换动画。优化窄屏工具栏、移动端面板和属性编辑，修复近距离导航变慢的问题，并在跟随模式下禁用编辑工具。
+- 2eea27a: 破坏性变更：移除 `disk` 属性的 `access` 字段。请从器件清单中删除该字段，将镜像引用改为 `{ mode: "deviceData", path }`，并由宿主提供读写接口。`format` 默认为 `raw`，设为 `fat32` 可管理盘内文件。工作台支持从资产库选择镜像和整盘导出 ZIP。
+
+### Patch Changes
+
+- Updated dependencies [a5c2ad7]
+- Updated dependencies [2eea27a]
+- Updated dependencies [2eea27a]
+- Updated dependencies [2eea27a]
+- Updated dependencies [2eea27a]
+- Updated dependencies [2eea27a]
+  - @mica-js/sdk@0.21.0
+  - @mica-js/document@0.10.0
+  - @mica-js/simulator@2.19.4
+  - @mica-js/widget@0.6.6
+
+## 0.19.3
+
+### Patch Changes
+
+- 9aa3161: 发布 `@mica-js/document/scene-3d` 的物理配置解析与路径采样 API，并同步更新 3D 编辑器和 MuJoCo Worker 对文档包的精确依赖，修复消费端 ESM 导入及生产构建的缺失导出错误。
+- Updated dependencies [9aa3161]
+  - @mica-js/document@0.9.0
+  - @mica-js/sdk@0.20.3
+  - @mica-js/simulator@2.19.3
+  - @mica-js/widget@0.6.5
+
+## 0.19.2
+
+### Patch Changes
+
+- Updated dependencies [dded17c]
+  - @mica-js/simulator@2.19.2
+  - @mica-js/sdk@0.20.2
+
 ## 0.19.1
 
 ### Patch Changes

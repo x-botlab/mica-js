@@ -1,3 +1,4 @@
+import { timePs, type TimePs } from '@mica-js/core';
 import { Emitter } from '@mica-js/core/lifecycle';
 import { createRpc, defineRpcService } from '@mica-js/core/rpc';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -208,6 +209,9 @@ function createFakeAudioWorklet() {
 async function createTestHarness(
   options: {
     readonly withRunReset?: boolean;
+    readonly limits?: (
+      scene: Scene3DDocument,
+    ) => Pick<Scene3DRun, 'maxVirtualTimePs' | 'onDidReachTimeLimit'>;
     readonly failStartAttempts?: number;
     readonly readOnly?: boolean;
   } = {},
@@ -296,7 +300,7 @@ async function createTestHarness(
       context: audioCtx as unknown as AudioContext,
       getAudioWorklet: fakeWorklet.getAudioWorklet,
     },
-    startRun: async (): Promise<Scene3DRun> => {
+    startRun: async (scene): Promise<Scene3DRun> => {
       if (remainingStartFailures > 0) {
         remainingStartFailures -= 1;
         throw new Error('simulated startRun failure');
@@ -310,6 +314,7 @@ async function createTestHarness(
       runs.push({ pause, resume, step, setTimeScale, reset, dispose });
       return {
         getModel: () => undefined,
+        ...options.limits?.(scene),
         pause,
         resume,
         step,
@@ -506,8 +511,13 @@ describe('Scene3DWorkbench regression suite', () => {
 
     const failures: string[] = [];
     const diagSub = workbench.onDidFailOperation((f) => failures.push(f.operation));
+    const phases = new Set<string>();
+    const sub = workbench.onDidChangeState(({ simulationTransition }) => {
+      if (simulationTransition) phases.add(simulationTransition);
+    });
 
     await workbench.executeCommand('simulation.start');
+    expect(workbench.getState().simulationTransition).toBeUndefined();
     expect(workbench.getState().mode).toBe('run');
     expect(initAudios.length).toBeGreaterThanOrEqual(2);
     expect(runs).toHaveLength(1);
@@ -543,14 +553,19 @@ describe('Scene3DWorkbench regression suite', () => {
     workbench.audio.setMuted(false);
     expect(workbench.getState().muted).toBe(false);
 
+    expect([...phases]).toEqual(['starting']);
     // Resettable restart reuses existing run without recreating it
     await workbench.executeCommand('simulation.restart');
+    expect([...phases]).toEqual(['starting', 'restarting']);
     expect(runs).toHaveLength(1);
     expect(runs[0]!.reset).toHaveBeenCalledOnce();
     expect(workbench.getState().paused).toBe(false);
 
     // Stop exits run mode and disposes run
     await workbench.executeCommand('simulation.stop');
+    expect([...phases]).toEqual(['starting', 'restarting', 'stopping']);
+    expect(workbench.getState().simulationTransition).toBeUndefined();
+    sub.dispose();
     expect(workbench.getState().mode).toBe('edit');
     expect(runs[0]!.dispose).toHaveBeenCalledOnce();
 
@@ -610,6 +625,42 @@ describe('Scene3DWorkbench regression suite', () => {
     expect(docListeners.get('pointerdown')?.size ?? 0).toBe(0);
   });
 
+  it('keeps results mounted at the limit and asks the host again on restart', async () => {
+    const reached = new Emitter<{ nowPs: TimePs; maxVirtualTimePs: TimePs }>();
+    const cap = timePs(17);
+    const { workbench, runs, fakeWorklet } = await createTestHarness({
+      withRunReset: true,
+      limits: (scene) => {
+        expect(scene.instances.map((i) => i.device)).toContain('demo:board');
+        return {
+          maxVirtualTimePs: runs.length === 1 ? cap : undefined,
+          onDidReachTimeLimit: reached.event,
+        };
+      },
+    });
+    cleanups.push(() => {
+      workbench.dispose();
+      reached.dispose();
+      fakeWorklet.dispose();
+    });
+    await workbench.executeCommand('simulation.start');
+    reached.fire({ nowPs: cap, maxVirtualTimePs: cap });
+    expect(workbench.getState()).toMatchObject({
+      mode: 'run',
+      paused: true,
+      timeLimit: { phase: 'reached' },
+    });
+    await workbench.executeCommand('simulation.resume');
+    await workbench.executeCommand('simulation.step', { steps: 2 });
+    expect(runs[0]!.resume).not.toHaveBeenCalled();
+    expect(runs[0]!.step).not.toHaveBeenCalled();
+    expect(runs[0]!.dispose).not.toHaveBeenCalled();
+    await workbench.executeCommand('simulation.restart');
+    expect(runs).toHaveLength(2);
+    expect(workbench.getState().timeLimit).toBeUndefined();
+    expect(workbench.getState().paused).toBe(false);
+  });
+
   it('recovers cleanly from failed startRun and cleans up listeners on startup error', async () => {
     const { workbench, runs, fakeWorklet, document, registry, docListeners } =
       await createTestHarness({ failStartAttempts: 1 });
@@ -623,6 +674,7 @@ describe('Scene3DWorkbench regression suite', () => {
     );
     expect(workbench.getState().mode).toBe('edit');
     expect(workbench.getState().busy).toBe(false);
+    expect(workbench.getState().simulationTransition).toBeUndefined();
     expect(workbench.audio.state).toBe('suspended');
     expect(runs).toHaveLength(0);
 

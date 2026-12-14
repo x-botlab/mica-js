@@ -21,6 +21,7 @@ export const OP_BR_IF = 0x0d;
 export const OP_BR_TABLE = 0x0e;
 export const OP_RETURN = 0x0f;
 export const OP_CALL = 0x10;
+export const OP_CALL_INDIRECT = 0x11;
 export const OP_DROP = 0x1a;
 export const OP_SELECT = 0x1b;
 
@@ -38,6 +39,7 @@ export const OP_I32_STORE16 = 0x3b;
 export const OP_F64_STORE = 0x39;
 
 export const OP_I32_CONST = 0x41;
+export const OP_I64_CONST = 0x42;
 export const OP_F64_CONST = 0x44;
 
 export const OP_I32_EQZ = 0x45;
@@ -51,6 +53,7 @@ export const OP_I32_LE_S = 0x4c;
 export const OP_I32_LE_U = 0x4d;
 export const OP_I32_GE_S = 0x4e;
 export const OP_I32_GE_U = 0x4f;
+export const OP_I64_NE = 0x52;
 
 export const OP_F64_EQ = 0x61;
 export const OP_F64_NE = 0x62;
@@ -87,8 +90,11 @@ export const OP_I32_TRUNC_F64_S = 0xaa;
 export const OP_I32_TRUNC_F64_U = 0xab;
 export const OP_F64_CONVERT_I32_S = 0xb7;
 export const OP_F64_CONVERT_I32_U = 0xb8;
+export const OP_I64_REINTERPRET_F64 = 0xbd;
 
 export const OP_FC_PREFIX = 0xfc;
+export const OP_I32_TRUNC_SAT_F64_S = 0x02;
+export const OP_I32_TRUNC_SAT_F64_U = 0x03;
 export const OP_I64_TRUNC_SAT_F64_S = 0x06;
 export const OP_I64_TRUNC_SAT_F64_U = 0x07;
 
@@ -97,6 +103,9 @@ export type ValType = typeof VAL_I32 | typeof VAL_I64 | typeof VAL_F32 | typeof 
 const f64ScratchBuf = new ArrayBuffer(8);
 const f64ScratchView = new DataView(f64ScratchBuf);
 const f64ScratchBytes = new Uint8Array(f64ScratchBuf);
+const NEG_ZERO_LEB128 = new Uint8Array([
+  0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f,
+]);
 
 /** Growable byte buffer with fast LEB128 and IEEE-754 f64 encoding. */
 export class ByteWriter {
@@ -171,6 +180,11 @@ export class ByteWriter {
     this.s32(value | 0);
   }
 
+  i64ConstNegZeroBits(): void {
+    this.u8(OP_I64_CONST);
+    this.bytes(NEG_ZERO_LEB128);
+  }
+
   f64Const(value: number): void {
     this.u8(OP_F64_CONST);
     this.f64(value);
@@ -186,8 +200,28 @@ export class ByteWriter {
     this.memArg(alignLog2, offset);
   }
 
+  i32Load8U(offset = 0, alignLog2 = 0): void {
+    this.u8(OP_I32_LOAD8_U);
+    this.memArg(alignLog2, offset);
+  }
+
+  i32Load16U(offset = 0, alignLog2 = 0): void {
+    this.u8(OP_I32_LOAD16_U);
+    this.memArg(alignLog2, offset);
+  }
+
   i32Store(offset = 0, alignLog2 = 2): void {
     this.u8(OP_I32_STORE);
+    this.memArg(alignLog2, offset);
+  }
+
+  i32Store8(offset = 0, alignLog2 = 0): void {
+    this.u8(OP_I32_STORE8);
+    this.memArg(alignLog2, offset);
+  }
+
+  i32Store16(offset = 0, alignLog2 = 0): void {
+    this.u8(OP_I32_STORE16);
     this.memArg(alignLog2, offset);
   }
 
@@ -232,11 +266,25 @@ interface DefinedFunc {
   readonly body: ByteWriter;
 }
 
-interface ImportEntry {
-  readonly module: string;
-  readonly name: string;
-  readonly typeIndex: number;
-}
+type ImportEntry =
+  | {
+      readonly kind: 0x00;
+      readonly module: string;
+      readonly name: string;
+      readonly typeIndex: number;
+    }
+  | {
+      readonly kind: 0x01;
+      readonly module: string;
+      readonly name: string;
+      readonly minElements: number;
+    }
+  | {
+      readonly kind: 0x02;
+      readonly module: string;
+      readonly name: string;
+      readonly minPages: number;
+    };
 
 interface ExportEntry {
   readonly name: string;
@@ -249,6 +297,8 @@ export class WasmModuleBuilder {
   private readonly types: FuncTypeSpec[] = [];
   private readonly typeKeys = new Map<string, number>();
   private readonly imports: ImportEntry[] = [];
+  private funcImportCount = 0;
+  private hasImportedMemory = false;
   private readonly functions: DefinedFunc[] = [];
   private readonly exports: ExportEntry[] = [];
   private memoryMinPages = 1;
@@ -269,13 +319,22 @@ export class WasmModuleBuilder {
     params: readonly ValType[],
     results: readonly ValType[],
   ): number {
-    const index = this.imports.length;
-    this.imports.push({ module, name, typeIndex: this.addType(params, results) });
+    const index = this.funcImportCount++;
+    this.imports.push({ kind: 0x00, module, name, typeIndex: this.addType(params, results) });
     return index;
   }
 
+  importMemory(module: string, name: string, minPages: number): void {
+    this.hasImportedMemory = true;
+    this.imports.push({ kind: 0x02, module, name, minPages: Math.max(1, minPages) });
+  }
+
+  importTable(module: string, name: string, minElements: number): void {
+    this.imports.push({ kind: 0x01, module, name, minElements: Math.max(0, minElements) });
+  }
+
   reserveFunctionIndex(): number {
-    return this.imports.length + this.functions.length;
+    return this.funcImportCount + this.functions.length;
   }
 
   addFunction(
@@ -284,7 +343,7 @@ export class WasmModuleBuilder {
     locals: readonly ValType[],
     body: ByteWriter,
   ): number {
-    const index = this.imports.length + this.functions.length;
+    const index = this.funcImportCount + this.functions.length;
     this.functions.push({
       typeIndex: this.addType(params, results),
       locals,
@@ -338,8 +397,17 @@ export class WasmModuleBuilder {
       for (const imp of this.imports) {
         sec.name(imp.module);
         sec.name(imp.name);
-        sec.u8(0x00);
-        sec.u32(imp.typeIndex);
+        sec.u8(imp.kind);
+        if (imp.kind === 0x00) {
+          sec.u32(imp.typeIndex);
+        } else if (imp.kind === 0x01) {
+          sec.u8(0x70); // funcref
+          sec.u8(0x00); // min only
+          sec.u32(imp.minElements);
+        } else {
+          sec.u8(0x00); // min only
+          sec.u32(imp.minPages);
+        }
       }
       out.section(2, sec);
     }
@@ -352,8 +420,8 @@ export class WasmModuleBuilder {
       out.section(3, sec);
     }
 
-    // 5: Memory section
-    {
+    // 5: Memory section (omitted when importing shared session memory)
+    if (!this.hasImportedMemory) {
       const sec = new ByteWriter();
       sec.u32(1);
       sec.u8(0x00);

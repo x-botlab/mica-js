@@ -513,7 +513,7 @@ describe('Scene3D testbench (L2 mock physics & overrides)', () => {
       const pkg = await readDirectoryPackage(outDir);
       consoleDoc = {
         version: 2,
-        physics: { stepMs: 1, substeps: 1 },
+        physics: { accuracy: 'precise', stepMs: 1, substeps: 1 },
         dependencies: {
           [pkg.lock.id]: { version: pkg.lock.version, integrity: pkg.lock.integrity },
         },

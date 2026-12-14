@@ -1,0 +1,20 @@
+{
+  "publisher": "workbench",
+  "name": "sd-card",
+  "version": "1.0.0",
+  "private": true,
+  "displayName": "SD 存储卡",
+  "designatorPrefix": "SD",
+  "engines": { "mica": "^1.0.0" },
+  "properties": {
+    "image": {
+      "type": "disk",
+      "title": "SD 卡镜像",
+      "format": "fat32",
+      "maxBytes": 37748736,
+      "nullable": true,
+      "default": null
+    }
+  },
+  "view2d": { "geometry": "geometry.json" }
+}

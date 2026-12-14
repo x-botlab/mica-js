@@ -293,6 +293,7 @@ export interface ResidentShard {
   sourceSize: number;
   maxSlots: number;
   resumable: boolean;
+  hasDynamicDuration: boolean;
   functions: ResidentFunctions | undefined;
   /** Exact instruction sequence represented by `functions`; cache hits compare references. */
   signature: readonly Instruction[] | undefined;
@@ -302,6 +303,9 @@ export interface ResidentShard {
   promotedCold?: boolean | undefined;
   wasmCompiled?: boolean | undefined;
   wasmBytes?: number | undefined;
+  wasmReg?: import('./wasm/runtime.js').WasmRegisteredShard | undefined;
+  edgeTrackRemaining?: number | undefined;
+  edgeHits?: Map<number, number> | undefined;
   shadowEntries?: Instruction[] | undefined;
   triedWasmEdges?: Set<number> | undefined;
   installedStep?: ResidentStep | undefined;
@@ -330,6 +334,8 @@ export interface DirectJitCacheState {
   artifact: ArtifactCacheState | undefined;
   /** Artifact generation whose constant indices this local pool mirrors; -1 when detached. */
   artifactGeneration: number;
+  wasmSession?: import('./wasm/runtime.js').WasmSessionRuntime | undefined;
+  wasmBridgeRef?: unknown;
 }
 
 const directJitCaches = new WeakMap<DirectJitCache, DirectJitCacheState>();
@@ -359,6 +365,8 @@ export function createDirectJitCache(): DirectJitCache {
     binding: undefined,
     artifact: undefined,
     artifactGeneration: -1,
+    wasmSession: undefined,
+    wasmBridgeRef: undefined,
   });
   return cache;
 }
@@ -1307,6 +1315,12 @@ export function sameLoop(left: LoopStamp | undefined, right: LoopStamp | undefin
 }
 
 export function clearCacheState(state: DirectJitCacheState): void {
+  for (const shard of state.shards) {
+    shard.wasmReg?.release();
+    shard.wasmReg = undefined;
+  }
+  state.wasmSession = undefined;
+  state.wasmBridgeRef = undefined;
   state.entries.clear();
   state.constants = [];
   clearResistorSlots(state);

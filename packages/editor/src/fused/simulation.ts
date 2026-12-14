@@ -8,6 +8,7 @@
  */
 import { Emitter } from '@mica-js/core/lifecycle';
 import type { Disposable, Event } from '@mica-js/core/lifecycle';
+import type { VirtualTimeLimitProps } from '../workbench/parts/virtual-time-limit';
 import type { FusedSessionStatus, IFusedSessionState } from './runtime/protocol';
 
 /** 采样窗口与刷新间隔：窗口决定平滑度，间隔限制宿主收到的更新频率。 */
@@ -29,6 +30,7 @@ export interface ISimulationRuntime {
 export interface IFusedSimulationControl {
   /** Status of the attached run session; `undefined` when no session is mounted. */
   readonly status: FusedSessionStatus | undefined;
+  readonly timeLimit: VirtualTimeLimitProps | undefined;
   /** 最近一秒仿真时间相对现实时间的速度百分比；未运行或数据不足时为 `undefined`。 */
   readonly speed: number | undefined;
   readonly onDidChangeSpeed: Event<number | undefined>;
@@ -62,8 +64,29 @@ export function createSimulationControl(
   let speed: number | undefined;
   let samples: { readonly wallMs: number; readonly simTimePs: number }[] = [];
   let sampledAt = 0;
+  let timeLimit: VirtualTimeLimitProps | undefined;
   function publish(next: FusedSessionStatus | undefined): void {
-    if (next === status) return;
+    const current = runtime?.getState();
+    const maxVirtualTimePs = current?.maxVirtualTimePs;
+    const now = current?.simTime ?? 0;
+    const phase =
+      maxVirtualTimePs === undefined
+        ? undefined
+        : now >= maxVirtualTimePs
+          ? 'reached'
+          : now >= maxVirtualTimePs * 0.9
+            ? 'near'
+            : 'normal';
+    if (
+      next === status &&
+      timeLimit?.maxVirtualTimePs === maxVirtualTimePs &&
+      timeLimit?.phase === phase
+    )
+      return;
+    timeLimit =
+      maxVirtualTimePs === undefined || phase === undefined
+        ? undefined
+        : { maxVirtualTimePs, phase };
     status = next;
     if (!closed) onDidChangeStatus(next);
   }
@@ -113,6 +136,9 @@ export function createSimulationControl(
   return {
     get status() {
       return status;
+    },
+    get timeLimit() {
+      return timeLimit;
     },
     get speed() {
       return speed;

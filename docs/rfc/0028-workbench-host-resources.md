@@ -12,6 +12,8 @@
 
 修订（2026-12-07）：文档同级目录与引用 `mode` 统一改为 `deviceData`；宿主入口名 `deviceData` 不变。
 
+修订（2026-12-11）：随 [RFC 0029](./0029-disk-properties.md) 移除 `disk` 的 `access` 字段；`disk` 持久化保持为 `deviceData/` 目录，可通过 `IAssetProvider`（`select` / `read`）读取资产作为覆盖 `deviceData/` 文件的数据源。
+
 ## 声明
 
 创建工作台时提供下列宿主字段；其余编辑器能力见 [RFC 0025](./0025-fused-runtime.md)。
@@ -64,7 +66,7 @@ interface IDeviceDataProvider {
 ```
 
 - `id` 是宿主提供的非空资产身份，通常为 UUID；`name` 为非空文件名，包含程序格式扩展名。
-- `kind` 与 `formats` 表示选择条件；内存程序使用声明格式，文件集资产使用 `zip`，二进制使用属性扩展名。
+- `kind` 与 `formats` 表示选择条件；内存程序使用声明格式，文件集资产使用 `zip`，二进制与 `disk` 使用 `kind: 'binary'`（`disk` 省略 `formats`，普通二进制使用属性扩展名）。
 - 资产 UUID SHOULD 对应不可变内容；名称作为显示及格式元信息，读取始终使用 `id`。
 - 资产库的枚举、搜索和上传属于宿主选择界面，编辑器 MUST NOT 请求枚举资产。
 - 提供 `upload` 时编辑器在资源属性上开放“上传文件…”与文件拖入。编辑器读入用户选中的文件，宿主负责命名、替换和写入。可用的来源入口由属性类型和宿主能力决定。
@@ -79,7 +81,7 @@ interface IDeviceDataProvider {
 - `save()` 调用可选的 `saveDocument`；缺失时拒绝为 `save/unavailable`，回调拒绝为 `save/failed`，失败保持未保存标记。
 - 保存与编辑按文档事务顺序处理；保存成功仅标记传给回调的版本，后续修改继续显示未保存。
 - 点击“从资产库选择”调用 `select`，宿主打开选择 UI；取消返回 `undefined`，保留原值与历史。
-- 提供 `deviceData` 时，`disk` 属性通过其 `select` / `import` 取得已校验的相对路径，`read` / `write` 负责运行准备与仿真结束回写；镜像校验与提交语义见 [RFC 0029](./0029-disk-properties.md)。
+- `disk` 属性持久化使用 `deviceData/` 目录并通过 `deviceData` 的 `read` / `write` 读写（仿真结束且变化时写回原路径）；编辑器可通过 `assetProvider.select` 与 `read`（`kind: 'binary'`、省略 `formats`）读取资产作为数据源覆盖写入 `deviceData/`，不保存资产引用；镜像校验、格式化与盘内文件管理见 [RFC 0029](./0029-disk-properties.md)。
 - 选择返回后框架按 ID 读取并校验内容，成功后以一次可撤销事务提交引用；读取失败保留原引用并显示错误。
 - 已保存引用在重新打开或新运行准备时直接调用 `read`；当前运行和复位使用捕获快照。
 - 目标属性改变、退出编辑或关闭工作台时取消在途选择；过期返回不得覆盖新值。

@@ -48,8 +48,8 @@ export interface BuildDeviceResult {
  * Prepares the type environment, builds every package file and writes the release.
  *
  * Preparation runs first, so a manifest or DDL error prevents the build instead of shipping an
- * artifact that contradicts the sources. Nothing authored by the device is executed: modules are
- * bundled, not run.
+ * artifact that contradicts the sources. When no icon is declared, the trusted device's
+ * bundled 3D entry runs to register the geometry for its static cover.
  */
 export async function buildDevice(options: BuildDeviceOptions): Promise<BuildDeviceResult> {
   const sourceDir = options.sourceDir ?? 'src';

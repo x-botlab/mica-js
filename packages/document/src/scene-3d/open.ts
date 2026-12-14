@@ -349,10 +349,25 @@ function readPhysicsField(
   }
   forbidUnknownFields(
     raw,
-    ['gravityMmS2', 'stepMs', 'substeps', 'ground', 'geoOrigin', 'earthMagneticFieldUt'],
+    [
+      'accuracy',
+      'gravityMmS2',
+      'stepMs',
+      'substeps',
+      'ground',
+      'geoOrigin',
+      'earthMagneticFieldUt',
+    ],
     path,
     diagnostics,
   );
+
+  let accuracy: Scene3DPhysicsConfig['accuracy'];
+  if (hasOwn(raw, 'accuracy')) {
+    const value = raw['accuracy'];
+    if (value === 'precise' || value === 'fast') accuracy = value;
+    else reportPhysics([...path, 'accuracy'], 'Physics accuracy must be precise or fast.');
+  }
 
   let gravityMmS2: readonly [number, number, number] | undefined;
   if (hasOwn(raw, 'gravityMmS2')) {
@@ -630,6 +645,7 @@ function readPhysicsField(
   }
 
   return {
+    ...(accuracy === undefined ? {} : { accuracy }),
     ...(gravityMmS2 === undefined ? {} : { gravityMmS2 }),
     ...(stepMs === undefined ? {} : { stepMs }),
     ...(substeps === undefined ? {} : { substeps }),

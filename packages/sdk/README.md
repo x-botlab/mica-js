@@ -418,6 +418,12 @@ dist/
 
 任一文件与 `release.json` 记录的大小或 `sha256` 不符、文件缺失，或 `outDir` 没有 `release.json` 时，命令直接失败且不写出 ZIP。默认输出到工程根目录的 `<publisher>-<name>-<version>.zip`，可用 `--out` 改路径；成功时输出一行 `mica pack: <绝对路径>`。
 
+### 3D 器件封面
+
+`mica build` 使用器件清单的 `icon` 作为列表封面。声明了 `entries.view3d` 且省略 `icon` 时，构建工具从默认姿态生成透明的 `preview/cover.png`，并将其写入产物的 `package.json` 的 `icon` 字段。自动提取在可信作者的构建环境执行 `view3d.create(ctx)`，使用默认属性和部件姿态，保留基础色贴图与 UV。生成图为 512 × 512，最多 50 KiB。生成失败时构建报错，作者可提供符合既有规则的 PNG 或自包含静态 SVG。
+
+`release.json.files` 记录图标的大小和摘要。器件列表展示当前锁定发布的 `icon`，并按同一个 `DeviceLock` 放置器件。旧发布缺少图标时使用宿主的通用图标。
+
 ## 统一器件无头运行
 
 `@mica-js/sdk/fused` 的 `createHeadlessRuntime({ document, registry, loadModule, step })` 使用正式电气求解器运行 `.sch v2`。`registry` 提供锁定包的文件表与字节；准备阶段校验身份、文件摘要、清单、拓扑及模型 IR 后，才创建模型。`loadModule` 接收已校验的包读取接口与模型入口路径，返回该模块的导出。

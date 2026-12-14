@@ -3,6 +3,17 @@ import type {
   Scene3DContactEndpoint,
   Scene3DPoint3,
 } from '@mica-js/document/scene-3d';
+import type { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// OrbitControls scales both pan and dolly by the distance to its target. Move the
+// pivot ahead along the same sight line before that distance collapses.
+export function maintainOrbitDistance(orbit: OrbitControls) {
+  const distance = orbit.getDistance();
+  const minimumMm = 15;
+  if (distance > 0 && distance < minimumMm) {
+    orbit.target.lerp(orbit.object.position, 1 - minimumMm / distance);
+  }
+}
 
 export function sameContact(
   a: Scene3DContactEndpoint | undefined,

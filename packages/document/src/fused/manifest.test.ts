@@ -44,7 +44,7 @@ describe('parseUnifiedManifest', () => {
     ]);
     expect(value.properties?.['storage']).toMatchObject({
       type: 'disk',
-      access: 'read-write',
+      format: 'raw',
       nullable: true,
       default: null,
       maxBytes: 65536,
@@ -138,21 +138,31 @@ describe('parseUnifiedManifest', () => {
     ).toThrow();
   });
 
-  it('accepts disk declarations with a nullable or omitted default', () => {
+  it('accepts disk declarations with optional format and nullable null default', () => {
     const properties = {
       rom: { type: 'disk', maxBytes: 8192 },
-      disk: { type: 'disk', access: 'read-write', nullable: true, default: null },
-      optionalRom: { type: 'disk', access: 'read-only', nullable: true, default: null },
+      rawDisk: { type: 'disk', format: 'raw', nullable: true, default: null },
+      sdCard: {
+        type: 'disk',
+        format: 'fat32',
+        maxBytes: 37_748_736,
+        nullable: true,
+        default: null,
+      },
     };
     expect(parseUnifiedManifest(manifest({ properties })).properties).toEqual(properties);
   });
 
   it.each([
-    { access: 'write-only' },
+    { access: 'read-write' },
+    { format: 'ntfs' },
+    { format: 'fat32' },
+    { format: 'fat32', maxBytes: 37_748_736 - 512 },
+    { format: 'fat32', maxBytes: 37_748_737 },
     { maxBytes: 0 },
     { default: null },
     { default: { mode: 'package', src: 'rom.img' } },
-    { access: 'read-write', default: { mode: 'package', src: 'rom.img' } },
+    { format: 'raw', default: { mode: 'package', src: 'rom.img' } },
     { nullable: true, default: { mode: 'asset', assetId: 'rom', name: 'rom.img' } },
   ])('rejects invalid disk declarations %j', (fields) => {
     expect(() =>

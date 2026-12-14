@@ -45,6 +45,7 @@ describe('Balance robot end-to-end Scene3D testbench (real MuJoCo)', () => {
     document = {
       version: 2,
       physics: {
+        accuracy: 'precise',
         gravityMmS2: [0, -9806.65, 0],
         stepMs: 1,
         substeps: 2,

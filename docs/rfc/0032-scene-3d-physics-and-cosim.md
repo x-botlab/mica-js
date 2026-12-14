@@ -4,7 +4,7 @@
 - Reference Issues: [#355](https://github.com/x-botlab/mica-js/issues/355)
 - Implementation PR: —（尚未实现）
 
-本文规定 `.scene3d`（版本 2）文档的可选 `physics` 世界配置、器件包 `entries.view3d` 中的刚体动力学与物理传感器声明、3D 接线到电气网表的装配、Simulation Worker 内的确定性电气-物理锁步联仿、`ModelContext.physics` 同线程同步桥接契约，以及引擎无关的物理适配接口与 MuJoCo WASM 约定。本文中的 MUST / MUST NOT 表示强制要求，SHOULD / SHOULD NOT 表示推荐或劝阻，MAY 表示可选能力。
+本文规定 `.scene3d`（版本 2）文档的可选 `physics` 世界配置、器件包 `entries.view3d` 中的刚体动力学与物理传感器声明、3D 接线到电气网表的装配、快速与精确联仿的推进顺序、`ModelContext.physics` 同步桥接契约，以及引擎无关的物理适配接口与 MuJoCo WASM 约定。本文中的 MUST / MUST NOT 表示强制要求，SHOULD / SHOULD NOT 表示推荐或劝阻，MAY 表示可选能力。
 
 本文明确排除：已废弃的 `.scene3d` 版本 1 实体场景、柔体与流体仿真、2D Canvas 视图物理，以及在主线程驱动物理时间步进。
 
@@ -14,12 +14,13 @@
 
 [RFC 0030](./0030-scene-3d-document.md) 定义的 `.scene3d` 版本 2 顶层文档新增可选字段 `physics`。省略 `physics` 时，编辑态与纯可视化运行不受影响；进入电气-物理联仿时，未声明字段采用下表默认值。
 
-| 字段          | 类型                | 必填 | 默认值                                                                      | 约束                                                                                   |
-| ------------- | ------------------- | ---- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `gravityMmS2` | `number[3]`         | 否   | `[0, -9806.65, 0]`                                                          | 三个有限数，单位 $\text{mm/s}^2$（Mica 世界系 `+Y` 向上）。                            |
-| `stepMs`      | `number`            | 否   | `1`                                                                         | 有限正数，合法范围 `[0.1, 20]` ms。平衡车等高频控制闭环 SHOULD 使用 `1`–`2` ms。       |
-| `substeps`    | `integer`           | 否   | `1`                                                                         | 整数，合法范围 `[1, 16]`。每个联仿步长划分为 `substeps` 个物理子步。                   |
-| `ground`      | `boolean \| object` | 否   | `{ enabled: true, yMm: 0, friction: [0.8, 0.005, 0.0001], restitution: 0 }` | `false`（或 `enabled: false`）时不生成默认无限平面；完全由普通器件实例搭建地面或坡道。 |
+| 字段          | 类型                  | 必填 | 默认值                                                                      | 约束                                                                                   |
+| ------------- | --------------------- | ---- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `accuracy`    | `'fast' \| 'precise'` | 否   | `'fast'`                                                                    | 分别对应「快速」和「精确」，在启动联仿时读取。                                         |
+| `gravityMmS2` | `number[3]`           | 否   | `[0, -9806.65, 0]`                                                          | 三个有限数，单位 $\text{mm/s}^2$（Mica 世界系 `+Y` 向上）。                            |
+| `stepMs`      | `number`              | 否   | `1`                                                                         | 有限正数，合法范围 `[0.1, 20]` ms。在精确模式下用作联仿步长。                          |
+| `substeps`    | `integer`             | 否   | `1`                                                                         | 整数，合法范围 `[1, 16]`。在精确模式下用作每个联仿步的物理子步数。                     |
+| `ground`      | `boolean \| object`   | 否   | `{ enabled: true, yMm: 0, friction: [0.8, 0.005, 0.0001], restitution: 0 }` | `false`（或 `enabled: false`）时不生成默认无限平面；完全由普通器件实例搭建地面或坡道。 |
 
 当 `ground` 为对象时，支持以下可选字段：
 
@@ -192,7 +193,7 @@ export interface View3DContactSensor {
   4. 对所有有效电气边按并查集划分连通分量，生成与 `@mica-js/document/fused` 等价的 `FusedNet` 集合，连同各实例属性与电源/地参考规则交付 `@mica-js/simulator` 建板。
 - 由此生成的板级电路 MUST 自动兼容 [RFC 0031](./0031-automatic-board-fusion.md) 的自动板级融合优化，无需单独路径。
 
-### `ModelContext.physics` 同线程同步桥接契约
+### `ModelContext.physics` 同步桥接契约
 
 为避免 `1 kHz` 高频控制闭环走 `ModelBinding` 异步方法队列或触发主线程事件广播风暴，本文扩展 [RFC 0021](./0021-device-model-api.md) 的 `ModelContext` 与 `ModelInstance`：
 
@@ -246,7 +247,7 @@ export interface PhysicsAwareModelInstance<M extends Methods, B> extends ModelIn
 
 - **实例作用域隔离**：`ctx.physics` 只能访问**当前器件实例自己**在 `view3d.js` 中注册的 `actuatorId`、`imuId`、`encoderId`、`rayId`、`sensorId`；跨实例交互 MUST 通过 3D 接线形成的电气网络或物理接触传递，禁止越权读写其他实例的内部物理句柄。
 - **2D 与纯电路兼容**：在 2D 融合运行（RFC 0025）或未启用物理的纯电路无头运行中，`ctx.physics` 为 `undefined`，且框架不会调用 `syncPhysics()`。同一个器件包在 2D 下可通过 `methods` 接收用户手控/测试输入，在 3D 下自动切换到 `ctx.physics`。
-- **零序列化与同步语义**：`setActuator` 与 `read*` 均为同步内存读写，不产生 Promise 分配、不做结构化深拷贝，也不触发 `onModelEvent` 主线程广播。
+- **同步语义**：`setActuator` 与 `read*` 均同步返回。跨线程联仿时，模型通过本地快照读取传感器，通过缓冲写入执行器指令。
 
 ### 物理引擎适配接口与 MuJoCo WASM 约定
 
@@ -256,6 +257,8 @@ export interface PhysicsAwareModelInstance<M extends Methods, B> extends ModelIn
 export interface PhysicsWorldPoseFrame {
   /** 按编译期注册顺序排列的刚体世界位姿：[pxMm, pyMm, pzMm, qx, qy, qz, qw] × bodyCount。 */
   readonly bodyPoses: Float32Array;
+  /** 正在扶正的自由组合体根实例，辅助结束后省略。 */
+  readonly rightingInstanceId?: string;
 }
 
 export interface PhysicsExternalWrench {
@@ -265,8 +268,17 @@ export interface PhysicsExternalWrench {
   readonly forceN?: readonly [number, number, number];
   /** 世界坐标系下的力矩（N·m）。 */
   readonly torqueNm?: readonly [number, number, number];
-  /** 可选施力点（刚体局部毫米坐标）；省略表示作用于质心。 */
+  /** 刚体局部毫米坐标。普通外力默认作用于质心，抓取默认选取刚体原点。 */
   readonly localPointMm?: readonly [number, number, number];
+  /** 请求一次扶正，优先于同一消息的其他外力字段。 */
+  readonly upright?: true;
+  /** 抓取目标为世界坐标（毫米）；null 释放指定刚体。 */
+  readonly drag?: {
+    readonly mode: 'stable' | 'point';
+    readonly targetMm: readonly [number, number, number];
+  } | null;
+  /** 普通外力的持续时间（仿真毫秒），默认单步。 */
+  readonly durationMs?: number;
 }
 
 export interface PhysicsWorld {
@@ -321,25 +333,37 @@ export interface PhysicsEngine {
    - 电气侧：由有效 `connections` 推导 `FusedNet` 网表，解析器件属性与 `program`/`firmware`/`disk` 资源（复用 [RFC 0025](./0025-fused-runtime.md) 与 [RFC 0029](./0029-disk-properties.md) 资源网关），创建电气 `Board` 与各器件 `ModelInstance`。
    - 物理侧：将 `.scene3d` `physics` 配置、各实例刚体树、`mounts` 合并质量与质心、碰撞体、关节、执行器与传感器编译为 `CompiledPhysicsScene`，交由 `PhysicsEngine.compile()` 生成 `PhysicsWorld`。
    - 注入桥接：为每个存在物理声明的实例构造专属 `ModelPhysicsBridge` 并注入 `ModelContext.physics`。
+   - 电气分区 MAY 根据运行开始时的接线划分。每个电气分区包含完整的电气连通分量，所有分区共享同一个 `PhysicsWorld`。
 3. **初始状态**：准备完成并上报初始刚体位姿帧后，联仿运行时进入 `paused` 状态（对齐 RFC 0025），等待宿主调用 `step()` 或 `resume()`。
 
-### 确定性锁步推进顺序
+### 精确模式的推进顺序
 
-每次推进一个基准步长 `dt = physics.stepMs`（对应虚拟时间增量 `deltaPs = toTimePs(dt, 'ms')`）时，Simulation Worker MUST 严格按以下 5 步原子执行：
+每次推进一个基准步长 `dt = physics.stepMs`（对应虚拟时间增量 `deltaPs = toTimePs(dt, 'ms')`）时，联仿运行时 MUST 按以下顺序推进：
 
 1. **消费主线程外力扰动**：应用自上一帧以来队列中的 `PhysicsExternalWrench`（例如用户拖动施加推力）。
 2. **电气步与执行器写入**：调用 `board.step(deltaPs)` 并依次执行各器件的 `model.sync(batch)`；电机/舵机模型在本步骤内通过 `ctx.physics.setActuator(...)` 写入扭矩、速度或目标角指令。
 3. **物理子步积分**：调用 `physicsWorld.step(dt / 1000, substeps)` 推进刚体动力学。
-4. **物理传感器回填**：刷新物理传感器缓存，按 `.scene3d` 文档实例顺序依次同步调用 `model.syncPhysics?.(simTime)`；IMU、编码器、测距与接触传感器在本步骤内通过 `ctx.physics.read*(...)` 读取最新物理量并更新内部状态/电气引脚意图（在下一步 `board.step` 开始时即对 MCU 生效）。
+4. **物理传感器回填**：刷新物理传感器读数，在各电气分区内按文档实例顺序同步调用 `model.syncPhysics?.(simTime)`。器件模型读取本次物理步完成后的状态，并为下一电气步更新内部状态与电气引脚意图。
 5. **位姿快照下发与节流**：若距离上次向主线程发送位姿帧已达渲染节流间隔（默认 16.67 ms / 60 Hz），或本次为单步 `step()` 调用，通过零拷贝可转移缓冲区（或复用共享缓冲）向主线程发送 `PhysicsWorldPoseFrame`（以及需要更新的实例 `emissive` 等状态）。
 
-> 注意：若主线程连续跑在 60 Hz 而 `stepMs = 1`，即每 16–17 个锁步才向主线程发 1 次渲染位姿，Worker 与主线程之间无逐毫秒 RPC 往返，既保证 1 kHz 物理与电路精度，又不拖累主线程渲染帧率。
+### 快速模式的推进顺序
+
+- 每个联仿步推进 `2_000_000_000` ps（2 ms），物理分四个 `500_000_000` ps（0.5 ms）子步积分。`stepMs` 与 `substeps` 保留用于精确模式。
+- 支持分线程的场景中，电气分区与物理世界并行推进。物理积分使用步进开始前的执行器指令，电气计算读取上一份可用快照。
+- 物理积分完成后即可分发传感器快照。各分区 MUST 在完成本步的电气计算后应用快照并调用 `syncPhysics`。本步产生的执行器指令用于下一物理步。
+- 运行时 MUST 等待本步物理、电气和反馈全部完成才可进入下一步。计算跟不上目标倍率时，虚拟时间按实际完成的联仿步推进。
+- 需要直接访问物理世界（例如相机取帧）或宿主未提供分线程能力的场景，MUST 沿用精确模式的执行顺序，步长和物理子步仍由快速模式规定。
 
 ### 主线程渲染同步、复位与故障处理
 
 - **主线程位姿应用**：主线程收到 `PhysicsWorldPoseFrame` 后，根据 `bodyIndex(instanceId, bodyId)` 批量更新 `RenderScene` 中各刚体组的世界/局部变换；挂载在刚体上的子器件自动随父级场景图移动，同时触发 `WiringLayer` 跟随重绘导线。
 - **调试可视化**：3D 编辑器的 `DebugOverlay` SHOULD 在调试面板提供开关，用于展示碰撞体线框、合并后刚体质心与主轴标记、关节旋转/平动轴、以及运行期接触法向力箭头。
-- **外力交互**：运行态视口允许用户通过交互工具对指定刚体施加瞬时推力或拖拽力矩；该操作仅通过 RPC 向 Worker 投递 `PhysicsExternalWrench`，MUST NOT 改动持久化 `.scene3d` 文档。
+- **外力交互**：运行态视口仅通过 RPC 向 Worker 投递 `PhysicsExternalWrench`，MUST NOT 改动持久化 `.scene3d` 文档。
+- **抓取更新**：指定 `drag` 时，消息只控制抓取。每个世界 MUST 按物理步跟随唯一的最新目标；同一刚体和模式的更新保留初始抓取点，切换刚体或模式时重新抓取。
+- **抓取方式**：`stable` 使自由运动的组合体跟随目标位移并抑制相对初始姿态的旋转；`point` 和固定基座机构按局部抓取点施力。
+- **抓取结束**：视口在松开或取消时发送 `drag: null`。物理世界在收到匹配的释放消息或重置时 MUST 清除抓取目标。
+- **扶正**：`upright: true` 请求按仿真时间抬升、摆正并放回所选刚体所属的自由组合体，尽量保留水平位置与朝向。固定基座机构忽略此请求。
+- **辅助结束**：扶正与抓取互相替代，重置清除辅助状态。扶正 MUST 在接触支撑面并短暂稳定后或超时后逐渐撤力，保留器件运行状态。
 - **复位（`reset`）与停止（`stop`）**：
   - `reset()` 同步重置电气 `Board`、将 `PhysicsWorld` 恢复到初始静止零速度位姿、清空执行器与外力队列并重置传感器噪声种子；
   - 停止运行回到编辑态时销毁 `PhysicsWorld` 与电路 `Board`（并按 RFC 0029 写回变更的 `disk` 镜像），恢复显示 `.scene3d` 编辑态初始位姿。
@@ -349,19 +373,19 @@ export interface PhysicsEngine {
 
 静态校验在打开/编译物理场景前执行，运行时校验在 `create(ctx)`、`sync(batch)`、`syncPhysics()` 与 `PhysicsWorld.step()` 边界执行，诊断携带稳定代码、阶段与 JSON Pointer（文档错误）或实例/资源定位信息。
 
-| 诊断码                       | 阶段            | 触发条件与定位                                                                                               |
-| ---------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------ |
-| `physics/invalid-config`     | 文档校验        | `physics.stepMs`、`substeps`、`gravityMmS2` 或 `ground` 参数越界或含非有限数，定位到 `/physics/*`。          |
-| `physics/invalid-collider`   | `create` / 装配 | 碰撞体尺寸非正、`convexHull` 顶点数不在 `[4, 256]`、材质摩擦/密度/恢复系数越界，或引用未知 `body`。          |
-| `physics/missing-mass`       | 装配            | `dynamic` 刚体既未声明 `massKg`，其所属碰撞体集合（含挂载并入部分）也无法计算出正质量。                      |
-| `physics/invalid-inertial`   | `create` / 装配 | `massKg <= 0`、`inertiaKgMm2` 含非正/非有限值、或 `comMm` 含非有限值（含在 `fixed` 刚体上非法声明）。        |
-| `physics/invalid-joint`      | `create` / 装配 | 关节类型无效、`limits` 不满足 `min < max`、`damping`/`frictionLoss`/`armature` 为负，或引用未知刚体。        |
-| `physics/invalid-actuator`   | `create` / 装配 | 执行器引用未知或 `fixed` 关节、`maxEffort <= 0`、`kp`/`kv < 0` 或 `gear === 0`。                             |
-| `physics/invalid-sensor`     | `create` / 装配 | `imu` 引用未知 `body`，`encoder` 引用未知或 `fixed` 关节，`contactSensor` 引用未知碰撞体，或噪声标准差为负。 |
-| `physics/unknown-handle`     | 运行期          | `model.js` 通过 `ctx.physics` 访问未在本实例注册的资源 ID 或资源类型不匹配。                                 |
-| `physics/contact-unresolved` | 装配            | 3D 导线端点触点不存在或 `connector` 不匹配，阻止建立电气连接与启动联仿，定位到 `/connections/{i}/{side}`。   |
-| `physics/engine-load-failed` | 准备            | MuJoCo WASM 模块加载失败或生成的 MJCF 模型未能通过物理引擎编译。                                             |
-| `physics/diverged`           | 运行期          | 物理步进后刚体位姿、速度或传感器读数出现 `NaN` / `Infinity`，立即进入 `faulted`。                            |
+| 诊断码                       | 阶段            | 触发条件与定位                                                                                                   |
+| ---------------------------- | --------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `physics/invalid-config`     | 文档校验        | `physics.accuracy` 不是 `fast` 或 `precise` 时定位到 `/physics/accuracy`。其他物理配置字段无效时定位到对应字段。 |
+| `physics/invalid-collider`   | `create` / 装配 | 碰撞体尺寸非正、`convexHull` 顶点数不在 `[4, 256]`、材质摩擦/密度/恢复系数越界，或引用未知 `body`。              |
+| `physics/missing-mass`       | 装配            | `dynamic` 刚体既未声明 `massKg`，其所属碰撞体集合（含挂载并入部分）也无法计算出正质量。                          |
+| `physics/invalid-inertial`   | `create` / 装配 | `massKg <= 0`、`inertiaKgMm2` 含非正/非有限值、或 `comMm` 含非有限值（含在 `fixed` 刚体上非法声明）。            |
+| `physics/invalid-joint`      | `create` / 装配 | 关节类型无效、`limits` 不满足 `min < max`、`damping`/`frictionLoss`/`armature` 为负，或引用未知刚体。            |
+| `physics/invalid-actuator`   | `create` / 装配 | 执行器引用未知或 `fixed` 关节、`maxEffort <= 0`、`kp`/`kv < 0` 或 `gear === 0`。                                 |
+| `physics/invalid-sensor`     | `create` / 装配 | `imu` 引用未知 `body`，`encoder` 引用未知或 `fixed` 关节，`contactSensor` 引用未知碰撞体，或噪声标准差为负。     |
+| `physics/unknown-handle`     | 运行期          | `model.js` 通过 `ctx.physics` 访问未在本实例注册的资源 ID 或资源类型不匹配。                                     |
+| `physics/contact-unresolved` | 装配            | 3D 导线端点触点不存在或 `connector` 不匹配，阻止建立电气连接与启动联仿，定位到 `/connections/{i}/{side}`。       |
+| `physics/engine-load-failed` | 准备            | MuJoCo WASM 模块加载失败或生成的 MJCF 模型未能通过物理引擎编译。                                                 |
+| `physics/diverged`           | 运行期          | 物理步进后刚体位姿、速度或传感器读数出现 `NaN` / `Infinity`，立即进入 `faulted`。                                |
 
 ## 示例
 
@@ -373,6 +397,7 @@ export interface PhysicsEngine {
 {
   "version": 2,
   "physics": {
+    "accuracy": "precise",
     "gravityMmS2": [0, -9806.65, 0],
     "stepMs": 1,
     "substeps": 2,
@@ -552,4 +577,7 @@ export function create(ctx) {
 
 ### 变更记录
 
+- 2026-12-13：为避免偏心抓取失稳并在实验中恢复倒地物体，增加按物理步跟随的抓取目标、释放与扶正语义。关联议题 [#355](https://github.com/x-botlab/mica-js/issues/355)。
+
 - 2026-12-09：初版草案，定义 `.scene3d` 物理世界配置、`entries.view3d` 动力学与传感器扩展、3D 接线电气装配、`ModelContext.physics` 同步桥接、以及 MuJoCo WASM 电气-物理锁步联仿契约。
+- 2026-12-12：为多 MCU 场景增加 `physics.accuracy` 与并行推进契约。版本 2 文档省略该字段时采用 `fast`，需要沿用原有时序和配置步长的场景可显式选择 `precise`。关联议题 [#355](https://github.com/x-botlab/mica-js/issues/355)。

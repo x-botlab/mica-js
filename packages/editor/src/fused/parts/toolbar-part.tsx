@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { IWorkbenchExtensionContext, IWorkbenchState, IWorkbenchToolbarItem } from '../types';
 import type { ContributionRegistry } from '../contributions/registry';
 import { Icon } from './activity-bar-part';
+import { VirtualTimeLimit } from '../../workbench/parts/virtual-time-limit';
 
 export function ToolbarPart(props: {
   readonly state: IWorkbenchState;
@@ -153,6 +154,7 @@ export function ToolbarPart(props: {
             重启
           </button>
         )}
+        {runMode && props.state.timeLimit && <VirtualTimeLimit {...props.state.timeLimit} />}
       </div>
       {items.length > 0 && (
         <>

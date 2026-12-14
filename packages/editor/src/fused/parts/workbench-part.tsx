@@ -16,6 +16,9 @@ import type {
 } from '../types';
 import type { ICanvasDevice } from '../canvas/geometry';
 import type { ContributionRegistry } from '../contributions/registry';
+import { SimulationLoadingOverlay } from '../../workbench/parts/simulation-loading-overlay';
+import { OperationGuide } from '../../workbench/operation-guide.js';
+import { fusedChapters, fusedGuideContext, fusedGuideLayout } from './operation-guide';
 import { ActivityBarPart } from './activity-bar-part';
 import { CanvasPart, type ICanvasHandle, type IViewInput } from './canvas-part';
 import { SidebarPart } from './sidebar-part';
@@ -113,6 +116,25 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
     () => matchMedia('(prefers-color-scheme: dark)').matches,
   );
   const root = useRef<HTMLDivElement>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [coarsePointer, setCoarsePointer] = useState(() => matchMedia('(pointer: coarse)').matches);
+  useEffect(() => {
+    const media = matchMedia('(pointer: coarse)');
+    const changed = () => setCoarsePointer(media.matches);
+    media.addEventListener('change', changed);
+    return () => media.removeEventListener('change', changed);
+  }, []);
+  const [guideLayout, setGuideLayout] = useState<ReturnType<typeof fusedGuideLayout>>('desktop');
+  useLayoutEffect(() => {
+    const element = root.current;
+    if (!element) return;
+    const update = () =>
+      setGuideLayout(fusedGuideLayout(element.clientWidth, element.clientHeight));
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    update();
+    return () => observer.disconnect();
+  }, []);
   const [propertyHeight, setPropertyHeight] = useState<number>();
   const [emptyPropertiesCollapsed, setEmptyPropertiesCollapsed] = useState(false);
   useEffect(() => {
@@ -175,6 +197,27 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
   const run = (operation: string, task: Promise<unknown>) => {
     void task.catch((error: unknown) => ui.failOperation(operation, error));
   };
+  const mobile = guideLayout !== 'desktop';
+  const touch = mobile || coarsePointer;
+  useLayoutEffect(() => {
+    if (mobile && active !== undefined) setGuideOpen(false);
+  }, [mobile, active?.id]);
+  const changeGuide = (open: boolean) => {
+    if (open && mobile && active !== undefined)
+      run('workbench.closeContainer', ui.workbench.executeCommand('workbench.closeContainer'));
+    setGuideOpen(open);
+  };
+  const placing = ui.placement !== undefined;
+  const operating = placing || state.tool !== 'select';
+  const editable = state.mode === 'edit' && !state.readOnly && !state.busy;
+  const canRotate =
+    placing ||
+    state.tool === 'power' ||
+    state.tool === 'ground' ||
+    (state.tool === 'select' &&
+      selection.some(({ kind }) => kind === 'instance' || kind === 'reference'));
+  const rotate = () =>
+    run('selection.rotate', ui.workbench.executeCommand('selection.rotate', { degrees: 90 }));
   const setProperty = (key: string, value: PropertyValue) => {
     if (single !== undefined)
       run(
@@ -296,24 +339,23 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
       lang="zh-CN"
       aria-busy={state.busy}
       onKeyDown={(event) => {
-        if (event.key === 'Escape' && (ui.placement !== undefined || state.tool !== 'select')) {
+        if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+        const target = event.target;
+        if (target instanceof Element && target.closest('.mica-guide')) return;
+        if (event.key === 'Escape' && operating && !guideOpen) {
           event.preventDefault();
           ui.cancel();
           return;
         }
-        const target = event.target;
         if (
           target instanceof HTMLElement &&
           (target.matches('input,textarea,select') || target.isContentEditable)
         )
           return;
-        if (event.code === 'Space' && state.mode === 'edit' && !state.readOnly && !state.busy) {
+        if (event.code === 'Space' && editable && canRotate) {
+          if (target instanceof Element && target.closest('.mica-guide-trigger')) return;
           event.preventDefault();
-          if (!event.repeat)
-            run(
-              'selection.rotate',
-              ui.workbench.executeCommand('selection.rotate', { degrees: 90 }),
-            );
+          if (!event.repeat) rotate();
           return;
         }
         if (!(event.ctrlKey || event.metaKey)) return;
@@ -391,6 +433,59 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
         onOperationFailure={ui.failOperation}
         onFocus={ui.focus}
         onViewport={ui.viewport}
+        renderOperations={(wiring, finishWire) => (
+          <>
+            {editable && (operating || (touch && selection.length > 0)) && (
+              <div className="mica-wb-canvas-status">
+                <div className="mica-wb-status mica-wb-operation" role="status">
+                  {state.tool === 'label' && (
+                    <label>
+                      网标
+                      <input
+                        aria-label="网标名称"
+                        value={ui.labelName}
+                        onChange={(event) => ui.setLabelName(event.target.value)}
+                      />
+                    </label>
+                  )}
+                  {operating && (
+                    <span>
+                      {state.tool === 'wire'
+                        ? wiring
+                          ? '点空白处加折点，点目标接线'
+                          : '点选接线起点'
+                        : touch
+                          ? '轻点放置'
+                          : '单击放置'}
+                      {!touch && (canRotate ? ' · 空格旋转 · Esc 取消' : ' · Esc 取消')}
+                    </span>
+                  )}
+                  {touch && canRotate && <button onClick={rotate}>旋转</button>}
+                  {touch && wiring && finishWire && <button onClick={finishWire}>完成</button>}
+                  {touch &&
+                    (operating ? (
+                      <button onClick={ui.cancel}>取消</button>
+                    ) : (
+                      <button
+                        onClick={() =>
+                          run('selection.delete', ui.workbench.executeCommand('selection.delete'))
+                        }
+                      >
+                        删除
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
+            <OperationGuide
+              chapters={fusedChapters}
+              context={fusedGuideContext(state, placing, wiring, selection)}
+              layout={guideLayout}
+              open={guideOpen}
+              onOpenChange={changeGuide}
+            />
+          </>
+        )}
       >
         <ToolbarPart
           state={state}
@@ -399,7 +494,7 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
           onOperationFailure={ui.failOperation}
         />
         {state.mode === 'run' && !state.busy && state.simulationStatus === 'starting' && (
-          <SimulationStarting />
+          <SimulationLoadingOverlay phase="starting" />
         )}
         <div className="mica-wb-canvas-status">
           {state.mode === 'run' && !state.busy && state.simulationStatus !== undefined && (
@@ -415,29 +510,6 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
               只读
             </div>
           )}
-          {!state.busy && ui.placement !== undefined && (
-            <div className="mica-wb-status" role="status">
-              单击放置 · 空格旋转 · Esc 取消
-            </div>
-          )}
-          {!state.busy &&
-            state.mode === 'edit' &&
-            !state.readOnly &&
-            ['power', 'ground', 'label'].includes(state.tool) && (
-              <div className="mica-wb-status" role="status">
-                {state.tool === 'label' && (
-                  <label>
-                    网标{' '}
-                    <input
-                      aria-label="网标名称"
-                      value={ui.labelName}
-                      onChange={(event) => ui.setLabelName(event.target.value)}
-                    />
-                  </label>
-                )}
-                单击放置 · Esc 取消
-              </div>
-            )}
         </div>
       </CanvasPart>
       {active !== undefined && (
@@ -615,39 +687,6 @@ export function WorkbenchPart({ ui }: { readonly ui: IWorkbenchUI }) {
         }}
       />
       <FloatingViewsPart ui={ui} />
-    </div>
-  );
-}
-
-function SimulationStarting() {
-  const segments = [
-    ['M148 263 L499 90 L499 177 L231 308 Z', '0;0;0.105;0.73;0.87;0.96;1'],
-    ['M532 90 L891 267 L805 309 L532 177 Z', '0;0.13;0.235;0.73;0.87;0.96;1'],
-    [
-      'M118 290 L465 469 L465 922 L118 738 Z M191 411 L191 691 L392 797 L392 515 Z',
-      '0;0.26;0.365;0.73;0.87;0.96;1',
-    ],
-    [
-      'M532 399 L604 362 L604 545 L905 395 L905 740 L532 934 Z M604 632 L604 808 L832 692 L832 518 Z',
-      '0;0.39;0.495;0.73;0.87;0.96;1',
-    ],
-  ];
-  return (
-    <div className="mica-wb-simulation-starting" role="status">
-      <svg viewBox="0 0 1024 1024" width="72" height="72" fill="currentColor" aria-hidden="true">
-        {segments.map(([path, keyTimes]) => (
-          <path key={path} d={path} fillRule="evenodd" opacity="0">
-            <animate
-              attributeName="opacity"
-              dur="3s"
-              repeatCount="indefinite"
-              values="0;0;1;1;1;0;0"
-              keyTimes={keyTimes}
-            />
-          </path>
-        ))}
-      </svg>
-      <span>仿真启动中…</span>
     </div>
   );
 }

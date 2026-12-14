@@ -2,9 +2,11 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { DragEvent, ReactNode, RefObject } from 'react';
 import type { DevicePropertyDescriptor, PropertyValue } from '@mica-js/document/fused';
 import type { ProgramProject, ProgramSources, ProgramTarget } from '@mica-js/sdk/fused';
-import type { IAssetProvider, IDeviceDataProvider } from '../providers';
+import type { IAssetInfo, IAssetProvider, IDeviceDataProvider } from '../providers';
 import type { FusedPresentationValue } from '../runtime/protocol';
 import { Icon } from '../parts/activity-bar-part';
+import { Fat32BrowserPopover, triggerBrowserDownload } from './fat32-browser';
+import { formatDiskBytes } from './disk-size';
 
 export function programPackageCandidates(
   paths: readonly string[],
@@ -72,8 +74,11 @@ export function resourceAcceptsFile(
     : formats.some((format) => format.toLowerCase() === extension);
 }
 
-/** 上传入口的动词按属性类型区分，已有绑定时说明会替换。 */
+/** 上传入口的动词按属性类型区分，已有绑定时说明会替换或覆写。 */
 function uploadLabel(descriptor: DevicePropertyDescriptor, bound: boolean): string {
+  if (descriptor.type === 'disk') {
+    return '从本地写入镜像…';
+  }
   const noun =
     descriptor.type === 'program' || descriptor.type === 'firmware'
       ? '固件'
@@ -81,6 +86,61 @@ function uploadLabel(descriptor: DevicePropertyDescriptor, bound: boolean): stri
         ? '图片'
         : '文件';
   return bound ? `上传并替换${noun}…` : `上传${noun}…`;
+}
+
+function validateAssetSelection(asset: IAssetInfo): void {
+  if (
+    typeof asset.id !== 'string' ||
+    !asset.id.trim() ||
+    typeof asset.name !== 'string' ||
+    !asset.name.trim()
+  ) {
+    throw new Error('asset/invalid-selection: 资产信息无效');
+  }
+}
+
+/** 将本地文件上传至宿主资产库。 */
+export async function uploadAssetResource(options: {
+  readonly property: string;
+  readonly descriptor: DevicePropertyDescriptor;
+  readonly memory: boolean;
+  readonly designator: string | undefined;
+  readonly replace: string | undefined;
+  readonly fileName: string;
+  readonly bytes: Uint8Array;
+  readonly assets: Pick<IAssetProvider, 'upload'>;
+  readonly signal: AbortSignal;
+}): Promise<PropertyValue | undefined> {
+  const formats = assetRequestFormats(options.descriptor, options.memory);
+  const asset = await options.assets.upload!({
+    kind: assetRequestKind(options.descriptor),
+    ...(formats === undefined ? {} : { formats }),
+    designator: options.designator,
+    property: options.property,
+    name: options.fileName,
+    bytes: options.bytes,
+    replace: options.replace,
+    signal: options.signal,
+  });
+  if (asset === undefined) return undefined;
+  validateAssetSelection(asset);
+  return { mode: 'asset', assetId: asset.id, name: asset.name };
+}
+
+/** 从资产库选择并读取字节，作为覆写 `disk` 的数据源（不修改原资产，不保存资产引用）。 */
+export async function selectDiskAsset(options: {
+  readonly assets: Pick<IAssetProvider, 'select' | 'read'>;
+  readonly signal: AbortSignal;
+}): Promise<Uint8Array | undefined> {
+  const asset = await options.assets.select({ kind: 'binary', signal: options.signal });
+  if (asset === undefined) return undefined;
+  validateAssetSelection(asset);
+  const bytes = await options.assets.read(asset.id, options.signal);
+  options.signal.throwIfAborted();
+  if (!(bytes instanceof Uint8Array)) {
+    throw new Error('disk/source-resolve-failed: 资产未返回有效镜像字节');
+  }
+  return bytes.slice();
 }
 
 export function programFormat(path: string): 'bin' | 'hex' | 'elf' | undefined {
@@ -170,7 +230,7 @@ export function ResourceField(props: {
   readonly target: ProgramTarget;
   readonly sources: ProgramSources | undefined;
   readonly assets: IAssetProvider | undefined;
-  /** 文档同级 `deviceData/` 目录；`disk` 属性只支持覆写镜像与查看路径详情。 */
+  /** 文档同级 `deviceData/` 目录；`disk` 的上传与资产库选择均覆盖写回此处。 */
   readonly deviceData?: IDeviceDataProvider | undefined;
   /** 当前属性的器件位号；宿主用它命名上传的资产。 */
   readonly designator: string | undefined;
@@ -193,6 +253,7 @@ export function ResourceField(props: {
   const [menu, setMenu] = useState(false);
   const [packagePicker, setPackagePicker] = useState(false);
   const [details, setDetails] = useState(false);
+  const [fat32Browser, setFat32Browser] = useState(false);
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState('');
@@ -202,8 +263,10 @@ export function ResourceField(props: {
   const [preview, setPreview] = useState<string>();
   const menuId = useId();
   const detailsId = useId();
+  const fat32Id = useId();
   const menuButton = useRef<HTMLButtonElement>(null);
   const detailsButton = useRef<HTMLButtonElement>(null);
+  const fat32Button = useRef<HTMLButtonElement>(null);
   const uploadInput = useRef<HTMLInputElement>(null);
   const pending = useRef<AbortController | undefined>(undefined);
   const retryChoice = useRef<((signal: AbortSignal) => Promise<void>) | undefined>(undefined);
@@ -214,6 +277,7 @@ export function ResourceField(props: {
     setError('');
     setMenu(false);
     setPackagePicker(false);
+    setFat32Browser(false);
     retryChoice.current = undefined;
     return () => {
       pending.current?.abort();
@@ -223,8 +287,8 @@ export function ResourceField(props: {
     setError(cause instanceof Error ? cause.message : String(cause));
     props.onError(cause);
   };
-  const runAction = async (action: (signal: AbortSignal) => Promise<void>) => {
-    if (props.disabled || busy) return;
+  const runAction = async (action: (signal: AbortSignal) => Promise<void>, readOnly = false) => {
+    if (busy || (props.disabled && !readOnly)) return;
     pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
@@ -255,6 +319,37 @@ export function ResourceField(props: {
     });
   const program = descriptor.type === 'program';
   const disk = descriptor.type === 'disk';
+  const diskPath = disk && reference?.mode === 'deviceData' ? reference.path : undefined;
+  const [diskSize, setDiskSize] = useState<number>();
+  const [statFailed, setStatFailed] = useState(false);
+  const [diskRevision, setDiskRevision] = useState(0);
+  useEffect(() => {
+    setDiskSize(undefined);
+    setStatFailed(false);
+    if (diskPath === undefined || !props.deviceData?.stat) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void props.deviceData.stat(diskPath, signal).then(
+      ({ size }) => {
+        if (!signal.aborted) setDiskSize(size);
+      },
+      () => {
+        if (!signal.aborted) setStatFailed(true);
+      },
+    );
+    return () => controller.abort();
+  }, [props.deviceData, diskPath, diskRevision, props.disabled]);
+  const overwriteDisk =
+    props.overwriteDisk &&
+    (async (bytes: Uint8Array, signal: AbortSignal) => {
+      await props.overwriteDisk!(bytes, signal);
+      if (!signal.aborted) setDiskRevision((value) => value + 1);
+    });
+  const fat32Disk =
+    disk &&
+    descriptor.format === 'fat32' &&
+    reference?.mode === 'deviceData' &&
+    props.deviceData !== undefined;
   const memory = target.loader === 'memory';
   const canUpload =
     !props.disabled &&
@@ -272,7 +367,7 @@ export function ResourceField(props: {
       void runAction(async (signal) => {
         const bytes = new Uint8Array(await file.arrayBuffer());
         signal.throwIfAborted();
-        const apply = (nextSignal: AbortSignal) => props.overwriteDisk!(bytes, nextSignal);
+        const apply = (nextSignal: AbortSignal) => overwriteDisk!(bytes, nextSignal);
         retryChoice.current = apply;
         await apply(signal);
       });
@@ -281,23 +376,21 @@ export function ResourceField(props: {
     void perform(async (signal) => {
       const bytes = new Uint8Array(await file.arrayBuffer());
       signal.throwIfAborted();
-      const formats = assetRequestFormats(descriptor, memory);
-      const asset = await props.assets!.upload!({
-        kind: assetRequestKind(descriptor),
-        ...(formats === undefined ? {} : { formats }),
-        designator: props.designator,
+      return uploadAssetResource({
         property: props.name,
-        name: file.name,
-        bytes,
+        descriptor,
+        memory,
+        designator: props.designator,
         replace: props.assetReplacement(referenceAssetId),
+        fileName: file.name,
+        bytes,
+        assets: props.assets!,
         signal,
       });
-      if (asset === undefined) return undefined;
-      return { mode: 'asset', assetId: asset.id, name: asset.name };
     });
   };
   const acceptsDrop = (event: DragEvent<HTMLDivElement>): boolean =>
-    canUpload && event.dataTransfer.types.includes('Files');
+    canUpload && !fat32Browser && event.dataTransfer.types.includes('Files');
   const sourceName =
     reference?.mode === 'package'
       ? reference.src
@@ -414,6 +507,35 @@ export function ResourceField(props: {
     void perform(async () => ({ ...reference, loadAddress: value }));
   };
   const snapshot = props.snapshot;
+  const canReadDisk = diskPath !== undefined && props.deviceData !== undefined;
+  const readDisk = async (signal: AbortSignal) => {
+    if (!canReadDisk) return;
+    const bytes = await props.deviceData!.read(diskPath, signal);
+    signal.throwIfAborted();
+    setDiskSize(bytes.byteLength);
+    triggerBrowserDownload(diskPath.split('/').at(-1)!, bytes);
+  };
+  const diskLabel =
+    diskSize !== undefined ? formatDiskBytes(diskSize) : statFailed ? '大小不可用' : '—';
+  const sourceButton = (
+    <button
+      type="button"
+      ref={menuButton}
+      className="mica-wb-resource-action"
+      aria-label={
+        disk
+          ? `${descriptor.title ?? props.name}读写`
+          : `${name ? '更换' : '选择'}${descriptor.title ?? props.name}来源`
+      }
+      title={disk ? '镜像读写' : `${name ? '更换' : '选择'}来源`}
+      aria-controls={menuId}
+      aria-expanded={menu}
+      disabled={busy || (disk ? !canReadDisk && !canUpload : props.disabled)}
+      onClick={() => setMenu(!menu)}
+    >
+      <Icon name="chevron-down" />
+    </button>
+  );
   return (
     <div
       className={`mica-wb-property mica-wb-resource-field${dragging ? ' is-drop-target' : ''}`}
@@ -421,8 +543,10 @@ export function ResourceField(props: {
         if (event.key === 'Escape') {
           if (menu) menuButton.current?.focus();
           else if (details) detailsButton.current?.focus();
+          else if (fat32Browser) fat32Button.current?.focus();
           setMenu(false);
           setDetails(false);
+          setFat32Browser(false);
           setPackagePicker(false);
         }
       }}
@@ -443,12 +567,14 @@ export function ResourceField(props: {
       onDrop={(event) => {
         event.preventDefault();
         setDragging(false);
-        if (!canUpload) return;
+        if (!acceptsDrop(event)) return;
         const file = event.dataTransfer.files[0];
         if (file !== undefined) chooseUpload(file);
       }}
     >
-      <label title={descriptor.description}>{descriptor.title ?? props.name}</label>
+      <label title={disk ? undefined : descriptor.description}>
+        {descriptor.title ?? props.name}
+      </label>
       <div className="mica-wb-property-control">
         <input
           ref={uploadInput}
@@ -456,7 +582,7 @@ export function ResourceField(props: {
           hidden
           disabled={!canUpload}
           accept={disk ? undefined : assetRequestAccept(descriptor, memory)}
-          aria-label={disk ? '覆写镜像' : uploadLabel(descriptor, reference !== undefined)}
+          aria-label={uploadLabel(descriptor, reference !== undefined)}
           onChange={(event) => {
             const file = event.currentTarget.files?.[0];
             event.currentTarget.value = '';
@@ -473,48 +599,37 @@ export function ResourceField(props: {
           </span>
         )}
         <div className="mica-wb-program-control">
-          <div className="mica-wb-resource-control">
+          <div className={`mica-wb-resource-control${disk ? ' mica-wb-disk-control' : ''}`}>
             {preview && <img className="mica-wb-resource-preview" src={preview} alt="" />}
             <div className="mica-wb-resource-summary">
-              {source && (
-                <span className="mica-wb-resource-source" title={source} aria-label={source}>
-                  <Icon name={sourceIcon} />
+              {(source || disk) && (
+                <span
+                  className="mica-wb-resource-source"
+                  title={source}
+                  aria-label={source || undefined}
+                >
+                  <Icon name={disk ? 'database' : sourceIcon} />
                 </span>
               )}
-              <span className="mica-wb-resource-name" title={name}>
-                {name ??
-                  (disk
-                    ? canUpload
-                      ? '未绑定 · 可拖入文件覆写'
-                      : '未绑定'
-                    : canUpload
-                      ? '未设置 · 可拖入文件'
-                      : '未设置')}
+              <span className="mica-wb-resource-name" title={disk ? undefined : name}>
+                {disk ? diskLabel : (name ?? (canUpload ? '未设置 · 可拖入文件' : '未设置'))}
               </span>
-              {source && !props.overridden && <small>默认</small>}
+              {disk && descriptor.format === 'fat32' && <small>· FAT32</small>}
+              {!disk && source && !props.overridden && <small>默认</small>}
             </div>
-            {disk ? (
+            {!disk && sourceButton}
+            {fat32Disk && (
               <button
+                ref={fat32Button}
                 className="mica-wb-resource-action"
-                aria-label="覆写镜像"
-                title="覆写镜像"
-                disabled={!canUpload || busy}
-                onClick={() => uploadInput.current?.click()}
+                aria-label="管理盘内文件"
+                title="管理盘内文件"
+                aria-controls={fat32Id}
+                aria-expanded={fat32Browser}
+                disabled={busy}
+                onClick={() => setFat32Browser(!fat32Browser)}
               >
-                <Icon name="cloud-upload" />
-              </button>
-            ) : (
-              <button
-                ref={menuButton}
-                className="mica-wb-resource-action"
-                aria-label={`${name ? '更换' : '选择'}${descriptor.title ?? props.name}来源`}
-                title={`${name ? '更换' : '选择'}来源`}
-                aria-controls={menuId}
-                aria-expanded={menu}
-                disabled={props.disabled || busy}
-                onClick={() => setMenu(!menu)}
-              >
-                <Icon name="chevron-down" />
+                <Icon name="folder-opened" />
               </button>
             )}
             {hasDetails && (
@@ -530,6 +645,7 @@ export function ResourceField(props: {
                 <Icon name={program ? 'settings-gear' : 'info'} />
               </button>
             )}
+            {disk && sourceButton}
             {reference?.mode === 'project' && (
               <button
                 title="打开项目"
@@ -540,29 +656,44 @@ export function ResourceField(props: {
               </button>
             )}
           </div>
-          {!disk && (
-            <ResourcePopover
-              id={menuId}
-              anchor={menuButton}
-              open={menu}
-              onClose={() => setMenu(false)}
-              className="mica-wb-resource-menu"
-              label="资源来源"
-            >
-              {canUpload && (
-                <button
-                  disabled={props.disabled}
-                  onClick={() => {
-                    setMenu(false);
-                    uploadInput.current?.click();
-                  }}
-                >
-                  {uploadLabel(descriptor, reference !== undefined)}
-                </button>
-              )}
+          <ResourcePopover
+            id={menuId}
+            anchor={menuButton}
+            open={menu}
+            onClose={() => setMenu(false)}
+            className="mica-wb-resource-menu"
+            label={disk ? '镜像读写' : '资源来源'}
+          >
+            {canReadDisk && (
+              <button type="button" onClick={() => void runAction(readDisk, true)}>
+                读取并下载镜像
+              </button>
+            )}
+            {canUpload && (
+              <button
+                disabled={props.disabled}
+                onClick={() => {
+                  setMenu(false);
+                  uploadInput.current?.click();
+                }}
+              >
+                {uploadLabel(descriptor, reference !== undefined)}
+              </button>
+            )}
+            {(!disk || (canUpload && props.assets)) && (
               <button
                 disabled={!props.assets}
-                onClick={() =>
+                onClick={() => {
+                  if (disk) {
+                    void runAction(async (signal) => {
+                      const bytes = await selectDiskAsset({ assets: props.assets!, signal });
+                      if (bytes === undefined || signal.aborted) return;
+                      const apply = (nextSignal: AbortSignal) => overwriteDisk!(bytes, nextSignal);
+                      retryChoice.current = apply;
+                      await apply(signal);
+                    });
+                    return;
+                  }
                   void perform(async (signal) => {
                     const formats = assetRequestFormats(descriptor, memory);
                     const asset = await props.assets!.select({
@@ -571,37 +702,33 @@ export function ResourceField(props: {
                       signal,
                     });
                     if (asset === undefined) return undefined;
-                    if (
-                      typeof asset.id !== 'string' ||
-                      !asset.id.trim() ||
-                      typeof asset.name !== 'string' ||
-                      !asset.name.trim()
-                    )
-                      throw new Error('asset/invalid-selection: 资产信息无效');
+                    validateAssetSelection(asset);
                     return { mode: 'asset', assetId: asset.id, name: asset.name };
+                  });
+                }}
+              >
+                {disk ? '从资产库写入镜像…' : '从资产库选择…'}
+              </button>
+            )}
+            {program && (
+              <button
+                disabled={!sources?.projects?.select}
+                onClick={() =>
+                  void perform(async (signal) => {
+                    const project = await sources!.projects!.select!(
+                      { ...target, templateIds: [...(descriptor.templates ?? [])] },
+                      signal,
+                    );
+                    if (project === undefined) return undefined;
+                    validateProgramProjects([project]);
+                    return { mode: 'project', projectId: project.id, name: project.title };
                   })
                 }
               >
-                从资产库选择…
+                从项目选择…
               </button>
-              {program && (
-                <button
-                  disabled={!sources?.projects?.select}
-                  onClick={() =>
-                    void perform(async (signal) => {
-                      const project = await sources!.projects!.select!(
-                        { ...target, templateIds: [...(descriptor.templates ?? [])] },
-                        signal,
-                      );
-                      if (project === undefined) return undefined;
-                      validateProgramProjects([project]);
-                      return { mode: 'project', projectId: project.id, name: project.title };
-                    })
-                  }
-                >
-                  从项目选择…
-                </button>
-              )}
+            )}
+            {!disk && (
               <button
                 onClick={() => {
                   setMenu(false);
@@ -610,28 +737,28 @@ export function ResourceField(props: {
               >
                 从内置资源选择…
               </button>
-              {props.overridden && descriptor.default !== undefined && (
-                <button
-                  onClick={() => {
-                    setMenu(false);
-                    props.reset();
-                  }}
-                >
-                  恢复默认
-                </button>
-              )}
-              {descriptor.nullable && props.value !== null && (
-                <button
-                  onClick={() => {
-                    setMenu(false);
-                    props.set(null);
-                  }}
-                >
-                  清除
-                </button>
-              )}
-            </ResourcePopover>
-          )}
+            )}
+            {!disk && props.overridden && descriptor.default !== undefined && (
+              <button
+                onClick={() => {
+                  setMenu(false);
+                  props.reset();
+                }}
+              >
+                恢复默认
+              </button>
+            )}
+            {!disk && descriptor.nullable && props.value !== null && (
+              <button
+                onClick={() => {
+                  setMenu(false);
+                  props.set(null);
+                }}
+              >
+                清除
+              </button>
+            )}
+          </ResourcePopover>
           {!disk && packagePicker && (
             <div className="mica-wb-resource-control">
               <select
@@ -656,7 +783,7 @@ export function ResourceField(props: {
               </button>
             </div>
           )}
-          {busy && <span role="status">选择／校验中…</span>}
+          {busy && <span role="status">{disk ? '正在读写镜像…' : '选择／校验中…'}</span>}
           {error && (
             <div role="alert">
               {error}
@@ -665,7 +792,8 @@ export function ResourceField(props: {
                 onClick={() => {
                   setError('');
                   setRetry((value) => value + 1);
-                  if (!props.disabled && retryChoice.current) void runAction(retryChoice.current);
+                  if (props.disabled && canReadDisk) void runAction(readDisk, true);
+                  else if (retryChoice.current) void runAction(retryChoice.current);
                 }}
               >
                 重试
@@ -684,7 +812,11 @@ export function ResourceField(props: {
               <div className="mica-wb-resource-details">UUID：{reference.assetId}</div>
             )}
             {!program && reference?.mode === 'deviceData' && (
-              <div className="mica-wb-resource-details">路径：{reference.path}</div>
+              <>
+                <div>路径：{reference.path}</div>
+                <div>镜像大小：{diskSize === undefined ? '不可用' : `${diskSize} B`}</div>
+                {descriptor.maxBytes !== undefined && <div>容量上限：{descriptor.maxBytes} B</div>}
+              </>
             )}
             {program && (
               <div className="mica-wb-resource-details">
@@ -763,6 +895,21 @@ export function ResourceField(props: {
               </div>
             )}
           </ResourcePopover>
+          {fat32Disk && (
+            <Fat32BrowserPopover
+              id={fat32Id}
+              anchor={fat32Button}
+              open={fat32Browser}
+              onClose={() => setFat32Browser(false)}
+              title={descriptor.title ?? props.name}
+              diskPath={reference.path}
+              maxBytes={descriptor.maxBytes}
+              deviceData={props.deviceData!}
+              disabled={props.disabled}
+              overwriteDisk={overwriteDisk}
+              onError={props.onError}
+            />
+          )}
         </div>
       </div>
     </div>

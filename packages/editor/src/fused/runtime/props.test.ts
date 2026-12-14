@@ -287,7 +287,7 @@ async function start(
 }
 
 describe('fused presentation props', () => {
-  it('loads a read-only disk by deviceData path without requiring a file extension', async () => {
+  it('loads a disk by deviceData path as Uint8Array without requiring a file extension', async () => {
     const bytes = Uint8Array.of(1, 2, 3);
     const requests: string[] = [];
     const modelImages: unknown[] = [];
@@ -308,46 +308,117 @@ describe('fused presentation props', () => {
           requests.push(path);
           return bytes;
         },
+        writeDisk: async () => {},
       },
     });
 
     expect(requests).toEqual(['rom']);
     expect(bytesOf(runtime.display.instances[0]!.props, 'rom')).toEqual([1, 2, 3]);
-    expect(modelImages[0]).not.toBeInstanceOf(Uint8Array);
+    expect(modelImages[0]).toBeInstanceOf(Uint8Array);
     expect(Array.from(modelImages[0] as ArrayLike<number>)).toEqual([1, 2, 3]);
     expect(modelImages[1]).toBeNull();
     await runtime.dispose();
   });
 
-  it.each([
-    { mode: 'package', src: 'firmware.bin' },
-    { mode: 'project', projectId: 'rom-project' },
-    { mode: 'asset', assetId: 'rom-id', name: 'rom', loadAddress: 0 },
-  ] as const)('rejects invalid disk references during run preparation (%j)', async (reference) => {
-    const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
-    let modelsCreated = 0;
+  it('validates fat32 disks during run preparation and rejects corrupted images', async () => {
+    const { FAT32_MIN_IMAGE_BYTES, formatFat32Image } = await import('@mica-js/sdk/fused');
+    const validFat32 = formatFat32Image(FAT32_MIN_IMAGE_BYTES);
+    const modelImages: unknown[] = [];
+    const runtime = await start('run', {
+      manifest: {
+        ...ASSET_MANIFEST,
+        model: { entry: 'model.js' },
+        properties: {
+          sd: {
+            type: 'disk',
+            format: 'fat32',
+            maxBytes: FAT32_MIN_IMAGE_BYTES,
+            nullable: true,
+            default: null,
+          },
+        },
+      },
+      overrides: { [INSTANCE_ID]: { sd: { mode: 'deviceData', path: 'U1/sd.img' } } },
+      createModel({ props }) {
+        modelImages.push(props['sd']);
+        return emptyModel();
+      },
+      resources: {
+        readDisk: async () => validFat32,
+        writeDisk: async () => {},
+      },
+    });
+    expect(modelImages[0]).toBeInstanceOf(Uint8Array);
+    expect((modelImages[0] as Uint8Array).byteLength).toBe(FAT32_MIN_IMAGE_BYTES);
+    await runtime.dispose();
+
+    const badDiagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
     await expect(
       start('run', {
-        diagnostics,
+        diagnostics: badDiagnostics,
         manifest: {
           ...ASSET_MANIFEST,
           model: { entry: 'model.js' },
-          properties: { rom: { type: 'disk', nullable: true, default: null } },
+          properties: {
+            sd: {
+              type: 'disk',
+              format: 'fat32',
+              maxBytes: FAT32_MIN_IMAGE_BYTES,
+              nullable: true,
+              default: null,
+            },
+          },
         },
-        overrides: { [INSTANCE_ID]: { rom: reference } },
-        createModel() {
-          modelsCreated += 1;
-          return emptyModel();
+        overrides: { [INSTANCE_ID]: { sd: { mode: 'deviceData', path: 'U1/bad.img' } } },
+        resources: {
+          readDisk: async () => new Uint8Array(FAT32_MIN_IMAGE_BYTES),
+          writeDisk: async () => {},
         },
       }),
-    ).rejects.toThrow('A disk requires a {"mode": "deviceData", "path": ...} reference.');
-    expect(diagnostics).toContainEqual(
-      expect.objectContaining({ code: 'schema/invalid-value', instanceId: INSTANCE_ID }),
+    ).rejects.toThrow('disk/invalid-filesystem');
+    expect(badDiagnostics).toContainEqual(
+      expect.objectContaining({ code: 'disk/invalid-filesystem', instanceId: INSTANCE_ID }),
     );
-    expect(modelsCreated).toBe(0);
   });
 
-  it('rejects two writable disks that target the same deviceData path', async () => {
+  it.each([
+    { mode: 'package', src: 'firmware.bin' },
+    { mode: 'project', projectId: 'rom-project' },
+    { mode: 'asset', assetId: 'rom-id', name: 'rom.bin' },
+    { mode: 'asset', assetId: 'rom-id', name: 'rom', loadAddress: 0 },
+  ] as const)(
+    'rejects non-deviceData disk references during run preparation (%j)',
+    async (reference) => {
+      const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
+      let modelsCreated = 0;
+      await expect(
+        start('run', {
+          diagnostics,
+          manifest: {
+            ...ASSET_MANIFEST,
+            model: { entry: 'model.js' },
+            properties: { rom: { type: 'disk', nullable: true, default: null } },
+          },
+          overrides: { [INSTANCE_ID]: { rom: reference } },
+          createModel() {
+            modelsCreated += 1;
+            return emptyModel();
+          },
+          resources: {
+            resolveResource: async () => Uint8Array.of(1, 2),
+            readDisk: async () => Uint8Array.of(1, 2),
+            writeDisk: async () => {},
+          },
+        }),
+      ).rejects.toThrow('A disk requires a {"mode": "deviceData", "path": ...} reference.');
+      expect(diagnostics).toContainEqual(
+        expect.objectContaining({ code: 'schema/invalid-value', instanceId: INSTANCE_ID }),
+      );
+      expect(modelsCreated).toBe(0);
+    },
+  );
+
+  it('rejects two disks that target the same deviceData path', async () => {
     const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
     await expect(
       start('run', {
@@ -356,7 +427,7 @@ describe('fused presentation props', () => {
           ...ASSET_MANIFEST,
           model: { entry: 'model.js' },
           properties: {
-            rom: { type: 'disk', access: 'read-write', nullable: true, default: null },
+            rom: { type: 'disk', nullable: true, default: null },
           },
         },
         overrides: {
@@ -374,7 +445,7 @@ describe('fused presentation props', () => {
     );
   });
 
-  it('rejects a writable disk when the host has no deviceData writer', async () => {
+  it('rejects a disk when the host has no deviceData writer', async () => {
     const diagnostics: Array<{ code: string; message: string; instanceId?: string }> = [];
     await expect(
       start('run', {
@@ -383,7 +454,7 @@ describe('fused presentation props', () => {
           ...ASSET_MANIFEST,
           model: { entry: 'model.js' },
           properties: {
-            rom: { type: 'disk', access: 'read-write', nullable: true, default: null },
+            rom: { type: 'disk', nullable: true, default: null },
           },
         },
         overrides: { [INSTANCE_ID]: { rom: { mode: 'deviceData', path: 'rom.bin' } } },
@@ -414,7 +485,7 @@ describe('fused presentation props', () => {
     );
   });
 
-  it('keeps writable disk I/O at session boundaries and re-reads the saved image', async () => {
+  it('keeps disk I/O at session boundaries and re-reads the saved image', async () => {
     let stored = Uint8Array.of(1, 2, 3);
     let reads = 0;
     const writtenPaths: string[] = [];
@@ -434,7 +505,7 @@ describe('fused presentation props', () => {
       manifest: {
         ...ASSET_MANIFEST,
         model: { entry: 'model.js' },
-        properties: { rom: { type: 'disk', access: 'read-write', nullable: true, default: null } },
+        properties: { rom: { type: 'disk', nullable: true, default: null } },
       },
       overrides: { [INSTANCE_ID]: { rom: { mode: 'deviceData', path: 'rom.bin' } } },
       createModel({ props }) {

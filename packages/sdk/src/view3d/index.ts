@@ -27,6 +27,9 @@ export type {
 } from './helpers.js';
 export {
   createScene3DCoSimulation,
+  resolveScene3DCoSimulationConfig,
+  validateTimeLimit as validateScene3DTimeLimit,
+  type Scene3DTimeLimitEvent,
   type Scene3DCoSimulation,
   type Scene3DCoSimulationOptions,
   type Scene3DImageDecoder,

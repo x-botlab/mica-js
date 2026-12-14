@@ -727,6 +727,25 @@ describe('HeadlessRuntime IWorkbenchDebugService (RFC 0033 / RFC 0034)', () => {
     expect(sleepRt.getState()).toEqual({ status: 'paused', simTime: 6_000 });
     await sleepRt.dispose();
 
+    const capped = await createHeadlessRuntime({
+      document: docFor(sleepManifest, { mode: 'sleep' }),
+      registry: createRegistry({ [NO_CAP_MCU_ID]: sleepManifest }),
+      loadModule: async () => ({ model: CPU_IR, create: createMcuFactory() }),
+      step: STEP,
+      maxVirtualTimePs: toTimePs(1_234, 'ps'),
+    });
+    await capped.debug.stepInstruction(U1);
+    expect(await capped.debug.stepInstruction(U1)).toMatchObject({
+      outcome: 'stopped',
+      simTime: 1_234,
+      stop: { reason: 'pause' },
+    });
+    await capped.debug.continue();
+    await capped.resume();
+    await capped.step();
+    expect(capped.getState()).toEqual({ status: 'paused', simTime: 1_234 });
+    await capped.dispose();
+
     // 3) Faulted state emits fault DebugStopEvent and preserves read-only inspection while blocking controls.
     const faultManifest = createMcuManifest();
     const faultRt = await createHeadlessRuntime({

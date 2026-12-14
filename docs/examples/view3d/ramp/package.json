@@ -18,11 +18,13 @@
   "properties": {
     "lengthMm": {
       "type": "number",
+      "title": "坡道长度 (mm)",
       "default": 120,
       "exclusiveMin": 0
     },
     "riseMm": {
       "type": "number",
+      "title": "坡道高度 (mm)",
       "default": 30,
       "exclusiveMin": 0
     }

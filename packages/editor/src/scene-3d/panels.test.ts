@@ -1,5 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { PerspectiveCamera } from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   Scene3DConnection,
@@ -7,12 +9,77 @@ import type {
   Scene3DPhysicsConfig,
 } from '@mica-js/document/scene-3d';
 import { SceneDebugPanel } from './debug-panel';
-import { PoseFields, PropertyField } from './property-fields';
+import { InspectorGroup, PoseFields, PropertyField } from './property-fields';
 import { ScenePathPanel } from './path-panel';
 import { ScenePhysicsPanel } from './physics-panel';
+import { scenePanelLayout } from './scene-sidebar';
 import { SpeedPicker } from './speed-picker';
-import { isClosingPathSnap, sameConnections, snapPathCursorPoint } from './viewport-utils';
+import { groupSceneTools, TOOLS } from './toolbar';
+import { Scene3DBottomBars } from './viewport-overlays';
+import {
+  isClosingPathSnap,
+  maintainOrbitDistance,
+  sameConnections,
+  snapPathCursorPoint,
+} from './viewport-utils';
 import { ScenePendingWirePanel, SceneWirePanel } from './wire-panel';
+
+describe('scene panels', () => {
+  it('overlays the canvas on phones and keeps the desktop sidebar inline', () => {
+    expect(scenePanelLayout(390, 844)).toBe('sheet');
+    expect(scenePanelLayout(844, 390)).toBe('overlay');
+    expect(scenePanelLayout(844, 700)).toBe('inline');
+  });
+});
+
+describe('scene camera', () => {
+  it('keeps moving past the original pivot without slowing pan or dolly to a stop', () => {
+    const camera = new PerspectiveCamera(42);
+    camera.position.z = 100;
+    const orbit = new OrbitControls(camera);
+    orbit.domElement = { clientHeight: 800 } as HTMLElement;
+    orbit.minDistance = 0.5;
+    orbit.addEventListener('change', () => maintainOrbitDistance(orbit));
+    orbit.dollyIn(0.95);
+    expect(camera.position.z).toBeCloseTo(95);
+    expect(orbit.target.z).toBe(0);
+    for (let i = 0; i < 110; i++) orbit.dollyIn(0.95);
+    const z = camera.position.z;
+    expect(z).toBeLessThan(0);
+    orbit.pan(100, 0);
+    expect(Math.abs(camera.position.x)).toBeGreaterThan(1);
+    orbit.dollyIn(0.95);
+    expect(camera.position.z).toBeLessThan(z);
+  });
+
+  it.each([false, true])('only exposes follow as a toggle (following: %s)', (followCamera) => {
+    const html = renderToStaticMarkup(
+      createElement(Scene3DBottomBars, {
+        fps: 0,
+        speedText: '',
+        simTimeMs: 0,
+        running: false,
+        paused: false,
+        followCamera,
+        onSetView: vi.fn(),
+        onFit: vi.fn(),
+        onToggleFollow: vi.fn(),
+      }),
+    );
+    expect(html.match(/aria-pressed=/g)).toHaveLength(1);
+    expect(html).toMatch(new RegExp(`aria-label="跟随"[^>]*aria-pressed="${followCamera}"`));
+  });
+});
+
+describe('scene toolbar', () => {
+  it('keeps the active tool accessible when shrinking and restores the full rail when growing', () => {
+    const { rail, overflow } = groupSceneTools('path', true);
+    expect(rail.map(({ id }) => id)).toEqual(['select', 'translate', 'path']);
+    expect(overflow.map(({ id }) => id)).toEqual(['rotate', 'wire']);
+    expect(groupSceneTools('wire', true).overflow.map(({ id }) => id)).toContain('path');
+    expect(groupSceneTools('wire', false)).toEqual({ rail: TOOLS, overflow: [] });
+  });
+});
 
 describe('ScenePathPanel & ScenePhysicsPanel', () => {
   it('renders magnetic strength presets, smooth and closed options for magnetic paths', () => {
@@ -157,6 +224,77 @@ describe('ScenePathPanel & ScenePhysicsPanel', () => {
     expect(html).toContain('aria-checked="true"');
   });
 
+  const propertyProps = {
+    overridden: true,
+    disabled: true,
+    instanceId: 'inst-1',
+    deviceId: 'demo:bot',
+    designator: undefined,
+    packagePaths: [],
+    assets: undefined,
+    deviceData: undefined,
+    programs: undefined,
+    exclusiveAsset: (id: string | undefined) => id,
+    validateResource: async () => undefined,
+    onOpenProject: vi.fn(),
+    onError: vi.fn(),
+    reset: vi.fn(),
+    commit: vi.fn(),
+    commitResource: async () => undefined,
+  };
+
+  it('disables individual editors while keeping the FAT32 browser available', () => {
+    const html = renderToStaticMarkup(
+      createElement(InspectorGroup, {
+        title: '器件属性',
+        icon: 'symbol-property',
+        children: createElement(PropertyField, {
+          ...propertyProps,
+          name: 'card',
+          descriptor: { type: 'disk', format: 'fat32' },
+          value: { mode: 'deviceData', path: 'card.img' },
+          deviceData: { read: vi.fn(), write: vi.fn() },
+        }),
+      }),
+    );
+    expect(html).not.toMatch(/<fieldset[^>]*disabled/);
+    expect(html).toMatch(/<button(?![^>]*disabled)[^>]*aria-label="管理盘内文件"/);
+
+    for (const type of ['boolean', 'enum', 'string', 'number'] as const) {
+      const field = renderToStaticMarkup(
+        createElement(PropertyField, {
+          ...propertyProps,
+          name: 'test',
+          descriptor: { type },
+          value: undefined,
+        }),
+      );
+      expect(field).toMatch(/<(input|select)[^>]*disabled/);
+    }
+    const pose = renderToStaticMarkup(
+      createElement(PoseFields, {
+        value: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] },
+        disabled: true,
+        onChange: vi.fn(),
+      }),
+    );
+    expect(pose.match(/<input[^>]*disabled/g)).toHaveLength(6);
+  });
+
+  it('includes the unit once in numeric property labels', () => {
+    for (const title of ['高度', '高度 (mm)']) {
+      const field = renderToStaticMarkup(
+        createElement(PropertyField, {
+          ...propertyProps,
+          name: 'riseMm',
+          descriptor: { type: 'number', title, unit: 'mm' },
+          value: 30,
+        }),
+      );
+      expect(field).toContain('aria-label="高度 (mm)"');
+    }
+  });
+
   it('renders PoseFields and PropertyField controls cleanly', () => {
     const poseHtml = renderToStaticMarkup(
       createElement(PoseFields, {
@@ -172,6 +310,7 @@ describe('ScenePathPanel & ScenePhysicsPanel', () => {
 
     const propHtml = renderToStaticMarkup(
       createElement(PropertyField, {
+        ...propertyProps,
         name: 'mode',
         descriptor: {
           type: 'enum',
@@ -182,22 +321,7 @@ describe('ScenePathPanel & ScenePhysicsPanel', () => {
           ],
         },
         value: 'fast',
-        overridden: true,
         disabled: false,
-        instanceId: 'inst-1',
-        deviceId: 'demo:bot',
-        designator: undefined,
-        packagePaths: [],
-        assets: undefined,
-        deviceData: undefined,
-        programs: undefined,
-        exclusiveAsset: (id) => id,
-        validateResource: async () => undefined,
-        onOpenProject: vi.fn(),
-        onError: vi.fn(),
-        reset: vi.fn(),
-        commit: vi.fn(),
-        commitResource: async () => undefined,
       }),
     );
     expect(propHtml).toContain('工作模式');

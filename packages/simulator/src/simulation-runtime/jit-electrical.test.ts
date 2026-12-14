@@ -1,8 +1,17 @@
 import { createDeviceBuilder, types } from '@mica-js/device-model';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as electrical from '../electrical';
+import {
+  ELECTRICAL_DEFERRAL,
+  type ElectricalDeferral,
+  type ElectricalNetwork,
+  type ElectricalPin,
+} from '../electrical';
 import { createBoard, createDeviceLibrary } from '../runtime';
 import type { Instance } from '../runtime/instance';
 import { directJitStats } from '../runtime/jit';
+import { runDirect } from '../runtime/jit/direct';
+import type { JitRuntimeHost } from '../runtime/jit/stats';
 import type { Jit } from '../runtime/state';
 import type { Board, JitTranslate } from '../types';
 
@@ -319,6 +328,155 @@ function edgeRecords(scenario: Scenario): EdgeRecord[] {
 }
 
 describe('direct JIT electrical publication', () => {
+  it('flushes a deferred pin only after admitting an instruction that reads it through a helper', () => {
+    const mcu = createDeviceBuilder({ name: 'SampleReader' });
+    mcu.memory({ name: 'code', length: 2 });
+    mcu.state({ name: 'pc', type: types.number, initial: 0 });
+    mcu.state({ name: 'seen', type: types.number, initial: -1 });
+    for (const pin of ['pinA', 'pinB']) {
+      mcu.pin({ name: pin, low: 0.8, high: 2 });
+      mcu.fn({ name: `read_${pin}`, params: [], returns: types.number }, (body) => {
+        body.returnValue(
+          body.select(
+            types.number,
+            body.equal(
+              types.logic,
+              body.field(body.readSample(pin), 'level'),
+              types.logic.members.high,
+            ),
+            (high) => high.constant(types.number, 1),
+            (low) => low.constant(types.number, 0),
+          ),
+        );
+      });
+    }
+    const driver = createDeviceBuilder({ name: 'SampleDriver' });
+    driver.pin({ name: 'vcc' });
+    driver.pin({ name: 'gnd' });
+    driver.pin({
+      name: 'passive',
+      initial: (body) =>
+        body.returnValue(body.resistor(body.pin('pinB'), body.constant(types.number, 100))),
+    });
+    driver.pin({
+      name: 'pinB',
+      low: 0.8,
+      high: 2,
+      initial: (body) =>
+        body.returnValue(body.resistor(body.pin('gnd'), body.constant(types.number, 25))),
+    });
+    const translate: JitTranslate = ({ pc }, block) => {
+      block.instruction({ pc, nextPc: pc }, (body) => {
+        body.writeState('seen', body.callValue(pc === 0 ? 'read_pinA' : 'read_pinB', types.number));
+        body.elapse(body.constant(types.number, 1));
+      });
+      return block.finish();
+    };
+    const library = createDeviceLibrary([
+      {
+        id: 'mcu',
+        model: mcu.finish(),
+        create: (context) => {
+          const registration = context.attachJit({
+            entry: 'mcu',
+            code: 'code',
+            pc: 'pc',
+            translate,
+          });
+          return { sync() {}, dispose: () => registration.dispose() };
+        },
+      },
+      { id: 'driver', model: driver.finish(), create: () => ({ sync() {}, dispose() {} }) },
+    ]);
+    const board = createBoard(
+      library,
+      {
+        instances: [
+          { id: 'mcu', type: 'mcu' },
+          { id: 'driver', type: 'driver' },
+        ],
+        nets: [
+          { id: 'a', voltage: 0, pins: [{ instance: 'mcu', pin: 'pinA' }] },
+          { id: 'vcc', voltage: 3.3, pins: [{ instance: 'driver', pin: 'vcc' }] },
+          { id: 'gnd', voltage: 0, pins: [{ instance: 'driver', pin: 'gnd' }] },
+          {
+            id: 'b',
+            pins: [
+              { instance: 'mcu', pin: 'pinB' },
+              { instance: 'driver', pin: 'pinB' },
+            ],
+          },
+        ],
+      },
+      { execution: 'throughput', boardFusion: false },
+    );
+    try {
+      board.runUntil(1);
+      const runtime = board as unknown as JitRuntimeHost & {
+        executionEnd: number;
+        readonly instances: readonly Instance[];
+        readonly network: ElectricalNetwork;
+        readonly deferredElectricalLength: number;
+        markElectricalDirty(slot: number): void;
+      };
+      const [cpu, source] = runtime.instances as readonly [Instance, Instance];
+      const jit = cpu.jits[0] as Jit;
+      const pin = source.pins.get('pinB')!;
+      const slot = runtime.electricalSlot(pin);
+      const low = pin.intent;
+      const high = [{ to: source.pins.get('vcc')!, resistance: 25 }];
+      for (const intent of [high, low]) {
+        pin.intent = intent;
+        runtime.network.solveSlot(slot);
+      }
+      const deferHigh = () => {
+        pin.intent = high;
+        runtime.markElectricalDirty(slot);
+        runtime.boundary();
+        expect(runtime.deferredElectricalLength).toBe(1);
+        expect(pin.sample.level).toBe('low');
+      };
+      const runOneDirect = () => {
+        const calls = directJitStats(jit)!.directCalls;
+        runtime.executionEnd = runtime.time + 1;
+        expect(runDirect(runtime, jit)).toBe('ran');
+        expect(directJitStats(jit)!.directCalls).toBe(calls + 1);
+      };
+      const finishPausedInstruction = () => {
+        if (jit.direct?.frame.resume) runOneDirect();
+        expect(jit.direct?.frame.resume).toBe(0);
+      };
+
+      expect(jit.direct?.session.has(0)).toBe(true);
+      expect(jit.direct?.session.has(1)).toBe(false);
+      finishPausedInstruction();
+      cpu.host.write('seen', -1);
+      deferHigh();
+      runOneDirect();
+      expect(runtime.deferredElectricalLength).toBe(1);
+      expect(pin.sample.level).toBe('low');
+      expect(cpu.states.get('seen')).toBe(0);
+
+      finishPausedInstruction();
+      board.runUntil(runtime.time);
+      pin.intent = low;
+      runtime.network.solveSlot(slot);
+      cpu.host.write('pc', 1);
+      board.runUntil(runtime.time + 1);
+      expect(jit.direct?.session.has(1)).toBe(true);
+      expect(cpu.states.get('seen')).toBe(0);
+
+      finishPausedInstruction();
+      deferHigh();
+      runOneDirect();
+      expect(runtime.deferredElectricalLength).toBe(0);
+      expect(pin.sample.level).toBe('high');
+      expect(cpu.states.get('seen')).toBe(1);
+    } finally {
+      board.dispose();
+    }
+  });
+
   it.each([
     {
       name: 'continues only strictly before the next event and deadline',
@@ -623,6 +781,427 @@ describe('direct JIT electrical publication', () => {
       expect(state('seenReaction')).toBe(reactionValue - 1);
     } finally {
       scenario.board.dispose();
+    }
+  });
+});
+
+function deferralOf(network: ElectricalNetwork): ElectricalDeferral {
+  return (network as ElectricalNetwork & { [ELECTRICAL_DEFERRAL]: ElectricalDeferral })[
+    ELECTRICAL_DEFERRAL
+  ];
+}
+
+function electricalFixture() {
+  const makePin = (name: string): ElectricalPin => ({
+    id: name,
+    instance: 'test',
+    name,
+    low: 0.8,
+    high: 2,
+    intent: [],
+    sample: { voltage: null, level: 'unknown', status: 'floating' },
+  });
+  const vcc = makePin('vcc');
+  const gnd = makePin('gnd');
+  const a = makePin('a');
+  const b = makePin('b');
+  const leaf = makePin('leaf');
+  const chain = ['c0', 'c1', 'c2', 'c3'].map(makePin);
+  const pins = [vcc, gnd, a, b, leaf, ...chain];
+  const network = electrical.createElectricalNetwork(pins, [
+    { id: 'vcc', pins: [vcc], voltage: 3.3 },
+    { id: 'gnd', pins: [gnd], voltage: 0 },
+  ]);
+  const islandHigh = [{ to: vcc, resistance: 25 }];
+  const islandLow = [{ to: gnd, resistance: 50 }];
+  const leafHigh = [{ to: vcc, resistance: 25 }];
+  const leafLow = [{ to: gnd, resistance: 25 }];
+  a.intent = islandHigh;
+  b.intent = [
+    { to: a, resistance: 100 },
+    { to: gnd, resistance: 200 },
+  ];
+  leaf.intent = leafLow;
+  chain[0]!.intent = [
+    { to: vcc, resistance: 150 },
+    { to: chain[1]!, resistance: 100 },
+  ];
+  chain[1]!.intent = [{ to: chain[2]!, resistance: 100 }];
+  chain[2]!.intent = [{ to: chain[3]!, resistance: 100 }];
+  chain[3]!.intent = [{ to: gnd, resistance: 150 }];
+  network.solve();
+  return { pins, network, a, leaf, chain, vcc, gnd, islandHigh, islandLow, leafHigh, leafLow };
+}
+
+function createLazyLeafBoard(boardFusion: boolean): Board {
+  const builder = createDeviceBuilder({ name: 'LazyLeaf' });
+  builder.pin({ name: 'vcc' });
+  builder.pin({ name: 'gnd' });
+  builder.pin({
+    name: 'leaf',
+    initial: (body) =>
+      body.returnValue(body.resistor(body.pin('gnd'), body.constant(types.number, 25))),
+  });
+  const library = createDeviceLibrary([
+    { id: 'dut', model: builder.finish(), create: () => ({ sync() {}, dispose() {} }) },
+  ]);
+  return createBoard(
+    library,
+    {
+      instances: [{ id: 'dut', type: 'dut' }],
+      nets: [
+        { id: 'vcc', voltage: 3.3, pins: [{ instance: 'dut', pin: 'vcc' }] },
+        { id: 'gnd', voltage: 0, pins: [{ instance: 'dut', pin: 'gnd' }] },
+      ],
+    },
+    { execution: 'throughput', boardFusion },
+  );
+}
+
+describe('electrical block and island updates', () => {
+  it('solves resistance changes in a separate block while the island block is stale', () => {
+    const fast = electricalFixture();
+    const reference = electricalFixture();
+    const tail = fast.chain[3]!;
+    const before = fast.network.stats;
+
+    for (let step = 0; step < 6; step++) {
+      fast.a.intent = step % 2 === 0 ? fast.islandLow : fast.islandHigh;
+      reference.a.intent = step % 2 === 0 ? reference.islandLow : reference.islandHigh;
+      fast.network.solveSlot(2);
+      reference.network.solve();
+      expect(fast.pins.map((pin) => pin.sample)).toEqual(reference.pins.map((pin) => pin.sample));
+
+      tail.intent = [{ to: fast.gnd, resistance: 151 + step }];
+      reference.chain[3]!.intent = [{ to: reference.gnd, resistance: 151 + step }];
+      fast.network.solve([tail]);
+      reference.network.solve();
+      expect(fast.pins.map((pin) => pin.sample)).toEqual(reference.pins.map((pin) => pin.sample));
+
+      expect(fast.network.solveSlots([])).toEqual([]);
+      expect(fast.network.solve()).toEqual([]);
+    }
+
+    expect(fast.network.stats.topologyPrepares).toBe(before.topologyPrepares);
+    expect(fast.network.stats.cacheHits).toBe(before.cacheHits);
+    expect(fast.network.stats.factorizations).toBe(before.factorizations + 6);
+
+    // A general resistance update to the stale block still rebuilds the partition.
+    fast.a.intent = [{ to: fast.vcc, resistance: 75 }];
+    reference.a.intent = [{ to: reference.vcc, resistance: 75 }];
+    fast.network.solve([fast.a]);
+    reference.network.solve();
+    expect(fast.network.stats.topologyPrepares).toBe(before.topologyPrepares + 1);
+    expect(fast.pins.map((pin) => pin.sample)).toEqual(reference.pins.map((pin) => pin.sample));
+  });
+
+  it('retains a warmed two-node LUT through an unrelated topology rebuild', () => {
+    const { network, a, leaf, chain, gnd, islandLow, islandHigh, leafHigh } = electricalFixture();
+    leaf.intent = [];
+    network.solve();
+    for (const intent of [islandLow, islandHigh]) {
+      a.intent = intent;
+      network.solveSlot(2);
+    }
+
+    const before = network.stats.topologyPrepares;
+    leaf.intent = leafHigh;
+    expect(network.solveSlot(4)).toEqual([4]);
+    expect(network.solve()).toEqual([]);
+    expect(network.stats.topologyPrepares).toBe(before);
+    // The leaf gained a branch with no block index, so the next general update
+    // rebuilds the topology even though the resistance change is elsewhere.
+    const tail = chain[3]!;
+    tail.intent = [{ to: gnd, resistance: 175 }];
+    network.solve([tail]);
+    expect(network.stats.topologyPrepares).toBe(before + 1);
+
+    const defer = vi.fn();
+    const stats = network.stats;
+    const deferral = deferralOf(network);
+    deferral.configure(vi.fn(), () => true, defer, vi.fn());
+    a.intent = islandLow;
+    deferral.solveSlotOrDefer(2);
+    // A two-node island can defer only when its intent tuple already has a LUT entry.
+    expect(defer).toHaveBeenCalledExactlyOnceWith(2, [2, 3]);
+    expect(network.stats).toEqual(stats);
+    expect(network.solveSlot(2)).toEqual([2, 3]);
+  });
+
+  it('commits a mixed leaf and island batch in one solve and rejects invalid batches atomically', () => {
+    const fast = electricalFixture();
+    const reference = electricalFixture();
+    for (const intent of [fast.leafHigh, fast.leafLow]) {
+      fast.leaf.intent = intent;
+      fast.network.solveSlot(4);
+    }
+    const before = fast.network.stats;
+    fast.leaf.intent = fast.leafHigh;
+    fast.a.intent = fast.islandLow;
+    reference.leaf.intent = reference.leafHigh;
+    reference.a.intent = reference.islandLow;
+    expect(fast.network.solveSlots([4, 2, 4])).toEqual([2, 3, 4]);
+    reference.network.solve();
+    expect(fast.pins.map((pin) => pin.sample)).toEqual(reference.pins.map((pin) => pin.sample));
+    expect(fast.network.stats).toMatchObject({
+      solves: before.solves + 1,
+      leafPropagations: before.leafPropagations + 1,
+      topologyPrepares: before.topologyPrepares,
+      factorizations: before.factorizations,
+      cacheHits: before.cacheHits,
+    });
+
+    const settled = fast.network.stats;
+    const samples = fast.pins.map((pin) => pin.sample);
+    fast.leaf.intent = fast.leafLow;
+    fast.a.intent = [{ to: fast.gnd, resistance: -5 }];
+    expect(() => fast.network.solveSlots([4, 2])).toThrow('Resistance must be finite');
+    const defer = vi.fn();
+    const flush = vi.fn();
+    const deferral = deferralOf(fast.network);
+    deferral.configure(vi.fn(), () => true, defer, flush);
+    expect(() => deferral.solveBatchOrDefer([4, 2], 2)).toThrow('Resistance must be finite');
+    expect(defer).not.toHaveBeenCalled();
+    expect(flush).not.toHaveBeenCalled();
+    fast.pins.forEach((pin, slot) => expect(pin.sample).toBe(samples[slot]));
+    expect(fast.network.stats).toEqual(settled);
+
+    // The leaf stays pending when only the island needs to publish immediately.
+    fast.a.intent = fast.islandHigh;
+    reference.a.intent = reference.islandHigh;
+    deferral.configure(vi.fn(), (slots) => slots[0] === 4, defer, flush);
+    deferral.solveBatchOrDefer([4, 2], 2);
+    reference.network.solve();
+    expect(fast.pins.map((pin) => pin.sample)).toEqual(reference.pins.map((pin) => pin.sample));
+    expect(fast.network.stats.solves).toBe(settled.solves + 1);
+    expect(flush).toHaveBeenCalledTimes(1);
+    expect(defer).toHaveBeenCalledExactlyOnceWith(4, [4]);
+    expect(fast.network.solveSlot(4)).toEqual([4]);
+    expect(fast.leaf.sample.voltage).toBe(0);
+  });
+
+  it('solves together a leaf and an island that still includes it in the partition', () => {
+    const fast = electricalFixture();
+    const reference = electricalFixture();
+    const join = ({ islandHigh, leaf }: typeof fast) => [
+      ...islandHigh,
+      { to: leaf, resistance: 100 },
+    ];
+    for (const fixture of [fast, reference]) {
+      for (const intent of [fixture.leafHigh, fixture.leafLow]) {
+        fixture.leaf.intent = intent;
+        fixture.network.solveSlot(4);
+      }
+      fixture.a.intent = join(fixture);
+      fixture.network.solve();
+      fixture.a.intent = fixture.islandHigh;
+      // Removing this branch locally makes the leaf eligible again, while the
+      // prepared island still includes it.
+      fixture.network.solveSlot(2);
+      fixture.a.intent = join(fixture);
+      fixture.leaf.intent = fixture.leafHigh;
+    }
+    const before = fast.network.stats;
+    expect(fast.network.solveSlots([4, 2])).toEqual([2, 3, 4]);
+    reference.network.solve();
+    expect(fast.pins.map((pin) => pin.sample)).toEqual(reference.pins.map((pin) => pin.sample));
+    expect(fast.network.stats.leafPropagations).toBe(before.leafPropagations);
+  });
+
+  it('defers an unsubscribed leaf on a fused board until the board flushes', () => {
+    const createNetwork = vi.spyOn(electrical, 'createElectricalNetwork');
+    const board = createLazyLeafBoard(true);
+    try {
+      board.runUntil(0);
+      const pins = createNetwork.mock.calls[0]![0];
+      const network = createNetwork.mock.results[0]!.value as ElectricalNetwork;
+      const leafSlot = pins.findIndex((pin) => pin.name === 'leaf');
+      const leaf = pins[leafSlot]!;
+      const vcc = pins.find((pin) => pin.name === 'vcc')!;
+      const low = leaf.intent;
+      const high = [{ to: vcc, resistance: 25 }];
+      // Admit both leaf shapes before testing the board's lazy path.
+      for (const intent of [high, low]) {
+        leaf.intent = intent;
+        network.solveSlot(leafSlot);
+      }
+      const deferral = deferralOf(network);
+      const before = network.stats.solves;
+      leaf.intent = high;
+      deferral.solveSlotOrDefer(leafSlot);
+      expect(network.stats.solves).toBe(before);
+      expect(leaf.sample.voltage).toBe(0);
+      board.runUntil(1);
+      expect(network.stats.solves).toBe(before + 1);
+      expect(leaf.sample.voltage).toBe(3.3);
+
+      leaf.intent = low;
+      deferral.solveBatchOrDefer([leafSlot, pins.indexOf(vcc)], 2);
+      expect(network.stats.solves).toBe(before + 1);
+      expect(leaf.sample.voltage).toBe(3.3);
+      board.runUntil(2);
+      expect(network.stats.solves).toBe(before + 2);
+      expect(leaf.sample.voltage).toBe(0);
+    } finally {
+      board.dispose();
+      createNetwork.mockRestore();
+    }
+  });
+
+  it('re-defers an unsubscribed leaf across boundaries and versions every toggle', () => {
+    const board = createLazyLeafBoard(true);
+    try {
+      board.runUntil(0);
+      const runtime = board as unknown as JitRuntimeHost & {
+        readonly instances: readonly Instance[];
+        readonly network: ElectricalNetwork;
+        readonly deferredElectricalLength: number;
+        readonly sampleSlotsBySlot: readonly { readonly version: number }[];
+        markElectricalDirty(slot: number): void;
+        promoteDeadPin(slot: number): void;
+      };
+      const { network } = runtime;
+      const { pins } = runtime.instances[0]!;
+      const leaf = pins.get('leaf')!;
+      const slot = runtime.electricalSlot(leaf);
+      // Route the otherwise dead pin through the residual electrical solver.
+      runtime.promoteDeadPin(slot);
+      const sampleSlot = runtime.sampleSlotsBySlot[slot]!;
+      const low = leaf.intent;
+      const high = [{ to: pins.get('vcc')!, resistance: 25 }];
+      // Admit both intents and leave the solved sample opposite the final intent.
+      for (const intent of [high, low, high]) {
+        leaf.intent = intent;
+        network.solveSlot(slot);
+      }
+      expect(leaf.sample.voltage).toBe(3.3);
+      const solves = network.stats.solves;
+      const version = sampleSlot.version;
+      for (const [index, intent] of [low, high, low].entries()) {
+        leaf.intent = intent;
+        runtime.markElectricalDirty(slot);
+        runtime.boundary();
+        expect(runtime.deferredElectricalLength).toBe(1);
+        expect(network.stats.solves).toBe(solves);
+        expect(sampleSlot.version).toBe(version + index + 1);
+      }
+
+      board.runUntil(1);
+      expect(runtime.deferredElectricalLength).toBe(0);
+      expect(network.stats.solves).toBe(solves + 1);
+      expect(leaf.sample.voltage).toBe(0);
+    } finally {
+      board.dispose();
+    }
+  });
+
+  it('preserves all eager batch solves when flushDeferredSlots runs inside solveBatchOrDefer (#444)', () => {
+    const buildBoard = (execution: 'throughput' | 'precise') => {
+      const builder = createDeviceBuilder({ name: 'DeferredFlushAliasing' });
+      builder.pin({ name: 'vcc' });
+      builder.pin({ name: 'gnd' });
+      builder.pin({
+        name: 'leaf',
+        initial: (body) =>
+          body.returnValue(body.resistor(body.pin('gnd'), body.constant(types.number, 25))),
+      });
+      builder.pin({
+        name: 'e0',
+        initial: (body) =>
+          body.returnValue(body.resistor(body.pin('gnd'), body.constant(types.number, 25))),
+      });
+      builder.pin({
+        name: 'e1',
+        initial: (body) =>
+          body.returnValue(body.resistor(body.pin('gnd'), body.constant(types.number, 25))),
+      });
+      // Give e0/e1 active observers so boardCanDefer declines them and routes them through eagerSlots.
+      builder.derived({ name: 'obsE0', type: types.logic }, (b) =>
+        b.returnValue(b.field(b.readSample('e0'), 'level')),
+      );
+      builder.derived({ name: 'obsE1', type: types.logic }, (b) =>
+        b.returnValue(b.field(b.readSample('e1'), 'level')),
+      );
+      builder.reaction(
+        {
+          name: 'watchE0',
+          sourcePath: ['obsE0'],
+          sourceType: types.logic,
+          previous: 'prev',
+          current: 'curr',
+          captures: [],
+        },
+        {},
+        () => {},
+      );
+      builder.reaction(
+        {
+          name: 'watchE1',
+          sourcePath: ['obsE1'],
+          sourceType: types.logic,
+          previous: 'prev',
+          current: 'curr',
+          captures: [],
+        },
+        {},
+        () => {},
+      );
+      const lib = createDeviceLibrary([
+        { id: 'dut', model: builder.finish(), create: () => ({ sync() {}, dispose() {} }) },
+      ]);
+      return createBoard(
+        lib,
+        {
+          instances: [{ id: 'dut', type: 'dut' }],
+          nets: [
+            { id: 'vcc', voltage: 3.3, pins: [{ instance: 'dut', pin: 'vcc' }] },
+            { id: 'gnd', voltage: 0, pins: [{ instance: 'dut', pin: 'gnd' }] },
+          ],
+        },
+        { execution, boardFusion: true },
+      );
+    };
+
+    for (const execution of ['throughput', 'precise'] as const) {
+      const board = buildBoard(execution);
+      try {
+        board.runUntil(0);
+        const runtime = board as unknown as JitRuntimeHost & {
+          readonly instances: readonly Instance[];
+          readonly deferredElectricalLength: number;
+          markElectricalDirty(slot: number): void;
+          promoteDeadPin(slot: number): void;
+        };
+        const { pins } = runtime.instances[0]!;
+        const vcc = pins.get('vcc')!;
+        const leaf = pins.get('leaf')!;
+        const e0 = pins.get('e0')!;
+        const e1 = pins.get('e1')!;
+        const leafSlot = runtime.electricalSlot(leaf);
+        const e0Slot = runtime.electricalSlot(e0);
+        const e1Slot = runtime.electricalSlot(e1);
+        runtime.promoteDeadPin(leafSlot);
+        runtime.promoteDeadPin(e0Slot);
+        runtime.promoteDeadPin(e1Slot);
+
+        // Step 1: change `leaf` so it becomes deferred in throughput mode (or eager in precise mode).
+        leaf.intent = [{ to: vcc, resistance: 25 }];
+        runtime.markElectricalDirty(leafSlot);
+        runtime.boundary();
+
+        // Step 2: update two eager observed pins in one batch; flushDeferredSlots must not clobber eagerSlots[0].
+        e0.intent = [{ to: vcc, resistance: 25 }];
+        e1.intent = [{ to: vcc, resistance: 25 }];
+        runtime.markElectricalDirty(e0Slot);
+        runtime.markElectricalDirty(e1Slot);
+        runtime.boundary();
+
+        expect(leaf.sample.voltage).toBe(3.3);
+        expect(e0.sample.voltage).toBe(3.3);
+        expect(e1.sample.voltage).toBe(3.3);
+      } finally {
+        board.dispose();
+      }
     }
   });
 });

@@ -4,6 +4,7 @@ export {
   type Scene3DBodyRef,
   type Scene3DCoSimulation,
   type Scene3DCoSimulationOptions,
+  type Scene3DTimeLimitEvent,
   type Scene3DElectricalFault,
   type Scene3DElectricalPinState,
   type Scene3DElectricalSnapshot,
@@ -22,6 +23,7 @@ export {
 } from './worker-protocol.js';
 export {
   attachScene3DCosimWorker,
+  attachScene3DElectricalWorker,
   createScene3DCosimWorkerClient,
   type Scene3DCosimWorkerAttachOptions,
   type Scene3DCosimWorkerClient,

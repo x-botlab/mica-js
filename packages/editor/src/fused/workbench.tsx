@@ -15,6 +15,7 @@ import { createContextKeyService } from './context';
 import {
   allocateDiskImagePath,
   collectDocumentDiskPaths,
+  diskExtension,
   initializeDeviceDiskImages,
   validateDiskBytes,
 } from './disk-images';
@@ -286,6 +287,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
     return Object.freeze({
       mode,
       simulationStatus: mode === 'run' ? simulation.status : undefined,
+      ...(mode === 'run' && simulation.timeLimit && { timeLimit: simulation.timeLimit }),
       busy,
       dirty: value.dirty,
       readOnly: value.readOnly,
@@ -530,6 +532,10 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
       registry: options.deviceProvider,
       step,
       simulationPacing: options.simulationPacing ?? 'realtime',
+      ...(options.resolveMaxVirtualTimePs && {
+        resolveMaxVirtualTimePs: options.resolveMaxVirtualTimePs,
+      }),
+      ...(options.onTimeLimitReached && { onTimeLimitReached: options.onTimeLimitReached }),
       mode: targetMode,
       container: environment,
       ...(options.programs === undefined ? {} : { programs: options.programs }),
@@ -1475,6 +1481,7 @@ export async function createWorkbench(options: IWorkbenchOptions): Promise<IWork
         collectDocumentDiskPaths(current),
         deviceData,
         signal,
+        diskExtension(descriptor),
       );
       await deviceData.write(path, copy);
       signal.throwIfAborted();

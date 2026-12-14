@@ -1,3 +1,4 @@
+import type { TimePs } from '@mica-js/core';
 import type { Disposable, Event } from '@mica-js/core/lifecycle';
 import type { DeviceLock, PropertyValue } from '@mica-js/document/fused';
 import type {
@@ -56,6 +57,12 @@ export interface Scene3DRun {
   getModel(instanceId: string): RuntimeModelClient | undefined;
   readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
   readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
+  readonly maxVirtualTimePs?: TimePs | undefined;
+  /** An already started worker may replay this event synchronously on subscription. */
+  readonly onDidReachTimeLimit?: Event<{
+    readonly nowPs: TimePs;
+    readonly maxVirtualTimePs: TimePs;
+  }>;
   readonly onDidElectricalSnapshot?: Event<Scene3DElectricalSnapshot>;
   readonly onDidSensorDebugSnapshot?: Event<PhysicsSensorDebugSnapshot>;
   readonly durationMs?: number;
@@ -107,9 +114,15 @@ export interface Scene3DWorkbenchOptions extends Omit<
 }
 
 export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
+  readonly followCamera: boolean;
+  readonly simulationTransition?: 'starting' | 'stopping' | 'restarting';
   readonly tool: Scene3DTool;
   readonly placing: boolean;
   readonly paused: boolean;
+  readonly timeLimit?: {
+    readonly maxVirtualTimePs: TimePs;
+    readonly phase: 'normal' | 'near' | 'reached';
+  };
   readonly timeScale: number;
   readonly muted: boolean;
 }

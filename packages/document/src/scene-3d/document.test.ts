@@ -405,10 +405,22 @@ describe('module scene document', () => {
     expect(session.document.physics).toEqual(doc.physics);
   });
 
+  it.each(['fast', 'precise'] as const)('saves and reopens %s physics accuracy', (accuracy) => {
+    const session = sessionOf({ ...empty, physics: { accuracy, stepMs: 1, substeps: 2 } });
+    const saved = session.execute({ type: 'save' });
+    if (!saved.ok) throw new Error(JSON.stringify(saved.diagnostics));
+    expect(documentOf(openScene3D(saved.text)).physics).toEqual({
+      accuracy,
+      stepMs: 1,
+      substeps: 2,
+    });
+  });
+
   it('rejects out-of-range physics fields with physics/invalid-config at exact JSON pointers', () => {
     const bad = openScene3D({
       ...empty,
       physics: {
+        accuracy: 'auto',
         gravityMmS2: [0, Number.NaN, 0],
         stepMs: 25,
         substeps: 0,
@@ -418,6 +430,7 @@ describe('module scene document', () => {
     expect(bad).toMatchObject({
       ok: false,
       diagnostics: [
+        { code: 'physics/invalid-config', pointer: '/physics/accuracy' },
         { code: 'physics/invalid-config', pointer: '/physics/gravityMmS2' },
         { code: 'physics/invalid-config', pointer: '/physics/stepMs' },
         { code: 'physics/invalid-config', pointer: '/physics/substeps' },

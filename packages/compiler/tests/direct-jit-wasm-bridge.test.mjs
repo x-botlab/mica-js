@@ -506,10 +506,10 @@ test('wasm bridge handles plain switched nets, edge-guarded fused reactions, dir
   assert.equal(i32[pinBaseI32(0) + (PIN_OFF_DIRTY >>> 2)] !== 0, true);
 });
 
-test('wasmShards + WasmSwitchedBridge executes loop with 0 JS pin/settle calls after handle learning and matches JS parity', () => {
-  // Loop MCU (3 instructions = 15ps per iteration):
+function runWasmBridgeLoopParity({ zeroDurSettle, dynamicZeroDur = false }) {
+  // Loop MCU:
   // pc 0 -> 1: writeIntent('cs', low); writeIntent('wr', low); elapse 5
-  // pc 1 -> 2: writeIntent('wr', high); elapse 5   (stages rising edge!)
+  // pc 1 -> 2: writeIntent('wr', high); elapse 5 OR redirect(2, 0) / elapse(0) (stages rising edge!)
   // pc 2 -> 0: writeIntent('cs', high); elapse 5
   const pcZeroOps = [
     {
@@ -543,29 +543,87 @@ test('wasmShards + WasmSwitchedBridge executes loop with 0 JS pin/settle calls a
     { kind: 'elapse', duration: 3 },
   ];
 
-  const pcOneOps = [
-    {
-      kind: 'constant',
-      constant: { kind: 'number', value: 1 },
-      result: 0,
-      type: { kind: 'number' },
-    },
-    {
-      kind: 'resistor',
-      to: { kind: 'pin', name: 'wr' },
-      resistance: 0,
-      result: 1,
-      type: { kind: 'intent' },
-    },
-    { kind: 'writeIntent', pin: { kind: 'pin', name: 'wr' }, value: 1 },
-    {
-      kind: 'constant',
-      constant: { kind: 'number', value: 5 },
-      result: 2,
-      type: { kind: 'number' },
-    },
-    { kind: 'elapse', duration: 2 },
-  ];
+  const pcOneOps = dynamicZeroDur
+    ? [
+        {
+          kind: 'constant',
+          constant: { kind: 'number', value: 1 },
+          result: 0,
+          type: { kind: 'number' },
+        },
+        {
+          kind: 'resistor',
+          to: { kind: 'pin', name: 'wr' },
+          resistance: 0,
+          result: 1,
+          type: { kind: 'intent' },
+        },
+        { kind: 'writeIntent', pin: { kind: 'pin', name: 'wr' }, value: 1 },
+        // Dynamic 0 duration via runtime time difference (time - time === 0) so constant folding skips zeroDur.
+        { kind: 'now', result: 2, type: { kind: 'number' } },
+        {
+          kind: 'binary',
+          operator: 'subtract',
+          left: 2,
+          right: 2,
+          result: 3,
+          type: { kind: 'number' },
+        },
+        { kind: 'elapse', duration: 3 },
+      ]
+    : zeroDurSettle
+      ? [
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 1 },
+            result: 0,
+            type: { kind: 'number' },
+          },
+          {
+            kind: 'resistor',
+            to: { kind: 'pin', name: 'wr' },
+            resistance: 0,
+            result: 1,
+            type: { kind: 'intent' },
+          },
+          { kind: 'writeIntent', pin: { kind: 'pin', name: 'wr' }, value: 1 },
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 2 },
+            result: 2,
+            type: { kind: 'number' },
+          },
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 0 },
+            result: 3,
+            type: { kind: 'number' },
+          },
+          { kind: 'redirect', target: 2, delay: 3 },
+        ]
+      : [
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 1 },
+            result: 0,
+            type: { kind: 'number' },
+          },
+          {
+            kind: 'resistor',
+            to: { kind: 'pin', name: 'wr' },
+            resistance: 0,
+            result: 1,
+            type: { kind: 'intent' },
+          },
+          { kind: 'writeIntent', pin: { kind: 'pin', name: 'wr' }, value: 1 },
+          {
+            kind: 'constant',
+            constant: { kind: 'number', value: 5 },
+            result: 2,
+            type: { kind: 'number' },
+          },
+          { kind: 'elapse', duration: 2 },
+        ];
 
   const pcTwoOps = [
     {
@@ -909,15 +967,16 @@ test('wasmShards + WasmSwitchedBridge executes loop with 0 JS pin/settle calls a
     return { session, frame, periph };
   }
 
+  const deadline = zeroDurSettle || dynamicZeroDur ? 500 : 750;
   const ref = makeBoardSim(false);
-  assert.equal(ref.session.run(ref.frame, 750), 'deadline');
+  assert.equal(ref.session.run(ref.frame, deadline), 'deadline');
   if (ref.frame.fusedPending) ref.frame.settleFused(ref.frame.time);
 
-  // Test with deadline interrupting right on a staged rising edge (due === deadline = 25) and then completing in Wasm!
+  // Test with deadline interrupting right on a staged rising edge and then completing in Wasm!
   const wasm = makeBoardSim(true);
   assert.equal(wasm.session.run(wasm.frame, 25), 'deadline');
   if (wasm.frame.fusedPending) wasm.frame.settleFused(wasm.frame.time);
-  assert.equal(wasm.session.run(wasm.frame, 750), 'deadline');
+  assert.equal(wasm.session.run(wasm.frame, deadline), 'deadline');
   if (wasm.frame.fusedPending) wasm.frame.settleFused(wasm.frame.time);
 
   assert.equal(wasm.periph.addr, 100);
@@ -936,6 +995,15 @@ test('wasmShards + WasmSwitchedBridge executes loop with 0 JS pin/settle calls a
     wasm.periph.jsFusedSettles <= 2,
     `expected <=2 JS fused settles, got ${wasm.periph.jsFusedSettles}`,
   );
+}
+
+test('wasmShards + WasmSwitchedBridge executes loop with 0 JS pin/settle calls after handle learning and matches JS parity', () => {
+  runWasmBridgeLoopParity({ zeroDurSettle: false });
+});
+
+test('wasmShards: static zeroDur redirect and dynamic 0-delay elapse settle fused edges via settleFusedWasm (#446-B)', () => {
+  runWasmBridgeLoopParity({ zeroDurSettle: true });
+  runWasmBridgeLoopParity({ zeroDurSettle: false, dynamicZeroDur: true });
 });
 
 test('wasm bridge ReactionWasmEmitter native i32 ops, pure-arm OP_SELECT, and store validation', () => {

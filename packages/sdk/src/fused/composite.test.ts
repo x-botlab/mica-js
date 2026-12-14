@@ -189,7 +189,7 @@ describe('composite boards in headless runtime', () => {
     engines: { mica: '^1.0.0' },
     displayName: 'Mini Board',
     properties: {
-      nvm: { type: 'disk', access: 'read-write', nullable: true, maxBytes: 16 },
+      nvm: { type: 'disk', nullable: true, maxBytes: 16 },
     },
     model: {
       kind: 'composite',

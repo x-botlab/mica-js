@@ -1,5 +1,57 @@
 # @mica-js/sdk
 
+## 0.22.1
+
+### Patch Changes
+
+- @mica-js/simulator@2.20.1
+
+## 0.22.0
+
+### Minor Changes
+
+- c4f9b68: 支持 Direct 多时钟寄存器循环合批（`markDirectBatch`、`directBatchDiagnostics`、`batchExecution`）与跨分片短路径融合执行。
+
+### Patch Changes
+
+- Updated dependencies [c4f9b68]
+  - @mica-js/simulator@2.20.0
+
+## 0.21.0
+
+### Minor Changes
+
+- a5c2ad7: 支持为 2D 融合仿真和 3D MuJoCo 联合仿真设置虚拟时间上限。宿主可按当前文档为每轮仿真指定上限。工作台在临近上限时提示，到限后停止推进、保留结果并通知宿主。
+- 2eea27a: 3D 联合仿真支持多电气分区并行执行。场景可通过 `physics.accuracy` 选择 `fast`（默认）或 `precise`。工作台和物理接口支持稳定拖拽、触屏按点施力与一键扶正。
+- 2eea27a: 破坏性变更：移除 `disk` 属性的 `access` 字段。请从器件清单中删除该字段，将镜像引用改为 `{ mode: "deviceData", path }`，并由宿主提供读写接口。`format` 默认为 `raw`，设为 `fat32` 可管理盘内文件。工作台支持从资产库选择镜像和整盘导出 ZIP。
+- 2eea27a: 器件构建时可自动生成 3D 器件列表封面，供宿主在器件库中展示。
+
+### Patch Changes
+
+- Updated dependencies [2eea27a]
+- Updated dependencies [2eea27a]
+- Updated dependencies [2eea27a]
+- Updated dependencies [2eea27a]
+  - @mica-js/document@0.10.0
+  - @mica-js/simulator@2.19.4
+  - @mica-js/widget@0.6.6
+
+## 0.20.3
+
+### Patch Changes
+
+- Updated dependencies [9aa3161]
+  - @mica-js/document@0.9.0
+  - @mica-js/simulator@2.19.3
+  - @mica-js/widget@0.6.5
+
+## 0.20.2
+
+### Patch Changes
+
+- Updated dependencies [dded17c]
+  - @mica-js/simulator@2.19.2
+
 ## 0.20.1
 
 ### Patch Changes

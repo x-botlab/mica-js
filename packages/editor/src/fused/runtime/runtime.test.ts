@@ -578,6 +578,7 @@ async function start(
     readonly observability?: IFusedObservabilityOptions;
     /** Waits for the run session to settle on `running`; tests asserting the boot phase pass false. */
     readonly settle?: boolean;
+    readonly limits?: import('./host/types').IFusedTimeLimitOptions;
   } = {},
 ): Promise<{ runtime: IFusedRuntime; bench: Workbench }> {
   const bench = options.bench ?? workbench();
@@ -586,6 +587,7 @@ async function start(
     document,
     registry,
     step: options.step ?? STEP,
+    ...options.limits,
     ...(options.simulationPacing === undefined
       ? {}
       : { simulationPacing: options.simulationPacing }),
@@ -1164,6 +1166,61 @@ describe('fused runtime bridge', () => {
       await runtime.pause();
       expect(runtime.getState()).toEqual({ status: 'paused', simTime: step + wall });
       await runtime.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('resolves the live document on start and restart, never on warmup or resume', async () => {
+    const cap = toTimePs(13, 'ps');
+    const resolveMaxVirtualTimePs = vi.fn(async (doc: FusedDocument) => {
+      expect(doc.instances.length).toBeGreaterThan(0);
+      return cap;
+    });
+    const onTimeLimitReached = vi.fn();
+    const { runtime } = await start({ limits: { resolveMaxVirtualTimePs, onTimeLimitReached } });
+    await runtime.warmup();
+    expect(resolveMaxVirtualTimePs).not.toHaveBeenCalled();
+    await runtime.prepareDisplay({ mode: 'run' });
+    await waitFor(() => onTimeLimitReached.mock.calls.length === 1);
+    expect(runtime.getState()).toEqual({ status: 'paused', simTime: cap, maxVirtualTimePs: cap });
+    expect(onTimeLimitReached).toHaveBeenCalledWith({ nowPs: cap, maxVirtualTimePs: cap });
+    await runtime.resume();
+    await runtime.step();
+    await runtime.debug.continue();
+    expect(runtime.getState().simTime).toBe(cap);
+    expect(onTimeLimitReached).toHaveBeenCalledTimes(1);
+    expect(resolveMaxVirtualTimePs).toHaveBeenCalledTimes(1);
+    resolveMaxVirtualTimePs.mockResolvedValue(toTimePs(0, 'ps'));
+    await runtime.reset();
+    await runtime.reset();
+    expect(runtime.getState()).toEqual({ status: 'paused', simTime: 0, maxVirtualTimePs: 0 });
+    expect(onTimeLimitReached).toHaveBeenCalledTimes(3);
+    expect(resolveMaxVirtualTimePs).toHaveBeenCalledTimes(3);
+  });
+
+  it('clips a partial final step in realtime and paused runs and drains timers', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const step = toTimePs(10, 'us');
+      const cap = toTimePs(25, 'us');
+      const onTimeLimitReached = vi.fn();
+      const { runtime } = await start({
+        mode: 'run',
+        step,
+        simulationPacing: 'realtime',
+        limits: { resolveMaxVirtualTimePs: async () => cap, onTimeLimitReached },
+      });
+      await runtime.pause();
+      await runtime.step();
+      expect(runtime.getState().simTime).toBe(2 * step);
+      await runtime.step();
+      expect(runtime.getState().simTime).toBe(cap);
+      await runtime.reset();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(runtime.getState()).toEqual({ status: 'paused', simTime: cap, maxVirtualTimePs: cap });
+      expect(onTimeLimitReached).toHaveBeenCalledTimes(2);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();

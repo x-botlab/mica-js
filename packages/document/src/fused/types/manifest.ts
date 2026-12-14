@@ -25,6 +25,7 @@ export type DevicePropertyType =
 export type ProgramLoader = 'memory' | 'filesystem';
 export type ProgramFormat = 'bin' | 'hex' | 'elf';
 export type ProgramAddressSpace = FirmwareAddressSpace;
+export type DiskFormat = 'raw' | 'fat32';
 
 export interface ProgramDefaults {
   readonly addressSpace: string;
@@ -81,8 +82,8 @@ export interface DevicePropertyDescriptor {
   readonly options?: readonly PropertyOption[];
   /** `image` / `binary` / `disk` / `firmware`: host-side payload limit in bytes. */
   readonly maxBytes?: number;
-  /** `disk`: access to the session image, defaulting to read-only. */
-  readonly access?: 'read-only' | 'read-write';
+  /** `disk`: image format, defaulting to `raw`. */
+  readonly format?: DiskFormat;
   /** `image`: host-side pixel limit. */
   readonly maxPixels?: number;
   /** `binary`: file extension filter, each entry matching `\.[A-Za-z0-9]+`. */

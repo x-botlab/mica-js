@@ -16,6 +16,7 @@ interface CatalogItem {
   readonly lock: DeviceLock;
   readonly directory: string;
   readonly files: Readonly<Record<string, PackageFile>>;
+  readonly icon?: string;
 }
 
 function element<T extends HTMLElement>(id: string, type: new () => T): T {
@@ -571,7 +572,28 @@ try {
               )) {
                 const button = document.createElement('button');
                 button.type = 'button';
-                button.textContent = item.label;
+                const image = document.createElement('span');
+                image.className = 'demo-scene-catalog-icon';
+                image.setAttribute('aria-hidden', 'true');
+                const fallback = document.createElement('span');
+                fallback.className = 'codicon codicon-circuit-board';
+                image.append(fallback);
+                if (item.icon !== undefined && Object.hasOwn(item.files, item.icon)) {
+                  const cover = document.createElement('img');
+                  cover.alt = '';
+                  cover.loading = 'lazy';
+                  cover.src = `${base}${item.directory}/${item.icon.split('/').map(encodeURIComponent).join('/')}`;
+                  cover.addEventListener(
+                    'load',
+                    () => {
+                      fallback.hidden = true;
+                    },
+                    { once: true },
+                  );
+                  cover.addEventListener('error', () => cover.remove(), { once: true });
+                  image.append(cover);
+                }
+                button.append(image, item.label);
                 button.addEventListener('click', () =>
                   place(() =>
                     context.workbench.executeCommand('scene3d.placeDevice', { lock: item.lock }),

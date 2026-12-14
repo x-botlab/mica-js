@@ -6,11 +6,26 @@ export {
 } from './compiler.js';
 export { compileDirectJit } from './direct-jit.js';
 export {
+  analyzeDirectBatchInstruction,
+  compileDirectBatchSummary,
+  createDirectBatchMemberAnalyzer,
+  type DirectBatchCodeRegion,
+  type DirectBatchCommitLayout,
+  type DirectBatchInstructionEffects,
+  type DirectBatchPathGuard,
+  type DirectBatchRunner,
+  type DirectBatchRunnerOptions,
+  type DirectBatchStateSlot,
+  type DirectBatchSummary,
+  type DirectBatchSummaryBinding,
+} from './direct-jit/batch-summary.js';
+export {
   BRIDGE_ERR_INVALID_BOOL,
   BRIDGE_ERR_INVALID_INT,
   BRIDGE_ERR_NONE,
   BRIDGE_ERR_RANGE_OOB,
   BRIDGE_HDR_ANY_DIRTY,
+  BRIDGE_HDR_BAILOUT,
   BRIDGE_HDR_ERROR_CODE,
   BRIDGE_HDR_FUSED_DISPATCHES_DELTA,
   BRIDGE_HDR_FUSED_SKIPS_DELTA,
@@ -55,6 +70,8 @@ export {
   PIN_OFF_CUR_SLOT,
   PIN_OFF_DIRTY,
   PIN_OFF_ENABLED,
+  PIN_OFF_GUARD_ADDR,
+  PIN_OFF_GUARD_UNBLOCK,
   PIN_OFF_HANDLE0,
   PIN_OFF_HANDLE1,
   PIN_OFF_IS_FUSED,

@@ -7,8 +7,14 @@ import type { DeviceRegistry, PackageFiles } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
 import { buildDevice } from '@mica-js/sdk/device-build';
 import { readDirectoryPackage } from '@mica-js/sdk/fused/node';
-import { createScene3DCoSimulation } from './cosim.js';
+import { createScene3DCoSimulation, type Scene3DElectricalSnapshot } from './cosim.js';
 import { createMujocoPhysicsEngine } from './engine.js';
+import { rotateVecByXyzw } from './sensors.js';
+import {
+  attachScene3DCosimWorker,
+  attachScene3DElectricalWorker,
+  createScene3DCosimWorkerClient,
+} from './worker.js';
 
 const IDENTITY = [0, 0, 0, 1] as const;
 
@@ -56,7 +62,10 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
     },
   };
 
-  function makeDocument(connectBattery = true): Scene3DDocument {
+  function makeDocument(
+    connectBattery = true,
+    accuracy?: NonNullable<Scene3DDocument['physics']>['accuracy'],
+  ): Scene3DDocument {
     const deps: Record<string, { version: string; integrity: string }> = {};
     for (const [id, pkg] of packages) {
       deps[id] = { version: pkg.lock.version, integrity: pkg.lock.integrity };
@@ -140,6 +149,7 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
     return {
       version: 2,
       physics: {
+        ...(accuracy === undefined ? {} : { accuracy }),
         gravityMmS2: [0, -9806.65, 0],
         stepMs: 1,
         substeps: 2,
@@ -182,6 +192,124 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
       /* @vite-ignore */ `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
     );
 
+  it.each([
+    [undefined, 2],
+    ['precise', 1],
+  ] as const)(
+    'advances independent cars with accuracy %s and resets their shared world',
+    async (accuracy, stepMs) => {
+      const base = makeDocument(true, accuracy);
+      const ids = new Map(
+        base.instances.map((instance, index) => [instance.id, uuid(100 + index)]),
+      );
+      const remap = (id: string) => ids.get(id)!;
+      const document: Scene3DDocument = {
+        ...base,
+        instances: [
+          ...base.instances,
+          ...base.instances.map((instance) => ({
+            ...instance,
+            id: remap(instance.id),
+            ...(instance.id === CHASSIS_ID
+              ? { pose: { positionMm: [500, 34, 0] as const, orientation: IDENTITY } }
+              : {}),
+          })),
+        ],
+        mounts: [
+          ...(base.mounts ?? []),
+          ...(base.mounts ?? []).map((mount) => ({
+            ...mount,
+            child: remap(mount.child),
+            parent: { ...mount.parent, instance: remap(mount.parent.instance) },
+          })),
+        ],
+        connections: [
+          ...base.connections,
+          ...base.connections.map((wire, index) => ({
+            ...wire,
+            id: uuid(200 + index),
+            from: { ...wire.from, instance: remap(wire.from.instance) },
+            to: { ...wire.to, instance: remap(wire.to.instance) },
+          })),
+        ],
+      };
+      const { port1, port2 } = new MessageChannel();
+      let workerCount = 0;
+      let closedCount = 0;
+      const detach = attachScene3DCosimWorker(port2, {
+        loadModule,
+        spawnElectricalWorker() {
+          const channel = new MessageChannel();
+          const release = attachScene3DElectricalWorker(channel.port2, { loadModule });
+          workerCount++;
+          return {
+            port: channel.port1,
+            dispose() {
+              release();
+              channel.port1.close();
+              channel.port2.close();
+              closedCount++;
+            },
+          };
+        },
+      });
+      const reference =
+        accuracy === 'precise'
+          ? await createScene3DCoSimulation({ document, registry, loadModule, simulationSeed: 42 })
+          : undefined;
+      const client = await createScene3DCosimWorkerClient(port1, {
+        document,
+        registry,
+        simulationSeed: 42,
+      });
+      try {
+        expect(workerCount).toBe(2);
+        let latestFrame = client.initialFrame;
+        const sub = client.onDidPoseFrame((frame) => {
+          latestFrame = frame;
+        });
+        const probe = new Promise<Scene3DElectricalSnapshot>((resolve) => {
+          const subscription = client.onDidElectricalSnapshot((snapshot) => {
+            subscription.dispose();
+            resolve(snapshot);
+          });
+        });
+        client.setElectricalProbe(true);
+        expect(new Set((await probe).pins.map((pin) => pin.instanceId))).toEqual(
+          new Set(document.instances.map(({ id }) => id)),
+        );
+        await client.step(200);
+        expect(latestFrame.simTimeMs).toBeCloseTo(200 * stepMs);
+        expect(latestFrame.bodyPoses.every(Number.isFinite)).toBe(true);
+        if (reference !== undefined) {
+          for (let i = 0; i < 200; i++) await reference.step();
+          expect(latestFrame.bodyPoses).toEqual(reference.world.snapshotPoses().bodyPoses);
+        }
+        for (const id of [MCU_ID, remap(MCU_ID)]) {
+          const state = await client.getModel(id)?.methods['getControllerState']?.(null);
+          expect(state).toMatchObject({ imuValid: true });
+          if (reference !== undefined) {
+            expect(state).toEqual(
+              await reference.getModel(id).methods['getControllerState']?.(null),
+            );
+          }
+        }
+        await client.reset();
+        expect(latestFrame.simTimeMs).toBe(0);
+        expect(latestFrame.bodyPoses).toEqual(client.initialFrame.bodyPoses);
+        expect(workerCount).toBe(2);
+        sub.dispose();
+      } finally {
+        await client.dispose();
+        await reference?.dispose();
+        detach();
+        port1.close();
+        port2.close();
+      }
+      expect(closedCount).toBe(2);
+    },
+  );
+
   function framePitchRad(cosim: Awaited<ReturnType<typeof createScene3DCoSimulation>>): number {
     const idx = cosim.bodyOrder.findIndex(
       (b) => b.instanceId === CHASSIS_ID && b.bodyId === 'frame',
@@ -200,7 +328,7 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
   it('balances via real open-drain I2C IMU and quadrature AB encoders', async () => {
     const t0 = performance.now();
     const cosim = await createScene3DCoSimulation({
-      document: makeDocument(true),
+      document: makeDocument(true, 'precise'),
       registry,
       loadModule,
       engine: createMujocoPhysicsEngine(),
@@ -263,9 +391,112 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
     }
   });
 
+  it.each(['frame', 'right-wheel'])(
+    'lifts the robot without spinning from the %s',
+    async (bodyId) => {
+      const cosim = await createScene3DCoSimulation({
+        document: makeDocument(true, 'precise'),
+        registry,
+        loadModule,
+        engine: createMujocoPhysicsEngine(),
+        simulationSeed: 42,
+      });
+      try {
+        for (let i = 0; i < 200; i++) await cosim.step();
+        const frame = cosim.world.bodyIndex(CHASSIS_ID, 'frame')! * 7;
+        const picked = cosim.world.bodyIndex(CHASSIS_ID, bodyId)! * 7;
+        const localPointMm = bodyId === 'frame' ? ([50, 64, 26] as const) : ([0, 30, 10] as const);
+        const start = cosim.world.snapshotPoses().bodyPoses;
+        const offset = rotateVecByXyzw(
+          [start[picked + 3]!, start[picked + 4]!, start[picked + 5]!, start[picked + 6]!],
+          localPointMm,
+        );
+        const targetMm = [
+          start[picked]! + offset[0],
+          start[picked + 1]! + offset[1] + 200,
+          start[picked + 2]! + offset[2],
+        ] as const;
+        let maxAngle = 0;
+        for (let i = 0; i < 600; i++) {
+          // Compare high-rate updates with holding the pointer still after a single move.
+          if (i === 0 || (bodyId === 'frame' && i % 8 === 0)) {
+            cosim.applyExternalWrench({
+              instanceId: CHASSIS_ID,
+              bodyId,
+              localPointMm,
+              drag: { mode: 'stable', targetMm },
+            });
+          }
+          await cosim.step();
+          const poses = cosim.world.snapshotPoses().bodyPoses;
+          maxAngle = Math.max(maxAngle, 2 * Math.acos(Math.abs(poses[frame + 6]!)));
+        }
+        const height = () => cosim.world.snapshotPoses().bodyPoses[frame + 1]!;
+        expect(maxAngle).toBeLessThan(0.3);
+        expect(Math.abs(height() - start[frame + 1]! - 200)).toBeLessThan(5);
+        cosim.applyExternalWrench({ instanceId: CHASSIS_ID, bodyId, drag: null });
+        for (let i = 0; i < 100; i++) await cosim.step();
+        expect(height()).toBeLessThan(205);
+      } finally {
+        await cosim.dispose();
+      }
+    },
+  );
+
+  it.each(['precise', 'fast'] as const)(
+    'rights a fallen powered robot via the wheel in %s mode',
+    async (accuracy) => {
+      const doc = makeDocument(true, accuracy);
+      const cosim = await createScene3DCoSimulation({
+        document: {
+          ...doc,
+          instances: doc.instances.map((instance) =>
+            instance.id !== CHASSIS_ID
+              ? instance
+              : {
+                  ...instance,
+                  pose: { positionMm: [0, 36, 0], orientation: [Math.SQRT1_2, 0, 0, Math.SQRT1_2] },
+                },
+          ),
+        },
+        registry,
+        loadModule,
+        engine: createMujocoPhysicsEngine(),
+        simulationSeed: 42,
+      });
+      try {
+        for (let ms = 0; ms < 400; ms += cosim.stepMs) await cosim.step();
+        expect(Math.abs(framePitchRad(cosim))).toBeGreaterThan(1);
+        const mcu = cosim.getModel(MCU_ID);
+        cosim.applyExternalWrench({ instanceId: CHASSIS_ID, bodyId: 'right-wheel', upright: true });
+        const index = cosim.world.bodyIndex(CHASSIS_ID, 'frame')! * 7;
+        let peakTilt = 0;
+        for (let ms = 0; ms < 2000; ms += cosim.stepMs) {
+          await cosim.step();
+          if (ms >= 600 && cosim.world.snapshotPoses().rightingInstanceId !== undefined) {
+            peakTilt = Math.max(peakTilt, Math.abs(framePitchRad(cosim)));
+          }
+          if (ms === 350) {
+            const frame = cosim.world.snapshotPoses();
+            expect(frame.rightingInstanceId).toBe(CHASSIS_ID);
+            expect(frame.bodyPoses[index + 1]).toBeGreaterThan(65);
+          }
+        }
+        const frame = cosim.world.snapshotPoses();
+        expect(frame.rightingInstanceId).toBeUndefined();
+        expect(peakTilt).toBeLessThan((2 * Math.PI) / 180);
+        expect(Math.abs(framePitchRad(cosim))).toBeLessThan(0.15);
+        expect(frame.bodyPoses[index + 1]).toBeCloseTo(34, 0);
+        expect(cosim.getModel(MCU_ID)).toBe(mcu);
+      } finally {
+        await cosim.dispose();
+      }
+    },
+  );
+
   it('stays unpowered and topples when the battery pack is disconnected', async () => {
     const cosim = await createScene3DCoSimulation({
-      document: makeDocument(false),
+      document: makeDocument(false, 'precise'),
       registry,
       loadModule,
       engine: createMujocoPhysicsEngine(),

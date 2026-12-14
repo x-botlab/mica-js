@@ -57,6 +57,7 @@ export type {
   ProgramDefaults,
   ProgramFormat,
   ProgramLoader,
+  DiskFormat,
   DevicePropertyDescriptor,
   PinDeclaration,
   UnifiedDeviceEntries,

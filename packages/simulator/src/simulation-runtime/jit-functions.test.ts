@@ -198,10 +198,7 @@ it('falls back before partially executing a caller with an unsupported JIT-local
           functions: (base) =>
             buildJitFunctions(base, (fns) => {
               fns.pureFn({ name: 'readIncrement', params: [], returns: types.number }, (b) => {
-                b.while(
-                  (w) => w.constant(types.bool, false),
-                  () => {},
-                );
+                b.local(types.string, b.constant(types.string, 'fallback'));
                 b.returnValue(b.constant(types.number, 2));
               });
             }),

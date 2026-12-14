@@ -1,7 +1,13 @@
 import type { DirectJitBinding, DirectJitPinSample } from '../types.js';
 import type { OperationIR, RegionIR, ValueRegionIR } from '@mica-js/device-model';
 import { type Primitive, fold } from '../analysis.js';
-import { type CallEffects, type DirectFunctionIR, comparisons, predicates } from './helpers.js';
+import {
+  type CallEffects,
+  type DirectFunctionIR,
+  appendLines,
+  comparisons,
+  predicates,
+} from './helpers.js';
 
 /** Whether a redirect sits inside a nested statement branch rather than at the top level. */
 export function hasBranchRedirect(region: RegionIR): boolean {
@@ -415,9 +421,9 @@ export function mergeAdjacentIfs(
       if (next?.kind !== 'if' || next.no !== undefined || conditionKey(next.condition) !== key) {
         break;
       }
-      if (skipped.length > 0) merged.push(...skipped);
+      if (skipped.length > 0) appendLines(merged, skipped);
       if (combinedYes === undefined) combinedYes = [...op.yes.operations];
-      combinedYes.push(...next.yes.operations);
+      appendLines(combinedYes, next.yes.operations);
       changed = true;
       cursor = probe + 1;
     }

@@ -19,6 +19,7 @@ import type {
   ResourceHandle,
 } from './types.js';
 import { createEnum, runtimeHelpers } from './values.js';
+import { appendLines } from './direct-jit/helpers.js';
 
 /**
  * Synchronous reaction/function compiler.
@@ -464,6 +465,7 @@ class SynchronousEmitter extends Emitter {
       for (const op of region.operations) {
         const node = this.analysis.byOperation.get(op);
         if (node !== undefined && this.analysis.eliminated.has(node.position)) continue;
+        if (node !== undefined && this.analysis.folded.has(node.position)) continue;
         switch (op.kind) {
           case 'constant':
           case 'localRead':
@@ -733,39 +735,43 @@ class SynchronousEmitter extends Emitter {
     const node = this.analysis.byOperation.get(op)!;
     if (this.analysis.eliminated.has(node.position)) return;
 
-    if ('result' in op && !this.callArgIds.has(op.result)) {
-      if (this.analysis.folded.has(node.position)) {
-        const folded = this.analysis.folded.get(node.position);
+    if ('result' in op && this.analysis.folded.has(node.position)) {
+      const folded = this.analysis.folded.get(node.position);
+      if (!this.callArgIds.has(op.result)) {
         const lit = inlineSyncLiteral(folded);
-        if (lit !== undefined) {
-          this.inlineExprs.set(op.result, lit);
-          if (typeof folded === 'number' && Number.isFinite(folded) && folded > 0) {
-            this.posNumConsts.set(op.result, folded);
-          }
-          return;
+        this.inlineExprs.set(op.result, lit ?? this.capture(folded));
+        if (typeof folded === 'number' && Number.isFinite(folded) && folded > 0) {
+          this.posNumConsts.set(op.result, folded);
         }
-      } else if (
-        op.kind === 'constant' &&
-        (op.constant.kind === 'number' ||
-          op.constant.kind === 'bool' ||
-          op.constant.kind === 'string' ||
-          op.constant.kind === 'none' ||
-          op.constant.kind === 'enum')
-      ) {
-        const val =
-          op.constant.kind === 'none'
-            ? null
-            : op.constant.kind === 'enum'
-              ? createEnum(op.constant.name, op.constant.member)
-              : op.constant.value;
-        const lit = inlineSyncLiteral(val);
-        if (lit !== undefined) {
-          this.inlineExprs.set(op.result, lit);
-          if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-            this.posNumConsts.set(op.result, val);
-          }
-          return;
+        return;
+      }
+      super.operation(op, path, output);
+      return;
+    }
+
+    if (
+      'result' in op &&
+      !this.callArgIds.has(op.result) &&
+      op.kind === 'constant' &&
+      (op.constant.kind === 'number' ||
+        op.constant.kind === 'bool' ||
+        op.constant.kind === 'string' ||
+        op.constant.kind === 'none' ||
+        op.constant.kind === 'enum')
+    ) {
+      const val =
+        op.constant.kind === 'none'
+          ? null
+          : op.constant.kind === 'enum'
+            ? createEnum(op.constant.name, op.constant.member)
+            : op.constant.value;
+      const lit = inlineSyncLiteral(val);
+      if (lit !== undefined) {
+        this.inlineExprs.set(op.result, lit);
+        if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+          this.posNumConsts.set(op.result, val);
         }
+        return;
       }
     }
 
@@ -1080,7 +1086,7 @@ export function compileSynchronousBody(
       const paramCount = index === 0 ? 0 : regionParamCount(body.region);
       const emitted = emitter.emitFunction(index, body.region, paramCount);
       constIntentCounts[index] = emitted.constIntents;
-      fnLines.push(...emitted.lines);
+      appendLines(fnLines, emitted.lines);
     }
     if (usedHelpers.has('rs')) {
       lines.push(
@@ -1213,7 +1219,7 @@ export function compileSynchronousBody(
         '}',
       );
     }
-    lines.push(...fnLines);
+    appendLines(lines, fnLines);
     lines.push('return f0;');
     const source = `"use strict";\n${lines.join('\n')}`;
     // Only compiler templates enter Function; model constants and names stay in `C`.

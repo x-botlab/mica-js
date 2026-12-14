@@ -51,7 +51,9 @@
 
 ``seed`` 是 uint32，省略为 0。``instances[].randomState`` 可覆盖对应实例的四字初始状态；数值检查、派生算法及参考向量见 :doc:`/execution/random`。种子不读取宿主时间或随机源。
 
-``options`` 接受 ``seed``、``execution``、``cpuQuantum`` 与 ``batchExecution``；未知字段按配置错误拒绝。``execution`` 仅接受 ``'throughput'`` 或 ``'precise'``，省略时使用 ``'throughput'``。``cpuQuantum`` 是整数 ps，合法范围为 1 到 10_000_000，省略时使用 10_000_000，即 10 μs。它限定吞吐模式引入的 CPU 可见性预算；精确模式仍校验此字段，但不使用其值。``batchExecution`` 是显式布尔开关，省略为 ``false``；``true`` 仅在吞吐模式生效，精确模式保留逐指令路径。四个字段均只有省略才采用默认，显式 ``undefined`` 或 ``null`` 均拒绝。类型、范围与开关错误使用 ``INVALID_CONFIGURATION``。模式、时间预算和轮询声明见 :doc:`/jit/throughput`。
+``options`` 的字段见 :download:`BoardOptions <../contracts/host.d.ts>`；未知字段按配置错误拒绝。``execution`` 仅接受 ``'throughput'`` 或 ``'precise'``，省略时使用 ``'throughput'``。``cpuQuantum`` 是整数 ps，合法范围为 1 到 10_000_000，省略时使用 10_000_000，即 10 μs。它限定吞吐模式引入的 CPU 可见性预算；精确模式仍校验此字段，但不使用其值。``batchExecution`` 是显式布尔开关，省略为 ``false``；``true`` 仅在吞吐模式生效，精确模式保留逐指令路径。
+
+``directBatchDiagnostics`` 是独立的布尔开关，省略为 ``false``。启用后可以读取 Direct 合批诊断，包含关闭合批或没有候选时的 Direct 执行计数。该开关不启动合批，也不改变调度授权。上述选项只有省略才采用默认值，显式 ``undefined`` 或 ``null`` 均拒绝。类型、范围与开关错误使用 ``INVALID_CONFIGURATION``。模式、时间预算、轮询声明及合批诊断见 :doc:`/jit/throughput`。
 
 声明数值合法不等于宿主能够分配；已知配置与资源建立错误在工厂前拒绝，建立失败报告 ``RESOURCE_ALLOCATION_FAILED``。运行中输出快照、编译缓存等资源分配失败属于框架故障，保留已发生效果，见 :doc:`/errors`。非终止调用及容器外墙钟终止的边界见 :doc:`/execution/scheduling`，它们不新增核心超时接口。
 
@@ -84,6 +86,8 @@ JIT 候选通过同步翻译的 ``JitTranslateInput.markBatchLoop`` 报告，仅
 ------------------------------------------------
 
 板公开只读 ``time``、``status``，以及 ``runUntil(target): void`` 和 ``dispose(): void``。成功创建时 ``time`` 为 0、``status`` 为 ready；创建过程不执行模型启动过程，首次推进的初始求解见 :doc:`/execution/scheduling`。推进成功时 ``time`` 等于目标值，消息通过适配对象 ``sync`` 交付；不重复返回批次对象。
+
+``readDirectBatchStats()`` 是空闲阶段的只读操作，允许检查 ready 和 faulted 的板。其它阶段调用报告 ``INVALID_CALL_STATE``，销毁后调用报告 ``OBJECT_DISPOSED``。已取得的冻结快照在后续推进或销毁后仍可读取。
 
 .. list-table:: 板公开状态
    :header-rows: 1

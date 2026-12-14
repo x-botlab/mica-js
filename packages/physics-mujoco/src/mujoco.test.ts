@@ -265,6 +265,34 @@ function buildRoverPlacement(groundFriction: readonly [number, number, number]):
 }
 
 describe('MuJoCo WASM physics engine integration', () => {
+  it('applies point drag torque at the picked edge and clears the target on reset', async () => {
+    const box = makePlacement('box', {
+      pose: { positionMm: [0, 200, 0], orientation: IDENTITY_QUAT },
+      bodies: [{ id: 'cube', kind: 'dynamic', pose: IDENTITY_POSE, massKg: 1 }],
+      colliders: [{ id: 'box', body: 'cube', shape: { type: 'box', halfExtentsMm: [25, 25, 25] } }],
+    });
+    const world = await createMujocoPhysicsEngine().compile(
+      makeCompiledScene({ placements: new Map([['box', box]]) }),
+    );
+    try {
+      world.applyExternalWrench({
+        instanceId: 'box',
+        bodyId: 'cube',
+        localPointMm: [25, 0, 0],
+        drag: { mode: 'point', targetMm: [25, 400, 0] },
+      });
+      for (let i = 0; i < 50; i++) world.step(0.001, 2);
+      expect(world.snapshotPoses().bodyPoses[5]).toBeGreaterThan(0.1);
+      world.reset();
+      for (let i = 0; i < 50; i++) world.step(0.001, 2);
+      const pose = world.snapshotPoses().bodyPoses;
+      expect(pose[1]).toBeLessThan(200);
+      expect(pose[5]).toBeCloseTo(0);
+    } finally {
+      world.dispose();
+    }
+  });
+
   it('simulates free fall to ground and measures contact normal force for 1 kg box', async () => {
     const engine = createMujocoPhysicsEngine();
     const placements = new Map<string, View3DPlacement>([
@@ -627,7 +655,7 @@ device CoSimEncoder() {
 
     const document: Scene3DDocument = {
       version: 2,
-      physics: { stepMs: 5, substeps: 5, ground: false },
+      physics: { accuracy: 'precise', stepMs: 5, substeps: 5, ground: false },
       dependencies,
       instances: [
         {

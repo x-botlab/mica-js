@@ -62,6 +62,8 @@ export interface HeadlessRuntimePhysicsHooks {
   step(stepSec: number): void;
   /** Invoked synchronously after `syncPhysics()` completes for the current step. */
   afterSyncPhysics?(simTime: TimePs, stepSec: number): void;
+  /** Hands the post-physics callback to a host that supplies physics feedback out of process. */
+  deferFeedback?(sync: () => Promise<void>): void;
   /** Resets the physics world synchronously during `runtime.reset()`. */
   reset?(): void;
   /** Releases physics resources during `runtime.dispose()`. */
@@ -77,6 +79,8 @@ export interface HeadlessRuntimeOptions {
   readonly loadModule: (files: PackageFiles, path: string) => Promise<unknown>;
   /** Fixed positive step of every advance; constant for the whole session. */
   readonly step: TimePs;
+  /** Absolute inclusive virtual-time ceiling, also applied to debugger advancement. */
+  readonly maxVirtualTimePs?: TimePs | undefined;
   /** Explicit resolver of asset-library property resources. */
   readonly resolveResource?: ResourceResolver;
   /** Reads `deviceData/` images of the document sibling directory (RFC 0029). */
@@ -357,6 +361,7 @@ interface SessionHooks {
 class HeadlessRuntimeImpl implements HeadlessRuntime {
   readonly #prepared: PreparedSession;
   readonly #step: number;
+  readonly #maxVirtualTimePs: TimePs | undefined;
   readonly #batchExecution: boolean | undefined;
   readonly #physics: HeadlessRuntimePhysicsHooks | undefined;
   readonly #wasmShards: boolean | undefined;
@@ -399,6 +404,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   ) {
     this.#prepared = prepared;
     this.#step = step;
+    this.#maxVirtualTimePs = options.maxVirtualTimePs;
     this.#batchExecution = batchExecution;
     this.#physics = options.physics;
     this.#wasmShards = wasmShards;
@@ -481,7 +487,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
 
   async resume(): Promise<void> {
     this.#assertAdvanceAllowed('resume');
-    if (this.#status === 'running') {
+    if (this.#status === 'running' || this.getState().simTime === this.#maxVirtualTimePs) {
       return;
     }
     this.#lastStopEvent = undefined;
@@ -800,7 +806,8 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       throw new FusedRuntimeError('runtime/unavailable-state', 'No session is prepared.');
     }
     const from = session.board.time;
-    const target = from + amount;
+    const target = Math.min(from + amount, this.#maxVirtualTimePs ?? Infinity);
+    if (target <= from) return;
     if (target > MAX_TIME_PS) {
       const error = new FusedRuntimeError(
         'runtime/invalid-time',
@@ -819,10 +826,36 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       if (this.#physics !== undefined) {
         const elapsed = session.board.time - from;
         if (elapsed > 0) {
-          this.#physics.step(elapsed / 1e12);
-          const currentTime = timePs(session.board.time);
-          session.syncPhysics(currentTime);
-          this.#physics.afterSyncPhysics?.(currentTime, elapsed / 1e12);
+          const physics = this.#physics;
+          physics.step(elapsed / 1e12);
+          const at = timePs(session.board.time);
+          const sync = () => {
+            session.syncPhysics(at);
+            physics.afterSyncPhysics?.(at, elapsed / 1e12);
+          };
+          if (physics.deferFeedback === undefined) {
+            sync();
+          } else {
+            physics.deferFeedback(() =>
+              this.#schedule(() => {
+                this.#assertAdvanceAllowed('syncPhysics');
+                if (this.#session !== session || session.board.time !== at) {
+                  throw new FusedRuntimeError(
+                    'runtime/unavailable-state',
+                    'Physics feedback is stale.',
+                  );
+                }
+                this.#modelInputAllowed = true;
+                try {
+                  sync();
+                } catch (cause) {
+                  throw this.#faultFrom(cause);
+                } finally {
+                  this.#modelInputAllowed = false;
+                }
+              }),
+            );
+          }
         }
       }
     } catch (cause) {
@@ -856,6 +889,17 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       this.#emitState();
       this.#debugStopEmitter.fire(stopEvent);
       return stopEvent;
+    }
+    if (session.board.time === this.#maxVirtualTimePs) {
+      const stop: DebugStopEvent = Object.freeze({
+        reason: 'pause',
+        simTime: this.#maxVirtualTimePs,
+      });
+      this.#lastStopEvent = stop;
+      this.#status = 'paused';
+      this.#emitState();
+      this.#debugStopEmitter.fire(stop);
+      return stop;
     }
     this.#emitState();
     return undefined;
@@ -1060,7 +1104,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
           'continue is not allowed while stepInstruction is in progress.',
         );
       }
-      if (this.#status === 'running') {
+      if (this.#status === 'running' || this.getState().simTime === this.#maxVirtualTimePs) {
         return;
       }
       this.#lastStopEvent = undefined;
@@ -1180,7 +1224,14 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         }
         const session = this.#session!;
         const startTime = timePs(session.board.time);
-        deadline = startTime + maxWaitPs;
+        if (startTime === this.#maxVirtualTimePs) {
+          throw new FusedRuntimeError(
+            'debug/unavailable-state',
+            'Virtual time limit reached.',
+            instanceId,
+          );
+        }
+        deadline = Math.min(startTime + maxWaitPs, this.#maxVirtualTimePs ?? Infinity);
         if (deadline > MAX_TIME_PS) {
           throw new FusedRuntimeError(
             'debug/invalid-options',
@@ -1283,7 +1334,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
       }
       this.#rebuildSession();
       const simTime = timePs(this.#session?.board.time ?? 0);
-      if (halt) {
+      if (halt || simTime === this.#maxVirtualTimePs) {
         const stop: DebugStopEvent = Object.freeze({ reason: 'reset', simTime });
         this.#lastStopEvent = stop;
         this.#emitState();
@@ -1829,6 +1880,7 @@ export async function createHeadlessRuntime(
   let step: number;
   try {
     step = timePs(options.step);
+    if (options.maxVirtualTimePs !== undefined) timePs(options.maxVirtualTimePs);
   } catch (cause) {
     const entry = diagnostic('runtime/invalid-time', messageOf(cause));
     options.onDiagnostic?.(entry);

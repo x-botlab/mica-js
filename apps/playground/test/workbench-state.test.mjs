@@ -40,7 +40,7 @@ test('ignores disk properties: their persistence belongs to the deviceData host'
     stateSeeds(
       manifest({
         properties: {
-          eeprom: { type: 'disk', access: 'read-write', maxBytes: 256, default: null },
+          eeprom: { type: 'disk', maxBytes: 256, default: null },
         },
         methods: { getEeprom: binaryMethod },
         events: { onDidEepromChange: binaryEvent },

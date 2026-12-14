@@ -117,6 +117,12 @@ export interface InstanceBoard {
   topicBridge(owner?: Instance): TopicBridge;
   electricalSlot(pin: ElectricalPin): number;
   readonly deadElectricalSlots: Uint8Array;
+  readonly parkedPinMask: Uint32Array;
+  readonly hasParkedOscillators: boolean;
+  wakeParkedResource(slot: ResourceSlot, flush?: boolean): boolean;
+  wakeAllParkedOscillators(now: number): boolean;
+  touchPinIntent(slot: number, value: readonly ResistorBranch[], now?: number): boolean;
+  ensureDependenciesFresh(dependencies: Dependencies): void;
   promoteDeadPin(slot: number): void;
   stageDeferredDeadWrite(pin: ElectricalPin, slot: number, value: readonly ResistorBranch[]): void;
   readonly deferredSampleMask: Uint8Array;
@@ -125,7 +131,7 @@ export interface InstanceBoard {
   flushDeferredElectrical(): void;
   readonly versionEpochBox?: Float64Array;
   bumpVersionEpoch(): void;
-  noteDirectNonTargetBump(): void;
+  noteDirectNonTargetBump(count?: number): void;
   invalidate(slot: ResourceSlot): void;
 }
 
@@ -264,7 +270,22 @@ class StateMirrorMap extends Map<string, unknown> {
   }
 
   override set(key: string, value: unknown): this {
-    if (this.pendingBox[0] !== 0) this.takeDirty(key);
+    if (this.indices.size !== 0) {
+      const index = this.indices.get(key);
+      if (index !== undefined) {
+        if (this.pendingBox[0] !== 0) {
+          const word = index >>> 5;
+          const mask = 1 << (index & 31);
+          const bits = this.dirty[word]!;
+          if (bits & mask) {
+            const remaining = bits & ~mask;
+            this.dirty[word] = remaining;
+            if (remaining === 0) this.pendingBox[0] = this.pendingBox[0]! - 1;
+          }
+        }
+        this.bankValues[index] = value;
+      }
+    }
     return super.set(key, value);
   }
 
@@ -346,12 +367,9 @@ export class Instance {
     { name: string; bytes: Uint8Array; view: DataView; slot: ResourceSlot }
   >();
   /** 按 memory 维护的代码代际；只有 code region 内写入才递增。 */
-  private readonly codeVersions = new Map<string, number>();
-  /**
-   * Every memory name any attached JIT binds as a code region. A write outside this set
-   * cannot affect a JIT, so the store path skips the region scans entirely.
-   */
-  readonly codeMemories = new Set<string>();
+  private readonly codeVersionBoxes = new Map<string, { value: number }>();
+  /** Registered JITs per code memory, in attachment order, with their widest physical range. */
+  readonly codeMemories = new Map<string, { readonly jit: Jit; readonly size: number }[]>();
   private readonly directMemoryMasks: {
     readonly names: readonly string[];
     readonly mask: Uint8Array;
@@ -686,17 +704,21 @@ export class Instance {
       const pin = declaration.kind === 'pin' ? this.pin(declaration.name) : undefined;
       if (pin && path[1] !== 'sample') throw new TypeError(`Invalid source ${path.join('.')}`);
       const pinSlot = pin ? this.board.electricalSlot(pin) : -1;
+      const slot = resources.get(declaration.name)!;
       // Published samples are immutable; state values may contain byte snapshots.
       const read = () => {
         if (pin) this.board.ensurePinFresh(pinSlot);
+        else if (slot.oscillatorState) this.board.wakeParkedResource(slot, true);
         let value: unknown = pin ? pin.sample : this.states.get(declaration.name);
         for (let index = pin ? 2 : 1; index < path.length; index++)
           value = (value as Record<string, unknown>)[path[index]!];
         return pin ? value : snapshot(value);
       };
       const value = read();
-      const slot = resources.get(declaration.name)!;
-      if (addSlotSubscriber(slot, observation)) this.observerRevision++;
+      if (addSlotSubscriber(slot, observation)) {
+        this.observerRevision++;
+        this.board.wakeParkedResource(slot);
+      }
       this.staticObservations.set(observation, read);
       return value;
     }
@@ -732,7 +754,10 @@ export class Instance {
           }
       for (const slot of target.keys())
         if (!previous?.has(slot)) {
-          if (addSlotSubscriber(slot, observation)) this.observerRevision++;
+          if (addSlotSubscriber(slot, observation)) {
+            this.observerRevision++;
+            this.board.wakeParkedResource(slot);
+          }
         }
     }
     this.observations.set(observation, target);
@@ -743,7 +768,9 @@ export class Instance {
   }
   read(kind: string, name: string): unknown {
     if (kind === 'state') {
-      this.trackSlot(this.stateSlot(name));
+      const slot = this.stateSlot(name);
+      if (slot.oscillatorState) this.board.wakeParkedResource(slot, true);
+      this.trackSlot(slot);
       return this.states.get(name);
     }
     if (kind === 'derived') {
@@ -751,6 +778,8 @@ export class Instance {
       // saves the string-keyed lookup. Every writer of `derived` goes through `setDerived`,
       // so the memo can never disagree with the table.
       let cached = name === this.derivedName ? this.derivedEntry : this.derived.get(name);
+      if (cached !== undefined && this.board.hasParkedOscillators)
+        this.board.ensureDependenciesFresh(cached.dependencies);
       const epoch = this.board.resourceEpoch;
       if (
         cached === undefined ||
@@ -841,7 +870,7 @@ export class Instance {
     return pin;
   }
   /** Shared by the generic host and direct JIT, which needs to know whether to publish. */
-  writeIntent(ref: unknown, value: unknown): boolean {
+  writeIntent(ref: unknown, value: unknown, skipParkingTouch = false): boolean {
     const name = typeof ref === 'string' ? ref : String(ref);
     const board = this.board;
     let entry = this.intentEntries.get(name);
@@ -851,10 +880,14 @@ export class Instance {
       this.intentEntries.set(name, entry);
     }
     if (board.deadElectricalSlots[entry.slot] !== 0) {
+      if (!skipParkingTouch && board.hasParkedOscillators)
+        board.touchPinIntent(entry.slot, value as readonly ResistorBranch[]);
       board.stageDeferredDeadWrite(entry.pin, entry.slot, value as readonly ResistorBranch[]);
       return false;
     }
     if (entry.pin.intent === value) return false;
+    if (!skipParkingTouch && board.hasParkedOscillators)
+      board.touchPinIntent(entry.slot, value as readonly ResistorBranch[]);
     entry.pin.intent = value as readonly ResistorBranch[];
     board.markElectricalDirty(entry.slot);
     return true;
@@ -897,8 +930,11 @@ export class Instance {
     }
     if (this.board.deadElectricalSlots[entry.electricalSlot] !== 0)
       this.board.promoteDeadPin(entry.electricalSlot);
-    if (this.board.deferredSampleMask[entry.electricalSlot] !== 0)
-      this.board.flushDeferredElectrical();
+    if (
+      this.board.parkedPinMask[entry.electricalSlot] !== 0 ||
+      this.board.deferredSampleMask[entry.electricalSlot] !== 0
+    )
+      this.board.ensurePinFresh(entry.electricalSlot);
     const dependencies = this.dependencies();
     if (dependencies) dependencies.set(entry.slot, entry.slot.version);
     return entry.pin.sample;
@@ -934,6 +970,7 @@ export class Instance {
     const states = this.states;
     const board = this.board;
     let wrote = false;
+    let fastBumps = 0;
     for (let word = 0; word < dirty.length; word++) {
       let bits = dirty[word]!;
       if (bits === 0) continue;
@@ -946,19 +983,28 @@ export class Instance {
         const slot = stateSlots[index]!;
         if (slot.subscribers.size === 0) {
           slot.version++;
-          board.noteResourceVersion(slot);
-          if (!this.isWasmBridgeTarget) board.noteDirectNonTargetBump();
+          if (slot.oscillatorState || (slot.waiters !== undefined && slot.waiters.size !== 0)) {
+            board.noteResourceVersion(slot);
+            if (!this.isWasmBridgeTarget) board.noteDirectNonTargetBump();
+          } else {
+            fastBumps++;
+          }
         } else board.invalidate(slot);
         bits &= bits - 1;
       }
+    }
+    if (fastBumps !== 0) {
+      const box = board.versionEpochBox;
+      if (box !== undefined) box[0]! += fastBumps;
+      else for (let i = 0; i < fastBumps; i++) board.bumpVersionEpoch();
+      if (!this.isWasmBridgeTarget) board.noteDirectNonTargetBump(fastBumps);
     }
     return wrote;
   }
   private writeState(name: string, value: unknown, slot: ResourceSlot): void {
     const captured = snapshot(value);
+    if (slot.oscillatorState) this.board.wakeParkedResource(slot);
     this.states.set(name, captured);
-    const index = this.directBank?.states.get(name);
-    if (index !== undefined) this.directBank!.stateValues[index] = captured;
     this.board.invalidate(slot);
   }
   private stateSlot(name: string): ResourceSlot {
@@ -992,23 +1038,26 @@ export class Instance {
     return plan;
   }
   codeVersion(name: string): number {
-    return this.codeVersions.get(name) ?? 0;
+    return this.codeVersionBoxes.get(name)?.value ?? 0;
+  }
+  codeVersionBox(name: string): { readonly value: number } {
+    return this.mutableCodeVersionBox(name);
+  }
+  mutableCodeVersionBox(name: string): { value: number } {
+    let box = this.codeVersionBoxes.get(name);
+    if (box === undefined) {
+      box = { value: 0 };
+      this.codeVersionBoxes.set(name, box);
+    }
+    return box;
   }
   private intersectsCodeRegion(
-    region: JitCodeRegion,
+    regionSize: number,
     offset: number | undefined,
     size: number | undefined,
   ): boolean {
     if (offset === undefined || size === undefined) return true;
-    return offset < region.size && offset + size > 0;
-  }
-  private hasCodeRegion(name: string, offset?: number, size?: number): boolean {
-    for (const jit of this.jits) {
-      if (!jit.active) continue;
-      for (const region of jit.codeRegions)
-        if (region.memory === name && this.intersectsCodeRegion(region, offset, size)) return true;
-    }
-    return false;
+    return offset < regionSize && offset + size > 0;
   }
   private addMetadataChange(state: JitMetadataRegion, change: JitCodeChange): void {
     const pending = state.pending;
@@ -1044,7 +1093,7 @@ export class Instance {
         // that alias's logical window; changes still carry only the actual write range.
         state.dirty = true;
       }
-      if (!this.intersectsCodeRegion(region, offset, size)) continue;
+      if (!this.intersectsCodeRegion(region.size, offset, size)) continue;
       state.dirty = true;
       const start = offset === undefined ? 0 : Math.max(0, offset);
       const end = offset === undefined ? region.size : Math.min(region.size, offset + (size ?? 0));
@@ -1068,32 +1117,77 @@ export class Instance {
     offset?: number,
     size?: number,
   ): void {
-    this.board.invalidate(slot);
-    if (!this.isWasmBridgeTarget && slot.subscribers.size === 0 && !this.codeMemories.has(name)) {
-      this.board.noteDirectNonTargetBump();
+    const bindings = this.codeMemories.get(name);
+    this.memoryChangedDirect(
+      name,
+      slot,
+      offset,
+      size,
+      bindings,
+      bindings === undefined ? undefined : this.mutableCodeVersionBox(name),
+    );
+  }
+  memoryChangedSlotDirect(name: string, slot: ResourceSlot): void {
+    const bindings = this.codeMemories.get(name);
+    this.memoryChangedDirect(
+      name,
+      slot,
+      undefined,
+      undefined,
+      bindings,
+      bindings === undefined ? undefined : this.mutableCodeVersionBox(name),
+    );
+  }
+  memoryChangedDirect(
+    name: string,
+    slot: ResourceSlot,
+    offset: number | undefined,
+    size: number | undefined,
+    bindings: readonly { readonly jit: Jit; readonly size: number }[] | undefined,
+    versionBox: { value: number } | undefined,
+  ): boolean {
+    if (
+      slot.subscribers.size === 0 &&
+      (slot.waiters === undefined || slot.waiters.size === 0) &&
+      !slot.oscillatorState
+    ) {
+      slot.version++;
+      this.board.bumpVersionEpoch();
+      if (bindings === undefined) {
+        if (!this.isWasmBridgeTarget) this.board.noteDirectNonTargetBump();
+        return false;
+      }
+    } else {
+      this.board.invalidate(slot);
+      if (bindings === undefined) return false;
     }
-    // Data memories are never bound as code, so no JIT region, cache or metadata can care.
-    if (!this.codeMemories.has(name)) return;
-    if (this.hasCodeRegion(name, offset, size))
-      this.codeVersions.set(name, this.codeVersion(name) + 1);
-    for (const jit of this.jits) {
-      let affected = false;
-      for (const region of jit.codeRegions)
-        if (region.memory === name && this.intersectsCodeRegion(region, offset, size)) {
-          affected = true;
-          break;
-        }
-      if (!affected) continue;
+    // Bump once for live code before invalidating registrations in attachment order.
+    let codeInvalidated = false;
+    for (let index = 0; index < bindings.length; index++) {
+      const binding = bindings[index]!;
+      if (binding.jit.active && this.intersectsCodeRegion(binding.size, offset, size)) {
+        const box = versionBox ?? this.mutableCodeVersionBox(name);
+        box.value++;
+        break;
+      }
+    }
+    for (let index = 0; index < bindings.length; index++) {
+      const binding = bindings[index]!;
+      if (!this.intersectsCodeRegion(binding.size, offset, size)) continue;
+      const { jit } = binding;
       this.markMetadataChanged(jit, name, offset, size);
       if (jit.options.code === name) {
         // Primary code keeps the exact legacy invalidation and active-instruction contract.
         jit.cache.clear();
         jit.cacheMemories.clear();
+        jit.hasInstructionBatch = false;
+        jit.hasSecondaryCodeCache = false;
         jit.revision++;
         // Promotion counts and routes belong to the replaced code generation.
         clearPromotions(jit);
         // Bodies in the shared compiler cache were emitted from the replaced bytes.
         invalidateDirect(jit, true);
+        codeInvalidated = true;
       } else if (jit.cacheMemories.has(name)) {
         // Additional regions are conservatively invalidated as a whole. Direct admission
         // only covers the primary memory today; a future admitted entry from here still
@@ -1101,10 +1195,20 @@ export class Instance {
         for (const [pc, instruction] of jit.cache)
           if (instruction.codeRegion?.memory === name) jit.cache.delete(pc);
         jit.cacheMemories.delete(name);
+        let hasSecondary = false;
+        for (const cachedMem of jit.cacheMemories) {
+          if (cachedMem !== jit.options.code) {
+            hasSecondary = true;
+            break;
+          }
+        }
+        jit.hasSecondaryCodeCache = hasSecondary;
         if (jit.directMemories.has(name)) invalidateDirect(jit, false);
         jit.directMemories.delete(name);
+        codeInvalidated = true;
       }
     }
+    return codeInvalidated;
   }
   /**
    * Handles for the fixed names a resumable process body uses. They live on the instance,
@@ -1156,9 +1260,10 @@ export class Instance {
           (declaration.type.kind === 'number' || declaration.type.kind === 'bool')
         ) {
           const stateIndex = bank.states.get(name);
-          if (stateIndex !== undefined) {
+          const slot = this.stateResources.get(name)!;
+          if (stateIndex !== undefined && !slot.oscillatorState) {
             stateIndices[index] = stateIndex;
-            stateSlots[index] = this.stateResources.get(name);
+            stateSlots[index] = slot;
           }
         }
       } else if (kind === 'pin') {
@@ -1259,13 +1364,16 @@ export class Instance {
         const boundSample = sample!;
         return Object.freeze({
           sample: () => {
-            if (deferredMask[boundSlot] !== 0) board.flushDeferredElectrical();
+            if (deferredMask[boundSlot] !== 0 || board.parkedPinMask[boundSlot] !== 0)
+              return this.readSample(name);
             if (depStack.length !== 0)
               depStack[depStack.length - 1]!.set(boundSample, boundSample.version);
             return boundPin.sample;
           },
           intent: (value: unknown) => {
             if (boundPin.intent === value) return;
+            if (board.hasParkedOscillators)
+              board.touchPinIntent(boundSlot, value as readonly ResistorBranch[]);
             boundPin.intent = value as readonly ResistorBranch[];
             board.markElectricalDirty(boundSlot);
           },
@@ -1283,7 +1391,8 @@ export class Instance {
       return Object.freeze({
         sample: () => {
           const current = resolve();
-          if (deferredMask[slot] !== 0) board.flushDeferredElectrical();
+          if (deferredMask[slot] !== 0 || board.parkedPinMask[slot] !== 0)
+            return this.readSample(name);
           const dependencies = this.dependencies();
           if (dependencies) dependencies.set(sample!, sample!.version);
           return current.sample;
@@ -1291,6 +1400,8 @@ export class Instance {
         intent: (value: unknown) => {
           const current = resolve();
           if (current.intent === value) return;
+          if (board.hasParkedOscillators)
+            board.touchPinIntent(slot, value as readonly ResistorBranch[]);
           current.intent = value as readonly ResistorBranch[];
           board.markElectricalDirty(slot);
         },
@@ -1301,7 +1412,10 @@ export class Instance {
       if (this.states.has(name)) {
         const slot = this.stateResources.get(name)!;
         const declaration = this.declarations.get(name) as Decl<'state'>;
-        if (declaration.type.kind === 'number' || declaration.type.kind === 'bool') {
+        if (
+          !slot.oscillatorState &&
+          (declaration.type.kind === 'number' || declaration.type.kind === 'bool')
+        ) {
           const bank = this.directStateBank();
           const index = bank.states.get(name)!;
           const values = bank.stateValues;
@@ -1339,6 +1453,7 @@ export class Instance {
         const depStack = this.dependencyStack;
         return Object.freeze({
           read: () => {
+            if (slot.oscillatorState) this.board.wakeParkedResource(slot, true);
             if (depStack.length !== 0) depStack[depStack.length - 1]!.set(slot, slot.version);
             return states.get(name);
           },
@@ -1562,7 +1677,7 @@ export class Instance {
           this.processes.push({
             instance: this,
             declaration,
-            resumable: resumable(declaration.body),
+            resumable: resumable(this, declaration.body),
             batch: undefined,
             ...(declaration.kind === 'on' ? { source: declaration.sourcePath } : {}),
             state: 'idle',
@@ -2192,8 +2307,11 @@ export class Instance {
       metadata,
       polling,
       delays: options.delays ?? new Map(),
+      hasInstructionBatch: false,
+      hasSecondaryCodeCache: false,
       revision: 0,
       directObserverRevision: -1,
+      directPcObserved: false,
       directStateGuards: new Set(),
       directMemoryGuards: new Set(),
       directHookReads: new Set(),
@@ -2222,7 +2340,16 @@ export class Instance {
     jitRef.current = jit;
     this.jits.push(jit);
     this.board.jits.push(jit);
-    for (const region of jit.codeRegions) this.codeMemories.add(region.memory);
+    // Every alias starts at physical offset zero, so their union is the widest range.
+    const codeSizes = new Map<string, number>();
+    for (const { memory, size } of jit.codeRegions)
+      codeSizes.set(memory, Math.max(codeSizes.get(memory) ?? 0, size));
+    for (const [memory, size] of codeSizes) {
+      const bindings = this.codeMemories.get(memory);
+      const binding = { jit, size };
+      if (bindings === undefined) this.codeMemories.set(memory, [binding]);
+      else bindings.push(binding);
+    }
     for (const entry of this.directMemoryMasks) {
       for (let i = 0; i < entry.names.length; i++) {
         const mem = entry.names[i];
@@ -2240,6 +2367,8 @@ export class Instance {
         this.board.unparkWaiter(jit);
         jit.cache.clear();
         jit.cacheMemories.clear();
+        jit.hasInstructionBatch = false;
+        jit.hasSecondaryCodeCache = false;
         disposeDirect(jit);
         jit.pollReads = undefined;
       },
@@ -2303,10 +2432,10 @@ export class Instance {
     let value: unknown;
     let firstField = 1;
     if (declaration?.kind === 'pin') {
-      this.track(this.sampleResources, declaration.name);
       if (path[1] !== 'sample') throw new TypeError(`Invalid source ${path.join('.')}`);
       const pin = this.pin(declaration.name);
       this.board.ensurePinFresh(this.board.electricalSlot(pin));
+      this.track(this.sampleResources, declaration.name);
       value = pin.sample;
       firstField = 2;
     } else if (declaration?.kind === 'state' || declaration?.kind === 'derived')

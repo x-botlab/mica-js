@@ -15,6 +15,7 @@ export type {
   ProcessBatchTarget,
   ProcessBatchRegistration,
   JitBatchMark,
+  JitDirectBatchMark,
   JitDirectTiming,
   JitLoopAddress,
   JitLoopCandidate,

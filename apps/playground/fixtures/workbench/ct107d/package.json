@@ -16,7 +16,6 @@
       "type": "disk",
       "title": "EEPROM 映像",
       "description": "绑定 U4 的 256 字节项目资产。停止仿真时将改动保存到该资产。",
-      "access": "read-write",
       "maxBytes": 256,
       "default": null,
       "nullable": true

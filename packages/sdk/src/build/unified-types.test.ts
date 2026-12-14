@@ -59,19 +59,19 @@ const manifest: UnifiedDeviceManifest = {
 };
 
 describe('renderDeviceDeclaration', () => {
-  it('projects disk access modes to their model byte types', () => {
+  it('projects disk properties to Uint8Array regardless of format', () => {
     const text = renderDeviceDeclaration({
       manifest: {
         ...manifest,
         properties: {
           factoryRom: { type: 'disk' },
-          writableRom: { type: 'disk', access: 'read-write', nullable: true },
+          sdCard: { type: 'disk', format: 'fat32', maxBytes: 37_748_736, nullable: true },
         },
       },
       manifestPath: 'package.json',
     });
-    expect(text).toContain('readonly factoryRom: ReadonlyBytes;');
-    expect(text).toContain('readonly writableRom: Uint8Array | null;');
+    expect(text).toContain('readonly factoryRom: Uint8Array;');
+    expect(text).toContain('readonly sdCard: Uint8Array | null;');
   });
 
   it('declares the fixed global names with manifest-derived shapes', () => {

@@ -2,6 +2,16 @@
 
 独立组合根的编辑器。原理图工厂提供 URI 加载、器件解析、Canvas 渲染、编辑、撤销与重做；画布工厂提供 widget 合成、布局编辑和仿真会话。两个工厂分别拥有服务容器和内部实现。
 
+## 操作指南
+
+融合电路和 3D 工作台都提供画布右下角的问号入口。工作台聚焦时按 `?` 也可以打开指南。指南按打开时的工具、选择或仿真状态定位章节；可按操作名或快捷键搜索，切换「键鼠」和「触屏」说明。在指南中按 `Esc` 先关闭指南，不取消画布上正在进行的操作。
+
+桌面端拖动标题栏移动指南，点击图钉后可在操作画布时保持打开。竖向小屏从底部打开，轻点或上滑标题栏展开，下滑收回半屏，再下滑关闭；横向小屏从右侧打开。指南只在主动打开时显示。
+
+接线、路径、放置、移动和扶正等章节提供 5 秒循环示意动画，可暂停、继续和重播。键鼠模式显示指针，触屏模式显示触点。系统启用「减少动态效果」时，默认停在示意帧，可手动播放。搜索时只列出匹配的操作。
+
+3D 仿真中使用「推拽」或「扶正」时，指南定位到「推拽与扶正」。直接拖动可稳定抓取；按住 `Shift` 再拖动，或在触屏上长按 400 毫秒待蓝环变橙后拖动，可按抓取点施力。选择「扶正」后点倒下的车身或车轮即可扶正。
+
 ## 融合工作台
 
 `@mica-js/editor/fused` 提供 React 19 工作台，直接编辑融合 `.sch` v2 文档。器件底图、逐引脚接线与动态覆盖共用实例坐标；主线程处理文档和交互，模型与 `view2d.js` 分别运行在现有 `SandboxWorker` 中。进入「运行」自动启动，切回「编辑」释放运行会话，下次运行从初态开始。暂停与继续只作为宿主 API 提供，工具条不显示相应控件：`workbench.executeCommand('simulation.pause')` 在仿真端确认后停止推进，保留模型、视图和订阅，实例音频随之暂停；`workbench.executeCommand('simulation.resume')` 在同一会话上继续。两个命令都串行于模式切换，编辑模式下拒绝，已处于目标状态时不重复操作。`getState().simulationStatus` 与 `onDidChangeState` 报告运行会话的实际状态，编辑模式下为 `undefined`。
@@ -44,9 +54,13 @@ await workbench.dispose();
 
 `assetProvider.select({ kind, formats, signal })` 打开宿主资产库 UI，返回 `{ id, name }` 或以 `undefined` 取消；`name` 包含文件扩展名。`read(id, signal)` 返回二进制，编辑器不枚举资产。普通资源仅支持 `asset` / `package`；`program` 另支持 `project`，使用 `programs.projects.select({ ...target, templateIds }, signal)` 选择项目、`resolve(id, target, signal?)` 取得程序产物。项目选择能力可省略，已有引用仍可解析；程序文件集资产使用 ZIP，校验解包后交给模型只读访问。
 
-`deviceData` 为文档同级 `deviceData/` 目录提供 `read(path, signal?)`、`write(path, bytes)`、`select({ signal })` 与可选的 `import({ name, bytes, signal })`。`disk` 属性通过 `select` / `import` 取得规范化相对路径，编辑器读取校验后提交 `{ mode: 'deviceData', path }`；运行准备按路径读取，仿真结束等待变更镜像写回原路径。合同见 [RFC 0029](../../docs/rfc/0029-disk-properties.md)。
+`deviceData` 为文档同级 `deviceData/` 目录提供 `read(path, signal?)`、`write(path, bytes)`。`disk` 属性统一引用 `{ mode: 'deviceData', path }`，放置器件时按 `maxBytes` 自动生成初始镜像（`raw` 全 `0xFF`，`fat32` 为空白 FAT32 卷），本地上传、拖入与从 `assetProvider` 选择均校验后覆写 `deviceData/` 文件；`format: 'fat32'` 支持盘内文件浏览、导入、导出、删除与格式化；运行准备按路径读取并向模型交付定长 `Uint8Array`，仿真结束等待变更镜像写回原路径。合同见 [RFC 0029](../../docs/rfc/0029-disk-properties.md)。
 
-属性字段以单行显示来源图标、引用名称和默认标记，通过同行图标打开来源菜单或内存装载设置浮层；新内容读取校验成功后才提交，取消和失败保留原值。项目选择的请求包含 `templateIds`，按属性的 `templates` 顺序传递，未声明时为空数组；宿主负责模板展示与项目创建，编辑器只保存返回的项目引用。内置资源从当前器件包选择，项目可独立打开。宿主接口合同见 [RFC 0028](../../docs/rfc/0028-workbench-host-resources.md)。
+2D 和 3D 检查器通过可选的 `deviceData.stat(path, signal?)` 查询镜像实际大小，返回 `Promise<{ size: number }>`，单位为字节。未提供该接口或镜像尚未写入时，大小以「—」占位，不会整盘读取或用 `maxBytes` 代替实际大小。通过「镜像读写」菜单可以读取并下载当前镜像，或从本地文件、资产库写入镜像。资源详情显示路径、精确字节数和容量上限。
+
+将文件拖到磁盘属性上会覆写整个镜像；拖到 FAT32 文件管理器内则导入当前目录。点击右上角「磁盘更多操作 → 打包并导出」可下载整盘文件的 ZIP 压缩包，保留目录结构和空目录。运行时可以浏览和导出，写入操作隐藏。删除条目和格式化需再次确认。
+
+其他资源字段以单行显示来源图标、引用名称和默认标记，通过同行图标打开来源菜单或内存装载设置浮层；新内容读取校验成功后才提交，取消和失败保留原值。项目选择的请求包含 `templateIds`，按属性的 `templates` 顺序传递，未声明时为空数组；宿主负责模板展示与项目创建，编辑器只保存返回的项目引用。内置资源从当前器件包选择，项目可独立打开。宿主接口合同见 [RFC 0028](../../docs/rfc/0028-workbench-host-resources.md)。
 
 `contributions.containers`、`views`、`toolbar` 为宿主扩展点，ID 使用宿主命名空间，`mica.*` 保留。视图的 `mount` 接收 DOM 容器与带取消信号的作用域，返回 Disposable。工具条按钮可以执行 `workbench.openContainer`，例如打开器件库并聚焦搜索；编辑器不要求特定的器件库角色。`when` 与 `enablement` 使用 Context Key 条件，宿主通过 `workbench.contextKeys` 注册自己的 Key；内置模式、编辑权限、撤销状态与选择 Key 由工作台维护。
 
@@ -61,6 +75,50 @@ await workbench.dispose();
 工作台主题以计算后的颜色转发给每个环境：`--mica-*` 变量与 `color-scheme` 在任意作者脚本执行前注入内层文档根，之后主题或系统明暗变化就地更新同一文档根，不重载 frame，也不丢失作者输入、模型会话或文档历史。加载期的底色也不会白闪：加载中的视图由容器槽位绘制当前视图背景（`panel.background`，即 `--mica-panel`，同时保留既有加载提示），owner 在加载期间保持透明，frame 在作者文档写入并应用主题前保持隐藏（`visibility`，不卸载、不重建，脚本照常运行），因此浏览器为未着色子文档绘制的白色画布不会被看到；环境报告就绪后 owner 取得当前主题底色并显示 frame。这条链路由 `setTheme` / 主题中继实时重绘，所以外层模块或内层 bootstrap 被延迟时切换主题，显示的始终是最新颜色而不是首次快照。没有转发主题的独立宿主使用完整暗色默认值，示例监视器的 `body` 也使用同一 `--mica-panel`，作者样式加载前后底色一致。
 
 部署时把构建产物 `dist/view-environment/` 中的五个文件（`index.html`、`content.html`、`environment.js`、`environment-sw.js`、`content.js`）部署到 `viewBaseUrlTemplate` 对应目录；需要 HTTPS 或开发用的 `*.localhost` 安全上下文、独立子域名及 Service Worker 支持。宿主构建从源码消费时启用 `micaSandboxPlugins()`；发布包已内联 worker 脚本与内层 bootstrap。
+
+### 2D 与 3D 虚拟时间上限
+
+上限是本轮仿真从零开始的整数皮秒数（`@mica-js/core` 的 `TimePs`）。`undefined` 表示不限，`timePs(0)` 表示立即停止。两种文档都按 `document.instances` 读取已放置实例，`instance.device` 是 `publisher:name`，`document.dependencies[instance.device]` 是版本锁。按实例计数时不要使用依赖表的大小。
+
+2D 将以下选项传给 `createWorkbench`。每次开始和重启都传入当前运行文档，预热、暂停、继续和单步不重新计算。解析失败会中止启动。
+
+```ts
+import { toTimePs } from '@mica-js/core';
+import type { IWorkbenchOptions } from '@mica-js/editor/fused';
+
+const limits: Partial<IWorkbenchOptions> = {
+  async resolveMaxVirtualTimePs(document) {
+    return document.instances.length > 10 ? toTimePs(60, 's') : undefined;
+  },
+  onTimeLimitReached({ nowPs, maxVirtualTimePs }) {
+    console.log('仿真已到限', nowPs, maxVirtualTimePs);
+  },
+};
+```
+
+3D 在 `startRun(scene, placements)` 内用本次 `scene` 计算上限，再传入 `createScene3DCosimWorkerClient`。示例中的 `workerOptions` 包含现有的 `registry`、资源解析等选项。即便本轮不限，也要向工作台透传事件，以便重启时重新调用 `startRun`。
+
+```ts
+const maxVirtualTimePs = await resolveMaxVirtualTimePs(scene);
+const client = await createScene3DCosimWorkerClient(port, {
+  ...workerOptions,
+  document: scene,
+  placements,
+  maxVirtualTimePs,
+});
+const sub = client.onDidReachTimeLimit(({ nowPs }) => console.log('仿真已到限', nowPs));
+await client.resume();
+return {
+  ...client,
+  maxVirtualTimePs,
+  async dispose() {
+    sub.dispose();
+    await client.dispose();
+  },
+};
+```
+
+工具栏显示本轮上限，达到 90% 时提示临近。最后一步只推进剩余时间，到限时停止调度、保留模型与画面，继续和单步均无法推进。宿主每轮只收到一次到限通知；3D 客户端在本轮到限后向新订阅者回放通知和最终姿态。两种工作台均可执行 `workbench.executeCommand('simulation.restart')` 重新仿真。直接复用 3D 客户端时，`await client.reset()` 清零并沿用原上限，随后 `await client.resume()`；更改上限需创建新客户端。
 
 ### 主题与颜色 Token
 
@@ -113,10 +171,42 @@ workbench.setTheme({
 从 `@mica-js/editor/scene-3d` 导入 `createScene3DWorkbench(host, options)`，并按需导入
 `@mica-js/editor/scene-3d/style.css`。宿主提供场景文档、锁定器件包 registry 和 `loadModule`。
 工作台在 WebGL 视口中显示器件，以毫米和角度编辑位姿，挂载后的数值相对于父节点或刚体。
+透视视图默认显示程序化星云、星空和淡入地平线的工程网格；切换俯视可查看平面布局。
+自定义地面贴图会替换网格。星空仅用于视口背景，不参与模型光照、拾取或物理仿真。
 视口手柄跟随器件在场景中的位置，拖动结束后提交位姿。
+顶部仿真条可在运行前预设倍速。启动后，播放控件切换为图标，暂停时高亮「继续」。左侧工具栏按当前工具展开面吸附或铺设类型。
+视口工具栏、菜单、状态提示和相机预览使用随主题变化的毛玻璃背景，系统要求减少透明度时改用实色。
+启动、停止和重启仿真时，视口显示与 2D 工作台共用的加载动画。宿主可通过 `getState().simulationTransition` 区分 `starting`、`stopping` 和 `restarting`，操作结束或失败后该字段恢复为 `undefined`。暂停、继续和单步保持即时反馈。
+右下角的透视、俯视和适应场景范围按钮只执行一次操作，只有跟随按钮显示选中状态。近距离放大时，旋转中心沿视线前移，保持平移和缩放的灵敏度。
+跟随模式会停止当前编辑并暂时禁用编辑工具，仍可调整视角和控制仿真。再次点击跟随按钮退出，编辑模式回到选择工具。
+视口宽度不足 360px 时，单步和重启移入「更多操作」；高度不足 380px 时，左侧保留选择、移动和当前编辑工具，其余编辑工具移入同一菜单。宿主扩展操作也从该菜单进入。
+工作台按容器尺寸切换面板布局。窄屏竖向布局使用底部导航，点击打开半屏抽屉，点击或拖动顶部手柄切换半屏和展开，下拉半屏抽屉或再次点击当前导航项可关闭。横向小窗口使用覆盖式右栏，桌面使用并排右栏。两种移动布局下，选中对象不会自动弹出检查器，开始放置器件或模板时自动收起面板。
+
 宿主负责标题、保存状态和文档操作栏。通过 `getDocument()`、`getState()` 和
 `onDidChangeContent`、`onDidChangeState` 获取文档和状态，通过 `undo()`、`redo()` 执行历史操作。
 `save()` 返回序列化的场景，由宿主持久化。
+
+### 导出 3D 封面
+
+浏览器或 CLI 的浏览器页面可将编辑态场景渲染为纯黑背景的封面，无需挂载工作台、引入 CSS 或启动仿真。
+`Scene3DCoverOptions` 的文档、器件包与资源加载参数沿用 `Scene3DWorkbenchOptions`，`resolveResource` 可省略。
+
+```ts
+import { renderScene3DCover } from '@mica-js/editor/scene-3d';
+
+const blob = await renderScene3DCover({
+  document,
+  registry,
+  loadModule,
+  resolveResource,
+  width: 1200,
+  height: 630,
+  quality: 0.85,
+});
+```
+
+宽、高和质量均可省略，默认值如上。宽高为正整数像素，质量范围为 0 至 1。
+返回 `Promise<Blob>`（`image/webp`）。需要 WebGL 2 和 Canvas WebP 编码支持，编码失败时拒绝 Promise。
 
 ### 扩展点
 

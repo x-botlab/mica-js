@@ -1,5 +1,50 @@
 # @mica-js/simulator
 
+## 2.20.1
+
+### Patch Changes
+
+- Updated dependencies [a18136e]
+  - @mica-js/compiler@0.16.1
+
+## 2.20.0
+
+### Minor Changes
+
+- c4f9b68: 支持 Direct 多时钟寄存器循环合批（`markDirectBatch`、`directBatchDiagnostics`、`batchExecution`）与跨分片短路径融合执行。
+
+### Patch Changes
+
+- Updated dependencies [c4f9b68]
+  - @mica-js/compiler@0.16.0
+
+## 2.19.4
+
+### Patch Changes
+
+- 2eea27a: 修复直接执行跟踪和延迟刷新缓冲区隔离问题，优化稳态电气求解与振荡器停泊，并校验停泊期间的仿真时间边界。
+- 2eea27a: 修复 Direct JIT 中可恢复执行体的同步调用、双向总线重载和精准边内联问题，修正 Wasm Bridge 读取引脚与锁存值时的回退行为。
+- Updated dependencies [2eea27a]
+- Updated dependencies [2eea27a]
+- Updated dependencies [2eea27a]
+  - @mica-js/document@0.10.0
+  - @mica-js/compiler@0.15.4
+
+## 2.19.3
+
+### Patch Changes
+
+- Updated dependencies [9aa3161]
+  - @mica-js/document@0.9.0
+
+## 2.19.2
+
+### Patch Changes
+
+- dded17c: 修复外部 `instance.states.set` 未同步回 `directBank` 导致 Direct JIT 读取陈旧寄存器值（#424）、`bitAnd(..., 0xffffffff)` 误标 `uint32Results` 省略 `>>> 0`（#434）以及大块代码拼接展开导致 V8 栈溢出（#435）；同时优化 Wasm 分片跨片调度、零重编译 trace 位图、原生 helper SSA 复用与冷分支 outlining（#436）。
+- Updated dependencies [dded17c]
+  - @mica-js/compiler@0.15.3
+
 ## 2.19.1
 
 ### Patch Changes

@@ -46,7 +46,8 @@ export interface Scene3DTestbenchOptions<
 | `sample.includeInitial` | 布尔                   | 否   | 是否在 `t = 0`（及 `reset()` 后）记录初始点，默认 `true`。                    |
 | `invariants`            | 数组                   | 否   | 每个推进步末同步或异步执行的布尔不变量列表；名称非空。                        |
 
-固定步长取自生效文档 `physics.stepMs` 转换后的皮秒值（默认 `1 ms`）。实例索引按 `aliases`、唯一 `instance.name`、`instance.id` 顺序解析。
+固定步长按生效文档的 `physics.accuracy` 确定：`fast`（默认）为 `2_000_000_000 ps`，`precise` 取 `physics.stepMs` 转换后的皮秒值（默认 `1_000_000_000 ps`）。
+实例索引按 `aliases`、唯一 `instance.name`、`instance.id` 顺序解析。
 
 ### 场景变体覆写
 

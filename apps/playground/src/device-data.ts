@@ -56,25 +56,28 @@ export interface IPlaygroundDeviceDataOptions {
   readonly initial: Readonly<Record<string, Uint8Array>>;
   /** Picker of an existing `deviceData/` path; `undefined` cancels. */
   readonly choose: (paths: readonly string[], signal: AbortSignal) => Promise<string | undefined>;
-  readonly storage?: Pick<Storage, 'getItem' | 'setItem'>;
+  /** Use null for large, session-only images that exceed localStorage quotas. */
+  readonly storage?: Pick<Storage, 'getItem' | 'setItem'> | null;
   readonly storageKey?: string;
 }
 
 export function createPlaygroundDeviceData(
   options: IPlaygroundDeviceDataOptions,
 ): IDeviceDataProvider {
-  const storage = options.storage ?? localStorage;
+  const storage = options.storage === undefined ? localStorage : options.storage;
   const storageKey = options.storageKey ?? DEFAULT_STORAGE_KEY;
   const files = new Map<string, Uint8Array>();
   for (const [path, bytes] of Object.entries(options.initial)) {
     files.set(path, bytes.slice());
   }
-  for (const [path, bytes] of storedFiles(storage as Storage, storageKey)) {
-    files.set(path, bytes);
+  if (storage) {
+    for (const [path, bytes] of storedFiles(storage as Storage, storageKey)) {
+      files.set(path, bytes);
+    }
   }
 
   const persist = (): void => {
-    storage.setItem(
+    storage?.setItem(
       storageKey,
       JSON.stringify(
         Object.fromEntries([...files].map(([path, bytes]) => [path, Array.from(bytes)])),
@@ -82,12 +85,19 @@ export function createPlaygroundDeviceData(
     );
   };
 
+  const lookup = (path: string, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    const bytes = files.get(path);
+    if (bytes === undefined) throw new Error(`deviceData/不存在：${path}`);
+    return bytes;
+  };
+
   return {
+    async stat(path, signal) {
+      return { size: lookup(path, signal).byteLength };
+    },
     async read(path, signal) {
-      signal?.throwIfAborted();
-      const bytes = files.get(path);
-      if (bytes === undefined) throw new Error(`deviceData/不存在：${path}`);
-      return bytes.slice();
+      return lookup(path, signal).slice();
     },
     async write(path, bytes) {
       files.set(path, bytes.slice());
