@@ -3406,7 +3406,7 @@ function Workbench({
             timeLimit={state.timeLimit}
             timeScale={timeScale}
             muted={muted}
-            hasStartRun={options.startRun !== undefined}
+            hasStartRun={true}
             hasTimeControls={hasTimeControls}
             hasAudio={options.audio !== undefined}
             hasWrench={hasWrench}
