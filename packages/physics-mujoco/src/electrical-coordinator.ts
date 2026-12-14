@@ -1,3 +1,4 @@
+import { timePs } from '@mica-js/core';
 import { Emitter } from '@mica-js/core/lifecycle';
 import { createRpc } from '@mica-js/core/rpc';
 import type { FusedDocument, Value } from '@mica-js/document/fused';
@@ -280,6 +281,7 @@ export async function createElectricalCoordinator(
   };
   let pins: readonly RuntimePinSample[] = [];
   let faulted = false;
+  let nowPs = 0;
   const collectFeedback = () => {
     const snapshots = workers.map(({ ownedPlacements }) => sampleSensors(world, ownedPlacements));
     const probe = probeEnabled();
@@ -422,6 +424,8 @@ export async function createElectricalCoordinator(
           }
           for (const result of finished) applyCommands(result.commands);
           pins = finished.flatMap((result) => result.pins);
+          nowPs += by;
+          physics.afterSyncPhysics?.(timePs(nowPs), by / 1e12);
         } catch (cause) {
           faulted = true;
           throw cause;
@@ -431,6 +435,7 @@ export async function createElectricalCoordinator(
       atBoundary(async () => {
         faulted = true;
         pins = [];
+        nowPs = 0;
         physics.reset?.();
         await Promise.all(
           workers.map(({ proxy, ownedPlacements }) =>

@@ -1,0 +1,168 @@
+{
+  "version": 1,
+  "meta": {
+    "createdAt": "2026-12-10T08:00:00.000Z",
+    "stepMs": 1,
+    "durationMs": 450,
+    "outcome": "failed",
+    "failureMessage": "Invariant \"upright\" failed at 450000000000 ps"
+  },
+  "recipe": {
+    "document": {
+      "version": 2,
+      "physics": {
+        "gravityMmS2": [0, -9806.65, 0],
+        "stepMs": 1,
+        "substeps": 2,
+        "ground": {
+          "enabled": true,
+          "yMm": 0,
+          "friction": [0.9, 0.005, 0.0002],
+          "restitution": 0
+        }
+      },
+      "dependencies": {
+        "demo:balance-chassis": {
+          "version": "1.0.0",
+          "integrity": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        "demo:stm32f103": {
+          "version": "1.0.0",
+          "integrity": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+      },
+      "instances": [
+        {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "device": "demo:balance-chassis",
+          "name": "底盘",
+          "pose": {
+            "positionMm": [0, 34, 0],
+            "orientation": [0, 0, 0, 1]
+          }
+        },
+        {
+          "id": "22222222-2222-4222-8222-222222222222",
+          "device": "demo:stm32f103",
+          "name": "主控板",
+          "properties": {
+            "firmware": {
+              "mode": "package",
+              "src": "assets/balance.hex"
+            }
+          }
+        }
+      ],
+      "mounts": [
+        {
+          "child": "22222222-2222-4222-8222-222222222222",
+          "parent": {
+            "instance": "11111111-1111-4111-8111-111111111111",
+            "body": "frame"
+          },
+          "localPose": {
+            "positionMm": [0, 65, 0],
+            "orientation": [0, 0, 0, 1]
+          }
+        }
+      ],
+      "connections": [
+        {
+          "id": "aaaaaaaa-aaaa-4aaa-8aaa-000000000001",
+          "from": {
+            "instance": "22222222-2222-4222-8222-222222222222",
+            "connector": "H2",
+            "contact": "PA6"
+          },
+          "to": {
+            "instance": "11111111-1111-4111-8111-111111111111",
+            "connector": "driver-header",
+            "contact": "M_L"
+          }
+        }
+      ]
+    },
+    "seed": 42,
+    "stimuli": [
+      {
+        "timeMs": 200,
+        "kind": "wrench",
+        "instanceId": "11111111-1111-4111-8111-111111111111",
+        "bodyId": "frame",
+        "forceN": [0, 0, 1.2],
+        "torqueNm": [0.07, 0, 0],
+        "durationMs": 70
+      },
+      {
+        "timeMs": 250,
+        "kind": "control",
+        "instanceId": "22222222-2222-4222-8222-222222222222",
+        "controlId": "mode",
+        "value": 1
+      }
+    ]
+  },
+  "bodyOrder": [
+    {
+      "instanceId": "11111111-1111-4111-8111-111111111111",
+      "bodyId": "frame"
+    }
+  ],
+  "frames": [
+    {
+      "simTimeMs": 0,
+      "bodyPoses": [0, 34, 0, 0, 0, 0, 1],
+      "bodyComs": [0, 74, 0],
+      "contactForces": [0, 0, 0, 0, 1, 0, 4.9]
+    },
+    {
+      "simTimeMs": 450,
+      "bodyPoses": [0, 32.5, 48, 0.304, 0, 0, 0.953],
+      "bodyComs": [0, 68.1, 61.4],
+      "contactForces": [0, 0, 48, 0, 1, 0, 4.2]
+    }
+  ],
+  "electricalSnapshots": [
+    {
+      "simTimeMs": 0,
+      "pins": [
+        {
+          "instanceId": "22222222-2222-4222-8222-222222222222",
+          "pin": "PA6",
+          "voltage": 3.3,
+          "level": "high",
+          "status": "valid"
+        }
+      ],
+      "faults": []
+    }
+  ],
+  "sensorDebugSnapshots": [
+    {
+      "simTimeMs": 0,
+      "rayArrays": [
+        {
+          "instanceId": "11111111-1111-4111-8111-111111111111",
+          "rayArrayId": "lidar",
+          "originMm": [0, 80, 10],
+          "endpointsMm": [0, 80, 210],
+          "hits": [1]
+        }
+      ],
+      "dynamicWelds": [],
+      "beaconLinks": [],
+      "forceTorques": [],
+      "cameras": []
+    }
+  ],
+  "channels": {
+    "pitch": [
+      { "simTimeMs": 0, "value": 0 },
+      { "simTimeMs": 450, "value": 0.618 }
+    ]
+  },
+  "markers": [
+    { "timeMs": 200, "kind": "wrench", "label": "lateral-push" },
+    { "timeMs": 450, "kind": "invariant", "label": "upright" }
+  ]
+}

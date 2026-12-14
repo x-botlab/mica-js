@@ -61,6 +61,8 @@ describe('Scene3D virtual time limit', () => {
     });
     const frames: (number | undefined)[] = [];
     const limits: Scene3DTimeLimitEvent[] = [];
+    const steps: number[] = [];
+    sim.onDidPhysicsStep(({ simTime }) => steps.push(simTime));
     sim.onDidPoseFrame(({ simTimeMs }) => frames.push(simTimeMs));
     sim.onDidReachTimeLimit((event) => limits.push(event));
     try {
@@ -71,6 +73,7 @@ describe('Scene3D virtual time limit', () => {
       expect(sim.runtime.getState().simTime).toBe(maxVirtualTimePs);
       expect(sim.readElectricalSnapshot().simTimeMs).toBe(maxVirtualTimePs / 1e9);
       expect(frames).toEqual([1, maxVirtualTimePs / 1e9]);
+      expect(steps).toEqual([1_000_000_000, 2_000_000_000, maxVirtualTimePs]);
       expect(limits).toEqual([{ nowPs: maxVirtualTimePs, maxVirtualTimePs }]);
       await sim.reset();
       expect(sim.runtime.getState().simTime).toBe(0);

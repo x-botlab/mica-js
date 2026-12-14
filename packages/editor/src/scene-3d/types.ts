@@ -16,6 +16,7 @@ import type {
   PhysicsSensorDebugSnapshot,
   PhysicsWorldPoseFrame,
   Scene3DElectricalSnapshot,
+  Scene3DReplayMarker,
   View3DPlacement,
   View3DSessionOptions,
 } from '@mica-js/sdk/view3d';
@@ -51,6 +52,9 @@ export type {
   Scene3DElectricalFault,
   Scene3DElectricalPinState,
   Scene3DElectricalSnapshot,
+  Scene3DReplayBundle,
+  Scene3DReplayMarker,
+  Scene3DReplayMarkerKind,
 } from '@mica-js/sdk/view3d';
 export type {
   IWorkbenchDiagnostic,
@@ -75,6 +79,14 @@ export interface Scene3DRun {
   }>;
   readonly onDidElectricalSnapshot?: Event<Scene3DElectricalSnapshot>;
   readonly onDidSensorDebugSnapshot?: Event<PhysicsSensorDebugSnapshot>;
+  readonly durationMs?: number;
+  readonly markers?: readonly Scene3DReplayMarker[];
+  readonly replayMeta?: {
+    readonly outcome: 'passed' | 'failed';
+    readonly failureMessage?: string;
+  };
+  readonly paused?: boolean;
+  readonly onDidChangePaused?: Event<boolean>;
   applyExternalWrench?(wrench: PhysicsExternalWrench): void;
   setDebugTelemetry?(enabled: boolean): void;
   setElectricalProbe?(enabled: boolean): void;
@@ -83,6 +95,7 @@ export interface Scene3DRun {
   pause?(): void | Promise<void>;
   resume?(): void | Promise<void>;
   step?(steps?: number): void | Promise<void>;
+  seek?(timeMs: number): void | Promise<void>;
   setTimeScale?(scale: number): void;
   reset?(): void | Promise<void>;
   dispose(): void | Promise<void>;
@@ -226,6 +239,7 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
   'simulation.pause': IWorkbenchCommand;
   'simulation.resume': IWorkbenchCommand;
   'simulation.step': IWorkbenchCommand<{ readonly steps?: number }>;
+  'simulation.seek': IWorkbenchCommand<{ readonly timeMs: number }>;
   'simulation.setTimeScale': IWorkbenchCommand<{ readonly timeScale: number }>;
   'scene3d.setMuted': IWorkbenchCommand<{ readonly muted: boolean }>;
 }
