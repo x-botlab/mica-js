@@ -9,6 +9,7 @@ import {
   Mesh,
   MeshBasicMaterial,
   Object3D,
+  OrthographicCamera,
   PerspectiveCamera,
   Plane,
   Quaternion,
@@ -30,6 +31,10 @@ import { createNebula } from './nebula';
 import {
   isClosingPathSnap,
   maintainOrbitDistance,
+  orthoFrustum,
+  orthoHeightFromPerspective,
+  orthoVisibleHeight,
+  perspectiveDistanceFromOrthoHeight,
   sameConnections,
   sameContact,
   snapPathCursorPoint,
@@ -109,6 +114,17 @@ export interface Scene3DViewportOptions {
   readonly renderQuality?: Scene3DRenderQuality;
 }
 
+const ORTHO_NEAR_MM = 1;
+const ORTHO_FAR_MM = 200_000;
+/**
+ * Height of the orthographic top camera above its focus: inside `orbit.maxDistance` (which
+ * OrbitControls clamps to) and far enough that tall assemblies stay below the near plane.
+ */
+const ORTHO_CAMERA_LIFT_MM = 20_000;
+// A hair of Z keeps `lookAt` away from the degenerate straight-down case.
+const TOP_DIRECTION = new Vector3(0, 1, 0.00001).normalize();
+const PERSPECTIVE_DIRECTION = new Vector3(1, 0.27, 1).normalize();
+
 export function createViewport(
   host: HTMLElement,
   actions: {
@@ -172,16 +188,25 @@ export function createViewport(
     });
     invalidate();
   });
-  const camera = new PerspectiveCamera(42, 1, 0.5, 50_000);
+  const perspectiveCamera = new PerspectiveCamera(42, 1, 0.5, 50_000);
+  // Fixed, generous depth range: the top view sits far above its focus so nothing is clipped.
+  const orthoCamera = new OrthographicCamera(-1, 1, 1, -1, ORTHO_NEAR_MM, ORTHO_FAR_MM);
+  /** Camera used for rendering, picking, gizmos and controls; switched by {@link setView}. */
+  let camera: PerspectiveCamera | OrthographicCamera = perspectiveCamera;
+  let viewAspect = 1;
+  let orthoHeight = orthoHeightFromPerspective(180, perspectiveCamera.fov);
+  let lastPerspectiveDirection: Vector3 | undefined;
   const nebula = createNebula();
   const { sky, floor } = nebula;
   floor.position.y = -0.05;
   scene.add(sky, floor);
 
-  const orbit = new OrbitControls(camera, canvas);
+  const orbit = new OrbitControls<PerspectiveCamera | OrthographicCamera>(camera, canvas);
   orbit.mouseButtons = { LEFT: null, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.ROTATE };
   orbit.minDistance = 0.5;
   orbit.maxDistance = 50_000;
+  orbit.minZoom = 0.01;
+  orbit.maxZoom = 1_000;
   const handles = new TransformControls(camera, canvas);
   handles.setSize(0.75);
   scene.add(handles.getHelper());
@@ -406,16 +431,18 @@ export function createViewport(
         applySnapPreview(pendingSnap.object, pendingSnap.constrainAxis, now);
       }
     }
-    const cameraDist = camera.position.distanceTo(orbit.target);
-    const nextNear = Math.min(40, Math.max(0.5, cameraDist * 0.005));
-    const nextFar = Math.max(25_000, cameraDist * 40);
-    if (
-      Math.abs(nextNear - camera.near) / camera.near > 0.05 ||
-      Math.abs(nextFar - camera.far) / camera.far > 0.05
-    ) {
-      camera.near = nextNear;
-      camera.far = nextFar;
-      camera.updateProjectionMatrix();
+    if (camera === perspectiveCamera) {
+      const cameraDist = perspectiveCamera.position.distanceTo(orbit.target);
+      const nextNear = Math.min(40, Math.max(0.5, cameraDist * 0.005));
+      const nextFar = Math.max(25_000, cameraDist * 40);
+      if (
+        Math.abs(nextNear - perspectiveCamera.near) / perspectiveCamera.near > 0.05 ||
+        Math.abs(nextFar - perspectiveCamera.far) / perspectiveCamera.far > 0.05
+      ) {
+        perspectiveCamera.near = nextNear;
+        perspectiveCamera.far = nextFar;
+        perspectiveCamera.updateProjectionMatrix();
+      }
     }
     // Update world matrices across all placements (including mounted children and contacts) before bounds/wiring.
     displayed?.root.updateWorldMatrix(true, true);
@@ -696,7 +723,11 @@ export function createViewport(
   }
   function isSnapActive(): boolean {
     return (
-      tool === 'translate' && !runInteraction && ghost === undefined && moveSnap !== snapShiftHeld
+      view !== 'top' &&
+      tool === 'translate' &&
+      !runInteraction &&
+      ghost === undefined &&
+      moveSnap !== snapShiftHeld
     );
   }
   function beginDragContext(id: string, object: Object3D) {
@@ -863,6 +894,15 @@ export function createViewport(
     ) {
       handles.setMode(tool);
       handles.setSpace(tool === 'translate' ? 'world' : 'local');
+      if (view === 'top') {
+        handles.showX = tool === 'translate';
+        handles.showY = tool === 'rotate';
+        handles.showZ = tool === 'translate';
+      } else {
+        handles.showX = true;
+        handles.showY = true;
+        handles.showZ = true;
+      }
       handles.attach(object);
     }
   }
@@ -1009,7 +1049,13 @@ export function createViewport(
     const hit =
       pointer === undefined
         ? undefined
-        : findPlacement(displayed, pointRay(pointer), target, freePlacement);
+        : findPlacement(
+            displayed,
+            pointRay(pointer),
+            target,
+            view === 'top' && target === undefined ? true : freePlacement,
+            floorY,
+          );
     ghost.root.visible = hit !== undefined;
     if (hit !== undefined)
       applyPose(ghost.instance(placementAnchor ?? '') ?? ghost.root, hit.worldPose);
@@ -1169,9 +1215,29 @@ export function createViewport(
     wiring.setSelectedWire(selected);
     invalidate();
   }
-  function orient(distance: number) {
-    const direction = view === 'top' ? new Vector3(0, 1, 0.00001) : new Vector3(1, 0.27, 1);
-    camera.position.copy(orbit.target).addScaledVector(direction.normalize(), distance);
+  function updateOrthoFrustum() {
+    const frustum = orthoFrustum(orthoHeight, viewAspect);
+    orthoCamera.left = frustum.left;
+    orthoCamera.right = frustum.right;
+    orthoCamera.top = frustum.top;
+    orthoCamera.bottom = frustum.bottom;
+    orthoCamera.updateProjectionMatrix();
+  }
+  /** Perspective-equivalent focus distance of the active view, so view switches keep the scale. */
+  function viewDistance(): number {
+    return camera === orthoCamera
+      ? perspectiveDistanceFromOrthoHeight(orthoVisibleHeight(orthoCamera), perspectiveCamera.fov)
+      : perspectiveCamera.position.distanceTo(orbit.target);
+  }
+  function orient(distance: number, direction: Vector3 = PERSPECTIVE_DIRECTION) {
+    if (camera === orthoCamera) {
+      orthoHeight = orthoHeightFromPerspective(distance, perspectiveCamera.fov);
+      orthoCamera.zoom = 1;
+      updateOrthoFrustum();
+      orthoCamera.position.copy(orbit.target).addScaledVector(TOP_DIRECTION, ORTHO_CAMERA_LIFT_MM);
+    } else {
+      perspectiveCamera.position.copy(orbit.target).addScaledVector(direction, distance);
+    }
     orbit.update();
     invalidate();
   }
@@ -1185,12 +1251,40 @@ export function createViewport(
     }
     const size = box.getBoundingSphere(new Sphere());
     orbit.target.copy(size.center);
-    const halfFov = Math.atan(Math.tan((camera.fov * Math.PI) / 360) * Math.min(1, camera.aspect));
+    const halfFov = Math.atan(
+      Math.tan((perspectiveCamera.fov * Math.PI) / 360) * Math.min(1, perspectiveCamera.aspect),
+    );
     orient(Math.max(15, (size.radius * 1.13) / Math.sin(halfFov)));
   }
+  function activateCamera(next: PerspectiveCamera | OrthographicCamera) {
+    if (camera === next) return;
+    camera = next;
+    orbit.object = next;
+    handles.camera = next;
+    next.updateMatrixWorld();
+  }
   function setView(next: Scene3DCamera) {
+    const distance = viewDistance();
+    const top = next === 'top';
+    // Returning from the top view restores the orbit direction it was entered from.
+    let direction = PERSPECTIVE_DIRECTION;
+    if (top && camera === perspectiveCamera) {
+      lastPerspectiveDirection = perspectiveCamera.position.clone().sub(orbit.target).normalize();
+    } else if (!top && camera === orthoCamera && lastPerspectiveDirection !== undefined) {
+      direction = lastPerspectiveDirection;
+    }
     view = next;
-    orient(camera.position.distanceTo(orbit.target));
+    activateCamera(top ? orthoCamera : perspectiveCamera);
+    // The 2D top view only pans (middle or right drag) and zooms.
+    orbit.enableRotate = !top;
+    orbit.mouseButtons = {
+      LEFT: null,
+      MIDDLE: MOUSE.PAN,
+      RIGHT: top ? MOUSE.PAN : MOUSE.ROTATE,
+    };
+    if (top) clearSnapFeedback();
+    attachHandles();
+    orient(distance, direction);
   }
   function setFollowTarget(id: string | undefined) {
     if (followTargetId === id) return;
@@ -1215,8 +1309,10 @@ export function createViewport(
     const width = Math.max(1, host.clientWidth);
     const height = Math.max(1, host.clientHeight);
     renderer.setSize(width, height, false);
-    camera.aspect = width / height;
-    camera.updateProjectionMatrix();
+    viewAspect = width / height;
+    perspectiveCamera.aspect = viewAspect;
+    perspectiveCamera.updateProjectionMatrix();
+    updateOrthoFrustum();
     invalidate();
   }
   const resize = new ResizeObserver(resizeViewport);
