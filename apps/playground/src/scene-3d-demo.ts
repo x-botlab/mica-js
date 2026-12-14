@@ -1,4 +1,3 @@
-import { toTimePs } from '@mica-js/core';
 import type { DeviceLock, DeviceRegistry, PackageFile } from '@mica-js/document/fused';
 import { openScene3D, type Scene3DDocument } from '@mica-js/document/scene-3d';
 import {
@@ -7,9 +6,6 @@ import {
   type Scene3DWorkbenchExtensionContext,
 } from '@mica-js/editor/scene-3d';
 import '@mica-js/editor/scene-3d/style.css';
-import { createScene3DCosimWorkerClient } from '@mica-js/physics-mujoco';
-import { createHeadlessRuntime } from '@mica-js/sdk/fused';
-import { assembleScene3DElectrical } from '@mica-js/sdk/view3d';
 
 interface CatalogItem {
   readonly label: string;
@@ -27,16 +23,25 @@ function element<T extends HTMLElement>(id: string, type: new () => T): T {
 
 const host = element('scene', HTMLElement);
 const status = element('scene-status', HTMLElement);
+const demoSelect = element('scene-demo-select', HTMLSelectElement);
 const errorOutput = element('scene-error', HTMLElement);
 const undo = element('scene-undo', HTMLButtonElement);
 const redo = element('scene-redo', HTMLButtonElement);
 const save = element('scene-save', HTMLButtonElement);
 const base = `${import.meta.env.BASE_URL}components/scene-3d/`;
 const demoParam = new URLSearchParams(location.search).get('demo');
+demoSelect.value = demoParam ?? '';
+demoSelect.addEventListener('change', () => {
+  const url = new URL(location.href);
+  if (demoSelect.value) url.searchParams.set('demo', demoSelect.value);
+  else url.searchParams.delete('demo');
+  location.href = url.toString();
+});
 const debugDemo = demoParam === 'wrist';
 const stm32F103Demo = demoParam === 'stm32f103';
+const mcuDebugDemo = demoParam === 'mcu-debug';
 const balanceChassisDemo = demoParam === 'balance-chassis';
-const balanceRobotDemo = demoParam === 'balance-robot';
+const balanceRobotDemo = demoParam === 'balance-robot' || mcuDebugDemo;
 const roboticsArenaDemo = demoParam === 'robotics-arena';
 const identity = [0, 0, 0, 1] as const;
 const ramp = '11111111-1111-4111-8111-111111111111';
@@ -429,10 +434,13 @@ try {
   if (debugDemo) element('scene-title', HTMLElement).textContent = 'wrist-demo.scene3d';
   else if (stm32F103Demo)
     element('scene-title', HTMLElement).textContent = 'stm32f103-demo.scene3d';
+  else if (mcuDebugDemo) element('scene-title', HTMLElement).textContent = 'mcu-debug-demo.scene3d';
   else if (balanceChassisDemo)
     element('scene-title', HTMLElement).textContent = 'balance-chassis-demo.scene3d';
   else if (balanceRobotDemo)
     element('scene-title', HTMLElement).textContent = 'balance-robot-demo.scene3d';
+  else if (roboticsArenaDemo)
+    element('scene-title', HTMLElement).textContent = 'robotics-arena-demo.scene3d';
   const saved = localStorage.getItem(key);
   const opened = openScene3D(saved ?? fixture);
   if (!opened.ok) throw new Error(opened.diagnostics.map(({ message }) => message).join('\n'));
@@ -495,7 +503,6 @@ try {
     },
   ];
 
-  let activePush: ((dir: 1 | -1) => void) | undefined;
   const assetStore = new Map<
     string,
     { readonly kind?: string; readonly name: string; bytes: Uint8Array }
@@ -637,161 +644,36 @@ try {
               focus: true,
             }),
         },
-        {
-          id: 'demo.pushForward',
-          title: '前推',
-          icon: 'arrow-right',
-          group: 'run',
-          when: "workbench.mode == 'run'",
-          execute: () => activePush?.(1),
-        },
-        {
-          id: 'demo.pushBackward',
-          title: '后推',
-          icon: 'arrow-left',
-          group: 'run',
-          when: "workbench.mode == 'run'",
-          execute: () => activePush?.(-1),
-        },
       ],
     },
-    async startRun(scene, placements) {
-      errorOutput.hidden = true;
-      errorOutput.textContent = '';
-      if (scene.physics !== undefined) {
+    physics: {
+      wasmUrl: new URL(`${base}mujoco.wasm`, window.location.href).href,
+      poseThrottleMs: 8,
+      createWorker() {
         const worker = new Worker(new URL('./scene-3d-worker.ts', import.meta.url), {
           type: 'module',
         });
         const channel = new MessageChannel();
         worker.postMessage({ port: channel.port2 }, [channel.port2]);
-
-        const wasmUrl = new URL(`${base}mujoco.wasm`, window.location.href).href;
-        let client: Awaited<ReturnType<typeof createScene3DCosimWorkerClient>>;
-        try {
-          client = await createScene3DCosimWorkerClient(channel.port1, {
-            document: scene,
-            placements,
-            registry,
-            wasmUrl,
-            poseThrottleMs: 8,
-            resolveResource: async (request) => {
-              if (request.reference.mode !== 'asset') {
-                throw new Error(`Unsupported resource mode: ${request.reference.mode}`);
-              }
-              return demoAssets.read(request.reference.assetId);
-            },
-          });
-        } catch (cause) {
-          channel.port1.close();
-          worker.terminate();
-          throw cause;
-        }
-
-        const onWorkerError = (event: ErrorEvent) => {
-          errorOutput.textContent = event.message || 'MuJoCo Worker 运行异常';
-          errorOutput.hidden = false;
-        };
-        worker.addEventListener('error', onWorkerError);
-        const faultSub = client.onDidFault((fault) => {
-          errorOutput.textContent = fault.message;
-          errorOutput.hidden = false;
-        });
-
-        activePush = (dir) => {
-          for (const inst of scene.instances.filter(
-            ({ device }) => device === 'demo:balance-chassis',
-          )) {
-            client.applyExternalWrench({
-              instanceId: inst.id,
-              bodyId: 'frame',
-              forceN: [0, 0, dir * 1.2],
-              torqueNm: [dir * 0.07, 0, 0],
-              durationMs: 70,
-            });
-          }
-        };
-
-        try {
-          await client.resume();
-        } catch (cause) {
-          faultSub.dispose();
-          worker.removeEventListener('error', onWorkerError);
-          activePush = undefined;
-          await client.dispose();
-          channel.port1.close();
-          worker.terminate();
-          throw cause;
-        }
-
         return {
-          getModel: (id) => client.getModel(id),
-          bodyOrder: client.bodyOrder,
-          onDidPoseFrame: client.onDidPoseFrame,
-          onDidElectricalSnapshot: client.onDidElectricalSnapshot,
-          onDidSensorDebugSnapshot: client.onDidSensorDebugSnapshot,
-          applyExternalWrench: (wrench) => client.applyExternalWrench(wrench),
-          setDebugTelemetry: (enabled) => client.setDebugTelemetry(enabled),
-          setElectricalProbe: (enabled) => client.setElectricalProbe(enabled),
-          setSensorDebug: (request) => client.setSensorDebug(request),
-          pause: () => client.pause(),
-          resume: () => client.resume(),
-          step: (steps) => client.step(steps),
-          setTimeScale: (scale) => client.setTimeScale(scale),
-          async reset() {
-            await client.reset();
-            await client.resume();
+          port: channel.port1,
+          onError: (listener) => {
+            const onError = (event: ErrorEvent) => listener({ message: event.message });
+            worker.addEventListener('error', onError);
+            return () => worker.removeEventListener('error', onError);
           },
-          async dispose() {
-            activePush = undefined;
-            faultSub.dispose();
-            worker.removeEventListener('error', onWorkerError);
-            errorOutput.hidden = true;
-            errorOutput.textContent = '';
-            try {
-              await client.dispose();
-            } finally {
-              channel.port1.close();
-              worker.terminate();
-            }
+          dispose() {
+            channel.port1.close();
+            worker.terminate();
           },
         };
-      }
-
-      const assembled = assembleScene3DElectrical(scene, placements);
-      if (!assembled.ok) {
-        throw new Error(
-          assembled.diagnostics.map(({ pointer, message }) => `${pointer}: ${message}`).join('\n'),
-        );
-      }
-      const runtime = await createHeadlessRuntime({
-        document: assembled.document,
-        registry,
-        loadModule: async (files, path) => loadModule(await files.read(path)),
-        step: toTimePs(1, 'ms'),
-      });
-      const LEDs = scene.instances
-        .filter(({ device }) => device === 'demo:stm32' || device === 'demo:stm32f103')
-        .map(({ id }) => runtime.getModel(id).methods['setLedState']);
-      let mask = 0;
-      let interval: ReturnType<typeof setInterval> | undefined;
-      if (LEDs.length > 0) {
-        interval = setInterval(() => {
-          mask ^= 1;
-          void Promise.all(LEDs.map((set) => set?.(mask))).catch((error: unknown) => {
-            clearInterval(interval);
-            console.error('STM32 LED 更新失败', error);
-          });
-        }, 700);
-      }
-      return {
-        getModel: (id) => runtime.getModel(id),
-        async dispose() {
-          clearInterval(interval);
-          await runtime.dispose();
-        },
-      };
+      },
     },
   });
+  (globalThis as { scene3dDemo?: unknown }).scene3dDemo = {
+    workbench,
+    debug: workbench.debug,
+  };
   let savedDocument = workbench.getDocument();
   const updateHeader = () => {
     const { mode, busy, canUndo, canRedo } = workbench.getState();

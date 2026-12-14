@@ -135,6 +135,11 @@ async function decodeResourceImage(
   }
 }
 
+/**
+ * 创建 2D 融合编辑器工作台实例。
+ *
+ * @deprecated 已冻结演进，仅保留用于既有 2D `.sch` 场景兼容；新项目与推荐工作台请改用 `@mica-js/editor/scene-3d` 的 `createScene3DWorkbench`。
+ */
 export async function createWorkbench(options: IWorkbenchOptions): Promise<IWorkbench> {
   validateViewBase(options.viewBaseUrlTemplate);
   const samples: IFusedStartupSample[] = [];

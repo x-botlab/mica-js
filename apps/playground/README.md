@@ -50,9 +50,9 @@ JSON；依赖与资源全部内联，产物不含运行时模块导入、动态�
 buzzer、ct117e-m4），它们由独立仓库 `x-botlab/mica-devices` 构建后拷入；本仓库不再构建
 器件源码。更新器件时，从该仓库重新导出对应 `dist/` 与 `release.json` 覆盖此目录。
 
-## 独立 device demo
+## 独立 2D 融合工作台（已冻结）
 
-`pnpm --filter @mica-js/playground dev:workbench` 启动的 `/workbench.html` 展示融合编辑器。
+`pnpm --filter @mica-js/playground dev:workbench-2d` 启动的 `/workbench.html` 展示冻结保留的旧 2D 融合编辑器（默认 `dev:workbench` 已切换至 3D 工作台）。
 选择轻触开关可体验内存与文件集程序属性：“更换”菜单提供资产库、项目和包内资源；
 资产与项目通过宿主对话框选择，编辑器按身份读取并校验，再提交引用。宿主项目选择框可按推荐模板 ID 创建项目，
 并支持打开项目及内存装载设置浏览；文件集资产使用 ZIP，项目直接提供文件集。宿主直接传入文档，保存回调写入 localStorage。
@@ -91,7 +91,7 @@ LCD 初始化后清为蓝底，依次显示白色十字、矩形、圆和 `Hello
 `--disable-renderer-backgrounding`、`--disable-background-timer-throttling` 和
 `--disable-backgrounding-occluded-windows`，以使用浏览器的默认调度策略。
 
-`dev:workbench` 和 `build:workbench` 会把预置器件包与固件发布到
+`dev:workbench-2d` 和 `build:workbench-2d` 会把预置器件包与固件发布到
 `public/components/workbench/`。首次运行前先
 构建 SDK 和编辑器环境：`pnpm --filter @mica-js/editor... build`。
 
@@ -100,11 +100,16 @@ LCD 初始化后清为蓝底，依次显示白色十字、矩形、圆和 `Hello
 `device-demo.html` 仍作为独立入口保留，展示 `public/device-demo` 中的元数据符号与原理图编辑，不启动
 仿真。
 
-## 3D 工作台示例
+## 3D 工作台示例（默认工作台入口）
 
-构建 SDK 后执行 `pnpm --filter @mica-js/playground dev:scene-3d`，打开
-`http://127.0.0.1:5194/scene-3d.html`。演示使用 SDK 构建参数化坡道、STM32 GLB 板卡、底盘、探头、
-机械臂和测距探头。
+构建 SDK 后执行 `pnpm --filter @mica-js/playground dev:workbench`（或 `dev:scene-3d`），打开
+`http://127.0.0.1:5194/scene-3d.html`。示例宿主直接使用 `@mica-js/editor/scene-3d` 内置运行器（无需手工拼装 `startRun`），顶部下拉框可快速切换三类典型场景：
+
+1. **纯电气电路（零 MuJoCo 启动）**：默认场景与 [`?demo=stm32f103`](http://127.0.0.1:5194/scene-3d.html?demo=stm32f103) 无 `physics` 配置，运行期走内置沙箱电气运行时，不加载 `mujoco.wasm`。
+2. **MCU 器件级断点调试（物理联仿）**：[`?demo=mcu-debug`](http://127.0.0.1:5194/scene-3d.html?demo=mcu-debug) 运行含 STM32F103 + MPU6050 + 平衡车底盘的联仿场景，同时在控制台挂载 `scene3dDemo.debug`（`workbench.debug`）；目标芯片命中断点/停核时仅该器件进入 `halted`，虚拟时间、物理刚体与其余器件持续推进。
+3. **物理 + 多分区联仿**：[`?demo=robotics-arena`](http://127.0.0.1:5194/scene-3d.html?demo=robotics-arena) 与 [`?demo=balance-robot`](http://127.0.0.1:5194/scene-3d.html?demo=balance-robot) 按需懒加载 `@mica-js/physics-mujoco` 并按固定接线划分独立电气分区运行。
+
+演示使用 SDK 构建参数化坡道、STM32 GLB 板卡、底盘、探头、机械臂和测距探头。
 
 点击「器件」查看发布包的 `icon` 封面，例如带丝印的 STM32 板卡和平衡车底盘。点击器件后按同一个发布锁进入放置。
 
