@@ -232,6 +232,8 @@ export interface ReadOps extends ValueOps, PinIntentOps {
   load16be(memory: MemoryInput, offset: Operand<number>): Value<number>;
   load32le(memory: MemoryInput, offset: Operand<number>): Value<number>;
   load32be(memory: MemoryInput, offset: Operand<number>): Value<number>;
+  loadF32le(memory: MemoryInput, offset: Operand<number>): Value<number>;
+  loadF64le(memory: MemoryInput, offset: Operand<number>): Value<number>;
   copyBytes(
     memory: MemoryInput,
     offset: Operand<number>,
@@ -346,6 +348,8 @@ export interface RuntimeEffects {
   store16be(memory: MemoryInput, offset: Operand<number>, value: Operand<number>): void;
   store32le(memory: MemoryInput, offset: Operand<number>, value: Operand<number>): void;
   store32be(memory: MemoryInput, offset: Operand<number>, value: Operand<number>): void;
+  storeF32le(memory: MemoryInput, offset: Operand<number>, value: Operand<number>): void;
+  storeF64le(memory: MemoryInput, offset: Operand<number>, value: Operand<number>): void;
   writeIntent(pin: PinInput, value: Operand<IntentValue>): void;
   call(name: string, ...args: Argument[]): void;
   callValue<T extends RuntimeValue>(name: string, result: Type<T>, ...args: Argument[]): Value<T>;

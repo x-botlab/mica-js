@@ -9,6 +9,7 @@ import type {
   PinRefIR,
   RegionIR,
   SourceInfo,
+  StoreKind,
   ValueRegionIR,
   ValueTypeIR,
 } from '@mica-js/device-model';
@@ -314,13 +315,15 @@ export class Emitter {
     );
   }
   protected emitDirectMemoryStore(
-    kind: 'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
+    kind: StoreKind,
     directIndex: number,
     bound: string,
     off: string,
     val: string,
   ): void {
-    const size = kind === 'store8' ? 1 : kind.startsWith('store16') ? 2 : 4;
+    const isFloat = kind === 'storeF32le' || kind === 'storeF64le';
+    const size =
+      kind === 'store8' ? 1 : kind.startsWith('store16') ? 2 : kind === 'storeF64le' ? 8 : 4;
     const writeStmt =
       kind === 'store8'
         ? `MB[${directIndex}][${off}] = ${val};`
@@ -330,9 +333,14 @@ export class Emitter {
             ? `MV[${directIndex}].setUint16(${off}, ${val}, false);`
             : kind === 'store32le'
               ? `MV[${directIndex}].setUint32(${off}, ${val}, true);`
-              : `MV[${directIndex}].setUint32(${off}, ${val}, false);`;
+              : kind === 'store32be'
+                ? `MV[${directIndex}].setUint32(${off}, ${val}, false);`
+                : kind === 'storeF32le'
+                  ? `if (${val} === ${val}) MV[${directIndex}].setFloat32(${off}, ${val}, true); else MV[${directIndex}].setUint32(${off}, 0x7fc00000, true);`
+                  : `if (${val} === ${val}) MV[${directIndex}].setFloat64(${off}, ${val}, true); else { MV[${directIndex}].setUint32(${off}, 0, true); MV[${directIndex}].setUint32(${off} + 4, 0x7ff80000, true); }`;
+    const valGuard = isFloat ? `typeof ${val} === "number"` : `(${val} | 0) === ${val}`;
     this.line(
-      `if (MB !== undefined && MB[${directIndex}] !== undefined && MC[${directIndex}] === 0 && (${off} | 0) === ${off} && ${off} >= 0 && ${off} <= ML[${directIndex}] - ${size} && (${val} | 0) === ${val}) { const ms = MS[${directIndex}]; if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) { ${writeStmt} ms.version++; if (VE !== undefined) VE[0]++; else D.bumpVersionEpoch(); } else ${bound}.${kind}(${off}, ${val}); } else ${bound}.${kind}(${off}, ${val});`,
+      `if (MB !== undefined && MB[${directIndex}] !== undefined && MC[${directIndex}] === 0 && (${off} | 0) === ${off} && ${off} >= 0 && ${off} <= ML[${directIndex}] - ${size} && ${valGuard}) { const ms = MS[${directIndex}]; if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) { ${writeStmt} ms.version++; if (VE !== undefined) VE[0]++; else D.bumpVersionEpoch(); } else ${bound}.${kind}(${off}, ${val}); } else ${bound}.${kind}(${off}, ${val});`,
     );
   }
 
@@ -779,7 +787,9 @@ export class Emitter {
       case 'load16le':
       case 'load16be':
       case 'load32le':
-      case 'load32be': {
+      case 'load32be':
+      case 'loadF32le':
+      case 'loadF64le': {
         const off = this.val(operation.offset);
         const directIndex =
           operation.memory.kind === 'memory'
@@ -787,7 +797,14 @@ export class Emitter {
             : undefined;
         const bound = this.boundRef('memory', operation.memory);
         if (directIndex !== undefined && bound) {
-          const size = operation.kind === 'load8' ? 1 : operation.kind.startsWith('load16') ? 2 : 4;
+          const size =
+            operation.kind === 'load8'
+              ? 1
+              : operation.kind.startsWith('load16')
+                ? 2
+                : operation.kind === 'loadF64le'
+                  ? 8
+                  : 4;
           const readExpr =
             operation.kind === 'load8'
               ? `MB[${directIndex}][${off}]`
@@ -797,7 +814,11 @@ export class Emitter {
                   ? `MV[${directIndex}].getUint16(${off}, false)`
                   : operation.kind === 'load32le'
                     ? `MV[${directIndex}].getUint32(${off}, true)`
-                    : `MV[${directIndex}].getUint32(${off}, false)`;
+                    : operation.kind === 'load32be'
+                      ? `MV[${directIndex}].getUint32(${off}, false)`
+                      : operation.kind === 'loadF32le'
+                        ? `MV[${directIndex}].getFloat32(${off}, true)`
+                        : `MV[${directIndex}].getFloat64(${off}, true)`;
           assign(
             `(MB !== undefined && MB[${directIndex}] !== undefined && (${off} | 0) === ${off} && ${off} >= 0 && ${off} <= ML[${directIndex}] - ${size} ? ${readExpr} : ${bound}.${operation.kind}(${off}))`,
           );
@@ -814,7 +835,9 @@ export class Emitter {
       case 'store16le':
       case 'store16be':
       case 'store32le':
-      case 'store32be': {
+      case 'store32be':
+      case 'storeF32le':
+      case 'storeF64le': {
         const off = this.val(operation.offset);
         const val = this.val(operation.value);
         const directIndex =

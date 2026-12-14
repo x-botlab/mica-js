@@ -121,12 +121,16 @@ export function inputs(op: OperationIR): readonly number[] {
     case 'load16be':
     case 'load32le':
     case 'load32be':
+    case 'loadF32le':
+    case 'loadF64le':
       return [op.offset];
     case 'store8':
     case 'store16le':
     case 'store16be':
     case 'store32le':
     case 'store32be':
+    case 'storeF32le':
+    case 'storeF64le':
       return [op.offset, op.value];
     case 'copyBytes':
       return [op.offset, op.length];

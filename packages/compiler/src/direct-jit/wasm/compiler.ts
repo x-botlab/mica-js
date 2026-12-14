@@ -7069,7 +7069,9 @@ export function compileWasmShardArtifact(
         op.kind === 'store16le' ||
         op.kind === 'store16be' ||
         op.kind === 'store32le' ||
-        op.kind === 'store32be'
+        op.kind === 'store32be' ||
+        op.kind === 'storeF32le' ||
+        op.kind === 'storeF64le'
       ) {
         return op.memory.kind === 'memory' && tracksCodeWrite(binding, op.memory.name);
       }

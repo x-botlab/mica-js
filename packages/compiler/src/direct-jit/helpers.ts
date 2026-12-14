@@ -116,6 +116,11 @@ function byte(value: unknown): number {
   return value;
 }
 
+function floatValue(value: unknown): number {
+  if (typeof value !== 'number') throw new TypeError('stored value must be a number');
+  return value;
+}
+
 const views = new WeakMap<Uint8Array, DataView>();
 
 /** One cached wrapper per bank; wide accesses never assemble bytes or allocate per operation. */
@@ -180,6 +185,43 @@ function store32(
 ): void {
   const at = address(memory, value, 4);
   dataView(memory, cached).setUint32(at, byte(stored), little);
+}
+
+function loadF32le(memory: Uint8Array, cached: DataView | undefined, value: unknown): number {
+  return dataView(memory, cached).getFloat32(address(memory, value, 4), true);
+}
+
+function loadF64le(memory: Uint8Array, cached: DataView | undefined, value: unknown): number {
+  return dataView(memory, cached).getFloat64(address(memory, value, 8), true);
+}
+
+function storeF32le(
+  memory: Uint8Array,
+  cached: DataView | undefined,
+  value: unknown,
+  stored: unknown,
+): void {
+  const at = address(memory, value, 4);
+  const f = floatValue(stored);
+  const dv = dataView(memory, cached);
+  if (f === f) dv.setFloat32(at, f, true);
+  else dv.setUint32(at, 0x7fc00000, true);
+}
+
+function storeF64le(
+  memory: Uint8Array,
+  cached: DataView | undefined,
+  value: unknown,
+  stored: unknown,
+): void {
+  const at = address(memory, value, 8);
+  const f = floatValue(stored);
+  const dv = dataView(memory, cached);
+  if (f === f) dv.setFloat64(at, f, true);
+  else {
+    dv.setUint32(at, 0, true);
+    dv.setUint32(at + 4, 0x7ff80000, true);
+  }
 }
 
 function shr(value: number, shift: number): number {
@@ -257,8 +299,12 @@ export const helpers = Object.freeze({
   pauseInline,
   load16,
   load32,
+  loadF32le,
+  loadF64le,
   store16,
   store32,
+  storeF32le,
+  storeF64le,
 });
 
 export const unsupported = Symbol('unsupported direct instruction');

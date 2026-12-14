@@ -8,6 +8,8 @@ import type {
   SourceInfo,
   JitBlockBuilder,
 } from '@mica-js/device-model';
+import type { WasmBasicBlockInput } from '@mica-js/compiler';
+export type { WasmBasicBlockInput, WasmBasicBlockStep } from '@mica-js/compiler';
 export type { Disposable, Event } from '@mica-js/core/lifecycle';
 
 declare const snapshotTag: unique symbol;
@@ -321,6 +323,75 @@ export interface BoardTrapEvent {
   readonly detail?: string;
 }
 
+export interface JitWasmBlockCoreSpec {
+  readonly coreIndex: number;
+  readonly runnableBit: number;
+  /** Guest architectural PC state name (u32, e.g. 'cm7a_pc'). */
+  readonly pcState: string;
+  /** Tagged JIT PC state name written by SoC (e.g. 'cm7a_taggedPc'). */
+  readonly taggedPcState: string;
+  /** Per-core ready timestamp state name (e.g. 'cm7a_readyAtPs'). */
+  readonly readyAtPsState: string;
+  /** Per-core fractional cycle remainder state name (must be 0 for integer-cycle Wasm fast path). */
+  readonly readyRemainderState: string;
+  /** Per-core cycle duration in ps state name (e.g. 'cm7a_cyclePs'). */
+  readonly cyclePsState: string;
+  /** Per-core IRQ dirty bool state name (must be false on entry). */
+  readonly irqDirtyState: string;
+  /** Optional per-core u32 states that must be 0 on solo entry (e.g. 'cm7a_itState'). */
+  readonly zeroStates?: readonly string[];
+  /** Optional bitmask guards requiring `(Number(state) & mask) === 0` to admit this core (e.g. Cortex-M `itState & 0xf`). */
+  readonly maskedZeroStates?: readonly { readonly state: string; readonly mask: number }[];
+  /** Per-core architectural scalar state names to sync in/out (e.g. r0..r12, sp, lr, pc, apsr, primask, fpscr, fpexc, itState). */
+  readonly syncStates: readonly string[];
+  /** Subset of numeric states that fit in u32 (reclassified in WasmBlockMemoryBacking for native i32 loads/stores). */
+  readonly u32States: readonly string[];
+  /** Writable memories that this core may mutate in Wasm (used for memoryChanged notifications if executable). */
+  readonly writableCodeMemories?: readonly string[];
+}
+
+export interface JitWasmBlockTranslateInput {
+  readonly coreIndex: number;
+  readonly guestPc: number;
+  readonly cyclePs: number;
+  readonly maxSteps?: number;
+  readonly readMemory: (name: string) => Uint8Array | undefined;
+}
+
+export interface JitWasmBlockProvider {
+  readonly cores: readonly JitWasmBlockCoreSpec[];
+  /** Scheduler guard state names (number/bool). */
+  readonly runnableMaskState: string;
+  readonly wakeMaskState: string;
+  readonly rescheduleState: string;
+  readonly resetRequestState: string;
+  readonly resetHeldState: string;
+  readonly padsChangedState: string;
+  readonly eventAtPsState: string;
+  readonly lastCoreState: string;
+  readonly activeCoreState?: string;
+  /** Writable guest memories shared across multiple cores (receive `PAGE_TAG_SHARED_SYNC` when 2+ cores are runnable). */
+  readonly sharedMemories?: readonly string[];
+  /** Service/arbitrate PC to jump to if exitPc is outside valid executable windows. */
+  readonly faultRedirectPc: number;
+  /** Decode current JIT PC into `{ coreIndex, guestPc, codeMemory, codeOffset }` or `undefined` if service/non-guest PC. */
+  readonly decodeActivePc: (jitPc: number) =>
+    | {
+        readonly coreIndex: number;
+        readonly guestPc: number;
+        readonly codeMemory: string;
+        readonly codeOffset?: number;
+      }
+    | undefined;
+  /** Encode guest PC back to `{ taggedPc, jitPc }`; return `taggedPc: -1, jitPc: faultRedirectPc` if invalid. */
+  readonly encodeActivePc: (
+    coreIndex: number,
+    guestPc: number,
+  ) => { readonly taggedPc: number; readonly jitPc: number };
+  /** Translate a basic block starting at `guestPc`, or return `undefined` to fall back to Direct JIT. */
+  readonly translateBlock: (input: JitWasmBlockTranslateInput) => WasmBasicBlockInput | undefined;
+}
+
 export interface JitOptions {
   readonly entry: string;
   readonly code: string;
@@ -371,6 +442,7 @@ export interface JitOptions {
    * 成功完成的真实指令达到正安全整数 `promoteAfter` 后晋升。
    */
   readonly directTier?: { readonly promoteAfter: number };
+  readonly wasmBlocks?: JitWasmBlockProvider;
   readonly debug?: JitDebugOptions;
   readonly translate: JitTranslate;
 }
@@ -549,6 +621,15 @@ export interface BoardOptions {
    * 仅在 `execution: 'throughput'` 时生效，创建期配置错误使用 `INVALID_CONFIGURATION`。
    */
   readonly wasmShards?: boolean;
+  /**
+   * 启用实验性解耦基本块 WebAssembly JIT 共享线性内存与运行时骨架；省略为 `false`。
+   * 仅在 `execution: 'throughput'` 时生效，创建期配置错误使用 `INVALID_CONFIGURATION`。
+   */
+  readonly wasmBlockJit?: boolean;
+  /**
+   * 启用 `wasm-bb` 单块自循环优化（Step 3+）；省略为 `false`。
+   */
+  readonly wasmBlockSelfLoop?: boolean;
 }
 export type BoardStatus = 'ready' | 'faulted' | 'disposed';
 export type RuntimePhase =
