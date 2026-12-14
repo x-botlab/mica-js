@@ -53,8 +53,24 @@ export const numeric = [
   'max',
   'pow',
 ];
-export const loads = ['load8', 'load16le', 'load16be', 'load32le', 'load32be'];
-export const stores = ['store8', 'store16le', 'store16be', 'store32le', 'store32be'];
+export const loads = [
+  'load8',
+  'load16le',
+  'load16be',
+  'load32le',
+  'load32be',
+  'loadF32le',
+  'loadF64le',
+];
+export const stores = [
+  'store8',
+  'store16le',
+  'store16be',
+  'store32le',
+  'store32be',
+  'storeF32le',
+  'storeF64le',
+];
 const valueKinds = ['number', 'bool', 'string', 'bytes', 'sample', 'intent', 'enum', 'record'];
 
 export function object(value: unknown, path: InputPath): asserts value is Node {
@@ -329,6 +345,8 @@ export function operation(
     case 'load16be':
     case 'load32le':
     case 'load32be':
+    case 'loadF32le':
+    case 'loadF64le':
       resultFields(['memory', 'offset']);
       ref(v.memory, [...p, 'memory'], 'memory');
       break;
@@ -337,6 +355,8 @@ export function operation(
     case 'store16be':
     case 'store32le':
     case 'store32be':
+    case 'storeF32le':
+    case 'storeF64le':
       required = ['memory', 'offset', 'value'];
       ref(v.memory, [...p, 'memory'], 'memory');
       break;

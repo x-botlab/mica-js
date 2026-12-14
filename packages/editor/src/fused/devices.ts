@@ -18,7 +18,7 @@ import type {
 } from '@mica-js/document/fused';
 import { openDevicePackage, PreparationError } from '@mica-js/sdk/fused';
 import type { VerifiedPackage } from '@mica-js/sdk/fused';
-import type { IDeviceProvider } from './providers';
+import type { IDeviceProvider } from '../workbench/providers';
 
 /** Upper bound for a declared geometry file; a release entry above it is treated as hostile. */
 const MAX_GEOMETRY_BYTES = 4 * 1024 * 1024;

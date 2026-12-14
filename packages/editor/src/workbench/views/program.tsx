@@ -4,7 +4,7 @@ import type { DevicePropertyDescriptor, PropertyValue } from '@mica-js/document/
 import type { ProgramProject, ProgramSources, ProgramTarget } from '@mica-js/sdk/fused';
 import type { IAssetInfo, IAssetProvider, IDeviceDataProvider } from '../providers';
 import type { FusedPresentationValue } from '../runtime/protocol';
-import { Icon } from '../parts/activity-bar-part';
+import { Icon } from '../parts/activity-bar';
 import { Fat32BrowserPopover, triggerBrowserDownload } from './fat32-browser';
 import { formatDiskBytes } from './disk-size';
 

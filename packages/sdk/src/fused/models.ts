@@ -188,6 +188,7 @@ export class ModelBinding {
   #adapter: CreatedModel | undefined;
   #sequence = 0;
   #live = true;
+  #resetting = false;
   #client: RuntimeModelClient | undefined;
 
   constructor(options: ModelBindingOptions) {
@@ -322,6 +323,11 @@ export class ModelBinding {
       ...(debug === undefined ? {} : { debug }),
       dispose: () => (disposeFn === undefined ? undefined : disposeFn.call(bound)),
     };
+  }
+
+  /** Marks whether this binding is undergoing an in-place chip reset so channels stay alive. */
+  setResetting(resetting: boolean): void {
+    this.#resetting = resetting;
   }
 
   /** Explicitly disposes an attached adapter (used by composite boards before board teardown). */
@@ -636,7 +642,9 @@ export class ModelBinding {
   #disposeAdapter(): void {
     const adapter = this.#adapter;
     this.#adapter = undefined;
-    this.#live = false;
+    if (!this.#resetting) {
+      this.#live = false;
+    }
     let failure: unknown;
     try {
       const result = adapter?.dispose();
@@ -652,8 +660,10 @@ export class ModelBinding {
       failure = cause;
     }
     this.#methods.clear();
-    for (const channel of this.#channels.values()) {
-      channel.clear();
+    if (!this.#resetting) {
+      for (const channel of this.#channels.values()) {
+        channel.clear();
+      }
     }
     if (failure !== undefined) {
       this.#options.report(

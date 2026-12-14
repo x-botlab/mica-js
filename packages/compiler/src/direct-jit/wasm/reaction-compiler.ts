@@ -242,6 +242,8 @@ function regionMayMutate(
       case 'store16be':
       case 'store32le':
       case 'store32be':
+      case 'storeF32le':
+      case 'storeF64le':
       case 'writeIntent':
       case 'send':
       case 'notify':

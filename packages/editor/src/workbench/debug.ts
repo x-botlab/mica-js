@@ -1,6 +1,7 @@
-import type { TimePs } from '@mica-js/core';
-import { Emitter, type Disposable } from '@mica-js/core/lifecycle';
+import { Emitter } from '@mica-js/core/lifecycle';
+import type { Disposable } from '@mica-js/core/lifecycle';
 import type {
+  DebugContinueEvent,
   DebugResetOptions,
   DebugStepOptions,
   DebugStopEvent,
@@ -8,41 +9,41 @@ import type {
   IWorkbenchDebugService,
   MachineBreakpoint,
 } from '@mica-js/sdk/fused';
+import { FusedBridgeError } from './runtime/wire';
 
-export interface Scene3DDebugBridge {
+/** Run session whose machine debug service the bridge forwards to. */
+export interface IDebuggableRuntime {
+  readonly debug: IWorkbenchDebugService;
+}
+
+export interface IWorkbenchDebugBridge {
   readonly service: IWorkbenchDebugService;
-  attach(debug: IWorkbenchDebugService | undefined): void;
+  attach(runtime: IDebuggableRuntime): void;
   detach(): void;
   dispose(): void;
 }
 
 const EMPTY_TARGETS: readonly DebugTargetDescriptor[] = Object.freeze([]);
 
-function debugError(code: string, message: string): Error {
-  return Object.assign(new Error(message), { name: 'Scene3DDebugError', code });
-}
-
 /**
- * Bridges `Scene3DWorkbench.debug` to the active `Scene3DRun.debug` (RFC 0034).
+ * Bridges `workbench.debug` to the currently mounted run-session {@link IDebuggableRuntime}.
  *
  * In edit mode (detached), `getTargets()` returns `[]` and async debug operations reject with
- * `debug/unavailable-state`. When a run does not provide `debug`, async operations reject with
- * `debug/unsupported-capability`. Returning to edit mode or disposing rejects any in-flight call
+ * `debug/unavailable-state`. Returning to edit mode or disposing rejects any in-flight debug call
  * with `debug/disconnected` and emits `onDidChangeTargets([])` when targets were active.
  */
-export function createScene3DDebugBridge(): Scene3DDebugBridge {
+export function createWorkbenchDebugBridge(): IWorkbenchDebugBridge {
   const targets = new Emitter<readonly DebugTargetDescriptor[]>();
   const stop = new Emitter<DebugStopEvent>();
-  const continued = new Emitter<{ readonly simTime: TimePs }>();
+  const continued = new Emitter<DebugContinueEvent>();
   const inFlight = new Set<(err: Error) => void>();
   let subscriptions: Disposable[] = [];
-  let inRun = false;
-  let active: IWorkbenchDebugService | undefined;
+  let active: IDebuggableRuntime | undefined;
   let lastEmitted: readonly DebugTargetDescriptor[] = EMPTY_TARGETS;
   let disposed = false;
 
   function abortInFlight(message: string): void {
-    const err = debugError('debug/disconnected', message);
+    const err = new FusedBridgeError('debug/disconnected', message);
     for (const abort of [...inFlight]) abort(err);
     inFlight.clear();
   }
@@ -56,17 +57,14 @@ export function createScene3DDebugBridge(): Scene3DDebugBridge {
     targets.fire(next);
   }
 
-  function trackCall<T>(invoke: (debug: IWorkbenchDebugService) => Promise<T>): Promise<T> {
+  function trackCall<T>(invoke: (runtime: IDebuggableRuntime) => Promise<T>): Promise<T> {
     if (disposed) {
-      return Promise.reject(debugError('debug/disconnected', 'Workbench is disposed.'));
+      return Promise.reject(new FusedBridgeError('debug/disconnected', 'Workbench is disposed.'));
     }
-    if (!inRun) {
-      return Promise.reject(debugError('debug/unavailable-state', 'Debugging requires run mode.'));
-    }
-    const debug = active;
-    if (debug === undefined) {
+    const runtime = active;
+    if (runtime === undefined) {
       return Promise.reject(
-        debugError('debug/unsupported-capability', 'Active backend does not support debugging.'),
+        new FusedBridgeError('debug/unavailable-state', 'Debugging requires run mode.'),
       );
     }
     return new Promise<T>((resolve, reject) => {
@@ -79,7 +77,7 @@ export function createScene3DDebugBridge(): Scene3DDebugBridge {
       };
       inFlight.add(abort);
       Promise.resolve()
-        .then(() => invoke(debug))
+        .then(() => invoke(runtime))
         .then(
           (value) => {
             if (settled) return;
@@ -99,59 +97,54 @@ export function createScene3DDebugBridge(): Scene3DDebugBridge {
 
   const service: IWorkbenchDebugService = {
     getTargets: () =>
-      disposed || !inRun || active === undefined ? EMPTY_TARGETS : active.getTargets(),
+      disposed || active === undefined ? EMPTY_TARGETS : active.debug.getTargets(),
     onDidChangeTargets: targets.event,
     onDidStop: stop.event,
     onDidContinue: continued.event,
     setBreakpoints: (instanceId: string, breakpoints: readonly MachineBreakpoint[]) =>
-      trackCall((debug) => debug.setBreakpoints(instanceId, breakpoints)),
+      trackCall((runtime) => runtime.debug.setBreakpoints(instanceId, breakpoints)),
     setExceptionBreakpoints: (instanceId: string, filters: readonly string[]) =>
-      trackCall((debug) => debug.setExceptionBreakpoints(instanceId, filters)),
-    pause: () => trackCall((debug) => debug.pause()),
-    continue: () => trackCall((debug) => debug.continue()),
+      trackCall((runtime) => runtime.debug.setExceptionBreakpoints(instanceId, filters)),
+    pause: (instanceId: string) => trackCall((runtime) => runtime.debug.pause(instanceId)),
+    continue: (instanceId: string) => trackCall((runtime) => runtime.debug.continue(instanceId)),
     stepInstruction: (instanceId: string, options?: DebugStepOptions) =>
-      trackCall((debug) => debug.stepInstruction(instanceId, options)),
-    reset: (options?: DebugResetOptions) => trackCall((debug) => debug.reset(options)),
+      trackCall((runtime) => runtime.debug.stepInstruction(instanceId, options)),
+    reset: (instanceId: string, options?: DebugResetOptions) =>
+      trackCall((runtime) => runtime.debug.reset(instanceId, options)),
     getExecutionState: (instanceId: string) =>
-      trackCall((debug) => debug.getExecutionState(instanceId)),
+      trackCall((runtime) => runtime.debug.getExecutionState(instanceId)),
     readRegisters: (instanceId: string, groupId?: string) =>
-      trackCall((debug) => debug.readRegisters(instanceId, groupId)),
+      trackCall((runtime) => runtime.debug.readRegisters(instanceId, groupId)),
     readMemory: (instanceId: string, addressSpace: string, address: number, length: number) =>
-      trackCall((debug) => debug.readMemory(instanceId, addressSpace, address, length)),
+      trackCall((runtime) => runtime.debug.readMemory(instanceId, addressSpace, address, length)),
     disassemble: (instanceId: string, address: number, count: number) =>
-      trackCall((debug) => debug.disassemble(instanceId, address, count)),
+      trackCall((runtime) => runtime.debug.disassemble(instanceId, address, count)),
   };
 
   return {
     service,
-    attach(debug: IWorkbenchDebugService | undefined): void {
-      if (disposed) return;
-      if (inRun && active === debug) return;
-      if (inRun) {
+    attach(runtime: IDebuggableRuntime): void {
+      if (disposed || active === runtime) return;
+      if (active !== undefined) {
         clearSubscriptions();
         abortInFlight('Debug session replaced.');
       }
-      inRun = true;
-      active = debug;
-      if (debug === undefined) {
-        if (lastEmitted.length > 0) emitTargets(EMPTY_TARGETS);
-        return;
-      }
+      active = runtime;
       subscriptions = [
-        debug.onDidChangeTargets((next) => {
-          if (disposed || !inRun || active !== debug) return;
+        runtime.debug.onDidChangeTargets((next) => {
+          if (disposed || active !== runtime) return;
           emitTargets(next);
         }),
-        debug.onDidStop((event) => {
-          if (disposed || !inRun || active !== debug) return;
+        runtime.debug.onDidStop((event) => {
+          if (disposed || active !== runtime) return;
           stop.fire(event);
         }),
-        debug.onDidContinue((event) => {
-          if (disposed || !inRun || active !== debug) return;
+        runtime.debug.onDidContinue((event) => {
+          if (disposed || active !== runtime) return;
           continued.fire(event);
         }),
       ];
-      const current = debug.getTargets();
+      const current = runtime.debug.getTargets();
       if (current.length > 0) {
         emitTargets(current);
       } else if (lastEmitted.length > 0) {
@@ -159,11 +152,10 @@ export function createScene3DDebugBridge(): Scene3DDebugBridge {
       }
     },
     detach(): void {
-      const wasInRun = inRun;
-      inRun = false;
+      const wasActive = active !== undefined;
       active = undefined;
       clearSubscriptions();
-      if (wasInRun) {
+      if (wasActive) {
         abortInFlight('Debug session disconnected.');
       }
       if (lastEmitted.length > 0) {
@@ -173,7 +165,6 @@ export function createScene3DDebugBridge(): Scene3DDebugBridge {
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      inRun = false;
       active = undefined;
       clearSubscriptions();
       abortInFlight('Workbench is disposed.');

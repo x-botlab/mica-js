@@ -26,6 +26,8 @@ export function isPollingInstruction(body: RegionIR, pc: number, pcName: string)
         case 'load16be':
         case 'load32le':
         case 'load32be':
+        case 'loadF32le':
+        case 'loadF64le':
         case 'readSample':
         case 'yield':
           break;

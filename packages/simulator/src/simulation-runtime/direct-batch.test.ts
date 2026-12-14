@@ -9,7 +9,13 @@ import {
 } from '../../bench/direct-batch-fixture.mjs';
 import * as simulator from '../runtime';
 import type { JitRuntimeHost } from '../runtime/jit';
-import type { BoardOptions, DeviceContext, DeviceDebugAccess, JitTranslate } from '../types';
+import type {
+  BoardOptions,
+  BoardTrapEvent,
+  DeviceContext,
+  DeviceDebugAccess,
+  JitTranslate,
+} from '../types';
 
 const firstSramAt = 574_000;
 const storePeriod = 2_052_000;
@@ -295,18 +301,25 @@ describe('bounded Direct batching on a three-clock register loop', () => {
     try {
       runPair(candidate, reference, 200_001);
       expect(stats(candidate)?.hits).toBeGreaterThan(0);
+      const traps: BoardTrapEvent[] = [];
+      candidate.board.onDidTrap((trap) => traps.push(trap));
       for (const fixture of [candidate, reference]) {
         fixture.controller().setBreakpoints(new Set([7]));
         fixture.board.runUntil(300_000);
       }
       compare(candidate, reference);
-      expect(candidate.board.lastStop).toMatchObject({ kind: 'trap', reason: 'breakpoint', pc: 7 });
+      // Device-level halting: the core parks at the breakpoint while board time reaches the target.
+      expect(candidate.board.time).toBe(300_000);
+      expect(candidate.controller().halted).toBe(true);
+      expect(traps.at(-1)).toMatchObject({ reason: 'breakpoint', pc: 7 });
       for (const fixture of [candidate, reference]) {
         fixture.controller().armStep('instruction');
-        fixture.board.runUntil(300_000);
+        fixture.controller().resume();
+        fixture.board.runUntil(400_000);
       }
       compare(candidate, reference);
-      expect(candidate.board.lastStop).toMatchObject({ kind: 'trap', reason: 'step' });
+      expect(candidate.controller().halted).toBe(true);
+      expect(traps.at(-1)).toMatchObject({ reason: 'step' });
     } finally {
       dispose();
     }

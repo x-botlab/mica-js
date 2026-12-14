@@ -773,6 +773,8 @@ export function findUsedValues(
       case 'load16be':
       case 'load32le':
       case 'load32be':
+      case 'loadF32le':
+      case 'loadF64le':
         addUsed(op.offset);
         return;
       case 'store8':
@@ -780,6 +782,8 @@ export function findUsedValues(
       case 'store16be':
       case 'store32le':
       case 'store32be':
+      case 'storeF32le':
+      case 'storeF64le':
         addUsed(op.offset);
         addUsed(op.value);
         return;
@@ -1020,7 +1024,9 @@ export function optimizeStraightLineIR(ops: readonly OperationIR[]): StraightLin
       case 'load16le':
       case 'load16be':
       case 'load32le':
-      case 'load32be': {
+      case 'load32be':
+      case 'loadF32le':
+      case 'loadF64le': {
         const offset = resolve(op.offset);
         return offset === op.offset ? op : { ...op, offset };
       }
@@ -1028,7 +1034,9 @@ export function optimizeStraightLineIR(ops: readonly OperationIR[]): StraightLin
       case 'store16le':
       case 'store16be':
       case 'store32le':
-      case 'store32be': {
+      case 'store32be':
+      case 'storeF32le':
+      case 'storeF64le': {
         const offset = resolve(op.offset);
         const value = resolve(op.value);
         return offset === op.offset && value === op.value ? op : { ...op, offset, value };

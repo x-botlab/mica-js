@@ -3,17 +3,19 @@ import { Emitter, type Event } from '@mica-js/core/lifecycle';
 import { createRpc, type RpcPort } from '@mica-js/core/rpc';
 import type { DeviceLock, DeviceRegistry, Value } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
-import type {
-  DebugStopEvent,
-  DebugTargetDescriptor,
-  DiskReader,
-  DiskWriter,
-  IWorkbenchDebugService,
-  ModelEvent,
-  ProgramArtifact,
-  ProgramSources,
-  ResourceResolver,
-  RuntimeModelClient,
+import {
+  FusedRuntimeError,
+  type DebugContinueEvent,
+  type DebugStopEvent,
+  type DebugTargetDescriptor,
+  type DiskReader,
+  type DiskWriter,
+  type IWorkbenchDebugService,
+  type ModelEvent,
+  type ProgramArtifact,
+  type ProgramSources,
+  type ResourceResolver,
+  type RuntimeModelClient,
 } from '@mica-js/sdk/fused';
 import {
   validateScene3DTimeLimit,
@@ -279,12 +281,13 @@ export async function createBackendClient(
     }
 
     let debugService: IWorkbenchDebugService | undefined;
-    if (started.capabilities?.debug === true) {
+    if (started.capabilities?.debug === true || started.debugTargets !== undefined) {
       const debugProxy = rpc.getProxy(backendDebugService);
-      let cachedTargets: readonly DebugTargetDescriptor[] = await debugProxy.getTargets();
+      let cachedTargets: readonly DebugTargetDescriptor[] =
+        started.debugTargets ?? (await debugProxy.getTargets());
       const targetsEmitter = new Emitter<readonly DebugTargetDescriptor[]>();
       const stopEmitter = new Emitter<DebugStopEvent>();
-      const continueEmitter = new Emitter<{ readonly simTime: TimePs }>();
+      const continueEmitter = new Emitter<DebugContinueEvent>();
 
       const targetsUnsub = debugProxy.onDidChangeTargets((targets) => {
         cachedTargets = targets;
@@ -294,52 +297,93 @@ export async function createBackendClient(
       const continueUnsub = debugProxy.onDidContinue((event) => continueEmitter.fire(event));
 
       debugCleanup = () => {
+        const hadTargets = cachedTargets.length > 0;
+        cachedTargets = Object.freeze([]);
         targetsUnsub();
         stopUnsub();
         continueUnsub();
+        if (hadTargets) targetsEmitter.fire(cachedTargets);
         targetsEmitter.dispose();
         stopEmitter.dispose();
         continueEmitter.dispose();
       };
 
-      const makeDebugError = (code: string, message: string) =>
-        Object.assign(new Error(message), { name: 'BackendDebugError', code });
-      const invokeDebug = async <T>(call: () => Promise<T>): Promise<T> => {
+      const normalizeDebugError = (instanceId: string, cause: unknown): Error => {
+        if (cause instanceof FusedRuntimeError) return cause;
+        if (cause instanceof Error && cause.name === 'Scene3DDebugWireError') {
+          try {
+            const parsed = JSON.parse(cause.message) as {
+              readonly code?: unknown;
+              readonly message?: unknown;
+              readonly instanceId?: unknown;
+            };
+            if (typeof parsed.code === 'string' && typeof parsed.message === 'string') {
+              return new FusedRuntimeError(
+                parsed.code,
+                parsed.message,
+                typeof parsed.instanceId === 'string' ? parsed.instanceId : instanceId,
+              );
+            }
+          } catch {
+            /* Fall through to generic handling. */
+          }
+        }
+        if (cause instanceof Error && cause.name === 'RpcDisconnectedError') {
+          return new FusedRuntimeError('debug/disconnected', cause.message, instanceId);
+        }
+        if (cause instanceof Error) {
+          const code = (cause as { readonly code?: unknown }).code;
+          if (
+            typeof code === 'string' &&
+            (code.startsWith('debug/') || code.startsWith('runtime/') || code.startsWith('model/'))
+          ) {
+            return new FusedRuntimeError(code, cause.message, instanceId);
+          }
+          return cause;
+        }
+        return new Error(String(cause));
+      };
+
+      const invokeDebug = async <T>(instanceId: string, call: () => Promise<T>): Promise<T> => {
         if (disposed) {
-          throw makeDebugError('debug/disconnected', 'Debug session disconnected.');
+          throw new FusedRuntimeError(
+            'debug/disconnected',
+            'Debug session disconnected.',
+            instanceId,
+          );
         }
         try {
           return await call();
         } catch (cause) {
-          if (cause instanceof Error && cause.name === 'RpcDisconnectedError') {
-            throw makeDebugError('debug/disconnected', cause.message);
-          }
-          throw cause;
+          throw normalizeDebugError(instanceId, cause);
         }
       };
 
       debugService = {
-        getTargets: () => cachedTargets,
+        getTargets: () => (disposed ? [] : cachedTargets),
         onDidChangeTargets: targetsEmitter.event,
         onDidStop: stopEmitter.event,
         onDidContinue: continueEmitter.event,
         setBreakpoints: (instanceId, breakpoints) =>
-          invokeDebug(() => debugProxy.setBreakpoints(instanceId, breakpoints)),
+          invokeDebug(instanceId, () => debugProxy.setBreakpoints(instanceId, breakpoints)),
         setExceptionBreakpoints: (instanceId, filters) =>
-          invokeDebug(() => debugProxy.setExceptionBreakpoints(instanceId, filters)),
-        pause: () => invokeDebug(() => debugProxy.pause()),
-        continue: () => invokeDebug(() => debugProxy.continue()),
+          invokeDebug(instanceId, () => debugProxy.setExceptionBreakpoints(instanceId, filters)),
+        pause: (instanceId) => invokeDebug(instanceId, () => debugProxy.pause(instanceId)),
+        continue: (instanceId) => invokeDebug(instanceId, () => debugProxy.continue(instanceId)),
         stepInstruction: (instanceId, stepOptions) =>
-          invokeDebug(() => debugProxy.stepInstruction(instanceId, stepOptions)),
-        reset: (resetOptions) => invokeDebug(() => debugProxy.reset(resetOptions)),
+          invokeDebug(instanceId, () => debugProxy.stepInstruction(instanceId, stepOptions)),
+        reset: (instanceId, resetOptions) =>
+          invokeDebug(instanceId, () => debugProxy.reset(instanceId, resetOptions)),
         getExecutionState: (instanceId) =>
-          invokeDebug(() => debugProxy.getExecutionState(instanceId)),
+          invokeDebug(instanceId, () => debugProxy.getExecutionState(instanceId)),
         readRegisters: (instanceId, groupId) =>
-          invokeDebug(() => debugProxy.readRegisters(instanceId, groupId)),
+          invokeDebug(instanceId, () => debugProxy.readRegisters(instanceId, groupId)),
         readMemory: (instanceId, addressSpace, address, length) =>
-          invokeDebug(() => debugProxy.readMemory(instanceId, addressSpace, address, length)),
+          invokeDebug(instanceId, () =>
+            debugProxy.readMemory(instanceId, addressSpace, address, length),
+          ),
         disassemble: (instanceId, address, count) =>
-          invokeDebug(() => debugProxy.disassemble(instanceId, address, count)),
+          invokeDebug(instanceId, () => debugProxy.disassemble(instanceId, address, count)),
       };
     }
 

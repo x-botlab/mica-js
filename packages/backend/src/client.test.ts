@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { timePs, type TimePs } from '@mica-js/core';
+import { timePs } from '@mica-js/core';
 import { createRpc } from '@mica-js/core/rpc';
 import type { DeviceRegistry } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
-import type { DebugStopEvent, DebugTargetDescriptor } from '@mica-js/sdk/fused';
+import {
+  FusedRuntimeError,
+  type DebugContinueEvent,
+  type DebugStopEvent,
+  type DebugTargetDescriptor,
+} from '@mica-js/sdk/fused';
 import type { PhysicsWorldPoseFrame } from '@mica-js/sdk/view3d';
 import { createBackendClient } from './client.js';
 import {
@@ -292,7 +297,7 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
 
     const targetListeners = new Set<(targets: readonly DebugTargetDescriptor[]) => void>();
     const stopListeners = new Set<(event: DebugStopEvent) => void>();
-    const continueListeners = new Set<(event: { readonly simTime: TimePs }) => void>();
+    const continueListeners = new Set<(event: DebugContinueEvent) => void>();
     let exceptionFiltersApplied: readonly string[] = [];
 
     serverRpc.register(backendSimService, {
@@ -343,34 +348,34 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
       async setExceptionBreakpoints(_instanceId, filters) {
         exceptionFiltersApplied = filters;
       },
-      async pause() {
+      async pause(instanceId) {
         const event: DebugStopEvent = {
           reason: 'pause',
           simTime: timePs(5000),
-          instanceId: 'u1',
+          instanceId,
           pc: 0x0800_0100,
         };
         for (const fn of stopListeners) fn(event);
         return event;
       },
-      async continue() {
-        for (const fn of continueListeners) fn({ simTime: timePs(5000) });
+      async continue(instanceId) {
+        for (const fn of continueListeners) fn({ instanceId, simTime: timePs(5000) });
       },
-      async stepInstruction() {
+      async stepInstruction(instanceId) {
         return {
           outcome: 'stopped',
           simTime: timePs(6000),
           stop: {
             reason: 'step',
             simTime: timePs(6000),
-            instanceId: 'u1',
+            instanceId,
             pc: 0x0800_0104,
           },
         };
       },
-      async reset(opts) {
+      async reset(instanceId, opts) {
         if (opts?.halt) {
-          return { reason: 'reset', simTime: timePs(0), instanceId: 'u1', pc: 0x0800_0000 };
+          return { reason: 'reset', simTime: timePs(0), instanceId, pc: 0x0800_0000 };
         }
         return undefined;
       },
@@ -418,7 +423,7 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
 
     const targetUpdates: Array<readonly DebugTargetDescriptor[]> = [];
     const stops: DebugStopEvent[] = [];
-    const continues: Array<{ readonly simTime: TimePs }> = [];
+    const continues: DebugContinueEvent[] = [];
     const d1 = debug.onDidChangeTargets((targets) => targetUpdates.push(targets));
     const d2 = debug.onDidStop((event) => stops.push(event));
     const d3 = debug.onDidContinue((event) => continues.push(event));
@@ -436,18 +441,18 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
     await debug.setExceptionBreakpoints('u1', ['hardfault']);
     expect(exceptionFiltersApplied).toEqual(['hardfault']);
 
-    const paused = await debug.pause();
+    const paused = await debug.pause('u1');
     expect(paused.reason).toBe('pause');
-    await debug.continue();
+    await debug.continue('u1');
     await new Promise((r) => setTimeout(r, 10));
     expect(stops.some((s) => s.reason === 'pause')).toBe(true);
-    expect(continues).toEqual([{ simTime: 5000 }]);
+    expect(continues).toEqual([{ instanceId: 'u1', simTime: 5000 }]);
 
     const stepResult = await debug.stepInstruction('u1');
     expect(stepResult.outcome).toBe('stopped');
 
-    expect(await debug.reset({ halt: true })).toMatchObject({ reason: 'reset', simTime: 0 });
-    expect(await debug.reset({ halt: false })).toBeUndefined();
+    expect(await debug.reset('u1', { halt: true })).toMatchObject({ reason: 'reset', simTime: 0 });
+    expect(await debug.reset('u1', { halt: false })).toBeUndefined();
 
     expect(await debug.getExecutionState('u1')).toEqual({
       pc: 0x0800_0104,
@@ -673,9 +678,9 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
     const faults: Array<{ code?: string; message: string }> = [];
     const faultSub = client.onDidFault((fault) => faults.push(fault));
 
-    await expect(client.debug!.setBreakpoints('missing', [])).rejects.toMatchObject({
-      code: 'debug/unknown-target',
-    });
+    await expect(client.debug!.setBreakpoints('missing', [])).rejects.toSatisfy(
+      (err: unknown) => err instanceof FusedRuntimeError && err.code === 'debug/unknown-target',
+    );
 
     // Unexpected peer socket close triggers backend/disconnected fault
     serverSock.close();
@@ -688,9 +693,9 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
     ]);
 
     // Subsequent debug calls after disconnect reject with debug/disconnected
-    await expect(client.debug!.pause()).rejects.toMatchObject({
-      code: 'debug/disconnected',
-    });
+    await expect(client.debug!.pause('u1')).rejects.toSatisfy(
+      (err: unknown) => err instanceof FusedRuntimeError && err.code === 'debug/disconnected',
+    );
 
     faultSub.dispose();
     await client.dispose();

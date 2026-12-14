@@ -1,11 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
+import { timePs } from '@mica-js/core';
 import { DisposableStore, Emitter, type Event } from '@mica-js/core/lifecycle';
 import {
   deviceDataPathProblem,
   type DeviceLock,
+  type DeviceRegistry,
   type InstanceViewLayout,
   type PropertyValue,
+  type UnifiedDeviceManifest,
   type Value,
 } from '@mica-js/document/fused';
 import type {
@@ -19,8 +22,18 @@ import type {
   Scene3DPose,
   Scene3DWaypoint,
 } from '@mica-js/document/scene-3d';
-import type { DiskReader, ModelEvent, ResourceResolver } from '@mica-js/sdk/fused';
-import { openDevicePackage, resolveInstanceProperties } from '@mica-js/sdk/fused';
+import type {
+  DebugStopEvent,
+  DiskReader,
+  DiskWriter,
+  ModelEvent,
+  ResourceResolver,
+} from '@mica-js/sdk/fused';
+import {
+  openDevicePackage,
+  resolveCompatibleDeviceLock,
+  resolveInstanceProperties,
+} from '@mica-js/sdk/fused';
 import {
   createView3DSession,
   type PhysicsExternalWrench,
@@ -43,7 +56,19 @@ import { OperationGuide } from '../workbench/operation-guide.js';
 import { sceneGuideChapters } from './operation-guide';
 import { SceneSidebar, useScenePanelLayout } from './scene-sidebar';
 import { createContextKeyService } from '../workbench/context';
+import { createWorkbenchDebugBridge } from '../workbench/debug';
 import { ContributionRegistry } from '../workbench/contributions/registry';
+import type {
+  AccessDecision,
+  IDocumentAccess,
+  IWorkbenchAccessProvider,
+} from '../workbench/providers';
+import {
+  summarizeStartup,
+  writeWorkbenchConsole,
+  type IFusedObservabilityOptions,
+  type IFusedStartupSample,
+} from '../workbench/runtime/observability';
 import {
   normalizeTheme,
   readCanvasTheme,
@@ -51,14 +76,19 @@ import {
   themeStyle,
   type IWorkbenchTheme,
 } from '../workbench/theme';
-import { createHtmlViewHost, isHtmlViewError, type IHtmlViewHost } from '../fused/html';
+import { createHtmlViewHost, isHtmlViewError, type IHtmlViewHost } from '../workbench/html';
 import {
   allocateDiskImagePath,
   collectDocumentDiskPaths,
   diskExtension,
   validateDiskBytes,
-} from '../fused/disk-images';
-import type { FusedPresentationProps, IFusedModelClient } from '../fused/runtime/protocol';
+} from '../workbench/disk-images';
+import type { FusedPresentationProps, IFusedModelClient } from '../workbench/runtime/protocol';
+import {
+  createScene3DElectricalController,
+  type Scene3DElectricalController,
+} from './electrical-runtime';
+import { startScene3DPhysicsRun } from './physics-runtime';
 import type {
   IWorkbenchDiagnostic,
   IWorkbenchOperationFailure,
@@ -76,7 +106,6 @@ import {
 import { changeMount, getPose, relativePose, withPose } from './editing';
 import { applyPose, IDENTITY_POSE, RenderScene } from './render-scene';
 import { createScene3DAudioHost } from './audio';
-import { createScene3DDebugBridge } from './debug-bridge';
 import { FramePicker } from './frame-picker';
 import { ObjectTree } from './object-tree';
 import { ScenePathPanel } from './path-panel';
@@ -162,10 +191,65 @@ const READONLY_BLOCKED_COMMANDS = new Set<string>([
   'scene3d.placeTemplate',
 ]);
 
+function meteredConnection(): boolean {
+  const connection = (
+    navigator as Navigator & {
+      connection?: { saveData?: boolean; type?: string };
+    }
+  ).connection;
+  if (connection?.saveData === true) return true;
+  return connection?.type === 'cellular';
+}
+
+function normalizeAccessDecision(
+  decision: AccessDecision | undefined,
+  label: string,
+): AccessDecision {
+  if (decision === undefined || decision === null || typeof decision !== 'object') {
+    return {
+      allowed: false,
+      code: 'access/unavailable',
+      message: `The access policy returned no ${label} decision.`,
+    };
+  }
+  if (decision.allowed === true) return { allowed: true };
+  if (typeof decision.code === 'string' && typeof decision.message === 'string') {
+    return { allowed: false, code: decision.code, message: decision.message };
+  }
+  return {
+    allowed: false,
+    code: 'access/invalid-decision',
+    message: `The access policy returned a malformed ${label} decision.`,
+  };
+}
+
+async function resolveScene3DCompatibleDevices(
+  document: Scene3DDocument,
+  registry: DeviceRegistry,
+): Promise<Scene3DDocument> {
+  const ids = new Set(document.instances.map((instance) => instance.device));
+  const dependencies = { ...document.dependencies };
+  let changed = false;
+  for (const id of ids) {
+    const dependency = document.dependencies[id];
+    if (dependency === undefined) continue;
+    const lock = await resolveCompatibleDeviceLock(registry, { id, ...dependency });
+    if (lock.version === dependency.version) continue;
+    dependencies[id] = { version: lock.version, integrity: lock.integrity };
+    changed = true;
+  }
+  return changed ? { ...document, dependencies } : document;
+}
+
 export async function createScene3DWorkbench(
   host: HTMLElement,
   options: Scene3DWorkbenchOptions,
 ): Promise<Scene3DWorkbench> {
+  const step = options.step ?? timePs(10_000_000);
+  if (!Number.isSafeInteger(step) || step <= 0) {
+    throw new Error('Workbench step must be a positive integer number of picoseconds');
+  }
+  const WARMUP_DELAY_MS = 1_200;
   const abort = new AbortController();
   const contentChanged = new Emitter<Scene3DDocument>();
   const selectionChanged = new Emitter<readonly string[]>();
@@ -173,6 +257,66 @@ export async function createScene3DWorkbench(
   const themeChanged = new Emitter<void>();
   const reported = new Emitter<IWorkbenchDiagnostic>();
   const failed = new Emitter<IWorkbenchOperationFailure>();
+  const samples: IFusedStartupSample[] = [];
+  const observability: IFusedObservabilityOptions = {
+    ...options.observability,
+    onLog: options.observability?.onLog ?? writeWorkbenchConsole,
+    onSample(sample) {
+      const capacity = 1024;
+      if (samples.length === capacity) samples.shift();
+      samples.push(sample);
+      options.observability?.onSample?.(sample);
+    },
+  };
+  const readOnly = Boolean(options.readOnly);
+  const defaultAccessChanged = new Emitter<void>();
+  const accessProvider: IWorkbenchAccessProvider<Scene3DDocument> = {
+    onDidChange: options.accessProvider?.onDidChange ?? defaultAccessChanged.event,
+    async evaluateDocument(context) {
+      let decision: IDocumentAccess | undefined;
+      try {
+        decision = (await options.accessProvider?.evaluateDocument(context)) ?? {
+          edit: { allowed: true as const },
+          run: { allowed: true as const },
+        };
+      } catch {
+        return {
+          edit: {
+            allowed: false,
+            code: 'access/check-failed',
+            message: 'The access policy cannot evaluate this document.',
+          },
+          run: {
+            allowed: false,
+            code: 'access/check-failed',
+            message: 'The access policy cannot evaluate this document.',
+          },
+        };
+      }
+      return {
+        edit: readOnly
+          ? {
+              allowed: false,
+              code: 'document/read-only',
+              message: '只读模式下不可编辑场景',
+            }
+          : normalizeAccessDecision(decision?.edit, 'edit'),
+        run: normalizeAccessDecision(decision?.run, 'run'),
+      };
+    },
+    async canAddDevice(context) {
+      if (options.accessProvider === undefined) return { allowed: true };
+      try {
+        return normalizeAccessDecision(await options.accessProvider.canAddDevice(context), 'add');
+      } catch {
+        return {
+          allowed: false,
+          code: 'access/check-failed',
+          message: 'The access policy cannot evaluate device addition.',
+        };
+      }
+    },
+  };
   const audioHost = createScene3DAudioHost(options.audio, (diag) => {
     reported.fire({
       code: diag.code,
@@ -225,11 +369,31 @@ export async function createScene3DWorkbench(
     (options.deviceData === undefined
       ? undefined
       : (path, signal) => options.deviceData!.read(path, signal ?? abort.signal));
+  const writeDiskOption: DiskWriter | undefined =
+    options.writeDisk ??
+    (options.deviceData === undefined
+      ? undefined
+      : (path, bytes) => options.deviceData!.write(path, bytes));
+  let initialDocument = options.document;
+  if (
+    (options.deviceVersionPolicy ?? 'compatible') === 'compatible' &&
+    options.registry.resolve !== undefined
+  ) {
+    try {
+      initialDocument = await resolveScene3DCompatibleDevices(options.document, options.registry);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      reported.fire({ code: 'device/unavailable', message, severity: 'error' });
+      options.onDiagnostic?.(cause instanceof Error ? cause : new Error(message));
+    }
+  }
+  let currentAccess = await accessProvider.evaluateDocument({ document: initialDocument });
   let invalidate: (() => void) | undefined;
   let session: View3DSession<RenderScene>;
   try {
     session = await createView3DSession({
       ...options,
+      document: initialDocument,
       ...(resolveResourceOption === undefined ? {} : { resolveResource: resolveResourceOption }),
       ...(readDiskOption === undefined ? {} : { readDisk: readDiskOption }),
       openAudio: (instanceId) => audioHost.open(instanceId),
@@ -238,8 +402,11 @@ export async function createScene3DWorkbench(
   } catch (cause) {
     abort.abort();
     audioHost.dispose();
+    defaultAccessChanged.dispose();
     contentChanged.dispose();
+    selectionChanged.dispose();
     stateChanged.dispose();
+    themeChanged.dispose();
     reported.dispose();
     failed.dispose();
     throw cause;
@@ -264,8 +431,8 @@ export async function createScene3DWorkbench(
   let htmlViews: IHtmlViewHost | undefined;
   let document = session.document;
   let activeRun: Scene3DRun | undefined;
-  const debugBridge = createScene3DDebugBridge();
   const runSubscriptions = new DisposableStore();
+  const debugBridge = createWorkbenchDebugBridge();
   let timeLimit: Scene3DWorkbenchState['timeLimit'];
   let debugTelemetryWanted = false;
   let electricalProbeWanted = false;
@@ -284,7 +451,6 @@ export async function createScene3DWorkbench(
   let disposed = false;
   let busy = false;
   let simulationTransition: Scene3DWorkbenchState['simulationTransition'];
-  const readOnly = Boolean(options.readOnly);
   let followCamera = false;
   let currentTheme: IWorkbenchTheme = normalizeTheme(options.theme);
   let selectedIds: readonly string[] = Object.freeze([]);
@@ -293,10 +459,14 @@ export async function createScene3DWorkbench(
   let placing = false;
   let selectionCount = 0;
   let handlers: CommandHandlers = {};
+  let warmupTimer: ReturnType<typeof setTimeout> | undefined;
+  let electricalController: Scene3DElectricalController | undefined;
 
   function requireEditable() {
     if (followCamera) throw new Error('跟随模式下不可编辑场景');
-    if (readOnly) throw new Error('只读模式下不可编辑场景');
+    if (!currentAccess.edit.allowed) {
+      throw new Error(currentAccess.edit.message || '只读模式下不可编辑场景');
+    }
   }
 
   function readState(): Scene3DWorkbenchState {
@@ -307,7 +477,7 @@ export async function createScene3DWorkbench(
       ...(activeRun?.capabilities === undefined
         ? {}
         : { backendCapabilities: activeRun.capabilities }),
-      readOnly: readOnly || followCamera,
+      readOnly: !currentAccess.edit.allowed || followCamera,
       followCamera,
       canUndo: !followCamera && session.canUndo,
       canRedo: !followCamera && session.canRedo,
@@ -373,9 +543,103 @@ export async function createScene3DWorkbench(
     publishState();
   }
 
+  function refreshAccessInBackground() {
+    if (options.accessProvider === undefined || disposed) return;
+    void accessProvider
+      .evaluateDocument({ document: session.document })
+      .then((next) => {
+        if (disposed) return;
+        currentAccess = next;
+        publishState();
+      })
+      .catch(() => undefined);
+  }
+
+  const accessSub = accessProvider.onDidChange(() => {
+    refreshAccessInBackground();
+  });
+
+  function cancelScheduledWarmup() {
+    if (warmupTimer !== undefined) {
+      clearTimeout(warmupTimer);
+      warmupTimer = undefined;
+    }
+  }
+
+  function getElectricalController(): Scene3DElectricalController {
+    return (electricalController ??= createScene3DElectricalController({
+      registry: options.registry,
+      container: environment,
+      step,
+      ...(options.simulationPacing === undefined
+        ? {}
+        : { simulationPacing: options.simulationPacing }),
+      ...(options.wasmShards === undefined ? {} : { wasmShards: options.wasmShards }),
+      ...(options.deviceStateProvider === undefined
+        ? {}
+        : { deviceStateProvider: options.deviceStateProvider }),
+      ...(resolveResourceOption === undefined ? {} : { resolveResource: resolveResourceOption }),
+      ...(readDiskOption === undefined ? {} : { readDisk: readDiskOption }),
+      ...(writeDiskOption === undefined ? {} : { writeDisk: writeDiskOption }),
+      ...(options.programs === undefined ? {} : { programs: options.programs }),
+      observability,
+      ...(options.resolveMaxVirtualTimePs === undefined
+        ? {}
+        : { resolveMaxVirtualTimePs: options.resolveMaxVirtualTimePs }),
+      ...(options.onTimeLimitReached === undefined
+        ? {}
+        : { onTimeLimitReached: options.onTimeLimitReached }),
+      ...(options.workers === undefined ? {} : { workers: options.workers }),
+      onDiagnostic: (entry) => {
+        reported.fire({
+          code: entry.code,
+          message: entry.message,
+          ...(entry.instanceId === undefined ? {} : { instanceId: entry.instanceId }),
+          severity: 'error',
+        });
+        options.onDiagnostic?.(new Error(entry.message));
+      },
+    }));
+  }
+
+  function scheduleWarmup() {
+    if (
+      disposed ||
+      busy ||
+      activeRun !== undefined ||
+      options.startRun !== undefined ||
+      options.backend !== undefined ||
+      options.warmup === false ||
+      session.document.physics !== undefined ||
+      meteredConnection()
+    ) {
+      return;
+    }
+    cancelScheduledWarmup();
+    warmupTimer = setTimeout(() => {
+      warmupTimer = undefined;
+      if (
+        disposed ||
+        busy ||
+        activeRun !== undefined ||
+        options.startRun !== undefined ||
+        options.backend !== undefined ||
+        session.document.physics !== undefined
+      ) {
+        return;
+      }
+      void getElectricalController()
+        .warmup(session.document, session.placements)
+        .catch(() => undefined);
+    }, WARMUP_DELAY_MS);
+  }
+
   const subscription = session.onDidChange(() => {
     if (document === session.document) return;
     document = session.document;
+    refreshAccessInBackground();
+    if (document.physics !== undefined) cancelScheduledWarmup();
+    else scheduleWarmup();
     publishState();
     contentChanged.fire(document);
   });
@@ -401,11 +665,11 @@ export async function createScene3DWorkbench(
   function detachRun() {
     const previous = activeRun;
     activeRun = undefined;
-    debugBridge.detach();
     paused = false;
     timeLimit = undefined;
     audioHost.suspend();
     runSubscriptions.clear();
+    debugBridge.detach();
     physicsSink?.(undefined);
     electricalSink?.(undefined);
     sensorDebugSink?.(undefined);
@@ -417,25 +681,13 @@ export async function createScene3DWorkbench(
   }
 
   async function start(restart: boolean) {
-    const factory =
-      options.startRun ??
-      (options.backend === undefined
-        ? undefined
-        : (document: Scene3DDocument, placements: typeof session.placements) =>
-            options.backend!.startRun({
-              document,
-              placements,
-              registry: options.registry,
-              ...(resolveResourceOption === undefined
-                ? {}
-                : { resolveResource: resolveResourceOption }),
-              ...(readDiskOption === undefined ? {} : { readDisk: readDiskOption }),
-              ...(options.deviceData?.write === undefined
-                ? {}
-                : { writeDisk: (path, bytes) => options.deviceData!.write!(path, bytes) }),
-              ...(options.programs === undefined ? {} : { programs: options.programs }),
-            }));
-    if (factory === undefined) throw new Error('宿主未提供运行会话');
+    const requestedAt = performance.now();
+    cancelScheduledWarmup();
+    currentAccess = await accessProvider.evaluateDocument({ document: session.document });
+    publishState();
+    if (!currentAccess.run.allowed) {
+      throw new Error(currentAccess.run.message || '当前文档无运行权限');
+    }
     if (restart) htmlViews?.closeAll();
     // A limit-aware host must recompute its policy even if this run was unlimited.
     if (
@@ -447,6 +699,9 @@ export async function createScene3DWorkbench(
       paused = false;
       activeRun.setTimeScale?.(timeScale);
       await activeRun.reset();
+      if (activeRun.debug !== undefined) {
+        debugBridge.attach({ debug: activeRun.debug });
+      }
       paused = activeRun.paused === true;
       if (activeRun.initialFrame !== undefined && activeRun.bodyOrder !== undefined) {
         session.renderScene.applyBodyPoses(activeRun.initialFrame, activeRun.bodyOrder);
@@ -459,9 +714,74 @@ export async function createScene3DWorkbench(
       return;
     }
     if (restart) await detachRun()?.dispose();
+    const runDocument = session.document;
+    const buildManifests = () => {
+      const manifests = new Map<string, UnifiedDeviceManifest>();
+      for (const instance of runDocument.instances) {
+        const manifest = session.getManifest(instance.id);
+        if (manifest !== undefined) manifests.set(instance.id, manifest);
+      }
+      return manifests;
+    };
+    const createRun = (): Promise<Scene3DRun> => {
+      if (options.startRun !== undefined) {
+        return options.startRun(runDocument, session.placements);
+      }
+      if (options.backend !== undefined) {
+        return options.backend.startRun({
+          document: runDocument,
+          placements: session.placements,
+          registry: options.registry,
+          ...(resolveResourceOption === undefined
+            ? {}
+            : { resolveResource: resolveResourceOption }),
+          ...(readDiskOption === undefined ? {} : { readDisk: readDiskOption }),
+          ...(writeDiskOption === undefined ? {} : { writeDisk: writeDiskOption }),
+          ...(options.programs === undefined ? {} : { programs: options.programs }),
+        });
+      }
+      if (runDocument.physics !== undefined) {
+        return startScene3DPhysicsRun({
+          document: runDocument,
+          placements: session.placements,
+          registry: options.registry,
+          ...(options.physics === undefined ? {} : { physics: options.physics }),
+          ...(resolveResourceOption === undefined
+            ? {}
+            : { resolveResource: resolveResourceOption }),
+          ...(readDiskOption === undefined ? {} : { readDisk: readDiskOption }),
+          ...(writeDiskOption === undefined ? {} : { writeDisk: writeDiskOption }),
+          ...(options.programs === undefined ? {} : { programs: options.programs }),
+          ...(options.deviceStateProvider === undefined
+            ? {}
+            : { deviceStateProvider: options.deviceStateProvider }),
+          ...(options.resolveMaxVirtualTimePs === undefined
+            ? {}
+            : { resolveMaxVirtualTimePs: options.resolveMaxVirtualTimePs }),
+          ...(options.onTimeLimitReached === undefined
+            ? {}
+            : { onTimeLimitReached: options.onTimeLimitReached }),
+          onDiagnostic: (entry) => {
+            reported.fire({
+              code: entry.code,
+              message: entry.message,
+              ...(entry.instanceId === undefined ? {} : { instanceId: entry.instanceId }),
+              severity: 'error',
+            });
+            options.onDiagnostic?.(new Error(entry.message));
+          },
+        });
+      }
+      return getElectricalController().startRun(
+        runDocument,
+        session.placements,
+        buildManifests(),
+        requestedAt,
+      );
+    };
     let next: Scene3DRun;
     try {
-      next = await factory(session.document, session.placements);
+      next = await createRun();
     } catch (cause) {
       if (restart) await session.exitRun();
       throw cause;
@@ -484,8 +804,12 @@ export async function createScene3DWorkbench(
     const old = activeRun;
     runSubscriptions.clear();
     activeRun = next;
-    debugBridge.attach(next.debug);
     paused = next.paused === true;
+    if (next.debug !== undefined) {
+      debugBridge.attach({ debug: next.debug });
+    } else {
+      debugBridge.detach();
+    }
     const { maxVirtualTimePs } = next;
     timeLimit = maxVirtualTimePs === undefined ? undefined : { maxVirtualTimePs, phase: 'normal' };
     next.setTimeScale?.(timeScale);
@@ -517,6 +841,17 @@ export async function createScene3DWorkbench(
           paused = true;
           audioHost.suspend();
           publishState();
+        }),
+      );
+    }
+    if (next.onDidChangeSimTime !== undefined) {
+      runSubscriptions.add(
+        next.onDidChangeSimTime((simTime) => {
+          if (disposed || activeRun !== next) return;
+          if (timeLimit?.phase === 'normal' && simTime >= timeLimit.maxVirtualTimePs * 0.9) {
+            timeLimit = { ...timeLimit, phase: 'near' };
+            publishState();
+          }
         }),
       );
     }
@@ -559,7 +894,17 @@ export async function createScene3DWorkbench(
         }),
       );
     }
-    if (next.durationMs !== undefined && next.seek !== undefined) await next.seek(0);
+    try {
+      await next.activate?.();
+      if (next.durationMs !== undefined && next.seek !== undefined) await next.seek(0);
+    } catch (cause) {
+      detachRun();
+      await Promise.resolve()
+        .then(() => next.dispose())
+        .catch(() => undefined);
+      await session.exitRun().catch(() => undefined);
+      throw cause;
+    }
     if (paused || reachedTimeLimit()) audioHost.suspend();
     else audioHost.resume();
     publishState();
@@ -710,6 +1055,15 @@ export async function createScene3DWorkbench(
     'document.undo': () => perform(() => session.undo()),
     'document.redo': () => perform(() => session.redo()),
     'document.save': () => {
+      if (options.saveDocument !== undefined) {
+        const save = options.saveDocument;
+        return perform(async () => {
+          currentAccess = await accessProvider.evaluateDocument({ document: session.document });
+          publishState();
+          requireEditable();
+          await save(session.document);
+        });
+      }
       session.save();
     },
     'simulation.start': () => perform(() => start(false), 'starting'),
@@ -1009,13 +1363,17 @@ export async function createScene3DWorkbench(
       return perform(() => session.redo());
     },
     save: () => session.save(),
+    getStartupPerformance: () => summarizeStartup(samples),
     dispose() {
       if (disposed) return;
       disposed = true;
+      cancelScheduledWarmup();
       abort.abort();
-      debugBridge.dispose();
+      accessSub.dispose();
+      defaultAccessChanged.dispose();
       subscription.dispose();
       runSubscriptions.dispose();
+      debugBridge.dispose();
       contentChanged.dispose();
       selectionChanged.dispose();
       stateChanged.dispose();
@@ -1024,8 +1382,12 @@ export async function createScene3DWorkbench(
       failed.dispose();
       contextKeys.dispose();
       try {
-        root.unmount();
-        mount.remove();
+        try {
+          root.unmount();
+        } finally {
+          mount.remove();
+          environment.remove();
+        }
         try {
           releasePreview();
         } finally {
@@ -1044,6 +1406,11 @@ export async function createScene3DWorkbench(
             .then(() => run.dispose())
             .catch(options.onDiagnostic ?? console.error);
         }
+        if (electricalController !== undefined) {
+          const controller = electricalController;
+          electricalController = undefined;
+          void controller.dispose().catch(options.onDiagnostic ?? console.error);
+        }
       }
     },
   };
@@ -1055,7 +1422,11 @@ export async function createScene3DWorkbench(
 
   const mount = host.ownerDocument.createElement('div');
   mount.className = 'mica-scene3d-mount';
+  const environment = host.ownerDocument.createElement('div');
+  environment.className = 'mica-scene3d-sandbox-environment';
+  environment.style.position = 'fixed';
   host.append(mount);
+  host.append(environment);
   if (options.viewBaseUrlTemplate !== undefined) {
     htmlViews = createHtmlViewHost({
       viewBaseUrlTemplate: options.viewBaseUrlTemplate,
@@ -1123,6 +1494,7 @@ export async function createScene3DWorkbench(
       context={context}
       htmlViews={htmlViews}
       controls={{
+        debug: debugBridge.service,
         getState,
         onDidChangeState: stateChanged.event,
         getTheme: () => currentTheme,
@@ -1138,6 +1510,13 @@ export async function createScene3DWorkbench(
         hasTimeControls: () => activeRun?.pause !== undefined && activeRun?.resume !== undefined,
         resolveResourceOption,
         readDiskOption,
+        assertCanAddDevice: async (lock) => {
+          const decision = await accessProvider.canAddDevice({
+            document: session.document,
+            device: lock,
+          });
+          if (!decision.allowed) throw new Error(decision.message);
+        },
         loadPreview,
         releasePreview,
         toggleFollow() {
@@ -1186,6 +1565,7 @@ export async function createScene3DWorkbench(
       }}
     />,
   );
+  scheduleWarmup();
   return workbench;
 }
 const BUILTIN_CONTAINERS: readonly IWorkbenchViewContainer[] = [
@@ -1209,7 +1589,10 @@ function Workbench({
   readonly registry: ContributionRegistry<Scene3DWorkbenchExtensionContext>;
   readonly context: Scene3DWorkbenchExtensionContext;
   readonly htmlViews: IHtmlViewHost | undefined;
-  readonly controls: Pick<Scene3DWorkbench, 'getState' | 'onDidChangeState' | 'getTheme'> & {
+  readonly controls: Pick<
+    Scene3DWorkbench,
+    'getState' | 'onDidChangeState' | 'getTheme' | 'debug'
+  > & {
     onDidChangeTheme: Event<void>;
     perform(operation: () => Promise<void>): Promise<void>;
     pause(): Promise<void>;
@@ -1231,6 +1614,7 @@ function Workbench({
     hasTimeControls(): boolean;
     readonly resolveResourceOption: ResourceResolver | undefined;
     readonly readDiskOption: DiskReader | undefined;
+    assertCanAddDevice(lock: DeviceLock): Promise<void>;
     loadPreview(document: Scene3DDocument): Promise<RenderScene>;
     releasePreview(): void;
     toggleFollow(): void;
@@ -1271,6 +1655,9 @@ function Workbench({
   const [livePinsExpanded, setLivePinsExpanded] = useState(false);
   const [electricalSnapshot, setElectricalSnapshot] = useState<Scene3DElectricalSnapshot>();
   const [livePose, setLivePose] = useState<Scene3DPose>();
+  const [haltedInstances, setHaltedInstances] = useState<ReadonlyMap<string, DebugStopEvent>>(
+    () => new Map(),
+  );
   const [debugLayers, setDebugLayers] = useState<DebugOverlayLayers>({
     contacts: true,
     colliders: true,
@@ -1338,6 +1725,40 @@ function Workbench({
     const sub = htmlViews.onDidChange(() => setHtmlViewVersion((n) => n + 1));
     return () => sub.dispose();
   }, [htmlViews]);
+  useEffect(() => {
+    const subStop = controls.debug.onDidStop((event) => {
+      setHaltedInstances((prev) => {
+        const next = new Map(prev);
+        next.set(event.instanceId, event);
+        return next;
+      });
+    });
+    const subContinue = controls.debug.onDidContinue((event) => {
+      setHaltedInstances((prev) => {
+        if (!prev.has(event.instanceId)) return prev;
+        const next = new Map(prev);
+        next.delete(event.instanceId);
+        return next;
+      });
+    });
+    const subTargets = controls.debug.onDidChangeTargets((targets) => {
+      setHaltedInstances((prev) => {
+        if (prev.size === 0) return prev;
+        if (targets.length === 0) return new Map();
+        const active = new Set(targets.map((target) => target.instanceId));
+        const next = new Map<string, DebugStopEvent>();
+        for (const [id, ev] of prev) {
+          if (active.has(id)) next.set(id, ev);
+        }
+        return next.size === prev.size ? prev : next;
+      });
+    });
+    return () => {
+      subStop.dispose();
+      subContinue.dispose();
+      subTargets.dispose();
+    };
+  }, [controls.debug]);
   const state = useSyncExternalStore((notify) => {
     const sub = controls.onDidChangeState(notify);
     return () => sub.dispose();
@@ -2249,6 +2670,7 @@ function Workbench({
           ?.contacts.find(({ id }) => id === hoverContact.endpoint.contact);
 
   async function preparePlacement(lock: DeviceLock): Promise<string> {
+    await controls.assertCanAddDevice(lock);
     const { id: device, version, integrity } = lock;
     const existing = document.dependencies[device];
     if (
@@ -2272,6 +2694,9 @@ function Workbench({
   async function prepareTemplate(templateId: string): Promise<readonly string[]> {
     const template = options.templates?.find(({ id }) => id === templateId);
     if (template === undefined) throw new Error(`未知预置模板 ${templateId}`);
+    for (const [deviceId, dep] of Object.entries(template.document.dependencies)) {
+      await controls.assertCanAddDevice({ id: deviceId, ...dep });
+    }
     const opened = openScene3DSession(template.document);
     if (!opened.ok) throw new Error(opened.diagnostics.map(({ message }) => message).join('\n'));
     const mounted = new Set(template.document.mounts.map(({ child }) => child));
@@ -2657,9 +3082,15 @@ function Workbench({
     pinStateMap,
   ]);
 
+  const haltedInstanceIds = useMemo(() => new Set(haltedInstances.keys()), [haltedInstances]);
+
   useLayoutEffect(() => {
     viewport.current?.setElectricalOverlay(electricalOverlay);
   }, [electricalOverlay, scene]);
+
+  useLayoutEffect(() => {
+    viewport.current?.setHaltedInstances(running ? haltedInstanceIds : new Set());
+  }, [running, haltedInstanceIds, scene]);
 
   const calloutPoint = hoverControlCallout ?? hoverContact ?? hoverWireCallout;
   const callout =
@@ -2978,6 +3409,7 @@ function Workbench({
               scene={scene}
               pinStateMap={pinStateMap}
               faultInstanceIds={faultInstanceIds}
+              haltedInstances={haltedInstances}
               label={label}
             />
           )}
@@ -3556,6 +3988,7 @@ function Workbench({
                     document={document}
                     selected={activeId}
                     selectedPathId={activePath?.id}
+                    haltedInstances={running ? haltedInstances : undefined}
                     label={label}
                     select={select}
                     selectPath={selectPath}

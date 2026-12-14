@@ -6,6 +6,7 @@ import { directJitStats } from '../runtime/jit';
 import type { Jit } from '../runtime/state';
 import {
   SimulationError,
+  type BoardTrapEvent,
   type DeviceContext,
   type DeviceDebugAccess,
   type JitDebugController,
@@ -137,10 +138,13 @@ describe('JIT debugging primitives (RFC 0033)', () => {
         { instances: [{ id: 'cpu0', type: 'cpu' }], nets: [] },
         { execution },
       );
+      const traps: BoardTrapEvent[] = [];
+      board.onDidTrap((trap) => traps.push(trap));
 
       // Run a full loop first with debugging inactive: `input.debug` must be omitted.
       board.runUntil(30);
-      expect(board.lastStop).toEqual({ kind: 'target' });
+      expect(traps).toEqual([]);
+      expect(ctrl.halted).toBe(false);
       expect(translateInputs.every((t) => t.debug === undefined)).toBe(true);
       const baseCodeVersion = translateInputs[0]!.codeVersion;
       if (execution === 'throughput') {
@@ -148,22 +152,26 @@ describe('JIT debugging primitives (RFC 0033)', () => {
       }
 
       // Now set a breakpoint at PC=2 (loop starts at PC=0 again).
+      // Under device-level halting, `board.runUntil(100)` reaches 100 while cpu0 halts at t=40.
       const beforeBpCount = translateInputs.length;
       ctrl.setBreakpoints(new Set([2]));
       board.runUntil(100);
       expect(board.status).toBe('ready');
-      expect(board.time).toBe(40);
-      expect(board.lastStop).toEqual({
-        kind: 'trap',
-        instanceId: 'cpu0',
-        entry: 'cpu',
-        reason: 'breakpoint',
-        pc: 2,
-      });
-      // Must stop BEFORE PC=2 writes acc=20 or emits trace 200.
+      expect(board.time).toBe(100);
+      expect(ctrl.halted).toBe(true);
+      expect(traps).toEqual([
+        {
+          instanceId: 'cpu0',
+          entry: 'cpu',
+          reason: 'breakpoint',
+          pc: 2,
+          time: 40,
+        },
+      ]);
+      // Must halt BEFORE PC=2 writes acc=20 or emits trace 200.
       expect(dbg.readState('pc')).toBe(2);
       expect(dbg.readState('acc')).toBe(10);
-      expect(syncBatches.at(-1)).toEqual({ from: 30, to: 40, traces: [100] });
+      expect(syncBatches.at(-1)).toEqual({ from: 30, to: 100, traces: [100] });
 
       // Block translated while breakpoint=2 was truncated at PC=2 and saw identical codeVersion.
       const retranslated = translateInputs.slice(beforeBpCount);
@@ -174,27 +182,36 @@ describe('JIT debugging primitives (RFC 0033)', () => {
       });
       expect(retranslated.some((t) => t.codeVersion !== baseCodeVersion)).toBe(false);
 
-      // Continue executes PC=2 once, loops 2 -> 4 -> 0 -> 2, and traps again at PC=2 (t=70).
+      // Resuming at t=100 executes PC=2 once, loops 2 -> 4 -> 0 -> 2, and traps again at PC=2 (t=130).
+      traps.length = 0;
       ctrl.armStep('continue');
+      ctrl.resume();
+      expect(ctrl.halted).toBe(false);
       board.runUntil(200);
-      expect(board.time).toBe(70);
-      expect(board.lastStop).toEqual({
-        kind: 'trap',
-        instanceId: 'cpu0',
-        entry: 'cpu',
-        reason: 'breakpoint',
-        pc: 2,
-      });
+      expect(board.time).toBe(200);
+      expect(ctrl.halted).toBe(true);
+      expect(traps).toEqual([
+        {
+          instanceId: 'cpu0',
+          entry: 'cpu',
+          reason: 'breakpoint',
+          pc: 2,
+          time: 130,
+        },
+      ]);
       expect(dbg.readState('pc')).toBe(2);
       expect(dbg.readState('acc')).toBe(10);
-      expect(syncBatches.at(-1)).toEqual({ from: 40, to: 70, traces: [200, 300, 100] });
+      expect(syncBatches.at(-1)).toEqual({ from: 100, to: 200, traces: [200, 300, 100] });
 
-      // Clearing breakpoints lets execution reach target cleanly.
+      // Clearing breakpoints and resuming lets execution reach target cleanly.
+      traps.length = 0;
       ctrl.setBreakpoints(new Set());
       ctrl.armStep('continue');
-      board.runUntil(100);
-      expect(board.time).toBe(100);
-      expect(board.lastStop).toEqual({ kind: 'target' });
+      ctrl.resume();
+      board.runUntil(230);
+      expect(board.time).toBe(230);
+      expect(ctrl.halted).toBe(false);
+      expect(traps).toEqual([]);
     }
   });
 
@@ -243,22 +260,27 @@ describe('JIT debugging primitives (RFC 0033)', () => {
       { instances: [{ id: 'cpu0', type: 'cpu' }], nets: [] },
       { execution: 'throughput' },
     );
+    const traps: BoardTrapEvent[] = [];
+    board.onDidTrap((trap) => traps.push(trap));
     // Enter delay loop first and burn 1 round before stopping cleanly at target.
     board.runUntil(20);
     expect(dbg.readState('pc')).toBe(4);
     expect(dbg.readState('cnt')).toBe(4);
 
-    // Arm breakpoint on delay loop head 4: must trap immediately before decrementing cnt from 4 -> 3.
+    // Arm breakpoint on delay loop head 4: traps at t=20 while board advances to 100.
     ctrl.setBreakpoints(new Set([4]));
     board.runUntil(100);
-    expect(board.time).toBe(20);
-    expect(board.lastStop).toEqual({
-      kind: 'trap',
-      instanceId: 'cpu0',
-      entry: 'cpu',
-      reason: 'breakpoint',
-      pc: 4,
-    });
+    expect(board.time).toBe(100);
+    expect(ctrl.halted).toBe(true);
+    expect(traps).toEqual([
+      {
+        instanceId: 'cpu0',
+        entry: 'cpu',
+        reason: 'breakpoint',
+        pc: 4,
+        time: 20,
+      },
+    ]);
     expect(dbg.readState('cnt')).toBe(4);
   });
 
@@ -334,61 +356,81 @@ describe('JIT debugging primitives (RFC 0033)', () => {
         { instances: [{ id: 'cpu0', type: 'cpu' }], nets: [] },
         { execution: 'throughput' },
       );
+      const traps: BoardTrapEvent[] = [];
+      board.onDidTrap((trap) => traps.push(trap));
 
-      // Step from guest PC=0: must pass transparently through servicePc1 & servicePc2 and land at guest PC=4.
+      // Step from guest PC=0: passes transparently through servicePc1 & servicePc2 and halts at guest PC=4 (t=20).
       ctrl.armStep('instruction');
       board.runUntil(100);
-      expect(board.lastStop).toEqual({
-        kind: 'trap',
-        instanceId: 'cpu0',
-        entry: 'cpu',
-        reason: 'step',
-        pc: 4,
-      });
-      expect(board.time).toBe(20);
+      expect(traps).toEqual([
+        {
+          instanceId: 'cpu0',
+          entry: 'cpu',
+          reason: 'step',
+          pc: 4,
+          time: 20,
+        },
+      ]);
+      expect(ctrl.halted).toBe(true);
+      expect(board.time).toBe(100);
       expect(dbg.readState('steps')).toBe(3);
       expect(translateInputs.every((t) => t.debug?.singleInstruction === true)).toBe(true);
 
-      // Put a breakpoint at PC=8, step off PC=4 onto PC=8: traps with reason 'step'.
+      // Put a breakpoint at PC=8, step off PC=4 onto PC=8: traps with reason 'step' at t=110.
+      traps.length = 0;
       ctrl.setBreakpoints(new Set([8]));
       ctrl.armStep('instruction');
-      board.runUntil(100);
-      expect(board.lastStop).toEqual({
-        kind: 'trap',
-        instanceId: 'cpu0',
-        entry: 'cpu',
-        reason: 'step',
-        pc: 8,
-      });
-      expect(board.time).toBe(30);
+      ctrl.resume();
+      board.runUntil(200);
+      expect(traps).toEqual([
+        {
+          instanceId: 'cpu0',
+          entry: 'cpu',
+          reason: 'step',
+          pc: 8,
+          time: 110,
+        },
+      ]);
+      expect(ctrl.halted).toBe(true);
+      expect(board.time).toBe(200);
       expect(dbg.readState('steps')).toBe(4);
       expect(dbg.readState('acc')).toBe(0);
 
-      // Continue from stepped-onto breakpoint at PC=8: executes PC=8 once (acc=1) then hits breakpoint at 8 on loop!
+      // Continue from stepped-onto breakpoint at PC=8: executes PC=8 once (acc=1) then hits breakpoint at 8 on loop (t=210)!
+      traps.length = 0;
       ctrl.armStep('continue');
-      board.runUntil(100);
-      expect(board.time).toBe(40);
+      ctrl.resume();
+      board.runUntil(300);
+      expect(board.time).toBe(300);
+      expect(ctrl.halted).toBe(true);
       expect(dbg.readState('acc')).toBe(1);
-      expect(board.lastStop).toEqual({
-        kind: 'trap',
-        instanceId: 'cpu0',
-        entry: 'cpu',
-        reason: 'breakpoint',
-        pc: 8,
-      });
+      expect(traps).toEqual([
+        {
+          instanceId: 'cpu0',
+          entry: 'cpu',
+          reason: 'breakpoint',
+          pc: 8,
+          time: 210,
+        },
+      ]);
 
-      // Step self-jump at PC=8 while still on breakpoint: executes PC=8 once (acc=2) and traps with reason 'step' at PC=8.
+      // Step self-jump at PC=8 while still on breakpoint: executes PC=8 once (acc=2) and traps with reason 'step' at PC=8 (t=310).
+      traps.length = 0;
       ctrl.armStep('instruction');
-      board.runUntil(100);
-      expect(board.time).toBe(50);
+      ctrl.resume();
+      board.runUntil(400);
+      expect(board.time).toBe(400);
+      expect(ctrl.halted).toBe(true);
       expect(dbg.readState('acc')).toBe(2);
-      expect(board.lastStop).toEqual({
-        kind: 'trap',
-        instanceId: 'cpu0',
-        entry: 'cpu',
-        reason: 'step',
-        pc: 8,
-      });
+      expect(traps).toEqual([
+        {
+          instanceId: 'cpu0',
+          entry: 'cpu',
+          reason: 'step',
+          pc: 8,
+          time: 310,
+        },
+      ]);
     }
   });
 
@@ -452,8 +494,10 @@ describe('JIT debugging primitives (RFC 0033)', () => {
         { instances: [{ id: 'cpu0', type: 'cpu' }], nets: [] },
         { execution },
       );
+      const inactiveTraps: BoardTrapEvent[] = [];
+      inactiveBoard.onDidTrap((trap) => inactiveTraps.push(trap));
       inactiveBoard.runUntil(50);
-      expect(inactiveBoard.lastStop).toEqual({ kind: 'target' });
+      expect(inactiveTraps).toEqual([]);
       expect(dbg.readState('steps')).toBe(99);
       expect(dbg.readState('pc')).toBe(4);
       inactiveBoard.dispose();
@@ -464,49 +508,67 @@ describe('JIT debugging primitives (RFC 0033)', () => {
         { instances: [{ id: 'cpu0', type: 'cpu' }], nets: [] },
         { execution },
       );
+      const traps: BoardTrapEvent[] = [];
+      board.onDidTrap((trap) => traps.push(trap));
       ctrl.setTrapFilters(new Set(['bkpt', 'hardfault']));
       board.runUntil(100);
-      expect(board.lastStop).toEqual({
-        kind: 'trap',
-        instanceId: 'cpu0',
-        entry: 'cpu',
-        reason: 'software-breakpoint',
-        pc: 0,
-        detail: 'BKPT #0',
-      });
+      expect(traps).toEqual([
+        {
+          instanceId: 'cpu0',
+          entry: 'cpu',
+          reason: 'software-breakpoint',
+          pc: 0,
+          time: 0,
+          detail: 'BKPT #0',
+        },
+      ]);
+      expect(ctrl.halted).toBe(true);
       expect(dbg.readState('pc')).toBe(0);
       expect(dbg.readState('steps')).toBe(0);
 
       // Resume with stepInstruction: skips software-breakpoint body and stops at next guest PC=4!
+      traps.length = 0;
       ctrl.armStep('instruction');
-      board.runUntil(100);
-      expect(board.lastStop).toEqual({
-        kind: 'trap',
-        instanceId: 'cpu0',
-        entry: 'cpu',
-        reason: 'step',
-        pc: 4,
-      });
+      ctrl.resume();
+      board.runUntil(150);
+      expect(traps).toEqual([
+        {
+          instanceId: 'cpu0',
+          entry: 'cpu',
+          reason: 'step',
+          pc: 4,
+          time: 100,
+        },
+      ]);
+      expect(ctrl.halted).toBe(true);
       expect(dbg.readState('steps')).toBe(0);
 
       // Continue hits helper exception trap at PC=4 BEFORE raiseExc writes faulted=1 or redirects to 16.
+      traps.length = 0;
       ctrl.armStep('continue');
-      board.runUntil(100);
-      expect(board.lastStop).toEqual({
-        kind: 'trap',
-        instanceId: 'cpu0',
-        entry: 'cpu',
-        reason: 'exception',
-        pc: 4,
-        detail: 'Illegal opcode',
-      });
+      ctrl.resume();
+      board.runUntil(200);
+      expect(traps).toEqual([
+        {
+          instanceId: 'cpu0',
+          entry: 'cpu',
+          reason: 'exception',
+          pc: 4,
+          time: 150,
+          detail: 'Illegal opcode',
+        },
+      ]);
+      expect(ctrl.halted).toBe(true);
       expect(dbg.readState('pc')).toBe(4);
       expect(dbg.readState('faulted')).toBe(0);
 
       // Continue after exception trap falls through into hardware exception handler (faulted=1, redirect to 16).
+      traps.length = 0;
       ctrl.armStep('continue');
-      board.runUntil(30);
-      expect(board.lastStop).toEqual({ kind: 'target' });
+      ctrl.resume();
+      board.runUntil(230);
+      expect(traps).toEqual([]);
+      expect(ctrl.halted).toBe(false);
       expect(dbg.readState('faulted')).toBe(1);
       expect(dbg.readState('pc')).toBe(16);
       expect(dbg.readState('steps')).toBe(3);
@@ -553,9 +615,11 @@ describe('JIT debugging primitives (RFC 0033)', () => {
         { instances: [{ id: 'cpu0', type: 'cpu' }], nets: [] },
         { execution },
       );
+      const sbTraps: BoardTrapEvent[] = [];
+      sb.onDidTrap((trap) => sbTraps.push(trap));
       svcDbg.getJitController('cpu').setTrapFilters(new Set(['hardfault']));
       sb.runUntil(20);
-      expect(sb.lastStop).toEqual({ kind: 'target' });
+      expect(sbTraps).toEqual([]);
       expect(svcDbg.readState('acc')).toBe(123);
       sb.dispose();
     }
@@ -681,12 +745,186 @@ describe('JIT debugging primitives (RFC 0033)', () => {
     expect(() => ctrl.setTrapFilters(new Set(['']))).toThrow(TypeError);
     expect(() => ctrl.armStep('invalid' as 'continue')).toThrow(TypeError);
 
-    // Trigger assertion fault at PC=8 -> board becomes faulted, still idle & inspectable.
+    // Trigger assertion fault at PC=8 -> resume first, then board becomes faulted, still idle & inspectable.
     ctrl.setBreakpoints(new Set());
     ctrl.armStep('continue');
+    ctrl.resume();
     expect(() => board.runUntil(100)).toThrow(SimulationError);
     expect(board.status).toBe('faulted');
     expect(dbg.readState('acc')).toBe(42);
     expect(Array.from(dbg.readMemory('ram', 0, 4))).toEqual([0xaa, 0xbb, 0xcc, 0xdd]);
+  });
+
+  it('halts only the trapping MCU while other MCUs, DDL peripherals, pin drives, and board fusion keep advancing, and supports resetInstance', () => {
+    const bCpu = createDeviceBuilder({ name: 'DualCpu' });
+    bCpu.memory({ name: 'code', length: 32 });
+    bCpu.memory({ name: 'ram', length: 16 });
+    bCpu.state({ name: 'pc', type: types.number, initial: 0 });
+    bCpu.state({ name: 'acc', type: types.number, initial: 0 });
+    bCpu.pin({ name: 'out', low: 0.8, high: 2.0 });
+    bCpu.pin({ name: 'vdd' });
+    const dualCpuIr = bCpu.finish();
+
+    const bVdd = createDeviceBuilder({ name: 'VddRail' });
+    bVdd.pin({ name: 'v5' });
+    const vddIr = bVdd.finish();
+
+    const bTicker = createDeviceBuilder({ name: 'DdlTicker' });
+    bTicker.state({ name: 'tickCount', type: types.number, initial: 0 });
+    bTicker.start((body) => {
+      body.loop((loop) => {
+        loop.writeState('tickCount', loop.add(loop.readState('tickCount', types.number), 1));
+        loop.wait(10);
+      });
+    });
+    const tickerIr = bTicker.finish();
+
+    const debugs = new Map<string, DeviceDebugAccess>();
+    const ctrls = new Map<string, JitDebugController>();
+    let nextId = 0;
+
+    const library = createDeviceLibrary([
+      {
+        id: 'cpu',
+        model: dualCpuIr,
+        create(ctx: DeviceContext) {
+          const slot = nextId === 0 ? 'mcu1' : nextId === 1 ? 'mcu2' : 'mcu1';
+          nextId++;
+          const dbg = ctx.debug!;
+          debugs.set(slot, dbg);
+          ctx.attachJit({
+            entry: 'cpu',
+            code: 'code',
+            pc: 'pc',
+            translate(input, builder) {
+              if (input.pc === 0) {
+                builder.instruction({ pc: 0, nextPc: 4 }, (body) => {
+                  body.writeState('acc', 1);
+                  body.store8('ram', 0, 0x55);
+                  body.writeIntent('out', body.combineIntents(body.resistor(body.pin('vdd'), 100)));
+                  body.elapse(10);
+                });
+              } else {
+                builder.instruction({ pc: 4, nextPc: 4 }, (body) => {
+                  body.writeState('acc', body.add(body.readState('acc', types.number), 10));
+                  body.elapse(10);
+                });
+              }
+              return builder.finish();
+            },
+          });
+          ctx.loadBytes('code', new Uint8Array(32));
+          ctrls.set(slot, dbg.getJitController('cpu'));
+          return { sync() {}, dispose() {} };
+        },
+      },
+      {
+        id: 'vdd',
+        model: vddIr,
+        create() {
+          return { sync() {}, dispose() {} };
+        },
+      },
+      {
+        id: 'ticker',
+        model: tickerIr,
+        create(ctx: DeviceContext) {
+          debugs.set('ticker', ctx.debug!);
+          return { sync() {}, dispose() {} };
+        },
+      },
+    ]);
+
+    const board = createBoard(
+      library,
+      {
+        instances: [
+          { id: 'mcu1', type: 'cpu' },
+          { id: 'mcu2', type: 'cpu' },
+          { id: 'vdd0', type: 'vdd' },
+          { id: 'tick0', type: 'ticker' },
+        ],
+        nets: [
+          {
+            id: 'net_vdd',
+            voltage: 5,
+            pins: [
+              { instance: 'vdd0', pin: 'v5' },
+              { instance: 'mcu1', pin: 'vdd' },
+              { instance: 'mcu2', pin: 'vdd' },
+            ],
+          },
+          { id: 'net_out1', pins: [{ instance: 'mcu1', pin: 'out' }] },
+          { id: 'net_out2', pins: [{ instance: 'mcu2', pin: 'out' }] },
+        ],
+      },
+      { execution: 'throughput', boardFusion: true },
+    );
+
+    const traps: BoardTrapEvent[] = [];
+    board.onDidTrap((trap) => traps.push(trap));
+
+    // Breakpoint at PC=4 on mcu1 only.
+    ctrls.get('mcu1')!.setBreakpoints(new Set([4]));
+    board.runUntil(50);
+
+    expect(board.time).toBe(50);
+    expect(traps).toEqual([
+      { instanceId: 'mcu1', entry: 'cpu', reason: 'breakpoint', pc: 4, time: 10 },
+    ]);
+    expect(ctrls.get('mcu1')!.halted).toBe(true);
+    expect(ctrls.get('mcu2')!.halted).toBe(false);
+    // mcu1 ran PC=0 (acc=1) then halted at PC=4 before PC=4's acc+=10.
+    expect(debugs.get('mcu1')!.readState('acc')).toBe(1);
+    expect(debugs.get('mcu1')!.readState('pc')).toBe(4);
+    // mcu2 and DDL ticker ran unimpeded through t=50 (mcu2: PC=0 + 4 rounds of PC=4 = 1 + 40 = 41).
+    expect(debugs.get('mcu2')!.readState('acc')).toBe(41);
+    expect(debugs.get('ticker')!.readState('tickCount')).toBe(6);
+    // mcu1 holds its last driven pin level while halted.
+    const samples = board.readPinSamples!();
+    expect(samples.find((s) => s.instanceId === 'mcu1' && s.pin === 'out')?.voltage).toBe(5);
+
+    // Resuming mcu1 at t=50 starts cleanly from t=50 (no catch-up).
+    traps.length = 0;
+    ctrls.get('mcu1')!.setBreakpoints(new Set());
+    ctrls.get('mcu1')!.resume();
+    board.runUntil(70);
+    expect(board.time).toBe(70);
+    expect(debugs.get('mcu1')!.readState('acc')).toBe(21);
+    expect(debugs.get('mcu2')!.readState('acc')).toBe(61);
+
+    // Chip-level resetInstance('mcu1') resets only mcu1 at t=70 while keeping mcu2 & ticker intact.
+    board.resetInstance('mcu1');
+    expect(board.time).toBe(70);
+    expect(debugs.get('mcu1')!.readState('pc')).toBe(0);
+    expect(debugs.get('mcu1')!.readState('acc')).toBe(0);
+    expect(Array.from(debugs.get('mcu1')!.readMemory('ram', 0, 1))).toEqual([0]);
+    expect(
+      board.readPinSamples!().find((s) => s.instanceId === 'mcu1' && s.pin === 'out')?.status,
+    ).toBe('floating');
+    expect(debugs.get('mcu2')!.readState('acc')).toBe(61);
+
+    // Re-halting new controller after chip reset holds mcu1 halted at reset PC=0 while board advances.
+    ctrls.get('mcu1')!.halt();
+    expect(ctrls.get('mcu1')!.halted).toBe(true);
+    board.runUntil(100);
+    expect(board.time).toBe(100);
+    expect(debugs.get('mcu1')!.readState('pc')).toBe(0);
+    expect(debugs.get('mcu1')!.readState('acc')).toBe(0);
+    expect(debugs.get('mcu2')!.readState('acc')).toBe(91);
+    expect(debugs.get('ticker')!.readState('tickCount')).toBe(11);
+
+    // Manual halt mid-elapse & resume past wakeDue preserves scheduler stability.
+    ctrls.get('mcu1')!.resume();
+    board.runUntil(105);
+    expect(board.time).toBe(105);
+    ctrls.get('mcu1')!.halt();
+    board.runUntil(120);
+    expect(board.time).toBe(120);
+    expect(debugs.get('mcu1')!.readState('acc')).toBe(1);
+    ctrls.get('mcu1')!.resume();
+    board.runUntil(140);
+    expect(debugs.get('mcu1')!.readState('acc')).toBe(21);
+    board.dispose();
   });
 });

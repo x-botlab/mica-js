@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { DeviceLock, UnifiedDeviceManifest } from '@mica-js/document/fused';
 import type { IFusedModelClient, IFusedInstancePresentation } from '../runtime/protocol';
 import type { IFusedRuntime } from '../runtime/host/types';
-import { HtmlViewError } from './protocol';
+import { HtmlViewError } from '../../workbench/html/protocol';
 import { createHtmlViewRuntimeSource, htmlViewDeviceDeclaration } from './source';
 
 const LOCK: DeviceLock = {

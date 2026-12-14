@@ -3,6 +3,7 @@ import { defineRpcService } from '@mica-js/core/rpc';
 import type { DeviceLock, PackageFile, Value } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
 import type {
+  DebugContinueEvent,
   DebugExecutionState,
   DebugResetOptions,
   DebugStepOptions,
@@ -72,6 +73,7 @@ export interface BackendStartRequest {
 export interface BackendStartResult {
   readonly bodyOrder: readonly Scene3DBodyRef[];
   readonly models: readonly BackendModelDescriptor[];
+  readonly debugTargets?: readonly DebugTargetDescriptor[];
   readonly initialFrame: PhysicsWorldPoseFrame;
   readonly capabilities?: BackendCapabilities;
 }
@@ -123,16 +125,16 @@ export interface IBackendSimService {
  * Optional machine-level debugging service aligned with RFC 0034 `IWorkbenchDebugService`.
  */
 export interface IBackendDebugService {
-  getTargets(): Promise<readonly DebugTargetDescriptor[]>;
+  getTargets(): readonly DebugTargetDescriptor[] | Promise<readonly DebugTargetDescriptor[]>;
   setBreakpoints(
     instanceId: string,
     breakpoints: readonly MachineBreakpoint[],
   ): Promise<readonly VerifiedBreakpoint[]>;
   setExceptionBreakpoints(instanceId: string, filters: readonly string[]): Promise<void>;
-  pause(): Promise<DebugStopEvent>;
-  continue(): Promise<void>;
+  pause(instanceId: string): Promise<DebugStopEvent>;
+  continue(instanceId: string): Promise<void>;
   stepInstruction(instanceId: string, options?: DebugStepOptions): Promise<DebugStepResult>;
-  reset(options?: DebugResetOptions): Promise<DebugStopEvent | undefined>;
+  reset(instanceId: string, options?: DebugResetOptions): Promise<DebugStopEvent | undefined>;
   getExecutionState(instanceId: string): Promise<DebugExecutionState>;
   readRegisters(instanceId: string, groupId?: string): Promise<Readonly<Record<string, number>>>;
   readMemory(
@@ -148,7 +150,7 @@ export interface IBackendDebugService {
   ): Promise<readonly DisassembledInstruction[]>;
   onDidChangeTargets(listener: (targets: readonly DebugTargetDescriptor[]) => void): () => void;
   onDidStop(listener: (event: DebugStopEvent) => void): () => void;
-  onDidContinue(listener: (event: { readonly simTime: TimePs }) => void): () => void;
+  onDidContinue(listener: (event: DebugContinueEvent) => void): () => void;
 }
 
 export const backendHostService = defineRpcService<IBackendHostService>('mica.backend.host.v1');

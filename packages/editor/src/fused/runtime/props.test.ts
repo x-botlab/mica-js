@@ -20,7 +20,7 @@ import type {
   FusedResolvedPresentationProps,
   IFusedFirmwareSnapshot,
 } from './protocol';
-import { startFusedSimulationGuest } from './simulation/guest';
+import { startFusedSimulationGuest } from '../../workbench/runtime/simulation/guest';
 
 const DEVICE = 'test:asset';
 const INSTANCE_ID = '11111111-1111-4111-8111-111111111111';

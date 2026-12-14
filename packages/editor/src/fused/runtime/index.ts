@@ -47,11 +47,11 @@ export type {
   IFusedObservabilityOptions,
   IFusedStartupSample,
   IFusedStartupSummary,
-} from './observability';
+} from '../../workbench/runtime/observability';
 export { createFusedDisplay } from './host/display';
 export type { IFusedDisplayHost, IFusedDisplayHostOptions } from './host/display';
-export { createHostModelRouter } from './host/model';
-export type { IFusedHostModelRouter } from './host/model';
+export { createHostModelRouter } from '../../workbench/runtime/host/model';
+export type { IFusedHostModelRouter } from '../../workbench/runtime/host/model';
 export type {
   IFusedDisplay,
   IFusedDisplayPrepareInput,
@@ -62,8 +62,11 @@ export type {
   IFusedWorkerOptions,
 } from './host/types';
 
-export { startFusedSimulationGuest } from './simulation/guest';
-export type { IFusedSimulationGuest, IFusedSimulationGuestOptions } from './simulation/guest';
+export { startFusedSimulationGuest } from '../../workbench/runtime/simulation/guest';
+export type {
+  IFusedSimulationGuest,
+  IFusedSimulationGuestOptions,
+} from '../../workbench/runtime/simulation/guest';
 export { startFusedDisplayGuest } from './display/guest';
 export type { IFusedDisplayGuest, IFusedDisplayGuestOptions } from './display/guest';
 export { createViewSession } from './display/view';
@@ -73,9 +76,12 @@ export type {
   IFusedViewSession,
   IFusedViewSessionOptions,
 } from './display/view';
-export { createModelEventRouter, channelKey } from './model-events';
-export type { IFusedModelEventChannel, IFusedModelEventRouter } from './model-events';
-export { createHostPackageGateway, packageLockKey } from './packages';
+export { createModelEventRouter, channelKey } from '../../workbench/runtime/model-events';
+export type {
+  IFusedModelEventChannel,
+  IFusedModelEventRouter,
+} from '../../workbench/runtime/model-events';
+export { createHostPackageGateway, packageLockKey } from '../../workbench/runtime/packages';
 
 export {
   FUSED_WIRE_FAILURE,

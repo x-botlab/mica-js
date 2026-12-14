@@ -7,7 +7,7 @@ import type {
   PropertyValue,
   Point2D,
 } from '@mica-js/document/fused';
-import type { IHtmlViewHost } from '../html';
+import type { IHtmlViewHost } from '../../workbench/html';
 import type {
   IWorkbench,
   IWorkbenchDiagnostic,

@@ -1434,7 +1434,7 @@ device P2Arena() {
         backendId: 'web-mujoco',
         backendVersion: '0.1.2',
         parallelPartitions: false,
-        debug: false,
+        debug: true,
         hardwareBridge: false,
         maxTimeScale: 4,
       });

@@ -125,4 +125,18 @@ describe('CBOR RFC 8949 + RFC 8746 codec', () => {
     withTrailing[valid.byteLength] = 0x00;
     expect(() => decodeCbor(withTrailing)).toThrow(RangeError);
   });
+
+  it('decodes pooled Node Buffers with non-zero byteOffset into plain Uint8Array and TypedArrays', () => {
+    const payload = {
+      bytes: new Uint8Array([1, 2, 3, 4]),
+      poses: new Float32Array([1.5, -2.25, 34]),
+    };
+    const buf = Buffer.from(encodeCbor(payload));
+    const decoded = decodeCbor(buf) as typeof payload;
+    expect(decoded.bytes).toBeInstanceOf(Uint8Array);
+    expect(Buffer.isBuffer(decoded.bytes)).toBe(false);
+    expect(Array.from(decoded.bytes)).toEqual([1, 2, 3, 4]);
+    expect(decoded.poses).toBeInstanceOf(Float32Array);
+    expect(Array.from(decoded.poses)).toEqual([1.5, -2.25, 34]);
+  });
 });

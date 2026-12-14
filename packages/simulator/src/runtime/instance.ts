@@ -76,6 +76,21 @@ import type {
 } from '../types';
 import { prepareJitAot, registerJitTemplates, type JitTemplateDecoder } from '../types';
 
+/** Canonicalize NaN to portable positive quiet NaN (0x7fc00000) for binary32 memory stores. */
+function writeFloat32Le(view: DataView, at: number, value: number): void {
+  if (value === value) view.setFloat32(at, value, true);
+  else view.setUint32(at, 0x7fc00000, true);
+}
+
+/** Canonicalize NaN to portable positive quiet NaN (0x7ff80000_00000000) for binary64 memory stores. */
+function writeFloat64Le(view: DataView, at: number, value: number): void {
+  if (value === value) view.setFloat64(at, value, true);
+  else {
+    view.setUint32(at, 0, true);
+    view.setUint32(at + 4, 0x7ff80000, true);
+  }
+}
+
 /** Shared empty handle for immutable resources resolved via direct binding (`const`/`property`). */
 const EMPTY_HANDLE: ResourceHandle = Object.freeze({});
 
@@ -86,6 +101,12 @@ export interface InstanceBoard {
   readonly current: Instance | undefined;
   /** Effective batch admission: option enabled and execution mode is throughput. */
   readonly batchExecution: boolean;
+  /** Effective board fusion admission; true in throughput mode unless opted out or blocked by hooks. */
+  readonly boardFusion: boolean;
+  /** Opt-in shared Wasm basic-block JIT backing & runtime; false in precise mode. */
+  readonly wasmBlockJit: boolean;
+  /** Opt-in Wasm basic-block self-loop codegen; false in precise mode. */
+  readonly wasmBlockSelfLoop: boolean;
   recordBatch(kind: BatchKind, stage: BatchStage): void;
   declineBatch(kind: BatchKind, reason: BatchDecline): undefined;
   /** Monotonic count of resource-version mutations on the whole board. */
@@ -105,6 +126,8 @@ export interface InstanceBoard {
   /** Admission for idle debug state/memory inspection on ready or faulted boards. */
   assertDebugInspectAllowed(instance?: Instance): void;
   queueJit(jit: Jit): void;
+  scheduleJitWake(jit: Jit, due: number): void;
+  bumpWaiterEpoch(): void;
   error(
     code: RuntimeDiagnosticCode,
     message: string,
@@ -325,7 +348,7 @@ export class Instance {
   >;
   readonly memories = new Map<string, Uint8Array>();
   private readonly memoryViews = new Map<string, DataView>();
-  private readonly memorySizes = new Map<string, number>();
+  readonly memorySizes = new Map<string, number>();
   readonly pins = new Map<string, ElectricalPin>();
   readonly channels = new Map<string, Channel>();
   readonly notificationInputs = new Set<string>();
@@ -379,6 +402,8 @@ export class Instance {
     { first: Map<ResourceSlot, number>; second: Map<ResourceSlot, number>; alternate: boolean }
   >();
   readonly evaluating = new Set<string>();
+  readonly initialSeed: number;
+  readonly initialRandomOverride: readonly number[] | undefined;
   readonly random: Uint32Array;
   readonly host: ExecutionHost;
   readonly context: DeviceContext;
@@ -393,6 +418,8 @@ export class Instance {
     seed: number,
     override?: readonly number[],
   ) {
+    this.initialSeed = seed;
+    this.initialRandomOverride = override === undefined ? undefined : [...override];
     for (const declaration of entry.model.declarations) {
       if ('name' in declaration) this.declarations.set(declaration.name, declaration);
       if (
@@ -437,23 +464,44 @@ export class Instance {
       memoryLength: (memory) => this.memory(memory).length,
       load: (kind, memory, offset) => {
         const plan = this.memoryPlan(memory);
-        const size = kind.startsWith('load8') ? 1 : kind.startsWith('load16') ? 2 : 4;
+        const size = kind.startsWith('load8')
+          ? 1
+          : kind.startsWith('load16')
+            ? 2
+            : kind === 'loadF64le'
+              ? 8
+              : 4;
         const at = range(plan.bytes, offset, size);
         const dependencies = this.dependencies();
         if (dependencies) dependencies.set(plan.slot, plan.slot.version);
         if (size === 1) return plan.bytes[at]!;
+        if (kind === 'loadF32le') return plan.view.getFloat32(at, true);
+        if (kind === 'loadF64le') return plan.view.getFloat64(at, true);
         return size === 2
           ? plan.view.getUint16(at, kind.endsWith('le'))
           : plan.view.getUint32(at, kind.endsWith('le'));
       },
       store: (kind, memory, offset, value) => {
         const plan = this.memoryPlan(memory);
-        const size = kind.startsWith('store8') ? 1 : kind.startsWith('store16') ? 2 : 4;
+        const isFloat = kind === 'storeF32le' || kind === 'storeF64le';
+        const size = kind.startsWith('store8')
+          ? 1
+          : kind.startsWith('store16')
+            ? 2
+            : kind === 'storeF64le'
+              ? 8
+              : 4;
         const at = range(plan.bytes, offset, size);
-        const n = integer(value, 'stored value');
-        if (size === 1) plan.bytes[at] = n;
-        else if (size === 2) plan.view.setUint16(at, n, kind.endsWith('le'));
-        else plan.view.setUint32(at, n, kind.endsWith('le'));
+        if (isFloat) {
+          if (typeof value !== 'number') throw new TypeError('stored value must be a number');
+          if (kind === 'storeF32le') writeFloat32Le(plan.view, at, value);
+          else writeFloat64Le(plan.view, at, value);
+        } else {
+          const n = integer(value, 'stored value');
+          if (size === 1) plan.bytes[at] = n;
+          else if (size === 2) plan.view.setUint16(at, n, kind.endsWith('le'));
+          else plan.view.setUint32(at, n, kind.endsWith('le'));
+        }
         this.memoryChangedPlan(plan, at, size);
       },
       copyBytes: (memory, offset, length) => {
@@ -1493,6 +1541,10 @@ export class Instance {
           : range(bytes, offset, size);
       const checkStored = (value: unknown): number =>
         typeof value === 'number' && (value | 0) === value ? value : integer(value, 'stored value');
+      const checkFloatStored = (value: unknown): number => {
+        if (typeof value !== 'number') throw new TypeError('stored value must be a number');
+        return value;
+      };
       const trackRead = (): void => {
         if (depStack.length !== 0) depStack[depStack.length - 1]!.set(slot, slot.version);
       };
@@ -1535,6 +1587,16 @@ export class Instance {
           trackRead();
           return view.getUint32(at, false);
         },
+        loadF32le: (offset: unknown) => {
+          const at = checkOffset(offset, 4);
+          trackRead();
+          return view.getFloat32(at, true);
+        },
+        loadF64le: (offset: unknown) => {
+          const at = checkOffset(offset, 8);
+          trackRead();
+          return view.getFloat64(at, true);
+        },
         store8: (offset: unknown, value: unknown) => {
           const at = checkOffset(offset, 1);
           bytes[at] = checkStored(value);
@@ -1559,6 +1621,16 @@ export class Instance {
           const at = checkOffset(offset, 4);
           view.setUint32(at, checkStored(value), false);
           notifyWrite(at, 4);
+        },
+        storeF32le: (offset: unknown, value: unknown) => {
+          const at = checkOffset(offset, 4);
+          writeFloat32Le(view, at, checkFloatStored(value));
+          notifyWrite(at, 4);
+        },
+        storeF64le: (offset: unknown, value: unknown) => {
+          const at = checkOffset(offset, 8);
+          writeFloat64Le(view, at, checkFloatStored(value));
+          notifyWrite(at, 8);
         },
         length: () => len,
         copy: (offset: unknown, length: unknown) => {
@@ -1589,17 +1661,36 @@ export class Instance {
       else current.view.setUint32(at, n, little);
       this.memoryChangedSlot(name, current.slot, at, size);
     };
+    const readFloat = (size: 4 | 8, offset: unknown): number => {
+      const current = resolve();
+      const at = range(current.bytes, offset, size);
+      const dependencies = this.dependencies();
+      if (dependencies) dependencies.set(current.slot, current.slot.version);
+      return size === 4 ? current.view.getFloat32(at, true) : current.view.getFloat64(at, true);
+    };
+    const writeFloat = (size: 4 | 8, offset: unknown, value: unknown): void => {
+      const current = resolve();
+      const at = range(current.bytes, offset, size);
+      if (typeof value !== 'number') throw new TypeError('stored value must be a number');
+      if (size === 4) writeFloat32Le(current.view, at, value);
+      else writeFloat64Le(current.view, at, value);
+      this.memoryChangedSlot(name, current.slot, at, size);
+    };
     return Object.freeze({
       load8: (offset: unknown) => read(1, false, offset),
       load16le: (offset: unknown) => read(2, true, offset),
       load16be: (offset: unknown) => read(2, false, offset),
       load32le: (offset: unknown) => read(4, true, offset),
       load32be: (offset: unknown) => read(4, false, offset),
+      loadF32le: (offset: unknown) => readFloat(4, offset),
+      loadF64le: (offset: unknown) => readFloat(8, offset),
       store8: (offset: unknown, value: unknown) => write(1, false, offset, value),
       store16le: (offset: unknown, value: unknown) => write(2, true, offset, value),
       store16be: (offset: unknown, value: unknown) => write(2, false, offset, value),
       store32le: (offset: unknown, value: unknown) => write(4, true, offset, value),
       store32be: (offset: unknown, value: unknown) => write(4, false, offset, value),
+      storeF32le: (offset: unknown, value: unknown) => writeFloat(4, offset, value),
+      storeF64le: (offset: unknown, value: unknown) => writeFloat(8, offset, value),
       length: () => this.memory(name).length,
       copy: (offset: unknown, length: unknown) => {
         this.track(this.memoryResources, name);
@@ -1745,11 +1836,11 @@ export class Instance {
       if (!step.done) throw new TypeError('Creation assertion suspended');
     }
   }
-  allocate(): void {
+  allocate(prebuiltMemories?: ReadonlyMap<string, Uint8Array>): void {
     for (const [name, length] of this.memorySizes) {
-      const bytes = new Uint8Array(length);
+      const bytes = prebuiltMemories?.get(name) ?? new Uint8Array(length);
       this.memories.set(name, bytes);
-      this.memoryViews.set(name, new DataView(bytes.buffer));
+      this.memoryViews.set(name, new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength));
     }
     this.memorySizes.clear();
   }
@@ -2123,6 +2214,7 @@ export class Instance {
       'shareDirectArtifacts',
       'translationIdentity',
       'directTier',
+      'wasmBlocks',
       'debug',
       'translate',
     ]);
@@ -2138,6 +2230,15 @@ export class Instance {
       typeof options.translate !== 'function'
     )
       throw this.board.error('INVALID_BINDING', 'Invalid JIT binding', this);
+    if (Object.hasOwn(options, 'wasmBlocks') && options.wasmBlocks !== undefined) {
+      if (
+        typeof options.wasmBlocks !== 'object' ||
+        options.wasmBlocks === null ||
+        typeof options.wasmBlocks.translateBlock !== 'function' ||
+        !Array.isArray(options.wasmBlocks.cores)
+      )
+        throw this.board.error('INVALID_BINDING', 'Invalid wasmBlocks provider', this);
+    }
     if (Object.hasOwn(options, 'debug')) {
       dataObject(options.debug, ['isGuestPc']);
       if (
@@ -2247,7 +2348,7 @@ export class Instance {
         return fn ? body(fn.body)(host, args) : this.invoke(name, args, host);
       },
       debugTrap: (filter, reason, detail, pc) => {
-        handleJitDebugTrap(jitRef.current!, filter, reason, detail, pc);
+        handleJitDebugTrap(this.board, jitRef.current!, filter, reason, detail, pc);
       },
     };
     const directTiming = Object.hasOwn(options, 'directTiming')
@@ -2334,6 +2435,8 @@ export class Instance {
       active: true,
       stopped: false,
       queued: false,
+      wakeToken: 0,
+      wakeDue: undefined,
       execution: undefined,
       genericInstruction: undefined,
     };
@@ -2425,6 +2528,51 @@ export class Instance {
     if (bytes.length) {
       memory.set(bytes.slice(), at);
       this.memoryChanged(name, at, bytes.length);
+    }
+  }
+  resetInPlace(): void {
+    this.derived.clear();
+    this.derivedName = undefined;
+    this.derivedEntry = undefined;
+    this.derivedBuffers.clear();
+    this.resistorIntents.clear();
+    // Bump instead of resetting so any translation cached against an older version is never reused.
+    for (const box of this.codeVersionBoxes.values()) box.value++;
+    this.notificationInputs.clear();
+    for (const key of this.notificationOutputs.keys()) this.notificationOutputs.set(key, null);
+    for (const channel of this.channels.values()) {
+      channel.incoming.clear();
+      channel.pending.clear();
+      channel.outgoing.clear();
+      channel.receiver = undefined;
+    }
+    this.random.set(randomState(this.initialSeed, this.id, this.initialRandomOverride));
+    this.processBatchRegistrations?.clear();
+    for (const declaration of this.entry.model.declarations) {
+      if (declaration.kind === 'state') {
+        this.states.set(declaration.name, snapshot(computation(declaration.initial, this.host)));
+        this.board.invalidate(this.stateResources.get(declaration.name)!);
+      } else if (declaration.kind === 'pin') {
+        const pin = this.pins.get(declaration.name)!;
+        pin.intent = declaration.initial
+          ? (computation(declaration.initial, this.host) as readonly ResistorBranch[])
+          : [];
+      }
+    }
+    for (const [name, bytes] of this.memories) {
+      bytes.fill(0);
+      this.board.invalidate(this.memoryResources.get(name)!);
+    }
+    for (const process of this.processes) {
+      process.state = 'idle';
+      process.pending = false;
+      process.execution = undefined;
+      process.frame = undefined;
+      process.resumeValue = undefined;
+      process.batch = undefined;
+    }
+    for (const reaction of this.reactions) {
+      reaction.frame = undefined;
     }
   }
   source(path: readonly string[]): unknown {

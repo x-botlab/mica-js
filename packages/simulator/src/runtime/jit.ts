@@ -20,6 +20,7 @@ import {
   waitForPolling,
 } from './jit/polling';
 import { runTemplateSequence } from './jit/templates';
+import { runWasmBlock } from './jit/wasm-bb';
 import { DebugSkipInstruction, DebugTrapInterrupt, beforeJitInstructionDebug } from './jit/debug';
 export {
   type BoundarySource,
@@ -109,7 +110,8 @@ function retryDirectAfterAssembly(board: JitRuntimeHost, jit: Jit, progressed: b
 
 export function runJit(board: JitRuntimeHost, jit: Jit): void {
   jit.queued = false;
-  if (!jit.active || jit.stopped) return;
+  if (!jit.active || jit.stopped || jit.debug.halted) return;
+  jit.wakeDue = undefined;
   board.current = jit.instance;
   const reservation = jit.pollingReservation;
   if (reservation !== undefined) {
@@ -168,7 +170,14 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
       // hook even though the entry metadata was already checked at the top of this turn.
       ensureMetadataForPc(board, jit, pc);
     }
-    if (jit.debug.active) beforeJitInstructionDebug(board, jit, pc);
+    if (jit.debug.active) {
+      const trap = beforeJitInstructionDebug(board, jit, pc);
+      if (trap !== undefined) {
+        board.boundary('runJit');
+        board.recordTrap(trap);
+        return;
+      }
+    }
     if (board.execution === 'throughput') {
       const declaration = effectivePolling(jit).get(pc);
       const checkpoints = declaration?.wait?.checkpoints;
@@ -217,7 +226,19 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
         } else if (declaration.consume) jit.instance.syncCall(declaration.consume);
       }
       if (!jit.debug.active && !hookPending && runTemplateSequence(board, jit, pc)) return;
+      let skipDirectForBoundary = false;
       if (
+        !jit.debug.active &&
+        !hookPending &&
+        board.wasmBlockJit &&
+        jit.options.wasmBlocks !== undefined
+      ) {
+        const wasmOutcome = runWasmBlock(board, jit, pc);
+        if (wasmOutcome === 'ran') return;
+        if (wasmOutcome === 'deadline-straddle') skipDirectForBoundary = true;
+      }
+      if (
+        !skipDirectForBoundary &&
         !hookPending &&
         board.jits.length === 1 &&
         (!board.batchExecution || jit.cache.get(pc)?.batch === undefined)
@@ -305,8 +326,8 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
       if (jit.options.directTier !== undefined) jit.genericInstruction = undefined;
       jit.instance.host.write(jit.options.pc, cause.trap.pc);
       board.boundary('runJit');
-      board.queueJit(jit);
-      throw cause;
+      board.recordTrap(cause.trap);
+      return;
     }
     if (cause instanceof DebugSkipInstruction) {
       jit.execution = undefined;

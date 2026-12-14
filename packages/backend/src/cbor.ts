@@ -290,7 +290,9 @@ class ByteReader {
 
   readBytesCopy(len: number): Uint8Array {
     this.need(len);
-    const copy = this.bytes.slice(this.offset, this.offset + len);
+    // Allocate a plain Uint8Array copy because Node Buffers override `.slice()` with a non-copying view.
+    const copy = new Uint8Array(len);
+    copy.set(this.bytes.subarray(this.offset, this.offset + len));
     this.offset += len;
     return copy;
   }
@@ -338,7 +340,10 @@ function decodeTaggedTypedArray(tag: number, inner: unknown): unknown {
     throw new TypeError(`CBOR tag ${tag} expects a byte string payload`);
   }
   // Ensure fresh aligned ArrayBuffer for multi-byte views.
-  const aligned = inner.byteOffset === 0 ? inner.buffer : inner.slice().buffer;
+  const aligned =
+    inner.byteOffset === 0 && inner.byteLength === inner.buffer.byteLength
+      ? inner.buffer
+      : Uint8Array.from(inner).buffer;
   const byteLength = inner.byteLength;
   switch (tag) {
     case TAG_UINT8_ARRAY:

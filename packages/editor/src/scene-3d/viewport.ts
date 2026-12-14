@@ -2,6 +2,7 @@ import {
   ArrowHelper,
   Box3,
   Box3Helper,
+  CanvasTexture,
   DoubleSide,
   Group,
   MOUSE,
@@ -15,6 +16,8 @@ import {
   RingGeometry,
   Scene,
   Sphere,
+  Sprite,
+  SpriteMaterial,
   Vector2,
   Vector3,
   WebGLRenderer,
@@ -153,6 +156,40 @@ export function createViewport(
   const uprightBox = new Box3Helper(new Box3(), 0x4ade80);
   const uprightArrow = new ArrowHelper(new Vector3(0, 1, 0), undefined, 32, 0x4ade80, 10, 7);
   scene.add(uprightBox, uprightArrow);
+  let haltedInstanceIds: ReadonlySet<string> = new Set();
+  const haltedMarkers: Array<{ readonly box: Box3Helper; readonly sprite: Sprite }> = [];
+  let haltedSpriteTexture: CanvasTexture | undefined;
+  let haltedSpriteMaterial: SpriteMaterial | undefined;
+  function getHaltedSpriteMaterial(): SpriteMaterial {
+    if (haltedSpriteMaterial !== undefined) return haltedSpriteMaterial;
+    if (typeof document !== 'undefined') {
+      const badgeCanvas = document.createElement('canvas');
+      badgeCanvas.width = 64;
+      badgeCanvas.height = 64;
+      const ctx = badgeCanvas.getContext('2d');
+      if (ctx !== null) {
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(32, 32, 26, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#111827';
+        ctx.fillRect(21, 18, 8, 28);
+        ctx.fillRect(35, 18, 8, 28);
+        haltedSpriteTexture = new CanvasTexture(badgeCanvas);
+      }
+    }
+    haltedSpriteMaterial = new SpriteMaterial({
+      ...(haltedSpriteTexture === undefined ? { color: 0xf59e0b } : { map: haltedSpriteTexture }),
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    });
+    return haltedSpriteMaterial;
+  }
+  function setHaltedInstances(ids: ReadonlySet<string>) {
+    haltedInstanceIds = ids;
+    invalidate();
+  }
   const wiring = new WiringLayer(invalidate);
   scene.add(wiring.root);
   const pathsLayer = new ScenePathsLayer();
@@ -397,6 +434,39 @@ export function createViewport(
     if (uprightBox.visible) {
       uprightBox.box.getCenter(uprightArrow.position);
       uprightArrow.position.y = uprightBox.box.max.y;
+    }
+    let haltedMarkerIndex = 0;
+    if (displayed !== undefined && haltedInstanceIds.size > 0) {
+      const spriteMaterial = getHaltedSpriteMaterial();
+      for (const instanceId of haltedInstanceIds) {
+        let marker = haltedMarkers[haltedMarkerIndex];
+        if (marker === undefined) {
+          const box = new Box3Helper(new Box3(), 0xf59e0b);
+          const sprite = new Sprite(spriteMaterial);
+          sprite.frustumCulled = false;
+          sprite.renderOrder = 6;
+          scene.add(box, sprite);
+          marker = { box, sprite };
+          haltedMarkers.push(marker);
+        }
+        const empty = displayed.instanceBoundingBox(instanceId, marker.box.box, true).isEmpty();
+        marker.box.visible = !empty;
+        marker.sprite.visible = !empty;
+        if (!empty) {
+          const size = new Vector3();
+          marker.box.box.getCenter(marker.sprite.position);
+          marker.box.box.getSize(size);
+          marker.sprite.position.y = marker.box.box.max.y + 12;
+          const badgeSize = Math.max(12, Math.min(26, Math.max(size.x, size.z) * 0.25));
+          marker.sprite.scale.set(badgeSize, badgeSize, 1);
+          haltedMarkerIndex += 1;
+        }
+      }
+    }
+    for (let i = haltedMarkerIndex; i < haltedMarkers.length; i += 1) {
+      const marker = haltedMarkers[i]!;
+      marker.box.visible = false;
+      marker.sprite.visible = false;
     }
     if (ghost !== undefined) updatePlacement();
     if (wrenchDrag?.gesture.moved) {
@@ -1873,6 +1943,7 @@ export function createViewport(
     setRunInteraction,
     setProbeMode,
     setElectricalOverlay,
+    setHaltedInstances,
     setControlsEnabled,
     setGround,
     setFloorY,
@@ -1909,6 +1980,14 @@ export function createViewport(
       highlight.dispose();
       uprightBox.dispose();
       uprightArrow.dispose();
+      for (const marker of haltedMarkers) {
+        marker.box.removeFromParent();
+        marker.sprite.removeFromParent();
+        marker.box.dispose();
+      }
+      haltedMarkers.length = 0;
+      haltedSpriteMaterial?.dispose();
+      haltedSpriteTexture?.dispose();
       wrenchArrow.dispose();
       snapRing.geometry.dispose();
       snapRing.material.dispose();

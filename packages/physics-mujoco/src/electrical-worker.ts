@@ -3,6 +3,9 @@ import { createRpc, defineRpcService, type RpcPort } from '@mica-js/core/rpc';
 import type { FusedDocument, Value } from '@mica-js/document/fused';
 import {
   createHeadlessRuntime,
+  type DebugContinueEvent,
+  type DebugStopEvent,
+  type DebugTargetDescriptor,
   type HeadlessRuntimeOptions,
   type RuntimeDiagnostic,
   type RuntimeModelEvent,
@@ -13,8 +16,13 @@ import {
   type PhysicsWorld,
   type View3DPlacement,
 } from '@mica-js/sdk/view3d';
+import { transferDebugResult, wrapDebugRpcCall } from './debug-wire.js';
 import { addImuNoise, createNormalSampler, hashSeed } from './sensor-noise.js';
-import { scene3dPackageHostService, type Scene3DWorkerModelDescriptor } from './worker-protocol.js';
+import {
+  scene3dDebugService,
+  scene3dPackageHostService,
+  type Scene3DWorkerModelDescriptor,
+} from './worker-protocol.js';
 
 type SensorKind = 'readImu' | 'readEncoder' | 'readSampleRay' | 'readContact';
 type SensorFrame = { readonly [K in SensorKind]: ReadonlyMap<string, ReturnType<PhysicsWorld[K]>> };
@@ -39,8 +47,13 @@ export interface ElectricalWorkerStart {
   readonly batchExecution: HeadlessRuntimeOptions['batchExecution'];
 }
 
+export interface ElectricalWorkerStartResult {
+  readonly models: readonly Scene3DWorkerModelDescriptor[];
+  readonly debugTargets: readonly DebugTargetDescriptor[];
+}
+
 interface ElectricalService {
-  start(request: ElectricalWorkerStart): Promise<readonly Scene3DWorkerModelDescriptor[]>;
+  start(request: ElectricalWorkerStart): Promise<ElectricalWorkerStartResult>;
   advance(by: HeadlessRuntimeOptions['step']): Promise<Commands>;
   feedback(sensors: SensorFrame, probe: boolean): Promise<ElectricalResult>;
   readPins(): readonly RuntimePinSample[];
@@ -98,7 +111,11 @@ export function connectElectricalWorker(
   const host = packageProxy(rpc);
   const diagnostics = new Emitter<RuntimeDiagnostic>();
   const events = new Emitter<RuntimeModelEvent>();
+  const debugTargets = new Emitter<readonly DebugTargetDescriptor[]>();
+  const debugStops = new Emitter<DebugStopEvent>();
+  const debugContinues = new Emitter<DebugContinueEvent>();
   let runtime: Awaited<ReturnType<typeof createHeadlessRuntime>> | undefined;
+  let debugSubs: Array<{ dispose(): void }> = [];
   let sensors: SensorFrame;
   let pending: (() => Promise<void>) | undefined;
   let advancing: Promise<Commands> | undefined;
@@ -184,6 +201,7 @@ export function connectElectricalWorker(
         ...resources(host, request),
         document: request.document,
         step: request.step,
+        isExternallyRunning: () => true,
         ...(request.batchExecution === undefined ? {} : { batchExecution: request.batchExecution }),
         ...(request.binaryOverrides === undefined
           ? {}
@@ -198,14 +216,23 @@ export function connectElectricalWorker(
         onDiagnostic: (event) => diagnostics.fire(event),
         onModelEvent: (event) => events.fire(event),
       });
-      return request.document.instances.map(({ id }) => {
-        const model = current().getModel(id);
-        return {
-          instanceId: id,
-          methods: Object.keys(model.methods),
-          events: Object.keys(model.events),
-        };
-      });
+      for (const sub of debugSubs.splice(0)) sub.dispose();
+      debugSubs = [
+        runtime.debug.onDidChangeTargets((targets) => debugTargets.fire(targets)),
+        runtime.debug.onDidStop((stop) => debugStops.fire(stop)),
+        runtime.debug.onDidContinue((cont) => debugContinues.fire(cont)),
+      ];
+      return {
+        models: request.document.instances.map(({ id }) => {
+          const model = current().getModel(id);
+          return {
+            instanceId: id,
+            methods: Object.keys(model.methods),
+            events: Object.keys(model.events),
+          };
+        }),
+        debugTargets: runtime.debug.getTargets(),
+      };
     },
     async advance(by) {
       if (advancing !== undefined || pending !== undefined) {
@@ -242,6 +269,7 @@ export function connectElectricalWorker(
       await current().reset();
     },
     async dispose() {
+      for (const sub of debugSubs.splice(0)) sub.dispose();
       await runtime?.dispose();
       runtime = undefined;
     },
@@ -254,11 +282,55 @@ export function connectElectricalWorker(
       return () => subscription.dispose();
     },
   });
+  const debugRegistration = rpc.register(
+    scene3dDebugService,
+    {
+      getTargets: () => runtime?.debug.getTargets() ?? [],
+      setBreakpoints: (instanceId, breakpoints) =>
+        wrapDebugRpcCall(() => current().debug.setBreakpoints(instanceId, breakpoints)),
+      setExceptionBreakpoints: (instanceId, filters) =>
+        wrapDebugRpcCall(() => current().debug.setExceptionBreakpoints(instanceId, filters)),
+      pause: (instanceId) => wrapDebugRpcCall(() => current().debug.pause(instanceId)),
+      continue: (instanceId) => wrapDebugRpcCall(() => current().debug.continue(instanceId)),
+      stepInstruction: (instanceId, options) =>
+        wrapDebugRpcCall(() => current().debug.stepInstruction(instanceId, options)),
+      reset: (instanceId, options) =>
+        wrapDebugRpcCall(() => current().debug.reset(instanceId, options)),
+      getExecutionState: (instanceId) =>
+        wrapDebugRpcCall(() => current().debug.getExecutionState(instanceId)),
+      readRegisters: (instanceId, groupId) =>
+        wrapDebugRpcCall(() => current().debug.readRegisters(instanceId, groupId)),
+      readMemory: (instanceId, addressSpace, address, length) =>
+        wrapDebugRpcCall(() =>
+          current().debug.readMemory(instanceId, addressSpace, address, length),
+        ),
+      disassemble: (instanceId, address, count) =>
+        wrapDebugRpcCall(() => current().debug.disassemble(instanceId, address, count)),
+      onDidChangeTargets(listener) {
+        const sub = debugTargets.event(listener);
+        return () => sub.dispose();
+      },
+      onDidStop(listener) {
+        const sub = debugStops.event(listener);
+        return () => sub.dispose();
+      },
+      onDidContinue(listener) {
+        const sub = debugContinues.event(listener);
+        return () => sub.dispose();
+      },
+    },
+    { transfer: transferDebugResult },
+  );
   return () => {
+    for (const sub of debugSubs.splice(0)) sub.dispose();
     registration.dispose();
+    debugRegistration.dispose();
     rpc.dispose();
     diagnostics.dispose();
     events.dispose();
+    debugTargets.dispose();
+    debugStops.dispose();
+    debugContinues.dispose();
   };
 }
 

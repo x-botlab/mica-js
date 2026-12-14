@@ -7,6 +7,7 @@ import {
   type ResolvedScene3DGroundTexture,
   type Scene3DDocument,
 } from '@mica-js/document/scene-3d';
+import type { IWorkbenchDebugService } from '../fused/debug.js';
 import type { RuntimeModelClient } from '../fused/models.js';
 import type { ProgramSources } from '../fused/program.js';
 import type { DiskReader, DiskWriter, ResourceResolver } from '../fused/properties.js';
@@ -83,10 +84,12 @@ export interface Scene3DCoSimulationOptions {
   readonly onModelEvent?: HeadlessRuntimeOptions['onModelEvent'];
   readonly onDiagnostic?: HeadlessRuntimeOptions['onDiagnostic'];
   readonly batchExecution?: boolean;
+  readonly isExternallyRunning?: (() => boolean) | undefined;
 }
 
 export interface Scene3DCoSimulation<R = HeadlessRuntime> {
   readonly runtime: R;
+  readonly debug: IWorkbenchDebugService;
   readonly stepMs: number;
   readonly world: PhysicsWorld;
   readonly bodyOrder: readonly Scene3DBodyRef[];
@@ -132,7 +135,7 @@ function resolveBodyOrder(
 
 type ElectricalCoordinator = Pick<
   HeadlessRuntime,
-  'onDidReportDiagnostic' | 'getModel' | 'readPinSamples' | 'step' | 'reset' | 'dispose'
+  'debug' | 'onDidReportDiagnostic' | 'getModel' | 'readPinSamples' | 'step' | 'reset' | 'dispose'
 > & { refreshPins(): Promise<void> };
 
 export function resolveScene3DCoSimulationConfig(physics: Scene3DDocument['physics']) {
@@ -316,6 +319,9 @@ export async function createScene3DCoSimulation<R extends ElectricalCoordinator>
         ...(options.onModelEvent === undefined ? {} : { onModelEvent: options.onModelEvent }),
         ...(options.onDiagnostic === undefined ? {} : { onDiagnostic: options.onDiagnostic }),
         ...(options.batchExecution === undefined ? {} : { batchExecution: options.batchExecution }),
+        ...(options.isExternallyRunning === undefined
+          ? {}
+          : { isExternallyRunning: options.isExternallyRunning }),
         physics: {
           getBridge(instanceId) {
             const placement = placements.get(instanceId);
@@ -460,6 +466,7 @@ export async function createScene3DCoSimulation<R extends ElectricalCoordinator>
 
     return {
       runtime,
+      debug: parallel !== undefined ? parallel.debug : (runtime as HeadlessRuntime).debug,
       stepMs: config.stepMs,
       world,
       bodyOrder,

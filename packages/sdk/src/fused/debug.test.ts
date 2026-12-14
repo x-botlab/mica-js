@@ -15,6 +15,7 @@ import {
   FusedRuntimeError,
   createHeadlessRuntime,
   type CompositeBoardDefinition,
+  type DebugContinueEvent,
   type DebugStopEvent,
   type DebugTargetDescriptor,
   type RegisterGroupDescriptor,
@@ -24,6 +25,7 @@ const MCU_ID = 'test:debug-mcu';
 const NO_CAP_MCU_ID = 'test:nocap-mcu';
 const BOARD_ID = 'test:debug-board';
 const U1 = '11111111-1111-4111-8111-111111111111';
+const U2 = '22222222-2222-4222-8222-222222222222';
 const STEP = toTimePs(1, 'ms');
 
 function canonicalJson(value: unknown): string {
@@ -322,12 +324,18 @@ function createMcuFactory(
       armStep: (stepMode: 'continue' | 'instruction') => {
         controller.armStep(stepMode);
       },
+      halt: () => {
+        controller.halt();
+      },
+      resume: () => {
+        controller.resume();
+      },
       getExecutionState: () => {
         const xpsr = Number(dbg.readState('xpsr'));
         return {
           pc: Number(dbg.readState('pc')),
           sp: Number(dbg.readState('sp')),
-          halted: Boolean(dbg.readState('halted')),
+          halted: controller.halted,
           inIsr: (xpsr & 0xff) !== 0,
         };
       },
@@ -505,7 +513,7 @@ describe('HeadlessRuntime IWorkbenchDebugService (RFC 0033 / RFC 0034)', () => {
     });
 
     const stops: DebugStopEvent[] = [];
-    const continues: { readonly simTime: number }[] = [];
+    const continues: DebugContinueEvent[] = [];
     const targetEvents: (readonly DebugTargetDescriptor[])[] = [];
     runtime.debug.onDidStop((e) => stops.push(e));
     runtime.debug.onDidContinue((e) => continues.push(e));
@@ -525,18 +533,25 @@ describe('HeadlessRuntime IWorkbenchDebugService (RFC 0033 / RFC 0034)', () => {
     expect(desc.programFingerprint).toBe(fingerprint);
     expect(desc.registerGroups).toEqual(REGISTER_GROUPS);
 
-    // Pause returns current stop cleanly even at t=0.
-    const initialPause = await runtime.debug.pause();
-    expect(initialPause).toEqual({ reason: 'pause', simTime: 0 });
-    expect(stops).toHaveLength(0);
+    // Pause halts U1 cleanly at t=0 and emits DebugStopEvent with instanceId & pc.
+    const initialPause = await runtime.debug.pause(U1);
+    expect(initialPause).toEqual({ reason: 'pause', simTime: 0, instanceId: U1, pc: 0 });
+    expect(stops).toEqual([{ reason: 'pause', simTime: 0, instanceId: U1, pc: 0 }]);
+    // Calling pause again while halted returns cached stop without re-firing.
+    expect(await runtime.debug.pause(U1)).toEqual(initialPause);
+    expect(stops).toHaveLength(1);
 
-    // Start running without await on continuous advancement: continue() switches to running immediately.
-    await runtime.debug.continue();
-    expect(continues).toEqual([{ simTime: 0 }]);
+    // Continue U1 unhalts the target and starts continuous board advancement.
+    await runtime.debug.continue(U1);
+    expect(continues).toEqual([{ instanceId: U1, simTime: 0 }]);
+    await runtime.resume();
 
-    // Inspect in running state is rejected.
+    // Register reads and stepping are rejected while target core is running, while readMemory is allowed at sync boundary.
     await expectErrorCode(runtime.debug.readRegisters(U1), 'debug/unavailable-state');
+    await expectErrorCode(runtime.debug.disassemble(U1, 0, 1), 'debug/unavailable-state');
     await expectErrorCode(runtime.debug.stepInstruction(U1), 'debug/unavailable-state');
+    const runningMem = await runtime.debug.readMemory(U1, 'code', 0, 4);
+    expect(Array.from(runningMem)).toEqual([0x01, 0x20, 0x02, 0x20]);
 
     // Attach while running: set breakpoint at PC=4 plus an invalid-alignment unverified entry.
     const verified = await runtime.debug.setBreakpoints(U1, [
@@ -554,18 +569,18 @@ describe('HeadlessRuntime IWorkbenchDebugService (RFC 0033 / RFC 0034)', () => {
       },
     ]);
 
-    // Wait for breakpoint stop event.
-    await viWaitFor(() => stops.length >= 1);
+    // Wait for breakpoint stop event. Runtime stays running (device-level halt only)!
+    await viWaitFor(() => stops.length >= 2);
     const bpStop = stops.at(-1)!;
     expect(bpStop.reason).toBe('breakpoint');
     expect(bpStop.instanceId).toBe(U1);
     expect(bpStop.pc).toBe(4);
     expect(bpStop.hitBreakpointIds).toEqual(['bp-4']);
-    expect(runtime.getState().status).toBe('paused');
+    expect(runtime.getState().status).toBe('running');
 
-    // Inspect registers, memory, disassembly, and execution state.
+    // Inspect registers, memory, disassembly, and execution state while halted.
     const execState = await runtime.debug.getExecutionState(U1);
-    expect(execState).toEqual({ pc: 4, sp: 0x2000_0100, halted: false, inIsr: false });
+    expect(execState).toEqual({ pc: 4, sp: 0x2000_0100, halted: true, inIsr: false });
     expect(await runtime.debug.readRegisters(U1)).toEqual({
       r0: 20,
       sp: 0x2000_0100,
@@ -592,28 +607,36 @@ describe('HeadlessRuntime IWorkbenchDebugService (RFC 0033 / RFC 0034)', () => {
     const disAgain = await runtime.debug.disassemble(U1, 0, 1);
     expect(Array.from(disAgain[0]!.bytes)).toEqual([0x01, 0x20]);
 
-    // Step one instruction (PC=4 -> PC=6).
+    // Step one instruction while runtime is advancing (PC=4 -> PC=6).
     const stepRes = await runtime.debug.stepInstruction(U1);
     expect(stepRes.outcome).toBe('stopped');
     if (stepRes.outcome === 'stopped') {
       expect(stepRes.stop.reason).toBe('step');
+      expect(stepRes.stop.instanceId).toBe(U1);
       expect(stepRes.stop.pc).toBe(6);
       expect(stepRes.stop.hitBreakpointIds).toBeUndefined();
     }
 
-    // Reset with halt: true -> stays halted at 0 ps and emits reset stop event.
-    const resetHaltStop = await runtime.debug.reset({ halt: true });
-    expect(resetHaltStop).toEqual({ reason: 'reset', simTime: 0 });
-    expect(runtime.getState()).toEqual({ status: 'paused', simTime: 0 });
-    expect((await runtime.debug.getExecutionState(U1)).pc).toBe(0);
+    // Chip reset with halt: true -> stays halted at current simTime (not 0 ps) and emits reset stop event.
+    const timeBeforeReset = runtime.getState().simTime;
+    expect(timeBeforeReset).toBeGreaterThan(0);
+    const resetHaltStop = await runtime.debug.reset(U1, { halt: true });
+    expect(resetHaltStop).toMatchObject({ reason: 'reset', instanceId: U1, pc: 0 });
+    expect(resetHaltStop!.simTime).toBeGreaterThanOrEqual(timeBeforeReset);
+    expect(runtime.getState().status).toBe('running');
+    expect(await runtime.debug.getExecutionState(U1)).toMatchObject({ pc: 0, halted: true });
+    expect(Array.from(await runtime.debug.readMemory(U1, 'ram', 0x2000_0000, 2))).toEqual([0, 0]);
 
-    // Reset with halt: false -> preserves saved breakpoint 'bp-4' and hits it again from t=0.
+    // Chip reset with halt: false -> preserves saved breakpoint 'bp-4' and hits it again from current simTime!
     const prevStopCount = stops.length;
-    expect(await runtime.debug.reset({ halt: false })).toBeUndefined();
+    const prevContCount = continues.length;
+    expect(await runtime.debug.reset(U1, { halt: false })).toBeUndefined();
+    expect(continues.length).toBe(prevContCount + 1);
+    expect(continues.at(-1)!.instanceId).toBe(U1);
     await viWaitFor(() => stops.length > prevStopCount);
     expect(stops.at(-1)!.reason).toBe('breakpoint');
+    expect(stops.at(-1)!.instanceId).toBe(U1);
     expect(stops.at(-1)!.pc).toBe(4);
-    expect(stops.at(-1)!.simTime).toBe(20_000);
     expect(Array.from(await runtime.debug.readMemory(U1, 'ram', 0x2000_0000, 4))).toEqual([
       0x11, 0x22, 0x00, 0x00,
     ]);
@@ -622,8 +645,69 @@ describe('HeadlessRuntime IWorkbenchDebugService (RFC 0033 / RFC 0034)', () => {
     await runtime.dispose();
     expect(targetEvents.at(-1)).toEqual([]);
     expect(runtime.debug.getTargets()).toEqual([]);
-    await expectErrorCode(runtime.debug.pause(), 'debug/disconnected');
+    await expectErrorCode(runtime.debug.pause(U1), 'debug/disconnected');
     await expectErrorCode(runtime.debug.readRegisters(U1), 'debug/disconnected');
+  });
+
+  it('keeps other MCUs running when one halts, allows running readMemory, and resets only the target chip', async () => {
+    const manifest = createMcuManifest();
+    const mcuId = MCU_ID;
+    const doc: FusedDocument = {
+      version: 2,
+      dependencies: { [mcuId]: lockOf(manifest) },
+      instances: [
+        {
+          id: U1,
+          device: mcuId,
+          designator: 'U1',
+          placement: { x: 0, y: 0, rotation: 0 },
+          properties: {},
+        },
+        {
+          id: U2,
+          device: mcuId,
+          designator: 'U2',
+          placement: { x: 100, y: 0, rotation: 0 },
+          properties: {},
+        },
+      ],
+      nodes: [],
+      wires: [],
+      labels: [],
+      references: [],
+    };
+    const runtime = await createHeadlessRuntime({
+      document: doc,
+      registry: createRegistry({ [mcuId]: manifest }),
+      loadModule: async () => ({ model: CPU_IR, create: createMcuFactory() }),
+      step: STEP,
+    });
+    const stops: DebugStopEvent[] = [];
+    runtime.debug.onDidStop((e) => stops.push(e));
+
+    await runtime.debug.setBreakpoints(U1, [{ id: 'bp-u1', address: 4 }]);
+    await runtime.resume();
+    await viWaitFor(() => stops.some((s) => s.instanceId === U1));
+
+    // U1 halted at PC=4; U2 never had breakpoints and keeps running!
+    expect(runtime.getState().status).toBe('running');
+    expect((await runtime.debug.getExecutionState(U1)).halted).toBe(true);
+    expect((await runtime.debug.getExecutionState(U2)).halted).toBe(false);
+    await expectErrorCode(runtime.debug.readRegisters(U2), 'debug/unavailable-state');
+    expect(await runtime.debug.readRegisters(U1)).toMatchObject({ pc: 4, r0: 20 });
+
+    // Memory reads succeed on U2 even while U2 is actively running!
+    const u2Ram = await runtime.debug.readMemory(U2, 'ram', 0x2000_0000, 2);
+    expect(Array.from(u2Ram)).toEqual([0x11, 0x22]);
+
+    // Chip-level reset on U1 resets U1 only; simTime & U2 keep running.
+    const timeSnap = runtime.getState().simTime;
+    const resetStop = await runtime.debug.reset(U1, { halt: true });
+    expect(resetStop).toMatchObject({ reason: 'reset', instanceId: U1, pc: 0 });
+    await viWaitFor(() => runtime.getState().simTime > timeSnap);
+    expect((await runtime.debug.getExecutionState(U1)).halted).toBe(true);
+    expect((await runtime.debug.getExecutionState(U2)).halted).toBe(false);
+    await runtime.dispose();
   });
 
   it('supports exception filters, sleep step waiting, validation errors, capability checks, and faulted inspection', async () => {
@@ -644,7 +728,7 @@ describe('HeadlessRuntime IWorkbenchDebugService (RFC 0033 / RFC 0034)', () => {
 
     const trapStops: DebugStopEvent[] = [];
     trapRt.debug.onDidStop((e) => trapStops.push(e));
-    await trapRt.debug.continue();
+    await trapRt.resume();
     await viWaitFor(() => trapStops.length >= 1);
     expect(trapStops[0]).toMatchObject({
       reason: 'software-breakpoint',
@@ -654,8 +738,8 @@ describe('HeadlessRuntime IWorkbenchDebugService (RFC 0033 / RFC 0034)', () => {
     });
     expect(trapStops[0]!.hitBreakpointIds).toBeUndefined();
 
-    // Stepping past software breakpoint triggers exception trap on PC=4.
-    await trapRt.debug.continue();
+    // Continuing past software breakpoint triggers exception trap on PC=4.
+    await trapRt.debug.continue(U1);
     await viWaitFor(() => trapStops.length >= 2);
     expect(trapStops[1]).toMatchObject({
       reason: 'exception',
@@ -714,36 +798,44 @@ describe('HeadlessRuntime IWorkbenchDebugService (RFC 0033 / RFC 0034)', () => {
       'debug/invalid-options',
     );
     await expectErrorCode(
-      sleepRt.debug.reset({ halt: 'true' as unknown as boolean }),
+      sleepRt.debug.reset(U1, { halt: 'true' as unknown as boolean }),
       'debug/invalid-options',
     );
 
+    // Halt U1 first before single-stepping while runtime is paused.
+    await sleepRt.debug.pause(U1);
     // Step 1: PC=0 -> PC=2.
     const s1 = await sleepRt.debug.stepInstruction(U1);
-    expect(s1).toMatchObject({ outcome: 'stopped', stop: { reason: 'step', pc: 2 } });
-    // Step 2: PC=2 sets halted and enters non-guest 0x100 polling loop -> waits for full maxWaitPs.
+    expect(s1).toMatchObject({
+      outcome: 'stopped',
+      stop: { reason: 'step', instanceId: U1, pc: 2 },
+    });
+    // Step 2: PC=2 sets halted and enters non-guest 0x100 polling loop -> waits for full maxWaitPs, then re-halts.
     const s2 = await sleepRt.debug.stepInstruction(U1, { maxWaitPs: toTimePs(5_000, 'ps') });
-    expect(s2).toEqual({ outcome: 'waiting', simTime: 6_000 });
-    expect(sleepRt.getState()).toEqual({ status: 'paused', simTime: 6_000 });
+    expect(s2).toEqual({ outcome: 'waiting', simTime: STEP + 5_000 });
+    expect(sleepRt.getState()).toEqual({ status: 'paused', simTime: STEP + 5_000 });
+    expect((await sleepRt.debug.getExecutionState(U1)).halted).toBe(true);
     await sleepRt.dispose();
 
     const capped = await createHeadlessRuntime({
       document: docFor(sleepManifest, { mode: 'sleep' }),
       registry: createRegistry({ [NO_CAP_MCU_ID]: sleepManifest }),
       loadModule: async () => ({ model: CPU_IR, create: createMcuFactory() }),
-      step: STEP,
-      maxVirtualTimePs: toTimePs(1_234, 'ps'),
+      step: toTimePs(1_000, 'ps'),
+      maxVirtualTimePs: toTimePs(2_234, 'ps'),
     });
+    await capped.debug.pause(U1);
     await capped.debug.stepInstruction(U1);
     expect(await capped.debug.stepInstruction(U1)).toMatchObject({
       outcome: 'stopped',
-      simTime: 1_234,
-      stop: { reason: 'pause' },
+      simTime: 2_234,
+      stop: { reason: 'pause', instanceId: U1 },
     });
-    await capped.debug.continue();
+    await expectErrorCode(capped.debug.stepInstruction(U1), 'debug/unavailable-state');
+    await capped.debug.continue(U1);
     await capped.resume();
     await capped.step();
-    expect(capped.getState()).toEqual({ status: 'paused', simTime: 1_234 });
+    expect(capped.getState()).toEqual({ status: 'paused', simTime: 2_234 });
     await capped.dispose();
 
     // 3) Faulted state emits fault DebugStopEvent and preserves read-only inspection while blocking controls.
@@ -766,14 +858,15 @@ describe('HeadlessRuntime IWorkbenchDebugService (RFC 0033 / RFC 0034)', () => {
     });
     expect(await faultRt.debug.getExecutionState(U1)).toMatchObject({ pc: 2 });
     expect((await faultRt.debug.readRegisters(U1))['r0']).toBe(99);
-    await expectErrorCode(faultRt.debug.pause(), 'debug/unavailable-state');
-    await expectErrorCode(faultRt.debug.continue(), 'debug/unavailable-state');
+    await expectErrorCode(faultRt.debug.pause(U1), 'debug/unavailable-state');
+    await expectErrorCode(faultRt.debug.continue(U1), 'debug/unavailable-state');
     await expectErrorCode(faultRt.debug.stepInstruction(U1), 'debug/unavailable-state');
+    await expectErrorCode(faultRt.debug.reset(U1), 'debug/unavailable-state');
     await expectErrorCode(faultRt.debug.setBreakpoints(U1, []), 'debug/unavailable-state');
     await faultRt.dispose();
   });
 
-  it('proxies composite board MCU debug targets and maps internal trap instanceIds to the outer instance', async () => {
+  it('proxies composite board MCU debug targets, maps traps to outer instanceId, and supports composite chip reset', async () => {
     const compManifest: UnifiedDeviceManifest = {
       publisher: 'test',
       name: 'debug-board',
@@ -840,7 +933,7 @@ describe('HeadlessRuntime IWorkbenchDebugService (RFC 0033 / RFC 0034)', () => {
     expect(runtime.debug.getTargets()[0]!.instanceId).toBe(U1);
 
     await runtime.debug.setBreakpoints(U1, [{ id: 'comp-bp', address: 4 }]);
-    await runtime.debug.continue();
+    await runtime.resume();
     await viWaitFor(() => stops.length >= 1);
     expect(stops[0]!).toMatchObject({
       reason: 'breakpoint',
@@ -849,6 +942,11 @@ describe('HeadlessRuntime IWorkbenchDebugService (RFC 0033 / RFC 0034)', () => {
       hitBreakpointIds: ['comp-bp'],
     });
     expect((await runtime.debug.readRegisters(U1))['r0']).toBe(20);
+
+    // Chip-level reset on composite board resets inner MCU transparently through stable forwarding proxy.
+    const resetStop = await runtime.debug.reset(U1, { halt: true });
+    expect(resetStop).toMatchObject({ reason: 'reset', instanceId: U1, pc: 0 });
+    expect((await runtime.debug.getExecutionState(U1)).halted).toBe(true);
     await runtime.dispose();
   });
 });

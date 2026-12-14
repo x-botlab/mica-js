@@ -1,5 +1,5 @@
 import type {
-  BoardStopReason,
+  BoardTrapEvent,
   DeviceDebugAccess,
   JitDebugController,
   JitDebugOptions,
@@ -12,10 +12,8 @@ import type { JitRuntimeHost } from './stats';
 
 export const MAX_DEBUG_MEMORY_READ = 1_048_576;
 
-export type BoardTrapPayload = Omit<Extract<BoardStopReason, { kind: 'trap' }>, 'kind'>;
-
 export class DebugTrapInterrupt extends Error {
-  constructor(readonly trap: BoardTrapPayload) {
+  constructor(readonly trap: BoardTrapEvent) {
     super('Debug trap');
     this.name = 'DebugTrapInterrupt';
   }
@@ -36,6 +34,7 @@ export function createJitDebugState(options?: JitDebugOptions): JitDebugState {
     stepMode: 'continue',
     bypass: undefined,
     stepArmed: false,
+    halted: false,
     active: false,
   };
 }
@@ -59,25 +58,30 @@ export function hasActiveDebugTranslateHint(debug: JitDebugState): boolean {
   );
 }
 
-export function beforeJitInstructionDebug(board: JitRuntimeHost, jit: Jit, pc: number): void {
+export function beforeJitInstructionDebug(
+  board: JitRuntimeHost,
+  jit: Jit,
+  pc: number,
+): BoardTrapEvent | undefined {
   const debug = jit.debug;
-  if (!debug.active) return;
-  if (!isJitGuestPc(jit, pc)) return;
+  if (!debug.active) return undefined;
+  if (!isJitGuestPc(jit, pc)) return undefined;
 
   if (debug.stepMode === 'instruction' && debug.stepArmed) {
     debug.stepArmed = false;
     debug.stepMode = 'continue';
+    debug.halted = true;
     if (debug.breakpoints.has(pc)) {
       debug.bypass = { kind: 'breakpoint', pc };
     }
     recomputeJitDebugActive(debug);
-    board.queueJit(jit);
-    throw new DebugTrapInterrupt({
+    return {
       instanceId: jit.instance.id,
       entry: jit.options.entry,
       reason: 'step',
       pc,
-    });
+      time: board.time,
+    };
   }
 
   if (debug.breakpoints.has(pc)) {
@@ -87,15 +91,16 @@ export function beforeJitInstructionDebug(board: JitRuntimeHost, jit: Jit, pc: n
     } else {
       debug.stepArmed = false;
       debug.stepMode = 'continue';
+      debug.halted = true;
       debug.bypass = { kind: 'breakpoint', pc };
       recomputeJitDebugActive(debug);
-      board.queueJit(jit);
-      throw new DebugTrapInterrupt({
+      return {
         instanceId: jit.instance.id,
         entry: jit.options.entry,
         reason: 'breakpoint',
         pc,
-      });
+        time: board.time,
+      };
     }
   } else if (debug.bypass?.kind === 'breakpoint') {
     debug.bypass = undefined;
@@ -105,9 +110,11 @@ export function beforeJitInstructionDebug(board: JitRuntimeHost, jit: Jit, pc: n
   if (debug.stepMode === 'instruction') {
     debug.stepArmed = true;
   }
+  return undefined;
 }
 
 export function handleJitDebugTrap(
+  board: { readonly time: number },
   jit: Jit,
   filter: string,
   reason: 'software-breakpoint' | 'exception',
@@ -143,6 +150,7 @@ export function handleJitDebugTrap(
 
   debug.stepArmed = false;
   debug.stepMode = 'continue';
+  debug.halted = true;
   debug.bypass =
     reason === 'software-breakpoint'
       ? { kind: 'software-breakpoint', pc: trapPc, filter }
@@ -153,6 +161,7 @@ export function handleJitDebugTrap(
     entry: jit.options.entry,
     reason,
     pc: trapPc,
+    time: board.time,
     ...(detail === undefined ? {} : { detail }),
   });
 }
@@ -164,23 +173,28 @@ function sameSet<T>(left: ReadonlySet<T>, right: ReadonlySet<T>): boolean {
 }
 
 export function createJitDebugController(board: InstanceBoard, jit: Jit): JitDebugController {
-  const unparkPollingForDebug = (): void => {
+  const cancelPollingForDebug = (requeue: boolean): void => {
     if (jit.pollingReservation !== undefined) {
       jit.pollingReservation.cancelled = true;
       jit.pollingReservation = undefined;
       delete jit.dependencies;
       board.unparkWaiter(jit);
-      board.queueJit(jit);
+      if (requeue && !jit.debug.halted) board.queueJit(jit);
     } else if (jit.pollingWait) {
       jit.pollingToken++;
       delete jit.dependencies;
       board.unparkWaiter(jit);
       jit.pollingWait = false;
-      board.queueJit(jit);
+      if (requeue && !jit.debug.halted) board.queueJit(jit);
     }
   };
 
   return Object.freeze({
+    get halted(): boolean {
+      board.assertAlive(jit.instance);
+      return jit.debug.halted;
+    },
+
     setBreakpoints(pcs: ReadonlySet<number>): void {
       board.assertCallAllowed(jit.instance);
       if (!(pcs instanceof Set)) throw new TypeError('Breakpoints must be a Set');
@@ -200,7 +214,7 @@ export function createJitDebugController(board: InstanceBoard, jit: Jit): JitDeb
       jit.cacheMemories.clear();
       clearPromotions(jit, false);
       invalidateDirect(jit, true);
-      if (next.size > 0) unparkPollingForDebug();
+      if (next.size > 0) cancelPollingForDebug(true);
     },
 
     setTrapFilters(filters: ReadonlySet<string>): void {
@@ -241,7 +255,36 @@ export function createJitDebugController(board: InstanceBoard, jit: Jit): JitDeb
         clearPromotions(jit, false);
         invalidateDirect(jit, true);
       }
-      if (mode === 'instruction') unparkPollingForDebug();
+      if (mode === 'instruction') cancelPollingForDebug(true);
+    },
+
+    halt(): void {
+      board.assertCallAllowed(jit.instance);
+      if (jit.debug.halted) return;
+      jit.debug.halted = true;
+      jit.debug.stepMode = 'continue';
+      jit.debug.stepArmed = false;
+      recomputeJitDebugActive(jit.debug);
+      jit.wakeToken++;
+      cancelPollingForDebug(false);
+    },
+
+    resume(): void {
+      board.assertCallAllowed(jit.instance);
+      if (!jit.debug.halted) return;
+      jit.debug.halted = false;
+      if (!jit.active || jit.stopped) return;
+      if (jit.predicate !== undefined) {
+        jit.dependencyDirty = true;
+        board.bumpWaiterEpoch();
+        return;
+      }
+      if (jit.wakeDue !== undefined && jit.wakeDue > board.time) {
+        board.scheduleJitWake(jit, jit.wakeDue);
+        return;
+      }
+      jit.wakeDue = undefined;
+      board.queueJit(jit);
     },
   });
 }

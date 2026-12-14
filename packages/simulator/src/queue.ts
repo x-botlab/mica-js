@@ -103,6 +103,67 @@ export class EventQueue<T> {
     this.values.length = 0;
     this.nextTime = Infinity;
   }
+  removeIf(predicate: (value: T) => boolean): void {
+    const oldSize = this.size;
+    if (oldSize === 0) return;
+    const times = this.times;
+    const orders = this.orders;
+    const values = this.values;
+    let write = 0;
+    for (let read = 0; read < oldSize; read++) {
+      const value = values[read]!;
+      if (predicate(value)) continue;
+      if (write !== read) {
+        times[write] = times[read]!;
+        orders[write] = orders[read]!;
+        values[write] = value;
+      }
+      write++;
+    }
+    if (write === oldSize) return;
+    for (let i = write; i < oldSize; i++) {
+      times[i] = 0;
+      orders[i] = 0;
+      values[i] = undefined;
+    }
+    this.size = write;
+    if (write === 0) {
+      this.nextTime = Infinity;
+      return;
+    }
+    for (let start = (write >>> 1) - 1; start >= 0; start--) {
+      let at = start;
+      const t = times[at]!;
+      const o = orders[at]!;
+      const v = values[at];
+      for (;;) {
+        const left = at * 2 + 1;
+        if (left >= write) break;
+        let child = left;
+        let ct = times[left]!;
+        let co = orders[left]!;
+        const right = left + 1;
+        if (right < write) {
+          const rt = times[right]!;
+          const ro = orders[right]!;
+          if (rt < ct || (rt === ct && ro < co)) {
+            child = right;
+            ct = rt;
+            co = ro;
+          }
+        }
+        if (t < ct || (t === ct && o <= co)) break;
+        times[at] = ct;
+        orders[at] = co;
+        values[at] = values[child];
+        at = child;
+      }
+      times[at] = t;
+      orders[at] = o;
+      values[at] = v;
+    }
+    this.nextTime = times[0]!;
+  }
 }
 export class ActivationQueue<T> {
   private readonly entries: T[] = [];
@@ -228,5 +289,19 @@ export class Fifo<T> {
     const result = this.values.slice(this.head, this.tail) as T[];
     this.clear();
     return result;
+  }
+  removeIf(predicate: (value: T) => boolean): void {
+    if (this.head === this.tail) return;
+    const values = this.values;
+    let write = 0;
+    for (let read = this.head; read < this.tail; read++) {
+      const value = values[read]!;
+      if (!predicate(value)) {
+        values[write++] = value;
+      }
+    }
+    for (let i = write; i < this.tail; i++) values[i] = undefined;
+    this.head = 0;
+    this.tail = write;
   }
 }

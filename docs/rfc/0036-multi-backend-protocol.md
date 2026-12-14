@@ -52,6 +52,7 @@ export interface BackendStartRequest {
 export interface BackendStartResult {
   readonly bodyOrder: readonly Scene3DBodyRef[];
   readonly models: readonly BackendModelDescriptor[];
+  readonly debugTargets?: readonly DebugTargetDescriptor[];
   readonly initialFrame: PhysicsWorldPoseFrame;
   readonly capabilities?: BackendCapabilities;
 }
@@ -100,7 +101,7 @@ export interface IBackendHostService {
 }
 ```
 
-`IBackendDebugService` 的方法与事件签名与 [RFC 0034](./0034-workbench-debug-host.md) 的 `IWorkbenchDebugService` 一致，其中 `getTargets(): Promise<readonly DebugTargetDescriptor[]>` 在连接建立时同步并在 `onDidChangeTargets` 推送增量快照。
+`IBackendDebugService` 的方法与事件签名与 [RFC 0034](./0034-workbench-debug-host.md) 的 `IWorkbenchDebugService` 一致（含器件级 `pause(instanceId)`、`continue(instanceId)`、`reset(instanceId, options?)` 与 `DebugContinueEvent`），其中 `getTargets()` 在 `start()` 返回的 `debugTargets` 或 `onDidChangeTargets` 快照之间保持同步。
 
 ### 跨语言 Wire 编码
 

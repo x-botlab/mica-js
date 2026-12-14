@@ -14,14 +14,18 @@ import {
   DEFAULT_SCENE_3D_PHYSICS_ACCURACY,
   type Scene3DDocument,
 } from '@mica-js/document/scene-3d';
-import type {
-  DiskReader,
-  DiskWriter,
-  IWorkbenchDebugService,
-  ProgramSources,
-  ResourceResolver,
-  RuntimeModelClient,
-  RuntimeModelEvent,
+import {
+  FusedRuntimeError,
+  type DebugContinueEvent,
+  type DebugStopEvent,
+  type DebugTargetDescriptor,
+  type DiskReader,
+  type DiskWriter,
+  type IWorkbenchDebugService,
+  type ProgramSources,
+  type ResourceResolver,
+  type RuntimeModelClient,
+  type RuntimeModelEvent,
 } from '@mica-js/sdk/fused';
 import type {
   PhysicsExternalWrench,
@@ -36,11 +40,13 @@ import {
   type Scene3DElectricalSnapshot,
   type Scene3DTimeLimitEvent,
 } from './cosim.js';
+import { transferDebugResult, wrapDebugRpcCall } from './debug-wire.js';
 import type { Scene3DElectricalWorkerConnection } from './electrical-coordinator.js';
 import { connectElectricalWorker } from './electrical-worker.js';
 import { createMujocoPhysicsEngine } from './engine.js';
 import {
   scene3dCosimService,
+  scene3dDebugService,
   scene3dPackageHostService,
   type IScene3DCosimService,
   type IScene3DPackageHostService,
@@ -96,9 +102,9 @@ export interface Scene3DCosimWorkerClientOptions {
 
 export interface Scene3DCosimWorkerClient {
   readonly capabilities?: BackendCapabilities;
-  readonly debug?: IWorkbenchDebugService;
   readonly bodyOrder: readonly Scene3DBodyRef[];
   readonly initialFrame: PhysicsWorldPoseFrame;
+  readonly debug: IWorkbenchDebugService;
   readonly onDidPoseFrame: Event<PhysicsWorldPoseFrame>;
   readonly onDidElectricalSnapshot: Event<Scene3DElectricalSnapshot>;
   readonly onDidSensorDebugSnapshot: Event<PhysicsSensorDebugSnapshot>;
@@ -162,10 +168,16 @@ function collectSensorDebugTransfers(
 }
 
 async function defaultLoadModule(source: Uint8Array): Promise<unknown> {
+  const nodeGlobal = globalThis as {
+    readonly process?: unknown;
+    readonly Buffer?: {
+      from(input: Uint8Array): { toString(encoding: 'base64'): string };
+    };
+  };
   if (
     typeof globalThis.Blob === 'function' &&
     typeof globalThis.URL?.createObjectURL === 'function' &&
-    typeof process === 'undefined'
+    nodeGlobal.process === undefined
   ) {
     const url = URL.createObjectURL(
       new Blob([Uint8Array.from(source)], { type: 'text/javascript' }),
@@ -176,7 +188,10 @@ async function defaultLoadModule(source: Uint8Array): Promise<unknown> {
       URL.revokeObjectURL(url);
     }
   }
-  const encoded = Buffer.from(source).toString('base64');
+  const encoded = nodeGlobal.Buffer?.from(source).toString('base64');
+  if (encoded === undefined) {
+    throw new Error('Cannot dynamically load device module in this runtime.');
+  }
   return import(/* @vite-ignore */ `data:text/javascript;base64,${encoded}`);
 }
 
@@ -244,16 +259,23 @@ export function attachScene3DCosimWorker(
   const modelEventEmitter = new Emitter<RuntimeModelEvent>();
   const limitEmitter = new Emitter<Scene3DTimeLimitEvent>();
   const faultEmitter = new Emitter<Scene3DCosimWorkerFault>();
+  const debugTargetsEmitter = new Emitter<readonly DebugTargetDescriptor[]>();
+  const debugStopEmitter = new Emitter<DebugStopEvent>();
+  const debugContinueEmitter = new Emitter<DebugContinueEvent>();
 
   let cosim: Awaited<ReturnType<typeof createScene3DCoSimulation>> | undefined;
   let poseSub: { dispose(): void } | undefined;
   let electricalSub: { dispose(): void } | undefined;
   let sensorDebugSub: { dispose(): void } | undefined;
+  let debugSubs: Array<{ dispose(): void }> = [];
   let stepMs = 1;
   let fast = false;
   let timeScale = 1;
   let running = false;
   let stepping = false;
+  let stepPumpCount = 0;
+  let stepPumpCancelled = false;
+  const stepPumps = new Set<Promise<void>>();
   let pumpPromise: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let accumulatorMs = 0;
@@ -262,12 +284,16 @@ export function attachScene3DCosimWorker(
 
   const stopLoop = async () => {
     running = false;
+    stepPumpCancelled = true;
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
     }
     if (pumpPromise !== undefined) {
       await pumpPromise;
+    }
+    if (stepPumps.size > 0) {
+      await Promise.all([...stepPumps]);
     }
   };
 
@@ -316,6 +342,7 @@ export function attachScene3DCosimWorker(
     electricalSub = undefined;
     sensorDebugSub?.dispose();
     sensorDebugSub = undefined;
+    for (const sub of debugSubs.splice(0)) sub.dispose();
     const current = cosim;
     cosim = undefined;
     await current?.dispose();
@@ -326,7 +353,7 @@ export function attachScene3DCosimWorker(
     backendId: 'web-mujoco',
     backendVersion: '0.1.2',
     parallelPartitions: options.spawnElectricalWorker !== undefined,
-    debug: false,
+    debug: true,
     hardwareBridge: false,
     maxTimeScale: MAX_TIME_SCALE,
   };
@@ -395,6 +422,7 @@ export function attachScene3DCosimWorker(
               }
             : {}),
           ...(binaryOverrides === undefined ? {} : { binaryOverrides }),
+          isExternallyRunning: () => running || stepPumpCount > 0,
           onModelEvent: (event) => modelEventEmitter.fire(event),
         },
         options.spawnElectricalWorker === undefined
@@ -415,6 +443,12 @@ export function attachScene3DCosimWorker(
       poseSub = next.onDidPoseFrame((frame) => poseEmitter.fire(frame));
       electricalSub = next.onDidElectricalSnapshot((snap) => electricalEmitter.fire(snap));
       sensorDebugSub = next.onDidSensorDebugSnapshot((snap) => sensorDebugEmitter.fire(snap));
+      for (const sub of debugSubs.splice(0)) sub.dispose();
+      debugSubs = [
+        next.debug.onDidChangeTargets((targets) => debugTargetsEmitter.fire(targets)),
+        next.debug.onDidStop((stop) => debugStopEmitter.fire(stop)),
+        next.debug.onDidContinue((cont) => debugContinueEmitter.fire(cont)),
+      ];
 
       const models = request.document.instances.map(({ id }) => {
         const client = next.getModel(id);
@@ -434,6 +468,7 @@ export function attachScene3DCosimWorker(
       return {
         bodyOrder: next.bodyOrder,
         models,
+        debugTargets: next.debug.getTargets(),
         initialFrame,
         capabilities,
       };
@@ -496,6 +531,9 @@ export function attachScene3DCosimWorker(
       modelEventEmitter.dispose();
       limitEmitter.dispose();
       faultEmitter.dispose();
+      debugTargetsEmitter.dispose();
+      debugStopEmitter.dispose();
+      debugContinueEmitter.dispose();
     },
     onDidReachTimeLimit: (listener) => {
       const sub = limitEmitter.event(listener);
@@ -561,18 +599,112 @@ export function attachScene3DCosimWorker(
     },
   );
 
+  const requireCosimDebug = (): IWorkbenchDebugService => {
+    if (disposed || cosim === undefined) {
+      throw new FusedRuntimeError('debug/disconnected', 'Co-simulation is not active.');
+    }
+    return cosim.debug;
+  };
+  const debugReg = rpc.register(
+    scene3dDebugService,
+    {
+      getTargets: () => (disposed || cosim === undefined ? [] : cosim.debug.getTargets()),
+      setBreakpoints: (instanceId, breakpoints) =>
+        wrapDebugRpcCall(() => requireCosimDebug().setBreakpoints(instanceId, breakpoints)),
+      setExceptionBreakpoints: (instanceId, filters) =>
+        wrapDebugRpcCall(() => requireCosimDebug().setExceptionBreakpoints(instanceId, filters)),
+      pause: (instanceId) => wrapDebugRpcCall(() => requireCosimDebug().pause(instanceId)),
+      continue: (instanceId) => wrapDebugRpcCall(() => requireCosimDebug().continue(instanceId)),
+      stepInstruction: (instanceId, stepOptions) =>
+        wrapDebugRpcCall(async () => {
+          const current = requireCosimDebug();
+          const activeCosim = cosim;
+          const driveWhilePaused =
+            !running && activeCosim !== undefined && !activeCosim.timeLimitReached;
+          if (driveWhilePaused) {
+            stepPumpCancelled = false;
+          }
+          stepPumpCount += 1;
+          let settled = false;
+          const pending = current.stepInstruction(instanceId, stepOptions).finally(() => {
+            settled = true;
+            stepPumpCount = Math.max(0, stepPumpCount - 1);
+          });
+          if (driveWhilePaused) {
+            const drive = (async () => {
+              await Promise.resolve();
+              while (
+                !settled &&
+                !stepPumpCancelled &&
+                !running &&
+                !disposed &&
+                cosim === activeCosim &&
+                !activeCosim.timeLimitReached
+              ) {
+                await activeCosim.step(false);
+                if (
+                  !settled &&
+                  !stepPumpCancelled &&
+                  !running &&
+                  !disposed &&
+                  cosim === activeCosim &&
+                  !activeCosim.timeLimitReached
+                ) {
+                  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+                }
+              }
+            })();
+            const trackedDrive = drive.finally(() => {
+              stepPumps.delete(trackedDrive);
+            });
+            stepPumps.add(trackedDrive);
+          }
+          return await pending;
+        }),
+      reset: (instanceId, resetOptions) =>
+        wrapDebugRpcCall(() => requireCosimDebug().reset(instanceId, resetOptions)),
+      getExecutionState: (instanceId) =>
+        wrapDebugRpcCall(() => requireCosimDebug().getExecutionState(instanceId)),
+      readRegisters: (instanceId, groupId) =>
+        wrapDebugRpcCall(() => requireCosimDebug().readRegisters(instanceId, groupId)),
+      readMemory: (instanceId, addressSpace, address, length) =>
+        wrapDebugRpcCall(() =>
+          requireCosimDebug().readMemory(instanceId, addressSpace, address, length),
+        ),
+      disassemble: (instanceId, address, count) =>
+        wrapDebugRpcCall(() => requireCosimDebug().disassemble(instanceId, address, count)),
+      onDidChangeTargets: (listener) => {
+        const sub = debugTargetsEmitter.event(listener);
+        return () => sub.dispose();
+      },
+      onDidStop: (listener) => {
+        const sub = debugStopEmitter.event(listener);
+        return () => sub.dispose();
+      },
+      onDidContinue: (listener) => {
+        const sub = debugContinueEmitter.event(listener);
+        return () => sub.dispose();
+      },
+    },
+    { transfer: transferDebugResult },
+  );
+
   return () => {
     disposed = true;
     void serialize(teardownCosim)().catch((cause) =>
       console.error('Scene3D teardown failed', cause),
     );
     reg.dispose();
+    debugReg.dispose();
     poseEmitter.dispose();
     electricalEmitter.dispose();
     sensorDebugEmitter.dispose();
     modelEventEmitter.dispose();
     limitEmitter.dispose();
     faultEmitter.dispose();
+    debugTargetsEmitter.dispose();
+    debugStopEmitter.dispose();
+    debugContinueEmitter.dispose();
     rpc.dispose();
   };
 }
@@ -580,11 +712,11 @@ export function attachScene3DCosimWorker(
 /**
  * Connects to a worker-side Scene3D co-simulation over a `MessagePort` using typed RPC.
  */
-export function createScene3DCosimWorkerClient(
+export async function createScene3DCosimWorkerClient(
   port: RpcPort,
   options: Scene3DCosimWorkerClientOptions,
 ): Promise<Scene3DCosimWorkerClient> {
-  return createBackendClient(port, {
+  const client = await createBackendClient(port, {
     document: options.document,
     registry: options.registry,
     ...(options.placements === undefined ? {} : { placements: options.placements }),
@@ -602,6 +734,14 @@ export function createScene3DCosimWorkerClient(
     ...(options.binaryOverrides === undefined ? {} : { binaryOverrides: options.binaryOverrides }),
     ...(options.wasmUrl === undefined ? {} : { engineOptions: { wasmUrl: options.wasmUrl } }),
   });
+  if (client.debug === undefined) {
+    await client.dispose();
+    throw new Error('Scene3D co-simulation worker did not expose debug service.');
+  }
+  return {
+    ...client,
+    debug: client.debug,
+  };
 }
 
 export interface WebMujocoBackendOptions {
@@ -724,6 +864,37 @@ export function createWebMujocoBackend(options: WebMujocoBackendOptions): Scene3
           }
         },
       };
+    },
+  };
+}
+
+export interface Scene3DCosimWorkerConnection {
+  readonly port: MessagePort;
+  onError?(listener: (error: { readonly message?: string }) => void): () => void;
+  dispose(): void | Promise<void>;
+}
+
+export function createDefaultScene3DCosimWorker(): Scene3DCosimWorkerConnection {
+  if (typeof Worker !== 'function') {
+    throw new Error(
+      '当前运行环境不支持 Web Worker，请通过 physics.createWorker 或 startRun 提供物理联仿运行器',
+    );
+  }
+  const worker = new Worker(new URL('./cosim-worker-entry.js', import.meta.url), {
+    type: 'module',
+  });
+  const channel = new MessageChannel();
+  worker.postMessage({ port: channel.port2 }, [channel.port2]);
+  return {
+    port: channel.port1,
+    onError(listener) {
+      const handler = (event: ErrorEvent) => listener({ message: event.message });
+      worker.addEventListener('error', handler);
+      return () => worker.removeEventListener('error', handler);
+    },
+    dispose() {
+      channel.port1.close();
+      worker.terminate();
     },
   };
 }

@@ -118,9 +118,17 @@ const numericBuiltins = new Set<NumericBuiltin>([
 const numberBuiltins = new Set<NumericBuiltin>(['isNaN', 'isFinite', 'isInteger', 'isSafeInteger']);
 
 function load(kind: string, memory: ObservationMemory, offset: unknown): number {
-  const size = kind.startsWith('load8') ? 1 : kind.startsWith('load16') ? 2 : 4;
+  const size = kind.startsWith('load8')
+    ? 1
+    : kind.startsWith('load16')
+      ? 2
+      : kind === 'loadF64le'
+        ? 8
+        : 4;
   const at = range(memory.bytes, offset, size);
   if (size === 1) return memory.bytes[at]!;
+  if (kind === 'loadF32le') return memory.view.getFloat32(at, true);
+  if (kind === 'loadF64le') return memory.view.getFloat64(at, true);
   return size === 2
     ? memory.view.getUint16(at, kind.endsWith('le'))
     : memory.view.getUint32(at, kind.endsWith('le'));
@@ -256,6 +264,8 @@ function collectDirectUses(op: OperationIR, use: (id: ResultId) => void): void {
     case 'store16be':
     case 'store32le':
     case 'store32be':
+    case 'storeF32le':
+    case 'storeF64le':
       use(op.offset);
       use(op.value);
       break;
@@ -276,6 +286,8 @@ function collectDirectUses(op: OperationIR, use: (id: ResultId) => void): void {
     case 'load16be':
     case 'load32le':
     case 'load32be':
+    case 'loadF32le':
+    case 'loadF64le':
       use(op.offset);
       break;
     case 'constant':
@@ -893,6 +905,8 @@ class ReaderEmitter {
       case 'load16be':
       case 'load32le':
       case 'load32be':
+      case 'loadF32le':
+      case 'loadF64le':
         assign(
           `H.load(${this.ref(operation.kind)}, ${this.ref(this.memoryRef(operation.memory, operation.kind))}, ${this.value(operation.offset)})`,
         );
