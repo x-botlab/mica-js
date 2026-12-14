@@ -694,6 +694,14 @@ export async function createView3DSession<S extends View3DRenderScene>(
       }
       changes.fire();
     },
+    setEditorState(editor) {
+      if (disposed) throw new View3DError('state', undefined, 'Session was disposed');
+      const result = document.execute({ type: 'setEditorState', editor });
+      if (!result.ok || result.diagnostics.length > 0) {
+        throw new View3DError('document', undefined, documentError(result.diagnostics));
+      }
+      changes.fire();
+    },
     replaceDocument,
     async undo() {
       requireEdit();

@@ -1,5 +1,5 @@
 import type { FusedDiagnostic } from '../fused/diagnostics';
-import type { DeviceDependency, InstanceViewLayout } from '../fused/types/document';
+import type { DeviceDependency, FloatingBounds, InstanceViewLayout } from '../fused/types/document';
 import type { PropertyValue } from '../fused/types/property';
 
 export const SCENE_3D_VERSION = 2;
@@ -230,6 +230,60 @@ export interface Scene3DPath {
   readonly magnetic?: Scene3DPathMagneticOptions;
 }
 
+export type Scene3DEditorCameraMode = 'perspective' | 'top';
+
+export interface Scene3DEditorCamera {
+  readonly mode: Scene3DEditorCameraMode;
+  readonly targetMm: readonly [x: number, y: number, z: number];
+  /**
+   * World camera position in mm.
+   * Required when `mode === 'perspective'`; optionally retained in `mode === 'top'` so switching back
+   * to perspective restores the prior 3D view direction.
+   */
+  readonly positionMm?: readonly [x: number, y: number, z: number];
+  /** Visible orthographic world height in mm (`(top - bottom) / zoom`). Required when `mode === 'top'`. */
+  readonly orthoHeightMm?: number;
+  readonly follow?: boolean;
+}
+
+export type Scene3DScreenFilter = 'nearest' | 'linear';
+
+export interface Scene3DScreenLayout {
+  readonly instance: string;
+  readonly screen: string;
+  readonly location: 'sidebar' | 'floating';
+  readonly height?: number;
+  readonly collapsed?: boolean;
+  readonly floatingBounds?: FloatingBounds;
+  readonly filterOverride?: Scene3DScreenFilter;
+}
+
+export interface Scene3DEditorCameraPreview {
+  readonly enabled: boolean;
+  readonly mode?: 'single' | 'grid';
+  readonly camera?: { readonly instance: string; readonly id: string };
+}
+
+export interface Scene3DEditorDebugLayers {
+  readonly contacts?: boolean;
+  readonly colliders?: boolean;
+  readonly joints?: boolean;
+  readonly com?: boolean;
+  readonly contactForces?: boolean;
+  readonly rayArrays?: boolean;
+  readonly cameras?: boolean;
+  readonly magnetic?: boolean;
+  readonly fieldsAndWelds?: boolean;
+  readonly beaconsAndFt?: boolean;
+}
+
+export interface Scene3DEditorState {
+  readonly camera?: Scene3DEditorCamera;
+  readonly screens?: readonly Scene3DScreenLayout[];
+  readonly cameraPreview?: Scene3DEditorCameraPreview;
+  readonly debugLayers?: Scene3DEditorDebugLayers;
+}
+
 export interface Scene3DDocument {
   readonly version: typeof SCENE_3D_VERSION;
   readonly physics?: Scene3DPhysicsConfig;
@@ -238,6 +292,7 @@ export interface Scene3DDocument {
   readonly mounts: readonly Scene3DMount[];
   readonly connections: readonly Scene3DConnection[];
   readonly paths?: readonly Scene3DPath[];
+  readonly editor?: Scene3DEditorState;
 }
 
 export interface Scene3DDiagnostic extends Pick<

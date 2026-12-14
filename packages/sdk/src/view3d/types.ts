@@ -5,7 +5,12 @@ import type {
   PropertyValue,
   UnifiedDeviceManifest,
 } from '@mica-js/document/fused';
-import type { Scene3DDocument, Scene3DMount, Scene3DPose } from '@mica-js/document/scene-3d';
+import type {
+  Scene3DDocument,
+  Scene3DEditorState,
+  Scene3DMount,
+  Scene3DPose,
+} from '@mica-js/document/scene-3d';
 import type {
   WidgetAudioApi,
   WidgetAudioEndReason,
@@ -621,6 +626,7 @@ export interface View3DSession<S extends View3DRenderScene> extends Disposable {
   getManifest(instanceId: string): UnifiedDeviceManifest | undefined;
   getPackagePaths(instanceId: string): readonly string[];
   setViewLayout(instanceId: string, layout: InstanceViewLayout | undefined): void;
+  setEditorState(editor: Scene3DEditorState | undefined): void;
   replaceDocument(document: Scene3DDocument): Promise<void>;
   undo(): Promise<void>;
   redo(): Promise<void>;

@@ -32,6 +32,8 @@ import {
   getScreenSessionLayout,
   patchScreenSessionLayout,
   resolveWorkbenchScreenState,
+  screenLayoutsFromDocument,
+  screenLayoutsToDocument,
   type ScreenViewSessionLayout,
 } from './screen-views';
 
@@ -636,5 +638,54 @@ describe('DeviceScreenViewsPart & FloatingScreenViewsPart', () => {
     expect(resetState.hasExpandedSidebarScreens).toBe(true);
 
     scene.dispose();
+  });
+
+  it('serializes and restores 3D screen layouts cleanly with default pruning and rounding', () => {
+    let layouts: Readonly<Record<string, ScreenViewSessionLayout>> = {};
+    // Default layout entries are omitted when serialized
+    layouts = patchScreenSessionLayout(layouts, 'b-inst', 'main', {});
+    expect(screenLayoutsToDocument(layouts)).toBeUndefined();
+
+    // Non-default entries are rounded, pruned of default properties, and sorted by (instance, screen)
+    layouts = patchScreenSessionLayout(layouts, 'b-inst', 'sub', {
+      location: 'floating',
+      floatingBounds: { x: 10.4, y: 20.6, width: 300.2, height: 180.7 },
+      filterOverride: 'linear',
+    });
+    layouts = patchScreenSessionLayout(layouts, 'a-inst', 'oled', {
+      height: 220.4,
+      collapsed: true,
+    });
+    const serialized = screenLayoutsToDocument(layouts);
+    expect(serialized).toEqual([
+      {
+        instance: 'a-inst',
+        screen: 'oled',
+        location: 'sidebar',
+        height: 220,
+        collapsed: true,
+      },
+      {
+        instance: 'b-inst',
+        screen: 'sub',
+        location: 'floating',
+        floatingBounds: { x: 10, y: 21, width: 300, height: 181 },
+        filterOverride: 'linear',
+      },
+    ]);
+
+    const restored = screenLayoutsFromDocument(serialized);
+    expect(getScreenSessionLayout(restored, 'a-inst', 'oled')).toEqual({
+      location: 'sidebar',
+      height: 220,
+      collapsed: true,
+    });
+    expect(getScreenSessionLayout(restored, 'b-inst', 'sub')).toEqual({
+      location: 'floating',
+      height: 180,
+      collapsed: false,
+      floatingBounds: { x: 10, y: 21, width: 300, height: 181 },
+      filterOverride: 'linear',
+    });
   });
 });

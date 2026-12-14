@@ -531,7 +531,14 @@ it('provides unavailable audio fallback by default and manages openAudio lifecyc
     },
   });
   try {
-    await session.enterRun(() => undefined);
+    await session.enterRun((instanceId) =>
+      instanceId === board
+        ? {
+            events: { onDidLed: () => ({ dispose() {} }) },
+            methods: { getLedState: async () => 0 },
+          }
+        : undefined,
+    );
     expect(opened).toHaveLength(2);
     expect(opened.every((e) => !e.disposed)).toBe(true);
 
@@ -549,6 +556,58 @@ it('provides unavailable audio fallback by default and manages openAudio lifecyc
     await expect(session.enterRun(() => undefined)).rejects.toThrow('boom during init');
     expect(opened).toHaveLength(5);
     expect(opened[4]!.disposed).toBe(true);
+  } finally {
+    session.dispose();
+  }
+});
+
+it('updates editor state via setEditorState in edit and run modes without adding undo history', async () => {
+  const { options } = incrementalHarness();
+  const session = await createView3DSession(options);
+  try {
+    let changes = 0;
+    const sub = session.onDidChange(() => {
+      changes += 1;
+    });
+    const editEditor = {
+      camera: {
+        mode: 'perspective' as const,
+        targetMm: [0, 0, 0] as const,
+        positionMm: [120, 90, 120] as const,
+      },
+      debugLayers: { contacts: false },
+    };
+    session.setEditorState(editEditor);
+    expect(session.document.editor).toEqual(editEditor);
+    expect(session.canUndo).toBe(false);
+    expect(changes).toBe(1);
+
+    await session.enterRun((instanceId) =>
+      instanceId === board
+        ? {
+            events: { onDidLed: () => ({ dispose() {} }) },
+            methods: { getLedState: async () => 0 },
+          }
+        : undefined,
+    );
+    const runEditor = {
+      ...editEditor,
+      screens: [
+        {
+          instance: board,
+          screen: 'oled',
+          location: 'floating' as const,
+          floatingBounds: { x: 20, y: 30, width: 240, height: 150 },
+        },
+      ],
+    };
+    session.setEditorState(runEditor);
+    expect(session.document.editor).toEqual(runEditor);
+    expect(JSON.parse(session.save()).editor).toEqual(runEditor);
+
+    await session.exitRun();
+    expect(session.document.editor).toEqual(runEditor);
+    sub.dispose();
   } finally {
     session.dispose();
   }

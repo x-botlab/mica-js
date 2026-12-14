@@ -20,7 +20,11 @@ import {
   Vector3,
   WireframeGeometry,
 } from 'three';
-import type { Scene3DConnection, Scene3DPose } from '@mica-js/document/scene-3d';
+import type {
+  Scene3DConnection,
+  Scene3DEditorDebugLayers,
+  Scene3DPose,
+} from '@mica-js/document/scene-3d';
 import type {
   PhysicsSensorDebugSnapshot,
   PhysicsWorldPoseFrame,
@@ -29,18 +33,7 @@ import type {
 } from '@mica-js/sdk/view3d';
 import { applyPose, type RenderScene } from './render-scene';
 
-export interface DebugOverlayLayers {
-  readonly contacts?: boolean;
-  readonly colliders?: boolean;
-  readonly joints?: boolean;
-  readonly com?: boolean;
-  readonly contactForces?: boolean;
-  readonly rayArrays?: boolean;
-  readonly cameras?: boolean;
-  readonly magnetic?: boolean;
-  readonly fieldsAndWelds?: boolean;
-  readonly beaconsAndFt?: boolean;
-}
+export type DebugOverlayLayers = Scene3DEditorDebugLayers;
 
 const CAMERA_PALETTE = [0xa855f7, 0xec4899, 0x38bdf8, 0x22c55e, 0xf59e0b, 0xfb7185] as const;
 

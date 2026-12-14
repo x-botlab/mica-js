@@ -101,6 +101,11 @@ import {
   resolveScene3DPhysics,
   SCENE_NAME_MAX_LENGTH,
   sceneNameProblem,
+  type Scene3DEditorCamera,
+  type Scene3DEditorCameraPreview,
+  type Scene3DEditorDebugLayers,
+  type Scene3DEditorState,
+  type Scene3DScreenLayout,
 } from '@mica-js/document/scene-3d';
 import {
   changeMount,
@@ -131,6 +136,8 @@ import {
   getScreenSessionLayout,
   patchScreenSessionLayout,
   resolveWorkbenchScreenState,
+  screenLayoutsFromDocument,
+  screenLayoutsToDocument,
   type ScreenViewSessionLayout,
 } from './screen-views';
 import { Scene3DReplayTimeline } from './replay-timeline';
@@ -474,7 +481,7 @@ export async function createScene3DWorkbench(
   let disposed = false;
   let busy = false;
   let simulationTransition: Scene3DWorkbenchState['simulationTransition'];
-  let followCamera = false;
+  let followCamera = Boolean(session.document.editor?.camera?.follow);
   let currentTheme: IWorkbenchTheme = normalizeTheme(options.theme);
   let selectedIds: readonly string[] = Object.freeze([]);
   let clipboard: Scene3DClipboardData | undefined;
@@ -660,10 +667,20 @@ export async function createScene3DWorkbench(
 
   const subscription = session.onDidChange(() => {
     if (document === session.document) return;
+    const previous = document;
     document = session.document;
-    refreshAccessInBackground();
-    if (document.physics !== undefined) cancelScheduledWarmup();
-    else scheduleWarmup();
+    const structuralChanged =
+      previous.dependencies !== document.dependencies ||
+      previous.physics !== document.physics ||
+      previous.mounts !== document.mounts ||
+      previous.connections !== document.connections ||
+      previous.paths !== document.paths ||
+      previous.instances !== document.instances;
+    if (structuralChanged) {
+      refreshAccessInBackground();
+      if (document.physics !== undefined) cancelScheduledWarmup();
+      else scheduleWarmup();
+    }
     publishState();
     contentChanged.fire(document);
   });
@@ -1613,6 +1630,7 @@ export async function createScene3DWorkbench(
         },
         loadPreview,
         releasePreview,
+        canPersistEditor: () => currentAccess.edit.allowed,
         toggleFollow() {
           followCamera = !followCamera;
           publishState();
@@ -1669,6 +1687,67 @@ const BUILTIN_CONTAINERS: readonly IWorkbenchViewContainer[] = [
   { id: 'mica.problems', title: '问题', icon: 'warning', order: 300 },
 ];
 
+const DEFAULT_DEBUG_LAYERS: Required<DebugOverlayLayers> = {
+  contacts: true,
+  colliders: true,
+  joints: true,
+  com: true,
+  contactForces: true,
+  rayArrays: true,
+  cameras: true,
+  magnetic: true,
+  fieldsAndWelds: true,
+  beaconsAndFt: true,
+};
+
+function serializeDebugLayers(
+  layers: DebugOverlayLayers | undefined,
+): Scene3DEditorDebugLayers | undefined {
+  if (layers === undefined) return undefined;
+  const overrides: Record<string, boolean> = {};
+  for (const key of Object.keys(DEFAULT_DEBUG_LAYERS) as (keyof DebugOverlayLayers)[]) {
+    if (layers[key] === false) overrides[key] = false;
+  }
+  return Object.keys(overrides).length > 0 ? (overrides as Scene3DEditorDebugLayers) : undefined;
+}
+
+interface Scene3DEditorStateDraft {
+  readonly camera?: Scene3DEditorCamera | undefined;
+  readonly screens?: readonly Scene3DScreenLayout[] | undefined;
+  readonly cameraPreview?: Scene3DEditorCameraPreview | undefined;
+  readonly debugLayers?: Scene3DEditorDebugLayers | undefined;
+}
+
+function normalizeEditorState(
+  editor: Scene3DEditorStateDraft | undefined,
+): Scene3DEditorState | undefined {
+  if (editor === undefined) return undefined;
+  const screens =
+    editor.screens !== undefined && editor.screens.length > 0 ? editor.screens : undefined;
+  const cameraPreview =
+    editor.cameraPreview === undefined ||
+    (!editor.cameraPreview.enabled &&
+      (editor.cameraPreview.mode === undefined || editor.cameraPreview.mode === 'single') &&
+      editor.cameraPreview.camera === undefined)
+      ? undefined
+      : editor.cameraPreview;
+  const debugLayers = serializeDebugLayers(editor.debugLayers);
+  if (
+    editor.camera === undefined &&
+    screens === undefined &&
+    cameraPreview === undefined &&
+    debugLayers === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(editor.camera === undefined ? {} : { camera: editor.camera }),
+    ...(screens === undefined ? {} : { screens }),
+    ...(cameraPreview === undefined ? {} : { cameraPreview }),
+    ...(debugLayers === undefined ? {} : { debugLayers }),
+  };
+}
+
 function Workbench({
   options,
   session,
@@ -1711,6 +1790,7 @@ function Workbench({
     assertCanAddDevice(lock: DeviceLock): Promise<void>;
     loadPreview(document: Scene3DDocument): Promise<RenderScene>;
     releasePreview(): void;
+    canPersistEditor(): boolean;
     toggleFollow(): void;
     openContainer(id: string | undefined): void;
     runCommand(id: string, params?: unknown): Promise<unknown>;
@@ -1752,23 +1832,17 @@ function Workbench({
   const [haltedInstances, setHaltedInstances] = useState<ReadonlyMap<string, DebugStopEvent>>(
     () => new Map(),
   );
-  const [debugLayers, setDebugLayers] = useState<DebugOverlayLayers>({
-    contacts: true,
-    colliders: true,
-    joints: true,
-    com: true,
-    contactForces: true,
-    rayArrays: true,
-    cameras: true,
-    magnetic: true,
-    fieldsAndWelds: true,
-    beaconsAndFt: true,
+  const [transientEditor, setTransientEditor] = useState<Scene3DEditorState | undefined>();
+  const [cameraView, setCameraView] = useState<Scene3DCamera>(
+    () => session.document.editor?.camera?.mode ?? 'perspective',
+  );
+  const [selectedCameraKey, setSelectedCameraKey] = useState<string | undefined>(() => {
+    const cam = session.document.editor?.cameraPreview?.camera;
+    return cam === undefined ? undefined : `${cam.instance}\u0000${cam.id}`;
   });
-  const [cameraView, setCameraView] = useState<Scene3DCamera>('perspective');
-  const [cameraPreviewEnabled, setCameraPreviewEnabled] = useState(false);
-  const [cameraPreviewMode, setCameraPreviewMode] = useState<'single' | 'grid'>('single');
-  const [selectedCameraKey, setSelectedCameraKey] = useState<string>();
-  const [cameraUserLocked, setCameraUserLocked] = useState(false);
+  const [cameraUserLocked, setCameraUserLocked] = useState(
+    () => session.document.editor?.cameraPreview?.camera !== undefined,
+  );
   const [cameraFrames, setCameraFrames] = useState<
     ReadonlyMap<string, PhysicsSensorDebugCameraFrame>
   >(() => new Map());
@@ -1891,9 +1965,43 @@ function Workbench({
     () => session.renderScene.structureVersion,
   );
   const [, setScreenVersion] = useState(0);
-  const [screenLayouts, setScreenLayouts] = useState<
-    Readonly<Record<string, ScreenViewSessionLayout>>
-  >({});
+  const canPersistEditor = controls.canPersistEditor();
+  const effectiveEditor = canPersistEditor ? document.editor : (transientEditor ?? document.editor);
+  const effectiveEditorRef = useRef(effectiveEditor);
+  effectiveEditorRef.current = effectiveEditor;
+  const canPersistEditorRef = useRef(canPersistEditor);
+  canPersistEditorRef.current = canPersistEditor;
+  const followCameraRef = useRef(followCamera);
+  followCameraRef.current = followCamera;
+  const debugLayers = useMemo<DebugOverlayLayers>(
+    () =>
+      effectiveEditor?.debugLayers === undefined
+        ? DEFAULT_DEBUG_LAYERS
+        : { ...DEFAULT_DEBUG_LAYERS, ...effectiveEditor.debugLayers },
+    [effectiveEditor?.debugLayers],
+  );
+  const cameraPreviewEnabled = effectiveEditor?.cameraPreview?.enabled ?? false;
+  const cameraPreviewMode = effectiveEditor?.cameraPreview?.mode ?? 'single';
+  const savedPreviewCamera = effectiveEditor?.cameraPreview?.camera;
+  const savedPreviewCameraKey =
+    savedPreviewCamera === undefined
+      ? undefined
+      : `${savedPreviewCamera.instance}\u0000${savedPreviewCamera.id}`;
+  useEffect(() => {
+    if (effectiveEditor?.camera?.mode !== undefined) {
+      setCameraView(effectiveEditor.camera.mode);
+    }
+  }, [effectiveEditor?.camera?.mode]);
+  useEffect(() => {
+    if (savedPreviewCameraKey !== undefined) {
+      setSelectedCameraKey(savedPreviewCameraKey);
+      setCameraUserLocked(true);
+    }
+  }, [savedPreviewCameraKey]);
+  const screenLayouts = useMemo(
+    () => screenLayoutsFromDocument(effectiveEditor?.screens),
+    [effectiveEditor?.screens],
+  );
   useEffect(() => {
     const sub = scene.onDidChangeScreens(() => setScreenVersion((n) => n + 1));
     return () => sub.dispose();
@@ -2030,6 +2138,37 @@ function Workbench({
   };
   const reportRef = useRef(report);
   reportRef.current = report;
+
+  const patchEditorState = (
+    updater: (current: Scene3DEditorState | undefined) => Scene3DEditorStateDraft | undefined,
+  ) => {
+    const next = normalizeEditorState(updater(effectiveEditorRef.current));
+    effectiveEditorRef.current = next;
+    if (!canPersistEditorRef.current) {
+      setTransientEditor(next);
+      return;
+    }
+    try {
+      session.setEditorState(next);
+    } catch (cause) {
+      reportRef.current(cause);
+    }
+  };
+  const changeDebugLayers = (updater: (current: DebugOverlayLayers) => DebugOverlayLayers) => {
+    patchEditorState((ed) => {
+      const current =
+        ed?.debugLayers === undefined
+          ? DEFAULT_DEBUG_LAYERS
+          : { ...DEFAULT_DEBUG_LAYERS, ...ed.debugLayers };
+      return { ...ed, debugLayers: serializeDebugLayers(updater(current)) };
+    });
+  };
+  const updateCameraPreview = (patch: Partial<Scene3DEditorCameraPreview>) => {
+    patchEditorState((ed) => {
+      const prev = ed?.cameraPreview ?? { enabled: false };
+      return { ...ed, cameraPreview: { ...prev, ...patch } };
+    });
+  };
 
   function switchSimulation(id: 'simulation.start' | 'simulation.stop' | 'simulation.restart') {
     setError(undefined);
@@ -2290,6 +2429,13 @@ function Workbench({
           onRenderFrame: (nowMs) => {
             renderFrameTimesRef.current.push(nowMs);
           },
+          onCameraChange: (cam) => {
+            setCameraView(cam.mode);
+            patchEditorState((ed) => ({
+              ...ed,
+              camera: followCameraRef.current ? { ...cam, follow: true } : cam,
+            }));
+          },
         },
         options.renderQuality === undefined ? {} : { renderQuality: options.renderQuality },
       );
@@ -2329,7 +2475,12 @@ function Workbench({
         session.document.connections,
         session.renderScene.structureVersion,
       );
-      value.fit();
+      const savedCamera = session.document.editor?.camera;
+      if (savedCamera !== undefined) {
+        value.setCameraState(savedCamera);
+      } else {
+        value.fit({ notify: false });
+      }
       return () => {
         controls.registerPhysicsSink(undefined);
         setInvalidation(undefined);
@@ -2578,6 +2729,36 @@ function Workbench({
       }
     }
   };
+  const restoredFloatingHtmlRef = useRef(false);
+  useEffect(() => {
+    if (!running || busy || htmlViews === undefined) {
+      restoredFloatingHtmlRef.current = false;
+      return;
+    }
+    if (restoredFloatingHtmlRef.current) return;
+    restoredFloatingHtmlRef.current = true;
+    for (const instance of document.instances) {
+      const savedViews = instance.viewLayout?.views;
+      if (savedViews === undefined) continue;
+      const instanceManifest = session.getManifest(instance.id);
+      for (const view of savedViews) {
+        if (view.location !== 'floating') continue;
+        if (instanceManifest?.view?.[view.viewId] === undefined) continue;
+        if (htmlViews.get(instance.id, view.viewId) !== undefined) continue;
+        void htmlViews
+          .open({ instanceId: instance.id, viewId: view.viewId, location: 'floating' })
+          .then((handle) => {
+            handle.setLocation('floating');
+            handle.setVisible(true);
+          })
+          .catch((cause: unknown) => {
+            if (context.signal.aborted) return;
+            if (isHtmlViewError(cause) && cause.code === 'view/unavailable-mode') return;
+            reportRef.current(cause);
+          });
+      }
+    }
+  }, [running, busy, htmlViews, document.instances, session, context.signal.aborted]);
   const firstDynamicId = document.instances.find(({ id }) =>
     scene.placements.get(id)?.bodies.some(({ kind }) => kind === 'dynamic'),
   )?.id;
@@ -3069,12 +3250,25 @@ function Workbench({
   }
 
   function toggleFollow() {
-    if (!followCamera) {
+    const nextFollow = !followCamera;
+    if (nextFollow) {
       if (placing !== undefined) cancelPlacement();
       setTool('select');
       setSelectedPathId(undefined);
     }
     controls.toggleFollow();
+    followCameraRef.current = nextFollow;
+    const cam = viewport.current?.getCameraState() ?? effectiveEditorRef.current?.camera;
+    if (cam !== undefined) {
+      const nextCam: Scene3DEditorCamera = nextFollow
+        ? { ...cam, follow: true }
+        : (() => {
+            const rest = { ...cam };
+            delete rest.follow;
+            return rest;
+          })();
+      patchEditorState((ed) => ({ ...ed, camera: nextCam }));
+    }
   }
 
   const themeInput = useSyncExternalStore((notify) => {
@@ -3253,10 +3447,12 @@ function Workbench({
     screenId: string,
     patch: Partial<ScreenViewSessionLayout>,
   ) => {
-    setScreenLayouts((prev) => patchScreenSessionLayout(prev, instanceId, screenId, patch));
+    const nextLayouts = patchScreenSessionLayout(screenLayouts, instanceId, screenId, patch);
+    patchEditorState((ed) => ({ ...ed, screens: screenLayoutsToDocument(nextLayouts) }));
   };
   const resetScreenLayouts = (instanceId: string) => {
-    setScreenLayouts((prev) => clearInstanceScreenLayouts(prev, instanceId));
+    const nextLayouts = clearInstanceScreenLayouts(screenLayouts, instanceId);
+    patchEditorState((ed) => ({ ...ed, screens: screenLayoutsToDocument(nextLayouts) }));
   };
   const hasExpandedHtmlViews =
     running &&
@@ -3591,9 +3787,19 @@ function Workbench({
               onSelectCamera={(key, lock) => {
                 setSelectedCameraKey(key);
                 setCameraUserLocked(lock);
+                if (lock) {
+                  const sep = key.indexOf('\u0000');
+                  if (sep > 0) {
+                    updateCameraPreview({
+                      camera: { instance: key.slice(0, sep), id: key.slice(sep + 1) },
+                    });
+                  }
+                }
               }}
-              onToggleMode={() => setCameraPreviewMode((m) => (m === 'grid' ? 'single' : 'grid'))}
-              onClose={() => setCameraPreviewEnabled(false)}
+              onToggleMode={() =>
+                updateCameraPreview({ mode: cameraPreviewMode === 'grid' ? 'single' : 'grid' })
+              }
+              onClose={() => updateCameraPreview({ enabled: false })}
             />
           )}
           {running && replayInfo !== undefined && (
@@ -4209,8 +4415,8 @@ function Workbench({
                     sensorCaps={sensorCaps}
                     cameraPreviewEnabled={cameraPreviewEnabled}
                     hasWrench={hasWrench}
-                    onChangeLayers={setDebugLayers}
-                    onChangeCameraPreview={setCameraPreviewEnabled}
+                    onChangeLayers={changeDebugLayers}
+                    onChangeCameraPreview={(enabled) => updateCameraPreview({ enabled })}
                   />
                 )}
                 {activeContainer === 'mica.problems' && <p>{error ?? '没有问题'}</p>}

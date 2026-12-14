@@ -11,6 +11,7 @@ import type {
 import {
   openScene3D,
   type Scene3DDocument,
+  type Scene3DEditorState,
   type Scene3DPath,
   type Scene3DPhysicsConfig,
   type Scene3DPose,
@@ -22,9 +23,17 @@ const renderedNodes = vi.hoisted(() => ({
   unmountCount: 0,
   renderCount: 0,
   lastControls: undefined as
-    { assertCanAddDevice?: (lock: DeviceLock) => Promise<void> } | undefined,
+    | {
+        assertCanAddDevice?: (lock: DeviceLock) => Promise<void>;
+        canPersistEditor?: () => boolean;
+        openContainer?: (id: string | undefined) => void;
+        toggleFollow?: () => void;
+      }
+    | undefined,
   lastSession: undefined as
     | {
+        readonly document: Scene3DDocument;
+        setEditorState(editor: Scene3DEditorState | undefined): void;
         readonly renderScene: {
           screens(id?: string): readonly {
             readonly hasFrame: boolean;
@@ -1675,5 +1684,114 @@ describe('Scene3DWorkbench regression suite', () => {
     await expect(noDebugWb.debug.pause(BOARD_ID)).rejects.toMatchObject({
       code: 'debug/unavailable-state',
     });
+  });
+
+  it('persists editor state without re-evaluating access or persisting sidebar container, and initializes followCamera from document', async () => {
+    const chassis = await makeView3DPackage('demo:chassis', { withDeckBody: true });
+    const registry: DeviceRegistry = {
+      async open(requested) {
+        if (requested.id === chassis.lock.id && requested.integrity === chassis.lock.integrity) {
+          return {
+            lock: chassis.lock,
+            files: Object.fromEntries(
+              await Promise.all(
+                Object.entries(chassis.files).map(async ([path, bytes]) => [
+                  path,
+                  { size: bytes.length, integrity: await sha256(new TextDecoder().decode(bytes)) },
+                ]),
+              ),
+            ) as PackageFiles['files'],
+            async read(path) {
+              return Uint8Array.from(chassis.files[path]!);
+            },
+          };
+        }
+        throw new Error(`Unknown package ${requested.id}`);
+      },
+    };
+    const evaluateDocument = vi.fn(async () => ({
+      edit: { allowed: true as const },
+      run: { allowed: true as const },
+    }));
+    const document: Scene3DDocument = {
+      version: 2,
+      dependencies: {
+        [chassis.lock.id]: { version: chassis.lock.version, integrity: chassis.lock.integrity },
+      },
+      instances: [{ id: CHASSIS_ID, device: chassis.lock.id, pose: IDENTITY }],
+      mounts: [],
+      connections: [],
+      editor: {
+        camera: {
+          mode: 'perspective',
+          targetMm: [0, 0, 0],
+          positionMm: [120, 90, 120],
+          follow: true,
+        },
+        debugLayers: { contacts: false },
+      },
+    };
+    const { host } = createHostElement();
+    const audioWorklet = createFakeAudioWorklet();
+    const wb = await createScene3DWorkbench(host, {
+      document,
+      registry,
+      loadModule: async (source) =>
+        import(
+          `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+        ) as Promise<View3DModule>,
+      audio: {
+        context: new FakeAudioContext() as unknown as AudioContext,
+        getAudioWorklet: audioWorklet.getAudioWorklet,
+      },
+      accessProvider: {
+        evaluateDocument,
+        canAddDevice: async () => ({ allowed: true }),
+        onDidChange: () => ({ dispose() {} }),
+      },
+    });
+    cleanups.push(() => {
+      wb.dispose();
+      audioWorklet.dispose();
+    });
+
+    // Initializes followCamera from document.editor.camera.follow without firing spurious content change
+    expect(wb.getState().followCamera).toBe(true);
+    expect(wb.getState().readOnly).toBe(true);
+    expect(renderedNodes.lastControls?.canPersistEditor?.()).toBe(true);
+    expect(evaluateDocument).toHaveBeenCalledTimes(1);
+
+    const contentChanges: Scene3DDocument[] = [];
+    const sub = wb.onDidChangeContent((doc) => contentChanges.push(doc));
+
+    // Sidebar container toggles are session-only and must not mutate document.editor or mark dirty
+    renderedNodes.lastControls?.openContainer?.('mica.objects');
+    expect(wb.getState().activeContainer).toBe('mica.objects');
+    expect(contentChanges).toHaveLength(0);
+
+    // Updating editor state notifies onDidChangeContent and persists in save(), without re-running access checks
+    const nextEditor: Scene3DEditorState = {
+      camera: { mode: 'top', targetMm: [10, 0, 20], orthoHeightMm: 260, follow: false },
+      screens: [
+        {
+          instance: CHASSIS_ID,
+          screen: 'oled',
+          location: 'floating',
+          floatingBounds: { x: 24, y: 36, width: 300, height: 180 },
+        },
+      ],
+      cameraPreview: {
+        enabled: true,
+        mode: 'single',
+        camera: { instance: CHASSIS_ID, id: 'front' },
+      },
+      debugLayers: { contacts: false, colliders: false },
+    };
+    renderedNodes.lastSession?.setEditorState(nextEditor);
+    expect(contentChanges).toHaveLength(1);
+    expect(evaluateDocument).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(wb.save()).editor).toEqual(nextEditor);
+    expect(wb.getState().canUndo).toBe(false);
+    sub.dispose();
   });
 });

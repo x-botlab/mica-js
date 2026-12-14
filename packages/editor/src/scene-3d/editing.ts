@@ -3,6 +3,7 @@ import {
   uniqueSceneName,
   type Scene3DConnection,
   type Scene3DDocument,
+  type Scene3DEditorState,
   type Scene3DInstance,
   type Scene3DMount,
   type Scene3DPose,
@@ -431,7 +432,32 @@ export function removeInstances(
       candidate = changeMount(candidate, child, worldPose);
     }
   }
-  return {
+  let nextEditor: Scene3DEditorState | undefined = candidate.editor;
+  if (nextEditor !== undefined) {
+    const screens = nextEditor.screens?.filter(({ instance }) => !targets.has(instance));
+    const nextScreens = screens !== undefined && screens.length > 0 ? screens : undefined;
+    let nextCameraPreview = nextEditor.cameraPreview;
+    if (nextCameraPreview?.camera !== undefined && targets.has(nextCameraPreview.camera.instance)) {
+      const restPreview = { ...nextCameraPreview };
+      delete restPreview.camera;
+      nextCameraPreview = restPreview;
+    }
+    nextEditor =
+      nextEditor.camera === undefined &&
+      nextScreens === undefined &&
+      nextCameraPreview === undefined &&
+      nextEditor.debugLayers === undefined
+        ? undefined
+        : {
+            ...(nextEditor.camera === undefined ? {} : { camera: nextEditor.camera }),
+            ...(nextScreens === undefined ? {} : { screens: nextScreens }),
+            ...(nextCameraPreview === undefined ? {} : { cameraPreview: nextCameraPreview }),
+            ...(nextEditor.debugLayers === undefined
+              ? {}
+              : { debugLayers: nextEditor.debugLayers }),
+          };
+  }
+  const nextDocument: Scene3DDocument = {
     ...candidate,
     instances: candidate.instances.filter((instance) => !targets.has(instance.id)),
     mounts: candidate.mounts.filter(({ child }) => !targets.has(child)),
@@ -439,4 +465,10 @@ export function removeInstances(
       ({ from, to }) => !targets.has(from.instance) && !targets.has(to.instance),
     ),
   };
+  if (nextEditor === undefined) {
+    const rest = { ...nextDocument };
+    delete rest.editor;
+    return rest;
+  }
+  return { ...nextDocument, editor: nextEditor };
 }
