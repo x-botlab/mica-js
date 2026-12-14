@@ -35,6 +35,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@mica-js/backend": "workspace:*",
     "@mica-js/core": "workspace:*",
     "@mica-js/document": "workspace:*",
     "@mica-js/sdk": "workspace:*",

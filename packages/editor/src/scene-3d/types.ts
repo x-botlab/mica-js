@@ -9,6 +9,7 @@ import type {
   Scene3DPhysicsConfig,
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
+import type { BackendCapabilities, BackendFault, Scene3DBackend } from '@mica-js/backend';
 import type { DiskWriter, IWorkbenchDebugService, RuntimeModelClient } from '@mica-js/sdk/fused';
 import type {
   PhysicsExternalWrench,
@@ -64,13 +65,22 @@ export type {
   WorkbenchMode,
 } from '../workbench/types';
 export type { IWorkbenchTheme, WorkbenchTheme } from '../workbench/theme';
+export type {
+  BackendCapabilities,
+  BackendFault,
+  Scene3DBackend,
+  Scene3DBackendRun,
+  Scene3DBackendRunInput,
+} from '@mica-js/backend';
 export type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
 export type { Scene3DRenderQuality } from './webgl-guard';
 
 export interface Scene3DRun {
   getModel(instanceId: string): RuntimeModelClient | undefined;
+  readonly capabilities?: BackendCapabilities;
   readonly debug?: IWorkbenchDebugService;
   readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
+  readonly initialFrame?: PhysicsWorldPoseFrame;
   readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
   readonly onDidChangeSimTime?: Event<TimePs>;
   readonly maxVirtualTimePs?: TimePs | undefined;
@@ -81,6 +91,7 @@ export interface Scene3DRun {
   }>;
   readonly onDidElectricalSnapshot?: Event<Scene3DElectricalSnapshot>;
   readonly onDidSensorDebugSnapshot?: Event<PhysicsSensorDebugSnapshot>;
+  readonly onDidFault?: Event<BackendFault>;
   readonly durationMs?: number;
   readonly markers?: readonly Scene3DReplayMarker[];
   readonly replayMeta?: {
@@ -152,6 +163,8 @@ export interface Scene3DWorkbenchOptions extends Omit<
     createSimulationWorker(options?: IFusedWorkerOptions): IFusedWorker;
   };
   readonly onOpenProject?: (projectId: string) => void;
+  /** Engine-agnostic simulation backend (e.g. Web MuJoCo Worker or native `mica-bedrock`). */
+  readonly backend?: Scene3DBackend;
   readonly startRun?: (
     document: Scene3DDocument,
     placements: ReadonlyMap<string, View3DPlacement>,
@@ -161,6 +174,7 @@ export interface Scene3DWorkbenchOptions extends Omit<
 export interface Scene3DWorkbenchState extends IWorkbenchStateBase {
   readonly followCamera: boolean;
   readonly simulationTransition?: 'starting' | 'stopping' | 'restarting';
+  readonly backendCapabilities?: BackendCapabilities;
   readonly tool: Scene3DTool;
   readonly placing: boolean;
   readonly paused: boolean;

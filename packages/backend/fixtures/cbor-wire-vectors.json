@@ -1,0 +1,180 @@
+{
+  "version": 1,
+  "vectors": [
+    {
+      "id": "rpc-call-handshake",
+      "description": "RPC call to mica.backend.sim.v1.handshake()",
+      "value": {
+        "kind": "call",
+        "id": 1,
+        "service": "mica.backend.sim.v1",
+        "member": "handshake",
+        "args": []
+      },
+      "cborHex": "a5646b696e646463616c6c626964016773657276696365736d6963612e6261636b656e642e73696d2e7631666d656d6265726968616e647368616b65646172677380"
+    },
+    {
+      "id": "rpc-result-void",
+      "description": "RPC void result preserving undefined value property as CBOR 0xf7",
+      "value": {
+        "kind": "result",
+        "id": 2,
+        "value": {
+          "$undefined": true
+        }
+      },
+      "cborHex": "a3646b696e6466726573756c74626964026576616c7565f7"
+    },
+    {
+      "id": "rpc-result-capabilities",
+      "description": "RPC result returning BackendCapabilities",
+      "value": {
+        "kind": "result",
+        "id": 1,
+        "value": {
+          "protocolVersion": 1,
+          "backendId": "mica-bedrock",
+          "backendVersion": "0.1.0",
+          "parallelPartitions": true,
+          "debug": true,
+          "hardwareBridge": true,
+          "maxTimeScale": 16
+        }
+      },
+      "cborHex": "a3646b696e6466726573756c74626964016576616c7565a76f70726f746f636f6c56657273696f6e01696261636b656e6449646c6d6963612d626564726f636b6e6261636b656e6456657273696f6e65302e312e3072706172616c6c656c506172746974696f6e73f5656465627567f56e6861726477617265427269646765f56c6d617854696d655363616c6510"
+    },
+    {
+      "id": "rpc-listen-pose",
+      "description": "RPC event subscription listen message",
+      "value": {
+        "kind": "listen",
+        "id": 3,
+        "service": "mica.backend.sim.v1",
+        "member": "onDidPoseFrame",
+        "args": []
+      },
+      "cborHex": "a5646b696e64666c697374656e626964036773657276696365736d6963612e6261636b656e642e73696d2e7631666d656d6265726e6f6e446964506f73654672616d65646172677380"
+    },
+    {
+      "id": "rpc-unlisten",
+      "description": "RPC event unlisten message",
+      "value": {
+        "kind": "unlisten",
+        "id": 3
+      },
+      "cborHex": "a2646b696e6468756e6c697374656e62696403"
+    },
+    {
+      "id": "rpc-event-pose-f32",
+      "description": "RPC pose event carrying RFC 8746 tag 85 Float32Array (LE)",
+      "value": {
+        "kind": "event",
+        "id": 3,
+        "args": [
+          {
+            "bodyPoses": {
+              "$f32": [0, 34, -1.5, 0, 0, 0, 1]
+            },
+            "simTimeMs": 12.5
+          }
+        ]
+      },
+      "cborHex": "a3646b696e64656576656e7462696403646172677381a269626f6479506f736573d855581c00000000000008420000c0bf0000000000000000000000000000803f6973696d54696d654d73fb4029000000000000"
+    },
+    {
+      "id": "rpc-result-host-read-u8",
+      "description": "RPC result returning Uint8Array as CBOR major type 2 byte string",
+      "value": {
+        "kind": "result",
+        "id": 4,
+        "value": {
+          "$u8": [222, 173, 190, 239]
+        }
+      },
+      "cborHex": "a3646b696e6466726573756c74626964046576616c756544deadbeef"
+    },
+    {
+      "id": "rpc-error-debug-code",
+      "description": "RPC error preserving optional RFC 0034 diagnostic code",
+      "value": {
+        "kind": "error",
+        "id": 5,
+        "name": "FusedRuntimeError",
+        "message": "unknown target",
+        "code": "debug/unknown-target"
+      },
+      "cborHex": "a5646b696e64656572726f7262696405646e616d6571467573656452756e74696d654572726f72676d6573736167656e756e6b6e6f776e2074617267657464636f64657464656275672f756e6b6e6f776e2d746172676574"
+    },
+    {
+      "id": "rpc-subscription-error-code",
+      "description": "RPC subscription-error preserving optional diagnostic code",
+      "value": {
+        "kind": "subscription-error",
+        "id": 6,
+        "name": "RpcError",
+        "message": "stream failed",
+        "code": "backend/disconnected"
+      },
+      "cborHex": "a5646b696e6472737562736372697074696f6e2d6572726f7262696406646e616d65685270634572726f72676d6573736167656d73747265616d206661696c656464636f6465746261636b656e642f646973636f6e6e6563746564"
+    },
+    {
+      "id": "rpc-close",
+      "description": "RPC close frame",
+      "value": {
+        "kind": "close"
+      },
+      "cborHex": "a1646b696e6465636c6f7365"
+    },
+    {
+      "id": "timeps-64bit-integers",
+      "description": "64-bit unsigned and negative integers (TimePs boundaries)",
+      "value": {
+        "safeMax": 9007199254740991,
+        "u64": {
+          "$bigint": "9007199254740995"
+        },
+        "maxU64": {
+          "$bigint": "18446744073709551615"
+        },
+        "neg64": {
+          "$bigint": "-9007199254740995"
+        }
+      },
+      "cborHex": "a467736166654d61781b001fffffffffffff637536341b0020000000000003666d61785536341bffffffffffffffff656e656736343b0020000000000002"
+    },
+    {
+      "id": "typed-arrays-rfc8746-all",
+      "description": "All RFC 8746 little-endian TypedArray tags plus Uint8Array",
+      "value": {
+        "u8": {
+          "$u8": [1, 255]
+        },
+        "u8c": {
+          "$u8c": [0, 128, 255]
+        },
+        "u16": {
+          "$u16": [4660, 65535]
+        },
+        "u32": {
+          "$u32": [305419896, 4294967295]
+        },
+        "i8": {
+          "$i8": [-128, 127]
+        },
+        "i16": {
+          "$i16": [-32768, 32767]
+        },
+        "i32": {
+          "$i32": [-2147483648, 2147483647]
+        },
+        "f32": {
+          "$f32": [1.5, -2.25]
+        },
+        "f64": {
+          "$f64": [3.141592653589793, -2.718281828459045]
+        }
+      },
+      "cborHex": "a96275384201ff63753863d844430080ff63753136d845443412ffff63753332d8464878563412ffffffff626938d84842807f63693136d84d440080ff7f63693332d84e4800000080ffffff7f63663332d855480000c03f000010c063663634d85650182d4454fb2109406957148b0abf05c0"
+    }
+  ]
+}
