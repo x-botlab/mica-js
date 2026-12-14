@@ -581,6 +581,11 @@ it('prepares strict .scene3d types, executes generated factory with live getters
     join(botDir, 'src', 'view3d.js'),
     `export function create(ctx) {
       ctx.addBody({ id: 'frame', kind: 'dynamic', massKg: 1 });
+      ctx.addMesh({
+        id: 'chassis', body: 'frame', color: '#336699',
+        verticesMm: [[-10, 0, -5], [-10, 0, 5], [10, 0, 5], [10, 0, -5]],
+        triangles: [0, 1, 2, 0, 2, 3],
+      });
       ctx.addBody({ id: 'wheel', kind: 'dynamic', massKg: 0.2 });
       ctx.addJoint({ id: 'axle', parentBody: 'frame', childBody: 'wheel', kind: 'hinge' });
       ctx.addActuator({ id: 'drive', joint: 'axle', mode: 'torque', maxEffort: 10 });
