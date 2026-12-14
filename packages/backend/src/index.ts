@@ -26,3 +26,11 @@ export {
   type WebSocketBackendOptions,
   type WebSocketLike,
 } from './ws-port.js';
+export {
+  STDIO_MAX_FRAME_BYTES,
+  createStdioRpcPort,
+  type ByteSink,
+  type ByteSource,
+  type StdioRpcPort,
+  type StdioRpcPortOptions,
+} from './stdio-port.js';
