@@ -120,3 +120,60 @@ it('builds covers within budget for the 3D demo packages', async () => {
     expect(result.release.files[manifest.icon]).toBeDefined();
   }
 }, 30_000);
+
+it('renders standalone and node-bound addScreen covers', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mica-preview-screen-'));
+  roots.push(root);
+  await mkdir(join(root, 'src'));
+  const manifest = {
+    publisher: 'test',
+    name: 'screen-preview',
+    version: '1.0.0',
+    displayName: 'Screen preview',
+    engines: { mica: '^1.0.0' },
+    entries: { view3d: 'view3d.js' },
+  };
+  const source = `export function create(ctx) {
+    ctx.addMesh({
+      id: 'panel',
+      color: '#1e293b',
+      verticesMm: [[-10, 0, -5], [10, 0, -5], [10, 0, 5], [-10, 0, 5]],
+      triangles: [0, 3, 2, 0, 2, 1],
+      uvs: [[0, 0], [1, 0], [1, 1], [0, 1]],
+    });
+    ctx.addScreen({
+      id: 'node-screen',
+      node: 'panel',
+      width: 2,
+      height: 1,
+      initialFrame: {
+        width: 2,
+        height: 1,
+        format: 'rgba',
+        data: new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255]),
+      },
+    });
+    ctx.addScreen({
+      id: 'quad-screen',
+      pose: { positionMm: [0, 12, 0], orientation: [0, 0, 0, 1] },
+      sizeMm: [16, 10],
+      width: 2,
+      height: 2,
+      initialFrame: {
+        width: 2,
+        height: 2,
+        format: 'rgba',
+        data: new Uint8Array([
+          0, 128, 255, 255, 0, 128, 255, 255,
+          0, 128, 255, 255, 0, 128, 255, 255,
+        ]),
+      },
+    });
+    return {};
+  }`;
+  await writeFile(join(root, 'package.json'), JSON.stringify(manifest));
+  await writeFile(join(root, 'src', 'view3d.js'), source);
+  const outDir = join(root, 'dist');
+  const result = await buildDevice({ root, manifest: 'package.json', outDir });
+  expect(result.release.files['preview/cover.png']).toBeDefined();
+});

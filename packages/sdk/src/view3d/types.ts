@@ -415,6 +415,52 @@ export interface View3DControlHandle {
   readonly onDidChange: Event<View3DControlChangeEvent>;
 }
 
+export type View3DScreenFilter = 'nearest' | 'linear';
+export type View3DScreenRotationDeg = 0 | 90 | 180 | 270;
+
+export interface View3DScreenDescriptor {
+  readonly id: string;
+  /** Editor panel title; defaults to `id`. */
+  readonly label?: string;
+  readonly body?: string;
+  /** Existing `addMesh` ID or GLB node path (`/`-separated) whose mesh carries UVs. */
+  readonly node?: string;
+  /** Local pose (XY plane, +Z normal) when generating a standalone screen quad. */
+  readonly pose?: Scene3DPose;
+  /** Physical `[widthMm, heightMm]` size when generating a standalone screen quad. */
+  readonly sizeMm?: readonly [widthMm: number, heightMm: number];
+  /** Native logical pixel width (`1..4096`). */
+  readonly width: number;
+  /** Native logical pixel height (`1..4096`). */
+  readonly height: number;
+  /** Texture sampling filter (`'nearest'` by default for crisp pixel screens). */
+  readonly filter?: View3DScreenFilter;
+  /** Initial backlight/emissive intensity (`>= 0`, defaults to `1`; `0` = off). */
+  readonly brightness?: number;
+  /** Fallback `#rrggbb` color when cleared or unlit (defaults to `'#0b111b'`). */
+  readonly backgroundColor?: string;
+  /** Optional display aspect ratio override (`width / height`) for 2D mirror presentation. */
+  readonly aspectRatio?: number;
+  /** Optional clockwise rotation in degrees (`0 | 90 | 180 | 270`) for 2D mirror presentation. */
+  readonly rotationDeg?: View3DScreenRotationDeg;
+}
+
+export interface View3DScreen extends View3DScreenDescriptor {
+  /** Optional initial raster frame displayed before simulation updates arrive. */
+  readonly initialFrame?: View3DRasterTexture;
+}
+
+export interface View3DScreenHandle {
+  /** Presents a full raster frame (`rgba` or `gray`). */
+  present(frame: View3DRasterTexture): void;
+  /** Updates a sub-rectangle at `(x, y)` inside the current screen dimensions. */
+  presentRect(x: number, y: number, frame: View3DRasterTexture): void;
+  /** Updates backlight/emissive intensity (`>= 0`). */
+  setBrightness(brightness: number): void;
+  /** Clears the screen back to its `backgroundColor`. */
+  clear(): void;
+}
+
 export type View3DOptionalPose<T extends { readonly pose: Scene3DPose }> = Omit<T, 'pose'> & {
   readonly pose?: Scene3DPose;
 };
@@ -455,6 +501,7 @@ export interface View3DContext {
   loadGlb(glb: View3DGlb): Promise<View3DNodeHandle>;
   addLed(led: View3DLed): View3DLedHandle;
   addControl(control: View3DControl): View3DControlHandle;
+  addScreen(screen: View3DScreen): View3DScreenHandle;
 }
 
 export type {
@@ -533,6 +580,7 @@ export interface View3DPlacement {
   readonly scalarSensors?: readonly View3DScalarSensor[];
   readonly beacons?: readonly View3DBeacon[];
   readonly beaconReceivers?: readonly View3DBeaconReceiver[];
+  readonly screens?: readonly View3DScreenDescriptor[];
 }
 
 /** Off-scene renderer workspace. Spatial values use mm except GLB geometry, which uses metres. */
@@ -541,6 +589,7 @@ export interface View3DRenderScene extends Disposable {
   loadGlb(instanceId: string, glb: View3DGlb, bytes: Uint8Array): Promise<View3DNodeHandle>;
   addLed?(instanceId: string, led: View3DLed): View3DLedHandle;
   addControl?(instanceId: string, control: View3DControl): View3DControlHandle;
+  addScreen?(instanceId: string, screen: View3DScreen): View3DScreenHandle;
   /** Attaches an instance to the scene or to its parent's already registered frame. */
   place(placement: View3DPlacement): void;
   /** Updates an existing instance's world or mount-relative pose without rebuilding meshes. */

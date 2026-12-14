@@ -1,5 +1,6 @@
 const IDENTITY = [0, 0, 0, 1];
 const ROT_Y_90 = [0, Math.SQRT1_2, 0, Math.SQRT1_2];
+const TOP_NORMAL_QUAT = [-Math.SQRT1_2, 0, 0, Math.SQRT1_2];
 const BACK_NORMAL_QUAT = [0, 1, 0, 0];
 
 function boxMeshData(hx, hy, hz, cx = 0, cy = 0, cz = 0) {
@@ -126,24 +127,17 @@ export function create(ctx) {
     ...boxMeshData(14, 7, 14, 0, 33, 28),
   });
 
-  const screenHandle = ctx.addMesh({
+  const screenHandle = ctx.addScreen({
     id: 'status-oled',
+    label: '状态 OLED',
     body: 'frame',
-    color: '#ffffff',
-    verticesMm: [
-      [-28, 26.5, -36],
-      [28, 26.5, -36],
-      [28, 26.5, -4],
-      [-28, 26.5, -4],
-    ],
-    triangles: [0, 3, 2, 0, 2, 1],
-    uvs: [
-      [0, 0],
-      [1, 0],
-      [1, 1],
-      [0, 1],
-    ],
-    texture: renderStatusTexture({
+    pose: { positionMm: [0, 26.5, -20], orientation: TOP_NORMAL_QUAT },
+    sizeMm: [56, 32],
+    width: 48,
+    height: 24,
+    filter: 'nearest',
+    brightness: 1,
+    initialFrame: renderStatusTexture({
       frontRangeMm: 2000,
       camPreviewRgb: [20, 26, 36],
       weldAttached: false,
@@ -331,7 +325,7 @@ export function create(ctx) {
           if (value === null || typeof value !== 'object') return;
           ledGrip.set(value.weldAttached ? 1.4 : value.gripOn ? 0.5 : 0);
           ledAlert.set(value.frontRangeMm < 260 ? 1.2 : 0);
-          screenHandle.updateTexture?.(renderStatusTexture(value));
+          screenHandle.present(renderStatusTexture(value));
         }),
       );
     },

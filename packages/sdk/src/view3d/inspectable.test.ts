@@ -109,6 +109,62 @@ describe('InspectableView3DRenderScene and InspectableView3DAudio', () => {
     expect(inst.mesh('screen').textureUpdateCount).toBe(1);
     expect(Array.from(inst.mesh('screen').lastTexture!.data)).toEqual([10, 20, 30, 40]);
 
+    const screenHandle = scene.addScreen('u1', {
+      id: 'oled',
+      label: 'OLED',
+      pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] },
+      sizeMm: [20, 10],
+      width: 4,
+      height: 2,
+      backgroundColor: '#010203',
+      initialFrame: {
+        width: 4,
+        height: 2,
+        format: 'gray',
+        data: new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]),
+      },
+    });
+    expect(inst.screens().map((s) => s.id)).toEqual(['oled']);
+    expect(inst.screen('oled').presentCount).toBe(0);
+    expect(inst.screen('oled').brightness).toBe(1);
+    expect(inst.screen('oled').lastFrame?.data.slice(0, 4)).toEqual(
+      new Uint8Array([10, 10, 10, 255]),
+    );
+
+    screenHandle.presentRect(1, 0, {
+      width: 2,
+      height: 1,
+      format: 'rgba',
+      data: new Uint8Array([100, 150, 200, 255, 110, 160, 210, 255]),
+    });
+    expect(inst.screen('oled').presentCount).toBe(1);
+    expect(inst.screen('oled').lastFrame?.data.slice(4, 12)).toEqual(
+      new Uint8Array([100, 150, 200, 255, 110, 160, 210, 255]),
+    );
+    expect(() =>
+      screenHandle.presentRect(3, 0, {
+        width: 2,
+        height: 1,
+        format: 'rgba',
+        data: new Uint8Array(8),
+      }),
+    ).toThrow('out of bounds');
+
+    screenHandle.present({
+      width: 2,
+      height: 1,
+      format: 'rgba',
+      data: new Uint8Array([1, 2, 3, 255, 4, 5, 6, 255]),
+    });
+    expect(inst.screen('oled').width).toBe(2);
+    expect(inst.screen('oled').height).toBe(1);
+    expect(inst.screen('oled').presentCount).toBe(2);
+
+    screenHandle.setBrightness(0.25);
+    expect(inst.screen('oled').brightness).toBe(0.25);
+    screenHandle.clear();
+    expect(inst.screen('oled').lastFrame).toBeUndefined();
+
     scene.dispose();
     expect(continuous.value).toBe(3);
     expect(btn.value).toBe(1);
@@ -250,7 +306,9 @@ describe('InspectableView3DRenderScene and InspectableView3DAudio', () => {
         expect(modelState.grip).toBe(true);
         expect(modelState.gain).toBeCloseTo(0.8, 4);
         expect(view.led('led-grip').intensity).toBeGreaterThan(1);
-        expect(view.mesh('oled').textureUpdateCount).toBeGreaterThanOrEqual(2);
+        expect(view.screen('oled').presentCount).toBeGreaterThanOrEqual(2);
+        expect(view.screen('oled').width).toBe(64);
+        expect(view.screen('oled').height).toBe(28);
 
         const pins = runtime.readPinSamples?.() ?? [];
         const gripPin = pins.find((p) => p.instanceId === CONSOLE_ID && p.pin === 'GRIP_CTRL');

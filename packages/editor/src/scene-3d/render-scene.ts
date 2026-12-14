@@ -15,6 +15,7 @@ import {
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
+  NearestFilter,
   Object3D,
   Quaternion,
   RGBAFormat,
@@ -26,7 +27,7 @@ import {
   Vector3,
 } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { Emitter } from '@mica-js/core/lifecycle';
+import { Emitter, type Event } from '@mica-js/core/lifecycle';
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import type {
   PhysicsWorldPoseFrame,
@@ -42,6 +43,9 @@ import type {
   View3DPlacement,
   View3DRasterTexture,
   View3DRenderScene,
+  View3DScreen,
+  View3DScreenDescriptor,
+  View3DScreenHandle,
 } from '@mica-js/sdk/view3d';
 import {
   controlHintText,
@@ -104,6 +108,18 @@ export interface Scene3DLiveControl {
   hint(): string;
 }
 
+export interface Scene3DLiveScreen {
+  readonly instanceId: string;
+  readonly screen: View3DScreenDescriptor;
+  readonly width: number;
+  readonly height: number;
+  readonly brightness: number;
+  readonly version: number;
+  readonly hasFrame: boolean;
+  readonly rgba: Uint8ClampedArray;
+  readonly onDidUpdate: Event<void>;
+}
+
 interface PendingControlEntry {
   readonly live: Scene3DLiveControl;
   bind(visualTarget: Object3D | undefined, ownerRoot?: Object3D): void;
@@ -118,6 +134,12 @@ interface PendingLedEntry {
   setBoundTarget(target: Object3D | undefined): void;
 }
 
+interface PendingScreenEntry {
+  readonly live: Scene3DLiveScreen;
+  readonly quadMesh: Mesh | undefined;
+  readonly material: MeshStandardMaterial;
+}
+
 interface InstanceFrame {
   readonly root: Group;
   readonly bodies: Map<string, Group>;
@@ -126,6 +148,8 @@ interface InstanceFrame {
   readonly controls: PendingControlEntry[];
   readonly controlEmitters: Emitter<View3DControlChangeEvent>[];
   readonly leds: PendingLedEntry[];
+  readonly screens: PendingScreenEntry[];
+  readonly screenEmitters: Emitter<void>[];
 }
 
 export class RenderScene implements View3DRenderScene {
@@ -137,6 +161,9 @@ export class RenderScene implements View3DRenderScene {
     { readonly instanceId: string; readonly bodyId: string; readonly dynamic: boolean }
   >();
   readonly #controlLookup = new WeakMap<Object3D, Scene3DLiveControl>();
+  readonly #screenLookup = new WeakMap<Object3D, Scene3DLiveScreen>();
+  readonly #screensChanged = new Emitter<void>();
+  readonly onDidChangeScreens = this.#screensChanged.event;
   #structureVersion = 0;
 
   constructor(private readonly invalidate: () => void) {}
@@ -332,6 +359,33 @@ export class RenderScene implements View3DRenderScene {
     return undefined;
   }
 
+  screens(instanceId?: string): readonly Scene3DLiveScreen[] {
+    if (instanceId !== undefined) {
+      return this.#frames.get(instanceId)?.screens.map((entry) => entry.live) ?? [];
+    }
+    const all: Scene3DLiveScreen[] = [];
+    for (const frame of this.#frames.values()) {
+      for (const entry of frame.screens) all.push(entry.live);
+    }
+    return all;
+  }
+
+  screen(instanceId: string, screenId: string): Scene3DLiveScreen | undefined {
+    return this.#frames.get(instanceId)?.screens.find((entry) => entry.live.screen.id === screenId)
+      ?.live;
+  }
+
+  pickScreen(object: Object3D): Scene3DLiveScreen | undefined {
+    if (object.userData.isLedHalo === true || object.userData.isControlHitArea === true) {
+      return undefined;
+    }
+    for (let node: Object3D | null = object; node !== null; node = node.parent) {
+      const found = this.#screenLookup.get(node);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+
   /** Finds the owning body of a picked mesh, optionally climbing past fixed mounted bodies. */
   pickBody(
     object: Object3D,
@@ -360,6 +414,8 @@ export class RenderScene implements View3DRenderScene {
         controls: [],
         controlEmitters: [],
         leds: [],
+        screens: [],
+        screenEmitters: [],
       };
       this.#frames.set(id, frame);
       this.root.add(frame.root);
@@ -644,6 +700,150 @@ export class RenderScene implements View3DRenderScene {
     };
   }
 
+  addScreen(id: string, screen: View3DScreen): View3DScreenHandle {
+    const frame = this.#ensure(id);
+    const emitter = new Emitter<void>();
+    frame.screenEmitters.push(emitter);
+    const { initialFrame, ...descriptor } = screen;
+    const filter = screen.filter ?? 'nearest';
+    const bgRgba = parseHexColorRgba(screen.backgroundColor);
+    let currentWidth = initialFrame?.width ?? screen.width;
+    let currentHeight = initialFrame?.height ?? screen.height;
+    let rgba = new Uint8ClampedArray(currentWidth * currentHeight * 4);
+    let dataView = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    let hasFrame = initialFrame !== undefined;
+    if (initialFrame !== undefined) {
+      fillRasterRgba(initialFrame, dataView);
+    } else {
+      fillRgbaBackground(rgba, bgRgba);
+    }
+    let brightness =
+      screen.brightness !== undefined && Number.isFinite(screen.brightness)
+        ? Math.max(0, screen.brightness)
+        : 1;
+    let version = 0;
+
+    let currentMap = createScreenTexture(dataView, currentWidth, currentHeight, filter);
+    const material = new MeshStandardMaterial({
+      color: '#181e29',
+      map: currentMap,
+      emissive: '#ffffff',
+      emissiveMap: currentMap,
+      emissiveIntensity: brightness,
+      roughness: 0.35,
+      metalness: 0.05,
+    });
+
+    let quadMesh: Mesh | undefined;
+    if (screen.node === undefined) {
+      const [widthMm, heightMm] = screen.sizeMm!;
+      const hw = widthMm / 2;
+      const hh = heightMm / 2;
+      const geometry = new BufferGeometry();
+      geometry.setAttribute(
+        'position',
+        new Float32BufferAttribute([-hw, hh, 0, hw, hh, 0, hw, -hh, 0, -hw, -hh, 0], 3),
+      );
+      geometry.setAttribute(
+        'normal',
+        new Float32BufferAttribute([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1], 3),
+      );
+      geometry.setAttribute('uv', new Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
+      geometry.setIndex([0, 3, 2, 0, 2, 1]);
+      quadMesh = new Mesh(geometry, material);
+      quadMesh.userData.view3dScreenId = screen.id;
+      applyPose(quadMesh, screen.pose);
+    }
+
+    const live: Scene3DLiveScreen = {
+      instanceId: id,
+      screen: descriptor,
+      get width() {
+        return currentWidth;
+      },
+      get height() {
+        return currentHeight;
+      },
+      get brightness() {
+        return brightness;
+      },
+      get version() {
+        return version;
+      },
+      get hasFrame() {
+        return hasFrame;
+      },
+      get rgba() {
+        return rgba;
+      },
+      onDidUpdate: emitter.event,
+    };
+
+    frame.screens.push({ live, quadMesh, material });
+
+    return {
+      present: (next) => {
+        checkScreenRaster(`Screen ${screen.id} frame`, next);
+        if (next.width === currentWidth && next.height === currentHeight) {
+          fillRasterRgba(next, dataView);
+          currentMap.needsUpdate = true;
+        } else {
+          const prev = currentMap;
+          currentWidth = next.width;
+          currentHeight = next.height;
+          rgba = new Uint8ClampedArray(currentWidth * currentHeight * 4);
+          dataView = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+          fillRasterRgba(next, dataView);
+          currentMap = createScreenTexture(dataView, currentWidth, currentHeight, filter);
+          material.map = currentMap;
+          material.emissiveMap = currentMap;
+          material.needsUpdate = true;
+          prev.dispose();
+        }
+        hasFrame = true;
+        version += 1;
+        emitter.fire();
+        this.invalidate();
+      },
+      presentRect: (x, y, patch) => {
+        checkScreenRaster(`Screen ${screen.id} rect`, patch);
+        if (
+          !Number.isInteger(x) ||
+          !Number.isInteger(y) ||
+          x < 0 ||
+          y < 0 ||
+          x + patch.width > currentWidth ||
+          y + patch.height > currentHeight
+        ) {
+          throw new Error(
+            `Screen ${screen.id} presentRect (${x}, ${y}, ${patch.width}x${patch.height}) is out of bounds (${currentWidth}x${currentHeight})`,
+          );
+        }
+        blitRasterRect(rgba, currentWidth, x, y, patch);
+        currentMap.needsUpdate = true;
+        hasFrame = true;
+        version += 1;
+        emitter.fire();
+        this.invalidate();
+      },
+      setBrightness: (next) => {
+        brightness = Number.isFinite(next) ? Math.max(0, next) : 0;
+        material.emissiveIntensity = brightness;
+        version += 1;
+        emitter.fire();
+        this.invalidate();
+      },
+      clear: () => {
+        fillRgbaBackground(rgba, bgRgba);
+        currentMap.needsUpdate = true;
+        hasFrame = false;
+        version += 1;
+        emitter.fire();
+        this.invalidate();
+      },
+    };
+  }
+
   async loadGlb(id: string, glb: View3DGlb, bytes: Uint8Array): Promise<View3DNodeHandle> {
     const template = await loadGlbTemplate(bytes);
     const model = template.clone(true);
@@ -685,6 +885,8 @@ export class RenderScene implements View3DRenderScene {
     if (frame === undefined) return;
     for (const emitter of frame.controlEmitters) emitter.dispose();
     frame.controlEmitters.length = 0;
+    for (const emitter of frame.screenEmitters) emitter.dispose();
+    frame.screenEmitters.length = 0;
     // Detach surviving mounted children first so disposing parent meshes keeps child GPU assets intact.
     for (const [otherId, otherFrame] of this.#frames) {
       if (otherId === instanceId) continue;
@@ -701,6 +903,7 @@ export class RenderScene implements View3DRenderScene {
     this.#frames.delete(instanceId);
     this.placements.delete(instanceId);
     this.#structureVersion += 1;
+    this.#screensChanged.fire();
     this.invalidate();
   }
 
@@ -742,7 +945,11 @@ export class RenderScene implements View3DRenderScene {
         let cursor: Object3D | undefined = frame.root;
         for (const seg of name.split('/')) {
           if (seg === '') continue;
-          cursor = cursor.getObjectByName(seg);
+          const byNodeId: Object3D | undefined =
+            cursor === frame.root
+              ? frame.nodes.find((entry) => entry.node.userData.view3dNodeId === seg)?.node
+              : undefined;
+          cursor = byNodeId ?? cursor.getObjectByName(seg);
           if (cursor === undefined) return undefined;
         }
         return cursor;
@@ -804,13 +1011,62 @@ export class RenderScene implements View3DRenderScene {
       parent.add(entry.sprite);
       entry.applyToScene();
     }
+    for (const entry of frame.screens) {
+      const body = entry.live.screen.body;
+      const parent = body === undefined ? frame.root : frame.bodies.get(body);
+      if (parent === undefined) {
+        throw new Error(`找不到屏幕 ${entry.live.screen.id} 所属刚体 ${body}`);
+      }
+      if (entry.quadMesh !== undefined) {
+        parent.add(entry.quadMesh);
+        this.#screenLookup.set(entry.quadMesh, entry.live);
+      } else if (entry.live.screen.node !== undefined) {
+        const target = resolveNamedNode(entry.live.screen.node);
+        if (target === undefined) {
+          throw new Error(`找不到屏幕 ${entry.live.screen.id} 关联节点 ${entry.live.screen.node}`);
+        }
+        const boundMeshes: Mesh[] = [];
+        target.traverse((object) => {
+          if (object instanceof Mesh && object.geometry.getAttribute('uv') !== undefined) {
+            boundMeshes.push(object);
+          }
+        });
+        if (boundMeshes.length === 0) {
+          throw new Error(
+            `屏幕 ${entry.live.screen.id} 关联节点 ${entry.live.screen.node} 缺少带 UV 的网格`,
+          );
+        }
+        for (const mesh of boundMeshes) {
+          for (const prevMat of meshMaterials(mesh)) {
+            for (const value of Object.values(prevMat)) {
+              if (
+                value instanceof Texture &&
+                !sharedGlbAssets.has(value) &&
+                value !== sharedLedHaloTexture
+              ) {
+                value.dispose();
+              }
+            }
+            prevMat.dispose();
+          }
+          mesh.material = entry.material;
+          this.#screenLookup.set(mesh, entry.live);
+        }
+      }
+    }
+    if (frame.screens.length > 0) {
+      this.#screensChanged.fire();
+    }
   }
 
   dispose(): void {
     for (const frame of this.#frames.values()) {
       for (const emitter of frame.controlEmitters) emitter.dispose();
       frame.controlEmitters.length = 0;
+      for (const emitter of frame.screenEmitters) emitter.dispose();
+      frame.screenEmitters.length = 0;
     }
+    this.#screensChanged.dispose();
     this.root.removeFromParent();
     disposeMeshes(this.root);
     this.root.clear();
@@ -895,6 +1151,105 @@ function createRasterTexture(source: View3DRasterTexture): DataTexture {
   texture.generateMipmaps = true;
   texture.needsUpdate = true;
   return texture;
+}
+
+function createScreenTexture(
+  data: Uint8Array<ArrayBuffer>,
+  width: number,
+  height: number,
+  filter: 'nearest' | 'linear',
+): DataTexture {
+  const texture = new DataTexture(data, width, height, RGBAFormat);
+  texture.flipY = false;
+  texture.colorSpace = SRGBColorSpace;
+  texture.wrapS = ClampToEdgeWrapping;
+  texture.wrapT = ClampToEdgeWrapping;
+  if (filter === 'nearest') {
+    texture.magFilter = NearestFilter;
+    texture.minFilter = NearestFilter;
+    texture.generateMipmaps = false;
+  } else {
+    texture.magFilter = LinearFilter;
+    texture.minFilter = LinearMipmapLinearFilter;
+    texture.generateMipmaps = true;
+  }
+  texture.needsUpdate = true;
+  return texture;
+}
+
+function parseHexColorRgba(hex: string | undefined): readonly [number, number, number, number] {
+  if (hex === undefined || !/^#[0-9a-f]{6}$/i.test(hex)) return [11, 17, 27, 255];
+  return [
+    Number.parseInt(hex.slice(1, 3), 16),
+    Number.parseInt(hex.slice(3, 5), 16),
+    Number.parseInt(hex.slice(5, 7), 16),
+    255,
+  ];
+}
+
+function fillRgbaBackground(
+  target: Uint8ClampedArray,
+  rgba: readonly [number, number, number, number],
+): void {
+  const [r, g, b, a] = rgba;
+  for (let i = 0; i < target.length; i += 4) {
+    target[i] = r;
+    target[i + 1] = g;
+    target[i + 2] = b;
+    target[i + 3] = a;
+  }
+}
+
+function blitRasterRect(
+  dst: Uint8ClampedArray,
+  dstWidth: number,
+  x: number,
+  y: number,
+  src: View3DRasterTexture,
+): void {
+  const srcWidth = src.width;
+  const srcHeight = src.height;
+  if (src.format === 'rgba') {
+    for (let row = 0; row < srcHeight; row += 1) {
+      const srcStart = row * srcWidth * 4;
+      const dstStart = ((y + row) * dstWidth + x) * 4;
+      dst.set(src.data.subarray(srcStart, srcStart + srcWidth * 4), dstStart);
+    }
+    return;
+  }
+  for (let row = 0; row < srcHeight; row += 1) {
+    const srcRow = row * srcWidth;
+    const dstRow = ((y + row) * dstWidth + x) * 4;
+    for (let col = 0; col < srcWidth; col += 1) {
+      const g = src.data[srcRow + col] ?? 0;
+      const p = dstRow + col * 4;
+      dst[p] = g;
+      dst[p + 1] = g;
+      dst[p + 2] = g;
+      dst[p + 3] = 255;
+    }
+  }
+}
+
+function checkScreenRaster(label: string, texture: View3DRasterTexture): void {
+  const { width, height, format, data } = texture;
+  if (
+    !Number.isInteger(width) ||
+    width < 1 ||
+    width > 4096 ||
+    !Number.isInteger(height) ||
+    height < 1 ||
+    height > 4096
+  ) {
+    throw new Error(`${label} dimensions must be integers in [1, 4096]`);
+  }
+  if (format !== 'gray' && format !== 'rgba') {
+    throw new Error(`${label} format must be 'gray' or 'rgba'`);
+  }
+  const channels = format === 'rgba' ? 4 : 1;
+  if (!(data instanceof Uint8Array) || data.byteLength !== width * height * channels) {
+    throw new Error(`${label} data length must match ${width}x${height} ${format}`);
+  }
 }
 
 function hashGlbBytes(bytes: Uint8Array): string {

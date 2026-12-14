@@ -753,6 +753,138 @@ device AngleSensor() {
     await expect(run('bad-led-missing-target')).rejects.toThrow('requires node or pose');
   });
 
+  it('validates addScreen registrations and strips initialFrame from structured-cloneable View3DPlacement', async () => {
+    const devId = 'test:screens';
+    const { registry, dependencies } = buildRegistry({
+      [devId]: {
+        manifest: {
+          publisher: 'test',
+          name: 'screens',
+          version: '1.0.0',
+          engines: { mica: '^1.0.0' },
+          displayName: 'Screens',
+          pins: {},
+          entries: { view3d: 'view3d.js' },
+          properties: { mode: { type: 'string', default: 'valid' } },
+        },
+        files: {
+          'view3d.js': `export function create(ctx) {
+            const mode = ctx.props.mode;
+            const id = { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] };
+            ctx.addBody({ id: 'base', kind: 'fixed', pose: id });
+            if (mode === 'valid') {
+              const s1 = ctx.addScreen({
+                id: 'oled',
+                label: '主屏',
+                body: 'base',
+                pose: id,
+                sizeMm: [40, 20],
+                width: 64,
+                height: 32,
+                filter: 'nearest',
+                brightness: 1.2,
+                backgroundColor: '#101820',
+                aspectRatio: 2,
+                rotationDeg: 90,
+                initialFrame: {
+                  width: 64,
+                  height: 32,
+                  format: 'gray',
+                  data: new Uint8Array(64 * 32).fill(128),
+                },
+              });
+              s1.present({ width: 64, height: 32, format: 'gray', data: new Uint8Array(64 * 32) });
+              s1.presentRect(0, 0, { width: 2, height: 2, format: 'gray', data: new Uint8Array(4) });
+              s1.setBrightness(0.5);
+              s1.clear();
+              ctx.addScreen({ id: 'glb-lcd', node: 'panel/LCD', width: 320, height: 240, filter: 'linear' });
+            } else if (mode === 'dup-screen') {
+              ctx.addScreen({ id: 's', node: 'N', width: 10, height: 10 });
+              ctx.addScreen({ id: 's', node: 'N2', width: 10, height: 10 });
+            } else if (mode === 'missing-geometry') {
+              ctx.addScreen({ id: 's', pose: id, width: 10, height: 10 });
+            } else if (mode === 'bad-body') {
+              ctx.addScreen({ id: 's', body: 'missing', node: 'N', width: 10, height: 10 });
+            } else if (mode === 'bad-dims') {
+              ctx.addScreen({ id: 's', node: 'N', width: 0, height: 10 });
+            } else if (mode === 'bad-size') {
+              ctx.addScreen({ id: 's', pose: id, sizeMm: [0, 10], width: 10, height: 10 });
+            } else if (mode === 'bad-filter') {
+              ctx.addScreen({ id: 's', node: 'N', width: 10, height: 10, filter: 'cubic' });
+            } else if (mode === 'bad-bg') {
+              ctx.addScreen({ id: 's', node: 'N', width: 10, height: 10, backgroundColor: 'black' });
+            } else if (mode === 'bad-rotation') {
+              ctx.addScreen({ id: 's', node: 'N', width: 10, height: 10, rotationDeg: 45 });
+            } else if (mode === 'bad-initial') {
+              ctx.addScreen({
+                id: 's',
+                node: 'N',
+                width: 2,
+                height: 2,
+                initialFrame: { width: 2, height: 2, format: 'rgba', data: new Uint8Array(4) },
+              });
+            }
+            return {};
+          }`,
+        },
+      },
+    });
+
+    const run = async (mode: string) => {
+      const session = await createView3DSession({
+        document: {
+          version: 2,
+          dependencies,
+          instances: [
+            {
+              id: MOTOR_ID,
+              device: devId,
+              pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+              properties: { mode },
+            },
+          ],
+          mounts: [],
+          connections: [],
+        },
+        registry,
+        loadModule: loadJs,
+        createRenderScene: createHeadlessView3DRenderScene,
+      });
+      const placement = session.placements.get(MOTOR_ID);
+      session.dispose();
+      return placement;
+    };
+
+    const valid = await run('valid');
+    expect(valid?.screens).toHaveLength(2);
+    expect(valid?.screens?.[0]).toEqual({
+      id: 'oled',
+      label: '主屏',
+      body: 'base',
+      pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] },
+      sizeMm: [40, 20],
+      width: 64,
+      height: 32,
+      filter: 'nearest',
+      brightness: 1.2,
+      backgroundColor: '#101820',
+      aspectRatio: 2,
+      rotationDeg: 90,
+    });
+    expect('initialFrame' in (valid?.screens?.[0] ?? {})).toBe(false);
+    expect(() => structuredClone(valid)).not.toThrow();
+
+    await expect(run('dup-screen')).rejects.toThrow('duplicate');
+    await expect(run('missing-geometry')).rejects.toThrow('requires node or both pose and sizeMm');
+    await expect(run('bad-body')).rejects.toThrow('unknown body');
+    await expect(run('bad-dims')).rejects.toThrow('dimensions');
+    await expect(run('bad-size')).rejects.toThrow('sizeMm');
+    await expect(run('bad-filter')).rejects.toThrow('filter');
+    await expect(run('bad-bg')).rejects.toThrow('backgroundColor');
+    await expect(run('bad-rotation')).rejects.toThrow('rotationDeg');
+    await expect(run('bad-initial')).rejects.toThrow('data length');
+  });
+
   it('validates magnetic, gnss, and camera registrations and enforces bridge handle isolation', async () => {
     const devId = 'test:p1-sensors';
     const { registry, dependencies } = buildRegistry({

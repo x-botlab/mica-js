@@ -1441,3 +1441,74 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.mica-scene3d-screen-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mica-scene3d-screen-res {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--mica-muted);
+}
+.mica-scene3d-screen-slot {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 64px;
+  padding: 8px;
+  overflow: hidden;
+  background: var(--mica-bg);
+}
+.mica-scene3d-screen-view.is-fill > .mica-scene3d-screen-slot,
+.mica-scene3d-screen-slot.is-floating {
+  flex: 1;
+  min-height: 0;
+}
+.mica-scene3d-floating-screen {
+  background: var(--mica-panel);
+}
+.mica-scene3d-screen-stage-wrap {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 0;
+}
+.mica-scene3d-screen-stage {
+  position: relative;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--mica-border);
+  border-radius: 4px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.mica-scene3d-screen-stage > canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.mica-scene3d-screen-stage[data-filter='nearest'] > canvas {
+  image-rendering: pixelated;
+}
+.mica-scene3d-screen-off-badge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  background: rgba(15, 23, 42, 0.8);
+  color: var(--mica-muted);
+  pointer-events: none;
+}
