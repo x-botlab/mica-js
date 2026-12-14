@@ -256,7 +256,7 @@
     background: color-mix(in srgb, var(--scene-glass-ink) 10%, transparent);
   }
   &[aria-pressed='true'],
-  &[aria-expanded='true'],
+  &:not(.mica-scene3d-tree-toggle)[aria-expanded='true'],
   &[aria-checked='true'],
   &.mica-scene3d-resume {
     background: color-mix(in srgb, var(--scene-glass-ink) 18%, transparent);
@@ -792,12 +792,25 @@
     flip-inline,
     flip-block flip-inline;
   margin: 4px 0;
-  width: max(220px, anchor-size(width));
-  max-width: calc(100vw - 12px);
+  min-width: max(240px, anchor-size(width));
+  width: max-content;
+  max-width: min(340px, calc(100vw - 12px));
   max-height: min(300px, 45vh);
   overflow: auto;
   padding: 4px;
   color: var(--mica-text);
+}
+.mica-scene3d-frame-menu .mica-scene3d-row {
+  white-space: nowrap;
+}
+.mica-scene3d-frame-menu .mica-scene3d-row .codicon {
+  flex-shrink: 0;
+}
+.mica-scene3d-frame-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .mica-scene3d-frame-menu .codicon-check {
   margin-inline-start: auto;
