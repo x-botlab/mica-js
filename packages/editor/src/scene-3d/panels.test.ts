@@ -23,6 +23,17 @@ import {
   snapPathCursorPoint,
 } from './viewport-utils';
 import { ScenePendingWirePanel, SceneWirePanel } from './wire-panel';
+import { RenderScene } from './render-scene';
+import {
+  DeviceScreenViewsPart,
+  FloatingScreenViewsPart,
+  clearInstanceScreenLayouts,
+  effectiveScreenAspectRatio,
+  getScreenSessionLayout,
+  patchScreenSessionLayout,
+  resolveWorkbenchScreenState,
+  type ScreenViewSessionLayout,
+} from './screen-views';
 
 describe('scene panels', () => {
   it('overlays the canvas on phones and keeps the desktop sidebar inline', () => {
@@ -420,5 +431,172 @@ describe('ScenePathPanel & ScenePhysicsPanel', () => {
     ];
     expect(sameConnections(a, b)).toBe(true);
     expect(sameConnections(a, [{ ...b[0]!, color: '#ffffff' }])).toBe(false);
+  });
+});
+
+describe('DeviceScreenViewsPart & FloatingScreenViewsPart', () => {
+  it('renders sidebar screens, supports fill/collapse/filter/off-badge, floating windows, and session layout transitions', () => {
+    const scene = new RenderScene(vi.fn());
+    const oledHandle = scene.addScreen('rover-1', {
+      id: 'oled',
+      label: '状态 OLED',
+      pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] },
+      sizeMm: [40, 20],
+      width: 128,
+      height: 64,
+      filter: 'nearest',
+    });
+    scene.addScreen('rover-1', {
+      id: 'aux',
+      label: '副屏',
+      pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] },
+      sizeMm: [30, 20],
+      width: 64,
+      height: 32,
+      rotationDeg: 90,
+      brightness: 0,
+    });
+    scene.addScreen('console-1', {
+      id: 'panel',
+      label: '控制台屏',
+      pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] },
+      sizeMm: [60, 30],
+      width: 80,
+      height: 40,
+    });
+    scene.place({
+      instanceId: 'rover-1',
+      pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] },
+      mount: undefined,
+      bodies: [],
+      colliders: [],
+      joints: [],
+      actuators: [],
+      connectors: [],
+      contacts: [],
+      snapSurfaces: [],
+      sampleRays: [],
+      imus: [],
+      encoders: [],
+      contactSensors: [],
+    });
+    scene.place({
+      instanceId: 'console-1',
+      pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] },
+      mount: undefined,
+      bodies: [],
+      colliders: [],
+      joints: [],
+      actuators: [],
+      connectors: [],
+      contacts: [],
+      snapSurfaces: [],
+      sampleRays: [],
+      imus: [],
+      encoders: [],
+      contactSensors: [],
+    });
+
+    const allScreens = scene.screens();
+    const roverAux = scene.screen('rover-1', 'aux')!;
+    expect(effectiveScreenAspectRatio(roverAux)).toBeCloseTo(2 / 3, 5);
+
+    // Edit mode hides 2D screens even when screens exist in scene
+    const editState = resolveWorkbenchScreenState({
+      running: false,
+      activeId: 'rover-1',
+      allScreens,
+      layouts: {},
+    });
+    expect(editState.activeScreens).toEqual([]);
+    expect(editState.sidebarScreens).toEqual([]);
+    expect(editState.floatingScreens).toEqual([]);
+    expect(editState.hasExpandedSidebarScreens).toBe(false);
+
+    // Run mode shows active instance sidebar screens
+    let layouts: Readonly<Record<string, ScreenViewSessionLayout>> = {};
+    const runRoverState = resolveWorkbenchScreenState({
+      running: true,
+      activeId: 'rover-1',
+      allScreens,
+      layouts,
+    });
+    expect(runRoverState.sidebarScreens).toHaveLength(2);
+    expect(runRoverState.hasExpandedSidebarScreens).toBe(true);
+
+    const sidebarHtml = renderToStaticMarkup(
+      createElement(DeviceScreenViewsPart, {
+        screens: runRoverState.sidebarScreens,
+        getLayout: (inst, id) => getScreenSessionLayout(layouts, inst, id),
+        fillLastExpanded: true,
+        onChangeLayout: vi.fn(),
+      }),
+    );
+    expect(sidebarHtml).toContain('状态 OLED');
+    expect(sidebarHtml).toContain('128×64');
+    expect(sidebarHtml).toContain('副屏');
+    expect(sidebarHtml).toContain('64×32');
+    expect(sidebarHtml).toContain('data-filter="nearest"');
+    expect(sidebarHtml).toContain('息屏');
+    expect(sidebarHtml).toContain('mica-wb-html-view mica-scene3d-screen-view is-fill');
+    expect(sidebarHtml).toContain('mica-wb-panel-resizer');
+
+    // Pop out rover-1/oled to floating and switch selection to console-1: floating window stays!
+    layouts = patchScreenSessionLayout(layouts, 'rover-1', 'oled', {
+      location: 'floating',
+      collapsed: false,
+    });
+    layouts = patchScreenSessionLayout(layouts, 'rover-1', 'aux', {
+      collapsed: true,
+      filterOverride: 'linear',
+    });
+    const switchedState = resolveWorkbenchScreenState({
+      running: true,
+      activeId: 'console-1',
+      allScreens,
+      layouts,
+    });
+    expect(switchedState.sidebarScreens.map((s) => s.screen.id)).toEqual(['panel']);
+    expect(switchedState.floatingScreens.map((s) => `${s.instanceId}/${s.screen.id}`)).toEqual([
+      'rover-1/oled',
+    ]);
+
+    oledHandle.setBrightness(0.8);
+    const consoleState = resolveWorkbenchScreenState({
+      running: true,
+      activeId: 'rover-1',
+      allScreens,
+      layouts,
+    });
+    expect(consoleState.hasExpandedSidebarScreens).toBe(false);
+
+    const floatingHtml = renderToStaticMarkup(
+      createElement(FloatingScreenViewsPart, {
+        screens: switchedState.floatingScreens,
+        getInstanceLabel: (id) => (id === 'rover-1' ? '巡检车' : id),
+        getLayout: (inst, id) => getScreenSessionLayout(layouts, inst, id),
+        onChangeLayout: vi.fn(),
+        onDock: vi.fn(),
+        onSelectInstance: vi.fn(),
+      }),
+    );
+    expect(floatingHtml).toContain('巡检车 · 状态 OLED');
+    expect(floatingHtml).toContain('128×64');
+    expect(floatingHtml).toContain('停靠状态 OLED');
+    expect(floatingHtml).toContain('mica-wb-floating-resizer-se');
+
+    // Dock / reset clears instance screen layout back to sidebar default
+    layouts = clearInstanceScreenLayouts(layouts, 'rover-1');
+    const resetState = resolveWorkbenchScreenState({
+      running: true,
+      activeId: 'rover-1',
+      allScreens,
+      layouts,
+    });
+    expect(resetState.floatingScreens).toEqual([]);
+    expect(resetState.sidebarScreens).toHaveLength(2);
+    expect(resetState.hasExpandedSidebarScreens).toBe(true);
+
+    scene.dispose();
   });
 });

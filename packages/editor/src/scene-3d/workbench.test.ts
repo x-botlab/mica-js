@@ -22,6 +22,25 @@ const renderedNodes = vi.hoisted(() => ({
   renderCount: 0,
   lastControls: undefined as
     { assertCanAddDevice?: (lock: DeviceLock) => Promise<void> } | undefined,
+  lastSession: undefined as
+    | {
+        readonly renderScene: {
+          screens(id?: string): readonly {
+            readonly hasFrame: boolean;
+            readonly rgba: Uint8ClampedArray;
+          }[];
+          screen(
+            id: string,
+            screenId: string,
+          ):
+            | {
+                readonly hasFrame: boolean;
+                readonly rgba: Uint8ClampedArray;
+              }
+            | undefined;
+        };
+      }
+    | undefined,
 }));
 
 vi.mock('react-dom/client', () => ({
@@ -29,10 +48,12 @@ vi.mock('react-dom/client', () => ({
     render(element?: {
       readonly props?: {
         readonly controls?: { assertCanAddDevice?: (lock: DeviceLock) => Promise<void> };
+        readonly session?: typeof renderedNodes.lastSession;
       };
     }) {
       renderedNodes.renderCount += 1;
       renderedNodes.lastControls = element?.props?.controls;
+      renderedNodes.lastSession = element?.props?.session;
     },
     unmount() {
       renderedNodes.unmountCount += 1;
@@ -1102,5 +1123,120 @@ describe('Scene3DWorkbench regression suite', () => {
     await expect(workbench.debug.pause(BOARD_ID)).rejects.toMatchObject({
       code: 'debug/disconnected',
     });
+  });
+
+  it('registers addScreen devices on the workbench renderScene across edit and run modes without requiring htmlViews', async () => {
+    const manifest: UnifiedDeviceManifest = {
+      publisher: 'demo',
+      name: 'oled-panel',
+      version: '1.0.0',
+      engines: { mica: '^1.0.0' },
+      displayName: 'OLED Panel',
+      properties: {},
+      pins: {},
+      entries: { view3d: 'view3d.js' },
+    };
+    const viewSource = `
+      export function create(ctx) {
+        const screen = ctx.addScreen({
+          id: 'main-oled',
+          label: '主屏',
+          pose: { positionMm: [0, 10, 0], orientation: [0, 0, 0, 1] },
+          sizeMm: [40, 20],
+          width: 4,
+          height: 2,
+          initialFrame: {
+            width: 4,
+            height: 2,
+            format: 'gray',
+            data: new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]),
+          },
+        });
+        return {
+          initialize() {
+            screen.present({
+              width: 4,
+              height: 2,
+              format: 'rgba',
+              data: new Uint8Array(32).fill(255),
+            });
+          },
+          dispose() {},
+        };
+      }
+    `;
+    const files: Record<string, Uint8Array> = {
+      'package.json': new TextEncoder().encode(JSON.stringify(manifest, null, 2)),
+      'view3d.js': new TextEncoder().encode(viewSource),
+    };
+    const table: Record<string, { size: number; integrity: string }> = {};
+    for (const [path, bytes] of Object.entries(files)) {
+      table[path] = {
+        size: bytes.length,
+        integrity: await sha256(new TextDecoder().decode(bytes)),
+      };
+    }
+    const devId = 'demo:oled-panel';
+    const integrity = await sha256(
+      canonicalJson({ id: devId, version: manifest.version, files: table }),
+    );
+    const lock: DeviceLock = { id: devId, version: manifest.version, integrity };
+    const registry: DeviceRegistry = {
+      async open(requested) {
+        if (requested.id !== lock.id || requested.integrity !== lock.integrity) {
+          throw new Error(`Unknown package ${requested.id}`);
+        }
+        return {
+          lock,
+          files: Object.fromEntries(
+            Object.entries(table).map(([path, entry]) => [
+              path,
+              { size: entry.size, integrity: entry.integrity },
+            ]),
+          ) as PackageFiles['files'],
+          async read(path) {
+            return Uint8Array.from(files[path]!);
+          },
+        };
+      },
+    };
+    const document: Scene3DDocument = {
+      version: 2,
+      dependencies: { [devId]: { version: lock.version, integrity: lock.integrity } },
+      instances: [{ id: BOARD_ID, device: devId, name: 'OLED 面板', pose: IDENTITY }],
+      mounts: [],
+      connections: [],
+    };
+    const loadModule = async (source: Uint8Array) =>
+      import(
+        `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+      ) as Promise<View3DModule>;
+
+    const workbench = await createScene3DWorkbench(createHostElement().host, {
+      document,
+      registry,
+      loadModule,
+      startRun: async () => ({
+        getModel: () => undefined,
+        dispose: async () => undefined,
+      }),
+    });
+    cleanups.push(() => workbench.dispose());
+
+    expect(workbench.getState().mode).toBe('edit');
+    expect(renderedNodes.lastSession!.renderScene.screens(BOARD_ID)).toHaveLength(1);
+    expect(renderedNodes.lastSession!.renderScene.screen(BOARD_ID, 'main-oled')?.hasFrame).toBe(
+      true,
+    );
+
+    await workbench.executeCommand('simulation.start');
+    expect(workbench.getState().mode).toBe('run');
+    const runScreen = renderedNodes.lastSession!.renderScene.screen(BOARD_ID, 'main-oled')!;
+    expect(runScreen).toBeDefined();
+    expect(Array.from(runScreen.rgba.slice(0, 4))).toEqual([255, 255, 255, 255]);
+
+    await workbench.executeCommand('simulation.stop');
+    expect(workbench.getState().mode).toBe('edit');
+    expect(renderedNodes.lastSession!.renderScene.screens(BOARD_ID)).toHaveLength(1);
   });
 });

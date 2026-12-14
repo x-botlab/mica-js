@@ -49,6 +49,7 @@ export {
   type InspectableView3DLedHandle,
   type InspectableView3DMeshHandle,
   type InspectableView3DRenderScene,
+  type InspectableView3DScreenHandle,
 } from './inspectable.js';
 export { PhysicsRuntimeError, createInstancePhysicsBridge } from './physics.js';
 export type {

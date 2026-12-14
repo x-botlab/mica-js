@@ -1016,6 +1016,12 @@ export async function createScene3DTestbench<
         meshes() {
           return inspectable.meshes();
         },
+        screen(id: string) {
+          return inspectable.screen(id);
+        },
+        screens() {
+          return inspectable.screens();
+        },
         get audio() {
           return audioByInstance.get(instanceId);
         },

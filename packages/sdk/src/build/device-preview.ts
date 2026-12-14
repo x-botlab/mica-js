@@ -19,7 +19,9 @@ import type {
   View3DModule,
   View3DNode,
   View3DNodeHandle,
+  View3DRasterTexture,
   View3DRenderScene,
+  View3DScreen,
 } from '../view3d/types.js';
 import { createRelease, type DevicePackageFile } from './unified-package.js';
 import { renderDeviceCover } from './device-cover.js';
@@ -70,12 +72,45 @@ export async function generateDeviceCover(
   const scene = document.createScene('Device preview');
   const buffer = document.createBuffer();
   const nodes = new Map<Node, string | undefined>();
+  const nodesById = new Map<string, Node>();
   const models = new Map<string, Promise<Document>>();
   const newNode = (input: View3DNode): Node => {
     const node = document.createNode(input.id);
     setPose(node, input.pose);
     nodes.set(node, input.body);
+    nodesById.set(input.id, node);
     return node;
+  };
+  const findDescendantByName = (rootNode: Node | Scene, name: string): Node | undefined => {
+    for (const child of rootNode.listChildren()) {
+      if (child.getName() === name) return child;
+      const nested = findDescendantByName(child, name);
+      if (nested !== undefined) return nested;
+    }
+    return undefined;
+  };
+  const resolveNodePath = (name: string): Node | undefined => {
+    if (!name.includes('/')) {
+      return nodesById.get(name) ?? findDescendantByName(scene, name);
+    }
+    const segments = name.split('/').filter((seg) => seg !== '');
+    if (segments.length === 0) return undefined;
+    let cursor: Node | undefined =
+      nodesById.get(segments[0]!) ?? findDescendantByName(scene, segments[0]!);
+    if (cursor === undefined) return undefined;
+    for (let i = 1; i < segments.length; i += 1) {
+      cursor = findDescendantByName(cursor, segments[i]!);
+      if (cursor === undefined) return undefined;
+    }
+    return cursor;
+  };
+  const findFirstMeshNode = (rootNode: Node): Node | undefined => {
+    if (rootNode.getMesh() !== null) return rootNode;
+    for (const child of rootNode.listChildren()) {
+      const found = findFirstMeshNode(child);
+      if (found !== undefined) return found;
+    }
+    return undefined;
   };
 
   const renderer: View3DRenderScene = {
@@ -163,6 +198,148 @@ export async function generateDeviceCover(
         setEmissive() {},
         updateTexture() {
           throw new Error('Cannot update a GLB texture through this handle');
+        },
+      };
+    },
+    addScreen(_id, screen: View3DScreen) {
+      let currentFrame: View3DRasterTexture | undefined = screen.initialFrame;
+      let currentBrightness = screen.brightness ?? 1;
+      let standaloneNode: Node | undefined;
+      if (screen.node === undefined) {
+        standaloneNode = newNode({
+          id: screen.id,
+          ...(screen.body === undefined ? {} : { body: screen.body }),
+          ...(screen.pose === undefined ? {} : { pose: screen.pose }),
+        });
+        const [widthMm, heightMm] = screen.sizeMm!;
+        const hw = widthMm / 2000;
+        const hh = heightMm / 2000;
+        const primitive = document
+          .createPrimitive()
+          .setAttribute(
+            'POSITION',
+            document
+              .createAccessor()
+              .setBuffer(buffer)
+              .setType('VEC3')
+              .setArray(new Float32Array([-hw, hh, 0, hw, hh, 0, hw, -hh, 0, -hw, -hh, 0])),
+          )
+          .setAttribute(
+            'NORMAL',
+            document
+              .createAccessor()
+              .setBuffer(buffer)
+              .setType('VEC3')
+              .setArray(new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1])),
+          )
+          .setAttribute(
+            'TEXCOORD_0',
+            document
+              .createAccessor()
+              .setBuffer(buffer)
+              .setType('VEC2')
+              .setArray(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1])),
+          )
+          .setIndices(
+            document
+              .createAccessor()
+              .setBuffer(buffer)
+              .setType('SCALAR')
+              .setArray(new Uint16Array([0, 3, 2, 0, 2, 1])),
+          );
+        standaloneNode.setMesh(document.createMesh(screen.id).addPrimitive(primitive));
+      }
+      pendingTextures.push(async () => {
+        const targetNode =
+          standaloneNode ??
+          (() => {
+            const resolved = resolveNodePath(screen.node!);
+            return resolved === undefined ? undefined : findFirstMeshNode(resolved);
+          })();
+        const mesh = targetNode?.getMesh();
+        if (mesh === null || mesh === undefined) return;
+        const bgHex = screen.backgroundColor ?? '#0b111b';
+        const bgColor: [number, number, number, number] = [1, 1, 1, 1];
+        ColorUtils.hexToFactor(Number.parseInt(bgHex.slice(1), 16), bgColor);
+        const material = document
+          .createMaterial(`screen:${screen.id}`)
+          .setBaseColorFactor(currentFrame === undefined ? bgColor : [1, 1, 1, 1])
+          .setMetallicFactor(0)
+          .setRoughnessFactor(0.35)
+          .setDoubleSided(true);
+        if (currentFrame !== undefined) {
+          const png = await encodeRaster(currentFrame);
+          const tex = document
+            .createTexture(`screen:${screen.id}`)
+            .setMimeType('image/png')
+            .setImage(png);
+          material.setBaseColorTexture(tex);
+          if (currentBrightness > 0) {
+            const factor = Math.min(1, currentBrightness);
+            material.setEmissiveTexture(tex).setEmissiveFactor([factor, factor, factor]);
+          }
+        }
+        for (const primitive of mesh.listPrimitives()) {
+          primitive.setMaterial(material);
+        }
+      });
+      return {
+        present(frame) {
+          currentFrame = frame;
+        },
+        presentRect(x, y, patch) {
+          const w = currentFrame?.width ?? screen.width;
+          const h = currentFrame?.height ?? screen.height;
+          if (x < 0 || y < 0 || x + patch.width > w || y + patch.height > h) return;
+          const base = new Uint8Array(w * h * 4);
+          if (currentFrame !== undefined) {
+            if (currentFrame.format === 'rgba') base.set(currentFrame.data);
+            else {
+              for (let i = 0, p = 0; i < w * h; i += 1, p += 4) {
+                const g = currentFrame.data[i] ?? 0;
+                base[p] = g;
+                base[p + 1] = g;
+                base[p + 2] = g;
+                base[p + 3] = 255;
+              }
+            }
+          } else {
+            const bgHex = screen.backgroundColor ?? '#0b111b';
+            const r = Number.parseInt(bgHex.slice(1, 3), 16);
+            const g = Number.parseInt(bgHex.slice(3, 5), 16);
+            const b = Number.parseInt(bgHex.slice(5, 7), 16);
+            for (let i = 0; i < base.length; i += 4) {
+              base[i] = r;
+              base[i + 1] = g;
+              base[i + 2] = b;
+              base[i + 3] = 255;
+            }
+          }
+          for (let row = 0; row < patch.height; row += 1) {
+            for (let col = 0; col < patch.width; col += 1) {
+              const dst = ((y + row) * w + (x + col)) * 4;
+              if (patch.format === 'rgba') {
+                const src = (row * patch.width + col) * 4;
+                base[dst] = patch.data[src] ?? 0;
+                base[dst + 1] = patch.data[src + 1] ?? 0;
+                base[dst + 2] = patch.data[src + 2] ?? 0;
+                base[dst + 3] = patch.data[src + 3] ?? 255;
+              } else {
+                const g = patch.data[row * patch.width + col] ?? 0;
+                base[dst] = g;
+                base[dst + 1] = g;
+                base[dst + 2] = g;
+                base[dst + 3] = 255;
+              }
+            }
+          }
+          currentFrame = { width: w, height: h, format: 'rgba', data: base };
+        },
+        setBrightness(brightness) {
+          currentBrightness = Number.isFinite(brightness) ? Math.max(0, brightness) : 0;
+        },
+        clear() {
+          currentFrame = undefined;
         },
       };
     },

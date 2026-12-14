@@ -554,7 +554,7 @@ describe('Scene3D testbench (L2 mock physics & overrides)', () => {
         expect(bench.electrical.pin('console', 'GRIP_CTRL').voltage).toBeCloseTo(3.3, 1);
         expect(bench.electrical.pin('console', 'GAIN_OUT').voltage).toBeCloseTo(0.8 * 3.3, 1);
         expect(bench.view3d('console').led('led-grip').intensity).toBeGreaterThan(1);
-        expect(bench.view3d('console').mesh('oled').textureUpdateCount).toBeGreaterThanOrEqual(2);
+        expect(bench.view3d('console').screen('oled').presentCount).toBeGreaterThanOrEqual(2);
 
         await bench.reset();
         await bench.advanceFor(ms(2));

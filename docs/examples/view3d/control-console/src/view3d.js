@@ -1,4 +1,5 @@
 const IDENTITY = [0, 0, 0, 1];
+const TOP_NORMAL_QUAT = [-Math.SQRT1_2, 0, 0, Math.SQRT1_2];
 const BACK_NORMAL_QUAT = [0, 1, 0, 0];
 
 function boxMeshData(hx, hy, hz, cx = 0, cy = 0, cz = 0) {
@@ -105,24 +106,17 @@ export function create(ctx) {
   });
 
   // Top OLED display screen
-  const screenHandle = ctx.addMesh({
+  const screenHandle = ctx.addScreen({
     id: 'oled',
+    label: 'OLED 状态屏',
     body: 'console',
-    color: '#ffffff',
-    verticesMm: [
-      [-58, 29.4, -30],
-      [58, 29.4, -30],
-      [58, 29.4, -4],
-      [-58, 29.4, -4],
-    ],
-    triangles: [0, 3, 2, 0, 2, 1],
-    uvs: [
-      [0, 0],
-      [1, 0],
-      [1, 1],
-      [0, 1],
-    ],
-    texture: renderOledTexture(0.5, false, false),
+    pose: { positionMm: [0, 29.4, -17], orientation: TOP_NORMAL_QUAT },
+    sizeMm: [116, 26],
+    width: 64,
+    height: 28,
+    filter: 'nearest',
+    brightness: 1,
+    initialFrame: renderOledTexture(0.5, false, false),
   });
 
   // Knob body + pointer notch
@@ -228,7 +222,7 @@ export function create(ctx) {
     ledPwr.set(1);
     ledGrip.set(state.grip ? 1.2 : 0);
     ledPulse.set(state.pulse ? 1.2 : 0);
-    screenHandle.updateTexture?.(renderOledTexture(state.gain, state.grip, state.pulse));
+    screenHandle.present(renderOledTexture(state.gain, state.grip, state.pulse));
   };
 
   return {

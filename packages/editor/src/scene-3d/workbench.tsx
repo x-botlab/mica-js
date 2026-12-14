@@ -114,6 +114,15 @@ import type { PlacementKind } from './placement';
 import { InspectorGroup, PoseFields, PropertyField } from './property-fields';
 import { Scene3DToolbar, type RunTool } from './toolbar';
 import { SceneDebugPanel } from './debug-panel';
+import {
+  DeviceScreenViewsPart,
+  FloatingScreenViewsPart,
+  clearInstanceScreenLayouts,
+  getScreenSessionLayout,
+  patchScreenSessionLayout,
+  resolveWorkbenchScreenState,
+  type ScreenViewSessionLayout,
+} from './screen-views';
 import { Scene3DReplayTimeline } from './replay-timeline';
 import {
   Scene3DBottomBars,
@@ -1756,6 +1765,14 @@ function Workbench({
     },
     () => session.renderScene.structureVersion,
   );
+  const [, setScreenVersion] = useState(0);
+  const [screenLayouts, setScreenLayouts] = useState<
+    Readonly<Record<string, ScreenViewSessionLayout>>
+  >({});
+  useEffect(() => {
+    const sub = scene.onDidChangeScreens(() => setScreenVersion((n) => n + 1));
+    return () => sub.dispose();
+  }, [scene]);
   const viewportHost = useRef<HTMLDivElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
@@ -3105,8 +3122,40 @@ function Workbench({
       });
     }
   }
+  const allRunScreens = running ? scene.screens() : [];
+  const { activeScreens, sidebarScreens, floatingScreens, hasExpandedSidebarScreens } =
+    resolveWorkbenchScreenState({
+      running,
+      activeId,
+      allScreens: allRunScreens,
+      layouts: screenLayouts,
+    });
+  const getScreenLayout = (instanceId: string, screenId: string): ScreenViewSessionLayout =>
+    getScreenSessionLayout(screenLayouts, instanceId, screenId);
+  const updateScreenLayout = (
+    instanceId: string,
+    screenId: string,
+    patch: Partial<ScreenViewSessionLayout>,
+  ) => {
+    setScreenLayouts((prev) => patchScreenSessionLayout(prev, instanceId, screenId, patch));
+  };
+  const resetScreenLayouts = (instanceId: string) => {
+    setScreenLayouts((prev) => clearInstanceScreenLayouts(prev, instanceId));
+  };
+  const hasExpandedHtmlViews =
+    running &&
+    htmlViews !== undefined &&
+    Boolean(
+      activeLayout?.views.some(
+        (view) =>
+          view.location === 'sidebar' &&
+          !view.collapsed &&
+          manifest?.view?.[view.viewId] !== undefined,
+      ),
+    );
   const multipleInfoViews =
     deviceViewIds.size > 0 ||
+    activeScreens.length > 0 ||
     registry.views.some((view) => view.containerId === 'mica.inspector' && registry.visible(view));
   const propertyActions =
     activeId === undefined || activeLayout === undefined ? undefined : (
@@ -3114,7 +3163,10 @@ function Workbench({
         type="button"
         title="恢复视图布局"
         aria-label="恢复视图布局"
-        onClick={() => changeViewLayout(activeId, undefined)}
+        onClick={() => {
+          changeViewLayout(activeId, undefined);
+          resetScreenLayouts(activeId);
+        }}
       >
         <Icon name="discard" />
       </button>
@@ -3136,15 +3188,7 @@ function Workbench({
               <Icon name={view.icon ?? 'link-external'} />
             </button>
           ));
-  const fillInspector =
-    !running ||
-    htmlViews === undefined ||
-    !activeLayout?.views.some(
-      (view) =>
-        view.location === 'sidebar' &&
-        !view.collapsed &&
-        manifest?.view?.[view.viewId] !== undefined,
-    );
+  const fillInspector = !hasExpandedHtmlViews && !hasExpandedSidebarScreens;
   const inspectorContainer = activeContainer === 'mica.inspector';
   const toolbarExtraItems = registry.toolbar.filter((item) => registry.visible(item));
   function guideContext(): (typeof sceneGuideChapters)[number]['id'] {
@@ -3917,6 +3961,14 @@ function Workbench({
                         }
                       />
                     )}
+                    {running && sidebarScreens.length > 0 && (
+                      <DeviceScreenViewsPart
+                        screens={sidebarScreens}
+                        getLayout={getScreenLayout}
+                        fillLastExpanded={!hasExpandedHtmlViews}
+                        onChangeLayout={updateScreenLayout}
+                      />
+                    )}
                     {running && htmlViews !== undefined && (
                       <DeviceHtmlViewsPart
                         htmlViews={htmlViews}
@@ -3974,6 +4026,23 @@ function Workbench({
           problemCount={error === undefined ? 0 : 1}
           onActivate={(id) => controls.openContainer(activeContainer === id ? undefined : id)}
         />
+        {running && floatingScreens.length > 0 && (
+          <FloatingScreenViewsPart
+            screens={floatingScreens}
+            getInstanceLabel={label}
+            getLayout={getScreenLayout}
+            onChangeLayout={updateScreenLayout}
+            onDock={(instanceId, screenId) => {
+              updateScreenLayout(instanceId, screenId, {
+                location: 'sidebar',
+                collapsed: false,
+              });
+              select(instanceId);
+              controls.openContainer('mica.inspector');
+            }}
+            onSelectInstance={(instanceId) => select(instanceId)}
+          />
+        )}
         {htmlViews !== undefined && (
           <FloatingHtmlViewsPart
             htmlViews={htmlViews}

@@ -5,6 +5,7 @@ import {
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
+  NearestFilter,
   Quaternion,
   RGBAFormat,
   Sprite,
@@ -721,6 +722,180 @@ describe('RenderScene controls and unified LEDs', () => {
     } finally {
       scene.dispose();
       parseSpy.mockRestore();
+    }
+  });
+});
+
+describe('RenderScene screens', () => {
+  it('builds standalone quad screens, supports present, presentRect, setBrightness, clear, and pickScreen', () => {
+    const invalidate = vi.fn();
+    const scene = new RenderScene(invalidate);
+    const screenListEvents = vi.fn();
+    scene.onDidChangeScreens(screenListEvents);
+
+    const handle = scene.addScreen('inst-1', {
+      id: 'oled',
+      label: '状态屏',
+      body: 'base',
+      pose: { positionMm: [0, 10, 0], orientation: IDENTITY },
+      sizeMm: [40, 20],
+      width: 4,
+      height: 2,
+      backgroundColor: '#102030',
+      initialFrame: {
+        width: 4,
+        height: 2,
+        format: 'gray',
+        data: new Uint8Array([0, 64, 128, 255, 10, 20, 30, 40]),
+      },
+    });
+
+    scene.place(
+      makePlacement('inst-1', {
+        bodies: [
+          { id: 'base', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+        ],
+      }),
+    );
+
+    expect(screenListEvents).toHaveBeenCalledTimes(1);
+    expect(scene.screens()).toHaveLength(1);
+    const live = scene.screen('inst-1', 'oled')!;
+    expect(live).toBeDefined();
+    expect(live.hasFrame).toBe(true);
+    expect(live.width).toBe(4);
+    expect(live.height).toBe(2);
+    expect(live.brightness).toBe(1);
+    expect(Array.from(live.rgba.slice(0, 8))).toEqual([0, 0, 0, 255, 64, 64, 64, 255]);
+
+    const bodyGroup = scene.frame('inst-1', 'base')!;
+    const quadMesh = bodyGroup.children.find(
+      (child) => child instanceof Mesh && child.userData.view3dScreenId === 'oled',
+    ) as Mesh;
+    expect(quadMesh).toBeDefined();
+    expect(scene.pickScreen(quadMesh)).toBe(live);
+
+    const mat = quadMesh.material as MeshStandardMaterial;
+    const firstTex = mat.map as DataTexture;
+    expect(firstTex.magFilter).toBe(NearestFilter);
+    expect(firstTex.minFilter).toBe(NearestFilter);
+    expect(mat.emissiveMap).toBe(firstTex);
+    expect(mat.emissiveIntensity).toBe(1);
+
+    const updates = vi.fn();
+    live.onDidUpdate(updates);
+
+    handle.presentRect(1, 0, {
+      width: 2,
+      height: 1,
+      format: 'rgba',
+      data: new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255]),
+    });
+    expect(updates).toHaveBeenCalledTimes(1);
+    expect(Array.from(live.rgba.slice(4, 12))).toEqual([255, 0, 0, 255, 0, 255, 0, 255]);
+    expect(mat.map).toBe(firstTex);
+
+    expect(() =>
+      handle.presentRect(3, 0, {
+        width: 2,
+        height: 1,
+        format: 'rgba',
+        data: new Uint8Array(8),
+      }),
+    ).toThrow('out of bounds');
+
+    handle.setBrightness(0.25);
+    expect(live.brightness).toBe(0.25);
+    expect(mat.emissiveIntensity).toBe(0.25);
+
+    handle.present({
+      width: 2,
+      height: 1,
+      format: 'rgba',
+      data: new Uint8Array([1, 2, 3, 255, 4, 5, 6, 255]),
+    });
+    expect(live.width).toBe(2);
+    expect(live.height).toBe(1);
+    expect(mat.map).not.toBe(firstTex);
+    expect(mat.emissiveMap).toBe(mat.map);
+
+    handle.clear();
+    expect(live.hasFrame).toBe(false);
+    expect(Array.from(live.rgba)).toEqual([0x10, 0x20, 0x30, 255, 0x10, 0x20, 0x30, 255]);
+
+    scene.removeInstance('inst-1');
+    expect(scene.screens()).toHaveLength(0);
+    expect(screenListEvents).toHaveBeenCalledTimes(2);
+    scene.dispose();
+  });
+
+  it('binds addScreen to addMesh and GLB nodes with UV coordinates', async () => {
+    const scene = new RenderScene(vi.fn());
+
+    scene.addMesh('inst-mesh', {
+      id: 'panel',
+      verticesMm: [
+        [-10, 0, -5],
+        [10, 0, -5],
+        [10, 0, 5],
+        [-10, 0, 5],
+      ],
+      triangles: [0, 3, 2, 0, 2, 1],
+      uvs: [
+        [0, 0],
+        [1, 0],
+        [1, 1],
+        [0, 1],
+      ],
+      color: '#ffffff',
+    });
+    const meshScreenHandle = scene.addScreen('inst-mesh', {
+      id: 'panel-screen',
+      node: 'panel',
+      width: 2,
+      height: 1,
+    });
+    scene.place(makePlacement('inst-mesh'));
+
+    const panelGroup = scene.instance('inst-mesh')!.children[0]!;
+    const panelMesh = panelGroup.children[0] as Mesh;
+    expect(scene.pickScreen(panelMesh)).toBe(scene.screen('inst-mesh', 'panel-screen'));
+    meshScreenHandle.present({
+      width: 2,
+      height: 1,
+      format: 'rgba',
+      data: new Uint8Array([9, 8, 7, 255, 6, 5, 4, 255]),
+    });
+    expect(Array.from(scene.screen('inst-mesh', 'panel-screen')!.rgba)).toEqual([
+      9, 8, 7, 255, 6, 5, 4, 255,
+    ]);
+
+    const parseSpy = vi.spyOn(GLTFLoader.prototype, 'parseAsync').mockImplementation(async () => {
+      const root = new Group();
+      const geo = new BoxGeometry(1, 1, 1);
+      const child = new Mesh(geo, new MeshStandardMaterial({ color: '#888888' }));
+      child.name = 'LCD_Glass';
+      root.add(child);
+      return { scene: root } as Awaited<ReturnType<GLTFLoader['parseAsync']>>;
+    });
+    try {
+      const glbBytes = makeMinimalGlb();
+      glbBytes[glbBytes.length - 1] = 0x3f;
+      await scene.loadGlb('inst-glb', { id: 'chassis', src: 'chassis.glb' }, glbBytes);
+      const glbScreen = scene.addScreen('inst-glb', {
+        id: 'glb-screen',
+        node: 'chassis/LCD_Glass',
+        width: 2,
+        height: 2,
+      });
+      scene.place(makePlacement('inst-glb'));
+      const lcdNode = scene.instance('inst-glb')!.getObjectByName('LCD_Glass') as Mesh;
+      expect(scene.pickScreen(lcdNode)).toBe(scene.screen('inst-glb', 'glb-screen'));
+      glbScreen.setBrightness(0);
+      expect((lcdNode.material as MeshStandardMaterial).emissiveIntensity).toBe(0);
+    } finally {
+      parseSpy.mockRestore();
+      scene.dispose();
     }
   });
 });

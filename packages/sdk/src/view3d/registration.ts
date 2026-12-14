@@ -6,7 +6,7 @@ import type {
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
 import type { VerifiedPackage } from '../fused/package.js';
-import { createHeadlessControlHandle, NOOP_LED_HANDLE } from './electrical.js';
+import { createHeadlessControlHandle, NOOP_LED_HANDLE, NOOP_SCREEN_HANDLE } from './electrical.js';
 import { IDENTITY_POSE } from './helpers.js';
 import type {
   View3DActuator,
@@ -41,6 +41,8 @@ import type {
   View3DSampleRay,
   View3DScalarSensor,
   View3DScalarSource,
+  View3DScreen,
+  View3DScreenDescriptor,
   View3DSnapSurface,
 } from './types.js';
 
@@ -84,6 +86,7 @@ export function createRegistration(
   const beaconReceivers = new Map<string, View3DBeaconReceiver>();
   const leds = new Map<string, View3DLed>();
   const controls = new Map<string, View3DControl>();
+  const screens = new Map<string, View3DScreenDescriptor>();
   const nodes = new Map<string, View3DNode>();
   const pending: Promise<unknown>[] = [];
   let sealed = false;
@@ -844,6 +847,97 @@ export function createRegistration(
       controls.set(validated.id, validated);
       return scene.addControl?.(instance.id, validated) ?? createHeadlessControlHandle(validated);
     },
+    addScreen(input) {
+      requireOpen();
+      if (input === null || typeof input !== 'object') {
+        throw new Error('Invalid screen declaration');
+      }
+      if (typeof input.id !== 'string' || input.id.trim() === '' || screens.has(input.id)) {
+        throw new Error(`Missing or duplicate screen ID ${JSON.stringify(input.id)}`);
+      }
+      if (input.label !== undefined && typeof input.label !== 'string') {
+        throw new Error(`Screen ${input.id} label must be a string`);
+      }
+      if (input.body !== undefined && typeof input.body !== 'string') {
+        throw new Error(`Screen ${input.id} body must be a string`);
+      }
+      if (
+        input.node !== undefined &&
+        (typeof input.node !== 'string' || input.node.trim() === '')
+      ) {
+        throw new Error(`Screen ${input.id} node must be a non-empty string`);
+      }
+      if (input.pose !== undefined) checkPose(input.pose);
+      if (
+        input.sizeMm !== undefined &&
+        (!finiteTuple(input.sizeMm, 2) || input.sizeMm.some((value) => value <= 0))
+      ) {
+        throw new Error(`Screen ${input.id} sizeMm must be 2 positive finite numbers`);
+      }
+      if (input.node === undefined && (input.pose === undefined || input.sizeMm === undefined)) {
+        throw new Error(`Screen ${input.id} requires node or both pose and sizeMm`);
+      }
+      if (
+        !Number.isInteger(input.width) ||
+        input.width < 1 ||
+        input.width > 4096 ||
+        !Number.isInteger(input.height) ||
+        input.height < 1 ||
+        input.height > 4096
+      ) {
+        throw new Error(`Screen ${input.id} dimensions must be integers in [1, 4096]`);
+      }
+      if (input.filter !== undefined && input.filter !== 'nearest' && input.filter !== 'linear') {
+        throw new Error(`Screen ${input.id} filter must be 'nearest' or 'linear'`);
+      }
+      if (
+        input.brightness !== undefined &&
+        (typeof input.brightness !== 'number' ||
+          !Number.isFinite(input.brightness) ||
+          input.brightness < 0)
+      ) {
+        throw new Error(`Screen ${input.id} brightness must be non-negative`);
+      }
+      if (input.backgroundColor !== undefined && !isHexColor(input.backgroundColor)) {
+        throw new Error(`Screen ${input.id} backgroundColor must be #rrggbb`);
+      }
+      if (
+        input.aspectRatio !== undefined &&
+        (typeof input.aspectRatio !== 'number' ||
+          !Number.isFinite(input.aspectRatio) ||
+          input.aspectRatio <= 0)
+      ) {
+        throw new Error(`Screen ${input.id} aspectRatio must be positive`);
+      }
+      if (
+        input.rotationDeg !== undefined &&
+        input.rotationDeg !== 0 &&
+        input.rotationDeg !== 90 &&
+        input.rotationDeg !== 180 &&
+        input.rotationDeg !== 270
+      ) {
+        throw new Error(`Screen ${input.id} rotationDeg must be 0, 90, 180 or 270`);
+      }
+      if (input.initialFrame !== undefined) {
+        checkRasterTexture(`Screen ${input.id} initialFrame`, input.initialFrame);
+      }
+      const { initialFrame, ...descriptorInput } = input;
+      const descriptor = structuredClone(descriptorInput) as View3DScreenDescriptor;
+      const fullScreen: View3DScreen =
+        initialFrame === undefined
+          ? descriptor
+          : {
+              ...descriptor,
+              initialFrame: {
+                width: initialFrame.width,
+                height: initialFrame.height,
+                format: initialFrame.format,
+                data: Uint8Array.from(initialFrame.data),
+              },
+            };
+      screens.set(descriptor.id, descriptor);
+      return scene.addScreen?.(instance.id, fullScreen) ?? NOOP_SCREEN_HANDLE;
+    },
   };
 
   return {
@@ -874,6 +968,7 @@ export function createRegistration(
         ...beaconReceivers.values(),
         ...leds.values(),
         ...controls.values(),
+        ...screens.values(),
         ...nodes.values(),
       ]) {
         if (item.body !== undefined && !bodies.has(item.body))
@@ -953,6 +1048,7 @@ export function createRegistration(
         scalarSensors: [...scalarSensors.values()],
         beacons: [...beacons.values()],
         beaconReceivers: [...beaconReceivers.values()],
+        screens: [...screens.values()],
       };
     },
   };
@@ -1006,7 +1102,7 @@ function isHexColor(value: unknown): value is string {
   return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
 }
 
-function checkRasterTexture(label: string, texture: View3DRasterTexture) {
+export function checkRasterTexture(label: string, texture: View3DRasterTexture) {
   if (texture === null || typeof texture !== 'object') {
     throw new Error(`${label} must be an object`);
   }

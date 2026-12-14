@@ -8,6 +8,7 @@ import type {
   View3DNodeHandle,
   View3DPlacement,
   View3DRenderScene,
+  View3DScreenHandle,
 } from './types.js';
 
 export interface Scene3DElectricalPinState {
@@ -166,6 +167,13 @@ export const NOOP_LED_HANDLE: View3DLedHandle = {
   set() {},
 };
 
+export const NOOP_SCREEN_HANDLE: View3DScreenHandle = {
+  present() {},
+  presentRect() {},
+  setBrightness() {},
+  clear() {},
+};
+
 const NOOP_DISPOSABLE = { dispose() {} };
 const NONE_CONTROL_EVENT: View3DControlHandle['onDidChange'] = () => NOOP_DISPOSABLE;
 
@@ -201,6 +209,9 @@ export function createHeadlessView3DRenderScene(): HeadlessView3DRenderScene {
     },
     addControl(_instanceId, control) {
       return createHeadlessControlHandle(control);
+    },
+    addScreen() {
+      return NOOP_SCREEN_HANDLE;
     },
     place(placement) {
       placements.set(placement.instanceId, placement);

@@ -1,5 +1,6 @@
 import { Emitter } from '@mica-js/core/lifecycle';
 import type { HeadlessView3DRenderScene } from './electrical.js';
+import { checkRasterTexture } from './registration.js';
 import type {
   View3DAudio,
   View3DAudioEndReason,
@@ -27,6 +28,9 @@ import type {
   View3DOscillatorType,
   View3DPlacement,
   View3DRasterTexture,
+  View3DScreen,
+  View3DScreenDescriptor,
+  View3DScreenHandle,
 } from './types.js';
 
 function normalizeKnobValue(control: View3DKnobControl, value: number): number {
@@ -57,6 +61,73 @@ function cloneRasterTexture(texture: View3DRasterTexture): View3DRasterTexture {
     format: texture.format,
     data: Uint8Array.from(texture.data),
   };
+}
+
+function parseHexColorRgba(hex: string | undefined): readonly [number, number, number, number] {
+  if (hex === undefined || !/^#[0-9a-f]{6}$/i.test(hex)) return [11, 17, 27, 255];
+  return [
+    Number.parseInt(hex.slice(1, 3), 16),
+    Number.parseInt(hex.slice(3, 5), 16),
+    Number.parseInt(hex.slice(5, 7), 16),
+    255,
+  ];
+}
+
+function fillRgbaBackground(
+  target: Uint8Array,
+  rgba: readonly [number, number, number, number],
+): void {
+  const [r, g, b, a] = rgba;
+  for (let i = 0; i < target.length; i += 4) {
+    target[i] = r;
+    target[i + 1] = g;
+    target[i + 2] = b;
+    target[i + 3] = a;
+  }
+}
+
+function toRgbaBytes(texture: View3DRasterTexture): Uint8Array {
+  if (texture.format === 'rgba') return Uint8Array.from(texture.data);
+  const out = new Uint8Array(texture.width * texture.height * 4);
+  for (let i = 0, p = 0; i < texture.width * texture.height; i += 1, p += 4) {
+    const g = texture.data[i] ?? 0;
+    out[p] = g;
+    out[p + 1] = g;
+    out[p + 2] = g;
+    out[p + 3] = 255;
+  }
+  return out;
+}
+
+function blitRasterRect(
+  dst: Uint8Array,
+  dstWidth: number,
+  x: number,
+  y: number,
+  src: View3DRasterTexture,
+): void {
+  const srcWidth = src.width;
+  const srcHeight = src.height;
+  if (src.format === 'rgba') {
+    for (let row = 0; row < srcHeight; row += 1) {
+      const srcStart = row * srcWidth * 4;
+      const dstStart = ((y + row) * dstWidth + x) * 4;
+      dst.set(src.data.subarray(srcStart, srcStart + srcWidth * 4), dstStart);
+    }
+    return;
+  }
+  for (let row = 0; row < srcHeight; row += 1) {
+    const srcRow = row * srcWidth;
+    const dstRow = ((y + row) * dstWidth + x) * 4;
+    for (let col = 0; col < srcWidth; col += 1) {
+      const g = src.data[srcRow + col] ?? 0;
+      const p = dstRow + col * 4;
+      dst[p] = g;
+      dst[p + 1] = g;
+      dst[p + 2] = g;
+      dst[p + 3] = 255;
+    }
+  }
 }
 
 export interface InspectableView3DAudioToneUpdate {
@@ -400,6 +471,16 @@ export interface InspectableView3DMeshHandle {
   readonly lastTexture: View3DRasterTexture | undefined;
 }
 
+export interface InspectableView3DScreenHandle {
+  readonly id: string;
+  readonly definition: View3DScreenDescriptor;
+  readonly width: number;
+  readonly height: number;
+  readonly brightness: number;
+  readonly presentCount: number;
+  readonly lastFrame: View3DRasterTexture | undefined;
+}
+
 export interface InspectableView3DInstance {
   readonly instanceId: string;
   readonly placement: View3DPlacement | undefined;
@@ -409,11 +490,14 @@ export interface InspectableView3DInstance {
   leds(): readonly InspectableView3DLedHandle[];
   mesh(id: string): InspectableView3DMeshHandle;
   meshes(): readonly InspectableView3DMeshHandle[];
+  screen(id: string): InspectableView3DScreenHandle;
+  screens(): readonly InspectableView3DScreenHandle[];
 }
 
 export interface InspectableView3DRenderScene extends HeadlessView3DRenderScene {
   addLed(instanceId: string, led: View3DLed): View3DLedHandle;
   addControl(instanceId: string, control: View3DControl): View3DControlHandle;
+  addScreen(instanceId: string, screen: View3DScreen): View3DScreenHandle;
   instance(instanceId: string): InspectableView3DInstance;
   hasInstance(instanceId: string): boolean;
   instanceIds(): readonly string[];
@@ -424,6 +508,7 @@ interface InstanceInspectableState {
   readonly controlEmitters: Emitter<View3DControlChangeEvent>[];
   readonly leds: Map<string, InspectableView3DLedHandle>;
   readonly meshes: Map<string, InspectableView3DMeshHandle>;
+  readonly screens: Map<string, InspectableView3DScreenHandle>;
 }
 
 /**
@@ -444,6 +529,7 @@ export function createInspectableView3DRenderScene(): InspectableView3DRenderSce
         controlEmitters: [],
         leds: new Map(),
         meshes: new Map(),
+        screens: new Map(),
       };
       instances.set(instanceId, state);
     }
@@ -602,6 +688,88 @@ export function createInspectableView3DRenderScene(): InspectableView3DRenderSce
         onDidChange: emitter.event,
       };
     },
+    addScreen(instanceId: string, screen: View3DScreen): View3DScreenHandle {
+      const state = ensureState(instanceId);
+      const { initialFrame, ...definition } = screen;
+      const bgRgba = parseHexColorRgba(screen.backgroundColor);
+      let currentWidth = initialFrame?.width ?? screen.width;
+      let currentHeight = initialFrame?.height ?? screen.height;
+      let currentRgba: Uint8Array | undefined =
+        initialFrame === undefined ? undefined : toRgbaBytes(initialFrame);
+      let brightness =
+        screen.brightness !== undefined && Number.isFinite(screen.brightness)
+          ? Math.max(0, screen.brightness)
+          : 1;
+      let presentCount = 0;
+
+      const record: InspectableView3DScreenHandle = {
+        id: screen.id,
+        definition,
+        get width() {
+          return currentWidth;
+        },
+        get height() {
+          return currentHeight;
+        },
+        get brightness() {
+          return brightness;
+        },
+        get presentCount() {
+          return presentCount;
+        },
+        get lastFrame() {
+          if (currentRgba === undefined) return undefined;
+          return {
+            width: currentWidth,
+            height: currentHeight,
+            format: 'rgba' as const,
+            data: Uint8Array.from(currentRgba),
+          };
+        },
+      };
+      state.screens.set(screen.id, record);
+
+      return {
+        present(frame: View3DRasterTexture) {
+          if (disposed) return;
+          checkRasterTexture(`Screen ${screen.id} frame`, frame);
+          currentWidth = frame.width;
+          currentHeight = frame.height;
+          currentRgba = toRgbaBytes(frame);
+          presentCount += 1;
+        },
+        presentRect(x: number, y: number, frame: View3DRasterTexture) {
+          if (disposed) return;
+          checkRasterTexture(`Screen ${screen.id} rect`, frame);
+          if (
+            !Number.isInteger(x) ||
+            !Number.isInteger(y) ||
+            x < 0 ||
+            y < 0 ||
+            x + frame.width > currentWidth ||
+            y + frame.height > currentHeight
+          ) {
+            throw new Error(
+              `Screen ${screen.id} presentRect (${x}, ${y}, ${frame.width}x${frame.height}) is out of bounds (${currentWidth}x${currentHeight})`,
+            );
+          }
+          if (currentRgba === undefined) {
+            currentRgba = new Uint8Array(currentWidth * currentHeight * 4);
+            fillRgbaBackground(currentRgba, bgRgba);
+          }
+          blitRasterRect(currentRgba, currentWidth, x, y, frame);
+          presentCount += 1;
+        },
+        setBrightness(next: number) {
+          if (disposed) return;
+          brightness = Number.isFinite(next) ? Math.max(0, next) : 0;
+        },
+        clear() {
+          if (disposed) return;
+          currentRgba = undefined;
+        },
+      };
+    },
     place(placement: View3DPlacement) {
       ensureState(placement.instanceId);
       placements.set(placement.instanceId, placement);
@@ -634,6 +802,7 @@ export function createInspectableView3DRenderScene(): InspectableView3DRenderSce
       const controls = state?.controls ?? new Map<string, InspectableView3DControlHandle>();
       const leds = state?.leds ?? new Map<string, InspectableView3DLedHandle>();
       const meshes = state?.meshes ?? new Map<string, InspectableView3DMeshHandle>();
+      const screens = state?.screens ?? new Map<string, InspectableView3DScreenHandle>();
 
       return {
         instanceId,
@@ -662,6 +831,14 @@ export function createInspectableView3DRenderScene(): InspectableView3DRenderSce
           return entry;
         },
         meshes: () => [...meshes.values()],
+        screen(id: string) {
+          const entry = screens.get(id);
+          if (entry === undefined) {
+            throw new Error(`Instance "${instanceId}" has no 3D screen "${id}"`);
+          }
+          return entry;
+        },
+        screens: () => [...screens.values()],
       };
     },
     dispose() {
