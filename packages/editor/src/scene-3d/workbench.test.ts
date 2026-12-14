@@ -17,12 +17,22 @@ import {
 } from '@mica-js/document/scene-3d';
 import type { View3DAudioState, View3DModule } from '@mica-js/sdk/view3d';
 
-const renderedNodes = vi.hoisted(() => ({ unmountCount: 0, renderCount: 0 }));
+const renderedNodes = vi.hoisted(() => ({
+  unmountCount: 0,
+  renderCount: 0,
+  lastControls: undefined as
+    { assertCanAddDevice?: (lock: DeviceLock) => Promise<void> } | undefined,
+}));
 
 vi.mock('react-dom/client', () => ({
   createRoot: () => ({
-    render() {
+    render(element?: {
+      readonly props?: {
+        readonly controls?: { assertCanAddDevice?: (lock: DeviceLock) => Promise<void> };
+      };
+    }) {
       renderedNodes.renderCount += 1;
+      renderedNodes.lastControls = element?.props?.controls;
     },
     unmount() {
       renderedNodes.unmountCount += 1;
@@ -760,5 +770,337 @@ describe('Scene3DWorkbench regression suite', () => {
     expect(workbench.getState().mode).toBe('run');
     await workbench.executeCommand('simulation.stop');
     expect(workbench.getState().mode).toBe('edit');
+  });
+
+  it('enforces accessProvider permissions dynamically and on place/run/save', async () => {
+    const pkgChassis = await makeView3DPackage('demo:chassis', { withDeckBody: true });
+    const pkgExtra = await makeView3DPackage('demo:extra');
+    const byId = new Map<string, Record<string, Uint8Array>>([
+      [pkgChassis.lock.id, pkgChassis.files],
+      [pkgExtra.lock.id, pkgExtra.files],
+    ]);
+    const registry: DeviceRegistry = {
+      async open(lock): Promise<PackageFiles> {
+        const files = byId.get(lock.id);
+        if (files === undefined) throw new Error(`Missing ${lock.id}`);
+        return {
+          lock,
+          files: Object.fromEntries(
+            await Promise.all(
+              Object.entries(files).map(async ([p, bytes]) => [
+                p,
+                { size: bytes.length, integrity: await sha256(new TextDecoder().decode(bytes)) },
+              ]),
+            ),
+          ),
+          read: async (path) => Uint8Array.from(files[path]!),
+        };
+      },
+    };
+    const accessEmitter = new Emitter<void>();
+    let allowEdit = false;
+    let allowRun = false;
+    let allowAdd = false;
+    const saveDocument = vi.fn(async () => undefined);
+    const { host } = createHostElement();
+    const fakeWorklet = createFakeAudioWorklet();
+    const workbench = await createScene3DWorkbench(host, {
+      document: {
+        version: 2,
+        dependencies: {
+          'demo:chassis': {
+            version: pkgChassis.lock.version,
+            integrity: pkgChassis.lock.integrity,
+          },
+        },
+        instances: [{ id: CHASSIS_ID, device: 'demo:chassis', pose: IDENTITY }],
+        mounts: [],
+        connections: [],
+      },
+      registry,
+      templates: [
+        {
+          id: 'tpl-extra',
+          title: 'Extra',
+          document: {
+            version: 2,
+            dependencies: {
+              'demo:extra': {
+                version: pkgExtra.lock.version,
+                integrity: pkgExtra.lock.integrity,
+              },
+            },
+            instances: [{ id: BOARD_ID, device: 'demo:extra', pose: IDENTITY }],
+            mounts: [],
+            connections: [],
+          },
+        },
+      ],
+      accessProvider: {
+        onDidChange: accessEmitter.event,
+        evaluateDocument: async () => ({
+          edit: allowEdit
+            ? { allowed: true }
+            : { allowed: false, code: 'license/read-only', message: '未授权编辑' },
+          run: allowRun
+            ? { allowed: true }
+            : { allowed: false, code: 'license/no-run', message: '未授权运行' },
+        }),
+        canAddDevice: async () =>
+          allowAdd
+            ? { allowed: true }
+            : { allowed: false, code: 'license/no-device', message: '未授权添加该器件' },
+      },
+      saveDocument,
+      loadModule: async (source) =>
+        import(
+          `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+        ) as Promise<View3DModule>,
+      audio: {
+        context: new FakeAudioContext() as unknown as AudioContext,
+        getAudioWorklet: fakeWorklet.getAudioWorklet,
+      },
+      startRun: async () => ({ getModel: () => undefined, dispose: async () => undefined }),
+    });
+    cleanups.push(() => {
+      workbench.dispose();
+      fakeWorklet.dispose();
+      accessEmitter.dispose();
+    });
+
+    expect(workbench.getState().readOnly).toBe(true);
+    await expect(workbench.executeCommand('document.save')).rejects.toThrow('未授权编辑');
+    expect(saveDocument).not.toHaveBeenCalled();
+    await expect(workbench.executeCommand('simulation.start')).rejects.toThrow('未授权运行');
+
+    allowEdit = true;
+    allowRun = true;
+    accessEmitter.fire();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(workbench.getState().readOnly).toBe(false);
+
+    await workbench.executeCommand('document.save');
+    expect(saveDocument).toHaveBeenCalledTimes(1);
+
+    await expect(renderedNodes.lastControls!.assertCanAddDevice!(pkgExtra.lock)).rejects.toThrow(
+      '未授权添加该器件',
+    );
+
+    allowAdd = true;
+    await expect(
+      renderedNodes.lastControls!.assertCanAddDevice!(pkgExtra.lock),
+    ).resolves.toBeUndefined();
+  });
+
+  it('respects deviceVersionPolicy compatible upgrade vs locked', async () => {
+    const pkgV1 = await makeView3DPackage('demo:chassis');
+    const [publisher, name] = ['demo', 'chassis'];
+    const manifestV2: UnifiedDeviceManifest = {
+      publisher,
+      name,
+      version: '1.2.0',
+      engines: { mica: '^1.0.0' },
+      displayName: name,
+      properties: {},
+      pins: {},
+      entries: { view3d: 'view3d.js' },
+    };
+    const v2Files: Record<string, Uint8Array> = {
+      ...pkgV1.files,
+      'package.json': new TextEncoder().encode(JSON.stringify(manifestV2, null, 2)),
+    };
+    const v2Table: Record<string, { size: number; integrity: string }> = {};
+    for (const [p, bytes] of Object.entries(v2Files)) {
+      v2Table[p] = { size: bytes.length, integrity: await sha256(new TextDecoder().decode(bytes)) };
+    }
+    const v2Integrity = await sha256(
+      canonicalJson({ id: 'demo:chassis', version: '1.2.0', files: v2Table }),
+    );
+    const lockV2: DeviceLock = { id: 'demo:chassis', version: '1.2.0', integrity: v2Integrity };
+
+    const registry: DeviceRegistry = {
+      async open(lock): Promise<PackageFiles> {
+        const files = lock.version === '1.2.0' ? v2Files : pkgV1.files;
+        return {
+          lock,
+          files: Object.fromEntries(
+            await Promise.all(
+              Object.entries(files).map(async ([p, bytes]) => [
+                p,
+                { size: bytes.length, integrity: await sha256(new TextDecoder().decode(bytes)) },
+              ]),
+            ),
+          ),
+          read: async (path) => Uint8Array.from(files[path]!),
+        };
+      },
+      async resolve(query) {
+        if (query.id !== 'demo:chassis') throw new Error(`Unknown ${query.id}`);
+        return lockV2;
+      },
+    };
+
+    const baseDocument: Scene3DDocument = {
+      version: 2,
+      dependencies: {
+        'demo:chassis': {
+          version: pkgV1.lock.version,
+          integrity: pkgV1.lock.integrity,
+        },
+      },
+      instances: [{ id: CHASSIS_ID, device: 'demo:chassis', pose: IDENTITY }],
+      mounts: [],
+      connections: [],
+    };
+
+    const loadModule = async (source: Uint8Array) =>
+      import(
+        `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+      ) as Promise<View3DModule>;
+
+    const wbCompat = await createScene3DWorkbench(createHostElement().host, {
+      document: baseDocument,
+      registry,
+      deviceVersionPolicy: 'compatible',
+      loadModule,
+    });
+    cleanups.push(() => wbCompat.dispose());
+    expect(wbCompat.getDocument().dependencies['demo:chassis']?.version).toBe('1.2.0');
+
+    const wbLocked = await createScene3DWorkbench(createHostElement().host, {
+      document: baseDocument,
+      registry,
+      deviceVersionPolicy: 'locked',
+      loadModule,
+    });
+    cleanups.push(() => wbLocked.dispose());
+    expect(wbLocked.getDocument().dependencies['demo:chassis']?.version).toBe('1.0.0');
+  });
+
+  it('attaches workbench.debug on simulation.start, forwards events, and disconnects on stop/dispose', async () => {
+    const descriptor = {
+      instanceId: BOARD_ID,
+      designator: 'U1',
+      deviceId: 'demo:board',
+      kind: 'machine' as const,
+      architecture: 'arm-cortex-m4',
+      endianness: 'little' as const,
+      addressBits: 32 as const,
+      addressSpaces: [{ id: 'code', title: 'Code', start: 0, size: 64, default: true }],
+      exceptionFilters: [],
+      capabilities: {
+        breakpoints: true,
+        stepInstruction: true,
+        exceptionBreakpoints: false,
+        disassembly: false,
+      },
+      registerGroups: [],
+    };
+    const targetsEmitter = new Emitter<readonly (typeof descriptor)[]>();
+    const stopEmitter = new Emitter<{
+      readonly instanceId: string;
+      readonly reason: 'pause';
+      readonly simTime: TimePs;
+    }>();
+    const continueEmitter = new Emitter<{
+      readonly instanceId: string;
+      readonly simTime: TimePs;
+    }>();
+    let resolvePendingStep!: (value: {
+      readonly outcome: 'waiting';
+      readonly simTime: TimePs;
+    }) => void;
+    const pendingStep = new Promise<{ readonly outcome: 'waiting'; readonly simTime: TimePs }>(
+      (resolve) => {
+        resolvePendingStep = resolve;
+      },
+    );
+
+    const hostEl = createHostElement();
+    const { host, document, registry, loadModule, fakeWorklet } = await (async () => {
+      const harness = await createTestHarness();
+      harness.workbench.dispose();
+      return {
+        host: hostEl.host,
+        document: harness.document,
+        registry: harness.registry,
+        loadModule: async (source: Uint8Array) =>
+          import(
+            `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+          ) as Promise<View3DModule>,
+        fakeWorklet: harness.fakeWorklet,
+      };
+    })();
+    const workbench = await createScene3DWorkbench(host, {
+      document,
+      registry,
+      loadModule,
+      startRun: async () => ({
+        getModel: () => undefined,
+        debug: {
+          getTargets: () => [descriptor],
+          onDidChangeTargets: targetsEmitter.event,
+          onDidStop: stopEmitter.event,
+          onDidContinue: continueEmitter.event,
+          setBreakpoints: async () => [],
+          setExceptionBreakpoints: async () => undefined,
+          pause: async (instanceId) => ({ instanceId, reason: 'pause', simTime: timePs(0) }),
+          continue: async () => undefined,
+          stepInstruction: () => pendingStep as never,
+          reset: async () => undefined,
+          getExecutionState: async () => ({ pc: 0, halted: false, inIsr: false }),
+          readRegisters: async () => ({}),
+          readMemory: async () => new Uint8Array(),
+          disassemble: async () => [],
+        },
+        dispose: async () => undefined,
+      }),
+    });
+    cleanups.push(() => {
+      workbench.dispose();
+      fakeWorklet.dispose();
+      targetsEmitter.dispose();
+      stopEmitter.dispose();
+      continueEmitter.dispose();
+    });
+
+    const targetEvents: Array<readonly unknown[]> = [];
+    const stops: unknown[] = [];
+    const continues: unknown[] = [];
+    workbench.debug.onDidChangeTargets((targets) => targetEvents.push(targets));
+    workbench.debug.onDidStop((event) => stops.push(event));
+    workbench.debug.onDidContinue((event) => continues.push(event));
+
+    expect(workbench.debug.getTargets()).toEqual([]);
+    await expect(workbench.debug.pause(BOARD_ID)).rejects.toMatchObject({
+      code: 'debug/unavailable-state',
+    });
+
+    await workbench.executeCommand('simulation.start');
+    expect(workbench.debug.getTargets()).toEqual([descriptor]);
+    expect(targetEvents.at(-1)).toEqual([descriptor]);
+
+    stopEmitter.fire({ instanceId: BOARD_ID, reason: 'pause', simTime: timePs(10) });
+    continueEmitter.fire({ instanceId: BOARD_ID, simTime: timePs(20) });
+    expect(stops).toEqual([{ instanceId: BOARD_ID, reason: 'pause', simTime: 10 }]);
+    expect(continues).toEqual([{ instanceId: BOARD_ID, simTime: 20 }]);
+
+    const inFlight = expect(workbench.debug.stepInstruction(BOARD_ID)).rejects.toMatchObject({
+      code: 'debug/disconnected',
+    });
+    await workbench.executeCommand('simulation.stop');
+    await inFlight;
+    expect(workbench.debug.getTargets()).toEqual([]);
+    expect(targetEvents.at(-1)).toEqual([]);
+
+    await workbench.executeCommand('simulation.start');
+    expect(workbench.debug.getTargets()).toEqual([descriptor]);
+    resolvePendingStep({ outcome: 'waiting', simTime: timePs(0) });
+    workbench.dispose();
+    expect(targetEvents.at(-1)).toEqual([]);
+    await expect(workbench.debug.pause(BOARD_ID)).rejects.toMatchObject({
+      code: 'debug/disconnected',
+    });
   });
 });

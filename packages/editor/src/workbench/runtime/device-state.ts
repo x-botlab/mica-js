@@ -1,7 +1,11 @@
-import type { FusedDocument } from '@mica-js/document/fused';
 import type { RuntimeDiagnostic } from '@mica-js/sdk/fused';
-import type { IFusedDeviceStateImage, IFusedModelEventWire } from '../protocol';
-import { FusedBridgeError } from '../wire';
+import type { IFusedDeviceStateImage, IFusedModelEventWire } from './protocol';
+import { FusedBridgeError } from './wire';
+
+export interface IDeviceStateDocument {
+  readonly dependencies: Readonly<Record<string, { readonly version: string }>>;
+  readonly instances: readonly { readonly id: string; readonly device: string }[];
+}
 
 export interface IDeviceStateBinding {
   readonly device: string;
@@ -42,7 +46,7 @@ const equal = (a: Uint8Array | undefined, b: Uint8Array): boolean =>
 
 export function createDeviceState(
   provider: IDeviceStateProvider,
-  document: FusedDocument,
+  document: IDeviceStateDocument,
   report: (entry: RuntimeDiagnostic) => void,
 ) {
   const lifetime = new AbortController();

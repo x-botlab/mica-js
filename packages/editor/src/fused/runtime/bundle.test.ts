@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import displayScript from './display/entry.ts?sandbox-worker-code';
-import simulationScript from './simulation/entry.ts?sandbox-worker-code';
+import simulationScript from '../../workbench/runtime/simulation/entry.ts?sandbox-worker-code';
 
 /**
  * The two guests must ship as self-contained classic scripts: the sandbox plugin bundles each
@@ -32,6 +32,7 @@ describe('fused worker bundles', () => {
       expect(script, `${name} guest runs its own entry`).toContain(`startFused${name}Guest`);
     }
     expect(simulationScript).toContain('fused-simulation');
+    expect(simulationScript).not.toMatch(/mujoco/i);
     expect(simulationScript, 'simulation guest inlines the SDK').toContain('createHeadlessRuntime');
     // A sandbox worker has no WebCrypto, so the packaged SHA-256 of the package gate must ship too.
     // The first SHA-256 round constant proves the packaged hashing code is really inlined.

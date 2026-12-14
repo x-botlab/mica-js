@@ -32,6 +32,8 @@ export type {
   JitDebugTranslateHint,
   JitDebugController,
   DeviceDebugAccess,
+  BoardTrapReason,
+  BoardTrapEvent,
   JitTranslate,
   JitCodeRegion,
   JitCodeRegionView,

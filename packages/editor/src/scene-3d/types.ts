@@ -9,7 +9,7 @@ import type {
   Scene3DPhysicsConfig,
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
-import type { RuntimeModelClient } from '@mica-js/sdk/fused';
+import type { DiskWriter, IWorkbenchDebugService, RuntimeModelClient } from '@mica-js/sdk/fused';
 import type {
   PhysicsExternalWrench,
   PhysicsSensorDebugRequest,
@@ -20,7 +20,18 @@ import type {
   View3DPlacement,
   View3DSessionOptions,
 } from '@mica-js/sdk/view3d';
-import type { IAssetProvider, IDeviceDataProvider } from '../fused/providers';
+import type {
+  IAssetProvider,
+  IDeviceDataProvider,
+  IWorkbenchAccessProvider,
+} from '../workbench/providers';
+import type { IDeviceStateProvider } from '../workbench/runtime/device-state';
+import type { IFusedWorkerOptions, IFusedWorker } from '../workbench/runtime/host/services';
+import type {
+  IFusedObservabilityOptions,
+  IFusedStartupSummary,
+} from '../workbench/runtime/observability';
+import type { FusedSimulationPacing } from '../workbench/runtime/protocol';
 import type { IWorkbenchTheme, WorkbenchTheme } from '../workbench/theme';
 import type {
   IWorkbenchApi,
@@ -33,6 +44,7 @@ import type {
   WorkbenchCommandBase,
 } from '../workbench/types';
 import type { Scene3DAudioControls, Scene3DAudioOptions } from './audio';
+import type { Scene3DPhysicsRuntimeOptions } from './physics-runtime';
 import type { RenderScene } from './render-scene';
 import type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
 
@@ -55,8 +67,10 @@ export type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewpor
 
 export interface Scene3DRun {
   getModel(instanceId: string): RuntimeModelClient | undefined;
+  readonly debug?: IWorkbenchDebugService;
   readonly bodyOrder?: readonly { readonly instanceId: string; readonly bodyId: string }[];
   readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
+  readonly onDidChangeSimTime?: Event<TimePs>;
   readonly maxVirtualTimePs?: TimePs | undefined;
   /** An already started worker may replay this event synchronously on subscription. */
   readonly onDidReachTimeLimit?: Event<{
@@ -77,6 +91,7 @@ export interface Scene3DRun {
   setDebugTelemetry?(enabled: boolean): void;
   setElectricalProbe?(enabled: boolean): void;
   setSensorDebug?(request: PhysicsSensorDebugRequest | undefined): void;
+  activate?(): void | Promise<void>;
   pause?(): void | Promise<void>;
   resume?(): void | Promise<void>;
   step?(steps?: number): void | Promise<void>;
@@ -99,13 +114,36 @@ export interface Scene3DWorkbenchOptions extends Omit<
 > {
   readonly theme?: WorkbenchTheme;
   readonly readOnly?: boolean;
+  readonly accessProvider?: IWorkbenchAccessProvider<Scene3DDocument>;
+  /** Defaults to `'compatible'` so compatible registry upgrades apply automatically on open. */
+  readonly deviceVersionPolicy?: 'compatible' | 'locked';
+  readonly deviceStateProvider?: IDeviceStateProvider;
+  readonly saveDocument?: (document: Scene3DDocument) => Promise<void>;
   readonly contributions?: Scene3DWorkbenchContributions;
   readonly templates?: readonly Scene3DTemplate[];
   /** Absolute HTTP(S) directory template for sandboxed device HTML views (RFC 0023). */
   readonly viewBaseUrlTemplate?: string;
   readonly assets?: IAssetProvider;
   readonly deviceData?: IDeviceDataProvider;
+  readonly writeDisk?: DiskWriter;
   readonly audio?: Scene3DAudioOptions;
+  readonly observability?: IFusedObservabilityOptions;
+  /** Fixed advance step of the built-in pure-electrical runtime; defaults to 10 ms. */
+  readonly step?: TimePs;
+  /** Pacing of continuous simulation in the built-in electrical runtime; defaults to `'realtime'`. */
+  readonly simulationPacing?: FusedSimulationPacing;
+  readonly wasmShards?: boolean;
+  /** Background boot-path warmup in edit mode; defaults to `true`. */
+  readonly warmup?: boolean;
+  readonly resolveMaxVirtualTimePs?: (document: Scene3DDocument) => Promise<TimePs | undefined>;
+  readonly onTimeLimitReached?: (event: {
+    readonly nowPs: TimePs;
+    readonly maxVirtualTimePs: TimePs;
+  }) => void;
+  readonly physics?: Scene3DPhysicsRuntimeOptions;
+  readonly workers?: {
+    createSimulationWorker(options?: IFusedWorkerOptions): IFusedWorker;
+  };
   readonly onOpenProject?: (projectId: string) => void;
   readonly startRun?: (
     document: Scene3DDocument,
@@ -215,6 +253,7 @@ export type Scene3DWorkbenchContributions =
 export interface Scene3DWorkbench
   extends Disposable, IWorkbenchApi<Scene3DDocument, Scene3DWorkbenchState, Scene3DCommandMap> {
   readonly audio: Scene3DAudioControls;
+  readonly debug: IWorkbenchDebugService;
   readonly onDidChangeSelection: Event<readonly string[]>;
   getSelection(): readonly string[];
   setSelection(ids: readonly string[]): void;
@@ -224,4 +263,5 @@ export interface Scene3DWorkbench
   redo(): Promise<void>;
   /** Serializes the current document for the host to persist. */
   save(): string;
+  getStartupPerformance(): readonly IFusedStartupSummary[];
 }

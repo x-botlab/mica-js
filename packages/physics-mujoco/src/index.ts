@@ -13,8 +13,10 @@ export {
 } from './cosim.js';
 export {
   scene3dCosimService,
+  scene3dDebugService,
   scene3dPackageHostService,
   type IScene3DCosimService,
+  type IScene3DDebugService,
   type IScene3DPackageHostService,
   type Scene3DCosimWorkerFault,
   type Scene3DCosimWorkerStartRequest,
@@ -24,8 +26,10 @@ export {
 export {
   attachScene3DCosimWorker,
   attachScene3DElectricalWorker,
+  createDefaultScene3DCosimWorker,
   createScene3DCosimWorkerClient,
   type Scene3DCosimWorkerAttachOptions,
   type Scene3DCosimWorkerClient,
   type Scene3DCosimWorkerClientOptions,
+  type Scene3DCosimWorkerConnection,
 } from './worker.js';

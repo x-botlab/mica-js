@@ -86,6 +86,8 @@ export interface ModelDebugTarget {
   setBreakpoints(breakpoints: readonly MachineBreakpoint[]): readonly VerifiedBreakpoint[];
   setExceptionBreakpoints(filters: readonly string[]): void;
   armStep(mode: 'continue' | 'instruction'): void;
+  halt(): void;
+  resume(): void;
   getExecutionState(): DebugExecutionState;
   readRegisters(groupId?: string): Readonly<Record<string, number>>;
   readMemory(addressSpace: string, address: number, length: number): Uint8Array;
@@ -127,14 +129,20 @@ export interface DebugTargetDescriptor {
   readonly registerGroups: readonly RegisterGroupDescriptor[];
 }
 
-/** Whole-board stop notification or reset result (RFC 0034). */
+/** Device-level stop notification or reset result (RFC 0034). */
 export interface DebugStopEvent {
   readonly reason: DebugStopReason;
   readonly simTime: TimePs;
-  readonly instanceId?: string;
+  readonly instanceId: string;
   readonly pc?: number;
   readonly hitBreakpointIds?: readonly string[];
   readonly detail?: string;
+}
+
+/** Device-level resume notification (RFC 0034). */
+export interface DebugContinueEvent {
+  readonly instanceId: string;
+  readonly simTime: TimePs;
 }
 
 /** Options controlling `IWorkbenchDebugService.stepInstruction` (RFC 0034). */
@@ -145,7 +153,7 @@ export interface DebugStepOptions {
 
 /** Options controlling `IWorkbenchDebugService.reset` (RFC 0034). */
 export interface DebugResetOptions {
-  /** When `true`, halt at `0 ps` without resuming continuous advancement; defaults to `false`. */
+  /** When `true`, the target chip remains halted after reset; defaults to `false`. */
   readonly halt?: boolean;
 }
 
@@ -159,16 +167,16 @@ export interface IWorkbenchDebugService {
   getTargets(): readonly DebugTargetDescriptor[];
   readonly onDidChangeTargets: Event<readonly DebugTargetDescriptor[]>;
   readonly onDidStop: Event<DebugStopEvent>;
-  readonly onDidContinue: Event<{ readonly simTime: TimePs }>;
+  readonly onDidContinue: Event<DebugContinueEvent>;
   setBreakpoints(
     instanceId: string,
     breakpoints: readonly MachineBreakpoint[],
   ): Promise<readonly VerifiedBreakpoint[]>;
   setExceptionBreakpoints(instanceId: string, filters: readonly string[]): Promise<void>;
-  pause(): Promise<DebugStopEvent>;
-  continue(): Promise<void>;
+  pause(instanceId: string): Promise<DebugStopEvent>;
+  continue(instanceId: string): Promise<void>;
   stepInstruction(instanceId: string, options?: DebugStepOptions): Promise<DebugStepResult>;
-  reset(options?: DebugResetOptions): Promise<DebugStopEvent | undefined>;
+  reset(instanceId: string, options?: DebugResetOptions): Promise<DebugStopEvent | undefined>;
   getExecutionState(instanceId: string): Promise<DebugExecutionState>;
   readRegisters(instanceId: string, groupId?: string): Promise<Readonly<Record<string, number>>>;
   readMemory(
@@ -189,6 +197,8 @@ const TARGET_METHODS: readonly (keyof ModelDebugTarget)[] = [
   'setBreakpoints',
   'setExceptionBreakpoints',
   'armStep',
+  'halt',
+  'resume',
   'getExecutionState',
   'readRegisters',
   'readMemory',
@@ -227,6 +237,8 @@ export function validateModelDebugTargetShape(instanceId: string, raw: unknown):
       ),
     armStep: (mode: 'continue' | 'instruction') =>
       (candidate['armStep'] as ModelDebugTarget['armStep']).call(raw, mode),
+    halt: () => (candidate['halt'] as ModelDebugTarget['halt']).call(raw),
+    resume: () => (candidate['resume'] as ModelDebugTarget['resume']).call(raw),
     getExecutionState: () =>
       (candidate['getExecutionState'] as ModelDebugTarget['getExecutionState']).call(raw),
     readRegisters: (groupId?: string) =>

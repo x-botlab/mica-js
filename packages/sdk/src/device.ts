@@ -51,7 +51,7 @@ export type {
   JitDebugController,
   DeviceDebugAccess,
   BoardTrapReason,
-  BoardStopReason,
+  BoardTrapEvent,
   InstructionHook,
   Disposable,
   Event,

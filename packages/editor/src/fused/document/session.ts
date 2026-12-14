@@ -30,7 +30,7 @@ import type {
   IDeviceProvider,
   IDocumentAccess,
   IWorkbenchAccessProvider,
-} from '../providers';
+} from '../../workbench/providers';
 import { DeviceCache } from '../devices';
 import type { IDeviceCache, IPreparedDevice } from '../devices';
 import {

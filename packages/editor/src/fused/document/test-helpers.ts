@@ -21,7 +21,7 @@ import type {
   IDocumentAccessContext,
   IDeviceAdditionContext,
   IWorkbenchAccessProvider,
-} from '../providers';
+} from '../../workbench/providers';
 import type { IFusedDocumentSessionOptions } from './session';
 
 export const LED = 'demo:led';

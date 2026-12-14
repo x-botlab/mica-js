@@ -3,10 +3,20 @@ import { defineRpcService } from '@mica-js/core/rpc';
 import type { DeviceLock, PackageFile, Value } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
 import type {
+  DebugContinueEvent,
+  DebugExecutionState,
+  DebugResetOptions,
+  DebugStepOptions,
+  DebugStepResult,
+  DebugStopEvent,
+  DebugTargetDescriptor,
+  DisassembledInstruction,
+  MachineBreakpoint,
   ProgramArtifact,
   ProgramTarget,
   ResourceRequest,
   RuntimeModelEvent,
+  VerifiedBreakpoint,
 } from '@mica-js/sdk/fused';
 import type {
   PhysicsExternalWrench,
@@ -48,6 +58,7 @@ export interface Scene3DCosimWorkerStartRequest {
 export interface Scene3DCosimWorkerStartResult {
   readonly bodyOrder: readonly Scene3DBodyRef[];
   readonly models: readonly Scene3DWorkerModelDescriptor[];
+  readonly debugTargets: readonly DebugTargetDescriptor[];
   readonly initialFrame: PhysicsWorldPoseFrame;
 }
 
@@ -86,7 +97,38 @@ export interface IScene3DCosimService {
   onDidFault(listener: (fault: Scene3DCosimWorkerFault) => void): () => void;
 }
 
+export interface IScene3DDebugService {
+  getTargets(): readonly DebugTargetDescriptor[];
+  setBreakpoints(
+    instanceId: string,
+    breakpoints: readonly MachineBreakpoint[],
+  ): Promise<readonly VerifiedBreakpoint[]>;
+  setExceptionBreakpoints(instanceId: string, filters: readonly string[]): Promise<void>;
+  pause(instanceId: string): Promise<DebugStopEvent>;
+  continue(instanceId: string): Promise<void>;
+  stepInstruction(instanceId: string, options?: DebugStepOptions): Promise<DebugStepResult>;
+  reset(instanceId: string, options?: DebugResetOptions): Promise<DebugStopEvent | undefined>;
+  getExecutionState(instanceId: string): Promise<DebugExecutionState>;
+  readRegisters(instanceId: string, groupId?: string): Promise<Readonly<Record<string, number>>>;
+  readMemory(
+    instanceId: string,
+    addressSpace: string,
+    address: number,
+    length: number,
+  ): Promise<Uint8Array>;
+  disassemble(
+    instanceId: string,
+    address: number,
+    count: number,
+  ): Promise<readonly DisassembledInstruction[]>;
+  onDidChangeTargets(listener: (targets: readonly DebugTargetDescriptor[]) => void): () => void;
+  onDidStop(listener: (event: DebugStopEvent) => void): () => void;
+  onDidContinue(listener: (event: DebugContinueEvent) => void): () => void;
+}
+
 export const scene3dPackageHostService =
   defineRpcService<IScene3DPackageHostService>('scene3d-package-host');
 
 export const scene3dCosimService = defineRpcService<IScene3DCosimService>('scene3d-cosim');
+
+export const scene3dDebugService = defineRpcService<IScene3DDebugService>('scene3d-debug');

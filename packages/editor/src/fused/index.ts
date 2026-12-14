@@ -2,7 +2,7 @@ export type {
   IDeviceStateBinding,
   IDeviceStateKey,
   IDeviceStateProvider,
-} from './runtime/host/device-state';
+} from '../workbench/runtime/device-state';
 export { createWorkbench } from './workbench';
 export type * from './types';
 export type * from './runtime/audio';
@@ -15,9 +15,9 @@ export type {
   IFusedObservabilityOptions,
   IFusedStartupSample,
   IFusedStartupSummary,
-} from './runtime/observability';
+} from '../workbench/runtime/observability';
 export type { FusedSimulationPacing } from './runtime/protocol';
-export type * from './providers';
+export type * from '../workbench/providers';
 export type {
   IWorkbenchTheme,
   IResolvedWorkbenchTheme,
@@ -57,6 +57,7 @@ export type {
   DebugAddressBits,
   DebugAddressSpace,
   DebugCapabilities,
+  DebugContinueEvent,
   DebugEndianness,
   DebugExceptionFilter,
   DebugExecutionState,

@@ -28,7 +28,11 @@ import type {
   ModelEventEmitter,
   ModelEvents,
 } from './model.js';
-import { validateModelDebugTargetShape, type ModelDebugTarget } from './debug.js';
+import {
+  validateModelDebugTargetShape,
+  type MachineBreakpoint,
+  type ModelDebugTarget,
+} from './debug.js';
 import { ModelBinding, ModelFault } from './models.js';
 import type { PreparedInstance, PreparedSession } from './prepare.js';
 import type { BoardPropertyValue } from './properties.js';
@@ -39,7 +43,9 @@ export interface CompositeAttachment {
   readonly definition: CompositeBoardDefinition;
   readonly instance: PreparedInstance;
   readonly subModels: Readonly<Record<string, CompositeSubModelHandle>>;
+  debugSimInstanceIds(): readonly string[];
   flushStartupEvents(): void;
+  release(): void;
 }
 
 export interface FlattenedBoardPlan {
@@ -47,6 +53,8 @@ export interface FlattenedBoardPlan {
   readonly description: BoardDescription;
   readonly compositeAttachments: readonly CompositeAttachment[];
   readonly subInstanceToOuter: ReadonlyMap<string, string>;
+  prepareInstanceReset(simInstanceId: string): void;
+  finishInstanceReset(simInstanceId: string): void;
 }
 
 /** Exception carrying a structured runtime/net error code attributed to an outer instance. */
@@ -65,9 +73,12 @@ export class CompositeFlattenError extends Error {
 }
 
 interface SubModelController {
+  readonly scopedId: string;
   readonly handle: CompositeSubModelHandle;
+  hasDebug(): boolean;
   createAdapter(base: DeviceContext): DeviceAdapter;
   flushStartupEvents(): void;
+  release(): void;
 }
 
 function pinKey(instance: string, pin: string): string {
@@ -125,11 +136,41 @@ function createSubModelController(
   entry: CompositeBoardDeviceEntry,
   subProps: Readonly<Record<string, unknown>>,
 ): SubModelController {
+  const scopedId = scopedSubId(outerId, subId);
   const listeners = new Map<string, Set<(payload: Value) => void>>();
   let startupBuffer: Array<{ readonly name: string; readonly value: Value }> | undefined = [];
   let live = false;
   let methods: Record<string, (params?: Value) => Value> = {};
   let debugTarget: ModelDebugTarget | undefined;
+
+  const requireDebug = (): ModelDebugTarget => {
+    if (!live || debugTarget === undefined) {
+      throw new ModelFault(
+        'model/disconnected',
+        `Debug target "${subId}" of composite "${outerId}" is not live.`,
+      );
+    }
+    return debugTarget;
+  };
+
+  const stableDebugProxy: ModelDebugTarget = Object.freeze({
+    describeRegisters: () => requireDebug().describeRegisters(),
+    setBreakpoints: (breakpoints: readonly MachineBreakpoint[]) =>
+      requireDebug().setBreakpoints(breakpoints),
+    setExceptionBreakpoints: (filters: readonly string[]) =>
+      requireDebug().setExceptionBreakpoints(filters),
+    armStep: (mode: 'continue' | 'instruction') => requireDebug().armStep(mode),
+    halt: () => requireDebug().halt(),
+    resume: () => requireDebug().resume(),
+    getExecutionState: () => requireDebug().getExecutionState(),
+    readRegisters: (groupId?: string) =>
+      groupId === undefined
+        ? requireDebug().readRegisters()
+        : requireDebug().readRegisters(groupId),
+    readMemory: (addressSpace: string, address: number, length: number) =>
+      requireDebug().readMemory(addressSpace, address, length),
+    disassemble: (address: number, count: number) => requireDebug().disassemble(address, count),
+  });
 
   const dispatchEvent = (name: string, value: Value): void => {
     if (startupBuffer !== undefined) {
@@ -183,7 +224,7 @@ function createSubModelController(
     id: subId,
     methods: methodsProxy,
     get debug(): ModelDebugTarget | undefined {
-      return live ? debugTarget : undefined;
+      return live && debugTarget !== undefined ? stableDebugProxy : undefined;
     },
     onEvent(name: string, listener: (payload: Value) => void): Disposable {
       let set = listeners.get(name);
@@ -274,12 +315,7 @@ function createSubModelController(
         live = false;
         methods = {};
         debugTarget = undefined;
-        try {
-          adapter.dispose?.();
-        } finally {
-          listeners.clear();
-          startupBuffer = undefined;
-        }
+        adapter.dispose?.();
       },
     };
   };
@@ -297,7 +333,20 @@ function createSubModelController(
     }
   };
 
-  return { handle, createAdapter, flushStartupEvents };
+  return {
+    scopedId,
+    handle,
+    hasDebug: () => debugTarget !== undefined,
+    createAdapter,
+    flushStartupEvents,
+    release: () => {
+      live = false;
+      methods = {};
+      debugTarget = undefined;
+      listeners.clear();
+      startupBuffer = undefined;
+    },
+  };
 }
 
 function validateBlueprint(
@@ -538,6 +587,14 @@ export function buildFlattenedBoardPlan(
 ): FlattenedBoardPlan {
   const pendingDirect = new Map<string, ModelBinding[]>();
   const pendingSub = new Map<string, SubModelController[]>();
+  const directResetMap = new Map<
+    string,
+    { readonly deviceId: string; readonly binding: ModelBinding }
+  >();
+  const subResetMap = new Map<
+    string,
+    { readonly scopedTypeId: string; readonly controller: SubModelController }
+  >();
   const deviceEntries = new Map<string, DeviceLibraryEntry>();
   const flatInstances: Array<{
     readonly id: string;
@@ -564,6 +621,7 @@ export function buildFlattenedBoardPlan(
         pendingDirect.set(instance.deviceId, queue);
       }
       queue.push(binding);
+      directResetMap.set(instance.instanceId, { deviceId: instance.deviceId, binding });
 
       if (!deviceEntries.has(instance.deviceId)) {
         const deviceId = instance.deviceId;
@@ -649,6 +707,7 @@ export function buildFlattenedBoardPlan(
         pendingSub.set(scopedTypeId, queue);
       }
       queue.push(controller);
+      subResetMap.set(scopedId, { scopedTypeId, controller });
     }
 
     for (const [outerPin, target] of Object.entries(blueprint.externalPins ?? {})) {
@@ -675,9 +734,16 @@ export function buildFlattenedBoardPlan(
       definition: model.definition,
       instance,
       subModels: Object.freeze(subModels),
+      debugSimInstanceIds: () =>
+        controllers.filter((controller) => controller.hasDebug()).map((c) => c.scopedId),
       flushStartupEvents() {
         for (const controller of controllers) {
           controller.flushStartupEvents();
+        }
+      },
+      release() {
+        for (const controller of controllers) {
+          controller.release();
         }
       },
     });
@@ -718,5 +784,45 @@ export function buildFlattenedBoardPlan(
     },
     compositeAttachments,
     subInstanceToOuter,
+    prepareInstanceReset(simInstanceId: string): void {
+      const direct = directResetMap.get(simInstanceId);
+      if (direct !== undefined) {
+        let queue = pendingDirect.get(direct.deviceId);
+        if (queue === undefined) {
+          queue = [];
+          pendingDirect.set(direct.deviceId, queue);
+        }
+        queue.push(direct.binding);
+        return;
+      }
+      const sub = subResetMap.get(simInstanceId);
+      if (sub !== undefined) {
+        let queue = pendingSub.get(sub.scopedTypeId);
+        if (queue === undefined) {
+          queue = [];
+          pendingSub.set(sub.scopedTypeId, queue);
+        }
+        queue.push(sub.controller);
+      }
+    },
+    finishInstanceReset(simInstanceId: string): void {
+      const direct = directResetMap.get(simInstanceId);
+      if (direct !== undefined) {
+        const queue = pendingDirect.get(direct.deviceId);
+        if (queue !== undefined) {
+          const idx = queue.indexOf(direct.binding);
+          if (idx >= 0) queue.splice(idx, 1);
+        }
+        return;
+      }
+      const sub = subResetMap.get(simInstanceId);
+      if (sub !== undefined) {
+        const queue = pendingSub.get(sub.scopedTypeId);
+        if (queue !== undefined) {
+          const idx = queue.indexOf(sub.controller);
+          if (idx >= 0) queue.splice(idx, 1);
+        }
+      }
+    },
   };
 }

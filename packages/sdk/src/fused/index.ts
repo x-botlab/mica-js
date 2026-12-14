@@ -83,6 +83,7 @@ export type {
   ModelDebugDeclaration,
 } from '@mica-js/document/fused';
 export type {
+  DebugContinueEvent,
   DebugDiagnosticCode,
   DebugExecutionState,
   DebugResetOptions,

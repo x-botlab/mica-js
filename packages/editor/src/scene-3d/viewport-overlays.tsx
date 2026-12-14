@@ -5,6 +5,7 @@ import type {
   Scene3DMount,
   Scene3DPathKind,
 } from '@mica-js/document/scene-3d';
+import type { DebugStopEvent } from '@mica-js/sdk/fused';
 import type { View3DContact } from '@mica-js/sdk/view3d';
 import { Icon } from '../workbench/parts/activity-bar';
 import { FramePicker } from './frame-picker';
@@ -179,6 +180,7 @@ export function Scene3DHoverCallout({
   scene,
   pinStateMap,
   faultInstanceIds,
+  haltedInstances,
   label,
 }: {
   readonly callout: { readonly left: number; readonly top: number };
@@ -190,8 +192,15 @@ export function Scene3DHoverCallout({
   readonly scene: RenderScene;
   readonly pinStateMap: ReadonlyMap<string, Scene3DElectricalPinState>;
   readonly faultInstanceIds: ReadonlySet<string>;
+  readonly haltedInstances: ReadonlyMap<string, DebugStopEvent>;
   readonly label: (id: string) => string;
 }) {
+  const haltedHover =
+    hoverContact !== undefined ? haltedInstances.get(hoverContact.instance) : undefined;
+  const haltedWireFrom =
+    wireCallout !== undefined ? haltedInstances.get(wireCallout.from.instance) : undefined;
+  const haltedWireTo =
+    wireCallout !== undefined ? haltedInstances.get(wireCallout.to.instance) : undefined;
   return (
     <div
       role="tooltip"
@@ -222,6 +231,11 @@ export function Scene3DHoverCallout({
           )}
           {running && faultInstanceIds.has(hoverContact.instance) && (
             <span className="mica-scene3d-callout-fault">存在电气故障</span>
+          )}
+          {running && haltedHover !== undefined && (
+            <span className="mica-scene3d-callout-halted">
+              {`内核已暂停${haltedHover.pc === undefined ? '' : ` · PC 0x${haltedHover.pc.toString(16)}`}`}
+            </span>
           )}
         </>
       ) : wireCallout !== undefined ? (
@@ -263,6 +277,9 @@ export function Scene3DHoverCallout({
               faultInstanceIds.has(wireCallout.to.instance)) && (
               <span className="mica-scene3d-callout-fault">故障网络</span>
             )}
+          {running && (haltedWireFrom !== undefined || haltedWireTo !== undefined) && (
+            <span className="mica-scene3d-callout-halted">连接器件已暂停</span>
+          )}
         </>
       ) : null}
     </div>

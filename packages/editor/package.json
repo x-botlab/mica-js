@@ -47,23 +47,43 @@
       "import": "./dist/fused-html.js"
     },
     "./fused/view-environment/index.html": {
-      "source": "./src/fused/html/environment/index.html",
+      "source": "./src/workbench/html/environment/index.html",
       "default": "./dist/view-environment/index.html"
     },
     "./fused/view-environment/environment.js": {
-      "source": "./src/fused/html/environment/entry.ts",
+      "source": "./src/workbench/html/environment/entry.ts",
       "default": "./dist/view-environment/environment.js"
     },
     "./fused/view-environment/environment-sw.js": {
-      "source": "./src/fused/html/environment/service-worker.ts",
+      "source": "./src/workbench/html/environment/service-worker.ts",
       "default": "./dist/view-environment/environment-sw.js"
     },
     "./fused/view-environment/content.html": {
-      "source": "./src/fused/html/environment/content.html",
+      "source": "./src/workbench/html/environment/content.html",
       "default": "./dist/view-environment/content.html"
     },
     "./fused/view-environment/content.js": {
-      "source": "./src/fused/html/environment/content.ts",
+      "source": "./src/workbench/html/environment/content.ts",
+      "default": "./dist/view-environment/content.js"
+    },
+    "./view-environment/index.html": {
+      "source": "./src/workbench/html/environment/index.html",
+      "default": "./dist/view-environment/index.html"
+    },
+    "./view-environment/environment.js": {
+      "source": "./src/workbench/html/environment/entry.ts",
+      "default": "./dist/view-environment/environment.js"
+    },
+    "./view-environment/environment-sw.js": {
+      "source": "./src/workbench/html/environment/service-worker.ts",
+      "default": "./dist/view-environment/environment-sw.js"
+    },
+    "./view-environment/content.html": {
+      "source": "./src/workbench/html/environment/content.html",
+      "default": "./dist/view-environment/content.html"
+    },
+    "./view-environment/content.js": {
+      "source": "./src/workbench/html/environment/content.ts",
       "default": "./dist/view-environment/content.js"
     },
     "./style.css": {
@@ -110,6 +130,11 @@
       "./fused/view-environment/environment-sw.js": "./dist/view-environment/environment-sw.js",
       "./fused/view-environment/content.html": "./dist/view-environment/content.html",
       "./fused/view-environment/content.js": "./dist/view-environment/content.js",
+      "./view-environment/index.html": "./dist/view-environment/index.html",
+      "./view-environment/environment.js": "./dist/view-environment/environment.js",
+      "./view-environment/environment-sw.js": "./dist/view-environment/environment-sw.js",
+      "./view-environment/content.html": "./dist/view-environment/content.html",
+      "./view-environment/content.js": "./dist/view-environment/content.js",
       "./style.css": "./dist/style.css"
     }
   },
@@ -124,10 +149,14 @@
     "three": "^0.187.0"
   },
   "peerDependencies": {
+    "@mica-js/physics-mujoco": "workspace:*",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },
   "peerDependenciesMeta": {
+    "@mica-js/physics-mujoco": {
+      "optional": true
+    },
     "react": {
       "optional": true
     },
@@ -136,6 +165,7 @@
     }
   },
   "devDependencies": {
+    "@mica-js/physics-mujoco": "workspace:*",
     "@types/react": "^19.2.2",
     "@types/react-dom": "^19.2.1",
     "@types/three": "^0.187.0",

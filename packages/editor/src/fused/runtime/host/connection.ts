@@ -8,37 +8,32 @@
 import { createRpc } from '@mica-js/core/rpc';
 import { loggerService } from '@mica-js/core/logging';
 import type { RpcEndpoint, RpcProxy } from '@mica-js/core/rpc';
-import type { DeviceLock, DeviceRegistry, PackageFiles } from '@mica-js/document/fused';
+import type { DeviceRegistry } from '@mica-js/document/fused';
 import type {
   DiskWriter,
   ProgramSources,
   ResourceResolver,
   RuntimeDiagnostic,
 } from '@mica-js/sdk/fused';
-import {
-  fusedDebugService,
-  fusedDisplayService,
-  fusedHostPackageService,
-  fusedHostResourceService,
-  fusedSimulationService,
-} from '../protocol';
+import { fusedDebugService, fusedDisplayService, fusedSimulationService } from '../protocol';
 import type {
   IFusedDebugService,
   IFusedDisplayService,
   IFusedSimulationService,
 } from '../protocol';
-import { packageLockKey } from '../packages';
-import {
-  transferDeviceState,
-  transferProgramArtifact,
-  transferPackageBytes,
-  transferResourceBytes,
-} from '../wire';
+import { transferDeviceState } from '../wire';
 import type { IFusedWorkerFactories } from './types';
 import type { IFusedAudioOptions } from '../audio';
 import { connectFusedAudio } from './audio';
-import { fusedHostPerformanceService, writeFusedLog } from '../observability';
-import type { FusedLogSource, IFusedObservabilityOptions } from '../observability';
+import { registerSimulationHostServices } from '../../../workbench/runtime/host/services';
+import {
+  fusedHostPerformanceService,
+  writeFusedLog,
+} from '../../../workbench/runtime/observability';
+import type {
+  FusedLogSource,
+  IFusedObservabilityOptions,
+} from '../../../workbench/runtime/observability';
 
 export interface IFusedConnectionOptions {
   readonly audio?: IFusedAudioOptions;
@@ -94,8 +89,8 @@ export async function connectFusedWorkbench(
     displayWorker.postMessage(null, [displayChannel.port2, modelChannel.port2]);
     simulationRpc = createRpc(simulationChannel.port1);
     displayRpc = createRpc(displayChannel.port1);
-    registerHostServices(simulationRpc, options);
-    registerHostServices(displayRpc, options);
+    registerSimulationHostServices(simulationRpc, options);
+    registerSimulationHostServices(displayRpc, options);
     for (const [rpc, source] of [
       [simulationRpc, 'simulation'],
       [displayRpc, 'display'],
@@ -171,80 +166,4 @@ export async function connectFusedWorkbench(
     ]);
     throw cause;
   }
-}
-
-/** Package and resource services every guest of one workbench pulls from. */
-function registerHostServices(endpoint: RpcEndpoint, options: IFusedConnectionOptions): void {
-  const opened = new Map<string, Promise<PackageFiles>>();
-  const openLock = (lock: DeviceLock): Promise<PackageFiles> => {
-    const key = packageLockKey(lock);
-    let pending = opened.get(key);
-    if (pending === undefined) {
-      pending = options.registry.open(lock);
-      opened.set(key, pending);
-    }
-    return pending;
-  };
-  endpoint.register(
-    fusedHostPackageService,
-    {
-      async open(lock: DeviceLock) {
-        const files = await openLock(lock);
-        return { lock: files.lock, files: files.files };
-      },
-      async read(lock: DeviceLock, path: string) {
-        const files = await openLock(lock);
-        const bytes = await files.read(path);
-        if (!(bytes instanceof Uint8Array)) {
-          throw new Error(`The registry returned no bytes for ${lock.id}/${path}.`);
-        }
-        // The transfer hands the buffer to the guest, so the editor keeps its own copy.
-        return bytes.slice();
-      },
-    },
-    { transfer: transferPackageBytes },
-  );
-  endpoint.register(
-    fusedHostResourceService,
-    {
-      async readResource(request) {
-        if (options.resolveResource === undefined) {
-          throw new Error(
-            `No resource resolver is configured for ${request.instanceId}/${request.property}.`,
-          );
-        }
-        return (await options.resolveResource(request)).slice();
-      },
-      async readDisk(path) {
-        if (options.readDisk === undefined) throw new Error('No deviceData reader is configured.');
-        return (await options.readDisk(path)).slice();
-      },
-      async writeDisk(path, bytes) {
-        if (options.writeDisk === undefined) throw new Error('No disk writer is configured.');
-        await options.writeDisk(path, bytes);
-      },
-      async resolveProgramProject(id, target) {
-        if (!options.programs?.projects) throw new Error('No program project provider configured.');
-        const artifact = await options.programs.projects.resolve(id, target);
-        // The transfer hands the buffers to the guest, so the editor keeps its own copy; the
-        // fingerprint identifies that copy and must survive the rebuild.
-        const copy =
-          artifact.kind === 'memory'
-            ? { kind: 'memory' as const, format: artifact.format, data: artifact.data.slice() }
-            : {
-                kind: 'filesystem' as const,
-                files: artifact.files.map((file) => ({ path: file.path, data: file.data.slice() })),
-              };
-        return artifact.fingerprint === undefined
-          ? copy
-          : { ...copy, fingerprint: artifact.fingerprint };
-      },
-    },
-    {
-      transfer: (member, value) =>
-        member === 'resolveProgramProject'
-          ? transferProgramArtifact(member, value)
-          : transferResourceBytes(member, value),
-    },
-  );
 }

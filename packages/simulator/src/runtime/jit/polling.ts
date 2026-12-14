@@ -195,7 +195,7 @@ export function jitSignal(board: JitRuntimeHost, jit: Jit, signal: ExecutionSign
     const duration = time(signal.duration);
     if (duration === 0) return false;
     const due = time(board.time + duration);
-    board.events.push(due, () => board.queueJit(jit));
+    board.scheduleJitWake(jit, due);
     board.boundary('jitSignal');
     return true;
   }
@@ -229,9 +229,13 @@ export function jitSignal(board: JitRuntimeHost, jit: Jit, signal: ExecutionSign
     jit.pollReads = undefined;
     board.boundary('jitSignal');
     if (duration === 0) board.queueJit(jit);
-    else
-      board.events.push(time(board.time + duration), () => {
-        if (!jit.active || jit.stopped) return;
+    else {
+      const token = ++jit.wakeToken;
+      const due = time(board.time + duration);
+      jit.wakeDue = due;
+      board.events.push(due, () => {
+        if (token !== jit.wakeToken || !jit.active || jit.stopped || jit.debug.halted) return;
+        jit.wakeDue = undefined;
         if (dependencies && jit.instance.dependenciesCurrent(dependencies)) {
           jit.dependencies = dependencies;
           jit.pollingWait = true;
@@ -240,6 +244,7 @@ export function jitSignal(board: JitRuntimeHost, jit: Jit, signal: ExecutionSign
           board.parkWaiter(jit);
         } else board.queueJit(jit);
       });
+    }
     return true;
   }
   throw new TypeError('Invalid JIT suspension');
@@ -333,7 +338,13 @@ export function tryJitBatch(
   const { due, lastAt, rounds } = prepared;
   // Allocate the one-shot wake before the commit: no callback may observe a committed
   // batch whose timer entry still needs to allocate.
-  const wake = () => board.queueJit(jit);
+  const token = ++jit.wakeToken;
+  jit.wakeDue = due;
+  const wake = () => {
+    if (token !== jit.wakeToken || !jit.active || jit.stopped || jit.debug.halted) return;
+    jit.wakeDue = undefined;
+    board.queueJit(jit);
+  };
   board.time = lastAt;
   board.recordBatch('jit', 'executed');
   prepared.apply();

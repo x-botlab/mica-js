@@ -9,9 +9,9 @@ import type {
   UnifiedDeviceManifest,
   VoltageReference,
 } from '@mica-js/document/fused';
-import type { IAssetProvider, IDeviceDataProvider } from '../providers';
+import type { IAssetProvider, IDeviceDataProvider } from '../../workbench/providers';
 import { Icon } from '../parts/activity-bar-part';
-import { ResourceField } from './program';
+import { ResourceField } from '../../workbench/views/program';
 import type { ProgramSources, ProgramTarget } from '@mica-js/sdk/fused';
 import type { FusedPresentationProps } from '../runtime/protocol';
 

@@ -4,7 +4,7 @@ import type {
   HtmlViewDefinition,
   InstanceViewLayout,
 } from '@mica-js/document/fused';
-import { isHtmlViewError, type IHtmlViewHandle, type IHtmlViewHost } from '../../fused/html';
+import { isHtmlViewError, type IHtmlViewHandle, type IHtmlViewHost } from '../html';
 import { Icon } from './activity-bar';
 
 export function resolveViewLayout(

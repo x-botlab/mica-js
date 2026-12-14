@@ -301,9 +301,12 @@ export interface JitDebugTranslateHint {
   readonly breakpoints: ReadonlySet<number>;
 }
 export interface JitDebugController {
+  readonly halted: boolean;
   setBreakpoints(pcs: ReadonlySet<number>): void;
   setTrapFilters(filters: ReadonlySet<string>): void;
   armStep(mode: 'continue' | 'instruction'): void;
+  halt(): void;
+  resume(): void;
 }
 export interface DeviceDebugAccess {
   readState(name: string): unknown;
@@ -311,16 +314,14 @@ export interface DeviceDebugAccess {
   getJitController(entry: string): JitDebugController;
 }
 export type BoardTrapReason = 'breakpoint' | 'step' | 'software-breakpoint' | 'exception';
-export type BoardStopReason =
-  | { readonly kind: 'target' }
-  | {
-      readonly kind: 'trap';
-      readonly instanceId: string;
-      readonly entry: string;
-      readonly reason: BoardTrapReason;
-      readonly pc: number;
-      readonly detail?: string;
-    };
+export interface BoardTrapEvent {
+  readonly instanceId: string;
+  readonly entry: string;
+  readonly reason: BoardTrapReason;
+  readonly pc: number;
+  readonly time: number;
+  readonly detail?: string;
+}
 
 export interface JitWasmBlockCoreSpec {
   readonly coreIndex: number;
@@ -748,11 +749,12 @@ export interface DirectBatchStats extends Omit<DirectBatchEntryStats, 'pc'> {
 export interface Board extends Disposable {
   readonly time: number;
   readonly status: BoardStatus;
-  readonly lastStop?: BoardStopReason | undefined;
   readonly topics: TopicBridge;
   readonly onDidError: Event<RuntimeDiagnostic>;
   readonly onDidDiagnostic: Event<RuntimeDiagnostic>;
+  readonly onDidTrap: Event<BoardTrapEvent>;
   runUntil(target: number): void;
+  resetInstance(instanceId: string): void;
   /** An independent frozen snapshot of active registrations while idle; undefined unless diagnostics were enabled. */
   readDirectBatchStats(): readonly DirectBatchStats[] | undefined;
   readPinSamples?(): readonly BoardPinSample[];

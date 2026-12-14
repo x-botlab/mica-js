@@ -19,7 +19,12 @@ import type {
   IFusedViewAssets,
   IFusedViewInput,
 } from '../protocol';
-import { byteBuffer, decodeSource, isThenable, reconstructPresentationProps } from '../values';
+import {
+  byteBuffer,
+  decodeSource,
+  isThenable,
+  reconstructPresentationProps,
+} from '../../../workbench/runtime/values';
 import { FusedBridgeError, messageOf } from '../wire';
 
 /** Canvas one overlay is painted into; injectable so the guest runs off-browser in tests. */
