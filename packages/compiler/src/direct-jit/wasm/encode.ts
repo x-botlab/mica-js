@@ -30,13 +30,17 @@ export const OP_LOCAL_SET = 0x21;
 export const OP_LOCAL_TEE = 0x22;
 
 export const OP_I32_LOAD = 0x28;
+export const OP_I64_LOAD = 0x29;
+export const OP_F32_LOAD = 0x2a;
+export const OP_F64_LOAD = 0x2b;
 export const OP_I32_LOAD8_U = 0x2d;
 export const OP_I32_LOAD16_U = 0x2f;
-export const OP_F64_LOAD = 0x2b;
 export const OP_I32_STORE = 0x36;
+export const OP_I64_STORE = 0x37;
+export const OP_F32_STORE = 0x38;
+export const OP_F64_STORE = 0x39;
 export const OP_I32_STORE8 = 0x3a;
 export const OP_I32_STORE16 = 0x3b;
-export const OP_F64_STORE = 0x39;
 
 export const OP_I32_CONST = 0x41;
 export const OP_I64_CONST = 0x42;
@@ -53,7 +57,17 @@ export const OP_I32_LE_S = 0x4c;
 export const OP_I32_LE_U = 0x4d;
 export const OP_I32_GE_S = 0x4e;
 export const OP_I32_GE_U = 0x4f;
+export const OP_I64_EQZ = 0x50;
+export const OP_I64_EQ = 0x51;
 export const OP_I64_NE = 0x52;
+export const OP_I64_LT_S = 0x53;
+export const OP_I64_LT_U = 0x54;
+export const OP_I64_GT_S = 0x55;
+export const OP_I64_GT_U = 0x56;
+export const OP_I64_LE_S = 0x57;
+export const OP_I64_LE_U = 0x58;
+export const OP_I64_GE_S = 0x59;
+export const OP_I64_GE_U = 0x5a;
 
 export const OP_F64_EQ = 0x61;
 export const OP_F64_NE = 0x62;
@@ -65,12 +79,29 @@ export const OP_F64_GE = 0x66;
 export const OP_I32_ADD = 0x6a;
 export const OP_I32_SUB = 0x6b;
 export const OP_I32_MUL = 0x6c;
+export const OP_I32_DIV_S = 0x6d;
+export const OP_I32_DIV_U = 0x6e;
+export const OP_I32_REM_S = 0x6f;
+export const OP_I32_REM_U = 0x70;
 export const OP_I32_AND = 0x71;
 export const OP_I32_OR = 0x72;
 export const OP_I32_XOR = 0x73;
 export const OP_I32_SHL = 0x74;
 export const OP_I32_SHR_S = 0x75;
 export const OP_I32_SHR_U = 0x76;
+export const OP_I32_ROTR = 0x78;
+
+export const OP_I64_ADD = 0x7c;
+export const OP_I64_SUB = 0x7d;
+export const OP_I64_MUL = 0x7e;
+export const OP_I64_DIV_S = 0x7f;
+export const OP_I64_DIV_U = 0x80;
+export const OP_I64_REM_S = 0x81;
+export const OP_I64_AND = 0x83;
+export const OP_I64_OR = 0x84;
+export const OP_I64_SHL = 0x86;
+export const OP_I64_SHR_S = 0x87;
+export const OP_I64_SHR_U = 0x88;
 
 export const OP_F64_ABS = 0x99;
 export const OP_F64_NEG = 0x9a;
@@ -88,9 +119,17 @@ export const OP_F64_MAX = 0xa5;
 export const OP_I32_WRAP_I64 = 0xa7;
 export const OP_I32_TRUNC_F64_S = 0xaa;
 export const OP_I32_TRUNC_F64_U = 0xab;
+export const OP_I64_EXTEND_I32_S = 0xac;
+export const OP_I64_EXTEND_I32_U = 0xad;
+export const OP_F32_DEMOTE_F64 = 0xb6;
 export const OP_F64_CONVERT_I32_S = 0xb7;
 export const OP_F64_CONVERT_I32_U = 0xb8;
+export const OP_F64_CONVERT_I64_S = 0xb9;
+export const OP_F64_PROMOTE_F32 = 0xbb;
+export const OP_I32_REINTERPRET_F32 = 0xbc;
 export const OP_I64_REINTERPRET_F64 = 0xbd;
+export const OP_F32_REINTERPRET_I32 = 0xbe;
+export const OP_F64_REINTERPRET_I64 = 0xbf;
 
 export const OP_FC_PREFIX = 0xfc;
 export const OP_I32_TRUNC_SAT_F64_S = 0x02;
@@ -170,6 +209,21 @@ export class ByteWriter {
     }
   }
 
+  s64(value: bigint): void {
+    let v = BigInt.asIntN(64, value);
+    this.ensure(10);
+    while (true) {
+      const byte = Number(v & 0x7fn);
+      v >>= 7n;
+      const done = (v === 0n && (byte & 0x40) === 0) || (v === -1n && (byte & 0x40) !== 0);
+      if (done) {
+        this.buf[this.len++] = byte;
+        return;
+      }
+      this.buf[this.len++] = byte | 0x80;
+    }
+  }
+
   f64(value: number): void {
     f64ScratchView.setFloat64(0, value, true);
     this.bytes(f64ScratchBytes);
@@ -178,6 +232,11 @@ export class ByteWriter {
   i32Const(value: number): void {
     this.u8(OP_I32_CONST);
     this.s32(value | 0);
+  }
+
+  i64Const(value: bigint): void {
+    this.u8(OP_I64_CONST);
+    this.s64(value);
   }
 
   i64ConstNegZeroBits(): void {
@@ -190,6 +249,12 @@ export class ByteWriter {
     this.f64(value);
   }
 
+  callIndirect(typeIndex: number, tableIndex = 0): void {
+    this.u8(OP_CALL_INDIRECT);
+    this.u32(typeIndex);
+    this.u32(tableIndex);
+  }
+
   memArg(alignLog2: number, offset: number): void {
     this.u32(alignLog2);
     this.u32(offset >>> 0);
@@ -197,6 +262,16 @@ export class ByteWriter {
 
   i32Load(offset = 0, alignLog2 = 2): void {
     this.u8(OP_I32_LOAD);
+    this.memArg(alignLog2, offset);
+  }
+
+  i64Load(offset = 0, alignLog2 = 3): void {
+    this.u8(OP_I64_LOAD);
+    this.memArg(alignLog2, offset);
+  }
+
+  f32Load(offset = 0, alignLog2 = 2): void {
+    this.u8(OP_F32_LOAD);
     this.memArg(alignLog2, offset);
   }
 
@@ -212,6 +287,16 @@ export class ByteWriter {
 
   i32Store(offset = 0, alignLog2 = 2): void {
     this.u8(OP_I32_STORE);
+    this.memArg(alignLog2, offset);
+  }
+
+  i64Store(offset = 0, alignLog2 = 3): void {
+    this.u8(OP_I64_STORE);
+    this.memArg(alignLog2, offset);
+  }
+
+  f32Store(offset = 0, alignLog2 = 2): void {
+    this.u8(OP_F32_STORE);
     this.memArg(alignLog2, offset);
   }
 

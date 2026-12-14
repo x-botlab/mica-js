@@ -4,6 +4,7 @@ import type {
   OperationIR,
   RegionIR,
   SourceInfo,
+  StoreKind,
 } from '@mica-js/device-model';
 import type { ProcessBatchPlan } from './batch.js';
 
@@ -40,11 +41,15 @@ export interface ResourceHandle {
   load16be?: (offset: unknown) => number;
   load32le?: (offset: unknown) => number;
   load32be?: (offset: unknown) => number;
+  loadF32le?: (offset: unknown) => number;
+  loadF64le?: (offset: unknown) => number;
   store8?: (offset: unknown, value: unknown) => void;
   store16le?: (offset: unknown, value: unknown) => void;
   store16be?: (offset: unknown, value: unknown) => void;
   store32le?: (offset: unknown, value: unknown) => void;
   store32be?: (offset: unknown, value: unknown) => void;
+  storeF32le?: (offset: unknown, value: unknown) => void;
+  storeF64le?: (offset: unknown, value: unknown) => void;
   length?: () => number;
   copy?: (offset: unknown, length: unknown) => unknown;
 }
@@ -409,12 +414,7 @@ export interface DirectJitFrame {
   /** True while WasmSessionRuntime mirrored memory banks remain coherent without host writes. */
   wasmMirrorsValid?: boolean | undefined;
   /** Apply a code store and report its byte range before a successor can use the old code. */
-  writeCode?: (
-    memory: number,
-    kind: 'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
-    offset: unknown,
-    value: unknown,
-  ) => void;
+  writeCode?: (memory: number, kind: StoreKind, offset: unknown, value: unknown) => void;
   /** Optional prebound pin objects indexed by `DirectJitBinding.pins`. */
   readonly pins?: readonly { readonly sample: unknown }[];
   /** Optional bridge-aware pin level reader used by compiled Wasm shards (`-1` if invalid). */

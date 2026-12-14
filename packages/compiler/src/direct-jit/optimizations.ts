@@ -309,6 +309,7 @@ function memoryWidth(kind: OperationIR['kind']): number {
   if (kind === 'load8' || kind === 'store8') return 1;
   if (kind === 'load16le' || kind === 'load16be' || kind === 'store16le' || kind === 'store16be')
     return 2;
+  if (kind === 'loadF64le' || kind === 'storeF64le') return 8;
   return 4;
 }
 
@@ -350,11 +351,15 @@ const spanPrefixKinds = new Set<OperationIR['kind']>([
   'load16be',
   'load32le',
   'load32be',
+  'loadF32le',
+  'loadF64le',
   'store8',
   'store16le',
   'store16be',
   'store32le',
   'store32be',
+  'storeF32le',
+  'storeF64le',
   'elapse',
 ]);
 
@@ -386,11 +391,15 @@ export function spanPrefixProof(
       case 'load16be':
       case 'load32le':
       case 'load32be':
+      case 'loadF32le':
+      case 'loadF64le':
       case 'store8':
       case 'store16le':
       case 'store16be':
       case 'store32le':
-      case 'store32be': {
+      case 'store32be':
+      case 'storeF32le':
+      case 'storeF64le': {
         const name = memoryName(operation.memory);
         if (name === undefined) return false;
         const index = binding.memories.get(name);
@@ -815,7 +824,9 @@ export function guardRegion(
       case 'load16le':
       case 'load16be':
       case 'load32le':
-      case 'load32be': {
+      case 'load32be':
+      case 'loadF32le':
+      case 'loadF64le': {
         const name = memoryName(operation.memory);
         const offset = constantNumber(constants, operation.offset);
         if (
@@ -1026,7 +1037,9 @@ function decrementProof(
       operation.kind === 'load16le' ||
       operation.kind === 'load16be' ||
       operation.kind === 'load32le' ||
-      operation.kind === 'load32be'
+      operation.kind === 'load32be' ||
+      operation.kind === 'loadF32le' ||
+      operation.kind === 'loadF64le'
     ) {
       if (
         operation.kind === 'load8' &&

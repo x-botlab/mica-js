@@ -1,4 +1,10 @@
 export { prepareJitAot, registerJitTemplates } from './types';
+export {
+  BB_EXIT_TRAP_FAULT,
+  BB_EXIT_TRAP_MMIO,
+  BB_EXIT_TRAP_SMC,
+  BB_EXIT_TRAP_SYNC,
+} from '@mica-js/compiler';
 export type {
   DeviceContext,
   DeviceBatch,
@@ -35,6 +41,11 @@ export type {
   JitCodeMetadataProvider,
   InstructionHook,
   JitOptions,
+  JitWasmBlockCoreSpec,
+  JitWasmBlockTranslateInput,
+  JitWasmBlockProvider,
+  WasmBasicBlockInput,
+  WasmBasicBlockStep,
   JitRegistration,
   JitTraceHints,
   JitTemplate,

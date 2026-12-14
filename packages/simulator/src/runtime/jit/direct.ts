@@ -19,7 +19,7 @@ import {
 import type { Instance } from '../instance';
 import { hotLoopsFor } from '../hot-loops';
 import { PollLoops } from '../poll-loops';
-import type { RegionIR } from '@mica-js/device-model';
+import type { RegionIR, StoreKind } from '@mica-js/device-model';
 import type { ElectricalPin, ResistorBranch } from '../../electrical';
 import { finite, integer, range } from '../../values';
 import { type SwitchedNet, scanRegionPinEffects } from '../board-fusion';
@@ -1167,28 +1167,45 @@ class DirectFrame implements RuntimeDirectFrame {
     this.wasmMirrorsValid = false;
   }
 
-  writeCode(
-    memory: number,
-    kind: 'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
-    offset: unknown,
-    value: unknown,
-  ): void {
+  writeCode(memory: number, kind: StoreKind, offset: unknown, value: unknown): void {
     this._board.time = this.time;
     this._wasmBridge?.flushOut(undefined, true);
     this.wasmMirrorsValid = false;
     const bytes = this.memories[memory]!;
-    const size = kind === 'store8' ? 1 : kind === 'store16le' || kind === 'store16be' ? 2 : 4;
+    const isFloat = kind === 'storeF32le' || kind === 'storeF64le';
+    const size =
+      kind === 'store8'
+        ? 1
+        : kind === 'store16le' || kind === 'store16be'
+          ? 2
+          : kind === 'storeF64le'
+            ? 8
+            : 4;
     const at =
       typeof offset === 'number' && offset >>> 0 === offset && offset <= bytes.length - size
         ? offset
         : range(bytes, offset, size);
-    const n =
-      typeof value === 'number' && Number.isSafeInteger(value)
-        ? value
-        : integer(value, 'stored value');
-    if (size === 1) bytes[at] = n;
-    else if (size === 2) this.memoryViews[memory]!.setUint16(at, n, kind === 'store16le');
-    else this.memoryViews[memory]!.setUint32(at, n, kind === 'store32le');
+    if (isFloat) {
+      if (typeof value !== 'number') throw new TypeError('stored value must be a number');
+      const view = this.memoryViews[memory]!;
+      if (kind === 'storeF32le') {
+        if (value === value) view.setFloat32(at, value, true);
+        else view.setUint32(at, 0x7fc00000, true);
+      } else if (value === value) {
+        view.setFloat64(at, value, true);
+      } else {
+        view.setUint32(at, 0, true);
+        view.setUint32(at + 4, 0x7ff80000, true);
+      }
+    } else {
+      const n =
+        typeof value === 'number' && Number.isSafeInteger(value)
+          ? value
+          : integer(value, 'stored value');
+      if (size === 1) bytes[at] = n;
+      else if (size === 2) this.memoryViews[memory]!.setUint16(at, n, kind === 'store16le');
+      else this.memoryViews[memory]!.setUint32(at, n, kind === 'store32le');
+    }
     const slot = this._memorySlots[memory]!;
     const singleSize = this._memorySingleCodeSize[memory]!;
     if (

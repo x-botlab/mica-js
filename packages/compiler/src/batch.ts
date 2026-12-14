@@ -83,6 +83,8 @@ const loadKinds = new Set<OperationIR['kind']>([
   'load16be',
   'load32le',
   'load32be',
+  'loadF32le',
+  'loadF64le',
 ]);
 const storeKinds = new Set<OperationIR['kind']>([
   'store8',
@@ -90,6 +92,8 @@ const storeKinds = new Set<OperationIR['kind']>([
   'store16be',
   'store32le',
   'store32be',
+  'storeF32le',
+  'storeF64le',
 ]);
 
 /** Direct operations of one region with ordered result definitions. */

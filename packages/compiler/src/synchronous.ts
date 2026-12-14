@@ -4,6 +4,7 @@ import type {
   OperationIR,
   PinRefIR,
   RegionIR,
+  StoreKind,
   ValueRegionIR,
 } from '@mica-js/device-model';
 import { analyzeBody } from './analysis.js';
@@ -301,7 +302,7 @@ class SynchronousEmitter extends Emitter {
   }
 
   protected override emitDirectMemoryStore(
-    kind: 'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
+    kind: StoreKind,
     directIndex: number,
     _bound: string,
     off: string,
@@ -384,6 +385,8 @@ class SynchronousEmitter extends Emitter {
           case 'load16be':
           case 'load32le':
           case 'load32be':
+          case 'loadF32le':
+          case 'loadF64le':
             bump(op.offset);
             break;
           case 'store8':
@@ -391,6 +394,8 @@ class SynchronousEmitter extends Emitter {
           case 'store16be':
           case 'store32le':
           case 'store32be':
+          case 'storeF32le':
+          case 'storeF64le':
             bump(op.offset);
             bump(op.value);
             break;
@@ -564,6 +569,8 @@ class SynchronousEmitter extends Emitter {
           case 'load16be':
           case 'load32le':
           case 'load32be':
+          case 'loadF32le':
+          case 'loadF64le':
             consume(op.offset);
             break;
           case 'returnValue':
@@ -589,6 +596,8 @@ class SynchronousEmitter extends Emitter {
           case 'store16be':
           case 'store32le':
           case 'store32be':
+          case 'storeF32le':
+          case 'storeF64le':
             consume(op.offset);
             consume(op.value);
             candidates.clear();
@@ -945,11 +954,15 @@ function regionParamCount(region: RegionIR): number {
         case 'load16be':
         case 'load32le':
         case 'load32be':
+        case 'loadF32le':
+        case 'loadF64le':
         case 'store8':
         case 'store16le':
         case 'store16be':
         case 'store32le':
         case 'store32be':
+        case 'storeF32le':
+        case 'storeF64le':
         case 'copyBytes':
           checkRef(op.memory);
           break;
@@ -1153,45 +1166,59 @@ export function compileSynchronousBody(
         '}',
       );
     }
-    const storeSpecs: readonly [
-      'store8' | 'store16le' | 'store16be' | 'store32le' | 'store32be',
-      number,
-      string,
-      string,
-    ][] = [
-      ['store8', 1, 'MB[i][o] = v;', 'D.memoryBytes[i][o] = v;'],
+    const storeSpecs: readonly [StoreKind, number, string, string, boolean][] = [
+      ['store8', 1, 'MB[i][o] = v;', 'D.memoryBytes[i][o] = v;', false],
       [
         'store16le',
         2,
         'const b = MB[i]; b[o] = v; b[o + 1] = v >>> 8;',
         'const b = D.memoryBytes[i]; b[o] = v; b[o + 1] = v >>> 8;',
+        false,
       ],
       [
         'store16be',
         2,
         'const b = MB[i]; b[o] = v >>> 8; b[o + 1] = v;',
         'const b = D.memoryBytes[i]; b[o] = v >>> 8; b[o + 1] = v;',
+        false,
       ],
       [
         'store32le',
         4,
         'D.memoryViews[i].setUint32(o, v, true);',
         'D.memoryViews[i].setUint32(o, v, true);',
+        false,
       ],
       [
         'store32be',
         4,
         'D.memoryViews[i].setUint32(o, v, false);',
         'D.memoryViews[i].setUint32(o, v, false);',
+        false,
+      ],
+      [
+        'storeF32le',
+        4,
+        'if (v === v) D.memoryViews[i].setFloat32(o, v, true); else D.memoryViews[i].setUint32(o, 0x7fc00000, true);',
+        'if (v === v) D.memoryViews[i].setFloat32(o, v, true); else D.memoryViews[i].setUint32(o, 0x7fc00000, true);',
+        true,
+      ],
+      [
+        'storeF64le',
+        8,
+        'if (v === v) D.memoryViews[i].setFloat64(o, v, true); else { D.memoryViews[i].setUint32(o, 0, true); D.memoryViews[i].setUint32(o + 4, 0x7ff80000, true); }',
+        'if (v === v) D.memoryViews[i].setFloat64(o, v, true); else { D.memoryViews[i].setUint32(o, 0, true); D.memoryViews[i].setUint32(o + 4, 0x7ff80000, true); }',
+        true,
       ],
     ];
-    for (const [kind, size, writeStmt, fastWriteStmt] of storeSpecs) {
+    for (const [kind, size, writeStmt, fastWriteStmt, isFloat] of storeSpecs) {
       if (!usedHelpers.has(kind)) continue;
+      const valGuard = isFloat ? 'typeof v === "number"' : '(v | 0) === v';
       lines.push(
         `function sm_${kind}(D, R, i, o, v) {`,
         '  if (D) {',
         '    const MB = D.memoryBytes;',
-        `    if (MB !== undefined && MB[i] !== undefined && D.memoryCodeMask[i] === 0 && (o | 0) === o && o >= 0 && o <= D.memoryLengths[i] - ${size} && (v | 0) === v) {`,
+        `    if (MB !== undefined && MB[i] !== undefined && D.memoryCodeMask[i] === 0 && (o | 0) === o && o >= 0 && o <= D.memoryLengths[i] - ${size} && ${valGuard}) {`,
         '      const ms = D.memorySlots[i];',
         '      if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) {',
         `        ${writeStmt}`,
@@ -1206,7 +1233,7 @@ export function compileSynchronousBody(
         `  R[i].${kind}(o, v);`,
         '}',
         `function smf_${kind}(D, R, i, o, v) {`,
-        `  if ((o | 0) === o && o >= 0 && o <= D.memoryLengths[i] - ${size} && (v | 0) === v) {`,
+        `  if ((o | 0) === o && o >= 0 && o <= D.memoryLengths[i] - ${size} && ${valGuard}) {`,
         '    const ms = D.memorySlots[i];',
         '    if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) {',
         `      ${fastWriteStmt}`,
@@ -1380,11 +1407,15 @@ function genericHandle(host: ExecutionHost, kind: ResourceKind, name: string): R
     load16be: (offset: unknown) => host.load('load16be', name, offset),
     load32le: (offset: unknown) => host.load('load32le', name, offset),
     load32be: (offset: unknown) => host.load('load32be', name, offset),
+    loadF32le: (offset: unknown) => host.load('loadF32le', name, offset),
+    loadF64le: (offset: unknown) => host.load('loadF64le', name, offset),
     store8: (offset: unknown, value: unknown) => host.store('store8', name, offset, value),
     store16le: (offset: unknown, value: unknown) => host.store('store16le', name, offset, value),
     store16be: (offset: unknown, value: unknown) => host.store('store16be', name, offset, value),
     store32le: (offset: unknown, value: unknown) => host.store('store32le', name, offset, value),
     store32be: (offset: unknown, value: unknown) => host.store('store32be', name, offset, value),
+    storeF32le: (offset: unknown, value: unknown) => host.store('storeF32le', name, offset, value),
+    storeF64le: (offset: unknown, value: unknown) => host.store('storeF64le', name, offset, value),
     length: () => host.memoryLength(name),
     copy: (offset: unknown, length: unknown) => host.copyBytes(name, offset, length),
   });

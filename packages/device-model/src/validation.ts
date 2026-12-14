@@ -790,6 +790,8 @@ class Validator {
         case 'load16be':
         case 'load32le':
         case 'load32be':
+        case 'loadF32le':
+        case 'loadF64le':
           this.ref(op.memory, 'memory', c, q);
           get(op.offset, numberType);
           result(numberType);
@@ -799,6 +801,8 @@ class Validator {
         case 'store16be':
         case 'store32le':
         case 'store32be':
+        case 'storeF32le':
+        case 'storeF64le':
           this.ref(op.memory, 'memory', c, q);
           get(op.offset, numberType);
           get(op.value, numberType);

@@ -2350,6 +2350,13 @@ export class Instruction {
         assign(`H.load32(${memory},MV[${index}],${this.value(operation.offset)},${little})`);
         break;
       }
+      case 'loadF32le':
+      case 'loadF64le': {
+        this.numberResults.add(operation.result);
+        const index = this.memory(operation);
+        assign(`H.${operation.kind}(M[${index}],MV[${index}],${this.value(operation.offset)})`);
+        break;
+      }
       case 'store16le':
       case 'store16be':
       case 'store32le':
@@ -2367,6 +2374,22 @@ export class Instruction {
         // Address validation precedes the stored-value check inside the helper.
         lines.push(
           `H.${store}(${memory},MV[${index}],${this.value(operation.offset)},${this.value(operation.value)},${little});`,
+          dirty('MD', index),
+          `if (BM[${index >>> 5}] & ${(1 << (index & 31)) >>> 0}) F.publishPending = true;`,
+        );
+        break;
+      }
+      case 'storeF32le':
+      case 'storeF64le': {
+        const index = this.memory(operation);
+        if (operation.memory.kind === 'memory' && this.tracksCodeWrite(operation.memory.name)) {
+          lines.push(
+            `${this.stateFreeHostRef('F.writeCode')}(${index}, "${operation.kind}", ${this.value(operation.offset)}, ${this.value(operation.value)});`,
+          );
+          break;
+        }
+        lines.push(
+          `H.${operation.kind}(M[${index}],MV[${index}],${this.value(operation.offset)},${this.value(operation.value)});`,
           dirty('MD', index),
           `if (BM[${index >>> 5}] & ${(1 << (index & 31)) >>> 0}) F.publishPending = true;`,
         );
@@ -3064,11 +3087,15 @@ export class Instruction {
         case 'load16be':
         case 'load32le':
         case 'load32be':
+        case 'loadF32le':
+        case 'loadF64le':
         case 'store8':
         case 'store16le':
         case 'store16be':
         case 'store32le':
-        case 'store32be': {
+        case 'store32be':
+        case 'storeF32le':
+        case 'storeF64le': {
           if (op.memory.kind !== 'memory') throw unsupported;
           const index = this.binding.memories.get(op.memory.name);
           const write = op.kind.startsWith('store');
