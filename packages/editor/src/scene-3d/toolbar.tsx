@@ -35,6 +35,7 @@ export function Scene3DToolbar({
   paused,
   timeLimit,
   timeScale,
+  maxTimeScale,
   muted,
   hasStartRun,
   hasTimeControls,
@@ -71,6 +72,7 @@ export function Scene3DToolbar({
   readonly paused: boolean;
   readonly timeLimit: Scene3DWorkbenchState['timeLimit'];
   readonly timeScale: number;
+  readonly maxTimeScale?: number;
   readonly muted: boolean;
   readonly hasStartRun: boolean;
   readonly hasTimeControls: boolean;
@@ -187,7 +189,12 @@ export function Scene3DToolbar({
               {!narrow && step}
               {!narrow && restart}
               {(!running || hasTimeControls) && (
-                <SpeedPicker value={timeScale} disabled={busy} onSelect={onSetTimeScale} />
+                <SpeedPicker
+                  value={timeScale}
+                  {...(maxTimeScale === undefined ? {} : { maxTimeScale })}
+                  disabled={busy}
+                  onSelect={onSetTimeScale}
+                />
               )}
               {running && timeLimit !== undefined && (
                 <VirtualTimeLimit

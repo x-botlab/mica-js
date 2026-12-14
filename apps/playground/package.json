@@ -17,6 +17,7 @@
     "test": "node --test \"test/*.test.mjs\""
   },
   "dependencies": {
+    "@mica-js/backend": "workspace:*",
     "@mica-js/core": "workspace:*",
     "@mica-js/document": "workspace:*",
     "@mica-js/editor": "workspace:*",

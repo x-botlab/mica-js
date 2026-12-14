@@ -105,6 +105,27 @@
       #scene-error {
         color: #f28b82;
       }
+      .scene-demo-backend {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .scene-demo-backend select,
+      .scene-demo-backend input {
+        padding: 3px 7px;
+        border: 1px solid #3c3c3c;
+        border-radius: 5px;
+        color: inherit;
+        background: #252526;
+        font: inherit;
+      }
+      .scene-demo-backend input {
+        width: 180px;
+      }
+      .scene-demo-backend select:disabled,
+      .scene-demo-backend input:disabled {
+        opacity: 0.55;
+      }
     </style>
   </head>
   <body>
@@ -120,6 +141,20 @@
       </select>
       <span id="scene-status" role="status">加载中</span>
       <span id="scene-error" role="alert" hidden></span>
+      <div class="scene-demo-backend">
+        <select id="scene-backend" aria-label="仿真后端">
+          <option value="web">Web MuJoCo</option>
+          <option value="ws">mica-bedrock (WS)</option>
+        </select>
+        <input
+          id="scene-backend-url"
+          type="url"
+          value="ws://127.0.0.1:9420"
+          placeholder="ws://127.0.0.1:9420"
+          aria-label="原生后端 WebSocket 地址"
+          hidden
+        />
+      </div>
       <div class="scene-demo-actions">
         <button id="scene-undo" type="button" title="撤销" aria-label="撤销" disabled>
           <span class="codicon codicon-discard" aria-hidden="true"></span>

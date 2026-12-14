@@ -1,7 +1,9 @@
+import { createWebSocketBackend } from '@mica-js/backend';
 import type { DeviceLock, DeviceRegistry, PackageFile } from '@mica-js/document/fused';
 import { openScene3D, type Scene3DDocument } from '@mica-js/document/scene-3d';
 import {
   createScene3DWorkbench,
+  type Scene3DBackend,
   type Scene3DTemplate,
   type Scene3DWorkbenchExtensionContext,
 } from '@mica-js/editor/scene-3d';
@@ -25,16 +27,36 @@ const host = element('scene', HTMLElement);
 const status = element('scene-status', HTMLElement);
 const demoSelect = element('scene-demo-select', HTMLSelectElement);
 const errorOutput = element('scene-error', HTMLElement);
+const backendSelect = element('scene-backend', HTMLSelectElement);
+const backendUrlInput = element('scene-backend-url', HTMLInputElement);
 const undo = element('scene-undo', HTMLButtonElement);
 const redo = element('scene-redo', HTMLButtonElement);
 const save = element('scene-save', HTMLButtonElement);
 const base = `${import.meta.env.BASE_URL}components/scene-3d/`;
-const demoParam = new URLSearchParams(location.search).get('demo');
+const searchParams = new URLSearchParams(location.search);
+const demoParam = searchParams.get('demo');
 demoSelect.value = demoParam ?? '';
 demoSelect.addEventListener('change', () => {
   const url = new URL(location.href);
   if (demoSelect.value) url.searchParams.set('demo', demoSelect.value);
   else url.searchParams.delete('demo');
+  location.href = url.toString();
+});
+const backendParam = searchParams.get('backend')?.trim() ?? '';
+if (backendParam.startsWith('ws://') || backendParam.startsWith('wss://')) {
+  backendSelect.value = 'ws';
+  backendUrlInput.value = backendParam;
+} else if (backendParam === 'ws' || backendParam === 'bedrock') {
+  backendSelect.value = 'ws';
+}
+const syncBackendControls = () => {
+  backendUrlInput.hidden = backendSelect.value !== 'ws';
+};
+syncBackendControls();
+backendSelect.addEventListener('change', () => {
+  const url = new URL(location.href);
+  if (backendSelect.value === 'ws') url.searchParams.set('backend', 'ws');
+  else url.searchParams.delete('backend');
   location.href = url.toString();
 });
 const debugDemo = demoParam === 'wrist';
@@ -542,6 +564,11 @@ try {
   };
 
   const audioContext = typeof AudioContext === 'undefined' ? undefined : new AudioContext();
+  const wsBackend = (): Scene3DBackend =>
+    createWebSocketBackend({
+      url: backendUrlInput.value.trim() || 'ws://127.0.0.1:9420',
+      poseThrottleMs: 8,
+    });
   const workbench = await createScene3DWorkbench(host, {
     document: opened.document,
     registry,
@@ -646,29 +673,39 @@ try {
         },
       ],
     },
-    physics: {
-      wasmUrl: new URL(`${base}mujoco.wasm`, window.location.href).href,
-      poseThrottleMs: 8,
-      createWorker() {
-        const worker = new Worker(new URL('./scene-3d-worker.ts', import.meta.url), {
-          type: 'module',
-        });
-        const channel = new MessageChannel();
-        worker.postMessage({ port: channel.port2 }, [channel.port2]);
-        return {
-          port: channel.port1,
-          onError: (listener) => {
-            const onError = (event: ErrorEvent) => listener({ message: event.message });
-            worker.addEventListener('error', onError);
-            return () => worker.removeEventListener('error', onError);
+    ...(backendSelect.value === 'ws'
+      ? {
+          backend: {
+            id: 'mica-bedrock',
+            handshake: () => wsBackend().handshake(),
+            startRun: (input) => wsBackend().startRun(input),
+          } satisfies Scene3DBackend,
+        }
+      : {
+          physics: {
+            wasmUrl: new URL(`${base}mujoco.wasm`, window.location.href).href,
+            poseThrottleMs: 8,
+            createWorker() {
+              const worker = new Worker(new URL('./scene-3d-worker.ts', import.meta.url), {
+                type: 'module',
+              });
+              const channel = new MessageChannel();
+              worker.postMessage({ port: channel.port2 }, [channel.port2]);
+              return {
+                port: channel.port1,
+                onError: (listener) => {
+                  const onError = (event: ErrorEvent) => listener({ message: event.message });
+                  worker.addEventListener('error', onError);
+                  return () => worker.removeEventListener('error', onError);
+                },
+                dispose() {
+                  channel.port1.close();
+                  worker.terminate();
+                },
+              };
+            },
           },
-          dispose() {
-            channel.port1.close();
-            worker.terminate();
-          },
-        };
-      },
-    },
+        }),
   });
   (globalThis as { scene3dDemo?: unknown }).scene3dDemo = {
     workbench,
@@ -676,13 +713,24 @@ try {
   };
   let savedDocument = workbench.getDocument();
   const updateHeader = () => {
-    const { mode, busy, canUndo, canRedo } = workbench.getState();
+    const { mode, busy, canUndo, canRedo, backendCapabilities } = workbench.getState();
     const dirty = workbench.getDocument() !== savedDocument;
-    status.textContent = `${busy ? '处理中' : mode === 'run' ? '运行中' : '编辑'}${dirty ? ' · 未保存' : ''}`;
+    const backendSuffix =
+      mode === 'run' && backendCapabilities !== undefined
+        ? ` · ${backendCapabilities.backendId}`
+        : '';
+    status.textContent = `${busy ? '处理中' : mode === 'run' ? '运行中' : '编辑'}${backendSuffix}${dirty ? ' · 未保存' : ''}`;
+    backendSelect.disabled = busy || mode === 'run';
+    backendUrlInput.disabled = busy || mode === 'run';
     undo.disabled = busy || mode === 'run' || !canUndo;
     redo.disabled = busy || mode === 'run' || !canRedo;
     save.disabled = busy;
   };
+  workbench.onDidReportDiagnostic((diag) => {
+    if (diag.severity !== 'error') return;
+    errorOutput.textContent = diag.message;
+    errorOutput.hidden = false;
+  });
   workbench.onDidChangeContent(updateHeader);
   workbench.onDidChangeState(updateHeader);
   updateHeader();

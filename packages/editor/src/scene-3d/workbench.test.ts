@@ -15,6 +15,7 @@ import {
   type Scene3DPhysicsConfig,
   type Scene3DPose,
 } from '@mica-js/document/scene-3d';
+import type { DebugTargetDescriptor, IWorkbenchDebugService } from '@mica-js/sdk/fused';
 import type { View3DAudioState, View3DModule } from '@mica-js/sdk/view3d';
 
 const renderedNodes = vi.hoisted(() => ({
@@ -40,8 +41,9 @@ vi.mock('react-dom/client', () => ({
   }),
 }));
 
+import { RenderScene } from './render-scene';
 import { createScene3DWorkbench } from './workbench';
-import type { Scene3DRun } from './workbench';
+import type { BackendFault, Scene3DBackend, Scene3DBackendRunInput, Scene3DRun } from './types';
 
 const IDENTITY: Scene3DPose = { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] };
 const CHASSIS_ID = '11111111-1111-4111-8111-111111111111';
@@ -1222,5 +1224,320 @@ describe('Scene3DWorkbench regression suite', () => {
     await expect(
       ro.workbench.executeCommand('scene3d.rotateSelection', { ids: [BOARD_ID], deltaDeg: 90 }),
     ).rejects.toThrow('只读模式下不可编辑场景');
+  });
+
+  it('starts and stops simulation using options.backend without startRun', async () => {
+    const { document, registry, workbench: baseWorkbench, fakeWorklet } = await createTestHarness();
+    baseWorkbench.dispose();
+    fakeWorklet.dispose();
+
+    const startInputs: Scene3DBackendRunInput[] = [];
+    const dispose = vi.fn(async () => undefined);
+    const writtenDisks: Array<{ path: string; bytes: Uint8Array }> = [];
+
+    const mockBackend: Scene3DBackend = {
+      id: 'mica-bedrock',
+      async handshake() {
+        return {
+          protocolVersion: 1,
+          backendId: 'mica-bedrock',
+          backendVersion: '0.1.0',
+          parallelPartitions: true,
+          debug: true,
+          hardwareBridge: true,
+          maxTimeScale: 16,
+        };
+      },
+      async startRun(input) {
+        startInputs.push(input);
+        return {
+          getModel: () => undefined,
+          capabilities: {
+            protocolVersion: 1,
+            backendId: 'mica-bedrock',
+            backendVersion: '0.1.0',
+            parallelPartitions: true,
+            debug: true,
+            hardwareBridge: true,
+            maxTimeScale: 16,
+          },
+          dispose,
+        };
+      },
+    };
+
+    const { host } = createHostElement();
+    const audioWorklet = createFakeAudioWorklet();
+    const backendWorkbench = await createScene3DWorkbench(host, {
+      document,
+      registry,
+      loadModule: async (source) =>
+        import(
+          `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+        ) as Promise<View3DModule>,
+      audio: {
+        context: new FakeAudioContext() as unknown as AudioContext,
+        getAudioWorklet: audioWorklet.getAudioWorklet,
+      },
+      assets: {
+        select: async () => undefined,
+        read: async () => new Uint8Array([9, 8, 7]),
+      },
+      deviceData: {
+        read: async () => new Uint8Array([1, 2]),
+        write: async (path, bytes) => {
+          writtenDisks.push({ path, bytes });
+        },
+      },
+      programs: {
+        projects: {
+          resolve: async (projectId) => ({
+            kind: 'memory',
+            format: 'elf',
+            fingerprint: `sha256:${projectId}`,
+            data: new Uint8Array([0x7f, 0x45, 0x4c, 0x46]),
+          }),
+        },
+      },
+      backend: mockBackend,
+    });
+
+    cleanups.push(() => {
+      backendWorkbench.dispose();
+      audioWorklet.dispose();
+    });
+
+    await backendWorkbench.executeCommand('simulation.start');
+    expect(backendWorkbench.getState().mode).toBe('run');
+    expect(startInputs).toHaveLength(1);
+    const input = startInputs[0]!;
+    expect(input.document).toEqual(document);
+    expect(input.placements.size).toBe(2);
+    expect(input.registry).toBe(registry);
+    expect(input.resolveResource).toBeTypeOf('function');
+    expect(input.readDisk).toBeTypeOf('function');
+    expect(input.writeDisk).toBeTypeOf('function');
+    expect(input.programs?.projects).toBeDefined();
+
+    await input.writeDisk?.('sd0.img', new Uint8Array([0xaa, 0xbb]));
+    expect(writtenDisks).toHaveLength(1);
+    expect(writtenDisks[0]!.path).toBe('sd0.img');
+
+    await backendWorkbench.executeCommand('simulation.stop');
+    expect(backendWorkbench.getState().mode).toBe('edit');
+    expect(backendWorkbench.getState().backendCapabilities).toBeUndefined();
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('wires backendCapabilities, workbench.debug, onDidFault, initialFrame, and restart fast path', async () => {
+    const { document, registry, workbench: baseWorkbench, fakeWorklet } = await createTestHarness();
+    baseWorkbench.dispose();
+    fakeWorklet.dispose();
+
+    const applyPoseSpy = vi.spyOn(RenderScene.prototype, 'applyBodyPoses');
+    const faultEmitter = new Emitter<BackendFault>();
+    const targetsEmitter = new Emitter<readonly DebugTargetDescriptor[]>();
+    const stopEmitter = new Emitter<{
+      readonly instanceId: string;
+      readonly reason: 'pause';
+      readonly simTime: TimePs;
+    }>();
+    const continueEmitter = new Emitter<{
+      readonly instanceId: string;
+      readonly simTime: TimePs;
+    }>();
+
+    const target: DebugTargetDescriptor = {
+      instanceId: BOARD_ID,
+      deviceId: 'demo:board',
+      kind: 'machine',
+      architecture: 'arm-cortex-m4',
+      endianness: 'little',
+      addressBits: 32,
+      addressSpaces: [{ id: 'memory', title: 'RAM', start: 0, size: 1024, default: true }],
+      exceptionFilters: [],
+      capabilities: {
+        breakpoints: true,
+        stepInstruction: true,
+        exceptionBreakpoints: false,
+        disassembly: false,
+      },
+      registerGroups: [],
+    };
+
+    const reset = vi.fn(async () => undefined);
+    const dispose = vi.fn(async () => undefined);
+    let startCount = 0;
+    let resolvePendingPause: (() => void) | undefined;
+
+    const debugService: IWorkbenchDebugService = {
+      getTargets: () => [target],
+      onDidChangeTargets: targetsEmitter.event,
+      onDidStop: stopEmitter.event,
+      onDidContinue: continueEmitter.event,
+      setBreakpoints: async () => [],
+      setExceptionBreakpoints: async () => undefined,
+      pause: (instanceId) =>
+        new Promise((resolve) => {
+          resolvePendingPause = () =>
+            resolve({ instanceId, reason: 'pause', simTime: timePs(100) });
+        }),
+      continue: async () => undefined,
+      stepInstruction: async () => ({ outcome: 'waiting', simTime: timePs(0) }),
+      reset: async () => undefined,
+      getExecutionState: async () => ({ pc: 0, halted: true }),
+      readRegisters: async () => ({}),
+      readMemory: async () => new Uint8Array(0),
+      disassemble: async () => [],
+    };
+
+    const mockBackend: Scene3DBackend = {
+      id: 'mica-bedrock',
+      async handshake() {
+        return {
+          protocolVersion: 1,
+          backendId: 'mica-bedrock',
+          backendVersion: '0.1.0',
+          parallelPartitions: true,
+          debug: true,
+          hardwareBridge: true,
+          maxTimeScale: 16,
+        };
+      },
+      async startRun() {
+        startCount += 1;
+        return {
+          getModel: () => undefined,
+          capabilities: {
+            protocolVersion: 1,
+            backendId: 'mica-bedrock',
+            backendVersion: '0.1.0',
+            parallelPartitions: true,
+            debug: true,
+            hardwareBridge: true,
+            maxTimeScale: 16,
+          },
+          debug: debugService,
+          bodyOrder: [{ instanceId: CHASSIS_ID, bodyId: 'body' }],
+          initialFrame: { bodyPoses: new Float32Array([1, 2, 3, 0, 0, 0, 1]) },
+          paused: true,
+          onDidFault: faultEmitter.event,
+          reset,
+          dispose,
+        };
+      },
+    };
+
+    const { host } = createHostElement();
+    const audioWorklet = createFakeAudioWorklet();
+    const wb = await createScene3DWorkbench(host, {
+      document,
+      registry,
+      loadModule: async (source) =>
+        import(
+          `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+        ) as Promise<View3DModule>,
+      audio: {
+        context: new FakeAudioContext() as unknown as AudioContext,
+        getAudioWorklet: audioWorklet.getAudioWorklet,
+      },
+      backend: mockBackend,
+    });
+
+    const diagnostics: Array<{ code: string; message: string; severity: string }> = [];
+    const targetEvents: Array<readonly DebugTargetDescriptor[]> = [];
+    const diagSub = wb.onDidReportDiagnostic((diag) => diagnostics.push(diag));
+    const targetSub = wb.debug.onDidChangeTargets((targets) => targetEvents.push(targets));
+
+    cleanups.push(() => {
+      applyPoseSpy.mockRestore();
+      diagSub.dispose();
+      targetSub.dispose();
+      wb.dispose();
+      audioWorklet.dispose();
+      faultEmitter.dispose();
+      targetsEmitter.dispose();
+      stopEmitter.dispose();
+      continueEmitter.dispose();
+    });
+
+    // Edit mode: no targets and debug/unavailable-state
+    expect(wb.debug.getTargets()).toEqual([]);
+    await expect(wb.debug.pause(BOARD_ID)).rejects.toMatchObject({
+      code: 'debug/unavailable-state',
+    });
+
+    await wb.executeCommand('simulation.start');
+    expect(wb.getState().backendCapabilities?.maxTimeScale).toBe(16);
+    expect(wb.getState().paused).toBe(true);
+    expect(applyPoseSpy).toHaveBeenCalledTimes(1);
+    expect(wb.debug.getTargets()).toEqual([target]);
+    expect(targetEvents).toEqual([[target]]);
+
+    // Backend fault maps to workbench diagnostic
+    faultEmitter.fire({ code: 'backend/disconnected', message: 'Backend connection lost' });
+    expect(diagnostics).toEqual([
+      {
+        code: 'backend/disconnected',
+        message: 'Backend connection lost',
+        severity: 'error',
+      },
+    ]);
+
+    // Restart without time limit uses fast reset() path instead of calling startRun again
+    await wb.executeCommand('simulation.restart');
+    expect(startCount).toBe(1);
+    expect(reset).toHaveBeenCalledTimes(1);
+    expect(applyPoseSpy).toHaveBeenCalledTimes(2);
+
+    // Stopping simulation rejects in-flight debug call with debug/disconnected and clears targets
+    const inFlightPause = wb.debug.pause(BOARD_ID);
+    await wb.executeCommand('simulation.stop');
+    await expect(inFlightPause).rejects.toMatchObject({ code: 'debug/disconnected' });
+    resolvePendingPause?.();
+    expect(wb.debug.getTargets()).toEqual([]);
+    expect(targetEvents).toEqual([[target], [target], []]);
+    expect(wb.getState().backendCapabilities).toBeUndefined();
+    expect(dispose).toHaveBeenCalledTimes(1);
+
+    // Run without debug service leaves debug bridge detached
+    const noDebugHost = createHostElement();
+    const noDebugWorklet = createFakeAudioWorklet();
+    const noDebugWb = await createScene3DWorkbench(noDebugHost.host, {
+      document,
+      registry,
+      loadModule: async (source) =>
+        import(
+          `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+        ) as Promise<View3DModule>,
+      audio: {
+        context: new FakeAudioContext() as unknown as AudioContext,
+        getAudioWorklet: noDebugWorklet.getAudioWorklet,
+      },
+      backend: {
+        id: 'web-mujoco',
+        handshake: async () => ({
+          protocolVersion: 1,
+          backendId: 'web-mujoco',
+          backendVersion: '0.1.2',
+          parallelPartitions: false,
+          debug: false,
+          hardwareBridge: false,
+          maxTimeScale: 4,
+        }),
+        startRun: async () => ({
+          getModel: () => undefined,
+          dispose: async () => undefined,
+        }),
+      },
+    });
+    cleanups.push(() => {
+      noDebugWb.dispose();
+      noDebugWorklet.dispose();
+    });
+    await noDebugWb.executeCommand('simulation.start');
+    await expect(noDebugWb.debug.pause(BOARD_ID)).rejects.toMatchObject({
+      code: 'debug/unavailable-state',
+    });
   });
 });
