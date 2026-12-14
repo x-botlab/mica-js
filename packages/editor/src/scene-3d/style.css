@@ -90,6 +90,17 @@
 .mica-scene3d-grab[data-mode='point'] {
   border-color: #fb923c;
 }
+.mica-scene3d-context-lost {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  color: var(--mica-fg, white);
+  font-size: 13px;
+  background: color-mix(in srgb, var(--mica-canvas-background, #000) 72%, transparent);
+}
 .mica-scene3d-view > .mica-wb-simulation-loading {
   z-index: 6;
 }

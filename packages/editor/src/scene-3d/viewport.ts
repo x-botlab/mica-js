@@ -69,6 +69,12 @@ import {
   ScenePathsLayer,
 } from './scene-paths';
 import { WiringLayer, WIRE_STUB_MM, type WiringElectricalOverlay } from './wiring';
+import {
+  clampPixelRatio,
+  resolveRenderQuality,
+  watchWebGLContext,
+  type Scene3DRenderQuality,
+} from './webgl-guard';
 
 export type Scene3DTool = 'select' | 'translate' | 'rotate' | 'wire' | 'path';
 export type Scene3DPathToolKind = Scene3DPathKind;
@@ -96,6 +102,11 @@ export interface Scene3DControlHover {
   readonly active: boolean;
   readonly x: number;
   readonly y: number;
+}
+
+export interface Scene3DViewportOptions {
+  /** Defaults to `'high'`. */
+  readonly renderQuality?: Scene3DRenderQuality;
 }
 
 export function createViewport(
@@ -127,17 +138,40 @@ export function createViewport(
     pathDraftStatus?(count: number): void;
     onRenderFrame?(nowMs: number): void;
   },
+  options: Scene3DViewportOptions = {},
 ) {
   const accent = getComputedStyle(host).getPropertyValue('--mica-canvas-selection').trim();
-  const renderer = new WebGLRenderer({ antialias: true });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  const quality = resolveRenderQuality(options.renderQuality);
+  const renderer = new WebGLRenderer({ antialias: quality.antialias });
+  renderer.setPixelRatio(clampPixelRatio(devicePixelRatio, options.renderQuality));
   const canvas = renderer.domElement;
   canvas.setAttribute('aria-label', '3D 场景');
   canvas.tabIndex = -1;
   host.append(canvas);
 
   const scene = new Scene();
-  const lighting = setupSceneLighting(scene, renderer);
+  let lighting = setupSceneLighting(scene, renderer, {
+    environment: quality.environmentLighting,
+  });
+  const contextGuard = watchWebGLContext(canvas);
+  const contextNotice = document.createElement('div');
+  contextNotice.className = 'mica-scene3d-context-lost';
+  contextNotice.setAttribute('role', 'status');
+  contextNotice.textContent = '渲染上下文已丢失，正在恢复…';
+  contextGuard.onDidLoseContext(() => {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    host.append(contextNotice);
+  });
+  contextGuard.onDidRestoreContext(() => {
+    contextNotice.remove();
+    // Render-target contents (the prefiltered environment map) do not survive a context loss.
+    lighting.dispose();
+    lighting = setupSceneLighting(scene, renderer, {
+      environment: quality.environmentLighting,
+    });
+    invalidate();
+  });
   const camera = new PerspectiveCamera(42, 1, 0.5, 50_000);
   const nebula = createNebula();
   const { sky, floor } = nebula;
@@ -491,11 +525,13 @@ export function createViewport(
     const wiresActive = wiring.update(dtSec, camera.quaternion, true);
     renderer.render(scene, camera);
     actions.onRenderFrame?.(now);
-    if (wiresActive) {
+    // Keep animating only while a wire ribbon is still settling; idle edit mode stays on-demand.
+    if (wiresActive && !contextGuard.lost) {
       frame = requestAnimationFrame(draw);
     }
   }
   function invalidate() {
+    if (contextGuard.lost) return;
     if (!frame) {
       lastDrawTime = 0;
       frame = requestAnimationFrame(draw);
@@ -1955,6 +1991,8 @@ export function createViewport(
     finishPathDraft,
     dispose() {
       endWrenchDrag();
+      contextGuard.dispose();
+      contextNotice.remove();
       canvas.removeEventListener('lostpointercapture', lostCapture);
       window.removeEventListener('blur', endWrenchDrag);
       cancelAnimationFrame(frame);

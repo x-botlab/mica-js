@@ -61,6 +61,7 @@ export type {
   Scene3DElectricalFault,
   Scene3DElectricalPinState,
   Scene3DElectricalSnapshot,
+  Scene3DRenderQuality,
   Scene3DRun,
   Scene3DTemplate,
   Scene3DTool,

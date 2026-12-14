@@ -46,6 +46,7 @@ import type { Scene3DAudioControls, Scene3DAudioOptions } from './audio';
 import type { Scene3DPhysicsRuntimeOptions } from './physics-runtime';
 import type { RenderScene } from './render-scene';
 import type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
+import type { Scene3DRenderQuality } from './webgl-guard';
 
 export type {
   Scene3DElectricalFault,
@@ -60,6 +61,7 @@ export type {
 } from '../workbench/types';
 export type { IWorkbenchTheme, WorkbenchTheme } from '../workbench/theme';
 export type { Scene3DCamera, Scene3DTool, Scene3DWaypointPoint } from './viewport';
+export type { Scene3DRenderQuality } from './webgl-guard';
 
 export interface Scene3DRun {
   getModel(instanceId: string): RuntimeModelClient | undefined;
@@ -122,6 +124,11 @@ export interface Scene3DWorkbenchOptions extends Omit<
   readonly wasmShards?: boolean;
   /** Background boot-path warmup in edit mode; defaults to `true`. */
   readonly warmup?: boolean;
+  /**
+   * Viewport rendering tier; defaults to `'high'`. Caps the device pixel ratio at 2 / 1.5 / 1,
+   * and `'low'` also drops antialiasing and the prefiltered environment lighting.
+   */
+  readonly renderQuality?: Scene3DRenderQuality;
   readonly resolveMaxVirtualTimePs?: (document: Scene3DDocument) => Promise<TimePs | undefined>;
   readonly onTimeLimitReached?: (event: {
     readonly nowPs: TimePs;

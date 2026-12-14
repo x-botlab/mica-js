@@ -32,6 +32,11 @@ const COLLISION_DAMP = 0.45;
 const FLOOR_CLEARANCE_MM = RIBBON_HALF_THICKNESS_MM + 0.15;
 const CALM_MOTION_SQ = 1e-4;
 const CALM_FRAMES_REQUIRED = 8;
+/**
+ * Settling budget after a wake-up. A ribbon trapped between conflicting constraints may never
+ * calm down; forcing it asleep keeps the on-demand viewport from spinning rAF forever.
+ */
+export const RIBBON_MAX_AWAKE_STEPS = 360;
 
 interface PinTarget {
   readonly index: number;
@@ -253,6 +258,7 @@ export class RibbonWireSim {
   #waypointCount = -1;
   #awake = false;
   #calmFrames = 0;
+  #awakeSteps = 0;
 
   get nodes(): readonly Vector3[] {
     return this.#curr;
@@ -487,6 +493,7 @@ export class RibbonWireSim {
     if (movedSq > 1e-4) {
       this.#awake = true;
       this.#calmFrames = 0;
+      this.#awakeSteps = 0;
     }
   }
 
@@ -507,6 +514,8 @@ export class RibbonWireSim {
     } else {
       this.#calmFrames = 0;
     }
+    this.#awakeSteps += 1;
+    if (this.#awakeSteps >= RIBBON_MAX_AWAKE_STEPS) this.#awake = false;
     return this.#awake;
   }
 

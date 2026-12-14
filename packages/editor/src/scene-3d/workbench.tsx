@@ -2046,32 +2046,37 @@ function Workbench({
   useLayoutEffect(() => {
     if (viewportHost.current === null) return;
     try {
-      const value = createViewport(viewportHost.current, {
-        select: (id) => handlers.current.select(id),
-        transform: (id, pose, commit, mountCommit) =>
-          handlers.current.transform(id, pose, commit, mountCommit),
-        endTransform: () => setDraftPose(undefined),
-        snapStatus: setSnapStatus,
-        preview: setPlacementKind,
-        place: (pose) => handlers.current.place(pose),
-        wire: (endpoint, waypoints) => handlers.current.wire(endpoint, waypoints),
-        selectWire: (id) => handlers.current.selectWire(id),
-        addWaypoint: (id, positionMm, index) => handlers.current.addWaypoint(id, positionMm, index),
-        moveWaypoint: (id, index, positionMm) =>
-          handlers.current.moveWaypoint(id, index, positionMm),
-        removeWaypoint: (id, index) => handlers.current.removeWaypoint(id, index),
-        hover: (endpoint, x, y) => handlers.current.hover(endpoint, x, y),
-        hoverWire: (id, x, y) => handlers.current.hoverWire(id, x, y),
-        hoverControl: (info) => setHoverControlCallout(info),
-        applyWrench: (wrench) => controls.applyWrench(wrench),
-        selectPath: (id) => handlers.current.selectPath(id),
-        commitPath: (path) => handlers.current.commitPath(path),
-        updatePathPoints: (id, pointsMm) => handlers.current.updatePathPoints(id, pointsMm),
-        pathDraftStatus: setPathDraftCount,
-        onRenderFrame: (nowMs) => {
-          renderFrameTimesRef.current.push(nowMs);
+      const value = createViewport(
+        viewportHost.current,
+        {
+          select: (id) => handlers.current.select(id),
+          transform: (id, pose, commit, mountCommit) =>
+            handlers.current.transform(id, pose, commit, mountCommit),
+          endTransform: () => setDraftPose(undefined),
+          snapStatus: setSnapStatus,
+          preview: setPlacementKind,
+          place: (pose) => handlers.current.place(pose),
+          wire: (endpoint, waypoints) => handlers.current.wire(endpoint, waypoints),
+          selectWire: (id) => handlers.current.selectWire(id),
+          addWaypoint: (id, positionMm, index) =>
+            handlers.current.addWaypoint(id, positionMm, index),
+          moveWaypoint: (id, index, positionMm) =>
+            handlers.current.moveWaypoint(id, index, positionMm),
+          removeWaypoint: (id, index) => handlers.current.removeWaypoint(id, index),
+          hover: (endpoint, x, y) => handlers.current.hover(endpoint, x, y),
+          hoverWire: (id, x, y) => handlers.current.hoverWire(id, x, y),
+          hoverControl: (info) => setHoverControlCallout(info),
+          applyWrench: (wrench) => controls.applyWrench(wrench),
+          selectPath: (id) => handlers.current.selectPath(id),
+          commitPath: (path) => handlers.current.commitPath(path),
+          updatePathPoints: (id, pointsMm) => handlers.current.updatePathPoints(id, pointsMm),
+          pathDraftStatus: setPathDraftCount,
+          onRenderFrame: (nowMs) => {
+            renderFrameTimesRef.current.push(nowMs);
+          },
         },
-      });
+        options.renderQuality === undefined ? {} : { renderQuality: options.renderQuality },
+      );
       viewport.current = value;
       controls.registerPhysicsSink((frame, order) => {
         value.setPhysicsDebug(frame, order);
