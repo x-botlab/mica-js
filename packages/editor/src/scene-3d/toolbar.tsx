@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type RefObject } from 'react';
+import { useEffect, useId, useState, type CSSProperties, type RefObject } from 'react';
 import type { Scene3DPathKind } from '@mica-js/document/scene-3d';
 import type { ContributionRegistry } from '../workbench/contributions/registry';
 import type { IWorkbenchToolbarItem } from '../workbench/types';
@@ -99,6 +99,7 @@ export function Scene3DToolbar({
   readonly onReportError: (cause: unknown) => void;
 }) {
   const moreId = useId();
+  const moreAnchor = `--more-menu-${moreId.replace(/[^a-z0-9-]/gi, '')}`;
   const [narrow, setNarrow] = useState(false);
   const [short, setShort] = useState(false);
 
@@ -146,6 +147,7 @@ export function Scene3DToolbar({
           className="mica-scene3d-simulation"
           role="group"
           aria-label="仿真控制"
+          style={{ '--more-menu-anchor': moreAnchor } as CSSProperties}
           onKeyDown={(event) => {
             if (event.key !== 'Escape') return;
             const menu = event.currentTarget.querySelector<HTMLElement>(
@@ -197,7 +199,13 @@ export function Scene3DToolbar({
           )}
           {hasMore && (
             <>
-              <button type="button" aria-label="更多操作" title="更多操作" popoverTarget={moreId}>
+              <button
+                type="button"
+                className="mica-scene3d-more-trigger"
+                aria-label="更多操作"
+                title="更多操作"
+                popoverTarget={moreId}
+              >
                 <Icon name="ellipsis" />
               </button>
               <div

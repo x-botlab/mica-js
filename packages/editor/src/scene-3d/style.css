@@ -280,12 +280,20 @@
   padding-inline: 8px;
   gap: 3px;
 }
+.mica-scene3d .mica-scene3d-more-trigger {
+  anchor-name: var(--more-menu-anchor);
+}
 .mica-scene3d-more:popover-open {
   position: fixed;
+  position-anchor: var(--more-menu-anchor);
   inset: auto;
   top: anchor(bottom);
   right: anchor(right);
-  margin: 10px 0;
+  position-try-fallbacks:
+    flip-block,
+    flip-inline,
+    flip-block flip-inline;
+  margin: 6px 0;
   flex-direction: column;
   min-width: 120px;
   max-width: min(260px, 90cqw);
