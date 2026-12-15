@@ -264,7 +264,7 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
       });
       try {
         expect(workerCount).toBe(2);
-        let latestFrame = client.initialFrame;
+        let latestFrame = client.initialSnapshot.pose!;
         const sub = client.onDidPoseFrame((frame) => {
           latestFrame = frame;
         });
@@ -274,11 +274,11 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
             resolve(snapshot);
           });
         });
-        client.setElectricalProbe(true);
+        await client.setTelemetry({ electrical: true });
         expect(new Set((await probe).pins.map((pin) => pin.instanceId))).toEqual(
           new Set(document.instances.map(({ id }) => id)),
         );
-        await client.step(200);
+        await client.advance(200, { emitTelemetry: true });
         expect(latestFrame.simTimeMs).toBeCloseTo(200 * stepMs);
         expect(latestFrame.bodyPoses.every(Number.isFinite)).toBe(true);
         if (reference !== undefined) {
@@ -296,7 +296,7 @@ describe('Balance robot end-to-end MuJoCo co-simulation', () => {
         }
         await client.reset();
         expect(latestFrame.simTimeMs).toBe(0);
-        expect(latestFrame.bodyPoses).toEqual(client.initialFrame.bodyPoses);
+        expect(latestFrame.bodyPoses).toEqual(client.initialSnapshot.pose!.bodyPoses);
         expect(workerCount).toBe(2);
         sub.dispose();
       } finally {

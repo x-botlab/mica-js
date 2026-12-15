@@ -567,7 +567,7 @@ try {
   const wsBackend = (): Scene3DBackend =>
     createWebSocketBackend({
       url: backendUrlInput.value.trim() || 'ws://127.0.0.1:9420',
-      poseThrottleMs: 8,
+      telemetry: { poseThrottleMs: 8 },
     });
   const workbench = await createScene3DWorkbench(host, {
     document: opened.document,

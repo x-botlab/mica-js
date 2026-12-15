@@ -1,4 +1,4 @@
-import { timePs, type TimePs } from '@mica-js/core';
+import { timePs } from '@mica-js/core';
 import { Emitter } from '@mica-js/core/lifecycle';
 import { createRpc } from '@mica-js/core/rpc';
 import type {
@@ -443,22 +443,42 @@ describe('Scene3D built-in electrical & lazy physics runtimes', () => {
     const electricalEmitter = new Emitter<never>();
     const sensorDebugEmitter = new Emitter<never>();
     const faultEmitter = new Emitter<never>();
-    const limitEmitter = new Emitter<{
-      readonly nowPs: TimePs;
-      readonly maxVirtualTimePs: TimePs;
-    }>();
     const clientDispose = vi.fn(async () => undefined);
     const clientResume = vi.fn(async () => undefined);
     const workerDispose = vi.fn();
 
     const fakeClient: Scene3DCosimWorkerClient = {
-      bodyOrder: [],
-      initialFrame: { simTimeMs: 0, bodyPoses: new Float32Array(0) },
+      capabilities: {
+        protocolVersion: 1,
+        backendId: 'web-mujoco',
+        backendVersion: '0.1.0',
+        supportedScenes: ['scene3d'],
+        parallelPartitions: false,
+        debug: true,
+        hardwareBridge: false,
+        maxTimeScale: 16,
+      },
+      state: {
+        status: 'paused',
+        simTimePs: timePs(0),
+        stepCount: 0,
+        stepPs: timePs(1_000_000_000),
+        timeScale: 1,
+        timeLimitReached: false,
+      },
+      physics: { bodyOrder: [] },
+      initialSnapshot: {
+        simTimePs: timePs(0),
+        stepCount: 0,
+        pose: { simTimeMs: 0, bodyPoses: new Float32Array(0) },
+      },
+      initialDiagnostics: [],
+      onDidStateChange: () => ({ dispose() {} }),
       onDidPoseFrame: poseEmitter.event,
       onDidElectricalSnapshot: electricalEmitter.event,
       onDidSensorDebugSnapshot: sensorDebugEmitter.event,
+      onDidDiagnostic: () => ({ dispose() {} }),
       onDidFault: faultEmitter.event,
-      onDidReachTimeLimit: limitEmitter.event,
       getModel: () => undefined,
       debug: {
         getTargets: () => [],
@@ -476,15 +496,22 @@ describe('Scene3D built-in electrical & lazy physics runtimes', () => {
         readMemory: async () => new Uint8Array(),
         disassemble: async () => [],
       },
-      applyExternalWrench: vi.fn(),
-      setDebugTelemetry: vi.fn(),
-      setElectricalProbe: vi.fn(),
-      setSensorDebug: vi.fn(),
-      step: vi.fn(async () => undefined),
+      applyExternalWrench: vi.fn(async () => undefined),
+      setTelemetry: vi.fn(async () => undefined),
+      advance: vi.fn(async () => ({
+        stopReason: 'completed' as const,
+        stepsExecuted: 0,
+        simTimePs: timePs(0),
+        stepCount: 0,
+        timeLimitReached: false,
+      })),
+      getState: vi.fn(async () => fakeClient.state),
+      readSnapshot: vi.fn(async () => fakeClient.initialSnapshot),
       resume: clientResume,
       pause: vi.fn(async () => undefined),
-      setTimeScale: vi.fn(),
-      reset: vi.fn(async () => undefined),
+      setTimeScale: vi.fn(async () => undefined),
+      reset: vi.fn(async () => fakeClient.initialSnapshot),
+      stop: vi.fn(async () => undefined),
       dispose: clientDispose,
     };
 
@@ -536,7 +563,6 @@ describe('Scene3D built-in electrical & lazy physics runtimes', () => {
       electricalEmitter.dispose();
       sensorDebugEmitter.dispose();
       faultEmitter.dispose();
-      limitEmitter.dispose();
     });
 
     // Edit mode does not load physics yet.

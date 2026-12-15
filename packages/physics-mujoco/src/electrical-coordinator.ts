@@ -96,6 +96,9 @@ export async function createElectricalCoordinator(
   probeEnabled: () => boolean,
   fast: boolean,
 ) {
+  if (options.network !== undefined) {
+    return undefined;
+  }
   const docs = partitionSceneNetlist(options.document);
   if (
     docs.length < (fast ? 1 : 2) ||
@@ -142,7 +145,7 @@ export async function createElectricalCoordinator(
       scene3dPackageHostService,
       {
         open: (lock) => host.open(lock),
-        read: (lock, path) => host.read(lock, path),
+        read: (lock, paths) => host.read(lock, paths),
         resolveResource: (request) => host.resolveResource(request),
         readDisk: (path) => host.readDisk(path),
         writeDisk: (path, bytes) => host.writeDisk(path, bytes),
@@ -150,6 +153,15 @@ export async function createElectricalCoordinator(
       },
       {
         transfer: (member, result) => {
+          if (member === 'read' && result !== null && typeof result === 'object') {
+            return Object.values(result as Record<string, Uint8Array>).flatMap((bytes) =>
+              bytes instanceof Uint8Array &&
+              bytes.byteOffset === 0 &&
+              bytes.byteLength === bytes.buffer.byteLength
+                ? [bytes.buffer]
+                : [],
+            );
+          }
           if (result instanceof Uint8Array) return [result.buffer];
           if (member === 'resolveProgram') {
             const artifact = result as Awaited<

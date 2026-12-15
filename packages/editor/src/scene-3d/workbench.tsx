@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
-import { timePs } from '@mica-js/core';
+import { timePs, type TimePs } from '@mica-js/core';
 import { DisposableStore, Emitter, type Event } from '@mica-js/core/lifecycle';
 import {
   deviceDataPathProblem,
@@ -44,6 +44,7 @@ import {
   type PhysicsWorldPoseFrame,
   type View3DSession,
 } from '@mica-js/sdk/view3d';
+import type { Scene3DBackendRun } from '@mica-js/backend';
 import { ActivityBarPart, Icon } from '../workbench/parts/activity-bar';
 import { SimulationLoadingOverlay } from '../workbench/parts/simulation-loading-overlay';
 import {
@@ -764,12 +765,12 @@ export async function createScene3DWorkbench(
       }
       return manifests;
     };
-    const createRun = (): Promise<Scene3DRun> => {
+    const createRun = async (): Promise<Scene3DRun> => {
       if (options.startRun !== undefined) {
         return options.startRun(runDocument, session.placements);
       }
       if (options.backend !== undefined) {
-        return options.backend.startRun({
+        const backendRun = await options.backend.startRun({
           document: runDocument,
           placements: session.placements,
           registry: options.registry,
@@ -780,6 +781,7 @@ export async function createScene3DWorkbench(
           ...(writeDiskOption === undefined ? {} : { writeDisk: writeDiskOption }),
           ...(options.programs === undefined ? {} : { programs: options.programs }),
         });
+        return adaptBackendRunToScene3DRun(backendRun, options.onDiagnostic);
       }
       if (runDocument.physics !== undefined) {
         return startScene3DPhysicsRun({
@@ -4469,4 +4471,113 @@ function Workbench({
       </div>
     </section>
   );
+}
+
+function adaptBackendRunToScene3DRun(
+  run: Scene3DBackendRun,
+  onDiagnostic?: (error: Error) => void,
+): Scene3DRun {
+  const disposables = new DisposableStore();
+  const simTimeEmitter = new Emitter<TimePs>();
+  const pausedEmitter = new Emitter<boolean>();
+  const timeLimitEmitter = new Emitter<{
+    readonly nowPs: TimePs;
+    readonly maxVirtualTimePs: TimePs;
+  }>();
+  disposables.add(simTimeEmitter);
+  disposables.add(pausedEmitter);
+  disposables.add(timeLimitEmitter);
+
+  let latestState = run.state;
+  let lastPaused = run.state.status === 'paused';
+  let lastSimTimePs = run.state.simTimePs;
+  let notifiedTimeLimit = run.state.timeLimitReached;
+
+  disposables.add(
+    run.onDidStateChange((next) => {
+      latestState = next;
+      const nextPaused = next.status === 'paused';
+      if (nextPaused !== lastPaused) {
+        lastPaused = nextPaused;
+        pausedEmitter.fire(nextPaused);
+      }
+      if (next.simTimePs !== lastSimTimePs) {
+        lastSimTimePs = next.simTimePs;
+        simTimeEmitter.fire(next.simTimePs);
+      }
+      if (next.timeLimitReached && !notifiedTimeLimit && next.maxVirtualTimePs !== undefined) {
+        notifiedTimeLimit = true;
+        timeLimitEmitter.fire({
+          nowPs: next.simTimePs,
+          maxVirtualTimePs: next.maxVirtualTimePs,
+        });
+      } else if (!next.timeLimitReached) {
+        notifiedTimeLimit = false;
+      }
+    }),
+  );
+
+  const onDidReachTimeLimit: Event<{
+    readonly nowPs: TimePs;
+    readonly maxVirtualTimePs: TimePs;
+  }> = (listener) => {
+    if (latestState.timeLimitReached && latestState.maxVirtualTimePs !== undefined) {
+      listener({
+        nowPs: latestState.simTimePs,
+        maxVirtualTimePs: latestState.maxVirtualTimePs,
+      });
+    }
+    return timeLimitEmitter.event(listener);
+  };
+
+  const reportError = (cause: unknown) => {
+    onDiagnostic?.(cause instanceof Error ? cause : new Error(String(cause)));
+  };
+
+  return {
+    getModel: (instanceId) => run.getModel(instanceId),
+    capabilities: run.capabilities,
+    ...(run.debug === undefined ? {} : { debug: run.debug }),
+    ...(run.physics?.bodyOrder === undefined ? {} : { bodyOrder: run.physics.bodyOrder }),
+    ...(run.initialSnapshot.pose === undefined ? {} : { initialFrame: run.initialSnapshot.pose }),
+    ...(run.state.maxVirtualTimePs === undefined
+      ? {}
+      : { maxVirtualTimePs: run.state.maxVirtualTimePs }),
+    get paused() {
+      return lastPaused;
+    },
+    onDidChangePaused: pausedEmitter.event,
+    onDidChangeSimTime: simTimeEmitter.event,
+    ...(run.state.maxVirtualTimePs === undefined ? {} : { onDidReachTimeLimit }),
+    onDidPoseFrame: run.onDidPoseFrame,
+    onDidElectricalSnapshot: run.onDidElectricalSnapshot,
+    onDidSensorDebugSnapshot: run.onDidSensorDebugSnapshot,
+    onDidFault: run.onDidFault,
+    applyExternalWrench: (wrench) => {
+      void run.applyExternalWrench(wrench).catch(reportError);
+    },
+    setDebugTelemetry: (enabled) => {
+      void run.setTelemetry({ physicsDebug: enabled }).catch(reportError);
+    },
+    setElectricalProbe: (enabled) => {
+      void run.setTelemetry({ electrical: enabled }).catch(reportError);
+    },
+    setSensorDebug: (request) => {
+      void run.setTelemetry({ sensorDebug: request ?? null }).catch(reportError);
+    },
+    pause: () => run.pause(),
+    resume: () => run.resume(),
+    step: (steps = 1) => run.advance(steps, { emitTelemetry: true }).then(() => undefined),
+    setTimeScale: (scale) => {
+      void run.setTimeScale(scale).catch(reportError);
+    },
+    reset: () => run.reset().then(() => undefined),
+    async dispose() {
+      try {
+        await run.dispose();
+      } finally {
+        disposables.dispose();
+      }
+    },
+  };
 }
