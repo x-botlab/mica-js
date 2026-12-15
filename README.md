@@ -1,23 +1,22 @@
 # Mica
 
-Mica 是一套基于 TypeScript 的电路仿真与可视化编辑工具集，把原理图、电路运行和交互式面板连接起来，可用于构建浏览器中的电路实验、教学演示和自定义器件仿真应用。
+Mica 是一套基于 TypeScript 的 **3D 电气—物理协同仿真工作台与统一器件开发工具链**，面向浏览器应用、桌面客户端（Electron / VS Code 扩展）及无头自动化测试场景。
 
-项目提供原理图与画布编辑器、器件仿真运行时和扩展脚本的沙箱环境。各部分可以独立嵌入现有应用；[Playground](apps/playground/) 使用新编辑器工厂展示文档编辑与 widget / 器件双向话题通信。
+工作台与器件生态可同时运行在浏览器内 **Web 后端**（`@mica-js/physics-mujoco` + `@mica-js/simulator`）或遵循同一协议的外部本机原生后端之上，共享同一套统一器件包。
 
-## 特色
+## 核心能力
 
-- **原理图与交互面板联动**：在原理图中放置器件、连线和配置属性，再用画布上的按钮、电位器、指示灯等 widget 与仿真器件交互。
-- **可扩展的器件与 widget**：统一器件包以 `package.json` 为唯一清单、DDL 定义模型；SDK 生成自包含的 `model.js` 与 `.mica` 类型环境。本轮示例只迁移 headless 模型与包组织；旧编辑器、2D 视图和融合文档运行时不在此轮范围内。
-- **虚拟时间驱动的仿真**：支持单步、批量执行与复位，不依赖墙上时钟决定电路行为。DDL 和 TypeScript Builder 共用新器件模型与 JavaScript 编译后端。
-- **真实的电阻网络求解**：支持显式电压源、电阻、有限内阻 GPIO、上下拉和双向理想触点，可观察节点电压与支路电流，而不只是传播布尔电平。
-- **隔离运行扩展脚本**：提供沙箱与跨边界通信能力，供宿主隔离运行器件和 widget 脚本。
-- **按需组合的包结构**：编辑器、仿真器、文档模型和运行基础设施分别提供，应用自行掌握界面集成、器件来源与文档持久化。
+- **3D 物理与电气协同仿真**：在统一虚拟时间（`TimePs`）下联动刚体动力学、电阻网络求解、传感器/执行器及器件行为模型。
+- **零改动统一器件包**：支持 Mica DDL、TypeScript 模型、同步 WebAssembly 及 JIT 加速 MCU，同一器件包可跨浏览器与原生后端运行。
+- **多后端传输协议**：通过 `@mica-js/backend`（[RFC 0036](docs/rfc/0036-multi-backend-protocol.md)）统一适配 Worker `MessagePort`、WebSocket + CBOR 与 Stdio Sidecar 传输。
+- **机器级调试**：支持断点、单步指令、暂停/继续/复位及寄存器与内存检查（[RFC 0034](docs/rfc/0034-workbench-debug-host.md)）。
+- **无头工程化测试**：提供面向电路（`.sch`）与 3D 场景（`.scene3d`）的无头测试框架及 CLI / Vite 集成。
 
-当前电气模型以线性电阻网络为主，尚不覆盖完整 SPICE 模拟器的非线性器件与储能元件瞬态分析。仿真包不内置具体器件库；器件库与两块融合板的源码在独立私有仓库 [`x-botlab/mica-devices`](https://github.com/x-botlab/mica-devices)。
+> 仿真包本身不内置商业或外部器件库。
 
-## 本地体验
+## 快速开始
 
-需要 Node.js `^20.19.0 || >=22.12.0`。pnpm 版本由仓库的 `packageManager` 固定。
+需要 Node.js `^20.19.0 || >=22.12.0` 与 pnpm。
 
 ```bash
 corepack enable pnpm
@@ -25,60 +24,46 @@ pnpm install
 pnpm --filter @mica-js/playground dev
 ```
 
-打开终端输出的地址，在工具栏切换原理图或画布。画布切换到仿真模式并运行后，按住按钮可观察通过器件回送话题驱动的指示灯。文档下载由 Playground 自行处理。
+打开终端输出的地址即可体验本地工作台；更多示例见 [`examples/playground-components`](examples/playground-components)。
 
-## 示例
+## 仓库结构与包一览
 
-| 示例                                                               | 内容                                                                                 |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
-| [`examples/playground-components`](examples/playground-components) | Playground 用的 headless 统一器件子项目：电阻、按键、LED、电压表；旧 widget 测试保留 |
-
-示例都是 private 包，按需构建或测试，例如：
-
-```bash
-pnpm --filter @mica-js/playground-components test
-```
-
-## 包
-
-| 包                                               | 职责                                                              |
-| ------------------------------------------------ | ----------------------------------------------------------------- |
-| [`@mica-js/core`](packages/core)                 | 基础设施：虚拟时间、RPC、日志与生命周期                           |
-| [`@mica-js/document`](packages/document)         | 文档领域：`.sch` / `.cnv` 格式、文档操作、几何与网表、话题契约    |
-| [`@mica-js/device-model`](packages/device-model) | 新器件共享模型、TypeScript Builder 与校验                         |
-| [`@mica-js/compiler`](packages/compiler)         | 新器件模型的 JavaScript 编译与执行                                |
-| [`@mica-js/ddl`](packages/ddl)                   | DDL 解析、模型编译与类型投影                                      |
-| [`@mica-js/simulator`](packages/simulator)       | 同步板级仿真与编辑器预备运行时、独立 sandbox 适配                 |
-| [`@mica-js/sdk`](packages/sdk)                   | Device / Widget 作者 API、DDL 类型生成与 Vite 独立双文件构建      |
-| [`@mica-js/sandbox`](packages/sandbox)           | 通用 JS 沙箱：iframe + Worker 隔离与离屏渲染合成                  |
-| [`@mica-js/widget`](packages/widget)             | Widget 契约与运行时：包加载、`IWidgetRuntime`、帧、音频与话题通信 |
-| [`@mica-js/editor`](packages/editor)             | 原理图与画布编辑器：文档、交互、历史、依赖注入及内部运行会话      |
+| 目录 / 包                                            | 说明                                                           |
+| ---------------------------------------------------- | -------------------------------------------------------------- |
+| [`@mica-js/editor`](packages/editor)                 | 3D 联仿工作台（主入口 `@mica-js/editor/scene-3d`）与旧 2D 入口 |
+| [`@mica-js/backend`](packages/backend)               | 引擎无关多后端协议、统一客户端与 WebSocket / Stdio CBOR 传输   |
+| [`@mica-js/physics-mujoco`](packages/physics-mujoco) | 浏览器 MuJoCo WASM 3D 物理与电气协同仿真后端                   |
+| [`@mica-js/simulator`](packages/simulator)           | 同步电气网络与器件行为仿真运行时                               |
+| [`@mica-js/sdk`](packages/sdk)                       | 统一器件 / View3D 作者 API 与 `mica` 构建 CLI                  |
+| [`@mica-js/testing`](packages/testing)               | 无头电路与 3D 场景测试框架（`mitest` CLI 与 Vite 插件）        |
+| [`@mica-js/document`](packages/document)             | `.scene3d`、`.sch`、`.cnv`、统一器件清单与网表纯数据契约       |
+| [`@mica-js/ddl`](packages/ddl)                       | 浏览器兼容的 Mica DDL 编译与 TypeScript 类型生成前端           |
+| [`@mica-js/device-model`](packages/device-model)     | 器件 IR 定义、校验器与类型化 Builder                           |
+| [`@mica-js/compiler`](packages/compiler)             | 已校验器件 IR 的 JavaScript 编译器                             |
+| [`@mica-js/core`](packages/core)                     | 虚拟时间 `TimePs`、双向 RPC、日志与生命周期基础设施            |
+| [`@mica-js/sandbox`](packages/sandbox)               | 通用 JavaScript Worker 隔离沙箱                                |
+| [`@mica-js/widget`](packages/widget)                 | `@deprecated` 已冻结的旧版 2D Widget 契约与运行时              |
+| [`@mica-js/conformance`](packages/conformance)       | 私有 workspace 规范符合性用例执行器                            |
+| [`apps/playground`](apps/playground)                 | 本地交互式工作台示例应用                                       |
 
 ## 文档
 
-接口约定见 [RFC](docs/rfc/)；各包的简要用法见对应 README。仿真重设计规范使用 [RST + Sphinx](docs/spec/index.rst) 编写。
-
-### 规范构建
-
-准备好 Sphinx、XeLaTeX 和 latexmk 后，在仓库根目录运行。安装步骤及开源字体说明见[规范构建](docs/README.rst)。
+- **协议与格式规范**：[RFC 索引](docs/rfc/)、[格式说明](docs/formats/)、[行为仿真规范（Sphinx）](docs/spec/index.rst)
+- **各包用法与子路径说明**：见对应 `packages/<name>/README.md`
 
 ```powershell
-pnpm docs:html
-pnpm docs:pdf
+pnpm docs:html    # 生成 HTML 规范至 dist/docs/html/index.html
+pnpm docs:pdf     # 生成 PDF 规范至 dist/docs/latex/mica-spec.pdf
 ```
 
-HTML 入口为 `dist/docs/html/index.html`，PDF 为 `dist/docs/latex/mica-spec.pdf`。命令直接使用 Sphinx 的 `html` 和 `latexpdf` 构建目标；所有产物均位于已忽略的 `dist/` 下。
-
-## 开发
-
-安装依赖后，可在仓库根目录运行：
+## 开发命令
 
 ```bash
-pnpm run build         # 构建全部包（ESM + d.ts）
-pnpm run test          # 运行全部包测试
-pnpm run typecheck     # TypeScript 类型检查
-pnpm run lint          # ESLint
-pnpm run format        # Prettier 格式化
+pnpm run build      # 构建全部包
+pnpm run test       # 运行单元测试
+pnpm run typecheck  # TypeScript 类型检查
+pnpm run lint       # ESLint 检查
+pnpm run format     # Prettier 格式化
 ```
 
 ## 许可证

@@ -1,10 +1,12 @@
 # @mica-js/core
 
-Mica 各包共享的虚拟时间、RPC、日志与生命周期基础设施。文档格式与原理图、画布模型由 `@mica-js/document` 提供。
+Mica 工作区各包共享的基础设施，提供无外部依赖的虚拟时间工具、跨边界 RPC、日志契约与生命周期原语。
 
-## 主要入口
+## 公开入口
 
-- `@mica-js/core`：整数皮秒时间工具与包版本。
-- `@mica-js/core/rpc`：基于 `MessagePort` 的双向 RPC。
-- `@mica-js/core/logging`：日志契约。
-- `@mica-js/core/lifecycle`：事件订阅与资源释放。
+| 子路径                    | 说明                                                   |
+| ------------------------- | ------------------------------------------------------ |
+| `@mica-js/core`           | 整数皮秒时间类型 `TimePs`、单位换算及包元信息          |
+| `@mica-js/core/rpc`       | 基于 `MessagePort` / `RpcPort` 的类型化双向服务 RPC    |
+| `@mica-js/core/logging`   | 统一日志接口与分级契约                                 |
+| `@mica-js/core/lifecycle` | `Emitter`、`Event<T>`、`Disposable` 与资源组合释放工具 |
