@@ -1,5 +1,16 @@
 # @mica-js/ddl
 
+## 0.5.0
+
+### Minor Changes
+
+- 701a9d6: chore(release): minor bump via workflow
+
+### Patch Changes
+
+- Updated dependencies [701a9d6]
+  - @mica-js/device-model@0.11.0
+
 ## 0.4.0
 
 ### Minor Changes

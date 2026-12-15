@@ -1,5 +1,11 @@
 # @mica-js/sandbox
 
+## 0.6.0
+
+### Minor Changes
+
+- 701a9d6: chore(release): minor bump via workflow
+
 ## 0.5.2
 
 ### Patch Changes

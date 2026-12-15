@@ -1,5 +1,18 @@
 # @mica-js/widget
 
+## 0.7.0
+
+### Minor Changes
+
+- 701a9d6: chore(release): minor bump via workflow
+
+### Patch Changes
+
+- Updated dependencies [701a9d6]
+  - @mica-js/core@0.9.0
+  - @mica-js/document@0.11.0
+  - @mica-js/sandbox@0.6.0
+
 ## 0.6.6
 
 ### Patch Changes

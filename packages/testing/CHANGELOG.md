@@ -1,5 +1,20 @@
 # @mica-js/testing
 
+## 0.2.0
+
+### Minor Changes
+
+- 701a9d6: chore(release): minor bump via workflow
+
+### Patch Changes
+
+- Updated dependencies [701a9d6]
+  - @mica-js/core@0.9.0
+  - @mica-js/document@0.11.0
+  - @mica-js/editor@0.22.0
+  - @mica-js/physics-mujoco@0.3.0
+  - @mica-js/sdk@0.24.0
+
 ## 0.1.36
 
 ### Patch Changes

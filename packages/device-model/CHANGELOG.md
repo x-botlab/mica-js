@@ -1,5 +1,11 @@
 # @mica-js/device-model
 
+## 0.11.0
+
+### Minor Changes
+
+- 701a9d6: chore(release): minor bump via workflow
+
 ## 0.10.0
 
 ### Minor Changes
