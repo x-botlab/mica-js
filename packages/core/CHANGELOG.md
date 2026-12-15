@@ -1,5 +1,11 @@
 # @mica-js/core
 
+## 0.9.0
+
+### Minor Changes
+
+- 701a9d6: chore(release): minor bump via workflow
+
 ## 0.8.0
 
 ### Minor Changes

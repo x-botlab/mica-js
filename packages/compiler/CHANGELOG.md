@@ -1,5 +1,16 @@
 # @mica-js/compiler
 
+## 0.18.0
+
+### Minor Changes
+
+- 701a9d6: chore(release): minor bump via workflow
+
+### Patch Changes
+
+- Updated dependencies [701a9d6]
+  - @mica-js/device-model@0.11.0
+
 ## 0.17.0
 
 ### Minor Changes

@@ -1,5 +1,21 @@
 # @mica-js/sdk
 
+## 0.24.0
+
+### Minor Changes
+
+- 701a9d6: chore(release): minor bump via workflow
+
+### Patch Changes
+
+- Updated dependencies [701a9d6]
+  - @mica-js/core@0.9.0
+  - @mica-js/ddl@0.5.0
+  - @mica-js/device-model@0.11.0
+  - @mica-js/document@0.11.0
+  - @mica-js/simulator@2.22.0
+  - @mica-js/widget@0.7.0
+
 ## 0.23.0
 
 ### Minor Changes
