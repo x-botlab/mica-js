@@ -1,24 +1,55 @@
 export {
+  BACKEND_ERROR_CODES,
   BACKEND_PROTOCOL_VERSION,
+  BACKEND_SENSOR_KINDS,
   backendDebugService,
   backendHostService,
+  backendNetHostService,
   backendSimService,
+  type BackendAdvanceOptions,
+  type BackendAdvanceResult,
+  type BackendAdvanceStopReason,
   type BackendBinaryOverride,
   type BackendCapabilities,
+  type BackendErrorCode,
   type BackendFault,
+  type BackendHostCapabilities,
   type BackendModelDescriptor,
+  type BackendNetFrame,
+  type BackendNetLinkEvent,
+  type BackendNetPortInfo,
+  type BackendNetPortSpec,
+  type BackendRunState,
+  type BackendRunStatus,
+  type BackendSceneInput,
+  type BackendSceneKind,
+  type BackendSensorKind,
+  type BackendSensorReadRequest,
+  type BackendSensorSample,
+  type BackendSnapshot,
+  type BackendSnapshotQuery,
   type BackendStartRequest,
   type BackendStartResult,
+  type BackendTelemetryConfig,
   type IBackendDebugService,
   type IBackendHostService,
+  type IBackendNetHostService,
   type IBackendSimService,
 } from './protocol.js';
 export {
+  type BackendNetworkHost,
   type Scene3DBackend,
   type Scene3DBackendRun,
   type Scene3DBackendRunInput,
 } from './types.js';
-export { createBackendClient, type BackendClient, type BackendClientOptions } from './client.js';
+export { buildBackendClientOptions, createBackendRunFromClient } from './run-helpers.js';
+export {
+  createBackendClient,
+  createBackendConnection,
+  type BackendClient,
+  type BackendClientOptions,
+  type BackendConnection,
+} from './client.js';
 export { decodeCbor, encodeCbor } from './cbor.js';
 export {
   createWebSocketBackend,

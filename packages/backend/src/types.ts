@@ -1,6 +1,6 @@
 import type { TimePs } from '@mica-js/core';
 import type { Event } from '@mica-js/core/lifecycle';
-import type { DeviceRegistry, Value } from '@mica-js/document/fused';
+import type { DeviceRegistry, Value, VoltageReference } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
 import type {
   DiskReader,
@@ -8,69 +8,91 @@ import type {
   IWorkbenchDebugService,
   ProgramSources,
   ResourceResolver,
+  RuntimeDiagnostic,
   RuntimeModelClient,
 } from '@mica-js/sdk/fused';
 import type {
   PhysicsExternalWrench,
-  PhysicsSensorDebugRequest,
   PhysicsSensorDebugSnapshot,
   PhysicsWorldPoseFrame,
   Scene3DBodyRef,
   Scene3DElectricalSnapshot,
-  Scene3DReplayMarker,
-  Scene3DTimeLimitEvent,
   View3DPlacement,
+  View3DRasterTexture,
 } from '@mica-js/sdk/view3d';
-import type { BackendCapabilities, BackendFault } from './protocol.js';
+import type {
+  BackendAdvanceOptions,
+  BackendAdvanceResult,
+  BackendCapabilities,
+  BackendFault,
+  BackendNetFrame,
+  BackendNetLinkEvent,
+  BackendNetPortInfo,
+  BackendNetPortSpec,
+  BackendRunState,
+  BackendSnapshot,
+  BackendSnapshotQuery,
+  BackendTelemetryConfig,
+} from './protocol.js';
+
+export interface BackendNetworkHost {
+  attachPort(spec: BackendNetPortSpec): Promise<BackendNetPortInfo>;
+  updatePort(
+    portId: string,
+    patch: { readonly linkUp?: boolean; readonly segment?: string },
+  ): Promise<void>;
+  detachPort(portId: string): Promise<void>;
+  sendFrames(frames: readonly BackendNetFrame[]): Promise<void>;
+  readonly onDidReceiveFrames: Event<readonly BackendNetFrame[]>;
+  readonly onDidLinkChange: Event<BackendNetLinkEvent>;
+}
 
 export interface Scene3DBackendRunInput {
   readonly document: Scene3DDocument;
   readonly placements: ReadonlyMap<string, View3DPlacement>;
   readonly registry: DeviceRegistry;
+  readonly groundRaster?: View3DRasterTexture;
+  readonly references?: readonly VoltageReference[];
   readonly simulationSeed?: number;
-  readonly poseThrottleMs?: number;
-  readonly debugTelemetry?: boolean;
   readonly timeScale?: number;
   readonly maxVirtualTimePs?: TimePs | undefined;
+  readonly telemetry?: BackendTelemetryConfig;
   readonly resolveResource?: ResourceResolver;
   readonly readDisk?: DiskReader;
   readonly writeDisk?: DiskWriter;
   readonly programs?: ProgramSources;
   readonly binaryOverrides?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
+  readonly network?: BackendNetworkHost;
   readonly engineOptions?: Readonly<Record<string, Value>>;
 }
 
 export interface Scene3DBackendRun {
-  getModel(instanceId: string): RuntimeModelClient | undefined;
-  readonly capabilities?: BackendCapabilities;
+  readonly capabilities: BackendCapabilities;
+  readonly state: BackendRunState;
   readonly debug?: IWorkbenchDebugService;
-  readonly bodyOrder?: readonly Scene3DBodyRef[];
-  readonly initialFrame?: PhysicsWorldPoseFrame;
-  readonly onDidPoseFrame?: Event<PhysicsWorldPoseFrame>;
-  readonly maxVirtualTimePs?: TimePs | undefined;
-  readonly onDidReachTimeLimit?: Event<Scene3DTimeLimitEvent>;
-  readonly onDidElectricalSnapshot?: Event<Scene3DElectricalSnapshot>;
-  readonly onDidSensorDebugSnapshot?: Event<PhysicsSensorDebugSnapshot>;
-  readonly onDidFault?: Event<BackendFault>;
-  readonly durationMs?: number;
-  readonly markers?: readonly Scene3DReplayMarker[];
-  readonly replayMeta?: {
-    readonly outcome: 'passed' | 'failed';
-    readonly failureMessage?: string;
+  readonly physics?: {
+    readonly bodyOrder: readonly Scene3DBodyRef[];
   };
-  readonly paused?: boolean;
-  readonly onDidChangePaused?: Event<boolean>;
-  applyExternalWrench?(wrench: PhysicsExternalWrench): void;
-  setDebugTelemetry?(enabled: boolean): void;
-  setElectricalProbe?(enabled: boolean): void;
-  setSensorDebug?(request: PhysicsSensorDebugRequest | undefined): void;
-  pause?(): void | Promise<void>;
-  resume?(): void | Promise<void>;
-  step?(steps?: number): void | Promise<void>;
-  seek?(timeMs: number): void | Promise<void>;
-  setTimeScale?(scale: number): void;
-  reset?(): void | Promise<void>;
-  dispose(): void | Promise<void>;
+  readonly initialSnapshot: BackendSnapshot;
+  readonly initialDiagnostics: readonly RuntimeDiagnostic[];
+  readonly onDidStateChange: Event<BackendRunState>;
+  readonly onDidPoseFrame: Event<PhysicsWorldPoseFrame>;
+  readonly onDidElectricalSnapshot: Event<Scene3DElectricalSnapshot>;
+  readonly onDidSensorDebugSnapshot: Event<PhysicsSensorDebugSnapshot>;
+  readonly onDidDiagnostic: Event<RuntimeDiagnostic>;
+  readonly onDidFault: Event<BackendFault>;
+  getModel(instanceId: string): RuntimeModelClient | undefined;
+  applyExternalWrench(wrench: PhysicsExternalWrench): Promise<void>;
+  setTelemetry(config: BackendTelemetryConfig): Promise<void>;
+  advance(steps: number, options?: BackendAdvanceOptions): Promise<BackendAdvanceResult>;
+  getState(): Promise<BackendRunState>;
+  readSnapshot(query: BackendSnapshotQuery): Promise<BackendSnapshot>;
+  pause(): Promise<void>;
+  resume(): Promise<void>;
+  setTimeScale(scale: number): Promise<void>;
+  reset(): Promise<BackendSnapshot>;
+  stop(): Promise<void>;
+  dispose(): Promise<void>;
 }
 
 export interface Scene3DBackend {

@@ -23,6 +23,11 @@
       "source": "./src/node.ts",
       "types": "./dist/node.d.ts",
       "import": "./dist/node.js"
+    },
+    "./conformance": {
+      "source": "./src/conformance.ts",
+      "types": "./dist/conformance.d.ts",
+      "import": "./dist/conformance.js"
     }
   },
   "publishConfig": {
@@ -35,6 +40,10 @@
       "./node": {
         "types": "./dist/node.d.ts",
         "import": "./dist/node.js"
+      },
+      "./conformance": {
+        "types": "./dist/conformance.d.ts",
+        "import": "./dist/conformance.js"
       }
     }
   },

@@ -152,4 +152,24 @@ describe('createStdioRpcPort', () => {
     zeroPipe.push(new Uint8Array([0, 0, 0, 0]));
     expect(zeroReasons).toEqual(['Invalid stdio RPC frame length: 0']);
   });
+
+  it('rejects in-flight RPC calls when underlying stdio stream closes abruptly', async () => {
+    const aToB = new InMemoryPipe();
+    const bToA = new InMemoryPipe();
+    const clientPort = createStdioRpcPort(bToA.source, aToB.sink);
+    const rpc = createRpc(clientPort);
+    const proxy = rpc.getProxy(testService);
+
+    let closedNotified = false;
+    rpc.onDidClose(() => {
+      closedNotified = true;
+    });
+
+    const pending = proxy.ping(new Uint8Array([1, 2, 3]));
+    bToA.close('EOF');
+
+    await expect(pending).rejects.toThrow(/closed/i);
+    expect(closedNotified).toBe(true);
+    rpc.dispose();
+  });
 });
