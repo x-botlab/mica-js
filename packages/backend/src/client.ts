@@ -99,7 +99,7 @@ function asFault(cause: unknown): BackendFault {
 }
 
 /**
- * Connects the unified Scene3D workbench to any backend (Web Worker or native `mica-bedrock`)
+ * Connects the unified Scene3D workbench to any backend (Web Worker or remote native backend)
  * over an abstract `RpcPort`.
  */
 export async function createBackendClient(

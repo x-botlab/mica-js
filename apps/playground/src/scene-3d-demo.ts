@@ -46,7 +46,7 @@ const backendParam = searchParams.get('backend')?.trim() ?? '';
 if (backendParam.startsWith('ws://') || backendParam.startsWith('wss://')) {
   backendSelect.value = 'ws';
   backendUrlInput.value = backendParam;
-} else if (backendParam === 'ws' || backendParam === 'bedrock') {
+} else if (backendParam === 'ws' || backendParam === 'remote') {
   backendSelect.value = 'ws';
 }
 const syncBackendControls = () => {
@@ -676,7 +676,7 @@ try {
     ...(backendSelect.value === 'ws'
       ? {
           backend: {
-            id: 'mica-bedrock',
+            id: 'remote-ws',
             handshake: () => wsBackend().handshake(),
             startRun: (input) => wsBackend().startRun(input),
           } satisfies Scene3DBackend,

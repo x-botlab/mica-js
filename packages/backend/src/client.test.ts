@@ -108,7 +108,7 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
 
     const caps: BackendCapabilities = {
       protocolVersion: BACKEND_PROTOCOL_VERSION,
-      backendId: 'mica-bedrock',
+      backendId: 'remote-native',
       backendVersion: '0.1.0',
       parallelPartitions: true,
       debug: false,
@@ -213,7 +213,7 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
           async handshake() {
             return {
               protocolVersion: BACKEND_PROTOCOL_VERSION,
-              backendId: 'mica-bedrock',
+              backendId: 'remote-native',
               backendVersion: '0.1.0',
               parallelPartitions: true,
               debug: true,
@@ -249,7 +249,7 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
     });
 
     const caps = await backend.handshake();
-    expect(caps.backendId).toBe('mica-bedrock');
+    expect(caps.backendId).toBe('remote-native');
     expect(caps.debug).toBe(true);
   });
 
@@ -259,7 +259,7 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
 
     const caps: BackendCapabilities = {
       protocolVersion: BACKEND_PROTOCOL_VERSION,
-      backendId: 'mica-bedrock',
+      backendId: 'remote-native',
       backendVersion: '0.1.0',
       parallelPartitions: true,
       debug: true,
@@ -498,7 +498,7 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
             async handshake() {
               return {
                 protocolVersion: BACKEND_PROTOCOL_VERSION,
-                backendId: 'mica-bedrock',
+                backendId: 'remote-native',
                 backendVersion: '0.1.0',
                 parallelPartitions: false,
                 debug: false,
@@ -592,7 +592,7 @@ describe('BackendClient over CBOR WebSocket RpcPort', () => {
 
     const caps: BackendCapabilities = {
       protocolVersion: BACKEND_PROTOCOL_VERSION,
-      backendId: 'mica-bedrock',
+      backendId: 'remote-native',
       backendVersion: '0.1.0',
       parallelPartitions: false,
       debug: true,

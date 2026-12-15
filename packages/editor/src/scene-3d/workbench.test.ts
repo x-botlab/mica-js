@@ -1381,11 +1381,11 @@ describe('Scene3DWorkbench regression suite', () => {
     const writtenDisks: Array<{ path: string; bytes: Uint8Array }> = [];
 
     const mockBackend: Scene3DBackend = {
-      id: 'mica-bedrock',
+      id: 'remote-native',
       async handshake() {
         return {
           protocolVersion: 1,
-          backendId: 'mica-bedrock',
+          backendId: 'remote-native',
           backendVersion: '0.1.0',
           parallelPartitions: true,
           debug: true,
@@ -1399,7 +1399,7 @@ describe('Scene3DWorkbench regression suite', () => {
           getModel: () => undefined,
           capabilities: {
             protocolVersion: 1,
-            backendId: 'mica-bedrock',
+            backendId: 'remote-native',
             backendVersion: '0.1.0',
             parallelPartitions: true,
             debug: true,
@@ -1537,11 +1537,11 @@ describe('Scene3DWorkbench regression suite', () => {
     };
 
     const mockBackend: Scene3DBackend = {
-      id: 'mica-bedrock',
+      id: 'remote-native',
       async handshake() {
         return {
           protocolVersion: 1,
-          backendId: 'mica-bedrock',
+          backendId: 'remote-native',
           backendVersion: '0.1.0',
           parallelPartitions: true,
           debug: true,
@@ -1555,7 +1555,7 @@ describe('Scene3DWorkbench regression suite', () => {
           getModel: () => undefined,
           capabilities: {
             protocolVersion: 1,
-            backendId: 'mica-bedrock',
+            backendId: 'remote-native',
             backendVersion: '0.1.0',
             parallelPartitions: true,
             debug: true,

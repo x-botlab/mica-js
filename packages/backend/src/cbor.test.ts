@@ -21,7 +21,7 @@ describe('CBOR RFC 8949 + RFC 8746 codec', () => {
       pi: 3.141592653589793,
       inf: Infinity,
       negInf: -Infinity,
-      text: 'mica-bedrock 联仿协议 🚀',
+      text: 'mica-backend 联仿协议 🚀',
       list: [1, 'two', { nested: true }],
     };
 

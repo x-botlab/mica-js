@@ -25,7 +25,7 @@ export interface StdioRpcPort extends RpcPort {
 
 /**
  * Browser-safe framed-CBOR `RpcPort` using 4-byte little-endian unsigned length headers
- * matching `mica-bedrock --stdio`.
+ * matching framed-CBOR stdio backends.
  */
 export function createStdioRpcPort(
   source: ByteSource,

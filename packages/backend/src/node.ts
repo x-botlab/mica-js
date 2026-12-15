@@ -78,9 +78,9 @@ export function createNodeStdioRpcPort(
 }
 
 export interface StdioBackendOptions {
-  /** Backend identifier shown by the workbench, e.g. `'mica-bedrock'`. */
+  /** Backend identifier shown by the workbench, e.g. `'remote-stdio'`. */
   readonly id?: string;
-  /** Path to executable (e.g. `mica-bedrock`). */
+  /** Path to native backend executable. */
   readonly command: string;
   /** Arguments passed to the executable (defaults to `['--stdio']`). */
   readonly args?: readonly string[];
@@ -154,13 +154,13 @@ function spawnStdioSession(options: StdioBackendOptions): SpawnedStdioSession {
     child.once('exit', (code, signal) => {
       exited = true;
       notifyClose(
-        `mica-bedrock exited prematurely (code=${code ?? 'null'}, signal=${signal ?? 'null'})`,
+        `Stdio backend process exited prematurely (code=${code ?? 'null'}, signal=${signal ?? 'null'})`,
       );
       resolve();
     });
     child.once('error', (err) => {
       exited = true;
-      notifyClose(`Failed to spawn mica-bedrock (${options.command}): ${err.message}`);
+      notifyClose(`Failed to spawn stdio backend (${options.command}): ${err.message}`);
       resolve();
     });
   });
@@ -252,10 +252,10 @@ function spawnStdioSession(options: StdioBackendOptions): SpawnedStdioSession {
 
 /**
  * Creates a Node.js / Electron / Agent sidecar `Scene3DBackend` speaking framed CBOR RPC
- * over stdin/stdout with `mica-bedrock --stdio`.
+ * over stdin/stdout with a native stdio backend.
  */
 export function createStdioBackend(options: StdioBackendOptions): Scene3DBackend {
-  const id = options.id ?? 'mica-bedrock';
+  const id = options.id ?? 'remote-stdio';
   const autoResume = options.autoResume ?? true;
 
   return {

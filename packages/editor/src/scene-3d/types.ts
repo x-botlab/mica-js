@@ -163,7 +163,7 @@ export interface Scene3DWorkbenchOptions extends Omit<
     createSimulationWorker(options?: IFusedWorkerOptions): IFusedWorker;
   };
   readonly onOpenProject?: (projectId: string) => void;
-  /** Engine-agnostic simulation backend (e.g. Web MuJoCo Worker or native `mica-bedrock`). */
+  /** Engine-agnostic simulation backend (e.g. Web MuJoCo Worker or remote native backend). */
   readonly backend?: Scene3DBackend;
   readonly startRun?: (
     document: Scene3DDocument,

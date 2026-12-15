@@ -4,7 +4,7 @@
 - Reference Issues: —
 - Implementation PR: —
 
-本文规定 3D 工作台与仿真后端之间的引擎无关协议契约，使统一工作台与未改动的统一器件包（[RFC 0020](./0020-unified-device-package.md)、[RFC 0021](./0021-device-model-api.md)）可透明运行在浏览器内 Web 后端或本机原生后端（如 `mica-bedrock`）之上。本文中的 `MUST` / `MUST NOT` 表示强制要求，`SHOULD` / `SHOULD NOT` 表示推荐或劝阻，`MAY` 表示可选能力。
+本文规定 3D 工作台与仿真后端之间的引擎无关协议契约，使统一工作台与未改动的统一器件包（[RFC 0020](./0020-unified-device-package.md)、[RFC 0021](./0021-device-model-api.md)）可透明运行在浏览器内 Web 后端或本机原生后端之上。本文中的 `MUST` / `MUST NOT` 表示强制要求，`SHOULD` / `SHOULD NOT` 表示推荐或劝阻，`MAY` 表示可选能力。
 
 ## 声明
 
@@ -21,7 +21,7 @@
 | 字段                 | 类型    | 必填 | 约束                                                   |
 | -------------------- | ------- | ---- | ------------------------------------------------------ |
 | `protocolVersion`    | `1`     | 是   | 固定主版本号 `1`                                       |
-| `backendId`          | string  | 是   | 非空后端标识，如 `'web-mujoco'` 或 `'mica-bedrock'`    |
+| `backendId`          | string  | 是   | 非空后端标识，如 `'web-mujoco'` 或 `'remote-native'`   |
 | `backendVersion`     | string  | 是   | 非空实现语义版本号                                     |
 | `parallelPartitions` | boolean | 是   | 是否支持多电气分区并行推进                             |
 | `debug`              | boolean | 是   | 为 `true` 时后端 MUST 同时注册 `mica.backend.debug.v1` |
@@ -145,7 +145,7 @@ export interface IBackendHostService {
 ```json
 {
   "protocolVersion": 1,
-  "backendId": "mica-bedrock",
+  "backendId": "remote-native",
   "backendVersion": "0.1.0",
   "parallelPartitions": true,
   "debug": true,
