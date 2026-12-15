@@ -1,5 +1,35 @@
 # @mica-js/editor
 
+## 0.21.0
+
+### Minor Changes
+
+- 784125b: 将机器级调试与 3D 工作台调试协议重构为器件内核级停驻语义（`pause(instanceId)` / `continue(instanceId)` / `reset(instanceId, { halt })`）：
+
+  - 单个 MCU 命中硬件断点、暂停或单步时仅停驻对应器件内核，虚拟时间、其余器件、MuJoCo 物理与音频继续推进。
+  - `@mica-js/physics-mujoco` 透传 `IScene3DDebugService` RPC，并在多分区电学协调器中按 `instanceId` 无死锁路由单步、断点、检查与芯片级复位。
+  - `@mica-js/editor/scene-3d` 暴露 `workbench.debug`，并在对象树、三维视口包围盒与悬停浮层显示已暂停器件标记。
+
+- 2ef84a0: 为 3D 工作台内置纯电气沙箱运行器（无 `physics` 时零加载 MuJoCo WASM）与按需懒加载 MuJoCo 联仿运行器，补齐 `accessProvider`、`deviceVersionPolicy`、`deviceStateProvider`、`saveDocument`、`warmup`、`wasmShards`、`simulationPacing`、`observability` 及启动性能统计；并将默认物理联仿 Worker 入口抽离至 `@mica-js/physics-mujoco`。
+- 61df54f: 将 `@mica-js/editor/scene-3d` 确立为推荐主力工作台入口并更新文档，同时将 `@mica-js/editor/fused` 与旧根入口（`createSchematicEditor`、`createCanvasEditor`）标记为 `@deprecated` 并冻结演进。
+- a348f48: 升级 3D 工作台视口稳定性、正交 2D 俯视与高频批量编辑体验（#469）：
+
+  - 新增渲染质量档位（`renderQuality?: 'high' | 'balanced' | 'low'`）与 WebGL 上下文丢失/恢复护栏（`webglcontextlost` / `webglcontextrestored`）。
+  - 俯视图 `'top'` 升级为真正的 `OrthographicCamera`，锁定轨道旋转并贴合水平地面平面，支持与透视视图双向无缝同步焦点与缩放。
+  - 补齐拖框多选（含 Shift 追加与多选高亮）、子树复制/粘贴/复制副本（含内部 `mounts` 与内部导线 UUID 重映射及 `Ctrl/Cmd+C/V/D`）、`scene3d.removeProperty` 与多选批量 Y 轴旋转（`scene3d.rotateSelection`），全部支持单次 Undo/Redo。
+
+- b2e2773: 将 HTML 视图环境、资源属性视图、磁盘镜像、宿主 providers 与调试桥抽离到工作台共享层，3D 工作台不再依赖 2D 融合编辑器内部模块；新增 `@mica-js/editor/view-environment/*` 导出，原 `@mica-js/editor/fused/view-environment/*` 继续可用。
+
+### Patch Changes
+
+- Updated dependencies [784125b]
+- Updated dependencies [2ef84a0]
+- Updated dependencies [b7382a1]
+  - @mica-js/simulator@2.21.0
+  - @mica-js/sdk@0.23.0
+  - @mica-js/physics-mujoco@0.2.0
+  - @mica-js/backend@0.1.1
+
 ## 0.20.2
 
 ### Patch Changes
