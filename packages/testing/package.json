@@ -1,6 +1,6 @@
 {
   "name": "@mica-js/testing",
-  "version": "0.1.35",
+  "version": "0.1.36",
   "description": "Runner-independent testbenches for Mica device simulation",
   "license": "MIT",
   "repository": {
@@ -89,8 +89,8 @@
     "vite": "catalog:"
   },
   "peerDependencies": {
-    "@mica-js/editor": "^0.19.1",
-    "@mica-js/physics-mujoco": "^0.0.2",
+    "@mica-js/editor": "^0.21.0",
+    "@mica-js/physics-mujoco": "^0.2.0",
     "vitest": "^5.0.0"
   },
   "peerDependenciesMeta": {
