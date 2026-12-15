@@ -20,6 +20,7 @@ import type {
   ModelEvent,
   ModelEventEmitter,
   ModelEvents,
+  ModelNetworkBridge,
   ModelPhysicsBridge,
 } from './model.js';
 import { isMethodError } from './model.js';
@@ -113,6 +114,8 @@ export interface ModelBindingOptions extends ModelInterface {
   readonly now: () => TimePs;
   /** Synchronous per-instance physics bridge during 3D co-simulation (RFC 0032). */
   readonly physics?: ModelPhysicsBridge;
+  /** Optional host-backed L2 Ethernet network bridge (RFC 0036). */
+  readonly net?: ModelNetworkBridge;
 }
 
 /**
@@ -482,6 +485,7 @@ export class ModelBinding {
           : base.loadBytes(memory, bytes, offset),
       events: this.#createOutlets(),
       ...(this.#options.physics === undefined ? {} : { physics: this.#options.physics }),
+      ...(this.#options.net === undefined ? {} : { net: this.#options.net }),
     };
     return Object.freeze(context);
   }

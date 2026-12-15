@@ -39,6 +39,7 @@ export function createStdioRpcPort(
 
   const closeEmitter = new Emitter<string | undefined>();
   const messageListeners = new Set<(event: Event) => void>();
+  const closeListeners = new Set<(event: Event) => void>();
 
   let closed = false;
   let buffer = new Uint8Array(4096);
@@ -70,6 +71,12 @@ export function createStdioRpcPort(
     } catch {
       /* ignore */
     }
+    const closeEvent = {} as Event;
+    for (const listener of [...closeListeners]) {
+      listener(closeEvent);
+    }
+    closeListeners.clear();
+    messageListeners.clear();
     closeEmitter.fire(reason);
   };
 
@@ -146,12 +153,18 @@ export function createStdioRpcPort(
       sink.write(frame);
     },
     addEventListener(type: string, listener: (event: Event) => void) {
-      if (type !== 'message') return;
-      messageListeners.add(listener);
+      if (type === 'message') {
+        messageListeners.add(listener);
+      } else if (type === 'close') {
+        closeListeners.add(listener);
+      }
     },
     removeEventListener(type: string, listener: (event: Event) => void) {
-      if (type !== 'message') return;
-      messageListeners.delete(listener);
+      if (type === 'message') {
+        messageListeners.delete(listener);
+      } else if (type === 'close') {
+        closeListeners.delete(listener);
+      }
     },
   };
 }

@@ -183,15 +183,20 @@ describe('SDK engine-agnostic createScene3DCoSimulation', () => {
       const steps: Scene3DPhysicsStepEvent[] = [];
       cosim.onDidPhysicsStep((event) => steps.push(event));
 
+      expect(cosim.stepPs).toBe(toTimePs(2, 'ms'));
+      expect(cosim.stepCount).toBe(0);
       await cosim.step();
       await cosim.step();
+      expect(cosim.stepCount).toBe(2);
       expect(steps).toEqual([
         { simTime: toTimePs(2, 'ms'), simTimeMs: 2, stepIndex: 1, stepSec: 0.002 },
         { simTime: toTimePs(4, 'ms'), simTimeMs: 4, stepIndex: 2, stepSec: 0.002 },
       ]);
 
       await cosim.reset();
+      expect(cosim.stepCount).toBe(0);
       await cosim.step();
+      expect(cosim.stepCount).toBe(1);
       expect(steps[2]).toEqual({
         simTime: toTimePs(2, 'ms'),
         simTimeMs: 2,
@@ -201,5 +206,41 @@ describe('SDK engine-agnostic createScene3DCoSimulation', () => {
     } finally {
       await cosim.dispose();
     }
+  });
+
+  it('wires L2 network hooks into runtime step boundaries, reset, and dispose', async () => {
+    const { registry, dependencies } = createSingleDeviceRegistry();
+    const calls: string[] = [];
+    const doc: Scene3DDocument = {
+      version: 2,
+      physics: { stepMs: 2, substeps: 1 },
+      dependencies,
+      instances: [
+        {
+          id: INSTANCE_ID,
+          device: DEVICE_ID,
+          pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] },
+        },
+      ],
+      mounts: [],
+      connections: [],
+    };
+    const cosim = await createScene3DCoSimulation({
+      document: doc,
+      registry,
+      loadModule: loadJs,
+      engine: makeStubEngine(),
+      network: {
+        getBridge: () => undefined,
+        deliverRx: () => calls.push('rx'),
+        flushTx: () => calls.push('tx'),
+        reset: () => calls.push('reset'),
+        dispose: () => calls.push('dispose'),
+      },
+    });
+    await cosim.step();
+    await cosim.reset();
+    await cosim.dispose();
+    expect(calls).toEqual(['rx', 'tx', 'reset', 'dispose']);
   });
 });

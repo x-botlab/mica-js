@@ -16,6 +16,7 @@ import {
   type PhysicsWorldPoseFrame,
   type View3DPlacement,
 } from '@mica-js/sdk/view3d';
+import type { BackendRunState } from '@mica-js/backend';
 import { createScene3DCoSimulation, type Scene3DTimeLimitEvent } from './cosim.js';
 import {
   attachScene3DCosimWorker,
@@ -102,26 +103,39 @@ describe('Scene3D virtual time limit', () => {
       const client = await createScene3DCosimWorkerClient(port1, { ...options, maxVirtualTimePs });
       const events: (number | undefined | Scene3DTimeLimitEvent)[] = [];
       const expected = { nowPs: ps, maxVirtualTimePs };
+      const limitOf = (s: BackendRunState): Scene3DTimeLimitEvent | undefined =>
+        s.timeLimitReached
+          ? { nowPs: s.simTimePs, maxVirtualTimePs: s.maxVirtualTimePs! }
+          : undefined;
       client.onDidPoseFrame(({ simTimeMs }) => events.push(simTimeMs));
-      client.onDidReachTimeLimit((event) => events.push(event));
+      client.onDidStateChange((state) => {
+        const ev = limitOf(state);
+        if (ev !== undefined) events.push(ev);
+      });
       try {
         await client.resume();
         const replay: Scene3DTimeLimitEvent[] = [];
-        const sub = client.onDidReachTimeLimit((event) => replay.push(event));
+        const sub = client.onDidStateChange((state) => {
+          const ev = limitOf(state);
+          if (ev !== undefined) replay.push(ev);
+        });
         expect(replay).toEqual([expected]);
         const lateFrames: (number | undefined)[] = [];
         client.onDidPoseFrame(({ simTimeMs }) => lateFrames.push(simTimeMs)).dispose();
         expect(lateFrames).toEqual([ps / 1e9]);
         await client.pause();
-        await client.step(200);
+        await client.advance(200, { emitTelemetry: true });
         await client.resume();
         expect(events).toEqual([ps / 1e9, expected]);
         sub.dispose();
         await client.reset();
         const next: Scene3DTimeLimitEvent[] = [];
-        client.onDidReachTimeLimit((event) => next.push(event));
+        client.onDidStateChange((state) => {
+          const ev = limitOf(state);
+          if (ev !== undefined) next.push(ev);
+        });
         expect(next).toEqual([]);
-        await client.step(200);
+        await client.advance(200, { emitTelemetry: true });
         expect(events).toEqual([ps / 1e9, expected, 0, ps / 1e9, expected]);
         expect(next).toEqual([expected]);
         expect(replay).toEqual([expected]);
@@ -336,8 +350,7 @@ describe('Scene3D RPC worker co-simulation', () => {
       placements,
       registry,
       simulationSeed: 42,
-      poseThrottleMs: 0,
-      debugTelemetry: true,
+      telemetry: { poseThrottleMs: 0, physicsDebug: true },
     });
 
     const frames: PhysicsWorldPoseFrame[] = [];
@@ -352,11 +365,13 @@ describe('Scene3D RPC worker co-simulation', () => {
     });
 
     try {
-      expect(client.initialFrame.simTimeMs).toBe(0);
-      expect(client.initialFrame.bodyComs).toBeDefined();
-      expect(client.initialFrame.bodyComs!.length).toBe(client.bodyOrder.length * 3);
+      expect(client.initialSnapshot.pose?.simTimeMs).toBe(0);
+      expect(client.initialSnapshot.pose?.bodyComs).toBeDefined();
+      expect(client.initialSnapshot.pose?.bodyComs!.length).toBe(
+        client.physics!.bodyOrder.length * 3,
+      );
 
-      client.applyExternalWrench({
+      await client.applyExternalWrench({
         instanceId: CHASSIS_ID,
         bodyId: 'frame',
         forceN: [0, 0, 1.2],
@@ -364,9 +379,7 @@ describe('Scene3D RPC worker co-simulation', () => {
         durationMs: 30,
       });
 
-      for (let i = 0; i < 60; i += 1) {
-        await client.step();
-      }
+      await client.advance(60, { emitTelemetry: true });
 
       expect(faults).toEqual([]);
       expect(frames.length).toBeGreaterThanOrEqual(60);
@@ -386,7 +399,7 @@ describe('Scene3D RPC worker co-simulation', () => {
       expect(led).toBe(3);
       expect(ledEvents).toContain(3);
 
-      const frameIdx = client.bodyOrder.findIndex(
+      const frameIdx = client.physics!.bodyOrder.findIndex(
         (b) => b.instanceId === CHASSIS_ID && b.bodyId === 'frame',
       );
       expect(frameIdx).toBeGreaterThanOrEqual(0);
@@ -403,9 +416,7 @@ describe('Scene3D RPC worker co-simulation', () => {
       await client.reset();
       expect(frames.length).toBeGreaterThan(countBeforeReset);
       expect(frames[countBeforeReset]!.simTimeMs).toBe(0);
-      for (let i = 0; i < 5; i += 1) {
-        await client.step();
-      }
+      await client.advance(5, { emitTelemetry: true });
       expect(faults).toEqual([]);
       expect(frames[frames.length - 1]!.simTimeMs).toBeGreaterThan(0);
       expect(await mcu!.methods['getLedState']?.(null)).toBe(3);
@@ -594,7 +605,7 @@ device LineTrack() {
       registry: inlineRegistry,
     });
     try {
-      await client.step();
+      await client.advance(1);
       const readings = (await client.getModel(sensorId)!.methods['getReadings']!(null)) as {
         leftR: number;
         midR: number;
@@ -806,7 +817,7 @@ device ResourceMcu(calib: bytes? default none) {
       document: doc,
       placements: inlinePlacements,
       registry: inlineRegistry,
-      poseThrottleMs: 0,
+      telemetry: { poseThrottleMs: 0 },
       timeScale: 0.25,
       resolveResource: async ({ reference }) => {
         if (reference.mode === 'asset' && reference.assetId === 'asset-fw') {
@@ -842,20 +853,20 @@ device ResourceMcu(calib: bytes? default none) {
       });
 
       // An unset accuracy uses the 2 ms fast step even when stepMs is configured.
-      await client.step(1);
+      await client.advance(1, { emitTelemetry: true });
       expect(frames.at(-1)?.simTimeMs).toBeCloseTo(2, 6);
-      await client.step(5);
+      await client.advance(5, { emitTelemetry: true });
       const pausedEnd = 12;
       expect(frames.at(-1)?.simTimeMs).toBeCloseTo(pausedEnd, 6);
 
       // Slow-motion vs normal resume/pause pacing
-      client.setTimeScale(0.1);
+      await client.setTimeScale(0.1);
       await client.resume();
       await new Promise((r) => setTimeout(r, 80));
       await client.pause();
       const slowEnd = frames.at(-1)?.simTimeMs ?? 0;
 
-      client.setTimeScale(2);
+      await client.setTimeScale(2);
       await client.resume();
       await new Promise((r) => setTimeout(r, 80));
       await client.pause();
@@ -1019,7 +1030,7 @@ device MultiSensorPod() {
       registry: inlineRegistry,
     });
     try {
-      await client.step();
+      await client.advance(1);
       const summary = (await client.getModel(instanceId)!.methods['readAll']!(null)) as {
         magUt: number;
         satellites: number;
@@ -1298,15 +1309,17 @@ device P2Arena() {
     const snapSub = client.onDidElectricalSnapshot((snap) => snapshots.push(snap));
     const sensorSub = client.onDidSensorDebugSnapshot((snap) => sensorSnaps.push(snap));
     try {
-      client.setElectricalProbe(true);
-      client.setSensorDebug({
-        rayArrays: true,
-        dynamicWelds: true,
-        beacons: true,
-        forceTorque: true,
-        cameras: [{ instanceId: botId, cameraId: 'cam' }],
+      await client.setTelemetry({
+        electrical: true,
+        sensorDebug: {
+          rayArrays: true,
+          dynamicWelds: true,
+          beacons: true,
+          forceTorque: true,
+          cameras: [{ instanceId: botId, cameraId: 'cam' }],
+        },
       });
-      await client.step();
+      await client.advance(1, { emitTelemetry: true });
       const res = (await client.getModel(botId)!.methods['inspectP2']!(null)) as {
         lidarHit: number;
         lidarMm: number;
@@ -1397,14 +1410,16 @@ device P2Arena() {
     const snaps: import('@mica-js/sdk/view3d').PhysicsSensorDebugSnapshot[] = [];
     const sub = client.onDidSensorDebugSnapshot((s) => snaps.push(s));
     try {
-      client.setSensorDebug({
-        rayArrays: true,
-        dynamicWelds: true,
-        beacons: true,
-        forceTorque: true,
-        cameras: [{ instanceId: roverId, cameraId: 'frontCam' }],
+      await client.setTelemetry({
+        sensorDebug: {
+          rayArrays: true,
+          dynamicWelds: true,
+          beacons: true,
+          forceTorque: true,
+          cameras: [{ instanceId: roverId, cameraId: 'frontCam' }],
+        },
       });
-      await client.step();
+      await client.advance(1, { emitTelemetry: true });
       const snap = snaps.at(-1)!;
       expect(snap).toBeDefined();
       expect(snap.rayArrays?.length).toBe(1);
@@ -1432,7 +1447,8 @@ device P2Arena() {
       expect(caps).toEqual({
         protocolVersion: 1,
         backendId: 'web-mujoco',
-        backendVersion: '0.1.2',
+        backendVersion: '0.2.0',
+        supportedScenes: ['scene3d'],
         parallelPartitions: false,
         debug: true,
         hardwareBridge: false,
@@ -1494,9 +1510,8 @@ device P2Arena() {
       placements: new Map(),
       registry,
     });
-    expect(run.capabilities?.backendId).toBe('web-mujoco');
-    expect(run.paused).toBe(true);
-    expect(run.onDidReachTimeLimit).toBeUndefined();
+    expect(run.capabilities.backendId).toBe('web-mujoco');
+    expect(run.state.status).toBe('paused');
     await run.dispose();
     expect(terminatedCount).toBe(2);
   });

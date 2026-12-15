@@ -1,9 +1,8 @@
 import { spawn } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
-import { createRpc } from '@mica-js/core/rpc';
 import type { Value } from '@mica-js/document/fused';
-import { createBackendClient } from './client.js';
-import { backendSimService, type BackendCapabilities } from './protocol.js';
+import { createBackendConnection } from './client.js';
+import type { BackendCapabilities, BackendTelemetryConfig } from './protocol.js';
 import { buildBackendClientOptions, createBackendRunFromClient } from './run-helpers.js';
 import {
   createStdioRpcPort,
@@ -86,8 +85,8 @@ export interface StdioBackendOptions {
   readonly args?: readonly string[];
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
-  /** Default pose frame throttle in milliseconds (default `8`). */
-  readonly poseThrottleMs?: number;
+  /** Default telemetry settings merged before per-run `input.telemetry`. */
+  readonly telemetry?: BackendTelemetryConfig;
   /** Whether to automatically resume the run right after `start()` (default `true`). */
   readonly autoResume?: boolean;
   /** Default backend engine options merged before per-run `input.engineOptions`. */
@@ -262,24 +261,29 @@ export function createStdioBackend(options: StdioBackendOptions): Scene3DBackend
     id,
     async handshake(): Promise<BackendCapabilities> {
       const { port, raceWithClose, stopProcess } = spawnStdioSession(options);
-      const rpc = createRpc(port);
+      const conn = await raceWithClose(createBackendConnection(port), 'Stdio handshake failed');
       try {
-        const proxy = rpc.getProxy(backendSimService);
-        return await raceWithClose(proxy.handshake(), 'Stdio handshake failed');
+        return conn.capabilities;
       } finally {
-        rpc.dispose();
+        await conn.dispose();
         await stopProcess();
       }
     },
     async startRun(input: Scene3DBackendRunInput): Promise<Scene3DBackendRun> {
       const { port, raceWithClose, stopProcess } = spawnStdioSession(options);
-      let client: Awaited<ReturnType<typeof createBackendClient>>;
+      const conn = await raceWithClose(
+        createBackendConnection(port),
+        'Stdio handshake failed',
+      ).catch(async (cause) => {
+        await stopProcess();
+        throw cause;
+      });
+      let client: Awaited<ReturnType<typeof conn.startSession>>;
       try {
         client = await raceWithClose(
-          createBackendClient(
-            port,
+          conn.startSession(
             buildBackendClientOptions(input, {
-              poseThrottleMs: options.poseThrottleMs ?? 8,
+              ...(options.telemetry === undefined ? {} : { telemetry: options.telemetry }),
               ...(options.engineOptions === undefined
                 ? {}
                 : { engineOptions: options.engineOptions }),
@@ -288,6 +292,7 @@ export function createStdioBackend(options: StdioBackendOptions): Scene3DBackend
           'Stdio startRun failed',
         );
       } catch (cause) {
+        await conn.dispose();
         await stopProcess();
         throw cause;
       }
@@ -296,13 +301,27 @@ export function createStdioBackend(options: StdioBackendOptions): Scene3DBackend
         try {
           await raceWithClose(client.resume(), 'Stdio resume failed');
         } catch (cause) {
-          await client.dispose().catch(() => undefined);
+          await client.stop().catch(() => undefined);
+          await conn.dispose().catch(() => undefined);
           await stopProcess();
           throw cause;
         }
       }
 
-      return createBackendRunFromClient(client, input, autoResume, stopProcess);
+      const wrapped = {
+        ...client,
+        get state() {
+          return client.state;
+        },
+        async dispose() {
+          try {
+            await client.stop();
+          } finally {
+            await conn.dispose();
+          }
+        },
+      };
+      return createBackendRunFromClient(wrapped, stopProcess);
     },
   };
 }

@@ -1,5 +1,6 @@
 import { Emitter } from '@mica-js/core/lifecycle';
 import { createRpc, defineRpcService, type RpcPort } from '@mica-js/core/rpc';
+import type { BackendSensorKind } from '@mica-js/backend';
 import type { FusedDocument, Value } from '@mica-js/document/fused';
 import {
   createHeadlessRuntime,
@@ -68,17 +69,23 @@ export const electricalService = defineRpcService<ElectricalService>('scene3d-el
 
 const sensorKey = (instance: string, id: string) => `${instance}\u0000${id}`;
 
+const WORKER_SENSOR_SUPPORT: Record<BackendSensorKind, (placement: View3DPlacement) => boolean> = {
+  imu: () => true,
+  encoder: () => true,
+  sampleRay: () => true,
+  contact: () => true,
+  magneticField: (p) => !p.magneticSensors?.length,
+  gnss: (p) => !p.gnssSensors?.length,
+  camera: (p) => !p.cameras?.length,
+  rayArray: (p) => !p.rayArrays?.length,
+  forceTorque: (p) => !p.forceTorqueSensors?.length,
+  weld: (p) => !p.dynamicWelds?.length,
+  scalarField: (p) => !p.scalarSensors?.length,
+  beacon: (p) => !p.beaconReceivers?.length,
+};
+
 export function supportsElectricalWorker(placement: View3DPlacement): boolean {
-  return (
-    !placement.dynamicWelds?.length &&
-    !placement.magneticSensors?.length &&
-    !placement.gnssSensors?.length &&
-    !placement.cameras?.length &&
-    !placement.rayArrays?.length &&
-    !placement.forceTorqueSensors?.length &&
-    !placement.scalarSensors?.length &&
-    !placement.beaconReceivers?.length
-  );
+  return Object.values(WORKER_SENSOR_SUPPORT).every((check) => check(placement));
 }
 
 export function sampleSensors(

@@ -3,7 +3,13 @@ import { createRpc } from '@mica-js/core/rpc';
 import type { Value } from '@mica-js/document/fused';
 import { decodeCbor, encodeCbor } from './cbor.js';
 import { createBackendClient } from './client.js';
-import { backendSimService, type BackendCapabilities } from './protocol.js';
+import {
+  BACKEND_ERROR_CODES,
+  BACKEND_PROTOCOL_VERSION,
+  backendSimService,
+  type BackendCapabilities,
+  type BackendTelemetryConfig,
+} from './protocol.js';
 import { buildBackendClientOptions, createBackendRunFromClient } from './run-helpers.js';
 import type { Scene3DBackend, Scene3DBackendRun, Scene3DBackendRunInput } from './types.js';
 
@@ -31,17 +37,37 @@ function extractBinaryPayload(data: unknown): Uint8Array | undefined {
  */
 export function createWebSocketRpcPort(socket: WebSocketLike): RpcPort {
   socket.binaryType = 'arraybuffer';
-  const wrappedListeners = new Map<(event: Event) => void, (event: Event) => void>();
+  const wrappedMessages = new Map<(event: Event) => void, (event: Event) => void>();
+  const closeListeners = new Set<(event: Event) => void>();
+  let closed = socket.readyState !== 0 && socket.readyState !== WS_OPEN;
+
+  const fireClose = () => {
+    if (closed) return;
+    closed = true;
+    const evt = {} as Event;
+    for (const listener of [...closeListeners]) {
+      listener(evt);
+    }
+    closeListeners.clear();
+  };
+
+  socket.addEventListener('close', fireClose);
+  socket.addEventListener('error', fireClose);
 
   return {
     postMessage(message: unknown) {
-      if (socket.readyState !== WS_OPEN) {
+      if (closed || socket.readyState !== WS_OPEN) {
         throw new Error('WebSocket RPC port is not open');
       }
       const encoded = encodeCbor(message);
       socket.send(encoded);
     },
     addEventListener(type: string, listener: (event: Event) => void) {
+      if (type === 'close') {
+        closeListeners.add(listener);
+        if (closed) queueMicrotask(() => listener({} as Event));
+        return;
+      }
       if (type !== 'message') {
         socket.addEventListener(type, listener);
         return;
@@ -59,17 +85,21 @@ export function createWebSocketRpcPort(socket: WebSocketLike): RpcPort {
         }
         listener({ data: decoded } as MessageEvent<unknown>);
       };
-      wrappedListeners.set(listener, wrapped);
+      wrappedMessages.set(listener, wrapped);
       socket.addEventListener('message', wrapped);
     },
     removeEventListener(type: string, listener: (event: Event) => void) {
+      if (type === 'close') {
+        closeListeners.delete(listener);
+        return;
+      }
       if (type !== 'message') {
         socket.removeEventListener(type, listener);
         return;
       }
-      const wrapped = wrappedListeners.get(listener);
+      const wrapped = wrappedMessages.get(listener);
       if (wrapped !== undefined) {
-        wrappedListeners.delete(listener);
+        wrappedMessages.delete(listener);
         socket.removeEventListener('message', wrapped);
       }
     },
@@ -85,8 +115,8 @@ export interface WebSocketBackendOptions {
   readonly createSocket?: (url: string) => WebSocketLike;
   /** Optional timeout in milliseconds for establishing the WebSocket connection (default 10_000). */
   readonly connectTimeoutMs?: number;
-  /** Default pose frame throttle in milliseconds (default `8`). */
-  readonly poseThrottleMs?: number;
+  /** Default telemetry settings merged before per-run `input.telemetry`. */
+  readonly telemetry?: BackendTelemetryConfig;
   /** Whether to automatically resume the run right after `start()` (default `true`). */
   readonly autoResume?: boolean;
   /** Default backend engine options merged before per-run `input.engineOptions`. */
@@ -161,7 +191,14 @@ export function createWebSocketBackend(options: WebSocketBackendOptions): Scene3
       const rpc = createRpc(port);
       try {
         const proxy = rpc.getProxy(backendSimService);
-        return await proxy.handshake();
+        const caps = await proxy.handshake();
+        if (caps.protocolVersion !== BACKEND_PROTOCOL_VERSION) {
+          throw Object.assign(
+            new Error(`Unsupported backend protocol version: ${caps.protocolVersion}`),
+            { code: BACKEND_ERROR_CODES.unsupportedProtocol },
+          );
+        }
+        return caps;
       } finally {
         rpc.dispose();
         socket.close();
@@ -175,7 +212,7 @@ export function createWebSocketBackend(options: WebSocketBackendOptions): Scene3
         client = await createBackendClient(
           port,
           buildBackendClientOptions(input, {
-            poseThrottleMs: options.poseThrottleMs ?? 8,
+            ...(options.telemetry === undefined ? {} : { telemetry: options.telemetry }),
             ...(options.engineOptions === undefined
               ? {}
               : { engineOptions: options.engineOptions }),
@@ -196,7 +233,7 @@ export function createWebSocketBackend(options: WebSocketBackendOptions): Scene3
         }
       }
 
-      return createBackendRunFromClient(client, input, autoResume, () => {
+      return createBackendRunFromClient(client, () => {
         socket.close();
       });
     },

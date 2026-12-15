@@ -168,6 +168,43 @@ export interface ModelPhysicsBridge {
   readBeacon(receiverId: string): ModelBeaconScan;
 }
 
+/** Configuration passed by a networked device model when opening an Ethernet II port. */
+export interface ModelNetworkPortSpec {
+  readonly interfaceId: string;
+  readonly mac?: Uint8Array;
+  readonly mtu?: number;
+  readonly segment?: string;
+}
+
+/** Link state mutation emitted by a device model for one opened L2 port. */
+export interface ModelNetworkLinkPatch {
+  readonly linkUp?: boolean;
+  readonly segment?: string;
+}
+
+/** Link state change pushed from the host to a networked device model. */
+export interface ModelNetworkLinkEvent {
+  readonly linkUp: boolean;
+  readonly segment?: string;
+}
+
+/** Synchronous Ethernet II L2 port exposed to networked device models (RFC 0036). */
+export interface ModelNetworkPort {
+  readonly mac: Uint8Array;
+  readonly mtu: number;
+  readonly linkUp: boolean;
+  sendFrame(frame: Uint8Array): boolean;
+  onFrame(listener: (frame: Uint8Array) => void): Disposable;
+  onLinkChange(listener: (event: ModelNetworkLinkEvent) => void): Disposable;
+  setLink(patch: ModelNetworkLinkPatch): void;
+  close(): void;
+}
+
+/** Host-optional Ethernet II L2 network bridge injected into `ModelContext.net`. */
+export interface ModelNetworkBridge {
+  openPort(spec: ModelNetworkPortSpec): ModelNetworkPort;
+}
+
 /**
  * Model context: the core device context without `props` and the legacy `topics` bridge.
  *
@@ -182,6 +219,7 @@ export type ModelContext<
   readonly props: Readonly<P>;
   readonly events: ModelEvents<E>;
   readonly physics?: ModelPhysicsBridge;
+  readonly net?: ModelNetworkBridge;
 };
 
 /** Live model instance returned by the entry factory. */

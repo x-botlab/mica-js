@@ -420,7 +420,7 @@ describe('Scene3D cosim device-level debugging', () => {
       document: fixture.document,
       placements: fixture.placements,
       registry: fixture.registry,
-      poseThrottleMs: 0,
+      telemetry: { poseThrottleMs: 0 },
     });
     cleanups.push(async () => {
       await client.dispose();
@@ -440,23 +440,23 @@ describe('Scene3D cosim device-level debugging', () => {
         expect(workerCount).toBe(3);
       }
 
-      const targets = client.debug.getTargets();
+      const targets = client.debug!.getTargets();
       expect(targets.map((target) => target.instanceId).sort()).toEqual(
         multiPartition ? [MCU1_ID, MCU2_ID].sort() : [MCU1_ID],
       );
 
-      let latestFrame: PhysicsWorldPoseFrame = client.initialFrame;
+      let latestFrame: PhysicsWorldPoseFrame = client.initialSnapshot.pose!;
       const poseSub = client.onDidPoseFrame((frame) => {
         latestFrame = frame;
       });
       cleanups.push(() => poseSub.dispose());
 
       const targetEvents: Array<readonly DebugTargetDescriptor[]> = [];
-      const targetSub = client.debug.onDidChangeTargets((next) => targetEvents.push(next));
+      const targetSub = client.debug!.onDidChangeTargets((next) => targetEvents.push(next));
       const stopEvents: DebugStopEvent[] = [];
-      const stopSub = client.debug.onDidStop((event) => stopEvents.push(event));
+      const stopSub = client.debug!.onDidStop((event) => stopEvents.push(event));
       const continueEvents: DebugContinueEvent[] = [];
-      const continueSub = client.debug.onDidContinue((event) => continueEvents.push(event));
+      const continueSub = client.debug!.onDidContinue((event) => continueEvents.push(event));
       cleanups.push(
         () => targetSub.dispose(),
         () => stopSub.dispose(),
@@ -465,29 +465,29 @@ describe('Scene3D cosim device-level debugging', () => {
 
       // Verify unknown target maps cleanly to debug/unknown-target over RPC
       await expect(
-        client.debug.getExecutionState('99999999-9999-4999-8999-999999999999'),
+        client.debug!.getExecutionState('99999999-9999-4999-8999-999999999999'),
       ).rejects.toSatisfy(
         (err: unknown) => err instanceof FusedRuntimeError && err.code === 'debug/unknown-target',
       );
 
       // Arm breakpoint on MCU1 at PC = 2, leave MCU2 running freely in multi-partition mode
-      const bpResults = await client.debug.setBreakpoints(MCU1_ID, [
+      const bpResults = await client.debug!.setBreakpoints(MCU1_ID, [
         { id: 'bp-2', address: 2, addressSpace: 'code' },
       ]);
       expect(bpResults).toHaveLength(1);
       expect(bpResults[0]?.verified).toBe(true);
 
       // While running, readRegisters is rejected with debug/unavailable-state while readMemory succeeds
-      await expect(client.debug.readRegisters(MCU1_ID)).rejects.toSatisfy(
+      await expect(client.debug!.readRegisters(MCU1_ID)).rejects.toSatisfy(
         (err: unknown) =>
           err instanceof FusedRuntimeError && err.code === 'debug/unavailable-state',
       );
-      const initialCode = await client.debug.readMemory(MCU1_ID, 'code', 0, 8);
+      const initialCode = await client.debug!.readMemory(MCU1_ID, 'code', 0, 8);
       expect(initialCode).toBeInstanceOf(Uint8Array);
       expect(Array.from(initialCode.slice(0, 4))).toEqual([0x10, 0x20, 0x11, 0x20]);
 
       const stoppedOnBp = waitForEvent(
-        client.debug.onDidStop,
+        client.debug!.onDidStop,
         (event) => event.instanceId === MCU1_ID && event.reason === 'breakpoint',
       );
       await client.resume();
@@ -495,91 +495,93 @@ describe('Scene3D cosim device-level debugging', () => {
       expect(bpEvent.pc).toBe(2);
       expect(bpEvent.hitBreakpointIds).toEqual(['bp-2']);
 
-      const chassisBodyIdx = client.bodyOrder.findIndex((b) => b.instanceId === CHASSIS_ID);
+      const chassisBodyIdx = client.physics!.bodyOrder.findIndex(
+        (b) => b.instanceId === CHASSIS_ID,
+      );
       expect(chassisBodyIdx).toBeGreaterThanOrEqual(0);
       const yAtBp = latestFrame.bodyPoses[chassisBodyIdx * 7 + 1]!;
       const timeAtBp = latestFrame.simTimeMs ?? 0;
       const mcu2RamAtBp = multiPartition
-        ? await client.debug.readMemory(MCU2_ID, 'ram', 0x2000_0000, 30)
+        ? await client.debug!.readMemory(MCU2_ID, 'ram', 0x2000_0000, 30)
         : undefined;
 
       // While MCU1 is halted at breakpoint, MuJoCo world & MCU2 keep advancing
       await waitForEvent(client.onDidPoseFrame, (frame) => (frame.simTimeMs ?? 0) >= timeAtBp + 10);
       expect(latestFrame.bodyPoses[chassisBodyIdx * 7 + 1]!).toBeLessThan(yAtBp);
 
-      const u1State = await client.debug.getExecutionState(MCU1_ID);
+      const u1State = await client.debug!.getExecutionState(MCU1_ID);
       expect(u1State.halted).toBe(true);
       expect(u1State.pc).toBe(2);
 
-      const u1Regs = await client.debug.readRegisters(MCU1_ID);
+      const u1Regs = await client.debug!.readRegisters(MCU1_ID);
       expect(u1Regs.pc).toBe(2);
       expect(u1Regs.r0).toBe(10);
 
-      const u1Ram = await client.debug.readMemory(MCU1_ID, 'ram', 0x2000_0000, 4);
+      const u1Ram = await client.debug!.readMemory(MCU1_ID, 'ram', 0x2000_0000, 4);
       expect(Array.from(u1Ram)).toEqual([1, 0, 0, 0]);
 
-      const u1Disasm = await client.debug.disassemble(MCU1_ID, 0, 2);
+      const u1Disasm = await client.debug!.disassemble(MCU1_ID, 0, 2);
       expect(u1Disasm).toHaveLength(2);
       expect(Array.from(u1Disasm[0]!.bytes)).toEqual([0x10, 0x20]);
 
       if (multiPartition) {
         const nonZeroCount = (buf: Uint8Array) => buf.filter((v) => v !== 0).length;
-        const mcu2RamLater = await client.debug.readMemory(MCU2_ID, 'ram', 0x2000_0000, 30);
+        const mcu2RamLater = await client.debug!.readMemory(MCU2_ID, 'ram', 0x2000_0000, 30);
         expect(nonZeroCount(mcu2RamLater)).toBeGreaterThan(nonZeroCount(mcu2RamAtBp!));
-        await expect(client.debug.readRegisters(MCU2_ID)).rejects.toSatisfy(
+        await expect(client.debug!.readRegisters(MCU2_ID)).rejects.toSatisfy(
           (err: unknown) =>
             err instanceof FusedRuntimeError && err.code === 'debug/unavailable-state',
         );
       }
 
       // stepInstruction while world is running advances MCU1 1 instruction
-      const stepRunning = await client.debug.stepInstruction(MCU1_ID);
+      const stepRunning = await client.debug!.stepInstruction(MCU1_ID);
       expect(stepRunning.outcome).toBe('stopped');
       if (stepRunning.outcome === 'stopped') {
         expect(stepRunning.stop.instanceId).toBe(MCU1_ID);
         expect(stepRunning.stop.reason).toBe('step');
         expect(stepRunning.stop.pc).toBe(4);
       }
-      expect((await client.debug.readRegisters(MCU1_ID)).r0).toBe(12);
+      expect((await client.debug!.readRegisters(MCU1_ID)).r0).toBe(12);
 
       // Pause world, then stepInstruction while paused: worker stepPump drives co-sim
       await client.pause();
       const timeBeforePausedStep = latestFrame.simTimeMs ?? 0;
-      const stepPaused = await client.debug.stepInstruction(MCU1_ID);
+      const stepPaused = await client.debug!.stepInstruction(MCU1_ID);
       expect(stepPaused.outcome).toBe('stopped');
       if (stepPaused.outcome === 'stopped') {
         expect(stepPaused.stop.instanceId).toBe(MCU1_ID);
         expect(stepPaused.stop.reason).toBe('step');
         expect(stepPaused.stop.pc).toBe(6);
       }
-      expect((await client.debug.readRegisters(MCU1_ID)).r0).toBe(14);
+      expect((await client.debug!.readRegisters(MCU1_ID)).r0).toBe(14);
       expect(latestFrame.simTimeMs ?? 0).toBeGreaterThan(timeBeforePausedStep);
 
       // Clear breakpoint, continue MCU1 and verify DebugContinueEvent
-      await client.debug.setBreakpoints(MCU1_ID, []);
+      await client.debug!.setBreakpoints(MCU1_ID, []);
       const continued = waitForEvent(
-        client.debug.onDidContinue,
+        client.debug!.onDidContinue,
         (event) => event.instanceId === MCU1_ID,
       );
-      await client.debug.continue(MCU1_ID);
+      await client.debug!.continue(MCU1_ID);
       const continueEvent = await continued;
       expect(continueEvent.instanceId).toBe(MCU1_ID);
-      expect((await client.debug.getExecutionState(MCU1_ID)).halted).toBe(false);
+      expect((await client.debug!.getExecutionState(MCU1_ID)).halted).toBe(false);
 
       // Chip-level reset halts MCU1 at PC=0 without resetting world time or MCU2
       const timeBeforeReset = latestFrame.simTimeMs ?? 0;
       const u2BeforeReset = multiPartition
-        ? await client.debug.readMemory(MCU2_ID, 'ram', 0x2000_0000, 30)
+        ? await client.debug!.readMemory(MCU2_ID, 'ram', 0x2000_0000, 30)
         : undefined;
-      const resetStop = await client.debug.reset(MCU1_ID, { halt: true });
+      const resetStop = await client.debug!.reset(MCU1_ID, { halt: true });
       expect(resetStop?.instanceId).toBe(MCU1_ID);
-      const resetState = await client.debug.getExecutionState(MCU1_ID);
+      const resetState = await client.debug!.getExecutionState(MCU1_ID);
       expect(resetState.halted).toBe(true);
       expect(resetState.pc).toBe(0);
-      expect((await client.debug.readRegisters(MCU1_ID)).r0).toBe(0);
+      expect((await client.debug!.readRegisters(MCU1_ID)).r0).toBe(0);
       expect(latestFrame.simTimeMs ?? 0).toBeGreaterThanOrEqual(timeBeforeReset);
       if (multiPartition) {
-        const u2AfterReset = await client.debug.readMemory(MCU2_ID, 'ram', 0x2000_0000, 30);
+        const u2AfterReset = await client.debug!.readMemory(MCU2_ID, 'ram', 0x2000_0000, 30);
         expect(u2AfterReset.filter((v) => v !== 0).length).toBeGreaterThanOrEqual(
           u2BeforeReset!.filter((v) => v !== 0).length,
         );

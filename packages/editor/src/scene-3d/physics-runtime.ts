@@ -5,7 +5,7 @@
  * pure-electrical `.scene3d` scenes never pull or initialize MuJoCo WASM.
  */
 import type { TimePs } from '@mica-js/core';
-import { DisposableStore } from '@mica-js/core/lifecycle';
+import { DisposableStore, Emitter } from '@mica-js/core/lifecycle';
 import type { DeviceRegistry } from '@mica-js/document/fused';
 import type { Scene3DDocument } from '@mica-js/document/scene-3d';
 import type {
@@ -110,7 +110,7 @@ export async function startScene3DPhysicsRun(
         : { simulationSeed: options.physics.simulationSeed }),
       ...(options.physics?.poseThrottleMs === undefined
         ? {}
-        : { poseThrottleMs: options.physics.poseThrottleMs }),
+        : { telemetry: { poseThrottleMs: options.physics.poseThrottleMs } }),
       ...(options.resolveResource === undefined
         ? {}
         : { resolveResource: options.resolveResource }),
@@ -168,10 +168,65 @@ export async function startScene3DPhysicsRun(
     }),
   );
 
-  if (options.onTimeLimitReached !== undefined) {
-    const onLimit = options.onTimeLimitReached;
-    disposables.add(client.onDidReachTimeLimit((event) => onLimit(event)));
+  const timeLimitEmitter = new Emitter<{
+    readonly nowPs: TimePs;
+    readonly maxVirtualTimePs: TimePs;
+  }>();
+  const pausedEmitter = new Emitter<boolean>();
+  let currentPaused = client.state.status === 'paused';
+  let notifiedTimeLimit = client.state.timeLimitReached;
+  const emitTimeLimit = (state: {
+    readonly simTimePs: TimePs;
+    readonly maxVirtualTimePs?: TimePs;
+    readonly timeLimitReached: boolean;
+  }) => {
+    if (state.timeLimitReached && state.maxVirtualTimePs !== undefined) {
+      timeLimitEmitter.fire({ nowPs: state.simTimePs, maxVirtualTimePs: state.maxVirtualTimePs });
+      options.onTimeLimitReached?.({
+        nowPs: state.simTimePs,
+        maxVirtualTimePs: state.maxVirtualTimePs,
+      });
+    }
+  };
+  if (notifiedTimeLimit) {
+    emitTimeLimit(client.state);
   }
+  disposables.add(timeLimitEmitter);
+  disposables.add(pausedEmitter);
+  disposables.add(
+    client.onDidStateChange((state) => {
+      const nextPaused = state.status === 'paused';
+      if (nextPaused !== currentPaused) {
+        currentPaused = nextPaused;
+        pausedEmitter.fire(nextPaused);
+      }
+      if (state.timeLimitReached && !notifiedTimeLimit) {
+        notifiedTimeLimit = true;
+        emitTimeLimit(state);
+      } else if (!state.timeLimitReached) {
+        notifiedTimeLimit = false;
+      }
+    }),
+  );
+
+  const onDidReachTimeLimit = (
+    listener: (event: { readonly nowPs: TimePs; readonly maxVirtualTimePs: TimePs }) => void,
+  ) => {
+    if (client.state.timeLimitReached && client.state.maxVirtualTimePs !== undefined) {
+      listener({
+        nowPs: client.state.simTimePs,
+        maxVirtualTimePs: client.state.maxVirtualTimePs,
+      });
+    }
+    return timeLimitEmitter.event(listener);
+  };
+
+  const reportAsyncFailure = (code: string, cause: unknown) => {
+    options.onDiagnostic?.({
+      code,
+      message: cause instanceof Error ? cause.message : String(cause),
+    });
+  };
 
   const checkpointState = async () => {
     if (deviceState === undefined) return;
@@ -198,25 +253,52 @@ export async function startScene3DPhysicsRun(
 
   return {
     getModel: (id) => client.getModel(id),
-    debug: client.debug,
-    bodyOrder: client.bodyOrder,
+    capabilities: client.capabilities,
+    ...(client.debug === undefined ? {} : { debug: client.debug }),
+    ...(client.physics?.bodyOrder === undefined ? {} : { bodyOrder: client.physics.bodyOrder }),
+    ...(client.initialSnapshot.pose === undefined
+      ? {}
+      : { initialFrame: client.initialSnapshot.pose }),
     maxVirtualTimePs,
+    get paused() {
+      return currentPaused;
+    },
+    onDidChangePaused: pausedEmitter.event,
     onDidPoseFrame: client.onDidPoseFrame,
-    onDidReachTimeLimit: client.onDidReachTimeLimit,
+    onDidReachTimeLimit,
     onDidElectricalSnapshot: client.onDidElectricalSnapshot,
     onDidSensorDebugSnapshot: client.onDidSensorDebugSnapshot,
-    applyExternalWrench: (wrench) => client.applyExternalWrench(wrench),
-    setDebugTelemetry: (enabled) => client.setDebugTelemetry(enabled),
-    setElectricalProbe: (enabled) => client.setElectricalProbe(enabled),
-    setSensorDebug: (request) => client.setSensorDebug(request),
+    onDidFault: client.onDidFault,
+    applyExternalWrench: (wrench) => {
+      void client
+        .applyExternalWrench(wrench)
+        .catch((err) => reportAsyncFailure('physics/wrench', err));
+    },
+    setDebugTelemetry: (enabled) => {
+      void client
+        .setTelemetry({ physicsDebug: enabled })
+        .catch((err) => reportAsyncFailure('physics/telemetry', err));
+    },
+    setElectricalProbe: (enabled) => {
+      void client
+        .setTelemetry({ electrical: enabled })
+        .catch((err) => reportAsyncFailure('physics/telemetry', err));
+    },
+    setSensorDebug: (request) => {
+      void client
+        .setTelemetry({ sensorDebug: request ?? null })
+        .catch((err) => reportAsyncFailure('physics/telemetry', err));
+    },
     async pause() {
       if (disposed) return;
       await client.pause();
       await checkpointState();
     },
     resume: () => client.resume(),
-    step: (steps) => client.step(steps),
-    setTimeScale: (scale) => client.setTimeScale(scale),
+    step: (steps = 1) => client.advance(steps, { emitTelemetry: true }).then(() => undefined),
+    setTimeScale: (scale) => {
+      void client.setTimeScale(scale).catch((err) => reportAsyncFailure('physics/time-scale', err));
+    },
     async reset() {
       if (disposed) return;
       await client.pause();
