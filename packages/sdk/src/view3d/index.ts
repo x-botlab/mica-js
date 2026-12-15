@@ -90,6 +90,36 @@ export {
   type Scene3DReplaySensorDebugSnapshot,
   type Scene3DReplayStimulus,
 } from './replay.js';
+export {
+  composeQuat,
+  deviationFromPath,
+  distanceMm,
+  distanceXZMm,
+  maxValue,
+  minValue,
+  normalizeQuat,
+  overshoot,
+  peakAbs,
+  quatFromEulerYxzDeg,
+  quatFromEulerYxzRad,
+  quatToEulerDeg,
+  quatToEulerRad,
+  settlingTime,
+  steadyStateError,
+  tiltAngleRad,
+  type QuatXyzw,
+  type Scene3DEulerAngles,
+  type Scene3DPathDeviation,
+  type Scene3DSamplePoint,
+  type Vec3,
+} from './math.js';
+export {
+  applyScene3DOverrides,
+  createScene3DOverrideError,
+  type Scene3DDisconnectSelector,
+  type Scene3DInitialPoseOverride,
+  type Scene3DTestOverrides,
+} from './overrides.js';
 export type { View3DDanglingEndpoint } from './registration.js';
 export { createView3DSession, View3DError } from './session.js';
 export type * from './types.js';

@@ -91,6 +91,7 @@ export interface Scene3DCoSimulation<R = HeadlessRuntime> {
   readonly runtime: R;
   readonly debug: IWorkbenchDebugService;
   readonly stepMs: number;
+  readonly simTimePs: TimePs;
   readonly world: PhysicsWorld;
   readonly bodyOrder: readonly Scene3DBodyRef[];
   readonly placements: ReadonlyMap<string, View3DPlacement>;
@@ -106,6 +107,7 @@ export interface Scene3DCoSimulation<R = HeadlessRuntime> {
   setElectricalProbe(enabled: boolean): void | Promise<void>;
   setSensorDebug(request: PhysicsSensorDebugRequest | undefined): void;
   readElectricalSnapshot(): Scene3DElectricalSnapshot;
+  refreshElectricalSnapshot(): Promise<Scene3DElectricalSnapshot>;
   step(forceTelemetry?: boolean): Promise<void>;
   resume(): Promise<void>;
   pause(): void;
@@ -468,6 +470,9 @@ export async function createScene3DCoSimulation<R extends ElectricalCoordinator>
       runtime,
       debug: parallel !== undefined ? parallel.debug : (runtime as HeadlessRuntime).debug,
       stepMs: config.stepMs,
+      get simTimePs() {
+        return timePs(nowPs);
+      },
       world,
       bodyOrder,
       placements,
@@ -508,6 +513,12 @@ export async function createScene3DCoSimulation<R extends ElectricalCoordinator>
         }
       },
       readElectricalSnapshot: buildElectricalSnapshot,
+      async refreshElectricalSnapshot() {
+        if (parallel !== undefined) {
+          await parallel.refreshPins();
+        }
+        return buildElectricalSnapshot();
+      },
       step,
       async resume() {
         if (maxVirtualTimePs === undefined) {
