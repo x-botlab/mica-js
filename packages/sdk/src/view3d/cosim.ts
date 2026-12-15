@@ -14,6 +14,7 @@ import type { DiskReader, DiskWriter, ResourceResolver } from '../fused/properti
 import {
   createHeadlessRuntime,
   type HeadlessRuntime,
+  type HeadlessRuntimeNetworkHooks,
   type HeadlessRuntimeOptions,
 } from '../fused/runtime.js';
 import {
@@ -85,12 +86,15 @@ export interface Scene3DCoSimulationOptions {
   readonly onDiagnostic?: HeadlessRuntimeOptions['onDiagnostic'];
   readonly batchExecution?: boolean;
   readonly isExternallyRunning?: (() => boolean) | undefined;
+  readonly network?: HeadlessRuntimeNetworkHooks;
 }
 
 export interface Scene3DCoSimulation<R = HeadlessRuntime> {
   readonly runtime: R;
   readonly debug: IWorkbenchDebugService;
   readonly stepMs: number;
+  readonly stepPs: TimePs;
+  readonly stepCount: number;
   readonly simTimePs: TimePs;
   readonly world: PhysicsWorld;
   readonly bodyOrder: readonly Scene3DBodyRef[];
@@ -108,6 +112,9 @@ export interface Scene3DCoSimulation<R = HeadlessRuntime> {
   setSensorDebug(request: PhysicsSensorDebugRequest | undefined): void;
   readElectricalSnapshot(): Scene3DElectricalSnapshot;
   refreshElectricalSnapshot(): Promise<Scene3DElectricalSnapshot>;
+  readSensorDebugSnapshot(
+    request: PhysicsSensorDebugRequest,
+  ): PhysicsSensorDebugSnapshot | undefined;
   step(forceTelemetry?: boolean): Promise<void>;
   resume(): Promise<void>;
   pause(): void;
@@ -324,6 +331,7 @@ export async function createScene3DCoSimulation<R extends ElectricalCoordinator>
         ...(options.isExternallyRunning === undefined
           ? {}
           : { isExternallyRunning: options.isExternallyRunning }),
+        ...(options.network === undefined ? {} : { network: options.network }),
         physics: {
           getBridge(instanceId) {
             const placement = placements.get(instanceId);
@@ -470,6 +478,10 @@ export async function createScene3DCoSimulation<R extends ElectricalCoordinator>
       runtime,
       debug: parallel !== undefined ? parallel.debug : (runtime as HeadlessRuntime).debug,
       stepMs: config.stepMs,
+      stepPs,
+      get stepCount() {
+        return stepIndex;
+      },
       get simTimePs() {
         return timePs(nowPs);
       },
@@ -518,6 +530,13 @@ export async function createScene3DCoSimulation<R extends ElectricalCoordinator>
           await parallel.refreshPins();
         }
         return buildElectricalSnapshot();
+      },
+      readSensorDebugSnapshot(request) {
+        if (world.snapshotSensorDebug === undefined) return undefined;
+        return {
+          ...world.snapshotSensorDebug(request),
+          simTimeMs: nowPs / 1e9,
+        };
       },
       step,
       async resume() {

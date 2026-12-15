@@ -37,6 +37,11 @@ export type {
   ModelInstance,
   ModelMagneticFieldSample,
   ModelModule,
+  ModelNetworkBridge,
+  ModelNetworkLinkEvent,
+  ModelNetworkLinkPatch,
+  ModelNetworkPort,
+  ModelNetworkPortSpec,
   ModelPhysicsBridge,
   ModelRayArraySample,
   ModelSampleRayHit,
@@ -159,6 +164,7 @@ export { resolveCompatibleDeviceLock, selectDeviceRelease } from './version-reso
 
 export type {
   HeadlessRuntime,
+  HeadlessRuntimeNetworkHooks,
   HeadlessRuntimeOptions,
   HeadlessRuntimePhysicsHooks,
   RuntimePinSample,

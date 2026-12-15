@@ -49,7 +49,12 @@ import {
 import type { BoardTrapEvent } from '@mica-js/simulator';
 import type { Disposable } from '@mica-js/core/lifecycle';
 import { ModelBinding, ModelDisconnectedError, ModelFault } from './models.js';
-import { MethodError, isMethodError, type ModelPhysicsBridge } from './model.js';
+import {
+  MethodError,
+  isMethodError,
+  type ModelNetworkBridge,
+  type ModelPhysicsBridge,
+} from './model.js';
 import type { RuntimeModelClient, RuntimeModelEvent } from './models.js';
 import { MICA_HOST_API_VERSION } from './package.js';
 import { prepareFusedSession } from './prepare.js';
@@ -71,6 +76,20 @@ export interface HeadlessRuntimePhysicsHooks {
   /** Resets the physics world synchronously during `runtime.reset()`. */
   reset?(): void;
   /** Releases physics resources during `runtime.dispose()`. */
+  dispose?(): void;
+}
+
+/** Synchronous L2 Ethernet II network hooks injected into `ModelContext.net` (RFC 0036). */
+export interface HeadlessRuntimeNetworkHooks {
+  /** Returns the per-instance network bridge injected into `ModelContext.net`. */
+  getBridge(instanceId: string): ModelNetworkBridge | undefined;
+  /** Delivers queued RX frames & link changes synchronously at each step boundary. */
+  deliverRx?(): void;
+  /** Flushes queued TX frames non-blockingly after each step settles. */
+  flushTx?(): void;
+  /** Resets L2 port state & rings during `runtime.reset()`. */
+  reset?(): void;
+  /** Releases network resources during `runtime.dispose()`. */
   dispose?(): void;
 }
 
@@ -106,6 +125,8 @@ export interface HeadlessRuntimeOptions {
   readonly batchExecution?: boolean;
   /** Synchronous lockstep physics world hooks for 3D co-simulation (RFC 0032). */
   readonly physics?: HeadlessRuntimePhysicsHooks;
+  /** Optional host-backed L2 Ethernet network hooks (RFC 0036). */
+  readonly network?: HeadlessRuntimeNetworkHooks;
   /**
    * Explicit simulator Wasm hot-shard & switched-bridge switch; omitted uses the board default.
    * Validated before preparation, forwarded to every board this session creates and kept across reset.
@@ -196,6 +217,7 @@ class Session {
         throw new Error(`Missing model manifest for "${instance.deviceId}"`);
       }
       const physics = hooks.physics?.getBridge(instance.instanceId);
+      const net = hooks.network?.getBridge(instance.instanceId);
       return new ModelBinding({
         instanceId: instance.instanceId,
         methods: definition.methods ?? {},
@@ -209,6 +231,7 @@ class Session {
         now: hooks.now,
         ...(hooks.observer === undefined ? {} : { observer: hooks.observer }),
         ...(physics === undefined ? {} : { physics }),
+        ...(net === undefined ? {} : { net }),
       });
     };
 
@@ -410,6 +433,7 @@ interface SessionHooks {
   readonly now: () => TimePs;
   readonly batchExecution?: boolean;
   readonly physics?: HeadlessRuntimePhysicsHooks;
+  readonly network?: HeadlessRuntimeNetworkHooks;
   readonly wasmShards?: boolean;
 }
 
@@ -419,6 +443,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
   readonly #maxVirtualTimePs: TimePs | undefined;
   readonly #batchExecution: boolean | undefined;
   readonly #physics: HeadlessRuntimePhysicsHooks | undefined;
+  readonly #network: HeadlessRuntimeNetworkHooks | undefined;
   readonly #wasmShards: boolean | undefined;
   readonly #isExternallyRunning: (() => boolean) | undefined;
   readonly #onModelEvent: ((event: RuntimeModelEvent) => void) | undefined;
@@ -464,6 +489,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     this.#maxVirtualTimePs = options.maxVirtualTimePs;
     this.#batchExecution = batchExecution;
     this.#physics = options.physics;
+    this.#network = options.network;
     this.#wasmShards = wasmShards;
     this.#isExternallyRunning = options.isExternallyRunning;
     this.#onModelEvent = options.onModelEvent;
@@ -682,6 +708,18 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         throw failure;
       }
     }
+    if (this.#network?.reset !== undefined) {
+      try {
+        this.#network.reset();
+      } catch (cause) {
+        const failure = new FusedRuntimeError(
+          'runtime/model-failed',
+          `Network reset failed: ${messageOf(cause)}`,
+        );
+        this.#fault(failure, true);
+        throw failure;
+      }
+    }
     const nextSession = this.#createSession();
     this.#mountSession(nextSession);
     this.#reinstallDebugConfig(nextSession);
@@ -777,6 +815,15 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         );
       }
     }
+    if (this.#network?.dispose !== undefined) {
+      try {
+        this.#network.dispose();
+      } catch (cause) {
+        problems.push(
+          diagnostic('runtime/model-failed', `Network cleanup failed: ${messageOf(cause)}`),
+        );
+      }
+    }
     const write = this.#writeDisk;
     if (saveDisks && write !== undefined) {
       const writes = [];
@@ -860,6 +907,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
         now: () => timePs(this.#session?.board.time ?? 0),
         ...(this.#batchExecution === undefined ? {} : { batchExecution: this.#batchExecution }),
         ...(this.#physics === undefined ? {} : { physics: this.#physics }),
+        ...(this.#network === undefined ? {} : { network: this.#network }),
         ...(this.#wasmShards === undefined ? {} : { wasmShards: this.#wasmShards }),
         ...(this.#onModelEvent === undefined ? {} : { observer: this.#onModelEvent }),
       });
@@ -916,6 +964,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
     this.#pendingTraps.length = 0;
     this.#modelInputAllowed = true;
     try {
+      this.#network?.deliverRx?.();
       session.board.runUntil(target);
       if (this.#physics !== undefined) {
         const elapsed = session.board.time - from;
@@ -929,6 +978,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
           };
           if (physics.deferFeedback === undefined) {
             sync();
+            this.#network?.flushTx?.();
           } else {
             physics.deferFeedback(() =>
               this.#schedule(() => {
@@ -942,6 +992,7 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
                 this.#modelInputAllowed = true;
                 try {
                   sync();
+                  this.#network?.flushTx?.();
                 } catch (cause) {
                   throw this.#faultFrom(cause);
                 } finally {
@@ -950,7 +1001,11 @@ class HeadlessRuntimeImpl implements HeadlessRuntime {
               }),
             );
           }
+        } else {
+          this.#network?.flushTx?.();
         }
+      } else {
+        this.#network?.flushTx?.();
       }
     } catch (cause) {
       this.#pendingTraps.length = 0;
