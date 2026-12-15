@@ -77,7 +77,7 @@ export function createWebSocketRpcPort(socket: WebSocketLike): RpcPort {
 }
 
 export interface WebSocketBackendOptions {
-  /** Backend identifier shown by the workbench, e.g. `'mica-bedrock'`. */
+  /** Backend identifier shown by the workbench, e.g. `'remote-ws'`. */
   readonly id?: string;
   /** WebSocket endpoint URL, e.g. `'ws://127.0.0.1:9420'`. */
   readonly url: string;
@@ -146,11 +146,10 @@ function openSocket(
 }
 
 /**
- * Creates a `Scene3DBackend` that connects to a native out-of-process backend (such as
- * `mica-bedrock`) over WebSocket + CBOR.
+ * Creates a `Scene3DBackend` that connects to a remote simulation backend over WebSocket + CBOR.
  */
 export function createWebSocketBackend(options: WebSocketBackendOptions): Scene3DBackend {
-  const id = options.id ?? 'mica-bedrock';
+  const id = options.id ?? 'remote-ws';
   const connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
   const autoResume = options.autoResume ?? true;
 
