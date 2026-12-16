@@ -1,3 +1,6 @@
+/**
+ * @deprecated `@mica-js/testing/scene-3d` is frozen and superseded by `@zerobitlab/test` (`zerobit test`).
+ */
 export {
   Scene3DTestbenchError,
   createScene3DTestbench,

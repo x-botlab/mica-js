@@ -1,5 +1,7 @@
 # @mica-js/testing
 
+> **状态说明（`@deprecated`）**：本包已冻结新特性演进并进入退场归档阶段，仅保留用于既有集成兼容。新的 3D 硬件与固件自动化测试请使用 `@zerobitlab/test` 与 `@zerobitlab/cli`（`zerobit test` / `zerobit show-replay`）。
+
 面向 Mica 电路（`.sch`）与 3D 联仿场景（`.scene3d`）的无头自动化测试框架，与测试运行器无关（可搭配 Vitest 或 `node:test` 使用）。
 
 ## 核心能力
