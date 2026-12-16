@@ -1,5 +1,14 @@
 # @mica-js/sdk
 
+## 0.24.1
+
+### Patch Changes
+
+- Updated dependencies [281879f]
+  - @mica-js/document@0.11.1
+  - @mica-js/simulator@2.22.1
+  - @mica-js/widget@0.7.1
+
 ## 0.24.0
 
 ### Minor Changes
