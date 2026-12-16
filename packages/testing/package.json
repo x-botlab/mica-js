@@ -89,7 +89,7 @@
     "vite": "catalog:"
   },
   "peerDependencies": {
-    "@mica-js/editor": "^0.22.0",
+    "@mica-js/editor": "^0.22.1",
     "@mica-js/physics-mujoco": "^0.3.0",
     "vitest": "^5.0.0"
   },

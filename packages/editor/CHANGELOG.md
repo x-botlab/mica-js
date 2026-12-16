@@ -1,5 +1,11 @@
 # @mica-js/editor
 
+## 0.22.1
+
+### Patch Changes
+
+- ded4b11: feat(editor): add `chrome` options (`simulationControls`, `replayTimeline`, `stats`) to `Scene3DWorkbenchOptions` for custom workbench hosts
+
 ## 0.22.0
 
 ### Minor Changes
