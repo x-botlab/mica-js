@@ -71,7 +71,12 @@ vi.mock('react-dom/client', () => ({
   }),
 }));
 
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { RenderScene } from './render-scene';
+import { Scene3DToolbar } from './toolbar';
+import { Scene3DBottomBars } from './viewport-overlays';
+import { ContributionRegistry } from '../workbench/contributions/registry';
 import { createScene3DWorkbench } from './workbench';
 import type { BackendFault, Scene3DBackend, Scene3DBackendRunInput, Scene3DRun } from './types';
 
@@ -1915,5 +1920,128 @@ describe('Scene3DWorkbench regression suite', () => {
     expect(JSON.parse(wb.save()).editor).toEqual(nextEditor);
     expect(wb.getState().canUndo).toBe(false);
     sub.dispose();
+  });
+
+  it('allows hiding floating simulation controls and stats via chrome options', () => {
+    const viewRef = { current: null };
+    const noop = () => {};
+    const emptyRegistry = new ContributionRegistry({} as never, {});
+    const emptyContext = {} as never;
+
+    const defaultToolbarHtml = renderToStaticMarkup(
+      createElement(Scene3DToolbar, {
+        viewRef,
+        running: false,
+        busy: false,
+        followCamera: false,
+        placing: false,
+        paused: false,
+        timeLimit: undefined,
+        timeScale: 1,
+        muted: false,
+        hasStartRun: true,
+        hasTimeControls: false,
+        hasAudio: false,
+        hasWrench: false,
+        hasElectricalProbe: false,
+        tool: 'select',
+        runTool: 'select',
+        moveSnap: true,
+        pathToolKind: 'magnetic',
+        extraItems: [],
+        registry: emptyRegistry,
+        context: emptyContext,
+        onStart: noop,
+        onStop: noop,
+        onRestart: noop,
+        onPause: noop,
+        onResume: noop,
+        onStep: noop,
+        onSetTimeScale: noop,
+        onSetMuted: noop,
+        onSetTool: noop,
+        onSetRunTool: noop,
+        onToggleMoveSnap: noop,
+        onSetPathToolKind: noop,
+        onReportError: noop,
+      }),
+    );
+    expect(defaultToolbarHtml).toContain('mica-scene3d-simulation');
+    expect(defaultToolbarHtml).toContain('mica-scene3d-tools');
+
+    const hiddenToolbarHtml = renderToStaticMarkup(
+      createElement(Scene3DToolbar, {
+        viewRef,
+        running: false,
+        busy: false,
+        followCamera: false,
+        placing: false,
+        paused: false,
+        timeLimit: undefined,
+        timeScale: 1,
+        muted: false,
+        hasStartRun: true,
+        hasTimeControls: false,
+        hasAudio: false,
+        hasWrench: false,
+        hasElectricalProbe: false,
+        showSimulationControls: false,
+        tool: 'select',
+        runTool: 'select',
+        moveSnap: true,
+        pathToolKind: 'magnetic',
+        extraItems: [],
+        registry: emptyRegistry,
+        context: emptyContext,
+        onStart: noop,
+        onStop: noop,
+        onRestart: noop,
+        onPause: noop,
+        onResume: noop,
+        onStep: noop,
+        onSetTimeScale: noop,
+        onSetMuted: noop,
+        onSetTool: noop,
+        onSetRunTool: noop,
+        onToggleMoveSnap: noop,
+        onSetPathToolKind: noop,
+        onReportError: noop,
+      }),
+    );
+    expect(hiddenToolbarHtml).not.toContain('mica-scene3d-simulation');
+    expect(hiddenToolbarHtml).toContain('mica-scene3d-tools');
+
+    const defaultBottomHtml = renderToStaticMarkup(
+      createElement(Scene3DBottomBars, {
+        fps: 60,
+        speedText: '1.00×',
+        simTimeMs: 120,
+        running: true,
+        paused: false,
+        followCamera: false,
+        onSetView: noop,
+        onFit: noop,
+        onToggleFollow: noop,
+      }),
+    );
+    expect(defaultBottomHtml).toContain('mica-scene3d-stats');
+    expect(defaultBottomHtml).toContain('mica-scene3d-camera');
+
+    const hiddenBottomHtml = renderToStaticMarkup(
+      createElement(Scene3DBottomBars, {
+        fps: 60,
+        speedText: '1.00×',
+        simTimeMs: 120,
+        running: true,
+        paused: false,
+        followCamera: false,
+        showStats: false,
+        onSetView: noop,
+        onFit: noop,
+        onToggleFollow: noop,
+      }),
+    );
+    expect(hiddenBottomHtml).not.toContain('mica-scene3d-stats');
+    expect(hiddenBottomHtml).toContain('mica-scene3d-camera');
   });
 });

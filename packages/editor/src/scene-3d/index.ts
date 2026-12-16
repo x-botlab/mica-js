@@ -78,6 +78,7 @@ export type {
   Scene3DTool,
   Scene3DWaypointPoint,
   Scene3DWorkbench,
+  Scene3DWorkbenchChromeOptions,
   Scene3DWorkbenchContributions,
   Scene3DWorkbenchExtensionContext,
   Scene3DWorkbenchOptions,
