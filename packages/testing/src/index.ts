@@ -1,3 +1,6 @@
+/**
+ * @deprecated `@mica-js/testing` is frozen and superseded by `@zerobitlab/test` (`zerobit test`).
+ */
 export { createTestbench, bindTestbenchDevices, TestbenchError } from './testbench';
 export type { EventSelector, Testbench, TestbenchOptions } from './testbench';
 export { ps, ns, us, ms, seconds } from './time';

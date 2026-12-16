@@ -1,7 +1,7 @@
 {
   "name": "@mica-js/testing",
   "version": "0.2.0",
-  "description": "Runner-independent testbenches for Mica device simulation",
+  "description": "[Deprecated] Frozen testbench package; superseded by @zerobitlab/test and @zerobitlab/cli",
   "license": "MIT",
   "repository": {
     "type": "git",

@@ -28,23 +28,23 @@ pnpm --filter @mica-js/playground dev
 
 ## 仓库结构与包一览
 
-| 目录 / 包                                            | 说明                                                           |
-| ---------------------------------------------------- | -------------------------------------------------------------- |
-| [`@mica-js/editor`](packages/editor)                 | 3D 联仿工作台（主入口 `@mica-js/editor/scene-3d`）与旧 2D 入口 |
-| [`@mica-js/backend`](packages/backend)               | 引擎无关多后端协议、统一客户端与 WebSocket / Stdio CBOR 传输   |
-| [`@mica-js/physics-mujoco`](packages/physics-mujoco) | 浏览器 MuJoCo WASM 3D 物理与电气协同仿真后端                   |
-| [`@mica-js/simulator`](packages/simulator)           | 同步电气网络与器件行为仿真运行时                               |
-| [`@mica-js/sdk`](packages/sdk)                       | 统一器件 / View3D 作者 API 与 `mica` 构建 CLI                  |
-| [`@mica-js/testing`](packages/testing)               | 无头电路与 3D 场景测试框架（`mitest` CLI 与 Vite 插件）        |
-| [`@mica-js/document`](packages/document)             | `.scene3d`、`.sch`、`.cnv`、统一器件清单与网表纯数据契约       |
-| [`@mica-js/ddl`](packages/ddl)                       | 浏览器兼容的 Mica DDL 编译与 TypeScript 类型生成前端           |
-| [`@mica-js/device-model`](packages/device-model)     | 器件 IR 定义、校验器与类型化 Builder                           |
-| [`@mica-js/compiler`](packages/compiler)             | 已校验器件 IR 的 JavaScript 编译器                             |
-| [`@mica-js/core`](packages/core)                     | 虚拟时间 `TimePs`、双向 RPC、日志与生命周期基础设施            |
-| [`@mica-js/sandbox`](packages/sandbox)               | 通用 JavaScript Worker 隔离沙箱                                |
-| [`@mica-js/widget`](packages/widget)                 | `@deprecated` 已冻结的旧版 2D Widget 契约与运行时              |
-| [`@mica-js/conformance`](packages/conformance)       | 私有 workspace 规范符合性用例执行器                            |
-| [`apps/playground`](apps/playground)                 | 本地交互式工作台示例应用                                       |
+| 目录 / 包                                            | 说明                                                            |
+| ---------------------------------------------------- | --------------------------------------------------------------- |
+| [`@mica-js/editor`](packages/editor)                 | 3D 联仿工作台（主入口 `@mica-js/editor/scene-3d`）与旧 2D 入口  |
+| [`@mica-js/backend`](packages/backend)               | 引擎无关多后端协议、统一客户端与 WebSocket / Stdio CBOR 传输    |
+| [`@mica-js/physics-mujoco`](packages/physics-mujoco) | 浏览器 MuJoCo WASM 3D 物理与电气协同仿真后端                    |
+| [`@mica-js/simulator`](packages/simulator)           | 同步电气网络与器件行为仿真运行时                                |
+| [`@mica-js/sdk`](packages/sdk)                       | 统一器件 / View3D 作者 API 与 `mica` 构建 CLI                   |
+| [`@mica-js/testing`](packages/testing)               | `@deprecated` 已冻结的旧版测试框架（请使用 `@zerobitlab/test`） |
+| [`@mica-js/document`](packages/document)             | `.scene3d`、`.sch`、`.cnv`、统一器件清单与网表纯数据契约        |
+| [`@mica-js/ddl`](packages/ddl)                       | 浏览器兼容的 Mica DDL 编译与 TypeScript 类型生成前端            |
+| [`@mica-js/device-model`](packages/device-model)     | 器件 IR 定义、校验器与类型化 Builder                            |
+| [`@mica-js/compiler`](packages/compiler)             | 已校验器件 IR 的 JavaScript 编译器                              |
+| [`@mica-js/core`](packages/core)                     | 虚拟时间 `TimePs`、双向 RPC、日志与生命周期基础设施             |
+| [`@mica-js/sandbox`](packages/sandbox)               | 通用 JavaScript Worker 隔离沙箱                                 |
+| [`@mica-js/widget`](packages/widget)                 | `@deprecated` 已冻结的旧版 2D Widget 契约与运行时               |
+| [`@mica-js/conformance`](packages/conformance)       | 私有 workspace 规范符合性用例执行器                             |
+| [`apps/playground`](apps/playground)                 | 本地交互式工作台示例应用                                        |
 
 ## 文档
 
