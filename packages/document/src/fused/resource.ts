@@ -13,14 +13,7 @@ import type {
   ResourceReference,
 } from './types/property';
 import { deviceDataPathProblem, packagePathProblem } from './rules';
-import {
-  forbidUnknownFields,
-  hasOwn,
-  isRecord,
-  readIntegerField,
-  readStringField,
-  report,
-} from './read';
+import { hasOwn, isRecord, readIntegerField, readStringField, report } from './read';
 
 const RESOURCE_MODES = ['asset', 'package'] as const;
 
@@ -89,7 +82,6 @@ function readDeviceDataReference(
   path: readonly string[],
   diagnostics: FusedDiagnostic[],
 ): DeviceDataReference | undefined {
-  forbidUnknownFields(value, ['mode', 'path'], path, diagnostics);
   const referencePath = readStringField(value, 'path', path, diagnostics, true, {
     nonEmpty: true,
   });
@@ -109,12 +101,6 @@ function readProjectReference(
   path: readonly string[],
   diagnostics: FusedDiagnostic[],
 ): ProgramProjectReference | undefined {
-  forbidUnknownFields(
-    value,
-    ['mode', 'projectId', 'name', 'addressSpace', 'loadAddress'],
-    path,
-    diagnostics,
-  );
   const projectId = readStringField(value, 'projectId', path, diagnostics, true, {
     nonEmpty: true,
   });
@@ -133,13 +119,6 @@ function readResourceReference(
   diagnostics: FusedDiagnostic[],
 ): ResourceReference | FirmwareFileReference | undefined {
   const hasOverrides = hasOwn(value, 'addressSpace') || hasOwn(value, 'loadAddress');
-  const fields = mode === 'asset' ? ['assetId', 'name', 'mode'] : ['src', 'mode'];
-  forbidUnknownFields(
-    value,
-    hasOverrides ? [...fields, 'addressSpace', 'loadAddress'] : fields,
-    path,
-    diagnostics,
-  );
   if (mode === 'asset') {
     const assetId = readStringField(value, 'assetId', path, diagnostics, true, { nonEmpty: true });
     const name = readStringField(value, 'name', path, diagnostics, true, { nonEmpty: true });

@@ -117,8 +117,6 @@ describe('parseUnifiedManifest', () => {
 
   it.each([
     { loader: 'filesystem', addressSpaces: { code: { start: 0, size: 8 } } },
-    { loader: 'filesystem', maxFiles: 10 },
-    { loader: 'filesystem', entry: 'main.py' },
     { loader: 'filesystem', templates: ['duplicate', 'duplicate'] },
     {
       loader: 'memory',
@@ -154,7 +152,6 @@ describe('parseUnifiedManifest', () => {
   });
 
   it.each([
-    { access: 'read-write' },
     { format: 'ntfs' },
     { format: 'fat32' },
     { format: 'fat32', maxBytes: 37_748_736 - 512 },
@@ -192,27 +189,97 @@ describe('parseUnifiedManifest', () => {
     expect(pointersOf(error)).toEqual(['/version']);
   });
 
-  it('rejects an unknown root field', () => {
-    const error = parseError(manifest({ geometry: {} }));
-
-    expect(codesOf(error)).toEqual(['schema/unknown-field']);
-    expect(pointersOf(error)).toEqual(['/geometry']);
-  });
-
-  it('rejects an unsupported entry mapping', () => {
-    const error = parseError(
-      manifest({ entries: { view3d: 'views/3d/index.js', view2d: 'x.js' } }),
+  it('ignores and omits unknown fields across manifest sections', () => {
+    const value = parseUnifiedManifest(
+      manifest({
+        geometry: { future: true },
+        entries: { view3d: 'views/3d/index.js', view2d: 'x.js' },
+        pins: { a1: { label: '1', footprint: '4' } },
+        model: {
+          entry: 'model.js',
+          props: {},
+          types: {
+            Payload: {
+              type: 'object',
+              properties: { flag: { type: 'boolean', note: 'ignored' } },
+              extraMeta: 1,
+            },
+          },
+          methods: { read: { params: { type: 'null' }, returns: { ref: 'Payload' }, doc: 'x' } },
+        },
+        view2d: {
+          geometry: 'views/2d/geometry.json',
+          futureFlag: true,
+        },
+        view: {
+          monitor: { title: 'M', entry: 'views/index.html', badge: 'beta' },
+        },
+        properties: {
+          eepromImage: {
+            type: 'binary',
+            access: 'read-write',
+            nullable: true,
+            default: { mode: 'package', src: 'assets/eeprom.bin', extraRef: 1 },
+          },
+          romDisk: {
+            type: 'disk',
+            access: 'read-write',
+            format: 'raw',
+            maxBytes: 4096,
+          },
+          text: { type: 'string', maxBytes: 16 },
+          mode: {
+            type: 'enum',
+            options: [{ value: 'a', label: 'A', hint: 'first' }],
+          },
+          program: {
+            type: 'program',
+            loader: 'memory',
+            formats: ['bin'],
+            addressSpaces: { code: { start: 0, size: 64, bank: 0 } },
+            defaults: { addressSpace: 'code', loadAddress: 0, extraDefault: true },
+          },
+        },
+      }),
     );
 
-    expect(codesOf(error)).toEqual(['schema/unknown-field']);
-    expect(pointersOf(error)).toEqual(['/entries/view2d']);
-  });
-
-  it('rejects an unknown model field', () => {
-    const error = parseError(manifest({ model: { entry: 'model.js', props: {} } }));
-
-    expect(codesOf(error)).toEqual(['schema/unknown-field']);
-    expect(pointersOf(error)).toEqual(['/model/props']);
+    expect('geometry' in value).toBe(false);
+    expect(value.entries).toEqual({ view3d: 'views/3d/index.js' });
+    expect(value.pins?.['a1']).toEqual({ label: '1' });
+    expect(value.model?.methods?.['read']).toEqual({
+      params: { type: 'null' },
+      returns: { ref: 'Payload' },
+    });
+    expect(value.model?.types?.['Payload']).toEqual({
+      type: 'object',
+      properties: { flag: { type: 'boolean' } },
+    });
+    expect(value.view2d).toEqual({ geometry: 'views/2d/geometry.json' });
+    expect(value.view?.['monitor']).toEqual({ title: 'M', entry: 'views/index.html' });
+    expect(value.properties?.['eepromImage']).toEqual({
+      type: 'binary',
+      nullable: true,
+      default: { mode: 'package', src: 'assets/eeprom.bin' },
+    });
+    expect('access' in (value.properties?.['eepromImage'] ?? {})).toBe(false);
+    expect(value.properties?.['romDisk']).toEqual({
+      type: 'disk',
+      format: 'raw',
+      maxBytes: 4096,
+    });
+    expect('access' in (value.properties?.['romDisk'] ?? {})).toBe(false);
+    expect(value.properties?.['text']).toEqual({ type: 'string' });
+    expect(value.properties?.['mode']).toEqual({
+      type: 'enum',
+      options: [{ value: 'a', label: 'A' }],
+    });
+    expect(value.properties?.['program']).toEqual({
+      type: 'program',
+      loader: 'memory',
+      formats: ['bin'],
+      addressSpaces: { code: { start: 0, size: 64 } },
+      defaults: { addressSpace: 'code', loadAddress: 0 },
+    });
   });
 
   it('rejects an entry outside the package root', () => {
@@ -241,15 +308,6 @@ describe('parseUnifiedManifest', () => {
 
     expect(codesOf(error)).toEqual(['package/invalid-manifest']);
     expect(pointersOf(error)).toEqual(['/model']);
-  });
-
-  it('rejects a pin declaration with an unknown field', () => {
-    const error = parseError(
-      manifest({ pins: { a1: { label: '1', footprint: '4' } }, model: { entry: 'model.js' } }),
-    );
-
-    expect(codesOf(error)).toEqual(['schema/unknown-field']);
-    expect(pointersOf(error)).toEqual(['/pins/a1/footprint']);
   });
 
   it('rejects a pin id that is not a legal model pin name', () => {
@@ -332,13 +390,6 @@ describe('parseUnifiedManifest', () => {
 
     expect(codesOf(error)).toEqual(['package/invalid-manifest']);
     expect(pointersOf(error)).toEqual(['/properties/debounceSamples/default']);
-  });
-
-  it('rejects a constraint that belongs to another property type', () => {
-    const error = parseError(manifest({ properties: { text: { type: 'string', maxBytes: 16 } } }));
-
-    expect(codesOf(error)).toEqual(['schema/unknown-field']);
-    expect(pointersOf(error)).toEqual(['/properties/text/maxBytes']);
   });
 
   it('rejects a declared file default that is not a package resource', () => {
@@ -705,10 +756,7 @@ describe('parseUnifiedManifest', () => {
         },
       }),
     );
-    expect(codesOf(missingCap)).toEqual(['schema/unknown-field', 'schema/missing-field']);
-    expect(pointersOf(missingCap)).toEqual([
-      '/model/debug/unknown',
-      '/model/debug/capabilities/disassembly',
-    ]);
+    expect(codesOf(missingCap)).toEqual(['schema/missing-field']);
+    expect(pointersOf(missingCap)).toEqual(['/model/debug/capabilities/disassembly']);
   });
 });

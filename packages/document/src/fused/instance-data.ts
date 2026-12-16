@@ -1,5 +1,5 @@
 import type { FusedDiagnostic } from './diagnostics';
-import { forbidUnknownFields, isRecord, readStringField, report } from './read';
+import { isRecord, readStringField, report } from './read';
 import { readPropertyValue } from './resource';
 import { deviceIdProblem, integrityProblem, isMemberKey, isSemVer } from './rules';
 import type { DeviceDependency } from './types/document';
@@ -36,7 +36,6 @@ export function readDependencies(
       failed = true;
       continue;
     }
-    forbidUnknownFields(raw, ['version', 'integrity'], dependencyPath, diagnostics);
     const version = readStringField(raw, 'version', dependencyPath, diagnostics, true, {
       nonEmpty: true,
     });

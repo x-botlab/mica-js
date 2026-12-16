@@ -5,7 +5,6 @@ import type { Geometry2D, PinGeometry2D, Point2D, Rect2D } from './types/geometr
 import { extensionProblem, isPinId, packagePathProblem } from './rules';
 import {
   deepFreeze,
-  forbidUnknownFields,
   hasErrors,
   hasOwn,
   isRecord,
@@ -46,12 +45,6 @@ export function readGeometry2D(
     report(diagnostics, 'schema/invalid-type', 'Geometry must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(
-    value,
-    ['sizing', 'bounds', 'bodyBounds', 'bodyImage', 'pins', 'designator'],
-    path,
-    diagnostics,
-  );
 
   const sizing = readSizing(value, path, diagnostics);
   const bounds = readRect2D(
@@ -192,7 +185,6 @@ function readPinGeometry(
     report(diagnostics, 'schema/invalid-type', 'Pin geometry must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(value, ['position', 'outward', 'label'], path, diagnostics);
 
   const position = readPoint2D(
     readObjectField(value, 'position', path, diagnostics),
@@ -220,7 +212,6 @@ function readPinGeometry(
       report(diagnostics, 'schema/invalid-type', 'Field "label" must be an object.', labelPath);
       return undefined;
     }
-    forbidUnknownFields(rawLabel, ['position', 'visible'], labelPath, diagnostics);
     const labelPosition = readPoint2D(
       readObjectField(rawLabel, 'position', labelPath, diagnostics),
       [...labelPath, 'position'],
@@ -247,7 +238,6 @@ function readRect2D(
   if (value === undefined) {
     return undefined;
   }
-  forbidUnknownFields(value, ['x', 'y', 'width', 'height'], path, diagnostics);
   const x = readNumberField(value, 'x', path, diagnostics);
   const y = readNumberField(value, 'y', path, diagnostics);
   const width = readNumberField(value, 'width', path, diagnostics);
@@ -281,7 +271,6 @@ export function readPoint2D(
     report(diagnostics, 'schema/invalid-type', 'Point must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(value, ['x', 'y'], path, diagnostics);
   const x = readNumberField(value, 'x', path, diagnostics);
   const y = readNumberField(value, 'y', path, diagnostics);
   return x === undefined || y === undefined ? undefined : { x, y };

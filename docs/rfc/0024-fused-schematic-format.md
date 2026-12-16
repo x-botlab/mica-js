@@ -27,7 +27,7 @@
 | `references`   | array   | 是   | 连接端的理想对地电压参考及可选内置符号       |
 | `display`      | object  | 否   | 运行展示配置                                 |
 
-- 文件是 UTF-8 JSON 单对象，拒绝重复 JSON 键、未知结构字段和非有限数值。
+- 文件是 UTF-8 JSON 单对象，拒绝重复 JSON 键和非有限数值，忽略未知结构字段。
 - 宿主维护文档身份、`.sch` 存储位置及同级 `deviceData/` 目录；编辑器接收文档数据，文档内实例使用独立稳定 ID。
 - 与 `.sch` 文件同级的 `deviceData/` 目录用于存放该文档的器件数据文件，按需存在且仅包含普通文件；路径采用区分大小写的目录根相对 POSIX 路径，拒绝空路径、前导 `/`、空段、`.`、`..`、反斜杠及规范化后越界的路径。
 - 实例、节点、导线、标签、参考源的 ID 为全篇唯一的 UUID v4；位号与网名独立保存。
@@ -228,7 +228,7 @@ interface FusedDocument {
 | 诊断码                                                   | 条件                                                                     |
 | -------------------------------------------------------- | ------------------------------------------------------------------------ |
 | `schema/unsupported-version`                             | 版本不是 `2`                                                             |
-| `schema/unknown-field`、`schema/invalid-value`           | 字段、数值或结构非法，符号、旋转、电压、内嵌网名与偏移或器件数据引用非法 |
+| `schema/invalid-value`                                   | 字段、数值或结构非法，符号、旋转、电压、内嵌网名与偏移或器件数据引用非法 |
 | `document/duplicate-id`、`document/duplicate-designator` | ID 或已保存位号冲突                                                      |
 | `document/unlocked-device`                               | 实例未在依赖表锁定                                                       |
 | `document/invalid-view-layout`                           | 视图布局字段非法、视图 ID 重复或未在所属器件声明                         |

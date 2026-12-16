@@ -81,20 +81,19 @@ describe('module scene document', () => {
       ok: true,
       diagnostics: [],
     });
-    expect(
-      openScene3D({
-        ...example,
-        connections: [
-          {
-            ...first,
-            from: { ...first.from, pin: 'GND' },
-          },
-        ],
-      }),
-    ).toMatchObject({
-      ok: false,
-      diagnostics: [{ code: 'schema/unknown-field', pointer: '/connections/0/from/pin' }],
+    const withPin = openScene3D({
+      ...example,
+      connections: [
+        {
+          ...first,
+          from: { ...first.from, pin: 'GND' },
+        },
+      ],
     });
+    expect(withPin).toMatchObject({ ok: true, diagnostics: [] });
+    if (withPin.ok) {
+      expect('pin' in withPin.document.connections[0]!.from).toBe(false);
+    }
   });
 
   it('reads manual wire waypoints and rejects invalid point shapes', () => {
@@ -846,13 +845,11 @@ describe('module scene document', () => {
     ).toMatchObject({
       ok: false,
       diagnostics: [
-        { code: 'schema/unknown-field', pointer: '/editor/unknownField' },
         { code: 'schema/invalid-value', pointer: '/editor/camera/positionMm' },
         { code: 'schema/invalid-value', pointer: '/editor/screens/0/floatingBounds/width' },
         { code: 'schema/invalid-value', pointer: '/editor/screens/1/filterOverride' },
         { code: 'schema/invalid-value', pointer: '/editor/screens/1' },
         { code: 'schema/invalid-value', pointer: '/editor/cameraPreview/mode' },
-        { code: 'schema/unknown-field', pointer: '/editor/debugLayers/nope' },
       ],
     });
 
@@ -944,5 +941,43 @@ describe('module scene document', () => {
     expect(inserted.ok).toBe(true);
     expect(session.document.editor?.camera).toEqual(editorAfter.camera);
     expect(session.document.editor?.debugLayers).toEqual({ contacts: false });
+  });
+
+  it('ignores and omits unknown fields across scene-3d structures', () => {
+    const opened = openScene3D({
+      ...example,
+      futureRoot: { enabled: true },
+      physics: {
+        accuracy: 'precise',
+        futurePhysics: 1,
+        ground: { enabled: true, futureGround: true },
+      },
+      connections: example.connections.map((wire) => ({
+        ...wire,
+        futureWire: 'ignored',
+        from: { ...wire.from, futureEndpoint: 1 },
+      })),
+      editor: {
+        unknownField: 1,
+        camera: {
+          mode: 'top',
+          targetMm: [0, 0, 0],
+          orthoHeightMm: 320,
+          futureCam: true,
+        },
+        debugLayers: { contacts: false, nope: true },
+      },
+    });
+
+    expect(opened).toMatchObject({ ok: true, diagnostics: [] });
+    if (!opened.ok) return;
+    expect('futureRoot' in opened.document).toBe(false);
+    expect(opened.document.physics).toEqual({ accuracy: 'precise', ground: { enabled: true } });
+    expect('futureWire' in opened.document.connections[0]!).toBe(false);
+    expect('futureEndpoint' in opened.document.connections[0]!.from).toBe(false);
+    expect(opened.document.editor).toEqual({
+      camera: { mode: 'top', targetMm: [0, 0, 0], orthoHeightMm: 320 },
+      debugLayers: { contacts: false },
+    });
   });
 });

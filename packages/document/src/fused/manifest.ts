@@ -37,7 +37,6 @@ import {
 import { readTypeDeclarations, readValueType } from './value-type';
 import {
   deepFreeze,
-  forbidUnknownFields,
   hasErrors,
   hasOwn,
   isRecord,
@@ -49,64 +48,6 @@ import {
   readStringField,
   report,
 } from './read';
-
-const DEVICE_ROOT_FIELDS = [
-  'publisher',
-  'name',
-  'version',
-  'description',
-  'license',
-  'engines',
-  'displayName',
-  'icon',
-  'designatorPrefix',
-  'entries',
-  'properties',
-  'pins',
-  'model',
-  'view2d',
-  'view',
-] as const;
-
-/**
- * Package-manager fields are tolerated because a device manifest is also a published
- * `package.json`; they never override a device field.
- */
-const PACKAGE_MANAGER_FIELDS = [
-  '$schema',
-  'author',
-  'bugs',
-  'bundleDependencies',
-  'bundledDependencies',
-  'contributors',
-  'cpu',
-  'dependencies',
-  'devDependencies',
-  'directories',
-  'exports',
-  'files',
-  'funding',
-  'homepage',
-  'imports',
-  'keywords',
-  'main',
-  'man',
-  'module',
-  'optionalDependencies',
-  'os',
-  'packageManager',
-  'peerDependencies',
-  'peerDependenciesMeta',
-  'private',
-  'publishConfig',
-  'repository',
-  'scripts',
-  'sideEffects',
-  'type',
-  'types',
-  'typings',
-  'workspaces',
-] as const;
 
 /**
  * Parses a unified device manifest (RFC 0020).
@@ -136,7 +77,6 @@ function readManifest(
     report(diagnostics, 'json/not-object', 'Manifest must be a JSON object.', []);
     return undefined;
   }
-  forbidUnknownFields(value, [...DEVICE_ROOT_FIELDS, ...PACKAGE_MANAGER_FIELDS], [], diagnostics);
 
   const publisher = readIdentity(value, 'publisher', diagnostics);
   const name = readIdentity(value, 'name', diagnostics);
@@ -319,7 +259,6 @@ function readEntries(
     report(diagnostics, 'schema/invalid-type', 'Field "entries" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(value, ['view3d'], path, diagnostics);
   const view3d = hasOwn(value, 'view3d')
     ? readPackageFilePath(value, 'view3d', path, diagnostics, ['.js'], 'package/invalid-path')
     : undefined;
@@ -360,7 +299,6 @@ function readPins(
       failed = true;
       continue;
     }
-    forbidUnknownFields(raw, ['label', 'description'], pinPath, diagnostics);
     const label = readStringField(raw, 'label', pinPath, diagnostics, false, { nonEmpty: true });
     const description = readStringField(raw, 'description', pinPath, diagnostics, false, {
       nonEmpty: true,
@@ -392,12 +330,6 @@ function readModel(
     report(diagnostics, 'schema/invalid-type', 'Field "model" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(
-    value,
-    ['entry', 'kind', 'types', 'methods', 'events', 'debug'],
-    path,
-    diagnostics,
-  );
   const entry = readPackageFilePath(
     value,
     'entry',
@@ -481,22 +413,6 @@ function readModelDebug(
     report(diagnostics, 'schema/invalid-type', 'Field "debug" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(
-    value,
-    [
-      'kind',
-      'architecture',
-      'chip',
-      'programProperty',
-      'endianness',
-      'addressBits',
-      'addressSpaces',
-      'exceptionFilters',
-      'capabilities',
-    ],
-    path,
-    diagnostics,
-  );
 
   let failed = false;
   const rawKind = readStringField(value, 'kind', path, diagnostics, true, { nonEmpty: true });
@@ -678,7 +594,6 @@ function readDebugAddressSpaces(
       failed = true;
       continue;
     }
-    forbidUnknownFields(raw, ['id', 'title', 'start', 'size', 'default'], spacePath, diagnostics);
 
     const id = readStringField(raw, 'id', spacePath, diagnostics, true, { nonEmpty: true });
     let idOk = id !== undefined;
@@ -810,7 +725,6 @@ function readDebugExceptionFilters(
       failed = true;
       continue;
     }
-    forbidUnknownFields(raw, ['id', 'title', 'default'], filterPath, diagnostics);
 
     const id = readStringField(raw, 'id', filterPath, diagnostics, true, { nonEmpty: true });
     let idOk = id !== undefined;
@@ -862,12 +776,6 @@ function readDebugCapabilities(
   if (raw === undefined) {
     return undefined;
   }
-  forbidUnknownFields(
-    raw,
-    ['breakpoints', 'stepInstruction', 'exceptionBreakpoints', 'disassembly'],
-    path,
-    diagnostics,
-  );
   const breakpoints = readBooleanField(raw, 'breakpoints', path, diagnostics, true);
   const stepInstruction = readBooleanField(raw, 'stepInstruction', path, diagnostics, true);
   const exceptionBreakpoints = readBooleanField(
@@ -931,7 +839,6 @@ function readMethods(
       failed = true;
       continue;
     }
-    forbidUnknownFields(raw, ['params', 'returns'], methodPath, diagnostics);
     const params = readRequiredValueType(raw, 'params', methodPath, diagnostics, declared);
     const returns = readRequiredValueType(raw, 'returns', methodPath, diagnostics, declared);
     if (params === undefined || returns === undefined) {
@@ -1002,7 +909,6 @@ function readView2d(
     report(diagnostics, 'schema/invalid-type', 'Field "view2d" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(value, ['geometry', 'entry'], path, diagnostics);
 
   let geometry: Geometry2D | string | undefined;
   if (!hasOwn(value, 'geometry')) {
@@ -1077,7 +983,6 @@ function readHtmlView(
     report(diagnostics, 'schema/invalid-type', 'HTML view declaration must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(value, ['title', 'entry', 'defaultLocation', 'icon'], path, diagnostics);
   const title = readStringField(value, 'title', path, diagnostics, true, { nonEmpty: true });
   const entry = readPackageFilePath(
     value,

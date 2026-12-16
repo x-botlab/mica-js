@@ -72,11 +72,98 @@ describe('parseFusedDocument', () => {
     expect(pointersOf(error)).toEqual(['/version']);
   });
 
-  it('rejects an unknown root field', () => {
-    const error = parseError(documentValue({ sheet: {} }));
+  it('ignores and omits unknown document, nested structure, and reference fields', () => {
+    const value = parseFusedDocument(
+      documentValue({
+        sheet: { title: 'ignored' },
+        dependencies: {
+          'example:button': {
+            version: '1.0.0',
+            integrity: `sha256:${'a'.repeat(64)}`,
+            resolved: 'https://example.com/button.tgz',
+          },
+        },
+        instances: [
+          instance({
+            notes: 'ignored',
+            placement: { x: 0, y: 0, rotation: 0, scale: 1 },
+            display: { body: true, shadow: false },
+            properties: {
+              firmware: { mode: 'project', projectId: 'p', src: 'main.bin', extra: true },
+              icon: { mode: 'package', src: 'assets/icon.png', mime: 'image/png' },
+              rom: { mode: 'deviceData', path: 'demo.rom', assetId: 'asset' },
+            },
+          }),
+        ],
+        nodes: [{ id: NODE_ID, kind: 'junction', x: 1, y: 2, layer: 'top' }],
+        wires: [
+          {
+            id: '44444444-4444-4444-8444-444444444444',
+            from: { kind: 'pin', instance: INSTANCE_ID, pin: 'a1', side: 'left' },
+            to: { kind: 'node', node: NODE_ID, port: 0 },
+            bends: [],
+            color: '#000',
+          },
+        ],
+        labels: [
+          {
+            id: '55555555-5555-4555-8555-555555555555',
+            target: { kind: 'node', node: NODE_ID },
+            name: 'CLK',
+            fontSize: 12,
+          },
+        ],
+        references: [
+          {
+            id: '66666666-6666-4666-8666-666666666666',
+            target: { kind: 'node', node: NODE_ID },
+            voltage: 5,
+            symbol: 'power',
+            label: { name: 'VCC', hidden: false },
+            style: 'arrow',
+          },
+        ],
+        display: { body: true, designators: false, grid: true },
+      }),
+    );
 
-    expect(codesOf(error)).toEqual(['schema/unknown-field']);
-    expect(pointersOf(error)).toEqual(['/sheet']);
+    expect('sheet' in value).toBe(false);
+    expect(value.dependencies['example:button']).toEqual({
+      version: '1.0.0',
+      integrity: `sha256:${'a'.repeat(64)}`,
+    });
+    expect(value.instances[0]).toEqual({
+      id: INSTANCE_ID,
+      device: 'example:button',
+      designator: 'S1',
+      placement: { x: 0, y: 0, rotation: 0 },
+      display: { body: true },
+      properties: {
+        firmware: { mode: 'project', projectId: 'p' },
+        icon: { mode: 'package', src: 'assets/icon.png' },
+        rom: { mode: 'deviceData', path: 'demo.rom' },
+      },
+    });
+    expect(value.nodes[0]).toEqual({ id: NODE_ID, kind: 'junction', x: 1, y: 2 });
+    expect(value.wires[0]).toEqual({
+      id: '44444444-4444-4444-8444-444444444444',
+      from: { kind: 'pin', instance: INSTANCE_ID, pin: 'a1' },
+      to: { kind: 'node', node: NODE_ID },
+      bends: [],
+    });
+    expect(value.labels[0]).toEqual({
+      id: '55555555-5555-4555-8555-555555555555',
+      target: { kind: 'node', node: NODE_ID },
+      name: 'CLK',
+    });
+    expect(value.references[0]).toEqual({
+      id: '66666666-6666-4666-8666-666666666666',
+      target: { kind: 'node', node: NODE_ID },
+      voltage: 5,
+      symbol: 'power',
+      label: { name: 'VCC' },
+    });
+    expect(value.display).toEqual({ body: true, designators: false });
   });
 
   it('preserves the independent device-local designator position', () => {
@@ -294,21 +381,6 @@ describe('parseFusedDocument', () => {
     expect(pointersOf(error)).toEqual(['/dependencies/button']);
   });
 
-  it('rejects a project firmware reference that also carries a path', () => {
-    const error = parseError(
-      documentValue({
-        instances: [
-          instance({
-            properties: { firmware: { mode: 'project', projectId: 'p', src: 'main.bin' } },
-          }),
-        ],
-      }),
-    );
-
-    expect(codesOf(error)).toEqual(['schema/unknown-field']);
-    expect(pointersOf(error)).toEqual(['/instances/0/properties/firmware/src']);
-  });
-
   it('rejects an unknown resource mode', () => {
     const error = parseError(
       documentValue({
@@ -361,23 +433,6 @@ describe('parseFusedDocument', () => {
       expect(pointersOf(error)).toEqual(['/instances/0/properties/rom/path']);
     },
   );
-
-  it('rejects a deviceData reference that carries an extra field', () => {
-    const error = parseError(
-      documentValue({
-        instances: [
-          instance({
-            properties: {
-              rom: { mode: 'deviceData', path: 'demo.rom', assetId: 'asset' },
-            },
-          }),
-        ],
-      }),
-    );
-
-    expect(codesOf(error)).toEqual(['schema/unknown-field']);
-    expect(pointersOf(error)).toEqual(['/instances/0/properties/rom/assetId']);
-  });
 
   it('rejects a package resource that escapes the package root', () => {
     const error = parseError(
