@@ -108,10 +108,31 @@ describe('parseGeometry2D', () => {
     expect(pointersOf(error)).toEqual(['/bodyImage']);
   });
 
-  it('rejects an unknown geometry field', () => {
-    const error = parseError(geometry({ rotation: 90 }), PINS);
+  it('ignores and omits unknown geometry fields', () => {
+    const value = parseGeometry2D(
+      geometry({
+        rotation: 90,
+        bounds: { x: -1, y: -1, width: 8, height: 8, margin: 1 },
+        pins: {
+          a1: {
+            position: { x: -0.5, y: 1, z: 0 },
+            outward: { x: -1, y: 0 },
+            label: { position: { x: -0.8, y: 0.5 }, visible: true, align: 'left' },
+            shape: 'circle',
+          },
+        },
+        designator: { x: 0, y: -1, align: 'center' },
+      }),
+      ['a1'],
+    );
 
-    expect(codesOf(error)).toEqual(['schema/unknown-field']);
-    expect(pointersOf(error)).toEqual(['/rotation']);
+    expect('rotation' in value).toBe(false);
+    expect(value.bounds).toEqual({ x: -1, y: -1, width: 8, height: 8 });
+    expect(value.pins['a1']).toEqual({
+      position: { x: -0.5, y: 1 },
+      outward: { x: -1, y: 0 },
+      label: { position: { x: -0.8, y: 0.5 }, visible: true },
+    });
+    expect(value.designator).toEqual({ x: 0, y: -1 });
   });
 });

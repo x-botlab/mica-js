@@ -4,7 +4,6 @@ import { readViewLayout } from '../fused/document';
 import { readDependencies, readProperties } from '../fused/instance-data';
 import {
   deepFreeze,
-  forbidUnknownFields,
   hasOwn,
   isRecord,
   parseJsonInput,
@@ -85,12 +84,6 @@ export function openScene3D(input: unknown, bodies?: Scene3DBodyRegistry): Scene
     return { ok: false, diagnostics };
   }
 
-  forbidUnknownFields(
-    value,
-    ['version', 'physics', 'dependencies', 'instances', 'mounts', 'connections', 'paths', 'editor'],
-    [],
-    diagnostics,
-  );
   const physicsDiagnostics: Scene3DDiagnostic[] = [];
   const physics = hasOwn(value, 'physics')
     ? readPhysicsField(value['physics'], ['physics'], diagnostics, physicsDiagnostics)
@@ -174,12 +167,6 @@ function readInstance(
   path: Path,
   diagnostics: FusedDiagnostic[],
 ): Scene3DInstance | undefined {
-  forbidUnknownFields(
-    value,
-    ['id', 'device', 'name', 'properties', 'pose', 'viewLayout'],
-    path,
-    diagnostics,
-  );
   const id = readStringField(value, 'id', path, diagnostics, true, { nonEmpty: true });
   const device = readStringField(value, 'device', path, diagnostics, true, { nonEmpty: true });
   const name = readStringField(value, 'name', path, diagnostics, false);
@@ -210,13 +197,11 @@ function readMount(
   path: Path,
   diagnostics: FusedDiagnostic[],
 ): Scene3DMount | undefined {
-  forbidUnknownFields(value, ['child', 'parent', 'localPose'], path, diagnostics);
   const child = readStringField(value, 'child', path, diagnostics, true, { nonEmpty: true });
   const target = readObjectField(value, 'parent', path, diagnostics);
   const localPose = readPoseField(value, 'localPose', path, diagnostics);
   if (target === undefined) return undefined;
   const targetPath = [...path, 'parent'];
-  forbidUnknownFields(target, ['instance', 'body'], targetPath, diagnostics);
   const instance = readStringField(target, 'instance', targetPath, diagnostics, true, {
     nonEmpty: true,
   });
@@ -230,7 +215,6 @@ function readConnection(
   path: Path,
   diagnostics: FusedDiagnostic[],
 ): Scene3DConnection | undefined {
-  forbidUnknownFields(value, ['id', 'from', 'to', 'color', 'waypoints'], path, diagnostics);
   const id = readStringField(value, 'id', path, diagnostics, true, { nonEmpty: true });
   if (id !== undefined && !isUuidV4(id)) {
     report(diagnostics, 'schema/invalid-value', 'Connection ID must be a UUID v4.', [
@@ -283,7 +267,6 @@ function readWaypoints(
       report(diagnostics, 'schema/invalid-value', 'Expected a waypoint object.', itemPath);
       return;
     }
-    forbidUnknownFields(item, ['positionMm'], itemPath, diagnostics);
     const position = readArrayField(item, 'positionMm', itemPath, diagnostics);
     const [x, y, z] = position ?? [];
     if (position?.length !== 3 || !finite(x) || !finite(y) || !finite(z)) {
@@ -307,7 +290,6 @@ function readContactField(
   const endpoint = readObjectField(value, key, path, diagnostics);
   if (endpoint === undefined) return undefined;
   const endpointPath = [...path, key];
-  forbidUnknownFields(endpoint, ['instance', 'connector', 'contact'], endpointPath, diagnostics);
   const instance = readStringField(endpoint, 'instance', endpointPath, diagnostics, true, {
     nonEmpty: true,
   });
@@ -331,7 +313,6 @@ function readPoseField(
   const pose = readObjectField(value, key, path, diagnostics);
   if (pose === undefined) return undefined;
   const posePath = [...path, key];
-  forbidUnknownFields(pose, ['positionMm', 'orientation'], posePath, diagnostics);
   const position = readArrayField(pose, 'positionMm', posePath, diagnostics);
   const rotation = readArrayField(pose, 'orientation', posePath, diagnostics);
   const [px, py, pz] = position ?? [];
@@ -374,20 +355,6 @@ function readPhysicsField(
     reportPhysics(path, 'Physics configuration must be an object.');
     return undefined;
   }
-  forbidUnknownFields(
-    raw,
-    [
-      'accuracy',
-      'gravityMmS2',
-      'stepMs',
-      'substeps',
-      'ground',
-      'geoOrigin',
-      'earthMagneticFieldUt',
-    ],
-    path,
-    diagnostics,
-  );
 
   let accuracy: Scene3DPhysicsConfig['accuracy'];
   if (hasOwn(raw, 'accuracy')) {
@@ -444,12 +411,6 @@ function readPhysicsField(
     } else if (!isRecord(groundRaw)) {
       reportPhysics(groundPath, 'Physics ground must be a boolean or an object.');
     } else {
-      forbidUnknownFields(
-        groundRaw,
-        ['enabled', 'yMm', 'friction', 'restitution', 'texture'],
-        groundPath,
-        diagnostics,
-      );
       let enabled: boolean | undefined;
       if (hasOwn(groundRaw, 'enabled')) {
         if (typeof groundRaw['enabled'] !== 'boolean') {
@@ -506,12 +467,6 @@ function readPhysicsField(
         if (!isRecord(texRaw)) {
           reportPhysics(texPath, 'Ground texture must be an object.');
         } else {
-          forbidUnknownFields(
-            texRaw,
-            ['assetId', 'name', 'src', 'sizeMm', 'repeat'],
-            texPath,
-            diagnostics,
-          );
           const hasAssetId = hasOwn(texRaw, 'assetId');
           const hasSrc = hasOwn(texRaw, 'src');
           let assetId: string | undefined;
@@ -605,7 +560,6 @@ function readPhysicsField(
     if (!isRecord(geoRaw)) {
       reportPhysics(geoPath, 'Geo origin must be an object.');
     } else {
-      forbidUnknownFields(geoRaw, ['latDeg', 'lonDeg', 'altM', 'headingDeg'], geoPath, diagnostics);
       const lat = geoRaw['latDeg'];
       const lon = geoRaw['lonDeg'];
       let valid = true;
@@ -776,26 +730,6 @@ function readScenePath(
   path: Path,
   diagnostics: FusedDiagnostic[],
 ): Scene3DPath | undefined {
-  forbidUnknownFields(
-    value,
-    [
-      'id',
-      'name',
-      'kind',
-      'pointsMm',
-      'closed',
-      'smooth',
-      'sampledPointsMm',
-      'widthMm',
-      'heightMm',
-      'thicknessMm',
-      'color',
-      'reflectance',
-      'magnetic',
-    ],
-    path,
-    diagnostics,
-  );
   const id = readStringField(value, 'id', path, diagnostics, true, { nonEmpty: true });
   const name = hasOwn(value, 'name')
     ? readStringField(value, 'name', path, diagnostics, false, { nonEmpty: true })
@@ -859,7 +793,6 @@ function readScenePath(
     const magPath = [...path, 'magnetic'];
     const magRaw = readObjectField(value, 'magnetic', path, diagnostics);
     if (magRaw !== undefined) {
-      forbidUnknownFields(magRaw, ['channel', 'currentA'], magPath, diagnostics);
       const channel = hasOwn(magRaw, 'channel')
         ? readStringField(magRaw, 'channel', magPath, diagnostics, false, { nonEmpty: true })
         : undefined;
@@ -953,7 +886,6 @@ function readFloatingBoundsField(
     report(diagnostics, 'schema/invalid-type', 'Field "floatingBounds" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(raw, ['x', 'y', 'width', 'height'], path, diagnostics);
   const x = readNumberField(raw, 'x', path, diagnostics);
   const y = readNumberField(raw, 'y', path, diagnostics);
   const width = readNumberField(raw, 'width', path, diagnostics);
@@ -989,12 +921,6 @@ function readEditorCamera(
     report(diagnostics, 'schema/invalid-type', 'Field "camera" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(
-    raw,
-    ['mode', 'targetMm', 'positionMm', 'orthoHeightMm', 'follow'],
-    path,
-    diagnostics,
-  );
   const modeRaw = readStringField(raw, 'mode', path, diagnostics, true, { nonEmpty: true });
   let mode: Scene3DEditorCameraMode | undefined;
   if (modeRaw !== undefined) {
@@ -1055,12 +981,6 @@ function readEditorScreenLayout(
   path: Path,
   diagnostics: FusedDiagnostic[],
 ): Scene3DScreenLayout | undefined {
-  forbidUnknownFields(
-    raw,
-    ['instance', 'screen', 'location', 'height', 'collapsed', 'floatingBounds', 'filterOverride'],
-    path,
-    diagnostics,
-  );
   const instance = readStringField(raw, 'instance', path, diagnostics, true, { nonEmpty: true });
   const screen = readStringField(raw, 'screen', path, diagnostics, true, { nonEmpty: true });
   const locationRaw = readStringField(raw, 'location', path, diagnostics, true, { nonEmpty: true });
@@ -1154,7 +1074,6 @@ function readEditorCameraPreview(
     report(diagnostics, 'schema/invalid-type', 'Field "cameraPreview" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(raw, ['enabled', 'mode', 'camera'], path, diagnostics);
   const enabled = readRequiredBooleanField(raw, 'enabled', path, diagnostics, true);
   const modeRaw = hasOwn(raw, 'mode')
     ? readStringField(raw, 'mode', path, diagnostics, false, { nonEmpty: true })
@@ -1175,7 +1094,6 @@ function readEditorCameraPreview(
     const camPath = [...path, 'camera'];
     const camRaw = readObjectField(raw, 'camera', path, diagnostics);
     if (camRaw !== undefined) {
-      forbidUnknownFields(camRaw, ['instance', 'id'], camPath, diagnostics);
       const instance = readStringField(camRaw, 'instance', camPath, diagnostics, true, {
         nonEmpty: true,
       });
@@ -1202,7 +1120,6 @@ function readEditorDebugLayers(
     report(diagnostics, 'schema/invalid-type', 'Field "debugLayers" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(raw, DEBUG_LAYER_KEYS, path, diagnostics);
   const result: Record<string, boolean> = {};
   for (const key of DEBUG_LAYER_KEYS) {
     const value = readBooleanField(raw, key, path, diagnostics);
@@ -1220,12 +1137,6 @@ function readEditorState(
     report(diagnostics, 'schema/invalid-type', 'Field "editor" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(
-    raw,
-    ['camera', 'screens', 'cameraPreview', 'debugLayers'],
-    path,
-    diagnostics,
-  );
   const camera = hasOwn(raw, 'camera')
     ? readEditorCamera(raw['camera'], [...path, 'camera'], diagnostics)
     : undefined;

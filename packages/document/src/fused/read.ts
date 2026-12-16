@@ -17,19 +17,6 @@ export function hasErrors(diagnostics: readonly FusedDiagnostic[]): boolean {
   return diagnostics.some((diagnostic) => diagnostic.severity === 'error');
 }
 
-export function forbidUnknownFields(
-  value: Record<string, unknown>,
-  allowed: readonly string[],
-  path: readonly string[],
-  diagnostics: FusedDiagnostic[],
-): void {
-  for (const key of Object.keys(value)) {
-    if (!allowed.includes(key)) {
-      report(diagnostics, 'schema/unknown-field', `Unknown field "${key}".`, [...path, key]);
-    }
-  }
-}
-
 export interface JsonInput {
   readonly ok: boolean;
   readonly value: unknown;

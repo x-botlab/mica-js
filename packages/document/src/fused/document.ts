@@ -22,7 +22,6 @@ import type {
 import { deviceIdProblem } from './rules';
 import {
   deepFreeze,
-  forbidUnknownFields,
   hasErrors,
   hasOwn,
   isRecord,
@@ -35,17 +34,6 @@ import {
   readStringField,
   report,
 } from './read';
-
-const DOCUMENT_FIELDS = [
-  'version',
-  'dependencies',
-  'instances',
-  'nodes',
-  'wires',
-  'labels',
-  'references',
-  'display',
-] as const;
 
 interface Collected<T> {
   readonly items: readonly { readonly value: T; readonly path: readonly string[] }[];
@@ -77,7 +65,6 @@ function readDocument(value: unknown, diagnostics: FusedDiagnostic[]): FusedDocu
     report(diagnostics, 'json/not-object', 'Fused schematic must be a JSON object.', []);
     return undefined;
   }
-  forbidUnknownFields(value, DOCUMENT_FIELDS, [], diagnostics);
 
   const version = readVersion(value, diagnostics);
   const dependencies = readDependencies(
@@ -217,21 +204,6 @@ function readInstance(
     report(diagnostics, 'schema/invalid-type', 'Instance must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(
-    raw,
-    [
-      'id',
-      'device',
-      'designator',
-      'designatorOffset',
-      'placement',
-      'properties',
-      'display',
-      'viewLayout',
-    ],
-    path,
-    diagnostics,
-  );
   const id = readUuid(raw, 'id', path, diagnostics);
   const device = readStringField(raw, 'device', path, diagnostics, true, { nonEmpty: true });
   const deviceProblem = device === undefined ? undefined : deviceIdProblem(device);
@@ -300,7 +272,6 @@ function readPlacement(
     report(diagnostics, 'schema/invalid-type', 'Placement must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(raw, ['x', 'y', 'rotation', 'width', 'height'], path, diagnostics);
   const x = readNumberField(raw, 'x', path, diagnostics);
   const y = readNumberField(raw, 'y', path, diagnostics);
   const rotation = readNumberField(raw, 'rotation', path, diagnostics);
@@ -353,7 +324,6 @@ function readInstanceDisplay(
     report(diagnostics, 'schema/invalid-type', 'Field "display" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(raw, ['body'], path, diagnostics);
   const body = readBooleanField(raw, 'body', path, diagnostics, false);
   if (hasOwn(raw, 'body') && body === undefined) {
     return undefined;
@@ -370,7 +340,6 @@ function readDisplay(
     report(diagnostics, 'schema/invalid-type', 'Field "display" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(raw, ['body', 'designators'], path, diagnostics);
   const body = readBooleanField(raw, 'body', path, diagnostics, false);
   const designators = readBooleanField(raw, 'designators', path, diagnostics, false);
   if (
@@ -394,7 +363,6 @@ export function readViewLayout(
     report(diagnostics, 'schema/invalid-type', 'Field "viewLayout" must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(raw, ['properties', 'views'], path, diagnostics);
   const propertiesPath = [...path, 'properties'];
   const rawProperties = readObjectField(raw, 'properties', path, diagnostics);
   const properties =
@@ -439,7 +407,6 @@ function readSidebarLayout(
   path: readonly string[],
   diagnostics: FusedDiagnostic[],
 ): SidebarViewLayout | undefined {
-  forbidUnknownFields(raw, ['height', 'collapsed'], path, diagnostics);
   const height = readNumberField(raw, 'height', path, diagnostics);
   const collapsed = readBooleanField(raw, 'collapsed', path, diagnostics);
   let failed = false;
@@ -467,12 +434,6 @@ function readHtmlViewLayout(
     report(diagnostics, 'schema/invalid-type', 'HTML view layout must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(
-    raw,
-    ['viewId', 'location', 'height', 'collapsed', 'floatingBounds'],
-    path,
-    diagnostics,
-  );
   const viewId = readStringField(raw, 'viewId', path, diagnostics, true, { nonEmpty: true });
   const location = readStringField(raw, 'location', path, diagnostics, true, { nonEmpty: true });
   let failed = false;
@@ -514,7 +475,6 @@ function readHtmlViewLayout(
       );
       failed = true;
     } else {
-      forbidUnknownFields(rawBounds, ['x', 'y', 'width', 'height'], boundsPath, diagnostics);
       const x = readNumberField(rawBounds, 'x', boundsPath, diagnostics);
       const y = readNumberField(rawBounds, 'y', boundsPath, diagnostics);
       const width = readNumberField(rawBounds, 'width', boundsPath, diagnostics);
@@ -571,7 +531,6 @@ function readNode(
     report(diagnostics, 'schema/invalid-type', 'Node must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(raw, ['id', 'kind', 'x', 'y'], path, diagnostics);
   const id = readUuid(raw, 'id', path, diagnostics);
   const kind = readStringField(raw, 'kind', path, diagnostics, true, { nonEmpty: true });
   const x = readNumberField(raw, 'x', path, diagnostics);
@@ -602,7 +561,6 @@ function readWire(
     report(diagnostics, 'schema/invalid-type', 'Wire must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(raw, ['id', 'from', 'to', 'bends'], path, diagnostics);
   const id = readUuid(raw, 'id', path, diagnostics);
   const from = hasOwn(raw, 'from')
     ? readEndpoint(raw['from'], [...path, 'from'], diagnostics)
@@ -641,13 +599,11 @@ function readEndpoint(
   }
   const kind = readStringField(raw, 'kind', path, diagnostics, true, { nonEmpty: true });
   if (kind === 'pin') {
-    forbidUnknownFields(raw, ['kind', 'instance', 'pin'], path, diagnostics);
     const instance = readStringField(raw, 'instance', path, diagnostics, true, { nonEmpty: true });
     const pin = readStringField(raw, 'pin', path, diagnostics, true, { nonEmpty: true });
     return instance === undefined || pin === undefined ? undefined : { kind: 'pin', instance, pin };
   }
   if (kind === 'node') {
-    forbidUnknownFields(raw, ['kind', 'node'], path, diagnostics);
     const node = readStringField(raw, 'node', path, diagnostics, true, { nonEmpty: true });
     return node === undefined ? undefined : { kind: 'node', node };
   }
@@ -669,7 +625,6 @@ function readLabel(
     report(diagnostics, 'schema/invalid-type', 'Net label must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(raw, ['id', 'target', 'name', 'offset'], path, diagnostics);
   const id = readUuid(raw, 'id', path, diagnostics);
   const target = hasOwn(raw, 'target')
     ? readEndpoint(raw['target'], [...path, 'target'], diagnostics)
@@ -704,12 +659,6 @@ function readReference(
     report(diagnostics, 'schema/invalid-type', 'Voltage reference must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(
-    raw,
-    ['id', 'target', 'voltage', 'symbol', 'rotation', 'label'],
-    path,
-    diagnostics,
-  );
   const id = readUuid(raw, 'id', path, diagnostics);
   const target = hasOwn(raw, 'target')
     ? readEndpoint(raw['target'], [...path, 'target'], diagnostics)
@@ -758,7 +707,6 @@ function readReference(
         report(diagnostics, 'schema/invalid-type', 'Field "label" must be an object.', labelPath);
         failed = true;
       } else {
-        forbidUnknownFields(rawLabel, ['name', 'offset'], labelPath, diagnostics);
         const name = readStringField(rawLabel, 'name', labelPath, diagnostics, true, {
           nonEmpty: true,
         });

@@ -13,7 +13,6 @@ import type {
 import type { PropertyValue } from './types/property';
 import { isExtensionFilter, isMemberKey, normalizeColor, packagePathProblem } from './rules';
 import {
-  forbidUnknownFields,
   hasOwn,
   isRecord,
   readArrayField,
@@ -38,22 +37,6 @@ const PROPERTY_TYPES: readonly DevicePropertyType[] = [
   'firmware',
   'program',
 ];
-
-const COMMON_FIELDS = ['type', 'title', 'description', 'default', 'nullable', 'group', 'order'];
-
-const TYPE_FIELDS: Readonly<Record<DevicePropertyType, readonly string[]>> = {
-  string: [...COMMON_FIELDS, 'maxLength'],
-  integer: [...COMMON_FIELDS, 'min', 'max', 'step'],
-  number: [...COMMON_FIELDS, 'min', 'max', 'exclusiveMin', 'step', 'unit'],
-  boolean: COMMON_FIELDS,
-  color: [...COMMON_FIELDS, 'alpha'],
-  enum: [...COMMON_FIELDS, 'options'],
-  image: [...COMMON_FIELDS, 'maxBytes', 'maxPixels'],
-  binary: [...COMMON_FIELDS, 'maxBytes', 'extensions'],
-  disk: [...COMMON_FIELDS, 'maxBytes', 'format'],
-  firmware: [...COMMON_FIELDS, 'maxBytes', 'addressSpaces', 'addressSpace', 'loadAddress'],
-  program: [...COMMON_FIELDS, 'loader', 'formats', 'addressSpaces', 'defaults', 'templates'],
-};
 
 type DraftDescriptor = {
   -readonly [K in keyof DevicePropertyDescriptor]: DevicePropertyDescriptor[K];
@@ -122,7 +105,6 @@ function readPropertyDescriptor(
     );
     return undefined;
   }
-  forbidUnknownFields(value, TYPE_FIELDS[type], path, diagnostics);
 
   const draft: DraftDescriptor = { type };
   let failed = false;
@@ -418,7 +400,6 @@ function readOptions(
       failed = true;
       return;
     }
-    forbidUnknownFields(entry, ['value', 'label'], optionPath, diagnostics);
     const optionValue = readStringField(entry, 'value', optionPath, diagnostics, true, {
       nonEmpty: true,
     });
@@ -567,7 +548,6 @@ function readProgramFields(
   const defaults = readObjectField(value, 'defaults', path, diagnostics);
   if (defaults === undefined) return false;
   const defaultsPath = [...path, 'defaults'];
-  forbidUnknownFields(defaults, ['addressSpace', 'loadAddress'], defaultsPath, diagnostics);
   const addressSpace = readStringField(defaults, 'addressSpace', defaultsPath, diagnostics, true, {
     nonEmpty: true,
   });
@@ -692,7 +672,6 @@ function readAddressSpace(
     report(diagnostics, 'schema/invalid-type', 'Address space must be an object.', path);
     return undefined;
   }
-  forbidUnknownFields(value, ['title', 'start', 'size'], path, diagnostics);
   const title = readStringField(value, 'title', path, diagnostics, false, { nonEmpty: true });
   const start = readIntegerField(value, 'start', path, diagnostics, true);
   const size = readIntegerField(value, 'size', path, diagnostics, true);
@@ -891,7 +870,6 @@ function checkPackageReference(
     );
     return undefined;
   }
-  forbidUnknownFields(value, ['src', 'mode', 'addressSpace', 'loadAddress'], path, diagnostics);
   const mode = readStringField(value, 'mode', path, diagnostics, true, { nonEmpty: true });
   const src = readStringField(value, 'src', path, diagnostics, true, { nonEmpty: true });
   if (mode !== 'package') {

@@ -17,7 +17,6 @@ export type FusedDiagnosticCode =
   | 'schema/missing-field'
   | 'schema/invalid-type'
   | 'schema/invalid-value'
-  | 'schema/unknown-field'
   | 'package/invalid-manifest'
   | 'package/invalid-path'
   | 'package/invalid-icon'

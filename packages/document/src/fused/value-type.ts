@@ -7,7 +7,6 @@ import type { FusedDiagnostic } from './diagnostics';
 import { isMemberKey } from './rules';
 import type { ValueType } from './types/model';
 import {
-  forbidUnknownFields,
   hasErrors,
   hasOwn,
   isRecord,
@@ -72,7 +71,7 @@ export function readTypeDeclarations(
   return { types, names };
 }
 
-/** Reads one value type declaration, rejecting unknown members and unknown `ref` targets. */
+/** Reads one value type declaration, ignoring unknown members and rejecting unknown `ref` targets. */
 export function readValueType(
   value: unknown,
   path: readonly string[],
@@ -95,7 +94,6 @@ export function readValueType(
     return undefined;
   }
   if (hasRef) {
-    forbidUnknownFields(value, ['ref'], path, diagnostics);
     const ref = readStringField(value, 'ref', path, diagnostics, true, { nonEmpty: true });
     if (ref === undefined) {
       return undefined;
@@ -119,13 +117,11 @@ export function readValueType(
     return undefined;
   }
   if ((SIMPLE_TYPES as readonly string[]).includes(type)) {
-    forbidUnknownFields(value, ['type'], path, diagnostics);
     return { type: type as SimpleType };
   }
 
   switch (type) {
     case 'array': {
-      forbidUnknownFields(value, ['type', 'items'], path, diagnostics);
       const itemsPath = [...path, 'items'];
       if (!hasOwn(value, 'items')) {
         report(diagnostics, 'schema/missing-field', 'Missing required field "items".', itemsPath);
@@ -135,12 +131,6 @@ export function readValueType(
       return items === undefined ? undefined : { type: 'array', items };
     }
     case 'object': {
-      forbidUnknownFields(
-        value,
-        ['type', 'properties', 'optional', 'additionalProperties'],
-        path,
-        diagnostics,
-      );
       const propertiesField = readObjectField(value, 'properties', path, diagnostics);
       if (propertiesField === undefined) {
         return undefined;
