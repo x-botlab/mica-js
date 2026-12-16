@@ -121,11 +121,21 @@ export interface Scene3DTemplate {
   readonly document: Scene3DDocument;
 }
 
+export interface Scene3DWorkbenchChromeOptions {
+  /** Whether to render the top floating simulation start/pause/speed bar; defaults to `true`. */
+  readonly simulationControls?: boolean;
+  /** Whether to render the built-in floating replay timeline bar; defaults to `true`. */
+  readonly replayTimeline?: boolean;
+  /** Whether to render the bottom-left FPS / speed / simulation-time stats bar; defaults to `true`. */
+  readonly stats?: boolean;
+}
+
 export interface Scene3DWorkbenchOptions extends Omit<
   View3DSessionOptions<RenderScene>,
   'createRenderScene'
 > {
   readonly theme?: WorkbenchTheme;
+  readonly chrome?: Scene3DWorkbenchChromeOptions;
   readonly readOnly?: boolean;
   readonly accessProvider?: IWorkbenchAccessProvider<Scene3DDocument>;
   /** Defaults to `'compatible'` so compatible registry upgrades apply automatically on open. */

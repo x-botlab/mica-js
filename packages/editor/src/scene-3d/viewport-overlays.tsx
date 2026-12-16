@@ -294,6 +294,7 @@ export function Scene3DBottomBars({
   paused,
   followCamera,
   cameraView = 'perspective',
+  showStats = true,
   onSetView,
   onFit,
   onToggleFollow,
@@ -305,32 +306,35 @@ export function Scene3DBottomBars({
   readonly paused: boolean;
   readonly followCamera: boolean;
   readonly cameraView?: Scene3DCamera;
+  readonly showStats?: boolean;
   readonly onSetView: (camera: Scene3DCamera) => void;
   readonly onFit: () => void;
   readonly onToggleFollow: () => void;
 }) {
   return (
     <>
-      <div className="mica-scene3d-stats" role="status" aria-label="性能指标">
-        <span className="mica-scene3d-stat">
-          <span className="mica-scene3d-stat-label">帧率</span>
-          <span>{`${fps} FPS`}</span>
-        </span>
-        <span className="mica-scene3d-stat">
-          <span className="mica-scene3d-stat-label">速度</span>
-          <span>{running && paused ? '已暂停' : speedText}</span>
-        </span>
-        {running && (
+      {showStats && (
+        <div className="mica-scene3d-stats" role="status" aria-label="性能指标">
           <span className="mica-scene3d-stat">
-            <span className="mica-scene3d-stat-label">时间</span>
-            <span>
-              {simTimeMs < 10000
-                ? `${simTimeMs.toFixed(1)} ms`
-                : `${(simTimeMs / 1000).toFixed(2)} s`}
-            </span>
+            <span className="mica-scene3d-stat-label">帧率</span>
+            <span>{`${fps} FPS`}</span>
           </span>
-        )}
-      </div>
+          <span className="mica-scene3d-stat">
+            <span className="mica-scene3d-stat-label">速度</span>
+            <span>{running && paused ? '已暂停' : speedText}</span>
+          </span>
+          {running && (
+            <span className="mica-scene3d-stat">
+              <span className="mica-scene3d-stat-label">时间</span>
+              <span>
+                {simTimeMs < 10000
+                  ? `${simTimeMs.toFixed(1)} ms`
+                  : `${(simTimeMs / 1000).toFixed(2)} s`}
+              </span>
+            </span>
+          )}
+        </div>
+      )}
       <div className="mica-scene3d-camera" role="group" aria-label="视口控制">
         <button
           type="button"

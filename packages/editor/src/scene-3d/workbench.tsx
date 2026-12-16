@@ -3695,6 +3695,7 @@ function Workbench({
             hasAudio={options.audio !== undefined}
             hasWrench={hasWrench}
             hasElectricalProbe={hasElectricalProbe}
+            showSimulationControls={options.chrome?.simulationControls ?? true}
             tool={tool}
             runTool={runTool}
             moveSnap={moveSnap}
@@ -3804,7 +3805,7 @@ function Workbench({
               onClose={() => updateCameraPreview({ enabled: false })}
             />
           )}
-          {running && replayInfo !== undefined && (
+          {running && replayInfo !== undefined && (options.chrome?.replayTimeline ?? true) && (
             <Scene3DReplayTimeline
               durationMs={replayInfo.durationMs}
               currentTimeMs={replayTimeMs}
@@ -3831,6 +3832,7 @@ function Workbench({
             paused={paused}
             followCamera={followCamera}
             cameraView={cameraView}
+            showStats={options.chrome?.stats ?? true}
             onSetView={setView}
             onFit={() => viewport.current?.fit()}
             onToggleFollow={toggleFollow}

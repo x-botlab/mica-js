@@ -42,6 +42,7 @@ export function Scene3DToolbar({
   hasAudio,
   hasWrench,
   hasElectricalProbe,
+  showSimulationControls = true,
   tool,
   runTool,
   moveSnap,
@@ -79,6 +80,7 @@ export function Scene3DToolbar({
   readonly hasAudio: boolean;
   readonly hasWrench: boolean;
   readonly hasElectricalProbe: boolean;
+  readonly showSimulationControls?: boolean;
   readonly tool: Scene3DTool;
   readonly runTool: RunTool;
   readonly moveSnap: boolean;
@@ -144,7 +146,7 @@ export function Scene3DToolbar({
 
   return (
     <>
-      {(hasStartRun || hasMore) && (
+      {showSimulationControls && (hasStartRun || hasMore) && (
         <div
           className="mica-scene3d-simulation"
           role="group"
