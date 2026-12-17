@@ -38,6 +38,7 @@ function createDummyCallbacks() {
     readPinLevel: () => -1,
     trap: noop,
     memFill: noop,
+    memCopy: noop,
   };
 }
 

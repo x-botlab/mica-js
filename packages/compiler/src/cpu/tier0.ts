@@ -30,6 +30,7 @@ import {
   TLB_ENTRY_STRIDE,
   TLB_READ_TAG_OFF,
   TLB_WRITE_TAG_OFF,
+  type CpuAffineCondOp,
   type CpuArenaLayout,
   type CpuBlock,
   type CpuCoreLayout,
@@ -191,6 +192,61 @@ function invalidatePeerReservations(
       views.u32[(peer.ccbOffset + 0x3c) >>> 2] = 0;
     }
   }
+}
+
+function modInverseOdd32(a: number): number {
+  let x = 1;
+  for (let i = 0; i < 5; i++) {
+    x = Math.imul(x, (2 - Math.imul(a, x)) | 0);
+  }
+  return x >>> 0;
+}
+
+function computeDistMinus1(
+  cur: number,
+  step: number,
+  limit: number,
+  mask: number,
+  condOp: CpuAffineCondOp,
+): number {
+  const uMask = mask >>> 0;
+  if (condOp === 'ne') {
+    const effStep = (step & uMask) >>> 0;
+    if (effStep === 0) return 0;
+    const tz = ctz32(effStep);
+    const dMask = tz === 0 ? 0 : ((1 << tz) - 1) >>> 0;
+    const diff = ((limit - cur) & uMask) >>> 0;
+    if ((diff & dMask) !== 0) return 0;
+    const sOdd = effStep >>> tz;
+    const inv = sOdd === 1 ? 1 : modInverseOdd32(sOdd);
+    const subMask = uMask >>> tz;
+    const tMod = (Math.imul(diff >>> tz, inv) & subMask) >>> 0;
+    return ((tMod - 1) & subMask) >>> 0;
+  }
+  const v1 = ((cur + step) & uMask) >>> 0;
+  if (condOp === 'ltu' || condOp === 'leu') {
+    const effLimit = condOp === 'leu' ? (limit >>> 0) + 1 : limit >>> 0;
+    if (v1 >= effLimit) return 0;
+    return (Math.floor((effLimit - 1 - v1) / step) + 1) >>> 0;
+  }
+  if (condOp === 'gtu' || condOp === 'geu') {
+    const effLimit = condOp === 'geu' ? (limit >>> 0) - 1 : limit >>> 0;
+    if (v1 <= effLimit) return 0;
+    const absStep = -step >>> 0;
+    return (Math.floor((v1 - (effLimit + 1)) / absStep) + 1) >>> 0;
+  }
+  const sv1 = v1 | 0;
+  if (condOp === 'lts' || condOp === 'les') {
+    const effLimit = condOp === 'les' ? (limit | 0) + 1 : limit | 0;
+    if (sv1 >= effLimit) return 0;
+    const rem = (effLimit - 1 - sv1) >>> 0;
+    return (Math.floor(rem / step) + 1) >>> 0;
+  }
+  const effLimit = condOp === 'ges' ? (limit | 0) - 1 : limit | 0;
+  if (sv1 <= effLimit) return 0;
+  const absStep = -step >>> 0;
+  const rem = (sv1 - (effLimit + 1)) >>> 0;
+  return (Math.floor(rem / absStep) + 1) >>> 0;
 }
 
 function truncSatI32S(v: number): number {
@@ -462,14 +518,18 @@ export class Tier0Interpreter {
 
     if (fold.kind === 'affine') {
       const reg = core.registers[fold.regIndex]!;
-      const cur = readRegU32(views, reg) & fold.mask;
-      const distRaw =
-        (fold.step < 0 ? (cur - fold.limit) & fold.mask : (fold.limit - cur) & fold.mask) >>> 0;
-      const dist = distRaw === 0 ? (fold.mask >>> 0) + 1 : distRaw;
-      const k = Math.min(dist - 1, maxBudgetTrips);
+      const cur = (readRegU32(views, reg) & fold.mask) >>> 0;
+      const distMinus1 = computeDistMinus1(cur, fold.step, fold.limit, fold.mask, fold.condOp);
+      const k = Math.min(distMinus1, maxBudgetTrips);
       if (k > 0) {
-        const nextVal = (cur + fold.step * k) & fold.mask;
+        const nextVal = (cur + Math.imul(k, fold.step)) & fold.mask;
         writeRegU32(views, reg, nextVal);
+        if (fold.auxRegIndex >= 0) {
+          const auxReg = core.registers[fold.auxRegIndex]!;
+          const auxCur = readRegU32(views, auxReg) & fold.auxMask;
+          const auxNext = (auxCur + Math.imul(k, fold.auxDelta)) & fold.auxMask;
+          writeRegU32(views, auxReg, auxNext);
+        }
         views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2] = cyclesLeft - k * fold.loopCycles;
         views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3] =
           views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3]! + BigInt(k * insnCount);
@@ -480,13 +540,9 @@ export class Tier0Interpreter {
     if (fold.kind === 'memfill') {
       const cntReg = core.registers[fold.cntRegIndex]!;
       const ptrReg = core.registers[fold.ptrRegIndex]!;
-      const curCnt = readRegU32(views, cntReg) & fold.cntMask;
-      const distRaw =
-        (fold.cntStep < 0
-          ? (curCnt - fold.cntLimit) & fold.cntMask
-          : (fold.cntLimit - curCnt) & fold.cntMask) >>> 0;
-      const dist = distRaw === 0 ? (fold.cntMask >>> 0) + 1 : distRaw;
-      const k = Math.min(dist - 1, maxBudgetTrips);
+      const curCnt = (readRegU32(views, cntReg) & fold.cntMask) >>> 0;
+      const distMinus1 = computeDistMinus1(curCnt, fold.cntStep, fold.cntLimit, fold.cntMask, 'ne');
+      const k = Math.min(distMinus1, maxBudgetTrips);
       if (k >= 4) {
         const ptr = readRegU32(views, ptrReg);
         const val = fold.valueIsConst
@@ -494,8 +550,55 @@ export class Tier0Interpreter {
           : readRegU32(views, core.registers[fold.valueRegIndex]!);
         const done = callbacks.memFill(fold.spaceIndex, ptr, fold.width, k, val);
         if (done > 0) {
-          writeRegU32(views, ptrReg, (ptr + done * fold.ptrStep) >>> 0);
-          writeRegU32(views, cntReg, (curCnt + fold.cntStep * done) & fold.cntMask);
+          writeRegU32(views, ptrReg, (ptr + Math.imul(done, fold.ptrStep)) >>> 0);
+          writeRegU32(views, cntReg, (curCnt + Math.imul(done, fold.cntStep)) & fold.cntMask);
+          views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2] = cyclesLeft - done * fold.loopCycles;
+          views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3] =
+            views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3]! + BigInt(done * insnCount);
+        }
+      }
+      return;
+    }
+
+    if (fold.kind === 'memcopy') {
+      const cntReg = core.registers[fold.cntRegIndex]!;
+      const srcReg = core.registers[fold.srcRegIndex]!;
+      const dstReg = core.registers[fold.dstRegIndex]!;
+      const curCnt = (readRegU32(views, cntReg) & fold.cntMask) >>> 0;
+      const distMinus1 = computeDistMinus1(
+        curCnt,
+        fold.cntStep,
+        fold.cntLimit,
+        fold.cntMask,
+        fold.cntCondOp,
+      );
+      const k = Math.min(distMinus1, maxBudgetTrips);
+      if (k >= 4 && callbacks.memCopy !== undefined) {
+        const srcPtr = readRegU32(views, srcReg);
+        const dstPtr = readRegU32(views, dstReg);
+        const done = callbacks.memCopy(
+          fold.srcSpaceIndex,
+          srcPtr,
+          fold.dstSpaceIndex,
+          dstPtr,
+          fold.width,
+          k,
+          fold.ptrStep,
+        );
+        if (done > 0) {
+          writeRegU32(
+            views,
+            srcReg,
+            ((srcPtr + Math.imul(done, fold.ptrStep)) & fold.srcMask) >>> 0,
+          );
+          writeRegU32(
+            views,
+            dstReg,
+            ((dstPtr + Math.imul(done, fold.ptrStep)) & fold.dstMask) >>> 0,
+          );
+          if (fold.cntRegIndex !== fold.srcRegIndex && fold.cntRegIndex !== fold.dstRegIndex) {
+            writeRegU32(views, cntReg, (curCnt + Math.imul(done, fold.cntStep)) & fold.cntMask);
+          }
           views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2] = cyclesLeft - done * fold.loopCycles;
           views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3] =
             views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3]! + BigInt(done * insnCount);

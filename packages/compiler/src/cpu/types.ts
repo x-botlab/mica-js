@@ -446,6 +446,8 @@ export interface DecodedCpuInstruction {
   readonly mayRaiseAttention?: boolean | undefined;
 }
 
+export type CpuAffineCondOp = 'ne' | 'ltu' | 'leu' | 'gtu' | 'geu' | 'lts' | 'les' | 'gts' | 'ges';
+
 export type CpuLoopFoldPlan =
   | {
       readonly kind: 'spin';
@@ -457,6 +459,10 @@ export type CpuLoopFoldPlan =
       readonly step: number;
       readonly limit: number;
       readonly mask: number;
+      readonly condOp: CpuAffineCondOp;
+      readonly auxRegIndex: number;
+      readonly auxDelta: number;
+      readonly auxMask: number;
       readonly loopCycles: number;
     }
   | {
@@ -472,6 +478,23 @@ export type CpuLoopFoldPlan =
       readonly valueConst: number;
       readonly valueIsConst: boolean;
       readonly valueRegIndex: number;
+      readonly loopCycles: number;
+    }
+  | {
+      readonly kind: 'memcopy';
+      readonly srcRegIndex: number;
+      readonly dstRegIndex: number;
+      readonly cntRegIndex: number;
+      readonly ptrStep: number;
+      readonly cntStep: number;
+      readonly cntLimit: number;
+      readonly cntMask: number;
+      readonly cntCondOp: CpuAffineCondOp;
+      readonly srcSpaceIndex: number;
+      readonly dstSpaceIndex: number;
+      readonly width: 1 | 2 | 4;
+      readonly srcMask: number;
+      readonly dstMask: number;
       readonly loopCycles: number;
     }
   | {
@@ -566,6 +589,15 @@ export interface CpuRuntimeCallbacks {
     width: number,
     count: number,
     value: number,
+  ) => number;
+  readonly memCopy?: (
+    srcSpaceIdx: number,
+    srcAddr: number,
+    dstSpaceIdx: number,
+    dstAddr: number,
+    width: number,
+    count: number,
+    step: number,
   ) => number;
 }
 

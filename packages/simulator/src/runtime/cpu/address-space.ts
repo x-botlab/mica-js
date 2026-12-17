@@ -764,6 +764,105 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
     return done;
   }
 
+  memCopy(
+    srcAddrU: number,
+    dstSpace: CpuAddressSpaceImpl,
+    dstAddrU: number,
+    width: number,
+    count: number,
+    step: number,
+    host: CpuSpaceSlowHost,
+  ): number {
+    if (count <= 0 || (width !== 1 && width !== 2 && width !== 4)) return 0;
+    const absStep = Math.abs(step);
+    if (absStep < width) return 0;
+
+    const srcStart = (srcAddrU & this.addressMask) >>> 0;
+    const dstStart = (dstAddrU & dstSpace.addressMask) >>> 0;
+
+    const srcMem = this.findMemRange(srcStart, width);
+    const dstMem = dstSpace.findMemRange(dstStart, width);
+    if (
+      srcMem === undefined ||
+      dstMem === undefined ||
+      !dstMem.writable ||
+      dstMem.executable ||
+      dstMem.onWrite !== undefined ||
+      srcMem.arenaOffset < 0 ||
+      dstMem.arenaOffset < 0
+    ) {
+      return 0;
+    }
+
+    const availSrc =
+      step > 0
+        ? 1 + Math.floor((srcMem.end - srcStart - width) / step)
+        : 1 + Math.floor((srcStart - srcMem.base) / absStep);
+    const availDst =
+      step > 0
+        ? 1 + Math.floor((dstMem.end - dstStart - width) / step)
+        : 1 + Math.floor((dstStart - dstMem.base) / absStep);
+    const done = Math.min(count, availSrc, availDst);
+    if (done <= 0) return 0;
+
+    const span = (done - 1) * absStep;
+    const srcMin = step > 0 ? srcStart : srcStart - span;
+    const srcMax = (step > 0 ? srcStart + span : srcStart) + width;
+    const dstMin = step > 0 ? dstStart : dstStart - span;
+    const dstMax = (step > 0 ? dstStart + span : dstStart) + width;
+
+    for (const wp of this.watchpoints) {
+      if (wp.access === 'write') continue;
+      if (wp.base < srcMax && srcMin < wp.base + wp.size) {
+        return 0;
+      }
+    }
+    for (const wp of dstSpace.watchpoints) {
+      if (wp.access === 'read') continue;
+      if (wp.base < dstMax && dstMin < wp.base + wp.size) {
+        return 0;
+      }
+    }
+
+    const srcArenaStart = srcMem.arenaOffset + (srcStart - srcMem.base);
+    const dstArenaStart = dstMem.arenaOffset + (dstStart - dstMem.base);
+    const srcArenaMin = srcMem.arenaOffset + (srcMin - srcMem.base);
+    const srcArenaMax = srcMem.arenaOffset + (srcMax - srcMem.base);
+    const dstArenaMin = dstMem.arenaOffset + (dstMin - dstMem.base);
+    const dstArenaMax = dstMem.arenaOffset + (dstMax - dstMem.base);
+
+    const overlaps = srcArenaMin < dstArenaMax && dstArenaMin < srcArenaMax;
+    if (overlaps) {
+      if (srcArenaStart === dstArenaStart) return done;
+      if (step > 0 && dstArenaStart > srcArenaStart) return 0;
+      if (step < 0 && dstArenaStart < srcArenaStart) return 0;
+    }
+
+    if (step === width) {
+      host.views.u8.copyWithin(dstArenaStart, srcArenaStart, srcArenaStart + done * width);
+    } else if (step === -width) {
+      host.views.u8.copyWithin(dstArenaMin, srcArenaMin, srcArenaMax);
+    } else if (width === 1) {
+      const u8 = host.views.u8;
+      for (let i = 0; i < done; i++) {
+        u8[dstArenaStart + i * step] = u8[srcArenaStart + i * step]!;
+      }
+    } else if (width === 2) {
+      const dv = host.views.dv;
+      for (let i = 0; i < done; i++) {
+        const off = i * step;
+        dv.setUint16(dstArenaStart + off, dv.getUint16(srcArenaStart + off, true), true);
+      }
+    } else {
+      const dv = host.views.dv;
+      for (let i = 0; i < done; i++) {
+        const off = i * step;
+        dv.setInt32(dstArenaStart + off, dv.getInt32(srcArenaStart + off, true), true);
+      }
+    }
+    return done;
+  }
+
   debugRead(address: number, length: number): Uint8Array {
     const out = new Uint8Array(length);
     for (let i = 0; i < length; i++) {

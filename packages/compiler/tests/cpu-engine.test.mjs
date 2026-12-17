@@ -84,6 +84,7 @@ function noopCallbacks(overrides = {}) {
     readPinLevel: () => -1,
     trap: () => 0,
     memFill: () => 0,
+    memCopy: () => 0,
     ...overrides,
   };
 }

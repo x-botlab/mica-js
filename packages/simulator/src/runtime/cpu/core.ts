@@ -1055,6 +1055,20 @@ export class CpuCoreImpl implements ClockAttachedCore {
         const space = runtime.spaces[spaceIdx]!;
         return space.memFill(startAddr >>> 0, width, count, value >>> 0, slowHost);
       },
+      memCopy: (srcSpaceIdx, srcAddr, dstSpaceIdx, dstAddr, width, count, step) => {
+        const srcSpace = runtime.spaces[srcSpaceIdx];
+        const dstSpace = runtime.spaces[dstSpaceIdx];
+        if (srcSpace === undefined || dstSpace === undefined) return 0;
+        return srcSpace.memCopy(
+          srcAddr >>> 0,
+          dstSpace,
+          dstAddr >>> 0,
+          width,
+          count,
+          step | 0,
+          slowHost,
+        );
+      },
     };
   }
 

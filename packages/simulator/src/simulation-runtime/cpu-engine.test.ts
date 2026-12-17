@@ -2348,6 +2348,7 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
               registers: [
                 { name: 'pc', type: 'u32', initial: 0, role: 'pc' },
                 { name: 'r0', type: 'u32', initial: 0, role: 'gpr' },
+                { name: 'r1', type: 'u32', initial: 0, role: 'gpr' },
               ],
               decodeInstruction(pc, bytes, base, ir) {
                 const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
@@ -2358,6 +2359,7 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
                   // 12-cycle instruction looping 20 times -> straddles timer @ 5000 ps on first slice
                   const n = ir.addI32(ir.readReg('r0'), ir.constI32(1));
                   ir.writeReg('r0', n);
+                  ir.writeReg('r1', ir.xorI32(ir.readReg('r1'), n));
                   ir.condBranch(ir.ltSI32(n, ir.constI32(20)), pc, pc + 4);
                   return { size: 4, cycles: 12 };
                 }

@@ -190,6 +190,7 @@ import {
   TLB_ARENA_DELTA_OFF,
   TLB_READ_TAG_OFF,
   TLB_WRITE_TAG_OFF,
+  type CpuAffineCondOp,
   type CpuArenaLayout,
   type CpuBlock,
   type CpuCoreLayout,
@@ -478,6 +479,7 @@ interface ImportSlots {
   writePin: number;
   trap: number;
   memFill: number;
+  memCopy: number;
 }
 
 interface LocalAllocator {
@@ -520,10 +522,15 @@ function analyzePromotedSlots(
     }
     if (block.loopFold?.kind === 'affine') {
       touchedRegs.add(block.loopFold.regIndex);
+      if (block.loopFold.auxRegIndex >= 0) touchedRegs.add(block.loopFold.auxRegIndex);
     } else if (block.loopFold?.kind === 'memfill') {
       touchedRegs.add(block.loopFold.cntRegIndex);
       touchedRegs.add(block.loopFold.ptrRegIndex);
       if (!block.loopFold.valueIsConst) touchedRegs.add(block.loopFold.valueRegIndex);
+    } else if (block.loopFold?.kind === 'memcopy') {
+      touchedRegs.add(block.loopFold.srcRegIndex);
+      touchedRegs.add(block.loopFold.dstRegIndex);
+      touchedRegs.add(block.loopFold.cntRegIndex);
     } else if (block.loopFold?.kind === 'mem_affine' && block.loopFold.addrMode !== 'const') {
       touchedRegs.add(block.loopFold.addrRegIndex);
     }
@@ -562,11 +569,42 @@ function fnvMixU32(h: number, v: number): number {
   return Math.imul(h ^ (v >>> 0), 0x01000193) >>> 0;
 }
 
+function condOpHashCode(op: CpuAffineCondOp): number {
+  switch (op) {
+    case 'ne':
+      return 1;
+    case 'ltu':
+      return 2;
+    case 'leu':
+      return 3;
+    case 'gtu':
+      return 4;
+    case 'geu':
+      return 5;
+    case 'lts':
+      return 6;
+    case 'les':
+      return 7;
+    case 'gts':
+      return 8;
+    case 'ges':
+      return 9;
+  }
+}
+
 function hashLoopFold(h: number, fold: CpuLoopFoldPlan | undefined): number {
   if (fold === undefined) return fnvMixU32(h, 0);
   h = fnvMixU32(
     h,
-    fold.kind === 'spin' ? 1 : fold.kind === 'affine' ? 2 : fold.kind === 'memfill' ? 3 : 4,
+    fold.kind === 'spin'
+      ? 1
+      : fold.kind === 'affine'
+        ? 2
+        : fold.kind === 'memfill'
+          ? 3
+          : fold.kind === 'mem_affine'
+            ? 4
+            : 5,
   );
   h = fnvMixU32(h, fold.loopCycles);
   if (fold.kind === 'affine') {
@@ -574,6 +612,10 @@ function hashLoopFold(h: number, fold: CpuLoopFoldPlan | undefined): number {
     h = fnvMixU32(h, fold.step);
     h = fnvMixU32(h, fold.limit);
     h = fnvMixU32(h, fold.mask);
+    h = fnvMixU32(h, condOpHashCode(fold.condOp));
+    h = fnvMixU32(h, fold.auxRegIndex);
+    h = fnvMixU32(h, fold.auxDelta);
+    h = fnvMixU32(h, fold.auxMask);
   } else if (fold.kind === 'memfill') {
     h = fnvMixU32(h, fold.ptrRegIndex);
     h = fnvMixU32(h, fold.cntRegIndex);
@@ -586,6 +628,20 @@ function hashLoopFold(h: number, fold: CpuLoopFoldPlan | undefined): number {
     h = fnvMixU32(h, fold.valueConst);
     h = fnvMixU32(h, fold.valueIsConst ? 1 : 0);
     h = fnvMixU32(h, fold.valueRegIndex);
+  } else if (fold.kind === 'memcopy') {
+    h = fnvMixU32(h, fold.srcRegIndex);
+    h = fnvMixU32(h, fold.dstRegIndex);
+    h = fnvMixU32(h, fold.cntRegIndex);
+    h = fnvMixU32(h, fold.ptrStep);
+    h = fnvMixU32(h, fold.cntStep);
+    h = fnvMixU32(h, fold.cntLimit);
+    h = fnvMixU32(h, fold.cntMask);
+    h = fnvMixU32(h, condOpHashCode(fold.cntCondOp));
+    h = fnvMixU32(h, fold.srcSpaceIndex);
+    h = fnvMixU32(h, fold.dstSpaceIndex);
+    h = fnvMixU32(h, fold.width);
+    h = fnvMixU32(h, fold.srcMask);
+    h = fnvMixU32(h, fold.dstMask);
   } else if (fold.kind === 'mem_affine') {
     h = fnvMixU32(h, fold.spaceIndex);
     h = fnvMixU32(h, fold.width);
@@ -690,7 +746,7 @@ export function compileCpuBlocksToWasm(
   const mod = new WasmModuleBuilder();
   mod.importMemory('env', 'memory', layout.pageCount);
 
-  // Import fixed 7 runtime callbacks (tiny import section ~120B, deterministic indices 0..6)
+  // Import fixed 8 runtime callbacks (tiny import section ~135B, deterministic indices 0..7)
   const imports: ImportSlots = {
     mmioRead32: mod.addImport(
       'env',
@@ -712,6 +768,12 @@ export function compileCpuBlocksToWasm(
       'env',
       'memFill',
       [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
+      [VAL_I32],
+    ),
+    memCopy: mod.addImport(
+      'env',
+      'memCopy',
+      [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
       [VAL_I32],
     ),
   };
@@ -1128,6 +1190,7 @@ export function instantiateCpuArtifact(
       writePin: callbacks.writePinDrive,
       trap: callbacks.trap,
       memFill: callbacks.memFill,
+      memCopy: callbacks.memCopy ?? (() => 0),
     },
   });
   return {
@@ -2512,6 +2575,197 @@ function emitPureCpuOp(
   }
 }
 
+function ctz32Const(x: number): number {
+  const u = x >>> 0;
+  if (u === 0) return 32;
+  return 31 - Math.clz32(u & -u);
+}
+
+function modInverseOdd32Const(a: number): number {
+  let x = 1;
+  for (let i = 0; i < 5; i++) {
+    x = Math.imul(x, (2 - Math.imul(a, x)) | 0);
+  }
+  return x >>> 0;
+}
+
+function emitComputeDistMinus1(
+  w: ByteWriter,
+  L: ScratchLocals,
+  cntStep: number,
+  cntLimit: number,
+  cntMask: number,
+  condOp: CpuAffineCondOp,
+): void {
+  const uMask = cntMask >>> 0;
+  if (condOp === 'ne') {
+    const effStep = (cntStep & uMask) >>> 0;
+    const tz = ctz32Const(effStep);
+    const dMask = tz === 0 ? 0 : ((1 << tz) - 1) >>> 0;
+    const sOdd = effStep >>> tz;
+    const inv = sOdd === 1 ? 1 : modInverseOdd32Const(sOdd);
+    const subMask = (uMask >>> tz) >>> 0;
+
+    w.i32Const(cntLimit | 0);
+    emitLocalGet(w, L.lTmpB);
+    w.u8(OP_I32_SUB);
+    if (uMask !== 0xffff_ffff) {
+      w.i32Const(uMask | 0);
+      w.u8(OP_I32_AND);
+    }
+    if (tz === 0) {
+      if (inv !== 1) {
+        w.i32Const(inv | 0);
+        w.u8(OP_I32_MUL);
+      }
+      w.i32Const(1);
+      w.u8(OP_I32_SUB);
+      if (subMask !== 0xffff_ffff) {
+        w.i32Const(subMask | 0);
+        w.u8(OP_I32_AND);
+      }
+    } else {
+      emitLocalTee(w, L.lTmpAddr);
+      w.i32Const(dMask | 0);
+      w.u8(OP_I32_AND);
+      w.u8(OP_IF);
+      w.u8(VAL_I32);
+      w.i32Const(0);
+      w.u8(OP_ELSE);
+      emitLocalGet(w, L.lTmpAddr);
+      w.i32Const(tz);
+      w.u8(OP_I32_SHR_U);
+      if (inv !== 1) {
+        w.i32Const(inv | 0);
+        w.u8(OP_I32_MUL);
+      }
+      w.i32Const(1);
+      w.u8(OP_I32_SUB);
+      if (subMask !== 0xffff_ffff) {
+        w.i32Const(subMask | 0);
+        w.u8(OP_I32_AND);
+      }
+      w.u8(OP_END);
+    }
+    return;
+  }
+
+  // v1 = (cur + step) & mask -> L.lTmpAddr
+  emitLocalGet(w, L.lTmpB);
+  w.i32Const(cntStep | 0);
+  w.u8(OP_I32_ADD);
+  if (uMask !== 0xffff_ffff) {
+    w.i32Const(uMask | 0);
+    w.u8(OP_I32_AND);
+  }
+  emitLocalTee(w, L.lTmpAddr);
+
+  if (condOp === 'ltu' || condOp === 'leu') {
+    const effLimit = condOp === 'leu' ? (cntLimit >>> 0) + 1 : cntLimit >>> 0;
+    w.i32Const(effLimit | 0);
+    w.u8(OP_I32_LT_U);
+    w.u8(OP_IF);
+    w.u8(VAL_I32);
+    w.i32Const((effLimit - 1) | 0);
+    emitLocalGet(w, L.lTmpAddr);
+    w.u8(OP_I32_SUB);
+    if (cntStep !== 1) {
+      w.i32Const(cntStep | 0);
+      w.u8(OP_I32_DIV_U);
+    }
+    w.i32Const(1);
+    w.u8(OP_I32_ADD);
+    w.u8(OP_ELSE);
+    w.i32Const(0);
+    w.u8(OP_END);
+    return;
+  }
+
+  if (condOp === 'gtu' || condOp === 'geu') {
+    const effLimit = condOp === 'geu' ? (cntLimit >>> 0) - 1 : cntLimit >>> 0;
+    const absStep = -cntStep >>> 0;
+    w.i32Const(effLimit | 0);
+    w.u8(OP_I32_GT_U);
+    w.u8(OP_IF);
+    w.u8(VAL_I32);
+    emitLocalGet(w, L.lTmpAddr);
+    w.i32Const((effLimit + 1) | 0);
+    w.u8(OP_I32_SUB);
+    if (absStep !== 1) {
+      w.i32Const(absStep | 0);
+      w.u8(OP_I32_DIV_U);
+    }
+    w.i32Const(1);
+    w.u8(OP_I32_ADD);
+    w.u8(OP_ELSE);
+    w.i32Const(0);
+    w.u8(OP_END);
+    return;
+  }
+
+  if (condOp === 'lts' || condOp === 'les') {
+    const effLimit = condOp === 'les' ? (cntLimit | 0) + 1 : cntLimit | 0;
+    w.i32Const(effLimit | 0);
+    w.u8(OP_I32_LT_S);
+    w.u8(OP_IF);
+    w.u8(VAL_I32);
+    w.i32Const((effLimit - 1) | 0);
+    emitLocalGet(w, L.lTmpAddr);
+    w.u8(OP_I32_SUB);
+    if (cntStep !== 1) {
+      w.i32Const(cntStep | 0);
+      w.u8(OP_I32_DIV_U);
+    }
+    w.i32Const(1);
+    w.u8(OP_I32_ADD);
+    w.u8(OP_ELSE);
+    w.i32Const(0);
+    w.u8(OP_END);
+    return;
+  }
+
+  // 'gts' | 'ges'
+  const effLimit = condOp === 'ges' ? (cntLimit | 0) - 1 : cntLimit | 0;
+  const absStep = -cntStep >>> 0;
+  w.i32Const(effLimit | 0);
+  w.u8(OP_I32_GT_S);
+  w.u8(OP_IF);
+  w.u8(VAL_I32);
+  emitLocalGet(w, L.lTmpAddr);
+  w.i32Const((effLimit + 1) | 0);
+  w.u8(OP_I32_SUB);
+  if (absStep !== 1) {
+    w.i32Const(absStep | 0);
+    w.u8(OP_I32_DIV_U);
+  }
+  w.i32Const(1);
+  w.u8(OP_I32_ADD);
+  w.u8(OP_ELSE);
+  w.i32Const(0);
+  w.u8(OP_END);
+}
+
+function emitUpdatePromotedOrArenaReg(
+  w: ByteWriter,
+  reg: CpuCoreLayout['registers'][number],
+  regLoc: number | undefined,
+  emitValue: () => void,
+): void {
+  if (regLoc !== undefined) {
+    emitValue();
+    if (reg.type === 'u8') {
+      w.i32Const(0xff);
+      w.u8(OP_I32_AND);
+    } else if (reg.type === 'u16') {
+      w.i32Const(0xffff);
+      w.u8(OP_I32_AND);
+    }
+    emitLocalSet(w, regLoc);
+  } else {
+    emitStoreToArena(w, reg.type, reg.byteOffset, emitValue);
+  }
+}
+
 function emitAddFoldInsns(w: ByteWriter, L: ScratchLocals, insnCount: number): void {
   emitLocalGet(w, L.lInsnCount);
   emitLocalGet(w, L.lTmpA);
@@ -2705,6 +2959,8 @@ function emitLoopFoldPrologue(
   const cntStep = fold.kind === 'affine' ? fold.step : fold.cntStep;
   const cntLimit = fold.kind === 'affine' ? fold.limit : fold.cntLimit;
   const cntMask = fold.kind === 'affine' ? fold.mask : fold.cntMask;
+  const condOp: CpuAffineCondOp =
+    fold.kind === 'affine' ? fold.condOp : fold.kind === 'memcopy' ? fold.cntCondOp : 'ne';
   const cntReg = core.registers[cntIdx]!;
   const cntLoc = regLocals.get(cntIdx);
 
@@ -2717,22 +2973,7 @@ function emitLoopFoldPrologue(
   }
   emitLocalSet(w, L.lTmpB); // cur
 
-  // distMinus1 = ((step < 0 ? (cur - limit) : (limit - cur)) - 1) & mask
-  if (cntStep < 0) {
-    emitLocalGet(w, L.lTmpB);
-    w.i32Const(cntLimit | 0);
-    w.u8(OP_I32_SUB);
-  } else {
-    w.i32Const(cntLimit | 0);
-    emitLocalGet(w, L.lTmpB);
-    w.u8(OP_I32_SUB);
-  }
-  w.i32Const(1);
-  w.u8(OP_I32_SUB);
-  if (cntMask !== 0xffff_ffff) {
-    w.i32Const(cntMask | 0);
-    w.u8(OP_I32_AND);
-  }
+  emitComputeDistMinus1(w, L, cntStep, cntLimit, cntMask, condOp);
   // u64 min(u64(distMinus1), u64(maxBudgetTrips))
   w.u8(OP_I64_EXTEND_I32_U);
   emitLocalSet(w, L.lTmpI64);
@@ -2756,7 +2997,7 @@ function emitLoopFoldPrologue(
     w.u8(OP_IF);
     w.u8(BLOCK_VOID);
 
-    const applyNewCnt = () => {
+    emitUpdatePromotedOrArenaReg(w, cntReg, cntLoc, () => {
       emitLocalGet(w, L.lTmpB); // cur
       emitLocalGet(w, L.lTmpA);
       if (cntStep !== 1) {
@@ -2768,13 +3009,27 @@ function emitLoopFoldPrologue(
         w.i32Const(cntMask | 0);
         w.u8(OP_I32_AND);
       }
-    };
+    });
 
-    if (cntLoc !== undefined) {
-      applyNewCnt();
-      emitLocalSet(w, cntLoc);
-    } else {
-      emitStoreToArena(w, cntReg.type, cntReg.byteOffset, applyNewCnt);
+    if (fold.auxRegIndex >= 0) {
+      const auxReg = core.registers[fold.auxRegIndex]!;
+      const auxLoc = regLocals.get(fold.auxRegIndex);
+      emitUpdatePromotedOrArenaReg(w, auxReg, auxLoc, () => {
+        if (auxLoc !== undefined) emitLocalGet(w, auxLoc);
+        else emitLoadFromArena(w, auxReg.type, auxReg.byteOffset);
+        if (fold.auxDelta !== 0) {
+          emitLocalGet(w, L.lTmpA);
+          if (fold.auxDelta !== 1) {
+            w.i32Const(fold.auxDelta | 0);
+            w.u8(OP_I32_MUL);
+          }
+          w.u8(OP_I32_ADD);
+        }
+        if (fold.auxMask !== 0xffff_ffff) {
+          w.i32Const(fold.auxMask | 0);
+          w.u8(OP_I32_AND);
+        }
+      });
     }
 
     emitLocalGet(w, L.lCyclesLeft);
@@ -2786,7 +3041,7 @@ function emitLoopFoldPrologue(
 
     emitAddFoldInsns(w, L, insnCount);
     w.u8(OP_END);
-  } else {
+  } else if (fold.kind === 'memfill') {
     // memfill: if (k >= 4)
     emitLocalGet(w, L.lTmpA);
     w.i32Const(4);
@@ -2816,22 +3071,16 @@ function emitLoopFoldPrologue(
     w.u8(OP_IF);
     w.u8(BLOCK_VOID);
 
-    const applyPtr = () => {
+    emitUpdatePromotedOrArenaReg(w, ptrReg, ptrLoc, () => {
       if (ptrLoc !== undefined) emitLocalGet(w, ptrLoc);
       else emitLoadFromArena(w, ptrReg.type, ptrReg.byteOffset);
       emitLocalGet(w, L.lTmpA);
       w.i32Const(fold.ptrStep);
       w.u8(OP_I32_MUL);
       w.u8(OP_I32_ADD);
-    };
-    if (ptrLoc !== undefined) {
-      applyPtr();
-      emitLocalSet(w, ptrLoc);
-    } else {
-      emitStoreToArena(w, ptrReg.type, ptrReg.byteOffset, applyPtr);
-    }
+    });
 
-    const applyCnt = () => {
+    emitUpdatePromotedOrArenaReg(w, cntReg, cntLoc, () => {
       emitLocalGet(w, L.lTmpB);
       emitLocalGet(w, L.lTmpA);
       if (cntStep !== 1) {
@@ -2843,12 +3092,90 @@ function emitLoopFoldPrologue(
         w.i32Const(cntMask | 0);
         w.u8(OP_I32_AND);
       }
-    };
-    if (cntLoc !== undefined) {
-      applyCnt();
-      emitLocalSet(w, cntLoc);
-    } else {
-      emitStoreToArena(w, cntReg.type, cntReg.byteOffset, applyCnt);
+    });
+
+    emitLocalGet(w, L.lCyclesLeft);
+    emitLocalGet(w, L.lTmpA);
+    w.i32Const(fold.loopCycles);
+    w.u8(OP_I32_MUL);
+    w.u8(OP_I32_SUB);
+    emitLocalSet(w, L.lCyclesLeft);
+
+    emitAddFoldInsns(w, L, insnCount);
+
+    w.u8(OP_END);
+    w.u8(OP_END);
+  } else {
+    // memcopy: if (k >= 4)
+    emitLocalGet(w, L.lTmpA);
+    w.i32Const(4);
+    w.u8(OP_I32_GE_S);
+    w.u8(OP_IF);
+    w.u8(BLOCK_VOID);
+
+    const srcReg = core.registers[fold.srcRegIndex]!;
+    const srcLoc = regLocals.get(fold.srcRegIndex);
+    const dstReg = core.registers[fold.dstRegIndex]!;
+    const dstLoc = regLocals.get(fold.dstRegIndex);
+
+    w.i32Const(fold.srcSpaceIndex);
+    if (srcLoc !== undefined) emitLocalGet(w, srcLoc);
+    else emitLoadFromArena(w, srcReg.type, srcReg.byteOffset);
+    w.i32Const(fold.dstSpaceIndex);
+    if (dstLoc !== undefined) emitLocalGet(w, dstLoc);
+    else emitLoadFromArena(w, dstReg.type, dstReg.byteOffset);
+    w.i32Const(fold.width);
+    emitLocalGet(w, L.lTmpA);
+    w.i32Const(fold.ptrStep | 0);
+    w.u8(OP_CALL);
+    w.u32(imports.memCopy);
+    emitLocalTee(w, L.lTmpA); // done count
+
+    w.i32Const(0);
+    w.u8(OP_I32_GT_S);
+    w.u8(OP_IF);
+    w.u8(BLOCK_VOID);
+
+    emitUpdatePromotedOrArenaReg(w, srcReg, srcLoc, () => {
+      if (srcLoc !== undefined) emitLocalGet(w, srcLoc);
+      else emitLoadFromArena(w, srcReg.type, srcReg.byteOffset);
+      emitLocalGet(w, L.lTmpA);
+      w.i32Const(fold.ptrStep | 0);
+      w.u8(OP_I32_MUL);
+      w.u8(OP_I32_ADD);
+      if (fold.srcMask !== 0xffff_ffff) {
+        w.i32Const(fold.srcMask | 0);
+        w.u8(OP_I32_AND);
+      }
+    });
+
+    emitUpdatePromotedOrArenaReg(w, dstReg, dstLoc, () => {
+      if (dstLoc !== undefined) emitLocalGet(w, dstLoc);
+      else emitLoadFromArena(w, dstReg.type, dstReg.byteOffset);
+      emitLocalGet(w, L.lTmpA);
+      w.i32Const(fold.ptrStep | 0);
+      w.u8(OP_I32_MUL);
+      w.u8(OP_I32_ADD);
+      if (fold.dstMask !== 0xffff_ffff) {
+        w.i32Const(fold.dstMask | 0);
+        w.u8(OP_I32_AND);
+      }
+    });
+
+    if (fold.cntRegIndex !== fold.srcRegIndex && fold.cntRegIndex !== fold.dstRegIndex) {
+      emitUpdatePromotedOrArenaReg(w, cntReg, cntLoc, () => {
+        emitLocalGet(w, L.lTmpB);
+        emitLocalGet(w, L.lTmpA);
+        if (cntStep !== 1) {
+          w.i32Const(cntStep | 0);
+          w.u8(OP_I32_MUL);
+        }
+        w.u8(OP_I32_ADD);
+        if (cntMask !== 0xffff_ffff) {
+          w.i32Const(cntMask | 0);
+          w.u8(OP_I32_AND);
+        }
+      });
     }
 
     emitLocalGet(w, L.lCyclesLeft);
