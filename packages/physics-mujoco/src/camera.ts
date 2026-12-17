@@ -1,14 +1,15 @@
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import type { ModelCameraFormat, ModelCameraFrame, ModelRayArraySample } from '@mica-js/sdk/fused';
-import { mujocoPointToMica } from './coords.js';
+import type { CompiledCameraRayTable } from './camera-optics.js';
 import {
-  sampleGroundSurface,
-  sampleRasterTexture,
-  sampleSceneTapes,
+  sampleGroundSurfaceInto,
+  sampleRasterTextureInto,
+  sampleSceneTapesInto,
   type CompiledGroundOpticalTexture,
   type CompiledOpticalSampler,
   type CompiledSceneTape,
 } from './optical.js';
+import { readAttachmentWorldMicaM, rotateVecByXyzw } from './sensors.js';
 
 export interface GroundCameraConfig {
   readonly enabled: boolean;
@@ -16,7 +17,6 @@ export interface GroundCameraConfig {
   readonly texture?: CompiledGroundOpticalTexture;
   readonly tapes?: readonly CompiledSceneTape[];
 }
-import { readAttachmentWorldMicaM, rotateVecByXyzw } from './sensors.js';
 
 export interface LiveRayArrayEntry {
   readonly mjBodyId: number;
@@ -54,6 +54,10 @@ export interface LiveCameraEntry {
   readonly nearMm: number;
   readonly farMm: number;
   readonly format: ModelCameraFormat;
+  readonly rayTable: CompiledCameraRayTable;
+  readonly noiseStd: number;
+  readonly seed: number;
+  sampleNoise: () => number;
 }
 
 interface GeomWorldSnapshot {
@@ -71,6 +75,16 @@ interface GeomWorldSnapshot {
   readonly r20: number;
   readonly r21: number;
   readonly r22: number;
+  // Frame-level hoisted invariants relative to sensor origin (oxJ, oyJ, ozJ)
+  readonly rx: number;
+  readonly ry: number;
+  readonly rz: number;
+  readonly rSq: number;
+  readonly boundRadiusM: number;
+  readonly boundRadiusSq: number;
+  readonly oxL: number;
+  readonly oyL: number;
+  readonly ozL: number;
 }
 
 const DEFAULT_ALBEDO_GRAY = 0.65;
@@ -84,6 +98,41 @@ const SUN_MICA: readonly [number, number, number] = [
   0.85 * SUN_INV_LEN,
   0.4 * SUN_INV_LEN,
 ];
+const GROUND_SHADE = 0.35 + 0.65 * Math.max(0, SUN_MICA[1]);
+const DEFAULT_GROUND_FALLBACK: readonly [number, number, number] = [0.24, 0.24, 0.24];
+
+interface PrimHitResult {
+  t: number;
+  nx: number;
+  ny: number;
+  nz: number;
+}
+
+interface RayHitResult {
+  bestT: number;
+  hitGround: boolean;
+  hitGeom: GeomWorldSnapshot | undefined;
+  hitLocalNx: number;
+  hitLocalNy: number;
+  hitLocalNz: number;
+  hitLocalX: number;
+  hitLocalY: number;
+  hitLocalZ: number;
+}
+
+const primHit: PrimHitResult = { t: 0, nx: 0, ny: 0, nz: 0 };
+const rayHit: RayHitResult = {
+  bestT: 0,
+  hitGround: false,
+  hitGeom: undefined,
+  hitLocalNx: 0,
+  hitLocalNy: 0,
+  hitLocalNz: 0,
+  hitLocalX: 0,
+  hitLocalY: 0,
+  hitLocalZ: 0,
+};
+const shadeRgb: [number, number, number] = [0, 0, 0];
 
 function intersectBox(
   ox: number,
@@ -97,28 +146,20 @@ function intersectBox(
   hz: number,
   tMin: number,
   tMax: number,
-):
-  | { readonly t: number; readonly nx: number; readonly ny: number; readonly nz: number }
-  | undefined {
+): boolean {
   let enter = tMin;
   let exit = tMax;
   let hitNx = 0;
   let hitNy = 0;
   let hitNz = 0;
 
-  const slabs: readonly [number, number, number, number, number, number][] = [
-    [ox, dx, hx, 1, 0, 0],
-    [oy, dy, hy, 0, 1, 0],
-    [oz, dz, hz, 0, 0, 1],
-  ];
-  for (const [o, d, h, ax, ay, az] of slabs) {
-    if (Math.abs(d) < 1e-12) {
-      if (o < -h || o > h) return undefined;
-      continue;
-    }
-    const inv = 1 / d;
-    let t1 = (-h - o) * inv;
-    let t2 = (h - o) * inv;
+  // X slab
+  if (Math.abs(dx) < 1e-12) {
+    if (ox < -hx || ox > hx) return false;
+  } else {
+    const inv = 1 / dx;
+    let t1 = (-hx - ox) * inv;
+    let t2 = (hx - ox) * inv;
     let sign = -1;
     if (t1 > t2) {
       const tmp = t1;
@@ -128,15 +169,68 @@ function intersectBox(
     }
     if (t1 > enter) {
       enter = t1;
-      hitNx = ax * sign;
-      hitNy = ay * sign;
-      hitNz = az * sign;
+      hitNx = sign;
+      hitNy = 0;
+      hitNz = 0;
     }
     if (t2 < exit) exit = t2;
-    if (enter > exit) return undefined;
+    if (enter > exit) return false;
   }
-  if (enter <= tMin || enter > tMax) return undefined;
-  return { t: enter, nx: hitNx, ny: hitNy, nz: hitNz };
+
+  // Y slab
+  if (Math.abs(dy) < 1e-12) {
+    if (oy < -hy || oy > hy) return false;
+  } else {
+    const inv = 1 / dy;
+    let t1 = (-hy - oy) * inv;
+    let t2 = (hy - oy) * inv;
+    let sign = -1;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+      sign = 1;
+    }
+    if (t1 > enter) {
+      enter = t1;
+      hitNx = 0;
+      hitNy = sign;
+      hitNz = 0;
+    }
+    if (t2 < exit) exit = t2;
+    if (enter > exit) return false;
+  }
+
+  // Z slab
+  if (Math.abs(dz) < 1e-12) {
+    if (oz < -hz || oz > hz) return false;
+  } else {
+    const inv = 1 / dz;
+    let t1 = (-hz - oz) * inv;
+    let t2 = (hz - oz) * inv;
+    let sign = -1;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+      sign = 1;
+    }
+    if (t1 > enter) {
+      enter = t1;
+      hitNx = 0;
+      hitNy = 0;
+      hitNz = sign;
+    }
+    if (t2 < exit) exit = t2;
+    if (enter > exit) return false;
+  }
+
+  if (enter <= tMin || enter > tMax) return false;
+  primHit.t = enter;
+  primHit.nx = hitNx;
+  primHit.ny = hitNy;
+  primHit.nz = hitNz;
+  return true;
 }
 
 function intersectSphere(
@@ -149,24 +243,21 @@ function intersectSphere(
   r: number,
   tMin: number,
   tMax: number,
-):
-  | { readonly t: number; readonly nx: number; readonly ny: number; readonly nz: number }
-  | undefined {
+): boolean {
   const b = ox * dx + oy * dy + oz * dz;
   const c = ox * ox + oy * oy + oz * oz - r * r;
   const disc = b * b - c;
-  if (disc < 0) return undefined;
+  if (disc < 0) return false;
   const s = Math.sqrt(disc);
   let t = -b - s;
   if (t <= tMin) t = -b + s;
-  if (t <= tMin || t > tMax) return undefined;
+  if (t <= tMin || t > tMax) return false;
   const invR = 1 / r;
-  return {
-    t,
-    nx: (ox + t * dx) * invR,
-    ny: (oy + t * dy) * invR,
-    nz: (oz + t * dz) * invR,
-  };
+  primHit.t = t;
+  primHit.nx = (ox + t * dx) * invR;
+  primHit.ny = (oy + t * dy) * invR;
+  primHit.nz = (oz + t * dz) * invR;
+  return true;
 }
 
 function intersectCylinderZ(
@@ -180,9 +271,7 @@ function intersectCylinderZ(
   halfZ: number,
   tMin: number,
   tMax: number,
-):
-  | { readonly t: number; readonly nx: number; readonly ny: number; readonly nz: number }
-  | undefined {
+): boolean {
   let bestT = tMax;
   let bestNx = 0;
   let bestNy = 0;
@@ -196,40 +285,62 @@ function intersectCylinderZ(
     const disc = b * b - a * c;
     if (disc >= 0) {
       const s = Math.sqrt(disc);
-      for (const tCand of [(-b - s) / a, (-b + s) / a]) {
-        if (tCand > tMin && tCand < bestT) {
-          const z = oz + tCand * dz;
-          if (Math.abs(z) <= halfZ) {
-            bestT = tCand;
-            bestNx = (ox + tCand * dx) / r;
-            bestNy = (oy + tCand * dy) / r;
-            bestNz = 0;
-            hit = true;
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  if (Math.abs(dz) > 1e-12) {
-    for (const sign of [-1, 1] as const) {
-      const tCap = (sign * halfZ - oz) / dz;
-      if (tCap > tMin && tCap < bestT) {
-        const px = ox + tCap * dx;
-        const py = oy + tCap * dy;
-        if (px * px + py * py <= r * r) {
-          bestT = tCap;
-          bestNx = 0;
-          bestNy = 0;
-          bestNz = sign;
+      const invA = 1 / a;
+      const t0 = (-b - s) * invA;
+      if (t0 > tMin && t0 < bestT && Math.abs(oz + t0 * dz) <= halfZ) {
+        bestT = t0;
+        bestNx = (ox + t0 * dx) / r;
+        bestNy = (oy + t0 * dy) / r;
+        bestNz = 0;
+        hit = true;
+      } else {
+        const t1 = (-b + s) * invA;
+        if (t1 > tMin && t1 < bestT && Math.abs(oz + t1 * dz) <= halfZ) {
+          bestT = t1;
+          bestNx = (ox + t1 * dx) / r;
+          bestNy = (oy + t1 * dy) / r;
+          bestNz = 0;
           hit = true;
         }
       }
     }
   }
 
-  return hit ? { t: bestT, nx: bestNx, ny: bestNy, nz: bestNz } : undefined;
+  if (Math.abs(dz) > 1e-12) {
+    const invDz = 1 / dz;
+    const rSq = r * r;
+    const tCapNeg = (-halfZ - oz) * invDz;
+    if (tCapNeg > tMin && tCapNeg < bestT) {
+      const px = ox + tCapNeg * dx;
+      const py = oy + tCapNeg * dy;
+      if (px * px + py * py <= rSq) {
+        bestT = tCapNeg;
+        bestNx = 0;
+        bestNy = 0;
+        bestNz = -1;
+        hit = true;
+      }
+    }
+    const tCapPos = (halfZ - oz) * invDz;
+    if (tCapPos > tMin && tCapPos < bestT) {
+      const px = ox + tCapPos * dx;
+      const py = oy + tCapPos * dy;
+      if (px * px + py * py <= rSq) {
+        bestT = tCapPos;
+        bestNx = 0;
+        bestNy = 0;
+        bestNz = 1;
+        hit = true;
+      }
+    }
+  }
+
+  if (!hit) return false;
+  primHit.t = bestT;
+  primHit.nx = bestNx;
+  primHit.ny = bestNy;
+  primHit.nz = bestNz;
+  return true;
 }
 
 function intersectCapsuleZ(
@@ -243,9 +354,7 @@ function intersectCapsuleZ(
   halfZ: number,
   tMin: number,
   tMax: number,
-):
-  | { readonly t: number; readonly nx: number; readonly ny: number; readonly nz: number }
-  | undefined {
+): boolean {
   let bestT = tMax;
   let bestNx = 0;
   let bestNy = 0;
@@ -273,18 +382,40 @@ function intersectCapsuleZ(
     }
   }
 
-  for (const cz of [-halfZ, halfZ] as const) {
-    const cap = intersectSphere(ox, oy, oz - cz, dx, dy, dz, r, tMin, bestT);
-    if (cap !== undefined) {
-      bestT = cap.t;
-      bestNx = cap.nx;
-      bestNy = cap.ny;
-      bestNz = cap.nz;
-      hit = true;
-    }
+  if (intersectSphere(ox, oy, oz + halfZ, dx, dy, dz, r, tMin, bestT)) {
+    bestT = primHit.t;
+    bestNx = primHit.nx;
+    bestNy = primHit.ny;
+    bestNz = primHit.nz;
+    hit = true;
+  }
+  if (intersectSphere(ox, oy, oz - halfZ, dx, dy, dz, r, tMin, bestT)) {
+    bestT = primHit.t;
+    bestNx = primHit.nx;
+    bestNy = primHit.ny;
+    bestNz = primHit.nz;
+    hit = true;
   }
 
-  return hit ? { t: bestT, nx: bestNx, ny: bestNy, nz: bestNz } : undefined;
+  if (!hit) return false;
+  primHit.t = bestT;
+  primHit.nx = bestNx;
+  primHit.ny = bestNy;
+  primHit.nz = bestNz;
+  return true;
+}
+
+interface GeomCullSpec {
+  readonly oxJ: number;
+  readonly oyJ: number;
+  readonly ozJ: number;
+  readonly nearM: number;
+  readonly farM: number;
+  readonly radialDepth: boolean;
+  readonly minRz?: number;
+  readonly fwdX?: number;
+  readonly fwdY?: number;
+  readonly fwdZ?: number;
 }
 
 function buildGeomSnapshots(
@@ -292,9 +423,17 @@ function buildGeomSnapshots(
   excludeBodyId: number,
   geomXpos: Float64Array,
   geomXmat: Float64Array,
+  cull: GeomCullSpec,
 ): GeomWorldSnapshot[] {
   const activeGeoms: GeomWorldSnapshot[] = [];
-  for (const meta of geoms) {
+  const { oxJ, oyJ, ozJ, nearM, farM, radialDepth, minRz, fwdX, fwdY, fwdZ } = cull;
+  const hasConeCull =
+    minRz !== undefined && fwdX !== undefined && fwdY !== undefined && fwdZ !== undefined;
+  const sinMax = hasConeCull ? Math.sqrt(Math.max(0, 1 - minRz * minRz)) : 0;
+  const invMinRz = !radialDepth && hasConeCull ? 1 / Math.max(1e-4, minRz) : 1;
+
+  for (let i = 0; i < geoms.length; i += 1) {
+    const meta = geoms[i]!;
     if (meta.mjBodyId === excludeBodyId) continue;
     const g3 = meta.mjGeomId * 3;
     const g9 = meta.mjGeomId * 9;
@@ -311,14 +450,73 @@ function buildGeomSnapshots(
     const pxJ = (geomXpos[g3] ?? 0) + r00 * cxOff + r01 * cyOff + r02 * czOff;
     const pyJ = (geomXpos[g3 + 1] ?? 0) + r10 * cxOff + r11 * cyOff + r12 * czOff;
     const pzJ = (geomXpos[g3 + 2] ?? 0) + r20 * cxOff + r21 * cyOff + r22 * czOff;
-    activeGeoms.push({ meta, pxJ, pyJ, pzJ, r00, r01, r02, r10, r11, r12, r20, r21, r22 });
+
+    const rx = pxJ - oxJ;
+    const ry = pyJ - oyJ;
+    const rz = pzJ - ozJ;
+    const rSq = rx * rx + ry * ry + rz * rz;
+    const boundRadiusM = meta.boundRadiusM;
+    const boundRadiusSq = boundRadiusM * boundRadiusM;
+
+    if (radialDepth) {
+      const maxReach = farM + boundRadiusM;
+      if (rSq > maxReach * maxReach) continue;
+      if (nearM > boundRadiusM) {
+        const minReach = nearM - boundRadiusM;
+        if (rSq < minReach * minReach) continue;
+      }
+    } else if (hasConeCull) {
+      const projFwd = rx * fwdX + ry * fwdY + rz * fwdZ;
+      if (projFwd > farM + boundRadiusM || projFwd < nearM - boundRadiusM) continue;
+      const maxReach = farM * invMinRz + boundRadiusM;
+      if (rSq > maxReach * maxReach) continue;
+    }
+
+    if (hasConeCull) {
+      const projFwd = rx * fwdX + ry * fwdY + rz * fwdZ;
+      const perpFwd = Math.sqrt(Math.max(0, rSq - projFwd * projFwd));
+      const distCone = perpFwd * minRz - projFwd * sinMax;
+      if (distCone > boundRadiusM) continue;
+      if (distCone > 0 && projFwd * minRz + perpFwd * sinMax < 0 && rSq > boundRadiusSq) continue;
+    }
+
+    const oxL = -r00 * rx - r10 * ry - r20 * rz;
+    const oyL = -r01 * rx - r11 * ry - r21 * rz;
+    const ozL = -r02 * rx - r12 * ry - r22 * rz;
+
+    activeGeoms.push({
+      meta,
+      pxJ,
+      pyJ,
+      pzJ,
+      r00,
+      r01,
+      r02,
+      r10,
+      r11,
+      r12,
+      r20,
+      r21,
+      r22,
+      rx,
+      ry,
+      rz,
+      rSq,
+      boundRadiusM,
+      boundRadiusSq,
+      oxL,
+      oyL,
+      ozL,
+    });
+  }
+
+  if (activeGeoms.length > 1) {
+    activeGeoms.sort((a, b) => a.rSq - b.rSq);
   }
   return activeGeoms;
 }
 
 function castSingleRayWorldJ(
-  oxJ: number,
-  oyJ: number,
   ozJ: number,
   dxJ: number,
   dyJ: number,
@@ -327,18 +525,12 @@ function castSingleRayWorldJ(
   maxT: number,
   activeGeoms: readonly GeomWorldSnapshot[],
   ground: GroundCameraConfig,
-): {
-  readonly bestT: number;
-  readonly hitGround: boolean;
-  readonly hitGeom: GeomWorldSnapshot | undefined;
-  readonly hitLocalNormal: readonly [number, number, number] | undefined;
-  readonly hitLocalX: number;
-  readonly hitLocalY: number;
-  readonly hitLocalZ: number;
-} {
+): void {
   let bestT = maxT;
   let hitGeom: GeomWorldSnapshot | undefined;
-  let hitLocalNormal: readonly [number, number, number] | undefined;
+  let hitLocalNx = 0;
+  let hitLocalNy = 0;
+  let hitLocalNz = 0;
   let hitLocalX = 0;
   let hitLocalY = 0;
   let hitLocalZ = 0;
@@ -354,31 +546,23 @@ function castSingleRayWorldJ(
 
   for (let gi = 0; gi < activeGeoms.length; gi += 1) {
     const g = activeGeoms[gi]!;
-    const rx = g.pxJ - oxJ;
-    const ry = g.pyJ - oyJ;
-    const rz = g.pzJ - ozJ;
-    const proj = rx * dxJ + ry * dyJ + rz * dzJ;
-    const maxDist = bestT + g.meta.boundRadiusM;
-    if (proj < -g.meta.boundRadiusM || proj > maxDist) continue;
-    const perpSq = rx * rx + ry * ry + rz * rz - proj * proj;
-    if (perpSq > g.meta.boundRadiusM * g.meta.boundRadiusM) continue;
+    const proj = g.rx * dxJ + g.ry * dyJ + g.rz * dzJ;
+    const rad = g.boundRadiusM;
+    if (proj < -rad || proj > bestT + rad) continue;
+    const perpSq = g.rSq - proj * proj;
+    if (perpSq > g.boundRadiusSq) continue;
 
-    const oxL = -g.r00 * rx - g.r10 * ry - g.r20 * rz;
-    const oyL = -g.r01 * rx - g.r11 * ry - g.r21 * rz;
-    const ozL = -g.r02 * rx - g.r12 * ry - g.r22 * rz;
     const dxL = g.r00 * dxJ + g.r10 * dyJ + g.r20 * dzJ;
     const dyL = g.r01 * dxJ + g.r11 * dyJ + g.r21 * dzJ;
     const dzL = g.r02 * dxJ + g.r12 * dyJ + g.r22 * dzJ;
 
     const shape = g.meta.shape;
-    let hit:
-      | { readonly t: number; readonly nx: number; readonly ny: number; readonly nz: number }
-      | undefined;
+    let didHit: boolean;
     if (shape.kind === 'box') {
-      hit = intersectBox(
-        oxL,
-        oyL,
-        ozL,
+      didHit = intersectBox(
+        g.oxL,
+        g.oyL,
+        g.ozL,
         dxL,
         dyL,
         dzL,
@@ -389,12 +573,12 @@ function castSingleRayWorldJ(
         bestT,
       );
     } else if (shape.kind === 'sphere') {
-      hit = intersectSphere(oxL, oyL, ozL, dxL, dyL, dzL, shape.radiusM, tMin, bestT);
+      didHit = intersectSphere(g.oxL, g.oyL, g.ozL, dxL, dyL, dzL, shape.radiusM, tMin, bestT);
     } else if (shape.kind === 'cylinder') {
-      hit = intersectCylinderZ(
-        oxL,
-        oyL,
-        ozL,
+      didHit = intersectCylinderZ(
+        g.oxL,
+        g.oyL,
+        g.ozL,
         dxL,
         dyL,
         dzL,
@@ -404,10 +588,10 @@ function castSingleRayWorldJ(
         bestT,
       );
     } else {
-      hit = intersectCapsuleZ(
-        oxL,
-        oyL,
-        ozL,
+      didHit = intersectCapsuleZ(
+        g.oxL,
+        g.oyL,
+        g.ozL,
         dxL,
         dyL,
         dzL,
@@ -418,18 +602,28 @@ function castSingleRayWorldJ(
       );
     }
 
-    if (hit !== undefined && hit.t < bestT) {
-      bestT = hit.t;
+    if (didHit && primHit.t < bestT) {
+      bestT = primHit.t;
       hitGround = false;
       hitGeom = g;
-      hitLocalNormal = [hit.nx, hit.ny, hit.nz];
-      hitLocalX = oxL + hit.t * dxL + g.meta.centerOffsetJ[0];
-      hitLocalY = oyL + hit.t * dyL + g.meta.centerOffsetJ[1];
-      hitLocalZ = ozL + hit.t * dzL + g.meta.centerOffsetJ[2];
+      hitLocalNx = primHit.nx;
+      hitLocalNy = primHit.ny;
+      hitLocalNz = primHit.nz;
+      hitLocalX = g.oxL + primHit.t * dxL + g.meta.centerOffsetJ[0];
+      hitLocalY = g.oyL + primHit.t * dyL + g.meta.centerOffsetJ[1];
+      hitLocalZ = g.ozL + primHit.t * dzL + g.meta.centerOffsetJ[2];
     }
   }
 
-  return { bestT, hitGround, hitGeom, hitLocalNormal, hitLocalX, hitLocalY, hitLocalZ };
+  rayHit.bestT = bestT;
+  rayHit.hitGround = hitGround;
+  rayHit.hitGeom = hitGeom;
+  rayHit.hitLocalNx = hitLocalNx;
+  rayHit.hitLocalNy = hitLocalNy;
+  rayHit.hitLocalNz = hitLocalNz;
+  rayHit.hitLocalX = hitLocalX;
+  rayHit.hitLocalY = hitLocalY;
+  rayHit.hitLocalZ = hitLocalZ;
 }
 
 function castRayArrayRays(
@@ -458,14 +652,21 @@ function castRayArrayRays(
   const oxJ = sensorWorld.posM[0];
   const oyJ = -sensorWorld.posM[2];
   const ozJ = sensorWorld.posM[1];
-  const activeGeoms = buildGeomSnapshots(geoms, array.mjBodyId, geomXpos, geomXmat);
+  const maxRangeM = array.maxRangeMm / 1000;
+  const activeGeoms = buildGeomSnapshots(geoms, array.mjBodyId, geomXpos, geomXmat, {
+    oxJ,
+    oyJ,
+    ozJ,
+    nearM: 0,
+    farM: maxRangeM,
+    radialDepth: true,
+  });
 
   const azimuthCount = array.azimuthDeg.length;
   const elevationCount = array.elevationDeg.length;
   const total = azimuthCount * elevationCount;
   const distancesMm = new Float32Array(total);
   const hits = new Uint8Array(total);
-  const maxRangeM = array.maxRangeMm / 1000;
   const degToRad = Math.PI / 180;
 
   let outIdx = 0;
@@ -485,22 +686,11 @@ function castRayArrayRays(
       const dyJ = -worldDirMica[2];
       const dzJ = worldDirMica[1];
 
-      const res = castSingleRayWorldJ(
-        oxJ,
-        oyJ,
-        ozJ,
-        dxJ,
-        dyJ,
-        dzJ,
-        0,
-        maxRangeM,
-        activeGeoms,
-        ground,
-      );
+      castSingleRayWorldJ(ozJ, dxJ, dyJ, dzJ, 0, maxRangeM, activeGeoms, ground);
       let distMm: number;
-      if (res.hitGround || res.hitGeom !== undefined) {
+      if (rayHit.hitGround || rayHit.hitGeom !== undefined) {
         const rawMm =
-          res.bestT * 1000 +
+          rayHit.bestT * 1000 +
           (applyNoise && array.noiseStdMm > 0 ? array.sampleNoise() * array.noiseStdMm : 0);
         distMm = Math.max(0, Math.min(array.maxRangeMm, rawMm));
         hits[outIdx] = 1;
@@ -582,8 +772,9 @@ export function renderCameraFrame(
   bodyXquat: Float64Array,
   geomXpos: Float64Array,
   geomXmat: Float64Array,
+  applyNoise = true,
 ): ModelCameraFrame {
-  const { width, height, fovDeg, nearMm, farMm, format } = camera;
+  const { width, height, nearMm, farMm, format, rayTable } = camera;
   const nearM = nearMm / 1000;
   const farM = farMm / 1000;
 
@@ -597,171 +788,220 @@ export function renderCameraFrame(
   const camOyJ = -camWorld.posM[2];
   const camOzJ = camWorld.posM[1];
 
-  const forwardJ = [forwardMica[0], -forwardMica[2], forwardMica[1]] as const;
-  const upJ = [upMica[0], -upMica[2], upMica[1]] as const;
-  const rightJ = [rightMica[0], -rightMica[2], rightMica[1]] as const;
+  const fwdX = forwardMica[0];
+  const fwdY = -forwardMica[2];
+  const fwdZ = forwardMica[1];
+  const upX = upMica[0];
+  const upY = -upMica[2];
+  const upZ = upMica[1];
+  const rightX = rightMica[0];
+  const rightY = -rightMica[2];
+  const rightZ = rightMica[1];
 
-  const activeGeoms = buildGeomSnapshots(geoms, camera.mjBodyId, geomXpos, geomXmat);
+  const { rayDirs, validMask, vignetteGain, radialDepth, minRz } = rayTable;
 
-  const tanHalfY = Math.tan(((fovDeg * Math.PI) / 180) * 0.5);
-  const tanHalfX = tanHalfY * (width / height);
+  const activeGeoms = buildGeomSnapshots(geoms, camera.mjBodyId, geomXpos, geomXmat, {
+    oxJ: camOxJ,
+    oyJ: camOyJ,
+    ozJ: camOzJ,
+    nearM,
+    farM,
+    radialDepth,
+    minRz,
+    fwdX,
+    fwdY,
+    fwdZ,
+  });
 
-  const depthData = format === 'depth' ? new Float32Array(width * height) : undefined;
-  const byteData =
-    format === 'depth' ? undefined : new Uint8Array(width * height * (format === 'rgb' ? 3 : 1));
+  const pixelCount = width * height;
+  const isDepth = format === 'depth';
+  const isRgb = format === 'rgb';
+  const depthData = isDepth ? new Float32Array(pixelCount) : undefined;
+  const byteData = isDepth ? undefined : new Uint8Array(pixelCount * (isRgb ? 3 : 1));
+  const noiseStd = applyNoise && camera.noiseStd > 0 ? camera.noiseStd : 0;
+  const sampleNoise = camera.sampleNoise;
+  const hasTapes = ground.tapes !== undefined && ground.tapes.length > 0;
+  const tapes = ground.tapes;
+  const groundTex = ground.texture;
 
-  for (let py = 0; py < height; py += 1) {
-    const ny = 1 - ((py + 0.5) / height) * 2;
-    const vy = ny * tanHalfY;
-    for (let px = 0; px < width; px += 1) {
-      const nx = ((px + 0.5) / width) * 2 - 1;
-      const vx = nx * tanHalfX;
+  for (let pixelIndex = 0; pixelIndex < pixelCount; pixelIndex += 1) {
+    if (validMask !== undefined && validMask[pixelIndex] === 0) {
+      if (isDepth) {
+        depthData![pixelIndex] = farMm;
+      } else if (isRgb) {
+        const idx3 = pixelIndex * 3;
+        byteData![idx3] = 0;
+        byteData![idx3 + 1] = 0;
+        byteData![idx3 + 2] = 0;
+      } else {
+        byteData![pixelIndex] = 0;
+      }
+      continue;
+    }
 
-      const rawDxJ = forwardJ[0] + rightJ[0] * vx + upJ[0] * vy;
-      const rawDyJ = forwardJ[1] + rightJ[1] * vx + upJ[1] * vy;
-      const rawDzJ = forwardJ[2] + rightJ[2] * vx + upJ[2] * vy;
-      const dirLen = Math.hypot(rawDxJ, rawDyJ, rawDzJ);
-      const invLen = 1 / dirLen;
-      const dxJ = rawDxJ * invLen;
-      const dyJ = rawDyJ * invLen;
-      const dzJ = rawDzJ * invLen;
+    const base = pixelIndex * 3;
+    const rx = rayDirs[base]!;
+    const ry = rayDirs[base + 1]!;
+    const rz = rayDirs[base + 2]!;
 
-      const { bestT, hitGround, hitGeom, hitLocalNormal, hitLocalX, hitLocalY, hitLocalZ } =
-        castSingleRayWorldJ(
-          camOxJ,
-          camOyJ,
-          camOzJ,
-          dxJ,
-          dyJ,
-          dzJ,
-          nearM * dirLen,
-          farM * dirLen,
-          activeGeoms,
-          ground,
+    const dxJ = fwdX * rz + rightX * rx + upX * ry;
+    const dyJ = fwdY * rz + rightY * rx + upY * ry;
+    const dzJ = fwdZ * rz + rightZ * rx + upZ * ry;
+
+    const tMin = radialDepth ? nearM : nearM / rz;
+    const tMax = radialDepth ? farM : farM / rz;
+
+    castSingleRayWorldJ(camOzJ, dxJ, dyJ, dzJ, tMin, tMax, activeGeoms, ground);
+
+    if (isDepth) {
+      if (!rayHit.hitGround && rayHit.hitGeom === undefined) {
+        depthData![pixelIndex] = farMm;
+      } else {
+        depthData![pixelIndex] = radialDepth ? rayHit.bestT * 1000 : rayHit.bestT * rz * 1000;
+      }
+      continue;
+    }
+
+    let outR = BG_R;
+    let outG = BG_G;
+    let outB = BG_B;
+
+    if (rayHit.hitGround) {
+      const hitXM = camOxJ + rayHit.bestT * dxJ;
+      const hitZMica = -(camOyJ + rayHit.bestT * dyJ);
+      let hitSampled = false;
+      if (hasTapes) {
+        hitSampled = sampleSceneTapesInto(
+          tapes!,
+          hitXM * 1000,
+          ground.yM * 1000,
+          hitZMica * 1000,
+          shadeRgb,
         );
+      }
+      if (!hitSampled && groundTex !== undefined) {
+        hitSampled = sampleGroundSurfaceInto(
+          groundTex,
+          hitXM * 1000,
+          hitZMica * 1000,
+          DEFAULT_GROUND_FALLBACK,
+          0.24,
+          shadeRgb,
+        );
+      }
+      if (hitSampled) {
+        const scale = GROUND_SHADE * 255;
+        const r = Math.round(shadeRgb[0] * scale);
+        const g = Math.round(shadeRgb[1] * scale);
+        const b = Math.round(shadeRgb[2] * scale);
+        outR = r < 0 ? 0 : r > 255 ? 255 : r;
+        outG = g < 0 ? 0 : g > 255 ? 255 : g;
+        outB = b < 0 ? 0 : b > 255 ? 255 : b;
+      } else {
+        const cx = Math.floor(hitXM * 5); // 200 mm tiles
+        const cz = Math.floor(hitZMica * 5);
+        const checker = ((cx + cz) & 1) === 0 ? 0.28 : 0.2;
+        const vRaw = Math.round(checker * GROUND_SHADE * 255);
+        const v = vRaw > 255 ? 255 : vRaw;
+        outR = v;
+        outG = v;
+        outB = v;
+      }
+    } else if (rayHit.hitGeom !== undefined) {
+      const gHit = rayHit.hitGeom;
+      const lnx = rayHit.hitLocalNx;
+      const lny = rayHit.hitLocalNy;
+      const lnz = rayHit.hitLocalNz;
+      const nJx = gHit.r00 * lnx + gHit.r01 * lny + gHit.r02 * lnz;
+      const nJy = gHit.r10 * lnx + gHit.r11 * lny + gHit.r12 * lnz;
+      const nJz = gHit.r20 * lnx + gHit.r21 * lny + gHit.r22 * lnz;
+      const ndotlRaw = nJx * SUN_MICA[0] + nJz * SUN_MICA[1] - nJy * SUN_MICA[2];
+      const ndotl = ndotlRaw > 0 ? ndotlRaw : 0;
+      const shade = 0.35 + 0.65 * ndotl;
 
-      const pixelIndex = py * width + px;
-      if (depthData !== undefined) {
-        if (!hitGround && hitGeom === undefined) {
-          depthData[pixelIndex] = farMm;
-        } else {
-          // Perspective Z-depth along optical axis (+Z camera)
-          depthData[pixelIndex] = (bestT / dirLen) * 1000;
-        }
-        continue;
+      let baseR = DEFAULT_ALBEDO_GRAY;
+      let baseG = DEFAULT_ALBEDO_GRAY;
+      let baseB = DEFAULT_ALBEDO_GRAY;
+
+      let tapeHit = false;
+      if (hasTapes) {
+        const hitXMicaMm = (camOxJ + rayHit.bestT * dxJ) * 1000;
+        const hitYMicaMm = (camOzJ + rayHit.bestT * dzJ) * 1000;
+        const hitZMicaMm = -(camOyJ + rayHit.bestT * dyJ) * 1000;
+        tapeHit = sampleSceneTapesInto(tapes!, hitXMicaMm, hitYMicaMm, hitZMicaMm, shadeRgb);
       }
 
-      let outR = BG_R;
-      let outG = BG_G;
-      let outB = BG_B;
-
-      if (hitGround) {
-        const hitXM = camOxJ + bestT * dxJ;
-        const hitZMica = -(camOyJ + bestT * dyJ);
-        const shade = 0.35 + 0.65 * Math.max(0, SUN_MICA[1]);
-        const tapeSample =
-          ground.tapes === undefined
-            ? undefined
-            : sampleSceneTapes(ground.tapes, hitXM * 1000, ground.yM * 1000, hitZMica * 1000);
-        const sampled =
-          tapeSample ??
-          (ground.texture === undefined
-            ? undefined
-            : sampleGroundSurface(
-                ground.texture,
-                hitXM * 1000,
-                hitZMica * 1000,
-                [0.24, 0.24, 0.24],
-                0.24,
-              ));
-        if (sampled !== undefined) {
-          outR = Math.round(Math.min(255, Math.max(0, sampled.color[0] * shade * 255)));
-          outG = Math.round(Math.min(255, Math.max(0, sampled.color[1] * shade * 255)));
-          outB = Math.round(Math.min(255, Math.max(0, sampled.color[2] * shade * 255)));
-        } else {
-          const cx = Math.floor(hitXM * 5); // 200 mm tiles
-          const cz = Math.floor(hitZMica * 5);
-          const checker = ((cx + cz) & 1) === 0 ? 0.28 : 0.2;
-          const v = Math.round(Math.min(255, checker * shade * 255));
-          outR = v;
-          outG = v;
-          outB = v;
-        }
-      } else if (hitGeom !== undefined && hitLocalNormal !== undefined) {
-        const nJx =
-          hitGeom.r00 * hitLocalNormal[0] +
-          hitGeom.r01 * hitLocalNormal[1] +
-          hitGeom.r02 * hitLocalNormal[2];
-        const nJy =
-          hitGeom.r10 * hitLocalNormal[0] +
-          hitGeom.r11 * hitLocalNormal[1] +
-          hitGeom.r12 * hitLocalNormal[2];
-        const nJz =
-          hitGeom.r20 * hitLocalNormal[0] +
-          hitGeom.r21 * hitLocalNormal[1] +
-          hitGeom.r22 * hitLocalNormal[2];
-        const nMicaX = nJx;
-        const nMicaY = nJz;
-        const nMicaZ = -nJy;
-        const ndotl = Math.max(
-          0,
-          nMicaX * SUN_MICA[0] + nMicaY * SUN_MICA[1] + nMicaZ * SUN_MICA[2],
-        );
-        const shade = 0.35 + 0.65 * ndotl;
-
-        let baseColor: readonly [number, number, number] = [
-          DEFAULT_ALBEDO_GRAY,
-          DEFAULT_ALBEDO_GRAY,
-          DEFAULT_ALBEDO_GRAY,
-        ];
-        const hitXMicaMm = (camOxJ + bestT * dxJ) * 1000;
-        const hitYMicaMm = (camOzJ + bestT * dzJ) * 1000;
-        const hitZMicaMm = -(camOyJ + bestT * dyJ) * 1000;
-        const tapeSample =
-          ground.tapes === undefined
-            ? undefined
-            : sampleSceneTapes(ground.tapes, hitXMicaMm, hitYMicaMm, hitZMicaMm);
-        const sampler = hitGeom.meta.sampler;
-        if (tapeSample !== undefined) {
-          baseColor = tapeSample.color;
-        } else if (sampler !== undefined) {
+      if (tapeHit) {
+        baseR = shadeRgb[0];
+        baseG = shadeRgb[1];
+        baseB = shadeRgb[2];
+      } else {
+        const sampler = gHit.meta.sampler;
+        if (sampler !== undefined) {
           if (sampler.map !== undefined && sampler.sizeMm !== undefined) {
-            const localJ: readonly [number, number, number] = sampler.isZAligned
-              ? [hitLocalX, -hitLocalZ, hitLocalY]
-              : [hitLocalX, hitLocalY, hitLocalZ];
-            const [lxMm, , lzMm] = mujocoPointToMica(localJ);
+            const lxMm = rayHit.hitLocalX * 1000;
+            const lzMm = (sampler.isZAligned ? rayHit.hitLocalZ : -rayHit.hitLocalY) * 1000;
             const u = lxMm / sampler.sizeMm[0] + 0.5;
             const v = lzMm / sampler.sizeMm[1] + 0.5;
-            baseColor = sampleRasterTexture(
+            sampleRasterTextureInto(
               sampler.map,
               u,
               v,
               sampler.fallbackColor,
               sampler.fallbackReflectance,
-            ).color;
+              shadeRgb,
+            );
+            baseR = shadeRgb[0];
+            baseG = shadeRgb[1];
+            baseB = shadeRgb[2];
           } else if (sampler.fallbackColor !== undefined) {
-            baseColor = sampler.fallbackColor;
+            baseR = sampler.fallbackColor[0];
+            baseG = sampler.fallbackColor[1];
+            baseB = sampler.fallbackColor[2];
           } else if (sampler.fallbackReflectance !== undefined) {
-            baseColor = [
-              sampler.fallbackReflectance,
-              sampler.fallbackReflectance,
-              sampler.fallbackReflectance,
-            ];
+            baseR = sampler.fallbackReflectance;
+            baseG = sampler.fallbackReflectance;
+            baseB = sampler.fallbackReflectance;
           }
         }
-        outR = Math.round(Math.min(255, Math.max(0, baseColor[0] * shade * 255)));
-        outG = Math.round(Math.min(255, Math.max(0, baseColor[1] * shade * 255)));
-        outB = Math.round(Math.min(255, Math.max(0, baseColor[2] * shade * 255)));
       }
 
-      if (format === 'rgb') {
-        const idx3 = pixelIndex * 3;
-        byteData![idx3] = outR;
-        byteData![idx3 + 1] = outG;
-        byteData![idx3 + 2] = outB;
-      } else {
-        byteData![pixelIndex] = Math.round(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+      const scale = shade * 255;
+      const r = Math.round(baseR * scale);
+      const g = Math.round(baseG * scale);
+      const b = Math.round(baseB * scale);
+      outR = r < 0 ? 0 : r > 255 ? 255 : r;
+      outG = g < 0 ? 0 : g > 255 ? 255 : g;
+      outB = b < 0 ? 0 : b > 255 ? 255 : b;
+    }
+
+    if (vignetteGain !== undefined) {
+      const gain = vignetteGain[pixelIndex]!;
+      outR = Math.round(outR * gain);
+      outG = Math.round(outG * gain);
+      outB = Math.round(outB * gain);
+    }
+
+    if (isRgb) {
+      if (noiseStd > 0) {
+        const r = Math.round(outR + sampleNoise() * noiseStd);
+        const g = Math.round(outG + sampleNoise() * noiseStd);
+        const b = Math.round(outB + sampleNoise() * noiseStd);
+        outR = r < 0 ? 0 : r > 255 ? 255 : r;
+        outG = g < 0 ? 0 : g > 255 ? 255 : g;
+        outB = b < 0 ? 0 : b > 255 ? 255 : b;
       }
+      const idx3 = pixelIndex * 3;
+      byteData![idx3] = outR;
+      byteData![idx3 + 1] = outG;
+      byteData![idx3 + 2] = outB;
+    } else {
+      let luma = Math.round(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+      if (noiseStd > 0) {
+        luma = Math.round(luma + sampleNoise() * noiseStd);
+        luma = luma < 0 ? 0 : luma > 255 ? 255 : luma;
+      }
+      byteData![pixelIndex] = luma;
     }
   }
 

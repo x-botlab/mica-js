@@ -1,0 +1,185 @@
+{
+  "publisher": "demo",
+  "name": "camera-module",
+  "version": "1.0.0",
+  "engines": {
+    "mica": "^1.0.0"
+  },
+  "displayName": "光学畸变摄像头",
+  "entries": {
+    "view3d": "view3d.js"
+  },
+  "pins": {
+    "GND": {}
+  },
+  "model": {
+    "entry": "model.js"
+  },
+  "properties": {
+    "lensPreset": {
+      "type": "enum",
+      "title": "镜头预设",
+      "default": "140-fisheye",
+      "order": 1,
+      "options": [
+        {
+          "value": "140-fisheye",
+          "label": "140° 鱼眼镜头"
+        },
+        {
+          "value": "170-fisheye",
+          "label": "170° 超广角鱼眼"
+        },
+        {
+          "value": "120-wide",
+          "label": "120° 广角 (Brown-Conrady)"
+        },
+        {
+          "value": "90-pinhole",
+          "label": "90° 理想针孔"
+        },
+        {
+          "value": "custom",
+          "label": "自定义参数"
+        }
+      ]
+    },
+    "format": {
+      "type": "enum",
+      "title": "图像格式",
+      "default": "rgb",
+      "order": 2,
+      "options": [
+        {
+          "value": "rgb",
+          "label": "RGB 彩色"
+        },
+        {
+          "value": "gray",
+          "label": "灰度 (MT9V03X)"
+        },
+        {
+          "value": "depth",
+          "label": "深度图"
+        }
+      ]
+    },
+    "circularMask": {
+      "type": "boolean",
+      "title": "像场圆裁切",
+      "default": false,
+      "order": 3
+    },
+    "vignette": {
+      "type": "number",
+      "title": "暗角强度",
+      "default": 0.25,
+      "min": 0,
+      "max": 1,
+      "step": 0.05,
+      "order": 4
+    },
+    "noiseStd": {
+      "type": "number",
+      "title": "传感器噪声",
+      "default": 0,
+      "min": 0,
+      "max": 30,
+      "step": 0.5,
+      "order": 5
+    },
+    "lensModel": {
+      "type": "enum",
+      "title": "自定义模型",
+      "group": "自定义光学参数",
+      "default": "fisheye",
+      "order": 10,
+      "options": [
+        {
+          "value": "fisheye",
+          "label": "Fisheye (Kannala-Brandt)"
+        },
+        {
+          "value": "brown-conrady",
+          "label": "Brown-Conrady"
+        },
+        {
+          "value": "pinhole",
+          "label": "Pinhole"
+        }
+      ]
+    },
+    "fovAxis": {
+      "type": "enum",
+      "title": "FOV 基准轴",
+      "group": "自定义光学参数",
+      "default": "diagonal",
+      "order": 11,
+      "options": [
+        {
+          "value": "diagonal",
+          "label": "对角线 (diagonal)"
+        },
+        {
+          "value": "vertical",
+          "label": "垂直 (vertical)"
+        },
+        {
+          "value": "horizontal",
+          "label": "水平 (horizontal)"
+        }
+      ]
+    },
+    "fovDeg": {
+      "type": "number",
+      "title": "视场角 (deg)",
+      "group": "自定义光学参数",
+      "default": 140,
+      "min": 10,
+      "max": 210,
+      "step": 5,
+      "unit": "deg",
+      "order": 12
+    },
+    "k1": {
+      "type": "number",
+      "title": "径向畸变 k1",
+      "group": "自定义光学参数",
+      "default": -0.04,
+      "min": -1,
+      "max": 1,
+      "step": 0.01,
+      "order": 13
+    },
+    "k2": {
+      "type": "number",
+      "title": "径向畸变 k2",
+      "group": "自定义光学参数",
+      "default": 0.008,
+      "min": -1,
+      "max": 1,
+      "step": 0.005,
+      "order": 14
+    },
+    "p1": {
+      "type": "number",
+      "title": "切向畸变 p1",
+      "group": "自定义光学参数",
+      "default": 0,
+      "min": -0.2,
+      "max": 0.2,
+      "step": 0.002,
+      "order": 15
+    },
+    "p2": {
+      "type": "number",
+      "title": "切向畸变 p2",
+      "group": "自定义光学参数",
+      "default": 0,
+      "min": -0.2,
+      "max": 0.2,
+      "step": 0.002,
+      "order": 16
+    }
+  }
+}

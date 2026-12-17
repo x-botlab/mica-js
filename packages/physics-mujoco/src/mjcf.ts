@@ -4,6 +4,7 @@ import {
   PhysicsRuntimeError,
   type CompiledPhysicsScene,
   type View3DBody,
+  type View3DCameraLens,
   type View3DCollider,
   type View3DColliderShape,
   type View3DForceTorqueSensor,
@@ -134,6 +135,7 @@ export interface CompiledMjcfCamera {
   readonly nearMm: number;
   readonly farMm: number;
   readonly format: ModelCameraFormat;
+  readonly lens?: View3DCameraLens;
 }
 
 export interface CompiledMjcfCameraGeom {
@@ -1197,6 +1199,7 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
         nearMm: cam.nearMm ?? 10,
         farMm: cam.farMm ?? 3000,
         format: cam.format ?? 'gray',
+        ...(cam.lens === undefined ? {} : { lens: cam.lens }),
       });
     }
 

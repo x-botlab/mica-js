@@ -28,6 +28,7 @@ import type {
 import type {
   PhysicsSensorDebugSnapshot,
   PhysicsWorldPoseFrame,
+  View3DCameraLens,
   View3DColliderShape,
   View3DRayArray,
 } from '@mica-js/sdk/view3d';
@@ -315,6 +316,7 @@ export class DebugOverlay {
           cam.nearMm ?? 10,
           cam.farMm ?? 1000,
           material,
+          cam.lens,
         );
         this.#cameraGroup.add(frustum);
         this.#trackObject(frustum, frame, cam.pose);
@@ -1111,12 +1113,25 @@ function createCameraFrustum(
   nearMm: number,
   farMm: number,
   material: LineBasicMaterial,
+  lens?: View3DCameraLens,
 ): LineSegments {
   const near = Math.min(40, Math.max(5, nearMm));
   const farVis = Math.max(near + 20, Math.min(farMm, 260));
-  const aspect = height > 0 ? width / height : 1;
-  const tanY = Math.tan(((fovDeg * Math.PI) / 180) * 0.5);
-  const tanX = tanY * aspect;
+  const safeW = width > 0 ? width : 1;
+  const safeH = height > 0 ? height : 1;
+  const maxHalfRad = (75 * Math.PI) / 180;
+  const maxTan = Math.tan(maxHalfRad);
+  const rawHalfRad = Math.max(0.01, Math.min(maxHalfRad, ((fovDeg * Math.PI) / 180) * 0.5));
+  const fovAxis = lens?.fovAxis ?? 'vertical';
+  const halfRef =
+    fovAxis === 'horizontal'
+      ? safeW * 0.5
+      : fovAxis === 'diagonal'
+        ? Math.hypot(safeW, safeH) * 0.5
+        : safeH * 0.5;
+  const focal = halfRef / Math.tan(rawHalfRad);
+  const tanY = Math.min(maxTan, (safeH * 0.5) / focal);
+  const tanX = Math.min(maxTan, (safeW * 0.5) / focal);
 
   const nw = tanX * near;
   const nh = tanY * near;

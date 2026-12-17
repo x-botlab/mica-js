@@ -27,6 +27,7 @@ try {
     ['control-console', '交互控制面板'],
     ['robotics-arena', '综合测试场'],
     ['sensor-rover', '多传感器巡检车'],
+    ['camera-module', '光学畸变摄像头'],
   ]) {
     const root = join(staging, directory);
     await cp(join(examples, directory), root, { recursive: true });

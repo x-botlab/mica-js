@@ -928,6 +928,69 @@ device AngleSensor() {
               ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, fovDeg: 170 });
             } else if (mode === 'bad-cam-clip') {
               ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, nearMm: 100, farMm: 50 });
+            } else if (mode === 'valid-cam-lens') {
+              ctx.addCamera({
+                id: 'bc',
+                body: 'base',
+                pose: idPose,
+                width: 188,
+                height: 120,
+                fovDeg: 90,
+                lens: {
+                  model: 'brown-conrady',
+                  fovAxis: 'horizontal',
+                  k1: -0.25,
+                  k2: 0.08,
+                  k3: -0.01,
+                  p1: 0.001,
+                  p2: -0.002,
+                  principalOffset: [0.05, -0.03],
+                  vignette: 0.35,
+                  noiseStd: 2.5,
+                },
+              });
+              ctx.addCamera({
+                id: 'fe170',
+                body: 'base',
+                pose: idPose,
+                width: 188,
+                height: 120,
+                fovDeg: 170,
+                lens: {
+                  model: 'fisheye',
+                  fovAxis: 'diagonal',
+                  k1: -0.05,
+                  k2: 0.01,
+                  circularMask: true,
+                },
+              });
+              ctx.addCamera({
+                id: 'fe210',
+                body: 'base',
+                pose: idPose,
+                width: 188,
+                height: 120,
+                fovDeg: 210,
+                lens: { model: 'fisheye', fovAxis: 'diagonal' },
+              });
+            } else if (mode === 'bad-cam-lens-model') {
+              ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, lens: { model: 'cylindrical' } });
+            } else if (mode === 'bad-cam-lens-axis') {
+              ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, lens: { fovAxis: 'radial' } });
+            } else if (mode === 'bad-cam-bc-fov') {
+              ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, fovDeg: 170, lens: { model: 'brown-conrady' } });
+            } else if (mode === 'bad-cam-fe-fov') {
+              ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, fovDeg: 220, lens: { model: 'fisheye' } });
+            } else if (mode === 'bad-cam-fe-nonmono') {
+              ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, fovDeg: 180, lens: { model: 'fisheye', k1: -0.5 } });
+            } else if (mode === 'bad-cam-offset') {
+              ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, lens: { principalOffset: [0.6, 0] } });
+            } else if (mode === 'bad-cam-vignette') {
+              ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, lens: { vignette: 1.2 } });
+            } else if (mode === 'bad-cam-noise') {
+              ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, lens: { noiseStd: -0.5 } });
+            } else if (mode === 'bad-cam-coeff') {
+              ctx.addCamera({ id: 'c', body: 'base', pose: idPose, width: 16, height: 16, lens: { k1: Number.NaN } });
             }
             return {};
           }`,
@@ -1013,6 +1076,22 @@ device AngleSensor() {
     await expect(run('bad-cam-size')).rejects.toThrow('[4, 320]');
     await expect(run('bad-cam-fov')).rejects.toThrow('(5, 160)');
     await expect(run('bad-cam-clip')).rejects.toThrow('greater than nearMm');
+
+    const lensPlacement = await run('valid-cam-lens');
+    expect(lensPlacement.cameras).toHaveLength(3);
+    expect(lensPlacement.cameras![0]!.lens?.model).toBe('brown-conrady');
+    expect(lensPlacement.cameras![1]!.fovDeg).toBe(170);
+    expect(lensPlacement.cameras![2]!.fovDeg).toBe(210);
+
+    await expect(run('bad-cam-lens-model')).rejects.toThrow('lens.model');
+    await expect(run('bad-cam-lens-axis')).rejects.toThrow('lens.fovAxis');
+    await expect(run('bad-cam-bc-fov')).rejects.toThrow('(5, 160)');
+    await expect(run('bad-cam-fe-fov')).rejects.toThrow('(5, 220)');
+    await expect(run('bad-cam-fe-nonmono')).rejects.toThrow('strictly increasing');
+    await expect(run('bad-cam-offset')).rejects.toThrow('principalOffset');
+    await expect(run('bad-cam-vignette')).rejects.toThrow('vignette');
+    await expect(run('bad-cam-noise')).rejects.toThrow('noiseStd');
+    await expect(run('bad-cam-coeff')).rejects.toThrow('lens.k1');
   });
 
   it('validates P2 robotics primitives (rayArray, forceTorque, dynamicWeld, ball/spring/equality, scalar/beacon) and bridge isolation', async () => {

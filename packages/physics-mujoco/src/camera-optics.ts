@@ -1,0 +1,402 @@
+import type { View3DCameraLens } from '@mica-js/sdk/view3d';
+
+export interface CompiledCameraRayTable {
+  /** Per-pixel unit ray direction [rx, ry, rz] in camera-local frame (+rx right, +ry up, +rz forward). */
+  readonly rayDirs: Float64Array;
+  /** Allocated only when at least one pixel is masked out (circularMask / max angle / non-monotone foldback). */
+  readonly validMask?: Uint8Array;
+  /** Allocated only when `vignette > 0`, gains in [0, 1]. */
+  readonly vignetteGain?: Float32Array;
+  /** True for fisheye (radial clipping & radial depth); false for pinhole/brown-conrady (planar Z). */
+  readonly radialDepth: boolean;
+  /** Minimum rz across all valid pixels (cos of maximum half-FOV cone angle). */
+  readonly minRz: number;
+  /** Maximum rz across all valid pixels. */
+  readonly maxRz: number;
+  readonly validPixelCount: number;
+}
+
+export interface CameraRayTableSpec {
+  readonly width: number;
+  readonly height: number;
+  readonly fovDeg: number;
+  readonly lens?: View3DCameraLens;
+}
+
+const THETA_HARD_MAX_RAD = (175 * Math.PI) / 180;
+const NEWTON_TOL = 1e-7;
+const NEWTON_TOL_SQ = NEWTON_TOL * NEWTON_TOL;
+const BROWN_MAX_ITERS = 32;
+const BROWN_MAX_RADIUS = 1e4;
+const FISHEYE_MAX_ITERS = 32;
+
+function kbThetaD(theta: number, k1: number, k2: number, k3: number, k4: number): number {
+  const t2 = theta * theta;
+  return theta * (1 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))));
+}
+
+function kbThetaDPrime(theta: number, k1: number, k2: number, k3: number, k4: number): number {
+  const t2 = theta * theta;
+  return 1 + t2 * (3 * k1 + t2 * (5 * k2 + t2 * (7 * k3 + t2 * 9 * k4)));
+}
+
+function findFisheyeCriticalTheta(k1: number, k2: number, k3: number, k4: number): number {
+  const steps = 512;
+  let prevTheta = 0;
+  for (let i = 1; i <= steps; i += 1) {
+    const theta = (THETA_HARD_MAX_RAD * i) / steps;
+    if (kbThetaDPrime(theta, k1, k2, k3, k4) <= 1e-7) {
+      let lo = prevTheta;
+      let hi = theta;
+      for (let b = 0; b < 30; b += 1) {
+        const mid = 0.5 * (lo + hi);
+        if (kbThetaDPrime(mid, k1, k2, k3, k4) > 1e-7) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      return lo;
+    }
+    prevTheta = theta;
+  }
+  return THETA_HARD_MAX_RAD;
+}
+
+function solveFisheyeTheta(
+  rd: number,
+  thetaCrit: number,
+  k1: number,
+  k2: number,
+  k3: number,
+  k4: number,
+): number | undefined {
+  if (rd <= 0) return 0;
+  let lo = 0;
+  let hi = thetaCrit;
+  let theta = Math.min(thetaCrit, rd);
+  for (let iter = 0; iter < FISHEYE_MAX_ITERS; iter += 1) {
+    const f = kbThetaD(theta, k1, k2, k3, k4) - rd;
+    if (Math.abs(f) <= 1e-10) {
+      return theta;
+    }
+    if (f < 0) {
+      lo = theta;
+    } else {
+      hi = theta;
+    }
+    const df = kbThetaDPrime(theta, k1, k2, k3, k4);
+    let next = df > 1e-9 ? theta - f / df : 0.5 * (lo + hi);
+    if (!(next > lo && next < hi)) {
+      next = 0.5 * (lo + hi);
+    }
+    if (Math.abs(next - theta) <= 1e-11) {
+      return next;
+    }
+    theta = next;
+  }
+  return Math.abs(kbThetaD(theta, k1, k2, k3, k4) - rd) <= 1e-6 ? theta : undefined;
+}
+
+interface BrownConradyState {
+  xu: number;
+  yu: number;
+}
+
+function evalBrownConradyResidualAndJac(
+  xu: number,
+  yu: number,
+  xd: number,
+  yd: number,
+  k1: number,
+  k2: number,
+  k3: number,
+  p1: number,
+  p2: number,
+): {
+  ex: number;
+  ey: number;
+  errSq: number;
+  j00: number;
+  j01: number;
+  j10: number;
+  j11: number;
+  det: number;
+  trace: number;
+} {
+  const x2 = xu * xu;
+  const y2 = yu * yu;
+  const xy = xu * yu;
+  const r2 = x2 + y2;
+  const r4 = r2 * r2;
+  const r6 = r4 * r2;
+  const radial = 1 + k1 * r2 + k2 * r4 + k3 * r6;
+  const dradialDr2 = k1 + 2 * k2 * r2 + 3 * k3 * r4;
+
+  const fx = xu * radial + 2 * p1 * xy + p2 * (r2 + 2 * x2);
+  const fy = yu * radial + p1 * (r2 + 2 * y2) + 2 * p2 * xy;
+  const ex = fx - xd;
+  const ey = fy - yd;
+
+  const j00 = radial + 2 * x2 * dradialDr2 + 2 * p1 * yu + 6 * p2 * xu;
+  const j01 = 2 * xy * dradialDr2 + 2 * p1 * xu + 2 * p2 * yu;
+  const j10 = j01;
+  const j11 = radial + 2 * y2 * dradialDr2 + 6 * p1 * yu + 2 * p2 * xu;
+
+  return {
+    ex,
+    ey,
+    errSq: ex * ex + ey * ey,
+    j00,
+    j01,
+    j10,
+    j11,
+    det: j00 * j11 - j01 * j10,
+    trace: j00 + j11,
+  };
+}
+
+function isBrownOrientationPreserving(
+  xu: number,
+  yu: number,
+  k1: number,
+  k2: number,
+  k3: number,
+  p1: number,
+  p2: number,
+): boolean {
+  const r = evalBrownConradyResidualAndJac(xu, yu, 0, 0, k1, k2, k3, p1, p2);
+  return Number.isFinite(r.det) && Number.isFinite(r.trace) && r.det > 1e-6 && r.trace > 1e-6;
+}
+
+function solveBrownConradyUndistort(
+  xd: number,
+  yd: number,
+  k1: number,
+  k2: number,
+  k3: number,
+  p1: number,
+  p2: number,
+  out: BrownConradyState,
+): boolean {
+  // Start at (xd, yd) only if both it and midpoint lie in the orientation-preserving main branch;
+  // otherwise continue safely from the optical center (0, 0).
+  let xu = 0;
+  let yu = 0;
+  if (
+    isBrownOrientationPreserving(0.5 * xd, 0.5 * yd, k1, k2, k3, p1, p2) &&
+    isBrownOrientationPreserving(xd, yd, k1, k2, k3, p1, p2)
+  ) {
+    xu = xd;
+    yu = yd;
+  }
+
+  let cur = evalBrownConradyResidualAndJac(xu, yu, xd, yd, k1, k2, k3, p1, p2);
+  if (cur.det <= 1e-6 || cur.trace <= 1e-6) {
+    return false;
+  }
+
+  for (let iter = 0; iter < BROWN_MAX_ITERS; iter += 1) {
+    if (cur.errSq <= NEWTON_TOL_SQ) {
+      break;
+    }
+    const invDet = 1 / cur.det;
+    const stepX = (cur.j11 * cur.ex - cur.j01 * cur.ey) * invDet;
+    const stepY = (-cur.j10 * cur.ex + cur.j00 * cur.ey) * invDet;
+    if (!Number.isFinite(stepX) || !Number.isFinite(stepY)) {
+      return false;
+    }
+
+    let accepted = false;
+    let alpha = 1;
+    for (let ls = 0; ls < 12; ls += 1) {
+      const candX = xu - alpha * stepX;
+      const candY = yu - alpha * stepY;
+      if (candX * candX + candY * candY <= BROWN_MAX_RADIUS * BROWN_MAX_RADIUS) {
+        const cand = evalBrownConradyResidualAndJac(candX, candY, xd, yd, k1, k2, k3, p1, p2);
+        if (cand.det > 1e-6 && cand.trace > 1e-6 && cand.errSq < cur.errSq) {
+          xu = candX;
+          yu = candY;
+          cur = cand;
+          accepted = true;
+          break;
+        }
+      }
+      alpha *= 0.5;
+    }
+    if (!accepted) {
+      return false;
+    }
+  }
+
+  if (cur.errSq > 1e-10) {
+    return false;
+  }
+  if (xu * xu + yu * yu > BROWN_MAX_RADIUS * BROWN_MAX_RADIUS) {
+    return false;
+  }
+
+  // Verify the entire ray from center to (xu, yu) remains in the orientation-preserving branch.
+  for (const t of [0.25, 0.5, 0.75, 1.0]) {
+    if (!isBrownOrientationPreserving(t * xu, t * yu, k1, k2, k3, p1, p2)) {
+      return false;
+    }
+  }
+
+  out.xu = xu;
+  out.yu = yu;
+  return true;
+}
+
+export function buildCameraRayTable(spec: CameraRayTableSpec): CompiledCameraRayTable {
+  const { width, height, fovDeg, lens } = spec;
+  const model = lens?.model ?? 'pinhole';
+  const fovAxis = lens?.fovAxis ?? 'vertical';
+  const k1 = lens?.k1 ?? 0;
+  const k2 = lens?.k2 ?? 0;
+  const k3 = lens?.k3 ?? 0;
+  const k4 = lens?.k4 ?? 0;
+  const p1 = lens?.p1 ?? 0;
+  const p2 = lens?.p2 ?? 0;
+  const dxOff = lens?.principalOffset?.[0] ?? 0;
+  const dyOff = lens?.principalOffset?.[1] ?? 0;
+  const vignette = lens?.vignette ?? 0;
+  const circularMask = lens?.circularMask ?? false;
+
+  const cx = width * (0.5 + dxOff);
+  const cy = height * (0.5 + dyOff);
+  const halfRef =
+    fovAxis === 'horizontal'
+      ? width * 0.5
+      : fovAxis === 'diagonal'
+        ? Math.hypot(width, height) * 0.5
+        : height * 0.5;
+
+  const halfFovRad = (fovDeg * Math.PI) / 360;
+  const radialDepth = model === 'fisheye';
+  let focalPx: number;
+  if (radialDepth) {
+    const s = kbThetaD(halfFovRad, k1, k2, k3, k4);
+    if (!Number.isFinite(s) || s <= 1e-9) {
+      throw new Error(`Invalid fisheye focal scale at fovDeg=${fovDeg}`);
+    }
+    focalPx = halfRef / s;
+  } else {
+    focalPx = halfRef / Math.tan(halfFovRad);
+  }
+  const invFocal = 1 / focalPx;
+
+  const totalPixels = width * height;
+  const rayDirs = new Float64Array(totalPixels * 3);
+  const maskBuf = new Uint8Array(totalPixels);
+  let hasInvalid = false;
+
+  const vignetteGain = vignette > 0 ? new Float32Array(totalPixels) : undefined;
+  const vignetteNormSq = 1 / (width * 0.5 * (width * 0.5) + height * 0.5 * (height * 0.5));
+  const circleRadius = Math.min(width, height) * 0.5;
+  const circleRadiusSq = circleRadius * circleRadius;
+
+  const hasBrownDistortion =
+    model === 'brown-conrady' && (k1 !== 0 || k2 !== 0 || k3 !== 0 || p1 !== 0 || p2 !== 0);
+  const thetaCrit = radialDepth ? findFisheyeCriticalTheta(k1, k2, k3, k4) : 0;
+  const rdMax = radialDepth ? kbThetaD(thetaCrit, k1, k2, k3, k4) : 0;
+  const brownState: BrownConradyState = { xu: 0, yu: 0 };
+
+  let minRz = 1;
+  let maxRz = -1;
+  let validPixelCount = 0;
+
+  for (let py = 0; py < height; py += 1) {
+    const dyPx = py + 0.5 - cy;
+    const dyPxSq = dyPx * dyPx;
+    const yd = dyPx * invFocal;
+    for (let px = 0; px < width; px += 1) {
+      const pixelIndex = py * width + px;
+      const dxPx = px + 0.5 - cx;
+      const rPxSq = dxPx * dxPx + dyPxSq;
+
+      if (vignetteGain !== undefined) {
+        const gain = 1 - vignette * (rPxSq * vignetteNormSq);
+        vignetteGain[pixelIndex] = gain > 0 ? gain : 0;
+      }
+
+      if (circularMask && rPxSq > circleRadiusSq) {
+        maskBuf[pixelIndex] = 0;
+        hasInvalid = true;
+        continue;
+      }
+
+      const xd = dxPx * invFocal;
+      let rx = 0;
+      let ry = 0;
+      let rz = 1;
+      let valid = true;
+
+      if (radialDepth) {
+        const rd = Math.hypot(xd, yd);
+        if (rd < 1e-12) {
+          rx = 0;
+          ry = 0;
+          rz = 1;
+        } else if (rd > rdMax) {
+          valid = false;
+        } else {
+          const theta = solveFisheyeTheta(rd, thetaCrit, k1, k2, k3, k4);
+          if (theta === undefined) {
+            valid = false;
+          } else {
+            const sinT = Math.sin(theta);
+            const invRd = 1 / rd;
+            rx = sinT * xd * invRd;
+            ry = -sinT * yd * invRd;
+            rz = Math.cos(theta);
+          }
+        }
+      } else if (hasBrownDistortion) {
+        if (!solveBrownConradyUndistort(xd, yd, k1, k2, k3, p1, p2, brownState)) {
+          valid = false;
+        } else {
+          const invLen = 1 / Math.hypot(brownState.xu, brownState.yu, 1);
+          rx = brownState.xu * invLen;
+          ry = -brownState.yu * invLen;
+          rz = invLen;
+        }
+      } else {
+        const invLen = 1 / Math.hypot(xd, yd, 1);
+        rx = xd * invLen;
+        ry = -yd * invLen;
+        rz = invLen;
+      }
+
+      if (!valid) {
+        maskBuf[pixelIndex] = 0;
+        hasInvalid = true;
+        continue;
+      }
+
+      maskBuf[pixelIndex] = 1;
+      validPixelCount += 1;
+      const base = pixelIndex * 3;
+      rayDirs[base] = rx;
+      rayDirs[base + 1] = ry;
+      rayDirs[base + 2] = rz;
+      if (rz < minRz) minRz = rz;
+      if (rz > maxRz) maxRz = rz;
+    }
+  }
+
+  if (validPixelCount === 0) {
+    minRz = 1;
+    maxRz = 1;
+  }
+
+  return {
+    rayDirs,
+    ...(hasInvalid ? { validMask: maskBuf } : {}),
+    ...(vignetteGain !== undefined ? { vignetteGain } : {}),
+    radialDepth,
+    minRz,
+    maxRz,
+    validPixelCount,
+  };
+}

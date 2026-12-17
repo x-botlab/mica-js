@@ -1,0 +1,3 @@
+device CameraModule() {
+  pin GND;
+}

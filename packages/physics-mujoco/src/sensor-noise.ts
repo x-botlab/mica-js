@@ -25,6 +25,39 @@ export function createNormalSampler(seed: number): () => number {
   };
 }
 
+/** Marsaglia polar normal sampler caching the spare sample (eliminates sin/cos calls for pixel noise). */
+export function createCachedNormalSampler(seed: number): () => number {
+  let state = seed >>> 0;
+  let hasSpare = false;
+  let spare = 0;
+  return () => {
+    if (hasSpare) {
+      hasSpare = false;
+      return spare;
+    }
+    let u;
+    let v;
+    let s;
+    do {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      u = (((t ^ (t >>> 14)) >>> 0) / 4294967296) * 2 - 1;
+
+      state = (state + 0x6d2b79f5) >>> 0;
+      t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      v = (((t ^ (t >>> 14)) >>> 0) / 4294967296) * 2 - 1;
+
+      s = u * u + v * v;
+    } while (s >= 1 || s <= 1e-12);
+    const mul = Math.sqrt((-2 * Math.log(s)) / s);
+    spare = v * mul;
+    hasSpare = true;
+    return u * mul;
+  };
+}
+
 export function addImuNoise(
   sample: ModelImuSample,
   spec: { readonly accelStdMmS2?: number; readonly gyroStdRadS?: number } | undefined,

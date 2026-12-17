@@ -15,6 +15,8 @@ import {
   type Scene3DPose,
 } from '@mica-js/document/scene-3d';
 import {
+  decodeReplaySensorDebugSnapshot,
+  encodeReplaySensorDebugSnapshot,
   type CompiledPhysicsScene,
   type PhysicsWorldPoseFrame,
   type View3DPlacement,
@@ -2097,6 +2099,24 @@ device CoSimEncoder() {
               farMm: 1000,
               format: 'depth',
             },
+            {
+              id: 'camDistorted',
+              body: 'base',
+              pose: IDENTITY_POSE,
+              width: 16,
+              height: 12,
+              fovDeg: 140,
+              nearMm: 10,
+              farMm: 1000,
+              format: 'gray',
+              lens: {
+                model: 'fisheye',
+                fovAxis: 'diagonal',
+                k1: -0.05,
+                vignette: 0.25,
+                noiseStd: 6,
+              },
+            },
           ],
         }),
       ],
@@ -2147,7 +2167,10 @@ device CoSimEncoder() {
         dynamicWelds: true,
         beacons: true,
         forceTorque: true,
-        cameras: [{ instanceId: 'bot', cameraId: 'camB' }],
+        cameras: [
+          { instanceId: 'bot', cameraId: 'camB' },
+          { instanceId: 'bot', cameraId: 'camDistorted' },
+        ],
       });
 
       expect(snap.rayArrays?.length).toBe(1);
@@ -2171,11 +2194,20 @@ device CoSimEncoder() {
       expect(snap.forceTorques?.length).toBe(1);
       expect(snap.forceTorques![0]!.forceWorldN.every(Number.isFinite)).toBe(true);
 
-      // Only requested camB should be rendered
-      expect(snap.cameras?.length).toBe(1);
+      // Only requested camB and camDistorted should be rendered
+      expect(snap.cameras?.length).toBe(2);
       expect(snap.cameras![0]!.cameraId).toBe('camB');
       expect(snap.cameras![0]!.format).toBe('depth');
       expect(snap.cameras![0]!.data).toBeInstanceOf(Float32Array);
+      expect(snap.cameras![1]!.cameraId).toBe('camDistorted');
+      expect(snap.cameras![1]!.format).toBe('gray');
+      expect(snap.cameras![1]!.data).toBeInstanceOf(Uint8Array);
+
+      const roundtrip = decodeReplaySensorDebugSnapshot(encodeReplaySensorDebugSnapshot(snap));
+      expect(roundtrip.cameras?.length).toBe(2);
+      expect(Array.from(roundtrip.cameras![1]!.data as Uint8Array)).toEqual(
+        Array.from(snap.cameras![1]!.data as Uint8Array),
+      );
 
       // RNG streams remain bit-identical vs world without snapshotSensorDebug calls
       expect(wDebug.readRayArray!('bot', 'lidar')).toEqual(wClean.readRayArray!('bot', 'lidar'));
@@ -2183,6 +2215,9 @@ device CoSimEncoder() {
         wClean.readForceTorque!('bot', 'wristFt'),
       );
       expect(wDebug.readBeacon!('bot', 'rx')).toEqual(wClean.readBeacon!('bot', 'rx'));
+      expect(wDebug.readCamera!('bot', 'camDistorted')).toEqual(
+        wClean.readCamera!('bot', 'camDistorted'),
+      );
     } finally {
       wDebug.dispose();
       wClean.dispose();
