@@ -6,7 +6,6 @@ import {
   type DirectJitSession,
   type DirectJitSessionStats,
   type DirectJitShareRejectedStats,
-  type WasmBlockMemoryBacking,
   compileDirectJit,
 } from '@mica-js/compiler';
 import type { ElectricalPin, PinSample, ResistorBranch } from '../../electrical';
@@ -635,9 +634,6 @@ export interface JitRuntimeHost extends Pick<
   readonly execution: 'throughput' | 'precise';
   readonly boardFusion: boolean;
   readonly wasmShards: boolean;
-  readonly wasmBlockJit: boolean;
-  readonly wasmBlockSelfLoop: boolean;
-  readonly wasmBlockBacking: WasmBlockMemoryBacking | undefined;
   readonly constantPinSamples: readonly (ElectricalPin['sample'] | undefined)[];
   readonly constantPinSwitchedNets: readonly (readonly SwitchedNet[] | undefined)[];
   readonly switchedNetBySlot: readonly (SwitchedNet | undefined)[];
