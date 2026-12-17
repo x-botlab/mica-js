@@ -1,6 +1,15 @@
 /** D5 宿主与器件 SDK 合同；声明附件不表示运行时已经实现。 */
 import type { Disposable, Event } from '@mica-js/core/lifecycle';
 import type {
+  CpuAccessWidth,
+  CpuEndianness,
+  CpuFlagSpec,
+  CpuIrBuilder,
+  CpuRegSpec,
+  CpuValue,
+  DecodedCpuInstruction,
+} from '@mica-js/compiler';
+import type {
   BlockIR,
   DeclarationIR,
   DeviceIR,
@@ -9,6 +18,18 @@ import type {
   JitBlockBuilder,
 } from '@mica-js/device-model';
 export type { Disposable, Event } from '@mica-js/core/lifecycle';
+export type {
+  CpuAccessWidth,
+  CpuEndianness,
+  CpuFlagSpec,
+  CpuIrBuilder,
+  CpuRegRole,
+  CpuRegSpec,
+  CpuRegType,
+  CpuValKind,
+  CpuValue,
+  DecodedCpuInstruction,
+} from '@mica-js/compiler';
 
 declare const snapshotTag: unique symbol;
 declare const borrowedTag: unique symbol;
@@ -310,6 +331,148 @@ export interface DeviceDebugAccess {
   readState(name: string): unknown;
   readMemory(name: string, offset: number, length: number): Uint8Array;
   getJitController(entry: string): JitDebugController;
+  getCpuController(coreId: string): CpuDebugController;
+}
+
+export interface CpuClockDomainOptions {
+  readonly cyclePs: number;
+}
+export interface CpuTimer extends Disposable {
+  armAtPs(targetTimePs: number): void;
+  armAfterCycles(cycles: number): void;
+  cancel(): void;
+}
+export interface CpuClockDomain extends Disposable {
+  readonly cyclePs: number;
+  setCyclePs(cyclePs: number): void;
+  createTimer(onExpire: () => void): CpuTimer;
+}
+export interface CpuAddressSpaceOptions {
+  readonly name: string;
+  readonly addressBits: 8 | 16 | 24 | 32;
+  readonly pageBits?: number | undefined;
+  readonly unmapped?: 'zero' | 'fault' | undefined;
+}
+export interface CpuMemoryMapRange {
+  readonly base: number;
+  readonly size: number;
+  readonly memory: string;
+  readonly offset?: number | undefined;
+  readonly writable?: boolean | undefined;
+  readonly executable?: boolean | undefined;
+  /** Optional write intercept for `writable: false` ranges (e.g. Flash programming controllers). */
+  readonly onWrite?: ((address: number, value: number, width: 1 | 2 | 4) => void) | undefined;
+}
+export interface CpuMmioMapRange {
+  readonly base: number;
+  readonly size: number;
+  readonly read: (addr: number, width: CpuAccessWidth) => number;
+  readonly write: (addr: number, width: CpuAccessWidth, value: number) => void;
+  readonly emitReadStatic?:
+    ((b: CpuIrBuilder, addr: number, width: CpuAccessWidth) => CpuValue) | undefined;
+  readonly emitWriteStatic?:
+    | ((b: CpuIrBuilder, addr: number, width: CpuAccessWidth, value: CpuValue) => boolean)
+    | undefined;
+}
+export interface CpuAddressSpace extends Disposable {
+  mapMemory(range: CpuMemoryMapRange): void;
+  mapMmio(range: CpuMmioMapRange): void;
+}
+export type CpuRegDecl = CpuRegSpec;
+export type CpuFlagDecl = CpuFlagSpec;
+export interface CpuCoreHandle {
+  readonly id: string;
+  readonly pc: number;
+  readonly runState: 'run' | 'sleep' | 'halt' | 'reset';
+  requestAttention(mask: number): void;
+  clearAttention(mask: number): void;
+  readReg(name: string): number | bigint;
+  writeReg(name: string, value: number | bigint): void;
+  readFlag(name: string): 0 | 1;
+  writeFlag(name: string, value: 0 | 1): void;
+  sleep(): void;
+  halt(): void;
+  resume(): void;
+  reset(pc?: number): void;
+}
+export interface CpuCoreOptions {
+  readonly id: string;
+  readonly isaId: string;
+  readonly clock: CpuClockDomain;
+  readonly codeSpace: CpuAddressSpace;
+  readonly dataSpaces?: Readonly<Record<string, CpuAddressSpace>> | undefined;
+  readonly endianness?: CpuEndianness | undefined;
+  readonly powerPins?: { readonly high: string; readonly low: string } | undefined;
+  readonly registers: readonly CpuRegDecl[];
+  readonly flags?: readonly CpuFlagDecl[] | undefined;
+  readonly decodeInstruction: (
+    pc: number,
+    code: Uint8Array,
+    codeBase: number,
+    b: CpuIrBuilder,
+  ) => DecodedCpuInstruction;
+  readonly checkInterrupt?:
+    ((core: CpuCoreHandle) => { readonly taken: boolean; readonly cycles: number }) | undefined;
+  readonly onTrap?:
+    ((core: CpuCoreHandle, trapId: number, arg0: number, arg1: number) => number) | undefined;
+  /** Optional architectural handler for fetch at an unmapped or non-executable PC; returns elapsed cycles. */
+  readonly onFetchFault?: ((core: CpuCoreHandle, pc: number) => number) | undefined;
+  readonly disassemble?:
+    | ((pc: number, bytes: Uint8Array) => { readonly text: string; readonly byteLength: number })
+    | undefined;
+}
+export interface CpuBoundState<T = number | boolean> {
+  read(): T;
+  write(value: T): void;
+  onDidChange(listener: (value: T) => void): Disposable;
+}
+export interface CpuExecutionStats {
+  readonly cachedBlocks: number;
+  readonly tier1Blocks: number;
+  readonly tier2Regions: number;
+  readonly wasmCacheHits: number;
+}
+export interface CpuRegistration extends Disposable {
+  readonly handle: CpuCoreHandle;
+  stats(): CpuExecutionStats;
+}
+export interface CpuHost {
+  createClockDomain(options: CpuClockDomainOptions): CpuClockDomain;
+  createAddressSpace(options: CpuAddressSpaceOptions): CpuAddressSpace;
+  attachCpu(options: CpuCoreOptions): CpuRegistration;
+  readPinLevel(pin: string): 0 | 1 | -1;
+  writePinDrive(pin: string, level: 0 | 1 | -1, resistanceOhms?: number): void;
+  bindState<T extends number | boolean = number>(name: string): CpuBoundState<T>;
+  bindModelFunctions(
+    build?: (device: DeviceIR) => readonly Extract<DeclarationIR, { kind: 'function' }>[],
+  ): Readonly<Record<string, (...args: (number | boolean)[]) => unknown>>;
+}
+export interface CpuWatchpoint {
+  readonly space: string;
+  readonly base: number;
+  readonly size: number;
+  readonly access: 'read' | 'write' | 'read-write';
+}
+export interface CpuDisassembledInstruction {
+  readonly pc: number;
+  readonly byteLength: number;
+  readonly text: string;
+}
+export interface CpuDebugController {
+  readonly halted: boolean;
+  readonly pc: number;
+  setBreakpoints(pcs: ReadonlySet<number>): void;
+  setWatchpoints(watchpoints: readonly CpuWatchpoint[]): void;
+  setTrapFilters(filters: ReadonlySet<string>): void;
+  armStep(mode: 'continue' | 'instruction'): void;
+  halt(): void;
+  resume(): void;
+  readRegisters(): Readonly<Record<string, number | bigint>>;
+  writeRegister(name: string, value: number | bigint): void;
+  readFlags(): Readonly<Record<string, 0 | 1>>;
+  writeFlag(name: string, value: 0 | 1): void;
+  readAddressSpace(space: string, address: number, length: number): Uint8Array;
+  disassemble(pc: number, count: number): readonly CpuDisassembledInstruction[];
 }
 export type BoardTrapReason = 'breakpoint' | 'step' | 'software-breakpoint' | 'exception';
 export interface BoardTrapEvent {
@@ -437,7 +600,8 @@ export interface DeviceContext<
   Props extends object = object,
   Inputs extends object = object,
   Memory extends object = object,
-> extends JitHost {
+>
+  extends JitHost, CpuHost {
   readonly props: Readonly<Props>;
   readonly inputs: Readonly<Inputs>;
   readonly memory: Readonly<Memory>;
@@ -530,7 +694,9 @@ export interface BoardOptions {
   /** uint32，省略为 0；实例派生算法见 execution/random。 */
   readonly seed?: number;
   readonly execution?: 'throughput' | 'precise';
-  /** CPU execution quantum in integer picoseconds, default 10_000_000. */
+  /**
+   * @deprecated Execution quantum in integer picoseconds for legacy `attachJit` and DDL process scheduling (default `10_000_000`). Single-core native `attachCpu` execution is purely event-driven and does not slice by `cpuQuantum`.
+   */
   readonly cpuQuantum?: number;
   /**
    * 显式启用受调度边界约束的合批执行；省略为 `false`，存在时必须为布尔值。

@@ -272,6 +272,19 @@ function createSubModelController(
         offset === undefined
           ? base.loadBytes(memory, bytes)
           : base.loadBytes(memory, bytes, offset),
+      createClockDomain: (options: Parameters<DeviceContext['createClockDomain']>[0]) =>
+        base.createClockDomain(options),
+      createAddressSpace: (options: Parameters<DeviceContext['createAddressSpace']>[0]) =>
+        base.createAddressSpace(options),
+      attachCpu: (options: Parameters<DeviceContext['attachCpu']>[0]) => base.attachCpu(options),
+      readPinLevel: (pin: string) => base.readPinLevel(pin),
+      writePinDrive: (pin: string, level: 0 | 1 | -1, resistanceOhms?: number) =>
+        resistanceOhms === undefined
+          ? base.writePinDrive(pin, level)
+          : base.writePinDrive(pin, level, resistanceOhms),
+      bindState: <T extends number | boolean = number>(name: string) => base.bindState<T>(name),
+      bindModelFunctions: (build?: Parameters<DeviceContext['bindModelFunctions']>[0]) =>
+        base.bindModelFunctions(build),
       events: eventProxy,
     });
     const instance = entry.create(context);

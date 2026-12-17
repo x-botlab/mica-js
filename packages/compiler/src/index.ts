@@ -5,6 +5,7 @@ export {
   compileComputationArtifact,
 } from './compiler.js';
 export { compileDirectJit } from './direct-jit.js';
+export * from './cpu/index.js';
 export {
   analyzeDirectBatchInstruction,
   compileDirectBatchSummary,
@@ -92,6 +93,7 @@ export {
 export { compileWasmBoardBridge } from './direct-jit/wasm/reaction-compiler.js';
 export {
   compileSynchronousBody,
+  compileSynchronousFunction,
   type ResourceKind,
   type SynchronousCompileOptions,
   type SynchronousProgram,

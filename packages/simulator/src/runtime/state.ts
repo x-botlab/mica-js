@@ -38,6 +38,8 @@ export interface ResourceSlot {
   readonly subscribers: Set<Observation>;
   /** Sole subscriber when `subscribers.size === 1`; avoids iterating the Set on publish. */
   soleSubscriber?: Observation | undefined;
+  /** External synchronous state listeners registered via `CpuHost.bindState`. */
+  stateListeners?: Set<() => void> | undefined;
   /**
    * Parked JITs whose recorded dependency set names this slot. Every version bump flags
    * them, so the scheduler rescans only JITs whose inputs actually moved.

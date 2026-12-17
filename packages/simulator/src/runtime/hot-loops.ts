@@ -19,7 +19,12 @@ export function hotLoopsFor(
   jit: Jit,
   layout: DirectJitLayout,
 ): HotLoops | undefined {
-  if (board.execution !== 'throughput' || board.jits.length !== 1 || jit.options.beforeInstruction)
+  if (
+    board.execution !== 'throughput' ||
+    board.jits.length !== 1 ||
+    board.cpuCores.length !== 0 ||
+    jit.options.beforeInstruction
+  )
     return undefined;
   return new HotLoops(
     board,

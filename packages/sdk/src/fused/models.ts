@@ -483,6 +483,16 @@ export class ModelBinding {
         offset === undefined
           ? base.loadBytes(memory, bytes)
           : base.loadBytes(memory, bytes, offset),
+      createClockDomain: (options) => base.createClockDomain(options),
+      createAddressSpace: (options) => base.createAddressSpace(options),
+      attachCpu: (options) => base.attachCpu(options),
+      readPinLevel: (pin) => base.readPinLevel(pin),
+      writePinDrive: (pin, level, resistanceOhms) =>
+        resistanceOhms === undefined
+          ? base.writePinDrive(pin, level)
+          : base.writePinDrive(pin, level, resistanceOhms),
+      bindState: (name) => base.bindState(name),
+      bindModelFunctions: (build) => base.bindModelFunctions(build),
       events: this.#createOutlets(),
       ...(this.#options.physics === undefined ? {} : { physics: this.#options.physics }),
       ...(this.#options.net === undefined ? {} : { net: this.#options.net }),

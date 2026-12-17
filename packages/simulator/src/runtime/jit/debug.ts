@@ -1,5 +1,6 @@
 import type {
   BoardTrapEvent,
+  CpuDebugController,
   DeviceDebugAccess,
   JitDebugController,
   JitDebugOptions,
@@ -330,6 +331,18 @@ export function createDeviceDebugAccess(owner: Instance, board: InstanceBoard): 
         controllers.set(jit, controller);
       }
       return controller;
+    },
+
+    getCpuController(coreId: string): CpuDebugController {
+      board.assertAlive(owner);
+      if (typeof coreId !== 'string') {
+        throw board.error('INVALID_BINDING', `Unknown CPU core ${String(coreId)}`, owner);
+      }
+      const core = owner.cpuRuntime?.coreById.get(coreId);
+      if (core === undefined || !core.active || core.disposed) {
+        throw board.error('INVALID_BINDING', `Unknown CPU core ${coreId}`, owner);
+      }
+      return core.getOrCreateDebugController();
     },
   });
 }

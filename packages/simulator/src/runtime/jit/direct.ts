@@ -1516,6 +1516,7 @@ export function runDirect(
     if (
       board.execution !== 'throughput' ||
       board.jits.length !== 1 ||
+      board.cpuCores.length !== 0 ||
       (region !== undefined && region.memory !== jit.options.code) ||
       effectivePolling(jit).has(pc) ||
       current?.polling ||

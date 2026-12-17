@@ -87,7 +87,8 @@ function tryJitTemplate(board: JitRuntimeHost, jit: Jit, pc: number): number | u
     registration === undefined ||
     effectiveDelays(jit).has(pc) ||
     effectivePolling(jit).has(pc) ||
-    board.jits.length !== 1
+    board.jits.length !== 1 ||
+    board.cpuCores.length !== 0
   )
     return;
 

@@ -54,6 +54,13 @@ import {
   type ReactionEdgeGuard,
   type SwitchedNet,
 } from './runtime/board-fusion';
+import {
+  isCpuOwnerEvent,
+  nextRunnableCpuCoreTime,
+  runCpuCoresThroughput,
+  stepCpuCoresPrecise,
+  type CpuCoreImpl,
+} from './runtime/cpu';
 import { body, computation, frame, MAX_TIME, synchronousBody, time } from './runtime/execution';
 import {
   acceptSync,
@@ -314,6 +321,7 @@ class BoardRuntime implements Board {
   /** Automatic periodic polls whose time boundary needs recomputing each round. */
   private pollingWaiterCount = 0;
   readonly jits: Jit[] = [];
+  readonly cpuCores: CpuCoreImpl[] = [];
   readonly instances: Instance[] = [];
   /** Aggregate counters are disabled by default so formal runs avoid per-checkpoint writes. */
   readonly checkpointDiagnostics: boolean;
@@ -568,6 +576,7 @@ class BoardRuntime implements Board {
       this.constantPinSwitchedNets = this.fusionPlan.constantPinSwitchedNets;
       this.switchedNetBySlot = this.fusionPlan.switchedNetBySlot;
       this.fusionSlotNet = this.fusionPlan.slotNet;
+      for (const instance of this.instances) instance.finalizeCpuArena();
       if (fusionEnabled) {
         for (const instance of this.instances)
           for (const process of instance.processes) {
@@ -582,7 +591,7 @@ class BoardRuntime implements Board {
             parking.register(process, descriptor);
           }
       }
-      if (this.execution === 'throughput' && this.jits.length === 1)
+      if (this.execution === 'throughput' && this.jits.length === 1 && this.cpuCores.length === 0)
         prepareJitStartup(this, this.jits[0]!);
       this.current = undefined;
       this.phase = 'idle';
@@ -961,6 +970,7 @@ class BoardRuntime implements Board {
       !this.isFaulted &&
       this.execution === 'throughput' &&
       this.jits.length === 1 &&
+      this.cpuCores.length === 0 &&
       this.jits[0] === jit &&
       jit.active &&
       !jit.stopped &&
@@ -996,6 +1006,7 @@ class BoardRuntime implements Board {
       this.isFaulted ||
       this.execution !== 'throughput' ||
       this.jits.length !== 1 ||
+      this.cpuCores.length !== 0 ||
       this.jits[0] !== jit ||
       !jit.active ||
       jit.stopped ||
@@ -1070,6 +1081,9 @@ class BoardRuntime implements Board {
   public bumpVersionEpoch(): void {
     this.versionEpochBox[0]!++;
   }
+  setBoardTimeFromCpu(nextTime: number): void {
+    if (nextTime > this.time) this.time = nextTime;
+  }
   public noteDirectNonTargetBump(count = 1): void {
     this.directNonTargetVersionBumps += count;
   }
@@ -1082,6 +1096,10 @@ class BoardRuntime implements Board {
     slot.version++;
     this.versionEpochBox[0]!++;
     this.flagWaiters(slot);
+    const stateListeners = slot.stateListeners;
+    if (stateListeners !== undefined && stateListeners.size > 0) {
+      for (const listener of [...stateListeners]) listener();
+    }
     const subs = slot.subscribers;
     const count = subs.size;
     if (count === 0) return;
@@ -1239,6 +1257,17 @@ class BoardRuntime implements Board {
   }
   /** Dynamically promote a statically dead net and its coupled dead closure to live. */
   promoteDeadPin(slot: number): void {
+    if (this.cpuCores.length > 0) {
+      const seenRuntimes = new Set<object>();
+      for (let i = 0; i < this.cpuCores.length; i++) {
+        const rt = this.cpuCores[i]!.runtime;
+        if (!seenRuntimes.has(rt)) {
+          seenRuntimes.add(rt);
+          rt.flushDeferredDeadArenaPins();
+        }
+      }
+      this.commitDeferredDeadWrites();
+    }
     if (this.parkedPinMask[slot] !== 0) this.oscillatorParking?.wakeForPin(slot, this.time);
     this.clearPendingFusedFast();
     if (this.deadElectricalSlots[slot] === 0) return;
@@ -1354,6 +1383,11 @@ class BoardRuntime implements Board {
     for (const jit of this.jits) invalidateJitForFusion(jit);
     for (let i = 0; i < promotedNets.length; i++) {
       this.invalidateDirectSyncDependents(promotedNets[i]!);
+    }
+    if (this.cpuCores.length > 0) {
+      for (let i = 0; i < this.cpuCores.length; i++) {
+        this.cpuCores[i]!.runtime.resetPinSyncEpoch();
+      }
     }
   }
   private invalidateDirectSyncDependents(netIdx: number): void {
@@ -2987,6 +3021,7 @@ class BoardRuntime implements Board {
           for (const process of instance.processes)
             if (process.declaration.kind === 'start') this.enqueue(process);
         for (const jit of this.jits) this.queueJit(jit);
+        for (const core of this.cpuCores) core.localTimePs = this.time;
       }
       for (const instance of this.instances) {
         for (const channel of instance.channels.values()) {
@@ -3098,6 +3133,22 @@ class BoardRuntime implements Board {
           if (this.isFaulted) throw this.primary!;
           continue;
         }
+        if (this.time < end && this.cpuCores.length !== 0) {
+          const ranCpu =
+            this.execution === 'precise'
+              ? stepCpuCoresPrecise(this, this.events.nextTime)
+              : runCpuCoresThroughput(this, end, pollingBoundary, this.events.nextTime);
+          if (ranCpu) {
+            if (this.isFaulted) throw this.primary!;
+            continue;
+          }
+          if (this.isFaulted) throw this.primary!;
+        }
+        const nextCpu = this.cpuCores.length !== 0 ? nextRunnableCpuCoreTime(this) : Infinity;
+        if (nextCpu < pollingBoundary && nextCpu < this.events.nextTime && nextCpu < end) {
+          this.time = nextCpu;
+          continue;
+        }
         if (pollingBoundary < this.events.nextTime && pollingBoundary <= end) {
           this.time = pollingBoundary;
           continue;
@@ -3133,6 +3184,7 @@ class BoardRuntime implements Board {
         this.time = end;
         break;
       }
+      for (const inst of this.instances) inst.cpuRuntime?.flushDeferredDeadArenaPins();
       this.wakeAllParkedOscillators(this.time);
       if (this.deferredDeadLength !== 0) this.commitDeferredDeadWrites();
       if (this.deferredElectricalLength !== 0) this.flushDeferredElectrical();
@@ -3227,9 +3279,19 @@ class BoardRuntime implements Board {
         this.jits.splice(i, 1);
       }
       this.readyJits.removeIf((jit) => jit.instance === instance);
+      for (let i = this.cpuCores.length - 1; i >= 0; i--) {
+        if (this.cpuCores[i]!.runtime.instance === instance) {
+          this.cpuCores[i]!.dispose();
+          this.cpuCores.splice(i, 1);
+        }
+      }
       instance.jits.length = 0;
       instance.codeMemories.clear();
-      this.events.removeIf((event) => typeof event !== 'function' && event.instance === instance);
+      this.events.removeIf(
+        (event) =>
+          (typeof event !== 'function' && event.instance === instance) ||
+          isCpuOwnerEvent(event, instance),
+      );
       this.models.removeIf((process) => process.instance === instance);
       if (this.oscillatorParking !== undefined) {
         for (const process of instance.processes) this.oscillatorParking.resetHistory(process);
@@ -3256,6 +3318,7 @@ class BoardRuntime implements Board {
       )
         throw new TypeError('Invalid device adapter');
       instance.adapter = adapter as DeviceAdapter;
+      instance.finalizeCpuArena();
       if (this.isFaulted) throw this.primary!;
       this.phase = 'idle';
       this.current = undefined;
@@ -3284,6 +3347,7 @@ class BoardRuntime implements Board {
   readPinSamples(): readonly BoardPinSample[] {
     if (this.status === 'disposed') return [];
     if (this.status === 'ready') {
+      for (const inst of this.instances) inst.cpuRuntime?.flushDeferredDeadArenaPins();
       this.wakeAllParkedOscillators(this.time);
       if (this.deferredDeadLength !== 0) this.commitDeferredDeadWrites();
       if (this.deferredElectricalLength !== 0) this.flushDeferredElectrical();
@@ -3424,6 +3488,7 @@ class BoardRuntime implements Board {
     this.batchPublications?.clear();
     this.models.clear();
     this.readyJits.clear();
+    this.cpuCores.length = 0;
     this.observations.clear();
     this.reactionBatch.length = 0;
     this.plans.length = 0;
