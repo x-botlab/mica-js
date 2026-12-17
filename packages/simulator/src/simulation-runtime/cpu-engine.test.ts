@@ -3559,4 +3559,100 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     // Polymorphic site always falls back to slowRead on all 150 iterations
     expect(tp.slowPolyCalls).toBe(150);
   });
+
+  it('27. clears exclusive LL/SC reservation (CCB_EXCL_VALID_OFF) on cpu.reset / resetState', () => {
+    const b = createDeviceBuilder({ name: 'ResetLlScMcu' });
+    b.memory({ name: 'flash', length: 256 });
+    b.memory({ name: 'sram', length: 256 });
+    const model = b.finish();
+
+    const code = new Uint8Array(32);
+    // pc=0: store 0x11223344 + loadLink, pc=4: halt, pc=8: storeCond, pc=12: halt, pc=16: loadLink, pc=20: storeCond, pc=24: halt
+    write32Words(code, [1, 2, 3, 4, 5, 6, 7]);
+
+    let cpu!: CpuCoreHandle;
+    let dbg!: CpuDebugController;
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'mcu',
+        model,
+        create(ctx: DeviceContext) {
+          const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+          const sys = ctx.createAddressSpace({ name: 'sys', addressBits: 32 });
+          sys.mapMemory({ base: 0, size: 256, memory: 'flash', writable: false, executable: true });
+          sys.mapMemory({
+            base: 0x2000_0000,
+            size: 256,
+            memory: 'sram',
+            writable: true,
+            executable: false,
+          });
+          ctx.loadBytes('flash', code, 0);
+
+          cpu = ctx.attachCpu({
+            id: 'cpu0',
+            isaId: 'llscrst32',
+            clock: clk,
+            codeSpace: sys,
+            dataSpaces: { sys },
+            registers: makeBase32Regs(),
+            decodeInstruction(pc, bytes, base, ir) {
+              const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+                pc - base,
+                true,
+              );
+              if (op === 1) {
+                ir.store('sys', 4, ir.constI32(0x2000_0000), ir.constI32(0x1122_3344));
+                ir.writeReg('r1', ir.loadLink('sys', 4, ir.constI32(0x2000_0000)));
+                ir.fallthrough(pc + 4);
+              } else if (op === 5) {
+                ir.writeReg('r1', ir.loadLink('sys', 4, ir.constI32(0x2000_0000)));
+                ir.fallthrough(pc + 4);
+              } else if (op === 3 || op === 6) {
+                ir.writeReg(
+                  'r0',
+                  ir.storeCond('sys', 4, ir.constI32(0x2000_0000), ir.constI32(0xcafe_babe | 0)),
+                );
+                ir.fallthrough(pc + 4);
+              } else {
+                ir.halt(pc);
+              }
+              return { size: 4, cycles: 1 };
+            },
+          }).handle;
+          dbg = ctx.debug!.getCpuController('cpu0');
+          return { sync() {}, dispose() {} };
+        },
+      },
+    ]);
+
+    const board = createBoard(
+      lib,
+      { instances: [{ id: 'u1', type: 'mcu' }], nets: [] },
+      { execution: 'throughput' },
+    );
+
+    // 1. Acquire exclusive reservation via loadLink at pc=0 and halt at pc=4.
+    board.runUntil(10_000);
+    expect(dbg.readRegisters().r1).toBe(0x1122_3344);
+
+    // 2. Reset CPU to pc=8 (storeCond): resetState must clear CCB_EXCL_VALID_OFF (0x54).
+    cpu.reset(8);
+    board.runUntil(20_000);
+    expect(dbg.readRegisters().r0).toBe(0);
+    expect(
+      new DataView(dbg.readAddressSpace('sys', 0x2000_0000, 4).buffer).getUint32(0, true),
+    ).toBe(0x1122_3344);
+
+    // 3. Sanity check: back-to-back loadLink + storeCond without intervening reset succeeds.
+    cpu.reset(16);
+    board.runUntil(30_000);
+    expect(dbg.readRegisters().r0).toBe(1);
+    expect(
+      new DataView(dbg.readAddressSpace('sys', 0x2000_0000, 4).buffer).getUint32(0, true),
+    ).toBe(0xcafe_babe);
+
+    board.dispose();
+  });
 });

@@ -9,6 +9,8 @@ import {
   CCB_BURST_END_PS_OFF,
   CCB_CYCLES_LEFT_OFF,
   CCB_CYCLE_PS_OFF,
+  CCB_EXCL_ADDR_OFF,
+  CCB_EXCL_VALID_OFF,
   CCB_EXIT_REASON_OFF,
   CCB_INSN_COUNT_OFF,
   CCB_PC_OFF,
@@ -185,11 +187,11 @@ function invalidatePeerReservations(
   for (const peer of layout.cores) {
     if (peer.index === coreIndex) continue;
     if (
-      views.u32[(peer.ccbOffset + 0x3c) >>> 2] !== 0 &&
-      views.u32[(peer.ccbOffset + 0x34) >>> 2] === spaceIndex &&
-      (views.i32[(peer.ccbOffset + 0x30) >>> 2]! & ~15) === granule
+      views.u32[(peer.ccbOffset + CCB_EXCL_VALID_OFF) >>> 2] !== 0 &&
+      views.u32[(peer.ccbOffset + CCB_EXCL_ADDR_OFF + 4) >>> 2] === spaceIndex &&
+      (views.i32[(peer.ccbOffset + CCB_EXCL_ADDR_OFF) >>> 2]! & ~15) === granule
     ) {
-      views.u32[(peer.ccbOffset + 0x3c) >>> 2] = 0;
+      views.u32[(peer.ccbOffset + CCB_EXCL_VALID_OFF) >>> 2] = 0;
     }
   }
 }
@@ -1199,8 +1201,8 @@ export class Tier0Interpreter {
           const space = spaces[b]!;
           const addr = (valI32[a]! & space.addressMask) >>> 0;
           this.loadSpace(views, space, addr, c, insnCycleOff, callbacks, r);
-          views.u64[(ccb + 0x30) >>> 3] = (BigInt(space.index) << 32n) | BigInt(addr);
-          views.u32[(ccb + 0x3c) >>> 2] = 1;
+          views.u64[(ccb + CCB_EXCL_ADDR_OFF) >>> 3] = (BigInt(space.index) << 32n) | BigInt(addr);
+          views.u32[(ccb + CCB_EXCL_VALID_OFF) >>> 2] = 1;
           break;
         }
         case CpuOp.STORE_COND: {
@@ -1210,8 +1212,8 @@ export class Tier0Interpreter {
           const addr = (valI32[a]! & space.addressMask) >>> 0;
           const expectedKey = (BigInt(space.index) << 32n) | BigInt(addr);
           if (
-            views.u32[(ccb + 0x3c) >>> 2] === 1 &&
-            views.u64[(ccb + 0x30) >>> 3] === expectedKey
+            views.u32[(ccb + CCB_EXCL_VALID_OFF) >>> 2] === 1 &&
+            views.u64[(ccb + CCB_EXCL_ADDR_OFF) >>> 3] === expectedKey
           ) {
             this.storeSpace(
               layout,
@@ -1224,7 +1226,7 @@ export class Tier0Interpreter {
               callbacks,
               b,
             );
-            views.u32[(ccb + 0x3c) >>> 2] = 0;
+            views.u32[(ccb + CCB_EXCL_VALID_OFF) >>> 2] = 0;
             valI32[r] = 1;
           } else {
             valI32[r] = 0;

@@ -3,6 +3,7 @@ import {
   CCB_BURST_END_PS_OFF,
   CCB_CYCLES_LEFT_OFF,
   CCB_CYCLE_PS_OFF,
+  CCB_EXCL_VALID_OFF,
   CCB_INSN_COUNT_OFF,
   CCB_PC_OFF,
   CCB_RUN_STATE_OFF,
@@ -718,7 +719,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       }
       if (pc !== undefined) this.writePc(pc);
       this.views.u32[(this.ccbOffset + CCB_PC_OFF) >>> 2] = this.readPc() >>> 0;
-      this.views.u32[(this.ccbOffset + 0x3c) >>> 2] = 0; // clear exclusive reservation
+      this.views.u32[(this.ccbOffset + CCB_EXCL_VALID_OFF) >>> 2] = 0; // clear exclusive reservation
     } else {
       for (const reg of this.regSpecs) {
         const init = reg.constZero
