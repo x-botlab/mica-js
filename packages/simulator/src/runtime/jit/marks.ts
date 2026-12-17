@@ -951,6 +951,7 @@ export function ensureMetadataForPc(board: JitRuntimeHost, jit: Jit, pc: number)
   if (
     board.execution === 'throughput' &&
     board.jits.length === 1 &&
+    board.cpuCores.length === 0 &&
     region.memory === jit.options.code
   ) {
     const version = jit.instance.codeVersion(jit.options.code);

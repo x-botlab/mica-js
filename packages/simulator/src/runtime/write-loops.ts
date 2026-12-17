@@ -18,6 +18,7 @@ export function writeLoopsFor(
     !hints ||
     board.execution !== 'throughput' ||
     board.jits.length !== 1 ||
+    board.cpuCores.length !== 0 ||
     jit.options.beforeInstruction
   )
     return undefined;

@@ -406,7 +406,8 @@ export function translateBlock(
       jit.options.directTiming !== undefined ? [] : undefined;
     const batchMarks: CapturedBatchMark[] | undefined =
       board.batchExecution && board.execution === 'throughput' ? [] : undefined;
-    const directBatchEnabled = batchMarks !== undefined && board.jits.length === 1;
+    const directBatchEnabled =
+      batchMarks !== undefined && board.jits.length === 1 && board.cpuCores.length === 0;
     let directBatchMarks: CapturedDirectBatchMark[] | undefined;
     const dependencyMarks = jit.options.translationIdentity !== undefined;
     const loadFunctionGroups = jit.loadFunctionGroups;

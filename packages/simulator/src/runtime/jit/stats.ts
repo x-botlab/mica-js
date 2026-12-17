@@ -616,6 +616,7 @@ export function syncDirectSessionStats(jit: Jit, session: DirectJitSession): voi
 export interface JitRuntimeHost extends Pick<
   InstanceBoard,
   | 'error'
+  | 'cpuCores'
   | 'recordBatch'
   | 'declineBatch'
   | 'electricalSlot'

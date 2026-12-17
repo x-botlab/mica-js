@@ -1,0 +1,741 @@
+import {
+  CpuIrSessionBuilder,
+  TLB_ARENA_DELTA_OFF,
+  TLB_ENTRY_STRIDE,
+  TLB_INVALID_TAG,
+  TLB_META_EXECUTABLE,
+  TLB_META_OFF,
+  TLB_META_RAM,
+  TLB_META_WATCH_R,
+  TLB_META_WATCH_W,
+  TLB_META_WRITABLE,
+  TLB_READ_TAG_OFF,
+  TLB_WRITE_TAG_OFF,
+  type CpuArenaLayout,
+  type CpuArenaViews,
+  type CpuMmioProfile,
+  type CpuSpaceLayout,
+  type CpuSpaceSpec,
+} from '@mica-js/compiler';
+import type {
+  CpuAccessWidth,
+  CpuAddressSpace,
+  CpuAddressSpaceOptions,
+  CpuMemoryMapRange,
+  CpuMmioMapRange,
+  CpuWatchpoint,
+} from '../../types';
+import type { Instance, InstanceBoard } from '../instance';
+import { dataObject, identity, integer, nonnegative } from '../../values';
+
+interface MappedMemoryRegion {
+  readonly base: number;
+  readonly end: number;
+  readonly size: number;
+  readonly memory: string;
+  readonly offset: number;
+  readonly writable: boolean;
+  readonly executable: boolean;
+  arenaOffset: number;
+}
+
+interface MappedMmioRegion {
+  readonly base: number;
+  readonly end: number;
+  readonly size: number;
+  readonly read: CpuMmioMapRange['read'];
+  readonly write: CpuMmioMapRange['write'];
+  readonly emitReadStatic?: CpuMmioMapRange['emitReadStatic'] | undefined;
+  readonly emitWriteStatic?: CpuMmioMapRange['emitWriteStatic'] | undefined;
+}
+
+interface MonomorphicMmioTracker {
+  addr: number;
+  spaceIndex: number;
+  width: CpuAccessWidth;
+  isWrite: boolean;
+  hits: number;
+  polymorphic: boolean;
+  compiled: boolean;
+  profile?: CpuMmioProfile | undefined;
+}
+
+const IC_PROMOTE_THRESHOLD = 16;
+
+export interface CpuSpaceSlowHost {
+  readonly layout: CpuArenaLayout;
+  readonly views: CpuArenaViews;
+  readonly coreIndex: number;
+  readonly endianness: 'little' | 'big';
+  readonly pc: number;
+  readonly checkWatchpoint: (
+    spaceName: string,
+    addr: number,
+    width: number,
+    isWrite: boolean,
+  ) => void;
+  readonly onExecutableWrite: (memory: string, offset: number, size: number) => void;
+  readonly onMmioICPromoted: (pc: number, profile: CpuMmioProfile) => void;
+  readonly onExternalMmioEffect: () => void;
+}
+
+export class CpuAddressSpaceImpl implements CpuAddressSpace {
+  readonly name: string;
+  readonly addressBits: 8 | 16 | 24 | 32;
+  readonly pageBits: number;
+  readonly pageSize: number;
+  readonly unmapped: 'zero' | 'fault';
+  readonly addressLimit: number;
+  readonly addressMask: number;
+
+  readonly memRanges: MappedMemoryRegion[] = [];
+  readonly mmioRanges: MappedMmioRegion[] = [];
+  readonly watchpoints: CpuWatchpoint[] = [];
+
+  spaceLayout?: CpuSpaceLayout | undefined;
+  private arenaLayout?: CpuArenaLayout | undefined;
+  private views?: CpuArenaViews | undefined;
+  disposed = false;
+
+  private readonly icTrackers = new Map<string, MonomorphicMmioTracker>();
+  private readonly scratchIcBuilder = new CpuIrSessionBuilder();
+
+  constructor(
+    readonly owner: Instance,
+    readonly board: InstanceBoard,
+    options: CpuAddressSpaceOptions,
+  ) {
+    try {
+      dataObject(options, ['name', 'addressBits', 'pageBits', 'unmapped']);
+    } catch (cause) {
+      throw board.error('INVALID_CONFIGURATION', 'Invalid CpuAddressSpaceOptions', owner, cause);
+    }
+    this.name = identity(options.name);
+    if (
+      options.addressBits !== 8 &&
+      options.addressBits !== 16 &&
+      options.addressBits !== 24 &&
+      options.addressBits !== 32
+    ) {
+      throw board.error(
+        'INVALID_CONFIGURATION',
+        `Invalid addressBits ${String(options.addressBits)}`,
+        owner,
+      );
+    }
+    this.addressBits = options.addressBits;
+    this.addressLimit = Math.pow(2, this.addressBits);
+    this.addressMask = this.addressBits === 32 ? 0xffff_ffff : (this.addressLimit - 1) >>> 0;
+
+    const defaultPageBits = Math.min(12, this.addressBits);
+    const pageBits =
+      options.pageBits !== undefined ? integer(options.pageBits, 'pageBits') : defaultPageBits;
+    if (pageBits < 8 || pageBits > 16 || pageBits > this.addressBits) {
+      throw board.error('INVALID_CONFIGURATION', `Invalid pageBits ${pageBits}`, owner);
+    }
+    this.pageBits = pageBits;
+    this.pageSize = 1 << pageBits;
+
+    const unmapped = options.unmapped ?? 'zero';
+    if (unmapped !== 'zero' && unmapped !== 'fault') {
+      throw board.error(
+        'INVALID_CONFIGURATION',
+        `Invalid unmapped policy ${String(unmapped)}`,
+        owner,
+      );
+    }
+    this.unmapped = unmapped;
+  }
+
+  private assertInitializePhase(): void {
+    this.board.assertCallAllowed(this.owner);
+    if (this.disposed) {
+      throw this.board.error(
+        'OBJECT_DISPOSED',
+        `CpuAddressSpace "${this.name}" is disposed`,
+        this.owner,
+      );
+    }
+    if (this.board.phase !== 'initialize' || this.board.current !== this.owner) {
+      throw this.board.error(
+        'INVALID_CALL_STATE',
+        'Address space mapping is initialization-only',
+        this.owner,
+      );
+    }
+  }
+
+  private checkNoOverlap(base: number, size: number): void {
+    const end = base + size;
+    if (end > this.addressLimit) {
+      throw this.board.error(
+        'INVALID_BINDING',
+        `Range [0x${base.toString(16)}, 0x${end.toString(16)}) exceeds ${this.addressBits}-bit space "${this.name}"`,
+        this.owner,
+      );
+    }
+    for (const r of this.memRanges) {
+      if (base < r.end && r.base < end) {
+        throw this.board.error(
+          'INVALID_BINDING',
+          `Overlapping ranges in address space "${this.name}"`,
+          this.owner,
+        );
+      }
+    }
+    for (const r of this.mmioRanges) {
+      if (base < r.end && r.base < end) {
+        throw this.board.error(
+          'INVALID_BINDING',
+          `Overlapping ranges in address space "${this.name}"`,
+          this.owner,
+        );
+      }
+    }
+  }
+
+  mapMemory(range: CpuMemoryMapRange): void {
+    this.assertInitializePhase();
+    try {
+      dataObject(range, ['base', 'size', 'memory', 'offset', 'writable', 'executable']);
+    } catch (cause) {
+      throw this.board.error('INVALID_BINDING', 'Invalid CpuMemoryMapRange', this.owner, cause);
+    }
+    const base = nonnegative(range.base, 'base');
+    const size = integer(range.size, 'size');
+    if (size <= 0)
+      throw this.board.error('INVALID_BINDING', 'Memory range size must be positive', this.owner);
+    const memory = identity(range.memory);
+    const memLen = this.owner.memories.get(memory)?.length;
+    if (memLen === undefined) {
+      throw this.board.error('INVALID_BINDING', `Unknown memory "${memory}"`, this.owner);
+    }
+    const offset = range.offset !== undefined ? nonnegative(range.offset, 'offset') : 0;
+    if (offset > memLen || size > memLen - offset) {
+      throw this.board.error(
+        'INVALID_BINDING',
+        `Memory range offset+size exceeds "${memory}"`,
+        this.owner,
+      );
+    }
+    const writable = range.writable ?? true;
+    const executable = range.executable ?? false;
+    if (typeof writable !== 'boolean' || typeof executable !== 'boolean') {
+      throw this.board.error(
+        'INVALID_BINDING',
+        'writable and executable must be booleans',
+        this.owner,
+      );
+    }
+    this.checkNoOverlap(base, size);
+    this.memRanges.push({
+      base,
+      end: base + size,
+      size,
+      memory,
+      offset,
+      writable,
+      executable,
+      arenaOffset: -1,
+    });
+  }
+
+  mapMmio(range: CpuMmioMapRange): void {
+    this.assertInitializePhase();
+    try {
+      dataObject(range, ['base', 'size', 'read', 'write', 'emitReadStatic', 'emitWriteStatic']);
+    } catch (cause) {
+      throw this.board.error('INVALID_BINDING', 'Invalid CpuMmioMapRange', this.owner, cause);
+    }
+    const base = nonnegative(range.base, 'base');
+    const size = integer(range.size, 'size');
+    if (size <= 0)
+      throw this.board.error('INVALID_BINDING', 'MMIO range size must be positive', this.owner);
+    if (typeof range.read !== 'function' || typeof range.write !== 'function') {
+      throw this.board.error(
+        'INVALID_BINDING',
+        'MMIO range requires read and write callbacks',
+        this.owner,
+      );
+    }
+    if (range.emitReadStatic !== undefined && typeof range.emitReadStatic !== 'function') {
+      throw this.board.error('INVALID_BINDING', 'emitReadStatic must be a function', this.owner);
+    }
+    if (range.emitWriteStatic !== undefined && typeof range.emitWriteStatic !== 'function') {
+      throw this.board.error('INVALID_BINDING', 'emitWriteStatic must be a function', this.owner);
+    }
+    this.checkNoOverlap(base, size);
+    this.mmioRanges.push({
+      base,
+      end: base + size,
+      size,
+      read: range.read,
+      write: range.write,
+      emitReadStatic: range.emitReadStatic,
+      emitWriteStatic: range.emitWriteStatic,
+    });
+  }
+
+  toSpaceSpec(): CpuSpaceSpec {
+    const canDirect =
+      this.addressBits <= 16 &&
+      this.mmioRanges.length === 0 &&
+      this.memRanges.length === 1 &&
+      this.memRanges[0]!.base === 0 &&
+      this.memRanges[0]!.offset === 0 &&
+      this.memRanges[0]!.size === this.addressLimit;
+
+    return {
+      name: this.name,
+      addressBits: this.addressBits,
+      pageBits: this.pageBits,
+      unmapped: this.unmapped,
+      ...(canDirect
+        ? {
+            directSlice: {
+              memory: this.memRanges[0]!.memory,
+              offset: this.memRanges[0]!.offset,
+              size: this.memRanges[0]!.size,
+              writable: this.memRanges[0]!.writable,
+              executable: this.memRanges[0]!.executable,
+            },
+          }
+        : {}),
+    };
+  }
+
+  hasExecutableMemory(memoryName: string): boolean {
+    return this.memRanges.some((r) => r.memory === memoryName && r.executable);
+  }
+
+  bindArena(layout: CpuArenaLayout, views: CpuArenaViews): void {
+    this.arenaLayout = layout;
+    this.views = views;
+    this.spaceLayout = layout.spaceByName.get(this.name)!;
+    for (const r of this.memRanges) {
+      r.arenaOffset = layout.memoryByName.get(r.memory)!.arenaOffset + r.offset;
+    }
+    this.rebuildSoftTlb();
+  }
+
+  setWatchpoints(watchpoints: readonly CpuWatchpoint[]): void {
+    this.watchpoints.length = 0;
+    for (const wp of watchpoints) {
+      if (wp.space === this.name) this.watchpoints.push(wp);
+    }
+    this.rebuildSoftTlb();
+  }
+
+  private hasWatchpointInPage(
+    pageBase: number,
+    pageEnd: number,
+  ): { read: boolean; write: boolean } {
+    let read = false;
+    let write = false;
+    for (const wp of this.watchpoints) {
+      const wpEnd = wp.base + wp.size;
+      if (wp.base < pageEnd && pageBase < wpEnd) {
+        if (wp.access === 'read' || wp.access === 'read-write') read = true;
+        if (wp.access === 'write' || wp.access === 'read-write') write = true;
+      }
+    }
+    return { read, write };
+  }
+
+  private hasMmioInPage(pageBase: number, pageEnd: number): boolean {
+    for (const m of this.mmioRanges) {
+      if (m.base < pageEnd && pageBase < m.end) return true;
+    }
+    return false;
+  }
+
+  rebuildSoftTlb(): void {
+    const sl = this.spaceLayout;
+    const views = this.views;
+    if (sl === undefined || views === undefined) return;
+    if (sl.directMode) {
+      // If watchpoints were set on a small direct space, disable direct mode flag on layout
+      // at debug time or leave watchpoints enforced via CpuSpaceLayout?
+      // Wait: Wasm directMode reads RAM without TLB check! When watchpoints are active,
+      // CpuDebugController forces Tier-0 / single-insn or re-routes? Look: in debug.ts we run Tier-0
+      // with watchpoint check when watchpoints.length > 0! Let's handle watchpoint checks in debug mode
+      // AND invalidate/poison Soft-TLB tags for 32-bit spaces so Wasm still runs at full speed on unwatched pages!
+      return;
+    }
+
+    const mask = sl.tlbEntries - 1;
+    for (let i = 0; i < sl.tlbEntries; i++) {
+      const off = sl.tlbOffset + i * TLB_ENTRY_STRIDE;
+      views.u32[(off + TLB_READ_TAG_OFF) >>> 2] = TLB_INVALID_TAG;
+      views.u32[(off + TLB_WRITE_TAG_OFF) >>> 2] = TLB_INVALID_TAG;
+      views.i32[(off + TLB_ARENA_DELTA_OFF) >>> 2] = 0;
+      views.u32[(off + TLB_META_OFF) >>> 2] = 0;
+    }
+
+    const pSize = this.pageSize;
+    for (const r of this.memRanges) {
+      const firstPage = (Math.ceil(r.base / pSize) * pSize) >>> 0;
+      const lastPageEnd = (Math.floor(r.end / pSize) * pSize) >>> 0;
+      let populated = 0;
+      for (
+        let pageBase = firstPage;
+        pageBase < lastPageEnd && populated < sl.tlbEntries;
+        pageBase += pSize
+      ) {
+        const pageEnd = pageBase + pSize;
+        if (this.hasMmioInPage(pageBase, pageEnd)) continue;
+        const watch = this.hasWatchpointInPage(pageBase, pageEnd);
+        const slotIdx = (pageBase >>> this.pageBits) & mask;
+        const entryOff = sl.tlbOffset + slotIdx * TLB_ENTRY_STRIDE;
+        // Skip if already occupied by an earlier/hotter range (on-demand miss will refill on use)
+        if (views.u32[(entryOff + TLB_READ_TAG_OFF) >>> 2] !== TLB_INVALID_TAG) continue;
+
+        const readTag = watch.read ? TLB_INVALID_TAG : pageBase >>> 0;
+        const writeTag =
+          r.writable && !r.executable && !watch.write ? pageBase >>> 0 : TLB_INVALID_TAG;
+        const delta = (r.arenaOffset + (pageBase - r.base) - pageBase) | 0;
+        let meta = TLB_META_RAM;
+        if (r.writable) meta |= TLB_META_WRITABLE;
+        if (r.executable) meta |= TLB_META_EXECUTABLE;
+        if (watch.read) meta |= TLB_META_WATCH_R;
+        if (watch.write) meta |= TLB_META_WATCH_W;
+
+        views.u32[(entryOff + TLB_READ_TAG_OFF) >>> 2] = readTag;
+        views.u32[(entryOff + TLB_WRITE_TAG_OFF) >>> 2] = writeTag;
+        views.i32[(entryOff + TLB_ARENA_DELTA_OFF) >>> 2] = delta;
+        views.u32[(entryOff + TLB_META_OFF) >>> 2] = meta;
+        populated++;
+      }
+    }
+  }
+
+  private tryPopulatePageTlb(pageBase: number, r: MappedMemoryRegion): void {
+    const sl = this.spaceLayout;
+    const views = this.views;
+    if (sl === undefined || views === undefined || sl.directMode) return;
+    const pageEnd = pageBase + this.pageSize;
+    if (pageBase < r.base || pageEnd > r.end) return;
+    if (this.hasMmioInPage(pageBase, pageEnd)) return;
+    const watch = this.hasWatchpointInPage(pageBase, pageEnd);
+    const slotIdx = (pageBase >>> this.pageBits) & (sl.tlbEntries - 1);
+    const entryOff = sl.tlbOffset + slotIdx * TLB_ENTRY_STRIDE;
+
+    const readTag = watch.read ? TLB_INVALID_TAG : pageBase >>> 0;
+    const writeTag = r.writable && !r.executable && !watch.write ? pageBase >>> 0 : TLB_INVALID_TAG;
+    const delta = (r.arenaOffset + (pageBase - r.base) - pageBase) | 0;
+    let meta = TLB_META_RAM;
+    if (r.writable) meta |= TLB_META_WRITABLE;
+    if (r.executable) meta |= TLB_META_EXECUTABLE;
+    if (watch.read) meta |= TLB_META_WATCH_R;
+    if (watch.write) meta |= TLB_META_WATCH_W;
+
+    views.u32[(entryOff + TLB_READ_TAG_OFF) >>> 2] = readTag;
+    views.u32[(entryOff + TLB_WRITE_TAG_OFF) >>> 2] = writeTag;
+    views.i32[(entryOff + TLB_ARENA_DELTA_OFF) >>> 2] = delta;
+    views.u32[(entryOff + TLB_META_OFF) >>> 2] = meta;
+  }
+
+  findMemRange(addr: number, width: number): MappedMemoryRegion | undefined {
+    const end = addr + width;
+    for (const r of this.memRanges) {
+      if (addr >= r.base && end <= r.end) return r;
+    }
+    return undefined;
+  }
+
+  findMmioRange(addr: number, width: number): MappedMmioRegion | undefined {
+    const end = addr + width;
+    for (const r of this.mmioRanges) {
+      if (addr >= r.base && end <= r.end) return r;
+    }
+    return undefined;
+  }
+
+  resolveCodeWindow(
+    pc: number,
+  ):
+    | {
+        readonly bytes: Uint8Array;
+        readonly base: number;
+        readonly limit: number;
+        readonly range: MappedMemoryRegion;
+      }
+    | undefined {
+    const addr = pc & this.addressMask;
+    for (const r of this.memRanges) {
+      if (r.executable && addr >= r.base && addr < r.end) {
+        const bytes =
+          this.views !== undefined && r.arenaOffset >= 0
+            ? new Uint8Array(this.views.buffer, r.arenaOffset, r.size)
+            : this.owner.memories.get(r.memory)!.subarray(r.offset, r.offset + r.size);
+        return { bytes, base: r.base, limit: r.end, range: r };
+      }
+    }
+    return undefined;
+  }
+
+  slowRead(
+    addrU: number,
+    width: 1 | 2 | 4 | 8,
+    signed: boolean,
+    host: CpuSpaceSlowHost,
+  ): number | bigint {
+    const addr = (addrU & this.addressMask) >>> 0;
+    host.checkWatchpoint(this.name, addr, width, false);
+
+    const mem = this.findMemRange(addr, width);
+    if (mem !== undefined) {
+      const off = mem.arenaOffset + (addr - mem.base);
+      const little = host.endianness === 'little';
+      this.tryPopulatePageTlb((addr & ~(this.pageSize - 1)) >>> 0, mem);
+      if (width === 1) return signed ? host.views.i8[off]! : host.views.u8[off]!;
+      if (width === 2)
+        return signed ? host.views.dv.getInt16(off, little) : host.views.dv.getUint16(off, little);
+      if (width === 4) return host.views.dv.getInt32(off, little);
+      return host.views.dv.getBigInt64(off, little);
+    }
+
+    const mmio = this.findMmioRange(addr, width);
+    if (mmio !== undefined) {
+      if (width === 8) {
+        const lo = mmio.read(addr, 4) >>> 0;
+        const hi = mmio.read((addr + 4) >>> 0, 4) >>> 0;
+        host.onExternalMmioEffect();
+        return BigInt.asIntN(64, (BigInt(hi) << 32n) | BigInt(lo));
+      }
+      const raw = mmio.read(addr, width);
+      host.onExternalMmioEffect();
+      if (width < 4) {
+        const mask = width === 1 ? 0xff : 0xffff;
+        let v = raw & mask;
+        if (signed) {
+          const shift = width === 1 ? 24 : 16;
+          v = (v << shift) >> shift;
+        }
+        this.recordMmioAccess(mmio, addr, width, false, host);
+        return v;
+      }
+      this.recordMmioAccess(mmio, addr, width, false, host);
+      return raw | 0;
+    }
+
+    if (this.unmapped === 'fault') {
+      throw this.board.error(
+        'MODEL_EXECUTION_FAILED',
+        `Unmapped ${width}-byte read at 0x${addr.toString(16)} in space "${this.name}"`,
+        this.owner,
+      );
+    }
+    return width === 8 ? 0n : 0;
+  }
+
+  slowWrite(
+    addrU: number,
+    width: 1 | 2 | 4 | 8,
+    value: number | bigint,
+    host: CpuSpaceSlowHost,
+  ): void {
+    const addr = (addrU & this.addressMask) >>> 0;
+    host.checkWatchpoint(this.name, addr, width, true);
+
+    const mem = this.findMemRange(addr, width);
+    if (mem !== undefined) {
+      if (!mem.writable) {
+        if (this.unmapped === 'fault') {
+          throw this.board.error(
+            'MODEL_EXECUTION_FAILED',
+            `Read-only ${width}-byte write at 0x${addr.toString(16)} in space "${this.name}"`,
+            this.owner,
+          );
+        }
+        return;
+      }
+      const off = mem.arenaOffset + (addr - mem.base);
+      const little = host.endianness === 'little';
+      if (width === 1) host.views.u8[off] = (value as number) & 0xff;
+      else if (width === 2) host.views.dv.setUint16(off, (value as number) & 0xffff, little);
+      else if (width === 4) host.views.dv.setInt32(off, (value as number) | 0, little);
+      else host.views.dv.setBigInt64(off, value as bigint, little);
+
+      if (mem.executable) {
+        const memOff = mem.offset + (addr - mem.base);
+        host.onExecutableWrite(mem.memory, memOff, width);
+      } else {
+        this.tryPopulatePageTlb((addr & ~(this.pageSize - 1)) >>> 0, mem);
+      }
+      return;
+    }
+
+    const mmio = this.findMmioRange(addr, width);
+    if (mmio !== undefined) {
+      if (width === 8) {
+        const bi = value as bigint;
+        mmio.write(addr, 4, Number(BigInt.asUintN(32, bi)));
+        mmio.write((addr + 4) >>> 0, 4, Number(BigInt.asUintN(32, bi >> 32n)));
+        host.onExternalMmioEffect();
+        return;
+      }
+      mmio.write(addr, width, (value as number) >>> 0);
+      host.onExternalMmioEffect();
+      this.recordMmioAccess(mmio, addr, width, true, host);
+      return;
+    }
+
+    if (this.unmapped === 'fault') {
+      throw this.board.error(
+        'MODEL_EXECUTION_FAILED',
+        `Unmapped ${width}-byte write at 0x${addr.toString(16)} in space "${this.name}"`,
+        this.owner,
+      );
+    }
+  }
+
+  private recordMmioAccess(
+    mmio: MappedMmioRegion,
+    addr: number,
+    width: 1 | 2 | 4,
+    isWrite: boolean,
+    host: CpuSpaceSlowHost,
+  ): void {
+    const fn = isWrite ? mmio.emitWriteStatic : mmio.emitReadStatic;
+    if (fn === undefined) return;
+    const key = `${host.pc}:${isWrite ? 'W' : 'R'}`;
+    let tracker = this.icTrackers.get(key);
+    if (tracker === undefined) {
+      if (this.icTrackers.size >= 512) return;
+      tracker = {
+        addr,
+        spaceIndex: this.spaceLayout!.index,
+        width,
+        isWrite,
+        hits: 1,
+        polymorphic: false,
+        compiled: false,
+      };
+      this.icTrackers.set(key, tracker);
+      return;
+    }
+    if (tracker.polymorphic) return;
+    if (tracker.addr !== addr || tracker.width !== width || tracker.isWrite !== isWrite) {
+      tracker.polymorphic = true;
+      return;
+    }
+    if (tracker.compiled) return;
+    tracker.hits++;
+    if (tracker.hits >= IC_PROMOTE_THRESHOLD) {
+      tracker.compiled = true;
+      try {
+        this.scratchIcBuilder.resetForBlock(host.layout, host.coreIndex);
+        const addrVal = this.scratchIcBuilder.constI32(addr | 0);
+        let dataValId = -1;
+        let resultValId = -1;
+        if (isWrite) {
+          // Placeholder i32 argument passed at index dataValId
+          const dataVal = this.scratchIcBuilder.constI32(0);
+          dataValId = dataVal.id;
+          const ok = mmio.emitWriteStatic!(this.scratchIcBuilder, addr, width, dataVal);
+          if (!ok) return;
+        } else {
+          const res = mmio.emitReadStatic!(this.scratchIcBuilder, addr, width);
+          resultValId = res.id;
+        }
+        const snap = this.scratchIcBuilder.snapshotInlineFragment();
+        const profile: CpuMmioProfile = {
+          addr,
+          spaceIndex: this.spaceLayout!.index,
+          width,
+          isWrite,
+          inline: {
+            tape: snap.tape,
+            valKinds: snap.valKinds,
+            f64Pool: snap.f64Pool,
+            addrValId: addrVal.id,
+            dataValId,
+            resultValId,
+          },
+        };
+        tracker.profile = profile;
+        host.onMmioICPromoted(host.pc, profile);
+      } catch {
+        tracker.polymorphic = true;
+      }
+    }
+  }
+
+  memFill(
+    startAddrU: number,
+    width: number,
+    count: number,
+    value: number,
+    host: CpuSpaceSlowHost,
+  ): number {
+    const startAddr = (startAddrU & this.addressMask) >>> 0;
+    const mem = this.findMemRange(startAddr, width);
+    if (mem === undefined || !mem.writable || mem.executable) return 0;
+
+    const availElems = Math.floor((mem.end - startAddr) / width);
+    const done = Math.min(count, availElems);
+    if (done <= 0) return 0;
+
+    // Abort or clip before any active write watchpoint
+    const fillEnd = startAddr + done * width;
+    for (const wp of this.watchpoints) {
+      if (wp.access === 'read') continue;
+      if (wp.base < fillEnd && startAddr < wp.base + wp.size) {
+        return 0;
+      }
+    }
+
+    const baseOff = mem.arenaOffset + (startAddr - mem.base);
+    if (width === 1) {
+      host.views.u8.fill(value & 0xff, baseOff, baseOff + done);
+    } else if (width === 2) {
+      const v16 = value & 0xffff;
+      if ((baseOff & 1) === 0 && host.endianness === 'little') {
+        const startIdx = baseOff >>> 1;
+        host.views.u16.fill(v16, startIdx, startIdx + done);
+      } else {
+        const little = host.endianness === 'little';
+        for (let i = 0; i < done; i++) host.views.dv.setUint16(baseOff + i * 2, v16, little);
+      }
+    } else if (width === 4) {
+      const v32 = value >>> 0;
+      if ((baseOff & 3) === 0 && host.endianness === 'little') {
+        const startIdx = baseOff >>> 2;
+        host.views.u32.fill(v32, startIdx, startIdx + done);
+      } else {
+        const little = host.endianness === 'little';
+        for (let i = 0; i < done; i++) host.views.dv.setUint32(baseOff + i * 4, v32, little);
+      }
+    } else {
+      return 0;
+    }
+    return done;
+  }
+
+  debugRead(address: number, length: number): Uint8Array {
+    const out = new Uint8Array(length);
+    for (let i = 0; i < length; i++) {
+      const addr = ((address + i) & this.addressMask) >>> 0;
+      for (const r of this.memRanges) {
+        if (addr >= r.base && addr < r.end) {
+          const bytes =
+            this.views !== undefined && r.arenaOffset >= 0
+              ? this.views.u8
+              : this.owner.memories.get(r.memory)!;
+          const off =
+            (this.views !== undefined && r.arenaOffset >= 0 ? r.arenaOffset : r.offset) +
+            (addr - r.base);
+          out[i] = bytes[off]!;
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.icTrackers.clear();
+  }
+}

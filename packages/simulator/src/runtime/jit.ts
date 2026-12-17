@@ -145,7 +145,8 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
       const priorPc = jit.instance.states.get(jit.options.pc) as number;
       const collect =
         board.execution === 'throughput' &&
-        (board.jits.length === 1 || effectivePolling(jit).has(priorPc));
+        ((board.jits.length === 1 && board.cpuCores.length === 0) ||
+          effectivePolling(jit).has(priorPc));
       const checked = collect
         ? jit.instance.evaluate(() => jit.instance.read(kind, hook.when))
         : undefined;
@@ -228,6 +229,7 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
       if (
         !hookPending &&
         board.jits.length === 1 &&
+        board.cpuCores.length === 0 &&
         (!board.batchExecution || jit.cache.get(pc)?.batch === undefined)
       ) {
         const outcome = runDirect(board, jit, hookReads);
@@ -245,7 +247,12 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
     // Attempt a batch before any guest write. A decline grants its Direct body one entry.
     if (!jit.debug.active && instruction.batch !== undefined) {
       if (tryJitBatch(board, jit, pc, instruction, hookPending)) return;
-      if (!hookPending && board.execution === 'throughput' && board.jits.length === 1) {
+      if (
+        !hookPending &&
+        board.execution === 'throughput' &&
+        board.jits.length === 1 &&
+        board.cpuCores.length === 0
+      ) {
         const outcome = runDirect(board, jit, hookReads, pc);
 
         if (outcome === 'ran') return;
@@ -256,7 +263,8 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
       }
     }
     jit.currentPc = pc;
-    const singleThroughput = board.execution === 'throughput' && board.jits.length === 1;
+    const singleThroughput =
+      board.execution === 'throughput' && board.jits.length === 1 && board.cpuCores.length === 0;
     jit.automaticPolling =
       singleThroughput && instruction.polling && !hookPending && (!hook || hookReads !== undefined);
     jit.pollReads = hookReads;
@@ -295,7 +303,8 @@ export function runJit(board: JitRuntimeHost, jit: Jit): void {
             instruction !== undefined &&
             !jit.automaticPolling &&
             board.execution === 'throughput' &&
-            board.jits.length === 1
+            board.jits.length === 1 &&
+            board.cpuCores.length === 0
           )
             recordDirectPromotion(jit, instruction.pc, instruction);
         }
