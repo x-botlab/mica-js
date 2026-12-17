@@ -81,7 +81,12 @@ export const regForwardPass: CpuOptimizationPass = {
           knownRegVal.fill(-1);
           knownFlagVal.fill(-1);
         }
-      } else if (op === CpuOp.LOAD_LINK || op === CpuOp.STORE_COND || op === CpuOp.ATOMIC_CMPSWAP) {
+      } else if (
+        op === CpuOp.LOAD_LINK ||
+        op === CpuOp.STORE_COND ||
+        op === CpuOp.ATOMIC_CMPSWAP ||
+        op === CpuOp.MEM_COPY
+      ) {
         knownRegVal.fill(-1);
         knownFlagVal.fill(-1);
       } else if (op === CpuOp.SELECT && ctx.valKinds[r] === VAL_KIND_I32) {

@@ -1,10 +1,13 @@
 import {
   CCB_ATTENTION_OFF,
   CCB_BURST_END_PS_OFF,
+  CCB_CLOCK_BASE_PS_OFF,
   CCB_CYCLES_LEFT_OFF,
   CCB_CYCLE_PS_OFF,
   CCB_EXCL_VALID_OFF,
   CCB_INSN_COUNT_OFF,
+  CCB_IRQ_ENABLED_OFF,
+  CCB_IRQ_PENDING_OFF,
   CCB_PC_OFF,
   CCB_RUN_STATE_OFF,
   CPU_ATTN_DEBUG,
@@ -144,6 +147,13 @@ function writeBurstEndPs(
   fullCycles: number,
   cyclePs: number,
 ): number {
+  if (startPs <= Number.MAX_SAFE_INTEGER) {
+    const baseOff32 = (ccb + CCB_CLOCK_BASE_PS_OFF) >>> 2;
+    views.u32[baseOff32] = startPs >>> 0;
+    views.u32[baseOff32 + 1] = Math.floor(startPs / 4294967296) >>> 0;
+  } else {
+    views.i64[(ccb + CCB_CLOCK_BASE_PS_OFF) >>> 3] = BigInt(startPs);
+  }
   const endPs = startPs + fullCycles * cyclePs;
   if (endPs <= Number.MAX_SAFE_INTEGER) {
     const off32 = (ccb + CCB_BURST_END_PS_OFF) >>> 2;
@@ -304,6 +314,8 @@ export class CpuCoreImpl implements ClockAttachedCore {
   localTimePs = 0;
   runState: 'run' | 'sleep' | 'halt' | 'reset' = 'run';
   attentionMask = 0;
+  irqPendingMask = 0;
+  irqEnabledMask = 0;
 
   private layout!: CpuArenaLayout;
   private coreLayout!: CpuArenaLayout['cores'][number];
@@ -408,6 +420,51 @@ export class CpuCoreImpl implements ClockAttachedCore {
         this.attentionMask &= ~(mask | 0);
         if (this.views !== undefined) {
           this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+        }
+      },
+      setIrqPending: (mask: number): void => {
+        this.assertUsable();
+        this.irqPendingMask = (this.irqPendingMask | (mask | 0)) >>> 0;
+        if (this.views !== undefined) {
+          this.views.u32[(this.ccbOffset + CCB_IRQ_PENDING_OFF) >>> 2] = this.irqPendingMask >>> 0;
+        }
+        if ((this.irqPendingMask & this.irqEnabledMask) !== 0 && this.runState === 'sleep') {
+          this.setRunState('run');
+          const wakeTime = this.resolveCallerTimePs();
+          if (this.localTimePs < wakeTime) {
+            this.localTimePs = wakeTime;
+          }
+          for (const peer of this.runtime.board.cpuCores) {
+            if (peer !== this && peer.isActive() && peer.activeBurstBlock !== undefined) {
+              peer.flagReschedule();
+            }
+          }
+        }
+      },
+      clearIrqPending: (mask: number): void => {
+        this.assertUsable();
+        this.irqPendingMask = (this.irqPendingMask & ~(mask | 0)) >>> 0;
+        if (this.views !== undefined) {
+          this.views.u32[(this.ccbOffset + CCB_IRQ_PENDING_OFF) >>> 2] = this.irqPendingMask >>> 0;
+        }
+      },
+      setIrqEnabled: (mask: number): void => {
+        this.assertUsable();
+        this.irqEnabledMask = (mask | 0) >>> 0;
+        if (this.views !== undefined) {
+          this.views.u32[(this.ccbOffset + CCB_IRQ_ENABLED_OFF) >>> 2] = this.irqEnabledMask >>> 0;
+        }
+        if ((this.irqPendingMask & this.irqEnabledMask) !== 0 && this.runState === 'sleep') {
+          this.setRunState('run');
+          const wakeTime = this.resolveCallerTimePs();
+          if (this.localTimePs < wakeTime) {
+            this.localTimePs = wakeTime;
+          }
+          for (const peer of this.runtime.board.cpuCores) {
+            if (peer !== this && peer.isActive() && peer.activeBurstBlock !== undefined) {
+              peer.flagReschedule();
+            }
+          }
         }
       },
       readReg: (name: string): number | bigint => {
@@ -536,6 +593,8 @@ export class CpuCoreImpl implements ClockAttachedCore {
     views.u32[(this.ccbOffset + CCB_CYCLE_PS_OFF) >>> 2] = this.clock.rawCyclePs >>> 0;
     views.u32[(this.ccbOffset + CCB_RUN_STATE_OFF) >>> 2] = runStateCode(this.runState);
     views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+    views.u32[(this.ccbOffset + CCB_IRQ_PENDING_OFF) >>> 2] = this.irqPendingMask >>> 0;
+    views.u32[(this.ccbOffset + CCB_IRQ_ENABLED_OFF) >>> 2] = this.irqEnabledMask >>> 0;
     views.u64[(this.ccbOffset + CCB_INSN_COUNT_OFF) >>> 3] = 0n;
 
     for (const reg of this.coreLayout.registers) {
@@ -774,7 +833,13 @@ export class CpuCoreImpl implements ClockAttachedCore {
       if (pc !== undefined) this.writePc(pc);
     }
     this.attentionMask = 0;
-    if (this.views !== undefined) this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = 0;
+    this.irqPendingMask = 0;
+    this.irqEnabledMask = 0;
+    if (this.views !== undefined) {
+      this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = 0;
+      this.views.u32[(this.ccbOffset + CCB_IRQ_PENDING_OFF) >>> 2] = 0;
+      this.views.u32[(this.ccbOffset + CCB_IRQ_ENABLED_OFF) >>> 2] = 0;
+    }
     this.setRunState('run');
     this.localTimePs = Math.max(this.localTimePs, this.runtime.board.time);
     this.clearDispatchTable();
@@ -928,7 +993,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
       onExternalMmioEffect: (isWrite: boolean) => {
         if (!board.boundaryIsClean()) {
           this.activeBurstExternalEffect = true;
-          this.flagReschedule();
+          this.attentionMask |= CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED;
+          if (this.views !== undefined) {
+            this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+          }
         } else if (isWrite && board.cpuCores.length > 1) {
           this.activeBurstExternalEffect = true;
         }
@@ -1301,7 +1369,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
   markExternalMmioEffect(): void {
     this.activeBurstExternalEffect = true;
     if (!this.runtime.board.boundaryIsClean()) {
-      this.flagReschedule();
+      this.attentionMask |= CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED;
+      if (this.views !== undefined) {
+        this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+      }
     }
   }
 
@@ -1325,7 +1396,12 @@ export class CpuCoreImpl implements ClockAttachedCore {
   }
 
   private checkInterruptAtBoundary(): boolean {
-    if ((this.attentionMask & ~INTERNAL_ATTENTION_MASK) === 0) return false;
+    if (
+      (this.attentionMask & ~INTERNAL_ATTENTION_MASK) === 0 &&
+      (this.irqPendingMask & this.irqEnabledMask) === 0
+    ) {
+      return false;
+    }
     if (this.options.checkInterrupt === undefined) return false;
     this.runtime.flushBeforeExternalCallback();
     const res = this.runtime.runWithCallbackCore(this, () =>
@@ -1513,7 +1589,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
       this.runState === 'run' &&
       !this.debugState.halted
     ) {
-      if ((this.attentionMask & ~INTERNAL_ATTENTION_MASK) !== 0) {
+      if (
+        (this.attentionMask & ~INTERNAL_ATTENTION_MASK) !== 0 ||
+        (this.irqPendingMask & this.irqEnabledMask) !== 0
+      ) {
         this.checkInterruptAtBoundary();
         if (this.runState !== 'run' || this.debugState.halted || this.localTimePs >= horizonPs) {
           break;
@@ -1680,6 +1759,8 @@ export class CpuCoreImpl implements ClockAttachedCore {
       const consumed = Math.max(0, fullCycles - remCycles);
       this.localTimePs = startPs + consumed * cyclePs;
       this.attentionMask = views.u32[ccbAttnOff32]!;
+      this.irqPendingMask = views.u32[(ccb + CCB_IRQ_PENDING_OFF) >>> 2]!;
+      this.irqEnabledMask = views.u32[(ccb + CCB_IRQ_ENABLED_OFF) >>> 2]!;
 
       if (this.runtime.hasPendingLivePinWrites) {
         if (

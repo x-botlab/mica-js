@@ -218,6 +218,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
       op === CpuOp.LOAD_LINK ||
       op === CpuOp.STORE_COND ||
       op === CpuOp.ATOMIC_CMPSWAP ||
+      op === CpuOp.MEM_COPY ||
       op === CpuOp.BRANCH ||
       op === CpuOp.COND_BRANCH ||
       op === CpuOp.JUMP ||

@@ -3,6 +3,8 @@ import {
   SimulationError,
   type CpuClockDomain,
   type CpuClockDomainOptions,
+  type CpuLazyPeriodicTimer,
+  type CpuLazyPeriodicTimerOptions,
   type CpuTimer,
 } from '../../types';
 import type { Instance, InstanceBoard } from '../instance';
@@ -138,10 +140,216 @@ class CpuTimerImpl implements CpuTimer {
   }
 }
 
+class CpuLazyPeriodicTimerImpl implements CpuLazyPeriodicTimer {
+  private _periodCycles: number;
+  private _irqEnabled: boolean;
+  private readonly onOverflow: (() => void) | undefined;
+  private anchorPs: number;
+  private anchorCount = 0;
+  private remainderPs = 0;
+  private pendingOverflows = 0;
+  private backingTimer: CpuTimerImpl | undefined;
+  disposed = false;
+
+  constructor(
+    private readonly domain: CpuClockDomainImpl,
+    periodCycles: number,
+    irqEnabled: boolean,
+    onOverflow: (() => void) | undefined,
+  ) {
+    this._periodCycles = periodCycles;
+    this._irqEnabled = irqEnabled;
+    this.onOverflow = onOverflow;
+    this.anchorPs = domain.currentNowPs();
+    domain.lazyTimers.add(this);
+    if (this._irqEnabled) {
+      this.armNextEvent(this.domain.rawCyclePs);
+    }
+  }
+
+  get periodCycles(): number {
+    this.assertUsable();
+    return this._periodCycles;
+  }
+
+  get irqEnabled(): boolean {
+    this.assertUsable();
+    return this._irqEnabled;
+  }
+
+  private assertUsable(): void {
+    this.domain.assertAlive();
+    if (this.disposed) {
+      throw this.domain.board.error(
+        'OBJECT_DISPOSED',
+        'CpuLazyPeriodicTimer is disposed',
+        this.domain.owner,
+      );
+    }
+  }
+
+  private advanceTo(nowPs: number, cyclePs: number): void {
+    if (nowPs <= this.anchorPs) return;
+    const dtPs = nowPs - this.anchorPs + this.remainderPs;
+    const dtCycles = Math.floor(dtPs / cyclePs);
+    this.remainderPs = dtPs - dtCycles * cyclePs;
+    this.anchorPs = nowPs;
+    if (dtCycles > 0) {
+      const total = this.anchorCount + dtCycles;
+      const ovf = Math.floor(total / this._periodCycles);
+      this.anchorCount = total - ovf * this._periodCycles;
+      this.pendingOverflows += ovf;
+    }
+  }
+
+  private armNextEvent(cyclePs: number): void {
+    if (this.disposed || !this._irqEnabled) return;
+    const remCycles = Math.max(1, this._periodCycles - this.anchorCount);
+    const delayPs = Math.max(1, remCycles * cyclePs - this.remainderPs);
+    const duePs = this.anchorPs + delayPs;
+    if (!Number.isSafeInteger(duePs) || duePs > MAX_TIME) {
+      throw this.domain.board.error(
+        'INVALID_CONFIGURATION',
+        'Lazy periodic timer target exceeds MAX_TIME',
+        this.domain.owner,
+      );
+    }
+    this.backingTimer ??= new CpuTimerImpl(this.domain, () => {
+      if (this.disposed || !this._irqEnabled) return;
+      const nowPs = this.domain.currentNowPs();
+      this.advanceTo(nowPs, this.domain.rawCyclePs);
+      if (this.onOverflow !== undefined) {
+        this.onOverflow();
+      }
+      if (!this.disposed && this._irqEnabled) {
+        this.armNextEvent(this.domain.rawCyclePs);
+      }
+    });
+    this.backingTimer.armAtPs(duePs);
+  }
+
+  readCount(): number {
+    this.assertUsable();
+    this.advanceTo(this.domain.currentNowPs(), this.domain.rawCyclePs);
+    return this.anchorCount;
+  }
+
+  consumeOverflows(): number {
+    this.assertUsable();
+    this.advanceTo(this.domain.currentNowPs(), this.domain.rawCyclePs);
+    const out = this.pendingOverflows;
+    this.pendingOverflows = 0;
+    return out;
+  }
+
+  setPeriodCycles(periodCycles: number): void {
+    this.assertUsable();
+    let next: number;
+    try {
+      next = integer(periodCycles, 'periodCycles');
+    } catch (cause) {
+      throw this.domain.board.error(
+        'INVALID_CONFIGURATION',
+        'periodCycles must be a positive safe integer',
+        this.domain.owner,
+        cause,
+      );
+    }
+    if (next < 1) {
+      throw this.domain.board.error(
+        'INVALID_CONFIGURATION',
+        'periodCycles must be >= 1',
+        this.domain.owner,
+      );
+    }
+    const nowPs = this.domain.currentNowPs();
+    const cyclePs = this.domain.rawCyclePs;
+    this.advanceTo(nowPs, cyclePs);
+    this._periodCycles = next;
+    if (this.anchorCount >= next) {
+      this.anchorCount = this.anchorCount % next;
+    }
+    if (this._irqEnabled) {
+      this.armNextEvent(cyclePs);
+    }
+  }
+
+  setIrqEnabled(enabled: boolean): void {
+    this.assertUsable();
+    if (typeof enabled !== 'boolean') {
+      throw this.domain.board.error(
+        'INVALID_CONFIGURATION',
+        'irqEnabled must be a boolean',
+        this.domain.owner,
+      );
+    }
+    if (enabled === this._irqEnabled) return;
+    const nowPs = this.domain.currentNowPs();
+    const cyclePs = this.domain.rawCyclePs;
+    this.advanceTo(nowPs, cyclePs);
+    this._irqEnabled = enabled;
+    if (enabled) {
+      this.armNextEvent(cyclePs);
+    } else if (this.backingTimer !== undefined) {
+      this.backingTimer.cancel();
+    }
+  }
+
+  reset(initialCount = 0): void {
+    this.assertUsable();
+    let init: number;
+    try {
+      init = integer(initialCount, 'initialCount');
+    } catch (cause) {
+      throw this.domain.board.error(
+        'INVALID_CONFIGURATION',
+        'initialCount must be a nonnegative safe integer',
+        this.domain.owner,
+        cause,
+      );
+    }
+    if (init < 0) {
+      throw this.domain.board.error(
+        'INVALID_CONFIGURATION',
+        'initialCount must be >= 0',
+        this.domain.owner,
+      );
+    }
+    this.anchorPs = this.domain.currentNowPs();
+    this.anchorCount = init % this._periodCycles;
+    this.remainderPs = 0;
+    this.pendingOverflows = 0;
+    if (this._irqEnabled) {
+      this.armNextEvent(this.domain.rawCyclePs);
+    }
+  }
+
+  rebase(nowPs: number, oldCyclePs: number, newCyclePs: number): void {
+    if (this.disposed) return;
+    this.advanceTo(nowPs, oldCyclePs);
+    this.remainderPs = Math.floor((this.remainderPs * newCyclePs) / oldCyclePs);
+    if (this._irqEnabled) {
+      this.armNextEvent(newCyclePs);
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this._irqEnabled = false;
+    if (this.backingTimer !== undefined) {
+      this.backingTimer.dispose();
+      this.backingTimer = undefined;
+    }
+    this.domain.lazyTimers.delete(this);
+  }
+}
+
 export class CpuClockDomainImpl implements CpuClockDomain {
   private _cyclePs: number;
   disposed = false;
   readonly activeTimers = new Set<CpuTimerImpl>();
+  readonly lazyTimers = new Set<CpuLazyPeriodicTimerImpl>();
   readonly cores = new Set<ClockAttachedCore>();
   private activeCoreTimeReader: (() => number) | undefined;
   activeTimePs = -1;
@@ -247,6 +455,9 @@ export class CpuClockDomainImpl implements CpuClockDomain {
     for (const timer of [...this.activeTimers]) {
       timer.rebase(nowPs, oldCyclePs, next);
     }
+    for (const lazy of [...this.lazyTimers]) {
+      lazy.rebase(nowPs, oldCyclePs, next);
+    }
   }
 
   createTimer(onExpire: () => void): CpuTimer {
@@ -263,6 +474,44 @@ export class CpuClockDomainImpl implements CpuClockDomain {
     return timer;
   }
 
+  createLazyPeriodicTimer(options: CpuLazyPeriodicTimerOptions): CpuLazyPeriodicTimer {
+    this.assertAlive();
+    try {
+      dataObject(options, ['periodCycles', 'irqEnabled', 'onOverflow']);
+    } catch (cause) {
+      throw this.board.error(
+        'INVALID_CONFIGURATION',
+        'Invalid CpuLazyPeriodicTimerOptions',
+        this.owner,
+        cause,
+      );
+    }
+    let periodCycles: number;
+    try {
+      periodCycles = integer(options.periodCycles, 'periodCycles');
+    } catch (cause) {
+      throw this.board.error(
+        'INVALID_CONFIGURATION',
+        'periodCycles must be a positive safe integer',
+        this.owner,
+        cause,
+      );
+    }
+    if (periodCycles < 1) {
+      throw this.board.error('INVALID_CONFIGURATION', 'periodCycles must be >= 1', this.owner);
+    }
+    const irqEnabled = options.irqEnabled ?? false;
+    if (typeof irqEnabled !== 'boolean') {
+      throw this.board.error('INVALID_CONFIGURATION', 'irqEnabled must be a boolean', this.owner);
+    }
+    if (options.onOverflow !== undefined && typeof options.onOverflow !== 'function') {
+      throw this.board.error('INVALID_CONFIGURATION', 'onOverflow must be a function', this.owner);
+    }
+    const lazy = new CpuLazyPeriodicTimerImpl(this, periodCycles, irqEnabled, options.onOverflow);
+    this.owner.resources.push(lazy);
+    return lazy;
+  }
+
   syncArena(views: CpuArenaViews): void {
     for (const core of this.cores) {
       views.u32[(core.ccbOffset + CCB_CYCLE_PS_OFF) >>> 2] = this._cyclePs >>> 0;
@@ -276,6 +525,10 @@ export class CpuClockDomainImpl implements CpuClockDomain {
       timer.dispose();
     }
     this.activeTimers.clear();
+    for (const lazy of [...this.lazyTimers]) {
+      lazy.dispose();
+    }
+    this.lazyTimers.clear();
   }
 }
 

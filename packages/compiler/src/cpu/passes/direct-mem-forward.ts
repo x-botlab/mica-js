@@ -74,7 +74,12 @@ export const directMemForwardPass: CpuOptimizationPass = {
         }
         continue;
       }
-      if (op === CpuOp.LOAD_LINK || op === CpuOp.STORE_COND || op === CpuOp.ATOMIC_CMPSWAP) {
+      if (
+        op === CpuOp.LOAD_LINK ||
+        op === CpuOp.STORE_COND ||
+        op === CpuOp.ATOMIC_CMPSWAP ||
+        op === CpuOp.MEM_COPY
+      ) {
         trackedBySpace.clear();
         continue;
       }

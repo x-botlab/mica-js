@@ -138,6 +138,7 @@ import {
   OP_LOCAL_SET,
   OP_LOCAL_TEE,
   OP_LOOP,
+  OP_MEMORY_COPY,
   OP_RETURN,
   OP_SELECT,
   VAL_F32,
@@ -177,12 +178,15 @@ import {
   CCB_EXCL_VALID_OFF,
   CCB_EXIT_REASON_OFF,
   CCB_INSN_COUNT_OFF,
+  CCB_IRQ_ENABLED_OFF,
+  CCB_IRQ_PENDING_OFF,
   CCB_PC_OFF,
   CCB_RUN_STATE_OFF,
   CCB_TRAP_ARG0_OFF,
   CCB_TRAP_ARG1_OFF,
   CCB_TRAP_ID_OFF,
   CCB_TRAP_PC_OFF,
+  CPU_ATTN_RESCHED,
   CPU_DISPATCH_MASK,
   CPU_EXIT_ATTENTION,
   CPU_EXIT_HALT,
@@ -416,6 +420,12 @@ export function createCpuTrampoline(
 
     emitLocalGet(code, 0);
     code.i32Load(CCB_ATTENTION_OFF);
+    emitLocalGet(code, 0);
+    code.i32Load(CCB_IRQ_PENDING_OFF);
+    emitLocalGet(code, 0);
+    code.i32Load(CCB_IRQ_ENABLED_OFF);
+    code.u8(OP_I32_AND);
+    code.u8(OP_I32_OR);
     code.u8(OP_IF);
     code.u8(BLOCK_VOID);
     code.i32Const(CPU_EXIT_ATTENTION);
@@ -604,6 +614,18 @@ function emitResultSet(w: ByteWriter, loc: number): void {
   } else {
     w.u8(OP_DROP);
   }
+}
+
+/** Pushes `mem[ccb + CCB_ATTENTION_OFF] | (mem[ccb + CCB_IRQ_PENDING_OFF] & mem[ccb + CCB_IRQ_ENABLED_OFF])`. */
+function emitLoadAttentionOrIrq(w: ByteWriter, ccb: number): void {
+  w.i32Const(0);
+  w.i32Load(ccb + CCB_ATTENTION_OFF);
+  w.i32Const(0);
+  w.i32Load(ccb + CCB_IRQ_PENDING_OFF);
+  w.i32Const(0);
+  w.i32Load(ccb + CCB_IRQ_ENABLED_OFF);
+  w.u8(OP_I32_AND);
+  w.u8(OP_I32_OR);
 }
 
 interface ImportSlots {
@@ -811,7 +833,8 @@ function analyzeRegionFlagLiveness(
         op === CpuOp.WRITE_PIN ||
         op === CpuOp.LOAD_LINK ||
         op === CpuOp.STORE_COND ||
-        op === CpuOp.ATOMIC_CMPSWAP
+        op === CpuOp.ATOMIC_CMPSWAP ||
+        op === CpuOp.MEM_COPY
       ) {
         pendingExit = true;
       } else if (op === CpuOp.LOAD || op === CpuOp.STORE) {
@@ -1914,7 +1937,8 @@ function analyzeStripMinedLoops(
         op === CpuOp.NOW_PS ||
         op === CpuOp.LOAD_LINK ||
         op === CpuOp.STORE_COND ||
-        op === CpuOp.ATOMIC_CMPSWAP
+        op === CpuOp.ATOMIC_CMPSWAP ||
+        op === CpuOp.MEM_COPY
       ) {
         ok = false;
         break;
@@ -2977,6 +3001,380 @@ function analyzeStripMinedLoops(
   return result;
 }
 
+interface PollWarpLoopPlan {
+  readonly headerIdx: number;
+  readonly headerId: number;
+  readonly loopBlockSet: ReadonlySet<number>;
+}
+
+function inlineFragmentIsPollPure(inline: NonNullable<CpuMmioProfile['inline']>): boolean {
+  const tape = inline.tape;
+  for (let i = 0; i < tape.length; i += IR_STRIDE) {
+    const op = tape[i]! as CpuOp;
+    if (
+      op === CpuOp.STORE ||
+      op === CpuOp.MEM_COPY ||
+      op === CpuOp.WRITE_PIN ||
+      op === CpuOp.NOW_PS ||
+      op === CpuOp.WRITE_REG ||
+      op === CpuOp.WRITE_FLAG
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Identifies single-block and multi-block SCC polling loops that have zero side effects
+ * and satisfy architectural state invariance (`W_reg ∩ LiveIn_reg(header) = ∅` and
+ * `W_flag ∩ LiveIn_flag(header) = ∅`), allowing O(1) horizon warp once a clean iteration
+ * repeats back to the loop header.
+ */
+function analyzePollWarpLoops(
+  layout: CpuArenaLayout,
+  core: CpuCoreLayout,
+  blocks: readonly CpuBlock[],
+  blockIndexByPc: ReadonlyMap<number, number>,
+  activeLoops: ReadonlyMap<number, StripMinedLoopPlan>,
+  mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
+): {
+  readonly plans: ReadonlyMap<number, PollWarpLoopPlan>;
+  readonly blockOwner: Int32Array;
+} {
+  const N = blocks.length;
+  const plans = new Map<number, PollWarpLoopPlan>();
+  const blockOwner = new Int32Array(N);
+  if (N === 0) return { plans, blockOwner };
+
+  const activeLoopBlocks = new Set<number>();
+  for (const lp of activeLoops.values()) {
+    for (const b of lp.loopBlockSet) activeLoopBlocks.add(b);
+  }
+
+  const blockEligible = new Uint8Array(N);
+  const succs: number[][] = Array.from({ length: N }, () => []);
+  const preds: number[][] = Array.from({ length: N }, () => []);
+
+  for (let bIdx = 0; bIdx < N; bIdx++) {
+    const blk = blocks[bIdx]!;
+    if (
+      activeLoopBlocks.has(bIdx) ||
+      blk.loopFold !== undefined ||
+      blk.opCount === 0 ||
+      blk.hasDynamicJump
+    ) {
+      continue;
+    }
+    const { tape, opCount } = blk;
+    let ok = true;
+    let ifDepth = 0;
+    let curInsnPc = blk.entryPc >>> 0;
+    const constVals = new Map<number, number>();
+    for (let i = 0; i < opCount; i++) {
+      const base = i * IR_STRIDE;
+      const op = tape[base]! as CpuOp;
+      if (op === CpuOp.INSN_MARK) {
+        curInsnPc = tape[base + 1]! >>> 0;
+        continue;
+      }
+      if (op === CpuOp.CONST_I32) {
+        constVals.set(tape[base + 1]!, tape[base + 2]! | 0);
+        continue;
+      }
+      if (op === CpuOp.COPY) {
+        const v = constVals.get(tape[base + 2]!);
+        if (v !== undefined) constVals.set(tape[base + 1]!, v);
+        continue;
+      }
+      if (op === CpuOp.IF) ifDepth++;
+      else if (op === CpuOp.END_IF) ifDepth--;
+      if (
+        op === CpuOp.STORE ||
+        op === CpuOp.STORE_COND ||
+        op === CpuOp.ATOMIC_CMPSWAP ||
+        op === CpuOp.MEM_COPY ||
+        op === CpuOp.WRITE_PIN ||
+        op === CpuOp.TRAP ||
+        op === CpuOp.SLEEP ||
+        op === CpuOp.HALT ||
+        op === CpuOp.NOW_PS ||
+        op === CpuOp.JUMP
+      ) {
+        ok = false;
+        break;
+      }
+      if (
+        (op === CpuOp.LOAD || op === CpuOp.LOAD_LINK) &&
+        mmioProfiles !== undefined &&
+        mmioProfiles.size > 0
+      ) {
+        const spaceIdx = tape[base + 3]!;
+        const space = layout.spaces[spaceIdx]!;
+        const width = unpackMemWidth(tape[base + 4]!);
+        if (!space.directMode && width !== 8) {
+          const addrCv = constVals.get(tape[base + 2]!);
+          const constAddr = addrCv !== undefined ? (addrCv & space.addressMask) >>> 0 : undefined;
+          if (constAddr !== undefined) {
+            const exact = findExactMmioProfile(
+              layout,
+              mmioProfiles,
+              spaceIdx,
+              constAddr,
+              width,
+              false,
+              curInsnPc,
+            );
+            if (exact !== undefined && !inlineFragmentIsPollPure(exact.inline!)) {
+              ok = false;
+              break;
+            }
+          } else {
+            for (const prof of collectMatchingProfiles(
+              layout,
+              mmioProfiles,
+              spaceIdx,
+              width,
+              false,
+              curInsnPc,
+            )) {
+              if (!inlineFragmentIsPollPure(prof.inline!)) {
+                ok = false;
+                break;
+              }
+            }
+            if (!ok) break;
+          }
+        }
+      }
+      if (
+        i < opCount - 1 &&
+        (op === CpuOp.BRANCH || op === CpuOp.FALLTHROUGH || op === CpuOp.COND_BRANCH)
+      ) {
+        ok = false;
+        break;
+      }
+    }
+    const lastOp = tape[(opCount - 1) * IR_STRIDE]! as CpuOp;
+    if (
+      !ok ||
+      ifDepth !== 0 ||
+      (lastOp !== CpuOp.BRANCH && lastOp !== CpuOp.FALLTHROUGH && lastOp !== CpuOp.COND_BRANCH)
+    ) {
+      continue;
+    }
+    blockEligible[bIdx] = 1;
+  }
+
+  for (let bIdx = 0; bIdx < N; bIdx++) {
+    const blk = blocks[bIdx]!;
+    if (blk.opCount === 0) continue;
+    const lastBase = (blk.opCount - 1) * IR_STRIDE;
+    const lastOp = blk.tape[lastBase]! as CpuOp;
+    const addEdge = (tPc: number) => {
+      const tIdx = blockIndexByPc.get(tPc >>> 0);
+      if (tIdx !== undefined) {
+        if (!succs[bIdx]!.includes(tIdx)) succs[bIdx]!.push(tIdx);
+        if (!preds[tIdx]!.includes(bIdx)) preds[tIdx]!.push(bIdx);
+      }
+    };
+    if (lastOp === CpuOp.BRANCH || lastOp === CpuOp.FALLTHROUGH) {
+      addEdge(blk.tape[lastBase + 2]!);
+    } else if (lastOp === CpuOp.COND_BRANCH) {
+      addEdge(blk.tape[lastBase + 3]!);
+      addEdge(blk.tape[lastBase + 4]!);
+    }
+  }
+
+  const regCount = core.registers.length;
+  const regOverlaps: number[][] = Array.from({ length: regCount }, () => []);
+  for (let r = 0; r < regCount; r++) {
+    const reg = core.registers[r]!;
+    const rBase = reg.aliasBaseIndex >= 0 ? reg.aliasBaseIndex : r;
+    for (let o = 0; o < regCount; o++) {
+      const other = core.registers[o]!;
+      const oBase = other.aliasBaseIndex >= 0 ? other.aliasBaseIndex : o;
+      if (rBase === oBase) {
+        const rEnd = reg.byteOffset + reg.byteSize;
+        const oEnd = other.byteOffset + other.byteSize;
+        if (reg.byteOffset < oEnd && other.byteOffset < rEnd) {
+          regOverlaps[r]!.push(o);
+        }
+      }
+    }
+  }
+
+  const assigned = new Uint8Array(N);
+
+  for (let hIdx = 0; hIdx < N; hIdx++) {
+    if (assigned[hIdx] !== 0 || blockEligible[hIdx] === 0) continue;
+
+    // Find blocks reachable from hIdx within eligible unassigned blocks
+    const reachFromH = new Set<number>([hIdx]);
+    const fwdStack: number[] = [hIdx];
+    while (fwdStack.length > 0) {
+      const cur = fwdStack.pop()!;
+      for (const s of succs[cur]!) {
+        if (blockEligible[s] !== 0 && assigned[s] === 0 && !reachFromH.has(s)) {
+          reachFromH.add(s);
+          fwdStack.push(s);
+        }
+      }
+    }
+
+    const backPreds = preds[hIdx]!.filter((p) => reachFromH.has(p));
+    if (backPreds.length === 0) continue;
+
+    // Collect natural loop body: nodes that can reach hIdx within reachFromH
+    const loopSet = new Set<number>([hIdx]);
+    const bwdStack: number[] = [];
+    for (const bp of backPreds) {
+      if (!loopSet.has(bp)) {
+        loopSet.add(bp);
+        bwdStack.push(bp);
+      }
+    }
+    while (bwdStack.length > 0) {
+      const cur = bwdStack.pop()!;
+      for (const p of preds[cur]!) {
+        if (reachFromH.has(p) && !loopSet.has(p)) {
+          loopSet.add(p);
+          bwdStack.push(p);
+        }
+      }
+    }
+    if (loopSet.size < 1 || loopSet.size > 8) continue;
+
+    // Require single-entry natural loop (all external entries go through hIdx)
+    let singleEntry = true;
+    for (const b of loopSet) {
+      if (b === hIdx) continue;
+      if (b === 0) {
+        singleEntry = false;
+        break;
+      }
+      for (const p of preds[b]!) {
+        if (!loopSet.has(p)) {
+          singleEntry = false;
+          break;
+        }
+      }
+      if (!singleEntry) break;
+    }
+    if (!singleEntry) continue;
+
+    // Collect W_reg(S) (alias-expanded) and W_flag(S)
+    const writtenRegs = new Set<number>();
+    const writtenFlags = new Set<number>();
+    for (const b of loopSet) {
+      const blk = blocks[b]!;
+      for (let i = 0; i < blk.opCount; i++) {
+        const base = i * IR_STRIDE;
+        const op = blk.tape[base]! as CpuOp;
+        if (op === CpuOp.WRITE_REG) {
+          const r = blk.tape[base + 1]!;
+          if (!core.registers[r]!.constZero) {
+            for (const o of regOverlaps[r]!) writtenRegs.add(o);
+          }
+        } else if (op === CpuOp.WRITE_FLAG) {
+          writtenFlags.add(blk.tape[base + 1]!);
+        }
+      }
+    }
+
+    // Backward intra-loop liveness for LiveIn_reg(hIdx) and LiveIn_flag(hIdx)
+    const loopList = [...loopSet];
+    const liveInReg = new Map<number, Set<number>>();
+    const liveInFlag = new Map<number, Set<number>>();
+    for (const b of loopList) {
+      liveInReg.set(b, new Set());
+      liveInFlag.set(b, new Set());
+    }
+
+    for (let iter = 0; iter < loopList.length * 4 + 4; iter++) {
+      let changed = false;
+      for (const b of loopList) {
+        const curReg = new Set<number>();
+        const curFlag = new Set<number>();
+        for (const s of succs[b]!) {
+          if (!loopSet.has(s)) continue;
+          for (const r of liveInReg.get(s)!) curReg.add(r);
+          for (const f of liveInFlag.get(s)!) curFlag.add(f);
+        }
+        const blk = blocks[b]!;
+        let insideIf = 0;
+        for (let i = blk.opCount - 1; i >= 0; i--) {
+          const base = i * IR_STRIDE;
+          const op = blk.tape[base]! as CpuOp;
+          if (op === CpuOp.END_IF) {
+            insideIf++;
+          } else if (op === CpuOp.IF) {
+            insideIf--;
+          } else if (op === CpuOp.WRITE_REG) {
+            const r = blk.tape[base + 1]!;
+            if (insideIf === 0 && regOverlaps[r]!.length === 1) {
+              curReg.delete(r);
+            }
+          } else if (op === CpuOp.READ_REG) {
+            const r = blk.tape[base + 2]!;
+            if (!core.registers[r]!.constZero) {
+              for (const o of regOverlaps[r]!) curReg.add(o);
+            }
+          } else if (op === CpuOp.WRITE_FLAG) {
+            if (insideIf === 0) curFlag.delete(blk.tape[base + 1]!);
+          } else if (op === CpuOp.READ_FLAG) {
+            curFlag.add(blk.tape[base + 2]!);
+          }
+        }
+        const prevReg = liveInReg.get(b)!;
+        for (const r of curReg) {
+          if (!prevReg.has(r)) {
+            prevReg.add(r);
+            changed = true;
+          }
+        }
+        const prevFlag = liveInFlag.get(b)!;
+        for (const f of curFlag) {
+          if (!prevFlag.has(f)) {
+            prevFlag.add(f);
+            changed = true;
+          }
+        }
+      }
+      if (!changed) break;
+    }
+
+    // Verify architectural state invariance at header: W ∩ LiveIn(header) == ∅
+    const headerLiveReg = liveInReg.get(hIdx)!;
+    const headerLiveFlag = liveInFlag.get(hIdx)!;
+    let invariant = true;
+    for (const r of writtenRegs) {
+      if (headerLiveReg.has(r)) {
+        invariant = false;
+        break;
+      }
+    }
+    if (invariant) {
+      for (const f of writtenFlags) {
+        if (headerLiveFlag.has(f)) {
+          invariant = false;
+          break;
+        }
+      }
+    }
+    if (!invariant) continue;
+
+    const headerId = plans.size + 1;
+    for (const b of loopSet) {
+      assigned[b] = 1;
+      blockOwner[b] = headerId;
+    }
+    plans.set(hIdx, { headerIdx: hIdx, headerId, loopBlockSet: loopSet });
+  }
+
+  return { plans, blockOwner };
+}
+
 interface TailCallEmitConfig {
   readonly enabled: boolean;
   readonly tailTypeIdx: number;
@@ -3003,6 +3401,15 @@ function emitRegionFunction(
   const activeLoops = enableStripMine
     ? analyzeStripMinedLoops(layout, core, blocks, blockIndexByPc, mmioProfiles)
     : new Map<number, StripMinedLoopPlan>();
+  const { plans: pollWarpPlans, blockOwner: pollLoopOwner } = analyzePollWarpLoops(
+    layout,
+    core,
+    blocks,
+    blockIndexByPc,
+    activeLoops,
+    mmioProfiles,
+  );
+  const hasPollWarp = pollWarpPlans.size > 0;
 
   const w = new ByteWriter(2048);
   const useTail = tailCfg.enabled;
@@ -3155,6 +3562,10 @@ function emitRegionFunction(
   const lTmpTlb = alloc.alloc(VAL_I32);
   const lTmpI64 = alloc.alloc(VAL_I64);
   const lTmpI64B = alloc.alloc(VAL_I64);
+  const lPollActive = hasPollWarp ? alloc.alloc(VAL_I32) : -1;
+  const lPollStartCycles = hasPollWarp ? alloc.alloc(VAL_I32) : -1;
+  const lPollStartInsns = hasPollWarp ? alloc.alloc(VAL_I32) : -1;
+  const lPollDirty = hasPollWarp ? alloc.alloc(VAL_I32) : -1;
 
   let maxHoistDeltas = 0;
   for (const lp of activeLoops.values()) {
@@ -3317,6 +3728,12 @@ function emitRegionFunction(
     w.i32Const(0);
     emitLocalSet(w, lPinExit);
   }
+  if (hasPollWarp) {
+    w.i32Const(0);
+    emitLocalSet(w, lPollActive);
+    w.i32Const(0);
+    emitLocalSet(w, lPollDirty);
+  }
 
   emitLoadPromoted();
 
@@ -3362,6 +3779,7 @@ function emitRegionFunction(
     lTmpTlb,
     lTmpI64,
     lTmpI64B,
+    lPollDirty,
     spillAbiRegs: useTail ? emitSpillAbiRegs : undefined,
     reloadAbiRegs: useTail ? emitReloadAbiRegs : undefined,
   };
@@ -3395,6 +3813,94 @@ function emitRegionFunction(
       );
     }
 
+    if (hasPollWarp) {
+      const pollPlan = pollWarpPlans.get(bIdx);
+      if (pollPlan !== undefined) {
+        // Generic Poll-Loop Horizon Warp: if a clean iteration just completed back to this header,
+        // warp cyclesLeft in O(1) directly to the burst/timer horizon!
+        emitLocalGet(w, lPollActive);
+        w.i32Const(pollPlan.headerId);
+        w.u8(OP_I32_EQ);
+        emitLocalGet(w, lPollDirty);
+        w.u8(OP_I32_EQZ);
+        w.u8(OP_I32_AND);
+        w.u8(OP_IF);
+        w.u8(BLOCK_VOID);
+        emitLoadAttentionOrIrq(w, ccb);
+        w.i32Const(0);
+        w.i32Load(ccb + CCB_RUN_STATE_OFF);
+        w.u8(OP_I32_OR);
+        w.u8(OP_I32_EQZ);
+        w.u8(OP_IF);
+        w.u8(BLOCK_VOID);
+        // iterCycles = lPollStartCycles - lCyclesLeft -> lTmpA
+        emitLocalGet(w, lPollStartCycles);
+        emitLocalGet(w, lCyclesLeft);
+        w.u8(OP_I32_SUB);
+        emitLocalTee(w, lTmpA);
+        w.i32Const(0);
+        w.u8(OP_I32_GT_S);
+        emitLocalGet(w, lCyclesLeft);
+        emitLocalGet(w, lTmpA);
+        w.u8(OP_I32_GE_S);
+        w.u8(OP_I32_AND);
+        w.u8(OP_IF);
+        w.u8(BLOCK_VOID);
+        // trips = lCyclesLeft /_u iterCycles -> lTmpB
+        emitLocalGet(w, lCyclesLeft);
+        emitLocalGet(w, lTmpA);
+        w.u8(OP_I32_DIV_U);
+        emitLocalTee(w, lTmpB);
+        emitLocalGet(w, lTmpA);
+        w.u8(OP_I32_MUL);
+        emitLocalSet(w, lTmpAddr); // trips * iterCycles
+        emitLocalGet(w, lCyclesLeft);
+        emitLocalGet(w, lTmpAddr);
+        w.u8(OP_I32_SUB);
+        emitLocalSet(w, lCyclesLeft);
+        // CCB_INSN_COUNT_OFF += i64(trips) * i64(lInsnCount - lPollStartInsns)
+        w.i32Const(0);
+        w.i32Const(0);
+        w.i64Load(ccb + CCB_INSN_COUNT_OFF);
+        emitLocalGet(w, lTmpB);
+        w.u8(OP_I64_EXTEND_I32_U);
+        emitLocalGet(w, lInsnCount);
+        emitLocalGet(w, lPollStartInsns);
+        w.u8(OP_I32_SUB);
+        w.u8(OP_I64_EXTEND_I32_U);
+        w.u8(OP_I64_MUL);
+        w.u8(OP_I64_ADD);
+        w.i64Store(ccb + CCB_INSN_COUNT_OFF);
+        w.u8(OP_END);
+        w.u8(OP_END);
+        w.u8(OP_END);
+
+        w.i32Const(pollPlan.headerId);
+        emitLocalSet(w, lPollActive);
+        emitLocalGet(w, lCyclesLeft);
+        emitLocalSet(w, lPollStartCycles);
+        emitLocalGet(w, lInsnCount);
+        emitLocalSet(w, lPollStartInsns);
+        w.i32Const(0);
+        emitLocalSet(w, lPollDirty);
+      } else {
+        const owner = pollLoopOwner[bIdx]!;
+        if (owner === 0) {
+          w.i32Const(0);
+          emitLocalSet(w, lPollActive);
+        } else {
+          emitLocalGet(w, lPollActive);
+          w.i32Const(owner);
+          w.u8(OP_I32_NE);
+          w.u8(OP_IF);
+          w.u8(BLOCK_VOID);
+          w.i32Const(0);
+          emitLocalSet(w, lPollActive);
+          w.u8(OP_END);
+        }
+      }
+    }
+
     emitBlockBody(
       w,
       layout,
@@ -3418,6 +3924,7 @@ function emitRegionFunction(
       mmioProfiles,
       blocks,
       regionLiveness,
+      pollWarpPlans,
     );
 
     if (N > 1) {
@@ -3453,8 +3960,7 @@ function emitRegionFunction(
     w.i32Const(0x4000_0000);
     w.u8(OP_I32_LT_U);
     w.u8(OP_I32_AND);
-    w.i32Const(0);
-    w.i32Load(ccb + CCB_ATTENTION_OFF);
+    emitLoadAttentionOrIrq(w, ccb);
     w.u8(OP_I32_EQZ);
     w.u8(OP_I32_AND);
     w.u8(OP_IF);
@@ -3914,6 +4420,7 @@ interface ScratchLocals {
   readonly lTmpTlb: number;
   readonly lTmpI64: number;
   readonly lTmpI64B: number;
+  readonly lPollDirty: number;
   readonly spillAbiRegs?: (() => void) | undefined;
   readonly reloadAbiRegs?: (() => void) | undefined;
 }
@@ -3956,9 +4463,8 @@ function emitStripMinedLoopPreheaderAndChunk(
   w.u8(OP_BR_IF);
   w.u32(1);
 
-  // 2. Coalesced attention / run-state check
-  w.i32Const(0);
-  w.i32Load(ccb + CCB_ATTENTION_OFF);
+  // 2. Coalesced attention / IRQ / run-state check
+  emitLoadAttentionOrIrq(w, ccb);
   w.u8(OP_BR_IF);
   w.u32(1);
 
@@ -4590,6 +5096,7 @@ function emitBlockBody(
   mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
   allBlocks?: readonly CpuBlock[],
   regionLiveness?: RegionFlagLiveness,
+  pollWarpPlans?: ReadonlyMap<number, PollWarpLoopPlan>,
 ): void {
   const { vMap, constDefOp } = ssaPlan;
   const ccb = core.ccbOffset;
@@ -4655,6 +5162,7 @@ function emitBlockBody(
   let insnsSeen = 0;
   let pendingExitDepth = 0; // tracks IF nesting depth inside this block!
   let sawExternalMmio = false;
+  let sawMmioInThisInsn = false;
 
   const emitRefund = (afterThisInsn: boolean) => {
     const consumed = afterThisInsn ? insnCycleOff + insnCycles : insnCycleOff;
@@ -4777,9 +5285,8 @@ function emitBlockBody(
     }
 
     if (sawExternalMmio) {
-      // Check if MMIO mutated attentionMask or runState
-      w.i32Const(0);
-      w.i32Load(ccb + CCB_ATTENTION_OFF);
+      // Check if MMIO mutated attentionMask, enabled pending IRQ bitmap, or runState
+      emitLoadAttentionOrIrq(w, ccb);
       w.i32Const(0);
       w.i32Load(ccb + CCB_RUN_STATE_OFF);
       w.u8(OP_I32_OR);
@@ -4800,7 +5307,8 @@ function emitBlockBody(
         regionLiveness !== undefined &&
         allBlocks !== undefined &&
         flagPlan !== undefined &&
-        flagPlan.deferredFlagWrites.length > 0
+        flagPlan.deferredFlagWrites.length > 0 &&
+        !(pollWarpPlans !== undefined && pollWarpPlans.has(targetIdx))
       ) {
         const targetLive = regionLiveness.liveIn[targetIdx]!;
         emitMaterializeFlags(targetLive);
@@ -4879,6 +5387,36 @@ function emitBlockBody(
           w.u8(OP_BR);
           w.u32(depthToExit + pendingExitDepth + 1);
           w.u8(OP_END);
+        }
+        if (i > 0 && sawMmioInThisInsn) {
+          // If prior instruction ran an external MMIO op that raised pin-flush/IRQ/debug/runState
+          // (excluding bare CPU_ATTN_RESCHED such as SMC/IC-promotion which take effect at block end),
+          // exit right at this instruction boundary so board.solve() runs before the next instruction.
+          w.i32Const(0);
+          w.i32Load(ccb + CCB_ATTENTION_OFF);
+          w.i32Const(~CPU_ATTN_RESCHED);
+          w.u8(OP_I32_AND);
+          w.i32Const(0);
+          w.i32Load(ccb + CCB_IRQ_PENDING_OFF);
+          w.i32Const(0);
+          w.i32Load(ccb + CCB_IRQ_ENABLED_OFF);
+          w.u8(OP_I32_AND);
+          w.u8(OP_I32_OR);
+          w.i32Const(0);
+          w.i32Load(ccb + CCB_RUN_STATE_OFF);
+          w.u8(OP_I32_OR);
+          w.u8(OP_IF);
+          w.u8(BLOCK_VOID);
+          emitRefund(true);
+          emitRefundInsns(insnsSeen);
+          w.i32Const(r | 0);
+          emitLocalSet(w, L.lNextPc);
+          w.i32Const(CPU_EXIT_ATTENTION);
+          emitLocalSet(w, L.lExitReason);
+          w.u8(OP_BR);
+          w.u32(depthToExit + pendingExitDepth + 1);
+          w.u8(OP_END);
+          sawMmioInThisInsn = false;
         }
         insnPc = r >>> 0;
         insnCycles = b;
@@ -5110,6 +5648,7 @@ function emitBlockBody(
           (constAddr === undefined || findStaticRange(space, constAddr, width) === undefined)
         ) {
           sawExternalMmio = true;
+          sawMmioInThisInsn = true;
         }
         emitSpaceLoad(
           w,
@@ -5152,6 +5691,7 @@ function emitBlockBody(
           staticRange !== undefined && staticRange.writable && !staticRange.executable;
         if (!directFast && !staticFast) {
           sawExternalMmio = true;
+          sawMmioInThisInsn = true;
         }
         emitSpaceStore(
           w,
@@ -5183,7 +5723,10 @@ function emitBlockBody(
         const width = unpackMemWidth(c);
         const signed = unpackMemSigned(c);
         const bigEndian = unpackMemBigEndian(c);
-        if (!space.directMode) sawExternalMmio = true;
+        if (!space.directMode) {
+          sawExternalMmio = true;
+          sawMmioInThisInsn = true;
+        }
         emitSpaceLoad(
           w,
           layout,
@@ -5229,6 +5772,7 @@ function emitBlockBody(
         const bigEndian = unpackMemBigEndian(flags);
         if (!space.directMode || !space.directWritable || space.directExecutable) {
           sawExternalMmio = true;
+          sawMmioInThisInsn = true;
         }
         w.i32Const(0);
         w.i32Load(ccb + CCB_EXCL_VALID_OFF);
@@ -5286,7 +5830,10 @@ function emitBlockBody(
         const space = layout.spaces[spaceIdx]!;
         const width = unpackMemWidth(flags);
         const bigEndian = unpackMemBigEndian(flags);
-        if (!space.directMode) sawExternalMmio = true;
+        if (!space.directMode) {
+          sawExternalMmio = true;
+          sawMmioInThisInsn = true;
+        }
         emitSpaceLoad(
           w,
           layout,
@@ -5336,6 +5883,28 @@ function emitBlockBody(
           mmioProfiles,
         );
         w.u8(OP_END);
+        break;
+      }
+      case CpuOp.MEM_COPY: {
+        const srcSpace = layout.spaces[r & 0xff]!;
+        const dstSpace = layout.spaces[(r >>> 8) & 0xff]!;
+        if (!srcSpace.directMode || !dstSpace.directMode) {
+          sawExternalMmio = true;
+          sawMmioInThisInsn = true;
+        }
+        emitCpuMemCopy(
+          w,
+          layout,
+          core,
+          dstSpace,
+          srcSpace,
+          () => emitValGet(a),
+          () => emitValGet(b),
+          () => emitValGet(c),
+          imports,
+          L,
+          alloc,
+        );
         break;
       }
 
@@ -5469,8 +6038,7 @@ function emitBlockBody(
           w.u8(OP_END);
         }
         if (sawExternalMmio) {
-          w.i32Const(0);
-          w.i32Load(ccb + CCB_ATTENTION_OFF);
+          emitLoadAttentionOrIrq(w, ccb);
           w.i32Const(0);
           w.i32Load(ccb + CCB_RUN_STATE_OFF);
           w.u8(OP_I32_OR);
@@ -7012,6 +7580,17 @@ export function isSupportedInlineMmioFragment(
         if (range === undefined || !range.writable || range.executable) return false;
         break;
       }
+      case CpuOp.MEM_COPY: {
+        const srcSpace = layout.spaces[r & 0xff];
+        const dstSpace = layout.spaces[(r >>> 8) & 0xff];
+        if (srcSpace === undefined || dstSpace === undefined) return false;
+        const srcOk = srcSpace.directMode || srcSpace.staticRanges.length > 0;
+        const dstOk =
+          (dstSpace.directMode && dstSpace.directWritable && !dstSpace.directExecutable) ||
+          dstSpace.staticRanges.some((rng) => rng.writable && !rng.executable);
+        if (!srcOk || !dstOk) return false;
+        break;
+      }
       default:
         if (!isSupportedPureInlineOp(op)) return false;
         break;
@@ -7424,6 +8003,25 @@ function emitInlineMmioFragment(
         }
         break;
       }
+      case CpuOp.MEM_COPY: {
+        const srcSpace = layout.spaces[r & 0xff]!;
+        const dstSpace = layout.spaces[(r >>> 8) & 0xff]!;
+        emitCpuMemCopy(
+          w,
+          layout,
+          core,
+          dstSpace,
+          srcSpace,
+          () => emitLocalGet(w, fMap[a]!),
+          () => emitLocalGet(w, fMap[b]!),
+          () => emitLocalGet(w, fMap[c]!),
+          imports,
+          L,
+          alloc,
+        );
+        touchedTmpAddr = true;
+        break;
+      }
       case CpuOp.NOW_PS: {
         const ccb = core.ccbOffset;
         w.i32Const(0);
@@ -7525,6 +8123,10 @@ function emitSpaceLoad(
     emitRamLoad(w, width, signed, bigEndian, arenaOffExpr, staticOffset, L);
 
   const emitSlowRead = () => {
+    if (L.lPollDirty >= 0) {
+      w.i32Const(1);
+      emitLocalSet(w, L.lPollDirty);
+    }
     L.spillAbiRegs?.();
     w.i32Const(space.index);
     emitLocalGet(w, L.lTmpAddr);
@@ -7721,6 +8323,202 @@ function emitSpaceLoad(
 
   w.u8(OP_END);
   emitResultSet(w, dstLoc);
+}
+
+function emitCpuMemCopy(
+  w: ByteWriter,
+  layout: CpuArenaLayout,
+  core: CpuCoreLayout,
+  dstSpace: CpuSpaceLayout,
+  srcSpace: CpuSpaceLayout,
+  emitDstAddr: () => void,
+  emitSrcAddr: () => void,
+  emitLen: () => void,
+  imports: ImportSlots,
+  L: ScratchLocals,
+  alloc: LocalAllocator,
+): void {
+  const lSrcOff = alloc.alloc(VAL_I32);
+
+  emitLen();
+  emitLocalTee(w, L.lTmpB);
+  w.i32Const(0);
+  w.u8(OP_I32_GT_U);
+  w.u8(OP_IF);
+  w.u8(BLOCK_VOID);
+
+  // dstAddr -> L.lTmpAddr
+  emitDstAddr();
+  if (dstSpace.addressMask !== 0xffff_ffff) {
+    w.i32Const(dstSpace.addressMask | 0);
+    w.u8(OP_I32_AND);
+  }
+  emitLocalSet(w, L.lTmpAddr);
+
+  // srcAddr -> L.lTmpA
+  emitSrcAddr();
+  if (srcSpace.addressMask !== 0xffff_ffff) {
+    w.i32Const(srcSpace.addressMask | 0);
+    w.u8(OP_I32_AND);
+  }
+  emitLocalSet(w, L.lTmpA);
+
+  const emitResolveSpaceOff = (
+    sp: CpuSpaceLayout,
+    addrLoc: number,
+    outLoc: number,
+    needWrite: boolean,
+  ): void => {
+    w.i32Const(-1);
+    emitLocalSet(w, outLoc);
+    if (sp.directMode) {
+      if (!needWrite || (sp.directWritable && !sp.directExecutable)) {
+        const lim = (sp.directSize ?? sp.addressMask + 1) >>> 0;
+        if (lim > 0) {
+          // addr <=_u lim && len <=_u (lim - addr)
+          emitLocalGet(w, addrLoc);
+          w.i32Const(lim | 0);
+          w.u8(OP_I32_LE_U);
+          w.u8(OP_IF);
+          w.u8(BLOCK_VOID);
+          emitLocalGet(w, L.lTmpB);
+          w.i32Const(lim | 0);
+          emitLocalGet(w, addrLoc);
+          w.u8(OP_I32_SUB);
+          w.u8(OP_I32_LE_U);
+          w.u8(OP_IF);
+          w.u8(BLOCK_VOID);
+          emitLocalGet(w, addrLoc);
+          w.i32Const(sp.directArenaBase | 0);
+          w.u8(OP_I32_ADD);
+          emitLocalSet(w, outLoc);
+          w.u8(OP_END);
+          w.u8(OP_END);
+        }
+      }
+      return;
+    }
+    for (const rng of sp.staticRanges) {
+      if (needWrite && (!rng.writable || rng.executable)) continue;
+      if (rng.size === 0) continue;
+      emitLocalGet(w, outLoc);
+      w.i32Const(0);
+      w.u8(OP_I32_LT_S);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+      // addr >=_u rng.base && (addr - rng.base) <=_u rng.size && len <=_u (rng.size - (addr - rng.base))
+      emitLocalGet(w, addrLoc);
+      w.i32Const(rng.base | 0);
+      w.u8(OP_I32_GE_U);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+      emitLocalGet(w, addrLoc);
+      w.i32Const(rng.base | 0);
+      w.u8(OP_I32_SUB);
+      w.i32Const(rng.size | 0);
+      w.u8(OP_I32_LE_U);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+      emitLocalGet(w, L.lTmpB);
+      w.i32Const(rng.size | 0);
+      emitLocalGet(w, addrLoc);
+      w.i32Const(rng.base | 0);
+      w.u8(OP_I32_SUB);
+      w.u8(OP_I32_SUB);
+      w.u8(OP_I32_LE_U);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+      emitLocalGet(w, addrLoc);
+      w.i32Const((rng.arenaOffset - rng.base) | 0);
+      w.u8(OP_I32_ADD);
+      emitLocalSet(w, outLoc);
+      w.u8(OP_END);
+      w.u8(OP_END);
+      w.u8(OP_END);
+      w.u8(OP_END);
+    }
+  };
+
+  // Resolve dstArenaOff -> L.lTmpTlb, srcArenaOff -> lSrcOff
+  emitResolveSpaceOff(dstSpace, L.lTmpAddr, L.lTmpTlb, true);
+  emitResolveSpaceOff(srcSpace, L.lTmpA, lSrcOff, false);
+
+  emitLocalGet(w, L.lTmpTlb);
+  w.i32Const(0);
+  w.u8(OP_I32_GE_S);
+  emitLocalGet(w, lSrcOff);
+  w.i32Const(0);
+  w.u8(OP_I32_GE_S);
+  w.u8(OP_I32_AND);
+  w.u8(OP_IF);
+  w.u8(BLOCK_VOID);
+  // Zero-exit native Wasm `memory.copy(dstOff, srcOff, len)`!
+  emitLocalGet(w, L.lTmpTlb);
+  emitLocalGet(w, lSrcOff);
+  emitLocalGet(w, L.lTmpB);
+  w.u8(OP_FC_PREFIX);
+  w.u32(OP_MEMORY_COPY);
+  w.u8(0);
+  w.u8(0);
+  // Invalidate any overlapping peer LL/SC reservation in multi-core mode
+  if (layout.cores.length > 1) {
+    for (const peer of layout.cores) {
+      if (peer.index === core.index) continue;
+      w.i32Const(0);
+      w.i32Load(peer.ccbOffset + CCB_EXCL_VALID_OFF);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+      w.i32Const(0);
+      w.i32Load(peer.ccbOffset + CCB_EXCL_ADDR_OFF + 4);
+      w.i32Const(dstSpace.index);
+      w.u8(OP_I32_EQ);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+      // Conservatively clear reservation if exclAddr >= dstAddr - 15 and exclAddr < dstAddr + len + 16
+      w.i32Const(0);
+      w.i32Load(peer.ccbOffset + CCB_EXCL_ADDR_OFF);
+      w.i32Const(-16);
+      w.u8(OP_I32_AND);
+      emitLocalGet(w, L.lTmpAddr);
+      w.i32Const(-16);
+      w.u8(OP_I32_AND);
+      w.u8(OP_I32_GE_U);
+      w.i32Const(0);
+      w.i32Load(peer.ccbOffset + CCB_EXCL_ADDR_OFF);
+      w.i32Const(-16);
+      w.u8(OP_I32_AND);
+      emitLocalGet(w, L.lTmpAddr);
+      emitLocalGet(w, L.lTmpB);
+      w.u8(OP_I32_ADD);
+      w.u8(OP_I32_LT_U);
+      w.u8(OP_I32_AND);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+      w.i32Const(0);
+      w.i32Const(0);
+      w.i32Store(peer.ccbOffset + CCB_EXCL_VALID_OFF);
+      w.u8(OP_END);
+      w.u8(OP_END);
+      w.u8(OP_END);
+    }
+  }
+  w.u8(OP_ELSE);
+  // Slow fallback via host memCopy import
+  L.spillAbiRegs?.();
+  w.i32Const(srcSpace.index);
+  emitLocalGet(w, L.lTmpA);
+  w.i32Const(dstSpace.index);
+  emitLocalGet(w, L.lTmpAddr);
+  w.i32Const(1);
+  emitLocalGet(w, L.lTmpB);
+  w.i32Const(1);
+  w.u8(OP_CALL);
+  w.u32(imports.memCopy);
+  w.u8(OP_DROP);
+  L.reloadAbiRegs?.();
+  w.u8(OP_END);
+
+  w.u8(OP_END);
 }
 
 function emitPeerReservationInvalidation(

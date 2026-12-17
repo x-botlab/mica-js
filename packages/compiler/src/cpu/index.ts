@@ -5,6 +5,7 @@ export * from './ir-builder.js';
 export * from './optimize.js';
 export * from './tier0.js';
 export * from './wasm-compiler.js';
+export * from './mmio-primitives.js';
 export {
   detectWasmSimdSupport,
   detectWasmTailCallSupport,

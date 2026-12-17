@@ -447,6 +447,7 @@ export const memGvnPass: CpuOptimizationPass = {
         op === CpuOp.LOAD_LINK ||
         op === CpuOp.STORE_COND ||
         op === CpuOp.ATOMIC_CMPSWAP ||
+        op === CpuOp.MEM_COPY ||
         op === CpuOp.TRAP
       ) {
         trackedBySpace.clear();

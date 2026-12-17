@@ -110,11 +110,14 @@ export const CCB_RUN_STATE_OFF = 0x0c; // u32
 export const CCB_BURST_END_PS_OFF = 0x10; // i64
 export const CCB_INSN_COUNT_OFF = 0x18; // u64
 export const CCB_CYCLE_REM_OFF = 0x20; // u32 (remaining cycles in exited block for precise time projection)
+export const CCB_CLOCK_BASE_PS_OFF = 0x28; // i64 (burst startPs for zero-exit clock/counter reads)
 // Cache Line 1 (0x40..0x7f): inter-core snooped / synchronization fields
 export const CCB_ATTENTION_OFF = 0x40; // u32
 export const CCB_EXCL_ADDR_OFF = 0x48; // u64
 export const CCB_EXCL_MASK_OFF = 0x50; // u32 (bitmask of cores holding valid reservation)
 export const CCB_EXCL_VALID_OFF = 0x54; // u32 (1 = valid reservation on this core)
+export const CCB_IRQ_PENDING_OFF = 0x58; // u32 (pending IRQ bitmap for 1-instruction back-edge check)
+export const CCB_IRQ_ENABLED_OFF = 0x5c; // u32 (enabled IRQ bitmap for 1-instruction back-edge check)
 // Cache Line 2 (0x80..0xbf): cold exit / trap / fault metadata
 export const CCB_EXIT_REASON_OFF = 0x80; // u32
 export const CCB_TRAP_ID_OFF = 0x84; // u32
@@ -195,6 +198,7 @@ export interface CpuSpaceLayout {
   readonly tlbEntries: number;
   readonly directMode: boolean;
   readonly directArenaBase: number;
+  readonly directSize?: number | undefined;
   readonly directWritable: boolean;
   readonly directExecutable: boolean;
   readonly unmappedFault: boolean;
@@ -427,6 +431,14 @@ export interface CpuIrBuilder {
     expected: CpuValue,
     replacement: CpuValue,
   ): CpuValue;
+  /** Bulk byte copy between address spaces (memmove-safe; lowers to native Wasm `memory.copy`). */
+  memCopy?(
+    dstSpace: string,
+    dstAddr: CpuValue,
+    srcSpace: string,
+    srcAddr: CpuValue,
+    lengthBytes: CpuValue,
+  ): void;
 
   // Pin I/O & exact timestamp
   readPinLevel(pin: string): CpuValue;

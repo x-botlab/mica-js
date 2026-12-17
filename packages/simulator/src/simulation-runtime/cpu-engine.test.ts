@@ -9,6 +9,7 @@ import {
   type CpuCoreHandle,
   type CpuDebugController,
   type CpuIrBuilder,
+  type CpuLazyPeriodicTimer,
   type CpuRegDecl,
   type CpuRegistration,
   type DeviceContext,
@@ -4141,5 +4142,329 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     // Explicitly declined (undefined) & unsupported-op sites stayed on slow path for all 64 iterations
     expect(tp.slowDeclinedReads).toBe(64);
     expect(tp.slowUnsupportedReads).toBe(64);
+  });
+
+  it('31. exits at next INSN_MARK after pin-mutating slow MMIO writes so back-to-back strobes and readbacks stay exact', () => {
+    const mcuB = createDeviceBuilder({ name: 'StrobeMcu' });
+    mcuB.pin({ name: 'VDD' });
+    mcuB.pin({ name: 'GND' });
+    mcuB.pin({ name: 'WR', low: 0.8, high: 2.0 });
+    mcuB.pin({ name: 'ACK', low: 0.8, high: 2.0 });
+    mcuB.memory({ name: 'flash', length: 256 });
+    const mcuModel = mcuB.finish();
+
+    const respB = createDeviceBuilder({ name: 'StrobeResponder' });
+    respB.pin({ name: 'VDD' });
+    respB.pin({ name: 'GND' });
+    respB.pin({ name: 'WR', low: 0.8, high: 2.0 });
+    respB.pin({ name: 'ACK', low: 0.8, high: 2.0 });
+    respB.state({ name: 'pulses', type: types.number, initial: 0 });
+    respB.reaction(
+      {
+        name: 'onWr',
+        sourcePath: ['WR', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'p',
+        current: 'c',
+        captures: [],
+      },
+      {},
+      (b, { previous, current }) => {
+        b.if(
+          b.and(b.equal(types.logic, previous, types.logic.members.high), (r) =>
+            r.equal(types.logic, current, types.logic.members.low),
+          ),
+          (t) => {
+            t.writeState('pulses', t.add(t.readState('pulses', types.number), 1));
+            t.writeIntent('ACK', t.resistor('VDD', 50));
+          },
+        );
+        b.if(
+          b.and(b.equal(types.logic, previous, types.logic.members.low), (r) =>
+            r.equal(types.logic, current, types.logic.members.high),
+          ),
+          (t) => {
+            t.writeIntent('ACK', t.resistor('GND', 50));
+          },
+        );
+      },
+    );
+    const periphModel = respB.finish();
+
+    const runMode = (execution: 'throughput' | 'precise') => {
+      let seenPulses = 0;
+      let readHigh = -1;
+      let readLow = -1;
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create(ctx: DeviceContext) {
+            const clock = ctx.createClockDomain({ cyclePs: 100 });
+            const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32, pageBits: 12 });
+            bus.mapMemory({
+              base: 0,
+              size: 256,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            bus.mapMmio({
+              base: 0x4000_0000,
+              size: 0x100,
+              read(addr) {
+                if (addr === 0x4000_0004) return ctx.readPinLevel('ACK') === 1 ? 1 : 0;
+                return 0;
+              },
+              write(addr, _w, val) {
+                if (addr === 0x4000_0000) {
+                  ctx.writePinDrive('WR', val !== 0 ? 1 : 0, 50);
+                }
+              },
+            });
+
+            const prog = new Uint8Array(64);
+            write32Words(prog, [1, 2, 3, 4, 5, 6, 99]);
+            ctx.loadBytes('flash', prog, 0);
+
+            const reg = ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'strobe',
+              clock,
+              codeSpace: bus,
+              powerPins: { high: 'VDD', low: 'GND' },
+              registers: [
+                { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+                { name: 'r0', type: 'u32', initial: 20 },
+                { name: 'r1', type: 'u32', initial: 0 },
+                { name: 'r2', type: 'u32', initial: 0 },
+              ],
+              decodeInstruction(pc, code, base, ir) {
+                const op = new DataView(code.buffer, code.byteOffset, code.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op === 1) {
+                  ir.store('bus', 4, ir.constI32(0x4000_0000), ir.constI32(1));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 2) {
+                  ir.store('bus', 4, ir.constI32(0x4000_0000), ir.constI32(0));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 3) {
+                  ir.writeReg('r1', ir.load('bus', 4, ir.constI32(0x4000_0004)));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 4) {
+                  ir.store('bus', 4, ir.constI32(0x4000_0000), ir.constI32(1));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 5) {
+                  ir.writeReg('r2', ir.load('bus', 4, ir.constI32(0x4000_0004)));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 6) {
+                  const next = ir.subI32(ir.readReg('r0'), ir.constI32(1));
+                  ir.writeReg('r0', next);
+                  ir.condBranch(ir.gtSI32(next, ir.constI32(0)), 0, pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            });
+
+            return {
+              sync() {
+                readHigh = reg.handle.readReg('r1') as number;
+                readLow = reg.handle.readReg('r2') as number;
+              },
+              dispose() {},
+            };
+          },
+        },
+        {
+          id: 'responder',
+          model: periphModel,
+          create(ctx: DeviceContext) {
+            const pulses = ctx.bindState<number>('pulses');
+            return {
+              sync() {
+                seenPulses = pulses.read();
+              },
+              dispose() {},
+            };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'u1', type: 'mcu' },
+            { id: 'p1', type: 'responder' },
+          ],
+          nets: [
+            {
+              id: 'vdd',
+              voltage: 3.3,
+              pins: [
+                { instance: 'u1', pin: 'VDD' },
+                { instance: 'p1', pin: 'VDD' },
+              ],
+            },
+            {
+              id: 'gnd',
+              voltage: 0,
+              pins: [
+                { instance: 'u1', pin: 'GND' },
+                { instance: 'p1', pin: 'GND' },
+              ],
+            },
+            {
+              id: 'wr',
+              pins: [
+                { instance: 'u1', pin: 'WR' },
+                { instance: 'p1', pin: 'WR' },
+              ],
+            },
+            {
+              id: 'ack',
+              pins: [
+                { instance: 'u1', pin: 'ACK' },
+                { instance: 'p1', pin: 'ACK' },
+              ],
+            },
+          ],
+        },
+        { execution },
+      );
+      board.runUntil(100_000);
+      board.dispose();
+      return { seenPulses, readHigh, readLow };
+    };
+
+    const tp = runMode('throughput');
+    const pr = runMode('precise');
+    expect(tp).toEqual({ seenPulses: 20, readHigh: 1, readLow: 0 });
+    expect(pr).toEqual({ seenPulses: 20, readHigh: 1, readLow: 0 });
+  });
+
+  it('32. supports LazyPeriodicTimer (zero heap events when IRQ disabled, setCyclePs rebase) and CCB IRQ bitmap', () => {
+    const mcuB = createDeviceBuilder({ name: 'LazyTimerMcu' });
+    mcuB.memory({ name: 'flash', length: 256 });
+    mcuB.memory({ name: 'sram', length: 4096 });
+    const mcuModel = mcuB.finish();
+
+    let irqOverflowCallbacks = 0;
+    let cpuIrqTaken = 0;
+    let coreHandle!: CpuCoreHandle;
+    let clockRef!: ReturnType<DeviceContext['createClockDomain']>;
+    let lazyRef!: CpuLazyPeriodicTimer;
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'mcu',
+        model: mcuModel,
+        create(ctx: DeviceContext) {
+          clockRef = ctx.createClockDomain({ cyclePs: 100 });
+          const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32, pageBits: 12 });
+          bus.mapMemory({
+            base: 0,
+            size: 256,
+            memory: 'flash',
+            writable: false,
+            executable: true,
+          });
+          bus.mapMemory({
+            base: 0x2000_0000,
+            size: 4096,
+            memory: 'sram',
+            writable: true,
+            executable: false,
+          });
+
+          // Simple SLEEP-on-idle loop with CCB IRQ bitmap wakeup
+          const prog = new Uint8Array(32);
+          write32Words(prog, [1, 2]);
+          ctx.loadBytes('flash', prog, 0);
+
+          lazyRef = clockRef.createLazyPeriodicTimer!({
+            periodCycles: 10, // 1000 ps per overflow at cyclePs=100
+            irqEnabled: false,
+            onOverflow: () => {
+              irqOverflowCallbacks++;
+              coreHandle.setIrqPending!(1 << 0);
+            },
+          });
+
+          const reg = ctx.attachCpu({
+            id: 'cpu0',
+            isaId: 'lazy',
+            clock: clockRef,
+            codeSpace: bus,
+            registers: [
+              { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+              { name: 'r0', type: 'u32', initial: 0 },
+            ],
+            decodeInstruction(pc, code, base, ir) {
+              const op = new DataView(code.buffer, code.byteOffset, code.byteLength).getUint32(
+                pc - base,
+                true,
+              );
+              if (op === 1) {
+                ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(1)));
+                ir.sleep(0);
+                return { size: 4, cycles: 1 };
+              }
+              ir.halt(pc);
+              return { size: 4, cycles: 1 };
+            },
+            checkInterrupt(core) {
+              cpuIrqTaken++;
+              core.clearIrqPending!(1 << 0);
+              return { taken: true, cycles: 1 };
+            },
+          });
+          coreHandle = reg.handle;
+          return { sync() {}, dispose() {} };
+        },
+      },
+    ]);
+
+    const board = createBoard(lib, { instances: [{ id: 'u1', type: 'mcu' }], nets: [] });
+    // Phase 1: irqEnabled=false -> runs 10_300 ps with 0 overflow callbacks; 10 overflows + count 3!
+    board.runUntil(10_300);
+    const lazyCountAt10k = lazyRef.readCount();
+    const lazyOvfAt10k = lazyRef.consumeOverflows();
+    expect(irqOverflowCallbacks).toBe(0);
+    expect(lazyOvfAt10k).toBe(10);
+    expect(lazyCountAt10k).toBe(3);
+
+    // Phase 2: change cyclePs 100 -> 200 (period 10 cycles = 2000 ps), advance 3_400 ps = 17 cycles:
+    // anchorCount was 3 -> 3 + 17 = 20 -> 2 overflows, count 0!
+    clockRef.setCyclePs(200);
+    board.runUntil(13_700);
+    const lazyCountAfterRebase = lazyRef.readCount();
+    const lazyOvfAfterRebase = lazyRef.consumeOverflows();
+    expect(lazyOvfAfterRebase).toBe(2);
+    expect(lazyCountAfterRebase).toBe(0);
+    expect(irqOverflowCallbacks).toBe(0);
+
+    // Phase 3: enable IRQ on lazy timer + enable bit 0 in CCB IRQ bitmap -> wakes sleeping CPU on each overflow!
+    coreHandle.setIrqEnabled!(1 << 0);
+    lazyRef.setIrqEnabled(true);
+    board.runUntil(20_000); // overflows at 15_700, 17_700, 19_700 + room for 3rd IRQ service
+    expect(irqOverflowCallbacks).toBe(3);
+    expect(cpuIrqTaken).toBe(3);
+    expect(coreHandle.readReg('r0')).toBe(4); // 1 initial + 3 wakeups
+    board.dispose();
   });
 });

@@ -159,6 +159,16 @@ export function verifyCpuBlock(layout: CpuArenaLayout, block: CpuBlock): void {
         throw new Error(`verifyCpuBlock: op#${i} invalid atomic spaceIndex ${sIdx}`);
       }
     }
+    if (op === CpuOp.MEM_COPY) {
+      const srcIdx = r & 0xff;
+      const dstIdx = (r >>> 8) & 0xff;
+      if (srcIdx < 0 || srcIdx >= layout.spaces.length) {
+        throw new Error(`verifyCpuBlock: op#${i} invalid memCopy srcSpaceIndex ${srcIdx}`);
+      }
+      if (dstIdx < 0 || dstIdx >= layout.spaces.length) {
+        throw new Error(`verifyCpuBlock: op#${i} invalid memCopy dstSpaceIndex ${dstIdx}`);
+      }
+    }
     if (op === CpuOp.READ_PIN && (a < 0 || a >= layout.pins.length)) {
       throw new Error(`verifyCpuBlock: op#${i} invalid READ_PIN index ${a}`);
     }
