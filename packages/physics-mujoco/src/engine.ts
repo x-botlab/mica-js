@@ -58,9 +58,11 @@ import {
 } from './mjcf.js';
 import { buildCameraRayTable } from './camera-optics.js';
 import {
+  createCameraSceneRuntime,
   renderCameraFrame,
   scanRayArray,
   scanRayArrayDebug,
+  type CameraSceneRuntime,
   type CompiledCameraGeom,
   type GroundCameraConfig,
   type LiveCameraEntry,
@@ -555,6 +557,19 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         list.push(cg);
         geomsByBodyId.set(cg.mjBodyId, list);
       }
+
+      const cameraSceneRuntime: CameraSceneRuntime | undefined =
+        cameraMap.size > 0
+          ? createCameraSceneRuntime(
+              cameraGeoms,
+              Array.from(cameraMap.values()),
+              data.xpos as Float64Array,
+              data.xquat as Float64Array,
+              data.geom_xpos as Float64Array,
+              data.geom_xmat as Float64Array,
+            )
+          : undefined;
+      let worldStepEpoch = 0;
 
       const rayArrayMap = new Map<string, LiveRayArrayEntry>();
       for (const a of compiled.rayArrays) {
@@ -1146,6 +1161,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
               stepGnssEntry(entry, stepSec, xpos, xquat);
             }
           }
+          worldStepEpoch += 1;
         },
         snapshotPoses(out, options) {
           requireAlive();
@@ -1356,6 +1372,8 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
                 geomXpos,
                 geomXmat,
                 false,
+                cameraSceneRuntime,
+                worldStepEpoch,
               );
               camerasOut.push({
                 instanceId: ref.instanceId,
@@ -1645,6 +1663,8 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             data.geom_xpos as Float64Array,
             data.geom_xmat as Float64Array,
             true,
+            cameraSceneRuntime,
+            worldStepEpoch,
           );
         },
         readRayArray(instanceId, arrayId): ModelRayArraySample {
@@ -1719,9 +1739,11 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
               attachedTargetBodyIds.delete(entry.activeCandidate.mjBodyId);
               entry.activeCandidate = undefined;
               mj.mj_forward(model, data);
+              worldStepEpoch += 1;
             }
           } else if (tryAttachDynamicWeld(entry)) {
             mj.mj_forward(model, data);
+            worldStepEpoch += 1;
           }
           return weldStateOf(entry);
         },
@@ -1819,6 +1841,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             entry.sampleNoise = createNormalSampler(entry.seed);
           }
           contactsDirty = true;
+          worldStepEpoch += 1;
         },
         dispose() {
           if (disposed) return;

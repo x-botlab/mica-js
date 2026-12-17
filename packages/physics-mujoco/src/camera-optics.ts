@@ -1,8 +1,30 @@
 import type { View3DCameraLens } from '@mica-js/sdk/view3d';
 
+export interface CompiledCameraTileCones {
+  readonly tileSize: 8;
+  readonly tileCols: number;
+  readonly tileRows: number;
+  readonly validCounts: Uint8Array;
+  readonly axisX: Float32Array;
+  readonly axisY: Float32Array;
+  readonly axisZ: Float32Array;
+  readonly cosHalfAngle: Float32Array;
+  readonly sinHalfAngle: Float32Array;
+  readonly minRz: Float32Array;
+  readonly maxRz: Float32Array;
+}
+
 export interface CompiledCameraRayTable {
   /** Per-pixel unit ray direction [rx, ry, rz] in camera-local frame (+rx right, +ry up, +rz forward). */
   readonly rayDirs: Float64Array;
+  /** SoA unit ray X components in camera-local frame. */
+  readonly rayX: Float32Array;
+  /** SoA unit ray Y components in camera-local frame. */
+  readonly rayY: Float32Array;
+  /** SoA unit ray Z components in camera-local frame. */
+  readonly rayZ: Float32Array;
+  /** Precomputed 8x8 pixel tile bounding cones in camera-local space. */
+  readonly tiles: CompiledCameraTileCones;
   /** Allocated only when at least one pixel is masked out (circularMask / max angle / non-monotone foldback). */
   readonly validMask?: Uint8Array;
   /** Allocated only when `vignette > 0`, gains in [0, 1]. */
@@ -248,7 +270,162 @@ function solveBrownConradyUndistort(
   return true;
 }
 
+const RAY_TABLE_CACHE_LIMIT = 64;
+const rayTableCache = new Map<string, CompiledCameraRayTable>();
+
+function buildRayTableCacheKey(spec: CameraRayTableSpec): string {
+  const { width, height, fovDeg, lens } = spec;
+  const model = lens?.model ?? 'pinhole';
+  const fovAxis = lens?.fovAxis ?? 'vertical';
+  const k1 = lens?.k1 ?? 0;
+  const k2 = lens?.k2 ?? 0;
+  const k3 = lens?.k3 ?? 0;
+  const k4 = lens?.k4 ?? 0;
+  const p1 = lens?.p1 ?? 0;
+  const p2 = lens?.p2 ?? 0;
+  const dxOff = lens?.principalOffset?.[0] ?? 0;
+  const dyOff = lens?.principalOffset?.[1] ?? 0;
+  const vignette = lens?.vignette ?? 0;
+  const circularMask = lens?.circularMask ?? false;
+  return `${width}|${height}|${fovDeg}|${model}|${fovAxis}|${k1}|${k2}|${k3}|${k4}|${p1}|${p2}|${dxOff}|${dyOff}|${vignette}|${circularMask ? 1 : 0}`;
+}
+
+function buildCameraTileCones(
+  width: number,
+  height: number,
+  rayX: Float32Array,
+  rayY: Float32Array,
+  rayZ: Float32Array,
+  validMask: Uint8Array | undefined,
+  radialDepth: boolean,
+): CompiledCameraTileCones {
+  const tileSize = 8 as const;
+  const tileCols = Math.ceil(width / tileSize);
+  const tileRows = Math.ceil(height / tileSize);
+  const tileCount = tileCols * tileRows;
+
+  const validCounts = new Uint8Array(tileCount);
+  const axisX = new Float32Array(tileCount);
+  const axisY = new Float32Array(tileCount);
+  const axisZ = new Float32Array(tileCount);
+  const cosHalfAngle = new Float32Array(tileCount);
+  const sinHalfAngle = new Float32Array(tileCount);
+  const minRz = new Float32Array(tileCount);
+  const maxRz = new Float32Array(tileCount);
+
+  for (let ty = 0; ty < tileRows; ty += 1) {
+    const y0 = ty * tileSize;
+    const y1 = Math.min(height, y0 + tileSize);
+    for (let tx = 0; tx < tileCols; tx += 1) {
+      const x0 = tx * tileSize;
+      const x1 = Math.min(width, x0 + tileSize);
+      const ti = ty * tileCols + tx;
+
+      let count = 0;
+      let sx = 0;
+      let sy = 0;
+      let sz = 0;
+      let tMinRz = 1;
+      let tMaxRz = -1;
+      let firstRx = 0;
+      let firstRy = 0;
+      let firstRz = 1;
+
+      for (let py = y0; py < y1; py += 1) {
+        const row = py * width;
+        for (let px = x0; px < x1; px += 1) {
+          const idx = row + px;
+          if (validMask !== undefined && validMask[idx] === 0) continue;
+          const rx = rayX[idx]!;
+          const ry = rayY[idx]!;
+          const rz = rayZ[idx]!;
+          if (count === 0) {
+            firstRx = rx;
+            firstRy = ry;
+            firstRz = rz;
+          }
+          count += 1;
+          sx += rx;
+          sy += ry;
+          sz += rz;
+          if (rz < tMinRz) tMinRz = rz;
+          if (rz > tMaxRz) tMaxRz = rz;
+        }
+      }
+
+      validCounts[ti] = count;
+      if (count === 0) {
+        axisZ[ti] = 1;
+        cosHalfAngle[ti] = 1;
+        sinHalfAngle[ti] = 0;
+        minRz[ti] = 1;
+        maxRz[ti] = 1;
+        continue;
+      }
+
+      const len = Math.hypot(sx, sy, sz);
+      let ax = firstRx;
+      let ay = firstRy;
+      let az = firstRz;
+      if (len > 1e-12) {
+        const inv = 1 / len;
+        ax = sx * inv;
+        ay = sy * inv;
+        az = sz * inv;
+      }
+
+      // Store quantized f32 axis, then measure minDot against the exact f32 axis + rays.
+      axisX[ti] = ax;
+      axisY[ti] = ay;
+      axisZ[ti] = az;
+      const qax = axisX[ti]!;
+      const qay = axisY[ti]!;
+      const qaz = axisZ[ti]!;
+
+      let minDot = 1;
+      for (let py = y0; py < y1; py += 1) {
+        const row = py * width;
+        for (let px = x0; px < x1; px += 1) {
+          const idx = row + px;
+          if (validMask !== undefined && validMask[idx] === 0) continue;
+          const dot = rayX[idx]! * qax + rayY[idx]! * qay + rayZ[idx]! * qaz;
+          if (dot < minDot) minDot = dot;
+        }
+      }
+
+      const cosA = Math.max(-1, Math.min(1, minDot - 1e-4));
+      cosHalfAngle[ti] = cosA;
+      sinHalfAngle[ti] = Math.sqrt(Math.max(0, 1 - cosA * cosA));
+      minRz[ti] = radialDepth ? tMinRz - 1e-5 : Math.max(1e-6, tMinRz - 1e-5);
+      maxRz[ti] = tMaxRz + 1e-5;
+    }
+  }
+
+  return {
+    tileSize,
+    tileCols,
+    tileRows,
+    validCounts,
+    axisX,
+    axisY,
+    axisZ,
+    cosHalfAngle,
+    sinHalfAngle,
+    minRz,
+    maxRz,
+  };
+}
+
 export function buildCameraRayTable(spec: CameraRayTableSpec): CompiledCameraRayTable {
+  const cacheKey = buildRayTableCacheKey(spec);
+  const cached = rayTableCache.get(cacheKey);
+  if (cached !== undefined) {
+    // Refresh LRU order
+    rayTableCache.delete(cacheKey);
+    rayTableCache.set(cacheKey, cached);
+    return cached;
+  }
+
   const { width, height, fovDeg, lens } = spec;
   const model = lens?.model ?? 'pinhole';
   const fovAxis = lens?.fovAxis ?? 'vertical';
@@ -288,6 +465,9 @@ export function buildCameraRayTable(spec: CameraRayTableSpec): CompiledCameraRay
 
   const totalPixels = width * height;
   const rayDirs = new Float64Array(totalPixels * 3);
+  const rayX = new Float32Array(totalPixels);
+  const rayY = new Float32Array(totalPixels);
+  const rayZ = new Float32Array(totalPixels);
   const maskBuf = new Uint8Array(totalPixels);
   let hasInvalid = false;
 
@@ -380,6 +560,9 @@ export function buildCameraRayTable(spec: CameraRayTableSpec): CompiledCameraRay
       rayDirs[base] = rx;
       rayDirs[base + 1] = ry;
       rayDirs[base + 2] = rz;
+      rayX[pixelIndex] = rx;
+      rayY[pixelIndex] = ry;
+      rayZ[pixelIndex] = rz;
       if (rz < minRz) minRz = rz;
       if (rz > maxRz) maxRz = rz;
     }
@@ -390,13 +573,29 @@ export function buildCameraRayTable(spec: CameraRayTableSpec): CompiledCameraRay
     maxRz = 1;
   }
 
-  return {
+  const validMask = hasInvalid ? maskBuf : undefined;
+  const tiles = buildCameraTileCones(width, height, rayX, rayY, rayZ, validMask, radialDepth);
+
+  const table: CompiledCameraRayTable = {
     rayDirs,
-    ...(hasInvalid ? { validMask: maskBuf } : {}),
+    rayX,
+    rayY,
+    rayZ,
+    tiles,
+    ...(validMask !== undefined ? { validMask } : {}),
     ...(vignetteGain !== undefined ? { vignetteGain } : {}),
     radialDepth,
     minRz,
     maxRz,
     validPixelCount,
   };
+
+  if (rayTableCache.size >= RAY_TABLE_CACHE_LIMIT) {
+    const oldestKey = rayTableCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      rayTableCache.delete(oldestKey);
+    }
+  }
+  rayTableCache.set(cacheKey, table);
+  return table;
 }

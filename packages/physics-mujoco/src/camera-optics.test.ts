@@ -1035,4 +1035,739 @@ describe('Camera optical distortion models & Ray LUT optimization', () => {
     );
     expect(feNoisyMs).toBeLessThan(50);
   }, 20_000);
+
+  it('caches CompiledCameraRayTable by (width, height, fovDeg, lens) and exposes SoA Float32Array rays', () => {
+    const specA = {
+      width: 64,
+      height: 48,
+      fovDeg: 90,
+      lens: { model: 'brown-conrady' as const, k1: -0.2, vignette: 0.25 },
+    };
+    const t1 = buildCameraRayTable(specA);
+    const t2 = buildCameraRayTable({
+      width: 64,
+      height: 48,
+      fovDeg: 90,
+      lens: { model: 'brown-conrady', fovAxis: 'vertical', k1: -0.2, k2: 0, vignette: 0.25 },
+    });
+    const t3 = buildCameraRayTable({
+      width: 64,
+      height: 48,
+      fovDeg: 95,
+      lens: { model: 'brown-conrady', k1: -0.2, vignette: 0.25 },
+    });
+
+    expect(t2).toBe(t1);
+    expect(t3).not.toBe(t1);
+    expect(t1.rayX).toBeInstanceOf(Float32Array);
+    expect(t1.rayY).toBeInstanceOf(Float32Array);
+    expect(t1.rayZ).toBeInstanceOf(Float32Array);
+    expect(t1.rayX.length).toBe(64 * 48);
+    expect(t1.tiles.tileCols).toBe(8);
+    expect(t1.tiles.tileRows).toBe(6);
+  });
+
+  it('matches linear reference across distorted Brown-Conrady & Kannala-Brandt lenses, dynamic moved bodies, 2D tape grid, and depth/gray/rgb formats', () => {
+    // Brute-force linear reference using rayTable.rayDirs and linear tape segment scan (no BVH, no tile culling, no 2D grid)
+    function referenceLinearCamera(
+      cam: LiveCameraEntry,
+      geoms: readonly CompiledCameraGeom[],
+      ground: GroundCameraConfig,
+      bodyXpos: Float64Array,
+      bodyXquat: Float64Array,
+      geomXpos: Float64Array,
+      geomXmat: Float64Array,
+    ): Uint8Array | Float32Array {
+      const { width, height, nearMm, farMm, format, rayTable } = cam;
+      const nearM = nearMm / 1000;
+      const farM = farMm / 1000;
+      const camWorld = readAttachmentWorldMicaM(bodyXpos, bodyXquat, cam.mjBodyId, cam.pose);
+      const fM = rotateVecByXyzw(camWorld.quat, [0, 0, 1]);
+      const uM = rotateVecByXyzw(camWorld.quat, [0, 1, 0]);
+      const rM = rotateVecByXyzw(camWorld.quat, [-1, 0, 0]);
+      const oxJ = camWorld.posM[0];
+      const oyJ = -camWorld.posM[2];
+      const ozJ = camWorld.posM[1];
+      const fJ = [fM[0], -fM[2], fM[1]] as const;
+      const uJ = [uM[0], -uM[2], uM[1]] as const;
+      const rJ = [rM[0], -rM[2], rM[1]] as const;
+
+      const pixelCount = width * height;
+      const outDepth = format === 'depth' ? new Float32Array(pixelCount) : undefined;
+      const outBytes =
+        format === 'depth' ? undefined : new Uint8Array(pixelCount * (format === 'rgb' ? 3 : 1));
+      const SUN_INV = 1 / Math.hypot(0.35, 0.85, 0.4);
+      const SUN = [0.35 * SUN_INV, 0.85 * SUN_INV, 0.4 * SUN_INV] as const;
+
+      const linearTapeHit = (xMm: number, yMm: number, zMm: number) => {
+        if (!ground.tapes) return undefined;
+        for (let ti = ground.tapes.length - 1; ti >= 0; ti -= 1) {
+          const tape = ground.tapes[ti]!;
+          const maxDistSq = tape.halfWidthMm * tape.halfWidthMm;
+          for (const seg of tape.segments) {
+            const dx = seg.bx - seg.ax;
+            const dy = seg.by - seg.ay;
+            const dz = seg.bz - seg.az;
+            const t =
+              seg.lenSq > 1e-6
+                ? Math.min(
+                    1,
+                    Math.max(
+                      0,
+                      ((xMm - seg.ax) * dx + (yMm - seg.ay) * dy + (zMm - seg.az) * dz) / seg.lenSq,
+                    ),
+                  )
+                : 0;
+            const cx = seg.ax + t * dx;
+            const cy = seg.ay + t * dy;
+            const cz = seg.az + t * dz;
+            if (Math.abs(yMm - cy) > 12) continue;
+            if ((xMm - cx) ** 2 + (zMm - cz) ** 2 <= maxDistSq) return tape.color;
+          }
+        }
+        return undefined;
+      };
+
+      for (let idx = 0; idx < pixelCount; idx += 1) {
+        if (rayTable.validMask !== undefined && rayTable.validMask[idx] === 0) {
+          if (outDepth !== undefined) outDepth[idx] = farMm;
+          continue;
+        }
+        const rx = rayTable.rayDirs[idx * 3]!;
+        const ry = rayTable.rayDirs[idx * 3 + 1]!;
+        const rz = rayTable.rayDirs[idx * 3 + 2]!;
+        const dxJ = fJ[0] * rz + rJ[0] * rx + uJ[0] * ry;
+        const dyJ = fJ[1] * rz + rJ[1] * rx + uJ[1] * ry;
+        const dzJ = fJ[2] * rz + rJ[2] * rx + uJ[2] * ry;
+        const tMin = rayTable.radialDepth ? nearM : nearM / rz;
+        let bestT = rayTable.radialDepth ? farM : farM / rz;
+        let hitGround = false;
+        let hitGeom: CompiledCameraGeom | undefined;
+        let hitN: readonly [number, number, number] = [0, 0, 0];
+        let hitR: readonly number[] = [];
+
+        if (ground.enabled && Math.abs(dzJ) > 1e-12) {
+          const tg = (ground.yM - ozJ) / dzJ;
+          if (tg > tMin && tg < bestT) {
+            bestT = tg;
+            hitGround = true;
+          }
+        }
+
+        for (const meta of geoms) {
+          if (meta.mjBodyId === cam.mjBodyId) continue;
+          const g3 = meta.mjGeomId * 3;
+          const g9 = meta.mjGeomId * 9;
+          const r00 = geomXmat[g9]!;
+          const r01 = geomXmat[g9 + 1]!;
+          const r02 = geomXmat[g9 + 2]!;
+          const r10 = geomXmat[g9 + 3]!;
+          const r11 = geomXmat[g9 + 4]!;
+          const r12 = geomXmat[g9 + 5]!;
+          const r20 = geomXmat[g9 + 6]!;
+          const r21 = geomXmat[g9 + 7]!;
+          const r22 = geomXmat[g9 + 8]!;
+          const grx = geomXpos[g3]! - oxJ;
+          const gry = geomXpos[g3 + 1]! - oyJ;
+          const grz = geomXpos[g3 + 2]! - ozJ;
+          const oxL = -r00 * grx - r10 * gry - r20 * grz;
+          const oyL = -r01 * grx - r11 * gry - r21 * grz;
+          const ozL = -r02 * grx - r12 * gry - r22 * grz;
+          const dxL = r00 * dxJ + r10 * dyJ + r20 * dzJ;
+          const dyL = r01 * dxJ + r11 * dyJ + r21 * dzJ;
+          const dzL = r02 * dxJ + r12 * dyJ + r22 * dzJ;
+          if (meta.shape.kind === 'sphere') {
+            const b = oxL * dxL + oyL * dyL + ozL * dzL;
+            const c = oxL * oxL + oyL * oyL + ozL * ozL - meta.shape.radiusM ** 2;
+            const disc = b * b - c;
+            if (disc >= 0) {
+              const s = Math.sqrt(disc);
+              let t = -b - s;
+              if (t <= tMin) t = -b + s;
+              if (t > tMin && t < bestT) {
+                bestT = t;
+                hitGround = false;
+                hitGeom = meta;
+                hitN = [
+                  (oxL + t * dxL) / meta.shape.radiusM,
+                  (oyL + t * dyL) / meta.shape.radiusM,
+                  (ozL + t * dzL) / meta.shape.radiusM,
+                ];
+                hitR = [r00, r01, r02, r10, r11, r12, r20, r21, r22];
+              }
+            }
+          } else if (meta.shape.kind === 'box') {
+            const [hx, hy, hz] = meta.shape.halfExtentsJ;
+            let enter = tMin;
+            let exit = bestT;
+            let hnx = 0;
+            let hny = 0;
+            let hnz = 0;
+            let ok = true;
+            const slabs: readonly [number, number, number, number][] = [
+              [oxL, dxL, hx, 0],
+              [oyL, dyL, hy, 1],
+              [ozL, dzL, hz, 2],
+            ];
+            for (const [o, d, h, ax] of slabs) {
+              if (Math.abs(d) < 1e-12) {
+                if (o < -h || o > h) {
+                  ok = false;
+                  break;
+                }
+              } else {
+                const inv = 1 / d;
+                let t1 = (-h - o) * inv;
+                let t2 = (h - o) * inv;
+                let sgn = -1;
+                if (t1 > t2) {
+                  const tmp = t1;
+                  t1 = t2;
+                  t2 = tmp;
+                  sgn = 1;
+                }
+                if (t1 > enter) {
+                  enter = t1;
+                  hnx = ax === 0 ? sgn : 0;
+                  hny = ax === 1 ? sgn : 0;
+                  hnz = ax === 2 ? sgn : 0;
+                }
+                if (t2 < exit) exit = t2;
+                if (enter > exit) {
+                  ok = false;
+                  break;
+                }
+              }
+            }
+            if (ok && enter > tMin && enter < bestT) {
+              bestT = enter;
+              hitGround = false;
+              hitGeom = meta;
+              hitN = [hnx, hny, hnz];
+              hitR = [r00, r01, r02, r10, r11, r12, r20, r21, r22];
+            }
+          }
+        }
+
+        if (outDepth !== undefined) {
+          outDepth[idx] =
+            !hitGround && hitGeom === undefined
+              ? farMm
+              : rayTable.radialDepth
+                ? bestT * 1000
+                : bestT * rz * 1000;
+          continue;
+        }
+
+        let outR = 20;
+        let outG = 26;
+        let outB = 36;
+        if (hitGround) {
+          const hitXM = oxJ + bestT * dxJ;
+          const hitZM = -(oyJ + bestT * dyJ);
+          const shade = 0.35 + 0.65 * Math.max(0, SUN[1]);
+          const tapeCol = linearTapeHit(hitXM * 1000, ground.yM * 1000, hitZM * 1000);
+          if (tapeCol !== undefined) {
+            outR = Math.min(255, Math.max(0, Math.round(tapeCol[0] * shade * 255)));
+            outG = Math.min(255, Math.max(0, Math.round(tapeCol[1] * shade * 255)));
+            outB = Math.min(255, Math.max(0, Math.round(tapeCol[2] * shade * 255)));
+          } else {
+            const cx = Math.floor(hitXM * 5);
+            const cz = Math.floor(hitZM * 5);
+            const v = Math.min(255, Math.round((((cx + cz) & 1) === 0 ? 0.28 : 0.2) * shade * 255));
+            outR = v;
+            outG = v;
+            outB = v;
+          }
+        } else if (hitGeom !== undefined) {
+          const nJx = hitR[0]! * hitN[0] + hitR[1]! * hitN[1] + hitR[2]! * hitN[2];
+          const nJy = hitR[3]! * hitN[0] + hitR[4]! * hitN[1] + hitR[5]! * hitN[2];
+          const nJz = hitR[6]! * hitN[0] + hitR[7]! * hitN[1] + hitR[8]! * hitN[2];
+          const shade = 0.35 + 0.65 * Math.max(0, nJx * SUN[0] + nJz * SUN[1] - nJy * SUN[2]);
+          const base = hitGeom.sampler?.fallbackColor ?? [0.65, 0.65, 0.65];
+          outR = Math.min(255, Math.max(0, Math.round(base[0] * shade * 255)));
+          outG = Math.min(255, Math.max(0, Math.round(base[1] * shade * 255)));
+          outB = Math.min(255, Math.max(0, Math.round(base[2] * shade * 255)));
+        }
+
+        if (rayTable.vignetteGain !== undefined) {
+          const g = rayTable.vignetteGain[idx]!;
+          outR = Math.round(outR * g);
+          outG = Math.round(outG * g);
+          outB = Math.round(outB * g);
+        }
+        if (format === 'rgb') {
+          outBytes![idx * 3] = outR;
+          outBytes![idx * 3 + 1] = outG;
+          outBytes![idx * 3 + 2] = outB;
+        } else {
+          outBytes![idx] = Math.round(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+        }
+      }
+      return outDepth ?? outBytes!;
+    }
+
+    // Multi-segment curved tape (> 4 segments -> triggers 2D spatial grid)
+    const circlePts: [number, number, number][] = [];
+    for (let i = 0; i < 32; i += 1) {
+      const ang = (i / 31) * Math.PI;
+      circlePts.push([Math.cos(ang) * 500, 0, 600 + Math.sin(ang) * 500]);
+    }
+    const ground: GroundCameraConfig = {
+      enabled: true,
+      yM: 0,
+      tapes: compileSceneTapes([
+        { id: 'arc', kind: 'tape', widthMm: 30, color: '#1d4ed8', pointsMm: circlePts },
+      ]),
+    };
+
+    // Mix of static (mjBodyId=0) and dynamic (mjBodyId>0) boxes & spheres
+    const geoms: CompiledCameraGeom[] = [];
+    const count = 20;
+    const geomXpos = new Float64Array(count * 3);
+    const geomXmat = new Float64Array(count * 9);
+    for (let i = 0; i < count; i += 1) {
+      const isStatic = i % 2 === 0;
+      const m9 = i * 9;
+      const yaw = (i * 0.27) % Math.PI;
+      const c = Math.cos(yaw);
+      const s = Math.sin(yaw);
+      geomXmat[m9] = c;
+      geomXmat[m9 + 1] = -s;
+      geomXmat[m9 + 3] = s;
+      geomXmat[m9 + 4] = c;
+      geomXmat[m9 + 8] = 1;
+      geomXpos[i * 3] = ((i % 5) - 2) * 0.3;
+      geomXpos[i * 3 + 1] = -(0.65 + (i % 4) * 0.35);
+      geomXpos[i * 3 + 2] = 0.14;
+      const isBox = i % 3 === 0;
+      geoms.push({
+        mjGeomId: i,
+        mjBodyId: isStatic ? 0 : i + 1,
+        shape: isBox
+          ? { kind: 'box', halfExtentsJ: [0.09, 0.06, 0.11] }
+          : { kind: 'sphere', radiusM: 0.08 },
+        boundRadiusM: isBox ? Math.hypot(0.09, 0.06, 0.11) : 0.08,
+        centerOffsetJ: [0, 0, 0],
+        sampler: {
+          isZAligned: false,
+          map: undefined,
+          sizeMm: undefined,
+          fallbackColor: isStatic ? [0.2, 0.75, 0.3] : [0.85, 0.25, 0.2],
+          fallbackReflectance: 0.5,
+        },
+      });
+    }
+
+    const bodyXpos = new Float64Array(22 * 3);
+    const bodyXquat = new Float64Array(22 * 4);
+    for (let b = 0; b < 22; b += 1) bodyXquat[b * 4] = 1;
+    // Camera attached to dynamic body 21
+    bodyXpos[21 * 3] = 0;
+    bodyXpos[21 * 3 + 1] = 0;
+    bodyXpos[21 * 3 + 2] = 0.24;
+
+    const lenses: readonly (View3DCameraLens | undefined)[] = [
+      {
+        model: 'brown-conrady',
+        fovAxis: 'horizontal',
+        k1: -0.24,
+        k2: 0.05,
+        p1: 0.002,
+        vignette: 0.35,
+      },
+      {
+        model: 'fisheye',
+        fovAxis: 'diagonal',
+        k1: -0.04,
+        k2: 0.008,
+        circularMask: true,
+        vignette: 0.25,
+      },
+    ];
+
+    for (const lens of lenses) {
+      for (const format of ['depth', 'gray', 'rgb'] as const) {
+        const cam: LiveCameraEntry = {
+          ...makeCameraEntry({ width: 96, height: 72, fovDeg: 130, format, lens }),
+          mjBodyId: 21,
+        };
+        const opt1 = renderCameraFrame(cam, geoms, ground, bodyXpos, bodyXquat, geomXpos, geomXmat);
+        const ref1 = referenceLinearCamera(
+          cam,
+          geoms,
+          ground,
+          bodyXpos,
+          bodyXquat,
+          geomXpos,
+          geomXmat,
+        );
+        expect(opt1.data).toEqual(ref1);
+
+        // Move dynamic geoms & camera body, re-verify parity
+        geomXpos[1 * 3] = geomXpos[1 * 3]! + 0.18;
+        geomXpos[1 * 3 + 1] = geomXpos[1 * 3 + 1]! + 0.12;
+        bodyXpos[21 * 3] = bodyXpos[21 * 3]! - 0.08;
+        const opt2 = renderCameraFrame(cam, geoms, ground, bodyXpos, bodyXquat, geomXpos, geomXmat);
+        const ref2 = referenceLinearCamera(
+          cam,
+          geoms,
+          ground,
+          bodyXpos,
+          bodyXquat,
+          geomXpos,
+          geomXmat,
+        );
+        expect(opt2.data).toEqual(ref2);
+      }
+    }
+  });
+
+  it('memoizes noiseless base frames per step-epoch & active-body pose hash, invalidates on body motion, and preserves noise PRNG determinism', async () => {
+    const engine = createMujocoPhysicsEngine();
+    const placements = new Map([
+      [
+        'wall',
+        makePlacement('wall', {
+          pose: { positionMm: [0, 120, 650], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'w', kind: 'fixed', pose: IDENTITY_POSE }],
+          colliders: [
+            {
+              id: 'wbox',
+              body: 'w',
+              pose: IDENTITY_POSE,
+              shape: { type: 'box', halfExtentsMm: [400, 180, 40] },
+              surface: { color: '#ef4444' },
+            },
+          ],
+        }),
+      ],
+      [
+        'cube',
+        makePlacement('cube', {
+          pose: { positionMm: [0, 80, 350], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'b', kind: 'dynamic', massKg: 1.0, pose: IDENTITY_POSE }],
+          colliders: [
+            {
+              id: 'cbox',
+              body: 'b',
+              pose: IDENTITY_POSE,
+              shape: { type: 'box', halfExtentsMm: [70, 70, 70] },
+              surface: { color: '#22c55e' },
+            },
+          ],
+        }),
+      ],
+      [
+        'bot',
+        makePlacement('bot', {
+          pose: { positionMm: [0, 120, 0], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'base', kind: 'fixed', pose: IDENTITY_POSE }],
+          cameras: [
+            {
+              id: 'rgbClean',
+              body: 'base',
+              pose: IDENTITY_POSE,
+              width: 188,
+              height: 120,
+              fovDeg: 90,
+              format: 'rgb',
+            },
+            {
+              id: 'depthCam',
+              body: 'base',
+              pose: IDENTITY_POSE,
+              width: 188,
+              height: 120,
+              fovDeg: 90,
+              format: 'depth',
+            },
+            {
+              id: 'grayNoisy',
+              body: 'base',
+              pose: IDENTITY_POSE,
+              width: 188,
+              height: 120,
+              fovDeg: 90,
+              format: 'gray',
+              lens: { model: 'brown-conrady', k1: -0.15, noiseStd: 5 },
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const doc = {
+      version: 2 as const,
+      dependencies: {},
+      instances: [
+        {
+          id: 'wall',
+          device: 'test:w',
+          pose: { positionMm: [0, 120, 650] as const, orientation: IDENTITY_QUAT },
+        },
+        {
+          id: 'cube',
+          device: 'test:c',
+          pose: { positionMm: [0, 80, 350] as const, orientation: IDENTITY_QUAT },
+        },
+        {
+          id: 'bot',
+          device: 'test:b',
+          pose: { positionMm: [0, 120, 0] as const, orientation: IDENTITY_QUAT },
+        },
+      ],
+      mounts: [],
+      connections: [],
+    };
+    const cfg = {
+      ...DEFAULT_SCENE_3D_PHYSICS,
+      ground: { ...DEFAULT_SCENE_3D_PHYSICS.ground, enabled: true },
+    };
+
+    const w1 = await engine.compile({
+      document: doc,
+      config: cfg,
+      placements,
+      simulationSeed: 777,
+    });
+    const w2 = await engine.compile({
+      document: doc,
+      config: cfg,
+      placements,
+      simulationSeed: 777,
+    });
+    try {
+      // 1) snapshotSensorDebug populates noiseless cache without advancing noise PRNG
+      const snap = w1.snapshotSensorDebug!({
+        cameras: [{ instanceId: 'bot', cameraId: 'grayNoisy' }],
+      });
+      expect(snap.cameras?.length).toBe(1);
+
+      const n1 = w1.readCamera!('bot', 'grayNoisy').data as Uint8Array;
+      const n2 = w2.readCamera!('bot', 'grayNoisy').data as Uint8Array;
+      expect(n1).toEqual(n2);
+
+      // 2) Same-step repeated noisy read advances PRNG deterministically
+      const n1b = w1.readCamera!('bot', 'grayNoisy').data as Uint8Array;
+      const n2b = w2.readCamera!('bot', 'grayNoisy').data as Uint8Array;
+      expect(n1b).toEqual(n2b);
+      expect(n1b).not.toEqual(n1);
+
+      // 3) Stationary vs moved body invalidates cache when cube falls/moves
+      const rgbBefore = w1.readCamera!('bot', 'rgbClean').data as Uint8Array;
+      const depthBefore = w1.readCamera!('bot', 'depthCam').data as Float32Array;
+      w1.applyExternalWrench({
+        instanceId: 'cube',
+        bodyId: 'b',
+        forceN: [80, 0, 0],
+      });
+      for (let i = 0; i < 10; i += 1) {
+        w1.step(0.01, 2);
+      }
+      const rgbAfter = w1.readCamera!('bot', 'rgbClean').data as Uint8Array;
+      const depthAfter = w1.readCamera!('bot', 'depthCam').data as Float32Array;
+      expect(rgbAfter).not.toEqual(rgbBefore);
+      expect(depthAfter).not.toEqual(depthBefore);
+
+      // 4) Reset restores initial frame and noise stream
+      w1.reset();
+      const rgbReset = w1.readCamera!('bot', 'rgbClean').data as Uint8Array;
+      const nReset = w1.readCamera!('bot', 'grayNoisy').data as Uint8Array;
+      expect(rgbReset).toEqual(rgbBefore);
+      expect(nReset).toEqual(n1);
+
+      // 5) Micro-benchmark stationary/same-step cache hit latency (188x120)
+      for (let i = 0; i < 10; i += 1) {
+        w1.readCamera!('bot', 'rgbClean');
+        w1.readCamera!('bot', 'depthCam');
+      }
+      const t0 = performance.now();
+      for (let i = 0; i < 100; i += 1) {
+        w1.readCamera!('bot', 'rgbClean');
+      }
+      const cacheRgbMs = (performance.now() - t0) / 100;
+      const t1 = performance.now();
+      for (let i = 0; i < 100; i += 1) {
+        w1.readCamera!('bot', 'depthCam');
+      }
+      const cacheDepthMs = (performance.now() - t1) / 100;
+      console.log(
+        `BENCHMARK cache-hit 188x120: rgb=${cacheRgbMs.toFixed(4)}ms, depth=${cacheDepthMs.toFixed(4)}ms`,
+      );
+      expect(cacheRgbMs).toBeLessThan(0.5);
+      expect(cacheDepthMs).toBeLessThan(0.5);
+    } finally {
+      w1.dispose();
+      w2.dispose();
+    }
+  });
+
+  it('benchmarks 320x240 multi-geom + multi-segment tape rendering vs linear baseline', () => {
+    const circlePts: [number, number, number][] = [];
+    for (let i = 0; i < 48; i += 1) {
+      const ang = (i / 47) * Math.PI * 2;
+      circlePts.push([Math.cos(ang) * 800, 0, 1200 + Math.sin(ang) * 800]);
+    }
+    const ground: GroundCameraConfig = {
+      enabled: true,
+      yM: 0,
+      tapes: compileSceneTapes([
+        { id: 'track', kind: 'tape', widthMm: 25, color: '#18181b', pointsMm: circlePts },
+      ]),
+    };
+
+    const geomCount = 48;
+    const geoms: CompiledCameraGeom[] = [];
+    const geomXpos = new Float64Array(geomCount * 3);
+    const geomXmat = new Float64Array(geomCount * 9);
+    for (let i = 0; i < geomCount; i += 1) {
+      geomXmat[i * 9] = 1;
+      geomXmat[i * 9 + 4] = 1;
+      geomXmat[i * 9 + 8] = 1;
+      geomXpos[i * 3] = ((i % 8) - 3.5) * 0.45;
+      geomXpos[i * 3 + 1] = -(0.8 + Math.floor(i / 8) * 0.45);
+      geomXpos[i * 3 + 2] = 0.1;
+      geoms.push({
+        mjGeomId: i,
+        mjBodyId: i < 24 ? 0 : i + 1,
+        shape: { kind: 'sphere', radiusM: 0.08 },
+        boundRadiusM: 0.08,
+        centerOffsetJ: [0, 0, 0],
+        sampler: {
+          isZAligned: false,
+          map: undefined,
+          sizeMm: undefined,
+          fallbackColor: [0.8, 0.25, 0.2],
+          fallbackReflectance: 0.5,
+        },
+      });
+    }
+    const bodyXpos = new Float64Array(49 * 3);
+    const bodyXquat = new Float64Array(49 * 4);
+    for (let b = 0; b < 49; b += 1) bodyXquat[b * 4] = 1;
+    bodyXpos[48 * 3 + 2] = 0.22;
+
+    const cam320 = {
+      ...makeCameraEntry({
+        width: 320,
+        height: 240,
+        fovDeg: 110,
+        format: 'rgb',
+        lens: { model: 'brown-conrady', k1: -0.2, k2: 0.04 },
+      }),
+      mjBodyId: 48,
+    };
+
+    for (let i = 0; i < 4; i += 1) {
+      referencePinholeRender(
+        320,
+        240,
+        110,
+        10,
+        3000,
+        'rgb',
+        geoms,
+        ground,
+        bodyXpos,
+        bodyXquat,
+        geomXpos,
+        geomXmat,
+      );
+      renderCameraFrame(cam320, geoms, ground, bodyXpos, bodyXquat, geomXpos, geomXmat);
+    }
+    const iters = 8;
+    const tRef0 = performance.now();
+    for (let i = 0; i < iters; i += 1) {
+      referencePinholeRender(
+        320,
+        240,
+        110,
+        10,
+        3000,
+        'rgb',
+        geoms,
+        ground,
+        bodyXpos,
+        bodyXquat,
+        geomXpos,
+        geomXmat,
+      );
+    }
+    const ref320Ms = (performance.now() - tRef0) / iters;
+
+    const tOpt0 = performance.now();
+    for (let i = 0; i < iters; i += 1) {
+      renderCameraFrame(cam320, geoms, ground, bodyXpos, bodyXquat, geomXpos, geomXmat);
+    }
+    const opt320Ms = (performance.now() - tOpt0) / iters;
+    console.log(
+      `BENCHMARK 320x240 48-geoms + 48-seg-tape rgb: ref=${ref320Ms.toFixed(3)}ms vs opt=${opt320Ms.toFixed(3)}ms`,
+    );
+    expect(opt320Ms).toBeLessThan(ref320Ms);
+  }, 20_000);
+
+  it('does not cull elongated geoms when camera is outside the geom but inside its bounding sphere (proj < -rad * sinA, grSq <= radSq)', () => {
+    const groundOff: GroundCameraConfig = { enabled: false, yM: 0 };
+    const bodyXpos = new Float64Array([0, 0, 0]);
+    const bodyXquat = new Float64Array([1, 0, 0, 0]);
+    // Elongated box in front-right whose center is behind the camera (MuJoCo +Y = +0.4m),
+    // so camera at origin is outside the box (x=[0.15, 0.55]) yet inside its bounding sphere (r=1.28m).
+    const boxGeom: CompiledCameraGeom = {
+      mjGeomId: 0,
+      mjBodyId: 1,
+      shape: { kind: 'box', halfExtentsJ: [0.2, 1.2, 0.4] },
+      boundRadiusM: Math.hypot(0.2, 1.2, 0.4),
+      centerOffsetJ: [0, 0, 0],
+      sampler: {
+        isZAligned: false,
+        map: undefined,
+        sizeMm: undefined,
+        fallbackColor: [0.9, 0.2, 0.2],
+        fallbackReflectance: 0.5,
+      },
+    };
+    const geomXpos = new Float64Array([0.35, 0.4, 0]);
+    const geomXmat = new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+
+    const camRgb = makeCameraEntry({ width: 96, height: 72, fovDeg: 90, format: 'rgb' });
+    const camDepth = makeCameraEntry({
+      width: 96,
+      height: 72,
+      fovDeg: 90,
+      format: 'depth',
+      farMm: 3000,
+    });
+
+    const rgb = renderCameraFrame(
+      camRgb,
+      [boxGeom],
+      groundOff,
+      bodyXpos,
+      bodyXquat,
+      geomXpos,
+      geomXmat,
+    );
+    const depth = renderCameraFrame(
+      camDepth,
+      [boxGeom],
+      groundOff,
+      bodyXpos,
+      bodyXquat,
+      geomXpos,
+      geomXmat,
+    );
+
+    const rgbBytes = rgb.data as Uint8Array;
+    const depthArr = depth.data as Float32Array;
+    let minDepthMm = Infinity;
+    let hitRedPixels = 0;
+    for (let i = 0; i < 96 * 72; i += 1) {
+      if (depthArr[i]! < minDepthMm) minDepthMm = depthArr[i]!;
+      if (rgbBytes[i * 3]! > 70 && rgbBytes[i * 3 + 1]! < 30) hitRedPixels += 1;
+    }
+    expect(hitRedPixels).toBeGreaterThan(50);
+    // Box left face at x=0.15m, front face at y_J=-0.8m (planar depth ~800mm, side face ~400..800mm)
+    expect(minDepthMm).toBeLessThan(850);
+  });
 });
