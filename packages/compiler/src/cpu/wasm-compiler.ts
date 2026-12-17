@@ -1192,6 +1192,8 @@ function emitBlockBody(
           imports,
           L,
           alloc,
+          regLocals,
+          flagLocals,
           mmioProfiles,
         );
         break;
@@ -1218,6 +1220,8 @@ function emitBlockBody(
           imports,
           L,
           alloc,
+          regLocals,
+          flagLocals,
           mmioProfiles,
         );
         break;
@@ -1244,6 +1248,8 @@ function emitBlockBody(
           imports,
           L,
           alloc,
+          regLocals,
+          flagLocals,
           mmioProfiles,
         );
         w.i32Const(0);
@@ -1303,6 +1309,8 @@ function emitBlockBody(
           imports,
           L,
           alloc,
+          regLocals,
+          flagLocals,
           mmioProfiles,
         );
         w.i32Const(0);
@@ -1339,6 +1347,8 @@ function emitBlockBody(
           imports,
           L,
           alloc,
+          regLocals,
+          flagLocals,
           mmioProfiles,
         );
         emitLocalGet(w, vMap[r]!);
@@ -1361,6 +1371,8 @@ function emitBlockBody(
           imports,
           L,
           alloc,
+          regLocals,
+          flagLocals,
           mmioProfiles,
         );
         w.u8(OP_END);
@@ -2329,6 +2341,8 @@ function emitInlineMmioFragment(
   imports: ImportSlots,
   L: ScratchLocals,
   alloc: LocalAllocator,
+  regLocals: ReadonlyMap<number, number>,
+  flagLocals: ReadonlyMap<number, number>,
 ): void {
   const fMap = new Array<number>(inline.valKinds.length);
   for (let i = 0; i < inline.valKinds.length; i++) {
@@ -2355,6 +2369,9 @@ function emitInlineMmioFragment(
       case CpuOp.NOP:
         break;
       case CpuOp.CONST_I32:
+        if (r === inline.addrValId || (dataLoc !== undefined && r === inline.dataValId)) {
+          break;
+        }
         w.i32Const(a);
         emitLocalSet(w, fMap[r]!);
         break;
@@ -2369,6 +2386,74 @@ function emitInlineMmioFragment(
         break;
       case CpuOp.CONST_F64:
         w.f64Const(f64Pool[a]!);
+        emitLocalSet(w, fMap[r]!);
+        break;
+      case CpuOp.READ_REG: {
+        const loc = regLocals.get(a);
+        if (loc !== undefined) {
+          emitLocalGet(w, loc);
+        } else {
+          const reg = core.registers[a]!;
+          if (reg.constZero) {
+            if (reg.kind === 'i32') w.i32Const(0);
+            else if (reg.kind === 'i64') w.i64Const(0n);
+            else if (reg.kind === 'f32') w.f32Const(0);
+            else w.f64Const(0);
+          } else {
+            emitLoadFromArena(w, reg.type, reg.byteOffset);
+          }
+        }
+        emitLocalSet(w, fMap[r]!);
+        break;
+      }
+      case CpuOp.WRITE_REG: {
+        const reg = core.registers[r]!;
+        if (reg.constZero) break;
+        const loc = regLocals.get(r);
+        if (loc !== undefined) {
+          emitLocalGet(w, fMap[a]!);
+          if (reg.type === 'u8') {
+            w.i32Const(0xff);
+            w.u8(OP_I32_AND);
+          } else if (reg.type === 'u16') {
+            w.i32Const(0xffff);
+            w.u8(OP_I32_AND);
+          }
+          emitLocalSet(w, loc);
+        } else {
+          emitStoreToArena(w, reg.type, reg.byteOffset, () => emitLocalGet(w, fMap[a]!));
+        }
+        break;
+      }
+      case CpuOp.READ_FLAG: {
+        const loc = flagLocals.get(a);
+        if (loc !== undefined) {
+          emitLocalGet(w, loc);
+        } else {
+          w.i32Const(0);
+          w.i32Load8U(core.flags[a]!.byteOffset);
+        }
+        emitLocalSet(w, fMap[r]!);
+        break;
+      }
+      case CpuOp.WRITE_FLAG: {
+        const loc = flagLocals.get(r);
+        if (loc !== undefined) {
+          emitLocalGet(w, fMap[a]!);
+          w.i32Const(1);
+          w.u8(OP_I32_AND);
+          emitLocalSet(w, loc);
+        } else {
+          w.i32Const(0);
+          emitLocalGet(w, fMap[a]!);
+          w.i32Const(1);
+          w.u8(OP_I32_AND);
+          w.i32Store8(core.flags[r]!.byteOffset);
+        }
+        break;
+      }
+      case CpuOp.COPY:
+        emitLocalGet(w, fMap[a]!);
         emitLocalSet(w, fMap[r]!);
         break;
       case CpuOp.IF:
@@ -2499,6 +2584,8 @@ function emitSpaceLoad(
   imports: ImportSlots,
   L: ScratchLocals,
   alloc: LocalAllocator,
+  regLocals: ReadonlyMap<number, number>,
+  flagLocals: ReadonlyMap<number, number>,
   mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
 ): void {
   emitLocalGet(w, addrLoc);
@@ -2615,6 +2702,8 @@ function emitSpaceLoad(
         imports,
         L,
         alloc,
+        regLocals,
+        flagLocals,
       );
       w.u8(OP_ELSE);
     }
@@ -2680,6 +2769,8 @@ function emitSpaceStore(
   imports: ImportSlots,
   L: ScratchLocals,
   alloc: LocalAllocator,
+  regLocals: ReadonlyMap<number, number>,
+  flagLocals: ReadonlyMap<number, number>,
   mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
 ): void {
   emitLocalGet(w, addrLoc);
@@ -2815,6 +2906,8 @@ function emitSpaceStore(
         imports,
         L,
         alloc,
+        regLocals,
+        flagLocals,
       );
       w.u8(OP_ELSE);
     }
