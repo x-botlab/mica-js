@@ -1,0 +1,3143 @@
+import {
+  BLOCK_VOID,
+  ByteWriter,
+  OP_BLOCK,
+  OP_BR,
+  OP_CALL,
+  OP_DROP,
+  OP_ELSE,
+  OP_END,
+  OP_F32_ABS,
+  OP_F32_ADD,
+  OP_F32_CEIL,
+  OP_F32_CONVERT_I32_S,
+  OP_F32_CONVERT_I32_U,
+  OP_F32_CONVERT_I64_S,
+  OP_F32_CONVERT_I64_U,
+  OP_F32_DEMOTE_F64,
+  OP_F32_DIV,
+  OP_F32_EQ,
+  OP_F32_FLOOR,
+  OP_F32_GE,
+  OP_F32_GT,
+  OP_F32_LE,
+  OP_F32_LT,
+  OP_F32_MAX,
+  OP_F32_MIN,
+  OP_F32_MUL,
+  OP_F32_NE,
+  OP_F32_NEAREST,
+  OP_F32_NEG,
+  OP_F32_REINTERPRET_I32,
+  OP_F32_SQRT,
+  OP_F32_SUB,
+  OP_F32_TRUNC,
+  OP_F64_ABS,
+  OP_F64_ADD,
+  OP_F64_CEIL,
+  OP_F64_CONVERT_I32_S,
+  OP_F64_CONVERT_I32_U,
+  OP_F64_CONVERT_I64_S,
+  OP_F64_CONVERT_I64_U,
+  OP_F64_DIV,
+  OP_F64_EQ,
+  OP_F64_FLOOR,
+  OP_F64_GE,
+  OP_F64_GT,
+  OP_F64_LE,
+  OP_F64_LT,
+  OP_F64_MAX,
+  OP_F64_MIN,
+  OP_F64_MUL,
+  OP_F64_NE,
+  OP_F64_NEAREST,
+  OP_F64_NEG,
+  OP_F64_PROMOTE_F32,
+  OP_F64_REINTERPRET_I64,
+  OP_F64_SQRT,
+  OP_F64_SUB,
+  OP_F64_TRUNC,
+  OP_FC_PREFIX,
+  OP_I32_ADD,
+  OP_I32_AND,
+  OP_I32_CLZ,
+  OP_I32_CTZ,
+  OP_I32_DIV_S,
+  OP_I32_DIV_U,
+  OP_I32_EQ,
+  OP_I32_EQZ,
+  OP_I32_EXTEND16_S,
+  OP_I32_EXTEND8_S,
+  OP_I32_GE_S,
+  OP_I32_GE_U,
+  OP_I32_GT_S,
+  OP_I32_GT_U,
+  OP_I32_LE_S,
+  OP_I32_LE_U,
+  OP_I32_LT_S,
+  OP_I32_LT_U,
+  OP_I32_MUL,
+  OP_I32_NE,
+  OP_I32_OR,
+  OP_I32_POPCNT,
+  OP_I32_REINTERPRET_F32,
+  OP_I32_REM_S,
+  OP_I32_REM_U,
+  OP_I32_ROTL,
+  OP_I32_ROTR,
+  OP_I32_SHL,
+  OP_I32_SHR_S,
+  OP_I32_SHR_U,
+  OP_I32_SUB,
+  OP_I32_TRUNC_SAT_F32_S,
+  OP_I32_TRUNC_SAT_F32_U,
+  OP_I32_TRUNC_SAT_F64_S,
+  OP_I32_TRUNC_SAT_F64_U,
+  OP_I32_WRAP_I64,
+  OP_I32_XOR,
+  OP_I64_ADD,
+  OP_I64_AND,
+  OP_I64_CLZ,
+  OP_I64_CTZ,
+  OP_I64_DIV_S,
+  OP_I64_DIV_U,
+  OP_I64_EQ,
+  OP_I64_EQZ,
+  OP_I64_EXTEND_I32_S,
+  OP_I64_EXTEND_I32_U,
+  OP_I64_GE_S,
+  OP_I64_GE_U,
+  OP_I64_GT_S,
+  OP_I64_GT_U,
+  OP_I64_LE_S,
+  OP_I64_LE_U,
+  OP_I64_LT_S,
+  OP_I64_LT_U,
+  OP_I64_MUL,
+  OP_I64_NE,
+  OP_I64_OR,
+  OP_I64_POPCNT,
+  OP_I64_REINTERPRET_F64,
+  OP_I64_REM_S,
+  OP_I64_REM_U,
+  OP_I64_ROTL,
+  OP_I64_ROTR,
+  OP_I64_SHL,
+  OP_I64_SHR_S,
+  OP_I64_SHR_U,
+  OP_I64_SUB,
+  OP_I64_TRUNC_SAT_F32_S,
+  OP_I64_TRUNC_SAT_F32_U,
+  OP_I64_TRUNC_SAT_F64_S,
+  OP_I64_TRUNC_SAT_F64_U,
+  OP_I64_XOR,
+  OP_IF,
+  OP_LOCAL_GET,
+  OP_LOCAL_SET,
+  OP_LOCAL_TEE,
+  OP_LOOP,
+  OP_RETURN,
+  OP_SELECT,
+  VAL_F32,
+  VAL_F64,
+  VAL_I32,
+  VAL_I64,
+  WasmModuleBuilder,
+  type ValType,
+} from '../direct-jit/wasm/encode.js';
+import {
+  getWasmHostApi,
+  type WasmInstanceHandle,
+  type WasmMemoryHandle,
+  type WasmModuleHandle,
+} from '../direct-jit/wasm/layout.js';
+import {
+  IR_STRIDE,
+  CpuOp,
+  VAL_KIND_F32,
+  VAL_KIND_I32,
+  VAL_KIND_I64,
+  unpackMemBigEndian,
+  unpackMemSigned,
+  unpackMemWidth,
+} from './opcodes.js';
+import {
+  CCB_ATTENTION_OFF,
+  CCB_BURST_END_PS_OFF,
+  CCB_CYCLES_LEFT_OFF,
+  CCB_CYCLE_PS_OFF,
+  CCB_EXIT_REASON_OFF,
+  CCB_INSN_COUNT_OFF,
+  CCB_PC_OFF,
+  CCB_RUN_STATE_OFF,
+  CCB_TRAP_ARG0_OFF,
+  CCB_TRAP_ARG1_OFF,
+  CCB_TRAP_ID_OFF,
+  CCB_TRAP_PC_OFF,
+  CPU_EXIT_ATTENTION,
+  CPU_EXIT_HALT,
+  CPU_EXIT_PIN_FLUSH,
+  CPU_EXIT_QUANTUM_END,
+  CPU_EXIT_SLEEP,
+  CPU_EXIT_TRAP,
+  CPU_RUN_HALT,
+  CPU_RUN_SLEEP,
+  PIN_CONNECTED_AND_LEVEL_OFF,
+  PIN_DRIVE_CODE_OFF,
+  TLB_ARENA_DELTA_OFF,
+  TLB_READ_TAG_OFF,
+  TLB_WRITE_TAG_OFF,
+  type CpuArenaLayout,
+  type CpuBlock,
+  type CpuCoreLayout,
+  type CpuLoopFoldPlan,
+  type CpuMmioProfile,
+  type CpuRuntimeCallbacks,
+  type CpuSpaceLayout,
+  type CpuValKind,
+  type CpuWasmArtifactStats,
+} from './types.js';
+
+export const CPU_WASM_MODULE_BUDGET = 3840;
+const MAX_CACHED_MODULES = 2048;
+
+export interface CpuCompiledArtifact {
+  readonly module: WasmModuleHandle;
+  readonly wasmBytes: number;
+  readonly blockCount: number;
+  readonly tier: 1 | 2;
+}
+
+export interface CpuCompiledInstance {
+  readonly run: () => number;
+  readonly wasmBytes: number;
+  readonly blockCount: number;
+  readonly tier: 1 | 2;
+}
+
+export class CpuWasmArtifactCache {
+  private readonly modules = new Map<string, CpuCompiledArtifact>();
+  private compiledTier1 = 0;
+  private compiledTier2 = 0;
+  private hits = 0;
+  private misses = 0;
+  private evictions = 0;
+
+  get(key: string): CpuCompiledArtifact | undefined {
+    const hit = this.modules.get(key);
+    if (hit !== undefined) {
+      this.modules.delete(key);
+      this.modules.set(key, hit);
+      this.hits++;
+      return hit;
+    }
+    this.misses++;
+    return undefined;
+  }
+
+  set(key: string, artifact: CpuCompiledArtifact): void {
+    if (this.modules.has(key)) {
+      this.modules.delete(key);
+    } else if (this.modules.size >= MAX_CACHED_MODULES) {
+      const oldest = this.modules.keys().next().value;
+      if (oldest !== undefined) {
+        this.modules.delete(oldest);
+        this.evictions++;
+      }
+    }
+    this.modules.set(key, artifact);
+    if (artifact.tier === 1) this.compiledTier1++;
+    else this.compiledTier2++;
+  }
+
+  stats(): CpuWasmArtifactStats {
+    return {
+      compiledTier1: this.compiledTier1,
+      compiledTier2: this.compiledTier2,
+      moduleCacheHits: this.hits,
+      moduleCacheMisses: this.misses,
+      moduleEntries: this.modules.size,
+      evictions: this.evictions,
+    };
+  }
+}
+
+function wasmTypeOfKind(kind: CpuValKind | number): ValType {
+  if (kind === 'i32' || kind === VAL_KIND_I32) return VAL_I32;
+  if (kind === 'i64' || kind === VAL_KIND_I64) return VAL_I64;
+  if (kind === 'f32' || kind === VAL_KIND_F32) return VAL_F32;
+  return VAL_F64;
+}
+
+function emitLoadFromArena(w: ByteWriter, type: string, byteOffset: number): void {
+  w.i32Const(0);
+  switch (type) {
+    case 'u8':
+      w.i32Load8U(byteOffset);
+      break;
+    case 'u16':
+      w.i32Load16U(byteOffset);
+      break;
+    case 'u32':
+      w.i32Load(byteOffset);
+      break;
+    case 'u64':
+      w.i64Load(byteOffset);
+      break;
+    case 'f32':
+      w.f32Load(byteOffset);
+      break;
+    case 'f64':
+      w.f64Load(byteOffset);
+      break;
+  }
+}
+
+function emitStoreToArena(
+  w: ByteWriter,
+  type: string,
+  byteOffset: number,
+  emitVal: () => void,
+): void {
+  w.i32Const(0);
+  emitVal();
+  switch (type) {
+    case 'u8':
+      w.i32Store8(byteOffset);
+      break;
+    case 'u16':
+      w.i32Store16(byteOffset);
+      break;
+    case 'u32':
+      w.i32Store(byteOffset);
+      break;
+    case 'u64':
+      w.i64Store(byteOffset);
+      break;
+    case 'f32':
+      w.f32Store(byteOffset);
+      break;
+    case 'f64':
+      w.f64Store(byteOffset);
+      break;
+  }
+}
+
+function emitLocalGet(w: ByteWriter, idx: number): void {
+  w.u8(OP_LOCAL_GET);
+  w.u32(idx);
+}
+function emitLocalSet(w: ByteWriter, idx: number): void {
+  w.u8(OP_LOCAL_SET);
+  w.u32(idx);
+}
+function emitLocalTee(w: ByteWriter, idx: number): void {
+  w.u8(OP_LOCAL_TEE);
+  w.u32(idx);
+}
+
+interface ImportSlots {
+  mmioRead32: number;
+  mmioRead64: number;
+  mmioWrite32: number;
+  mmioWrite64: number;
+  writePin: number;
+  trap: number;
+  memFill: number;
+}
+
+interface LocalAllocator {
+  readonly locals: ValType[];
+  alloc(type: ValType): number;
+}
+
+function createLocalAllocator(): LocalAllocator {
+  const locals: ValType[] = [];
+  return {
+    locals,
+    alloc(type: ValType): number {
+      const idx = locals.length;
+      locals.push(type);
+      return idx;
+    },
+  };
+}
+
+/** Computes which registers & flags can be safely promoted to Wasm locals for the region. */
+function analyzePromotedSlots(
+  core: CpuCoreLayout,
+  blocks: readonly CpuBlock[],
+): {
+  readonly regLocals: ReadonlyMap<number, number>;
+  readonly flagLocals: ReadonlyMap<number, number>;
+} {
+  const touchedRegs = new Set<number>();
+  const touchedFlags = new Set<number>();
+
+  for (const block of blocks) {
+    const { tape, opCount } = block;
+    for (let i = 0; i < opCount; i++) {
+      const base = i * IR_STRIDE;
+      const op = tape[base]! as CpuOp;
+      if (op === CpuOp.READ_REG) touchedRegs.add(tape[base + 2]!);
+      else if (op === CpuOp.WRITE_REG) touchedRegs.add(tape[base + 1]!);
+      else if (op === CpuOp.READ_FLAG) touchedFlags.add(tape[base + 2]!);
+      else if (op === CpuOp.WRITE_FLAG) touchedFlags.add(tape[base + 1]!);
+    }
+    if (block.loopFold?.kind === 'affine') {
+      touchedRegs.add(block.loopFold.regIndex);
+    } else if (block.loopFold?.kind === 'memfill') {
+      touchedRegs.add(block.loopFold.cntRegIndex);
+      touchedRegs.add(block.loopFold.ptrRegIndex);
+      if (!block.loopFold.valueIsConst) touchedRegs.add(block.loopFold.valueRegIndex);
+    }
+  }
+
+  // Exclude registers that share storage with another touched alias in this region
+  const regByAliasBase = new Map<number, number[]>();
+  for (const r of touchedRegs) {
+    const reg = core.registers[r]!;
+    if (reg.constZero) continue;
+    const base = reg.aliasBaseIndex >= 0 ? reg.aliasBaseIndex : r;
+    let list = regByAliasBase.get(base);
+    if (list === undefined) {
+      list = [];
+      regByAliasBase.set(base, list);
+    }
+    list.push(r);
+  }
+
+  const regLocals = new Map<number, number>();
+  for (const group of regByAliasBase.values()) {
+    if (group.length === 1) {
+      regLocals.set(group[0]!, -1); // placeholder; assigned real local index below
+    }
+  }
+
+  const flagLocals = new Map<number, number>();
+  for (const f of touchedFlags) {
+    flagLocals.set(f, -1);
+  }
+
+  return { regLocals, flagLocals };
+}
+
+/**
+ * Compiles one or more connected CpuBlocks into a standalone WebAssembly.Module
+ * executing directly against the shared CpuArena memory.
+ */
+export function compileCpuBlocksToWasm(
+  layout: CpuArenaLayout,
+  coreIndex: number,
+  blocks: readonly CpuBlock[],
+  tier: 1 | 2,
+  cache?: CpuWasmArtifactCache,
+  mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
+): CpuCompiledArtifact | undefined {
+  const wasmApi = getWasmHostApi();
+  if (wasmApi === undefined || blocks.length === 0) return undefined;
+
+  const core = layout.cores[coreIndex]!;
+  let icKey = '0';
+  if (mmioProfiles !== undefined && mmioProfiles.size > 0) {
+    const parts: string[] = [];
+    for (const [k, p] of mmioProfiles) {
+      if (p.inline !== undefined) {
+        parts.push(
+          `${k}:${p.spaceIndex}:${p.addr >>> 0}:${p.width}:${p.isWrite ? 1 : 0}:${p.inline.tape.length}`,
+        );
+      }
+    }
+    if (parts.length > 0) {
+      parts.sort();
+      icKey = parts.join(';');
+    }
+  }
+  const cacheKey = `${tier}|${layout.signature}|c${coreIndex}|${blocks
+    .map((b) => `${b.entryPc.toString(16)}:${b.codeHash}:${b.opCount}`)
+    .join(',')}|ic=${icKey}`;
+
+  if (cache !== undefined) {
+    const cached = cache.get(cacheKey);
+    if (cached !== undefined) return cached;
+  }
+
+  const mod = new WasmModuleBuilder();
+  mod.importMemory('env', 'memory', layout.pageCount);
+
+  // Import fixed 7 runtime callbacks (tiny import section ~120B, deterministic indices 0..6)
+  const imports: ImportSlots = {
+    mmioRead32: mod.addImport(
+      'env',
+      'mmioRead32',
+      [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
+      [VAL_I32],
+    ),
+    mmioRead64: mod.addImport('env', 'mmioRead64', [VAL_I32, VAL_I32, VAL_I32], [VAL_I64]),
+    mmioWrite32: mod.addImport(
+      'env',
+      'mmioWrite32',
+      [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
+      [],
+    ),
+    mmioWrite64: mod.addImport('env', 'mmioWrite64', [VAL_I32, VAL_I32, VAL_I64, VAL_I32], []),
+    writePin: mod.addImport('env', 'writePin', [VAL_I32, VAL_I32, VAL_I32, VAL_I32], []),
+    trap: mod.addImport('env', 'trap', [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32], [VAL_I32]),
+    memFill: mod.addImport(
+      'env',
+      'memFill',
+      [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
+      [VAL_I32],
+    ),
+  };
+
+  const w = new ByteWriter(2048);
+  const alloc = createLocalAllocator();
+
+  // Fixed control locals
+  const lCyclesLeft = alloc.alloc(VAL_I32);
+  const lInsnCount = alloc.alloc(VAL_I32);
+  const lNextPc = alloc.alloc(VAL_I32);
+  const lExitReason = alloc.alloc(VAL_I32);
+  const lBlockIdx = alloc.alloc(VAL_I32);
+  const lPinExit = alloc.alloc(VAL_I32);
+  const lTmpA = alloc.alloc(VAL_I32);
+  const lTmpB = alloc.alloc(VAL_I32);
+  const lTmpAddr = alloc.alloc(VAL_I32);
+  const lTmpTlb = alloc.alloc(VAL_I32);
+  const lTmpI64 = alloc.alloc(VAL_I64);
+  const lTmpI64B = alloc.alloc(VAL_I64);
+
+  // Promoted architectural register & flag locals
+  const { regLocals: rawRegLocals, flagLocals: rawFlagLocals } = analyzePromotedSlots(core, blocks);
+  const regLocals = new Map<number, number>();
+  const flagLocals = new Map<number, number>();
+
+  for (const regIdx of rawRegLocals.keys()) {
+    const reg = core.registers[regIdx]!;
+    regLocals.set(regIdx, alloc.alloc(wasmTypeOfKind(reg.kind)));
+  }
+  for (const flagIdx of rawFlagLocals.keys()) {
+    flagLocals.set(flagIdx, alloc.alloc(VAL_I32));
+  }
+
+  // Shared value locals indexed per kind across blocks (reused across all blocks in region!)
+  let maxVals = 0;
+  for (const b of blocks) {
+    if (b.valCount > maxVals) maxVals = b.valCount;
+  }
+  // Track max val slots per block; allocate exact needed per valueId per block cleanly
+  const valLocalMap: number[][] = [];
+  // Reuse typed pool of locals across blocks to stay well below V8 local limits
+  const poolI32: number[] = [];
+  const poolI64: number[] = [];
+  const poolF32: number[] = [];
+  const poolF64: number[] = [];
+
+  for (const block of blocks) {
+    let n32 = 0;
+    let n64 = 0;
+    let nf32 = 0;
+    let nf64 = 0;
+    const map = new Array<number>(block.valCount).fill(-1);
+    for (let v = 0; v < block.valCount; v++) {
+      const k = block.valKinds[v]!;
+      if (k === VAL_KIND_I32) {
+        if (n32 >= poolI32.length) poolI32.push(alloc.alloc(VAL_I32));
+        map[v] = poolI32[n32++]!;
+      } else if (k === VAL_KIND_I64) {
+        if (n64 >= poolI64.length) poolI64.push(alloc.alloc(VAL_I64));
+        map[v] = poolI64[n64++]!;
+      } else if (k === VAL_KIND_F32) {
+        if (nf32 >= poolF32.length) poolF32.push(alloc.alloc(VAL_F32));
+        map[v] = poolF32[nf32++]!;
+      } else {
+        if (nf64 >= poolF64.length) poolF64.push(alloc.alloc(VAL_F64));
+        map[v] = poolF64[nf64++]!;
+      }
+    }
+    valLocalMap.push(map);
+  }
+
+  const ccb = core.ccbOffset;
+  const pcReg = core.registers[core.pcRegIndex]!;
+
+  // Helper: load promoted regs/flags from Arena
+  const emitLoadPromoted = () => {
+    for (const [regIdx, loc] of regLocals) {
+      const reg = core.registers[regIdx]!;
+      emitLoadFromArena(w, reg.type, reg.byteOffset);
+      emitLocalSet(w, loc);
+    }
+    for (const [flagIdx, loc] of flagLocals) {
+      const flag = core.flags[flagIdx]!;
+      w.i32Const(0);
+      w.i32Load8U(flag.byteOffset);
+      emitLocalSet(w, loc);
+    }
+  };
+
+  // Helper: spill promoted regs/flags back to Arena
+  const emitSpillPromoted = () => {
+    for (const [regIdx, loc] of regLocals) {
+      const reg = core.registers[regIdx]!;
+      emitStoreToArena(w, reg.type, reg.byteOffset, () => emitLocalGet(w, loc));
+    }
+    for (const [flagIdx, loc] of flagLocals) {
+      const flag = core.flags[flagIdx]!;
+      w.i32Const(0);
+      emitLocalGet(w, loc);
+      w.i32Store8(flag.byteOffset);
+    }
+  };
+
+  // Prologue: load CCB control & promoted regs
+  w.i32Const(0);
+  w.i32Load(ccb + CCB_CYCLES_LEFT_OFF);
+  emitLocalSet(w, lCyclesLeft);
+
+  w.i32Const(0);
+  emitLocalSet(w, lInsnCount);
+
+  w.i32Const(blocks[0]!.entryPc | 0);
+  emitLocalSet(w, lNextPc);
+
+  w.i32Const(CPU_EXIT_QUANTUM_END);
+  emitLocalSet(w, lExitReason);
+
+  w.i32Const(0);
+  emitLocalSet(w, lBlockIdx);
+
+  w.i32Const(0);
+  emitLocalSet(w, lPinExit);
+
+  emitLoadPromoted();
+
+  const blockIndexByPc = new Map<number, number>();
+  blocks.forEach((b, idx) => blockIndexByPc.set(b.entryPc >>> 0, idx));
+
+  const N = blocks.length;
+  // Outer structure:
+  // (block $exit
+  //   (loop $dispatch
+  //     (block $default
+  //       (block $b_{N-1} ... (block $b_0 (br_table 0..N-1 $default)) ... )
+  //     )
+  //     (br $exit)
+  //   )
+  // )
+  w.u8(OP_BLOCK);
+  w.u8(BLOCK_VOID); // $exit
+  w.u8(OP_LOOP);
+  w.u8(BLOCK_VOID); // $dispatch
+
+  if (N > 1) {
+    w.u8(OP_BLOCK);
+    w.u8(BLOCK_VOID); // $default
+    for (let k = N - 1; k >= 0; k--) {
+      w.u8(OP_BLOCK);
+      w.u8(BLOCK_VOID); // $b_k
+    }
+    emitLocalGet(w, lBlockIdx);
+    const targets: number[] = [];
+    for (let k = 0; k <= N; k++) targets.push(k);
+    w.brTable(targets.slice(0, N), N);
+    w.u8(OP_END); // end $b_0 -> body of block 0
+  }
+
+  for (let bIdx = 0; bIdx < N; bIdx++) {
+    const block = blocks[bIdx]!;
+    const vMap = valLocalMap[bIdx]!;
+    const depthToDispatch = N === 1 ? 0 : N - bIdx;
+    const depthToExit = N === 1 ? 1 : N - bIdx + 1;
+
+    emitBlockBody(
+      w,
+      layout,
+      core,
+      block,
+      bIdx,
+      blockIndexByPc,
+      vMap,
+      regLocals,
+      flagLocals,
+      imports,
+      {
+        lCyclesLeft,
+        lInsnCount,
+        lNextPc,
+        lExitReason,
+        lBlockIdx,
+        lPinExit,
+        lTmpA,
+        lTmpB,
+        lTmpAddr,
+        lTmpTlb,
+        lTmpI64,
+        lTmpI64B,
+      },
+      depthToDispatch,
+      depthToExit,
+      emitLoadPromoted,
+      emitSpillPromoted,
+      alloc,
+      mmioProfiles,
+    );
+
+    if (N > 1) {
+      w.u8(OP_END); // end $b_{bIdx+1} or $default
+    }
+  }
+
+  if (N > 1) {
+    // Fell into $default -> exit
+    w.u8(OP_BR);
+    w.u32(1); // $exit
+    w.u8(OP_END); // end $dispatch
+  } else {
+    w.u8(OP_END); // end $dispatch
+  }
+  w.u8(OP_END); // end $exit
+
+  // Epilogue: flush promoted regs, PC, cyclesLeft, insnCount, exitReason (unless TRAP already returned)
+  emitSpillPromoted();
+
+  emitStoreToArena(w, pcReg.type, pcReg.byteOffset, () => emitLocalGet(w, lNextPc));
+  w.i32Const(0);
+  emitLocalGet(w, lNextPc);
+  w.i32Store(ccb + CCB_PC_OFF);
+
+  w.i32Const(0);
+  emitLocalGet(w, lCyclesLeft);
+  w.i32Store(ccb + CCB_CYCLES_LEFT_OFF);
+
+  w.i32Const(0);
+  w.i32Const(0);
+  w.i64Load(ccb + CCB_INSN_COUNT_OFF);
+  emitLocalGet(w, lInsnCount);
+  w.u8(OP_I64_EXTEND_I32_U);
+  w.u8(OP_I64_ADD);
+  w.i64Store(ccb + CCB_INSN_COUNT_OFF);
+
+  w.i32Const(0);
+  emitLocalGet(w, lExitReason);
+  w.i32Store(ccb + CCB_EXIT_REASON_OFF);
+
+  emitLocalGet(w, lExitReason);
+  w.u8(OP_RETURN);
+
+  const runFuncIdx = mod.addFunction([], [VAL_I32], alloc.locals, w);
+  mod.exportFunction('run', runFuncIdx);
+
+  const bytes = mod.finish();
+  if (bytes.byteLength > CPU_WASM_MODULE_BUDGET) {
+    return undefined;
+  }
+
+  const compiled: CpuCompiledArtifact = {
+    module: new wasmApi.Module(bytes),
+    wasmBytes: bytes.byteLength,
+    blockCount: blocks.length,
+    tier,
+  };
+  cache?.set(cacheKey, compiled);
+  return compiled;
+}
+
+export function instantiateCpuArtifact(
+  artifact: CpuCompiledArtifact,
+  memory: WasmMemoryHandle,
+  callbacks: CpuRuntimeCallbacks,
+): CpuCompiledInstance {
+  const wasmApi = getWasmHostApi();
+  if (wasmApi === undefined) {
+    throw new Error('WebAssembly is unavailable in this environment');
+  }
+  const inst: WasmInstanceHandle = new wasmApi.Instance(artifact.module, {
+    env: {
+      memory,
+      mmioRead32: callbacks.mmioRead32,
+      mmioRead64: callbacks.mmioRead64 as unknown as (...args: number[]) => number | void,
+      mmioWrite32: callbacks.mmioWrite32,
+      mmioWrite64: callbacks.mmioWrite64 as unknown as (...args: number[]) => number | void,
+      writePin: callbacks.writePinDrive,
+      trap: callbacks.trap,
+      memFill: callbacks.memFill,
+    },
+  });
+  return {
+    run: inst.exports.run as () => number,
+    wasmBytes: artifact.wasmBytes,
+    blockCount: artifact.blockCount,
+    tier: artifact.tier,
+  };
+}
+
+interface ScratchLocals {
+  readonly lCyclesLeft: number;
+  readonly lInsnCount: number;
+  readonly lNextPc: number;
+  readonly lExitReason: number;
+  readonly lBlockIdx: number;
+  readonly lPinExit: number;
+  readonly lTmpA: number;
+  readonly lTmpB: number;
+  readonly lTmpAddr: number;
+  readonly lTmpTlb: number;
+  readonly lTmpI64: number;
+  readonly lTmpI64B: number;
+}
+
+function emitBlockBody(
+  w: ByteWriter,
+  layout: CpuArenaLayout,
+  core: CpuCoreLayout,
+  block: CpuBlock,
+  _blockIdx: number,
+  blockIndexByPc: ReadonlyMap<number, number>,
+  vMap: readonly number[],
+  regLocals: ReadonlyMap<number, number>,
+  flagLocals: ReadonlyMap<number, number>,
+  imports: ImportSlots,
+  L: ScratchLocals,
+  depthToDispatch: number,
+  depthToExit: number,
+  emitLoadPromoted: () => void,
+  emitSpillPromoted: () => void,
+  alloc: LocalAllocator,
+  mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
+): void {
+  const ccb = core.ccbOffset;
+
+  // 1. Optional closed-form loop fold prologue
+  if (block.loopFold !== undefined) {
+    emitLoopFoldPrologue(w, layout, core, block.loopFold, regLocals, imports, L);
+  }
+
+  // 2. Quantum check: if (cyclesLeft < block.totalCycles) exit(QUANTUM_END)
+  emitLocalGet(w, L.lCyclesLeft);
+  w.i32Const(block.totalCycles);
+  w.u8(OP_I32_LT_S);
+  w.u8(OP_IF);
+  w.u8(BLOCK_VOID);
+  w.i32Const(block.entryPc | 0);
+  emitLocalSet(w, L.lNextPc);
+  w.i32Const(CPU_EXIT_QUANTUM_END);
+  emitLocalSet(w, L.lExitReason);
+  w.u8(OP_BR);
+  w.u32(depthToExit + 1);
+  w.u8(OP_END);
+
+  emitLocalGet(w, L.lCyclesLeft);
+  w.i32Const(block.totalCycles);
+  w.u8(OP_I32_SUB);
+  emitLocalSet(w, L.lCyclesLeft);
+
+  let insnPc = block.entryPc;
+  let insnCycles = block.totalCycles;
+  let insnCycleOff = 0;
+  let pendingExitDepth = 0; // tracks IF nesting depth inside this block!
+  let sawExternalMmio = false;
+
+  const emitRefund = (afterThisInsn: boolean) => {
+    const consumed = afterThisInsn ? insnCycleOff + insnCycles : insnCycleOff;
+    const refund = block.totalCycles - consumed;
+    if (refund !== 0) {
+      emitLocalGet(w, L.lCyclesLeft);
+      w.i32Const(refund);
+      w.u8(OP_I32_ADD);
+      emitLocalSet(w, L.lCyclesLeft);
+    }
+  };
+
+  const emitJumpToPc = (pc: number, exitIfNoPin: boolean) => {
+    const targetIdx = blockIndexByPc.get(pc >>> 0);
+    // If a pin write flagged exit, always exit cleanly at the boundary
+    emitLocalGet(w, L.lPinExit);
+    w.u8(OP_IF);
+    w.u8(BLOCK_VOID);
+    w.i32Const(pc | 0);
+    emitLocalSet(w, L.lNextPc);
+    w.i32Const(CPU_EXIT_PIN_FLUSH);
+    emitLocalSet(w, L.lExitReason);
+    w.u8(OP_BR);
+    w.u32(depthToExit + pendingExitDepth + 1);
+    w.u8(OP_END);
+
+    if (sawExternalMmio) {
+      // Check if MMIO mutated attentionMask or runState
+      w.i32Const(0);
+      w.i32Load(ccb + CCB_ATTENTION_OFF);
+      w.i32Const(0);
+      w.i32Load(ccb + CCB_RUN_STATE_OFF);
+      w.u8(OP_I32_OR);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+      w.i32Const(pc | 0);
+      emitLocalSet(w, L.lNextPc);
+      w.i32Const(CPU_EXIT_ATTENTION);
+      emitLocalSet(w, L.lExitReason);
+      w.u8(OP_BR);
+      w.u32(depthToExit + pendingExitDepth + 1);
+      w.u8(OP_END);
+    }
+
+    if (targetIdx !== undefined && !exitIfNoPin) {
+      w.i32Const(targetIdx);
+      emitLocalSet(w, L.lBlockIdx);
+      w.u8(OP_BR);
+      w.u32(depthToDispatch + pendingExitDepth);
+    } else {
+      w.i32Const(pc | 0);
+      emitLocalSet(w, L.lNextPc);
+      w.i32Const(CPU_EXIT_QUANTUM_END);
+      emitLocalSet(w, L.lExitReason);
+      w.u8(OP_BR);
+      w.u32(depthToExit + pendingExitDepth);
+    }
+  };
+
+  const { tape, opCount, f64Pool } = block;
+
+  for (let i = 0; i < opCount; i++) {
+    const base = i * IR_STRIDE;
+    const op = tape[base]! as CpuOp;
+    const r = tape[base + 1]!;
+    const a = tape[base + 2]!;
+    const b = tape[base + 3]!;
+    const c = tape[base + 4]!;
+
+    switch (op) {
+      case CpuOp.NOP:
+        break;
+      case CpuOp.INSN_MARK:
+        if (i > 0) {
+          // If prior instruction wrote a live connected pin, stop right at this instruction boundary
+          emitLocalGet(w, L.lPinExit);
+          w.u8(OP_IF);
+          w.u8(BLOCK_VOID);
+          emitRefund(true);
+          w.i32Const(r | 0);
+          emitLocalSet(w, L.lNextPc);
+          w.i32Const(CPU_EXIT_PIN_FLUSH);
+          emitLocalSet(w, L.lExitReason);
+          w.u8(OP_BR);
+          w.u32(depthToExit + pendingExitDepth + 1);
+          w.u8(OP_END);
+        }
+        insnPc = r >>> 0;
+        insnCycles = b;
+        insnCycleOff = c;
+        emitLocalGet(w, L.lInsnCount);
+        w.i32Const(1);
+        w.u8(OP_I32_ADD);
+        emitLocalSet(w, L.lInsnCount);
+        break;
+
+      case CpuOp.CONST_I32:
+        w.i32Const(a);
+        emitLocalSet(w, vMap[r]!);
+        break;
+      case CpuOp.CONST_I64:
+        w.i64Const((BigInt(b) << 32n) | BigInt(a >>> 0));
+        emitLocalSet(w, vMap[r]!);
+        break;
+      case CpuOp.CONST_F32:
+        w.i32Const(a);
+        w.u8(OP_F32_REINTERPRET_I32);
+        emitLocalSet(w, vMap[r]!);
+        break;
+      case CpuOp.CONST_F64:
+        w.f64Const(f64Pool[a]!);
+        emitLocalSet(w, vMap[r]!);
+        break;
+
+      case CpuOp.READ_REG: {
+        const loc = regLocals.get(a);
+        if (loc !== undefined) {
+          emitLocalGet(w, loc);
+        } else {
+          const reg = core.registers[a]!;
+          if (reg.constZero) {
+            if (reg.kind === 'i32') w.i32Const(0);
+            else if (reg.kind === 'i64') w.i64Const(0n);
+            else if (reg.kind === 'f32') w.f32Const(0);
+            else w.f64Const(0);
+          } else {
+            emitLoadFromArena(w, reg.type, reg.byteOffset);
+          }
+        }
+        emitLocalSet(w, vMap[r]!);
+        break;
+      }
+      case CpuOp.WRITE_REG: {
+        const reg = core.registers[r]!;
+        if (reg.constZero) break;
+        const loc = regLocals.get(r);
+        if (loc !== undefined) {
+          emitLocalGet(w, vMap[a]!);
+          if (reg.type === 'u8') {
+            w.i32Const(0xff);
+            w.u8(OP_I32_AND);
+          } else if (reg.type === 'u16') {
+            w.i32Const(0xffff);
+            w.u8(OP_I32_AND);
+          }
+          emitLocalSet(w, loc);
+        } else {
+          emitStoreToArena(w, reg.type, reg.byteOffset, () => emitLocalGet(w, vMap[a]!));
+        }
+        break;
+      }
+      case CpuOp.READ_FLAG: {
+        const loc = flagLocals.get(a);
+        if (loc !== undefined) {
+          emitLocalGet(w, loc);
+        } else {
+          w.i32Const(0);
+          w.i32Load8U(core.flags[a]!.byteOffset);
+        }
+        emitLocalSet(w, vMap[r]!);
+        break;
+      }
+      case CpuOp.WRITE_FLAG: {
+        const loc = flagLocals.get(r);
+        emitLocalGet(w, vMap[a]!);
+        w.i32Const(0);
+        w.u8(OP_I32_NE);
+        if (loc !== undefined) {
+          emitLocalSet(w, loc);
+        } else {
+          emitLocalSet(w, L.lTmpA);
+          w.i32Const(0);
+          emitLocalGet(w, L.lTmpA);
+          w.i32Store8(core.flags[r]!.byteOffset);
+        }
+        break;
+      }
+
+      // Integer / Float ALU, comparisons, conversions, COPY, SELECT
+      case CpuOp.ADD_I32:
+      case CpuOp.SUB_I32:
+      case CpuOp.MUL_I32:
+      case CpuOp.AND_I32:
+      case CpuOp.OR_I32:
+      case CpuOp.XOR_I32:
+      case CpuOp.SHL_I32:
+      case CpuOp.SHRU_I32:
+      case CpuOp.SHRS_I32:
+      case CpuOp.ROTL_I32:
+      case CpuOp.ROTR_I32:
+      case CpuOp.EQ_I32:
+      case CpuOp.NE_I32:
+      case CpuOp.LTS_I32:
+      case CpuOp.LTU_I32:
+      case CpuOp.GTS_I32:
+      case CpuOp.GTU_I32:
+      case CpuOp.LES_I32:
+      case CpuOp.LEU_I32:
+      case CpuOp.GES_I32:
+      case CpuOp.GEU_I32:
+      case CpuOp.SDIV_I32:
+      case CpuOp.SREM_I32:
+      case CpuOp.UDIV_I32:
+      case CpuOp.UREM_I32:
+      case CpuOp.IMULH_I32:
+      case CpuOp.UMULH_I32:
+      case CpuOp.CLZ_I32:
+      case CpuOp.CTZ_I32:
+      case CpuOp.POPCNT_I32:
+      case CpuOp.ZEXT8_I32:
+      case CpuOp.ZEXT16_I32:
+      case CpuOp.SEXT8_I32:
+      case CpuOp.SEXT16_I32:
+      case CpuOp.EQZ_I32:
+      case CpuOp.PARITY8:
+      case CpuOp.UADD_CARRY_I32:
+      case CpuOp.SADD_OVF_I32:
+      case CpuOp.USUB_BORROW_I32:
+      case CpuOp.SSUB_OVF_I32:
+      case CpuOp.ADD_I64:
+      case CpuOp.SUB_I64:
+      case CpuOp.MUL_I64:
+      case CpuOp.AND_I64:
+      case CpuOp.OR_I64:
+      case CpuOp.XOR_I64:
+      case CpuOp.SHL_I64:
+      case CpuOp.SHRU_I64:
+      case CpuOp.SHRS_I64:
+      case CpuOp.ROTL_I64:
+      case CpuOp.ROTR_I64:
+      case CpuOp.EQ_I64:
+      case CpuOp.NE_I64:
+      case CpuOp.LTS_I64:
+      case CpuOp.LTU_I64:
+      case CpuOp.GTS_I64:
+      case CpuOp.GTU_I64:
+      case CpuOp.LES_I64:
+      case CpuOp.LEU_I64:
+      case CpuOp.GES_I64:
+      case CpuOp.GEU_I64:
+      case CpuOp.SDIV_I64:
+      case CpuOp.SREM_I64:
+      case CpuOp.UDIV_I64:
+      case CpuOp.UREM_I64:
+      case CpuOp.CLZ_I64:
+      case CpuOp.CTZ_I64:
+      case CpuOp.POPCNT_I64:
+      case CpuOp.EQZ_I64:
+      case CpuOp.ADD_F32:
+      case CpuOp.SUB_F32:
+      case CpuOp.MUL_F32:
+      case CpuOp.DIV_F32:
+      case CpuOp.MIN_F32:
+      case CpuOp.MAX_F32:
+      case CpuOp.EQ_F32:
+      case CpuOp.NE_F32:
+      case CpuOp.LT_F32:
+      case CpuOp.GT_F32:
+      case CpuOp.LE_F32:
+      case CpuOp.GE_F32:
+      case CpuOp.FMA_F32:
+      case CpuOp.SQRT_F32:
+      case CpuOp.ABS_F32:
+      case CpuOp.NEG_F32:
+      case CpuOp.FLOOR_F32:
+      case CpuOp.CEIL_F32:
+      case CpuOp.TRUNC_F32:
+      case CpuOp.NEAREST_F32:
+      case CpuOp.ADD_F64:
+      case CpuOp.SUB_F64:
+      case CpuOp.MUL_F64:
+      case CpuOp.DIV_F64:
+      case CpuOp.MIN_F64:
+      case CpuOp.MAX_F64:
+      case CpuOp.EQ_F64:
+      case CpuOp.NE_F64:
+      case CpuOp.LT_F64:
+      case CpuOp.GT_F64:
+      case CpuOp.LE_F64:
+      case CpuOp.GE_F64:
+      case CpuOp.FMA_F64:
+      case CpuOp.SQRT_F64:
+      case CpuOp.ABS_F64:
+      case CpuOp.NEG_F64:
+      case CpuOp.FLOOR_F64:
+      case CpuOp.CEIL_F64:
+      case CpuOp.TRUNC_F64:
+      case CpuOp.NEAREST_F64:
+      case CpuOp.WRAP_I64_TO_I32:
+      case CpuOp.EXTEND_I32S_TO_I64:
+      case CpuOp.EXTEND_I32U_TO_I64:
+      case CpuOp.PROMOTE_F32_TO_F64:
+      case CpuOp.DEMOTE_F64_TO_F32:
+      case CpuOp.CONVERT_I32S_TO_F32:
+      case CpuOp.CONVERT_I32U_TO_F32:
+      case CpuOp.CONVERT_I32S_TO_F64:
+      case CpuOp.CONVERT_I32U_TO_F64:
+      case CpuOp.CONVERT_I64S_TO_F32:
+      case CpuOp.CONVERT_I64U_TO_F32:
+      case CpuOp.CONVERT_I64S_TO_F64:
+      case CpuOp.CONVERT_I64U_TO_F64:
+      case CpuOp.BITCAST_I32_TO_F32:
+      case CpuOp.BITCAST_F32_TO_I32:
+      case CpuOp.BITCAST_I64_TO_F64:
+      case CpuOp.BITCAST_F64_TO_I64:
+      case CpuOp.TRUNC_F32_TO_I32S:
+      case CpuOp.TRUNC_F32_TO_I32U:
+      case CpuOp.TRUNC_F64_TO_I32S:
+      case CpuOp.TRUNC_F64_TO_I32U:
+      case CpuOp.TRUNC_F32_TO_I64S:
+      case CpuOp.TRUNC_F32_TO_I64U:
+      case CpuOp.TRUNC_F64_TO_I64S:
+      case CpuOp.TRUNC_F64_TO_I64U:
+      case CpuOp.SELECT:
+      case CpuOp.COPY:
+        emitPureCpuOp(w, op, r, a, b, c, vMap, L);
+        break;
+
+      case CpuOp.IF:
+        emitLocalGet(w, vMap[a]!);
+        w.u8(OP_IF);
+        w.u8(BLOCK_VOID);
+        pendingExitDepth++;
+        break;
+      case CpuOp.ELSE:
+        w.u8(OP_ELSE);
+        break;
+      case CpuOp.END_IF:
+        w.u8(OP_END);
+        pendingExitDepth--;
+        break;
+
+      case CpuOp.LOAD: {
+        const space = layout.spaces[b]!;
+        const width = unpackMemWidth(c);
+        const signed = unpackMemSigned(c);
+        const bigEndian = unpackMemBigEndian(c);
+        if (!space.directMode) sawExternalMmio = true;
+        emitSpaceLoad(
+          w,
+          layout,
+          core,
+          space,
+          width,
+          signed,
+          bigEndian,
+          vMap[a]!,
+          vMap[r]!,
+          insnCycleOff,
+          insnCycles,
+          block.totalCycles,
+          imports,
+          L,
+          alloc,
+          mmioProfiles,
+        );
+        break;
+      }
+      case CpuOp.STORE: {
+        const space = layout.spaces[r]!;
+        const width = unpackMemWidth(c);
+        const bigEndian = unpackMemBigEndian(c);
+        if (!space.directMode || !space.directWritable || space.directExecutable) {
+          sawExternalMmio = true;
+        }
+        emitSpaceStore(
+          w,
+          layout,
+          core,
+          space,
+          width,
+          bigEndian,
+          vMap[a]!,
+          vMap[b]!,
+          insnCycleOff,
+          insnCycles,
+          block.totalCycles,
+          imports,
+          L,
+          alloc,
+          mmioProfiles,
+        );
+        break;
+      }
+      case CpuOp.LOAD_LINK: {
+        const space = layout.spaces[b]!;
+        const width = unpackMemWidth(c);
+        const signed = unpackMemSigned(c);
+        const bigEndian = unpackMemBigEndian(c);
+        if (!space.directMode) sawExternalMmio = true;
+        emitSpaceLoad(
+          w,
+          layout,
+          core,
+          space,
+          width,
+          signed,
+          bigEndian,
+          vMap[a]!,
+          vMap[r]!,
+          insnCycleOff,
+          insnCycles,
+          block.totalCycles,
+          imports,
+          L,
+          alloc,
+          mmioProfiles,
+        );
+        w.i32Const(0);
+        emitLocalGet(w, vMap[a]!);
+        if (space.addressMask !== 0xffff_ffff) {
+          w.i32Const(space.addressMask);
+          w.u8(OP_I32_AND);
+        }
+        w.u8(OP_I64_EXTEND_I32_U);
+        w.i64Const(BigInt(space.index) << 32n);
+        w.u8(OP_I64_OR);
+        w.i64Store(ccb + 0x30);
+        w.i32Const(0);
+        w.i32Const(1);
+        w.i32Store(ccb + 0x3c);
+        break;
+      }
+      case CpuOp.STORE_COND: {
+        const spaceIdx = (c >>> 4) & 0xff;
+        const flags = c & 0xf;
+        const space = layout.spaces[spaceIdx]!;
+        const width = unpackMemWidth(flags);
+        const bigEndian = unpackMemBigEndian(flags);
+        if (!space.directMode || !space.directWritable || space.directExecutable) {
+          sawExternalMmio = true;
+        }
+        w.i32Const(0);
+        w.i32Load(ccb + 0x3c);
+        w.i32Const(1);
+        w.u8(OP_I32_EQ);
+        w.i32Const(0);
+        w.i64Load(ccb + 0x30);
+        emitLocalGet(w, vMap[a]!);
+        if (space.addressMask !== 0xffff_ffff) {
+          w.i32Const(space.addressMask);
+          w.u8(OP_I32_AND);
+        }
+        w.u8(OP_I64_EXTEND_I32_U);
+        w.i64Const(BigInt(space.index) << 32n);
+        w.u8(OP_I64_OR);
+        w.u8(OP_I64_EQ);
+        w.u8(OP_I32_AND);
+        w.u8(OP_IF);
+        w.u8(VAL_I32);
+        emitSpaceStore(
+          w,
+          layout,
+          core,
+          space,
+          width,
+          bigEndian,
+          vMap[a]!,
+          vMap[b]!,
+          insnCycleOff,
+          insnCycles,
+          block.totalCycles,
+          imports,
+          L,
+          alloc,
+          mmioProfiles,
+        );
+        w.i32Const(0);
+        w.i32Const(0);
+        w.i32Store(ccb + 0x3c);
+        w.i32Const(1);
+        w.u8(OP_ELSE);
+        w.i32Const(0);
+        w.u8(OP_END);
+        emitLocalSet(w, vMap[r]!);
+        break;
+      }
+      case CpuOp.ATOMIC_CMPSWAP: {
+        const replId = c >>> 12;
+        const spaceIdx = (c >>> 4) & 0xff;
+        const flags = c & 0xf;
+        const space = layout.spaces[spaceIdx]!;
+        const width = unpackMemWidth(flags);
+        const bigEndian = unpackMemBigEndian(flags);
+        if (!space.directMode) sawExternalMmio = true;
+        emitSpaceLoad(
+          w,
+          layout,
+          core,
+          space,
+          width,
+          false,
+          bigEndian,
+          vMap[a]!,
+          vMap[r]!,
+          insnCycleOff,
+          insnCycles,
+          block.totalCycles,
+          imports,
+          L,
+          alloc,
+          mmioProfiles,
+        );
+        emitLocalGet(w, vMap[r]!);
+        emitLocalGet(w, vMap[b]!);
+        w.u8(width === 8 ? OP_I64_EQ : OP_I32_EQ);
+        w.u8(OP_IF);
+        w.u8(BLOCK_VOID);
+        emitSpaceStore(
+          w,
+          layout,
+          core,
+          space,
+          width,
+          bigEndian,
+          vMap[a]!,
+          vMap[replId]!,
+          insnCycleOff,
+          insnCycles,
+          block.totalCycles,
+          imports,
+          L,
+          alloc,
+          mmioProfiles,
+        );
+        w.u8(OP_END);
+        break;
+      }
+
+      case CpuOp.READ_PIN: {
+        const pin = layout.pins[a]!;
+        w.i32Const(0);
+        w.i32Load(pin.arenaOffset + PIN_CONNECTED_AND_LEVEL_OFF);
+        w.i32Const(3);
+        w.u8(OP_I32_AND);
+        emitLocalTee(w, L.lTmpA);
+        w.i32Const(2);
+        w.u8(OP_I32_LT_U);
+        w.u8(OP_IF);
+        w.u8(VAL_I32);
+        emitLocalGet(w, L.lTmpA);
+        w.u8(OP_ELSE);
+        w.i32Const(-1);
+        w.u8(OP_END);
+        emitLocalSet(w, vMap[r]!);
+        break;
+      }
+      case CpuOp.WRITE_PIN: {
+        const pin = layout.pins[r]!;
+        // Normalize level: <0 => -1, !=0 => 1, 0 => 0
+        emitLocalGet(w, vMap[a]!);
+        w.i32Const(0);
+        w.u8(OP_I32_LT_S);
+        w.u8(OP_IF);
+        w.u8(VAL_I32);
+        w.i32Const(-1);
+        w.u8(OP_ELSE);
+        emitLocalGet(w, vMap[a]!);
+        w.i32Const(0);
+        w.u8(OP_I32_NE);
+        w.u8(OP_END);
+        emitLocalSet(w, L.lTmpA); // normLvl (-1, 0, 1)
+
+        // driveCode = normLvl < 0 ? -1 : (normLvl << 30) | (b & 0x3FFFFFFF)
+        emitLocalGet(w, L.lTmpA);
+        w.i32Const(0);
+        w.u8(OP_I32_LT_S);
+        w.u8(OP_IF);
+        w.u8(VAL_I32);
+        w.i32Const(-1);
+        w.u8(OP_ELSE);
+        emitLocalGet(w, L.lTmpA);
+        w.i32Const(30);
+        w.u8(OP_I32_SHL);
+        w.i32Const(b & 0x3fff_ffff);
+        w.u8(OP_I32_OR);
+        w.u8(OP_END);
+        emitLocalSet(w, L.lTmpB); // driveCode
+
+        // Compare against cached driveCode in Arena
+        w.i32Const(0);
+        w.i32Load(pin.arenaOffset + PIN_DRIVE_CODE_OFF);
+        emitLocalGet(w, L.lTmpB);
+        w.u8(OP_I32_NE);
+        w.u8(OP_IF);
+        w.u8(BLOCK_VOID);
+        w.i32Const(0);
+        emitLocalGet(w, L.lTmpB);
+        w.i32Store(pin.arenaOffset + PIN_DRIVE_CODE_OFF);
+        // Check bit 31 (connected)
+        w.i32Const(0);
+        w.i32Load(pin.arenaOffset + PIN_CONNECTED_AND_LEVEL_OFF);
+        w.i32Const(0x8000_0000 | 0);
+        w.u8(OP_I32_AND);
+        w.u8(OP_IF);
+        w.u8(BLOCK_VOID);
+        w.i32Const(pin.index);
+        emitLocalGet(w, L.lTmpA);
+        w.i32Const(b);
+        w.i32Const(insnCycleOff + insnCycles);
+        w.u8(OP_CALL);
+        w.u32(imports.writePin);
+        w.i32Const(1);
+        emitLocalSet(w, L.lPinExit);
+        w.u8(OP_END);
+        w.u8(OP_END);
+        break;
+      }
+      case CpuOp.NOW_PS: {
+        // endPs - (cyclesLeft + (totalCycles - a)) * cyclePs
+        w.i32Const(0);
+        w.i64Load(ccb + CCB_BURST_END_PS_OFF);
+        emitLocalGet(w, L.lCyclesLeft);
+        w.i32Const(block.totalCycles - a);
+        w.u8(OP_I32_ADD);
+        w.u8(OP_I64_EXTEND_I32_S);
+        w.i32Const(0);
+        w.i32Load(ccb + CCB_CYCLE_PS_OFF);
+        w.u8(OP_I64_EXTEND_I32_U);
+        w.u8(OP_I64_MUL);
+        w.u8(OP_I64_SUB);
+        emitLocalSet(w, vMap[r]!);
+        break;
+      }
+
+      case CpuOp.FALLTHROUGH:
+      case CpuOp.BRANCH:
+        emitJumpToPc(a >>> 0, false);
+        break;
+      case CpuOp.COND_BRANCH:
+        emitLocalGet(w, vMap[a]!);
+        w.u8(OP_IF);
+        w.u8(BLOCK_VOID);
+        pendingExitDepth++;
+        emitJumpToPc(b >>> 0, false);
+        w.u8(OP_ELSE);
+        emitJumpToPc(c >>> 0, false);
+        w.u8(OP_END);
+        pendingExitDepth--;
+        break;
+      case CpuOp.JUMP: {
+        emitLocalGet(w, vMap[a]!);
+        emitLocalSet(w, L.lNextPc);
+        emitLocalGet(w, L.lPinExit);
+        w.u8(OP_IF);
+        w.u8(BLOCK_VOID);
+        w.i32Const(CPU_EXIT_PIN_FLUSH);
+        emitLocalSet(w, L.lExitReason);
+        w.u8(OP_BR);
+        w.u32(depthToExit + pendingExitDepth + 1);
+        w.u8(OP_END);
+        if (sawExternalMmio) {
+          w.i32Const(0);
+          w.i32Load(ccb + CCB_ATTENTION_OFF);
+          w.i32Const(0);
+          w.i32Load(ccb + CCB_RUN_STATE_OFF);
+          w.u8(OP_I32_OR);
+          w.u8(OP_IF);
+          w.u8(BLOCK_VOID);
+          w.i32Const(CPU_EXIT_ATTENTION);
+          emitLocalSet(w, L.lExitReason);
+          w.u8(OP_BR);
+          w.u32(depthToExit + pendingExitDepth + 1);
+          w.u8(OP_END);
+        }
+        // Intra-region fast jump check for hot call/return targets
+        if (blockIndexByPc.size > 1 && blockIndexByPc.size <= 16) {
+          for (const [pcKey, tIdx] of blockIndexByPc) {
+            emitLocalGet(w, L.lNextPc);
+            w.i32Const(pcKey | 0);
+            w.u8(OP_I32_EQ);
+            w.u8(OP_IF);
+            w.u8(BLOCK_VOID);
+            w.i32Const(tIdx);
+            emitLocalSet(w, L.lBlockIdx);
+            w.u8(OP_BR);
+            w.u32(depthToDispatch + pendingExitDepth + 1);
+            w.u8(OP_END);
+          }
+        }
+        w.i32Const(CPU_EXIT_QUANTUM_END);
+        emitLocalSet(w, L.lExitReason);
+        w.u8(OP_BR);
+        w.u32(depthToExit + pendingExitDepth);
+        break;
+      }
+      case CpuOp.SLEEP:
+        w.i32Const(0);
+        w.i32Const(CPU_RUN_SLEEP);
+        w.i32Store(ccb + CCB_RUN_STATE_OFF);
+        w.i32Const((r !== 0 ? a : insnPc) | 0);
+        emitLocalSet(w, L.lNextPc);
+        w.i32Const(CPU_EXIT_SLEEP);
+        emitLocalSet(w, L.lExitReason);
+        w.u8(OP_BR);
+        w.u32(depthToExit + pendingExitDepth);
+        break;
+      case CpuOp.HALT:
+        w.i32Const(0);
+        w.i32Const(CPU_RUN_HALT);
+        w.i32Store(ccb + CCB_RUN_STATE_OFF);
+        w.i32Const((r !== 0 ? a : insnPc) | 0);
+        emitLocalSet(w, L.lNextPc);
+        w.i32Const(CPU_EXIT_HALT);
+        emitLocalSet(w, L.lExitReason);
+        w.u8(OP_BR);
+        w.u32(depthToExit + pendingExitDepth);
+        break;
+      case CpuOp.TRAP: {
+        emitSpillPromoted();
+        emitRefund(true);
+        w.i32Const(0);
+        w.i32Const(a | 0);
+        w.i32Store(ccb + CCB_TRAP_ID_OFF);
+        w.i32Const(0);
+        if (b >= 0) emitLocalGet(w, vMap[b]!);
+        else w.i32Const(0);
+        w.i32Store(ccb + CCB_TRAP_ARG0_OFF);
+        w.i32Const(0);
+        if (c >= 0) emitLocalGet(w, vMap[c]!);
+        else w.i32Const(0);
+        w.i32Store(ccb + CCB_TRAP_ARG1_OFF);
+        w.i32Const(0);
+        w.i32Const(insnPc | 0);
+        w.i32Store(ccb + CCB_TRAP_PC_OFF);
+
+        w.i32Const(a | 0);
+        if (b >= 0) emitLocalGet(w, vMap[b]!);
+        else w.i32Const(0);
+        if (c >= 0) emitLocalGet(w, vMap[c]!);
+        else w.i32Const(0);
+        w.i32Const(insnPc | 0);
+        w.i32Const(insnCycleOff + insnCycles);
+        w.u8(OP_CALL);
+        w.u32(imports.trap);
+        emitLocalSet(w, L.lTmpA); // extra cycles
+
+        // cyclesLeft -= extra
+        emitLocalGet(w, L.lCyclesLeft);
+        emitLocalGet(w, L.lTmpA);
+        w.u8(OP_I32_SUB);
+        emitLocalSet(w, L.lCyclesLeft);
+
+        // Return directly without re-spilling promoted locals so onTrap edits persist
+        const pcReg = core.registers[core.pcRegIndex]!;
+        w.i32Const(0);
+        emitLoadFromArena(w, pcReg.type, pcReg.byteOffset);
+        w.i32Store(ccb + CCB_PC_OFF);
+
+        w.i32Const(0);
+        emitLocalGet(w, L.lCyclesLeft);
+        w.i32Store(ccb + CCB_CYCLES_LEFT_OFF);
+
+        w.i32Const(0);
+        w.i32Const(0);
+        w.i64Load(ccb + CCB_INSN_COUNT_OFF);
+        emitLocalGet(w, L.lInsnCount);
+        w.u8(OP_I64_EXTEND_I32_U);
+        w.u8(OP_I64_ADD);
+        w.i64Store(ccb + CCB_INSN_COUNT_OFF);
+
+        w.i32Const(0);
+        w.i32Const(CPU_EXIT_TRAP);
+        w.i32Store(ccb + CCB_EXIT_REASON_OFF);
+
+        w.i32Const(CPU_EXIT_TRAP);
+        w.u8(OP_RETURN);
+        break;
+      }
+      default:
+        throw new Error(`Unsupported CpuOp in Wasm compiler: ${op}`);
+    }
+  }
+  void emitLoadPromoted;
+}
+
+function emitPureCpuOp(
+  w: ByteWriter,
+  op: CpuOp,
+  r: number,
+  a: number,
+  b: number,
+  c: number,
+  vMap: readonly number[],
+  L: ScratchLocals,
+): void {
+  switch (op) {
+    case CpuOp.ADD_I32:
+    case CpuOp.SUB_I32:
+    case CpuOp.MUL_I32:
+    case CpuOp.AND_I32:
+    case CpuOp.OR_I32:
+    case CpuOp.XOR_I32:
+    case CpuOp.SHL_I32:
+    case CpuOp.SHRU_I32:
+    case CpuOp.SHRS_I32:
+    case CpuOp.ROTL_I32:
+    case CpuOp.ROTR_I32:
+    case CpuOp.EQ_I32:
+    case CpuOp.NE_I32:
+    case CpuOp.LTS_I32:
+    case CpuOp.LTU_I32:
+    case CpuOp.GTS_I32:
+    case CpuOp.GTU_I32:
+    case CpuOp.LES_I32:
+    case CpuOp.LEU_I32:
+    case CpuOp.GES_I32:
+    case CpuOp.GEU_I32:
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(mapBinaryI32Opcode(op));
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.SDIV_I32:
+    case CpuOp.SREM_I32:
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_I32_EQZ);
+      w.u8(OP_IF);
+      w.u8(VAL_I32);
+      w.i32Const(0);
+      w.u8(OP_ELSE);
+      emitLocalGet(w, vMap[a]!);
+      w.i32Const(-2147483648);
+      w.u8(OP_I32_EQ);
+      emitLocalGet(w, vMap[b]!);
+      w.i32Const(-1);
+      w.u8(OP_I32_EQ);
+      w.u8(OP_I32_AND);
+      w.u8(OP_IF);
+      w.u8(VAL_I32);
+      w.i32Const(op === CpuOp.SDIV_I32 ? -2147483648 : 0);
+      w.u8(OP_ELSE);
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(op === CpuOp.SDIV_I32 ? OP_I32_DIV_S : OP_I32_REM_S);
+      w.u8(OP_END);
+      w.u8(OP_END);
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.UDIV_I32:
+    case CpuOp.UREM_I32:
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_I32_EQZ);
+      w.u8(OP_IF);
+      w.u8(VAL_I32);
+      w.i32Const(0);
+      w.u8(OP_ELSE);
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(op === CpuOp.UDIV_I32 ? OP_I32_DIV_U : OP_I32_REM_U);
+      w.u8(OP_END);
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.IMULH_I32:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I64_EXTEND_I32_S);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_I64_EXTEND_I32_S);
+      w.u8(OP_I64_MUL);
+      w.i64Const(32n);
+      w.u8(OP_I64_SHR_S);
+      w.u8(OP_I32_WRAP_I64);
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.UMULH_I32:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I64_EXTEND_I32_U);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_I64_EXTEND_I32_U);
+      w.u8(OP_I64_MUL);
+      w.i64Const(32n);
+      w.u8(OP_I64_SHR_U);
+      w.u8(OP_I32_WRAP_I64);
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.CLZ_I32:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I32_CLZ);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.CTZ_I32:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I32_CTZ);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.POPCNT_I32:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I32_POPCNT);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.ZEXT8_I32:
+      emitLocalGet(w, vMap[a]!);
+      w.i32Const(0xff);
+      w.u8(OP_I32_AND);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.ZEXT16_I32:
+      emitLocalGet(w, vMap[a]!);
+      w.i32Const(0xffff);
+      w.u8(OP_I32_AND);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.SEXT8_I32:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I32_EXTEND8_S);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.SEXT16_I32:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I32_EXTEND16_S);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.EQZ_I32:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I32_EQZ);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.PARITY8:
+      emitLocalGet(w, vMap[a]!);
+      w.i32Const(0xff);
+      w.u8(OP_I32_AND);
+      w.u8(OP_I32_POPCNT);
+      w.i32Const(1);
+      w.u8(OP_I32_AND);
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.UADD_CARRY_I32:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I64_EXTEND_I32_U);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_I64_EXTEND_I32_U);
+      w.u8(OP_I64_ADD);
+      if (c >= 0) {
+        emitLocalGet(w, vMap[c]!);
+        w.i32Const(0);
+        w.u8(OP_I32_NE);
+        w.u8(OP_I64_EXTEND_I32_U);
+        w.u8(OP_I64_ADD);
+      }
+      w.i64Const(32n);
+      w.u8(OP_I64_SHR_U);
+      w.u8(OP_I32_WRAP_I64);
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.SADD_OVF_I32:
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_I32_ADD);
+      if (c >= 0) {
+        emitLocalGet(w, vMap[c]!);
+        w.i32Const(0);
+        w.u8(OP_I32_NE);
+        w.u8(OP_I32_ADD);
+      }
+      emitLocalSet(w, L.lTmpA);
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_I32_XOR);
+      w.i32Const(-1);
+      w.u8(OP_I32_XOR);
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, L.lTmpA);
+      w.u8(OP_I32_XOR);
+      w.u8(OP_I32_AND);
+      w.i32Const(31);
+      w.u8(OP_I32_SHR_U);
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.USUB_BORROW_I32:
+      if (c < 0) {
+        emitLocalGet(w, vMap[a]!);
+        emitLocalGet(w, vMap[b]!);
+        w.u8(OP_I32_LT_U);
+      } else {
+        emitLocalGet(w, vMap[a]!);
+        w.u8(OP_I64_EXTEND_I32_U);
+        emitLocalGet(w, vMap[b]!);
+        w.u8(OP_I64_EXTEND_I32_U);
+        emitLocalGet(w, vMap[c]!);
+        w.i32Const(0);
+        w.u8(OP_I32_NE);
+        w.u8(OP_I64_EXTEND_I32_U);
+        w.u8(OP_I64_ADD);
+        w.u8(OP_I64_LT_U);
+      }
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.SSUB_OVF_I32:
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_I32_SUB);
+      if (c >= 0) {
+        emitLocalGet(w, vMap[c]!);
+        w.i32Const(0);
+        w.u8(OP_I32_NE);
+        w.u8(OP_I32_SUB);
+      }
+      emitLocalSet(w, L.lTmpA);
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_I32_XOR);
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, L.lTmpA);
+      w.u8(OP_I32_XOR);
+      w.u8(OP_I32_AND);
+      w.i32Const(31);
+      w.u8(OP_I32_SHR_U);
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.ADD_I64:
+    case CpuOp.SUB_I64:
+    case CpuOp.MUL_I64:
+    case CpuOp.AND_I64:
+    case CpuOp.OR_I64:
+    case CpuOp.XOR_I64:
+    case CpuOp.SHL_I64:
+    case CpuOp.SHRU_I64:
+    case CpuOp.SHRS_I64:
+    case CpuOp.ROTL_I64:
+    case CpuOp.ROTR_I64:
+    case CpuOp.EQ_I64:
+    case CpuOp.NE_I64:
+    case CpuOp.LTS_I64:
+    case CpuOp.LTU_I64:
+    case CpuOp.GTS_I64:
+    case CpuOp.GTU_I64:
+    case CpuOp.LES_I64:
+    case CpuOp.LEU_I64:
+    case CpuOp.GES_I64:
+    case CpuOp.GEU_I64:
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(mapBinaryI64Opcode(op));
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.SDIV_I64:
+    case CpuOp.SREM_I64:
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_I64_EQZ);
+      w.u8(OP_IF);
+      w.u8(VAL_I64);
+      w.i64Const(0n);
+      w.u8(OP_ELSE);
+      emitLocalGet(w, vMap[a]!);
+      w.i64Const(-0x8000_0000_0000_0000n);
+      w.u8(OP_I64_EQ);
+      emitLocalGet(w, vMap[b]!);
+      w.i64Const(-1n);
+      w.u8(OP_I64_EQ);
+      w.u8(OP_I32_AND);
+      w.u8(OP_IF);
+      w.u8(VAL_I64);
+      w.i64Const(op === CpuOp.SDIV_I64 ? -0x8000_0000_0000_0000n : 0n);
+      w.u8(OP_ELSE);
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(op === CpuOp.SDIV_I64 ? OP_I64_DIV_S : OP_I64_REM_S);
+      w.u8(OP_END);
+      w.u8(OP_END);
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.UDIV_I64:
+    case CpuOp.UREM_I64:
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_I64_EQZ);
+      w.u8(OP_IF);
+      w.u8(VAL_I64);
+      w.i64Const(0n);
+      w.u8(OP_ELSE);
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(op === CpuOp.UDIV_I64 ? OP_I64_DIV_U : OP_I64_REM_U);
+      w.u8(OP_END);
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.CLZ_I64:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I64_CLZ);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.CTZ_I64:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I64_CTZ);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.POPCNT_I64:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I64_POPCNT);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.EQZ_I64:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_I64_EQZ);
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.ADD_F32:
+    case CpuOp.SUB_F32:
+    case CpuOp.MUL_F32:
+    case CpuOp.DIV_F32:
+    case CpuOp.MIN_F32:
+    case CpuOp.MAX_F32:
+    case CpuOp.EQ_F32:
+    case CpuOp.NE_F32:
+    case CpuOp.LT_F32:
+    case CpuOp.GT_F32:
+    case CpuOp.LE_F32:
+    case CpuOp.GE_F32:
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(mapBinaryF32Opcode(op));
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.FMA_F32:
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_F32_MUL);
+      emitLocalGet(w, vMap[c]!);
+      w.u8(OP_F32_ADD);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.SQRT_F32:
+    case CpuOp.ABS_F32:
+    case CpuOp.NEG_F32:
+    case CpuOp.FLOOR_F32:
+    case CpuOp.CEIL_F32:
+    case CpuOp.TRUNC_F32:
+    case CpuOp.NEAREST_F32:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(mapUnaryF32Opcode(op));
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.ADD_F64:
+    case CpuOp.SUB_F64:
+    case CpuOp.MUL_F64:
+    case CpuOp.DIV_F64:
+    case CpuOp.MIN_F64:
+    case CpuOp.MAX_F64:
+    case CpuOp.EQ_F64:
+    case CpuOp.NE_F64:
+    case CpuOp.LT_F64:
+    case CpuOp.GT_F64:
+    case CpuOp.LE_F64:
+    case CpuOp.GE_F64:
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(mapBinaryF64Opcode(op));
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.FMA_F64:
+      emitLocalGet(w, vMap[a]!);
+      emitLocalGet(w, vMap[b]!);
+      w.u8(OP_F64_MUL);
+      emitLocalGet(w, vMap[c]!);
+      w.u8(OP_F64_ADD);
+      emitLocalSet(w, vMap[r]!);
+      return;
+    case CpuOp.SQRT_F64:
+    case CpuOp.ABS_F64:
+    case CpuOp.NEG_F64:
+    case CpuOp.FLOOR_F64:
+    case CpuOp.CEIL_F64:
+    case CpuOp.TRUNC_F64:
+    case CpuOp.NEAREST_F64:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(mapUnaryF64Opcode(op));
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.WRAP_I64_TO_I32:
+    case CpuOp.EXTEND_I32S_TO_I64:
+    case CpuOp.EXTEND_I32U_TO_I64:
+    case CpuOp.PROMOTE_F32_TO_F64:
+    case CpuOp.DEMOTE_F64_TO_F32:
+    case CpuOp.CONVERT_I32S_TO_F32:
+    case CpuOp.CONVERT_I32U_TO_F32:
+    case CpuOp.CONVERT_I32S_TO_F64:
+    case CpuOp.CONVERT_I32U_TO_F64:
+    case CpuOp.CONVERT_I64S_TO_F32:
+    case CpuOp.CONVERT_I64U_TO_F32:
+    case CpuOp.CONVERT_I64S_TO_F64:
+    case CpuOp.CONVERT_I64U_TO_F64:
+    case CpuOp.BITCAST_I32_TO_F32:
+    case CpuOp.BITCAST_F32_TO_I32:
+    case CpuOp.BITCAST_I64_TO_F64:
+    case CpuOp.BITCAST_F64_TO_I64:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(mapConvOpcode(op));
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.TRUNC_F32_TO_I32S:
+    case CpuOp.TRUNC_F32_TO_I32U:
+    case CpuOp.TRUNC_F64_TO_I32S:
+    case CpuOp.TRUNC_F64_TO_I32U:
+    case CpuOp.TRUNC_F32_TO_I64S:
+    case CpuOp.TRUNC_F32_TO_I64U:
+    case CpuOp.TRUNC_F64_TO_I64S:
+    case CpuOp.TRUNC_F64_TO_I64U:
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_FC_PREFIX);
+      w.u32(mapSatTruncSubcode(op));
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.SELECT:
+      emitLocalGet(w, vMap[b]!);
+      emitLocalGet(w, vMap[c]!);
+      emitLocalGet(w, vMap[a]!);
+      w.u8(OP_SELECT);
+      emitLocalSet(w, vMap[r]!);
+      return;
+
+    case CpuOp.COPY:
+      emitLocalGet(w, vMap[a]!);
+      emitLocalSet(w, vMap[r]!);
+      return;
+  }
+}
+
+function emitLoopFoldPrologue(
+  w: ByteWriter,
+  layout: CpuArenaLayout,
+  core: CpuCoreLayout,
+  fold: CpuLoopFoldPlan,
+  regLocals: ReadonlyMap<number, number>,
+  imports: ImportSlots,
+  L: ScratchLocals,
+): void {
+  if (fold.kind === 'spin') {
+    emitLocalGet(w, L.lCyclesLeft);
+    w.i32Const(fold.loopCycles);
+    w.u8(OP_I32_GE_S);
+    w.u8(OP_IF);
+    w.u8(BLOCK_VOID);
+    emitLocalGet(w, L.lCyclesLeft);
+    w.i32Const(fold.loopCycles);
+    w.u8(OP_I32_DIV_S);
+    emitLocalTee(w, L.lTmpA); // trips
+    w.i32Const(fold.loopCycles);
+    w.u8(OP_I32_MUL);
+    emitLocalSet(w, L.lTmpB); // consumed
+    emitLocalGet(w, L.lCyclesLeft);
+    emitLocalGet(w, L.lTmpB);
+    w.u8(OP_I32_SUB);
+    emitLocalSet(w, L.lCyclesLeft);
+    emitLocalGet(w, L.lInsnCount);
+    emitLocalGet(w, L.lTmpA);
+    w.u8(OP_I32_ADD);
+    emitLocalSet(w, L.lInsnCount);
+    w.u8(OP_END);
+    return;
+  }
+
+  // Need at least 2 * loopCycles so final boundary iteration still executes normally
+  emitLocalGet(w, L.lCyclesLeft);
+  w.i32Const(fold.loopCycles * 2);
+  w.u8(OP_I32_GE_S);
+  w.u8(OP_IF);
+  w.u8(BLOCK_VOID);
+
+  // maxBudgetTrips = (cyclesLeft / loopCycles) - 1
+  emitLocalGet(w, L.lCyclesLeft);
+  w.i32Const(fold.loopCycles);
+  w.u8(OP_I32_DIV_S);
+  w.i32Const(1);
+  w.u8(OP_I32_SUB);
+  emitLocalSet(w, L.lTmpA); // maxBudgetTrips
+
+  const cntIdx = fold.kind === 'affine' ? fold.regIndex : fold.cntRegIndex;
+  const cntStep = fold.kind === 'affine' ? fold.step : fold.cntStep;
+  const cntLimit = fold.kind === 'affine' ? fold.limit : fold.cntLimit;
+  const cntMask = fold.kind === 'affine' ? fold.mask : fold.cntMask;
+  const cntReg = core.registers[cntIdx]!;
+  const cntLoc = regLocals.get(cntIdx);
+
+  // cur = cntReg & cntMask
+  if (cntLoc !== undefined) emitLocalGet(w, cntLoc);
+  else emitLoadFromArena(w, cntReg.type, cntReg.byteOffset);
+  if (cntMask !== 0xffff_ffff) {
+    w.i32Const(cntMask | 0);
+    w.u8(OP_I32_AND);
+  }
+  emitLocalSet(w, L.lTmpB); // cur
+
+  // distMinus1 = ((step < 0 ? (cur - limit) : (limit - cur)) - 1) & mask
+  if (cntStep < 0) {
+    emitLocalGet(w, L.lTmpB);
+    w.i32Const(cntLimit | 0);
+    w.u8(OP_I32_SUB);
+  } else {
+    w.i32Const(cntLimit | 0);
+    emitLocalGet(w, L.lTmpB);
+    w.u8(OP_I32_SUB);
+  }
+  w.i32Const(1);
+  w.u8(OP_I32_SUB);
+  if (cntMask !== 0xffff_ffff) {
+    w.i32Const(cntMask | 0);
+    w.u8(OP_I32_AND);
+  }
+  // u64 min(u64(distMinus1), u64(maxBudgetTrips))
+  w.u8(OP_I64_EXTEND_I32_U);
+  emitLocalSet(w, L.lTmpI64);
+  emitLocalGet(w, L.lTmpA);
+  w.u8(OP_I64_EXTEND_I32_U);
+  emitLocalSet(w, L.lTmpI64B);
+
+  emitLocalGet(w, L.lTmpI64);
+  emitLocalGet(w, L.lTmpI64B);
+  emitLocalGet(w, L.lTmpI64);
+  emitLocalGet(w, L.lTmpI64B);
+  w.u8(OP_I64_LT_U);
+  w.u8(OP_SELECT);
+  w.u8(OP_I32_WRAP_I64);
+  emitLocalSet(w, L.lTmpA); // k (trips to fold)
+
+  if (fold.kind === 'affine') {
+    emitLocalGet(w, L.lTmpA);
+    w.i32Const(0);
+    w.u8(OP_I32_GT_S);
+    w.u8(OP_IF);
+    w.u8(BLOCK_VOID);
+
+    const applyNewCnt = () => {
+      emitLocalGet(w, L.lTmpB); // cur
+      emitLocalGet(w, L.lTmpA);
+      if (cntStep !== 1) {
+        w.i32Const(cntStep | 0);
+        w.u8(OP_I32_MUL);
+      }
+      w.u8(OP_I32_ADD);
+      if (cntMask !== 0xffff_ffff) {
+        w.i32Const(cntMask | 0);
+        w.u8(OP_I32_AND);
+      }
+    };
+
+    if (cntLoc !== undefined) {
+      applyNewCnt();
+      emitLocalSet(w, cntLoc);
+    } else {
+      emitStoreToArena(w, cntReg.type, cntReg.byteOffset, applyNewCnt);
+    }
+
+    emitLocalGet(w, L.lCyclesLeft);
+    emitLocalGet(w, L.lTmpA);
+    w.i32Const(fold.loopCycles);
+    w.u8(OP_I32_MUL);
+    w.u8(OP_I32_SUB);
+    emitLocalSet(w, L.lCyclesLeft);
+
+    emitLocalGet(w, L.lInsnCount);
+    emitLocalGet(w, L.lTmpA);
+    w.u8(OP_I32_ADD);
+    emitLocalSet(w, L.lInsnCount);
+    w.u8(OP_END);
+  } else {
+    // memfill: if (k >= 4)
+    emitLocalGet(w, L.lTmpA);
+    w.i32Const(4);
+    w.u8(OP_I32_GE_S);
+    w.u8(OP_IF);
+    w.u8(BLOCK_VOID);
+
+    const ptrReg = core.registers[fold.ptrRegIndex]!;
+    const ptrLoc = regLocals.get(fold.ptrRegIndex);
+    const valReg = fold.valueIsConst ? undefined : core.registers[fold.valueRegIndex]!;
+    const valLoc = fold.valueIsConst ? undefined : regLocals.get(fold.valueRegIndex);
+
+    w.i32Const(fold.spaceIndex);
+    if (ptrLoc !== undefined) emitLocalGet(w, ptrLoc);
+    else emitLoadFromArena(w, ptrReg.type, ptrReg.byteOffset);
+    w.i32Const(fold.width);
+    emitLocalGet(w, L.lTmpA);
+    if (fold.valueIsConst) w.i32Const(fold.valueConst | 0);
+    else if (valLoc !== undefined) emitLocalGet(w, valLoc);
+    else emitLoadFromArena(w, valReg!.type, valReg!.byteOffset);
+    w.u8(OP_CALL);
+    w.u32(imports.memFill);
+    emitLocalTee(w, L.lTmpA); // done count
+
+    w.i32Const(0);
+    w.u8(OP_I32_GT_S);
+    w.u8(OP_IF);
+    w.u8(BLOCK_VOID);
+
+    const applyPtr = () => {
+      if (ptrLoc !== undefined) emitLocalGet(w, ptrLoc);
+      else emitLoadFromArena(w, ptrReg.type, ptrReg.byteOffset);
+      emitLocalGet(w, L.lTmpA);
+      w.i32Const(fold.ptrStep);
+      w.u8(OP_I32_MUL);
+      w.u8(OP_I32_ADD);
+    };
+    if (ptrLoc !== undefined) {
+      applyPtr();
+      emitLocalSet(w, ptrLoc);
+    } else {
+      emitStoreToArena(w, ptrReg.type, ptrReg.byteOffset, applyPtr);
+    }
+
+    const applyCnt = () => {
+      emitLocalGet(w, L.lTmpB);
+      emitLocalGet(w, L.lTmpA);
+      if (cntStep !== 1) {
+        w.i32Const(cntStep | 0);
+        w.u8(OP_I32_MUL);
+      }
+      w.u8(OP_I32_ADD);
+      if (cntMask !== 0xffff_ffff) {
+        w.i32Const(cntMask | 0);
+        w.u8(OP_I32_AND);
+      }
+    };
+    if (cntLoc !== undefined) {
+      applyCnt();
+      emitLocalSet(w, cntLoc);
+    } else {
+      emitStoreToArena(w, cntReg.type, cntReg.byteOffset, applyCnt);
+    }
+
+    emitLocalGet(w, L.lCyclesLeft);
+    emitLocalGet(w, L.lTmpA);
+    w.i32Const(fold.loopCycles);
+    w.u8(OP_I32_MUL);
+    w.u8(OP_I32_SUB);
+    emitLocalSet(w, L.lCyclesLeft);
+
+    emitLocalGet(w, L.lInsnCount);
+    emitLocalGet(w, L.lTmpA);
+    w.u8(OP_I32_ADD);
+    emitLocalSet(w, L.lInsnCount);
+
+    w.u8(OP_END);
+    w.u8(OP_END);
+  }
+
+  w.u8(OP_END);
+  void layout;
+}
+
+function collectMatchingProfiles(
+  mmioProfiles: ReadonlyMap<number, CpuMmioProfile> | undefined,
+  spaceIndex: number,
+  width: 1 | 2 | 4 | 8,
+  isWrite: boolean,
+): readonly CpuMmioProfile[] {
+  if (mmioProfiles === undefined || mmioProfiles.size === 0 || width === 8) return [];
+  const matches: CpuMmioProfile[] = [];
+  for (const prof of mmioProfiles.values()) {
+    if (
+      prof.spaceIndex === spaceIndex &&
+      prof.width === width &&
+      prof.isWrite === isWrite &&
+      prof.inline !== undefined
+    ) {
+      matches.push(prof);
+      if (matches.length >= 4) break;
+    }
+  }
+  return matches;
+}
+
+function emitInlineMmioFragment(
+  w: ByteWriter,
+  layout: CpuArenaLayout,
+  core: CpuCoreLayout,
+  inline: NonNullable<CpuMmioProfile['inline']>,
+  addrLoc: number,
+  dataLoc: number | undefined,
+  cycleOff: number,
+  insnCycles: number,
+  blockTotalCycles: number,
+  imports: ImportSlots,
+  L: ScratchLocals,
+  alloc: LocalAllocator,
+): void {
+  const fMap = new Array<number>(inline.valKinds.length);
+  for (let i = 0; i < inline.valKinds.length; i++) {
+    fMap[i] = alloc.alloc(wasmTypeOfKind(inline.valKinds[i]!));
+  }
+  if (inline.addrValId >= 0) {
+    emitLocalGet(w, addrLoc);
+    emitLocalSet(w, fMap[inline.addrValId]!);
+  }
+  if (dataLoc !== undefined && inline.dataValId >= 0) {
+    emitLocalGet(w, dataLoc);
+    emitLocalSet(w, fMap[inline.dataValId]!);
+  }
+  const { tape, f64Pool } = inline;
+  const opCount = Math.floor(tape.length / IR_STRIDE);
+  for (let i = 0; i < opCount; i++) {
+    const base = i * IR_STRIDE;
+    const op = tape[base]! as CpuOp;
+    const r = tape[base + 1]!;
+    const a = tape[base + 2]!;
+    const b = tape[base + 3]!;
+    const c = tape[base + 4]!;
+    switch (op) {
+      case CpuOp.NOP:
+        break;
+      case CpuOp.CONST_I32:
+        w.i32Const(a);
+        emitLocalSet(w, fMap[r]!);
+        break;
+      case CpuOp.CONST_I64:
+        w.i64Const((BigInt(b) << 32n) | BigInt(a >>> 0));
+        emitLocalSet(w, fMap[r]!);
+        break;
+      case CpuOp.CONST_F32:
+        w.i32Const(a);
+        w.u8(OP_F32_REINTERPRET_I32);
+        emitLocalSet(w, fMap[r]!);
+        break;
+      case CpuOp.CONST_F64:
+        w.f64Const(f64Pool[a]!);
+        emitLocalSet(w, fMap[r]!);
+        break;
+      case CpuOp.IF:
+        emitLocalGet(w, fMap[a]!);
+        w.u8(OP_IF);
+        w.u8(BLOCK_VOID);
+        break;
+      case CpuOp.ELSE:
+        w.u8(OP_ELSE);
+        break;
+      case CpuOp.END_IF:
+        w.u8(OP_END);
+        break;
+      case CpuOp.READ_PIN: {
+        const pin = layout.pins[a]!;
+        w.i32Const(0);
+        w.i32Load(pin.arenaOffset + PIN_CONNECTED_AND_LEVEL_OFF);
+        w.i32Const(3);
+        w.u8(OP_I32_AND);
+        emitLocalTee(w, L.lTmpA);
+        w.i32Const(2);
+        w.u8(OP_I32_LT_U);
+        w.u8(OP_IF);
+        w.u8(VAL_I32);
+        emitLocalGet(w, L.lTmpA);
+        w.u8(OP_ELSE);
+        w.i32Const(-1);
+        w.u8(OP_END);
+        emitLocalSet(w, fMap[r]!);
+        break;
+      }
+      case CpuOp.WRITE_PIN: {
+        const pin = layout.pins[r]!;
+        emitLocalGet(w, fMap[a]!);
+        w.i32Const(0);
+        w.u8(OP_I32_LT_S);
+        w.u8(OP_IF);
+        w.u8(VAL_I32);
+        w.i32Const(-1);
+        w.u8(OP_ELSE);
+        emitLocalGet(w, fMap[a]!);
+        w.i32Const(0);
+        w.u8(OP_I32_NE);
+        w.u8(OP_END);
+        emitLocalSet(w, L.lTmpA);
+
+        emitLocalGet(w, L.lTmpA);
+        w.i32Const(0);
+        w.u8(OP_I32_LT_S);
+        w.u8(OP_IF);
+        w.u8(VAL_I32);
+        w.i32Const(-1);
+        w.u8(OP_ELSE);
+        emitLocalGet(w, L.lTmpA);
+        w.i32Const(30);
+        w.u8(OP_I32_SHL);
+        w.i32Const(b & 0x3fff_ffff);
+        w.u8(OP_I32_OR);
+        w.u8(OP_END);
+        emitLocalSet(w, L.lTmpB);
+
+        w.i32Const(0);
+        w.i32Load(pin.arenaOffset + PIN_DRIVE_CODE_OFF);
+        emitLocalGet(w, L.lTmpB);
+        w.u8(OP_I32_NE);
+        w.u8(OP_IF);
+        w.u8(BLOCK_VOID);
+        w.i32Const(0);
+        emitLocalGet(w, L.lTmpB);
+        w.i32Store(pin.arenaOffset + PIN_DRIVE_CODE_OFF);
+        w.i32Const(0);
+        w.i32Load(pin.arenaOffset + PIN_CONNECTED_AND_LEVEL_OFF);
+        w.i32Const(0x8000_0000 | 0);
+        w.u8(OP_I32_AND);
+        w.u8(OP_IF);
+        w.u8(BLOCK_VOID);
+        w.i32Const(pin.index);
+        emitLocalGet(w, L.lTmpA);
+        w.i32Const(b);
+        w.i32Const(cycleOff + insnCycles);
+        w.u8(OP_CALL);
+        w.u32(imports.writePin);
+        w.i32Const(1);
+        emitLocalSet(w, L.lPinExit);
+        w.u8(OP_END);
+        w.u8(OP_END);
+        break;
+      }
+      case CpuOp.NOW_PS: {
+        const ccb = core.ccbOffset;
+        w.i32Const(0);
+        w.i64Load(ccb + CCB_BURST_END_PS_OFF);
+        emitLocalGet(w, L.lCyclesLeft);
+        w.i32Const(blockTotalCycles - (cycleOff + a));
+        w.u8(OP_I32_ADD);
+        w.u8(OP_I64_EXTEND_I32_S);
+        w.i32Const(0);
+        w.i32Load(ccb + CCB_CYCLE_PS_OFF);
+        w.u8(OP_I64_EXTEND_I32_U);
+        w.u8(OP_I64_MUL);
+        w.u8(OP_I64_SUB);
+        emitLocalSet(w, fMap[r]!);
+        break;
+      }
+      default:
+        emitPureCpuOp(w, op, r, a, b, c, fMap, L);
+        break;
+    }
+  }
+  if (dataLoc === undefined && inline.resultValId >= 0) {
+    emitLocalGet(w, fMap[inline.resultValId]!);
+  }
+}
+
+function emitSpaceLoad(
+  w: ByteWriter,
+  layout: CpuArenaLayout,
+  core: CpuCoreLayout,
+  space: CpuSpaceLayout,
+  width: 1 | 2 | 4 | 8,
+  signed: boolean,
+  bigEndian: boolean,
+  addrLoc: number,
+  dstLoc: number,
+  cycleOff: number,
+  insnCycles: number,
+  blockTotalCycles: number,
+  imports: ImportSlots,
+  L: ScratchLocals,
+  alloc: LocalAllocator,
+  mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
+): void {
+  emitLocalGet(w, addrLoc);
+  if (space.addressMask !== 0xffff_ffff) {
+    w.i32Const(space.addressMask | 0);
+    w.u8(OP_I32_AND);
+  }
+  emitLocalSet(w, L.lTmpAddr);
+
+  const emitRamLoad = (arenaOffExpr: () => void) => {
+    arenaOffExpr();
+    if (width === 1) {
+      if (signed) w.i32Load8S(0);
+      else w.i32Load8U(0);
+    } else if (width === 2) {
+      if (bigEndian) {
+        w.i32Load16U(0);
+        emitLocalTee(w, L.lTmpA);
+        w.i32Const(8);
+        w.u8(OP_I32_SHR_U);
+        emitLocalGet(w, L.lTmpA);
+        w.i32Const(0xff);
+        w.u8(OP_I32_AND);
+        w.i32Const(8);
+        w.u8(OP_I32_SHL);
+        w.u8(OP_I32_OR);
+        if (signed) w.u8(OP_I32_EXTEND16_S);
+      } else if (signed) {
+        w.i32Load16S(0);
+      } else {
+        w.i32Load16U(0);
+      }
+    } else if (width === 4) {
+      w.i32Load(0);
+      if (bigEndian) emitSwap32(w, L);
+    } else {
+      w.i64Load(0);
+      if (bigEndian) emitSwap64(w, L);
+    }
+  };
+
+  if (space.directMode) {
+    emitRamLoad(() => {
+      emitLocalGet(w, L.lTmpAddr);
+      w.i32Const(space.directArenaBase);
+      w.u8(OP_I32_ADD);
+    });
+    emitLocalSet(w, dstLoc);
+    return;
+  }
+
+  // Soft-TLB fast path: 1-xor tag+alignment check
+  emitLocalGet(w, L.lTmpAddr);
+  w.i32Const(space.pageBits);
+  w.u8(OP_I32_SHR_U);
+  w.i32Const(space.tlbEntries - 1);
+  w.u8(OP_I32_AND);
+  w.i32Const(4); // * 16 bytes per TLB entry
+  w.u8(OP_I32_SHL);
+  w.i32Const(space.tlbOffset);
+  w.u8(OP_I32_ADD);
+  emitLocalTee(w, L.lTmpTlb);
+  w.i32Load(TLB_READ_TAG_OFF);
+
+  emitLocalGet(w, L.lTmpAddr);
+  const tagCheckMask = ~(space.pageSize - 1) | (width - 1) | 0;
+  w.i32Const(tagCheckMask);
+  w.u8(OP_I32_AND);
+  w.u8(OP_I32_EQ);
+
+  w.u8(OP_IF);
+  w.u8(width === 8 ? VAL_I64 : VAL_I32);
+  emitRamLoad(() => {
+    emitLocalGet(w, L.lTmpAddr);
+    emitLocalGet(w, L.lTmpTlb);
+    w.i32Load(TLB_ARENA_DELTA_OFF);
+    w.u8(OP_I32_ADD);
+  });
+  w.u8(OP_ELSE);
+
+  const icMatches = collectMatchingProfiles(mmioProfiles, space.index, width, false);
+  const emitSlowRead = () => {
+    w.i32Const(space.index);
+    emitLocalGet(w, L.lTmpAddr);
+    if (width === 8) {
+      w.i32Const(cycleOff);
+      w.u8(OP_CALL);
+      w.u32(imports.mmioRead64);
+    } else {
+      w.i32Const(width);
+      w.i32Const(signed ? 1 : 0);
+      w.i32Const(cycleOff);
+      w.u8(OP_CALL);
+      w.u32(imports.mmioRead32);
+    }
+  };
+  if (icMatches.length > 0 && width !== 8) {
+    for (const prof of icMatches) {
+      emitLocalGet(w, L.lTmpAddr);
+      w.i32Const(prof.addr | 0);
+      w.u8(OP_I32_EQ);
+      w.u8(OP_IF);
+      w.u8(VAL_I32);
+      emitInlineMmioFragment(
+        w,
+        layout,
+        core,
+        prof.inline!,
+        L.lTmpAddr,
+        undefined,
+        cycleOff,
+        insnCycles,
+        blockTotalCycles,
+        imports,
+        L,
+        alloc,
+      );
+      w.u8(OP_ELSE);
+    }
+    emitSlowRead();
+    for (let k = 0; k < icMatches.length; k++) w.u8(OP_END);
+  } else {
+    emitSlowRead();
+  }
+
+  w.u8(OP_END);
+  emitLocalSet(w, dstLoc);
+}
+
+function emitPeerReservationInvalidation(
+  w: ByteWriter,
+  layout: CpuArenaLayout,
+  core: CpuCoreLayout,
+  spaceIndex: number,
+  L: ScratchLocals,
+): void {
+  if (layout.cores.length <= 1) return;
+  for (const peer of layout.cores) {
+    if (peer.index === core.index) continue;
+    w.i32Const(0);
+    w.i32Load(peer.ccbOffset + 0x3c);
+    w.u8(OP_IF);
+    w.u8(BLOCK_VOID);
+    w.i32Const(0);
+    w.i32Load(peer.ccbOffset + 0x34);
+    w.i32Const(spaceIndex);
+    w.u8(OP_I32_EQ);
+    w.i32Const(0);
+    w.i32Load(peer.ccbOffset + 0x30);
+    w.i32Const(-16);
+    w.u8(OP_I32_AND);
+    emitLocalGet(w, L.lTmpAddr);
+    w.i32Const(-16);
+    w.u8(OP_I32_AND);
+    w.u8(OP_I32_EQ);
+    w.u8(OP_I32_AND);
+    w.u8(OP_IF);
+    w.u8(BLOCK_VOID);
+    w.i32Const(0);
+    w.i32Const(0);
+    w.i32Store(peer.ccbOffset + 0x3c);
+    w.u8(OP_END);
+    w.u8(OP_END);
+  }
+}
+
+function emitSpaceStore(
+  w: ByteWriter,
+  layout: CpuArenaLayout,
+  core: CpuCoreLayout,
+  space: CpuSpaceLayout,
+  width: 1 | 2 | 4 | 8,
+  bigEndian: boolean,
+  addrLoc: number,
+  valLoc: number,
+  cycleOff: number,
+  insnCycles: number,
+  blockTotalCycles: number,
+  imports: ImportSlots,
+  L: ScratchLocals,
+  alloc: LocalAllocator,
+  mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
+): void {
+  emitLocalGet(w, addrLoc);
+  if (space.addressMask !== 0xffff_ffff) {
+    w.i32Const(space.addressMask | 0);
+    w.u8(OP_I32_AND);
+  }
+  emitLocalSet(w, L.lTmpAddr);
+
+  const emitRamStore = (arenaOffExpr: () => void) => {
+    arenaOffExpr();
+    if (width === 1) {
+      emitLocalGet(w, valLoc);
+      w.i32Store8(0);
+    } else if (width === 2) {
+      emitLocalGet(w, valLoc);
+      if (bigEndian) {
+        emitLocalTee(w, L.lTmpA);
+        w.i32Const(8);
+        w.u8(OP_I32_SHR_U);
+        w.i32Const(0xff);
+        w.u8(OP_I32_AND);
+        emitLocalGet(w, L.lTmpA);
+        w.i32Const(0xff);
+        w.u8(OP_I32_AND);
+        w.i32Const(8);
+        w.u8(OP_I32_SHL);
+        w.u8(OP_I32_OR);
+      }
+      w.i32Store16(0);
+    } else if (width === 4) {
+      emitLocalGet(w, valLoc);
+      if (bigEndian) emitSwap32(w, L);
+      w.i32Store(0);
+    } else {
+      emitLocalGet(w, valLoc);
+      if (bigEndian) emitSwap64(w, L);
+      w.i64Store(0);
+    }
+  };
+
+  if (space.directMode && space.directWritable && !space.directExecutable) {
+    emitRamStore(() => {
+      emitLocalGet(w, L.lTmpAddr);
+      w.i32Const(space.directArenaBase);
+      w.u8(OP_I32_ADD);
+    });
+    emitPeerReservationInvalidation(w, layout, core, space.index, L);
+    return;
+  }
+
+  if (space.directMode) {
+    w.i32Const(space.index);
+    emitLocalGet(w, L.lTmpAddr);
+    if (width === 8) {
+      emitLocalGet(w, valLoc);
+      w.i32Const(cycleOff);
+      w.u8(OP_CALL);
+      w.u32(imports.mmioWrite64);
+    } else {
+      w.i32Const(width);
+      emitLocalGet(w, valLoc);
+      w.i32Const(cycleOff);
+      w.u8(OP_CALL);
+      w.u32(imports.mmioWrite32);
+    }
+    return;
+  }
+
+  // Soft-TLB fast path
+  emitLocalGet(w, L.lTmpAddr);
+  w.i32Const(space.pageBits);
+  w.u8(OP_I32_SHR_U);
+  w.i32Const(space.tlbEntries - 1);
+  w.u8(OP_I32_AND);
+  w.i32Const(4);
+  w.u8(OP_I32_SHL);
+  w.i32Const(space.tlbOffset);
+  w.u8(OP_I32_ADD);
+  emitLocalTee(w, L.lTmpTlb);
+  w.i32Load(TLB_WRITE_TAG_OFF);
+
+  emitLocalGet(w, L.lTmpAddr);
+  const tagCheckMask = ~(space.pageSize - 1) | (width - 1) | 0;
+  w.i32Const(tagCheckMask);
+  w.u8(OP_I32_AND);
+  w.u8(OP_I32_EQ);
+
+  w.u8(OP_IF);
+  w.u8(BLOCK_VOID);
+  emitRamStore(() => {
+    emitLocalGet(w, L.lTmpAddr);
+    emitLocalGet(w, L.lTmpTlb);
+    w.i32Load(TLB_ARENA_DELTA_OFF);
+    w.u8(OP_I32_ADD);
+  });
+  w.u8(OP_ELSE);
+
+  const icMatches = collectMatchingProfiles(mmioProfiles, space.index, width, true);
+  const emitSlowWrite = () => {
+    w.i32Const(space.index);
+    emitLocalGet(w, L.lTmpAddr);
+    if (width === 8) {
+      emitLocalGet(w, valLoc);
+      w.i32Const(cycleOff);
+      w.u8(OP_CALL);
+      w.u32(imports.mmioWrite64);
+    } else {
+      w.i32Const(width);
+      emitLocalGet(w, valLoc);
+      w.i32Const(cycleOff);
+      w.u8(OP_CALL);
+      w.u32(imports.mmioWrite32);
+    }
+  };
+  if (icMatches.length > 0 && width !== 8) {
+    for (const prof of icMatches) {
+      emitLocalGet(w, L.lTmpAddr);
+      w.i32Const(prof.addr | 0);
+      w.u8(OP_I32_EQ);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+      emitInlineMmioFragment(
+        w,
+        layout,
+        core,
+        prof.inline!,
+        L.lTmpAddr,
+        valLoc,
+        cycleOff,
+        insnCycles,
+        blockTotalCycles,
+        imports,
+        L,
+        alloc,
+      );
+      w.u8(OP_ELSE);
+    }
+    emitSlowWrite();
+    for (let k = 0; k < icMatches.length; k++) w.u8(OP_END);
+  } else {
+    emitSlowWrite();
+  }
+
+  w.u8(OP_END);
+  emitPeerReservationInvalidation(w, layout, core, space.index, L);
+}
+
+function emitSwap32(w: ByteWriter, L: ScratchLocals): void {
+  // Input on stack -> swapped i32 on stack
+  emitLocalTee(w, L.lTmpA);
+  w.i32Const(24);
+  w.u8(OP_I32_SHR_U);
+  emitLocalGet(w, L.lTmpA);
+  w.i32Const(8);
+  w.u8(OP_I32_SHR_U);
+  w.i32Const(0xff00);
+  w.u8(OP_I32_AND);
+  w.u8(OP_I32_OR);
+  emitLocalGet(w, L.lTmpA);
+  w.i32Const(0xff00);
+  w.u8(OP_I32_AND);
+  w.i32Const(8);
+  w.u8(OP_I32_SHL);
+  w.u8(OP_I32_OR);
+  emitLocalGet(w, L.lTmpA);
+  w.i32Const(24);
+  w.u8(OP_I32_SHL);
+  w.u8(OP_I32_OR);
+}
+
+function emitSwap64(w: ByteWriter, L: ScratchLocals): void {
+  emitLocalSet(w, L.lTmpI64);
+  let first = true;
+  for (let i = 0; i < 8; i++) {
+    emitLocalGet(w, L.lTmpI64);
+    const srcShift = i * 8;
+    const dstShift = (7 - i) * 8;
+    if (srcShift > 0) {
+      w.i64Const(BigInt(srcShift));
+      w.u8(OP_I64_SHR_U);
+    }
+    w.i64Const(0xffn);
+    w.u8(OP_I64_AND);
+    if (dstShift > 0) {
+      w.i64Const(BigInt(dstShift));
+      w.u8(OP_I64_SHL);
+    }
+    if (!first) w.u8(OP_I64_OR);
+    first = false;
+  }
+}
+
+function mapBinaryI32Opcode(op: CpuOp): number {
+  switch (op) {
+    case CpuOp.ADD_I32:
+      return OP_I32_ADD;
+    case CpuOp.SUB_I32:
+      return OP_I32_SUB;
+    case CpuOp.MUL_I32:
+      return OP_I32_MUL;
+    case CpuOp.AND_I32:
+      return OP_I32_AND;
+    case CpuOp.OR_I32:
+      return OP_I32_OR;
+    case CpuOp.XOR_I32:
+      return OP_I32_XOR;
+    case CpuOp.SHL_I32:
+      return OP_I32_SHL;
+    case CpuOp.SHRU_I32:
+      return OP_I32_SHR_U;
+    case CpuOp.SHRS_I32:
+      return OP_I32_SHR_S;
+    case CpuOp.ROTL_I32:
+      return OP_I32_ROTL;
+    case CpuOp.ROTR_I32:
+      return OP_I32_ROTR;
+    case CpuOp.EQ_I32:
+      return OP_I32_EQ;
+    case CpuOp.NE_I32:
+      return OP_I32_NE;
+    case CpuOp.LTS_I32:
+      return OP_I32_LT_S;
+    case CpuOp.LTU_I32:
+      return OP_I32_LT_U;
+    case CpuOp.GTS_I32:
+      return OP_I32_GT_S;
+    case CpuOp.GTU_I32:
+      return OP_I32_GT_U;
+    case CpuOp.LES_I32:
+      return OP_I32_LE_S;
+    case CpuOp.LEU_I32:
+      return OP_I32_LE_U;
+    case CpuOp.GES_I32:
+      return OP_I32_GE_S;
+    case CpuOp.GEU_I32:
+      return OP_I32_GE_U;
+    default:
+      throw new Error(`Unexpected binary i32 op ${op}`);
+  }
+}
+
+function mapBinaryI64Opcode(op: CpuOp): number {
+  switch (op) {
+    case CpuOp.ADD_I64:
+      return OP_I64_ADD;
+    case CpuOp.SUB_I64:
+      return OP_I64_SUB;
+    case CpuOp.MUL_I64:
+      return OP_I64_MUL;
+    case CpuOp.AND_I64:
+      return OP_I64_AND;
+    case CpuOp.OR_I64:
+      return OP_I64_OR;
+    case CpuOp.XOR_I64:
+      return OP_I64_XOR;
+    case CpuOp.SHL_I64:
+      return OP_I64_SHL;
+    case CpuOp.SHRU_I64:
+      return OP_I64_SHR_U;
+    case CpuOp.SHRS_I64:
+      return OP_I64_SHR_S;
+    case CpuOp.ROTL_I64:
+      return OP_I64_ROTL;
+    case CpuOp.ROTR_I64:
+      return OP_I64_ROTR;
+    case CpuOp.EQ_I64:
+      return OP_I64_EQ;
+    case CpuOp.NE_I64:
+      return OP_I64_NE;
+    case CpuOp.LTS_I64:
+      return OP_I64_LT_S;
+    case CpuOp.LTU_I64:
+      return OP_I64_LT_U;
+    case CpuOp.GTS_I64:
+      return OP_I64_GT_S;
+    case CpuOp.GTU_I64:
+      return OP_I64_GT_U;
+    case CpuOp.LES_I64:
+      return OP_I64_LE_S;
+    case CpuOp.LEU_I64:
+      return OP_I64_LE_U;
+    case CpuOp.GES_I64:
+      return OP_I64_GE_S;
+    case CpuOp.GEU_I64:
+      return OP_I64_GE_U;
+    default:
+      throw new Error(`Unexpected binary i64 op ${op}`);
+  }
+}
+
+function mapBinaryF32Opcode(op: CpuOp): number {
+  switch (op) {
+    case CpuOp.ADD_F32:
+      return OP_F32_ADD;
+    case CpuOp.SUB_F32:
+      return OP_F32_SUB;
+    case CpuOp.MUL_F32:
+      return OP_F32_MUL;
+    case CpuOp.DIV_F32:
+      return OP_F32_DIV;
+    case CpuOp.MIN_F32:
+      return OP_F32_MIN;
+    case CpuOp.MAX_F32:
+      return OP_F32_MAX;
+    case CpuOp.EQ_F32:
+      return OP_F32_EQ;
+    case CpuOp.NE_F32:
+      return OP_F32_NE;
+    case CpuOp.LT_F32:
+      return OP_F32_LT;
+    case CpuOp.GT_F32:
+      return OP_F32_GT;
+    case CpuOp.LE_F32:
+      return OP_F32_LE;
+    case CpuOp.GE_F32:
+      return OP_F32_GE;
+    default:
+      throw new Error(`Unexpected binary f32 op ${op}`);
+  }
+}
+
+function mapUnaryF32Opcode(op: CpuOp): number {
+  switch (op) {
+    case CpuOp.SQRT_F32:
+      return OP_F32_SQRT;
+    case CpuOp.ABS_F32:
+      return OP_F32_ABS;
+    case CpuOp.NEG_F32:
+      return OP_F32_NEG;
+    case CpuOp.FLOOR_F32:
+      return OP_F32_FLOOR;
+    case CpuOp.CEIL_F32:
+      return OP_F32_CEIL;
+    case CpuOp.TRUNC_F32:
+      return OP_F32_TRUNC;
+    case CpuOp.NEAREST_F32:
+      return OP_F32_NEAREST;
+    default:
+      throw new Error(`Unexpected unary f32 op ${op}`);
+  }
+}
+
+function mapBinaryF64Opcode(op: CpuOp): number {
+  switch (op) {
+    case CpuOp.ADD_F64:
+      return OP_F64_ADD;
+    case CpuOp.SUB_F64:
+      return OP_F64_SUB;
+    case CpuOp.MUL_F64:
+      return OP_F64_MUL;
+    case CpuOp.DIV_F64:
+      return OP_F64_DIV;
+    case CpuOp.MIN_F64:
+      return OP_F64_MIN;
+    case CpuOp.MAX_F64:
+      return OP_F64_MAX;
+    case CpuOp.EQ_F64:
+      return OP_F64_EQ;
+    case CpuOp.NE_F64:
+      return OP_F64_NE;
+    case CpuOp.LT_F64:
+      return OP_F64_LT;
+    case CpuOp.GT_F64:
+      return OP_F64_GT;
+    case CpuOp.LE_F64:
+      return OP_F64_LE;
+    case CpuOp.GE_F64:
+      return OP_F64_GE;
+    default:
+      throw new Error(`Unexpected binary f64 op ${op}`);
+  }
+}
+
+function mapUnaryF64Opcode(op: CpuOp): number {
+  switch (op) {
+    case CpuOp.SQRT_F64:
+      return OP_F64_SQRT;
+    case CpuOp.ABS_F64:
+      return OP_F64_ABS;
+    case CpuOp.NEG_F64:
+      return OP_F64_NEG;
+    case CpuOp.FLOOR_F64:
+      return OP_F64_FLOOR;
+    case CpuOp.CEIL_F64:
+      return OP_F64_CEIL;
+    case CpuOp.TRUNC_F64:
+      return OP_F64_TRUNC;
+    case CpuOp.NEAREST_F64:
+      return OP_F64_NEAREST;
+    default:
+      throw new Error(`Unexpected unary f64 op ${op}`);
+  }
+}
+
+function mapConvOpcode(op: CpuOp): number {
+  switch (op) {
+    case CpuOp.WRAP_I64_TO_I32:
+      return OP_I32_WRAP_I64;
+    case CpuOp.EXTEND_I32S_TO_I64:
+      return OP_I64_EXTEND_I32_S;
+    case CpuOp.EXTEND_I32U_TO_I64:
+      return OP_I64_EXTEND_I32_U;
+    case CpuOp.PROMOTE_F32_TO_F64:
+      return OP_F64_PROMOTE_F32;
+    case CpuOp.DEMOTE_F64_TO_F32:
+      return OP_F32_DEMOTE_F64;
+    case CpuOp.CONVERT_I32S_TO_F32:
+      return OP_F32_CONVERT_I32_S;
+    case CpuOp.CONVERT_I32U_TO_F32:
+      return OP_F32_CONVERT_I32_U;
+    case CpuOp.CONVERT_I32S_TO_F64:
+      return OP_F64_CONVERT_I32_S;
+    case CpuOp.CONVERT_I32U_TO_F64:
+      return OP_F64_CONVERT_I32_U;
+    case CpuOp.CONVERT_I64S_TO_F32:
+      return OP_F32_CONVERT_I64_S;
+    case CpuOp.CONVERT_I64U_TO_F32:
+      return OP_F32_CONVERT_I64_U;
+    case CpuOp.CONVERT_I64S_TO_F64:
+      return OP_F64_CONVERT_I64_S;
+    case CpuOp.CONVERT_I64U_TO_F64:
+      return OP_F64_CONVERT_I64_U;
+    case CpuOp.BITCAST_I32_TO_F32:
+      return OP_F32_REINTERPRET_I32;
+    case CpuOp.BITCAST_F32_TO_I32:
+      return OP_I32_REINTERPRET_F32;
+    case CpuOp.BITCAST_I64_TO_F64:
+      return OP_F64_REINTERPRET_I64;
+    case CpuOp.BITCAST_F64_TO_I64:
+      return OP_I64_REINTERPRET_F64;
+    default:
+      throw new Error(`Unexpected conversion op ${op}`);
+  }
+}
+
+function mapSatTruncSubcode(op: CpuOp): number {
+  switch (op) {
+    case CpuOp.TRUNC_F32_TO_I32S:
+      return OP_I32_TRUNC_SAT_F32_S;
+    case CpuOp.TRUNC_F32_TO_I32U:
+      return OP_I32_TRUNC_SAT_F32_U;
+    case CpuOp.TRUNC_F64_TO_I32S:
+      return OP_I32_TRUNC_SAT_F64_S;
+    case CpuOp.TRUNC_F64_TO_I32U:
+      return OP_I32_TRUNC_SAT_F64_U;
+    case CpuOp.TRUNC_F32_TO_I64S:
+      return OP_I64_TRUNC_SAT_F32_S;
+    case CpuOp.TRUNC_F32_TO_I64U:
+      return OP_I64_TRUNC_SAT_F32_U;
+    case CpuOp.TRUNC_F64_TO_I64S:
+      return OP_I64_TRUNC_SAT_F64_S;
+    case CpuOp.TRUNC_F64_TO_I64U:
+      return OP_I64_TRUNC_SAT_F64_U;
+    default:
+      throw new Error(`Unexpected trunc sat op ${op}`);
+  }
+}
+
+// Re-export unused constants if needed externally
+export { OP_DROP };

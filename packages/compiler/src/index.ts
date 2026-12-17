@@ -5,6 +5,7 @@ export {
   compileComputationArtifact,
 } from './compiler.js';
 export { compileDirectJit } from './direct-jit.js';
+export * from './cpu/index.js';
 export {
   analyzeDirectBatchInstruction,
   compileDirectBatchSummary,
