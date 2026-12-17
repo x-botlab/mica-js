@@ -12,6 +12,7 @@ import {
   CPU_EXIT_ATTENTION,
   CPU_EXIT_HALT,
   CPU_EXIT_PIN_FLUSH,
+  CPU_EXIT_QUANTUM_END,
   CPU_EXIT_SLEEP,
   CPU_EXIT_TRAP,
   CPU_RUN_ACTIVE,
@@ -89,11 +90,33 @@ const compiledModelFnCache = new WeakMap<
 >();
 
 const TIER1_THRESHOLD = 8;
-const TIER2_THRESHOLD = 256;
+const TIER2_THRESHOLD = 64;
 const MAX_TIER2_BLOCKS = 24;
 const INTERNAL_ATTENTION_MASK = CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED | CPU_ATTN_DEBUG;
 const HIGH_RAIL_NAMES = ['VDD', 'VCC', 'VDD1', 'VDDD', 'VDDP3', 'VDDA', 'VREF'];
 const LOW_RAIL_NAMES = ['VSS', 'GND', 'VSS1', 'VSSD', 'VSSP', 'VSSA'];
+
+const SCRATCH_RUNNABLE: CpuCoreImpl[] = [];
+const SCRATCH_READY: CpuCoreImpl[] = [];
+
+function writeBurstEndPs(
+  views: CpuArenaViews,
+  ccb: number,
+  startPs: number,
+  fullCycles: number,
+  cyclePs: number,
+): number {
+  const endPs = startPs + fullCycles * cyclePs;
+  if (endPs <= Number.MAX_SAFE_INTEGER) {
+    const off32 = (ccb + CCB_BURST_END_PS_OFF) >>> 2;
+    views.u32[off32] = endPs >>> 0;
+    views.u32[off32 + 1] = Math.floor(endPs / 4294967296) >>> 0;
+    return endPs;
+  }
+  views.i64[(ccb + CCB_BURST_END_PS_OFF) >>> 3] =
+    BigInt(startPs) + BigInt(fullCycles) * BigInt(cyclePs);
+  return endPs;
+}
 
 interface CompiledBlockEntry {
   readonly block: CpuBlock;
@@ -102,6 +125,7 @@ interface CompiledBlockEntry {
   readonly codeEndOffset: number;
   readonly insnPcs: readonly { readonly cycleOff: number; readonly pc: number }[];
   readonly readsPins: readonly number[];
+  readonly writesPins: boolean;
   execCount: number;
   tier1?: CpuCompiledInstance | undefined;
   tier2?: CpuCompiledInstance | undefined;
@@ -210,6 +234,14 @@ function parsePinReads(block: CpuBlock): readonly number[] {
   return [...set];
 }
 
+function parsePinWrites(block: CpuBlock): boolean {
+  const { tape, opCount } = block;
+  for (let i = 0; i < opCount; i++) {
+    if (tape[i * IR_STRIDE] === CpuOp.WRITE_PIN) return true;
+  }
+  return false;
+}
+
 export class CpuCoreImpl implements ClockAttachedCore {
   readonly id: string;
   readonly isaId: string;
@@ -255,10 +287,12 @@ export class CpuCoreImpl implements ClockAttachedCore {
   private activeBurstFullCycles = 0;
   private activeBurstCyclePs = 0;
   private activeBurstCycleOff = 0;
+  private activeBurstHorizonPs = 0;
   private activeBurstExternalEffect = false;
   private pendingTrap: BoardTrapEvent | undefined;
   private callbacks!: CpuRuntimeCallbacks;
   private debugController: CpuDebugControllerImpl | undefined;
+  private readonly wasmAvailable = getWasmHostApi() !== undefined;
 
   constructor(
     readonly runtime: CpuInstanceRuntime,
@@ -479,6 +513,12 @@ export class CpuCoreImpl implements ClockAttachedCore {
     this.attentionMask |= CPU_ATTN_RESCHED;
     if (this.views !== undefined) {
       this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+    }
+  }
+
+  flagRescheduleIfBefore(duePs: number): void {
+    if (this.activeBurstBlock === undefined || duePs < this.activeBurstHorizonPs) {
+      this.flagReschedule();
     }
   }
 
@@ -762,10 +802,12 @@ export class CpuCoreImpl implements ClockAttachedCore {
         this.activeBurstExternalEffect = true;
         this.flagReschedule();
       },
-      onExternalMmioEffect: () => {
-        this.activeBurstExternalEffect = true;
+      onExternalMmioEffect: (isWrite: boolean) => {
         if (!board.boundaryIsClean()) {
+          this.activeBurstExternalEffect = true;
           this.flagReschedule();
+        } else if (isWrite && board.cpuCores.length > 1) {
+          this.activeBurstExternalEffect = true;
         }
       },
     };
@@ -775,59 +817,102 @@ export class CpuCoreImpl implements ClockAttachedCore {
     });
     const slowHost = slowHostBase as unknown as CpuSpaceSlowHost;
 
-    const withTime = <T>(cycleOff: number, fn: () => T): T => {
+    const clock = this.clock;
+    const runtime = this.runtime;
+
+    const enterCallbackTime = (
+      cycleOff: number,
+    ): { readonly prevTime: number; readonly prevCore: CpuCoreImpl | undefined } => {
       activeCycleOff = cycleOff;
       this.activeBurstCycleOff = cycleOff;
       const insnTime = this.activeBurstStartPs + cycleOff * this.activeBurstCyclePs;
-      if (insnTime > board.time && this.runtime.boardCanExposeCpuTime(this, insnTime)) {
-        (board as CpuSchedulerBoardHost).setBoardTimeFromCpu(insnTime);
+      if (insnTime > board.time && runtime.boardCanExposeCpuTime(this, insnTime)) {
+        (board as unknown as CpuSchedulerBoardHost).setBoardTimeFromCpu(insnTime);
       }
-      return this.runtime.runWithCallbackCore(this, () =>
-        this.clock.withCurrentTimeReader(() => insnTime, fn),
-      );
+      const prevTime = clock.activeTimePs;
+      const prevCore = runtime.activeCallbackCore;
+      clock.activeTimePs = insnTime;
+      runtime.activeCallbackCore = this;
+      return { prevTime, prevCore };
     };
 
     return {
       mmioRead32: (spaceIdx, addr, width, signed, cycleOff) => {
-        const space = this.runtime.spaces[spaceIdx]!;
-        return withTime(
-          cycleOff,
-          () => Number(space.slowRead(addr >>> 0, width as 1 | 2 | 4, signed !== 0, slowHost)) | 0,
-        );
+        const space = runtime.spaces[spaceIdx]!;
+        activeCycleOff = cycleOff;
+        this.activeBurstCycleOff = cycleOff;
+        const insnTime = this.activeBurstStartPs + cycleOff * this.activeBurstCyclePs;
+        if (insnTime > board.time && runtime.boardCanExposeCpuTime(this, insnTime)) {
+          (board as unknown as CpuSchedulerBoardHost).setBoardTimeFromCpu(insnTime);
+        }
+        const prevTime = clock.activeTimePs;
+        const prevCore = runtime.activeCallbackCore;
+        clock.activeTimePs = insnTime;
+        runtime.activeCallbackCore = this;
+        try {
+          return Number(space.slowRead(addr >>> 0, width as 1 | 2 | 4, signed !== 0, slowHost)) | 0;
+        } finally {
+          clock.activeTimePs = prevTime;
+          runtime.activeCallbackCore = prevCore;
+        }
       },
       mmioRead64: (spaceIdx, addr, cycleOff) => {
-        const space = this.runtime.spaces[spaceIdx]!;
-        return withTime(cycleOff, () => space.slowRead(addr >>> 0, 8, false, slowHost) as bigint);
+        const space = runtime.spaces[spaceIdx]!;
+        const { prevTime, prevCore } = enterCallbackTime(cycleOff);
+        try {
+          return space.slowRead(addr >>> 0, 8, false, slowHost) as bigint;
+        } finally {
+          clock.activeTimePs = prevTime;
+          runtime.activeCallbackCore = prevCore;
+        }
       },
       mmioWrite32: (spaceIdx, addr, width, value, cycleOff) => {
-        const space = this.runtime.spaces[spaceIdx]!;
-        withTime(cycleOff, () => {
+        const space = runtime.spaces[spaceIdx]!;
+        activeCycleOff = cycleOff;
+        this.activeBurstCycleOff = cycleOff;
+        const insnTime = this.activeBurstStartPs + cycleOff * this.activeBurstCyclePs;
+        if (insnTime > board.time && runtime.boardCanExposeCpuTime(this, insnTime)) {
+          (board as unknown as CpuSchedulerBoardHost).setBoardTimeFromCpu(insnTime);
+        }
+        const prevTime = clock.activeTimePs;
+        const prevCore = runtime.activeCallbackCore;
+        clock.activeTimePs = insnTime;
+        runtime.activeCallbackCore = this;
+        try {
           space.slowWrite(addr >>> 0, width as 1 | 2 | 4, value >>> 0, slowHost);
-        });
+        } finally {
+          clock.activeTimePs = prevTime;
+          runtime.activeCallbackCore = prevCore;
+        }
       },
       mmioWrite64: (spaceIdx, addr, value, cycleOff) => {
-        const space = this.runtime.spaces[spaceIdx]!;
-        withTime(cycleOff, () => {
+        const space = runtime.spaces[spaceIdx]!;
+        const { prevTime, prevCore } = enterCallbackTime(cycleOff);
+        try {
           space.slowWrite(addr >>> 0, 8, value, slowHost);
-        });
+        } finally {
+          clock.activeTimePs = prevTime;
+          runtime.activeCallbackCore = prevCore;
+        }
       },
-      writePinDrive: (pinIdx, level, resPoolIdx, cycleOff) => {
-        const block = this.activeBurstBlock?.block;
-        const r =
-          block !== undefined && resPoolIdx >= 0 && resPoolIdx < block.f64Count
-            ? block.f64Pool[resPoolIdx]!
-            : 25;
-        withTime(cycleOff, () => {
-          this.runtime.applyPinDriveFromArena(pinIdx, level, r);
+      writePinDrive: (pinIdx, level, resMilliohms, cycleOff) => {
+        const r = resMilliohms > 0 ? resMilliohms / 1000 : 25;
+        const { prevTime, prevCore } = enterCallbackTime(cycleOff);
+        try {
+          runtime.applyPinDriveFromArena(pinIdx, level, r);
           this.activeBurstExternalEffect = true;
           if (!board.boundaryIsClean()) {
             this.flagReschedule();
           }
-        });
+        } finally {
+          clock.activeTimePs = prevTime;
+          runtime.activeCallbackCore = prevCore;
+        }
       },
-      readPinLevel: (pinIdx) => this.runtime.readPinLevelByIndex(pinIdx),
+      readPinLevel: (pinIdx) => runtime.readPinLevelByIndex(pinIdx),
       trap: (trapId, arg0, arg1, pc, cycleOff) => {
-        return withTime(cycleOff, () => {
+        const { prevTime, prevCore } = enterCallbackTime(cycleOff);
+        try {
           const filterName = `trap:${trapId}`;
           if (this.debugState.active && this.debugState.trapFilters.has(filterName)) {
             if (!(
@@ -864,10 +949,13 @@ export class CpuCoreImpl implements ClockAttachedCore {
             `Unhandled CPU trap #${trapId >>> 0} at PC 0x${(pc >>> 0).toString(16)}`,
             instance,
           );
-        });
+        } finally {
+          clock.activeTimePs = prevTime;
+          runtime.activeCallbackCore = prevCore;
+        }
       },
       memFill: (spaceIdx, startAddr, width, count, value) => {
-        const space = this.runtime.spaces[spaceIdx]!;
+        const space = runtime.spaces[spaceIdx]!;
         return space.memFill(startAddr >>> 0, width, count, value >>> 0, slowHost);
       },
     };
@@ -947,6 +1035,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       codeEndOffset: win.range.offset + (uPc - win.base) + optBlock.byteLength,
       insnPcs: parseInsnPcs(optBlock),
       readsPins: parsePinReads(optBlock),
+      writesPins: parsePinWrites(optBlock),
       execCount: 0,
       tier2Attempted: false,
       compiledIcVersion: -1,
@@ -974,7 +1063,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       const targetPc = queue.shift()! >>> 0;
       if (visited.has(targetPc)) continue;
       const candidate = this.blockCache.get(targetPc);
-      if (candidate === undefined || candidate.execCount < 8) continue;
+      if (candidate === undefined || candidate.execCount < 4) continue;
       visited.add(targetPc);
       region.push(candidate.block);
       for (const next of candidate.block.targets) {
@@ -1168,11 +1257,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
     this.activeBurstStartPs = startPs;
     this.activeBurstFullCycles = startCycles;
     this.activeBurstCyclePs = cyclePs;
+    this.activeBurstHorizonPs = writeBurstEndPs(views, ccb, startPs, startCycles, cyclePs);
     this.activeBurstExternalEffect = false;
 
     views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2] = startCycles;
-    views.i64[(ccb + CCB_BURST_END_PS_OFF) >>> 3] =
-      BigInt(startPs) + BigInt(startCycles) * BigInt(cyclePs);
     views.u32[(ccb + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask & ~CPU_ATTN_RESCHED;
 
     let exitReason: number;
@@ -1188,6 +1276,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     } finally {
       this.activeBurstBlock = undefined;
       this.activeBurstCycleOff = 0;
+      this.activeBurstHorizonPs = 0;
     }
 
     const remCycles = views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2]!;
@@ -1206,14 +1295,20 @@ export class CpuCoreImpl implements ClockAttachedCore {
     );
   }
 
-  runThroughputBurst(horizonPs: number, allowFold: boolean): boolean {
+  runThroughputBurst(horizonPs: number, allowFold: boolean, isSoftQuantumCap = false): boolean {
     if (!this.active || this.runState !== 'run' || this.debugState.halted) return false;
     if (this.mustRunSingleInstruction()) {
       return this.stepOnePrecise();
     }
 
     let anyExternalEffect = false;
-    const wasmAvailable = getWasmHostApi() !== undefined;
+    const wasmAvailable = this.wasmAvailable;
+    const cyclePs = this.clock.rawCyclePs;
+    const views = this.views;
+    const ccb = this.ccbOffset;
+    const ccbCyclesOff32 = (ccb + CCB_CYCLES_LEFT_OFF) >>> 2;
+    const ccbAttnOff32 = (ccb + CCB_ATTENTION_OFF) >>> 2;
+    views.u32[(ccb + CCB_CYCLE_PS_OFF) >>> 2] = cyclePs >>> 0;
 
     while (
       this.localTimePs < horizonPs &&
@@ -1221,8 +1316,12 @@ export class CpuCoreImpl implements ClockAttachedCore {
       this.runState === 'run' &&
       !this.debugState.halted
     ) {
-      this.checkInterruptAtBoundary();
-      if (this.runState !== 'run' || this.debugState.halted || this.localTimePs >= horizonPs) break;
+      if ((this.attentionMask & ~INTERNAL_ATTENTION_MASK) !== 0) {
+        this.checkInterruptAtBoundary();
+        if (this.runState !== 'run' || this.debugState.halted || this.localTimePs >= horizonPs) {
+          break;
+        }
+      }
 
       const pc = this.readPc();
       if (
@@ -1238,7 +1337,6 @@ export class CpuCoreImpl implements ClockAttachedCore {
       }
 
       let entry = this.getOrDecodeBlock(pc, false);
-      const cyclePs = this.clock.rawCyclePs;
       const availPs = horizonPs - this.localTimePs;
       let fullCycles = Math.min(0x3fff_ffff, Math.floor(availPs / cyclePs));
 
@@ -1252,18 +1350,20 @@ export class CpuCoreImpl implements ClockAttachedCore {
         }
       }
 
-      this.runtime.syncPinsBeforeBurst(entry.readsPins);
+      if (entry.readsPins.length !== 0 || entry.writesPins || this.mmioProfiles.size !== 0) {
+        this.runtime.syncPinsBeforeBurst(entry.readsPins);
+      }
       entry.execCount++;
 
-      // Select execution tier
+      // Select execution tier (allow Tier-1 Wasm even on partialStep so short slices never fall back to JS!)
       let compiled: CpuCompiledInstance | undefined;
-      if (!partialStep && wasmAvailable) {
+      if (wasmAvailable) {
         if (entry.compiledIcVersion !== this.mmioProfileVersion) {
           entry.tier1 = undefined;
           entry.tier2 = undefined;
           entry.tier2Attempted = false;
         }
-        if (entry.execCount >= TIER2_THRESHOLD) {
+        if (!partialStep && entry.execCount >= TIER2_THRESHOLD) {
           if (!entry.tier2Attempted) {
             entry.tier2Attempted = true;
             entry.tier2 = this.tryBuildTier2Region(entry);
@@ -1295,20 +1395,16 @@ export class CpuCoreImpl implements ClockAttachedCore {
       }
 
       const startPs = this.localTimePs;
-      const views = this.views;
-      const ccb = this.ccbOffset;
       this.activeBurstBlock = entry;
       this.activeBurstStartPs = startPs;
       this.activeBurstFullCycles = fullCycles;
       this.activeBurstCyclePs = cyclePs;
+      this.activeBurstHorizonPs = writeBurstEndPs(views, ccb, startPs, fullCycles, cyclePs);
       this.activeBurstExternalEffect = false;
 
-      views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2] = fullCycles;
-      views.i64[(ccb + CCB_BURST_END_PS_OFF) >>> 3] =
-        BigInt(startPs) + BigInt(fullCycles) * BigInt(cyclePs);
+      views.i32[ccbCyclesOff32] = fullCycles;
       this.attentionMask &= ~(CPU_ATTN_RESCHED | CPU_ATTN_PIN_FLUSH | CPU_ATTN_DEBUG);
-      views.u32[(ccb + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
-      views.u32[(ccb + CCB_CYCLE_PS_OFF) >>> 2] = cyclePs >>> 0;
+      views.u32[ccbAttnOff32] = this.attentionMask >>> 0;
 
       let exitReason: number;
       try {
@@ -1327,17 +1423,18 @@ export class CpuCoreImpl implements ClockAttachedCore {
       } finally {
         this.activeBurstBlock = undefined;
         this.activeBurstCycleOff = 0;
+        this.activeBurstHorizonPs = 0;
       }
 
-      const remCycles = views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2]!;
+      const remCycles = views.i32[ccbCyclesOff32]!;
       const consumed = Math.max(0, fullCycles - remCycles);
       this.localTimePs = startPs + consumed * cyclePs;
-      this.attentionMask = views.u32[(ccb + CCB_ATTENTION_OFF) >>> 2]!;
+      this.attentionMask = views.u32[ccbAttnOff32]!;
 
       if (exitReason === CPU_EXIT_SLEEP) this.runState = 'sleep';
       else if (exitReason === CPU_EXIT_HALT) this.runState = 'halt';
 
-      const trapped = this.postStepDebugCheck();
+      const trapped = this.debugState.active && this.postStepDebugCheck();
       if (this.activeBurstExternalEffect) anyExternalEffect = true;
 
       if (
@@ -1350,7 +1447,8 @@ export class CpuCoreImpl implements ClockAttachedCore {
         exitReason === CPU_EXIT_TRAP ||
         exitReason === CPU_EXIT_ATTENTION ||
         (this.attentionMask & CPU_ATTN_RESCHED) !== 0 ||
-        consumed === 0
+        consumed === 0 ||
+        (isSoftQuantumCap && exitReason === CPU_EXIT_QUANTUM_END)
       ) {
         break;
       }
@@ -1392,7 +1490,7 @@ export class CpuInstanceRuntime {
   private lowRailPin: ElectricalPin | undefined;
   private lastSyncedPinEpoch = -1;
   private finalized = false;
-  private activeCallbackCore: CpuCoreImpl | undefined;
+  activeCallbackCore: CpuCoreImpl | undefined;
   private readonly boundStateCleanups: (() => void)[] = [];
   private readonly modelRunnerGroups: (() => void)[] = [];
   private stateResourceRegistered = false;
@@ -1586,7 +1684,7 @@ export class CpuInstanceRuntime {
     if (this.activeCallbackCore !== undefined) {
       const t = Math.max(this.board.time, this.activeCallbackCore.getCurrentInstructionTimePs());
       if (t > this.board.time && this.boardCanExposeCpuTime(this.activeCallbackCore, t)) {
-        (this.board as CpuSchedulerBoardHost).setBoardTimeFromCpu(t);
+        (this.board as unknown as CpuSchedulerBoardHost).setBoardTimeFromCpu(t);
         return t;
       }
       if (t > this.board.time) {
@@ -1601,7 +1699,7 @@ export class CpuInstanceRuntime {
     for (const reset of this.modelRunnerGroups) reset();
   }
 
-  private assertCpuCallbackAccess(allowFaulted: boolean): void {
+  assertCpuCallbackAccess(allowFaulted: boolean): void {
     this.board.assertAlive(this.instance);
     if (
       this.board.phase === 'translate' ||
@@ -1995,6 +2093,9 @@ export class CpuInstanceRuntime {
       intent = this.instance.resistorIntent(this.highRailPin.name, r);
     }
     this.instance.writeIntent(pinName, intent);
+    if (this.activeCallbackCore !== undefined && !this.board.boundaryIsClean()) {
+      this.activeCallbackCore.markExternalMmioEffect();
+    }
   }
 
   applyPinDriveFromArena(pinIdx: number, level: number, resistanceOhms: number): void {
@@ -2033,7 +2134,7 @@ export class CpuInstanceRuntime {
   }
 
   syncPinsBeforeBurst(readsPins: readonly number[] = []): void {
-    if (this.views === undefined) return;
+    if (this.views === undefined || this.pinBindings.length === 0) return;
     for (const idx of readsPins) {
       const b = this.pinBindings[idx];
       if (
@@ -2068,9 +2169,11 @@ export class CpuInstanceRuntime {
         this.instance.writeIntent(b.name, []);
       } else {
         const lvl = (code >>> 30) & 1;
+        const resCode = code & 0x3fff_ffff;
+        const resistance = resCode > 0 ? resCode / 1000 : 25;
         const rail = lvl === 0 ? this.lowRailPin : this.highRailPin;
         if (rail !== undefined) {
-          this.instance.writeIntent(b.name, this.instance.resistorIntent(rail.name, 25));
+          this.instance.writeIntent(b.name, this.instance.resistorIntent(rail.name, resistance));
         }
       }
     }
@@ -2098,7 +2201,10 @@ export interface CpuSchedulerBoardHost extends InstanceBoard {
   boundaryIsClean(): boolean;
 }
 
-export function stepCpuCoresPrecise(board: CpuSchedulerBoardHost): boolean {
+export function stepCpuCoresPrecise(
+  board: CpuSchedulerBoardHost,
+  nextEventTime = Infinity,
+): boolean {
   let progressed = false;
   for (let i = 0; i < board.cpuCores.length; i++) {
     const core = board.cpuCores[i]!;
@@ -2108,6 +2214,10 @@ export function stepCpuCoresPrecise(board: CpuSchedulerBoardHost): boolean {
     const hadEffect = core.stepOnePrecise();
     progressed = true;
     if (hadEffect || !board.boundaryIsClean()) {
+      const candidateTime = Math.min(board.executionEnd, nextEventTime, core.localTimePs);
+      if (candidateTime > board.time && core.runtime.boardCanExposeCpuTime(core, candidateTime)) {
+        board.setBoardTimeFromCpu(candidateTime);
+      }
       board.boundary('other');
     }
   }
@@ -2120,35 +2230,36 @@ export function runCpuCoresThroughput(
   pollingBoundary: number,
   nextEventTime: number,
 ): boolean {
-  const runnable: CpuCoreImpl[] = [];
-  for (let i = 0; i < board.cpuCores.length; i++) {
-    const core = board.cpuCores[i]!;
+  const coreCount = board.cpuCores.length;
+  if (coreCount === 0) return false;
+
+  // Fast path: 1-core board with zero array allocations
+  if (coreCount === 1) {
+    const core = board.cpuCores[0]!;
     if (
-      core.active &&
-      core.runState === 'run' &&
-      !core.debugState.halted &&
-      core.localTimePs < end
+      !core.active ||
+      core.runState !== 'run' ||
+      core.debugState.halted ||
+      core.localTimePs >= end ||
+      core.localTimePs > board.time
     ) {
-      runnable.push(core);
+      return false;
     }
-  }
-  if (runnable.length === 0) return false;
+    const hardLimit = Math.min(end, nextEventTime, pollingBoundary);
+    if (board.time >= hardLimit) return false;
 
-  const readyNow: CpuCoreImpl[] = [];
-  for (const c of runnable) {
-    if (c.localTimePs <= board.time) readyNow.push(c);
-  }
-  if (readyNow.length === 0) return false;
-
-  const hardLimit = Math.min(end, nextEventTime, pollingBoundary);
-  if (board.time >= hardLimit) return false;
-
-  // Single runnable core across the whole board: full-quantum Wasm fast path!
-  if (runnable.length === 1 && readyNow.length === 1) {
-    const core = readyNow[0]!;
     board.current = core.runtime.instance;
-    const horizon = Math.min(hardLimit, board.time + board.cpuQuantum);
-    core.runThroughputBurst(horizon, true);
+    if (board.jits.length === 0) {
+      const maxBurstPs = Math.min(
+        1_000_000_000_000,
+        Math.floor(0x3fff_ffff * core.clock.rawCyclePs),
+      );
+      const horizon = Math.min(hardLimit, board.time + maxBurstPs);
+      core.runThroughputBurst(horizon, true, horizon < hardLimit);
+    } else {
+      const horizon = Math.min(hardLimit, board.time + board.cpuQuantum);
+      core.runThroughputBurst(horizon, true, horizon < hardLimit);
+    }
     const nextBoardTime = Math.min(end, hardLimit, core.localTimePs);
     if (nextBoardTime > board.time) {
       board.setBoardTimeFromCpu(nextBoardTime);
@@ -2159,45 +2270,95 @@ export function runCpuCoresThroughput(
     return true;
   }
 
-  // Multi-core SoC or multi-MCU board: fine-grained interleaved Wasm slices with earliest-effect alignment
-  let minCyclePs = readyNow[0]!.clock.rawCyclePs;
-  for (let i = 1; i < readyNow.length; i++) {
-    if (readyNow[i]!.clock.rawCyclePs < minCyclePs) minCyclePs = readyNow[i]!.clock.rawCyclePs;
-  }
-  const interCoreQuantum = Math.min(board.cpuQuantum, Math.max(minCyclePs * 16, 100_000));
-  let sliceHorizon = Math.min(hardLimit, board.time + interCoreQuantum);
-  let hadAnyExternal = false;
-
-  for (let i = 0; i < readyNow.length; i++) {
-    const core = readyNow[i]!;
-    if (core.localTimePs >= sliceHorizon) continue;
-    board.current = core.runtime.instance;
-    const ext = core.runThroughputBurst(sliceHorizon, true);
-    if (ext) {
-      hadAnyExternal = true;
-      // Tighten horizon for remaining peer cores to this external event time
-      if (core.localTimePs < sliceHorizon && core.localTimePs > board.time) {
-        sliceHorizon = core.localTimePs;
-      }
-      if (!board.boundaryIsClean()) {
-        // Defer advancing board.time past peers until peers reach minTime below
+  SCRATCH_RUNNABLE.length = 0;
+  SCRATCH_READY.length = 0;
+  try {
+    for (let i = 0; i < coreCount; i++) {
+      const core = board.cpuCores[i]!;
+      if (
+        core.active &&
+        core.runState === 'run' &&
+        !core.debugState.halted &&
+        core.localTimePs < end
+      ) {
+        SCRATCH_RUNNABLE.push(core);
+        if (core.localTimePs <= board.time) {
+          SCRATCH_READY.push(core);
+        }
       }
     }
-  }
+    if (SCRATCH_READY.length === 0) return false;
 
-  // Advance monotonic board.time to min(localTimePs) among active cores still behind sliceHorizon
-  let minTime = sliceHorizon;
-  for (const c of readyNow) {
-    if (c.active && c.localTimePs < minTime) minTime = c.localTimePs;
+    const hardLimit = Math.min(end, nextEventTime, pollingBoundary);
+    if (board.time >= hardLimit) return false;
+
+    // Single active core while peer cores are sleeping/halted: full-horizon Wasm fast path
+    if (SCRATCH_RUNNABLE.length === 1 && SCRATCH_READY.length === 1) {
+      const core = SCRATCH_READY[0]!;
+      board.current = core.runtime.instance;
+      if (board.jits.length === 0) {
+        const maxBurstPs = Math.min(
+          1_000_000_000_000,
+          Math.floor(0x3fff_ffff * core.clock.rawCyclePs),
+        );
+        const horizon = Math.min(hardLimit, board.time + maxBurstPs);
+        core.runThroughputBurst(horizon, true, horizon < hardLimit);
+      } else {
+        const horizon = Math.min(hardLimit, board.time + board.cpuQuantum);
+        core.runThroughputBurst(horizon, true, horizon < hardLimit);
+      }
+      const nextBoardTime = Math.min(end, hardLimit, core.localTimePs);
+      if (nextBoardTime > board.time) {
+        board.setBoardTimeFromCpu(nextBoardTime);
+      }
+      if (!board.boundaryIsClean()) {
+        board.boundary('other');
+      }
+      return true;
+    }
+
+    // Multi-core SoC or multi-MCU board: fine-grained interleaved Wasm slices with earliest-effect alignment
+    let minCyclePs = SCRATCH_READY[0]!.clock.rawCyclePs;
+    for (let i = 1; i < SCRATCH_READY.length; i++) {
+      if (SCRATCH_READY[i]!.clock.rawCyclePs < minCyclePs) {
+        minCyclePs = SCRATCH_READY[i]!.clock.rawCyclePs;
+      }
+    }
+    const interCoreQuantum = Math.min(board.cpuQuantum, Math.max(minCyclePs * 16, 100_000));
+    let sliceHorizon = Math.min(hardLimit, board.time + interCoreQuantum);
+    let hadAnyExternal = false;
+
+    for (let i = 0; i < SCRATCH_READY.length; i++) {
+      const core = SCRATCH_READY[i]!;
+      if (core.localTimePs >= sliceHorizon) continue;
+      board.current = core.runtime.instance;
+      const ext = core.runThroughputBurst(sliceHorizon, true, sliceHorizon < hardLimit);
+      if (ext) {
+        hadAnyExternal = true;
+        if (core.localTimePs < sliceHorizon && core.localTimePs > board.time) {
+          sliceHorizon = core.localTimePs;
+        }
+      }
+    }
+
+    // Advance monotonic board.time to min(localTimePs) among active cores still behind sliceHorizon
+    let minTime = sliceHorizon;
+    for (let i = 0; i < SCRATCH_READY.length; i++) {
+      const c = SCRATCH_READY[i]!;
+      if (c.active && c.localTimePs < minTime) minTime = c.localTimePs;
+    }
+    const clampedTime = Math.min(end, Math.max(board.time, minTime));
+    if (clampedTime > board.time) {
+      board.setBoardTimeFromCpu(clampedTime);
+    }
+    if (hadAnyExternal || !board.boundaryIsClean()) {
+      board.boundary('other');
+    }
+    return true;
+  } finally {
+    SCRATCH_RUNNABLE.length = 0;
+    SCRATCH_READY.length = 0;
   }
-  const clampedTime = Math.min(end, Math.max(board.time, minTime));
-  if (clampedTime > board.time) {
-    board.setBoardTimeFromCpu(clampedTime);
-  }
-  if (hadAnyExternal || !board.boundaryIsClean()) {
-    board.boundary('other');
-  }
-  return true;
 }
 
 export function nextRunnableCpuCoreTime(board: CpuSchedulerBoardHost): number {

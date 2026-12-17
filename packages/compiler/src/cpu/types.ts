@@ -447,6 +447,19 @@ export type CpuLoopFoldPlan =
       readonly valueIsConst: boolean;
       readonly valueRegIndex: number;
       readonly loopCycles: number;
+    }
+  | {
+      readonly kind: 'mem_affine';
+      readonly spaceIndex: number;
+      readonly width: 1 | 2 | 4;
+      readonly addrMode: 'const' | 'reg_mask_or' | 'reg_add_const';
+      readonly addrRegIndex: number;
+      readonly addrMask: number;
+      readonly addrImm: number;
+      readonly step: 1 | -1;
+      readonly limit: number;
+      readonly mask: number;
+      readonly loopCycles: number;
     };
 
 export interface CpuBlock {
@@ -509,7 +522,7 @@ export interface CpuRuntimeCallbacks {
   readonly writePinDrive: (
     pinIdx: number,
     level: number,
-    resPoolIdx: number,
+    resMilliohms: number,
     cycleOff: number,
   ) => void;
   readonly readPinLevel: (pinIdx: number) => number;

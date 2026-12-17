@@ -242,11 +242,11 @@ function createContext(owner: Instance, board: InstanceBoard): DeviceContext {
       return reg;
     },
     readPinLevel: (pin: string) => {
-      board.assertReadAllowed(owner);
+      owner.ensureCpuRuntime().assertCpuCallbackAccess(true);
       return owner.ensureCpuRuntime().readPinLevelByName(pin);
     },
     writePinDrive: (pin: string, level: 0 | 1 | -1, resistanceOhms?: number) => {
-      owner.assertCallAllowed();
+      owner.ensureCpuRuntime().assertCpuCallbackAccess(false);
       owner.ensureCpuRuntime().writePinDriveByName(pin, level, resistanceOhms);
     },
     bindState: <T extends number | boolean = number>(name: string) => {

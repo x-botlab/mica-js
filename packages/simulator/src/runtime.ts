@@ -3136,7 +3136,7 @@ class BoardRuntime implements Board {
         if (this.time < end && this.cpuCores.length !== 0) {
           const ranCpu =
             this.execution === 'precise'
-              ? stepCpuCoresPrecise(this)
+              ? stepCpuCoresPrecise(this, this.events.nextTime)
               : runCpuCoresThroughput(this, end, pollingBoundary, this.events.nextTime);
           if (ranCpu) {
             if (this.isFaulted) throw this.primary!;

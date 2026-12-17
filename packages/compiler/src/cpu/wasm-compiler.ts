@@ -390,6 +390,8 @@ function analyzePromotedSlots(
       touchedRegs.add(block.loopFold.cntRegIndex);
       touchedRegs.add(block.loopFold.ptrRegIndex);
       if (!block.loopFold.valueIsConst) touchedRegs.add(block.loopFold.valueRegIndex);
+    } else if (block.loopFold?.kind === 'mem_affine' && block.loopFold.addrMode !== 'const') {
+      touchedRegs.add(block.loopFold.addrRegIndex);
     }
   }
 
@@ -422,6 +424,85 @@ function analyzePromotedSlots(
   return { regLocals, flagLocals };
 }
 
+function fnvMixU32(h: number, v: number): number {
+  return Math.imul(h ^ (v >>> 0), 0x01000193) >>> 0;
+}
+
+function hashLoopFold(h: number, fold: CpuLoopFoldPlan | undefined): number {
+  if (fold === undefined) return fnvMixU32(h, 0);
+  h = fnvMixU32(
+    h,
+    fold.kind === 'spin' ? 1 : fold.kind === 'affine' ? 2 : fold.kind === 'memfill' ? 3 : 4,
+  );
+  h = fnvMixU32(h, fold.loopCycles);
+  if (fold.kind === 'affine') {
+    h = fnvMixU32(h, fold.regIndex);
+    h = fnvMixU32(h, fold.step);
+    h = fnvMixU32(h, fold.limit);
+    h = fnvMixU32(h, fold.mask);
+  } else if (fold.kind === 'memfill') {
+    h = fnvMixU32(h, fold.ptrRegIndex);
+    h = fnvMixU32(h, fold.cntRegIndex);
+    h = fnvMixU32(h, fold.ptrStep);
+    h = fnvMixU32(h, fold.cntStep);
+    h = fnvMixU32(h, fold.cntLimit);
+    h = fnvMixU32(h, fold.cntMask);
+    h = fnvMixU32(h, fold.spaceIndex);
+    h = fnvMixU32(h, fold.width);
+    h = fnvMixU32(h, fold.valueConst);
+    h = fnvMixU32(h, fold.valueIsConst ? 1 : 0);
+    h = fnvMixU32(h, fold.valueRegIndex);
+  } else if (fold.kind === 'mem_affine') {
+    h = fnvMixU32(h, fold.spaceIndex);
+    h = fnvMixU32(h, fold.width);
+    h = fnvMixU32(h, fold.addrMode === 'const' ? 1 : fold.addrMode === 'reg_mask_or' ? 2 : 3);
+    h = fnvMixU32(h, fold.addrRegIndex);
+    h = fnvMixU32(h, fold.addrMask);
+    h = fnvMixU32(h, fold.addrImm);
+    h = fnvMixU32(h, fold.step);
+    h = fnvMixU32(h, fold.limit);
+    h = fnvMixU32(h, fold.mask);
+  }
+  return h;
+}
+
+const f64HashScratch = new Float64Array(1);
+const f64HashU32 = new Uint32Array(f64HashScratch.buffer);
+
+function hashBlockIr(block: CpuBlock): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const header = [
+    block.entryPc,
+    block.opCount,
+    block.valCount,
+    block.f64Count,
+    block.totalCycles,
+    block.instructionCount,
+  ];
+  for (let i = 0; i < header.length; i++) {
+    const v = header[i]! >>> 0;
+    h1 = fnvMixU32(h1, v);
+    h2 = (Math.imul(h2 + v, 0x85ebca6b) ^ (h2 >>> 13)) >>> 0;
+  }
+  const tape = block.tape;
+  const len = block.opCount * IR_STRIDE;
+  for (let i = 0; i < len; i++) {
+    const v = tape[i]! >>> 0;
+    h1 = fnvMixU32(h1, v);
+    h2 = (Math.imul(h2 + v, 0x85ebca6b) ^ (h2 >>> 13)) >>> 0;
+  }
+  for (let i = 0; i < block.f64Count; i++) {
+    f64HashScratch[0] = block.f64Pool[i]!;
+    const lo = f64HashU32[0]!;
+    const hi = f64HashU32[1]!;
+    h1 = fnvMixU32(fnvMixU32(h1, lo), hi);
+    h2 = (Math.imul(h2 + lo + hi, 0x85ebca6b) ^ (h2 >>> 13)) >>> 0;
+  }
+  h1 = hashLoopFold(h1, block.loopFold);
+  return `${h1.toString(16)}_${h2.toString(16)}`;
+}
+
 /**
  * Compiles one or more connected CpuBlocks into a standalone WebAssembly.Module
  * executing directly against the shared CpuArena memory.
@@ -443,8 +524,15 @@ export function compileCpuBlocksToWasm(
     const parts: string[] = [];
     for (const [k, p] of mmioProfiles) {
       if (p.inline !== undefined) {
+        let ih = 0x811c9dc5;
+        const inlineTape = p.inline.tape;
+        for (let i = 0; i < inlineTape.length; i++) ih = fnvMixU32(ih, inlineTape[i]!);
+        for (let i = 0; i < p.inline.f64Pool.length; i++) {
+          f64HashScratch[0] = p.inline.f64Pool[i]!;
+          ih = fnvMixU32(fnvMixU32(ih, f64HashU32[0]!), f64HashU32[1]!);
+        }
         parts.push(
-          `${k}:${p.spaceIndex}:${p.addr >>> 0}:${p.width}:${p.isWrite ? 1 : 0}:${p.inline.tape.length}`,
+          `${k}:${p.spaceIndex}:${p.addr >>> 0}:${p.width}:${p.isWrite ? 1 : 0}:${inlineTape.length}:${ih.toString(16)}`,
         );
       }
     }
@@ -454,7 +542,7 @@ export function compileCpuBlocksToWasm(
     }
   }
   const cacheKey = `${tier}|${layout.signature}|c${coreIndex}|${blocks
-    .map((b) => `${b.entryPc.toString(16)}:${b.codeHash}:${b.opCount}`)
+    .map((b) => `${b.entryPc.toString(16)}:${b.codeHash}:${b.opCount}:${hashBlockIr(b)}`)
     .join(',')}|ic=${icKey}`;
 
   if (cache !== undefined) {
@@ -494,13 +582,81 @@ export function compileCpuBlocksToWasm(
   const w = new ByteWriter(2048);
   const alloc = createLocalAllocator();
 
+  // Determine per-block & region whether WRITE_PIN can ever execute (elide dead lPinExit checks)
+  const blockHasWritePinList: boolean[] = new Array<boolean>(blocks.length);
+  let anyWritePin = false;
+  for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+    const blk = blocks[bIdx]!;
+    let hasPin = false;
+    const { tape, opCount } = blk;
+    for (let i = 0; i < opCount; i++) {
+      const base = i * IR_STRIDE;
+      const op = tape[base]! as CpuOp;
+      if (op === CpuOp.WRITE_PIN) {
+        hasPin = true;
+        break;
+      }
+      if (
+        mmioProfiles !== undefined &&
+        mmioProfiles.size > 0 &&
+        (op === CpuOp.LOAD ||
+          op === CpuOp.LOAD_LINK ||
+          op === CpuOp.STORE ||
+          op === CpuOp.STORE_COND ||
+          op === CpuOp.ATOMIC_CMPSWAP)
+      ) {
+        const spaceIdx =
+          op === CpuOp.LOAD_LINK || op === CpuOp.LOAD
+            ? tape[base + 3]!
+            : op === CpuOp.STORE
+              ? tape[base + 1]!
+              : (tape[base + 4]! >>> 4) & 0xff;
+        const space = layout.spaces[spaceIdx]!;
+        const canHitMmioIc =
+          !space.directMode ||
+          ((op === CpuOp.STORE || op === CpuOp.STORE_COND) &&
+            (!space.directWritable || space.directExecutable));
+        if (canHitMmioIc) {
+          const flags =
+            op === CpuOp.STORE_COND || op === CpuOp.ATOMIC_CMPSWAP
+              ? tape[base + 4]! & 0xf
+              : tape[base + 4]!;
+          const width = unpackMemWidth(flags);
+          const checkRead =
+            op === CpuOp.LOAD || op === CpuOp.LOAD_LINK || op === CpuOp.ATOMIC_CMPSWAP;
+          const checkWrite =
+            op === CpuOp.STORE || op === CpuOp.STORE_COND || op === CpuOp.ATOMIC_CMPSWAP;
+          if (checkRead) {
+            for (const prof of collectMatchingProfiles(mmioProfiles, spaceIdx, width, false)) {
+              if (inlineHasWritePin(prof.inline!)) {
+                hasPin = true;
+                break;
+              }
+            }
+          }
+          if (!hasPin && checkWrite) {
+            for (const prof of collectMatchingProfiles(mmioProfiles, spaceIdx, width, true)) {
+              if (inlineHasWritePin(prof.inline!)) {
+                hasPin = true;
+                break;
+              }
+            }
+          }
+          if (hasPin) break;
+        }
+      }
+    }
+    blockHasWritePinList[bIdx] = hasPin;
+    if (hasPin) anyWritePin = true;
+  }
+
   // Fixed control locals
   const lCyclesLeft = alloc.alloc(VAL_I32);
   const lInsnCount = alloc.alloc(VAL_I32);
   const lNextPc = alloc.alloc(VAL_I32);
   const lExitReason = alloc.alloc(VAL_I32);
   const lBlockIdx = alloc.alloc(VAL_I32);
-  const lPinExit = alloc.alloc(VAL_I32);
+  const lPinExit = anyWritePin ? alloc.alloc(VAL_I32) : -1;
   const lTmpA = alloc.alloc(VAL_I32);
   const lTmpB = alloc.alloc(VAL_I32);
   const lTmpAddr = alloc.alloc(VAL_I32);
@@ -608,8 +764,10 @@ export function compileCpuBlocksToWasm(
   w.i32Const(0);
   emitLocalSet(w, lBlockIdx);
 
-  w.i32Const(0);
-  emitLocalSet(w, lPinExit);
+  if (anyWritePin) {
+    w.i32Const(0);
+    emitLocalSet(w, lPinExit);
+  }
 
   emitLoadPromoted();
 
@@ -678,6 +836,7 @@ export function compileCpuBlocksToWasm(
       },
       depthToDispatch,
       depthToExit,
+      blockHasWritePinList[bIdx]!,
       emitLoadPromoted,
       emitSpillPromoted,
       alloc,
@@ -802,6 +961,7 @@ function emitBlockBody(
   L: ScratchLocals,
   depthToDispatch: number,
   depthToExit: number,
+  blockHasWritePin: boolean,
   emitLoadPromoted: () => void,
   emitSpillPromoted: () => void,
   alloc: LocalAllocator,
@@ -811,7 +971,16 @@ function emitBlockBody(
 
   // 1. Optional closed-form loop fold prologue
   if (block.loopFold !== undefined) {
-    emitLoopFoldPrologue(w, layout, core, block.loopFold, regLocals, imports, L);
+    emitLoopFoldPrologue(
+      w,
+      layout,
+      core,
+      block.loopFold,
+      block.instructionCount,
+      regLocals,
+      imports,
+      L,
+    );
   }
 
   // 2. Quantum check: if (cyclesLeft < block.totalCycles) exit(QUANTUM_END)
@@ -833,9 +1002,17 @@ function emitBlockBody(
   w.u8(OP_I32_SUB);
   emitLocalSet(w, L.lCyclesLeft);
 
+  if (block.instructionCount > 0) {
+    emitLocalGet(w, L.lInsnCount);
+    w.i32Const(block.instructionCount);
+    w.u8(OP_I32_ADD);
+    emitLocalSet(w, L.lInsnCount);
+  }
+
   let insnPc = block.entryPc;
   let insnCycles = block.totalCycles;
   let insnCycleOff = 0;
+  let insnsSeen = 0;
   let pendingExitDepth = 0; // tracks IF nesting depth inside this block!
   let sawExternalMmio = false;
 
@@ -850,19 +1027,31 @@ function emitBlockBody(
     }
   };
 
+  const emitRefundInsns = (completedCount: number) => {
+    const missed = block.instructionCount - completedCount;
+    if (missed > 0) {
+      emitLocalGet(w, L.lInsnCount);
+      w.i32Const(missed);
+      w.u8(OP_I32_SUB);
+      emitLocalSet(w, L.lInsnCount);
+    }
+  };
+
   const emitJumpToPc = (pc: number, exitIfNoPin: boolean) => {
     const targetIdx = blockIndexByPc.get(pc >>> 0);
-    // If a pin write flagged exit, always exit cleanly at the boundary
-    emitLocalGet(w, L.lPinExit);
-    w.u8(OP_IF);
-    w.u8(BLOCK_VOID);
-    w.i32Const(pc | 0);
-    emitLocalSet(w, L.lNextPc);
-    w.i32Const(CPU_EXIT_PIN_FLUSH);
-    emitLocalSet(w, L.lExitReason);
-    w.u8(OP_BR);
-    w.u32(depthToExit + pendingExitDepth + 1);
-    w.u8(OP_END);
+    if (blockHasWritePin) {
+      // If a pin write flagged exit, always exit cleanly at the boundary
+      emitLocalGet(w, L.lPinExit);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+      w.i32Const(pc | 0);
+      emitLocalSet(w, L.lNextPc);
+      w.i32Const(CPU_EXIT_PIN_FLUSH);
+      emitLocalSet(w, L.lExitReason);
+      w.u8(OP_BR);
+      w.u32(depthToExit + pendingExitDepth + 1);
+      w.u8(OP_END);
+    }
 
     if (sawExternalMmio) {
       // Check if MMIO mutated attentionMask or runState
@@ -911,12 +1100,13 @@ function emitBlockBody(
       case CpuOp.NOP:
         break;
       case CpuOp.INSN_MARK:
-        if (i > 0) {
+        if (i > 0 && blockHasWritePin) {
           // If prior instruction wrote a live connected pin, stop right at this instruction boundary
           emitLocalGet(w, L.lPinExit);
           w.u8(OP_IF);
           w.u8(BLOCK_VOID);
           emitRefund(true);
+          emitRefundInsns(insnsSeen);
           w.i32Const(r | 0);
           emitLocalSet(w, L.lNextPc);
           w.i32Const(CPU_EXIT_PIN_FLUSH);
@@ -928,10 +1118,7 @@ function emitBlockBody(
         insnPc = r >>> 0;
         insnCycles = b;
         insnCycleOff = c;
-        emitLocalGet(w, L.lInsnCount);
-        w.i32Const(1);
-        w.u8(OP_I32_ADD);
-        emitLocalSet(w, L.lInsnCount);
+        insnsSeen++;
         break;
 
       case CpuOp.CONST_I32:
@@ -1399,6 +1586,9 @@ function emitBlockBody(
       }
       case CpuOp.WRITE_PIN: {
         const pin = layout.pins[r]!;
+        const resOhms = b >= 0 && b < block.f64Count ? block.f64Pool[b]! : 25;
+        const resCode =
+          Math.min(0x3fff_ffff, Math.max(1, Math.round(resOhms * 1000))) & 0x3fff_ffff;
         // Normalize level: <0 => -1, !=0 => 1, 0 => 0
         emitLocalGet(w, vMap[a]!);
         w.i32Const(0);
@@ -1413,7 +1603,7 @@ function emitBlockBody(
         w.u8(OP_END);
         emitLocalSet(w, L.lTmpA); // normLvl (-1, 0, 1)
 
-        // driveCode = normLvl < 0 ? -1 : (normLvl << 30) | (b & 0x3FFFFFFF)
+        // driveCode = normLvl < 0 ? -1 : (normLvl << 30) | resCode
         emitLocalGet(w, L.lTmpA);
         w.i32Const(0);
         w.u8(OP_I32_LT_S);
@@ -1424,7 +1614,7 @@ function emitBlockBody(
         emitLocalGet(w, L.lTmpA);
         w.i32Const(30);
         w.u8(OP_I32_SHL);
-        w.i32Const(b & 0x3fff_ffff);
+        w.i32Const(resCode);
         w.u8(OP_I32_OR);
         w.u8(OP_END);
         emitLocalSet(w, L.lTmpB); // driveCode
@@ -1448,7 +1638,7 @@ function emitBlockBody(
         w.u8(BLOCK_VOID);
         w.i32Const(pin.index);
         emitLocalGet(w, L.lTmpA);
-        w.i32Const(b);
+        w.i32Const(resCode);
         w.i32Const(insnCycleOff + insnCycles);
         w.u8(OP_CALL);
         w.u32(imports.writePin);
@@ -1493,14 +1683,16 @@ function emitBlockBody(
       case CpuOp.JUMP: {
         emitLocalGet(w, vMap[a]!);
         emitLocalSet(w, L.lNextPc);
-        emitLocalGet(w, L.lPinExit);
-        w.u8(OP_IF);
-        w.u8(BLOCK_VOID);
-        w.i32Const(CPU_EXIT_PIN_FLUSH);
-        emitLocalSet(w, L.lExitReason);
-        w.u8(OP_BR);
-        w.u32(depthToExit + pendingExitDepth + 1);
-        w.u8(OP_END);
+        if (blockHasWritePin) {
+          emitLocalGet(w, L.lPinExit);
+          w.u8(OP_IF);
+          w.u8(BLOCK_VOID);
+          w.i32Const(CPU_EXIT_PIN_FLUSH);
+          emitLocalSet(w, L.lExitReason);
+          w.u8(OP_BR);
+          w.u32(depthToExit + pendingExitDepth + 1);
+          w.u8(OP_END);
+        }
         if (sawExternalMmio) {
           w.i32Const(0);
           w.i32Load(ccb + CCB_ATTENTION_OFF);
@@ -1561,6 +1753,7 @@ function emitBlockBody(
       case CpuOp.TRAP: {
         emitSpillPromoted();
         emitRefund(true);
+        emitRefundInsns(insnsSeen > 0 ? insnsSeen : block.instructionCount);
         w.i32Const(0);
         w.i32Const(a | 0);
         w.i32Store(ccb + CCB_TRAP_ID_OFF);
@@ -2084,11 +2277,23 @@ function emitPureCpuOp(
   }
 }
 
+function emitAddFoldInsns(w: ByteWriter, L: ScratchLocals, insnCount: number): void {
+  emitLocalGet(w, L.lInsnCount);
+  emitLocalGet(w, L.lTmpA);
+  if (insnCount > 1) {
+    w.i32Const(insnCount);
+    w.u8(OP_I32_MUL);
+  }
+  w.u8(OP_I32_ADD);
+  emitLocalSet(w, L.lInsnCount);
+}
+
 function emitLoopFoldPrologue(
   w: ByteWriter,
   layout: CpuArenaLayout,
   core: CpuCoreLayout,
   fold: CpuLoopFoldPlan,
+  insnCount: number,
   regLocals: ReadonlyMap<number, number>,
   imports: ImportSlots,
   L: ScratchLocals,
@@ -2110,10 +2315,7 @@ function emitLoopFoldPrologue(
     emitLocalGet(w, L.lTmpB);
     w.u8(OP_I32_SUB);
     emitLocalSet(w, L.lCyclesLeft);
-    emitLocalGet(w, L.lInsnCount);
-    emitLocalGet(w, L.lTmpA);
-    w.u8(OP_I32_ADD);
-    emitLocalSet(w, L.lInsnCount);
+    emitAddFoldInsns(w, L, insnCount);
     w.u8(OP_END);
     return;
   }
@@ -2124,6 +2326,137 @@ function emitLoopFoldPrologue(
   w.u8(OP_I32_GE_S);
   w.u8(OP_IF);
   w.u8(BLOCK_VOID);
+
+  if (fold.kind === 'mem_affine') {
+    const space = layout.spaces[fold.spaceIndex]!;
+    // Compute byte address in L.lTmpAddr first so L.lTmpA/L.lTmpB remain free below
+    if (fold.addrMode === 'const') {
+      w.i32Const(fold.addrImm | 0);
+    } else {
+      const addrReg = core.registers[fold.addrRegIndex]!;
+      const addrLoc = regLocals.get(fold.addrRegIndex);
+      if (addrLoc !== undefined) emitLocalGet(w, addrLoc);
+      else emitLoadFromArena(w, addrReg.type, addrReg.byteOffset);
+      if (fold.addrMode === 'reg_mask_or') {
+        if (fold.addrMask !== 0xffff_ffff) {
+          w.i32Const(fold.addrMask | 0);
+          w.u8(OP_I32_AND);
+        }
+        if (fold.addrImm !== 0) {
+          w.i32Const(fold.addrImm | 0);
+          w.u8(OP_I32_OR);
+        }
+      } else if (fold.addrImm !== 0) {
+        w.i32Const(fold.addrImm | 0);
+        w.u8(OP_I32_ADD);
+      }
+    }
+    if (space.addressMask !== 0xffff_ffff) {
+      w.i32Const(space.addressMask | 0);
+      w.u8(OP_I32_AND);
+    }
+    emitLocalSet(w, L.lTmpAddr);
+
+    const emitMemAffineBody = () => {
+      // maxBudgetTrips = (cyclesLeft / loopCycles) - 1
+      emitLocalGet(w, L.lCyclesLeft);
+      w.i32Const(fold.loopCycles);
+      w.u8(OP_I32_DIV_S);
+      w.i32Const(1);
+      w.u8(OP_I32_SUB);
+      emitLocalSet(w, L.lTmpA); // maxBudgetTrips
+
+      // cur = load(space, lTmpAddr) & fold.mask
+      emitLocalGet(w, L.lTmpAddr);
+      if (fold.width === 1) w.i32Load8U(space.directArenaBase);
+      else if (fold.width === 2) w.i32Load16U(space.directArenaBase);
+      else w.i32Load(space.directArenaBase);
+      const widthMask = fold.width === 1 ? 0xff : fold.width === 2 ? 0xffff : 0xffff_ffff;
+      if (fold.mask !== widthMask) {
+        w.i32Const(fold.mask | 0);
+        w.u8(OP_I32_AND);
+      }
+      emitLocalSet(w, L.lTmpB); // cur
+
+      // distMinus1 = ((step < 0 ? cur - limit : limit - cur) - 1) & mask
+      if (fold.step < 0) {
+        emitLocalGet(w, L.lTmpB);
+        w.i32Const(fold.limit | 0);
+        w.u8(OP_I32_SUB);
+      } else {
+        w.i32Const(fold.limit | 0);
+        emitLocalGet(w, L.lTmpB);
+        w.u8(OP_I32_SUB);
+      }
+      w.i32Const(1);
+      w.u8(OP_I32_SUB);
+      if (fold.mask !== 0xffff_ffff) {
+        w.i32Const(fold.mask | 0);
+        w.u8(OP_I32_AND);
+      }
+      w.u8(OP_I64_EXTEND_I32_U);
+      emitLocalSet(w, L.lTmpI64);
+      emitLocalGet(w, L.lTmpA);
+      w.u8(OP_I64_EXTEND_I32_U);
+      emitLocalSet(w, L.lTmpI64B);
+
+      emitLocalGet(w, L.lTmpI64);
+      emitLocalGet(w, L.lTmpI64B);
+      emitLocalGet(w, L.lTmpI64);
+      emitLocalGet(w, L.lTmpI64B);
+      w.u8(OP_I64_LT_U);
+      w.u8(OP_SELECT);
+      w.u8(OP_I32_WRAP_I64);
+      emitLocalTee(w, L.lTmpA); // k
+
+      w.i32Const(0);
+      w.u8(OP_I32_GT_S);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+
+      emitLocalGet(w, L.lTmpAddr);
+      emitLocalGet(w, L.lTmpB);
+      emitLocalGet(w, L.lTmpA);
+      if (fold.step !== 1) {
+        w.i32Const(fold.step | 0);
+        w.u8(OP_I32_MUL);
+      }
+      w.u8(OP_I32_ADD);
+      if (fold.mask !== 0xffff_ffff) {
+        w.i32Const(fold.mask | 0);
+        w.u8(OP_I32_AND);
+      }
+      if (fold.width === 1) w.i32Store8(space.directArenaBase);
+      else if (fold.width === 2) w.i32Store16(space.directArenaBase);
+      else w.i32Store(space.directArenaBase);
+
+      emitLocalGet(w, L.lCyclesLeft);
+      emitLocalGet(w, L.lTmpA);
+      w.i32Const(fold.loopCycles);
+      w.u8(OP_I32_MUL);
+      w.u8(OP_I32_SUB);
+      emitLocalSet(w, L.lCyclesLeft);
+
+      emitAddFoldInsns(w, L, insnCount);
+      w.u8(OP_END);
+    };
+
+    if (fold.width > 1) {
+      const maxSafeAddr = (space.addressMask + 1 - fold.width) | 0;
+      emitLocalGet(w, L.lTmpAddr);
+      w.i32Const(maxSafeAddr);
+      w.u8(OP_I32_LE_U);
+      w.u8(OP_IF);
+      w.u8(BLOCK_VOID);
+      emitMemAffineBody();
+      w.u8(OP_END);
+    } else {
+      emitMemAffineBody();
+    }
+
+    w.u8(OP_END);
+    return;
+  }
 
   // maxBudgetTrips = (cyclesLeft / loopCycles) - 1
   emitLocalGet(w, L.lCyclesLeft);
@@ -2216,10 +2549,7 @@ function emitLoopFoldPrologue(
     w.u8(OP_I32_SUB);
     emitLocalSet(w, L.lCyclesLeft);
 
-    emitLocalGet(w, L.lInsnCount);
-    emitLocalGet(w, L.lTmpA);
-    w.u8(OP_I32_ADD);
-    emitLocalSet(w, L.lInsnCount);
+    emitAddFoldInsns(w, L, insnCount);
     w.u8(OP_END);
   } else {
     // memfill: if (k >= 4)
@@ -2293,10 +2623,7 @@ function emitLoopFoldPrologue(
     w.u8(OP_I32_SUB);
     emitLocalSet(w, L.lCyclesLeft);
 
-    emitLocalGet(w, L.lInsnCount);
-    emitLocalGet(w, L.lTmpA);
-    w.u8(OP_I32_ADD);
-    emitLocalSet(w, L.lInsnCount);
+    emitAddFoldInsns(w, L, insnCount);
 
     w.u8(OP_END);
     w.u8(OP_END);
@@ -2304,6 +2631,14 @@ function emitLoopFoldPrologue(
 
   w.u8(OP_END);
   void layout;
+}
+
+function inlineHasWritePin(inline: NonNullable<CpuMmioProfile['inline']>): boolean {
+  const { tape } = inline;
+  for (let i = 0; i < tape.length; i += IR_STRIDE) {
+    if (tape[i] === CpuOp.WRITE_PIN) return true;
+  }
+  return false;
 }
 
 function collectMatchingProfiles(
@@ -2487,6 +2822,9 @@ function emitInlineMmioFragment(
       }
       case CpuOp.WRITE_PIN: {
         const pin = layout.pins[r]!;
+        const resOhms = b >= 0 && b < inline.f64Pool.length ? inline.f64Pool[b]! : 25;
+        const resCode =
+          Math.min(0x3fff_ffff, Math.max(1, Math.round(resOhms * 1000))) & 0x3fff_ffff;
         emitLocalGet(w, fMap[a]!);
         w.i32Const(0);
         w.u8(OP_I32_LT_S);
@@ -2510,7 +2848,7 @@ function emitInlineMmioFragment(
         emitLocalGet(w, L.lTmpA);
         w.i32Const(30);
         w.u8(OP_I32_SHL);
-        w.i32Const(b & 0x3fff_ffff);
+        w.i32Const(resCode);
         w.u8(OP_I32_OR);
         w.u8(OP_END);
         emitLocalSet(w, L.lTmpB);
@@ -2532,7 +2870,7 @@ function emitInlineMmioFragment(
         w.u8(BLOCK_VOID);
         w.i32Const(pin.index);
         emitLocalGet(w, L.lTmpA);
-        w.i32Const(b);
+        w.i32Const(resCode);
         w.i32Const(cycleOff + insnCycles);
         w.u8(OP_CALL);
         w.u32(imports.writePin);
@@ -2595,14 +2933,14 @@ function emitSpaceLoad(
   }
   emitLocalSet(w, L.lTmpAddr);
 
-  const emitRamLoad = (arenaOffExpr: () => void) => {
+  const emitRamLoad = (arenaOffExpr: () => void, staticOffset = 0) => {
     arenaOffExpr();
     if (width === 1) {
-      if (signed) w.i32Load8S(0);
-      else w.i32Load8U(0);
+      if (signed) w.i32Load8S(staticOffset);
+      else w.i32Load8U(staticOffset);
     } else if (width === 2) {
       if (bigEndian) {
-        w.i32Load16U(0);
+        w.i32Load16U(staticOffset);
         emitLocalTee(w, L.lTmpA);
         w.i32Const(8);
         w.u8(OP_I32_SHR_U);
@@ -2614,25 +2952,21 @@ function emitSpaceLoad(
         w.u8(OP_I32_OR);
         if (signed) w.u8(OP_I32_EXTEND16_S);
       } else if (signed) {
-        w.i32Load16S(0);
+        w.i32Load16S(staticOffset);
       } else {
-        w.i32Load16U(0);
+        w.i32Load16U(staticOffset);
       }
     } else if (width === 4) {
-      w.i32Load(0);
+      w.i32Load(staticOffset);
       if (bigEndian) emitSwap32(w, L);
     } else {
-      w.i64Load(0);
+      w.i64Load(staticOffset);
       if (bigEndian) emitSwap64(w, L);
     }
   };
 
   if (space.directMode) {
-    emitRamLoad(() => {
-      emitLocalGet(w, L.lTmpAddr);
-      w.i32Const(space.directArenaBase);
-      w.u8(OP_I32_ADD);
-    });
+    emitRamLoad(() => emitLocalGet(w, L.lTmpAddr), space.directArenaBase);
     emitLocalSet(w, dstLoc);
     return;
   }
@@ -2780,11 +3114,11 @@ function emitSpaceStore(
   }
   emitLocalSet(w, L.lTmpAddr);
 
-  const emitRamStore = (arenaOffExpr: () => void) => {
+  const emitRamStore = (arenaOffExpr: () => void, staticOffset = 0) => {
     arenaOffExpr();
     if (width === 1) {
       emitLocalGet(w, valLoc);
-      w.i32Store8(0);
+      w.i32Store8(staticOffset);
     } else if (width === 2) {
       emitLocalGet(w, valLoc);
       if (bigEndian) {
@@ -2800,24 +3134,20 @@ function emitSpaceStore(
         w.u8(OP_I32_SHL);
         w.u8(OP_I32_OR);
       }
-      w.i32Store16(0);
+      w.i32Store16(staticOffset);
     } else if (width === 4) {
       emitLocalGet(w, valLoc);
       if (bigEndian) emitSwap32(w, L);
-      w.i32Store(0);
+      w.i32Store(staticOffset);
     } else {
       emitLocalGet(w, valLoc);
       if (bigEndian) emitSwap64(w, L);
-      w.i64Store(0);
+      w.i64Store(staticOffset);
     }
   };
 
   if (space.directMode && space.directWritable && !space.directExecutable) {
-    emitRamStore(() => {
-      emitLocalGet(w, L.lTmpAddr);
-      w.i32Const(space.directArenaBase);
-      w.u8(OP_I32_ADD);
-    });
+    emitRamStore(() => emitLocalGet(w, L.lTmpAddr), space.directArenaBase);
     emitPeerReservationInvalidation(w, layout, core, space.index, L);
     return;
   }

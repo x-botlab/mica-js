@@ -15,6 +15,7 @@ export interface ClockAttachedCore {
   readonly isActive: () => boolean;
   readonly currentTimePs: () => number;
   readonly flagReschedule: () => void;
+  readonly flagRescheduleIfBefore: (duePs: number) => void;
   readonly updateCyclePsInArena: (cyclePs: number) => void;
 }
 
@@ -143,6 +144,7 @@ export class CpuClockDomainImpl implements CpuClockDomain {
   readonly activeTimers = new Set<CpuTimerImpl>();
   readonly cores = new Set<ClockAttachedCore>();
   private activeCoreTimeReader: (() => number) | undefined;
+  activeTimePs = -1;
 
   constructor(
     readonly owner: Instance,
@@ -206,14 +208,14 @@ export class CpuClockDomainImpl implements CpuClockDomain {
   }
 
   currentNowPs(): number {
+    if (this.activeTimePs >= 0) return this.activeTimePs;
     return this.activeCoreTimeReader !== undefined ? this.activeCoreTimeReader() : this.board.time;
   }
 
   notifyTimerArmed(duePs: number): void {
-    void duePs;
     for (const core of this.board.cpuCores) {
       if (core.isActive()) {
-        core.flagReschedule();
+        core.flagRescheduleIfBefore(duePs);
       }
     }
   }

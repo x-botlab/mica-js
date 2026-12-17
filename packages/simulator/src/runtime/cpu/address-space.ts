@@ -77,7 +77,7 @@ export interface CpuSpaceSlowHost {
   ) => void;
   readonly onExecutableWrite: (memory: string, offset: number, size: number) => void;
   readonly onMmioICPromoted: (pc: number, profile: CpuMmioProfile) => void;
-  readonly onExternalMmioEffect: () => void;
+  readonly onExternalMmioEffect: (isWrite: boolean) => void;
 }
 
 export class CpuAddressSpaceImpl implements CpuAddressSpace {
@@ -501,13 +501,20 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
     const mmio = this.findMmioRange(addr, width);
     if (mmio !== undefined) {
       if (width === 8) {
-        const lo = mmio.read(addr, 4) >>> 0;
-        const hi = mmio.read((addr + 4) >>> 0, 4) >>> 0;
-        host.onExternalMmioEffect();
+        let lo: number;
+        let hi: number;
+        if (host.endianness === 'big') {
+          hi = mmio.read(addr, 4) >>> 0;
+          lo = mmio.read((addr + 4) >>> 0, 4) >>> 0;
+        } else {
+          lo = mmio.read(addr, 4) >>> 0;
+          hi = mmio.read((addr + 4) >>> 0, 4) >>> 0;
+        }
+        host.onExternalMmioEffect(false);
         return BigInt.asIntN(64, (BigInt(hi) << 32n) | BigInt(lo));
       }
       const raw = mmio.read(addr, width);
-      host.onExternalMmioEffect();
+      host.onExternalMmioEffect(false);
       if (width < 4) {
         const mask = width === 1 ? 0xff : 0xffff;
         let v = raw & mask;
@@ -546,14 +553,19 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
       if (!mem.writable) {
         if (mem.onWrite !== undefined) {
           if (width === 8) {
-            const lo = Number(BigInt.asUintN(32, value as bigint));
-            const hi = Number(BigInt.asUintN(32, (value as bigint) >> 32n));
-            mem.onWrite(addr, lo >>> 0, 4);
-            mem.onWrite((addr + 4) >>> 0, hi >>> 0, 4);
+            const lo = Number(BigInt.asUintN(32, value as bigint)) >>> 0;
+            const hi = Number(BigInt.asUintN(32, (value as bigint) >> 32n)) >>> 0;
+            if (host.endianness === 'big') {
+              mem.onWrite(addr, hi, 4);
+              mem.onWrite((addr + 4) >>> 0, lo, 4);
+            } else {
+              mem.onWrite(addr, lo, 4);
+              mem.onWrite((addr + 4) >>> 0, hi, 4);
+            }
           } else {
             mem.onWrite(addr, (value as number) >>> 0, width);
           }
-          host.onExternalMmioEffect();
+          host.onExternalMmioEffect(true);
           if (mem.executable) {
             const memOff = mem.offset + (addr - mem.base);
             host.onExecutableWrite(mem.memory, memOff, width);
@@ -589,13 +601,20 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
     if (mmio !== undefined) {
       if (width === 8) {
         const bi = value as bigint;
-        mmio.write(addr, 4, Number(BigInt.asUintN(32, bi)));
-        mmio.write((addr + 4) >>> 0, 4, Number(BigInt.asUintN(32, bi >> 32n)));
-        host.onExternalMmioEffect();
+        const lo = Number(BigInt.asUintN(32, bi)) >>> 0;
+        const hi = Number(BigInt.asUintN(32, bi >> 32n)) >>> 0;
+        if (host.endianness === 'big') {
+          mmio.write(addr, 4, hi);
+          mmio.write((addr + 4) >>> 0, 4, lo);
+        } else {
+          mmio.write(addr, 4, lo);
+          mmio.write((addr + 4) >>> 0, 4, hi);
+        }
+        host.onExternalMmioEffect(true);
         return;
       }
       mmio.write(addr, width, (value as number) >>> 0);
-      host.onExternalMmioEffect();
+      host.onExternalMmioEffect(true);
       this.recordMmioAccess(mmio, addr, width, true, host);
       return;
     }

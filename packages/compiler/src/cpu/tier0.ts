@@ -397,6 +397,7 @@ export class Tier0Interpreter {
     views: CpuArenaViews,
     core: CpuCoreLayout,
     fold: CpuLoopFoldPlan,
+    insnCount: number,
     callbacks: CpuRuntimeCallbacks,
   ): void {
     const ccb = core.ccbOffset;
@@ -407,7 +408,7 @@ export class Tier0Interpreter {
         const consumed = trips * fold.loopCycles;
         views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2] = cyclesLeft - consumed;
         views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3] =
-          views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3]! + BigInt(trips);
+          views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3]! + BigInt(trips * insnCount);
       }
       return;
     }
@@ -416,19 +417,62 @@ export class Tier0Interpreter {
     const maxBudgetTrips = Math.floor(cyclesLeft / fold.loopCycles) - 1;
     if (maxBudgetTrips <= 0) return;
 
+    if (fold.kind === 'mem_affine') {
+      const space = layout.spaces[fold.spaceIndex]!;
+      if (!space.directMode || !space.directWritable || space.directExecutable) return;
+      let rawAddr: number;
+      if (fold.addrMode === 'const') {
+        rawAddr = fold.addrImm;
+      } else {
+        const regVal = readRegU32(views, core.registers[fold.addrRegIndex]!);
+        rawAddr =
+          fold.addrMode === 'reg_mask_or'
+            ? ((regVal & fold.addrMask) | fold.addrImm) >>> 0
+            : (regVal + fold.addrImm) >>> 0;
+      }
+      const addr = (rawAddr & space.addressMask) >>> 0;
+      if (fold.width > 1) {
+        const maxSafe = (space.addressMask + 1 - fold.width) >>> 0;
+        if (addr > maxSafe) return;
+      }
+      const arenaOff = space.directArenaBase + addr;
+      const widthMask = fold.width === 1 ? 0xff : fold.width === 2 ? 0xffff : 0xffff_ffff;
+      const rawCur =
+        fold.width === 1
+          ? views.u8[arenaOff]!
+          : fold.width === 2
+            ? views.dv.getUint16(arenaOff, true)
+            : views.dv.getUint32(arenaOff, true);
+      const cur = (rawCur & fold.mask & widthMask) >>> 0;
+      const distRaw =
+        (fold.step < 0 ? (cur - fold.limit) & fold.mask : (fold.limit - cur) & fold.mask) >>> 0;
+      const dist = distRaw === 0 ? (fold.mask >>> 0) + 1 : distRaw;
+      const k = Math.min(dist - 1, maxBudgetTrips);
+      if (k > 0) {
+        const nextVal = ((cur + fold.step * k) & fold.mask) >>> 0;
+        if (fold.width === 1) views.u8[arenaOff] = nextVal & 0xff;
+        else if (fold.width === 2) views.dv.setUint16(arenaOff, nextVal & 0xffff, true);
+        else views.dv.setInt32(arenaOff, nextVal | 0, true);
+        views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2] = cyclesLeft - k * fold.loopCycles;
+        views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3] =
+          views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3]! + BigInt(k * insnCount);
+      }
+      return;
+    }
+
     if (fold.kind === 'affine') {
       const reg = core.registers[fold.regIndex]!;
       const cur = readRegU32(views, reg) & fold.mask;
       const distRaw =
-        fold.step < 0 ? (cur - fold.limit) & fold.mask : (fold.limit - cur) & fold.mask;
-      const dist = distRaw === 0 ? fold.mask + 1 : distRaw;
+        (fold.step < 0 ? (cur - fold.limit) & fold.mask : (fold.limit - cur) & fold.mask) >>> 0;
+      const dist = distRaw === 0 ? (fold.mask >>> 0) + 1 : distRaw;
       const k = Math.min(dist - 1, maxBudgetTrips);
       if (k > 0) {
         const nextVal = (cur + fold.step * k) & fold.mask;
         writeRegU32(views, reg, nextVal);
         views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2] = cyclesLeft - k * fold.loopCycles;
         views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3] =
-          views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3]! + BigInt(k);
+          views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3]! + BigInt(k * insnCount);
       }
       return;
     }
@@ -438,10 +482,10 @@ export class Tier0Interpreter {
       const ptrReg = core.registers[fold.ptrRegIndex]!;
       const curCnt = readRegU32(views, cntReg) & fold.cntMask;
       const distRaw =
-        fold.cntStep < 0
+        (fold.cntStep < 0
           ? (curCnt - fold.cntLimit) & fold.cntMask
-          : (fold.cntLimit - curCnt) & fold.cntMask;
-      const dist = distRaw === 0 ? fold.cntMask + 1 : distRaw;
+          : (fold.cntLimit - curCnt) & fold.cntMask) >>> 0;
+      const dist = distRaw === 0 ? (fold.cntMask >>> 0) + 1 : distRaw;
       const k = Math.min(dist - 1, maxBudgetTrips);
       if (k >= 4) {
         const ptr = readRegU32(views, ptrReg);
@@ -454,7 +498,7 @@ export class Tier0Interpreter {
           writeRegU32(views, cntReg, (curCnt + fold.cntStep * done) & fold.cntMask);
           views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2] = cyclesLeft - done * fold.loopCycles;
           views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3] =
-            views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3]! + BigInt(done);
+            views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3]! + BigInt(done * insnCount);
         }
       }
     }
@@ -478,7 +522,7 @@ export class Tier0Interpreter {
     const pcReg = core.registers[core.pcRegIndex]!;
 
     if (allowFold && block.loopFold !== undefined) {
-      this.tryFoldLoop(layout, views, core, block.loopFold, callbacks);
+      this.tryFoldLoop(layout, views, core, block.loopFold, block.instructionCount, callbacks);
     }
 
     const cyclesLeft = views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2]!;
@@ -1133,7 +1177,10 @@ export class Tier0Interpreter {
           const pin = layout.pins[r]!;
           const lvl = valI32[a]!;
           const normLvl = lvl < 0 ? -1 : lvl !== 0 ? 1 : 0;
-          const driveCode = normLvl < 0 ? -1 : (normLvl << 30) | (b & 0x3fff_ffff);
+          const resOhms = b >= 0 && b < block.f64Count ? block.f64Pool[b]! : 25;
+          const resCode =
+            Math.min(0x3fff_ffff, Math.max(1, Math.round(resOhms * 1000))) & 0x3fff_ffff;
+          const driveCode = normLvl < 0 ? -1 : (normLvl << 30) | resCode;
           const prevCode = views.i32[(pin.arenaOffset + PIN_DRIVE_CODE_OFF) >>> 2]!;
           if (prevCode !== driveCode) {
             views.i32[(pin.arenaOffset + PIN_DRIVE_CODE_OFF) >>> 2] = driveCode;
@@ -1141,7 +1188,7 @@ export class Tier0Interpreter {
               (views.i32[(pin.arenaOffset + PIN_CONNECTED_AND_LEVEL_OFF) >>> 2]! & 0x8000_0000) !==
               0;
             if (connected) {
-              callbacks.writePinDrive(pin.index, normLvl, b, insnCycleOff + insnCycles);
+              callbacks.writePinDrive(pin.index, normLvl, resCode, insnCycleOff + insnCycles);
               pinExit = true;
             }
           }

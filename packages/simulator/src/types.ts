@@ -694,7 +694,9 @@ export interface BoardOptions {
   /** uint32，省略为 0；实例派生算法见 execution/random。 */
   readonly seed?: number;
   readonly execution?: 'throughput' | 'precise';
-  /** CPU execution quantum in integer picoseconds, default 10_000_000. */
+  /**
+   * @deprecated Execution quantum in integer picoseconds for legacy `attachJit` and DDL process scheduling (default `10_000_000`). Single-core native `attachCpu` execution is purely event-driven and does not slice by `cpuQuantum`.
+   */
   readonly cpuQuantum?: number;
   /**
    * 显式启用受调度边界约束的合批执行；省略为 `false`，存在时必须为布尔值。
