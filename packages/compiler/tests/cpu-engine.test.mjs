@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  CCB_ATTENTION_OFF,
   CCB_BURST_END_PS_OFF,
   CCB_CYCLES_LEFT_OFF,
   CCB_CYCLE_PS_OFF,
   CCB_INSN_COUNT_OFF,
   CCB_PC_OFF,
   CCB_RUN_STATE_OFF,
+  CPU_EXIT_ATTENTION,
   CPU_EXIT_HALT,
   CPU_EXIT_PIN_FLUSH,
   CPU_EXIT_QUANTUM_END,
@@ -1522,4 +1524,203 @@ test('inline MMIO fragments execute LOAD/STORE on directMode and staticRanges sp
   assert.equal(arena.views.u32[layout.cores[0].regByName.get('r2').byteOffset >>> 2], 777);
   assert.equal(slowReads, 1, 'only the unsupported inline fragment should fall back to slow read');
   assert.equal(slowWrites, 0, 'direct __periph store should stay inline');
+});
+
+test('Tier-0 nearestFloat tie-to-even matches IEEE-754 and Wasm f32/f64.nearest', () => {
+  const layout = computeCpuArenaLayout(
+    [
+      {
+        id: 'c0',
+        isaId: 'test',
+        codeSpace: 'bus',
+        endianness: 'little',
+        registers: [
+          { name: 'pc', type: 'u32', role: 'pc' },
+          { name: 'f0', type: 'f32' },
+          { name: 'f1', type: 'f32' },
+          { name: 'd0', type: 'f64' },
+          { name: 'd1', type: 'f64' },
+        ],
+        flags: [],
+      },
+    ],
+    [
+      {
+        name: 'bus',
+        addressBits: 16,
+        directSlice: { memory: 'ram', offset: 0, size: 65536, writable: true, executable: true },
+      },
+    ],
+    [{ name: 'ram', size: 65536 }],
+    [],
+  );
+
+  const s = new CpuIrSessionBuilder();
+  const blk = optimizeCpuBlock(
+    layout,
+    buildCpuBlock(s, {
+      layout,
+      coreIndex: 0,
+      entryPc: 0,
+      code: new Uint8Array(16),
+      codeBase: 0,
+      codeLimit: 4,
+      decodeInstruction(_pc, _c, _b, ir) {
+        ir.writeReg('f1', ir.nearestF32(ir.readReg('f0')));
+        ir.writeReg('d1', ir.nearestF64(ir.readReg('d0')));
+        ir.fallthrough(4);
+        return { size: 4, cycles: 1 };
+      },
+    }),
+  );
+
+  const art = compileCpuBlocksToWasm(layout, 0, [blk], 1);
+  assert.ok(art);
+
+  const tier0 = new Tier0Interpreter();
+  const a0 = createTestArena(layout);
+  const a1 = createTestArena(layout);
+  const inst1 = instantiateCpuArtifact(art, a1.memory, noopCallbacks());
+  const core0 = layout.cores[0];
+  const f0Off = core0.regByName.get('f0').byteOffset;
+  const f1Off = core0.regByName.get('f1').byteOffset;
+  const d0Off = core0.regByName.get('d0').byteOffset;
+  const d1Off = core0.regByName.get('d1').byteOffset;
+
+  const cases = [
+    [2.5, 2],
+    [1.5, 2],
+    [0.5, 0],
+    [-0.5, -0],
+    [-1.5, -2],
+    [-2.5, -2],
+    [-3.5, -4],
+    [3.5, 4],
+  ];
+  for (const [input, expected] of cases) {
+    initCoreArena(a0.views, layout, 0, 1000, 10);
+    initCoreArena(a1.views, layout, 0, 1000, 10);
+    a0.views.dv.setFloat32(f0Off, input, true);
+    a1.views.dv.setFloat32(f0Off, input, true);
+    a0.views.dv.setFloat64(d0Off, input, true);
+    a1.views.dv.setFloat64(d0Off, input, true);
+
+    tier0.runBlock(layout, a0.views, blk, noopCallbacks(), false, false);
+    inst1.run();
+
+    const t0F32 = a0.views.dv.getFloat32(f1Off, true);
+    const t1F32 = a1.views.dv.getFloat32(f1Off, true);
+    const t0F64 = a0.views.dv.getFloat64(d1Off, true);
+    const t1F64 = a1.views.dv.getFloat64(d1Off, true);
+    assert.ok(
+      Object.is(t0F32, expected),
+      `f32 nearest(${input}): got ${t0F32}, expected ${expected}`,
+    );
+    assert.ok(Object.is(t0F32, t1F32), `f32 Tier-0 (${t0F32}) vs Tier-1 (${t1F32}) for ${input}`);
+    assert.ok(
+      Object.is(t0F64, expected),
+      `f64 nearest(${input}): got ${t0F64}, expected ${expected}`,
+    );
+    assert.ok(Object.is(t0F64, t1F64), `f64 Tier-0 (${t0F64}) vs Tier-1 (${t1F64}) for ${input}`);
+  }
+});
+
+test('Slow MMIO attention exits at next INSN_MARK in Tier-0 and Tier-1 Wasm with exact refund', () => {
+  const layout = computeCpuArenaLayout(
+    [
+      {
+        id: 'c0',
+        isaId: 'test',
+        codeSpace: 'bus',
+        endianness: 'little',
+        registers: [
+          { name: 'pc', type: 'u32', role: 'pc' },
+          { name: 'r0', type: 'u32' },
+        ],
+        flags: [],
+      },
+    ],
+    [{ name: 'bus', addressBits: 32, pageBits: 12 }],
+    [{ name: 'sram', size: 4096 }],
+    [],
+  );
+
+  const s = new CpuIrSessionBuilder();
+  const block = optimizeCpuBlock(
+    layout,
+    buildCpuBlock(s, {
+      layout,
+      coreIndex: 0,
+      entryPc: 0,
+      code: new Uint8Array(16),
+      codeBase: 0,
+      codeLimit: 12,
+      decodeInstruction(pc, _c, _b, ir) {
+        if (pc === 0) {
+          ir.store('bus', 4, ir.constI32(0x4000_0000), ir.constI32(1));
+          ir.fallthrough(4);
+          return { size: 4, cycles: 2 };
+        }
+        if (pc === 4) {
+          ir.store('bus', 4, ir.constI32(0x4000_0000), ir.constI32(2));
+          ir.fallthrough(8);
+          return { size: 4, cycles: 3 };
+        }
+        ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(1)));
+        ir.branch(12);
+        return { size: 4, cycles: 1 };
+      },
+    }),
+  );
+
+  assert.equal(block.instructionCount, 3);
+  assert.equal(block.totalCycles, 6);
+
+  const art = compileCpuBlocksToWasm(layout, 0, [block], 1);
+  assert.ok(art);
+
+  const core0 = layout.cores[0];
+  const runAndAssert = (mode) => {
+    const arena = createTestArena(layout);
+    initCoreArena(arena.views, layout, 0, 1000, 100);
+    const writes = [];
+    const cbs = noopCallbacks({
+      mmioWrite32(_space, addr, _width, val) {
+        writes.push([addr >>> 0, val >>> 0]);
+        if (val === 1) {
+          // Simulate onExternalMmioEffect setting CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED after a pin-mutating MMIO write
+          arena.views.u32[(core0.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = (1 << 2) | (1 << 3);
+        }
+      },
+    });
+    const exit =
+      mode === 'tier0'
+        ? new Tier0Interpreter().runBlock(layout, arena.views, block, cbs, false, false)
+        : instantiateCpuArtifact(art, arena.memory, cbs).run();
+
+    assert.equal(exit, CPU_EXIT_ATTENTION, `${mode}: must exit with CPU_EXIT_ATTENTION`);
+    assert.deepEqual(
+      writes,
+      [[0x4000_0000, 1]],
+      `${mode}: second MMIO write must not run before boundary`,
+    );
+    assert.equal(
+      arena.views.u32[(core0.ccbOffset + CCB_PC_OFF) >>> 2],
+      4,
+      `${mode}: nextPc must be 4`,
+    );
+    assert.equal(
+      arena.views.i32[(core0.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2],
+      98,
+      `${mode}: cyclesLeft must refund insns 2..3 (100 - 2 = 98)`,
+    );
+    assert.equal(
+      arena.views.u64[(core0.ccbOffset + CCB_INSN_COUNT_OFF) >>> 3],
+      1n,
+      `${mode}: insnCount must reflect only 1 executed instruction`,
+    );
+  };
+
+  runAndAssert('tier0');
+  runAndAssert('tier1');
 });

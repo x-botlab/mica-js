@@ -918,7 +918,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
       onExternalMmioEffect: (isWrite: boolean) => {
         if (!board.boundaryIsClean()) {
           this.activeBurstExternalEffect = true;
-          this.flagReschedule();
+          this.attentionMask |= CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED;
+          if (this.views !== undefined) {
+            this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+          }
         } else if (isWrite && board.cpuCores.length > 1) {
           this.activeBurstExternalEffect = true;
         }
@@ -1289,7 +1292,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
   markExternalMmioEffect(): void {
     this.activeBurstExternalEffect = true;
     if (!this.runtime.board.boundaryIsClean()) {
-      this.flagReschedule();
+      this.attentionMask |= CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED;
+      if (this.views !== undefined) {
+        this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+      }
     }
   }
 

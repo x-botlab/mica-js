@@ -180,6 +180,7 @@ import {
   CCB_TRAP_ARG1_OFF,
   CCB_TRAP_ID_OFF,
   CCB_TRAP_PC_OFF,
+  CPU_ATTN_RESCHED,
   CPU_DISPATCH_MASK,
   CPU_EXIT_ATTENTION,
   CPU_EXIT_HALT,
@@ -4037,6 +4038,7 @@ function emitBlockBody(
   let insnsSeen = 0;
   let pendingExitDepth = 0; // tracks IF nesting depth inside this block!
   let sawExternalMmio = false;
+  let sawMmioInThisInsn = false;
 
   const emitRefund = (afterThisInsn: boolean) => {
     const consumed = afterThisInsn ? insnCycleOff + insnCycles : insnCycleOff;
@@ -4253,6 +4255,30 @@ function emitBlockBody(
           w.u8(OP_BR);
           w.u32(depthToExit + pendingExitDepth + 1);
           w.u8(OP_END);
+        }
+        if (i > 0 && sawMmioInThisInsn) {
+          // If prior instruction ran an external MMIO op that raised pin-flush/IRQ/debug/runState
+          // (excluding bare CPU_ATTN_RESCHED such as SMC/IC-promotion which take effect at block end),
+          // exit right at this instruction boundary so board.solve() runs before the next instruction.
+          w.i32Const(0);
+          w.i32Load(ccb + CCB_ATTENTION_OFF);
+          w.i32Const(~CPU_ATTN_RESCHED);
+          w.u8(OP_I32_AND);
+          w.i32Const(0);
+          w.i32Load(ccb + CCB_RUN_STATE_OFF);
+          w.u8(OP_I32_OR);
+          w.u8(OP_IF);
+          w.u8(BLOCK_VOID);
+          emitRefund(true);
+          emitRefundInsns(insnsSeen);
+          w.i32Const(r | 0);
+          emitLocalSet(w, L.lNextPc);
+          w.i32Const(CPU_EXIT_ATTENTION);
+          emitLocalSet(w, L.lExitReason);
+          w.u8(OP_BR);
+          w.u32(depthToExit + pendingExitDepth + 1);
+          w.u8(OP_END);
+          sawMmioInThisInsn = false;
         }
         insnPc = r >>> 0;
         insnCycles = b;
@@ -4484,6 +4510,7 @@ function emitBlockBody(
           (constAddr === undefined || findStaticRange(space, constAddr, width) === undefined)
         ) {
           sawExternalMmio = true;
+          sawMmioInThisInsn = true;
         }
         emitSpaceLoad(
           w,
@@ -4526,6 +4553,7 @@ function emitBlockBody(
           staticRange !== undefined && staticRange.writable && !staticRange.executable;
         if (!directFast && !staticFast) {
           sawExternalMmio = true;
+          sawMmioInThisInsn = true;
         }
         emitSpaceStore(
           w,
@@ -4557,7 +4585,10 @@ function emitBlockBody(
         const width = unpackMemWidth(c);
         const signed = unpackMemSigned(c);
         const bigEndian = unpackMemBigEndian(c);
-        if (!space.directMode) sawExternalMmio = true;
+        if (!space.directMode) {
+          sawExternalMmio = true;
+          sawMmioInThisInsn = true;
+        }
         emitSpaceLoad(
           w,
           layout,
@@ -4603,6 +4634,7 @@ function emitBlockBody(
         const bigEndian = unpackMemBigEndian(flags);
         if (!space.directMode || !space.directWritable || space.directExecutable) {
           sawExternalMmio = true;
+          sawMmioInThisInsn = true;
         }
         w.i32Const(0);
         w.i32Load(ccb + CCB_EXCL_VALID_OFF);
@@ -4660,7 +4692,10 @@ function emitBlockBody(
         const space = layout.spaces[spaceIdx]!;
         const width = unpackMemWidth(flags);
         const bigEndian = unpackMemBigEndian(flags);
-        if (!space.directMode) sawExternalMmio = true;
+        if (!space.directMode) {
+          sawExternalMmio = true;
+          sawMmioInThisInsn = true;
+        }
         emitSpaceLoad(
           w,
           layout,

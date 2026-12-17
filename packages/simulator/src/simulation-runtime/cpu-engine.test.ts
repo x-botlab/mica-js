@@ -4142,4 +4142,221 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     expect(tp.slowDeclinedReads).toBe(64);
     expect(tp.slowUnsupportedReads).toBe(64);
   });
+
+  it('31. exits at next INSN_MARK after pin-mutating slow MMIO writes so back-to-back strobes and readbacks stay exact', () => {
+    const mcuB = createDeviceBuilder({ name: 'StrobeMcu' });
+    mcuB.pin({ name: 'VDD' });
+    mcuB.pin({ name: 'GND' });
+    mcuB.pin({ name: 'WR', low: 0.8, high: 2.0 });
+    mcuB.pin({ name: 'ACK', low: 0.8, high: 2.0 });
+    mcuB.memory({ name: 'flash', length: 256 });
+    const mcuModel = mcuB.finish();
+
+    const respB = createDeviceBuilder({ name: 'StrobeResponder' });
+    respB.pin({ name: 'VDD' });
+    respB.pin({ name: 'GND' });
+    respB.pin({ name: 'WR', low: 0.8, high: 2.0 });
+    respB.pin({ name: 'ACK', low: 0.8, high: 2.0 });
+    respB.state({ name: 'pulses', type: types.number, initial: 0 });
+    respB.reaction(
+      {
+        name: 'onWr',
+        sourcePath: ['WR', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'p',
+        current: 'c',
+        captures: [],
+      },
+      {},
+      (b, { previous, current }) => {
+        b.if(
+          b.and(b.equal(types.logic, previous, types.logic.members.high), (r) =>
+            r.equal(types.logic, current, types.logic.members.low),
+          ),
+          (t) => {
+            t.writeState('pulses', t.add(t.readState('pulses', types.number), 1));
+            t.writeIntent('ACK', t.resistor('VDD', 50));
+          },
+        );
+        b.if(
+          b.and(b.equal(types.logic, previous, types.logic.members.low), (r) =>
+            r.equal(types.logic, current, types.logic.members.high),
+          ),
+          (t) => {
+            t.writeIntent('ACK', t.resistor('GND', 50));
+          },
+        );
+      },
+    );
+    const periphModel = respB.finish();
+
+    const runMode = (execution: 'throughput' | 'precise') => {
+      let seenPulses = 0;
+      let readHigh = -1;
+      let readLow = -1;
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create(ctx: DeviceContext) {
+            const clock = ctx.createClockDomain({ cyclePs: 100 });
+            const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32, pageBits: 12 });
+            bus.mapMemory({
+              base: 0,
+              size: 256,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            bus.mapMmio({
+              base: 0x4000_0000,
+              size: 0x100,
+              read(addr) {
+                if (addr === 0x4000_0004) return ctx.readPinLevel('ACK') === 1 ? 1 : 0;
+                return 0;
+              },
+              write(addr, _w, val) {
+                if (addr === 0x4000_0000) {
+                  ctx.writePinDrive('WR', val !== 0 ? 1 : 0, 50);
+                }
+              },
+            });
+
+            // Single basic block executing 20 iterations of:
+            //   WR = 1; WR = 0; r1 = read(ACK); WR = 1; r2 = read(ACK); r0--; if (r0 > 0) loop
+            // All in ONE basic block without inline MMIO — every pin-mutating slow MMIO write must
+            // exit at the next INSN_MARK so responder observes every falling & rising edge and ACK updates!
+            const prog = new Uint8Array(64);
+            write32Words(prog, [1, 2, 3, 4, 5, 6, 99]);
+            ctx.loadBytes('flash', prog, 0);
+
+            const reg = ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'strobe',
+              clock,
+              codeSpace: bus,
+              powerPins: { high: 'VDD', low: 'GND' },
+              registers: [
+                { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+                { name: 'r0', type: 'u32', initial: 20 },
+                { name: 'r1', type: 'u32', initial: 0 },
+                { name: 'r2', type: 'u32', initial: 0 },
+              ],
+              decodeInstruction(pc, code, base, ir) {
+                const op = new DataView(code.buffer, code.byteOffset, code.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op === 1) {
+                  ir.store('bus', 4, ir.constI32(0x4000_0000), ir.constI32(1));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 2) {
+                  ir.store('bus', 4, ir.constI32(0x4000_0000), ir.constI32(0));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 3) {
+                  ir.writeReg('r1', ir.load('bus', 4, ir.constI32(0x4000_0004)));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 4) {
+                  ir.store('bus', 4, ir.constI32(0x4000_0000), ir.constI32(1));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 5) {
+                  ir.writeReg('r2', ir.load('bus', 4, ir.constI32(0x4000_0004)));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 6) {
+                  const next = ir.subI32(ir.readReg('r0'), ir.constI32(1));
+                  ir.writeReg('r0', next);
+                  ir.condBranch(ir.gtSI32(next, ir.constI32(0)), 0, pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            });
+
+            return {
+              sync() {
+                readHigh = reg.handle.readReg('r1') as number;
+                readLow = reg.handle.readReg('r2') as number;
+              },
+              dispose() {},
+            };
+          },
+        },
+        {
+          id: 'responder',
+          model: periphModel,
+          create(ctx: DeviceContext) {
+            const pulses = ctx.bindState<number>('pulses');
+            return {
+              sync() {
+                seenPulses = pulses.read();
+              },
+              dispose() {},
+            };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'u1', type: 'mcu' },
+            { id: 'p1', type: 'responder' },
+          ],
+          nets: [
+            {
+              id: 'vdd',
+              voltage: 3.3,
+              pins: [
+                { instance: 'u1', pin: 'VDD' },
+                { instance: 'p1', pin: 'VDD' },
+              ],
+            },
+            {
+              id: 'gnd',
+              voltage: 0,
+              pins: [
+                { instance: 'u1', pin: 'GND' },
+                { instance: 'p1', pin: 'GND' },
+              ],
+            },
+            {
+              id: 'wr',
+              pins: [
+                { instance: 'u1', pin: 'WR' },
+                { instance: 'p1', pin: 'WR' },
+              ],
+            },
+            {
+              id: 'ack',
+              pins: [
+                { instance: 'u1', pin: 'ACK' },
+                { instance: 'p1', pin: 'ACK' },
+              ],
+            },
+          ],
+        },
+        { execution },
+      );
+      board.runUntil(100_000);
+      board.dispose();
+      return { seenPulses, readHigh, readLow };
+    };
+
+    const tp = runMode('throughput');
+    const pr = runMode('precise');
+    expect(tp).toEqual({ seenPulses: 20, readHigh: 1, readLow: 0 });
+    expect(pr).toEqual({ seenPulses: 20, readHigh: 1, readLow: 0 });
+  });
 });
