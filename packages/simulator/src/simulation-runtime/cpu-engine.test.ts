@@ -3820,4 +3820,326 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     expect([...sramView].slice(0, 4)).toEqual([0xef, 0xbe, 0xad, 0xde]);
     board.dispose();
   });
+
+  it('30. supports LOAD/STORE on private direct & staticRanges spaces inside inline MMIO fragments and emitReadStatic returning undefined', () => {
+    const readU32LE = (b: BorrowedBytes, off: number) =>
+      (b[off]! | (b[off + 1]! << 8) | (b[off + 2]! << 16) | (b[off + 3]! << 24)) >>> 0;
+
+    const runScenario = (execution: 'throughput' | 'precise') => {
+      const b = createDeviceBuilder({ name: 'PeriphInlineMmioMcu' });
+      b.memory({ name: 'flash', length: 128 });
+      b.memory({ name: '__periph', length: 256, public: true });
+      b.memory({ name: 'auxram', length: 64, public: true });
+      const model = b.finish();
+
+      // Program: loop 64 times:
+      //   1: read 32-bit inline MMIO @ 0x4000_0000 (__periph direct space offset 0x10), add 3, write back @ 0x4000_0000
+      //   2: read 16-bit signed inline MMIO @ 0x4000_0004 (__periph direct space offset 0x20, holds 0xfffe = -2), add to r2
+      //   3: read 32-bit inline MMIO @ 0x4000_0008 (auxram staticRange offset 0x1004), add 1, write back @ 0x4000_0008
+      //   4: read 32-bit non-inlineable MMIO @ 0x4000_000c (emitReadStatic returns undefined), add to r3
+      //   5: read 32-bit unsupported-op MMIO @ 0x4000_0010 (emitReadStatic emits unsupported LOAD on non-direct dynamic addr), add to r4
+      //   6: r0 = r0 - 1; if (r0 != 0) branch 0 else halt
+      const code = new Uint8Array(128);
+      write32Words(code, [1, 2, 3, 4, 5, 6, 7]);
+
+      let slowDirectReads = 0;
+      let slowDirectWrites = 0;
+      let slowStaticReads = 0;
+      let slowStaticWrites = 0;
+      let slowDeclinedReads = 0;
+      let slowUnsupportedReads = 0;
+      let cpuHandle!: CpuCoreHandle;
+      let periphView!: BorrowedBytes;
+      let auxView!: BorrowedBytes;
+
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model,
+          create(
+            ctx: DeviceContext<
+              object,
+              object,
+              { readonly __periph: BorrowedBytes; readonly auxram: BorrowedBytes }
+            >,
+          ) {
+            periphView = ctx.memory.__periph;
+            auxView = ctx.memory.auxram;
+            const fns = ctx.bindModelFunctions((base) =>
+              buildJitFunctions(base, (f) => {
+                f.fn(
+                  {
+                    name: 'readPeriph32',
+                    params: [{ name: 'off', type: types.number }],
+                    returns: types.number,
+                  },
+                  (body, { off }) => {
+                    body.returnValue(body.load32le('__periph', off));
+                  },
+                );
+                f.fn(
+                  {
+                    name: 'readPeriph16',
+                    params: [{ name: 'off', type: types.number }],
+                    returns: types.number,
+                  },
+                  (body, { off }) => {
+                    body.returnValue(body.load16le('__periph', off));
+                  },
+                );
+                f.fn(
+                  {
+                    name: 'readAux32',
+                    params: [{ name: 'off', type: types.number }],
+                    returns: types.number,
+                  },
+                  (body, { off }) => {
+                    body.returnValue(body.load32le('auxram', off));
+                  },
+                );
+                f.fn(
+                  {
+                    name: 'writePeriph32',
+                    params: [
+                      { name: 'off', type: types.number },
+                      { name: 'val', type: types.number },
+                    ],
+                  },
+                  (body, { off, val }) => {
+                    body.store32le('__periph', off, val);
+                  },
+                );
+                f.fn(
+                  {
+                    name: 'writePeriph16',
+                    params: [
+                      { name: 'off', type: types.number },
+                      { name: 'val', type: types.number },
+                    ],
+                  },
+                  (body, { off, val }) => {
+                    body.store16le('__periph', off, val);
+                  },
+                );
+                f.fn(
+                  {
+                    name: 'writeAux32',
+                    params: [
+                      { name: 'off', type: types.number },
+                      { name: 'val', type: types.number },
+                    ],
+                  },
+                  (body, { off, val }) => {
+                    body.store32le('auxram', off, val);
+                  },
+                );
+              }),
+            );
+            const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+            const sys = ctx.createAddressSpace({ name: 'sys', addressBits: 32 });
+            // Private directMode space: base=0, size=256 === 1<<8
+            const periph = ctx.createAddressSpace({ name: '__periph', addressBits: 8 });
+            periph.mapMemory({
+              base: 0,
+              size: 256,
+              memory: '__periph',
+              writable: true,
+              executable: false,
+            });
+            // Non-directMode space with staticRanges: 16-bit space with 64-byte slice at 0x1000
+            const aux = ctx.createAddressSpace({ name: 'aux', addressBits: 16 });
+            aux.mapMemory({
+              base: 0x1000,
+              size: 64,
+              memory: 'auxram',
+              writable: true,
+              executable: false,
+            });
+            sys.mapMemory({
+              base: 0,
+              size: 128,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            sys.mapMmio({
+              base: 0x4000_0000,
+              size: 0x100,
+              read(addr, width) {
+                if (addr === 0x4000_0000) {
+                  slowDirectReads++;
+                  return (fns['readPeriph32']!(0x10) as number) >>> 0;
+                }
+                if (addr === 0x4000_0004) {
+                  slowDirectReads++;
+                  return (
+                    ((width === 2
+                      ? fns['readPeriph16']!(0x20)
+                      : fns['readPeriph32']!(0x20)) as number) >>> 0
+                  );
+                }
+                if (addr === 0x4000_0008) {
+                  slowStaticReads++;
+                  return (fns['readAux32']!(0x04) as number) >>> 0;
+                }
+                if (addr === 0x4000_000c) {
+                  slowDeclinedReads++;
+                  return 7;
+                }
+                if (addr === 0x4000_0010) {
+                  slowUnsupportedReads++;
+                  return 11;
+                }
+                return 0;
+              },
+              write(addr, _width, value) {
+                if (addr === 0x4000_0000) {
+                  slowDirectWrites++;
+                  fns['writePeriph32']!(0x10, value >>> 0);
+                } else if (addr === 0x4000_0008) {
+                  slowStaticWrites++;
+                  fns['writeAux32']!(0x04, value >>> 0);
+                }
+              },
+              emitReadStatic(ir, addr, width) {
+                if (addr === 0x4000_0000) {
+                  return ir.load('__periph', 4, ir.constI32(0x10));
+                }
+                if (addr === 0x4000_0004) {
+                  return ir.load('__periph', width, ir.constI32(0x20), false);
+                }
+                if (addr === 0x4000_0008) {
+                  return ir.load('aux', 4, ir.constI32(0x1004));
+                }
+                if (addr === 0x4000_000c) {
+                  // Explicitly decline inlining
+                  return undefined;
+                }
+                if (addr === 0x4000_0010) {
+                  // Unsupported dynamic load on non-direct space must decline cleanly (never silently return 0)
+                  return ir.load('aux', 4, ir.readReg('r5'));
+                }
+                return undefined;
+              },
+              emitWriteStatic(ir, addr, _width, val) {
+                if (addr === 0x4000_0000) {
+                  ir.store('__periph', 4, ir.constI32(0x10), val);
+                  return true;
+                }
+                if (addr === 0x4000_0008) {
+                  ir.store('aux', 4, ir.constI32(0x1004), val);
+                  return true;
+                }
+                return false;
+              },
+            });
+
+            ctx.loadBytes('flash', code, 0);
+            fns['writePeriph32']!(0x10, 10);
+            fns['writePeriph16']!(0x20, 0xfffe); // -2 when loaded signed 16-bit
+            fns['writeAux32']!(0x04, 100);
+
+            const regs = makeBase32Regs();
+            regs[3] = { name: 'r0', type: 'u32', initial: 64, role: 'gpr' };
+            regs[4] = { name: 'r1', type: 'u32', initial: 0, role: 'gpr' };
+            regs[5] = { name: 'r2', type: 'u32', initial: 0, role: 'gpr' };
+            regs[6] = { name: 'r3', type: 'u32', initial: 0, role: 'gpr' };
+            regs[7] = { name: 'r4', type: 'u32', initial: 0, role: 'gpr' };
+            regs[8] = { name: 'r5', type: 'u32', initial: 0x1004, role: 'gpr' };
+
+            const reg = ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'periphmmio32',
+              clock: clk,
+              codeSpace: sys,
+              dataSpaces: { sys, __periph: periph, aux },
+              registers: regs,
+              decodeInstruction(pc, bytes, base, ir) {
+                const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op === 1) {
+                  const v = ir.load('sys', 4, ir.constI32(0x4000_0000));
+                  ir.store('sys', 4, ir.constI32(0x4000_0000), ir.addI32(v, ir.constI32(3)));
+                  ir.fallthrough(pc + 4);
+                } else if (op === 2) {
+                  const s16 = ir.load('sys', 2, ir.constI32(0x4000_0004), true);
+                  ir.writeReg('r2', ir.addI32(ir.readReg('r2'), s16));
+                  ir.fallthrough(pc + 4);
+                } else if (op === 3) {
+                  const v = ir.load('sys', 4, ir.constI32(0x4000_0008));
+                  ir.store('sys', 4, ir.constI32(0x4000_0008), ir.addI32(v, ir.constI32(1)));
+                  ir.fallthrough(pc + 4);
+                } else if (op === 4) {
+                  const v = ir.load('sys', 4, ir.constI32(0x4000_000c));
+                  ir.writeReg('r3', ir.addI32(ir.readReg('r3'), v));
+                  ir.fallthrough(pc + 4);
+                } else if (op === 5) {
+                  const v = ir.load('sys', 4, ir.constI32(0x4000_0010));
+                  ir.writeReg('r4', ir.addI32(ir.readReg('r4'), v));
+                  ir.fallthrough(pc + 4);
+                } else if (op === 6) {
+                  const next = ir.subI32(ir.readReg('r0'), ir.constI32(1));
+                  ir.writeReg('r0', next);
+                  ir.condBranch(ir.neI32(next, ir.constI32(0)), 0, pc + 4);
+                } else {
+                  ir.halt(pc);
+                }
+                return { size: 4, cycles: 1 };
+              },
+            });
+            cpuHandle = reg.handle;
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'u1', type: 'mcu' }], nets: [] },
+        { execution },
+      );
+      board.runUntil(1_000_000);
+      const res = {
+        periphVal: readU32LE(periphView, 0x10),
+        auxVal: readU32LE(auxView, 0x04),
+        r2: (cpuHandle.readReg('r2') as number) | 0,
+        r3: cpuHandle.readReg('r3') as number,
+        r4: cpuHandle.readReg('r4') as number,
+        slowDirectReads,
+        slowDirectWrites,
+        slowStaticReads,
+        slowStaticWrites,
+        slowDeclinedReads,
+        slowUnsupportedReads,
+      };
+      board.dispose();
+      return res;
+    };
+
+    const tp = runScenario('throughput');
+    const pr = runScenario('precise');
+
+    // Exact functional parity between Tier-0 (precise) and IC-promoted Wasm (throughput)
+    expect(tp.periphVal).toBe(10 + 64 * 3);
+    expect(tp.auxVal).toBe(100 + 64);
+    expect(tp.r2).toBe(-128);
+    expect(tp.r3).toBe(64 * 7);
+    expect(tp.r4).toBe(64 * 11);
+    expect(tp.periphVal).toBe(pr.periphVal);
+    expect(tp.auxVal).toBe(pr.auxVal);
+    expect(tp.r2).toBe(pr.r2);
+    expect(tp.r3).toBe(pr.r3);
+    expect(tp.r4).toBe(pr.r4);
+
+    // Inlineable sites promoted after IC threshold (16 hits) -> far fewer than 64 slow calls in throughput
+    expect(tp.slowDirectReads).toBeLessThan(64 * 2);
+    expect(tp.slowDirectWrites).toBeLessThan(64);
+    expect(tp.slowStaticReads).toBeLessThan(64);
+    expect(tp.slowStaticWrites).toBeLessThan(64);
+    // Explicitly declined (undefined) & unsupported-op sites stayed on slow path for all 64 iterations
+    expect(tp.slowDeclinedReads).toBe(64);
+    expect(tp.slowUnsupportedReads).toBe(64);
+  });
 });

@@ -32,6 +32,7 @@ import {
   createCpuTrampoline,
   detectCpuWasmSyncBudget,
   instantiateCpuArtifact,
+  isSupportedInlineMmioFragment,
   optimizeCpuBlock,
 } from '../dist/index.js';
 
@@ -1362,4 +1363,163 @@ test('createCpuTrampoline exits cleanly when 0 < cyclesLeft < block.totalCycles 
     assert.equal(arena.views.i32[(core.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2], 3);
     assert.equal(arena.views.u32[core.regByName.get('r0').byteOffset >>> 2], 1);
   }
+});
+
+test('inline MMIO fragments execute LOAD/STORE on directMode and staticRanges spaces and decline unsupported ops cleanly', () => {
+  const layout = computeCpuArenaLayout(
+    [
+      {
+        id: 'cpu0',
+        isaId: 'inline-mmio-mem',
+        codeSpace: 'bus',
+        dataSpaces: { bus: 'bus', __periph: '__periph', aux: 'aux' },
+        endianness: 'little',
+        registers: [
+          { name: 'r0', type: 'u32', initial: 0 },
+          { name: 'r1', type: 'u32', initial: 0 },
+          { name: 'r2', type: 'u32', initial: 0 },
+          { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+        ],
+        flags: [],
+      },
+    ],
+    [
+      { name: 'bus', addressBits: 32, pageBits: 12 },
+      {
+        name: '__periph',
+        addressBits: 8,
+        directSlice: {
+          memory: '__periph',
+          offset: 0,
+          size: 256,
+          writable: true,
+          executable: false,
+        },
+      },
+      {
+        name: 'aux',
+        addressBits: 16,
+        staticRanges: [
+          {
+            base: 0x1000,
+            size: 64,
+            memory: 'auxram',
+            offset: 0,
+            writable: true,
+            executable: false,
+          },
+        ],
+      },
+    ],
+    [
+      { name: '__periph', size: 256 },
+      { name: 'auxram', size: 64 },
+    ],
+    [],
+  );
+
+  const busIdx = layout.spaceByName.get('bus').index;
+  const s = new CpuIrSessionBuilder();
+
+  // Direct space LOAD & STORE inline fragments
+  s.resetForBlock(layout, 0);
+  const rdDirectRes = s.load('__periph', 4, s.constI32(0x10));
+  const rdDirectSnap = s.snapshotInlineFragment();
+  const rdDirectInline = {
+    ...rdDirectSnap,
+    addrValId: -1,
+    dataValId: -1,
+    resultValId: rdDirectRes.id,
+  };
+  assert.equal(isSupportedInlineMmioFragment(layout, rdDirectInline, false), true);
+
+  s.resetForBlock(layout, 0);
+  const wrData = s.constI32(0);
+  s.store('__periph', 4, s.constI32(0x10), wrData);
+  const wrDirectSnap = s.snapshotInlineFragment();
+  const wrDirectInline = { ...wrDirectSnap, addrValId: -1, dataValId: wrData.id, resultValId: -1 };
+  assert.equal(isSupportedInlineMmioFragment(layout, wrDirectInline, true), true);
+
+  // StaticRange LOAD inline fragment
+  s.resetForBlock(layout, 0);
+  const rdStaticRes = s.load('aux', 4, s.constI32(0x1004));
+  const rdStaticSnap = s.snapshotInlineFragment();
+  const rdStaticInline = {
+    ...rdStaticSnap,
+    addrValId: -1,
+    dataValId: -1,
+    resultValId: rdStaticRes.id,
+  };
+  assert.equal(isSupportedInlineMmioFragment(layout, rdStaticInline, false), true);
+
+  // Unsupported fragment: dynamic LOAD on non-direct space must be rejected (never silently return 0)
+  s.resetForBlock(layout, 0);
+  const badRes = s.load('aux', 4, s.readReg('r0'));
+  const badSnap = s.snapshotInlineFragment();
+  const badInline = { ...badSnap, addrValId: -1, dataValId: -1, resultValId: badRes.id };
+  assert.equal(isSupportedInlineMmioFragment(layout, badInline, false), false);
+
+  const profiles = new Map([
+    [
+      0,
+      { addr: 0x4000_0000, spaceIndex: busIdx, width: 4, isWrite: false, inline: rdDirectInline },
+    ],
+    [1, { addr: 0x4000_0000, spaceIndex: busIdx, width: 4, isWrite: true, inline: wrDirectInline }],
+    [
+      2,
+      { addr: 0x4000_0004, spaceIndex: busIdx, width: 4, isWrite: false, inline: rdStaticInline },
+    ],
+    [3, { addr: 0x4000_0008, spaceIndex: busIdx, width: 4, isWrite: false, inline: badInline }],
+  ]);
+
+  const block = optimizeCpuBlock(
+    layout,
+    buildCpuBlock(s, {
+      layout,
+      coreIndex: 0,
+      entryPc: 0,
+      code: new Uint8Array(16),
+      codeBase: 0,
+      codeLimit: 4,
+      decodeInstruction(_pc, _c, _b, ir) {
+        const v0 = ir.load('bus', 4, ir.constI32(0x4000_0000));
+        ir.store('bus', 4, ir.constI32(0x4000_0000), ir.addI32(v0, ir.constI32(5)));
+        ir.writeReg('r1', ir.load('bus', 4, ir.constI32(0x4000_0004)));
+        ir.writeReg('r2', ir.load('bus', 4, ir.constI32(0x4000_0008)));
+        ir.fallthrough(4);
+        return { size: 4, cycles: 1 };
+      },
+    }),
+  );
+
+  const art = compileCpuBlocksToWasm(layout, 0, [block], 1, undefined, profiles);
+  assert.ok(art);
+  const arena = createTestArena(layout);
+  initCoreArena(arena.views, layout, 0, 1000, 10);
+  const periphOff = layout.memoryByName.get('__periph').arenaOffset;
+  const auxOff = layout.memoryByName.get('auxram').arenaOffset;
+  arena.views.dv.setUint32(periphOff + 0x10, 42, true);
+  arena.views.dv.setUint32(auxOff + 0x04, 99, true);
+
+  let slowReads = 0;
+  let slowWrites = 0;
+  instantiateCpuArtifact(
+    art,
+    arena.memory,
+    noopCallbacks({
+      mmioRead32(_s, addr) {
+        slowReads++;
+        return addr === 0x4000_0008 ? 777 : 0;
+      },
+      mmioWrite32() {
+        slowWrites++;
+      },
+    }),
+  ).run();
+
+  assert.equal(arena.views.dv.getUint32(periphOff + 0x10, true), 47);
+  assert.equal(arena.views.u32[layout.cores[0].regByName.get('r1').byteOffset >>> 2], 99);
+  assert.equal(arena.views.u32[layout.cores[0].regByName.get('r2').byteOffset >>> 2], 777);
+  assert.equal(slowReads, 1, 'only the unsupported inline fragment should fall back to slow read');
+  assert.equal(slowWrites, 0, 'direct __periph store should stay inline');
 });

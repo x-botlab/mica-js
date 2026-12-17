@@ -1,5 +1,6 @@
 import {
   CpuIrSessionBuilder,
+  isSupportedInlineMmioFragment,
   TLB_ARENA_DELTA_OFF,
   TLB_ENTRY_STRIDE,
   TLB_INVALID_TAG,
@@ -687,23 +688,28 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
           if (!ok) return;
         } else {
           const res = mmio.emitReadStatic!(this.scratchIcBuilder, addr, width);
+          if (res === undefined) return;
           resultValId = res.id;
         }
         const snap = this.scratchIcBuilder.snapshotInlineFragment();
+        const inline: NonNullable<CpuMmioProfile['inline']> = {
+          tape: snap.tape,
+          valKinds: snap.valKinds,
+          f64Pool: snap.f64Pool,
+          addrValId: addrVal.id,
+          dataValId,
+          resultValId,
+        };
+        if (!isSupportedInlineMmioFragment(host.layout, inline, isWrite)) {
+          return;
+        }
         const profile: CpuMmioProfile = {
           addr,
           spaceIndex: this.spaceLayout!.index,
           width,
           isWrite,
           sitePc: host.pc >>> 0,
-          inline: {
-            tape: snap.tape,
-            valKinds: snap.valKinds,
-            f64Pool: snap.f64Pool,
-            addrValId: addrVal.id,
-            dataValId,
-            resultValId,
-          },
+          inline,
         };
         tracker.profile = profile;
         host.onMmioICPromoted(host.pc, profile);

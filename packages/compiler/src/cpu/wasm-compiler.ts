@@ -2501,8 +2501,15 @@ function analyzeStripMinedLoops(
             continue;
           }
           if (
-            findExactMmioProfile(mmioProfiles, spaceIdx, cAddr, width, isWrite, curInsnPc) !==
-            undefined
+            findExactMmioProfile(
+              layout,
+              mmioProfiles,
+              spaceIdx,
+              cAddr,
+              width,
+              isWrite,
+              curInsnPc,
+            ) !== undefined
           ) {
             allMemOk = false;
             break;
@@ -2889,6 +2896,7 @@ export function compileCpuBlocksToWasm(
             if (checkRead) {
               if (constAddr !== undefined && !space.directMode) {
                 const exact = findExactMmioProfile(
+                  layout,
                   mmioProfiles,
                   spaceIdx,
                   constAddr,
@@ -2902,6 +2910,7 @@ export function compileCpuBlocksToWasm(
                 }
               } else {
                 for (const prof of collectMatchingProfiles(
+                  layout,
                   mmioProfiles,
                   spaceIdx,
                   width,
@@ -2918,6 +2927,7 @@ export function compileCpuBlocksToWasm(
             if (!hasPin && checkWrite) {
               if (constAddr !== undefined && !space.directMode) {
                 const exact = findExactMmioProfile(
+                  layout,
                   mmioProfiles,
                   spaceIdx,
                   constAddr,
@@ -2931,6 +2941,7 @@ export function compileCpuBlocksToWasm(
                 }
               } else {
                 for (const prof of collectMatchingProfiles(
+                  layout,
                   mmioProfiles,
                   spaceIdx,
                   width,
@@ -6265,7 +6276,126 @@ function findStaticRange(
   return undefined;
 }
 
+function isSupportedPureInlineOp(op: CpuOp): boolean {
+  return (
+    (op >= CpuOp.ADD_I32 && op <= CpuOp.GEU_I32) ||
+    (op >= CpuOp.ADD_I64 && op <= CpuOp.GEU_I64) ||
+    (op >= CpuOp.ADD_F32 && op <= CpuOp.GE_F32) ||
+    (op >= CpuOp.ADD_F64 && op <= CpuOp.GE_F64) ||
+    (op >= CpuOp.WRAP_I64_TO_I32 && op <= CpuOp.SELECT) ||
+    op === CpuOp.COPY
+  );
+}
+
+/**
+ * Validates that every operation in an inline MMIO fragment is supported by
+ * `emitInlineMmioFragment` without silent drops or slow-path re-entry.
+ */
+export function isSupportedInlineMmioFragment(
+  layout: CpuArenaLayout,
+  inline: NonNullable<CpuMmioProfile['inline']>,
+  isWrite: boolean,
+): boolean {
+  const { tape, valKinds, f64Pool } = inline;
+  if (tape.length % IR_STRIDE !== 0) return false;
+  if (!isWrite) {
+    if (
+      inline.resultValId < 0 ||
+      inline.resultValId >= valKinds.length ||
+      valKinds[inline.resultValId] !== VAL_KIND_I32
+    ) {
+      return false;
+    }
+  }
+  const constI32Vals = new Map<number, number>();
+  let ifDepth = 0;
+  const opCount = Math.floor(tape.length / IR_STRIDE);
+  for (let i = 0; i < opCount; i++) {
+    const base = i * IR_STRIDE;
+    const op = tape[base]! as CpuOp;
+    const r = tape[base + 1]!;
+    const a = tape[base + 2]!;
+    const b = tape[base + 3]!;
+    const c = tape[base + 4]!;
+    switch (op) {
+      case CpuOp.NOP:
+      case CpuOp.CONST_I64:
+      case CpuOp.CONST_F32:
+      case CpuOp.READ_REG:
+      case CpuOp.WRITE_REG:
+      case CpuOp.READ_FLAG:
+      case CpuOp.WRITE_FLAG:
+      case CpuOp.NOW_PS:
+        break;
+      case CpuOp.CONST_I32:
+        if (r !== inline.addrValId && (!isWrite || r !== inline.dataValId)) {
+          constI32Vals.set(r, a | 0);
+        }
+        break;
+      case CpuOp.CONST_F64:
+        if (a < 0 || a >= f64Pool.length) return false;
+        break;
+      case CpuOp.COPY: {
+        const cv = constI32Vals.get(a);
+        if (cv !== undefined) constI32Vals.set(r, cv);
+        break;
+      }
+      case CpuOp.IF:
+        ifDepth++;
+        break;
+      case CpuOp.ELSE:
+        if (ifDepth <= 0) return false;
+        break;
+      case CpuOp.END_IF:
+        if (ifDepth <= 0) return false;
+        ifDepth--;
+        break;
+      case CpuOp.READ_PIN:
+        if (a < 0 || a >= layout.pins.length) return false;
+        break;
+      case CpuOp.WRITE_PIN:
+        if (r < 0 || r >= layout.pins.length) return false;
+        break;
+      case CpuOp.LOAD: {
+        const space = layout.spaces[b];
+        if (space === undefined) return false;
+        const width = unpackMemWidth(c);
+        if (r < 0 || r >= valKinds.length) return false;
+        if (width === 8 ? valKinds[r] !== VAL_KIND_I64 : valKinds[r] !== VAL_KIND_I32) {
+          return false;
+        }
+        if (space.directMode) break;
+        const rawConst = constI32Vals.get(a);
+        if (rawConst === undefined) return false;
+        const constAddr = (rawConst & space.addressMask) >>> 0;
+        if (findStaticRange(space, constAddr, width) === undefined) return false;
+        break;
+      }
+      case CpuOp.STORE: {
+        const space = layout.spaces[r];
+        if (space === undefined) return false;
+        const width = unpackMemWidth(c);
+        if (space.directMode) {
+          if (!space.directWritable || space.directExecutable) return false;
+          break;
+        }
+        const rawConst = constI32Vals.get(a);
+        if (rawConst === undefined) return false;
+        const constAddr = (rawConst & space.addressMask) >>> 0;
+        const range = findStaticRange(space, constAddr, width);
+        if (range === undefined || !range.writable || range.executable) return false;
+        break;
+      }
+      default:
+        if (!isSupportedPureInlineOp(op)) return false;
+        break;
+    }
+  }
+  return ifDepth === 0;
+}
+
 function findExactMmioProfile(
+  layout: CpuArenaLayout,
   mmioProfiles: ReadonlyMap<number, CpuMmioProfile> | undefined,
   spaceIndex: number,
   addr: number,
@@ -6281,7 +6411,8 @@ function findExactMmioProfile(
       prof.addr >>> 0 === addr >>> 0 &&
       prof.width === width &&
       prof.isWrite === isWrite &&
-      prof.inline !== undefined
+      prof.inline !== undefined &&
+      isSupportedInlineMmioFragment(layout, prof.inline, isWrite)
     ) {
       if (sitePc !== undefined && prof.sitePc === sitePc) return prof;
       fallback ??= prof;
@@ -6291,6 +6422,7 @@ function findExactMmioProfile(
 }
 
 function collectMatchingProfiles(
+  layout: CpuArenaLayout,
   mmioProfiles: ReadonlyMap<number, CpuMmioProfile> | undefined,
   spaceIndex: number,
   width: 1 | 2 | 4 | 8,
@@ -6306,7 +6438,8 @@ function collectMatchingProfiles(
       prof.spaceIndex === spaceIndex &&
       prof.width === width &&
       prof.isWrite === isWrite &&
-      prof.inline !== undefined
+      prof.inline !== undefined &&
+      isSupportedInlineMmioFragment(layout, prof.inline, isWrite)
     ) {
       if (sitePc !== undefined && prof.sitePc === sitePc) {
         siteMatches.push(prof);
@@ -6376,6 +6509,8 @@ function emitInlineMmioFragment(
     emitLocalSet(w, fMap[inline.dataValId]!);
   }
   const { tape, f64Pool } = inline;
+  const constI32Vals = new Map<number, number>();
+  let touchedTmpAddr = false;
   const opCount = Math.floor(tape.length / IR_STRIDE);
   for (let i = 0; i < opCount; i++) {
     const base = i * IR_STRIDE;
@@ -6391,6 +6526,7 @@ function emitInlineMmioFragment(
         if (r === inline.addrValId || (emitData !== undefined && r === inline.dataValId)) {
           break;
         }
+        constI32Vals.set(r, a | 0);
         w.i32Const(a);
         emitLocalSet(w, fMap[r]!);
         break;
@@ -6445,10 +6581,13 @@ function emitInlineMmioFragment(
         }
         break;
       }
-      case CpuOp.COPY:
+      case CpuOp.COPY: {
+        const cv = constI32Vals.get(a);
+        if (cv !== undefined) constI32Vals.set(r, cv);
         emitLocalGet(w, fMap[a]!);
         emitLocalSet(w, fMap[r]!);
         break;
+      }
       case CpuOp.IF:
         emitLocalGet(w, fMap[a]!);
         w.u8(OP_IF);
@@ -6538,6 +6677,127 @@ function emitInlineMmioFragment(
         w.u8(OP_END);
         break;
       }
+      case CpuOp.LOAD: {
+        const space = layout.spaces[b]!;
+        const width = unpackMemWidth(c);
+        const signed = unpackMemSigned(c);
+        const bigEndian = unpackMemBigEndian(c);
+        const rawConst = constI32Vals.get(a);
+        const constAddr = rawConst !== undefined ? (rawConst & space.addressMask) >>> 0 : undefined;
+        if (space.directMode) {
+          if (constAddr !== undefined) {
+            emitRamLoad(
+              w,
+              width,
+              signed,
+              bigEndian,
+              () => w.i32Const(0),
+              space.directArenaBase + constAddr,
+              L,
+            );
+          } else {
+            emitRamLoad(
+              w,
+              width,
+              signed,
+              bigEndian,
+              () => {
+                emitLocalGet(w, fMap[a]!);
+                if (space.addressMask !== 0xffff_ffff) {
+                  w.i32Const(space.addressMask | 0);
+                  w.u8(OP_I32_AND);
+                }
+              },
+              space.directArenaBase,
+              L,
+            );
+          }
+          emitLocalSet(w, fMap[r]!);
+          break;
+        }
+        const range =
+          constAddr !== undefined ? findStaticRange(space, constAddr, width) : undefined;
+        if (range === undefined) {
+          throw new Error(`Unsupported inline MMIO LOAD in space "${space.name}"`);
+        }
+        emitRamLoad(
+          w,
+          width,
+          signed,
+          bigEndian,
+          () => w.i32Const(0),
+          range.arenaOffset + (constAddr! - range.base),
+          L,
+        );
+        emitLocalSet(w, fMap[r]!);
+        break;
+      }
+      case CpuOp.STORE: {
+        const space = layout.spaces[r]!;
+        const width = unpackMemWidth(c);
+        const bigEndian = unpackMemBigEndian(c);
+        const rawConst = constI32Vals.get(a);
+        const constAddr = rawConst !== undefined ? (rawConst & space.addressMask) >>> 0 : undefined;
+        if (space.directMode && space.directWritable && !space.directExecutable) {
+          if (constAddr !== undefined) {
+            emitRamStore(
+              w,
+              width,
+              bigEndian,
+              () => w.i32Const(0),
+              () => emitLocalGet(w, fMap[b]!),
+              space.directArenaBase + constAddr,
+              L,
+            );
+            if (layout.cores.length > 1) {
+              w.i32Const(constAddr | 0);
+              emitLocalSet(w, L.lTmpAddr);
+              emitPeerReservationInvalidation(w, layout, core, space.index, L);
+              touchedTmpAddr = true;
+            }
+          } else {
+            emitLocalGet(w, fMap[a]!);
+            if (space.addressMask !== 0xffff_ffff) {
+              w.i32Const(space.addressMask | 0);
+              w.u8(OP_I32_AND);
+            }
+            emitLocalSet(w, L.lTmpAddr);
+            touchedTmpAddr = true;
+            emitRamStore(
+              w,
+              width,
+              bigEndian,
+              () => emitLocalGet(w, L.lTmpAddr),
+              () => emitLocalGet(w, fMap[b]!),
+              space.directArenaBase,
+              L,
+            );
+            emitPeerReservationInvalidation(w, layout, core, space.index, L);
+          }
+          break;
+        }
+        const range =
+          constAddr !== undefined ? findStaticRange(space, constAddr, width) : undefined;
+        if (range === undefined || !range.writable || range.executable) {
+          throw new Error(`Unsupported inline MMIO STORE in space "${space.name}"`);
+        }
+        emitRamStore(
+          w,
+          width,
+          bigEndian,
+          () => w.i32Const(0),
+          () => emitLocalGet(w, fMap[b]!),
+          range.arenaOffset + (constAddr! - range.base),
+          L,
+        );
+        if (layout.cores.length > 1) {
+          w.i32Const(constAddr! | 0);
+          emitLocalSet(w, L.lTmpAddr);
+          emitPeerReservationInvalidation(w, layout, core, space.index, L);
+          touchedTmpAddr = true;
+        }
+        break;
+      }
       case CpuOp.NOW_PS: {
         const ccb = core.ccbOffset;
         w.i32Const(0);
@@ -6555,9 +6815,16 @@ function emitInlineMmioFragment(
         break;
       }
       default:
+        if (!isSupportedPureInlineOp(op)) {
+          throw new Error(`Unsupported CpuOp (${op}) in inline MMIO fragment`);
+        }
         emitPureCpuOp(w, op, r, a, b, c, emitFragValGet, fMap[r]!, L);
         break;
     }
+  }
+  if (touchedTmpAddr && inline.addrValId >= 0) {
+    emitLocalGet(w, fMap[inline.addrValId]!);
+    emitLocalSet(w, L.lTmpAddr);
   }
   if (emitData === undefined && inline.resultValId >= 0) {
     emitLocalGet(w, fMap[inline.resultValId]!);
@@ -6662,6 +6929,7 @@ function emitSpaceLoad(
     w.i32Const(constAddr | 0);
     emitLocalSet(w, L.lTmpAddr);
     const exactProf = findExactMmioProfile(
+      layout,
       mmioProfiles,
       space.index,
       constAddr,
@@ -6688,6 +6956,21 @@ function emitSpaceLoad(
         aliasRootLocals,
         flagLocals,
       );
+      if (width === 1) {
+        if (signed) {
+          w.u8(OP_I32_EXTEND8_S);
+        } else {
+          w.i32Const(0xff);
+          w.u8(OP_I32_AND);
+        }
+      } else if (width === 2) {
+        if (signed) {
+          w.u8(OP_I32_EXTEND16_S);
+        } else {
+          w.i32Const(0xffff);
+          w.u8(OP_I32_AND);
+        }
+      }
       emitResultSet(w, dstLoc);
       return;
     }
@@ -6756,7 +7039,14 @@ function emitSpaceLoad(
   });
   w.u8(OP_ELSE);
 
-  const icMatches = collectMatchingProfiles(mmioProfiles, space.index, width, false, sitePc);
+  const icMatches = collectMatchingProfiles(
+    layout,
+    mmioProfiles,
+    space.index,
+    width,
+    false,
+    sitePc,
+  );
   if (icMatches.length > 0 && width !== 8) {
     for (const prof of icMatches) {
       emitLocalGet(w, L.lTmpAddr);
@@ -6782,6 +7072,21 @@ function emitSpaceLoad(
         aliasRootLocals,
         flagLocals,
       );
+      if (width === 1) {
+        if (signed) {
+          w.u8(OP_I32_EXTEND8_S);
+        } else {
+          w.i32Const(0xff);
+          w.u8(OP_I32_AND);
+        }
+      } else if (width === 2) {
+        if (signed) {
+          w.u8(OP_I32_EXTEND16_S);
+        } else {
+          w.i32Const(0xffff);
+          w.u8(OP_I32_AND);
+        }
+      }
       w.u8(OP_ELSE);
     }
     emitSlowRead();
@@ -6953,6 +7258,7 @@ function emitSpaceStore(
     w.i32Const(constAddr | 0);
     emitLocalSet(w, L.lTmpAddr);
     const exactProf = findExactMmioProfile(
+      layout,
       mmioProfiles,
       space.index,
       constAddr,
@@ -7051,7 +7357,7 @@ function emitSpaceStore(
   });
   w.u8(OP_ELSE);
 
-  const icMatches = collectMatchingProfiles(mmioProfiles, space.index, width, true, sitePc);
+  const icMatches = collectMatchingProfiles(layout, mmioProfiles, space.index, width, true, sitePc);
   if (icMatches.length > 0 && width !== 8) {
     for (const prof of icMatches) {
       emitLocalGet(w, L.lTmpAddr);

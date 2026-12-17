@@ -369,7 +369,7 @@ export interface CpuMmioMapRange {
   readonly read: (addr: number, width: CpuAccessWidth) => number;
   readonly write: (addr: number, width: CpuAccessWidth, value: number) => void;
   readonly emitReadStatic?:
-    ((b: CpuIrBuilder, addr: number, width: CpuAccessWidth) => CpuValue) | undefined;
+    ((b: CpuIrBuilder, addr: number, width: CpuAccessWidth) => CpuValue | undefined) | undefined;
   readonly emitWriteStatic?:
     | ((b: CpuIrBuilder, addr: number, width: CpuAccessWidth, value: CpuValue) => boolean)
     | undefined;
