@@ -4467,4 +4467,117 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     expect(coreHandle.readReg('r0')).toBe(4); // 1 initial + 3 wakeups
     board.dispose();
   });
+
+  it('33. adaptive multi-core interCoreQuantum ramps up on clean dual-core 200MHz FPU compute while preserving exact parity', () => {
+    const modelB = createDeviceBuilder({ name: 'DualCoreFpu200Mhz' });
+    modelB.memory({ name: 'flash', length: 256 });
+    const model = modelB.finish();
+
+    // 200_000 loop iterations per core (3 insns/iter -> ~600k insns per core = 1.2M total insns)
+    // 0: f0 = f0 * f1 + f2
+    // 4: r0 -= 1
+    // 8: if r0 > 0 branch 0 else halt
+    const iters = 200_000;
+    const prog = new Uint8Array(64);
+    write32Words(prog, [1, 2, 3, 99]);
+
+    const runDualCore = (cpuQuantum: number) => {
+      let c0!: CpuCoreHandle;
+      let c1!: CpuCoreHandle;
+      const lib = createDeviceLibrary([
+        {
+          id: 'soc',
+          model,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 5_000 }); // 200 MHz
+            const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32 });
+            bus.mapMemory({
+              base: 0,
+              size: 256,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            ctx.loadBytes('flash', prog, 0);
+
+            const attach = (id: string, initF0: number) =>
+              ctx.attachCpu({
+                id,
+                isaId: 'fpu32',
+                clock: clk,
+                codeSpace: bus,
+                registers: [
+                  { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+                  { name: 'r0', type: 'u32', initial: iters },
+                  { name: 'f0', type: 'f32', initial: initF0 },
+                  { name: 'f1', type: 'f32', initial: 1.000001 },
+                  { name: 'f2', type: 'f32', initial: 0.25 },
+                ],
+                decodeInstruction(pc, code, base, ir) {
+                  const op = new DataView(code.buffer, code.byteOffset, code.byteLength).getUint32(
+                    pc - base,
+                    true,
+                  );
+                  if (op === 1) {
+                    const next = ir.addF32(
+                      ir.mulF32(ir.readReg('f0'), ir.readReg('f1')),
+                      ir.readReg('f2'),
+                    );
+                    ir.writeReg('f0', next);
+                    ir.fallthrough(pc + 4);
+                    return { size: 4, cycles: 1 };
+                  }
+                  if (op === 2) {
+                    ir.writeReg('r0', ir.subI32(ir.readReg('r0'), ir.constI32(1)));
+                    ir.fallthrough(pc + 4);
+                    return { size: 4, cycles: 1 };
+                  }
+                  if (op === 3) {
+                    ir.condBranch(ir.gtUI32(ir.readReg('r0'), ir.constI32(0)), 0, pc + 4);
+                    return { size: 4, cycles: 1 };
+                  }
+                  ir.halt(pc);
+                  return { size: 4, cycles: 1 };
+                },
+              }).handle;
+
+            c0 = attach('cpu0', 1.0);
+            c1 = attach('cpu1', 2.0);
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'soc', type: 'soc' }], nets: [] },
+        { execution: 'throughput', cpuQuantum },
+      );
+      const t0 = performance.now();
+      board.runUntil(4_000_000_000); // 4 ms @ 200 MHz (enough for 600k cycles per core)
+      const ms = performance.now() - t0;
+      const f0 = c0.readReg('f0');
+      const f1 = c1.readReg('f0');
+      const r0 = c0.readReg('r0');
+      const r1 = c1.readReg('r0');
+      const pc0 = c0.readReg('pc');
+      const pc1 = c1.readReg('pc');
+      board.dispose();
+      return { ms, f0, f1, r0, r1, pc0, pc1 };
+    };
+
+    const tight = runDualCore(100_000); // old 100ns fixed cap
+    const adaptive = runDualCore(10_000_000); // default adaptive ramp up to 10us
+
+    expect(tight.r0).toBe(0);
+    expect(tight.r1).toBe(0);
+    expect(adaptive.r0).toBe(0);
+    expect(adaptive.r1).toBe(0);
+    expect(adaptive.pc0).toBe(12);
+    expect(adaptive.pc1).toBe(12);
+    expect(adaptive.f0).toBe(tight.f0);
+    expect(adaptive.f1).toBe(tight.f1);
+    // Adaptive quantum should dramatically cut JS/Wasm slice transitions vs fixed 100ns
+    expect(adaptive.ms).toBeLessThan(tight.ms * 0.5);
+  });
 });

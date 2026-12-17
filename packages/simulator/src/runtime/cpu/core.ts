@@ -116,6 +116,7 @@ const LOW_RAIL_NAMES = ['VSS', 'GND', 'VSS1', 'VSSD', 'VSSP', 'VSSA'];
 const EMPTY_BRANCHES: readonly ResistorBranch[] = Object.freeze([]);
 const SCRATCH_RUNNABLE: CpuCoreImpl[] = [];
 const SCRATCH_READY: CpuCoreImpl[] = [];
+const ADAPTIVE_MULTI_CORE_QUANTUM = new WeakMap<CpuSchedulerBoardHost, number>();
 
 interface CpuBridgeBoardHost extends CpuSchedulerBoardHost {
   readonly switchedNetBySlot: readonly (SwitchedNet | undefined)[];
@@ -1393,6 +1394,19 @@ export class CpuCoreImpl implements ClockAttachedCore {
       tier2Regions,
       wasmCacheHits: this.wasmCacheHits,
     };
+  }
+
+  needsFineInterleaving(): boolean {
+    if (
+      (this.attentionMask & ~INTERNAL_ATTENTION_MASK) !== 0 ||
+      (this.irqPendingMask & this.irqEnabledMask) !== 0
+    ) {
+      return true;
+    }
+    if (this.views !== undefined) {
+      return this.views.u32[(this.ccbOffset + CCB_EXCL_VALID_OFF) >>> 2]! !== 0;
+    }
+    return false;
   }
 
   private checkInterruptAtBoundary(): boolean {
@@ -3262,6 +3276,7 @@ export function runCpuCoresThroughput(
 
     // Single active core while peer cores are sleeping/halted: full-horizon Wasm fast path
     if (SCRATCH_RUNNABLE.length === 1 && SCRATCH_READY.length === 1) {
+      ADAPTIVE_MULTI_CORE_QUANTUM.delete(board);
       const core = SCRATCH_READY[0]!;
       board.current = core.runtime.instance;
       if (board.jits.length === 0) {
@@ -3285,15 +3300,29 @@ export function runCpuCoresThroughput(
       return true;
     }
 
-    // Multi-core SoC or multi-MCU board: fine-grained interleaved Wasm slices with earliest-effect alignment
+    // Multi-core SoC or multi-MCU board: adaptive interleaved Wasm slices.
+    // Starts at fine granularity (16 cycles / 100 ns) for tight LL/SC, IPC, and MMIO ordering,
+    // doubling up to board.cpuQuantum across clean compute-only slices and snapping back
+    // immediately on any external effect, dirty boundary, pending IRQ/attention, or active LL/SC.
     let minCyclePs = SCRATCH_READY[0]!.clock.rawCyclePs;
-    for (let i = 1; i < SCRATCH_READY.length; i++) {
-      if (SCRATCH_READY[i]!.clock.rawCyclePs < minCyclePs) {
-        minCyclePs = SCRATCH_READY[i]!.clock.rawCyclePs;
+    let needsFineBefore = false;
+    for (let i = 0; i < SCRATCH_READY.length; i++) {
+      const c = SCRATCH_READY[i]!;
+      if (c.clock.rawCyclePs < minCyclePs) {
+        minCyclePs = c.clock.rawCyclePs;
+      }
+      if (c.needsFineInterleaving()) {
+        needsFineBefore = true;
       }
     }
-    const interCoreQuantum = Math.min(board.cpuQuantum, Math.max(minCyclePs * 16, 100_000));
-    let sliceHorizon = Math.min(hardLimit, board.time + interCoreQuantum);
+    const baseQuantum = Math.min(board.cpuQuantum, Math.max(minCyclePs * 16, 100_000));
+    const maxQuantum = board.cpuQuantum;
+    const prevQuantum = ADAPTIVE_MULTI_CORE_QUANTUM.get(board) ?? baseQuantum;
+    const interCoreQuantum = needsFineBefore
+      ? baseQuantum
+      : Math.max(baseQuantum, Math.min(maxQuantum, prevQuantum));
+    const sliceStart = board.time;
+    let sliceHorizon = Math.min(hardLimit, sliceStart + interCoreQuantum);
     let hadAnyExternal = false;
 
     for (let i = 0; i < SCRATCH_READY.length; i++) {
@@ -3303,7 +3332,7 @@ export function runCpuCoresThroughput(
       const ext = core.runThroughputBurst(sliceHorizon, true, sliceHorizon < hardLimit);
       if (ext) {
         hadAnyExternal = true;
-        if (core.localTimePs < sliceHorizon && core.localTimePs > board.time) {
+        if (core.localTimePs < sliceHorizon && core.localTimePs > sliceStart) {
           sliceHorizon = core.localTimePs;
         }
       }
@@ -3311,9 +3340,18 @@ export function runCpuCoresThroughput(
 
     // Advance monotonic board.time to min(localTimePs) among active cores still behind sliceHorizon
     let minTime = sliceHorizon;
+    let needsFineAfter = hadAnyExternal || !board.boundaryIsClean();
     for (let i = 0; i < SCRATCH_READY.length; i++) {
       const c = SCRATCH_READY[i]!;
       if (c.active && c.localTimePs < minTime) minTime = c.localTimePs;
+      if (!needsFineAfter && (!c.active || c.runState !== 'run' || c.needsFineInterleaving())) {
+        needsFineAfter = true;
+      }
+    }
+    if (needsFineAfter) {
+      ADAPTIVE_MULTI_CORE_QUANTUM.set(board, baseQuantum);
+    } else if (sliceHorizon - sliceStart >= interCoreQuantum && minTime > sliceStart) {
+      ADAPTIVE_MULTI_CORE_QUANTUM.set(board, Math.min(maxQuantum, interCoreQuantum * 2));
     }
     const clampedTime = Math.min(end, Math.max(board.time, minTime));
     if (clampedTime > board.time) {
