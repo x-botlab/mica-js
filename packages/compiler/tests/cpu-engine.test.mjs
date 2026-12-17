@@ -1282,3 +1282,84 @@ test('M3: createCpuTrampoline chains modules via WebAssembly.Table, sync budget 
   assert.equal(pinCalls.length, 1);
   assert.equal(arena.views.i32[(core.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2], 80);
 });
+
+test('createCpuTrampoline exits cleanly when 0 < cyclesLeft < block.totalCycles on dispatchTable-chaining block', () => {
+  const layout = computeCpuArenaLayout(
+    [
+      {
+        id: 'cpu0',
+        isaId: 'trampoline-rem-isa',
+        codeSpace: 'rom',
+        endianness: 'little',
+        registers: [
+          { name: 'r0', type: 'u32', initial: 0 },
+          { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+        ],
+        flags: [],
+      },
+    ],
+    [
+      {
+        name: 'rom',
+        addressBits: 16,
+        staticRanges: [
+          { base: 0, size: 64, memory: 'rom', offset: 0, writable: false, executable: true },
+        ],
+      },
+    ],
+    [{ name: 'rom', size: 64 }],
+    [],
+  );
+
+  const session = new CpuIrSessionBuilder();
+  const loopBlock = optimizeCpuBlock(
+    layout,
+    buildCpuBlock(session, {
+      layout,
+      coreIndex: 0,
+      entryPc: 0x3c,
+      code: new Uint8Array(64),
+      codeBase: 0,
+      codeLimit: 0x40,
+      decodeInstruction(pc, _c, _base, b) {
+        b.writeReg('r0', b.addI32(b.readReg('r0'), b.constI32(1)));
+        b.branch(pc);
+        return { size: 4, cycles: 4 };
+      },
+    }),
+  );
+  assert.equal(loopBlock.totalCycles, 4);
+
+  for (const tier of [1, 2]) {
+    const arena = createTestArena(layout);
+    const core = layout.cores[0];
+    const art = compileCpuBlocksToWasm(layout, 0, [loopBlock], tier);
+    assert.ok(art);
+    const inst = instantiateCpuArtifact(art, arena.memory, noopCallbacks());
+    const table = new globalThis.WebAssembly.Table({ initial: 4, element: 'anyfunc' });
+    table.set(1, inst.rawRunFn);
+    const trampoline = createCpuTrampoline(arena.memory, table);
+    assert.ok(trampoline);
+
+    const dt = core.dispatchTableOffset;
+    const slotIdx = (0x3c >>> 1) & 1023;
+    arena.views.u32[(dt + slotIdx * 8) >>> 2] = 0x3c;
+    arena.views.i32[(dt + slotIdx * 8 + 4) >>> 2] = 1;
+
+    initCoreArena(arena.views, layout, 0, 100, 7); // 7 cyclesLeft -> runs 1 iter (4 cycles), leaves 3 < 4
+    arena.views.u32[(core.ccbOffset + CCB_PC_OFF) >>> 2] = 0x3c;
+    arena.views.u32[core.regByName.get('pc').byteOffset >>> 2] = 0x3c;
+
+    const exit = trampoline.runChain(core.ccbOffset, dt, 1);
+    assert.equal(exit, CPU_EXIT_QUANTUM_END);
+    assert.equal(arena.views.i32[(core.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2], 3);
+    assert.equal(arena.views.u32[core.regByName.get('r0').byteOffset >>> 2], 1);
+    assert.equal(arena.views.u32[(core.ccbOffset + CCB_PC_OFF) >>> 2], 0x3c);
+
+    // Calling runChain again with remaining 3 < 4 must immediately exit without hanging
+    const exit2 = trampoline.runChain(core.ccbOffset, dt, 1);
+    assert.equal(exit2, CPU_EXIT_QUANTUM_END);
+    assert.equal(arena.views.i32[(core.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2], 3);
+    assert.equal(arena.views.u32[core.regByName.get('r0').byteOffset >>> 2], 1);
+  }
+});

@@ -260,11 +260,15 @@ export function createCpuTrampoline(
     b.importTable('env', 'table', 1);
     const runTypeIdx = b.addType([], [VAL_I32]);
 
-    const code = new ByteWriter(128);
+    const code = new ByteWriter(160);
     // Params: 0=ccbOff(i32), 1=dispatchOff(i32), 2=slot(i32)
-    // Locals: 3=exit(i32), 4=nextPc(i32), 5=entryOff(i32), 6=nextSlot(i32)
+    // Locals: 3=exit(i32), 4=nextPc(i32), 5=entryOff(i32), 6=nextSlot(i32), 7=beforeCycles(i32), 8=afterCycles(i32)
     code.u8(OP_LOOP);
     code.u8(BLOCK_VOID);
+
+    emitLocalGet(code, 0);
+    code.i32Load(CCB_CYCLES_LEFT_OFF);
+    emitLocalSet(code, 7);
 
     emitLocalGet(code, 2);
     code.u8(OP_CALL_INDIRECT);
@@ -279,8 +283,13 @@ export function createCpuTrampoline(
 
     emitLocalGet(code, 0);
     code.i32Load(CCB_CYCLES_LEFT_OFF);
+    emitLocalTee(code, 8);
     code.i32Const(0);
     code.u8(OP_I32_LE_S);
+    emitLocalGet(code, 8);
+    emitLocalGet(code, 7);
+    code.u8(OP_I32_GE_S);
+    code.u8(OP_I32_OR);
     code.u8(OP_IF);
     code.u8(BLOCK_VOID);
     code.i32Const(CPU_EXIT_QUANTUM_END);
@@ -333,7 +342,7 @@ export function createCpuTrampoline(
     const fnIdx = b.addFunction(
       [VAL_I32, VAL_I32, VAL_I32],
       [VAL_I32],
-      [VAL_I32, VAL_I32, VAL_I32, VAL_I32],
+      [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
       code,
     );
     b.exportFunction('runChain', fnIdx);

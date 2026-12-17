@@ -9,6 +9,33 @@ import {
 
 const I64_MIN = -0x8000_0000_0000_0000n;
 
+function rebuildTargets(tape: Int32Array, opCount: number): number[] {
+  const targets: number[] = [];
+  const addTarget = (pc: number) => {
+    const u = pc >>> 0;
+    if (!targets.includes(u)) targets.push(u);
+  };
+  let ifDepth = 0;
+  for (let i = 0; i < opCount; i++) {
+    const base = i * IR_STRIDE;
+    const op = tape[base]! as CpuOp;
+    if (op === CpuOp.NOP) continue;
+    if (op === CpuOp.IF) {
+      ifDepth++;
+    } else if (op === CpuOp.END_IF) {
+      ifDepth--;
+    } else if (op === CpuOp.BRANCH) {
+      addTarget(tape[base + 2]!);
+    } else if (op === CpuOp.COND_BRANCH) {
+      addTarget(tape[base + 3]!);
+      addTarget(tape[base + 4]!);
+    } else if (op === CpuOp.FALLTHROUGH && ifDepth === 0) {
+      addTarget(tape[base + 2]!);
+    }
+  }
+  return targets;
+}
+
 function sdiv32(a: number, b: number): number {
   if (b === 0) return 0;
   if (a === -2147483648 && b === -1) return -2147483648;
@@ -248,6 +275,7 @@ export const constPeepholePass: CpuOptimizationPass = {
     const constValByImm = new Map<number, number>();
 
     let changed = false;
+    let targetsDirty = false;
 
     const setConstI32 = (base: number, r: number, val: number) => {
       const v = val | 0;
@@ -360,6 +388,7 @@ export const constPeepholePass: CpuOptimizationPass = {
                 nopRange(i, endIdx);
               }
             }
+            targetsDirty = true;
           }
         }
         continue;
@@ -372,7 +401,7 @@ export const constPeepholePass: CpuOptimizationPass = {
         tape[base + 2] = takenPc | 0;
         tape[base + 3] = 0;
         tape[base + 4] = 0;
-        ctx.targets = [takenPc];
+        targetsDirty = true;
         changed = true;
         continue;
       }
@@ -802,6 +831,10 @@ export const constPeepholePass: CpuOptimizationPass = {
         knownMask[r] = 1;
         isBool[r] = 1;
       }
+    }
+
+    if (targetsDirty) {
+      ctx.targets = rebuildTargets(tape, opCount);
     }
 
     return changed;

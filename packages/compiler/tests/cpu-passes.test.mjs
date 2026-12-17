@@ -21,6 +21,7 @@ import {
   compactPass,
   compileCpuBlocksToWasm,
   computeCpuArenaLayout,
+  constPeepholePass,
   createCpuArenaViews,
   instantiateCpuArtifact,
   optimizeCpuBlock,
@@ -1647,4 +1648,78 @@ test('500-case adversarial differential fuzzer: raw Tier-0 === opt Tier-0 === Ti
     totalOptOps < totalRawOps,
     `expected 500-case pipeline to shrink total ops (${totalOptOps} vs ${totalRawOps})`,
   );
+});
+
+test('constPeepholePass rebuilds ctx.targets across IF arms and static IF elimination', () => {
+  const layout = makeRichLayout(1);
+  const code = new Uint8Array(64);
+
+  // 1) Branch(0x100) in THEN arm + trailing CondBranch(const 1, 0x200, 0x300) -> preserves 0x100 & 0x200, drops 0x300
+  const bMix = buildCpuBlock(new CpuIrSessionBuilder(), {
+    layout,
+    coreIndex: 0,
+    entryPc: 0,
+    code,
+    codeBase: 0,
+    codeLimit: 16,
+    maxInstructions: 1,
+    decodeInstruction: (_pc, _b, _base, ir) => {
+      ir.if(ir.readReg('r0'), () => ir.branch(0x100));
+      ir.condBranch(ir.eqI32(ir.constI32(7), ir.constI32(7)), 0x200, 0x300);
+      return { size: 4, cycles: 1 };
+    },
+  });
+  const optMix = runPassPipeline(layout, bMix, [constPeepholePass, compactPass], {
+    verify: true,
+    verifyBlock: verifyCpuBlock,
+  });
+  assert.deepEqual(optMix.targets, [0x100, 0x200]);
+
+  // 1b) CondBranch(const 1, 0x200, 0x300) inside THEN arm + trailing Branch(0x400)
+  const bArmCond = buildCpuBlock(new CpuIrSessionBuilder(), {
+    layout,
+    coreIndex: 0,
+    entryPc: 0,
+    code,
+    codeBase: 0,
+    codeLimit: 16,
+    maxInstructions: 1,
+    decodeInstruction: (_pc, _b, _base, ir) => {
+      ir.if(ir.readReg('r0'), () =>
+        ir.condBranch(ir.eqI32(ir.constI32(7), ir.constI32(7)), 0x200, 0x300),
+      );
+      ir.branch(0x400);
+      return { size: 4, cycles: 1 };
+    },
+  });
+  const optArmCond = runPassPipeline(layout, bArmCond, [constPeepholePass, compactPass], {
+    verify: true,
+    verifyBlock: verifyCpuBlock,
+  });
+  assert.deepEqual(optArmCond.targets, [0x200, 0x400]);
+
+  // 2) Static IF(const 1) drops dead ELSE arm containing Branch(0x500)
+  const bDeadArm = buildCpuBlock(new CpuIrSessionBuilder(), {
+    layout,
+    coreIndex: 0,
+    entryPc: 0,
+    code,
+    codeBase: 0,
+    codeLimit: 16,
+    maxInstructions: 1,
+    decodeInstruction: (_pc, _b, _base, ir) => {
+      ir.if(
+        ir.constI32(1),
+        () => ir.writeReg('r1', ir.constI32(42)),
+        () => ir.branch(0x500),
+      );
+      ir.branch(0x600);
+      return { size: 4, cycles: 1 };
+    },
+  });
+  const optDeadArm = runPassPipeline(layout, bDeadArm, [constPeepholePass, compactPass], {
+    verify: true,
+    verifyBlock: verifyCpuBlock,
+  });
+  assert.deepEqual(optDeadArm.targets, [0x600]);
 });
