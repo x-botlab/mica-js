@@ -169,23 +169,26 @@ export function borrowedBytesView(bytes: Uint8Array, check: () => void): Revocab
 }
 
 export function bytesView(
-  bytes: Uint8Array,
+  source: Uint8Array | (() => Uint8Array),
   check: () => void = () => {},
 ): ReadonlyBytes | BorrowedBytes {
+  const resolve = (): Uint8Array => (typeof source === 'function' ? source() : source);
   const target = Object.freeze({
     get length() {
       check();
-      return bytes.length;
+      return resolve().length;
     },
     get byteLength() {
       check();
-      return bytes.length;
+      return resolve().length;
     },
     slice(start?: number, end?: number) {
       check();
-      return bytes.slice(start, end);
+      return resolve().slice(start, end);
     },
     *[Symbol.iterator]() {
+      check();
+      const bytes = resolve();
       for (let i = 0; i < bytes.length; i++) {
         check();
         yield bytes[i]!;
@@ -198,7 +201,7 @@ export function bytesView(
       check();
       if (typeof key === 'string') {
         const idx = parseByteIndex(key);
-        if (idx >= 0) return bytes[idx];
+        if (idx >= 0) return resolve()[idx];
       }
       return Reflect.get(object, key, receiver);
     },

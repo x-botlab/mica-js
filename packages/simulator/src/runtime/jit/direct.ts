@@ -24,6 +24,7 @@ import type { ElectricalPin, ResistorBranch } from '../../electrical';
 import { finite, integer, range } from '../../values';
 import { type SwitchedNet, scanRegionPinEffects } from '../board-fusion';
 import { createBoardWasmBridge } from '../wasm-bridge';
+import { ProfilerBucket } from '../profiler';
 import { writeLoopsFor } from '../write-loops';
 import {
   DIRECT_SHARD_SIZE,
@@ -1620,9 +1621,12 @@ export function runDirect(
       frame.running = false;
       frame.batchFallbackPc = undefined;
       frame.batchFastLimit = -1;
+      const prof = board.profiler;
+      const prevFlushBucket = prof !== undefined ? prof.enter(ProfilerBucket.JsBridge) : -1;
       try {
         wrote = flushDirect(board, instance, layout, frame);
       } finally {
+        if (prof !== undefined) prof.leave(prevFlushBucket);
         if (metrics !== undefined) {
           // The compiler accumulates these counters; take a delta instead of resetting them.
           stats.directSpanRuns += metrics.spanRuns - beforeSpanRuns;

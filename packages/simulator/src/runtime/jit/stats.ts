@@ -22,6 +22,8 @@ import type {
   SimulationError,
 } from '../../types';
 import type { BoardFusionPlan, SwitchedNet } from '../board-fusion';
+import type { DigitalNetBank } from '../digital-net-bank';
+import type { RuntimeProfiler } from '../profiler';
 
 /** Large programs dispatch through shards; small ones stay on the faster monolithic form. */
 export const DIRECT_SHARD_SIZE = 64;
@@ -645,6 +647,8 @@ export interface JitRuntimeHost extends Pick<
   readonly versionEpochBox: Float64Array;
   readonly directNonTargetVersionBumps: number;
   readonly fusionPlan: BoardFusionPlan;
+  readonly digitalNetBank?: DigitalNetBank | undefined;
+  readonly profiler?: RuntimeProfiler | undefined;
   invalidate(slot: ResourceSlot): void;
   isWasmBridgeClean(): boolean;
   stagePendingFromWasmBridge(

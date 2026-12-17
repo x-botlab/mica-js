@@ -4,6 +4,7 @@ import { createBoard, createDeviceLibrary } from '../runtime';
 import {
   SimulationError,
   type BoardTrapEvent,
+  type BorrowedBytes,
   type CpuAddressSpace,
   type CpuCoreHandle,
   type CpuDebugController,
@@ -3653,6 +3654,170 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
       new DataView(dbg.readAddressSpace('sys', 0x2000_0000, 4).buffer).getUint32(0, true),
     ).toBe(0xcafe_babe);
 
+    board.dispose();
+  });
+
+  it('28. executes high-bit (>= 0x8000_0000) 32-bit code windows via resolveCodeWindow', () => {
+    const runHighBit = (execution: 'throughput' | 'precise') => {
+      const b = createDeviceBuilder({ name: 'HighPcMcu' });
+      b.memory({ name: 'pflash', length: 256 });
+      b.memory({ name: 'spram', length: 256 });
+      const model = b.finish();
+
+      const flashCode = new Uint8Array(256);
+      // 0x8000_0020 (off 0x20): r0 = 10, r1 = 0 -> branch to 0xA000_0000
+      // 0x8000_0024 (off 0x24): halt
+      write32Words(flashCode, [1, 4], 0x20);
+
+      const ramCode = new Uint8Array(256);
+      // 0xA000_0000 (off 0): r1 += r0; r0 -= 1; cond(r0 > 0, 0xA000_0000, 0x8000_0024)
+      write32Words(ramCode, [2], 0);
+
+      let dbg!: CpuDebugController;
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+            const sys = ctx.createAddressSpace({ name: 'sys', addressBits: 32 });
+            sys.mapMemory({
+              base: 0x8000_0000,
+              size: 256,
+              memory: 'pflash',
+              writable: false,
+              executable: true,
+            });
+            sys.mapMemory({
+              base: 0xa000_0000,
+              size: 256,
+              memory: 'spram',
+              writable: true,
+              executable: true,
+            });
+            ctx.loadBytes('pflash', flashCode, 0);
+            ctx.loadBytes('spram', ramCode, 0);
+
+            const regs = makeBase32Regs();
+            regs[0] = { name: 'pc', type: 'u32', initial: 0x8000_0020, role: 'pc' };
+
+            ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'highpc32',
+              clock: clk,
+              codeSpace: sys,
+              dataSpaces: { sys },
+              registers: regs,
+              decodeInstruction(pc, bytes, base, ir) {
+                const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op === 1) {
+                  ir.writeReg('r0', ir.constI32(10));
+                  ir.writeReg('r1', ir.constI32(0));
+                  ir.branch(0xa000_0000);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 2) {
+                  const r0 = ir.readReg('r0');
+                  ir.writeReg('r1', ir.addI32(ir.readReg('r1'), r0));
+                  const next = ir.subI32(r0, ir.constI32(1));
+                  ir.writeReg('r0', next);
+                  ir.condBranch(ir.gtSI32(next, ir.constI32(0)), 0xa000_0000, 0x8000_0024);
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            });
+            dbg = ctx.debug!.getCpuController('cpu0');
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'u1', type: 'mcu' }], nets: [] },
+        { execution },
+      );
+      board.runUntil(100_000);
+      const regs = dbg.readRegisters();
+      board.dispose();
+      return { r0: regs.r0, r1: regs.r1, pc: regs.pc };
+    };
+
+    const tp = runHighBit('throughput');
+    const pr = runHighBit('precise');
+    expect(tp).toEqual(pr);
+    expect(tp.r0).toBe(0);
+    expect(tp.r1).toBe(55);
+    expect(tp.pc).toBe(0x8000_0024);
+  });
+
+  it('29. keeps pre-finalize ctx.memory.<name> views bound to live CpuArena after finalizeCpuArena()', () => {
+    const b = createDeviceBuilder({ name: 'PublicMemArenaMcu' });
+    b.memory({ name: 'flash', length: 64 });
+    b.memory({ name: 'sram', length: 32, public: true });
+    const model = b.finish();
+
+    const code = new Uint8Array(64);
+    write32Words(code, [1, 2]);
+    let sramView!: BorrowedBytes;
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'mcu',
+        model,
+        create(ctx: DeviceContext<object, object, { readonly sram: BorrowedBytes }>) {
+          // Capture ctx.memory.sram during create(), before finalizeCpuArena() rebinds the buffer.
+          sramView = ctx.memory.sram;
+          const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+          const sys = ctx.createAddressSpace({ name: 'sys', addressBits: 32 });
+          sys.mapMemory({ base: 0, size: 64, memory: 'flash', writable: false, executable: true });
+          sys.mapMemory({
+            base: 0x2000_0000,
+            size: 32,
+            memory: 'sram',
+            writable: true,
+            executable: false,
+          });
+          ctx.loadBytes('flash', code, 0);
+          ctx.attachCpu({
+            id: 'cpu0',
+            isaId: 'pubmem32',
+            clock: clk,
+            codeSpace: sys,
+            dataSpaces: { sys },
+            registers: makeBase32Regs(),
+            decodeInstruction(pc, bytes, base, ir) {
+              const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+                pc - base,
+                true,
+              );
+              if (op === 1) {
+                ir.store('sys', 4, ir.constI32(0x2000_0000), ir.constI32(0xdead_beef | 0));
+                ir.fallthrough(pc + 4);
+              } else {
+                ir.halt(pc);
+              }
+              return { size: 4, cycles: 1 };
+            },
+          });
+          return { sync() {}, dispose() {} };
+        },
+      },
+    ]);
+
+    const board = createBoard(lib, { instances: [{ id: 'u1', type: 'mcu' }], nets: [] });
+    board.runUntil(10_000);
+    const slice = sramView.slice(0, 4);
+    expect(Array.from(slice)).toEqual([0xef, 0xbe, 0xad, 0xde]);
+    expect(sramView[0]).toBe(0xef);
+    expect(sramView[3]).toBe(0xde);
+    expect(sramView.length).toBe(32);
+    expect([...sramView].slice(0, 4)).toEqual([0xef, 0xbe, 0xad, 0xde]);
     board.dispose();
   });
 });

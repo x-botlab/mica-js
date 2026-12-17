@@ -476,7 +476,7 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
         readonly range: MappedMemoryRegion;
       }
     | undefined {
-    const addr = pc & this.addressMask;
+    const addr = (pc & this.addressMask) >>> 0;
     for (const r of this.memRanges) {
       if (r.executable && addr >= r.base && addr < r.end) {
         const bytes =
