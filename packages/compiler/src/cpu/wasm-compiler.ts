@@ -163,6 +163,7 @@ import {
   unpackMemSigned,
   unpackMemWidth,
 } from './opcodes.js';
+import { hasValArgA, hasValArgB, hasValArgC, isValueOp } from './passes/context.js';
 import {
   CCB_ATTENTION_OFF,
   CCB_BURST_END_PS_OFF,
@@ -470,6 +471,13 @@ function emitLocalTee(w: ByteWriter, idx: number): void {
   w.u8(OP_LOCAL_TEE);
   w.u32(idx);
 }
+function emitResultSet(w: ByteWriter, loc: number): void {
+  if (loc >= 0) {
+    emitLocalSet(w, loc);
+  } else {
+    w.u8(OP_DROP);
+  }
+}
 
 interface ImportSlots {
   mmioRead32: number;
@@ -497,6 +505,215 @@ function createLocalAllocator(): LocalAllocator {
       return idx;
     },
   };
+}
+
+interface LocalPool {
+  readonly i32: number[];
+  readonly i64: number[];
+  readonly f32: number[];
+  readonly f64: number[];
+}
+
+function createLocalPool(): LocalPool {
+  return { i32: [], i64: [], f32: [], f64: [] };
+}
+
+interface BlockSsaPlan {
+  readonly vMap: Int32Array;
+  readonly constDefOp: Int32Array;
+}
+
+/**
+ * Computes per-block SSA constant definitions and liveness-driven local-slot
+ * assignments pooled across all blocks in the module.
+ *
+ * Values defined before a structured `IF` and used inside `IF..END_IF` have
+ * their last-use extended through the enclosing `END_IF` so neither arm can
+ * clobber an outer value.
+ */
+function allocateBlockSsaLocals(
+  block: CpuBlock,
+  alloc: LocalAllocator,
+  pool: LocalPool,
+): BlockSsaPlan {
+  const { tape, opCount, valCount, valKinds } = block;
+  const vMap = new Int32Array(valCount).fill(-1);
+  const constDefOp = new Int32Array(valCount).fill(-1);
+  if (valCount === 0 || opCount === 0) {
+    return { vMap, constDefOp };
+  }
+
+  // Pass 0: match lexical IF .. END_IF pairs
+  const endOfIf = new Int32Array(opCount).fill(-1);
+  const matchStack: number[] = [];
+  for (let i = 0; i < opCount; i++) {
+    const op = tape[i * IR_STRIDE]! as CpuOp;
+    if (op === CpuOp.IF) {
+      matchStack.push(i);
+    } else if (op === CpuOp.END_IF) {
+      const openIdx = matchStack.pop();
+      if (openIdx !== undefined) {
+        endOfIf[openIdx] = i;
+      }
+    }
+  }
+
+  // Pass 1: identify constant SSA values, def depths, and conservative last-use indices
+  const defOp = new Int32Array(valCount).fill(-1);
+  const defDepth = new Int32Array(valCount).fill(-1);
+  const lastUseOp = new Int32Array(valCount).fill(-1);
+  const ifEndStack: number[] = [];
+
+  const markUse = (valId: number, opIdx: number): void => {
+    if (valId < 0 || valId >= valCount) return;
+    if (constDefOp[valId]! >= 0) return;
+    let u = opIdx;
+    const dd = defDepth[valId]!;
+    if (dd >= 0 && dd < ifEndStack.length) {
+      const outerEnd = ifEndStack[dd]!;
+      if (outerEnd > u) u = outerEnd;
+    }
+    if (u > lastUseOp[valId]!) {
+      lastUseOp[valId] = u;
+    }
+  };
+
+  for (let i = 0; i < opCount; i++) {
+    const base = i * IR_STRIDE;
+    const op = tape[base]! as CpuOp;
+    const r = tape[base + 1]!;
+    const a = tape[base + 2]!;
+    const b = tape[base + 3]!;
+    const c = tape[base + 4]!;
+
+    if (op === CpuOp.NOP || op === CpuOp.INSN_MARK) continue;
+
+    if (op === CpuOp.IF) {
+      markUse(a, i);
+      const endIdx = endOfIf[i]!;
+      ifEndStack.push(endIdx >= 0 ? endIdx : opCount - 1);
+      continue;
+    }
+    if (op === CpuOp.ELSE) continue;
+    if (op === CpuOp.END_IF) {
+      ifEndStack.pop();
+      continue;
+    }
+
+    if (
+      op === CpuOp.CONST_I32 ||
+      op === CpuOp.CONST_I64 ||
+      op === CpuOp.CONST_F32 ||
+      op === CpuOp.CONST_F64
+    ) {
+      constDefOp[r] = i;
+      continue;
+    }
+
+    if (op === CpuOp.COPY) {
+      if (a >= 0 && a < valCount && constDefOp[a]! >= 0) {
+        constDefOp[r] = constDefOp[a]!;
+        continue;
+      }
+      markUse(a, i);
+      defOp[r] = i;
+      defDepth[r] = ifEndStack.length;
+      continue;
+    }
+
+    if (hasValArgA(op)) markUse(a, i);
+    if (hasValArgB(op)) markUse(b, i);
+    if (hasValArgC(op) && c >= 0) markUse(c, i);
+    if (op === CpuOp.TRAP) {
+      if (b >= 0) markUse(b, i);
+      if (c >= 0) markUse(c, i);
+    } else if (op === CpuOp.ATOMIC_CMPSWAP) {
+      markUse(c >>> 12, i);
+    }
+
+    if (isValueOp(op)) {
+      defOp[r] = i;
+      defDepth[r] = ifEndStack.length;
+      if (op === CpuOp.ATOMIC_CMPSWAP && lastUseOp[r]! < i) {
+        // ATOMIC_CMPSWAP reads vMap[r] internally right after emitSpaceLoad
+        lastUseOp[r] = i;
+      }
+    }
+  }
+
+  // Pass 2: linear scan over live intervals releasing dead slots to kind-specific free lists
+  const expireHead = new Int32Array(opCount).fill(-1);
+  const nextExpire = new Int32Array(valCount).fill(-1);
+  for (let v = 0; v < valCount; v++) {
+    if (constDefOp[v]! >= 0) continue;
+    const d = defOp[v]!;
+    const u = lastUseOp[v]!;
+    if (d < 0 || u < d) continue;
+    nextExpire[v] = expireHead[u]!;
+    expireHead[u] = v;
+  }
+
+  const slotPoolIdx = new Int32Array(valCount).fill(-1);
+  const freeI32: number[] = [];
+  const freeI64: number[] = [];
+  const freeF32: number[] = [];
+  const freeF64: number[] = [];
+  let usedI32 = 0;
+  let usedI64 = 0;
+  let usedF32 = 0;
+  let usedF64 = 0;
+
+  for (let i = 0; i < opCount; i++) {
+    const base = i * IR_STRIDE;
+    const op = tape[base]! as CpuOp;
+    const r = tape[base + 1]!;
+
+    if (
+      op !== CpuOp.NOP &&
+      op !== CpuOp.INSN_MARK &&
+      op !== CpuOp.CONST_I32 &&
+      op !== CpuOp.CONST_I64 &&
+      op !== CpuOp.CONST_F32 &&
+      op !== CpuOp.CONST_F64 &&
+      isValueOp(op) &&
+      constDefOp[r]! < 0 &&
+      lastUseOp[r]! >= i
+    ) {
+      const k = valKinds[r]!;
+      let poolIdx: number;
+      if (k === VAL_KIND_I32) {
+        poolIdx = freeI32.length > 0 ? freeI32.pop()! : usedI32++;
+        if (poolIdx >= pool.i32.length) pool.i32.push(alloc.alloc(VAL_I32));
+        vMap[r] = pool.i32[poolIdx]!;
+      } else if (k === VAL_KIND_I64) {
+        poolIdx = freeI64.length > 0 ? freeI64.pop()! : usedI64++;
+        if (poolIdx >= pool.i64.length) pool.i64.push(alloc.alloc(VAL_I64));
+        vMap[r] = pool.i64[poolIdx]!;
+      } else if (k === VAL_KIND_F32) {
+        poolIdx = freeF32.length > 0 ? freeF32.pop()! : usedF32++;
+        if (poolIdx >= pool.f32.length) pool.f32.push(alloc.alloc(VAL_F32));
+        vMap[r] = pool.f32[poolIdx]!;
+      } else {
+        poolIdx = freeF64.length > 0 ? freeF64.pop()! : usedF64++;
+        if (poolIdx >= pool.f64.length) pool.f64.push(alloc.alloc(VAL_F64));
+        vMap[r] = pool.f64[poolIdx]!;
+      }
+      slotPoolIdx[r] = poolIdx;
+    }
+
+    let exp = expireHead[i]!;
+    while (exp >= 0) {
+      const poolIdx = slotPoolIdx[exp]!;
+      const k = valKinds[exp]!;
+      if (k === VAL_KIND_I32) freeI32.push(poolIdx);
+      else if (k === VAL_KIND_I64) freeI64.push(poolIdx);
+      else if (k === VAL_KIND_F32) freeF32.push(poolIdx);
+      else freeF64.push(poolIdx);
+      exp = nextExpire[exp]!;
+    }
+  }
+
+  return { vMap, constDefOp };
 }
 
 /** Computes which registers & flags can be safely promoted to Wasm locals for the region. */
@@ -935,42 +1152,13 @@ export function compileCpuBlocksToWasm(
     flagLocals.set(flagIdx, alloc.alloc(VAL_I32));
   }
 
-  // Shared value locals indexed per kind across blocks (reused across all blocks in region!)
-  let maxVals = 0;
-  for (const b of blocks) {
-    if (b.valCount > maxVals) maxVals = b.valCount;
-  }
-  // Track max val slots per block; allocate exact needed per valueId per block cleanly
-  const valLocalMap: number[][] = [];
-  // Reuse typed pool of locals across blocks to stay well below V8 local limits
-  const poolI32: number[] = [];
-  const poolI64: number[] = [];
-  const poolF32: number[] = [];
-  const poolF64: number[] = [];
+  // Pooled SSA value locals across blocks with intra-block liveness recycling & constant inlining
+  const ssaPlans: BlockSsaPlan[] = [];
+  const ssaPool = createLocalPool();
+  const mmioPool = createLocalPool();
 
   for (const block of blocks) {
-    let n32 = 0;
-    let n64 = 0;
-    let nf32 = 0;
-    let nf64 = 0;
-    const map = new Array<number>(block.valCount).fill(-1);
-    for (let v = 0; v < block.valCount; v++) {
-      const k = block.valKinds[v]!;
-      if (k === VAL_KIND_I32) {
-        if (n32 >= poolI32.length) poolI32.push(alloc.alloc(VAL_I32));
-        map[v] = poolI32[n32++]!;
-      } else if (k === VAL_KIND_I64) {
-        if (n64 >= poolI64.length) poolI64.push(alloc.alloc(VAL_I64));
-        map[v] = poolI64[n64++]!;
-      } else if (k === VAL_KIND_F32) {
-        if (nf32 >= poolF32.length) poolF32.push(alloc.alloc(VAL_F32));
-        map[v] = poolF32[nf32++]!;
-      } else {
-        if (nf64 >= poolF64.length) poolF64.push(alloc.alloc(VAL_F64));
-        map[v] = poolF64[nf64++]!;
-      }
-    }
-    valLocalMap.push(map);
+    ssaPlans.push(allocateBlockSsaLocals(block, alloc, ssaPool));
   }
 
   const ccb = core.ccbOffset;
@@ -1063,7 +1251,7 @@ export function compileCpuBlocksToWasm(
 
   for (let bIdx = 0; bIdx < N; bIdx++) {
     const block = blocks[bIdx]!;
-    const vMap = valLocalMap[bIdx]!;
+    const ssaPlan = ssaPlans[bIdx]!;
     const depthToDispatch = N === 1 ? 0 : N - bIdx;
     const depthToExit = N === 1 ? 1 : N - bIdx + 1;
 
@@ -1074,7 +1262,7 @@ export function compileCpuBlocksToWasm(
       block,
       bIdx,
       blockIndexByPc,
-      vMap,
+      ssaPlan,
       regLocals,
       flagLocals,
       imports,
@@ -1098,6 +1286,7 @@ export function compileCpuBlocksToWasm(
       emitLoadPromoted,
       emitSpillPromoted,
       alloc,
+      mmioPool,
       mmioProfiles,
     );
 
@@ -1224,7 +1413,7 @@ function emitBlockBody(
   block: CpuBlock,
   _blockIdx: number,
   blockIndexByPc: ReadonlyMap<number, number>,
-  vMap: readonly number[],
+  ssaPlan: BlockSsaPlan,
   regLocals: ReadonlyMap<number, number>,
   flagLocals: ReadonlyMap<number, number>,
   imports: ImportSlots,
@@ -1235,8 +1424,10 @@ function emitBlockBody(
   emitLoadPromoted: () => void,
   emitSpillPromoted: () => void,
   alloc: LocalAllocator,
+  mmioPool: LocalPool,
   mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
 ): void {
+  const { vMap, constDefOp } = ssaPlan;
   const ccb = core.ccbOffset;
 
   // 1. Optional closed-form loop fold prologue
@@ -1359,6 +1550,32 @@ function emitBlockBody(
   const { tape, opCount, f64Pool } = block;
   const constI32Vals = new Map<number, number>();
 
+  const emitValGet = (valId: number): void => {
+    const constIdx = constDefOp[valId]!;
+    if (constIdx >= 0) {
+      const cBase = constIdx * IR_STRIDE;
+      const cOp = tape[cBase]! as CpuOp;
+      const ca = tape[cBase + 2]!;
+      if (cOp === CpuOp.CONST_I32) {
+        w.i32Const(ca);
+      } else if (cOp === CpuOp.CONST_I64) {
+        const cb = tape[cBase + 3]!;
+        w.i64Const((BigInt(cb) << 32n) | BigInt(ca >>> 0));
+      } else if (cOp === CpuOp.CONST_F32) {
+        w.i32Const(ca);
+        w.u8(OP_F32_REINTERPRET_I32);
+      } else {
+        w.f64Const(f64Pool[ca]!);
+      }
+      return;
+    }
+    const loc = vMap[valId]!;
+    if (loc < 0) {
+      throw new Error(`Internal Wasm codegen error: unallocated SSA valId ${valId}`);
+    }
+    emitLocalGet(w, loc);
+  };
+
   for (let i = 0; i < opCount; i++) {
     const base = i * IR_STRIDE;
     const op = tape[base]! as CpuOp;
@@ -1394,31 +1611,26 @@ function emitBlockBody(
 
       case CpuOp.CONST_I32:
         constI32Vals.set(r, a | 0);
-        w.i32Const(a);
-        emitLocalSet(w, vMap[r]!);
         break;
       case CpuOp.COPY: {
         const cv = constI32Vals.get(a);
         if (cv !== undefined) constI32Vals.set(r, cv);
-        emitLocalGet(w, vMap[a]!);
-        emitLocalSet(w, vMap[r]!);
+        if (constDefOp[r]! >= 0) break;
+        const dst = vMap[r]!;
+        if (dst >= 0) {
+          emitValGet(a);
+          emitLocalSet(w, dst);
+        }
         break;
       }
       case CpuOp.CONST_I64:
-        w.i64Const((BigInt(b) << 32n) | BigInt(a >>> 0));
-        emitLocalSet(w, vMap[r]!);
-        break;
       case CpuOp.CONST_F32:
-        w.i32Const(a);
-        w.u8(OP_F32_REINTERPRET_I32);
-        emitLocalSet(w, vMap[r]!);
-        break;
       case CpuOp.CONST_F64:
-        w.f64Const(f64Pool[a]!);
-        emitLocalSet(w, vMap[r]!);
         break;
 
       case CpuOp.READ_REG: {
+        const dst = vMap[r]!;
+        if (dst < 0) break;
         const loc = regLocals.get(a);
         if (loc !== undefined) {
           emitLocalGet(w, loc);
@@ -1433,7 +1645,7 @@ function emitBlockBody(
             emitLoadFromArena(w, reg.type, reg.byteOffset);
           }
         }
-        emitLocalSet(w, vMap[r]!);
+        emitLocalSet(w, dst);
         break;
       }
       case CpuOp.WRITE_REG: {
@@ -1441,7 +1653,7 @@ function emitBlockBody(
         if (reg.constZero) break;
         const loc = regLocals.get(r);
         if (loc !== undefined) {
-          emitLocalGet(w, vMap[a]!);
+          emitValGet(a);
           if (reg.type === 'u8') {
             w.i32Const(0xff);
             w.u8(OP_I32_AND);
@@ -1451,11 +1663,13 @@ function emitBlockBody(
           }
           emitLocalSet(w, loc);
         } else {
-          emitStoreToArena(w, reg.type, reg.byteOffset, () => emitLocalGet(w, vMap[a]!));
+          emitStoreToArena(w, reg.type, reg.byteOffset, () => emitValGet(a));
         }
         break;
       }
       case CpuOp.READ_FLAG: {
+        const dst = vMap[r]!;
+        if (dst < 0) break;
         const loc = flagLocals.get(a);
         if (loc !== undefined) {
           emitLocalGet(w, loc);
@@ -1463,12 +1677,12 @@ function emitBlockBody(
           w.i32Const(0);
           w.i32Load8U(core.flags[a]!.byteOffset);
         }
-        emitLocalSet(w, vMap[r]!);
+        emitLocalSet(w, dst);
         break;
       }
       case CpuOp.WRITE_FLAG: {
         const loc = flagLocals.get(r);
-        emitLocalGet(w, vMap[a]!);
+        emitValGet(a);
         w.i32Const(0);
         w.u8(OP_I32_NE);
         if (loc !== undefined) {
@@ -1618,11 +1832,11 @@ function emitBlockBody(
       case CpuOp.TRUNC_F64_TO_I64S:
       case CpuOp.TRUNC_F64_TO_I64U:
       case CpuOp.SELECT:
-        emitPureCpuOp(w, op, r, a, b, c, vMap, L);
+        emitPureCpuOp(w, op, r, a, b, c, emitValGet, vMap[r]!, L);
         break;
 
       case CpuOp.IF:
-        emitLocalGet(w, vMap[a]!);
+        emitValGet(a);
         w.u8(OP_IF);
         w.u8(BLOCK_VOID);
         pendingExitDepth++;
@@ -1656,7 +1870,7 @@ function emitBlockBody(
           width,
           signed,
           bigEndian,
-          vMap[a]!,
+          () => emitValGet(a),
           vMap[r]!,
           insnCycleOff,
           insnCycles,
@@ -1664,6 +1878,7 @@ function emitBlockBody(
           imports,
           L,
           alloc,
+          mmioPool,
           regLocals,
           flagLocals,
           mmioProfiles,
@@ -1695,14 +1910,15 @@ function emitBlockBody(
           space,
           width,
           bigEndian,
-          vMap[a]!,
-          vMap[b]!,
+          () => emitValGet(a),
+          () => emitValGet(b),
           insnCycleOff,
           insnCycles,
           block.totalCycles,
           imports,
           L,
           alloc,
+          mmioPool,
           regLocals,
           flagLocals,
           mmioProfiles,
@@ -1725,7 +1941,7 @@ function emitBlockBody(
           width,
           signed,
           bigEndian,
-          vMap[a]!,
+          () => emitValGet(a),
           vMap[r]!,
           insnCycleOff,
           insnCycles,
@@ -1733,12 +1949,13 @@ function emitBlockBody(
           imports,
           L,
           alloc,
+          mmioPool,
           regLocals,
           flagLocals,
           mmioProfiles,
         );
         w.i32Const(0);
-        emitLocalGet(w, vMap[a]!);
+        emitValGet(a);
         if (space.addressMask !== 0xffff_ffff) {
           w.i32Const(space.addressMask);
           w.u8(OP_I32_AND);
@@ -1767,7 +1984,7 @@ function emitBlockBody(
         w.u8(OP_I32_EQ);
         w.i32Const(0);
         w.i64Load(ccb + 0x30);
-        emitLocalGet(w, vMap[a]!);
+        emitValGet(a);
         if (space.addressMask !== 0xffff_ffff) {
           w.i32Const(space.addressMask);
           w.u8(OP_I32_AND);
@@ -1786,14 +2003,15 @@ function emitBlockBody(
           space,
           width,
           bigEndian,
-          vMap[a]!,
-          vMap[b]!,
+          () => emitValGet(a),
+          () => emitValGet(b),
           insnCycleOff,
           insnCycles,
           block.totalCycles,
           imports,
           L,
           alloc,
+          mmioPool,
           regLocals,
           flagLocals,
           mmioProfiles,
@@ -1805,7 +2023,7 @@ function emitBlockBody(
         w.u8(OP_ELSE);
         w.i32Const(0);
         w.u8(OP_END);
-        emitLocalSet(w, vMap[r]!);
+        emitResultSet(w, vMap[r]!);
         break;
       }
       case CpuOp.ATOMIC_CMPSWAP: {
@@ -1824,7 +2042,7 @@ function emitBlockBody(
           width,
           false,
           bigEndian,
-          vMap[a]!,
+          () => emitValGet(a),
           vMap[r]!,
           insnCycleOff,
           insnCycles,
@@ -1832,12 +2050,13 @@ function emitBlockBody(
           imports,
           L,
           alloc,
+          mmioPool,
           regLocals,
           flagLocals,
           mmioProfiles,
         );
         emitLocalGet(w, vMap[r]!);
-        emitLocalGet(w, vMap[b]!);
+        emitValGet(b);
         w.u8(width === 8 ? OP_I64_EQ : OP_I32_EQ);
         w.u8(OP_IF);
         w.u8(BLOCK_VOID);
@@ -1848,14 +2067,15 @@ function emitBlockBody(
           space,
           width,
           bigEndian,
-          vMap[a]!,
-          vMap[replId]!,
+          () => emitValGet(a),
+          () => emitValGet(replId),
           insnCycleOff,
           insnCycles,
           block.totalCycles,
           imports,
           L,
           alloc,
+          mmioPool,
           regLocals,
           flagLocals,
           mmioProfiles,
@@ -1879,7 +2099,7 @@ function emitBlockBody(
         w.u8(OP_ELSE);
         w.i32Const(-1);
         w.u8(OP_END);
-        emitLocalSet(w, vMap[r]!);
+        emitResultSet(w, vMap[r]!);
         break;
       }
       case CpuOp.WRITE_PIN: {
@@ -1888,14 +2108,14 @@ function emitBlockBody(
         const resCode =
           Math.min(0x3fff_ffff, Math.max(1, Math.round(resOhms * 1000))) & 0x3fff_ffff;
         // Normalize level: <0 => -1, !=0 => 1, 0 => 0
-        emitLocalGet(w, vMap[a]!);
+        emitValGet(a);
         w.i32Const(0);
         w.u8(OP_I32_LT_S);
         w.u8(OP_IF);
         w.u8(VAL_I32);
         w.i32Const(-1);
         w.u8(OP_ELSE);
-        emitLocalGet(w, vMap[a]!);
+        emitValGet(a);
         w.i32Const(0);
         w.u8(OP_I32_NE);
         w.u8(OP_END);
@@ -1947,6 +2167,8 @@ function emitBlockBody(
         break;
       }
       case CpuOp.NOW_PS: {
+        const dst = vMap[r]!;
+        if (dst < 0) break;
         // endPs - (cyclesLeft + (totalCycles - a)) * cyclePs
         w.i32Const(0);
         w.i64Load(ccb + CCB_BURST_END_PS_OFF);
@@ -1959,7 +2181,7 @@ function emitBlockBody(
         w.u8(OP_I64_EXTEND_I32_U);
         w.u8(OP_I64_MUL);
         w.u8(OP_I64_SUB);
-        emitLocalSet(w, vMap[r]!);
+        emitLocalSet(w, dst);
         break;
       }
 
@@ -1968,7 +2190,7 @@ function emitBlockBody(
         emitJumpToPc(a >>> 0, false);
         break;
       case CpuOp.COND_BRANCH:
-        emitLocalGet(w, vMap[a]!);
+        emitValGet(a);
         w.u8(OP_IF);
         w.u8(BLOCK_VOID);
         pendingExitDepth++;
@@ -1979,7 +2201,7 @@ function emitBlockBody(
         pendingExitDepth--;
         break;
       case CpuOp.JUMP: {
-        emitLocalGet(w, vMap[a]!);
+        emitValGet(a);
         emitLocalSet(w, L.lNextPc);
         if (blockHasWritePin) {
           emitLocalGet(w, L.lPinExit);
@@ -2056,11 +2278,11 @@ function emitBlockBody(
         w.i32Const(a | 0);
         w.i32Store(ccb + CCB_TRAP_ID_OFF);
         w.i32Const(0);
-        if (b >= 0) emitLocalGet(w, vMap[b]!);
+        if (b >= 0) emitValGet(b);
         else w.i32Const(0);
         w.i32Store(ccb + CCB_TRAP_ARG0_OFF);
         w.i32Const(0);
-        if (c >= 0) emitLocalGet(w, vMap[c]!);
+        if (c >= 0) emitValGet(c);
         else w.i32Const(0);
         w.i32Store(ccb + CCB_TRAP_ARG1_OFF);
         w.i32Const(0);
@@ -2068,9 +2290,9 @@ function emitBlockBody(
         w.i32Store(ccb + CCB_TRAP_PC_OFF);
 
         w.i32Const(a | 0);
-        if (b >= 0) emitLocalGet(w, vMap[b]!);
+        if (b >= 0) emitValGet(b);
         else w.i32Const(0);
-        if (c >= 0) emitLocalGet(w, vMap[c]!);
+        if (c >= 0) emitValGet(c);
         else w.i32Const(0);
         w.i32Const(insnPc | 0);
         w.i32Const(insnCycleOff + insnCycles);
@@ -2120,11 +2342,12 @@ function emitBlockBody(
 function emitPureCpuOp(
   w: ByteWriter,
   op: CpuOp,
-  r: number,
+  _r: number,
   a: number,
   b: number,
   c: number,
-  vMap: readonly number[],
+  emitValGet: (valId: number) => void,
+  dstLoc: number,
   L: ScratchLocals,
 ): void {
   switch (op) {
@@ -2149,24 +2372,24 @@ function emitPureCpuOp(
     case CpuOp.LEU_I32:
     case CpuOp.GES_I32:
     case CpuOp.GEU_I32:
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(mapBinaryI32Opcode(op));
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.SDIV_I32:
     case CpuOp.SREM_I32:
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(b);
       w.u8(OP_I32_EQZ);
       w.u8(OP_IF);
       w.u8(VAL_I32);
       w.i32Const(0);
       w.u8(OP_ELSE);
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.i32Const(-2147483648);
       w.u8(OP_I32_EQ);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(b);
       w.i32Const(-1);
       w.u8(OP_I32_EQ);
       w.u8(OP_I32_AND);
@@ -2174,113 +2397,113 @@ function emitPureCpuOp(
       w.u8(VAL_I32);
       w.i32Const(op === CpuOp.SDIV_I32 ? -2147483648 : 0);
       w.u8(OP_ELSE);
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(op === CpuOp.SDIV_I32 ? OP_I32_DIV_S : OP_I32_REM_S);
       w.u8(OP_END);
       w.u8(OP_END);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.UDIV_I32:
     case CpuOp.UREM_I32:
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(b);
       w.u8(OP_I32_EQZ);
       w.u8(OP_IF);
       w.u8(VAL_I32);
       w.i32Const(0);
       w.u8(OP_ELSE);
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(op === CpuOp.UDIV_I32 ? OP_I32_DIV_U : OP_I32_REM_U);
       w.u8(OP_END);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.IMULH_I32:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I64_EXTEND_I32_S);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(b);
       w.u8(OP_I64_EXTEND_I32_S);
       w.u8(OP_I64_MUL);
       w.i64Const(32n);
       w.u8(OP_I64_SHR_S);
       w.u8(OP_I32_WRAP_I64);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.UMULH_I32:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I64_EXTEND_I32_U);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(b);
       w.u8(OP_I64_EXTEND_I32_U);
       w.u8(OP_I64_MUL);
       w.i64Const(32n);
       w.u8(OP_I64_SHR_U);
       w.u8(OP_I32_WRAP_I64);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.CLZ_I32:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I32_CLZ);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.CTZ_I32:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I32_CTZ);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.POPCNT_I32:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I32_POPCNT);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.ZEXT8_I32:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.i32Const(0xff);
       w.u8(OP_I32_AND);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.ZEXT16_I32:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.i32Const(0xffff);
       w.u8(OP_I32_AND);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.SEXT8_I32:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I32_EXTEND8_S);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.SEXT16_I32:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I32_EXTEND16_S);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.EQZ_I32:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I32_EQZ);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.PARITY8:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.i32Const(0xff);
       w.u8(OP_I32_AND);
       w.u8(OP_I32_POPCNT);
       w.i32Const(1);
       w.u8(OP_I32_AND);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.UADD_CARRY_I32:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I64_EXTEND_I32_U);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(b);
       w.u8(OP_I64_EXTEND_I32_U);
       w.u8(OP_I64_ADD);
       if (c >= 0) {
-        emitLocalGet(w, vMap[c]!);
+        emitValGet(c);
         w.i32Const(0);
         w.u8(OP_I32_NE);
         w.u8(OP_I64_EXTEND_I32_U);
@@ -2289,75 +2512,75 @@ function emitPureCpuOp(
       w.i64Const(32n);
       w.u8(OP_I64_SHR_U);
       w.u8(OP_I32_WRAP_I64);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.SADD_OVF_I32:
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(OP_I32_ADD);
       if (c >= 0) {
-        emitLocalGet(w, vMap[c]!);
+        emitValGet(c);
         w.i32Const(0);
         w.u8(OP_I32_NE);
         w.u8(OP_I32_ADD);
       }
       emitLocalSet(w, L.lTmpA);
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(OP_I32_XOR);
       w.i32Const(-1);
       w.u8(OP_I32_XOR);
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       emitLocalGet(w, L.lTmpA);
       w.u8(OP_I32_XOR);
       w.u8(OP_I32_AND);
       w.i32Const(31);
       w.u8(OP_I32_SHR_U);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.USUB_BORROW_I32:
       if (c < 0) {
-        emitLocalGet(w, vMap[a]!);
-        emitLocalGet(w, vMap[b]!);
+        emitValGet(a);
+        emitValGet(b);
         w.u8(OP_I32_LT_U);
       } else {
-        emitLocalGet(w, vMap[a]!);
+        emitValGet(a);
         w.u8(OP_I64_EXTEND_I32_U);
-        emitLocalGet(w, vMap[b]!);
+        emitValGet(b);
         w.u8(OP_I64_EXTEND_I32_U);
-        emitLocalGet(w, vMap[c]!);
+        emitValGet(c);
         w.i32Const(0);
         w.u8(OP_I32_NE);
         w.u8(OP_I64_EXTEND_I32_U);
         w.u8(OP_I64_ADD);
         w.u8(OP_I64_LT_U);
       }
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.SSUB_OVF_I32:
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(OP_I32_SUB);
       if (c >= 0) {
-        emitLocalGet(w, vMap[c]!);
+        emitValGet(c);
         w.i32Const(0);
         w.u8(OP_I32_NE);
         w.u8(OP_I32_SUB);
       }
       emitLocalSet(w, L.lTmpA);
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(OP_I32_XOR);
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       emitLocalGet(w, L.lTmpA);
       w.u8(OP_I32_XOR);
       w.u8(OP_I32_AND);
       w.i32Const(31);
       w.u8(OP_I32_SHR_U);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.ADD_I64:
@@ -2381,24 +2604,24 @@ function emitPureCpuOp(
     case CpuOp.LEU_I64:
     case CpuOp.GES_I64:
     case CpuOp.GEU_I64:
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(mapBinaryI64Opcode(op));
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.SDIV_I64:
     case CpuOp.SREM_I64:
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(b);
       w.u8(OP_I64_EQZ);
       w.u8(OP_IF);
       w.u8(VAL_I64);
       w.i64Const(0n);
       w.u8(OP_ELSE);
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.i64Const(-0x8000_0000_0000_0000n);
       w.u8(OP_I64_EQ);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(b);
       w.i64Const(-1n);
       w.u8(OP_I64_EQ);
       w.u8(OP_I32_AND);
@@ -2406,48 +2629,48 @@ function emitPureCpuOp(
       w.u8(VAL_I64);
       w.i64Const(op === CpuOp.SDIV_I64 ? -0x8000_0000_0000_0000n : 0n);
       w.u8(OP_ELSE);
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(op === CpuOp.SDIV_I64 ? OP_I64_DIV_S : OP_I64_REM_S);
       w.u8(OP_END);
       w.u8(OP_END);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.UDIV_I64:
     case CpuOp.UREM_I64:
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(b);
       w.u8(OP_I64_EQZ);
       w.u8(OP_IF);
       w.u8(VAL_I64);
       w.i64Const(0n);
       w.u8(OP_ELSE);
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(op === CpuOp.UDIV_I64 ? OP_I64_DIV_U : OP_I64_REM_U);
       w.u8(OP_END);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.CLZ_I64:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I64_CLZ);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.CTZ_I64:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I64_CTZ);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.POPCNT_I64:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I64_POPCNT);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.EQZ_I64:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_I64_EQZ);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.ADD_F32:
@@ -2462,18 +2685,18 @@ function emitPureCpuOp(
     case CpuOp.GT_F32:
     case CpuOp.LE_F32:
     case CpuOp.GE_F32:
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(mapBinaryF32Opcode(op));
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.FMA_F32:
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(OP_F32_MUL);
-      emitLocalGet(w, vMap[c]!);
+      emitValGet(c);
       w.u8(OP_F32_ADD);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.SQRT_F32:
     case CpuOp.ABS_F32:
@@ -2482,9 +2705,9 @@ function emitPureCpuOp(
     case CpuOp.CEIL_F32:
     case CpuOp.TRUNC_F32:
     case CpuOp.NEAREST_F32:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(mapUnaryF32Opcode(op));
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.ADD_F64:
@@ -2499,18 +2722,18 @@ function emitPureCpuOp(
     case CpuOp.GT_F64:
     case CpuOp.LE_F64:
     case CpuOp.GE_F64:
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(mapBinaryF64Opcode(op));
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.FMA_F64:
-      emitLocalGet(w, vMap[a]!);
-      emitLocalGet(w, vMap[b]!);
+      emitValGet(a);
+      emitValGet(b);
       w.u8(OP_F64_MUL);
-      emitLocalGet(w, vMap[c]!);
+      emitValGet(c);
       w.u8(OP_F64_ADD);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
     case CpuOp.SQRT_F64:
     case CpuOp.ABS_F64:
@@ -2519,9 +2742,9 @@ function emitPureCpuOp(
     case CpuOp.CEIL_F64:
     case CpuOp.TRUNC_F64:
     case CpuOp.NEAREST_F64:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(mapUnaryF64Opcode(op));
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.WRAP_I64_TO_I32:
@@ -2541,9 +2764,9 @@ function emitPureCpuOp(
     case CpuOp.BITCAST_F32_TO_I32:
     case CpuOp.BITCAST_I64_TO_F64:
     case CpuOp.BITCAST_F64_TO_I64:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(mapConvOpcode(op));
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.TRUNC_F32_TO_I32S:
@@ -2554,23 +2777,23 @@ function emitPureCpuOp(
     case CpuOp.TRUNC_F32_TO_I64U:
     case CpuOp.TRUNC_F64_TO_I64S:
     case CpuOp.TRUNC_F64_TO_I64U:
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(a);
       w.u8(OP_FC_PREFIX);
       w.u32(mapSatTruncSubcode(op));
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.SELECT:
-      emitLocalGet(w, vMap[b]!);
-      emitLocalGet(w, vMap[c]!);
-      emitLocalGet(w, vMap[a]!);
+      emitValGet(b);
+      emitValGet(c);
+      emitValGet(a);
       w.u8(OP_SELECT);
-      emitLocalSet(w, vMap[r]!);
+      emitResultSet(w, dstLoc);
       return;
 
     case CpuOp.COPY:
-      emitLocalGet(w, vMap[a]!);
-      emitLocalSet(w, vMap[r]!);
+      emitValGet(a);
+      emitResultSet(w, dstLoc);
       return;
   }
 }
@@ -3285,27 +3508,46 @@ function emitInlineMmioFragment(
   layout: CpuArenaLayout,
   core: CpuCoreLayout,
   inline: NonNullable<CpuMmioProfile['inline']>,
-  addrLoc: number,
-  dataLoc: number | undefined,
+  emitAddr: () => void,
+  emitData: (() => void) | undefined,
   cycleOff: number,
   insnCycles: number,
   blockTotalCycles: number,
   imports: ImportSlots,
   L: ScratchLocals,
   alloc: LocalAllocator,
+  mmioPool: LocalPool,
   regLocals: ReadonlyMap<number, number>,
   flagLocals: ReadonlyMap<number, number>,
 ): void {
   const fMap = new Array<number>(inline.valKinds.length);
+  let n32 = 0;
+  let n64 = 0;
+  let nf32 = 0;
+  let nf64 = 0;
   for (let i = 0; i < inline.valKinds.length; i++) {
-    fMap[i] = alloc.alloc(wasmTypeOfKind(inline.valKinds[i]!));
+    const k = inline.valKinds[i]!;
+    if (k === VAL_KIND_I32) {
+      if (n32 >= mmioPool.i32.length) mmioPool.i32.push(alloc.alloc(VAL_I32));
+      fMap[i] = mmioPool.i32[n32++]!;
+    } else if (k === VAL_KIND_I64) {
+      if (n64 >= mmioPool.i64.length) mmioPool.i64.push(alloc.alloc(VAL_I64));
+      fMap[i] = mmioPool.i64[n64++]!;
+    } else if (k === VAL_KIND_F32) {
+      if (nf32 >= mmioPool.f32.length) mmioPool.f32.push(alloc.alloc(VAL_F32));
+      fMap[i] = mmioPool.f32[nf32++]!;
+    } else {
+      if (nf64 >= mmioPool.f64.length) mmioPool.f64.push(alloc.alloc(VAL_F64));
+      fMap[i] = mmioPool.f64[nf64++]!;
+    }
   }
+  const emitFragValGet = (id: number) => emitLocalGet(w, fMap[id]!);
   if (inline.addrValId >= 0) {
-    emitLocalGet(w, addrLoc);
+    emitAddr();
     emitLocalSet(w, fMap[inline.addrValId]!);
   }
-  if (dataLoc !== undefined && inline.dataValId >= 0) {
-    emitLocalGet(w, dataLoc);
+  if (emitData !== undefined && inline.dataValId >= 0) {
+    emitData();
     emitLocalSet(w, fMap[inline.dataValId]!);
   }
   const { tape, f64Pool } = inline;
@@ -3321,7 +3563,7 @@ function emitInlineMmioFragment(
       case CpuOp.NOP:
         break;
       case CpuOp.CONST_I32:
-        if (r === inline.addrValId || (dataLoc !== undefined && r === inline.dataValId)) {
+        if (r === inline.addrValId || (emitData !== undefined && r === inline.dataValId)) {
           break;
         }
         w.i32Const(a);
@@ -3514,11 +3756,11 @@ function emitInlineMmioFragment(
         break;
       }
       default:
-        emitPureCpuOp(w, op, r, a, b, c, fMap, L);
+        emitPureCpuOp(w, op, r, a, b, c, emitFragValGet, fMap[r]!, L);
         break;
     }
   }
-  if (dataLoc === undefined && inline.resultValId >= 0) {
+  if (emitData === undefined && inline.resultValId >= 0) {
     emitLocalGet(w, fMap[inline.resultValId]!);
   }
 }
@@ -3531,7 +3773,7 @@ function emitSpaceLoad(
   width: 1 | 2 | 4 | 8,
   signed: boolean,
   bigEndian: boolean,
-  addrLoc: number,
+  emitAddr: () => void,
   dstLoc: number,
   cycleOff: number,
   insnCycles: number,
@@ -3539,6 +3781,7 @@ function emitSpaceLoad(
   imports: ImportSlots,
   L: ScratchLocals,
   alloc: LocalAllocator,
+  mmioPool: LocalPool,
   regLocals: ReadonlyMap<number, number>,
   flagLocals: ReadonlyMap<number, number>,
   mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
@@ -3596,13 +3839,13 @@ function emitSpaceLoad(
   if (constAddr !== undefined) {
     if (space.directMode) {
       emitRamLoad(() => w.i32Const(0), space.directArenaBase + constAddr);
-      emitLocalSet(w, dstLoc);
+      emitResultSet(w, dstLoc);
       return;
     }
     const range = findStaticRange(space, constAddr, width);
     if (range !== undefined) {
       emitRamLoad(() => w.i32Const(0), range.arenaOffset + (constAddr - range.base));
-      emitLocalSet(w, dstLoc);
+      emitResultSet(w, dstLoc);
       return;
     }
     w.i32Const(constAddr | 0);
@@ -3621,7 +3864,7 @@ function emitSpaceLoad(
         layout,
         core,
         exactProf.inline!,
-        L.lTmpAddr,
+        () => emitLocalGet(w, L.lTmpAddr),
         undefined,
         cycleOff,
         insnCycles,
@@ -3629,10 +3872,11 @@ function emitSpaceLoad(
         imports,
         L,
         alloc,
+        mmioPool,
         regLocals,
         flagLocals,
       );
-      emitLocalSet(w, dstLoc);
+      emitResultSet(w, dstLoc);
       return;
     }
     // Compile-time Soft-TLB slot lookup for manually mapped / dynamically mapped pages
@@ -3654,11 +3898,11 @@ function emitSpaceLoad(
     w.u8(OP_ELSE);
     emitSlowRead();
     w.u8(OP_END);
-    emitLocalSet(w, dstLoc);
+    emitResultSet(w, dstLoc);
     return;
   }
 
-  emitLocalGet(w, addrLoc);
+  emitAddr();
   if (space.addressMask !== 0xffff_ffff) {
     w.i32Const(space.addressMask | 0);
     w.u8(OP_I32_AND);
@@ -3667,7 +3911,7 @@ function emitSpaceLoad(
 
   if (space.directMode) {
     emitRamLoad(() => emitLocalGet(w, L.lTmpAddr), space.directArenaBase);
-    emitLocalSet(w, dstLoc);
+    emitResultSet(w, dstLoc);
     return;
   }
 
@@ -3713,7 +3957,7 @@ function emitSpaceLoad(
         layout,
         core,
         prof.inline!,
-        L.lTmpAddr,
+        () => emitLocalGet(w, L.lTmpAddr),
         undefined,
         cycleOff,
         insnCycles,
@@ -3721,6 +3965,7 @@ function emitSpaceLoad(
         imports,
         L,
         alloc,
+        mmioPool,
         regLocals,
         flagLocals,
       );
@@ -3733,7 +3978,7 @@ function emitSpaceLoad(
   }
 
   w.u8(OP_END);
-  emitLocalSet(w, dstLoc);
+  emitResultSet(w, dstLoc);
 }
 
 function emitPeerReservationInvalidation(
@@ -3780,14 +4025,15 @@ function emitSpaceStore(
   space: CpuSpaceLayout,
   width: 1 | 2 | 4 | 8,
   bigEndian: boolean,
-  addrLoc: number,
-  valLoc: number,
+  emitAddr: () => void,
+  emitVal: () => void,
   cycleOff: number,
   insnCycles: number,
   blockTotalCycles: number,
   imports: ImportSlots,
   L: ScratchLocals,
   alloc: LocalAllocator,
+  mmioPool: LocalPool,
   regLocals: ReadonlyMap<number, number>,
   flagLocals: ReadonlyMap<number, number>,
   mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
@@ -3797,10 +4043,10 @@ function emitSpaceStore(
   const emitRamStore = (arenaOffExpr: () => void, staticOffset = 0) => {
     arenaOffExpr();
     if (width === 1) {
-      emitLocalGet(w, valLoc);
+      emitVal();
       w.i32Store8(staticOffset);
     } else if (width === 2) {
-      emitLocalGet(w, valLoc);
+      emitVal();
       if (bigEndian) {
         emitLocalTee(w, L.lTmpA);
         w.i32Const(8);
@@ -3816,11 +4062,11 @@ function emitSpaceStore(
       }
       w.i32Store16(staticOffset);
     } else if (width === 4) {
-      emitLocalGet(w, valLoc);
+      emitVal();
       if (bigEndian) emitSwap32(w, L);
       w.i32Store(staticOffset);
     } else {
-      emitLocalGet(w, valLoc);
+      emitVal();
       if (bigEndian) emitSwap64(w, L);
       w.i64Store(staticOffset);
     }
@@ -3830,13 +4076,13 @@ function emitSpaceStore(
     w.i32Const(space.index);
     emitLocalGet(w, L.lTmpAddr);
     if (width === 8) {
-      emitLocalGet(w, valLoc);
+      emitVal();
       w.i32Const(cycleOff);
       w.u8(OP_CALL);
       w.u32(imports.mmioWrite64);
     } else {
       w.i32Const(width);
-      emitLocalGet(w, valLoc);
+      emitVal();
       w.i32Const(cycleOff);
       w.u8(OP_CALL);
       w.u32(imports.mmioWrite32);
@@ -3895,14 +4141,15 @@ function emitSpaceStore(
         layout,
         core,
         exactProf.inline!,
-        L.lTmpAddr,
-        valLoc,
+        () => emitLocalGet(w, L.lTmpAddr),
+        emitVal,
         cycleOff,
         insnCycles,
         blockTotalCycles,
         imports,
         L,
         alloc,
+        mmioPool,
         regLocals,
         flagLocals,
       );
@@ -3931,7 +4178,7 @@ function emitSpaceStore(
     return;
   }
 
-  emitLocalGet(w, addrLoc);
+  emitAddr();
   if (space.addressMask !== 0xffff_ffff) {
     w.i32Const(space.addressMask | 0);
     w.u8(OP_I32_AND);
@@ -3991,14 +4238,15 @@ function emitSpaceStore(
         layout,
         core,
         prof.inline!,
-        L.lTmpAddr,
-        valLoc,
+        () => emitLocalGet(w, L.lTmpAddr),
+        emitVal,
         cycleOff,
         insnCycles,
         blockTotalCycles,
         imports,
         L,
         alloc,
+        mmioPool,
         regLocals,
         flagLocals,
       );
