@@ -2200,7 +2200,7 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
 
             const timer = clk.createTimer(() => {
               irqTimePs = refs.board!.time;
-              refs.cpu!.requestAttention();
+              refs.cpu!.requestAttention(1);
             });
 
             const reg = ctx.attachCpu({
@@ -3173,7 +3173,7 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
                   return { taken: true, cycles: 2 };
                 }
                 c.clearAttention(1);
-                return { taken: false };
+                return { taken: false, cycles: 0 };
               },
             });
             refs.cpu = reg.handle;
