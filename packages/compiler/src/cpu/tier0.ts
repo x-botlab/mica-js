@@ -313,7 +313,7 @@ export class Tier0Interpreter {
       const pageMask = (~(space.pageSize - 1) | (width - 1)) >>> 0;
       const tag = views.u32[(tlbEntry + TLB_READ_TAG_OFF) >>> 2]!;
       if (((addr & pageMask) ^ tag) === 0) {
-        arenaOff = addr + views.i32[(tlbEntry + TLB_ARENA_DELTA_OFF) >>> 2]!;
+        arenaOff = (addr + views.i32[(tlbEntry + TLB_ARENA_DELTA_OFF) >>> 2]!) >>> 0;
       }
     }
 
@@ -366,7 +366,7 @@ export class Tier0Interpreter {
       const pageMask = (~(space.pageSize - 1) | (width - 1)) >>> 0;
       const tag = views.u32[(tlbEntry + TLB_WRITE_TAG_OFF) >>> 2]!;
       if (((addr & pageMask) ^ tag) === 0) {
-        arenaOff = addr + views.i32[(tlbEntry + TLB_ARENA_DELTA_OFF) >>> 2]!;
+        arenaOff = (addr + views.i32[(tlbEntry + TLB_ARENA_DELTA_OFF) >>> 2]!) >>> 0;
       }
     }
 

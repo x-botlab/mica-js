@@ -5,3 +5,4 @@ export * from './ir-builder.js';
 export * from './optimize.js';
 export * from './tier0.js';
 export * from './wasm-compiler.js';
+export { getWasmHostApi, type WasmMemoryHandle } from '../direct-jit/wasm/layout.js';
