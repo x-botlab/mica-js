@@ -40,6 +40,7 @@ interface CpuMemoryMapRange {
   readonly offset?: number;
   readonly writable?: boolean;
   readonly executable?: boolean;
+  readonly onWrite?: (address: number, value: number, width: 1 | 2 | 4) => void;
 }
 interface CpuMmioMapRange {
   readonly base: number;
@@ -115,13 +116,26 @@ interface CpuCoreOptions {
     readonly cycles: number;
   };
   readonly onTrap?: (core: CpuCoreHandle, trapId: number, arg0: number, arg1: number) => number;
+  readonly onFetchFault?: (core: CpuCoreHandle, pc: number) => number;
   readonly disassemble?: (
     pc: number,
     bytes: Uint8Array,
   ) => { readonly text: string; readonly byteLength: number };
 }
+interface CpuBoundState<T = number | boolean> {
+  read(): T;
+  write(value: T): void;
+  onDidChange(listener: (value: T) => void): Disposable;
+}
+interface CpuExecutionStats {
+  readonly cachedBlocks: number;
+  readonly tier1Blocks: number;
+  readonly tier2Regions: number;
+  readonly wasmCacheHits: number;
+}
 interface CpuRegistration extends Disposable {
   readonly handle: CpuCoreHandle;
+  stats(): CpuExecutionStats;
 }
 interface CpuHost {
   createClockDomain(options: CpuClockDomainOptions): CpuClockDomain;
@@ -129,6 +143,10 @@ interface CpuHost {
   attachCpu(options: CpuCoreOptions): CpuRegistration;
   readPinLevel(pin: string): 0 | 1 | -1;
   writePinDrive(pin: string, level: 0 | 1 | -1, resistanceOhms?: number): void;
+  bindState<T extends number | boolean = number>(name: string): CpuBoundState<T>;
+  bindModelFunctions(
+    build?: (device: DeviceIR) => readonly Extract<DeclarationIR, { kind: 'function' }>[],
+  ): Readonly<Record<string, (...args: (number | boolean)[]) => unknown>>;
 }
 interface CpuWatchpoint {
   readonly space: string;
@@ -212,7 +230,7 @@ ctx.attachCpu({
   codeSpace: space,
   dataSpaces: { main: space },
   registers: [
-    { name: 'r0', type: 'u32', initial: 0, role: 'gpr' },
+    { name: 'r0', type: 'u32' },
     { name: 'pc', type: 'u32', initial: 0x0800_0000, role: 'pc' },
   ],
   decodeInstruction(pc, _code, _base, b) {
@@ -225,12 +243,8 @@ ctx.attachCpu({
 
 ## 范围
 
-- 虚拟时间整数皮秒单位、范围与推进边界由 [RFC 0001](./0001-virtual-time.md) 规定。
-- 线性电气网络求解与引脚意图语义由 [RFC 0002](./0002-electrical-model.md) 与 [RFC 0004](./0004-ir-pin-io.md) 规定。
-- 统一器件入口与方法事件顺序由 [RFC 0021](./0021-device-model-api.md) 规定。
-- 网表分级与器件调试目标协议分别由 [RFC 0031](./0031-automatic-board-fusion.md) 与 [RFC 0033](./0033-device-debug-api.md) 规定。
+- 时间、电气、器件 API、网表融合与调试分别由 [RFC 0001](./0001-virtual-time.md)、[RFC 0002](./0002-electrical-model.md)、[RFC 0004](./0004-ir-pin-io.md)、[RFC 0021](./0021-device-model-api.md)、[RFC 0031](./0031-automatic-board-fusion.md) 与 [RFC 0033](./0033-device-debug-api.md) 规定。
 
 ## 关联
 
-- [RFC 0025](./0025-fused-runtime.md)：规定模型实例运行态、暂停态与单实例复位边界。
-- [RFC 0033](./0033-device-debug-api.md)：复用本合同处理器核控制器向宿主暴露断点、单步与检视能力。
+- [RFC 0025](./0025-fused-runtime.md)（运行态与实例复位）、[RFC 0033](./0033-device-debug-api.md)（处理器核调试协议）。

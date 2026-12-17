@@ -1096,6 +1096,10 @@ class BoardRuntime implements Board {
     slot.version++;
     this.versionEpochBox[0]!++;
     this.flagWaiters(slot);
+    const stateListeners = slot.stateListeners;
+    if (stateListeners !== undefined && stateListeners.size > 0) {
+      for (const listener of [...stateListeners]) listener();
+    }
     const subs = slot.subscribers;
     const count = subs.size;
     if (count === 0) return;

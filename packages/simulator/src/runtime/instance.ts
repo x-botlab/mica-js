@@ -103,6 +103,7 @@ const EMPTY_HANDLE: ResourceHandle = Object.freeze({});
 /** Board capabilities used by an instance; the board owns scheduling and publication. */
 export interface InstanceBoard {
   readonly time: number;
+  readonly status: string;
   readonly phase: string;
   current: Instance | undefined;
   /** Effective batch admission: option enabled and execution mode is throughput. */
@@ -247,6 +248,16 @@ function createContext(owner: Instance, board: InstanceBoard): DeviceContext {
     writePinDrive: (pin: string, level: 0 | 1 | -1, resistanceOhms?: number) => {
       owner.assertCallAllowed();
       owner.ensureCpuRuntime().writePinDriveByName(pin, level, resistanceOhms);
+    },
+    bindState: <T extends number | boolean = number>(name: string) => {
+      owner.assertCallAllowed();
+      return owner.ensureCpuRuntime().bindState<T>(name);
+    },
+    bindModelFunctions: (
+      build?: (device: DeviceIR) => readonly Extract<DeclarationIR, { kind: 'function' }>[],
+    ) => {
+      owner.assertCallAllowed();
+      return owner.ensureCpuRuntime().bindModelFunctions(build);
     },
     registerProcessBatch: (registration: ProcessBatchRegistration) =>
       owner.registerProcessBatch(registration),
@@ -555,9 +566,9 @@ export class Instance {
       notify: (name) => {
         if (!this.notificationOutputs.has(name))
           throw new TypeError(`Unknown notification ${name}`);
-        this.notificationOutputs.set(name, board.time);
+        this.notificationOutputs.set(name, this.cpuRuntime?.resolveActiveTimePs() ?? board.time);
       },
-      now: () => board.time,
+      now: () => this.cpuRuntime?.resolveActiveTimePs() ?? board.time,
       random: () => nextRandom(this.random),
       call: (name, args) => this.invoke(name, args),
       assert: (condition, message) => {
@@ -1072,6 +1083,9 @@ export class Instance {
         const slot = stateSlots[index]!;
         if (slot.subscribers.size === 0) {
           slot.version++;
+          if (slot.stateListeners !== undefined && slot.stateListeners.size > 0) {
+            for (const listener of [...slot.stateListeners]) listener();
+          }
           if (slot.oscillatorState || (slot.waiters !== undefined && slot.waiters.size !== 0)) {
             board.noteResourceVersion(slot);
             if (!this.isWasmBridgeTarget) board.noteDirectNonTargetBump();
@@ -1370,7 +1384,10 @@ export class Instance {
         memoryViews[index] = plan.view;
         memoryLengths[index] = plan.bytes.length;
         memorySlots[index] = plan.slot;
-        memoryCodeMask[index] = this.codeMemories.has(name) ? 1 : 0;
+        memoryCodeMask[index] =
+          this.codeMemories.has(name) || this.cpuRuntime?.hasExecutableMemory(name) === true
+            ? 1
+            : 0;
         memoryNames[index] = name;
         hasMemory = true;
       } else if (kind === 'const' || kind === 'property') {
@@ -1530,7 +1547,8 @@ export class Instance {
               states.markDirectDirty(word, bit);
               if (
                 slot.subscribers.size === 0 &&
-                (slot.waiters === undefined || slot.waiters.size === 0)
+                (slot.waiters === undefined || slot.waiters.size === 0) &&
+                (slot.stateListeners === undefined || slot.stateListeners.size === 0)
               ) {
                 slot.version++;
                 board.bumpVersionEpoch();
@@ -1596,7 +1614,8 @@ export class Instance {
         if (
           slot.subscribers.size === 0 &&
           (slot.waiters === undefined || slot.waiters.size === 0) &&
-          !codeMemories.has(name)
+          !codeMemories.has(name) &&
+          this.cpuRuntime?.hasExecutableMemory(name) !== true
         ) {
           slot.version++;
           board.bumpVersionEpoch();
@@ -1928,7 +1947,12 @@ export class Instance {
         });
     return Object.freeze(result);
   }
-  send(name: string, value: unknown, input: boolean, at = this.board.time): void {
+  send(
+    name: string,
+    value: unknown,
+    input: boolean,
+    at = this.cpuRuntime?.resolveCanonicalSendTimePs() ?? this.board.time,
+  ): void {
     const channel = this.channels.get(name);
     if (!channel || channel.declaration.direction !== (input ? 'input' : 'output'))
       throw new TypeError(`Unknown channel ${name}`);
@@ -2569,14 +2593,31 @@ export class Instance {
   }
   finalizeCpuArena(): void {
     this.cpuRuntime?.finalizeArena();
+    if (this.cpuRuntime !== undefined) {
+      for (const entry of this.directMemoryMasks) {
+        for (let i = 0; i < entry.names.length; i++) {
+          const mem = entry.names[i];
+          if (mem !== undefined && this.cpuRuntime.hasExecutableMemory(mem)) {
+            entry.mask[i] = 1;
+          }
+        }
+      }
+    }
   }
   rebindMemoryBuffer(name: string, bytes: Uint8Array, view: DataView): void {
     this.memories.set(name, bytes);
     this.memoryViews.set(name, view);
-    this.memoryPlans.delete(name);
+    const plan = this.memoryPlans.get(name);
+    if (plan !== undefined) {
+      plan.bytes = bytes;
+      plan.view = view;
+    }
+    this.resourceHandles.clear();
+    this.cpuRuntime?.invalidateBoundModelRunners();
   }
   resetInPlace(): void {
     this.cpuRuntime = undefined;
+    this.resourceHandles.clear();
     this.derived.clear();
     this.derivedName = undefined;
     this.derivedEntry = undefined;

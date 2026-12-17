@@ -36,6 +36,7 @@ interface MappedMemoryRegion {
   readonly offset: number;
   readonly writable: boolean;
   readonly executable: boolean;
+  readonly onWrite?: CpuMemoryMapRange['onWrite'] | undefined;
   arenaOffset: number;
 }
 
@@ -197,7 +198,7 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
   mapMemory(range: CpuMemoryMapRange): void {
     this.assertInitializePhase();
     try {
-      dataObject(range, ['base', 'size', 'memory', 'offset', 'writable', 'executable']);
+      dataObject(range, ['base', 'size', 'memory', 'offset', 'writable', 'executable', 'onWrite']);
     } catch (cause) {
       throw this.board.error('INVALID_BINDING', 'Invalid CpuMemoryMapRange', this.owner, cause);
     }
@@ -227,6 +228,9 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
         this.owner,
       );
     }
+    if (range.onWrite !== undefined && typeof range.onWrite !== 'function') {
+      throw this.board.error('INVALID_BINDING', 'onWrite must be a function', this.owner);
+    }
     this.checkNoOverlap(base, size);
     this.memRanges.push({
       base,
@@ -236,6 +240,7 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
       offset,
       writable,
       executable,
+      ...(range.onWrite !== undefined ? { onWrite: range.onWrite } : {}),
       arenaOffset: -1,
     });
   }
@@ -451,9 +456,7 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
     return undefined;
   }
 
-  resolveCodeWindow(
-    pc: number,
-  ):
+  resolveCodeWindow(pc: number):
     | {
         readonly bytes: Uint8Array;
         readonly base: number;
@@ -541,6 +544,22 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
     const mem = this.findMemRange(addr, width);
     if (mem !== undefined) {
       if (!mem.writable) {
+        if (mem.onWrite !== undefined) {
+          if (width === 8) {
+            const lo = Number(BigInt.asUintN(32, value as bigint));
+            const hi = Number(BigInt.asUintN(32, (value as bigint) >> 32n));
+            mem.onWrite(addr, lo >>> 0, 4);
+            mem.onWrite((addr + 4) >>> 0, hi >>> 0, 4);
+          } else {
+            mem.onWrite(addr, (value as number) >>> 0, width);
+          }
+          host.onExternalMmioEffect();
+          if (mem.executable) {
+            const memOff = mem.offset + (addr - mem.base);
+            host.onExecutableWrite(mem.memory, memOff, width);
+          }
+          return;
+        }
         if (this.unmapped === 'fault') {
           throw this.board.error(
             'MODEL_EXECUTION_FAILED',

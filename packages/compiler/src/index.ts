@@ -93,6 +93,7 @@ export {
 export { compileWasmBoardBridge } from './direct-jit/wasm/reaction-compiler.js';
 export {
   compileSynchronousBody,
+  compileSynchronousFunction,
   type ResourceKind,
   type SynchronousCompileOptions,
   type SynchronousProgram,

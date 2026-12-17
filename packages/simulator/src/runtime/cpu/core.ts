@@ -26,7 +26,9 @@ import {
   PIN_DRIVE_CODE_OFF,
   Tier0Interpreter,
   buildCpuBlock,
+  compileBody,
   compileCpuBlocksToWasm,
+  compileSynchronousFunction,
   computeCpuArenaLayout,
   createCpuArenaViews,
   getWasmHostApi,
@@ -41,20 +43,32 @@ import {
   type CpuRegLayout,
   type CpuRuntimeCallbacks,
   type CpuSpaceLayout,
+  type SynchronousProgram,
+  type SynchronousRunner,
   type WasmMemoryHandle,
 } from '@mica-js/compiler';
+import {
+  validateJitFunctions,
+  type DeclarationIR,
+  type DeviceIR,
+  type RegionIR,
+} from '@mica-js/device-model';
 import type {
   BoardTrapEvent,
   CpuAddressSpace,
   CpuAddressSpaceOptions,
+  CpuBoundState,
   CpuClockDomain,
   CpuClockDomainOptions,
   CpuCoreHandle,
   CpuCoreOptions,
+  CpuExecutionStats,
   CpuRegistration,
+  Disposable,
 } from '../../types';
 import type { ElectricalPin, ResistorBranch } from '../../electrical';
 import type { Instance, InstanceBoard } from '../instance';
+import type { ResourceSlot } from '../state';
 import { dataObject, identity } from '../../values';
 import { CpuAddressSpaceImpl, type CpuSpaceSlowHost } from './address-space';
 import { CpuClockDomainImpl, type ClockAttachedCore } from './clock';
@@ -63,6 +77,16 @@ import { CpuDebugControllerImpl, createCpuDebugState, type CpuDebugState } from 
 const SHARED_WASM_CACHE = new CpuWasmArtifactCache();
 const SHARED_TIER0 = new Tier0Interpreter();
 const SHARED_IR_BUILDER = new CpuIrSessionBuilder();
+
+interface CompiledModelFnSpec {
+  readonly name: string;
+  readonly body: RegionIR;
+  readonly syncProgram: SynchronousProgram | undefined;
+}
+const compiledModelFnCache = new WeakMap<
+  DeviceIR,
+  WeakMap<object, readonly CompiledModelFnSpec[]>
+>();
 
 const TIER1_THRESHOLD = 8;
 const TIER2_THRESHOLD = 256;
@@ -84,6 +108,8 @@ interface CompiledBlockEntry {
   tier2Attempted: boolean;
   compiledIcVersion: number;
 }
+
+const DEFAULT_MODEL_FN_BUILDER = (): readonly Extract<DeclarationIR, { kind: 'function' }>[] => [];
 
 interface PinBinding {
   readonly index: number;
@@ -222,6 +248,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
   private readonly fastDispatch = new Array<CompiledBlockEntry | undefined>(1024).fill(undefined);
   private readonly mmioProfiles = new Map<number, CpuMmioProfile>();
   private mmioProfileVersion = 0;
+  private wasmCacheHits = 0;
 
   private activeBurstBlock: CompiledBlockEntry | undefined;
   private activeBurstStartPs = 0;
@@ -755,7 +782,9 @@ export class CpuCoreImpl implements ClockAttachedCore {
       if (insnTime > board.time && this.runtime.boardCanExposeCpuTime(this, insnTime)) {
         (board as CpuSchedulerBoardHost).setBoardTimeFromCpu(insnTime);
       }
-      return this.clock.withCurrentTimeReader(() => insnTime, fn);
+      return this.runtime.runWithCallbackCore(this, () =>
+        this.clock.withCurrentTimeReader(() => insnTime, fn),
+      );
     };
 
     return {
@@ -958,6 +987,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     // Shrink by half until within CPU_WASM_MODULE_BUDGET (3840 bytes)
     let count = region.length;
     while (count >= 2) {
+      const beforeHits = SHARED_WASM_CACHE.stats().moduleCacheHits;
       const art = compileCpuBlocksToWasm(
         this.layout,
         this.index,
@@ -966,6 +996,9 @@ export class CpuCoreImpl implements ClockAttachedCore {
         SHARED_WASM_CACHE,
         this.mmioProfiles,
       );
+      if (SHARED_WASM_CACHE.stats().moduleCacheHits > beforeHits) {
+        this.wasmCacheHits++;
+      }
       if (art !== undefined) {
         return instantiateCpuArtifact(art, this.wasmMemory, this.callbacks);
       }
@@ -974,10 +1007,57 @@ export class CpuCoreImpl implements ClockAttachedCore {
     return undefined;
   }
 
+  private handleUnmappedFetch(pc: number): boolean {
+    const uPc = (pc & this.codeSpace.addressMask) >>> 0;
+    if (this.codeSpace.resolveCodeWindow(uPc) !== undefined) return false;
+    if (this.options.onFetchFault === undefined) return false;
+    const cycles = this.runtime.runWithCallbackCore(this, () =>
+      this.clock.withCurrentTimeReader(
+        () => this.localTimePs,
+        () => this.options.onFetchFault!(this.handle, uPc),
+      ),
+    );
+    const c = typeof cycles === 'number' && Number.isSafeInteger(cycles) && cycles > 0 ? cycles : 1;
+    this.localTimePs += c * this.clock.rawCyclePs;
+    this.activeBurstExternalEffect = true;
+    return true;
+  }
+
+  markExternalMmioEffect(): void {
+    this.activeBurstExternalEffect = true;
+    if (!this.runtime.board.boundaryIsClean()) {
+      this.flagReschedule();
+    }
+  }
+
+  getCurrentInstructionTimePs(): number {
+    return this.currentInstructionTimePs(this.activeBurstCycleOff);
+  }
+
+  getStats(): CpuExecutionStats {
+    let tier1Blocks = 0;
+    let tier2Regions = 0;
+    for (const entry of this.blockCache.values()) {
+      if (entry.tier1 !== undefined) tier1Blocks++;
+      if (entry.tier2 !== undefined) tier2Regions++;
+    }
+    return {
+      cachedBlocks: this.blockCache.size + this.singleInsnCache.size,
+      tier1Blocks,
+      tier2Regions,
+      wasmCacheHits: this.wasmCacheHits,
+    };
+  }
+
   private checkInterruptAtBoundary(): boolean {
     if ((this.attentionMask & ~INTERNAL_ATTENTION_MASK) === 0) return false;
     if (this.options.checkInterrupt === undefined) return false;
-    const res = this.options.checkInterrupt(this.handle);
+    const res = this.runtime.runWithCallbackCore(this, () =>
+      this.clock.withCurrentTimeReader(
+        () => this.localTimePs,
+        () => this.options.checkInterrupt!(this.handle),
+      ),
+    );
     if (res.taken) {
       if (res.cycles > 0) {
         this.localTimePs += res.cycles * this.clock.rawCyclePs;
@@ -1072,6 +1152,9 @@ export class CpuCoreImpl implements ClockAttachedCore {
     if (this.runState !== 'run' || this.debugState.halted) return false;
 
     const currentPc = this.readPc();
+    if (this.handleUnmappedFetch(currentPc)) {
+      return true;
+    }
     const entry = this.getOrDecodeBlock(currentPc, true);
     this.runtime.syncPinsBeforeBurst(entry.readsPins);
 
@@ -1149,6 +1232,11 @@ export class CpuCoreImpl implements ClockAttachedCore {
         break;
       }
 
+      if (this.handleUnmappedFetch(pc)) {
+        anyExternalEffect = true;
+        break;
+      }
+
       let entry = this.getOrDecodeBlock(pc, false);
       const cyclePs = this.clock.rawCyclePs;
       const availPs = horizonPs - this.localTimePs;
@@ -1185,6 +1273,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
         }
         if (compiled === undefined && entry.execCount >= TIER1_THRESHOLD) {
           if (entry.tier1 === undefined) {
+            const beforeHits = SHARED_WASM_CACHE.stats().moduleCacheHits;
             const art = compileCpuBlocksToWasm(
               this.layout,
               this.index,
@@ -1193,6 +1282,9 @@ export class CpuCoreImpl implements ClockAttachedCore {
               SHARED_WASM_CACHE,
               this.mmioProfiles,
             );
+            if (SHARED_WASM_CACHE.stats().moduleCacheHits > beforeHits) {
+              this.wasmCacheHits++;
+            }
             if (art !== undefined) {
               entry.tier1 = instantiateCpuArtifact(art, this.wasmMemory, this.callbacks);
               entry.compiledIcVersion = this.mmioProfileVersion;
@@ -1300,6 +1392,10 @@ export class CpuInstanceRuntime {
   private lowRailPin: ElectricalPin | undefined;
   private lastSyncedPinEpoch = -1;
   private finalized = false;
+  private activeCallbackCore: CpuCoreImpl | undefined;
+  private readonly boundStateCleanups: (() => void)[] = [];
+  private readonly modelRunnerGroups: (() => void)[] = [];
+  private stateResourceRegistered = false;
 
   constructor(
     readonly instance: Instance,
@@ -1364,6 +1460,7 @@ export class CpuInstanceRuntime {
         'decodeInstruction',
         'checkInterrupt',
         'onTrap',
+        'onFetchFault',
         'disassemble',
       ]);
     } catch (cause) {
@@ -1460,11 +1557,244 @@ export class CpuInstanceRuntime {
 
     const registration: CpuRegistration = {
       handle: core.handle,
+      stats: () => core.getStats(),
       dispose: () => {
         core.dispose();
       },
     };
     return registration;
+  }
+
+  runWithCallbackCore<T>(core: CpuCoreImpl, fn: () => T): T {
+    const prev = this.activeCallbackCore;
+    this.activeCallbackCore = core;
+    try {
+      return fn();
+    } finally {
+      this.activeCallbackCore = prev;
+    }
+  }
+
+  resolveActiveTimePs(): number {
+    if (this.activeCallbackCore !== undefined) {
+      return Math.max(this.board.time, this.activeCallbackCore.getCurrentInstructionTimePs());
+    }
+    return this.board.time;
+  }
+
+  resolveCanonicalSendTimePs(): number {
+    if (this.activeCallbackCore !== undefined) {
+      const t = Math.max(this.board.time, this.activeCallbackCore.getCurrentInstructionTimePs());
+      if (t > this.board.time && this.boardCanExposeCpuTime(this.activeCallbackCore, t)) {
+        (this.board as CpuSchedulerBoardHost).setBoardTimeFromCpu(t);
+        return t;
+      }
+      if (t > this.board.time) {
+        return this.board.time;
+      }
+      return t;
+    }
+    return this.board.time;
+  }
+
+  invalidateBoundModelRunners(): void {
+    for (const reset of this.modelRunnerGroups) reset();
+  }
+
+  private assertCpuCallbackAccess(allowFaulted: boolean): void {
+    this.board.assertAlive(this.instance);
+    if (
+      this.board.phase === 'translate' ||
+      this.board.phase === 'dispose' ||
+      this.board.phase === 'assembly'
+    ) {
+      throw this.board.error(
+        'INVALID_CALL_STATE',
+        'Operation is not allowed in this phase',
+        this.instance,
+      );
+    }
+    if (!allowFaulted && this.board.status === 'faulted') {
+      throw this.board.error('BOARD_FAULTED', 'Board is faulted', this.instance);
+    }
+  }
+
+  bindState<T extends number | boolean = number>(name: string): CpuBoundState<T> {
+    if (typeof name !== 'string' || this.instance.declarations.get(name)?.kind !== 'state') {
+      throw this.board.error(
+        'INVALID_BINDING',
+        `Unknown state "${String(name)}" on instance "${this.instance.id}"`,
+        this.instance,
+      );
+    }
+    const slot: ResourceSlot = this.instance.stateResources.get(name)!;
+    const instance = this.instance;
+    const board = this.board;
+    if (!this.stateResourceRegistered) {
+      this.stateResourceRegistered = true;
+      instance.resources.push({
+        dispose: () => {
+          for (const cleanup of this.boundStateCleanups.splice(0)) cleanup();
+        },
+      });
+    }
+    return {
+      read: () => {
+        this.assertCpuCallbackAccess(true);
+        return instance.states.get(name) as T;
+      },
+      write: (value: T) => {
+        this.assertCpuCallbackAccess(false);
+        instance.host.write(name, value);
+        if (this.activeCallbackCore !== undefined && !board.boundaryIsClean()) {
+          this.activeCallbackCore.markExternalMmioEffect();
+        }
+      },
+      onDidChange: (listener: (value: T) => void): Disposable => {
+        if (typeof listener !== 'function') {
+          throw board.error(
+            'INVALID_CONFIGURATION',
+            'onDidChange requires a listener function',
+            instance,
+          );
+        }
+        slot.stateListeners ??= new Set();
+        const wrapped = () => {
+          listener(instance.states.get(name) as T);
+        };
+        slot.stateListeners.add(wrapped);
+        const cleanup = () => {
+          slot.stateListeners?.delete(wrapped);
+        };
+        this.boundStateCleanups.push(cleanup);
+        let disposed = false;
+        return {
+          dispose: () => {
+            if (disposed) return;
+            disposed = true;
+            cleanup();
+          },
+        };
+      },
+    };
+  }
+
+  bindModelFunctions(
+    build?: (device: DeviceIR) => readonly Extract<DeclarationIR, { kind: 'function' }>[],
+  ): Readonly<Record<string, (...args: (number | boolean)[]) => unknown>> {
+    const resolver = build ?? DEFAULT_MODEL_FN_BUILDER;
+    if (typeof resolver !== 'function') {
+      throw this.board.error(
+        'INVALID_CONFIGURATION',
+        'bindModelFunctions requires a builder function',
+        this.instance,
+      );
+    }
+    const baseModel = this.instance.entry.model;
+    let perModel = compiledModelFnCache.get(baseModel);
+    if (perModel === undefined) {
+      perModel = new WeakMap();
+      compiledModelFnCache.set(baseModel, perModel);
+    }
+    let specs = perModel.get(resolver);
+    if (specs === undefined) {
+      const built = resolver(baseModel);
+      if (!Array.isArray(built)) {
+        throw this.board.error(
+          'INVALID_BINDING',
+          'bindModelFunctions callback must return function declarations',
+          this.instance,
+        );
+      }
+      const nextModel = built.length > 0 ? validateJitFunctions(baseModel, built) : baseModel;
+      const builtNames = new Set(built.map((d) => d.name));
+      const allFns = new Map<string, RegionIR>();
+      for (const decl of nextModel.declarations) {
+        if (decl.kind === 'function') allFns.set(decl.name, decl.body);
+      }
+      const resolveFunction = (name: string): RegionIR | undefined => allFns.get(name);
+      const compiled: CompiledModelFnSpec[] = [];
+      for (const decl of nextModel.declarations) {
+        if (decl.kind !== 'function') continue;
+        if (built.length > 0 && !builtNames.has(decl.name)) continue;
+        const syncProgram = compileSynchronousFunction(decl.body, {
+          bindResources: true,
+          directResources: true,
+          hoistConstResistors: true,
+          resolveFunction,
+        });
+        compiled.push({ name: decl.name, body: decl.body, syncProgram });
+      }
+      specs = compiled;
+      perModel.set(resolver, specs);
+    }
+
+    const instance = this.instance;
+    const board = this.board;
+    const bodyMap = new Map<string, RegionIR>();
+    for (const s of specs) bodyMap.set(s.name, s.body);
+    let runners = new Map<string, (...args: (number | boolean)[]) => unknown>();
+    let genHost: typeof instance.host | undefined;
+
+    const getGenHost = () => {
+      if (genHost === undefined) {
+        genHost = {
+          ...instance.host,
+          call: (name, args) => {
+            const extra = bodyMap.get(name);
+            return extra !== undefined
+              ? compileBody(extra)(genHost!, args)
+              : instance.invoke(name, args, genHost!);
+          },
+        };
+      }
+      return genHost;
+    };
+
+    const getRunner = (spec: CompiledModelFnSpec): ((...args: (number | boolean)[]) => unknown) => {
+      let runner = runners.get(spec.name);
+      if (runner !== undefined) return runner;
+      if (spec.syncProgram !== undefined) {
+        const bound: SynchronousRunner = spec.syncProgram.bind(instance.host);
+        runner = (...args: (number | boolean)[]) => {
+          this.assertCpuCallbackAccess(false);
+          const result = bound(args);
+          if (this.activeCallbackCore !== undefined && !board.boundaryIsClean()) {
+            this.activeCallbackCore.markExternalMmioEffect();
+          }
+          return result;
+        };
+      } else {
+        const genFn = compileBody(spec.body);
+        runner = (...args: (number | boolean)[]) => {
+          this.assertCpuCallbackAccess(false);
+          const step = genFn(getGenHost(), args).next();
+          if (!step.done) {
+            throw board.error(
+              'MODEL_EXECUTION_FAILED',
+              `Unexpected suspension in model function "${spec.name}"`,
+              instance,
+            );
+          }
+          if (this.activeCallbackCore !== undefined && !board.boundaryIsClean()) {
+            this.activeCallbackCore.markExternalMmioEffect();
+          }
+          return step.value;
+        };
+      }
+      runners.set(spec.name, runner);
+      return runner;
+    };
+
+    this.modelRunnerGroups.push(() => {
+      runners = new Map();
+    });
+
+    const facade: Record<string, (...args: (number | boolean)[]) => unknown> = Object.create(null);
+    for (const spec of specs) {
+      facade[spec.name] = (...args: (number | boolean)[]) => getRunner(spec)(...args);
+    }
+    return Object.freeze(facade);
   }
 
   hasExecutableMemory(name: string): boolean {

@@ -25,6 +25,7 @@ import {
   Tier0Interpreter,
   buildCpuBlock,
   compileCpuBlocksToWasm,
+  compileSynchronousFunction,
   computeCpuArenaLayout,
   instantiateCpuArtifact,
   optimizeCpuBlock,
@@ -1043,4 +1044,61 @@ test('TRAP preserves handler register/PC edits, SLEEP/HALT update CCB state, and
   ).run();
   assert.equal(arena.views.u32[core0.regByName.get('r0').byteOffset >>> 2], 99);
   assert.equal(arena.views.u32[sramOff >>> 2], 123);
+});
+
+test('compileSynchronousFunction supports 0, 1, and 3 parameters with scalar return values', () => {
+  const numType = { kind: 'number' };
+  const host = {
+    read: () => 0,
+    write: () => {},
+    sample: () => ({ voltage: 0, level: 0, status: 'valid' }),
+    intent: () => {},
+    resistor: () => ({}),
+    memoryLength: () => 0,
+    load: () => 0,
+    store: () => {},
+    copyBytes: () => new Uint8Array(0),
+    send: () => {},
+    notify: () => {},
+    now: () => 0,
+    random: () => 0,
+    call: () => undefined,
+    assert: () => {},
+  };
+
+  // 0 params
+  const p0 = compileSynchronousFunction({
+    operations: [
+      { kind: 'constant', result: 0, type: numType, constant: { kind: 'number', value: 42 } },
+      { kind: 'returnValue', value: 0 },
+    ],
+  });
+  assert.ok(p0);
+  assert.equal(p0.bind(host)([]), 42);
+
+  // 1 param
+  const p1 = compileSynchronousFunction({
+    operations: [
+      { kind: 'parameter', index: 0, result: 0, type: numType },
+      { kind: 'constant', result: 1, type: numType, constant: { kind: 'number', value: 10 } },
+      { kind: 'binary', operator: 'add', left: 0, right: 1, result: 2, type: numType },
+      { kind: 'returnValue', value: 2 },
+    ],
+  });
+  assert.ok(p1);
+  assert.equal(p1.bind(host)([7]), 17);
+
+  // 3 params
+  const p3 = compileSynchronousFunction({
+    operations: [
+      { kind: 'parameter', index: 0, result: 0, type: numType },
+      { kind: 'parameter', index: 1, result: 1, type: numType },
+      { kind: 'parameter', index: 2, result: 2, type: numType },
+      { kind: 'binary', operator: 'multiply', left: 0, right: 1, result: 3, type: numType },
+      { kind: 'binary', operator: 'add', left: 3, right: 2, result: 4, type: numType },
+      { kind: 'returnValue', value: 4 },
+    ],
+  });
+  assert.ok(p3);
+  assert.equal(p3.bind(host)([6, 7, 5]), 47);
 });

@@ -282,6 +282,9 @@ function createSubModelController(
         resistanceOhms === undefined
           ? base.writePinDrive(pin, level)
           : base.writePinDrive(pin, level, resistanceOhms),
+      bindState: <T extends number | boolean = number>(name: string) => base.bindState<T>(name),
+      bindModelFunctions: (build?: Parameters<DeviceContext['bindModelFunctions']>[0]) =>
+        base.bindModelFunctions(build),
       events: eventProxy,
     });
     const instance = entry.create(context);

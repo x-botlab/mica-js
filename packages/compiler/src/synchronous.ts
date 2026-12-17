@@ -1058,6 +1058,18 @@ function resolveBodies(
 }
 
 /**
+ * Compile a model function (supporting parameters on root body 0 and returning
+ * the body's `return` value) into one synchronous JavaScript runner.
+ * Returns `undefined` when the body or its reachable call graph is not supported.
+ */
+export function compileSynchronousFunction(
+  region: RegionIR,
+  options: SynchronousCompileOptions = {},
+): SynchronousProgram | undefined {
+  return compileSynchronousBody(region, options);
+}
+
+/**
  * Compile a model body into one ordinary JavaScript function (plus one function per
  * statically called model function). Returns `undefined` before executing anything when the
  * body or its reachable call graph is not supported.
@@ -1133,7 +1145,7 @@ export function compileSynchronousBody(
         '    const DS = D.states, DST = D.stateSlots;',
         '    if (DS !== undefined && DST !== undefined) {',
         '      const si = D.stateIndices[i], st = DST[i];',
-        `      if (si >= 0 && ${checkObject ? '(typeof v !== "object" || v === null) && ' : ''}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0)) {`,
+        `      if (si >= 0 && ${checkObject ? '(typeof v !== "object" || v === null) && ' : ''}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0) && (st.stateListeners === undefined || st.stateListeners.size === 0)) {`,
         '        DS[si] = v;',
         '        const SD = D.stateDirty, SDP = D.stateDirtyPending;',
         '        if (SD !== undefined && SDP !== undefined) {',
@@ -1153,7 +1165,7 @@ export function compileSynchronousBody(
         '}',
         `function ${fastName}(D, R, i, v) {`,
         '  const si = D.stateIndices[i], st = D.stateSlots[i];',
-        `  if (${checkObject ? '(typeof v !== "object" || v === null) && ' : ''}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0)) {`,
+        `  if (${checkObject ? '(typeof v !== "object" || v === null) && ' : ''}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0) && (st.stateListeners === undefined || st.stateListeners.size === 0)) {`,
         '    D.states[si] = v;',
         '    const SD = D.stateDirty, w = si >>> 5;',
         '    if (SD[w] === 0) D.stateDirtyPending[0]++;',

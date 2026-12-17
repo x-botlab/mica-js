@@ -62,6 +62,8 @@ export type {
   DecodedCpuInstruction,
   CpuCoreHandle,
   CpuCoreOptions,
+  CpuBoundState,
+  CpuExecutionStats,
   CpuRegistration,
   CpuHost,
   CpuWatchpoint,

@@ -39,9 +39,20 @@ function fakeContext(
       }) as unknown as CpuClockDomain,
     createAddressSpace: () =>
       ({ mapMemory() {}, mapMmio() {}, dispose() {} }) as unknown as CpuAddressSpace,
-    attachCpu: () => ({ handle: {} as unknown as CpuCoreHandle, dispose() {} }) as CpuRegistration,
+    attachCpu: () =>
+      ({
+        handle: {} as unknown as CpuCoreHandle,
+        stats: () => ({ cachedBlocks: 0, tier1Blocks: 0, tier2Regions: 0, wasmCacheHits: 0 }),
+        dispose() {},
+      }) as CpuRegistration,
     readPinLevel: () => -1,
     writePinDrive() {},
+    bindState: () => ({
+      read: () => 0 as never,
+      write() {},
+      onDidChange: () => ({ dispose() {} }),
+    }),
+    bindModelFunctions: () => ({}),
     ...overrides,
   };
   return { context, topics };
@@ -107,7 +118,12 @@ describe('fused ModelBinding context', () => {
       () => ({ mapMemory() {}, mapMmio() {}, dispose() {} }) as unknown as CpuAddressSpace,
     );
     const attachCpu = vi.fn(
-      () => ({ handle: {} as unknown as CpuCoreHandle, dispose() {} }) as CpuRegistration,
+      () =>
+        ({
+          handle: {} as unknown as CpuCoreHandle,
+          stats: () => ({ cachedBlocks: 0, tier1Blocks: 0, tier2Regions: 0, wasmCacheHits: 0 }),
+          dispose() {},
+        }) as CpuRegistration,
     );
     const readPinLevel = vi.fn(() => 1 as const);
     const writePinDrive = vi.fn();

@@ -491,6 +491,8 @@ export class ModelBinding {
         resistanceOhms === undefined
           ? base.writePinDrive(pin, level)
           : base.writePinDrive(pin, level, resistanceOhms),
+      bindState: (name) => base.bindState(name),
+      bindModelFunctions: (build) => base.bindModelFunctions(build),
       events: this.#createOutlets(),
       ...(this.#options.physics === undefined ? {} : { physics: this.#options.physics }),
       ...(this.#options.net === undefined ? {} : { net: this.#options.net }),

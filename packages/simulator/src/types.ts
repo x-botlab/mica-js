@@ -360,6 +360,8 @@ export interface CpuMemoryMapRange {
   readonly offset?: number | undefined;
   readonly writable?: boolean | undefined;
   readonly executable?: boolean | undefined;
+  /** Optional write intercept for `writable: false` ranges (e.g. Flash programming controllers). */
+  readonly onWrite?: ((address: number, value: number, width: 1 | 2 | 4) => void) | undefined;
 }
 export interface CpuMmioMapRange {
   readonly base: number;
@@ -413,12 +415,26 @@ export interface CpuCoreOptions {
     ((core: CpuCoreHandle) => { readonly taken: boolean; readonly cycles: number }) | undefined;
   readonly onTrap?:
     ((core: CpuCoreHandle, trapId: number, arg0: number, arg1: number) => number) | undefined;
+  /** Optional architectural handler for fetch at an unmapped or non-executable PC; returns elapsed cycles. */
+  readonly onFetchFault?: ((core: CpuCoreHandle, pc: number) => number) | undefined;
   readonly disassemble?:
     | ((pc: number, bytes: Uint8Array) => { readonly text: string; readonly byteLength: number })
     | undefined;
 }
+export interface CpuBoundState<T = number | boolean> {
+  read(): T;
+  write(value: T): void;
+  onDidChange(listener: (value: T) => void): Disposable;
+}
+export interface CpuExecutionStats {
+  readonly cachedBlocks: number;
+  readonly tier1Blocks: number;
+  readonly tier2Regions: number;
+  readonly wasmCacheHits: number;
+}
 export interface CpuRegistration extends Disposable {
   readonly handle: CpuCoreHandle;
+  stats(): CpuExecutionStats;
 }
 export interface CpuHost {
   createClockDomain(options: CpuClockDomainOptions): CpuClockDomain;
@@ -426,6 +442,10 @@ export interface CpuHost {
   attachCpu(options: CpuCoreOptions): CpuRegistration;
   readPinLevel(pin: string): 0 | 1 | -1;
   writePinDrive(pin: string, level: 0 | 1 | -1, resistanceOhms?: number): void;
+  bindState<T extends number | boolean = number>(name: string): CpuBoundState<T>;
+  bindModelFunctions(
+    build?: (device: DeviceIR) => readonly Extract<DeclarationIR, { kind: 'function' }>[],
+  ): Readonly<Record<string, (...args: (number | boolean)[]) => unknown>>;
 }
 export interface CpuWatchpoint {
   readonly space: string;
