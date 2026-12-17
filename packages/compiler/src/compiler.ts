@@ -311,7 +311,7 @@ export class Emitter {
   ): void {
     const objectGuard = maybeObject ? `(typeof ${val} !== "object" || ${val} === null) && ` : '';
     this.line(
-      `if (DS !== undefined && DST !== undefined) { const si = DSI[${directIndex}], st = DST[${directIndex}]; if (si >= 0 && ${objectGuard}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0)) { DS[si] = ${val}; if (SD !== undefined && SDP !== undefined) { const w = si >>> 5; if (SD[w] === 0) SDP[0]++; SD[w] |= 1 << (si & 31); } else D.markStateDirty(si >>> 5, 1 << (si & 31)); st.version++; if (VE !== undefined) VE[0]++; else D.bumpVersionEpoch(); } else ${bound}.write(${val}); } else ${bound}.write(${val});`,
+      `if (DS !== undefined && DST !== undefined) { const si = DSI[${directIndex}], st = DST[${directIndex}]; if (si >= 0 && ${objectGuard}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0) && (st.stateListeners === undefined || st.stateListeners.size === 0)) { DS[si] = ${val}; if (SD !== undefined && SDP !== undefined) { const w = si >>> 5; if (SD[w] === 0) SDP[0]++; SD[w] |= 1 << (si & 31); } else D.markStateDirty(si >>> 5, 1 << (si & 31)); st.version++; if (VE !== undefined) VE[0]++; else D.bumpVersionEpoch(); } else ${bound}.write(${val}); } else ${bound}.write(${val});`,
     );
   }
   protected emitDirectMemoryStore(
