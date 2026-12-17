@@ -27,6 +27,23 @@ export interface CpuFlagSpec {
   readonly initial?: 0 | 1 | undefined;
 }
 
+export interface CpuStaticRangeSpec {
+  readonly base: number;
+  readonly size: number;
+  readonly memory: string;
+  readonly offset: number;
+  readonly writable: boolean;
+  readonly executable: boolean;
+}
+
+export interface CpuStaticRangeLayout {
+  readonly base: number;
+  readonly size: number;
+  readonly arenaOffset: number;
+  readonly writable: boolean;
+  readonly executable: boolean;
+}
+
 export interface CpuSpaceSpec {
   readonly name: string;
   readonly addressBits: 8 | 16 | 24 | 32;
@@ -42,6 +59,8 @@ export interface CpuSpaceSpec {
         readonly executable: boolean;
       }
     | undefined;
+  /** Known static memory ranges mapped into this space for const-address Soft-TLB bypass. */
+  readonly staticRanges?: readonly CpuStaticRangeSpec[] | undefined;
 }
 
 export interface CpuMemorySpec {
@@ -120,6 +139,11 @@ export const PIN_ENTRY_STRIDE = 8;
 export const PIN_DRIVE_CODE_OFF = 0; // i32 (-1 = Hi-Z, >= 0 = packed (level << 30) | resCode, or -2 = uninit)
 export const PIN_CONNECTED_AND_LEVEL_OFF = 4; // i32: bit31 = connected (1/0), bits 0..1 = level (0=low, 1=high, 2=unknown)
 
+/** Cross-region WebAssembly.Table dispatch cache in CpuArena (8 bytes per slot). */
+export const CPU_DISPATCH_ENTRIES = 1024;
+export const CPU_DISPATCH_MASK = CPU_DISPATCH_ENTRIES - 1;
+export const CPU_DISPATCH_ENTRY_STRIDE = 8; // +0: u32 pcTag, +4: i32 tableSlot (0 = empty; slots start at 1)
+
 export interface CpuRegLayout {
   readonly index: number;
   readonly name: string;
@@ -148,6 +172,7 @@ export interface CpuCoreLayout {
   readonly spaceByAlias: ReadonlyMap<string, CpuSpaceLayout>;
   readonly endianness: CpuEndianness;
   readonly ccbOffset: number;
+  readonly dispatchTableOffset: number;
   readonly pcRegIndex: number;
   readonly registers: readonly CpuRegLayout[];
   readonly regByName: ReadonlyMap<string, CpuRegLayout>;
@@ -170,6 +195,7 @@ export interface CpuSpaceLayout {
   readonly directWritable: boolean;
   readonly directExecutable: boolean;
   readonly unmappedFault: boolean;
+  readonly staticRanges: readonly CpuStaticRangeLayout[];
 }
 
 export interface CpuMemoryLayout {
@@ -490,6 +516,7 @@ export interface CpuMmioProfile {
   readonly spaceIndex: number;
   readonly width: CpuAccessWidth;
   readonly isWrite: boolean;
+  readonly sitePc?: number | undefined;
   readonly inline?:
     | {
         readonly tape: Int32Array;

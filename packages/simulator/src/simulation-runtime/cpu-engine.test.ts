@@ -2881,4 +2881,680 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     expect(mInst.read('state', 'tB')).toBe(162_000); // 152 + 5*2 cycles = 162_000 ps
     board.dispose();
   });
+
+  it('23. compiles >16-block / >4KB PGO Tier-2 region within 64KB budget and invalidates on deep-member SMC with precise parity', () => {
+    const runLargeTier2 = (execution: 'throughput' | 'precise') => {
+      const b = createDeviceBuilder({ name: 'Tier2LargeMcu' });
+      b.memory({ name: 'exec_sram', length: 4096 });
+      b.memory({ name: 'data_sram', length: 4096 });
+      const model = b.finish();
+
+      // 20 blocks (0..19) forming a >4KB Wasm chain, block 18 is patched at r0 === 100 (deep-member SMC),
+      // block 19 loops back to 0x2000_0000 until r0 === 0 -> block 20 halts.
+      const code = new Uint8Array(256);
+      const words: number[] = [];
+      for (let i = 0; i < 21; i++) words.push(i + 1);
+      write32Words(code, words);
+
+      let reg!: CpuRegistration;
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+            const sys = ctx.createAddressSpace({ name: 'sys', addressBits: 32 });
+            sys.mapMemory({
+              base: 0x2000_0000,
+              size: 4096,
+              memory: 'exec_sram',
+              writable: true,
+              executable: true,
+            });
+            sys.mapMemory({
+              base: 0x2001_0000,
+              size: 4096,
+              memory: 'data_sram',
+              writable: true,
+              executable: false,
+            });
+            ctx.loadBytes('exec_sram', code, 0);
+
+            const regs = makeBase32Regs();
+            regs[0] = { name: 'pc', type: 'u32', initial: 0x2000_0000, role: 'pc' };
+            regs[3] = { name: 'r0', type: 'u32', initial: 200, role: 'gpr' };
+            regs[4] = { name: 'r1', type: 'u32', initial: 0, role: 'gpr' };
+            regs[5] = { name: 'r2', type: 'u32', initial: 7, role: 'gpr' };
+            regs[6] = { name: 'r3', type: 'u32', initial: 13, role: 'gpr' };
+
+            reg = ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 't2large32',
+              clock: clk,
+              codeSpace: sys,
+              dataSpaces: { sys },
+              registers: regs,
+              decodeInstruction(pc, bytes, base, ir) {
+                const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op >= 1 && op <= 19) {
+                  // Heavy enough per-block IR so 20 blocks comfortably exceed 4KB Wasm
+                  let r2 = ir.readReg('r2');
+                  let r3 = ir.readReg('r3');
+                  for (let k = 0; k < 4; k++) {
+                    r2 = ir.xorI32(
+                      ir.addI32(ir.mulI32(r2, ir.constI32(33 + op + k)), ir.constI32(0x1357 + k)),
+                      ir.shrUI32(r3, ir.constI32(3)),
+                    );
+                    r3 = ir.addI32(r3, ir.andI32(r2, ir.constI32(0xff)));
+                  }
+                  ir.writeReg('r2', r2);
+                  ir.writeReg('r3', r3);
+                  const dataAddr = ir.constI32(0x2001_0000 + ((op & 7) << 2));
+                  const prevMem = ir.load('sys', 4, dataAddr, false);
+                  ir.store('sys', 4, dataAddr, ir.addI32(prevMem, ir.andI32(r2, ir.constI32(0xf))));
+                  if (op === 19) {
+                    // Deep member block at 0x2000_0048: initially +1 to r1
+                    ir.writeReg('r1', ir.addI32(ir.readReg('r1'), ir.constI32(1)));
+                  }
+                  ir.branch(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 99) {
+                  // Patched deep-member opcode: +1000 to r1
+                  ir.writeReg('r1', ir.addI32(ir.readReg('r1'), ir.constI32(1000)));
+                  ir.branch(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 20) {
+                  const n = ir.subI32(ir.readReg('r0'), ir.constI32(1));
+                  ir.writeReg('r0', n);
+                  ir.if(ir.eqI32(n, ir.constI32(100)), () => {
+                    // Overwrite deep member block 18 (0x2000_0048) in executable SRAM
+                    ir.store('sys', 4, ir.constI32(0x2000_0048), ir.constI32(99));
+                  });
+                  ir.condBranch(ir.gtSI32(n, ir.constI32(0)), 0x2000_0000, pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            });
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'u1', type: 'mcu' }], nets: [] },
+        { execution },
+      );
+      board.runUntil(10_000_000);
+      const stats = reg.stats();
+      const regs = {
+        pc: reg.handle.readReg('pc'),
+        r0: reg.handle.readReg('r0'),
+        r1: reg.handle.readReg('r1'),
+        r2: reg.handle.readReg('r2'),
+        r3: reg.handle.readReg('r3'),
+      };
+      board.dispose();
+      return { regs, stats };
+    };
+
+    const tp = runLargeTier2('throughput');
+    const pr = runLargeTier2('precise');
+    expect(tp.regs).toEqual(pr.regs);
+    // First 100 iterations add +1 (100), next 100 iterations after SMC add +1000 (100_000)
+    expect(tp.regs.r1).toBe(100_100);
+    expect(tp.stats.tier2Regions).toBeGreaterThanOrEqual(1);
+  });
+
+  it('24. chains across two distinct compiled regions via WebAssembly.Table trampoline preserving breakpoints, timers, pin exits, and precise parity', () => {
+    const runCrossRegion = (execution: 'throughput' | 'precise') => {
+      const mcuB = createDeviceBuilder({ name: 'CrossRegionMcu' });
+      mcuB.memory({ name: 'flash', length: 2048 });
+      mcuB.pin({ name: 'VDD' });
+      mcuB.pin({ name: 'VSS' });
+      mcuB.pin({ name: 'OUT', low: 0.8, high: 2.0 });
+      const mcuModel = mcuB.finish();
+
+      const monB = createDeviceBuilder({ name: 'CrossMon' });
+      monB.pin({ name: 'IN', low: 0.8, high: 2.0 });
+      monB.state({ name: 'riseTime', type: types.number, initial: -1 });
+      monB.reaction(
+        {
+          name: 'onRise',
+          sourcePath: ['IN', 'sample', 'level'],
+          sourceType: types.logic,
+          previous: 'p',
+          current: 'c',
+          captures: [],
+        },
+        {},
+        (b, { previous, current }) => {
+          b.if(
+            b.and(b.equal(types.logic, previous, types.logic.members.low), (r) =>
+              r.equal(types.logic, current, types.logic.members.high),
+            ),
+            (t) => t.writeState('riseTime', t.now()),
+          );
+        },
+      );
+      const monModel = monB.finish();
+
+      // Region A @ 0x0000..0x000c:
+      //   0x00: init OUT=0, r0=80 (phase 0 warmup in A), r1=0 -> br 0x04
+      //   0x04: r1 += 3; if r4 == 0 (phase 0): r0 -= 1, cond(r0 > 0, 0x04, 0x08); else br 0x100 (Region B!)
+      //   0x08: set r4 = 1, r0 = 80 -> br 0x100 (enter Region B to warm it up!)
+      //   0x0c: halt
+      // Region B @ 0x0100..0x0108:
+      //   0x100: r2 += 5; if r4 == 1 (phase 1 warmup in B): r0 -= 1, cond(r0 > 0, 0x100, 0x104); else br 0x108
+      //   0x104: set r4 = 2, r0 = 120 -> br 0x04 (ping-pong A <-> B!)
+      //   0x108: r0 -= 1; if r0 == 60 -> writePinDrive('OUT', 1); cond(r0 > 0, 0x04, 0x0c)
+      const code = new Uint8Array(512);
+      write32Words(code, [1, 2, 3, 4], 0);
+      write32Words(code, [10, 11, 12], 0x100);
+
+      let timerFiredAt = -1;
+      let irqTaken = 0;
+      let dbg!: CpuDebugController;
+      const refs: { board?: ReturnType<typeof createBoard>; cpu?: CpuCoreHandle } = {};
+
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+            const sys = ctx.createAddressSpace({ name: 'sys', addressBits: 32 });
+            sys.mapMemory({
+              base: 0,
+              size: 2048,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            ctx.loadBytes('flash', code, 0);
+
+            const timer = clk.createTimer(() => {
+              timerFiredAt = refs.board!.time;
+              refs.cpu!.requestAttention(1);
+            });
+            // Fire right in the middle of cross-region ping-ponging (80 + 80 + ~60*2 cycles)
+            timer.armAtPs(220_000);
+
+            const regs = makeBase32Regs();
+            const reg = ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'cross32',
+              clock: clk,
+              codeSpace: sys,
+              powerPins: { high: 'VDD', low: 'VSS' },
+              registers: regs,
+              decodeInstruction(pc, bytes, base, ir) {
+                const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op === 1) {
+                  ir.writePinDrive('OUT', ir.constI32(0), 25);
+                  ir.writeReg('r0', ir.constI32(80));
+                  ir.writeReg('r1', ir.constI32(0));
+                  ir.writeReg('r2', ir.constI32(0));
+                  ir.writeReg('r4', ir.constI32(0));
+                  ir.branch(0x04);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 2) {
+                  ir.writeReg('r1', ir.addI32(ir.readReg('r1'), ir.constI32(3)));
+                  ir.if(
+                    ir.eqzI32(ir.readReg('r4')),
+                    () => {
+                      const n = ir.subI32(ir.readReg('r0'), ir.constI32(1));
+                      ir.writeReg('r0', n);
+                      ir.condBranch(ir.gtSI32(n, ir.constI32(0)), 0x04, 0x08);
+                    },
+                    () => {
+                      ir.branch(0x100);
+                    },
+                  );
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 3) {
+                  ir.writeReg('r4', ir.constI32(1));
+                  ir.writeReg('r0', ir.constI32(80));
+                  ir.branch(0x100);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 10) {
+                  ir.writeReg('r2', ir.addI32(ir.readReg('r2'), ir.constI32(5)));
+                  ir.if(
+                    ir.eqI32(ir.readReg('r4'), ir.constI32(1)),
+                    () => {
+                      const n = ir.subI32(ir.readReg('r0'), ir.constI32(1));
+                      ir.writeReg('r0', n);
+                      ir.condBranch(ir.gtSI32(n, ir.constI32(0)), 0x100, 0x104);
+                    },
+                    () => {
+                      ir.branch(0x108);
+                    },
+                  );
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 11) {
+                  ir.writeReg('r4', ir.constI32(2));
+                  ir.writeReg('r0', ir.constI32(120));
+                  ir.branch(0x04);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 12) {
+                  const n = ir.subI32(ir.readReg('r0'), ir.constI32(1));
+                  ir.writeReg('r0', n);
+                  ir.if(ir.eqI32(n, ir.constI32(60)), () => {
+                    ir.writePinDrive('OUT', ir.constI32(1), 25);
+                  });
+                  ir.condBranch(ir.gtSI32(n, ir.constI32(0)), 0x04, 0x0c);
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+              checkInterrupt(c) {
+                if (irqTaken === 0) {
+                  irqTaken++;
+                  c.clearAttention(1);
+                  c.writeReg('r3', 42);
+                  return { taken: true, cycles: 2 };
+                }
+                c.clearAttention(1);
+                return { taken: false };
+              },
+            });
+            refs.cpu = reg.handle;
+            dbg = ctx.debug!.getCpuController('cpu0');
+            return { sync() {}, dispose() {} };
+          },
+        },
+        { id: 'mon', model: monModel, create: () => ({ sync() {}, dispose() {} }) },
+      ]);
+
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'u1', type: 'mcu' },
+            { id: 'm1', type: 'mon' },
+          ],
+          nets: [
+            { id: 'VCC', pins: [{ instance: 'u1', pin: 'VDD' }], voltage: 3.3 },
+            { id: 'GND', pins: [{ instance: 'u1', pin: 'VSS' }], voltage: 0 },
+            {
+              id: 'SIG',
+              pins: [
+                { instance: 'u1', pin: 'OUT' },
+                { instance: 'm1', pin: 'IN' },
+              ],
+            },
+          ],
+        },
+        { execution },
+      );
+      refs.board = board;
+
+      // Run through timer & pin exit during cross-region chaining, then test breakpoint inside Region B
+      board.runUntil(600_000);
+      const midRegs = dbg.readRegisters();
+      const mInst = (
+        board as unknown as {
+          instances: readonly { id: string; read(k: string, n: string): unknown }[];
+        }
+      ).instances.find((i) => i.id === 'm1')!;
+      const riseTime = mInst.read('state', 'riseTime') as number;
+
+      // Now run a fresh phase with a breakpoint at 0x108 during ping-pong
+      board.resetInstance('u1');
+      dbg.setBreakpoints(new Set([0x108]));
+      const bpTraps: BoardTrapEvent[] = [];
+      board.onDidTrap((t) => bpTraps.push(t));
+      // Jump back to 0x04 with r0=5, r4=2 to hit 0x108 via chaining
+      dbg.writeRegister('r0', 5);
+      dbg.writeRegister('r4', 2);
+      dbg.writeRegister('pc', 0x04);
+      board.runUntil(1_200_000);
+      const bpPc = dbg.readRegisters().pc;
+
+      board.dispose();
+      return {
+        midRegs: {
+          pc: midRegs.pc,
+          r0: midRegs.r0,
+          r1: midRegs.r1,
+          r2: midRegs.r2,
+          r3: midRegs.r3,
+          r4: midRegs.r4,
+        },
+        timerFiredAt,
+        riseTime,
+        bpPc,
+        bpCount: bpTraps.length,
+      };
+    };
+
+    const tp = runCrossRegion('throughput');
+    const pr = runCrossRegion('precise');
+    expect(tp).toEqual(pr);
+    expect(tp.midRegs.r1).toBe(600); // (80 + 120) * 3
+    expect(tp.midRegs.r2).toBe(1000); // (80 + 120) * 5
+    expect(tp.midRegs.r3).toBe(42);
+    expect(tp.timerFiredAt).toBe(220_000);
+    expect(tp.riseTime).toBeGreaterThan(220_000);
+    expect(tp.bpCount).toBe(1);
+    expect(tp.bpPc).toBe(0x108);
+  });
+
+  it('25. handles const-address Soft-TLB bypass on 32-bit multi-region space while preserving Flash onWrite, executable SRAM SMC, and watchpoints', () => {
+    const runConstBypass = (execution: 'throughput' | 'precise') => {
+      const b = createDeviceBuilder({ name: 'ConstBypassMcu' });
+      b.memory({ name: 'flash', length: 4096 });
+      b.memory({ name: 'sram', length: 4096 });
+      b.memory({ name: 'exec_sram', length: 4096 });
+      const model = b.finish();
+
+      const flashBytes = new Uint8Array(4096);
+      write32Words(flashBytes, [1, 2, 3]);
+      // Constant word stored in Flash @ 0x0800_0200
+      write32Words(flashBytes, [0x1234_5678], 0x200);
+
+      const execSramBytes = new Uint8Array(4096);
+      // Executable SRAM @ 0x2001_0000: op 10 -> sets r2 = 11, returns to flash 0x0800_0008
+      write32Words(execSramBytes, [10]);
+
+      const flashWrites: { addr: number; val: number; time: number }[] = [];
+      let dbg!: CpuDebugController;
+      const traps: BoardTrapEvent[] = [];
+      const refs: { board?: ReturnType<typeof createBoard> } = {};
+
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+            const sys = ctx.createAddressSpace({ name: 'sys', addressBits: 32 });
+            sys.mapMemory({
+              base: 0x0800_0000,
+              size: 4096,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+              onWrite: (addr, val) => {
+                flashWrites.push({ addr, val: val >>> 0, time: refs.board!.time });
+              },
+            });
+            sys.mapMemory({
+              base: 0x2000_0000,
+              size: 4096,
+              memory: 'sram',
+              writable: true,
+              executable: false,
+            });
+            sys.mapMemory({
+              base: 0x2001_0000,
+              size: 4096,
+              memory: 'exec_sram',
+              writable: true,
+              executable: true,
+            });
+            ctx.loadBytes('flash', flashBytes, 0);
+            ctx.loadBytes('exec_sram', execSramBytes, 0);
+
+            const regs = makeBase32Regs();
+            regs[0] = { name: 'pc', type: 'u32', initial: 0x0800_0000, role: 'pc' };
+            regs[3] = { name: 'r0', type: 'u32', initial: 100, role: 'gpr' };
+
+            ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'bypass32',
+              clock: clk,
+              codeSpace: sys,
+              dataSpaces: { sys },
+              registers: regs,
+              decodeInstruction(pc, bytes, base, ir) {
+                const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op === 1) {
+                  // Hot loop warming up Tier-1/Tier-2: const-addr Flash load + const-addr SRAM store/load
+                  const fVal = ir.load('sys', 4, ir.constI32(0x0800_0200), false);
+                  const prev = ir.load('sys', 4, ir.constI32(0x2000_0100), false);
+                  ir.store('sys', 4, ir.constI32(0x2000_0100), ir.addI32(prev, ir.constI32(1)));
+                  ir.writeReg('r1', fVal);
+                  const n = ir.subI32(ir.readReg('r0'), ir.constI32(1));
+                  ir.writeReg('r0', n);
+                  ir.condBranch(ir.gtSI32(n, ir.constI32(0)), pc, pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 2) {
+                  // Const-addr Flash write (must still fire onWrite) + const-addr exec SRAM SMC (patch 0x2001_0000 -> op 11)
+                  ir.store('sys', 4, ir.constI32(0x0800_0204), ir.constI32(0xabcd));
+                  ir.store('sys', 4, ir.constI32(0x2001_0000), ir.constI32(11));
+                  ir.branch(0x2001_0000);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 10) {
+                  ir.writeReg('r2', ir.constI32(11));
+                  ir.branch(0x0800_0008);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 11) {
+                  ir.writeReg('r2', ir.constI32(77));
+                  ir.branch(0x0800_0008);
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            });
+            dbg = ctx.debug!.getCpuController('cpu0');
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'u1', type: 'mcu' }], nets: [] },
+        { execution },
+      );
+      refs.board = board;
+      board.onDidTrap((t) => traps.push(t));
+      board.runUntil(200_000);
+
+      const sramAfterLoop = new DataView(
+        dbg.readAddressSpace('sys', 0x2000_0100, 4).buffer,
+      ).getUint32(0, true);
+      const endRegs = {
+        r1: dbg.readRegisters().r1,
+        r2: dbg.readRegisters().r2,
+      };
+
+      // Now reset instance, enable watchpoint on 0x2000_0100, and run const-addr SRAM loop
+      board.resetInstance('u1');
+      dbg.setWatchpoints([{ space: 'sys', base: 0x2000_0100, size: 4, access: 'write' }]);
+      dbg.writeRegister('r0', 2);
+      board.runUntil(250_000);
+
+      board.dispose();
+      return { sramAfterLoop, endRegs, flashWrites, traps };
+    };
+
+    const tp = runConstBypass('throughput');
+    const pr = runConstBypass('precise');
+    expect(tp).toEqual(pr);
+    expect(tp.sramAfterLoop).toBe(100);
+    expect(tp.endRegs).toEqual({ r1: 0x1234_5678, r2: 77 });
+    expect(tp.flashWrites).toEqual([{ addr: 0x0800_0204, val: 0xabcd, time: 100_000 }]);
+    expect(tp.traps.length).toBe(1);
+    expect(tp.traps[0]!.detail).toBe('watchpoint:sys:0x20000100');
+  });
+
+  it('26. inlines per-site & 8 distinct const-address MMIO-IC registers simultaneously while falling back on polymorphic sites', () => {
+    const runMmioIc = (execution: 'throughput' | 'precise') => {
+      const b = createDeviceBuilder({ name: 'MmioIc8Mcu' });
+      b.memory({ name: 'flash', length: 512 });
+      const model = b.finish();
+
+      const code = new Uint8Array(64);
+      // 0x00..0x1c (op 1..8): 8 distinct const-addr MMIO regs (0x4000_0000..0x4000_001c)
+      // 0x20 (op 9): per-site dynamic-addr MMIO read (r2 = 0x4000_0020, non-const in IR -> uses sitePc IC)
+      // 0x24 (op 10): polymorphic dynamic-addr MMIO read (alternating 0x4000_0100 / 0x4000_0104)
+      // 0x28 (op 11): loop 150 times -> halt at 0x2c (op 12)
+      write32Words(code, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+      let slowConstCalls = 0;
+      let slowConstAfterWarmup = 0;
+      let slowPerSiteCalls = 0;
+      let slowPerSiteAfterWarmup = 0;
+      let slowPolyCalls = 0;
+      let iter = 0;
+      let dbg!: CpuDebugController;
+
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+            const sys = ctx.createAddressSpace({ name: 'sys', addressBits: 32 });
+            sys.mapMemory({
+              base: 0,
+              size: 512,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            sys.mapMmio({
+              base: 0x4000_0000,
+              size: 0x200,
+              read(addr) {
+                if (addr < 0x4000_0020) {
+                  slowConstCalls++;
+                  if (iter > 20) slowConstAfterWarmup++;
+                  return ((addr - 0x4000_0000) >>> 2) + 10;
+                }
+                if (addr === 0x4000_0020) {
+                  slowPerSiteCalls++;
+                  if (iter > 20) slowPerSiteAfterWarmup++;
+                  return 30;
+                }
+                slowPolyCalls++;
+                return addr === 0x4000_0100 ? 100 : 200;
+              },
+              write() {},
+              emitReadStatic(ir, addr, width) {
+                void width;
+                if (addr < 0x4000_0020) {
+                  return ir.constI32(((addr - 0x4000_0000) >>> 2) + 10);
+                }
+                if (addr === 0x4000_0020) {
+                  return ir.constI32(30);
+                }
+                return ir.constI32(0);
+              },
+            });
+            ctx.loadBytes('flash', code, 0);
+
+            const regs = makeBase32Regs();
+            regs[3] = { name: 'r0', type: 'u32', initial: 150, role: 'gpr' };
+            regs[4] = { name: 'r1', type: 'u32', initial: 0, role: 'gpr' };
+            regs[5] = { name: 'r2', type: 'u32', initial: 0x4000_0020, role: 'gpr' };
+
+            ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'ic832',
+              clock: clk,
+              codeSpace: sys,
+              dataSpaces: { sys },
+              registers: regs,
+              decodeInstruction(pc, bytes, base, ir) {
+                const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op >= 1 && op <= 8) {
+                  const v = ir.load('sys', 4, ir.constI32(0x4000_0000 + (op - 1) * 4), false);
+                  ir.writeReg('r1', ir.addI32(ir.readReg('r1'), v));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 9) {
+                  const v = ir.load('sys', 4, ir.readReg('r2'), false);
+                  ir.writeReg('r1', ir.addI32(ir.readReg('r1'), v));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 10) {
+                  const toggle = ir.andI32(ir.readReg('r0'), ir.constI32(1));
+                  const polyAddr = ir.addI32(
+                    ir.constI32(0x4000_0100),
+                    ir.shlI32(toggle, ir.constI32(2)),
+                  );
+                  const polyVal = ir.load('sys', 4, polyAddr, false);
+                  ir.writeReg('r1', ir.addI32(ir.readReg('r1'), polyVal));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 11) {
+                  iter++;
+                  const n = ir.subI32(ir.readReg('r0'), ir.constI32(1));
+                  ir.writeReg('r0', n);
+                  ir.condBranch(ir.gtSI32(n, ir.constI32(0)), 0, pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            });
+            dbg = ctx.debug!.getCpuController('cpu0');
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'u1', type: 'mcu' }], nets: [] },
+        { execution },
+      );
+      board.runUntil(2_000_000);
+      const r1 = dbg.readRegisters().r1;
+      board.dispose();
+      return {
+        r1,
+        slowConstCalls,
+        slowConstAfterWarmup,
+        slowPerSiteCalls,
+        slowPerSiteAfterWarmup,
+        slowPolyCalls,
+      };
+    };
+
+    const tp = runMmioIc('throughput');
+    const pr = runMmioIc('precise');
+    expect(tp.r1).toBe(pr.r1);
+    // 150 * (10+11+12+13+14+15+16+17 + 30 + 150) = 150 * 288 = 43_200
+    expect(tp.r1).toBe(43_200);
+    // In throughput mode, all 8 const MMIO sites + per-site dynamic site stop calling slowRead after warmup!
+    expect(tp.slowConstAfterWarmup).toBe(0);
+    expect(tp.slowPerSiteAfterWarmup).toBe(0);
+    expect(tp.slowConstCalls).toBeLessThan(8 * 20);
+    expect(tp.slowPerSiteCalls).toBeLessThan(20);
+    // Polymorphic site always falls back to slowRead on all 150 iterations
+    expect(tp.slowPolyCalls).toBe(150);
+  });
 });

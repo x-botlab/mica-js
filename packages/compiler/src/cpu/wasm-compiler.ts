@@ -4,6 +4,7 @@ import {
   OP_BLOCK,
   OP_BR,
   OP_CALL,
+  OP_CALL_INDIRECT,
   OP_DROP,
   OP_ELSE,
   OP_END,
@@ -150,6 +151,7 @@ import {
   type WasmInstanceHandle,
   type WasmMemoryHandle,
   type WasmModuleHandle,
+  type WasmTableHandle,
 } from '../direct-jit/wasm/layout.js';
 import {
   IR_STRIDE,
@@ -174,6 +176,7 @@ import {
   CCB_TRAP_ARG1_OFF,
   CCB_TRAP_ID_OFF,
   CCB_TRAP_PC_OFF,
+  CPU_DISPATCH_MASK,
   CPU_EXIT_ATTENTION,
   CPU_EXIT_HALT,
   CPU_EXIT_PIN_FLUSH,
@@ -199,7 +202,21 @@ import {
 } from './types.js';
 
 export const CPU_WASM_MODULE_BUDGET = 3840;
+export const CPU_WASM_TIER2_BUDGET_SYNC = 65536;
 const MAX_CACHED_MODULES = 2048;
+
+/**
+ * Returns the maximum synchronous Wasm module byte budget allowed by the current JS host.
+ * Browsers (Chrome) cap synchronous `new WebAssembly.Module()` on the main thread (~4-8 KB),
+ * whereas Node.js and Web Workers allow >= 64 KB synchronously.
+ */
+export function detectCpuWasmSyncBudget(): number {
+  const g = globalThis as { readonly window?: unknown; readonly document?: unknown };
+  if (g.window === undefined || g.document === undefined) {
+    return CPU_WASM_TIER2_BUDGET_SYNC;
+  }
+  return CPU_WASM_MODULE_BUDGET;
+}
 
 export interface CpuCompiledArtifact {
   readonly module: WasmModuleHandle;
@@ -210,9 +227,126 @@ export interface CpuCompiledArtifact {
 
 export interface CpuCompiledInstance {
   readonly run: () => number;
+  readonly rawRunFn: unknown;
   readonly wasmBytes: number;
   readonly blockCount: number;
   readonly tier: 1 | 2;
+}
+
+export interface CpuTrampolineInstance {
+  readonly runChain: (ccbOffset: number, dispatchTableOffset: number, startSlot: number) => number;
+}
+
+const cpuTrampolineModuleCache = new WeakMap<object, WasmModuleHandle>();
+
+/**
+ * Compiles and instantiates a tiny native WebAssembly trampoline (~180 B) that
+ * chains across Tier-1/Tier-2 Wasm modules via `WebAssembly.Table` `call_indirect`
+ * until budget exhaustion, attention, halt/sleep, or live pin flush.
+ */
+export function createCpuTrampoline(
+  memory: WasmMemoryHandle,
+  table: WasmTableHandle,
+): CpuTrampolineInstance | undefined {
+  const wasmApi = getWasmHostApi();
+  if (wasmApi === undefined) return undefined;
+
+  let module = cpuTrampolineModuleCache.get(wasmApi.Module);
+  if (module === undefined) {
+    const b = new WasmModuleBuilder();
+    b.importMemory('env', 'memory', 1);
+    b.importTable('env', 'table', 1);
+    const runTypeIdx = b.addType([], [VAL_I32]);
+
+    const code = new ByteWriter(128);
+    // Params: 0=ccbOff(i32), 1=dispatchOff(i32), 2=slot(i32)
+    // Locals: 3=exit(i32), 4=nextPc(i32), 5=entryOff(i32), 6=nextSlot(i32)
+    code.u8(OP_LOOP);
+    code.u8(BLOCK_VOID);
+
+    emitLocalGet(code, 2);
+    code.u8(OP_CALL_INDIRECT);
+    code.u32(runTypeIdx);
+    code.u8(0);
+    emitLocalTee(code, 3);
+    code.u8(OP_IF);
+    code.u8(BLOCK_VOID);
+    emitLocalGet(code, 3);
+    code.u8(OP_RETURN);
+    code.u8(OP_END);
+
+    emitLocalGet(code, 0);
+    code.i32Load(CCB_CYCLES_LEFT_OFF);
+    code.i32Const(0);
+    code.u8(OP_I32_LE_S);
+    code.u8(OP_IF);
+    code.u8(BLOCK_VOID);
+    code.i32Const(CPU_EXIT_QUANTUM_END);
+    code.u8(OP_RETURN);
+    code.u8(OP_END);
+
+    emitLocalGet(code, 0);
+    code.i32Load(CCB_ATTENTION_OFF);
+    code.u8(OP_IF);
+    code.u8(BLOCK_VOID);
+    code.i32Const(CPU_EXIT_ATTENTION);
+    code.u8(OP_RETURN);
+    code.u8(OP_END);
+
+    emitLocalGet(code, 0);
+    code.i32Load(CCB_PC_OFF);
+    emitLocalTee(code, 4);
+    code.i32Const(1);
+    code.u8(OP_I32_SHR_U);
+    code.i32Const(CPU_DISPATCH_MASK);
+    code.u8(OP_I32_AND);
+    code.i32Const(3);
+    code.u8(OP_I32_SHL);
+    emitLocalGet(code, 1);
+    code.u8(OP_I32_ADD);
+    emitLocalTee(code, 5);
+    code.i32Load(0);
+    emitLocalGet(code, 4);
+    code.u8(OP_I32_EQ);
+    code.u8(OP_IF);
+    code.u8(BLOCK_VOID);
+    emitLocalGet(code, 5);
+    code.i32Load(4);
+    emitLocalTee(code, 6);
+    code.i32Const(0);
+    code.u8(OP_I32_GT_S);
+    code.u8(OP_IF);
+    code.u8(BLOCK_VOID);
+    emitLocalGet(code, 6);
+    emitLocalSet(code, 2);
+    code.u8(OP_BR);
+    code.u32(2);
+    code.u8(OP_END);
+    code.u8(OP_END);
+
+    code.u8(OP_END); // end loop
+    code.i32Const(CPU_EXIT_QUANTUM_END);
+    code.u8(OP_RETURN);
+
+    const fnIdx = b.addFunction(
+      [VAL_I32, VAL_I32, VAL_I32],
+      [VAL_I32],
+      [VAL_I32, VAL_I32, VAL_I32, VAL_I32],
+      code,
+    );
+    b.exportFunction('runChain', fnIdx);
+    module = new wasmApi.Module(b.finish());
+    cpuTrampolineModuleCache.set(wasmApi.Module, module);
+  }
+
+  const inst = new wasmApi.Instance(module, { env: { memory, table } });
+  return {
+    runChain: inst.exports.runChain as (
+      ccbOffset: number,
+      dispatchTableOffset: number,
+      startSlot: number,
+    ) => number,
+  };
 }
 
 export class CpuWasmArtifactCache {
@@ -514,6 +648,7 @@ export function compileCpuBlocksToWasm(
   tier: 1 | 2,
   cache?: CpuWasmArtifactCache,
   mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
+  maxModuleBytes?: number,
 ): CpuCompiledArtifact | undefined {
   const wasmApi = getWasmHostApi();
   if (wasmApi === undefined || blocks.length === 0) return undefined;
@@ -532,7 +667,7 @@ export function compileCpuBlocksToWasm(
           ih = fnvMixU32(fnvMixU32(ih, f64HashU32[0]!), f64HashU32[1]!);
         }
         parts.push(
-          `${k}:${p.spaceIndex}:${p.addr >>> 0}:${p.width}:${p.isWrite ? 1 : 0}:${inlineTape.length}:${ih.toString(16)}`,
+          `${k}:${p.sitePc ?? -1}:${p.spaceIndex}:${p.addr >>> 0}:${p.width}:${p.isWrite ? 1 : 0}:${inlineTape.length}:${ih.toString(16)}`,
         );
       }
     }
@@ -541,7 +676,9 @@ export function compileCpuBlocksToWasm(
       icKey = parts.join(';');
     }
   }
-  const cacheKey = `${tier}|${layout.signature}|c${coreIndex}|${blocks
+  const effectiveBudget =
+    maxModuleBytes ?? (tier === 2 ? detectCpuWasmSyncBudget() : CPU_WASM_MODULE_BUDGET);
+  const cacheKey = `${tier}|b=${effectiveBudget}|${layout.signature}|c${coreIndex}|${blocks
     .map((b) => `${b.entryPc.toString(16)}:${b.codeHash}:${b.opCount}:${hashBlockIr(b)}`)
     .join(',')}|ic=${icKey}`;
 
@@ -589,9 +726,24 @@ export function compileCpuBlocksToWasm(
     const blk = blocks[bIdx]!;
     let hasPin = false;
     const { tape, opCount } = blk;
+    const constVals = new Map<number, number>();
+    let curInsnPc = blk.entryPc >>> 0;
     for (let i = 0; i < opCount; i++) {
       const base = i * IR_STRIDE;
       const op = tape[base]! as CpuOp;
+      if (op === CpuOp.INSN_MARK) {
+        curInsnPc = tape[base + 1]! >>> 0;
+        continue;
+      }
+      if (op === CpuOp.CONST_I32) {
+        constVals.set(tape[base + 1]!, tape[base + 2]! | 0);
+        continue;
+      }
+      if (op === CpuOp.COPY) {
+        const v = constVals.get(tape[base + 2]!);
+        if (v !== undefined) constVals.set(tape[base + 1]!, v);
+        continue;
+      }
       if (op === CpuOp.WRITE_PIN) {
         hasPin = true;
         break;
@@ -612,33 +764,77 @@ export function compileCpuBlocksToWasm(
               ? tape[base + 1]!
               : (tape[base + 4]! >>> 4) & 0xff;
         const space = layout.spaces[spaceIdx]!;
+        const addrVal = constVals.get(tape[base + 2]!);
+        const constAddr = addrVal !== undefined ? (addrVal & space.addressMask) >>> 0 : undefined;
+        const flags =
+          op === CpuOp.STORE_COND || op === CpuOp.ATOMIC_CMPSWAP
+            ? tape[base + 4]! & 0xf
+            : tape[base + 4]!;
+        const width = unpackMemWidth(flags);
         const canHitMmioIc =
           !space.directMode ||
           ((op === CpuOp.STORE || op === CpuOp.STORE_COND) &&
             (!space.directWritable || space.directExecutable));
-        if (canHitMmioIc) {
-          const flags =
-            op === CpuOp.STORE_COND || op === CpuOp.ATOMIC_CMPSWAP
-              ? tape[base + 4]! & 0xf
-              : tape[base + 4]!;
-          const width = unpackMemWidth(flags);
+        if (canHitMmioIc && width !== 8) {
           const checkRead =
             op === CpuOp.LOAD || op === CpuOp.LOAD_LINK || op === CpuOp.ATOMIC_CMPSWAP;
           const checkWrite =
             op === CpuOp.STORE || op === CpuOp.STORE_COND || op === CpuOp.ATOMIC_CMPSWAP;
           if (checkRead) {
-            for (const prof of collectMatchingProfiles(mmioProfiles, spaceIdx, width, false)) {
-              if (inlineHasWritePin(prof.inline!)) {
+            if (constAddr !== undefined && !space.directMode) {
+              const exact = findExactMmioProfile(
+                mmioProfiles,
+                spaceIdx,
+                constAddr,
+                width,
+                false,
+                curInsnPc,
+              );
+              if (exact !== undefined && inlineHasWritePin(exact.inline!)) {
                 hasPin = true;
                 break;
+              }
+            } else {
+              for (const prof of collectMatchingProfiles(
+                mmioProfiles,
+                spaceIdx,
+                width,
+                false,
+                curInsnPc,
+              )) {
+                if (inlineHasWritePin(prof.inline!)) {
+                  hasPin = true;
+                  break;
+                }
               }
             }
           }
           if (!hasPin && checkWrite) {
-            for (const prof of collectMatchingProfiles(mmioProfiles, spaceIdx, width, true)) {
-              if (inlineHasWritePin(prof.inline!)) {
+            if (constAddr !== undefined && !space.directMode) {
+              const exact = findExactMmioProfile(
+                mmioProfiles,
+                spaceIdx,
+                constAddr,
+                width,
+                true,
+                curInsnPc,
+              );
+              if (exact !== undefined && inlineHasWritePin(exact.inline!)) {
                 hasPin = true;
                 break;
+              }
+            } else {
+              for (const prof of collectMatchingProfiles(
+                mmioProfiles,
+                spaceIdx,
+                width,
+                true,
+                curInsnPc,
+              )) {
+                if (inlineHasWritePin(prof.inline!)) {
+                  hasPin = true;
+                  break;
+                }
               }
             }
           }
@@ -889,12 +1085,22 @@ export function compileCpuBlocksToWasm(
   mod.exportFunction('run', runFuncIdx);
 
   const bytes = mod.finish();
-  if (bytes.byteLength > CPU_WASM_MODULE_BUDGET) {
+  if (bytes.byteLength > effectiveBudget) {
     return undefined;
   }
 
+  let modHandle: WasmModuleHandle;
+  try {
+    modHandle = new wasmApi.Module(bytes);
+  } catch (err) {
+    if (bytes.byteLength > CPU_WASM_MODULE_BUDGET) {
+      return undefined;
+    }
+    throw err;
+  }
+
   const compiled: CpuCompiledArtifact = {
-    module: new wasmApi.Module(bytes),
+    module: modHandle,
     wasmBytes: bytes.byteLength,
     blockCount: blocks.length,
     tier,
@@ -926,6 +1132,7 @@ export function instantiateCpuArtifact(
   });
   return {
     run: inst.exports.run as () => number,
+    rawRunFn: inst.exports.run,
     wasmBytes: artifact.wasmBytes,
     blockCount: artifact.blockCount,
     tier: artifact.tier,
@@ -1087,6 +1294,7 @@ function emitBlockBody(
   };
 
   const { tape, opCount, f64Pool } = block;
+  const constI32Vals = new Map<number, number>();
 
   for (let i = 0; i < opCount; i++) {
     const base = i * IR_STRIDE;
@@ -1122,9 +1330,17 @@ function emitBlockBody(
         break;
 
       case CpuOp.CONST_I32:
+        constI32Vals.set(r, a | 0);
         w.i32Const(a);
         emitLocalSet(w, vMap[r]!);
         break;
+      case CpuOp.COPY: {
+        const cv = constI32Vals.get(a);
+        if (cv !== undefined) constI32Vals.set(r, cv);
+        emitLocalGet(w, vMap[a]!);
+        emitLocalSet(w, vMap[r]!);
+        break;
+      }
       case CpuOp.CONST_I64:
         w.i64Const((BigInt(b) << 32n) | BigInt(a >>> 0));
         emitLocalSet(w, vMap[r]!);
@@ -1339,7 +1555,6 @@ function emitBlockBody(
       case CpuOp.TRUNC_F64_TO_I64S:
       case CpuOp.TRUNC_F64_TO_I64U:
       case CpuOp.SELECT:
-      case CpuOp.COPY:
         emitPureCpuOp(w, op, r, a, b, c, vMap, L);
         break;
 
@@ -1362,7 +1577,14 @@ function emitBlockBody(
         const width = unpackMemWidth(c);
         const signed = unpackMemSigned(c);
         const bigEndian = unpackMemBigEndian(c);
-        if (!space.directMode) sawExternalMmio = true;
+        const addrCv = constI32Vals.get(a);
+        const constAddr = addrCv !== undefined ? (addrCv & space.addressMask) >>> 0 : undefined;
+        if (
+          !space.directMode &&
+          (constAddr === undefined || findStaticRange(space, constAddr, width) === undefined)
+        ) {
+          sawExternalMmio = true;
+        }
         emitSpaceLoad(
           w,
           layout,
@@ -1382,6 +1604,8 @@ function emitBlockBody(
           regLocals,
           flagLocals,
           mmioProfiles,
+          constAddr,
+          insnPc,
         );
         break;
       }
@@ -1389,7 +1613,16 @@ function emitBlockBody(
         const space = layout.spaces[r]!;
         const width = unpackMemWidth(c);
         const bigEndian = unpackMemBigEndian(c);
-        if (!space.directMode || !space.directWritable || space.directExecutable) {
+        const addrCv = constI32Vals.get(a);
+        const constAddr = addrCv !== undefined ? (addrCv & space.addressMask) >>> 0 : undefined;
+        const staticRange =
+          !space.directMode && constAddr !== undefined
+            ? findStaticRange(space, constAddr, width)
+            : undefined;
+        const directFast = space.directMode && space.directWritable && !space.directExecutable;
+        const staticFast =
+          staticRange !== undefined && staticRange.writable && !staticRange.executable;
+        if (!directFast && !staticFast) {
           sawExternalMmio = true;
         }
         emitSpaceStore(
@@ -1410,6 +1643,8 @@ function emitBlockBody(
           regLocals,
           flagLocals,
           mmioProfiles,
+          constAddr,
+          insnPc,
         );
         break;
       }
@@ -1708,7 +1943,7 @@ function emitBlockBody(
           w.u8(OP_END);
         }
         // Intra-region fast jump check for hot call/return targets
-        if (blockIndexByPc.size > 1 && blockIndexByPc.size <= 16) {
+        if (blockIndexByPc.size > 1 && blockIndexByPc.size <= 32) {
           for (const [pcKey, tIdx] of blockIndexByPc) {
             emitLocalGet(w, L.lNextPc);
             w.i32Const(pcKey | 0);
@@ -2641,14 +2876,57 @@ function inlineHasWritePin(inline: NonNullable<CpuMmioProfile['inline']>): boole
   return false;
 }
 
+function findStaticRange(
+  space: CpuSpaceLayout,
+  addr: number,
+  width: 1 | 2 | 4 | 8,
+): CpuSpaceLayout['staticRanges'][number] | undefined {
+  const ranges = space.staticRanges;
+  for (let i = 0; i < ranges.length; i++) {
+    const r = ranges[i]!;
+    if (addr >= r.base && addr + width <= r.base + r.size) {
+      return r;
+    }
+  }
+  return undefined;
+}
+
+function findExactMmioProfile(
+  mmioProfiles: ReadonlyMap<number, CpuMmioProfile> | undefined,
+  spaceIndex: number,
+  addr: number,
+  width: 1 | 2 | 4 | 8,
+  isWrite: boolean,
+  sitePc?: number,
+): CpuMmioProfile | undefined {
+  if (mmioProfiles === undefined || mmioProfiles.size === 0 || width === 8) return undefined;
+  let fallback: CpuMmioProfile | undefined;
+  for (const prof of mmioProfiles.values()) {
+    if (
+      prof.spaceIndex === spaceIndex &&
+      prof.addr >>> 0 === addr >>> 0 &&
+      prof.width === width &&
+      prof.isWrite === isWrite &&
+      prof.inline !== undefined
+    ) {
+      if (sitePc !== undefined && prof.sitePc === sitePc) return prof;
+      fallback ??= prof;
+    }
+  }
+  return fallback;
+}
+
 function collectMatchingProfiles(
   mmioProfiles: ReadonlyMap<number, CpuMmioProfile> | undefined,
   spaceIndex: number,
   width: 1 | 2 | 4 | 8,
   isWrite: boolean,
+  sitePc?: number,
 ): readonly CpuMmioProfile[] {
   if (mmioProfiles === undefined || mmioProfiles.size === 0 || width === 8) return [];
-  const matches: CpuMmioProfile[] = [];
+  const siteMatches: CpuMmioProfile[] = [];
+  const genericMatches: CpuMmioProfile[] = [];
+  const seenAddr = new Set<number>();
   for (const prof of mmioProfiles.values()) {
     if (
       prof.spaceIndex === spaceIndex &&
@@ -2656,11 +2934,23 @@ function collectMatchingProfiles(
       prof.isWrite === isWrite &&
       prof.inline !== undefined
     ) {
-      matches.push(prof);
-      if (matches.length >= 4) break;
+      if (sitePc !== undefined && prof.sitePc === sitePc) {
+        siteMatches.push(prof);
+        seenAddr.add(prof.addr >>> 0);
+        if (siteMatches.length >= 4) return siteMatches;
+      } else {
+        genericMatches.push(prof);
+      }
     }
   }
-  return matches;
+  for (const prof of genericMatches) {
+    if (siteMatches.length >= 4) break;
+    const uAddr = prof.addr >>> 0;
+    if (seenAddr.has(uAddr)) continue;
+    seenAddr.add(uAddr);
+    siteMatches.push(prof);
+  }
+  return siteMatches;
 }
 
 function emitInlineMmioFragment(
@@ -2925,14 +3215,9 @@ function emitSpaceLoad(
   regLocals: ReadonlyMap<number, number>,
   flagLocals: ReadonlyMap<number, number>,
   mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
+  constAddr?: number,
+  sitePc?: number,
 ): void {
-  emitLocalGet(w, addrLoc);
-  if (space.addressMask !== 0xffff_ffff) {
-    w.i32Const(space.addressMask | 0);
-    w.u8(OP_I32_AND);
-  }
-  emitLocalSet(w, L.lTmpAddr);
-
   const emitRamLoad = (arenaOffExpr: () => void, staticOffset = 0) => {
     arenaOffExpr();
     if (width === 1) {
@@ -2964,6 +3249,94 @@ function emitSpaceLoad(
       if (bigEndian) emitSwap64(w, L);
     }
   };
+
+  const emitSlowRead = () => {
+    w.i32Const(space.index);
+    emitLocalGet(w, L.lTmpAddr);
+    if (width === 8) {
+      w.i32Const(cycleOff);
+      w.u8(OP_CALL);
+      w.u32(imports.mmioRead64);
+    } else {
+      w.i32Const(width);
+      w.i32Const(signed ? 1 : 0);
+      w.i32Const(cycleOff);
+      w.u8(OP_CALL);
+      w.u32(imports.mmioRead32);
+    }
+  };
+
+  if (constAddr !== undefined) {
+    if (space.directMode) {
+      emitRamLoad(() => w.i32Const(0), space.directArenaBase + constAddr);
+      emitLocalSet(w, dstLoc);
+      return;
+    }
+    const range = findStaticRange(space, constAddr, width);
+    if (range !== undefined) {
+      emitRamLoad(() => w.i32Const(0), range.arenaOffset + (constAddr - range.base));
+      emitLocalSet(w, dstLoc);
+      return;
+    }
+    w.i32Const(constAddr | 0);
+    emitLocalSet(w, L.lTmpAddr);
+    const exactProf = findExactMmioProfile(
+      mmioProfiles,
+      space.index,
+      constAddr,
+      width,
+      false,
+      sitePc,
+    );
+    if (exactProf !== undefined && width !== 8) {
+      emitInlineMmioFragment(
+        w,
+        layout,
+        core,
+        exactProf.inline!,
+        L.lTmpAddr,
+        undefined,
+        cycleOff,
+        insnCycles,
+        blockTotalCycles,
+        imports,
+        L,
+        alloc,
+        regLocals,
+        flagLocals,
+      );
+      emitLocalSet(w, dstLoc);
+      return;
+    }
+    // Compile-time Soft-TLB slot lookup for manually mapped / dynamically mapped pages
+    const staticTlbOff =
+      space.tlbOffset + (((constAddr >>> space.pageBits) & (space.tlbEntries - 1)) << 4);
+    const tagCheckMask = ~(space.pageSize - 1) | (width - 1) | 0;
+    w.i32Const(0);
+    w.i32Load(staticTlbOff + TLB_READ_TAG_OFF);
+    w.i32Const((constAddr & tagCheckMask) | 0);
+    w.u8(OP_I32_EQ);
+    w.u8(OP_IF);
+    w.u8(width === 8 ? VAL_I64 : VAL_I32);
+    emitRamLoad(() => {
+      w.i32Const(constAddr | 0);
+      w.i32Const(0);
+      w.i32Load(staticTlbOff + TLB_ARENA_DELTA_OFF);
+      w.u8(OP_I32_ADD);
+    });
+    w.u8(OP_ELSE);
+    emitSlowRead();
+    w.u8(OP_END);
+    emitLocalSet(w, dstLoc);
+    return;
+  }
+
+  emitLocalGet(w, addrLoc);
+  if (space.addressMask !== 0xffff_ffff) {
+    w.i32Const(space.addressMask | 0);
+    w.u8(OP_I32_AND);
+  }
+  emitLocalSet(w, L.lTmpAddr);
 
   if (space.directMode) {
     emitRamLoad(() => emitLocalGet(w, L.lTmpAddr), space.directArenaBase);
@@ -3000,22 +3373,7 @@ function emitSpaceLoad(
   });
   w.u8(OP_ELSE);
 
-  const icMatches = collectMatchingProfiles(mmioProfiles, space.index, width, false);
-  const emitSlowRead = () => {
-    w.i32Const(space.index);
-    emitLocalGet(w, L.lTmpAddr);
-    if (width === 8) {
-      w.i32Const(cycleOff);
-      w.u8(OP_CALL);
-      w.u32(imports.mmioRead64);
-    } else {
-      w.i32Const(width);
-      w.i32Const(signed ? 1 : 0);
-      w.i32Const(cycleOff);
-      w.u8(OP_CALL);
-      w.u32(imports.mmioRead32);
-    }
-  };
+  const icMatches = collectMatchingProfiles(mmioProfiles, space.index, width, false, sitePc);
   if (icMatches.length > 0 && width !== 8) {
     for (const prof of icMatches) {
       emitLocalGet(w, L.lTmpAddr);
@@ -3106,14 +3464,9 @@ function emitSpaceStore(
   regLocals: ReadonlyMap<number, number>,
   flagLocals: ReadonlyMap<number, number>,
   mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
+  constAddr?: number,
+  sitePc?: number,
 ): void {
-  emitLocalGet(w, addrLoc);
-  if (space.addressMask !== 0xffff_ffff) {
-    w.i32Const(space.addressMask | 0);
-    w.u8(OP_I32_AND);
-  }
-  emitLocalSet(w, L.lTmpAddr);
-
   const emitRamStore = (arenaOffExpr: () => void, staticOffset = 0) => {
     arenaOffExpr();
     if (width === 1) {
@@ -3146,13 +3499,7 @@ function emitSpaceStore(
     }
   };
 
-  if (space.directMode && space.directWritable && !space.directExecutable) {
-    emitRamStore(() => emitLocalGet(w, L.lTmpAddr), space.directArenaBase);
-    emitPeerReservationInvalidation(w, layout, core, space.index, L);
-    return;
-  }
-
-  if (space.directMode) {
+  const emitSlowWrite = () => {
     w.i32Const(space.index);
     emitLocalGet(w, L.lTmpAddr);
     if (width === 8) {
@@ -3167,6 +3514,111 @@ function emitSpaceStore(
       w.u8(OP_CALL);
       w.u32(imports.mmioWrite32);
     }
+  };
+
+  if (constAddr !== undefined) {
+    if (space.directMode) {
+      if (space.directWritable && !space.directExecutable) {
+        emitRamStore(() => w.i32Const(0), space.directArenaBase + constAddr);
+        if (layout.cores.length > 1) {
+          w.i32Const(constAddr | 0);
+          emitLocalSet(w, L.lTmpAddr);
+          emitPeerReservationInvalidation(w, layout, core, space.index, L);
+        }
+        return;
+      }
+      w.i32Const(constAddr | 0);
+      emitLocalSet(w, L.lTmpAddr);
+      emitSlowWrite();
+      emitPeerReservationInvalidation(w, layout, core, space.index, L);
+      return;
+    }
+
+    const range = findStaticRange(space, constAddr, width);
+    if (range !== undefined) {
+      if (range.writable && !range.executable) {
+        emitRamStore(() => w.i32Const(0), range.arenaOffset + (constAddr - range.base));
+        if (layout.cores.length > 1) {
+          w.i32Const(constAddr | 0);
+          emitLocalSet(w, L.lTmpAddr);
+          emitPeerReservationInvalidation(w, layout, core, space.index, L);
+        }
+        return;
+      }
+      w.i32Const(constAddr | 0);
+      emitLocalSet(w, L.lTmpAddr);
+      emitSlowWrite();
+      emitPeerReservationInvalidation(w, layout, core, space.index, L);
+      return;
+    }
+
+    w.i32Const(constAddr | 0);
+    emitLocalSet(w, L.lTmpAddr);
+    const exactProf = findExactMmioProfile(
+      mmioProfiles,
+      space.index,
+      constAddr,
+      width,
+      true,
+      sitePc,
+    );
+    if (exactProf !== undefined && width !== 8) {
+      emitInlineMmioFragment(
+        w,
+        layout,
+        core,
+        exactProf.inline!,
+        L.lTmpAddr,
+        valLoc,
+        cycleOff,
+        insnCycles,
+        blockTotalCycles,
+        imports,
+        L,
+        alloc,
+        regLocals,
+        flagLocals,
+      );
+      return;
+    }
+    // Compile-time Soft-TLB slot lookup for manually mapped / dynamically mapped pages
+    const staticTlbOff =
+      space.tlbOffset + (((constAddr >>> space.pageBits) & (space.tlbEntries - 1)) << 4);
+    const tagCheckMask = ~(space.pageSize - 1) | (width - 1) | 0;
+    w.i32Const(0);
+    w.i32Load(staticTlbOff + TLB_WRITE_TAG_OFF);
+    w.i32Const((constAddr & tagCheckMask) | 0);
+    w.u8(OP_I32_EQ);
+    w.u8(OP_IF);
+    w.u8(BLOCK_VOID);
+    emitRamStore(() => {
+      w.i32Const(constAddr | 0);
+      w.i32Const(0);
+      w.i32Load(staticTlbOff + TLB_ARENA_DELTA_OFF);
+      w.u8(OP_I32_ADD);
+    });
+    w.u8(OP_ELSE);
+    emitSlowWrite();
+    w.u8(OP_END);
+    emitPeerReservationInvalidation(w, layout, core, space.index, L);
+    return;
+  }
+
+  emitLocalGet(w, addrLoc);
+  if (space.addressMask !== 0xffff_ffff) {
+    w.i32Const(space.addressMask | 0);
+    w.u8(OP_I32_AND);
+  }
+  emitLocalSet(w, L.lTmpAddr);
+
+  if (space.directMode && space.directWritable && !space.directExecutable) {
+    emitRamStore(() => emitLocalGet(w, L.lTmpAddr), space.directArenaBase);
+    emitPeerReservationInvalidation(w, layout, core, space.index, L);
+    return;
+  }
+
+  if (space.directMode) {
+    emitSlowWrite();
     return;
   }
 
@@ -3199,23 +3651,7 @@ function emitSpaceStore(
   });
   w.u8(OP_ELSE);
 
-  const icMatches = collectMatchingProfiles(mmioProfiles, space.index, width, true);
-  const emitSlowWrite = () => {
-    w.i32Const(space.index);
-    emitLocalGet(w, L.lTmpAddr);
-    if (width === 8) {
-      emitLocalGet(w, valLoc);
-      w.i32Const(cycleOff);
-      w.u8(OP_CALL);
-      w.u32(imports.mmioWrite64);
-    } else {
-      w.i32Const(width);
-      emitLocalGet(w, valLoc);
-      w.i32Const(cycleOff);
-      w.u8(OP_CALL);
-      w.u32(imports.mmioWrite32);
-    }
-  };
+  const icMatches = collectMatchingProfiles(mmioProfiles, space.index, width, true, sitePc);
   if (icMatches.length > 0 && width !== 8) {
     for (const prof of icMatches) {
       emitLocalGet(w, L.lTmpAddr);

@@ -306,6 +306,18 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
             },
           }
         : {}),
+      ...(this.memRanges.length > 0
+        ? {
+            staticRanges: this.memRanges.map((r) => ({
+              base: r.base,
+              size: r.size,
+              memory: r.memory,
+              offset: r.offset,
+              writable: r.writable,
+              executable: r.executable,
+            })),
+          }
+        : {}),
     };
   }
 
@@ -683,6 +695,7 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
           spaceIndex: this.spaceLayout!.index,
           width,
           isWrite,
+          sitePc: host.pc >>> 0,
           inline: {
             tape: snap.tape,
             valKinds: snap.valKinds,

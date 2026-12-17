@@ -14,6 +14,7 @@ import {
   CPU_EXIT_TRAP,
   CPU_RUN_HALT,
   CPU_RUN_SLEEP,
+  CPU_WASM_TIER2_BUDGET_SYNC,
   CpuIrSessionBuilder,
   CpuWasmArtifactCache,
   PIN_CONNECTED_AND_LEVEL_OFF,
@@ -27,9 +28,11 @@ import {
   compileCpuBlocksToWasm,
   compileSynchronousFunction,
   computeCpuArenaLayout,
+  createCpuArenaViews,
+  createCpuTrampoline,
+  detectCpuWasmSyncBudget,
   instantiateCpuArtifact,
   optimizeCpuBlock,
-  createCpuArenaViews,
 } from '../dist/index.js';
 
 function createTestArena(layout) {
@@ -1101,4 +1104,180 @@ test('compileSynchronousFunction supports 0, 1, and 3 parameters with scalar ret
   });
   assert.ok(p3);
   assert.equal(p3.bind(host)([6, 7, 5]), 47);
+});
+
+test('M3: createCpuTrampoline chains modules via WebAssembly.Table, sync budget is 64KB, const staticRanges bypass TLB, and >4 MMIO-IC inline', () => {
+  assert.equal(detectCpuWasmSyncBudget(), CPU_WASM_TIER2_BUDGET_SYNC);
+  assert.equal(CPU_WASM_TIER2_BUDGET_SYNC, 65536);
+
+  const layout = computeCpuArenaLayout(
+    [
+      {
+        id: 'c0',
+        isaId: 'm3',
+        codeSpace: 'bus',
+        dataSpaces: { bus: 'bus' },
+        endianness: 'little',
+        registers: [
+          { name: 'pc', type: 'u32', initial: 0, role: 'pc' },
+          { name: 'r0', type: 'u32', initial: 0, role: 'gpr' },
+          { name: 'r1', type: 'u32', initial: 0, role: 'gpr' },
+        ],
+        flags: [],
+      },
+    ],
+    [
+      {
+        name: 'bus',
+        addressBits: 32,
+        pageBits: 12,
+        unmapped: 'zero',
+        staticRanges: [
+          {
+            base: 0x2000_0000,
+            size: 1024,
+            memory: 'sram',
+            offset: 0,
+            writable: true,
+            executable: false,
+          },
+        ],
+      },
+    ],
+    [{ name: 'sram', size: 1024 }],
+    ['PA0'],
+  );
+
+  const arena = createTestArena(layout);
+  const core = layout.cores[0];
+  const bus = layout.spaceByName.get('bus');
+  // Intentionally set Soft-TLB entries to INVALID so only staticRanges const bypass + MMIO-IC can work!
+  for (let i = 0; i < bus.tlbEntries; i++) {
+    const off = bus.tlbOffset + i * TLB_ENTRY_STRIDE;
+    arena.views.u32[(off + TLB_READ_TAG_OFF) >>> 2] = TLB_INVALID_TAG;
+    arena.views.u32[(off + TLB_WRITE_TAG_OFF) >>> 2] = TLB_INVALID_TAG;
+  }
+
+  // Build 6 distinct MMIO-IC profiles (const addresses 0x4000_0000 .. 0x4000_0014) -> ALL 6 must inline!
+  const profiles = new Map();
+  const s = new CpuIrSessionBuilder();
+  for (let idx = 0; idx < 6; idx++) {
+    const addr = 0x4000_0000 + idx * 4;
+    s.resetForBlock(layout, 0);
+    const av = s.constI32(addr);
+    const res = s.addI32(av, s.constI32(idx + 1));
+    const snap = s.snapshotInlineFragment();
+    profiles.set(idx, {
+      addr,
+      spaceIndex: bus.index,
+      width: 4,
+      isWrite: false,
+      sitePc: 0,
+      inline: {
+        tape: snap.tape,
+        valKinds: snap.valKinds,
+        f64Pool: snap.f64Pool,
+        addrValId: av.id,
+        dataValId: -1,
+        resultValId: res.id,
+      },
+    });
+  }
+
+  const session = new CpuIrSessionBuilder();
+  const code = new Uint8Array(64);
+  let slowMmioCalls = 0;
+
+  // Block A @ pc=0: writes r0 += 1, static-bypass SRAM[0x2000_0000] += 2, reads all 6 const MMIOs into r1, branches to pc=4
+  const blockA = optimizeCpuBlock(
+    layout,
+    buildCpuBlock(session, {
+      layout,
+      coreIndex: 0,
+      entryPc: 0,
+      code,
+      codeBase: 0,
+      codeLimit: 16,
+      maxInstructions: 1,
+      decodeInstruction(pc, _c, _b, ir) {
+        ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(1)));
+        const cur = ir.load('bus', 4, ir.constI32(0x2000_0000), false);
+        ir.store('bus', 4, ir.constI32(0x2000_0000), ir.addI32(cur, ir.constI32(2)));
+        let acc = ir.constI32(0);
+        for (let idx = 0; idx < 6; idx++) {
+          acc = ir.addI32(acc, ir.load('bus', 4, ir.constI32(0x4000_0000 + idx * 4), false));
+        }
+        ir.writeReg('r1', acc);
+        ir.branch(pc + 4);
+        return { size: 4, cycles: 1 };
+      },
+    }),
+  );
+
+  // Block B @ pc=4: branches back to pc=0; if r0 === 10 writes connected PA0 (PIN_FLUSH exit)
+  const blockB = optimizeCpuBlock(
+    layout,
+    buildCpuBlock(session, {
+      layout,
+      coreIndex: 0,
+      entryPc: 4,
+      code,
+      codeBase: 0,
+      codeLimit: 16,
+      maxInstructions: 1,
+      decodeInstruction(_pc, _c, _b, ir) {
+        ir.if(ir.eqI32(ir.readReg('r0'), ir.constI32(10)), () => {
+          ir.writePinDrive('PA0', ir.constI32(1), 50);
+        });
+        ir.branch(0);
+        return { size: 4, cycles: 1 };
+      },
+    }),
+  );
+
+  const artA = compileCpuBlocksToWasm(layout, 0, [blockA], 1, undefined, profiles);
+  const artB = compileCpuBlocksToWasm(layout, 0, [blockB], 1);
+  assert.ok(artA && artB);
+
+  const pinCalls = [];
+  const cb = noopCallbacks({
+    mmioRead32() {
+      slowMmioCalls++;
+      return 0;
+    },
+    writePinDrive(pinIdx, lvl) {
+      pinCalls.push({ pinIdx, lvl });
+    },
+  });
+  const instA = instantiateCpuArtifact(artA, arena.memory, cb);
+  const instB = instantiateCpuArtifact(artB, arena.memory, cb);
+
+  const table = new globalThis.WebAssembly.Table({ initial: 16, element: 'anyfunc' });
+  table.set(1, instA.rawRunFn);
+  table.set(2, instB.rawRunFn);
+  const trampoline = createCpuTrampoline(arena.memory, table);
+  assert.ok(trampoline);
+
+  // Populate per-core dispatchTable in Arena for pc=0 -> slot 1, pc=4 -> slot 2
+  const dt = core.dispatchTableOffset;
+  arena.views.u32[(dt + ((0 >>> 1) & 1023) * 8) >>> 2] = 0;
+  arena.views.i32[(dt + ((0 >>> 1) & 1023) * 8 + 4) >>> 2] = 1;
+  arena.views.u32[(dt + ((4 >>> 1) & 1023) * 8) >>> 2] = 4;
+  arena.views.i32[(dt + ((4 >>> 1) & 1023) * 8 + 4) >>> 2] = 2;
+
+  arena.views.i32[(layout.pinByName.get('PA0').arenaOffset + PIN_CONNECTED_AND_LEVEL_OFF) >>> 2] =
+    0x8000_0000 | 0;
+  initCoreArena(arena.views, layout, 0, 1000, 100);
+
+  const exit = trampoline.runChain(core.ccbOffset, dt, 1);
+  assert.equal(exit, CPU_EXIT_PIN_FLUSH);
+  assert.equal(
+    slowMmioCalls,
+    0,
+    'all 6 const MMIO reads and static SRAM must bypass slow callbacks',
+  );
+  assert.equal(arena.views.u32[core.regByName.get('r0').byteOffset >>> 2], 10);
+  assert.equal(arena.views.u32[layout.memoryByName.get('sram').arenaOffset >>> 2], 20);
+  assert.equal(pinCalls.length, 1);
+  assert.equal(arena.views.i32[(core.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2], 80);
 });

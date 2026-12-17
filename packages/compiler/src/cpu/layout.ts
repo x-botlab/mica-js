@@ -1,5 +1,7 @@
 import {
   CCB_STRIDE,
+  CPU_DISPATCH_ENTRIES,
+  CPU_DISPATCH_ENTRY_STRIDE,
   PIN_ENTRY_STRIDE,
   TLB_ENTRY_STRIDE,
   type CpuArenaLayout,
@@ -13,6 +15,7 @@ import {
   type CpuRegType,
   type CpuSpaceLayout,
   type CpuSpaceSpec,
+  type CpuStaticRangeLayout,
   type CpuValKind,
 } from './types.js';
 
@@ -199,6 +202,10 @@ export function computeCpuArenaLayout(
 
     const codeSpaceLayout = spaceByName; // resolved later once spaces finalized
     void codeSpaceLayout;
+    cursor = alignUp(cursor, 8);
+    const dispatchTableOffset = cursor;
+    cursor += CPU_DISPATCH_ENTRIES * CPU_DISPATCH_ENTRY_STRIDE;
+
     coreLayouts.push({
       index: coreIdx,
       id: spec.id,
@@ -207,6 +214,7 @@ export function computeCpuArenaLayout(
       spaceByAlias: new Map(),
       endianness: spec.endianness,
       ccbOffset,
+      dispatchTableOffset,
       pcRegIndex,
       registers: regLayouts as CpuRegLayout[],
       regByName,
@@ -293,6 +301,24 @@ export function computeCpuArenaLayout(
       directWritable = pre.spec.directSlice.writable;
       directExecutable = pre.spec.directSlice.executable;
     }
+    const staticRanges: CpuStaticRangeLayout[] = [];
+    if (pre.spec.staticRanges !== undefined) {
+      for (const r of pre.spec.staticRanges) {
+        const mem = memoryByName.get(r.memory);
+        if (mem === undefined) {
+          throw new Error(
+            `Static range in space "${pre.spec.name}" references unknown memory "${r.memory}"`,
+          );
+        }
+        staticRanges.push({
+          base: r.base >>> 0,
+          size: r.size >>> 0,
+          arenaOffset: mem.arenaOffset + r.offset,
+          writable: r.writable,
+          executable: r.executable,
+        });
+      }
+    }
     const layout: CpuSpaceLayout = {
       index: pre.index,
       name: pre.spec.name,
@@ -308,6 +334,7 @@ export function computeCpuArenaLayout(
       directWritable,
       directExecutable,
       unmappedFault: pre.spec.unmapped === 'fault',
+      staticRanges,
     };
     spaceLayouts.push(layout);
     spaceByName.set(layout.name, layout);
@@ -341,7 +368,7 @@ export function computeCpuArenaLayout(
     `p=${pageCount}`,
     ...coreLayouts.map(
       (c) =>
-        `c(${c.isaId},${c.endianness},${c.ccbOffset},${c.pcRegIndex},${c.codeSpaceIndex},` +
+        `c(${c.isaId},${c.endianness},${c.ccbOffset},${c.dispatchTableOffset},${c.pcRegIndex},${c.codeSpaceIndex},` +
         `ds=[${[...c.spaceByAlias.entries()]
           .map(([k, v]) => `${k}:${v.index}`)
           .sort()
@@ -351,7 +378,12 @@ export function computeCpuArenaLayout(
     ),
     ...spaceLayouts.map(
       (s) =>
-        `s(${s.addressBits},${s.pageBits},${s.tlbOffset},${s.tlbEntries},${s.directArenaBase},${s.directWritable ? 1 : 0},${s.unmappedFault ? 1 : 0})`,
+        `s(${s.addressBits},${s.pageBits},${s.tlbOffset},${s.tlbEntries},${s.directArenaBase},${s.directWritable ? 1 : 0},${s.unmappedFault ? 1 : 0},sr=[${s.staticRanges
+          .map(
+            (r) =>
+              `${r.base}:${r.size}:${r.arenaOffset}:${r.writable ? 1 : 0}:${r.executable ? 1 : 0}`,
+          )
+          .join(',')}])`,
     ),
     ...pinLayouts.map((p) => `pin(${p.arenaOffset})`),
   ];

@@ -9,6 +9,8 @@ import {
   CPU_ATTN_DEBUG,
   CPU_ATTN_PIN_FLUSH,
   CPU_ATTN_RESCHED,
+  CPU_DISPATCH_ENTRIES,
+  CPU_DISPATCH_MASK,
   CPU_EXIT_ATTENTION,
   CPU_EXIT_HALT,
   CPU_EXIT_PIN_FLUSH,
@@ -32,6 +34,7 @@ import {
   compileSynchronousFunction,
   computeCpuArenaLayout,
   createCpuArenaViews,
+  createCpuTrampoline,
   getWasmHostApi,
   instantiateCpuArtifact,
   optimizeCpuBlock,
@@ -44,9 +47,11 @@ import {
   type CpuRegLayout,
   type CpuRuntimeCallbacks,
   type CpuSpaceLayout,
+  type CpuTrampolineInstance,
   type SynchronousProgram,
   type SynchronousRunner,
   type WasmMemoryHandle,
+  type WasmTableHandle,
 } from '@mica-js/compiler';
 import {
   validateJitFunctions,
@@ -91,7 +96,7 @@ const compiledModelFnCache = new WeakMap<
 
 const TIER1_THRESHOLD = 8;
 const TIER2_THRESHOLD = 64;
-const MAX_TIER2_BLOCKS = 24;
+const MAX_TIER2_BLOCKS = 96;
 const INTERNAL_ATTENTION_MASK = CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED | CPU_ATTN_DEBUG;
 const HIGH_RAIL_NAMES = ['VDD', 'VCC', 'VDD1', 'VDDD', 'VDDP3', 'VDDA', 'VREF'];
 const LOW_RAIL_NAMES = ['VSS', 'GND', 'VSS1', 'VSSD', 'VSSP', 'VSSA'];
@@ -130,6 +135,10 @@ interface CompiledBlockEntry {
   tier1?: CpuCompiledInstance | undefined;
   tier2?: CpuCompiledInstance | undefined;
   tier2Attempted: boolean;
+  tier2MemberPcs?: readonly number[] | undefined;
+  dynamicTargets?: number[] | undefined;
+  tableSlot: number;
+  tableSlotVersion: number;
   compiledIcVersion: number;
 }
 
@@ -281,6 +290,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
   private readonly mmioProfiles = new Map<number, CpuMmioProfile>();
   private mmioProfileVersion = 0;
   private wasmCacheHits = 0;
+  private wasmTable: WasmTableHandle | undefined;
+  private trampoline: CpuTrampolineInstance | undefined;
+  private nextTableSlot = 1;
+  private dispatchTableVersion = 1;
 
   private activeBurstBlock: CompiledBlockEntry | undefined;
   private activeBurstStartPs = 0;
@@ -289,6 +302,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
   private activeBurstCycleOff = 0;
   private activeBurstHorizonPs = 0;
   private activeBurstExternalEffect = false;
+  private activeBurstInTrampoline = false;
   private pendingTrap: BoardTrapEvent | undefined;
   private callbacks!: CpuRuntimeCallbacks;
   private debugController: CpuDebugControllerImpl | undefined;
@@ -500,7 +514,54 @@ export class CpuCoreImpl implements ClockAttachedCore {
     }
     views.u32[(this.ccbOffset + CCB_PC_OFF) >>> 2] = this.readPc() >>> 0;
 
+    if (this.wasmAvailable) {
+      const wasmApi = getWasmHostApi();
+      if (wasmApi !== undefined) {
+        this.wasmTable = new wasmApi.Table({ initial: 256, element: 'anyfunc' });
+        this.trampoline = createCpuTrampoline(wasmMemory, this.wasmTable);
+      }
+    }
+    this.clearDispatchTable();
+
     this.callbacks = this.createCallbacks();
+  }
+
+  private clearDispatchTable(): void {
+    this.dispatchTableVersion++;
+    this.nextTableSlot = 1;
+    if (this.views === undefined || this.coreLayout === undefined) return;
+    const baseOff32 = this.coreLayout.dispatchTableOffset >>> 2;
+    const { u32, i32 } = this.views;
+    for (let i = 0; i < CPU_DISPATCH_ENTRIES; i++) {
+      const off32 = baseOff32 + i * 2;
+      u32[off32] = 0xffff_ffff;
+      i32[off32 + 1] = 0;
+    }
+  }
+
+  private registerDispatchSlot(entry: CompiledBlockEntry, inst: CpuCompiledInstance): number {
+    if (this.wasmTable === undefined || this.views === undefined || this.coreLayout === undefined) {
+      return 0;
+    }
+    let slot = entry.tableSlot;
+    if (slot <= 0 || entry.tableSlotVersion !== this.dispatchTableVersion) {
+      slot = this.nextTableSlot++;
+      if (slot >= 4096) {
+        this.clearDispatchTable();
+        slot = this.nextTableSlot++;
+      }
+      while (slot >= this.wasmTable.length) {
+        this.wasmTable.grow(256);
+      }
+      entry.tableSlot = slot;
+      entry.tableSlotVersion = this.dispatchTableVersion;
+    }
+    this.wasmTable.set(slot, inst.rawRunFn);
+    const idx = (entry.block.entryPc >>> 1) & CPU_DISPATCH_MASK;
+    const off32 = (this.coreLayout.dispatchTableOffset + idx * 8) >>> 2;
+    this.views.u32[off32] = entry.block.entryPc >>> 0;
+    this.views.i32[off32 + 1] = slot;
+    return slot;
   }
 
   updateCyclePsInArena(cyclePs: number): void {
@@ -674,6 +735,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     if (this.views !== undefined) this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = 0;
     this.setRunState('run');
     this.localTimePs = Math.max(this.localTimePs, this.runtime.board.time);
+    this.clearDispatchTable();
   }
 
   invalidateCodeRange(memoryName: string, startOffset?: number, size?: number): void {
@@ -681,9 +743,11 @@ export class CpuCoreImpl implements ClockAttachedCore {
       this.blockCache.clear();
       this.singleInsnCache.clear();
       this.fastDispatch.fill(undefined);
+      this.clearDispatchTable();
       return;
     }
     const endOffset = startOffset + size;
+    let deletedAny = false;
     const purgeMap = (cache: Map<number, CompiledBlockEntry>) => {
       for (const [pc, entry] of cache) {
         if (
@@ -693,6 +757,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
         ) {
           cache.delete(pc);
           this.fastDispatch[(pc >>> 1) & 1023] = undefined;
+          deletedAny = true;
         }
       }
     };
@@ -700,23 +765,37 @@ export class CpuCoreImpl implements ClockAttachedCore {
     purgeMap(this.singleInsnCache);
     // Any Tier-2 region whose member list touched the invalidated range must drop its artifact too.
     for (const entry of this.blockCache.values()) {
-      if (entry.tier2 !== undefined && entry.block.targets.some((t) => !this.blockCache.has(t))) {
-        entry.tier2 = undefined;
-        entry.tier2Attempted = false;
+      if (entry.tier2 !== undefined) {
+        const members = entry.tier2MemberPcs ?? entry.block.targets;
+        if (members.some((t) => !this.blockCache.has(t >>> 0))) {
+          entry.tier2 = undefined;
+          entry.tier2Attempted = false;
+          entry.tier2MemberPcs = undefined;
+          deletedAny = true;
+        }
       }
     }
+    if (deletedAny) this.clearDispatchTable();
   }
 
   invalidateBreakpointsOrDebug(): void {
     this.blockCache.clear();
     this.singleInsnCache.clear();
     this.fastDispatch.fill(undefined);
+    this.clearDispatchTable();
     this.tier0DebugLayout = undefined;
   }
 
   private resolveActiveInstructionPc(cycleOff: number): number {
-    const entry = this.activeBurstBlock;
+    let entry = this.activeBurstBlock;
     if (entry === undefined) return this.readPc();
+    if (this.views !== undefined) {
+      const activeHeadPc = this.views.u32[(this.ccbOffset + CCB_PC_OFF) >>> 2]! >>> 0;
+      if (activeHeadPc !== entry.block.entryPc) {
+        const chained = this.blockCache.get(activeHeadPc);
+        if (chained !== undefined) entry = chained;
+      }
+    }
     const list = entry.insnPcs;
     let resolved = entry.block.entryPc;
     for (let i = 0; i < list.length; i++) {
@@ -790,6 +869,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       onMmioICPromoted: (_pc: number, profile: CpuMmioProfile) => {
         for (const existing of this.mmioProfiles.values()) {
           if (
+            (existing.sitePc ?? -1) === (profile.sitePc ?? -1) &&
             existing.spaceIndex === profile.spaceIndex &&
             existing.addr >>> 0 === profile.addr >>> 0 &&
             existing.width === profile.width &&
@@ -799,6 +879,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
           }
         }
         this.mmioProfiles.set(this.mmioProfileVersion++, profile);
+        this.clearDispatchTable();
         this.activeBurstExternalEffect = true;
         this.flagReschedule();
       },
@@ -824,8 +905,14 @@ export class CpuCoreImpl implements ClockAttachedCore {
       cycleOff: number,
     ): { readonly prevTime: number; readonly prevCore: CpuCoreImpl | undefined } => {
       activeCycleOff = cycleOff;
-      this.activeBurstCycleOff = cycleOff;
-      const insnTime = this.activeBurstStartPs + cycleOff * this.activeBurstCyclePs;
+      const elapsedBeforeModule =
+        this.activeBurstInTrampoline && this.views !== undefined
+          ? this.activeBurstFullCycles -
+            this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!
+          : 0;
+      const totalCycleOff = elapsedBeforeModule + cycleOff;
+      this.activeBurstCycleOff = totalCycleOff;
+      const insnTime = this.activeBurstStartPs + totalCycleOff * this.activeBurstCyclePs;
       if (insnTime > board.time && runtime.boardCanExposeCpuTime(this, insnTime)) {
         (board as unknown as CpuSchedulerBoardHost).setBoardTimeFromCpu(insnTime);
       }
@@ -840,8 +927,13 @@ export class CpuCoreImpl implements ClockAttachedCore {
       mmioRead32: (spaceIdx, addr, width, signed, cycleOff) => {
         const space = runtime.spaces[spaceIdx]!;
         activeCycleOff = cycleOff;
-        this.activeBurstCycleOff = cycleOff;
-        const insnTime = this.activeBurstStartPs + cycleOff * this.activeBurstCyclePs;
+        const elapsedBeforeModule = this.activeBurstInTrampoline
+          ? this.activeBurstFullCycles -
+            this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!
+          : 0;
+        const totalCycleOff = elapsedBeforeModule + cycleOff;
+        this.activeBurstCycleOff = totalCycleOff;
+        const insnTime = this.activeBurstStartPs + totalCycleOff * this.activeBurstCyclePs;
         if (insnTime > board.time && runtime.boardCanExposeCpuTime(this, insnTime)) {
           (board as unknown as CpuSchedulerBoardHost).setBoardTimeFromCpu(insnTime);
         }
@@ -869,8 +961,13 @@ export class CpuCoreImpl implements ClockAttachedCore {
       mmioWrite32: (spaceIdx, addr, width, value, cycleOff) => {
         const space = runtime.spaces[spaceIdx]!;
         activeCycleOff = cycleOff;
-        this.activeBurstCycleOff = cycleOff;
-        const insnTime = this.activeBurstStartPs + cycleOff * this.activeBurstCyclePs;
+        const elapsedBeforeModule = this.activeBurstInTrampoline
+          ? this.activeBurstFullCycles -
+            this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!
+          : 0;
+        const totalCycleOff = elapsedBeforeModule + cycleOff;
+        this.activeBurstCycleOff = totalCycleOff;
+        const insnTime = this.activeBurstStartPs + totalCycleOff * this.activeBurstCyclePs;
         if (insnTime > board.time && runtime.boardCanExposeCpuTime(this, insnTime)) {
           (board as unknown as CpuSchedulerBoardHost).setBoardTimeFromCpu(insnTime);
         }
@@ -929,7 +1026,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
                 pc,
                 time: Math.min(
                   board.executionEnd,
-                  this.activeBurstStartPs + cycleOff * this.activeBurstCyclePs,
+                  this.activeBurstStartPs + this.activeBurstCycleOff * this.activeBurstCyclePs,
                 ),
                 detail: filterName,
               };
@@ -1038,6 +1135,8 @@ export class CpuCoreImpl implements ClockAttachedCore {
       writesPins: parsePinWrites(optBlock),
       execCount: 0,
       tier2Attempted: false,
+      tableSlot: 0,
+      tableSlotVersion: 0,
       compiledIcVersion: -1,
     };
 
@@ -1056,31 +1155,55 @@ export class CpuCoreImpl implements ClockAttachedCore {
 
   private tryBuildTier2Region(head: CompiledBlockEntry): CpuCompiledInstance | undefined {
     const region: CpuBlock[] = [head.block];
-    const visited = new Set<number>([head.block.entryPc]);
-    const queue: number[] = [...head.block.targets];
+    const visited = new Set<number>([head.block.entryPc >>> 0]);
+    const frontier = new Set<number>();
 
-    while (queue.length > 0 && region.length < MAX_TIER2_BLOCKS) {
-      const targetPc = queue.shift()! >>> 0;
-      if (visited.has(targetPc)) continue;
-      const candidate = this.blockCache.get(targetPc);
-      if (candidate === undefined || candidate.execCount < 4) continue;
-      visited.add(targetPc);
-      region.push(candidate.block);
-      for (const next of candidate.block.targets) {
-        if (!visited.has(next >>> 0)) queue.push(next >>> 0);
+    const enqueueTargets = (entry: CompiledBlockEntry) => {
+      for (const next of entry.block.targets) {
+        const u = next >>> 0;
+        if (!visited.has(u)) frontier.add(u);
       }
+      if (entry.dynamicTargets !== undefined) {
+        for (const dyn of entry.dynamicTargets) {
+          const u = dyn >>> 0;
+          if (!visited.has(u)) frontier.add(u);
+        }
+      }
+    };
+    enqueueTargets(head);
+
+    // PGO-guided greedy expansion: always pull the hottest connected candidate block first
+    while (frontier.size > 0 && region.length < MAX_TIER2_BLOCKS) {
+      let bestPc = -1;
+      let bestEntry: CompiledBlockEntry | undefined;
+      let bestCount = 1; // minimum execCount >= 2
+      for (const candidatePc of frontier) {
+        const candidate = this.blockCache.get(candidatePc);
+        if (candidate !== undefined && candidate.execCount > bestCount) {
+          bestCount = candidate.execCount;
+          bestPc = candidatePc;
+          bestEntry = candidate;
+        }
+      }
+      if (bestEntry === undefined) break;
+      frontier.delete(bestPc);
+      if (visited.has(bestPc)) continue;
+      visited.add(bestPc);
+      region.push(bestEntry.block);
+      enqueueTargets(bestEntry);
     }
 
     if (region.length < 2) return undefined;
 
-    // Shrink by half until within CPU_WASM_MODULE_BUDGET (3840 bytes)
+    // Shrink by half until within current JS host's Tier-2 synchronous Wasm budget
     let count = region.length;
     while (count >= 2) {
+      const slice = region.slice(0, count);
       const beforeHits = SHARED_WASM_CACHE.stats().moduleCacheHits;
       const art = compileCpuBlocksToWasm(
         this.layout,
         this.index,
-        region.slice(0, count),
+        slice,
         2,
         SHARED_WASM_CACHE,
         this.mmioProfiles,
@@ -1089,6 +1212,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
         this.wasmCacheHits++;
       }
       if (art !== undefined) {
+        head.tier2MemberPcs = slice.map((b) => b.entryPc >>> 0);
         return instantiateCpuArtifact(art, this.wasmMemory, this.callbacks);
       }
       count = Math.floor(count / 2);
@@ -1350,8 +1474,18 @@ export class CpuCoreImpl implements ClockAttachedCore {
         }
       }
 
-      if (entry.readsPins.length !== 0 || entry.writesPins || this.mmioProfiles.size !== 0) {
-        this.runtime.syncPinsBeforeBurst(entry.readsPins);
+      if (
+        entry.readsPins.length !== 0 ||
+        entry.writesPins ||
+        this.mmioProfiles.size !== 0 ||
+        (this.trampoline !== undefined && this.runtime.promotedPinIndices.length !== 0)
+      ) {
+        const pinList =
+          this.trampoline !== undefined &&
+          this.runtime.promotedPinIndices.length > entry.readsPins.length
+            ? this.runtime.promotedPinIndices
+            : entry.readsPins;
+        this.runtime.syncPinsBeforeBurst(pinList);
       }
       entry.execCount++;
 
@@ -1362,12 +1496,17 @@ export class CpuCoreImpl implements ClockAttachedCore {
           entry.tier1 = undefined;
           entry.tier2 = undefined;
           entry.tier2Attempted = false;
+          entry.tier2MemberPcs = undefined;
+          entry.tableSlot = 0;
         }
         if (!partialStep && entry.execCount >= TIER2_THRESHOLD) {
           if (!entry.tier2Attempted) {
             entry.tier2Attempted = true;
             entry.tier2 = this.tryBuildTier2Region(entry);
             entry.compiledIcVersion = this.mmioProfileVersion;
+            if (entry.tier2 !== undefined) {
+              this.registerDispatchSlot(entry, entry.tier2);
+            }
           }
           compiled = entry.tier2;
         }
@@ -1391,6 +1530,22 @@ export class CpuCoreImpl implements ClockAttachedCore {
             }
           }
           compiled = entry.tier1;
+          if (
+            !partialStep &&
+            compiled !== undefined &&
+            entry.tier2Attempted &&
+            entry.tier2 === undefined
+          ) {
+            if (entry.tableSlot <= 0 || entry.tableSlotVersion !== this.dispatchTableVersion) {
+              this.registerDispatchSlot(entry, compiled);
+            }
+          }
+        } else if (
+          !partialStep &&
+          compiled !== undefined &&
+          (entry.tableSlot <= 0 || entry.tableSlotVersion !== this.dispatchTableVersion)
+        ) {
+          this.registerDispatchSlot(entry, compiled);
         }
       }
 
@@ -1408,7 +1563,21 @@ export class CpuCoreImpl implements ClockAttachedCore {
 
       let exitReason: number;
       try {
-        if (compiled !== undefined) {
+        if (
+          !partialStep &&
+          !this.debugState.active &&
+          this.trampoline !== undefined &&
+          entry.tableSlot > 0 &&
+          entry.tableSlotVersion === this.dispatchTableVersion &&
+          compiled !== undefined
+        ) {
+          this.activeBurstInTrampoline = true;
+          exitReason = this.trampoline.runChain(
+            ccb,
+            this.coreLayout.dispatchTableOffset,
+            entry.tableSlot,
+          );
+        } else if (compiled !== undefined) {
           exitReason = compiled.run();
         } else {
           exitReason = SHARED_TIER0.runBlock(
@@ -1421,6 +1590,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
           );
         }
       } finally {
+        this.activeBurstInTrampoline = false;
         this.activeBurstBlock = undefined;
         this.activeBurstCycleOff = 0;
         this.activeBurstHorizonPs = 0;
@@ -1430,6 +1600,19 @@ export class CpuCoreImpl implements ClockAttachedCore {
       const consumed = Math.max(0, fullCycles - remCycles);
       this.localTimePs = startPs + consumed * cyclePs;
       this.attentionMask = views.u32[ccbAttnOff32]!;
+
+      if (
+        entry.block.hasDynamicJump &&
+        !partialStep &&
+        exitReason === CPU_EXIT_QUANTUM_END &&
+        this.runState === 'run'
+      ) {
+        const nextPc = this.readPc();
+        entry.dynamicTargets ??= [];
+        if (entry.dynamicTargets.length < 4 && !entry.dynamicTargets.includes(nextPc)) {
+          entry.dynamicTargets.push(nextPc);
+        }
+      }
 
       if (exitReason === CPU_EXIT_SLEEP) this.runState = 'sleep';
       else if (exitReason === CPU_EXIT_HALT) this.runState = 'halt';
@@ -1494,6 +1677,8 @@ export class CpuInstanceRuntime {
   private readonly boundStateCleanups: (() => void)[] = [];
   private readonly modelRunnerGroups: (() => void)[] = [];
   private stateResourceRegistered = false;
+  readonly promotedPinIndices: number[] = [];
+  private readonly promotedPinSet = new Set<number>();
 
   constructor(
     readonly instance: Instance,
@@ -2120,6 +2305,10 @@ export class CpuInstanceRuntime {
 
   ensurePinsPromoted(pinIndices: readonly number[]): void {
     for (const idx of pinIndices) {
+      if (!this.promotedPinSet.has(idx)) {
+        this.promotedPinSet.add(idx);
+        this.promotedPinIndices.push(idx);
+      }
       const binding = this.pinBindings[idx];
       if (binding === undefined) continue;
       if (this.board.deadElectricalSlots[binding.electricalSlot] !== 0) {
