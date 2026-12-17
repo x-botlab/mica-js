@@ -25,4 +25,5 @@ export { memGvnPass } from './mem-gvn.js';
 export { dcePass } from './dce.js';
 export { compactPass } from './compact.js';
 export { loopFoldPass, recognizeLoopFold } from './loop-fold.js';
+export { recognizeSimdLoop } from './loop-simd.js';
 export { verifyCpuBlock } from './verify.js';

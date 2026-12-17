@@ -6,6 +6,8 @@ export * from './optimize.js';
 export * from './tier0.js';
 export * from './wasm-compiler.js';
 export {
+  detectWasmSimdSupport,
+  detectWasmTailCallSupport,
   getWasmHostApi,
   type WasmMemoryHandle,
   type WasmTableHandle,

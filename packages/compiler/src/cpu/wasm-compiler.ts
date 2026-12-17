@@ -148,12 +148,14 @@ import {
   type ValType,
 } from '../direct-jit/wasm/encode.js';
 import {
+  detectWasmSimdSupport,
   getWasmHostApi,
   type WasmInstanceHandle,
   type WasmMemoryHandle,
   type WasmModuleHandle,
   type WasmTableHandle,
 } from '../direct-jit/wasm/layout.js';
+import { emitSimdLoopPrologue } from './wasm-simd.js';
 import {
   IR_STRIDE,
   CpuOp,
@@ -1250,6 +1252,17 @@ function analyzePromotedSlots(
       touchedRegs.add(block.loopFold.cntRegIndex);
     } else if (block.loopFold?.kind === 'mem_affine' && block.loopFold.addrMode !== 'const') {
       touchedRegs.add(block.loopFold.addrRegIndex);
+    } else if (block.loopFold?.kind === 'simd') {
+      const sf = block.loopFold;
+      touchedRegs.add(sf.cntRegIndex);
+      if (sf.cntLimitRegIndex >= 0) touchedRegs.add(sf.cntLimitRegIndex);
+      for (const ind of sf.inductions) touchedRegs.add(ind.regIndex);
+      for (const red of sf.reductions) touchedRegs.add(red.regIndex);
+      for (const inv of sf.invariantRegs) touchedRegs.add(inv.regIndex);
+      for (const acc of sf.memAccesses) {
+        if (acc.baseRegIndex >= 0) touchedRegs.add(acc.baseRegIndex);
+        if (acc.idxRegIndex >= 0) touchedRegs.add(acc.idxRegIndex);
+      }
     }
   }
 
@@ -1325,7 +1338,9 @@ function hashLoopFold(h: number, fold: CpuLoopFoldPlan | undefined): number {
           ? 3
           : fold.kind === 'mem_affine'
             ? 4
-            : 5,
+            : fold.kind === 'memcopy'
+              ? 5
+              : 6,
   );
   h = fnvMixU32(h, fold.loopCycles);
   if (fold.kind === 'affine') {
@@ -1373,6 +1388,27 @@ function hashLoopFold(h: number, fold: CpuLoopFoldPlan | undefined): number {
     h = fnvMixU32(h, fold.step);
     h = fnvMixU32(h, fold.limit);
     h = fnvMixU32(h, fold.mask);
+  } else if (fold.kind === 'simd') {
+    h = fnvMixU32(h, fold.lanes);
+    h = fnvMixU32(
+      h,
+      fold.laneMode === 'i8x16'
+        ? 1
+        : fold.laneMode === 'i16x8'
+          ? 2
+          : fold.laneMode === 'i16x8_dot'
+            ? 3
+            : 4,
+    );
+    h = fnvMixU32(h, fold.cntRegIndex);
+    h = fnvMixU32(h, fold.cntStep);
+    h = fnvMixU32(h, fold.cntLimit);
+    h = fnvMixU32(h, fold.cntLimitRegIndex);
+    h = fnvMixU32(h, fold.cntMask);
+    h = fnvMixU32(h, condOpHashCode(fold.cntCondOp));
+    h = fnvMixU32(h, fold.inductions.length);
+    h = fnvMixU32(h, fold.reductions.length);
+    h = fnvMixU32(h, fold.memAccesses.length);
   }
   return h;
 }
@@ -3990,19 +4026,32 @@ function emitBlockBody(
   const ccb = core.ccbOffset;
   const flagPlan = regionLiveness?.blockPlans[_blockIdx];
 
-  // 1. Optional closed-form loop fold prologue
+  // 1. Optional closed-form loop fold / Auto-SIMD prologue
   if (block.loopFold !== undefined) {
-    emitLoopFoldPrologue(
-      w,
-      layout,
-      core,
-      block.loopFold,
-      block.instructionCount,
-      regLocals,
-      aliasRootLocals,
-      imports,
-      L,
-    );
+    if (block.loopFold.kind === 'simd') {
+      if (detectWasmSimdSupport()) {
+        emitSimdLoopPrologue(w, layout, core, block, block.loopFold, {
+          allocLocal: (t) => alloc.alloc(t),
+          emitReadReg: (r) => emitReadPromotedOrArenaReg(w, core, r, regLocals, aliasRootLocals),
+          emitWriteReg: (r, emitVal) =>
+            emitWritePromotedOrArenaReg(w, core, r, regLocals, aliasRootLocals, emitVal),
+          lCyclesLeft: L.lCyclesLeft,
+          lInsnCount: L.lInsnCount,
+        });
+      }
+    } else {
+      emitLoopFoldPrologue(
+        w,
+        layout,
+        core,
+        block.loopFold,
+        block.instructionCount,
+        regLocals,
+        aliasRootLocals,
+        imports,
+        L,
+      );
+    }
   }
 
   // 2. Quantum check: if (cyclesLeft < block.totalCycles) exit(QUANTUM_END)
@@ -5864,7 +5913,7 @@ function emitLoopFoldPrologue(
   w: ByteWriter,
   layout: CpuArenaLayout,
   core: CpuCoreLayout,
-  fold: CpuLoopFoldPlan,
+  fold: Exclude<CpuLoopFoldPlan, { readonly kind: 'simd' }>,
   insnCount: number,
   regLocals: ReadonlyMap<number, number>,
   aliasRootLocals: ReadonlyMap<number, number>,

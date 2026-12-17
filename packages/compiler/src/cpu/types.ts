@@ -512,7 +512,62 @@ export type CpuLoopFoldPlan =
       readonly limit: number;
       readonly mask: number;
       readonly loopCycles: number;
-    };
+    }
+  | CpuSimdLoopPlan;
+
+export interface CpuSimdInduction {
+  readonly regIndex: number;
+  readonly step: number;
+  readonly mask: number;
+}
+
+export interface CpuSimdReduction {
+  readonly regIndex: number;
+  readonly op: 'add' | 'or' | 'xor';
+  readonly deltaValId: number;
+}
+
+export interface CpuSimdMemAccess {
+  readonly opIdx: number;
+  readonly isStore: boolean;
+  readonly spaceIndex: number;
+  readonly width: 1 | 2 | 4;
+  readonly signed: boolean;
+  /** Pointer base register (induction or loop-invariant), or -1 if purely constant/index. */
+  readonly baseRegIndex: number;
+  /** Optional index register (induction or loop-invariant), or -1 if unused. */
+  readonly idxRegIndex: number;
+  readonly idxScale: number;
+  /** Per-iteration byte stride: must equal width (unit forward stride) or 0 (invariant load). */
+  readonly byteStride: number;
+  /** Signed constant byte offset relative to base + idx * idxScale. */
+  readonly constOffset: number;
+  /** SSA value ID produced (LOAD) or consumed (STORE). */
+  readonly valId: number;
+}
+
+export interface CpuSimdInvariantRegGuard {
+  readonly regIndex: number;
+  readonly maxUnsigned?: number | undefined;
+}
+
+export interface CpuSimdLoopPlan {
+  readonly kind: 'simd';
+  readonly lanes: 4 | 8 | 16;
+  readonly laneMode: 'i8x16' | 'i16x8' | 'i16x8_dot' | 'i32x4';
+  readonly cntRegIndex: number;
+  readonly cntStep: number;
+  readonly cntLimit: number;
+  readonly cntLimitRegIndex: number;
+  readonly cntMask: number;
+  readonly cntCondOp: CpuAffineCondOp;
+  readonly inductions: readonly CpuSimdInduction[];
+  readonly reductions: readonly CpuSimdReduction[];
+  readonly memAccesses: readonly CpuSimdMemAccess[];
+  readonly invariantRegs: readonly CpuSimdInvariantRegGuard[];
+  readonly bodyOps: readonly number[];
+  readonly loopCycles: number;
+}
 
 export interface CpuBlock {
   readonly coreIndex: number;
