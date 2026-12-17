@@ -1,4 +1,4 @@
-import type { DeclarationIR, RegionIR } from '@mica-js/device-model';
+import type { DeclarationIR, RegionIR, ValueRegionIR } from '@mica-js/device-model';
 import type { WasmModuleHandle } from './layout.js';
 
 /**
@@ -105,6 +105,7 @@ export interface WasmBridgeReactionSpec {
   readonly mcuPinIdx: number;
   readonly targetIdx: number;
   readonly body: RegionIR;
+  readonly captures?: readonly ValueRegionIR[] | undefined;
   readonly pinSources: ReadonlyMap<string, WasmBridgePinSource>;
 }
 

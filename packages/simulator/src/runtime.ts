@@ -1912,6 +1912,15 @@ class BoardRuntime implements Board {
             const rf = fast.frame;
             rf.previous = previous;
             rf.current = preVal;
+            if (fast.captures !== undefined) {
+              const out = rf.captures;
+              out.length = fast.captures.length;
+              for (let c = 0; c < fast.captures.length; c++) {
+                const capSpec = fast.captures[c]!;
+                out[c] =
+                  capSpec.kind === 'pinLevel' ? capSpec.pin.sample.level : capSpec.pin.sample;
+              }
+            }
             this.inFusedSettle = true;
             try {
               this.current = fast.targetInstance;
@@ -1919,11 +1928,13 @@ class BoardRuntime implements Board {
             } catch (cause) {
               rf.previous = undefined;
               rf.current = undefined;
+              rf.captures.length = 0;
               this.inFusedSettle = false;
               throw cause;
             }
             rf.previous = undefined;
             rf.current = undefined;
+            rf.captures.length = 0;
             this.inFusedSettle = false;
             this.current = prevCurrent;
             if (this.pendingFusedLength !== 0) {
@@ -1968,6 +1979,15 @@ class BoardRuntime implements Board {
                 const rf = fast.frame;
                 rf.previous = previous;
                 rf.current = current;
+                if (fast.captures !== undefined) {
+                  const out = rf.captures;
+                  out.length = fast.captures.length;
+                  for (let c = 0; c < fast.captures.length; c++) {
+                    const capSpec = fast.captures[c]!;
+                    out[c] =
+                      capSpec.kind === 'pinLevel' ? capSpec.pin.sample.level : capSpec.pin.sample;
+                  }
+                }
                 this.inFusedSettle = true;
                 try {
                   this.current = fast.targetInstance;
@@ -1975,11 +1995,13 @@ class BoardRuntime implements Board {
                 } catch (cause) {
                   rf.previous = undefined;
                   rf.current = undefined;
+                  rf.captures.length = 0;
                   this.inFusedSettle = false;
                   throw cause;
                 }
                 rf.previous = undefined;
                 rf.current = undefined;
+                rf.captures.length = 0;
                 this.inFusedSettle = false;
                 this.current = prevCurrent;
                 if (this.pendingFusedLength !== 0) {

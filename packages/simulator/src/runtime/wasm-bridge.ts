@@ -1,4 +1,4 @@
-import type { DeclarationIR, RegionIR } from '@mica-js/device-model';
+import type { DeclarationIR, RegionIR, ValueRegionIR } from '@mica-js/device-model';
 import {
   BRIDGE_ERR_INVALID_BOOL,
   BRIDGE_ERR_INVALID_INT,
@@ -177,6 +177,7 @@ function collectReferencedPinNames(
   body: RegionIR,
   functions: ReadonlyMap<string, Extract<DeclarationIR, { kind: 'function' }>>,
   derived: ReadonlyMap<string, Extract<DeclarationIR, { kind: 'derived' }>>,
+  captures?: readonly ValueRegionIR[],
 ): Set<string> | undefined {
   const pins = new Set<string>();
   const visitedFns = new Set<string>();
@@ -207,6 +208,9 @@ function collectReferencedPinNames(
     });
   };
 
+  if (captures !== undefined) {
+    for (const cap of captures) visitRegion(cap.body);
+  }
   visitRegion(body);
   return unknownPin ? undefined : pins;
 }
@@ -335,6 +339,7 @@ export function createBoardWasmBridge(
     readonly mcuPinIdx: number;
     readonly targetIdx: number;
     readonly body: RegionIR;
+    readonly captures: readonly ValueRegionIR[];
     readonly fastReaction: FusedFastReaction;
   }
   const reactionCandidates: ReactionCandidate[] = [];
@@ -445,6 +450,7 @@ export function createBoardWasmBridge(
         mcuPinIdx: i,
         targetIdx,
         body: fast!.reaction.declaration.body,
+        captures: fast!.reaction.declaration.captures.map((c) => c.value),
         fastReaction: fast!,
       });
     }
@@ -509,7 +515,12 @@ export function createBoardWasmBridge(
 
   for (const cand of reactionCandidates) {
     const draft = targetDrafts[cand.targetIdx]!;
-    const refPinNames = collectReferencedPinNames(cand.body, draft.functions, draft.derived);
+    const refPinNames = collectReferencedPinNames(
+      cand.body,
+      draft.functions,
+      draft.derived,
+      cand.captures,
+    );
     if (refPinNames === undefined) continue;
 
     const pinSources = new Map<string, WasmBridgePinSource>();
@@ -556,6 +567,7 @@ export function createBoardWasmBridge(
       mcuPinIdx: cand.mcuPinIdx,
       targetIdx: cand.targetIdx,
       body: cand.body,
+      ...(cand.captures.length > 0 ? { captures: cand.captures } : {}),
       pinSources,
     });
   }

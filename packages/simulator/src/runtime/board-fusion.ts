@@ -81,6 +81,10 @@ export type FusedSyncTarget =
       }[];
     };
 
+export type FusedFastCapture =
+  | { readonly kind: 'pinLevel'; readonly pin: ElectricalPin }
+  | { readonly kind: 'pinSample'; readonly pin: ElectricalPin };
+
 export interface FusedFastReaction {
   readonly reaction: Reaction;
   readonly pin0: ElectricalPin;
@@ -94,6 +98,7 @@ export interface FusedFastReaction {
   readonly runReaction: (reaction?: ReactionFrame) => unknown;
   readonly targetInstance: Instance;
   readonly frame: { previous: unknown; current: unknown; readonly captures: unknown[] };
+  readonly captures?: readonly FusedFastCapture[] | undefined;
 }
 
 export interface FusedNetSyncPlan {
@@ -908,6 +913,7 @@ function isEffectFreePrefixOp(op: OperationIR): boolean {
   switch (op.kind) {
     case 'constant':
     case 'reactionValue':
+    case 'reactionCapture':
     case 'parameter':
     case 'unary':
     case 'binary':
@@ -973,12 +979,13 @@ function isPinLevelValue(value: unknown): value is PinLevel {
 function evalPurePrefix(
   ops: readonly OperationIR[],
   parentEnv?: ReadonlyMap<number, GuardExpr>,
+  captureExprs?: readonly (GuardExpr | undefined)[],
 ): { env: Map<number, GuardExpr>; safe: boolean; yieldValue: GuardExpr | undefined } {
   const env = new Map<number, GuardExpr>(parentEnv);
   let safe = true;
   let yieldValue: GuardExpr | undefined;
   for (const op of ops) {
-    if (op.kind === 'yield') {
+    if (op.kind === 'yield' || op.kind === 'returnValue') {
       yieldValue = env.get(op.value);
       continue;
     }
@@ -992,6 +999,11 @@ function evalPurePrefix(
       case 'reactionValue':
         env.set(op.result, { kind: 'binding', binding: op.binding });
         break;
+      case 'reactionCapture': {
+        const ce = captureExprs?.[op.index];
+        if (ce !== undefined) env.set(op.result, ce);
+        break;
+      }
       case 'readSample':
         if (op.pin.kind === 'pin') {
           env.set(op.result, { kind: 'sample', pinName: op.pin.name });
@@ -1050,7 +1062,7 @@ function evalPurePrefix(
       case 'or': {
         const leftSafe = safe;
         const left = env.get(op.left);
-        const sub = evalPurePrefix(op.right.body.operations, env);
+        const sub = evalPurePrefix(op.right.body.operations, env, captureExprs);
         if (!sub.safe) safe = false;
         env.set(op.result, {
           kind: 'logic',
@@ -1193,10 +1205,58 @@ function collectPinLevelConstraints(
   }
 }
 
+function analyzeFastReactionCaptures(
+  declaration: Extract<DeclarationIR, { kind: 'reaction' }>,
+  instance: Instance,
+): readonly FusedFastCapture[] | undefined {
+  if (declaration.captures.length === 0) return [];
+  const out: FusedFastCapture[] = [];
+  for (const cap of declaration.captures) {
+    const ops = cap.value.body.operations;
+    if (
+      ops.length === 2 &&
+      ops[0]!.kind === 'readSample' &&
+      ops[0]!.pin.kind === 'pin' &&
+      (ops[1]!.kind === 'yield' || ops[1]!.kind === 'returnValue') &&
+      ops[1]!.value === ops[0]!.result
+    ) {
+      const pin = instance.pins.get(ops[0]!.pin.name);
+      if (pin === undefined) return undefined;
+      out.push({ kind: 'pinSample', pin });
+      continue;
+    }
+    if (
+      ops.length === 3 &&
+      ops[0]!.kind === 'readSample' &&
+      ops[0]!.pin.kind === 'pin' &&
+      ops[1]!.kind === 'field' &&
+      ops[1]!.field === 'level' &&
+      ops[1]!.value === ops[0]!.result &&
+      (ops[2]!.kind === 'yield' || ops[2]!.kind === 'returnValue') &&
+      ops[2]!.value === ops[1]!.result
+    ) {
+      const pin = instance.pins.get(ops[0]!.pin.name);
+      if (pin === undefined) return undefined;
+      out.push({ kind: 'pinLevel', pin });
+      continue;
+    }
+    return undefined;
+  }
+  return out;
+}
+
 function scanLeadingGuardIf(
   declaration: Extract<DeclarationIR, { kind: 'reaction' }>,
 ): { cond: GuardExpr; runWhenTruthy: boolean } | undefined {
-  if (declaration.captures.length !== 0) return undefined;
+  let captureExprs: (GuardExpr | undefined)[] | undefined;
+  if (declaration.captures.length !== 0) {
+    captureExprs = [];
+    for (const cap of declaration.captures) {
+      const sub = evalPurePrefix(cap.value.body.operations);
+      if (!sub.safe) return undefined;
+      captureExprs.push(sub.yieldValue);
+    }
+  }
   const ops = declaration.body.operations;
   const prefix: OperationIR[] = [];
   let ifIndex = -1;
@@ -1213,7 +1273,7 @@ function scanLeadingGuardIf(
   const ifOp = ops[ifIndex] as Extract<OperationIR, { kind: 'if' }>;
   if (ifOp.no !== undefined && ifOp.no.operations.length !== 0) return undefined;
 
-  const { env } = evalPurePrefix(prefix);
+  const { env } = evalPurePrefix(prefix, undefined, captureExprs);
   const cond = env.get(ifOp.condition);
   if (cond === undefined) return undefined;
 
@@ -1340,12 +1400,19 @@ export function buildSyncPropagationPlan(
     Instance,
     ReadonlyMap<string, Extract<DeclarationIR, { kind: 'function' }>>
   >();
+  const derivedByInstance = new Map<
+    Instance,
+    ReadonlyMap<string, Extract<DeclarationIR, { kind: 'derived' }>>
+  >();
   for (const instance of instances) {
     const fns = new Map<string, Extract<DeclarationIR, { kind: 'function' }>>();
+    const derivs = new Map<string, Extract<DeclarationIR, { kind: 'derived' }>>();
     for (const decl of instance.entry.model.declarations) {
       if (decl.kind === 'function') fns.set(decl.name, decl);
+      else if (decl.kind === 'derived') derivs.set(decl.name, decl);
     }
     functionsByInstance.set(instance, fns);
+    derivedByInstance.set(instance, derivs);
   }
 
   interface CandidateInfo {
@@ -1474,11 +1541,19 @@ export function buildSyncPropagationPlan(
     for (const reaction of reactionsToScan) {
       const instance = reaction.instance;
       const fns = functionsByInstance.get(instance)!;
+      const derivs = derivedByInstance.get(instance)!;
       const visitedFns = new Set<string>();
+      const visitedDerivs = new Set<string>();
       const scanWithCalls = (region: RegionIR): void => {
         if (!eligible) return;
         scanRegionPinEffects(region, {
           onReadPin: () => {},
+          onReadDerived: (name) => {
+            if (visitedDerivs.has(name)) return;
+            visitedDerivs.add(name);
+            const d = derivs.get(name);
+            if (d !== undefined) scanWithCalls(d.value.body);
+          },
           onWritePin: (pinName) => {
             if (pinName === null) {
               eligible = false;
@@ -1621,21 +1696,28 @@ export function buildSyncPropagationPlan(
       info.net.sampleSlot1 !== undefined
     ) {
       const target = info.targets[0]!;
-      if (target.kind === 'reaction' && target.reaction.declaration.captures.length === 0) {
-        info.net.fastReaction = {
-          reaction: target.reaction,
-          pin0: info.net.pin0,
-          pin1: info.net.pin1,
-          sampleSlot0: info.net.sampleSlot0,
-          sampleSlot1: info.net.sampleSlot1,
-          pinIndexInNet: target.pin === info.net.pin0 ? 0 : 1,
-          field: target.field,
-          edgeGuard: target.edgeGuard,
-          runner: target.runner,
-          runReaction: target.runner.runReaction ?? ((rf) => target.runner(undefined, rf)),
-          targetInstance: target.reaction.instance,
-          frame: { previous: undefined, current: undefined, captures: [] },
-        };
+      if (target.kind === 'reaction') {
+        const fastCaptures = analyzeFastReactionCaptures(
+          target.reaction.declaration,
+          target.reaction.instance,
+        );
+        if (fastCaptures !== undefined) {
+          info.net.fastReaction = {
+            reaction: target.reaction,
+            pin0: info.net.pin0,
+            pin1: info.net.pin1,
+            sampleSlot0: info.net.sampleSlot0,
+            sampleSlot1: info.net.sampleSlot1,
+            pinIndexInNet: target.pin === info.net.pin0 ? 0 : 1,
+            field: target.field,
+            edgeGuard: target.edgeGuard,
+            runner: target.runner,
+            runReaction: target.runner.runReaction ?? ((rf) => target.runner(undefined, rf)),
+            targetInstance: target.reaction.instance,
+            frame: { previous: undefined, current: undefined, captures: [] },
+            ...(fastCaptures.length > 0 ? { captures: fastCaptures } : {}),
+          };
+        }
       }
     }
     plan.fusedSyncNets++;
