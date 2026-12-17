@@ -1426,6 +1426,7 @@ export class Instance {
       pins,
       pinSlots,
       deferred: board.deferredSampleMask,
+      dead: board.deadElectricalSlots,
       ...(board.deferredElectricalCountBox !== undefined
         ? { deferredCount: board.deferredElectricalCountBox }
         : {}),
@@ -1473,7 +1474,11 @@ export class Instance {
         const boundSample = sample!;
         return Object.freeze({
           sample: () => {
-            if (deferredMask[boundSlot] !== 0 || board.parkedPinMask[boundSlot] !== 0)
+            if (
+              deferredMask[boundSlot] !== 0 ||
+              board.parkedPinMask[boundSlot] !== 0 ||
+              board.deadElectricalSlots[boundSlot] !== 0
+            )
               return this.readSample(name);
             if (depStack.length !== 0)
               depStack[depStack.length - 1]!.set(boundSample, boundSample.version);
@@ -1500,7 +1505,11 @@ export class Instance {
       return Object.freeze({
         sample: () => {
           const current = resolve();
-          if (deferredMask[slot] !== 0 || board.parkedPinMask[slot] !== 0)
+          if (
+            deferredMask[slot] !== 0 ||
+            board.parkedPinMask[slot] !== 0 ||
+            board.deadElectricalSlots[slot] !== 0
+          )
             return this.readSample(name);
           const dependencies = this.dependencies();
           if (dependencies) dependencies.set(sample!, sample!.version);

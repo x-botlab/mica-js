@@ -104,6 +104,7 @@ export interface DirectResumableResources {
   readonly pinSlots: Int32Array;
   readonly deferred: Uint8Array;
   readonly deferredCount?: Int32Array;
+  readonly dead?: Uint8Array | undefined;
   markPin(slot: number): void;
   readonly memoryBytes?: readonly (Uint8Array | undefined)[];
   readonly memoryViews?: readonly (DataView | undefined)[];

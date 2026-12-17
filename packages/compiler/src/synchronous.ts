@@ -1130,7 +1130,7 @@ export function compileSynchronousBody(
     if (usedHelpers.has('ps')) {
       lines.push(
         'function ps(D, R, i) {',
-        '  return D != null && D.pins !== undefined && D.pins[i] !== undefined && D.deferred[D.pinSlots[i]] === 0 ? D.pins[i].sample : R[i].sample();',
+        '  return D != null && D.pins !== undefined && D.pins[i] !== undefined && D.deferred[D.pinSlots[i]] === 0 && (D.dead === undefined || D.dead[D.pinSlots[i]] === 0) ? D.pins[i].sample : R[i].sample();',
         '}',
       );
     }
@@ -1311,7 +1311,13 @@ export function compileSynchronousBody(
             for (let k = 0; k < specs.length; k++) {
               const kind = specs[k]![0];
               if (kind === 'pin') {
-                if (d.pins[k] === undefined || d.pinSlots[k]! < 0) allPins = false;
+                if (
+                  d.pins[k] === undefined ||
+                  d.pinSlots[k]! < 0 ||
+                  (d.dead !== undefined && d.dead[d.pinSlots[k]!] !== 0)
+                ) {
+                  allPins = false;
+                }
               } else if (kind === 'state') {
                 if (d.stateIndices[k]! < 0 || d.stateSlots?.[k] === undefined) allStates = false;
               } else if (kind === 'const' || kind === 'property') {
