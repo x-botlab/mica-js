@@ -738,18 +738,14 @@ export function emitSimdLoopPrologue(
         openElses++;
       }
 
-      // Soft-TLB single-page fast path
+      // Embedded Linear-Memory Soft-TLB single-page fast path
       lGet(w, lTmpA);
-      w.i32Const(space.pageBits);
+      w.i32Const(space.pageBits - 4);
       w.u8(OP_I32_SHR_U);
-      w.i32Const(space.tlbEntries - 1);
+      w.i32Const(((space.tlbEntries - 1) << 4) | 0);
       w.u8(OP_I32_AND);
-      w.i32Const(4);
-      w.u8(OP_I32_SHL);
-      w.i32Const(space.tlbOffset);
-      w.u8(OP_I32_ADD);
-      lTee(w, lTmpB); // tlbEntryOff
-      w.i32Load(s.hasStore ? TLB_WRITE_TAG_OFF : TLB_READ_TAG_OFF);
+      lTee(w, lTmpB); // tlbEntryByteOff
+      w.i32Load(space.tlbOffset + (s.hasStore ? TLB_WRITE_TAG_OFF : TLB_READ_TAG_OFF));
       lGet(w, lTmpA);
       w.i32Const(~(space.pageSize - 1) | 0);
       w.u8(OP_I32_AND);
@@ -759,7 +755,7 @@ export function emitSimdLoopPrologue(
 
       lGet(w, lTmpA);
       lGet(w, lTmpB);
-      w.i32Load(TLB_ARENA_DELTA_OFF);
+      w.i32Load(space.tlbOffset + TLB_ARENA_DELTA_OFF);
       w.u8(OP_I32_ADD);
       lSet(w, s.lArena);
 

@@ -36,6 +36,7 @@ import {
   computeCpuArenaLayout,
   createCpuArenaViews,
   createCpuTrampoline,
+  detectWasmTailCallSupport,
   getWasmHostApi,
   instantiateCpuArtifact,
   optimizeCpuBlock,
@@ -324,6 +325,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
   private wasmCacheHits = 0;
   private wasmTable: WasmTableHandle | undefined;
   private trampoline: CpuTrampolineInstance | undefined;
+  private tailCallEnabled = false;
   private nextTableSlot = 1;
   private dispatchTableVersion = 1;
 
@@ -549,8 +551,13 @@ export class CpuCoreImpl implements ClockAttachedCore {
     if (this.wasmAvailable) {
       const wasmApi = getWasmHostApi();
       if (wasmApi !== undefined) {
+        this.tailCallEnabled = detectWasmTailCallSupport();
         this.wasmTable = new wasmApi.Table({ initial: 256, element: 'anyfunc' });
-        this.trampoline = createCpuTrampoline(wasmMemory, this.wasmTable);
+        this.trampoline = createCpuTrampoline(
+          wasmMemory,
+          this.wasmTable,
+          this.tailCallEnabled ? this.coreLayout : undefined,
+        );
       }
     }
     this.clearDispatchTable();
@@ -588,7 +595,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
       entry.tableSlot = slot;
       entry.tableSlotVersion = this.dispatchTableVersion;
     }
-    this.wasmTable.set(slot, inst.rawRunFn);
+    this.wasmTable.set(
+      slot,
+      this.tailCallEnabled && inst.rawRunTailFn !== undefined ? inst.rawRunTailFn : inst.rawRunFn,
+    );
     const idx = (entry.block.entryPc >>> 1) & CPU_DISPATCH_MASK;
     const off32 = (this.coreLayout.dispatchTableOffset + idx * 8) >>> 2;
     this.views.u32[off32] = entry.block.entryPc >>> 0;
@@ -1257,13 +1267,15 @@ export class CpuCoreImpl implements ClockAttachedCore {
         2,
         SHARED_WASM_CACHE,
         this.mmioProfiles,
+        undefined,
+        this.tailCallEnabled,
       );
       if (SHARED_WASM_CACHE.stats().moduleCacheHits > beforeHits) {
         this.wasmCacheHits++;
       }
       if (art !== undefined) {
         head.tier2MemberPcs = slice.map((b) => b.entryPc >>> 0);
-        return instantiateCpuArtifact(art, this.wasmMemory, this.callbacks);
+        return instantiateCpuArtifact(art, this.wasmMemory, this.callbacks, this.wasmTable);
       }
       count = Math.floor(count / 2);
     }
@@ -1581,12 +1593,19 @@ export class CpuCoreImpl implements ClockAttachedCore {
               1,
               SHARED_WASM_CACHE,
               this.mmioProfiles,
+              undefined,
+              this.tailCallEnabled,
             );
             if (SHARED_WASM_CACHE.stats().moduleCacheHits > beforeHits) {
               this.wasmCacheHits++;
             }
             if (art !== undefined) {
-              entry.tier1 = instantiateCpuArtifact(art, this.wasmMemory, this.callbacks);
+              entry.tier1 = instantiateCpuArtifact(
+                art,
+                this.wasmMemory,
+                this.callbacks,
+                this.wasmTable,
+              );
               entry.compiledIcVersion = this.mmioProfileVersion;
             }
           }
