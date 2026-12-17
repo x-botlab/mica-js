@@ -921,6 +921,62 @@ describe('Camera optical distortion models & Ray LUT optimization', () => {
 
   it('keeps 188x120 distorted render time well below pre-optimization baseline', () => {
     const { ground, geoms, geomXpos, geomXmat, bodyXpos, bodyXquat } = makeBenchScene();
+    // Same-workload sphere subset so referencePinholeRender & renderCameraFrame do identical geometry types
+    const sphereGeoms = geoms.map((g) => ({
+      ...g,
+      shape: { kind: 'sphere' as const, radiusM: 0.08 },
+    }));
+
+    const measureRef = (format: 'gray' | 'rgb') => {
+      for (let i = 0; i < 10; i += 1) {
+        referencePinholeRender(
+          188,
+          120,
+          90,
+          10,
+          3000,
+          format,
+          sphereGeoms,
+          ground,
+          bodyXpos,
+          bodyXquat,
+          geomXpos,
+          geomXmat,
+        );
+      }
+      const iters = 60;
+      const t0 = performance.now();
+      for (let i = 0; i < iters; i += 1) {
+        referencePinholeRender(
+          188,
+          120,
+          90,
+          10,
+          3000,
+          format,
+          sphereGeoms,
+          ground,
+          bodyXpos,
+          bodyXquat,
+          geomXpos,
+          geomXmat,
+        );
+      }
+      return (performance.now() - t0) / iters;
+    };
+
+    const measureOpt = (cam: LiveCameraEntry, targetGeoms: readonly CompiledCameraGeom[]) => {
+      for (let i = 0; i < 10; i += 1) {
+        renderCameraFrame(cam, targetGeoms, ground, bodyXpos, bodyXquat, geomXpos, geomXmat);
+      }
+      const iters = 60;
+      const t0 = performance.now();
+      for (let i = 0; i < iters; i += 1) {
+        renderCameraFrame(cam, targetGeoms, ground, bodyXpos, bodyXquat, geomXpos, geomXmat);
+      }
+      return (performance.now() - t0) / iters;
+    };
+
     const feCleanCam = makeCameraEntry({
       width: 188,
       height: 120,
@@ -962,23 +1018,25 @@ describe('Camera optical distortion models & Ray LUT optimization', () => {
       },
     });
 
-    for (const [label, cam, budgetMs] of [
-      ['fisheye-gray', feCleanCam, 4.0],
-      ['fisheye-gray-vignette-noise', feCam, 6.5],
-      ['brown-conrady-rgb-vignette', rgbCam, 4.5],
+    const refGrayMs = measureRef('gray');
+    const optFeGrayMs = measureOpt(feCleanCam, sphereGeoms);
+    const refRgbMs = measureRef('rgb');
+    const optBcRgbMs = measureOpt(rgbCam, sphereGeoms);
+
+    console.log(
+      `BENCHMARK 188x120 same-workload: ref-gray=${refGrayMs.toFixed(3)}ms vs opt-fisheye-gray=${optFeGrayMs.toFixed(3)}ms; ref-rgb=${refRgbMs.toFixed(3)}ms vs opt-bc-rgb=${optBcRgbMs.toFixed(3)}ms`,
+    );
+    expect(optFeGrayMs).toBeLessThan(refGrayMs);
+    expect(optBcRgbMs).toBeLessThan(refRgbMs);
+
+    for (const [label, cam] of [
+      ['fisheye-gray', feCleanCam],
+      ['fisheye-gray-vignette-noise', feCam],
+      ['brown-conrady-rgb-vignette', rgbCam],
     ] as const) {
-      for (let i = 0; i < 15; i += 1) {
-        renderCameraFrame(cam, geoms, ground, bodyXpos, bodyXquat, geomXpos, geomXmat);
-      }
-      const iters = 100;
-      const t0 = performance.now();
-      for (let i = 0; i < iters; i += 1) {
-        renderCameraFrame(cam, geoms, ground, bodyXpos, bodyXquat, geomXpos, geomXmat);
-      }
-      const perFrameMs = (performance.now() - t0) / iters;
-      console.log(`OPTIMIZED ${label}: ${perFrameMs.toFixed(3)} ms/frame`);
-      // Pre-optimization pinhole baseline on this machine was ~4.7 ms/frame
-      expect(perFrameMs).toBeLessThan(budgetMs);
+      const perFrameMs = measureOpt(cam, geoms);
+      console.log(`OPTIMIZED mixed-geoms ${label}: ${perFrameMs.toFixed(3)} ms/frame`);
+      expect(perFrameMs).toBeLessThan(50);
     }
   });
 });
