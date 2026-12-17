@@ -245,6 +245,33 @@ export interface View3DGnss {
 
 export type View3DCameraFormat = 'gray' | 'rgb' | 'depth';
 
+export type View3DCameraFovAxis = 'vertical' | 'horizontal' | 'diagonal';
+
+export type View3DCameraLensModel = 'pinhole' | 'brown-conrady' | 'fisheye';
+
+export interface View3DCameraLens {
+  /** Optical projection model (defaults to `'pinhole'`). */
+  readonly model?: View3DCameraLensModel;
+  /** Reference axis for `fovDeg` (defaults to `'vertical'`). OpenCV-compatible focal length: `f = halfRef / s`. */
+  readonly fovAxis?: View3DCameraFovAxis;
+  /** Radial distortion (`brown-conrady`: `k1, k2, k3`) or Kannala-Brandt fisheye coefficients (`k1..k4`), OpenCV sign convention. */
+  readonly k1?: number;
+  readonly k2?: number;
+  readonly k3?: number;
+  readonly k4?: number;
+  /** Tangential distortion coefficients (`brown-conrady` only, OpenCV `p1, p2`). */
+  readonly p1?: number;
+  readonly p2?: number;
+  /** Principal point offset normalized by image dimensions `[dx, dy]` in `[-0.5, 0.5]` (defaults to `[0, 0]`, +x right, +y down). */
+  readonly principalOffset?: readonly [number, number];
+  /** Radial vignetting strength in `[0, 1]` centered at the principal point and normalized by `hypot(w/2, h/2)` (`depth` unaffected). */
+  readonly vignette?: number;
+  /** Deterministic Gaussian readout noise std dev in 8-bit intensity space (`>= 0`, `gray` luma / `rgb` per-channel; `depth` & invalid pixels unaffected). */
+  readonly noiseStd?: number;
+  /** Masks pixels outside the inscribed image circle centered at the principal point (radius `min(w, h) / 2`) to black / `farMm` (defaults to `false`). */
+  readonly circularMask?: boolean;
+}
+
 export interface View3DCamera {
   readonly id: string;
   readonly body?: string;
@@ -255,6 +282,7 @@ export interface View3DCamera {
   readonly nearMm?: number;
   readonly farMm?: number;
   readonly format?: View3DCameraFormat;
+  readonly lens?: View3DCameraLens;
 }
 
 export interface View3DRayArray {

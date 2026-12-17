@@ -1,0 +1,1038 @@
+import { DEFAULT_SCENE_3D_PHYSICS } from '@mica-js/document/scene-3d';
+import type { View3DCameraLens, View3DPlacement } from '@mica-js/sdk/view3d';
+import { describe, expect, it } from 'vitest';
+import {
+  renderCameraFrame,
+  type CompiledCameraGeom,
+  type GroundCameraConfig,
+  type LiveCameraEntry,
+} from './camera.js';
+import { buildCameraRayTable } from './camera-optics.js';
+import { createMujocoPhysicsEngine } from './engine.js';
+import { compileSceneTapes, sampleGroundSurface, sampleSceneTapes } from './optical.js';
+import { createCachedNormalSampler } from './sensor-noise.js';
+import { readAttachmentWorldMicaM, rotateVecByXyzw } from './sensors.js';
+
+const IDENTITY_QUAT = [0, 0, 0, 1] as const;
+const IDENTITY_POSE = { positionMm: [0, 0, 0] as const, orientation: IDENTITY_QUAT };
+
+function makePlacement(
+  instanceId: string,
+  overrides: Partial<View3DPlacement> = {},
+): View3DPlacement {
+  return {
+    instanceId,
+    pose: IDENTITY_POSE,
+    mount: undefined,
+    bodies: [],
+    colliders: [],
+    joints: [],
+    actuators: [],
+    connectors: [],
+    contacts: [],
+    snapSurfaces: [],
+    sampleRays: [],
+    imus: [],
+    encoders: [],
+    contactSensors: [],
+    ...overrides,
+  };
+}
+
+function makeCameraEntry(spec: {
+  width: number;
+  height: number;
+  fovDeg: number;
+  nearMm?: number;
+  farMm?: number;
+  format?: 'gray' | 'rgb' | 'depth';
+  lens?: View3DCameraLens | undefined;
+  seed?: number;
+}): LiveCameraEntry {
+  const seed = spec.seed ?? 42;
+  return {
+    mjBodyId: 0,
+    pose: IDENTITY_POSE,
+    width: spec.width,
+    height: spec.height,
+    fovDeg: spec.fovDeg,
+    nearMm: spec.nearMm ?? 10,
+    farMm: spec.farMm ?? 3000,
+    format: spec.format ?? 'gray',
+    rayTable: buildCameraRayTable({
+      width: spec.width,
+      height: spec.height,
+      fovDeg: spec.fovDeg,
+      ...(spec.lens === undefined ? {} : { lens: spec.lens }),
+    }),
+    noiseStd: spec.lens?.noiseStd ?? 0,
+    seed,
+    sampleNoise: createCachedNormalSampler(seed),
+  };
+}
+
+/** Reference double-precision pinhole renderer matching the pre-refactor implementation. */
+function referencePinholeRender(
+  width: number,
+  height: number,
+  fovDeg: number,
+  nearMm: number,
+  farMm: number,
+  format: 'gray' | 'rgb' | 'depth',
+  geoms: readonly CompiledCameraGeom[],
+  ground: GroundCameraConfig,
+  bodyXpos: Float64Array,
+  bodyXquat: Float64Array,
+  geomXpos: Float64Array,
+  geomXmat: Float64Array,
+): Uint8Array | Float32Array {
+  const nearM = nearMm / 1000;
+  const farM = farMm / 1000;
+  const camWorld = readAttachmentWorldMicaM(bodyXpos, bodyXquat, 0, IDENTITY_POSE);
+  const fM = rotateVecByXyzw(camWorld.quat, [0, 0, 1]);
+  const uM = rotateVecByXyzw(camWorld.quat, [0, 1, 0]);
+  const rM = rotateVecByXyzw(camWorld.quat, [-1, 0, 0]);
+  const oxJ = camWorld.posM[0];
+  const oyJ = -camWorld.posM[2];
+  const ozJ = camWorld.posM[1];
+  const fJ = [fM[0], -fM[2], fM[1]] as const;
+  const uJ = [uM[0], -uM[2], uM[1]] as const;
+  const rJ = [rM[0], -rM[2], rM[1]] as const;
+  const tanHalfY = Math.tan(((fovDeg * Math.PI) / 180) * 0.5);
+  const tanHalfX = tanHalfY * (width / height);
+  const SUN_INV = 1 / Math.hypot(0.35, 0.85, 0.4);
+  const SUN = [0.35 * SUN_INV, 0.85 * SUN_INV, 0.4 * SUN_INV] as const;
+
+  const outDepth = format === 'depth' ? new Float32Array(width * height) : undefined;
+  const outByte =
+    format === 'depth' ? undefined : new Uint8Array(width * height * (format === 'rgb' ? 3 : 1));
+
+  for (let py = 0; py < height; py += 1) {
+    const ny = 1 - ((py + 0.5) / height) * 2;
+    const vy = ny * tanHalfY;
+    for (let px = 0; px < width; px += 1) {
+      const nx = ((px + 0.5) / width) * 2 - 1;
+      const vx = nx * tanHalfX;
+      const rawDx = fJ[0] + rJ[0] * vx + uJ[0] * vy;
+      const rawDy = fJ[1] + rJ[1] * vx + uJ[1] * vy;
+      const rawDz = fJ[2] + rJ[2] * vx + uJ[2] * vy;
+      const dirLen = Math.hypot(rawDx, rawDy, rawDz);
+      const dxJ = rawDx / dirLen;
+      const dyJ = rawDy / dirLen;
+      const dzJ = rawDz / dirLen;
+      const tMin = nearM * dirLen;
+      const tMax = farM * dirLen;
+
+      let bestT = tMax;
+      let hitGround = false;
+      let hitGeom: CompiledCameraGeom | undefined;
+      let hitN: readonly [number, number, number] = [0, 0, 0];
+      let hitR: readonly number[] = [];
+
+      if (ground.enabled && Math.abs(dzJ) > 1e-12) {
+        const tg = (ground.yM - ozJ) / dzJ;
+        if (tg > tMin && tg < bestT) {
+          bestT = tg;
+          hitGround = true;
+        }
+      }
+
+      for (const meta of geoms) {
+        const g3 = meta.mjGeomId * 3;
+        const g9 = meta.mjGeomId * 9;
+        const r00 = geomXmat[g9]!;
+        const r01 = geomXmat[g9 + 1]!;
+        const r02 = geomXmat[g9 + 2]!;
+        const r10 = geomXmat[g9 + 3]!;
+        const r11 = geomXmat[g9 + 4]!;
+        const r12 = geomXmat[g9 + 5]!;
+        const r20 = geomXmat[g9 + 6]!;
+        const r21 = geomXmat[g9 + 7]!;
+        const r22 = geomXmat[g9 + 8]!;
+        const rx = geomXpos[g3]! - oxJ;
+        const ry = geomXpos[g3 + 1]! - oyJ;
+        const rz = geomXpos[g3 + 2]! - ozJ;
+        const oxL = -r00 * rx - r10 * ry - r20 * rz;
+        const oyL = -r01 * rx - r11 * ry - r21 * rz;
+        const ozL = -r02 * rx - r12 * ry - r22 * rz;
+        const dxL = r00 * dxJ + r10 * dyJ + r20 * dzJ;
+        const dyL = r01 * dxJ + r11 * dyJ + r21 * dzJ;
+        const dzL = r02 * dxJ + r12 * dyJ + r22 * dzJ;
+        if (meta.shape.kind === 'sphere') {
+          const b = oxL * dxL + oyL * dyL + ozL * dzL;
+          const c = oxL * oxL + oyL * oyL + ozL * ozL - meta.shape.radiusM ** 2;
+          const disc = b * b - c;
+          if (disc >= 0) {
+            const s = Math.sqrt(disc);
+            let t = -b - s;
+            if (t <= tMin) t = -b + s;
+            if (t > tMin && t < bestT) {
+              bestT = t;
+              hitGround = false;
+              hitGeom = meta;
+              hitN = [
+                (oxL + t * dxL) / meta.shape.radiusM,
+                (oyL + t * dyL) / meta.shape.radiusM,
+                (ozL + t * dzL) / meta.shape.radiusM,
+              ];
+              hitR = [r00, r01, r02, r10, r11, r12, r20, r21, r22];
+            }
+          }
+        }
+      }
+
+      const idx = py * width + px;
+      if (outDepth !== undefined) {
+        outDepth[idx] = !hitGround && hitGeom === undefined ? farMm : (bestT / dirLen) * 1000;
+        continue;
+      }
+
+      let outR = 20;
+      let outG = 26;
+      let outB = 36;
+      if (hitGround) {
+        const hitXM = oxJ + bestT * dxJ;
+        const hitZM = -(oyJ + bestT * dyJ);
+        const shade = 0.35 + 0.65 * Math.max(0, SUN[1]);
+        const tape = ground.tapes
+          ? sampleSceneTapes(ground.tapes, hitXM * 1000, ground.yM * 1000, hitZM * 1000)
+          : undefined;
+        const tex =
+          tape ??
+          (ground.texture
+            ? sampleGroundSurface(
+                ground.texture,
+                hitXM * 1000,
+                hitZM * 1000,
+                [0.24, 0.24, 0.24],
+                0.24,
+              )
+            : undefined);
+        if (tex) {
+          outR = Math.round(Math.min(255, Math.max(0, tex.color[0] * shade * 255)));
+          outG = Math.round(Math.min(255, Math.max(0, tex.color[1] * shade * 255)));
+          outB = Math.round(Math.min(255, Math.max(0, tex.color[2] * shade * 255)));
+        }
+      } else if (hitGeom !== undefined) {
+        const nJx = hitR[0]! * hitN[0] + hitR[1]! * hitN[1] + hitR[2]! * hitN[2];
+        const nJy = hitR[3]! * hitN[0] + hitR[4]! * hitN[1] + hitR[5]! * hitN[2];
+        const nJz = hitR[6]! * hitN[0] + hitR[7]! * hitN[1] + hitR[8]! * hitN[2];
+        const ndotl = Math.max(0, nJx * SUN[0] + nJz * SUN[1] - nJy * SUN[2]);
+        const shade = 0.35 + 0.65 * ndotl;
+        const base = hitGeom.sampler?.fallbackColor ?? [0.65, 0.65, 0.65];
+        outR = Math.round(Math.min(255, Math.max(0, base[0] * shade * 255)));
+        outG = Math.round(Math.min(255, Math.max(0, base[1] * shade * 255)));
+        outB = Math.round(Math.min(255, Math.max(0, base[2] * shade * 255)));
+      }
+      if (format === 'rgb') {
+        outByte![idx * 3] = outR;
+        outByte![idx * 3 + 1] = outG;
+        outByte![idx * 3 + 2] = outB;
+      } else {
+        outByte![idx] = Math.round(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+      }
+    }
+  }
+  return outDepth ?? outByte!;
+}
+
+/** OpenCV Brown-Conrady forward projection from camera-local unit ray `[rx, ry, rz]` (+rx right, +ry up, +rz fwd). */
+function projectBrownConradyOpenCv(
+  rx: number,
+  ry: number,
+  rz: number,
+  fx: number,
+  cx: number,
+  cy: number,
+  k1: number,
+  k2: number,
+  k3: number,
+  p1: number,
+  p2: number,
+): readonly [number, number] {
+  const xu = rx / rz;
+  const yu = -ry / rz;
+  const x2 = xu * xu;
+  const y2 = yu * yu;
+  const r2 = x2 + y2;
+  const radial = 1 + r2 * (k1 + r2 * (k2 + r2 * k3));
+  const xd = xu * radial + 2 * p1 * xu * yu + p2 * (r2 + 2 * x2);
+  const yd = yu * radial + p1 * (r2 + 2 * y2) + 2 * p2 * xu * yu;
+  return [fx * xd + cx, fx * yd + cy];
+}
+
+/** OpenCV Kannala-Brandt fisheye forward projection from camera-local unit ray `[rx, ry, rz]`. */
+function projectFisheyeOpenCv(
+  rx: number,
+  ry: number,
+  rz: number,
+  fx: number,
+  cx: number,
+  cy: number,
+  k1: number,
+  k2: number,
+  k3: number,
+  k4: number,
+): readonly [number, number] {
+  const r = Math.hypot(rx, -ry);
+  const theta = Math.atan2(r, rz);
+  const t2 = theta * theta;
+  const thetaD = theta * (1 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))));
+  const scale = r > 1e-12 ? thetaD / r : 1;
+  return [fx * scale * rx + cx, fx * scale * -ry + cy];
+}
+
+function makeBenchScene() {
+  const texW = 256;
+  const texH = 256;
+  const texData = new Uint8Array(texW * texH * 4);
+  for (let i = 0; i < texW * texH; i += 1) {
+    texData[i * 4] = (i * 3) & 255;
+    texData[i * 4 + 1] = (i * 5) & 255;
+    texData[i * 4 + 2] = (i * 7) & 255;
+    texData[i * 4 + 3] = 255;
+  }
+  const tapes = compileSceneTapes([
+    {
+      id: 't1',
+      kind: 'tape',
+      widthMm: 25,
+      color: '#18181b',
+      pointsMm: [
+        [-200, 0, 100],
+        [-200, 0, 1500],
+        [200, 0, 2000],
+      ],
+    },
+    {
+      id: 't2',
+      kind: 'tape',
+      widthMm: 25,
+      color: '#ef4444',
+      pointsMm: [
+        [200, 0, 100],
+        [200, 0, 1500],
+      ],
+    },
+  ]);
+  const ground: GroundCameraConfig = {
+    enabled: true,
+    yM: 0,
+    texture: {
+      raster: { width: texW, height: texH, format: 'rgba', data: texData },
+      sizeMm: [4000, 4000],
+      repeat: true,
+    },
+    tapes,
+  };
+
+  const geomCount = 16;
+  const geoms: CompiledCameraGeom[] = [];
+  const geomXpos = new Float64Array(geomCount * 3);
+  const geomXmat = new Float64Array(geomCount * 9);
+  for (let i = 0; i < geomCount; i += 1) {
+    const m9 = i * 9;
+    geomXmat[m9] = 1;
+    geomXmat[m9 + 4] = 1;
+    geomXmat[m9 + 8] = 1;
+    const inFront = i < 8;
+    geomXpos[i * 3] = ((i % 4) - 1.5) * 0.35;
+    geomXpos[i * 3 + 1] = inFront ? -(0.6 + (i % 4) * 0.4) : 1.5 + i * 0.5;
+    geomXpos[i * 3 + 2] = 0.1;
+
+    const kindIdx = i % 4;
+    const shape =
+      kindIdx === 0
+        ? ({ kind: 'box', halfExtentsJ: [0.08, 0.08, 0.08] } as const)
+        : kindIdx === 1
+          ? ({ kind: 'sphere', radiusM: 0.08 } as const)
+          : kindIdx === 2
+            ? ({ kind: 'cylinder', radiusM: 0.06, halfLengthM: 0.1 } as const)
+            : ({ kind: 'capsule', radiusM: 0.05, halfLengthM: 0.08 } as const);
+    geoms.push({
+      mjGeomId: i,
+      mjBodyId: i + 1,
+      shape,
+      boundRadiusM: 0.15,
+      centerOffsetJ: [0, 0, 0],
+      sampler: {
+        isZAligned: false,
+        map: undefined,
+        sizeMm: undefined,
+        fallbackColor: [0.8, 0.2, 0.2],
+        fallbackReflectance: 0.5,
+      },
+    });
+  }
+  const bodyXpos = new Float64Array([0, 0, 0.18]);
+  const bodyXquat = new Float64Array([1, 0, 0, 0]);
+  return { ground, geoms, geomXpos, geomXmat, bodyXpos, bodyXquat };
+}
+
+describe('Camera optical distortion models & Ray LUT optimization', () => {
+  it('matches the reference pinhole output pixel-for-pixel when lens is omitted or all-zero brown-conrady', () => {
+    const texData = new Uint8Array(32 * 32 * 4);
+    for (let i = 0; i < 32 * 32; i += 1) {
+      texData[i * 4] = (i * 11) & 255;
+      texData[i * 4 + 1] = (i * 17) & 255;
+      texData[i * 4 + 2] = (i * 23) & 255;
+      texData[i * 4 + 3] = 255;
+    }
+    const ground: GroundCameraConfig = {
+      enabled: true,
+      yM: 0,
+      texture: {
+        raster: { width: 32, height: 32, format: 'rgba', data: texData },
+        sizeMm: [2000, 2000],
+        repeat: true,
+      },
+      tapes: compileSceneTapes([
+        {
+          id: 't',
+          kind: 'tape',
+          widthMm: 30,
+          color: '#111827',
+          pointsMm: [
+            [-100, 0, 200],
+            [100, 0, 900],
+          ],
+        },
+      ]),
+    };
+    const geoms: CompiledCameraGeom[] = [
+      {
+        mjGeomId: 0,
+        mjBodyId: 1,
+        shape: { kind: 'sphere', radiusM: 0.08 },
+        boundRadiusM: 0.08,
+        centerOffsetJ: [0, 0, 0],
+        sampler: {
+          isZAligned: false,
+          map: undefined,
+          sizeMm: undefined,
+          fallbackColor: [0.9, 0.25, 0.15],
+          fallbackReflectance: 0.5,
+        },
+      },
+    ];
+    const bodyXpos = new Float64Array([0, 0, 0.15]);
+    const bodyXquat = new Float64Array([1, 0, 0, 0]);
+    const geomXpos = new Float64Array([0.1, -0.5, 0.12]);
+    const geomXmat = new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+
+    for (const format of ['gray', 'rgb', 'depth'] as const) {
+      const ref = referencePinholeRender(
+        64,
+        48,
+        75,
+        10,
+        2000,
+        format,
+        geoms,
+        ground,
+        bodyXpos,
+        bodyXquat,
+        geomXpos,
+        geomXmat,
+      );
+      for (const lens of [
+        undefined,
+        { model: 'pinhole' as const },
+        { model: 'brown-conrady' as const, k1: 0, k2: 0, k3: 0, p1: 0, p2: 0 },
+      ]) {
+        const cam = makeCameraEntry({
+          width: 64,
+          height: 48,
+          fovDeg: 75,
+          nearMm: 10,
+          farMm: 2000,
+          format,
+          lens,
+        });
+        const frame = renderCameraFrame(
+          cam,
+          geoms,
+          ground,
+          bodyXpos,
+          bodyXquat,
+          geomXpos,
+          geomXmat,
+        );
+        expect(frame.data).toEqual(ref);
+      }
+    }
+  });
+
+  it('inverts OpenCV Brown-Conrady and Kannala-Brandt Fisheye with < 1e-4 px LUT error and < 0.5 px rendered feature error', () => {
+    const width = 188;
+    const height = 120;
+
+    // 1) Brown-Conrady LUT & rendered sphere centroid accuracy
+    const bcLens: View3DCameraLens = {
+      model: 'brown-conrady',
+      fovAxis: 'horizontal',
+      k1: -0.28,
+      k2: 0.09,
+      k3: -0.015,
+      p1: 0.0025,
+      p2: -0.003,
+      principalOffset: [0.04, -0.03],
+    };
+    const bcFovDeg = 95;
+    const bcTable = buildCameraRayTable({ width, height, fovDeg: bcFovDeg, lens: bcLens });
+    const bcFocal = (width * 0.5) / Math.tan((bcFovDeg * Math.PI) / 360);
+    const bcCx = width * (0.5 + bcLens.principalOffset![0]);
+    const bcCy = height * (0.5 + bcLens.principalOffset![1]);
+
+    let maxBcLutErr = 0;
+    for (let py = 0; py < height; py += 6) {
+      for (let px = 0; px < width; px += 6) {
+        const idx = py * width + px;
+        if (bcTable.validMask !== undefined && bcTable.validMask[idx] === 0) continue;
+        const [uPx, vPx] = projectBrownConradyOpenCv(
+          bcTable.rayDirs[idx * 3]!,
+          bcTable.rayDirs[idx * 3 + 1]!,
+          bcTable.rayDirs[idx * 3 + 2]!,
+          bcFocal,
+          bcCx,
+          bcCy,
+          bcLens.k1!,
+          bcLens.k2!,
+          bcLens.k3!,
+          bcLens.p1!,
+          bcLens.p2!,
+        );
+        maxBcLutErr = Math.max(maxBcLutErr, Math.hypot(uPx - (px + 0.5), vPx - (py + 0.5)));
+      }
+    }
+    expect(maxBcLutErr).toBeLessThan(1e-4);
+
+    // 2) Fisheye 170 deg LUT accuracy
+    const feLens: View3DCameraLens = {
+      model: 'fisheye',
+      fovAxis: 'diagonal',
+      k1: -0.04,
+      k2: 0.008,
+      k3: -0.001,
+      k4: 0.0001,
+      principalOffset: [-0.02, 0.025],
+    };
+    const feFovDeg = 170;
+    const feAlpha = (feFovDeg * Math.PI) / 360;
+    const feS =
+      feAlpha *
+      (1 +
+        feAlpha ** 2 *
+          (feLens.k1! +
+            feAlpha ** 2 * (feLens.k2! + feAlpha ** 2 * (feLens.k3! + feAlpha ** 2 * feLens.k4!))));
+    const feFocal = (Math.hypot(width, height) * 0.5) / feS;
+    const feCx = width * (0.5 + feLens.principalOffset![0]);
+    const feCy = height * (0.5 + feLens.principalOffset![1]);
+    const feTable = buildCameraRayTable({ width, height, fovDeg: feFovDeg, lens: feLens });
+
+    let maxFeLutErr = 0;
+    for (let py = 0; py < height; py += 5) {
+      for (let px = 0; px < width; px += 5) {
+        const idx = py * width + px;
+        if (feTable.validMask !== undefined && feTable.validMask[idx] === 0) continue;
+        const [uPx, vPx] = projectFisheyeOpenCv(
+          feTable.rayDirs[idx * 3]!,
+          feTable.rayDirs[idx * 3 + 1]!,
+          feTable.rayDirs[idx * 3 + 2]!,
+          feFocal,
+          feCx,
+          feCy,
+          feLens.k1!,
+          feLens.k2!,
+          feLens.k3!,
+          feLens.k4!,
+        );
+        maxFeLutErr = Math.max(maxFeLutErr, Math.hypot(uPx - (px + 0.5), vPx - (py + 0.5)));
+      }
+    }
+    expect(maxFeLutErr).toBeLessThan(1e-4);
+
+    // 3) Rendered 3D grid target centroid reprojection error < 0.5 px for both models
+    const targetsMica: readonly [number, number, number][] = [
+      [0, 0, 1.0],
+      [-0.45, 0.22, 1.0],
+      [0.45, -0.18, 1.0],
+      [0.7, 0.35, 1.0],
+    ];
+    const groundOff: GroundCameraConfig = { enabled: false, yM: 0 };
+    const bodyXpos = new Float64Array([0, 0, 0]);
+    const bodyXquat = new Float64Array([1, 0, 0, 0]);
+
+    for (const [label, fovDeg, lens, projector] of [
+      [
+        'brown-conrady',
+        bcFovDeg,
+        bcLens,
+        (x: number, y: number, z: number) =>
+          projectBrownConradyOpenCv(
+            -x,
+            y,
+            z,
+            bcFocal,
+            bcCx,
+            bcCy,
+            bcLens.k1!,
+            bcLens.k2!,
+            bcLens.k3!,
+            bcLens.p1!,
+            bcLens.p2!,
+          ),
+      ],
+      [
+        'fisheye',
+        feFovDeg,
+        feLens,
+        (x: number, y: number, z: number) =>
+          projectFisheyeOpenCv(
+            -x,
+            y,
+            z,
+            feFocal,
+            feCx,
+            feCy,
+            feLens.k1!,
+            feLens.k2!,
+            feLens.k3!,
+            feLens.k4!,
+          ),
+      ],
+    ] as const) {
+      const cam = makeCameraEntry({ width, height, fovDeg, format: 'rgb', lens });
+      for (const [mx, my, mz] of targetsMica) {
+        // Mica camera frame: +Z fwd, +Y up, -X image right -> image +X is -mx
+        const geom: CompiledCameraGeom = {
+          mjGeomId: 0,
+          mjBodyId: 1,
+          shape: { kind: 'sphere', radiusM: 0.045 },
+          boundRadiusM: 0.045,
+          centerOffsetJ: [0, 0, 0],
+          sampler: {
+            isZAligned: false,
+            map: undefined,
+            sizeMm: undefined,
+            fallbackColor: [1, 1, 1],
+            fallbackReflectance: 1,
+          },
+        };
+        // Mica -> MuJoCo point: [mx, -mz, my]
+        const geomXpos = new Float64Array([mx, -mz, my]);
+        const geomXmat = new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+        const frame = renderCameraFrame(
+          cam,
+          [geom],
+          groundOff,
+          bodyXpos,
+          bodyXquat,
+          geomXpos,
+          geomXmat,
+        );
+        const rgb = frame.data as Uint8Array;
+
+        let sumX = 0;
+        let sumY = 0;
+        let count = 0;
+        for (let py = 0; py < height; py += 1) {
+          for (let px = 0; px < width; px += 1) {
+            const r = rgb[(py * width + px) * 3]!;
+            if (r > 60) {
+              sumX += px + 0.5;
+              sumY += py + 0.5;
+              count += 1;
+            }
+          }
+        }
+        expect(
+          count,
+          `${label} target [${mx},${my},${mz}] should render visible pixels`,
+        ).toBeGreaterThan(2);
+        const cxMeas = sumX / count;
+        const cyMeas = sumY / count;
+        const len = Math.hypot(mx, my, mz);
+        const [cxExp, cyExp] = projector(mx / len, my / len, mz / len);
+        const errPx = Math.hypot(cxMeas - cxExp, cyMeas - cyExp);
+        expect(errPx, `${label} reprojection error`).toBeLessThan(0.5);
+      }
+    }
+  });
+
+  it('guards against non-monotone foldback, masks circularMask, applies radial depth/vignette/noise deterministically, and never falsely culls wide targets', async () => {
+    // 1) Strong negative k1 foldback protection: corners should be masked invalid (0 / farMm) instead of folding back
+    const foldCamRgb = makeCameraEntry({
+      width: 64,
+      height: 64,
+      fovDeg: 130,
+      farMm: 2000,
+      format: 'rgb',
+      lens: { model: 'brown-conrady', k1: -0.6 },
+    });
+    const foldCamDepth = makeCameraEntry({
+      width: 64,
+      height: 64,
+      fovDeg: 130,
+      farMm: 2000,
+      format: 'depth',
+      lens: { model: 'brown-conrady', k1: -0.6 },
+    });
+    expect(foldCamRgb.rayTable.validMask).toBeDefined();
+    expect(foldCamRgb.rayTable.validMask![0]).toBe(0);
+    expect(foldCamRgb.rayTable.validMask![32 * 64 + 32]).toBe(1);
+
+    const bigBackdrop: CompiledCameraGeom = {
+      mjGeomId: 0,
+      mjBodyId: 1,
+      shape: { kind: 'box', halfExtentsJ: [5, 0.1, 5] },
+      boundRadiusM: Math.hypot(5, 0.1, 5),
+      centerOffsetJ: [0, 0, 0],
+      sampler: {
+        isZAligned: false,
+        map: undefined,
+        sizeMm: undefined,
+        fallbackColor: [0.9, 0.9, 0.9],
+        fallbackReflectance: 0.9,
+      },
+    };
+    const bodyXpos = new Float64Array([0, 0, 0]);
+    const bodyXquat = new Float64Array([1, 0, 0, 0]);
+    const gXpos = new Float64Array([0, -1, 0]);
+    const gXmat = new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    const groundOff: GroundCameraConfig = { enabled: false, yM: 0 };
+
+    const foldRgb = renderCameraFrame(
+      foldCamRgb,
+      [bigBackdrop],
+      groundOff,
+      bodyXpos,
+      bodyXquat,
+      gXpos,
+      gXmat,
+    );
+    const foldDepth = renderCameraFrame(
+      foldCamDepth,
+      [bigBackdrop],
+      groundOff,
+      bodyXpos,
+      bodyXquat,
+      gXpos,
+      gXmat,
+    );
+    expect(foldRgb.data[0]).toBe(0);
+    expect(foldRgb.data[1]).toBe(0);
+    expect(foldRgb.data[2]).toBe(0);
+    expect(foldDepth.data[0]).toBe(2000);
+    expect(foldDepth.data[32 * 64 + 32]!).toBeCloseTo(900, 0);
+
+    // 2) 210 deg fisheye with circularMask, radial depth, and lateral object visibility (theta > 90 deg)
+    const ultraFe = makeCameraEntry({
+      width: 80,
+      height: 80,
+      fovDeg: 210,
+      farMm: 2000,
+      format: 'depth',
+      lens: {
+        model: 'fisheye',
+        fovAxis: 'horizontal',
+        circularMask: true,
+        vignette: 0.5,
+        noiseStd: 5,
+      },
+    });
+    expect(ultraFe.rayTable.radialDepth).toBe(true);
+    expect(ultraFe.rayTable.minRz).toBeLessThan(0);
+    // Corner pixel is outside inscribed circle -> validMask=0 -> depth=farMm
+    expect(ultraFe.rayTable.validMask![0]).toBe(0);
+    // Place a sphere slightly behind the camera plane (Mica z = -0.05m, x = -0.5m, y = 0) within 210 deg FOV
+    const sideSphere: CompiledCameraGeom = {
+      mjGeomId: 0,
+      mjBodyId: 1,
+      shape: { kind: 'sphere', radiusM: 0.12 },
+      boundRadiusM: 0.12,
+      centerOffsetJ: [0, 0, 0],
+      sampler: undefined,
+    };
+    const sideDepth = renderCameraFrame(
+      ultraFe,
+      [sideSphere],
+      groundOff,
+      bodyXpos,
+      bodyXquat,
+      new Float64Array([-0.5, 0.05, 0]),
+      gXmat,
+    );
+    expect(sideDepth.data[0]).toBe(2000);
+    let minDepth = Infinity;
+    for (let i = 0; i < sideDepth.data.length; i += 1) {
+      const d = sideDepth.data[i]!;
+      expect(Number.isFinite(d)).toBe(true);
+      if (d < minDepth) minDepth = d;
+    }
+    // Distance from origin to (-0.5, 0, -0.05) minus radius 0.12 ~= 0.382m -> ~382mm
+    expect(minDepth).toBeCloseTo(382.5, -1);
+
+    // 3) Vignette darkening & deterministic noise + world.reset reproducibility
+    const engine = createMujocoPhysicsEngine();
+    const placements = new Map([
+      [
+        'wall',
+        makePlacement('wall', {
+          pose: { positionMm: [0, 100, 600], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'b', kind: 'fixed', pose: IDENTITY_POSE }],
+          colliders: [
+            {
+              id: 'box',
+              body: 'b',
+              pose: IDENTITY_POSE,
+              shape: { type: 'box', halfExtentsMm: [800, 400, 50] },
+              surface: { color: '#cccccc' },
+            },
+          ],
+        }),
+      ],
+      [
+        'bot',
+        makePlacement('bot', {
+          pose: { positionMm: [0, 100, 0], orientation: IDENTITY_QUAT },
+          bodies: [{ id: 'base', kind: 'fixed', pose: IDENTITY_POSE }],
+          cameras: [
+            {
+              id: 'clean',
+              body: 'base',
+              pose: IDENTITY_POSE,
+              width: 64,
+              height: 48,
+              fovDeg: 90,
+              format: 'gray',
+              lens: { model: 'brown-conrady', k1: -0.15 },
+            },
+            {
+              id: 'vigClean',
+              body: 'base',
+              pose: IDENTITY_POSE,
+              width: 64,
+              height: 48,
+              fovDeg: 90,
+              format: 'gray',
+              lens: { model: 'brown-conrady', k1: -0.15, vignette: 0.7, circularMask: true },
+            },
+            {
+              id: 'vigNoise',
+              body: 'base',
+              pose: IDENTITY_POSE,
+              width: 64,
+              height: 48,
+              fovDeg: 90,
+              format: 'gray',
+              lens: {
+                model: 'brown-conrady',
+                k1: -0.15,
+                vignette: 0.7,
+                noiseStd: 4,
+                circularMask: true,
+              },
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const worldA = await engine.compile({
+      document: {
+        version: 2,
+        dependencies: {},
+        instances: [
+          {
+            id: 'wall',
+            device: 'test:w',
+            pose: { positionMm: [0, 100, 600], orientation: IDENTITY_QUAT },
+          },
+          {
+            id: 'bot',
+            device: 'test:b',
+            pose: { positionMm: [0, 100, 0], orientation: IDENTITY_QUAT },
+          },
+        ],
+        mounts: [],
+        connections: [],
+      },
+      config: {
+        ...DEFAULT_SCENE_3D_PHYSICS,
+        ground: { ...DEFAULT_SCENE_3D_PHYSICS.ground, enabled: false },
+      },
+      placements,
+      simulationSeed: 12345,
+    });
+    const worldB = await engine.compile({
+      document: {
+        version: 2,
+        dependencies: {},
+        instances: [
+          {
+            id: 'wall',
+            device: 'test:w',
+            pose: { positionMm: [0, 100, 600], orientation: IDENTITY_QUAT },
+          },
+          {
+            id: 'bot',
+            device: 'test:b',
+            pose: { positionMm: [0, 100, 0], orientation: IDENTITY_QUAT },
+          },
+        ],
+        mounts: [],
+        connections: [],
+      },
+      config: {
+        ...DEFAULT_SCENE_3D_PHYSICS,
+        ground: { ...DEFAULT_SCENE_3D_PHYSICS.ground, enabled: false },
+      },
+      placements,
+      simulationSeed: 99999,
+    });
+    try {
+      const c = worldA.readCamera!('bot', 'clean').data as Uint8Array;
+      const vc = worldA.readCamera!('bot', 'vigClean').data as Uint8Array;
+      const vn1 = worldA.readCamera!('bot', 'vigNoise').data as Uint8Array;
+      const vn2 = worldA.readCamera!('bot', 'vigNoise').data as Uint8Array;
+      const vnOtherSeed = worldB.readCamera!('bot', 'vigNoise').data as Uint8Array;
+
+      // Masked corner remains exact 0 even with noiseStd > 0
+      expect(vn1[0]).toBe(0);
+      // Consecutive reads advance PRNG, reset restores exact initial noise stream
+      expect(vn1).not.toEqual(vn2);
+      expect(vn1).not.toEqual(vnOtherSeed);
+      worldA.reset();
+      const vnReset = worldA.readCamera!('bot', 'vigNoise').data as Uint8Array;
+      expect(vnReset).toEqual(vn1);
+
+      // Vignette makes outer valid pixels dimmer than center relative to clean camera
+      const centerIdx = 24 * 64 + 32;
+      const edgeIdx = 24 * 64 + 12;
+      expect(c[centerIdx]!).toBeGreaterThan(50);
+      expect(c[edgeIdx]!).toBeGreaterThan(50);
+      expect(vc[edgeIdx]! / c[edgeIdx]!).toBeLessThan(vc[centerIdx]! / c[centerIdx]!);
+    } finally {
+      worldA.dispose();
+      worldB.dispose();
+    }
+  });
+
+  it('keeps 188x120 distorted render time well below pre-optimization baseline', () => {
+    const { ground, geoms, geomXpos, geomXmat, bodyXpos, bodyXquat } = makeBenchScene();
+    // Same-workload sphere subset so referencePinholeRender & renderCameraFrame do identical geometry types
+    const sphereGeoms = geoms.map((g) => ({
+      ...g,
+      shape: { kind: 'sphere' as const, radiusM: 0.08 },
+    }));
+
+    const measureRef = (format: 'gray' | 'rgb') => {
+      for (let i = 0; i < 4; i += 1) {
+        referencePinholeRender(
+          188,
+          120,
+          90,
+          10,
+          3000,
+          format,
+          sphereGeoms,
+          ground,
+          bodyXpos,
+          bodyXquat,
+          geomXpos,
+          geomXmat,
+        );
+      }
+      const iters = 15;
+      const t0 = performance.now();
+      for (let i = 0; i < iters; i += 1) {
+        referencePinholeRender(
+          188,
+          120,
+          90,
+          10,
+          3000,
+          format,
+          sphereGeoms,
+          ground,
+          bodyXpos,
+          bodyXquat,
+          geomXpos,
+          geomXmat,
+        );
+      }
+      return (performance.now() - t0) / iters;
+    };
+
+    const measureOpt = (cam: LiveCameraEntry, targetGeoms: readonly CompiledCameraGeom[]) => {
+      for (let i = 0; i < 4; i += 1) {
+        renderCameraFrame(cam, targetGeoms, ground, bodyXpos, bodyXquat, geomXpos, geomXmat);
+      }
+      const iters = 15;
+      const t0 = performance.now();
+      for (let i = 0; i < iters; i += 1) {
+        renderCameraFrame(cam, targetGeoms, ground, bodyXpos, bodyXquat, geomXpos, geomXmat);
+      }
+      return (performance.now() - t0) / iters;
+    };
+
+    const feCleanCam = makeCameraEntry({
+      width: 188,
+      height: 120,
+      fovDeg: 140,
+      format: 'gray',
+      lens: {
+        model: 'fisheye',
+        fovAxis: 'diagonal',
+        k1: -0.04,
+        k2: 0.008,
+      },
+    });
+    const feCam = makeCameraEntry({
+      width: 188,
+      height: 120,
+      fovDeg: 140,
+      format: 'gray',
+      lens: {
+        model: 'fisheye',
+        fovAxis: 'diagonal',
+        k1: -0.04,
+        k2: 0.008,
+        vignette: 0.3,
+        noiseStd: 2,
+      },
+    });
+    const rgbCam = makeCameraEntry({
+      width: 188,
+      height: 120,
+      fovDeg: 120,
+      format: 'rgb',
+      lens: {
+        model: 'brown-conrady',
+        fovAxis: 'diagonal',
+        k1: -0.25,
+        k2: 0.06,
+        p1: 0.001,
+        vignette: 0.2,
+      },
+    });
+
+    const refGrayMs = measureRef('gray');
+    const optFeGrayMs = measureOpt(feCleanCam, sphereGeoms);
+    const refRgbMs = measureRef('rgb');
+    const optBcRgbMs = measureOpt(rgbCam, sphereGeoms);
+
+    console.log(
+      `BENCHMARK 188x120 same-workload: ref-gray=${refGrayMs.toFixed(3)}ms vs opt-fisheye-gray=${optFeGrayMs.toFixed(3)}ms; ref-rgb=${refRgbMs.toFixed(3)}ms vs opt-bc-rgb=${optBcRgbMs.toFixed(3)}ms`,
+    );
+    expect(optFeGrayMs).toBeLessThan(refGrayMs);
+    expect(optBcRgbMs).toBeLessThan(refRgbMs);
+
+    const feNoisyMs = measureOpt(feCam, geoms);
+    console.log(
+      `OPTIMIZED mixed-geoms fisheye-gray-vignette-noise: ${feNoisyMs.toFixed(3)} ms/frame`,
+    );
+    expect(feNoisyMs).toBeLessThan(50);
+  }, 20_000);
+});

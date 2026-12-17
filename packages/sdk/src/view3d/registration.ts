@@ -455,16 +455,122 @@ export function createRegistration(
           `physics/invalid-sensor: Camera ${camera.id} height must be an integer in [4, 240]`,
         );
       }
+      const lens = camera.lens;
+      if (lens !== undefined) {
+        if (typeof lens !== 'object' || lens === null || Array.isArray(lens)) {
+          throw new Error(`physics/invalid-sensor: Camera ${camera.id} lens must be an object`);
+        }
+        if (
+          lens.model !== undefined &&
+          lens.model !== 'pinhole' &&
+          lens.model !== 'brown-conrady' &&
+          lens.model !== 'fisheye'
+        ) {
+          throw new Error(
+            `physics/invalid-sensor: Camera ${camera.id} lens.model must be 'pinhole', 'brown-conrady', or 'fisheye'`,
+          );
+        }
+        if (
+          lens.fovAxis !== undefined &&
+          lens.fovAxis !== 'vertical' &&
+          lens.fovAxis !== 'horizontal' &&
+          lens.fovAxis !== 'diagonal'
+        ) {
+          throw new Error(
+            `physics/invalid-sensor: Camera ${camera.id} lens.fovAxis must be 'vertical', 'horizontal', or 'diagonal'`,
+          );
+        }
+        for (const [key, value] of [
+          ['k1', lens.k1],
+          ['k2', lens.k2],
+          ['k3', lens.k3],
+          ['k4', lens.k4],
+          ['p1', lens.p1],
+          ['p2', lens.p2],
+        ] as const) {
+          if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value))) {
+            throw new Error(
+              `physics/invalid-sensor: Camera ${camera.id} lens.${key} must be finite`,
+            );
+          }
+        }
+        if (
+          lens.principalOffset !== undefined &&
+          (!finiteTuple(lens.principalOffset, 2) ||
+            lens.principalOffset[0] < -0.5 ||
+            lens.principalOffset[0] > 0.5 ||
+            lens.principalOffset[1] < -0.5 ||
+            lens.principalOffset[1] > 0.5)
+        ) {
+          throw new Error(
+            `physics/invalid-sensor: Camera ${camera.id} lens.principalOffset must be [dx, dy] within [-0.5, 0.5]`,
+          );
+        }
+        if (
+          lens.vignette !== undefined &&
+          (typeof lens.vignette !== 'number' ||
+            !Number.isFinite(lens.vignette) ||
+            lens.vignette < 0 ||
+            lens.vignette > 1)
+        ) {
+          throw new Error(
+            `physics/invalid-sensor: Camera ${camera.id} lens.vignette must be within [0, 1]`,
+          );
+        }
+        if (
+          lens.noiseStd !== undefined &&
+          (typeof lens.noiseStd !== 'number' ||
+            !Number.isFinite(lens.noiseStd) ||
+            lens.noiseStd < 0)
+        ) {
+          throw new Error(
+            `physics/invalid-sensor: Camera ${camera.id} lens.noiseStd must be finite and non-negative`,
+          );
+        }
+        if (lens.circularMask !== undefined && typeof lens.circularMask !== 'boolean') {
+          throw new Error(
+            `physics/invalid-sensor: Camera ${camera.id} lens.circularMask must be a boolean`,
+          );
+        }
+      }
+      const model = lens?.model ?? 'pinhole';
+      const maxFovDeg = model === 'fisheye' ? 220 : 160;
       if (
         camera.fovDeg !== undefined &&
         (typeof camera.fovDeg !== 'number' ||
           !Number.isFinite(camera.fovDeg) ||
           camera.fovDeg <= 5 ||
-          camera.fovDeg >= 160)
+          camera.fovDeg >= maxFovDeg)
       ) {
         throw new Error(
-          `physics/invalid-sensor: Camera ${camera.id} fovDeg must be within (5, 160)`,
+          `physics/invalid-sensor: Camera ${camera.id} fovDeg must be within (5, ${maxFovDeg})`,
         );
+      }
+      if (model === 'fisheye') {
+        const fovDeg = camera.fovDeg ?? 60;
+        const alpha = (fovDeg * Math.PI) / 360;
+        const k1 = lens?.k1 ?? 0;
+        const k2 = lens?.k2 ?? 0;
+        const k3 = lens?.k3 ?? 0;
+        const k4 = lens?.k4 ?? 0;
+        const samples = 64;
+        for (let i = 1; i <= samples; i += 1) {
+          const theta = (alpha * i) / samples;
+          const t2 = theta * theta;
+          const deriv = 1 + t2 * (3 * k1 + t2 * (5 * k2 + t2 * (7 * k3 + t2 * 9 * k4)));
+          if (!Number.isFinite(deriv) || deriv <= 1e-6) {
+            throw new Error(
+              `physics/invalid-sensor: Camera ${camera.id} fisheye polynomial must be strictly increasing on [0, fovDeg/2]`,
+            );
+          }
+        }
+        const a2 = alpha * alpha;
+        const thetaDAlpha = alpha * (1 + a2 * (k1 + a2 * (k2 + a2 * (k3 + a2 * k4))));
+        if (!Number.isFinite(thetaDAlpha) || thetaDAlpha <= 1e-6) {
+          throw new Error(
+            `physics/invalid-sensor: Camera ${camera.id} fisheye focal scale must be positive at fovDeg/2`,
+          );
+        }
       }
       const nearMm = camera.nearMm ?? 10;
       const farMm = camera.farMm ?? 3000;

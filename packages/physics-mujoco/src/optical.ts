@@ -103,6 +103,112 @@ export function sampleRasterTexture(
   };
 }
 
+/** Zero-allocation raster texture RGB sampler for hot rendering loops. */
+export function sampleRasterTextureInto(
+  map: View3DRasterTexture,
+  u: number,
+  v: number,
+  fallbackColor: readonly [number, number, number] | undefined,
+  fallbackReflectance: number | undefined,
+  outRgb: [number, number, number],
+): void {
+  if (u < 0 || u > 1 || v < 0 || v > 1) {
+    if (fallbackColor !== undefined) {
+      outRgb[0] = fallbackColor[0];
+      outRgb[1] = fallbackColor[1];
+      outRgb[2] = fallbackColor[2];
+      return;
+    }
+    if (fallbackReflectance !== undefined) {
+      outRgb[0] = fallbackReflectance;
+      outRgb[1] = fallbackReflectance;
+      outRgb[2] = fallbackReflectance;
+      return;
+    }
+  }
+  const { width, height, format, data } = map;
+  const cu = u < 0 ? 0 : u > 1 ? 1 : u;
+  const cv = v < 0 ? 0 : v > 1 ? 1 : v;
+  const fxRaw = cu * width - 0.5;
+  const fyRaw = cv * height - 0.5;
+  const fx = fxRaw < 0 ? 0 : fxRaw > width - 1 ? width - 1 : fxRaw;
+  const fy = fyRaw < 0 ? 0 : fyRaw > height - 1 ? height - 1 : fyRaw;
+  const x0 = Math.floor(fx);
+  const x1 = x0 + 1 < width ? x0 + 1 : width - 1;
+  const tx = fx - x0;
+  const y0 = Math.floor(fy);
+  const y1 = y0 + 1 < height ? y0 + 1 : height - 1;
+  const ty = fy - y0;
+
+  if (format === 'gray') {
+    const row0 = y0 * width;
+    const row1 = y1 * width;
+    const g00 = (data[row0 + x0] ?? 0) / 255;
+    const g10 = (data[row0 + x1] ?? 0) / 255;
+    const g01 = (data[row1 + x0] ?? 0) / 255;
+    const g11 = (data[row1 + x1] ?? 0) / 255;
+    const g0 = g00 + (g10 - g00) * tx;
+    const g1 = g01 + (g11 - g01) * tx;
+    const g = clampUnit(g0 + (g1 - g0) * ty);
+    outRgb[0] = g;
+    outRgb[1] = g;
+    outRgb[2] = g;
+    return;
+  }
+
+  const i00 = (y0 * width + x0) * 4;
+  const i10 = (y0 * width + x1) * 4;
+  const i01 = (y1 * width + x0) * 4;
+  const i11 = (y1 * width + x1) * 4;
+  const inv255 = 1 / 255;
+
+  const r00 = (data[i00] ?? 0) * inv255;
+  const r10 = (data[i10] ?? 0) * inv255;
+  const r01 = (data[i01] ?? 0) * inv255;
+  const r11 = (data[i11] ?? 0) * inv255;
+  const r0 = r00 + (r10 - r00) * tx;
+  const r1 = r01 + (r11 - r01) * tx;
+  const r = clampUnit(r0 + (r1 - r0) * ty);
+
+  const g00 = (data[i00 + 1] ?? 0) * inv255;
+  const g10 = (data[i10 + 1] ?? 0) * inv255;
+  const g01 = (data[i01 + 1] ?? 0) * inv255;
+  const g11 = (data[i11 + 1] ?? 0) * inv255;
+  const g0 = g00 + (g10 - g00) * tx;
+  const g1 = g01 + (g11 - g01) * tx;
+  const g = clampUnit(g0 + (g1 - g0) * ty);
+
+  const b00 = (data[i00 + 2] ?? 0) * inv255;
+  const b10 = (data[i10 + 2] ?? 0) * inv255;
+  const b01 = (data[i01 + 2] ?? 0) * inv255;
+  const b11 = (data[i11 + 2] ?? 0) * inv255;
+  const b0 = b00 + (b10 - b00) * tx;
+  const b1 = b01 + (b11 - b01) * tx;
+  const b = clampUnit(b0 + (b1 - b0) * ty);
+
+  const a00 = (data[i00 + 3] ?? 0) * inv255;
+  const a10 = (data[i10 + 3] ?? 0) * inv255;
+  const a01 = (data[i01 + 3] ?? 0) * inv255;
+  const a11 = (data[i11 + 3] ?? 0) * inv255;
+  const a0 = a00 + (a10 - a00) * tx;
+  const a1 = a01 + (a11 - a01) * tx;
+  const a = clampUnit(a0 + (a1 - a0) * ty);
+
+  if (a < 1) {
+    const bgR = fallbackColor !== undefined ? fallbackColor[0] : (fallbackReflectance ?? 0);
+    const bgG = fallbackColor !== undefined ? fallbackColor[1] : (fallbackReflectance ?? 0);
+    const bgB = fallbackColor !== undefined ? fallbackColor[2] : (fallbackReflectance ?? 0);
+    const invA = 1 - a;
+    outRgb[0] = r * a + bgR * invA;
+    outRgb[1] = g * a + bgG * invA;
+    outRgb[2] = b * a + bgB * invA;
+    return;
+  }
+  outRgb[0] = r;
+  outRgb[1] = g;
+  outRgb[2] = b;
+}
+
 export interface CompiledGroundOpticalTexture {
   readonly raster: View3DRasterTexture;
   readonly sizeMm: readonly [number, number];
@@ -125,6 +231,27 @@ export function sampleGroundSurface(
     return undefined;
   }
   return sampleRasterTexture(ground.raster, u, v, fallbackColor, fallbackReflectance);
+}
+
+/** Zero-allocation ground surface RGB sampler for hot rendering loops. */
+export function sampleGroundSurfaceInto(
+  ground: CompiledGroundOpticalTexture,
+  xMm: number,
+  zMm: number,
+  fallbackColor: readonly [number, number, number] | undefined,
+  fallbackReflectance: number | undefined,
+  outRgb: [number, number, number],
+): boolean {
+  let u = xMm / ground.sizeMm[0] + 0.5;
+  let v = zMm / ground.sizeMm[1] + 0.5;
+  if (ground.repeat) {
+    u = ((u % 1) + 1) % 1;
+    v = ((v % 1) + 1) % 1;
+  } else if (u < 0 || u > 1 || v < 0 || v > 1) {
+    return false;
+  }
+  sampleRasterTextureInto(ground.raster, u, v, fallbackColor, fallbackReflectance, outRgb);
+  return true;
 }
 
 export interface CompiledSceneTapeSegment {
@@ -246,6 +373,56 @@ export function sampleSceneTapes(
     }
   }
   return undefined;
+}
+
+/** Zero-allocation scene tape RGB sampler for hot rendering loops. */
+export function sampleSceneTapesInto(
+  tapes: readonly CompiledSceneTape[],
+  xMm: number,
+  yMm: number,
+  zMm: number,
+  outRgb: [number, number, number],
+): boolean {
+  for (let ti = tapes.length - 1; ti >= 0; ti -= 1) {
+    const tape = tapes[ti]!;
+    if (
+      xMm < tape.minX ||
+      xMm > tape.maxX ||
+      yMm < tape.minY ||
+      yMm > tape.maxY ||
+      zMm < tape.minZ ||
+      zMm > tape.maxZ
+    ) {
+      continue;
+    }
+    const maxDistSq = tape.halfWidthMm * tape.halfWidthMm;
+    const segs = tape.segments;
+    for (let si = 0; si < segs.length; si += 1) {
+      const seg = segs[si]!;
+      const dx = seg.bx - seg.ax;
+      const dy = seg.by - seg.ay;
+      const dz = seg.bz - seg.az;
+      let t = 0;
+      if (seg.lenSq > 1e-6) {
+        t = ((xMm - seg.ax) * dx + (yMm - seg.ay) * dy + (zMm - seg.az) * dz) / seg.lenSq;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+      }
+      const cx = seg.ax + t * dx;
+      const cy = seg.ay + t * dy;
+      const cz = seg.az + t * dz;
+      if (Math.abs(yMm - cy) > 12) continue;
+      const dxH = xMm - cx;
+      const dzH = zMm - cz;
+      if (dxH * dxH + dzH * dzH <= maxDistSq) {
+        outRgb[0] = tape.color[0];
+        outRgb[1] = tape.color[1];
+        outRgb[2] = tape.color[2];
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function buildOpticalSampler(

@@ -20,7 +20,12 @@ import type {
   ModelWeldState,
 } from '@mica-js/sdk/fused';
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
-import { addImuNoise, createNormalSampler, hashSeed } from './sensor-noise.js';
+import {
+  addImuNoise,
+  createCachedNormalSampler,
+  createNormalSampler,
+  hashSeed,
+} from './sensor-noise.js';
 import { beginDrag, beginRighting } from './drag.js';
 import {
   PhysicsRuntimeError,
@@ -51,6 +56,7 @@ import {
   type CompiledMjcfImu,
   type CompiledMjcfSampleRay,
 } from './mjcf.js';
+import { buildCameraRayTable } from './camera-optics.js';
 import {
   renderCameraFrame,
   scanRayArray,
@@ -509,6 +515,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
 
       const cameraMap = new Map<string, LiveCameraEntry>();
       for (const cam of compiled.cameras) {
+        const seed = hashSeed(baseSeed, cam.instanceId, `camera:${cam.cameraId}`);
         cameraMap.set(`${cam.instanceId}\u0000${cam.cameraId}`, {
           mjBodyId: resolveBodyId(cam.bodyMjName),
           pose: cam.pose,
@@ -518,6 +525,15 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
           nearMm: cam.nearMm,
           farMm: cam.farMm,
           format: cam.format,
+          rayTable: buildCameraRayTable({
+            width: cam.width,
+            height: cam.height,
+            fovDeg: cam.fovDeg,
+            ...(cam.lens === undefined ? {} : { lens: cam.lens }),
+          }),
+          noiseStd: cam.lens?.noiseStd ?? 0,
+          seed,
+          sampleNoise: createCachedNormalSampler(seed),
         });
       }
 
@@ -1339,6 +1355,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
                 xquat,
                 geomXpos,
                 geomXmat,
+                false,
               );
               camerasOut.push({
                 instanceId: ref.instanceId,
@@ -1627,6 +1644,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             data.xquat as Float64Array,
             data.geom_xpos as Float64Array,
             data.geom_xmat as Float64Array,
+            true,
           );
         },
         readRayArray(instanceId, arrayId): ModelRayArraySample {
@@ -1784,6 +1802,9 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             entry.driftEnuM = [0, 0, 0];
             entry.prevPosM = undefined;
             entry.velMicaMS = [0, 0, 0];
+          }
+          for (const entry of cameraMap.values()) {
+            entry.sampleNoise = createCachedNormalSampler(entry.seed);
           }
           for (const entry of rayArrayMap.values()) {
             entry.sampleNoise = createNormalSampler(entry.seed);

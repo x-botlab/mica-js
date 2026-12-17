@@ -281,6 +281,62 @@ describe('DebugOverlay high-level sensor layers', () => {
       scene.dispose();
     }
   });
+
+  it('clamps ultra-wide and fisheye camera frustums without coordinate blowup or inversion', () => {
+    const scene = new RenderScene(vi.fn());
+    scene.place(
+      makePlacement('rover', {
+        pose: IDENTITY_POSE,
+        bodies: [{ id: 'base', kind: 'dynamic', massKg: 1, pose: IDENTITY_POSE }],
+        cameras: [
+          {
+            id: 'fe170',
+            body: 'base',
+            pose: IDENTITY_POSE,
+            width: 188,
+            height: 120,
+            fovDeg: 170,
+            lens: { model: 'fisheye', fovAxis: 'diagonal', k1: -0.05 },
+          },
+          {
+            id: 'fe200',
+            body: 'base',
+            pose: IDENTITY_POSE,
+            width: 188,
+            height: 120,
+            fovDeg: 200,
+            lens: { model: 'fisheye', fovAxis: 'diagonal' },
+          },
+        ],
+      }),
+    );
+
+    scene.root.updateWorldMatrix(true, true);
+    const overlay = new DebugOverlay(scene, []);
+    try {
+      const camGroup = overlay.root.children[3]!;
+      expect(camGroup.children.length).toBe(2);
+      for (const child of camGroup.children) {
+        const segs = child as LineSegments;
+        const pos = segs.geometry.getAttribute('position');
+        expect(pos.count).toBeGreaterThan(0);
+        for (let i = 0; i < pos.count; i += 1) {
+          const x = pos.getX(i);
+          const y = pos.getY(i);
+          const z = pos.getZ(i);
+          expect(Number.isFinite(x)).toBe(true);
+          expect(Number.isFinite(y)).toBe(true);
+          expect(Number.isFinite(z)).toBe(true);
+          expect(Math.abs(x)).toBeLessThan(1500);
+          expect(Math.abs(y)).toBeLessThan(1500);
+          expect(z).toBeGreaterThanOrEqual(0);
+        }
+      }
+    } finally {
+      overlay.dispose();
+      scene.dispose();
+    }
+  });
 });
 
 describe('cameraFrameToRgba', () => {
