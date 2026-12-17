@@ -1,5 +1,15 @@
 # @mica-js/editor
 
+## 0.22.3
+
+### Patch Changes
+
+- Updated dependencies [0b90e1f]
+  - @mica-js/simulator@2.23.0
+  - @mica-js/sdk@0.25.0
+  - @mica-js/backend@0.2.2
+  - @mica-js/physics-mujoco@0.3.2
+
 ## 0.22.2
 
 ### Patch Changes

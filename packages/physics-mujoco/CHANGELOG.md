@@ -1,5 +1,13 @@
 # @mica-js/physics-mujoco
 
+## 0.3.2
+
+### Patch Changes
+
+- Updated dependencies [0b90e1f]
+  - @mica-js/sdk@0.25.0
+  - @mica-js/backend@0.2.2
+
 ## 0.3.1
 
 ### Patch Changes
