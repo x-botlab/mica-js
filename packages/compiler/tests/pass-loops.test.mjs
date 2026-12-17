@@ -22,7 +22,9 @@ import {
   computeCpuArenaLayout,
   createCpuArenaViews,
   instantiateCpuArtifact,
+  loopFoldPass,
   optimizeCpuBlock,
+  runPassPipeline,
   verifyCpuBlock,
 } from '../dist/index.js';
 
@@ -774,6 +776,53 @@ test('generalized affine & memcopy bailouts: wraparound, step=0, wrong direction
     ir.condBranch(ir.ltUI32(n, ir.constI32(20)), pc, pc + 4);
     return { size: 4, cycles: 2 };
   });
+
+  // Pre-indexed pointer updates (r0 += 4; v = load [r0], or r1 += 4; store [r1], v) must NOT fold as post-indexed memcopy
+  for (const [label, decodePreIndexed] of [
+    [
+      'pre-indexed src memcopy',
+      (pc, _b, _base, ir) => {
+        ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(4)));
+        const v = ir.load('bus', 4, ir.readReg('r0'), false);
+        ir.store('bus', 4, ir.readReg('r1'), v);
+        ir.writeReg('r1', ir.addI32(ir.readReg('r1'), ir.constI32(4)));
+        const c = ir.subI32(ir.readReg('r2'), ir.constI32(1));
+        ir.writeReg('r2', c);
+        ir.condBranch(ir.neI32(c, ir.constI32(0)), pc, pc + 4);
+        return { size: 4, cycles: 3 };
+      },
+    ],
+    [
+      'pre-indexed dst memcopy',
+      (pc, _b, _base, ir) => {
+        const v = ir.load('bus', 4, ir.readReg('r0'), false);
+        ir.writeReg('r1', ir.addI32(ir.readReg('r1'), ir.constI32(4)));
+        ir.store('bus', 4, ir.readReg('r1'), v);
+        ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(4)));
+        const c = ir.subI32(ir.readReg('r2'), ir.constI32(1));
+        ir.writeReg('r2', c);
+        ir.condBranch(ir.neI32(c, ir.constI32(0)), pc, pc + 4);
+        return { size: 4, cycles: 3 };
+      },
+    ],
+  ]) {
+    const rawPre = buildCpuBlock(new CpuIrSessionBuilder(), {
+      layout,
+      coreIndex: 0,
+      entryPc: 0,
+      code: new Uint8Array(64),
+      codeBase: 0,
+      codeLimit: 4,
+      decodeInstruction: decodePreIndexed,
+    });
+    const standaloneOpt = runPassPipeline(layout, rawPre, [loopFoldPass], {
+      verify: true,
+      verifyBlock: verifyCpuBlock,
+    });
+    assert.equal(standaloneOpt.loopFold, undefined, `${label} standalone loopFoldPass must bail`);
+    const fullOpt = optimizeCpuBlock(layout, rawPre, { verify: true, verifyBlock: verifyCpuBlock });
+    assert.equal(fullOpt.loopFold, undefined, `${label} optimizeCpuBlock must bail`);
+  }
 });
 
 test('memcopy loop fold: width 1/2/4, forward/backward overlap, cross-space ROM->RAM, watchpoint/MMIO fallback', () => {

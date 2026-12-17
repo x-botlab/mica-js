@@ -182,8 +182,9 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
   const lastBase = (opCount - 1) * IR_STRIDE;
   const termOp = tape[lastBase]! as CpuOp;
 
-  const regWrites: { regIdx: number; valId: number }[] = [];
+  const regWrites: { opIdx: number; regIdx: number; valId: number }[] = [];
   const memLoads: {
+    opIdx: number;
     resId: number;
     spaceIdx: number;
     width: number;
@@ -192,6 +193,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
     addrId: number;
   }[] = [];
   const memStores: {
+    opIdx: number;
     spaceIdx: number;
     width: number;
     bigEndian: boolean;
@@ -230,6 +232,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
     } else if (op === CpuOp.LOAD) {
       const flags = tape[base + 4]!;
       memLoads.push({
+        opIdx: i,
         resId: tape[base + 1]!,
         addrId: tape[base + 2]!,
         spaceIdx: tape[base + 3]!,
@@ -240,6 +243,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
     } else if (op === CpuOp.STORE) {
       const flags = tape[base + 4]!;
       memStores.push({
+        opIdx: i,
         spaceIdx: tape[base + 1]!,
         width: unpackMemWidth(flags),
         bigEndian: unpackMemBigEndian(flags),
@@ -247,7 +251,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
         valId: tape[base + 3]!,
       });
     } else if (op === CpuOp.WRITE_REG) {
-      regWrites.push({ regIdx: tape[base + 1]!, valId: tape[base + 2]! });
+      regWrites.push({ opIdx: i, regIdx: tape[base + 1]!, valId: tape[base + 2]! });
     } else if (isValueOp(op)) {
       valDefOp.set(tape[base + 1]!, i);
     }
@@ -684,6 +688,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
     const srcWriteRaw = nonPcWrites.find((w) => w.regIdx === srcRegIdx);
     const dstWriteRaw = nonPcWrites.find((w) => w.regIdx === dstRegIdx);
     if (srcWriteRaw === undefined || dstWriteRaw === undefined) return undefined;
+    if (ld.opIdx >= srcWriteRaw.opIdx || st.opIdx >= dstWriteRaw.opIdx) return undefined;
 
     const srcUpd = matchAffineUpdate(srcWriteRaw.valId);
     const dstUpd = matchAffineUpdate(dstWriteRaw.valId);
