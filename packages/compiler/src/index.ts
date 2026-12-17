@@ -187,4 +187,3 @@ export type {
   ResumableProgram,
   ResourceHandle,
 } from './types.js';
-export * from './direct-jit/wasm-bb/index.js';

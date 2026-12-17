@@ -103,10 +103,6 @@ export interface InstanceBoard {
   readonly batchExecution: boolean;
   /** Effective board fusion admission; true in throughput mode unless opted out or blocked by hooks. */
   readonly boardFusion: boolean;
-  /** Opt-in shared Wasm basic-block JIT backing & runtime; false in precise mode. */
-  readonly wasmBlockJit: boolean;
-  /** Opt-in Wasm basic-block self-loop codegen; false in precise mode. */
-  readonly wasmBlockSelfLoop: boolean;
   recordBatch(kind: BatchKind, stage: BatchStage): void;
   declineBatch(kind: BatchKind, reason: BatchDecline): undefined;
   /** Monotonic count of resource-version mutations on the whole board. */
@@ -348,7 +344,7 @@ export class Instance {
   >;
   readonly memories = new Map<string, Uint8Array>();
   private readonly memoryViews = new Map<string, DataView>();
-  readonly memorySizes = new Map<string, number>();
+  private readonly memorySizes = new Map<string, number>();
   readonly pins = new Map<string, ElectricalPin>();
   readonly channels = new Map<string, Channel>();
   readonly notificationInputs = new Set<string>();
@@ -1836,11 +1832,11 @@ export class Instance {
       if (!step.done) throw new TypeError('Creation assertion suspended');
     }
   }
-  allocate(prebuiltMemories?: ReadonlyMap<string, Uint8Array>): void {
+  allocate(): void {
     for (const [name, length] of this.memorySizes) {
-      const bytes = prebuiltMemories?.get(name) ?? new Uint8Array(length);
+      const bytes = new Uint8Array(length);
       this.memories.set(name, bytes);
-      this.memoryViews.set(name, new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+      this.memoryViews.set(name, new DataView(bytes.buffer));
     }
     this.memorySizes.clear();
   }
@@ -2214,7 +2210,6 @@ export class Instance {
       'shareDirectArtifacts',
       'translationIdentity',
       'directTier',
-      'wasmBlocks',
       'debug',
       'translate',
     ]);
@@ -2230,15 +2225,6 @@ export class Instance {
       typeof options.translate !== 'function'
     )
       throw this.board.error('INVALID_BINDING', 'Invalid JIT binding', this);
-    if (Object.hasOwn(options, 'wasmBlocks') && options.wasmBlocks !== undefined) {
-      if (
-        typeof options.wasmBlocks !== 'object' ||
-        options.wasmBlocks === null ||
-        typeof options.wasmBlocks.translateBlock !== 'function' ||
-        !Array.isArray(options.wasmBlocks.cores)
-      )
-        throw this.board.error('INVALID_BINDING', 'Invalid wasmBlocks provider', this);
-    }
     if (Object.hasOwn(options, 'debug')) {
       dataObject(options.debug, ['isGuestPc']);
       if (

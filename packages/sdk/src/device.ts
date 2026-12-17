@@ -1,11 +1,4 @@
-export {
-  BB_EXIT_TRAP_FAULT,
-  BB_EXIT_TRAP_MMIO,
-  BB_EXIT_TRAP_SMC,
-  BB_EXIT_TRAP_SYNC,
-  prepareJitAot,
-  registerJitTemplates,
-} from '@mica-js/simulator/device';
+export { prepareJitAot, registerJitTemplates } from '@mica-js/simulator/device';
 export type {
   BorrowedBytes,
   ReadonlyBytes,
@@ -25,11 +18,6 @@ export type {
   TopicMessage,
   JitHost,
   JitOptions,
-  JitWasmBlockCoreSpec,
-  JitWasmBlockTranslateInput,
-  JitWasmBlockProvider,
-  WasmBasicBlockInput,
-  WasmBasicBlockStep,
   JitRegistration,
   JitTraceHints,
   JitTemplate,
