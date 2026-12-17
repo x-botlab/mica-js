@@ -1,5 +1,10 @@
 import { CCB_CYCLE_PS_OFF, type CpuArenaViews } from '@mica-js/compiler';
-import type { CpuClockDomain, CpuClockDomainOptions, CpuTimer } from '../../types';
+import {
+  SimulationError,
+  type CpuClockDomain,
+  type CpuClockDomainOptions,
+  type CpuTimer,
+} from '../../types';
 import type { Instance, InstanceBoard } from '../instance';
 import { MAX_TIME, time } from '../execution';
 import { dataObject, integer } from '../../values';
@@ -51,6 +56,7 @@ class CpuTimerImpl implements CpuTimer {
       try {
         this.onExpire();
       } catch (cause) {
+        if (cause instanceof SimulationError) throw cause;
         throw domain.board.wrap(cause, 'DEVICE_CALLBACK_FAILED', 'execute', owner);
       }
       if (!domain.board.boundaryIsClean()) {
