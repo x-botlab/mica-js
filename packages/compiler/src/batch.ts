@@ -72,6 +72,57 @@ export interface ProcessBatchProof {
   readonly wait: Extract<OperationIR, { readonly kind: 'wait' }>;
 }
 
+/** One fixed-cadence `wait` phase inside a `BurstProcessPlan`. */
+export interface BurstProcessPhase {
+  /** Real `frame.pc` of this `wait` resume block in the compiled `ResumableProgram`. */
+  readonly resumeBlock: number;
+  /** Statically constant positive duration in ps, or 0 when loop-invariant dynamic. */
+  readonly durationPs: number;
+}
+
+/**
+ * Compiler proof for a generic fixed-cadence DDL `process` burst loop (serial/parallel
+ * waveform generators, scanline drivers, and multi-phase `wait` loops).
+ */
+export interface BurstProcessPlan {
+  /** Block id of the loop header (`test` for `while`, `head` for `loop`) in `ResumableProgram`. */
+  readonly loopHeaderBlock: number;
+  /** All `wait` resume blocks belonging to this burst loop body. */
+  readonly phases: readonly BurstProcessPhase[];
+  /** Sum of constant phase durations across one full loop iteration (0 if any phase is dynamic). */
+  readonly cyclePs: number;
+  /** Minimum constant phase duration across all phases (0 if all phases are dynamic). */
+  readonly minPhasePs: number;
+  /** Every `wait` inside the loop has a statically constant or loop-invariant positive cadence. */
+  readonly fixedCadence: boolean;
+  /** Pin names written via `writeIntent` inside this loop body. */
+  readonly writtenPins: readonly string[];
+  /** State names written inside this loop body. */
+  readonly writtenStates: readonly string[];
+  /** Memory names read inside this loop body. */
+  readonly readMemories: readonly string[];
+  /** Memory names written inside this loop body. */
+  readonly writtenMemories: readonly string[];
+  /** True when the loop reads any pin, sample, derived value, or calls a helper. */
+  readonly readsPins: boolean;
+}
+
+export type BurstWaitOp = Extract<OperationIR, { readonly kind: 'wait' | 'elapse' }>;
+
+/** Internal compiler proof returned before `resumeBlock` ids are assigned by the emitter. */
+export interface BurstProcessProof {
+  readonly waits: readonly {
+    readonly wait: BurstWaitOp;
+    readonly durationPs: number;
+  }[];
+  readonly fixedCadence: boolean;
+  readonly writtenPins: readonly string[];
+  readonly writtenStates: readonly string[];
+  readonly readMemories: readonly string[];
+  readonly writtenMemories: readonly string[];
+  readonly readsPins: boolean;
+}
+
 interface Entry {
   readonly operation: OperationIR;
   readonly at: number;
@@ -670,6 +721,246 @@ export function proveProcessBatchLoop(
       step.outputs,
     );
     return Object.freeze({ plan, wait });
+  } catch {
+    return undefined;
+  }
+}
+
+interface InvariantDurationResult {
+  readonly invariant: boolean;
+  readonly isConstant: boolean;
+  readonly constantPs: number;
+}
+
+function analyzeLoopInvariantDuration(
+  id: number,
+  resultsById: ReadonlyMap<number, OperationIR>,
+  bodyDeclaredLocals: ReadonlySet<number>,
+  writtenStates: ReadonlySet<string>,
+  writtenLocals: ReadonlySet<number>,
+  visiting: Set<number>,
+): InvariantDurationResult {
+  if (visiting.has(id)) return { invariant: false, isConstant: false, constantPs: 0 };
+  const op = resultsById.get(id);
+  if (op === undefined) return { invariant: false, isConstant: false, constantPs: 0 };
+  visiting.add(id);
+  try {
+    switch (op.kind) {
+      case 'constant':
+        if (
+          op.constant.kind === 'number' &&
+          op.type.kind === 'number' &&
+          Number.isSafeInteger(op.constant.value)
+        ) {
+          return { invariant: true, isConstant: true, constantPs: op.constant.value };
+        }
+        return { invariant: false, isConstant: false, constantPs: 0 };
+      case 'unary': {
+        const inner = analyzeLoopInvariantDuration(
+          op.value,
+          resultsById,
+          bodyDeclaredLocals,
+          writtenStates,
+          writtenLocals,
+          visiting,
+        );
+        if (!inner.invariant) return inner;
+        if (inner.isConstant) {
+          if (op.operator === 'positive') return inner;
+          if (op.operator === 'negate') {
+            return { invariant: true, isConstant: true, constantPs: -inner.constantPs };
+          }
+        }
+        return { invariant: true, isConstant: false, constantPs: 0 };
+      }
+      case 'binary': {
+        const left = analyzeLoopInvariantDuration(
+          op.left,
+          resultsById,
+          bodyDeclaredLocals,
+          writtenStates,
+          writtenLocals,
+          visiting,
+        );
+        if (!left.invariant) return left;
+        const right = analyzeLoopInvariantDuration(
+          op.right,
+          resultsById,
+          bodyDeclaredLocals,
+          writtenStates,
+          writtenLocals,
+          visiting,
+        );
+        if (!right.invariant) return right;
+        if (left.isConstant && right.isConstant) {
+          let folded: number | undefined;
+          if (op.operator === 'add') folded = left.constantPs + right.constantPs;
+          else if (op.operator === 'subtract') folded = left.constantPs - right.constantPs;
+          else if (op.operator === 'multiply') folded = left.constantPs * right.constantPs;
+          else if (op.operator === 'divide' && right.constantPs !== 0)
+            folded = Math.trunc(left.constantPs / right.constantPs);
+          if (folded !== undefined && Number.isSafeInteger(folded)) {
+            return { invariant: true, isConstant: true, constantPs: folded };
+          }
+        }
+        return { invariant: true, isConstant: false, constantPs: 0 };
+      }
+      case 'read':
+        if (op.resource === 'property') {
+          return { invariant: true, isConstant: false, constantPs: 0 };
+        }
+        if (op.resource === 'state' && !writtenStates.has(op.name)) {
+          return { invariant: true, isConstant: false, constantPs: 0 };
+        }
+        return { invariant: false, isConstant: false, constantPs: 0 };
+      case 'localRead':
+        if (!bodyDeclaredLocals.has(op.local) && !writtenLocals.has(op.local)) {
+          return { invariant: true, isConstant: false, constantPs: 0 };
+        }
+        return { invariant: false, isConstant: false, constantPs: 0 };
+      default:
+        return { invariant: false, isConstant: false, constantPs: 0 };
+    }
+  } finally {
+    visiting.delete(id);
+  }
+}
+
+/**
+ * Prove an innermost fixed-cadence `while` or `loop` inside a DDL process body (including
+ * nested scanline / serial / parallel waveform generators with 1..16 `wait` phases).
+ */
+export function proveBurstProcessLoop(
+  analysis: BodyAnalysis,
+  operation: Extract<OperationIR, { readonly kind: 'while' | 'loop' }>,
+): BurstProcessProof | undefined {
+  try {
+    const waits: BurstWaitOp[] = [];
+    const writtenPins = new Set<string>();
+    const writtenStates = new Set<string>();
+    const writtenLocals = new Set<number>();
+    const bodyDeclaredLocals = new Set<number>();
+    const readMemories = new Set<string>();
+    const writtenMemories = new Set<string>();
+    let readsPins = false;
+    let rejected = false;
+
+    const scanRegion = (region: RegionIR): void => {
+      for (const op of region.operations) {
+        if (rejected) return;
+        switch (op.kind) {
+          case 'receive':
+          case 'while':
+          case 'loop':
+          case 'stop':
+          case 'redirect':
+            rejected = true;
+            return;
+          case 'wait':
+          case 'elapse':
+            waits.push(op);
+            if (waits.length > 16) {
+              rejected = true;
+              return;
+            }
+            break;
+          case 'writeIntent':
+            if (op.pin.kind === 'pin' && op.pin.name.length > 0) writtenPins.add(op.pin.name);
+            break;
+          case 'write':
+            if (op.resource === 'state' && op.name.length > 0) writtenStates.add(op.name);
+            break;
+          case 'local':
+            bodyDeclaredLocals.add(op.local);
+            break;
+          case 'localWrite':
+            writtenLocals.add(op.local);
+            break;
+          case 'read':
+            if (op.resource === 'derived') readsPins = true;
+            break;
+          case 'readSample':
+          case 'call':
+          case 'callValue':
+            readsPins = true;
+            break;
+          case 'if':
+            scanRegion(op.yes);
+            if (op.no !== undefined) scanRegion(op.no);
+            break;
+          case 'match':
+            for (const arm of op.arms) scanRegion(arm.body);
+            if (op.otherwise !== undefined) scanRegion(op.otherwise);
+            break;
+          case 'select':
+            scanRegion(op.yes.body);
+            scanRegion(op.no.body);
+            break;
+          case 'and':
+          case 'or':
+            scanRegion(op.right.body);
+            break;
+          case 'copyBytes': {
+            const mem = memoryName(op.memory);
+            if (mem !== undefined) readMemories.add(mem);
+            break;
+          }
+          default:
+            if (loadKinds.has(op.kind) && 'memory' in op) {
+              const name = memoryName(op.memory);
+              if (name !== undefined) readMemories.add(name);
+            } else if (storeKinds.has(op.kind) && 'memory' in op) {
+              const name = memoryName(op.memory);
+              if (name !== undefined) writtenMemories.add(name);
+            }
+            break;
+        }
+      }
+    };
+
+    if (operation.kind === 'while') {
+      scanRegion(operation.test.body);
+      if (rejected) return undefined;
+    }
+    scanRegion(operation.body);
+    if (rejected || waits.length === 0) return undefined;
+
+    const resultsById = new Map<number, OperationIR>();
+    for (const node of analysis.nodes) {
+      if ('result' in node.operation) {
+        resultsById.set(node.operation.result, node.operation);
+      }
+    }
+
+    const phases: { readonly wait: BurstWaitOp; readonly durationPs: number }[] = [];
+    for (const wait of waits) {
+      const dur = analyzeLoopInvariantDuration(
+        wait.duration,
+        resultsById,
+        bodyDeclaredLocals,
+        writtenStates,
+        writtenLocals,
+        new Set(),
+      );
+      if (!dur.invariant) return undefined;
+      if (dur.isConstant && dur.constantPs <= 0) return undefined;
+      phases.push(
+        Object.freeze({
+          wait,
+          durationPs: dur.isConstant ? dur.constantPs : 0,
+        }),
+      );
+    }
+
+    return Object.freeze({
+      waits: Object.freeze(phases),
+      fixedCadence: true,
+      writtenPins: Object.freeze([...writtenPins]),
+      writtenStates: Object.freeze([...writtenStates]),
+      readMemories: Object.freeze([...readMemories]),
+      writtenMemories: Object.freeze([...writtenMemories]),
+      readsPins,
+    });
   } catch {
     return undefined;
   }

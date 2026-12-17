@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createDeviceBuilder, types } from '@mica-js/device-model';
 import { compileResumableBody, proveJitBatch, RESUMABLE_TICKS } from '../dist/index.js';
 
 /**
@@ -676,4 +677,83 @@ test('multiple proven top-level loops carry distinct actual resume blocks', () =
   assert.notEqual(fill.resumeBlock, advance.resumeBlock);
   assert.match(program.run.toString(), new RegExp(`case ${fill.resumeBlock}:`));
   assert.match(program.run.toString(), new RegExp(`case ${advance.resumeBlock}:`));
+});
+
+test('BurstProcessPlan proves nested 2-phase fixed-cadence waveform loop and declines mutated wait duration', () => {
+  const b = createDeviceBuilder({ name: 'BurstScanline' });
+  b.memory({ name: 'source', length: 256 });
+  b.state({ name: 'row', type: types.number, initial: 0 });
+  b.state({ name: 'col', type: types.number, initial: 0 });
+  b.pin({ name: 'VDD' });
+  b.pin({ name: 'GND' });
+  b.pin({ name: 'PCLK' });
+  b.pin({ name: 'D0' });
+  b.start((body) => {
+    const hi = body.resistor('VDD', body.constant(types.number, 25));
+    const lo = body.resistor('GND', body.constant(types.number, 25));
+    body.while(
+      (t) => t.lessThan(t.readState('row', types.number), t.constant(types.number, 4)),
+      (outer) => {
+        outer.writeState('col', outer.constant(types.number, 0));
+        outer.while(
+          (t) => t.lessThan(t.readState('col', types.number), t.constant(types.number, 188)),
+          (inner) => {
+            const col = inner.readState('col', types.number);
+            const px = inner.load8('source', col);
+            const d0Intent = inner.select(
+              types.intent,
+              inner.notEqual(
+                types.number,
+                inner.bitAnd(px, inner.constant(types.number, 1)),
+                inner.constant(types.number, 0),
+              ),
+              () => hi,
+              () => lo,
+            );
+            inner.writeIntent('D0', d0Intent);
+            inner.writeIntent('PCLK', lo);
+            inner.wait(inner.constant(types.number, 50));
+            inner.writeIntent('PCLK', hi);
+            inner.writeState('col', inner.add(col, inner.constant(types.number, 1)));
+            inner.wait(inner.constant(types.number, 50));
+          },
+        );
+        outer.writeState(
+          'row',
+          outer.add(outer.readState('row', types.number), outer.constant(types.number, 1)),
+        );
+        outer.wait(outer.constant(types.number, 100));
+      },
+    );
+  });
+  const ir = b.finish();
+  const startDecl = ir.declarations.find((d) => d.kind === 'start');
+  assert.ok(startDecl);
+  const program = compileResumableBody(startDecl.body, { burstLoops: true });
+  assert.ok(program);
+  assert.ok(program.burstLoops);
+  assert.equal(program.burstLoops.length, 1);
+  const plan = program.burstLoops[0];
+  assert.equal(plan.phases.length, 2);
+  assert.equal(plan.cyclePs, 100);
+  assert.equal(plan.minPhasePs, 50);
+  assert.equal(plan.fixedCadence, true);
+  assert.equal(plan.readsPins, false);
+  assert.deepEqual([...plan.writtenPins].sort(), ['D0', 'PCLK']);
+  assert.deepEqual(plan.readMemories, ['source']);
+  assert.notEqual(plan.phases[0].resumeBlock, plan.phases[1].resumeBlock);
+  assert.match(program.run.toString(), new RegExp(`case ${plan.phases[0].resumeBlock}:`));
+  assert.match(program.run.toString(), new RegExp(`case ${plan.phases[1].resumeBlock}:`));
+
+  // Dynamic wait duration mutated inside loop must decline BurstProcessPlan
+  reset();
+  const dynBody = [];
+  const d = read(dynBody, 'dur');
+  write(dynBody, 'dur', binary(dynBody, 'add', d, constant(dynBody, 10)));
+  wait(dynBody, d);
+  const dynProg = compileResumableBody(regionOf(whileLoop(loopTest(16), dynBody)), {
+    burstLoops: true,
+  });
+  assert.ok(dynProg);
+  assert.equal(dynProg.burstLoops, undefined);
 });

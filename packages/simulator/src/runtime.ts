@@ -24,6 +24,7 @@ import { analyzeOscillatorProcess, OscillatorParking } from './runtime/oscillato
 import { registerPublishGate } from './runtime/publish-gate';
 import {
   batchStats,
+  getBurstProcessLookup,
   type BatchDecline,
   type BatchKind,
   type BatchStage,
@@ -353,6 +354,8 @@ class BoardRuntime implements Board {
   readonly directTracePolicy: ReturnType<typeof captureTracePolicy>;
   readonly cpuQuantum: number;
   executionEnd = 0;
+  private burstProcessEntries = 0;
+  private burstProcessSteps = 0;
   readonly onDidError: Event<RuntimeDiagnostic> = (listener, thisArgs, disposables) =>
     this.errors.event(
       (diagnostic) => {
@@ -714,6 +717,8 @@ class BoardRuntime implements Board {
       bindings: Object.freeze(this.instances.map((instance) => instance.bindingReport())),
       oscillatorParks: this.oscillatorParking?.parks ?? 0,
       oscillatorWakes: this.oscillatorParking?.wakes ?? 0,
+      burstEntries: this.burstProcessEntries,
+      burstSteps: this.burstProcessSteps,
     });
   }
   /**
@@ -2998,19 +3003,46 @@ class BoardRuntime implements Board {
     this.events.push(prepared.due, process);
     return true;
   }
+  private hasRunnableCpuAtOrBefore(limitPs: number): boolean {
+    const cores = this.cpuCores;
+    const end = this.executionEnd;
+    for (let i = 0; i < cores.length; i++) {
+      const c = cores[i]!;
+      if (
+        c.active &&
+        c.runState === 'run' &&
+        !c.debugState.halted &&
+        c.localTimePs <= limitPs &&
+        c.localTimePs < end
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
   /**
    * Same suspension contract as `drive`, driven by the body's own pc and reused frame:
    * the body reports ticks/receive through the frame and returns whether it suspended.
+   * For proven fixed-cadence `BurstProcessPlan` loops in throughput mode, executes
+   * consecutive phases inline without event-heap push/pop churn until a competing event,
+   * runnable CPU/JIT, enqueued process, or horizon forces preemption.
    */
   private driveResumable(process: Process, program: ResumableProgram, value?: unknown): void {
-    this.oscillatorParking?.beforeResume(process);
+    const parking = this.oscillatorParking;
+    parking?.beforeResume(process);
     const instance = process.instance;
-    this.current = instance;
-    process.state = 'running';
     const state = (process.frame ??= frame(program));
     const host = instance.host;
+    const burstLookup =
+      this.execution === 'throughput' && !parking?.tracks(process)
+        ? getBurstProcessLookup(program)
+        : undefined;
     let input = value;
+    let burstSteps = 0;
+    const BURST_MAX_STEPS = 1_000_000;
     for (;;) {
+      this.current = instance;
+      process.state = 'running';
       state.value = input;
       if (!program.run(host, undefined, undefined, state)) {
         if (
@@ -3023,7 +3055,7 @@ class BoardRuntime implements Board {
         )
           this.boundary('process');
         process.state = 'idle';
-        this.oscillatorParking?.resetHistory(process);
+        parking?.resetHistory(process);
         if (process.pending) {
           process.pending = false;
           this.enqueue(process);
@@ -3055,7 +3087,81 @@ class BoardRuntime implements Board {
       const due = this.time + duration;
       if (!(due <= MAX_TIME)) time(due);
       process.state = 'waiting';
-      const parking = this.oscillatorParking;
+
+      const burstPlan =
+        burstLookup !== undefined && duration > 0
+          ? burstLookup.byResumeBlock.get(state.pc)
+          : undefined;
+      const burstAdmitted =
+        burstPlan !== undefined && burstPlan.writtenPins.length > 0 && this.boardFusion;
+
+      if (burstAdmitted) {
+        if (
+          this.boundaryStats === undefined &&
+          this.pendingElectricalSlot === -1 &&
+          this.observations.size === 0
+        ) {
+          if (this.pendingSwitchedLength !== 0) {
+            this.publishSwitchedNets();
+          }
+          let settledClean = true;
+          if (
+            this.pendingElectricalSlot === -1 &&
+            this.observations.size === 0 &&
+            this.pendingFusedLength !== 0
+          ) {
+            settledClean = this.settleFusedSwitched(this.time, instance);
+          }
+          if (
+            !settledClean ||
+            this.pendingElectricalSlot !== -1 ||
+            this.pendingSwitchedLength !== 0 ||
+            this.pendingFusedLength !== 0 ||
+            this.observations.size !== 0 ||
+            (this.deferredDeadLength !== 0 && burstPlan.readsPins)
+          ) {
+            this.boundary('process');
+          }
+        } else if (
+          this.boundaryStats !== undefined ||
+          this.pendingElectricalSlot !== -1 ||
+          this.pendingSwitchedLength !== 0 ||
+          this.pendingFusedLength !== 0 ||
+          this.deferredDeadLength !== 0 ||
+          this.observations.size !== 0
+        ) {
+          this.boundary('process');
+        }
+
+        if (
+          !this.isFaulted &&
+          this.status === 'ready' &&
+          this.phase === 'execute' &&
+          burstSteps < BURST_MAX_STEPS &&
+          due <= this.executionEnd &&
+          due < this.events.nextTime &&
+          this.models.length === 0 &&
+          this.readyJits.length === 0 &&
+          (this.waitingJits.size === 0 ||
+            (this.waiterEpoch === this.waitingScanEpoch && this.pollingWaiterCount === 0)) &&
+          (this.cpuCores.length === 0 || !this.hasRunnableCpuAtOrBefore(due))
+        ) {
+          if (burstSteps === 0) this.burstProcessEntries++;
+          burstSteps++;
+          this.burstProcessSteps++;
+          this.time = due;
+          input = undefined;
+          continue;
+        }
+
+        if (this.deferredDeadLength !== 0) {
+          this.commitDeferredDeadWrites();
+        }
+        if (this.isFaulted) return;
+        this.events.push(due, process);
+        return;
+      }
+
       // The ticks suspension includes the process's own writes, including staged dead pins.
       if (this.deferredDeadLength !== 0 && parking?.tracks(process))
         this.commitDeferredDeadWrites();

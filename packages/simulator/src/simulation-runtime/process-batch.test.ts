@@ -1086,4 +1086,196 @@ describe('process batch registration', () => {
       board.dispose();
     }
   });
+
+  it('BurstProcessPlan executes multi-phase scanline waveform loops with near-zero heap churn and exact precise parity', () => {
+    const PIXELS = 128;
+    const HALF_PS = 50;
+
+    const txB = createDeviceBuilder({ name: `WaveformScanlineTx${serial++}` });
+    txB.memory({ name: 'frame', length: PIXELS });
+    txB.state({ name: 'col', type: types.number, initial: 0 });
+    txB.pin({ name: 'VDD' });
+    txB.pin({ name: 'GND' });
+    txB.pin({ name: 'PCLK', low: 0.8, high: 2.0 });
+    txB.pin({ name: 'D0', low: 0.8, high: 2.0 });
+    txB.pin({ name: 'D1', low: 0.8, high: 2.0 });
+    txB.pin({ name: 'UNUSED', low: 0.8, high: 2.0 });
+    txB.start((body) => {
+      const hi = body.resistor('VDD', body.constant(types.number, 25));
+      const lo = body.resistor('GND', body.constant(types.number, 25));
+      body.while(
+        (t) => t.lessThan(t.readState('col', types.number), t.constant(types.number, PIXELS)),
+        (step) => {
+          const col = step.readState('col', types.number);
+          const px = step.load8('frame', col);
+          const d0Intent = step.select(
+            types.intent,
+            step.notEqual(
+              types.number,
+              step.bitAnd(px, step.constant(types.number, 1)),
+              step.constant(types.number, 0),
+            ),
+            () => hi,
+            () => lo,
+          );
+          const d1Intent = step.select(
+            types.intent,
+            step.notEqual(
+              types.number,
+              step.bitAnd(px, step.constant(types.number, 2)),
+              step.constant(types.number, 0),
+            ),
+            () => hi,
+            () => lo,
+          );
+          step.writeIntent('D0', d0Intent);
+          step.writeIntent('D1', d1Intent);
+          step.writeIntent('UNUSED', d0Intent);
+          step.writeIntent('PCLK', lo);
+          step.wait(step.constant(types.number, HALF_PS));
+          step.writeIntent('PCLK', hi);
+          step.writeState('col', step.add(col, step.constant(types.number, 1)));
+          step.wait(step.constant(types.number, HALF_PS));
+        },
+      );
+    });
+    const txModel = txB.finish();
+
+    const rxB = createDeviceBuilder({ name: `WaveformScanlineRx${serial++}` });
+    rxB.pin({ name: 'PCLK', low: 0.8, high: 2.0 });
+    rxB.pin({ name: 'D0', low: 0.8, high: 2.0 });
+    rxB.pin({ name: 'D1', low: 0.8, high: 2.0 });
+    rxB.memory({ name: 'captured', length: PIXELS });
+    rxB.state({ name: 'count', type: types.number, initial: 0 });
+    rxB.state({ name: 'lastEdgeTime', type: types.number, initial: -1 });
+    rxB.reaction(
+      {
+        name: 'onPclk',
+        sourcePath: ['PCLK', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'prev',
+        current: 'curr',
+        captures: [],
+      },
+      {},
+      (b, { previous, current }) => {
+        b.if(
+          b.and(b.equal(types.logic, previous, types.logic.members.low), (r) =>
+            r.equal(types.logic, current, types.logic.members.high),
+          ),
+          (rising) => {
+            const b0 = rising.select(
+              types.number,
+              rising.equal(
+                types.logic,
+                rising.field(rising.readSample('D0'), 'level'),
+                types.logic.members.high,
+              ),
+              (t) => t.constant(types.number, 1),
+              (f) => f.constant(types.number, 0),
+            );
+            const b1 = rising.select(
+              types.number,
+              rising.equal(
+                types.logic,
+                rising.field(rising.readSample('D1'), 'level'),
+                types.logic.members.high,
+              ),
+              (t) => t.constant(types.number, 2),
+              (f) => f.constant(types.number, 0),
+            );
+            const idx = rising.readState('count', types.number);
+            rising.store8('captured', idx, rising.bitOr(b0, b1));
+            rising.writeState('count', rising.add(idx, rising.constant(types.number, 1)));
+            rising.writeState('lastEdgeTime', rising.now());
+          },
+        );
+      },
+    );
+    const rxModel = rxB.finish();
+
+    const frame = new Uint8Array(PIXELS);
+    for (let i = 0; i < PIXELS; i++) frame[i] = (i * 3 + 1) & 3;
+
+    const runMode = (execution: 'precise' | 'throughput') => {
+      const lib = createDeviceLibrary([
+        { id: 'tx', model: txModel, create: () => ({ sync() {}, dispose() {} }) },
+        { id: 'rx', model: rxModel, create: () => ({ sync() {}, dispose() {} }) },
+      ]);
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'tx', type: 'tx' },
+            { id: 'rx', type: 'rx' },
+          ],
+          nets: [
+            { id: 'vdd', voltage: 3.3, pins: [{ instance: 'tx', pin: 'VDD' }] },
+            { id: 'gnd', voltage: 0, pins: [{ instance: 'tx', pin: 'GND' }] },
+            {
+              id: 'pclk',
+              pins: [
+                { instance: 'tx', pin: 'PCLK' },
+                { instance: 'rx', pin: 'PCLK' },
+              ],
+            },
+            {
+              id: 'd0',
+              pins: [
+                { instance: 'tx', pin: 'D0' },
+                { instance: 'rx', pin: 'D0' },
+              ],
+            },
+            {
+              id: 'd1',
+              pins: [
+                { instance: 'tx', pin: 'D1' },
+                { instance: 'rx', pin: 'D1' },
+              ],
+            },
+          ],
+        },
+        { execution },
+      );
+      const instances = (board as unknown as { instances: readonly Instance[] }).instances;
+      instances[0]!.memories.get('frame')!.set(frame);
+      const readCounters = countEvents(board);
+      // Also test external event preemption mid-scanline (at t = 3250 ps)
+      const queue = (
+        board as unknown as {
+          events: { push(time: number, value: () => void): void };
+        }
+      ).events;
+      let externalAt = -1;
+      queue.push(3250, () => {
+        externalAt = board.time;
+      });
+      board.runUntil(PIXELS * HALF_PS * 2 + 100);
+      const counters = readCounters();
+      const captured = new Uint8Array(instances[1]!.memories.get('captured')!);
+      const count = instances[1]!.states.get('count') as number;
+      const lastEdgeTime = instances[1]!.states.get('lastEdgeTime') as number;
+      const report = (
+        board as unknown as Record<symbol, () => { burstEntries: number; burstSteps: number }>
+      )[Symbol.for('mica-js.simulator/processes')]!();
+      board.dispose();
+      return { counters, captured, count, lastEdgeTime, externalAt, report };
+    };
+
+    const precise = runMode('precise');
+    const burst = runMode('throughput');
+
+    expect(precise.count).toBe(PIXELS);
+    expect([...precise.captured]).toEqual([...frame]);
+    expect(burst.count).toBe(PIXELS);
+    expect([...burst.captured]).toEqual([...frame]);
+    expect(burst.lastEdgeTime).toBe(precise.lastEdgeTime);
+    expect(burst.externalAt).toBe(3250);
+    expect(precise.externalAt).toBe(3250);
+    // BurstProcessPlan eliminates >95% of scheduler heap pushes/pops (only ~2 bursts around externalAt)!
+    expect(burst.report.burstEntries).toBeGreaterThanOrEqual(2);
+    expect(burst.report.burstSteps).toBeGreaterThanOrEqual(PIXELS * 2 - 4);
+    expect(burst.counters.pushes).toBeLessThan(precise.counters.pushes / 20);
+    expect(burst.counters.pops).toBeLessThan(precise.counters.pops / 20);
+  });
 });
