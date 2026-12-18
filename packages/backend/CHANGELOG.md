@@ -1,5 +1,11 @@
 # @mica-js/backend
 
+## 0.2.4
+
+### Patch Changes
+
+- @mica-js/sdk@0.26.1
+
 ## 0.2.3
 
 ### Patch Changes
