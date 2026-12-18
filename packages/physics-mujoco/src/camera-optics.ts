@@ -14,6 +14,21 @@ export interface CompiledCameraTileCones {
   readonly maxRz: Float32Array;
 }
 
+export interface CompiledCameraSuperTileCones {
+  /** Number of 8x8 tiles per super-tile along each axis (4 => 32x32 pixels). */
+  readonly tileSpan: 4;
+  readonly superCols: number;
+  readonly superRows: number;
+  readonly validTileCounts: Uint8Array;
+  readonly axisX: Float32Array;
+  readonly axisY: Float32Array;
+  readonly axisZ: Float32Array;
+  readonly cosHalfAngle: Float32Array;
+  readonly sinHalfAngle: Float32Array;
+  readonly minRz: Float32Array;
+  readonly maxRz: Float32Array;
+}
+
 export interface CompiledCameraRayTable {
   /** Per-pixel unit ray direction [rx, ry, rz] in camera-local frame (+rx right, +ry up, +rz forward). */
   readonly rayDirs: Float64Array;
@@ -25,6 +40,8 @@ export interface CompiledCameraRayTable {
   readonly rayZ: Float32Array;
   /** Precomputed 8x8 pixel tile bounding cones in camera-local space. */
   readonly tiles: CompiledCameraTileCones;
+  /** Precomputed 32x32 pixel super-tile (4x4 child tiles) bounding cones for 2-level hierarchical BVH culling. */
+  readonly superTiles: CompiledCameraSuperTileCones;
   /** Allocated only when at least one pixel is masked out (circularMask / max angle / non-monotone foldback). */
   readonly validMask?: Uint8Array;
   /** Allocated only when `vignette > 0`, gains in [0, 1]. */
@@ -416,6 +433,133 @@ function buildCameraTileCones(
   };
 }
 
+function buildCameraSuperTileCones(
+  tiles: CompiledCameraTileCones,
+  radialDepth: boolean,
+): CompiledCameraSuperTileCones {
+  const tileSpan = 4 as const;
+  const { tileCols, tileRows } = tiles;
+  const superCols = Math.ceil(tileCols / tileSpan);
+  const superRows = Math.ceil(tileRows / tileSpan);
+  const superCount = superCols * superRows;
+
+  const validTileCounts = new Uint8Array(superCount);
+  const axisX = new Float32Array(superCount);
+  const axisY = new Float32Array(superCount);
+  const axisZ = new Float32Array(superCount);
+  const cosHalfAngle = new Float32Array(superCount);
+  const sinHalfAngle = new Float32Array(superCount);
+  const minRz = new Float32Array(superCount);
+  const maxRz = new Float32Array(superCount);
+
+  for (let sty = 0; sty < superRows; sty += 1) {
+    const ty0 = sty * tileSpan;
+    const ty1 = Math.min(tileRows, ty0 + tileSpan);
+    for (let stx = 0; stx < superCols; stx += 1) {
+      const tx0 = stx * tileSpan;
+      const tx1 = Math.min(tileCols, tx0 + tileSpan);
+      const si = sty * superCols + stx;
+
+      let count = 0;
+      let sx = 0;
+      let sy = 0;
+      let sz = 0;
+      let sMinRz = 1;
+      let sMaxRz = -1;
+      let firstAx = 0;
+      let firstAy = 0;
+      let firstAz = 1;
+
+      for (let ty = ty0; ty < ty1; ty += 1) {
+        const row = ty * tileCols;
+        for (let tx = tx0; tx < tx1; tx += 1) {
+          const ti = row + tx;
+          if (tiles.validCounts[ti] === 0) continue;
+          const ax = tiles.axisX[ti]!;
+          const ay = tiles.axisY[ti]!;
+          const az = tiles.axisZ[ti]!;
+          if (count === 0) {
+            firstAx = ax;
+            firstAy = ay;
+            firstAz = az;
+          }
+          count += 1;
+          sx += ax;
+          sy += ay;
+          sz += az;
+          const cMin = tiles.minRz[ti]!;
+          const cMax = tiles.maxRz[ti]!;
+          if (cMin < sMinRz) sMinRz = cMin;
+          if (cMax > sMaxRz) sMaxRz = cMax;
+        }
+      }
+
+      validTileCounts[si] = count;
+      if (count === 0) {
+        axisZ[si] = 1;
+        cosHalfAngle[si] = 1;
+        sinHalfAngle[si] = 0;
+        minRz[si] = 1;
+        maxRz[si] = 1;
+        continue;
+      }
+
+      const len = Math.hypot(sx, sy, sz);
+      let ax = firstAx;
+      let ay = firstAy;
+      let az = firstAz;
+      if (len > 1e-12) {
+        const inv = 1 / len;
+        ax = sx * inv;
+        ay = sy * inv;
+        az = sz * inv;
+      }
+      axisX[si] = ax;
+      axisY[si] = ay;
+      axisZ[si] = az;
+      const qax = axisX[si]!;
+      const qay = axisY[si]!;
+      const qaz = axisZ[si]!;
+
+      let maxAngle = 0;
+      for (let ty = ty0; ty < ty1; ty += 1) {
+        const row = ty * tileCols;
+        for (let tx = tx0; tx < tx1; tx += 1) {
+          const ti = row + tx;
+          if (tiles.validCounts[ti] === 0) continue;
+          const dot = Math.max(
+            -1,
+            Math.min(1, tiles.axisX[ti]! * qax + tiles.axisY[ti]! * qay + tiles.axisZ[ti]! * qaz),
+          );
+          const childCos = Math.max(-1, Math.min(1, tiles.cosHalfAngle[ti]!));
+          const ang = Math.acos(dot) + Math.acos(childCos);
+          if (ang > maxAngle) maxAngle = ang;
+        }
+      }
+
+      const padded = Math.min(Math.PI, maxAngle + 2e-4);
+      cosHalfAngle[si] = Math.cos(padded);
+      sinHalfAngle[si] = Math.sin(padded);
+      minRz[si] = radialDepth ? sMinRz : Math.max(1e-6, sMinRz);
+      maxRz[si] = sMaxRz;
+    }
+  }
+
+  return {
+    tileSpan,
+    superCols,
+    superRows,
+    validTileCounts,
+    axisX,
+    axisY,
+    axisZ,
+    cosHalfAngle,
+    sinHalfAngle,
+    minRz,
+    maxRz,
+  };
+}
+
 export function buildCameraRayTable(spec: CameraRayTableSpec): CompiledCameraRayTable {
   const cacheKey = buildRayTableCacheKey(spec);
   const cached = rayTableCache.get(cacheKey);
@@ -575,6 +719,7 @@ export function buildCameraRayTable(spec: CameraRayTableSpec): CompiledCameraRay
 
   const validMask = hasInvalid ? maskBuf : undefined;
   const tiles = buildCameraTileCones(width, height, rayX, rayY, rayZ, validMask, radialDepth);
+  const superTiles = buildCameraSuperTileCones(tiles, radialDepth);
 
   const table: CompiledCameraRayTable = {
     rayDirs,
@@ -582,6 +727,7 @@ export function buildCameraRayTable(spec: CameraRayTableSpec): CompiledCameraRay
     rayY,
     rayZ,
     tiles,
+    superTiles,
     ...(validMask !== undefined ? { validMask } : {}),
     ...(vignetteGain !== undefined ? { vignetteGain } : {}),
     radialDepth,

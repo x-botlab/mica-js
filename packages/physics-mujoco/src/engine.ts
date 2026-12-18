@@ -558,19 +558,6 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         geomsByBodyId.set(cg.mjBodyId, list);
       }
 
-      const cameraSceneRuntime: CameraSceneRuntime | undefined =
-        cameraMap.size > 0
-          ? createCameraSceneRuntime(
-              cameraGeoms,
-              Array.from(cameraMap.values()),
-              data.xpos as Float64Array,
-              data.xquat as Float64Array,
-              data.geom_xpos as Float64Array,
-              data.geom_xmat as Float64Array,
-            )
-          : undefined;
-      let worldStepEpoch = 0;
-
       const rayArrayMap = new Map<string, LiveRayArrayEntry>();
       for (const a of compiled.rayArrays) {
         const seed = hashSeed(baseSeed, a.instanceId, `rayarr:${a.rayArrayId}`);
@@ -585,6 +572,19 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
           sampleNoise: createNormalSampler(seed),
         });
       }
+
+      const cameraSceneRuntime: CameraSceneRuntime | undefined =
+        cameraMap.size > 0 || rayArrayMap.size > 0
+          ? createCameraSceneRuntime(
+              cameraGeoms,
+              Array.from(cameraMap.values()),
+              data.xpos as Float64Array,
+              data.xquat as Float64Array,
+              data.geom_xpos as Float64Array,
+              data.geom_xmat as Float64Array,
+            )
+          : undefined;
+      let worldStepEpoch = 0;
 
       const ftSensorMap = new Map<string, ForceTorqueRuntime>();
       for (const ft of compiled.forceTorqueSensors) {
@@ -1252,6 +1252,8 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
                 xquat,
                 geomXpos,
                 geomXmat,
+                cameraSceneRuntime,
+                worldStepEpoch,
               );
               rayArraysOut.push({
                 instanceId,
@@ -1685,6 +1687,8 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             data.xquat as Float64Array,
             data.geom_xpos as Float64Array,
             data.geom_xmat as Float64Array,
+            cameraSceneRuntime,
+            worldStepEpoch,
           );
         },
         readForceTorque(instanceId, sensorId): ModelForceTorqueSample {
