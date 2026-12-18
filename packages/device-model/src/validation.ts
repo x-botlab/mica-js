@@ -228,32 +228,117 @@ function merge(states: State[], identities: Identities): State | undefined {
   }
   return out;
 }
+const EFFECT_OPS = new Set<string>([
+  'write',
+  'writeIntent',
+  'send',
+  'notify',
+  'now',
+  'random',
+  'wait',
+  'receive',
+  'elapse',
+  'waitUntil',
+  'stop',
+  'redirect',
+  'debugTrap',
+  ...stores,
+]);
+const CREATION_READ_OPS = new Set<string>(['readSample', 'memoryLength', 'copyBytes', ...loads]);
+const CREATION_REF_OPS = new Set<string>(['resistor', 'combineIntents', 'refEqual']);
+const SYNC_SUSPEND_OPS = new Set<string>(['wait', 'receive', 'elapse', 'waitUntil', 'stop']);
+const PROCESS_JIT_OPS = new Set<string>(['elapse', 'waitUntil', 'stop']);
+const JIT_PROCESS_OPS = new Set<string>(['wait', 'receive']);
+
+function walkStack(
+  region: RegionIR,
+  visit: (op: OperationIR, p: InputPath) => void,
+  stack: (string | number)[],
+): void {
+  const ops = region.operations;
+  stack.push('operations');
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i]!;
+    stack.push(i);
+    visit(op, stack);
+    switch (op.kind) {
+      case 'if':
+        stack.push('yes');
+        walkStack(op.yes, visit, stack);
+        stack.pop();
+        if (op.no) {
+          stack.push('no');
+          walkStack(op.no, visit, stack);
+          stack.pop();
+        }
+        break;
+      case 'match': {
+        stack.push('arms');
+        const arms = op.arms;
+        for (let j = 0; j < arms.length; j++) {
+          stack.push(j, 'body');
+          walkStack(arms[j]!.body, visit, stack);
+          stack.pop();
+          stack.pop();
+        }
+        stack.pop();
+        if (op.otherwise) {
+          stack.push('otherwise');
+          walkStack(op.otherwise, visit, stack);
+          stack.pop();
+        }
+        break;
+      }
+      case 'while':
+        stack.push('body');
+        walkStack(op.body, visit, stack);
+        stack.pop();
+        stack.push('test', 'body');
+        walkStack(op.test.body, visit, stack);
+        stack.pop();
+        stack.pop();
+        break;
+      case 'loop':
+        stack.push('body');
+        walkStack(op.body, visit, stack);
+        stack.pop();
+        break;
+      case 'and':
+      case 'or':
+        stack.push('right', 'body');
+        walkStack(op.right.body, visit, stack);
+        stack.pop();
+        stack.pop();
+        break;
+      case 'select':
+        stack.push('yes', 'body');
+        walkStack(op.yes.body, visit, stack);
+        stack.pop();
+        stack.pop();
+        stack.push('no', 'body');
+        walkStack(op.no.body, visit, stack);
+        stack.pop();
+        stack.pop();
+        break;
+      case 'assert':
+        if (op.message) {
+          stack.push('message', 'body');
+          walkStack(op.message.body, visit, stack);
+          stack.pop();
+          stack.pop();
+        }
+        break;
+    }
+    stack.pop();
+  }
+  stack.pop();
+}
 function walk(
   region: RegionIR,
   visit: (op: OperationIR, p: InputPath) => void,
   path: InputPath = [],
 ): void {
-  region.operations.forEach((op, i) => {
-    const p = [...path, 'operations', i];
-    visit(op, p);
-    for (const key of ['yes', 'no', 'otherwise', 'body'] as const) {
-      const nested =
-        key in op ? (op as Partial<Record<typeof key, RegionIR | ValueRegionIR>>)[key] : undefined;
-      if (nested) {
-        const valueRegion = 'body' in nested;
-        walk(valueRegion ? nested.body : nested, visit, [
-          ...p,
-          key,
-          ...(valueRegion ? ['body'] : []),
-        ]);
-      }
-    }
-    if (op.kind === 'while') walk(op.test.body, visit, [...p, 'test', 'body']);
-    if (op.kind === 'assert' && op.message) walk(op.message.body, visit, [...p, 'message', 'body']);
-    if (op.kind === 'and' || op.kind === 'or') walk(op.right.body, visit, [...p, 'right', 'body']);
-    if (op.kind === 'match')
-      op.arms.forEach((a, j) => walk(a.body, visit, [...p, 'arms', j, 'body']));
-  });
+  walkStack(region, visit, path.length === 0 ? [] : path.slice());
 }
 class DeclarationIndex {
   readonly declarations: Map<string, DeclarationIR>;
@@ -337,7 +422,7 @@ class Validator {
     return this.index.functions;
   }
   error(code: Parameters<typeof fail>[0], message: string, path: InputPath, node?: object): never {
-    return fail(code, message, path, 'finalize', (node as Located | undefined)?.source);
+    return fail(code, message, path.slice(), 'finalize', (node as Located | undefined)?.source);
   }
   name(name: string, p: InputPath): void {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || reserved.has(name))
@@ -485,15 +570,16 @@ class Validator {
     };
   }
   body(body: RegionIR, c: Context, p: InputPath): void {
-    const out = this.region(body, c, { facts: new Map(), locals: new Map() }, p);
+    const stack = p.slice();
+    const out = this.region(body, c, { facts: new Map(), locals: new Map() }, stack);
     if (c.returns && out.normal)
       this.error(
         'IR_CONTROL_FLOW',
         'A value-returning body has a normal path without returnValue.',
-        p,
+        stack,
         body,
       );
-    this.effects(body, c.mode, p);
+    this.effects(body, c.mode, stack);
   }
   computation(value: ComputationIR, expected: VType, mode: Mode, p: InputPath): void {
     this.type(value.type, [...p, 'type']);
@@ -515,102 +601,112 @@ class Validator {
     // roll back only this region's additions when returning to its parent.
     const { results, visibleResults } = c;
     const resultStart = visibleResults.length;
-    for (let i = 0; i < body.operations.length; i++) {
-      const op = body.operations[i]!,
-        q = [...p, 'operations', i];
+    const q = p as (string | number)[];
+    const ops = body.operations;
+    const opCount = ops.length;
+    let i = 0;
+    let op!: OperationIR;
+    let s!: State;
+    const get = (id: number, expected?: VType): Info => {
+      const info = results.get(id);
+      if (!info)
+        this.error(
+          'IR_SCOPE',
+          `Result ${id} is not visible or is used before its definition.`,
+          q,
+          op,
+        );
+      if (expected) this.expect(info.type, expected, q, op);
+      return info;
+    };
+    const result = (t: VType, details?: Partial<Info>): Info => {
+      const output = op as OperationIR & ResultIR;
+      if (!sameType(output.type, t)) {
+        this.expect(output.type, t, [...q, 'type'], op);
+      }
+      const value: Info = details
+        ? { type: output.type, key: `v:${output.result}`, ...details }
+        : { type: output.type, key: `v:${output.result}` };
+      results.set(output.result, value);
+      visibleResults.push(output.result);
+      return value;
+    };
+    const slot = (id: number): Slot => {
+      const v = s.locals.get(id);
+      if (!v)
+        this.error('IR_SCOPE', 'Local is not visible or not initialized.', [...q, 'local'], op);
+      return v;
+    };
+    const child = (
+      region: RegionIR,
+      branch: State,
+      key: string,
+      overrides?: Partial<Context>,
+    ): Flow => {
+      q.push(key);
+      const nextCtx = overrides
+        ? { ...c, tail: c.tail && i === opCount - 1, ...overrides }
+        : c.tail && i !== opCount - 1
+          ? { ...c, tail: false }
+          : c;
+      const out = lexical(this.region(region, nextCtx, branch, q), branch.locals);
+      q.pop();
+      return out;
+    };
+    const accumulate = (f: Flow): void => {
+      if (f.breaks.length) flow.breaks.push(...f.breaks);
+      if (f.continues.length) flow.continues.push(...f.continues);
+      if (f.yielded.length) flow.yielded.push(...f.yielded);
+      if (f.yieldStates.length) flow.yieldStates.push(...f.yieldStates);
+    };
+    const valueRegion = (
+      value: ValueRegionIR,
+      expected: VType,
+      branch: State,
+      key: string,
+    ): { flow: Flow; value?: Info } => {
+      q.push(key, 'type');
+      this.type(value.type, q);
+      this.expect(value.type, expected, q);
+      q.pop();
+      q.push('body');
+      const f = lexical(
+        this.region(value.body, { ...c, valueRegion: expected, loop: 0, tail: false }, branch, q),
+        branch.locals,
+      );
+      q.pop();
+      if (f.normal) {
+        this.error('IR_CONTROL_FLOW', 'A value region has a normal path without yield.', q, value);
+      }
+      q.pop();
+      return {
+        flow: f,
+        ...(f.yielded.length
+          ? {
+              value: {
+                type: expected,
+                key: `region:${'result' in op ? op.result : undefined}:${key}`,
+                yes: intersect(f.yielded.map((v) => v.yes ?? new Map())),
+                no: intersect(f.yielded.map((v) => v.no ?? new Map())),
+              },
+            }
+          : {}),
+      };
+    };
+    q.push('operations');
+    for (i = 0; i < opCount; i++) {
+      op = ops[i]!;
+      q.push(i);
       if (!state)
         this.error('IR_CONTROL_FLOW', 'Operation follows an unconditional path terminator.', q, op);
-      const s: State = state;
-      const get = (id: number, expected?: VType): Info => {
-        const info = results.get(id);
-        if (!info)
-          this.error(
-            'IR_SCOPE',
-            `Result ${id} is not visible or is used before its definition.`,
-            q,
-            op,
-          );
-        if (expected) this.expect(info.type, expected, q, op);
-        return info;
-      };
-      const result = (t: VType, details: Partial<Info> = {}): Info => {
-        const output = op as OperationIR & ResultIR;
-        this.expect(output.type, t, [...q, 'type'], op);
-        const value: Info = { type: output.type, key: `v:${output.result}`, ...details };
-        results.set(output.result, value);
-        visibleResults.push(output.result);
-        return value;
-      };
+      s = state;
       if ('result' in op) {
-        this.type(op.type, [...q, 'type']);
+        const vt = inner(op.type);
+        if (vt.kind === 'enum' || vt.kind === 'record') this.type(op.type, [...q, 'type']);
         if (c.resultIds.has(op.result))
           this.error('IR_SCOPE', `Duplicate result ${op.result}.`, [...q, 'result'], op);
         c.resultIds.add(op.result);
       }
-      const slot = (id: number): Slot => {
-        const v = s.locals.get(id);
-        if (!v)
-          this.error('IR_SCOPE', 'Local is not visible or not initialized.', [...q, 'local'], op);
-        return v;
-      };
-      const child = (
-        region: RegionIR,
-        branch: State,
-        key: string,
-        overrides: Partial<Context> = {},
-      ): Flow =>
-        lexical(
-          this.region(
-            region,
-            { ...c, tail: c.tail && i === body.operations.length - 1, ...overrides },
-            branch,
-            [...q, key],
-          ),
-          branch.locals,
-        );
-      const accumulate = (f: Flow): void => {
-        flow.breaks.push(...f.breaks);
-        flow.continues.push(...f.continues);
-        flow.yielded.push(...f.yielded);
-        flow.yieldStates.push(...f.yieldStates);
-      };
-      const valueRegion = (
-        value: ValueRegionIR,
-        expected: VType,
-        branch: State,
-        key: string,
-      ): { flow: Flow; value?: Info } => {
-        this.type(value.type, [...q, key, 'type']);
-        this.expect(value.type, expected, [...q, key, 'type']);
-        const f = lexical(
-          this.region(value.body, { ...c, valueRegion: expected, loop: 0, tail: false }, branch, [
-            ...q,
-            key,
-            'body',
-          ]),
-          branch.locals,
-        );
-        if (f.normal)
-          this.error(
-            'IR_CONTROL_FLOW',
-            'A value region has a normal path without yield.',
-            [...q, key],
-            value,
-          );
-        return {
-          flow: f,
-          ...(f.yielded.length
-            ? {
-                value: {
-                  type: expected,
-                  key: `region:${'result' in op ? op.result : undefined}:${key}`,
-                  yes: intersect(f.yielded.map((v) => v.yes ?? new Map())),
-                  no: intersect(f.yielded.map((v) => v.no ?? new Map())),
-                },
-              }
-            : {}),
-        };
-      };
       switch (op.kind) {
         case 'constant': {
           this.constant(op.constant, op.type, [...q, 'constant']);
@@ -1177,46 +1273,34 @@ class Validator {
           state = undefined;
           break;
       }
+      q.pop();
     }
+    q.pop();
     if (state) flow.normal = state;
     while (visibleResults.length > resultStart) results.delete(visibleResults.pop()!);
     return flow;
   }
   effects(body: RegionIR, mode: Mode, path: InputPath): void {
+    const pure = mode === 'creation' || mode === 'initial' || mode === 'pure';
+    const creation = mode === 'creation' || mode === 'initial';
+    const isReactionOrProcess = mode === 'reaction' || mode === 'process';
+    const isSyncMode = mode === 'sync' || mode === 'reaction' || mode === 'pure';
     walk(
       body,
       (op, p) => {
-        const pure = ['creation', 'initial', 'pure'].includes(mode),
-          creation = ['creation', 'initial'].includes(mode);
-        const effect = [
-          'write',
-          'writeIntent',
-          'send',
-          'notify',
-          'now',
-          'random',
-          'wait',
-          'receive',
-          'elapse',
-          'waitUntil',
-          'stop',
-          'redirect',
-          'debugTrap',
-          ...stores,
-        ].includes(op.kind);
-        if (pure && effect)
-          this.error('IR_EFFECT', `${op.kind} is not allowed in ${mode} code.`, p, op);
+        const kind = op.kind;
+        if (pure && EFFECT_OPS.has(kind))
+          this.error('IR_EFFECT', `${kind} is not allowed in ${mode} code.`, p, op);
         if (
           creation &&
-          ((op.kind === 'read' && !['property', 'const'].includes(op.resource)) ||
-            ['readSample', 'memoryLength', 'copyBytes', ...loads].includes(op.kind))
+          ((kind === 'read' && op.resource !== 'property' && op.resource !== 'const') ||
+            CREATION_READ_OPS.has(kind))
         )
           this.error('IR_EFFECT', 'Creation computations cannot read runtime resources.', p, op);
         if (
           mode === 'creation' &&
-          (['resistor', 'combineIntents', 'refEqual'].includes(op.kind) ||
-            ((op.kind === 'call' || op.kind === 'callValue') &&
-              op.args.some((a) => a.kind !== 'value')))
+          (CREATION_REF_OPS.has(kind) ||
+            ((kind === 'call' || kind === 'callValue') && op.args.some((a) => a.kind !== 'value')))
         )
           this.error(
             'IR_EFFECT',
@@ -1224,21 +1308,18 @@ class Validator {
             p,
             op,
           );
-        if (['reaction', 'process'].includes(mode) && op.kind === 'redirect')
+        if (isReactionOrProcess && kind === 'redirect')
           this.error('IR_EFFECT', 'Control redirection requires a bound JIT entry.', p, op);
-        if (['reaction', 'process'].includes(mode) && op.kind === 'debugTrap')
+        if (isReactionOrProcess && kind === 'debugTrap')
           this.error('IR_EFFECT', 'debugTrap requires a JIT-capable context.', p, op);
-        if (
-          ['sync', 'reaction', 'pure'].includes(mode) &&
-          ['wait', 'receive', 'elapse', 'waitUntil', 'stop'].includes(op.kind)
-        )
+        if (isSyncMode && SYNC_SUSPEND_OPS.has(kind))
           this.error('IR_EFFECT', 'Synchronous code cannot suspend or use JIT control.', p, op);
-        if (mode === 'process' && ['elapse', 'waitUntil', 'stop'].includes(op.kind))
+        if (mode === 'process' && PROCESS_JIT_OPS.has(kind))
           this.error('IR_EFFECT', 'Process code cannot use JIT control.', p, op);
-        if (mode === 'jit' && ['wait', 'receive'].includes(op.kind))
+        if (mode === 'jit' && JIT_PROCESS_OPS.has(kind))
           this.error('IR_EFFECT', 'JIT code cannot use process suspension.', p, op);
-        if (op.kind === 'call' || op.kind === 'callValue' || op.kind === 'waitUntil') {
-          const name = op.kind === 'waitUntil' ? op.predicate : op.name;
+        if (kind === 'call' || kind === 'callValue' || kind === 'waitUntil') {
+          const name = kind === 'waitUntil' ? op.predicate : op.name;
           const fn = this.functions.get(name);
           if (fn && pure && !fn.pure)
             this.error(
@@ -1669,6 +1750,27 @@ export function validateDeviceIR(input: unknown): DeviceIR {
   }
 }
 
+const validatedJitExtensions = new WeakMap<
+  DeviceIR,
+  WeakMap<readonly FunctionDeclaration[], DeviceIR>
+>();
+const capturedJitFunctionTables = new WeakSet<readonly FunctionDeclaration[]>();
+const schemaCheckedJitTables = new WeakSet<readonly FunctionDeclaration[]>();
+
+function freezeTrustedIR<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (Object.isFrozen(value)) return value;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) freezeTrustedIR(value[i]);
+    return Object.freeze(value);
+  }
+  const obj = value as Record<string, unknown>;
+  for (const key in obj) {
+    if (Object.hasOwn(obj, key)) freezeTrustedIR(obj[key]);
+  }
+  return Object.freeze(value);
+}
+
 /**
  * Bind a JIT-local function table to a validated device. The base can only refer
  * to its existing names, so the extension can reuse its frozen declarations.
@@ -1680,17 +1782,31 @@ export function validateJitFunctions(
   const base = validateDeviceIR(device);
   if (functions.length === 0) return base;
 
+  const immutable = capturedJitFunctionTables.has(functions);
+  if (immutable) {
+    const cached = validatedJitExtensions.get(base)?.get(functions);
+    if (cached !== undefined) return cached;
+  }
+
   try {
     const extension = validateJitFunctionExtension(base, functions);
-    if (extension !== undefined) return extension;
+    if (extension !== undefined) {
+      if (immutable) {
+        let byTable = validatedJitExtensions.get(base);
+        if (byTable === undefined) {
+          byTable = new WeakMap();
+          validatedJitExtensions.set(base, byTable);
+        }
+        byTable.set(functions, extension);
+      }
+      return extension;
+    }
   } catch (error) {
     if (!(error instanceof BuildError)) throw error;
   }
   // Keep diagnostic precedence and absolute paths from the full-device validator.
   return validateDeviceIR({ ...base, declarations: base.declarations.concat(functions) });
 }
-
-const capturedJitFunctionTables = new WeakSet<readonly FunctionDeclaration[]>();
 
 /** Reuse the immutable snapshot when the local Builder hands its table to binding. */
 export function captureJitFunctionTable(
@@ -1702,17 +1818,33 @@ export function captureJitFunctionTable(
   return captured;
 }
 
+/**
+ * In-place freeze for freshly constructed Builder-owned JIT function tables whose
+ * operations were already schema-checked on emission. Avoids snapshot() cloning
+ * and redundant deviceSchema() re-traversal in validateJitFunctions().
+ */
+export function captureBuiltJitFunctionTable(
+  functions: readonly FunctionDeclaration[],
+): readonly FunctionDeclaration[] {
+  const frozen = freezeTrustedIR(functions);
+  capturedJitFunctionTables.add(frozen);
+  schemaCheckedJitTables.add(frozen);
+  return frozen;
+}
+
 function validateJitFunctionExtension(
   base: DeviceIR,
   functions: readonly FunctionDeclaration[],
 ): DeviceIR | undefined {
-  const extension = {
-    kind: 'device',
-    name: base.name,
-    declarations: captureJitFunctionTable(functions),
-  };
-  deviceSchema(extension);
-  const added = extension.declarations;
+  const added = captureJitFunctionTable(functions);
+  if (!schemaCheckedJitTables.has(added)) {
+    const extension = {
+      kind: 'device',
+      name: base.name,
+      declarations: added,
+    };
+    deviceSchema(extension);
+  }
   if (!added.every((entry) => entry.kind === 'function')) return undefined;
 
   const index = new DeclarationIndex(deviceIndexes.get(base));
