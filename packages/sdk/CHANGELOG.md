@@ -1,5 +1,14 @@
 # @mica-js/sdk
 
+## 0.26.1
+
+### Patch Changes
+
+- Updated dependencies
+  - @mica-js/device-model@0.12.0
+  - @mica-js/simulator@2.25.0
+  - @mica-js/ddl@0.5.1
+
 ## 0.26.0
 
 ### Minor Changes

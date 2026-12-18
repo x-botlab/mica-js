@@ -1,6 +1,6 @@
 {
   "name": "@mica-js/backend",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Engine-agnostic multi-backend protocol, unified client, and CBOR WebSocket RPC transport for Mica",
   "license": "MIT",
   "repository": {
