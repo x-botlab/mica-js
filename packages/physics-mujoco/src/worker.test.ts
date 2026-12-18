@@ -13,6 +13,8 @@ import { readDirectoryPackage } from '@mica-js/sdk/fused/node';
 import {
   createHeadlessView3DRenderScene,
   createView3DSession,
+  PHYSICS_BODY_FLAG_DISCONTINUOUS,
+  PHYSICS_BODY_FLAG_VISIBLE,
   type PhysicsWorldPoseFrame,
   type View3DPlacement,
 } from '@mica-js/sdk/view3d';
@@ -1514,5 +1516,131 @@ device P2Arena() {
     expect(run.state.status).toBe('paused');
     await run.dispose();
     expect(terminatedCount).toBe(2);
+  });
+
+  it('transfers bodyFlags Uint8Array cleanly across worker pose frames', async () => {
+    const poolIr = await compileDDL(`
+      device WorkerStonePool() {
+        pin out;
+      }
+    `);
+    const canonicalJson = (value: unknown): string => {
+      if (value === null || typeof value !== 'object') return JSON.stringify(value);
+      if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+      const record = value as Record<string, unknown>;
+      return `{${Object.keys(record)
+        .sort()
+        .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+        .join(',')}}`;
+    };
+    const rawFiles: Record<string, Uint8Array> = {
+      'package.json': new TextEncoder().encode(
+        JSON.stringify({
+          publisher: 'test',
+          name: 'worker-stone-pool',
+          version: '1.0.0',
+          engines: { mica: '^1.0.0' },
+          displayName: 'Worker Stone Pool',
+          pins: { out: {} },
+          entries: { view3d: 'view3d.js' },
+          model: {
+            entry: 'model.js',
+            methods: {
+              spawn: {
+                params: { type: 'null' },
+                returns: { type: 'boolean' },
+              },
+            },
+          },
+        }),
+      ),
+      'view3d.js': new TextEncoder().encode(`export function create(ctx) {
+        ctx.addBody({ id: 'board', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] } });
+        ctx.addBody({ id: 'stone', kind: 'dynamic', pose: { positionMm: [0, 50, 0], orientation: [0, 0, 0, 1] }, massKg: 0.1, initiallyActive: false });
+        ctx.addCollider({ id: 'stoneCol', body: 'stone', shape: { type: 'box', halfExtentsMm: [10, 10, 10] } });
+        return {};
+      }`),
+      'model.js': new TextEncoder().encode(`export const model = ${JSON.stringify(poolIr)};
+        export function create(ctx) {
+          return {
+            methods: {
+              spawn() {
+                return ctx.physics.setBodyState('stone', {
+                  active: true,
+                  pose: { positionMm: [25, 40, 0], orientation: [0, 0, 0, 1] },
+                }).active;
+              },
+            },
+            sync() {},
+            dispose() {},
+          };
+        }`),
+    };
+    const table: Record<string, { size: number; integrity: string }> = {};
+    for (const [k, v] of Object.entries(rawFiles)) {
+      table[k] = {
+        size: v.length,
+        integrity: `sha256:${createHash('sha256').update(v).digest('hex')}`,
+      };
+    }
+    const lock = {
+      id: 'test:worker-stone-pool',
+      version: '1.0.0',
+      integrity: `sha256:${createHash('sha256')
+        .update(canonicalJson({ id: 'test:worker-stone-pool', version: '1.0.0', files: table }))
+        .digest('hex')}`,
+    };
+    const pkg: PackageFiles = { lock, files: table, read: async (p) => rawFiles[p]!.slice() };
+    const inlineRegistry: DeviceRegistry = {
+      async open(reqLock) {
+        if (reqLock.id !== lock.id) throw new Error(`Unknown ${reqLock.id}`);
+        return pkg;
+      },
+    };
+    const instId = '99999999-9999-4999-8999-999999999991';
+    const doc: Scene3DDocument = {
+      version: 2,
+      dependencies: { [lock.id]: { version: lock.version, integrity: lock.integrity } },
+      instances: [
+        { id: instId, device: lock.id, pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+      ],
+      mounts: [],
+      connections: [],
+    };
+    const ch = new MessageChannel();
+    const detach = attachScene3DCosimWorker(ch.port2, { loadModule });
+    const client = await createScene3DCosimWorkerClient(ch.port1, {
+      document: doc,
+      registry: inlineRegistry,
+    });
+    const frames: PhysicsWorldPoseFrame[] = [];
+    const sub = client.onDidPoseFrame((f) => frames.push(f));
+    try {
+      await client.setTelemetry({ poseThrottleMs: 0 });
+      const stoneIdx = client.physics!.bodyOrder.findIndex((b) => b.bodyId === 'stone');
+      expect(stoneIdx).toBeGreaterThanOrEqual(0);
+      expect(client.initialSnapshot.pose?.bodyFlags).toBeInstanceOf(Uint8Array);
+      expect(client.initialSnapshot.pose?.bodyFlags?.[stoneIdx]).toBe(0);
+
+      expect(await client.getModel(instId)!.methods['spawn']!(null)).toBe(true);
+      await client.advance(1, { emitTelemetry: true });
+      const latest = frames.at(-1)!;
+      expect(latest.bodyFlags).toBeInstanceOf(Uint8Array);
+      expect(latest.bodyFlags![stoneIdx]! & PHYSICS_BODY_FLAG_VISIBLE).toBe(
+        PHYSICS_BODY_FLAG_VISIBLE,
+      );
+      expect(latest.bodyFlags![stoneIdx]! & PHYSICS_BODY_FLAG_DISCONTINUOUS).toBe(
+        PHYSICS_BODY_FLAG_DISCONTINUOUS,
+      );
+
+      await client.advance(1, { emitTelemetry: true });
+      expect(frames.at(-1)?.bodyFlags?.[stoneIdx]).toBe(PHYSICS_BODY_FLAG_VISIBLE);
+    } finally {
+      sub.dispose();
+      await client.dispose();
+      detach();
+      ch.port1.close();
+      ch.port2.close();
+    }
   });
 });

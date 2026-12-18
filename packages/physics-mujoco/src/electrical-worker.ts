@@ -85,6 +85,9 @@ const WORKER_SENSOR_SUPPORT: Record<BackendSensorKind, (placement: View3DPlaceme
 };
 
 export function supportsElectricalWorker(placement: View3DPlacement): boolean {
+  if (placement.bodies.some((b) => b.initiallyActive === false || b.controllable === true)) {
+    return false;
+  }
   return Object.values(WORKER_SENSOR_SUPPORT).every((check) => check(placement));
 }
 
