@@ -5300,4 +5300,132 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     expect(tp.counts1).toEqual(ref.counts1);
     expect(tp.counts2).toEqual(ref.counts2);
   });
+
+  it('38. survives cross-memory codeWriteEpoch bump on Flash-PE Tier-1 blocks and keeps tail-call MMIO timer timestamps exact', () => {
+    const regs = makeBase32Regs();
+    const modelB = createDeviceBuilder({ name: 'epoch_tail_timer_mcu' });
+    modelB.memory({ name: 'flash', length: 0x1000, public: true });
+    modelB.memory({ name: 'sram_exec', length: 0x1000, public: true });
+    const model = modelB.finish();
+
+    const code = new Uint8Array(0x1000);
+    const dv = new DataView(code.buffer);
+    dv.setUint32(0x800, 7, true); // RO Flash constant read by ROM helper
+
+    const runScenario = (execution: 'precise' | 'throughput') => {
+      let handle!: CpuCoreHandle;
+      let irqTicks = 0;
+      const irqIters: number[] = [];
+      let timerArmed = false;
+      const lib = createDeviceLibrary([
+        {
+          id: 'epoch_tail_timer_mcu',
+          model,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+            const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32 });
+            bus.mapMemory({
+              base: 0,
+              size: 0x1000,
+              memory: 'flash',
+              offset: 0,
+              writable: false,
+              executable: true,
+            });
+            // Separate writable+executable region: storing here bumps codeWriteEpoch without touching 'flash'!
+            bus.mapMemory({
+              base: 0x2000_0000,
+              size: 0x1000,
+              memory: 'sram_exec',
+              offset: 0,
+              writable: true,
+              executable: true,
+            });
+            const timer = clk.createTimer(() => {
+              irqTicks++;
+              timerArmed = false;
+              irqIters.push(Number(handle.readReg('r1')));
+            });
+            bus.mapMmio({
+              base: 0x4000_0000,
+              size: 0x100,
+              read: () => 0,
+              write: (_addr, _size, value) => {
+                if (value === 1 && !timerArmed) {
+                  timerArmed = true;
+                  timer.armAfterCycles(50);
+                }
+              },
+            });
+            ctx.loadBytes('flash', code, 0);
+
+            const reg = ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'test32',
+              clock: clk,
+              codeSpace: bus,
+              registers: regs,
+              decodeInstruction: (pc, _code, _base, ir) => {
+                // 0x000: loop 200 times calling 0x100 (crosses TIER1_THRESHOLD=8 & TIER2_THRESHOLD=64)
+                if (pc === 0) {
+                  ir.writeReg('r1', ir.constI32(200));
+                  ir.branch(0x004);
+                  return { size: 4, cycles: 1 };
+                }
+                if (pc === 0x004) {
+                  ir.branch(0x100);
+                  return { size: 4, cycles: 5 };
+                }
+                // 0x100: RO Flash PE load @ 0x800 + write to sram_exec on first 12 iterations (bumps codeWriteEpoch!) + MMIO timer write in chained tail target 0x200
+                if (pc === 0x100) {
+                  const lit = ir.load('bus', 4, ir.constI32(0x800), false);
+                  ir.writeReg('r0', ir.addI32(ir.readReg('r0'), lit));
+                  ir.if(
+                    ir.gtUI32(ir.readReg('r1'), ir.constI32(188)),
+                    () => ir.store('bus', 4, ir.constI32(0x2000_0100), ir.readReg('r1')),
+                    () => {},
+                  );
+                  ir.branch(0x200);
+                  return { size: 4, cycles: 3 };
+                }
+                if (pc === 0x200) {
+                  // Trigger slow MMIO timer write on every iteration
+                  ir.store('bus', 4, ir.constI32(0x4000_0000), ir.constI32(1));
+                  const next = ir.subI32(ir.readReg('r1'), ir.constI32(1));
+                  ir.writeReg('r1', next);
+                  ir.condBranch(ir.gtUI32(next, ir.constI32(0)), 0x004, 0x300);
+                  return { size: 4, cycles: 4 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            });
+            handle = reg.handle;
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'mcu', type: 'epoch_tail_timer_mcu' }], nets: [] },
+        { execution },
+      );
+      board.runUntil(3_000_000);
+      const r0 = Number(handle.readReg('r0'));
+      const r1 = Number(handle.readReg('r1'));
+      const time = board.time;
+      board.dispose();
+      return { r0, r1, irqTicks, irqIters, time };
+    };
+
+    const ref = runScenario('precise');
+    const tp = runScenario('throughput');
+    expect(tp.r0).toBe(200 * 7);
+    expect(tp.r0).toBe(ref.r0);
+    expect(tp.r1).toBe(0);
+    expect(tp.irqTicks).toBe(ref.irqTicks);
+    expect(tp.irqTicks).toBeGreaterThan(10);
+    expect(tp.irqIters).toEqual(ref.irqIters);
+  });
 });

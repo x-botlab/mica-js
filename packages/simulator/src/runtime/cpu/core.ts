@@ -192,6 +192,8 @@ interface CompiledBlockEntry {
   execCount: number;
   tier1?: CpuCompiledInstance | undefined;
   tier2?: CpuCompiledInstance | undefined;
+  tier1CodeEpoch?: number | undefined;
+  tier2CodeEpoch?: number | undefined;
   tier2Attempted: boolean;
   tier2MemberPcs?: readonly number[] | undefined;
   asyncTier2Pending?: boolean | undefined;
@@ -411,6 +413,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
   private readonly pendingTier2Heads = new Set<CompiledBlockEntry>();
   private mmioProfileVersion = 0;
   private codeWriteEpoch = 0;
+  private hasFlashPeBlocks = false;
   private wasmCacheHits = 0;
   private wasmTable: WasmTableHandle | undefined;
   private trampoline: CpuTrampolineInstance | undefined;
@@ -425,6 +428,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
   private activeBurstCycleOff = 0;
   private activeBurstHorizonPs = 0;
   private activeBurstExternalEffect = false;
+  private activeBurstInWasm = false;
   private activeBurstInTrampoline = false;
   private pendingTrap: BoardTrapEvent | undefined;
   private callbacks!: CpuRuntimeCallbacks;
@@ -940,6 +944,38 @@ export class CpuCoreImpl implements ClockAttachedCore {
     if (this.views !== undefined) {
       this.views.u32[(this.ccbOffset + CCB_CODE_EPOCH_OFF) >>> 2] = this.codeWriteEpoch >>> 0;
     }
+    if (this.hasFlashPeBlocks) {
+      const epoch = this.codeWriteEpoch;
+      let remainingFlashPe = false;
+      let anyInvalidated = false;
+      const scrubMap = (cache: Map<number, CompiledBlockEntry>) => {
+        for (const entry of cache.values()) {
+          if (entry.tier1CodeEpoch !== undefined && entry.tier1CodeEpoch !== epoch) {
+            entry.tier1 = undefined;
+            entry.tier1CodeEpoch = undefined;
+            this.unregisterDispatchSlot(entry);
+            anyInvalidated = true;
+          }
+          if (entry.tier2CodeEpoch !== undefined && entry.tier2CodeEpoch !== epoch) {
+            entry.tier2 = undefined;
+            entry.tier2Attempted = false;
+            entry.tier2MemberPcs = undefined;
+            entry.tier2CodeEpoch = undefined;
+            this.unregisterDispatchSlot(entry);
+            anyInvalidated = true;
+          }
+          if (entry.tier1CodeEpoch !== undefined || entry.tier2CodeEpoch !== undefined) {
+            remainingFlashPe = true;
+          }
+        }
+      };
+      scrubMap(this.blockCache);
+      scrubMap(this.singleInsnCache);
+      this.hasFlashPeBlocks = remainingFlashPe;
+      if (anyInvalidated) {
+        this.pendingTier2Heads.clear();
+      }
+    }
   }
 
   private recordDynamicTarget(entry: CompiledBlockEntry, targetPc: number): void {
@@ -1199,9 +1235,12 @@ export class CpuCoreImpl implements ClockAttachedCore {
     ): { readonly prevTime: number; readonly prevCore: CpuCoreImpl | undefined } => {
       activeCycleOff = cycleOff;
       const elapsedBeforeModule =
-        this.activeBurstInTrampoline && this.views !== undefined
-          ? this.activeBurstFullCycles -
-            this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!
+        this.activeBurstInWasm && this.views !== undefined
+          ? Math.max(
+              0,
+              this.activeBurstFullCycles -
+                this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!,
+            )
           : 0;
       const totalCycleOff = elapsedBeforeModule + cycleOff;
       this.activeBurstCycleOff = totalCycleOff;
@@ -1220,9 +1259,12 @@ export class CpuCoreImpl implements ClockAttachedCore {
       mmioRead32: (spaceIdx, addr, width, signed, cycleOff) => {
         const space = runtime.spaces[spaceIdx]!;
         activeCycleOff = cycleOff;
-        const elapsedBeforeModule = this.activeBurstInTrampoline
-          ? this.activeBurstFullCycles -
-            this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!
+        const elapsedBeforeModule = this.activeBurstInWasm
+          ? Math.max(
+              0,
+              this.activeBurstFullCycles -
+                this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!,
+            )
           : 0;
         const totalCycleOff = elapsedBeforeModule + cycleOff;
         this.activeBurstCycleOff = totalCycleOff;
@@ -1260,9 +1302,12 @@ export class CpuCoreImpl implements ClockAttachedCore {
       mmioWrite32: (spaceIdx, addr, width, value, cycleOff) => {
         const space = runtime.spaces[spaceIdx]!;
         activeCycleOff = cycleOff;
-        const elapsedBeforeModule = this.activeBurstInTrampoline
-          ? this.activeBurstFullCycles -
-            this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!
+        const elapsedBeforeModule = this.activeBurstInWasm
+          ? Math.max(
+              0,
+              this.activeBurstFullCycles -
+                this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!,
+            )
           : 0;
         const totalCycleOff = elapsedBeforeModule + cycleOff;
         this.activeBurstCycleOff = totalCycleOff;
@@ -1548,6 +1593,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
       if (cachedFull.usedFlashMemories !== undefined && cachedFull.usedFlashMemories.length > 0) {
         head.usedFlashMemories = cachedFull.usedFlashMemories;
       }
+      if (cachedFull.codeEpoch !== undefined) {
+        head.tier2CodeEpoch = cachedFull.codeEpoch;
+        this.hasFlashPeBlocks = true;
+      }
       return instantiateCpuArtifact(cachedFull, this.wasmMemory, this.callbacks, this.wasmTable);
     }
 
@@ -1585,6 +1634,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
         head.tier2MemberPcs = slice.map((b) => b.entryPc >>> 0);
         if (art.usedFlashMemories !== undefined && art.usedFlashMemories.length > 0) {
           head.usedFlashMemories = art.usedFlashMemories;
+        }
+        if (art.codeEpoch !== undefined) {
+          head.tier2CodeEpoch = art.codeEpoch;
+          this.hasFlashPeBlocks = true;
         }
         return instantiateCpuArtifact(art, this.wasmMemory, this.callbacks, this.wasmTable);
       }
@@ -1672,6 +1725,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
       }
       if (art.usedFlashMemories !== undefined && art.usedFlashMemories.length > 0) {
         head.usedFlashMemories = art.usedFlashMemories;
+      }
+      if (art.codeEpoch !== undefined) {
+        head.tier2CodeEpoch = art.codeEpoch;
+        this.hasFlashPeBlocks = true;
       }
       head.tier2MemberPcs = members;
       head.tier2 = instantiateCpuArtifact(art, this.wasmMemory, this.callbacks, this.wasmTable);
@@ -2029,6 +2086,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
               if (art.usedFlashMemories !== undefined && art.usedFlashMemories.length > 0) {
                 entry.usedFlashMemories = art.usedFlashMemories;
               }
+              if (art.codeEpoch !== undefined) {
+                entry.tier1CodeEpoch = art.codeEpoch;
+                this.hasFlashPeBlocks = true;
+              }
               entry.tier1 = instantiateCpuArtifact(
                 art,
                 this.wasmMemory,
@@ -2079,6 +2140,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
           entry.tableSlotVersion === this.dispatchTableVersion &&
           compiled !== undefined
         ) {
+          this.activeBurstInWasm = true;
           this.activeBurstInTrampoline = true;
           exitReason = this.trampoline.runChain(
             ccb,
@@ -2086,6 +2148,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
             entry.tableSlot,
           );
         } else if (compiled !== undefined) {
+          this.activeBurstInWasm = true;
           exitReason = compiled.run();
         } else {
           exitReason = SHARED_TIER0.runBlock(
@@ -2098,6 +2161,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
           );
         }
       } finally {
+        this.activeBurstInWasm = false;
         this.activeBurstInTrampoline = false;
         this.activeBurstBlock = undefined;
         this.activeBurstCycleOff = 0;
@@ -2105,7 +2169,51 @@ export class CpuCoreImpl implements ClockAttachedCore {
       }
 
       const remCycles = views.i32[ccbCyclesOff32]!;
-      const consumed = Math.max(0, fullCycles - remCycles);
+      let consumed = Math.max(0, fullCycles - remCycles);
+      if (
+        consumed === 0 &&
+        compiled !== undefined &&
+        !partialStep &&
+        this.runState === 'run' &&
+        !this.debugState.halted &&
+        !this.activeBurstExternalEffect &&
+        (this.attentionMask & ~INTERNAL_ATTENTION_MASK) === 0 &&
+        (this.irqPendingMask & this.irqEnabledMask) === 0
+      ) {
+        // Defensive recovery if a compiled Wasm block exited at cycle 0 (e.g., stale epoch / mismatched quantum):
+        // drop compiled artifact on that PC and execute 1 instruction via Tier-0 so forward progress is guaranteed.
+        const stuckPc = this.readPc();
+        const stuckEntry = this.blockCache.get(stuckPc) ?? entry;
+        stuckEntry.tier1 = undefined;
+        stuckEntry.tier1CodeEpoch = undefined;
+        stuckEntry.tier2 = undefined;
+        stuckEntry.tier2CodeEpoch = undefined;
+        stuckEntry.tier2Attempted = false;
+        this.unregisterDispatchSlot(stuckEntry);
+        const stepEntry = this.getOrDecodeBlock(stuckPc, true);
+        const stepCycles = Math.max(1, stepEntry.block.totalCycles);
+        views.i32[ccbCyclesOff32] = stepCycles;
+        this.activeBurstBlock = stepEntry;
+        this.activeBurstStartPs = startPs;
+        this.activeBurstFullCycles = stepCycles;
+        this.activeBurstCyclePs = cyclePs;
+        this.activeBurstHorizonPs = writeBurstEndPs(views, ccb, startPs, stepCycles, cyclePs);
+        try {
+          exitReason = SHARED_TIER0.runBlock(
+            this.layout,
+            views,
+            stepEntry.block,
+            this.callbacks,
+            false,
+            true,
+          );
+        } finally {
+          this.activeBurstBlock = undefined;
+          this.activeBurstCycleOff = 0;
+          this.activeBurstHorizonPs = 0;
+        }
+        consumed = Math.max(0, stepCycles - views.i32[ccbCyclesOff32]!);
+      }
       this.localTimePs = startPs + consumed * cyclePs;
       this.attentionMask = views.u32[ccbAttnOff32]!;
       this.irqPendingMask = views.u32[(ccb + CCB_IRQ_PENDING_OFF) >>> 2]!;

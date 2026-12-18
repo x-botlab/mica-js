@@ -284,6 +284,8 @@ export interface CpuCompiledArtifact {
   readonly usesTailCall?: boolean | undefined;
   /** Required entry cycles for `blocks[0]` after any Tier-3 leaf fusion. */
   readonly entryCycles?: number | undefined;
+  /** Code epoch baked into Flash PE guard (`CCB_CODE_EPOCH_OFF`), if any. */
+  readonly codeEpoch?: number | undefined;
   /** Read-only Flash memories folded by partial evaluation (for selective code invalidation). */
   readonly usedFlashMemories?: readonly string[] | undefined;
 }
@@ -4764,6 +4766,15 @@ function emitRegionFunction(
     lPollDirty,
     spillAbiRegs: useTail ? emitSpillAbiRegs : undefined,
     reloadAbiRegs: useTail ? emitReloadAbiRegs : undefined,
+    spillHostCycles: (cycleAdd: number) => {
+      w.i32Const(0);
+      emitLocalGet(w, lCyclesLeft);
+      if (cycleAdd !== 0) {
+        w.i32Const(cycleAdd | 0);
+        w.u8(OP_I32_ADD);
+      }
+      w.i32Store(ccb + CCB_CYCLES_LEFT_OFF);
+    },
   };
 
   for (let bIdx = 0; bIdx < N; bIdx++) {
@@ -5235,6 +5246,7 @@ function prepareCpuWasmBuild(
       tier,
       ...(useTail ? { usesTailCall: true } : {}),
       ...(headCycles !== blocks[0]!.totalCycles ? { entryCycles: headCycles } : {}),
+      ...(expectedCodeEpoch !== undefined ? { codeEpoch: expectedCodeEpoch } : {}),
       ...(usedFlashMemories.length > 0 ? { usedFlashMemories } : {}),
     },
   };
@@ -5594,6 +5606,7 @@ interface ScratchLocals {
   readonly lPollDirty: number;
   readonly spillAbiRegs?: (() => void) | undefined;
   readonly reloadAbiRegs?: (() => void) | undefined;
+  readonly spillHostCycles?: ((cycleAdd: number) => void) | undefined;
 }
 
 function emitStripMinedLoopPreheaderAndChunk(
@@ -7239,6 +7252,7 @@ function emitBlockBody(
       case CpuOp.JUMP: {
         emitValGet(a);
         emitLocalSet(w, L.lNextPc);
+        emitMaterializeFlags(null);
         if (blockHasWritePin) {
           emitLocalGet(w, L.lPinExit);
           w.u8(OP_IF);
@@ -7362,6 +7376,7 @@ function emitBlockBody(
         emitSpillPromoted();
         emitRefund(true);
         emitRefundInsns(insnsSeen > 0 ? insnsSeen : block.instructionCount);
+        L.spillHostCycles?.(insnCycleOff + insnCycles);
         w.i32Const(0);
         w.i32Const(a | 0);
         w.i32Store(ccb + CCB_TRAP_ID_OFF);
@@ -9536,6 +9551,7 @@ function emitSpaceLoad(
       emitLocalSet(w, L.lPollDirty);
     }
     L.spillAbiRegs?.();
+    L.spillHostCycles?.(blockTotalCycles);
     w.i32Const(space.index);
     emitLocalGet(w, L.lTmpAddr);
     if (width === 8) {
@@ -9913,6 +9929,7 @@ function emitCpuMemCopy(
   w.u8(OP_ELSE);
   // Slow fallback via host memCopy import
   L.spillAbiRegs?.();
+  L.spillHostCycles?.(0);
   w.i32Const(srcSpace.index);
   emitLocalGet(w, L.lTmpA);
   w.i32Const(dstSpace.index);
@@ -10034,6 +10051,7 @@ function emitSpaceStore(
 
   const emitSlowWrite = () => {
     L.spillAbiRegs?.();
+    L.spillHostCycles?.(blockTotalCycles);
     w.i32Const(space.index);
     emitLocalGet(w, L.lTmpAddr);
     if (width === 8) {

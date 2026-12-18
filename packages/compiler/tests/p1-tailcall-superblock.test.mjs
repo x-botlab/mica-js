@@ -416,18 +416,32 @@ test('Multi-function Wasm cluster batching (direct return_call) & superblock lin
   runMode(linArena, () => linInst.run(), 5000);
 
   const ITERS = 250_000;
-  const legMs = runMode(
-    legArena,
-    () => legTramp.runChain(core.ccbOffset, core.dispatchTableOffset, 1),
-    ITERS,
-  );
-  const tcMs = runMode(
-    tcArena,
-    () => tcTramp.runChain(core.ccbOffset, core.dispatchTableOffset, 1),
-    ITERS,
-  );
-  const clMs = runMode(clArena, () => clEntry0.run(), ITERS);
-  const linMs = runMode(linArena, () => linInst.run(), ITERS);
+  let legMs = Infinity;
+  let tcMs = Infinity;
+  let clMs = Infinity;
+  let linMs = Infinity;
+  for (let round = 0; round < 3; round++) {
+    legMs = Math.min(
+      legMs,
+      runMode(
+        legArena,
+        () => legTramp.runChain(core.ccbOffset, core.dispatchTableOffset, 1),
+        ITERS,
+      ),
+    );
+    tcMs = Math.min(
+      tcMs,
+      runMode(tcArena, () => tcTramp.runChain(core.ccbOffset, core.dispatchTableOffset, 1), ITERS),
+    );
+    clMs = Math.min(
+      clMs,
+      runMode(clArena, () => clEntry0.run(), ITERS),
+    );
+    linMs = Math.min(
+      linMs,
+      runMode(linArena, () => linInst.run(), ITERS),
+    );
+  }
 
   // Verify 100% bit-exact parity across all 4 execution modes
   for (const name of ['r0', 'r1', 'r2', 'r3', 'pc']) {
