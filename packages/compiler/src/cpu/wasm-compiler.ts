@@ -4143,20 +4143,16 @@ export function compileCpuBlocksToWasm(
   const useTail = enableTailCalls && detectWasmTailCallSupport();
   const abiRegs = useTail ? selectTailCallRegs(core) : [];
 
+  const relevantMmioProfiles = filterRelevantMmioProfiles(layout, blocks, mmioProfiles);
+
   let icKey = '0';
-  if (mmioProfiles !== undefined && mmioProfiles.size > 0) {
+  if (relevantMmioProfiles !== undefined && relevantMmioProfiles.size > 0) {
     const parts: string[] = [];
-    for (const [k, p] of mmioProfiles) {
+    for (const [k, p] of relevantMmioProfiles) {
       if (p.inline !== undefined) {
-        let ih = 0x811c9dc5;
-        const inlineTape = p.inline.tape;
-        for (let i = 0; i < inlineTape.length; i++) ih = fnvMixU32(ih, inlineTape[i]!);
-        for (let i = 0; i < p.inline.f64Pool.length; i++) {
-          f64HashScratch[0] = p.inline.f64Pool[i]!;
-          ih = fnvMixU32(fnvMixU32(ih, f64HashU32[0]!), f64HashU32[1]!);
-        }
+        const ih = hashInlineMmioFragment(p.inline);
         parts.push(
-          `${k}:${p.sitePc ?? -1}:${p.spaceIndex}:${p.addr >>> 0}:${p.width}:${p.isWrite ? 1 : 0}:${inlineTape.length}:${ih.toString(16)}`,
+          `${k}:${p.sitePc ?? -1}:${p.spaceIndex}:${p.addr >>> 0}:${p.width}:${p.isWrite ? 1 : 0}:${p.inline.tape.length}:${ih.toString(16)}`,
         );
       }
     }
@@ -4189,7 +4185,7 @@ export function compileCpuBlocksToWasm(
       core,
       blocks,
       enableStripMine,
-      mmioProfiles,
+      relevantMmioProfiles,
       { enabled: useTail, tailTypeIdx, abiRegs },
     );
     mod.exportFunction('run', runFuncIdx);
@@ -7481,11 +7477,135 @@ function isSupportedPureInlineOp(op: CpuOp): boolean {
   );
 }
 
+const inlineSupportCache = new WeakMap<
+  NonNullable<CpuMmioProfile['inline']>,
+  WeakMap<CpuArenaLayout, number>
+>();
+
+const inlineHashCache = new WeakMap<NonNullable<CpuMmioProfile['inline']>, number>();
+
+function hashInlineMmioFragment(inline: NonNullable<CpuMmioProfile['inline']>): number {
+  const cached = inlineHashCache.get(inline);
+  if (cached !== undefined) return cached;
+  let ih = 0x811c9dc5;
+  const inlineTape = inline.tape;
+  for (let i = 0; i < inlineTape.length; i++) ih = fnvMixU32(ih, inlineTape[i]!);
+  for (let i = 0; i < inline.f64Pool.length; i++) {
+    f64HashScratch[0] = inline.f64Pool[i]!;
+    ih = fnvMixU32(fnvMixU32(ih, f64HashU32[0]!), f64HashU32[1]!);
+  }
+  const h = ih >>> 0;
+  inlineHashCache.set(inline, h);
+  return h;
+}
+
+/**
+ * Filters a core's full `mmioProfiles` map down to only the validated entries that can
+ * actually match an instruction in `blocks` (exact `sitePc`, exact constant address, or
+ * wildcard `sitePc === undefined`). Prevents unrelated blocks from hashing or scanning
+ * global MMIO profiles.
+ */
+function filterRelevantMmioProfiles(
+  layout: CpuArenaLayout,
+  blocks: readonly CpuBlock[],
+  mmioProfiles: ReadonlyMap<number, CpuMmioProfile> | undefined,
+): ReadonlyMap<number, CpuMmioProfile> | undefined {
+  if (mmioProfiles === undefined || mmioProfiles.size === 0) return undefined;
+  const dynamicSitePcs = new Set<number>();
+  const constKeys = new Set<string>();
+  const constVals = new Map<number, number>();
+
+  for (let bi = 0; bi < blocks.length; bi++) {
+    const block = blocks[bi]!;
+    const { tape, opCount } = block;
+    constVals.clear();
+    let curInsnPc = block.entryPc >>> 0;
+    for (let i = 0; i < opCount; i++) {
+      const base = i * IR_STRIDE;
+      const op = tape[base]! as CpuOp;
+      if (op === CpuOp.INSN_MARK) {
+        curInsnPc = tape[base + 1]! >>> 0;
+      } else if (op === CpuOp.CONST_I32) {
+        constVals.set(tape[base + 1]!, tape[base + 2]! | 0);
+      } else if (op === CpuOp.COPY) {
+        const cv = constVals.get(tape[base + 2]!);
+        if (cv !== undefined) constVals.set(tape[base + 1]!, cv);
+      } else if (
+        op === CpuOp.LOAD ||
+        op === CpuOp.LOAD_LINK ||
+        op === CpuOp.STORE ||
+        op === CpuOp.STORE_COND ||
+        op === CpuOp.ATOMIC_CMPSWAP
+      ) {
+        const spaceIdx =
+          op === CpuOp.LOAD || op === CpuOp.LOAD_LINK ? tape[base + 3]! : tape[base + 1]!;
+        const space = layout.spaces[spaceIdx];
+        if (space === undefined || space.directMode) continue;
+        const width = unpackMemWidth(tape[base + 4]!);
+        if (width === 8) continue;
+        const addrCv = constVals.get(tape[base + 2]!);
+        if (addrCv !== undefined) {
+          const constAddr = (addrCv & space.addressMask) >>> 0;
+          if (op === CpuOp.LOAD || op === CpuOp.LOAD_LINK) {
+            constKeys.add(`${spaceIdx}:${constAddr}:${width}:0`);
+          } else if (op === CpuOp.STORE || op === CpuOp.STORE_COND) {
+            constKeys.add(`${spaceIdx}:${constAddr}:${width}:1`);
+          } else {
+            constKeys.add(`${spaceIdx}:${constAddr}:${width}:0`);
+            constKeys.add(`${spaceIdx}:${constAddr}:${width}:1`);
+          }
+        } else {
+          dynamicSitePcs.add(curInsnPc);
+        }
+      }
+    }
+  }
+
+  if (dynamicSitePcs.size === 0 && constKeys.size === 0) return undefined;
+
+  let filtered: Map<number, CpuMmioProfile> | undefined;
+  for (const [k, prof] of mmioProfiles) {
+    if (prof.inline === undefined || prof.width === 8) continue;
+    const matchesDynamic =
+      prof.sitePc === undefined ? dynamicSitePcs.size > 0 : dynamicSitePcs.has(prof.sitePc >>> 0);
+    const matchesConst =
+      constKeys.size > 0 &&
+      constKeys.has(`${prof.spaceIndex}:${prof.addr >>> 0}:${prof.width}:${prof.isWrite ? 1 : 0}`);
+    if (!matchesDynamic && !matchesConst) continue;
+    if (!isSupportedInlineMmioFragment(layout, prof.inline, prof.isWrite)) continue;
+    if (filtered === undefined) filtered = new Map();
+    filtered.set(k, prof);
+  }
+  return filtered;
+}
+
 /**
  * Validates that every operation in an inline MMIO fragment is supported by
  * `emitInlineMmioFragment` without silent drops or slow-path re-entry.
  */
 export function isSupportedInlineMmioFragment(
+  layout: CpuArenaLayout,
+  inline: NonNullable<CpuMmioProfile['inline']>,
+  isWrite: boolean,
+): boolean {
+  let byLayout = inlineSupportCache.get(inline);
+  const bit = isWrite ? 2 : 1;
+  const valBit = isWrite ? 8 : 4;
+  if (byLayout !== undefined) {
+    const flags = byLayout.get(layout) ?? 0;
+    if ((flags & bit) !== 0) return (flags & valBit) !== 0;
+  }
+  const ok = checkSupportedInlineMmioFragment(layout, inline, isWrite);
+  if (byLayout === undefined) {
+    byLayout = new WeakMap();
+    inlineSupportCache.set(inline, byLayout);
+  }
+  const prev = byLayout.get(layout) ?? 0;
+  byLayout.set(layout, prev | bit | (ok ? valBit : 0));
+  return ok;
+}
+
+function checkSupportedInlineMmioFragment(
   layout: CpuArenaLayout,
   inline: NonNullable<CpuMmioProfile['inline']>,
   isWrite: boolean,
@@ -7626,6 +7746,8 @@ function findExactMmioProfile(
   return fallback;
 }
 
+const MAX_SITE_INLINE_OPS = 256;
+
 function collectMatchingProfiles(
   layout: CpuArenaLayout,
   mmioProfiles: ReadonlyMap<number, CpuMmioProfile> | undefined,
@@ -7636,31 +7758,48 @@ function collectMatchingProfiles(
 ): readonly CpuMmioProfile[] {
   if (mmioProfiles === undefined || mmioProfiles.size === 0 || width === 8) return [];
   const siteMatches: CpuMmioProfile[] = [];
-  const genericMatches: CpuMmioProfile[] = [];
+  const wildcardMatches: CpuMmioProfile[] = [];
   const seenAddr = new Set<number>();
+  let totalOps = 0;
+
   for (const prof of mmioProfiles.values()) {
     if (
-      prof.spaceIndex === spaceIndex &&
-      prof.width === width &&
-      prof.isWrite === isWrite &&
-      prof.inline !== undefined &&
-      isSupportedInlineMmioFragment(layout, prof.inline, isWrite)
+      prof.spaceIndex !== spaceIndex ||
+      prof.width !== width ||
+      prof.isWrite !== isWrite ||
+      prof.inline === undefined
     ) {
-      if (sitePc !== undefined && prof.sitePc === sitePc) {
-        siteMatches.push(prof);
-        seenAddr.add(prof.addr >>> 0);
-        if (siteMatches.length >= 4) return siteMatches;
-      } else {
-        genericMatches.push(prof);
-      }
+      continue;
+    }
+    const isExactSite = sitePc !== undefined && prof.sitePc !== undefined && prof.sitePc === sitePc;
+    const isWildcard = prof.sitePc === undefined;
+    // Never inline a profile recorded at some other instruction PC into an unrelated dynamic site!
+    if (!isExactSite && !isWildcard) continue;
+    if (!isSupportedInlineMmioFragment(layout, prof.inline, isWrite)) continue;
+
+    if (isExactSite) {
+      const uAddr = prof.addr >>> 0;
+      if (seenAddr.has(uAddr)) continue;
+      const ops = Math.floor(prof.inline.tape.length / IR_STRIDE);
+      if (siteMatches.length > 0 && totalOps + ops > MAX_SITE_INLINE_OPS) continue;
+      seenAddr.add(uAddr);
+      siteMatches.push(prof);
+      totalOps += ops;
+      if (siteMatches.length >= 4) return siteMatches;
+    } else {
+      wildcardMatches.push(prof);
     }
   }
-  for (const prof of genericMatches) {
+
+  for (const prof of wildcardMatches) {
     if (siteMatches.length >= 4) break;
     const uAddr = prof.addr >>> 0;
     if (seenAddr.has(uAddr)) continue;
+    const ops = Math.floor(prof.inline!.tape.length / IR_STRIDE);
+    if (siteMatches.length > 0 && totalOps + ops > MAX_SITE_INLINE_OPS) continue;
     seenAddr.add(uAddr);
     siteMatches.push(prof);
+    totalOps += ops;
   }
   return siteMatches;
 }

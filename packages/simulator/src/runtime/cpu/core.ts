@@ -175,6 +175,8 @@ interface CompiledBlockEntry {
   readonly insnPcs: readonly { readonly cycleOff: number; readonly pc: number }[];
   readonly readsPins: readonly number[];
   readonly writesPins: boolean;
+  readonly hasDynamicNonDirectMem: boolean;
+  readonly constMmioAddrs: ReadonlySet<number> | undefined;
   execCount: number;
   tier1?: CpuCompiledInstance | undefined;
   tier2?: CpuCompiledInstance | undefined;
@@ -183,7 +185,6 @@ interface CompiledBlockEntry {
   dynamicTargets?: number[] | undefined;
   tableSlot: number;
   tableSlotVersion: number;
-  compiledIcVersion: number;
 }
 
 const DEFAULT_MODEL_FN_BUILDER = (): readonly Extract<DeclarationIR, { kind: 'function' }>[] => [];
@@ -295,6 +296,59 @@ function parsePinWrites(block: CpuBlock): boolean {
   return false;
 }
 
+function parseBlockMmioMetadata(
+  layout: CpuArenaLayout,
+  block: CpuBlock,
+): {
+  readonly hasDynamicNonDirectMem: boolean;
+  readonly constMmioAddrs: ReadonlySet<number> | undefined;
+} {
+  const { tape, opCount } = block;
+  const constVals = new Map<number, number>();
+  let hasDynamicNonDirectMem = false;
+  let constMmioAddrs: Set<number> | undefined;
+
+  for (let i = 0; i < opCount; i++) {
+    const base = i * IR_STRIDE;
+    const op = tape[base]!;
+    if (op === CpuOp.CONST_I32) {
+      constVals.set(tape[base + 1]!, tape[base + 2]! | 0);
+    } else if (op === CpuOp.COPY) {
+      const cv = constVals.get(tape[base + 2]!);
+      if (cv !== undefined) constVals.set(tape[base + 1]!, cv);
+    } else if (
+      op === CpuOp.LOAD ||
+      op === CpuOp.LOAD_LINK ||
+      op === CpuOp.STORE ||
+      op === CpuOp.STORE_COND ||
+      op === CpuOp.ATOMIC_CMPSWAP
+    ) {
+      const spaceIdx =
+        op === CpuOp.LOAD || op === CpuOp.LOAD_LINK ? tape[base + 3]! : tape[base + 1]!;
+      const space = layout.spaces[spaceIdx];
+      if (space === undefined || space.directMode) continue;
+      const addrCv = constVals.get(tape[base + 2]!);
+      if (addrCv !== undefined) {
+        const addr = (addrCv & space.addressMask) >>> 0;
+        if (constMmioAddrs === undefined) constMmioAddrs = new Set();
+        constMmioAddrs.add(addr);
+      } else {
+        hasDynamicNonDirectMem = true;
+      }
+    }
+  }
+  return { hasDynamicNonDirectMem, constMmioAddrs };
+}
+
+function entryContainsSitePc(entry: CompiledBlockEntry, sitePc: number): boolean {
+  if (entry.block.entryPc >>> 0 === sitePc) return true;
+  const insns = entry.insnPcs;
+  for (let i = 0; i < insns.length; i++) {
+    if (insns[i]!.pc === sitePc) return true;
+  }
+  return false;
+}
+
 export class CpuCoreImpl implements ClockAttachedCore {
   readonly id: string;
   readonly isaId: string;
@@ -334,6 +388,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
   private readonly singleInsnCache = new Map<number, CompiledBlockEntry>();
   private readonly fastDispatch = new Array<CompiledBlockEntry | undefined>(1024).fill(undefined);
   private readonly mmioProfiles = new Map<number, CpuMmioProfile>();
+  private readonly mmioProfileKeys = new Set<string>();
   private mmioProfileVersion = 0;
   private wasmCacheHits = 0;
   private wasmTable: WasmTableHandle | undefined;
@@ -666,6 +721,59 @@ export class CpuCoreImpl implements ClockAttachedCore {
     return slot;
   }
 
+  private unregisterDispatchSlot(entry: CompiledBlockEntry): void {
+    if (this.views === undefined || this.coreLayout === undefined) return;
+    const pc = entry.block.entryPc >>> 0;
+    const idx = (pc >>> 1) & CPU_DISPATCH_MASK;
+    const off32 = (this.coreLayout.dispatchTableOffset + idx * 8) >>> 2;
+    if (this.views.u32[off32] === pc) {
+      this.views.u32[off32] = 0xffff_ffff;
+      this.views.i32[off32 + 1] = 0;
+    }
+  }
+
+  private invalidateBlocksForMmioProfile(profile: CpuMmioProfile): boolean {
+    const affectedEntryPcs = new Set<number>();
+    const sitePc = profile.sitePc !== undefined ? profile.sitePc >>> 0 : undefined;
+    const addr = profile.addr >>> 0;
+
+    for (const entry of this.blockCache.values()) {
+      const matchesSite =
+        sitePc !== undefined ? entryContainsSitePc(entry, sitePc) : entry.hasDynamicNonDirectMem;
+      const matchesConst = entry.constMmioAddrs !== undefined && entry.constMmioAddrs.has(addr);
+      if (matchesSite || matchesConst) {
+        affectedEntryPcs.add(entry.block.entryPc >>> 0);
+      }
+    }
+    if (affectedEntryPcs.size === 0) return false;
+
+    let invalidatedCompiled = false;
+    for (const entry of this.blockCache.values()) {
+      const entryPc = entry.block.entryPc >>> 0;
+      let hit = affectedEntryPcs.has(entryPc);
+      if (!hit && entry.tier2MemberPcs !== undefined) {
+        const members = entry.tier2MemberPcs;
+        for (let i = 0; i < members.length; i++) {
+          if (affectedEntryPcs.has(members[i]!)) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (hit) {
+        if (entry.tier1 !== undefined || entry.tier2 !== undefined) {
+          invalidatedCompiled = true;
+        }
+        entry.tier1 = undefined;
+        entry.tier2 = undefined;
+        entry.tier2Attempted = false;
+        entry.tier2MemberPcs = undefined;
+        this.unregisterDispatchSlot(entry);
+      }
+    }
+    return invalidatedCompiled;
+  }
+
   updateCyclePsInArena(cyclePs: number): void {
     if (this.views !== undefined) {
       this.views.u32[(this.ccbOffset + CCB_CYCLE_PS_OFF) >>> 2] = cyclePs >>> 0;
@@ -975,21 +1083,14 @@ export class CpuCoreImpl implements ClockAttachedCore {
         this.flagReschedule();
       },
       onMmioICPromoted: (_pc: number, profile: CpuMmioProfile) => {
-        for (const existing of this.mmioProfiles.values()) {
-          if (
-            (existing.sitePc ?? -1) === (profile.sitePc ?? -1) &&
-            existing.spaceIndex === profile.spaceIndex &&
-            existing.addr >>> 0 === profile.addr >>> 0 &&
-            existing.width === profile.width &&
-            existing.isWrite === profile.isWrite
-          ) {
-            return;
-          }
-        }
+        const dedupKey = `${profile.sitePc ?? -1}:${profile.spaceIndex}:${profile.addr >>> 0}:${profile.width}:${profile.isWrite ? 1 : 0}`;
+        if (this.mmioProfileKeys.has(dedupKey)) return;
+        this.mmioProfileKeys.add(dedupKey);
         this.mmioProfiles.set(this.mmioProfileVersion++, profile);
-        this.clearDispatchTable();
-        this.activeBurstExternalEffect = true;
-        this.flagReschedule();
+        if (this.invalidateBlocksForMmioProfile(profile)) {
+          this.activeBurstExternalEffect = true;
+          this.flagReschedule();
+        }
       },
       onExternalMmioEffect: (isWrite: boolean) => {
         if (!board.boundaryIsClean()) {
@@ -1254,6 +1355,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     }
 
     const optBlock = optimizeCpuBlock(this.layout, rawBlock);
+    const mmioMeta = parseBlockMmioMetadata(this.layout, optBlock);
     const entry: CompiledBlockEntry = {
       block: optBlock,
       codeMemory: win.range.memory,
@@ -1262,11 +1364,12 @@ export class CpuCoreImpl implements ClockAttachedCore {
       insnPcs: parseInsnPcs(optBlock),
       readsPins: parsePinReads(optBlock),
       writesPins: parsePinWrites(optBlock),
+      hasDynamicNonDirectMem: mmioMeta.hasDynamicNonDirectMem,
+      constMmioAddrs: mmioMeta.constMmioAddrs,
       execCount: 0,
       tier2Attempted: false,
       tableSlot: 0,
       tableSlotVersion: 0,
-      compiledIcVersion: -1,
     };
 
     if (entry.readsPins.length > 0) {
@@ -1658,18 +1761,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
       // Select execution tier (allow Tier-1 Wasm even on partialStep so short slices never fall back to JS!)
       let compiled: CpuCompiledInstance | undefined;
       if (wasmAvailable) {
-        if (entry.compiledIcVersion !== this.mmioProfileVersion) {
-          entry.tier1 = undefined;
-          entry.tier2 = undefined;
-          entry.tier2Attempted = false;
-          entry.tier2MemberPcs = undefined;
-          entry.tableSlot = 0;
-        }
         if (!partialStep && entry.execCount >= TIER2_THRESHOLD) {
           if (!entry.tier2Attempted) {
             entry.tier2Attempted = true;
             entry.tier2 = this.tryBuildTier2Region(entry);
-            entry.compiledIcVersion = this.mmioProfileVersion;
             if (entry.tier2 !== undefined) {
               this.registerDispatchSlot(entry, entry.tier2);
             }
@@ -1699,7 +1794,6 @@ export class CpuCoreImpl implements ClockAttachedCore {
                 this.callbacks,
                 this.wasmTable,
               );
-              entry.compiledIcVersion = this.mmioProfileVersion;
             }
           }
           compiled = entry.tier1;
@@ -1859,6 +1953,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     this.singleInsnCache.clear();
     this.fastDispatch.fill(undefined);
     this.mmioProfiles.clear();
+    this.mmioProfileKeys.clear();
   }
 }
 

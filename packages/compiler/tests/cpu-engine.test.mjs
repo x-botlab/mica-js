@@ -1724,3 +1724,170 @@ test('Slow MMIO attention exits at next INSN_MARK in Tier-0 and Tier-1 Wasm with
   runAndAssert('tier0');
   runAndAssert('tier1');
 });
+
+test('MMIO-IC strict sitePc scoping avoids unrelated RAM store bloat, hits cache, and memoizes fragment validation', () => {
+  const pins = Array.from({ length: 16 }, (_, i) => `P${i}`);
+  const layout = computeCpuArenaLayout(
+    [
+      {
+        id: 'cpu0',
+        isaId: 'test32',
+        codeSpace: 'bus',
+        dataSpaces: { bus: 'bus', periph: 'periph' },
+        endianness: 'little',
+        registers: [
+          { name: 'pc', type: 'u32', initial: 0, role: 'pc' },
+          { name: 'r0', type: 'u32', initial: 0, role: 'gpr' },
+          { name: 'r1', type: 'u32', initial: 0, role: 'gpr' },
+        ],
+        flags: [],
+      },
+    ],
+    [
+      {
+        name: 'bus',
+        addressBits: 32,
+        pageBits: 12,
+        unmapped: 'zero',
+        staticRanges: [
+          {
+            base: 0x2000_0000,
+            size: 1024,
+            memory: 'sram',
+            offset: 0,
+            writable: true,
+            executable: false,
+          },
+        ],
+      },
+      {
+        name: 'periph',
+        addressBits: 8,
+        directSlice: {
+          memory: '__periph',
+          offset: 0,
+          size: 256,
+          writable: true,
+          executable: false,
+        },
+      },
+    ],
+    [
+      { name: 'sram', size: 1024 },
+      { name: '__periph', size: 256 },
+    ],
+    pins,
+  );
+
+  // Build 32 distinct promoted 16-pin GPIO-style inline MMIO write profiles at sitePc 0x100..0x17c
+  const profiles = new Map();
+  const s = new CpuIrSessionBuilder();
+  const busIdx = layout.spaceByName.get('bus').index;
+  for (let i = 0; i < 32; i++) {
+    s.resetForBlock(layout, 0);
+    const addrVal = s.constI32(0x4000_0000 + i * 4);
+    const dataVal = s.constI32(0);
+    s.store('periph', 4, s.constI32((i * 4) & 0xfc), dataVal);
+    for (let p = 0; p < 16; p++) {
+      const bit = s.andI32(s.shrUI32(dataVal, s.constI32(p)), s.constI32(1));
+      s.writePinDrive(`P${p}`, bit, 25);
+    }
+    const snap = s.snapshotInlineFragment();
+    profiles.set(i, {
+      addr: 0x4000_0000 + i * 4,
+      spaceIndex: busIdx,
+      width: 4,
+      isWrite: true,
+      sitePc: 0x100 + i * 4,
+      inline: {
+        tape: snap.tape,
+        valKinds: snap.valKinds,
+        f64Pool: snap.f64Pool,
+        addrValId: addrVal.id,
+        dataValId: dataVal.id,
+        resultValId: -1,
+      },
+    });
+  }
+
+  // Unrelated RAM-store block at entryPc 0x200 with 8 dynamic 32-bit stores
+  const ramBlock = optimizeCpuBlock(
+    layout,
+    buildCpuBlock(s, {
+      layout,
+      coreIndex: 0,
+      entryPc: 0x200,
+      code: new Uint8Array(64),
+      codeBase: 0x200,
+      codeLimit: 0x220,
+      maxInstructions: 8,
+      decodeInstruction(pc, _c, _b, ir) {
+        const off = pc - 0x200;
+        ir.store('bus', 4, ir.addI32(ir.readReg('r0'), ir.constI32(off)), ir.readReg('r1'));
+        if (off === 28) ir.halt(pc + 4);
+        else ir.fallthrough(pc + 4);
+        return { size: 4, cycles: 1 };
+      },
+    }),
+  );
+
+  // Matching site block at entryPc 0x100 with 1 dynamic 32-bit store
+  const mmioBlock = optimizeCpuBlock(
+    layout,
+    buildCpuBlock(s, {
+      layout,
+      coreIndex: 0,
+      entryPc: 0x100,
+      code: new Uint8Array(16),
+      codeBase: 0x100,
+      codeLimit: 0x104,
+      maxInstructions: 1,
+      decodeInstruction(_pc, _c, _b, ir) {
+        ir.store('bus', 4, ir.readReg('r0'), ir.readReg('r1'));
+        ir.halt(0x104);
+        return { size: 4, cycles: 1 };
+      },
+    }),
+  );
+
+  const cache = new CpuWasmArtifactCache();
+  const artPlain = compileCpuBlocksToWasm(layout, 0, [ramBlock], 1, cache);
+  const artWithUnrelatedProfiles = compileCpuBlocksToWasm(
+    layout,
+    0,
+    [ramBlock],
+    1,
+    cache,
+    profiles,
+  );
+  assert.ok(artPlain);
+  assert.equal(
+    artWithUnrelatedProfiles,
+    artPlain,
+    'unrelated sitePc MMIO profiles must not bloat or cache-miss dynamic RAM store blocks',
+  );
+
+  // Matching sitePc=0x100 must inline ONLY its own 1 profile (not 4 copies of other sites!)
+  const singleProfile = new Map([[0, profiles.get(0)]]);
+  const artMmio1 = compileCpuBlocksToWasm(layout, 0, [mmioBlock], 1, undefined, singleProfile);
+  const artMmio32 = compileCpuBlocksToWasm(layout, 0, [mmioBlock], 1, undefined, profiles);
+  assert.ok(artMmio1);
+  assert.ok(artMmio32);
+  assert.equal(
+    artMmio32.wasmBytes.byteLength,
+    artMmio1.wasmBytes.byteLength,
+    'dynamic MMIO site must inline only its own sitePc profile, not 4x copies of other sites',
+  );
+
+  // Memoized isSupportedInlineMmioFragment must validate 5000 repeat calls in O(1)
+  const sampleInline = profiles.get(0).inline;
+  assert.equal(isSupportedInlineMmioFragment(layout, sampleInline, true), true);
+  const t0 = globalThis.performance.now();
+  for (let k = 0; k < 5000; k++) {
+    assert.equal(isSupportedInlineMmioFragment(layout, sampleInline, true), true);
+  }
+  assert.ok(
+    globalThis.performance.now() - t0 < 50,
+    'memoized isSupportedInlineMmioFragment must stay fast',
+  );
+});

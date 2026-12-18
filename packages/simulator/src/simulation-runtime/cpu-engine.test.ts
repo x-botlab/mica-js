@@ -4580,4 +4580,222 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     // Adaptive quantum should dramatically cut JS/Wasm slice transitions vs fixed 100ns
     expect(adaptive.ms).toBeLessThan(tight.ms * 0.5);
   });
+
+  it('34. selective MMIO-IC invalidation prevents global recompile cliff across 24 16-pin MMIO sites and 40 hot RAM blocks', () => {
+    const NUM_RAM_BLOCKS = 40;
+    const NUM_MMIO_SITES = 24;
+    const PIN_NAMES = Array.from({ length: 16 }, (_, i) => `PB${i}`);
+
+    const modelB = createDeviceBuilder({ name: 'LcdGpioCompileCliffMcu' });
+    modelB.memory({ name: 'flash', length: 4096 });
+    modelB.memory({ name: 'sram', length: 1024, public: true });
+    modelB.memory({ name: '__periph', length: 256, public: true });
+    modelB.pin({ name: 'VDD' });
+    modelB.pin({ name: 'VSS' });
+    for (const p of PIN_NAMES) modelB.pin({ name: p, low: 0.8, high: 2.0 });
+    const model = modelB.finish();
+
+    // Flash layout:
+    //   0x000..0x09c (40 blocks, 4 bytes each, op = 100 + i): dynamic RAM store *(r0 + i*4) = r1 ^ i, branch to next block
+    //   0x100..0x15c (24 blocks, 4 bytes each, op = 200 + j): dynamic MMIO store *(r2 + j*4) = r1 + j, branch to next site
+    //   0x160 (op = 300): loop outer counter r3 -= 1; if r3 > 0 branch 0x000 else halt
+    const prog = new Uint8Array(512);
+    const dv = new DataView(prog.buffer);
+    for (let i = 0; i < NUM_RAM_BLOCKS; i++) {
+      dv.setUint32(i * 4, 100 + i, true);
+    }
+    for (let j = 0; j < NUM_MMIO_SITES; j++) {
+      dv.setUint32(0x100 + j * 4, 200 + j, true);
+    }
+    dv.setUint32(0x100 + NUM_MMIO_SITES * 4, 300, true);
+    dv.setUint32(0x100 + (NUM_MMIO_SITES + 1) * 4, 999, true);
+
+    const runScenario = (execution: 'throughput' | 'precise') => {
+      let slowMmioWrites = 0;
+      let handle!: CpuCoreHandle;
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+            const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32 });
+            const periphView = (ctx.memory as Record<string, BorrowedBytes>).__periph!;
+            const periph = ctx.createAddressSpace({
+              name: 'periph',
+              addressBits: 8,
+            });
+            periph.mapMemory({
+              base: 0,
+              size: 256,
+              memory: '__periph',
+              writable: true,
+              executable: false,
+            });
+            bus.mapMemory({
+              base: 0,
+              size: 4096,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            bus.mapMemory({
+              base: 0x2000_0000,
+              size: 1024,
+              memory: 'sram',
+              writable: true,
+              executable: false,
+            });
+            const fns = ctx.bindModelFunctions((base) =>
+              buildJitFunctions(base, (f) => {
+                f.fn(
+                  {
+                    name: 'writePeriph32',
+                    params: [
+                      { name: 'off', type: types.number },
+                      { name: 'val', type: types.number },
+                    ],
+                  },
+                  (body, { off, val }) => {
+                    body.store32le('__periph', off, val);
+                  },
+                );
+              }),
+            );
+            bus.mapMmio({
+              base: 0x4800_0000,
+              size: 0x100,
+              read(addr) {
+                const off = (addr - 0x4800_0000) & 0xfc;
+                return (
+                  (periphView[off]! |
+                    (periphView[off + 1]! << 8) |
+                    (periphView[off + 2]! << 16) |
+                    (periphView[off + 3]! << 24)) >>>
+                  0
+                );
+              },
+              write(addr, _width, val) {
+                slowMmioWrites++;
+                fns['writePeriph32']!((addr - 0x4800_0000) & 0xfc, val >>> 0);
+              },
+              emitWriteStatic(ir, addr, _width, val) {
+                const off = (addr - 0x4800_0000) & 0xfc;
+                ir.store('periph', 4, ir.constI32(off), val);
+                for (let p = 0; p < 16; p++) {
+                  const bit = ir.andI32(ir.shrUI32(val, ir.constI32(p)), ir.constI32(1));
+                  ir.writePinDrive(PIN_NAMES[p]!, bit, 25);
+                }
+                return true;
+              },
+            });
+            ctx.loadBytes('flash', prog, 0);
+            handle = ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'cliff32',
+              clock: clk,
+              codeSpace: bus,
+              powerPins: { high: 'VDD', low: 'VSS' },
+              registers: [
+                { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+                { name: 'r0', type: 'u32', initial: 0x2000_0000 },
+                { name: 'r1', type: 'u32', initial: 0x55aa },
+                { name: 'r2', type: 'u32', initial: 0x4800_0000 },
+                { name: 'r3', type: 'u32', initial: 80 },
+              ],
+              decodeInstruction(pc, bytes, base, ir) {
+                const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op >= 100 && op < 100 + NUM_RAM_BLOCKS) {
+                  const idx = op - 100;
+                  const next = idx + 1 < NUM_RAM_BLOCKS ? (idx + 1) * 4 : 0x100;
+                  ir.store(
+                    'bus',
+                    4,
+                    ir.addI32(ir.readReg('r0'), ir.constI32(idx * 4)),
+                    ir.xorI32(ir.readReg('r1'), ir.constI32(idx)),
+                  );
+                  ir.branch(next);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op >= 200 && op < 200 + NUM_MMIO_SITES) {
+                  const idx = op - 200;
+                  const next = 0x100 + (idx + 1) * 4;
+                  // Write MMIO at 0x4800_0000 + idx*4 on iterations >= idx (staggers all 24 promotions!)
+                  ir.if(
+                    ir.leUI32(ir.readReg('r3'), ir.constI32(80 - idx)),
+                    () => {
+                      ir.store(
+                        'bus',
+                        4,
+                        ir.addI32(ir.readReg('r2'), ir.constI32(idx * 4)),
+                        ir.addI32(ir.readReg('r1'), ir.constI32(idx)),
+                      );
+                    },
+                    () => {},
+                  );
+                  ir.branch(next);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 300) {
+                  const nextR1 = ir.addI32(ir.readReg('r1'), ir.constI32(1));
+                  const nextR3 = ir.subI32(ir.readReg('r3'), ir.constI32(1));
+                  ir.writeReg('r1', nextR1);
+                  ir.writeReg('r3', nextR3);
+                  ir.condBranch(ir.gtUI32(nextR3, ir.constI32(0)), 0, pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            }).handle;
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        {
+          instances: [{ id: 'mcu', type: 'mcu' }],
+          nets: [
+            { id: 'vdd', voltage: 3.3, pins: [{ instance: 'mcu', pin: 'VDD' }] },
+            { id: 'vss', voltage: 0, pins: [{ instance: 'mcu', pin: 'VSS' }] },
+          ],
+        },
+        { execution },
+      );
+
+      const t0 = performance.now();
+      board.runUntil(10_000_000);
+      const ms = performance.now() - t0;
+      const instances = (
+        board as unknown as {
+          instances: readonly { memories: ReadonlyMap<string, Uint8Array> }[];
+        }
+      ).instances;
+      const sram = new Uint8Array(instances[0]!.memories.get('sram')!.slice(0, NUM_RAM_BLOCKS * 4));
+      const periph = new Uint8Array(
+        instances[0]!.memories.get('__periph')!.slice(0, NUM_MMIO_SITES * 4),
+      );
+      const r1 = handle.readReg('r1');
+      const r3 = handle.readReg('r3');
+      board.dispose();
+      return { ms, slowMmioWrites, sram, periph, r1, r3 };
+    };
+
+    const precise = runScenario('precise');
+    const tp = runScenario('throughput');
+
+    expect(tp.r3).toBe(0);
+    expect(tp.r1).toBe(precise.r1);
+    expect([...tp.sram]).toEqual([...precise.sram]);
+    expect([...tp.periph]).toEqual([...precise.periph]);
+    // All 24 MMIO sites must promote to inline Wasm (far fewer slow writes than precise!)
+    expect(tp.slowMmioWrites).toBeLessThan(precise.slowMmioWrites / 2);
+    // Zero compile cliff: staggered 24-site 16-pin promotion across 40 hot RAM blocks must stay fast!
+    expect(tp.ms).toBeLessThan(500);
+  });
 });
