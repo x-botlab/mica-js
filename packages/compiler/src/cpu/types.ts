@@ -111,6 +111,7 @@ export const CCB_RUN_STATE_OFF = 0x0c; // u32
 export const CCB_BURST_END_PS_OFF = 0x10; // i64
 export const CCB_INSN_COUNT_OFF = 0x18; // u64
 export const CCB_CYCLE_REM_OFF = 0x20; // u32 (remaining cycles in exited block for precise time projection)
+export const CCB_DEFERRED_PIN_DIRTY_OFF = 0x34; // u32 (non-zero when any deferrable pin drive changed since last flush)
 // Cache Line 1 (0x40..0x7f): inter-core snooped / synchronization fields
 export const CCB_ATTENTION_OFF = 0x40; // u32
 export const CCB_EXCL_ADDR_OFF = 0x48; // u64
@@ -564,16 +565,29 @@ export interface CpuRuntimeCallbacks {
     width: number,
     signed: number,
     cycleOff: number,
+    sitePc?: number,
   ) => number;
-  readonly mmioRead64: (spaceIdx: number, addr: number, cycleOff: number) => bigint;
+  readonly mmioRead64: (
+    spaceIdx: number,
+    addr: number,
+    cycleOff: number,
+    sitePc?: number,
+  ) => bigint;
   readonly mmioWrite32: (
     spaceIdx: number,
     addr: number,
     width: number,
     value: number,
     cycleOff: number,
+    sitePc?: number,
   ) => void;
-  readonly mmioWrite64: (spaceIdx: number, addr: number, value: bigint, cycleOff: number) => void;
+  readonly mmioWrite64: (
+    spaceIdx: number,
+    addr: number,
+    value: bigint,
+    cycleOff: number,
+    sitePc?: number,
+  ) => void;
   readonly writePinDrive: (
     pinIdx: number,
     level: number,

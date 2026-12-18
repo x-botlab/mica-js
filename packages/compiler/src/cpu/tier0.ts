@@ -10,6 +10,7 @@ import {
   CCB_BURST_END_PS_OFF,
   CCB_CYCLES_LEFT_OFF,
   CCB_CYCLE_PS_OFF,
+  CCB_DEFERRED_PIN_DIRTY_OFF,
   CCB_EXCL_ADDR_OFF,
   CCB_EXCL_VALID_OFF,
   CCB_EXIT_REASON_OFF,
@@ -361,6 +362,7 @@ export class Tier0Interpreter {
     cycleOff: number,
     callbacks: CpuRuntimeCallbacks,
     valId: number,
+    sitePc: number,
   ): boolean {
     const width = unpackMemWidth(flags);
     const signed = unpackMemSigned(flags);
@@ -396,10 +398,10 @@ export class Tier0Interpreter {
     }
 
     if (width === 8) {
-      this.valI64[valId] = callbacks.mmioRead64(space.index, addr, cycleOff);
+      this.valI64[valId] = callbacks.mmioRead64(space.index, addr, cycleOff, sitePc);
     } else {
       this.valI32[valId] =
-        callbacks.mmioRead32(space.index, addr, width, signed ? 1 : 0, cycleOff) | 0;
+        callbacks.mmioRead32(space.index, addr, width, signed ? 1 : 0, cycleOff, sitePc) | 0;
     }
     return true;
   }
@@ -414,6 +416,7 @@ export class Tier0Interpreter {
     cycleOff: number,
     callbacks: CpuRuntimeCallbacks,
     valId: number,
+    sitePc: number,
   ): boolean {
     const width = unpackMemWidth(flags);
     const bigEndian = unpackMemBigEndian(flags);
@@ -449,9 +452,9 @@ export class Tier0Interpreter {
     }
 
     if (width === 8) {
-      callbacks.mmioWrite64(space.index, addr, this.valI64[valId]!, cycleOff);
+      callbacks.mmioWrite64(space.index, addr, this.valI64[valId]!, cycleOff, sitePc);
     } else {
-      callbacks.mmioWrite32(space.index, addr, width, this.valI32[valId]! >>> 0, cycleOff);
+      callbacks.mmioWrite32(space.index, addr, width, this.valI32[valId]! >>> 0, cycleOff, sitePc);
     }
     invalidatePeerReservations(layout, views, coreIndex, space.index, addr);
     return true;
@@ -1203,7 +1206,18 @@ export class Tier0Interpreter {
           break;
 
         case CpuOp.LOAD:
-          if (this.loadSpace(views, spaces[b]!, valI32[a]! >>> 0, c, insnCycleOff, callbacks, r)) {
+          if (
+            this.loadSpace(
+              views,
+              spaces[b]!,
+              valI32[a]! >>> 0,
+              c,
+              insnCycleOff,
+              callbacks,
+              r,
+              insnPc,
+            )
+          ) {
             checkMmioAttention();
           }
           break;
@@ -1219,6 +1233,7 @@ export class Tier0Interpreter {
               insnCycleOff,
               callbacks,
               b,
+              insnPc,
             )
           ) {
             checkMmioAttention();
@@ -1227,7 +1242,7 @@ export class Tier0Interpreter {
         case CpuOp.LOAD_LINK: {
           const space = spaces[b]!;
           const addr = (valI32[a]! & space.addressMask) >>> 0;
-          if (this.loadSpace(views, space, addr, c, insnCycleOff, callbacks, r)) {
+          if (this.loadSpace(views, space, addr, c, insnCycleOff, callbacks, r, insnPc)) {
             checkMmioAttention();
           }
           views.u64[(ccb + CCB_EXCL_ADDR_OFF) >>> 3] = (BigInt(space.index) << 32n) | BigInt(addr);
@@ -1255,6 +1270,7 @@ export class Tier0Interpreter {
                 insnCycleOff,
                 callbacks,
                 b,
+                insnPc,
               )
             ) {
               checkMmioAttention();
@@ -1273,7 +1289,7 @@ export class Tier0Interpreter {
           const space = spaces[spaceIdx]!;
           const width = unpackMemWidth(flags);
           const addr = (valI32[a]! & space.addressMask) >>> 0;
-          if (this.loadSpace(views, space, addr, flags, insnCycleOff, callbacks, r)) {
+          if (this.loadSpace(views, space, addr, flags, insnCycleOff, callbacks, r, insnPc)) {
             checkMmioAttention();
           }
           if (width === 8) {
@@ -1289,6 +1305,7 @@ export class Tier0Interpreter {
                   insnCycleOff,
                   callbacks,
                   replId,
+                  insnPc,
                 )
               ) {
                 checkMmioAttention();
@@ -1306,6 +1323,7 @@ export class Tier0Interpreter {
                 insnCycleOff,
                 callbacks,
                 replId,
+                insnPc,
               )
             ) {
               checkMmioAttention();
@@ -1338,6 +1356,8 @@ export class Tier0Interpreter {
             if (connected) {
               callbacks.writePinDrive(pin.index, normLvl, resCode, insnCycleOff + insnCycles);
               pinExit = true;
+            } else {
+              views.u32[(ccb + CCB_DEFERRED_PIN_DIRTY_OFF) >>> 2] = 1;
             }
           }
           break;

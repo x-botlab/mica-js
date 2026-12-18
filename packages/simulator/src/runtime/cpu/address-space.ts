@@ -19,7 +19,6 @@ import {
   type CpuSpaceSpec,
 } from '@mica-js/compiler';
 import type {
-  CpuAccessWidth,
   CpuAddressSpace,
   CpuAddressSpaceOptions,
   CpuMemoryMapRange,
@@ -51,18 +50,22 @@ interface MappedMmioRegion {
   readonly emitWriteStatic?: CpuMmioMapRange['emitWriteStatic'] | undefined;
 }
 
-interface MonomorphicMmioTracker {
-  addr: number;
-  spaceIndex: number;
-  width: CpuAccessWidth;
-  isWrite: boolean;
+interface MmioIcSlot {
+  readonly addr: number;
+  readonly width: 1 | 2 | 4;
   hits: number;
-  polymorphic: boolean;
   compiled: boolean;
+  failed: boolean;
   profile?: CpuMmioProfile | undefined;
 }
 
+interface MmioIcSiteTracker {
+  readonly slots: MmioIcSlot[];
+  megamorphic: boolean;
+}
+
 const IC_PROMOTE_THRESHOLD = 16;
+const MAX_IC_SLOTS_PER_SITE = 4;
 
 export interface CpuSpaceSlowHost {
   readonly layout: CpuArenaLayout;
@@ -99,7 +102,7 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
   private views?: CpuArenaViews | undefined;
   disposed = false;
 
-  private readonly icTrackers = new Map<string, MonomorphicMmioTracker>();
+  private readonly icTrackers = new Map<number, MmioIcSiteTracker>();
   private readonly scratchIcBuilder = new CpuIrSessionBuilder();
   private readonly executedPages = new Set<number>();
   private readonly executedWritableMemories = new Set<string>();
@@ -720,31 +723,40 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
   ): void {
     const fn = isWrite ? mmio.emitWriteStatic : mmio.emitReadStatic;
     if (fn === undefined) return;
-    const key = `${host.pc}:${isWrite ? 'W' : 'R'}`;
+    const sitePc = host.pc >>> 0;
+    const key = sitePc * 2 + (isWrite ? 1 : 0);
     let tracker = this.icTrackers.get(key);
     if (tracker === undefined) {
       if (this.icTrackers.size >= 512) return;
       tracker = {
-        addr,
-        spaceIndex: this.spaceLayout!.index,
-        width,
-        isWrite,
-        hits: 1,
-        polymorphic: false,
-        compiled: false,
+        slots: [{ addr, width, hits: 1, compiled: false, failed: false }],
+        megamorphic: false,
       };
       this.icTrackers.set(key, tracker);
       return;
     }
-    if (tracker.polymorphic) return;
-    if (tracker.addr !== addr || tracker.width !== width || tracker.isWrite !== isWrite) {
-      tracker.polymorphic = true;
+    if (tracker.megamorphic) return;
+    const slots = tracker.slots;
+    let slot: MmioIcSlot | undefined;
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i]!;
+      if (s.addr === addr && s.width === width) {
+        slot = s;
+        break;
+      }
+    }
+    if (slot === undefined) {
+      if (slots.length >= MAX_IC_SLOTS_PER_SITE) {
+        tracker.megamorphic = true;
+        return;
+      }
+      slots.push({ addr, width, hits: 1, compiled: false, failed: false });
       return;
     }
-    if (tracker.compiled) return;
-    tracker.hits++;
-    if (tracker.hits >= IC_PROMOTE_THRESHOLD) {
-      tracker.compiled = true;
+    if (slot.compiled || slot.failed) return;
+    slot.hits++;
+    if (slot.hits >= IC_PROMOTE_THRESHOLD) {
+      slot.compiled = true;
       try {
         this.scratchIcBuilder.resetForBlock(host.layout, host.coreIndex);
         const addrVal = this.scratchIcBuilder.constI32(addr | 0);
@@ -755,10 +767,16 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
           const dataVal = this.scratchIcBuilder.constI32(0);
           dataValId = dataVal.id;
           const ok = mmio.emitWriteStatic!(this.scratchIcBuilder, addr, width, dataVal);
-          if (!ok) return;
+          if (!ok) {
+            slot.failed = true;
+            return;
+          }
         } else {
           const res = mmio.emitReadStatic!(this.scratchIcBuilder, addr, width);
-          if (res === undefined) return;
+          if (res === undefined) {
+            slot.failed = true;
+            return;
+          }
           resultValId = res.id;
         }
         const snap = this.scratchIcBuilder.snapshotInlineFragment();
@@ -771,6 +789,7 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
           resultValId,
         };
         if (!isSupportedInlineMmioFragment(host.layout, inline, isWrite)) {
+          slot.failed = true;
           return;
         }
         const profile: CpuMmioProfile = {
@@ -778,13 +797,13 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
           spaceIndex: this.spaceLayout!.index,
           width,
           isWrite,
-          sitePc: host.pc >>> 0,
+          sitePc,
           inline,
         };
-        tracker.profile = profile;
-        host.onMmioICPromoted(host.pc, profile);
+        slot.profile = profile;
+        host.onMmioICPromoted(sitePc, profile);
       } catch {
-        tracker.polymorphic = true;
+        slot.failed = true;
       }
     }
   }

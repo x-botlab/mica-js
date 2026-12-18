@@ -58,6 +58,12 @@ export interface ReactionPinLevelGuard {
   readonly forbidLevel?: PinLevel;
 }
 
+export interface ReactionStateGuard {
+  readonly instance: Instance;
+  readonly stateSlots: readonly ResourceSlot[];
+  readonly isBlocking: () => boolean;
+}
+
 export type FusedSyncTarget =
   | {
       readonly kind: 'reaction';
@@ -68,6 +74,7 @@ export type FusedSyncTarget =
       readonly field: 'sample' | 'level' | 'voltage' | 'status' | undefined;
       readonly edgeGuard: ReactionEdgeGuard | undefined;
       readonly pinLevelGuard?: ReactionPinLevelGuard;
+      readonly stateGuard?: ReactionStateGuard;
       runner: SynchronousRunner;
     }
   | {
@@ -878,11 +885,44 @@ export function resolveSwitchedNetSamplesFast(
   return samples;
 }
 
+type StateBinOp =
+  | 'bitAnd'
+  | 'bitOr'
+  | 'bitXor'
+  | 'shiftLeft'
+  | 'shiftRight'
+  | 'shiftRightUnsigned'
+  | 'add'
+  | 'subtract'
+  | 'multiply'
+  | 'equal'
+  | 'notEqual'
+  | 'lessThan'
+  | 'lessThanOrEqual'
+  | 'greaterThan'
+  | 'greaterThanOrEqual';
+
 type GuardExpr =
   | { readonly kind: 'const'; readonly value: number | boolean | string | null }
   | { readonly kind: 'binding'; readonly binding: 'previous' | 'current' }
   | { readonly kind: 'sample'; readonly pinName: string }
   | { readonly kind: 'pinLevel'; readonly pinName: string }
+  | {
+      readonly kind: 'state';
+      readonly resource: 'state' | 'property' | 'const';
+      readonly name: string;
+    }
+  | {
+      readonly kind: 'stateUnary';
+      readonly op: 'bitNot' | 'negate' | 'positive';
+      readonly inner: GuardExpr;
+    }
+  | {
+      readonly kind: 'stateBin';
+      readonly op: StateBinOp;
+      readonly left: GuardExpr;
+      readonly right: GuardExpr;
+    }
   | { readonly kind: 'not'; readonly inner: GuardExpr }
   | {
       readonly kind: 'cmp';
@@ -1005,16 +1045,30 @@ function evalPurePrefix(
           }
         }
         break;
-      case 'unary':
-        if (op.operator === 'not') {
-          const inner = env.get(op.value);
-          if (inner !== undefined) env.set(op.result, { kind: 'not', inner });
+      case 'read':
+        if (op.resource === 'state' || op.resource === 'property' || op.resource === 'const') {
+          env.set(op.result, { kind: 'state', resource: op.resource, name: op.name });
         }
         break;
-      case 'binary':
+      case 'unary': {
+        const inner = env.get(op.value);
+        if (inner !== undefined) {
+          if (op.operator === 'not') {
+            env.set(op.result, { kind: 'not', inner });
+          } else if (
+            op.operator === 'bitNot' ||
+            op.operator === 'negate' ||
+            op.operator === 'positive'
+          ) {
+            env.set(op.result, { kind: 'stateUnary', op: op.operator, inner });
+          }
+        }
+        break;
+      }
+      case 'binary': {
+        const l = env.get(op.left);
+        const r = env.get(op.right);
         if (op.operator === 'equal' || op.operator === 'notEqual') {
-          const l = env.get(op.left);
-          const r = env.get(op.right);
           if (l?.kind === 'binding' && r?.kind === 'const') {
             env.set(op.result, {
               kind: 'cmp',
@@ -1022,6 +1076,7 @@ function evalPurePrefix(
               binding: l.binding,
               value: r.value,
             });
+            break;
           } else if (r?.kind === 'binding' && l?.kind === 'const') {
             env.set(op.result, {
               kind: 'cmp',
@@ -1029,6 +1084,7 @@ function evalPurePrefix(
               binding: r.binding,
               value: l.value,
             });
+            break;
           } else if (l?.kind === 'pinLevel' && r?.kind === 'const' && isPinLevelValue(r.value)) {
             env.set(op.result, {
               kind: 'pinCmp',
@@ -1036,6 +1092,7 @@ function evalPurePrefix(
               pinName: l.pinName,
               level: r.value,
             });
+            break;
           } else if (r?.kind === 'pinLevel' && l?.kind === 'const' && isPinLevelValue(l.value)) {
             env.set(op.result, {
               kind: 'pinCmp',
@@ -1043,9 +1100,32 @@ function evalPurePrefix(
               pinName: r.pinName,
               level: l.value,
             });
+            break;
           }
         }
+        if (
+          l !== undefined &&
+          r !== undefined &&
+          (op.operator === 'bitAnd' ||
+            op.operator === 'bitOr' ||
+            op.operator === 'bitXor' ||
+            op.operator === 'shiftLeft' ||
+            op.operator === 'shiftRight' ||
+            op.operator === 'shiftRightUnsigned' ||
+            op.operator === 'add' ||
+            op.operator === 'subtract' ||
+            op.operator === 'multiply' ||
+            op.operator === 'equal' ||
+            op.operator === 'notEqual' ||
+            op.operator === 'lessThan' ||
+            op.operator === 'lessThanOrEqual' ||
+            op.operator === 'greaterThan' ||
+            op.operator === 'greaterThanOrEqual')
+        ) {
+          env.set(op.result, { kind: 'stateBin', op: op.operator, left: l, right: r });
+        }
         break;
+      }
       case 'and':
       case 'or': {
         const leftSafe = safe;
@@ -1131,6 +1211,9 @@ function collectGuardConstraints(
     case 'sample':
     case 'pinLevel':
     case 'pinCmp':
+    case 'state':
+    case 'stateUnary':
+    case 'stateBin':
       return;
   }
 }
@@ -1295,6 +1378,191 @@ export function detectReactionPinLevelGuard(
   };
 }
 
+function isPureStateGuardExpr(expr: GuardExpr | undefined): { ok: boolean; hasState: boolean } {
+  if (expr === undefined) return { ok: false, hasState: false };
+  switch (expr.kind) {
+    case 'const':
+      return { ok: true, hasState: false };
+    case 'state':
+      return { ok: true, hasState: expr.resource === 'state' };
+    case 'not':
+    case 'stateUnary':
+      return isPureStateGuardExpr(expr.inner);
+    case 'stateBin': {
+      const l = isPureStateGuardExpr(expr.left);
+      if (!l.ok) return { ok: false, hasState: false };
+      const r = isPureStateGuardExpr(expr.right);
+      return { ok: r.ok, hasState: l.hasState || r.hasState };
+    }
+    case 'logic': {
+      const l = isPureStateGuardExpr(expr.left);
+      if (!l.ok) return { ok: false, hasState: false };
+      const r = isPureStateGuardExpr(expr.right);
+      return { ok: r.ok, hasState: l.hasState || r.hasState };
+    }
+    default:
+      return { ok: false, hasState: false };
+  }
+}
+
+function compileStateGuardExpr(
+  expr: GuardExpr,
+  instance: Instance,
+  stateSlotMap: Map<string, ResourceSlot>,
+): (() => number | boolean | string | null) | undefined {
+  switch (expr.kind) {
+    case 'const': {
+      const v = expr.value;
+      return () => v;
+    }
+    case 'state': {
+      if (expr.resource === 'state') {
+        const slot = instance.stateResources.get(expr.name);
+        if (slot === undefined) return undefined;
+        stateSlotMap.set(expr.name, slot);
+        const stateName = expr.name;
+        return () => {
+          const val = instance.states.get(stateName);
+          return typeof val === 'number' || typeof val === 'boolean' || typeof val === 'string'
+            ? val
+            : null;
+        };
+      }
+      const val = instance.read(expr.resource, expr.name);
+      const frozen =
+        typeof val === 'number' || typeof val === 'boolean' || typeof val === 'string' ? val : null;
+      return () => frozen;
+    }
+    case 'not': {
+      const inner = compileStateGuardExpr(expr.inner, instance, stateSlotMap);
+      return inner === undefined ? undefined : () => !inner();
+    }
+    case 'stateUnary': {
+      const inner = compileStateGuardExpr(expr.inner, instance, stateSlotMap);
+      if (inner === undefined) return undefined;
+      if (expr.op === 'bitNot') return () => ~Number(inner());
+      if (expr.op === 'negate') return () => -Number(inner());
+      return () => +Number(inner());
+    }
+    case 'stateBin': {
+      const l = compileStateGuardExpr(expr.left, instance, stateSlotMap);
+      const r = compileStateGuardExpr(expr.right, instance, stateSlotMap);
+      if (l === undefined || r === undefined) return undefined;
+      switch (expr.op) {
+        case 'bitAnd':
+          return () => Number(l()) & Number(r());
+        case 'bitOr':
+          return () => Number(l()) | Number(r());
+        case 'bitXor':
+          return () => Number(l()) ^ Number(r());
+        case 'shiftLeft':
+          return () => Number(l()) << Number(r());
+        case 'shiftRight':
+          return () => Number(l()) >> Number(r());
+        case 'shiftRightUnsigned':
+          return () => Number(l()) >>> Number(r());
+        case 'add':
+          return () => Number(l()) + Number(r());
+        case 'subtract':
+          return () => Number(l()) - Number(r());
+        case 'multiply':
+          return () => Number(l()) * Number(r());
+        case 'equal':
+          return () => Object.is(l(), r());
+        case 'notEqual':
+          return () => !Object.is(l(), r());
+        case 'lessThan':
+          return () => Number(l()) < Number(r());
+        case 'lessThanOrEqual':
+          return () => Number(l()) <= Number(r());
+        case 'greaterThan':
+          return () => Number(l()) > Number(r());
+        case 'greaterThanOrEqual':
+          return () => Number(l()) >= Number(r());
+      }
+      return undefined;
+    }
+    case 'logic': {
+      if (expr.left === undefined || expr.right === undefined) return undefined;
+      const l = compileStateGuardExpr(expr.left, instance, stateSlotMap);
+      const r = compileStateGuardExpr(expr.right, instance, stateSlotMap);
+      if (l === undefined || r === undefined) return undefined;
+      return expr.op === 'and'
+        ? () => Boolean(l()) && Boolean(r())
+        : () => Boolean(l()) || Boolean(r());
+    }
+    default:
+      return undefined;
+  }
+}
+
+function collectStateGuardConjuncts(
+  expr: GuardExpr | undefined,
+  truthy: boolean,
+  out: { readonly expr: GuardExpr; readonly requireTruthy: boolean }[],
+): void {
+  if (expr === undefined) return;
+  if (expr.kind === 'not') {
+    collectStateGuardConjuncts(expr.inner, !truthy, out);
+    return;
+  }
+  if (expr.kind === 'logic' && ((truthy && expr.op === 'and') || (!truthy && expr.op === 'or'))) {
+    if (expr.left !== undefined) collectStateGuardConjuncts(expr.left, truthy, out);
+    if (expr.right !== undefined && expr.leftSafe) {
+      collectStateGuardConjuncts(expr.right, truthy, out);
+    }
+    return;
+  }
+  const pure = isPureStateGuardExpr(expr);
+  if (pure.ok && pure.hasState) {
+    out.push({ expr, requireTruthy: truthy });
+  }
+}
+
+/**
+ * Prove whether a reaction is gated by one or more pure scalar state-expression conjuncts
+ * (e.g. an AF-mux / enable check like `((gpioPort2Moder >> 10) & 3) == 2`), enabling
+ * WasmSwitchedBridge to skip the reaction while those state guards block it.
+ */
+export function detectReactionStateGuard(
+  declaration: Extract<DeclarationIR, { kind: 'reaction' }>,
+  instance: Instance,
+): ReactionStateGuard | undefined {
+  const leading = scanLeadingGuardIf(declaration);
+  if (leading === undefined) return undefined;
+
+  const conjuncts: { readonly expr: GuardExpr; readonly requireTruthy: boolean }[] = [];
+  collectStateGuardConjuncts(leading.cond, leading.runWhenTruthy, conjuncts);
+  if (conjuncts.length === 0) return undefined;
+
+  const stateSlotMap = new Map<string, ResourceSlot>();
+  const checks: {
+    readonly evalFn: () => number | boolean | string | null;
+    readonly requireTruthy: boolean;
+  }[] = [];
+  for (let i = 0; i < conjuncts.length; i++) {
+    const c = conjuncts[i]!;
+    const evalFn = compileStateGuardExpr(c.expr, instance, stateSlotMap);
+    if (evalFn !== undefined) {
+      checks.push({ evalFn, requireTruthy: c.requireTruthy });
+    }
+  }
+  if (checks.length === 0 || stateSlotMap.size === 0) return undefined;
+  const stateSlots = [...stateSlotMap.values()];
+  return {
+    instance,
+    stateSlots,
+    isBlocking: () => {
+      for (let i = 0; i < checks.length; i++) {
+        const c = checks[i]!;
+        const val = Boolean(c.evalFn());
+        if (val !== c.requireTruthy) return true;
+      }
+      return false;
+    },
+  };
+}
+
 function hasReactionSubscriber(slot: ResourceSlot): boolean {
   for (const obs of slot.subscribers) {
     if ('plan' in obs) {
@@ -1451,6 +1719,7 @@ export function buildSyncPropagationPlan(
             reaction.declaration,
             reaction.instance,
           );
+          const stateGuard = detectReactionStateGuard(reaction.declaration, reaction.instance);
           targets.push({
             kind: 'reaction',
             order: reaction.order ?? 0,
@@ -1460,6 +1729,7 @@ export function buildSyncPropagationPlan(
             field,
             edgeGuard: detectReactionEdgeGuard(reaction.declaration),
             ...(pinLevelGuard === undefined ? {} : { pinLevelGuard }),
+            ...(stateGuard === undefined ? {} : { stateGuard }),
             runner,
           });
         }

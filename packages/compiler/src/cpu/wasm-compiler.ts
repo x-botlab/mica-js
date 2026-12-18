@@ -170,6 +170,7 @@ import {
   CCB_BURST_END_PS_OFF,
   CCB_CYCLES_LEFT_OFF,
   CCB_CYCLE_PS_OFF,
+  CCB_DEFERRED_PIN_DIRTY_OFF,
   CCB_EXCL_ADDR_OFF,
   CCB_EXCL_VALID_OFF,
   CCB_EXIT_REASON_OFF,
@@ -510,12 +511,12 @@ interface LocalAllocator {
   alloc(type: ValType): number;
 }
 
-function createLocalAllocator(): LocalAllocator {
+function createLocalAllocator(paramCount = 0): LocalAllocator {
   const locals: ValType[] = [];
   return {
     locals,
     alloc(type: ValType): number {
-      const idx = locals.length;
+      const idx = paramCount + locals.length;
       locals.push(type);
       return idx;
     },
@@ -2860,17 +2861,27 @@ function compileCpuBlocksToWasmInner(
       mmioRead32: mod.addImport(
         'env',
         'mmioRead32',
-        [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
+        [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
         [VAL_I32],
       ),
-      mmioRead64: mod.addImport('env', 'mmioRead64', [VAL_I32, VAL_I32, VAL_I32], [VAL_I64]),
+      mmioRead64: mod.addImport(
+        'env',
+        'mmioRead64',
+        [VAL_I32, VAL_I32, VAL_I32, VAL_I32],
+        [VAL_I64],
+      ),
       mmioWrite32: mod.addImport(
         'env',
         'mmioWrite32',
-        [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
+        [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
         [],
       ),
-      mmioWrite64: mod.addImport('env', 'mmioWrite64', [VAL_I32, VAL_I32, VAL_I64, VAL_I32], []),
+      mmioWrite64: mod.addImport(
+        'env',
+        'mmioWrite64',
+        [VAL_I32, VAL_I32, VAL_I64, VAL_I32, VAL_I32],
+        [],
+      ),
       writePin: mod.addImport('env', 'writePin', [VAL_I32, VAL_I32, VAL_I32, VAL_I32], []),
       trap: mod.addImport('env', 'trap', [VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32], [VAL_I32]),
       memFill: mod.addImport(
@@ -3181,6 +3192,12 @@ function compileCpuBlocksToWasmInner(
       w.u8(OP_END); // end $b_0 -> body of block 0
     }
 
+    const mmioHelpers: MmioHelperContext = {
+      mod,
+      funcs: new Map(),
+      emittedBytes: 0,
+    };
+
     const scratchL: ScratchLocals = {
       lCyclesLeft,
       lInsnCount,
@@ -3194,6 +3211,7 @@ function compileCpuBlocksToWasmInner(
       lTmpTlb,
       lTmpI64,
       lTmpI64B,
+      mmioHelpers,
     };
 
     for (let bIdx = 0; bIdx < N; bIdx++) {
@@ -3356,6 +3374,12 @@ export function instantiateCpuArtifact(
   };
 }
 
+interface MmioHelperContext {
+  readonly mod: WasmModuleBuilder;
+  readonly funcs: Map<string, number>;
+  emittedBytes: number;
+}
+
 interface ScratchLocals {
   readonly lCyclesLeft: number;
   readonly lInsnCount: number;
@@ -3369,6 +3393,7 @@ interface ScratchLocals {
   readonly lTmpTlb: number;
   readonly lTmpI64: number;
   readonly lTmpI64B: number;
+  readonly mmioHelpers?: MmioHelperContext | undefined;
 }
 
 function emitStripMinedLoopPreheaderAndChunk(
@@ -4882,6 +4907,10 @@ function emitBlockBody(
         w.u32(imports.writePin);
         w.i32Const(1);
         emitLocalSet(w, L.lPinExit);
+        w.u8(OP_ELSE);
+        w.i32Const(0);
+        w.i32Const(1);
+        w.i32Store(core.ccbOffset + CCB_DEFERRED_PIN_DIRTY_OFF);
         w.u8(OP_END);
         w.u8(OP_END);
         break;
@@ -6512,6 +6541,26 @@ function findExactMmioProfile(
   return fallback;
 }
 
+const MAX_SITE_INLINE_OPS = 2560;
+const MAX_WILDCARD_INLINE_OPS = 256;
+
+const inlineHashCache = new WeakMap<NonNullable<CpuMmioProfile['inline']>, number>();
+
+function hashInlineMmioFragment(inline: NonNullable<CpuMmioProfile['inline']>): number {
+  const cached = inlineHashCache.get(inline);
+  if (cached !== undefined) return cached;
+  let ih = 0x811c9dc5;
+  const inlineTape = inline.tape;
+  for (let i = 0; i < inlineTape.length; i++) ih = fnvMixU32(ih, inlineTape[i]!);
+  for (let i = 0; i < inline.f64Pool.length; i++) {
+    f64HashScratch[0] = inline.f64Pool[i]!;
+    ih = fnvMixU32(fnvMixU32(ih, f64HashU32[0]!), f64HashU32[1]!);
+  }
+  const h = ih >>> 0;
+  inlineHashCache.set(inline, h);
+  return h;
+}
+
 function collectMatchingProfiles(
   layout: CpuArenaLayout,
   mmioProfiles: ReadonlyMap<number, CpuMmioProfile> | undefined,
@@ -6522,36 +6571,82 @@ function collectMatchingProfiles(
 ): readonly CpuMmioProfile[] {
   if (mmioProfiles === undefined || mmioProfiles.size === 0 || width === 8) return [];
   const siteMatches: CpuMmioProfile[] = [];
-  const genericMatches: CpuMmioProfile[] = [];
+  const wildcardMatches: CpuMmioProfile[] = [];
   const seenAddr = new Set<number>();
+  let totalOps = 0;
+
   for (const prof of mmioProfiles.values()) {
     if (
-      prof.spaceIndex === spaceIndex &&
-      prof.width === width &&
-      prof.isWrite === isWrite &&
-      prof.inline !== undefined &&
-      isSupportedInlineMmioFragment(layout, prof.inline, isWrite)
+      prof.spaceIndex !== spaceIndex ||
+      prof.width !== width ||
+      prof.isWrite !== isWrite ||
+      prof.inline === undefined
     ) {
-      if (sitePc !== undefined && prof.sitePc === sitePc) {
-        siteMatches.push(prof);
-        seenAddr.add(prof.addr >>> 0);
-        if (siteMatches.length >= 4) return siteMatches;
-      } else {
-        genericMatches.push(prof);
-      }
+      continue;
+    }
+    const isExactSite = sitePc !== undefined && prof.sitePc !== undefined && prof.sitePc === sitePc;
+    const isWildcard = prof.sitePc === undefined;
+    // Never inline a profile recorded at some other instruction PC into an unrelated dynamic site!
+    if (!isExactSite && !isWildcard) continue;
+    if (!isSupportedInlineMmioFragment(layout, prof.inline, isWrite)) continue;
+
+    if (isExactSite) {
+      const uAddr = prof.addr >>> 0;
+      if (seenAddr.has(uAddr)) continue;
+      const ops = Math.floor(prof.inline.tape.length / IR_STRIDE);
+      if (siteMatches.length > 0 && totalOps + ops > MAX_SITE_INLINE_OPS) continue;
+      seenAddr.add(uAddr);
+      siteMatches.push(prof);
+      totalOps += ops;
+      if (siteMatches.length >= 4) return siteMatches;
+    } else {
+      wildcardMatches.push(prof);
     }
   }
-  for (const prof of genericMatches) {
+
+  for (const prof of wildcardMatches) {
     if (siteMatches.length >= 4) break;
     const uAddr = prof.addr >>> 0;
     if (seenAddr.has(uAddr)) continue;
+    const ops = Math.floor(prof.inline!.tape.length / IR_STRIDE);
+    if (siteMatches.length > 0 && totalOps + ops > MAX_WILDCARD_INLINE_OPS) continue;
     seenAddr.add(uAddr);
     siteMatches.push(prof);
+    totalOps += ops;
   }
   return siteMatches;
 }
 
-function emitInlineMmioFragment(
+interface InlineMmioHelperMode {
+  readonly pinCycleOffLocal: number;
+  readonly remCyclesLocal: number;
+}
+
+function scanInlineMmioMeta(inline: NonNullable<CpuMmioProfile['inline']>): {
+  readonly usesRegsOrFlags: boolean;
+  readonly hasWritePin: boolean;
+} {
+  const { tape } = inline;
+  const opCount = Math.floor(tape.length / IR_STRIDE);
+  let usesRegsOrFlags = false;
+  let hasWritePin = false;
+  for (let i = 0; i < opCount; i++) {
+    const op = tape[i * IR_STRIDE]! as CpuOp;
+    if (
+      op === CpuOp.READ_REG ||
+      op === CpuOp.WRITE_REG ||
+      op === CpuOp.READ_FLAG ||
+      op === CpuOp.WRITE_FLAG
+    ) {
+      usesRegsOrFlags = true;
+    } else if (op === CpuOp.WRITE_PIN) {
+      hasWritePin = true;
+    }
+  }
+  return { usesRegsOrFlags, hasWritePin };
+}
+
+function emitInlineMmioFragmentBody(
   w: ByteWriter,
   layout: CpuArenaLayout,
   core: CpuCoreLayout,
@@ -6568,13 +6663,38 @@ function emitInlineMmioFragment(
   regLocals: ReadonlyMap<number, number>,
   aliasRootLocals: ReadonlyMap<number, number>,
   flagLocals: ReadonlyMap<number, number>,
+  helperMode?: InlineMmioHelperMode,
 ): void {
-  const fMap = new Array<number>(inline.valKinds.length);
+  const { tape, f64Pool } = inline;
+  const opCount = Math.floor(tape.length / IR_STRIDE);
+  // Pre-collect SSA CONST_I32 values so we fold them directly as i32.const without allocating locals.
+  const constI32Vals = new Map<number, number>();
+  for (let i = 0; i < opCount; i++) {
+    const base = i * IR_STRIDE;
+    const op = tape[base]! as CpuOp;
+    if (op === CpuOp.CONST_I32) {
+      const r = tape[base + 1]!;
+      if (r !== inline.addrValId && (emitData === undefined || r !== inline.dataValId)) {
+        constI32Vals.set(r, tape[base + 2]! | 0);
+      }
+    } else if (op === CpuOp.COPY) {
+      const cv = constI32Vals.get(tape[base + 2]!);
+      if (cv !== undefined) {
+        const r = tape[base + 1]!;
+        if (r !== inline.addrValId && (emitData === undefined || r !== inline.dataValId)) {
+          constI32Vals.set(r, cv);
+        }
+      }
+    }
+  }
+
+  const fMap = new Array<number>(inline.valKinds.length).fill(-1);
   let n32 = 0;
   let n64 = 0;
   let nf32 = 0;
   let nf64 = 0;
   for (let i = 0; i < inline.valKinds.length; i++) {
+    if (constI32Vals.has(i)) continue;
     const k = inline.valKinds[i]!;
     if (k === VAL_KIND_I32) {
       if (n32 >= mmioPool.i32.length) mmioPool.i32.push(alloc.alloc(VAL_I32));
@@ -6590,7 +6710,14 @@ function emitInlineMmioFragment(
       fMap[i] = mmioPool.f64[nf64++]!;
     }
   }
-  const emitFragValGet = (id: number) => emitLocalGet(w, fMap[id]!);
+  const emitFragValGet = (id: number) => {
+    const cv = constI32Vals.get(id);
+    if (cv !== undefined) {
+      w.i32Const(cv);
+    } else {
+      emitLocalGet(w, fMap[id]!);
+    }
+  };
   if (inline.addrValId >= 0) {
     emitAddr();
     emitLocalSet(w, fMap[inline.addrValId]!);
@@ -6599,10 +6726,7 @@ function emitInlineMmioFragment(
     emitData();
     emitLocalSet(w, fMap[inline.dataValId]!);
   }
-  const { tape, f64Pool } = inline;
-  const constI32Vals = new Map<number, number>();
   let touchedTmpAddr = false;
-  const opCount = Math.floor(tape.length / IR_STRIDE);
   for (let i = 0; i < opCount; i++) {
     const base = i * IR_STRIDE;
     const op = tape[base]! as CpuOp;
@@ -6614,12 +6738,6 @@ function emitInlineMmioFragment(
       case CpuOp.NOP:
         break;
       case CpuOp.CONST_I32:
-        if (r === inline.addrValId || (emitData !== undefined && r === inline.dataValId)) {
-          break;
-        }
-        constI32Vals.set(r, a | 0);
-        w.i32Const(a);
-        emitLocalSet(w, fMap[r]!);
         break;
       case CpuOp.CONST_I64:
         w.i64Const((BigInt(b) << 32n) | BigInt(a >>> 0));
@@ -6641,7 +6759,7 @@ function emitInlineMmioFragment(
       }
       case CpuOp.WRITE_REG: {
         emitWritePromotedOrArenaReg(w, core, r, regLocals, aliasRootLocals, () =>
-          emitLocalGet(w, fMap[a]!),
+          emitFragValGet(a),
         );
         break;
       }
@@ -6659,13 +6777,13 @@ function emitInlineMmioFragment(
       case CpuOp.WRITE_FLAG: {
         const loc = flagLocals.get(r);
         if (loc !== undefined) {
-          emitLocalGet(w, fMap[a]!);
+          emitFragValGet(a);
           w.i32Const(1);
           w.u8(OP_I32_AND);
           emitLocalSet(w, loc);
         } else {
           w.i32Const(0);
-          emitLocalGet(w, fMap[a]!);
+          emitFragValGet(a);
           w.i32Const(1);
           w.u8(OP_I32_AND);
           w.i32Store8(core.flags[r]!.byteOffset);
@@ -6673,14 +6791,14 @@ function emitInlineMmioFragment(
         break;
       }
       case CpuOp.COPY: {
-        const cv = constI32Vals.get(a);
-        if (cv !== undefined) constI32Vals.set(r, cv);
-        emitLocalGet(w, fMap[a]!);
-        emitLocalSet(w, fMap[r]!);
+        if (!constI32Vals.has(r)) {
+          emitFragValGet(a);
+          emitLocalSet(w, fMap[r]!);
+        }
         break;
       }
       case CpuOp.IF:
-        emitLocalGet(w, fMap[a]!);
+        emitFragValGet(a);
         w.u8(OP_IF);
         w.u8(BLOCK_VOID);
         break;
@@ -6713,14 +6831,50 @@ function emitInlineMmioFragment(
         const resOhms = b >= 0 && b < inline.f64Pool.length ? inline.f64Pool[b]! : 25;
         const resCode =
           Math.min(0x3fff_ffff, Math.max(1, Math.round(resOhms * 1000))) & 0x3fff_ffff;
-        emitLocalGet(w, fMap[a]!);
+        const constLvl = constI32Vals.get(a);
+        if (constLvl !== undefined) {
+          const normLvl = constLvl < 0 ? -1 : constLvl !== 0 ? 1 : 0;
+          const driveCode = normLvl < 0 ? -1 : (normLvl << 30) | resCode;
+          w.i32Const(0);
+          w.i32Load(pin.arenaOffset + PIN_DRIVE_CODE_OFF);
+          w.i32Const(driveCode);
+          w.u8(OP_I32_NE);
+          w.u8(OP_IF);
+          w.u8(BLOCK_VOID);
+          w.i32Const(0);
+          w.i32Const(driveCode);
+          w.i32Store(pin.arenaOffset + PIN_DRIVE_CODE_OFF);
+          w.i32Const(0);
+          w.i32Load(pin.arenaOffset + PIN_CONNECTED_AND_LEVEL_OFF);
+          w.i32Const(0x8000_0000 | 0);
+          w.u8(OP_I32_AND);
+          w.u8(OP_IF);
+          w.u8(BLOCK_VOID);
+          w.i32Const(pin.index);
+          w.i32Const(normLvl);
+          w.i32Const(resCode);
+          if (helperMode !== undefined) emitLocalGet(w, helperMode.pinCycleOffLocal);
+          else w.i32Const(cycleOff + insnCycles);
+          w.u8(OP_CALL);
+          w.u32(imports.writePin);
+          w.i32Const(1);
+          emitLocalSet(w, L.lPinExit);
+          w.u8(OP_ELSE);
+          w.i32Const(0);
+          w.i32Const(1);
+          w.i32Store(core.ccbOffset + CCB_DEFERRED_PIN_DIRTY_OFF);
+          w.u8(OP_END);
+          w.u8(OP_END);
+          break;
+        }
+        emitFragValGet(a);
         w.i32Const(0);
         w.u8(OP_I32_LT_S);
         w.u8(OP_IF);
         w.u8(VAL_I32);
         w.i32Const(-1);
         w.u8(OP_ELSE);
-        emitLocalGet(w, fMap[a]!);
+        emitFragValGet(a);
         w.i32Const(0);
         w.u8(OP_I32_NE);
         w.u8(OP_END);
@@ -6759,11 +6913,16 @@ function emitInlineMmioFragment(
         w.i32Const(pin.index);
         emitLocalGet(w, L.lTmpA);
         w.i32Const(resCode);
-        w.i32Const(cycleOff + insnCycles);
+        if (helperMode !== undefined) emitLocalGet(w, helperMode.pinCycleOffLocal);
+        else w.i32Const(cycleOff + insnCycles);
         w.u8(OP_CALL);
         w.u32(imports.writePin);
         w.i32Const(1);
         emitLocalSet(w, L.lPinExit);
+        w.u8(OP_ELSE);
+        w.i32Const(0);
+        w.i32Const(1);
+        w.i32Store(core.ccbOffset + CCB_DEFERRED_PIN_DIRTY_OFF);
         w.u8(OP_END);
         w.u8(OP_END);
         break;
@@ -6793,7 +6952,7 @@ function emitInlineMmioFragment(
               signed,
               bigEndian,
               () => {
-                emitLocalGet(w, fMap[a]!);
+                emitFragValGet(a);
                 if (space.addressMask !== 0xffff_ffff) {
                   w.i32Const(space.addressMask | 0);
                   w.u8(OP_I32_AND);
@@ -6836,7 +6995,7 @@ function emitInlineMmioFragment(
               width,
               bigEndian,
               () => w.i32Const(0),
-              () => emitLocalGet(w, fMap[b]!),
+              () => emitFragValGet(b),
               space.directArenaBase + constAddr,
               L,
             );
@@ -6847,7 +7006,7 @@ function emitInlineMmioFragment(
               touchedTmpAddr = true;
             }
           } else {
-            emitLocalGet(w, fMap[a]!);
+            emitFragValGet(a);
             if (space.addressMask !== 0xffff_ffff) {
               w.i32Const(space.addressMask | 0);
               w.u8(OP_I32_AND);
@@ -6859,7 +7018,7 @@ function emitInlineMmioFragment(
               width,
               bigEndian,
               () => emitLocalGet(w, L.lTmpAddr),
-              () => emitLocalGet(w, fMap[b]!),
+              () => emitFragValGet(b),
               space.directArenaBase,
               L,
             );
@@ -6877,7 +7036,7 @@ function emitInlineMmioFragment(
           width,
           bigEndian,
           () => w.i32Const(0),
-          () => emitLocalGet(w, fMap[b]!),
+          () => emitFragValGet(b),
           range!.arenaOffset + (constAddr! - range!.base),
           L,
         );
@@ -6893,9 +7052,17 @@ function emitInlineMmioFragment(
         const ccb = core.ccbOffset;
         w.i32Const(0);
         w.i64Load(ccb + CCB_BURST_END_PS_OFF);
-        emitLocalGet(w, L.lCyclesLeft);
-        w.i32Const(blockTotalCycles - (cycleOff + a));
-        w.u8(OP_I32_ADD);
+        if (helperMode !== undefined) {
+          emitLocalGet(w, helperMode.remCyclesLocal);
+          if (a !== 0) {
+            w.i32Const(a | 0);
+            w.u8(OP_I32_SUB);
+          }
+        } else {
+          emitLocalGet(w, L.lCyclesLeft);
+          w.i32Const(blockTotalCycles - (cycleOff + a));
+          w.u8(OP_I32_ADD);
+        }
         w.u8(OP_I64_EXTEND_I32_S);
         w.i32Const(0);
         w.i32Load(ccb + CCB_CYCLE_PS_OFF);
@@ -6913,13 +7080,158 @@ function emitInlineMmioFragment(
         break;
     }
   }
-  if (touchedTmpAddr && inline.addrValId >= 0) {
+  if (helperMode === undefined && touchedTmpAddr && inline.addrValId >= 0) {
     emitLocalGet(w, fMap[inline.addrValId]!);
     emitLocalSet(w, L.lTmpAddr);
   }
   if (emitData === undefined && inline.resultValId >= 0) {
-    emitLocalGet(w, fMap[inline.resultValId]!);
+    emitFragValGet(inline.resultValId);
   }
+}
+
+const OUTLINE_MMIO_MIN_OPS = 24;
+
+function emitInlineMmioFragment(
+  w: ByteWriter,
+  layout: CpuArenaLayout,
+  core: CpuCoreLayout,
+  inline: NonNullable<CpuMmioProfile['inline']>,
+  emitAddr: () => void,
+  emitData: (() => void) | undefined,
+  cycleOff: number,
+  insnCycles: number,
+  blockTotalCycles: number,
+  imports: ImportSlots,
+  L: ScratchLocals,
+  alloc: LocalAllocator,
+  mmioPool: LocalPool,
+  regLocals: ReadonlyMap<number, number>,
+  aliasRootLocals: ReadonlyMap<number, number>,
+  flagLocals: ReadonlyMap<number, number>,
+): void {
+  const helpers = L.mmioHelpers;
+  const opCount = Math.floor(inline.tape.length / IR_STRIDE);
+  if (helpers !== undefined && opCount >= OUTLINE_MMIO_MIN_OPS) {
+    const isWrite = emitData !== undefined;
+    const meta = scanInlineMmioMeta(inline);
+    if (!meta.usesRegsOrFlags && (isWrite || !meta.hasWritePin)) {
+      const hKey = `${isWrite ? 'W' : 'R'}:${inline.tape.length}:${hashInlineMmioFragment(inline).toString(16)}:${inline.addrValId}:${inline.dataValId}:${inline.resultValId}`;
+      let fnIdx = helpers.funcs.get(hKey);
+      if (fnIdx === undefined) {
+        const hw = new ByteWriter(512);
+        const hParamCount = isWrite ? 4 : 2;
+        const hAlloc = createLocalAllocator(hParamCount);
+        const hPinExit = hAlloc.alloc(VAL_I32);
+        const hTmpA = hAlloc.alloc(VAL_I32);
+        const hTmpB = hAlloc.alloc(VAL_I32);
+        const hTmpAddr = hAlloc.alloc(VAL_I32);
+        const hTmpI64 = hAlloc.alloc(VAL_I64);
+        const hTmpI64B = hAlloc.alloc(VAL_I64);
+        const hL: ScratchLocals = {
+          lCyclesLeft: -1,
+          lInsnCount: -1,
+          lNextPc: -1,
+          lExitReason: -1,
+          lBlockIdx: -1,
+          lPinExit: hPinExit,
+          lTmpA: hTmpA,
+          lTmpB: hTmpB,
+          lTmpAddr: hTmpAddr,
+          lTmpTlb: -1,
+          lTmpI64: hTmpI64,
+          lTmpI64B: hTmpI64B,
+        };
+        const hPool: LocalPool = { i32: [], i64: [], f32: [], f64: [] };
+        if (isWrite) {
+          hw.i32Const(0);
+          emitLocalSet(hw, hPinExit);
+        }
+        emitInlineMmioFragmentBody(
+          hw,
+          layout,
+          core,
+          inline,
+          () => emitLocalGet(hw, 0),
+          isWrite ? () => emitLocalGet(hw, 1) : undefined,
+          0,
+          0,
+          0,
+          imports,
+          hL,
+          hAlloc,
+          hPool,
+          regLocals,
+          aliasRootLocals,
+          flagLocals,
+          isWrite
+            ? { pinCycleOffLocal: 2, remCyclesLocal: 3 }
+            : { pinCycleOffLocal: -1, remCyclesLocal: 1 },
+        );
+        if (isWrite) {
+          emitLocalGet(hw, hPinExit);
+        }
+        fnIdx = helpers.mod.addFunction(
+          isWrite ? [VAL_I32, VAL_I32, VAL_I32, VAL_I32] : [VAL_I32, VAL_I32],
+          [VAL_I32],
+          hAlloc.locals,
+          hw,
+        );
+        helpers.funcs.set(hKey, fnIdx);
+        helpers.emittedBytes += hw.length;
+      }
+
+      if (isWrite) {
+        emitAddr();
+        emitData();
+        w.i32Const(cycleOff + insnCycles);
+        emitLocalGet(w, L.lCyclesLeft);
+        if (blockTotalCycles - cycleOff !== 0) {
+          w.i32Const(blockTotalCycles - cycleOff);
+          w.u8(OP_I32_ADD);
+        }
+        w.u8(OP_CALL);
+        w.u32(fnIdx);
+        if (L.lPinExit >= 0) {
+          w.u8(OP_IF);
+          w.u8(BLOCK_VOID);
+          w.i32Const(1);
+          emitLocalSet(w, L.lPinExit);
+          w.u8(OP_END);
+        } else {
+          w.u8(OP_DROP);
+        }
+      } else {
+        emitAddr();
+        emitLocalGet(w, L.lCyclesLeft);
+        if (blockTotalCycles - cycleOff !== 0) {
+          w.i32Const(blockTotalCycles - cycleOff);
+          w.u8(OP_I32_ADD);
+        }
+        w.u8(OP_CALL);
+        w.u32(fnIdx);
+      }
+      return;
+    }
+  }
+
+  emitInlineMmioFragmentBody(
+    w,
+    layout,
+    core,
+    inline,
+    emitAddr,
+    emitData,
+    cycleOff,
+    insnCycles,
+    blockTotalCycles,
+    imports,
+    L,
+    alloc,
+    mmioPool,
+    regLocals,
+    aliasRootLocals,
+    flagLocals,
+  );
 }
 
 function emitRamLoad(
@@ -6994,12 +7306,14 @@ function emitSpaceLoad(
     emitLocalGet(w, L.lTmpAddr);
     if (width === 8) {
       w.i32Const(cycleOff);
+      w.i32Const(sitePc !== undefined ? sitePc | 0 : -1);
       w.u8(OP_CALL);
       w.u32(imports.mmioRead64);
     } else {
       w.i32Const(width);
       w.i32Const(signed ? 1 : 0);
       w.i32Const(cycleOff);
+      w.i32Const(sitePc !== undefined ? sitePc | 0 : -1);
       w.u8(OP_CALL);
       w.u32(imports.mmioRead32);
     }
@@ -7299,12 +7613,14 @@ function emitSpaceStore(
     if (width === 8) {
       emitVal();
       w.i32Const(cycleOff);
+      w.i32Const(sitePc !== undefined ? sitePc | 0 : -1);
       w.u8(OP_CALL);
       w.u32(imports.mmioWrite64);
     } else {
       w.i32Const(width);
       emitVal();
       w.i32Const(cycleOff);
+      w.i32Const(sitePc !== undefined ? sitePc | 0 : -1);
       w.u8(OP_CALL);
       w.u32(imports.mmioWrite32);
     }

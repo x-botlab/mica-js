@@ -3,6 +3,7 @@ import {
   CCB_BURST_END_PS_OFF,
   CCB_CYCLES_LEFT_OFF,
   CCB_CYCLE_PS_OFF,
+  CCB_DEFERRED_PIN_DIRTY_OFF,
   CCB_EXCL_VALID_OFF,
   CCB_INSN_COUNT_OFF,
   CCB_PC_OFF,
@@ -182,6 +183,7 @@ interface PinBinding {
   readonly electricalSlot: number;
   arenaOffset: number;
   lastSyncedDriveCode: number;
+  lastSyncedIntent: readonly ResistorBranch[] | undefined;
 }
 
 function defaultResistance(ohms?: number): number {
@@ -534,6 +536,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     views.u32[(this.ccbOffset + CCB_CYCLE_PS_OFF) >>> 2] = this.clock.rawCyclePs >>> 0;
     views.u32[(this.ccbOffset + CCB_RUN_STATE_OFF) >>> 2] = runStateCode(this.runState);
     views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+    views.u32[(this.ccbOffset + CCB_DEFERRED_PIN_DIRTY_OFF) >>> 2] = 0;
     views.u64[(this.ccbOffset + CCB_INSN_COUNT_OFF) >>> 3] = 0n;
 
     for (const reg of this.coreLayout.registers) {
@@ -884,6 +887,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     const board = this.runtime.board;
     const instance = this.runtime.instance;
     let activeCycleOff = 0;
+    let activeSitePc = -1;
 
     const slowHostBase = {
       layout: this.layout,
@@ -944,6 +948,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       },
       onExternalMmioEffect: (isWrite: boolean) => {
         if (!board.boundaryIsClean()) {
+          this.runtime.invalidateWasmBridgeSync();
           this.activeBurstExternalEffect = true;
           this.attentionMask |= CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED;
           if (this.views !== undefined) {
@@ -955,7 +960,8 @@ export class CpuCoreImpl implements ClockAttachedCore {
       },
     };
     Object.defineProperty(slowHostBase, 'pc', {
-      get: () => this.resolveActiveInstructionPc(activeCycleOff),
+      get: () =>
+        activeSitePc >= 0 ? activeSitePc : this.resolveActiveInstructionPc(activeCycleOff),
       enumerable: true,
     });
     const slowHost = slowHostBase as unknown as CpuSpaceSlowHost;
@@ -987,9 +993,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
     };
 
     return {
-      mmioRead32: (spaceIdx, addr, width, signed, cycleOff) => {
+      mmioRead32: (spaceIdx, addr, width, signed, cycleOff, sitePc) => {
         const space = runtime.spaces[spaceIdx]!;
         activeCycleOff = cycleOff;
+        activeSitePc = sitePc !== undefined && sitePc !== -1 ? sitePc >>> 0 : -1;
         const elapsedBeforeModule = this.activeBurstInTrampoline
           ? this.activeBurstFullCycles -
             this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!
@@ -1009,27 +1016,31 @@ export class CpuCoreImpl implements ClockAttachedCore {
         try {
           return Number(space.slowRead(addr >>> 0, width as 1 | 2 | 4, signed !== 0, slowHost)) | 0;
         } finally {
+          activeSitePc = -1;
           if (prof !== undefined) prof.leave(prevProf);
           clock.activeTimePs = prevTime;
           runtime.activeCallbackCore = prevCore;
         }
       },
-      mmioRead64: (spaceIdx, addr, cycleOff) => {
+      mmioRead64: (spaceIdx, addr, cycleOff, sitePc) => {
         const space = runtime.spaces[spaceIdx]!;
+        activeSitePc = sitePc !== undefined && sitePc !== -1 ? sitePc >>> 0 : -1;
         const { prevTime, prevCore } = enterCallbackTime(cycleOff);
         const prevProf = prof !== undefined ? prof.enter(ProfilerBucket.MmioBus) : -1;
         runtime.flushBeforeExternalCallback();
         try {
           return space.slowRead(addr >>> 0, 8, false, slowHost) as bigint;
         } finally {
+          activeSitePc = -1;
           if (prof !== undefined) prof.leave(prevProf);
           clock.activeTimePs = prevTime;
           runtime.activeCallbackCore = prevCore;
         }
       },
-      mmioWrite32: (spaceIdx, addr, width, value, cycleOff) => {
+      mmioWrite32: (spaceIdx, addr, width, value, cycleOff, sitePc) => {
         const space = runtime.spaces[spaceIdx]!;
         activeCycleOff = cycleOff;
+        activeSitePc = sitePc !== undefined && sitePc !== -1 ? sitePc >>> 0 : -1;
         const elapsedBeforeModule = this.activeBurstInTrampoline
           ? this.activeBurstFullCycles -
             this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!
@@ -1049,19 +1060,22 @@ export class CpuCoreImpl implements ClockAttachedCore {
         try {
           space.slowWrite(addr >>> 0, width as 1 | 2 | 4, value >>> 0, slowHost);
         } finally {
+          activeSitePc = -1;
           if (prof !== undefined) prof.leave(prevProf);
           clock.activeTimePs = prevTime;
           runtime.activeCallbackCore = prevCore;
         }
       },
-      mmioWrite64: (spaceIdx, addr, value, cycleOff) => {
+      mmioWrite64: (spaceIdx, addr, value, cycleOff, sitePc) => {
         const space = runtime.spaces[spaceIdx]!;
+        activeSitePc = sitePc !== undefined && sitePc !== -1 ? sitePc >>> 0 : -1;
         const { prevTime, prevCore } = enterCallbackTime(cycleOff);
         const prevProf = prof !== undefined ? prof.enter(ProfilerBucket.MmioBus) : -1;
         runtime.flushBeforeExternalCallback();
         try {
           space.slowWrite(addr >>> 0, 8, value, slowHost);
         } finally {
+          activeSitePc = -1;
           if (prof !== undefined) prof.leave(prevProf);
           clock.activeTimePs = prevTime;
           runtime.activeCallbackCore = prevCore;
@@ -2270,8 +2284,11 @@ export class CpuInstanceRuntime {
         return (...args: (number | boolean)[]) => {
           this.assertCpuCallbackAccess(false);
           const result = syncPos(...args);
-          if (this.activeCallbackCore !== undefined && !board.boundaryIsClean()) {
-            this.activeCallbackCore.markExternalMmioEffect();
+          if (!board.boundaryIsClean()) {
+            this.reconcileExternalPinIntents();
+            if (this.activeCallbackCore !== undefined) {
+              this.activeCallbackCore.markExternalMmioEffect();
+            }
           }
           return result;
         };
@@ -2288,8 +2305,11 @@ export class CpuInstanceRuntime {
             instance,
           );
         }
-        if (this.activeCallbackCore !== undefined && !board.boundaryIsClean()) {
-          this.activeCallbackCore.markExternalMmioEffect();
+        if (!board.boundaryIsClean()) {
+          this.reconcileExternalPinIntents();
+          if (this.activeCallbackCore !== undefined) {
+            this.activeCallbackCore.markExternalMmioEffect();
+          }
         }
         return step.value;
       };
@@ -2402,6 +2422,7 @@ export class CpuInstanceRuntime {
         electricalSlot: this.board.electricalSlot(pin),
         arenaOffset: -1,
         lastSyncedDriveCode: -2,
+        lastSyncedIntent: undefined,
       };
       this.pinBindings.push(binding);
       this.pinBindingByName.set(name, binding);
@@ -2647,6 +2668,33 @@ export class CpuInstanceRuntime {
     }
   }
 
+  invalidateWasmBridgeSync(): void {
+    if (this.wasmBridge !== undefined) {
+      this.flushWasmBridge(true);
+    }
+  }
+
+  /**
+   * Reconcile CpuArena `PIN_DRIVE_CODE_OFF` caches after a bound DDL model function mutates
+   * `pin.intent` directly (bypassing `writePinDriveByName` / `WRITE_PIN`), so subsequent inline
+   * Wasm `WRITE_PIN` guards never skip a drive change against a stale arena drive code.
+   */
+  reconcileExternalPinIntents(): void {
+    this.invalidateWasmBridgeSync();
+    const views = this.views;
+    if (views === undefined) return;
+    const bindings = this.pinBindings;
+    for (let i = 0; i < bindings.length; i++) {
+      const b = bindings[i]!;
+      if (b.arenaOffset < 0) continue;
+      if (b.pin.intent !== b.lastSyncedIntent) {
+        views.i32[(b.arenaOffset + PIN_DRIVE_CODE_OFF) >>> 2] = -2;
+        b.lastSyncedDriveCode = -2;
+        b.lastSyncedIntent = b.pin.intent;
+      }
+    }
+  }
+
   flushBeforeExternalCallback(): void {
     this.flushDeferredArenaPins();
     if (this.pendingLivePinCount > 0) {
@@ -2659,7 +2707,7 @@ export class CpuInstanceRuntime {
         this.activeCallbackCore.markExternalMmioEffect();
       }
     }
-    this.flushWasmBridge(true);
+    this.flushWasmBridge(false);
   }
 
   readPinLevelByName(pinName: string): 0 | 1 | -1 {
@@ -2726,7 +2774,12 @@ export class CpuInstanceRuntime {
       }
       intent = this.instance.resistorIntent(this.highRailPin.name, r);
     }
-    this.instance.writeIntent(pinName, intent);
+    if (this.instance.writeIntent(pinName, intent)) {
+      this.invalidateWasmBridgeSync();
+    }
+    if (binding !== undefined) {
+      binding.lastSyncedIntent = binding.pin.intent;
+    }
     if (this.activeCallbackCore !== undefined && !this.board.boundaryIsClean()) {
       this.activeCallbackCore.markExternalMmioEffect();
     }
@@ -2744,6 +2797,7 @@ export class CpuInstanceRuntime {
         this.views.i32[(binding.arenaOffset + PIN_DRIVE_CODE_OFF) >>> 2]!;
     }
     this.instance.writeIntent(binding.name, intent);
+    binding.lastSyncedIntent = binding.pin.intent;
   }
 
   handlePinWriteFromArena(
@@ -2796,6 +2850,7 @@ export class CpuInstanceRuntime {
             if (rc === 0) {
               this.wasmBridgeDirty = true;
               binding.lastSyncedDriveCode = driveCode;
+              binding.lastSyncedIntent = intent;
               if (bank !== undefined && switched !== undefined) {
                 const lvlCode = bridge.readPinLevel?.(pinIdx) ?? -1;
                 if (lvlCode >= 0 && bank.eligible[switched.netIdx] === 1) {
@@ -2808,6 +2863,7 @@ export class CpuInstanceRuntime {
             if (rc === 1) {
               this.wasmBridgeDirty = true;
               binding.lastSyncedDriveCode = driveCode;
+              binding.lastSyncedIntent = intent;
               const sRc = bridge.settleFusedWasm(insnTime);
               if (bank !== undefined && switched !== undefined) {
                 const lvlCode = bridge.readPinLevel?.(pinIdx) ?? -1;
@@ -2852,6 +2908,7 @@ export class CpuInstanceRuntime {
     // Path 2: SwitchedNet / DigitalNetBank / Synchronous Fused Reaction in JS + bridge handle learning.
     if (this.views !== undefined && binding.arenaOffset >= 0) {
       binding.lastSyncedDriveCode = driveCode;
+      binding.lastSyncedIntent = intent;
     }
 
     if (
@@ -2890,7 +2947,7 @@ export class CpuInstanceRuntime {
             this.refreshPromotedPinLevels();
             return 'fused-clean';
           }
-        } else if (switched.directSync !== undefined) {
+        } else if (switched.directSync !== undefined && this.board.boundaryIsClean()) {
           binding.pin.intent = intent;
           const skipRes = host.trySkipSingleWriteFusedEdge(switched, binding.pin, intent);
           if (skipRes === 1) {
@@ -3045,6 +3102,15 @@ export class CpuInstanceRuntime {
   flushDeferredArenaPins(): void {
     if (this.views === undefined || this.deferrablePinIndices.length === 0) return;
     const views = this.views;
+    let anyDirty = false;
+    for (let c = 0; c < this.cores.length; c++) {
+      const off32 = (this.cores[c]!.ccbOffset + CCB_DEFERRED_PIN_DIRTY_OFF) >>> 2;
+      if (views.u32[off32]! !== 0) {
+        views.u32[off32] = 0;
+        anyDirty = true;
+      }
+    }
+    if (!anyDirty) return;
     const host = this.board as unknown as CpuBridgeBoardHost;
     const bank = host.digitalNetBank;
     const bridge = this.wasmBridge;
@@ -3068,6 +3134,7 @@ export class CpuInstanceRuntime {
         const resistance = resCode > 0 ? resCode / 1000 : 25;
         const intent = this.resolveCachedIntent(lvl, resCode, resistance);
         if (intent === undefined) continue;
+        b.lastSyncedIntent = intent;
 
         if (this.board.deadElectricalSlots[b.electricalSlot] !== 0) {
           this.instance.writeIntent(b.name, intent);
@@ -3149,9 +3216,30 @@ export class CpuInstanceRuntime {
           const i = this.batchFallbackIdx[k]!;
           const pinIdx = this.batchPinIndices[i]!;
           const b = this.pinBindings[pinIdx]!;
-          this.instance.writeIntent(b.name, this.batchIntents[i]!);
-          if (bridge !== undefined && host.switchedNetBySlot[b.electricalSlot]?.active) {
-            this.learnHandleInBridge(bridge, pinIdx, b.lastSyncedDriveCode, this.batchIntents[i]!);
+          const intent = this.batchIntents[i]!;
+          const switched = host.switchedNetBySlot[b.electricalSlot];
+          if (
+            switched !== undefined &&
+            switched.active &&
+            !switched.cyclic &&
+            !switched.pending &&
+            !switched.fusedPending &&
+            switched.directSync === undefined &&
+            !host.hasParkedOscillators &&
+            host.constantPinSwitchedNets[b.electricalSlot] === undefined &&
+            !host.hasSwitchedObservers(switched)
+          ) {
+            b.pin.intent = intent;
+            if (host.settleSwitchedNetInPlace(switched)) {
+              if (bridge !== undefined) {
+                this.learnHandleInBridge(bridge, pinIdx, b.lastSyncedDriveCode, intent);
+              }
+              continue;
+            }
+          }
+          this.instance.writeIntent(b.name, intent);
+          if (bridge !== undefined && switched?.active) {
+            this.learnHandleInBridge(bridge, pinIdx, b.lastSyncedDriveCode, intent);
           }
         }
       }
