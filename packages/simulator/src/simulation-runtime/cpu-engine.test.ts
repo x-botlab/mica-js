@@ -5228,4 +5228,76 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
       cache.attachPersistentStore(undefined);
     }
   });
+
+  it('37. prevents board.time from stranding non-ready runnable cores on heterogeneous 3-core SoC', () => {
+    const regs = makeBase32Regs();
+    const modelB = createDeviceBuilder({ name: 'hetero_tri_mcu' });
+    modelB.memory({ name: 'flash', length: 0x1000, public: true });
+    const model = modelB.finish();
+
+    const runTriCore = (execution: 'precise' | 'throughput') => {
+      const handles: CpuCoreHandle[] = [];
+      const clocks: ReturnType<DeviceContext['createClockDomain']>[] = [];
+      const lib = createDeviceLibrary([
+        {
+          id: 'hetero_tri_mcu',
+          model,
+          create(ctx: DeviceContext) {
+            const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32 });
+            bus.mapMemory({
+              base: 0,
+              size: 0x1000,
+              memory: 'flash',
+              offset: 0,
+              writable: false,
+              executable: true,
+            });
+            // Coprime / heterogeneous clock domains (matching e.g. 222MHz / 100MHz / ~76.9MHz integer-ps rounding)
+            const cyclesPs = [4505, 10_000, 13_000] as const;
+            for (let i = 0; i < 3; i++) {
+              const clk = ctx.createClockDomain({ cyclePs: cyclesPs[i]! });
+              clocks.push(clk);
+              const reg = ctx.attachCpu({
+                id: `cpu${i}`,
+                isaId: 'test32',
+                clock: clk,
+                codeSpace: bus,
+                registers: regs,
+                decodeInstruction: (pc, _code, _base, ir) => {
+                  // Tight 1-cycle increment loop at pc=0 (exact cycle count in r0)
+                  ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(1)));
+                  ir.branch(0);
+                  return { size: 4, cycles: 1 };
+                },
+              });
+              handles.push(reg.handle);
+            }
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'soc', type: 'hetero_tri_mcu' }], nets: [] },
+        { execution },
+      );
+      // Run multiple intermediate horizons that create board.time < localTimePs < sliceHorizon skew between cores
+      board.runUntil(100_000);
+      board.runUntil(350_000);
+      board.runUntil(1_000_000);
+      const counts1 = handles.map((h) => Number(h.readReg('r0')));
+      // Re-anchor dynamically mid-run via setCyclePs on core0
+      clocks[0]!.setCyclePs(7_000);
+      board.runUntil(2_000_000);
+      const counts2 = handles.map((h) => Number(h.readReg('r0')));
+      board.dispose();
+      return { counts1, counts2 };
+    };
+
+    const ref = runTriCore('precise');
+    const tp = runTriCore('throughput');
+    expect(tp.counts1).toEqual(ref.counts1);
+    expect(tp.counts2).toEqual(ref.counts2);
+  });
 });
