@@ -103,7 +103,7 @@ export interface View3DPlacement {
   - 若最近命中的可见可交互对象为 `View3DControl`，由该控件优先处理，触控表面 MUST NOT 触发。
   - 若存在位于触控表面正前方且距离严格小于 `touchHitDistance - 0.5 mm` 的可见非拾取网格（例如摆放在棋盘上的棋子），视为被遮挡，触控表面 MUST NOT 触发；与触控面共面或距离差不超过 `0.5 mm` 的基板网格不构成遮挡。
   - 仅从触控面正面（射线方向与局部 `+Z` 法线点积为负）命中时触发。
-- 当挂载在某刚体上的触控表面所属刚体处于休眠隐藏态（见 [RFC 0038](./0038-scene-3d-body-lifecycle.md)）时，该触控表面 MUST 同步退出拾取。
+- 当挂载在某刚体上的触控表面所属刚体处于休眠隐藏态（见 [RFC 0040](./0040-scene-3d-body-lifecycle.md)）时，该触控表面 MUST 同步退出拾取。
 - 按下与释放语义：
   - `trackMove === false`：仅在 `down` 命中同一表面且指针释放时仍命中同一表面时派发 `up`；指针移出表面外或被遮挡后释放 MUST 派发 `cancel`。
   - `trackMove === true`：按下命中后捕获指针；拖动期间将射线投影到表面并持续以钳制在 `[0, 1]` 的 `(u, v)` 派发 `move`，释放时派发 `up`。
@@ -165,7 +165,7 @@ export function create(ctx) {
 - 3D 器件 `create(ctx)` 装配周期与联仿运行时由 [RFC 0032](./0032-scene-3d-physics-and-cosim.md) 规定。
 - 无头 3D 场景测试台与回放格式由 [RFC 0035](./0035-scene-3d-testing.md) 规定。
 - 2D 镜像屏幕面板交互以及独立平面屏幕几何与 UV 坐标约定由 [RFC 0037](./0037-scene-3d-screen-api.md) 规定。
-- 刚体休眠隐藏态由 [RFC 0038](./0038-scene-3d-body-lifecycle.md) 规定。
+- 刚体休眠隐藏态由 [RFC 0040](./0040-scene-3d-body-lifecycle.md) 规定。
 
 ## 关联
 
@@ -173,7 +173,7 @@ export function create(ctx) {
 - [RFC 0032](./0032-scene-3d-physics-and-cosim.md)：3D 物理建模与电气-物理联仿。
 - [RFC 0035](./0035-scene-3d-testing.md)：3D 场景测试与回放。
 - [RFC 0037](./0037-scene-3d-screen-api.md)：3D 器件屏幕接口。
-- [RFC 0038](./0038-scene-3d-body-lifecycle.md)：3D 自由刚体休眠激活与位姿控制。
+- [RFC 0040](./0040-scene-3d-body-lifecycle.md)：3D 自由刚体休眠激活与位姿控制。
 
 ### 变更记录
 

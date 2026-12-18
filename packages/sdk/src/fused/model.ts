@@ -148,7 +148,7 @@ export interface ModelBeaconScan {
   readonly detections: readonly ModelBeaconDetection[];
 }
 
-/** Patch applied to a controllable free dynamic root body in instance-local coordinates (RFC 0038). */
+/** Patch applied to a controllable free dynamic root body in instance-local coordinates (RFC 0040). */
 export interface ModelBodyStatePatch {
   readonly active?: boolean;
   readonly pose?: Scene3DPose;
@@ -156,7 +156,7 @@ export interface ModelBodyStatePatch {
   readonly angularVelocityRadS?: readonly [number, number, number];
 }
 
-/** Snapshot of a controllable free dynamic root body in instance-local coordinates (RFC 0038). */
+/** Snapshot of a controllable free dynamic root body in instance-local coordinates (RFC 0040). */
 export interface ModelBodyState {
   readonly active: boolean;
   readonly pose: Scene3DPose;

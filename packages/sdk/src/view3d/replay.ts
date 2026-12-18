@@ -787,7 +787,7 @@ export function interpolateReplayPoseFrame(
   const frameA = bundle.frames[i0]!;
   const frameB = bundle.frames[i1]!;
 
-  if (i0 === i1 || frameB.simTimeMs <= frameA.simTimeMs) {
+  if (i0 === i1 || frameB.simTimeMs <= frameA.simTimeMs || clamped <= frameA.simTimeMs) {
     bodyPoses.set(frameA.bodyPoses);
     return {
       bodyPoses,
@@ -812,17 +812,10 @@ export function interpolateReplayPoseFrame(
     const visB = (flagB & PHYSICS_BODY_FLAG_VISIBLE) !== 0;
     const discB = (flagB & PHYSICS_BODY_FLAG_DISCONTINUOUS) !== 0;
     if (hasFlags && (visA !== visB || discB)) {
-      const useB = alpha >= 0.5;
-      const source = useB ? frameB.bodyPoses : frameA.bodyPoses;
       for (let k = 0; k < 7; k += 1) {
-        bodyPoses[pBase + k] = source[pBase + k]!;
+        bodyPoses[pBase + k] = frameB.bodyPoses[pBase + k]!;
       }
-      const vis = useB ? visB : visA;
-      let outFlag = vis ? PHYSICS_BODY_FLAG_VISIBLE : 0;
-      if (useB && discB && alpha >= 1) {
-        outFlag |= PHYSICS_BODY_FLAG_DISCONTINUOUS;
-      }
-      bodyFlags![i] = outFlag;
+      bodyFlags![i] = visB ? PHYSICS_BODY_FLAG_VISIBLE : 0;
       snappedBody![i] = 1;
       continue;
     }
@@ -843,7 +836,7 @@ export function interpolateReplayPoseFrame(
     for (let bodyIdx = 0; bodyIdx < bodyCount; bodyIdx += 1) {
       const cBase = bodyIdx * 3;
       if (snappedBody?.[bodyIdx] === 1) {
-        const src = alpha >= 0.5 ? frameB.bodyComs : frameA.bodyComs;
+        const src = frameB.bodyComs;
         bodyComs[cBase] = src[cBase]!;
         bodyComs[cBase + 1] = src[cBase + 1]!;
         bodyComs[cBase + 2] = src[cBase + 2]!;

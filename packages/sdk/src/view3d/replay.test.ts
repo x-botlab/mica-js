@@ -224,16 +224,63 @@ describe('Scene3D replay schema, validation, and interpolation', () => {
     const parsed = parseScene3DReplayBundle(serializeScene3DReplayBundle(rawBundle));
     expect(parsed.recipe.stimuli[0]?.kind).toBe('touch');
 
+    const start = interpolateReplayPoseFrame(parsed, 0);
+    expect(start.bodyFlags?.[0]).toBe(0);
+    expect(start.bodyPoses[0]).toBe(0);
+    expect(start.bodyPoses[1]).toBe(-1000);
+    expect(start.bodyPoses[7]).toBe(10);
+
     const early = interpolateReplayPoseFrame(parsed, 2);
-    expect(early.bodyFlags?.[0]).toBe(0);
-    expect(early.bodyPoses[0]).toBe(0);
-    expect(early.bodyPoses[1]).toBe(-1000);
-    expect(early.bodyPoses[7]).toBe(10);
+    expect(early.bodyFlags?.[0]).toBe(PHYSICS_BODY_FLAG_VISIBLE);
+    expect(early.bodyPoses[0]).toBe(50);
+    expect(early.bodyPoses[1]).toBe(10);
+    expect(early.bodyPoses[7]).toBe(90);
 
     const late = interpolateReplayPoseFrame(parsed, 6);
     expect(late.bodyFlags?.[0]).toBe(PHYSICS_BODY_FLAG_VISIBLE);
     expect(late.bodyPoses[0]).toBe(50);
     expect(late.bodyPoses[1]).toBe(10);
     expect(late.bodyPoses[7]).toBe(90);
+  });
+
+  it('snaps to target frame on visibility-only transitions between adjacent frames', () => {
+    const bundle: Scene3DReplayBundle = {
+      version: 1,
+      meta: { createdAt: '2026-12-18T00:00:00.000Z', stepMs: 1, durationMs: 10, outcome: 'passed' },
+      recipe: {
+        document: {
+          version: 2,
+          dependencies: {},
+          instances: [],
+          mounts: [],
+          connections: [],
+        },
+        seed: 0,
+        stimuli: [],
+      },
+      bodyOrder: [{ instanceId: '11111111-1111-4111-8111-111111111111', bodyId: 'hidden' }],
+      frames: [
+        {
+          simTimeMs: 0,
+          bodyPoses: [0, 0, 0, 0, 0, 0, 1],
+          bodyFlags: [PHYSICS_BODY_FLAG_VISIBLE],
+        },
+        {
+          simTimeMs: 10,
+          bodyPoses: [80, 5, 20, 0, 0, 0, 1],
+          bodyFlags: [0],
+        },
+      ],
+    };
+
+    const early = interpolateReplayPoseFrame(bundle, 1);
+    expect(early.bodyFlags?.[0]).toBe(0);
+    expect(early.bodyPoses[0]).toBe(80);
+    expect(early.bodyPoses[1]).toBe(5);
+    expect(early.bodyPoses[2]).toBe(20);
+
+    const atStart = interpolateReplayPoseFrame(bundle, 0);
+    expect(atStart.bodyFlags?.[0]).toBe(PHYSICS_BODY_FLAG_VISIBLE);
+    expect(atStart.bodyPoses[0]).toBe(0);
   });
 });

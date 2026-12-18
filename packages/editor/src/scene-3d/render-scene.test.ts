@@ -1,6 +1,8 @@
 import {
   BoxGeometry,
+  BufferGeometry,
   DataTexture,
+  Float32BufferAttribute,
   Group,
   Mesh,
   MeshBasicMaterial,
@@ -1074,6 +1076,148 @@ describe('RenderScene screens', () => {
       expect(received[0]!.phase).toBe('down');
     } finally {
       scene.dispose();
+    }
+  });
+
+  it('projects node-bound and GLB touch surfaces using the bound mesh geometry and UV bounds', async () => {
+    const scene = new RenderScene(vi.fn());
+    try {
+      scene.addMesh('inst', {
+        id: 'panel-node',
+        body: 'panel',
+        pose: { positionMm: [10, 0, 5], orientation: IDENTITY },
+        verticesMm: [
+          [-40, 20, 0],
+          [40, 20, 0],
+          [40, -20, 0],
+          [-40, -20, 0],
+        ],
+        uvs: [
+          [0, 0],
+          [1, 0],
+          [1, 1],
+          [0, 1],
+        ],
+        triangles: [0, 3, 2, 0, 2, 1],
+        color: '#888888',
+      });
+      scene.addTouchSurface('inst', { id: 'node-grid', body: 'panel', node: 'panel-node' });
+      scene.place(
+        makePlacement('inst', {
+          pose: { positionMm: [100, 0, 0], orientation: IDENTITY },
+          bodies: [
+            {
+              id: 'panel',
+              kind: 'dynamic',
+              pose: { positionMm: [0, 20, 0], orientation: IDENTITY },
+              massKg: 1,
+            },
+          ],
+        }),
+      );
+
+      const raycaster = new Raycaster();
+      // Node local [-30, 15, 0] => world [80, 35, 5], instance local [-20, 35, 5]
+      raycaster.set(new Vector3(80, 35, 50), new Vector3(0, 0, -1));
+      const down = scene.pickTouchSurface(raycaster);
+      expect(down).toBeDefined();
+      expect(down!.coords.u).toBeCloseTo(0.125, 5);
+      expect(down!.coords.v).toBeCloseTo(0.125, 5);
+      expect(down!.coords.localPointMm).toEqual([-30, 15, 0]);
+      expect(down!.coords.instancePointMm[0]).toBeCloseTo(-20, 3);
+      expect(down!.coords.instancePointMm[1]).toBeCloseTo(35, 3);
+      expect(down!.coords.instancePointMm[2]).toBeCloseTo(5, 3);
+
+      // Moving within the mesh matches the press/hit semantics exactly
+      const inside = scene.projectTouchSurface(down!.surface, raycaster);
+      expect(inside).toBeDefined();
+      expect(inside!.u).toBeCloseTo(down!.coords.u, 5);
+      expect(inside!.v).toBeCloseTo(down!.coords.v, 5);
+      expect(inside!.localPointMm[0]).toBeCloseTo(-30, 3);
+      expect(inside!.localPointMm[1]).toBeCloseTo(15, 3);
+      expect(inside!.instancePointMm[0]).toBeCloseTo(-20, 3);
+      expect(inside!.instancePointMm[1]).toBeCloseTo(35, 3);
+
+      // Dragging far outside clamps against the actual 80x40 mm mesh bounds
+      raycaster.set(new Vector3(400, -200, 50), new Vector3(0, 0, -1));
+      const clamped = scene.projectTouchSurface(down!.surface, raycaster);
+      expect(clamped).toBeDefined();
+      expect(clamped!.u).toBe(1);
+      expect(clamped!.v).toBe(1);
+      expect(clamped!.localPointMm).toEqual([40, -20, 0]);
+      expect(clamped!.instancePointMm[0]).toBeCloseTo(50, 3);
+      expect(clamped!.instancePointMm[1]).toBeCloseTo(0, 3);
+      expect(clamped!.instancePointMm[2]).toBeCloseTo(5, 3);
+    } finally {
+      scene.dispose();
+    }
+
+    const glbScene = new RenderScene(vi.fn());
+    const parseSpy = vi.spyOn(GLTFLoader.prototype, 'parseAsync').mockImplementation(async () => {
+      const root = new Group();
+      const geometry = new BufferGeometry();
+      // GLB geometry is authored in meters and scaled by 1000 into an 80x40 mm panel.
+      geometry.setAttribute(
+        'position',
+        new Float32BufferAttribute(
+          [-0.04, 0.02, 0, 0.04, 0.02, 0, 0.04, -0.02, 0, -0.04, -0.02, 0],
+          3,
+        ),
+      );
+      geometry.setAttribute('uv', new Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
+      geometry.setIndex([0, 3, 2, 0, 2, 1]);
+      geometry.computeVertexNormals();
+      const panel = new Mesh(geometry, new MeshStandardMaterial({ color: '#888888' }));
+      panel.name = 'TouchPanel';
+      root.add(panel);
+      return { scene: root } as Awaited<ReturnType<GLTFLoader['parseAsync']>>;
+    });
+    try {
+      glbScene.addTouchSurface('inst', {
+        id: 'glb-grid',
+        body: 'board',
+        node: 'chassis/TouchPanel',
+      });
+      const glbBytes = makeMinimalGlb();
+      glbBytes[glbBytes.length - 1] = 0x3e;
+      await glbScene.loadGlb(
+        'inst',
+        { id: 'chassis', body: 'board', src: 'chassis.glb' },
+        glbBytes,
+      );
+      glbScene.place(
+        makePlacement('inst', {
+          pose: { positionMm: [100, 0, 0], orientation: IDENTITY },
+          bodies: [
+            { id: 'board', kind: 'fixed', pose: { positionMm: [0, 10, 0], orientation: IDENTITY } },
+          ],
+        }),
+      );
+
+      const raycaster = new Raycaster();
+      // GLB mesh local [-0.03, 0.01, 0] => world [70, 20, 0], instance local [-30, 20, 0]
+      raycaster.set(new Vector3(70, 20, 50), new Vector3(0, 0, -1));
+      const down = glbScene.pickTouchSurface(raycaster);
+      expect(down).toBeDefined();
+      expect(down!.coords.u).toBeCloseTo(0.125, 5);
+      expect(down!.coords.v).toBeCloseTo(0.25, 5);
+      expect(down!.coords.localPointMm[0]).toBeCloseTo(-0.03, 5);
+      expect(down!.coords.localPointMm[1]).toBeCloseTo(0.01, 5);
+      expect(down!.coords.instancePointMm[0]).toBeCloseTo(-30, 3);
+      expect(down!.coords.instancePointMm[1]).toBeCloseTo(20, 3);
+
+      raycaster.set(new Vector3(500, -500, 50), new Vector3(0, 0, -1));
+      const clamped = glbScene.projectTouchSurface(down!.surface, raycaster);
+      expect(clamped).toBeDefined();
+      expect(clamped!.u).toBe(1);
+      expect(clamped!.v).toBe(1);
+      expect(clamped!.localPointMm[0]).toBeCloseTo(0.04, 5);
+      expect(clamped!.localPointMm[1]).toBeCloseTo(-0.02, 5);
+      expect(clamped!.instancePointMm[0]).toBeCloseTo(40, 3);
+      expect(clamped!.instancePointMm[1]).toBeCloseTo(-10, 3);
+    } finally {
+      parseSpy.mockRestore();
+      glbScene.dispose();
     }
   });
 });
