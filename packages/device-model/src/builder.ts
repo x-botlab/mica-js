@@ -32,7 +32,7 @@ import type { Node } from './schema.js';
 import { sameIR } from './structure.js';
 import {
   canonicalDeviceIR,
-  captureJitFunctionTable,
+  captureBuiltJitFunctionTable,
   indexedDeclarations,
   sameType,
   validateBlockIR,
@@ -383,9 +383,12 @@ class Root {
           fail('IR_SCHEMA', 'Pending call argument is not part of this definition.');
         delete pending.node.constant;
         Object.assign(pending.node, { kind: 'optional', type: parameter.type, value: id });
+        operation(constant, [], this.checkedRegions);
+        operation(pending.node, [], this.checkedRegions);
       } else {
         const data = pending.body.constantData(parameter.type as ValueTypeIR, pending.value);
         Object.assign(pending.node, { type: parameter.type, constant: data });
+        operation(pending.node, [], this.checkedRegions);
       }
     }
     for (const description of this.expectedTypes) {
@@ -473,12 +476,10 @@ class Body {
     });
   }
   node(node: Node): void {
-    const withSource = {
-      ...node,
-      ...(node.source === undefined && this.source !== undefined
-        ? { source: snapshot(this.source) }
-        : {}),
-    };
+    const withSource =
+      node.source === undefined && this.source !== undefined
+        ? { ...node, source: snapshot(this.source) }
+        : node;
     operation(withSource, [], this.root.checkedRegions);
     this.operations.push(withSource);
   }
@@ -1716,7 +1717,7 @@ export function buildJitFunctions(
     root.resolve();
     return canonicalJitFunctions(
       device,
-      captureJitFunctionTable(
+      captureBuiltJitFunctionTable(
         root.declarations.slice(device.declarations.length) as Extract<
           DeclarationIR,
           { kind: 'function' }

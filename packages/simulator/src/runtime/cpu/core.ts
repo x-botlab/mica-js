@@ -2709,23 +2709,28 @@ export class CpuInstanceRuntime {
           this.instance,
         );
       }
-      const nextModel = built.length > 0 ? validateJitFunctions(baseModel, built) : baseModel;
-      const builtNames = new Set(built.map((d) => d.name));
-      const allFns = new Map<string, RegionIR>();
-      const names: string[] = [];
-      for (const decl of nextModel.declarations) {
-        if (decl.kind !== 'function') continue;
-        allFns.set(decl.name, decl.body);
-        if (built.length === 0 || builtNames.has(decl.name)) {
-          names.push(decl.name);
+      const tableKey: object = built.length > 0 ? built : DEFAULT_MODEL_FN_BUILDER;
+      bundle = perModel.get(tableKey);
+      if (bundle === undefined) {
+        const nextModel = built.length > 0 ? validateJitFunctions(baseModel, built) : baseModel;
+        const builtNames = new Set(built.map((d) => d.name));
+        const allFns = new Map<string, RegionIR>();
+        const names: string[] = [];
+        for (const decl of nextModel.declarations) {
+          if (decl.kind !== 'function') continue;
+          allFns.set(decl.name, decl.body);
+          if (built.length === 0 || builtNames.has(decl.name)) {
+            names.push(decl.name);
+          }
         }
+        const library = createSynchronousFunctionLibrary((name) => allFns.get(name), {
+          bindResources: true,
+          directResources: true,
+          hoistConstResistors: true,
+        });
+        bundle = { names, allFns, library };
+        perModel.set(tableKey, bundle);
       }
-      const library = createSynchronousFunctionLibrary((name) => allFns.get(name), {
-        bindResources: true,
-        directResources: true,
-        hoistConstResistors: true,
-      });
-      bundle = { names, allFns, library };
       perModel.set(resolver, bundle);
     }
 

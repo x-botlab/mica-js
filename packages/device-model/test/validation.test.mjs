@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildJitFunctions,
   createDeviceBuilder,
   createJitBlockBuilder,
   types,
   validateBlockIR,
   validateBoundBlockIR,
   validateDeviceIR,
+  validateJitFunctions,
 } from '../dist/index.js';
 
 /** 最小的合法 IR：只需满足 schema，不含任何声明。 */
@@ -715,4 +717,43 @@ test('IEEE-754 浮点内存读写原语通过 Builder 与结构校验', () => {
     b.storeF64le('vfp', 8, b.loadF64le('vfp', 16));
   });
   assert.doesNotThrow(() => validateBoundBlockIR(jb.finish(), ir));
+});
+
+test('validateJitFunctions memoizes immutable builder tables, deep-freezes output, and re-validates mutable inputs', () => {
+  const d = createDeviceBuilder({ name: 'JitMemoDevice' });
+  d.state({ name: 'acc', type: types.number, initial: 0 });
+  const base = d.finish();
+
+  const built = buildJitFunctions(base, (f) => {
+    f.fn(
+      { name: 'bump', params: [{ name: 'x', type: types.number }], returns: types.number },
+      (body, { x }) => {
+        const next = body.add(body.readState('acc', types.number), x);
+        body.writeState('acc', next);
+        body.returnValue(next);
+      },
+    );
+  });
+
+  // Builder output is deeply frozen in place
+  assert.ok(Object.isFrozen(built));
+  assert.ok(Object.isFrozen(built[0]));
+  assert.ok(Object.isFrozen(built[0].body.operations[0]));
+
+  // Repeated validateJitFunctions on identical (base, built) returns the exact cached DeviceIR
+  const ext1 = validateJitFunctions(base, built);
+  const ext2 = validateJitFunctions(base, built);
+  assert.equal(ext2, ext1);
+
+  // Raw mutable array is NOT trusted or cached across mutations
+  const raw = [JSON.parse(JSON.stringify(built[0]))];
+  const rawExt1 = validateJitFunctions(base, raw);
+  raw[0].name = 'bump2';
+  const rawExt2 = validateJitFunctions(base, raw);
+  assert.notEqual(rawExt2, rawExt1);
+  assert.ok(rawExt2.declarations.some((decl) => decl.kind === 'function' && decl.name === 'bump2'));
+
+  // Invalid raw schema still rejected cleanly
+  raw[0].unexpected = 123;
+  assert.equal(diagnostic(() => validateJitFunctions(base, raw)).code, 'IR_SCHEMA');
 });
