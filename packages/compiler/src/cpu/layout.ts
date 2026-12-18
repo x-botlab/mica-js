@@ -292,6 +292,7 @@ export function computeCpuArenaLayout(
     let directSize = 0;
     let directWritable = false;
     let directExecutable = false;
+    let directMemory: string | undefined;
     if (pre.directMode && pre.spec.directSlice !== undefined) {
       const mem = memoryByName.get(pre.spec.directSlice.memory);
       if (mem === undefined) {
@@ -303,6 +304,7 @@ export function computeCpuArenaLayout(
       directSize = pre.spec.directSlice.size >>> 0;
       directWritable = pre.spec.directSlice.writable;
       directExecutable = pre.spec.directSlice.executable;
+      directMemory = pre.spec.directSlice.memory;
     }
     const staticRanges: CpuStaticRangeLayout[] = [];
     if (pre.spec.staticRanges !== undefined) {
@@ -319,6 +321,7 @@ export function computeCpuArenaLayout(
           arenaOffset: mem.arenaOffset + r.offset,
           writable: r.writable,
           executable: r.executable,
+          memory: r.memory,
         });
       }
     }
@@ -337,6 +340,7 @@ export function computeCpuArenaLayout(
       directSize,
       directWritable,
       directExecutable,
+      ...(directMemory !== undefined ? { directMemory } : {}),
       unmappedFault: pre.spec.unmapped === 'fault',
       staticRanges,
     };

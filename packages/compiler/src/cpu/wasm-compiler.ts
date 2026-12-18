@@ -274,6 +274,34 @@ export interface CompileCpuWasmOptions {
   readonly flashPe?: CpuFlashPeConfig | undefined;
   /** Enable Tier-3 hot-leaf callee inlining into caller blocks inside Tier-2+ regions. */
   readonly inlineHotLeaves?: boolean | undefined;
+  /**
+   * Writable+executable memories that currently hold zero decoded code blocks, allowing
+   * direct Wasm RAM stores without SMC slow-path exits until code is fetched from them.
+   */
+  readonly safeExecutableWriteMemories?: ReadonlySet<string> | undefined;
+}
+
+let activeSafeExecWrites: ReadonlySet<string> | undefined;
+let activeSafeExecKey = '';
+
+function isDirectWritableRange(range: CpuSpaceLayout['staticRanges'][number] | undefined): boolean {
+  if (range === undefined || !range.writable) return false;
+  if (!range.executable) return true;
+  return (
+    activeSafeExecWrites !== undefined &&
+    range.memory !== undefined &&
+    activeSafeExecWrites.has(range.memory)
+  );
+}
+
+function isDirectWritableSpace(space: CpuSpaceLayout): boolean {
+  if (!space.directMode || !space.directWritable) return false;
+  if (!space.directExecutable) return true;
+  return (
+    activeSafeExecWrites !== undefined &&
+    space.directMemory !== undefined &&
+    activeSafeExecWrites.has(space.directMemory)
+  );
 }
 
 export interface CpuCompiledArtifact {
@@ -1215,7 +1243,7 @@ function isFlagBarrierLoadStore(
       const constAddr = (addrCv & space.addressMask) >>> 0;
       const width = unpackMemWidth(tape[base + 4]!);
       const range = findStaticRange(space, constAddr, width);
-      if (range !== undefined && range.writable && !range.executable) return false;
+      if (isDirectWritableRange(range)) return false;
     }
     return true;
   }
@@ -3206,7 +3234,7 @@ function analyzeStripMinedLoops(
           const cAddr = (constCv & space.addressMask) >>> 0;
           const range = findStaticRange(space, cAddr, width);
           if (range !== undefined) {
-            if (isWrite && (!range.writable || range.executable)) {
+            if (isWrite && !isDirectWritableRange(range)) {
               allMemOk = false;
               break;
             }
@@ -5161,7 +5189,22 @@ function prepareCpuWasmBuild(
     workBlocks = inlineHotLeafBlocks(layout, coreIndex, workBlocks);
   }
 
-  const relevantMmioProfiles = filterRelevantMmioProfiles(layout, workBlocks, mmioProfiles);
+  const safeExecWrites = options?.safeExecutableWriteMemories;
+  const safeExecKey =
+    safeExecWrites !== undefined && safeExecWrites.size > 0
+      ? [...safeExecWrites].sort().join(',')
+      : '';
+  const prevSafeExec = activeSafeExecWrites;
+  const prevSafeExecKey = activeSafeExecKey;
+  activeSafeExecWrites = safeExecWrites;
+  activeSafeExecKey = safeExecKey;
+  let relevantMmioProfiles: ReadonlyMap<number, CpuMmioProfile> | undefined;
+  try {
+    relevantMmioProfiles = filterRelevantMmioProfiles(layout, workBlocks, mmioProfiles);
+  } finally {
+    activeSafeExecWrites = prevSafeExec;
+    activeSafeExecKey = prevSafeExecKey;
+  }
 
   let icKey = '0';
   if (relevantMmioProfiles !== undefined && relevantMmioProfiles.size > 0) {
@@ -5195,37 +5238,47 @@ function prepareCpuWasmBuild(
   const flashKey =
     foldedFlashHash !== 0 ? `|fp=${foldedFlashHash.toString(16)}@${expectedCodeEpoch ?? 0}` : '';
   const picKeySeg = picKey !== '0' ? `|pic=${picKey}` : '';
+  const safeExecSeg = safeExecKey.length > 0 ? `|se=${safeExecKey}` : '';
   const cacheKey = `${tier}|tc=${useTail ? 1 : 0}|b=${effectiveBudget}|${layout.signature}|c${coreIndex}|${workBlocks
     .map((b) => `${b.entryPc.toString(16)}:${b.codeHash}:${b.opCount}:${hashBlockIr(b)}`)
-    .join(',')}|ic=${icKey}${flashKey}${picKeySeg}`;
+    .join(',')}|ic=${icKey}${flashKey}${picKeySeg}${safeExecSeg}`;
 
   const buildModuleBytes = (enableStripMine: boolean): Uint8Array => {
-    const mod = new WasmModuleBuilder();
-    const imports = addStandardCpuImports(mod, layout, useTail);
-    const tailTypeIdx = useTail
-      ? mod.addType([VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32], [VAL_I32])
-      : -1;
-    const { runFuncIdx, runTailFuncIdx } = emitRegionFunction(
-      mod,
-      imports,
-      layout,
-      core,
-      workBlocks,
-      enableStripMine,
-      relevantMmioProfiles,
-      {
-        enabled: useTail,
-        tailTypeIdx,
-        abiRegs,
-        picTargetsByBlock: picMap,
-        expectedCodeEpoch,
-      },
-    );
-    mod.exportFunction('run', runFuncIdx);
-    if (useTail && runTailFuncIdx >= 0) {
-      mod.exportFunction('runTail', runTailFuncIdx);
+    const savedWrites = activeSafeExecWrites;
+    const savedKey = activeSafeExecKey;
+    activeSafeExecWrites = safeExecWrites;
+    activeSafeExecKey = safeExecKey;
+    try {
+      const mod = new WasmModuleBuilder();
+      const imports = addStandardCpuImports(mod, layout, useTail);
+      const tailTypeIdx = useTail
+        ? mod.addType([VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32], [VAL_I32])
+        : -1;
+      const { runFuncIdx, runTailFuncIdx } = emitRegionFunction(
+        mod,
+        imports,
+        layout,
+        core,
+        workBlocks,
+        enableStripMine,
+        relevantMmioProfiles,
+        {
+          enabled: useTail,
+          tailTypeIdx,
+          abiRegs,
+          picTargetsByBlock: picMap,
+          expectedCodeEpoch,
+        },
+      );
+      mod.exportFunction('run', runFuncIdx);
+      if (useTail && runTailFuncIdx >= 0) {
+        mod.exportFunction('runTail', runTailFuncIdx);
+      }
+      return mod.finish();
+    } finally {
+      activeSafeExecWrites = savedWrites;
+      activeSafeExecKey = savedKey;
     }
-    return mod.finish();
   };
 
   const buildBytes = (): Uint8Array | undefined => {
@@ -6904,9 +6957,8 @@ function emitBlockBody(
           !space.directMode && constAddr !== undefined
             ? findStaticRange(space, constAddr, width)
             : undefined;
-        const directFast = space.directMode && space.directWritable && !space.directExecutable;
-        const staticFast =
-          staticRange !== undefined && staticRange.writable && !staticRange.executable;
+        const directFast = isDirectWritableSpace(space);
+        const staticFast = isDirectWritableRange(staticRange);
         if (!directFast && !staticFast) {
           sawExternalMmio = true;
           sawMmioInThisInsn = true;
@@ -8872,6 +8924,9 @@ export function isSupportedInlineMmioFragment(
   inline: NonNullable<CpuMmioProfile['inline']>,
   isWrite: boolean,
 ): boolean {
+  if (activeSafeExecKey.length > 0) {
+    return checkSupportedInlineMmioFragment(layout, inline, isWrite);
+  }
   let byLayout = inlineSupportCache.get(inline);
   const bit = isWrite ? 2 : 1;
   const valBit = isWrite ? 8 : 4;
@@ -8981,7 +9036,7 @@ function checkSupportedInlineMmioFragment(
         if (rawConst === undefined) return false;
         const constAddr = (rawConst & space.addressMask) >>> 0;
         const range = findStaticRange(space, constAddr, width);
-        if (range === undefined || !range.writable || range.executable) return false;
+        if (!isDirectWritableRange(range)) return false;
         break;
       }
       case CpuOp.MEM_COPY: {
@@ -8990,8 +9045,8 @@ function checkSupportedInlineMmioFragment(
         if (srcSpace === undefined || dstSpace === undefined) return false;
         const srcOk = srcSpace.directMode || srcSpace.staticRanges.length > 0;
         const dstOk =
-          (dstSpace.directMode && dstSpace.directWritable && !dstSpace.directExecutable) ||
-          dstSpace.staticRanges.some((rng) => rng.writable && !rng.executable);
+          isDirectWritableSpace(dstSpace) ||
+          dstSpace.staticRanges.some((rng) => isDirectWritableRange(rng));
         if (!srcOk || !dstOk) return false;
         break;
       }
@@ -9406,7 +9461,7 @@ function emitInlineMmioFragment(
         }
         const range =
           constAddr !== undefined ? findStaticRange(space, constAddr, width) : undefined;
-        if (range === undefined || !range.writable || range.executable) {
+        if (!isDirectWritableRange(range)) {
           throw new Error(`Unsupported inline MMIO STORE in space "${space.name}"`);
         }
         emitRamStore(
@@ -9415,7 +9470,7 @@ function emitInlineMmioFragment(
           bigEndian,
           () => w.i32Const(0),
           () => emitLocalGet(w, fMap[b]!),
-          range.arenaOffset + (constAddr! - range.base),
+          range!.arenaOffset + (constAddr! - range!.base),
           L,
         );
         if (layout.cores.length > 1) {
@@ -9823,7 +9878,7 @@ function emitCpuMemCopy(
       return;
     }
     for (const rng of sp.staticRanges) {
-      if (needWrite && (!rng.writable || rng.executable)) continue;
+      if (needWrite && !isDirectWritableRange(rng)) continue;
       if (rng.size === 0) continue;
       emitLocalGet(w, outLoc);
       w.i32Const(0);
@@ -10071,7 +10126,7 @@ function emitSpaceStore(
 
   if (constAddr !== undefined) {
     if (space.directMode) {
-      if (space.directWritable && !space.directExecutable) {
+      if (isDirectWritableSpace(space)) {
         emitDirectRamStore(() => w.i32Const(0), space.directArenaBase + constAddr);
         if (layout.cores.length > 1) {
           w.i32Const(constAddr | 0);
@@ -10089,7 +10144,7 @@ function emitSpaceStore(
 
     const range = findStaticRange(space, constAddr, width);
     if (range !== undefined) {
-      if (range.writable && !range.executable) {
+      if (isDirectWritableRange(range)) {
         emitDirectRamStore(() => w.i32Const(0), range.arenaOffset + (constAddr - range.base));
         if (layout.cores.length > 1) {
           w.i32Const(constAddr | 0);
@@ -10098,11 +10153,15 @@ function emitSpaceStore(
         }
         return;
       }
-      w.i32Const(constAddr | 0);
-      emitLocalSet(w, L.lTmpAddr);
-      emitSlowWrite();
-      emitPeerReservationInvalidation(w, layout, core, space.index, L);
-      return;
+      if (!range.writable) {
+        w.i32Const(constAddr | 0);
+        emitLocalSet(w, L.lTmpAddr);
+        emitSlowWrite();
+        emitPeerReservationInvalidation(w, layout, core, space.index, L);
+        return;
+      }
+      // Writable+executable range with active code elsewhere: fall through to Soft-TLB so
+      // non-executed pages still fast-write while executed pages trap into slowWrite (SMC).
     }
 
     w.i32Const(constAddr | 0);
@@ -10167,7 +10226,7 @@ function emitSpaceStore(
   }
   emitLocalSet(w, L.lTmpAddr);
 
-  if (space.directMode && space.directWritable && !space.directExecutable) {
+  if (isDirectWritableSpace(space)) {
     emitDirectRamStore(() => emitLocalGet(w, L.lTmpAddr), space.directArenaBase);
     emitPeerReservationInvalidation(w, layout, core, space.index, L);
     return;

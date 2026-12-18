@@ -101,6 +101,8 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
 
   private readonly icTrackers = new Map<string, MonomorphicMmioTracker>();
   private readonly scratchIcBuilder = new CpuIrSessionBuilder();
+  private readonly executedPages = new Set<number>();
+  private readonly executedWritableMemories = new Set<string>();
 
   constructor(
     readonly owner: Instance,
@@ -326,6 +328,71 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
     return this.memRanges.some((r) => r.memory === memoryName && r.executable);
   }
 
+  touchesExecutedPage(addr: number, byteLength: number): boolean {
+    if (this.executedPages.size === 0 || byteLength <= 0) return false;
+    const pSize = this.pageSize;
+    const pMask = ~(pSize - 1);
+    const firstPage = (addr & pMask) >>> 0;
+    const lastPage = ((addr + byteLength - 1) & pMask) >>> 0;
+    for (let page = firstPage; page <= lastPage; page = (page + pSize) >>> 0) {
+      if (this.executedPages.has(page)) return true;
+      if (page + pSize < page) break;
+    }
+    return false;
+  }
+
+  /**
+   * Marks guest pages overlapping `(memoryName, memOffset, byteLength)` in any writable+executable
+   * mapping as containing decoded code: poisons their Soft-TLB write tags so subsequent stores
+   * trap into `slowWrite` -> `onExecutableWrite` for exact SMC invalidation.
+   * Returns `true` if `memoryName` became executed for the first time in this space.
+   */
+  markExecutedMemoryRange(memoryName: string, memOffset: number, byteLength: number): boolean {
+    if (byteLength <= 0) return false;
+    const reqEnd = memOffset + byteLength;
+    const pSize = this.pageSize;
+    const pMask = ~(pSize - 1);
+    const sl = this.spaceLayout;
+    const views = this.views;
+    let matched = false;
+    for (const r of this.memRanges) {
+      if (r.memory !== memoryName || !r.writable || !r.executable) continue;
+      const rEnd = r.offset + r.size;
+      const ovStart = Math.max(memOffset, r.offset);
+      const ovEnd = Math.min(reqEnd, rEnd);
+      if (ovStart >= ovEnd) continue;
+      matched = true;
+      const addrStart = (r.base + (ovStart - r.offset)) >>> 0;
+      const addrLast = (r.base + (ovEnd - r.offset) - 1) >>> 0;
+      const firstPage = (addrStart & pMask) >>> 0;
+      const lastPage = (addrLast & pMask) >>> 0;
+      for (let page = firstPage; page <= lastPage; page = (page + pSize) >>> 0) {
+        if (!this.executedPages.has(page)) {
+          this.executedPages.add(page);
+          if (sl !== undefined && views !== undefined && !sl.directMode) {
+            const slotIdx = (page >>> this.pageBits) & (sl.tlbEntries - 1);
+            const entryOff = sl.tlbOffset + slotIdx * TLB_ENTRY_STRIDE;
+            if (views.u32[(entryOff + TLB_WRITE_TAG_OFF) >>> 2] === page) {
+              views.u32[(entryOff + TLB_WRITE_TAG_OFF) >>> 2] = TLB_INVALID_TAG;
+            }
+          }
+        }
+        if (page + pSize < page) break;
+      }
+    }
+    if (!matched) return false;
+    if (this.executedWritableMemories.has(memoryName)) return false;
+    this.executedWritableMemories.add(memoryName);
+    return true;
+  }
+
+  resetExecutedWritableTracking(): void {
+    if (this.executedPages.size === 0 && this.executedWritableMemories.size === 0) return;
+    this.executedPages.clear();
+    this.executedWritableMemories.clear();
+    this.rebuildSoftTlb();
+  }
+
   bindArena(layout: CpuArenaLayout, views: CpuArenaViews): void {
     this.arenaLayout = layout;
     this.views = views;
@@ -409,8 +476,9 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
         if (views.u32[(entryOff + TLB_READ_TAG_OFF) >>> 2] !== TLB_INVALID_TAG) continue;
 
         const readTag = watch.read ? TLB_INVALID_TAG : pageBase >>> 0;
+        const execWriteProtected = r.executable && this.executedPages.has(pageBase >>> 0);
         const writeTag =
-          r.writable && !r.executable && !watch.write ? pageBase >>> 0 : TLB_INVALID_TAG;
+          r.writable && !execWriteProtected && !watch.write ? pageBase >>> 0 : TLB_INVALID_TAG;
         const delta = (r.arenaOffset + (pageBase - r.base) - pageBase) | 0;
         let meta = TLB_META_RAM;
         if (r.writable) meta |= TLB_META_WRITABLE;
@@ -439,7 +507,9 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
     const entryOff = sl.tlbOffset + slotIdx * TLB_ENTRY_STRIDE;
 
     const readTag = watch.read ? TLB_INVALID_TAG : pageBase >>> 0;
-    const writeTag = r.writable && !r.executable && !watch.write ? pageBase >>> 0 : TLB_INVALID_TAG;
+    const execWriteProtected = r.executable && this.executedPages.has(pageBase >>> 0);
+    const writeTag =
+      r.writable && !execWriteProtected && !watch.write ? pageBase >>> 0 : TLB_INVALID_TAG;
     const delta = (r.arenaOffset + (pageBase - r.base) - pageBase) | 0;
     let meta = TLB_META_RAM;
     if (r.writable) meta |= TLB_META_WRITABLE;
@@ -601,7 +671,7 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
       else if (width === 4) host.views.dv.setInt32(off, (value as number) | 0, little);
       else host.views.dv.setBigInt64(off, value as bigint, little);
 
-      if (mem.executable) {
+      if (mem.executable && this.touchesExecutedPage(addr, width)) {
         const memOff = mem.offset + (addr - mem.base);
         host.onExecutableWrite(mem.memory, memOff, width);
       } else {
@@ -728,14 +798,17 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
   ): number {
     const startAddr = (startAddrU & this.addressMask) >>> 0;
     const mem = this.findMemRange(startAddr, width);
-    if (mem === undefined || !mem.writable || mem.executable) return 0;
+    if (mem === undefined || !mem.writable) return 0;
 
     const availElems = Math.floor((mem.end - startAddr) / width);
     const done = Math.min(count, availElems);
     if (done <= 0) return 0;
 
-    // Abort or clip before any active write watchpoint
+    // Abort if range touches any executed writable+executable page (SMC) or active write watchpoint
     const fillEnd = startAddr + done * width;
+    if (mem.executable && this.touchesExecutedPage(startAddr, fillEnd - startAddr)) {
+      return 0;
+    }
     for (const wp of this.watchpoints) {
       if (wp.access === 'read') continue;
       if (wp.base < fillEnd && startAddr < wp.base + wp.size) {
@@ -792,7 +865,6 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
       srcMem === undefined ||
       dstMem === undefined ||
       !dstMem.writable ||
-      dstMem.executable ||
       dstMem.onWrite !== undefined ||
       srcMem.arenaOffset < 0 ||
       dstMem.arenaOffset < 0
@@ -816,6 +888,9 @@ export class CpuAddressSpaceImpl implements CpuAddressSpace {
     const srcMax = (step > 0 ? srcStart + span : srcStart) + width;
     const dstMin = step > 0 ? dstStart : dstStart - span;
     const dstMax = (step > 0 ? dstStart + span : dstStart) + width;
+    if (dstMem.executable && dstSpace.touchesExecutedPage(dstMin, dstMax - dstMin)) {
+      return 0;
+    }
 
     for (const wp of this.watchpoints) {
       if (wp.access === 'write') continue;

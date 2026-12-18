@@ -5588,4 +5588,173 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     expect(performance.now() - tCall0).toBeLessThan(500);
     board.dispose();
   });
+
+  it('40. writable+executable SRAM allows direct/TLB stores with zero Flash recompilation storm while preserving exact RAM SMC', () => {
+    const modelB = createDeviceBuilder({ name: 'exec_sram_mcu' });
+    modelB.memory({ name: 'flash', length: 0x4000, public: true });
+    modelB.memory({ name: 'sram', length: 0x4000, public: true });
+    const model = modelB.finish();
+
+    // Custom 4-byte fixed ISA:
+    //   0x01: r0 += load32(flashConst=0x0800_1000); store32(sram dynamic [r1], r0); store32(sram const 0x2000_0100, r0); r2 -= 1; if (r2 != 0) branch pc
+    //   0x02: jump 0x2000_2000 (enter RAM-resident code)
+    //   0x03: r0 += imm24; jump 0x0800_0008 (return to Flash)
+    //   0x04: store32(sram dynamic [r1], r0) (write unexecuted stack page 0x2000_0000 after RAM code ran); store32(sram const 0x2000_2000, r3) (SMC overwrite!); jump 0x2000_2000
+    //   0x05: halt
+    let decodeCount = 0;
+    let ramDecodeCount = 0;
+    let reg!: CpuRegistration;
+    let sramView!: BorrowedBytes;
+
+    const flashImg = new Uint8Array(0x4000);
+    const fdv = new DataView(flashImg.buffer);
+    // Flash constant = 1 at 0x0800_1000 (triggers Flash-PE on Flash loop block!)
+    fdv.setUint32(0x1000, 1, true);
+    // 0x0800_0000: 100k loop storing to writable+executable SRAM
+    fdv.setUint32(0x0000, 0x01, true);
+    // 0x0800_0004: halt (Phase 1 stop)
+    fdv.setUint32(0x0004, 0x05, true);
+    // 0x0800_0008: halt (return target from RAM code)
+    fdv.setUint32(0x0008, 0x05, true);
+    // 0x0800_000c: jump 0x2000_2000
+    fdv.setUint32(0x000c, 0x02, true);
+    // 0x0800_0010: write stack page + SMC patch 0x2000_2000 -> (0x03 | (87 << 8)) + jump 0x2000_2000
+    fdv.setUint32(0x0010, 0x04, true);
+
+    const ramCode = new Uint8Array(4);
+    new DataView(ramCode.buffer).setUint32(0, 0x03 | (10 << 8), true);
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'exec_sram_mcu',
+        model,
+        create(ctx: DeviceContext<object, object, { readonly sram: BorrowedBytes }>) {
+          sramView = ctx.memory.sram;
+          const clk = ctx.createClockDomain({ cyclePs: 10 });
+          const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32, pageBits: 12 });
+          bus.mapMemory({
+            base: 0x0800_0000,
+            size: 0x4000,
+            memory: 'flash',
+            writable: false,
+            executable: true,
+          });
+          bus.mapMemory({
+            base: 0x2000_0000,
+            size: 0x4000,
+            memory: 'sram',
+            writable: true,
+            executable: true,
+          });
+          ctx.loadBytes('flash', flashImg, 0);
+          ctx.loadBytes('sram', ramCode, 0x2000);
+          reg = ctx.attachCpu({
+            id: 'cpu0',
+            isaId: 'exec-sram-test',
+            clock: clk,
+            codeSpace: bus,
+            endianness: 'little',
+            registers: [
+              { name: 'pc', type: 'u32', role: 'pc', initial: 0x0800_0000 },
+              { name: 'r0', type: 'u32', initial: 0 },
+              { name: 'r1', type: 'u32', initial: 0x2000_0040 },
+              { name: 'r2', type: 'u32', initial: 100_000 },
+              { name: 'r3', type: 'u32', initial: 0 },
+            ],
+            decodeInstruction(pc, code, codeBase, b) {
+              decodeCount++;
+              if (pc >>> 0 >= 0x2000_0000) ramDecodeCount++;
+              const off = (pc - codeBase) >>> 0;
+              const word =
+                (code[off]! |
+                  (code[off + 1]! << 8) |
+                  (code[off + 2]! << 16) |
+                  (code[off + 3]! << 24)) >>>
+                0;
+              const op = word & 0xff;
+              const imm = (word >>> 8) & 0xff_ffff;
+              if (op === 0x01) {
+                const inc = b.load('code', 4, b.constI32(0x0800_1000), false);
+                const next = b.addI32(b.readReg('r0'), inc);
+                b.writeReg('r0', next);
+                // Dynamic SRAM store (stack-like) + constant-address SRAM store
+                b.store('code', 4, b.readReg('r1'), next);
+                b.store('code', 4, b.constI32(0x2000_0100), next);
+                const rem = b.subI32(b.readReg('r2'), b.constI32(1));
+                b.writeReg('r2', rem);
+                const loopBack = b.gtSI32(rem, b.constI32(0));
+                b.condBranch(loopBack, pc, (pc + 4) >>> 0);
+                return { size: 4, cycles: 2, terminatesBlock: true };
+              }
+              if (op === 0x02) {
+                b.jump(b.constI32(0x2000_2000));
+                return { size: 4, cycles: 1, terminatesBlock: true };
+              }
+              if (op === 0x03) {
+                b.writeReg('r0', b.addI32(b.readReg('r0'), b.constI32(imm)));
+                b.jump(b.constI32(0x0800_0008));
+                return { size: 4, cycles: 1, terminatesBlock: true };
+              }
+              if (op === 0x04) {
+                // First store to unexecuted stack page (must stay fast & not touch RAM code),
+                // then SMC store to executed RAM code page 0x2000_2000!
+                b.store('code', 4, b.readReg('r1'), b.readReg('r0'));
+                const patched = b.readReg('r3');
+                b.store('code', 4, b.constI32(0x2000_2000), patched);
+                b.jump(b.constI32(0x2000_2000));
+                return { size: 4, cycles: 2, terminatesBlock: true };
+              }
+              b.halt();
+              return { size: 4, cycles: 1, terminatesBlock: true };
+            },
+          });
+          return { sync() {}, dispose() {} };
+        },
+      },
+    ]);
+
+    const board = createBoard(
+      lib,
+      { instances: [{ id: 'u', type: 'exec_sram_mcu' }], nets: [] },
+      { execution: 'throughput' },
+    );
+
+    const readSramU32 = (off: number): number => {
+      const b = sramView.slice(off, off + 4);
+      return new DataView(b.buffer, b.byteOffset, 4).getUint32(0, true);
+    };
+
+    // Phase 1: 100,000 Flash->SRAM dynamic+const stores with zero recompilation storm
+    const t0 = performance.now();
+    board.runUntil(5_000_000);
+    const phase1Ms = performance.now() - t0;
+
+    expect(reg.handle.readReg('r0')).toBe(100_000);
+    expect(reg.handle.readReg('r2')).toBe(0);
+    expect(readSramU32(0x0040)).toBe(100_000);
+    expect(readSramU32(0x0100)).toBe(100_000);
+    // Must decode Flash loop block + halt block ONCE (NOT 100,000 times!)
+    expect(decodeCount).toBeLessThanOrEqual(4);
+    expect(ramDecodeCount).toBe(0);
+    // 100k iterations in Wasm should take a few ms (previously > 10s recompilation storm!)
+    expect(phase1Ms).toBeLessThan(500);
+
+    // Phase 2: Execute RAM-resident code at 0x2000_2000 (+10)
+    reg.handle.writeReg('pc', 0x0800_000c);
+    reg.handle.resume();
+    board.runUntil(5_010_000);
+    expect(reg.handle.readReg('r0')).toBe(100_010);
+    expect(ramDecodeCount).toBe(1);
+
+    // Phase 3: Write unexecuted stack page + SMC overwrite 0x2000_2000 (+87) and re-execute!
+    reg.handle.writeReg('r3', 0x03 | (87 << 8));
+    reg.handle.writeReg('pc', 0x0800_0010);
+    reg.handle.resume();
+    board.runUntil(5_020_000);
+    expect(reg.handle.readReg('r0')).toBe(100_097);
+    expect(readSramU32(0x0040)).toBe(100_010);
+    expect(ramDecodeCount).toBe(2);
+
+    board.dispose();
+  });
 });
