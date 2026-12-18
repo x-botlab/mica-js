@@ -5104,4 +5104,110 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     expect(slowCallsA).toBeLessThan(25);
     expect(slowCallsB).toBeLessThan(25);
   });
+
+  it('37. aborts mid-block on setCyclePs() so subsequent instructions charge the new cycle period', () => {
+    const b = createDeviceBuilder({ name: 'MidBlockClockChangeMcu' });
+    b.memory({ name: 'flash', length: 256 });
+    b.fn({ name: 'readClockNow', params: [], returns: types.number }, (body) => {
+      body.returnValue(body.now());
+    });
+    const model = b.finish();
+
+    // Single basic block:
+    // pc=0 (op 1, 2 cycles @ 10_000ps): MMIO write triggers clk.setCyclePs(100_000)
+    // pc=4 (op 2, 3 cycles @ 100_000ps): MMIO write records nowPs
+    // pc=8 (op 3, 1 cycle): halt
+    const code = new Uint8Array(32);
+    write32Words(code, [1, 2, 3]);
+
+    const runScenario = (execution: 'throughput' | 'precise') => {
+      const timestamps: number[] = [];
+      let endTimePs = -1;
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 10_000 });
+            const sys = ctx.createAddressSpace({ name: 'sys', addressBits: 32 });
+            const fns = ctx.bindModelFunctions();
+            const readClockNow = fns.readClockNow as () => number;
+            sys.mapMemory({
+              base: 0,
+              size: 256,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            sys.mapMmio({
+              base: 0x4000_0000,
+              size: 0x10,
+              read() {
+                return 0;
+              },
+              write(addr) {
+                timestamps.push(readClockNow());
+                if (addr === 0x4000_0000) {
+                  clk.setCyclePs(100_000);
+                }
+              },
+            });
+            ctx.loadBytes('flash', code, 0);
+            ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'clkchg32',
+              clock: clk,
+              codeSpace: sys,
+              dataSpaces: { sys },
+              registers: makeBase32Regs(),
+              decodeInstruction(pc, bytes, base, ir) {
+                const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op === 1) {
+                  ir.store('sys', 4, ir.constI32(0x4000_0000), ir.constI32(1));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 2 };
+                }
+                if (op === 2) {
+                  ir.store('sys', 4, ir.constI32(0x4000_0004), ir.constI32(2));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 3 };
+                }
+                if (op === 3) {
+                  ir.store('sys', 4, ir.constI32(0x4000_0008), ir.constI32(3));
+                  ir.halt(pc);
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            });
+            return {
+              sync() {
+                endTimePs = readClockNow();
+              },
+              dispose() {},
+            };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'u1', type: 'mcu' }], nets: [] },
+        { execution },
+      );
+      board.runUntil(1_000_000);
+      board.dispose();
+      return { timestamps, endTimePs };
+    };
+
+    const pr = runScenario('precise');
+    const tp = runScenario('throughput');
+    expect(tp.timestamps).toEqual(pr.timestamps);
+    expect(tp.timestamps).toEqual([0, 20_000, 320_000]);
+    expect(tp.endTimePs).toBe(pr.endTimePs);
+  });
 });

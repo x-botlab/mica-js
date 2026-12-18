@@ -603,6 +603,15 @@ export class CpuCoreImpl implements ClockAttachedCore {
     if (this.views !== undefined) {
       this.views.u32[(this.ccbOffset + CCB_CYCLE_PS_OFF) >>> 2] = cyclePs >>> 0;
     }
+    if (this.activeBurstBlock !== undefined) {
+      // Raise an unmasked attention bit so mid-block INSN_MARK exits before the next instruction
+      // executes with a stale activeBurstCyclePs.
+      this.activeBurstExternalEffect = true;
+      this.attentionMask |= CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED;
+      if (this.views !== undefined) {
+        this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+      }
+    }
   }
 
   flagReschedule(): void {
