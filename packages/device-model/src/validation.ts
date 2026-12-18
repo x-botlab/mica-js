@@ -31,8 +31,8 @@ type Facts = Map<string, boolean>;
 interface Info {
   type: VType;
   key: string;
-  yes?: Facts;
-  no?: Facts;
+  yes?: Facts | undefined;
+  no?: Facts | undefined;
   none?: boolean;
 }
 interface Slot {
@@ -40,8 +40,8 @@ interface Slot {
   value: Info;
 }
 interface State {
-  facts: Facts;
-  locals: Map<number, Slot>;
+  facts: Facts | undefined;
+  locals: Map<number, Slot> | undefined;
 }
 interface Flow {
   normal?: State;
@@ -65,6 +65,8 @@ interface Context {
   tail: boolean;
   finalInstruction: boolean;
   computation: boolean;
+  effectIssue: boolean;
+  callees?: Set<string>;
 }
 const numberType: VType = { kind: 'number' },
   boolType: VType = { kind: 'bool' },
@@ -142,11 +144,36 @@ function comparable(t: VType): boolean {
   return inner(t).kind !== 'intent';
 }
 function copy(s: State): State {
-  return { facts: new Map(s.facts), locals: new Map(s.locals) };
+  return {
+    facts: s.facts && s.facts.size > 0 ? new Map(s.facts) : undefined,
+    locals: s.locals && s.locals.size > 0 ? new Map(s.locals) : undefined,
+  };
 }
-function intersect(maps: Facts[]): Facts {
-  const out = new Map(maps[0]);
-  for (const [k, v] of out) if (maps.some((map) => map.get(k) !== v)) out.delete(k);
+function setFact(s: State, key: string, value: boolean): void {
+  s.facts ??= new Map();
+  s.facts.set(key, value);
+}
+function setLocal(s: State, id: number, slot: Slot): void {
+  s.locals ??= new Map();
+  s.locals.set(id, slot);
+}
+function intersect(maps: (Facts | undefined)[]): Facts | undefined {
+  const first = maps[0];
+  if (!first || first.size === 0) return undefined;
+  let out: Facts | undefined;
+  for (const [k, v] of first) {
+    let keep = true;
+    for (let i = 1; i < maps.length; i++) {
+      if (maps[i]?.get(k) !== v) {
+        keep = false;
+        break;
+      }
+    }
+    if (keep) {
+      out ??= new Map();
+      out.set(k, v);
+    }
+  }
   return out;
 }
 /**
@@ -196,64 +223,186 @@ class Identities {
     return key;
   }
 }
-function lexical(flow: Flow, visible: Map<number, Slot>): Flow {
-  for (const state of [flow.normal, ...flow.breaks, ...flow.continues, ...flow.yieldStates]) {
-    if (state) for (const id of state.locals.keys()) if (!visible.has(id)) state.locals.delete(id);
+function pruneLocals(state: State | undefined, visible: Map<number, Slot> | undefined): void {
+  if (!state || !state.locals || state.locals.size === 0) return;
+  if (!visible || visible.size === 0) {
+    state.locals = undefined;
+    return;
   }
+  if (state.locals.size === visible.size) {
+    let same = true;
+    for (const id of state.locals.keys()) {
+      if (!visible.has(id)) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return;
+  }
+  for (const id of state.locals.keys()) if (!visible.has(id)) state.locals.delete(id);
+}
+function lexical(flow: Flow, visible: Map<number, Slot> | undefined): Flow {
+  pruneLocals(flow.normal, visible);
+  for (let i = 0; i < flow.breaks.length; i++) pruneLocals(flow.breaks[i], visible);
+  for (let i = 0; i < flow.continues.length; i++) pruneLocals(flow.continues[i], visible);
+  for (let i = 0; i < flow.yieldStates.length; i++) pruneLocals(flow.yieldStates[i], visible);
   return flow;
 }
 function merge(states: State[], identities: Identities): State | undefined {
   if (!states.length) return undefined;
+  if (states.length === 1) return copy(states[0]!);
   const out = copy(states[0]!);
   out.facts = intersect(states.map((s) => s.facts));
+  if (!out.locals || out.locals.size === 0) return out;
   for (const [id, slot] of out.locals) {
-    const candidates = states.map((s) => s.locals.get(id));
-    if (candidates.some((c) => !c)) {
+    let missing = false;
+    let differs = false;
+    for (let i = 1; i < states.length; i++) {
+      const c = states[i]!.locals?.get(id);
+      if (!c) {
+        missing = true;
+        break;
+      }
+      if (c.value.key !== slot.value.key) differs = true;
+    }
+    if (missing) {
       out.locals.delete(id);
       continue;
     }
-    if (candidates.some((c) => c!.value.key !== slot.value.key)) {
+    if (differs) {
+      const candidates = states.map((s) => s.locals!.get(id)!);
       const info: Info = {
         type: slot.type,
         key: identities.join(
           id,
-          candidates.map((c) => c!.value.key),
+          candidates.map((c) => c.value.key),
         ),
       };
-      const facts = candidates.map((c, i) => states[i]!.facts.get(c!.value.key));
-      if (facts.every((f) => f === true)) out.facts.set(info.key, true);
-      if (facts.every((f) => f === false)) out.facts.set(info.key, false);
+      let allTrue = true;
+      let allFalse = true;
+      for (let i = 0; i < candidates.length; i++) {
+        const f = states[i]!.facts?.get(candidates[i]!.value.key);
+        if (f !== true) allTrue = false;
+        if (f !== false) allFalse = false;
+      }
+      if (allTrue) setFact(out, info.key, true);
+      if (allFalse) setFact(out, info.key, false);
       out.locals.set(id, { type: slot.type, value: info });
     }
   }
   return out;
+}
+const EFFECT_OPS = new Set<string>([
+  'write',
+  'writeIntent',
+  'send',
+  'notify',
+  'now',
+  'random',
+  'wait',
+  'receive',
+  'elapse',
+  'waitUntil',
+  'stop',
+  'redirect',
+  'debugTrap',
+  ...stores,
+]);
+const CREATION_READ_OPS = new Set<string>(['readSample', 'memoryLength', 'copyBytes', ...loads]);
+const CREATION_REF_OPS = new Set<string>(['resistor', 'combineIntents', 'refEqual']);
+const SYNC_SUSPEND_OPS = new Set<string>(['wait', 'receive', 'elapse', 'waitUntil', 'stop']);
+const PROCESS_JIT_OPS = new Set<string>(['elapse', 'waitUntil', 'stop']);
+const JIT_PROCESS_OPS = new Set<string>(['wait', 'receive']);
+
+function walkStack(
+  region: RegionIR,
+  visit: (op: OperationIR, p: InputPath) => void,
+  stack: (string | number)[],
+): void {
+  const ops = region.operations;
+  stack.push('operations');
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i]!;
+    stack.push(i);
+    visit(op, stack);
+    switch (op.kind) {
+      case 'if':
+        stack.push('yes');
+        walkStack(op.yes, visit, stack);
+        stack.pop();
+        if (op.no) {
+          stack.push('no');
+          walkStack(op.no, visit, stack);
+          stack.pop();
+        }
+        break;
+      case 'match': {
+        stack.push('arms');
+        const arms = op.arms;
+        for (let j = 0; j < arms.length; j++) {
+          stack.push(j, 'body');
+          walkStack(arms[j]!.body, visit, stack);
+          stack.pop();
+          stack.pop();
+        }
+        stack.pop();
+        if (op.otherwise) {
+          stack.push('otherwise');
+          walkStack(op.otherwise, visit, stack);
+          stack.pop();
+        }
+        break;
+      }
+      case 'while':
+        stack.push('body');
+        walkStack(op.body, visit, stack);
+        stack.pop();
+        stack.push('test', 'body');
+        walkStack(op.test.body, visit, stack);
+        stack.pop();
+        stack.pop();
+        break;
+      case 'loop':
+        stack.push('body');
+        walkStack(op.body, visit, stack);
+        stack.pop();
+        break;
+      case 'and':
+      case 'or':
+        stack.push('right', 'body');
+        walkStack(op.right.body, visit, stack);
+        stack.pop();
+        stack.pop();
+        break;
+      case 'select':
+        stack.push('yes', 'body');
+        walkStack(op.yes.body, visit, stack);
+        stack.pop();
+        stack.pop();
+        stack.push('no', 'body');
+        walkStack(op.no.body, visit, stack);
+        stack.pop();
+        stack.pop();
+        break;
+      case 'assert':
+        if (op.message) {
+          stack.push('message', 'body');
+          walkStack(op.message.body, visit, stack);
+          stack.pop();
+          stack.pop();
+        }
+        break;
+    }
+    stack.pop();
+  }
+  stack.pop();
 }
 function walk(
   region: RegionIR,
   visit: (op: OperationIR, p: InputPath) => void,
   path: InputPath = [],
 ): void {
-  region.operations.forEach((op, i) => {
-    const p = [...path, 'operations', i];
-    visit(op, p);
-    for (const key of ['yes', 'no', 'otherwise', 'body'] as const) {
-      const nested =
-        key in op ? (op as Partial<Record<typeof key, RegionIR | ValueRegionIR>>)[key] : undefined;
-      if (nested) {
-        const valueRegion = 'body' in nested;
-        walk(valueRegion ? nested.body : nested, visit, [
-          ...p,
-          key,
-          ...(valueRegion ? ['body'] : []),
-        ]);
-      }
-    }
-    if (op.kind === 'while') walk(op.test.body, visit, [...p, 'test', 'body']);
-    if (op.kind === 'assert' && op.message) walk(op.message.body, visit, [...p, 'message', 'body']);
-    if (op.kind === 'and' || op.kind === 'or') walk(op.right.body, visit, [...p, 'right', 'body']);
-    if (op.kind === 'match')
-      op.arms.forEach((a, j) => walk(a.body, visit, [...p, 'arms', j, 'body']));
-  });
+  walkStack(region, visit, path.length === 0 ? [] : path.slice());
 }
 class DeclarationIndex {
   readonly declarations: Map<string, DeclarationIR>;
@@ -337,7 +486,7 @@ class Validator {
     return this.index.functions;
   }
   error(code: Parameters<typeof fail>[0], message: string, path: InputPath, node?: object): never {
-    return fail(code, message, path, 'finalize', (node as Located | undefined)?.source);
+    return fail(code, message, path.slice(), 'finalize', (node as Located | undefined)?.source);
   }
   name(name: string, p: InputPath): void {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || reserved.has(name))
@@ -482,18 +631,39 @@ class Validator {
       tail: true,
       finalInstruction: true,
       computation: false,
+      effectIssue: false,
     };
   }
   body(body: RegionIR, c: Context, p: InputPath): void {
-    const out = this.region(body, c, { facts: new Map(), locals: new Map() }, p);
+    const stack = p.slice();
+    const out = this.region(body, c, { facts: undefined, locals: undefined }, stack);
     if (c.returns && out.normal)
       this.error(
         'IR_CONTROL_FLOW',
         'A value-returning body has a normal path without returnValue.',
-        p,
+        stack,
         body,
       );
-    this.effects(body, c.mode, p);
+    if (c.effectIssue) {
+      this.effects(body, c.mode, stack);
+      return;
+    }
+    if (c.callees && c.mode !== 'jit') {
+      const pure = c.mode === 'creation' || c.mode === 'initial' || c.mode === 'pure';
+      for (const name of c.callees) {
+        const fn = this.functions.get(name);
+        if (!fn) continue;
+        if (pure && !fn.pure) {
+          this.effects(body, c.mode, stack);
+          return;
+        }
+        const key = `${c.mode}:${name}`;
+        if (!this.effectChecked.has(key)) {
+          this.effectChecked.add(key);
+          this.effects(fn.body, c.mode, [...(this.paths.get(name) ?? []), 'body']);
+        }
+      }
+    }
   }
   computation(value: ComputationIR, expected: VType, mode: Mode, p: InputPath): void {
     this.type(value.type, [...p, 'type']);
@@ -503,9 +673,10 @@ class Validator {
     this.body(value.body, c, [...p, 'body']);
   }
   conditioned(s: State, info: Info, truth: boolean): State {
-    const out = copy(s),
-      facts = truth ? info.yes : info.no;
-    if (facts) for (const [key, value] of facts) out.facts.set(key, value);
+    const facts = truth ? info.yes : info.no;
+    if (!facts || facts.size === 0) return copy(s);
+    const out = copy(s);
+    for (const [key, value] of facts) setFact(out, key, value);
     return out;
   }
   region(body: RegionIR, c: Context, initial: State, p: InputPath): Flow {
@@ -515,107 +686,155 @@ class Validator {
     // roll back only this region's additions when returning to its parent.
     const { results, visibleResults } = c;
     const resultStart = visibleResults.length;
-    for (let i = 0; i < body.operations.length; i++) {
-      const op = body.operations[i]!,
-        q = [...p, 'operations', i];
+    const q = p as (string | number)[];
+    const ops = body.operations;
+    const opCount = ops.length;
+    const mode = c.mode;
+    const pureMode = mode === 'creation' || mode === 'initial' || mode === 'pure';
+    const creationMode = mode === 'creation' || mode === 'initial';
+    const isReactionOrProcess = mode === 'reaction' || mode === 'process';
+    const isSyncMode = mode === 'sync' || mode === 'reaction' || mode === 'pure';
+    let i = 0;
+    let op!: OperationIR;
+    let s!: State;
+    const get = (id: number, expected?: VType): Info => {
+      const info = results.get(id);
+      if (!info)
+        this.error(
+          'IR_SCOPE',
+          `Result ${id} is not visible or is used before its definition.`,
+          q,
+          op,
+        );
+      if (expected) this.expect(info.type, expected, q, op);
+      return info;
+    };
+    const result = (t: VType, details?: Partial<Info>): Info => {
+      const output = op as OperationIR & ResultIR;
+      if (!sameType(output.type, t)) {
+        this.expect(output.type, t, [...q, 'type'], op);
+      }
+      const value: Info = details
+        ? { type: output.type, key: `v:${output.result}`, ...details }
+        : { type: output.type, key: `v:${output.result}` };
+      results.set(output.result, value);
+      visibleResults.push(output.result);
+      return value;
+    };
+    const slot = (id: number): Slot => {
+      const v = s.locals?.get(id);
+      if (!v)
+        this.error('IR_SCOPE', 'Local is not visible or not initialized.', [...q, 'local'], op);
+      return v;
+    };
+    const child = (
+      region: RegionIR,
+      branch: State,
+      key: string,
+      overrides?: Partial<Context>,
+    ): Flow => {
+      q.push(key);
+      const nextCtx = overrides
+        ? { ...c, tail: c.tail && i === opCount - 1, ...overrides }
+        : c.tail && i !== opCount - 1
+          ? { ...c, tail: false }
+          : c;
+      const out = lexical(this.region(region, nextCtx, branch, q), branch.locals);
+      if (nextCtx !== c) {
+        if (nextCtx.effectIssue) c.effectIssue = true;
+        if (nextCtx.callees) {
+          c.callees ??= new Set();
+          for (const callee of nextCtx.callees) c.callees.add(callee);
+        }
+      }
+      q.pop();
+      return out;
+    };
+    const accumulate = (f: Flow): void => {
+      if (f.breaks.length) flow.breaks.push(...f.breaks);
+      if (f.continues.length) flow.continues.push(...f.continues);
+      if (f.yielded.length) flow.yielded.push(...f.yielded);
+      if (f.yieldStates.length) flow.yieldStates.push(...f.yieldStates);
+    };
+    const valueRegion = (
+      value: ValueRegionIR,
+      expected: VType,
+      branch: State,
+      key: string,
+    ): { flow: Flow; value?: Info } => {
+      q.push(key, 'type');
+      this.type(value.type, q);
+      this.expect(value.type, expected, q);
+      q.pop();
+      q.push('body');
+      const nextCtx: Context = { ...c, valueRegion: expected, loop: 0, tail: false };
+      const f = lexical(this.region(value.body, nextCtx, branch, q), branch.locals);
+      if (nextCtx.effectIssue) c.effectIssue = true;
+      if (nextCtx.callees) {
+        c.callees ??= new Set();
+        for (const callee of nextCtx.callees) c.callees.add(callee);
+      }
+      q.pop();
+      if (f.normal) {
+        this.error('IR_CONTROL_FLOW', 'A value region has a normal path without yield.', q, value);
+      }
+      q.pop();
+      return {
+        flow: f,
+        ...(f.yielded.length
+          ? {
+              value: {
+                type: expected,
+                key: `region:${'result' in op ? op.result : undefined}:${key}`,
+                yes: intersect(f.yielded.map((v) => v.yes)),
+                no: intersect(f.yielded.map((v) => v.no)),
+              },
+            }
+          : {}),
+      };
+    };
+    q.push('operations');
+    for (i = 0; i < opCount; i++) {
+      op = ops[i]!;
+      q.push(i);
       if (!state)
         this.error('IR_CONTROL_FLOW', 'Operation follows an unconditional path terminator.', q, op);
-      const s: State = state;
-      const get = (id: number, expected?: VType): Info => {
-        const info = results.get(id);
-        if (!info)
-          this.error(
-            'IR_SCOPE',
-            `Result ${id} is not visible or is used before its definition.`,
-            q,
-            op,
-          );
-        if (expected) this.expect(info.type, expected, q, op);
-        return info;
-      };
-      const result = (t: VType, details: Partial<Info> = {}): Info => {
-        const output = op as OperationIR & ResultIR;
-        this.expect(output.type, t, [...q, 'type'], op);
-        const value: Info = { type: output.type, key: `v:${output.result}`, ...details };
-        results.set(output.result, value);
-        visibleResults.push(output.result);
-        return value;
-      };
+      s = state;
+      const opKind = op.kind;
+      if (!c.effectIssue) {
+        if (
+          (pureMode && EFFECT_OPS.has(opKind)) ||
+          (creationMode &&
+            ((opKind === 'read' && op.resource !== 'property' && op.resource !== 'const') ||
+              CREATION_READ_OPS.has(opKind))) ||
+          (mode === 'creation' &&
+            (CREATION_REF_OPS.has(opKind) ||
+              ((opKind === 'call' || opKind === 'callValue') &&
+                op.args.some((a) => a.kind !== 'value')))) ||
+          (isReactionOrProcess && (opKind === 'redirect' || opKind === 'debugTrap')) ||
+          (isSyncMode && SYNC_SUSPEND_OPS.has(opKind)) ||
+          (mode === 'process' && PROCESS_JIT_OPS.has(opKind)) ||
+          (mode === 'jit' && JIT_PROCESS_OPS.has(opKind))
+        ) {
+          c.effectIssue = true;
+        }
+      }
+      if (opKind === 'call' || opKind === 'callValue' || opKind === 'waitUntil') {
+        c.callees ??= new Set();
+        c.callees.add(opKind === 'waitUntil' ? op.predicate : op.name);
+      }
       if ('result' in op) {
-        this.type(op.type, [...q, 'type']);
+        const vt = inner(op.type);
+        if (vt.kind === 'enum' || vt.kind === 'record') this.type(op.type, [...q, 'type']);
         if (c.resultIds.has(op.result))
           this.error('IR_SCOPE', `Duplicate result ${op.result}.`, [...q, 'result'], op);
         c.resultIds.add(op.result);
       }
-      const slot = (id: number): Slot => {
-        const v = s.locals.get(id);
-        if (!v)
-          this.error('IR_SCOPE', 'Local is not visible or not initialized.', [...q, 'local'], op);
-        return v;
-      };
-      const child = (
-        region: RegionIR,
-        branch: State,
-        key: string,
-        overrides: Partial<Context> = {},
-      ): Flow =>
-        lexical(
-          this.region(
-            region,
-            { ...c, tail: c.tail && i === body.operations.length - 1, ...overrides },
-            branch,
-            [...q, key],
-          ),
-          branch.locals,
-        );
-      const accumulate = (f: Flow): void => {
-        flow.breaks.push(...f.breaks);
-        flow.continues.push(...f.continues);
-        flow.yielded.push(...f.yielded);
-        flow.yieldStates.push(...f.yieldStates);
-      };
-      const valueRegion = (
-        value: ValueRegionIR,
-        expected: VType,
-        branch: State,
-        key: string,
-      ): { flow: Flow; value?: Info } => {
-        this.type(value.type, [...q, key, 'type']);
-        this.expect(value.type, expected, [...q, key, 'type']);
-        const f = lexical(
-          this.region(value.body, { ...c, valueRegion: expected, loop: 0, tail: false }, branch, [
-            ...q,
-            key,
-            'body',
-          ]),
-          branch.locals,
-        );
-        if (f.normal)
-          this.error(
-            'IR_CONTROL_FLOW',
-            'A value region has a normal path without yield.',
-            [...q, key],
-            value,
-          );
-        return {
-          flow: f,
-          ...(f.yielded.length
-            ? {
-                value: {
-                  type: expected,
-                  key: `region:${'result' in op ? op.result : undefined}:${key}`,
-                  yes: intersect(f.yielded.map((v) => v.yes ?? new Map())),
-                  no: intersect(f.yielded.map((v) => v.no ?? new Map())),
-                },
-              }
-            : {}),
-        };
-      };
       switch (op.kind) {
         case 'constant': {
           this.constant(op.constant, op.type, [...q, 'constant']);
-          const info = result(op.type, { none: op.constant.kind === 'none' });
-          if (op.constant.kind === 'none') s.facts.set(info.key, false);
+          const info = result(op.type, op.constant.kind === 'none' ? { none: true } : undefined);
+          if (op.constant.kind === 'none') setFact(s, info.key, false);
           break;
         }
         case 'read': {
@@ -658,14 +877,16 @@ class Validator {
           const info = get(op.value, op.operator === 'not' ? boolType : numberType);
           result(
             op.operator === 'not' ? boolType : numberType,
-            op.operator === 'not' ? { yes: info.no ?? new Map(), no: info.yes ?? new Map() } : {},
+            op.operator === 'not' && (info.no || info.yes)
+              ? { yes: info.no, no: info.yes }
+              : undefined,
           );
           break;
         }
         case 'binary': {
           const left = get(op.left),
             right = get(op.right);
-          if (['equal', 'notEqual'].includes(op.operator)) {
+          if (op.operator === 'equal' || op.operator === 'notEqual') {
             this.expect(left.type, right.type, q, op);
             if (
               !comparable(left.type) &&
@@ -678,7 +899,7 @@ class Validator {
               boolType,
               tested
                 ? { yes: new Map([[tested.key, !equal]]), no: new Map([[tested.key, equal]]) }
-                : {},
+                : undefined,
             );
           } else if (op.operator === 'concat') {
             get(op.left, stringType);
@@ -688,9 +909,10 @@ class Validator {
             get(op.left, numberType);
             get(op.right, numberType);
             result(
-              ['lessThan', 'lessThanOrEqual', 'greaterThan', 'greaterThanOrEqual'].includes(
-                op.operator,
-              )
+              op.operator === 'lessThan' ||
+                op.operator === 'lessThanOrEqual' ||
+                op.operator === 'greaterThan' ||
+                op.operator === 'greaterThanOrEqual'
                 ? boolType
                 : numberType,
             );
@@ -739,7 +961,7 @@ class Validator {
           if (t.kind === 'optional')
             this.error('IR_TYPE', 'Optional types cannot be nested.', q, op);
           const v = result({ kind: 'optional', inner: t });
-          s.facts.set(v.key, true);
+          setFact(s, v.key, true);
           break;
         }
         case 'isNone': {
@@ -751,7 +973,7 @@ class Validator {
         }
         case 'nonNull': {
           const v = get(op.value);
-          if (v.type.kind !== 'optional' || s.facts.get(v.key) !== true)
+          if (v.type.kind !== 'optional' || s.facts?.get(v.key) !== true)
             this.error('IR_TYPE', 'nonNull requires a dominating non-null proof.', q, op);
           result(v.type.inner);
           break;
@@ -762,18 +984,18 @@ class Validator {
           c.localIds.add(op.local);
           this.type(op.type, [...q, 'type']);
           const info = get(op.initial, op.type);
-          s.locals.set(op.local, { type: op.type, value: info });
+          setLocal(s, op.local, { type: op.type, value: info });
           break;
         }
         case 'localRead': {
           const local = slot(op.local);
-          result(local.type, { ...local.value });
+          result(local.type, local.value);
           break;
         }
         case 'localWrite': {
           const local = slot(op.local);
           const info = get(op.value, local.type);
-          s.locals.set(op.local, { type: local.type, value: info });
+          setLocal(s, op.local, { type: local.type, value: info });
           break;
         }
         case 'write': {
@@ -936,17 +1158,20 @@ class Validator {
               this.error('IR_CONTROL_FLOW', 'Duplicate match pattern.', [...q, 'arms', j]);
             seen.add(key);
             const branch = copy(s);
-            if (value.type.kind === 'optional')
-              branch.facts.set(value.key, pattern.kind !== 'none');
-            const f = lexical(
-              this.region(
-                arm.body,
-                { ...c, tail: c.tail && i === body.operations.length - 1 },
-                branch,
-                [...q, 'arms', j, 'body'],
-              ),
-              branch.locals,
-            );
+            if (value.type.kind === 'optional') setFact(branch, value.key, pattern.kind !== 'none');
+            q.push('arms', j, 'body');
+            const armCtx = c.tail && i !== opCount - 1 ? { ...c, tail: false } : c;
+            const f = lexical(this.region(arm.body, armCtx, branch, q), branch.locals);
+            if (armCtx !== c) {
+              if (armCtx.effectIssue) c.effectIssue = true;
+              if (armCtx.callees) {
+                c.callees ??= new Set();
+                for (const callee of armCtx.callees) c.callees.add(callee);
+              }
+            }
+            q.pop();
+            q.pop();
+            q.pop();
             accumulate(f);
             if (f.normal) branches.push(f.normal);
           }
@@ -966,7 +1191,7 @@ class Validator {
           if (op.otherwise) {
             const branch = copy(s);
             if (value.type.kind === 'optional' && seen.has('none:undefined'))
-              branch.facts.set(value.key, true);
+              setFact(branch, value.key, true);
             const f = child(op.otherwise, branch, 'otherwise');
             accumulate(f);
             if (f.normal) branches.push(f.normal);
@@ -983,30 +1208,32 @@ class Validator {
         case 'while':
         case 'loop': {
           const written = new Set<number>();
-          walk(op.body, (nested) => {
-            if (nested.kind === 'localWrite' && s.locals.has(nested.local))
-              written.add(nested.local);
-          });
-          if (op.kind === 'while')
-            walk(op.test.body, (nested) => {
-              if (nested.kind === 'localWrite' && s.locals.has(nested.local))
+          if (s.locals && s.locals.size > 0) {
+            walk(op.body, (nested) => {
+              if (nested.kind === 'localWrite' && s.locals!.has(nested.local))
                 written.add(nested.local);
             });
+            if (op.kind === 'while')
+              walk(op.test.body, (nested) => {
+                if (nested.kind === 'localWrite' && s.locals!.has(nested.local))
+                  written.add(nested.local);
+              });
+          }
           // Loop-carried slots get independent phi identities. Body result IDs denote
           // fresh snapshots on each iteration and must never carry proofs backwards.
           const header = (backedges: State[]): State => {
             const next = copy(s),
               incoming = [s, ...backedges];
             for (const id of written) {
-              const slot = s.locals.get(id)!;
+              const slot = s.locals!.get(id)!;
               const value: Info = { type: slot.type, key: `loop:${q.join('.')}:${id}` };
-              next.locals.set(id, { type: slot.type, value });
-              const facts = incoming.map((state) => {
-                const v = state.locals.get(id)?.value;
-                return v ? state.facts.get(v.key) : undefined;
+              setLocal(next, id, { type: slot.type, value });
+              const facts = incoming.map((st) => {
+                const v = st.locals?.get(id)?.value;
+                return v ? st.facts?.get(v.key) : undefined;
               });
-              if (facts.every((fact) => fact === true)) next.facts.set(value.key, true);
-              else if (facts.every((fact) => fact === false)) next.facts.set(value.key, false);
+              if (facts.every((fact) => fact === true)) setFact(next, value.key, true);
+              else if (facts.every((fact) => fact === false)) setFact(next, value.key, false);
             }
             return next;
           };
@@ -1030,8 +1257,8 @@ class Validator {
             const backedges = [f.normal, ...f.continues].filter((value): value is State => !!value);
             const next = header(backedges);
             const stable = [...written].every((id) => {
-              const key = next.locals.get(id)!.value.key;
-              return next.facts.get(key) === loopState.facts.get(key);
+              const key = next.locals!.get(id)!.value.key;
+              return next.facts?.get(key) === loopState.facts?.get(key);
             });
             if (stable) break;
             loopState = next;
@@ -1052,14 +1279,19 @@ class Validator {
             isAnd = op.kind === 'and';
           const right = valueRegion(op.right, boolType, this.conditioned(s, left, isAnd), 'right');
           const rightInfo = right.value;
-          const combine = (a?: Facts, b?: Facts): Facts => new Map([...(a ?? []), ...(b ?? [])]);
+          const combine = (a?: Facts, b?: Facts): Facts | undefined => {
+            if (!a && !b) return undefined;
+            if (!a) return new Map(b);
+            if (!b) return new Map(a);
+            return new Map([...a, ...b]);
+          };
           const yes = isAnd
             ? combine(left.yes, rightInfo?.yes)
-            : intersect([left.yes ?? new Map(), combine(left.no, rightInfo?.yes)]);
+            : intersect([left.yes, combine(left.no, rightInfo?.yes)]);
           const no = isAnd
-            ? intersect([left.no ?? new Map(), combine(left.yes, rightInfo?.no)])
+            ? intersect([left.no, combine(left.yes, rightInfo?.no)])
             : combine(left.no, rightInfo?.no);
-          result(boolType, { yes, no });
+          result(boolType, yes || no ? { yes, no } : undefined);
           state = merge(
             [this.conditioned(s, left, !isAnd), ...right.flow.yieldStates],
             this.identities,
@@ -1177,46 +1409,34 @@ class Validator {
           state = undefined;
           break;
       }
+      q.pop();
     }
+    q.pop();
     if (state) flow.normal = state;
     while (visibleResults.length > resultStart) results.delete(visibleResults.pop()!);
     return flow;
   }
   effects(body: RegionIR, mode: Mode, path: InputPath): void {
+    const pure = mode === 'creation' || mode === 'initial' || mode === 'pure';
+    const creation = mode === 'creation' || mode === 'initial';
+    const isReactionOrProcess = mode === 'reaction' || mode === 'process';
+    const isSyncMode = mode === 'sync' || mode === 'reaction' || mode === 'pure';
     walk(
       body,
       (op, p) => {
-        const pure = ['creation', 'initial', 'pure'].includes(mode),
-          creation = ['creation', 'initial'].includes(mode);
-        const effect = [
-          'write',
-          'writeIntent',
-          'send',
-          'notify',
-          'now',
-          'random',
-          'wait',
-          'receive',
-          'elapse',
-          'waitUntil',
-          'stop',
-          'redirect',
-          'debugTrap',
-          ...stores,
-        ].includes(op.kind);
-        if (pure && effect)
-          this.error('IR_EFFECT', `${op.kind} is not allowed in ${mode} code.`, p, op);
+        const kind = op.kind;
+        if (pure && EFFECT_OPS.has(kind))
+          this.error('IR_EFFECT', `${kind} is not allowed in ${mode} code.`, p, op);
         if (
           creation &&
-          ((op.kind === 'read' && !['property', 'const'].includes(op.resource)) ||
-            ['readSample', 'memoryLength', 'copyBytes', ...loads].includes(op.kind))
+          ((kind === 'read' && op.resource !== 'property' && op.resource !== 'const') ||
+            CREATION_READ_OPS.has(kind))
         )
           this.error('IR_EFFECT', 'Creation computations cannot read runtime resources.', p, op);
         if (
           mode === 'creation' &&
-          (['resistor', 'combineIntents', 'refEqual'].includes(op.kind) ||
-            ((op.kind === 'call' || op.kind === 'callValue') &&
-              op.args.some((a) => a.kind !== 'value')))
+          (CREATION_REF_OPS.has(kind) ||
+            ((kind === 'call' || kind === 'callValue') && op.args.some((a) => a.kind !== 'value')))
         )
           this.error(
             'IR_EFFECT',
@@ -1224,21 +1444,18 @@ class Validator {
             p,
             op,
           );
-        if (['reaction', 'process'].includes(mode) && op.kind === 'redirect')
+        if (isReactionOrProcess && kind === 'redirect')
           this.error('IR_EFFECT', 'Control redirection requires a bound JIT entry.', p, op);
-        if (['reaction', 'process'].includes(mode) && op.kind === 'debugTrap')
+        if (isReactionOrProcess && kind === 'debugTrap')
           this.error('IR_EFFECT', 'debugTrap requires a JIT-capable context.', p, op);
-        if (
-          ['sync', 'reaction', 'pure'].includes(mode) &&
-          ['wait', 'receive', 'elapse', 'waitUntil', 'stop'].includes(op.kind)
-        )
+        if (isSyncMode && SYNC_SUSPEND_OPS.has(kind))
           this.error('IR_EFFECT', 'Synchronous code cannot suspend or use JIT control.', p, op);
-        if (mode === 'process' && ['elapse', 'waitUntil', 'stop'].includes(op.kind))
+        if (mode === 'process' && PROCESS_JIT_OPS.has(kind))
           this.error('IR_EFFECT', 'Process code cannot use JIT control.', p, op);
-        if (mode === 'jit' && ['wait', 'receive'].includes(op.kind))
+        if (mode === 'jit' && JIT_PROCESS_OPS.has(kind))
           this.error('IR_EFFECT', 'JIT code cannot use process suspension.', p, op);
-        if (op.kind === 'call' || op.kind === 'callValue' || op.kind === 'waitUntil') {
-          const name = op.kind === 'waitUntil' ? op.predicate : op.name;
+        if (kind === 'call' || kind === 'callValue' || kind === 'waitUntil') {
+          const name = kind === 'waitUntil' ? op.predicate : op.name;
           const fn = this.functions.get(name);
           if (fn && pure && !fn.pure)
             this.error(
@@ -1325,11 +1542,47 @@ class Validator {
   }
   validateCallGraph(functions: Iterable<FunctionDeclaration>): void {
     const graph = new Map<string, Set<string>>();
+    const collect = (region: RegionIR, targets: Set<string>): void => {
+      const ops = region.operations;
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i]!;
+        switch (op.kind) {
+          case 'call':
+          case 'callValue':
+            targets.add(op.name);
+            break;
+          case 'if':
+            collect(op.yes, targets);
+            if (op.no) collect(op.no, targets);
+            break;
+          case 'match':
+            for (let j = 0; j < op.arms.length; j++) collect(op.arms[j]!.body, targets);
+            if (op.otherwise) collect(op.otherwise, targets);
+            break;
+          case 'while':
+            collect(op.body, targets);
+            collect(op.test.body, targets);
+            break;
+          case 'loop':
+            collect(op.body, targets);
+            break;
+          case 'and':
+          case 'or':
+            collect(op.right.body, targets);
+            break;
+          case 'select':
+            collect(op.yes.body, targets);
+            collect(op.no.body, targets);
+            break;
+          case 'assert':
+            if (op.message) collect(op.message.body, targets);
+            break;
+        }
+      }
+    };
     for (const fn of functions) {
       const targets = new Set<string>();
-      walk(fn.body, (op) => {
-        if (op.kind === 'call' || op.kind === 'callValue') targets.add(op.name);
-      });
+      collect(fn.body, targets);
       graph.set(fn.name, targets);
     }
     this.cycle(graph, 'Synchronous call');
@@ -1350,7 +1603,9 @@ class Validator {
         this.type(param.type as VType, [...p, 'params', j, 'type']);
     });
     if (d.returns) this.type(d.returns, [...p, 'returns']);
-    const c = this.context(d.pure ? 'pure' : 'sync', d.returns);
+    const mode = d.pure ? 'pure' : 'sync';
+    this.effectChecked.add(`${mode}:${d.name}`);
+    const c = this.context(mode, d.returns);
     c.params = d.params;
     this.body(d.body, c, [...p, 'body']);
   }
@@ -1669,6 +1924,27 @@ export function validateDeviceIR(input: unknown): DeviceIR {
   }
 }
 
+const validatedJitExtensions = new WeakMap<
+  DeviceIR,
+  WeakMap<readonly FunctionDeclaration[], DeviceIR>
+>();
+const capturedJitFunctionTables = new WeakSet<readonly FunctionDeclaration[]>();
+const schemaCheckedJitTables = new WeakSet<readonly FunctionDeclaration[]>();
+
+function freezeTrustedIR<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (Object.isFrozen(value)) return value;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) freezeTrustedIR(value[i]);
+    return Object.freeze(value);
+  }
+  const obj = value as Record<string, unknown>;
+  for (const key in obj) {
+    if (Object.hasOwn(obj, key)) freezeTrustedIR(obj[key]);
+  }
+  return Object.freeze(value);
+}
+
 /**
  * Bind a JIT-local function table to a validated device. The base can only refer
  * to its existing names, so the extension can reuse its frozen declarations.
@@ -1680,17 +1956,31 @@ export function validateJitFunctions(
   const base = validateDeviceIR(device);
   if (functions.length === 0) return base;
 
+  const immutable = capturedJitFunctionTables.has(functions);
+  if (immutable) {
+    const cached = validatedJitExtensions.get(base)?.get(functions);
+    if (cached !== undefined) return cached;
+  }
+
   try {
     const extension = validateJitFunctionExtension(base, functions);
-    if (extension !== undefined) return extension;
+    if (extension !== undefined) {
+      if (immutable) {
+        let byTable = validatedJitExtensions.get(base);
+        if (byTable === undefined) {
+          byTable = new WeakMap();
+          validatedJitExtensions.set(base, byTable);
+        }
+        byTable.set(functions, extension);
+      }
+      return extension;
+    }
   } catch (error) {
     if (!(error instanceof BuildError)) throw error;
   }
   // Keep diagnostic precedence and absolute paths from the full-device validator.
   return validateDeviceIR({ ...base, declarations: base.declarations.concat(functions) });
 }
-
-const capturedJitFunctionTables = new WeakSet<readonly FunctionDeclaration[]>();
 
 /** Reuse the immutable snapshot when the local Builder hands its table to binding. */
 export function captureJitFunctionTable(
@@ -1702,17 +1992,33 @@ export function captureJitFunctionTable(
   return captured;
 }
 
+/**
+ * In-place freeze for freshly constructed Builder-owned JIT function tables whose
+ * operations were already schema-checked on emission. Avoids snapshot() cloning
+ * and redundant deviceSchema() re-traversal in validateJitFunctions().
+ */
+export function captureBuiltJitFunctionTable(
+  functions: readonly FunctionDeclaration[],
+): readonly FunctionDeclaration[] {
+  const frozen = freezeTrustedIR(functions);
+  capturedJitFunctionTables.add(frozen);
+  schemaCheckedJitTables.add(frozen);
+  return frozen;
+}
+
 function validateJitFunctionExtension(
   base: DeviceIR,
   functions: readonly FunctionDeclaration[],
 ): DeviceIR | undefined {
-  const extension = {
-    kind: 'device',
-    name: base.name,
-    declarations: captureJitFunctionTable(functions),
-  };
-  deviceSchema(extension);
-  const added = extension.declarations;
+  const added = captureJitFunctionTable(functions);
+  if (!schemaCheckedJitTables.has(added)) {
+    const extension = {
+      kind: 'device',
+      name: base.name,
+      declarations: added,
+    };
+    deviceSchema(extension);
+  }
   if (!added.every((entry) => entry.kind === 'function')) return undefined;
 
   const index = new DeclarationIndex(deviceIndexes.get(base));

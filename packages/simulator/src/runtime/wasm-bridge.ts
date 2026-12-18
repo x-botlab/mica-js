@@ -67,6 +67,7 @@ import type { ElectricalPin, PinSample, ResistorBranch } from '../electrical';
 import {
   type FusedFastReaction,
   type ReactionPinLevelGuard,
+  type ReactionStateGuard,
   type SwitchedNet,
   resolveSwitchedNetSamplesFast,
   scanRegionPinEffects,
@@ -92,6 +93,8 @@ interface SkipReactionEntry {
   readonly reaction: Reaction;
   readonly field: 'sample' | 'level' | 'voltage' | 'status' | undefined;
   readonly pinIdxInNet: number;
+  readonly pinLevelGuard?: ReactionPinLevelGuard | undefined;
+  readonly stateGuard?: ReactionStateGuard | undefined;
 }
 
 interface PinEntry {
@@ -108,6 +111,7 @@ interface PinEntry {
   readonly isFused: boolean;
   readonly fastReaction: FusedFastReaction | undefined;
   readonly skipGuards: readonly ReactionPinLevelGuard[];
+  readonly skipStateGuards: readonly ReactionStateGuard[];
   hasMultiTrackedGuards: boolean;
   readonly skipReactions: readonly SkipReactionEntry[];
   readonly origSubs: readonly number[];
@@ -382,13 +386,21 @@ export function createBoardWasmBridge(
       fast.field === 'level';
 
     let skipGuards: ReactionPinLevelGuard[] = [];
+    let skipStateGuards: ReactionStateGuard[] = [];
     let skipReactions: SkipReactionEntry[] = [];
     if (!isFused && net.directSync !== undefined) {
       let allGuardedReactions = net.directSync.targets.length > 0;
       const guards: ReactionPinLevelGuard[] = [];
+      const stateGuards: ReactionStateGuard[] = [];
       const reactions: SkipReactionEntry[] = [];
       for (const target of net.directSync.targets) {
-        if (target.kind !== 'reaction' || target.pinLevelGuard === undefined) {
+        if (target.kind !== 'reaction') {
+          allGuardedReactions = false;
+          break;
+        }
+        const pinGuard = target.pinLevelGuard;
+        const stGuard = target.stateGuard;
+        if (pinGuard === undefined && stGuard === undefined) {
           allGuardedReactions = false;
           break;
         }
@@ -397,11 +409,19 @@ export function createBoardWasmBridge(
           allGuardedReactions = false;
           break;
         }
-        guards.push(target.pinLevelGuard);
-        reactions.push({ reaction: target.reaction, field: target.field, pinIdxInNet });
+        if (pinGuard !== undefined) guards.push(pinGuard);
+        if (stGuard !== undefined) stateGuards.push(stGuard);
+        reactions.push({
+          reaction: target.reaction,
+          field: target.field,
+          pinIdxInNet,
+          pinLevelGuard: pinGuard,
+          stateGuard: stGuard,
+        });
       }
       if (!allGuardedReactions) continue;
       skipGuards = guards;
+      skipStateGuards = stateGuards;
       skipReactions = reactions;
     }
 
@@ -463,6 +483,7 @@ export function createBoardWasmBridge(
       isFused,
       fastReaction: isFused ? fast : undefined,
       skipGuards,
+      skipStateGuards,
       hasMultiTrackedGuards: false,
       skipReactions,
       origSubs: netSlots.map((slotEntry) => slotEntry.subscribers.size),
@@ -682,6 +703,17 @@ export function createBoardWasmBridge(
     }
   }
 
+  const stateGuardSlotSet = new Set<ResourceSlot>();
+  for (let i = 0; i < trackedPins.length; i++) {
+    const sgList = trackedPins[i]!.skipStateGuards;
+    for (let g = 0; g < sgList.length; g++) {
+      const slots = sgList[g]!.stateSlots;
+      for (let s = 0; s < slots.length; s++) stateGuardSlotSet.add(slots[s]!);
+    }
+  }
+  const stateGuardSlots = [...stateGuardSlotSet];
+  const stateGuardLastVers = new Int32Array(stateGuardSlots.length).fill(-1);
+
   const singleTarget = targets.length === 1 ? targets[0]! : undefined;
   const DEFAULT_SHARD_KEY = {};
   const shardTables = new WeakMap<object, ShardHandles>();
@@ -741,11 +773,19 @@ export function createBoardWasmBridge(
     const structChanged = board.bridgeStructuralEpoch !== lastStructuralEpoch;
     const slotEpochChanged = globalSlotEpoch !== lastGlobalSlotEpoch;
     const bridgeEpoch = board.versionEpochBox[0]! - board.directNonTargetVersionBumps;
+    let stateGuardsChanged = false;
+    for (let i = 0; i < stateGuardSlots.length; i++) {
+      if (stateGuardSlots[i]!.version !== stateGuardLastVers[i]) {
+        stateGuardsChanged = true;
+        break;
+      }
+    }
     if (
       lastSyncSucceeded &&
       shardKey === activeShardKey &&
       !slotEpochChanged &&
       !structChanged &&
+      !stateGuardsChanged &&
       bridgeEpoch === lastBridgeEpoch
     ) {
       if (singleTarget !== undefined) {
@@ -859,13 +899,20 @@ export function createBoardWasmBridge(
             net.fastReaction === entry.fastReaction &&
             entry.netSlots[0]!.subscribers.size === entry.origSubs[0] &&
             entry.netSlots[1]!.subscribers.size === entry.origSubs[1];
-        } else if (entry.skipGuards.length > 0) {
+        } else if (entry.skipGuards.length > 0 || entry.skipStateGuards.length > 0) {
           netValid = net.directSync !== undefined && !entry.hasMultiTrackedGuards;
           for (let k = 0; netValid && k < entry.netSlots.length; k++) {
             if (entry.netSlots[k]!.subscribers.size !== entry.origSubs[k]) netValid = false;
           }
-          for (let g = 0; netValid && g < entry.skipGuards.length; g++) {
-            if (!isSkipGuardBlocking(entry.skipGuards[g]!)) netValid = false;
+          for (let r = 0; netValid && r < entry.skipReactions.length; r++) {
+            const sr = entry.skipReactions[r]!;
+            const blockedByPin =
+              sr.pinLevelGuard !== undefined && isSkipGuardBlocking(sr.pinLevelGuard);
+            const blockedByState =
+              sr.stateGuard !== undefined &&
+              !sr.stateGuard.instance.isWasmBridgeTarget &&
+              sr.stateGuard.isBlocking();
+            if (!blockedByPin && !blockedByState) netValid = false;
           }
         } else {
           netValid = net.directSync === undefined;
@@ -904,6 +951,9 @@ export function createBoardWasmBridge(
     lastStructuralEpoch = board.bridgeStructuralEpoch;
     lastBridgeEpoch = board.versionEpochBox[0]! - board.directNonTargetVersionBumps;
     lastGlobalSlotEpoch = globalSlotEpoch;
+    for (let i = 0; i < stateGuardSlots.length; i++) {
+      stateGuardLastVers[i] = stateGuardSlots[i]!.version;
+    }
     lastSyncSucceeded = true;
     return true;
   };

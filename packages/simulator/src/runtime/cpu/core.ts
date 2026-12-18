@@ -3,6 +3,8 @@ import {
   CCB_BURST_END_PS_OFF,
   CCB_CYCLES_LEFT_OFF,
   CCB_CYCLE_PS_OFF,
+  CCB_DEFERRED_PIN_DIRTY_OFF,
+  CCB_EXCL_VALID_OFF,
   CCB_INSN_COUNT_OFF,
   CCB_PC_OFF,
   CCB_RUN_STATE_OFF,
@@ -31,10 +33,11 @@ import {
   buildCpuBlock,
   compileBody,
   compileCpuBlocksToWasm,
-  compileSynchronousFunction,
   computeCpuArenaLayout,
   createCpuArenaViews,
   createCpuTrampoline,
+  createSynchronousFunctionLibrary,
+  detectCpuWasmSyncBudget,
   getWasmHostApi,
   instantiateCpuArtifact,
   optimizeCpuBlock,
@@ -48,9 +51,11 @@ import {
   type CpuRuntimeCallbacks,
   type CpuSpaceLayout,
   type CpuTrampolineInstance,
-  type SynchronousProgram,
-  type SynchronousRunner,
+  type DirectJitFrame,
+  type SynchronousBoundLibrary,
+  type SynchronousFunctionLibrary,
   type WasmMemoryHandle,
+  type WasmSwitchedBridge,
   type WasmTableHandle,
 } from '@mica-js/compiler';
 import {
@@ -73,8 +78,13 @@ import type {
   Disposable,
 } from '../../types';
 import type { ElectricalPin, ResistorBranch } from '../../electrical';
+import type { BoardFusionPlan, SwitchedNet } from '../board-fusion';
+import type { DigitalNetBank } from '../digital-net-bank';
 import type { Instance, InstanceBoard } from '../instance';
-import type { ResourceSlot } from '../state';
+import type { JitRuntimeHost } from '../jit/stats';
+import { ProfilerBucket, type RuntimeProfiler } from '../profiler';
+import type { DirectJitLayout, ResourceSlot } from '../state';
+import { createBoardWasmBridge } from '../wasm-bridge';
 import { dataObject, identity } from '../../values';
 import { CpuAddressSpaceImpl, type CpuSpaceSlowHost } from './address-space';
 import { CpuClockDomainImpl, type ClockAttachedCore } from './clock';
@@ -84,15 +94,12 @@ const SHARED_WASM_CACHE = new CpuWasmArtifactCache();
 const SHARED_TIER0 = new Tier0Interpreter();
 const SHARED_IR_BUILDER = new CpuIrSessionBuilder();
 
-interface CompiledModelFnSpec {
-  readonly name: string;
-  readonly body: RegionIR;
-  readonly syncProgram: SynchronousProgram | undefined;
+interface CompiledModelFnBundle {
+  readonly names: readonly string[];
+  readonly allFns: ReadonlyMap<string, RegionIR>;
+  readonly library: SynchronousFunctionLibrary;
 }
-const compiledModelFnCache = new WeakMap<
-  DeviceIR,
-  WeakMap<object, readonly CompiledModelFnSpec[]>
->();
+const compiledModelFnCache = new WeakMap<DeviceIR, WeakMap<object, CompiledModelFnBundle>>();
 
 const TIER1_THRESHOLD = 8;
 const TIER2_THRESHOLD = 64;
@@ -101,8 +108,32 @@ const INTERNAL_ATTENTION_MASK = CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED | CPU_ATTN
 const HIGH_RAIL_NAMES = ['VDD', 'VCC', 'VDD1', 'VDDD', 'VDDP3', 'VDDA', 'VREF'];
 const LOW_RAIL_NAMES = ['VSS', 'GND', 'VSS1', 'VSSD', 'VSSP', 'VSSA'];
 
+const EMPTY_BRANCHES: readonly ResistorBranch[] = Object.freeze([]);
 const SCRATCH_RUNNABLE: CpuCoreImpl[] = [];
 const SCRATCH_READY: CpuCoreImpl[] = [];
+
+interface CpuBridgeBoardHost extends CpuSchedulerBoardHost {
+  readonly switchedNetBySlot: readonly (SwitchedNet | undefined)[];
+  readonly constantPinSwitchedNets: readonly (readonly SwitchedNet[] | undefined)[];
+  readonly sampleSlotsBySlot: readonly ResourceSlot[];
+  readonly electricalSlots: ReadonlyMap<ElectricalPin, number>;
+  readonly bridgeStructuralEpoch: number;
+  readonly versionEpochBox: Float64Array;
+  readonly fusionPlan: BoardFusionPlan;
+  readonly digitalNetBank?: DigitalNetBank | undefined;
+  readonly profiler?: RuntimeProfiler | undefined;
+  hasSwitchedObservers(net: SwitchedNet): boolean;
+  noteSwitchedSolve(): void;
+  settleSwitchedNetInPlace(net: SwitchedNet): boolean;
+  trySkipSingleWriteFusedEdge(
+    net: SwitchedNet,
+    writtenPin: ElectricalPin,
+    writtenIntent: readonly ResistorBranch[],
+    cachedSamples?: readonly ElectricalPin['sample'][],
+  ): 0 | 1 | 2;
+  stageFusedSwitched(net: SwitchedNet): boolean;
+  settleFusedSwitched(time: number, callerInstance?: Instance): boolean;
+}
 
 function writeBurstEndPs(
   views: CpuArenaViews,
@@ -134,6 +165,7 @@ interface CompiledBlockEntry {
   execCount: number;
   tier1?: CpuCompiledInstance | undefined;
   tier2?: CpuCompiledInstance | undefined;
+  tier1Attempted: boolean;
   tier2Attempted: boolean;
   tier2MemberPcs?: readonly number[] | undefined;
   dynamicTargets?: number[] | undefined;
@@ -151,6 +183,7 @@ interface PinBinding {
   readonly electricalSlot: number;
   arenaOffset: number;
   lastSyncedDriveCode: number;
+  lastSyncedIntent: readonly ResistorBranch[] | undefined;
 }
 
 function defaultResistance(ohms?: number): number {
@@ -286,6 +319,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
 
   private readonly blockCache = new Map<number, CompiledBlockEntry>();
   private readonly singleInsnCache = new Map<number, CompiledBlockEntry>();
+  private readonly trackedCodeMemories = new Set<string>();
   private readonly fastDispatch = new Array<CompiledBlockEntry | undefined>(1024).fill(undefined);
   private readonly mmioProfiles = new Map<number, CpuMmioProfile>();
   private mmioProfileVersion = 0;
@@ -502,6 +536,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     views.u32[(this.ccbOffset + CCB_CYCLE_PS_OFF) >>> 2] = this.clock.rawCyclePs >>> 0;
     views.u32[(this.ccbOffset + CCB_RUN_STATE_OFF) >>> 2] = runStateCode(this.runState);
     views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+    views.u32[(this.ccbOffset + CCB_DEFERRED_PIN_DIRTY_OFF) >>> 2] = 0;
     views.u64[(this.ccbOffset + CCB_INSN_COUNT_OFF) >>> 3] = 0n;
 
     for (const reg of this.coreLayout.registers) {
@@ -567,6 +602,15 @@ export class CpuCoreImpl implements ClockAttachedCore {
   updateCyclePsInArena(cyclePs: number): void {
     if (this.views !== undefined) {
       this.views.u32[(this.ccbOffset + CCB_CYCLE_PS_OFF) >>> 2] = cyclePs >>> 0;
+    }
+    if (this.activeBurstBlock !== undefined) {
+      // Raise an unmasked attention bit so mid-block INSN_MARK exits before the next instruction
+      // executes with a stale activeBurstCyclePs.
+      this.activeBurstExternalEffect = true;
+      this.attentionMask |= CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED;
+      if (this.views !== undefined) {
+        this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+      }
     }
   }
 
@@ -718,7 +762,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       }
       if (pc !== undefined) this.writePc(pc);
       this.views.u32[(this.ccbOffset + CCB_PC_OFF) >>> 2] = this.readPc() >>> 0;
-      this.views.u32[(this.ccbOffset + 0x3c) >>> 2] = 0; // clear exclusive reservation
+      this.views.u32[(this.ccbOffset + CCB_EXCL_VALID_OFF) >>> 2] = 0; // clear exclusive reservation
     } else {
       for (const reg of this.regSpecs) {
         const init = reg.constZero
@@ -738,13 +782,17 @@ export class CpuCoreImpl implements ClockAttachedCore {
     this.clearDispatchTable();
   }
 
-  invalidateCodeRange(memoryName: string, startOffset?: number, size?: number): void {
+  invalidateCodeRange(memoryName: string, startOffset?: number, size?: number): boolean {
+    if (!this.trackedCodeMemories.has(memoryName)) {
+      return false;
+    }
     if (startOffset === undefined || size === undefined) {
       this.blockCache.clear();
       this.singleInsnCache.clear();
+      this.trackedCodeMemories.clear();
       this.fastDispatch.fill(undefined);
       this.clearDispatchTable();
-      return;
+      return true;
     }
     const endOffset = startOffset + size;
     let deletedAny = false;
@@ -776,11 +824,32 @@ export class CpuCoreImpl implements ClockAttachedCore {
       }
     }
     if (deletedAny) this.clearDispatchTable();
+    return deletedAny;
+  }
+
+  invalidateCompiledModulesForWritableExecTransition(): void {
+    let anyDropped = false;
+    const dropCompiled = (cache: Map<number, CompiledBlockEntry>) => {
+      for (const entry of cache.values()) {
+        if (entry.tier1 !== undefined || entry.tier2 !== undefined) {
+          entry.tier1 = undefined;
+          entry.tier1Attempted = false;
+          entry.tier2 = undefined;
+          entry.tier2Attempted = false;
+          entry.tier2MemberPcs = undefined;
+          anyDropped = true;
+        }
+      }
+    };
+    dropCompiled(this.blockCache);
+    dropCompiled(this.singleInsnCache);
+    if (anyDropped) this.clearDispatchTable();
   }
 
   invalidateBreakpointsOrDebug(): void {
     this.blockCache.clear();
     this.singleInsnCache.clear();
+    this.trackedCodeMemories.clear();
     this.fastDispatch.fill(undefined);
     this.clearDispatchTable();
     this.tier0DebugLayout = undefined;
@@ -827,6 +896,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     const board = this.runtime.board;
     const instance = this.runtime.instance;
     let activeCycleOff = 0;
+    let activeSitePc = -1;
 
     const slowHostBase = {
       layout: this.layout,
@@ -860,11 +930,13 @@ export class CpuCoreImpl implements ClockAttachedCore {
         }
       },
       onExecutableWrite: (memoryName: string, offset: number, size: number) => {
-        const slot = instance.memoryResources.get(memoryName);
-        if (slot !== undefined) board.invalidate(slot);
-        this.runtime.onMemoryChanged(memoryName, offset, size);
-        this.activeBurstExternalEffect = true;
-        this.flagReschedule();
+        const anyInvalidated = this.runtime.onMemoryChanged(memoryName, offset, size);
+        if (anyInvalidated) {
+          const slot = instance.memoryResources.get(memoryName);
+          if (slot !== undefined) board.invalidate(slot);
+          this.activeBurstExternalEffect = true;
+          this.flagReschedule();
+        }
       },
       onMmioICPromoted: (_pc: number, profile: CpuMmioProfile) => {
         for (const existing of this.mmioProfiles.values()) {
@@ -885,21 +957,27 @@ export class CpuCoreImpl implements ClockAttachedCore {
       },
       onExternalMmioEffect: (isWrite: boolean) => {
         if (!board.boundaryIsClean()) {
+          this.runtime.invalidateWasmBridgeSync();
           this.activeBurstExternalEffect = true;
-          this.flagReschedule();
+          this.attentionMask |= CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED;
+          if (this.views !== undefined) {
+            this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+          }
         } else if (isWrite && board.cpuCores.length > 1) {
           this.activeBurstExternalEffect = true;
         }
       },
     };
     Object.defineProperty(slowHostBase, 'pc', {
-      get: () => this.resolveActiveInstructionPc(activeCycleOff),
+      get: () =>
+        activeSitePc >= 0 ? activeSitePc : this.resolveActiveInstructionPc(activeCycleOff),
       enumerable: true,
     });
     const slowHost = slowHostBase as unknown as CpuSpaceSlowHost;
 
     const clock = this.clock;
     const runtime = this.runtime;
+    const prof = (board as unknown as CpuBridgeBoardHost).profiler;
 
     const enterCallbackTime = (
       cycleOff: number,
@@ -924,9 +1002,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
     };
 
     return {
-      mmioRead32: (spaceIdx, addr, width, signed, cycleOff) => {
+      mmioRead32: (spaceIdx, addr, width, signed, cycleOff, sitePc) => {
         const space = runtime.spaces[spaceIdx]!;
         activeCycleOff = cycleOff;
+        activeSitePc = sitePc !== undefined && sitePc !== -1 ? sitePc >>> 0 : -1;
         const elapsedBeforeModule = this.activeBurstInTrampoline
           ? this.activeBurstFullCycles -
             this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!
@@ -941,26 +1020,36 @@ export class CpuCoreImpl implements ClockAttachedCore {
         const prevCore = runtime.activeCallbackCore;
         clock.activeTimePs = insnTime;
         runtime.activeCallbackCore = this;
+        const prevProf = prof !== undefined ? prof.enter(ProfilerBucket.MmioBus) : -1;
+        runtime.flushBeforeExternalCallback();
         try {
           return Number(space.slowRead(addr >>> 0, width as 1 | 2 | 4, signed !== 0, slowHost)) | 0;
         } finally {
+          activeSitePc = -1;
+          if (prof !== undefined) prof.leave(prevProf);
           clock.activeTimePs = prevTime;
           runtime.activeCallbackCore = prevCore;
         }
       },
-      mmioRead64: (spaceIdx, addr, cycleOff) => {
+      mmioRead64: (spaceIdx, addr, cycleOff, sitePc) => {
         const space = runtime.spaces[spaceIdx]!;
+        activeSitePc = sitePc !== undefined && sitePc !== -1 ? sitePc >>> 0 : -1;
         const { prevTime, prevCore } = enterCallbackTime(cycleOff);
+        const prevProf = prof !== undefined ? prof.enter(ProfilerBucket.MmioBus) : -1;
+        runtime.flushBeforeExternalCallback();
         try {
           return space.slowRead(addr >>> 0, 8, false, slowHost) as bigint;
         } finally {
+          activeSitePc = -1;
+          if (prof !== undefined) prof.leave(prevProf);
           clock.activeTimePs = prevTime;
           runtime.activeCallbackCore = prevCore;
         }
       },
-      mmioWrite32: (spaceIdx, addr, width, value, cycleOff) => {
+      mmioWrite32: (spaceIdx, addr, width, value, cycleOff, sitePc) => {
         const space = runtime.spaces[spaceIdx]!;
         activeCycleOff = cycleOff;
+        activeSitePc = sitePc !== undefined && sitePc !== -1 ? sitePc >>> 0 : -1;
         const elapsedBeforeModule = this.activeBurstInTrampoline
           ? this.activeBurstFullCycles -
             this.views.i32[(this.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2]!
@@ -975,40 +1064,40 @@ export class CpuCoreImpl implements ClockAttachedCore {
         const prevCore = runtime.activeCallbackCore;
         clock.activeTimePs = insnTime;
         runtime.activeCallbackCore = this;
+        const prevProf = prof !== undefined ? prof.enter(ProfilerBucket.MmioBus) : -1;
+        runtime.flushBeforeExternalCallback();
         try {
           space.slowWrite(addr >>> 0, width as 1 | 2 | 4, value >>> 0, slowHost);
         } finally {
+          activeSitePc = -1;
+          if (prof !== undefined) prof.leave(prevProf);
           clock.activeTimePs = prevTime;
           runtime.activeCallbackCore = prevCore;
         }
       },
-      mmioWrite64: (spaceIdx, addr, value, cycleOff) => {
+      mmioWrite64: (spaceIdx, addr, value, cycleOff, sitePc) => {
         const space = runtime.spaces[spaceIdx]!;
+        activeSitePc = sitePc !== undefined && sitePc !== -1 ? sitePc >>> 0 : -1;
         const { prevTime, prevCore } = enterCallbackTime(cycleOff);
+        const prevProf = prof !== undefined ? prof.enter(ProfilerBucket.MmioBus) : -1;
+        runtime.flushBeforeExternalCallback();
         try {
           space.slowWrite(addr >>> 0, 8, value, slowHost);
         } finally {
+          activeSitePc = -1;
+          if (prof !== undefined) prof.leave(prevProf);
           clock.activeTimePs = prevTime;
           runtime.activeCallbackCore = prevCore;
         }
       },
-      writePinDrive: (pinIdx, level, resMilliohms, cycleOff) => {
+      writePinDrive: (pinIdx, level, resMilliohms) => {
         const r = resMilliohms > 0 ? resMilliohms / 1000 : 25;
-        const { prevTime, prevCore } = enterCallbackTime(cycleOff);
-        try {
-          runtime.applyPinDriveFromArena(pinIdx, level, r);
-          this.activeBurstExternalEffect = true;
-          if (!board.boundaryIsClean()) {
-            this.flagReschedule();
-          }
-        } finally {
-          clock.activeTimePs = prevTime;
-          runtime.activeCallbackCore = prevCore;
-        }
+        runtime.queuePendingLivePinWrite(pinIdx, level, r);
       },
       readPinLevel: (pinIdx) => runtime.readPinLevelByIndex(pinIdx),
       trap: (trapId, arg0, arg1, pc, cycleOff) => {
         const { prevTime, prevCore } = enterCallbackTime(cycleOff);
+        runtime.flushBeforeExternalCallback();
         try {
           const filterName = `trap:${trapId}`;
           if (this.debugState.active && this.debugState.trapFilters.has(filterName)) {
@@ -1148,6 +1237,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       readsPins: parsePinReads(optBlock),
       writesPins: parsePinWrites(optBlock),
       execCount: 0,
+      tier1Attempted: false,
       tier2Attempted: false,
       tableSlot: 0,
       tableSlotVersion: 0,
@@ -1158,6 +1248,15 @@ export class CpuCoreImpl implements ClockAttachedCore {
       this.runtime.ensurePinsPromoted(entry.readsPins);
     }
 
+    if (win.range.writable && win.range.executable) {
+      this.runtime.markExecutableWritableRange(
+        entry.codeMemory,
+        entry.codeOffset,
+        optBlock.byteLength,
+      );
+    }
+
+    this.trackedCodeMemories.add(entry.codeMemory);
     if (singleInstruction) {
       this.singleInsnCache.set(uPc, entry);
     } else {
@@ -1193,7 +1292,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       let bestCount = 1; // minimum execCount >= 2
       for (const candidatePc of frontier) {
         const candidate = this.blockCache.get(candidatePc);
-        if (candidate !== undefined && candidate.execCount > bestCount) {
+        if (candidate !== undefined && candidate.execCount > bestCount && !candidate.writesPins) {
           bestCount = candidate.execCount;
           bestPc = candidatePc;
           bestEntry = candidate;
@@ -1209,6 +1308,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
 
     if (region.length < 2) return undefined;
 
+    const safeExecWrites = this.runtime.getSafeExecutableWriteMemories();
     // Shrink by half until within current JS host's Tier-2 synchronous Wasm budget
     let count = region.length;
     while (count >= 2) {
@@ -1221,6 +1321,8 @@ export class CpuCoreImpl implements ClockAttachedCore {
         2,
         SHARED_WASM_CACHE,
         this.mmioProfiles,
+        undefined,
+        safeExecWrites,
       );
       if (SHARED_WASM_CACHE.stats().moduleCacheHits > beforeHits) {
         this.wasmCacheHits++;
@@ -1253,7 +1355,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
   markExternalMmioEffect(): void {
     this.activeBurstExternalEffect = true;
     if (!this.runtime.board.boundaryIsClean()) {
-      this.flagReschedule();
+      this.attentionMask |= CPU_ATTN_PIN_FLUSH | CPU_ATTN_RESCHED;
+      if (this.views !== undefined) {
+        this.views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
+      }
     }
   }
 
@@ -1279,6 +1384,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
   private checkInterruptAtBoundary(): boolean {
     if ((this.attentionMask & ~INTERNAL_ATTENTION_MASK) === 0) return false;
     if (this.options.checkInterrupt === undefined) return false;
+    this.runtime.flushBeforeExternalCallback();
     const res = this.runtime.runWithCallbackCore(this, () =>
       this.clock.withCurrentTimeReader(
         () => this.localTimePs,
@@ -1369,6 +1475,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
 
   stepOnePrecise(): boolean {
     if (!this.active || this.runState !== 'run' || this.debugState.halted) return false;
+    this.runtime.flushBeforeExternalCallback();
     const pc = this.readPc();
     if (
       this.checkPreInsnDebugTrap(pc, Math.min(this.runtime.board.executionEnd, this.localTimePs))
@@ -1421,6 +1528,15 @@ export class CpuCoreImpl implements ClockAttachedCore {
     const consumed = Math.max(0, startCycles - remCycles);
     this.localTimePs = startPs + consumed * cyclePs;
     this.attentionMask = views.u32[(ccb + CCB_ATTENTION_OFF) >>> 2]!;
+    if (this.runtime.hasPendingLivePinWrites) {
+      const outcome = this.runtime.flushPendingLivePinWrites(this.localTimePs, this);
+      if (outcome === 'need-boundary') {
+        this.activeBurstExternalEffect = true;
+        if (!this.runtime.board.boundaryIsClean()) {
+          this.flagReschedule();
+        }
+      }
+    }
 
     if (exitReason === CPU_EXIT_SLEEP) this.runState = 'sleep';
     else if (exitReason === CPU_EXIT_HALT) this.runState = 'halt';
@@ -1508,6 +1624,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       if (wasmAvailable) {
         if (entry.compiledIcVersion !== this.mmioProfileVersion) {
           entry.tier1 = undefined;
+          entry.tier1Attempted = false;
           entry.tier2 = undefined;
           entry.tier2Attempted = false;
           entry.tier2MemberPcs = undefined;
@@ -1525,16 +1642,36 @@ export class CpuCoreImpl implements ClockAttachedCore {
           compiled = entry.tier2;
         }
         if (compiled === undefined && entry.execCount >= TIER1_THRESHOLD) {
-          if (entry.tier1 === undefined) {
+          if (entry.tier1 === undefined && !entry.tier1Attempted) {
+            entry.tier1Attempted = true;
             const beforeHits = SHARED_WASM_CACHE.stats().moduleCacheHits;
-            const art = compileCpuBlocksToWasm(
-              this.layout,
-              this.index,
-              [entry.block],
-              1,
-              SHARED_WASM_CACHE,
-              this.mmioProfiles,
-            );
+            const safeExecWrites = this.runtime.getSafeExecutableWriteMemories();
+            const syncBudget = detectCpuWasmSyncBudget();
+            let art =
+              syncBudget > 0
+                ? compileCpuBlocksToWasm(
+                    this.layout,
+                    this.index,
+                    [entry.block],
+                    1,
+                    SHARED_WASM_CACHE,
+                    this.mmioProfiles,
+                    syncBudget,
+                    safeExecWrites,
+                  )
+                : undefined;
+            if (art === undefined && syncBudget > 0 && this.mmioProfiles.size > 0) {
+              art = compileCpuBlocksToWasm(
+                this.layout,
+                this.index,
+                [entry.block],
+                1,
+                SHARED_WASM_CACHE,
+                undefined,
+                syncBudget,
+                safeExecWrites,
+              );
+            }
             if (SHARED_WASM_CACHE.stats().moduleCacheHits > beforeHits) {
               this.wasmCacheHits++;
             }
@@ -1615,6 +1752,24 @@ export class CpuCoreImpl implements ClockAttachedCore {
       this.localTimePs = startPs + consumed * cyclePs;
       this.attentionMask = views.u32[ccbAttnOff32]!;
 
+      if (this.runtime.hasPendingLivePinWrites) {
+        if (
+          this.localTimePs > this.runtime.board.time &&
+          this.runtime.boardCanExposeCpuTime(this, this.localTimePs)
+        ) {
+          (this.runtime.board as unknown as CpuSchedulerBoardHost).setBoardTimeFromCpu(
+            this.localTimePs,
+          );
+        }
+        const outcome = this.runtime.flushPendingLivePinWrites(this.localTimePs, this);
+        if (outcome === 'need-boundary') {
+          this.activeBurstExternalEffect = true;
+          if (!this.runtime.board.boundaryIsClean()) {
+            this.flagReschedule();
+          }
+        }
+      }
+
       if (
         entry.block.hasDynamicJump &&
         !partialStep &&
@@ -1634,11 +1789,21 @@ export class CpuCoreImpl implements ClockAttachedCore {
       const trapped = this.debugState.active && this.postStepDebugCheck();
       if (this.activeBurstExternalEffect) anyExternalEffect = true;
 
+      const pinFlushCanContinue =
+        exitReason === CPU_EXIT_PIN_FLUSH &&
+        !partialStep &&
+        !trapped &&
+        !anyExternalEffect &&
+        consumed > 0 &&
+        this.localTimePs < horizonPs &&
+        (this.attentionMask & ~CPU_ATTN_PIN_FLUSH) === 0 &&
+        this.runtime.board.boundaryIsClean();
+
       if (
         partialStep ||
         trapped ||
         anyExternalEffect ||
-        exitReason === CPU_EXIT_PIN_FLUSH ||
+        (exitReason === CPU_EXIT_PIN_FLUSH && !pinFlushCanContinue) ||
         exitReason === CPU_EXIT_SLEEP ||
         exitReason === CPU_EXIT_HALT ||
         exitReason === CPU_EXIT_TRAP ||
@@ -1651,6 +1816,8 @@ export class CpuCoreImpl implements ClockAttachedCore {
       }
     }
 
+    this.runtime.flushDeferredArenaPins();
+    this.runtime.flushWasmBridge(false);
     return anyExternalEffect;
   }
 
@@ -1666,6 +1833,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     this.clock.detachCore(this);
     this.blockCache.clear();
     this.singleInsnCache.clear();
+    this.trackedCodeMemories.clear();
     this.fastDispatch.fill(undefined);
     this.mmioProfiles.clear();
   }
@@ -1686,6 +1854,8 @@ export class CpuInstanceRuntime {
   private highRailPin: ElectricalPin | undefined;
   private lowRailPin: ElectricalPin | undefined;
   private lastSyncedPinEpoch = -1;
+  private lastSyncedStructEpoch = -1;
+  private lastHasParked = false;
   private finalized = false;
   activeCallbackCore: CpuCoreImpl | undefined;
   private readonly boundStateCleanups: (() => void)[] = [];
@@ -1693,6 +1863,72 @@ export class CpuInstanceRuntime {
   private stateResourceRegistered = false;
   readonly promotedPinIndices: number[] = [];
   private readonly promotedPinSet = new Set<number>();
+
+  private wasmBridge: WasmSwitchedBridge | undefined;
+  private wasmBridgeChecked = false;
+  private wasmBridgeDirty = false;
+  private readonly bridgeFrame = {
+    publishPending: false,
+    fusedPending: false,
+  } as unknown as DirectJitFrame & { publishPending: boolean; fusedPending: boolean };
+  private deferrablePinIndices: number[] = [];
+  private deferrablePinMask = new Uint8Array(0);
+  private readonly lowIntentCache = new Map<number, readonly ResistorBranch[]>();
+  private readonly highIntentCache = new Map<number, readonly ResistorBranch[]>();
+  private pinHandle0Code = new Int32Array(0);
+  private pinHandle0Id = new Int32Array(0);
+  private pinHandle1Code = new Int32Array(0);
+  private pinHandle1Id = new Int32Array(0);
+  private pinNextHandle = new Int32Array(0);
+  private batchPinIndices = new Int32Array(0);
+  private batchSlots = new Int32Array(0);
+  private batchLevels = new Int32Array(0);
+  private batchRailVs: (number | undefined)[] = [];
+  private batchResistances = new Float64Array(0);
+  private batchIntents: (readonly ResistorBranch[])[] = [];
+  private batchFallbackIdx = new Int32Array(0);
+  private readonly pendingLivePinIdx: number[] = [];
+  private readonly pendingLiveLevel: number[] = [];
+  private readonly pendingLiveRes: number[] = [];
+  private pendingLivePinCount = 0;
+
+  get hasPendingLivePinWrites(): boolean {
+    return this.pendingLivePinCount > 0;
+  }
+
+  queuePendingLivePinWrite(pinIdx: number, level: number, resistanceOhms: number): void {
+    const i = this.pendingLivePinCount++;
+    this.pendingLivePinIdx[i] = pinIdx;
+    this.pendingLiveLevel[i] = level;
+    this.pendingLiveRes[i] = resistanceOhms;
+  }
+
+  flushPendingLivePinWrites(
+    insnTime: number,
+    core: CpuCoreImpl | undefined,
+  ): 'fused-clean' | 'need-boundary' {
+    const count = this.pendingLivePinCount;
+    if (count === 0) return 'fused-clean';
+    this.pendingLivePinCount = 0;
+    const prof = (this.board as unknown as CpuBridgeBoardHost).profiler;
+    const prevProf = prof !== undefined ? prof.enter(ProfilerBucket.MmioBus) : -1;
+    let needBoundary = false;
+    try {
+      for (let i = 0; i < count; i++) {
+        const outcome = this.handlePinWriteFromArena(
+          this.pendingLivePinIdx[i]!,
+          this.pendingLiveLevel[i]!,
+          this.pendingLiveRes[i]!,
+          insnTime,
+          core,
+        );
+        if (outcome === 'need-boundary') needBoundary = true;
+      }
+    } finally {
+      if (prof !== undefined) prof.leave(prevProf);
+    }
+    return needBoundary ? 'need-boundary' : 'fused-clean';
+  }
 
   constructor(
     readonly instance: Instance,
@@ -1993,8 +2229,8 @@ export class CpuInstanceRuntime {
       perModel = new WeakMap();
       compiledModelFnCache.set(baseModel, perModel);
     }
-    let specs = perModel.get(resolver);
-    if (specs === undefined) {
+    let bundle = perModel.get(resolver);
+    if (bundle === undefined) {
       const built = resolver(baseModel);
       if (!Array.isArray(built)) {
         throw this.board.error(
@@ -2003,34 +2239,36 @@ export class CpuInstanceRuntime {
           this.instance,
         );
       }
-      const nextModel = built.length > 0 ? validateJitFunctions(baseModel, built) : baseModel;
-      const builtNames = new Set(built.map((d) => d.name));
-      const allFns = new Map<string, RegionIR>();
-      for (const decl of nextModel.declarations) {
-        if (decl.kind === 'function') allFns.set(decl.name, decl.body);
-      }
-      const resolveFunction = (name: string): RegionIR | undefined => allFns.get(name);
-      const compiled: CompiledModelFnSpec[] = [];
-      for (const decl of nextModel.declarations) {
-        if (decl.kind !== 'function') continue;
-        if (built.length > 0 && !builtNames.has(decl.name)) continue;
-        const syncProgram = compileSynchronousFunction(decl.body, {
+      const tableKey: object = built.length > 0 ? built : DEFAULT_MODEL_FN_BUILDER;
+      bundle = perModel.get(tableKey);
+      if (bundle === undefined) {
+        const nextModel = built.length > 0 ? validateJitFunctions(baseModel, built) : baseModel;
+        const builtNames = new Set(built.map((d) => d.name));
+        const allFns = new Map<string, RegionIR>();
+        const names: string[] = [];
+        for (const decl of nextModel.declarations) {
+          if (decl.kind !== 'function') continue;
+          allFns.set(decl.name, decl.body);
+          if (built.length === 0 || builtNames.has(decl.name)) {
+            names.push(decl.name);
+          }
+        }
+        const library = createSynchronousFunctionLibrary((name) => allFns.get(name), {
           bindResources: true,
           directResources: true,
           hoistConstResistors: true,
-          resolveFunction,
         });
-        compiled.push({ name: decl.name, body: decl.body, syncProgram });
+        bundle = { names, allFns, library };
+        perModel.set(tableKey, bundle);
       }
-      specs = compiled;
-      perModel.set(resolver, specs);
+      perModel.set(resolver, bundle);
     }
 
     const instance = this.instance;
     const board = this.board;
-    const bodyMap = new Map<string, RegionIR>();
-    for (const s of specs) bodyMap.set(s.name, s.body);
-    let runners = new Map<string, (...args: (number | boolean)[]) => unknown>();
+    const allFns = bundle.allFns;
+    const library = bundle.library;
+    let boundLib: SynchronousBoundLibrary | undefined;
     let genHost: typeof instance.host | undefined;
 
     const getGenHost = () => {
@@ -2038,7 +2276,7 @@ export class CpuInstanceRuntime {
         genHost = {
           ...instance.host,
           call: (name, args) => {
-            const extra = bodyMap.get(name);
+            const extra = allFns.get(name);
             return extra !== undefined
               ? compileBody(extra)(genHost!, args)
               : instance.invoke(name, args, genHost!);
@@ -2048,48 +2286,61 @@ export class CpuInstanceRuntime {
       return genHost;
     };
 
-    const getRunner = (spec: CompiledModelFnSpec): ((...args: (number | boolean)[]) => unknown) => {
-      let runner = runners.get(spec.name);
-      if (runner !== undefined) return runner;
-      if (spec.syncProgram !== undefined) {
-        const bound: SynchronousRunner = spec.syncProgram.bind(instance.host);
-        runner = (...args: (number | boolean)[]) => {
+    const createRunner = (name: string): ((...args: (number | boolean)[]) => unknown) => {
+      boundLib ??= library.bind(instance.host);
+      const syncPos = boundLib.getPositionalRunner(name);
+      if (syncPos !== undefined) {
+        return (...args: (number | boolean)[]) => {
           this.assertCpuCallbackAccess(false);
-          const result = bound(args);
-          if (this.activeCallbackCore !== undefined && !board.boundaryIsClean()) {
-            this.activeCallbackCore.markExternalMmioEffect();
+          const result = syncPos(...args);
+          if (!board.boundaryIsClean()) {
+            this.reconcileExternalPinIntents();
+            if (this.activeCallbackCore !== undefined) {
+              this.activeCallbackCore.markExternalMmioEffect();
+            }
           }
           return result;
         };
-      } else {
-        const genFn = compileBody(spec.body);
-        runner = (...args: (number | boolean)[]) => {
-          this.assertCpuCallbackAccess(false);
-          const step = genFn(getGenHost(), args).next();
-          if (!step.done) {
-            throw board.error(
-              'MODEL_EXECUTION_FAILED',
-              `Unexpected suspension in model function "${spec.name}"`,
-              instance,
-            );
-          }
-          if (this.activeCallbackCore !== undefined && !board.boundaryIsClean()) {
+      }
+      const body = allFns.get(name)!;
+      const genFn = compileBody(body);
+      return (...args: (number | boolean)[]) => {
+        this.assertCpuCallbackAccess(false);
+        const step = genFn(getGenHost(), args).next();
+        if (!step.done) {
+          throw board.error(
+            'MODEL_EXECUTION_FAILED',
+            `Unexpected suspension in model function "${name}"`,
+            instance,
+          );
+        }
+        if (!board.boundaryIsClean()) {
+          this.reconcileExternalPinIntents();
+          if (this.activeCallbackCore !== undefined) {
             this.activeCallbackCore.markExternalMmioEffect();
           }
-          return step.value;
-        };
-      }
-      runners.set(spec.name, runner);
-      return runner;
+        }
+        return step.value;
+      };
     };
 
+    let runnerEpoch = 0;
     this.modelRunnerGroups.push(() => {
-      runners = new Map();
+      boundLib = undefined;
+      runnerEpoch++;
     });
 
     const facade: Record<string, (...args: (number | boolean)[]) => unknown> = Object.create(null);
-    for (const spec of specs) {
-      facade[spec.name] = (...args: (number | boolean)[]) => getRunner(spec)(...args);
+    for (const name of bundle.names) {
+      let cached: ((...args: (number | boolean)[]) => unknown) | undefined;
+      let cachedEpoch = -1;
+      facade[name] = (...args: (number | boolean)[]) => {
+        if (cachedEpoch !== runnerEpoch) {
+          cached = createRunner(name);
+          cachedEpoch = runnerEpoch;
+        }
+        return cached!(...args);
+      };
     }
     return Object.freeze(facade);
   }
@@ -2103,10 +2354,50 @@ export class CpuInstanceRuntime {
     );
   }
 
-  onMemoryChanged(name: string, offset?: number, size?: number): void {
-    for (const core of this.cores) {
-      core.invalidateCodeRange(name, offset, size);
+  private readonly executedWritableMemories = new Set<string>();
+  private safeExecWriteCache: ReadonlySet<string> | undefined;
+
+  getSafeExecutableWriteMemories(): ReadonlySet<string> {
+    if (this.safeExecWriteCache !== undefined) return this.safeExecWriteCache;
+    const safe = new Set<string>();
+    for (const sp of this.spaces) {
+      if (sp.disposed) continue;
+      for (const r of sp.memRanges) {
+        if (r.writable && r.executable && !this.executedWritableMemories.has(r.memory)) {
+          safe.add(r.memory);
+        }
+      }
     }
+    this.safeExecWriteCache = safe;
+    return safe;
+  }
+
+  markExecutableWritableRange(memoryName: string, memOffset: number, byteLength: number): void {
+    let newlyExecuted = !this.executedWritableMemories.has(memoryName);
+    for (const sp of this.spaces) {
+      if (!sp.disposed) {
+        if (sp.markExecutedMemoryRange(memoryName, memOffset, byteLength)) {
+          newlyExecuted = true;
+        }
+      }
+    }
+    if (newlyExecuted && !this.executedWritableMemories.has(memoryName)) {
+      this.executedWritableMemories.add(memoryName);
+      this.safeExecWriteCache = undefined;
+      for (const core of this.cores) {
+        core.invalidateCompiledModulesForWritableExecTransition();
+      }
+    }
+  }
+
+  onMemoryChanged(name: string, offset?: number, size?: number): boolean {
+    let anyInvalidated = false;
+    for (const core of this.cores) {
+      if (core.invalidateCodeRange(name, offset, size)) {
+        anyInvalidated = true;
+      }
+    }
+    return anyInvalidated;
   }
 
   finalizeArena(): void {
@@ -2140,6 +2431,7 @@ export class CpuInstanceRuntime {
         electricalSlot: this.board.electricalSlot(pin),
         arenaOffset: -1,
         lastSyncedDriveCode: -2,
+        lastSyncedIntent: undefined,
       };
       this.pinBindings.push(binding);
       this.pinBindingByName.set(name, binding);
@@ -2223,6 +2515,20 @@ export class CpuInstanceRuntime {
       binding.arenaOffset = layout.pinByName.get(binding.name)!.arenaOffset;
       views.i32[(binding.arenaOffset + PIN_DRIVE_CODE_OFF) >>> 2] = -2;
     }
+    const pinCount = this.pinBindings.length;
+    this.deferrablePinMask = new Uint8Array(pinCount);
+    this.pinHandle0Code = new Int32Array(pinCount).fill(-2);
+    this.pinHandle0Id = new Int32Array(pinCount).fill(-1);
+    this.pinHandle1Code = new Int32Array(pinCount).fill(-2);
+    this.pinHandle1Id = new Int32Array(pinCount).fill(-1);
+    this.pinNextHandle = new Int32Array(pinCount);
+    this.batchPinIndices = new Int32Array(pinCount);
+    this.batchSlots = new Int32Array(pinCount);
+    this.batchLevels = new Int32Array(pinCount);
+    this.batchRailVs = new Array(pinCount).fill(undefined);
+    this.batchResistances = new Float64Array(pinCount);
+    this.batchIntents = new Array(pinCount).fill(EMPTY_BRANCHES);
+    this.batchFallbackIdx = new Int32Array(pinCount);
 
     // Bind spaces & cores
     for (const space of this.spaces) space.bindArena(layout, views);
@@ -2230,10 +2536,191 @@ export class CpuInstanceRuntime {
       this.cores[i]!.bindArena(layout, i, views, wasmMemory);
     }
     this.lastSyncedPinEpoch = -1;
+    this.lastSyncedStructEpoch = -1;
     this.syncPinsBeforeBurst();
   }
 
+  private ensureWasmBridge(): WasmSwitchedBridge | undefined {
+    if (this.wasmBridgeChecked) return this.wasmBridge;
+    const host = this.board as unknown as CpuBridgeBoardHost;
+    if (this.board.phase !== 'execute') return undefined;
+    this.wasmBridgeChecked = true;
+    if (
+      !host.boardFusion ||
+      host.execution !== 'throughput' ||
+      Object.hasOwn(this.instance, 'writeIntent') ||
+      this.pinBindings.length === 0
+    ) {
+      return undefined;
+    }
+    const pinNames = this.pinBindings.map((b) => b.name);
+    const pinObjects = this.pinBindings.map((b) => b.pin);
+    const pinElectricalSlots = Int32Array.from(this.pinBindings, (b) => b.electricalSlot);
+    const bank = this.instance.directStateBank();
+    const layout: DirectJitLayout = {
+      stateNames: bank.stateNames,
+      stateSlots: bank.stateSlots,
+      memoryNames: [],
+      states: new Map(),
+      stateValues: bank.stateValues,
+      memories: new Map(),
+      memoryBanks: [],
+      memoryViews: [],
+      memoryVersionSlots: [],
+      pinNames,
+      pins: new Map(pinNames.map((n, idx) => [n, idx])),
+      pinObjects,
+      pinElectricalSlots,
+    };
+    this.wasmBridge = createBoardWasmBridge(
+      host as unknown as JitRuntimeHost,
+      this.instance,
+      layout,
+    );
+    return this.wasmBridge;
+  }
+
+  private resolveCachedIntent(
+    level: number,
+    resCode: number,
+    resistanceOhms: number,
+  ): readonly ResistorBranch[] | undefined {
+    if (level < 0) return EMPTY_BRANCHES;
+    if (level === 0) {
+      if (this.lowRailPin === undefined) return undefined;
+      let cached = this.lowIntentCache.get(resCode);
+      if (cached === undefined) {
+        cached = this.instance.resistorIntent(this.lowRailPin.name, resistanceOhms);
+        if (this.lowIntentCache.size < 32) this.lowIntentCache.set(resCode, cached);
+      }
+      return cached;
+    }
+    if (this.highRailPin === undefined) return undefined;
+    let cached = this.highIntentCache.get(resCode);
+    if (cached === undefined) {
+      cached = this.instance.resistorIntent(this.highRailPin.name, resistanceOhms);
+      if (this.highIntentCache.size < 32) this.highIntentCache.set(resCode, cached);
+    }
+    return cached;
+  }
+
+  private railVoltageForLevel(level: number): number | undefined {
+    if (level < 0) return undefined;
+    const rail = level === 0 ? this.lowRailPin : this.highRailPin;
+    if (rail === undefined) return undefined;
+    const slot = this.board.electricalSlot(rail);
+    return this.board.constantPinSamples[slot]?.voltage ?? undefined;
+  }
+
+  private lookupLearnedHandle(pinIdx: number, driveCode: number): number {
+    if (this.pinHandle0Code[pinIdx] === driveCode) return this.pinHandle0Id[pinIdx]!;
+    if (this.pinHandle1Code[pinIdx] === driveCode) return this.pinHandle1Id[pinIdx]!;
+    return -1;
+  }
+
+  private learnHandleInBridge(
+    bridge: WasmSwitchedBridge,
+    pinIdx: number,
+    driveCode: number,
+    intent: readonly ResistorBranch[],
+  ): void {
+    let handle = this.lookupLearnedHandle(pinIdx, driveCode);
+    if (handle < 0) {
+      handle = this.pinNextHandle[pinIdx]!;
+      this.pinNextHandle[pinIdx] = handle + 1;
+      // Rotate into the 2-slot cache so the two hottest drive codes stay resident.
+      this.pinHandle1Code[pinIdx] = this.pinHandle0Code[pinIdx]!;
+      this.pinHandle1Id[pinIdx] = this.pinHandle0Id[pinIdx]!;
+      this.pinHandle0Code[pinIdx] = driveCode;
+      this.pinHandle0Id[pinIdx] = handle;
+    }
+    bridge.learnPinHandle(pinIdx, handle, intent, this);
+  }
+
+  private refreshPromotedPinLevels(): void {
+    if (this.views === undefined || this.promotedPinIndices.length === 0) return;
+    const views = this.views;
+    const bridge = this.wasmBridge;
+    for (let i = 0; i < this.promotedPinIndices.length; i++) {
+      const pIdx = this.promotedPinIndices[i]!;
+      const b = this.pinBindings[pIdx];
+      if (b === undefined) continue;
+      let lvlCode: number;
+      if (bridge !== undefined && this.wasmBridgeDirty) {
+        const bLvl = bridge.readPinLevel?.(pIdx) ?? -1;
+        if (bLvl >= 0) {
+          lvlCode = bLvl;
+        } else {
+          const lvl = b.pin.sample.level;
+          lvlCode = lvl === 'low' ? 0 : lvl === 'high' ? 1 : 2;
+        }
+      } else {
+        const lvl = b.pin.sample.level;
+        lvlCode = lvl === 'low' ? 0 : lvl === 'high' ? 1 : 2;
+      }
+      views.i32[(b.arenaOffset + PIN_CONNECTED_AND_LEVEL_OFF) >>> 2] = 0x8000_0000 | lvlCode | 0;
+    }
+  }
+
+  flushWasmBridge(invalidateSync = false): void {
+    if (this.wasmBridge === undefined) return;
+    if (!this.wasmBridgeDirty && !invalidateSync) return;
+    const prof = (this.board as unknown as CpuBridgeBoardHost).profiler;
+    const prevBucket = prof !== undefined ? prof.enter(ProfilerBucket.JsBridge) : -1;
+    try {
+      this.wasmBridgeDirty = false;
+      this.bridgeFrame.publishPending = false;
+      this.bridgeFrame.fusedPending = false;
+      this.wasmBridge.flushOut(this.bridgeFrame, invalidateSync);
+    } finally {
+      if (prof !== undefined) prof.leave(prevBucket);
+    }
+  }
+
+  invalidateWasmBridgeSync(): void {
+    if (this.wasmBridge !== undefined) {
+      this.flushWasmBridge(true);
+    }
+  }
+
+  /**
+   * Reconcile CpuArena `PIN_DRIVE_CODE_OFF` caches after a bound DDL model function mutates
+   * `pin.intent` directly (bypassing `writePinDriveByName` / `WRITE_PIN`), so subsequent inline
+   * Wasm `WRITE_PIN` guards never skip a drive change against a stale arena drive code.
+   */
+  reconcileExternalPinIntents(): void {
+    this.invalidateWasmBridgeSync();
+    const views = this.views;
+    if (views === undefined) return;
+    const bindings = this.pinBindings;
+    for (let i = 0; i < bindings.length; i++) {
+      const b = bindings[i]!;
+      if (b.arenaOffset < 0) continue;
+      if (b.pin.intent !== b.lastSyncedIntent) {
+        views.i32[(b.arenaOffset + PIN_DRIVE_CODE_OFF) >>> 2] = -2;
+        b.lastSyncedDriveCode = -2;
+        b.lastSyncedIntent = b.pin.intent;
+      }
+    }
+  }
+
+  flushBeforeExternalCallback(): void {
+    this.flushDeferredArenaPins();
+    if (this.pendingLivePinCount > 0) {
+      const t =
+        this.activeCallbackCore !== undefined
+          ? this.activeCallbackCore.getCurrentInstructionTimePs()
+          : this.board.time;
+      const outcome = this.flushPendingLivePinWrites(t, this.activeCallbackCore);
+      if (outcome === 'need-boundary' && this.activeCallbackCore !== undefined) {
+        this.activeCallbackCore.markExternalMmioEffect();
+      }
+    }
+    this.flushWasmBridge(false);
+  }
+
   readPinLevelByName(pinName: string): 0 | 1 | -1 {
+    this.flushBeforeExternalCallback();
     const binding = this.pinBindingByName.get(pinName);
     const pin = binding?.pin ?? this.instance.pin(pinName);
     const eSlot = binding?.electricalSlot ?? this.board.electricalSlot(pin);
@@ -2250,10 +2737,15 @@ export class CpuInstanceRuntime {
   readPinLevelByIndex(pinIdx: number): 0 | 1 | -1 {
     const binding = this.pinBindings[pinIdx];
     if (binding === undefined) return -1;
+    if (this.wasmBridge !== undefined && this.wasmBridgeDirty) {
+      const bLvl = this.wasmBridge.readPinLevel?.(pinIdx) ?? -1;
+      if (bLvl >= 0) return bLvl === 0 ? 0 : bLvl === 1 ? 1 : -1;
+    }
     return this.readPinLevelByName(binding.name);
   }
 
   writePinDriveByName(pinName: string, level: 0 | 1 | -1, resistanceOhms?: number): void {
+    this.flushBeforeExternalCallback();
     const r = defaultResistance(resistanceOhms);
     const binding = this.pinBindingByName.get(pinName);
     if (binding !== undefined && this.views !== undefined && binding.arenaOffset >= 0) {
@@ -2291,7 +2783,12 @@ export class CpuInstanceRuntime {
       }
       intent = this.instance.resistorIntent(this.highRailPin.name, r);
     }
-    this.instance.writeIntent(pinName, intent);
+    if (this.instance.writeIntent(pinName, intent)) {
+      this.invalidateWasmBridgeSync();
+    }
+    if (binding !== undefined) {
+      binding.lastSyncedIntent = binding.pin.intent;
+    }
     if (this.activeCallbackCore !== undefined && !this.board.boundaryIsClean()) {
       this.activeCallbackCore.markExternalMmioEffect();
     }
@@ -2300,26 +2797,207 @@ export class CpuInstanceRuntime {
   applyPinDriveFromArena(pinIdx: number, level: number, resistanceOhms: number): void {
     const binding = this.pinBindings[pinIdx];
     if (binding === undefined) return;
-    let intent: readonly ResistorBranch[];
-    if (level < 0) {
-      intent = [];
-    } else if (level === 0) {
-      if (this.lowRailPin === undefined) return;
-      intent = this.instance.resistorIntent(this.lowRailPin.name, resistanceOhms);
-    } else {
-      if (this.highRailPin === undefined) return;
-      intent = this.instance.resistorIntent(this.highRailPin.name, resistanceOhms);
-    }
+    const resCode =
+      Math.min(0x3fff_ffff, Math.max(1, Math.round(resistanceOhms * 1000))) & 0x3fff_ffff;
+    const intent = this.resolveCachedIntent(level, resCode, resistanceOhms);
+    if (intent === undefined) return;
     if (this.views !== undefined && binding.arenaOffset >= 0) {
       binding.lastSyncedDriveCode =
         this.views.i32[(binding.arenaOffset + PIN_DRIVE_CODE_OFF) >>> 2]!;
     }
     this.instance.writeIntent(binding.name, intent);
+    binding.lastSyncedIntent = binding.pin.intent;
+  }
+
+  handlePinWriteFromArena(
+    pinIdx: number,
+    level: number,
+    resistanceOhms: number,
+    insnTime: number,
+    core: CpuCoreImpl | undefined,
+  ): 'fused-clean' | 'need-boundary' {
+    const binding = this.pinBindings[pinIdx];
+    if (binding === undefined) return 'fused-clean';
+
+    // Coalesce any deferred digital bus pins (e.g. D0..D15) before evaluating this edge.
+    this.flushDeferredArenaPins();
+
+    const host = this.board as unknown as CpuBridgeBoardHost;
+    const resCode =
+      Math.min(0x3fff_ffff, Math.max(1, Math.round(resistanceOhms * 1000))) & 0x3fff_ffff;
+    const normLvl = level < 0 ? -1 : level !== 0 ? 1 : 0;
+    const driveCode = normLvl < 0 ? -1 : (normLvl << 30) | resCode;
+
+    if (
+      host.cpuCores.length !== 1 ||
+      !host.boardFusion ||
+      host.execution !== 'throughput' ||
+      Object.hasOwn(this.instance, 'writeIntent')
+    ) {
+      this.flushWasmBridge(true);
+      this.applyPinDriveFromArena(pinIdx, level, resistanceOhms);
+      return this.board.boundaryIsClean() ? 'fused-clean' : 'need-boundary';
+    }
+
+    const intent = this.resolveCachedIntent(normLvl, resCode, resistanceOhms);
+    if (intent === undefined) return 'fused-clean';
+
+    const eSlot = binding.electricalSlot;
+    const switched = host.switchedNetBySlot[eSlot];
+    const bank = host.digitalNetBank;
+    const bridge = this.ensureWasmBridge();
+
+    // Path 1: WasmSwitchedBridge direct Wasm-to-Wasm pin edge + reaction execution.
+    if (bridge !== undefined) {
+      const prevBridgeProf =
+        host.profiler !== undefined ? host.profiler.enter(ProfilerBucket.ElectricalSwitched) : -1;
+      try {
+        if (bridge.syncIn(this.bridgeFrame, this)) {
+          const handle = this.lookupLearnedHandle(pinIdx, driveCode);
+          if (handle >= 0) {
+            const rc = bridge.writePinWasm(pinIdx, handle, 1);
+            if (rc === 0) {
+              this.wasmBridgeDirty = true;
+              binding.lastSyncedDriveCode = driveCode;
+              binding.lastSyncedIntent = intent;
+              if (bank !== undefined && switched !== undefined) {
+                const lvlCode = bridge.readPinLevel?.(pinIdx) ?? -1;
+                if (lvlCode >= 0 && bank.eligible[switched.netIdx] === 1) {
+                  bank.setNetCode(switched.netIdx, lvlCode as 0 | 1 | 2);
+                }
+              }
+              this.refreshPromotedPinLevels();
+              return 'fused-clean';
+            }
+            if (rc === 1) {
+              this.wasmBridgeDirty = true;
+              binding.lastSyncedDriveCode = driveCode;
+              binding.lastSyncedIntent = intent;
+              const sRc = bridge.settleFusedWasm(insnTime);
+              if (bank !== undefined && switched !== undefined) {
+                const lvlCode = bridge.readPinLevel?.(pinIdx) ?? -1;
+                if (lvlCode >= 0 && bank.eligible[switched.netIdx] === 1) {
+                  bank.setNetCode(switched.netIdx, lvlCode as 0 | 1 | 2);
+                }
+              }
+              if (sRc === 0) {
+                this.refreshPromotedPinLevels();
+                return 'fused-clean';
+              }
+              this.flushWasmBridge(true);
+              if (sRc === -1) {
+                const err = bridge.takePendingError();
+                if (err.hasError) throw err.error;
+              }
+              if (sRc === 1 && this.bridgeFrame.fusedPending) {
+                this.bridgeFrame.fusedPending = false;
+                const prevNextEvent = this.board.events.nextTime;
+                const settled = host.settleFusedSwitched(insnTime, this.instance);
+                if (
+                  settled &&
+                  this.board.boundaryIsClean() &&
+                  this.board.events.nextTime >= prevNextEvent &&
+                  (core === undefined || (core.attentionMask & ~INTERNAL_ATTENTION_MASK) === 0)
+                ) {
+                  this.refreshPromotedPinLevels();
+                  return 'fused-clean';
+                }
+              }
+              return 'need-boundary';
+            }
+          }
+          // rc === 2 (declined or unlearned handle): flush any dirty bridge state before JS fallback.
+          this.flushWasmBridge(true);
+        }
+      } finally {
+        if (host.profiler !== undefined) host.profiler.leave(prevBridgeProf);
+      }
+    }
+
+    // Path 2: SwitchedNet / DigitalNetBank / Synchronous Fused Reaction in JS + bridge handle learning.
+    if (this.views !== undefined && binding.arenaOffset >= 0) {
+      binding.lastSyncedDriveCode = driveCode;
+      binding.lastSyncedIntent = intent;
+    }
+
+    if (
+      switched !== undefined &&
+      switched.active &&
+      !switched.cyclic &&
+      !switched.pending &&
+      !switched.fusedPending &&
+      !host.hasParkedOscillators &&
+      host.constantPinSwitchedNets[eSlot] === undefined
+    ) {
+      const prevElecProf =
+        host.profiler !== undefined ? host.profiler.enter(ProfilerBucket.ElectricalSwitched) : -1;
+      try {
+        if (switched.directSync === undefined && !host.hasSwitchedObservers(switched)) {
+          if (bank !== undefined && bank.eligible[switched.netIdx] === 1) {
+            const res = bank.applyPinDrive(
+              eSlot,
+              normLvl,
+              this.railVoltageForLevel(normLvl),
+              resistanceOhms,
+              intent,
+              false,
+            );
+            if (res >= 0) {
+              if (res === 1) host.versionEpochBox[0]!++;
+              host.noteSwitchedSolve();
+              if (bridge !== undefined) this.learnHandleInBridge(bridge, pinIdx, driveCode, intent);
+              this.refreshPromotedPinLevels();
+              return 'fused-clean';
+            }
+          }
+          binding.pin.intent = intent;
+          if (host.settleSwitchedNetInPlace(switched)) {
+            if (bridge !== undefined) this.learnHandleInBridge(bridge, pinIdx, driveCode, intent);
+            this.refreshPromotedPinLevels();
+            return 'fused-clean';
+          }
+        } else if (switched.directSync !== undefined && this.board.boundaryIsClean()) {
+          binding.pin.intent = intent;
+          const skipRes = host.trySkipSingleWriteFusedEdge(switched, binding.pin, intent);
+          if (skipRes === 1) {
+            if (bridge !== undefined) this.learnHandleInBridge(bridge, pinIdx, driveCode, intent);
+            this.refreshPromotedPinLevels();
+            return 'fused-clean';
+          }
+          if (skipRes === 2 || host.stageFusedSwitched(switched)) {
+            const prevNextEvent = this.board.events.nextTime;
+            const settled = host.settleFusedSwitched(insnTime, this.instance);
+            if (bridge !== undefined) this.learnHandleInBridge(bridge, pinIdx, driveCode, intent);
+            if (
+              settled &&
+              this.board.boundaryIsClean() &&
+              this.board.events.nextTime >= prevNextEvent &&
+              (core === undefined || (core.attentionMask & ~INTERNAL_ATTENTION_MASK) === 0)
+            ) {
+              this.refreshPromotedPinLevels();
+              return 'fused-clean';
+            }
+            return 'need-boundary';
+          }
+        }
+      } finally {
+        if (host.profiler !== undefined) host.profiler.leave(prevElecProf);
+      }
+    }
+
+    // Path 3: Generic residual / observer / fallback path.
+    this.instance.writeIntent(binding.name, intent);
+    return this.board.boundaryIsClean() ? 'fused-clean' : 'need-boundary';
   }
 
   ensurePinsPromoted(pinIndices: readonly number[]): void {
+    let promotedNew = false;
     for (const idx of pinIndices) {
       if (!this.promotedPinSet.has(idx)) {
+        if (!promotedNew) {
+          this.flushDeferredArenaPins();
+          promotedNew = true;
+        }
         this.promotedPinSet.add(idx);
         this.promotedPinIndices.push(idx);
       }
@@ -2328,16 +3006,30 @@ export class CpuInstanceRuntime {
       if (this.board.deadElectricalSlots[binding.electricalSlot] !== 0) {
         this.board.promoteDeadPin(binding.electricalSlot);
         this.lastSyncedPinEpoch = -1;
+        this.lastSyncedStructEpoch = -1;
       }
+    }
+    if (promotedNew) {
+      this.lastSyncedPinEpoch = -1;
+      this.lastSyncedStructEpoch = -1;
     }
   }
 
   resetPinSyncEpoch(): void {
     this.lastSyncedPinEpoch = -1;
+    this.lastSyncedStructEpoch = -1;
   }
 
   syncPinsBeforeBurst(readsPins: readonly number[] = []): void {
     if (this.views === undefined || this.pinBindings.length === 0) return;
+    if (
+      this.wasmBridge === undefined &&
+      !this.wasmBridgeChecked &&
+      this.board.phase === 'execute'
+    ) {
+      this.ensureWasmBridge();
+      this.lastSyncedStructEpoch = -1;
+    }
     for (const idx of readsPins) {
       const b = this.pinBindings[idx];
       if (
@@ -2348,38 +3040,225 @@ export class CpuInstanceRuntime {
         this.board.ensurePinFresh(b.electricalSlot);
       }
     }
+    const host = this.board as unknown as CpuBridgeBoardHost;
     const epoch = this.board.resourceEpoch;
-    if (epoch === this.lastSyncedPinEpoch) return;
+    const structEpoch = host.bridgeStructuralEpoch;
+    const hasParked = this.board.hasParkedOscillators;
+    const structChanged =
+      structEpoch !== this.lastSyncedStructEpoch ||
+      hasParked !== this.lastHasParked ||
+      this.lastSyncedPinEpoch === -1;
+
+    if (!structChanged) {
+      if (epoch === this.lastSyncedPinEpoch) return;
+      this.lastSyncedPinEpoch = epoch;
+      this.refreshPromotedPinLevels();
+      return;
+    }
+
+    this.flushDeferredArenaPins();
+    this.lastSyncedStructEpoch = structEpoch;
+    this.lastHasParked = hasParked;
     this.lastSyncedPinEpoch = epoch;
+
+    const highConst =
+      this.highRailPin === undefined ||
+      this.board.constantPinSamples[this.board.electricalSlot(this.highRailPin)] !== undefined;
+    const lowConst =
+      this.lowRailPin === undefined ||
+      this.board.constantPinSamples[this.board.electricalSlot(this.lowRailPin)] !== undefined;
+    const canDeferDigital =
+      host.boardFusion &&
+      host.execution === 'throughput' &&
+      host.cpuCores.length === 1 &&
+      !hasParked &&
+      highConst &&
+      lowConst &&
+      !Object.hasOwn(this.instance, 'writeIntent') &&
+      !this.cores.some((c) => c.debugState.active);
+
     const views = this.views;
+    const deferIndices: number[] = [];
     for (const b of this.pinBindings) {
       const eSlot = b.electricalSlot;
-      const connected = this.board.deadElectricalSlots[eSlot] === 0 ? 0x8000_0000 : 0;
+      const isDead = this.board.deadElectricalSlots[eSlot] !== 0;
+      let defer = isDead;
+      if (!isDead && canDeferDigital && !this.promotedPinSet.has(b.index)) {
+        const switched = host.switchedNetBySlot[eSlot];
+        if (
+          switched !== undefined &&
+          switched.active &&
+          !switched.cyclic &&
+          !switched.pending &&
+          !switched.fusedPending &&
+          switched.directSync === undefined &&
+          host.constantPinSwitchedNets[eSlot] === undefined &&
+          !host.hasSwitchedObservers(switched)
+        ) {
+          defer = true;
+        }
+      }
+      this.deferrablePinMask[b.index] = defer ? 1 : 0;
+      if (defer) deferIndices.push(b.index);
+      const connected = defer ? 0 : 0x8000_0000;
       const lvl = b.pin.sample.level;
       const lvlCode = lvl === 'low' ? 0 : lvl === 'high' ? 1 : 2;
       views.i32[(b.arenaOffset + PIN_CONNECTED_AND_LEVEL_OFF) >>> 2] = connected | lvlCode | 0;
     }
+    this.deferrablePinIndices = deferIndices;
+  }
+
+  flushDeferredArenaPins(): void {
+    if (this.views === undefined || this.deferrablePinIndices.length === 0) return;
+    const views = this.views;
+    let anyDirty = false;
+    for (let c = 0; c < this.cores.length; c++) {
+      const off32 = (this.cores[c]!.ccbOffset + CCB_DEFERRED_PIN_DIRTY_OFF) >>> 2;
+      if (views.u32[off32]! !== 0) {
+        views.u32[off32] = 0;
+        anyDirty = true;
+      }
+    }
+    if (!anyDirty) return;
+    const host = this.board as unknown as CpuBridgeBoardHost;
+    const bank = host.digitalNetBank;
+    const bridge = this.wasmBridge;
+    const prof = host.profiler;
+    const prevBucket = prof !== undefined ? prof.enter(ProfilerBucket.ElectricalSwitched) : -1;
+    try {
+      const indices = this.deferrablePinIndices;
+      let batchCount = 0;
+      let bridgeSynced = false;
+      let bridgeOk = bridge !== undefined;
+
+      for (let i = 0; i < indices.length; i++) {
+        const pinIdx = indices[i]!;
+        const b = this.pinBindings[pinIdx]!;
+        const code = views.i32[(b.arenaOffset + PIN_DRIVE_CODE_OFF) >>> 2]!;
+        if (code === -2 || code === b.lastSyncedDriveCode) continue;
+        b.lastSyncedDriveCode = code;
+
+        const lvl = code === -1 ? -1 : (code >>> 30) & 1;
+        const resCode = code === -1 ? 0 : code & 0x3fff_ffff;
+        const resistance = resCode > 0 ? resCode / 1000 : 25;
+        const intent = this.resolveCachedIntent(lvl, resCode, resistance);
+        if (intent === undefined) continue;
+        b.lastSyncedIntent = intent;
+
+        if (this.board.deadElectricalSlots[b.electricalSlot] !== 0) {
+          this.instance.writeIntent(b.name, intent);
+          continue;
+        }
+
+        if (bridgeOk && bridge !== undefined) {
+          const handle = this.lookupLearnedHandle(pinIdx, code);
+          if (handle >= 0) {
+            if (!bridgeSynced) {
+              bridgeSynced = true;
+              bridgeOk = bridge.syncIn(this.bridgeFrame, this);
+            }
+            if (bridgeOk) {
+              const rc = bridge.writePinWasm(pinIdx, handle, 1);
+              if (rc === 0) {
+                this.wasmBridgeDirty = true;
+                if (bank !== undefined) {
+                  const switched = host.switchedNetBySlot[b.electricalSlot];
+                  const bLvl = bridge.readPinLevel?.(pinIdx) ?? -1;
+                  if (switched !== undefined && bLvl >= 0 && bank.eligible[switched.netIdx] === 1) {
+                    bank.setNetCode(switched.netIdx, bLvl as 0 | 1 | 2);
+                  }
+                }
+                continue;
+              }
+            }
+          }
+        }
+
+        const idx = batchCount++;
+        this.batchPinIndices[idx] = pinIdx;
+        this.batchSlots[idx] = b.electricalSlot;
+        this.batchLevels[idx] = lvl;
+        this.batchRailVs[idx] = this.railVoltageForLevel(lvl);
+        this.batchResistances[idx] = resistance;
+        this.batchIntents[idx] = intent;
+      }
+
+      if (batchCount > 0) {
+        if (bridge !== undefined && this.wasmBridgeDirty) {
+          this.flushWasmBridge(true);
+        }
+        let fallbackCount = batchCount;
+        if (bank !== undefined) {
+          fallbackCount = bank.commitCoalescedBatch(
+            this.batchSlots,
+            this.batchLevels,
+            this.batchRailVs,
+            this.batchResistances,
+            this.batchIntents,
+            batchCount,
+            host.versionEpochBox,
+            host.fusionPlan,
+            this.batchFallbackIdx,
+            (res) => this.board.wakeParkedResource(res),
+          );
+          if (bridge !== undefined) {
+            let fCursor = 0;
+            for (let i = 0; i < batchCount; i++) {
+              if (fCursor < fallbackCount && this.batchFallbackIdx[fCursor] === i) {
+                fCursor++;
+                continue;
+              }
+              const pinIdx = this.batchPinIndices[i]!;
+              const b = this.pinBindings[pinIdx]!;
+              this.learnHandleInBridge(
+                bridge,
+                pinIdx,
+                b.lastSyncedDriveCode,
+                this.batchIntents[i]!,
+              );
+            }
+          }
+        } else {
+          for (let i = 0; i < batchCount; i++) this.batchFallbackIdx[i] = i;
+        }
+        for (let k = 0; k < fallbackCount; k++) {
+          const i = this.batchFallbackIdx[k]!;
+          const pinIdx = this.batchPinIndices[i]!;
+          const b = this.pinBindings[pinIdx]!;
+          const intent = this.batchIntents[i]!;
+          const switched = host.switchedNetBySlot[b.electricalSlot];
+          if (
+            switched !== undefined &&
+            switched.active &&
+            !switched.cyclic &&
+            !switched.pending &&
+            !switched.fusedPending &&
+            switched.directSync === undefined &&
+            !host.hasParkedOscillators &&
+            host.constantPinSwitchedNets[b.electricalSlot] === undefined &&
+            !host.hasSwitchedObservers(switched)
+          ) {
+            b.pin.intent = intent;
+            if (host.settleSwitchedNetInPlace(switched)) {
+              if (bridge !== undefined) {
+                this.learnHandleInBridge(bridge, pinIdx, b.lastSyncedDriveCode, intent);
+              }
+              continue;
+            }
+          }
+          this.instance.writeIntent(b.name, intent);
+          if (bridge !== undefined && switched?.active) {
+            this.learnHandleInBridge(bridge, pinIdx, b.lastSyncedDriveCode, intent);
+          }
+        }
+      }
+    } finally {
+      if (prof !== undefined) prof.leave(prevBucket);
+    }
   }
 
   flushDeferredDeadArenaPins(): void {
-    if (this.views === undefined) return;
-    for (const b of this.pinBindings) {
-      const code = this.views.i32[(b.arenaOffset + PIN_DRIVE_CODE_OFF) >>> 2]!;
-      if (code === -2 || code === b.lastSyncedDriveCode) continue;
-      b.lastSyncedDriveCode = code;
-      if (this.board.deadElectricalSlots[b.electricalSlot] === 0) continue;
-      if (code === -1) {
-        this.instance.writeIntent(b.name, []);
-      } else {
-        const lvl = (code >>> 30) & 1;
-        const resCode = code & 0x3fff_ffff;
-        const resistance = resCode > 0 ? resCode / 1000 : 25;
-        const rail = lvl === 0 ? this.lowRailPin : this.highRailPin;
-        if (rail !== undefined) {
-          this.instance.writeIntent(b.name, this.instance.resistorIntent(rail.name, resistance));
-        }
-      }
-    }
+    this.flushDeferredArenaPins();
   }
 
   boardCanExposeCpuTime(activeCore: CpuCoreImpl, candidateTime: number): boolean {
@@ -2529,6 +3408,17 @@ export function runCpuCoresThroughput(
     }
     const interCoreQuantum = Math.min(board.cpuQuantum, Math.max(minCyclePs * 16, 100_000));
     let sliceHorizon = Math.min(hardLimit, board.time + interCoreQuantum);
+    if (SCRATCH_READY.length < SCRATCH_RUNNABLE.length) {
+      // One or more runnable peers are already ahead of board.time (e.g. a 1-cycle overshoot).
+      // Clamp sliceHorizon to the earliest leading peer so lagging cores catch up instead of
+      // sprinting a full interCoreQuantum past a leading peer and reading stale shared memory.
+      for (let i = 0; i < SCRATCH_RUNNABLE.length; i++) {
+        const c = SCRATCH_RUNNABLE[i]!;
+        if (c.localTimePs > board.time && c.localTimePs < sliceHorizon) {
+          sliceHorizon = c.localTimePs;
+        }
+      }
+    }
     let hadAnyExternal = false;
 
     for (let i = 0; i < SCRATCH_READY.length; i++) {
@@ -2544,11 +3434,13 @@ export function runCpuCoresThroughput(
       }
     }
 
-    // Advance monotonic board.time to min(localTimePs) among active cores still behind sliceHorizon
+    // Advance monotonic board.time to min(localTimePs) among active runnable cores still behind sliceHorizon
     let minTime = sliceHorizon;
-    for (let i = 0; i < SCRATCH_READY.length; i++) {
-      const c = SCRATCH_READY[i]!;
-      if (c.active && c.localTimePs < minTime) minTime = c.localTimePs;
+    for (let i = 0; i < SCRATCH_RUNNABLE.length; i++) {
+      const c = SCRATCH_RUNNABLE[i]!;
+      if (c.active && c.runState === 'run' && !c.debugState.halted && c.localTimePs < minTime) {
+        minTime = c.localTimePs;
+      }
     }
     const clampedTime = Math.min(end, Math.max(board.time, minTime));
     if (clampedTime > board.time) {

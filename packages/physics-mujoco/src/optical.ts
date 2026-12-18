@@ -186,12 +186,23 @@ export function sampleRasterTextureInto(
   const b1 = b01 + (b11 - b01) * tx;
   const b = clampUnit(b0 + (b1 - b0) * ty);
 
-  const a00 = (data[i00 + 3] ?? 0) * inv255;
-  const a10 = (data[i10 + 3] ?? 0) * inv255;
-  const a01 = (data[i01 + 3] ?? 0) * inv255;
-  const a11 = (data[i11 + 3] ?? 0) * inv255;
-  const a0 = a00 + (a10 - a00) * tx;
-  const a1 = a01 + (a11 - a01) * tx;
+  const a00 = data[i00 + 3] ?? 0;
+  const a10 = data[i10 + 3] ?? 0;
+  const a01 = data[i01 + 3] ?? 0;
+  const a11 = data[i11 + 3] ?? 0;
+  if ((a00 & a10 & a01 & a11) === 255) {
+    outRgb[0] = r;
+    outRgb[1] = g;
+    outRgb[2] = b;
+    return;
+  }
+
+  const fa00 = a00 * inv255;
+  const fa10 = a10 * inv255;
+  const fa01 = a01 * inv255;
+  const fa11 = a11 * inv255;
+  const a0 = fa00 + (fa10 - fa00) * tx;
+  const a1 = fa01 + (fa11 - fa01) * tx;
   const a = clampUnit(a0 + (a1 - a0) * ty);
 
   if (a < 1) {
@@ -264,8 +275,20 @@ export interface CompiledSceneTapeSegment {
   readonly lenSq: number;
 }
 
+export interface CompiledTapeGrid2D {
+  readonly minX: number;
+  readonly minZ: number;
+  readonly invCellX: number;
+  readonly invCellZ: number;
+  readonly nx: number;
+  readonly nz: number;
+  readonly cellOffsets: Int32Array;
+  readonly cellSegIndices: Int32Array;
+}
+
 export interface CompiledSceneTape {
   readonly segments: readonly CompiledSceneTapeSegment[];
+  readonly grid?: CompiledTapeGrid2D;
   readonly halfWidthMm: number;
   readonly minX: number;
   readonly maxX: number;
@@ -275,6 +298,200 @@ export interface CompiledSceneTape {
   readonly maxZ: number;
   readonly color: readonly [number, number, number];
   readonly reflectance: number;
+}
+
+function distSqPointToSegment2D(
+  px: number,
+  pz: number,
+  ax: number,
+  az: number,
+  dx: number,
+  dz: number,
+  len2Sq: number,
+): number {
+  let t = 0;
+  if (len2Sq > 1e-6) {
+    t = ((px - ax) * dx + (pz - az) * dz) / len2Sq;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+  }
+  const ex = px - (ax + t * dx);
+  const ez = pz - (az + t * dz);
+  return ex * ex + ez * ez;
+}
+
+function buildTapeGrid2D(
+  segments: readonly CompiledSceneTapeSegment[],
+  minX: number,
+  maxX: number,
+  minZ: number,
+  maxZ: number,
+  halfWidthMm: number,
+): CompiledTapeGrid2D {
+  const spanX = Math.max(1e-3, maxX - minX);
+  const spanZ = Math.max(1e-3, maxZ - minZ);
+  const targetCells = Math.min(2048, Math.max(16, segments.length * 4));
+  const cellSize = Math.max(halfWidthMm * 2, Math.sqrt((spanX * spanZ) / targetCells), 1);
+  const nx = Math.max(1, Math.min(64, Math.ceil(spanX / cellSize)));
+  const nz = Math.max(1, Math.min(64, Math.ceil(spanZ / cellSize)));
+  const cellW = spanX / nx;
+  const cellH = spanZ / nz;
+  const invCellX = nx / spanX;
+  const invCellZ = nz / spanZ;
+  const pad = halfWidthMm + Math.hypot(cellW * 0.5, cellH * 0.5) + 1e-3;
+  const padSq = pad * pad;
+
+  const cellCount = nx * nz;
+  const counts = new Int32Array(cellCount);
+
+  for (let si = 0; si < segments.length; si += 1) {
+    const seg = segments[si]!;
+    const sMinX = Math.min(seg.ax, seg.bx) - halfWidthMm - 1e-6;
+    const sMaxX = Math.max(seg.ax, seg.bx) + halfWidthMm + 1e-6;
+    const sMinZ = Math.min(seg.az, seg.bz) - halfWidthMm - 1e-6;
+    const sMaxZ = Math.max(seg.az, seg.bz) + halfWidthMm + 1e-6;
+
+    let ix0 = Math.floor((sMinX - minX) * invCellX);
+    let ix1 = Math.floor((sMaxX - minX) * invCellX);
+    let iz0 = Math.floor((sMinZ - minZ) * invCellZ);
+    let iz1 = Math.floor((sMaxZ - minZ) * invCellZ);
+    if (ix0 < 0) ix0 = 0;
+    if (ix1 >= nx) ix1 = nx - 1;
+    if (iz0 < 0) iz0 = 0;
+    if (iz1 >= nz) iz1 = nz - 1;
+
+    const dx2 = seg.bx - seg.ax;
+    const dz2 = seg.bz - seg.az;
+    const len2Sq = dx2 * dx2 + dz2 * dz2;
+
+    for (let iz = iz0; iz <= iz1; iz += 1) {
+      const cz = minZ + (iz + 0.5) * cellH;
+      const row = iz * nx;
+      for (let ix = ix0; ix <= ix1; ix += 1) {
+        const cx = minX + (ix + 0.5) * cellW;
+        if (distSqPointToSegment2D(cx, cz, seg.ax, seg.az, dx2, dz2, len2Sq) <= padSq) {
+          counts[row + ix] = counts[row + ix]! + 1;
+        }
+      }
+    }
+  }
+
+  const cellOffsets = new Int32Array(cellCount + 1);
+  for (let i = 0; i < cellCount; i += 1) {
+    cellOffsets[i + 1] = cellOffsets[i]! + counts[i]!;
+  }
+  const cellSegIndices = new Int32Array(cellOffsets[cellCount]!);
+  const cursor = new Int32Array(cellCount);
+  cursor.set(cellOffsets.subarray(0, cellCount));
+
+  for (let si = 0; si < segments.length; si += 1) {
+    const seg = segments[si]!;
+    const sMinX = Math.min(seg.ax, seg.bx) - halfWidthMm - 1e-6;
+    const sMaxX = Math.max(seg.ax, seg.bx) + halfWidthMm + 1e-6;
+    const sMinZ = Math.min(seg.az, seg.bz) - halfWidthMm - 1e-6;
+    const sMaxZ = Math.max(seg.az, seg.bz) + halfWidthMm + 1e-6;
+
+    let ix0 = Math.floor((sMinX - minX) * invCellX);
+    let ix1 = Math.floor((sMaxX - minX) * invCellX);
+    let iz0 = Math.floor((sMinZ - minZ) * invCellZ);
+    let iz1 = Math.floor((sMaxZ - minZ) * invCellZ);
+    if (ix0 < 0) ix0 = 0;
+    if (ix1 >= nx) ix1 = nx - 1;
+    if (iz0 < 0) iz0 = 0;
+    if (iz1 >= nz) iz1 = nz - 1;
+
+    const dx2 = seg.bx - seg.ax;
+    const dz2 = seg.bz - seg.az;
+    const len2Sq = dx2 * dx2 + dz2 * dz2;
+
+    for (let iz = iz0; iz <= iz1; iz += 1) {
+      const cz = minZ + (iz + 0.5) * cellH;
+      const row = iz * nx;
+      for (let ix = ix0; ix <= ix1; ix += 1) {
+        const cx = minX + (ix + 0.5) * cellW;
+        if (distSqPointToSegment2D(cx, cz, seg.ax, seg.az, dx2, dz2, len2Sq) <= padSq) {
+          const cell = row + ix;
+          const pos = cursor[cell]!;
+          cellSegIndices[pos] = si;
+          cursor[cell] = pos + 1;
+        }
+      }
+    }
+  }
+
+  return { minX, minZ, invCellX, invCellZ, nx, nz, cellOffsets, cellSegIndices };
+}
+
+function matchTapeSegmentsLinear(
+  segs: readonly CompiledSceneTapeSegment[],
+  xMm: number,
+  yMm: number,
+  zMm: number,
+  maxDistSq: number,
+): boolean {
+  for (let si = 0; si < segs.length; si += 1) {
+    const seg = segs[si]!;
+    const dx = seg.bx - seg.ax;
+    const dy = seg.by - seg.ay;
+    const dz = seg.bz - seg.az;
+    let t = 0;
+    if (seg.lenSq > 1e-6) {
+      t = ((xMm - seg.ax) * dx + (yMm - seg.ay) * dy + (zMm - seg.az) * dz) / seg.lenSq;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+    }
+    const cx = seg.ax + t * dx;
+    const cy = seg.ay + t * dy;
+    const cz = seg.az + t * dz;
+    if (Math.abs(yMm - cy) > 12) continue;
+    const dxH = xMm - cx;
+    const dzH = zMm - cz;
+    if (dxH * dxH + dzH * dzH <= maxDistSq) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function pointHitsTape(tape: CompiledSceneTape, xMm: number, yMm: number, zMm: number): boolean {
+  const maxDistSq = tape.halfWidthMm * tape.halfWidthMm;
+  const segs = tape.segments;
+  const grid = tape.grid;
+  if (grid === undefined) {
+    return matchTapeSegmentsLinear(segs, xMm, yMm, zMm, maxDistSq);
+  }
+  let ix = Math.floor((xMm - grid.minX) * grid.invCellX);
+  let iz = Math.floor((zMm - grid.minZ) * grid.invCellZ);
+  if (ix < 0) ix = 0;
+  else if (ix >= grid.nx) ix = grid.nx - 1;
+  if (iz < 0) iz = 0;
+  else if (iz >= grid.nz) iz = grid.nz - 1;
+  const cell = iz * grid.nx + ix;
+  const start = grid.cellOffsets[cell]!;
+  const end = grid.cellOffsets[cell + 1]!;
+  const indices = grid.cellSegIndices;
+  for (let k = start; k < end; k += 1) {
+    const seg = segs[indices[k]!]!;
+    const dx = seg.bx - seg.ax;
+    const dy = seg.by - seg.ay;
+    const dz = seg.bz - seg.az;
+    let t = 0;
+    if (seg.lenSq > 1e-6) {
+      t = ((xMm - seg.ax) * dx + (yMm - seg.ay) * dy + (zMm - seg.az) * dz) / seg.lenSq;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+    }
+    const cx = seg.ax + t * dx;
+    const cy = seg.ay + t * dy;
+    const cz = seg.az + t * dz;
+    if (Math.abs(yMm - cy) > 12) continue;
+    const dxH = xMm - cx;
+    const dzH = zMm - cz;
+    if (dxH * dxH + dzH * dzH <= maxDistSq) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function compileSceneTapes(
@@ -313,15 +530,24 @@ export function compileSceneTapes(
       maxZ = Math.max(maxZ, a[2], b[2]);
     }
     if (segments.length === 0) continue;
+    const tapeMinX = minX - halfWidthMm;
+    const tapeMaxX = maxX + halfWidthMm;
+    const tapeMinZ = minZ - halfWidthMm;
+    const tapeMaxZ = maxZ + halfWidthMm;
+    const grid =
+      segments.length > 4
+        ? buildTapeGrid2D(segments, tapeMinX, tapeMaxX, tapeMinZ, tapeMaxZ, halfWidthMm)
+        : undefined;
     compiled.push({
       segments,
+      ...(grid === undefined ? {} : { grid }),
       halfWidthMm,
-      minX: minX - halfWidthMm,
-      maxX: maxX + halfWidthMm,
+      minX: tapeMinX,
+      maxX: tapeMaxX,
       minY: minY - 12,
       maxY: maxY + 12,
-      minZ: minZ - halfWidthMm,
-      maxZ: maxZ + halfWidthMm,
+      minZ: tapeMinZ,
+      maxZ: tapeMaxZ,
       color,
       reflectance,
     });
@@ -347,29 +573,8 @@ export function sampleSceneTapes(
     ) {
       continue;
     }
-    const maxDistSq = tape.halfWidthMm * tape.halfWidthMm;
-    for (const seg of tape.segments) {
-      const dx = seg.bx - seg.ax;
-      const dy = seg.by - seg.ay;
-      const dz = seg.bz - seg.az;
-      const t =
-        seg.lenSq > 1e-6
-          ? Math.min(
-              1,
-              Math.max(
-                0,
-                ((xMm - seg.ax) * dx + (yMm - seg.ay) * dy + (zMm - seg.az) * dz) / seg.lenSq,
-              ),
-            )
-          : 0;
-      const cx = seg.ax + t * dx;
-      const cy = seg.ay + t * dy;
-      const cz = seg.az + t * dz;
-      if (Math.abs(yMm - cy) > 12) continue;
-      const horizSq = (xMm - cx) * (xMm - cx) + (zMm - cz) * (zMm - cz);
-      if (horizSq <= maxDistSq) {
-        return { reflectance: tape.reflectance, color: tape.color };
-      }
+    if (pointHitsTape(tape, xMm, yMm, zMm)) {
+      return { reflectance: tape.reflectance, color: tape.color };
     }
   }
   return undefined;
@@ -395,31 +600,11 @@ export function sampleSceneTapesInto(
     ) {
       continue;
     }
-    const maxDistSq = tape.halfWidthMm * tape.halfWidthMm;
-    const segs = tape.segments;
-    for (let si = 0; si < segs.length; si += 1) {
-      const seg = segs[si]!;
-      const dx = seg.bx - seg.ax;
-      const dy = seg.by - seg.ay;
-      const dz = seg.bz - seg.az;
-      let t = 0;
-      if (seg.lenSq > 1e-6) {
-        t = ((xMm - seg.ax) * dx + (yMm - seg.ay) * dy + (zMm - seg.az) * dz) / seg.lenSq;
-        if (t < 0) t = 0;
-        else if (t > 1) t = 1;
-      }
-      const cx = seg.ax + t * dx;
-      const cy = seg.ay + t * dy;
-      const cz = seg.az + t * dz;
-      if (Math.abs(yMm - cy) > 12) continue;
-      const dxH = xMm - cx;
-      const dzH = zMm - cz;
-      if (dxH * dxH + dzH * dzH <= maxDistSq) {
-        outRgb[0] = tape.color[0];
-        outRgb[1] = tape.color[1];
-        outRgb[2] = tape.color[2];
-        return true;
-      }
+    if (pointHitsTape(tape, xMm, yMm, zMm)) {
+      outRgb[0] = tape.color[0];
+      outRgb[1] = tape.color[1];
+      outRgb[2] = tape.color[2];
+      return true;
     }
   }
   return false;

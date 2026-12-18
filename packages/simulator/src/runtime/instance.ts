@@ -1943,17 +1943,20 @@ export class Instance {
     const result: Record<string, unknown> = Object.create(null);
     for (const declaration of this.entry.model.declarations)
       if (declaration.kind === 'memory' && declaration.public)
-        result[declaration.name] = bytesView(this.memory(declaration.name), () => {
-          this.board.assertAlive(this);
-          if (!['idle', 'initialize', 'sync'].includes(this.board.phase))
-            throw this.board.error(
-              'INVALID_CALL_STATE',
-              'Memory cannot be borrowed in this phase',
-              this,
-            );
-          if (this.board.phase === 'initialize' && this.board.current !== this)
-            throw this.board.error('INVALID_CALL_STATE', 'Another factory is initializing', this);
-        });
+        result[declaration.name] = bytesView(
+          () => this.memory(declaration.name),
+          () => {
+            this.board.assertAlive(this);
+            if (!['idle', 'initialize', 'sync'].includes(this.board.phase))
+              throw this.board.error(
+                'INVALID_CALL_STATE',
+                'Memory cannot be borrowed in this phase',
+                this,
+              );
+            if (this.board.phase === 'initialize' && this.board.current !== this)
+              throw this.board.error('INVALID_CALL_STATE', 'Another factory is initializing', this);
+          },
+        );
     return Object.freeze(result);
   }
   send(

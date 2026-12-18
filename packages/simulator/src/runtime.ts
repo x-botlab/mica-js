@@ -54,6 +54,14 @@ import {
   type ReactionEdgeGuard,
   type SwitchedNet,
 } from './runtime/board-fusion';
+import { DigitalNetBank } from './runtime/digital-net-bank';
+import {
+  createDisabledProfilerReport,
+  ProfilerBucket,
+  RUNTIME_PROFILER_PROBE,
+  RuntimeProfiler,
+  runtimeProfilerOptInEnabled,
+} from './runtime/profiler';
 import {
   isCpuOwnerEvent,
   nextRunnableCpuCoreTime,
@@ -102,6 +110,7 @@ import {
 } from './types';
 
 const OBSERVATION_PROBE = Symbol.for('mica-js.simulator/observations');
+const DIGITAL_NET_BANK_PROBE = Symbol.for('mica-js.simulator/digital-net-bank');
 const EMPTY_BRANCHES: readonly ResistorBranch[] = Object.freeze([]);
 const PROCESS_PROBE = Symbol.for('mica-js.simulator/processes');
 const CHECKPOINT_PROBE = Symbol.for('mica-js.simulator/checkpoints');
@@ -283,6 +292,8 @@ class BoardRuntime implements Board {
   private inFusedSettle = false;
   bridgeStructuralEpoch = 0;
   readonly fusionPlan!: BoardFusionPlan;
+  readonly digitalNetBank!: DigitalNetBank;
+  readonly profiler: RuntimeProfiler | undefined;
   pinsBySlot: readonly ElectricalPin[] = [];
   private pinIdsBySlot: readonly string[] = [];
   private readonly byId = new Map<string, Instance>();
@@ -394,6 +405,7 @@ class BoardRuntime implements Board {
       ]);
       this.checkpointDiagnostics = checkpointDiagnosticsEnabled();
       this.boundaryStats = this.checkpointDiagnostics ? createBoundaryStats() : undefined;
+      this.profiler = runtimeProfilerOptInEnabled() ? new RuntimeProfiler() : undefined;
       const execution = Object.hasOwn(options, 'execution') ? options.execution : 'throughput';
       if (execution !== 'throughput' && execution !== 'precise')
         throw new TypeError('Invalid execution mode');
@@ -576,6 +588,11 @@ class BoardRuntime implements Board {
       this.constantPinSwitchedNets = this.fusionPlan.constantPinSwitchedNets;
       this.switchedNetBySlot = this.fusionPlan.switchedNetBySlot;
       this.fusionSlotNet = this.fusionPlan.slotNet;
+      this.digitalNetBank = new DigitalNetBank(
+        this.fusionPlan,
+        this.pinsBySlot,
+        this.sampleSlotsBySlot,
+      );
       for (const instance of this.instances) instance.finalizeCpuArena();
       if (fusionEnabled) {
         for (const instance of this.instances)
@@ -609,6 +626,15 @@ class BoardRuntime implements Board {
       });
       Object.defineProperty(this, FUSION_PROBE, {
         value: () => buildFusionReport(this.fusionPlan, this.pinIdsBySlot),
+        enumerable: false,
+      });
+      Object.defineProperty(this, DIGITAL_NET_BANK_PROBE, {
+        value: () => this.digitalNetBank.stats(),
+        enumerable: false,
+      });
+      Object.defineProperty(this, RUNTIME_PROFILER_PROBE, {
+        value: () =>
+          this.profiler !== undefined ? this.profiler.report() : createDisabledProfilerReport(),
         enumerable: false,
       });
     } catch (cause) {
@@ -901,6 +927,8 @@ class BoardRuntime implements Board {
         this.assertCallAllowed(owner);
         if (typeof topic !== 'string') throw new TypeError('Topic must be a string');
         this.dispatchDepth++;
+        const prof = this.profiler;
+        const prevBucket = prof !== undefined ? prof.enter(ProfilerBucket.JsBridge) : -1;
         try {
           const message = Object.freeze({ topic, payload });
           for (const entry of [...this.listeners]) {
@@ -915,6 +943,7 @@ class BoardRuntime implements Board {
             }
           }
         } finally {
+          if (prof !== undefined) prof.leave(prevBucket);
           this.dispatchDepth--;
         }
       },
@@ -1257,137 +1286,143 @@ class BoardRuntime implements Board {
   }
   /** Dynamically promote a statically dead net and its coupled dead closure to live. */
   promoteDeadPin(slot: number): void {
-    if (this.cpuCores.length > 0) {
-      const seenRuntimes = new Set<object>();
-      for (let i = 0; i < this.cpuCores.length; i++) {
-        const rt = this.cpuCores[i]!.runtime;
-        if (!seenRuntimes.has(rt)) {
-          seenRuntimes.add(rt);
-          rt.flushDeferredDeadArenaPins();
-        }
-      }
-      this.commitDeferredDeadWrites();
-    }
-    if (this.parkedPinMask[slot] !== 0) this.oscillatorParking?.wakeForPin(slot, this.time);
-    this.clearPendingFusedFast();
-    if (this.deadElectricalSlots[slot] === 0) return;
-    const { slotNet, netSlots, netKinds, netVoltages, netCoupling } = this.fusionPlan;
-    const netCount = netKinds.length;
-    const startNet = slotNet[slot]!;
-    const queued = new Uint8Array(netCount);
-    const promotedNets: number[] = [];
-    const demoteSet = new Set<number>();
-
-    const enqueue = (netIdx: number): void => {
-      if (
-        queued[netIdx] !== 0 ||
-        netVoltages[netIdx] !== undefined ||
-        netKinds[netIdx] !== 'dead'
-      ) {
-        return;
-      }
-      queued[netIdx] = 1;
-      promotedNets.push(netIdx);
-    };
-
-    const expandFrom = (startIndex: number): void => {
-      for (let head = startIndex; head < promotedNets.length; head++) {
-        const curNet = promotedNets[head]!;
-        const staticNeighbors = netCoupling[curNet]!;
-        for (let i = 0; i < staticNeighbors.length; i++) {
-          enqueue(staticNeighbors[i]!);
-        }
-        const curSlots = netSlots[curNet]!;
-        for (let i = 0; i < curSlots.length; i++) {
-          const pin = this.pinsBySlot[curSlots[i]!];
-          if (pin === undefined) continue;
-          const intent = pin.intent;
-          for (let j = 0; j < intent.length; j++) {
-            const toSlot = this.electricalSlots.get(intent[j]!.to);
-            if (toSlot === undefined) continue;
-            const dstNet = slotNet[toSlot]!;
-            if (dstNet === curNet || netVoltages[dstNet] !== undefined) continue;
-            const kind = netKinds[dstNet];
-            if (kind === 'dead') enqueue(dstNet);
-            else if (kind === 'single-node-switched') demoteSet.add(dstNet);
+    const prof = this.profiler;
+    const prevBucket = prof !== undefined ? prof.enter(ProfilerBucket.ElectricalSwitched) : -1;
+    try {
+      if (this.cpuCores.length > 0) {
+        const seenRuntimes = new Set<object>();
+        for (let i = 0; i < this.cpuCores.length; i++) {
+          const rt = this.cpuCores[i]!.runtime;
+          if (!seenRuntimes.has(rt)) {
+            seenRuntimes.add(rt);
+            rt.flushDeferredDeadArenaPins();
           }
         }
+        this.commitDeferredDeadWrites();
       }
-    };
+      if (this.parkedPinMask[slot] !== 0) this.oscillatorParking?.wakeForPin(slot, this.time);
+      this.clearPendingFusedFast();
+      if (this.deadElectricalSlots[slot] === 0) return;
+      const { slotNet, netSlots, netKinds, netVoltages, netCoupling } = this.fusionPlan;
+      const netCount = netKinds.length;
+      const startNet = slotNet[slot]!;
+      const queued = new Uint8Array(netCount);
+      const promotedNets: number[] = [];
+      const demoteSet = new Set<number>();
 
-    enqueue(startNet);
-    expandFrom(0);
+      const enqueue = (netIdx: number): void => {
+        if (
+          queued[netIdx] !== 0 ||
+          netVoltages[netIdx] !== undefined ||
+          netKinds[netIdx] !== 'dead'
+        ) {
+          return;
+        }
+        queued[netIdx] = 1;
+        promotedNets.push(netIdx);
+      };
 
-    // Reverse dynamic coupling: any remaining dead net whose current intent targets a queued
-    // net must also be promoted until reaching a fixed point.
-    while (true) {
-      const prevLen = promotedNets.length;
-      for (let netIdx = 0; netIdx < netCount; netIdx++) {
-        if (queued[netIdx] !== 0 || netKinds[netIdx] !== 'dead') continue;
-        const slots = netSlots[netIdx]!;
-        let coupledToPromoted = false;
-        for (let i = 0; i < slots.length && !coupledToPromoted; i++) {
-          const pin = this.pinsBySlot[slots[i]!];
-          if (pin === undefined) continue;
-          const intent = pin.intent;
-          for (let j = 0; j < intent.length; j++) {
-            const toSlot = this.electricalSlots.get(intent[j]!.to);
-            if (toSlot === undefined) continue;
-            const dstNet = slotNet[toSlot]!;
-            if (dstNet !== netIdx && queued[dstNet] !== 0) {
-              coupledToPromoted = true;
-              break;
+      const expandFrom = (startIndex: number): void => {
+        for (let head = startIndex; head < promotedNets.length; head++) {
+          const curNet = promotedNets[head]!;
+          const staticNeighbors = netCoupling[curNet]!;
+          for (let i = 0; i < staticNeighbors.length; i++) {
+            enqueue(staticNeighbors[i]!);
+          }
+          const curSlots = netSlots[curNet]!;
+          for (let i = 0; i < curSlots.length; i++) {
+            const pin = this.pinsBySlot[curSlots[i]!];
+            if (pin === undefined) continue;
+            const intent = pin.intent;
+            for (let j = 0; j < intent.length; j++) {
+              const toSlot = this.electricalSlots.get(intent[j]!.to);
+              if (toSlot === undefined) continue;
+              const dstNet = slotNet[toSlot]!;
+              if (dstNet === curNet || netVoltages[dstNet] !== undefined) continue;
+              const kind = netKinds[dstNet];
+              if (kind === 'dead') enqueue(dstNet);
+              else if (kind === 'single-node-switched') demoteSet.add(dstNet);
             }
           }
         }
-        if (coupledToPromoted) enqueue(netIdx);
-      }
-      if (promotedNets.length === prevLen) break;
-      expandFrom(prevLen);
-    }
+      };
 
-    const promotedSlots: number[] = [];
-    if (this.oscillatorParking?.parkedCount)
-      for (const netIdx of promotedNets)
-        for (const pinSlot of netSlots[netIdx]!)
-          if (this.parkedPinMask[pinSlot] !== 0)
-            this.oscillatorParking.wakeForPin(pinSlot, this.time);
-    for (let i = 0; i < promotedNets.length; i++) {
-      const netIdx = promotedNets[i]!;
-      const slots = netSlots[netIdx]!;
-      for (let j = 0; j < slots.length; j++) {
-        const s = slots[j]!;
-        this.deadElectricalSlots[s] = 0;
-        promotedSlots.push(s);
-      }
-      if (netKinds[netIdx] === 'dead') {
-        netKinds[netIdx] = 'residual';
-        this.fusionPlan.counts.dead--;
-        this.fusionPlan.counts.residual++;
-        this.fusionPlan.promotions++;
-      }
-    }
+      enqueue(startNet);
+      expandFrom(0);
 
-    for (const switchedNetIdx of demoteSet) {
-      this.demoteSwitchedNet(switchedNetIdx, undefined, true);
-    }
-
-    this.bridgeStructuralEpoch++;
-    this.flushDeferredElectrical();
-    if (promotedSlots.length === 1) {
-      this.network.solveSlotInto(promotedSlots[0]!, this.publishSlot);
-    } else if (promotedSlots.length > 1) {
-      this.network.solveSlotBatchInto(promotedSlots, promotedSlots.length, this.publishSlot);
-    }
-    for (let i = 0; i < promotedSlots.length; i++) this.markElectricalDirty(promotedSlots[i]!);
-    for (const jit of this.jits) invalidateJitForFusion(jit);
-    for (let i = 0; i < promotedNets.length; i++) {
-      this.invalidateDirectSyncDependents(promotedNets[i]!);
-    }
-    if (this.cpuCores.length > 0) {
-      for (let i = 0; i < this.cpuCores.length; i++) {
-        this.cpuCores[i]!.runtime.resetPinSyncEpoch();
+      // Reverse dynamic coupling: any remaining dead net whose current intent targets a queued
+      // net must also be promoted until reaching a fixed point.
+      while (true) {
+        const prevLen = promotedNets.length;
+        for (let netIdx = 0; netIdx < netCount; netIdx++) {
+          if (queued[netIdx] !== 0 || netKinds[netIdx] !== 'dead') continue;
+          const slots = netSlots[netIdx]!;
+          let coupledToPromoted = false;
+          for (let i = 0; i < slots.length && !coupledToPromoted; i++) {
+            const pin = this.pinsBySlot[slots[i]!];
+            if (pin === undefined) continue;
+            const intent = pin.intent;
+            for (let j = 0; j < intent.length; j++) {
+              const toSlot = this.electricalSlots.get(intent[j]!.to);
+              if (toSlot === undefined) continue;
+              const dstNet = slotNet[toSlot]!;
+              if (dstNet !== netIdx && queued[dstNet] !== 0) {
+                coupledToPromoted = true;
+                break;
+              }
+            }
+          }
+          if (coupledToPromoted) enqueue(netIdx);
+        }
+        if (promotedNets.length === prevLen) break;
+        expandFrom(prevLen);
       }
+
+      const promotedSlots: number[] = [];
+      if (this.oscillatorParking?.parkedCount)
+        for (const netIdx of promotedNets)
+          for (const pinSlot of netSlots[netIdx]!)
+            if (this.parkedPinMask[pinSlot] !== 0)
+              this.oscillatorParking.wakeForPin(pinSlot, this.time);
+      for (let i = 0; i < promotedNets.length; i++) {
+        const netIdx = promotedNets[i]!;
+        const slots = netSlots[netIdx]!;
+        for (let j = 0; j < slots.length; j++) {
+          const s = slots[j]!;
+          this.deadElectricalSlots[s] = 0;
+          promotedSlots.push(s);
+        }
+        if (netKinds[netIdx] === 'dead') {
+          netKinds[netIdx] = 'residual';
+          this.fusionPlan.counts.dead--;
+          this.fusionPlan.counts.residual++;
+          this.fusionPlan.promotions++;
+        }
+      }
+
+      for (const switchedNetIdx of demoteSet) {
+        this.demoteSwitchedNet(switchedNetIdx, undefined, true);
+      }
+
+      this.bridgeStructuralEpoch++;
+      this.flushDeferredElectrical();
+      if (promotedSlots.length === 1) {
+        this.network.solveSlotInto(promotedSlots[0]!, this.publishSlot);
+      } else if (promotedSlots.length > 1) {
+        this.network.solveSlotBatchInto(promotedSlots, promotedSlots.length, this.publishSlot);
+      }
+      for (let i = 0; i < promotedSlots.length; i++) this.markElectricalDirty(promotedSlots[i]!);
+      for (const jit of this.jits) invalidateJitForFusion(jit);
+      for (let i = 0; i < promotedNets.length; i++) {
+        this.invalidateDirectSyncDependents(promotedNets[i]!);
+      }
+      if (this.cpuCores.length > 0) {
+        for (let i = 0; i < this.cpuCores.length; i++) {
+          this.cpuCores[i]!.runtime.resetPinSyncEpoch();
+        }
+      }
+    } finally {
+      if (prof !== undefined) prof.leave(prevBucket);
     }
   }
   private invalidateDirectSyncDependents(netIdx: number): void {
@@ -1443,55 +1478,62 @@ class BoardRuntime implements Board {
   }
   /** Demote a `single-node-switched` net back to residual `ElectricalNetwork` solving. */
   demoteSwitchedNet(netIdx: number, coupledNetIdx?: number, syncImmediate = false): void {
-    this.clearPendingFusedFast();
-    const net = this.fusionPlan.switchedNetsByNet[netIdx];
-    if (net !== undefined && net.active) {
-      if (this.oscillatorParking?.parkedCount)
-        for (const slot of net.slots)
-          if (this.parkedPinMask[slot] !== 0) this.oscillatorParking.wakeForPin(slot, this.time);
-      net.active = false;
-      net.pending = false;
-      net.fusedPending = false;
-      net.directSync = undefined;
-      net.fastReaction = undefined;
-      for (let i = 0; i < net.slots.length; i++) {
-        this.switchedNetBySlot[net.slots[i]!] = undefined;
-      }
-      this.fusionPlan.netKinds[netIdx] = 'residual';
-      this.fusionPlan.counts.singleNodeSwitched--;
-      this.fusionPlan.counts.residual++;
-      this.fusionPlan.demotions++;
-      this.bridgeStructuralEpoch++;
-      this.flushDeferredElectrical();
-      if (syncImmediate) {
-        if (net.slots.length === 1) {
-          this.network.solveSlotInto(net.slots[0]!, this.publishSlot);
-        } else {
-          this.network.solveSlotBatchInto(net.slots, net.slots.length, this.publishSlot);
+    const prof = this.profiler;
+    const prevBucket = prof !== undefined ? prof.enter(ProfilerBucket.ElectricalSwitched) : -1;
+    try {
+      this.clearPendingFusedFast();
+      this.digitalNetBank.invalidateNet(netIdx);
+      const net = this.fusionPlan.switchedNetsByNet[netIdx];
+      if (net !== undefined && net.active) {
+        if (this.oscillatorParking?.parkedCount)
+          for (const slot of net.slots)
+            if (this.parkedPinMask[slot] !== 0) this.oscillatorParking.wakeForPin(slot, this.time);
+        net.active = false;
+        net.pending = false;
+        net.fusedPending = false;
+        net.directSync = undefined;
+        net.fastReaction = undefined;
+        for (let i = 0; i < net.slots.length; i++) {
+          this.switchedNetBySlot[net.slots[i]!] = undefined;
         }
-      } else {
-        for (let i = 0; i < net.slots.length; i++) this.markElectricalDirty(net.slots[i]!);
+        this.fusionPlan.netKinds[netIdx] = 'residual';
+        this.fusionPlan.counts.singleNodeSwitched--;
+        this.fusionPlan.counts.residual++;
+        this.fusionPlan.demotions++;
+        this.bridgeStructuralEpoch++;
+        this.flushDeferredElectrical();
+        if (syncImmediate) {
+          if (net.slots.length === 1) {
+            this.network.solveSlotInto(net.slots[0]!, this.publishSlot);
+          } else {
+            this.network.solveSlotBatchInto(net.slots, net.slots.length, this.publishSlot);
+          }
+        } else {
+          for (let i = 0; i < net.slots.length; i++) this.markElectricalDirty(net.slots[i]!);
+        }
+        for (const jit of this.jits) invalidateJitForFusion(jit);
+        this.invalidateDirectSyncDependents(netIdx);
       }
-      for (const jit of this.jits) invalidateJitForFusion(jit);
-      this.invalidateDirectSyncDependents(netIdx);
-    }
-    if (coupledNetIdx !== undefined && coupledNetIdx >= 0 && coupledNetIdx !== netIdx) {
-      this.demoteOrPromoteNet(coupledNetIdx, syncImmediate);
-    }
-    if (net !== undefined) {
-      for (const pin of net.pins) {
-        for (const branch of pin.intent) {
-          const toSlot = this.electricalSlots.get(branch.to);
-          if (toSlot === undefined) continue;
-          const dstNet = this.fusionPlan.slotNet[toSlot]!;
-          if (dstNet !== netIdx && this.fusionPlan.netVoltages[dstNet] === undefined) {
-            this.demoteOrPromoteNet(dstNet, syncImmediate);
+      if (coupledNetIdx !== undefined && coupledNetIdx >= 0 && coupledNetIdx !== netIdx) {
+        this.demoteOrPromoteNet(coupledNetIdx, syncImmediate);
+      }
+      if (net !== undefined) {
+        for (const pin of net.pins) {
+          for (const branch of pin.intent) {
+            const toSlot = this.electricalSlots.get(branch.to);
+            if (toSlot === undefined) continue;
+            const dstNet = this.fusionPlan.slotNet[toSlot]!;
+            if (dstNet !== netIdx && this.fusionPlan.netVoltages[dstNet] === undefined) {
+              this.demoteOrPromoteNet(dstNet, syncImmediate);
+            }
           }
         }
       }
+    } finally {
+      if (prof !== undefined) prof.leave(prevBucket);
     }
   }
-  private hasSwitchedObservers(net: SwitchedNet): boolean {
+  hasSwitchedObservers(net: SwitchedNet): boolean {
     const slots = net.slots;
     for (let i = 0; i < slots.length; i++) {
       const resource = this.sampleSlotsBySlot[slots[i]!]!;
@@ -1531,6 +1573,7 @@ class BoardRuntime implements Board {
         this.versionEpochBox[0]!++;
       }
     }
+    if (changed) this.digitalNetBank.syncNetFromCurrentState(net.netIdx);
     return changed;
   }
   noteSwitchedSolve(): void {
@@ -2397,28 +2440,34 @@ class BoardRuntime implements Board {
     return true;
   }
   private publish(): void {
-    if (this.deferredDeadLength !== 0) this.commitDeferredDeadWrites();
-    if (this.pendingFusedLength !== 0) this.flushPendingFusedToSwitched();
-    if (this.pendingSwitchedLength !== 0) this.publishSwitchedNets();
-    while (this.pendingElectricalSlot !== -1) {
-      const pending = this.pendingElectricalSlot;
-      const dirtyLength = this.dirtyElectricalLength;
-      this.pendingElectricalSlot = -1;
-      this.dirtyElectricalLength = 0;
-      // A new epoch retires every stamp, including the single pending slot's own mark,
-      // before solving so callbacks like publishSlot can re-dirty newly woken oscillator pins.
-      if (++this.dirtyElectricalEpoch === 0x7fffffff) {
-        this.dirtyElectricalStamps.fill(0);
-        this.dirtyElectricalEpoch = 1;
-      }
-      if (!this.reDeferPendingSlot(pending)) {
-        if (this.deferredElectricalLength !== 0) this.flushOverlappingDeferred(pending);
-        if (pending >= 0) {
-          this.electricalDeferral.solveSlotOrDefer(pending);
-        } else {
-          this.electricalDeferral.solveBatchOrDefer(this.dirtyElectricalSlots, dirtyLength);
+    const prof = this.profiler;
+    const prevBucket = prof !== undefined ? prof.enter(ProfilerBucket.ElectricalSwitched) : -1;
+    try {
+      if (this.deferredDeadLength !== 0) this.commitDeferredDeadWrites();
+      if (this.pendingFusedLength !== 0) this.flushPendingFusedToSwitched();
+      if (this.pendingSwitchedLength !== 0) this.publishSwitchedNets();
+      while (this.pendingElectricalSlot !== -1) {
+        const pending = this.pendingElectricalSlot;
+        const dirtyLength = this.dirtyElectricalLength;
+        this.pendingElectricalSlot = -1;
+        this.dirtyElectricalLength = 0;
+        // A new epoch retires every stamp, including the single pending slot's own mark,
+        // before solving so callbacks like publishSlot can re-dirty newly woken oscillator pins.
+        if (++this.dirtyElectricalEpoch === 0x7fffffff) {
+          this.dirtyElectricalStamps.fill(0);
+          this.dirtyElectricalEpoch = 1;
+        }
+        if (!this.reDeferPendingSlot(pending)) {
+          if (this.deferredElectricalLength !== 0) this.flushOverlappingDeferred(pending);
+          if (pending >= 0) {
+            this.electricalDeferral.solveSlotOrDefer(pending);
+          } else {
+            this.electricalDeferral.solveBatchOrDefer(this.dirtyElectricalSlots, dirtyLength);
+          }
         }
       }
+    } finally {
+      if (prof !== undefined) prof.leave(prevBucket);
     }
   }
   /** Publication sink: enter the observation queue for one published board slot. */
@@ -2750,7 +2799,13 @@ class BoardRuntime implements Board {
       }
       if (reactions.length) {
         if (stats !== undefined) stats.reactions += reactions.length;
-        this.runBoundaryReactions(reactions);
+        const prof = this.profiler;
+        const prevBucket = prof !== undefined ? prof.enter(ProfilerBucket.JsBridge) : -1;
+        try {
+          this.runBoundaryReactions(reactions);
+        } finally {
+          if (prof !== undefined) prof.leave(prevBucket);
+        }
       } else return;
     }
   }
@@ -3013,6 +3068,8 @@ class BoardRuntime implements Board {
     this.phase = 'execute';
     this.executionEnd = end;
     this.pendingTraps.length = 0;
+    const prof = this.profiler;
+    const prevOuterBucket = prof !== undefined ? prof.enter(ProfilerBucket.Other) : -1;
     try {
       if (!this.initialized) {
         this.baseline();
@@ -3048,130 +3105,10 @@ class BoardRuntime implements Board {
       // periodic poll still needs its boundary recomputed on every round. Both facts are
       // counted in `waiterEpoch` / `pollingWaiterCount`, so a round where neither moved
       // skips the scan entirely with `pollingBoundary` left at Infinity.
-      for (;;) {
-        while (this.events.nextTime === this.time) {
-          const event = this.events.pop();
-          if (typeof event === 'function') event();
-          else {
-            event.state = 'queued';
-            this.models.push(event);
-          }
-        }
-        if (this.models.length !== 0) {
-          do {
-            const process = this.models.shift()!;
-            const value = process.resumeValue;
-            process.resumeValue = undefined;
-            const program = process.resumable;
-            if (program !== undefined && process.batch === undefined)
-              this.driveResumable(process, program, value);
-            else this.drive(process, value);
-            if (this.isFaulted) throw this.primary!;
-          } while (this.models.length !== 0 && this.events.nextTime !== this.time);
-          continue;
-        }
-        let pollingBoundary = Infinity;
-        if (
-          this.waitingJits.size &&
-          (this.waiterEpoch !== this.waitingScanEpoch || this.pollingWaiterCount !== 0)
-        ) {
-          this.waitingScanEpoch = this.waiterEpoch;
-          for (let index = 0; index < this.jits.length; index++) {
-            const jit = this.jits[index]!;
-            if (!jit.active || jit.stopped || jit.debug.halted || !this.waitingJits.has(jit))
-              continue;
-            this.watchWaiter(jit);
-            const periodic = jit.pollingWait && jit.pollingPeriod > 0;
-            if (!jit.dependencyDirty && !periodic) continue;
-            if (jit.instance.dependenciesCurrent(jit.dependencies)) {
-              jit.dependencyDirty = false;
-              if (periodic) {
-                const lastStart = MAX_TIME - ((MAX_TIME - jit.pollingOrigin) % jit.pollingPeriod);
-                if (lastStart < MAX_TIME && lastStart < end) {
-                  if (lastStart === this.time) {
-                    jit.pollingToken++;
-                    delete jit.dependencies;
-                    this.unparkWaiter(jit);
-                    this.queueJit(jit);
-                  } else pollingBoundary = Math.min(pollingBoundary, lastStart);
-                }
-              }
-              continue;
-            }
-            jit.dependencyDirty = false;
-            if (jit.pollingReservation !== undefined) {
-              cancelPollingReservation(this, jit);
-            } else if (jit.pollingWait) {
-              jit.pollingToken++;
-              delete jit.dependencies;
-              this.unparkWaiter(jit);
-              const remainder =
-                jit.pollingPeriod > 0 ? (this.time - jit.pollingOrigin) % jit.pollingPeriod : 0;
-              if (remainder)
-                this.events.push(time(this.time + (jit.pollingPeriod - remainder)), () =>
-                  this.queueJit(jit),
-                );
-              else this.queueJit(jit);
-            } else if (jit.predicate) {
-              const checked = jit.instance.evaluate(() => syncJitCall(jit, jit.predicate!));
-              jit.dependencies = checked.dependencies;
-              if (checked.value === true) {
-                delete jit.predicate;
-                delete jit.dependencies;
-                this.unparkWaiter(jit);
-                this.queueJit(jit);
-              } else {
-                // The replaced dependency set is re-registered and needs its own scan.
-                this.watchWaiter(jit);
-                this.waiterEpoch++;
-              }
-            }
-          }
-        }
-        if (this.time < end && this.readyJits.length) {
-          runJit(this, this.readyJits.shift());
-          if (this.isFaulted) throw this.primary!;
-          continue;
-        }
-        if (this.time < end && this.cpuCores.length !== 0) {
-          const ranCpu =
-            this.execution === 'precise'
-              ? stepCpuCoresPrecise(this, this.events.nextTime)
-              : runCpuCoresThroughput(this, end, pollingBoundary, this.events.nextTime);
-          if (ranCpu) {
-            if (this.isFaulted) throw this.primary!;
-            continue;
-          }
-          if (this.isFaulted) throw this.primary!;
-        }
-        const nextCpu = this.cpuCores.length !== 0 ? nextRunnableCpuCoreTime(this) : Infinity;
-        if (nextCpu < pollingBoundary && nextCpu < this.events.nextTime && nextCpu < end) {
-          this.time = nextCpu;
-          continue;
-        }
-        if (pollingBoundary < this.events.nextTime && pollingBoundary <= end) {
-          this.time = pollingBoundary;
-          continue;
-        }
-        const next = this.events.nextTime;
-        if (next <= end) {
-          this.time = next;
-          const first = this.events.pop();
-          if (typeof first === 'function') first();
-          else if (this.events.nextTime !== next && this.models.length === 0) {
-            const program = first.resumable;
-            if (program !== undefined && first.batch === undefined)
-              this.driveResumable(first, program, undefined);
-            else this.drive(first, undefined);
-            if (this.isFaulted) throw this.primary!;
-            continue;
-          } else {
-            first.state = 'queued';
-            this.models.push(first);
-          }
-          // The next round would only drain remaining due events at the top of the loop; doing
-          // it here saves one scheduler round per due event and observes the same order.
-          while (this.events.nextTime === next) {
+      const prevLoopBucket = prof !== undefined ? prof.enter(ProfilerBucket.FrameEvent) : -1;
+      try {
+        for (;;) {
+          while (this.events.nextTime === this.time) {
             const event = this.events.pop();
             if (typeof event === 'function') event();
             else {
@@ -3179,33 +3116,175 @@ class BoardRuntime implements Board {
               this.models.push(event);
             }
           }
-          continue;
+          if (this.models.length !== 0) {
+            do {
+              const process = this.models.shift()!;
+              const value = process.resumeValue;
+              process.resumeValue = undefined;
+              const program = process.resumable;
+              if (program !== undefined && process.batch === undefined)
+                this.driveResumable(process, program, value);
+              else this.drive(process, value);
+              if (this.isFaulted) throw this.primary!;
+            } while (this.models.length !== 0 && this.events.nextTime !== this.time);
+            continue;
+          }
+          let pollingBoundary = Infinity;
+          if (
+            this.waitingJits.size &&
+            (this.waiterEpoch !== this.waitingScanEpoch || this.pollingWaiterCount !== 0)
+          ) {
+            this.waitingScanEpoch = this.waiterEpoch;
+            for (let index = 0; index < this.jits.length; index++) {
+              const jit = this.jits[index]!;
+              if (!jit.active || jit.stopped || jit.debug.halted || !this.waitingJits.has(jit))
+                continue;
+              this.watchWaiter(jit);
+              const periodic = jit.pollingWait && jit.pollingPeriod > 0;
+              if (!jit.dependencyDirty && !periodic) continue;
+              if (jit.instance.dependenciesCurrent(jit.dependencies)) {
+                jit.dependencyDirty = false;
+                if (periodic) {
+                  const lastStart = MAX_TIME - ((MAX_TIME - jit.pollingOrigin) % jit.pollingPeriod);
+                  if (lastStart < MAX_TIME && lastStart < end) {
+                    if (lastStart === this.time) {
+                      jit.pollingToken++;
+                      delete jit.dependencies;
+                      this.unparkWaiter(jit);
+                      this.queueJit(jit);
+                    } else pollingBoundary = Math.min(pollingBoundary, lastStart);
+                  }
+                }
+                continue;
+              }
+              jit.dependencyDirty = false;
+              if (jit.pollingReservation !== undefined) {
+                cancelPollingReservation(this, jit);
+              } else if (jit.pollingWait) {
+                jit.pollingToken++;
+                delete jit.dependencies;
+                this.unparkWaiter(jit);
+                const remainder =
+                  jit.pollingPeriod > 0 ? (this.time - jit.pollingOrigin) % jit.pollingPeriod : 0;
+                if (remainder)
+                  this.events.push(time(this.time + (jit.pollingPeriod - remainder)), () =>
+                    this.queueJit(jit),
+                  );
+                else this.queueJit(jit);
+              } else if (jit.predicate) {
+                const checked = jit.instance.evaluate(() => syncJitCall(jit, jit.predicate!));
+                jit.dependencies = checked.dependencies;
+                if (checked.value === true) {
+                  delete jit.predicate;
+                  delete jit.dependencies;
+                  this.unparkWaiter(jit);
+                  this.queueJit(jit);
+                } else {
+                  // The replaced dependency set is re-registered and needs its own scan.
+                  this.watchWaiter(jit);
+                  this.waiterEpoch++;
+                }
+              }
+            }
+          }
+          if (this.time < end && this.readyJits.length) {
+            runJit(this, this.readyJits.shift());
+            if (this.isFaulted) throw this.primary!;
+            continue;
+          }
+          if (this.time < end && this.cpuCores.length !== 0) {
+            const prevCpuBucket = prof !== undefined ? prof.enter(ProfilerBucket.CpuJit) : -1;
+            let ranCpu: boolean;
+            try {
+              ranCpu =
+                this.execution === 'precise'
+                  ? stepCpuCoresPrecise(this, this.events.nextTime)
+                  : runCpuCoresThroughput(this, end, pollingBoundary, this.events.nextTime);
+            } finally {
+              if (prof !== undefined) prof.leave(prevCpuBucket);
+            }
+            if (ranCpu) {
+              if (this.isFaulted) throw this.primary!;
+              continue;
+            }
+            if (this.isFaulted) throw this.primary!;
+          }
+          const nextCpu = this.cpuCores.length !== 0 ? nextRunnableCpuCoreTime(this) : Infinity;
+          if (nextCpu < pollingBoundary && nextCpu < this.events.nextTime && nextCpu < end) {
+            this.time = nextCpu;
+            continue;
+          }
+          if (pollingBoundary < this.events.nextTime && pollingBoundary <= end) {
+            this.time = pollingBoundary;
+            continue;
+          }
+          const next = this.events.nextTime;
+          if (next <= end) {
+            this.time = next;
+            const first = this.events.pop();
+            if (typeof first === 'function') first();
+            else if (this.events.nextTime !== next && this.models.length === 0) {
+              const program = first.resumable;
+              if (program !== undefined && first.batch === undefined)
+                this.driveResumable(first, program, undefined);
+              else this.drive(first, undefined);
+              if (this.isFaulted) throw this.primary!;
+              continue;
+            } else {
+              first.state = 'queued';
+              this.models.push(first);
+            }
+            // The next round would only drain remaining due events at the top of the loop; doing
+            // it here saves one scheduler round per due event and observes the same order.
+            while (this.events.nextTime === next) {
+              const event = this.events.pop();
+              if (typeof event === 'function') event();
+              else {
+                event.state = 'queued';
+                this.models.push(event);
+              }
+            }
+            continue;
+          }
+          this.time = end;
+          break;
         }
-        this.time = end;
-        break;
+      } finally {
+        if (prof !== undefined) prof.leave(prevLoopBucket);
       }
       for (const inst of this.instances) inst.cpuRuntime?.flushDeferredDeadArenaPins();
       this.wakeAllParkedOscillators(this.time);
       if (this.deferredDeadLength !== 0) this.commitDeferredDeadWrites();
       if (this.deferredElectricalLength !== 0) this.flushDeferredElectrical();
       const stopTime = this.time;
-      const batches = this.instances.map((instance) => instance.captureBatch(from, stopTime));
+      const prevBatchBucket = prof !== undefined ? prof.enter(ProfilerBucket.FrameEvent) : -1;
+      let batches: ReturnType<Instance['captureBatch']>[];
+      try {
+        batches = this.instances.map((instance) => instance.captureBatch(from, stopTime));
+      } finally {
+        if (prof !== undefined) prof.leave(prevBatchBucket);
+      }
       this.phase = 'sync';
-      for (let i = 0; i < this.instances.length; i++) {
-        const instance = this.instances[i]!;
-        this.current = instance;
-        try {
-          acceptSync(instance.adapter!.sync(batches[i]!));
-        } catch (cause) {
-          throw this.wrap(cause, 'DEVICE_CALLBACK_FAILED', 'sync', instance);
+      const prevSyncBucket = prof !== undefined ? prof.enter(ProfilerBucket.JsBridge) : -1;
+      try {
+        for (let i = 0; i < this.instances.length; i++) {
+          const instance = this.instances[i]!;
+          this.current = instance;
+          try {
+            acceptSync(instance.adapter!.sync(batches[i]!));
+          } catch (cause) {
+            throw this.wrap(cause, 'DEVICE_CALLBACK_FAILED', 'sync', instance);
+          }
+          if (this.isFaulted) throw this.primary!;
+          const published = this.batchPublications?.get(instance);
+          if (published !== undefined) {
+            this.batchStats!.process.published += published.process;
+            this.batchStats!.jit.published += published.jit;
+            this.batchPublications!.delete(instance);
+          }
         }
-        if (this.isFaulted) throw this.primary!;
-        const published = this.batchPublications?.get(instance);
-        if (published !== undefined) {
-          this.batchStats!.process.published += published.process;
-          this.batchStats!.jit.published += published.jit;
-          this.batchPublications!.delete(instance);
-        }
+      } finally {
+        if (prof !== undefined) prof.leave(prevSyncBucket);
       }
     } catch (cause) {
       this.pendingTraps.length = 0;
@@ -3218,6 +3297,7 @@ class BoardRuntime implements Board {
       this.fault(error);
       throw error;
     } finally {
+      if (prof !== undefined) prof.leave(prevOuterBucket);
       this.current = undefined;
       this.phase = 'idle';
     }

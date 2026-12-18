@@ -6,9 +6,13 @@ import {
   unpackMemWidth,
 } from './opcodes.js';
 import {
+  CCB_ATTENTION_OFF,
   CCB_BURST_END_PS_OFF,
   CCB_CYCLES_LEFT_OFF,
   CCB_CYCLE_PS_OFF,
+  CCB_DEFERRED_PIN_DIRTY_OFF,
+  CCB_EXCL_ADDR_OFF,
+  CCB_EXCL_VALID_OFF,
   CCB_EXIT_REASON_OFF,
   CCB_INSN_COUNT_OFF,
   CCB_PC_OFF,
@@ -17,6 +21,8 @@ import {
   CCB_TRAP_ARG1_OFF,
   CCB_TRAP_ID_OFF,
   CCB_TRAP_PC_OFF,
+  CPU_ATTN_RESCHED,
+  CPU_EXIT_ATTENTION,
   CPU_EXIT_HALT,
   CPU_EXIT_PIN_FLUSH,
   CPU_EXIT_QUANTUM_END,
@@ -149,8 +155,10 @@ function popcnt64(x: bigint): bigint {
 function nearestFloat(v: number): number {
   if (!Number.isFinite(v)) return v;
   const r = Math.round(v);
-  if (Math.abs(v - r) === 0.5 && (r & 1) !== 0) {
-    return v > r ? r - 1 : r + 1;
+  if (Math.abs(v - r) === 0.5 && r % 2 !== 0) {
+    // Math.round() always rounds exact .5 ties toward +Infinity, so the adjacent even integer is always r - 1.
+    const even = r - 1;
+    return even === 0 ? (v < 0 ? -0 : 0) : even;
   }
   return r === 0 ? (v < 0 || Object.is(v, -0) ? -0 : 0) : r;
 }
@@ -185,11 +193,11 @@ function invalidatePeerReservations(
   for (const peer of layout.cores) {
     if (peer.index === coreIndex) continue;
     if (
-      views.u32[(peer.ccbOffset + 0x3c) >>> 2] !== 0 &&
-      views.u32[(peer.ccbOffset + 0x34) >>> 2] === spaceIndex &&
-      (views.i32[(peer.ccbOffset + 0x30) >>> 2]! & ~15) === granule
+      views.u32[(peer.ccbOffset + CCB_EXCL_VALID_OFF) >>> 2] !== 0 &&
+      views.u32[(peer.ccbOffset + CCB_EXCL_ADDR_OFF + 4) >>> 2] === spaceIndex &&
+      (views.i32[(peer.ccbOffset + CCB_EXCL_ADDR_OFF) >>> 2]! & ~15) === granule
     ) {
-      views.u32[(peer.ccbOffset + 0x3c) >>> 2] = 0;
+      views.u32[(peer.ccbOffset + CCB_EXCL_VALID_OFF) >>> 2] = 0;
     }
   }
 }
@@ -354,7 +362,8 @@ export class Tier0Interpreter {
     cycleOff: number,
     callbacks: CpuRuntimeCallbacks,
     valId: number,
-  ): void {
+    sitePc: number,
+  ): boolean {
     const width = unpackMemWidth(flags);
     const signed = unpackMemSigned(flags);
     const bigEndian = unpackMemBigEndian(flags);
@@ -385,15 +394,16 @@ export class Tier0Interpreter {
       } else {
         this.valI64[valId] = views.dv.getBigInt64(arenaOff, !bigEndian);
       }
-      return;
+      return false;
     }
 
     if (width === 8) {
-      this.valI64[valId] = callbacks.mmioRead64(space.index, addr, cycleOff);
+      this.valI64[valId] = callbacks.mmioRead64(space.index, addr, cycleOff, sitePc);
     } else {
       this.valI32[valId] =
-        callbacks.mmioRead32(space.index, addr, width, signed ? 1 : 0, cycleOff) | 0;
+        callbacks.mmioRead32(space.index, addr, width, signed ? 1 : 0, cycleOff, sitePc) | 0;
     }
+    return true;
   }
 
   private storeSpace(
@@ -406,7 +416,8 @@ export class Tier0Interpreter {
     cycleOff: number,
     callbacks: CpuRuntimeCallbacks,
     valId: number,
-  ): void {
+    sitePc: number,
+  ): boolean {
     const width = unpackMemWidth(flags);
     const bigEndian = unpackMemBigEndian(flags);
     const addr = (addrU & space.addressMask) >>> 0;
@@ -437,15 +448,16 @@ export class Tier0Interpreter {
         views.dv.setBigInt64(arenaOff, this.valI64[valId]!, !bigEndian);
       }
       invalidatePeerReservations(layout, views, coreIndex, space.index, addr);
-      return;
+      return false;
     }
 
     if (width === 8) {
-      callbacks.mmioWrite64(space.index, addr, this.valI64[valId]!, cycleOff);
+      callbacks.mmioWrite64(space.index, addr, this.valI64[valId]!, cycleOff, sitePc);
     } else {
-      callbacks.mmioWrite32(space.index, addr, width, this.valI32[valId]! >>> 0, cycleOff);
+      callbacks.mmioWrite32(space.index, addr, width, this.valI32[valId]! >>> 0, cycleOff, sitePc);
     }
     invalidatePeerReservations(layout, views, coreIndex, space.index, addr);
+    return true;
   }
 
   private tryFoldLoop(
@@ -647,6 +659,17 @@ export class Tier0Interpreter {
     let insnCycleOff = 0;
     let executedInsns = 0;
     let pinExit = false;
+    let mmioExit = false;
+
+    const checkMmioAttention = () => {
+      if (
+        ((views.u32[(ccb + CCB_ATTENTION_OFF) >>> 2]! & ~CPU_ATTN_RESCHED) |
+          views.u32[(ccb + CCB_RUN_STATE_OFF) >>> 2]!) !==
+        0
+      ) {
+        mmioExit = true;
+      }
+    };
 
     const refundRemaining = (afterThisInsn: boolean) => {
       const consumed = afterThisInsn ? insnCycleOff + insnCycles : insnCycleOff;
@@ -683,6 +706,9 @@ export class Tier0Interpreter {
         case CpuOp.INSN_MARK:
           if (pinExit) {
             return finishWithExit(CPU_EXIT_PIN_FLUSH, r >>> 0, true);
+          }
+          if (mmioExit) {
+            return finishWithExit(CPU_EXIT_ATTENTION, r >>> 0, true);
           }
           insnPc = r >>> 0;
           insnCycles = b;
@@ -1180,27 +1206,47 @@ export class Tier0Interpreter {
           break;
 
         case CpuOp.LOAD:
-          this.loadSpace(views, spaces[b]!, valI32[a]! >>> 0, c, insnCycleOff, callbacks, r);
+          if (
+            this.loadSpace(
+              views,
+              spaces[b]!,
+              valI32[a]! >>> 0,
+              c,
+              insnCycleOff,
+              callbacks,
+              r,
+              insnPc,
+            )
+          ) {
+            checkMmioAttention();
+          }
           break;
         case CpuOp.STORE:
-          this.storeSpace(
-            layout,
-            core.index,
-            views,
-            spaces[r]!,
-            valI32[a]! >>> 0,
-            c,
-            insnCycleOff,
-            callbacks,
-            b,
-          );
+          if (
+            this.storeSpace(
+              layout,
+              core.index,
+              views,
+              spaces[r]!,
+              valI32[a]! >>> 0,
+              c,
+              insnCycleOff,
+              callbacks,
+              b,
+              insnPc,
+            )
+          ) {
+            checkMmioAttention();
+          }
           break;
         case CpuOp.LOAD_LINK: {
           const space = spaces[b]!;
           const addr = (valI32[a]! & space.addressMask) >>> 0;
-          this.loadSpace(views, space, addr, c, insnCycleOff, callbacks, r);
-          views.u64[(ccb + 0x30) >>> 3] = (BigInt(space.index) << 32n) | BigInt(addr);
-          views.u32[(ccb + 0x3c) >>> 2] = 1;
+          if (this.loadSpace(views, space, addr, c, insnCycleOff, callbacks, r, insnPc)) {
+            checkMmioAttention();
+          }
+          views.u64[(ccb + CCB_EXCL_ADDR_OFF) >>> 3] = (BigInt(space.index) << 32n) | BigInt(addr);
+          views.u32[(ccb + CCB_EXCL_VALID_OFF) >>> 2] = 1;
           break;
         }
         case CpuOp.STORE_COND: {
@@ -1210,21 +1256,26 @@ export class Tier0Interpreter {
           const addr = (valI32[a]! & space.addressMask) >>> 0;
           const expectedKey = (BigInt(space.index) << 32n) | BigInt(addr);
           if (
-            views.u32[(ccb + 0x3c) >>> 2] === 1 &&
-            views.u64[(ccb + 0x30) >>> 3] === expectedKey
+            views.u32[(ccb + CCB_EXCL_VALID_OFF) >>> 2] === 1 &&
+            views.u64[(ccb + CCB_EXCL_ADDR_OFF) >>> 3] === expectedKey
           ) {
-            this.storeSpace(
-              layout,
-              core.index,
-              views,
-              space,
-              addr,
-              flags,
-              insnCycleOff,
-              callbacks,
-              b,
-            );
-            views.u32[(ccb + 0x3c) >>> 2] = 0;
+            if (
+              this.storeSpace(
+                layout,
+                core.index,
+                views,
+                space,
+                addr,
+                flags,
+                insnCycleOff,
+                callbacks,
+                b,
+                insnPc,
+              )
+            ) {
+              checkMmioAttention();
+            }
+            views.u32[(ccb + CCB_EXCL_VALID_OFF) >>> 2] = 0;
             valI32[r] = 1;
           } else {
             valI32[r] = 0;
@@ -1238,9 +1289,30 @@ export class Tier0Interpreter {
           const space = spaces[spaceIdx]!;
           const width = unpackMemWidth(flags);
           const addr = (valI32[a]! & space.addressMask) >>> 0;
-          this.loadSpace(views, space, addr, flags, insnCycleOff, callbacks, r);
+          if (this.loadSpace(views, space, addr, flags, insnCycleOff, callbacks, r, insnPc)) {
+            checkMmioAttention();
+          }
           if (width === 8) {
             if (valI64[r]! === valI64[b]!) {
+              if (
+                this.storeSpace(
+                  layout,
+                  core.index,
+                  views,
+                  space,
+                  addr,
+                  flags,
+                  insnCycleOff,
+                  callbacks,
+                  replId,
+                  insnPc,
+                )
+              ) {
+                checkMmioAttention();
+              }
+            }
+          } else if (valI32[r]! === valI32[b]!) {
+            if (
               this.storeSpace(
                 layout,
                 core.index,
@@ -1251,20 +1323,11 @@ export class Tier0Interpreter {
                 insnCycleOff,
                 callbacks,
                 replId,
-              );
+                insnPc,
+              )
+            ) {
+              checkMmioAttention();
             }
-          } else if (valI32[r]! === valI32[b]!) {
-            this.storeSpace(
-              layout,
-              core.index,
-              views,
-              space,
-              addr,
-              flags,
-              insnCycleOff,
-              callbacks,
-              replId,
-            );
           }
           break;
         }
@@ -1293,6 +1356,8 @@ export class Tier0Interpreter {
             if (connected) {
               callbacks.writePinDrive(pin.index, normLvl, resCode, insnCycleOff + insnCycles);
               pinExit = true;
+            } else {
+              views.u32[(ccb + CCB_DEFERRED_PIN_DIRTY_OFF) >>> 2] = 1;
             }
           }
           break;
@@ -1308,16 +1373,20 @@ export class Tier0Interpreter {
 
         case CpuOp.FALLTHROUGH:
         case CpuOp.BRANCH:
-          return finishWithExit(pinExit ? CPU_EXIT_PIN_FLUSH : CPU_EXIT_QUANTUM_END, a >>> 0, true);
+          return finishWithExit(
+            pinExit ? CPU_EXIT_PIN_FLUSH : mmioExit ? CPU_EXIT_ATTENTION : CPU_EXIT_QUANTUM_END,
+            a >>> 0,
+            true,
+          );
         case CpuOp.COND_BRANCH:
           return finishWithExit(
-            pinExit ? CPU_EXIT_PIN_FLUSH : CPU_EXIT_QUANTUM_END,
+            pinExit ? CPU_EXIT_PIN_FLUSH : mmioExit ? CPU_EXIT_ATTENTION : CPU_EXIT_QUANTUM_END,
             (valI32[a]! !== 0 ? b : c) >>> 0,
             true,
           );
         case CpuOp.JUMP:
           return finishWithExit(
-            pinExit ? CPU_EXIT_PIN_FLUSH : CPU_EXIT_QUANTUM_END,
+            pinExit ? CPU_EXIT_PIN_FLUSH : mmioExit ? CPU_EXIT_ATTENTION : CPU_EXIT_QUANTUM_END,
             valI32[a]! >>> 0,
             true,
           );

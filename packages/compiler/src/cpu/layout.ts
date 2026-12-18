@@ -90,7 +90,7 @@ export function computeCpuArenaLayout(
       throw new Error(`CPU core "${spec.id}" references unknown codeSpace "${spec.codeSpace}"`);
     }
 
-    cursor = alignUp(cursor, 16);
+    cursor = alignUp(cursor, 64);
     const ccbOffset = cursor;
     cursor += CCB_STRIDE;
 
@@ -202,7 +202,7 @@ export function computeCpuArenaLayout(
 
     const codeSpaceLayout = spaceByName; // resolved later once spaces finalized
     void codeSpaceLayout;
-    cursor = alignUp(cursor, 8);
+    cursor = alignUp(cursor, 64);
     const dispatchTableOffset = cursor;
     cursor += CPU_DISPATCH_ENTRIES * CPU_DISPATCH_ENTRY_STRIDE;
 
@@ -238,7 +238,7 @@ export function computeCpuArenaLayout(
     let tlbOffset = -1;
     if (!directMode) {
       tlbEntries = Math.min(pageCount, 2048);
-      cursor = alignUp(cursor, 16);
+      cursor = alignUp(cursor, 64);
       tlbOffset = cursor;
       cursor += tlbEntries * TLB_ENTRY_STRIDE;
     }
@@ -258,7 +258,7 @@ export function computeCpuArenaLayout(
   // 3. Pin slots
   const pinLayouts: CpuPinLayout[] = [];
   const pinByName = new Map<string, CpuPinLayout>();
-  cursor = alignUp(cursor, 8);
+  cursor = alignUp(cursor, 64);
   for (let p = 0; p < pins.length; p++) {
     const name = pins[p]!;
     const layout: CpuPinLayout = { index: p, name, arenaOffset: cursor };
@@ -272,14 +272,15 @@ export function computeCpuArenaLayout(
   const memoryByName = new Map<string, CpuMemoryLayout>();
   for (let m = 0; m < memories.length; m++) {
     const mem = memories[m]!;
-    cursor = alignUp(cursor, 8);
+    const align = mem.size >= 4096 ? 4096 : 64;
+    cursor = alignUp(cursor, align);
     const layout: CpuMemoryLayout = {
       index: m,
       name: mem.name,
       size: mem.size,
       arenaOffset: cursor,
     };
-    cursor += alignUp(mem.size, 8);
+    cursor += alignUp(mem.size, 64);
     memLayouts.push(layout);
     memoryByName.set(mem.name, layout);
   }
@@ -290,6 +291,7 @@ export function computeCpuArenaLayout(
     let directArenaBase = -1;
     let directWritable = false;
     let directExecutable = false;
+    let directMemory: string | undefined;
     if (pre.directMode && pre.spec.directSlice !== undefined) {
       const mem = memoryByName.get(pre.spec.directSlice.memory);
       if (mem === undefined) {
@@ -300,6 +302,7 @@ export function computeCpuArenaLayout(
       directArenaBase = mem.arenaOffset + pre.spec.directSlice.offset;
       directWritable = pre.spec.directSlice.writable;
       directExecutable = pre.spec.directSlice.executable;
+      directMemory = pre.spec.directSlice.memory;
     }
     const staticRanges: CpuStaticRangeLayout[] = [];
     if (pre.spec.staticRanges !== undefined) {
@@ -316,6 +319,7 @@ export function computeCpuArenaLayout(
           arenaOffset: mem.arenaOffset + r.offset,
           writable: r.writable,
           executable: r.executable,
+          memory: r.memory,
         });
       }
     }
@@ -333,6 +337,7 @@ export function computeCpuArenaLayout(
       directArenaBase,
       directWritable,
       directExecutable,
+      ...(directMemory !== undefined ? { directMemory } : {}),
       unmappedFault: pre.spec.unmapped === 'fault',
       staticRanges,
     };
@@ -366,6 +371,7 @@ export function computeCpuArenaLayout(
   // Signature captures structural Arena offsets & ISA identities so Wasm Modules can be safely shared across instances.
   const sigParts: string[] = [
     `p=${pageCount}`,
+    `ccb=${CCB_STRIDE}`,
     ...coreLayouts.map(
       (c) =>
         `c(${c.isaId},${c.endianness},${c.ccbOffset},${c.dispatchTableOffset},${c.pcRegIndex},${c.codeSpaceIndex},` +
@@ -386,6 +392,7 @@ export function computeCpuArenaLayout(
           .join(',')}])`,
     ),
     ...pinLayouts.map((p) => `pin(${p.arenaOffset})`),
+    ...memLayouts.map((m) => `mem(${m.arenaOffset}:${m.size})`),
   ];
 
   return {
