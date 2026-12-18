@@ -186,6 +186,7 @@ export const enum CpuOp {
   LOAD_LINK = 152, // r=valId, a=addrId, b=spaceIdx, c=memFlags
   STORE_COND = 153, // r=valId, a=addrId, b=valId, c=(spaceIdx<<8)|memFlags
   ATOMIC_CMPSWAP = 154, // r=valId, a=addrId, b=expectedId, c=auxIdx(pool) or packed
+  MEM_COPY = 155, // r=(dstSpaceIdx<<8)|srcSpaceIdx, a=dstAddrId, b=srcAddrId, c=lenBytesId
 
   // pins & time
   READ_PIN = 160, // r=valId, a=pinIdx

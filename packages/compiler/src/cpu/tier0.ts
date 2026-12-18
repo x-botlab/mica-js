@@ -15,6 +15,8 @@ import {
   CCB_EXCL_VALID_OFF,
   CCB_EXIT_REASON_OFF,
   CCB_INSN_COUNT_OFF,
+  CCB_IRQ_ENABLED_OFF,
+  CCB_IRQ_PENDING_OFF,
   CCB_PC_OFF,
   CCB_RUN_STATE_OFF,
   CCB_TRAP_ARG0_OFF,
@@ -664,6 +666,8 @@ export class Tier0Interpreter {
     const checkMmioAttention = () => {
       if (
         ((views.u32[(ccb + CCB_ATTENTION_OFF) >>> 2]! & ~CPU_ATTN_RESCHED) |
+          (views.u32[(ccb + CCB_IRQ_PENDING_OFF) >>> 2]! &
+            views.u32[(ccb + CCB_IRQ_ENABLED_OFF) >>> 2]!) |
           views.u32[(ccb + CCB_RUN_STATE_OFF) >>> 2]!) !==
         0
       ) {
@@ -1327,6 +1331,88 @@ export class Tier0Interpreter {
               )
             ) {
               checkMmioAttention();
+            }
+          }
+          break;
+        }
+        case CpuOp.MEM_COPY: {
+          const srcSpace = spaces[r & 0xff]!;
+          const dstSpace = spaces[(r >>> 8) & 0xff]!;
+          const dstAddr = (valI32[a]! & dstSpace.addressMask) >>> 0;
+          const srcAddr = (valI32[b]! & srcSpace.addressMask) >>> 0;
+          const lenBytes = valI32[c]! >>> 0;
+          if (lenBytes > 0) {
+            const resolveArenaOff = (
+              sp: CpuSpaceLayout,
+              addr: number,
+              len: number,
+              needWrite: boolean,
+            ): number => {
+              if (sp.directMode) {
+                if (needWrite && (!sp.directWritable || sp.directExecutable)) return -1;
+                const lim = sp.directSize ?? sp.addressMask + 1;
+                if (addr + len <= lim) return sp.directArenaBase + addr;
+                return -1;
+              }
+              for (const rng of sp.staticRanges) {
+                if (needWrite && (!rng.writable || rng.executable)) continue;
+                if (
+                  addr >= rng.base &&
+                  addr - rng.base <= rng.size &&
+                  len <= rng.size - (addr - rng.base)
+                ) {
+                  return rng.arenaOffset + (addr - rng.base);
+                }
+              }
+              return -1;
+            };
+            const dstOff = resolveArenaOff(dstSpace, dstAddr, lenBytes, true);
+            const srcOff = resolveArenaOff(srcSpace, srcAddr, lenBytes, false);
+            if (dstOff >= 0 && srcOff >= 0) {
+              views.u8.copyWithin(dstOff, srcOff, srcOff + lenBytes);
+              if (layout.cores.length > 1) {
+                for (let off = 0; off < lenBytes; off += 16) {
+                  invalidatePeerReservations(
+                    layout,
+                    views,
+                    core.index,
+                    dstSpace.index,
+                    dstAddr + off,
+                  );
+                }
+                invalidatePeerReservations(
+                  layout,
+                  views,
+                  core.index,
+                  dstSpace.index,
+                  dstAddr + lenBytes - 1,
+                );
+              }
+            } else if (
+              callbacks.memCopy !== undefined &&
+              callbacks.memCopy(
+                srcSpace.index,
+                srcAddr,
+                dstSpace.index,
+                dstAddr,
+                1,
+                lenBytes,
+                1,
+              ) === lenBytes
+            ) {
+              // Handled completely by host memCopy
+            } else {
+              // Memmove-safe byte-by-byte fallback via callbacks/spaces
+              const tmp = new Uint8Array(lenBytes);
+              for (let k = 0; k < lenBytes; k++) {
+                const sA = ((srcAddr + k) & srcSpace.addressMask) >>> 0;
+                tmp[k] =
+                  callbacks.mmioRead32(srcSpace.index, sA, 1, 0, insnCycleOff, insnPc) & 0xff;
+              }
+              for (let k = 0; k < lenBytes; k++) {
+                const dA = ((dstAddr + k) & dstSpace.addressMask) >>> 0;
+                callbacks.mmioWrite32(dstSpace.index, dA, 1, tmp[k]!, insnCycleOff, insnPc);
+              }
             }
           }
           break;

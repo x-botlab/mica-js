@@ -2,8 +2,13 @@ import type { InputPath, OperationIR, RegionIR, ValueRegionIR } from '@mica-js/d
 import { analyzeBody } from './analysis.js';
 import type { BodyAnalysis } from './analysis.js';
 import type { Node } from './analysis.js';
-import { proveProcessBatchLoop } from './batch.js';
-import type { ProcessBatchPlan } from './batch.js';
+import { proveBurstProcessLoop, proveProcessBatchLoop } from './batch.js';
+import type {
+  BurstProcessPhase,
+  BurstProcessPlan,
+  BurstProcessProof,
+  ProcessBatchPlan,
+} from './batch.js';
 import { Emitter, local, value } from './compiler.js';
 import { compileSynchronousBody, type SynchronousProgram } from './synchronous.js';
 import { createEnum, runtimeHelpers } from './values.js';
@@ -74,8 +79,10 @@ class ResumableEmitter extends Emitter {
   private graph: InternalGraph | undefined;
   private batchOrdinals: Map<OperationIR, number> | undefined;
   private batchLoops: (ProcessBatchPlan | undefined)[] | undefined;
+  private burstLoops: BurstProcessPlan[] | undefined;
   private resumeBlocks: Map<OperationIR, number> | undefined;
   private readonly batchEnabled: boolean;
+  private readonly burstEnabled: boolean;
   private readonly bindResourcesEnabled: boolean;
   private readonly resolveFunction: ((name: string) => RegionIR | undefined) | undefined;
   private readonly allowCalls: boolean;
@@ -83,6 +90,7 @@ class ResumableEmitter extends Emitter {
   constructor(analysis: BodyAnalysis, options: ResumableCompileOptions, captureMetadata: boolean) {
     super(analysis, options, captureMetadata);
     this.batchEnabled = options.batchLoops === true;
+    this.burstEnabled = options.burstLoops === true;
     this.bindResourcesEnabled = options.bindResources === true;
     this.resolveFunction = options.resolveFunction;
     this.allowCalls = options.resolveFunction !== undefined;
@@ -156,6 +164,10 @@ class ResumableEmitter extends Emitter {
       this.batchLoops = new Array<ProcessBatchPlan | undefined>(this.batchOrdinals.size);
       this.resumeBlocks = new Map();
     }
+    if (this.burstEnabled) {
+      this.burstLoops = [];
+      this.resumeBlocks ??= new Map();
+    }
     for (const node of this.analysis.nodes)
       if ('result' in node.operation) this.types.set(node.operation.result, node.operation.type);
     const entry = this.reserve();
@@ -214,6 +226,9 @@ class ResumableEmitter extends Emitter {
       blocks: this.blocks.length,
       start: 0,
       ...(this.batchLoops !== undefined ? { batchLoops: Object.freeze([...this.batchLoops]) } : {}),
+      ...(this.burstLoops !== undefined && this.burstLoops.length > 0
+        ? { burstLoops: Object.freeze([...this.burstLoops]) }
+        : {}),
     });
   }
 
@@ -344,6 +359,9 @@ class ResumableEmitter extends Emitter {
         const ordinal = this.batchOrdinals?.get(operation);
         const proof =
           ordinal === undefined ? undefined : proveProcessBatchLoop(this.analysis, operation);
+        const burstProof = this.burstEnabled
+          ? proveBurstProcessLoop(this.analysis, operation)
+          : undefined;
         const test = this.reserve();
         const body = this.buildRegion(operation.body, test, { breakTo: cont, continueTo: test }, [
           ...path,
@@ -365,15 +383,26 @@ class ResumableEmitter extends Emitter {
               ? Object.freeze({ ...proof.plan, resumeBlock: resume })
               : undefined;
         }
+        if (burstProof !== undefined && this.burstLoops !== undefined) {
+          const plan = this.finalizeBurstPlan(test, burstProof);
+          if (plan !== undefined) this.burstLoops.push(plan);
+        }
         return test;
       }
       case 'loop': {
+        const burstProof = this.burstEnabled
+          ? proveBurstProcessLoop(this.analysis, operation)
+          : undefined;
         const head = this.reserve();
         const body = this.buildRegion(operation.body, head, { breakTo: cont, continueTo: head }, [
           ...path,
           'body',
         ]);
         this.blocks[head]!.term = { kind: 'jump', to: body };
+        if (burstProof !== undefined && this.burstLoops !== undefined) {
+          const plan = this.finalizeBurstPlan(head, burstProof);
+          if (plan !== undefined) this.burstLoops.push(plan);
+        }
         return head;
       }
       case 'break':
@@ -455,6 +484,40 @@ class ResumableEmitter extends Emitter {
     }
     this.current = undefined;
     block.term = term(slot);
+  }
+
+  private finalizeBurstPlan(
+    loopHeaderBlock: number,
+    proof: BurstProcessProof,
+  ): BurstProcessPlan | undefined {
+    const phases: BurstProcessPhase[] = [];
+    let allConst = true;
+    let cyclePs = 0;
+    let minPhasePs = Infinity;
+    for (const entry of proof.waits) {
+      const resumeBlock = this.resumeBlocks?.get(entry.wait);
+      if (resumeBlock === undefined) return undefined;
+      phases.push(Object.freeze({ resumeBlock, durationPs: entry.durationPs }));
+      if (entry.durationPs > 0) {
+        cyclePs += entry.durationPs;
+        if (entry.durationPs < minPhasePs) minPhasePs = entry.durationPs;
+      } else {
+        allConst = false;
+      }
+    }
+    if (phases.length === 0) return undefined;
+    return Object.freeze({
+      loopHeaderBlock,
+      phases: Object.freeze(phases),
+      cyclePs: allConst ? cyclePs : 0,
+      minPhasePs: minPhasePs === Infinity ? 0 : minPhasePs,
+      fixedCadence: proof.fixedCadence,
+      writtenPins: proof.writtenPins,
+      writtenStates: proof.writtenStates,
+      readMemories: proof.readMemories,
+      writtenMemories: proof.writtenMemories,
+      readsPins: proof.readsPins,
+    });
   }
 
   /** First block after a suspension: restore live slots, then continue. */

@@ -34,7 +34,8 @@ export const dcePass: CpuOptimizationPass = {
         op === CpuOp.WRITE_PIN ||
         op === CpuOp.LOAD_LINK ||
         op === CpuOp.STORE_COND ||
-        op === CpuOp.ATOMIC_CMPSWAP
+        op === CpuOp.ATOMIC_CMPSWAP ||
+        op === CpuOp.MEM_COPY
       ) {
         pendingExit = true;
       } else if (op === CpuOp.LOAD) {
@@ -187,6 +188,14 @@ export const dcePass: CpuOptimizationPass = {
         usedVal[a] = 1;
         usedVal[b] = 1;
         if (op === CpuOp.ATOMIC_CMPSWAP) usedVal[c >>> 12] = 1;
+        continue;
+      }
+
+      if (op === CpuOp.MEM_COPY) {
+        markAllLive();
+        usedVal[a] = 1;
+        usedVal[b] = 1;
+        usedVal[c] = 1;
         continue;
       }
 

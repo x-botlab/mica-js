@@ -104,7 +104,7 @@ export {
   type SynchronousRunner,
 } from './synchronous.js';
 export { compileResumableBody } from './resumable.js';
-export { proveJitBatch } from './batch.js';
+export { proveBurstProcessLoop, proveJitBatch } from './batch.js';
 export type {
   BatchEffect,
   BatchLimit,
@@ -112,6 +112,9 @@ export type {
   BatchPlan,
   BatchScalar,
   BatchStateWrite,
+  BurstProcessPhase,
+  BurstProcessPlan,
+  BurstProcessProof,
   ProcessBatchPlan,
 } from './batch.js';
 export { RESUMABLE_RECEIVE, RESUMABLE_TICKS } from './types.js';

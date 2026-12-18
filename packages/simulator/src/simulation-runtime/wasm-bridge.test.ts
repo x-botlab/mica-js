@@ -1,4 +1,4 @@
-import { combineIntents } from '@mica-js/compiler';
+import { combineIntents, type CpuIrBuilder, type WasmSwitchedBridge } from '@mica-js/compiler';
 import { createDeviceBuilder, types } from '@mica-js/device-model';
 import { describe, expect, it } from 'vitest';
 import { createBoard, createDeviceLibrary } from '../runtime';
@@ -2431,6 +2431,294 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
     }
   });
 
+  it('compiles serial SPI/I2C reaction with pure derived record and single-pin capture reads into WasmSwitchedBridge with zero JS exits and precise parity', () => {
+    const mcuB = createDeviceBuilder({ name: 'SpiMcu' });
+    mcuB.memory({ name: 'flash', length: 256 });
+    mcuB.pin({ name: 'VDD' });
+    mcuB.pin({ name: 'GND' });
+    mcuB.pin({ name: 'SCLK', low: 0.8, high: 2.0 });
+    mcuB.pin({ name: 'MOSI', low: 0.8, high: 2.0 });
+    mcuB.pin({ name: 'CS', low: 0.8, high: 2.0 });
+    const mcuModel = mcuB.finish();
+
+    const oledB = createDeviceBuilder({ name: 'SerialOled' });
+    const BusSnap = oledB.record({
+      name: 'BusSnap',
+      fields: {
+        csActive: types.bool,
+        mosiBit: types.number,
+      },
+    });
+    oledB.pin({ name: 'SCLK', low: 0.8, high: 2.0 });
+    oledB.pin({ name: 'MOSI', low: 0.8, high: 2.0 });
+    oledB.pin({ name: 'CS', low: 0.8, high: 2.0 });
+    oledB.state({ name: 'shift', type: types.number, initial: 0 });
+    oledB.state({ name: 'bits', type: types.number, initial: 0 });
+    oledB.state({ name: 'written', type: types.number, initial: 0 });
+    oledB.memory({ name: 'gram', length: 64 });
+
+    oledB.derived({ name: 'bus', type: BusSnap }, (d) => {
+      const csActive = d.equal(
+        types.logic,
+        d.field(d.readSample('CS'), 'level'),
+        types.logic.members.low,
+      );
+      const mosiBit = d.select(
+        types.number,
+        d.equal(types.logic, d.field(d.readSample('MOSI'), 'level'), types.logic.members.high),
+        (t) => t.constant(types.number, 1),
+        (f) => f.constant(types.number, 0),
+      );
+      d.returnValue(d.record(BusSnap, { csActive, mosiBit }));
+    });
+
+    oledB.reaction(
+      {
+        name: 'onSclk',
+        sourcePath: ['SCLK', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'prev',
+        current: 'curr',
+        captures: [
+          { name: 'capMosi', type: types.logic },
+          { name: 'capCs', type: types.sample },
+        ],
+      },
+      {
+        capMosi: (v) => v.returnValue(v.field(v.readSample('MOSI'), 'level')),
+        capCs: (v) => v.returnValue(v.readSample('CS')),
+      },
+      (body, { previous, current, captures }) => {
+        body.if(
+          body.and(body.equal(types.logic, previous, types.logic.members.low), (r) =>
+            r.equal(types.logic, current, types.logic.members.high),
+          ),
+          (rising) => {
+            const snap = rising.readDerived('bus', BusSnap);
+            const ok = rising.and(rising.field(snap, 'csActive'), (r) =>
+              r.equal(types.logic, r.field(captures.capCs, 'level'), types.logic.members.low),
+            );
+            rising.if(ok, (active) => {
+              const bitFromCap = active.select(
+                types.number,
+                active.equal(types.logic, captures.capMosi, types.logic.members.high),
+                (t) => t.constant(types.number, 1),
+                (f) => f.constant(types.number, 0),
+              );
+              const bit = active.bitAnd(active.field(snap, 'mosiBit'), bitFromCap);
+              const nextShift = active.bitAnd(
+                active.bitOr(
+                  active.shiftLeft(
+                    active.readState('shift', types.number),
+                    active.constant(types.number, 1),
+                  ),
+                  bit,
+                ),
+                active.constant(types.number, 0xff),
+              );
+              const nextBits = active.add(
+                active.readState('bits', types.number),
+                active.constant(types.number, 1),
+              );
+              active.if(
+                active.equal(types.number, nextBits, active.constant(types.number, 8)),
+                (full) => {
+                  const idx = full.readState('written', types.number);
+                  full.store8('gram', idx, nextShift);
+                  full.writeState('written', full.add(idx, full.constant(types.number, 1)));
+                  full.writeState('bits', full.constant(types.number, 0));
+                  full.writeState('shift', full.constant(types.number, 0));
+                },
+                (more) => {
+                  more.writeState('shift', nextShift);
+                  more.writeState('bits', nextBits);
+                },
+              );
+            });
+          },
+        );
+      },
+    );
+    const oledModel = oledB.finish();
+
+    const payload = new Uint8Array(16);
+    for (let i = 0; i < payload.length; i++) payload[i] = (0x5a + i * 19) & 0xff;
+
+    const runScenario = (execution: 'throughput' | 'precise', wasmShards: boolean) => {
+      const prog = new Uint8Array(64);
+      const dv = new DataView(prog.buffer);
+      // 0: CS=0, SCLK=0, r0=0 (byte idx), r1=7 (bit idx)
+      // 4: MOSI = (payload[r0] >> r1) & 1; SCLK=1
+      // 8: SCLK=0; advance r1/r0; loop to 4 while r0 < 16 else halt
+      dv.setUint32(0, 1, true);
+      dv.setUint32(4, 2, true);
+      dv.setUint32(8, 3, true);
+      dv.setUint32(12, 99, true);
+
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create(ctx) {
+            const clock = ctx.createClockDomain({ cyclePs: 100 });
+            const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32, pageBits: 12 });
+            bus.mapMemory({
+              base: 0,
+              size: 256,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            ctx.loadBytes('flash', prog, 0);
+            ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'spi-bitbang',
+              clock,
+              codeSpace: bus,
+              powerPins: { high: 'VDD', low: 'GND' },
+              registers: [
+                { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+                { name: 'r0', type: 'u32', initial: 0 },
+                { name: 'r1', type: 'u32', initial: 7 },
+                { name: 'r2', type: 'u32', initial: 0 },
+              ],
+              decodeInstruction(pc: number, code: Uint8Array, base: number, ir: CpuIrBuilder) {
+                const op = new DataView(code.buffer, code.byteOffset, code.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op === 1) {
+                  ir.writePinDrive('CS', ir.constI32(0), 25);
+                  ir.writePinDrive('SCLK', ir.constI32(0), 25);
+                  ir.writePinDrive('MOSI', ir.constI32(0), 25);
+                  ir.writeReg('r0', ir.constI32(0));
+                  ir.writeReg('r1', ir.constI32(7));
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 2) {
+                  // Compute deterministic byte = (0x5a + r0 * 19) & 0xff, extract bit r1
+                  const byteVal = ir.andI32(
+                    ir.addI32(ir.constI32(0x5a), ir.mulI32(ir.readReg('r0'), ir.constI32(19))),
+                    ir.constI32(0xff),
+                  );
+                  const bit = ir.andI32(ir.shrUI32(byteVal, ir.readReg('r1')), ir.constI32(1));
+                  ir.writePinDrive('MOSI', bit, 25);
+                  ir.writePinDrive('SCLK', ir.constI32(1), 25);
+                  ir.fallthrough(pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 3) {
+                  ir.writePinDrive('SCLK', ir.constI32(0), 25);
+                  const r1 = ir.readReg('r1');
+                  const r0 = ir.readReg('r0');
+                  const nextR1 = ir.select(
+                    ir.eqzI32(r1),
+                    ir.constI32(7),
+                    ir.subI32(r1, ir.constI32(1)),
+                  );
+                  const nextR0 = ir.select(ir.eqzI32(r1), ir.addI32(r0, ir.constI32(1)), r0);
+                  ir.writeReg('r1', nextR1);
+                  ir.writeReg('r0', nextR0);
+                  ir.condBranch(ir.ltUI32(nextR0, ir.constI32(payload.length)), 4, pc + 4);
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            });
+            return { sync() {}, dispose() {} };
+          },
+        },
+        {
+          id: 'oled',
+          model: oledModel,
+          create: () => ({ sync() {}, dispose() {} }),
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'mcu', type: 'mcu' },
+            { id: 'oled', type: 'oled' },
+          ],
+          nets: [
+            { id: 'vdd', voltage: 3.3, pins: [{ instance: 'mcu', pin: 'VDD' }] },
+            { id: 'gnd', voltage: 0, pins: [{ instance: 'mcu', pin: 'GND' }] },
+            {
+              id: 'sclk',
+              pins: [
+                { instance: 'mcu', pin: 'SCLK' },
+                { instance: 'oled', pin: 'SCLK' },
+              ],
+            },
+            {
+              id: 'mosi',
+              pins: [
+                { instance: 'mcu', pin: 'MOSI' },
+                { instance: 'oled', pin: 'MOSI' },
+              ],
+            },
+            {
+              id: 'cs',
+              pins: [
+                { instance: 'mcu', pin: 'CS' },
+                { instance: 'oled', pin: 'CS' },
+              ],
+            },
+          ],
+        },
+        { execution, wasmShards },
+      );
+
+      let jsSettleCalls = 0;
+      const bAny = board as unknown as {
+        settleFusedSwitched?: (time: number, initiator?: Instance) => boolean;
+      };
+      if (typeof bAny.settleFusedSwitched === 'function') {
+        const orig = bAny.settleFusedSwitched.bind(board);
+        bAny.settleFusedSwitched = (time: number, initiator?: Instance) => {
+          jsSettleCalls++;
+          return orig(time, initiator);
+        };
+      }
+
+      board.runUntil(200_000);
+      const instances = (board as unknown as { instances: readonly Instance[] }).instances;
+      const oled = instances[1]!;
+      const gram = new Uint8Array(oled.memory('gram').slice(0, payload.length));
+      const written = oled.states.get('written') as number;
+      const cpuCores = (
+        board as unknown as {
+          cpuCores?: readonly { runtime?: { wasmBridge?: WasmSwitchedBridge } }[];
+        }
+      ).cpuCores;
+      const bridgeRef = cpuCores?.[0]?.runtime?.wasmBridge;
+      const diag = bridgeRef !== undefined ? wasmBridgeDiagnostics.get(bridgeRef) : undefined;
+      const fusion = fusionReport(board);
+      board.dispose();
+      return { gram, written, diag, fusion, jsSettleCalls };
+    };
+
+    const preciseRes = runScenario('precise', false);
+    const tpWasmRes = runScenario('throughput', true);
+
+    expect(preciseRes.written).toBe(payload.length);
+    expect([...preciseRes.gram]).toEqual([...payload]);
+    expect(tpWasmRes.written).toBe(payload.length);
+    expect([...tpWasmRes.gram]).toEqual([...payload]);
+
+    // Verify the serial reaction with derived record + single-pin captures compiled into WasmSwitchedBridge!
+    expect(tpWasmRes.diag).toBeDefined();
+    expect(tpWasmRes.diag!.compiledReactionCount).toBe(1);
+    expect(tpWasmRes.diag!.compiledReactionIndices).toEqual([2]); // SCLK pin index on mcu
+    // After initial handle learning (first ~2 writes), all 128 SCLK rising edges execute in Wasm with zero JS reaction exits!
+    expect(tpWasmRes.fusion.fusedSyncDispatches).toBeGreaterThanOrEqual(payload.length * 8);
+    expect(tpWasmRes.jsSettleCalls).toBeLessThanOrEqual(4);
+  });
+
   it('admits pure scalar state-expression-guarded reactions as skip guards and invalidates on state change (#162)', () => {
     const mcuBuilder = createDeviceBuilder({ name: 'StateGuardMcu' });
     mcuBuilder.pin({ name: 'vdd', low: 0.8, high: 2.0 });
@@ -2476,6 +2764,8 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
     );
     const mcuModel = mcuBuilder.finish();
 
+    // Peripheral with a Wasm-compilable reaction on `wr` that samples `tx` (so WasmSwitchedBridge is active
+    // and `tx` only has the state-guarded reaction `mcu.txAfGuard` as a directSync target)
     const periphBuilder = createDeviceBuilder({ name: 'StateGuardSink' });
     periphBuilder.pin({ name: 'tx', low: 0.8, high: 2.0 });
     periphBuilder.pin({ name: 'wr', low: 0.8, high: 2.0 });

@@ -92,6 +92,7 @@ export function hasValArgA(op: CpuOp): boolean {
     case CpuOp.LOAD_LINK:
     case CpuOp.STORE_COND:
     case CpuOp.ATOMIC_CMPSWAP:
+    case CpuOp.MEM_COPY:
     case CpuOp.WRITE_PIN:
     case CpuOp.COND_BRANCH:
     case CpuOp.JUMP:
@@ -118,6 +119,7 @@ export function hasValArgB(op: CpuOp): boolean {
     case CpuOp.STORE:
     case CpuOp.STORE_COND:
     case CpuOp.ATOMIC_CMPSWAP:
+    case CpuOp.MEM_COPY:
       return true;
     default:
       return false;
@@ -133,6 +135,7 @@ export function hasValArgC(op: CpuOp): boolean {
     case CpuOp.FMA_F32:
     case CpuOp.FMA_F64:
     case CpuOp.SELECT:
+    case CpuOp.MEM_COPY:
       return true;
     default:
       return false;

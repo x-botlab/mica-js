@@ -111,12 +111,16 @@ export const CCB_RUN_STATE_OFF = 0x0c; // u32
 export const CCB_BURST_END_PS_OFF = 0x10; // i64
 export const CCB_INSN_COUNT_OFF = 0x18; // u64
 export const CCB_CYCLE_REM_OFF = 0x20; // u32 (remaining cycles in exited block for precise time projection)
+export const CCB_CLOCK_BASE_PS_OFF = 0x28; // i64 (burst startPs for zero-exit clock/counter reads)
+export const CCB_CODE_EPOCH_OFF = 0x30; // u32 (monotonically incremented on code/flash write or loadBytes)
 export const CCB_DEFERRED_PIN_DIRTY_OFF = 0x34; // u32 (non-zero when any deferrable pin drive changed since last flush)
 // Cache Line 1 (0x40..0x7f): inter-core snooped / synchronization fields
 export const CCB_ATTENTION_OFF = 0x40; // u32
 export const CCB_EXCL_ADDR_OFF = 0x48; // u64
 export const CCB_EXCL_MASK_OFF = 0x50; // u32 (bitmask of cores holding valid reservation)
 export const CCB_EXCL_VALID_OFF = 0x54; // u32 (1 = valid reservation on this core)
+export const CCB_IRQ_PENDING_OFF = 0x58; // u32 (pending IRQ bitmap for 1-instruction back-edge check)
+export const CCB_IRQ_ENABLED_OFF = 0x5c; // u32 (enabled IRQ bitmap for 1-instruction back-edge check)
 // Cache Line 2 (0x80..0xbf): cold exit / trap / fault metadata
 export const CCB_EXIT_REASON_OFF = 0x80; // u32
 export const CCB_TRAP_ID_OFF = 0x84; // u32
@@ -197,6 +201,7 @@ export interface CpuSpaceLayout {
   readonly tlbEntries: number;
   readonly directMode: boolean;
   readonly directArenaBase: number;
+  readonly directSize?: number | undefined;
   readonly directWritable: boolean;
   readonly directExecutable: boolean;
   readonly directMemory?: string | undefined;
@@ -430,6 +435,14 @@ export interface CpuIrBuilder {
     expected: CpuValue,
     replacement: CpuValue,
   ): CpuValue;
+  /** Bulk byte copy between address spaces (memmove-safe; lowers to native Wasm `memory.copy`). */
+  memCopy?(
+    dstSpace: string,
+    dstAddr: CpuValue,
+    srcSpace: string,
+    srcAddr: CpuValue,
+    lengthBytes: CpuValue,
+  ): void;
 
   // Pin I/O & exact timestamp
   readPinLevel(pin: string): CpuValue;
@@ -515,7 +528,62 @@ export type CpuLoopFoldPlan =
       readonly limit: number;
       readonly mask: number;
       readonly loopCycles: number;
-    };
+    }
+  | CpuSimdLoopPlan;
+
+export interface CpuSimdInduction {
+  readonly regIndex: number;
+  readonly step: number;
+  readonly mask: number;
+}
+
+export interface CpuSimdReduction {
+  readonly regIndex: number;
+  readonly op: 'add' | 'or' | 'xor';
+  readonly deltaValId: number;
+}
+
+export interface CpuSimdMemAccess {
+  readonly opIdx: number;
+  readonly isStore: boolean;
+  readonly spaceIndex: number;
+  readonly width: 1 | 2 | 4;
+  readonly signed: boolean;
+  /** Pointer base register (induction or loop-invariant), or -1 if purely constant/index. */
+  readonly baseRegIndex: number;
+  /** Optional index register (induction or loop-invariant), or -1 if unused. */
+  readonly idxRegIndex: number;
+  readonly idxScale: number;
+  /** Per-iteration byte stride: must equal width (unit forward stride) or 0 (invariant load). */
+  readonly byteStride: number;
+  /** Signed constant byte offset relative to base + idx * idxScale. */
+  readonly constOffset: number;
+  /** SSA value ID produced (LOAD) or consumed (STORE). */
+  readonly valId: number;
+}
+
+export interface CpuSimdInvariantRegGuard {
+  readonly regIndex: number;
+  readonly maxUnsigned?: number | undefined;
+}
+
+export interface CpuSimdLoopPlan {
+  readonly kind: 'simd';
+  readonly lanes: 4 | 8 | 16;
+  readonly laneMode: 'i8x16' | 'i16x8' | 'i16x8_dot' | 'i32x4';
+  readonly cntRegIndex: number;
+  readonly cntStep: number;
+  readonly cntLimit: number;
+  readonly cntLimitRegIndex: number;
+  readonly cntMask: number;
+  readonly cntCondOp: CpuAffineCondOp;
+  readonly inductions: readonly CpuSimdInduction[];
+  readonly reductions: readonly CpuSimdReduction[];
+  readonly memAccesses: readonly CpuSimdMemAccess[];
+  readonly invariantRegs: readonly CpuSimdInvariantRegGuard[];
+  readonly bodyOps: readonly number[];
+  readonly loopCycles: number;
+}
 
 export interface CpuBlock {
   readonly coreIndex: number;

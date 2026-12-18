@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createDeviceBuilder, types } from '@mica-js/device-model';
 import {
   BRIDGE_ERR_INVALID_INT,
   BRIDGE_ERR_NONE,
@@ -1248,4 +1249,229 @@ test('wasm bridge ReactionWasmEmitter native i32 ops, pure-arm OP_SELECT, and st
   assert.equal(writePinWasm(0, 2, 1), 1);
   assert.equal(settleFusedWasm(300), -1);
   assert.equal(i32[BRIDGE_HDR_ERROR_CODE >>> 2], BRIDGE_ERR_INVALID_INT);
+});
+
+test('wasm bridge folds pure derived records and single-pin capture reads for serial SPI/I2C reactions', () => {
+  const b = createDeviceBuilder({ name: 'SerialScreen' });
+  const BusRec = b.record({
+    name: 'BusRec',
+    fields: {
+      active: types.bool,
+      bit: types.number,
+    },
+  });
+  b.pin({ name: 'sclk', low: 0.8, high: 2.0 });
+  b.pin({ name: 'mosi', low: 0.8, high: 2.0 });
+  b.pin({ name: 'cs', low: 0.8, high: 2.0 });
+  b.state({ name: 'shift', type: types.number, initial: 0 });
+  b.state({ name: 'bitCount', type: types.number, initial: 0 });
+  b.state({ name: 'byteCount', type: types.number, initial: 0 });
+  b.memory({ name: 'gram', length: 32 });
+
+  b.derived({ name: 'busSnap', type: BusRec }, (d) => {
+    const csLow = d.equal(
+      types.logic,
+      d.field(d.readSample('cs'), 'level'),
+      types.logic.members.low,
+    );
+    const bitNum = d.select(
+      types.number,
+      d.equal(types.logic, d.field(d.readSample('mosi'), 'level'), types.logic.members.high),
+      (t) => t.constant(types.number, 1),
+      (f) => f.constant(types.number, 0),
+    );
+    d.returnValue(d.record(BusRec, { active: csLow, bit: bitNum }));
+  });
+
+  b.reaction(
+    {
+      name: 'onSclk',
+      sourcePath: ['sclk', 'sample', 'level'],
+      sourceType: types.logic,
+      previous: 'prev',
+      current: 'curr',
+      captures: [
+        { name: 'capMosi', type: types.logic },
+        { name: 'capCsSample', type: types.sample },
+      ],
+    },
+    {
+      capMosi: (v) => v.returnValue(v.field(v.readSample('mosi'), 'level')),
+      capCsSample: (v) => v.returnValue(v.readSample('cs')),
+    },
+    (body, { previous, current, captures }) => {
+      body.if(
+        body.and(body.equal(types.logic, previous, types.logic.members.low), (r) =>
+          r.equal(types.logic, current, types.logic.members.high),
+        ),
+        (rising) => {
+          const snap = rising.readDerived('busSnap', BusRec);
+          const csOk = rising.and(rising.field(snap, 'active'), (r) =>
+            r.equal(types.logic, r.field(captures.capCsSample, 'level'), types.logic.members.low),
+          );
+          rising.if(csOk, (active) => {
+            const capBit = active.select(
+              types.number,
+              active.equal(types.logic, captures.capMosi, types.logic.members.high),
+              (t) => t.constant(types.number, 1),
+              (f) => f.constant(types.number, 0),
+            );
+            // Both derived record field and capture agree on bit value
+            const bit = active.bitOr(active.field(snap, 'bit'), capBit);
+            const nextShift = active.bitAnd(
+              active.bitOr(
+                active.shiftLeft(
+                  active.readState('shift', types.number),
+                  active.constant(types.number, 1),
+                ),
+                bit,
+              ),
+              active.constant(types.number, 0xff),
+            );
+            const nextBits = active.add(
+              active.readState('bitCount', types.number),
+              active.constant(types.number, 1),
+            );
+            active.if(
+              active.equal(types.number, nextBits, active.constant(types.number, 8)),
+              (full) => {
+                const idx = full.readState('byteCount', types.number);
+                full.store8('gram', idx, nextShift);
+                full.writeState('byteCount', full.add(idx, full.constant(types.number, 1)));
+                full.writeState('bitCount', full.constant(types.number, 0));
+                full.writeState('shift', full.constant(types.number, 0));
+              },
+              (more) => {
+                more.writeState('shift', nextShift);
+                more.writeState('bitCount', nextBits);
+              },
+            );
+          });
+        },
+      );
+    },
+  );
+
+  const model = b.finish();
+  const reactionDecl = model.declarations.find((d) => d.kind === 'reaction');
+  const derivedMap = new Map(
+    model.declarations.filter((d) => d.kind === 'derived').map((d) => [d.name, d]),
+  );
+
+  const bridge = compileWasmBoardBridge({
+    mcuPinCount: 3, // 0=sclk, 1=mosi, 2=cs
+    extPinCount: 0,
+    targets: [
+      {
+        stateNames: ['shift', 'bitCount', 'byteCount'],
+        stateKinds: ['number', 'number', 'number'],
+        constValues: new Map(),
+        memoryNames: ['gram'],
+        memoryLengths: [32],
+        functions: new Map(),
+        derived: derivedMap,
+      },
+    ],
+    reactions: [
+      {
+        mcuPinIdx: 0,
+        targetIdx: 0,
+        body: reactionDecl.body,
+        captures: reactionDecl.captures.map((c) => c.value),
+        pinSources: new Map([
+          ['mosi', { kind: 'mcuPin', mcuPinIdx: 1, side: 1 }],
+          ['cs', { kind: 'mcuPin', mcuPinIdx: 2, side: 1 }],
+        ]),
+      },
+    ],
+  });
+
+  assert.ok(
+    bridge,
+    'reaction with derived record and pin captures must compile into WasmSwitchedBridge',
+  );
+  assert.deepEqual(bridge.compiledReactionIndices, [0]);
+
+  const instance = new globalThis.WebAssembly.Instance(bridge.module, {});
+  const mem = instance.exports.memory;
+  const i32 = new Int32Array(mem.buffer);
+  const f64 = new Float64Array(mem.buffer);
+  const u8 = new Uint8Array(mem.buffer);
+  const writePinWasm = instance.exports.writePinWasm;
+  const settleFusedWasm = instance.exports.settleFusedWasm;
+
+  i32[BRIDGE_HDR_STAGED_PIN_IDX >>> 2] = -1;
+  i32[BRIDGE_HDR_MCU_PIN_COUNT >>> 2] = 3;
+
+  // Configure pins: 0=sclk (fused rising), 1=mosi (plain), 2=cs (plain)
+  for (const p of [1, 2]) {
+    const base = pinBaseI32(p);
+    i32[base + (PIN_OFF_ENABLED >>> 2)] = 1;
+    i32[base + (PIN_OFF_IS_FUSED >>> 2)] = 0;
+    i32[base + (PIN_OFF_HANDLE0 >>> 2)] = 1;
+    i32[base + (PIN_OFF_HANDLE1 >>> 2)] = 2;
+    i32[base + (PIN_OFF_CUR_HANDLE >>> 2)] = 1;
+    i32[base + (PIN_OFF_CUR_SLOT >>> 2)] = 0;
+    i32[base + (PIN_OFF_CUR_LEVEL0 >>> 2)] = PIN_LEVEL_LOW;
+    i32[base + (PIN_OFF_CUR_LEVEL1 >>> 2)] = PIN_LEVEL_LOW;
+    i32[base + (PIN_OFF_META >>> 2)] = packPinMeta({
+      s0l0: PIN_LEVEL_LOW,
+      s0l1: PIN_LEVEL_LOW,
+      s1l0: PIN_LEVEL_HIGH,
+      s1l1: PIN_LEVEL_HIGH,
+    });
+  }
+  {
+    const base = pinBaseI32(0);
+    i32[base + (PIN_OFF_ENABLED >>> 2)] = 1;
+    i32[base + (PIN_OFF_IS_FUSED >>> 2)] = 1;
+    i32[base + (PIN_OFF_HANDLE0 >>> 2)] = 1;
+    i32[base + (PIN_OFF_HANDLE1 >>> 2)] = 2;
+    i32[base + (PIN_OFF_CUR_HANDLE >>> 2)] = 1;
+    i32[base + (PIN_OFF_CUR_SLOT >>> 2)] = 0;
+    i32[base + (PIN_OFF_CUR_LEVEL0 >>> 2)] = PIN_LEVEL_LOW;
+    i32[base + (PIN_OFF_CUR_LEVEL1 >>> 2)] = PIN_LEVEL_LOW;
+    i32[base + (PIN_OFF_REACT_PREV >>> 2)] = PIN_LEVEL_LOW;
+    i32[base + (PIN_OFF_REACT_FN_IDX >>> 2)] = 0;
+    i32[base + (PIN_OFF_META >>> 2)] = packPinMeta({
+      s0l0: PIN_LEVEL_LOW,
+      s0l1: PIN_LEVEL_LOW,
+      s1l0: PIN_LEVEL_HIGH,
+      s1l1: PIN_LEVEL_HIGH,
+      reactPinInNet: 1,
+      hasEdgeGuard: true,
+      hasReqPrev: true,
+      reqPrev: PIN_LEVEL_LOW,
+      hasReqCurr: true,
+      reqCurr: PIN_LEVEL_HIGH,
+      reactEnabled: true,
+    });
+  }
+
+  const tLayout = bridge.targets[0];
+  const gramMetaI32 = tLayout.memMetaOffset >>> 2;
+  i32[gramMetaI32] = 32;
+  i32[gramMetaI32 + 1] = 0;
+  i32[gramMetaI32 + 2] = 0;
+
+  // Shift out 3 bytes MSB-first: 0xA5, 0x3C, 0xF1 with CS low (handle 1)
+  const expectedBytes = [0xa5, 0x3c, 0xf1];
+  let ts = 100;
+  for (const byte of expectedBytes) {
+    for (let bit = 7; bit >= 0; bit--) {
+      const lvlHandle = ((byte >>> bit) & 1) !== 0 ? 2 : 1;
+      assert.equal(writePinWasm(1, lvlHandle, 1), 0); // MOSI
+      assert.equal(writePinWasm(0, 2, 1), 1); // SCLK rising -> staged
+      assert.equal(settleFusedWasm(ts), 0); // settle in Wasm
+      ts += 10;
+      assert.equal(writePinWasm(0, 1, 1), 0); // SCLK falling -> skipped by edgeGuard
+      ts += 10;
+    }
+  }
+
+  assert.equal(i32[BRIDGE_HDR_ERROR_CODE >>> 2], BRIDGE_ERR_NONE);
+  assert.equal(f64[(tLayout.statesOffset >>> 3) + 2], 3); // byteCount === 3
+  assert.equal(u8[tLayout.memDataOffsets[0] + 0], 0xa5);
+  assert.equal(u8[tLayout.memDataOffsets[0] + 1], 0x3c);
+  assert.equal(u8[tLayout.memDataOffsets[0] + 2], 0xf1);
 });

@@ -165,13 +165,47 @@ const SUPPORTED_NUMERIC_OPS = new Set(['abs', 'floor', 'ceil', 'trunc', 'sqrt', 
 
 type PrimitiveKind = 'f64' | 'bool' | 'enum';
 type ReactionValKind = PrimitiveKind | 'i32_s' | 'i32_u';
-type ReactValKind = PrimitiveKind | 'sample';
+interface RecordValKind {
+  readonly kind: 'record';
+  readonly fields: ReadonlyMap<string, ReactValKind>;
+}
+type ReactValKind = PrimitiveKind | 'sample' | RecordValKind;
+
+function isRecordValKind(k: ReactValKind | undefined): k is RecordValKind {
+  return typeof k === 'object' && k !== null && k.kind === 'record';
+}
+
+function sameReactValKind(a: ReactValKind | undefined, b: ReactValKind | undefined): boolean {
+  if (a === b) return true;
+  if (!isRecordValKind(a) || !isRecordValKind(b)) return false;
+  if (a.fields.size !== b.fields.size) return false;
+  for (const [k, av] of a.fields) {
+    if (!b.fields.has(k) || !sameReactValKind(av, b.fields.get(k))) return false;
+  }
+  return true;
+}
+
+function isStorableValKind(k: ReactValKind | undefined): boolean {
+  if (k === undefined || k === 'sample') return false;
+  if (!isRecordValKind(k)) return true;
+  for (const fv of k.fields.values()) {
+    if (!isStorableValKind(fv)) return false;
+  }
+  return true;
+}
 
 interface ReactionValBinding {
   readonly localIndex: number;
-  readonly kind: ReactionValKind;
+  readonly kind: ReactionValKind | 'record';
   readonly constF64?: number;
   readonly constI32?: number;
+  readonly recordFields?: ReadonlyMap<string, ReactionValBinding>;
+}
+
+interface VarBinding {
+  readonly localIndex: number;
+  readonly kind: PrimitiveKind | 'record';
+  readonly recordFields?: ReadonlyMap<string, VarBinding>;
 }
 
 interface ResolvedBodyInfo {
@@ -318,7 +352,7 @@ function wasmTypeForKind(kind: PrimitiveKind): ValType {
   return kind === 'f64' ? VAL_F64 : VAL_I32;
 }
 
-function isNumericKind(kind: ReactionValKind): boolean {
+function isNumericKind(kind: ReactionValKind | 'record'): boolean {
   return kind === 'f64' || kind === 'i32_s' || kind === 'i32_u';
 }
 
@@ -380,13 +414,80 @@ function analyzeReaction(
     readonly alwaysBails: boolean;
   }
 
-  const analyzeBody = (region: RegionIR, isRoot: boolean): ResolvedBodyInfo | undefined => {
-    const valueKinds = new Map<number, ReactValKind>();
-    const samplePins = new Map<number, string>();
-    const localKinds = new Map<number, PrimitiveKind>();
+  const analyzeBody = (
+    region: RegionIR,
+    isRoot: boolean,
+    captures?: readonly ValueRegionIR[],
+  ): ResolvedBodyInfo | undefined => {
+    let valueKinds = new Map<number, ReactValKind>();
+    let samplePins = new Map<number, string>();
+    let localKinds = new Map<number, ReactValKind>();
+    const captureKinds: ReactValKind[] = [];
     const paramKinds: PrimitiveKind[] = [];
     let returnKind: PrimitiveKind | undefined;
     let sawReturn = false;
+
+    let isolatedReturnKind: ReactValKind | undefined;
+    let inIsolatedValue = false;
+
+    const analyzeIsolatedValueRegion = (vr: ValueRegionIR): VisitOutcome | undefined => {
+      const savedValues = valueKinds;
+      const savedSamples = samplePins;
+      const savedLocals = localKinds;
+      const savedIsoRet = isolatedReturnKind;
+      const savedInIso = inIsolatedValue;
+      valueKinds = new Map();
+      samplePins = new Map();
+      localKinds = new Map();
+      isolatedReturnKind = undefined;
+      inIsolatedValue = true;
+      try {
+        // Straight-line pure expression ending in `returnValue` or `yield`
+        const ops = vr.body.operations;
+        if (ops.length === 0) return undefined;
+        const tail = ops[ops.length - 1]!;
+        if (tail.kind !== 'returnValue' && tail.kind !== 'yield') return undefined;
+        // Reject early returnValue inside nested control flow for inline folding
+        for (let i = 0; i < ops.length - 1; i++) {
+          if (ops[i]!.kind === 'returnValue' || ops[i]!.kind === 'return') return undefined;
+        }
+        const out = visit(vr.body, true, false, false);
+        if (out === undefined) return undefined;
+        const yk = out.yieldedKind ?? isolatedReturnKind;
+        return { yieldedKind: yk, mutated: out.mutated, alwaysBails: out.alwaysBails };
+      } finally {
+        valueKinds = savedValues;
+        samplePins = savedSamples;
+        localKinds = savedLocals;
+        isolatedReturnKind = savedIsoRet;
+        inIsolatedValue = savedInIso;
+      }
+    };
+
+    const classifyConstant = (
+      c: Extract<OperationIR, { kind: 'constant' }>['constant'] | number | boolean,
+    ): ReactValKind | undefined => {
+      if (typeof c === 'number') return 'f64';
+      if (typeof c === 'boolean') return 'bool';
+      if (c.kind === 'number') return 'f64';
+      if (c.kind === 'bool') return 'bool';
+      if (c.kind === 'enum') {
+        enumRegistry.codeFor(c.member);
+        return 'enum';
+      }
+      if (c.kind === 'record') {
+        const fields = new Map<string, ReactValKind>();
+        for (const f of c.fields) {
+          const fk = classifyConstant(
+            f.value as Extract<OperationIR, { kind: 'constant' }>['constant'] | number | boolean,
+          );
+          if (fk === undefined) return undefined;
+          fields.set(f.name, fk);
+        }
+        return { kind: 'record', fields };
+      }
+      return undefined;
+    };
 
     const rollbackBranch = (savedMems: ReadonlySet<number>, savedCalleeLen: number): void => {
       usedMemories.clear();
@@ -401,6 +502,7 @@ function analyzeReaction(
       body: RegionIR,
       isValueRegion: boolean,
       outerMutated: boolean,
+      allowRootOps = isRoot,
     ): VisitOutcome | undefined => {
       let yieldedKind: ReactValKind | undefined;
       let mutated = outerMutated;
@@ -409,30 +511,38 @@ function analyzeReaction(
         if (SUSPENSION_OPS.has(op.kind)) return undefined;
         switch (op.kind) {
           case 'constant': {
-            const c = op.constant;
-            if (c.kind === 'number') {
-              valueKinds.set(op.result, 'f64');
-            } else if (c.kind === 'bool') {
-              valueKinds.set(op.result, 'bool');
-            } else if (c.kind === 'enum') {
-              enumRegistry.codeFor(c.member);
-              valueKinds.set(op.result, 'enum');
-            } else {
-              return undefined;
-            }
+            const ck = classifyConstant(op.constant);
+            if (ck === undefined) return undefined;
+            valueKinds.set(op.result, ck);
             break;
           }
           case 'parameter': {
             const k = classifyValueType(op.type);
-            if (k === undefined || k === 'sample' || op.index < 0 || isRoot) return undefined;
+            if (
+              k === undefined ||
+              k === 'sample' ||
+              isRecordValKind(k) ||
+              op.index < 0 ||
+              allowRootOps
+            ) {
+              return undefined;
+            }
             while (paramKinds.length <= op.index) paramKinds.push('f64');
             paramKinds[op.index] = k;
             valueKinds.set(op.result, k);
             break;
           }
           case 'reactionValue': {
-            if (!isRoot || op.type.kind !== 'enum') return undefined;
+            if (!allowRootOps || op.type.kind !== 'enum') return undefined;
             valueKinds.set(op.result, 'enum');
+            break;
+          }
+          case 'reactionCapture': {
+            if (!allowRootOps) return undefined;
+            const ck = captureKinds[op.index];
+            if (ck === undefined) return undefined;
+            valueKinds.set(op.result, ck);
+            if (ck === 'sample') samplePins.set(op.result, '\0capture');
             break;
           }
           case 'now':
@@ -445,11 +555,29 @@ function analyzeReaction(
             valueKinds.set(op.result, 'sample');
             break;
           }
+          case 'record': {
+            const fields = new Map<string, ReactValKind>();
+            for (const f of op.fields) {
+              const fk = valueKinds.get(f.value);
+              if (fk === undefined) return undefined;
+              fields.set(f.name, fk);
+            }
+            valueKinds.set(op.result, { kind: 'record', fields });
+            break;
+          }
           case 'field': {
-            if (op.field !== 'level') return undefined;
-            if (valueKinds.get(op.value) !== 'sample' || !samplePins.has(op.value))
+            const srcKind = valueKinds.get(op.value);
+            if (srcKind === 'sample') {
+              if (op.field !== 'level' || !samplePins.has(op.value)) return undefined;
+              valueKinds.set(op.result, 'enum');
+            } else if (isRecordValKind(srcKind)) {
+              const fk = srcKind.fields.get(op.field);
+              if (fk === undefined) return undefined;
+              valueKinds.set(op.result, fk);
+              if (fk === 'sample') samplePins.set(op.result, '\0record');
+            } else {
               return undefined;
-            valueKinds.set(op.result, 'enum');
+            }
             break;
           }
           case 'read': {
@@ -467,23 +595,35 @@ function analyzeReaction(
               if (decl === undefined) return undefined;
               const key = `\0derived:${op.name}`;
               if (visiting.has(key)) return undefined;
-              let dInfo = callees.get(key);
-              if (dInfo === undefined) {
+              if (decl.type.kind === 'record' || decl.type.kind === 'sample') {
+                // Pure record/sample derived: inline-fold directly without Wasm function call!
                 visiting.add(key);
-                dInfo = analyzeBody(decl.value.body, false);
+                const dRes = analyzeIsolatedValueRegion(decl.value);
                 visiting.delete(key);
-                if (
-                  dInfo === undefined ||
-                  dInfo.mutates ||
-                  dInfo.paramKinds.length !== 0 ||
-                  dInfo.returnKind === undefined
-                ) {
+                if (dRes === undefined || dRes.mutated || dRes.yieldedKind === undefined) {
                   return undefined;
                 }
-                callees.set(key, dInfo);
-                calleeOrder.push(key);
+                valueKinds.set(op.result, dRes.yieldedKind);
+                if (dRes.yieldedKind === 'sample') samplePins.set(op.result, '\0derived');
+              } else {
+                let dInfo = callees.get(key);
+                if (dInfo === undefined) {
+                  visiting.add(key);
+                  dInfo = analyzeBody(decl.value.body, false);
+                  visiting.delete(key);
+                  if (
+                    dInfo === undefined ||
+                    dInfo.mutates ||
+                    dInfo.paramKinds.length !== 0 ||
+                    dInfo.returnKind === undefined
+                  ) {
+                    return undefined;
+                  }
+                  callees.set(key, dInfo);
+                  calleeOrder.push(key);
+                }
+                valueKinds.set(op.result, dInfo.returnKind!);
               }
-              valueKinds.set(op.result, dInfo.returnKind!);
             } else {
               return undefined;
             }
@@ -493,7 +633,9 @@ function analyzeReaction(
             const sIdx = stateMap.get(op.name);
             if (sIdx === undefined) return undefined;
             const vk = valueKinds.get(op.value);
-            if (vk === undefined || vk === 'sample' || vk === 'enum') return undefined;
+            if (vk === undefined || vk === 'sample' || vk === 'enum' || isRecordValKind(vk)) {
+              return undefined;
+            }
             const sk = target.stateKinds[sIdx]!;
             if ((sk === 'bool') !== (vk === 'bool')) return undefined;
             mutated = true;
@@ -549,7 +691,7 @@ function analyzeReaction(
               return undefined;
             }
             if (op.operator === 'equal' || op.operator === 'notEqual') {
-              if (lk !== rk) return undefined;
+              if (!sameReactValKind(lk, rk) || !isStorableValKind(lk)) return undefined;
               valueKinds.set(op.result, 'bool');
             } else if (
               op.operator === 'lessThan' ||
@@ -574,10 +716,15 @@ function analyzeReaction(
             break;
           }
           case 'local': {
-            const lk = classifyValueType(op.type);
-            if (lk === undefined || lk === 'sample') return undefined;
-            if (valueKinds.get(op.initial) !== lk) return undefined;
-            localKinds.set(op.local, lk);
+            const initKind = valueKinds.get(op.initial);
+            if (!isStorableValKind(initKind)) return undefined;
+            if (op.type.kind !== 'record') {
+              const lk = classifyValueType(op.type);
+              if (lk === undefined || lk === 'sample' || lk !== initKind) return undefined;
+            } else if (!isRecordValKind(initKind)) {
+              return undefined;
+            }
+            localKinds.set(op.local, initKind!);
             break;
           }
           case 'localRead': {
@@ -588,7 +735,8 @@ function analyzeReaction(
           }
           case 'localWrite': {
             const lk = localKinds.get(op.local);
-            if (lk === undefined || valueKinds.get(op.value) !== lk) return undefined;
+            if (lk === undefined || !sameReactValKind(valueKinds.get(op.value), lk))
+              return undefined;
             break;
           }
           case 'if': {
@@ -596,11 +744,11 @@ function analyzeReaction(
             const preMutated = mutated;
             const preMems = new Set(usedMemories);
             const preCalleeLen = calleeOrder.length;
-            const yesRes = visit(op.yes, false, preMutated);
+            const yesRes = visit(op.yes, false, preMutated, allowRootOps);
             let yesBails: boolean;
             let yesMutated = false;
             if (yesRes === undefined) {
-              if (isRoot && !preMutated && !containsSuspension(op.yes)) {
+              if (allowRootOps && !preMutated && !containsSuspension(op.yes)) {
                 rollbackBranch(preMems, preCalleeLen);
                 bailoutRegions.add(op.yes);
                 yesBails = true;
@@ -617,9 +765,9 @@ function analyzeReaction(
             if (op.no !== undefined) {
               const preMemsNo = new Set(usedMemories);
               const preCalleeLenNo = calleeOrder.length;
-              const noRes = visit(op.no, false, preMutated);
+              const noRes = visit(op.no, false, preMutated, allowRootOps);
               if (noRes === undefined) {
-                if (isRoot && !preMutated && !containsSuspension(op.no)) {
+                if (allowRootOps && !preMutated && !containsSuspension(op.no)) {
                   rollbackBranch(preMemsNo, preCalleeLenNo);
                   bailoutRegions.add(op.no);
                   noBails = true;
@@ -639,26 +787,38 @@ function analyzeReaction(
           }
           case 'select': {
             if (valueKinds.get(op.condition) !== 'bool') return undefined;
-            const outKind = classifyValueType(op.type);
-            if (outKind === undefined || outKind === 'sample') return undefined;
-            const yRes = visit(op.yes.body, true, mutated);
-            const nRes = visit(op.no.body, true, mutated);
-            if (
-              yRes === undefined ||
-              nRes === undefined ||
-              yRes.yieldedKind !== outKind ||
-              nRes.yieldedKind !== outKind
-            ) {
-              return undefined;
+            const yRes = visit(op.yes.body, true, mutated, allowRootOps);
+            const nRes = visit(op.no.body, true, mutated, allowRootOps);
+            if (yRes === undefined || nRes === undefined) return undefined;
+            if (op.type.kind === 'record') {
+              if (
+                !isRecordValKind(yRes.yieldedKind) ||
+                !sameReactValKind(yRes.yieldedKind, nRes.yieldedKind) ||
+                !isStorableValKind(yRes.yieldedKind)
+              ) {
+                return undefined;
+              }
+              if (yRes.mutated || nRes.mutated) mutated = true;
+              valueKinds.set(op.result, yRes.yieldedKind);
+            } else {
+              const outKind = classifyValueType(op.type);
+              if (
+                outKind === undefined ||
+                outKind === 'sample' ||
+                yRes.yieldedKind !== outKind ||
+                nRes.yieldedKind !== outKind
+              ) {
+                return undefined;
+              }
+              if (yRes.mutated || nRes.mutated) mutated = true;
+              valueKinds.set(op.result, outKind);
             }
-            if (yRes.mutated || nRes.mutated) mutated = true;
-            valueKinds.set(op.result, outKind);
             break;
           }
           case 'and':
           case 'or': {
             if (valueKinds.get(op.left) !== 'bool') return undefined;
-            const rRes = visit(op.right.body, true, mutated);
+            const rRes = visit(op.right.body, true, mutated, allowRootOps);
             if (rRes === undefined || rRes.yieldedKind !== 'bool') return undefined;
             if (rRes.mutated) mutated = true;
             valueKinds.set(op.result, 'bool');
@@ -666,7 +826,7 @@ function analyzeReaction(
           }
           case 'match': {
             const mk = valueKinds.get(op.value);
-            if (mk === undefined || mk === 'sample') return undefined;
+            if (mk === undefined || mk === 'sample' || isRecordValKind(mk)) return undefined;
             const preMutated = mutated;
             let anyArmMutated = false;
             let allArmsBail = op.otherwise !== undefined;
@@ -683,9 +843,9 @@ function analyzeReaction(
               }
               const preMems = new Set(usedMemories);
               const preCalleeLen = calleeOrder.length;
-              const armRes = visit(arm.body, false, preMutated);
+              const armRes = visit(arm.body, false, preMutated, allowRootOps);
               if (armRes === undefined) {
-                if (isRoot && !preMutated && !containsSuspension(arm.body)) {
+                if (allowRootOps && !preMutated && !containsSuspension(arm.body)) {
                   rollbackBranch(preMems, preCalleeLen);
                   bailoutRegions.add(arm.body);
                 } else {
@@ -700,9 +860,9 @@ function analyzeReaction(
             if (op.otherwise !== undefined) {
               const preMems = new Set(usedMemories);
               const preCalleeLen = calleeOrder.length;
-              const othRes = visit(op.otherwise, false, preMutated);
+              const othRes = visit(op.otherwise, false, preMutated, allowRootOps);
               if (othRes === undefined) {
-                if (isRoot && !preMutated && !containsSuspension(op.otherwise)) {
+                if (allowRootOps && !preMutated && !containsSuspension(op.otherwise)) {
                   rollbackBranch(preMems, preCalleeLen);
                   bailoutRegions.add(op.otherwise);
                 } else {
@@ -726,9 +886,9 @@ function analyzeReaction(
             ) {
               mutated = true;
             }
-            const tRes = visit(op.test.body, true, mutated);
+            const tRes = visit(op.test.body, true, mutated, allowRootOps);
             if (tRes === undefined || tRes.yieldedKind !== 'bool') return undefined;
-            const bRes = visit(op.body, false, mutated || tRes.mutated);
+            const bRes = visit(op.body, false, mutated || tRes.mutated, allowRootOps);
             if (bRes === undefined) return undefined;
             if (tRes.mutated || bRes.mutated) mutated = true;
             break;
@@ -737,7 +897,7 @@ function analyzeReaction(
             if (regionMayMutate(op.body, target.functions, new Set())) {
               mutated = true;
             }
-            const bRes = visit(op.body, false, mutated);
+            const bRes = visit(op.body, false, mutated, allowRootOps);
             if (bRes === undefined) return undefined;
             if (bRes.mutated) mutated = true;
             break;
@@ -779,7 +939,15 @@ function analyzeReaction(
           }
           case 'returnValue': {
             const rk = valueKinds.get(op.value);
-            if (rk === undefined || rk === 'sample') return undefined;
+            if (rk === undefined) return undefined;
+            if (inIsolatedValue) {
+              if (isolatedReturnKind !== undefined && !sameReactValKind(isolatedReturnKind, rk)) {
+                return undefined;
+              }
+              isolatedReturnKind = rk;
+              break;
+            }
+            if (rk === 'sample' || isRecordValKind(rk)) return undefined;
             if (sawReturn && returnKind !== rk) return undefined;
             returnKind = rk;
             sawReturn = true;
@@ -788,7 +956,7 @@ function analyzeReaction(
           case 'yield': {
             if (!isValueRegion) return undefined;
             const yk = valueKinds.get(op.value);
-            if (yk === undefined || yk === 'sample') return undefined;
+            if (yk === undefined) return undefined;
             yieldedKind = yk;
             break;
           }
@@ -799,12 +967,22 @@ function analyzeReaction(
       return { yieldedKind, mutated, alwaysBails };
     };
 
-    const res = visit(region, false, false);
+    if (isRoot && captures !== undefined && captures.length > 0) {
+      for (const cap of captures) {
+        const capRes = analyzeIsolatedValueRegion(cap);
+        if (capRes === undefined || capRes.mutated || capRes.yieldedKind === undefined) {
+          return undefined;
+        }
+        captureKinds.push(capRes.yieldedKind);
+      }
+    }
+
+    const res = visit(region, false, false, isRoot);
     if (res === undefined || (isRoot && res.alwaysBails)) return undefined;
     return { region, paramKinds, returnKind, mutates: res.mutated };
   };
 
-  const root = analyzeBody(spec.body, true);
+  const root = analyzeBody(spec.body, true, spec.captures);
   if (root === undefined || root.returnKind !== undefined) return undefined;
   return { specIdx, spec, root, callees, calleeOrder, usedMemories, bailoutRegions };
 }
@@ -866,8 +1044,9 @@ class ReactionWasmEmitter {
   readonly code = new ByteWriter(1024);
   readonly localTypes: ValType[] = [];
   private readonly controlStack: ControlKind[] = [];
-  private readonly valueLocals = new Map<number, ReactionValBinding>();
-  private readonly vars = new Map<number, { localIndex: number; kind: PrimitiveKind }>();
+  private valueLocals = new Map<number, ReactionValBinding>();
+  private vars = new Map<number, VarBinding>();
+  private readonly captureBindings: ReactionValBinding[] = [];
   private readonly lTmpI32: number;
   private readonly lTmpI32B: number;
   private readonly lTmpF64: number;
@@ -925,8 +1104,7 @@ class ReactionWasmEmitter {
     this.code.u8(OP_RETURN);
   }
 
-  private emitGet(id: number): void {
-    const entry = this.valueLocals.get(id)!;
+  private emitGetBinding(entry: ReactionValBinding): void {
     if (entry.constF64 !== undefined) {
       this.code.f64Const(entry.constF64);
       return;
@@ -942,6 +1120,135 @@ class ReactionWasmEmitter {
     } else if (entry.kind === 'i32_u') {
       this.code.u8(OP_F64_CONVERT_I32_U);
     }
+  }
+
+  private emitGet(id: number): void {
+    this.emitGetBinding(this.valueLocals.get(id)!);
+  }
+
+  private makeConstBinding(
+    c: Extract<OperationIR, { kind: 'constant' }>['constant'] | number | boolean,
+  ): ReactionValBinding {
+    if (typeof c === 'number') {
+      return { localIndex: -1, kind: 'f64', constF64: c };
+    }
+    if (typeof c === 'boolean') {
+      return { localIndex: -1, kind: 'bool', constI32: c ? 1 : 0 };
+    }
+    if (c.kind === 'number') {
+      return { localIndex: -1, kind: 'f64', constF64: c.value };
+    }
+    if (c.kind === 'bool') {
+      return { localIndex: -1, kind: 'bool', constI32: c.value ? 1 : 0 };
+    }
+    if (c.kind === 'enum') {
+      return {
+        localIndex: -1,
+        kind: 'enum',
+        constI32: this.enumRegistry.codeFor(c.member),
+      };
+    }
+    if (c.kind === 'record') {
+      const fields = new Map<string, ReactionValBinding>();
+      for (const f of c.fields) {
+        fields.set(
+          f.name,
+          this.makeConstBinding(
+            f.value as Extract<OperationIR, { kind: 'constant' }>['constant'] | number | boolean,
+          ),
+        );
+      }
+      return { localIndex: -1, kind: 'record', recordFields: fields };
+    }
+    throw new TypeError(`Unsupported constant kind in Wasm reaction: ${c.kind}`);
+  }
+
+  private allocVarFromBinding(binding: ReactionValBinding): VarBinding {
+    if (binding.kind === 'record' && binding.recordFields !== undefined) {
+      const fields = new Map<string, VarBinding>();
+      for (const [k, v] of binding.recordFields) {
+        fields.set(k, this.allocVarFromBinding(v));
+      }
+      return { localIndex: -1, kind: 'record', recordFields: fields };
+    }
+    const primKind: PrimitiveKind = isNumericKind(binding.kind)
+      ? 'f64'
+      : (binding.kind as PrimitiveKind);
+    return { localIndex: this.allocLocal(wasmTypeForKind(primKind)), kind: primKind };
+  }
+
+  private emitAssignBindingToVar(src: ReactionValBinding, dst: VarBinding): void {
+    if (dst.kind === 'record' && dst.recordFields !== undefined) {
+      const srcFields = src.recordFields!;
+      for (const [k, dv] of dst.recordFields) {
+        this.emitAssignBindingToVar(srcFields.get(k)!, dv);
+      }
+      return;
+    }
+    this.emitGetBinding(src);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(dst.localIndex);
+  }
+
+  private readVarAsBinding(v: VarBinding): ReactionValBinding {
+    if (v.kind === 'record' && v.recordFields !== undefined) {
+      const fields = new Map<string, ReactionValBinding>();
+      for (const [k, fv] of v.recordFields) {
+        fields.set(k, this.readVarAsBinding(fv));
+      }
+      return { localIndex: -1, kind: 'record', recordFields: fields };
+    }
+    const snapLocal = this.allocLocal(wasmTypeForKind(v.kind as PrimitiveKind));
+    this.code.u8(OP_LOCAL_GET);
+    this.code.u32(v.localIndex);
+    this.code.u8(OP_LOCAL_SET);
+    this.code.u32(snapLocal);
+    return { localIndex: snapLocal, kind: v.kind as PrimitiveKind };
+  }
+
+  private varAsDirectBinding(v: VarBinding): ReactionValBinding {
+    if (v.kind === 'record' && v.recordFields !== undefined) {
+      const fields = new Map<string, ReactionValBinding>();
+      for (const [k, fv] of v.recordFields) {
+        fields.set(k, this.varAsDirectBinding(fv));
+      }
+      return { localIndex: -1, kind: 'record', recordFields: fields };
+    }
+    return { localIndex: v.localIndex, kind: v.kind as PrimitiveKind };
+  }
+
+  private emitRecordEqual(a: ReactionValBinding, b: ReactionValBinding): void {
+    if (a.kind === 'record' && a.recordFields !== undefined) {
+      let count = 0;
+      for (const [k, av] of a.recordFields) {
+        this.emitRecordEqual(av, b.recordFields!.get(k)!);
+        if (count > 0) this.code.u8(OP_I32_AND);
+        count++;
+      }
+      if (count === 0) this.code.i32Const(1);
+      return;
+    }
+    this.emitGetBinding(a);
+    this.emitGetBinding(b);
+    this.code.u8(isNumericKind(a.kind) ? OP_F64_EQ : OP_I32_EQ);
+  }
+
+  private emitIsolatedValueRegion(vr: ValueRegionIR): ReactionValBinding {
+    const savedValues = this.valueLocals;
+    const savedVars = this.vars;
+    this.valueLocals = new Map();
+    this.vars = new Map();
+    try {
+      const yId = this.emitValueRegion(vr);
+      return this.valueLocals.get(yId)!;
+    } finally {
+      this.valueLocals = savedValues;
+      this.vars = savedVars;
+    }
+  }
+
+  emitCapture(index: number, vr: ValueRegionIR): void {
+    this.captureBindings[index] = this.emitIsolatedValueRegion(vr);
   }
 
   private emitAsInt32(id: number): void {
@@ -1115,7 +1422,9 @@ class ReactionWasmEmitter {
       this.emitOperation(ops[i]!);
     }
     const tail = ops[ops.length - 1]!;
-    if (tail.kind !== 'yield') throw new TypeError('Expected yield');
+    if (tail.kind !== 'yield' && tail.kind !== 'returnValue') {
+      throw new TypeError('Expected yield or returnValue');
+    }
     return tail.value;
   }
 
@@ -1156,22 +1465,7 @@ class ReactionWasmEmitter {
   private emitOperation(op: OperationIR): void {
     switch (op.kind) {
       case 'constant': {
-        const c = op.constant;
-        if (c.kind === 'number') {
-          this.valueLocals.set(op.result, { localIndex: -1, kind: 'f64', constF64: c.value });
-        } else if (c.kind === 'bool') {
-          this.valueLocals.set(op.result, {
-            localIndex: -1,
-            kind: 'bool',
-            constI32: c.value ? 1 : 0,
-          });
-        } else if (c.kind === 'enum') {
-          this.valueLocals.set(op.result, {
-            localIndex: -1,
-            kind: 'enum',
-            constI32: this.enumRegistry.codeFor(c.member),
-          });
-        }
+        this.valueLocals.set(op.result, this.makeConstBinding(op.constant));
         return;
       }
       case 'parameter': {
@@ -1182,6 +1476,10 @@ class ReactionWasmEmitter {
       case 'reactionValue': {
         const localIndex = op.binding === 'previous' ? 0 : 1;
         this.valueLocals.set(op.result, { localIndex, kind: 'enum' });
+        return;
+      }
+      case 'reactionCapture': {
+        this.valueLocals.set(op.result, this.captureBindings[op.index]!);
         return;
       }
       case 'now': {
@@ -1207,8 +1505,21 @@ class ReactionWasmEmitter {
         this.emitStoreValue(op.result, 'enum');
         return;
       }
+      case 'record': {
+        const fields = new Map<string, ReactionValBinding>();
+        for (const f of op.fields) {
+          fields.set(f.name, this.valueLocals.get(f.value)!);
+        }
+        this.valueLocals.set(op.result, { localIndex: -1, kind: 'record', recordFields: fields });
+        return;
+      }
       case 'field': {
-        this.valueLocals.set(op.result, this.valueLocals.get(op.value)!);
+        const src = this.valueLocals.get(op.value)!;
+        if (src.kind === 'record' && src.recordFields !== undefined) {
+          this.valueLocals.set(op.result, src.recordFields.get(op.field)!);
+        } else {
+          this.valueLocals.set(op.result, src);
+        }
         return;
       }
       case 'read': {
@@ -1225,18 +1536,24 @@ class ReactionWasmEmitter {
           this.emitStoreValue(op.result, kind);
         } else if (op.resource === 'derived') {
           const key = `\0derived:${op.name}`;
-          const calleeIdx = this.calleeIndices.get(key)!;
-          const calleeInfo = this.calleeInfos.get(key)!;
-          this.code.u8(OP_LOCAL_GET);
-          this.code.u32(this.timeParamLocal);
-          this.code.u8(OP_CALL);
-          this.code.u32(calleeIdx);
-          this.emitStoreValue(op.result, calleeInfo.returnKind!);
-          this.code.i32Const(BRIDGE_HDR_ERROR_CODE);
-          this.code.i32Load(0, 2);
-          this.pushControl('if');
-          this.emitDefaultReturn();
-          this.popControl();
+          const calleeIdx = this.calleeIndices.get(key);
+          if (calleeIdx !== undefined) {
+            const calleeInfo = this.calleeInfos.get(key)!;
+            this.code.u8(OP_LOCAL_GET);
+            this.code.u32(this.timeParamLocal);
+            this.code.u8(OP_CALL);
+            this.code.u32(calleeIdx);
+            this.emitStoreValue(op.result, calleeInfo.returnKind!);
+            this.code.i32Const(BRIDGE_HDR_ERROR_CODE);
+            this.code.i32Load(0, 2);
+            this.pushControl('if');
+            this.emitDefaultReturn();
+            this.popControl();
+          } else {
+            // Pure derived record/sample folded inline with isolated ResultId/LocalId scope
+            const decl = this.targetSpec.derived!.get(op.name)!;
+            this.valueLocals.set(op.result, this.emitIsolatedValueRegion(decl.value));
+          }
         } else {
           const cv = this.targetSpec.constValues.get(op.name)!;
           if (typeof cv === 'boolean') {
@@ -1625,6 +1942,10 @@ class ReactionWasmEmitter {
             );
           }
           this.emitStoreValue(op.result, 'bool');
+        } else if (le.kind === 'record' && re.kind === 'record') {
+          this.emitRecordEqual(le, re);
+          if (operator === 'notEqual') this.code.u8(OP_I32_EQZ);
+          this.emitStoreValue(op.result, 'bool');
         } else {
           this.emitGet(op.left);
           this.emitGet(op.right);
@@ -1657,28 +1978,19 @@ class ReactionWasmEmitter {
       }
       case 'local': {
         const init = this.valueLocals.get(op.initial)!;
-        const primKind: PrimitiveKind = isNumericKind(init.kind)
-          ? 'f64'
-          : (init.kind as PrimitiveKind);
-        const varLocal = this.allocLocal(wasmTypeForKind(primKind));
-        this.emitGet(op.initial);
-        this.code.u8(OP_LOCAL_SET);
-        this.code.u32(varLocal);
-        this.vars.set(op.local, { localIndex: varLocal, kind: primKind });
+        const v = this.allocVarFromBinding(init);
+        this.emitAssignBindingToVar(init, v);
+        this.vars.set(op.local, v);
         return;
       }
       case 'localRead': {
         const info = this.vars.get(op.local)!;
-        this.code.u8(OP_LOCAL_GET);
-        this.code.u32(info.localIndex);
-        this.emitStoreValue(op.result, info.kind);
+        this.valueLocals.set(op.result, this.readVarAsBinding(info));
         return;
       }
       case 'localWrite': {
         const info = this.vars.get(op.local)!;
-        this.emitGet(op.value);
-        this.code.u8(OP_LOCAL_SET);
-        this.code.u32(info.localIndex);
+        this.emitAssignBindingToVar(this.valueLocals.get(op.value)!, info);
         return;
       }
       case 'if': {
@@ -1693,6 +2005,20 @@ class ReactionWasmEmitter {
         return;
       }
       case 'select': {
+        if (op.type.kind === 'record') {
+          this.emitGet(op.condition);
+          this.pushControl('if');
+          const yId = this.emitValueRegion(op.yes);
+          const yBinding = this.valueLocals.get(yId)!;
+          const dstVar = this.allocVarFromBinding(yBinding);
+          this.emitAssignBindingToVar(yBinding, dstVar);
+          this.emitElse();
+          const nId = this.emitValueRegion(op.no);
+          this.emitAssignBindingToVar(this.valueLocals.get(nId)!, dstVar);
+          this.popControl();
+          this.valueLocals.set(op.result, this.varAsDirectBinding(dstVar));
+          return;
+        }
         const outKind = classifyValueType(op.type) as PrimitiveKind;
         const pureY = this.tryPureYieldId(op.yes);
         const pureN = this.tryPureYieldId(op.no);
@@ -1883,6 +2209,7 @@ function emitReactionOrHelper(
   calleeInfos: ReadonlyMap<string, ResolvedBodyInfo>,
   toInt32Fn: number,
   bailoutRegions: ReadonlySet<RegionIR>,
+  captures?: readonly ValueRegionIR[],
 ): number {
   const params: ValType[] = isRoot
     ? [VAL_I32, VAL_I32, VAL_F64]
@@ -1904,6 +2231,11 @@ function emitReactionOrHelper(
     toInt32Fn,
     bailoutRegions,
   );
+  if (isRoot && captures !== undefined) {
+    for (let c = 0; c < captures.length; c++) {
+      emitter.emitCapture(c, captures[c]!);
+    }
+  }
   emitter.emitRegion(info.region);
   if (results.length > 0) {
     if (results[0] === VAL_F64) emitter.code.f64Const(0);
@@ -2981,6 +3313,7 @@ export function compileWasmBoardBridge(
       a.callees,
       toInt32,
       a.bailoutRegions,
+      a.spec.captures,
     );
     compiledReactionIndices[i] = compiledReactFnIds.length;
     compiledReactFnIds.push(rootFnIdx);

@@ -205,6 +205,7 @@ export type WasmImportValue =
 
 export interface WasmHostApi {
   readonly Module: new (bytes: Uint8Array) => WasmModuleHandle;
+  readonly compile?: ((bytes: Uint8Array) => Promise<WasmModuleHandle>) | undefined;
   readonly Memory: new (descriptor: { initial: number }) => WasmMemoryHandle;
   readonly Table: new (descriptor: { initial: number; element: 'anyfunc' }) => WasmTableHandle;
   readonly Instance: new (
@@ -225,6 +226,56 @@ export function getWasmHostApi(): WasmHostApi | undefined {
     return api;
   }
   return undefined;
+}
+
+const simdSupportCache = new WeakMap<object, boolean>();
+const tailCallSupportCache = new WeakMap<object, boolean>();
+
+const WASM_SIMD_PROBE = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, 0x03,
+  0x02, 0x01, 0x00, 0x0a, 0x19, 0x01, 0x17, 0x00, 0xfd, 0x0c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0x1b, 0x00, 0x0b,
+]);
+
+const WASM_TAIL_CALL_PROBE = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, 0x03,
+  0x03, 0x02, 0x00, 0x00, 0x04, 0x04, 0x01, 0x70, 0x00, 0x01, 0x09, 0x07, 0x01, 0x00, 0x41, 0x00,
+  0x0b, 0x01, 0x00, 0x0a, 0x0e, 0x02, 0x04, 0x00, 0x41, 0x01, 0x0b, 0x07, 0x00, 0x41, 0x00, 0x13,
+  0x00, 0x00, 0x0b,
+]);
+
+/** Returns true when the current WebAssembly engine supports fixed-width 128-bit SIMD (`v128`). */
+export function detectWasmSimdSupport(): boolean {
+  const api = getWasmHostApi();
+  if (api === undefined) return false;
+  const cached = simdSupportCache.get(api.Module);
+  if (cached !== undefined) return cached;
+  let supported: boolean;
+  try {
+    new api.Module(WASM_SIMD_PROBE);
+    supported = true;
+  } catch {
+    supported = false;
+  }
+  simdSupportCache.set(api.Module, supported);
+  return supported;
+}
+
+/** Returns true when the current WebAssembly engine supports tail calls (`return_call_indirect`). */
+export function detectWasmTailCallSupport(): boolean {
+  const api = getWasmHostApi();
+  if (api === undefined) return false;
+  const cached = tailCallSupportCache.get(api.Module);
+  if (cached !== undefined) return cached;
+  let supported: boolean;
+  try {
+    new api.Module(WASM_TAIL_CALL_PROBE);
+    supported = true;
+  } catch {
+    supported = false;
+  }
+  tailCallSupportCache.set(api.Module, supported);
+  return supported;
 }
 
 export interface WasmShardPlan {

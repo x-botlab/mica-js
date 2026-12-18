@@ -7,6 +7,7 @@ import {
 } from '../opcodes.js';
 import type { CpuAffineCondOp, CpuLoopFoldPlan, CpuRegLayout } from '../types.js';
 import { isValueOp, type CpuOptContext, type CpuOptimizationPass } from './context.js';
+import { recognizeSimdLoop } from './loop-simd.js';
 
 function isPow2Minus1Mask(mask: number): boolean {
   const u = mask >>> 0;
@@ -217,6 +218,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
       op === CpuOp.LOAD_LINK ||
       op === CpuOp.STORE_COND ||
       op === CpuOp.ATOMIC_CMPSWAP ||
+      op === CpuOp.MEM_COPY ||
       op === CpuOp.BRANCH ||
       op === CpuOp.COND_BRANCH ||
       op === CpuOp.JUMP ||
@@ -900,7 +902,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
 export const loopFoldPass: CpuOptimizationPass = {
   name: 'loop-fold',
   run(ctx: CpuOptContext): boolean {
-    const fold = recognizeLoopFold(ctx);
+    const fold = recognizeLoopFold(ctx) ?? recognizeSimdLoop(ctx);
     if (fold !== undefined) {
       ctx.loopFold = fold;
       return true;

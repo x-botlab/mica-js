@@ -6,7 +6,7 @@ import type {
   SourceInfo,
   StoreKind,
 } from '@mica-js/device-model';
-import type { ProcessBatchPlan } from './batch.js';
+import type { BurstProcessPlan, ProcessBatchPlan } from './batch.js';
 
 export type ExecutionSignal =
   | { readonly kind: 'ticks' | 'elapse'; readonly duration: number }
@@ -169,12 +169,19 @@ export interface ResumableProgram {
    * the ordinary path; the property is absent unless `batchLoops` was requested.
    */
   readonly batchLoops?: readonly (ProcessBatchPlan | undefined)[];
+  /**
+   * Proven fixed-cadence burst loops (including nested serial/parallel waveform `while` and
+   * `loop` bodies). Absent unless `burstLoops` was requested and at least one loop qualified.
+   */
+  readonly burstLoops?: readonly BurstProcessPlan[];
 }
 
 /** `CompileOptions` plus the resumable-only process-batch proof request. */
 export interface ResumableCompileOptions extends CompileOptions {
   /** Prove eligible top-level loops and expose `ResumableProgram.batchLoops`. */
   readonly batchLoops?: boolean;
+  /** Prove fixed-cadence waveform/process burst loops and expose `ResumableProgram.burstLoops`. */
+  readonly burstLoops?: boolean;
   /** Memoize statically valid constant resistor intents per frame and fold empty/single-resistor combines. */
   readonly hoistConstResistors?: boolean;
   /** Emit flat typed-bank fast paths backed by `ExecutionHost.bindDirect` alongside `R[index]`. */

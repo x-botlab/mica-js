@@ -884,6 +884,28 @@ export class CpuIrSessionBuilder implements CpuIrBuilder {
     );
   }
 
+  memCopy(
+    dstSpace: string,
+    dstAddr: CpuValue,
+    srcSpace: string,
+    srcAddr: CpuValue,
+    lengthBytes: CpuValue,
+  ): void {
+    this.assertNotTerminated('memCopy');
+    checkKind(dstAddr, 'i32', 'memCopy.dstAddr');
+    checkKind(srcAddr, 'i32', 'memCopy.srcAddr');
+    checkKind(lengthBytes, 'i32', 'memCopy.lengthBytes');
+    const dstIdx = this.resolveSpace(dstSpace);
+    const srcIdx = this.resolveSpace(srcSpace);
+    this.emitRaw(
+      CpuOp.MEM_COPY,
+      ((dstIdx & 0xff) << 8) | (srcIdx & 0xff),
+      dstAddr.id,
+      srcAddr.id,
+      lengthBytes.id,
+    );
+  }
+
   // ---- Pins & Time ----
 
   readPinLevel(pin: string): CpuValue {

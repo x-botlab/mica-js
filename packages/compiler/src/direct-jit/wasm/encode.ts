@@ -7,6 +7,7 @@ export const VAL_I32 = 0x7f;
 export const VAL_I64 = 0x7e;
 export const VAL_F32 = 0x7d;
 export const VAL_F64 = 0x7c;
+export const VAL_V128 = 0x7b;
 export const BLOCK_VOID = 0x40;
 
 export const OP_UNREACHABLE = 0x00;
@@ -22,6 +23,8 @@ export const OP_BR_TABLE = 0x0e;
 export const OP_RETURN = 0x0f;
 export const OP_CALL = 0x10;
 export const OP_CALL_INDIRECT = 0x11;
+export const OP_RETURN_CALL = 0x12;
+export const OP_RETURN_CALL_INDIRECT = 0x13;
 export const OP_DROP = 0x1a;
 export const OP_SELECT = 0x1b;
 
@@ -206,7 +209,113 @@ export const OP_I64_TRUNC_SAT_F64_U = 0x07;
 export const OP_MEMORY_COPY = 0x0a;
 export const OP_MEMORY_FILL = 0x0b;
 
-export type ValType = typeof VAL_I32 | typeof VAL_I64 | typeof VAL_F32 | typeof VAL_F64;
+// WebAssembly 128-bit SIMD (0xfd prefix + unsigned LEB128 sub-opcode)
+export const OP_FD_PREFIX = 0xfd;
+export const SIMD_V128_LOAD = 0x00;
+export const SIMD_V128_LOAD8X8_S = 0x01;
+export const SIMD_V128_LOAD8X8_U = 0x02;
+export const SIMD_V128_LOAD16X4_S = 0x03;
+export const SIMD_V128_LOAD16X4_U = 0x04;
+export const SIMD_V128_LOAD32X2_S = 0x05;
+export const SIMD_V128_LOAD32X2_U = 0x06;
+export const SIMD_V128_STORE = 0x0b;
+export const SIMD_V128_CONST = 0x0c;
+export const SIMD_I8X16_SHUFFLE = 0x0d;
+export const SIMD_I8X16_SPLAT = 0x0f;
+export const SIMD_I16X8_SPLAT = 0x10;
+export const SIMD_I32X4_SPLAT = 0x11;
+export const SIMD_I32X4_EXTRACT_LANE = 0x1b;
+export const SIMD_I64X2_EXTRACT_LANE = 0x1d;
+export const SIMD_I8X16_EQ = 0x23;
+export const SIMD_I8X16_NE = 0x24;
+export const SIMD_I8X16_LT_S = 0x25;
+export const SIMD_I8X16_LT_U = 0x26;
+export const SIMD_I8X16_GT_S = 0x27;
+export const SIMD_I8X16_GT_U = 0x28;
+export const SIMD_I8X16_LE_S = 0x29;
+export const SIMD_I8X16_LE_U = 0x2a;
+export const SIMD_I8X16_GE_S = 0x2b;
+export const SIMD_I8X16_GE_U = 0x2c;
+export const SIMD_I16X8_EQ = 0x2d;
+export const SIMD_I16X8_NE = 0x2e;
+export const SIMD_I16X8_LT_S = 0x2f;
+export const SIMD_I16X8_LT_U = 0x30;
+export const SIMD_I16X8_GT_S = 0x31;
+export const SIMD_I16X8_GT_U = 0x32;
+export const SIMD_I16X8_LE_S = 0x33;
+export const SIMD_I16X8_LE_U = 0x34;
+export const SIMD_I16X8_GE_S = 0x35;
+export const SIMD_I16X8_GE_U = 0x36;
+export const SIMD_I32X4_EQ = 0x37;
+export const SIMD_I32X4_NE = 0x38;
+export const SIMD_I32X4_LT_S = 0x39;
+export const SIMD_I32X4_LT_U = 0x3a;
+export const SIMD_I32X4_GT_S = 0x3b;
+export const SIMD_I32X4_GT_U = 0x3c;
+export const SIMD_I32X4_LE_S = 0x3d;
+export const SIMD_I32X4_LE_U = 0x3e;
+export const SIMD_I32X4_GE_S = 0x3f;
+export const SIMD_I32X4_GE_U = 0x40;
+export const SIMD_V128_NOT = 0x4d;
+export const SIMD_V128_AND = 0x4e;
+export const SIMD_V128_ANDNOT = 0x4f;
+export const SIMD_V128_OR = 0x50;
+export const SIMD_V128_XOR = 0x51;
+export const SIMD_V128_BITSELECT = 0x52;
+export const SIMD_V128_LOAD32_ZERO = 0x5c;
+export const SIMD_V128_LOAD64_ZERO = 0x5d;
+export const SIMD_I8X16_NEG = 0x61;
+export const SIMD_I8X16_NARROW_I16X8_S = 0x65;
+export const SIMD_I8X16_NARROW_I16X8_U = 0x66;
+export const SIMD_I8X16_SHL = 0x6b;
+export const SIMD_I8X16_SHR_S = 0x6c;
+export const SIMD_I8X16_SHR_U = 0x6d;
+export const SIMD_I8X16_ADD = 0x6e;
+export const SIMD_I8X16_SUB = 0x71;
+export const SIMD_I8X16_MIN_S = 0x76;
+export const SIMD_I8X16_MIN_U = 0x77;
+export const SIMD_I8X16_MAX_S = 0x78;
+export const SIMD_I8X16_MAX_U = 0x79;
+export const SIMD_I16X8_EXTADD_PAIRWISE_I8X16_S = 0x7c;
+export const SIMD_I16X8_EXTADD_PAIRWISE_I8X16_U = 0x7d;
+export const SIMD_I32X4_EXTADD_PAIRWISE_I16X8_S = 0x7e;
+export const SIMD_I32X4_EXTADD_PAIRWISE_I16X8_U = 0x7f;
+export const SIMD_I16X8_NEG = 0x81;
+export const SIMD_I16X8_NARROW_I32X4_S = 0x85;
+export const SIMD_I16X8_NARROW_I32X4_U = 0x86;
+export const SIMD_I16X8_EXTEND_LOW_I8X16_S = 0x87;
+export const SIMD_I16X8_EXTEND_HIGH_I8X16_S = 0x88;
+export const SIMD_I16X8_EXTEND_LOW_I8X16_U = 0x89;
+export const SIMD_I16X8_EXTEND_HIGH_I8X16_U = 0x8a;
+export const SIMD_I16X8_SHL = 0x8b;
+export const SIMD_I16X8_SHR_S = 0x8c;
+export const SIMD_I16X8_SHR_U = 0x8d;
+export const SIMD_I16X8_ADD = 0x8e;
+export const SIMD_I16X8_SUB = 0x91;
+export const SIMD_I16X8_MUL = 0x95;
+export const SIMD_I16X8_MIN_S = 0x96;
+export const SIMD_I16X8_MIN_U = 0x97;
+export const SIMD_I16X8_MAX_S = 0x98;
+export const SIMD_I16X8_MAX_U = 0x99;
+export const SIMD_I32X4_NEG = 0xa1;
+export const SIMD_I32X4_EXTEND_LOW_I16X8_S = 0xa7;
+export const SIMD_I32X4_EXTEND_HIGH_I16X8_S = 0xa8;
+export const SIMD_I32X4_EXTEND_LOW_I16X8_U = 0xa9;
+export const SIMD_I32X4_EXTEND_HIGH_I16X8_U = 0xaa;
+export const SIMD_I32X4_SHL = 0xab;
+export const SIMD_I32X4_SHR_S = 0xac;
+export const SIMD_I32X4_SHR_U = 0xad;
+export const SIMD_I32X4_ADD = 0xae;
+export const SIMD_I32X4_SUB = 0xb1;
+export const SIMD_I32X4_MUL = 0xb5;
+export const SIMD_I32X4_MIN_S = 0xb6;
+export const SIMD_I32X4_MIN_U = 0xb7;
+export const SIMD_I32X4_MAX_S = 0xb8;
+export const SIMD_I32X4_MAX_U = 0xb9;
+export const SIMD_I32X4_DOT_I16X8_S = 0xba;
+
+export type ValType =
+  typeof VAL_I32 | typeof VAL_I64 | typeof VAL_F32 | typeof VAL_F64 | typeof VAL_V128;
 
 const f64ScratchBuf = new ArrayBuffer(8);
 const f64ScratchView = new DataView(f64ScratchBuf);
@@ -352,6 +461,40 @@ export class ByteWriter {
     this.u8(OP_CALL_INDIRECT);
     this.u32(typeIndex);
     this.u32(tableIndex);
+  }
+
+  returnCall(funcIndex: number): void {
+    this.u8(OP_RETURN_CALL);
+    this.u32(funcIndex);
+  }
+
+  returnCallIndirect(typeIndex: number, tableIndex = 0): void {
+    this.u8(OP_RETURN_CALL_INDIRECT);
+    this.u32(typeIndex);
+    this.u32(tableIndex);
+  }
+
+  simdOp(subcode: number): void {
+    this.u8(OP_FD_PREFIX);
+    this.u32(subcode);
+  }
+
+  simdLoad(subcode: number, offset = 0, alignLog2 = 0): void {
+    this.u8(OP_FD_PREFIX);
+    this.u32(subcode);
+    this.memArg(alignLog2, offset);
+  }
+
+  simdStore(offset = 0, alignLog2 = 0): void {
+    this.u8(OP_FD_PREFIX);
+    this.u32(SIMD_V128_STORE);
+    this.memArg(alignLog2, offset);
+  }
+
+  simdLaneOp(subcode: number, lane: number): void {
+    this.u8(OP_FD_PREFIX);
+    this.u32(subcode);
+    this.u8(lane & 0xff);
   }
 
   memArg(alignLog2: number, offset: number): void {

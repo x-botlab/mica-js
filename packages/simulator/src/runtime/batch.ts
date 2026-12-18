@@ -3,7 +3,9 @@ import type {
   BatchLimit,
   BatchPlan,
   BatchScalar,
+  BurstProcessPlan,
   ProcessBatchPlan,
+  ResumableProgram,
 } from '@mica-js/compiler';
 import type { JitBatchMark } from '../types';
 import { dataObject } from '../values';
@@ -17,8 +19,42 @@ export type {
   BatchLimit,
   BatchPlan,
   BatchStateWrite,
+  BurstProcessPlan,
   ProcessBatchPlan,
 } from '@mica-js/compiler';
+
+export interface BoundBurstProcessLookup {
+  readonly byResumeBlock: ReadonlyMap<number, BurstProcessPlan>;
+}
+
+const burstLookupCache = new WeakMap<ResumableProgram, BoundBurstProcessLookup | null>();
+
+/** Resolve and memoize a `frame.pc -> BurstProcessPlan` lookup table for a compiled program. */
+export function getBurstProcessLookup(
+  program: ResumableProgram,
+): BoundBurstProcessLookup | undefined {
+  const cached = burstLookupCache.get(program);
+  if (cached !== undefined) return cached ?? undefined;
+  const plans = program.burstLoops;
+  if (plans === undefined || plans.length === 0) {
+    burstLookupCache.set(program, null);
+    return undefined;
+  }
+  const byResumeBlock = new Map<number, BurstProcessPlan>();
+  for (const plan of plans) {
+    if (!plan.fixedCadence) continue;
+    for (const phase of plan.phases) {
+      byResumeBlock.set(phase.resumeBlock, plan);
+    }
+  }
+  if (byResumeBlock.size === 0) {
+    burstLookupCache.set(program, null);
+    return undefined;
+  }
+  const lookup: BoundBurstProcessLookup = Object.freeze({ byResumeBlock });
+  burstLookupCache.set(program, lookup);
+  return lookup;
+}
 
 interface StateBinding {
   readonly name: string;

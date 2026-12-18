@@ -289,6 +289,7 @@ export function computeCpuArenaLayout(
   const spaceLayouts: CpuSpaceLayout[] = [];
   for (const pre of spacePrelim) {
     let directArenaBase = -1;
+    let directSize = 0;
     let directWritable = false;
     let directExecutable = false;
     let directMemory: string | undefined;
@@ -300,6 +301,7 @@ export function computeCpuArenaLayout(
         );
       }
       directArenaBase = mem.arenaOffset + pre.spec.directSlice.offset;
+      directSize = pre.spec.directSlice.size >>> 0;
       directWritable = pre.spec.directSlice.writable;
       directExecutable = pre.spec.directSlice.executable;
       directMemory = pre.spec.directSlice.memory;
@@ -335,6 +337,7 @@ export function computeCpuArenaLayout(
       tlbEntries: pre.tlbEntries,
       directMode: pre.directMode,
       directArenaBase,
+      directSize,
       directWritable,
       directExecutable,
       ...(directMemory !== undefined ? { directMemory } : {}),

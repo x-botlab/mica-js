@@ -104,6 +104,7 @@ export function resumable(instance: Instance, region: RegionIR): ResumableProgra
         bindResources: true,
         directResources: true,
         hoistConstResistors: true,
+        burstLoops: true,
         resolveFunction: (name) => {
           const declaration = instance.declarations.get(name);
           return declaration?.kind === 'function' ? declaration.body : undefined;
@@ -131,6 +132,7 @@ export function resumableBatch(region: RegionIR):
       directResources: true,
       hoistConstResistors: true,
       batchLoops: true,
+      burstLoops: true,
     });
     result =
       program === undefined || program.batchLoops === undefined

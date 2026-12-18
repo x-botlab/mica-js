@@ -342,10 +342,33 @@ export interface CpuTimer extends Disposable {
   armAfterCycles(cycles: number): void;
   cancel(): void;
 }
+export interface CpuLazyPeriodicTimerOptions {
+  /** Period in clock cycles (positive safe integer). */
+  readonly periodCycles: number;
+  /** Initial IRQ-enabled state (default `false`: holds 0 scheduler heap events). */
+  readonly irqEnabled?: boolean | undefined;
+  /** Invoked on overflow boundaries only while `irqEnabled` is `true`. */
+  readonly onOverflow?: (() => void) | undefined;
+}
+export interface CpuLazyPeriodicTimer extends Disposable {
+  readonly periodCycles: number;
+  readonly irqEnabled: boolean;
+  /** Current counter value in `[0, periodCycles)` computed O(1) from clock time. */
+  readCount(): number;
+  /** Number of overflows elapsed since the previous `consumeOverflows()` or `reset()`. */
+  consumeOverflows(): number;
+  /** Update period in cycles while preserving exact elapsed progress up to now. */
+  setPeriodCycles(periodCycles: number): void;
+  /** Enable or disable overflow interrupts; disabling removes all scheduler heap entries. */
+  setIrqEnabled(enabled: boolean): void;
+  /** Reset counter and pending overflows at current time. */
+  reset(initialCount?: number): void;
+}
 export interface CpuClockDomain extends Disposable {
   readonly cyclePs: number;
   setCyclePs(cyclePs: number): void;
   createTimer(onExpire: () => void): CpuTimer;
+  createLazyPeriodicTimer?(options: CpuLazyPeriodicTimerOptions): CpuLazyPeriodicTimer;
 }
 export interface CpuAddressSpaceOptions {
   readonly name: string;
@@ -386,6 +409,12 @@ export interface CpuCoreHandle {
   readonly runState: 'run' | 'sleep' | 'halt' | 'reset';
   requestAttention(mask: number): void;
   clearAttention(mask: number): void;
+  /** Sets pending IRQ bit(s) in the CCB bitmap; wakes SLEEP only when `(pending & enabled) !== 0`. */
+  setIrqPending?(mask: number): void;
+  /** Clears pending IRQ bit(s) in the CCB bitmap. */
+  clearIrqPending?(mask: number): void;
+  /** Replaces the enabled IRQ mask in the CCB bitmap; wakes SLEEP if any enabled IRQ is pending. */
+  setIrqEnabled?(mask: number): void;
   readReg(name: string): number | bigint;
   writeReg(name: string, value: number | bigint): void;
   readFlag(name: string): 0 | 1;
@@ -420,6 +449,8 @@ export interface CpuCoreOptions {
   readonly disassemble?:
     | ((pc: number, bytes: Uint8Array) => { readonly text: string; readonly byteLength: number })
     | undefined;
+  /** Optional synchronous Tier-2 Wasm byte budget override; `0` defers Tier-2 compilation to non-blocking `WebAssembly.compile`. */
+  readonly syncWasmBudgetBytes?: number | undefined;
 }
 export interface CpuBoundState<T = number | boolean> {
   read(): T;
