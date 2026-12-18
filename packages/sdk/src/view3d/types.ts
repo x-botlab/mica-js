@@ -47,7 +47,7 @@ export interface View3DBody {
   readonly inertiaKgMm2?: readonly [number, number, number];
   /** Initial runtime activation state (defaults to `true`; `false` implies `controllable: true`). */
   readonly initiallyActive?: boolean;
-  /** Allows the owning model to mutate/read this free dynamic root body at runtime (RFC 0038). */
+  /** Allows the owning model to mutate/read this free dynamic root body at runtime (RFC 0040). */
   readonly controllable?: boolean;
 }
 

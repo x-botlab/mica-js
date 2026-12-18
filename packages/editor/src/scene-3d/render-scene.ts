@@ -20,6 +20,7 @@ import {
   Object3D,
   Plane,
   Quaternion,
+  Ray,
   Raycaster,
   RGBAFormat,
   SphereGeometry,
@@ -76,13 +77,13 @@ const _ledBox = new Box3();
 const _ledCenter = new Vector3();
 const _ledColor = new Color();
 const _white = new Color(0xffffff);
-const _touchNormal = new Vector3();
-const _touchOrigin = new Vector3();
-const _touchPlane = new Plane();
 const _touchWorldHit = new Vector3();
 const _touchLocalHit = new Vector3();
 const _touchInstHit = new Vector3();
 const _touchInvMat = new Matrix4();
+const _touchLocalRay = new Ray();
+const _touchLocalPlane = new Plane();
+const _touchDelta = new Vector3();
 const TOUCH_SURFACE_OCCLUSION_TOLERANCE_MM = 0.5;
 const GLB_TEMPLATE_CACHE_LIMIT = 64;
 const glbTemplateCache = new Map<string, Promise<Group>>();
@@ -185,6 +186,225 @@ interface InstanceFrame {
   readonly screenEmitters: Emitter<void>[];
   readonly touchSurfaces: PendingTouchSurfaceEntry[];
   readonly touchSurfaceEmitters: Emitter<View3DTouchEvent>[];
+}
+
+interface TouchMeshFrame {
+  readonly origin: Vector3;
+  readonly axisU: Vector3;
+  readonly axisV: Vector3;
+  readonly normal: Vector3;
+  readonly uvMinU: number;
+  readonly uvMinV: number;
+  readonly uvSpanU: number;
+  readonly uvSpanV: number;
+}
+
+const touchMeshFrameCache = new WeakMap<BufferGeometry, TouchMeshFrame | null>();
+
+function clamp01(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
+
+function solve3x3(
+  a: number,
+  b: number,
+  c: number,
+  e: number,
+  f: number,
+  i: number,
+  r0: number,
+  r1: number,
+  r2: number,
+): readonly [number, number, number] | undefined {
+  const det = a * (e * i - f * f) - b * (b * i - f * c) + c * (b * f - e * c);
+  if (Math.abs(det) < 1e-12) return undefined;
+  const x = (r0 * (e * i - f * f) - b * (r1 * i - f * r2) + c * (r1 * f - e * r2)) / det;
+  const y = (a * (r1 * i - f * r2) - r0 * (b * i - f * c) + c * (b * r2 - r1 * c)) / det;
+  const z = (a * (e * r2 - r1 * f) - b * (b * r2 - r1 * c) + r0 * (b * f - e * c)) / det;
+  return [x, y, z];
+}
+
+function getTouchMeshFrame(geometry: BufferGeometry): TouchMeshFrame | undefined {
+  const cached = touchMeshFrameCache.get(geometry);
+  if (cached !== undefined) return cached ?? undefined;
+  const position = geometry.getAttribute('position');
+  const uv = geometry.getAttribute('uv');
+  if (position === undefined || uv === undefined) {
+    touchMeshFrameCache.set(geometry, null);
+    return undefined;
+  }
+  const count = Math.min(position.count, uv.count);
+  if (count < 3) {
+    touchMeshFrameCache.set(geometry, null);
+    return undefined;
+  }
+  let uMin = Infinity;
+  let uMax = -Infinity;
+  let vMin = Infinity;
+  let vMax = -Infinity;
+  for (let idx = 0; idx < count; idx += 1) {
+    const u = uv.getX(idx);
+    const v = uv.getY(idx);
+    if (!Number.isFinite(u) || !Number.isFinite(v)) {
+      touchMeshFrameCache.set(geometry, null);
+      return undefined;
+    }
+    uMin = Math.min(uMin, u);
+    uMax = Math.max(uMax, u);
+    vMin = Math.min(vMin, v);
+    vMax = Math.max(vMax, v);
+  }
+  const uvSpanU = uMax - uMin;
+  const uvSpanV = vMax - vMin;
+  if (uvSpanU <= 1e-12 || uvSpanV <= 1e-12) {
+    touchMeshFrameCache.set(geometry, null);
+    return undefined;
+  }
+  let n = 0;
+  let su = 0;
+  let sv = 0;
+  let suu = 0;
+  let suv = 0;
+  let svv = 0;
+  let px = 0;
+  let py = 0;
+  let pz = 0;
+  let ux = 0;
+  let uy = 0;
+  let uz = 0;
+  let vx = 0;
+  let vy = 0;
+  let vz = 0;
+  for (let idx = 0; idx < count; idx += 1) {
+    const u = uv.getX(idx);
+    const v = uv.getY(idx);
+    const x = position.getX(idx);
+    const y = position.getY(idx);
+    const z = position.getZ(idx);
+    n += 1;
+    su += u;
+    sv += v;
+    suu += u * u;
+    suv += u * v;
+    svv += v * v;
+    px += x;
+    py += y;
+    pz += z;
+    ux += u * x;
+    uy += u * y;
+    uz += u * z;
+    vx += v * x;
+    vy += v * y;
+    vz += v * z;
+  }
+  const cx = solve3x3(n, su, sv, suu, suv, svv, px, ux, vx);
+  const cy = solve3x3(n, su, sv, suu, suv, svv, py, uy, vy);
+  const cz = solve3x3(n, su, sv, suu, suv, svv, pz, uz, vz);
+  if (cx === undefined || cy === undefined || cz === undefined) {
+    touchMeshFrameCache.set(geometry, null);
+    return undefined;
+  }
+  const origin = new Vector3(
+    cx[0] + cx[1] * uMin + cx[2] * vMin,
+    cy[0] + cy[1] * uMin + cy[2] * vMin,
+    cz[0] + cz[1] * uMin + cz[2] * vMin,
+  );
+  const axisU = new Vector3(cx[1] * uvSpanU, cy[1] * uvSpanU, cz[1] * uvSpanU);
+  const axisV = new Vector3(cx[2] * uvSpanV, cy[2] * uvSpanV, cz[2] * uvSpanV);
+  const normal = new Vector3().crossVectors(axisU, axisV);
+  if (normal.lengthSq() <= 1e-12) {
+    touchMeshFrameCache.set(geometry, null);
+    return undefined;
+  }
+  normal.normalize();
+  const meshFrame: TouchMeshFrame = {
+    origin,
+    axisU,
+    axisV,
+    normal,
+    uvMinU: uMin,
+    uvMinV: vMin,
+    uvSpanU,
+    uvSpanV,
+  };
+  touchMeshFrameCache.set(geometry, meshFrame);
+  return meshFrame;
+}
+
+function touchCoordsFromHit(
+  entry: PendingTouchSurfaceEntry,
+  instanceFrame: InstanceFrame,
+  mesh: Mesh,
+  worldPoint: Vector3,
+  rawU: number,
+  rawV: number,
+): Omit<View3DTouchEvent, 'phase'> {
+  const meshFrame = getTouchMeshFrame(mesh.geometry);
+  const u =
+    meshFrame === undefined
+      ? clamp01(rawU)
+      : clamp01((rawU - meshFrame.uvMinU) / meshFrame.uvSpanU);
+  const v =
+    meshFrame === undefined
+      ? clamp01(rawV)
+      : clamp01((rawV - meshFrame.uvMinV) / meshFrame.uvSpanV);
+  let localPointMm: readonly [number, number, number];
+  if (entry.live.surface.sizeMm !== undefined) {
+    const [widthMm, heightMm] = entry.live.surface.sizeMm;
+    localPointMm = [(u - 0.5) * widthMm, (0.5 - v) * heightMm, 0];
+  } else {
+    _touchInvMat.copy(mesh.matrixWorld).invert();
+    _touchLocalHit.copy(worldPoint).applyMatrix4(_touchInvMat);
+    localPointMm = [_touchLocalHit.x, _touchLocalHit.y, _touchLocalHit.z];
+  }
+  _touchInvMat.copy(instanceFrame.root.matrixWorld).invert();
+  _touchInstHit.copy(worldPoint).applyMatrix4(_touchInvMat);
+  return {
+    u,
+    v,
+    localPointMm,
+    instancePointMm: [_touchInstHit.x, _touchInstHit.y, _touchInstHit.z],
+  };
+}
+
+function projectRayOntoTouchMesh(
+  mesh: Mesh,
+  meshFrame: TouchMeshFrame,
+  instanceFrame: InstanceFrame,
+  ray: Ray,
+): Omit<View3DTouchEvent, 'phase'> | undefined {
+  _touchInvMat.copy(mesh.matrixWorld).invert();
+  _touchLocalRay.copy(ray).applyMatrix4(_touchInvMat);
+  _touchLocalPlane.setFromNormalAndCoplanarPoint(meshFrame.normal, meshFrame.origin);
+  if (_touchLocalRay.intersectPlane(_touchLocalPlane, _touchLocalHit) === null) return undefined;
+  _touchDelta.subVectors(_touchLocalHit, meshFrame.origin);
+  const uu = meshFrame.axisU.dot(meshFrame.axisU);
+  const uv = meshFrame.axisU.dot(meshFrame.axisV);
+  const vv = meshFrame.axisV.dot(meshFrame.axisV);
+  const det = uu * vv - uv * uv;
+  if (Math.abs(det) < 1e-12) return undefined;
+  const du = _touchDelta.dot(meshFrame.axisU);
+  const dv = _touchDelta.dot(meshFrame.axisV);
+  const u = clamp01((du * vv - dv * uv) / det);
+  const v = clamp01((dv * uu - du * uv) / det);
+  _touchLocalHit
+    .copy(meshFrame.origin)
+    .addScaledVector(meshFrame.axisU, u)
+    .addScaledVector(meshFrame.axisV, v);
+  const localPointMm: readonly [number, number, number] = [
+    _touchLocalHit.x,
+    _touchLocalHit.y,
+    _touchLocalHit.z,
+  ];
+  _touchWorldHit.copy(_touchLocalHit).applyMatrix4(mesh.matrixWorld);
+  _touchInvMat.copy(instanceFrame.root.matrixWorld).invert();
+  _touchInstHit.copy(_touchWorldHit).applyMatrix4(_touchInvMat);
+  return {
+    u,
+    v,
+    localPointMm,
+    instancePointMm: [_touchInstHit.x, _touchInstHit.y, _touchInstHit.z],
+  };
 }
 
 function isHelperPickObject(object: Object3D): boolean {
@@ -485,28 +705,10 @@ export class RenderScene implements View3DRenderScene {
       if (entry === undefined || hit.uv === undefined) continue;
       const frame = this.#frames.get(entry.live.instanceId);
       if (frame === undefined) continue;
-      const u = Math.max(0, Math.min(1, hit.uv.x));
-      const v = Math.max(0, Math.min(1, hit.uv.y));
-      let localPointMm: readonly [number, number, number];
-      if (entry.live.surface.sizeMm !== undefined) {
-        const [widthMm, heightMm] = entry.live.surface.sizeMm;
-        localPointMm = [(u - 0.5) * widthMm, (0.5 - v) * heightMm, 0];
-      } else {
-        _touchInvMat.copy(hit.object.matrixWorld).invert();
-        _touchLocalHit.copy(hit.point).applyMatrix4(_touchInvMat);
-        localPointMm = [_touchLocalHit.x, _touchLocalHit.y, _touchLocalHit.z];
-      }
-      _touchInvMat.copy(frame.root.matrixWorld).invert();
-      _touchInstHit.copy(hit.point).applyMatrix4(_touchInvMat);
       return {
         surface: entry.live,
         distance: hit.distance,
-        coords: {
-          u,
-          v,
-          localPointMm,
-          instancePointMm: [_touchInstHit.x, _touchInstHit.y, _touchInstHit.z],
-        },
+        coords: touchCoordsFromHit(entry, frame, hit.object as Mesh, hit.point, hit.uv.x, hit.uv.y),
       };
     }
     return undefined;
@@ -519,36 +721,32 @@ export class RenderScene implements View3DRenderScene {
     const frame = this.#frames.get(surface.instanceId);
     if (frame === undefined) return undefined;
     const entry = frame.touchSurfaces.find((item) => item.live === surface);
-    const targetMesh = entry?.pickMeshes.find((mesh) => isObjectChainVisible(mesh, this.root));
-    if (entry === undefined || targetMesh === undefined) {
-      return undefined;
-    }
+    if (entry === undefined) return undefined;
+    const visibleMeshes = entry.pickMeshes.filter((mesh) => isObjectChainVisible(mesh, this.root));
+    if (visibleMeshes.length === 0) return undefined;
     this.root.updateMatrixWorld(true);
-    _touchOrigin.set(0, 0, 0).applyMatrix4(targetMesh.matrixWorld);
-    _touchNormal.set(0, 0, 1).transformDirection(targetMesh.matrixWorld);
-    _touchPlane.setFromNormalAndCoplanarPoint(_touchNormal, _touchOrigin);
-    const planeHit = raycaster.ray.intersectPlane(_touchPlane, _touchWorldHit);
-    if (planeHit === null) return undefined;
 
-    _touchInvMat.copy(targetMesh.matrixWorld).invert();
-    _touchLocalHit.copy(_touchWorldHit).applyMatrix4(_touchInvMat);
-    const sizeMm = surface.surface.sizeMm ?? [1, 1];
-    const [widthMm, heightMm] = sizeMm;
-    const hw = widthMm / 2;
-    const hh = heightMm / 2;
-    const clampedX = Math.max(-hw, Math.min(hw, _touchLocalHit.x));
-    const clampedY = Math.max(-hh, Math.min(hh, _touchLocalHit.y));
-    const u = Math.max(0, Math.min(1, clampedX / widthMm + 0.5));
-    const v = Math.max(0, Math.min(1, 0.5 - clampedY / heightMm));
-    _touchLocalHit.set(clampedX, clampedY, 0).applyMatrix4(targetMesh.matrixWorld);
-    _touchInvMat.copy(frame.root.matrixWorld).invert();
-    _touchInstHit.copy(_touchLocalHit).applyMatrix4(_touchInvMat);
-    return {
-      u,
-      v,
-      localPointMm: [clampedX, clampedY, 0],
-      instancePointMm: [_touchInstHit.x, _touchInstHit.y, _touchInstHit.z],
-    };
+    const hits = raycaster.intersectObjects(visibleMeshes, false);
+    for (const hit of hits) {
+      if (hit.uv === undefined) continue;
+      return touchCoordsFromHit(entry, frame, hit.object as Mesh, hit.point, hit.uv.x, hit.uv.y);
+    }
+
+    let best: { coords: Omit<View3DTouchEvent, 'phase'>; distance: number } | undefined;
+    for (const mesh of visibleMeshes) {
+      const meshFrame = getTouchMeshFrame(mesh.geometry);
+      if (meshFrame === undefined) continue;
+      const coords = projectRayOntoTouchMesh(mesh, meshFrame, frame, raycaster.ray);
+      if (coords === undefined) continue;
+      _touchWorldHit
+        .set(coords.localPointMm[0], coords.localPointMm[1], coords.localPointMm[2])
+        .applyMatrix4(mesh.matrixWorld);
+      const distance = raycaster.ray.distanceToPoint(_touchWorldHit);
+      if (best === undefined || distance < best.distance) {
+        best = { coords, distance };
+      }
+    }
+    return best?.coords;
   }
 
   /** Finds the owning body of a picked mesh, optionally climbing past fixed mounted bodies. */
