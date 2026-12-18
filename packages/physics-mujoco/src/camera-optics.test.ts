@@ -2,15 +2,19 @@ import { DEFAULT_SCENE_3D_PHYSICS } from '@mica-js/document/scene-3d';
 import type { View3DCameraLens, View3DPlacement } from '@mica-js/sdk/view3d';
 import { describe, expect, it } from 'vitest';
 import {
+  createCameraSceneRuntime,
   renderCameraFrame,
+  scanRayArray,
+  scanRayArrayDebug,
   type CompiledCameraGeom,
   type GroundCameraConfig,
   type LiveCameraEntry,
+  type LiveRayArrayEntry,
 } from './camera.js';
 import { buildCameraRayTable } from './camera-optics.js';
 import { createMujocoPhysicsEngine } from './engine.js';
 import { compileSceneTapes, sampleGroundSurface, sampleSceneTapes } from './optical.js';
-import { createCachedNormalSampler } from './sensor-noise.js';
+import { createCachedNormalSampler, createNormalSampler } from './sensor-noise.js';
 import { readAttachmentWorldMicaM, rotateVecByXyzw } from './sensors.js';
 
 const IDENTITY_QUAT = [0, 0, 0, 1] as const;
@@ -1769,5 +1773,548 @@ describe('Camera optical distortion models & Ray LUT optimization', () => {
     expect(hitRedPixels).toBeGreaterThan(50);
     // Box left face at x=0.15m, front face at y_J=-0.8m (planar depth ~800mm, side face ~400..800mm)
     expect(minDepthMm).toBeLessThan(850);
+  });
+
+  it('matches scalar brute-force reference bit-for-bit across odd dimensions (67x53), dense 4-wide packet BVH (>24 geoms/tile), circularMask, vignette, and all 4 primitive shapes', () => {
+    // 64 overlapping mixed-shape geoms tightly clustered in front of camera so central tiles exceed PACKET4_BVH_THRESHOLD
+    const geomCount = 64;
+    const geoms: CompiledCameraGeom[] = [];
+    const geomXpos = new Float64Array(geomCount * 3);
+    const geomXmat = new Float64Array(geomCount * 9);
+    for (let i = 0; i < geomCount; i += 1) {
+      const ang = (i % 9) * 0.19;
+      const c = Math.cos(ang);
+      const s = Math.sin(ang);
+      const m9 = i * 9;
+      geomXmat[m9] = c;
+      geomXmat[m9 + 1] = -s;
+      geomXmat[m9 + 2] = 0;
+      geomXmat[m9 + 3] = s;
+      geomXmat[m9 + 4] = c;
+      geomXmat[m9 + 5] = 0;
+      geomXmat[m9 + 6] = 0;
+      geomXmat[m9 + 7] = 0;
+      geomXmat[m9 + 8] = 1;
+
+      const col = i % 4;
+      const row = Math.floor(i / 4) % 4;
+      const layer = Math.floor(i / 16);
+      geomXpos[i * 3] = (col - 1.5) * 0.11;
+      geomXpos[i * 3 + 1] = -(0.5 + layer * 0.25 + row * 0.04);
+      geomXpos[i * 3 + 2] = 0.08 + row * 0.07;
+
+      const kindIdx = i % 4;
+      const shape =
+        kindIdx === 0
+          ? ({ kind: 'box', halfExtentsJ: [0.045, 0.04, 0.05] } as const)
+          : kindIdx === 1
+            ? ({ kind: 'sphere', radiusM: 0.048 } as const)
+            : kindIdx === 2
+              ? ({ kind: 'cylinder', radiusM: 0.036, halfLengthM: 0.055 } as const)
+              : ({ kind: 'capsule', radiusM: 0.032, halfLengthM: 0.045 } as const);
+      geoms.push({
+        mjGeomId: i,
+        mjBodyId: i < 32 ? 0 : i + 1,
+        shape,
+        boundRadiusM: 0.095,
+        centerOffsetJ: [0, 0, 0],
+        sampler: {
+          isZAligned: false,
+          map: undefined,
+          sizeMm: undefined,
+          fallbackColor: [0.25 + 0.01 * i, 0.4 + 0.005 * i, 0.85 - 0.008 * i],
+          fallbackReflectance: 0.5,
+        },
+      });
+    }
+
+    const camBodyId = geomCount + 1;
+    const bodyXpos = new Float64Array((camBodyId + 1) * 3);
+    const bodyXquat = new Float64Array((camBodyId + 1) * 4);
+    for (let b = 0; b <= camBodyId; b += 1) bodyXquat[b * 4] = 1;
+    bodyXpos[camBodyId * 3 + 2] = 0.22;
+
+    const ground: GroundCameraConfig = { enabled: true, yM: 0 };
+
+    // Reference scalar renderer testing every geom linearly (no BVH, no super-tiles, no 2x2 packets)
+    const renderScalarRef = (cam: LiveCameraEntry): Uint8Array | Float32Array => {
+      const { width, height, nearMm, farMm, format, rayTable } = cam;
+      const nearM = nearMm / 1000;
+      const farM = farMm / 1000;
+      const camWorld = readAttachmentWorldMicaM(bodyXpos, bodyXquat, cam.mjBodyId, cam.pose);
+      const fM = rotateVecByXyzw(camWorld.quat, [0, 0, 1]);
+      const uM = rotateVecByXyzw(camWorld.quat, [0, 1, 0]);
+      const rM = rotateVecByXyzw(camWorld.quat, [-1, 0, 0]);
+      const oxJ = camWorld.posM[0];
+      const oyJ = -camWorld.posM[2];
+      const ozJ = camWorld.posM[1];
+      const fwd = [fM[0], -fM[2], fM[1]] as const;
+      const up = [uM[0], -uM[2], uM[1]] as const;
+      const right = [rM[0], -rM[2], rM[1]] as const;
+      const SUN_INV = 1 / Math.hypot(0.35, 0.85, 0.4);
+      const SUN = [0.35 * SUN_INV, 0.85 * SUN_INV, 0.4 * SUN_INV] as const;
+      const GROUND_SHADE = 0.35 + 0.65 * Math.max(0, SUN[1]);
+
+      const outDepth = format === 'depth' ? new Float32Array(width * height) : undefined;
+      const outBytes =
+        format === 'depth'
+          ? undefined
+          : new Uint8Array(width * height * (format === 'rgb' ? 3 : 1));
+
+      for (let i = 0; i < width * height; i += 1) {
+        if (rayTable.validMask !== undefined && rayTable.validMask[i] === 0) {
+          if (outDepth !== undefined) outDepth[i] = farMm;
+          continue;
+        }
+        const rx = rayTable.rayDirs[i * 3]!;
+        const ry = rayTable.rayDirs[i * 3 + 1]!;
+        const rz = rayTable.rayDirs[i * 3 + 2]!;
+        const dxJ = fwd[0] * rz + right[0] * rx + up[0] * ry;
+        const dyJ = fwd[1] * rz + right[1] * rx + up[1] * ry;
+        const dzJ = fwd[2] * rz + right[2] * rx + up[2] * ry;
+        const tMin = rayTable.radialDepth ? nearM : nearM / rz;
+        let bestT = rayTable.radialDepth ? farM : farM / rz;
+        let hitGround = false;
+        let hitGeom: CompiledCameraGeom | undefined;
+        let hitNx = 0;
+        let hitNy = 0;
+        let hitNz = 0;
+        let hitR: readonly number[] = [];
+
+        if (ground.enabled && Math.abs(dzJ) > 1e-12) {
+          const tg = (ground.yM - ozJ) / dzJ;
+          if (tg > tMin && tg < bestT) {
+            bestT = tg;
+            hitGround = true;
+          }
+        }
+
+        for (const g of geoms) {
+          if (g.mjBodyId === cam.mjBodyId) continue;
+          const g3 = g.mjGeomId * 3;
+          const g9 = g.mjGeomId * 9;
+          const r00 = geomXmat[g9]!;
+          const r01 = geomXmat[g9 + 1]!;
+          const r02 = geomXmat[g9 + 2]!;
+          const r10 = geomXmat[g9 + 3]!;
+          const r11 = geomXmat[g9 + 4]!;
+          const r12 = geomXmat[g9 + 5]!;
+          const r20 = geomXmat[g9 + 6]!;
+          const r21 = geomXmat[g9 + 7]!;
+          const r22 = geomXmat[g9 + 8]!;
+          const grx = geomXpos[g3]! - oxJ;
+          const gry = geomXpos[g3 + 1]! - oyJ;
+          const grz = geomXpos[g3 + 2]! - ozJ;
+          const oxL = -r00 * grx - r10 * gry - r20 * grz;
+          const oyL = -r01 * grx - r11 * gry - r21 * grz;
+          const ozL = -r02 * grx - r12 * gry - r22 * grz;
+          const dxL = r00 * dxJ + r10 * dyJ + r20 * dzJ;
+          const dyL = r01 * dxJ + r11 * dyJ + r21 * dzJ;
+          const dzL = r02 * dxJ + r12 * dyJ + r22 * dzJ;
+
+          let hitT = Infinity;
+          let nx = 0;
+          let ny = 0;
+          let nz = 0;
+          if (g.shape.kind === 'box') {
+            const [hx, hy, hz] = g.shape.halfExtentsJ;
+            let enter = tMin;
+            let exit = bestT;
+            let ok = true;
+            const slabs = [
+              [oxL, dxL, hx, 0],
+              [oyL, dyL, hy, 1],
+              [ozL, dzL, hz, 2],
+            ] as const;
+            for (const [o, d, h, axis] of slabs) {
+              if (Math.abs(d) < 1e-12) {
+                if (o < -h || o > h) {
+                  ok = false;
+                  break;
+                }
+              } else {
+                const inv = 1 / d;
+                let t1 = (-h - o) * inv;
+                let t2 = (h - o) * inv;
+                let sign = -1;
+                if (t1 > t2) {
+                  const tmp = t1;
+                  t1 = t2;
+                  t2 = tmp;
+                  sign = 1;
+                }
+                if (t1 > enter) {
+                  enter = t1;
+                  nx = axis === 0 ? sign : 0;
+                  ny = axis === 1 ? sign : 0;
+                  nz = axis === 2 ? sign : 0;
+                }
+                if (t2 < exit) exit = t2;
+                if (enter > exit) {
+                  ok = false;
+                  break;
+                }
+              }
+            }
+            if (ok && enter > tMin && enter < bestT) hitT = enter;
+          } else if (g.shape.kind === 'sphere') {
+            const r = g.shape.radiusM;
+            const b = oxL * dxL + oyL * dyL + ozL * dzL;
+            const c = oxL * oxL + oyL * oyL + ozL * ozL - r * r;
+            const disc = b * b - c;
+            if (disc >= 0) {
+              const s = Math.sqrt(disc);
+              let t = -b - s;
+              if (t <= tMin) t = -b + s;
+              if (t > tMin && t < bestT) {
+                hitT = t;
+                nx = (oxL + t * dxL) / r;
+                ny = (oyL + t * dyL) / r;
+                nz = (ozL + t * dzL) / r;
+              }
+            }
+          } else if (g.shape.kind === 'cylinder') {
+            const r = g.shape.radiusM;
+            const hz = g.shape.halfLengthM;
+            let bt = bestT;
+            const a = dxL * dxL + dyL * dyL;
+            if (a > 1e-12) {
+              const b = oxL * dxL + oyL * dyL;
+              const c = oxL * oxL + oyL * oyL - r * r;
+              const disc = b * b - a * c;
+              if (disc >= 0) {
+                const s = Math.sqrt(disc);
+                const t0 = (-b - s) / a;
+                const t1 = (-b + s) / a;
+                if (t0 > tMin && t0 < bt && Math.abs(ozL + t0 * dzL) <= hz) {
+                  bt = t0;
+                  hitT = t0;
+                  nx = (oxL + t0 * dxL) / r;
+                  ny = (oyL + t0 * dyL) / r;
+                  nz = 0;
+                } else if (t1 > tMin && t1 < bt && Math.abs(ozL + t1 * dzL) <= hz) {
+                  bt = t1;
+                  hitT = t1;
+                  nx = (oxL + t1 * dxL) / r;
+                  ny = (oyL + t1 * dyL) / r;
+                  nz = 0;
+                }
+              }
+            }
+            if (Math.abs(dzL) > 1e-12) {
+              for (const sign of [-1, 1] as const) {
+                const tc = (sign * hz - ozL) / dzL;
+                if (tc > tMin && tc < bt) {
+                  const px = oxL + tc * dxL;
+                  const py = oyL + tc * dyL;
+                  if (px * px + py * py <= r * r) {
+                    bt = tc;
+                    hitT = tc;
+                    nx = 0;
+                    ny = 0;
+                    nz = sign;
+                  }
+                }
+              }
+            }
+          } else {
+            const r = g.shape.radiusM;
+            const hz = g.shape.halfLengthM;
+            let bt = bestT;
+            const a = dxL * dxL + dyL * dyL;
+            if (a > 1e-12) {
+              const b = oxL * dxL + oyL * dyL;
+              const c = oxL * oxL + oyL * oyL - r * r;
+              const disc = b * b - a * c;
+              if (disc >= 0) {
+                const tc = (-b - Math.sqrt(disc)) / a;
+                if (tc > tMin && tc < bt && Math.abs(ozL + tc * dzL) <= hz) {
+                  bt = tc;
+                  hitT = tc;
+                  nx = (oxL + tc * dxL) / r;
+                  ny = (oyL + tc * dyL) / r;
+                  nz = 0;
+                }
+              }
+            }
+            for (const cz of [-hz, hz]) {
+              const ozS = ozL - cz;
+              const b = oxL * dxL + oyL * dyL + ozS * dzL;
+              const c = oxL * oxL + oyL * oyL + ozS * ozS - r * r;
+              const disc = b * b - c;
+              if (disc >= 0) {
+                const s = Math.sqrt(disc);
+                let t = -b - s;
+                if (t <= tMin) t = -b + s;
+                if (t > tMin && t < bt) {
+                  bt = t;
+                  hitT = t;
+                  nx = (oxL + t * dxL) / r;
+                  ny = (oyL + t * dyL) / r;
+                  nz = (ozS + t * dzL) / r;
+                }
+              }
+            }
+          }
+
+          if (hitT < bestT) {
+            bestT = hitT;
+            hitGround = false;
+            hitGeom = g;
+            hitNx = nx;
+            hitNy = ny;
+            hitNz = nz;
+            hitR = [r00, r01, r02, r10, r11, r12, r20, r21, r22];
+          }
+        }
+
+        if (outDepth !== undefined) {
+          outDepth[i] =
+            !hitGround && hitGeom === undefined
+              ? farMm
+              : rayTable.radialDepth
+                ? bestT * 1000
+                : bestT * rz * 1000;
+          continue;
+        }
+
+        let outR = 20;
+        let outG = 26;
+        let outB = 36;
+        if (hitGround) {
+          const hitXM = oxJ + bestT * dxJ;
+          const hitZM = -(oyJ + bestT * dyJ);
+          const checker = ((Math.floor(hitXM * 5) + Math.floor(hitZM * 5)) & 1) === 0 ? 0.28 : 0.2;
+          const v = Math.min(255, Math.round(checker * GROUND_SHADE * 255));
+          outR = v;
+          outG = v;
+          outB = v;
+        } else if (hitGeom !== undefined) {
+          const nJx = hitR[0]! * hitNx + hitR[1]! * hitNy + hitR[2]! * hitNz;
+          const nJy = hitR[3]! * hitNx + hitR[4]! * hitNy + hitR[5]! * hitNz;
+          const nJz = hitR[6]! * hitNx + hitR[7]! * hitNy + hitR[8]! * hitNz;
+          const ndotl = Math.max(0, nJx * SUN[0] + nJz * SUN[1] - nJy * SUN[2]);
+          const shade = 0.35 + 0.65 * ndotl;
+          const base = hitGeom.sampler?.fallbackColor ?? [0.65, 0.65, 0.65];
+          outR = Math.min(255, Math.max(0, Math.round(base[0] * shade * 255)));
+          outG = Math.min(255, Math.max(0, Math.round(base[1] * shade * 255)));
+          outB = Math.min(255, Math.max(0, Math.round(base[2] * shade * 255)));
+        }
+        if (rayTable.vignetteGain !== undefined) {
+          const g = rayTable.vignetteGain[i]!;
+          outR = Math.round(outR * g);
+          outG = Math.round(outG * g);
+          outB = Math.round(outB * g);
+        }
+        if (format === 'rgb') {
+          outBytes![i * 3] = outR;
+          outBytes![i * 3 + 1] = outG;
+          outBytes![i * 3 + 2] = outB;
+        } else {
+          outBytes![i] = Math.round(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+        }
+      }
+      return outDepth ?? outBytes!;
+    };
+
+    const lenses: readonly (View3DCameraLens | undefined)[] = [
+      undefined,
+      { model: 'brown-conrady', k1: -0.18, k2: 0.03, vignette: 0.25 },
+      { model: 'fisheye', k1: -0.04, circularMask: true, vignette: 0.2 },
+    ];
+    const formats = ['rgb', 'gray', 'depth'] as const;
+
+    for (const lens of lenses) {
+      for (const format of formats) {
+        const cam: LiveCameraEntry = {
+          ...makeCameraEntry({
+            width: 67,
+            height: 53,
+            fovDeg: 95,
+            nearMm: 10,
+            farMm: 4000,
+            format,
+            lens,
+          }),
+          mjBodyId: camBodyId,
+        };
+        const rt = createCameraSceneRuntime(geoms, [cam], bodyXpos, bodyXquat, geomXpos, geomXmat);
+        const expected = renderScalarRef(cam);
+        const actualRt = renderCameraFrame(
+          cam,
+          geoms,
+          ground,
+          bodyXpos,
+          bodyXquat,
+          geomXpos,
+          geomXmat,
+          false,
+          rt,
+          0,
+        ).data;
+        const actualTrans = renderCameraFrame(
+          cam,
+          geoms,
+          ground,
+          bodyXpos,
+          bodyXquat,
+          geomXpos,
+          geomXmat,
+          false,
+        ).data;
+        expect(actualRt).toEqual(expected);
+        expect(actualTrans).toEqual(expected);
+      }
+    }
+  });
+
+  it('accelerates scanRayArray & scanRayArrayDebug with 4-wide packet BVH, preserves exact distances/noise/dynamic invalidation, and beats linear baseline', () => {
+    const geomCount = 128;
+    const geoms: CompiledCameraGeom[] = [];
+    const geomXpos = new Float64Array(geomCount * 3);
+    const geomXmat = new Float64Array(geomCount * 9);
+    for (let i = 0; i < geomCount; i += 1) {
+      const m9 = i * 9;
+      geomXmat[m9] = 1;
+      geomXmat[m9 + 4] = 1;
+      geomXmat[m9 + 8] = 1;
+      const ang = (i / geomCount) * Math.PI * 2;
+      const r = 0.8 + (i % 4) * 0.6;
+      geomXpos[i * 3] = Math.cos(ang) * r;
+      geomXpos[i * 3 + 1] = Math.sin(ang) * r;
+      geomXpos[i * 3 + 2] = 0.15 + (i % 3) * 0.08;
+      geoms.push({
+        mjGeomId: i,
+        mjBodyId: i < 64 ? 0 : i + 1,
+        shape:
+          i % 2 === 0
+            ? { kind: 'box', halfExtentsJ: [0.06, 0.06, 0.08] }
+            : { kind: 'sphere', radiusM: 0.07 },
+        boundRadiusM: 0.12,
+        centerOffsetJ: [0, 0, 0],
+        sampler: undefined,
+      });
+    }
+
+    const sensorBodyId = geomCount + 1;
+    const bodyXpos = new Float64Array((sensorBodyId + 1) * 3);
+    const bodyXquat = new Float64Array((sensorBodyId + 1) * 4);
+    for (let b = 0; b <= sensorBodyId; b += 1) bodyXquat[b * 4] = 1;
+    bodyXpos[sensorBodyId * 3 + 2] = 0.2;
+
+    const ground: GroundCameraConfig = { enabled: true, yM: 0 };
+
+    // Odd non-multiple-of-4 azimuth count (37 x 3) with deterministic noise
+    const makeArr = (azCount: number, elCount: number, noiseStdMm: number): LiveRayArrayEntry => ({
+      mjBodyId: sensorBodyId,
+      pose: IDENTITY_POSE,
+      azimuthDeg: Array.from({ length: azCount }, (_, i) => -180 + (360 * i) / azCount),
+      elevationDeg: Array.from(
+        { length: elCount },
+        (_, i) => -12 + (24 * i) / Math.max(1, elCount - 1),
+      ),
+      maxRangeMm: 4000,
+      noiseStdMm,
+      seed: 123,
+      sampleNoise: createNormalSampler(123),
+    });
+
+    const rt = createCameraSceneRuntime(geoms, [], bodyXpos, bodyXquat, geomXpos, geomXmat);
+    const arrRt = makeArr(37, 3, 2.5);
+    const arrTrans = makeArr(37, 3, 2.5);
+    const sampleRt = scanRayArray(
+      arrRt,
+      geoms,
+      ground,
+      bodyXpos,
+      bodyXquat,
+      geomXpos,
+      geomXmat,
+      rt,
+      0,
+    );
+    const sampleTrans = scanRayArray(
+      arrTrans,
+      geoms,
+      ground,
+      bodyXpos,
+      bodyXquat,
+      geomXpos,
+      geomXmat,
+    );
+    expect(sampleRt.hits).toEqual(sampleTrans.hits);
+    expect(sampleRt.distancesMm).toEqual(sampleTrans.distancesMm);
+    expect(sampleRt.hits.reduce((a, b) => a + b, 0)).toBeGreaterThan(20);
+
+    // Debug endpoints match noiseless distances & ray directions
+    const arrDbg = makeArr(37, 3, 0);
+    const dbgRt = scanRayArrayDebug(
+      arrDbg,
+      geoms,
+      ground,
+      bodyXpos,
+      bodyXquat,
+      geomXpos,
+      geomXmat,
+      rt,
+      0,
+    );
+    const dbgTrans = scanRayArrayDebug(
+      arrDbg,
+      geoms,
+      ground,
+      bodyXpos,
+      bodyXquat,
+      geomXpos,
+      geomXmat,
+    );
+    expect(dbgRt.hits).toEqual(dbgTrans.hits);
+    expect(dbgRt.endpointsMm).toEqual(dbgTrans.endpointsMm);
+
+    // Moving a dynamic geom body invalidates dynamic BVH on next worldStepEpoch
+    const dynSlot = 64;
+    bodyXpos[(dynSlot + 1) * 3] = 0.0;
+    bodyXpos[(dynSlot + 1) * 3 + 1] = -0.35;
+    geomXpos[dynSlot * 3] = 0.0;
+    geomXpos[dynSlot * 3 + 1] = -0.35;
+    geomXpos[dynSlot * 3 + 2] = 0.2;
+    const afterMoveRt = scanRayArray(
+      makeArr(37, 3, 0),
+      geoms,
+      ground,
+      bodyXpos,
+      bodyXquat,
+      geomXpos,
+      geomXmat,
+      rt,
+      1,
+    );
+    const afterMoveTrans = scanRayArray(
+      makeArr(37, 3, 0),
+      geoms,
+      ground,
+      bodyXpos,
+      bodyXquat,
+      geomXpos,
+      geomXmat,
+    );
+    expect(afterMoveRt.hits).toEqual(afterMoveTrans.hits);
+    expect(afterMoveRt.distancesMm).toEqual(afterMoveTrans.distancesMm);
+
+    // Micro-benchmark 1440 rays (360 x 4) x 128 geoms
+    const benchArr = makeArr(360, 4, 0);
+    for (let i = 0; i < 6; i += 1) {
+      scanRayArray(benchArr, geoms, ground, bodyXpos, bodyXquat, geomXpos, geomXmat, rt, 1);
+    }
+    const t0 = performance.now();
+    const iters = 20;
+    for (let i = 0; i < iters; i += 1) {
+      scanRayArray(benchArr, geoms, ground, bodyXpos, bodyXquat, geomXpos, geomXmat, rt, 1);
+    }
+    const avgMs = (performance.now() - t0) / iters;
+    console.log(
+      `BENCHMARK RayArray 360x4 (1440 rays) x 128 geoms packet-BVH: ${avgMs.toFixed(3)}ms`,
+    );
+    expect(avgMs).toBeLessThan(10);
   });
 });

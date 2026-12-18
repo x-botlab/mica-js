@@ -60,32 +60,44 @@ export interface LiveCameraEntry {
   sampleNoise: () => number;
 }
 
-interface GeomWorldSnapshot {
-  readonly meta: CompiledCameraGeom;
-  readonly pxJ: number;
-  readonly pyJ: number;
-  readonly pzJ: number;
-  // Geom-local -> World MuJoCo 3x3 row-major matrix
-  readonly r00: number;
-  readonly r01: number;
-  readonly r02: number;
-  readonly r10: number;
-  readonly r11: number;
-  readonly r12: number;
-  readonly r20: number;
-  readonly r21: number;
-  readonly r22: number;
-  // Frame-level hoisted invariants relative to sensor origin (oxJ, oyJ, ozJ)
-  readonly rx: number;
-  readonly ry: number;
-  readonly rz: number;
-  readonly rSq: number;
-  readonly boundRadiusM: number;
-  readonly boundRadiusSq: number;
-  readonly oxL: number;
-  readonly oyL: number;
-  readonly ozL: number;
-}
+const SHAPE_BOX = 0;
+const SHAPE_SPHERE = 1;
+const SHAPE_CYLINDER = 2;
+const SHAPE_CAPSULE = 3;
+const PACKET4_BVH_THRESHOLD = 24;
+
+// Preallocated 4-wide (2x2) SoA ray packet scratch buffers (zero GC in hot loops)
+const pktPixelIdx = new Int32Array(4);
+const pktRz = new Float64Array(4);
+const pktDx = new Float64Array(4);
+const pktDy = new Float64Array(4);
+const pktDz = new Float64Array(4);
+const pktInvDx = new Float64Array(4);
+const pktInvDy = new Float64Array(4);
+const pktInvDz = new Float64Array(4);
+const pktTMin = new Float64Array(4);
+const pktBestT = new Float64Array(4);
+const pktHitGround = new Uint8Array(4);
+const pktHitSlot = new Int32Array(4);
+const pktHitNx = new Float64Array(4);
+const pktHitNy = new Float64Array(4);
+const pktHitNz = new Float64Array(4);
+const pktHitLx = new Float64Array(4);
+const pktHitLy = new Float64Array(4);
+const pktHitLz = new Float64Array(4);
+const pktWmx = new Float64Array(4);
+const pktWmy = new Float64Array(4);
+const pktWmz = new Float64Array(4);
+let pktBvhEnterStack = new Float64Array(128);
+let pktBvhMaskStack = new Uint8Array(128);
+let pktAabbMinEnter = Infinity;
+
+// Reusable azimuth trig LUT scratch for ray-array scans
+let rayArrCosAz = new Float64Array(64);
+let rayArrSinAz = new Float64Array(64);
+// Reusable hierarchical 32x32 super-tile & 8x8 child-tile candidate buffers (zero GC)
+let superTileGeomBuf = new Int32Array(256);
+const childTileGeomBuf = new Int32Array(PACKET4_BVH_THRESHOLD + 2);
 
 const DEFAULT_ALBEDO_GRAY = 0.65;
 const BG_R = 20;
@@ -99,6 +111,9 @@ const SUN_MICA: readonly [number, number, number] = [
   0.4 * SUN_INV_LEN,
 ];
 const GROUND_SHADE = 0.35 + 0.65 * Math.max(0, SUN_MICA[1]);
+const GROUND_SCALE = GROUND_SHADE * 255;
+const CHECKER_LIGHT = Math.min(255, Math.round(0.28 * GROUND_SCALE));
+const CHECKER_DARK = Math.min(255, Math.round(0.2 * GROUND_SCALE));
 const DEFAULT_GROUND_FALLBACK: readonly [number, number, number] = [0.24, 0.24, 0.24];
 
 interface PrimHitResult {
@@ -108,130 +123,8 @@ interface PrimHitResult {
   nz: number;
 }
 
-interface RayHitResult {
-  bestT: number;
-  hitGround: boolean;
-  hitGeom: GeomWorldSnapshot | undefined;
-  hitLocalNx: number;
-  hitLocalNy: number;
-  hitLocalNz: number;
-  hitLocalX: number;
-  hitLocalY: number;
-  hitLocalZ: number;
-}
-
 const primHit: PrimHitResult = { t: 0, nx: 0, ny: 0, nz: 0 };
-const rayHit: RayHitResult = {
-  bestT: 0,
-  hitGround: false,
-  hitGeom: undefined,
-  hitLocalNx: 0,
-  hitLocalNy: 0,
-  hitLocalNz: 0,
-  hitLocalX: 0,
-  hitLocalY: 0,
-  hitLocalZ: 0,
-};
 const shadeRgb: [number, number, number] = [0, 0, 0];
-
-function intersectBox(
-  ox: number,
-  oy: number,
-  oz: number,
-  dx: number,
-  dy: number,
-  dz: number,
-  hx: number,
-  hy: number,
-  hz: number,
-  tMin: number,
-  tMax: number,
-): boolean {
-  let enter = tMin;
-  let exit = tMax;
-  let hitNx = 0;
-  let hitNy = 0;
-  let hitNz = 0;
-
-  // X slab
-  if (Math.abs(dx) < 1e-12) {
-    if (ox < -hx || ox > hx) return false;
-  } else {
-    const inv = 1 / dx;
-    let t1 = (-hx - ox) * inv;
-    let t2 = (hx - ox) * inv;
-    let sign = -1;
-    if (t1 > t2) {
-      const tmp = t1;
-      t1 = t2;
-      t2 = tmp;
-      sign = 1;
-    }
-    if (t1 > enter) {
-      enter = t1;
-      hitNx = sign;
-      hitNy = 0;
-      hitNz = 0;
-    }
-    if (t2 < exit) exit = t2;
-    if (enter > exit) return false;
-  }
-
-  // Y slab
-  if (Math.abs(dy) < 1e-12) {
-    if (oy < -hy || oy > hy) return false;
-  } else {
-    const inv = 1 / dy;
-    let t1 = (-hy - oy) * inv;
-    let t2 = (hy - oy) * inv;
-    let sign = -1;
-    if (t1 > t2) {
-      const tmp = t1;
-      t1 = t2;
-      t2 = tmp;
-      sign = 1;
-    }
-    if (t1 > enter) {
-      enter = t1;
-      hitNx = 0;
-      hitNy = sign;
-      hitNz = 0;
-    }
-    if (t2 < exit) exit = t2;
-    if (enter > exit) return false;
-  }
-
-  // Z slab
-  if (Math.abs(dz) < 1e-12) {
-    if (oz < -hz || oz > hz) return false;
-  } else {
-    const inv = 1 / dz;
-    let t1 = (-hz - oz) * inv;
-    let t2 = (hz - oz) * inv;
-    let sign = -1;
-    if (t1 > t2) {
-      const tmp = t1;
-      t1 = t2;
-      t2 = tmp;
-      sign = 1;
-    }
-    if (t1 > enter) {
-      enter = t1;
-      hitNx = 0;
-      hitNy = 0;
-      hitNz = sign;
-    }
-    if (t2 < exit) exit = t2;
-    if (enter > exit) return false;
-  }
-
-  if (enter <= tMin || enter > tMax) return false;
-  primHit.t = enter;
-  primHit.nx = hitNx;
-  primHit.ny = hitNy;
-  primHit.nz = hitNz;
-  return true;
-}
 
 function intersectSphere(
   ox: number,
@@ -405,227 +298,6 @@ function intersectCapsuleZ(
   return true;
 }
 
-interface GeomCullSpec {
-  readonly oxJ: number;
-  readonly oyJ: number;
-  readonly ozJ: number;
-  readonly nearM: number;
-  readonly farM: number;
-  readonly radialDepth: boolean;
-  readonly minRz?: number;
-  readonly fwdX?: number;
-  readonly fwdY?: number;
-  readonly fwdZ?: number;
-}
-
-function buildGeomSnapshots(
-  geoms: readonly CompiledCameraGeom[],
-  excludeBodyId: number,
-  geomXpos: Float64Array,
-  geomXmat: Float64Array,
-  cull: GeomCullSpec,
-): GeomWorldSnapshot[] {
-  const activeGeoms: GeomWorldSnapshot[] = [];
-  const { oxJ, oyJ, ozJ, nearM, farM, radialDepth, minRz, fwdX, fwdY, fwdZ } = cull;
-  const hasConeCull =
-    minRz !== undefined && fwdX !== undefined && fwdY !== undefined && fwdZ !== undefined;
-  const sinMax = hasConeCull ? Math.sqrt(Math.max(0, 1 - minRz * minRz)) : 0;
-  const invMinRz = !radialDepth && hasConeCull ? 1 / Math.max(1e-4, minRz) : 1;
-
-  for (let i = 0; i < geoms.length; i += 1) {
-    const meta = geoms[i]!;
-    if (meta.mjBodyId === excludeBodyId) continue;
-    const g3 = meta.mjGeomId * 3;
-    const g9 = meta.mjGeomId * 9;
-    const r00 = geomXmat[g9] ?? 1;
-    const r01 = geomXmat[g9 + 1] ?? 0;
-    const r02 = geomXmat[g9 + 2] ?? 0;
-    const r10 = geomXmat[g9 + 3] ?? 0;
-    const r11 = geomXmat[g9 + 4] ?? 1;
-    const r12 = geomXmat[g9 + 5] ?? 0;
-    const r20 = geomXmat[g9 + 6] ?? 0;
-    const r21 = geomXmat[g9 + 7] ?? 0;
-    const r22 = geomXmat[g9 + 8] ?? 1;
-    const [cxOff, cyOff, czOff] = meta.centerOffsetJ;
-    const pxJ = (geomXpos[g3] ?? 0) + r00 * cxOff + r01 * cyOff + r02 * czOff;
-    const pyJ = (geomXpos[g3 + 1] ?? 0) + r10 * cxOff + r11 * cyOff + r12 * czOff;
-    const pzJ = (geomXpos[g3 + 2] ?? 0) + r20 * cxOff + r21 * cyOff + r22 * czOff;
-
-    const rx = pxJ - oxJ;
-    const ry = pyJ - oyJ;
-    const rz = pzJ - ozJ;
-    const rSq = rx * rx + ry * ry + rz * rz;
-    const boundRadiusM = meta.boundRadiusM;
-    const boundRadiusSq = boundRadiusM * boundRadiusM;
-
-    if (radialDepth) {
-      const maxReach = farM + boundRadiusM;
-      if (rSq > maxReach * maxReach) continue;
-      if (nearM > boundRadiusM) {
-        const minReach = nearM - boundRadiusM;
-        if (rSq < minReach * minReach) continue;
-      }
-    } else if (hasConeCull) {
-      const projFwd = rx * fwdX + ry * fwdY + rz * fwdZ;
-      if (projFwd > farM + boundRadiusM || projFwd < nearM - boundRadiusM) continue;
-      const maxReach = farM * invMinRz + boundRadiusM;
-      if (rSq > maxReach * maxReach) continue;
-    }
-
-    if (hasConeCull) {
-      const projFwd = rx * fwdX + ry * fwdY + rz * fwdZ;
-      const perpFwd = Math.sqrt(Math.max(0, rSq - projFwd * projFwd));
-      const distCone = perpFwd * minRz - projFwd * sinMax;
-      if (distCone > boundRadiusM) continue;
-      if (distCone > 0 && projFwd * minRz + perpFwd * sinMax < 0 && rSq > boundRadiusSq) continue;
-    }
-
-    const oxL = -r00 * rx - r10 * ry - r20 * rz;
-    const oyL = -r01 * rx - r11 * ry - r21 * rz;
-    const ozL = -r02 * rx - r12 * ry - r22 * rz;
-
-    activeGeoms.push({
-      meta,
-      pxJ,
-      pyJ,
-      pzJ,
-      r00,
-      r01,
-      r02,
-      r10,
-      r11,
-      r12,
-      r20,
-      r21,
-      r22,
-      rx,
-      ry,
-      rz,
-      rSq,
-      boundRadiusM,
-      boundRadiusSq,
-      oxL,
-      oyL,
-      ozL,
-    });
-  }
-
-  if (activeGeoms.length > 1) {
-    activeGeoms.sort((a, b) => a.rSq - b.rSq);
-  }
-  return activeGeoms;
-}
-
-function castSingleRayWorldJ(
-  ozJ: number,
-  dxJ: number,
-  dyJ: number,
-  dzJ: number,
-  tMin: number,
-  maxT: number,
-  activeGeoms: readonly GeomWorldSnapshot[],
-  ground: GroundCameraConfig,
-): void {
-  let bestT = maxT;
-  let hitGeom: GeomWorldSnapshot | undefined;
-  let hitLocalNx = 0;
-  let hitLocalNy = 0;
-  let hitLocalNz = 0;
-  let hitLocalX = 0;
-  let hitLocalY = 0;
-  let hitLocalZ = 0;
-  let hitGround = false;
-
-  if (ground.enabled && Math.abs(dzJ) > 1e-12) {
-    const tGround = (ground.yM - ozJ) / dzJ;
-    if (tGround > tMin && tGround < bestT) {
-      bestT = tGround;
-      hitGround = true;
-    }
-  }
-
-  for (let gi = 0; gi < activeGeoms.length; gi += 1) {
-    const g = activeGeoms[gi]!;
-    const proj = g.rx * dxJ + g.ry * dyJ + g.rz * dzJ;
-    const rad = g.boundRadiusM;
-    if (proj < -rad || proj > bestT + rad) continue;
-    const perpSq = g.rSq - proj * proj;
-    if (perpSq > g.boundRadiusSq) continue;
-
-    const dxL = g.r00 * dxJ + g.r10 * dyJ + g.r20 * dzJ;
-    const dyL = g.r01 * dxJ + g.r11 * dyJ + g.r21 * dzJ;
-    const dzL = g.r02 * dxJ + g.r12 * dyJ + g.r22 * dzJ;
-
-    const shape = g.meta.shape;
-    let didHit: boolean;
-    if (shape.kind === 'box') {
-      didHit = intersectBox(
-        g.oxL,
-        g.oyL,
-        g.ozL,
-        dxL,
-        dyL,
-        dzL,
-        shape.halfExtentsJ[0],
-        shape.halfExtentsJ[1],
-        shape.halfExtentsJ[2],
-        tMin,
-        bestT,
-      );
-    } else if (shape.kind === 'sphere') {
-      didHit = intersectSphere(g.oxL, g.oyL, g.ozL, dxL, dyL, dzL, shape.radiusM, tMin, bestT);
-    } else if (shape.kind === 'cylinder') {
-      didHit = intersectCylinderZ(
-        g.oxL,
-        g.oyL,
-        g.ozL,
-        dxL,
-        dyL,
-        dzL,
-        shape.radiusM,
-        shape.halfLengthM,
-        tMin,
-        bestT,
-      );
-    } else {
-      didHit = intersectCapsuleZ(
-        g.oxL,
-        g.oyL,
-        g.ozL,
-        dxL,
-        dyL,
-        dzL,
-        shape.radiusM,
-        shape.halfLengthM,
-        tMin,
-        bestT,
-      );
-    }
-
-    if (didHit && primHit.t < bestT) {
-      bestT = primHit.t;
-      hitGround = false;
-      hitGeom = g;
-      hitLocalNx = primHit.nx;
-      hitLocalNy = primHit.ny;
-      hitLocalNz = primHit.nz;
-      hitLocalX = g.oxL + primHit.t * dxL + g.meta.centerOffsetJ[0];
-      hitLocalY = g.oyL + primHit.t * dyL + g.meta.centerOffsetJ[1];
-      hitLocalZ = g.ozL + primHit.t * dzL + g.meta.centerOffsetJ[2];
-    }
-  }
-
-  rayHit.bestT = bestT;
-  rayHit.hitGround = hitGround;
-  rayHit.hitGeom = hitGeom;
-  rayHit.hitLocalNx = hitLocalNx;
-  rayHit.hitLocalNy = hitLocalNy;
-  rayHit.hitLocalNz = hitLocalNz;
-  rayHit.hitLocalX = hitLocalX;
-  rayHit.hitLocalY = hitLocalY;
-  rayHit.hitLocalZ = hitLocalZ;
-}
-
 function castRayArrayRays(
   array: LiveRayArrayEntry,
   geoms: readonly CompiledCameraGeom[],
@@ -636,6 +308,8 @@ function castRayArrayRays(
   geomXmat: Float64Array,
   applyNoise: boolean,
   endpointsOut?: Float32Array,
+  sceneRuntime?: CameraSceneRuntime,
+  worldStepEpoch = 0,
 ): {
   readonly originMm: readonly [number, number, number];
   readonly distancesMm: Float32Array;
@@ -653,14 +327,21 @@ function castRayArrayRays(
   const oyJ = -sensorWorld.posM[2];
   const ozJ = sensorWorld.posM[1];
   const maxRangeM = array.maxRangeMm / 1000;
-  const activeGeoms = buildGeomSnapshots(geoms, array.mjBodyId, geomXpos, geomXmat, {
-    oxJ,
-    oyJ,
-    ozJ,
-    nearM: 0,
-    farM: maxRangeM,
-    radialDepth: true,
-  });
+
+  let runtime: CameraSceneRuntime;
+  if (sceneRuntime !== undefined) {
+    syncCameraSceneRuntime(sceneRuntime, worldStepEpoch, bodyXpos, bodyXquat);
+    rebuildDynamicBvhIfDirty(sceneRuntime, geomXpos, geomXmat);
+    runtime = sceneRuntime;
+  } else {
+    runtime = getOrBuildTransientRuntime(geoms, geomXpos, geomXmat);
+  }
+  runtime.frameStamp += 1;
+
+  const hasStatic = array.mjBodyId !== 0 && runtime.staticBvh.nodeUsed > 0;
+  const hasDynamic = runtime.dynamicBvh.nodeUsed > 0;
+  const groundEnabled = ground.enabled;
+  const groundYM = ground.yM;
 
   const azimuthCount = array.azimuthDeg.length;
   const elevationCount = array.elevationDeg.length;
@@ -669,43 +350,110 @@ function castRayArrayRays(
   const hits = new Uint8Array(total);
   const degToRad = Math.PI / 180;
 
+  if (rayArrCosAz.length < azimuthCount) {
+    rayArrCosAz = new Float64Array(azimuthCount);
+    rayArrSinAz = new Float64Array(azimuthCount);
+  }
+  for (let ai = 0; ai < azimuthCount; ai += 1) {
+    const azRad = array.azimuthDeg[ai]! * degToRad;
+    rayArrCosAz[ai] = Math.cos(azRad);
+    rayArrSinAz[ai] = Math.sin(azRad);
+  }
+
+  const [qx, qy, qz, qw] = sensorWorld.quat;
+  const useNoise = applyNoise && array.noiseStdMm > 0;
+  const noiseStdMm = array.noiseStdMm;
+  const maxRangeMm = array.maxRangeMm;
+
   let outIdx = 0;
   for (let ei = 0; ei < elevationCount; ei += 1) {
     const elRad = array.elevationDeg[ei]! * degToRad;
     const cosEl = Math.cos(elRad);
     const sinEl = Math.sin(elRad);
-    for (let ai = 0; ai < azimuthCount; ai += 1) {
-      const azRad = array.azimuthDeg[ai]! * degToRad;
-      const localDirMica: readonly [number, number, number] = [
-        cosEl * Math.sin(azRad),
-        sinEl,
-        cosEl * Math.cos(azRad),
-      ];
-      const worldDirMica = rotateVecByXyzw(sensorWorld.quat, localDirMica);
-      const dxJ = worldDirMica[0];
-      const dyJ = -worldDirMica[2];
-      const dzJ = worldDirMica[1];
 
-      castSingleRayWorldJ(ozJ, dxJ, dyJ, dzJ, 0, maxRangeM, activeGeoms, ground);
-      let distMm: number;
-      if (rayHit.hitGround || rayHit.hitGeom !== undefined) {
-        const rawMm =
-          rayHit.bestT * 1000 +
-          (applyNoise && array.noiseStdMm > 0 ? array.sampleNoise() * array.noiseStdMm : 0);
-        distMm = Math.max(0, Math.min(array.maxRangeMm, rawMm));
-        hits[outIdx] = 1;
-      } else {
-        distMm = array.maxRangeMm;
-        hits[outIdx] = 0;
+    for (let ai = 0; ai < azimuthCount; ai += 4) {
+      const count = azimuthCount - ai < 4 ? azimuthCount - ai : 4;
+      for (let lane = 0; lane < count; lane += 1) {
+        const idxAz = ai + lane;
+        const vx = cosEl * rayArrSinAz[idxAz]!;
+        const vy = sinEl;
+        const vz = cosEl * rayArrCosAz[idxAz]!;
+
+        // Inline rotateVecByXyzw(sensorWorld.quat, [vx, vy, vz]) for zero-alloc bit parity
+        const tx = 2 * (qy * vz - qz * vy);
+        const ty = 2 * (qz * vx - qx * vz);
+        const tz = 2 * (qx * vy - qy * vx);
+        const wmx = vx + qw * tx + (qy * tz - qz * ty);
+        const wmy = vy + qw * ty + (qz * tx - qx * tz);
+        const wmz = vz + qw * tz + (qx * ty - qy * tx);
+
+        if (endpointsOut !== undefined) {
+          pktWmx[lane] = wmx;
+          pktWmy[lane] = wmy;
+          pktWmz[lane] = wmz;
+        }
+
+        const dxJ = wmx;
+        const dyJ = -wmz;
+        const dzJ = wmy;
+        pktDx[lane] = dxJ;
+        pktDy[lane] = dyJ;
+        pktDz[lane] = dzJ;
+        pktInvDx[lane] = 1 / dxJ;
+        pktInvDy[lane] = 1 / dyJ;
+        pktInvDz[lane] = 1 / dzJ;
+        pktTMin[lane] = 0;
+        pktHitSlot[lane] = -1;
+
+        let bestT = maxRangeM;
+        let hitG = 0;
+        if (groundEnabled && Math.abs(dzJ) > 1e-12) {
+          const tGround = (groundYM - ozJ) / dzJ;
+          if (tGround > 0 && tGround < bestT) {
+            bestT = tGround;
+            hitG = 1;
+          }
+        }
+        pktBestT[lane] = bestT;
+        pktHitGround[lane] = hitG;
       }
-      distancesMm[outIdx] = distMm;
-      if (endpointsOut !== undefined) {
-        const base = outIdx * 3;
-        endpointsOut[base] = originMm[0] + worldDirMica[0] * distMm;
-        endpointsOut[base + 1] = originMm[1] + worldDirMica[1] * distMm;
-        endpointsOut[base + 2] = originMm[2] + worldDirMica[2] * distMm;
+
+      const laneMask = (1 << count) - 1;
+      if (hasStatic) {
+        tracePacket4Bvh(runtime.staticBvh, runtime, array.mjBodyId, oxJ, oyJ, ozJ, laneMask, false);
       }
-      outIdx += 1;
+      if (hasDynamic) {
+        tracePacket4Bvh(
+          runtime.dynamicBvh,
+          runtime,
+          array.mjBodyId,
+          oxJ,
+          oyJ,
+          ozJ,
+          laneMask,
+          false,
+        );
+      }
+
+      for (let lane = 0; lane < count; lane += 1) {
+        let distMm: number;
+        if (pktHitGround[lane] !== 0 || pktHitSlot[lane]! >= 0) {
+          const rawMm = pktBestT[lane]! * 1000 + (useNoise ? array.sampleNoise() * noiseStdMm : 0);
+          distMm = Math.max(0, Math.min(maxRangeMm, rawMm));
+          hits[outIdx] = 1;
+        } else {
+          distMm = maxRangeMm;
+          hits[outIdx] = 0;
+        }
+        distancesMm[outIdx] = distMm;
+        if (endpointsOut !== undefined) {
+          const base = outIdx * 3;
+          endpointsOut[base] = originMm[0] + pktWmx[lane]! * distMm;
+          endpointsOut[base + 1] = originMm[1] + pktWmy[lane]! * distMm;
+          endpointsOut[base + 2] = originMm[2] + pktWmz[lane]! * distMm;
+        }
+        outIdx += 1;
+      }
     }
   }
 
@@ -720,6 +468,8 @@ export function scanRayArray(
   bodyXquat: Float64Array,
   geomXpos: Float64Array,
   geomXmat: Float64Array,
+  sceneRuntime?: CameraSceneRuntime,
+  worldStepEpoch = 0,
 ): ModelRayArraySample {
   const { distancesMm, hits, azimuthCount, elevationCount } = castRayArrayRays(
     array,
@@ -730,6 +480,9 @@ export function scanRayArray(
     geomXpos,
     geomXmat,
     true,
+    undefined,
+    sceneRuntime,
+    worldStepEpoch,
   );
   return { distancesMm, hits, azimuthCount, elevationCount };
 }
@@ -743,6 +496,8 @@ export function scanRayArrayDebug(
   bodyXquat: Float64Array,
   geomXpos: Float64Array,
   geomXmat: Float64Array,
+  sceneRuntime?: CameraSceneRuntime,
+  worldStepEpoch = 0,
 ): {
   readonly originMm: readonly [number, number, number];
   readonly endpointsMm: Float32Array;
@@ -760,6 +515,8 @@ export function scanRayArrayDebug(
     geomXmat,
     false,
     endpointsMm,
+    sceneRuntime,
+    worldStepEpoch,
   );
   return { originMm, endpointsMm, hits };
 }
@@ -773,6 +530,10 @@ interface GeomPoolArrays {
   readonly metas: readonly CompiledCameraGeom[];
   readonly bodyIds: Int32Array;
   readonly geomIds: Int32Array;
+  readonly shapeKind: Uint8Array;
+  readonly shapeP0: Float64Array;
+  readonly shapeP1: Float64Array;
+  readonly shapeP2: Float64Array;
   readonly centerOffX: Float64Array;
   readonly centerOffY: Float64Array;
   readonly centerOffZ: Float64Array;
@@ -798,6 +559,37 @@ interface GeomPoolArrays {
   readonly oxL: Float64Array;
   readonly oyL: Float64Array;
   readonly ozL: Float64Array;
+}
+
+function packGeomShape(
+  shapeKind: Uint8Array,
+  shapeP0: Float64Array,
+  shapeP1: Float64Array,
+  shapeP2: Float64Array,
+  slot: number,
+  shape: CompiledCameraGeomShape,
+): void {
+  if (shape.kind === 'box') {
+    shapeKind[slot] = SHAPE_BOX;
+    shapeP0[slot] = shape.halfExtentsJ[0];
+    shapeP1[slot] = shape.halfExtentsJ[1];
+    shapeP2[slot] = shape.halfExtentsJ[2];
+  } else if (shape.kind === 'sphere') {
+    shapeKind[slot] = SHAPE_SPHERE;
+    shapeP0[slot] = shape.radiusM;
+    shapeP1[slot] = 0;
+    shapeP2[slot] = 0;
+  } else if (shape.kind === 'cylinder') {
+    shapeKind[slot] = SHAPE_CYLINDER;
+    shapeP0[slot] = shape.radiusM;
+    shapeP1[slot] = shape.halfLengthM;
+    shapeP2[slot] = 0;
+  } else {
+    shapeKind[slot] = SHAPE_CAPSULE;
+    shapeP0[slot] = shape.radiusM;
+    shapeP1[slot] = shape.halfLengthM;
+    shapeP2[slot] = 0;
+  }
 }
 
 interface BvhTree {
@@ -851,6 +643,10 @@ function allocGeomPool(
   const metas: CompiledCameraGeom[] = new Array(totalCount);
   const bodyIds = new Int32Array(totalCount);
   const geomIds = new Int32Array(totalCount);
+  const shapeKind = new Uint8Array(totalCount);
+  const shapeP0 = new Float64Array(totalCount);
+  const shapeP1 = new Float64Array(totalCount);
+  const shapeP2 = new Float64Array(totalCount);
   const centerOffX = new Float64Array(totalCount);
   const centerOffY = new Float64Array(totalCount);
   const centerOffZ = new Float64Array(totalCount);
@@ -862,6 +658,7 @@ function allocGeomPool(
     metas[i] = g;
     bodyIds[i] = g.mjBodyId;
     geomIds[i] = g.mjGeomId;
+    packGeomShape(shapeKind, shapeP0, shapeP1, shapeP2, i, g.shape);
     centerOffX[i] = g.centerOffsetJ[0];
     centerOffY[i] = g.centerOffsetJ[1];
     centerOffZ[i] = g.centerOffsetJ[2];
@@ -874,6 +671,7 @@ function allocGeomPool(
     metas[slot] = g;
     bodyIds[slot] = g.mjBodyId;
     geomIds[slot] = g.mjGeomId;
+    packGeomShape(shapeKind, shapeP0, shapeP1, shapeP2, slot, g.shape);
     centerOffX[slot] = g.centerOffsetJ[0];
     centerOffY[slot] = g.centerOffsetJ[1];
     centerOffZ[slot] = g.centerOffsetJ[2];
@@ -891,6 +689,10 @@ function allocGeomPool(
     metas,
     bodyIds,
     geomIds,
+    shapeKind,
+    shapeP0,
+    shapeP1,
+    shapeP2,
     centerOffX,
     centerOffY,
     centerOffZ,
@@ -951,8 +753,11 @@ function updatePoolRangePoses(
   geomXmat: Float64Array,
 ): void {
   const {
-    metas,
     geomIds,
+    shapeKind,
+    shapeP0,
+    shapeP1,
+    shapeP2,
     centerOffX,
     centerOffY,
     centerOffZ,
@@ -1004,28 +809,31 @@ function updatePoolRangePoses(
     pyJ[slot] = cy;
     pzJ[slot] = cz;
 
-    const shape = metas[slot]!.shape;
+    const kind = shapeKind[slot]!;
     let ex: number;
     let ey: number;
     let ez: number;
-    if (shape.kind === 'box') {
-      const [hx, hy, hz] = shape.halfExtentsJ;
+    if (kind === SHAPE_BOX) {
+      const hx = shapeP0[slot]!;
+      const hy = shapeP1[slot]!;
+      const hz = shapeP2[slot]!;
       ex = Math.abs(r00) * hx + Math.abs(r01) * hy + Math.abs(r02) * hz;
       ey = Math.abs(r10) * hx + Math.abs(r11) * hy + Math.abs(r12) * hz;
       ez = Math.abs(r20) * hx + Math.abs(r21) * hy + Math.abs(r22) * hz;
-    } else if (shape.kind === 'sphere') {
-      ex = shape.radiusM;
-      ey = shape.radiusM;
-      ez = shape.radiusM;
-    } else if (shape.kind === 'cylinder') {
-      const r = shape.radiusM;
-      const hz = shape.halfLengthM;
+    } else if (kind === SHAPE_SPHERE) {
+      const r = shapeP0[slot]!;
+      ex = r;
+      ey = r;
+      ez = r;
+    } else if (kind === SHAPE_CYLINDER) {
+      const r = shapeP0[slot]!;
+      const hz = shapeP1[slot]!;
       ex = Math.abs(r02) * hz + r * Math.sqrt(Math.max(0, 1 - r02 * r02));
       ey = Math.abs(r12) * hz + r * Math.sqrt(Math.max(0, 1 - r12 * r12));
       ez = Math.abs(r22) * hz + r * Math.sqrt(Math.max(0, 1 - r22 * r22));
     } else {
-      const r = shape.radiusM;
-      const hz = shape.halfLengthM;
+      const r = shapeP0[slot]!;
+      const hz = shapeP1[slot]!;
       ex = Math.abs(r02) * hz + r;
       ey = Math.abs(r12) * hz + r;
       ez = Math.abs(r22) * hz + r;
@@ -1318,6 +1126,865 @@ function syncCameraSceneRuntime(
   }
 }
 
+function rebuildDynamicBvhIfDirty(
+  runtime: CameraSceneRuntime,
+  geomXpos: Float64Array,
+  geomXmat: Float64Array,
+): void {
+  if (!runtime.dynamicBvhDirty) return;
+  if (runtime.pool.dynamicCount > 0) {
+    updatePoolRangePoses(
+      runtime.pool,
+      runtime.pool.staticCount,
+      runtime.pool.totalCount,
+      geomXpos,
+      geomXmat,
+    );
+    rebuildBvhTree(runtime.dynamicBvh, runtime.pool);
+  }
+  runtime.dynamicBvhDirty = false;
+}
+
+function prepareGeomForOrigin(
+  pool: GeomPoolArrays,
+  slot: number,
+  oxJ: number,
+  oyJ: number,
+  ozJ: number,
+  frameStamp: number,
+): void {
+  const grx = pool.pxJ[slot]! - oxJ;
+  const gry = pool.pyJ[slot]! - oyJ;
+  const grz = pool.pzJ[slot]! - ozJ;
+  const grSq = grx * grx + gry * gry + grz * grz;
+  const rad = pool.boundRadiusM[slot]!;
+  const mt = Math.sqrt(grSq) - rad - 1e-9;
+  pool.rx[slot] = grx;
+  pool.ry[slot] = gry;
+  pool.rz[slot] = grz;
+  pool.rSq[slot] = grSq;
+  pool.minT[slot] = mt > 0 ? mt : 0;
+  const s9 = slot * 9;
+  const rmat = pool.rmat;
+  const r00 = rmat[s9]!;
+  const r01 = rmat[s9 + 1]!;
+  const r02 = rmat[s9 + 2]!;
+  const r10 = rmat[s9 + 3]!;
+  const r11 = rmat[s9 + 4]!;
+  const r12 = rmat[s9 + 5]!;
+  const r20 = rmat[s9 + 6]!;
+  const r21 = rmat[s9 + 7]!;
+  const r22 = rmat[s9 + 8]!;
+  pool.oxL[slot] = -r00 * grx - r10 * gry - r20 * grz;
+  pool.oyL[slot] = -r01 * grx - r11 * gry - r21 * grz;
+  pool.ozL[slot] = -r02 * grx - r12 * gry - r22 * grz;
+  pool.preparedStamp[slot] = frameStamp;
+}
+
+/**
+ * Tests all active lanes of the 4-wide SoA ray packet against an axis-aligned bounding box.
+ * Exact conservative NaN-safe IEEE-754 slab test (zero false negatives for |d|===0 or grazing rays).
+ * Returns the 4-bit mask of hitting lanes and stores the minimum enter t in `pktAabbMinEnter`.
+ */
+function packet4AabbTest(
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+  ox: number,
+  oy: number,
+  oz: number,
+  activeMask: number,
+): number {
+  const dMinX = minX - ox;
+  const dMaxX = maxX - ox;
+  const dMinY = minY - oy;
+  const dMaxY = maxY - oy;
+  const dMinZ = minZ - oz;
+  const dMaxZ = maxZ - oz;
+
+  let hitMask = 0;
+  let minEnter = Infinity;
+
+  if ((activeMask & 1) !== 0) {
+    let enter = pktTMin[0]!;
+    let exit = pktBestT[0]!;
+    const ix = pktInvDx[0]!;
+    const x1 = dMinX * ix;
+    const x2 = dMaxX * ix;
+    if (x1 <= x2) {
+      if (x1 > enter) enter = x1;
+      if (x2 < exit) exit = x2;
+    } else if (x2 < x1) {
+      if (x2 > enter) enter = x2;
+      if (x1 < exit) exit = x1;
+    }
+    if (enter <= exit + 1e-9) {
+      const iy = pktInvDy[0]!;
+      const y1 = dMinY * iy;
+      const y2 = dMaxY * iy;
+      if (y1 <= y2) {
+        if (y1 > enter) enter = y1;
+        if (y2 < exit) exit = y2;
+      } else if (y2 < y1) {
+        if (y2 > enter) enter = y2;
+        if (y1 < exit) exit = y1;
+      }
+      if (enter <= exit + 1e-9) {
+        const iz = pktInvDz[0]!;
+        const z1 = dMinZ * iz;
+        const z2 = dMaxZ * iz;
+        if (z1 <= z2) {
+          if (z1 > enter) enter = z1;
+          if (z2 < exit) exit = z2;
+        } else if (z2 < z1) {
+          if (z2 > enter) enter = z2;
+          if (z1 < exit) exit = z1;
+        }
+        if (enter <= exit + 1e-9) {
+          hitMask |= 1;
+          if (enter < minEnter) minEnter = enter;
+        }
+      }
+    }
+  }
+
+  if ((activeMask & 2) !== 0) {
+    let enter = pktTMin[1]!;
+    let exit = pktBestT[1]!;
+    const ix = pktInvDx[1]!;
+    const x1 = dMinX * ix;
+    const x2 = dMaxX * ix;
+    if (x1 <= x2) {
+      if (x1 > enter) enter = x1;
+      if (x2 < exit) exit = x2;
+    } else if (x2 < x1) {
+      if (x2 > enter) enter = x2;
+      if (x1 < exit) exit = x1;
+    }
+    if (enter <= exit + 1e-9) {
+      const iy = pktInvDy[1]!;
+      const y1 = dMinY * iy;
+      const y2 = dMaxY * iy;
+      if (y1 <= y2) {
+        if (y1 > enter) enter = y1;
+        if (y2 < exit) exit = y2;
+      } else if (y2 < y1) {
+        if (y2 > enter) enter = y2;
+        if (y1 < exit) exit = y1;
+      }
+      if (enter <= exit + 1e-9) {
+        const iz = pktInvDz[1]!;
+        const z1 = dMinZ * iz;
+        const z2 = dMaxZ * iz;
+        if (z1 <= z2) {
+          if (z1 > enter) enter = z1;
+          if (z2 < exit) exit = z2;
+        } else if (z2 < z1) {
+          if (z2 > enter) enter = z2;
+          if (z1 < exit) exit = z1;
+        }
+        if (enter <= exit + 1e-9) {
+          hitMask |= 2;
+          if (enter < minEnter) minEnter = enter;
+        }
+      }
+    }
+  }
+
+  if ((activeMask & 4) !== 0) {
+    let enter = pktTMin[2]!;
+    let exit = pktBestT[2]!;
+    const ix = pktInvDx[2]!;
+    const x1 = dMinX * ix;
+    const x2 = dMaxX * ix;
+    if (x1 <= x2) {
+      if (x1 > enter) enter = x1;
+      if (x2 < exit) exit = x2;
+    } else if (x2 < x1) {
+      if (x2 > enter) enter = x2;
+      if (x1 < exit) exit = x1;
+    }
+    if (enter <= exit + 1e-9) {
+      const iy = pktInvDy[2]!;
+      const y1 = dMinY * iy;
+      const y2 = dMaxY * iy;
+      if (y1 <= y2) {
+        if (y1 > enter) enter = y1;
+        if (y2 < exit) exit = y2;
+      } else if (y2 < y1) {
+        if (y2 > enter) enter = y2;
+        if (y1 < exit) exit = y1;
+      }
+      if (enter <= exit + 1e-9) {
+        const iz = pktInvDz[2]!;
+        const z1 = dMinZ * iz;
+        const z2 = dMaxZ * iz;
+        if (z1 <= z2) {
+          if (z1 > enter) enter = z1;
+          if (z2 < exit) exit = z2;
+        } else if (z2 < z1) {
+          if (z2 > enter) enter = z2;
+          if (z1 < exit) exit = z1;
+        }
+        if (enter <= exit + 1e-9) {
+          hitMask |= 4;
+          if (enter < minEnter) minEnter = enter;
+        }
+      }
+    }
+  }
+
+  if ((activeMask & 8) !== 0) {
+    let enter = pktTMin[3]!;
+    let exit = pktBestT[3]!;
+    const ix = pktInvDx[3]!;
+    const x1 = dMinX * ix;
+    const x2 = dMaxX * ix;
+    if (x1 <= x2) {
+      if (x1 > enter) enter = x1;
+      if (x2 < exit) exit = x2;
+    } else if (x2 < x1) {
+      if (x2 > enter) enter = x2;
+      if (x1 < exit) exit = x1;
+    }
+    if (enter <= exit + 1e-9) {
+      const iy = pktInvDy[3]!;
+      const y1 = dMinY * iy;
+      const y2 = dMaxY * iy;
+      if (y1 <= y2) {
+        if (y1 > enter) enter = y1;
+        if (y2 < exit) exit = y2;
+      } else if (y2 < y1) {
+        if (y2 > enter) enter = y2;
+        if (y1 < exit) exit = y1;
+      }
+      if (enter <= exit + 1e-9) {
+        const iz = pktInvDz[3]!;
+        const z1 = dMinZ * iz;
+        const z2 = dMaxZ * iz;
+        if (z1 <= z2) {
+          if (z1 > enter) enter = z1;
+          if (z2 < exit) exit = z2;
+        } else if (z2 < z1) {
+          if (z2 > enter) enter = z2;
+          if (z1 < exit) exit = z1;
+        }
+        if (enter <= exit + 1e-9) {
+          hitMask |= 8;
+          if (enter < minEnter) minEnter = enter;
+        }
+      }
+    }
+  }
+
+  pktAabbMinEnter = minEnter;
+  return hitMask;
+}
+
+/** Intersects one candidate geom against the lanes selected by `sphereMask` (1..15). */
+function intersectPacket4Geom(
+  pool: GeomPoolArrays,
+  slot: number,
+  sphereMask: number,
+  needNormals: boolean,
+): boolean {
+  const s9 = slot * 9;
+  const rmat = pool.rmat;
+  const r00 = rmat[s9]!;
+  const r01 = rmat[s9 + 1]!;
+  const r02 = rmat[s9 + 2]!;
+  const r10 = rmat[s9 + 3]!;
+  const r11 = rmat[s9 + 4]!;
+  const r12 = rmat[s9 + 5]!;
+  const r20 = rmat[s9 + 6]!;
+  const r21 = rmat[s9 + 7]!;
+  const r22 = rmat[s9 + 8]!;
+
+  const oxL = pool.oxL[slot]!;
+  const oyL = pool.oyL[slot]!;
+  const ozL = pool.ozL[slot]!;
+  const kind = pool.shapeKind[slot]!;
+  const p0 = pool.shapeP0[slot]!;
+  const p1 = pool.shapeP1[slot]!;
+  const p2 = pool.shapeP2[slot]!;
+  const cOffX = needNormals ? pool.centerOffX[slot]! : 0;
+  const cOffY = needNormals ? pool.centerOffY[slot]! : 0;
+  const cOffZ = needNormals ? pool.centerOffZ[slot]! : 0;
+
+  let anyHit = false;
+  if (kind === SHAPE_BOX) {
+    const nHxOx = -p0 - oxL;
+    const pHxOx = p0 - oxL;
+    const nHyOy = -p1 - oyL;
+    const pHyOy = p1 - oyL;
+    const nHzOz = -p2 - ozL;
+    const pHzOz = p2 - ozL;
+    const oxOut = oxL < -p0 || oxL > p0;
+    const oyOut = oyL < -p1 || oyL > p1;
+    const ozOut = ozL < -p2 || ozL > p2;
+
+    for (let lane = 0; lane < 4; lane += 1) {
+      if ((sphereMask & (1 << lane)) === 0) continue;
+      const dxJ = pktDx[lane]!;
+      const dyJ = pktDy[lane]!;
+      const dzJ = pktDz[lane]!;
+      const dxL = r00 * dxJ + r10 * dyJ + r20 * dzJ;
+      const dyL = r01 * dxJ + r11 * dyJ + r21 * dzJ;
+      const dzL = r02 * dxJ + r12 * dyJ + r22 * dzJ;
+      const tMin = pktTMin[lane]!;
+      const bestT = pktBestT[lane]!;
+      let enter = tMin;
+      let exit = bestT;
+      let hitNx = 0;
+      let hitNy = 0;
+      let hitNz = 0;
+
+      // X slab
+      if (dxL > -1e-12 && dxL < 1e-12) {
+        if (oxOut) continue;
+      } else {
+        const inv = 1 / dxL;
+        let t1 = nHxOx * inv;
+        let t2 = pHxOx * inv;
+        let sign = -1;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+          sign = 1;
+        }
+        if (t1 > enter) {
+          enter = t1;
+          hitNx = sign;
+        }
+        if (t2 < exit) exit = t2;
+        if (enter > exit) continue;
+      }
+
+      // Y slab
+      if (dyL > -1e-12 && dyL < 1e-12) {
+        if (oyOut) continue;
+      } else {
+        const inv = 1 / dyL;
+        let t1 = nHyOy * inv;
+        let t2 = pHyOy * inv;
+        let sign = -1;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+          sign = 1;
+        }
+        if (t1 > enter) {
+          enter = t1;
+          hitNx = 0;
+          hitNy = sign;
+        }
+        if (t2 < exit) exit = t2;
+        if (enter > exit) continue;
+      }
+
+      // Z slab
+      if (dzL > -1e-12 && dzL < 1e-12) {
+        if (ozOut) continue;
+      } else {
+        const inv = 1 / dzL;
+        let t1 = nHzOz * inv;
+        let t2 = pHzOz * inv;
+        let sign = -1;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+          sign = 1;
+        }
+        if (t1 > enter) {
+          enter = t1;
+          hitNx = 0;
+          hitNy = 0;
+          hitNz = sign;
+        }
+        if (t2 < exit) exit = t2;
+        if (enter > exit) continue;
+      }
+
+      if (enter <= tMin || enter >= bestT) continue;
+      pktBestT[lane] = enter;
+      pktHitGround[lane] = 0;
+      pktHitSlot[lane] = slot;
+      if (needNormals) {
+        pktHitNx[lane] = hitNx;
+        pktHitNy[lane] = hitNy;
+        pktHitNz[lane] = hitNz;
+        pktHitLx[lane] = oxL + enter * dxL + cOffX;
+        pktHitLy[lane] = oyL + enter * dyL + cOffY;
+        pktHitLz[lane] = ozL + enter * dzL + cOffZ;
+      }
+      anyHit = true;
+    }
+    return anyHit;
+  }
+
+  if (kind === SHAPE_SPHERE) {
+    const c = oxL * oxL + oyL * oyL + ozL * ozL - p0 * p0;
+    const invR = needNormals ? 1 / p0 : 0;
+    for (let lane = 0; lane < 4; lane += 1) {
+      if ((sphereMask & (1 << lane)) === 0) continue;
+      const dxJ = pktDx[lane]!;
+      const dyJ = pktDy[lane]!;
+      const dzJ = pktDz[lane]!;
+      const dxL = r00 * dxJ + r10 * dyJ + r20 * dzJ;
+      const dyL = r01 * dxJ + r11 * dyJ + r21 * dzJ;
+      const dzL = r02 * dxJ + r12 * dyJ + r22 * dzJ;
+      const b = oxL * dxL + oyL * dyL + ozL * dzL;
+      const disc = b * b - c;
+      if (disc < 0) continue;
+      const s = Math.sqrt(disc);
+      const tMin = pktTMin[lane]!;
+      let t = -b - s;
+      if (t <= tMin) t = -b + s;
+      if (t <= tMin || t >= pktBestT[lane]!) continue;
+      pktBestT[lane] = t;
+      pktHitGround[lane] = 0;
+      pktHitSlot[lane] = slot;
+      if (needNormals) {
+        const hx = oxL + t * dxL;
+        const hy = oyL + t * dyL;
+        const hz = ozL + t * dzL;
+        pktHitNx[lane] = hx * invR;
+        pktHitNy[lane] = hy * invR;
+        pktHitNz[lane] = hz * invR;
+        pktHitLx[lane] = hx + cOffX;
+        pktHitLy[lane] = hy + cOffY;
+        pktHitLz[lane] = hz + cOffZ;
+      }
+      anyHit = true;
+    }
+    return anyHit;
+  }
+
+  for (let lane = 0; lane < 4; lane += 1) {
+    if ((sphereMask & (1 << lane)) === 0) continue;
+    const dxJ = pktDx[lane]!;
+    const dyJ = pktDy[lane]!;
+    const dzJ = pktDz[lane]!;
+    const dxL = r00 * dxJ + r10 * dyJ + r20 * dzJ;
+    const dyL = r01 * dxJ + r11 * dyJ + r21 * dzJ;
+    const dzL = r02 * dxJ + r12 * dyJ + r22 * dzJ;
+    const tMin = pktTMin[lane]!;
+    const bestT = pktBestT[lane]!;
+
+    const didHit =
+      kind === SHAPE_CYLINDER
+        ? intersectCylinderZ(oxL, oyL, ozL, dxL, dyL, dzL, p0, p1, tMin, bestT)
+        : intersectCapsuleZ(oxL, oyL, ozL, dxL, dyL, dzL, p0, p1, tMin, bestT);
+
+    if (didHit && primHit.t < bestT) {
+      const t = primHit.t;
+      pktBestT[lane] = t;
+      pktHitGround[lane] = 0;
+      pktHitSlot[lane] = slot;
+      if (needNormals) {
+        pktHitNx[lane] = primHit.nx;
+        pktHitNy[lane] = primHit.ny;
+        pktHitNz[lane] = primHit.nz;
+        pktHitLx[lane] = oxL + t * dxL + cOffX;
+        pktHitLy[lane] = oyL + t * dyL + cOffY;
+        pktHitLz[lane] = ozL + t * dzL + cOffZ;
+      }
+      anyHit = true;
+    }
+  }
+  return anyHit;
+}
+
+/** 4-wide (2x2) coherent candidate loop: loads each geom's SoA invariants once per 4 pixels. */
+function tracePacket4Candidates(
+  pool: GeomPoolArrays,
+  tileGeomIndices: Int32Array,
+  gStart: number,
+  gEnd: number,
+  laneMask: number,
+  needNormals: boolean,
+): void {
+  const {
+    rx: gRxArr,
+    ry: gRyArr,
+    rz: gRzArr,
+    rSq: gRSqArr,
+    minT: gMinTArr,
+    boundRadiusM: gRadArr,
+    boundRadiusSq: gRadSqArr,
+  } = pool;
+
+  const dx0 = pktDx[0]!;
+  const dy0 = pktDy[0]!;
+  const dz0 = pktDz[0]!;
+  let bestT0 = (laneMask & 1) !== 0 ? pktBestT[0]! : -1;
+  const dx1 = pktDx[1]!;
+  const dy1 = pktDy[1]!;
+  const dz1 = pktDz[1]!;
+  let bestT1 = (laneMask & 2) !== 0 ? pktBestT[1]! : -1;
+  const dx2 = pktDx[2]!;
+  const dy2 = pktDy[2]!;
+  const dz2 = pktDz[2]!;
+  let bestT2 = (laneMask & 4) !== 0 ? pktBestT[2]! : -1;
+  const dx3 = pktDx[3]!;
+  const dy3 = pktDy[3]!;
+  const dz3 = pktDz[3]!;
+  let bestT3 = (laneMask & 8) !== 0 ? pktBestT[3]! : -1;
+
+  let maxBestT = bestT0 > bestT1 ? bestT0 : bestT1;
+  if (bestT2 > maxBestT) maxBestT = bestT2;
+  if (bestT3 > maxBestT) maxBestT = bestT3;
+
+  if (laneMask === 15) {
+    for (let gi = gStart; gi < gEnd; gi += 1) {
+      const slot = tileGeomIndices[gi]!;
+      if (gMinTArr[slot]! >= maxBestT) break;
+
+      const grx = gRxArr[slot]!;
+      const gry = gRyArr[slot]!;
+      const grz = gRzArr[slot]!;
+      const rad = gRadArr[slot]!;
+      const negRad = -rad;
+      const gRSq = gRSqArr[slot]!;
+      const gRadSq = gRadSqArr[slot]!;
+
+      let sphereMask = 0;
+      const proj0 = grx * dx0 + gry * dy0 + grz * dz0;
+      if (proj0 >= negRad && proj0 <= bestT0 + rad && gRSq - proj0 * proj0 <= gRadSq) {
+        sphereMask |= 1;
+      }
+      const proj1 = grx * dx1 + gry * dy1 + grz * dz1;
+      if (proj1 >= negRad && proj1 <= bestT1 + rad && gRSq - proj1 * proj1 <= gRadSq) {
+        sphereMask |= 2;
+      }
+      const proj2 = grx * dx2 + gry * dy2 + grz * dz2;
+      if (proj2 >= negRad && proj2 <= bestT2 + rad && gRSq - proj2 * proj2 <= gRadSq) {
+        sphereMask |= 4;
+      }
+      const proj3 = grx * dx3 + gry * dy3 + grz * dz3;
+      if (proj3 >= negRad && proj3 <= bestT3 + rad && gRSq - proj3 * proj3 <= gRadSq) {
+        sphereMask |= 8;
+      }
+      if (sphereMask === 0) continue;
+
+      if (intersectPacket4Geom(pool, slot, sphereMask, needNormals)) {
+        bestT0 = pktBestT[0]!;
+        bestT1 = pktBestT[1]!;
+        bestT2 = pktBestT[2]!;
+        bestT3 = pktBestT[3]!;
+        maxBestT = bestT0 > bestT1 ? bestT0 : bestT1;
+        if (bestT2 > maxBestT) maxBestT = bestT2;
+        if (bestT3 > maxBestT) maxBestT = bestT3;
+      }
+    }
+    return;
+  }
+
+  for (let gi = gStart; gi < gEnd; gi += 1) {
+    const slot = tileGeomIndices[gi]!;
+    if (gMinTArr[slot]! >= maxBestT) break;
+
+    const grx = gRxArr[slot]!;
+    const gry = gRyArr[slot]!;
+    const grz = gRzArr[slot]!;
+    const rad = gRadArr[slot]!;
+    const negRad = -rad;
+    const gRSq = gRSqArr[slot]!;
+    const gRadSq = gRadSqArr[slot]!;
+
+    let sphereMask = 0;
+    if ((laneMask & 1) !== 0) {
+      const proj0 = grx * dx0 + gry * dy0 + grz * dz0;
+      if (proj0 >= negRad && proj0 <= bestT0 + rad && gRSq - proj0 * proj0 <= gRadSq) {
+        sphereMask |= 1;
+      }
+    }
+    if ((laneMask & 2) !== 0) {
+      const proj1 = grx * dx1 + gry * dy1 + grz * dz1;
+      if (proj1 >= negRad && proj1 <= bestT1 + rad && gRSq - proj1 * proj1 <= gRadSq) {
+        sphereMask |= 2;
+      }
+    }
+    if ((laneMask & 4) !== 0) {
+      const proj2 = grx * dx2 + gry * dy2 + grz * dz2;
+      if (proj2 >= negRad && proj2 <= bestT2 + rad && gRSq - proj2 * proj2 <= gRadSq) {
+        sphereMask |= 4;
+      }
+    }
+    if ((laneMask & 8) !== 0) {
+      const proj3 = grx * dx3 + gry * dy3 + grz * dz3;
+      if (proj3 >= negRad && proj3 <= bestT3 + rad && gRSq - proj3 * proj3 <= gRadSq) {
+        sphereMask |= 8;
+      }
+    }
+    if (sphereMask === 0) continue;
+
+    if (intersectPacket4Geom(pool, slot, sphereMask, needNormals)) {
+      if ((laneMask & 1) !== 0) bestT0 = pktBestT[0]!;
+      if ((laneMask & 2) !== 0) bestT1 = pktBestT[1]!;
+      if ((laneMask & 4) !== 0) bestT2 = pktBestT[2]!;
+      if ((laneMask & 8) !== 0) bestT3 = pktBestT[3]!;
+      maxBestT = bestT0 > bestT1 ? bestT0 : bestT1;
+      if (bestT2 > maxBestT) maxBestT = bestT2;
+      if (bestT3 > maxBestT) maxBestT = bestT3;
+    }
+  }
+}
+
+/** Direct 4-wide SoA Ray Packet BVH traversal with front-to-back child ordering & subtree pruning. */
+function tracePacket4Bvh(
+  tree: BvhTree,
+  runtime: CameraSceneRuntime,
+  excludeBodyId: number,
+  oxJ: number,
+  oyJ: number,
+  ozJ: number,
+  laneMask: number,
+  needNormals: boolean,
+): void {
+  if (tree.nodeUsed === 0) return;
+
+  const {
+    nodeMinX,
+    nodeMinY,
+    nodeMinZ,
+    nodeMaxX,
+    nodeMaxY,
+    nodeMaxZ,
+    nodeLeft,
+    nodeRight,
+    nodeFirst,
+    nodeCount,
+    geomSlots,
+  } = tree;
+
+  const rootMask = packet4AabbTest(
+    nodeMinX[0]!,
+    nodeMinY[0]!,
+    nodeMinZ[0]!,
+    nodeMaxX[0]!,
+    nodeMaxY[0]!,
+    nodeMaxZ[0]!,
+    oxJ,
+    oyJ,
+    ozJ,
+    laneMask,
+  );
+  if (rootMask === 0) return;
+
+  const pool = runtime.pool;
+  const frameStamp = runtime.frameStamp;
+  const {
+    bodyIds,
+    preparedStamp,
+    rx: gRxArr,
+    ry: gRyArr,
+    rz: gRzArr,
+    rSq: gRSqArr,
+    minT: gMinTArr,
+    boundRadiusM: gRadArr,
+    boundRadiusSq: gRadSqArr,
+  } = pool;
+
+  const dx0 = pktDx[0]!;
+  const dy0 = pktDy[0]!;
+  const dz0 = pktDz[0]!;
+  let bestT0 = (laneMask & 1) !== 0 ? pktBestT[0]! : -1;
+  const dx1 = pktDx[1]!;
+  const dy1 = pktDy[1]!;
+  const dz1 = pktDz[1]!;
+  let bestT1 = (laneMask & 2) !== 0 ? pktBestT[1]! : -1;
+  const dx2 = pktDx[2]!;
+  const dy2 = pktDy[2]!;
+  const dz2 = pktDz[2]!;
+  let bestT2 = (laneMask & 4) !== 0 ? pktBestT[2]! : -1;
+  const dx3 = pktDx[3]!;
+  const dy3 = pktDy[3]!;
+  const dz3 = pktDz[3]!;
+  let bestT3 = (laneMask & 8) !== 0 ? pktBestT[3]! : -1;
+
+  let maxBestT = bestT0 > bestT1 ? bestT0 : bestT1;
+  if (bestT2 > maxBestT) maxBestT = bestT2;
+  if (bestT3 > maxBestT) maxBestT = bestT3;
+
+  let stack = runtime.bvhStack;
+  let sp = 1;
+  stack[0] = 0;
+  pktBvhEnterStack[0] = pktAabbMinEnter;
+  pktBvhMaskStack[0] = rootMask;
+
+  while (sp > 0) {
+    sp -= 1;
+    if (pktBvhEnterStack[sp]! > maxBestT + 1e-9) continue;
+    const nodeIdx = stack[sp]!;
+    const activeMask = pktBvhMaskStack[sp]!;
+
+    const leafCount = nodeCount[nodeIdx]!;
+    if (leafCount > 0) {
+      const first = nodeFirst[nodeIdx]!;
+      const end = first + leafCount;
+      for (let i = first; i < end; i += 1) {
+        const slot = geomSlots[i]!;
+        if (bodyIds[slot] === excludeBodyId) continue;
+        if (preparedStamp[slot] !== frameStamp) {
+          prepareGeomForOrigin(pool, slot, oxJ, oyJ, ozJ, frameStamp);
+        }
+        if (gMinTArr[slot]! >= maxBestT) continue;
+
+        const grx = gRxArr[slot]!;
+        const gry = gRyArr[slot]!;
+        const grz = gRzArr[slot]!;
+        const rad = gRadArr[slot]!;
+        const negRad = -rad;
+        const gRSq = gRSqArr[slot]!;
+        const gRadSq = gRadSqArr[slot]!;
+
+        let sphereMask = 0;
+        if ((activeMask & 1) !== 0) {
+          const proj0 = grx * dx0 + gry * dy0 + grz * dz0;
+          if (proj0 >= negRad && proj0 <= bestT0 + rad && gRSq - proj0 * proj0 <= gRadSq) {
+            sphereMask |= 1;
+          }
+        }
+        if ((activeMask & 2) !== 0) {
+          const proj1 = grx * dx1 + gry * dy1 + grz * dz1;
+          if (proj1 >= negRad && proj1 <= bestT1 + rad && gRSq - proj1 * proj1 <= gRadSq) {
+            sphereMask |= 2;
+          }
+        }
+        if ((activeMask & 4) !== 0) {
+          const proj2 = grx * dx2 + gry * dy2 + grz * dz2;
+          if (proj2 >= negRad && proj2 <= bestT2 + rad && gRSq - proj2 * proj2 <= gRadSq) {
+            sphereMask |= 4;
+          }
+        }
+        if ((activeMask & 8) !== 0) {
+          const proj3 = grx * dx3 + gry * dy3 + grz * dz3;
+          if (proj3 >= negRad && proj3 <= bestT3 + rad && gRSq - proj3 * proj3 <= gRadSq) {
+            sphereMask |= 8;
+          }
+        }
+        if (sphereMask === 0) continue;
+
+        if (intersectPacket4Geom(pool, slot, sphereMask, needNormals)) {
+          if ((laneMask & 1) !== 0) bestT0 = pktBestT[0]!;
+          if ((laneMask & 2) !== 0) bestT1 = pktBestT[1]!;
+          if ((laneMask & 4) !== 0) bestT2 = pktBestT[2]!;
+          if ((laneMask & 8) !== 0) bestT3 = pktBestT[3]!;
+          maxBestT = bestT0 > bestT1 ? bestT0 : bestT1;
+          if (bestT2 > maxBestT) maxBestT = bestT2;
+          if (bestT3 > maxBestT) maxBestT = bestT3;
+        }
+      }
+      continue;
+    }
+
+    const leftIdx = nodeLeft[nodeIdx]!;
+    const rightIdx = nodeRight[nodeIdx]!;
+    const leftMask = packet4AabbTest(
+      nodeMinX[leftIdx]!,
+      nodeMinY[leftIdx]!,
+      nodeMinZ[leftIdx]!,
+      nodeMaxX[leftIdx]!,
+      nodeMaxY[leftIdx]!,
+      nodeMaxZ[leftIdx]!,
+      oxJ,
+      oyJ,
+      ozJ,
+      activeMask,
+    );
+    const leftEnter = pktAabbMinEnter;
+
+    const rightMask = packet4AabbTest(
+      nodeMinX[rightIdx]!,
+      nodeMinY[rightIdx]!,
+      nodeMinZ[rightIdx]!,
+      nodeMaxX[rightIdx]!,
+      nodeMaxY[rightIdx]!,
+      nodeMaxZ[rightIdx]!,
+      oxJ,
+      oyJ,
+      ozJ,
+      activeMask,
+    );
+    const rightEnter = pktAabbMinEnter;
+
+    if (leftMask !== 0 && rightMask !== 0) {
+      if (sp + 2 > stack.length) {
+        const nextLen = stack.length * 2;
+        const grown = new Int32Array(nextLen);
+        grown.set(stack);
+        stack = grown;
+        runtime.bvhStack = grown;
+        const grownEnter = new Float64Array(nextLen);
+        grownEnter.set(pktBvhEnterStack);
+        pktBvhEnterStack = grownEnter;
+        const grownMask = new Uint8Array(nextLen);
+        grownMask.set(pktBvhMaskStack);
+        pktBvhMaskStack = grownMask;
+      }
+      if (leftEnter <= rightEnter) {
+        stack[sp] = rightIdx;
+        pktBvhEnterStack[sp] = rightEnter;
+        pktBvhMaskStack[sp] = rightMask;
+        stack[sp + 1] = leftIdx;
+        pktBvhEnterStack[sp + 1] = leftEnter;
+        pktBvhMaskStack[sp + 1] = leftMask;
+      } else {
+        stack[sp] = leftIdx;
+        pktBvhEnterStack[sp] = leftEnter;
+        pktBvhMaskStack[sp] = leftMask;
+        stack[sp + 1] = rightIdx;
+        pktBvhEnterStack[sp + 1] = rightEnter;
+        pktBvhMaskStack[sp + 1] = rightMask;
+      }
+      sp += 2;
+    } else if (leftMask !== 0) {
+      if (sp + 1 > stack.length) {
+        const nextLen = stack.length * 2;
+        const grown = new Int32Array(nextLen);
+        grown.set(stack);
+        stack = grown;
+        runtime.bvhStack = grown;
+        const grownEnter = new Float64Array(nextLen);
+        grownEnter.set(pktBvhEnterStack);
+        pktBvhEnterStack = grownEnter;
+        const grownMask = new Uint8Array(nextLen);
+        grownMask.set(pktBvhMaskStack);
+        pktBvhMaskStack = grownMask;
+      }
+      stack[sp] = leftIdx;
+      pktBvhEnterStack[sp] = leftEnter;
+      pktBvhMaskStack[sp] = leftMask;
+      sp += 1;
+    } else if (rightMask !== 0) {
+      if (sp + 1 > stack.length) {
+        const nextLen = stack.length * 2;
+        const grown = new Int32Array(nextLen);
+        grown.set(stack);
+        stack = grown;
+        runtime.bvhStack = grown;
+        const grownEnter = new Float64Array(nextLen);
+        grownEnter.set(pktBvhEnterStack);
+        pktBvhEnterStack = grownEnter;
+        const grownMask = new Uint8Array(nextLen);
+        grownMask.set(pktBvhMaskStack);
+        pktBvhMaskStack = grownMask;
+      }
+      stack[sp] = rightIdx;
+      pktBvhEnterStack[sp] = rightEnter;
+      pktBvhMaskStack[sp] = rightMask;
+      sp += 1;
+    }
+  }
+}
+
 function aabbIntersectsTileCone(
   minX: number,
   minY: number,
@@ -1331,16 +1998,24 @@ function aabbIntersectsTileCone(
   fwdX: number,
   fwdY: number,
   fwdZ: number,
+  absFwdX: number,
+  absFwdY: number,
+  absFwdZ: number,
   wAx: number,
   wAy: number,
   wAz: number,
+  absWAx: number,
+  absWAy: number,
+  absWAz: number,
   cosA: number,
   sinA: number,
+  cosASq: number,
   radialDepth: boolean,
   nearM: number,
   farM: number,
-  nearTileM: number,
+  nearTileSq: number,
   farTileM: number,
+  farTileSq: number,
 ): boolean {
   const hx = (maxX - minX) * 0.5;
   const hy = (maxY - minY) * 0.5;
@@ -1351,7 +2026,7 @@ function aabbIntersectsTileCone(
 
   if (!radialDepth) {
     const projFwd = rcx * fwdX + rcy * fwdY + rcz * fwdZ;
-    const radFwd = Math.abs(fwdX) * hx + Math.abs(fwdY) * hy + Math.abs(fwdZ) * hz;
+    const radFwd = absFwdX * hx + absFwdY * hy + absFwdZ * hz;
     if (projFwd + radFwd < nearM || projFwd - radFwd > farM) return false;
   }
 
@@ -1359,20 +2034,20 @@ function aabbIntersectsTileCone(
   const dy = rcy < -hy ? rcy + hy : rcy > hy ? rcy - hy : 0;
   const dz = rcz < -hz ? rcz + hz : rcz > hz ? rcz - hz : 0;
   const minDistSq = dx * dx + dy * dy + dz * dz;
-  if (minDistSq > farTileM * farTileM) return false;
+  if (minDistSq > farTileSq) return false;
 
-  if (nearTileM > 0) {
-    const fx = Math.abs(rcx) + hx;
-    const fy = Math.abs(rcy) + hy;
-    const fz = Math.abs(rcz) + hz;
-    if (fx * fx + fy * fy + fz * fz < nearTileM * nearTileM) return false;
+  if (nearTileSq > 0) {
+    const fx = (rcx < 0 ? -rcx : rcx) + hx;
+    const fy = (rcy < 0 ? -rcy : rcy) + hy;
+    const fz = (rcz < 0 ? -rcz : rcz) + hz;
+    if (fx * fx + fy * fy + fz * fz < nearTileSq) return false;
   }
 
   if (minDistSq === 0) return true;
 
   if (cosA >= 0) {
     const projA = rcx * wAx + rcy * wAy + rcz * wAz;
-    const radA = Math.abs(wAx) * hx + Math.abs(wAy) * hy + Math.abs(wAz) * hz;
+    const radA = absWAx * hx + absWAy * hy + absWAz * hz;
     if (projA + radA < 0 || projA - radA > farTileM) return false;
 
     const px = rcx - projA * wAx;
@@ -1380,6 +2055,18 @@ function aabbIntersectsTileCone(
     const pz = rcz - projA * wAz;
     const pLenSq = px * px + py * py + pz * pz;
     if (pLenSq > 1e-18) {
+      // Exact sqrt-free fast accept (center inside cone) and fast reject (sphere outside cone)
+      const rhsCenter = projA * sinA;
+      const pCosSq = pLenSq * cosASq;
+      if (rhsCenter >= 0 && pCosSq <= rhsCenter * rhsCenter) {
+        return true;
+      }
+      const maxRad = hx + hy + hz;
+      const rhsMax = rhsCenter + maxRad;
+      if (rhsMax < 0 || pCosSq > rhsMax * rhsMax) {
+        return false;
+      }
+      // Exact separating plane test only for AABBs straddling the cone boundary shell
       const invPLen = 1 / Math.sqrt(pLenSq);
       const vx = px * invPLen;
       const vy = py * invPLen;
@@ -1388,7 +2075,7 @@ function aabbIntersectsTileCone(
       const ny = vy * cosA - wAy * sinA;
       const nz = vz * cosA - wAz * sinA;
       const centerDotN = rcx * nx + rcy * ny + rcz * nz;
-      const radN = Math.abs(nx) * hx + Math.abs(ny) * hy + Math.abs(nz) * hz;
+      const radN = (nx < 0 ? -nx : nx) * hx + (ny < 0 ? -ny : ny) * hy + (nz < 0 ? -nz : nz) * hz;
       if (centerDotN - radN > 0) return false;
     }
   }
@@ -1396,7 +2083,7 @@ function aabbIntersectsTileCone(
   return true;
 }
 
-function collectBvhGeomsForTile(
+function collectBvhGeomsIntoSuperBuf(
   tree: BvhTree,
   runtime: CameraSceneRuntime,
   excludeBodyId: number,
@@ -1406,9 +2093,15 @@ function collectBvhGeomsForTile(
   fwdX: number,
   fwdY: number,
   fwdZ: number,
+  absFwdX: number,
+  absFwdY: number,
+  absFwdZ: number,
   wAx: number,
   wAy: number,
   wAz: number,
+  absWAx: number,
+  absWAy: number,
+  absWAz: number,
   cosA: number,
   sinA: number,
   cosASq: number,
@@ -1423,6 +2116,8 @@ function collectBvhGeomsForTile(
 
   const pool = runtime.pool;
   const frameStamp = runtime.frameStamp;
+  const nearTileSq = nearTileM > 0 ? nearTileM * nearTileM : 0;
+  const farTileSq = farTileM * farTileM;
   const {
     nodeMinX,
     nodeMinY,
@@ -1438,10 +2133,6 @@ function collectBvhGeomsForTile(
   } = tree;
   const {
     bodyIds,
-    pxJ,
-    pyJ,
-    pzJ,
-    rmat,
     aabbMinX,
     aabbMinY,
     aabbMinZ,
@@ -1455,10 +2146,6 @@ function collectBvhGeomsForTile(
     ry,
     rz,
     rSq,
-    minT,
-    oxL,
-    oyL,
-    ozL,
   } = pool;
 
   let stack = runtime.bvhStack;
@@ -1482,16 +2169,24 @@ function collectBvhGeomsForTile(
         fwdX,
         fwdY,
         fwdZ,
+        absFwdX,
+        absFwdY,
+        absFwdZ,
         wAx,
         wAy,
         wAz,
+        absWAx,
+        absWAy,
+        absWAz,
         cosA,
         sinA,
+        cosASq,
         radialDepth,
         nearM,
         farM,
-        nearTileM,
+        nearTileSq,
         farTileM,
+        farTileSq,
       )
     ) {
       continue;
@@ -1518,57 +2213,36 @@ function collectBvhGeomsForTile(
             fwdX,
             fwdY,
             fwdZ,
+            absFwdX,
+            absFwdY,
+            absFwdZ,
             wAx,
             wAy,
             wAz,
+            absWAx,
+            absWAy,
+            absWAz,
             cosA,
             sinA,
+            cosASq,
             radialDepth,
             nearM,
             farM,
-            nearTileM,
+            nearTileSq,
             farTileM,
+            farTileSq,
           )
         ) {
           continue;
         }
 
-        let grx: number;
-        let gry: number;
-        let grz: number;
-        let grSq: number;
-        if (preparedStamp[slot] === frameStamp) {
-          grx = rx[slot]!;
-          gry = ry[slot]!;
-          grz = rz[slot]!;
-          grSq = rSq[slot]!;
-        } else {
-          grx = pxJ[slot]! - oxJ;
-          gry = pyJ[slot]! - oyJ;
-          grz = pzJ[slot]! - ozJ;
-          grSq = grx * grx + gry * gry + grz * grz;
-          const rad = boundRadiusM[slot]!;
-          const mt = Math.sqrt(grSq) - rad - 1e-9;
-          rx[slot] = grx;
-          ry[slot] = gry;
-          rz[slot] = grz;
-          rSq[slot] = grSq;
-          minT[slot] = mt > 0 ? mt : 0;
-          const s9 = slot * 9;
-          const r00 = rmat[s9]!;
-          const r01 = rmat[s9 + 1]!;
-          const r02 = rmat[s9 + 2]!;
-          const r10 = rmat[s9 + 3]!;
-          const r11 = rmat[s9 + 4]!;
-          const r12 = rmat[s9 + 5]!;
-          const r20 = rmat[s9 + 6]!;
-          const r21 = rmat[s9 + 7]!;
-          const r22 = rmat[s9 + 8]!;
-          oxL[slot] = -r00 * grx - r10 * gry - r20 * grz;
-          oyL[slot] = -r01 * grx - r11 * gry - r21 * grz;
-          ozL[slot] = -r02 * grx - r12 * gry - r22 * grz;
-          preparedStamp[slot] = frameStamp;
+        if (preparedStamp[slot] !== frameStamp) {
+          prepareGeomForOrigin(pool, slot, oxJ, oyJ, ozJ, frameStamp);
         }
+        const grx = rx[slot]!;
+        const gry = ry[slot]!;
+        const grz = rz[slot]!;
+        const grSq = rSq[slot]!;
 
         const rad = boundRadiusM[slot]!;
         const radSq = boundRadiusSq[slot]!;
@@ -1590,12 +2264,12 @@ function collectBvhGeomsForTile(
           if (lhs < 0 || lhs * lhs < cosASq * rem) continue;
         }
 
-        if (writePos >= runtime.tileGeomIndices.length) {
-          const grown = new Int32Array(runtime.tileGeomIndices.length * 2);
-          grown.set(runtime.tileGeomIndices);
-          runtime.tileGeomIndices = grown;
+        if (writePos >= superTileGeomBuf.length) {
+          const grown = new Int32Array(superTileGeomBuf.length * 2);
+          grown.set(superTileGeomBuf);
+          superTileGeomBuf = grown;
         }
-        runtime.tileGeomIndices[writePos] = slot;
+        superTileGeomBuf[writePos] = slot;
         writePos += 1;
       }
       continue;
@@ -1613,6 +2287,122 @@ function collectBvhGeomsForTile(
   }
 
   return writePos;
+}
+
+/** Filters a 32x32 super-tile's candidate list down to one child 8x8 tile (sphere test before AABB). */
+function filterSuperGeomsForChildTile(
+  pool: GeomPoolArrays,
+  superCount: number,
+  oxJ: number,
+  oyJ: number,
+  ozJ: number,
+  fwdX: number,
+  fwdY: number,
+  fwdZ: number,
+  absFwdX: number,
+  absFwdY: number,
+  absFwdZ: number,
+  wAx: number,
+  wAy: number,
+  wAz: number,
+  absWAx: number,
+  absWAy: number,
+  absWAz: number,
+  cosA: number,
+  sinA: number,
+  cosASq: number,
+  radialDepth: boolean,
+  nearM: number,
+  farM: number,
+  nearTileM: number,
+  farTileM: number,
+): number {
+  const {
+    rx,
+    ry,
+    rz,
+    rSq,
+    boundRadiusM,
+    boundRadiusSq,
+    aabbMinX,
+    aabbMinY,
+    aabbMinZ,
+    aabbMaxX,
+    aabbMaxY,
+    aabbMaxZ,
+  } = pool;
+  const nearTileSq = nearTileM > 0 ? nearTileM * nearTileM : 0;
+  const farTileSq = farTileM * farTileM;
+  const maxWrite = PACKET4_BVH_THRESHOLD + 1;
+  let count = 0;
+
+  for (let i = 0; i < superCount; i += 1) {
+    const slot = superTileGeomBuf[i]!;
+    const grx = rx[slot]!;
+    const gry = ry[slot]!;
+    const grz = rz[slot]!;
+    const grSq = rSq[slot]!;
+    const rad = boundRadiusM[slot]!;
+    const radSq = boundRadiusSq[slot]!;
+
+    const maxReach = farTileM + rad;
+    if (grSq > maxReach * maxReach) continue;
+    if (nearTileM > rad) {
+      const minReach = nearTileM - rad;
+      if (grSq < minReach * minReach) continue;
+    }
+    const rem = grSq - radSq;
+    if (cosA >= 0 && rem > 0) {
+      const proj = grx * wAx + gry * wAy + grz * wAz;
+      const lhs = proj + rad * sinA;
+      if (lhs < 0 || lhs * lhs < cosASq * rem) continue;
+    }
+    if (
+      !aabbIntersectsTileCone(
+        aabbMinX[slot]!,
+        aabbMinY[slot]!,
+        aabbMinZ[slot]!,
+        aabbMaxX[slot]!,
+        aabbMaxY[slot]!,
+        aabbMaxZ[slot]!,
+        oxJ,
+        oyJ,
+        ozJ,
+        fwdX,
+        fwdY,
+        fwdZ,
+        absFwdX,
+        absFwdY,
+        absFwdZ,
+        wAx,
+        wAy,
+        wAz,
+        absWAx,
+        absWAy,
+        absWAz,
+        cosA,
+        sinA,
+        cosASq,
+        radialDepth,
+        nearM,
+        farM,
+        nearTileSq,
+        farTileM,
+        farTileSq,
+      )
+    ) {
+      continue;
+    }
+
+    childTileGeomBuf[count] = slot;
+    count += 1;
+    if (count >= maxWrite) return count;
+  }
+
+  if (count > 1) {
+    sortTileGeomSliceByMinT(childTileGeomBuf, pool.minT, 0, count);
+  }
+  return count;
 }
 
 function sortTileGeomSliceByMinT(
@@ -1713,7 +2503,6 @@ function getOrBuildTransientRuntime(
   if (
     transientRuntime === undefined ||
     transientRuntime.pool.totalCount < count ||
-    transientRuntime.staticBvh.capacity < count ||
     transientRuntime.dynamicBvh.capacity < count
   ) {
     const cap = Math.max(16, count);
@@ -1726,6 +2515,10 @@ function getOrBuildTransientRuntime(
         metas: dummyMetas,
         bodyIds: new Int32Array(cap),
         geomIds: new Int32Array(cap),
+        shapeKind: new Uint8Array(cap),
+        shapeP0: new Float64Array(cap),
+        shapeP1: new Float64Array(cap),
+        shapeP2: new Float64Array(cap),
         centerOffX: new Float64Array(cap),
         centerOffY: new Float64Array(cap),
         centerOffZ: new Float64Array(cap),
@@ -1775,6 +2568,7 @@ function getOrBuildTransientRuntime(
     metas[i] = g;
     pool.bodyIds[i] = g.mjBodyId;
     pool.geomIds[i] = g.mjGeomId;
+    packGeomShape(pool.shapeKind, pool.shapeP0, pool.shapeP1, pool.shapeP2, i, g.shape);
     pool.centerOffX[i] = g.centerOffsetJ[0];
     pool.centerOffY[i] = g.centerOffsetJ[1];
     pool.centerOffZ[i] = g.centerOffsetJ[2];
@@ -1793,6 +2587,1146 @@ function getOrBuildTransientRuntime(
     transientRuntime.dynamicBvh.nodeUsed = 0;
   }
   return transientRuntime;
+}
+
+function fillInvalidRect(
+  width: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  isDepth: boolean,
+  isRgb: boolean,
+  farMm: number,
+  outDepth: Float32Array | undefined,
+  outBytes: Uint8Array | undefined,
+): void {
+  if (isDepth) {
+    const dst = outDepth!;
+    for (let py = y0; py < y1; py += 1) {
+      const row = py * width;
+      dst.fill(farMm, row + x0, row + x1);
+    }
+  } else if (isRgb) {
+    const dst = outBytes!;
+    for (let py = y0; py < y1; py += 1) {
+      const row = py * width;
+      dst.fill(0, (row + x0) * 3, (row + x1) * 3);
+    }
+  } else {
+    const dst = outBytes!;
+    for (let py = y0; py < y1; py += 1) {
+      const row = py * width;
+      dst.fill(0, row + x0, row + x1);
+    }
+  }
+}
+
+function fillPureSkyRect(
+  width: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  isDepth: boolean,
+  isRgb: boolean,
+  farMm: number,
+  bgGray: number,
+  validMask: Uint8Array | undefined,
+  vignetteGain: Float32Array | undefined,
+  outDepth: Float32Array | undefined,
+  outBytes: Uint8Array | undefined,
+): void {
+  if (isDepth) {
+    const dst = outDepth!;
+    for (let py = y0; py < y1; py += 1) {
+      const row = py * width;
+      dst.fill(farMm, row + x0, row + x1);
+    }
+    return;
+  }
+
+  const dst = outBytes!;
+  if (validMask === undefined && vignetteGain === undefined) {
+    if (isRgb) {
+      for (let py = y0; py < y1; py += 1) {
+        let idx3 = (py * width + x0) * 3;
+        const end3 = (py * width + x1) * 3;
+        while (idx3 < end3) {
+          dst[idx3] = BG_R;
+          dst[idx3 + 1] = BG_G;
+          dst[idx3 + 2] = BG_B;
+          idx3 += 3;
+        }
+      }
+    } else {
+      for (let py = y0; py < y1; py += 1) {
+        const row = py * width;
+        dst.fill(bgGray, row + x0, row + x1);
+      }
+    }
+    return;
+  }
+
+  for (let py = y0; py < y1; py += 1) {
+    const row = py * width;
+    for (let px = x0; px < x1; px += 1) {
+      const pixelIndex = row + px;
+      if (validMask !== undefined && validMask[pixelIndex] === 0) {
+        if (isRgb) {
+          const idx3 = pixelIndex * 3;
+          dst[idx3] = 0;
+          dst[idx3 + 1] = 0;
+          dst[idx3 + 2] = 0;
+        } else {
+          dst[pixelIndex] = 0;
+        }
+        continue;
+      }
+      if (vignetteGain !== undefined) {
+        const gain = vignetteGain[pixelIndex]!;
+        const outR = Math.round(BG_R * gain);
+        const outG = Math.round(BG_G * gain);
+        const outB = Math.round(BG_B * gain);
+        if (isRgb) {
+          const idx3 = pixelIndex * 3;
+          dst[idx3] = outR;
+          dst[idx3 + 1] = outG;
+          dst[idx3 + 2] = outB;
+        } else {
+          dst[pixelIndex] = Math.round(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+        }
+      } else if (isRgb) {
+        const idx3 = pixelIndex * 3;
+        dst[idx3] = BG_R;
+        dst[idx3 + 1] = BG_G;
+        dst[idx3 + 2] = BG_B;
+      } else {
+        dst[pixelIndex] = bgGray;
+      }
+    }
+  }
+}
+
+function renderEmptyGroundTileDepth(
+  width: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  rayDirs: Float64Array,
+  validMask: Uint8Array | undefined,
+  radialDepth: boolean,
+  nearM: number,
+  farM: number,
+  farMm: number,
+  groundDzNumer: number,
+  fwdZ: number,
+  rightZ: number,
+  upZ: number,
+  outDepth: Float32Array,
+): void {
+  const wantsNeg = groundDzNumer < 0;
+  for (let py = y0; py < y1; py += 1) {
+    const row = py * width;
+    for (let px = x0; px < x1; px += 1) {
+      const pixelIndex = row + px;
+      if (validMask !== undefined && validMask[pixelIndex] === 0) {
+        outDepth[pixelIndex] = farMm;
+        continue;
+      }
+      const base = pixelIndex * 3;
+      const rx = rayDirs[base]!;
+      const ry = rayDirs[base + 1]!;
+      const rz = rayDirs[base + 2]!;
+      const dzJ = fwdZ * rz + rightZ * rx + upZ * ry;
+      if (wantsNeg ? dzJ >= -1e-12 : dzJ <= 1e-12) {
+        outDepth[pixelIndex] = farMm;
+        continue;
+      }
+      const tGround = groundDzNumer / dzJ;
+      if (radialDepth) {
+        outDepth[pixelIndex] = tGround > nearM && tGround < farM ? tGround * 1000 : farMm;
+      } else {
+        const zDepth = tGround * rz;
+        if (zDepth > nearM + 1e-12 && zDepth < farM - 1e-12) {
+          outDepth[pixelIndex] = zDepth * 1000;
+        } else if (zDepth < nearM - 1e-12 || zDepth > farM + 1e-12) {
+          outDepth[pixelIndex] = farMm;
+        } else {
+          outDepth[pixelIndex] =
+            tGround > nearM / rz && tGround < farM / rz ? zDepth * 1000 : farMm;
+        }
+      }
+    }
+  }
+}
+
+function renderEmptyGroundTileColor(
+  width: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  rayDirs: Float64Array,
+  validMask: Uint8Array | undefined,
+  vignetteGain: Float32Array | undefined,
+  radialDepth: boolean,
+  nearM: number,
+  farM: number,
+  isRgb: boolean,
+  bgGray: number,
+  camOxJ: number,
+  camOyJ: number,
+  groundDzNumer: number,
+  groundYMm: number,
+  groundScale: number,
+  hasTapes: boolean,
+  tapes: readonly CompiledSceneTape[] | undefined,
+  groundTex: CompiledGroundOpticalTexture | undefined,
+  fwdX: number,
+  fwdY: number,
+  fwdZ: number,
+  rightX: number,
+  rightY: number,
+  rightZ: number,
+  upX: number,
+  upY: number,
+  upZ: number,
+  outBytes: Uint8Array,
+): void {
+  const wantsNeg = groundDzNumer < 0;
+
+  // Fast path: unmasked, no vignette, checkerboard ground (zero tapes / groundTex branches, precomputed checker constants)
+  if (
+    validMask === undefined &&
+    vignetteGain === undefined &&
+    !hasTapes &&
+    groundTex === undefined
+  ) {
+    for (let py = y0; py < y1; py += 1) {
+      const row = py * width;
+      for (let px = x0; px < x1; px += 1) {
+        const pixelIndex = row + px;
+        const base = pixelIndex * 3;
+        const rx = rayDirs[base]!;
+        const ry = rayDirs[base + 1]!;
+        const rz = rayDirs[base + 2]!;
+        const dzJ = fwdZ * rz + rightZ * rx + upZ * ry;
+
+        let hitGround = false;
+        let tGround = 0;
+        if (wantsNeg ? dzJ < -1e-12 : dzJ > 1e-12) {
+          tGround = groundDzNumer / dzJ;
+          if (radialDepth) {
+            hitGround = tGround > nearM && tGround < farM;
+          } else {
+            const zDepth = tGround * rz;
+            if (zDepth > nearM + 1e-12 && zDepth < farM - 1e-12) {
+              hitGround = true;
+            } else if (zDepth >= nearM - 1e-12 && zDepth <= farM + 1e-12) {
+              hitGround = tGround > nearM / rz && tGround < farM / rz;
+            }
+          }
+        }
+
+        if (!hitGround) {
+          if (isRgb) {
+            const idx3 = pixelIndex * 3;
+            outBytes[idx3] = BG_R;
+            outBytes[idx3 + 1] = BG_G;
+            outBytes[idx3 + 2] = BG_B;
+          } else {
+            outBytes[pixelIndex] = bgGray;
+          }
+          continue;
+        }
+
+        const dxJ = fwdX * rz + rightX * rx + upX * ry;
+        const dyJ = fwdY * rz + rightY * rx + upY * ry;
+        const cx = Math.floor((camOxJ + tGround * dxJ) * 5);
+        const cz = Math.floor(-(camOyJ + tGround * dyJ) * 5);
+        const v = ((cx + cz) & 1) === 0 ? CHECKER_LIGHT : CHECKER_DARK;
+        if (isRgb) {
+          const idx3 = pixelIndex * 3;
+          outBytes[idx3] = v;
+          outBytes[idx3 + 1] = v;
+          outBytes[idx3 + 2] = v;
+        } else {
+          outBytes[pixelIndex] = v;
+        }
+      }
+    }
+    return;
+  }
+
+  for (let py = y0; py < y1; py += 1) {
+    const row = py * width;
+    for (let px = x0; px < x1; px += 1) {
+      const pixelIndex = row + px;
+      if (validMask !== undefined && validMask[pixelIndex] === 0) {
+        if (isRgb) {
+          const idx3 = pixelIndex * 3;
+          outBytes[idx3] = 0;
+          outBytes[idx3 + 1] = 0;
+          outBytes[idx3 + 2] = 0;
+        } else {
+          outBytes[pixelIndex] = 0;
+        }
+        continue;
+      }
+
+      const base = pixelIndex * 3;
+      const rx = rayDirs[base]!;
+      const ry = rayDirs[base + 1]!;
+      const rz = rayDirs[base + 2]!;
+      const dzJ = fwdZ * rz + rightZ * rx + upZ * ry;
+
+      let hitGround = false;
+      let tGround = 0;
+      if (wantsNeg ? dzJ < -1e-12 : dzJ > 1e-12) {
+        tGround = groundDzNumer / dzJ;
+        if (radialDepth) {
+          hitGround = tGround > nearM && tGround < farM;
+        } else {
+          const zDepth = tGround * rz;
+          if (zDepth > nearM + 1e-12 && zDepth < farM - 1e-12) {
+            hitGround = true;
+          } else if (zDepth >= nearM - 1e-12 && zDepth <= farM + 1e-12) {
+            hitGround = tGround > nearM / rz && tGround < farM / rz;
+          }
+        }
+      }
+
+      if (!hitGround) {
+        if (vignetteGain !== undefined) {
+          const gain = vignetteGain[pixelIndex]!;
+          const outR = Math.round(BG_R * gain);
+          const outG = Math.round(BG_G * gain);
+          const outB = Math.round(BG_B * gain);
+          if (isRgb) {
+            const idx3 = pixelIndex * 3;
+            outBytes[idx3] = outR;
+            outBytes[idx3 + 1] = outG;
+            outBytes[idx3 + 2] = outB;
+          } else {
+            outBytes[pixelIndex] = Math.round(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+          }
+        } else if (isRgb) {
+          const idx3 = pixelIndex * 3;
+          outBytes[idx3] = BG_R;
+          outBytes[idx3 + 1] = BG_G;
+          outBytes[idx3 + 2] = BG_B;
+        } else {
+          outBytes[pixelIndex] = bgGray;
+        }
+        continue;
+      }
+
+      const dxJ = fwdX * rz + rightX * rx + upX * ry;
+      const dyJ = fwdY * rz + rightY * rx + upY * ry;
+      const hitXM = camOxJ + tGround * dxJ;
+      const hitZMica = -(camOyJ + tGround * dyJ);
+      let hitSampled = false;
+      if (hasTapes) {
+        hitSampled = sampleSceneTapesInto(
+          tapes!,
+          hitXM * 1000,
+          groundYMm,
+          hitZMica * 1000,
+          shadeRgb,
+        );
+      }
+      if (!hitSampled && groundTex !== undefined) {
+        hitSampled = sampleGroundSurfaceInto(
+          groundTex,
+          hitXM * 1000,
+          hitZMica * 1000,
+          DEFAULT_GROUND_FALLBACK,
+          0.24,
+          shadeRgb,
+        );
+      }
+      let outR: number;
+      let outG: number;
+      let outB: number;
+      if (hitSampled) {
+        const r = Math.round(shadeRgb[0] * groundScale);
+        const g = Math.round(shadeRgb[1] * groundScale);
+        const b = Math.round(shadeRgb[2] * groundScale);
+        outR = r < 0 ? 0 : r > 255 ? 255 : r;
+        outG = g < 0 ? 0 : g > 255 ? 255 : g;
+        outB = b < 0 ? 0 : b > 255 ? 255 : b;
+      } else {
+        const cx = Math.floor(hitXM * 5);
+        const cz = Math.floor(hitZMica * 5);
+        const v = ((cx + cz) & 1) === 0 ? CHECKER_LIGHT : CHECKER_DARK;
+        outR = v;
+        outG = v;
+        outB = v;
+      }
+
+      if (vignetteGain !== undefined) {
+        const gain = vignetteGain[pixelIndex]!;
+        outR = Math.round(outR * gain);
+        outG = Math.round(outG * gain);
+        outB = Math.round(outB * gain);
+      }
+      if (isRgb) {
+        const idx3 = pixelIndex * 3;
+        outBytes[idx3] = outR;
+        outBytes[idx3 + 1] = outG;
+        outBytes[idx3 + 2] = outB;
+      } else {
+        outBytes[pixelIndex] = Math.round(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+      }
+    }
+  }
+}
+
+function shadeAndWriteGroundOrSkyPixel(
+  pixelIndex: number,
+  hitGround: number,
+  bestT: number,
+  dxJ: number,
+  dyJ: number,
+  camOxJ: number,
+  camOyJ: number,
+  groundYMm: number,
+  groundScale: number,
+  hasTapes: boolean,
+  tapes: readonly CompiledSceneTape[] | undefined,
+  groundTex: CompiledGroundOpticalTexture | undefined,
+  vignetteGain: Float32Array | undefined,
+  isRgb: boolean,
+  bgGray: number,
+  outBytes: Uint8Array,
+): void {
+  if (hitGround === 0) {
+    if (vignetteGain !== undefined) {
+      const gain = vignetteGain[pixelIndex]!;
+      const outR = Math.round(BG_R * gain);
+      const outG = Math.round(BG_G * gain);
+      const outB = Math.round(BG_B * gain);
+      if (isRgb) {
+        const idx3 = pixelIndex * 3;
+        outBytes[idx3] = outR;
+        outBytes[idx3 + 1] = outG;
+        outBytes[idx3 + 2] = outB;
+      } else {
+        outBytes[pixelIndex] = Math.round(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+      }
+    } else if (isRgb) {
+      const idx3 = pixelIndex * 3;
+      outBytes[idx3] = BG_R;
+      outBytes[idx3 + 1] = BG_G;
+      outBytes[idx3 + 2] = BG_B;
+    } else {
+      outBytes[pixelIndex] = bgGray;
+    }
+    return;
+  }
+
+  const hitXM = camOxJ + bestT * dxJ;
+  const hitZMica = -(camOyJ + bestT * dyJ);
+  let hitSampled = false;
+  if (hasTapes) {
+    hitSampled = sampleSceneTapesInto(tapes!, hitXM * 1000, groundYMm, hitZMica * 1000, shadeRgb);
+  }
+  if (!hitSampled && groundTex !== undefined) {
+    hitSampled = sampleGroundSurfaceInto(
+      groundTex,
+      hitXM * 1000,
+      hitZMica * 1000,
+      DEFAULT_GROUND_FALLBACK,
+      0.24,
+      shadeRgb,
+    );
+  }
+  let outR: number;
+  let outG: number;
+  let outB: number;
+  if (hitSampled) {
+    const r = Math.round(shadeRgb[0] * groundScale);
+    const g = Math.round(shadeRgb[1] * groundScale);
+    const b = Math.round(shadeRgb[2] * groundScale);
+    outR = r < 0 ? 0 : r > 255 ? 255 : r;
+    outG = g < 0 ? 0 : g > 255 ? 255 : g;
+    outB = b < 0 ? 0 : b > 255 ? 255 : b;
+  } else {
+    const cx = Math.floor(hitXM * 5);
+    const cz = Math.floor(hitZMica * 5);
+    const v = ((cx + cz) & 1) === 0 ? CHECKER_LIGHT : CHECKER_DARK;
+    outR = v;
+    outG = v;
+    outB = v;
+  }
+
+  if (vignetteGain !== undefined) {
+    const gain = vignetteGain[pixelIndex]!;
+    outR = Math.round(outR * gain);
+    outG = Math.round(outG * gain);
+    outB = Math.round(outB * gain);
+  }
+  if (isRgb) {
+    const idx3 = pixelIndex * 3;
+    outBytes[idx3] = outR;
+    outBytes[idx3 + 1] = outG;
+    outBytes[idx3 + 2] = outB;
+  } else {
+    outBytes[pixelIndex] = Math.round(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+  }
+}
+
+function shadePacket4ColorLanes(
+  laneMask: number,
+  metas: readonly CompiledCameraGeom[],
+  rmat: Float64Array,
+  camOxJ: number,
+  camOyJ: number,
+  camOzJ: number,
+  groundYMm: number,
+  groundScale: number,
+  hasTapes: boolean,
+  tapes: readonly CompiledSceneTape[] | undefined,
+  groundTex: CompiledGroundOpticalTexture | undefined,
+  vignetteGain: Float32Array | undefined,
+  isRgb: boolean,
+  bgGray: number,
+  outBytes: Uint8Array,
+): void {
+  for (let lane = 0; lane < 4; lane += 1) {
+    if ((laneMask & (1 << lane)) === 0) continue;
+    const pixelIndex = pktPixelIdx[lane]!;
+    const hitSlot = pktHitSlot[lane]!;
+
+    if (hitSlot < 0) {
+      shadeAndWriteGroundOrSkyPixel(
+        pixelIndex,
+        pktHitGround[lane]!,
+        pktBestT[lane]!,
+        pktDx[lane]!,
+        pktDy[lane]!,
+        camOxJ,
+        camOyJ,
+        groundYMm,
+        groundScale,
+        hasTapes,
+        tapes,
+        groundTex,
+        vignetteGain,
+        isRgb,
+        bgGray,
+        outBytes,
+      );
+      continue;
+    }
+
+    const bestT = pktBestT[lane]!;
+    const s9 = hitSlot * 9;
+    const hitLocalNx = pktHitNx[lane]!;
+    const hitLocalNy = pktHitNy[lane]!;
+    const hitLocalNz = pktHitNz[lane]!;
+    const nJx = rmat[s9]! * hitLocalNx + rmat[s9 + 1]! * hitLocalNy + rmat[s9 + 2]! * hitLocalNz;
+    const nJy =
+      rmat[s9 + 3]! * hitLocalNx + rmat[s9 + 4]! * hitLocalNy + rmat[s9 + 5]! * hitLocalNz;
+    const nJz =
+      rmat[s9 + 6]! * hitLocalNx + rmat[s9 + 7]! * hitLocalNy + rmat[s9 + 8]! * hitLocalNz;
+    const ndotlRaw = nJx * SUN_MICA[0] + nJz * SUN_MICA[1] - nJy * SUN_MICA[2];
+    const ndotl = ndotlRaw > 0 ? ndotlRaw : 0;
+    const shade = 0.35 + 0.65 * ndotl;
+
+    let baseR = DEFAULT_ALBEDO_GRAY;
+    let baseG = DEFAULT_ALBEDO_GRAY;
+    let baseB = DEFAULT_ALBEDO_GRAY;
+
+    let tapeHit = false;
+    if (hasTapes) {
+      const hitXMicaMm = (camOxJ + bestT * pktDx[lane]!) * 1000;
+      const hitYMicaMm = (camOzJ + bestT * pktDz[lane]!) * 1000;
+      const hitZMicaMm = -(camOyJ + bestT * pktDy[lane]!) * 1000;
+      tapeHit = sampleSceneTapesInto(tapes!, hitXMicaMm, hitYMicaMm, hitZMicaMm, shadeRgb);
+    }
+
+    if (tapeHit) {
+      baseR = shadeRgb[0];
+      baseG = shadeRgb[1];
+      baseB = shadeRgb[2];
+    } else {
+      const sampler = metas[hitSlot]!.sampler;
+      if (sampler !== undefined) {
+        if (sampler.map !== undefined && sampler.sizeMm !== undefined) {
+          const lxMm = pktHitLx[lane]! * 1000;
+          const lzMm = (sampler.isZAligned ? pktHitLz[lane]! : -pktHitLy[lane]!) * 1000;
+          const u = lxMm / sampler.sizeMm[0] + 0.5;
+          const v = lzMm / sampler.sizeMm[1] + 0.5;
+          sampleRasterTextureInto(
+            sampler.map,
+            u,
+            v,
+            sampler.fallbackColor,
+            sampler.fallbackReflectance,
+            shadeRgb,
+          );
+          baseR = shadeRgb[0];
+          baseG = shadeRgb[1];
+          baseB = shadeRgb[2];
+        } else if (sampler.fallbackColor !== undefined) {
+          baseR = sampler.fallbackColor[0];
+          baseG = sampler.fallbackColor[1];
+          baseB = sampler.fallbackColor[2];
+        } else if (sampler.fallbackReflectance !== undefined) {
+          baseR = sampler.fallbackReflectance;
+          baseG = sampler.fallbackReflectance;
+          baseB = sampler.fallbackReflectance;
+        }
+      }
+    }
+
+    const scale = shade * 255;
+    const r = Math.round(baseR * scale);
+    const g = Math.round(baseG * scale);
+    const b = Math.round(baseB * scale);
+    let outR = r < 0 ? 0 : r > 255 ? 255 : r;
+    let outG = g < 0 ? 0 : g > 255 ? 255 : g;
+    let outB = b < 0 ? 0 : b > 255 ? 255 : b;
+
+    if (vignetteGain !== undefined) {
+      const gain = vignetteGain[pixelIndex]!;
+      outR = Math.round(outR * gain);
+      outG = Math.round(outG * gain);
+      outB = Math.round(outB * gain);
+    }
+    if (isRgb) {
+      const idx3 = pixelIndex * 3;
+      outBytes[idx3] = outR;
+      outBytes[idx3 + 1] = outG;
+      outBytes[idx3 + 2] = outB;
+    } else {
+      outBytes[pixelIndex] = Math.round(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+    }
+  }
+}
+
+function tracePacket4DirectBvh(
+  runtime: CameraSceneRuntime,
+  hasStatic: boolean,
+  hasDynamic: boolean,
+  excludeBodyId: number,
+  camOxJ: number,
+  camOyJ: number,
+  camOzJ: number,
+  laneMask: number,
+  needNormals: boolean,
+): void {
+  if ((laneMask & 1) !== 0) {
+    pktInvDx[0] = 1 / pktDx[0]!;
+    pktInvDy[0] = 1 / pktDy[0]!;
+    pktInvDz[0] = 1 / pktDz[0]!;
+  }
+  if ((laneMask & 2) !== 0) {
+    pktInvDx[1] = 1 / pktDx[1]!;
+    pktInvDy[1] = 1 / pktDy[1]!;
+    pktInvDz[1] = 1 / pktDz[1]!;
+  }
+  if ((laneMask & 4) !== 0) {
+    pktInvDx[2] = 1 / pktDx[2]!;
+    pktInvDy[2] = 1 / pktDy[2]!;
+    pktInvDz[2] = 1 / pktDz[2]!;
+  }
+  if ((laneMask & 8) !== 0) {
+    pktInvDx[3] = 1 / pktDx[3]!;
+    pktInvDy[3] = 1 / pktDy[3]!;
+    pktInvDz[3] = 1 / pktDz[3]!;
+  }
+  if (hasStatic) {
+    tracePacket4Bvh(
+      runtime.staticBvh,
+      runtime,
+      excludeBodyId,
+      camOxJ,
+      camOyJ,
+      camOzJ,
+      laneMask,
+      needNormals,
+    );
+  }
+  if (hasDynamic) {
+    tracePacket4Bvh(
+      runtime.dynamicBvh,
+      runtime,
+      excludeBodyId,
+      camOxJ,
+      camOyJ,
+      camOzJ,
+      laneMask,
+      needNormals,
+    );
+  }
+}
+
+/** Register-resident 4-wide (2x2) packet tile renderer (depth & color). */
+function renderNonEmptyTile(
+  runtime: CameraSceneRuntime,
+  hasStatic: boolean,
+  hasDynamic: boolean,
+  excludeBodyId: number,
+  width: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  gCount: number,
+  rayDirs: Float64Array,
+  validMask: Uint8Array | undefined,
+  vignetteGain: Float32Array | undefined,
+  radialDepth: boolean,
+  nearM: number,
+  farM: number,
+  farMm: number,
+  isDepth: boolean,
+  isRgb: boolean,
+  bgGray: number,
+  tileCanHitGround: boolean,
+  camOxJ: number,
+  camOyJ: number,
+  camOzJ: number,
+  groundDzNumer: number,
+  groundYMm: number,
+  groundScale: number,
+  hasTapes: boolean,
+  tapes: readonly CompiledSceneTape[] | undefined,
+  groundTex: CompiledGroundOpticalTexture | undefined,
+  fwdX: number,
+  fwdY: number,
+  fwdZ: number,
+  rightX: number,
+  rightY: number,
+  rightZ: number,
+  upX: number,
+  upY: number,
+  upZ: number,
+  outDepth: Float32Array | undefined,
+  outBytes: Uint8Array | undefined,
+): void {
+  const pool = runtime.pool;
+  const {
+    metas,
+    rmat,
+    rx: gRxArr,
+    ry: gRyArr,
+    rz: gRzArr,
+    rSq: gRSqArr,
+    minT: gMinTArr,
+    boundRadiusM: gRadArr,
+    boundRadiusSq: gRadSqArr,
+  } = pool;
+  const useDirectBvh = gCount > PACKET4_BVH_THRESHOLD;
+  const wantsNeg = groundDzNumer < 0;
+
+  for (let py = y0; py < y1; py += 2) {
+    const hasY1 = py + 1 < y1;
+    const row0 = py * width;
+    const row1 = hasY1 ? row0 + width : row0;
+
+    for (let px = x0; px < x1; px += 2) {
+      const hasX1 = px + 1 < x1;
+
+      // Fast register-resident interior 2x2 quad path (unmasked, candidate list <= threshold)
+      if (!useDirectBvh && validMask === undefined && hasX1 && hasY1) {
+        const p0 = row0 + px;
+        const p1 = p0 + 1;
+        const p2 = row1 + px;
+        const p3 = p2 + 1;
+        const b0 = p0 * 3;
+        const b1 = b0 + 3;
+        const b2 = p2 * 3;
+        const b3 = b2 + 3;
+
+        const rx0 = rayDirs[b0]!;
+        const ry0 = rayDirs[b0 + 1]!;
+        const rz0 = rayDirs[b0 + 2]!;
+        const dx0 = fwdX * rz0 + rightX * rx0 + upX * ry0;
+        const dy0 = fwdY * rz0 + rightY * rx0 + upY * ry0;
+        const dz0 = fwdZ * rz0 + rightZ * rx0 + upZ * ry0;
+        const tMin0 = radialDepth ? nearM : nearM / rz0;
+        let bestT0 = radialDepth ? farM : farM / rz0;
+        let hitG0 = 0;
+        if (tileCanHitGround && (wantsNeg ? dz0 < -1e-12 : dz0 > 1e-12)) {
+          const tg = groundDzNumer / dz0;
+          if (tg > tMin0 && tg < bestT0) {
+            bestT0 = tg;
+            hitG0 = 1;
+          }
+        }
+
+        const rx1 = rayDirs[b1]!;
+        const ry1 = rayDirs[b1 + 1]!;
+        const rz1 = rayDirs[b1 + 2]!;
+        const dx1 = fwdX * rz1 + rightX * rx1 + upX * ry1;
+        const dy1 = fwdY * rz1 + rightY * rx1 + upY * ry1;
+        const dz1 = fwdZ * rz1 + rightZ * rx1 + upZ * ry1;
+        const tMin1 = radialDepth ? nearM : nearM / rz1;
+        let bestT1 = radialDepth ? farM : farM / rz1;
+        let hitG1 = 0;
+        if (tileCanHitGround && (wantsNeg ? dz1 < -1e-12 : dz1 > 1e-12)) {
+          const tg = groundDzNumer / dz1;
+          if (tg > tMin1 && tg < bestT1) {
+            bestT1 = tg;
+            hitG1 = 1;
+          }
+        }
+
+        const rx2 = rayDirs[b2]!;
+        const ry2 = rayDirs[b2 + 1]!;
+        const rz2 = rayDirs[b2 + 2]!;
+        const dx2 = fwdX * rz2 + rightX * rx2 + upX * ry2;
+        const dy2 = fwdY * rz2 + rightY * rx2 + upY * ry2;
+        const dz2 = fwdZ * rz2 + rightZ * rx2 + upZ * ry2;
+        const tMin2 = radialDepth ? nearM : nearM / rz2;
+        let bestT2 = radialDepth ? farM : farM / rz2;
+        let hitG2 = 0;
+        if (tileCanHitGround && (wantsNeg ? dz2 < -1e-12 : dz2 > 1e-12)) {
+          const tg = groundDzNumer / dz2;
+          if (tg > tMin2 && tg < bestT2) {
+            bestT2 = tg;
+            hitG2 = 1;
+          }
+        }
+
+        const rx3 = rayDirs[b3]!;
+        const ry3 = rayDirs[b3 + 1]!;
+        const rz3 = rayDirs[b3 + 2]!;
+        const dx3 = fwdX * rz3 + rightX * rx3 + upX * ry3;
+        const dy3 = fwdY * rz3 + rightY * rx3 + upY * ry3;
+        const dz3 = fwdZ * rz3 + rightZ * rx3 + upZ * ry3;
+        const tMin3 = radialDepth ? nearM : nearM / rz3;
+        let bestT3 = radialDepth ? farM : farM / rz3;
+        let hitG3 = 0;
+        if (tileCanHitGround && (wantsNeg ? dz3 < -1e-12 : dz3 > 1e-12)) {
+          const tg = groundDzNumer / dz3;
+          if (tg > tMin3 && tg < bestT3) {
+            bestT3 = tg;
+            hitG3 = 1;
+          }
+        }
+
+        let maxBestT = bestT0 > bestT1 ? bestT0 : bestT1;
+        if (bestT2 > maxBestT) maxBestT = bestT2;
+        if (bestT3 > maxBestT) maxBestT = bestT3;
+
+        let spilled = false;
+        for (let gi = 0; gi < gCount; gi += 1) {
+          const slot = childTileGeomBuf[gi]!;
+          if (gMinTArr[slot]! >= maxBestT) break;
+
+          const grx = gRxArr[slot]!;
+          const gry = gRyArr[slot]!;
+          const grz = gRzArr[slot]!;
+          const rad = gRadArr[slot]!;
+          const negRad = -rad;
+          const gRSq = gRSqArr[slot]!;
+          const gRadSq = gRadSqArr[slot]!;
+
+          let sphereMask = 0;
+          const proj0 = grx * dx0 + gry * dy0 + grz * dz0;
+          if (proj0 >= negRad && proj0 <= bestT0 + rad && gRSq - proj0 * proj0 <= gRadSq) {
+            sphereMask |= 1;
+          }
+          const proj1 = grx * dx1 + gry * dy1 + grz * dz1;
+          if (proj1 >= negRad && proj1 <= bestT1 + rad && gRSq - proj1 * proj1 <= gRadSq) {
+            sphereMask |= 2;
+          }
+          const proj2 = grx * dx2 + gry * dy2 + grz * dz2;
+          if (proj2 >= negRad && proj2 <= bestT2 + rad && gRSq - proj2 * proj2 <= gRadSq) {
+            sphereMask |= 4;
+          }
+          const proj3 = grx * dx3 + gry * dy3 + grz * dz3;
+          if (proj3 >= negRad && proj3 <= bestT3 + rad && gRSq - proj3 * proj3 <= gRadSq) {
+            sphereMask |= 8;
+          }
+          if (sphereMask === 0) continue;
+
+          if (!spilled) {
+            spilled = true;
+            pktPixelIdx[0] = p0;
+            pktPixelIdx[1] = p1;
+            pktPixelIdx[2] = p2;
+            pktPixelIdx[3] = p3;
+            pktDx[0] = dx0;
+            pktDy[0] = dy0;
+            pktDz[0] = dz0;
+            pktDx[1] = dx1;
+            pktDy[1] = dy1;
+            pktDz[1] = dz1;
+            pktDx[2] = dx2;
+            pktDy[2] = dy2;
+            pktDz[2] = dz2;
+            pktDx[3] = dx3;
+            pktDy[3] = dy3;
+            pktDz[3] = dz3;
+            pktTMin[0] = tMin0;
+            pktTMin[1] = tMin1;
+            pktTMin[2] = tMin2;
+            pktTMin[3] = tMin3;
+            pktBestT[0] = bestT0;
+            pktBestT[1] = bestT1;
+            pktBestT[2] = bestT2;
+            pktBestT[3] = bestT3;
+            pktHitGround[0] = hitG0;
+            pktHitGround[1] = hitG1;
+            pktHitGround[2] = hitG2;
+            pktHitGround[3] = hitG3;
+            pktHitSlot[0] = -1;
+            pktHitSlot[1] = -1;
+            pktHitSlot[2] = -1;
+            pktHitSlot[3] = -1;
+          }
+
+          if (intersectPacket4Geom(pool, slot, sphereMask, !isDepth)) {
+            bestT0 = pktBestT[0]!;
+            bestT1 = pktBestT[1]!;
+            bestT2 = pktBestT[2]!;
+            bestT3 = pktBestT[3]!;
+            maxBestT = bestT0 > bestT1 ? bestT0 : bestT1;
+            if (bestT2 > maxBestT) maxBestT = bestT2;
+            if (bestT3 > maxBestT) maxBestT = bestT3;
+          }
+        }
+
+        if (isDepth) {
+          const dst = outDepth!;
+          if (!spilled) {
+            dst[p0] = hitG0 === 0 ? farMm : radialDepth ? bestT0 * 1000 : bestT0 * rz0 * 1000;
+            dst[p1] = hitG1 === 0 ? farMm : radialDepth ? bestT1 * 1000 : bestT1 * rz1 * 1000;
+            dst[p2] = hitG2 === 0 ? farMm : radialDepth ? bestT2 * 1000 : bestT2 * rz2 * 1000;
+            dst[p3] = hitG3 === 0 ? farMm : radialDepth ? bestT3 * 1000 : bestT3 * rz3 * 1000;
+          } else {
+            dst[p0] =
+              pktHitGround[0] === 0 && pktHitSlot[0]! < 0
+                ? farMm
+                : radialDepth
+                  ? bestT0 * 1000
+                  : bestT0 * rz0 * 1000;
+            dst[p1] =
+              pktHitGround[1] === 0 && pktHitSlot[1]! < 0
+                ? farMm
+                : radialDepth
+                  ? bestT1 * 1000
+                  : bestT1 * rz1 * 1000;
+            dst[p2] =
+              pktHitGround[2] === 0 && pktHitSlot[2]! < 0
+                ? farMm
+                : radialDepth
+                  ? bestT2 * 1000
+                  : bestT2 * rz2 * 1000;
+            dst[p3] =
+              pktHitGround[3] === 0 && pktHitSlot[3]! < 0
+                ? farMm
+                : radialDepth
+                  ? bestT3 * 1000
+                  : bestT3 * rz3 * 1000;
+          }
+        } else if (!spilled) {
+          const dst = outBytes!;
+          shadeAndWriteGroundOrSkyPixel(
+            p0,
+            hitG0,
+            bestT0,
+            dx0,
+            dy0,
+            camOxJ,
+            camOyJ,
+            groundYMm,
+            groundScale,
+            hasTapes,
+            tapes,
+            groundTex,
+            vignetteGain,
+            isRgb,
+            bgGray,
+            dst,
+          );
+          shadeAndWriteGroundOrSkyPixel(
+            p1,
+            hitG1,
+            bestT1,
+            dx1,
+            dy1,
+            camOxJ,
+            camOyJ,
+            groundYMm,
+            groundScale,
+            hasTapes,
+            tapes,
+            groundTex,
+            vignetteGain,
+            isRgb,
+            bgGray,
+            dst,
+          );
+          shadeAndWriteGroundOrSkyPixel(
+            p2,
+            hitG2,
+            bestT2,
+            dx2,
+            dy2,
+            camOxJ,
+            camOyJ,
+            groundYMm,
+            groundScale,
+            hasTapes,
+            tapes,
+            groundTex,
+            vignetteGain,
+            isRgb,
+            bgGray,
+            dst,
+          );
+          shadeAndWriteGroundOrSkyPixel(
+            p3,
+            hitG3,
+            bestT3,
+            dx3,
+            dy3,
+            camOxJ,
+            camOyJ,
+            groundYMm,
+            groundScale,
+            hasTapes,
+            tapes,
+            groundTex,
+            vignetteGain,
+            isRgb,
+            bgGray,
+            dst,
+          );
+        } else {
+          shadePacket4ColorLanes(
+            15,
+            metas,
+            rmat,
+            camOxJ,
+            camOyJ,
+            camOzJ,
+            groundYMm,
+            groundScale,
+            hasTapes,
+            tapes,
+            groundTex,
+            vignetteGain,
+            isRgb,
+            bgGray,
+            outBytes!,
+          );
+        }
+        continue;
+      }
+
+      // General 4-wide (2x2) packet path (direct BVH dense tiles, masked lenses, or odd edge quads)
+      let laneMask = 0;
+      for (let lane = 0; lane < 4; lane += 1) {
+        if (
+          (lane === 1 && !hasX1) ||
+          (lane === 2 && !hasY1) ||
+          (lane === 3 && (!hasX1 || !hasY1))
+        ) {
+          continue;
+        }
+        const pixelIndex = (lane < 2 ? row0 : row1) + px + (lane & 1);
+        if (validMask !== undefined && validMask[pixelIndex] === 0) {
+          if (isDepth) {
+            outDepth![pixelIndex] = farMm;
+          } else if (isRgb) {
+            const idx3 = pixelIndex * 3;
+            outBytes![idx3] = 0;
+            outBytes![idx3 + 1] = 0;
+            outBytes![idx3 + 2] = 0;
+          } else {
+            outBytes![pixelIndex] = 0;
+          }
+          continue;
+        }
+        const base = pixelIndex * 3;
+        const rx = rayDirs[base]!;
+        const ry = rayDirs[base + 1]!;
+        const rz = rayDirs[base + 2]!;
+        const dxJ = fwdX * rz + rightX * rx + upX * ry;
+        const dyJ = fwdY * rz + rightY * rx + upY * ry;
+        const dzJ = fwdZ * rz + rightZ * rx + upZ * ry;
+        const tMin = radialDepth ? nearM : nearM / rz;
+        let bestT = radialDepth ? farM : farM / rz;
+        let hitG = 0;
+        if (tileCanHitGround && (wantsNeg ? dzJ < -1e-12 : dzJ > 1e-12)) {
+          const tGround = groundDzNumer / dzJ;
+          if (tGround > tMin && tGround < bestT) {
+            bestT = tGround;
+            hitG = 1;
+          }
+        }
+        pktPixelIdx[lane] = pixelIndex;
+        pktRz[lane] = rz;
+        pktDx[lane] = dxJ;
+        pktDy[lane] = dyJ;
+        pktDz[lane] = dzJ;
+        pktTMin[lane] = tMin;
+        pktBestT[lane] = bestT;
+        pktHitGround[lane] = hitG;
+        pktHitSlot[lane] = -1;
+        laneMask |= 1 << lane;
+      }
+
+      if (laneMask === 0) continue;
+
+      if (!useDirectBvh) {
+        tracePacket4Candidates(pool, childTileGeomBuf, 0, gCount, laneMask, !isDepth);
+      } else {
+        tracePacket4DirectBvh(
+          runtime,
+          hasStatic,
+          hasDynamic,
+          excludeBodyId,
+          camOxJ,
+          camOyJ,
+          camOzJ,
+          laneMask,
+          !isDepth,
+        );
+      }
+
+      if (isDepth) {
+        const dst = outDepth!;
+        for (let lane = 0; lane < 4; lane += 1) {
+          if ((laneMask & (1 << lane)) === 0) continue;
+          const pixelIndex = pktPixelIdx[lane]!;
+          if (pktHitGround[lane] === 0 && pktHitSlot[lane]! < 0) {
+            dst[pixelIndex] = farMm;
+          } else {
+            const bestT = pktBestT[lane]!;
+            dst[pixelIndex] = radialDepth ? bestT * 1000 : bestT * pktRz[lane]! * 1000;
+          }
+        }
+      } else {
+        shadePacket4ColorLanes(
+          laneMask,
+          metas,
+          rmat,
+          camOxJ,
+          camOyJ,
+          camOzJ,
+          groundYMm,
+          groundScale,
+          hasTapes,
+          tapes,
+          groundTex,
+          vignetteGain,
+          isRgb,
+          bgGray,
+          outBytes!,
+        );
+      }
+    }
+  }
 }
 
 function renderBaseFrameInto(
@@ -1828,7 +3762,11 @@ function renderBaseFrameInto(
   const rightY = -rightMica[2];
   const rightZ = rightMica[1];
 
-  const { rayDirs, tiles, validMask, vignetteGain, radialDepth } = rayTable;
+  const absFwdX = Math.abs(fwdX);
+  const absFwdY = Math.abs(fwdY);
+  const absFwdZ = Math.abs(fwdZ);
+
+  const { rayDirs, tiles, superTiles, validMask, vignetteGain, radialDepth } = rayTable;
   const {
     tileSize,
     tileCols,
@@ -1842,423 +3780,348 @@ function renderBaseFrameInto(
     minRz: tileMinRzArr,
     maxRz: tileMaxRzArr,
   } = tiles;
-  const tileCount = tileCols * tileRows;
-
-  if (runtime.tileGeomOffsets.length < tileCount + 1) {
-    runtime.tileGeomOffsets = new Int32Array(tileCount + 1);
-  }
-  const tileGeomOffsets = runtime.tileGeomOffsets;
+  const {
+    tileSpan,
+    superCols,
+    superRows,
+    validTileCounts,
+    axisX: sAxisX,
+    axisY: sAxisY,
+    axisZ: sAxisZ,
+    cosHalfAngle: sCosHalfAngle,
+    sinHalfAngle: sSinHalfAngle,
+    minRz: sMinRzArr,
+    maxRz: sMaxRzArr,
+  } = superTiles;
 
   runtime.frameStamp += 1;
   const hasStatic = camera.mjBodyId !== 0 && runtime.staticBvh.nodeUsed > 0;
   const hasDynamic = runtime.dynamicBvh.nodeUsed > 0;
-  let writePos = 0;
-
-  for (let ti = 0; ti < tileCount; ti += 1) {
-    tileGeomOffsets[ti] = writePos;
-    if (validCounts[ti] === 0 || (!hasStatic && !hasDynamic)) continue;
-
-    const lax = axisX[ti]!;
-    const lay = axisY[ti]!;
-    const laz = axisZ[ti]!;
-    const wAx = fwdX * laz + rightX * lax + upX * lay;
-    const wAy = fwdY * laz + rightY * lax + upY * lay;
-    const wAz = fwdZ * laz + rightZ * lax + upZ * lay;
-    const cosA = cosHalfAngle[ti]!;
-    const sinA = sinHalfAngle[ti]!;
-    const cosASq = cosA * cosA;
-    const farTileM = radialDepth ? farM : farM / Math.max(1e-6, tileMinRzArr[ti]!);
-    const nearTileM = radialDepth ? nearM : nearM / Math.max(1e-6, tileMaxRzArr[ti]!);
-    const tileStart = writePos;
-
-    if (hasStatic) {
-      writePos = collectBvhGeomsForTile(
-        runtime.staticBvh,
-        runtime,
-        camera.mjBodyId,
-        camOxJ,
-        camOyJ,
-        camOzJ,
-        fwdX,
-        fwdY,
-        fwdZ,
-        wAx,
-        wAy,
-        wAz,
-        cosA,
-        sinA,
-        cosASq,
-        radialDepth,
-        nearM,
-        farM,
-        nearTileM,
-        farTileM,
-        writePos,
-      );
-    }
-    if (hasDynamic) {
-      writePos = collectBvhGeomsForTile(
-        runtime.dynamicBvh,
-        runtime,
-        camera.mjBodyId,
-        camOxJ,
-        camOyJ,
-        camOzJ,
-        fwdX,
-        fwdY,
-        fwdZ,
-        wAx,
-        wAy,
-        wAz,
-        cosA,
-        sinA,
-        cosASq,
-        radialDepth,
-        nearM,
-        farM,
-        nearTileM,
-        farTileM,
-        writePos,
-      );
-    }
-
-    if (writePos - tileStart > 1) {
-      sortTileGeomSliceByMinT(runtime.tileGeomIndices, runtime.pool.minT, tileStart, writePos);
-    }
-  }
-  tileGeomOffsets[tileCount] = writePos;
-
+  const hasAnyGeoms = hasStatic || hasDynamic;
   const pool = runtime.pool;
-  const {
-    metas,
-    rmat,
-    centerOffX,
-    centerOffY,
-    centerOffZ,
-    rx: gRxArr,
-    ry: gRyArr,
-    rz: gRzArr,
-    rSq: gRSqArr,
-    minT: gMinTArr,
-    oxL: gOxLArr,
-    oyL: gOyLArr,
-    ozL: gOzLArr,
-    boundRadiusM: gRadArr,
-    boundRadiusSq: gRadSqArr,
-  } = pool;
-  const tileGeomIndices = runtime.tileGeomIndices;
 
   const isDepth = format === 'depth';
   const isRgb = format === 'rgb';
   const groundEnabled = ground.enabled;
   const groundYM = ground.yM;
+  const groundDzNumer = groundYM - camOzJ;
+  const groundYMm = groundYM * 1000;
   const hasTapes = ground.tapes !== undefined && ground.tapes.length > 0;
   const tapes = ground.tapes;
   const groundTex = ground.texture;
+  const bgGray = Math.round(0.2126 * BG_R + 0.7152 * BG_G + 0.0722 * BG_B);
+  const groundScale = GROUND_SHADE * 255;
 
-  for (let ty = 0; ty < tileRows; ty += 1) {
-    const y0 = ty * tileSize;
-    const y1 = Math.min(height, y0 + tileSize);
-    for (let tx = 0; tx < tileCols; tx += 1) {
-      const x0 = tx * tileSize;
-      const x1 = Math.min(width, x0 + tileSize);
-      const ti = ty * tileCols + tx;
+  // 2-level 32x32 super-tile -> 8x8 tile hierarchical culling & immediate rendering
+  for (let sty = 0; sty < superRows; sty += 1) {
+    const ty0 = sty * tileSpan;
+    const ty1 = Math.min(tileRows, ty0 + tileSpan);
+    const sy0 = ty0 * tileSize;
+    const sy1 = Math.min(height, ty1 * tileSize);
 
-      if (validCounts[ti] === 0) {
-        for (let py = y0; py < y1; py += 1) {
-          const row = py * width;
-          for (let px = x0; px < x1; px += 1) {
-            const pixelIndex = row + px;
-            if (isDepth) {
-              outDepth![pixelIndex] = farMm;
-            } else if (isRgb) {
-              const idx3 = pixelIndex * 3;
-              outBytes![idx3] = 0;
-              outBytes![idx3 + 1] = 0;
-              outBytes![idx3 + 2] = 0;
-            } else {
-              outBytes![pixelIndex] = 0;
-            }
-          }
-        }
+    for (let stx = 0; stx < superCols; stx += 1) {
+      const tx0 = stx * tileSpan;
+      const tx1 = Math.min(tileCols, tx0 + tileSpan);
+      const sx0 = tx0 * tileSize;
+      const sx1 = Math.min(width, tx1 * tileSize);
+      const si = sty * superCols + stx;
+
+      if (validTileCounts[si] === 0) {
+        fillInvalidRect(width, sx0, sy0, sx1, sy1, isDepth, isRgb, farMm, outDepth, outBytes);
         continue;
       }
 
-      const gStart = tileGeomOffsets[ti]!;
-      const gEnd = tileGeomOffsets[ti + 1]!;
+      const slax = sAxisX[si]!;
+      const slay = sAxisY[si]!;
+      const slaz = sAxisZ[si]!;
+      const swAx = fwdX * slaz + rightX * slax + upX * slay;
+      const swAy = fwdY * slaz + rightY * slax + upY * slay;
+      const swAz = fwdZ * slaz + rightZ * slax + upZ * slay;
+      const sCosA = sCosHalfAngle[si]!;
+      const sSinA = sSinHalfAngle[si]!;
 
-      for (let py = y0; py < y1; py += 1) {
-        const row = py * width;
-        for (let px = x0; px < x1; px += 1) {
-          const pixelIndex = row + px;
-          if (validMask !== undefined && validMask[pixelIndex] === 0) {
-            if (isDepth) {
-              outDepth![pixelIndex] = farMm;
-            } else if (isRgb) {
-              const idx3 = pixelIndex * 3;
-              outBytes![idx3] = 0;
-              outBytes![idx3 + 1] = 0;
-              outBytes![idx3 + 2] = 0;
-            } else {
-              outBytes![pixelIndex] = 0;
-            }
+      let superCount = 0;
+      if (hasAnyGeoms) {
+        const sCosASq = sCosA * sCosA;
+        const sFarM = radialDepth ? farM : farM / Math.max(1e-6, sMinRzArr[si]!);
+        const sNearM = radialDepth ? nearM : nearM / Math.max(1e-6, sMaxRzArr[si]!);
+        const absSwAx = Math.abs(swAx);
+        const absSwAy = Math.abs(swAy);
+        const absSwAz = Math.abs(swAz);
+        if (hasStatic) {
+          superCount = collectBvhGeomsIntoSuperBuf(
+            runtime.staticBvh,
+            runtime,
+            camera.mjBodyId,
+            camOxJ,
+            camOyJ,
+            camOzJ,
+            fwdX,
+            fwdY,
+            fwdZ,
+            absFwdX,
+            absFwdY,
+            absFwdZ,
+            swAx,
+            swAy,
+            swAz,
+            absSwAx,
+            absSwAy,
+            absSwAz,
+            sCosA,
+            sSinA,
+            sCosASq,
+            radialDepth,
+            nearM,
+            farM,
+            sNearM,
+            sFarM,
+            superCount,
+          );
+        }
+        if (hasDynamic) {
+          superCount = collectBvhGeomsIntoSuperBuf(
+            runtime.dynamicBvh,
+            runtime,
+            camera.mjBodyId,
+            camOxJ,
+            camOyJ,
+            camOzJ,
+            fwdX,
+            fwdY,
+            fwdZ,
+            absFwdX,
+            absFwdY,
+            absFwdZ,
+            swAx,
+            swAy,
+            swAz,
+            absSwAx,
+            absSwAy,
+            absSwAz,
+            sCosA,
+            sSinA,
+            sCosASq,
+            radialDepth,
+            nearM,
+            farM,
+            sNearM,
+            sFarM,
+            superCount,
+          );
+        }
+      }
+
+      const superCanHitGround =
+        groundEnabled &&
+        groundDzNumer !== 0 &&
+        !(
+          sCosA >= 0 &&
+          ((groundDzNumer < 0 && swAz > sSinA + 1e-7) ||
+            (groundDzNumer > 0 && swAz < -sSinA - 1e-7))
+        );
+
+      // Whole 32x32 super-tile pure sky fast fill (zero ray reads, zero math!)
+      if (superCount === 0 && !superCanHitGround) {
+        fillPureSkyRect(
+          width,
+          sx0,
+          sy0,
+          sx1,
+          sy1,
+          isDepth,
+          isRgb,
+          farMm,
+          bgGray,
+          validMask,
+          vignetteGain,
+          outDepth,
+          outBytes,
+        );
+        continue;
+      }
+
+      // Process the <= 16 child 8x8 tiles inside this super-tile
+      for (let ty = ty0; ty < ty1; ty += 1) {
+        const y0 = ty * tileSize;
+        const y1 = Math.min(height, y0 + tileSize);
+        const tileRow = ty * tileCols;
+        for (let tx = tx0; tx < tx1; tx += 1) {
+          const x0 = tx * tileSize;
+          const x1 = Math.min(width, x0 + tileSize);
+          const ti = tileRow + tx;
+
+          if (validCounts[ti] === 0) {
+            fillInvalidRect(width, x0, y0, x1, y1, isDepth, isRgb, farMm, outDepth, outBytes);
             continue;
           }
 
-          const base = pixelIndex * 3;
-          const rx = rayDirs[base]!;
-          const ry = rayDirs[base + 1]!;
-          const rz = rayDirs[base + 2]!;
+          const lax = axisX[ti]!;
+          const lay = axisY[ti]!;
+          const laz = axisZ[ti]!;
+          const wAz = fwdZ * laz + rightZ * lax + upZ * lay;
+          const cosA = cosHalfAngle[ti]!;
+          const sinA = sinHalfAngle[ti]!;
+          const tileCanHitGround =
+            superCanHitGround &&
+            !(
+              cosA >= 0 &&
+              ((groundDzNumer < 0 && wAz > sinA + 1e-7) ||
+                (groundDzNumer > 0 && wAz < -sinA - 1e-7))
+            );
 
-          const dxJ = fwdX * rz + rightX * rx + upX * ry;
-          const dyJ = fwdY * rz + rightY * rx + upY * ry;
-          const dzJ = fwdZ * rz + rightZ * rx + upZ * ry;
-
-          const tMin = radialDepth ? nearM : nearM / rz;
-          let bestT = radialDepth ? farM : farM / rz;
-          let hitGround = false;
-          let hitSlot = -1;
-          let hitLocalNx = 0;
-          let hitLocalNy = 0;
-          let hitLocalNz = 0;
-          let hitLocalX = 0;
-          let hitLocalY = 0;
-          let hitLocalZ = 0;
-
-          if (groundEnabled && Math.abs(dzJ) > 1e-12) {
-            const tGround = (groundYM - camOzJ) / dzJ;
-            if (tGround > tMin && tGround < bestT) {
-              bestT = tGround;
-              hitGround = true;
-            }
+          let gCount = 0;
+          if (superCount > 0) {
+            const wAx = fwdX * laz + rightX * lax + upX * lay;
+            const wAy = fwdY * laz + rightY * lax + upY * lay;
+            const farTileM = radialDepth ? farM : farM / Math.max(1e-6, tileMinRzArr[ti]!);
+            const nearTileM = radialDepth ? nearM : nearM / Math.max(1e-6, tileMaxRzArr[ti]!);
+            gCount = filterSuperGeomsForChildTile(
+              pool,
+              superCount,
+              camOxJ,
+              camOyJ,
+              camOzJ,
+              fwdX,
+              fwdY,
+              fwdZ,
+              absFwdX,
+              absFwdY,
+              absFwdZ,
+              wAx,
+              wAy,
+              wAz,
+              Math.abs(wAx),
+              Math.abs(wAy),
+              Math.abs(wAz),
+              cosA,
+              sinA,
+              cosA * cosA,
+              radialDepth,
+              nearM,
+              farM,
+              nearTileM,
+              farTileM,
+            );
           }
 
-          for (let gi = gStart; gi < gEnd; gi += 1) {
-            const slot = tileGeomIndices[gi]!;
-            if (gMinTArr[slot]! >= bestT) break;
-
-            const grx = gRxArr[slot]!;
-            const gry = gRyArr[slot]!;
-            const grz = gRzArr[slot]!;
-            const proj = grx * dxJ + gry * dyJ + grz * dzJ;
-            const rad = gRadArr[slot]!;
-            if (proj < -rad || proj > bestT + rad) continue;
-            if (gRSqArr[slot]! - proj * proj > gRadSqArr[slot]!) continue;
-
-            const s9 = slot * 9;
-            const r00 = rmat[s9]!;
-            const r01 = rmat[s9 + 1]!;
-            const r02 = rmat[s9 + 2]!;
-            const r10 = rmat[s9 + 3]!;
-            const r11 = rmat[s9 + 4]!;
-            const r12 = rmat[s9 + 5]!;
-            const r20 = rmat[s9 + 6]!;
-            const r21 = rmat[s9 + 7]!;
-            const r22 = rmat[s9 + 8]!;
-
-            const oxL = gOxLArr[slot]!;
-            const oyL = gOyLArr[slot]!;
-            const ozL = gOzLArr[slot]!;
-            const dxL = r00 * dxJ + r10 * dyJ + r20 * dzJ;
-            const dyL = r01 * dxJ + r11 * dyJ + r21 * dzJ;
-            const dzL = r02 * dxJ + r12 * dyJ + r22 * dzJ;
-
-            const shape = metas[slot]!.shape;
-            let didHit: boolean;
-            if (shape.kind === 'box') {
-              didHit = intersectBox(
-                oxL,
-                oyL,
-                ozL,
-                dxL,
-                dyL,
-                dzL,
-                shape.halfExtentsJ[0],
-                shape.halfExtentsJ[1],
-                shape.halfExtentsJ[2],
-                tMin,
-                bestT,
+          if (gCount === 0) {
+            if (!tileCanHitGround) {
+              fillPureSkyRect(
+                width,
+                x0,
+                y0,
+                x1,
+                y1,
+                isDepth,
+                isRgb,
+                farMm,
+                bgGray,
+                validMask,
+                vignetteGain,
+                outDepth,
+                outBytes,
               );
-            } else if (shape.kind === 'sphere') {
-              didHit = intersectSphere(oxL, oyL, ozL, dxL, dyL, dzL, shape.radiusM, tMin, bestT);
-            } else if (shape.kind === 'cylinder') {
-              didHit = intersectCylinderZ(
-                oxL,
-                oyL,
-                ozL,
-                dxL,
-                dyL,
-                dzL,
-                shape.radiusM,
-                shape.halfLengthM,
-                tMin,
-                bestT,
+            } else if (isDepth) {
+              renderEmptyGroundTileDepth(
+                width,
+                x0,
+                y0,
+                x1,
+                y1,
+                rayDirs,
+                validMask,
+                radialDepth,
+                nearM,
+                farM,
+                farMm,
+                groundDzNumer,
+                fwdZ,
+                rightZ,
+                upZ,
+                outDepth!,
               );
             } else {
-              didHit = intersectCapsuleZ(
-                oxL,
-                oyL,
-                ozL,
-                dxL,
-                dyL,
-                dzL,
-                shape.radiusM,
-                shape.halfLengthM,
-                tMin,
-                bestT,
-              );
-            }
-
-            if (didHit && primHit.t < bestT) {
-              bestT = primHit.t;
-              hitGround = false;
-              hitSlot = slot;
-              hitLocalNx = primHit.nx;
-              hitLocalNy = primHit.ny;
-              hitLocalNz = primHit.nz;
-              hitLocalX = oxL + primHit.t * dxL + centerOffX[slot]!;
-              hitLocalY = oyL + primHit.t * dyL + centerOffY[slot]!;
-              hitLocalZ = ozL + primHit.t * dzL + centerOffZ[slot]!;
-            }
-          }
-
-          if (isDepth) {
-            if (!hitGround && hitSlot < 0) {
-              outDepth![pixelIndex] = farMm;
-            } else {
-              outDepth![pixelIndex] = radialDepth ? bestT * 1000 : bestT * rz * 1000;
-            }
-            continue;
-          }
-
-          let outR = BG_R;
-          let outG = BG_G;
-          let outB = BG_B;
-
-          if (hitGround) {
-            const hitXM = camOxJ + bestT * dxJ;
-            const hitZMica = -(camOyJ + bestT * dyJ);
-            let hitSampled = false;
-            if (hasTapes) {
-              hitSampled = sampleSceneTapesInto(
-                tapes!,
-                hitXM * 1000,
-                groundYM * 1000,
-                hitZMica * 1000,
-                shadeRgb,
-              );
-            }
-            if (!hitSampled && groundTex !== undefined) {
-              hitSampled = sampleGroundSurfaceInto(
+              renderEmptyGroundTileColor(
+                width,
+                x0,
+                y0,
+                x1,
+                y1,
+                rayDirs,
+                validMask,
+                vignetteGain,
+                radialDepth,
+                nearM,
+                farM,
+                isRgb,
+                bgGray,
+                camOxJ,
+                camOyJ,
+                groundDzNumer,
+                groundYMm,
+                groundScale,
+                hasTapes,
+                tapes,
                 groundTex,
-                hitXM * 1000,
-                hitZMica * 1000,
-                DEFAULT_GROUND_FALLBACK,
-                0.24,
-                shadeRgb,
+                fwdX,
+                fwdY,
+                fwdZ,
+                rightX,
+                rightY,
+                rightZ,
+                upX,
+                upY,
+                upZ,
+                outBytes!,
               );
             }
-            if (hitSampled) {
-              const scale = GROUND_SHADE * 255;
-              const r = Math.round(shadeRgb[0] * scale);
-              const g = Math.round(shadeRgb[1] * scale);
-              const b = Math.round(shadeRgb[2] * scale);
-              outR = r < 0 ? 0 : r > 255 ? 255 : r;
-              outG = g < 0 ? 0 : g > 255 ? 255 : g;
-              outB = b < 0 ? 0 : b > 255 ? 255 : b;
-            } else {
-              const cx = Math.floor(hitXM * 5); // 200 mm tiles
-              const cz = Math.floor(hitZMica * 5);
-              const checker = ((cx + cz) & 1) === 0 ? 0.28 : 0.2;
-              const vRaw = Math.round(checker * GROUND_SHADE * 255);
-              const v = vRaw > 255 ? 255 : vRaw;
-              outR = v;
-              outG = v;
-              outB = v;
-            }
-          } else if (hitSlot >= 0) {
-            const s9 = hitSlot * 9;
-            const nJx =
-              rmat[s9]! * hitLocalNx + rmat[s9 + 1]! * hitLocalNy + rmat[s9 + 2]! * hitLocalNz;
-            const nJy =
-              rmat[s9 + 3]! * hitLocalNx + rmat[s9 + 4]! * hitLocalNy + rmat[s9 + 5]! * hitLocalNz;
-            const nJz =
-              rmat[s9 + 6]! * hitLocalNx + rmat[s9 + 7]! * hitLocalNy + rmat[s9 + 8]! * hitLocalNz;
-            const ndotlRaw = nJx * SUN_MICA[0] + nJz * SUN_MICA[1] - nJy * SUN_MICA[2];
-            const ndotl = ndotlRaw > 0 ? ndotlRaw : 0;
-            const shade = 0.35 + 0.65 * ndotl;
-
-            let baseR = DEFAULT_ALBEDO_GRAY;
-            let baseG = DEFAULT_ALBEDO_GRAY;
-            let baseB = DEFAULT_ALBEDO_GRAY;
-
-            let tapeHit = false;
-            if (hasTapes) {
-              const hitXMicaMm = (camOxJ + bestT * dxJ) * 1000;
-              const hitYMicaMm = (camOzJ + bestT * dzJ) * 1000;
-              const hitZMicaMm = -(camOyJ + bestT * dyJ) * 1000;
-              tapeHit = sampleSceneTapesInto(tapes!, hitXMicaMm, hitYMicaMm, hitZMicaMm, shadeRgb);
-            }
-
-            if (tapeHit) {
-              baseR = shadeRgb[0];
-              baseG = shadeRgb[1];
-              baseB = shadeRgb[2];
-            } else {
-              const sampler = metas[hitSlot]!.sampler;
-              if (sampler !== undefined) {
-                if (sampler.map !== undefined && sampler.sizeMm !== undefined) {
-                  const lxMm = hitLocalX * 1000;
-                  const lzMm = (sampler.isZAligned ? hitLocalZ : -hitLocalY) * 1000;
-                  const u = lxMm / sampler.sizeMm[0] + 0.5;
-                  const v = lzMm / sampler.sizeMm[1] + 0.5;
-                  sampleRasterTextureInto(
-                    sampler.map,
-                    u,
-                    v,
-                    sampler.fallbackColor,
-                    sampler.fallbackReflectance,
-                    shadeRgb,
-                  );
-                  baseR = shadeRgb[0];
-                  baseG = shadeRgb[1];
-                  baseB = shadeRgb[2];
-                } else if (sampler.fallbackColor !== undefined) {
-                  baseR = sampler.fallbackColor[0];
-                  baseG = sampler.fallbackColor[1];
-                  baseB = sampler.fallbackColor[2];
-                } else if (sampler.fallbackReflectance !== undefined) {
-                  baseR = sampler.fallbackReflectance;
-                  baseG = sampler.fallbackReflectance;
-                  baseB = sampler.fallbackReflectance;
-                }
-              }
-            }
-
-            const scale = shade * 255;
-            const r = Math.round(baseR * scale);
-            const g = Math.round(baseG * scale);
-            const b = Math.round(baseB * scale);
-            outR = r < 0 ? 0 : r > 255 ? 255 : r;
-            outG = g < 0 ? 0 : g > 255 ? 255 : g;
-            outB = b < 0 ? 0 : b > 255 ? 255 : b;
+            continue;
           }
 
-          if (vignetteGain !== undefined) {
-            const gain = vignetteGain[pixelIndex]!;
-            outR = Math.round(outR * gain);
-            outG = Math.round(outG * gain);
-            outB = Math.round(outB * gain);
-          }
-
-          if (isRgb) {
-            const idx3 = pixelIndex * 3;
-            outBytes![idx3] = outR;
-            outBytes![idx3 + 1] = outG;
-            outBytes![idx3 + 2] = outB;
-          } else {
-            outBytes![pixelIndex] = Math.round(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
-          }
+          renderNonEmptyTile(
+            runtime,
+            hasStatic,
+            hasDynamic,
+            camera.mjBodyId,
+            width,
+            x0,
+            y0,
+            x1,
+            y1,
+            gCount,
+            rayDirs,
+            validMask,
+            vignetteGain,
+            radialDepth,
+            nearM,
+            farM,
+            farMm,
+            isDepth,
+            isRgb,
+            bgGray,
+            tileCanHitGround,
+            camOxJ,
+            camOyJ,
+            camOzJ,
+            groundDzNumer,
+            groundYMm,
+            groundScale,
+            hasTapes,
+            tapes,
+            groundTex,
+            fwdX,
+            fwdY,
+            fwdZ,
+            rightX,
+            rightY,
+            rightZ,
+            upX,
+            upY,
+            upZ,
+            outDepth,
+            outBytes,
+          );
         }
       }
     }
@@ -2294,19 +4157,7 @@ export function renderCameraFrame(
       return emitCameraOutput(camera, cached.baseData, applyNoise);
     }
 
-    if (sceneRuntime.dynamicBvhDirty) {
-      if (sceneRuntime.pool.dynamicCount > 0) {
-        updatePoolRangePoses(
-          sceneRuntime.pool,
-          sceneRuntime.pool.staticCount,
-          sceneRuntime.pool.totalCount,
-          geomXpos,
-          geomXmat,
-        );
-        rebuildBvhTree(sceneRuntime.dynamicBvh, sceneRuntime.pool);
-      }
-      sceneRuntime.dynamicBvhDirty = false;
-    }
+    rebuildDynamicBvhIfDirty(sceneRuntime, geomXpos, geomXmat);
 
     if (cached.baseData === undefined || cached.baseData.length !== expectedLen) {
       cached.baseData = isDepth ? new Float32Array(expectedLen) : new Uint8Array(expectedLen);
