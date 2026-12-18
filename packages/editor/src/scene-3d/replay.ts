@@ -81,6 +81,7 @@ export function createScene3DReplayRun(
       ? interpolated
       : {
           bodyPoses: interpolated.bodyPoses,
+          ...(interpolated.bodyFlags === undefined ? {} : { bodyFlags: interpolated.bodyFlags }),
           ...(interpolated.simTimeMs === undefined ? {} : { simTimeMs: interpolated.simTimeMs }),
         };
     poseEmitter.fire(poseFrame);

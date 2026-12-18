@@ -31,6 +31,9 @@ import type {
   View3DScreen,
   View3DScreenDescriptor,
   View3DScreenHandle,
+  View3DTouchEvent,
+  View3DTouchSurface,
+  View3DTouchSurfaceHandle,
 } from './types.js';
 
 function normalizeKnobValue(control: View3DKnobControl, value: number): number {
@@ -481,6 +484,13 @@ export interface InspectableView3DScreenHandle {
   readonly lastFrame: View3DRasterTexture | undefined;
 }
 
+export interface InspectableView3DTouchSurfaceHandle {
+  readonly id: string;
+  readonly definition: View3DTouchSurface;
+  readonly events: readonly View3DTouchEvent[];
+  trigger(event: View3DTouchEvent): void;
+}
+
 export interface InspectableView3DInstance {
   readonly instanceId: string;
   readonly placement: View3DPlacement | undefined;
@@ -492,12 +502,15 @@ export interface InspectableView3DInstance {
   meshes(): readonly InspectableView3DMeshHandle[];
   screen(id: string): InspectableView3DScreenHandle;
   screens(): readonly InspectableView3DScreenHandle[];
+  touchSurface(id: string): InspectableView3DTouchSurfaceHandle;
+  touchSurfaces(): readonly InspectableView3DTouchSurfaceHandle[];
 }
 
 export interface InspectableView3DRenderScene extends HeadlessView3DRenderScene {
   addLed(instanceId: string, led: View3DLed): View3DLedHandle;
   addControl(instanceId: string, control: View3DControl): View3DControlHandle;
   addScreen(instanceId: string, screen: View3DScreen): View3DScreenHandle;
+  addTouchSurface(instanceId: string, surface: View3DTouchSurface): View3DTouchSurfaceHandle;
   instance(instanceId: string): InspectableView3DInstance;
   hasInstance(instanceId: string): boolean;
   instanceIds(): readonly string[];
@@ -509,6 +522,8 @@ interface InstanceInspectableState {
   readonly leds: Map<string, InspectableView3DLedHandle>;
   readonly meshes: Map<string, InspectableView3DMeshHandle>;
   readonly screens: Map<string, InspectableView3DScreenHandle>;
+  readonly touchSurfaces: Map<string, InspectableView3DTouchSurfaceHandle>;
+  readonly touchEmitters: Emitter<View3DTouchEvent>[];
 }
 
 /**
@@ -530,6 +545,8 @@ export function createInspectableView3DRenderScene(): InspectableView3DRenderSce
         leds: new Map(),
         meshes: new Map(),
         screens: new Map(),
+        touchSurfaces: new Map(),
+        touchEmitters: [],
       };
       instances.set(instanceId, state);
     }
@@ -770,6 +787,42 @@ export function createInspectableView3DRenderScene(): InspectableView3DRenderSce
         },
       };
     },
+    addTouchSurface(instanceId: string, surface: View3DTouchSurface): View3DTouchSurfaceHandle {
+      const state = ensureState(instanceId);
+      const emitter = new Emitter<View3DTouchEvent>();
+      state.touchEmitters.push(emitter);
+      const events: View3DTouchEvent[] = [];
+
+      const record: InspectableView3DTouchSurfaceHandle = {
+        id: surface.id,
+        definition: surface,
+        get events() {
+          return events.map((entry) => ({
+            phase: entry.phase,
+            u: entry.u,
+            v: entry.v,
+            localPointMm: [...entry.localPointMm] as const,
+            instancePointMm: [...entry.instancePointMm] as const,
+          }));
+        },
+        trigger(event: View3DTouchEvent) {
+          if (disposed) throw new Error('InspectableView3DRenderScene was disposed');
+          const snapshot: View3DTouchEvent = {
+            phase: event.phase,
+            u: Math.min(1, Math.max(0, event.u)),
+            v: Math.min(1, Math.max(0, event.v)),
+            localPointMm: [...event.localPointMm] as const,
+            instancePointMm: [...event.instancePointMm] as const,
+          };
+          events.push(snapshot);
+          emitter.fire(snapshot);
+        },
+      };
+      state.touchSurfaces.set(surface.id, record);
+      return {
+        onDidTouch: emitter.event,
+      };
+    },
     place(placement: View3DPlacement) {
       ensureState(placement.instanceId);
       placements.set(placement.instanceId, placement);
@@ -783,6 +836,8 @@ export function createInspectableView3DRenderScene(): InspectableView3DRenderSce
       if (state !== undefined) {
         for (const emitter of state.controlEmitters) emitter.dispose();
         state.controlEmitters.length = 0;
+        for (const emitter of state.touchEmitters) emitter.dispose();
+        state.touchEmitters.length = 0;
         instances.delete(instanceId);
       }
       placements.delete(instanceId);
@@ -803,6 +858,8 @@ export function createInspectableView3DRenderScene(): InspectableView3DRenderSce
       const leds = state?.leds ?? new Map<string, InspectableView3DLedHandle>();
       const meshes = state?.meshes ?? new Map<string, InspectableView3DMeshHandle>();
       const screens = state?.screens ?? new Map<string, InspectableView3DScreenHandle>();
+      const touchSurfaces =
+        state?.touchSurfaces ?? new Map<string, InspectableView3DTouchSurfaceHandle>();
 
       return {
         instanceId,
@@ -839,6 +896,14 @@ export function createInspectableView3DRenderScene(): InspectableView3DRenderSce
           return entry;
         },
         screens: () => [...screens.values()],
+        touchSurface(id: string) {
+          const entry = touchSurfaces.get(id);
+          if (entry === undefined) {
+            throw new Error(`Instance "${instanceId}" has no 3D touch surface "${id}"`);
+          }
+          return entry;
+        },
+        touchSurfaces: () => [...touchSurfaces.values()],
       };
     },
     dispose() {
@@ -847,6 +912,8 @@ export function createInspectableView3DRenderScene(): InspectableView3DRenderSce
       for (const state of instances.values()) {
         for (const emitter of state.controlEmitters) emitter.dispose();
         state.controlEmitters.length = 0;
+        for (const emitter of state.touchEmitters) emitter.dispose();
+        state.touchEmitters.length = 0;
       }
       instances.clear();
       placements.clear();

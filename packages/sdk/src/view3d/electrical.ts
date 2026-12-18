@@ -9,6 +9,7 @@ import type {
   View3DPlacement,
   View3DRenderScene,
   View3DScreenHandle,
+  View3DTouchSurfaceHandle,
 } from './types.js';
 
 export interface Scene3DElectricalPinState {
@@ -176,6 +177,13 @@ export const NOOP_SCREEN_HANDLE: View3DScreenHandle = {
 
 const NOOP_DISPOSABLE = { dispose() {} };
 const NONE_CONTROL_EVENT: View3DControlHandle['onDidChange'] = () => NOOP_DISPOSABLE;
+const NONE_TOUCH_EVENT: View3DTouchSurfaceHandle['onDidTouch'] = () => NOOP_DISPOSABLE;
+
+export function createHeadlessTouchSurfaceHandle(): View3DTouchSurfaceHandle {
+  return {
+    onDidTouch: NONE_TOUCH_EVENT,
+  };
+}
 
 export function createHeadlessControlHandle(control: View3DControl): View3DControlHandle {
   let value = control.defaultValue ?? 0;
@@ -212,6 +220,9 @@ export function createHeadlessView3DRenderScene(): HeadlessView3DRenderScene {
     },
     addScreen() {
       return NOOP_SCREEN_HANDLE;
+    },
+    addTouchSurface() {
+      return createHeadlessTouchSurfaceHandle();
     },
     place(placement) {
       placements.set(placement.instanceId, placement);

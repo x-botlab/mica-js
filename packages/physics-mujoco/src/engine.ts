@@ -7,6 +7,8 @@ import loadMujoco, {
 } from '@mujoco/mujoco';
 import type {
   ModelBeaconScan,
+  ModelBodyState,
+  ModelBodyStatePatch,
   ModelCameraFrame,
   ModelContactSample,
   ModelEncoderSample,
@@ -28,6 +30,8 @@ import {
 } from './sensor-noise.js';
 import { beginDrag, beginRighting } from './drag.js';
 import {
+  PHYSICS_BODY_FLAG_DISCONTINUOUS,
+  PHYSICS_BODY_FLAG_VISIBLE,
   PhysicsRuntimeError,
   type CompiledPhysicsScene,
   type PhysicsEngine,
@@ -46,9 +50,12 @@ import {
   micaPoseToMujoco,
   micaVectorToMujoco,
   mujocoPointToMica,
+  mujocoPoseToMica,
   mujocoQuatToMica,
   mujocoVectorToMica,
   wxyzToXyzw,
+  xyzwToWxyz,
+  type QuaternionXyzw,
 } from './coords.js';
 import {
   compileSceneToMjcf,
@@ -82,6 +89,8 @@ import {
   evaluateBeaconReceiverDebugLinks,
   evaluateMagneticSensor,
   evaluateScalarSensor,
+  conjugateQuat,
+  multiplyQuats,
   readAttachmentWorldMicaM,
   readGnssSample,
   rotateVecByXyzw,
@@ -96,6 +105,119 @@ import {
   type LiveScalarSensorEntry,
   type LiveScalarSource,
 } from './sensors.js';
+
+function composeScenePose(a: Scene3DPose, b: Scene3DPose): Scene3DPose {
+  const offset = rotateVecByXyzw(a.orientation, b.positionMm);
+  return {
+    positionMm: [
+      a.positionMm[0] + offset[0],
+      a.positionMm[1] + offset[1],
+      a.positionMm[2] + offset[2],
+    ],
+    orientation: multiplyQuats(a.orientation, b.orientation),
+  };
+}
+
+function invertScenePose(pose: Scene3DPose): Scene3DPose {
+  const qInv = conjugateQuat(pose.orientation);
+  const rotated = rotateVecByXyzw(qInv, pose.positionMm);
+  return {
+    positionMm: [-rotated[0], -rotated[1], -rotated[2]],
+    orientation: qInv,
+  };
+}
+
+function normalizeBodyQuat(q: readonly [number, number, number, number]): QuaternionXyzw {
+  const norm = Math.hypot(q[0], q[1], q[2], q[3]);
+  return [q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm];
+}
+
+function requireBodyStateVec3(
+  value: readonly [number, number, number],
+  label: string,
+  instanceId: string,
+): void {
+  if (
+    !Array.isArray(value) ||
+    value.length !== 3 ||
+    !Number.isFinite(value[0]) ||
+    !Number.isFinite(value[1]) ||
+    !Number.isFinite(value[2])
+  ) {
+    throw new PhysicsRuntimeError(
+      'physics/invalid-body-state',
+      `${label} on instance "${instanceId}" must have 3 finite numbers.`,
+      instanceId,
+    );
+  }
+}
+
+function validateBodyStatePatch(patch: ModelBodyStatePatch, instanceId: string): void {
+  if (patch === null || typeof patch !== 'object') {
+    throw new PhysicsRuntimeError(
+      'physics/invalid-body-state',
+      `Body state patch on instance "${instanceId}" must be an object.`,
+      instanceId,
+    );
+  }
+  if (patch.active !== undefined && typeof patch.active !== 'boolean') {
+    throw new PhysicsRuntimeError(
+      'physics/invalid-body-state',
+      `Body state patch "active" on instance "${instanceId}" must be a boolean.`,
+      instanceId,
+    );
+  }
+  if (patch.pose !== undefined) {
+    if (patch.pose === null || typeof patch.pose !== 'object') {
+      throw new PhysicsRuntimeError(
+        'physics/invalid-body-state',
+        `Body state patch "pose" on instance "${instanceId}" must be an object.`,
+        instanceId,
+      );
+    }
+    requireBodyStateVec3(patch.pose.positionMm, 'Body pose.positionMm', instanceId);
+    const q = patch.pose.orientation;
+    if (
+      !Array.isArray(q) ||
+      q.length !== 4 ||
+      !Number.isFinite(q[0]) ||
+      !Number.isFinite(q[1]) ||
+      !Number.isFinite(q[2]) ||
+      !Number.isFinite(q[3]) ||
+      Math.hypot(q[0], q[1], q[2], q[3]) <= 1e-12
+    ) {
+      throw new PhysicsRuntimeError(
+        'physics/invalid-body-state',
+        `Body pose.orientation on instance "${instanceId}" must be a non-zero finite quaternion.`,
+        instanceId,
+      );
+    }
+  }
+  if (patch.linearVelocityMmS !== undefined) {
+    requireBodyStateVec3(patch.linearVelocityMmS, 'Body linearVelocityMmS', instanceId);
+  }
+  if (patch.angularVelocityRadS !== undefined) {
+    requireBodyStateVec3(patch.angularVelocityRadS, 'Body angularVelocityRadS', instanceId);
+  }
+}
+
+interface ControllableBodyRuntime {
+  readonly instanceId: string;
+  readonly bodyId: string;
+  readonly bodyIdx: number;
+  readonly mjBodyId: number;
+  readonly qposAdr: number;
+  readonly dofAdr: number;
+  readonly geomIds: readonly number[];
+  readonly origContype: readonly number[];
+  readonly origConaffinity: readonly number[];
+  readonly origGroup: readonly number[];
+  readonly initiallyActive: boolean;
+  readonly initialLocalPose: Scene3DPose;
+  readonly instancePose: Scene3DPose;
+  readonly parkPosM: readonly [number, number, number];
+  lastLocalPose: Scene3DPose;
+}
 
 export interface MujocoPhysicsEngineOptions {
   /** Optional custom loader for `@mujoco/mujoco` (e.g. custom WASM URL/locateFile in browser workers). */
@@ -332,6 +454,55 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         bodyIndexMap.set(`${entry.instanceId}\u0000${entry.bodyId}`, index);
         bodyMjIdByIndex.push(mjId);
       });
+
+      const bodyActive = new Uint8Array(compiled.bodies.length).fill(1);
+      const bodyDiscontinuous = new Uint8Array(compiled.bodies.length);
+      const mjBodyActive = new Uint8Array(model.nbody).fill(1);
+      const isMjBodyActive = (mjBodyId: number) => mjBodyActive[mjBodyId] !== 0;
+
+      const geomsByMjBody = new Map<number, number[]>();
+      for (let g = 0; g < model.ngeom; g += 1) {
+        const bId = model.geom_bodyid[g] as number;
+        const list = geomsByMjBody.get(bId) ?? [];
+        list.push(g);
+        geomsByMjBody.set(bId, list);
+      }
+
+      const controllableMap = new Map<string, ControllableBodyRuntime>();
+      const controllableList: ControllableBodyRuntime[] = [];
+      compiled.bodies.forEach((entry, index) => {
+        if (!entry.controllable) return;
+        const mjBodyId = bodyMjIdByIndex[index]!;
+        const jntId = model.body_jntadr[mjBodyId] as number;
+        if (jntId < 0 || model.jnt_type[jntId] !== mj.mjtJoint.mjJNT_FREE.value) {
+          throw new PhysicsRuntimeError(
+            'physics/invalid-body-state',
+            `Controllable body "${entry.bodyId}" on instance "${entry.instanceId}" must be a free dynamic root body.`,
+            entry.instanceId,
+          );
+        }
+        const geomIds = geomsByMjBody.get(mjBodyId) ?? [];
+        const runtimeEntry: ControllableBodyRuntime = {
+          instanceId: entry.instanceId,
+          bodyId: entry.bodyId,
+          bodyIdx: index,
+          mjBodyId,
+          qposAdr: model.jnt_qposadr[jntId] as number,
+          dofAdr: model.jnt_dofadr[jntId] as number,
+          geomIds,
+          origContype: geomIds.map((g) => model.geom_contype[g] as number),
+          origConaffinity: geomIds.map((g) => model.geom_conaffinity[g] as number),
+          origGroup: geomIds.map((g) => model.geom_group[g] as number),
+          initiallyActive: entry.initiallyActive,
+          initialLocalPose: entry.initialLocalPose,
+          instancePose: entry.instancePose,
+          parkPosM: [-100 - controllableList.length * 2, -100, -100],
+          lastLocalPose: entry.initialLocalPose,
+        };
+        controllableMap.set(`${entry.instanceId}\u0000${entry.bodyId}`, runtimeEntry);
+        controllableList.push(runtimeEntry);
+      });
+      const hasControllableBodies = controllableList.length > 0;
 
       const bodyIdByMjName = new Map<string, number>();
       const requireId = (objType: number, name: string, kind: string): number => {
@@ -708,6 +879,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         let bestDist = maxRangeM;
         let bestPointJ: readonly [number, number, number] = [wxJ, wyJ, wzJ];
         for (const cand of entry.candidates) {
+          if (mjBodyActive[cand.mjBodyId] === 0) continue;
           if (attachedTargetBodyIds.has(cand.mjBodyId)) continue;
           const bodyGeoms = geomsByBodyId.get(cand.mjBodyId);
           let minDist: number;
@@ -905,8 +1077,6 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         : -1;
       const opt = model.opt;
       let lastTimestep = -1;
-      let drag: ReturnType<typeof beginDrag> | undefined;
-      let righting: { instanceId: string; step: ReturnType<typeof beginRighting> } | undefined;
       const cfBuffer: DoubleBuffer = new mj.DoubleBuffer(6);
       const rayGeomBuffer: IntBuffer = new mj.IntBuffer(1);
       const rayNormalBuffer: DoubleBuffer = new mj.DoubleBuffer(3);
@@ -916,7 +1086,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
           data,
           originJ,
           dirJ,
-          [1, 1, 1, 1, 1, 1],
+          [1, 1, 1, 1, 1, 0],
           true,
           rxBodyId,
           rayGeomBuffer,
@@ -985,6 +1155,244 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
         if (contactsDirty) refreshContacts();
       }
 
+      function detachWeldsTargetingBody(mjBodyId: number): void {
+        if (!attachedTargetBodyIds.has(mjBodyId)) return;
+        for (const entry of dynamicWeldMap.values()) {
+          if (entry.activeCandidate?.mjBodyId === mjBodyId) {
+            (data.eq_active as Uint8Array)[entry.activeCandidate.eqId] = 0;
+            entry.activeCandidate = undefined;
+            entry.pullingCandidate = undefined;
+          } else if (entry.pullingCandidate?.mjBodyId === mjBodyId) {
+            entry.pullingCandidate = undefined;
+          }
+        }
+        attachedTargetBodyIds.delete(mjBodyId);
+      }
+
+      function readEntryLocalPose(entry: ControllableBodyRuntime): Scene3DPose {
+        if (bodyActive[entry.bodyIdx] === 0) {
+          return entry.lastLocalPose;
+        }
+        const qp = data.qpos as Float64Array;
+        const p = entry.qposAdr;
+        const worldPose = mujocoPoseToMica({
+          positionM: [qp[p] ?? 0, qp[p + 1] ?? 0, qp[p + 2] ?? 0],
+          orientation: wxyzToXyzw([qp[p + 3] ?? 1, qp[p + 4] ?? 0, qp[p + 5] ?? 0, qp[p + 6] ?? 0]),
+        });
+        return composeScenePose(invertScenePose(entry.instancePose), worldPose);
+      }
+
+      function readEntryVelocities(
+        entry: ControllableBodyRuntime,
+        localPose: Scene3DPose,
+      ): {
+        readonly linearVelocityMmS: readonly [number, number, number];
+        readonly angularVelocityRadS: readonly [number, number, number];
+      } {
+        if (bodyActive[entry.bodyIdx] === 0) {
+          return {
+            linearVelocityMmS: [0, 0, 0],
+            angularVelocityRadS: [0, 0, 0],
+          };
+        }
+        const qv = data.qvel as Float64Array;
+        const d = entry.dofAdr;
+        const linWorldM = mujocoVectorToMica([qv[d] ?? 0, qv[d + 1] ?? 0, qv[d + 2] ?? 0]);
+        const linInstM = rotateVecByXyzw(conjugateQuat(entry.instancePose.orientation), linWorldM);
+        const angBodyLocalMica = mujocoVectorToMica([
+          qv[d + 3] ?? 0,
+          qv[d + 4] ?? 0,
+          qv[d + 5] ?? 0,
+        ]);
+        const angInst = rotateVecByXyzw(localPose.orientation, angBodyLocalMica);
+        return {
+          linearVelocityMmS: [linInstM[0] * 1000, linInstM[1] * 1000, linInstM[2] * 1000],
+          angularVelocityRadS: [angInst[0], angInst[1], angInst[2]],
+        };
+      }
+
+      function writeEntryLocalPose(entry: ControllableBodyRuntime, localPose: Scene3DPose): void {
+        const normalizedLocal: Scene3DPose = {
+          positionMm: [localPose.positionMm[0], localPose.positionMm[1], localPose.positionMm[2]],
+          orientation: normalizeBodyQuat(localPose.orientation),
+        };
+        entry.lastLocalPose = normalizedLocal;
+        const worldPose = composeScenePose(entry.instancePose, normalizedLocal);
+        const mjPose = micaPoseToMujoco(worldPose);
+        const [qw, qx, qy, qz] = xyzwToWxyz(mjPose.orientation);
+        const qp = data.qpos as Float64Array;
+        const p = entry.qposAdr;
+        qp[p] = mjPose.positionM[0];
+        qp[p + 1] = mjPose.positionM[1];
+        qp[p + 2] = mjPose.positionM[2];
+        qp[p + 3] = qw;
+        qp[p + 4] = qx;
+        qp[p + 5] = qy;
+        qp[p + 6] = qz;
+      }
+
+      function writeEntryLinearVelocity(
+        entry: ControllableBodyRuntime,
+        linearMmS: readonly [number, number, number],
+      ): void {
+        const linInstM: readonly [number, number, number] = [
+          linearMmS[0] / 1000,
+          linearMmS[1] / 1000,
+          linearMmS[2] / 1000,
+        ];
+        const linWorldM = rotateVecByXyzw(entry.instancePose.orientation, linInstM);
+        const linJ = micaVectorToMujoco(linWorldM);
+        const qv = data.qvel as Float64Array;
+        const d = entry.dofAdr;
+        qv[d] = linJ[0];
+        qv[d + 1] = linJ[1];
+        qv[d + 2] = linJ[2];
+      }
+
+      function writeEntryAngularVelocity(
+        entry: ControllableBodyRuntime,
+        localPose: Scene3DPose,
+        angularRadS: readonly [number, number, number],
+      ): void {
+        const angBodyLocalMica = rotateVecByXyzw(conjugateQuat(localPose.orientation), angularRadS);
+        const angJ = micaVectorToMujoco(angBodyLocalMica);
+        const qv = data.qvel as Float64Array;
+        const d = entry.dofAdr;
+        qv[d + 3] = angJ[0];
+        qv[d + 4] = angJ[1];
+        qv[d + 5] = angJ[2];
+      }
+
+      function pinEntryAtPark(entry: ControllableBodyRuntime): void {
+        const qp = data.qpos as Float64Array;
+        const qv = data.qvel as Float64Array;
+        const p = entry.qposAdr;
+        const d = entry.dofAdr;
+        qp[p] = entry.parkPosM[0];
+        qp[p + 1] = entry.parkPosM[1];
+        qp[p + 2] = entry.parkPosM[2];
+        qp[p + 3] = 1;
+        qp[p + 4] = 0;
+        qp[p + 5] = 0;
+        qp[p + 6] = 0;
+        for (let k = 0; k < 6; k += 1) qv[d + k] = 0;
+      }
+
+      function applyEntryInactive(entry: ControllableBodyRuntime, preserveLastPose: boolean): void {
+        if (preserveLastPose && bodyActive[entry.bodyIdx] === 1) {
+          entry.lastLocalPose = readEntryLocalPose(entry);
+        }
+        detachWeldsTargetingBody(entry.mjBodyId);
+        if (drag !== undefined && model.body_rootid[drag.picked] === entry.mjBodyId) {
+          drag = undefined;
+        }
+        if (
+          righting !== undefined &&
+          righting.instanceId === entry.instanceId &&
+          bodyIndexMap.get(`${entry.instanceId}\u0000${entry.bodyId}`) === entry.bodyIdx
+        ) {
+          // Cancel righting only if it targets this body's instance root
+          if (righting.mjRootId === entry.mjBodyId) {
+            righting = undefined;
+          }
+        }
+        for (let i = 0; i < entry.geomIds.length; i += 1) {
+          const g = entry.geomIds[i]!;
+          model.geom_contype[g] = 0;
+          model.geom_conaffinity[g] = 0;
+          model.geom_group[g] = 5;
+        }
+        if (model.body_gravcomp !== undefined) {
+          model.body_gravcomp[entry.mjBodyId] = 1;
+        }
+        bodyActive[entry.bodyIdx] = 0;
+        mjBodyActive[entry.mjBodyId] = 0;
+        pinEntryAtPark(entry);
+      }
+
+      function applyEntryActive(entry: ControllableBodyRuntime, patch: ModelBodyStatePatch): void {
+        const wasActive = bodyActive[entry.bodyIdx] === 1;
+        const prevPose = readEntryLocalPose(entry);
+        const prevVel = wasActive ? readEntryVelocities(entry, prevPose) : undefined;
+        if (wasActive && patch.pose !== undefined) {
+          detachWeldsTargetingBody(entry.mjBodyId);
+        }
+        if (!wasActive) {
+          for (let i = 0; i < entry.geomIds.length; i += 1) {
+            const g = entry.geomIds[i]!;
+            model.geom_contype[g] = entry.origContype[i]!;
+            model.geom_conaffinity[g] = entry.origConaffinity[i]!;
+            model.geom_group[g] = entry.origGroup[i]!;
+          }
+          if (model.body_gravcomp !== undefined) {
+            model.body_gravcomp[entry.mjBodyId] = 0;
+          }
+          bodyActive[entry.bodyIdx] = 1;
+          mjBodyActive[entry.mjBodyId] = 1;
+        }
+        const targetPose = patch.pose ?? prevPose;
+        if (patch.pose !== undefined || !wasActive) {
+          writeEntryLocalPose(entry, targetPose);
+          bodyDiscontinuous[entry.bodyIdx] = 1;
+        }
+        if (patch.linearVelocityMmS !== undefined) {
+          writeEntryLinearVelocity(entry, patch.linearVelocityMmS);
+        } else if (!wasActive) {
+          writeEntryLinearVelocity(entry, [0, 0, 0]);
+        }
+        if (patch.angularVelocityRadS !== undefined) {
+          writeEntryAngularVelocity(entry, targetPose, patch.angularVelocityRadS);
+        } else if (!wasActive) {
+          writeEntryAngularVelocity(entry, targetPose, [0, 0, 0]);
+        } else if (patch.pose !== undefined && prevVel !== undefined) {
+          writeEntryAngularVelocity(entry, targetPose, prevVel.angularVelocityRadS);
+        }
+      }
+
+      function initializeControllableBodies(): void {
+        if (!hasControllableBodies) return;
+        for (const entry of controllableList) {
+          entry.lastLocalPose = entry.initialLocalPose;
+          if (entry.initiallyActive) {
+            for (let i = 0; i < entry.geomIds.length; i += 1) {
+              const g = entry.geomIds[i]!;
+              model.geom_contype[g] = entry.origContype[i]!;
+              model.geom_conaffinity[g] = entry.origConaffinity[i]!;
+              model.geom_group[g] = entry.origGroup[i]!;
+            }
+            if (model.body_gravcomp !== undefined) {
+              model.body_gravcomp[entry.mjBodyId] = 0;
+            }
+            bodyActive[entry.bodyIdx] = 1;
+            mjBodyActive[entry.mjBodyId] = 1;
+            writeEntryLocalPose(entry, entry.initialLocalPose);
+            writeEntryLinearVelocity(entry, [0, 0, 0]);
+            writeEntryAngularVelocity(entry, entry.initialLocalPose, [0, 0, 0]);
+          } else {
+            applyEntryInactive(entry, false);
+          }
+        }
+        bodyDiscontinuous.fill(0);
+        mj.mj_forward(model, data);
+      }
+
+      function snapshotEntryState(entry: ControllableBodyRuntime): ModelBodyState {
+        const active = bodyActive[entry.bodyIdx] === 1;
+        const pose = readEntryLocalPose(entry);
+        const vel = readEntryVelocities(entry, pose);
+        return {
+          active,
+          pose,
+          linearVelocityMmS: vel.linearVelocityMmS,
+          angularVelocityRadS: vel.angularVelocityRadS,
+        };
+      }
+
+      let drag: ReturnType<typeof beginDrag> | undefined;
+      let righting:
+        | { instanceId: string; mjRootId: number; step: ReturnType<typeof beginRighting> }
+        | undefined;
+      initializeControllableBodies();
       refreshContacts();
 
       function requireAlive() {
@@ -1031,6 +1439,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             );
           }
           const mjBodyId = bodyMjIdByIndex[idx]!;
+          if (mjBodyActive[mjBodyId] === 0) return;
           if (wrench.upright) {
             const root = model.body_rootid[mjBodyId] as number;
             const joint = model.body_jntadr[root] as number;
@@ -1042,6 +1451,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             drag = undefined;
             righting = {
               instanceId: owner.instanceId,
+              mjRootId: root,
               step: beginRighting(
                 model,
                 data,
@@ -1128,7 +1538,22 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             applyDynamicWeldPullForces();
           }
           for (let i = 0; i < substeps; i += 1) {
+            if (hasControllableBodies) {
+              for (const entry of controllableList) {
+                if (bodyActive[entry.bodyIdx] === 0) pinEntryAtPark(entry);
+              }
+            }
             mj.mj_step(model, data);
+          }
+          if (hasControllableBodies) {
+            let pinnedAny = false;
+            for (const entry of controllableList) {
+              if (bodyActive[entry.bodyIdx] === 0) {
+                pinEntryAtPark(entry);
+                pinnedAny = true;
+              }
+            }
+            if (pinnedAny) mj.mj_forward(model, data);
           }
           (data.xfrc_applied as Float64Array).fill(0);
           if (righting) (data.qfrc_applied as Float64Array).fill(0);
@@ -1210,9 +1635,23 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
               bodyComs[cBase + 2] = comMm[2];
             }
           }
-          const frame = righting
-            ? { bodyPoses, rightingInstanceId: righting.instanceId }
-            : { bodyPoses };
+          let bodyFlags: Uint8Array | undefined;
+          if (hasControllableBodies) {
+            bodyFlags = new Uint8Array(count);
+            for (let i = 0; i < count; i += 1) {
+              let flag = bodyActive[i] !== 0 ? PHYSICS_BODY_FLAG_VISIBLE : 0;
+              if (bodyDiscontinuous[i] !== 0) {
+                flag |= PHYSICS_BODY_FLAG_DISCONTINUOUS;
+              }
+              bodyFlags[i] = flag;
+            }
+            bodyDiscontinuous.fill(0);
+          }
+          const frame = {
+            bodyPoses,
+            ...(bodyFlags === undefined ? {} : { bodyFlags }),
+            ...(righting ? { rightingInstanceId: righting.instanceId } : {}),
+          };
           if (bodyComs === undefined) return frame;
           ensureContacts();
           const contactForcesOut = new Float32Array(activeContacts.length * 7);
@@ -1252,6 +1691,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
                 xquat,
                 geomXpos,
                 geomXmat,
+                isMjBodyActive,
               );
               rayArraysOut.push({
                 instanceId,
@@ -1317,6 +1757,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
                 xquat,
                 beaconLosCheck,
                 beaconLinksOut,
+                isMjBodyActive,
               );
             }
           }
@@ -1374,6 +1815,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
                 false,
                 cameraSceneRuntime,
                 worldStepEpoch,
+                isMjBodyActive,
               );
               camerasOut.push({
                 instanceId: ref.instanceId,
@@ -1485,7 +1927,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             data,
             origin,
             [worldDirJ[0], worldDirJ[1], worldDirJ[2]],
-            [1, 1, 1, 1, 1, 1],
+            [1, 1, 1, 1, 1, 0],
             true,
             entry.bodyId,
             rayGeomBuffer,
@@ -1611,6 +2053,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             scene.config.earthMagneticFieldUt,
             data.xpos as Float64Array,
             data.xquat as Float64Array,
+            isMjBodyActive,
           );
         },
         readGnss(instanceId, gnssId): ModelGnssSample {
@@ -1634,7 +2077,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
                 data,
                 originJ,
                 dirJ,
-                [1, 1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 1, 0],
                 true,
                 excludeBodyId,
                 rayGeomBuffer,
@@ -1665,6 +2108,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             true,
             cameraSceneRuntime,
             worldStepEpoch,
+            isMjBodyActive,
           );
         },
         readRayArray(instanceId, arrayId): ModelRayArraySample {
@@ -1685,6 +2129,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             data.xquat as Float64Array,
             data.geom_xpos as Float64Array,
             data.geom_xmat as Float64Array,
+            isMjBodyActive,
           );
         },
         readForceTorque(instanceId, sensorId): ModelForceTorqueSample {
@@ -1774,6 +2219,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             scalarSourcesByChannel,
             data.xpos as Float64Array,
             data.xquat as Float64Array,
+            isMjBodyActive,
           );
         },
         readBeacon(instanceId, receiverId): ModelBeaconScan {
@@ -1792,7 +2238,51 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
             data.xpos as Float64Array,
             data.xquat as Float64Array,
             beaconLosCheck,
+            isMjBodyActive,
           );
+        },
+        setBodyState(instanceId, bodyId, patch): ModelBodyState {
+          requireAlive();
+          const entry = controllableMap.get(`${instanceId}\u0000${bodyId}`);
+          if (entry === undefined) {
+            throw new PhysicsRuntimeError(
+              'physics/unknown-handle',
+              `Unknown controllable body "${bodyId}" on instance "${instanceId}".`,
+              instanceId,
+            );
+          }
+          validateBodyStatePatch(patch, instanceId);
+          if (patch.active === false) {
+            applyEntryInactive(entry, true);
+          } else if (patch.active === true || bodyActive[entry.bodyIdx] === 1) {
+            applyEntryActive(entry, patch);
+          } else {
+            if (patch.pose !== undefined) {
+              entry.lastLocalPose = {
+                positionMm: [
+                  patch.pose.positionMm[0],
+                  patch.pose.positionMm[1],
+                  patch.pose.positionMm[2],
+                ],
+                orientation: normalizeBodyQuat(patch.pose.orientation),
+              };
+            }
+          }
+          mj.mj_forward(model, data);
+          contactsDirty = true;
+          return snapshotEntryState(entry);
+        },
+        readBodyState(instanceId, bodyId): ModelBodyState {
+          requireAlive();
+          const entry = controllableMap.get(`${instanceId}\u0000${bodyId}`);
+          if (entry === undefined) {
+            throw new PhysicsRuntimeError(
+              'physics/unknown-handle',
+              `Unknown controllable body "${bodyId}" on instance "${instanceId}".`,
+              instanceId,
+            );
+          }
+          return snapshotEntryState(entry);
         },
         reset() {
           requireAlive();
@@ -1811,6 +2301,7 @@ export function createMujocoPhysicsEngine(options?: MujocoPhysicsEngineOptions):
           (data.ctrl as Float64Array).fill(0);
           (data.xfrc_applied as Float64Array).fill(0);
           mj.mj_forward(model, data);
+          initializeControllableBodies();
           for (const entry of imuMap.values()) {
             entry.sampleNoise = createNormalSampler(
               hashSeed(baseSeed, entry.meta.instanceId, entry.meta.imuId),

@@ -139,4 +139,18 @@ describe('CBOR RFC 8949 + RFC 8746 codec', () => {
     expect(decoded.poses).toBeInstanceOf(Float32Array);
     expect(Array.from(decoded.poses)).toEqual([1.5, -2.25, 34]);
   });
+
+  it('round-trips PhysicsWorldPoseFrame with bodyPoses and bodyFlags Uint8Array', () => {
+    const poseFrame = {
+      bodyPoses: new Float32Array([0, 10, 0, 0, 0, 0, 1, 100, 20, -50, 0, 0, 0, 1]),
+      bodyFlags: new Uint8Array([1, 3]),
+      simTimeMs: 12.5,
+    };
+    const decoded = decodeCbor(encodeCbor(poseFrame)) as typeof poseFrame;
+    expect(decoded.bodyPoses).toBeInstanceOf(Float32Array);
+    expect(Array.from(decoded.bodyPoses)).toEqual(Array.from(poseFrame.bodyPoses));
+    expect(decoded.bodyFlags).toBeInstanceOf(Uint8Array);
+    expect(Array.from(decoded.bodyFlags)).toEqual([1, 3]);
+    expect(decoded.simTimeMs).toBe(12.5);
+  });
 });

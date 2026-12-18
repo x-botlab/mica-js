@@ -190,6 +190,7 @@ export function evaluateMagneticSensor(
   earthFieldUt: readonly [number, number, number],
   xpos: Float64Array,
   xquat: Float64Array,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): ModelMagneticFieldSample {
   const sensorWorld = readAttachmentWorldMicaM(xpos, xquat, sensor.mjBodyId, sensor.pose);
   let bxW = sensor.channel === 'dc' && sensor.includeEarthField ? earthFieldUt[0] : 0;
@@ -200,6 +201,9 @@ export function evaluateMagneticSensor(
   if (paths !== undefined) {
     for (const path of paths) {
       if (path.currentA === 0 || path.pointsM.length < 2) continue;
+      if (path.mjBodyId !== 0 && isBodyActive !== undefined && !isBodyActive(path.mjBodyId)) {
+        continue;
+      }
       const body = readBodyWorldMicaM(xpos, xquat, path.mjBodyId);
       const worldPts = path.pointsM.map((localPt) => {
         const rot = rotateVecByXyzw(body.quat, localPt);
@@ -224,6 +228,7 @@ export function evaluateMagneticSensor(
   const magnets = magnetsByChannel.get(sensor.channel);
   if (magnets !== undefined) {
     for (const magnet of magnets) {
+      if (isBodyActive !== undefined && !isBodyActive(magnet.mjBodyId)) continue;
       const magWorld = readAttachmentWorldMicaM(xpos, xquat, magnet.mjBodyId, magnet.pose);
       const momentW = rotateVecByXyzw(magWorld.quat, magnet.momentAm2);
       const b = evalDipoleUt(magWorld.posM, momentW, sensorWorld.posM);
@@ -409,12 +414,14 @@ export function evaluateScalarSensor(
   sourcesByChannel: ReadonlyMap<string, readonly LiveScalarSource[]>,
   xpos: Float64Array,
   xquat: Float64Array,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): ModelScalarFieldSample {
   const sensorWorld = readAttachmentWorldMicaM(xpos, xquat, sensor.mjBodyId, sensor.pose);
   let total = sensor.ambient;
   const sources = sourcesByChannel.get(sensor.channel);
   if (sources !== undefined) {
     for (const src of sources) {
+      if (isBodyActive !== undefined && !isBodyActive(src.mjBodyId)) continue;
       const srcWorld = readAttachmentWorldMicaM(xpos, xquat, src.mjBodyId, src.pose);
       const dxM = sensorWorld.posM[0] - srcWorld.posM[0];
       const dyM = sensorWorld.posM[1] - srcWorld.posM[1];
@@ -474,6 +481,7 @@ function visitBeaconCandidates(
   xpos: Float64Array,
   xquat: Float64Array,
   hasLineOfSight: BeaconLosCheck,
+  isBodyActive: ((mjBodyId: number) => boolean) | undefined,
   onCandidate: (info: {
     readonly beacon: LiveBeaconSource;
     readonly rxPosM: readonly [number, number, number];
@@ -495,6 +503,7 @@ function visitBeaconCandidates(
   if (candidates === undefined) return;
   for (const beacon of candidates) {
     if (beacon.instanceId === receiver.instanceId) continue;
+    if (isBodyActive !== undefined && !isBodyActive(beacon.mjBodyId)) continue;
     const bWorld = readAttachmentWorldMicaM(xpos, xquat, beacon.mjBodyId, beacon.pose);
     const dxM = bWorld.posM[0] - rxWorld.posM[0];
     const dyM = bWorld.posM[1] - rxWorld.posM[1];
@@ -534,6 +543,7 @@ export function evaluateBeaconReceiver(
   xpos: Float64Array,
   xquat: Float64Array,
   hasLineOfSight: BeaconLosCheck,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): ModelBeaconScan {
   const detections: ModelBeaconDetection[] = [];
   visitBeaconCandidates(
@@ -542,6 +552,7 @@ export function evaluateBeaconReceiver(
     xpos,
     xquat,
     hasLineOfSight,
+    isBodyActive,
     ({ beacon, invRxQuat, dxM, dyM, dzM, distM, lineOfSight }) => {
       const distMm = distM * 1000;
       const localDelta = rotateVecByXyzw(invRxQuat, [dxM, dyM, dzM]);
@@ -584,6 +595,7 @@ export function evaluateBeaconReceiverDebugLinks(
   xquat: Float64Array,
   hasLineOfSight: BeaconLosCheck,
   out: PhysicsSensorDebugBeaconLink[],
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): void {
   visitBeaconCandidates(
     receiver,
@@ -591,6 +603,7 @@ export function evaluateBeaconReceiverDebugLinks(
     xpos,
     xquat,
     hasLineOfSight,
+    isBodyActive,
     ({ beacon, rxPosM, bPosM, distM, lineOfSight }) => {
       out.push({
         receiverInstanceId,

@@ -7,6 +7,7 @@ import {
   MeshStandardMaterial,
   NearestFilter,
   Quaternion,
+  Raycaster,
   RGBAFormat,
   Sprite,
   SRGBColorSpace,
@@ -14,7 +15,11 @@ import {
 } from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import type { View3DPlacement } from '@mica-js/sdk/view3d';
+import {
+  PHYSICS_BODY_FLAG_DISCONTINUOUS,
+  PHYSICS_BODY_FLAG_VISIBLE,
+  type View3DPlacement,
+} from '@mica-js/sdk/view3d';
 import { RenderScene } from './render-scene';
 
 const IDENTITY = [0, 0, 0, 1] as const;
@@ -895,6 +900,179 @@ describe('RenderScene screens', () => {
       expect((lcdNode.material as MeshStandardMaterial).emissiveIntensity).toBe(0);
     } finally {
       parseSpy.mockRestore();
+      scene.dispose();
+    }
+  });
+
+  it('hides initiallyActive=false bodies, toggles visibility via bodyFlags, and excludes hidden/touch meshes from bounds and ray picks', () => {
+    const scene = new RenderScene(vi.fn());
+    try {
+      scene.addTouchSurface('inst', {
+        id: 'pad',
+        body: 'board',
+        pose: { positionMm: [0, 5.1, 0], orientation: [-Math.SQRT1_2, 0, 0, Math.SQRT1_2] },
+        sizeMm: [100, 100],
+      });
+      scene.place(
+        makePlacement('inst', {
+          pose: { positionMm: [0, 0, 0], orientation: IDENTITY },
+          bodies: [
+            { id: 'board', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+            {
+              id: 'stone',
+              kind: 'dynamic',
+              pose: { positionMm: [200, 0, 0], orientation: IDENTITY },
+              massKg: 0.1,
+              initiallyActive: false,
+            },
+          ],
+        }),
+      );
+      scene
+        .frame('inst', 'board')!
+        .add(new Mesh(new BoxGeometry(10, 10, 10), new MeshBasicMaterial()));
+      scene
+        .frame('inst', 'stone')!
+        .add(new Mesh(new BoxGeometry(20, 20, 20), new MeshBasicMaterial()));
+
+      expect(scene.frame('inst', 'board')!.visible).toBe(true);
+      expect(scene.frame('inst', 'stone')!.visible).toBe(false);
+
+      // Bounding box and OBBs only include visible board ([-5..5]) and exclude hidden stone ([190..210]) and 100x100 touch surface
+      const box = scene.instanceBoundingBox('inst');
+      expect(box.min.x).toBeCloseTo(-5, 4);
+      expect(box.max.x).toBeCloseTo(5, 4);
+      expect(scene.instancePartObbs('inst')).toHaveLength(1);
+
+      // Apply pose frame making stone visible
+      scene.applyBodyPoses(
+        {
+          bodyPoses: new Float32Array([0, 0, 0, ...IDENTITY, 40, 0, 0, ...IDENTITY]),
+          bodyFlags: new Uint8Array([
+            PHYSICS_BODY_FLAG_VISIBLE,
+            PHYSICS_BODY_FLAG_VISIBLE | PHYSICS_BODY_FLAG_DISCONTINUOUS,
+          ]),
+        },
+        [
+          { instanceId: 'inst', bodyId: 'board' },
+          { instanceId: 'inst', bodyId: 'stone' },
+        ],
+      );
+      expect(scene.frame('inst', 'stone')!.visible).toBe(true);
+      const boxWithStone = scene.instanceBoundingBox('inst');
+      expect(boxWithStone.max.x).toBeCloseTo(50, 4);
+      expect(scene.instancePartObbs('inst')).toHaveLength(2);
+
+      // Hide stone again via bodyFlags
+      scene.applyBodyPoses(
+        {
+          bodyPoses: new Float32Array([0, 0, 0, ...IDENTITY, 40, 0, 0, ...IDENTITY]),
+          bodyFlags: new Uint8Array([PHYSICS_BODY_FLAG_VISIBLE, 0]),
+        },
+        [
+          { instanceId: 'inst', bodyId: 'board' },
+          { instanceId: 'inst', bodyId: 'stone' },
+        ],
+      );
+      expect(scene.frame('inst', 'stone')!.visible).toBe(false);
+    } finally {
+      scene.dispose();
+    }
+  });
+
+  it('picks and projects View3DTouchSurface with screen-aligned UV, occlusion tolerance, backface rejection, and drag clamping', () => {
+    const scene = new RenderScene(vi.fn());
+    try {
+      const received: Array<{
+        phase: string;
+        u: number;
+        v: number;
+        localPointMm: readonly number[];
+        instancePointMm: readonly number[];
+      }> = [];
+      const handle = scene.addTouchSurface('inst', {
+        id: 'touch',
+        body: 'panel',
+        pose: { positionMm: [10, 0, 5], orientation: IDENTITY },
+        sizeMm: [40, 20],
+        trackMove: true,
+      });
+      handle.onDidTouch((e) => received.push(e));
+
+      scene.place(
+        makePlacement('inst', {
+          pose: { positionMm: [100, 0, 0], orientation: IDENTITY },
+          bodies: [
+            {
+              id: 'panel',
+              kind: 'dynamic',
+              pose: { positionMm: [0, 20, 0], orientation: IDENTITY },
+              massKg: 1,
+            },
+          ],
+        }),
+      );
+      // Coplanar visual board behind touch (front face at z = 5.2 mm, within 0.5 mm tolerance? Wait:
+      // touch plane is at z = 5 mm, occluder center z = 5.2 - halfDepth 0.1 -> front face at 5.3? Let's place visual board behind at z = 4.9 -> front at z = 5.2 (0.2 mm in front of touch plane!).
+      const panelVisual = new Mesh(new BoxGeometry(40, 20, 0.4), new MeshBasicMaterial());
+      panelVisual.position.set(10, 0, 5.0); // front face at z = 5.2 mm (0.2 mm closer than touch plane at z = 5.0 mm -> within 0.5 mm tolerance!)
+      scene.frame('inst', 'panel')!.add(panelVisual);
+
+      const raycaster = new Raycaster();
+      // Top-left corner of touch plane in world:
+      // instance [100,0,0] + panel [0,20,0] + touch [10,0,5] = [110, 20, 5], top-left = (-20, +10, 0) => [90, 30, 5]
+      // Wait move inside by 1 mm -> [91, 29, 5] => u = 1/40 = 0.025, v = 1/20 = 0.05
+      raycaster.set(new Vector3(91, 29, 50), new Vector3(0, 0, -1));
+      const hitTopLeft = scene.pickTouchSurface(raycaster);
+      expect(hitTopLeft).toBeDefined();
+      expect(hitTopLeft!.coords.u).toBeCloseTo(0.025, 3);
+      expect(hitTopLeft!.coords.v).toBeCloseTo(0.05, 3);
+      expect(hitTopLeft!.coords.localPointMm[0]).toBeCloseTo(-19, 2);
+      expect(hitTopLeft!.coords.localPointMm[1]).toBeCloseTo(9, 2);
+      expect(hitTopLeft!.coords.localPointMm[2]).toBeCloseTo(0, 4);
+      expect(hitTopLeft!.coords.instancePointMm[0]).toBeCloseTo(-9, 2);
+      expect(hitTopLeft!.coords.instancePointMm[1]).toBeCloseTo(29, 2);
+      expect(hitTopLeft!.coords.instancePointMm[2]).toBeCloseTo(5, 2);
+
+      // Backface ray (+Z from behind) must miss (FrontSide)
+      raycaster.set(new Vector3(110, 20, -20), new Vector3(0, 0, 1));
+      expect(scene.pickTouchSurface(raycaster)).toBeUndefined();
+
+      // Add a blocker 2 mm in front of the touch plane (front face at z = 8 mm > 0.5 mm in front of z = 5 mm) -> occluded!
+      const blocker = new Mesh(new BoxGeometry(10, 10, 2), new MeshBasicMaterial());
+      blocker.position.set(10, 0, 7);
+      scene.frame('inst', 'panel')!.add(blocker);
+      raycaster.set(new Vector3(110, 20, 50), new Vector3(0, 0, -1));
+      expect(scene.pickTouchSurface(raycaster)).toBeUndefined();
+
+      // Moving ray far outside touch bounds clamps cleanly via projectTouchSurface
+      raycaster.set(new Vector3(200, -100, 50), new Vector3(0, 0, -1));
+      const clamped = scene.projectTouchSurface(hitTopLeft!.surface, raycaster);
+      expect(clamped).toBeDefined();
+      expect(clamped!.u).toBe(1);
+      expect(clamped!.v).toBe(1);
+      expect(clamped!.localPointMm).toEqual([20, -10, 0]);
+      expect(clamped!.instancePointMm[0]).toBeCloseTo(30, 3);
+      expect(clamped!.instancePointMm[1]).toBeCloseTo(10, 3);
+      expect(clamped!.instancePointMm[2]).toBeCloseTo(5, 3);
+
+      // If parent body is hidden via bodyFlags, pickTouchSurface and projectTouchSurface return undefined
+      scene.applyBodyPoses(
+        {
+          bodyPoses: new Float32Array([100, 20, 0, ...IDENTITY]),
+          bodyFlags: new Uint8Array([0]),
+        },
+        [{ instanceId: 'inst', bodyId: 'panel' }],
+      );
+      raycaster.set(new Vector3(91, 29, 50), new Vector3(0, 0, -1));
+      expect(scene.pickTouchSurface(raycaster)).toBeUndefined();
+      expect(scene.projectTouchSurface(hitTopLeft!.surface, raycaster)).toBeUndefined();
+
+      // Emitter check
+      hitTopLeft!.surface.emit({ phase: 'down', ...hitTopLeft!.coords });
+      expect(received).toHaveLength(1);
+      expect(received[0]!.phase).toBe('down');
+    } finally {
       scene.dispose();
     }
   });

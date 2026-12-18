@@ -1228,4 +1228,170 @@ device AngleSensor() {
     await expect(run('bad-eq-same')).rejects.toThrow('distinct bodies');
     await expect(run('bad-stiffness')).rejects.toThrow('stiffness');
   });
+
+  it('validates controllable pool bodies, touch surfaces, and ModelPhysicsBridge body state isolation', async () => {
+    const devId = 'test:pool-and-touch';
+    const { registry, dependencies } = buildRegistry({
+      [devId]: {
+        manifest: {
+          publisher: 'test',
+          name: 'pool-and-touch',
+          version: '1.0.0',
+          engines: { mica: '^1.0.0' },
+          displayName: 'Pool & Touch',
+          properties: {
+            mode: { type: 'string', default: 'valid' },
+          },
+          entries: {
+            view3d: 'view3d.js',
+          },
+        },
+        files: {
+          'view3d.js': `export function create(ctx) {
+            const idPose = { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] };
+            const mode = ctx.props.mode;
+            if (mode === 'valid') {
+              ctx.addBody({ id: 'board', kind: 'fixed', pose: idPose });
+              ctx.addBody({ id: 'stone_pool', kind: 'dynamic', pose: [0, 10, 0].length ? { positionMm: [0, 10, 0], orientation: [0, 0, 0, 1] } : idPose, massKg: 0.01, initiallyActive: false });
+              ctx.addBody({ id: 'stone_ctrl', kind: 'dynamic', pose: idPose, massKg: 0.01, controllable: true });
+              ctx.addBody({ id: 'stone_plain', kind: 'dynamic', pose: idPose, massKg: 0.01 });
+              ctx.addBody({ id: 'child_dyn', kind: 'dynamic', pose: idPose, massKg: 0.01 });
+              ctx.addJoint({ id: 'j1', parentBody: 'board', childBody: 'child_dyn', kind: 'hinge', localPose: idPose });
+              ctx.addTouchSurface({ id: 'grid', body: 'board', pose: { positionMm: [0, 5, 0], orientation: [0, 0, 0, 1] }, sizeMm: [200, 200], trackMove: false });
+            } else if (mode === 'bad-fixed-ctrl') {
+              ctx.addBody({ id: 'board', kind: 'fixed', pose: idPose, controllable: true });
+            } else if (mode === 'bad-inactive-no-ctrl') {
+              ctx.addBody({ id: 'stone', kind: 'dynamic', pose: idPose, massKg: 0.01, initiallyActive: false, controllable: false });
+            } else if (mode === 'bad-joint-child-ctrl') {
+              ctx.addBody({ id: 'board', kind: 'fixed', pose: idPose });
+              ctx.addBody({ id: 'child', kind: 'dynamic', pose: idPose, massKg: 0.01, initiallyActive: false });
+              ctx.addJoint({ id: 'j', parentBody: 'board', childBody: 'child', kind: 'hinge', localPose: idPose });
+            } else if (mode === 'bad-touch-missing-size') {
+              ctx.addTouchSurface({ id: 's', pose: idPose });
+            } else if (mode === 'bad-touch-zero-size') {
+              ctx.addTouchSurface({ id: 's', pose: idPose, sizeMm: [0, 10] });
+            }
+            return {};
+          }`,
+        },
+      },
+    });
+
+    const run = async (mode: string, mounted = false) => {
+      const session = await createView3DSession({
+        document: {
+          version: 2,
+          dependencies,
+          instances: [
+            ...(mounted
+              ? [
+                  {
+                    id: MOTOR_ID,
+                    device: devId,
+                    pose: { positionMm: [0, 0, 0] as const, orientation: IDENTITY },
+                    properties: { mode: 'valid' },
+                  },
+                ]
+              : []),
+            {
+              id: SENSOR_ID,
+              device: devId,
+              ...(mounted
+                ? {}
+                : { pose: { positionMm: [0, 0, 0] as const, orientation: IDENTITY } }),
+              properties: { mode },
+            },
+          ],
+          mounts: mounted
+            ? [
+                {
+                  child: SENSOR_ID,
+                  parent: { instance: MOTOR_ID },
+                  localPose: { positionMm: [0, 0, 0] as const, orientation: IDENTITY },
+                },
+              ]
+            : [],
+          connections: [],
+        },
+        registry,
+        loadModule: loadJs,
+        createRenderScene: createHeadlessView3DRenderScene,
+      });
+      const placement = session.placements.get(SENSOR_ID)!;
+      session.dispose();
+      return placement;
+    };
+
+    const valid = await run('valid');
+    expect(valid.touchSurfaces).toHaveLength(1);
+    expect(valid.touchSurfaces?.[0]?.id).toBe('grid');
+
+    await expect(run('bad-fixed-ctrl')).rejects.toThrow('physics/invalid-body-state');
+    await expect(run('bad-inactive-no-ctrl')).rejects.toThrow('physics/invalid-body-state');
+    await expect(run('bad-joint-child-ctrl')).rejects.toThrow('physics/invalid-body-state');
+    await expect(run('valid', true)).rejects.toThrow('physics/invalid-body-state');
+    await expect(run('bad-touch-missing-size')).rejects.toThrow(
+      'requires node or both pose and sizeMm',
+    );
+    await expect(run('bad-touch-zero-size')).rejects.toThrow('sizeMm');
+
+    let lastSet: unknown;
+    const fakeWorld: PhysicsWorld = {
+      bodyCount: 0,
+      bodyIndex: () => undefined,
+      setActuator() {},
+      applyExternalWrench() {},
+      readImu: () => ({ accelMmS2: [0, 0, 0], gyroRadS: [0, 0, 0], orientation: IDENTITY }),
+      readEncoder: () => ({ position: 0, velocity: 0, effort: 0 }),
+      readSampleRay: () => ({ hit: false, distanceMm: 0, normal: [0, 0, 0] }),
+      readContact: () => ({ inContact: false, normalForceN: 0 }),
+      setBodyState(_inst, _body, patch) {
+        lastSet = patch;
+        return {
+          active: patch.active ?? true,
+          pose: patch.pose ?? { positionMm: [0, 10, 0], orientation: IDENTITY },
+          linearVelocityMmS: patch.linearVelocityMmS ?? [0, 0, 0],
+          angularVelocityRadS: patch.angularVelocityRadS ?? [0, 0, 0],
+        };
+      },
+      readBodyState: () => ({
+        active: false,
+        pose: { positionMm: [0, 10, 0], orientation: IDENTITY },
+        linearVelocityMmS: [0, 0, 0],
+        angularVelocityRadS: [0, 0, 0],
+      }),
+      step() {},
+      snapshotPoses: () => ({ bodyPoses: new Float32Array(0) }),
+      reset() {},
+      dispose() {},
+    };
+    const bridge = createInstancePhysicsBridge(fakeWorld, SENSOR_ID, valid);
+    expect(
+      bridge.setBodyState('stone_pool', {
+        active: true,
+        pose: { positionMm: [10, 20, 30], orientation: IDENTITY },
+      }),
+    ).toEqual({
+      active: true,
+      pose: { positionMm: [10, 20, 30], orientation: IDENTITY },
+      linearVelocityMmS: [0, 0, 0],
+      angularVelocityRadS: [0, 0, 0],
+    });
+    expect(lastSet).toBeDefined();
+    expect(bridge.readBodyState('stone_ctrl').active).toBe(false);
+    expect(() => bridge.setBodyState('stone_plain', { active: false })).toThrow(
+      'no registered controllable body',
+    );
+    expect(() => bridge.readBodyState('board')).toThrow('no registered controllable body');
+    expect(() =>
+      bridge.setBodyState('stone_pool', {
+        pose: { positionMm: [Number.NaN, 0, 0], orientation: IDENTITY },
+      }),
+    ).toThrow('Body pose.positionMm');
+    expect(() =>
+      bridge.setBodyState('stone_pool', {
+        pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 0] },
+      }),
+    ).toThrow('Body pose.orientation');
+  });
 });

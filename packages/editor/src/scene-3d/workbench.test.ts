@@ -2044,4 +2044,106 @@ describe('Scene3DWorkbench regression suite', () => {
     expect(hiddenBottomHtml).not.toContain('mica-scene3d-stats');
     expect(hiddenBottomHtml).toContain('mica-scene3d-camera');
   });
+
+  it('replaces document via scene3d.replaceDocument with undo/redo, selection pruning, and readOnly guard', async () => {
+    const chassis = await makeView3DPackage('demo:chassis', { withDeckBody: true });
+    const registry: DeviceRegistry = {
+      async open(requested) {
+        if (requested.id === chassis.lock.id && requested.integrity === chassis.lock.integrity) {
+          return {
+            lock: chassis.lock,
+            files: Object.fromEntries(
+              await Promise.all(
+                Object.entries(chassis.files).map(async ([p, bytes]) => [
+                  p,
+                  { size: bytes.length, integrity: await sha256(new TextDecoder().decode(bytes)) },
+                ]),
+              ),
+            ) as PackageFiles['files'],
+            async read(p) {
+              return Uint8Array.from(chassis.files[p]!);
+            },
+          };
+        }
+        throw new Error(`Unknown package ${requested.id}`);
+      },
+    };
+    const initialDoc: Scene3DDocument = {
+      version: 2,
+      dependencies: {
+        [chassis.lock.id]: { version: chassis.lock.version, integrity: chassis.lock.integrity },
+      },
+      instances: [{ id: CHASSIS_ID, device: chassis.lock.id, pose: IDENTITY }],
+      mounts: [],
+      connections: [],
+    };
+    const { host } = createHostElement();
+    const audioWorklet = createFakeAudioWorklet();
+    const wb = await createScene3DWorkbench(host, {
+      document: initialDoc,
+      registry,
+      loadModule: async (source) =>
+        import(
+          `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+        ) as Promise<View3DModule>,
+      audio: {
+        context: new FakeAudioContext() as unknown as AudioContext,
+        getAudioWorklet: audioWorklet.getAudioWorklet,
+      },
+    });
+    cleanups.push(() => {
+      wb.dispose();
+      audioWorklet.dispose();
+    });
+
+    const contentChanges: Scene3DDocument[] = [];
+    const sub = wb.onDidChangeContent((doc) => contentChanges.push(doc));
+    cleanups.push(() => sub.dispose());
+
+    wb.setSelection([CHASSIS_ID]);
+    expect(wb.getSelection()).toEqual([CHASSIS_ID]);
+
+    const secondId = '33333333-3333-4333-8333-333333333333';
+    const nextDoc: Scene3DDocument = {
+      ...initialDoc,
+      instances: [{ id: secondId, device: chassis.lock.id, name: 'Replaced', pose: IDENTITY }],
+    };
+
+    await wb.executeCommand('scene3d.replaceDocument', { document: nextDoc });
+    expect(wb.getDocument().instances.map((i) => i.id)).toEqual([secondId]);
+    expect(wb.getSelection()).toEqual([]);
+    expect(contentChanges).toHaveLength(1);
+    expect(wb.getState().canUndo).toBe(true);
+
+    await wb.undo();
+    expect(wb.getDocument().instances.map((i) => i.id)).toEqual([CHASSIS_ID]);
+    expect(wb.getState().canRedo).toBe(true);
+
+    await wb.redo();
+    expect(wb.getDocument().instances.map((i) => i.id)).toEqual([secondId]);
+
+    const roHost = createHostElement().host;
+    const roWorklet = createFakeAudioWorklet();
+    const roWb = await createScene3DWorkbench(roHost, {
+      document: initialDoc,
+      readOnly: true,
+      registry,
+      loadModule: async (source) =>
+        import(
+          `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+        ) as Promise<View3DModule>,
+      audio: {
+        context: new FakeAudioContext() as unknown as AudioContext,
+        getAudioWorklet: roWorklet.getAudioWorklet,
+      },
+    });
+    cleanups.push(() => {
+      roWb.dispose();
+      roWorklet.dispose();
+    });
+
+    await expect(
+      roWb.executeCommand('scene3d.replaceDocument', { document: nextDoc }),
+    ).rejects.toThrow();
+  });
 });

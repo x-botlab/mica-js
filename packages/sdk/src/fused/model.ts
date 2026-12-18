@@ -9,6 +9,7 @@ import type { TimePs } from '@mica-js/core';
 import type { Disposable, Event } from '@mica-js/core/lifecycle';
 import type { DeviceIR } from '@mica-js/device-model';
 import type { Value, ValueType } from '@mica-js/document/fused';
+import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import type { ModelDebugTarget } from './debug.js';
 
 /** Declared method map of one model instance. */
@@ -147,6 +148,22 @@ export interface ModelBeaconScan {
   readonly detections: readonly ModelBeaconDetection[];
 }
 
+/** Patch applied to a controllable free dynamic root body in instance-local coordinates (RFC 0038). */
+export interface ModelBodyStatePatch {
+  readonly active?: boolean;
+  readonly pose?: Scene3DPose;
+  readonly linearVelocityMmS?: readonly [number, number, number];
+  readonly angularVelocityRadS?: readonly [number, number, number];
+}
+
+/** Snapshot of a controllable free dynamic root body in instance-local coordinates (RFC 0038). */
+export interface ModelBodyState {
+  readonly active: boolean;
+  readonly pose: Scene3DPose;
+  readonly linearVelocityMmS: readonly [number, number, number];
+  readonly angularVelocityRadS: readonly [number, number, number];
+}
+
 /**
  * Same-thread synchronous physics bridge injected into `ModelContext.physics` during 3D
  * co-simulation (RFC 0032). Undefined in 2D and pure-circuit headless sessions.
@@ -166,6 +183,8 @@ export interface ModelPhysicsBridge {
   readWeld(weldId: string): ModelWeldState;
   readScalarField(sensorId: string): ModelScalarFieldSample;
   readBeacon(receiverId: string): ModelBeaconScan;
+  setBodyState(bodyId: string, patch: ModelBodyStatePatch): ModelBodyState;
+  readBodyState(bodyId: string): ModelBodyState;
 }
 
 /** Configuration passed by a networked device model when opening an Ethernet II port. */

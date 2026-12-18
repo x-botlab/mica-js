@@ -4,15 +4,18 @@ import type {
   Scene3DElectricalPinState,
   Scene3DElectricalSnapshot,
 } from './electrical.js';
-import type {
-  PhysicsSensorDebugBeaconLink,
-  PhysicsSensorDebugForceTorque,
-  PhysicsSensorDebugRayArray,
-  PhysicsSensorDebugSnapshot,
-  PhysicsSensorDebugWeld,
-  PhysicsWorldPoseFrame,
-  Scene3DBodyRef,
+import {
+  PHYSICS_BODY_FLAG_DISCONTINUOUS,
+  PHYSICS_BODY_FLAG_VISIBLE,
+  type PhysicsSensorDebugBeaconLink,
+  type PhysicsSensorDebugForceTorque,
+  type PhysicsSensorDebugRayArray,
+  type PhysicsSensorDebugSnapshot,
+  type PhysicsSensorDebugWeld,
+  type PhysicsWorldPoseFrame,
+  type Scene3DBodyRef,
 } from './physics.js';
+import type { View3DTouchPhase } from './types.js';
 
 export type Scene3DReplayMarkerKind = 'wrench' | 'fault' | 'invariant' | 'event';
 
@@ -39,6 +42,17 @@ export type Scene3DReplayStimulus =
       readonly instanceId: string;
       readonly controlId: string;
       readonly value: number;
+    }
+  | {
+      readonly timeMs: number;
+      readonly kind: 'touch';
+      readonly instanceId: string;
+      readonly surfaceId: string;
+      readonly phase: View3DTouchPhase;
+      readonly u: number;
+      readonly v: number;
+      readonly localPointMm: readonly [number, number, number];
+      readonly instancePointMm: readonly [number, number, number];
     };
 
 export interface Scene3DReplayMeta {
@@ -58,6 +72,7 @@ export interface Scene3DReplayRecipe {
 export interface Scene3DReplayFrame {
   readonly simTimeMs: number;
   readonly bodyPoses: readonly number[];
+  readonly bodyFlags?: readonly number[];
   readonly bodyComs?: readonly number[];
   readonly contactForces?: readonly number[];
 }
@@ -233,7 +248,29 @@ function validateStimulus(raw: unknown, pointer: string): Scene3DReplayStimulus 
       value: asFiniteNumber(obj.value, `${pointer}.value`),
     };
   }
-  failReplay(`${pointer}.kind must be "wrench" or "control"`);
+  if (obj.kind === 'touch') {
+    const phase = obj.phase;
+    if (phase !== 'down' && phase !== 'move' && phase !== 'up' && phase !== 'cancel') {
+      failReplay(`${pointer}.phase must be "down", "move", "up", or "cancel"`);
+    }
+    const u = asFiniteNumber(obj.u, `${pointer}.u`);
+    const v = asFiniteNumber(obj.v, `${pointer}.v`);
+    if (u < 0 || u > 1 || v < 0 || v > 1) {
+      failReplay(`${pointer}.u and .v must be in [0, 1]`);
+    }
+    return {
+      timeMs,
+      kind: 'touch',
+      instanceId: asNonEmptyString(obj.instanceId, `${pointer}.instanceId`),
+      surfaceId: asNonEmptyString(obj.surfaceId, `${pointer}.surfaceId`),
+      phase,
+      u,
+      v,
+      localPointMm: asVec3(obj.localPointMm, `${pointer}.localPointMm`),
+      instancePointMm: asVec3(obj.instancePointMm, `${pointer}.instancePointMm`),
+    };
+  }
+  failReplay(`${pointer}.kind must be "wrench", "control", or "touch"`);
 }
 
 function validateElectricalSnapshot(raw: unknown, pointer: string): Scene3DElectricalSnapshot {
@@ -453,6 +490,15 @@ export function parseScene3DReplayBundle(input: unknown): Scene3DReplayBundle {
     }
     lastSimTimeMs = simTimeMs;
     const bodyPoses = asNumberArray(obj.bodyPoses, `${ptr}.bodyPoses`, bodyCount * 7);
+    let bodyFlags: readonly number[] | undefined;
+    if (obj.bodyFlags !== undefined) {
+      bodyFlags = asNumberArray(obj.bodyFlags, `${ptr}.bodyFlags`, bodyCount).map((flag, fIdx) => {
+        if (!Number.isInteger(flag) || flag < 0 || flag > 255) {
+          failReplay(`${ptr}.bodyFlags[${fIdx}] must be an integer in [0, 255]`);
+        }
+        return flag;
+      });
+    }
     const bodyComs =
       obj.bodyComs === undefined
         ? undefined
@@ -467,6 +513,7 @@ export function parseScene3DReplayBundle(input: unknown): Scene3DReplayBundle {
     return {
       simTimeMs,
       bodyPoses,
+      ...(bodyFlags === undefined ? {} : { bodyFlags }),
       ...(bodyComs === undefined ? {} : { bodyComs }),
       ...(contactForces === undefined ? {} : { contactForces }),
     };
@@ -744,6 +791,7 @@ export function interpolateReplayPoseFrame(
     bodyPoses.set(frameA.bodyPoses);
     return {
       bodyPoses,
+      ...(frameA.bodyFlags === undefined ? {} : { bodyFlags: Uint8Array.from(frameA.bodyFlags) }),
       simTimeMs: clamped,
       ...(frameA.bodyComs === undefined ? {} : { bodyComs: Float32Array.from(frameA.bodyComs) }),
       ...(frameA.contactForces === undefined
@@ -753,8 +801,34 @@ export function interpolateReplayPoseFrame(
   }
 
   const alpha = (clamped - frameA.simTimeMs) / (frameB.simTimeMs - frameA.simTimeMs);
+  const hasFlags = frameA.bodyFlags !== undefined || frameB.bodyFlags !== undefined;
+  const bodyFlags = hasFlags ? new Uint8Array(bodyCount) : undefined;
+  const snappedBody = hasFlags ? new Uint8Array(bodyCount) : undefined;
   for (let i = 0; i < bodyCount; i += 1) {
     const pBase = i * 7;
+    const flagA = frameA.bodyFlags?.[i] ?? PHYSICS_BODY_FLAG_VISIBLE;
+    const flagB = frameB.bodyFlags?.[i] ?? PHYSICS_BODY_FLAG_VISIBLE;
+    const visA = (flagA & PHYSICS_BODY_FLAG_VISIBLE) !== 0;
+    const visB = (flagB & PHYSICS_BODY_FLAG_VISIBLE) !== 0;
+    const discB = (flagB & PHYSICS_BODY_FLAG_DISCONTINUOUS) !== 0;
+    if (hasFlags && (visA !== visB || discB)) {
+      const useB = alpha >= 0.5;
+      const source = useB ? frameB.bodyPoses : frameA.bodyPoses;
+      for (let k = 0; k < 7; k += 1) {
+        bodyPoses[pBase + k] = source[pBase + k]!;
+      }
+      const vis = useB ? visB : visA;
+      let outFlag = vis ? PHYSICS_BODY_FLAG_VISIBLE : 0;
+      if (useB && discB && alpha >= 1) {
+        outFlag |= PHYSICS_BODY_FLAG_DISCONTINUOUS;
+      }
+      bodyFlags![i] = outFlag;
+      snappedBody![i] = 1;
+      continue;
+    }
+    if (hasFlags) {
+      bodyFlags![i] = visA ? PHYSICS_BODY_FLAG_VISIBLE : 0;
+    }
     for (let k = 0; k < 3; k += 1) {
       const a = frameA.bodyPoses[pBase + k]!;
       const b = frameB.bodyPoses[pBase + k]!;
@@ -766,10 +840,20 @@ export function interpolateReplayPoseFrame(
   let bodyComs: Float32Array | undefined;
   if (frameA.bodyComs !== undefined && frameB.bodyComs !== undefined) {
     bodyComs = new Float32Array(bodyCount * 3);
-    for (let i = 0; i < bodyComs.length; i += 1) {
-      const a = frameA.bodyComs[i]!;
-      const b = frameB.bodyComs[i]!;
-      bodyComs[i] = a + (b - a) * alpha;
+    for (let bodyIdx = 0; bodyIdx < bodyCount; bodyIdx += 1) {
+      const cBase = bodyIdx * 3;
+      if (snappedBody?.[bodyIdx] === 1) {
+        const src = alpha >= 0.5 ? frameB.bodyComs : frameA.bodyComs;
+        bodyComs[cBase] = src[cBase]!;
+        bodyComs[cBase + 1] = src[cBase + 1]!;
+        bodyComs[cBase + 2] = src[cBase + 2]!;
+      } else {
+        for (let k = 0; k < 3; k += 1) {
+          const a = frameA.bodyComs[cBase + k]!;
+          const b = frameB.bodyComs[cBase + k]!;
+          bodyComs[cBase + k] = a + (b - a) * alpha;
+        }
+      }
     }
   } else if (alpha < 0.5 && frameA.bodyComs !== undefined) {
     bodyComs = Float32Array.from(frameA.bodyComs);
@@ -786,6 +870,7 @@ export function interpolateReplayPoseFrame(
 
   return {
     bodyPoses,
+    ...(bodyFlags === undefined ? {} : { bodyFlags }),
     simTimeMs: clamped,
     ...(bodyComs === undefined ? {} : { bodyComs }),
     ...(contactForces === undefined ? {} : { contactForces }),
