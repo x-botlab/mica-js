@@ -38,10 +38,10 @@ import {
   compileBody,
   compileCpuBlocksToWasm,
   compileCpuBlocksToWasmAsync,
-  compileSynchronousFunction,
   computeCpuArenaLayout,
   createCpuArenaViews,
   createCpuTrampoline,
+  createSynchronousFunctionLibrary,
   detectCpuWasmSyncBudget,
   detectWasmTailCallSupport,
   getWasmHostApi,
@@ -61,8 +61,8 @@ import {
   type CpuSpaceLayout,
   type CpuTrampolineInstance,
   type DirectJitFrame,
-  type SynchronousProgram,
-  type SynchronousRunner,
+  type SynchronousBoundLibrary,
+  type SynchronousFunctionLibrary,
   type WasmMemoryHandle,
   type WasmSwitchedBridge,
   type WasmTableHandle,
@@ -108,15 +108,12 @@ export function getCpuWasmArtifactCache(): CpuWasmArtifactCache {
   return SHARED_WASM_CACHE;
 }
 
-interface CompiledModelFnSpec {
-  readonly name: string;
-  readonly body: RegionIR;
-  readonly syncProgram: SynchronousProgram | undefined;
+interface CompiledModelFnBundle {
+  readonly names: readonly string[];
+  readonly allFns: ReadonlyMap<string, RegionIR>;
+  readonly library: SynchronousFunctionLibrary;
 }
-const compiledModelFnCache = new WeakMap<
-  DeviceIR,
-  WeakMap<object, readonly CompiledModelFnSpec[]>
->();
+const compiledModelFnCache = new WeakMap<DeviceIR, WeakMap<object, CompiledModelFnBundle>>();
 
 const TIER1_THRESHOLD = 8;
 const TIER2_THRESHOLD = 64;
@@ -2702,8 +2699,8 @@ export class CpuInstanceRuntime {
       perModel = new WeakMap();
       compiledModelFnCache.set(baseModel, perModel);
     }
-    let specs = perModel.get(resolver);
-    if (specs === undefined) {
+    let bundle = perModel.get(resolver);
+    if (bundle === undefined) {
       const built = resolver(baseModel);
       if (!Array.isArray(built)) {
         throw this.board.error(
@@ -2715,31 +2712,28 @@ export class CpuInstanceRuntime {
       const nextModel = built.length > 0 ? validateJitFunctions(baseModel, built) : baseModel;
       const builtNames = new Set(built.map((d) => d.name));
       const allFns = new Map<string, RegionIR>();
-      for (const decl of nextModel.declarations) {
-        if (decl.kind === 'function') allFns.set(decl.name, decl.body);
-      }
-      const resolveFunction = (name: string): RegionIR | undefined => allFns.get(name);
-      const compiled: CompiledModelFnSpec[] = [];
+      const names: string[] = [];
       for (const decl of nextModel.declarations) {
         if (decl.kind !== 'function') continue;
-        if (built.length > 0 && !builtNames.has(decl.name)) continue;
-        const syncProgram = compileSynchronousFunction(decl.body, {
-          bindResources: true,
-          directResources: true,
-          hoistConstResistors: true,
-          resolveFunction,
-        });
-        compiled.push({ name: decl.name, body: decl.body, syncProgram });
+        allFns.set(decl.name, decl.body);
+        if (built.length === 0 || builtNames.has(decl.name)) {
+          names.push(decl.name);
+        }
       }
-      specs = compiled;
-      perModel.set(resolver, specs);
+      const library = createSynchronousFunctionLibrary((name) => allFns.get(name), {
+        bindResources: true,
+        directResources: true,
+        hoistConstResistors: true,
+      });
+      bundle = { names, allFns, library };
+      perModel.set(resolver, bundle);
     }
 
     const instance = this.instance;
     const board = this.board;
-    const bodyMap = new Map<string, RegionIR>();
-    for (const s of specs) bodyMap.set(s.name, s.body);
-    let runners = new Map<string, (...args: (number | boolean)[]) => unknown>();
+    const allFns = bundle.allFns;
+    const library = bundle.library;
+    let boundLib: SynchronousBoundLibrary | undefined;
     let genHost: typeof instance.host | undefined;
 
     const getGenHost = () => {
@@ -2747,7 +2741,7 @@ export class CpuInstanceRuntime {
         genHost = {
           ...instance.host,
           call: (name, args) => {
-            const extra = bodyMap.get(name);
+            const extra = allFns.get(name);
             return extra !== undefined
               ? compileBody(extra)(genHost!, args)
               : instance.invoke(name, args, genHost!);
@@ -2757,48 +2751,55 @@ export class CpuInstanceRuntime {
       return genHost;
     };
 
-    const getRunner = (spec: CompiledModelFnSpec): ((...args: (number | boolean)[]) => unknown) => {
-      let runner = runners.get(spec.name);
-      if (runner !== undefined) return runner;
-      if (spec.syncProgram !== undefined) {
-        const bound: SynchronousRunner = spec.syncProgram.bind(instance.host);
-        runner = (...args: (number | boolean)[]) => {
+    const createRunner = (name: string): ((...args: (number | boolean)[]) => unknown) => {
+      boundLib ??= library.bind(instance.host);
+      const syncPos = boundLib.getPositionalRunner(name);
+      if (syncPos !== undefined) {
+        return (...args: (number | boolean)[]) => {
           this.assertCpuCallbackAccess(false);
-          const result = bound(args);
+          const result = syncPos(...args);
           if (this.activeCallbackCore !== undefined && !board.boundaryIsClean()) {
             this.activeCallbackCore.markExternalMmioEffect();
           }
           return result;
         };
-      } else {
-        const genFn = compileBody(spec.body);
-        runner = (...args: (number | boolean)[]) => {
-          this.assertCpuCallbackAccess(false);
-          const step = genFn(getGenHost(), args).next();
-          if (!step.done) {
-            throw board.error(
-              'MODEL_EXECUTION_FAILED',
-              `Unexpected suspension in model function "${spec.name}"`,
-              instance,
-            );
-          }
-          if (this.activeCallbackCore !== undefined && !board.boundaryIsClean()) {
-            this.activeCallbackCore.markExternalMmioEffect();
-          }
-          return step.value;
-        };
       }
-      runners.set(spec.name, runner);
-      return runner;
+      const body = allFns.get(name)!;
+      const genFn = compileBody(body);
+      return (...args: (number | boolean)[]) => {
+        this.assertCpuCallbackAccess(false);
+        const step = genFn(getGenHost(), args).next();
+        if (!step.done) {
+          throw board.error(
+            'MODEL_EXECUTION_FAILED',
+            `Unexpected suspension in model function "${name}"`,
+            instance,
+          );
+        }
+        if (this.activeCallbackCore !== undefined && !board.boundaryIsClean()) {
+          this.activeCallbackCore.markExternalMmioEffect();
+        }
+        return step.value;
+      };
     };
 
+    let runnerEpoch = 0;
     this.modelRunnerGroups.push(() => {
-      runners = new Map();
+      boundLib = undefined;
+      runnerEpoch++;
     });
 
     const facade: Record<string, (...args: (number | boolean)[]) => unknown> = Object.create(null);
-    for (const spec of specs) {
-      facade[spec.name] = (...args: (number | boolean)[]) => getRunner(spec)(...args);
+    for (const name of bundle.names) {
+      let cached: ((...args: (number | boolean)[]) => unknown) | undefined;
+      let cachedEpoch = -1;
+      facade[name] = (...args: (number | boolean)[]) => {
+        if (cachedEpoch !== runnerEpoch) {
+          cached = createRunner(name);
+          cachedEpoch = runnerEpoch;
+        }
+        return cached!(...args);
+      };
     }
     return Object.freeze(facade);
   }

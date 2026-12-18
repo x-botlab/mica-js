@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
-import { compileBody, compileSynchronousBody } from '../dist/index.js';
+import {
+  compileBody,
+  compileSynchronousBody,
+  createSynchronousFunctionLibrary,
+} from '../dist/index.js';
 
 /**
  * Differential tests: every supported synchronous body must perform exactly the generic
@@ -1642,4 +1647,82 @@ test('synchronous compiler handles folded non-integer float constants without re
   runner2();
   assert.equal(host2.state.get('out'), 0.25);
   assert.equal(host2.state.get('flag'), true);
+});
+
+test('createSynchronousFunctionLibrary compiles lazily O(V+E), isolates hosts, rejects cycles, and binds 200-fn DAG in < 20ms', () => {
+  // Build a 200-function layered diamond DAG: 4 layers x 50 fns; each fn in layer L calls 2 fns in layer L-1
+  const regions = new Map();
+  for (let i = 0; i < 50; i++) {
+    const b = regionBuilder();
+    const p0 = b.value({ kind: 'parameter', index: 0 }, 'number');
+    const cur = b.read('acc', 'number', 'state');
+    const next = b.binary('add', cur, b.binary('add', p0, b.constant(i + 1)));
+    b.write('acc', next);
+    b.returnValue(next);
+    regions.set(`l0_${i}`, { operations: b.operations });
+  }
+  for (let layer = 1; layer < 4; layer++) {
+    for (let i = 0; i < 50; i++) {
+      const b = regionBuilder();
+      const p0 = b.value({ kind: 'parameter', index: 0 }, 'number');
+      const a = b.callValue(`l${layer - 1}_${i}`, [p0]);
+      const c = b.callValue(`l${layer - 1}_${(i + 1) % 50}`, [b.binary('add', p0, b.constant(1))]);
+      b.returnValue(b.binary('add', a, c));
+      regions.set(`l${layer}_${i}`, { operations: b.operations });
+    }
+  }
+  // Add a 2-fn mutual cycle to verify cycle rejection without poisoning valid DAG functions
+  const cycA = regionBuilder();
+  cycA.returnValue(cycA.callValue('cycB', []));
+  const cycB = regionBuilder();
+  cycB.returnValue(cycB.callValue('cycA', []));
+  regions.set('cycA', { operations: cycA.operations });
+  regions.set('cycB', { operations: cycB.operations });
+
+  const t0 = performance.now();
+  const lib = createSynchronousFunctionLibrary((name) => regions.get(name), {
+    bindResources: true,
+    directResources: true,
+    hoistConstResistors: true,
+  });
+  const hostA = makeHost({ states: { acc: 0 } });
+  const hostB = makeHost({ states: { acc: 1000 } });
+  const boundA = lib.bind(hostA);
+  const boundB = lib.bind(hostB);
+  const initMs = performance.now() - t0;
+
+  assert.equal(lib.compiledCount, 0);
+  assert.ok(initMs < 20, `expected lazy library init < 20ms, got ${initMs.toFixed(2)}ms`);
+
+  // Cycle fails closed without rejecting acyclic entrypoints
+  assert.equal(lib.isSupported('cycA'), false);
+  assert.equal(boundA.getRunner('cycA'), undefined);
+  assert.equal(lib.isSupported('l3_0'), true);
+
+  // Calling 1 top-level entrypoint compiles ONLY its reachable cone (1 + 2 + 3 + 4 = 10 fns out of 200!)
+  const runA = boundA.getPositionalRunner('l3_0');
+  const runB = boundB.getPositionalRunner('l3_0');
+  assert.ok(runA && runB);
+  const resA = runA(5);
+  assert.equal(lib.compiledCount, 10);
+
+  // Second host reuses already-compiled units (compiledCount stays 10) and stays fully state-isolated
+  const resB = runB(5);
+  assert.equal(lib.compiledCount, 10);
+  assert.notEqual(resA, resB);
+  assert.equal(hostB.state.get('acc') - hostA.state.get('acc'), 1000);
+
+  // Invoking all 50 top-level entrypoints compiles each of the 200 fns AT MOST ONCE (never O(N^2)!)
+  const tAll0 = performance.now();
+  for (let i = 0; i < 50; i++) {
+    const r = boundA.getPositionalRunner(`l3_${i}`);
+    assert.ok(r);
+    assert.equal(typeof r(1), 'number');
+  }
+  const allMs = performance.now() - tAll0;
+  assert.equal(lib.compiledCount, 200);
+  assert.ok(
+    allMs < 250,
+    `expected compiling all 200 DAG fns once < 250ms, got ${allMs.toFixed(2)}ms`,
+  );
 });

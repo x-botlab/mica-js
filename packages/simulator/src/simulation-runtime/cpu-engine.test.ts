@@ -5428,4 +5428,164 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     expect(tp.irqTicks).toBeGreaterThan(10);
     expect(tp.irqIters).toEqual(ref.irqIters);
   });
+
+  it('39. bindModelFunctions stays fast on cold-start 200-fn nested call graph with lazy per-function compilation', () => {
+    // Case A: 200 functions declared directly on the device model (`bindModelFunctions()`)
+    const baseModelB = createDeviceBuilder({ name: 'many_base_fn_mcu' });
+    baseModelB.memory({ name: 'flash', length: 0x1000, public: true });
+    baseModelB.state({ name: 'sum', type: types.number, initial: 0 });
+    for (let i = 0; i < 50; i++) {
+      baseModelB.fn(
+        {
+          name: `leaf_${i}`,
+          params: [{ name: 'x', type: types.number }],
+          returns: types.number,
+        },
+        (body, { x }) => {
+          const next = body.add(body.readState('sum', types.number), body.add(x, i + 1));
+          body.writeState('sum', next);
+          body.returnValue(next);
+        },
+      );
+    }
+    for (let layer = 1; layer < 4; layer++) {
+      const prevPrefix = layer === 1 ? 'leaf' : `mid${layer - 1}`;
+      const curPrefix = layer === 3 ? 'entry' : `mid${layer}`;
+      for (let i = 0; i < 50; i++) {
+        baseModelB.fn(
+          {
+            name: `${curPrefix}_${i}`,
+            params: [{ name: 'x', type: types.number }],
+            returns: types.number,
+          },
+          (body, { x }) => {
+            const a = body.callValue(`${prevPrefix}_${i}`, types.number, x);
+            const b = body.callValue(`${prevPrefix}_${(i + 1) % 50}`, types.number, body.add(x, 1));
+            body.returnValue(body.add(a, b));
+          },
+        );
+      }
+    }
+    const baseModel = baseModelB.finish();
+    let baseBindMs = 0;
+    let baseBound!: Readonly<Record<string, (...args: (number | boolean)[]) => unknown>>;
+    const baseLib = createDeviceLibrary([
+      {
+        id: 'many_base_fn_mcu',
+        model: baseModel,
+        create(ctx: DeviceContext) {
+          const t0 = performance.now();
+          baseBound = ctx.bindModelFunctions();
+          baseBindMs = performance.now() - t0;
+          return { sync() {}, dispose() {} };
+        },
+      },
+    ]);
+    const baseBoard = createBoard(
+      baseLib,
+      { instances: [{ id: 'b0', type: 'many_base_fn_mcu' }], nets: [] },
+      { execution: 'throughput' },
+    );
+    expect(Object.keys(baseBound).length).toBe(200);
+    // Zero eager compilation on bind: stays well under 20ms even under parallel test load
+    expect(baseBindMs).toBeLessThan(20);
+    expect(typeof baseBound.entry_0!(3)).toBe('number');
+    baseBoard.dispose();
+
+    // Case B: 200 functions supplied via buildJitFunctions extension + 2 isolated instances
+    const modelB = createDeviceBuilder({ name: 'many_fn_mcu' });
+    modelB.memory({ name: 'flash', length: 0x1000, public: true });
+    modelB.state({ name: 'sum', type: types.number, initial: 0 });
+    const model = modelB.finish();
+
+    const built = buildJitFunctions(model, (f) => {
+      for (let i = 0; i < 50; i++) {
+        f.fn(
+          {
+            name: `leaf_${i}`,
+            params: [{ name: 'x', type: types.number }],
+            returns: types.number,
+          },
+          (body, { x }) => {
+            const next = body.add(body.readState('sum', types.number), body.add(x, i + 1));
+            body.writeState('sum', next);
+            body.returnValue(next);
+          },
+        );
+      }
+      for (let layer = 1; layer < 4; layer++) {
+        const prevPrefix = layer === 1 ? 'leaf' : `mid${layer - 1}`;
+        const curPrefix = layer === 3 ? 'entry' : `mid${layer}`;
+        for (let i = 0; i < 50; i++) {
+          f.fn(
+            {
+              name: `${curPrefix}_${i}`,
+              params: [{ name: 'x', type: types.number }],
+              returns: types.number,
+            },
+            (body, { x }) => {
+              const a = body.callValue(`${prevPrefix}_${i}`, types.number, x);
+              const b = body.callValue(
+                `${prevPrefix}_${(i + 1) % 50}`,
+                types.number,
+                body.add(x, 1),
+              );
+              body.returnValue(body.add(a, b));
+            },
+          );
+        }
+      }
+    });
+
+    const bindTimes: number[] = [];
+    const boundList: Readonly<Record<string, (...args: (number | boolean)[]) => unknown>>[] = [];
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'many_fn_mcu',
+        model,
+        create(ctx: DeviceContext) {
+          const t0 = performance.now();
+          const boundFns = ctx.bindModelFunctions(() => built);
+          bindTimes.push(performance.now() - t0);
+          boundList.push(boundFns);
+          return { sync() {}, dispose() {} };
+        },
+      },
+    ]);
+
+    const board = createBoard(
+      lib,
+      {
+        instances: [
+          { id: 'm0', type: 'many_fn_mcu' },
+          { id: 'm1', type: 'many_fn_mcu' },
+        ],
+        nets: [],
+      },
+      { execution: 'throughput' },
+    );
+
+    const [bound0, bound1] = boundList;
+    expect(Object.keys(bound0!).length).toBe(200);
+    // Cold extension bind (includes validateJitFunctions on 200 fns; previously seconds/tens of seconds!)
+    expect(bindTimes[0]).toBeLessThan(250);
+    // Second instance reuses cached bundle & library (< 20ms)
+    expect(bindTimes[1]).toBeLessThan(20);
+
+    const out0 = bound0!.entry_0!(3);
+    const out1 = bound1!.entry_0!(3);
+    expect(typeof out0).toBe('number');
+    expect(Number(out0)).toBeGreaterThan(0);
+    expect(out1).toBe(out0);
+    expect(Number(bound0!.entry_0!(3))).toBeGreaterThan(Number(out0));
+    expect(Number(bound1!.leaf_0!(0))).toBe(Number(bound1!.leaf_0!(0)) - 1);
+
+    const tCall0 = performance.now();
+    for (let i = 1; i < 20; i++) {
+      expect(typeof bound0![`entry_${i}`]!(1)).toBe('number');
+    }
+    expect(performance.now() - tCall0).toBeLessThan(500);
+    board.dispose();
+  });
 });

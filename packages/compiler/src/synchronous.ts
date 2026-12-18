@@ -80,6 +80,22 @@ export interface SynchronousProgram {
   bind(host: ExecutionHost): SynchronousRunner;
 }
 
+export interface SynchronousBoundLibrary {
+  /** Returns a lazily compiled synchronous runner for `name`, or `undefined` when unsupported. */
+  getRunner(name: string): SynchronousRunner | undefined;
+  /** Returns a direct positional-argument runner bound to `host`, or `undefined` when unsupported. */
+  getPositionalRunner(name: string): ((...args: unknown[]) => unknown) | undefined;
+}
+
+export interface SynchronousFunctionLibrary {
+  /** Returns whether `name` and its reachable call graph are eligible for synchronous execution (memoized O(V+E)). */
+  isSupported(name: string): boolean;
+  /** Number of individual functions compiled into JS so far across all bound hosts. */
+  readonly compiledCount: number;
+  /** Creates a per-host lazy binder sharing compiled single-function units across instances. */
+  bind(host: ExecutionHost): SynchronousBoundLibrary;
+}
+
 export type ResourceKind = 'pin' | 'state' | 'memory' | 'const' | 'property';
 
 /** Shared immutable argument list for calls and runners that pass no arguments. */
@@ -227,6 +243,8 @@ class SynchronousEmitter extends Emitter {
   private select10Map = new Map<number, string>();
   private forceDirectPinSample = false;
 
+  private readonly positionalParams: boolean;
+
   constructor(
     analysis: BodyAnalysis,
     options: CompileOptions,
@@ -238,8 +256,10 @@ class SynchronousEmitter extends Emitter {
     private readonly useDirectResources: boolean,
     hoistConstResistors: boolean,
     private readonly usedHelpers: Set<string>,
+    private readonly externalCallees?: Map<string, number>,
   ) {
     super(analysis, options, false);
+    this.positionalParams = bodyIndex > 0 || externalCallees !== undefined;
     if (bindResources) {
       this.bindingFor = (kind, name) => this.plan.expression(this.bodyIndex, kind, name);
       if (useDirectResources) {
@@ -258,11 +278,11 @@ class SynchronousEmitter extends Emitter {
   }
 
   protected override ref(ref: PinRefIR | MemoryRefIR): string {
-    return ref.kind === 'parameter' && this.bodyIndex > 0 ? `a${ref.index}` : super.ref(ref);
+    return ref.kind === 'parameter' && this.positionalParams ? `a${ref.index}` : super.ref(ref);
   }
 
   protected override reactionValueExpr(binding: 'previous' | 'current'): string {
-    return this.bodyIndex > 0
+    return this.positionalParams
       ? `H.reactionValue(undefined, ${JSON.stringify(binding)})`
       : super.reactionValueExpr(binding);
   }
@@ -836,10 +856,9 @@ class SynchronousEmitter extends Emitter {
     this.types.clear();
     this.region(region, []);
     const bodyLines = this.lines;
-    const header =
-      index === 0
-        ? 'function f0(host, args, reaction, F) {'
-        : `function f${index}(host, F${paramCount > 0 ? ', ' + Array.from({ length: paramCount }, (_, i) => `a${i}`).join(', ') : ''}) {`;
+    const header = !this.positionalParams
+      ? 'function f0(host, args, reaction, F) {'
+      : `function f${index}(host, F${paramCount > 0 ? ', ' + Array.from({ length: paramCount }, (_, i) => `a${i}`).join(', ') : ''}) {`;
     const prelude: string[] = [header];
     const specs = this.plan.specs[index]!;
     if (specs.length > 0) {
@@ -891,7 +910,7 @@ class SynchronousEmitter extends Emitter {
     position: GeneratedPosition | undefined,
     output?: { slot: string; label: string },
   ): void {
-    if (this.bodyIndex > 0) {
+    if (this.positionalParams) {
       if (operation.kind === 'parameter') {
         this.line(`const ${value(operation.result)} = a${operation.index};`);
         return;
@@ -910,6 +929,21 @@ class SynchronousEmitter extends Emitter {
       }
     }
     if (operation.kind === 'call' || operation.kind === 'callValue') {
+      if (this.externalCallees !== undefined) {
+        let slot = this.externalCallees.get(operation.name);
+        if (slot === undefined) {
+          slot = this.externalCallees.size;
+          this.externalCallees.set(operation.name, slot);
+        }
+        const args = operation.args.map((argument) => this.argument(argument)).join(', ');
+        const call = `F.fn[${slot}](host${args.length ? `, ${args}` : ''})`;
+        if (operation.kind === 'callValue') {
+          this.line(`const ${value(operation.result)} = ${call};`);
+        } else {
+          this.line(`${call};`);
+        }
+        return;
+      }
       const target = this.functions.get(operation.name);
       if (target === undefined) throw new Unsupported();
       const args = operation.args.map((argument) => this.argument(argument)).join(', ');
@@ -1090,7 +1124,6 @@ export function compileSynchronousBody(
     const bindResources = options.bindResources !== false;
     const directResources = bindResources && options.directResources === true;
     const hoistConstResistors = bindResources && options.hoistConstResistors === true;
-    const lines: string[] = [];
     const constIntentCounts = new Array<number>(bodies.length).fill(0);
     const usedHelpers = new Set<string>();
     const fnLines: string[] = [];
@@ -1113,151 +1146,7 @@ export function compileSynchronousBody(
       constIntentCounts[index] = emitted.constIntents;
       appendLines(fnLines, emitted.lines);
     }
-    if (usedHelpers.has('rs')) {
-      lines.push(
-        'function rs(D, R, i) {',
-        '  return D != null && D.states !== undefined && D.stateIndices[i] >= 0 ? D.states[D.stateIndices[i]] : R[i].read();',
-        '}',
-      );
-    }
-    if (usedHelpers.has('rc')) {
-      lines.push(
-        'function rc(host, D, i, r, n) {',
-        '  return D != null && D.constants !== undefined && D.constantMask[i] !== 0 ? D.constants[i] : host.read(r, n);',
-        '}',
-      );
-    }
-    if (usedHelpers.has('ps')) {
-      lines.push(
-        'function ps(D, R, i) {',
-        '  return D != null && D.pins !== undefined && D.pins[i] !== undefined && D.deferred[D.pinSlots[i]] === 0 && (D.dead === undefined || D.dead[D.pinSlots[i]] === 0) ? D.pins[i].sample : R[i].sample();',
-        '}',
-      );
-    }
-    for (const [name, fastName, checkObject] of [
-      ['ws', 'wsf', false],
-      ['wso', 'wsof', true],
-    ] as const) {
-      if (!usedHelpers.has(name)) continue;
-      lines.push(
-        `function ${name}(D, R, i, v) {`,
-        '  if (D) {',
-        '    const DS = D.states, DST = D.stateSlots;',
-        '    if (DS !== undefined && DST !== undefined) {',
-        '      const si = D.stateIndices[i], st = DST[i];',
-        `      if (si >= 0 && ${checkObject ? '(typeof v !== "object" || v === null) && ' : ''}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0) && (st.stateListeners === undefined || st.stateListeners.size === 0)) {`,
-        '        DS[si] = v;',
-        '        const SD = D.stateDirty, SDP = D.stateDirtyPending;',
-        '        if (SD !== undefined && SDP !== undefined) {',
-        '          const w = si >>> 5;',
-        '          if (SD[w] === 0) SDP[0]++;',
-        '          SD[w] |= 1 << (si & 31);',
-        '        } else D.markStateDirty(si >>> 5, 1 << (si & 31));',
-        '        st.version++;',
-        '        const VE = D.versionEpoch;',
-        '        if (VE !== undefined) VE[0]++;',
-        '        else D.bumpVersionEpoch();',
-        '        return;',
-        '      }',
-        '    }',
-        '  }',
-        '  R[i].write(v);',
-        '}',
-        `function ${fastName}(D, R, i, v) {`,
-        '  const si = D.stateIndices[i], st = D.stateSlots[i];',
-        `  if (${checkObject ? '(typeof v !== "object" || v === null) && ' : ''}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0) && (st.stateListeners === undefined || st.stateListeners.size === 0)) {`,
-        '    D.states[si] = v;',
-        '    const SD = D.stateDirty, w = si >>> 5;',
-        '    if (SD[w] === 0) D.stateDirtyPending[0]++;',
-        '    SD[w] |= 1 << (si & 31);',
-        '    st.version++;',
-        '    D.versionEpoch[0]++;',
-        '    return;',
-        '  }',
-        '  R[i].write(v);',
-        '}',
-      );
-    }
-    const storeSpecs: readonly [StoreKind, number, string, string, boolean][] = [
-      ['store8', 1, 'MB[i][o] = v;', 'D.memoryBytes[i][o] = v;', false],
-      [
-        'store16le',
-        2,
-        'const b = MB[i]; b[o] = v; b[o + 1] = v >>> 8;',
-        'const b = D.memoryBytes[i]; b[o] = v; b[o + 1] = v >>> 8;',
-        false,
-      ],
-      [
-        'store16be',
-        2,
-        'const b = MB[i]; b[o] = v >>> 8; b[o + 1] = v;',
-        'const b = D.memoryBytes[i]; b[o] = v >>> 8; b[o + 1] = v;',
-        false,
-      ],
-      [
-        'store32le',
-        4,
-        'D.memoryViews[i].setUint32(o, v, true);',
-        'D.memoryViews[i].setUint32(o, v, true);',
-        false,
-      ],
-      [
-        'store32be',
-        4,
-        'D.memoryViews[i].setUint32(o, v, false);',
-        'D.memoryViews[i].setUint32(o, v, false);',
-        false,
-      ],
-      [
-        'storeF32le',
-        4,
-        'if (v === v) D.memoryViews[i].setFloat32(o, v, true); else D.memoryViews[i].setUint32(o, 0x7fc00000, true);',
-        'if (v === v) D.memoryViews[i].setFloat32(o, v, true); else D.memoryViews[i].setUint32(o, 0x7fc00000, true);',
-        true,
-      ],
-      [
-        'storeF64le',
-        8,
-        'if (v === v) D.memoryViews[i].setFloat64(o, v, true); else { D.memoryViews[i].setUint32(o, 0, true); D.memoryViews[i].setUint32(o + 4, 0x7ff80000, true); }',
-        'if (v === v) D.memoryViews[i].setFloat64(o, v, true); else { D.memoryViews[i].setUint32(o, 0, true); D.memoryViews[i].setUint32(o + 4, 0x7ff80000, true); }',
-        true,
-      ],
-    ];
-    for (const [kind, size, writeStmt, fastWriteStmt, isFloat] of storeSpecs) {
-      if (!usedHelpers.has(kind)) continue;
-      const valGuard = isFloat ? 'typeof v === "number"' : '(v | 0) === v';
-      lines.push(
-        `function sm_${kind}(D, R, i, o, v) {`,
-        '  if (D) {',
-        '    const MB = D.memoryBytes;',
-        `    if (MB !== undefined && MB[i] !== undefined && D.memoryCodeMask[i] === 0 && (o | 0) === o && o >= 0 && o <= D.memoryLengths[i] - ${size} && ${valGuard}) {`,
-        '      const ms = D.memorySlots[i];',
-        '      if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) {',
-        `        ${writeStmt}`,
-        '        ms.version++;',
-        '        const VE = D.versionEpoch;',
-        '        if (VE !== undefined) VE[0]++;',
-        '        else D.bumpVersionEpoch();',
-        '        return;',
-        '      }',
-        '    }',
-        '  }',
-        `  R[i].${kind}(o, v);`,
-        '}',
-        `function smf_${kind}(D, R, i, o, v) {`,
-        `  if ((o | 0) === o && o >= 0 && o <= D.memoryLengths[i] - ${size} && ${valGuard}) {`,
-        '    const ms = D.memorySlots[i];',
-        '    if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) {',
-        `      ${fastWriteStmt}`,
-        '      ms.version++;',
-        '      D.versionEpoch[0]++;',
-        '      return;',
-        '    }',
-        '  }',
-        `  R[i].${kind}(o, v);`,
-        '}',
-      );
-    }
+    const lines = emitUsedHelperLines(usedHelpers);
     appendLines(lines, fnLines);
     lines.push('return f0;');
     const source = `"use strict";\n${lines.join('\n')}`;
@@ -1284,85 +1173,13 @@ export function compileSynchronousBody(
       functions: names,
       resources,
       bind(host: ExecutionHost): SynchronousRunner {
-        const handles = resources.map((specs) =>
-          bindHandles(host, specs as readonly (readonly [ResourceKind, string])[]),
+        const frame = createSyncFrame(
+          host,
+          resources,
+          directResources,
+          hoistConstResistors,
+          constIntentCounts,
         );
-        const direct = directResources
-          ? resources.map((specs) =>
-              specs.length && typeof host.bindDirect === 'function'
-                ? host.bindDirect(specs as readonly (readonly [ResourceKind, string])[])
-                : null,
-            )
-          : undefined;
-        const constIntents = hoistConstResistors
-          ? constIntentCounts.map((count) =>
-              count > 0 ? new Array<unknown>(count).fill(undefined) : null,
-            )
-          : undefined;
-        const fastMasks = new Uint8Array(resources.length);
-        if (direct !== undefined) {
-          for (let i = 0; i < resources.length; i++) {
-            const d = direct[i];
-            if (d === undefined || d === null) continue;
-            const specs = resources[i]!;
-            let allPins = d.deferredCount !== undefined && d.deferredCount.length > 0;
-            let allStates = d.stateSlots !== undefined;
-            let allConst = d.constants !== undefined && d.constantMask !== undefined;
-            for (let k = 0; k < specs.length; k++) {
-              const kind = specs[k]![0];
-              if (kind === 'pin') {
-                if (
-                  d.pins[k] === undefined ||
-                  d.pinSlots[k]! < 0 ||
-                  (d.dead !== undefined && d.dead[d.pinSlots[k]!] !== 0)
-                ) {
-                  allPins = false;
-                }
-              } else if (kind === 'state') {
-                if (d.stateIndices[k]! < 0 || d.stateSlots?.[k] === undefined) allStates = false;
-              } else if (kind === 'const' || kind === 'property') {
-                if (d.constantMask![k] === 0) allConst = false;
-              }
-            }
-            let mask = 0;
-            if (allPins) mask |= 1;
-            if (allStates) {
-              mask |= 2;
-              if (
-                d.stateDirty !== undefined &&
-                d.stateDirtyPending !== undefined &&
-                d.versionEpoch !== undefined
-              ) {
-                mask |= 8;
-              }
-            }
-            if (allConst) mask |= 4;
-            let allMems =
-              d.memoryBytes !== undefined &&
-              d.memoryViews !== undefined &&
-              d.memoryLengths !== undefined &&
-              d.memorySlots !== undefined &&
-              d.memoryCodeMask !== undefined &&
-              d.versionEpoch !== undefined;
-            if (allMems) {
-              for (let k = 0; k < specs.length; k++) {
-                if (specs[k]![0] === 'memory') {
-                  if (
-                    d.memoryBytes![k] === undefined ||
-                    d.memoryCodeMask![k] !== 0 ||
-                    d.memorySlots![k] === undefined
-                  ) {
-                    allMems = false;
-                    break;
-                  }
-                }
-              }
-            }
-            if (allMems) mask |= 16;
-            fastMasks[i] = mask;
-          }
-        }
-        const frame: SyncFrame = { h: handles, d: direct, ci: constIntents, m: fastMasks };
         return Object.assign(
           (args?: readonly unknown[], reaction?: ReactionFrame): unknown =>
             execute(host, args ?? EMPTY_ARGS, reaction, frame),
@@ -1379,11 +1196,487 @@ export function compileSynchronousBody(
   }
 }
 
+interface CompiledSingleFunctionUnit {
+  readonly execute: (host: ExecutionHost, frame: SyncFrame, ...args: unknown[]) => unknown;
+  readonly resources: readonly (readonly (readonly [ResourceKind, string])[])[];
+  readonly constIntentCounts: readonly number[];
+  readonly callees: readonly string[];
+}
+
+const EMPTY_FN_INDEX = new Map<string, number>();
+
+/**
+ * Creates a lazy O(V + E) synchronous function library over a shared resolver.
+ * Each function in the call graph is analyzed and compiled into a standalone JS unit
+ * AT MOST ONCE on first use, and callee calls dispatch directly through a self-replacing
+ * per-host closure table (`F.fn[slot]`) — eliminating both cold-start eager compilation
+ * and O(N^2) transitive callee duplication across multi-entry models.
+ */
+export function createSynchronousFunctionLibrary(
+  resolveFunction: SynchronousResolver,
+  options: Omit<SynchronousCompileOptions, 'resolveFunction'> = {},
+): SynchronousFunctionLibrary {
+  const bindResources = options.bindResources !== false;
+  const directResources = bindResources && options.directResources === true;
+  const hoistConstResistors = bindResources && options.hoistConstResistors === true;
+
+  const analysisCache = new Map<string, BodyAnalysis | null>();
+  const eligibleCache = new Map<string, boolean>();
+  const unitCache = new Map<string, CompiledSingleFunctionUnit | null>();
+  const visiting = new Set<string>();
+  let compiledCount = 0;
+
+  const getAnalysis = (name: string): { region: RegionIR; analysis: BodyAnalysis } | undefined => {
+    const region = resolveFunction(name);
+    if (region === undefined) return undefined;
+    let cached = analysisCache.get(name);
+    if (cached === undefined) {
+      cached = analyze(region, options) ?? null;
+      analysisCache.set(name, cached);
+    }
+    return cached !== null ? { region, analysis: cached } : undefined;
+  };
+
+  const isSupported = (name: string): boolean => {
+    const cached = eligibleCache.get(name);
+    if (cached !== undefined) return cached;
+    if (visiting.has(name)) return false;
+    const entry = getAnalysis(name);
+    if (entry === undefined) return false;
+
+    visiting.add(name);
+    let ok = true;
+    for (const node of entry.analysis.nodes) {
+      const op = node.operation;
+      if (suspensionOperations.has(op.kind)) {
+        ok = false;
+        break;
+      }
+      if (op.kind === 'call' || op.kind === 'callValue') {
+        if (!isSupported(op.name)) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    visiting.delete(name);
+    // Only cache when not currently nested inside another active DFS frame that could have hit a cycle
+    if (ok || visiting.size === 0) {
+      eligibleCache.set(name, ok);
+    }
+    return ok;
+  };
+
+  const compileUnit = (name: string): CompiledSingleFunctionUnit | undefined => {
+    const cached = unitCache.get(name);
+    if (cached !== undefined) return cached ?? undefined;
+    const entry = getAnalysis(name);
+    if (entry === undefined) {
+      unitCache.set(name, null);
+      return undefined;
+    }
+    try {
+      const pool = new ConstantPool();
+      const plan = new ResourcePlan(1);
+      const usedHelpers = new Set<string>();
+      const externalCallees = new Map<string, number>();
+      const emitter = new SynchronousEmitter(
+        entry.analysis,
+        options,
+        pool,
+        plan,
+        0,
+        EMPTY_FN_INDEX,
+        bindResources,
+        directResources,
+        hoistConstResistors,
+        usedHelpers,
+        externalCallees,
+      );
+      const paramCount = regionParamCount(entry.region);
+      const emitted = emitter.emitFunction(0, entry.region, paramCount);
+      const lines = emitUsedHelperLines(usedHelpers);
+      appendLines(lines, emitted.lines);
+      lines.push('return f0;');
+      const source = `"use strict";\n${lines.join('\n')}`;
+      const factory = new Function('C', 'H', source) as (
+        constants: readonly unknown[],
+        helpers: typeof runtimeHelpers,
+      ) => (host: ExecutionHost, frame: SyncFrame, ...args: unknown[]) => unknown;
+      const execute = factory(pool.freeze(), runtimeHelpers);
+      const resources = Object.freeze([
+        Object.freeze(plan.specs[0]!.map(([kind, rName]) => Object.freeze([kind, rName] as const))),
+      ]);
+      const callees = new Array<string>(externalCallees.size);
+      for (const [calleeName, slot] of externalCallees) {
+        callees[slot] = calleeName;
+      }
+      const unit: CompiledSingleFunctionUnit = {
+        execute,
+        resources,
+        constIntentCounts: [emitted.constIntents],
+        callees,
+      };
+      unitCache.set(name, unit);
+      compiledCount++;
+      return unit;
+    } catch {
+      unitCache.set(name, null);
+      return undefined;
+    }
+  };
+
+  return {
+    isSupported,
+    get compiledCount() {
+      return compiledCount;
+    },
+    bind(host: ExecutionHost): SynchronousBoundLibrary {
+      const boundPositionalCache = new Map<
+        string,
+        (host: ExecutionHost, ...args: unknown[]) => unknown
+      >();
+      const boundRunnerCache = new Map<string, SynchronousRunner | null>();
+      const boundDirectCache = new Map<string, ((...args: unknown[]) => unknown) | null>();
+
+      const bindPositional = (
+        name: string,
+      ): ((host: ExecutionHost, ...args: unknown[]) => unknown) | undefined => {
+        const existing = boundPositionalCache.get(name);
+        if (existing !== undefined) return existing;
+        const unit = compileUnit(name);
+        if (unit === undefined) return undefined;
+        let calleeFns: ((host: ExecutionHost, ...args: unknown[]) => unknown)[] | undefined;
+        if (unit.callees.length > 0) {
+          calleeFns = new Array(unit.callees.length);
+          for (let slot = 0; slot < unit.callees.length; slot++) {
+            const calleeName = unit.callees[slot]!;
+            const s = slot;
+            calleeFns[s] = (h: ExecutionHost, ...callArgs: unknown[]) => {
+              const target = bindPositional(calleeName);
+              if (target === undefined) {
+                throw new Error(`Unresolved synchronous callee "${calleeName}"`);
+              }
+              calleeFns![s] = target;
+              return target(h, ...callArgs);
+            };
+          }
+        }
+        const frame = createSyncFrame(
+          host,
+          unit.resources,
+          directResources,
+          hoistConstResistors,
+          unit.constIntentCounts,
+          calleeFns,
+        );
+        const exec = unit.execute;
+        const bound = (h: ExecutionHost, ...callArgs: unknown[]) => exec(h, frame, ...callArgs);
+        boundPositionalCache.set(name, bound);
+        return bound;
+      };
+
+      return {
+        getPositionalRunner(name: string): ((...args: unknown[]) => unknown) | undefined {
+          const cached = boundDirectCache.get(name);
+          if (cached !== undefined) return cached ?? undefined;
+          if (!isSupported(name)) {
+            boundDirectCache.set(name, null);
+            return undefined;
+          }
+          const bound = bindPositional(name);
+          if (bound === undefined) {
+            boundDirectCache.set(name, null);
+            return undefined;
+          }
+          const wrapped = (...args: unknown[]) => bound(host, ...args);
+          boundDirectCache.set(name, wrapped);
+          return wrapped;
+        },
+        getRunner(name: string): SynchronousRunner | undefined {
+          const cached = boundRunnerCache.get(name);
+          if (cached !== undefined) return cached ?? undefined;
+          if (!isSupported(name)) {
+            boundRunnerCache.set(name, null);
+            return undefined;
+          }
+          const bound = bindPositional(name);
+          if (bound === undefined) {
+            boundRunnerCache.set(name, null);
+            return undefined;
+          }
+          const runner: SynchronousRunner = (args?: readonly unknown[]): unknown => {
+            const a = args ?? EMPTY_ARGS;
+            switch (a.length) {
+              case 0:
+                return bound(host);
+              case 1:
+                return bound(host, a[0]);
+              case 2:
+                return bound(host, a[0], a[1]);
+              case 3:
+                return bound(host, a[0], a[1], a[2]);
+              case 4:
+                return bound(host, a[0], a[1], a[2], a[3]);
+              default:
+                return bound(host, ...a);
+            }
+          };
+          boundRunnerCache.set(name, runner);
+          return runner;
+        },
+      };
+    },
+  };
+}
+
+function emitUsedHelperLines(usedHelpers: ReadonlySet<string>): string[] {
+  const lines: string[] = [];
+  if (usedHelpers.has('rs')) {
+    lines.push(
+      'function rs(D, R, i) {',
+      '  return D != null && D.states !== undefined && D.stateIndices[i] >= 0 ? D.states[D.stateIndices[i]] : R[i].read();',
+      '}',
+    );
+  }
+  if (usedHelpers.has('rc')) {
+    lines.push(
+      'function rc(host, D, i, r, n) {',
+      '  return D != null && D.constants !== undefined && D.constantMask[i] !== 0 ? D.constants[i] : host.read(r, n);',
+      '}',
+    );
+  }
+  if (usedHelpers.has('ps')) {
+    lines.push(
+      'function ps(D, R, i) {',
+      '  return D != null && D.pins !== undefined && D.pins[i] !== undefined && D.deferred[D.pinSlots[i]] === 0 && (D.dead === undefined || D.dead[D.pinSlots[i]] === 0) ? D.pins[i].sample : R[i].sample();',
+      '}',
+    );
+  }
+  for (const [name, fastName, checkObject] of [
+    ['ws', 'wsf', false],
+    ['wso', 'wsof', true],
+  ] as const) {
+    if (!usedHelpers.has(name)) continue;
+    lines.push(
+      `function ${name}(D, R, i, v) {`,
+      '  if (D) {',
+      '    const DS = D.states, DST = D.stateSlots;',
+      '    if (DS !== undefined && DST !== undefined) {',
+      '      const si = D.stateIndices[i], st = DST[i];',
+      `      if (si >= 0 && ${checkObject ? '(typeof v !== "object" || v === null) && ' : ''}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0) && (st.stateListeners === undefined || st.stateListeners.size === 0)) {`,
+      '        DS[si] = v;',
+      '        const SD = D.stateDirty, SDP = D.stateDirtyPending;',
+      '        if (SD !== undefined && SDP !== undefined) {',
+      '          const w = si >>> 5;',
+      '          if (SD[w] === 0) SDP[0]++;',
+      '          SD[w] |= 1 << (si & 31);',
+      '        } else D.markStateDirty(si >>> 5, 1 << (si & 31));',
+      '        st.version++;',
+      '        const VE = D.versionEpoch;',
+      '        if (VE !== undefined) VE[0]++;',
+      '        else D.bumpVersionEpoch();',
+      '        return;',
+      '      }',
+      '    }',
+      '  }',
+      '  R[i].write(v);',
+      '}',
+      `function ${fastName}(D, R, i, v) {`,
+      '  const si = D.stateIndices[i], st = D.stateSlots[i];',
+      `  if (${checkObject ? '(typeof v !== "object" || v === null) && ' : ''}st.subscribers.size === 0 && (st.waiters === undefined || st.waiters.size === 0) && (st.stateListeners === undefined || st.stateListeners.size === 0)) {`,
+      '    D.states[si] = v;',
+      '    const SD = D.stateDirty, w = si >>> 5;',
+      '    if (SD[w] === 0) D.stateDirtyPending[0]++;',
+      '    SD[w] |= 1 << (si & 31);',
+      '    st.version++;',
+      '    D.versionEpoch[0]++;',
+      '    return;',
+      '  }',
+      '  R[i].write(v);',
+      '}',
+    );
+  }
+  const storeSpecs: readonly [StoreKind, number, string, string, boolean][] = [
+    ['store8', 1, 'MB[i][o] = v;', 'D.memoryBytes[i][o] = v;', false],
+    [
+      'store16le',
+      2,
+      'const b = MB[i]; b[o] = v; b[o + 1] = v >>> 8;',
+      'const b = D.memoryBytes[i]; b[o] = v; b[o + 1] = v >>> 8;',
+      false,
+    ],
+    [
+      'store16be',
+      2,
+      'const b = MB[i]; b[o] = v >>> 8; b[o + 1] = v;',
+      'const b = D.memoryBytes[i]; b[o] = v >>> 8; b[o + 1] = v;',
+      false,
+    ],
+    [
+      'store32le',
+      4,
+      'D.memoryViews[i].setUint32(o, v, true);',
+      'D.memoryViews[i].setUint32(o, v, true);',
+      false,
+    ],
+    [
+      'store32be',
+      4,
+      'D.memoryViews[i].setUint32(o, v, false);',
+      'D.memoryViews[i].setUint32(o, v, false);',
+      false,
+    ],
+    [
+      'storeF32le',
+      4,
+      'if (v === v) D.memoryViews[i].setFloat32(o, v, true); else D.memoryViews[i].setUint32(o, 0x7fc00000, true);',
+      'if (v === v) D.memoryViews[i].setFloat32(o, v, true); else D.memoryViews[i].setUint32(o, 0x7fc00000, true);',
+      true,
+    ],
+    [
+      'storeF64le',
+      8,
+      'if (v === v) D.memoryViews[i].setFloat64(o, v, true); else { D.memoryViews[i].setUint32(o, 0, true); D.memoryViews[i].setUint32(o + 4, 0x7ff80000, true); }',
+      'if (v === v) D.memoryViews[i].setFloat64(o, v, true); else { D.memoryViews[i].setUint32(o, 0, true); D.memoryViews[i].setUint32(o + 4, 0x7ff80000, true); }',
+      true,
+    ],
+  ];
+  for (const [kind, size, writeStmt, fastWriteStmt, isFloat] of storeSpecs) {
+    if (!usedHelpers.has(kind)) continue;
+    const valGuard = isFloat ? 'typeof v === "number"' : '(v | 0) === v';
+    lines.push(
+      `function sm_${kind}(D, R, i, o, v) {`,
+      '  if (D) {',
+      '    const MB = D.memoryBytes;',
+      `    if (MB !== undefined && MB[i] !== undefined && D.memoryCodeMask[i] === 0 && (o | 0) === o && o >= 0 && o <= D.memoryLengths[i] - ${size} && ${valGuard}) {`,
+      '      const ms = D.memorySlots[i];',
+      '      if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) {',
+      `        ${writeStmt}`,
+      '        ms.version++;',
+      '        const VE = D.versionEpoch;',
+      '        if (VE !== undefined) VE[0]++;',
+      '        else D.bumpVersionEpoch();',
+      '        return;',
+      '      }',
+      '    }',
+      '  }',
+      `  R[i].${kind}(o, v);`,
+      '}',
+      `function smf_${kind}(D, R, i, o, v) {`,
+      `  if ((o | 0) === o && o >= 0 && o <= D.memoryLengths[i] - ${size} && ${valGuard}) {`,
+      '    const ms = D.memorySlots[i];',
+      '    if (ms.subscribers.size === 0 && (ms.waiters === undefined || ms.waiters.size === 0)) {',
+      `      ${fastWriteStmt}`,
+      '      ms.version++;',
+      '      D.versionEpoch[0]++;',
+      '      return;',
+      '    }',
+      '  }',
+      `  R[i].${kind}(o, v);`,
+      '}',
+    );
+  }
+  return lines;
+}
+
+function createSyncFrame(
+  host: ExecutionHost,
+  resources: readonly (readonly (readonly [ResourceKind, string])[])[],
+  directResources: boolean,
+  hoistConstResistors: boolean,
+  constIntentCounts: readonly number[],
+  fn?: readonly ((host: ExecutionHost, ...args: unknown[]) => unknown)[],
+): SyncFrame {
+  const handles = resources.map((specs) =>
+    bindHandles(host, specs as readonly (readonly [ResourceKind, string])[]),
+  );
+  const direct = directResources
+    ? resources.map((specs) =>
+        specs.length && typeof host.bindDirect === 'function'
+          ? host.bindDirect(specs as readonly (readonly [ResourceKind, string])[])
+          : null,
+      )
+    : undefined;
+  const constIntents = hoistConstResistors
+    ? constIntentCounts.map((count) =>
+        count > 0 ? new Array<unknown>(count).fill(undefined) : null,
+      )
+    : undefined;
+  const fastMasks = new Uint8Array(resources.length);
+  if (direct !== undefined) {
+    for (let i = 0; i < resources.length; i++) {
+      const d = direct[i];
+      if (d === undefined || d === null) continue;
+      const specs = resources[i]!;
+      let allPins = d.deferredCount !== undefined && d.deferredCount.length > 0;
+      let allStates = d.stateSlots !== undefined;
+      let allConst = d.constants !== undefined && d.constantMask !== undefined;
+      for (let k = 0; k < specs.length; k++) {
+        const kind = specs[k]![0];
+        if (kind === 'pin') {
+          if (
+            d.pins[k] === undefined ||
+            d.pinSlots[k]! < 0 ||
+            (d.dead !== undefined && d.dead[d.pinSlots[k]!] !== 0)
+          ) {
+            allPins = false;
+          }
+        } else if (kind === 'state') {
+          if (d.stateIndices[k]! < 0 || d.stateSlots?.[k] === undefined) allStates = false;
+        } else if (kind === 'const' || kind === 'property') {
+          if (d.constantMask![k] === 0) allConst = false;
+        }
+      }
+      let mask = 0;
+      if (allPins) mask |= 1;
+      if (allStates) {
+        mask |= 2;
+        if (
+          d.stateDirty !== undefined &&
+          d.stateDirtyPending !== undefined &&
+          d.versionEpoch !== undefined
+        ) {
+          mask |= 8;
+        }
+      }
+      if (allConst) mask |= 4;
+      let allMems =
+        d.memoryBytes !== undefined &&
+        d.memoryViews !== undefined &&
+        d.memoryLengths !== undefined &&
+        d.memorySlots !== undefined &&
+        d.memoryCodeMask !== undefined &&
+        d.versionEpoch !== undefined;
+      if (allMems) {
+        for (let k = 0; k < specs.length; k++) {
+          if (specs[k]![0] === 'memory') {
+            if (
+              d.memoryBytes![k] === undefined ||
+              d.memoryCodeMask![k] !== 0 ||
+              d.memorySlots![k] === undefined
+            ) {
+              allMems = false;
+              break;
+            }
+          }
+        }
+      }
+      if (allMems) mask |= 16;
+      fastMasks[i] = mask;
+    }
+  }
+  return fn !== undefined
+    ? { h: handles, d: direct, ci: constIntents, m: fastMasks, fn }
+    : { h: handles, d: direct, ci: constIntents, m: fastMasks };
+}
+
 interface SyncFrame {
   readonly h: readonly (readonly ResourceHandle[])[];
   readonly d: readonly (DirectResumableResources | null)[] | undefined;
   readonly ci: readonly (unknown[] | null)[] | undefined;
   readonly m: Uint8Array;
+  readonly fn?: readonly ((host: ExecutionHost, ...args: unknown[]) => unknown)[] | undefined;
 }
 
 const emptyHandles: readonly ResourceHandle[] = Object.freeze([]);
