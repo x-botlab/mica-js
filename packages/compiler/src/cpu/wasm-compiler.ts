@@ -640,7 +640,7 @@ function isFlagBarrierLoadStore(
       const constAddr = (addrCv & space.addressMask) >>> 0;
       const width = unpackMemWidth(tape[base + 4]!);
       const range = findStaticRange(space, constAddr, width);
-      if (range !== undefined && range.writable && !range.executable) return false;
+      if (isDirectWritableRange(range)) return false;
     }
     return true;
   }
@@ -2495,7 +2495,7 @@ function analyzeStripMinedLoops(
           const cAddr = (constCv & space.addressMask) >>> 0;
           const range = findStaticRange(space, cAddr, width);
           if (range !== undefined) {
-            if (isWrite && (!range.writable || range.executable)) {
+            if (isWrite && !isDirectWritableRange(range)) {
               allMemOk = false;
               break;
             }
@@ -2731,6 +2731,28 @@ function analyzeStripMinedLoops(
   return result;
 }
 
+let activeSafeExecWrites: ReadonlySet<string> | undefined;
+
+function isDirectWritableRange(range: CpuSpaceLayout['staticRanges'][number] | undefined): boolean {
+  if (range === undefined || !range.writable) return false;
+  if (!range.executable) return true;
+  return (
+    activeSafeExecWrites !== undefined &&
+    range.memory !== undefined &&
+    activeSafeExecWrites.has(range.memory)
+  );
+}
+
+function isDirectWritableSpace(space: CpuSpaceLayout): boolean {
+  if (!space.directMode || !space.directWritable) return false;
+  if (!space.directExecutable) return true;
+  return (
+    activeSafeExecWrites !== undefined &&
+    space.directMemory !== undefined &&
+    activeSafeExecWrites.has(space.directMemory)
+  );
+}
+
 /**
  * Compiles one or more connected CpuBlocks into a standalone WebAssembly.Module
  * executing directly against the shared CpuArena memory.
@@ -2743,6 +2765,7 @@ export function compileCpuBlocksToWasm(
   cache?: CpuWasmArtifactCache,
   mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
   maxModuleBytes?: number,
+  safeExecutableWriteMemories?: ReadonlySet<string>,
 ): CpuCompiledArtifact | undefined {
   const wasmApi = getWasmHostApi();
   if (wasmApi === undefined || blocks.length === 0) return undefined;
@@ -2772,15 +2795,49 @@ export function compileCpuBlocksToWasm(
   }
   const effectiveBudget =
     maxModuleBytes ?? (tier === 2 ? detectCpuWasmSyncBudget() : CPU_WASM_MODULE_BUDGET);
+  const safeExecSeg =
+    safeExecutableWriteMemories !== undefined && safeExecutableWriteMemories.size > 0
+      ? `|se=${[...safeExecutableWriteMemories].sort().join(',')}`
+      : '';
   const cacheKey = `${tier}|b=${effectiveBudget}|${layout.signature}|c${coreIndex}|${blocks
     .map((b) => `${b.entryPc.toString(16)}:${b.codeHash}:${b.opCount}:${hashBlockIr(b)}`)
-    .join(',')}|ic=${icKey}`;
+    .join(',')}|ic=${icKey}${safeExecSeg}`;
 
   if (cache !== undefined) {
     const cached = cache.get(cacheKey);
     if (cached !== undefined) return cached;
   }
 
+  const savedSafeExec = activeSafeExecWrites;
+  activeSafeExecWrites = safeExecutableWriteMemories;
+  try {
+    return compileCpuBlocksToWasmInner(
+      wasmApi,
+      layout,
+      core,
+      blocks,
+      tier,
+      cache,
+      cacheKey,
+      mmioProfiles,
+      effectiveBudget,
+    );
+  } finally {
+    activeSafeExecWrites = savedSafeExec;
+  }
+}
+
+function compileCpuBlocksToWasmInner(
+  wasmApi: NonNullable<ReturnType<typeof getWasmHostApi>>,
+  layout: CpuArenaLayout,
+  core: CpuArenaLayout['cores'][number],
+  blocks: readonly CpuBlock[],
+  tier: 1 | 2,
+  cache: CpuWasmArtifactCache | undefined,
+  cacheKey: string,
+  mmioProfiles: ReadonlyMap<number, CpuMmioProfile> | undefined,
+  effectiveBudget: number,
+): CpuCompiledArtifact | undefined {
   const blockIndexByPc = new Map<number, number>();
   blocks.forEach((b, idx) => blockIndexByPc.set(b.entryPc >>> 0, idx));
 
@@ -4548,9 +4605,8 @@ function emitBlockBody(
           !space.directMode && constAddr !== undefined
             ? findStaticRange(space, constAddr, width)
             : undefined;
-        const directFast = space.directMode && space.directWritable && !space.directExecutable;
-        const staticFast =
-          staticRange !== undefined && staticRange.writable && !staticRange.executable;
+        const directFast = isDirectWritableSpace(space);
+        const staticFast = isDirectWritableRange(staticRange);
         if (!directFast && !staticFast) {
           sawExternalMmio = true;
           sawMmioInThisInsn = true;
@@ -6411,14 +6467,14 @@ export function isSupportedInlineMmioFragment(
         if (space === undefined) return false;
         const width = unpackMemWidth(c);
         if (space.directMode) {
-          if (!space.directWritable || space.directExecutable) return false;
+          if (!isDirectWritableSpace(space)) return false;
           break;
         }
         const rawConst = constI32Vals.get(a);
         if (rawConst === undefined) return false;
         const constAddr = (rawConst & space.addressMask) >>> 0;
         const range = findStaticRange(space, constAddr, width);
-        if (range === undefined || !range.writable || range.executable) return false;
+        if (!isDirectWritableRange(range)) return false;
         break;
       }
       default:
@@ -6813,7 +6869,7 @@ function emitInlineMmioFragment(
         }
         const range =
           constAddr !== undefined ? findStaticRange(space, constAddr, width) : undefined;
-        if (range === undefined || !range.writable || range.executable) {
+        if (!isDirectWritableRange(range)) {
           throw new Error(`Unsupported inline MMIO STORE in space "${space.name}"`);
         }
         emitRamStore(
@@ -6822,7 +6878,7 @@ function emitInlineMmioFragment(
           bigEndian,
           () => w.i32Const(0),
           () => emitLocalGet(w, fMap[b]!),
-          range.arenaOffset + (constAddr! - range.base),
+          range!.arenaOffset + (constAddr! - range!.base),
           L,
         );
         if (layout.cores.length > 1) {
@@ -7256,7 +7312,7 @@ function emitSpaceStore(
 
   if (constAddr !== undefined) {
     if (space.directMode) {
-      if (space.directWritable && !space.directExecutable) {
+      if (isDirectWritableSpace(space)) {
         emitDirectRamStore(() => w.i32Const(0), space.directArenaBase + constAddr);
         if (layout.cores.length > 1) {
           w.i32Const(constAddr | 0);
@@ -7274,7 +7330,7 @@ function emitSpaceStore(
 
     const range = findStaticRange(space, constAddr, width);
     if (range !== undefined) {
-      if (range.writable && !range.executable) {
+      if (isDirectWritableRange(range)) {
         emitDirectRamStore(() => w.i32Const(0), range.arenaOffset + (constAddr - range.base));
         if (layout.cores.length > 1) {
           w.i32Const(constAddr | 0);
@@ -7283,11 +7339,15 @@ function emitSpaceStore(
         }
         return;
       }
-      w.i32Const(constAddr | 0);
-      emitLocalSet(w, L.lTmpAddr);
-      emitSlowWrite();
-      emitPeerReservationInvalidation(w, layout, core, space.index, L);
-      return;
+      if (!range.writable) {
+        w.i32Const(constAddr | 0);
+        emitLocalSet(w, L.lTmpAddr);
+        emitSlowWrite();
+        emitPeerReservationInvalidation(w, layout, core, space.index, L);
+        return;
+      }
+      // Writable+executable range with active code elsewhere: fall through to Soft-TLB so
+      // non-executed pages still fast-write while executed pages trap into slowWrite (SMC).
     }
 
     w.i32Const(constAddr | 0);
@@ -7352,7 +7412,7 @@ function emitSpaceStore(
   }
   emitLocalSet(w, L.lTmpAddr);
 
-  if (space.directMode && space.directWritable && !space.directExecutable) {
+  if (isDirectWritableSpace(space)) {
     emitDirectRamStore(() => emitLocalGet(w, L.lTmpAddr), space.directArenaBase);
     emitPeerReservationInvalidation(w, layout, core, space.index, L);
     return;

@@ -42,6 +42,7 @@ export interface CpuStaticRangeLayout {
   readonly arenaOffset: number;
   readonly writable: boolean;
   readonly executable: boolean;
+  readonly memory?: string | undefined;
 }
 
 export interface CpuSpaceSpec {
@@ -197,6 +198,7 @@ export interface CpuSpaceLayout {
   readonly directArenaBase: number;
   readonly directWritable: boolean;
   readonly directExecutable: boolean;
+  readonly directMemory?: string | undefined;
   readonly unmappedFault: boolean;
   readonly staticRanges: readonly CpuStaticRangeLayout[];
 }

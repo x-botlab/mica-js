@@ -767,13 +767,13 @@ export class CpuCoreImpl implements ClockAttachedCore {
     this.clearDispatchTable();
   }
 
-  invalidateCodeRange(memoryName: string, startOffset?: number, size?: number): void {
+  invalidateCodeRange(memoryName: string, startOffset?: number, size?: number): boolean {
     if (startOffset === undefined || size === undefined) {
       this.blockCache.clear();
       this.singleInsnCache.clear();
       this.fastDispatch.fill(undefined);
       this.clearDispatchTable();
-      return;
+      return true;
     }
     const endOffset = startOffset + size;
     let deletedAny = false;
@@ -805,6 +805,25 @@ export class CpuCoreImpl implements ClockAttachedCore {
       }
     }
     if (deletedAny) this.clearDispatchTable();
+    return deletedAny;
+  }
+
+  invalidateCompiledModulesForWritableExecTransition(): void {
+    let anyDropped = false;
+    const dropCompiled = (cache: Map<number, CompiledBlockEntry>) => {
+      for (const entry of cache.values()) {
+        if (entry.tier1 !== undefined || entry.tier2 !== undefined) {
+          entry.tier1 = undefined;
+          entry.tier2 = undefined;
+          entry.tier2Attempted = false;
+          entry.tier2MemberPcs = undefined;
+          anyDropped = true;
+        }
+      }
+    };
+    dropCompiled(this.blockCache);
+    dropCompiled(this.singleInsnCache);
+    if (anyDropped) this.clearDispatchTable();
   }
 
   invalidateBreakpointsOrDebug(): void {
@@ -889,11 +908,13 @@ export class CpuCoreImpl implements ClockAttachedCore {
         }
       },
       onExecutableWrite: (memoryName: string, offset: number, size: number) => {
-        const slot = instance.memoryResources.get(memoryName);
-        if (slot !== undefined) board.invalidate(slot);
-        this.runtime.onMemoryChanged(memoryName, offset, size);
-        this.activeBurstExternalEffect = true;
-        this.flagReschedule();
+        const anyInvalidated = this.runtime.onMemoryChanged(memoryName, offset, size);
+        if (anyInvalidated) {
+          const slot = instance.memoryResources.get(memoryName);
+          if (slot !== undefined) board.invalidate(slot);
+          this.activeBurstExternalEffect = true;
+          this.flagReschedule();
+        }
       },
       onMmioICPromoted: (_pc: number, profile: CpuMmioProfile) => {
         for (const existing of this.mmioProfiles.values()) {
@@ -1194,6 +1215,14 @@ export class CpuCoreImpl implements ClockAttachedCore {
       this.runtime.ensurePinsPromoted(entry.readsPins);
     }
 
+    if (win.range.writable && win.range.executable) {
+      this.runtime.markExecutableWritableRange(
+        entry.codeMemory,
+        entry.codeOffset,
+        optBlock.byteLength,
+      );
+    }
+
     if (singleInstruction) {
       this.singleInsnCache.set(uPc, entry);
     } else {
@@ -1245,6 +1274,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
 
     if (region.length < 2) return undefined;
 
+    const safeExecWrites = this.runtime.getSafeExecutableWriteMemories();
     // Shrink by half until within current JS host's Tier-2 synchronous Wasm budget
     let count = region.length;
     while (count >= 2) {
@@ -1257,6 +1287,8 @@ export class CpuCoreImpl implements ClockAttachedCore {
         2,
         SHARED_WASM_CACHE,
         this.mmioProfiles,
+        undefined,
+        safeExecWrites,
       );
       if (SHARED_WASM_CACHE.stats().moduleCacheHits > beforeHits) {
         this.wasmCacheHits++;
@@ -1584,6 +1616,8 @@ export class CpuCoreImpl implements ClockAttachedCore {
               1,
               SHARED_WASM_CACHE,
               this.mmioProfiles,
+              undefined,
+              this.runtime.getSafeExecutableWriteMemories(),
             );
             if (SHARED_WASM_CACHE.stats().moduleCacheHits > beforeHits) {
               this.wasmCacheHits++;
@@ -2260,10 +2294,50 @@ export class CpuInstanceRuntime {
     );
   }
 
-  onMemoryChanged(name: string, offset?: number, size?: number): void {
-    for (const core of this.cores) {
-      core.invalidateCodeRange(name, offset, size);
+  private readonly executedWritableMemories = new Set<string>();
+  private safeExecWriteCache: ReadonlySet<string> | undefined;
+
+  getSafeExecutableWriteMemories(): ReadonlySet<string> {
+    if (this.safeExecWriteCache !== undefined) return this.safeExecWriteCache;
+    const safe = new Set<string>();
+    for (const sp of this.spaces) {
+      if (sp.disposed) continue;
+      for (const r of sp.memRanges) {
+        if (r.writable && r.executable && !this.executedWritableMemories.has(r.memory)) {
+          safe.add(r.memory);
+        }
+      }
     }
+    this.safeExecWriteCache = safe;
+    return safe;
+  }
+
+  markExecutableWritableRange(memoryName: string, memOffset: number, byteLength: number): void {
+    let newlyExecuted = !this.executedWritableMemories.has(memoryName);
+    for (const sp of this.spaces) {
+      if (!sp.disposed) {
+        if (sp.markExecutedMemoryRange(memoryName, memOffset, byteLength)) {
+          newlyExecuted = true;
+        }
+      }
+    }
+    if (newlyExecuted && !this.executedWritableMemories.has(memoryName)) {
+      this.executedWritableMemories.add(memoryName);
+      this.safeExecWriteCache = undefined;
+      for (const core of this.cores) {
+        core.invalidateCompiledModulesForWritableExecTransition();
+      }
+    }
+  }
+
+  onMemoryChanged(name: string, offset?: number, size?: number): boolean {
+    let anyInvalidated = false;
+    for (const core of this.cores) {
+      if (core.invalidateCodeRange(name, offset, size)) {
+        anyInvalidated = true;
+      }
+    }
+    return anyInvalidated;
   }
 
   finalizeArena(): void {

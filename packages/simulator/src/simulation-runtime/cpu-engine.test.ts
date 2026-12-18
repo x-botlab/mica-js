@@ -4519,4 +4519,153 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     expect(performance.now() - tCall0).toBeLessThan(500);
     board.dispose();
   });
+
+  it('33. writable+executable SRAM allows direct/TLB stores with zero Flash recompilation storm while preserving exact RAM SMC', () => {
+    const modelB = createDeviceBuilder({ name: 'exec_sram_mcu' });
+    modelB.memory({ name: 'flash', length: 0x4000, public: true });
+    modelB.memory({ name: 'sram', length: 0x4000, public: true });
+    const model = modelB.finish();
+
+    let decodeCount = 0;
+    let ramDecodeCount = 0;
+    let reg!: CpuRegistration;
+    let sramView!: BorrowedBytes;
+
+    const flashImg = new Uint8Array(0x4000);
+    const fdv = new DataView(flashImg.buffer);
+    fdv.setUint32(0x1000, 1, true);
+    fdv.setUint32(0x0000, 0x01, true);
+    fdv.setUint32(0x0004, 0x05, true);
+    fdv.setUint32(0x0008, 0x05, true);
+    fdv.setUint32(0x000c, 0x02, true);
+    fdv.setUint32(0x0010, 0x04, true);
+
+    const ramCode = new Uint8Array(4);
+    new DataView(ramCode.buffer).setUint32(0, 0x03 | (10 << 8), true);
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'exec_sram_mcu',
+        model,
+        create(ctx: DeviceContext<object, object, { readonly sram: BorrowedBytes }>) {
+          sramView = ctx.memory.sram;
+          const clk = ctx.createClockDomain({ cyclePs: 10 });
+          const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32, pageBits: 12 });
+          bus.mapMemory({
+            base: 0x0800_0000,
+            size: 0x4000,
+            memory: 'flash',
+            writable: false,
+            executable: true,
+          });
+          bus.mapMemory({
+            base: 0x2000_0000,
+            size: 0x4000,
+            memory: 'sram',
+            writable: true,
+            executable: true,
+          });
+          ctx.loadBytes('flash', flashImg, 0);
+          ctx.loadBytes('sram', ramCode, 0x2000);
+          reg = ctx.attachCpu({
+            id: 'cpu0',
+            isaId: 'exec-sram-test',
+            clock: clk,
+            codeSpace: bus,
+            endianness: 'little',
+            registers: [
+              { name: 'pc', type: 'u32', role: 'pc', initial: 0x0800_0000 },
+              { name: 'r0', type: 'u32', initial: 0 },
+              { name: 'r1', type: 'u32', initial: 0x2000_0040 },
+              { name: 'r2', type: 'u32', initial: 100_000 },
+              { name: 'r3', type: 'u32', initial: 0 },
+            ],
+            decodeInstruction(pc, code, codeBase, b) {
+              decodeCount++;
+              if (pc >>> 0 >= 0x2000_0000) ramDecodeCount++;
+              const off = (pc - codeBase) >>> 0;
+              const word =
+                (code[off]! |
+                  (code[off + 1]! << 8) |
+                  (code[off + 2]! << 16) |
+                  (code[off + 3]! << 24)) >>>
+                0;
+              const op = word & 0xff;
+              const imm = (word >>> 8) & 0xff_ffff;
+              if (op === 0x01) {
+                const inc = b.load('code', 4, b.constI32(0x0800_1000), false);
+                const next = b.addI32(b.readReg('r0'), inc);
+                b.writeReg('r0', next);
+                b.store('code', 4, b.readReg('r1'), next);
+                b.store('code', 4, b.constI32(0x2000_0100), next);
+                const rem = b.subI32(b.readReg('r2'), b.constI32(1));
+                b.writeReg('r2', rem);
+                const loopBack = b.gtSI32(rem, b.constI32(0));
+                b.condBranch(loopBack, pc, (pc + 4) >>> 0);
+                return { size: 4, cycles: 2, terminatesBlock: true };
+              }
+              if (op === 0x02) {
+                b.jump(b.constI32(0x2000_2000));
+                return { size: 4, cycles: 1, terminatesBlock: true };
+              }
+              if (op === 0x03) {
+                b.writeReg('r0', b.addI32(b.readReg('r0'), b.constI32(imm)));
+                b.jump(b.constI32(0x0800_0008));
+                return { size: 4, cycles: 1, terminatesBlock: true };
+              }
+              if (op === 0x04) {
+                b.store('code', 4, b.readReg('r1'), b.readReg('r0'));
+                const patched = b.readReg('r3');
+                b.store('code', 4, b.constI32(0x2000_2000), patched);
+                b.jump(b.constI32(0x2000_2000));
+                return { size: 4, cycles: 2, terminatesBlock: true };
+              }
+              b.halt();
+              return { size: 4, cycles: 1, terminatesBlock: true };
+            },
+          });
+          return { sync() {}, dispose() {} };
+        },
+      },
+    ]);
+
+    const board = createBoard(
+      lib,
+      { instances: [{ id: 'u', type: 'exec_sram_mcu' }], nets: [] },
+      { execution: 'throughput' },
+    );
+
+    const readSramU32 = (off: number): number => {
+      const b = sramView.slice(off, off + 4);
+      return new DataView(b.buffer, b.byteOffset, 4).getUint32(0, true);
+    };
+
+    const t0 = performance.now();
+    board.runUntil(5_000_000);
+    const phase1Ms = performance.now() - t0;
+
+    expect(reg.handle.readReg('r0')).toBe(100_000);
+    expect(reg.handle.readReg('r2')).toBe(0);
+    expect(readSramU32(0x0040)).toBe(100_000);
+    expect(readSramU32(0x0100)).toBe(100_000);
+    expect(decodeCount).toBeLessThanOrEqual(4);
+    expect(ramDecodeCount).toBe(0);
+    expect(phase1Ms).toBeLessThan(500);
+
+    reg.handle.writeReg('pc', 0x0800_000c);
+    reg.handle.resume();
+    board.runUntil(5_010_000);
+    expect(reg.handle.readReg('r0')).toBe(100_010);
+    expect(ramDecodeCount).toBe(1);
+
+    reg.handle.writeReg('r3', 0x03 | (87 << 8));
+    reg.handle.writeReg('pc', 0x0800_0010);
+    reg.handle.resume();
+    board.runUntil(5_020_000);
+    expect(reg.handle.readReg('r0')).toBe(100_097);
+    expect(readSramU32(0x0040)).toBe(100_010);
+    expect(ramDecodeCount).toBe(2);
+
+    board.dispose();
+  });
 });
