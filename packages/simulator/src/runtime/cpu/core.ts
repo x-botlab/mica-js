@@ -36,6 +36,7 @@ import {
   createCpuArenaViews,
   createCpuTrampoline,
   createSynchronousFunctionLibrary,
+  detectCpuWasmSyncBudget,
   getWasmHostApi,
   instantiateCpuArtifact,
   optimizeCpuBlock,
@@ -163,6 +164,7 @@ interface CompiledBlockEntry {
   execCount: number;
   tier1?: CpuCompiledInstance | undefined;
   tier2?: CpuCompiledInstance | undefined;
+  tier1Attempted: boolean;
   tier2Attempted: boolean;
   tier2MemberPcs?: readonly number[] | undefined;
   dynamicTargets?: number[] | undefined;
@@ -315,6 +317,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
 
   private readonly blockCache = new Map<number, CompiledBlockEntry>();
   private readonly singleInsnCache = new Map<number, CompiledBlockEntry>();
+  private readonly trackedCodeMemories = new Set<string>();
   private readonly fastDispatch = new Array<CompiledBlockEntry | undefined>(1024).fill(undefined);
   private readonly mmioProfiles = new Map<number, CpuMmioProfile>();
   private mmioProfileVersion = 0;
@@ -768,9 +771,13 @@ export class CpuCoreImpl implements ClockAttachedCore {
   }
 
   invalidateCodeRange(memoryName: string, startOffset?: number, size?: number): boolean {
+    if (!this.trackedCodeMemories.has(memoryName)) {
+      return false;
+    }
     if (startOffset === undefined || size === undefined) {
       this.blockCache.clear();
       this.singleInsnCache.clear();
+      this.trackedCodeMemories.clear();
       this.fastDispatch.fill(undefined);
       this.clearDispatchTable();
       return true;
@@ -814,6 +821,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       for (const entry of cache.values()) {
         if (entry.tier1 !== undefined || entry.tier2 !== undefined) {
           entry.tier1 = undefined;
+          entry.tier1Attempted = false;
           entry.tier2 = undefined;
           entry.tier2Attempted = false;
           entry.tier2MemberPcs = undefined;
@@ -829,6 +837,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
   invalidateBreakpointsOrDebug(): void {
     this.blockCache.clear();
     this.singleInsnCache.clear();
+    this.trackedCodeMemories.clear();
     this.fastDispatch.fill(undefined);
     this.clearDispatchTable();
     this.tier0DebugLayout = undefined;
@@ -1205,6 +1214,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       readsPins: parsePinReads(optBlock),
       writesPins: parsePinWrites(optBlock),
       execCount: 0,
+      tier1Attempted: false,
       tier2Attempted: false,
       tableSlot: 0,
       tableSlotVersion: 0,
@@ -1223,6 +1233,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       );
     }
 
+    this.trackedCodeMemories.add(entry.codeMemory);
     if (singleInstruction) {
       this.singleInsnCache.set(uPc, entry);
     } else {
@@ -1590,6 +1601,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       if (wasmAvailable) {
         if (entry.compiledIcVersion !== this.mmioProfileVersion) {
           entry.tier1 = undefined;
+          entry.tier1Attempted = false;
           entry.tier2 = undefined;
           entry.tier2Attempted = false;
           entry.tier2MemberPcs = undefined;
@@ -1607,18 +1619,36 @@ export class CpuCoreImpl implements ClockAttachedCore {
           compiled = entry.tier2;
         }
         if (compiled === undefined && entry.execCount >= TIER1_THRESHOLD) {
-          if (entry.tier1 === undefined) {
+          if (entry.tier1 === undefined && !entry.tier1Attempted) {
+            entry.tier1Attempted = true;
             const beforeHits = SHARED_WASM_CACHE.stats().moduleCacheHits;
-            const art = compileCpuBlocksToWasm(
-              this.layout,
-              this.index,
-              [entry.block],
-              1,
-              SHARED_WASM_CACHE,
-              this.mmioProfiles,
-              undefined,
-              this.runtime.getSafeExecutableWriteMemories(),
-            );
+            const safeExecWrites = this.runtime.getSafeExecutableWriteMemories();
+            const syncBudget = detectCpuWasmSyncBudget();
+            let art =
+              syncBudget > 0
+                ? compileCpuBlocksToWasm(
+                    this.layout,
+                    this.index,
+                    [entry.block],
+                    1,
+                    SHARED_WASM_CACHE,
+                    this.mmioProfiles,
+                    syncBudget,
+                    safeExecWrites,
+                  )
+                : undefined;
+            if (art === undefined && syncBudget > 0 && this.mmioProfiles.size > 0) {
+              art = compileCpuBlocksToWasm(
+                this.layout,
+                this.index,
+                [entry.block],
+                1,
+                SHARED_WASM_CACHE,
+                undefined,
+                syncBudget,
+                safeExecWrites,
+              );
+            }
             if (SHARED_WASM_CACHE.stats().moduleCacheHits > beforeHits) {
               this.wasmCacheHits++;
             }
@@ -1780,6 +1810,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     this.clock.detachCore(this);
     this.blockCache.clear();
     this.singleInsnCache.clear();
+    this.trackedCodeMemories.clear();
     this.fastDispatch.fill(undefined);
     this.mmioProfiles.clear();
   }
@@ -3280,6 +3311,17 @@ export function runCpuCoresThroughput(
     }
     const interCoreQuantum = Math.min(board.cpuQuantum, Math.max(minCyclePs * 16, 100_000));
     let sliceHorizon = Math.min(hardLimit, board.time + interCoreQuantum);
+    if (SCRATCH_READY.length < SCRATCH_RUNNABLE.length) {
+      // One or more runnable peers are already ahead of board.time (e.g. a 1-cycle overshoot).
+      // Clamp sliceHorizon to the earliest leading peer so lagging cores catch up instead of
+      // sprinting a full interCoreQuantum past a leading peer and reading stale shared memory.
+      for (let i = 0; i < SCRATCH_RUNNABLE.length; i++) {
+        const c = SCRATCH_RUNNABLE[i]!;
+        if (c.localTimePs > board.time && c.localTimePs < sliceHorizon) {
+          sliceHorizon = c.localTimePs;
+        }
+      }
+    }
     let hadAnyExternal = false;
 
     for (let i = 0; i < SCRATCH_READY.length; i++) {

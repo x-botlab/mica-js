@@ -4668,4 +4668,139 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
 
     board.dispose();
   });
+
+  it('34. clamps multi-core throughput sliceHorizon to leading peer localTimePs so lagging core never reads stale shared SRAM', () => {
+    const runDual = (execution: 'throughput' | 'precise') => {
+      const db = createDeviceBuilder({ name: 'DualOvershootMcu' });
+      db.memory({ name: 'flash', length: 0x1000 });
+      db.memory({ name: 'sram', length: 0x1000 });
+      const model = db.finish();
+
+      const flashImg = new Uint8Array(0x1000);
+      const fdv = new DataView(flashImg.buffer);
+      fdv.setUint32(0x0000, 0x01, true);
+      fdv.setUint32(0x0004, 0x02, true);
+      fdv.setUint32(0x0008, 0x03, true);
+      fdv.setUint32(0x000c, 0x0f, true);
+      fdv.setUint32(0x0100, 0x11, true);
+      fdv.setUint32(0x0104, 0x12, true);
+      fdv.setUint32(0x0108, 0x13, true);
+      fdv.setUint32(0x010c, 0x0f, true);
+
+      let c0!: CpuRegistration;
+      let c1!: CpuRegistration;
+      const lib = createDeviceLibrary([
+        {
+          id: 'dual_overshoot',
+          model,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 4_000 });
+            const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32, pageBits: 12 });
+            bus.mapMemory({
+              base: 0,
+              size: 0x1000,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            bus.mapMemory({
+              base: 0x2000_0000,
+              size: 0x1000,
+              memory: 'sram',
+              writable: true,
+              executable: false,
+            });
+            ctx.loadBytes('flash', flashImg, 0);
+
+            const decode = (pc: number, code: Uint8Array, codeBase: number, b: CpuIrBuilder) => {
+              const off = (pc - codeBase) >>> 0;
+              const word =
+                (code[off]! |
+                  (code[off + 1]! << 8) |
+                  (code[off + 2]! << 16) |
+                  (code[off + 3]! << 24)) >>>
+                0;
+              if (word === 0x01) {
+                b.branch(0x0004);
+                return { size: 4, cycles: 2, terminatesBlock: true };
+              }
+              if (word === 0x02) {
+                b.branch(0x0008);
+                return { size: 4, cycles: 25, terminatesBlock: true };
+              }
+              if (word === 0x03) {
+                b.store('code', 4, b.constI32(0x2000_0000), b.constI32(0xcafe_babe | 0));
+                b.branch(0x000c);
+                return { size: 4, cycles: 1, terminatesBlock: true };
+              }
+              if (word === 0x11) {
+                const rem = b.subI32(b.readReg('r1'), b.constI32(1));
+                b.writeReg('r1', rem);
+                b.condBranch(b.gtSI32(rem, b.constI32(0)), 0x0100, 0x0104);
+                return { size: 4, cycles: 1, terminatesBlock: true };
+              }
+              if (word === 0x12) {
+                b.branch(0x0108);
+                return { size: 4, cycles: 10, terminatesBlock: true };
+              }
+              if (word === 0x13) {
+                b.writeReg('r0', b.load('code', 4, b.constI32(0x2000_0000), false));
+                b.branch(0x010c);
+                return { size: 4, cycles: 1, terminatesBlock: true };
+              }
+              b.halt();
+              return { size: 4, cycles: 1, terminatesBlock: true };
+            };
+
+            c0 = ctx.attachCpu({
+              id: 'core0',
+              isaId: 'dual-overshoot',
+              clock: clk,
+              codeSpace: bus,
+              endianness: 'little',
+              registers: [
+                { name: 'pc', type: 'u32', role: 'pc', initial: 0x0000 },
+                { name: 'r0', type: 'u32', initial: 0 },
+                { name: 'r1', type: 'u32', initial: 0 },
+              ],
+              decodeInstruction: decode,
+            });
+            c1 = ctx.attachCpu({
+              id: 'core1',
+              isaId: 'dual-overshoot',
+              clock: clk,
+              codeSpace: bus,
+              endianness: 'little',
+              registers: [
+                { name: 'pc', type: 'u32', role: 'pc', initial: 0x0100 },
+                { name: 'r0', type: 'u32', initial: 0 },
+                { name: 'r1', type: 'u32', initial: 25 },
+              ],
+              decodeInstruction: decode,
+            });
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'u', type: 'dual_overshoot' }], nets: [] },
+        { execution },
+      );
+      board.runUntil(400_000);
+      const observed = (c1.handle.readReg('r0') as number) >>> 0;
+      const c0Halted = c0.handle.runState === 'halt';
+      const c1Halted = c1.handle.runState === 'halt';
+      board.dispose();
+      return { observed, c0Halted, c1Halted };
+    };
+
+    const tp = runDual('throughput');
+    const pr = runDual('precise');
+    expect(tp).toEqual(pr);
+    expect(tp.observed).toBe(0xcafe_babe);
+    expect(tp.c0Halted).toBe(true);
+    expect(tp.c1Halted).toBe(true);
+  });
 });
