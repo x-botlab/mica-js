@@ -2718,4 +2718,208 @@ describe('Phase 3b Wasm switched-net and fused-reaction bridge', () => {
     expect(tpWasmRes.fusion.fusedSyncDispatches).toBeGreaterThanOrEqual(payload.length * 8);
     expect(tpWasmRes.jsSettleCalls).toBeLessThanOrEqual(4);
   });
+
+  it('admits pure scalar state-expression-guarded reactions as skip guards and invalidates on state change (#162)', () => {
+    const mcuBuilder = createDeviceBuilder({ name: 'StateGuardMcu' });
+    mcuBuilder.pin({ name: 'vdd', low: 0.8, high: 2.0 });
+    mcuBuilder.pin({ name: 'gnd', low: 0.8, high: 2.0 });
+    mcuBuilder.pin({ name: 'tx', low: 0.8, high: 2.0 });
+    mcuBuilder.pin({ name: 'wr', low: 0.8, high: 2.0 });
+    mcuBuilder.memory({ name: 'code', length: 64 });
+    mcuBuilder.state({ name: 'pc', type: types.number, initial: 0 });
+    mcuBuilder.state({ name: 'count', type: types.number, initial: 0 });
+    // MODER = 0x400 -> ((moder >> 10) & 3) == 1 (GPIO output, NOT AF=2!)
+    mcuBuilder.state({ name: 'moder', type: types.number, initial: 0x400 });
+    mcuBuilder.state({ name: 'guardHits', type: types.number, initial: 0 });
+
+    // State-expression-guarded reaction on `tx` (mirrors usart1StartPC5)
+    mcuBuilder.reaction(
+      {
+        name: 'txAfGuard',
+        sourcePath: ['tx', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'prev',
+        current: 'curr',
+        captures: [],
+      },
+      {},
+      (r) => {
+        r.if(
+          r.equal(
+            types.number,
+            r.bitAnd(
+              r.shiftRight(r.readState('moder', types.number), r.constant(types.number, 10)),
+              r.constant(types.number, 3),
+            ),
+            r.constant(types.number, 2),
+          ),
+          (t) => {
+            t.writeState(
+              'guardHits',
+              t.add(t.readState('guardHits', types.number), t.constant(types.number, 1)),
+            );
+          },
+        );
+      },
+    );
+    const mcuModel = mcuBuilder.finish();
+
+    // Peripheral with a Wasm-compilable reaction on `wr` that samples `tx` (so WasmSwitchedBridge is active
+    // and `tx` only has the state-guarded reaction `mcu.txAfGuard` as a directSync target)
+    const periphBuilder = createDeviceBuilder({ name: 'StateGuardSink' });
+    periphBuilder.pin({ name: 'tx', low: 0.8, high: 2.0 });
+    periphBuilder.pin({ name: 'wr', low: 0.8, high: 2.0 });
+    periphBuilder.state({ name: 'samples', type: types.number, initial: 0 });
+    periphBuilder.reaction(
+      {
+        name: 'onWr',
+        sourcePath: ['wr', 'sample', 'level'],
+        sourceType: types.logic,
+        previous: 'prev',
+        current: 'curr',
+        captures: [],
+      },
+      {},
+      (r, { previous, current }) => {
+        r.if(
+          r.and(r.equal(types.logic, previous, types.logic.members.low), (x) =>
+            x.equal(types.logic, current, types.logic.members.high),
+          ),
+          (t) => {
+            const bit = t.select(
+              types.number,
+              t.equal(types.logic, t.field(t.readSample('tx'), 'level'), types.logic.members.high),
+              (a) => a.constant(types.number, 1),
+              (b) => b.constant(types.number, 0),
+            );
+            t.writeState('samples', t.add(t.readState('samples', types.number), bit));
+          },
+        );
+      },
+    );
+    const periphModel = periphBuilder.finish();
+
+    const makeTranslate =
+      (flipModer: boolean): JitTranslate =>
+      ({ pc: startPc }, block) => {
+        if (startPc === 0) {
+          block.instruction({ pc: 0, nextPc: 1 }, (body) => {
+            const low = body.combineIntents(
+              body.resistor(body.pin('gnd'), body.constant(types.number, 25)),
+            );
+            const high = body.combineIntents(
+              body.resistor(body.pin('vdd'), body.constant(types.number, 25)),
+            );
+            body.writeIntent('wr', low);
+            body.writeIntent('tx', low);
+            body.elapse(body.constant(types.number, 2));
+            body.writeIntent('tx', high);
+            body.writeIntent('wr', high);
+            body.elapse(body.constant(types.number, 2));
+            body.writeState(
+              'count',
+              body.add(body.readState('count', types.number), body.constant(types.number, 1)),
+            );
+            body.if(
+              body.lessThan(body.readState('count', types.number), body.constant(types.number, 10)),
+              (t) => t.writeState('pc', t.constant(types.number, 0)),
+              (e) => e.writeState('pc', e.constant(types.number, 1)),
+            );
+          });
+        } else if (startPc === 1 && flipModer) {
+          block.instruction({ pc: 1, nextPc: 2 }, (body) => {
+            const low = body.combineIntents(
+              body.resistor(body.pin('gnd'), body.constant(types.number, 25)),
+            );
+            body.writeState('moder', body.constant(types.number, 0x800));
+            body.writeIntent('tx', low);
+            body.elapse(body.constant(types.number, 2));
+          });
+        } else {
+          block.instruction({ pc: startPc, nextPc: startPc }, (body) => {
+            body.stop();
+          });
+        }
+        return block.finish();
+      };
+
+    const runCase = (
+      execution: 'throughput' | 'precise',
+      wasmShards: boolean,
+      flipModer: boolean,
+    ) => {
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model: mcuModel,
+          create: (ctx) => {
+            const reg = ctx.attachJit({
+              entry: 'cpu',
+              code: 'code',
+              pc: 'pc',
+              translate: makeTranslate(flipModer),
+            });
+            return { sync() {}, dispose: () => reg.dispose() };
+          },
+        },
+        { id: 'sink', model: periphModel, create: () => ({ sync() {}, dispose() {} }) },
+      ]);
+      const board = createBoard(
+        lib,
+        {
+          instances: [
+            { id: 'mcu', type: 'mcu' },
+            { id: 'sink', type: 'sink' },
+          ],
+          nets: [
+            { id: 'vdd', voltage: 3.3, pins: [{ instance: 'mcu', pin: 'vdd' }] },
+            { id: 'gnd', voltage: 0, pins: [{ instance: 'mcu', pin: 'gnd' }] },
+            {
+              id: 'tx',
+              pins: [
+                { instance: 'mcu', pin: 'tx' },
+                { instance: 'sink', pin: 'tx' },
+              ],
+            },
+            {
+              id: 'wr',
+              pins: [
+                { instance: 'mcu', pin: 'wr' },
+                { instance: 'sink', pin: 'wr' },
+              ],
+            },
+          ],
+        },
+        { execution, wasmShards },
+      );
+      board.runUntil(10_000);
+      const instances = (board as unknown as { instances: readonly Instance[] }).instances;
+      const mcu = instances[0]!;
+      const sink = instances[1]!;
+      const guardHits = mcu.states.get('guardHits') as number;
+      const samples = sink.states.get('samples') as number;
+      const host = board as unknown as JitRuntimeHost;
+      const layout = buildMcuLayout(host, mcu);
+      const bridge = createBoardWasmBridge(host, mcu, layout);
+      const diag = bridge !== undefined ? wasmBridgeDiagnostics.get(bridge) : undefined;
+      const txIdx = layout.pins.get('tx')!;
+      board.dispose();
+      return { guardHits, samples, diag, txIdx };
+    };
+
+    // While moder=0x400 (state guard blocking), tx MUST be admitted into WasmSwitchedBridge skip guards!
+    const guarded = runCase('throughput', true, false);
+    expect(guarded.guardHits).toBe(0);
+    expect(guarded.samples).toBe(10);
+    expect(guarded.diag).toBeDefined();
+    expect(guarded.diag!.admittedMcuPinIndices).toContain(guarded.txIdx);
+
+    // When moder flips to 0x800 (AF=2), state guard stops blocking and txAfGuard fires with precise parity!
+    const pr = runCase('precise', false, true);
+    const tp = runCase('throughput', true, true);
+    expect(tp.guardHits).toBe(pr.guardHits);
+    expect(tp.guardHits).toBe(1);
+    expect(tp.samples).toBe(pr.samples);
+    expect(tp.samples).toBe(10);
+  });
 });
