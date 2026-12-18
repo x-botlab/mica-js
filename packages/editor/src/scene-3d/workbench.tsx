@@ -220,6 +220,7 @@ const READONLY_BLOCKED_COMMANDS = new Set<string>([
   'scene3d.delete',
   'scene3d.placeDevice',
   'scene3d.placeTemplate',
+  'scene3d.replaceDocument',
 ]);
 
 function meteredConnection(): boolean {
@@ -1398,6 +1399,18 @@ export async function createScene3DWorkbench(
       const { id } = params as { readonly id: string };
       return commitWaypoints(id, (waypoints) => {
         waypoints.length = 0;
+      });
+    },
+    'scene3d.replaceDocument': (params) => {
+      const nextDoc = (params as { readonly document: Scene3DDocument }).document;
+      return perform(() => session.replaceDocument(nextDoc)).then(() => {
+        const remaining = selectedIds.filter((id) =>
+          session.document.instances.some((inst) => inst.id === id),
+        );
+        if (remaining.length !== selectedIds.length) {
+          publishSelection(remaining);
+          void handlers['scene3d.select']?.({ ids: selectedIds });
+        }
       });
     },
   };
