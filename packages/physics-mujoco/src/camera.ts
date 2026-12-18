@@ -1802,6 +1802,7 @@ function tracePacket4Bvh(
   ozJ: number,
   laneMask: number,
   needNormals: boolean,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): void {
   if (tree.nodeUsed === 0) return;
 
@@ -3293,6 +3294,7 @@ function tracePacket4DirectBvh(
   camOzJ: number,
   laneMask: number,
   needNormals: boolean,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): void {
   if ((laneMask & 1) !== 0) {
     pktInvDx[0] = 1 / pktDx[0]!;
