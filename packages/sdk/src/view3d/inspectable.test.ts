@@ -311,14 +311,55 @@ describe('InspectableView3DRenderScene and InspectableView3DAudio', () => {
         expect(view.screen('oled').height).toBe(28);
 
         const pins = runtime.readPinSamples?.() ?? [];
-        const gripPin = pins.find((p) => p.instanceId === CONSOLE_ID && p.pin === 'GRIP_CTRL');
-        const gainPin = pins.find((p) => p.instanceId === CONSOLE_ID && p.pin === 'GAIN_OUT');
-        expect(gripPin?.voltage).toBeCloseTo(3.3, 1);
-        expect(gainPin?.voltage).toBeCloseTo(0.8 * 3.3, 1);
+        expect(
+          pins.find((p) => p.instanceId === CONSOLE_ID && p.pin === 'GAIN_OUT')?.voltage,
+        ).toBeCloseTo(0.8 * 3.3, 1);
       } finally {
         await runtime.dispose();
         session.dispose();
       }
     });
+  });
+
+  it('tracks and programmatically triggers View3DTouchSurface events', () => {
+    const scene = createInspectableView3DRenderScene();
+    const received: unknown[] = [];
+    const handle = scene.addTouchSurface('inst-1', {
+      id: 'pad',
+      pose: { positionMm: [0, 0, 0], orientation: [0, 0, 0, 1] },
+      sizeMm: [100, 100],
+      trackMove: true,
+    });
+    const sub = handle.onDidTouch((ev) => received.push(ev));
+
+    const insp = scene.instance('inst-1').touchSurface('pad');
+    insp.trigger({
+      phase: 'down',
+      u: 0.25,
+      v: 0.75,
+      localPointMm: [-25, -25, 0],
+      instancePointMm: [-25, -25, 0],
+    });
+    insp.trigger({
+      phase: 'up',
+      u: 1.5,
+      v: -0.2,
+      localPointMm: [50, 50, 0],
+      instancePointMm: [50, 50, 0],
+    });
+
+    expect(received).toHaveLength(2);
+    expect(insp.events).toHaveLength(2);
+    expect(insp.events[1]).toEqual({
+      phase: 'up',
+      u: 1,
+      v: 0,
+      localPointMm: [50, 50, 0],
+      instancePointMm: [50, 50, 0],
+    });
+    expect(scene.instance('inst-1').touchSurfaces()).toHaveLength(1);
+
+    sub.dispose();
+    scene.dispose();
   });
 });

@@ -6,7 +6,12 @@ import type {
   Scene3DPose,
 } from '@mica-js/document/scene-3d';
 import type { VerifiedPackage } from '../fused/package.js';
-import { createHeadlessControlHandle, NOOP_LED_HANDLE, NOOP_SCREEN_HANDLE } from './electrical.js';
+import {
+  createHeadlessControlHandle,
+  createHeadlessTouchSurfaceHandle,
+  NOOP_LED_HANDLE,
+  NOOP_SCREEN_HANDLE,
+} from './electrical.js';
 import { IDENTITY_POSE } from './helpers.js';
 import type {
   View3DActuator,
@@ -44,6 +49,7 @@ import type {
   View3DScreen,
   View3DScreenDescriptor,
   View3DSnapSurface,
+  View3DTouchSurface,
 } from './types.js';
 
 function withDefaultPose<T extends { readonly pose: Scene3DPose }>(
@@ -87,6 +93,7 @@ export function createRegistration(
   const leds = new Map<string, View3DLed>();
   const controls = new Map<string, View3DControl>();
   const screens = new Map<string, View3DScreenDescriptor>();
+  const touchSurfaces = new Map<string, View3DTouchSurface>();
   const nodes = new Map<string, View3DNode>();
   const pending: Promise<unknown>[] = [];
   let sealed = false;
@@ -148,6 +155,34 @@ export function createRegistration(
         (!finiteTuple(body.inertiaKgMm2, 3) || body.inertiaKgMm2.some((value) => value <= 0))
       ) {
         throw new Error(`physics/invalid-inertial: Body ${body.id} inertiaKgMm2 must be positive`);
+      }
+      if (body.initiallyActive !== undefined && typeof body.initiallyActive !== 'boolean') {
+        throw new Error(
+          `physics/invalid-body-state: Body ${body.id} initiallyActive must be a boolean`,
+        );
+      }
+      if (body.controllable !== undefined && typeof body.controllable !== 'boolean') {
+        throw new Error(
+          `physics/invalid-body-state: Body ${body.id} controllable must be a boolean`,
+        );
+      }
+      if (body.initiallyActive === false && body.controllable === false) {
+        throw new Error(
+          `physics/invalid-body-state: Inactive pool body ${body.id} cannot disable controllable`,
+        );
+      }
+      const isControllable = body.controllable === true || body.initiallyActive === false;
+      if (isControllable) {
+        if (body.kind !== 'dynamic') {
+          throw new Error(
+            `physics/invalid-body-state: Fixed body ${body.id} cannot be controllable or initiallyInactive`,
+          );
+        }
+        if (mount !== undefined) {
+          throw new Error(
+            `physics/invalid-body-state: Mounted body ${body.id} cannot be controllable or initiallyInactive`,
+          );
+        }
       }
     },
     addCollider(input) {
@@ -1044,6 +1079,43 @@ export function createRegistration(
       screens.set(descriptor.id, descriptor);
       return scene.addScreen?.(instance.id, fullScreen) ?? NOOP_SCREEN_HANDLE;
     },
+    addTouchSurface(input) {
+      requireOpen();
+      if (input === null || typeof input !== 'object') {
+        throw new Error('Invalid touch surface declaration');
+      }
+      if (typeof input.id !== 'string' || input.id.trim() === '' || touchSurfaces.has(input.id)) {
+        throw new Error(`Missing or duplicate touch surface ID ${JSON.stringify(input.id)}`);
+      }
+      if (input.label !== undefined && typeof input.label !== 'string') {
+        throw new Error(`TouchSurface ${input.id} label must be a string`);
+      }
+      if (input.body !== undefined && typeof input.body !== 'string') {
+        throw new Error(`TouchSurface ${input.id} body must be a string`);
+      }
+      if (
+        input.node !== undefined &&
+        (typeof input.node !== 'string' || input.node.trim() === '')
+      ) {
+        throw new Error(`TouchSurface ${input.id} node must be a non-empty string`);
+      }
+      if (input.pose !== undefined) checkPose(input.pose);
+      if (
+        input.sizeMm !== undefined &&
+        (!finiteTuple(input.sizeMm, 2) || input.sizeMm.some((value) => value <= 0))
+      ) {
+        throw new Error(`TouchSurface ${input.id} sizeMm must be 2 positive finite numbers`);
+      }
+      if (input.node === undefined && (input.pose === undefined || input.sizeMm === undefined)) {
+        throw new Error(`TouchSurface ${input.id} requires node or both pose and sizeMm`);
+      }
+      if (input.trackMove !== undefined && typeof input.trackMove !== 'boolean') {
+        throw new Error(`TouchSurface ${input.id} trackMove must be a boolean`);
+      }
+      const surface = structuredClone(input);
+      touchSurfaces.set(surface.id, surface);
+      return scene.addTouchSurface?.(instance.id, surface) ?? createHeadlessTouchSurfaceHandle();
+    },
   };
 
   return {
@@ -1075,6 +1147,7 @@ export function createRegistration(
         ...leds.values(),
         ...controls.values(),
         ...screens.values(),
+        ...touchSurfaces.values(),
         ...nodes.values(),
       ]) {
         if (item.body !== undefined && !bodies.has(item.body))
@@ -1104,6 +1177,15 @@ export function createRegistration(
           !bodies.has(joint.childBody)
         )
           throw new Error(`Joint ${joint.id} needs two distinct registered bodies`);
+        const childBody = bodies.get(joint.childBody);
+        if (
+          childBody !== undefined &&
+          (childBody.controllable === true || childBody.initiallyActive === false)
+        ) {
+          throw new Error(
+            `physics/invalid-body-state: Joint child body ${childBody.id} cannot be controllable or initiallyInactive`,
+          );
+        }
       }
       for (const actuator of actuators.values()) {
         const target = joints.get(actuator.joint);
@@ -1155,6 +1237,7 @@ export function createRegistration(
         beacons: [...beacons.values()],
         beaconReceivers: [...beaconReceivers.values()],
         screens: [...screens.values()],
+        ...(touchSurfaces.size > 0 ? { touchSurfaces: [...touchSurfaces.values()] } : {}),
       };
     },
   };

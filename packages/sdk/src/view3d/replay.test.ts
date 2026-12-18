@@ -2,6 +2,8 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  PHYSICS_BODY_FLAG_DISCONTINUOUS,
+  PHYSICS_BODY_FLAG_VISIBLE,
   Scene3DReplayError,
   decodeReplaySensorDebugSnapshot,
   encodeReplaySensorDebugSnapshot,
@@ -169,5 +171,69 @@ describe('Scene3D replay schema, validation, and interpolation', () => {
     expect(Array.from(decoded.rayArrays![0]!.endpointsMm)).toEqual([4, 5, 6]);
     expect(decoded.cameras?.[0]?.data).toBeInstanceOf(Float32Array);
     expect(Array.from(decoded.cameras![0]!.data)).toEqual([0.5]);
+  });
+
+  it('snaps replay frames across visibility transitions or discontinuous flags and parses touch stimuli', () => {
+    const rawBundle: Scene3DReplayBundle = {
+      version: 1,
+      meta: { createdAt: '2026-12-18T00:00:00.000Z', stepMs: 1, durationMs: 10, outcome: 'passed' },
+      recipe: {
+        document: {
+          version: 2,
+          dependencies: {},
+          instances: [],
+          mounts: [],
+          connections: [],
+        },
+        seed: 0,
+        stimuli: [
+          {
+            timeMs: 3,
+            kind: 'touch',
+            instanceId: '11111111-1111-4111-8111-111111111111',
+            surfaceId: 'board',
+            phase: 'up',
+            u: 0.5,
+            v: 0.5,
+            localPointMm: [0, 0, 0],
+            instancePointMm: [0, 5, 0],
+          },
+        ],
+      },
+      bodyOrder: [
+        { instanceId: '11111111-1111-4111-8111-111111111111', bodyId: 'pooled' },
+        { instanceId: '11111111-1111-4111-8111-111111111111', bodyId: 'teleported' },
+      ],
+      frames: [
+        {
+          simTimeMs: 0,
+          bodyPoses: [0, -1000, 0, 0, 0, 0, 1, 10, 5, 10, 0, 0, 0, 1],
+          bodyFlags: [0, PHYSICS_BODY_FLAG_VISIBLE],
+        },
+        {
+          simTimeMs: 10,
+          bodyPoses: [50, 10, 50, 0, 0, 0, 1, 90, 5, 90, 0, 0, 0, 1],
+          bodyFlags: [
+            PHYSICS_BODY_FLAG_VISIBLE | PHYSICS_BODY_FLAG_DISCONTINUOUS,
+            PHYSICS_BODY_FLAG_VISIBLE | PHYSICS_BODY_FLAG_DISCONTINUOUS,
+          ],
+        },
+      ],
+    };
+
+    const parsed = parseScene3DReplayBundle(serializeScene3DReplayBundle(rawBundle));
+    expect(parsed.recipe.stimuli[0]?.kind).toBe('touch');
+
+    const early = interpolateReplayPoseFrame(parsed, 2);
+    expect(early.bodyFlags?.[0]).toBe(0);
+    expect(early.bodyPoses[0]).toBe(0);
+    expect(early.bodyPoses[1]).toBe(-1000);
+    expect(early.bodyPoses[7]).toBe(10);
+
+    const late = interpolateReplayPoseFrame(parsed, 6);
+    expect(late.bodyFlags?.[0]).toBe(PHYSICS_BODY_FLAG_VISIBLE);
+    expect(late.bodyPoses[0]).toBe(50);
+    expect(late.bodyPoses[1]).toBe(10);
+    expect(late.bodyPoses[7]).toBe(90);
   });
 });

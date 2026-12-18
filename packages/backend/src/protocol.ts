@@ -67,6 +67,7 @@ export const BACKEND_ERROR_CODES = {
   unsupportedProtocol: 'backend/unsupported-protocol',
   unsupportedCapability: 'backend/unsupported-capability',
   unknownHandle: 'physics/unknown-handle',
+  invalidBodyState: 'physics/invalid-body-state',
   unsupportedSensor: 'physics/unsupported-sensor',
   diverged: 'physics/diverged',
 } as const;
