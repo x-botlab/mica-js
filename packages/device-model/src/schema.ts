@@ -234,7 +234,7 @@ export function list(
     stack.pop();
   }
 }
-function source(v: unknown, p: InputPath): void {
+export function source(v: unknown, p: InputPath): void {
   object(v, p);
   const hasUri = Object.hasOwn(v, 'uri');
   for (const key of Object.keys(v))

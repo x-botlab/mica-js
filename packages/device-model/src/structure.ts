@@ -14,6 +14,37 @@ export function sameIR(left: unknown, right: unknown): boolean {
   }
 }
 
+/**
+ * Fast structural equality for deeply-frozen, acyclic Builder-owned IR tables
+ * (guaranteed plain objects and dense arrays without symbols or accessors).
+ */
+export function sameBuiltIR(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object')
+    return false;
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i++) {
+      if (!sameBuiltIR(left[i], right[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(right)) return false;
+  const a = left as Record<string, unknown>;
+  const b = right as Record<string, unknown>;
+  let countA = 0;
+  for (const key in a) {
+    if (!Object.hasOwn(a, key)) continue;
+    countA++;
+    if (!Object.hasOwn(b, key) || !sameBuiltIR(a[key], b[key])) return false;
+  }
+  let countB = 0;
+  for (const key in b) {
+    if (Object.hasOwn(b, key)) countB++;
+  }
+  return countA === countB;
+}
+
 function compare(left: unknown, right: unknown, ancestors: Set<object>): boolean {
   if (Object.is(left, right)) return true;
   if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object')

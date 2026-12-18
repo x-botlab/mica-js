@@ -27,9 +27,18 @@ import type {
   ValueTypeIR,
 } from './ir.js';
 import { BuildError, fail, snapshot } from './errors.js';
-import { builtins, binary, loads, numeric, operation, stores, unary } from './schema.js';
+import {
+  builtins,
+  binary,
+  loads,
+  numeric,
+  operation,
+  source as validateSourceSchema,
+  stores,
+  unary,
+} from './schema.js';
 import type { Node } from './schema.js';
-import { sameIR } from './structure.js';
+import { sameBuiltIR } from './structure.js';
 import {
   canonicalDeviceIR,
   captureBuiltJitFunctionTable,
@@ -88,8 +97,8 @@ interface Handle {
   space: Space;
   type: ValueTypeIR;
   id: number;
-  yes?: Map<Handle, boolean>;
-  no?: Map<Handle, boolean>;
+  yes?: Map<Handle, boolean> | undefined;
+  no?: Map<Handle, boolean> | undefined;
   none?: boolean;
   alias?: Handle | undefined;
   fields?: Map<string, Handle>;
@@ -108,10 +117,129 @@ interface RefHandle {
   ref: PinRefIR | MemoryRefIR;
 }
 const typeData = new WeakMap<object, TypeData>();
-const values = new WeakMap<object, Handle>();
-const locals = new WeakMap<object, LocalHandle>();
-const refs = new WeakMap<object, RefHandle>();
 const enumValues = new WeakMap<object, { name: string; member: string; owner?: Root }>();
+
+class ValueToken {
+  readonly #info: Handle;
+  constructor(info: Handle) {
+    this.#info = info;
+  }
+  static of(value: unknown): Handle | undefined {
+    return value instanceof ValueToken ? value.#info : undefined;
+  }
+}
+class LocalToken {
+  readonly #info: LocalHandle;
+  constructor(info: LocalHandle) {
+    this.#info = info;
+  }
+  static of(value: unknown): LocalHandle | undefined {
+    return value instanceof LocalToken ? value.#info : undefined;
+  }
+}
+class RefToken {
+  readonly #info: RefHandle;
+  constructor(info: RefHandle) {
+    this.#info = info;
+  }
+  static of(value: unknown): RefHandle | undefined {
+    return value instanceof RefToken ? value.#info : undefined;
+  }
+}
+
+const UNARY_SET = new Set(unary);
+const BINARY_SET = new Set(binary);
+const NUMERIC_SET = new Set(numeric);
+const LOAD_SET = new Set(loads);
+const STORE_SET = new Set(stores);
+const COMPARISON_SET = new Set([
+  'equal',
+  'notEqual',
+  'lessThan',
+  'lessThanOrEqual',
+  'greaterThan',
+  'greaterThanOrEqual',
+]);
+const TWO_ARG_NUMERIC_SET = new Set(['min', 'max', 'pow']);
+const BODY_SYM = Symbol('body');
+const BODY_VIEW_METHODS = [
+  ...unary,
+  ...binary,
+  ...numeric,
+  ...loads,
+  ...stores,
+  'withSource',
+  'constant',
+  'readProperty',
+  'readConst',
+  'readState',
+  'readDerived',
+  'local',
+  'getLocal',
+  'setLocal',
+  'record',
+  'field',
+  'bytes',
+  'length',
+  'index',
+  'optional',
+  'isNone',
+  'nonNull',
+  'pin',
+  'memory',
+  'memoryLength',
+  'copyBytes',
+  'readSample',
+  'resistor',
+  'combineIntents',
+  'refEqual',
+  'writeState',
+  'writeIntent',
+  'send',
+  'notify',
+  'now',
+  'random',
+  'call',
+  'callValue',
+  'callPure',
+  'callPureValue',
+  'receive',
+  'if',
+  'match',
+  'while',
+  'loop',
+  'and',
+  'or',
+  'select',
+  'assert',
+  'wait',
+  'elapse',
+  'waitUntil',
+  'redirect',
+  'debugTrap',
+  'stop',
+  'break',
+  'continue',
+  'return',
+  'returnValue',
+] as const;
+const BODY_VIEW_PROTO: Record<string, (...args: unknown[]) => unknown> = Object.create(null);
+for (const method of BODY_VIEW_METHODS) {
+  BODY_VIEW_PROTO[method] = function (this: { [BODY_SYM]: Body }, ...args: unknown[]): unknown {
+    const body = this[BODY_SYM];
+    return body.root.guard(() => {
+      if (body.closed) body.root.error('IR_LIFECYCLE', 'This body Builder is closed.');
+      if (body.root.active !== body)
+        body.root.error('IR_SCOPE', 'A captured outer Builder cannot emit into a nested callback.');
+      if (body.ended)
+        body.root.error(
+          body.endedByWaitUntil ? 'IR_JIT_BOUNDARY' : 'IR_CONTROL_FLOW',
+          'Cannot append an operation after a path terminator.',
+        );
+      return body.invoke(method, args);
+    });
+  };
+}
 const primitive = (kind: string): object => {
   const descriptor = Object.freeze({});
   typeData.set(descriptor, { type: { kind } as ValueTypeIR });
@@ -193,25 +321,36 @@ function descendant(scope: Scope, parent: Scope): boolean {
   return false;
 }
 function infoOf(value: unknown): Handle | undefined {
-  return typeof value === 'object' && value !== null ? values.get(value) : undefined;
+  return ValueToken.of(value);
 }
 function enumOf(value: unknown): { name: string; member: string; owner?: Root } | undefined {
   return typeof value === 'object' && value !== null ? enumValues.get(value) : undefined;
 }
 function referenceOf(value: unknown): RefHandle | undefined {
-  return typeof value === 'object' && value !== null ? refs.get(value) : undefined;
-}
-function fresh<T extends object>(map: WeakMap<object, T>, info: T): object {
-  const handle = Object.freeze({});
-  map.set(handle, info);
-  return handle;
+  return RefToken.of(value);
 }
 function alias(value: Handle): Handle {
   return value.alias ? alias(value.alias) : value;
 }
-function joinFacts(branches: Map<Handle, boolean>[]): Map<Handle, boolean> {
-  const result = new Map(branches[0]);
-  for (const [k, v] of result) if (branches.some((f) => f.get(k) !== v)) result.delete(k);
+function joinFacts(
+  branches: (Map<Handle, boolean> | undefined)[],
+): Map<Handle, boolean> | undefined {
+  const first = branches[0];
+  if (!first || first.size === 0) return undefined;
+  let result: Map<Handle, boolean> | undefined;
+  for (const [k, v] of first) {
+    let keep = true;
+    for (let i = 1; i < branches.length; i++) {
+      if (branches[i]?.get(k) !== v) {
+        keep = false;
+        break;
+      }
+    }
+    if (keep) {
+      result ??= new Map();
+      result.set(k, v);
+    }
+  }
   return result;
 }
 interface Pending {
@@ -440,8 +579,8 @@ class Body {
   endedByWaitUntil = false;
   source: SourceInfo | undefined;
   readonly operations: OperationIR[] = [];
-  facts = new Map<Handle, boolean>();
-  localValues = new Map<LocalHandle, Handle>();
+  facts: Map<Handle, boolean> | undefined = undefined;
+  localValues: Map<LocalHandle, Handle> | undefined = undefined;
   loop = 0;
   calculate = false;
   yielded = false;
@@ -454,46 +593,51 @@ class Body {
     readonly returns?: ValueTypeIR,
   ) {}
   view(): BodyView {
-    return new Proxy(Object.create(null), {
-      get: (_target, key) =>
-        typeof key === 'string'
-          ? (...args: unknown[]) =>
-              this.root.guard(() => {
-                if (this.closed) this.root.error('IR_LIFECYCLE', 'This body Builder is closed.');
-                if (this.root.active !== this)
-                  this.root.error(
-                    'IR_SCOPE',
-                    'A captured outer Builder cannot emit into a nested callback.',
-                  );
-                if (this.ended)
-                  this.root.error(
-                    this.endedByWaitUntil ? 'IR_JIT_BOUNDARY' : 'IR_CONTROL_FLOW',
-                    'Cannot append an operation after a path terminator.',
-                  );
-                return this.invoke(key, args);
-              })
-          : undefined,
-    });
+    const v = Object.create(BODY_VIEW_PROTO) as BodyView & { [BODY_SYM]: Body };
+    v[BODY_SYM] = this;
+    return v;
+  }
+  setFact(handle: Handle, value: boolean): void {
+    this.facts ??= new Map();
+    this.facts.set(handle, value);
+  }
+  setLocalValue(local: LocalHandle, value: Handle): void {
+    this.localValues ??= new Map();
+    this.localValues.set(local, value);
   }
   node(node: Node): void {
-    const withSource =
-      node.source === undefined && this.source !== undefined
-        ? { ...node, source: snapshot(this.source) }
-        : node;
-    operation(withSource, [], this.root.checkedRegions);
-    this.operations.push(withSource);
+    if (node.source === undefined && this.source !== undefined) {
+      validateSourceSchema(this.source, ['source']);
+      this.operations.push({ ...node, source: snapshot(this.source) } as unknown as OperationIR);
+      return;
+    }
+    this.operations.push(node as unknown as OperationIR);
   }
-  result(type: ValueTypeIR, node: Node, extra: Partial<Handle> = {}): object {
+  emitResult(type: ValueTypeIR, node: Node, extra?: Partial<Handle>): Handle {
     const id = this.space.result++;
-    this.node({ ...node, result: id, type });
-    return fresh(values, {
+    node.result = id;
+    node.type = type;
+    this.node(node);
+    if (extra === undefined) {
+      return {
+        root: this.root,
+        scope: this.scope,
+        space: this.space,
+        type,
+        id,
+      };
+    }
+    return {
       root: this.root,
       scope: this.scope,
       space: this.space,
       type,
       id,
       ...extra,
-    });
+    };
+  }
+  result(type: ValueTypeIR, node: Node, extra?: Partial<Handle>): object {
+    return new ValueToken(this.emitResult(type, node, extra));
   }
   handle(value: unknown, expected?: ValueTypeIR): Handle {
     const info = infoOf(value);
@@ -509,7 +653,7 @@ class Body {
     return info;
   }
   localHandle(value: unknown): LocalHandle {
-    const info = locals.get(value as object);
+    const info = LocalToken.of(value);
     if (
       !info ||
       info.root !== this.root ||
@@ -609,11 +753,12 @@ class Body {
     this.root.error('IR_TYPE', 'sample and intent cannot be constructed from host constants.');
   }
   operand(value: unknown, expected?: ValueTypeIR): Handle {
-    if (infoOf(value)) {
+    const existing = infoOf(value);
+    if (existing) {
       const info = this.handle(value);
       if (expected && expected.kind === 'optional' && sameType(info.type, expected.inner)) {
-        const lifted = this.handle(this.result(expected, { kind: 'optional', value: info.id }));
-        this.facts.set(alias(lifted), true);
+        const lifted = this.emitResult(expected, { kind: 'optional', value: info.id });
+        this.setFact(alias(lifted), true);
         return lifted;
       }
       if (expected && !sameType(info.type, expected))
@@ -623,16 +768,14 @@ class Body {
     const type = expected ?? this.infer(value);
     if (type.kind === 'optional' && value !== null) {
       const constant = this.operand(value, type.inner);
-      const lifted = this.handle(this.result(type, { kind: 'optional', value: constant.id }));
-      this.facts.set(alias(lifted), true);
+      const lifted = this.emitResult(type, { kind: 'optional', value: constant.id });
+      this.setFact(alias(lifted), true);
       return lifted;
     }
-    return this.handle(
-      this.result(
-        type,
-        { kind: 'constant', constant: this.constantData(type, value) },
-        { none: value === null },
-      ),
+    return this.emitResult(
+      type,
+      { kind: 'constant', constant: this.constantData(type, value) },
+      value === null ? { none: true } : undefined,
     );
   }
   ref(value: unknown, category: 'pin' | 'memory'): PinRefIR | MemoryRefIR {
@@ -650,19 +793,20 @@ class Body {
     return info.ref;
   }
   refHandle(name: unknown, category: 'pin' | 'memory'): object {
-    return fresh(refs, {
+    if (typeof name !== 'string') this.root.error('IR_SCHEMA', 'Expected a string.', ['name']);
+    return new RefToken({
       root: this.root,
       scope: this.scope,
       space: this.space,
-      ref: { kind: category, name: name as string },
+      ref: { kind: category, name },
     });
   }
   requireRead(): void {
-    if (['creation', 'initial'].includes(this.mode))
+    if (this.mode === 'creation' || this.mode === 'initial')
       this.root.error('IR_EFFECT', 'Runtime resource reads are not available in creation code.');
   }
   requireEffect(): void {
-    if (['creation', 'initial', 'pure'].includes(this.mode))
+    if (this.mode === 'creation' || this.mode === 'initial' || this.mode === 'pure')
       this.root.error('IR_EFFECT', 'Runtime effects are not available in pure or creation code.');
   }
   branch(
@@ -683,11 +827,15 @@ class Body {
     body.source = this.source;
     body.loop = compute ? 0 : this.loop + (loop ? 1 : 0);
     body.calculate = !!compute || this.calculate;
-    body.facts = new Map(this.facts);
-    body.localValues = new Map(this.localValues);
-    if (condition)
-      for (const [value, fact] of (condition.truth ? condition.info.yes : condition.info.no) ?? [])
-        body.facts.set(alias(value), fact);
+    if (this.facts && this.facts.size > 0) body.facts = new Map(this.facts);
+    if (this.localValues && this.localValues.size > 0) body.localValues = new Map(this.localValues);
+    if (condition) {
+      const condFacts = condition.truth ? condition.info.yes : condition.info.no;
+      if (condFacts && condFacts.size > 0) {
+        body.facts ??= new Map();
+        for (const [value, fact] of condFacts) body.facts.set(alias(value), fact);
+      }
+    }
     const previous = this.root.active;
     this.root.active = body;
     let returned: unknown;
@@ -726,16 +874,22 @@ class Body {
       this.endedByWaitUntil = branches.some((branch) => branch.endedByWaitUntil);
       return;
     }
-    this.facts = joinFacts(live.map((branch) => branch.facts));
+    this.facts =
+      live.length === 1
+        ? live[0]!.facts
+          ? new Map(live[0]!.facts)
+          : undefined
+        : joinFacts(live.map((branch) => branch.facts));
+    if (!this.localValues || this.localValues.size === 0) return;
     for (const [local, old] of this.localValues) {
-      const candidates = live.map((branch) => branch.localValues.get(local) ?? old);
+      const candidates = live.map((branch) => branch.localValues?.get(local) ?? old);
       if (candidates.every((value) => value === candidates[0]))
         this.localValues.set(local, candidates[0]!);
       else {
         const merged: Handle = { ...old, alias: undefined } as Handle;
         this.localValues.set(local, merged);
-        if (candidates.every((value, i) => live[i]!.facts.get(alias(value)) === true))
-          this.facts.set(merged, true);
+        if (candidates.every((value, i) => live[i]!.facts?.get(alias(value)) === true))
+          this.setFact(merged, true);
       }
     }
   }
@@ -746,30 +900,36 @@ class Body {
       this.ended = true;
       return;
     }
-    this.facts = joinFacts(live.map((branch) => branch.facts));
+    this.facts =
+      live.length === 1
+        ? live[0]!.facts
+          ? new Map(live[0]!.facts)
+          : undefined
+        : joinFacts(live.map((branch) => branch.facts));
+    if (!this.localValues || this.localValues.size === 0) return;
     for (const [local, old] of this.localValues) {
-      const candidates = live.map((branch) => branch.localValues.get(local) ?? old);
+      const candidates = live.map((branch) => branch.localValues?.get(local) ?? old);
       if (candidates.every((value) => value === candidates[0]))
         this.localValues.set(local, candidates[0]!);
       else {
         const unknown = { ...old, alias: undefined } as Handle;
         this.localValues.set(local, unknown);
-        if (candidates.every((value, i) => live[i]!.facts.get(alias(value)) === true))
-          this.facts.set(unknown, true);
+        if (candidates.every((value, i) => live[i]!.facts?.get(alias(value)) === true))
+          this.setFact(unknown, true);
       }
     }
   }
   invoke(method: string, args: unknown[]): unknown {
-    if (unary.includes(method)) {
+    if (UNARY_SET.has(method)) {
       const value = this.operand(args[0], method === 'not' ? b : n);
       return this.result(
         method === 'not' ? b : n,
         { kind: 'unary', operator: method, value: value.id },
-        method === 'not' ? { yes: value.no ?? new Map(), no: value.yes ?? new Map() } : {},
+        method === 'not' && (value.no || value.yes) ? { yes: value.no, no: value.yes } : undefined,
       );
     }
-    if (binary.includes(method)) {
-      const equality = ['equal', 'notEqual'].includes(method);
+    if (BINARY_SET.has(method)) {
+      const equality = method === 'equal' || method === 'notEqual';
       const type = equality ? this.root.type(args.shift()) : method === 'concat' ? str : n;
       const left = this.operand(args[0], type),
         right = this.operand(args[1], type);
@@ -780,9 +940,7 @@ class Body {
       )
         this.root.error('IR_TYPE', 'Intent values do not support content equality.');
       const tested = left.none ? right : right.none ? left : undefined;
-      const comparison =
-        equality ||
-        ['lessThan', 'lessThanOrEqual', 'greaterThan', 'greaterThanOrEqual'].includes(method);
+      const comparison = COMPARISON_SET.has(method);
       return this.result(
         comparison ? b : type,
         { kind: 'binary', operator: method, left: left.id, right: right.id },
@@ -791,11 +949,11 @@ class Body {
               yes: new Map([[alias(tested), method !== 'equal']]),
               no: new Map([[alias(tested), method === 'equal']]),
             }
-          : {},
+          : undefined,
       );
     }
-    if (numeric.includes(method)) {
-      const count = ['min', 'max', 'pow'].includes(method) ? 2 : 1;
+    if (NUMERIC_SET.has(method)) {
+      const count = TWO_ARG_NUMERIC_SET.has(method) ? 2 : 1;
       if (args.length !== count)
         this.root.error('IR_TYPE', 'Numeric builtin argument count does not match.');
       return this.result(method.startsWith('is') ? b : n, {
@@ -804,11 +962,11 @@ class Body {
         args: args.map((value) => this.operand(value, n).id),
       });
     }
-    if (loads.includes(method) || stores.includes(method)) {
+    if (LOAD_SET.has(method) || STORE_SET.has(method)) {
       this.requireRead();
       const memory = this.ref(args[0], 'memory'),
         offset = this.operand(args[1], n);
-      if (stores.includes(method)) {
+      if (STORE_SET.has(method)) {
         this.requireEffect();
         this.node({ kind: method, memory, offset: offset.id, value: this.operand(args[2], n).id });
         return;
@@ -818,6 +976,8 @@ class Body {
     switch (method) {
       case 'withSource': {
         const [source, emit] = args;
+        const capturedSource = snapshot(source as SourceInfo);
+        validateSourceSchema(capturedSource, ['source']);
         const view = new Body(
           this.root,
           this.mode,
@@ -826,7 +986,7 @@ class Body {
           this.parent,
           this.returns,
         );
-        view.source = snapshot(source as SourceInfo);
+        view.source = capturedSource;
         view.loop = this.loop;
         view.calculate = this.calculate;
         view.facts = this.facts;
@@ -854,7 +1014,9 @@ class Body {
       case 'readConst':
       case 'readState':
       case 'readDerived': {
-        if (['readState', 'readDerived'].includes(method)) this.requireRead();
+        if (typeof args[0] !== 'string')
+          this.root.error('IR_SCHEMA', 'Expected a string.', ['name']);
+        if (method === 'readState' || method === 'readDerived') this.requireRead();
         const resource = method.slice(4).toLowerCase();
         return this.result(this.root.type(args[1]), { kind: 'read', resource, name: args[0] });
       }
@@ -870,19 +1032,19 @@ class Body {
           type,
           id,
         };
-        this.localValues.set(data, initial);
-        return fresh(locals, data);
+        this.setLocalValue(data, initial);
+        return new LocalToken(data);
       }
       case 'getLocal': {
         const local = this.localHandle(args[0]),
-          current = this.localValues.get(local)!;
+          current = this.localValues!.get(local)!;
         return this.result(
           local.type,
           { kind: 'localRead', local: local.id },
           {
             alias: alias(current),
-            yes: current.yes ?? new Map(),
-            no: current.no ?? new Map(),
+            yes: current.yes,
+            no: current.no,
             none: current.none ?? false,
           },
         );
@@ -891,7 +1053,7 @@ class Body {
         const local = this.localHandle(args[0]),
           value = this.operand(args[1], local.type);
         this.node({ kind: 'localWrite', local: local.id, value: value.id });
-        this.localValues.set(local, value);
+        this.setLocalValue(local, value);
         return;
       }
       case 'record': {
@@ -988,7 +1150,7 @@ class Body {
           { kind: 'optional', inner: value.type },
           { kind: 'optional', value: value.id },
         );
-        this.facts.set(alias(this.handle(output)), true);
+        this.setFact(alias(this.handle(output)), true);
         return output;
       }
       case 'isNone': {
@@ -1003,7 +1165,7 @@ class Body {
       }
       case 'nonNull': {
         const value = this.handle(args[0]);
-        if (value.type.kind !== 'optional' || this.facts.get(alias(value)) !== true)
+        if (value.type.kind !== 'optional' || this.facts?.get(alias(value)) !== true)
           this.root.error('IR_TYPE', 'nonNull requires a dominating non-null proof.');
         return this.result(value.type.inner, { kind: 'nonNull', value: value.id });
       }
@@ -1064,6 +1226,8 @@ class Body {
       }
       case 'writeState':
         this.requireEffect();
+        if (typeof args[0] !== 'string')
+          this.root.error('IR_SCHEMA', 'Expected a string.', ['name']);
         this.node({
           kind: 'write',
           resource: 'state',
@@ -1081,6 +1245,8 @@ class Body {
         return;
       case 'send':
         this.requireEffect();
+        if (typeof args[0] !== 'string')
+          this.root.error('IR_SCHEMA', 'Expected a string.', ['channel']);
         this.node({
           kind: 'send',
           channel: args[0],
@@ -1089,6 +1255,8 @@ class Body {
         return;
       case 'notify':
         this.requireEffect();
+        if (typeof args[0] !== 'string')
+          this.root.error('IR_SCHEMA', 'Expected a string.', ['notification']);
         this.node({ kind: 'notify', notification: args[0] });
         return;
       case 'now':
@@ -1102,7 +1270,10 @@ class Body {
         const pure = method.startsWith('callPure'),
           hasValue = method.endsWith('Value');
         if (!pure) this.requireEffect();
-        const name = args.shift() as string,
+        const rawName = args.shift();
+        if (typeof rawName !== 'string')
+          this.root.error('IR_SCHEMA', 'Expected a string.', ['name']);
+        const name = rawName,
           type = hasValue ? this.root.type(args.shift()) : undefined;
         const signature = this.root.names.get(name);
         const parameters = signature?.kind === 'function' ? signature.params : undefined;
@@ -1161,18 +1332,57 @@ class Body {
       case 'receive':
         if (this.calculate || this.mode !== 'process')
           this.root.error('IR_EFFECT', 'receive requires a process statement region.');
+        if (typeof args[0] !== 'string')
+          this.root.error('IR_SCHEMA', 'Expected a string.', ['channel']);
         return this.result(this.root.type(args[1]), { kind: 'receive', channel: args[0] });
       case 'if': {
         const condition = this.operand(args[0], b);
         const yes = this.branch(args[1], { info: condition, truth: true });
-        const no = this.branch(args[2] ?? (() => {}), { info: condition, truth: false });
-        this.node({
-          kind: 'if',
-          condition: condition.id,
-          yes: yes.body,
-          ...(args[2] ? { no: no.body } : {}),
-        });
-        this.merge([yes.builder, no.builder]);
+        if (args[2] !== undefined) {
+          const no = this.branch(args[2], { info: condition, truth: false });
+          this.node({
+            kind: 'if',
+            condition: condition.id,
+            yes: yes.body,
+            no: no.body,
+          });
+          this.merge([yes.builder, no.builder]);
+        } else {
+          this.node({
+            kind: 'if',
+            condition: condition.id,
+            yes: yes.body,
+          });
+          // Fast-path merge with implicit fallthrough else (no branch Body/view allocation!)
+          const condNo = condition.no;
+          if (yes.builder.ended) {
+            if (condNo && condNo.size > 0) {
+              for (const [val, fact] of condNo) this.setFact(alias(val), fact);
+            }
+          } else {
+            let elseFacts = this.facts;
+            if (condNo && condNo.size > 0) {
+              elseFacts = new Map(this.facts);
+              for (const [val, fact] of condNo) elseFacts.set(alias(val), fact);
+            }
+            this.facts = joinFacts([yes.builder.facts, elseFacts]);
+            if (this.localValues && this.localValues.size > 0) {
+              const yesLocals = yes.builder.localValues;
+              for (const [local, old] of this.localValues) {
+                const yesVal = yesLocals?.get(local) ?? old;
+                if (yesVal !== old) {
+                  const merged: Handle = { ...old, alias: undefined } as Handle;
+                  this.localValues.set(local, merged);
+                  if (
+                    yes.builder.facts?.get(alias(yesVal)) === true &&
+                    elseFacts?.get(alias(old)) === true
+                  )
+                    this.setFact(merged, true);
+                }
+              }
+            }
+          }
+        }
         return;
       }
       case 'match': {
@@ -1214,7 +1424,8 @@ class Body {
       }
       case 'while':
       case 'loop': {
-        const before = new Map(this.localValues);
+        const before =
+          this.localValues && this.localValues.size > 0 ? new Map(this.localValues) : undefined;
         const test = method === 'while' ? this.branch(args[0], undefined, b) : undefined;
         const body = this.branch(args[method === 'while' ? 1 : 0], undefined, undefined, true);
         this.node({
@@ -1222,12 +1433,14 @@ class Body {
           ...(test ? { test: { type: b, body: test.body } } : {}),
           body: body.body,
         });
-        for (const [local, old] of before)
-          if (
-            body.builder.localValues.get(local) !== old ||
-            (test && test.builder.localValues.get(local) !== old)
-          )
-            this.localValues.set(local, { ...old, alias: undefined } as Handle);
+        if (before) {
+          for (const [local, old] of before)
+            if (
+              (body.builder.localValues?.get(local) ?? old) !== old ||
+              (test && (test.builder.localValues?.get(local) ?? old) !== old)
+            )
+              this.setLocalValue(local, { ...old, alias: undefined } as Handle);
+        }
         if (test && !test.builder.yielded) this.ended = true;
         return;
       }
@@ -1237,18 +1450,22 @@ class Body {
           isAnd = method === 'and';
         const branch = this.branch(args[1], { info: left, truth: isAnd }, b);
         const right = infoOf(branch.returned);
-        const combine = (a?: Map<Handle, boolean>, b?: Map<Handle, boolean>) =>
-          new Map([...(a ?? []), ...(b ?? [])]);
+        const combine = (a?: Map<Handle, boolean>, c?: Map<Handle, boolean>) => {
+          if (!a && !c) return undefined;
+          if (!a) return new Map(c);
+          if (!c) return new Map(a);
+          return new Map([...a, ...c]);
+        };
         const yes = isAnd
           ? combine(left.yes, right?.yes)
-          : joinFacts([left.yes ?? new Map(), combine(left.no, right?.yes)]);
+          : joinFacts([left.yes, combine(left.no, right?.yes)]);
         const no = isAnd
-          ? joinFacts([left.no ?? new Map(), combine(left.yes, right?.no)])
+          ? joinFacts([left.no, combine(left.yes, right?.no)])
           : combine(left.no, right?.no);
         const value = this.result(
           b,
           { kind: method, left: left.id, right: { type: b, body: branch.body } },
-          { yes, no },
+          yes || no ? { yes, no } : undefined,
         );
         this.mergeComputations([branch.builder], true);
         return value;
@@ -1277,7 +1494,7 @@ class Body {
           condition: condition.id,
           ...(message ? { message: { type: str, body: message.body } } : {}),
         });
-        for (const [value, fact] of condition.yes ?? []) this.facts.set(alias(value), fact);
+        for (const [value, fact] of condition.yes ?? []) this.setFact(alias(value), fact);
         return;
       }
       case 'wait':
@@ -1292,6 +1509,8 @@ class Body {
             'IR_JIT_BOUNDARY',
             'waitUntil requires a JIT tail path outside loops and computations.',
           );
+        if (typeof args[0] !== 'string')
+          this.root.error('IR_SCHEMA', 'Expected a string.', ['predicate']);
         this.node({ kind: 'waitUntil', predicate: args[0] });
         this.ended = true;
         this.endedByWaitUntil = true;
@@ -1362,7 +1581,7 @@ class Body {
   objectOperand(value: unknown, type: ValueTypeIR): object {
     const info = this.operand(value, type);
     // Return the original opaque handle identity, not the internal metadata object.
-    return fresh(values, info);
+    return new ValueToken(info);
   }
 }
 function deviceView(root: Root, temporary = { closed: false }): DeviceBuilder {
@@ -1542,7 +1761,7 @@ function deviceView(root: Root, temporary = { closed: false }): DeviceBuilder {
                     params.forEach((param, index) => {
                       bindings[param.name] =
                         param.type.kind === 'pin' || param.type.kind === 'memory'
-                          ? fresh(refs, {
+                          ? new RefToken({
                               root,
                               scope: body.scope,
                               space: body.space,
@@ -1688,7 +1907,37 @@ type JitFunctionTable = readonly Extract<DeclarationIR, { kind: 'function' }>[];
  * 原有行为，每次返回新的冻结数组。
  */
 const JIT_TABLE_LIMIT = 8;
-const canonicalJitTables = new WeakMap<DeviceIR, JitFunctionTable[]>();
+interface CanonicalJitEntry {
+  readonly table: JitFunctionTable;
+  readonly fingerprint: string;
+}
+const canonicalJitTables = new WeakMap<DeviceIR, CanonicalJitEntry[]>();
+
+function jitTableFingerprint(table: JitFunctionTable): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  let topOps = 0;
+  for (let i = 0; i < table.length; i++) {
+    const fn = table[i]!;
+    const ops = fn.body.operations;
+    topOps += ops.length;
+    h1 = Math.imul(
+      h1 ^ (fn.pure ? 1 : 0) ^ (fn.params.length << 1) ^ (ops.length << 8),
+      0x01000193,
+    );
+    const name = fn.name;
+    for (let j = 0; j < name.length; j++) {
+      h1 = Math.imul(h1 ^ name.charCodeAt(j), 0x01000193);
+      h2 = Math.imul(h2 ^ name.charCodeAt(j), 0x85ebca6b);
+    }
+    if (ops.length > 0) {
+      const firstKind = ops[0]!.kind;
+      const lastKind = ops[ops.length - 1]!.kind;
+      h2 = Math.imul(h2 ^ firstKind.length ^ (lastKind.length << 5) ^ ops.length, 0x85ebca6b);
+    }
+  }
+  return `${table.length}:${topOps}:${h1 >>> 0}:${h2 >>> 0}`;
+}
 
 function canonicalJitFunctions(device: DeviceIR, table: JitFunctionTable): JitFunctionTable {
   if (!table.length) return table;
@@ -1698,8 +1947,13 @@ function canonicalJitFunctions(device: DeviceIR, table: JitFunctionTable): JitFu
     tables = [];
     canonicalJitTables.set(identity, tables);
   }
-  for (const existing of tables) if (sameIR(existing, table)) return existing;
-  tables.push(table);
+  const fingerprint = jitTableFingerprint(table);
+  for (const existing of tables) {
+    if (existing.fingerprint === fingerprint && sameBuiltIR(existing.table, table)) {
+      return existing.table;
+    }
+  }
+  tables.push({ table, fingerprint });
   if (tables.length > JIT_TABLE_LIMIT) tables.shift();
   return table;
 }
@@ -1709,7 +1963,7 @@ export function buildJitFunctions(
   device: DeviceIR,
   emit: (builder: JitFunctionBuilder) => void,
 ): JitFunctionTable {
-  const root = new Root(device, device);
+  const root = new Root({ name: device.name }, device);
   const builder = deviceView(root);
   try {
     emit(Object.freeze({ fn: builder.fn, pureFn: builder.pureFn }));
