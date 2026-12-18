@@ -111,6 +111,7 @@ export const CCB_BURST_END_PS_OFF = 0x10; // i64
 export const CCB_INSN_COUNT_OFF = 0x18; // u64
 export const CCB_CYCLE_REM_OFF = 0x20; // u32 (remaining cycles in exited block for precise time projection)
 export const CCB_CLOCK_BASE_PS_OFF = 0x28; // i64 (burst startPs for zero-exit clock/counter reads)
+export const CCB_CODE_EPOCH_OFF = 0x30; // u32 (monotonically incremented on code/flash write or loadBytes)
 // Cache Line 1 (0x40..0x7f): inter-core snooped / synchronization fields
 export const CCB_ATTENTION_OFF = 0x40; // u32
 export const CCB_EXCL_ADDR_OFF = 0x48; // u64

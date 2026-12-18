@@ -36,6 +36,13 @@ function rebuildTargets(tape: Int32Array, opCount: number): number[] {
   return targets;
 }
 
+function hasDynamicJumpOp(tape: Int32Array, opCount: number): boolean {
+  for (let i = 0; i < opCount; i++) {
+    if (tape[i * IR_STRIDE] === CpuOp.JUMP) return true;
+  }
+  return false;
+}
+
 function sdiv32(a: number, b: number): number {
   if (b === 0) return 0;
   if (a === -2147483648 && b === -1) return -2147483648;
@@ -396,6 +403,18 @@ export const constPeepholePass: CpuOptimizationPass = {
 
       if (op === CpuOp.COND_BRANCH && isConstI32[a]) {
         const takenPc = (constI32[a]! !== 0 ? b : c) >>> 0;
+        tape[base] = CpuOp.BRANCH;
+        tape[base + 1] = 0;
+        tape[base + 2] = takenPc | 0;
+        tape[base + 3] = 0;
+        tape[base + 4] = 0;
+        targetsDirty = true;
+        changed = true;
+        continue;
+      }
+
+      if (op === CpuOp.JUMP && isConstI32[a]) {
+        const takenPc = constI32[a]! >>> 0;
         tape[base] = CpuOp.BRANCH;
         tape[base + 1] = 0;
         tape[base + 2] = takenPc | 0;
@@ -835,6 +854,7 @@ export const constPeepholePass: CpuOptimizationPass = {
 
     if (targetsDirty) {
       ctx.targets = rebuildTargets(tape, opCount);
+      ctx.hasDynamicJump = hasDynamicJumpOp(tape, opCount);
     }
 
     return changed;

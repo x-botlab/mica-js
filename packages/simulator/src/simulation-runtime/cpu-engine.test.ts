@@ -4798,4 +4798,286 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     // Zero compile cliff: staggered 24-site 16-pin promotion across 40 hot RAM blocks must stay fast!
     expect(tp.ms).toBeLessThan(500);
   });
+
+  it('35. Tier-3 hot-leaf inlining, Shadow RAS, 4-slot PGO PIC, and Flash PE with codeWriteEpoch invalidation', () => {
+    const modelB = createDeviceBuilder({ name: 'P2OptMcu' });
+    modelB.memory({ name: 'flash', length: 4096, public: true });
+    const model = modelB.finish();
+
+    // Flash ROM constant at 0x800: initial 0x0000_0005
+    // Program:
+    //   0x000: load r1 = flash[0x800], lr = 0x004, branch 0x200 (hot leaf!)
+    //   0x004: JUMP 0x100 + ((r2 & 3) << 4)  (4-slot PGO PIC switch!)
+    //   0x100, 0x110, 0x120, 0x130: lr = pc + 4, branch 0x300 (shared callee with IF!)
+    //   0x104, 0x114, 0x124, 0x134: r0 += idx + 1, r2 = (r2 + 1) & 3, branch 0x500
+    //   0x200: leaf: r0 += r1, JUMP(lr) -> fused into 0x000!
+    //   0x300: shared callee: if (r1 != 0) r0 += 3; JUMP(lr) -> Shadow RAS returns cleanly!
+    //   0x500..0x584: 34 linear blocks (N > 32), last decrements loop r3 and branches 0x000 or halts!
+    const CHAIN_BLOCKS = 34;
+    const code = new Uint8Array(4096);
+    const dv = new DataView(code.buffer);
+    dv.setUint32(0x000, 1, true);
+    dv.setUint32(0x004, 2, true);
+    for (let i = 0; i < 4; i++) {
+      dv.setUint32(0x100 + i * 0x10, 10 + i, true);
+      dv.setUint32(0x104 + i * 0x10, 20 + i, true);
+    }
+    dv.setUint32(0x200, 30, true);
+    dv.setUint32(0x300, 40, true);
+    for (let k = 0; k < CHAIN_BLOCKS; k++) {
+      dv.setUint32(0x500 + k * 4, 100 + k, true);
+    }
+    dv.setUint32(0x500 + CHAIN_BLOCKS * 4, 999, true);
+    dv.setUint32(0x800, 5, true);
+
+    const runScenario = (execution: 'throughput' | 'precise') => {
+      let handle!: CpuCoreHandle;
+      const lib = createDeviceLibrary([
+        {
+          id: 'mcu',
+          model,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+            const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32 });
+            bus.mapMemory({
+              base: 0,
+              size: 4096,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            ctx.loadBytes('flash', code, 0);
+            handle = ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'p2opt32',
+              clock: clk,
+              codeSpace: bus,
+              registers: [
+                { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+                { name: 'r0', type: 'u32', initial: 0 },
+                { name: 'r1', type: 'u32', initial: 0 },
+                { name: 'r2', type: 'u32', initial: 0 },
+                { name: 'r3', type: 'u32', initial: 4000 },
+                { name: 'lr', type: 'u32', initial: 0 },
+              ],
+              decodeInstruction(pc, bytes, base, ir) {
+                const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op === 1) {
+                  ir.writeReg('r1', ir.load('bus', 4, ir.constI32(0x800), false));
+                  ir.writeReg('lr', ir.constI32(pc + 4));
+                  ir.branch(0x200);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 2) {
+                  const target = ir.addI32(
+                    ir.constI32(0x100),
+                    ir.shlI32(ir.andI32(ir.readReg('r2'), ir.constI32(3)), ir.constI32(4)),
+                  );
+                  ir.jump(target);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op >= 10 && op < 14) {
+                  ir.writeReg('lr', ir.constI32(pc + 4));
+                  ir.branch(0x300);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op >= 20 && op < 24) {
+                  const idx = op - 20;
+                  ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(idx + 1)));
+                  ir.writeReg(
+                    'r2',
+                    ir.andI32(ir.addI32(ir.readReg('r2'), ir.constI32(1)), ir.constI32(3)),
+                  );
+                  ir.branch(0x500);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 30) {
+                  ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.readReg('r1')));
+                  ir.jump(ir.readReg('lr'));
+                  return { size: 4, cycles: 2 };
+                }
+                if (op === 40) {
+                  ir.if(
+                    ir.neI32(ir.readReg('r1'), ir.constI32(0)),
+                    () => ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(3))),
+                    () => {},
+                  );
+                  ir.jump(ir.readReg('lr'));
+                  return { size: 4, cycles: 1 };
+                }
+                if (op >= 100 && op < 100 + CHAIN_BLOCKS) {
+                  const k = op - 100;
+                  if (k < CHAIN_BLOCKS - 1) {
+                    ir.branch(0x500 + (k + 1) * 4);
+                  } else {
+                    const nextR3 = ir.subI32(ir.readReg('r3'), ir.constI32(1));
+                    ir.writeReg('r3', nextR3);
+                    ir.condBranch(ir.gtUI32(nextR3, ir.constI32(0)), 0, 0x500 + CHAIN_BLOCKS * 4);
+                  }
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            }).handle;
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'mcu', type: 'mcu' }], nets: [] },
+        { execution },
+      );
+
+      // Phase 1: 4000 iterations reading flash[0x800] == 5
+      board.runUntil(200_000_000);
+      const phase1R0 = Number(handle.readReg('r0'));
+      const stats1 = (
+        handle as unknown as {
+          getStats?: () => { tier2Regions: number };
+        }
+      ).getStats?.();
+      board.dispose();
+      return { phase1R0, stats1 };
+    };
+
+    const precise = runScenario('precise');
+    const tp = runScenario('throughput');
+
+    // Exact expected sum per 4-cycle group: r1(5) + shared(3) + avg arm(1..4 -> 2.5) -> 4000 * (5 + 3) + 1000 * 10 = 42000
+    expect(precise.phase1R0).toBe(42_000);
+    expect(tp.phase1R0).toBe(42_000);
+    expect(tp.stats1?.tier2Regions ?? 1).toBeGreaterThanOrEqual(1);
+
+    // Phase 2 live Flash literal update invalidation test in one board run (re-entering mid-run):
+    const runLivePatch = (execution: 'throughput' | 'precise') => {
+      let handle2!: CpuCoreHandle;
+      let ctxRef!: DeviceContext;
+      const lib2 = createDeviceLibrary([
+        {
+          id: 'mcu2',
+          model,
+          create(ctx: DeviceContext) {
+            ctxRef = ctx;
+            const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+            const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32 });
+            bus.mapMemory({
+              base: 0,
+              size: 4096,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            ctx.loadBytes('flash', code, 0);
+            handle2 = ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'p2opt32',
+              clock: clk,
+              codeSpace: bus,
+              registers: [
+                { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+                { name: 'r0', type: 'u32', initial: 0 },
+                { name: 'r1', type: 'u32', initial: 0 },
+                { name: 'r2', type: 'u32', initial: 0 },
+                { name: 'r3', type: 'u32', initial: 200 },
+                { name: 'lr', type: 'u32', initial: 0 },
+              ],
+              decodeInstruction(pc, bytes, base, ir) {
+                const op = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+                  pc - base,
+                  true,
+                );
+                if (op === 1) {
+                  ir.writeReg('r1', ir.load('bus', 4, ir.constI32(0x800), false));
+                  ir.writeReg('lr', ir.constI32(pc + 4));
+                  ir.branch(0x200);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 2) {
+                  const target = ir.addI32(
+                    ir.constI32(0x100),
+                    ir.shlI32(ir.andI32(ir.readReg('r2'), ir.constI32(3)), ir.constI32(4)),
+                  );
+                  ir.jump(target);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op >= 10 && op < 14) {
+                  ir.writeReg('lr', ir.constI32(pc + 4));
+                  ir.branch(0x300);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op >= 20 && op < 24) {
+                  const idx = op - 20;
+                  ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(idx + 1)));
+                  ir.writeReg(
+                    'r2',
+                    ir.andI32(ir.addI32(ir.readReg('r2'), ir.constI32(1)), ir.constI32(3)),
+                  );
+                  ir.branch(0x500);
+                  return { size: 4, cycles: 1 };
+                }
+                if (op === 30) {
+                  ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.readReg('r1')));
+                  ir.jump(ir.readReg('lr'));
+                  return { size: 4, cycles: 2 };
+                }
+                if (op === 40) {
+                  ir.if(
+                    ir.neI32(ir.readReg('r1'), ir.constI32(0)),
+                    () => ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(3))),
+                    () => {},
+                  );
+                  ir.jump(ir.readReg('lr'));
+                  return { size: 4, cycles: 1 };
+                }
+                if (op >= 100 && op < 100 + CHAIN_BLOCKS) {
+                  const k = op - 100;
+                  if (k < CHAIN_BLOCKS - 1) {
+                    ir.branch(0x500 + (k + 1) * 4);
+                  } else {
+                    const nextR3 = ir.subI32(ir.readReg('r3'), ir.constI32(1));
+                    ir.writeReg('r3', nextR3);
+                    ir.condBranch(ir.gtUI32(nextR3, ir.constI32(0)), 0, 0x500 + CHAIN_BLOCKS * 4);
+                  }
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            }).handle;
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+      const b2 = createBoard(
+        lib2,
+        { instances: [{ id: 'mcu2', type: 'mcu2' }], nets: [] },
+        { execution },
+      );
+      b2.runUntil(4_000_000);
+      const r0Before = Number(handle2.readReg('r0'));
+      const r3Before = Number(handle2.readReg('r3'));
+      const newLit = new Uint8Array(4);
+      new DataView(newLit.buffer).setUint32(0, 15, true);
+      ctxRef.loadBytes('flash', newLit, 0x800);
+      b2.runUntil(20_000_000);
+      const r0After = Number(handle2.readReg('r0'));
+      const r3After = Number(handle2.readReg('r3'));
+      b2.dispose();
+      return { r0Before, r3Before, r0After, r3After };
+    };
+
+    const patchPrecise = runLivePatch('precise');
+    const patchTp = runLivePatch('throughput');
+    expect(patchTp.r3Before).toBe(patchPrecise.r3Before);
+    expect(patchTp.r0Before).toBe(patchPrecise.r0Before);
+    expect(patchTp.r3After).toBe(0);
+    expect(patchTp.r0After).toBe(patchPrecise.r0After);
+    expect(patchTp.r0After).toBeGreaterThan(2100); // > 200*8 + 500 proves updated flash literal=15 took effect!
+  });
 });

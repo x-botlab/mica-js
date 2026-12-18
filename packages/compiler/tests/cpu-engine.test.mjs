@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   CCB_ATTENTION_OFF,
   CCB_BURST_END_PS_OFF,
+  CCB_CODE_EPOCH_OFF,
   CCB_CYCLES_LEFT_OFF,
   CCB_CYCLE_PS_OFF,
   CCB_INSN_COUNT_OFF,
@@ -1890,4 +1891,258 @@ test('MMIO-IC strict sitePc scoping avoids unrelated RAM store bloat, hits cache
     globalThis.performance.now() - t0 < 50,
     'memoized isSupportedInlineMmioFragment must stay fast',
   );
+});
+
+test('P2: Tier-3 hot-leaf inlining, Shadow RAS, 4-slot PGO PIC (>32 blocks), and Flash PE with codeEpoch guard', () => {
+  const layout = computeCpuArenaLayout(
+    [
+      {
+        id: 'c0',
+        isaId: 'p2test',
+        codeSpace: 'bus',
+        dataSpaces: { bus: 'bus' },
+        endianness: 'little',
+        registers: [
+          { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+          { name: 'r0', type: 'u32', initial: 0 },
+          { name: 'r1', type: 'u32', initial: 0 },
+          { name: 'r2', type: 'u32', initial: 0 },
+          { name: 'lr', type: 'u32', initial: 0 },
+        ],
+        flags: [],
+      },
+    ],
+    [
+      {
+        name: 'bus',
+        addressBits: 32,
+        pageBits: 12,
+        unmapped: 'zero',
+        staticRanges: [
+          {
+            base: 0,
+            size: 4096,
+            memory: 'flash',
+            offset: 0,
+            writable: false,
+            executable: true,
+          },
+        ],
+      },
+    ],
+    [{ name: 'flash', size: 4096 }],
+    [],
+  );
+
+  // Build a >34-block region exercising:
+  // - Block 0 (0x000): Read-only Flash PE load @ 0x800 (constant 0x01020304 -> r1) + CALL leaf @ 0x200 (lr=0x004)
+  // - Block 1 (0x004): Switch dispatch JUMP via r2 to 4 PIC targets: 0x100, 0x104, 0x108, 0x10c
+  // - Blocks 2..5 (0x100..0x10c): CALL midFunc @ 0x300 (lr=0x400 + i*4) -> returns via Shadow RAS!
+  // - Block 6 (0x200): Hot leaf callee: r0 += (r1 & 0xff), JUMP(lr) -> fused into Block 0!
+  // - Block 7 (0x300): Non-leaf / shared callee ending in JUMP(lr) (uses Shadow RAS to return to 0x400 + i*4)
+  // - Blocks 8..11 (0x400..0x40c): increment r0 by case index, update switch idx r2 = (r2 + 1) & 3, r1 = counter; BRANCH 0x500
+  // - Blocks 12..35 (0x500..0x558): 24 straight-line filler blocks (forcing N > 32 so naive scan would bail!) -> loop counter check -> 0x000 or halt
+  const s = new CpuIrSessionBuilder();
+  const code = new Uint8Array(4096);
+  const mk = (entryPc, codeLimit, decodeFn) =>
+    optimizeCpuBlock(
+      layout,
+      buildCpuBlock(s, {
+        layout,
+        coreIndex: 0,
+        entryPc,
+        code,
+        codeBase: 0,
+        codeLimit,
+        maxInstructions: 4,
+        decodeInstruction: decodeFn,
+      }),
+    );
+
+  const blk0 = mk(0x000, 0x004, (pc, _c, _b, ir) => {
+    const lit = ir.load('bus', 4, ir.constI32(0x800), false);
+    ir.writeReg('r1', ir.addI32(lit, ir.constI32(10))); // Flash PE folds 0x01020304 + 10 -> 0x0102030e!
+    ir.writeReg('lr', ir.constI32(pc + 4));
+    ir.branch(0x200);
+    return { size: 4, cycles: 1 };
+  });
+
+  // Wait: pc + 4 for arm idx is 0x104 + idx*4, so place switch arms at 0x100, 0x110, 0x120, 0x130, and return PCs at 0x104, 0x114, 0x124, 0x134!
+  const armBlocks = [0, 1, 2, 3].map((idx) => {
+    const pcCall = 0x100 + idx * 0x10;
+    const pcRet = pcCall + 4;
+    const callBlk = mk(pcCall, pcCall + 4, (pc, _c, _b, ir) => {
+      ir.writeReg('lr', ir.constI32(pc + 4));
+      ir.branch(0x300);
+      return { size: 4, cycles: 1 };
+    });
+    const retBlk = mk(pcRet, pcRet + 4, (_pc, _c, _b, ir) => {
+      ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(idx + 1)));
+      ir.writeReg('r2', ir.andI32(ir.addI32(ir.readReg('r2'), ir.constI32(1)), ir.constI32(3)));
+      ir.branch(0x500);
+      return { size: 4, cycles: 1 };
+    });
+    return { pcCall, callBlk, retBlk };
+  });
+
+  // Adjust switch target computation to 0x100 + (r2 << 4)
+  const blkSwitchAligned = mk(0x004, 0x008, (_pc, _c, _b, ir) => {
+    ir.jump(ir.addI32(ir.constI32(0x100), ir.shlI32(ir.readReg('r2'), ir.constI32(4))));
+    return { size: 4, cycles: 1 };
+  });
+
+  // Leaf callee 0x200: r0 += (r1 & 0xff), JUMP(lr)
+  const blkLeaf = mk(0x200, 0x204, (_pc, _c, _b, ir) => {
+    ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.andI32(ir.readReg('r1'), ir.constI32(0xff))));
+    ir.jump(ir.readReg('lr'));
+    return { size: 4, cycles: 2 };
+  });
+
+  // Shared helper 0x300 (includes IF to prevent leaf-inlining while exercising Shadow RAS!): r0 += 7, JUMP(lr)
+  const blkShared = mk(0x300, 0x304, (_pc, _c, _b, ir) => {
+    ir.if(
+      ir.neI32(ir.readReg('r1'), ir.constI32(0)),
+      () => ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(7))),
+      () => {},
+    );
+    ir.jump(ir.readReg('lr'));
+    return { size: 4, cycles: 1 };
+  });
+
+  // 26 chain blocks from 0x500..0x564 -> back to 0x000 -> pushes region size cleanly past 32 blocks!
+  const chainBlocks = [];
+  for (let k = 0; k < 26; k++) {
+    const cur = 0x500 + k * 4;
+    const nxt = k === 25 ? 0x000 : cur + 4;
+    chainBlocks.push(
+      mk(cur, cur + 4, (_pc, _c, _b, ir) => {
+        ir.writeReg('r0', ir.addI32(ir.readReg('r0'), ir.constI32(1)));
+        ir.branch(nxt);
+        return { size: 4, cycles: 1 };
+      }),
+    );
+  }
+
+  const allBlocks = [
+    blk0,
+    blkSwitchAligned,
+    ...armBlocks.flatMap((a) => [a.callBlk, a.retBlk]),
+    blkLeaf,
+    blkShared,
+    ...chainBlocks,
+  ];
+  assert.ok(allBlocks.length > 32, 'region must exceed 32 blocks to prove PGO PIC & Shadow RAS');
+
+  // Seed Flash arena constant at offset 0x800 in a test arena first so PE captures it
+  const flashOff = layout.memoryByName.get('flash').arenaOffset;
+  const setupArena = createTestArena(layout);
+  initCoreArena(setupArena.views, layout, 0, 1000, 200);
+  setupArena.views.dv.setUint32(flashOff + 0x800, 0x0102_0304, true);
+
+  const picTargetsByBlock = new Map([[0x004, armBlocks.map((a) => a.pcCall)]]);
+  const art = compileCpuBlocksToWasm(
+    layout,
+    0,
+    allBlocks,
+    2,
+    undefined,
+    undefined,
+    undefined,
+    false,
+    {
+      picTargetsByBlock,
+      flashPe: { arenaBytes: setupArena.views.u8, codeEpoch: 7 },
+      inlineHotLeaves: true,
+    },
+  );
+  assert.ok(art);
+  assert.equal(
+    art.entryCycles,
+    3,
+    'inlined head block0 (1 cyc) + leaf (2 cyc) must expose entryCycles=3',
+  );
+  assert.deepEqual(art.usedFlashMemories, ['flash']);
+
+  const blockByPc = new Map(allBlocks.map((b) => [b.entryPc >>> 0, b]));
+  const c0 = layout.cores[0];
+  const r0Off = c0.regByName.get('r0').byteOffset >>> 2;
+  const r1Off = c0.regByName.get('r1').byteOffset >>> 2;
+  const r2Off = c0.regByName.get('r2').byteOffset >>> 2;
+  const lrOff = c0.regByName.get('lr').byteOffset >>> 2;
+
+  // Run 10_000 cycles in Tier-0 reference vs Tier-2/3 compiled Wasm (must execute entire 10_000 cycles inside Wasm!)
+  const runTier0 = (cycles) => {
+    const a = createTestArena(layout);
+    initCoreArena(a.views, layout, 0, 1000, cycles);
+    a.views.dv.setUint32(flashOff + 0x800, 0x0102_0304, true);
+    const bus = layout.spaceByName.get('bus');
+    a.views.u32[(bus.tlbOffset + TLB_READ_TAG_OFF) >>> 2] = 0;
+    a.views.u32[(bus.tlbOffset + TLB_WRITE_TAG_OFF) >>> 2] = TLB_INVALID_TAG;
+    a.views.i32[(bus.tlbOffset + TLB_ARENA_DELTA_OFF) >>> 2] = flashOff | 0;
+    const tier0 = new Tier0Interpreter();
+    while (a.views.i32[(c0.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2] > 0) {
+      const pc = a.views.u32[(c0.ccbOffset + CCB_PC_OFF) >>> 2] >>> 0;
+      const b = blockByPc.get(pc);
+      assert.ok(b, `missing block at pc 0x${pc.toString(16)}`);
+      if (a.views.i32[(c0.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2] < b.totalCycles) break;
+      const exit = tier0.runBlock(layout, a.views, b, {
+        mmioRead32: () => 0,
+        mmioRead64: () => 0n,
+        mmioWrite32: () => {},
+        mmioWrite64: () => {},
+        writePinDrive: () => {},
+        readPinLevel: () => -1,
+        trap: () => 0,
+        memFill: () => 0,
+      });
+      if (exit !== CPU_EXIT_QUANTUM_END) break;
+    }
+    return {
+      r0: a.views.u32[r0Off],
+      r1: a.views.u32[r1Off],
+      r2: a.views.u32[r2Off],
+      lr: a.views.u32[lrOff],
+      pc: a.views.u32[(c0.ccbOffset + CCB_PC_OFF) >>> 2],
+      insns: a.views.u64[(c0.ccbOffset + CCB_INSN_COUNT_OFF) >>> 3],
+      rem: a.views.i32[(c0.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2],
+    };
+  };
+
+  // Pick cycle count ending cleanly right on a block boundary (1 loop iter = 33 cycles; 300 iters = 9900 cycles)
+  const cycles = 33 * 300;
+  const ref = runTier0(cycles);
+
+  const wArena = createTestArena(layout);
+  initCoreArena(wArena.views, layout, 0, 1000, cycles);
+  wArena.views.dv.setUint32(flashOff + 0x800, 0x0102_0304, true);
+  wArena.views.u32[(c0.ccbOffset + CCB_CODE_EPOCH_OFF) >>> 2] = 7;
+  const inst = instantiateCpuArtifact(art, wArena.memory, {
+    mmioRead32: () => 0,
+    mmioRead64: () => 0n,
+    mmioWrite32: () => {},
+    mmioWrite64: () => {},
+    writePinDrive: () => {},
+    readPinLevel: () => -1,
+    trap: () => 0,
+    memFill: () => 0,
+  });
+  const wExit = inst.run();
+  assert.equal(wExit, CPU_EXIT_QUANTUM_END);
+  assert.equal(
+    wArena.views.i32[(c0.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2],
+    0,
+    'must run all 9300 cycles in single Wasm entry via PIC + Shadow RAS + leaf inline!',
+  );
+  assert.equal(wArena.views.u32[r0Off], ref.r0);
+  assert.equal(wArena.views.u32[r1Off], ref.r1);
+  assert.equal(wArena.views.u32[r2Off], ref.r2);
+  assert.equal(wArena.views.u32[lrOff], ref.lr);
+  assert.equal(wArena.views.u32[(c0.ccbOffset + CCB_PC_OFF) >>> 2], ref.pc);
+  assert.equal(wArena.views.u64[(c0.ccbOffset + CCB_INSN_COUNT_OFF) >>> 3], ref.insns);
+
+  // Code-write epoch mismatch must immediately bail out with CPU_EXIT_ATTENTION at 0 cycles consumed!
+  wArena.views.i32[(c0.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2] = 500;
+  wArena.views.u32[(c0.ccbOffset + CCB_CODE_EPOCH_OFF) >>> 2] = 8;
+  assert.equal(inst.run(), CPU_EXIT_ATTENTION);
+  assert.equal(wArena.views.i32[(c0.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2], 500);
 });
