@@ -4358,7 +4358,13 @@ function emitRegionFunction(
   enableStripMine: boolean,
   mmioProfiles: ReadonlyMap<number, CpuMmioProfile> | undefined,
   tailCfg: TailCallEmitConfig,
-): { readonly runFuncIdx: number; readonly runTailFuncIdx: number } {
+  maxByteBudget?: number,
+): {
+  readonly runFuncIdx: number;
+  readonly runTailFuncIdx: number;
+  readonly hasStripMine: boolean;
+  readonly exceededBudget?: boolean;
+} {
   const blocks = linearizeRegionBlocks(rawBlocks);
   const blockIndexByPc = new Map<number, number>();
   blocks.forEach((b, idx) => blockIndexByPc.set(b.entryPc >>> 0, idx));
@@ -4954,6 +4960,14 @@ function emitRegionFunction(
     if (N > 1) {
       w.u8(OP_END); // end $b_{bIdx+1} or $default
     }
+    if (maxByteBudget !== undefined && w.length > maxByteBudget) {
+      return {
+        runFuncIdx: -1,
+        runTailFuncIdx: -1,
+        hasStripMine: activeLoops.size > 0,
+        exceededBudget: true,
+      };
+    }
   }
 
   if (N > 1) {
@@ -5100,11 +5114,11 @@ function emitRegionFunction(
     }
     wrap.returnCall(runTailFuncIdx);
     const runFuncIdx = mod.addFunction([], [VAL_I32], [], wrap);
-    return { runFuncIdx, runTailFuncIdx };
+    return { runFuncIdx, runTailFuncIdx, hasStripMine: activeLoops.size > 0 };
   }
 
   const runFuncIdx = mod.addFunction([], [VAL_I32], alloc.locals, w);
-  return { runFuncIdx, runTailFuncIdx: -1 };
+  return { runFuncIdx, runTailFuncIdx: -1, hasStripMine: activeLoops.size > 0 };
 }
 
 function addStandardCpuImports(
@@ -5243,7 +5257,9 @@ function prepareCpuWasmBuild(
     .map((b) => `${b.entryPc.toString(16)}:${b.codeHash}:${b.opCount}:${hashBlockIr(b)}`)
     .join(',')}|ic=${icKey}${flashKey}${picKeySeg}${safeExecSeg}`;
 
-  const buildModuleBytes = (enableStripMine: boolean): Uint8Array => {
+  const buildModuleBytes = (
+    enableStripMine: boolean,
+  ): { readonly bytes: Uint8Array | undefined; readonly hasStripMine: boolean } => {
     const savedWrites = activeSafeExecWrites;
     const savedKey = activeSafeExecKey;
     activeSafeExecWrites = safeExecWrites;
@@ -5254,7 +5270,7 @@ function prepareCpuWasmBuild(
       const tailTypeIdx = useTail
         ? mod.addType([VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32], [VAL_I32])
         : -1;
-      const { runFuncIdx, runTailFuncIdx } = emitRegionFunction(
+      const { runFuncIdx, runTailFuncIdx, hasStripMine, exceededBudget } = emitRegionFunction(
         mod,
         imports,
         layout,
@@ -5269,12 +5285,16 @@ function prepareCpuWasmBuild(
           picTargetsByBlock: picMap,
           expectedCodeEpoch,
         },
+        effectiveBudget,
       );
+      if (exceededBudget) {
+        return { bytes: undefined, hasStripMine };
+      }
       mod.exportFunction('run', runFuncIdx);
       if (useTail && runTailFuncIdx >= 0) {
         mod.exportFunction('runTail', runTailFuncIdx);
       }
-      return mod.finish();
+      return { bytes: mod.finish(), hasStripMine };
     } finally {
       activeSafeExecWrites = savedWrites;
       activeSafeExecKey = savedKey;
@@ -5282,11 +5302,17 @@ function prepareCpuWasmBuild(
   };
 
   const buildBytes = (): Uint8Array | undefined => {
-    let bytes = buildModuleBytes(true);
-    if (bytes.byteLength > effectiveBudget) {
-      bytes = buildModuleBytes(false);
+    const first = buildModuleBytes(true);
+    if (first.bytes !== undefined && first.bytes.byteLength <= effectiveBudget) {
+      return first.bytes;
     }
-    return bytes.byteLength <= effectiveBudget ? bytes : undefined;
+    if (!first.hasStripMine) {
+      return undefined;
+    }
+    const second = buildModuleBytes(false);
+    return second.bytes !== undefined && second.bytes.byteLength <= effectiveBudget
+      ? second.bytes
+      : undefined;
   };
 
   const headCycles = workBlocks[0]!.totalCycles;
@@ -5959,8 +5985,8 @@ function emitStripMinedLoopPreheaderAndChunk(
         for (const fw of activeFlags) needed[fw.valId] = 1;
         const emitSunk = new Uint8Array(flagPlan.deferredSunkOps.length);
         for (let s = flagPlan.deferredSunkOps.length - 1; s >= 0; s--) {
-          const opIdx = flagPlan.deferredSunkOps[s]!;
-          const sBase = opIdx * IR_STRIDE;
+          const opIdx: number = flagPlan.deferredSunkOps[s]!;
+          const sBase: number = opIdx * IR_STRIDE;
           const sOp = tape[sBase]! as CpuOp;
           const sr = tape[sBase + 1]!;
           if (needed[sr] === 0) continue;
@@ -5971,8 +5997,8 @@ function emitStripMinedLoopPreheaderAndChunk(
         }
         for (let s = 0; s < flagPlan.deferredSunkOps.length; s++) {
           if (emitSunk[s] === 0) continue;
-          const opIdx = flagPlan.deferredSunkOps[s]!;
-          const sBase = opIdx * IR_STRIDE;
+          const opIdx: number = flagPlan.deferredSunkOps[s]!;
+          const sBase: number = opIdx * IR_STRIDE;
           const sOp = tape[sBase]! as CpuOp;
           const sr = tape[sBase + 1]!;
           const sa = tape[sBase + 2]!;
@@ -6467,8 +6493,8 @@ function emitBlockBody(
       for (const fw of activeFlags) needed[fw.valId] = 1;
       const emitSunk = new Uint8Array(flagPlan.deferredSunkOps.length);
       for (let k = flagPlan.deferredSunkOps.length - 1; k >= 0; k--) {
-        const opIdx = flagPlan.deferredSunkOps[k]!;
-        const sBase = opIdx * IR_STRIDE;
+        const opIdx: number = flagPlan.deferredSunkOps[k]!;
+        const sBase: number = opIdx * IR_STRIDE;
         const sOp = tape[sBase]! as CpuOp;
         const sr = tape[sBase + 1]!;
         if (needed[sr] === 0) continue;
@@ -6479,8 +6505,8 @@ function emitBlockBody(
       }
       for (let k = 0; k < flagPlan.deferredSunkOps.length; k++) {
         if (emitSunk[k] === 0) continue;
-        const opIdx = flagPlan.deferredSunkOps[k]!;
-        const sBase = opIdx * IR_STRIDE;
+        const opIdx: number = flagPlan.deferredSunkOps[k]!;
+        const sBase: number = opIdx * IR_STRIDE;
         const sOp = tape[sBase]! as CpuOp;
         const sr = tape[sBase + 1]!;
         const sa = tape[sBase + 2]!;
@@ -8815,7 +8841,7 @@ function isSupportedPureInlineOp(op: CpuOp): boolean {
 
 const inlineSupportCache = new WeakMap<
   NonNullable<CpuMmioProfile['inline']>,
-  WeakMap<CpuArenaLayout, number>
+  WeakMap<CpuArenaLayout, Map<string, number>>
 >();
 
 const inlineHashCache = new WeakMap<NonNullable<CpuMmioProfile['inline']>, number>();
@@ -8924,14 +8950,12 @@ export function isSupportedInlineMmioFragment(
   inline: NonNullable<CpuMmioProfile['inline']>,
   isWrite: boolean,
 ): boolean {
-  if (activeSafeExecKey.length > 0) {
-    return checkSupportedInlineMmioFragment(layout, inline, isWrite);
-  }
   let byLayout = inlineSupportCache.get(inline);
+  let bySafeExec = byLayout?.get(layout);
   const bit = isWrite ? 2 : 1;
   const valBit = isWrite ? 8 : 4;
-  if (byLayout !== undefined) {
-    const flags = byLayout.get(layout) ?? 0;
+  if (bySafeExec !== undefined) {
+    const flags = bySafeExec.get(activeSafeExecKey) ?? 0;
     if ((flags & bit) !== 0) return (flags & valBit) !== 0;
   }
   const ok = checkSupportedInlineMmioFragment(layout, inline, isWrite);
@@ -8939,8 +8963,12 @@ export function isSupportedInlineMmioFragment(
     byLayout = new WeakMap();
     inlineSupportCache.set(inline, byLayout);
   }
-  const prev = byLayout.get(layout) ?? 0;
-  byLayout.set(layout, prev | bit | (ok ? valBit : 0));
+  if (bySafeExec === undefined) {
+    bySafeExec = new Map();
+    byLayout.set(layout, bySafeExec);
+  }
+  const prev = bySafeExec.get(activeSafeExecKey) ?? 0;
+  bySafeExec.set(activeSafeExecKey, prev | bit | (ok ? valBit : 0));
   return ok;
 }
 

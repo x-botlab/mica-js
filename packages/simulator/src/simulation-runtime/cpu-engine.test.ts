@@ -5757,4 +5757,258 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
 
     board.dispose();
   });
+
+  it('41. syncs pre-finalize codeWriteEpoch into CCB_CODE_EPOCH_OFF on bindArena so Flash-PE Tier-2 never exits at cycle 0', () => {
+    const modelB = createDeviceBuilder({ name: 'prefinalize_epoch_mcu' });
+    modelB.memory({ name: 'flash', length: 0x4000, public: true });
+    modelB.memory({ name: 'sram', length: 0x1000, public: true });
+    const model = modelB.finish();
+
+    let reg!: CpuRegistration;
+    const flashImg = new Uint8Array(0x4000);
+    const fdv = new DataView(flashImg.buffer);
+    // Flash literal pool constant at 0x0800_1000 = 3 (forces Flash-PE codeEpoch guard in Tier-1 & Tier-2!)
+    fdv.setUint32(0x1000, 3, true);
+    // 0x0800_0000: call leaf at 0x0800_0100 (lr = 0x0800_0004)
+    fdv.setUint32(0x0000, 0x01, true);
+    // 0x0800_0004: r2 -= 1; if (r2 > 0) branch 0x0800_0000 else 0x0800_0008
+    fdv.setUint32(0x0004, 0x02, true);
+    // 0x0800_0008: halt
+    fdv.setUint32(0x0008, 0x04, true);
+    // 0x0800_0100 (hot leaf): r0 += load32(0x0800_1000); jump lr
+    fdv.setUint32(0x0100, 0x03, true);
+
+    const lib = createDeviceLibrary([
+      {
+        id: 'prefinalize_epoch_mcu',
+        model,
+        create(ctx: DeviceContext) {
+          const clk = ctx.createClockDomain({ cyclePs: 10 });
+          const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32, pageBits: 12 });
+          bus.mapMemory({
+            base: 0x0800_0000,
+            size: 0x4000,
+            memory: 'flash',
+            writable: false,
+            executable: true,
+          });
+          bus.mapMemory({
+            base: 0x2000_0000,
+            size: 0x1000,
+            memory: 'sram',
+            writable: true,
+            executable: true,
+          });
+          ctx.loadBytes('flash', flashImg, 0);
+          reg = ctx.attachCpu({
+            id: 'cpu0',
+            isaId: 'prefinalize-epoch-test',
+            clock: clk,
+            codeSpace: bus,
+            endianness: 'little',
+            registers: [
+              { name: 'pc', type: 'u32', role: 'pc', initial: 0x0800_0000 },
+              { name: 'r0', type: 'u32', initial: 0 },
+              { name: 'r2', type: 'u32', initial: 50_000 },
+              { name: 'lr', type: 'u32', initial: 0 },
+            ],
+            decodeInstruction(pc, code, codeBase, b) {
+              const off = (pc - codeBase) >>> 0;
+              const word =
+                (code[off]! |
+                  (code[off + 1]! << 8) |
+                  (code[off + 2]! << 16) |
+                  (code[off + 3]! << 24)) >>>
+                0;
+              if (word === 0x01) {
+                b.writeReg('lr', b.constI32((pc + 4) >>> 0));
+                b.branch(0x0800_0100);
+                return { size: 4, cycles: 2, terminatesBlock: true };
+              }
+              if (word === 0x02) {
+                const rem = b.subI32(b.readReg('r2'), b.constI32(1));
+                b.writeReg('r2', rem);
+                b.condBranch(b.gtSI32(rem, b.constI32(0)), 0x0800_0000, 0x0800_0008);
+                return { size: 4, cycles: 2, terminatesBlock: true };
+              }
+              if (word === 0x03) {
+                const k = b.load('code', 4, b.constI32(0x0800_1000), false);
+                b.writeReg('r0', b.addI32(b.readReg('r0'), k));
+                b.jump(b.readReg('lr'));
+                return { size: 4, cycles: 2, terminatesBlock: true };
+              }
+              b.halt();
+              return { size: 4, cycles: 1, terminatesBlock: true };
+            },
+          });
+          // Trigger pre-finalize bumpCodeWriteEpoch() so codeWriteEpoch === 1 before bindArena()!
+          reg.handle.reset(0x0800_0000);
+          return { sync() {}, dispose() {} };
+        },
+      },
+    ]);
+
+    const board = createBoard(
+      lib,
+      { instances: [{ id: 'u', type: 'prefinalize_epoch_mcu' }], nets: [] },
+      { execution: 'throughput' },
+    );
+
+    const t0 = performance.now();
+    board.runUntil(5_000_000);
+    const elapsedMs = performance.now() - t0;
+
+    expect(reg.handle.readReg('r0')).toBe(150_000);
+    expect(reg.handle.readReg('r2')).toBe(0);
+    // Previously CCB_CODE_EPOCH_OFF stayed 0 while codeWriteEpoch === 1, causing >10,000 cache-hit thrash loops!
+    expect(reg.stats().wasmCacheHits).toBeLessThanOrEqual(4);
+    expect(reg.stats().tier2Regions).toBeGreaterThanOrEqual(1);
+    expect(elapsedMs).toBeLessThan(500);
+    board.dispose();
+  });
+
+  it('42. clamps multi-core throughput sliceHorizon to leading peer localTimePs so lagging core never reads stale shared SRAM', () => {
+    const runDual = (execution: 'throughput' | 'precise') => {
+      const db = createDeviceBuilder({ name: 'DualOvershootMcu' });
+      db.memory({ name: 'flash', length: 0x1000 });
+      db.memory({ name: 'sram', length: 0x1000 });
+      const model = db.finish();
+
+      // Core 0 @ 0x0000:
+      //   0x0000: 2-cycle step -> 0x0004 (total 8_000 ps)
+      //   0x0004: 25-cycle loop (100_000 ps; lands at 108_000 ps > 100_000 ps quantum!) -> 0x0008
+      //   0x0008: write 0xCAFE_BABE to shared SRAM[0] at 108_000..112_000 ps -> halt
+      // Core 1 @ 0x0100:
+      //   0x0100: 1-cycle loop until 25 iterations (100_000 ps exactly) -> 0x0104
+      //   0x0104: 10-cycle delay (40_000 ps -> 140_000 ps) -> 0x0108
+      //   0x0108: read shared SRAM[0] into r0 -> halt
+      // Without leading-peer clamping, at t = 100_000 ps Core 0 is at 108_000 ps while Core 1 is at 100_000 ps,
+      // so Core 1 sprints to 200_000 ps and reads SRAM[0] = 0 before Core 0 executes 0x0008 at 108_000 ps!
+      const flashImg = new Uint8Array(0x1000);
+      const fdv = new DataView(flashImg.buffer);
+      fdv.setUint32(0x0000, 0x01, true);
+      fdv.setUint32(0x0004, 0x02, true);
+      fdv.setUint32(0x0008, 0x03, true);
+      fdv.setUint32(0x000c, 0x0f, true);
+      fdv.setUint32(0x0100, 0x11, true);
+      fdv.setUint32(0x0104, 0x12, true);
+      fdv.setUint32(0x0108, 0x13, true);
+      fdv.setUint32(0x010c, 0x0f, true);
+
+      let c0!: CpuRegistration;
+      let c1!: CpuRegistration;
+      const lib = createDeviceLibrary([
+        {
+          id: 'dual_overshoot',
+          model,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 4_000 });
+            const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32, pageBits: 12 });
+            bus.mapMemory({
+              base: 0,
+              size: 0x1000,
+              memory: 'flash',
+              writable: false,
+              executable: true,
+            });
+            bus.mapMemory({
+              base: 0x2000_0000,
+              size: 0x1000,
+              memory: 'sram',
+              writable: true,
+              executable: false,
+            });
+            ctx.loadBytes('flash', flashImg, 0);
+
+            const decode = (pc: number, code: Uint8Array, codeBase: number, b: CpuIrBuilder) => {
+              const off = (pc - codeBase) >>> 0;
+              const word =
+                (code[off]! |
+                  (code[off + 1]! << 8) |
+                  (code[off + 2]! << 16) |
+                  (code[off + 3]! << 24)) >>>
+                0;
+              if (word === 0x01) {
+                b.branch(0x0004);
+                return { size: 4, cycles: 2, terminatesBlock: true };
+              }
+              if (word === 0x02) {
+                b.branch(0x0008);
+                return { size: 4, cycles: 25, terminatesBlock: true };
+              }
+              if (word === 0x03) {
+                b.store('code', 4, b.constI32(0x2000_0000), b.constI32(0xcafe_babe | 0));
+                b.branch(0x000c);
+                return { size: 4, cycles: 1, terminatesBlock: true };
+              }
+              if (word === 0x11) {
+                const rem = b.subI32(b.readReg('r1'), b.constI32(1));
+                b.writeReg('r1', rem);
+                b.condBranch(b.gtSI32(rem, b.constI32(0)), 0x0100, 0x0104);
+                return { size: 4, cycles: 1, terminatesBlock: true };
+              }
+              if (word === 0x12) {
+                b.branch(0x0108);
+                return { size: 4, cycles: 10, terminatesBlock: true };
+              }
+              if (word === 0x13) {
+                b.writeReg('r0', b.load('code', 4, b.constI32(0x2000_0000), false));
+                b.branch(0x010c);
+                return { size: 4, cycles: 1, terminatesBlock: true };
+              }
+              b.halt();
+              return { size: 4, cycles: 1, terminatesBlock: true };
+            };
+
+            c0 = ctx.attachCpu({
+              id: 'core0',
+              isaId: 'dual-overshoot',
+              clock: clk,
+              codeSpace: bus,
+              endianness: 'little',
+              registers: [
+                { name: 'pc', type: 'u32', role: 'pc', initial: 0x0000 },
+                { name: 'r0', type: 'u32', initial: 0 },
+                { name: 'r1', type: 'u32', initial: 0 },
+              ],
+              decodeInstruction: decode,
+            });
+            c1 = ctx.attachCpu({
+              id: 'core1',
+              isaId: 'dual-overshoot',
+              clock: clk,
+              codeSpace: bus,
+              endianness: 'little',
+              registers: [
+                { name: 'pc', type: 'u32', role: 'pc', initial: 0x0100 },
+                { name: 'r0', type: 'u32', initial: 0 },
+                { name: 'r1', type: 'u32', initial: 25 },
+              ],
+              decodeInstruction: decode,
+            });
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'u', type: 'dual_overshoot' }], nets: [] },
+        { execution },
+      );
+      board.runUntil(400_000);
+      const observed = (c1.handle.readReg('r0') as number) >>> 0;
+      const c0Halted = c0.handle.runState === 'halt';
+      const c1Halted = c1.handle.runState === 'halt';
+      board.dispose();
+      return { observed, c0Halted, c1Halted };
+    };
+
+    const tp = runDual('throughput');
+    const pr = runDual('precise');
+    expect(tp).toEqual(pr);
+    expect(tp.observed).toBe(0xcafe_babe);
+    expect(tp.c0Halted).toBe(true);
+    expect(tp.c1Halted).toBe(true);
+  });
 });

@@ -191,6 +191,7 @@ interface CompiledBlockEntry {
   tier2?: CpuCompiledInstance | undefined;
   tier1CodeEpoch?: number | undefined;
   tier2CodeEpoch?: number | undefined;
+  tier1Attempted: boolean;
   tier2Attempted: boolean;
   tier2MemberPcs?: readonly number[] | undefined;
   asyncTier2Pending?: boolean | undefined;
@@ -404,6 +405,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
 
   private readonly blockCache = new Map<number, CompiledBlockEntry>();
   private readonly singleInsnCache = new Map<number, CompiledBlockEntry>();
+  private readonly trackedCodeMemories = new Set<string>();
   private readonly fastDispatch = new Array<CompiledBlockEntry | undefined>(1024).fill(undefined);
   private readonly mmioProfiles = new Map<number, CpuMmioProfile>();
   private readonly mmioProfileKeys = new Set<string>();
@@ -673,6 +675,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     views.u32[(this.ccbOffset + CCB_ATTENTION_OFF) >>> 2] = this.attentionMask >>> 0;
     views.u32[(this.ccbOffset + CCB_IRQ_PENDING_OFF) >>> 2] = this.irqPendingMask >>> 0;
     views.u32[(this.ccbOffset + CCB_IRQ_ENABLED_OFF) >>> 2] = this.irqEnabledMask >>> 0;
+    views.u32[(this.ccbOffset + CCB_CODE_EPOCH_OFF) >>> 2] = this.codeWriteEpoch >>> 0;
     views.u64[(this.ccbOffset + CCB_INSN_COUNT_OFF) >>> 3] = 0n;
 
     for (const reg of this.coreLayout.registers) {
@@ -787,7 +790,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
           invalidatedCompiled = true;
         }
         entry.tier1 = undefined;
+        entry.tier1CodeEpoch = undefined;
+        entry.tier1Attempted = false;
         entry.tier2 = undefined;
+        entry.tier2CodeEpoch = undefined;
         entry.tier2Attempted = false;
         entry.tier2MemberPcs = undefined;
         entry.asyncTier2Pending = false;
@@ -950,6 +956,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
           if (entry.tier1CodeEpoch !== undefined && entry.tier1CodeEpoch !== epoch) {
             entry.tier1 = undefined;
             entry.tier1CodeEpoch = undefined;
+            entry.tier1Attempted = false;
             this.unregisterDispatchSlot(entry);
             anyInvalidated = true;
           }
@@ -1056,10 +1063,14 @@ export class CpuCoreImpl implements ClockAttachedCore {
   }
 
   invalidateCodeRange(memoryName: string, startOffset?: number, size?: number): boolean {
+    if (!this.trackedCodeMemories.has(memoryName)) {
+      return false;
+    }
     if (startOffset === undefined || size === undefined) {
       this.bumpCodeWriteEpoch();
       this.blockCache.clear();
       this.singleInsnCache.clear();
+      this.trackedCodeMemories.clear();
       this.pendingTier2Heads.clear();
       this.fastDispatch.fill(undefined);
       this.clearDispatchTable();
@@ -1120,6 +1131,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
         ) {
           entry.tier1 = undefined;
           entry.tier1CodeEpoch = undefined;
+          entry.tier1Attempted = false;
           entry.tier2 = undefined;
           entry.tier2CodeEpoch = undefined;
           entry.tier2Attempted = false;
@@ -1145,6 +1157,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     this.bumpCodeWriteEpoch();
     this.blockCache.clear();
     this.singleInsnCache.clear();
+    this.trackedCodeMemories.clear();
     this.pendingTier2Heads.clear();
     this.fastDispatch.fill(undefined);
     this.clearDispatchTable();
@@ -1527,6 +1540,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       hasDynamicNonDirectMem: mmioMeta.hasDynamicNonDirectMem,
       constMmioAddrs: mmioMeta.constMmioAddrs,
       execCount: 0,
+      tier1Attempted: false,
       tier2Attempted: false,
       tableSlot: 0,
       tableSlotVersion: 0,
@@ -1544,6 +1558,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       );
     }
 
+    this.trackedCodeMemories.add(entry.codeMemory);
     if (singleInstruction) {
       this.singleInsnCache.set(uPc, entry);
     } else {
@@ -1637,6 +1652,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       head.tier2MemberPcs = region.map((b) => b.entryPc >>> 0);
       if (cachedFull.usedFlashMemories !== undefined && cachedFull.usedFlashMemories.length > 0) {
         head.usedFlashMemories = cachedFull.usedFlashMemories;
+        for (const mem of cachedFull.usedFlashMemories) this.trackedCodeMemories.add(mem);
       }
       if (cachedFull.codeEpoch !== undefined) {
         head.tier2CodeEpoch = cachedFull.codeEpoch;
@@ -1652,7 +1668,9 @@ export class CpuCoreImpl implements ClockAttachedCore {
     }
 
     // Shrink by half until within current JS host's Tier-2 synchronous Wasm budget;
-    // if capped below full region, schedule non-blocking async WebAssembly.compile for the full region.
+    // if capped below full region on a tight sync host (e.g. browser main thread),
+    // schedule non-blocking async WebAssembly.compile for the full region.
+    const canAsyncGrow = syncBudget < CPU_WASM_TIER2_BUDGET_SYNC;
     let count = region.length;
     let scheduledAsync = false;
     while (count >= 2) {
@@ -1673,12 +1691,13 @@ export class CpuCoreImpl implements ClockAttachedCore {
         this.wasmCacheHits++;
       }
       if (art !== undefined) {
-        if (count < region.length && !scheduledAsync) {
+        if (canAsyncGrow && count < region.length && !scheduledAsync) {
           this.scheduleAsyncTier2Region(head, region, tier2Opts);
         }
         head.tier2MemberPcs = slice.map((b) => b.entryPc >>> 0);
         if (art.usedFlashMemories !== undefined && art.usedFlashMemories.length > 0) {
           head.usedFlashMemories = art.usedFlashMemories;
+          for (const mem of art.usedFlashMemories) this.trackedCodeMemories.add(mem);
         }
         if (art.codeEpoch !== undefined) {
           head.tier2CodeEpoch = art.codeEpoch;
@@ -1686,7 +1705,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
         }
         return instantiateCpuArtifact(art, this.wasmMemory, this.callbacks, this.wasmTable);
       }
-      if (!scheduledAsync) {
+      if (canAsyncGrow && !scheduledAsync) {
         scheduledAsync = true;
         this.scheduleAsyncTier2Region(head, region, tier2Opts);
       }
@@ -1770,6 +1789,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
       }
       if (art.usedFlashMemories !== undefined && art.usedFlashMemories.length > 0) {
         head.usedFlashMemories = art.usedFlashMemories;
+        for (const mem of art.usedFlashMemories) this.trackedCodeMemories.add(mem);
       }
       if (art.codeEpoch !== undefined) {
         head.tier2CodeEpoch = art.codeEpoch;
@@ -2107,9 +2127,15 @@ export class CpuCoreImpl implements ClockAttachedCore {
             }
           }
           compiled = entry.tier2;
+          if (compiled?.entryCycles !== undefined && fullCycles < compiled.entryCycles) {
+            // Newly promoted Tier-2 region has fused entryCycles exceeding remaining burst cycles:
+            // run Tier-1 (or Tier-0) for this tail slice without discarding the Tier-2 region.
+            compiled = undefined;
+          }
         }
         if (compiled === undefined && entry.execCount >= TIER1_THRESHOLD) {
-          if (entry.tier1 === undefined) {
+          if (entry.tier1 === undefined && !entry.tier1Attempted) {
+            entry.tier1Attempted = true;
             const beforeHits = SHARED_WASM_CACHE.stats().moduleCacheHits;
             const safeExecWrites = this.runtime.getSafeExecutableWriteMemories();
             const tier1Opts: CompileCpuWasmOptions | undefined =
@@ -2123,23 +2149,43 @@ export class CpuCoreImpl implements ClockAttachedCore {
                       : {}),
                   }
                 : undefined;
-            const art = compileCpuBlocksToWasm(
-              this.layout,
-              this.index,
-              [entry.block],
-              1,
-              SHARED_WASM_CACHE,
-              this.mmioProfiles,
-              undefined,
-              this.tailCallEnabled,
-              tier1Opts,
-            );
+            const syncBudget = this.options.syncWasmBudgetBytes ?? detectCpuWasmSyncBudget();
+            let art =
+              syncBudget > 0
+                ? compileCpuBlocksToWasm(
+                    this.layout,
+                    this.index,
+                    [entry.block],
+                    1,
+                    SHARED_WASM_CACHE,
+                    this.mmioProfiles,
+                    syncBudget,
+                    this.tailCallEnabled,
+                    tier1Opts,
+                  )
+                : undefined;
+            if (art === undefined && syncBudget > 0 && this.mmioProfiles.size > 0) {
+              // If inline MMIO fragments pushed a single Tier-1 block past a tight sync budget,
+              // compile Tier-1 without inline MMIO so the block still executes in Wasm instead of Tier-0.
+              art = compileCpuBlocksToWasm(
+                this.layout,
+                this.index,
+                [entry.block],
+                1,
+                SHARED_WASM_CACHE,
+                undefined,
+                syncBudget,
+                this.tailCallEnabled,
+                tier1Opts,
+              );
+            }
             if (SHARED_WASM_CACHE.stats().moduleCacheHits > beforeHits) {
               this.wasmCacheHits++;
             }
             if (art !== undefined) {
               if (art.usedFlashMemories !== undefined && art.usedFlashMemories.length > 0) {
                 entry.usedFlashMemories = art.usedFlashMemories;
+                for (const mem of art.usedFlashMemories) this.trackedCodeMemories.add(mem);
               }
               if (art.codeEpoch !== undefined) {
                 entry.tier1CodeEpoch = art.codeEpoch;
@@ -2241,9 +2287,12 @@ export class CpuCoreImpl implements ClockAttachedCore {
         const stuckEntry = this.blockCache.get(stuckPc) ?? entry;
         stuckEntry.tier1 = undefined;
         stuckEntry.tier1CodeEpoch = undefined;
+        stuckEntry.tier1Attempted = true;
         stuckEntry.tier2 = undefined;
         stuckEntry.tier2CodeEpoch = undefined;
-        stuckEntry.tier2Attempted = false;
+        // Keep tier1Attempted / tier2Attempted = true so a pathological zero-consumed exit
+        // never thrashes Tier-1 / tryBuildTier2Region -> SHARED_WASM_CACHE in an infinite loop.
+        stuckEntry.tier2Attempted = true;
         this.unregisterDispatchSlot(stuckEntry);
         const stepEntry = this.getOrDecodeBlock(stuckPc, true);
         const stepCycles = Math.max(1, stepEntry.block.totalCycles);
@@ -2351,6 +2400,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     this.clock.detachCore(this);
     this.blockCache.clear();
     this.singleInsnCache.clear();
+    this.trackedCodeMemories.clear();
     this.pendingTier2Heads.clear();
     this.fastDispatch.fill(undefined);
     this.mmioProfiles.clear();
@@ -3877,6 +3927,16 @@ export function runCpuCoresThroughput(
       : Math.max(baseQuantum, Math.min(maxQuantum, prevQuantum));
     const sliceStart = board.time;
     let sliceHorizon = Math.min(hardLimit, sliceStart + interCoreQuantum);
+    // When some runnable peer already overshot board.time (e.g. by 1 cycle), clamp the slice
+    // to the earliest leading peer so lagging cores catch up instead of sprinting past it.
+    if (SCRATCH_READY.length < SCRATCH_RUNNABLE.length) {
+      for (let i = 0; i < SCRATCH_RUNNABLE.length; i++) {
+        const c = SCRATCH_RUNNABLE[i]!;
+        if (c.localTimePs > sliceStart && c.localTimePs < sliceHorizon) {
+          sliceHorizon = c.localTimePs;
+        }
+      }
+    }
     let hadAnyExternal = false;
 
     for (let i = 0; i < SCRATCH_READY.length; i++) {
