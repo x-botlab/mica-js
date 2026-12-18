@@ -3215,11 +3215,13 @@ export function runCpuCoresThroughput(
       }
     }
 
-    // Advance monotonic board.time to min(localTimePs) among active cores still behind sliceHorizon
+    // Advance monotonic board.time to min(localTimePs) among active runnable cores still behind sliceHorizon
     let minTime = sliceHorizon;
-    for (let i = 0; i < SCRATCH_READY.length; i++) {
-      const c = SCRATCH_READY[i]!;
-      if (c.active && c.localTimePs < minTime) minTime = c.localTimePs;
+    for (let i = 0; i < SCRATCH_RUNNABLE.length; i++) {
+      const c = SCRATCH_RUNNABLE[i]!;
+      if (c.active && c.runState === 'run' && !c.debugState.halted && c.localTimePs < minTime) {
+        minTime = c.localTimePs;
+      }
     }
     const clampedTime = Math.min(end, Math.max(board.time, minTime));
     if (clampedTime > board.time) {
