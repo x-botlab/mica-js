@@ -1,4 +1,5 @@
 export { createDeviceLibrary, createBoard } from './runtime';
+export { getCpuWasmArtifactCache } from './runtime/cpu/core';
 export { prepareJitAot, registerJitTemplates, SimulationError } from './types';
 export type * from './types';
 

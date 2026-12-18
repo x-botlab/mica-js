@@ -26,6 +26,7 @@ import {
   CPU_RUN_HALT,
   CPU_RUN_RESET,
   CPU_RUN_SLEEP,
+  CPU_WASM_TIER2_BUDGET_SYNC,
   CpuIrSessionBuilder,
   CpuOp,
   CpuWasmArtifactCache,
@@ -36,17 +37,22 @@ import {
   buildCpuBlock,
   compileBody,
   compileCpuBlocksToWasm,
+  compileCpuBlocksToWasmAsync,
   compileSynchronousFunction,
   computeCpuArenaLayout,
   createCpuArenaViews,
   createCpuTrampoline,
+  detectCpuWasmSyncBudget,
   detectWasmTailCallSupport,
   getWasmHostApi,
   instantiateCpuArtifact,
+  lookupCachedCpuWasm,
   optimizeCpuBlock,
+  type CompileCpuWasmOptions,
   type CpuArenaLayout,
   type CpuArenaViews,
   type CpuBlock,
+  type CpuCompiledArtifact,
   type CpuCompiledInstance,
   type CpuCoreSpec,
   type CpuMmioProfile,
@@ -96,6 +102,11 @@ import { CpuDebugControllerImpl, createCpuDebugState, type CpuDebugState } from 
 const SHARED_WASM_CACHE = new CpuWasmArtifactCache();
 const SHARED_TIER0 = new Tier0Interpreter();
 const SHARED_IR_BUILDER = new CpuIrSessionBuilder();
+
+/** Returns the shared CPU JIT Wasm artifact cache (supports persistent store attachment and bundle serialization). */
+export function getCpuWasmArtifactCache(): CpuWasmArtifactCache {
+  return SHARED_WASM_CACHE;
+}
 
 interface CompiledModelFnSpec {
   readonly name: string;
@@ -183,6 +194,11 @@ interface CompiledBlockEntry {
   tier2?: CpuCompiledInstance | undefined;
   tier2Attempted: boolean;
   tier2MemberPcs?: readonly number[] | undefined;
+  asyncTier2Pending?: boolean | undefined;
+  pendingTier2Artifact?: CpuCompiledArtifact | undefined;
+  pendingTier2Members?: readonly number[] | undefined;
+  pendingTier2CodeEpoch?: number | undefined;
+  pendingTier2MmioVersion?: number | undefined;
   usedFlashMemories?: readonly string[] | undefined;
   dynamicTargets?: number[] | undefined;
   dynamicTargetHits?: Map<number, number> | undefined;
@@ -392,6 +408,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
   private readonly fastDispatch = new Array<CompiledBlockEntry | undefined>(1024).fill(undefined);
   private readonly mmioProfiles = new Map<number, CpuMmioProfile>();
   private readonly mmioProfileKeys = new Set<string>();
+  private readonly pendingTier2Heads = new Set<CompiledBlockEntry>();
   private mmioProfileVersion = 0;
   private codeWriteEpoch = 0;
   private wasmCacheHits = 0;
@@ -772,6 +789,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
         entry.tier2 = undefined;
         entry.tier2Attempted = false;
         entry.tier2MemberPcs = undefined;
+        entry.asyncTier2Pending = false;
+        entry.pendingTier2Artifact = undefined;
+        entry.pendingTier2Members = undefined;
+        this.pendingTier2Heads.delete(entry);
         this.unregisterDispatchSlot(entry);
       }
     }
@@ -996,6 +1017,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     }
     this.setRunState('run');
     this.bumpCodeWriteEpoch();
+    this.pendingTier2Heads.clear();
     this.localTimePs = Math.max(this.localTimePs, this.runtime.board.time);
     this.clearDispatchTable();
   }
@@ -1005,6 +1027,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     if (startOffset === undefined || size === undefined) {
       this.blockCache.clear();
       this.singleInsnCache.clear();
+      this.pendingTier2Heads.clear();
       this.fastDispatch.fill(undefined);
       this.clearDispatchTable();
       return;
@@ -1037,6 +1060,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
           entry.tier2Attempted = false;
           entry.tier2MemberPcs = undefined;
           entry.usedFlashMemories = undefined;
+          entry.asyncTier2Pending = false;
+          entry.pendingTier2Artifact = undefined;
+          entry.pendingTier2Members = undefined;
+          this.pendingTier2Heads.delete(entry);
           deletedAny = true;
         }
       }
@@ -1048,6 +1075,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     this.bumpCodeWriteEpoch();
     this.blockCache.clear();
     this.singleInsnCache.clear();
+    this.pendingTier2Heads.clear();
     this.fastDispatch.fill(undefined);
     this.clearDispatchTable();
     this.tier0DebugLayout = undefined;
@@ -1493,9 +1521,46 @@ export class CpuCoreImpl implements ClockAttachedCore {
       !this.debugState.active && this.views !== undefined
         ? { arenaBytes: this.views.u8, codeEpoch: this.codeWriteEpoch }
         : undefined;
+    const tier2Opts: CompileCpuWasmOptions = {
+      ...(picTargetsByBlock.size > 0 ? { picTargetsByBlock } : {}),
+      ...(flashPe !== undefined ? { flashPe } : {}),
+      inlineHotLeaves: true,
+    };
 
-    // Shrink by half until within current JS host's Tier-2 synchronous Wasm budget
+    // Fast synchronous lookup against already-compiled 64KB artifacts (persistent/async cache hits)
+    const beforeFullHits = SHARED_WASM_CACHE.stats().moduleCacheHits;
+    const cachedFull = lookupCachedCpuWasm(
+      this.layout,
+      this.index,
+      region,
+      2,
+      SHARED_WASM_CACHE,
+      this.mmioProfiles,
+      CPU_WASM_TIER2_BUDGET_SYNC,
+      this.tailCallEnabled,
+      tier2Opts,
+    );
+    if (cachedFull !== undefined) {
+      if (SHARED_WASM_CACHE.stats().moduleCacheHits > beforeFullHits) {
+        this.wasmCacheHits++;
+      }
+      head.tier2MemberPcs = region.map((b) => b.entryPc >>> 0);
+      if (cachedFull.usedFlashMemories !== undefined && cachedFull.usedFlashMemories.length > 0) {
+        head.usedFlashMemories = cachedFull.usedFlashMemories;
+      }
+      return instantiateCpuArtifact(cachedFull, this.wasmMemory, this.callbacks, this.wasmTable);
+    }
+
+    const syncBudget = this.options.syncWasmBudgetBytes ?? detectCpuWasmSyncBudget();
+    if (syncBudget <= 0) {
+      this.scheduleAsyncTier2Region(head, region, tier2Opts);
+      return undefined;
+    }
+
+    // Shrink by half until within current JS host's Tier-2 synchronous Wasm budget;
+    // if capped below full region, schedule non-blocking async WebAssembly.compile for the full region.
     let count = region.length;
+    let scheduledAsync = false;
     while (count >= 2) {
       const slice = region.slice(0, count);
       const beforeHits = SHARED_WASM_CACHE.stats().moduleCacheHits;
@@ -1506,27 +1571,113 @@ export class CpuCoreImpl implements ClockAttachedCore {
         2,
         SHARED_WASM_CACHE,
         this.mmioProfiles,
-        undefined,
+        syncBudget,
         this.tailCallEnabled,
-        {
-          ...(picTargetsByBlock.size > 0 ? { picTargetsByBlock } : {}),
-          ...(flashPe !== undefined ? { flashPe } : {}),
-          inlineHotLeaves: true,
-        },
+        tier2Opts,
       );
       if (SHARED_WASM_CACHE.stats().moduleCacheHits > beforeHits) {
         this.wasmCacheHits++;
       }
       if (art !== undefined) {
+        if (count < region.length && !scheduledAsync) {
+          this.scheduleAsyncTier2Region(head, region, tier2Opts);
+        }
         head.tier2MemberPcs = slice.map((b) => b.entryPc >>> 0);
         if (art.usedFlashMemories !== undefined && art.usedFlashMemories.length > 0) {
           head.usedFlashMemories = art.usedFlashMemories;
         }
         return instantiateCpuArtifact(art, this.wasmMemory, this.callbacks, this.wasmTable);
       }
+      if (!scheduledAsync) {
+        scheduledAsync = true;
+        this.scheduleAsyncTier2Region(head, region, tier2Opts);
+      }
       count = Math.floor(count / 2);
     }
     return undefined;
+  }
+
+  private scheduleAsyncTier2Region(
+    head: CompiledBlockEntry,
+    region: readonly CpuBlock[],
+    tier2Opts: CompileCpuWasmOptions,
+  ): void {
+    if (head.asyncTier2Pending) return;
+    head.asyncTier2Pending = true;
+    const expectedCodeEpoch = this.codeWriteEpoch;
+    const expectedMmioVersion = this.mmioProfileVersion;
+    const memberPcs = region.map((b) => b.entryPc >>> 0);
+    const pending = compileCpuBlocksToWasmAsync(
+      this.layout,
+      this.index,
+      region,
+      2,
+      SHARED_WASM_CACHE,
+      this.mmioProfiles,
+      CPU_WASM_TIER2_BUDGET_SYNC,
+      this.tailCallEnabled,
+      tier2Opts,
+    );
+    pending.then(
+      (art) => {
+        head.asyncTier2Pending = false;
+        if (
+          art === undefined ||
+          this.disposed ||
+          this.codeWriteEpoch !== expectedCodeEpoch ||
+          this.mmioProfileVersion !== expectedMmioVersion
+        ) {
+          return;
+        }
+        head.pendingTier2Artifact = art;
+        head.pendingTier2Members = memberPcs;
+        head.pendingTier2CodeEpoch = expectedCodeEpoch;
+        head.pendingTier2MmioVersion = expectedMmioVersion;
+        this.pendingTier2Heads.add(head);
+      },
+      () => {
+        head.asyncTier2Pending = false;
+      },
+    );
+  }
+
+  private promotePendingTier2Heads(): void {
+    if (this.pendingTier2Heads.size === 0) return;
+    for (const head of this.pendingTier2Heads) {
+      const art = head.pendingTier2Artifact;
+      const members = head.pendingTier2Members;
+      const epoch = head.pendingTier2CodeEpoch;
+      const mmioVer = head.pendingTier2MmioVersion;
+      head.pendingTier2Artifact = undefined;
+      head.pendingTier2Members = undefined;
+      head.pendingTier2CodeEpoch = undefined;
+      head.pendingTier2MmioVersion = undefined;
+      if (
+        art === undefined ||
+        this.disposed ||
+        epoch !== this.codeWriteEpoch ||
+        mmioVer !== this.mmioProfileVersion
+      ) {
+        continue;
+      }
+      if (members !== undefined) {
+        let allValid = true;
+        for (let i = 0; i < members.length; i++) {
+          if (!this.blockCache.has(members[i]!)) {
+            allValid = false;
+            break;
+          }
+        }
+        if (!allValid) continue;
+      }
+      if (art.usedFlashMemories !== undefined && art.usedFlashMemories.length > 0) {
+        head.usedFlashMemories = art.usedFlashMemories;
+      }
+      head.tier2MemberPcs = members;
+      head.tier2 = instantiateCpuArtifact(art, this.wasmMemory, this.callbacks, this.wasmTable);
+      this.registerDispatchSlot(head, head.tier2);
+    }
+    this.pendingTier2Heads.clear();
   }
 
   private handleUnmappedFetch(pc: number): boolean {
@@ -1764,6 +1915,10 @@ export class CpuCoreImpl implements ClockAttachedCore {
     if (!this.active || this.runState !== 'run' || this.debugState.halted) return false;
     if (this.mustRunSingleInstruction()) {
       return this.stepOnePrecise();
+    }
+
+    if (this.pendingTier2Heads.size > 0) {
+      this.promotePendingTier2Heads();
     }
 
     let anyExternalEffect = false;
@@ -2033,6 +2188,7 @@ export class CpuCoreImpl implements ClockAttachedCore {
     this.clock.detachCore(this);
     this.blockCache.clear();
     this.singleInsnCache.clear();
+    this.pendingTier2Heads.clear();
     this.fastDispatch.fill(undefined);
     this.mmioProfiles.clear();
     this.mmioProfileKeys.clear();
@@ -2195,6 +2351,7 @@ export class CpuInstanceRuntime {
         'onTrap',
         'onFetchFault',
         'disassemble',
+        'syncWasmBudgetBytes',
       ]);
     } catch (cause) {
       throw this.board.error('INVALID_BINDING', 'Invalid CpuCoreOptions', this.instance, cause);
@@ -2206,6 +2363,14 @@ export class CpuInstanceRuntime {
     }
     if (this.coreById.has(id)) {
       throw this.board.error('INVALID_BINDING', `Duplicate CPU core id "${id}"`, this.instance);
+    }
+    if (
+      options.syncWasmBudgetBytes !== undefined &&
+      (typeof options.syncWasmBudgetBytes !== 'number' ||
+        !Number.isFinite(options.syncWasmBudgetBytes) ||
+        options.syncWasmBudgetBytes < 0)
+    ) {
+      throw this.board.error('INVALID_CONFIGURATION', 'Invalid syncWasmBudgetBytes', this.instance);
     }
     if (!(options.clock instanceof CpuClockDomainImpl) || !this.clocks.has(options.clock)) {
       throw this.board.error(

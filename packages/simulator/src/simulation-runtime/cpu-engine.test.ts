@@ -1,5 +1,11 @@
+import {
+  createMemoryPersistentArtifactStore,
+  decodeCpuArtifactBundle,
+  encodeCpuArtifactBundle,
+} from '@mica-js/compiler';
 import { buildJitFunctions, createDeviceBuilder, types } from '@mica-js/device-model';
 import { describe, expect, it } from 'vitest';
+import { getCpuWasmArtifactCache } from '../index';
 import { createBoard, createDeviceLibrary } from '../runtime';
 import {
   SimulationError,
@@ -5079,5 +5085,147 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     expect(patchTp.r3After).toBe(0);
     expect(patchTp.r0After).toBe(patchPrecise.r0After);
     expect(patchTp.r0After).toBeGreaterThan(2100); // > 200*8 + 500 proves updated flash literal=15 took effect!
+  });
+
+  it('36. compiles oversized Tier-2 asynchronously off main thread, promotes mid-run seamlessly, and reuses persistent cache', async () => {
+    const regs = makeBase32Regs();
+    const CHAIN_BLOCKS = 48;
+    const modelB = createDeviceBuilder({ name: 'async_t2_mcu' });
+    modelB.memory({ name: 'flash', length: 0x2000, public: true });
+    const model = modelB.finish();
+
+    const code = new Uint8Array(0x2000);
+    const dv = new DataView(code.buffer);
+    dv.setUint32(0, 1, true);
+    for (let i = 0; i < CHAIN_BLOCKS; i++) {
+      dv.setUint32(0x100 + i * 4, 10 + i, true);
+    }
+    dv.setUint32(0x100 + CHAIN_BLOCKS * 4, 999, true);
+
+    const spawnBoard = (execution: 'precise' | 'throughput') => {
+      let handle!: CpuCoreHandle;
+      let statsFn!: () => {
+        cachedBlocks: number;
+        tier1Blocks: number;
+        tier2Regions: number;
+        wasmCacheHits: number;
+      };
+      const lib = createDeviceLibrary([
+        {
+          id: 'async_t2_mcu',
+          model,
+          create(ctx: DeviceContext) {
+            const clk = ctx.createClockDomain({ cyclePs: 1_000 });
+            const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32 });
+            bus.mapMemory({
+              base: 0,
+              size: 0x2000,
+              memory: 'flash',
+              offset: 0,
+              writable: false,
+              executable: true,
+            });
+            ctx.loadBytes('flash', code, 0);
+            const reg = ctx.attachCpu({
+              id: 'cpu0',
+              isaId: 'test32',
+              clock: clk,
+              codeSpace: bus,
+              registers: regs,
+              // Force non-blocking async Tier-2 compilation (sync budget = 0)
+              syncWasmBudgetBytes: 0,
+              decodeInstruction: (pc, _code, _base, ir) => {
+                if (pc === 0) {
+                  ir.writeReg('r1', ir.constI32(2500));
+                  ir.writeReg('r0', ir.constI32(0));
+                  ir.branch(0x100);
+                  return { size: 4, cycles: 1 };
+                }
+                if (pc >= 0x100 && pc < 0x100 + CHAIN_BLOCKS * 4) {
+                  const idx = ((pc - 0x100) / 4) | 0;
+                  const sum = ir.addI32(ir.readReg('r0'), ir.constI32((idx % 5) + 1));
+                  ir.writeReg('r0', sum);
+                  if (idx + 1 < CHAIN_BLOCKS) {
+                    ir.branch(pc + 4);
+                  } else {
+                    const nextR1 = ir.subI32(ir.readReg('r1'), ir.constI32(1));
+                    ir.writeReg('r1', nextR1);
+                    ir.condBranch(
+                      ir.gtUI32(nextR1, ir.constI32(0)),
+                      0x100,
+                      0x100 + CHAIN_BLOCKS * 4,
+                    );
+                  }
+                  return { size: 4, cycles: 1 };
+                }
+                ir.halt(pc);
+                return { size: 4, cycles: 1 };
+              },
+            });
+            handle = reg.handle;
+            statsFn = () => reg.stats();
+            return { sync() {}, dispose() {} };
+          },
+        },
+      ]);
+      const board = createBoard(
+        lib,
+        { instances: [{ id: 'm', type: 'async_t2_mcu' }], nets: [] },
+        { execution },
+      );
+      return { board, handle, statsFn };
+    };
+
+    // Reference execution in precise mode (2500 * 48 = 120_000 cycles = 120_000_000 ps)
+    const ref = spawnBoard('precise');
+    ref.board.runUntil(150_000_000);
+    const refR0 = Number(ref.handle.readReg('r0'));
+    const refR1 = Number(ref.handle.readReg('r1'));
+    const refPc = Number(ref.handle.readReg('pc'));
+    ref.board.dispose();
+
+    const cache = getCpuWasmArtifactCache();
+    const store = createMemoryPersistentArtifactStore();
+    cache.clear();
+    cache.attachPersistentStore(store);
+
+    try {
+      // Board 1: starts Tier-2 async compile without blocking initial Tier-1 execution, then promotes mid-run
+      const beforeAsync = cache.persistentStats.asyncCompiles;
+      const b1 = spawnBoard('throughput');
+      b1.board.runUntil(5_000_000); // ~5000 cycles (~104 iterations of 48-block loop -> triggers async Tier-2)
+      expect(b1.statsFn().tier2Regions).toBe(0);
+      // Wait deterministically for background WebAssembly.compile + .then() handler under any parallel load
+      for (let i = 0; i < 200 && cache.persistentStats.asyncCompiles === beforeAsync; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      b1.board.runUntil(150_000_000);
+      expect(b1.statsFn().tier2Regions).toBeGreaterThanOrEqual(1);
+      expect(Number(b1.handle.readReg('r0'))).toBe(refR0);
+      expect(Number(b1.handle.readReg('r1'))).toBe(refR1);
+      expect(Number(b1.handle.readReg('pc'))).toBe(refPc);
+      expect(store.size).toBeGreaterThanOrEqual(1);
+      const bundle = encodeCpuArtifactBundle(cache.exportSnapshots());
+      b1.board.dispose();
+
+      // Board 2: fresh cache hydrated solely from serialized persistent bundle hits synchronously even with syncWasmBudgetBytes=0!
+      cache.clear();
+      const decoded = decodeCpuArtifactBundle(bundle);
+      expect(decoded.length).toBeGreaterThanOrEqual(1);
+      await cache.importSnapshots(decoded, true);
+
+      const b2 = spawnBoard('throughput');
+      b2.board.runUntil(150_000_000);
+      expect(b2.statsFn().tier2Regions).toBeGreaterThanOrEqual(1);
+      expect(b2.statsFn().wasmCacheHits).toBeGreaterThanOrEqual(1);
+      expect(Number(b2.handle.readReg('r0'))).toBe(refR0);
+      expect(Number(b2.handle.readReg('r1'))).toBe(refR1);
+      expect(Number(b2.handle.readReg('pc'))).toBe(refPc);
+      b2.board.dispose();
+    } finally {
+      cache.attachPersistentStore(undefined);
+    }
   });
 });

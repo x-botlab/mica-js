@@ -205,6 +205,7 @@ export type WasmImportValue =
 
 export interface WasmHostApi {
   readonly Module: new (bytes: Uint8Array) => WasmModuleHandle;
+  readonly compile?: ((bytes: Uint8Array) => Promise<WasmModuleHandle>) | undefined;
   readonly Memory: new (descriptor: { initial: number }) => WasmMemoryHandle;
   readonly Table: new (descriptor: { initial: number; element: 'anyfunc' }) => WasmTableHandle;
   readonly Instance: new (

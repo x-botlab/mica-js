@@ -509,19 +509,254 @@ export function createCpuTrampoline(
   };
 }
 
+export interface CpuSerializedWasmArtifact {
+  readonly key: string;
+  readonly wasmBytes: Uint8Array;
+  readonly blockCount: number;
+  readonly tier: 1 | 2;
+  readonly usesTailCall?: boolean | undefined;
+  readonly entryCycles?: number | undefined;
+  readonly usedFlashMemories?: readonly string[] | undefined;
+}
+
+export interface CpuPersistentArtifactStore {
+  get(
+    key: string,
+  ): CpuSerializedWasmArtifact | undefined | Promise<CpuSerializedWasmArtifact | undefined>;
+  set(key: string, entry: CpuSerializedWasmArtifact): void | Promise<void>;
+  delete?(key: string): void | Promise<void>;
+  keys?(): Iterable<string> | Promise<Iterable<string>>;
+}
+
+/** Creates an in-memory persistent store backed by a Map (for cross-session caching & tests). */
+export function createMemoryPersistentArtifactStore(): CpuPersistentArtifactStore & {
+  readonly size: number;
+  clear(): void;
+} {
+  const entries = new Map<string, CpuSerializedWasmArtifact>();
+  return {
+    get size() {
+      return entries.size;
+    },
+    get(key) {
+      return entries.get(key);
+    },
+    set(key, entry) {
+      entries.set(key, {
+        key: entry.key,
+        wasmBytes: entry.wasmBytes.slice(),
+        blockCount: entry.blockCount,
+        tier: entry.tier,
+        ...(entry.usesTailCall !== undefined ? { usesTailCall: entry.usesTailCall } : {}),
+        ...(entry.entryCycles !== undefined ? { entryCycles: entry.entryCycles } : {}),
+        ...(entry.usedFlashMemories !== undefined
+          ? { usedFlashMemories: [...entry.usedFlashMemories] }
+          : {}),
+      });
+    },
+    delete(key) {
+      entries.delete(key);
+    },
+    keys() {
+      return [...entries.keys()];
+    },
+    clear() {
+      entries.clear();
+    },
+  };
+}
+
+const ARTIFACT_BUNDLE_MAGIC = 0x4d49_4341; // 'MICA'
+const ARTIFACT_BUNDLE_VERSION = 1;
+
+function encodeUtf8(text: string): Uint8Array {
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
+      const lo = text.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+        i++;
+      }
+    }
+    if (cp < 0x80) {
+      bytes.push(cp);
+    } else if (cp < 0x800) {
+      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f),
+      );
+    }
+  }
+  return Uint8Array.from(bytes);
+}
+
+function decodeUtf8(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length;) {
+    const b0 = bytes[i++]!;
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+    } else if ((b0 & 0xe0) === 0xc0 && i < bytes.length) {
+      const b1 = bytes[i++]!;
+      out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < bytes.length) {
+      const b1 = bytes[i++]!;
+      const b2 = bytes[i++]!;
+      out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < bytes.length) {
+      const b1 = bytes[i++]!;
+      const b2 = bytes[i++]!;
+      const b3 = bytes[i++]!;
+      const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+      const adj = cp - 0x10000;
+      out += String.fromCharCode(0xd800 + (adj >> 10), 0xdc00 + (adj & 0x3ff));
+    } else {
+      out += '\ufffd';
+    }
+  }
+  return out;
+}
+
+/** Encodes serialized Wasm artifacts into a compact binary bundle for persistent storage. */
+export function encodeCpuArtifactBundle(entries: readonly CpuSerializedWasmArtifact[]): Uint8Array {
+  const encodedEntries = entries.map((e) => {
+    const metaJson = JSON.stringify({
+      key: e.key,
+      blockCount: e.blockCount,
+      tier: e.tier,
+      ...(e.usesTailCall !== undefined ? { usesTailCall: e.usesTailCall } : {}),
+      ...(e.entryCycles !== undefined ? { entryCycles: e.entryCycles } : {}),
+      ...(e.usedFlashMemories !== undefined ? { usedFlashMemories: e.usedFlashMemories } : {}),
+    });
+    return { meta: encodeUtf8(metaJson), wasm: e.wasmBytes };
+  });
+
+  let totalBytes = 12;
+  for (const item of encodedEntries) {
+    totalBytes += 8 + item.meta.byteLength + item.wasm.byteLength;
+  }
+  const out = new Uint8Array(totalBytes);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, ARTIFACT_BUNDLE_MAGIC, true);
+  dv.setUint32(4, ARTIFACT_BUNDLE_VERSION, true);
+  dv.setUint32(8, encodedEntries.length, true);
+  let off = 12;
+  for (const item of encodedEntries) {
+    dv.setUint32(off, item.meta.byteLength, true);
+    dv.setUint32(off + 4, item.wasm.byteLength, true);
+    off += 8;
+    out.set(item.meta, off);
+    off += item.meta.byteLength;
+    out.set(item.wasm, off);
+    off += item.wasm.byteLength;
+  }
+  return out;
+}
+
+/** Decodes a binary bundle created by `encodeCpuArtifactBundle`. Returns `[]` on invalid/stale blobs. */
+export function decodeCpuArtifactBundle(blob: Uint8Array): readonly CpuSerializedWasmArtifact[] {
+  if (blob.byteLength < 12) return [];
+  const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+  if (
+    dv.getUint32(0, true) !== ARTIFACT_BUNDLE_MAGIC ||
+    dv.getUint32(4, true) !== ARTIFACT_BUNDLE_VERSION
+  ) {
+    return [];
+  }
+  const count = dv.getUint32(8, true);
+  const out: CpuSerializedWasmArtifact[] = [];
+  let off = 12;
+  for (let i = 0; i < count; i++) {
+    if (off + 8 > blob.byteLength) return [];
+    const metaLen = dv.getUint32(off, true);
+    const wasmLen = dv.getUint32(off + 4, true);
+    off += 8;
+    if (off + metaLen + wasmLen > blob.byteLength) return [];
+    const metaText = decodeUtf8(blob.subarray(off, off + metaLen));
+    off += metaLen;
+    const wasmBytes = blob.slice(off, off + wasmLen);
+    off += wasmLen;
+    try {
+      const parsed = JSON.parse(metaText) as {
+        key?: unknown;
+        blockCount?: unknown;
+        tier?: unknown;
+        usesTailCall?: unknown;
+        entryCycles?: unknown;
+        usedFlashMemories?: unknown;
+      };
+      if (
+        typeof parsed.key !== 'string' ||
+        typeof parsed.blockCount !== 'number' ||
+        (parsed.tier !== 1 && parsed.tier !== 2)
+      ) {
+        return [];
+      }
+      out.push({
+        key: parsed.key,
+        wasmBytes,
+        blockCount: parsed.blockCount,
+        tier: parsed.tier,
+        ...(typeof parsed.usesTailCall === 'boolean' ? { usesTailCall: parsed.usesTailCall } : {}),
+        ...(typeof parsed.entryCycles === 'number' ? { entryCycles: parsed.entryCycles } : {}),
+        ...(Array.isArray(parsed.usedFlashMemories)
+          ? {
+              usedFlashMemories: parsed.usedFlashMemories.filter(
+                (m): m is string => typeof m === 'string',
+              ),
+            }
+          : {}),
+      });
+    } catch {
+      return [];
+    }
+  }
+  return out;
+}
+
 export class CpuWasmArtifactCache {
   private readonly modules = new Map<string, CpuCompiledArtifact>();
+  private readonly snapshots = new Map<string, CpuSerializedWasmArtifact>();
+  private readonly pendingAsync = new Map<string, Promise<CpuCompiledArtifact | undefined>>();
+  private persistentStore: CpuPersistentArtifactStore | undefined;
   private compiledTier1 = 0;
   private compiledTier2 = 0;
   private hits = 0;
   private misses = 0;
   private evictions = 0;
+  private asyncCompiles = 0;
+  private persistentHits = 0;
+
+  constructor(persistentStore?: CpuPersistentArtifactStore) {
+    this.persistentStore = persistentStore;
+  }
+
+  attachPersistentStore(store: CpuPersistentArtifactStore | undefined): void {
+    this.persistentStore = store;
+  }
+
+  get persistentStats(): { readonly asyncCompiles: number; readonly persistentHits: number } {
+    return { asyncCompiles: this.asyncCompiles, persistentHits: this.persistentHits };
+  }
 
   get(key: string): CpuCompiledArtifact | undefined {
     const hit = this.modules.get(key);
     if (hit !== undefined) {
       this.modules.delete(key);
       this.modules.set(key, hit);
+      const snap = this.snapshots.get(key);
+      if (snap !== undefined) {
+        this.snapshots.delete(key);
+        this.snapshots.set(key, snap);
+      }
       this.hits++;
       return hit;
     }
@@ -529,19 +764,202 @@ export class CpuWasmArtifactCache {
     return undefined;
   }
 
-  set(key: string, artifact: CpuCompiledArtifact): void {
+  set(key: string, artifact: CpuCompiledArtifact, rawWasmBytes?: Uint8Array): void {
     if (this.modules.has(key)) {
       this.modules.delete(key);
+      this.snapshots.delete(key);
     } else if (this.modules.size >= MAX_CACHED_MODULES) {
       const oldest = this.modules.keys().next().value;
       if (oldest !== undefined) {
         this.modules.delete(oldest);
+        this.snapshots.delete(oldest);
         this.evictions++;
       }
     }
     this.modules.set(key, artifact);
     if (artifact.tier === 1) this.compiledTier1++;
     else this.compiledTier2++;
+
+    if (rawWasmBytes !== undefined) {
+      const snapshot: CpuSerializedWasmArtifact = {
+        key,
+        wasmBytes: rawWasmBytes,
+        blockCount: artifact.blockCount,
+        tier: artifact.tier,
+        ...(artifact.usesTailCall !== undefined ? { usesTailCall: artifact.usesTailCall } : {}),
+        ...(artifact.entryCycles !== undefined ? { entryCycles: artifact.entryCycles } : {}),
+        ...(artifact.usedFlashMemories !== undefined
+          ? { usedFlashMemories: artifact.usedFlashMemories }
+          : {}),
+      };
+      this.snapshots.set(key, snapshot);
+      if (this.persistentStore !== undefined) {
+        try {
+          const maybePromise = this.persistentStore.set(key, snapshot);
+          if (
+            maybePromise !== undefined &&
+            typeof (maybePromise as Promise<void>).catch === 'function'
+          ) {
+            (maybePromise as Promise<void>).catch(() => {});
+          }
+        } catch {
+          // Persistence errors must never abort execution
+        }
+      }
+    }
+  }
+
+  /** Clears in-memory cached Wasm modules and snapshots without modifying any attached persistent store. */
+  clear(): void {
+    this.modules.clear();
+    this.snapshots.clear();
+    this.pendingAsync.clear();
+  }
+
+  /** Exports all captured raw WebAssembly artifacts currently resident in LRU order. */
+  exportSnapshots(): readonly CpuSerializedWasmArtifact[] {
+    return [...this.snapshots.values()];
+  }
+
+  /** Hydrates previously persisted Wasm binary snapshots into the live module cache. */
+  async importSnapshots(
+    entries: readonly CpuSerializedWasmArtifact[],
+    compileAsync = true,
+  ): Promise<number> {
+    const wasmApi = getWasmHostApi();
+    if (wasmApi === undefined) return 0;
+    let loaded = 0;
+    for (const snap of entries) {
+      if (this.modules.has(snap.key)) continue;
+      let modHandle: WasmModuleHandle;
+      try {
+        if (compileAsync && typeof wasmApi.compile === 'function') {
+          modHandle = await wasmApi.compile(snap.wasmBytes);
+        } else {
+          modHandle = new wasmApi.Module(snap.wasmBytes);
+        }
+      } catch {
+        continue;
+      }
+      const artifact: CpuCompiledArtifact = {
+        module: modHandle,
+        wasmBytes: snap.wasmBytes.byteLength,
+        blockCount: snap.blockCount,
+        tier: snap.tier,
+        ...(snap.usesTailCall !== undefined ? { usesTailCall: snap.usesTailCall } : {}),
+        ...(snap.entryCycles !== undefined ? { entryCycles: snap.entryCycles } : {}),
+        ...(snap.usedFlashMemories !== undefined
+          ? { usedFlashMemories: snap.usedFlashMemories }
+          : {}),
+      };
+      if (this.modules.size >= MAX_CACHED_MODULES) {
+        const oldest = this.modules.keys().next().value;
+        if (oldest !== undefined) {
+          this.modules.delete(oldest);
+          this.snapshots.delete(oldest);
+          this.evictions++;
+        }
+      }
+      this.modules.set(snap.key, artifact);
+      this.snapshots.set(snap.key, snap);
+      this.persistentHits++;
+      loaded++;
+    }
+    return loaded;
+  }
+
+  /** Preloads persisted modules from the attached `CpuPersistentArtifactStore`. */
+  async preloadPersistentStore(): Promise<number> {
+    const store = this.persistentStore;
+    if (store === undefined || typeof store.keys !== 'function') return 0;
+    const keys = await store.keys();
+    const list: CpuSerializedWasmArtifact[] = [];
+    for (const k of keys) {
+      if (this.modules.has(k)) continue;
+      const item = await store.get(k);
+      if (item !== undefined) list.push(item);
+    }
+    return list.length > 0 ? this.importSnapshots(list, true) : 0;
+  }
+
+  /** Deduplicates and runs non-blocking async Wasm compilation + persistent hydration. */
+  getOrStartAsync(
+    key: string,
+    defaultBudget: number,
+    buildBytes: () => Uint8Array | undefined,
+    meta: Omit<CpuCompiledArtifact, 'module' | 'wasmBytes'>,
+  ): Promise<CpuCompiledArtifact | undefined> | undefined {
+    const inflight = this.pendingAsync.get(key);
+    if (inflight !== undefined) return inflight;
+    const wasmApi = getWasmHostApi();
+    if (wasmApi === undefined) return undefined;
+
+    const promise = (async (): Promise<CpuCompiledArtifact | undefined> => {
+      try {
+        if (this.persistentStore !== undefined) {
+          const persisted = await this.persistentStore.get(key);
+          if (persisted !== undefined && persisted.wasmBytes.byteLength <= defaultBudget) {
+            try {
+              const modHandle =
+                typeof wasmApi.compile === 'function'
+                  ? await wasmApi.compile(persisted.wasmBytes)
+                  : new wasmApi.Module(persisted.wasmBytes);
+              const hydrated: CpuCompiledArtifact = {
+                module: modHandle,
+                wasmBytes: persisted.wasmBytes.byteLength,
+                blockCount: persisted.blockCount,
+                tier: persisted.tier,
+                ...(persisted.usesTailCall !== undefined
+                  ? { usesTailCall: persisted.usesTailCall }
+                  : {}),
+                ...(persisted.entryCycles !== undefined
+                  ? { entryCycles: persisted.entryCycles }
+                  : {}),
+                ...(persisted.usedFlashMemories !== undefined
+                  ? { usedFlashMemories: persisted.usedFlashMemories }
+                  : {}),
+              };
+              if (!this.modules.has(key)) {
+                if (this.modules.size >= MAX_CACHED_MODULES) {
+                  const oldest = this.modules.keys().next().value;
+                  if (oldest !== undefined) {
+                    this.modules.delete(oldest);
+                    this.snapshots.delete(oldest);
+                    this.evictions++;
+                  }
+                }
+                this.modules.set(key, hydrated);
+                this.snapshots.set(key, persisted);
+              }
+              this.persistentHits++;
+              return hydrated;
+            } catch {
+              // Corrupted persisted entry: recompile cleanly
+            }
+          }
+        }
+
+        const bytes = buildBytes();
+        if (bytes === undefined || bytes.byteLength > defaultBudget) return undefined;
+        const modHandle =
+          typeof wasmApi.compile === 'function'
+            ? await wasmApi.compile(bytes)
+            : new wasmApi.Module(bytes);
+        const compiled: CpuCompiledArtifact = {
+          ...meta,
+          module: modHandle,
+          wasmBytes: bytes.byteLength,
+        };
+        this.asyncCompiles++;
+        this.set(key, compiled, bytes);
+        return compiled;
+      } finally {
+        this.pendingAsync.delete(key);
+      }
+    })();
+
+    this.pendingAsync.set(key, promise);
+    return promise;
   }
 
   stats(): CpuWasmArtifactStats {
@@ -4689,24 +5107,23 @@ function addStandardCpuImports(
   };
 }
 
-/**
- * Compiles one or more connected CpuBlocks into a standalone WebAssembly.Module
- * executing directly against the shared CpuArena memory.
- */
-export function compileCpuBlocksToWasm(
+interface PreparedCpuWasmBuild {
+  readonly cacheKey: string;
+  readonly effectiveBudget: number;
+  readonly buildBytes: () => Uint8Array | undefined;
+  readonly meta: Omit<CpuCompiledArtifact, 'module' | 'wasmBytes'>;
+}
+
+function prepareCpuWasmBuild(
   layout: CpuArenaLayout,
   coreIndex: number,
   blocks: readonly CpuBlock[],
   tier: 1 | 2,
-  cache?: CpuWasmArtifactCache,
-  mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
-  maxModuleBytes?: number,
-  enableTailCalls = false,
-  options?: CompileCpuWasmOptions,
-): CpuCompiledArtifact | undefined {
-  const wasmApi = getWasmHostApi();
-  if (wasmApi === undefined || blocks.length === 0) return undefined;
-
+  mmioProfiles: ReadonlyMap<number, CpuMmioProfile> | undefined,
+  effectiveBudget: number,
+  enableTailCalls: boolean,
+  options: CompileCpuWasmOptions | undefined,
+): PreparedCpuWasmBuild {
   const core = layout.cores[coreIndex]!;
   const useTail = enableTailCalls && detectWasmTailCallSupport();
   const abiRegs = useTail ? selectTailCallRegs(core) : [];
@@ -4764,19 +5181,12 @@ export function compileCpuBlocksToWasm(
     }
     if (picParts.length > 0) picKey = picParts.join(';');
   }
-  const effectiveBudget =
-    maxModuleBytes ?? (tier === 2 ? detectCpuWasmSyncBudget() : CPU_WASM_MODULE_BUDGET);
   const flashKey =
     foldedFlashHash !== 0 ? `|fp=${foldedFlashHash.toString(16)}@${expectedCodeEpoch ?? 0}` : '';
   const picKeySeg = picKey !== '0' ? `|pic=${picKey}` : '';
   const cacheKey = `${tier}|tc=${useTail ? 1 : 0}|b=${effectiveBudget}|${layout.signature}|c${coreIndex}|${workBlocks
     .map((b) => `${b.entryPc.toString(16)}:${b.codeHash}:${b.opCount}:${hashBlockIr(b)}`)
     .join(',')}|ic=${icKey}${flashKey}${picKeySeg}`;
-
-  if (cache !== undefined) {
-    const cached = cache.get(cacheKey);
-    if (cached !== undefined) return cached;
-  }
 
   const buildModuleBytes = (enableStripMine: boolean): Uint8Array => {
     const mod = new WasmModuleBuilder();
@@ -4807,13 +5217,117 @@ export function compileCpuBlocksToWasm(
     return mod.finish();
   };
 
-  let bytes = buildModuleBytes(true);
-  if (bytes.byteLength > effectiveBudget) {
-    bytes = buildModuleBytes(false);
+  const buildBytes = (): Uint8Array | undefined => {
+    let bytes = buildModuleBytes(true);
+    if (bytes.byteLength > effectiveBudget) {
+      bytes = buildModuleBytes(false);
+    }
+    return bytes.byteLength <= effectiveBudget ? bytes : undefined;
+  };
+
+  const headCycles = workBlocks[0]!.totalCycles;
+  return {
+    cacheKey,
+    effectiveBudget,
+    buildBytes,
+    meta: {
+      blockCount: workBlocks.length,
+      tier,
+      ...(useTail ? { usesTailCall: true } : {}),
+      ...(headCycles !== blocks[0]!.totalCycles ? { entryCycles: headCycles } : {}),
+      ...(usedFlashMemories.length > 0 ? { usedFlashMemories } : {}),
+    },
+  };
+}
+
+/**
+ * Checks whether an already-compiled Wasm artifact for the given region & options is present in
+ * `cache` without invoking synchronous `new WebAssembly.Module()`.
+ */
+export function lookupCachedCpuWasm(
+  layout: CpuArenaLayout,
+  coreIndex: number,
+  blocks: readonly CpuBlock[],
+  tier: 1 | 2,
+  cache: CpuWasmArtifactCache,
+  mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
+  maxModuleBytes?: number,
+  enableTailCalls = false,
+  options?: CompileCpuWasmOptions,
+): CpuCompiledArtifact | undefined {
+  if (blocks.length === 0) return undefined;
+  const effectiveBudget =
+    maxModuleBytes ?? (tier === 2 ? CPU_WASM_TIER2_BUDGET_SYNC : CPU_WASM_MODULE_BUDGET);
+  const prep = prepareCpuWasmBuild(
+    layout,
+    coreIndex,
+    blocks,
+    tier,
+    mmioProfiles,
+    effectiveBudget,
+    enableTailCalls,
+    options,
+  );
+  return cache.get(prep.cacheKey);
+}
+
+/**
+ * Compiles one or more connected CpuBlocks into a standalone WebAssembly.Module
+ * executing directly against the shared CpuArena memory.
+ */
+export function compileCpuBlocksToWasm(
+  layout: CpuArenaLayout,
+  coreIndex: number,
+  blocks: readonly CpuBlock[],
+  tier: 1 | 2,
+  cache?: CpuWasmArtifactCache,
+  mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
+  maxModuleBytes?: number,
+  enableTailCalls = false,
+  options?: CompileCpuWasmOptions,
+): CpuCompiledArtifact | undefined {
+  const wasmApi = getWasmHostApi();
+  if (wasmApi === undefined || blocks.length === 0) return undefined;
+
+  const effectiveBudget =
+    maxModuleBytes ?? (tier === 2 ? detectCpuWasmSyncBudget() : CPU_WASM_MODULE_BUDGET);
+  if (
+    cache !== undefined &&
+    maxModuleBytes === undefined &&
+    tier === 2 &&
+    effectiveBudget !== CPU_WASM_TIER2_BUDGET_SYNC
+  ) {
+    const fullPrep = prepareCpuWasmBuild(
+      layout,
+      coreIndex,
+      blocks,
+      tier,
+      mmioProfiles,
+      CPU_WASM_TIER2_BUDGET_SYNC,
+      enableTailCalls,
+      options,
+    );
+    const cachedFull = cache.get(fullPrep.cacheKey);
+    if (cachedFull !== undefined) return cachedFull;
   }
-  if (bytes.byteLength > effectiveBudget) {
-    return undefined;
+  const prep = prepareCpuWasmBuild(
+    layout,
+    coreIndex,
+    blocks,
+    tier,
+    mmioProfiles,
+    effectiveBudget,
+    enableTailCalls,
+    options,
+  );
+
+  if (cache !== undefined) {
+    const cached = cache.get(prep.cacheKey);
+    if (cached !== undefined) return cached;
   }
+
+  const bytes = prep.buildBytes();
+  if (bytes === undefined) return undefined;
 
   let modHandle: WasmModuleHandle;
   try {
@@ -4825,18 +5339,63 @@ export function compileCpuBlocksToWasm(
     throw err;
   }
 
-  const headCycles = workBlocks[0]!.totalCycles;
   const compiled: CpuCompiledArtifact = {
+    ...prep.meta,
     module: modHandle,
     wasmBytes: bytes.byteLength,
-    blockCount: workBlocks.length,
-    tier,
-    ...(useTail ? { usesTailCall: true } : {}),
-    ...(headCycles !== blocks[0]!.totalCycles ? { entryCycles: headCycles } : {}),
-    ...(usedFlashMemories.length > 0 ? { usedFlashMemories } : {}),
   };
-  cache?.set(cacheKey, compiled);
+  cache?.set(prep.cacheKey, compiled, bytes);
   return compiled;
+}
+
+/**
+ * Non-blocking asynchronous compilation via `WebAssembly.compile()`. Unblocks browser main-thread
+ * synchronous size caps (`CPU_WASM_MODULE_BUDGET = 3840`) by compiling full `CPU_WASM_TIER2_BUDGET_SYNC`
+ * (64 KB) regions in background worker threads and hydrating any attached `CpuPersistentArtifactStore`.
+ */
+export async function compileCpuBlocksToWasmAsync(
+  layout: CpuArenaLayout,
+  coreIndex: number,
+  blocks: readonly CpuBlock[],
+  tier: 1 | 2,
+  cache?: CpuWasmArtifactCache,
+  mmioProfiles?: ReadonlyMap<number, CpuMmioProfile>,
+  maxModuleBytes?: number,
+  enableTailCalls = false,
+  options?: CompileCpuWasmOptions,
+): Promise<CpuCompiledArtifact | undefined> {
+  const wasmApi = getWasmHostApi();
+  if (wasmApi === undefined || blocks.length === 0) return undefined;
+
+  const effectiveBudget = maxModuleBytes ?? CPU_WASM_TIER2_BUDGET_SYNC;
+  const prep = prepareCpuWasmBuild(
+    layout,
+    coreIndex,
+    blocks,
+    tier,
+    mmioProfiles,
+    effectiveBudget,
+    enableTailCalls,
+    options,
+  );
+
+  if (cache !== undefined) {
+    const cached = cache.get(prep.cacheKey);
+    if (cached !== undefined) return cached;
+    return cache.getOrStartAsync(prep.cacheKey, effectiveBudget, prep.buildBytes, prep.meta);
+  }
+
+  const bytes = prep.buildBytes();
+  if (bytes === undefined) return undefined;
+  const modHandle =
+    typeof wasmApi.compile === 'function'
+      ? await wasmApi.compile(bytes)
+      : new wasmApi.Module(bytes);
+  return {
+    ...prep.meta,
+    module: modHandle,
+    wasmBytes: bytes.byteLength,
+  };
 }
 
 /**

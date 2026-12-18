@@ -17,6 +17,7 @@ import {
   CPU_EXIT_TRAP,
   CPU_RUN_HALT,
   CPU_RUN_SLEEP,
+  CPU_WASM_MODULE_BUDGET,
   CPU_WASM_TIER2_BUDGET_SYNC,
   CpuIrSessionBuilder,
   CpuWasmArtifactCache,
@@ -29,13 +30,18 @@ import {
   Tier0Interpreter,
   buildCpuBlock,
   compileCpuBlocksToWasm,
+  compileCpuBlocksToWasmAsync,
   compileSynchronousFunction,
   computeCpuArenaLayout,
   createCpuArenaViews,
   createCpuTrampoline,
+  createMemoryPersistentArtifactStore,
+  decodeCpuArtifactBundle,
   detectCpuWasmSyncBudget,
+  encodeCpuArtifactBundle,
   instantiateCpuArtifact,
   isSupportedInlineMmioFragment,
+  lookupCachedCpuWasm,
   optimizeCpuBlock,
 } from '../dist/index.js';
 
@@ -2145,4 +2151,171 @@ test('P2: Tier-3 hot-leaf inlining, Shadow RAS, 4-slot PGO PIC (>32 blocks), and
   wArena.views.u32[(c0.ccbOffset + CCB_CODE_EPOCH_OFF) >>> 2] = 8;
   assert.equal(inst.run(), CPU_EXIT_ATTENTION);
   assert.equal(wArena.views.i32[(c0.ccbOffset + CCB_CYCLES_LEFT_OFF) >>> 2], 500);
+});
+
+test('CPU async WebAssembly.compile unblocks oversized >4KB Tier-2 and persists binary bundle across caches', async () => {
+  const layout = computeCpuArenaLayout(
+    [
+      {
+        id: 'cpu0',
+        isaId: 'asynctest',
+        codeSpace: 'bus',
+        dataSpaces: { bus: 'bus' },
+        endianness: 'little',
+        registers: [
+          { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+          { name: 'r0', type: 'u32', initial: 0 },
+          { name: 'r1', type: 'u32', initial: 12 },
+        ],
+        flags: [],
+      },
+    ],
+    [
+      {
+        name: 'bus',
+        addressBits: 32,
+        pageBits: 12,
+        unmapped: 'zero',
+        staticRanges: [
+          {
+            base: 0,
+            size: 0x2000,
+            memory: 'flash',
+            offset: 0,
+            writable: false,
+            executable: true,
+          },
+        ],
+      },
+    ],
+    [{ name: 'flash', size: 0x2000 }],
+    [],
+  );
+  const c0 = layout.cores[0];
+  const s = new CpuIrSessionBuilder();
+  const code = new Uint8Array(0x2000);
+  const mk = (entryPc, codeLimit, decodeFn) =>
+    optimizeCpuBlock(
+      layout,
+      buildCpuBlock(s, {
+        layout,
+        coreIndex: 0,
+        entryPc,
+        code,
+        codeBase: 0,
+        codeLimit,
+        maxInstructions: 4,
+        decodeInstruction: decodeFn,
+      }),
+    );
+
+  // Build 120 connected basic blocks (> 4KB browser sync budget, < 64KB async budget)
+  const BLOCK_COUNT = 120;
+  const region = [];
+  for (let i = 0; i < BLOCK_COUNT; i++) {
+    const pc = i * 4;
+    region.push(
+      mk(pc, pc + 4, (_p, _c, _b, ir) => {
+        const cur0 = ir.readReg('r0');
+        ir.writeReg('r0', ir.addI32(cur0, ir.constI32((i % 7) + 1)));
+        if (i + 1 < BLOCK_COUNT) {
+          ir.branch((i + 1) * 4);
+        } else {
+          const nextR1 = ir.subI32(ir.readReg('r1'), ir.constI32(1));
+          ir.writeReg('r1', nextR1);
+          ir.condBranch(ir.gtUI32(nextR1, ir.constI32(0)), 0, BLOCK_COUNT * 4);
+        }
+        return { size: 4, cycles: 1 };
+      }),
+    );
+  }
+  const haltBlock = mk(BLOCK_COUNT * 4, BLOCK_COUNT * 4 + 4, (p, _c, _b, ir) => {
+    ir.halt(p);
+    return { size: 4, cycles: 1 };
+  });
+  const blockMap = new Map([...region, haltBlock].map((b) => [b.entryPc, b]));
+
+  const store = createMemoryPersistentArtifactStore();
+  const cache1 = new CpuWasmArtifactCache(store);
+
+  // Strict sync cap (3840B) rejects the full oversized Tier-2 region
+  const syncTooBig = compileCpuBlocksToWasm(
+    layout,
+    0,
+    region,
+    2,
+    cache1,
+    undefined,
+    CPU_WASM_MODULE_BUDGET,
+  );
+  assert.equal(syncTooBig, undefined);
+
+  // Concurrent async compiles deduplicate into 1 WebAssembly.compile + persist to store
+  const [asyncA, asyncB] = await Promise.all([
+    compileCpuBlocksToWasmAsync(layout, 0, region, 2, cache1),
+    compileCpuBlocksToWasmAsync(layout, 0, region, 2, cache1),
+  ]);
+  assert.ok(asyncA);
+  assert.equal(asyncA, asyncB);
+  assert.ok(asyncA.wasmBytes > CPU_WASM_MODULE_BUDGET);
+  assert.ok(asyncA.wasmBytes <= CPU_WASM_TIER2_BUDGET_SYNC);
+  assert.equal(cache1.persistentStats.asyncCompiles, 1);
+  assert.equal(store.size, 1);
+
+  const dummyCallbacks = {
+    mmioRead32: () => 0,
+    mmioRead64: () => 0n,
+    mmioWrite32: () => {},
+    mmioWrite64: () => {},
+    writePinDrive: () => {},
+    readPinLevel: () => -1,
+    trap: () => 0,
+    memFill: () => 0,
+  };
+
+  // Run Tier-0 baseline vs async Tier-2 Wasm
+  const refArena = createTestArena(layout);
+  initCoreArena(refArena.views, layout, 0, 1000, 20000);
+  const t0 = new Tier0Interpreter();
+  for (let steps = 0; steps < 5000; steps++) {
+    const pc = refArena.views.u32[c0.registers[0].byteOffset >>> 2];
+    const blk = blockMap.get(pc);
+    if (!blk) break;
+    const exit = t0.runBlock(layout, refArena.views, blk, dummyCallbacks, false, false);
+    if (exit === CPU_EXIT_HALT) break;
+  }
+  const refR0 = refArena.views.u32[c0.registers[1].byteOffset >>> 2];
+  const refR1 = refArena.views.u32[c0.registers[2].byteOffset >>> 2];
+
+  const runLoaded = (artifact) => {
+    const arena = createTestArena(layout);
+    initCoreArena(arena.views, layout, 0, 1000, 20000);
+    const inst = instantiateCpuArtifact(artifact, arena.memory, dummyCallbacks, arena.table);
+    const exit = inst.run();
+    assert.equal(exit, CPU_EXIT_QUANTUM_END); // exits at halt PC (not compiled in loop slice)
+    assert.equal(arena.views.u32[(c0.ccbOffset + CCB_PC_OFF) >>> 2], BLOCK_COUNT * 4);
+    assert.equal(arena.views.u32[c0.registers[1].byteOffset >>> 2], refR0);
+    assert.equal(arena.views.u32[c0.registers[2].byteOffset >>> 2], refR1);
+  };
+  runLoaded(asyncA);
+
+  // Persistent store preload into a brand-new cache hydrates synchronously with zero recompile
+  const cache2 = new CpuWasmArtifactCache(store);
+  const loadedCount = await cache2.preloadPersistentStore();
+  assert.equal(loadedCount, 1);
+  assert.equal(cache2.persistentStats.asyncCompiles, 0);
+  const cachedArt = lookupCachedCpuWasm(layout, 0, region, 2, cache2);
+  assert.ok(cachedArt);
+  runLoaded(cachedArt);
+
+  // Binary bundle round-trip & invalid blob guard into a clean store-less cache
+  const blob = encodeCpuArtifactBundle(cache1.exportSnapshots());
+  assert.equal(decodeCpuArtifactBundle(new Uint8Array([1, 2, 3, 4])).length, 0);
+  const decoded = decodeCpuArtifactBundle(blob);
+  assert.equal(decoded.length, 1);
+  const cache3 = new CpuWasmArtifactCache();
+  assert.equal(await cache3.importSnapshots(decoded, true), 1);
+  const hydratedArt = lookupCachedCpuWasm(layout, 0, region, 2, cache3);
+  assert.ok(hydratedArt);
+  runLoaded(hydratedArt);
 });

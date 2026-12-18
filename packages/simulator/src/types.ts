@@ -449,6 +449,8 @@ export interface CpuCoreOptions {
   readonly disassemble?:
     | ((pc: number, bytes: Uint8Array) => { readonly text: string; readonly byteLength: number })
     | undefined;
+  /** Optional synchronous Tier-2 Wasm byte budget override; `0` defers Tier-2 compilation to non-blocking `WebAssembly.compile`. */
+  readonly syncWasmBudgetBytes?: number | undefined;
 }
 export interface CpuBoundState<T = number | boolean> {
   read(): T;
