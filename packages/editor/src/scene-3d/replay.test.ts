@@ -14,6 +14,7 @@ import type {
   Scene3DReplayBundle,
   View3DModule,
 } from '@mica-js/sdk/view3d';
+import { PHYSICS_BODY_FLAG_DISCONTINUOUS, PHYSICS_BODY_FLAG_VISIBLE } from '@mica-js/sdk/view3d';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const renderedNodes = vi.hoisted(() => ({ unmountCount: 0, renderCount: 0 }));
@@ -333,6 +334,46 @@ describe('Scene3D replay run adapter, timeline UI, and workbench integration', (
       expect(workbench.getState().mode).toBe('edit');
     } finally {
       workbench.dispose();
+    }
+  });
+
+  it('preserves bodyFlags across replay emission even when debugTelemetry is disabled', () => {
+    const bundle: Scene3DReplayBundle = {
+      ...makeSampleBundle(),
+      frames: [
+        {
+          simTimeMs: 0,
+          bodyPoses: [0, 10, 0, 0, 0, 0, 1],
+          bodyFlags: [0],
+          bodyComs: [0, 10, 0],
+        },
+        {
+          simTimeMs: 100,
+          bodyPoses: [100, 10, 50, 0, 0, 0, 1],
+          bodyFlags: [PHYSICS_BODY_FLAG_VISIBLE | PHYSICS_BODY_FLAG_DISCONTINUOUS],
+          bodyComs: [100, 10, 50],
+        },
+      ],
+    };
+    const run = createScene3DReplayRun(bundle, { autoPlay: false, tickIntervalMs: 10 });
+    const frames: PhysicsWorldPoseFrame[] = [];
+    run.onDidPoseFrame?.((f) => frames.push(f));
+    try {
+      run.setDebugTelemetry?.(false);
+      void run.seek?.(0);
+      expect(frames.at(-1)?.bodyComs).toBeUndefined();
+      expect(frames.at(-1)?.bodyFlags).toEqual(new Uint8Array([0]));
+
+      void run.seek?.(50);
+      expect(frames.at(-1)?.bodyPoses[0]).toBeCloseTo(100, 5);
+      expect(frames.at(-1)?.bodyFlags).toEqual(new Uint8Array([PHYSICS_BODY_FLAG_VISIBLE]));
+
+      void run.seek?.(100);
+      expect(frames.at(-1)?.bodyFlags).toEqual(
+        new Uint8Array([PHYSICS_BODY_FLAG_VISIBLE | PHYSICS_BODY_FLAG_DISCONTINUOUS]),
+      );
+    } finally {
+      void run.dispose();
     }
   });
 });

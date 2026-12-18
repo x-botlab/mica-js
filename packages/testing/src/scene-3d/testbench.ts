@@ -1022,6 +1022,12 @@ export async function createScene3DTestbench<
         screens() {
           return inspectable.screens();
         },
+        touchSurface(id: string) {
+          return inspectable.touchSurface(id);
+        },
+        touchSurfaces() {
+          return inspectable.touchSurfaces();
+        },
         get audio() {
           return audioByInstance.get(instanceId);
         },

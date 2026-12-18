@@ -21,6 +21,8 @@ export type {
   Methods,
   ModelBeaconDetection,
   ModelBeaconScan,
+  ModelBodyState,
+  ModelBodyStatePatch,
   ModelCameraFormat,
   ModelCameraFrame,
   ModelClient,

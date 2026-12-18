@@ -6,6 +6,7 @@ import {
   Color,
   DataTexture,
   Float32BufferAttribute,
+  FrontSide,
   Group,
   LinearFilter,
   LinearMipmapLinearFilter,
@@ -17,7 +18,9 @@ import {
   MeshStandardMaterial,
   NearestFilter,
   Object3D,
+  Plane,
   Quaternion,
+  Raycaster,
   RGBAFormat,
   SphereGeometry,
   Sprite,
@@ -29,23 +32,27 @@ import {
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { Emitter, type Event } from '@mica-js/core/lifecycle';
 import type { Scene3DPose } from '@mica-js/document/scene-3d';
-import type {
-  PhysicsWorldPoseFrame,
-  View3DControl,
-  View3DControlChangeEvent,
-  View3DControlHandle,
-  View3DGlb,
-  View3DLed,
-  View3DLedHandle,
-  View3DMesh,
-  View3DNode,
-  View3DNodeHandle,
-  View3DPlacement,
-  View3DRasterTexture,
-  View3DRenderScene,
-  View3DScreen,
-  View3DScreenDescriptor,
-  View3DScreenHandle,
+import {
+  PHYSICS_BODY_FLAG_VISIBLE,
+  type PhysicsWorldPoseFrame,
+  type View3DControl,
+  type View3DControlChangeEvent,
+  type View3DControlHandle,
+  type View3DGlb,
+  type View3DLed,
+  type View3DLedHandle,
+  type View3DMesh,
+  type View3DNode,
+  type View3DNodeHandle,
+  type View3DPlacement,
+  type View3DRasterTexture,
+  type View3DRenderScene,
+  type View3DScreen,
+  type View3DScreenDescriptor,
+  type View3DScreenHandle,
+  type View3DTouchEvent,
+  type View3DTouchSurface,
+  type View3DTouchSurfaceHandle,
 } from '@mica-js/sdk/view3d';
 import {
   controlHintText,
@@ -69,6 +76,14 @@ const _ledBox = new Box3();
 const _ledCenter = new Vector3();
 const _ledColor = new Color();
 const _white = new Color(0xffffff);
+const _touchNormal = new Vector3();
+const _touchOrigin = new Vector3();
+const _touchPlane = new Plane();
+const _touchWorldHit = new Vector3();
+const _touchLocalHit = new Vector3();
+const _touchInstHit = new Vector3();
+const _touchInvMat = new Matrix4();
+const TOUCH_SURFACE_OCCLUSION_TOLERANCE_MM = 0.5;
 const GLB_TEMPLATE_CACHE_LIMIT = 64;
 const glbTemplateCache = new Map<string, Promise<Group>>();
 const sharedGlbAssets = new WeakSet<BufferGeometry | Texture>();
@@ -120,6 +135,18 @@ export interface Scene3DLiveScreen {
   readonly onDidUpdate: Event<void>;
 }
 
+export interface Scene3DLiveTouchSurface {
+  readonly instanceId: string;
+  readonly surface: View3DTouchSurface;
+  readonly emit: (event: View3DTouchEvent) => void;
+}
+
+export interface PickedTouchSurfaceHit {
+  readonly surface: Scene3DLiveTouchSurface;
+  readonly coords: Omit<View3DTouchEvent, 'phase'>;
+  readonly distance: number;
+}
+
 interface PendingControlEntry {
   readonly live: Scene3DLiveControl;
   bind(visualTarget: Object3D | undefined, ownerRoot?: Object3D): void;
@@ -140,6 +167,12 @@ interface PendingScreenEntry {
   readonly material: MeshStandardMaterial;
 }
 
+interface PendingTouchSurfaceEntry {
+  readonly live: Scene3DLiveTouchSurface;
+  readonly quadMesh: Mesh | undefined;
+  readonly pickMeshes: Mesh[];
+}
+
 interface InstanceFrame {
   readonly root: Group;
   readonly bodies: Map<string, Group>;
@@ -150,6 +183,24 @@ interface InstanceFrame {
   readonly leds: PendingLedEntry[];
   readonly screens: PendingScreenEntry[];
   readonly screenEmitters: Emitter<void>[];
+  readonly touchSurfaces: PendingTouchSurfaceEntry[];
+  readonly touchSurfaceEmitters: Emitter<View3DTouchEvent>[];
+}
+
+function isHelperPickObject(object: Object3D): boolean {
+  return (
+    object.userData.isControlHitArea === true ||
+    object.userData.isLedHalo === true ||
+    object.userData.isTouchSurfacePickArea === true
+  );
+}
+
+function isObjectChainVisible(object: Object3D, stopAt?: Object3D): boolean {
+  for (let node: Object3D | null = object; node !== null; node = node.parent) {
+    if (!node.visible) return false;
+    if (stopAt !== undefined && node === stopAt) break;
+  }
+  return true;
 }
 
 export class RenderScene implements View3DRenderScene {
@@ -162,6 +213,7 @@ export class RenderScene implements View3DRenderScene {
   >();
   readonly #controlLookup = new WeakMap<Object3D, Scene3DLiveControl>();
   readonly #screenLookup = new WeakMap<Object3D, Scene3DLiveScreen>();
+  readonly #touchSurfaceLookup = new WeakMap<Object3D, PendingTouchSurfaceEntry>();
   readonly #screensChanged = new Emitter<void>();
   readonly onDidChangeScreens = this.#screensChanged.event;
   #structureVersion = 0;
@@ -212,7 +264,7 @@ export class RenderScene implements View3DRenderScene {
     }
     const visit = (object: Object3D): void => {
       if (object !== frame.root && otherRoots.has(object)) return;
-      if (object.userData.isControlHitArea === true || object.userData.isLedHalo === true) return;
+      if (!object.visible || isHelperPickObject(object)) return;
       if (object instanceof Mesh && object.geometry !== undefined) {
         if (object.geometry.boundingBox === null) object.geometry.computeBoundingBox();
         if (object.geometry.boundingBox !== null && !object.geometry.boundingBox.isEmpty()) {
@@ -246,7 +298,7 @@ export class RenderScene implements View3DRenderScene {
     }
     const visit = (object: Object3D): void => {
       if (object !== frame.root && otherRoots.has(object)) return;
-      if (object.userData.isControlHitArea === true || object.userData.isLedHalo === true) return;
+      if (!object.visible || isHelperPickObject(object)) return;
       if (object instanceof Mesh && object.geometry !== undefined) {
         if (object.geometry.boundingBox === null) object.geometry.computeBoundingBox();
         if (object.geometry.boundingBox !== null && !object.geometry.boundingBox.isEmpty()) {
@@ -284,11 +336,15 @@ export class RenderScene implements View3DRenderScene {
   ): void {
     this.root.updateMatrixWorld(true);
     const poses = frame.bodyPoses;
+    const bodyFlags = frame.bodyFlags;
     const count = Math.min(bodies.length, Math.floor(poses.length / 7));
     for (let i = 0; i < count; i += 1) {
       const entry = bodies[i]!;
       const group = this.frame(entry.instanceId, entry.bodyId);
       if (group === undefined) continue;
+      if (bodyFlags !== undefined && i < bodyFlags.length) {
+        group.visible = (bodyFlags[i]! & PHYSICS_BODY_FLAG_VISIBLE) !== 0;
+      }
       const base = i * 7;
       _pos.set(poses[base]!, poses[base + 1]!, poses[base + 2]!);
       _quat.set(poses[base + 3]!, poses[base + 4]!, poses[base + 5]!, poses[base + 6]!);
@@ -333,7 +389,7 @@ export class RenderScene implements View3DRenderScene {
 
   makeTranslucent(): void {
     this.root.traverse((object) => {
-      if (!(object instanceof Mesh)) return;
+      if (!(object instanceof Mesh) || isHelperPickObject(object)) return;
       for (const material of meshMaterials(object)) {
         material.transparent = true;
         material.opacity *= 0.45;
@@ -342,8 +398,18 @@ export class RenderScene implements View3DRenderScene {
     });
   }
 
+  isObjectVisible(object: Object3D): boolean {
+    return isObjectChainVisible(object, this.root);
+  }
+
   pick(object: Object3D): string | undefined {
-    if (object.userData.isLedHalo === true) return undefined;
+    if (
+      object.userData.isLedHalo === true ||
+      object.userData.isTouchSurfacePickArea === true ||
+      !isObjectChainVisible(object, this.root)
+    ) {
+      return undefined;
+    }
     for (let node: Object3D | null = object; node !== null; node = node.parent) {
       for (const [id, frame] of this.#frames) if (frame.root === node) return id;
     }
@@ -352,6 +418,7 @@ export class RenderScene implements View3DRenderScene {
 
   /** Finds the interactive control owning a picked mesh or invisible hit area. */
   pickControl(object: Object3D): Scene3DLiveControl | undefined {
+    if (!isObjectChainVisible(object, this.root)) return undefined;
     for (let node: Object3D | null = object; node !== null; node = node.parent) {
       const found = this.#controlLookup.get(node);
       if (found !== undefined) return found;
@@ -376,7 +443,7 @@ export class RenderScene implements View3DRenderScene {
   }
 
   pickScreen(object: Object3D): Scene3DLiveScreen | undefined {
-    if (object.userData.isLedHalo === true || object.userData.isControlHitArea === true) {
+    if (isHelperPickObject(object) || !isObjectChainVisible(object, this.root)) {
       return undefined;
     }
     for (let node: Object3D | null = object; node !== null; node = node.parent) {
@@ -386,12 +453,116 @@ export class RenderScene implements View3DRenderScene {
     return undefined;
   }
 
+  pickTouchSurface(raycaster: Raycaster): PickedTouchSurfaceHit | undefined {
+    const touchMeshes: Mesh[] = [];
+    for (const frame of this.#frames.values()) {
+      for (const entry of frame.touchSurfaces) {
+        for (const mesh of entry.pickMeshes) {
+          if (isObjectChainVisible(mesh, this.root)) {
+            touchMeshes.push(mesh);
+          }
+        }
+      }
+    }
+    if (touchMeshes.length === 0) return undefined;
+
+    this.root.updateMatrixWorld(true);
+    let nearestOccluderDist = Infinity;
+    for (const hit of raycaster.intersectObject(this.root, true)) {
+      if (isHelperPickObject(hit.object) || !isObjectChainVisible(hit.object, this.root)) {
+        continue;
+      }
+      nearestOccluderDist = hit.distance;
+      break;
+    }
+
+    const touchHits = raycaster.intersectObjects(touchMeshes, false);
+    for (const hit of touchHits) {
+      if (hit.distance > nearestOccluderDist + TOUCH_SURFACE_OCCLUSION_TOLERANCE_MM) {
+        break;
+      }
+      const entry = this.#touchSurfaceLookup.get(hit.object);
+      if (entry === undefined || hit.uv === undefined) continue;
+      const frame = this.#frames.get(entry.live.instanceId);
+      if (frame === undefined) continue;
+      const u = Math.max(0, Math.min(1, hit.uv.x));
+      const v = Math.max(0, Math.min(1, hit.uv.y));
+      let localPointMm: readonly [number, number, number];
+      if (entry.live.surface.sizeMm !== undefined) {
+        const [widthMm, heightMm] = entry.live.surface.sizeMm;
+        localPointMm = [(u - 0.5) * widthMm, (0.5 - v) * heightMm, 0];
+      } else {
+        _touchInvMat.copy(hit.object.matrixWorld).invert();
+        _touchLocalHit.copy(hit.point).applyMatrix4(_touchInvMat);
+        localPointMm = [_touchLocalHit.x, _touchLocalHit.y, _touchLocalHit.z];
+      }
+      _touchInvMat.copy(frame.root.matrixWorld).invert();
+      _touchInstHit.copy(hit.point).applyMatrix4(_touchInvMat);
+      return {
+        surface: entry.live,
+        distance: hit.distance,
+        coords: {
+          u,
+          v,
+          localPointMm,
+          instancePointMm: [_touchInstHit.x, _touchInstHit.y, _touchInstHit.z],
+        },
+      };
+    }
+    return undefined;
+  }
+
+  projectTouchSurface(
+    surface: Scene3DLiveTouchSurface,
+    raycaster: Raycaster,
+  ): Omit<View3DTouchEvent, 'phase'> | undefined {
+    const frame = this.#frames.get(surface.instanceId);
+    if (frame === undefined) return undefined;
+    const entry = frame.touchSurfaces.find((item) => item.live === surface);
+    const targetMesh = entry?.pickMeshes.find((mesh) => isObjectChainVisible(mesh, this.root));
+    if (entry === undefined || targetMesh === undefined) {
+      return undefined;
+    }
+    this.root.updateMatrixWorld(true);
+    _touchOrigin.set(0, 0, 0).applyMatrix4(targetMesh.matrixWorld);
+    _touchNormal.set(0, 0, 1).transformDirection(targetMesh.matrixWorld);
+    _touchPlane.setFromNormalAndCoplanarPoint(_touchNormal, _touchOrigin);
+    const planeHit = raycaster.ray.intersectPlane(_touchPlane, _touchWorldHit);
+    if (planeHit === null) return undefined;
+
+    _touchInvMat.copy(targetMesh.matrixWorld).invert();
+    _touchLocalHit.copy(_touchWorldHit).applyMatrix4(_touchInvMat);
+    const sizeMm = surface.surface.sizeMm ?? [1, 1];
+    const [widthMm, heightMm] = sizeMm;
+    const hw = widthMm / 2;
+    const hh = heightMm / 2;
+    const clampedX = Math.max(-hw, Math.min(hw, _touchLocalHit.x));
+    const clampedY = Math.max(-hh, Math.min(hh, _touchLocalHit.y));
+    const u = Math.max(0, Math.min(1, clampedX / widthMm + 0.5));
+    const v = Math.max(0, Math.min(1, 0.5 - clampedY / heightMm));
+    _touchLocalHit.set(clampedX, clampedY, 0).applyMatrix4(targetMesh.matrixWorld);
+    _touchInvMat.copy(frame.root.matrixWorld).invert();
+    _touchInstHit.copy(_touchLocalHit).applyMatrix4(_touchInvMat);
+    return {
+      u,
+      v,
+      localPointMm: [clampedX, clampedY, 0],
+      instancePointMm: [_touchInstHit.x, _touchInstHit.y, _touchInstHit.z],
+    };
+  }
+
   /** Finds the owning body of a picked mesh, optionally climbing past fixed mounted bodies. */
   pickBody(
     object: Object3D,
     options?: { readonly dynamicOnly?: boolean },
   ): { readonly instanceId: string; readonly bodyId: string } | undefined {
-    if (object.userData.isLedHalo === true) return undefined;
+    if (
+      object.userData.isLedHalo === true ||
+      object.userData.isTouchSurfacePickArea === true ||
+      !isObjectChainVisible(object, this.root)
+    ) {
+      return undefined;
+    }
     const dynamicOnly = options?.dynamicOnly === true;
     for (let node: Object3D | null = object; node !== null; node = node.parent) {
       const entry = this.#bodyLookup.get(node);
@@ -416,6 +587,8 @@ export class RenderScene implements View3DRenderScene {
         leds: [],
         screens: [],
         screenEmitters: [],
+        touchSurfaces: [],
+        touchSurfaceEmitters: [],
       };
       this.#frames.set(id, frame);
       this.root.add(frame.root);
@@ -844,6 +1017,56 @@ export class RenderScene implements View3DRenderScene {
     };
   }
 
+  addTouchSurface(id: string, surface: View3DTouchSurface): View3DTouchSurfaceHandle {
+    const frame = this.#ensure(id);
+    const emitter = new Emitter<View3DTouchEvent>();
+    frame.touchSurfaceEmitters.push(emitter);
+    let quadMesh: Mesh | undefined;
+    if (surface.node === undefined) {
+      const [widthMm, heightMm] = surface.sizeMm!;
+      const hw = widthMm / 2;
+      const hh = heightMm / 2;
+      const geometry = new BufferGeometry();
+      geometry.setAttribute(
+        'position',
+        new Float32BufferAttribute([-hw, hh, 0, hw, hh, 0, hw, -hh, 0, -hw, -hh, 0], 3),
+      );
+      geometry.setAttribute(
+        'normal',
+        new Float32BufferAttribute([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1], 3),
+      );
+      geometry.setAttribute('uv', new Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
+      geometry.setIndex([0, 3, 2, 0, 2, 1]);
+      const material = new MeshBasicMaterial({
+        side: FrontSide,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        colorWrite: false,
+      });
+      quadMesh = new Mesh(geometry, material);
+      quadMesh.userData.isTouchSurfacePickArea = true;
+      quadMesh.userData.view3dTouchSurfaceId = surface.id;
+      applyPose(quadMesh, surface.pose);
+    }
+
+    const live: Scene3DLiveTouchSurface = {
+      instanceId: id,
+      surface,
+      emit: (event) => emitter.fire(event),
+    };
+    const entry: PendingTouchSurfaceEntry = {
+      live,
+      quadMesh,
+      pickMeshes: quadMesh === undefined ? [] : [quadMesh],
+    };
+    frame.touchSurfaces.push(entry);
+
+    return {
+      onDidTouch: emitter.event,
+    };
+  }
+
   async loadGlb(id: string, glb: View3DGlb, bytes: Uint8Array): Promise<View3DNodeHandle> {
     const template = await loadGlbTemplate(bytes);
     const model = template.clone(true);
@@ -887,6 +1110,8 @@ export class RenderScene implements View3DRenderScene {
     frame.controlEmitters.length = 0;
     for (const emitter of frame.screenEmitters) emitter.dispose();
     frame.screenEmitters.length = 0;
+    for (const emitter of frame.touchSurfaceEmitters) emitter.dispose();
+    frame.touchSurfaceEmitters.length = 0;
     // Detach surviving mounted children first so disposing parent meshes keeps child GPU assets intact.
     for (const [otherId, otherFrame] of this.#frames) {
       if (otherId === instanceId) continue;
@@ -913,6 +1138,9 @@ export class RenderScene implements View3DRenderScene {
     for (const body of placement.bodies) {
       const group = new Group();
       applyPose(group, body.pose);
+      if (body.initiallyActive === false) {
+        group.visible = false;
+      }
       frame.root.add(group);
       frame.bodies.set(body.id, group);
       this.#bodyLookup.set(group, {
@@ -1057,6 +1285,36 @@ export class RenderScene implements View3DRenderScene {
     if (frame.screens.length > 0) {
       this.#screensChanged.fire();
     }
+    for (const entry of frame.touchSurfaces) {
+      const body = entry.live.surface.body;
+      const parent = body === undefined ? frame.root : frame.bodies.get(body);
+      if (parent === undefined) {
+        throw new Error(`找不到触摸表面 ${entry.live.surface.id} 所属刚体 ${body}`);
+      }
+      if (entry.quadMesh !== undefined) {
+        parent.add(entry.quadMesh);
+        this.#touchSurfaceLookup.set(entry.quadMesh, entry);
+      } else if (entry.live.surface.node !== undefined) {
+        const target = resolveNamedNode(entry.live.surface.node);
+        if (target === undefined) {
+          throw new Error(
+            `找不到触摸表面 ${entry.live.surface.id} 关联节点 ${entry.live.surface.node}`,
+          );
+        }
+        entry.pickMeshes.length = 0;
+        target.traverse((object) => {
+          if (object instanceof Mesh && object.geometry.getAttribute('uv') !== undefined) {
+            entry.pickMeshes.push(object);
+            this.#touchSurfaceLookup.set(object, entry);
+          }
+        });
+        if (entry.pickMeshes.length === 0) {
+          throw new Error(
+            `触摸表面 ${entry.live.surface.id} 关联节点 ${entry.live.surface.node} 缺少带 UV 的网格`,
+          );
+        }
+      }
+    }
   }
 
   dispose(): void {
@@ -1065,6 +1323,8 @@ export class RenderScene implements View3DRenderScene {
       frame.controlEmitters.length = 0;
       for (const emitter of frame.screenEmitters) emitter.dispose();
       frame.screenEmitters.length = 0;
+      for (const emitter of frame.touchSurfaceEmitters) emitter.dispose();
+      frame.touchSurfaceEmitters.length = 0;
     }
     this.#screensChanged.dispose();
     this.root.removeFromParent();

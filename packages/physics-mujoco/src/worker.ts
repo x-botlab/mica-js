@@ -111,6 +111,7 @@ function collectPoseFrameTransfers(
 ): void {
   if (frame === undefined) return;
   collectTransferableBuffer(frame.bodyPoses, transfers);
+  collectTransferableBuffer(frame.bodyFlags, transfers);
   collectTransferableBuffer(frame.bodyComs, transfers);
   collectTransferableBuffer(frame.contactForces, transfers);
 }

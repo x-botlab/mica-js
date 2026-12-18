@@ -424,6 +424,7 @@ function buildGeomSnapshots(
   geomXpos: Float64Array,
   geomXmat: Float64Array,
   cull: GeomCullSpec,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): GeomWorldSnapshot[] {
   const activeGeoms: GeomWorldSnapshot[] = [];
   const { oxJ, oyJ, ozJ, nearM, farM, radialDepth, minRz, fwdX, fwdY, fwdZ } = cull;
@@ -435,6 +436,7 @@ function buildGeomSnapshots(
   for (let i = 0; i < geoms.length; i += 1) {
     const meta = geoms[i]!;
     if (meta.mjBodyId === excludeBodyId) continue;
+    if (isBodyActive !== undefined && !isBodyActive(meta.mjBodyId)) continue;
     const g3 = meta.mjGeomId * 3;
     const g9 = meta.mjGeomId * 9;
     const r00 = geomXmat[g9] ?? 1;
@@ -636,6 +638,7 @@ function castRayArrayRays(
   geomXmat: Float64Array,
   applyNoise: boolean,
   endpointsOut?: Float32Array,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): {
   readonly originMm: readonly [number, number, number];
   readonly distancesMm: Float32Array;
@@ -653,14 +656,21 @@ function castRayArrayRays(
   const oyJ = -sensorWorld.posM[2];
   const ozJ = sensorWorld.posM[1];
   const maxRangeM = array.maxRangeMm / 1000;
-  const activeGeoms = buildGeomSnapshots(geoms, array.mjBodyId, geomXpos, geomXmat, {
-    oxJ,
-    oyJ,
-    ozJ,
-    nearM: 0,
-    farM: maxRangeM,
-    radialDepth: true,
-  });
+  const activeGeoms = buildGeomSnapshots(
+    geoms,
+    array.mjBodyId,
+    geomXpos,
+    geomXmat,
+    {
+      oxJ,
+      oyJ,
+      ozJ,
+      nearM: 0,
+      farM: maxRangeM,
+      radialDepth: true,
+    },
+    isBodyActive,
+  );
 
   const azimuthCount = array.azimuthDeg.length;
   const elevationCount = array.elevationDeg.length;
@@ -720,6 +730,7 @@ export function scanRayArray(
   bodyXquat: Float64Array,
   geomXpos: Float64Array,
   geomXmat: Float64Array,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): ModelRayArraySample {
   const { distancesMm, hits, azimuthCount, elevationCount } = castRayArrayRays(
     array,
@@ -730,6 +741,8 @@ export function scanRayArray(
     geomXpos,
     geomXmat,
     true,
+    undefined,
+    isBodyActive,
   );
   return { distancesMm, hits, azimuthCount, elevationCount };
 }
@@ -743,6 +756,7 @@ export function scanRayArrayDebug(
   bodyXquat: Float64Array,
   geomXpos: Float64Array,
   geomXmat: Float64Array,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): {
   readonly originMm: readonly [number, number, number];
   readonly endpointsMm: Float32Array;
@@ -760,6 +774,7 @@ export function scanRayArrayDebug(
     geomXmat,
     false,
     endpointsMm,
+    isBodyActive,
   );
   return { originMm, endpointsMm, hits };
 }
@@ -773,6 +788,7 @@ export function renderCameraFrame(
   geomXpos: Float64Array,
   geomXmat: Float64Array,
   applyNoise = true,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): ModelCameraFrame {
   const { width, height, nearMm, farMm, format, rayTable } = camera;
   const nearM = nearMm / 1000;
@@ -800,18 +816,25 @@ export function renderCameraFrame(
 
   const { rayDirs, validMask, vignetteGain, radialDepth, minRz } = rayTable;
 
-  const activeGeoms = buildGeomSnapshots(geoms, camera.mjBodyId, geomXpos, geomXmat, {
-    oxJ: camOxJ,
-    oyJ: camOyJ,
-    ozJ: camOzJ,
-    nearM,
-    farM,
-    radialDepth,
-    minRz,
-    fwdX,
-    fwdY,
-    fwdZ,
-  });
+  const activeGeoms = buildGeomSnapshots(
+    geoms,
+    camera.mjBodyId,
+    geomXpos,
+    geomXmat,
+    {
+      oxJ: camOxJ,
+      oyJ: camOyJ,
+      ozJ: camOzJ,
+      nearM,
+      farM,
+      radialDepth,
+      minRz,
+      fwdX,
+      fwdY,
+      fwdZ,
+    },
+    isBodyActive,
+  );
 
   const pixelCount = width * height;
   const isDepth = format === 'depth';

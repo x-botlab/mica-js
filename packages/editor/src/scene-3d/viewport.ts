@@ -57,8 +57,15 @@ import type {
   PhysicsExternalWrench,
   PhysicsSensorDebugSnapshot,
   PhysicsWorldPoseFrame,
+  View3DTouchEvent,
 } from '@mica-js/sdk/view3d';
-import { applyPose, readPose, type RenderScene, type Scene3DLiveControl } from './render-scene';
+import {
+  applyPose,
+  readPose,
+  type RenderScene,
+  type Scene3DLiveControl,
+  type Scene3DLiveTouchSurface,
+} from './render-scene';
 import { poseInFrame } from './editing';
 import { beginWrenchGesture, stepKnobDetent, stepKnobDrag } from './controls';
 import { findPlacement, type PlacementKind } from './placement';
@@ -431,6 +438,13 @@ export function createViewport(
         moved: boolean;
       }
     | undefined;
+  let touchDrag:
+    | {
+        readonly surface: Scene3DLiveTouchSurface;
+        readonly pointerId: number;
+        lastCoords: Omit<View3DTouchEvent, 'phase'>;
+      }
+    | undefined;
   let wrenchDrag:
     | {
         readonly instanceId: string;
@@ -459,6 +473,26 @@ export function createViewport(
         readonly point: Vector3;
       }
     | undefined;
+  function firstSceneHit() {
+    if (displayed === undefined) return undefined;
+    for (const hit of picks.intersectObject(displayed.root, true)) {
+      if (hit.object.userData.isTouchSurfacePickArea === true) continue;
+      if (!displayed.isObjectVisible(hit.object)) continue;
+      return hit;
+    }
+    return undefined;
+  }
+  function cancelTouchDrag() {
+    const drag = touchDrag;
+    if (drag === undefined) return;
+    touchDrag = undefined;
+    drag.surface.emit({ phase: 'cancel', ...drag.lastCoords });
+    orbit.enabled = true;
+    if (canvas.hasPointerCapture(drag.pointerId)) {
+      canvas.releasePointerCapture(drag.pointerId);
+    }
+    invalidate();
+  }
   const picks = new Raycaster();
 
   function draw(now = performance.now()) {
@@ -631,7 +665,10 @@ export function createViewport(
   ) {
     const swapped = next !== displayed;
     const rebuilt = swapped || structureVersion !== displayedVersion;
-    if (rebuilt) endWrenchDrag();
+    if (rebuilt) {
+      cancelTouchDrag();
+      endWrenchDrag();
+    }
     if (swapped) {
       handles.detach();
       displayed?.root.removeFromParent();
@@ -719,6 +756,7 @@ export function createViewport(
     if (runInteraction === mode) return;
     runInteraction = mode;
     clickStart = undefined;
+    cancelTouchDrag();
     endWrenchDrag();
     if (mode) {
       clearHoveredControl();
@@ -766,6 +804,7 @@ export function createViewport(
         }
         orbit.enabled = true;
       }
+      cancelTouchDrag();
       clearHoveredControl();
     }
   }
@@ -1133,6 +1172,7 @@ export function createViewport(
       nextSet.size === selectedSet.size && [...nextSet].every((id) => selectedSet.has(id));
     if (selection === primary && sameSet && tool === mode) return;
     if (mode === undefined) cancelPointer();
+    else if (mode !== 'select') cancelTouchDrag();
     selection = primary;
     selectedSet = nextSet;
     tool = mode;
@@ -1676,7 +1716,7 @@ export function createViewport(
     if (runInteraction === 'push' && displayed !== undefined && actions.applyWrench !== undefined) {
       const point = new Vector2(event.clientX, event.clientY);
       pointRay(point);
-      const hit = picks.intersectObject(displayed.root, true)[0];
+      const hit = firstSceneHit();
       const body =
         hit === undefined ? undefined : displayed.pickBody(hit.object, { dynamicOnly: true });
       const bodyGroup =
@@ -1719,7 +1759,7 @@ export function createViewport(
     if (controlsEnabled && !runInteraction && ghost === undefined && displayed !== undefined) {
       const point = new Vector2(event.clientX, event.clientY);
       pointRay(point);
-      const hit = picks.intersectObject(displayed.root, true)[0];
+      const hit = firstSceneHit();
       const picked = hit === undefined ? undefined : displayed.pickControl(hit.object);
       if (hit !== undefined && picked !== undefined) {
         const anchorWorld = hit.point.clone();
@@ -1737,6 +1777,19 @@ export function createViewport(
           picked.applyUserValue(1);
         }
         emitControlHover(picked, anchorWorld, picked.control.kind === 'button');
+        orbit.enabled = false;
+        canvas.setPointerCapture(event.pointerId);
+        clickStart = undefined;
+        return;
+      }
+      const touchHit = displayed.pickTouchSurface(picks);
+      if (touchHit !== undefined) {
+        touchDrag = {
+          surface: touchHit.surface,
+          pointerId: event.pointerId,
+          lastCoords: touchHit.coords,
+        };
+        touchHit.surface.emit({ phase: 'down', ...touchHit.coords });
         orbit.enabled = false;
         canvas.setPointerCapture(event.pointerId);
         clickStart = undefined;
@@ -1795,7 +1848,7 @@ export function createViewport(
     if (!dragging && isSnapActive() && selection !== undefined && displayed !== undefined) {
       const point = new Vector2(event.clientX, event.clientY);
       pointRay(point);
-      const hit = picks.intersectObject(displayed.root, true)[0];
+      const hit = firstSceneHit();
       if (hit !== undefined && displayed.pick(hit.object) === selection) {
         const object = displayed.instance(selection);
         if (object !== undefined) {
@@ -1821,7 +1874,7 @@ export function createViewport(
     ) {
       const point = new Vector2(event.clientX, event.clientY);
       pointRay(point);
-      const hit = picks.intersectObject(displayed.root, true)[0];
+      const hit = firstSceneHit();
       const pickedId = hit === undefined ? undefined : displayed.pick(hit.object);
       const pathHit = pickedId === undefined ? pathsLayer.pickPath(picks) : undefined;
       if (pickedId === undefined && pathHit === undefined) {
@@ -1974,6 +2027,35 @@ export function createViewport(
       invalidate();
       return;
     }
+    if (touchDrag !== undefined) {
+      if (event.pointerId !== touchDrag.pointerId) return;
+      const drag = touchDrag;
+      touchDrag = undefined;
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      orbit.enabled = true;
+      clickStart = undefined;
+      if (displayed !== undefined) {
+        pointRay(new Vector2(event.clientX, event.clientY));
+        if (drag.surface.surface.trackMove === true) {
+          const projected = displayed.projectTouchSurface(drag.surface, picks);
+          if (projected !== undefined) {
+            drag.surface.emit({ phase: 'up', ...projected });
+          } else {
+            drag.surface.emit({ phase: 'cancel', ...drag.lastCoords });
+          }
+        } else {
+          const hit = displayed.pickTouchSurface(picks);
+          if (hit !== undefined && hit.surface === drag.surface) {
+            drag.surface.emit({ phase: 'up', ...hit.coords });
+          } else {
+            drag.surface.emit({ phase: 'cancel', ...drag.lastCoords });
+          }
+        }
+      } else {
+        drag.surface.emit({ phase: 'cancel', ...drag.lastCoords });
+      }
+      return;
+    }
     if (controlDrag !== undefined) {
       const drag = controlDrag;
       controlDrag = undefined;
@@ -2020,7 +2102,7 @@ export function createViewport(
     const point = new Vector2(event.clientX, event.clientY);
     if (runInteraction === 'upright') {
       pointRay(point);
-      const hit = picks.intersectObject(displayed.root, true)[0];
+      const hit = firstSceneHit();
       const body = hit && displayed.pickBody(hit.object, { dynamicOnly: true });
       if (body) actions.applyWrench?.({ ...body, upright: true });
       return;
@@ -2091,7 +2173,7 @@ export function createViewport(
       }
       return;
     }
-    const hit = picks.intersectObject(displayed.root, true)[0];
+    const hit = firstSceneHit();
     const pickedId = hit === undefined ? undefined : displayed.pick(hit.object);
     if (pickedId !== undefined) {
       actions.select(pickedId, event.shiftKey);
@@ -2106,6 +2188,7 @@ export function createViewport(
   }
   function pointerMove(event: PointerEvent) {
     if (wrenchDrag !== undefined && event.pointerId !== wrenchDrag.pointerId) return;
+    if (touchDrag !== undefined && event.pointerId !== touchDrag.pointerId) return;
     pointer = new Vector2(event.clientX, event.clientY);
     if (marquee !== undefined) {
       marquee.currentLocal = pointerLocal(pointer);
@@ -2140,6 +2223,17 @@ export function createViewport(
             clearSnapFeedback();
           }
           invalidate();
+        }
+      }
+      return;
+    }
+    if (touchDrag !== undefined && displayed !== undefined) {
+      if (touchDrag.surface.surface.trackMove === true) {
+        pointRay(pointer);
+        const projected = displayed.projectTouchSurface(touchDrag.surface, picks);
+        if (projected !== undefined) {
+          touchDrag.lastCoords = projected;
+          touchDrag.surface.emit({ phase: 'move', ...projected });
         }
       }
       return;
@@ -2226,7 +2320,7 @@ export function createViewport(
     }
     if (controlsEnabled && !runInteraction && displayed !== undefined) {
       pointRay(pointer);
-      const hit = picks.intersectObject(displayed.root, true)[0];
+      const hit = firstSceneHit();
       const picked = hit === undefined ? undefined : displayed.pickControl(hit.object);
       if (hit !== undefined && picked !== undefined) {
         const anchorWorld = hit.point.clone();
@@ -2236,6 +2330,9 @@ export function createViewport(
         return;
       }
       clearHoveredControl();
+      if (displayed.pickTouchSurface(picks) !== undefined) {
+        canvas.style.cursor = 'pointer';
+      }
       return;
     }
     if (tool === 'path' && !pathsRunning && ghost === undefined && displayed !== undefined) {
@@ -2280,7 +2377,7 @@ export function createViewport(
   function doubleClick(event: MouseEvent) {
     if (controlsEnabled && !runInteraction && displayed !== undefined) {
       pointRay(new Vector2(event.clientX, event.clientY));
-      const hit = picks.intersectObject(displayed.root, true)[0];
+      const hit = firstSceneHit();
       const picked = hit === undefined ? undefined : displayed.pickControl(hit.object);
       if (
         hit !== undefined &&
@@ -2400,9 +2497,14 @@ export function createViewport(
   }
   function lostCapture(event: PointerEvent) {
     if (event.pointerId === wrenchDrag?.pointerId) endWrenchDrag();
+    if (event.pointerId === touchDrag?.pointerId) cancelTouchDrag();
   }
   function cancelPointer(event?: PointerEvent) {
     clickStart = undefined;
+    if (touchDrag !== undefined) {
+      if (event === undefined || event.pointerId === touchDrag.pointerId) cancelTouchDrag();
+      return;
+    }
     if (controlDrag !== undefined) {
       const drag = controlDrag;
       controlDrag = undefined;
@@ -2510,6 +2612,7 @@ export function createViewport(
     finishPathDraft,
     dispose() {
       clearCameraDebounce();
+      cancelTouchDrag();
       endWrenchDrag();
       contextGuard.dispose();
       contextNotice.remove();

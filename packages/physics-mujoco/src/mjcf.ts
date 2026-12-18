@@ -28,6 +28,10 @@ export interface CompiledMjcfBody {
   readonly instanceId: string;
   readonly bodyId: string;
   readonly mjName: string;
+  readonly initiallyActive: boolean;
+  readonly controllable: boolean;
+  readonly initialLocalPose: Scene3DPose;
+  readonly instancePose: Scene3DPose;
 }
 
 export interface CompiledMjcfJoint {
@@ -830,6 +834,13 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
 
     for (const joint of tree.childJointsByParent.get(bodyId) ?? []) {
       const childBody = tree.bodies.get(joint.childBody)!;
+      if (childBody.controllable === true || childBody.initiallyActive === false) {
+        throw new PhysicsRuntimeError(
+          'physics/invalid-body-state',
+          `Joint child body "${childBody.id}" on instance "${instanceId}" cannot be controllable or initially inactive.`,
+          instanceId,
+        );
+      }
       if (childBody.kind === 'dynamic' && !hasWeldedMass(instanceId, childBody.id)) {
         throw new PhysicsRuntimeError(
           'physics/missing-mass',
@@ -841,7 +852,15 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
       const childMjPose = micaPoseToMujoco(childRel);
       const childMjName = nextName('b', childBody.id);
       bodyMjNames.set(`${instanceId}\u0000${childBody.id}`, childMjName);
-      bodies.push({ instanceId, bodyId: childBody.id, mjName: childMjName });
+      bodies.push({
+        instanceId,
+        bodyId: childBody.id,
+        mjName: childMjName,
+        initiallyActive: true,
+        controllable: false,
+        initialLocalPose: childBody.pose,
+        instancePose: IDENTITY_POSE,
+      });
       if (childBody.kind === 'dynamic') {
         dynamicBodyCandidates.push({ instanceId, bodyId: childBody.id, bodyMjName: childMjName });
       }
@@ -924,6 +943,22 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
 
       for (const rootBodyId of tree.rootBodies) {
         const rootBody = tree.bodies.get(rootBodyId)!;
+        if (rootBody.initiallyActive === false && rootBody.controllable === false) {
+          throw new PhysicsRuntimeError(
+            'physics/invalid-body-state',
+            `Inactive pool body "${rootBodyId}" on instance "${instanceId}" cannot disable controllable.`,
+            instanceId,
+          );
+        }
+        const initiallyActive = rootBody.initiallyActive !== false;
+        const controllable = rootBody.controllable === true || !initiallyActive;
+        if (controllable && rootBody.kind !== 'dynamic') {
+          throw new PhysicsRuntimeError(
+            'physics/invalid-body-state',
+            `Fixed body "${rootBodyId}" on instance "${instanceId}" cannot be controllable or initially inactive.`,
+            instanceId,
+          );
+        }
         if (rootBody.kind === 'dynamic' && !hasWeldedMass(instanceId, rootBodyId)) {
           throw new PhysicsRuntimeError(
             'physics/missing-mass',
@@ -935,12 +970,21 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
         const bMj = micaPoseToMujoco(worldRootPose);
         const bName = nextName('b', rootBody.id);
         bodyMjNames.set(`${instanceId}\u0000${rootBody.id}`, bName);
-        bodies.push({ instanceId, bodyId: rootBody.id, mjName: bName });
+        bodies.push({
+          instanceId,
+          bodyId: rootBody.id,
+          mjName: bName,
+          initiallyActive,
+          controllable,
+          initialLocalPose: rootBody.pose,
+          instancePose: basePose,
+        });
         if (rootBody.kind === 'dynamic') {
           dynamicBodyCandidates.push({ instanceId, bodyId: rootBody.id, bodyMjName: bName });
         }
+        const gravcompAttr = controllable ? ` gravcomp="${initiallyActive ? '1e-12' : '1'}"` : '';
         lines.push(
-          `${indent}<body name="${escapeXml(bName)}" pos="${fmtVec(bMj.positionM)}" quat="${fmtQuatWxyz(bMj.orientation)}">`,
+          `${indent}<body name="${escapeXml(bName)}" pos="${fmtVec(bMj.positionM)}" quat="${fmtQuatWxyz(bMj.orientation)}"${gravcompAttr}>`,
         );
         if (rootBody.kind === 'dynamic') {
           lines.push(`${indent}  <freejoint />`);
@@ -949,6 +993,16 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
         lines.push(`${indent}</body>`);
       }
       return;
+    }
+
+    for (const body of tree.bodies.values()) {
+      if (body.controllable === true || body.initiallyActive === false) {
+        throw new PhysicsRuntimeError(
+          'physics/invalid-body-state',
+          `Mounted body "${body.id}" on instance "${instanceId}" cannot be controllable or initially inactive.`,
+          instanceId,
+        );
+      }
     }
 
     lines.push(
@@ -968,7 +1022,15 @@ export function compileSceneToMjcf(scene: CompiledPhysicsScene): CompiledMjcfMod
       const bMj = micaPoseToMujoco(rootBody.pose);
       const bName = nextName('b', rootBody.id);
       bodyMjNames.set(`${instanceId}\u0000${rootBody.id}`, bName);
-      bodies.push({ instanceId, bodyId: rootBody.id, mjName: bName });
+      bodies.push({
+        instanceId,
+        bodyId: rootBody.id,
+        mjName: bName,
+        initiallyActive: true,
+        controllable: false,
+        initialLocalPose: rootBody.pose,
+        instancePose: basePose,
+      });
       if (rootBody.kind === 'dynamic') {
         dynamicBodyCandidates.push({ instanceId, bodyId: rootBody.id, bodyMjName: bName });
       }
