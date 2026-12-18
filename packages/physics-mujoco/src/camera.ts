@@ -2,6 +2,11 @@ import type { Scene3DPose } from '@mica-js/document/scene-3d';
 import type { ModelCameraFormat, ModelCameraFrame, ModelRayArraySample } from '@mica-js/sdk/fused';
 import type { CompiledCameraRayTable } from './camera-optics.js';
 import {
+  shouldUseGpuCameraRasterizer,
+  tryRenderCameraFrameWithWebgl2Pbo,
+  type GpuGeomSamplerInput,
+} from './camera-gpu-webgl2.js';
+import {
   sampleGroundSurfaceInto,
   sampleRasterTextureInto,
   sampleSceneTapesInto,
@@ -525,9 +530,11 @@ const BVH_LEAF_MAX = 4;
 
 interface GeomPoolArrays {
   readonly totalCount: number;
+  activeCount: number;
   readonly staticCount: number;
   readonly dynamicCount: number;
   readonly metas: readonly CompiledCameraGeom[];
+  readonly gpuSamplerMeta: GpuGeomSamplerInput[];
   readonly bodyIds: Int32Array;
   readonly geomIds: Int32Array;
   readonly shapeKind: Uint8Array;
@@ -641,6 +648,7 @@ function allocGeomPool(
   const dynamicCount = dynamicGeoms.length;
   const totalCount = staticCount + dynamicCount;
   const metas: CompiledCameraGeom[] = new Array(totalCount);
+  const gpuSamplerMeta: GpuGeomSamplerInput[] = new Array(totalCount);
   const bodyIds = new Int32Array(totalCount);
   const geomIds = new Int32Array(totalCount);
   const shapeKind = new Uint8Array(totalCount);
@@ -656,6 +664,12 @@ function allocGeomPool(
   for (let i = 0; i < staticCount; i += 1) {
     const g = staticGeoms[i]!;
     metas[i] = g;
+    gpuSamplerMeta[i] = {
+      isZAligned: g.sampler?.isZAligned ?? false,
+      fallbackColor: g.sampler?.fallbackColor,
+      fallbackReflectance: g.sampler?.fallbackReflectance,
+      hasRasterMap: g.sampler?.map !== undefined && g.sampler?.sizeMm !== undefined,
+    };
     bodyIds[i] = g.mjBodyId;
     geomIds[i] = g.mjGeomId;
     packGeomShape(shapeKind, shapeP0, shapeP1, shapeP2, i, g.shape);
@@ -669,6 +683,12 @@ function allocGeomPool(
     const slot = staticCount + i;
     const g = dynamicGeoms[i]!;
     metas[slot] = g;
+    gpuSamplerMeta[slot] = {
+      isZAligned: g.sampler?.isZAligned ?? false,
+      fallbackColor: g.sampler?.fallbackColor,
+      fallbackReflectance: g.sampler?.fallbackReflectance,
+      hasRasterMap: g.sampler?.map !== undefined && g.sampler?.sizeMm !== undefined,
+    };
     bodyIds[slot] = g.mjBodyId;
     geomIds[slot] = g.mjGeomId;
     packGeomShape(shapeKind, shapeP0, shapeP1, shapeP2, slot, g.shape);
@@ -684,9 +704,11 @@ function allocGeomPool(
 
   return {
     totalCount,
+    activeCount: totalCount,
     staticCount,
     dynamicCount,
     metas,
+    gpuSamplerMeta,
     bodyIds,
     geomIds,
     shapeKind,
@@ -2507,12 +2529,15 @@ function getOrBuildTransientRuntime(
   ) {
     const cap = Math.max(16, count);
     const dummyMetas = new Array<CompiledCameraGeom>(cap);
+    const dummySamplerMeta = new Array<GpuGeomSamplerInput>(cap);
     transientRuntime = {
       pool: {
         totalCount: cap,
+        activeCount: count,
         staticCount: 0,
         dynamicCount: cap,
         metas: dummyMetas,
+        gpuSamplerMeta: dummySamplerMeta,
         bodyIds: new Int32Array(cap),
         geomIds: new Int32Array(cap),
         shapeKind: new Uint8Array(cap),
@@ -2562,10 +2587,19 @@ function getOrBuildTransientRuntime(
   }
 
   const pool = transientRuntime.pool;
+  pool.activeCount = count;
+  transientRuntime.poseVersion += 1;
   const metas = pool.metas as CompiledCameraGeom[];
+  const gpuSamplerMeta = pool.gpuSamplerMeta;
   for (let i = 0; i < count; i += 1) {
     const g = geoms[i]!;
     metas[i] = g;
+    gpuSamplerMeta[i] = {
+      isZAligned: g.sampler?.isZAligned ?? false,
+      fallbackColor: g.sampler?.fallbackColor,
+      fallbackReflectance: g.sampler?.fallbackReflectance,
+      hasRasterMap: g.sampler?.map !== undefined && g.sampler?.sizeMm !== undefined,
+    };
     pool.bodyIds[i] = g.mjBodyId;
     pool.geomIds[i] = g.mjGeomId;
     packGeomShape(pool.shapeKind, pool.shapeP0, pool.shapeP1, pool.shapeP2, i, g.shape);
@@ -3766,6 +3800,56 @@ function renderBaseFrameInto(
   const absFwdY = Math.abs(fwdY);
   const absFwdZ = Math.abs(fwdZ);
 
+  const pool = runtime.pool;
+  if (
+    shouldUseGpuCameraRasterizer(width, height, pool.activeCount) &&
+    tryRenderCameraFrameWithWebgl2Pbo({
+      width,
+      height,
+      nearM,
+      farM,
+      farMm,
+      format,
+      excludeBodyId: camera.mjBodyId,
+      rayTable,
+      camOxJ,
+      camOyJ,
+      camOzJ,
+      fwdX,
+      fwdY,
+      fwdZ,
+      rightX,
+      rightY,
+      rightZ,
+      upX,
+      upY,
+      upZ,
+      groundEnabled: ground.enabled,
+      groundYM: ground.yM,
+      groundTex: ground.texture,
+      tapes: ground.tapes,
+      pool: {
+        activeCount: pool.activeCount,
+        poseVersion: runtime.poseVersion,
+        bodyIds: pool.bodyIds,
+        shapeKind: pool.shapeKind,
+        shapeP0: pool.shapeP0,
+        shapeP1: pool.shapeP1,
+        shapeP2: pool.shapeP2,
+        pxJ: pool.pxJ,
+        pyJ: pool.pyJ,
+        pzJ: pool.pzJ,
+        rmat: pool.rmat,
+        boundRadiusM: pool.boundRadiusM,
+        samplerMeta: pool.gpuSamplerMeta,
+      },
+      outDepth,
+      outBytes,
+    })
+  ) {
+    return;
+  }
+
   const { rayDirs, tiles, superTiles, validMask, vignetteGain, radialDepth } = rayTable;
   const {
     tileSize,
@@ -3798,7 +3882,6 @@ function renderBaseFrameInto(
   const hasStatic = camera.mjBodyId !== 0 && runtime.staticBvh.nodeUsed > 0;
   const hasDynamic = runtime.dynamicBvh.nodeUsed > 0;
   const hasAnyGeoms = hasStatic || hasDynamic;
-  const pool = runtime.pool;
 
   const isDepth = format === 'depth';
   const isRgb = format === 'rgb';
