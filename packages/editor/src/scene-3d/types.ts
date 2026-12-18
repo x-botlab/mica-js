@@ -284,6 +284,9 @@ export interface Scene3DCommandMap extends WorkbenchCommandBase {
   'scene3d.setPaths': IWorkbenchCommand<{
     readonly paths: readonly Scene3DPath[] | undefined;
   }>;
+  'scene3d.replaceDocument': IWorkbenchCommand<{
+    readonly document: Scene3DDocument;
+  }>;
   'simulation.start': IWorkbenchCommand;
   'simulation.stop': IWorkbenchCommand;
   'simulation.restart': IWorkbenchCommand;

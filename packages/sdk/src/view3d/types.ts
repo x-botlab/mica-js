@@ -45,6 +45,10 @@ export interface View3DBody {
   readonly comMm?: View3DPoint;
   /** Principal moments of inertia [Ixx, Iyy, Izz] in kg·mm²; omitted values come from colliders. */
   readonly inertiaKgMm2?: readonly [number, number, number];
+  /** Initial runtime activation state (defaults to `true`; `false` implies `controllable: true`). */
+  readonly initiallyActive?: boolean;
+  /** Allows the owning model to mutate/read this free dynamic root body at runtime (RFC 0038). */
+  readonly controllable?: boolean;
 }
 
 export type View3DColliderShape =
@@ -494,6 +498,37 @@ export interface View3DScreenHandle {
   clear(): void;
 }
 
+export type View3DTouchPhase = 'down' | 'move' | 'up' | 'cancel';
+
+export interface View3DTouchSurface {
+  readonly id: string;
+  readonly label?: string;
+  readonly body?: string;
+  /** Existing `addMesh` ID or GLB node path (`/`-separated) whose mesh carries UVs. */
+  readonly node?: string;
+  /** Local pose (XY plane, +Z normal) when generating a standalone touch rectangle. */
+  readonly pose?: Scene3DPose;
+  /** Physical `[widthMm, heightMm]` size when generating a standalone touch rectangle. */
+  readonly sizeMm?: readonly [widthMm: number, heightMm: number];
+  /** Emits continuous `move` events while dragging after `down` (defaults to `false`). */
+  readonly trackMove?: boolean;
+}
+
+export interface View3DTouchEvent {
+  readonly phase: View3DTouchPhase;
+  /** Normalized surface coordinate in `[0, 1]`: `u` left-to-right, `v` top-to-bottom. */
+  readonly u: number;
+  readonly v: number;
+  /** Hit point in touch surface local coordinates (mm). */
+  readonly localPointMm: readonly [number, number, number];
+  /** Hit point in owning instance root coordinates (mm). */
+  readonly instancePointMm: readonly [number, number, number];
+}
+
+export interface View3DTouchSurfaceHandle {
+  readonly onDidTouch: Event<View3DTouchEvent>;
+}
+
 export type View3DOptionalPose<T extends { readonly pose: Scene3DPose }> = Omit<T, 'pose'> & {
   readonly pose?: Scene3DPose;
 };
@@ -535,6 +570,7 @@ export interface View3DContext {
   addLed(led: View3DLed): View3DLedHandle;
   addControl(control: View3DControl): View3DControlHandle;
   addScreen(screen: View3DScreen): View3DScreenHandle;
+  addTouchSurface(surface: View3DTouchSurface): View3DTouchSurfaceHandle;
 }
 
 export type {
@@ -614,6 +650,7 @@ export interface View3DPlacement {
   readonly beacons?: readonly View3DBeacon[];
   readonly beaconReceivers?: readonly View3DBeaconReceiver[];
   readonly screens?: readonly View3DScreenDescriptor[];
+  readonly touchSurfaces?: readonly View3DTouchSurface[];
 }
 
 /** Off-scene renderer workspace. Spatial values use mm except GLB geometry, which uses metres. */
@@ -623,6 +660,7 @@ export interface View3DRenderScene extends Disposable {
   addLed?(instanceId: string, led: View3DLed): View3DLedHandle;
   addControl?(instanceId: string, control: View3DControl): View3DControlHandle;
   addScreen?(instanceId: string, screen: View3DScreen): View3DScreenHandle;
+  addTouchSurface?(instanceId: string, surface: View3DTouchSurface): View3DTouchSurfaceHandle;
   /** Attaches an instance to the scene or to its parent's already registered frame. */
   place(placement: View3DPlacement): void;
   /** Updates an existing instance's world or mount-relative pose without rebuilding meshes. */

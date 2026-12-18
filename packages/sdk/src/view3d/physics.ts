@@ -1,6 +1,8 @@
 import type { ResolvedScene3DPhysicsConfig, Scene3DDocument } from '@mica-js/document/scene-3d';
 import type {
   ModelBeaconScan,
+  ModelBodyState,
+  ModelBodyStatePatch,
   ModelCameraFrame,
   ModelContactSample,
   ModelEncoderSample,
@@ -16,11 +18,15 @@ import type {
 } from '../fused/model.js';
 import type { View3DPlacement, View3DRasterTexture } from './types.js';
 
+export const PHYSICS_BODY_FLAG_VISIBLE = 1;
+export const PHYSICS_BODY_FLAG_DISCONTINUOUS = 2;
+
 export type PhysicsRuntimeErrorCode =
   | 'physics/unknown-handle'
   | 'physics/diverged'
   | 'physics/engine-load-failed'
-  | 'physics/missing-mass';
+  | 'physics/missing-mass'
+  | 'physics/invalid-body-state';
 
 export class PhysicsRuntimeError extends Error {
   readonly code: PhysicsRuntimeErrorCode;
@@ -109,6 +115,8 @@ export interface PhysicsSensorDebugSnapshot {
 export interface PhysicsWorldPoseFrame {
   /** Body world poses in compilation order: `[pxMm, pyMm, pzMm, qx, qy, qz, qw] × bodyCount`. */
   readonly bodyPoses: Float32Array;
+  /** Per-body state bitmask (`bit 0` = visible, `bit 1` = discontinuous jump since last snapshot). */
+  readonly bodyFlags?: Uint8Array;
   /** Root instance currently being righted, until support is released. */
   readonly rightingInstanceId?: string;
   /** Elapsed simulation time in milliseconds when this frame was captured. */
@@ -168,6 +176,8 @@ export interface PhysicsWorld {
   readWeld?(instanceId: string, weldId: string): ModelWeldState;
   readScalarField?(instanceId: string, sensorId: string): ModelScalarFieldSample;
   readBeacon?(instanceId: string, receiverId: string): ModelBeaconScan;
+  setBodyState?(instanceId: string, bodyId: string, patch: ModelBodyStatePatch): ModelBodyState;
+  readBodyState?(instanceId: string, bodyId: string): ModelBodyState;
   step(stepSec: number, substeps: number): void;
   snapshotPoses(
     out?: Float32Array,
@@ -205,6 +215,84 @@ export function createInstancePhysicsBridge(
   const dynamicWelds = new Set((placement.dynamicWelds ?? []).map(({ id }) => id));
   const scalarSensors = new Set((placement.scalarSensors ?? []).map(({ id }) => id));
   const beaconReceivers = new Set((placement.beaconReceivers ?? []).map(({ id }) => id));
+  const childBodyIds = new Set(placement.joints.map(({ childBody }) => childBody));
+  const controllableBodies = new Set(
+    placement.mount === undefined
+      ? placement.bodies
+          .filter(
+            (body) =>
+              body.kind === 'dynamic' &&
+              !childBodyIds.has(body.id) &&
+              (body.controllable === true || body.initiallyActive === false),
+          )
+          .map(({ id }) => id)
+      : [],
+  );
+
+  function requireFiniteVec3(value: readonly [number, number, number], label: string): void {
+    if (
+      !Array.isArray(value) ||
+      value.length !== 3 ||
+      !Number.isFinite(value[0]) ||
+      !Number.isFinite(value[1]) ||
+      !Number.isFinite(value[2])
+    ) {
+      throw new PhysicsRuntimeError(
+        'physics/invalid-body-state',
+        `${label} on instance "${instanceId}" must have 3 finite coordinates.`,
+        instanceId,
+      );
+    }
+  }
+
+  function validateBodyStatePatch(patch: ModelBodyStatePatch): void {
+    if (patch === null || typeof patch !== 'object') {
+      throw new PhysicsRuntimeError(
+        'physics/invalid-body-state',
+        `Body state patch on instance "${instanceId}" must be an object.`,
+        instanceId,
+      );
+    }
+    if (patch.active !== undefined && typeof patch.active !== 'boolean') {
+      throw new PhysicsRuntimeError(
+        'physics/invalid-body-state',
+        `Body state patch "active" on instance "${instanceId}" must be a boolean.`,
+        instanceId,
+      );
+    }
+    if (patch.pose !== undefined) {
+      if (patch.pose === null || typeof patch.pose !== 'object') {
+        throw new PhysicsRuntimeError(
+          'physics/invalid-body-state',
+          `Body state patch "pose" on instance "${instanceId}" must be an object.`,
+          instanceId,
+        );
+      }
+      requireFiniteVec3(patch.pose.positionMm, 'Body pose.positionMm');
+      const q = patch.pose.orientation;
+      if (
+        !Array.isArray(q) ||
+        q.length !== 4 ||
+        !Number.isFinite(q[0]) ||
+        !Number.isFinite(q[1]) ||
+        !Number.isFinite(q[2]) ||
+        !Number.isFinite(q[3]) ||
+        Math.hypot(q[0], q[1], q[2], q[3]) <= 1e-12
+      ) {
+        throw new PhysicsRuntimeError(
+          'physics/invalid-body-state',
+          `Body pose.orientation on instance "${instanceId}" must be a non-zero finite quaternion.`,
+          instanceId,
+        );
+      }
+    }
+    if (patch.linearVelocityMmS !== undefined) {
+      requireFiniteVec3(patch.linearVelocityMmS, 'Body linearVelocityMmS');
+    }
+    if (patch.angularVelocityRadS !== undefined) {
+      requireFiniteVec3(patch.angularVelocityRadS, 'Body angularVelocityRadS');
+    }
+  }
 
   function requireHandle(set: ReadonlySet<string>, kind: string, id: string) {
     if (!set.has(id)) {
@@ -342,6 +430,29 @@ export function createInstancePhysicsBridge(
         );
       }
       return world.readBeacon(instanceId, receiverId);
+    },
+    setBodyState(bodyId, patch) {
+      requireHandle(controllableBodies, 'controllable body', bodyId);
+      validateBodyStatePatch(patch);
+      if (world.setBodyState === undefined) {
+        throw new PhysicsRuntimeError(
+          'physics/unknown-handle',
+          'Physics engine does not support body state control.',
+          instanceId,
+        );
+      }
+      return world.setBodyState(instanceId, bodyId, patch);
+    },
+    readBodyState(bodyId) {
+      requireHandle(controllableBodies, 'controllable body', bodyId);
+      if (world.readBodyState === undefined) {
+        throw new PhysicsRuntimeError(
+          'physics/unknown-handle',
+          'Physics engine does not support body state control.',
+          instanceId,
+        );
+      }
+      return world.readBodyState(instanceId, bodyId);
     },
   };
   return Object.freeze(bridge);

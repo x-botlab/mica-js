@@ -1,4 +1,8 @@
-export { assembleScene3DElectrical, createHeadlessView3DRenderScene } from './electrical.js';
+export {
+  assembleScene3DElectrical,
+  createHeadlessTouchSurfaceHandle,
+  createHeadlessView3DRenderScene,
+} from './electrical.js';
 export type {
   AssembleScene3DElectricalOptions,
   HeadlessView3DRenderScene,
@@ -50,8 +54,14 @@ export {
   type InspectableView3DMeshHandle,
   type InspectableView3DRenderScene,
   type InspectableView3DScreenHandle,
+  type InspectableView3DTouchSurfaceHandle,
 } from './inspectable.js';
-export { PhysicsRuntimeError, createInstancePhysicsBridge } from './physics.js';
+export {
+  PHYSICS_BODY_FLAG_DISCONTINUOUS,
+  PHYSICS_BODY_FLAG_VISIBLE,
+  PhysicsRuntimeError,
+  createInstancePhysicsBridge,
+} from './physics.js';
 export type {
   CompiledPhysicsScene,
   PhysicsEngine,

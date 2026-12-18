@@ -315,6 +315,7 @@ function castRayArrayRays(
   endpointsOut?: Float32Array,
   sceneRuntime?: CameraSceneRuntime,
   worldStepEpoch = 0,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): {
   readonly originMm: readonly [number, number, number];
   readonly distancesMm: Float32Array;
@@ -332,10 +333,9 @@ function castRayArrayRays(
   const oyJ = -sensorWorld.posM[2];
   const ozJ = sensorWorld.posM[1];
   const maxRangeM = array.maxRangeMm / 1000;
-
   let runtime: CameraSceneRuntime;
   if (sceneRuntime !== undefined) {
-    syncCameraSceneRuntime(sceneRuntime, worldStepEpoch, bodyXpos, bodyXquat);
+    syncCameraSceneRuntime(sceneRuntime, worldStepEpoch, bodyXpos, bodyXquat, isBodyActive);
     rebuildDynamicBvhIfDirty(sceneRuntime, geomXpos, geomXmat);
     runtime = sceneRuntime;
   } else {
@@ -425,7 +425,17 @@ function castRayArrayRays(
 
       const laneMask = (1 << count) - 1;
       if (hasStatic) {
-        tracePacket4Bvh(runtime.staticBvh, runtime, array.mjBodyId, oxJ, oyJ, ozJ, laneMask, false);
+        tracePacket4Bvh(
+          runtime.staticBvh,
+          runtime,
+          array.mjBodyId,
+          oxJ,
+          oyJ,
+          ozJ,
+          laneMask,
+          false,
+          isBodyActive,
+        );
       }
       if (hasDynamic) {
         tracePacket4Bvh(
@@ -437,6 +447,7 @@ function castRayArrayRays(
           ozJ,
           laneMask,
           false,
+          isBodyActive,
         );
       }
 
@@ -475,6 +486,7 @@ export function scanRayArray(
   geomXmat: Float64Array,
   sceneRuntime?: CameraSceneRuntime,
   worldStepEpoch = 0,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): ModelRayArraySample {
   const { distancesMm, hits, azimuthCount, elevationCount } = castRayArrayRays(
     array,
@@ -488,6 +500,7 @@ export function scanRayArray(
     undefined,
     sceneRuntime,
     worldStepEpoch,
+    isBodyActive,
   );
   return { distancesMm, hits, azimuthCount, elevationCount };
 }
@@ -503,6 +516,7 @@ export function scanRayArrayDebug(
   geomXmat: Float64Array,
   sceneRuntime?: CameraSceneRuntime,
   worldStepEpoch = 0,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): {
   readonly originMm: readonly [number, number, number];
   readonly endpointsMm: Float32Array;
@@ -522,6 +536,7 @@ export function scanRayArrayDebug(
     endpointsMm,
     sceneRuntime,
     worldStepEpoch,
+    isBodyActive,
   );
   return { originMm, endpointsMm, hits };
 }
@@ -630,6 +645,7 @@ export interface CameraSceneRuntime {
   readonly activeDynGeomBodyIds: Int32Array;
   readonly lastAllPoseSnap: Float64Array;
   readonly lastDynGeomPoseSnap: Float64Array;
+  readonly lastActiveSnap: Uint8Array;
   lastCheckedEpoch: number;
   poseVersion: number;
   dynamicBvhDirty: boolean;
@@ -1050,6 +1066,7 @@ export function createCameraSceneRuntime(
     activeDynGeomBodyIds,
     lastAllPoseSnap,
     lastDynGeomPoseSnap,
+    lastActiveSnap: new Uint8Array(activeAllBodyIds.length).fill(1),
     lastCheckedEpoch: 0,
     poseVersion: 0,
     dynamicBvhDirty: false,
@@ -1127,13 +1144,29 @@ function syncCameraSceneRuntime(
   worldStepEpoch: number,
   bodyXpos: Float64Array,
   bodyXquat: Float64Array,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): void {
+  let activeChanged = false;
+  if (isBodyActive !== undefined) {
+    const ids = runtime.activeAllBodyIds;
+    const snap = runtime.lastActiveSnap;
+    for (let i = 0; i < ids.length; i += 1) {
+      const next = isBodyActive(ids[i]!) ? 1 : 0;
+      if (snap[i] !== next) {
+        snap[i] = next;
+        activeChanged = true;
+      }
+    }
+  }
+  if (activeChanged) {
+    runtime.poseVersion += 1;
+  }
   if (worldStepEpoch === runtime.lastCheckedEpoch) return;
   runtime.lastCheckedEpoch = worldStepEpoch;
   if (
     diffAndUpdatePoseSnap(runtime.activeAllBodyIds, bodyXpos, bodyXquat, runtime.lastAllPoseSnap)
   ) {
-    runtime.poseVersion += 1;
+    if (!activeChanged) runtime.poseVersion += 1;
     if (
       runtime.activeDynGeomBodyIds.length > 0 &&
       diffAndUpdatePoseSnap(
@@ -1853,7 +1886,10 @@ function tracePacket4Bvh(
       const end = first + leafCount;
       for (let i = first; i < end; i += 1) {
         const slot = geomSlots[i]!;
-        if (bodyIds[slot] === excludeBodyId) continue;
+        const bodyId = bodyIds[slot]!;
+        if (bodyId === excludeBodyId || (isBodyActive !== undefined && !isBodyActive(bodyId))) {
+          continue;
+        }
         if (preparedStamp[slot] !== frameStamp) {
           prepareGeomForOrigin(pool, slot, oxJ, oyJ, ozJ, frameStamp);
         }
@@ -2133,6 +2169,7 @@ function collectBvhGeomsIntoSuperBuf(
   nearTileM: number,
   farTileM: number,
   writePos: number,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): number {
   if (tree.nodeUsed === 0) return writePos;
 
@@ -2220,7 +2257,10 @@ function collectBvhGeomsIntoSuperBuf(
       const end = first + leafCount;
       for (let i = first; i < end; i += 1) {
         const slot = geomSlots[i]!;
-        if (bodyIds[slot] === excludeBodyId) continue;
+        const bodyId = bodyIds[slot]!;
+        if (bodyId === excludeBodyId || (isBodyActive !== undefined && !isBodyActive(bodyId))) {
+          continue;
+        }
         if (
           !aabbIntersectsTileCone(
             aabbMinX[slot]!,
@@ -2575,6 +2615,7 @@ function getOrBuildTransientRuntime(
       activeDynGeomBodyIds: new Int32Array(0),
       lastAllPoseSnap: new Float64Array(0),
       lastDynGeomPoseSnap: new Float64Array(0),
+      lastActiveSnap: new Uint8Array(0),
       lastCheckedEpoch: -1,
       poseVersion: 0,
       dynamicBvhDirty: false,
@@ -3283,6 +3324,7 @@ function tracePacket4DirectBvh(
       camOzJ,
       laneMask,
       needNormals,
+      isBodyActive,
     );
   }
   if (hasDynamic) {
@@ -3295,6 +3337,7 @@ function tracePacket4DirectBvh(
       camOzJ,
       laneMask,
       needNormals,
+      isBodyActive,
     );
   }
 }
@@ -3342,6 +3385,7 @@ function renderNonEmptyTile(
   upZ: number,
   outDepth: Float32Array | undefined,
   outBytes: Uint8Array | undefined,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): void {
   const pool = runtime.pool;
   const {
@@ -3725,6 +3769,7 @@ function renderNonEmptyTile(
           camOzJ,
           laneMask,
           !isDepth,
+          isBodyActive,
         );
       }
 
@@ -3771,6 +3816,7 @@ function renderBaseFrameInto(
   runtime: CameraSceneRuntime,
   outDepth: Float32Array | undefined,
   outBytes: Uint8Array | undefined,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): void {
   const { width, height, nearMm, farMm, format, rayTable } = camera;
   const nearM = nearMm / 1000;
@@ -3960,6 +4006,7 @@ function renderBaseFrameInto(
             sNearM,
             sFarM,
             superCount,
+            isBodyActive,
           );
         }
         if (hasDynamic) {
@@ -3991,6 +4038,7 @@ function renderBaseFrameInto(
             sNearM,
             sFarM,
             superCount,
+            isBodyActive,
           );
         }
       }
@@ -4204,6 +4252,7 @@ function renderBaseFrameInto(
             upZ,
             outDepth,
             outBytes,
+            isBodyActive,
           );
         }
       }
@@ -4222,6 +4271,7 @@ export function renderCameraFrame(
   applyNoise = true,
   sceneRuntime?: CameraSceneRuntime,
   worldStepEpoch = 0,
+  isBodyActive?: (mjBodyId: number) => boolean,
 ): ModelCameraFrame {
   const { width, height, format } = camera;
   const pixelCount = width * height;
@@ -4229,7 +4279,7 @@ export function renderCameraFrame(
   const expectedLen = isDepth ? pixelCount : pixelCount * (format === 'rgb' ? 3 : 1);
 
   if (sceneRuntime !== undefined) {
-    syncCameraSceneRuntime(sceneRuntime, worldStepEpoch, bodyXpos, bodyXquat);
+    syncCameraSceneRuntime(sceneRuntime, worldStepEpoch, bodyXpos, bodyXquat, isBodyActive);
     let cached = sceneRuntime.frameCache.get(camera);
     if (cached === undefined) {
       cached = { poseVersion: -1, baseData: undefined };
@@ -4253,6 +4303,7 @@ export function renderCameraFrame(
       sceneRuntime,
       isDepth ? (cached.baseData as Float32Array) : undefined,
       isDepth ? undefined : (cached.baseData as Uint8Array),
+      isBodyActive,
     );
     cached.poseVersion = sceneRuntime.poseVersion;
     return emitCameraOutput(camera, cached.baseData, applyNoise);
@@ -4262,7 +4313,16 @@ export function renderCameraFrame(
   const runtime = getOrBuildTransientRuntime(geoms, geomXpos, geomXmat);
   const depthData = isDepth ? new Float32Array(expectedLen) : undefined;
   const byteData = isDepth ? undefined : new Uint8Array(expectedLen);
-  renderBaseFrameInto(camera, ground, bodyXpos, bodyXquat, runtime, depthData, byteData);
+  renderBaseFrameInto(
+    camera,
+    ground,
+    bodyXpos,
+    bodyXquat,
+    runtime,
+    depthData,
+    byteData,
+    isBodyActive,
+  );
   const baseData = depthData ?? byteData!;
   if (applyNoise && !isDepth && camera.noiseStd > 0) {
     applyNoiseIntoBytes(camera, byteData!, byteData!);

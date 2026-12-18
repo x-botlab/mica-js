@@ -15,8 +15,11 @@ import {
   type Scene3DPose,
 } from '@mica-js/document/scene-3d';
 import {
+  createInstancePhysicsBridge,
   decodeReplaySensorDebugSnapshot,
   encodeReplaySensorDebugSnapshot,
+  PHYSICS_BODY_FLAG_DISCONTINUOUS,
+  PHYSICS_BODY_FLAG_VISIBLE,
   type CompiledPhysicsScene,
   type PhysicsWorldPoseFrame,
   type View3DPlacement,
@@ -2404,6 +2407,416 @@ device CoSimEncoder() {
       expect(zMm).toBeLessThan(205);
     } finally {
       world.dispose();
+    }
+  });
+
+  it('supports pre-allocated pool lifecycle, instance-local pose/velocity, bodyFlags, weld/sensor isolation, and reset', async () => {
+    const engine = createMujocoPhysicsEngine();
+    // Instance rotated +90 deg around +Y (local +X -> world -Z, local +Z -> world +X)
+    const rotY90: QuaternionXyzw = [0, Math.SQRT1_2, 0, Math.SQRT1_2];
+    const rotInstPose: Scene3DPose = { positionMm: [100, 0, 200], orientation: rotY90 };
+
+    const placements = new Map<string, View3DPlacement>([
+      [
+        'pool',
+        makePlacement('pool', {
+          pose: rotInstPose,
+          bodies: [
+            { id: 'base', kind: 'fixed', pose: IDENTITY_POSE },
+            {
+              id: 'stone',
+              kind: 'dynamic',
+              pose: { positionMm: [0, 50, 0], orientation: IDENTITY_QUAT },
+              massKg: 0.2,
+              initiallyActive: false,
+            },
+            {
+              id: 'mover',
+              kind: 'dynamic',
+              pose: { positionMm: [500, 25, 0], orientation: IDENTITY_QUAT },
+              massKg: 0.5,
+              controllable: true,
+            },
+          ],
+          colliders: [
+            {
+              id: 'stoneCol',
+              body: 'stone',
+              pose: IDENTITY_POSE,
+              shape: { type: 'box', halfExtentsMm: [15, 15, 15] },
+              surface: { color: '#111111', reflectance: 0.1 },
+            },
+            {
+              id: 'moverCol',
+              body: 'mover',
+              pose: IDENTITY_POSE,
+              shape: { type: 'box', halfExtentsMm: [20, 20, 20] },
+            },
+          ],
+          magnets: [
+            {
+              id: 'stoneMag',
+              body: 'stone',
+              pose: IDENTITY_POSE,
+              momentAm2: [0, 2.0, 0],
+            },
+          ],
+          scalarSources: [
+            {
+              id: 'stoneHeat',
+              body: 'stone',
+              channel: 'heat',
+              pose: IDENTITY_POSE,
+              intensity: 500,
+              falloff: 'linear',
+              radiusMm: 500,
+            },
+          ],
+          beacons: [
+            {
+              id: 'stoneBeacon',
+              body: 'stone',
+              channel: 'rf',
+              pose: IDENTITY_POSE,
+            },
+          ],
+        }),
+      ],
+      [
+        'probe',
+        makePlacement('probe', {
+          pose: IDENTITY_POSE,
+          bodies: [{ id: 'rig', kind: 'fixed', pose: IDENTITY_POSE }],
+          sampleRays: [
+            {
+              id: 'downRay',
+              body: 'rig',
+              pose: {
+                positionMm: [100, 120, 200],
+                orientation: [Math.SQRT1_2, 0, 0, Math.SQRT1_2],
+              },
+              lengthMm: 100,
+            },
+          ],
+          cameras: [
+            {
+              id: 'cam',
+              body: 'rig',
+              pose: {
+                positionMm: [100, 120, 200],
+                orientation: [Math.SQRT1_2, 0, 0, Math.SQRT1_2],
+              },
+              width: 9,
+              height: 9,
+              fovDeg: 60,
+              nearMm: 5,
+              farMm: 300,
+              format: 'depth',
+            },
+          ],
+          rayArrays: [
+            {
+              id: 'lidar',
+              body: 'rig',
+              pose: { positionMm: [100, 50, 250], orientation: IDENTITY_QUAT },
+              azimuthDeg: [-180], // -Z in Mica points toward world [100, 50, 150]
+              maxRangeMm: 500,
+            },
+          ],
+          magneticSensors: [
+            {
+              id: 'mag',
+              body: 'rig',
+              channel: 'earth',
+              pose: { positionMm: [100, 50, 150], orientation: IDENTITY_QUAT },
+            },
+          ],
+          scalarSensors: [
+            {
+              id: 'therm',
+              body: 'rig',
+              channel: 'heat',
+              pose: { positionMm: [100, 50, 150], orientation: IDENTITY_QUAT },
+              ambient: 20,
+            },
+          ],
+          beaconReceivers: [
+            {
+              id: 'rx',
+              body: 'rig',
+              channel: 'rf',
+              pose: { positionMm: [100, 50, 150], orientation: IDENTITY_QUAT },
+              maxRangeMm: 1000,
+            },
+          ],
+          dynamicWelds: [
+            {
+              id: 'grip',
+              body: 'rig',
+              pose: { positionMm: [100, 50, 150], orientation: IDENTITY_QUAT },
+              maxDistanceMm: 60,
+              pullForceN: 0,
+            },
+          ],
+        }),
+      ],
+    ]);
+
+    const world = await engine.compile(makeCompiledScene({ placements }));
+    try {
+      const stoneIdx = world.bodyIndex('pool', 'stone')!;
+      const moverIdx = world.bodyIndex('pool', 'mover')!;
+      const baseIdx = world.bodyIndex('pool', 'base')!;
+
+      // 1. Initial frame flags: stone inactive (VISIBLE=0), others VISIBLE=1, DISCONTINUOUS=0
+      const f0 = world.snapshotPoses();
+      expect(f0.bodyFlags).toBeInstanceOf(Uint8Array);
+      expect(f0.bodyFlags![stoneIdx]).toBe(0);
+      expect(f0.bodyFlags![moverIdx]).toBe(PHYSICS_BODY_FLAG_VISIBLE);
+      expect(f0.bodyFlags![baseIdx]).toBe(PHYSICS_BODY_FLAG_VISIBLE);
+
+      // 2. Step 120 times while inactive: stone stays pinned without gravity drift/divergence,
+      // and all sensors/weld ignore the inactive stone even when probe overlaps its local [50, 50, 0] -> world [100, 50, 150]
+      world.setWeld!('probe', 'grip', true);
+      for (let i = 0; i < 120; i += 1) {
+        world.step(1 / 120, 2);
+      }
+      expect(world.readBodyState!('pool', 'stone').active).toBe(false);
+      expect(world.readWeld!('probe', 'grip').attached).toBe(false);
+      expect(world.readSampleRay('probe', 'downRay').hit).toBe(false);
+      expect(world.readRayArray!('probe', 'lidar').hits[0]).toBe(0);
+      expect(world.readCamera!('probe', 'cam').data[4 * 9 + 4]).toBeCloseTo(120, 1);
+      expect(world.readMagneticField!('probe', 'mag').magnitudeUt).toBeCloseTo(0, 4);
+      expect(world.readScalarField!('probe', 'therm').value).toBeCloseTo(20, 4);
+      expect(world.readBeacon!('probe', 'rx').detections).toHaveLength(0);
+
+      // 3. Activate stone at instance-local [50, 50, 0] -> under rotY90 + [100, 0, 200], world = [100, 50, 150]
+      // Wait first move stone slightly off-center at world [100, 50, 200] (instance-local [0, 50, 0]) to verify camera/ray under instance center, then place at [50, 50, 0]
+      const activated = world.setBodyState!('pool', 'stone', {
+        active: true,
+        pose: { positionMm: [50, 50, 0], orientation: IDENTITY_QUAT },
+        linearVelocityMmS: [10, 0, 0],
+        angularVelocityRadS: [0, 0, 0],
+      });
+      expect(activated.active).toBe(true);
+      expect(activated.pose.positionMm[0]).toBeCloseTo(50, 3);
+      expect(activated.pose.positionMm[1]).toBeCloseTo(50, 3);
+      expect(activated.pose.positionMm[2]).toBeCloseTo(0, 3);
+      expect(activated.linearVelocityMmS[0]).toBeCloseTo(10, 3);
+
+      // DISCONTINUOUS & VISIBLE set on first snapshot after activation, DISCONTINUOUS cleared on next
+      const fAct = world.snapshotPoses();
+      expect(fAct.bodyFlags![stoneIdx]).toBe(
+        PHYSICS_BODY_FLAG_VISIBLE | PHYSICS_BODY_FLAG_DISCONTINUOUS,
+      );
+      expect(fAct.bodyPoses[stoneIdx * 7 + 0]).toBeCloseTo(100, 2);
+      expect(fAct.bodyPoses[stoneIdx * 7 + 1]).toBeCloseTo(50, 2);
+      expect(fAct.bodyPoses[stoneIdx * 7 + 2]).toBeCloseTo(150, 2);
+
+      const fAct2 = world.snapshotPoses();
+      expect(fAct2.bodyFlags![stoneIdx]).toBe(PHYSICS_BODY_FLAG_VISIBLE);
+
+      // Now LiDAR, magnet, scalar source, beacon, and weld all see the active stone!
+      expect(world.readRayArray!('probe', 'lidar').hits[0]).toBe(1);
+      expect(world.readScalarField!('probe', 'therm').value).toBeGreaterThan(100);
+      expect(world.readBeacon!('probe', 'rx').detections).toHaveLength(1);
+      world.step(1 / 120, 2);
+      expect(world.readWeld!('probe', 'grip').attached).toBe(true);
+      expect(world.readWeld!('probe', 'grip').targetBodyId).toBe('stone');
+
+      // Moving an attached active body via pose auto-detaches the dynamicWeld and emits DISCONTINUOUS
+      world.setBodyState!('pool', 'stone', {
+        pose: { positionMm: [0, 50, 0], orientation: IDENTITY_QUAT }, // world [100, 50, 200] directly under downRay/cam!
+        linearVelocityMmS: [0, 0, 0],
+        angularVelocityRadS: [0, 0, 0],
+      });
+      expect(world.readWeld!('probe', 'grip').attached).toBe(false);
+      expect(world.readSampleRay('probe', 'downRay').hit).toBe(true);
+      expect(world.readCamera!('probe', 'cam').data[4 * 9 + 4]).toBeCloseTo(55, 0);
+      expect(world.snapshotPoses().bodyFlags![stoneIdx]).toBe(
+        PHYSICS_BODY_FLAG_VISIBLE | PHYSICS_BODY_FLAG_DISCONTINUOUS,
+      );
+
+      // Verify angularVelocityRadS around instance-local +Y when body is rotated (checks body-local qvel[3..5] transform!)
+      const rotZ45: QuaternionXyzw = [0, 0, Math.sin(Math.PI / 8), Math.cos(Math.PI / 8)];
+      const spinInit = world.setBodyState!('pool', 'stone', {
+        pose: { positionMm: [0, 400, 0], orientation: rotZ45 },
+        linearVelocityMmS: [0, 0, 0],
+        angularVelocityRadS: [0, 6, 0],
+      });
+      expect(spinInit.angularVelocityRadS[0]).toBeCloseTo(0, 3);
+      expect(spinInit.angularVelocityRadS[1]).toBeCloseTo(6, 3);
+      expect(spinInit.angularVelocityRadS[2]).toBeCloseTo(0, 3);
+      world.step(1 / 120, 4);
+      const spinAfter = world.readBodyState!('pool', 'stone');
+      // After one small free-fall step, spin around instance Y remains dominant (~6 rad/s)
+      expect(spinAfter.angularVelocityRadS[1]).toBeGreaterThan(5.0);
+      expect(Math.abs(spinAfter.angularVelocityRadS[0])).toBeLessThan(0.5);
+      expect(Math.abs(spinAfter.angularVelocityRadS[2])).toBeLessThan(0.5);
+
+      // Deactivating auto-detaches weld (re-attach first) and hides from sensors & bodyFlags
+      world.setBodyState!('pool', 'stone', {
+        pose: { positionMm: [50, 50, 0], orientation: IDENTITY_QUAT },
+      });
+      world.step(1 / 120, 2);
+      expect(world.readWeld!('probe', 'grip').attached).toBe(true);
+      const deactivated = world.setBodyState!('pool', 'stone', { active: false });
+      expect(deactivated.active).toBe(false);
+      expect(world.readWeld!('probe', 'grip').attached).toBe(false);
+      const fDeact = world.snapshotPoses();
+      expect(fDeact.bodyFlags![stoneIdx]).toBe(PHYSICS_BODY_FLAG_DISCONTINUOUS);
+      expect(world.snapshotPoses().bodyFlags![stoneIdx]).toBe(0);
+
+      // Reset restores initiallyActive state
+      world.setBodyState!('pool', 'stone', {
+        active: true,
+        pose: { positionMm: [10, 80, 10], orientation: IDENTITY_QUAT },
+      });
+      world.reset();
+      expect(world.readBodyState!('pool', 'stone').active).toBe(false);
+      expect(world.readBodyState!('pool', 'mover').active).toBe(true);
+      expect(world.snapshotPoses().bodyFlags![stoneIdx]).toBe(0);
+
+      // Handle isolation & validation via createInstancePhysicsBridge
+      const bridge = createInstancePhysicsBridge(world, 'pool', placements.get('pool')!);
+      expect(() => bridge.setBodyState!('base', { active: false })).toThrow(
+        /unknown-handle|no registered/i,
+      );
+      try {
+        bridge.setBodyState!('base', { active: false });
+      } catch (err) {
+        expect((err as { code?: string }).code).toBe('physics/unknown-handle');
+      }
+      try {
+        bridge.setBodyState!('stone', {
+          pose: { positionMm: [Number.NaN, 0, 0], orientation: IDENTITY_QUAT },
+        });
+      } catch (err) {
+        expect((err as { code?: string }).code).toBe('physics/invalid-body-state');
+      }
+      const otherBridge = createInstancePhysicsBridge(world, 'probe', placements.get('probe')!);
+      expect(() => otherBridge.readBodyState!('stone')).toThrow();
+    } finally {
+      world.dispose();
+    }
+  });
+
+  it('runs an end-to-end stone dispenser co-simulation spawning and dropping a stone onto a board', async () => {
+    const deviceIr = await compileDDL(`
+      device StonePool() {
+        pin out;
+      }
+    `);
+
+    const manifest: UnifiedDeviceManifest = {
+      publisher: 'test',
+      name: 'stone-pool',
+      version: '1.0.0',
+      engines: { mica: '^1.0.0' },
+      displayName: 'Stone Pool',
+      pins: { out: {} },
+      entries: { view3d: 'view3d.js' },
+      model: {
+        entry: 'model.js',
+        methods: {
+          spawn: {
+            params: {
+              type: 'object',
+              properties: { xMm: { type: 'number' }, zMm: { type: 'number' } },
+            },
+            returns: { type: 'boolean' },
+          },
+        },
+      },
+    };
+    const { registry, dependencies } = buildRegistry({
+      'test:stone-pool': {
+        manifest,
+        files: {
+          'model.js': `
+            export const model = ${JSON.stringify(deviceIr)};
+            export function create(ctx) {
+              return {
+                methods: {
+                  spawn({ xMm, zMm }) {
+                    const state = ctx.physics.setBodyState('stone0', {
+                      active: true,
+                      pose: { positionMm: [xMm, 60, zMm], orientation: [0, 0, 0, 1] },
+                      linearVelocityMmS: [0, 0, 0],
+                      angularVelocityRadS: [0, 0, 0],
+                    });
+                    return state.active;
+                  },
+                },
+                sync() {},
+                dispose() {},
+              };
+            }
+          `,
+          'view3d.js': `
+            export function create(ctx) {
+              ctx.addBody({ id: 'board', kind: 'fixed', pose: { positionMm: [0, 10, 0], orientation: [0, 0, 0, 1] } });
+              ctx.addCollider({ id: 'boardCol', body: 'board', shape: { type: 'box', halfExtentsMm: [150, 10, 150] } });
+              ctx.addBody({ id: 'stone0', kind: 'dynamic', pose: { positionMm: [0, 60, 0], orientation: [0, 0, 0, 1] }, massKg: 0.05, initiallyActive: false });
+              ctx.addCollider({ id: 'stone0Col', body: 'stone0', shape: { type: 'box', halfExtentsMm: [11, 5, 11] } });
+              return {};
+            }
+          `,
+        },
+      },
+    });
+
+    const STONE_POOL_ID = '66666666-6666-4666-8666-666666666661';
+    const sim = await createScene3DCoSimulation({
+      document: {
+        version: 2,
+        dependencies,
+        instances: [{ id: STONE_POOL_ID, device: 'test:stone-pool', pose: IDENTITY_POSE }],
+        mounts: [],
+        connections: [],
+        physics: {
+          ...DEFAULT_SCENE_3D_PHYSICS,
+          stepMs: 2,
+          substeps: 2,
+        },
+      },
+      registry,
+      loadModule: loadJs,
+      poseThrottleMs: Infinity,
+    });
+
+    try {
+      const stoneIdx = sim.bodyOrder.findIndex((b) => b.bodyId === 'stone0');
+      expect(stoneIdx).toBeGreaterThanOrEqual(0);
+
+      const initialFrame = sim.world.snapshotPoses();
+      expect(initialFrame.bodyFlags![stoneIdx]).toBe(0);
+
+      const frames: PhysicsWorldPoseFrame[] = [];
+      sim.onDidPoseFrame((f) => frames.push(f));
+
+      const ok = await sim.getModel(STONE_POOL_ID).methods['spawn']?.({ xMm: 30, zMm: -20 });
+      expect(ok).toBe(true);
+
+      const afterSpawn = sim.world.snapshotPoses();
+      expect(afterSpawn.bodyFlags![stoneIdx]).toBe(
+        PHYSICS_BODY_FLAG_VISIBLE | PHYSICS_BODY_FLAG_DISCONTINUOUS,
+      );
+      expect(afterSpawn.bodyPoses[stoneIdx * 7 + 0]).toBeCloseTo(30, 2);
+      expect(afterSpawn.bodyPoses[stoneIdx * 7 + 1]).toBeCloseTo(60, 2);
+      expect(afterSpawn.bodyPoses[stoneIdx * 7 + 2]).toBeCloseTo(-20, 2);
+
+      for (let i = 0; i < 150; i += 1) {
+        await sim.step(false);
+      }
+      const landed = sim.world.snapshotPoses();
+      expect(landed.bodyFlags![stoneIdx]).toBe(PHYSICS_BODY_FLAG_VISIBLE);
+      // Board top face at y = 20 mm, stone half-height = 5 mm -> settles near y = 25 mm
+      expect(landed.bodyPoses[stoneIdx * 7 + 0]).toBeCloseTo(30, 0);
+      expect(landed.bodyPoses[stoneIdx * 7 + 1]).toBeCloseTo(25, 0);
+      expect(landed.bodyPoses[stoneIdx * 7 + 2]).toBeCloseTo(-20, 0);
+    } finally {
+      await sim.dispose();
     }
   });
 });
