@@ -530,6 +530,51 @@ export class Tier0Interpreter {
       return;
     }
 
+    const applyFoldFlagWrites = (
+      nextVal: number,
+      step: number,
+      flagImm: number | undefined,
+      flagWrites: readonly { readonly flagIndex: number; readonly kind: string }[] | undefined,
+    ) => {
+      if (flagWrites === undefined || flagWrites.length === 0) return;
+      const next = nextVal | 0;
+      const prev = (next - step) | 0;
+      const imm = (flagImm ?? 0) | 0;
+      for (const fw of flagWrites) {
+        let fv: 0 | 1;
+        switch (fw.kind) {
+          case 'n':
+            fv = (next >>> 31) & 1 ? 1 : 0;
+            break;
+          case 'z':
+            fv = next === 0 ? 1 : 0;
+            break;
+          case 'sub_c_not_borrow':
+            fv = prev >>> 0 >= imm >>> 0 ? 1 : 0;
+            break;
+          case 'sub_borrow':
+            fv = prev >>> 0 < imm >>> 0 ? 1 : 0;
+            break;
+          case 'sub_ovf':
+            fv = (((prev ^ imm) & (prev ^ next)) >>> 31) & 1 ? 1 : 0;
+            break;
+          case 'add_carry':
+            fv = next >>> 0 < prev >>> 0 ? 1 : 0;
+            break;
+          case 'add_ovf':
+            fv = ((~(prev ^ imm) & (prev ^ next)) >>> 31) & 1 ? 1 : 0;
+            break;
+          case 'const0':
+            fv = 0;
+            break;
+          default:
+            fv = 1;
+            break;
+        }
+        views.u8[core.flags[fw.flagIndex]!.byteOffset] = fv;
+      }
+    };
+
     if (fold.kind === 'affine') {
       const reg = core.registers[fold.regIndex]!;
       const cur = (readRegU32(views, reg) & fold.mask) >>> 0;
@@ -538,6 +583,7 @@ export class Tier0Interpreter {
       if (k > 0) {
         const nextVal = (cur + Math.imul(k, fold.step)) & fold.mask;
         writeRegU32(views, reg, nextVal);
+        applyFoldFlagWrites(nextVal, fold.step, fold.flagImm, fold.flagWrites);
         if (fold.auxRegIndex >= 0) {
           const auxReg = core.registers[fold.auxRegIndex]!;
           const auxCur = readRegU32(views, auxReg) & fold.auxMask;
@@ -564,8 +610,10 @@ export class Tier0Interpreter {
           : readRegU32(views, core.registers[fold.valueRegIndex]!);
         const done = callbacks.memFill(fold.spaceIndex, ptr, fold.width, k, val);
         if (done > 0) {
+          const nextCnt = (curCnt + Math.imul(done, fold.cntStep)) & fold.cntMask;
           writeRegU32(views, ptrReg, (ptr + Math.imul(done, fold.ptrStep)) >>> 0);
-          writeRegU32(views, cntReg, (curCnt + Math.imul(done, fold.cntStep)) & fold.cntMask);
+          writeRegU32(views, cntReg, nextCnt);
+          applyFoldFlagWrites(nextCnt, fold.cntStep, fold.flagImm, fold.flagWrites);
           views.i32[(ccb + CCB_CYCLES_LEFT_OFF) >>> 2] = cyclesLeft - done * fold.loopCycles;
           views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3] =
             views.u64[(ccb + CCB_INSN_COUNT_OFF) >>> 3]! + BigInt(done * insnCount);

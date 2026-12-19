@@ -65,7 +65,7 @@ export const regForwardPass: CpuOptimizationPass = {
         valMask[r] = valMask[a]! & valMask[b]!;
       } else if (op === CpuOp.OR_I32 || op === CpuOp.XOR_I32) {
         valMask[r] = valMask[a]! | valMask[b]!;
-      } else if (isBoolProducingOp(op)) {
+      } else if (op !== CpuOp.READ_FLAG && isBoolProducingOp(op)) {
         valMask[r] = 1;
       } else if (op === CpuOp.LOAD) {
         const w = unpackMemWidth(c);

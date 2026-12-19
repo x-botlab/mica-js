@@ -7,6 +7,7 @@ import {
   CCB_INSN_COUNT_OFF,
   CCB_PC_OFF,
   CpuIrSessionBuilder,
+  CpuOp,
   CpuWasmArtifactCache,
   IR_STRIDE,
   TLB_ARENA_DELTA_OFF,
@@ -1297,4 +1298,219 @@ test('120-case seeded differential fuzzer: generalized affine & memcopy raw Tier
       { cyclesLeft: budget, cache },
     );
   }
+});
+
+function makeArmFlagsLayout() {
+  return computeCpuArenaLayout(
+    [
+      {
+        id: 'cm',
+        isaId: 'arm-loop-test',
+        codeSpace: 'bus',
+        endianness: 'little',
+        registers: [
+          { name: 'r0', type: 'u32', initial: 0 },
+          { name: 'r2', type: 'u32', initial: 0 },
+          { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+        ],
+        flags: [
+          { name: 'n', initial: 0 },
+          { name: 'z', initial: 0 },
+          { name: 'c', initial: 0 },
+          { name: 'v', initial: 0 },
+        ],
+      },
+    ],
+    [
+      {
+        name: 'bus',
+        addressBits: 32,
+        pageBits: 12,
+        staticRanges: [
+          {
+            base: 0,
+            size: 0x1000,
+            memory: 'flash',
+            offset: 0,
+            writable: false,
+            executable: true,
+          },
+        ],
+      },
+    ],
+    [{ name: 'flash', size: 0x1000 }],
+    [],
+  );
+}
+
+test('ARM flag-updating countdown loops (SUBS/ADDS + BNE) fold with exact NZCV parity', () => {
+  const layout = makeArmFlagsLayout();
+  const cache = new CpuWasmArtifactCache();
+
+  // Exact ARM Thumb SUBS r2, #imm; BNE loop sequence (no constI32(0) in scope!)
+  const buildSubsBne = (imm) =>
+    buildSingleLoop(layout, (pc, _b, _base, ir) => {
+      const left = ir.readReg('r2');
+      const right = ir.constI32(imm);
+      const diff = ir.subI32(left, right);
+      const borrow = ir.usubBorrowI32(left, right);
+      const carry = ir.eqzI32(borrow);
+      const ovf = ir.ssubOverflowI32(left, right);
+      ir.writeFlag('n', ir.shrUI32(diff, ir.constI32(31)));
+      ir.writeFlag('z', ir.eqzI32(diff));
+      ir.writeFlag('c', carry);
+      ir.writeFlag('v', ovf);
+      ir.writeReg('r2', diff);
+      ir.condBranch(ir.eqzI32(ir.readFlag('z')), pc, pc + 4);
+      return { size: 4, cycles: 2 };
+    });
+
+  const { raw: rSub1, opt: oSub1 } = buildSubsBne(1);
+  assert.equal(oSub1.loopFold?.kind, 'affine');
+  assert.equal(oSub1.loopFold.step, -1);
+  assert.equal(oSub1.loopFold.limit, 0);
+  assert.equal(oSub1.loopFold.condOp, 'ne');
+  assert.equal(oSub1.loopFold.flagOp, 'sub');
+  assert.equal(oSub1.loopFold.flagImm, 1);
+  assert.equal(oSub1.loopFold.flagWrites?.length, 4);
+
+  // Full exit, mid-loop budget exit, wrapping past 0 (C=0, N=1), and signed underflow (V=1)
+  for (const { initR2, cyclesLeft } of [
+    { initR2: 256, cyclesLeft: 2000 },
+    { initR2: 256, cyclesLeft: 22 },
+    { initR2: 256, cyclesLeft: 511 },
+    { initR2: 1, cyclesLeft: 10 },
+    { initR2: 2, cyclesLeft: 10 },
+    { initR2: 0, cyclesLeft: 10 },
+    { initR2: 0x8000_0002, cyclesLeft: 6 },
+    { initR2: 0x8000_0001, cyclesLeft: 4 },
+  ]) {
+    runThreeWayParity(
+      layout,
+      rSub1,
+      oSub1,
+      (views) => {
+        setReg(layout, views, 'r2', initR2);
+      },
+      { cyclesLeft, cache },
+    );
+  }
+
+  // Multi-step SUBS r2, #3 (tests borrow boundary when prev < 3)
+  const { raw: rSub3, opt: oSub3 } = buildSubsBne(3);
+  assert.equal(oSub3.loopFold?.kind, 'affine');
+  assert.equal(oSub3.loopFold.flagImm, 3);
+  for (const { initR2, cyclesLeft } of [
+    { initR2: 30, cyclesLeft: 100 },
+    { initR2: 2, cyclesLeft: 8 },
+    { initR2: 0x8000_0002, cyclesLeft: 6 },
+  ]) {
+    runThreeWayParity(
+      layout,
+      rSub3,
+      oSub3,
+      (views) => {
+        setReg(layout, views, 'r2', initR2);
+      },
+      { cyclesLeft, cache },
+    );
+  }
+
+  // ADDS r2, #1; BNE (counts up wrapping through 0x7FFF_FFFF -> 0x8000_0000 and 0xFFFF_FFFF -> 0)
+  const { raw: rAdd1, opt: oAdd1 } = buildSingleLoop(layout, (pc, _b, _base, ir) => {
+    const left = ir.readReg('r2');
+    const right = ir.constI32(1);
+    const sum = ir.addI32(left, right);
+    const carry = ir.uaddCarryI32(left, right);
+    const ovf = ir.saddOverflowI32(left, right);
+    ir.writeFlag('n', ir.shrUI32(sum, ir.constI32(31)));
+    ir.writeFlag('z', ir.eqzI32(sum));
+    ir.writeFlag('c', carry);
+    ir.writeFlag('v', ovf);
+    ir.writeReg('r2', sum);
+    ir.condBranch(ir.eqzI32(ir.readFlag('z')), pc, pc + 4);
+    return { size: 4, cycles: 2 };
+  });
+  assert.equal(oAdd1.loopFold?.kind, 'affine');
+  assert.equal(oAdd1.loopFold.flagOp, 'add');
+  for (const { initR2, cyclesLeft } of [
+    { initR2: 0xffff_fff8, cyclesLeft: 100 },
+    { initR2: 0x7fff_fffd, cyclesLeft: 10 },
+    { initR2: 0xffff_fffe, cyclesLeft: 4 },
+  ]) {
+    runThreeWayParity(
+      layout,
+      rAdd1,
+      oAdd1,
+      (views) => {
+        setReg(layout, views, 'r2', initR2);
+      },
+      { cyclesLeft, cache },
+    );
+  }
+
+  // Bailout: unrecognized WRITE_FLAG must reject loop fold
+  const { opt: oBadFlag } = buildSingleLoop(layout, (pc, _b, _base, ir) => {
+    const left = ir.readReg('r2');
+    const diff = ir.subI32(left, ir.constI32(1));
+    ir.writeFlag('c', ir.eqzI32(ir.readReg('r0')));
+    ir.writeReg('r2', diff);
+    ir.condBranch(ir.neI32(diff, ir.constI32(0)), pc, pc + 4);
+    return { size: 4, cycles: 2 };
+  });
+  assert.equal(oBadFlag.loopFold, undefined);
+});
+
+test('constPeepholePass normalizes EqzI32(EqzI32(x)) for bool and arbitrary i32 with const 0', () => {
+  const layout = makeArmFlagsLayout();
+  const builder = new CpuIrSessionBuilder();
+
+  // Case 1: EqzI32(EqzI32(readFlag('z'))) -> alias to readFlag('z')
+  const rawBool = buildCpuBlock(builder, {
+    layout,
+    coreIndex: 0,
+    entryPc: 0,
+    code: new Uint8Array(64),
+    codeBase: 0,
+    codeLimit: 4,
+    decodeInstruction: (pc, _b, _base, ir) => {
+      const z = ir.readFlag('z');
+      ir.writeReg('r0', ir.eqzI32(ir.eqzI32(z)));
+      ir.fallthrough(pc + 4);
+      return { size: 4, cycles: 1 };
+    },
+  });
+  const optBool = optimizeCpuBlock(layout, rawBool, { verify: true, verifyBlock: verifyCpuBlock });
+  let eqzCount = 0;
+  for (let i = 0; i < optBool.opCount; i++) {
+    if (optBool.tape[i * IR_STRIDE] === CpuOp.EQZ_I32) eqzCount++;
+  }
+  assert.equal(eqzCount, 0);
+
+  // Case 2: EqzI32(EqzI32(r2)) with const 0 in scope -> NE_I32(r2, 0)
+  const rawI32 = buildCpuBlock(builder, {
+    layout,
+    coreIndex: 0,
+    entryPc: 0,
+    code: new Uint8Array(64),
+    codeBase: 0,
+    codeLimit: 4,
+    decodeInstruction: (pc, _b, _base, ir) => {
+      const zero = ir.constI32(0);
+      const r2 = ir.readReg('r2');
+      const nz = ir.eqzI32(ir.eqzI32(r2));
+      ir.writeReg('r0', ir.addI32(nz, zero));
+      ir.fallthrough(pc + 4);
+      return { size: 4, cycles: 1 };
+    },
+  });
+  const optI32 = optimizeCpuBlock(layout, rawI32, { verify: true, verifyBlock: verifyCpuBlock });
+  let foundNe = false;
+  for (let i = 0; i < optI32.opCount; i++) {
+    if (optI32.tape[i * IR_STRIDE] === CpuOp.EQZ_I32) {
+      assert.fail('Expected double EQZ_I32 to be rewritten to NE_I32');
+    }
+    if (optI32.tape[i * IR_STRIDE] === CpuOp.NE_I32) foundNe = true;
+  }
+  assert.equal(foundNe, true);
 });

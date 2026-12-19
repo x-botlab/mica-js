@@ -533,7 +533,28 @@ export const constPeepholePass: CpuOptimizationPass = {
               continue;
             }
             knownMask[r] = knownMask[a]! & 0xffff;
-          } else if (op === CpuOp.EQZ_I32 || op === CpuOp.PARITY8) {
+          } else if (op === CpuOp.EQZ_I32) {
+            const innerIdx = defOp[a]!;
+            if (innerIdx >= 0 && tape[innerIdx * IR_STRIDE] === CpuOp.EQZ_I32) {
+              const innerX = tape[innerIdx * IR_STRIDE + 2]!;
+              if (isBool[innerX]) {
+                setAlias(base, r, innerX);
+                continue;
+              }
+              const zeroId = constValByImm.get(0);
+              if (zeroId !== undefined) {
+                tape[base] = CpuOp.NE_I32;
+                tape[base + 2] = innerX;
+                tape[base + 3] = zeroId;
+                knownMask[r] = 1;
+                isBool[r] = 1;
+                changed = true;
+                continue;
+              }
+            }
+            knownMask[r] = 1;
+            isBool[r] = 1;
+          } else if (op === CpuOp.PARITY8) {
             knownMask[r] = 1;
             isBool[r] = 1;
           } else if (op === CpuOp.CLZ_I32 || op === CpuOp.CTZ_I32 || op === CpuOp.POPCNT_I32) {
