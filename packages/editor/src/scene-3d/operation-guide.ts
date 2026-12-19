@@ -10,7 +10,7 @@ export const sceneGuideChapters = [
       { label: '环绕场景', action: '按住右键拖动', touch: '单指在空白处拖动' },
       { label: '平移视角', action: '按住中键拖动', touch: '双指同向拖动' },
       { label: '缩放', action: '滚动滚轮', touch: '双指捏合或张开' },
-      { label: '切换视角', action: '点右下角的视角按钮在“3D 透视”与“2D 俯视”间切换' },
+      { label: '切换视角', action: '点右下角的视角按钮在“3D 透视”与“俯视”间切换' },
       { label: '查看全景', action: '点“适应”让场景回到画面内' },
       { label: '跟随器件', action: '选中器件后点“跟随”，再点一次退出' },
       { label: '操作指南', action: '`?` 打开，`Esc` 关闭', touch: '点右下角的问号' },

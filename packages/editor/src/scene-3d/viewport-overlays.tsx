@@ -341,8 +341,8 @@ export function Scene3DBottomBars({
           aria-label={cameraView === 'top' ? '俯视视图' : '透视视图'}
           title={
             cameraView === 'top'
-              ? '当前：2D 俯视（点击切换为 3D 透视）'
-              : '当前：3D 透视（点击切换为 2D 俯视）'
+              ? '当前：俯视（点击切换为 3D 透视）'
+              : '当前：3D 透视（点击切换为俯视）'
           }
           onClick={() => onSetView(cameraView === 'top' ? 'perspective' : 'top')}
         >

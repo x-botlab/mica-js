@@ -1898,7 +1898,7 @@ describe('Scene3DWorkbench regression suite', () => {
 
     // Updating editor state notifies onDidChangeContent and persists in save(), without re-running access checks
     const nextEditor: Scene3DEditorState = {
-      camera: { mode: 'top', targetMm: [10, 0, 20], orthoHeightMm: 260, follow: false },
+      camera: { mode: 'top', targetMm: [10, 0, 20], positionMm: [10, 260, 20], follow: false },
       screens: [
         {
           instance: CHASSIS_ID,

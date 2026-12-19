@@ -812,12 +812,27 @@ describe('module scene document', () => {
         camera: {
           mode: 'top',
           targetMm: [0, 0, 0],
-          orthoHeightMm: 320,
-          positionMm: [100, 50, 100],
+          positionMm: [0, 320, 0],
         },
       },
     });
     expect(topDoc).toMatchObject({ ok: true, diagnostics: [] });
+
+    const legacyTopDoc = openScene3D({
+      ...empty,
+      editor: {
+        camera: {
+          mode: 'top',
+          targetMm: [0, 0, 0],
+          orthoHeightMm: 320,
+        },
+      },
+    });
+    expect(legacyTopDoc).toMatchObject({ ok: true, diagnostics: [] });
+    expect(documentOf(legacyTopDoc).editor?.camera).toEqual({
+      mode: 'top',
+      targetMm: [0, 0, 0],
+    });
 
     expect(
       openScene3D({
@@ -857,12 +872,12 @@ describe('module scene document', () => {
       openScene3D({
         ...empty,
         editor: {
-          camera: { mode: 'top', targetMm: [0, 0, 0] },
+          camera: { mode: 'perspective', targetMm: [0, 0, 0] },
         },
       }),
     ).toMatchObject({
       ok: false,
-      diagnostics: [{ code: 'schema/missing-field', pointer: '/editor/camera/orthoHeightMm' }],
+      diagnostics: [{ code: 'schema/missing-field', pointer: '/editor/camera/positionMm' }],
     });
   });
 
@@ -933,7 +948,7 @@ describe('module scene document', () => {
       template: {
         ...empty,
         editor: {
-          camera: { mode: 'top', targetMm: [999, 0, 999], orthoHeightMm: 500 },
+          camera: { mode: 'top', targetMm: [999, 0, 999], positionMm: [999, 500, 999] },
           debugLayers: { colliders: false },
         },
       },
@@ -962,7 +977,7 @@ describe('module scene document', () => {
         camera: {
           mode: 'top',
           targetMm: [0, 0, 0],
-          orthoHeightMm: 320,
+          positionMm: [0, 320, 0],
           futureCam: true,
         },
         debugLayers: { contacts: false, nope: true },
@@ -976,7 +991,7 @@ describe('module scene document', () => {
     expect('futureWire' in opened.document.connections[0]!).toBe(false);
     expect('futureEndpoint' in opened.document.connections[0]!.from).toBe(false);
     expect(opened.document.editor).toEqual({
-      camera: { mode: 'top', targetMm: [0, 0, 0], orthoHeightMm: 320 },
+      camera: { mode: 'top', targetMm: [0, 0, 0], positionMm: [0, 320, 0] },
       debugLayers: { contacts: false },
     });
   });

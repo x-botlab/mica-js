@@ -7,7 +7,7 @@ Mica 可视化编辑与仿真工作台包。**推荐主入口为 `@mica-js/edito
 ## 3D 工作台（`@mica-js/editor/scene-3d`）
 
 - **内置与可插拔后端**：未指定 `backend` 时自动按场景文档选择内置沙箱电气运行器或懒加载 `@mica-js/physics-mujoco`；传入 `options.backend`（`Scene3DBackend`）即可切换至外部原生后端。
-- **场景与导线编辑**：支持 3D 透视 / 2D 正交俯视切换、位姿与挂载编辑、正交手动/自动布线、多选及子树复制/粘贴与完整 Undo/Redo。
+- **场景与导线编辑**：支持 3D 透视 / 俯视切换、位姿与挂载编辑、正交手动/自动布线、多选及子树复制/粘贴与完整 Undo/Redo。
 - **器件级调试**：通过 `workbench.debug` 对接 `IWorkbenchDebugService`，支持断点、单步指令、寄存器与内存查看及器件级复位。
 - **宿主扩展与封面导出**：支持自定义容器、视图、工具栏与命令贡献点，并提供无界面静态封面导出 `renderScene3DCover`。
 

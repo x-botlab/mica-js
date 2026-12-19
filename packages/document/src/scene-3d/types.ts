@@ -237,12 +237,10 @@ export interface Scene3DEditorCamera {
   readonly targetMm: readonly [x: number, y: number, z: number];
   /**
    * World camera position in mm.
-   * Required when `mode === 'perspective'`; optionally retained in `mode === 'top'` so switching back
-   * to perspective restores the prior 3D view direction.
+   * Required when `mode === 'perspective'`. In `mode === 'top'` the camera looks straight down at
+   * `targetMm` and its distance to the target determines the zoom; omitted uses the default distance.
    */
   readonly positionMm?: readonly [x: number, y: number, z: number];
-  /** Visible orthographic world height in mm (`(top - bottom) / zoom`). Required when `mode === 'top'`. */
-  readonly orthoHeightMm?: number;
   readonly follow?: boolean;
 }
 
