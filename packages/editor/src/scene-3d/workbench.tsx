@@ -126,7 +126,7 @@ import { FramePicker } from './frame-picker';
 import { ObjectTree } from './object-tree';
 import { ScenePathPanel } from './path-panel';
 import { ScenePhysicsPanel } from './physics-panel';
-import type { PlacementKind } from './placement';
+import type { PlacementPreview } from './placement';
 import { InspectorGroup, PoseFields, PropertyField } from './property-fields';
 import { Scene3DToolbar, type RunTool } from './toolbar';
 import { SceneDebugPanel } from './debug-panel';
@@ -1880,8 +1880,7 @@ function Workbench({
         readonly anchor: string;
       }
   >();
-  const [placementTarget, setPlacementTarget] = useState<Scene3DMount['parent']>();
-  const [placementKind, setPlacementKind] = useState<PlacementKind>();
+  const [placementPreview, setPlacementPreview] = useState<PlacementPreview>();
   const [moveSnap, setMoveSnap] = useState(false);
   const [snapStatus, setSnapStatus] = useState<Scene3DSnapStatus>();
   const [pendingWire, setPendingWire] = useState<Scene3DContactEndpoint>();
@@ -2424,8 +2423,8 @@ function Workbench({
             handlers.current.transform(id, pose, commit, mountCommit),
           endTransform: () => setDraftPose(undefined),
           snapStatus: setSnapStatus,
-          preview: setPlacementKind,
-          place: (pose) => handlers.current.place(pose),
+          preview: (preview) => setPlacementPreview(preview),
+          place: (pose, parent) => handlers.current.place(pose, parent),
           wire: (endpoint, waypoints) => handlers.current.wire(endpoint, waypoints),
           selectWire: (id) => handlers.current.selectWire(id),
           addWaypoint: (id, positionMm, index) =>
@@ -2628,18 +2627,17 @@ function Workbench({
     if (!active) setSnapStatus(undefined);
   }, [disabled, tool, placing, moveSnap]);
   useLayoutEffect(() => {
-    viewport.current?.setPlacement(placing?.preview, placementTarget, placing?.anchor);
+    viewport.current?.setPlacement(placing?.preview, placing?.anchor);
     if (placement !== undefined && placing === undefined) {
       setPlacement(undefined);
-      setPlacementTarget(undefined);
-      setPlacementKind(undefined);
+      setPlacementPreview(undefined);
       try {
         controls.releasePreview();
       } catch (cause) {
         reportRef.current(cause);
       }
     }
-  }, [controls, placing, placement, placementTarget]);
+  }, [controls, placing, placement]);
 
   const mounted = document.mounts.find(({ child }) => child === activeId);
   const pose = activeId === undefined ? IDENTITY_POSE : (draftPose ?? getPose(document, activeId));
@@ -3007,7 +3005,6 @@ function Workbench({
       mounts: [],
       connections: [],
     });
-    setPlacementTarget(activeId === undefined ? undefined : { instance: activeId });
     setPlacement({ kind: 'device', id, lock, base: document, preview, anchor: id });
     return id;
   }
@@ -3027,15 +3024,13 @@ function Workbench({
       throw new Error('预置模板只能有一个根器件');
     const preview = await controls.loadPreview(template.document);
     const anchor = template.document.instances[rootIndex]!.id;
-    setPlacementTarget(activeId === undefined ? undefined : { instance: activeId });
     setPlacement({ kind: 'template', template, rootIndex, base: document, preview, anchor });
     return [anchor];
   }
 
   function cancelPlacement() {
     setPlacement(undefined);
-    setPlacementTarget(undefined);
-    setPlacementKind(undefined);
+    setPlacementPreview(undefined);
     try {
       controls.releasePreview();
     } catch (cause) {
@@ -3043,7 +3038,7 @@ function Workbench({
     }
   }
 
-  function place(pose: Scene3DPose) {
+  function place(pose: Scene3DPose, parent?: Scene3DMount['parent']) {
     if (placing === undefined || disabled) return;
     action(async () => {
       if (placing.kind === 'device') {
@@ -3054,7 +3049,7 @@ function Workbench({
           dependencies: { ...document.dependencies, [device]: { version, integrity } },
           instances: [...document.instances, { id, device, pose }],
         };
-        await session.replaceDocument(changeMount(candidate, id, pose, placementTarget));
+        await session.replaceDocument(changeMount(candidate, id, pose, parent));
         cancelPlacement();
         select(id);
         return;
@@ -3071,14 +3066,14 @@ function Workbench({
       const root = added[placing.rootIndex];
       if (root === undefined) throw new Error('预置模板缺少根器件');
       const candidate =
-        placementTarget === undefined
+        parent === undefined
           ? {
               ...result.document,
               instances: result.document.instances.map((instance) =>
                 instance.id === root.id ? { ...instance, pose } : instance,
               ),
             }
-          : changeMount(result.document, root.id, pose, placementTarget);
+          : changeMount(result.document, root.id, pose, parent);
       await session.replaceDocument(candidate);
       cancelPlacement();
       select(root.id);
@@ -3743,14 +3738,8 @@ function Workbench({
           {placing !== undefined && (
             <Scene3DPlacementBanner
               title={placing.kind === 'device' ? placing.lock.id : placing.template.title}
-              document={document}
-              scene={scene}
               label={label}
-              target={placementTarget}
-              kind={placementKind}
-              busy={busy}
-              onSelectTarget={setPlacementTarget}
-              onCancel={cancelPlacement}
+              preview={placementPreview}
             />
           )}
           <Scene3DSnapHintPill

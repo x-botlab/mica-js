@@ -63,7 +63,14 @@ import {
 } from './render-scene';
 import { poseInFrame } from './editing';
 import { beginWrenchGesture, stepKnobDetent, stepKnobDrag } from './controls';
-import { findPlacement, type PlacementKind } from './placement';
+import {
+  findPlacement,
+  findSnapPlacement,
+  preparePlacementSnap,
+  type PlacementPreview,
+  type PlacementResult,
+  type PlacementSnapContext,
+} from './placement';
 import {
   buildSurfaceSnapTargets,
   computeInstanceLocalBox,
@@ -138,8 +145,8 @@ export function createViewport(
     ): void;
     endTransform(): void;
     snapStatus?(status: Scene3DSnapStatus | undefined): void;
-    preview(kind: PlacementKind | undefined): void;
-    place(pose: Scene3DPose): void;
+    preview(preview: PlacementPreview | undefined): void;
+    place(pose: Scene3DPose, parent?: Scene3DMount['parent']): void;
     wire(endpoint: Scene3DContactEndpoint, waypoints?: readonly Scene3DWaypointPoint[]): void;
     selectWire(id: string | undefined): void;
     addWaypoint(id: string, positionMm: Scene3DWaypointPoint, index: number): void;
@@ -395,8 +402,10 @@ export function createViewport(
       }
     | undefined;
   let ghost: RenderScene | undefined;
-  let target: Scene3DMount['parent'] | undefined;
   let placementAnchor: string | undefined;
+  let placementSnap:
+    { readonly scene: RenderScene; readonly context: PlacementSnapContext } | undefined;
+  let lastPlacementPreviewKey = '';
   let overlay: DebugOverlay | undefined;
   let debugLayers: DebugOverlayLayers = {};
   let lastPhysicsDebug:
@@ -988,19 +997,33 @@ export function createViewport(
     }
   }
 
-  function setPlacement(next?: RenderScene, parent?: Scene3DMount['parent'], anchor?: string) {
+  function emitPlacementPreview(preview: PlacementPreview | undefined) {
+    const key =
+      preview === undefined
+        ? ''
+        : `${preview.kind}|${preview.targetInstanceId ?? ''}|${preview.targetBodyId ?? ''}|${preview.autoMount}|${preview.isFloor}`;
+    if (key === lastPlacementPreviewKey) return;
+    lastPlacementPreviewKey = key;
+    actions.preview(preview);
+  }
+  function setPlacement(next?: RenderScene, anchor?: string) {
     if (ghost !== next) {
       ghost?.root.removeFromParent();
       ghost = next;
       freePlacement = false;
+      placementSnap = undefined;
+      lastPlacementPreviewKey = '';
+      actions.preview(undefined);
       if (next !== undefined) {
         next.root.visible = false;
         scene.add(next.root);
         canvas.focus({ preventScroll: true });
       }
       attachHandles();
+    } else if (placementAnchor !== anchor) {
+      placementSnap = undefined;
+      lastPlacementPreviewKey = '';
     }
-    target = parent;
     placementAnchor = anchor;
     canvas.style.cursor = ghost === undefined ? '' : 'crosshair';
     invalidate();
@@ -1125,23 +1148,48 @@ export function createViewport(
     actions.hover(endpoint, 0, 0);
   }
 
-  function updatePlacement() {
-    if (ghost === undefined || displayed === undefined) return;
-    const hit =
-      pointer === undefined
+  function updatePlacement():
+    | { readonly pose: Scene3DPose; readonly parent: Scene3DMount['parent'] | undefined }
+    | undefined {
+    if (ghost === undefined || displayed === undefined) return undefined;
+    let result: PlacementResult | undefined;
+    if (pointer !== undefined) {
+      if (!freePlacement) {
+        if (placementSnap === undefined || placementSnap.scene !== displayed) {
+          placementSnap = {
+            scene: displayed,
+            context: preparePlacementSnap(displayed, ghost, placementAnchor ?? ''),
+          };
+        }
+        pointRay(pointer);
+        result = findSnapPlacement(
+          displayed,
+          ghost,
+          placementAnchor ?? '',
+          placementSnap.context,
+          picks,
+          floorY,
+        );
+      } else {
+        result = findPlacement(displayed, pointRay(pointer), undefined, true, floorY);
+      }
+    }
+    ghost.root.visible = result !== undefined;
+    if (result !== undefined) {
+      applyPose(ghost.instance(placementAnchor ?? '') ?? ghost.root, result.worldPose);
+    }
+    emitPlacementPreview(
+      result === undefined
         ? undefined
-        : findPlacement(
-            displayed,
-            pointRay(pointer),
-            target,
-            view === 'top' && target === undefined ? true : freePlacement,
-            floorY,
-          );
-    ghost.root.visible = hit !== undefined;
-    if (hit !== undefined)
-      applyPose(ghost.instance(placementAnchor ?? '') ?? ghost.root, hit.worldPose);
-    actions.preview(hit?.kind);
-    return hit?.pose;
+        : {
+            kind: result.kind,
+            targetInstanceId: result.targetInstanceId,
+            targetBodyId: result.targetBodyId,
+            autoMount: result.autoMount,
+            isFloor: result.isFloor,
+          },
+    );
+    return result === undefined ? undefined : { pose: result.pose, parent: result.parent };
   }
   function setSelection(
     ids: string | readonly string[] | undefined,
@@ -2045,8 +2093,8 @@ export function createViewport(
     if (ghost !== undefined) {
       pointer = point;
       freePlacement = event.altKey;
-      const pose = updatePlacement();
-      if (pose !== undefined) actions.place(pose);
+      const result = updatePlacement();
+      if (result !== undefined) actions.place(result.pose, result.parent);
       invalidate();
       return;
     }

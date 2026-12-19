@@ -35,10 +35,11 @@ export const sceneGuideChapters = [
     title: '放置器件与模板',
     icon: 'add',
     rows: [
-      { label: '放置目标', action: '选择世界或要挂载的器件坐标系' },
+      { label: '放置位置', action: '默认世界坐标系，移到器件表面自动贴合' },
+      { label: '自动挂载', action: '固定基座器件贴合器件表面后自动挂载' },
       { label: '确认位置', action: '移动鼠标预览，单击确认', touch: '轻点视口中的目标位置' },
       { label: '自由放置', action: '按住 `Alt` 暂时跳过吸附', touch: null },
-      { label: '取消放置', action: '`Esc` 或点“取消”', touch: '点“取消”' },
+      { label: '取消放置', action: '`Esc` 取消', touch: null },
     ],
   },
   {

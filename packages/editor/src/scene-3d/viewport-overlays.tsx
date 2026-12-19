@@ -1,15 +1,12 @@
 import type {
   Scene3DConnection,
   Scene3DContactEndpoint,
-  Scene3DDocument,
-  Scene3DMount,
   Scene3DPathKind,
 } from '@mica-js/document/scene-3d';
 import type { DebugStopEvent } from '@mica-js/sdk/fused';
 import type { View3DContact } from '@mica-js/sdk/view3d';
 import { Icon } from '../workbench/parts/activity-bar';
-import { FramePicker } from './frame-picker';
-import type { PlacementKind } from './placement';
+import type { PlacementPreview } from './placement';
 import type { RenderScene } from './render-scene';
 import type { Scene3DElectricalPinState } from './types';
 import type { Scene3DCamera, Scene3DControlHover, Scene3DSnapStatus } from './viewport';
@@ -37,48 +34,27 @@ export function formatPinVoltage(sample: Scene3DElectricalPinState | undefined):
 
 export function Scene3DPlacementBanner({
   title,
-  document,
-  scene,
   label,
-  target,
-  kind,
-  busy,
-  onSelectTarget,
-  onCancel,
+  preview,
 }: {
   readonly title: string;
-  readonly document: Scene3DDocument;
-  readonly scene: RenderScene;
   readonly label: (id: string) => string;
-  readonly target: Scene3DMount['parent'] | undefined;
-  readonly kind: PlacementKind | undefined;
-  readonly busy: boolean;
-  readonly onSelectTarget: (target: Scene3DMount['parent'] | undefined) => void;
-  readonly onCancel: () => void;
+  readonly preview: PlacementPreview | undefined;
 }) {
+  let statusText = '';
+  if (preview !== undefined) {
+    if (preview.isFloor) {
+      statusText = '世界地面';
+    } else if (preview.targetInstanceId !== undefined) {
+      const targetLabel = label(preview.targetInstanceId);
+      statusText = preview.autoMount ? `挂载到 ${targetLabel}` : `仅贴合位姿 · ${targetLabel}`;
+    }
+  }
   return (
     <div className="mica-scene3d-placement" aria-label="器件放置">
       <strong>{title}</strong>
-      <FramePicker
-        title="放置目标"
-        rootLabel="世界"
-        document={document}
-        scene={scene}
-        label={label}
-        value={target}
-        disabled={busy}
-        onSelect={onSelectTarget}
-      />
-      <button type="button" disabled={busy} onClick={onCancel}>
-        取消
-      </button>
-      <span role="status">
-        <span className="mica-scene3d-key-hint">
-          {kind === 'snap' ? '已对齐吸附面' : kind === 'free' ? '自由放置' : '移动光标预览'}
-          {' · 点击视口确认 · Alt 自由放置 · Esc 取消'}
-        </span>
-        <span className="mica-scene3d-touch-hint">选择放置目标后，轻点视口确认</span>
-      </span>
+      {statusText !== '' && <span role="status">{statusText}</span>}
+      <span className="mica-scene3d-placement-hint">点击放置 · Esc 取消</span>
     </div>
   );
 }
