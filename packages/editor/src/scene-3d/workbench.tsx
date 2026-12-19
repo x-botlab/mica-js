@@ -1841,7 +1841,6 @@ function Workbench({
   const [selection, setSelection] = useState<readonly string[]>(() => []);
   const [tool, setTool] = useState<Scene3DTool>('select');
   const [runTool, setRunTool] = useState<RunTool>('select');
-  const [livePinsExpanded, setLivePinsExpanded] = useState(false);
   const [electricalSnapshot, setElectricalSnapshot] = useState<Scene3DElectricalSnapshot>();
   const [livePose, setLivePose] = useState<Scene3DPose>();
   const [haltedInstances, setHaltedInstances] = useState<ReadonlyMap<string, DebugStopEvent>>(
@@ -2549,8 +2548,7 @@ function Workbench({
   const disabled = busy || running || readOnly;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
-  const wantsElectricalTelemetry =
-    running && (runTool === 'probe' || (activeId !== undefined && livePinsExpanded));
+  const wantsElectricalTelemetry = running && runTool === 'probe';
   useEffect(() => {
     controls.setElectricalProbe(wantsElectricalTelemetry);
     return () => controls.setElectricalProbe(false);
@@ -4319,50 +4317,6 @@ function Workbench({
                                   )}
                                 </InspectorGroup>
                               )}
-                            {running && hasElectricalProbe && (
-                              <fieldset>
-                                <button
-                                  type="button"
-                                  className="mica-scene3d-pin-toggle"
-                                  aria-expanded={livePinsExpanded}
-                                  onClick={() => setLivePinsExpanded((prev) => !prev)}
-                                >
-                                  <span>实时引脚电平</span>
-                                  <span>{livePinsExpanded ? '▾' : '▸'}</span>
-                                </button>
-                                {livePinsExpanded && (
-                                  <div className="mica-scene3d-pin-table">
-                                    {(() => {
-                                      const instPins = (electricalSnapshot?.pins ?? []).filter(
-                                        (p) => p.instanceId === activeId,
-                                      );
-                                      if (instPins.length === 0) {
-                                        return (
-                                          <span className="mica-scene3d-inspector-hint">
-                                            正在读取或无电气引脚…
-                                          </span>
-                                        );
-                                      }
-                                      const faulted = faultInstanceIds.has(activeId);
-                                      return instPins.map((pin) => (
-                                        <div
-                                          key={pin.pin}
-                                          className={`mica-scene3d-pin-row${faulted ? ' is-fault' : ''}`}
-                                        >
-                                          <span>{pin.pin}</span>
-                                          <span>
-                                            {pin.status === 'floating' || pin.voltage === null
-                                              ? 'Z'
-                                              : `${pin.voltage.toFixed(2)}V`}
-                                          </span>
-                                          <span>{pin.level.toUpperCase()}</span>
-                                        </div>
-                                      ));
-                                    })()}
-                                  </div>
-                                )}
-                              </fieldset>
-                            )}
                             {!running && (
                               <div className="mica-scene3d-actions">
                                 <button

@@ -501,39 +501,6 @@
   color: #f59e0b !important;
   font-weight: 600;
 }
-.mica-scene3d-pin-toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  padding: 4px 0;
-  border: 0;
-  background: transparent;
-  color: var(--mica-text);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-}
-.mica-scene3d-pin-table {
-  display: grid;
-  gap: 3px;
-  margin-top: 6px;
-  font-size: 11px;
-}
-.mica-scene3d-pin-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: 8px;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: var(--mica-bg);
-  border: 1px solid var(--mica-border);
-}
-.mica-scene3d-pin-row.is-fault {
-  border-color: #ff4d6d;
-  color: #ffb3c1;
-}
 .mica-scene3d-panel-content {
   padding: 10px;
 }
@@ -611,6 +578,46 @@
 .mica-scene3d-device-row > input[type='checkbox'] {
   justify-self: start;
   margin: 0;
+}
+.mica-scene3d .mica-wb-property.mica-wb-resource-field {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0;
+}
+.mica-scene3d .mica-wb-property.mica-wb-resource-field > label {
+  margin: 0;
+  color: var(--mica-muted);
+  overflow-wrap: anywhere;
+}
+.mica-scene3d .mica-wb-resource-field .mica-wb-property-control {
+  min-width: 0;
+}
+.mica-scene3d .mica-wb-resource-field .mica-wb-resource-preview {
+  width: 20px;
+  height: 20px;
+}
+.mica-scene3d .mica-wb-resource-control:has(> .mica-wb-resource-summary) {
+  height: 28px;
+  padding-inline: 8px 2px;
+  border: 1px solid var(--mica-border);
+  border-radius: 4px;
+  background: var(--mica-bg);
+  transition: border-color 120ms ease;
+}
+.mica-scene3d .mica-wb-resource-control:has(> .mica-wb-resource-summary):hover {
+  border-color: var(--mica-muted);
+}
+.mica-scene3d .mica-wb-resource-control:has(> .mica-wb-resource-summary):focus-within {
+  border-color: var(--mica-focus);
+}
+.mica-scene3d .mica-wb-resource-control:has(> .mica-wb-resource-summary) > button {
+  width: 24px;
+  height: 24px;
+  min-height: 0;
+  padding: 0;
 }
 .mica-scene3d-device > .mica-scene3d-actions {
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -759,7 +766,8 @@
 }
 @container (max-width: 205px) {
   .mica-scene3d-device-row,
-  .mica-scene3d-device .mica-scene3d-frame-picker {
+  .mica-scene3d-device .mica-scene3d-frame-picker,
+  .mica-scene3d .mica-wb-property.mica-wb-resource-field {
     grid-template-columns: minmax(0, 1fr);
     gap: 4px;
   }
@@ -1099,9 +1107,6 @@
   button {
   width: 40px;
   height: 40px;
-}
-.mica-scene3d .mica-wb-property {
-  padding: 4px 0;
 }
 .mica-scene3d-speed-picker {
   display: inline-flex;
