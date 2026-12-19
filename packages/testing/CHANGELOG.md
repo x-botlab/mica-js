@@ -1,5 +1,14 @@
 # @mica-js/testing
 
+## 0.2.5
+
+### Patch Changes
+
+- Updated dependencies [e453ab6]
+  - @mica-js/editor@0.23.2
+  - @mica-js/sdk@0.26.2
+  - @mica-js/physics-mujoco@0.5.1
+
 ## 0.2.4
 
 ### Patch Changes

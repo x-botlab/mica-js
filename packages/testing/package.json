@@ -1,6 +1,6 @@
 {
   "name": "@mica-js/testing",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "[Deprecated] Frozen testbench package; superseded by @zerobitlab/test and @zerobitlab/cli",
   "license": "MIT",
   "repository": {
@@ -89,8 +89,8 @@
     "vite": "catalog:"
   },
   "peerDependencies": {
-    "@mica-js/editor": "^0.23.1",
-    "@mica-js/physics-mujoco": "^0.5.0",
+    "@mica-js/editor": "^0.23.2",
+    "@mica-js/physics-mujoco": "^0.5.1",
     "vitest": "^5.0.0"
   },
   "peerDependenciesMeta": {
