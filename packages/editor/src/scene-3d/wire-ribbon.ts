@@ -14,6 +14,8 @@ export interface RibbonAnchor {
   readonly position: Vector3;
   readonly normal: Vector3;
   readonly tangent: Vector3;
+  /** Lateral fork offset shared by wires leaving the same contact. */
+  readonly fan?: Vector3;
 }
 
 export const RIBBON_STUB_MM = 3.2;
@@ -69,6 +71,7 @@ const _activeSelfObstacles: RibbonObstacle[] = [];
 const _push = new Vector3();
 const _localP = new Vector3();
 const _localNext = new Vector3();
+const _zeroVector = new Vector3();
 
 function isRibbonObb(obs: RibbonObstacle): obs is RibbonObb {
   return 'localBox' in obs;
@@ -252,6 +255,8 @@ export class RibbonWireSim {
   readonly #edgeRest: number[] = [];
   readonly #startNormal = new Vector3(0, 1, 0);
   readonly #endNormal = new Vector3(0, 1, 0);
+  readonly #startFan = new Vector3();
+  readonly #endFan = new Vector3();
   #pins: PinTarget[] = [];
   #pinSet = new Set<number>();
   #spans: RibbonSpan[] = [];
@@ -290,6 +295,7 @@ export class RibbonWireSim {
     floorY: number,
     selfObstacles: readonly RibbonObstacle[] = [],
     lateralBowMm = 0,
+    warmupSteps = WARMUP_STEPS,
   ): void {
     const m = waypoints.length;
     const nodeCount = Math.max(20, (m + 1) * 6 + 2);
@@ -301,6 +307,8 @@ export class RibbonWireSim {
     this.#endNormal.copy(end.normal);
     if (this.#endNormal.lengthSq() > 1e-6) this.#endNormal.normalize();
     else this.#endNormal.set(0, 1, 0);
+    this.#startFan.copy(start.fan ?? _zeroVector);
+    this.#endFan.copy(end.fan ?? _zeroVector);
 
     this.#curr.length = 0;
     this.#prev.length = 0;
@@ -408,7 +416,7 @@ export class RibbonWireSim {
 
     this.#awake = true;
     this.#calmFrames = 0;
-    for (let w = 0; w < WARMUP_STEPS; w += 1) {
+    for (let w = 0; w < warmupSteps; w += 1) {
       this.#integrateAndSolve(1 / 60, obstacles, floorY, selfObstacles);
     }
     for (let i = 0; i < this.#curr.length; i += 1) {
@@ -427,9 +435,19 @@ export class RibbonWireSim {
     floorY: number,
     selfObstacles: readonly RibbonObstacle[] = [],
     lateralBowMm = 0,
+    warmupSteps = WARMUP_STEPS,
   ): void {
     if (this.#curr.length === 0 || waypoints.length !== this.#waypointCount) {
-      this.initialize(start, end, waypoints, obstacles, floorY, selfObstacles, lateralBowMm);
+      this.initialize(
+        start,
+        end,
+        waypoints,
+        obstacles,
+        floorY,
+        selfObstacles,
+        lateralBowMm,
+        warmupSteps,
+      );
       return;
     }
 
@@ -445,6 +463,16 @@ export class RibbonWireSim {
     this.#endNormal.copy(end.normal);
     if (this.#endNormal.lengthSq() > 1e-6) this.#endNormal.normalize();
     else this.#endNormal.set(0, 1, 0);
+    const nextStartFan = start.fan ?? _zeroVector;
+    const nextEndFan = end.fan ?? _zeroVector;
+    if (
+      nextStartFan.distanceToSquared(this.#startFan) > 1e-8 ||
+      nextEndFan.distanceToSquared(this.#endFan) > 1e-8
+    ) {
+      this.#startFan.copy(nextStartFan);
+      this.#endFan.copy(nextEndFan);
+      movedSq = 1;
+    }
 
     const setPin = (pinIdx: number, x: number, y: number, z: number) => {
       const target = this.#pins[pinIdx]!.target;
@@ -526,6 +554,26 @@ export class RibbonWireSim {
     this.#awakeSteps += 1;
     if (this.#awakeSteps >= RIBBON_MAX_AWAKE_STEPS) this.#awake = false;
     return this.#awake;
+  }
+
+  /** Advances a transient preview toward equilibrium without keeping the wire awake. */
+  relax(
+    steps: number,
+    obstacles: readonly RibbonObstacle[],
+    floorY: number,
+    selfObstacles: readonly RibbonObstacle[] = [],
+  ): void {
+    if (this.#curr.length === 0 || steps <= 0) return;
+    for (let i = 0; i < steps; i += 1) {
+      this.#integrateAndSolve(1 / 60, obstacles, floorY, selfObstacles);
+    }
+    for (let i = 0; i < this.#curr.length; i += 1) {
+      this.#prev[i]!.copy(this.#curr[i]!);
+      this.#vel[i]!.set(0, 0, 0);
+    }
+    this.#awake = false;
+    this.#calmFrames = 0;
+    this.#awakeSteps = 0;
   }
 
   closestSpanIndex(point: Vector3): number {
@@ -617,6 +665,14 @@ export class RibbonWireSim {
           const bell = s * s;
           target.x += sideX * effectiveBow * bell;
           target.z += sideZ * effectiveBow * bell;
+        }
+        if (span.startIdx === 1 && this.#startFan.lengthSq() > 1e-6) {
+          const s = Math.sin(Math.PI * t);
+          target.addScaledVector(this.#startFan, s * s);
+        }
+        if (span.endIdx === nodeCount - 2 && this.#endFan.lengthSq() > 1e-6) {
+          const s = Math.sin(Math.PI * t);
+          target.addScaledVector(this.#endFan, s * s);
         }
         if (target.y < minY) target.y = minY;
       }
@@ -1113,27 +1169,4 @@ export function updateRibbonBufferGeometry(
   const rz = (maxZ - minZ) * 0.5;
   geometry.boundingSphere.center.copy(_center);
   geometry.boundingSphere.radius = Math.hypot(rx, ry, rz);
-}
-
-/**
- * Generates relaxed centerline sample points for a ribbon draft preview while drawing.
- */
-export function sampleRelaxedRibbon(
-  start: RibbonAnchor,
-  end: RibbonAnchor,
-  waypoints: readonly Vector3[],
-  obstacles: readonly RibbonObstacle[],
-  floorY: number,
-  samples = 36,
-  selfObstacles: readonly RibbonObstacle[] = [],
-): Vector3[] {
-  const sim = new RibbonWireSim();
-  sim.initialize(start, end, waypoints, obstacles, floorY, selfObstacles);
-  const result: Vector3[] = [];
-  for (let i = 0; i <= samples; i += 1) {
-    const pt = new Vector3();
-    catmullRomPoint(sim.nodes, i / samples, pt);
-    result.push(pt);
-  }
-  return result;
 }

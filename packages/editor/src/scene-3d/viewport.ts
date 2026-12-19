@@ -456,6 +456,7 @@ export function createViewport(
   let hoveredWire: string | undefined;
   let pending: Scene3DContactEndpoint | undefined;
   const draft: Vector3[] = [];
+  let draftDirty = false;
   let handleDrag:
     | {
         readonly wireId: string;
@@ -634,11 +635,15 @@ export function createViewport(
     if (overlay !== undefined) {
       overlay.update();
     }
+    if (draftDirty) {
+      draftDirty = false;
+      refreshDraft();
+    }
     const wiresActive = wiring.update(dtSec, camera.quaternion, true);
     renderer.render(scene, camera);
     actions.onRenderFrame?.(now);
     // Keep animating only while a wire ribbon is still settling; idle edit mode stays on-demand.
-    if (wiresActive && !contextGuard.lost) {
+    if (wiresActive && !contextGuard.lost && !frame) {
       frame = requestAnimationFrame(draw);
     }
   }
@@ -675,7 +680,8 @@ export function createViewport(
       controlDrag = undefined;
       canvas.style.cursor = '';
       draft.length = 0;
-      wiring.setDraft(undefined);
+      draftDirty = false;
+      wiring.clearDraft();
       wiring.setHover(undefined);
       actions.hover(undefined, 0, 0);
       actions.hoverWire(undefined, 0, 0);
@@ -1080,7 +1086,7 @@ export function createViewport(
   function refreshDraft() {
     const start = draftStart();
     if (start === undefined) {
-      wiring.setDraft(undefined);
+      wiring.clearDraft();
       return;
     }
     const target =
@@ -1088,25 +1094,25 @@ export function createViewport(
         ? undefined
         : wiring.contactAnchor(hovered);
     if (target !== undefined) {
-      wiring.setDraft(
-        wiring.draftRibbon(start.anchor, target, draft, pending?.instance, hovered?.instance),
-      );
+      wiring.updateDraft(start.anchor, target, draft, pending?.instance, hovered?.instance);
       return;
     }
     const last = draft.at(-1) ?? start.stub;
     const cursor = cursorPoint(last);
     if (cursor === undefined) {
-      wiring.setDraft(undefined);
+      wiring.clearDraft();
       return;
     }
-    wiring.setDraft(
-      wiring.draftRibbon(
-        start.anchor,
-        { position: cursor, normal: new Vector3(0, 1, 0), tangent: new Vector3(1, 0, 0) },
-        draft,
-        pending?.instance,
-      ),
+    wiring.updateDraft(
+      start.anchor,
+      { position: cursor, normal: new Vector3(0, 1, 0), tangent: new Vector3(1, 0, 0) },
+      draft,
+      pending?.instance,
     );
+  }
+  function scheduleDraft() {
+    draftDirty = true;
+    invalidate();
   }
 
   function commitCorner() {
@@ -1116,8 +1122,7 @@ export function createViewport(
     const cursor = cursorPoint(last);
     if (cursor === undefined || cursor.distanceTo(last) < 0.5) return;
     draft.push(cursor.clone());
-    refreshDraft();
-    invalidate();
+    scheduleDraft();
   }
 
   function finishWire(endpoint: Scene3DContactEndpoint) {
@@ -1129,7 +1134,8 @@ export function createViewport(
       if (local !== undefined) waypoints.push(local);
     }
     draft.length = 0;
-    wiring.setDraft(undefined);
+    draftDirty = false;
+    wiring.clearDraft();
     actions.wire(endpoint, waypoints);
   }
 
@@ -1210,7 +1216,8 @@ export function createViewport(
     if (mode !== 'wire') {
       pending = undefined;
       draft.length = 0;
-      wiring.setDraft(undefined);
+      draftDirty = false;
+      wiring.clearDraft();
       wiring.setPending(undefined);
     }
     if (mode !== 'path' && pathDraft.length > 0) {
@@ -1347,7 +1354,8 @@ export function createViewport(
     if (!sameContact(pendingWire, pending)) {
       pending = pendingWire;
       draft.length = 0;
-      wiring.setDraft(undefined);
+      draftDirty = false;
+      wiring.clearDraft();
     }
     pending = pendingWire;
     wiring.setPending(pendingWire);
@@ -2137,7 +2145,7 @@ export function createViewport(
         actions.hoverWire(undefined, 0, 0);
         hoverContact(target.endpoint, point);
         actions.wire(target.endpoint);
-        refreshDraft();
+        scheduleDraft();
       } else if (target?.kind === 'wire') {
         hovered = undefined;
         hoveredWire = target.id;
@@ -2338,7 +2346,7 @@ export function createViewport(
       } else if (wire !== undefined) {
         actions.hoverWire(wire, cursor.x, cursor.y);
       }
-      if (tool === 'wire' && drawing()) refreshDraft();
+      if (tool === 'wire' && drawing()) scheduleDraft();
       return;
     }
     hovered = endpoint;
@@ -2354,7 +2362,7 @@ export function createViewport(
       actions.hover(undefined, 0, 0);
       actions.hoverWire(undefined, 0, 0);
     }
-    if (tool === 'wire' && drawing()) refreshDraft();
+    if (tool === 'wire' && drawing()) scheduleDraft();
     invalidate();
   }
   function doubleClick(event: MouseEvent) {
@@ -2460,7 +2468,7 @@ export function createViewport(
       actions.hover(undefined, 0, 0);
       actions.hoverWire(undefined, 0, 0);
     }
-    if (drawing()) refreshDraft();
+    if (drawing()) scheduleDraft();
     if (tool === 'path' && !pathsRunning) refreshPathDraft();
     if (ghost !== undefined) invalidate();
   }

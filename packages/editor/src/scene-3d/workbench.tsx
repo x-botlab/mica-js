@@ -1899,6 +1899,8 @@ function Workbench({
     readonly y: number;
   }>();
   const [hoverControlCallout, setHoverControlCallout] = useState<Scene3DControlHover>();
+  const calloutRef = useRef<HTMLDivElement>(null);
+  const hoverPointRef = useRef<{ readonly x: number; readonly y: number } | undefined>(undefined);
   const [error, setError] = useState<string>();
   const [propertyHeight, setPropertyHeight] = useState<number>();
   const [emptyPropertiesCollapsed, setEmptyPropertiesCollapsed] = useState(false);
@@ -2218,30 +2220,60 @@ function Workbench({
     if (ids.length > 0 && autoInspect) controls.openContainer('mica.inspector');
   }
 
+  function applyCalloutPosition(point: { readonly x: number; readonly y: number }) {
+    hoverPointRef.current = point;
+    const element = calloutRef.current;
+    if (element === null) return;
+    const position = calloutLayout(point.x, point.y, viewportHost.current);
+    element.style.left = `${position.left}px`;
+    element.style.top = `${position.top}px`;
+  }
+
   function hover(endpoint: Scene3DContactEndpoint | undefined, x: number, y: number) {
     if (endpoint === undefined) {
-      setHoverContact(undefined);
+      if (hoverContact !== undefined) {
+        hoverPointRef.current = undefined;
+        setHoverContact(undefined);
+      }
       return;
     }
     const width = viewportHost.current?.clientWidth ?? 0;
     const height = viewportHost.current?.clientHeight ?? 0;
-    setHoverContact({
-      endpoint,
+    const point = {
       x: Math.min(x, Math.max(0, width - 8)),
       y: Math.min(y, Math.max(0, height - 8)),
-    });
+    };
+    if (
+      hoverContact !== undefined &&
+      hoverContact.endpoint.instance === endpoint.instance &&
+      hoverContact.endpoint.connector === endpoint.connector &&
+      hoverContact.endpoint.contact === endpoint.contact
+    ) {
+      applyCalloutPosition(point);
+      return;
+    }
+    hoverPointRef.current = point;
+    setHoverContact({ endpoint, ...point });
   }
 
   function hoverWire(id: string | undefined, x: number, y: number) {
-    setHoverWireCallout(
-      id === undefined
-        ? undefined
-        : {
-            id,
-            x: Math.min(x, Math.max(0, viewportHost.current?.clientWidth ?? x)),
-            y: Math.min(y, Math.max(0, viewportHost.current?.clientHeight ?? y)),
-          },
-    );
+    if (id === undefined) {
+      if (hoverWireCallout !== undefined) {
+        hoverPointRef.current = undefined;
+        setHoverWireCallout(undefined);
+      }
+      return;
+    }
+    const point = {
+      x: Math.min(x, Math.max(0, viewportHost.current?.clientWidth ?? x)),
+      y: Math.min(y, Math.max(0, viewportHost.current?.clientHeight ?? y)),
+    };
+    if (hoverWireCallout?.id === id) {
+      applyCalloutPosition(point);
+      return;
+    }
+    hoverPointRef.current = point;
+    setHoverWireCallout({ id, ...point });
   }
 
   function selectPath(id: string | undefined) {
@@ -3391,10 +3423,13 @@ function Workbench({
   }, [running, haltedInstanceIds, scene]);
 
   const calloutPoint = hoverControlCallout ?? hoverContact ?? hoverWireCallout;
+  const calloutPosition =
+    hoverControlCallout ??
+    (calloutPoint === undefined ? undefined : (hoverPointRef.current ?? calloutPoint));
   const callout =
-    calloutPoint === undefined
+    calloutPosition === undefined
       ? undefined
-      : calloutLayout(calloutPoint.x, calloutPoint.y, viewportHost.current);
+      : calloutLayout(calloutPosition.x, calloutPosition.y, viewportHost.current);
   const activeLayout =
     activeId === undefined || manifest === undefined ? undefined : getViewLayout(activeId);
   const propertyCollapsed = activeLayout?.properties.collapsed ?? emptyPropertiesCollapsed;
@@ -3757,6 +3792,7 @@ function Workbench({
           {calloutPoint !== undefined && callout !== undefined && (
             <Scene3DHoverCallout
               callout={callout}
+              calloutRef={calloutRef}
               running={running}
               hoverControl={hoverControlCallout}
               hoverContact={hoverContact?.endpoint}

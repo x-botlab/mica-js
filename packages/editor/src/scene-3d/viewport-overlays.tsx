@@ -1,3 +1,4 @@
+import type { Ref } from 'react';
 import type {
   Scene3DConnection,
   Scene3DContactEndpoint,
@@ -148,6 +149,7 @@ export function Scene3DSnapHintPill({
 
 export function Scene3DHoverCallout({
   callout,
+  calloutRef,
   running,
   hoverControl,
   hoverContact,
@@ -160,6 +162,7 @@ export function Scene3DHoverCallout({
   label,
 }: {
   readonly callout: { readonly left: number; readonly top: number };
+  readonly calloutRef?: Ref<HTMLDivElement>;
   readonly running: boolean;
   readonly hoverControl: Scene3DControlHover | undefined;
   readonly hoverContact: Scene3DContactEndpoint | undefined;
@@ -179,6 +182,7 @@ export function Scene3DHoverCallout({
     wireCallout !== undefined ? haltedInstances.get(wireCallout.to.instance) : undefined;
   return (
     <div
+      ref={calloutRef}
       role="tooltip"
       className="mica-scene3d-callout"
       style={{ left: callout.left, top: callout.top }}

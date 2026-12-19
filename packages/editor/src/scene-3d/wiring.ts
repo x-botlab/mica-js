@@ -1,7 +1,6 @@
 import {
   Box3,
   type BufferGeometry,
-  CatmullRomCurve3,
   CircleGeometry,
   DoubleSide,
   Group,
@@ -13,9 +12,7 @@ import {
   Raycaster,
   RingGeometry,
   SphereGeometry,
-  TubeGeometry,
   Vector3,
-  type Curve,
   type Object3D,
 } from 'three';
 import type { Scene3DConnection, Scene3DContactEndpoint } from '@mica-js/document/scene-3d';
@@ -26,7 +23,6 @@ import {
   RIBBON_PICK_RADIUS_MM,
   RibbonWireSim,
   createRibbonBufferGeometry,
-  sampleRelaxedRibbon,
   updateRibbonBufferGeometry,
   type RibbonAnchor,
   type RibbonObb,
@@ -39,8 +35,13 @@ const PAD_LIFT_MM = 0.35;
 const HIT_RADIUS_MM = 2.2;
 const WIRE_RADIUS_MM = 0.55;
 const WIRE_CLEARANCE_MM = 2.5;
+const DRAFT_LENGTH_SAMPLES = 36;
+const DRAFT_RADIAL_SEGMENTS = 8;
+const DRAFT_WARMUP_STEPS = 12;
+const DRAFT_RELAX_STEPS = 4;
+const EMPTY_VECTORS: readonly Vector3[] = [];
 export const WIRE_STUB_MM = 2.5;
-const FAN_STEP_MM = 1.4;
+const FAN_STEP_MM = 2;
 const PAD_COLOR = '#9bd4ff';
 const HOVER_COLOR = '#ffffff';
 const HIGHLIGHT_COLOR = '#4dd8ff';
@@ -54,6 +55,7 @@ const _rigidDelta = new Matrix4();
 const _snapWorld = new Matrix4();
 const _localPos = new Vector3();
 const _localNormal = new Vector3();
+const _pickHit = new Vector3();
 
 export type WiringTarget =
   | { readonly kind: 'contact'; readonly endpoint: Scene3DContactEndpoint; readonly point: Vector3 }
@@ -91,6 +93,7 @@ export interface Anchor {
   readonly position: Vector3;
   readonly normal: Vector3;
   readonly tangent?: Vector3;
+  readonly fan?: Vector3;
 }
 
 export interface WiringElectricalWireStyle {
@@ -153,6 +156,11 @@ export class WiringLayer {
   }[] = [];
   readonly #handles: Mesh[] = [];
   #draft: Mesh | undefined;
+  #draftSim: RibbonWireSim | undefined;
+  #draftKey = '';
+  #draftSplitKey = '';
+  #draftExternal: readonly RibbonObb[] = [];
+  #draftSelf: readonly RibbonObb[] = [];
   #preview:
     { readonly wireId: string; readonly index: number; readonly point: Vector3 } | undefined;
 
@@ -312,20 +320,36 @@ export class WiringLayer {
     return wire.ribbonSim.closestSpanIndex(point);
   }
 
-  /** Renders the provisional curve while the user is placing a wire. */
-  setDraft(curve: Curve<Vector3> | undefined): void {
-    if (curve === undefined) {
-      if (this.#draft === undefined) return;
-      this.#draft.geometry.dispose();
-      this.#draft.removeFromParent();
-      this.#draft = undefined;
-      this.invalidate();
-      return;
+  /** Renders the provisional ribbon while the user is placing a wire, reusing one simulation and geometry. */
+  updateDraft(
+    from: Anchor,
+    to: Anchor,
+    waypoints: readonly Vector3[] = EMPTY_VECTORS,
+    fromInstance?: string,
+    toInstance?: string,
+  ): void {
+    const scene = this.#scene;
+    if (scene !== undefined && this.#sceneSignature === undefined) {
+      scene.root.updateWorldMatrix(true, true);
+      const signature = sceneSignature(scene);
+      this.#sceneSignature = signature;
+      this.#ensureObstacles(scene, signature);
     }
-    const geometry = new TubeGeometry(curve, 64, WIRE_RADIUS_MM, 8, false);
-    if (this.#draft === undefined) {
-      this.#draft = new Mesh(
-        geometry,
+    const splitKey = `${this.#obstaclesSignature ?? ''}|${fromInstance ?? ''}|${toInstance ?? ''}`;
+    if (splitKey !== this.#draftSplitKey) {
+      const { external, self } = splitObstacles(this.#obstacles, fromInstance, toInstance);
+      this.#draftExternal = external;
+      this.#draftSelf = self;
+      this.#draftSplitKey = splitKey;
+    }
+    const key = `${round(from.position)}|${round(from.normal)}|${round(to.position)}|${round(to.normal)}|${waypoints.map(round).join(';')}`;
+    if (this.#draft !== undefined && key === this.#draftKey) return;
+    this.#draftKey = key;
+    const ribbonStart = toRibbonAnchor(from);
+    const ribbonEnd = toRibbonAnchor(to);
+    if (this.#draft === undefined || this.#draftSim === undefined) {
+      const mesh = new Mesh(
+        createRibbonBufferGeometry(DRAFT_LENGTH_SAMPLES, DRAFT_RADIAL_SEGMENTS),
         new MeshPhysicalMaterial({
           roughness: 0.38,
           metalness: 0.04,
@@ -335,40 +359,63 @@ export class WiringLayer {
           opacity: 0.78,
         }),
       );
-      this.#draft.renderOrder = 2;
-      this.root.add(this.#draft);
+      mesh.renderOrder = 2;
+      this.root.add(mesh);
+      this.#draft = mesh;
+      const sim = new RibbonWireSim();
+      sim.initialize(
+        ribbonStart,
+        ribbonEnd,
+        waypoints,
+        this.#draftExternal,
+        this.#floorY,
+        this.#draftSelf,
+        0,
+        DRAFT_WARMUP_STEPS,
+      );
+      sim.relax(DRAFT_RELAX_STEPS, this.#draftExternal, this.#floorY, this.#draftSelf);
+      this.#draftSim = sim;
     } else {
-      this.#draft.geometry.dispose();
-      this.#draft.geometry = geometry;
+      const sim = this.#draftSim;
+      sim.setAnchors(
+        ribbonStart,
+        ribbonEnd,
+        waypoints,
+        this.#draftExternal,
+        this.#floorY,
+        this.#draftSelf,
+        0,
+        DRAFT_WARMUP_STEPS,
+      );
+      sim.relax(DRAFT_RELAX_STEPS, this.#draftExternal, this.#floorY, this.#draftSelf);
     }
+    updateRibbonBufferGeometry(
+      this.#draft.geometry,
+      this.#draftSim.nodes,
+      ribbonStart,
+      ribbonEnd,
+      WIRE_RADIUS_MM,
+      WIRE_RADIUS_MM,
+    );
+  }
+
+  clearDraft(): void {
+    if (this.#draft === undefined) return;
+    this.#disposeDraft();
     this.invalidate();
   }
 
-  /** Smooth relaxed curve for previewing a new ribbon wire before placement completes. */
-  draftRibbon(
-    from: Anchor,
-    to: Anchor,
-    waypoints: readonly Vector3[] = [],
-    fromInstance?: string,
-    toInstance?: string,
-  ): Curve<Vector3> {
-    if (this.#scene !== undefined && this.#sceneSignature === undefined) {
-      this.#scene.root.updateWorldMatrix(true, true);
-      const signature = sceneSignature(this.#scene);
-      this.#sceneSignature = signature;
-      this.#ensureObstacles(this.#scene, signature);
-    }
-    const { external, self } = splitObstacles(this.#obstacles, fromInstance, toInstance);
-    const points = sampleRelaxedRibbon(
-      toRibbonAnchor(from),
-      toRibbonAnchor(to),
-      waypoints,
-      external,
-      this.#floorY,
-      36,
-      self,
-    );
-    return new CatmullRomCurve3(points, false, 'catmullrom', 0.35);
+  #disposeDraft(): void {
+    if (this.#draft === undefined) return;
+    this.#draft.geometry.dispose();
+    (this.#draft.material as MeshPhysicalMaterial).dispose();
+    this.#draft.removeFromParent();
+    this.#draft = undefined;
+    this.#draftSim = undefined;
+    this.#draftKey = '';
+    this.#draftSplitKey = '';
+    this.#draftExternal = [];
+    this.#draftSelf = [];
   }
 
   /** Converts a world point into the instance root frame used by waypoints. */
@@ -456,13 +503,17 @@ export class WiringLayer {
 
       const owner = scene.instance(wire.connection.from.instance);
       const hasPreview = this.#preview?.wireId === wire.connection.id;
-      const waypoints = (wire.connection.waypoints ?? []).map((waypoint, index) => {
-        const point = new Vector3(...waypoint.positionMm);
-        if (owner !== undefined) point.applyMatrix4(owner.matrixWorld);
-        if (this.#preview?.wireId === wire.connection.id && this.#preview.index === index)
-          point.copy(this.#preview.point);
-        return point;
-      });
+      const connectionWaypoints = wire.connection.waypoints;
+      const waypoints =
+        connectionWaypoints === undefined || connectionWaypoints.length === 0
+          ? (EMPTY_VECTORS as Vector3[])
+          : connectionWaypoints.map((waypoint, index) => {
+              const point = new Vector3(...waypoint.positionMm);
+              if (owner !== undefined) point.applyMatrix4(owner.matrixWorld);
+              if (this.#preview?.wireId === wire.connection.id && this.#preview.index === index)
+                point.copy(this.#preview.point);
+              return point;
+            });
 
       const bow = this.#bows.get(wire.connection.id) ?? 0;
       const rigidFrame = hasPreview
@@ -706,12 +757,29 @@ export class WiringLayer {
       );
       wire.hitDirty = false;
     }
-    for (const hit of ray.intersectObjects(this.#pickables, false)) {
-      if (!hit.object.visible) continue;
-      const target = hit.object.userData['wiring'] as WiringHit | undefined;
-      if (target !== undefined) return { ...target, point: hit.point.clone() };
+    const candidates: Object3D[] = [];
+    for (const object of this.#pickables) {
+      if (!object.visible) continue;
+      const target = object.userData['wiring'] as WiringHit | undefined;
+      if (target === undefined) continue;
+      if (target.kind === 'wire' && object instanceof Mesh) {
+        const box = object.geometry.boundingBox;
+        if (box !== null && !box.isEmpty() && ray.ray.intersectBox(box, _pickHit) === null) {
+          continue;
+        }
+      }
+      candidates.push(object);
     }
-    return undefined;
+    let wireHit: WiringTarget | undefined;
+    for (const hit of ray.intersectObjects(candidates, false)) {
+      const target = hit.object.userData['wiring'] as WiringHit | undefined;
+      if (target === undefined) continue;
+      const result = { ...target, point: hit.point.clone() };
+      // Contacts win over wires that visually cover them so clicks connect instead of adding corners.
+      if (target.kind === 'contact') return result;
+      wireHit ??= result;
+    }
+    return wireHit;
   }
 
   /** World position of a pad centre, used to anchor screen-space callouts. */
@@ -822,7 +890,7 @@ export class WiringLayer {
         this.#electricalOverlay?.wireColors.get(connection.id),
       );
       this.#wires.set(connection.id, wire);
-      this.#pickables.push(mesh, hit);
+      this.#pickables.push(hit);
     }
   }
 
@@ -843,12 +911,7 @@ export class WiringLayer {
     this.#wires.clear();
     this.#pickables.length = 0;
     this.#clearHandles();
-    if (this.#draft !== undefined) {
-      this.#draft.geometry.dispose();
-      (this.#draft.material as MeshPhysicalMaterial).dispose();
-      this.#draft.removeFromParent();
-      this.#draft = undefined;
-    }
+    this.#disposeDraft();
   }
 
   dispose(): void {
@@ -1048,6 +1111,7 @@ function toRibbonAnchor(anchor: Anchor): RibbonAnchor {
     position: anchor.position.clone(),
     normal,
     tangent: orthogonalTangent(normal, anchor.tangent),
+    ...(anchor.fan === undefined ? {} : { fan: anchor.fan.clone() }),
   };
 }
 
@@ -1097,10 +1161,11 @@ function anchor(
     new Vector3().setFromMatrixColumn(frame.matrixWorld, 0),
   );
   const slot = slots.get(`${contactKey(endpoint.instance, endpoint.contact)}|${connectionId}`);
-  if (slot !== undefined && slot.count > 1) {
-    position.addScaledVector(tangent, (slot.index - (slot.count - 1) / 2) * FAN_STEP_MM);
-  }
-  return { position, normal, tangent };
+  const fan =
+    slot !== undefined && slot.count > 1
+      ? tangent.clone().multiplyScalar((slot.index - (slot.count - 1) / 2) * FAN_STEP_MM)
+      : undefined;
+  return { position, normal, tangent, ...(fan === undefined ? {} : { fan }) };
 }
 
 function roundCoord(value: number): string {
