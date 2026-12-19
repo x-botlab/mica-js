@@ -9,7 +9,6 @@ import {
   Mesh,
   MeshBasicMaterial,
   Object3D,
-  OrthographicCamera,
   PerspectiveCamera,
   Plane,
   Quaternion,
@@ -31,10 +30,6 @@ import { createNebula } from './nebula';
 import {
   isClosingPathSnap,
   maintainOrbitDistance,
-  orthoFrustum,
-  orthoHeightFromPerspective,
-  orthoVisibleHeight,
-  perspectiveDistanceFromOrthoHeight,
   sameConnections,
   sameContact,
   selectMarqueeInstances,
@@ -68,7 +63,14 @@ import {
 } from './render-scene';
 import { poseInFrame } from './editing';
 import { beginWrenchGesture, stepKnobDetent, stepKnobDrag } from './controls';
-import { findPlacement, type PlacementKind } from './placement';
+import {
+  findPlacement,
+  findSnapPlacement,
+  preparePlacementSnap,
+  type PlacementPreview,
+  type PlacementResult,
+  type PlacementSnapContext,
+} from './placement';
 import {
   buildSurfaceSnapTargets,
   computeInstanceLocalBox,
@@ -125,16 +127,10 @@ export interface Scene3DViewportOptions {
   readonly renderQuality?: Scene3DRenderQuality;
 }
 
-const ORTHO_NEAR_MM = 1;
-const ORTHO_FAR_MM = 200_000;
-/**
- * Height of the orthographic top camera above its focus: inside `orbit.maxDistance` (which
- * OrbitControls clamps to) and far enough that tall assemblies stay below the near plane.
- */
-const ORTHO_CAMERA_LIFT_MM = 20_000;
 // A hair of Z keeps `lookAt` away from the degenerate straight-down case.
 const TOP_DIRECTION = new Vector3(0, 1, 0.00001).normalize();
 const PERSPECTIVE_DIRECTION = new Vector3(1, 0.27, 1).normalize();
+const DEFAULT_VIEW_DISTANCE_MM = 180;
 
 export function createViewport(
   host: HTMLElement,
@@ -149,8 +145,8 @@ export function createViewport(
     ): void;
     endTransform(): void;
     snapStatus?(status: Scene3DSnapStatus | undefined): void;
-    preview(kind: PlacementKind | undefined): void;
-    place(pose: Scene3DPose): void;
+    preview(preview: PlacementPreview | undefined): void;
+    place(pose: Scene3DPose, parent?: Scene3DMount['parent']): void;
     wire(endpoint: Scene3DContactEndpoint, waypoints?: readonly Scene3DWaypointPoint[]): void;
     selectWire(id: string | undefined): void;
     addWaypoint(id: string, positionMm: Scene3DWaypointPoint, index: number): void;
@@ -201,13 +197,8 @@ export function createViewport(
     });
     invalidate();
   });
-  const perspectiveCamera = new PerspectiveCamera(42, 1, 0.5, 50_000);
-  // Fixed, generous depth range: the top view sits far above its focus so nothing is clipped.
-  const orthoCamera = new OrthographicCamera(-1, 1, 1, -1, ORTHO_NEAR_MM, ORTHO_FAR_MM);
-  /** Camera used for rendering, picking, gizmos and controls; switched by {@link setView}. */
-  let camera: PerspectiveCamera | OrthographicCamera = perspectiveCamera;
+  const camera = new PerspectiveCamera(42, 1, 0.5, 50_000);
   let viewAspect = 1;
-  let orthoHeight = orthoHeightFromPerspective(180, perspectiveCamera.fov);
   let lastPerspectiveDirection: Vector3 | undefined;
   let suppressCameraNotify = false;
   let orbitInteracting = false;
@@ -218,7 +209,7 @@ export function createViewport(
   floor.position.y = -0.05;
   scene.add(sky, floor);
 
-  const orbit = new OrbitControls<PerspectiveCamera | OrthographicCamera>(camera, canvas);
+  const orbit = new OrbitControls(camera, canvas);
   orbit.mouseButtons = { LEFT: null, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.ROTATE };
   orbit.minDistance = 0.5;
   orbit.maxDistance = 50_000;
@@ -411,8 +402,10 @@ export function createViewport(
       }
     | undefined;
   let ghost: RenderScene | undefined;
-  let target: Scene3DMount['parent'] | undefined;
   let placementAnchor: string | undefined;
+  let placementSnap:
+    { readonly scene: RenderScene; readonly context: PlacementSnapContext } | undefined;
+  let lastPlacementPreviewKey = '';
   let overlay: DebugOverlay | undefined;
   let debugLayers: DebugOverlayLayers = {};
   let lastPhysicsDebug:
@@ -463,6 +456,7 @@ export function createViewport(
   let hoveredWire: string | undefined;
   let pending: Scene3DContactEndpoint | undefined;
   const draft: Vector3[] = [];
+  let draftDirty = false;
   let handleDrag:
     | {
         readonly wireId: string;
@@ -507,18 +501,16 @@ export function createViewport(
         applySnapPreview(pendingSnap.object, pendingSnap.constrainAxis, now);
       }
     }
-    if (camera === perspectiveCamera) {
-      const cameraDist = perspectiveCamera.position.distanceTo(orbit.target);
-      const nextNear = Math.min(40, Math.max(0.5, cameraDist * 0.005));
-      const nextFar = Math.max(25_000, cameraDist * 40);
-      if (
-        Math.abs(nextNear - perspectiveCamera.near) / perspectiveCamera.near > 0.05 ||
-        Math.abs(nextFar - perspectiveCamera.far) / perspectiveCamera.far > 0.05
-      ) {
-        perspectiveCamera.near = nextNear;
-        perspectiveCamera.far = nextFar;
-        perspectiveCamera.updateProjectionMatrix();
-      }
+    const cameraDist = camera.position.distanceTo(orbit.target);
+    const nextNear = Math.min(40, Math.max(0.5, cameraDist * 0.005));
+    const nextFar = Math.max(25_000, cameraDist * 40);
+    if (
+      Math.abs(nextNear - camera.near) / camera.near > 0.05 ||
+      Math.abs(nextFar - camera.far) / camera.far > 0.05
+    ) {
+      camera.near = nextNear;
+      camera.far = nextFar;
+      camera.updateProjectionMatrix();
     }
     // Update world matrices across all placements (including mounted children and contacts) before bounds/wiring.
     displayed?.root.updateWorldMatrix(true, true);
@@ -643,11 +635,15 @@ export function createViewport(
     if (overlay !== undefined) {
       overlay.update();
     }
+    if (draftDirty) {
+      draftDirty = false;
+      refreshDraft();
+    }
     const wiresActive = wiring.update(dtSec, camera.quaternion, true);
     renderer.render(scene, camera);
     actions.onRenderFrame?.(now);
     // Keep animating only while a wire ribbon is still settling; idle edit mode stays on-demand.
-    if (wiresActive && !contextGuard.lost) {
+    if (wiresActive && !contextGuard.lost && !frame) {
       frame = requestAnimationFrame(draw);
     }
   }
@@ -684,7 +680,8 @@ export function createViewport(
       controlDrag = undefined;
       canvas.style.cursor = '';
       draft.length = 0;
-      wiring.setDraft(undefined);
+      draftDirty = false;
+      wiring.clearDraft();
       wiring.setHover(undefined);
       actions.hover(undefined, 0, 0);
       actions.hoverWire(undefined, 0, 0);
@@ -1006,19 +1003,33 @@ export function createViewport(
     }
   }
 
-  function setPlacement(next?: RenderScene, parent?: Scene3DMount['parent'], anchor?: string) {
+  function emitPlacementPreview(preview: PlacementPreview | undefined) {
+    const key =
+      preview === undefined
+        ? ''
+        : `${preview.kind}|${preview.targetInstanceId ?? ''}|${preview.targetBodyId ?? ''}|${preview.autoMount}|${preview.isFloor}`;
+    if (key === lastPlacementPreviewKey) return;
+    lastPlacementPreviewKey = key;
+    actions.preview(preview);
+  }
+  function setPlacement(next?: RenderScene, anchor?: string) {
     if (ghost !== next) {
       ghost?.root.removeFromParent();
       ghost = next;
       freePlacement = false;
+      placementSnap = undefined;
+      lastPlacementPreviewKey = '';
+      actions.preview(undefined);
       if (next !== undefined) {
         next.root.visible = false;
         scene.add(next.root);
         canvas.focus({ preventScroll: true });
       }
       attachHandles();
+    } else if (placementAnchor !== anchor) {
+      placementSnap = undefined;
+      lastPlacementPreviewKey = '';
     }
-    target = parent;
     placementAnchor = anchor;
     canvas.style.cursor = ghost === undefined ? '' : 'crosshair';
     invalidate();
@@ -1075,7 +1086,7 @@ export function createViewport(
   function refreshDraft() {
     const start = draftStart();
     if (start === undefined) {
-      wiring.setDraft(undefined);
+      wiring.clearDraft();
       return;
     }
     const target =
@@ -1083,25 +1094,25 @@ export function createViewport(
         ? undefined
         : wiring.contactAnchor(hovered);
     if (target !== undefined) {
-      wiring.setDraft(
-        wiring.draftRibbon(start.anchor, target, draft, pending?.instance, hovered?.instance),
-      );
+      wiring.updateDraft(start.anchor, target, draft, pending?.instance, hovered?.instance);
       return;
     }
     const last = draft.at(-1) ?? start.stub;
     const cursor = cursorPoint(last);
     if (cursor === undefined) {
-      wiring.setDraft(undefined);
+      wiring.clearDraft();
       return;
     }
-    wiring.setDraft(
-      wiring.draftRibbon(
-        start.anchor,
-        { position: cursor, normal: new Vector3(0, 1, 0), tangent: new Vector3(1, 0, 0) },
-        draft,
-        pending?.instance,
-      ),
+    wiring.updateDraft(
+      start.anchor,
+      { position: cursor, normal: new Vector3(0, 1, 0), tangent: new Vector3(1, 0, 0) },
+      draft,
+      pending?.instance,
     );
+  }
+  function scheduleDraft() {
+    draftDirty = true;
+    invalidate();
   }
 
   function commitCorner() {
@@ -1111,8 +1122,7 @@ export function createViewport(
     const cursor = cursorPoint(last);
     if (cursor === undefined || cursor.distanceTo(last) < 0.5) return;
     draft.push(cursor.clone());
-    refreshDraft();
-    invalidate();
+    scheduleDraft();
   }
 
   function finishWire(endpoint: Scene3DContactEndpoint) {
@@ -1124,7 +1134,8 @@ export function createViewport(
       if (local !== undefined) waypoints.push(local);
     }
     draft.length = 0;
-    wiring.setDraft(undefined);
+    draftDirty = false;
+    wiring.clearDraft();
     actions.wire(endpoint, waypoints);
   }
 
@@ -1143,23 +1154,48 @@ export function createViewport(
     actions.hover(endpoint, 0, 0);
   }
 
-  function updatePlacement() {
-    if (ghost === undefined || displayed === undefined) return;
-    const hit =
-      pointer === undefined
+  function updatePlacement():
+    | { readonly pose: Scene3DPose; readonly parent: Scene3DMount['parent'] | undefined }
+    | undefined {
+    if (ghost === undefined || displayed === undefined) return undefined;
+    let result: PlacementResult | undefined;
+    if (pointer !== undefined) {
+      if (!freePlacement) {
+        if (placementSnap === undefined || placementSnap.scene !== displayed) {
+          placementSnap = {
+            scene: displayed,
+            context: preparePlacementSnap(displayed, ghost, placementAnchor ?? ''),
+          };
+        }
+        pointRay(pointer);
+        result = findSnapPlacement(
+          displayed,
+          ghost,
+          placementAnchor ?? '',
+          placementSnap.context,
+          picks,
+          floorY,
+        );
+      } else {
+        result = findPlacement(displayed, pointRay(pointer), undefined, true, floorY);
+      }
+    }
+    ghost.root.visible = result !== undefined;
+    if (result !== undefined) {
+      applyPose(ghost.instance(placementAnchor ?? '') ?? ghost.root, result.worldPose);
+    }
+    emitPlacementPreview(
+      result === undefined
         ? undefined
-        : findPlacement(
-            displayed,
-            pointRay(pointer),
-            target,
-            view === 'top' && target === undefined ? true : freePlacement,
-            floorY,
-          );
-    ghost.root.visible = hit !== undefined;
-    if (hit !== undefined)
-      applyPose(ghost.instance(placementAnchor ?? '') ?? ghost.root, hit.worldPose);
-    actions.preview(hit?.kind);
-    return hit?.pose;
+        : {
+            kind: result.kind,
+            targetInstanceId: result.targetInstanceId,
+            targetBodyId: result.targetBodyId,
+            autoMount: result.autoMount,
+            isFloor: result.isFloor,
+          },
+    );
+    return result === undefined ? undefined : { pose: result.pose, parent: result.parent };
   }
   function setSelection(
     ids: string | readonly string[] | undefined,
@@ -1180,7 +1216,8 @@ export function createViewport(
     if (mode !== 'wire') {
       pending = undefined;
       draft.length = 0;
-      wiring.setDraft(undefined);
+      draftDirty = false;
+      wiring.clearDraft();
       wiring.setPending(undefined);
     }
     if (mode !== 'path' && pathDraft.length > 0) {
@@ -1317,7 +1354,8 @@ export function createViewport(
     if (!sameContact(pendingWire, pending)) {
       pending = pendingWire;
       draft.length = 0;
-      wiring.setDraft(undefined);
+      draftDirty = false;
+      wiring.clearDraft();
     }
     pending = pendingWire;
     wiring.setPending(pendingWire);
@@ -1342,12 +1380,6 @@ export function createViewport(
     if (a.mode !== b.mode) return false;
     if (!pointsClose(a.targetMm, b.targetMm)) return false;
     if (!pointsClose(a.positionMm, b.positionMm)) return false;
-    if (a.orthoHeightMm !== undefined && b.orthoHeightMm !== undefined) {
-      const denom = Math.max(1, Math.abs(b.orthoHeightMm));
-      if (Math.abs(a.orthoHeightMm - b.orthoHeightMm) / denom > 0.001) return false;
-    } else if (a.orthoHeightMm !== b.orthoHeightMm) {
-      return false;
-    }
     return true;
   }
   function clearCameraDebounce() {
@@ -1367,26 +1399,10 @@ export function createViewport(
     }
   }
   function getCameraState(): Scene3DEditorCamera {
-    const targetMm = roundPoint3(orbit.target);
-    if (view === 'top') {
-      const orthoHeightMm = Math.max(0.01, roundCoord(orthoVisibleHeight(orthoCamera)));
-      const dir = lastPerspectiveDirection ?? PERSPECTIVE_DIRECTION;
-      const dist = Math.max(
-        1,
-        perspectiveDistanceFromOrthoHeight(orthoHeightMm, perspectiveCamera.fov),
-      );
-      const pos = orbit.target.clone().addScaledVector(dir, dist);
-      return {
-        mode: 'top',
-        targetMm,
-        orthoHeightMm,
-        positionMm: roundPoint3(pos),
-      };
-    }
     return {
-      mode: 'perspective',
-      targetMm,
-      positionMm: roundPoint3(perspectiveCamera.position),
+      mode: view,
+      targetMm: roundPoint3(orbit.target),
+      positionMm: roundPoint3(camera.position),
     };
   }
   function emitCameraChange() {
@@ -1396,32 +1412,14 @@ export function createViewport(
     lastEmittedCamera = next;
     actions.onCameraChange?.(next);
   }
-  function updateOrthoFrustum() {
-    const frustum = orthoFrustum(orthoHeight, viewAspect);
-    orthoCamera.left = frustum.left;
-    orthoCamera.right = frustum.right;
-    orthoCamera.top = frustum.top;
-    orthoCamera.bottom = frustum.bottom;
-    orthoCamera.updateProjectionMatrix();
-  }
-  /** Perspective-equivalent focus distance of the active view, so view switches keep the scale. */
+  /** Focus distance of the active view, so view switches keep the scale. */
   function viewDistance(): number {
-    return camera === orthoCamera
-      ? perspectiveDistanceFromOrthoHeight(orthoVisibleHeight(orthoCamera), perspectiveCamera.fov)
-      : perspectiveCamera.position.distanceTo(orbit.target);
+    return camera.position.distanceTo(orbit.target);
   }
   function orient(distance: number, direction: Vector3 = PERSPECTIVE_DIRECTION) {
     withSuppressedCameraNotify(() => {
-      if (camera === orthoCamera) {
-        orthoHeight = orthoHeightFromPerspective(distance, perspectiveCamera.fov);
-        orthoCamera.zoom = 1;
-        updateOrthoFrustum();
-        orthoCamera.position
-          .copy(orbit.target)
-          .addScaledVector(TOP_DIRECTION, ORTHO_CAMERA_LIFT_MM);
-      } else {
-        perspectiveCamera.position.copy(orbit.target).addScaledVector(direction, distance);
-      }
+      const worldDirection = view === 'top' ? TOP_DIRECTION : direction;
+      camera.position.copy(orbit.target).addScaledVector(worldDirection, distance);
       orbit.update();
     });
     invalidate();
@@ -1436,7 +1434,7 @@ export function createViewport(
       const size = box.getBoundingSphere(new Sphere());
       orbit.target.copy(size.center);
       const halfFov = Math.atan(
-        Math.tan((perspectiveCamera.fov * Math.PI) / 360) * Math.min(1, perspectiveCamera.aspect),
+        Math.tan((camera.fov * Math.PI) / 360) * Math.min(1, camera.aspect),
       );
       orient(Math.max(15, (size.radius * 1.13) / Math.sin(halfFov)));
     }
@@ -1446,26 +1444,20 @@ export function createViewport(
       emitCameraChange();
     }
   }
-  function activateCamera(next: PerspectiveCamera | OrthographicCamera) {
-    if (camera === next) return;
-    camera = next;
-    orbit.object = next;
-    handles.camera = next;
-    next.updateMatrixWorld();
-  }
   function setView(next: Scene3DCamera) {
     const distance = viewDistance();
     const top = next === 'top';
     // Returning from the top view restores the orbit direction it was entered from.
     let direction = PERSPECTIVE_DIRECTION;
-    if (top && camera === perspectiveCamera) {
-      lastPerspectiveDirection = perspectiveCamera.position.clone().sub(orbit.target).normalize();
-    } else if (!top && camera === orthoCamera && lastPerspectiveDirection !== undefined) {
-      direction = lastPerspectiveDirection;
+    if (top && view === 'perspective') {
+      lastPerspectiveDirection = camera.position.clone().sub(orbit.target).normalize();
+    } else if (!top && view === 'top') {
+      direction = lastPerspectiveDirection ?? PERSPECTIVE_DIRECTION;
+    } else if (!top) {
+      direction = camera.position.clone().sub(orbit.target).normalize();
     }
     view = next;
-    activateCamera(top ? orthoCamera : perspectiveCamera);
-    // The 2D top view only pans (middle or right drag) and zooms.
+    // The top view looks straight down and only pans (middle or right drag) and zooms.
     orbit.enableRotate = !top;
     orbit.mouseButtons = {
       LEFT: null,
@@ -1482,45 +1474,45 @@ export function createViewport(
       if (followTargetId !== undefined) lastFollowPos = undefined;
       orbit.target.set(...state.targetMm);
       const top = state.mode === 'top';
+      const position = state.positionMm;
+      const distance =
+        position === undefined
+          ? DEFAULT_VIEW_DISTANCE_MM
+          : Math.hypot(
+              position[0] - state.targetMm[0],
+              position[1] - state.targetMm[1],
+              position[2] - state.targetMm[2],
+            );
+      const validDistance = distance > 1e-3 ? distance : DEFAULT_VIEW_DISTANCE_MM;
+      view = state.mode;
+      orbit.enableRotate = !top;
+      orbit.mouseButtons = {
+        LEFT: null,
+        MIDDLE: MOUSE.PAN,
+        RIGHT: top ? MOUSE.PAN : MOUSE.ROTATE,
+      };
+      if (top) clearSnapFeedback();
+      attachHandles();
       if (top) {
-        if (state.positionMm !== undefined) {
-          const dir = new Vector3(...state.positionMm).sub(orbit.target);
-          if (dir.lengthSq() > 1e-6) {
-            lastPerspectiveDirection = dir.normalize();
-          }
-        }
-        view = 'top';
-        activateCamera(orthoCamera);
-        orbit.enableRotate = false;
-        orbit.mouseButtons = { LEFT: null, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.PAN };
-        clearSnapFeedback();
-        attachHandles();
-        orthoHeight = state.orthoHeightMm ?? orthoHeightFromPerspective(180, perspectiveCamera.fov);
-        orthoCamera.zoom = 1;
-        updateOrthoFrustum();
-        orthoCamera.position
-          .copy(orbit.target)
-          .addScaledVector(TOP_DIRECTION, ORTHO_CAMERA_LIFT_MM);
-        orbit.update();
+        // The top view always looks straight down; the stored distance sets its zoom.
+        lastPerspectiveDirection = undefined;
+        camera.position.copy(orbit.target).addScaledVector(TOP_DIRECTION, validDistance);
       } else {
-        view = 'perspective';
-        activateCamera(perspectiveCamera);
-        orbit.enableRotate = true;
-        orbit.mouseButtons = { LEFT: null, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.ROTATE };
-        attachHandles();
-        if (state.positionMm !== undefined) {
-          perspectiveCamera.position.set(...state.positionMm);
-          if (perspectiveCamera.position.distanceTo(orbit.target) <= 1e-3) {
-            perspectiveCamera.position
+        if (position !== undefined) {
+          camera.position.set(...position);
+          if (camera.position.distanceTo(orbit.target) <= 1e-3) {
+            camera.position
               .copy(orbit.target)
-              .addScaledVector(PERSPECTIVE_DIRECTION, 180);
+              .addScaledVector(PERSPECTIVE_DIRECTION, DEFAULT_VIEW_DISTANCE_MM);
           }
         } else {
-          perspectiveCamera.position.copy(orbit.target).addScaledVector(PERSPECTIVE_DIRECTION, 180);
+          camera.position
+            .copy(orbit.target)
+            .addScaledVector(PERSPECTIVE_DIRECTION, DEFAULT_VIEW_DISTANCE_MM);
         }
-        lastPerspectiveDirection = perspectiveCamera.position.clone().sub(orbit.target).normalize();
-        orbit.update();
+        lastPerspectiveDirection = camera.position.clone().sub(orbit.target).normalize();
       }
+      orbit.update();
       lastEmittedCamera = getCameraState();
     });
     invalidate();
@@ -1549,9 +1541,8 @@ export function createViewport(
     const height = Math.max(1, host.clientHeight);
     renderer.setSize(width, height, false);
     viewAspect = width / height;
-    perspectiveCamera.aspect = viewAspect;
-    perspectiveCamera.updateProjectionMatrix();
-    updateOrthoFrustum();
+    camera.aspect = viewAspect;
+    camera.updateProjectionMatrix();
     invalidate();
   }
   const resize = new ResizeObserver(resizeViewport);
@@ -2110,8 +2101,8 @@ export function createViewport(
     if (ghost !== undefined) {
       pointer = point;
       freePlacement = event.altKey;
-      const pose = updatePlacement();
-      if (pose !== undefined) actions.place(pose);
+      const result = updatePlacement();
+      if (result !== undefined) actions.place(result.pose, result.parent);
       invalidate();
       return;
     }
@@ -2154,7 +2145,7 @@ export function createViewport(
         actions.hoverWire(undefined, 0, 0);
         hoverContact(target.endpoint, point);
         actions.wire(target.endpoint);
-        refreshDraft();
+        scheduleDraft();
       } else if (target?.kind === 'wire') {
         hovered = undefined;
         hoveredWire = target.id;
@@ -2355,7 +2346,7 @@ export function createViewport(
       } else if (wire !== undefined) {
         actions.hoverWire(wire, cursor.x, cursor.y);
       }
-      if (tool === 'wire' && drawing()) refreshDraft();
+      if (tool === 'wire' && drawing()) scheduleDraft();
       return;
     }
     hovered = endpoint;
@@ -2371,7 +2362,7 @@ export function createViewport(
       actions.hover(undefined, 0, 0);
       actions.hoverWire(undefined, 0, 0);
     }
-    if (tool === 'wire' && drawing()) refreshDraft();
+    if (tool === 'wire' && drawing()) scheduleDraft();
     invalidate();
   }
   function doubleClick(event: MouseEvent) {
@@ -2477,7 +2468,7 @@ export function createViewport(
       actions.hover(undefined, 0, 0);
       actions.hoverWire(undefined, 0, 0);
     }
-    if (drawing()) refreshDraft();
+    if (drawing()) scheduleDraft();
     if (tool === 'path' && !pathsRunning) refreshPathDraft();
     if (ghost !== undefined) invalidate();
   }

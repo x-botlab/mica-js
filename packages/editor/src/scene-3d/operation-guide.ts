@@ -10,7 +10,7 @@ export const sceneGuideChapters = [
       { label: '环绕场景', action: '按住右键拖动', touch: '单指在空白处拖动' },
       { label: '平移视角', action: '按住中键拖动', touch: '双指同向拖动' },
       { label: '缩放', action: '滚动滚轮', touch: '双指捏合或张开' },
-      { label: '切换视角', action: '点右下角的视角按钮在“3D 透视”与“2D 俯视”间切换' },
+      { label: '切换视角', action: '点右下角的视角按钮在“3D 透视”与“俯视”间切换' },
       { label: '查看全景', action: '点“适应”让场景回到画面内' },
       { label: '跟随器件', action: '选中器件后点“跟随”，再点一次退出' },
       { label: '操作指南', action: '`?` 打开，`Esc` 关闭', touch: '点右下角的问号' },
@@ -35,10 +35,11 @@ export const sceneGuideChapters = [
     title: '放置器件与模板',
     icon: 'add',
     rows: [
-      { label: '放置目标', action: '选择世界或要挂载的器件坐标系' },
+      { label: '放置位置', action: '默认世界坐标系，移到器件表面自动贴合' },
+      { label: '自动挂载', action: '固定基座器件贴合器件表面后自动挂载' },
       { label: '确认位置', action: '移动鼠标预览，单击确认', touch: '轻点视口中的目标位置' },
       { label: '自由放置', action: '按住 `Alt` 暂时跳过吸附', touch: null },
-      { label: '取消放置', action: '`Esc` 或点“取消”', touch: '点“取消”' },
+      { label: '取消放置', action: '`Esc` 取消', touch: null },
     ],
   },
   {

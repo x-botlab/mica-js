@@ -342,17 +342,20 @@
   bottom: var(--scene-bottom-offset);
   max-width: calc(100% - var(--scene-tool-size) - 36px);
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-  padding: 6px 8px;
-}
-.mica-scene3d-placement .mica-scene3d-frame-picker {
-  display: flex;
-  align-items: center;
-  gap: 5px;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
 }
 .mica-scene3d-placement [role='status'] {
-  flex-basis: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--mica-text);
+}
+.mica-scene3d-placement-hint {
   color: var(--mica-muted);
 }
 .mica-scene3d-snap-status {

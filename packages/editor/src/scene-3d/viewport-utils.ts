@@ -52,42 +52,6 @@ export function sameConnections(
   return true;
 }
 
-/**
- * Visible world height of an orthographic view that matches a perspective camera at `distance`
- * from its focus: the height of the perspective frustum slice through the focus point.
- */
-export function orthoHeightFromPerspective(distance: number, fovDeg: number): number {
-  return 2 * distance * Math.tan((fovDeg * Math.PI) / 360);
-}
-
-/** Inverse of {@link orthoHeightFromPerspective}: the focus distance showing `height` of world. */
-export function perspectiveDistanceFromOrthoHeight(height: number, fovDeg: number): number {
-  return height / (2 * Math.tan((fovDeg * Math.PI) / 360));
-}
-
-export interface OrthoFrustum {
-  readonly left: number;
-  readonly right: number;
-  readonly top: number;
-  readonly bottom: number;
-}
-
-/** Centered orthographic frustum showing `height` world units vertically at `aspect` (w / h). */
-export function orthoFrustum(height: number, aspect: number): OrthoFrustum {
-  const halfHeight = height / 2;
-  const halfWidth = halfHeight * (Number.isFinite(aspect) && aspect > 0 ? aspect : 1);
-  return { left: -halfWidth, right: halfWidth, top: halfHeight, bottom: -halfHeight };
-}
-
-/** World height currently visible through an orthographic camera, accounting for its zoom. */
-export function orthoVisibleHeight(camera: {
-  readonly top: number;
-  readonly bottom: number;
-  readonly zoom: number;
-}): number {
-  return (camera.top - camera.bottom) / camera.zoom;
-}
-
 /** Snaps a path cursor point to 45-degree XZ increments around the previous draft point. */
 export function snapPathCursorPoint(
   draftPoints: readonly Scene3DPoint3[],

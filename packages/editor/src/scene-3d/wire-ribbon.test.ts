@@ -57,6 +57,21 @@ describe('RibbonWireSim', () => {
     }
   });
 
+  it('fans wires sharing a contact away from a shared stub', () => {
+    const start = anchor([0, 20, 0]);
+    const end = anchor([60, 20, 0]);
+    const plain = new RibbonWireSim();
+    plain.initialize(start, end, [], [], 0);
+    const mid = Math.floor(plain.nodes.length / 2);
+
+    const fanned = new RibbonWireSim();
+    fanned.initialize({ ...start, fan: new Vector3(0, 0, 2) }, end, [], [], 0);
+    expect(fanned.nodes[0]!.distanceTo(start.position)).toBeLessThan(1e-5);
+    expect(fanned.nodes[1]!.distanceTo(new Vector3(0, 20 + RIBBON_STUB_MM, 0))).toBeLessThan(1e-5);
+    expect(fanned.nodes[mid]!.z).toBeGreaterThan(0.5);
+    expect(Math.abs(plain.nodes[mid]!.z)).toBeLessThan(0.2);
+  });
+
   it('wakes on anchor movement with inertial lag and settles back to rest', () => {
     const start = anchor([0, 40, 0]);
     let end = anchor([100, 40, 0]);

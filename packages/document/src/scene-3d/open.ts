@@ -953,25 +953,14 @@ function readEditorCamera(
       [...path, 'positionMm'],
     );
   }
-  let orthoHeightMm: number | undefined;
-  if (hasOwn(raw, 'orthoHeightMm')) {
-    orthoHeightMm = readPositiveNumberField(raw, 'orthoHeightMm', path, diagnostics);
-  } else if (mode === 'top') {
-    report(diagnostics, 'schema/missing-field', 'Missing required field "orthoHeightMm".', [
-      ...path,
-      'orthoHeightMm',
-    ]);
-  }
   const follow = readBooleanField(raw, 'follow', path, diagnostics);
 
   if (mode === undefined || targetMm === undefined) return undefined;
   if (mode === 'perspective' && positionMm === undefined) return undefined;
-  if (mode === 'top' && orthoHeightMm === undefined) return undefined;
   return {
     mode,
     targetMm,
     ...(positionMm === undefined ? {} : { positionMm }),
-    ...(orthoHeightMm === undefined ? {} : { orthoHeightMm }),
     ...(follow === undefined ? {} : { follow }),
   };
 }

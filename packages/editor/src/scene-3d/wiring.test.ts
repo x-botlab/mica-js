@@ -1,4 +1,4 @@
-import { BoxGeometry, Mesh, MeshBasicMaterial, Quaternion, Vector3 } from 'three';
+import { BoxGeometry, Mesh, MeshBasicMaterial, Quaternion, Raycaster, Vector3 } from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import type { View3DPlacement } from '@mica-js/sdk/view3d';
 import { RenderScene } from './render-scene';
@@ -267,15 +267,21 @@ describe('WiringLayer rigid assembly fast path', () => {
     ).applyMatrix4(wireMesh0.matrixWorld);
     expect(afterEnd.distanceTo(movedTo)).toBeLessThan(1.0);
 
-    const draft = wiring.draftRibbon(
+    wiring.updateDraft(
       { position: new Vector3(-20, 40, 0), normal: new Vector3(0, 1, 0) },
       { position: new Vector3(20, 40, 0), normal: new Vector3(0, 1, 0) },
       [],
       'chassis',
       'stm32',
     );
-    wiring.setDraft(draft);
-    wiring.setDraft(undefined);
+    wiring.updateDraft(
+      { position: new Vector3(-20, 40, 0), normal: new Vector3(0, 1, 0) },
+      { position: new Vector3(30, 40, 0), normal: new Vector3(0, 1, 0) },
+      [],
+      'chassis',
+      'stm32',
+    );
+    wiring.clearDraft();
 
     wiring.dispose();
     rigidOnly.dispose();
@@ -447,6 +453,70 @@ describe('WiringLayer rigid assembly fast path', () => {
       initSpy.mockRestore();
     }
 
+    wiring.dispose();
+    scene.dispose();
+  });
+});
+
+describe('WiringLayer pick priority', () => {
+  it('prefers a contact covered by a wire over the wire hit', () => {
+    const probe = new RibbonWireSim();
+    probe.initialize(
+      {
+        position: new Vector3(-20, 10, 0),
+        normal: new Vector3(0, 0, 1),
+        tangent: new Vector3(1, 0, 0),
+      },
+      {
+        position: new Vector3(20, 10, 0),
+        normal: new Vector3(0, 0, 1),
+        tangent: new Vector3(1, 0, 0),
+      },
+      [],
+      [],
+      0,
+    );
+    const mid = probe.nodes[Math.floor(probe.nodes.length / 2)]!;
+    const coveredAt = [mid.x, mid.y, 0] as const;
+
+    const scene = new RenderScene(() => {});
+    scene.place(
+      makePlacement('dev', {
+        bodies: [
+          { id: 'base', kind: 'fixed', pose: { positionMm: [0, 0, 0], orientation: IDENTITY } },
+        ],
+        contacts: [
+          { id: 'p1', body: 'base', positionMm: [-20, 10, 0], pinId: 'p1' },
+          { id: 'p2', body: 'base', positionMm: coveredAt, pinId: 'p2' },
+          { id: 'p3', body: 'base', positionMm: [20, 10, 0], pinId: 'p3' },
+        ],
+      }),
+    );
+    const wiring = new WiringLayer(() => {});
+    wiring.setScene(scene, [
+      {
+        id: 'w',
+        from: { instance: 'dev', contact: 'p1' },
+        to: { instance: 'dev', contact: 'p3' },
+      },
+    ]);
+    wiring.setPadsVisible(true);
+    while (wiring.update(1 / 60)) {
+      // settle the wire over the covered contact
+    }
+    scene.root.updateWorldMatrix(true, true);
+    wiring.root.updateMatrixWorld(true);
+    const ray = new Raycaster(new Vector3(coveredAt[0], coveredAt[1], 100), new Vector3(0, 0, -1));
+    const wireHits = ray
+      .intersectObjects(wiring.root.children, false)
+      .filter(
+        (entry) =>
+          (entry.object.userData['wiring'] as { kind?: string } | undefined)?.kind === 'wire',
+      );
+    expect(wireHits.length).toBeGreaterThan(0);
+    const hit = wiring.pick(ray);
+    expect(hit?.kind).toBe('contact');
+    if (hit?.kind === 'contact') expect(hit.endpoint.contact).toBe('p2');
     wiring.dispose();
     scene.dispose();
   });
