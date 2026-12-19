@@ -1,5 +1,23 @@
 # @mica-js/editor
 
+## 0.24.0
+
+### Minor Changes
+
+- ccce850: 3D 工作台俯视模式改用透视相机从正上方俯拍并移除正交相机；`Scene3DEditorCamera` 移除 `orthoHeightMm`，`top` 模式根据 `positionMm` 到 `targetMm` 的距离恢复缩放，旧文档中的 `orthoHeightMm` 按未知字段忽略。
+- 4c9686f: 3D 工作台放置器件与模板时默认使用世界坐标系，并支持放置预览表面吸附与自动挂载：固定基座类器件贴合到任意器件表面时自动挂载，动态根器件保持仅对齐位姿，按住 `Alt` 可跳过吸附自由放置。
+- 32ea04e: 优化 3D 工作台接线交互：草稿导线复用单一松弛仿真与固定拓扑网格并按帧刷新，降低拖线时的帧率下降；线缆拾取增加包围盒粗筛并在导线遮挡触点时优先命中触点；同一触点上的多根导线改为从共享线头平滑分叉展开。
+
+### Patch Changes
+
+- Updated dependencies [ccce850]
+  - @mica-js/document@0.12.0
+  - @mica-js/backend@0.2.6
+  - @mica-js/physics-mujoco@0.5.2
+  - @mica-js/sdk@0.26.3
+  - @mica-js/simulator@2.25.2
+  - @mica-js/widget@0.7.2
+
 ## 0.23.2
 
 ### Patch Changes

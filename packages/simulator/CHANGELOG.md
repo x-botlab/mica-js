@@ -1,5 +1,12 @@
 # @mica-js/simulator
 
+## 2.25.2
+
+### Patch Changes
+
+- Updated dependencies [ccce850]
+  - @mica-js/document@0.12.0
+
 ## 2.25.1
 
 ### Patch Changes
