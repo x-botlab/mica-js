@@ -1,5 +1,13 @@
 # @mica-js/backend
 
+## 0.2.6
+
+### Patch Changes
+
+- Updated dependencies [ccce850]
+  - @mica-js/document@0.12.0
+  - @mica-js/sdk@0.26.3
+
 ## 0.2.5
 
 ### Patch Changes

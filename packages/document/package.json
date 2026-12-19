@@ -1,6 +1,6 @@
 {
   "name": "@mica-js/document",
-  "version": "0.11.1",
+  "version": "0.12.0",
   "description": "Mica document contracts: schematic and canvas formats, topic delivery and shared format models",
   "license": "MIT",
   "repository": {
