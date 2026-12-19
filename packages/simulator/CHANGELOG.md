@@ -1,5 +1,13 @@
 # @mica-js/simulator
 
+## 2.25.1
+
+### Patch Changes
+
+- 5869098: Fix multi-core attachCpu ping-pong clamp, blind cross-core MMIO burst aborts, stale inline `READ_PIN` external pin refresh, and ARM `SUBS+BNE` loop folding (#520, #521).
+- Updated dependencies [5869098]
+  - @mica-js/compiler@0.21.1
+
 ## 2.25.0
 
 ### Minor Changes

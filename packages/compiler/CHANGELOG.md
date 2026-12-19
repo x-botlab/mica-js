@@ -1,5 +1,11 @@
 # @mica-js/compiler
 
+## 0.21.1
+
+### Patch Changes
+
+- 5869098: Fix multi-core attachCpu ping-pong clamp, blind cross-core MMIO burst aborts, stale inline `READ_PIN` external pin refresh, and ARM `SUBS+BNE` loop folding (#520, #521).
+
 ## 0.21.0
 
 ### Minor Changes
