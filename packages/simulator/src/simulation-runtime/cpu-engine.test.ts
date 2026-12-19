@@ -6556,11 +6556,11 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     const pure = runTriCore(false);
     const privMmio = runTriCore(true);
 
-    // Expect ~100 calls/ms at 10us adaptive quantum cap (NOT ~500,000 from 1-cycle ping-pong).
+    // Expect ~10 calls/ms at 100us adaptive quantum cap (NOT ~500,000 from 1-cycle ping-pong).
     expect(pure.cpuJitCalls).toBeGreaterThan(0);
-    expect(pure.cpuJitCalls).toBeLessThan(500);
+    expect(pure.cpuJitCalls).toBeLessThan(100);
     expect(privMmio.cpuJitCalls).toBeGreaterThan(0);
-    expect(privMmio.cpuJitCalls).toBeLessThan(500);
+    expect(privMmio.cpuJitCalls).toBeLessThan(100);
 
     // Exact cycle-rate ratios: 100 MHz => ~296 loops, 250 MHz => ~740 loops in 1.2 ms (405 cycles/loop)
     expect(pure.counts[0]).toBeGreaterThan(250);
@@ -6668,6 +6668,178 @@ describe('CPU Core Execution Engine (RFC 0038)', () => {
     board.runUntil(200_000);
     expect(peerWokeAt).toBe(1);
     expect(Number(c1.readReg('r0'))).toBe(42);
+    board.dispose();
+  });
+
+  it('observes live external input pin updates via inline MMIO IC READ_PIN (#13)', () => {
+    const b = createDeviceBuilder({ name: 'PinPollMcu' });
+    b.pin({ name: 'VDD', low: 0.8, high: 2.0 });
+    b.pin({ name: 'GND', low: 0.8, high: 2.0 });
+    b.pin({ name: 'PA1', low: 0.8, high: 2.0 });
+    b.memory({ name: 'flash', length: 256 });
+    const mcuModel = b.finish();
+
+    const drv = createDeviceBuilder({ name: 'ExtDriver' });
+    drv.pin({ name: 'VDD', low: 0.8, high: 2.0 });
+    drv.pin({ name: 'GND', low: 0.8, high: 2.0 });
+    drv.pin({ name: 'OUT', low: 0.8, high: 2.0 });
+    drv.memory({ name: 'flash', length: 64 });
+    const drvModel = drv.finish();
+
+    const prog = new Uint8Array(64);
+    // 0: r0 = MMIO[0x4000_0000] (GPIO_IDR -> promoted inline READ_PIN('PA1'))
+    // 4: if r0 == 0 branch 0 else fallthrough
+    // 8: r1 = 99; halt
+    write32Words(prog, [1, 2, 3, 4]);
+    let c0!: CpuCoreHandle;
+    let drvCtx!: DeviceContext;
+    let slowReads = 0;
+    const lib = createDeviceLibrary([
+      {
+        id: 'mcu',
+        model: mcuModel,
+        create(ctx: DeviceContext) {
+          const clk = ctx.createClockDomain({ cyclePs: 10_000 });
+          const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32 });
+          bus.mapMemory({
+            base: 0,
+            size: 256,
+            memory: 'flash',
+            writable: false,
+            executable: true,
+          });
+          bus.mapMmio({
+            base: 0x4000_0000,
+            size: 16,
+            read: () => {
+              slowReads++;
+              return ctx.readPinLevel('PA1') === 1 ? 1 : 0;
+            },
+            write: () => {},
+            emitReadStatic: (ir) => ir.readPinLevel('PA1'),
+          });
+          ctx.loadBytes('flash', prog, 0);
+          c0 = ctx.attachCpu({
+            id: 'cpu0',
+            isaId: 'pinpoll',
+            clock: clk,
+            codeSpace: bus,
+            dataSpaces: { bus },
+            powerPins: { high: 'VDD', low: 'GND' },
+            registers: [
+              { name: 'pc', type: 'u32', role: 'pc', initial: 0 },
+              { name: 'r0', type: 'u32', initial: 0 },
+              { name: 'r1', type: 'u32', initial: 0 },
+            ],
+            decodeInstruction(pc, code, base, ir) {
+              const op = new DataView(code.buffer, code.byteOffset, code.byteLength).getUint32(
+                pc - base,
+                true,
+              );
+              if (op === 1) {
+                ir.writeReg('r0', ir.load('bus', 4, ir.constI32(0x4000_0000), false));
+                ir.fallthrough(pc + 4);
+                return { size: 4, cycles: 1 };
+              }
+              if (op === 2) {
+                ir.condBranch(ir.eqzI32(ir.readReg('r0')), 0, pc + 4);
+                return { size: 4, cycles: 1 };
+              }
+              if (op === 3) {
+                ir.writeReg('r1', ir.constI32(99));
+                ir.fallthrough(pc + 4);
+                return { size: 4, cycles: 1 };
+              }
+              ir.halt(pc);
+              return { size: 4, cycles: 1 };
+            },
+          }).handle;
+          return { sync() {}, dispose() {} };
+        },
+      },
+      {
+        id: 'drv',
+        model: drvModel,
+        create(ctx: DeviceContext) {
+          const clk = ctx.createClockDomain({ cyclePs: 10_000 });
+          const bus = ctx.createAddressSpace({ name: 'bus', addressBits: 32 });
+          bus.mapMemory({
+            base: 0,
+            size: 64,
+            memory: 'flash',
+            writable: false,
+            executable: true,
+          });
+          ctx.attachCpu({
+            id: 'drv0',
+            isaId: 'noop',
+            clock: clk,
+            codeSpace: bus,
+            powerPins: { high: 'VDD', low: 'GND' },
+            registers: [{ name: 'pc', type: 'u32', role: 'pc', initial: 0 }],
+            decodeInstruction(_pc, _c, _b, ir) {
+              ir.halt(0);
+              return { size: 4, cycles: 1 };
+            },
+          });
+          drvCtx = ctx;
+          return {
+            sync() {},
+            dispose() {},
+          };
+        },
+      },
+    ]);
+
+    const board = createBoard(
+      lib,
+      {
+        instances: [
+          { id: 'u1', type: 'mcu' },
+          { id: 'd1', type: 'drv' },
+        ],
+        nets: [
+          {
+            id: 'vdd',
+            voltage: 3.3,
+            pins: [
+              { instance: 'u1', pin: 'VDD' },
+              { instance: 'd1', pin: 'VDD' },
+            ],
+          },
+          {
+            id: 'gnd',
+            voltage: 0,
+            pins: [
+              { instance: 'u1', pin: 'GND' },
+              { instance: 'd1', pin: 'GND' },
+            ],
+          },
+          {
+            id: 'sig',
+            pins: [
+              { instance: 'u1', pin: 'PA1' },
+              { instance: 'd1', pin: 'OUT' },
+            ],
+          },
+        ],
+      },
+      { execution: 'throughput' },
+    );
+    // Drive PA1 low initially, run long enough (>16 iterations) to promote GPIO_IDR -> inline READ_PIN IC + Tier-2
+    drvCtx.writePinDrive('OUT', 0, 50);
+    board.runUntil(2_000_000);
+    expect(Number(c0.readReg('r1'))).toBe(0);
+    expect(c0.runState).toBe('run');
+
+    // Now drive PA1 high externally; polling loop must observe the live level via inline READ_PIN IC and exit.
+    expect(slowReads).toBe(16);
+    drvCtx.writePinDrive('OUT', 1, 50);
+    board.runUntil(4_000_000);
+    expect(slowReads).toBe(16);
+    expect(Number(c0.readReg('r0'))).toBe(1);
+    expect(Number(c0.readReg('r1'))).toBe(99);
+    expect(c0.runState).toBe('halt');
     board.dispose();
   });
 });

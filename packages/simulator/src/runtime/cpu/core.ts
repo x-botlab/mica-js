@@ -1275,6 +1275,18 @@ export class CpuCoreImpl implements ClockAttachedCore {
         if (this.mmioProfileKeys.has(dedupKey)) return;
         this.mmioProfileKeys.add(dedupKey);
         this.mmioProfiles.set(this.mmioProfileVersion++, profile);
+        if (profile.inline !== undefined) {
+          const inlinePins: number[] = [];
+          const t = profile.inline.tape;
+          for (let i = 0; i < t.length; i += IR_STRIDE) {
+            const op = t[i]! as CpuOp;
+            if (op === CpuOp.READ_PIN) inlinePins.push(t[i + 2]!);
+            else if (op === CpuOp.WRITE_PIN) inlinePins.push(t[i + 1]!);
+          }
+          if (inlinePins.length > 0) {
+            this.runtime.ensurePinsPromoted(inlinePins);
+          }
+        }
         if (this.invalidateBlocksForMmioProfile(profile)) {
           this.activeBurstExternalEffect = true;
           this.flagReschedule();
@@ -3648,14 +3660,27 @@ export class CpuInstanceRuntime {
       this.ensureWasmBridge();
       this.lastSyncedStructEpoch = -1;
     }
-    for (const idx of readsPins) {
-      const b = this.pinBindings[idx];
+    const pinList = this.promotedPinIndices;
+    for (let i = 0; i < pinList.length; i++) {
+      const b = this.pinBindings[pinList[i]!];
       if (
         b !== undefined &&
         (this.board.deferredSampleMask[b.electricalSlot] !== 0 ||
           this.board.parkedPinMask[b.electricalSlot] !== 0)
       ) {
         this.board.ensurePinFresh(b.electricalSlot);
+      }
+    }
+    if (readsPins.length > 0 && readsPins !== pinList) {
+      for (let i = 0; i < readsPins.length; i++) {
+        const b = this.pinBindings[readsPins[i]!];
+        if (
+          b !== undefined &&
+          (this.board.deferredSampleMask[b.electricalSlot] !== 0 ||
+            this.board.parkedPinMask[b.electricalSlot] !== 0)
+        ) {
+          this.board.ensurePinFresh(b.electricalSlot);
+        }
       }
     }
     const host = this.board as unknown as CpuBridgeBoardHost;
@@ -3668,9 +3693,12 @@ export class CpuInstanceRuntime {
       this.lastSyncedPinEpoch === -1;
 
     if (!structChanged) {
-      if (epoch === this.lastSyncedPinEpoch) return;
-      this.lastSyncedPinEpoch = epoch;
-      this.refreshPromotedPinLevels();
+      if (this.promotedPinIndices.length > 0) {
+        this.lastSyncedPinEpoch = epoch;
+        this.refreshPromotedPinLevels();
+      } else if (epoch !== this.lastSyncedPinEpoch) {
+        this.lastSyncedPinEpoch = epoch;
+      }
       return;
     }
 
@@ -3947,7 +3975,13 @@ export function runCpuCoresThroughput(
     }
     const hardLimit = Math.min(end, nextEventTime, pollingBoundary);
     if (board.time >= hardLimit) return false;
+    if (!board.boundaryIsClean()) {
+      board.boundary('other');
+    }
 
+    if (!board.boundaryIsClean()) {
+      board.boundary('other');
+    }
     board.current = core.runtime.instance;
     if (board.jits.length === 0) {
       const maxBurstPs = Math.min(
@@ -3991,6 +4025,9 @@ export function runCpuCoresThroughput(
 
     const hardLimit = Math.min(end, nextEventTime, pollingBoundary);
     if (board.time >= hardLimit) return false;
+    if (!board.boundaryIsClean()) {
+      board.boundary('other');
+    }
 
     // Single active core while peer cores are sleeping/halted: full-horizon Wasm fast path
     if (SCRATCH_RUNNABLE.length === 1 && SCRATCH_READY.length === 1) {
@@ -4034,7 +4071,7 @@ export function runCpuCoresThroughput(
       }
     }
     const baseQuantum = Math.min(board.cpuQuantum, Math.max(minCyclePs * 16, 100_000));
-    const maxQuantum = board.cpuQuantum;
+    const maxQuantum = board.cpuQuantum >= 10_000_000 ? 100_000_000 : board.cpuQuantum;
     const prevQuantum = ADAPTIVE_MULTI_CORE_QUANTUM.get(board) ?? baseQuantum;
     const interCoreQuantum = needsFineBefore
       ? baseQuantum
