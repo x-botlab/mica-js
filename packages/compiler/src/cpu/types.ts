@@ -467,6 +467,22 @@ export interface DecodedCpuInstruction {
 
 export type CpuAffineCondOp = 'ne' | 'ltu' | 'leu' | 'gtu' | 'geu' | 'lts' | 'les' | 'gts' | 'ges';
 
+export type CpuAffineFlagKind =
+  | 'n'
+  | 'z'
+  | 'sub_c_not_borrow'
+  | 'sub_borrow'
+  | 'sub_ovf'
+  | 'add_carry'
+  | 'add_ovf'
+  | 'const0'
+  | 'const1';
+
+export interface CpuAffineFlagWrite {
+  readonly flagIndex: number;
+  readonly kind: CpuAffineFlagKind;
+}
+
 export type CpuLoopFoldPlan =
   | {
       readonly kind: 'spin';
@@ -482,6 +498,9 @@ export type CpuLoopFoldPlan =
       readonly auxRegIndex: number;
       readonly auxDelta: number;
       readonly auxMask: number;
+      readonly flagOp?: 'add' | 'sub' | undefined;
+      readonly flagImm?: number | undefined;
+      readonly flagWrites?: readonly CpuAffineFlagWrite[] | undefined;
       readonly loopCycles: number;
     }
   | {
@@ -497,6 +516,9 @@ export type CpuLoopFoldPlan =
       readonly valueConst: number;
       readonly valueIsConst: boolean;
       readonly valueRegIndex: number;
+      readonly flagOp?: 'add' | 'sub' | undefined;
+      readonly flagImm?: number | undefined;
+      readonly flagWrites?: readonly CpuAffineFlagWrite[] | undefined;
       readonly loopCycles: number;
     }
   | {

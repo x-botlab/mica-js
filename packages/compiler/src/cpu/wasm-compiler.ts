@@ -1907,12 +1907,24 @@ function analyzePromotedSlots(
         touchedRegs.add(block.loopFold.auxRegIndex);
         rawWrittenRegs.add(block.loopFold.auxRegIndex);
       }
+      if (block.loopFold.flagWrites !== undefined) {
+        for (const fw of block.loopFold.flagWrites) {
+          touchedFlags.add(fw.flagIndex);
+          rawWrittenFlags.add(fw.flagIndex);
+        }
+      }
     } else if (block.loopFold?.kind === 'memfill') {
       touchedRegs.add(block.loopFold.cntRegIndex);
       touchedRegs.add(block.loopFold.ptrRegIndex);
       rawWrittenRegs.add(block.loopFold.cntRegIndex);
       rawWrittenRegs.add(block.loopFold.ptrRegIndex);
       if (!block.loopFold.valueIsConst) touchedRegs.add(block.loopFold.valueRegIndex);
+      if (block.loopFold.flagWrites !== undefined) {
+        for (const fw of block.loopFold.flagWrites) {
+          touchedFlags.add(fw.flagIndex);
+          rawWrittenFlags.add(fw.flagIndex);
+        }
+      }
     } else if (block.loopFold?.kind === 'memcopy') {
       touchedRegs.add(block.loopFold.srcRegIndex);
       touchedRegs.add(block.loopFold.dstRegIndex);
@@ -2030,6 +2042,43 @@ function condOpHashCode(op: CpuAffineCondOp): number {
   }
 }
 
+function hashAffineFlagWrites(
+  h: number,
+  flagOp: 'add' | 'sub' | undefined,
+  flagImm: number | undefined,
+  flagWrites: readonly { readonly flagIndex: number; readonly kind: string }[] | undefined,
+): number {
+  h = fnvMixU32(h, flagOp === 'add' ? 1 : flagOp === 'sub' ? 2 : 0);
+  h = fnvMixU32(h, flagImm ?? 0);
+  h = fnvMixU32(h, flagWrites?.length ?? 0);
+  if (flagWrites !== undefined) {
+    for (const fw of flagWrites) {
+      h = fnvMixU32(h, fw.flagIndex);
+      h = fnvMixU32(
+        h,
+        fw.kind === 'n'
+          ? 1
+          : fw.kind === 'z'
+            ? 2
+            : fw.kind === 'sub_c_not_borrow'
+              ? 3
+              : fw.kind === 'sub_borrow'
+                ? 4
+                : fw.kind === 'sub_ovf'
+                  ? 5
+                  : fw.kind === 'add_carry'
+                    ? 6
+                    : fw.kind === 'add_ovf'
+                      ? 7
+                      : fw.kind === 'const0'
+                        ? 8
+                        : 9,
+      );
+    }
+  }
+  return h;
+}
+
 function hashLoopFold(h: number, fold: CpuLoopFoldPlan | undefined): number {
   if (fold === undefined) return fnvMixU32(h, 0);
   h = fnvMixU32(
@@ -2056,6 +2105,7 @@ function hashLoopFold(h: number, fold: CpuLoopFoldPlan | undefined): number {
     h = fnvMixU32(h, fold.auxRegIndex);
     h = fnvMixU32(h, fold.auxDelta);
     h = fnvMixU32(h, fold.auxMask);
+    h = hashAffineFlagWrites(h, fold.flagOp, fold.flagImm, fold.flagWrites);
   } else if (fold.kind === 'memfill') {
     h = fnvMixU32(h, fold.ptrRegIndex);
     h = fnvMixU32(h, fold.cntRegIndex);
@@ -2068,6 +2118,7 @@ function hashLoopFold(h: number, fold: CpuLoopFoldPlan | undefined): number {
     h = fnvMixU32(h, fold.valueConst);
     h = fnvMixU32(h, fold.valueIsConst ? 1 : 0);
     h = fnvMixU32(h, fold.valueRegIndex);
+    h = hashAffineFlagWrites(h, fold.flagOp, fold.flagImm, fold.flagWrites);
   } else if (fold.kind === 'memcopy') {
     h = fnvMixU32(h, fold.srcRegIndex);
     h = fnvMixU32(h, fold.dstRegIndex);
@@ -6410,6 +6461,7 @@ function emitBlockBody(
         block.instructionCount,
         regLocals,
         aliasRootLocals,
+        flagLocals,
         imports,
         L,
       );
@@ -8436,6 +8488,129 @@ function emitAddFoldInsns(w: ByteWriter, L: ScratchLocals, insnCount: number): v
   emitLocalSet(w, L.lInsnCount);
 }
 
+function emitFoldCounterAndFlags(
+  w: ByteWriter,
+  core: CpuCoreLayout,
+  cntIdx: number,
+  cntStep: number,
+  cntMask: number,
+  flagImm: number | undefined,
+  flagWrites: readonly { readonly flagIndex: number; readonly kind: string }[] | undefined,
+  regLocals: ReadonlyMap<number, number>,
+  aliasRootLocals: ReadonlyMap<number, number>,
+  flagLocals: ReadonlyMap<number, number>,
+  L: ScratchLocals,
+): void {
+  if (flagWrites !== undefined && flagWrites.length > 0) {
+    // L.lTmpAddr = next, L.lTmpB = prev = next - cntStep
+    emitLocalGet(w, L.lTmpB); // cur
+    emitLocalGet(w, L.lTmpA); // k / done
+    if (cntStep !== 1) {
+      w.i32Const(cntStep | 0);
+      w.u8(OP_I32_MUL);
+    }
+    w.u8(OP_I32_ADD);
+    if (cntMask !== 0xffff_ffff) {
+      w.i32Const(cntMask | 0);
+      w.u8(OP_I32_AND);
+    }
+    emitLocalTee(w, L.lTmpAddr);
+    w.i32Const(cntStep | 0);
+    w.u8(OP_I32_SUB);
+    emitLocalSet(w, L.lTmpB);
+
+    emitWritePromotedOrArenaReg(w, core, cntIdx, regLocals, aliasRootLocals, () => {
+      emitLocalGet(w, L.lTmpAddr);
+    });
+
+    const imm = (flagImm ?? 0) | 0;
+    for (const fw of flagWrites) {
+      const emitVal = () => {
+        switch (fw.kind) {
+          case 'n':
+            emitLocalGet(w, L.lTmpAddr);
+            w.i32Const(31);
+            w.u8(OP_I32_SHR_U);
+            break;
+          case 'z':
+            emitLocalGet(w, L.lTmpAddr);
+            w.u8(OP_I32_EQZ);
+            break;
+          case 'sub_c_not_borrow':
+            emitLocalGet(w, L.lTmpB);
+            w.i32Const(imm);
+            w.u8(OP_I32_GE_U);
+            break;
+          case 'sub_borrow':
+            emitLocalGet(w, L.lTmpB);
+            w.i32Const(imm);
+            w.u8(OP_I32_LT_U);
+            break;
+          case 'sub_ovf':
+            emitLocalGet(w, L.lTmpB);
+            w.i32Const(imm);
+            w.u8(OP_I32_XOR);
+            emitLocalGet(w, L.lTmpB);
+            emitLocalGet(w, L.lTmpAddr);
+            w.u8(OP_I32_XOR);
+            w.u8(OP_I32_AND);
+            w.i32Const(31);
+            w.u8(OP_I32_SHR_U);
+            break;
+          case 'add_carry':
+            emitLocalGet(w, L.lTmpAddr);
+            emitLocalGet(w, L.lTmpB);
+            w.u8(OP_I32_LT_U);
+            break;
+          case 'add_ovf':
+            emitLocalGet(w, L.lTmpB);
+            w.i32Const(imm);
+            w.u8(OP_I32_XOR);
+            w.i32Const(-1);
+            w.u8(OP_I32_XOR);
+            emitLocalGet(w, L.lTmpB);
+            emitLocalGet(w, L.lTmpAddr);
+            w.u8(OP_I32_XOR);
+            w.u8(OP_I32_AND);
+            w.i32Const(31);
+            w.u8(OP_I32_SHR_U);
+            break;
+          case 'const0':
+            w.i32Const(0);
+            break;
+          case 'const1':
+            w.i32Const(1);
+            break;
+        }
+      };
+      const loc = flagLocals.get(fw.flagIndex);
+      if (loc !== undefined) {
+        emitVal();
+        emitLocalSet(w, loc);
+      } else {
+        w.i32Const(0);
+        emitVal();
+        w.i32Store8(core.flags[fw.flagIndex]!.byteOffset);
+      }
+    }
+    return;
+  }
+
+  emitWritePromotedOrArenaReg(w, core, cntIdx, regLocals, aliasRootLocals, () => {
+    emitLocalGet(w, L.lTmpB);
+    emitLocalGet(w, L.lTmpA);
+    if (cntStep !== 1) {
+      w.i32Const(cntStep | 0);
+      w.u8(OP_I32_MUL);
+    }
+    w.u8(OP_I32_ADD);
+    if (cntMask !== 0xffff_ffff) {
+      w.i32Const(cntMask | 0);
+      w.u8(OP_I32_AND);
+    }
+  });
+}
+
 function emitLoopFoldPrologue(
   w: ByteWriter,
   layout: CpuArenaLayout,
@@ -8444,6 +8619,7 @@ function emitLoopFoldPrologue(
   insnCount: number,
   regLocals: ReadonlyMap<number, number>,
   aliasRootLocals: ReadonlyMap<number, number>,
+  flagLocals: ReadonlyMap<number, number>,
   imports: ImportSlots,
   L: ScratchLocals,
 ): void {
@@ -8651,19 +8827,19 @@ function emitLoopFoldPrologue(
     w.u8(OP_IF);
     w.u8(BLOCK_VOID);
 
-    emitWritePromotedOrArenaReg(w, core, cntIdx, regLocals, aliasRootLocals, () => {
-      emitLocalGet(w, L.lTmpB); // cur
-      emitLocalGet(w, L.lTmpA);
-      if (cntStep !== 1) {
-        w.i32Const(cntStep | 0);
-        w.u8(OP_I32_MUL);
-      }
-      w.u8(OP_I32_ADD);
-      if (cntMask !== 0xffff_ffff) {
-        w.i32Const(cntMask | 0);
-        w.u8(OP_I32_AND);
-      }
-    });
+    emitFoldCounterAndFlags(
+      w,
+      core,
+      cntIdx,
+      cntStep,
+      cntMask,
+      fold.flagImm,
+      fold.flagWrites,
+      regLocals,
+      aliasRootLocals,
+      flagLocals,
+      L,
+    );
 
     if (fold.auxRegIndex >= 0) {
       emitWritePromotedOrArenaReg(w, core, fold.auxRegIndex, regLocals, aliasRootLocals, () => {
@@ -8723,19 +8899,19 @@ function emitLoopFoldPrologue(
       w.u8(OP_I32_ADD);
     });
 
-    emitWritePromotedOrArenaReg(w, core, cntIdx, regLocals, aliasRootLocals, () => {
-      emitLocalGet(w, L.lTmpB);
-      emitLocalGet(w, L.lTmpA);
-      if (cntStep !== 1) {
-        w.i32Const(cntStep | 0);
-        w.u8(OP_I32_MUL);
-      }
-      w.u8(OP_I32_ADD);
-      if (cntMask !== 0xffff_ffff) {
-        w.i32Const(cntMask | 0);
-        w.u8(OP_I32_AND);
-      }
-    });
+    emitFoldCounterAndFlags(
+      w,
+      core,
+      cntIdx,
+      cntStep,
+      cntMask,
+      fold.flagImm,
+      fold.flagWrites,
+      regLocals,
+      aliasRootLocals,
+      flagLocals,
+      L,
+    );
 
     emitLocalGet(w, L.lCyclesLeft);
     emitLocalGet(w, L.lTmpA);

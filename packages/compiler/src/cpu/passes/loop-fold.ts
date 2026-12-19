@@ -5,7 +5,13 @@ import {
   unpackMemSigned,
   unpackMemWidth,
 } from '../opcodes.js';
-import type { CpuAffineCondOp, CpuLoopFoldPlan, CpuRegLayout } from '../types.js';
+import type {
+  CpuAffineCondOp,
+  CpuAffineFlagKind,
+  CpuAffineFlagWrite,
+  CpuLoopFoldPlan,
+  CpuRegLayout,
+} from '../types.js';
 import { isValueOp, type CpuOptContext, type CpuOptimizationPass } from './context.js';
 import { recognizeSimdLoop } from './loop-simd.js';
 
@@ -184,6 +190,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
   const termOp = tape[lastBase]! as CpuOp;
 
   const regWrites: { opIdx: number; regIdx: number; valId: number }[] = [];
+  const flagWrites: { opIdx: number; flagIdx: number; valId: number }[] = [];
   const memLoads: {
     opIdx: number;
     resId: number;
@@ -254,6 +261,8 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
       });
     } else if (op === CpuOp.WRITE_REG) {
       regWrites.push({ opIdx: i, regIdx: tape[base + 1]!, valId: tape[base + 2]! });
+    } else if (op === CpuOp.WRITE_FLAG) {
+      flagWrites.push({ opIdx: i, flagIdx: tape[base + 1]!, valId: tape[base + 2]! });
     } else if (isValueOp(op)) {
       valDefOp.set(tape[base + 1]!, i);
     }
@@ -264,6 +273,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
     termOp === CpuOp.BRANCH &&
     tape[lastBase + 2]! >>> 0 === entryPc &&
     regWrites.length === 0 &&
+    flagWrites.length === 0 &&
     memLoads.length === 0 &&
     memStores.length === 0
   ) {
@@ -296,9 +306,16 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
       const cBase = condIdx * IR_STRIDE;
       const cOp = tape[cBase]! as CpuOp;
       if (cOp === CpuOp.EQZ_I32) {
+        const innerId = tape[cBase + 2]!;
+        const innerIdx = valDefOp.get(innerId);
+        if (innerIdx !== undefined && tape[innerIdx * IR_STRIDE] === CpuOp.EQZ_I32) {
+          const effOp = loopOnTrue ? 'ne' : 'eq';
+          if (effOp === 'eq') return undefined;
+          return { cmpLhs: tape[innerIdx * IR_STRIDE + 2]!, limit: 0, condOp: effOp };
+        }
         const effOp = loopOnTrue ? 'eq' : 'ne';
         if (effOp === 'eq') return undefined;
-        return { cmpLhs: tape[cBase + 2]!, limit: 0, condOp: effOp };
+        return { cmpLhs: innerId, limit: 0, condOp: effOp };
       }
       const mappedOp = cpuOpToCondOp(cOp);
       if (mappedOp !== undefined) {
@@ -551,7 +568,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
 
   // Case 4: 1 Load + 1 Store (mem_affine or memcopy)
   if (memLoads.length === 1) {
-    if (hasReadFlag) return undefined;
+    if (hasReadFlag || flagWrites.length > 0) return undefined;
     const ld = memLoads[0]!;
     const st = memStores[0]!;
 
@@ -764,7 +781,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
   const condMatch = matchCondExpr();
   if (condMatch === undefined) return undefined;
 
-  let cntWrite: { regIdx: number; step: number; mask: number } | undefined;
+  let cntWrite: { regIdx: number; step: number; mask: number; valId: number } | undefined;
   for (const w of nonPcWrites) {
     const reg = core.registers[w.regIdx]!;
     if (reg.kind !== 'i32' || reg.aliasBaseIndex >= 0 || reg.constZero) continue;
@@ -772,12 +789,139 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
       const m = matchAffineUpdate(w.valId);
       if (m !== undefined && m.regIdx === w.regIdx) {
         if ((m.mask & ~regNaturalMask(reg)) >>> 0 !== 0) return undefined;
-        cntWrite = m;
+        cntWrite = { ...m, valId: w.valId };
         break;
       }
     }
   }
   if (cntWrite === undefined) return undefined;
+
+  const matchAffineFlagWrites = ():
+    | {
+        readonly flagOp?: 'add' | 'sub' | undefined;
+        readonly flagImm?: number | undefined;
+        readonly flagWrites: readonly CpuAffineFlagWrite[];
+      }
+    | undefined => {
+    const resId = cntWrite!.valId;
+    let flagOp: 'add' | 'sub' | undefined;
+    let lhsId = -1;
+    let flagImm = 0;
+
+    if (cntWrite!.mask === 0xffff_ffff) {
+      const updIdx = valDefOp.get(resId);
+      if (updIdx !== undefined) {
+        const uBase = updIdx * IR_STRIDE;
+        const uOp = tape[uBase]! as CpuOp;
+        if (uOp === CpuOp.ADD_I32 || uOp === CpuOp.SUB_I32) {
+          const aId = tape[uBase + 2]!;
+          const bId = tape[uBase + 3]!;
+          const aIdx = valDefOp.get(aId);
+          const bImm = constOf(bId);
+          if (
+            aIdx !== undefined &&
+            bImm !== undefined &&
+            tape[aIdx * IR_STRIDE] === CpuOp.READ_REG &&
+            tape[aIdx * IR_STRIDE + 2] === cntWrite!.regIdx
+          ) {
+            flagOp = uOp === CpuOp.ADD_I32 ? 'add' : 'sub';
+            lhsId = aId;
+            flagImm = bImm | 0;
+          } else if (uOp === CpuOp.ADD_I32) {
+            const aImm = constOf(aId);
+            const bIdx = valDefOp.get(bId);
+            if (
+              aImm !== undefined &&
+              bIdx !== undefined &&
+              tape[bIdx * IR_STRIDE] === CpuOp.READ_REG &&
+              tape[bIdx * IR_STRIDE + 2] === cntWrite!.regIdx
+            ) {
+              flagOp = 'add';
+              lhsId = bId;
+              flagImm = aImm | 0;
+            }
+          }
+        }
+      }
+    }
+
+    const matchesSubBorrow = (valId: number): boolean => {
+      if (flagOp !== 'sub') return false;
+      const idx = valDefOp.get(valId);
+      if (idx === undefined) return false;
+      const b = idx * IR_STRIDE;
+      if (tape[b] !== CpuOp.USUB_BORROW_I32) return false;
+      if (tape[b + 4]! >= 0) return false;
+      return tape[b + 2]! === lhsId && constOf(tape[b + 3]!) === flagImm;
+    };
+    const matchesAddPair = (lhs: number, rhs: number): boolean =>
+      (lhs === lhsId && constOf(rhs) === flagImm) || (constOf(lhs) === flagImm && rhs === lhsId);
+
+    const classifyFlag = (valId: number): CpuAffineFlagKind | undefined => {
+      const idx = valDefOp.get(valId);
+      if (idx === undefined) return undefined;
+      const b = idx * IR_STRIDE;
+      const op = tape[b]! as CpuOp;
+      if (op === CpuOp.CONST_I32) {
+        return tape[b + 2]! !== 0 ? 'const1' : 'const0';
+      }
+      if (op === CpuOp.SHRU_I32) {
+        if (tape[b + 2]! === resId && constOf(tape[b + 3]!) === 31) return 'n';
+        return undefined;
+      }
+      if (op === CpuOp.EQZ_I32) {
+        const inner = tape[b + 2]!;
+        if (inner === resId) return 'z';
+        if (matchesSubBorrow(inner)) return 'sub_c_not_borrow';
+        return undefined;
+      }
+      if (op === CpuOp.USUB_BORROW_I32 && matchesSubBorrow(valId)) {
+        return 'sub_borrow';
+      }
+      if (
+        op === CpuOp.SSUB_OVF_I32 &&
+        flagOp === 'sub' &&
+        tape[b + 4]! < 0 &&
+        tape[b + 2]! === lhsId &&
+        constOf(tape[b + 3]!) === flagImm
+      ) {
+        return 'sub_ovf';
+      }
+      if (
+        op === CpuOp.UADD_CARRY_I32 &&
+        flagOp === 'add' &&
+        tape[b + 4]! < 0 &&
+        matchesAddPair(tape[b + 2]!, tape[b + 3]!)
+      ) {
+        return 'add_carry';
+      }
+      if (
+        op === CpuOp.SADD_OVF_I32 &&
+        flagOp === 'add' &&
+        tape[b + 4]! < 0 &&
+        matchesAddPair(tape[b + 2]!, tape[b + 3]!)
+      ) {
+        return 'add_ovf';
+      }
+      return undefined;
+    };
+
+    const byFlag = new Map<number, CpuAffineFlagKind>();
+    for (const fw of flagWrites) {
+      const kind = classifyFlag(fw.valId);
+      if (kind === undefined) return undefined;
+      byFlag.delete(fw.flagIdx);
+      byFlag.set(fw.flagIdx, kind);
+    }
+    const out: CpuAffineFlagWrite[] = [];
+    for (const [flagIndex, kind] of byFlag) {
+      out.push({ flagIndex, kind });
+    }
+    return {
+      ...(flagOp !== undefined ? { flagOp, flagImm } : {}),
+      flagWrites: out,
+    };
+  };
 
   // Case 2: Generalized Affine Induction Loop (1 or 2 registers)
   if (memStores.length === 0) {
@@ -791,6 +935,18 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
       cntWrite.mask,
     );
     if (effCondOp === undefined) return undefined;
+
+    let flagPlan:
+      | {
+          readonly flagOp?: 'add' | 'sub' | undefined;
+          readonly flagImm?: number | undefined;
+          readonly flagWrites: readonly CpuAffineFlagWrite[];
+        }
+      | undefined;
+    if (flagWrites.length > 0) {
+      flagPlan = matchAffineFlagWrites();
+      if (flagPlan === undefined) return undefined;
+    }
 
     let auxRegIndex = -1;
     let auxDelta = 0;
@@ -825,11 +981,23 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
       auxRegIndex,
       auxDelta,
       auxMask,
+      ...(flagPlan !== undefined ? flagPlan : {}),
       loopCycles,
     };
   }
 
   // Case 3: Affine Linear Memory-Fill Loop (1 store + pointer update)
+  let memfillFlagPlan:
+    | {
+        readonly flagOp?: 'add' | 'sub' | undefined;
+        readonly flagImm?: number | undefined;
+        readonly flagWrites: readonly CpuAffineFlagWrite[];
+      }
+    | undefined;
+  if (flagWrites.length > 0) {
+    memfillFlagPlan = matchAffineFlagWrites();
+    if (memfillFlagPlan === undefined) return undefined;
+  }
   if (condMatch.condOp !== 'ne') return undefined;
   if (cntWrite.step !== 1 && cntWrite.step !== -1) return undefined;
   if (!isPow2Minus1Mask(cntWrite.mask)) return undefined;
@@ -895,6 +1063,7 @@ export function recognizeLoopFold(ctx: CpuOptContext): CpuLoopFoldPlan | undefin
     valueConst,
     valueIsConst,
     valueRegIndex,
+    ...(memfillFlagPlan !== undefined ? memfillFlagPlan : {}),
     loopCycles,
   };
 }
